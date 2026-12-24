@@ -245,10 +245,10 @@ class _Glm54SwiGLUMLPFn(torch.autograd.Function):
 
         if ctx.use_fused:
             x_2d, fused_c, down_c, gate_up, activated = ctx.saved_tensors
-            d_act = _det_linear_dx(dy_2d, down_c, gemm_backend=gemm_backend)
             if ctx.needs_input_grad[4]:
                 d_down_w = _det_linear_dw(activated, dy_2d, gemm_backend=gemm_backend)
             if ctx.needs_input_grad[0] or ctx.needs_input_grad[3]:
+                d_act = _det_linear_dx(dy_2d, down_c, gemm_backend=gemm_backend)
                 d_gate, d_up = _C.swiglu_packed_backward(d_act, gate_up)
                 d_gate_up = torch.cat((d_gate, d_up), dim=-1).contiguous()
                 if ctx.needs_input_grad[0]:
@@ -260,10 +260,10 @@ class _Glm54SwiGLUMLPFn(torch.autograd.Function):
             swiglu_kid = "rl_engine._C.swiglu_packed_backward"
         else:
             x_2d, gate_c, up_c, down_c, gate, up, activated = ctx.saved_tensors
-            d_act = _det_linear_dx(dy_2d, down_c, gemm_backend=gemm_backend)
             if ctx.needs_input_grad[4]:
                 d_down_w = _det_linear_dw(activated, dy_2d, gemm_backend=gemm_backend)
             if ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
+                d_act = _det_linear_dx(dy_2d, down_c, gemm_backend=gemm_backend)
                 d_gate, d_up = _C.swiglu_backward(d_act, gate, up)
                 if ctx.needs_input_grad[0]:
                     dx_gate = _det_linear_dx(d_gate, gate_c, gemm_backend=gemm_backend)
@@ -406,6 +406,11 @@ class Glm54SwiGLUMLP(nn.Module):
         device: torch.device | str | None = None,
     ) -> None:
         super().__init__()
+        if hidden_size <= 0 or intermediate_size <= 0:
+            raise ValueError(
+                f"hidden_size and intermediate_size must be > 0, got "
+                f"({hidden_size}, {intermediate_size})"
+            )
         self.hidden_size = int(hidden_size)
         self.intermediate_size = int(intermediate_size)
         self.fused_gate_up = bool(fused_gate_up)
