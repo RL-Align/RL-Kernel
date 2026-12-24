@@ -31,7 +31,6 @@ namespace {
 
 constexpr int kTopK = 6;
 constexpr int kWarpsPerBlock = 4;
-constexpr float kNanKey = -1e30f;
 
 __device__ __forceinline__ float magi2_sigmoid(float x) {
   // Single expf for both branches: for x < 0, -|x| == x; for x >= 0, it is -x.
@@ -41,11 +40,8 @@ __device__ __forceinline__ float magi2_sigmoid(float x) {
   return __fdiv_rn(num, __fadd_rn(1.f, e));
 }
 
-__device__ __forceinline__ float make_key(float x, float b) {
-  const float k = __fadd_rn(magi2_sigmoid(x), b);
-  if (isnan(k)) return kNanKey;
-  // Normalize signed zero so the tie rule treats -0 and +0 as equal keys.
-  return k == 0.f ? 0.f : k;
+__device__ __forceinline__ float normalize_key(float score, float b) {
+  return __fadd_rn(score, b);
 }
 
 __device__ __forceinline__ uint32_t ordered_key_bits(float k) {
@@ -53,38 +49,38 @@ __device__ __forceinline__ uint32_t ordered_key_bits(float k) {
   return u ^ ((u & 0x80000000u) ? 0xffffffffu : 0x80000000u);
 }
 
-__device__ __forceinline__ uint64_t pack_candidate(float key, int id, int experts) {
-  if (id >= experts) return 0;
-  return (static_cast<uint64_t>(ordered_key_bits(key)) << 32) |
-         static_cast<uint32_t>(0xffffffffu - static_cast<uint32_t>(id));
+#define SORT_NETWORK(OP)                                   \
+  OP(0, 1);                                                \
+  OP(2, 3);                                                \
+  OP(4, 5);                                                \
+  OP(6, 7);                                                \
+  OP(0, 2);                                                \
+  OP(1, 3);                                                \
+  OP(4, 6);                                                \
+  OP(5, 7);                                                \
+  OP(1, 2);                                                \
+  OP(5, 6);                                                \
+  OP(0, 4);                                                \
+  OP(1, 5);                                                \
+  OP(2, 6);                                                \
+  OP(3, 7);                                                \
+  OP(2, 4);                                                \
+  OP(3, 5);                                                \
+  OP(1, 2);                                                \
+  OP(3, 4);                                                \
+  OP(5, 6)
+
+__device__ __forceinline__ void cmp_swap_packed(uint32_t& a, uint32_t& b) {
+  const uint32_t hi = max(a, b);
+  const uint32_t lo = min(a, b);
+  a = hi;
+  b = lo;
 }
 
-__device__ __forceinline__ void sort_desc_8(uint64_t (&a)[8]) {
-  auto cs = [](uint64_t& x, uint64_t& y) {
-    const uint64_t hi = x > y ? x : y;
-    const uint64_t lo = x > y ? y : x;
-    x = hi;
-    y = lo;
-  };
-  cs(a[0], a[1]);
-  cs(a[2], a[3]);
-  cs(a[4], a[5]);
-  cs(a[6], a[7]);
-  cs(a[0], a[2]);
-  cs(a[1], a[3]);
-  cs(a[4], a[6]);
-  cs(a[5], a[7]);
-  cs(a[1], a[2]);
-  cs(a[5], a[6]);
-  cs(a[0], a[4]);
-  cs(a[1], a[5]);
-  cs(a[2], a[6]);
-  cs(a[3], a[7]);
-  cs(a[2], a[4]);
-  cs(a[3], a[5]);
-  cs(a[1], a[2]);
-  cs(a[3], a[4]);
-  cs(a[5], a[6]);
+__device__ __forceinline__ void sort_packed_8(uint32_t (&a)[8]) {
+#define CS(i, j) cmp_swap_packed(a[i], a[j])
+  SORT_NETWORK(CS);
+#undef CS
 }
 
 __device__ __forceinline__ uint32_t warp_max_u32(uint32_t v) {
@@ -111,6 +107,107 @@ __device__ __forceinline__ int warp_min_s32(int v) {
 #endif
 }
 
+__device__ __forceinline__ void write_route_outputs(int lane, int my_id, float s,
+                                                    float route_scale, float norm_eps,
+                                                    bool route_norm,
+                                                    float* __restrict__ weights,
+                                                    int32_t* __restrict__ ids, int64_t row) {
+  const float s0 = __shfl_sync(0xffffffffu, s, 0);
+  const float s1 = __shfl_sync(0xffffffffu, s, 1);
+  const float s2 = __shfl_sync(0xffffffffu, s, 2);
+  const float s3 = __shfl_sync(0xffffffffu, s, 3);
+  const float s4 = __shfl_sync(0xffffffffu, s, 4);
+  const float s5 = __shfl_sync(0xffffffffu, s, 5);
+  const float total =
+      __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(s0, s1), s2), s3), s4), s5);
+  const float denom = route_norm ? (total >= norm_eps ? total : norm_eps) : 1.f;
+  if (lane < kTopK) {
+    const float p = route_norm ? __fdiv_rn(s, denom) : s;
+    weights[row * kTopK + lane] = __fmul_rn(p, route_scale);
+    ids[row * kTopK + lane] = my_id;
+  }
+}
+
+template <int kPerLane, bool kVector>
+__device__ __noinline__ void magi2_router_exact_fallback(
+    const float* __restrict__ x, const float* __restrict__ b, int experts, int lane,
+    int64_t row, float route_scale, float norm_eps, bool route_norm,
+    float* __restrict__ weights, int32_t* __restrict__ ids) {
+  uint64_t cand[8];
+  if constexpr (kPerLane < 8) {
+#pragma unroll
+    for (int j = kPerLane; j < 8; ++j) cand[j] = 0u;
+  }
+  if constexpr (kVector) {
+#pragma unroll
+    for (int v = 0; v < kPerLane / 4; ++v) {
+      const int e = v * 128 + lane * 4;
+      const float4 xv = *reinterpret_cast<const float4*>(x + e);
+      const float4 bv = *reinterpret_cast<const float4*>(b + e);
+      cand[4 * v + 0] =
+          (static_cast<uint64_t>(ordered_key_bits(normalize_key(magi2_sigmoid(xv.x), bv.x)))
+           << 32) |
+          (0xffffffffu - static_cast<uint32_t>(e + 0));
+      cand[4 * v + 1] =
+          (static_cast<uint64_t>(ordered_key_bits(normalize_key(magi2_sigmoid(xv.y), bv.y)))
+           << 32) |
+          (0xffffffffu - static_cast<uint32_t>(e + 1));
+      cand[4 * v + 2] =
+          (static_cast<uint64_t>(ordered_key_bits(normalize_key(magi2_sigmoid(xv.z), bv.z)))
+           << 32) |
+          (0xffffffffu - static_cast<uint32_t>(e + 2));
+      cand[4 * v + 3] =
+          (static_cast<uint64_t>(ordered_key_bits(normalize_key(magi2_sigmoid(xv.w), bv.w)))
+           << 32) |
+          (0xffffffffu - static_cast<uint32_t>(e + 3));
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < kPerLane; ++j) {
+      const int e = lane + 32 * j;
+      if (e < experts) {
+        cand[j] =
+            (static_cast<uint64_t>(
+                 ordered_key_bits(normalize_key(magi2_sigmoid(x[e]), b[e])))
+             << 32) |
+            (0xffffffffu - static_cast<uint32_t>(e));
+      } else {
+        cand[j] = 0u;
+      }
+    }
+  }
+
+  unsigned removed = 0;
+  int my_id = 0;
+#pragma unroll
+  for (int r = 0; r < kTopK; ++r) {
+    uint64_t best = 0u;
+#pragma unroll
+    for (int j = 0; j < kPerLane; ++j) {
+      if (!((removed >> j) & 1u)) best = best > cand[j] ? best : cand[j];
+    }
+    const uint32_t best_key = static_cast<uint32_t>(best >> 32);
+    const uint32_t max_bits = warp_max_u32(best_key);
+    const int candidate =
+        (best != 0u && best_key == max_bits)
+            ? static_cast<int>(0xffffffffu - static_cast<uint32_t>(best))
+            : INT_MAX;
+    const int selected = warp_min_s32(candidate);
+    if (selected < experts) {
+      if constexpr (kVector) {
+        const int q = (selected & 127) - lane * 4;
+        if (q >= 0 && q < 4) removed |= 1u << (((selected >> 7) << 2) + q);
+      } else {
+        if ((selected & 31) == lane) removed |= 1u << (selected >> 5);
+      }
+    }
+    if (lane == r) my_id = selected;
+  }
+  const int id = lane < kTopK ? my_id : 0;
+  const float s = lane < kTopK ? magi2_sigmoid(x[id]) : 0.f;
+  write_route_outputs(lane, my_id, s, route_scale, norm_eps, route_norm, weights, ids, row);
+}
+
 template <int kPerLane, bool kVector>
 __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_topk_kernel(
     const float* __restrict__ logits, const float* __restrict__ bias, int64_t seq_len,
@@ -123,12 +220,102 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_topk_kernel(
   const int64_t row = head * seq_len + token;
   const float* x = logits + row * experts;
   const float* b = bias + head * experts;
+  const int warp = threadIdx.x >> 5;
+  extern __shared__ unsigned char shared_raw[];
+  constexpr int kHeadWords = kWarpsPerBlock * 32 * (kTopK + 1);
 
+  if constexpr (kPerLane <= 8) {
+    // Fast path: sort 32-bit candidates carrying the top 24 ordered-key bits and
+    // the 8-bit expert id. When no selected/cutoff key shares a 24-bit prefix,
+    // this is exact; ties and near-prefix ties fall back to the 64-bit exact path.
+    uint32_t* fast_heads = reinterpret_cast<uint32_t*>(shared_raw);
+    uint32_t packed[8];
+    if constexpr (kPerLane < 8) {
+#pragma unroll
+      for (int j = kPerLane; j < 8; ++j) packed[j] = 0u;
+    }
+    if constexpr (kVector) {
+#pragma unroll
+      for (int v = 0; v < kPerLane / 4; ++v) {
+        const int e = v * 128 + lane * 4;
+        const float4 xv = *reinterpret_cast<const float4*>(x + e);
+        const float4 bv = *reinterpret_cast<const float4*>(b + e);
+        const float s0 = magi2_sigmoid(xv.x);
+        const float s1 = magi2_sigmoid(xv.y);
+        const float s2 = magi2_sigmoid(xv.z);
+        const float s3 = magi2_sigmoid(xv.w);
+        packed[4 * v + 0] =
+            (ordered_key_bits(normalize_key(s0, bv.x)) & 0xffffff00u) | uint32_t(e + 0);
+        packed[4 * v + 1] =
+            (ordered_key_bits(normalize_key(s1, bv.y)) & 0xffffff00u) | uint32_t(e + 1);
+        packed[4 * v + 2] =
+            (ordered_key_bits(normalize_key(s2, bv.z)) & 0xffffff00u) | uint32_t(e + 2);
+        packed[4 * v + 3] =
+            (ordered_key_bits(normalize_key(s3, bv.w)) & 0xffffff00u) | uint32_t(e + 3);
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < kPerLane; ++j) {
+        const int e = lane + 32 * j;
+        if (e < experts) {
+          const float s = magi2_sigmoid(x[e]);
+          packed[j] = (ordered_key_bits(normalize_key(s, b[e])) & 0xffffff00u) |
+                      uint32_t(e);
+        } else {
+          packed[j] = 0u;
+        }
+      }
+    }
+    sort_packed_8(packed);
+    bool ambiguous = false;
+    constexpr int kStride = kTopK + 1;
+    uint32_t* lane_head = fast_heads + (warp * 32 + lane) * kStride;
+#pragma unroll
+    for (int j = 0; j < kTopK; ++j) lane_head[j] = packed[j];
+    lane_head[kTopK] = packed[kTopK];
+    int pos = 0;
+    uint32_t my_packed = 0u;
+    uint32_t prev_hi = 0u;
+    bool sel_tie = false;
+#pragma unroll
+    for (int r = 0; r < kTopK; ++r) {
+      const uint32_t v = lane_head[pos];
+      const uint32_t best = warp_max_u32(v);
+      if (v == best) ++pos;
+      const uint32_t hi = best & 0xffffff00u;
+      if (r == 0) {
+        prev_hi = hi;
+      } else {
+        if (hi == prev_hi) sel_tie = true;
+        prev_hi = hi;
+      }
+      if (lane == r) my_packed = best;
+    }
+    const uint32_t cutoff_hi = prev_hi;
+    const uint32_t next_packed = lane_head[pos];
+    const bool boundary_tie =
+        (cutoff_hi != 0u && (next_packed & 0xffffff00u) == cutoff_hi);
+    ambiguous = (__ballot_sync(0xffffffffu, boundary_tie) != 0u);
+    if (sel_tie || ambiguous) {
+      magi2_router_exact_fallback<kPerLane, kVector>(
+          x, b, experts, lane, row, route_scale, norm_eps, route_norm, weights, ids);
+      return;
+    }
+    const int my_id = lane < kTopK ? static_cast<int>(my_packed & 0xffu) : 0;
+    const int id = lane < kTopK ? my_id : 0;
+    const float s = lane < kTopK ? magi2_sigmoid(x[id]) : 0.f;
+    write_route_outputs(lane, my_id, s, route_scale, norm_eps, route_norm, weights, ids, row);
+    return;
+  } else {
   constexpr int kCand = kPerLane > 8 ? kPerLane : 8;
-  uint64_t cand[kCand];
+  uint32_t key[kCand];
+  uint32_t inv[kCand];
   if constexpr (kPerLane < 8) {
 #pragma unroll
-    for (int j = kPerLane; j < 8; ++j) cand[j] = 0u;
+    for (int j = kPerLane; j < 8; ++j) {
+      key[j] = 0u;
+      inv[j] = 0u;
+    }
   }
   if constexpr (kVector) {
     // kVector requires experts == 128 * (kPerLane / 4): each float4 load is
@@ -139,85 +326,65 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_topk_kernel(
       const int e = v * 128 + lane * 4;
       const float4 xv = *reinterpret_cast<const float4*>(x + e);
       const float4 bv = *reinterpret_cast<const float4*>(b + e);
-      cand[4 * v + 0] = pack_candidate(make_key(xv.x, bv.x), e + 0, experts);
-      cand[4 * v + 1] = pack_candidate(make_key(xv.y, bv.y), e + 1, experts);
-      cand[4 * v + 2] = pack_candidate(make_key(xv.z, bv.z), e + 2, experts);
-      cand[4 * v + 3] = pack_candidate(make_key(xv.w, bv.w), e + 3, experts);
+      const float s0 = magi2_sigmoid(xv.x);
+      const float s1 = magi2_sigmoid(xv.y);
+      const float s2 = magi2_sigmoid(xv.z);
+      const float s3 = magi2_sigmoid(xv.w);
+      key[4 * v + 0] = ordered_key_bits(normalize_key(s0, bv.x));
+      key[4 * v + 1] = ordered_key_bits(normalize_key(s1, bv.y));
+      key[4 * v + 2] = ordered_key_bits(normalize_key(s2, bv.z));
+      key[4 * v + 3] = ordered_key_bits(normalize_key(s3, bv.w));
+      inv[4 * v + 0] = 0xffffffffu - static_cast<uint32_t>(e + 0);
+      inv[4 * v + 1] = 0xffffffffu - static_cast<uint32_t>(e + 1);
+      inv[4 * v + 2] = 0xffffffffu - static_cast<uint32_t>(e + 2);
+      inv[4 * v + 3] = 0xffffffffu - static_cast<uint32_t>(e + 3);
     }
   } else {
 #pragma unroll
     for (int j = 0; j < kPerLane; ++j) {
       const int e = lane + 32 * j;
-      cand[j] = e < experts ? pack_candidate(make_key(x[e], b[e]), e, experts) : 0u;
+      if (e < experts) {
+        const float s = magi2_sigmoid(x[e]);
+        key[j] = ordered_key_bits(normalize_key(s, b[e]));
+        inv[j] = 0xffffffffu - static_cast<uint32_t>(e);
+      } else {
+        key[j] = 0u;
+        inv[j] = 0u;
+      }
     }
   }
 
+  unsigned removed = 0;
   int my_id = 0;
-  if constexpr (kPerLane <= 8) {
-    // Sort the eight per-lane candidates once (19-comparator network), then
-    // merge 32 sorted six-entry lists with six warp reductions. The shared
-    // heads avoid dynamic indexing into the register array.
-    sort_desc_8(cand);
-    constexpr int kStride = kTopK + 1;
-    extern __shared__ uint64_t shared_heads[];
-    const int warp = threadIdx.x >> 5;
-    uint64_t* lane_head = shared_heads + (warp * 32 + lane) * kStride;
 #pragma unroll
-    for (int j = 0; j < kTopK; ++j) lane_head[j] = cand[j];
-    int pos = 0;
+  for (int r = 0; r < kTopK; ++r) {
+    uint64_t best = 0;
 #pragma unroll
-    for (int r = 0; r < kTopK; ++r) {
-      const uint64_t v = pos < kTopK ? lane_head[pos] : 0u;
-      const uint32_t key_bits = static_cast<uint32_t>(v >> 32);
-      const uint32_t max_bits = warp_max_u32(key_bits);
-      const int candidate =
-          (v != 0 && key_bits == max_bits)
-              ? static_cast<int>(0xffffffffu - static_cast<uint32_t>(v))
-              : INT_MAX;
-      const int selected = warp_min_s32(candidate);
-      if (candidate == selected) ++pos;
-      if (lane == r) my_id = selected;
+    for (int j = 0; j < kPerLane; ++j) {
+      const uint64_t c = (static_cast<uint64_t>(key[j]) << 32) | inv[j];
+      if (!((removed >> j) & 1u)) best = best > c ? best : c;
     }
-  } else {
-    unsigned removed = 0;
-#pragma unroll
-    for (int r = 0; r < kTopK; ++r) {
-      uint64_t best = 0;
-#pragma unroll
-      for (int j = 0; j < kPerLane; ++j) {
-        if (!((removed >> j) & 1u)) best = best > cand[j] ? best : cand[j];
+    const uint32_t best_key = static_cast<uint32_t>(best >> 32);
+    const uint32_t max_bits = warp_max_u32(best_key);
+    const int candidate =
+        (best != 0 && best_key == max_bits)
+            ? static_cast<int>(0xffffffffu - static_cast<uint32_t>(best))
+            : INT_MAX;
+    const int selected = warp_min_s32(candidate);
+    if (selected < experts) {
+      if constexpr (kVector) {
+        const int q = (selected & 127) - lane * 4;
+        if (q >= 0 && q < 4) removed |= 1u << (((selected >> 7) << 2) + q);
+      } else {
+        if ((selected & 31) == lane) removed |= 1u << (selected >> 5);
       }
-      const uint32_t best_key = static_cast<uint32_t>(best >> 32);
-      const uint32_t max_bits = warp_max_u32(best_key);
-      const int candidate =
-          (best != 0 && best_key == max_bits)
-              ? static_cast<int>(0xffffffffu - static_cast<uint32_t>(best))
-              : INT_MAX;
-      const int selected = warp_min_s32(candidate);
-      if (selected < experts) {
-        if constexpr (kVector) {
-          const int q = (selected & 127) - lane * 4;
-          if (q >= 0 && q < 4) removed |= 1u << (((selected >> 7) << 2) + q);
-        } else {
-          if ((selected & 31) == lane) removed |= 1u << (selected >> 5);
-        }
-      }
-      if (lane == r) my_id = selected;
     }
+    if (lane == r) my_id = selected;
   }
 
   const int id = lane < kTopK ? my_id : 0;
   const float s = lane < kTopK ? magi2_sigmoid(x[id]) : 0.f;
-  float total = __shfl_sync(0xffffffffu, s, 0);
-#pragma unroll
-  for (int k = 1; k < kTopK; ++k) {
-    total = __fadd_rn(total, __shfl_sync(0xffffffffu, s, k));
-  }
-  const float denom = route_norm ? (total >= norm_eps ? total : norm_eps) : 1.f;
-  if (lane < kTopK) {
-    const float p = route_norm ? __fdiv_rn(s, denom) : s;
-    weights[row * kTopK + lane] = __fmul_rn(p, route_scale);
-    ids[row * kTopK + lane] = my_id;
+  write_route_outputs(lane, my_id, s, route_scale, norm_eps, route_norm, weights, ids, row);
   }
 }
 
@@ -287,7 +454,7 @@ void launch_topk(const torch::Tensor& logits, const torch::Tensor& bias, int64_t
   const dim3 grid(static_cast<unsigned>((seq_len + kWarpsPerBlock - 1) / kWarpsPerBlock),
                   static_cast<unsigned>(heads));
   constexpr size_t kSharedBytes =
-      (kPerLane <= 8) ? sizeof(uint64_t) * kWarpsPerBlock * 32 * (kTopK + 1) : 0;
+      (kPerLane <= 8) ? sizeof(uint32_t) * kWarpsPerBlock * 32 * (kTopK + 1) : 0;
   router_topk_kernel<kPerLane, kVector><<<grid, kWarpsPerBlock * 32, kSharedBytes, stream>>>(
       logits.data_ptr<float>(), bias.data_ptr<float>(), seq_len, experts, route_scale, norm_eps,
       route_norm, weights.data_ptr<float>(), ids.data_ptr<int32_t>());

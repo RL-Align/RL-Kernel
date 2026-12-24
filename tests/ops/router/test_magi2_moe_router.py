@@ -421,6 +421,28 @@ def test_cuda_topk_matches_golden_ties_and_batch_invariance(experts: int, seq_le
 
 
 @_cuda_only
+def test_cuda_topk_high24_collision_falls_back_to_exact() -> None:
+    from rl_engine.kernels.ops.cuda.router.magi2_moe_router import route_topk_cuda
+
+    # Equal logits make sigmoid == 0.5; the biases place five experts in distinct
+    # 24-bit key prefixes and two at the cutoff in the same prefix. The lower-id
+    # expert has the smaller full key, so the 24-bit fast path must fall back to
+    # the exact comparator to select the ground-truth id and weights.
+    logits = torch.zeros(1, 1, 256, device="cuda")
+    block = 2.0**-16
+    ulp = 2.0**-24
+    bias = torch.full((1, 256), -10.0 * block, device="cuda", dtype=torch.float32)
+    bias[0, 0:5] = torch.tensor([5 * block, 4 * block, 3 * block, 2 * block, block], device="cuda")
+    bias[0, 5] = 2 * ulp
+    bias[0, 6] = ulp
+    weights, ids = route_topk_cuda(logits, bias)
+    ref_weights, ref_ids = route_topk(logits, bias)
+    assert torch.equal(ids, ref_ids)
+    assert _same_bits(weights, ref_weights)
+    assert ids[0, 0].tolist() == [0, 1, 2, 3, 4, 5]
+
+
+@_cuda_only
 @pytest.mark.parametrize("experts", [16, 256])
 def test_cuda_backward_logits_matches_golden(experts: int) -> None:
     from rl_engine.kernels.ops.cuda.router.magi2_moe_router import (
