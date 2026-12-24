@@ -133,7 +133,7 @@ Triton caches for concurrent compiler processes.
 
 ```bash
 export PYTHONPATH="$PWD:$PYTHONPATH"
-python -m pytest -q tests/models/muse_glimmer/test_kv_head_replication*.py tests/ops/attention/test_*gated_attention*.py
+python -m pytest -q tests/models/muse_glimmer/test_kv_head_replication.py tests/distributed/tp/test_kv_head_layout_tp.py tests/ops/attention/test_*gated_attention*.py
 runner=tools/validation/models/museglimmer_kv_tp.py
 for n in 1 2 4 8
 do
