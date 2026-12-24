@@ -47,8 +47,8 @@ OTHER = {"video": "audio", "audio": "video"}
 SCALES = {"timestep_scale": 1000, "av_gate_scale": 1}
 # Unequal, because equal sigmas hide a gate that reads the wrong stream.
 SIGMAS = {"video": 0.725, "audio": 0.421875}
-# With these sigmas mask * (sigma * 1000) gives other rows than (mask * sigma) * 1000, on the CPU
-# and on the approved GPU. Many other values do not show the order.
+# With these sigmas mask * (sigma * 1000) is another FP32 timestep than (mask * sigma) * 1000. For
+# most masks the BF16 sinusoid hides that. For this one the live comparison can show it too.
 ORDER_MASK = 0.454
 ROW_COUNTS = {"block": 9, "prompt": 2, "output": 2, "av": 5}
 # Where the values of a site come from: the learned table, the field of ``StreamModulation``, and
@@ -423,8 +423,10 @@ def test_wrong_timesteps_fail_the_embedding(device, monkeypatch, stream):
 
 
 @every_stream
-def test_streams_use_the_right_sigma(device, stream):
+def test_streams_use_the_right_sigma(monkeypatch, device, stream):
     """Two samples with different sigmas. Only the gate uses the sigma of the other stream."""
+    seen, sinusoid = [], adaln._sinusoid
+    monkeypatch.setattr(adaln, "_sinusoid", lambda t, dtype: seen.append(t) or sinusoid(t, dtype))
     right = _stream(stream, device, (ORDER_MASK,), (0.0, ORDER_MASK))
     own, other = (_sigma(x, x / 2, device=device) for x in (SIGMAS[stream], SIGMAS[OTHER[stream]]))
     values, embedders = _sigma(0, ORDER_MASK, device=device), _embedders(stream, device)
@@ -433,8 +435,8 @@ def test_streams_use_the_right_sigma(device, stream):
     ]
     timesteps = _timesteps("block", values, own, other)
     assert _same_bits(timesteps[right.index], tokens * own[:, None] * 1000)
-    other_order = (values * (own[:, None] * 1000)).flatten()
-    assert not _same_bits(right.block, adaln._embed(other_order, embedders.block)[0])
+    assert _same_bits(torch.cat(seen[:4]), timesteps)  # ``block`` comes first, one row per call
+    assert not _same_bits(timesteps, (values * (own[:, None] * 1000)).flatten())
     for field in ("block", "av_scale_shift", "av_gate", "prompt"):
         embedder, rows = getattr(embedders, field), getattr(right, field)
         assert _same_bits(rows, adaln._embed(_timesteps(field, values, own, other), embedder)[0])
@@ -532,6 +534,11 @@ def test_wrong_masks_embedders_and_scales_are_rejected():
 
         bad = (0, -1, float("nan"), float("inf"), None, True)
         _rejects(f"{name} must be a positive number", prepare, *bad)
+    parts = [{key: x.to("meta") for key, x in vars(part).items()} for part in vars(good).values()]
+    call = partial(prepare_stream, StreamEmbedders(*(TimestepEmbedder(**part) for part in parts)))
+    sigmas = dict.fromkeys(("sigma", "other_sigma"), _sigma(0.7).to("meta"))
+    message = "^tokens.values must be .* on meta"
+    _rejects(message, lambda tokens: call(tokens, **sigmas, **SCALES), compact_mask(mask))
 
 
 # --- shift, scale and gate ---------------------------------------------------------------------
