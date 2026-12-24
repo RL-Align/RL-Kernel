@@ -91,8 +91,9 @@ def _char_ids(text: str, max_length: int, *, offset: int = 1) -> tuple[list[int]
 
 
 class _FakeQwenTokenizer:
-    def __init__(self, *, padded_mask: bool = True) -> None:
+    def __init__(self, *, padded_mask: bool = True, padding_side: str = "right") -> None:
         self.padded_mask = padded_mask
+        self.padding_side = padding_side
         self.calls: list[dict[str, Any]] = []
 
     def __call__(
@@ -133,7 +134,8 @@ class _FakeQwenTokenizer:
 
 
 class _FakeClipTokenizer:
-    def __init__(self) -> None:
+    def __init__(self, *, padding_side: str = "right") -> None:
+        self.padding_side = padding_side
         self.calls: list[dict[str, Any]] = []
 
     def __call__(
@@ -266,13 +268,15 @@ class _Fakes:
 def _make_fakes(
     *,
     padded_mask: bool = True,
+    qwen_padding_side: str = "right",
+    clip_padding_side: str = "right",
     seed: int = 0,
     device: torch.device | str = "cpu",
 ) -> _Fakes:
     return _Fakes(
-        qwen_tokenizer=_FakeQwenTokenizer(padded_mask=padded_mask),
+        qwen_tokenizer=_FakeQwenTokenizer(padded_mask=padded_mask, padding_side=qwen_padding_side),
         qwen_encoder=_FakeQwenEncoder(seed=seed).to(device),
-        clip_tokenizer=_FakeClipTokenizer(),
+        clip_tokenizer=_FakeClipTokenizer(padding_side=clip_padding_side),
         clip_encoder=_FakeClipEncoder(seed=seed).to(device),
     )
 
@@ -304,6 +308,8 @@ def _assert_branch_equal(
     expect_tokens: bool | None = True,
 ) -> None:
     assert got.prompts == want.prompts
+    assert got.qwen_padding_side == want.qwen_padding_side
+    assert got.clip_padding_side == want.clip_padding_side
     _assert_tensors_close(got.prompt_embeds, want.prompt_embeds)
     _assert_tensors_close(got.pooled_prompt_embeds, want.pooled_prompt_embeds)
     if got.prompt_attention_mask is None or want.prompt_attention_mask is None:
@@ -509,6 +515,47 @@ def test_default_negative_prompt_substitution(negative_prompt):
     assert torch.equal(native.negative.qwen_input_ids[0], native.negative.qwen_input_ids[1])
     assert torch.equal(native.negative.prompt_input_ids, reference.negative.prompt_input_ids)
     assert not torch.equal(native.negative.qwen_input_ids[0], native.positive.qwen_input_ids[0])
+
+
+def test_padding_side_is_recorded_and_non_right_qwen_padding_is_rejected():
+    fakes = _make_fakes(seed=1)
+    native = encode_prompt_branch(["a prompt"], **fakes.kwargs())
+    reference = reference_get_prompt_embeds(["a prompt"], **_make_fakes(seed=1).kwargs())
+    assert native.qwen_padding_side == "right"
+    assert native.clip_padding_side == "right"
+    assert reference.qwen_padding_side == "right"
+    assert reference.clip_padding_side == "right"
+
+    left_fakes = _make_fakes(seed=1, qwen_padding_side="left")
+    with pytest.raises(TextConditioningError, match="right padding"):
+        encode_text_conditioning(["a prompt"], **left_fakes.kwargs())
+    with pytest.raises(TextConditioningError, match="right padding"):
+        reference_encode_text_conditioning(["a prompt"], **left_fakes.kwargs())
+    assert _call_counts(left_fakes) == (0, 0, 0, 0)
+
+    bad_side_fakes = _make_fakes(seed=1, qwen_padding_side="middle")
+    with pytest.raises(TextConditioningError, match="'left' or 'right'"):
+        encode_prompt_branch(["a prompt"], **bad_side_fakes.kwargs())
+
+    left_clip = encode_prompt_branch(
+        ["a prompt"], **_make_fakes(seed=1, clip_padding_side="left").kwargs()
+    )
+    assert left_clip.clip_padding_side == "left"
+
+
+def test_list_with_empty_string_negative_prompt_is_not_replaced():
+    prompts = ["first prompt", "second prompt"]
+    for negative_prompt, expected in (([""], ("", "")), (["", "neg prompt"], ("", "neg prompt"))):
+        native, reference, native_fakes, _ = _encode_pair(prompts, negative_prompt, seed=6)
+        _assert_outputs_equal(native, reference)
+        assert native.negative is not None
+        assert native.negative.prompts == expected
+        assert native.negative.prompts == reference.negative.prompts
+        assert native_fakes.qwen_tokenizer.calls[1]["text"] == [
+            PROMPT_TEMPLATE.format(item) for item in expected
+        ]
+        assert native_fakes.clip_tokenizer.calls[1]["prompt"] == list(expected)
+        assert DEFAULT_NEGATIVE_PROMPT not in native.negative.prompts
 
 
 def test_negative_prompt_broadcast_and_ordering():

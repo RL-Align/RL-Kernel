@@ -473,6 +473,21 @@ def _extract_clip_pooled(
     return pooled
 
 
+def _record_padding_side(tokenizer: Any, name: str, *, require_right: bool = False) -> str:
+    padding_side = getattr(tokenizer, "padding_side", "right")
+    _require(
+        isinstance(padding_side, str) and padding_side in {"left", "right"},
+        f"{name} tokenizer padding_side must be 'left' or 'right', got {padding_side!r}",
+    )
+    if require_right:
+        _require(
+            padding_side == "right",
+            f"{name} tokenizer must use right padding for the pinned crop/contract, "
+            f"got padding_side={padding_side!r}",
+        )
+    return padding_side
+
+
 def _call_tokenizer(tokenizer: Any, name: str, *args: Any, **kwargs: Any) -> Any:
     try:
         return tokenizer(*args, **kwargs)
@@ -510,6 +525,8 @@ class PromptBranch:
     clip_input_ids: torch.Tensor | None
     clip_attention_mask: torch.Tensor | None
     pooled_prompt_embeds: torch.Tensor
+    qwen_padding_side: str | None = None
+    clip_padding_side: str | None = None
 
     @property
     def prompt_input_ids(self) -> torch.Tensor | None:
@@ -598,6 +615,8 @@ def encode_prompt_branch(
         clip_encoder=clip_encoder,
     )
     resolved_device = _resolve_device(device, (qwen_encoder, clip_encoder))
+    qwen_padding_side = _record_padding_side(qwen_tokenizer, "Qwen", require_right=True)
+    clip_padding_side = _record_padding_side(clip_tokenizer, "CLIP")
 
     qwen_batch = _call_tokenizer(
         qwen_tokenizer,
@@ -663,6 +682,8 @@ def encode_prompt_branch(
         clip_input_ids=clip_input_ids,
         clip_attention_mask=clip_attention_mask,
         pooled_prompt_embeds=pooled_prompt_embeds,
+        qwen_padding_side=qwen_padding_side,
+        clip_padding_side=clip_padding_side,
     )
 
 
@@ -695,6 +716,8 @@ def reference_get_prompt_embeds(
         clip_encoder=clip_encoder,
     )
     resolved_device = _resolve_device(device, (qwen_encoder, clip_encoder))
+    qwen_padding_side = _record_padding_side(qwen_tokenizer, "Qwen", require_right=True)
+    clip_padding_side = _record_padding_side(clip_tokenizer, "CLIP")
 
     qwen_inputs = _call_tokenizer(
         qwen_tokenizer,
@@ -762,6 +785,8 @@ def reference_get_prompt_embeds(
         clip_input_ids=clip_input_ids,
         clip_attention_mask=clip_attention_mask,
         pooled_prompt_embeds=pooled_prompt_embeds,
+        qwen_padding_side=qwen_padding_side,
+        clip_padding_side=clip_padding_side,
     )
 
 
@@ -952,6 +977,8 @@ def _repeat_branch(
         clip_input_ids=repeat_tensor(branch.clip_input_ids),
         clip_attention_mask=repeat_tensor(branch.clip_attention_mask),
         pooled_prompt_embeds=cast_and_repeat(branch.pooled_prompt_embeds, target_dtype=dtype),
+        qwen_padding_side=branch.qwen_padding_side,
+        clip_padding_side=branch.clip_padding_side,
     )
 
 
@@ -1279,6 +1306,8 @@ def reference_encode_text_conditioning(
             pooled_prompt_embeds=branch.pooled_prompt_embeds.to(
                 device=resolved_device, dtype=dtype
             ).repeat_interleave(num_videos_per_prompt, dim=0),
+            qwen_padding_side=branch.qwen_padding_side,
+            clip_padding_side=branch.clip_padding_side,
         )
 
     positive_branch = finalize(positive_branch)
