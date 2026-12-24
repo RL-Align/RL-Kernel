@@ -21,9 +21,9 @@ def _is_sm90_or_newer(device: torch.device) -> bool:
         return False
 
 
-def _is_hopper(device: torch.device) -> bool:
+def _is_blackwell(device: torch.device) -> bool:
     try:
-        return torch.cuda.get_device_capability(device)[0] == 9
+        return torch.cuda.get_device_capability(device)[0] == 12
     except Exception:
         return False
 
@@ -47,7 +47,9 @@ def _probe_lm_head_kernel_runnable() -> None:
     except RuntimeError as exc:
         message = str(exc).lower()
         if "no kernel image" in message or "invalid device function" in message:
-            raise RuntimeError(f"lm_head_sm90 kernel is not runnable on this device ({device}): {exc}") from exc
+            raise RuntimeError(
+                f"lm_head_sm90 kernel is not runnable on this device ({device}): {exc}"
+            ) from exc
         raise
 
 
@@ -185,7 +187,7 @@ class SM90LMHeadOp:
         *,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if hidden.is_cuda and not _is_hopper(hidden.device) and hidden.dtype != torch.bfloat16:
+        if hidden.is_cuda and _is_blackwell(hidden.device) and hidden.dtype != torch.bfloat16:
             return self._native_non_hopper(hidden, weight, bias, False)
         return self._apply(hidden, weight, bias, False)
 
@@ -196,7 +198,7 @@ class SM90LMHeadOp:
         *,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if hidden.is_cuda and not _is_hopper(hidden.device) and hidden.dtype != torch.bfloat16:
+        if hidden.is_cuda and _is_blackwell(hidden.device) and hidden.dtype != torch.bfloat16:
             return self._native_non_hopper(hidden, weight, bias, True)
         return self._apply(hidden, weight, bias, True)
 
