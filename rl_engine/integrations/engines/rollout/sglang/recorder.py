@@ -41,10 +41,13 @@ def write_line(record: dict[str, Any]) -> None:
             f.write(json.dumps(record, sort_keys=True) + "\n")
 
 
-def record_forward(l1: Any, *, mode: str, rows: int, expected_layers: int, extra: dict[str, Any]) -> dict[str, Any]:
-    """Build, check and write one rollout forward-evidence record."""
+def record_forward(l1: Any, *, mode: str, rows: int, expected_layers: int, extra: dict[str, Any],
+                   lora_kw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build, check and write one rollout forward-evidence record (``lora_kw`` = the adapter
+    override the forward ran with)."""
     rec = l1.forward_evidence(
-        side="rollout", engine="sglang", mode=mode, rows=rows, base_sha256=extra.pop("base_sha256", None)
+        side="rollout", engine="sglang", mode=mode, rows=rows, base_sha256=extra.pop("base_sha256", None),
+        **(lora_kw or {}),
     )
     if not rec["fallback_free"] or rec["layers"] != expected_layers:
         raise RuntimeError(f"strict forward evidence incomplete: {rec['layers']} of {expected_layers} layers")

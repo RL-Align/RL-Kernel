@@ -97,7 +97,9 @@ class _StrictMuse:
             raise RuntimeError("strict Muse Glimmer serves text only: start with --language-model-only")
         source = _weight_source(_checkpoint_dir())
         self.rlk_source = source
-        self.rlk_variant = str(source.variant.name)
+        from rl_engine.models.muse_glimmer.workload import get_variant
+
+        self.rlk_variant = get_variant(source.variant).name
         self.rlk_config = MuseConfig.from_text_config(source.text_config, source.variant, layers=source.layers)
         if int(config.num_hidden_layers) != self.rlk_config.num_layers:
             raise RuntimeError("SGLang and L1 disagree on the layer count")
@@ -207,7 +209,12 @@ class _StrictMuse:
             # load: rebuild the views, which must still hold the same bytes
             self._rlk_bind_weights(same_base=self.rlk_views.base_sha256())
             l1 = self.rlk_l1
-        guards.check_forward(forward_batch, lora_enabled=self.rlk_lora_enabled, installed=l1.lora is not None)
+        adapter_id = guards.check_forward(
+            forward_batch, lora_enabled=self.rlk_lora_enabled,
+            installed_id=getattr(self, "rlk_lora_id", None) if l1.lora is not None else None,
+        )
+        # a base batch on a LoRA server runs with the adapters off (L1 ``lora=None``)
+        lora_kw = {} if adapter_id is not None or not self.rlk_lora_enabled else {"lora": None}
         cfg = self.rlk_config
         kv = SGLangPagedKV(
             forward_batch,
@@ -218,7 +225,7 @@ class _StrictMuse:
         )
         if env.check_slots() and not torch.equal(positions.to(torch.int64), kv.layout.positions):
             raise RuntimeError("SGLang positions disagree with the strict layout")
-        hidden = l1.forward_paged(input_ids, kv.layout, kv.step_kv)
+        hidden = l1.forward_paged(input_ids, kv.layout, kv.step_kv, **lora_kw)
         if kv.mode == "DECODE":
             mode = "decode"
         elif any(r.prefix_len for r in kv.requests):
@@ -226,7 +233,7 @@ class _StrictMuse:
         else:
             mode = "prefill"
         recorder.record_forward(
-            l1, mode=mode, rows=kv.num_rows, expected_layers=cfg.num_layers,
+            l1, mode=mode, rows=kv.num_rows, expected_layers=cfg.num_layers, lora_kw=lora_kw,
             extra={
                 "base_sha256": self.rlk_views.base_sha256(),
                 "contract": self.rlk_contract,
@@ -235,6 +242,7 @@ class _StrictMuse:
                 "strict_marker": True,
                 "api": self.rlk_api,
                 "requests": len(kv.requests),
+                "adapter_id": adapter_id,
             },
         )
         return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)

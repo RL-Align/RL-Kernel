@@ -33,6 +33,8 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
 PY = sys.executable
 STRICT_FLAGS = [
     "--tp-size", "1", "--language-model-only", "--dtype", "bfloat16", "--kv-cache-dtype", "bfloat16",
@@ -67,7 +69,7 @@ def start_server(cut: str, port: int, mode: str, log: Path, readback: str, extra
     argv = [PY, "-m", "sglang.launch_server", "--model-path", cut, "--host", "127.0.0.1", "--port", str(port),
             "--tokenizer-path", str(TOKENIZERS[cut_variant(cut)]),
             "--log-level", "info", *STRICT_FLAGS, "--context-length", "40960", "--chunked-prefill-size", "512",
-            "--mem-fraction-static", "0.6", *extra_args]
+            "--mem-fraction-static", "0.6", "--skip-server-warmup", *extra_args]
     f = open(log, "w")
     f.write("argv: " + " ".join(argv) + "\n")
     f.flush()
@@ -493,7 +495,7 @@ def cmd_job(a) -> int:
                 ph["status"] = "PASS(negative control: mismatches>0)" if ok else "FAIL(native matched)"
             verdicts.append(ok)
             print(f"[job] {ptag}: {ph['status']} total={t}", flush=True)
-        if a.lora_session:
+        if a.lora_session and a.mode == "strict":
             installs = report["readback"]["lora_installs"]
             want = [report["adapters"]["v1"], report["adapters"]["v2"]]
             got = [(i["streamed_sha256"], i["slot_sha256"]) for i in installs]

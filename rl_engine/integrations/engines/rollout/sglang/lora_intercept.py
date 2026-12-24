@@ -81,6 +81,7 @@ def install(mode: str) -> None:
         ref = self.require_registered(lora_name)
         peft = dict(self.configs[ref.lora_id].hf_config)
         strict_install(model, lora_name, dict(tensors), peft)
+        model.rlk_lora_id = ref.lora_id
         return result
 
     LoRAManager.apply_streamed_adapter = apply_streamed_adapter

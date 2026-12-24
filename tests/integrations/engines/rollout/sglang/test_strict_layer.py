@@ -114,10 +114,11 @@ def test_server_args_guard():
 @needs_sglang
 def test_request_guard():
     def req(**kw):
-        p = dict(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.0, frequency_penalty=0.0,
+        p = dict(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.0, max_new_tokens=16, frequency_penalty=0.0,
                  presence_penalty=0.0, repetition_penalty=1.0, logit_bias=None, json_schema=None,
                  regex=None, ebnf=None, structural_tag=None, custom_params=None, watermark=None)
-        r = dict(rid="r", top_logprobs_num=0, token_ids_logprob=None, return_hidden_states=False)
+        r = dict(rid="r", top_logprobs_num=0, token_ids_logprob=None, return_hidden_states=False,
+                 origin_input_ids=[1, 2], return_logprob=True)
         for k, v in kw.items():
             (p if k in p else r)[k] = v
         return SimpleNamespace(sampling_params=SimpleNamespace(**p), **r)
@@ -128,20 +129,37 @@ def test_request_guard():
                 dict(top_logprobs_num=5), dict(return_hidden_states=True)):
         with pytest.raises(StrictServingError):
             guards.check_request(req(**bad))
+    # a tokenizer-minted liveness probe (greedy, 1 token on [0], no logprobs) is admitted ...
+    probe = dict(rid="HEALTH_CHECK_abc", temperature=1.0, top_k=1, origin_input_ids=[0], max_new_tokens=1,
+                 return_logprob=False)
+    n = guards.HEALTH_CHECKS["admitted"]
+    guards.check_request(req(**probe))
+    assert guards.HEALTH_CHECKS["admitted"] == n + 1
+    # ... but nothing that only borrows its rid prefix
+    for bad in (dict(origin_input_ids=[5, 6]), dict(max_new_tokens=64), dict(return_logprob=True)):
+        with pytest.raises(StrictServingError):
+            guards.check_request(req(**(probe | bad)))
 
 
 def test_forward_guard_adapters():
     fb = SimpleNamespace(forward_mode=SimpleNamespace(name="EXTEND"), lora_ids=None)
-    assert guards.check_forward(fb, lora_enabled=False, installed=False) is None
+    assert guards.check_forward(fb, lora_enabled=False, installed_id=None) is None
     with pytest.raises(NotImplementedError):
-        guards.check_forward(SimpleNamespace(forward_mode=SimpleNamespace(name="MIXED")), lora_enabled=False, installed=False)
+        guards.check_forward(SimpleNamespace(forward_mode=SimpleNamespace(name="MIXED")), lora_enabled=False,
+                             installed_id=None)
     fb.lora_ids = ["a", "b"]
     with pytest.raises(RuntimeError, match="mixed adapter ids"):
-        guards.check_forward(fb, lora_enabled=True, installed=True)
+        guards.check_forward(fb, lora_enabled=True, installed_id="a")
+    with pytest.raises(RuntimeError, match="without LoRA"):
+        guards.check_forward(fb, lora_enabled=False, installed_id=None)
     fb.lora_ids = ["a", "a"]
     with pytest.raises(RuntimeError, match="no adapter installed"):
-        guards.check_forward(fb, lora_enabled=True, installed=False)
-    assert guards.check_forward(fb, lora_enabled=True, installed=True) == "a"
+        guards.check_forward(fb, lora_enabled=True, installed_id=None)
+    with pytest.raises(RuntimeError, match="not the installed"):
+        guards.check_forward(fb, lora_enabled=True, installed_id="b")
+    assert guards.check_forward(fb, lora_enabled=True, installed_id="a") == "a"
+    fb.lora_ids = [None, None]  # base batch (e.g. /health_generate) on a LoRA server
+    assert guards.check_forward(fb, lora_enabled=True, installed_id="a") is None
 
 
 # ------------------------------------------------------------------------------------ names / views

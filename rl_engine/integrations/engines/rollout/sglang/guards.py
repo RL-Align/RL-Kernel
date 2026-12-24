@@ -94,6 +94,9 @@ def check_request(req: Any) -> None:
     sampling, which is the only policy the reported logprob describes)."""
     p = req.sampling_params
     bad = []
+    if _is_health_check(req) and _health_check_ok(req):
+        HEALTH_CHECKS["admitted"] += 1
+        return
     if float(p.temperature) != 1.0:
         bad.append(f"temperature={p.temperature}")
     if float(p.top_p) != 1.0:
@@ -128,6 +131,29 @@ def check_request(req: Any) -> None:
         )
 
 
+HEALTH_CHECKS = {"admitted": 0}
+
+
+def _is_health_check(req: Any) -> bool:
+    """A liveness probe the tokenizer manager minted ([SM] ``constants.is_health_check_request``,
+    ``entrypoints/http_server.py:health_generate``; the manager admits the prefix only on a rid
+    it created). It is greedy (``temperature=0`` -> ``top_k=1``), one token on ``input_ids=[0]``,
+    and its output never reaches a client: it still runs the strict forward."""
+    from sglang.srt.constants import is_health_check_request
+
+    return is_health_check_request(getattr(req, "rid", None))
+
+
+def _health_check_ok(req: Any) -> bool:
+    p = req.sampling_params
+    return (
+        list(getattr(req, "origin_input_ids", []) or []) == [0]
+        and int(p.max_new_tokens) == 1
+        and not getattr(req, "return_logprob", False)
+        and int(p.top_k) == 1
+    )
+
+
 def check_requests(reqs: Sequence[Any]) -> None:
     for req in reqs:
         check_request(req)
@@ -140,8 +166,10 @@ def forward_mode_name(forward_batch: Any) -> str:
     return name
 
 
-def check_forward(forward_batch: Any, *, lora_enabled: bool, installed: bool) -> str | None:
-    """Per forward: the mode, and the one adapter id of the batch (``None`` without LoRA)."""
+def check_forward(forward_batch: Any, *, lora_enabled: bool, installed_id: str | None) -> str | None:
+    """Per forward: the mode, and the one adapter id of the batch. ``None`` = a base batch (no
+    LoRA on the server, or only base requests such as Miles' ``/health_generate``), served with
+    the adapters off; an adapter batch must name the adapter installed in the strict slots."""
     forward_mode_name(forward_batch)
     if getattr(forward_batch, "out_cache_loc_is_physical", True) is not True:
         raise RuntimeError("strict Muse Glimmer needs physical out_cache_loc")
@@ -155,7 +183,9 @@ def check_forward(forward_batch: Any, *, lora_enabled: bool, installed: bool) ->
         raise RuntimeError(f"strict Muse Glimmer: mixed adapter ids in one batch {sorted(map(str, uniq))}")
     (only,) = uniq
     if only is None:
-        raise RuntimeError("strict Muse Glimmer with LoRA on: request without an adapter id")
-    if not installed:
+        return None
+    if installed_id is None:
         raise RuntimeError("strict Muse Glimmer: no adapter installed in the strict slots yet")
+    if only != installed_id:
+        raise RuntimeError(f"strict Muse Glimmer: batch adapter {only!r} is not the installed {installed_id!r}")
     return only
