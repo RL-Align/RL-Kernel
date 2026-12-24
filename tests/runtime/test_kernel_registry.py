@@ -218,8 +218,17 @@ def test_ambiguous_workload_declarations_are_rejected():
     catalog = registry_module.kernel_registry.semantic
     desc = catalog.backend_descriptor("selected_logprob", "rlkernel.reference_logp")
     aliases = {"gpu": {}, "cuda": {}}
+    npu_aliases = {"npu": {}, "ascend": {}}
     invalid = {"cpu": {"shapes": ((True, 2, 17),)}}
+    invalid_phase = {"npu": {"phases": ("unknown_phase",)}}
+    invalid_dir = {"npu": {"directions": ("sideways",)}}
     with pytest.raises(ValueError, match="duplicate validated_workloads device 'cuda'"):
         replace(desc, determinism_or_alignment_properties={"validated_workloads": aliases})
+    with pytest.raises(ValueError, match="duplicate validated_workloads device 'npu'"):
+        replace(desc, determinism_or_alignment_properties={"validated_workloads": npu_aliases})
     with pytest.raises(ValueError, match="shapes"):
         replace(desc, determinism_or_alignment_properties={"validated_workloads": invalid})
+    with pytest.raises(ValueError, match="phases"):
+        replace(desc, determinism_or_alignment_properties={"validated_workloads": invalid_phase})
+    with pytest.raises(ValueError, match="directions"):
+        replace(desc, determinism_or_alignment_properties={"validated_workloads": invalid_dir})

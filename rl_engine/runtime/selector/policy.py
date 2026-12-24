@@ -26,13 +26,12 @@ from rl_engine.runtime.semantic_registry import (
     _freeze,
     _json_value,
     _JsonRecord,
-    _normalize_device,
+    evaluate_workload_decisions,
 )
 
 SELECTION_DECISION_SCHEMA_VERSION = "rlkernel.runtime.selector.decision.v1"
 
 _CONTRACT_ID_KEY = "numerical_contract_id"
-_VALIDATED_WORKLOADS_KEY = "validated_workloads"
 _WORKSPACE_BYTES_KEY = "workspace_bytes"
 
 _TARGET_BY_PHASE: dict[ExecutionPhase, str] = {
@@ -165,43 +164,58 @@ class _Choice(NamedTuple):
     reason: str
 
 
-def _outside_domain(allowed: Any, value: Any) -> bool:
-    """Membership is exact: a validated entry is one value, never a per-element pattern."""
-    if isinstance(allowed, str):
-        return allowed not in {"*", "any"}
-    if not isinstance(allowed, (set, frozenset, tuple, list)):
-        return True
-    return value not in allowed
+def _normalize_optional_direction(direction: str | Enum | None) -> str | None:
+    if direction is None:
+        return None
+    val = direction.value if isinstance(direction, Enum) else direction
+    if not isinstance(val, str) or val.strip().lower() not in {
+        "forward",
+        "forward_backward",
+        "backward",
+    }:
+        raise ValueError(f"unsupported direction {direction!r}")
+    return val.strip().lower()
+
+
+def check_direction_compatibility(
+    cache_direction: str | Enum | None, workload_direction: str | Enum | None
+) -> str | None:
+    """Reconcile a selector/cache direction with requirements.workload.effective_direction."""
+    c_dir = _normalize_optional_direction(cache_direction)
+    w_dir = _normalize_optional_direction(workload_direction)
+    if c_dir is None:
+        return w_dir
+    if w_dir is None:
+        return c_dir
+    if (c_dir == "backward" and w_dir == "forward") or (
+        c_dir == "forward" and w_dir == "backward"
+    ):
+        raise ValueError(
+            f"direction {c_dir!r} conflicts with requirements.workload direction {w_dir!r}"
+        )
+    return w_dir
 
 
 def _workload_rejection(
-    workload: OperatorWorkloadKey, descriptor: OperatorBackendDescriptor
+    workload: OperatorWorkloadKey,
+    descriptor: OperatorBackendDescriptor,
+    *,
+    direction: str | None = None,
 ) -> str | None:
-    properties = descriptor.determinism_or_alignment_properties
-    contract = properties.get(_CONTRACT_ID_KEY)
-    if contract is None:
-        return f"descriptor declares no {_CONTRACT_ID_KEY}"
-    if contract != workload.numerical_contract_id:
-        return f"contract {contract!r} != {workload.numerical_contract_id!r}"
-    raw_workloads = properties.get(_VALIDATED_WORKLOADS_KEY)
-    if not isinstance(raw_workloads, Mapping):
-        return "descriptor has no validated_workloads mapping"
-    normalized_domains = {_normalize_device(k): v for k, v in raw_workloads.items()}
-    domain = normalized_domains.get(workload.device_type, normalized_domains.get("*"))
-    if not isinstance(domain, Mapping):
-        return f"device_type: {workload.device_type!r} has no validated workload domain"
-    for dimension, value in (
-        ("phases", workload.phase.value),
-        ("layouts", workload.layout),
-        ("shapes", workload.shape),
-        ("expert_token_counts", workload.expert_token_counts),
-        ("speculative_draft_len", workload.speculative_draft_len),
-    ):
-        # A declared domain must explicitly allow an absent optional value.
-        if value is None and dimension not in domain:
-            continue
-        if _outside_domain(domain.get(dimension), value):
-            return f"{dimension}: {value!r} is outside the validated workload domain"
+    decisions = evaluate_workload_decisions(
+        device=workload.device_type,
+        descriptor=descriptor,
+        shape=workload.shape,
+        layout=workload.layout,
+        phase=workload.phase.value,
+        direction=direction,
+        expert_token_counts=workload.expert_token_counts,
+        speculative_draft_len=workload.speculative_draft_len,
+        expected_contract_id=workload.numerical_contract_id,
+    )
+    for decision in decisions:
+        if not decision.passed:
+            return f"{decision.capability}: {decision.requested!r} ({decision.reason})"
     return None
 
 
@@ -239,7 +253,9 @@ def _checked_target(
     workload: OperatorWorkloadKey,
     requirements: OperatorRequirements,
     policy: SelectionPolicy,
-) -> str:
+    *,
+    direction: str | Enum | None = None,
+) -> tuple[str, str | None]:
     """Reject internally inconsistent requests before any candidate is resolved."""
     if workload.phase is not policy.phase:
         raise ValueError(f"workload phase {workload.phase} != policy phase {policy.phase}")
@@ -252,10 +268,34 @@ def _checked_target(
         raise ValueError(
             "workload and requirements must agree on device, dtype, topology, and contract"
         )
+    req_wl = requirements.workload
+    resolved_dir = check_direction_compatibility(
+        direction, req_wl.effective_direction if req_wl is not None else None
+    )
+    if req_wl is not None:
+        if (
+            req_wl.shape != workload.shape
+            or req_wl.layout != workload.layout
+            or req_wl.expert_token_counts != workload.expert_token_counts
+            or req_wl.speculative_draft_len != workload.speculative_draft_len
+            or (req_wl.phase is not None and req_wl.phase != workload.phase.value)
+        ):
+            raise ValueError(
+                "requirements.workload must agree with OperatorWorkloadKey on shape, layout, "
+                "phase, expert_token_counts, and speculative_draft_len"
+            )
+        if (
+            req_wl.max_workspace_bytes is not None
+            and policy.max_workspace_bytes is not None
+            and req_wl.max_workspace_bytes != policy.max_workspace_bytes
+        ):
+            raise ValueError(
+                "requirements.workload.max_workspace_bytes must match policy.max_workspace_bytes"
+            )
     target = _TARGET_BY_PHASE.get(policy.phase)
     if target is None:
         raise ValueError(f"unsupported execution phase {policy.phase!r}")
-    return target
+    return target, resolved_dir
 
 
 def _workspace_score(
@@ -363,6 +403,8 @@ class OperatorSelector:
         policy: SelectionPolicy,
         target: str,
         requested: Sequence[str] | None,
+        *,
+        direction: str | None = None,
     ) -> tuple[
         dict[str, OperatorResolution],
         dict[str, OperatorPerformanceRecord],
@@ -396,7 +438,7 @@ class OperatorSelector:
                 )
                 continue
 
-            reason = _workload_rejection(workload, descriptor)
+            reason = _workload_rejection(workload, descriptor, direction=direction)
             if reason is not None:
                 rejected.append(CandidateRejection(backend_id, "workload", reason))
                 continue
@@ -429,10 +471,13 @@ class OperatorSelector:
         requirements: OperatorRequirements,
         policy: SelectionPolicy,
         candidate_backends: Sequence[str] | None = None,
+        direction: str | Enum | None = None,
     ) -> SelectionDecision:
-        target = _checked_target(workload, requirements, policy)
+        target, resolved_dir = _checked_target(
+            workload, requirements, policy, direction=direction
+        )
         eligible, measurements, rejected = self._eligible(
-            workload, requirements, policy, target, candidate_backends
+            workload, requirements, policy, target, candidate_backends, direction=resolved_dir
         )
         if not eligible:
             raise OperatorSelectionError(

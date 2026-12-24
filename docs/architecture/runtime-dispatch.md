@@ -50,23 +50,65 @@ resolution = kernel_registry.semantic.session().resolve(
 ```
 
 Declare each device once under `validated_workloads`. The registry treats `gpu` and
-`cuda` as the same device. Shapes and expert counts match as whole, ordered tuples.
+`cuda` as the same device, and normalizes `ascend`, `ascend:<id>`, `npu:<id>`, and
+`npu` to `npu` (rejecting duplicate device aliases such as `{"npu": ..., "ascend": ...}`).
+Shapes and expert counts match as whole, ordered tuples.
+Optional `phase` (`train`, `prefill`, `decode`, `verify`) and `direction`
+(`forward`, `forward_backward`, `backward`) / `requires_grad` filters on
+`WorkloadRequirements` are omitted from `to_dict()` when unset; when set, they are
+checked against `validated_workloads[device]["phases"]` and `["directions"]` and fail
+closed if undeclared or unsupported.
 An undeclared optional dimension accepts only `None`. A concrete value such as
 `speculative_draft_len=0` requires an explicit match or a wildcard (`*` or `any`).
 If a backend constrains an optional dimension, its domain must allow `None` for a
 request that omits it. A budget requires a known workspace bound at or below the
 limit. Rejections appear in `OperatorResolutionError.trace.capability_decisions`.
+`OperatorSelector` shares the same `evaluate_workload_decisions` helper and validates
+consistency between `OperatorRequirements.workload` and `OperatorWorkloadKey`.
 
 With workload checks enabled, reference LogP accepts only contiguous CPU and CUDA
 inputs with one of seven `[batch, tokens, vocab]` shapes. These are `(1, 2, 17)`,
 `(2, 16, 257)`, `(3, 7, 1025)`, `(4, 128, 4096)`, `(1, 1, 151936)`, `(1, 4, 151936)`
 and `(4, 27, 151936)`. The `train`, `prefill` and
-`decode` tags record validation coverage for phase-aware selection. Direct lookup
-checks the execution target and does not enforce phase tags.
+`decode` tags record validation coverage for phase-aware selection; direct lookup
+enforces them when `WorkloadRequirements.phase` is supplied.
 The static bound covers four FP32 buffers at the largest declared shape, including
 backward. It overestimates smaller inputs and excludes caller-owned inputs and
-allocator overhead. ROCm, Ascend, sharded vocabularies and speculative decoding
-remain outside this validation scope.
+allocator overhead. ROCm, sharded vocabularies and speculative decoding
+remain outside `rlkernel.reference_logp`'s validation scope.
+
+## Ascend NPU capability registration and strict filtering
+
+Ascend NPU Dense operators (`selected_logprob`, `linear_logprob`, `det_gemm`,
+`sampling`, `chunked_grpo`, `embedding`, `lm_head`, `rmsnorm`, `rope`, `swiglu`,
+`silu`, and `attention`) are registered in `kernel_registry.semantic` with explicit
+`numerical_contract_id`, `implementation_kind`, `validated_workloads["npu"]`
+(including `phases`, `directions`, `layouts`, and `shapes`), conservative static
+`workspace_bytes`, and `platform_capabilities` (`PlatformCapabilities` checks from
+`rl_engine.platforms.capabilities`).
+
+- Use `session.filter_candidates(...)` to inspect every candidate's inclusion/exclusion
+  reasons, or `session.resolve_best(...)` to select a strictly qualified candidate
+  and fail closed with complete per-candidate reasons if none qualifies.
+- Use `session.execute_verified(resolution, instance, ...)` (or `OperatorBridge.execute_verified`)
+  to audit actual runtime execution:
+  - Enforces an explicit descriptor `allowed_methods` allowlist (defaulting to `("__call__",)`)
+    and verifies class-owned bound-method ownership before invoking the callable.
+  - Validates runtime input tensor device, floating dtypes, declared `workload.shape`, and
+    contiguity against `resolution.requirements` before invocation.
+  - Serializes per-instance telemetry reset, invocation, and inspection under a per-instance
+    `RLock`, requiring a fresh per-invocation `last_run` record unless the descriptor explicitly
+    declares `execution_audit="fail_closed_native"`.
+  - Validates returned output provenance (tensor structure/device/dtype/shape/contiguity)
+    against the descriptor's `output_contract` (defaulting to `"same_as_input"`).
+  - Fails closed with `OperatorExecutionError` (with attached `OperatorExecutionInspection`)
+    on any input, method, telemetry, output, or exceptional-exit deviation (chaining the
+    original exception as `__cause__`).
+- Single-card Ascend 910B live verification (skipped cleanly on CPU-only hosts):
+
+```bash
+pytest -q tests/runtime/test_ascend_task30_capabilities.py -k TestAscendTask30LiveNPU
+```
 
 ## LogP Priority
 
