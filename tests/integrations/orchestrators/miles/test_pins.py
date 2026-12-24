@@ -56,3 +56,14 @@ def test_checkout_revision_reads_git_head(tmp_path):
     (tmp_path / ".git/refs/heads/release").write_text(pins.MILES_REVISION + "\n")
     assert pins.miles_checkout_revision(str(tmp_path)) == pins.MILES_REVISION
     assert pins.miles_checkout_revision(str(tmp_path / "none")) is None
+
+
+def test_hardware_manifest_matches_the_pins():
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[4]
+    m = json.loads((root / "configs/hardware/muse_glimmer_miles_h100.json").read_text())
+    assert m["schema"] == "rlk.hardware.miles.v1"
+    assert m["pins"] == {"miles": pins.MILES_REVISION, "sglang_miles": pins.SGLANG_REVISION, "torchtitan": pins.TORCHTITAN_REVISION}
+    assert m["packages"]["torch"] == pins.TORCH_VERSION and len(m["gpus"]) == 2
