@@ -8,8 +8,8 @@ Reference: Lightricks/LTX-2 at c3a7efb18256cba2d76cc32f5b47811d7c9ad642 (Apache-
 ``ltx_core/model/transformer``. The forward keeps the reference's order and cast points, because
 both change bits: FP32 up to the sinusoid, then each step rounds to the dtype of the weights.
 
-A token's timestep is its mask value times sigma. Each distinct timestep of a sample is embedded in
-a call of its own, with one row, because the bits of the BF16 linears depend on the number of rows.
+A token's timestep is its mask value times sigma. Each mask value of a sample is embedded in a call
+of its own, with one row, because the bits of the BF16 linears depend on the number of rows.
 So a token's values do not depend on other tokens or samples. The reference embeds all timesteps in
 one call: distinct ones in the pipeline, one per token in the trainer. The bits are equal if that
 call has one row.
@@ -17,18 +17,20 @@ call has one row.
 A WS1 tier (``docs/contracts/ws1-numerical-precision-standard.md``) applies to one operation on the
 inputs that it receives, for its value and its gradients. The embedding MLP, ``state_rms_norm`` and
 every gradient that sums over tokens are a *reduction*. The rest is *elementwise*; for the FP32
-cosine and sine, the input is the FP32 angle. No tier covers a chain of BF16 roundings, such as the
-whole embedding MLP or the way from sigma to a modulated tensor. So in BF16 each linear of the MLP
-is graded on the tensors that it received. Graded as one operation instead, the MLP's weight
-gradients had up to twice the allowed error, and those of one dense call, as in the reference, up to
-1.6 times.
+cosine and sine, the input is the FP32 angle. The way from sigma to a modulated tensor is not graded
+as one operation. In BF16 the tests hold the whole MLP to its tier with one timestep. With several,
+the gradients of its weights can miss it, in one dense call as in the reference too. So each linear
+is also graded on the tensors that it received.
 
 Two sums in the backward are added in FP32, in a fixed order, and rounded once: over the tokens of a
 modulation row, and over the calls of an embedder. In BF16 both can miss the tier. The first one,
-as in the reference, did so at 6,144 tokens, and the second one at 6 timesteps.
+as in the reference, did so at 6,144 tokens, and the second one at 6 timesteps. The sum over the
+blocks, which share the rows, is autograd's, in BF16.
 
 Not checked: the values of sigma, which needs a host sync per call, and whether a tensor of the
-right shape belongs to this step, stream and block. The ledger and row 08 cover those.
+right shape belongs to this step, stream and block. The ledger and row 08 cover those. Prompt values
+of one sample are accepted for several, which row 18 must bind. A forgotten prompt embedder is not
+detected, which rows 08 and 20 cover.
 """
 
 from __future__ import annotations
@@ -45,8 +47,8 @@ from rl_engine.ops.autograd.embedding import deterministic_embedding_grad_weight
 
 SINUSOID_WIDTH = 256
 MAX_PERIOD = 10000
-# Four guidance passes in one batch, with the four mask values of image conditioning.
-MAX_DISTINCT_TIMESTEPS = 16
+# Samples x mask values: four guidance passes in one batch, and four values for image conditioning.
+MAX_TIMESTEPS = 16
 # First row in the learned tables. A block table holds shift, scale and gate per site. An
 # audio-video table holds scale and shift per direction, and one gate in row 4.
 BLOCK_SITES = {"self_attention": 0, "feed_forward": 3, "text_query": 6}
@@ -77,11 +79,9 @@ def _check(name: str, value: Any, shape: tuple, dtype: Any = None, device: Any =
 
 
 def _require_limit(samples: int, values: int) -> None:
-    _require(
-        samples * values <= MAX_DISTINCT_TIMESTEPS,
-        f"at most {MAX_DISTINCT_TIMESTEPS} distinct timesteps per call, got {samples} samples x "
-        f"{values} mask values. Splitting the batch does not change the values",
-    )
+    hint = ". Splitting the batch does not change the values" if samples > 1 else ""
+    limit = f"at most {MAX_TIMESTEPS} samples x mask values per call"
+    _require(samples * values <= MAX_TIMESTEPS, f"{limit}, got {samples} x {values}{hint}")
 
 
 @dataclass(frozen=True)
@@ -101,6 +101,7 @@ class MaskTable:
         _check("index", index, (None, None), torch.int64, values.device)
         # NaN fails both comparisons.
         _require(bool(((values >= 0) & (values <= 1)).all()), "mask values must be in [0, 1]")
+        _require(len(values.unique()) == len(values), "mask values must be distinct")
         _require(bool(((index >= 0) & (index < len(values))).all()), "index is out of range")
 
 
@@ -142,6 +143,7 @@ class StreamEmbedders:
         first, last = self.block.weight_1, self.block.bias_3
         _check("block.weight_1", first, (None, SINUSOID_WIDTH))
         _check("block.bias_3", last, (None,))
+        _require(first.dtype in (torch.bfloat16, torch.float32), "embedders must be BF16 or FP32")
         width, like = len(first), (first.dtype, first.device)
         nine = len(last) == 9 * width
         _require(nine or self.prompt is None, "prompt must be None if block has no nine rows")

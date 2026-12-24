@@ -47,6 +47,9 @@ OTHER = {"video": "audio", "audio": "video"}
 SCALES = {"timestep_scale": 1000, "av_gate_scale": 1}
 # Unequal, because equal sigmas hide a gate that reads the wrong stream.
 SIGMAS = {"video": 0.725, "audio": 0.421875}
+# With these sigmas mask * (sigma * 1000) gives other rows than (mask * sigma) * 1000, on the CPU
+# and on the approved GPU. Many other values do not show the order.
+ORDER_MASK = 0.454
 ROW_COUNTS = {"block": 9, "prompt": 2, "output": 2, "av": 5}
 # Where the values of a site come from: the learned table, the field of ``StreamModulation``, and
 # the rows of the shift, the scale and the gate. Read from the pinned block, whose audio-video
@@ -312,8 +315,8 @@ def _grade_linears(linears):
 @every_stream
 @pytest.mark.parametrize("samples, count", [(1, 1), (1, 2), (2, 1), (1, 3), (2, 3), (4, 4)])
 def test_embedding_meets_its_tier(device, monkeypatch, stream, samples, count, dtype):
-    """The whole MLP in FP32, and each linear on what it received in BF16. No tier covers three BF16
-    roundings in a row, so the BF16 gradients of the whole MLP are only printed.
+    """The whole MLP is one reduction. With several timesteps its BF16 weight gradients can miss the
+    tier, in the reference too. They are only printed then, and each linear is graded as well.
     """
     values = (0.3, 0.126, 0.0, 1.0)[-count:]
     table, runs = compact_mask(_mask(4, *[values] * samples, device=device)), []
@@ -347,7 +350,7 @@ def test_embedding_meets_its_tier(device, monkeypatch, stream, samples, count, d
                 linears.append(ratios)
                 if i == 0 and len(sinusoid) > 1:
                     _check_wrong(f"{label} {field}", wrong)
-    _check(label, *runs, only="value" if dtype == BF16 else None)
+    _check(label, *runs, only="value" if dtype == BF16 and samples * count > 1 else None)
     if dtype == BF16:
         _check(f"{label}, per linear", *linears)
 
@@ -358,20 +361,26 @@ def test_gradients_of_the_calls_are_added_in_fp32(device, monkeypatch, stream):
     shows such a sum only for some inputs, so this compares the bits.
     """
     embedder, steps = _embedders(stream, device).block, torch.arange(1, 17, device=device) * 62.5
-    scale = torch.tensor([2.0**-9] * 8 + [1] + [2.0**-9] * 7, device=device, dtype=BF16)
-    scaled = _normal((16, len(embedder.bias_3)), 1, device) * scale[:, None]
+    n, small = len(embedder.bias_3), [2.0**-9] * 8 + [1] + [2.0**-9] * 7
+    # The calls of the second case are equal up to a factor. FP32 in call order gives 0, but the
+    # reversed order and FP64 give the gradient of the first call.
+    cases = [(steps, 16, small, [(BF16, 1), (BF16, -1)])]
+    cases += [(steps[:1].expand(3), 1, [1, 2.0**25, -(2.0**25)], [(FP32, -1), (torch.float64, 1)])]
 
     def added(terms, dtype):
         return reduce(torch.add, (term.to(dtype) for term in terms)).bfloat16()
 
-    rows, given = lambda **x: adaln._embed(steps, TimestepEmbedder(**x))[0], vars(embedder)
-    for x, _, _, g, _, _, *sums in _linears(monkeypatch, rows, given, scaled):
-        # Each product is exact in FP32 and rounded once, as in a BF16 call with one row.
-        products = [(b.float()[:, None] * a.float()).bfloat16() for a, b in zip(x, g)]
-        for actual, terms in zip(sums, (products, list(g))):
-            assert _same_bits(actual, added(terms, FP32))
-            for order in (terms, terms[::-1]):
-                assert (added(order, BF16) != actual).double().mean() > 0.2
+    for steps, count, scale, wrong in cases:
+        scaled = _normal((count, n), 1, device) * torch.tensor(scale).to(device, BF16)[:, None]
+        rows, given = lambda **x: adaln._embed(steps, TimestepEmbedder(**x))[0], vars(embedder)
+        for x, _, _, g, _, _, *sums in _linears(monkeypatch, rows, given, scaled):
+            # Each product is exact in FP32 and rounded once, as in a BF16 call with one row.
+            products = [(b.float()[:, None] * a.float()).bfloat16() for a, b in zip(x, g)]
+            for actual, terms in zip(sums, (products, list(g))):
+                assert _same_bits(actual, added(terms, FP32))
+                assert bool(actual.any()) == (count > 1)
+                for dtype, order in wrong:
+                    assert (added(terms[::order], dtype) != actual).double().mean() > 0.2
 
 
 @every_stream
@@ -416,12 +425,16 @@ def test_wrong_timesteps_fail_the_embedding(device, monkeypatch, stream):
 @every_stream
 def test_streams_use_the_right_sigma(device, stream):
     """Two samples with different sigmas. Only the gate uses the sigma of the other stream."""
-    right = _stream(stream, device, (1.0,), (0.0, 1.0))
+    right = _stream(stream, device, (ORDER_MASK,), (0.0, ORDER_MASK))
     own, other = (_sigma(x, x / 2, device=device) for x in (SIGMAS[stream], SIGMAS[OTHER[stream]]))
-    values, embedders = _sigma(0, 1, device=device), _embedders(stream, device)
-    tokens = _mask(SIZES[device][stream][1], (1.0,), (0.0, 1.0), device=device)[..., 0]
+    values, embedders = _sigma(0, ORDER_MASK, device=device), _embedders(stream, device)
+    tokens = _mask(SIZES[device][stream][1], (ORDER_MASK,), (0.0, ORDER_MASK), device=device)[
+        ..., 0
+    ]
     timesteps = _timesteps("block", values, own, other)
     assert _same_bits(timesteps[right.index], tokens * own[:, None] * 1000)
+    other_order = (values * (own[:, None] * 1000)).flatten()
+    assert not _same_bits(right.block, adaln._embed(other_order, embedders.block)[0])
     for field in ("block", "av_scale_shift", "av_gate", "prompt"):
         embedder, rows = getattr(embedders, field), getattr(right, field)
         assert _same_bits(rows, adaln._embed(_timesteps(field, values, own, other), embedder)[0])
@@ -473,7 +486,9 @@ def test_too_many_timesteps_are_rejected(monkeypatch, samples, values):
         tokens = compact_mask(torch.linspace(0, 1, shape[1])[None, :, None].repeat(shape[0], 1, 1))
         return prepare_stream(embedders, tokens, sigma=sigma, other_sigma=sigma, **SCALES)
 
-    _rejects("at most 16 distinct timesteps", prepare, (samples, values))
+    hint = "$" if samples == 1 else ". Splitting the batch does not change the values$"
+    message = f"^at most 16 samples x mask values per call, got {samples} x {values}{hint}"
+    _rejects(message, prepare, (samples, values))
     assert not calls
     assert all(len(prepare(shape).block) == 16 for shape in ((1, 16), (16, 1), (4, 4)))
     assert set(calls) == {1}  # one row per call
@@ -488,10 +503,12 @@ def test_wrong_masks_embedders_and_scales_are_rejected():
     MaskTable(values, index * 0)  # a table may hold a value that no token uses
     bad_values = (values.bfloat16(), values[None], values * 1.1, None)
     _rejects("values must be", lambda x: MaskTable(x, index), *bad_values)
+    _rejects("must be distinct", lambda x: MaskTable(x, index), values * 0)
     table = partial(MaskTable, values)
     _rejects("index must", table, index[0], index.int(), index[:, :0], None)
     _rejects("index is out of range", table, index + 1, index - 1)
-    good = _embedders("audio", "cpu")
+    good, wide = _embedders("audio", "cpu"), (torch.float64, torch.float16)
+    _rejects("must be BF16 or FP32", lambda dtype: _embedders("audio", "cpu", dtype), *wide)
     for name in ("block", "prompt"):
         every = vars(getattr(good, name))
         for key, x in every.items():
@@ -821,6 +838,7 @@ def _pinned_block(monkeypatch, device, samples, frozen=None, scales=SCALES, **fl
 
 CASES = {
     "plain": ([(1.0,)], {}),
+    "partial value": ([(ORDER_MASK,)], {}),
     "frozen audio": ([(1.0,)], {"frozen": "audio", "scales": {**SCALES, "av_gate_scale": 1000}}),
     "no prompt embedder": ([(1.0,)], {"prompt": False}),
     "no cross_attention_adaln": ([(1.0,)], {"cross": False}),
