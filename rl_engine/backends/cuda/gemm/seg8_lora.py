@@ -142,10 +142,10 @@ def lora_dx(g, s, p: LoraPrep, *, segments, ride="auto"):
 
 
 def _token_root(p, q):
-    """R(p, q, 8) over tokens (FP32), CM = 1."""
+    """R(p, q, 8) over tokens (FP32). The gen2/seg8 kernel (43061265 line) has no W multicast
+    (always CM = 1), so it takes no ``cluster_m``."""
 
-    return base.seg8_linear_forward(p, q, segments=seg8_contract.SEGMENTS, out_fp32=True,
-                                    cluster_m=1)
+    return base.seg8_linear_forward(p, q, segments=seg8_contract.SEGMENTS, out_fp32=True)
 
 
 def lora_grads(x, g, u, v, s, p: LoraPrep):

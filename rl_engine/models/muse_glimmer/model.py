@@ -48,8 +48,9 @@ from rl_engine.models.muse_glimmer.loader import (
     layer_cut_note,
     open_weight_source,
 )
-from rl_engine.models.muse_glimmer.lora import PROFILE as LORA_PROFILE
+from rl_engine.models.muse_glimmer import gen2_lora
 from rl_engine.models.muse_glimmer.lora import LoraFactors, MuseLayerLora, MuseLora, lora_delta
+from rl_engine.models.muse_glimmer.lora import lora_profile
 from rl_engine.models.muse_glimmer.paged import MuseLayerKV, MuseStepKV, MuseStepLayout
 from rl_engine.models.muse_glimmer.weight_sync import (
     muse_glimmer_shard_specs,
@@ -493,7 +494,9 @@ def _linear(
     tp: TPContext = TP1,
 ) -> Tensor:
     """[G] seam: every projection. A configured adapter adds its delta once; a fused base +
-    LoRA GEMM replaces this whole call."""
+    LoRA GEMM replaces this whole call (gen 2: ``gen2_lora``, contract seg8_lora_fp32_sm90.v1)."""
+    if lora is not None and gen2_lora.lora_active():
+        return gen2_lora.lora_linear(x, weight, lora, tp)
     y = fixed_leaf_linear(x, weight, backend=backend)
     if lora is None:
         return y
@@ -520,8 +523,14 @@ def attention_inputs(
     be, d = kernels.backend, kernels.config.head_dim
     t = u.shape[0]
     q = _linear(u, w_i.q_proj, be, _factors(lora_i, "self_attn.q_proj"), tp).view(t, -1, d)
-    k = _linear(u, w_i.k_proj, be, _factors(lora_i, "self_attn.k_proj"), tp).view(t, -1, d)
-    v = _linear(u, w_i.v_proj, be, _factors(lora_i, "self_attn.v_proj"), tp).view(t, -1, d)
+    lk, lv = _factors(lora_i, "self_attn.k_proj"), _factors(lora_i, "self_attn.v_proj")
+    if lk is not None and lv is not None and gen2_lora.lora_active():
+        # Gen 2: k and v as one 2-slice call (the dX reduction over N needs N % 512 == 0).
+        k, v = gen2_lora.lora_linear_pair(u, w_i.k_proj, w_i.v_proj, lk, lv, tp)
+        k, v = k.contiguous().view(t, -1, d), v.contiguous().view(t, -1, d)
+    else:
+        k = _linear(u, w_i.k_proj, be, lk, tp).view(t, -1, d)
+        v = _linear(u, w_i.v_proj, be, lv, tp).view(t, -1, d)
     gate = _linear(u, w_i.gate_proj, be)
     if w_i.kind == SLIDING_ATTENTION:
         q, k = qknorm_scaled_rope(
@@ -869,7 +878,7 @@ class MuseModel:
         ran = used is not None and any(layer is not None for layer in used)
         kernel_ids = self.kernel_ids
         if ran:
-            kernel_ids += (f"muse_glimmer.lora.{LORA_PROFILE}",)
+            kernel_ids += (f"muse_glimmer.lora.{lora_profile()}",)
             for key, own in (
                 ("adapter_sha256", getattr(used, "sha256", None)),
                 ("weight_version", getattr(used, "weight_version", None)),
