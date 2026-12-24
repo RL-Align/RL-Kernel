@@ -117,12 +117,10 @@ def to_markdown(rows, dev, cap):
 
 
 def _muse_time(op, x, weight, dy, warmup, iters, trace):
-    step = op
-    if dy is not None:
+    def train_step(a, w):
+        return torch.autograd.grad(op(a, w), (a, w), dy)
 
-        def step(a, w):
-            return torch.autograd.grad(op(a, w), (a, w), dy)
-
+    step = op if dy is None else train_step
     launches = []
     with torch.inference_mode(dy is None):
         elapsed = _time(step, x, weight, warmup, iters)

@@ -98,7 +98,9 @@ def _make_workload(op, gate, up, dy, mode):
     if mode == "forward_backward":
 
         def forward_backward():
-            torch.autograd.grad(op(gate=leaf_gate, up=leaf_up), (leaf_gate, leaf_up), grad_outputs=dy)
+            torch.autograd.grad(
+                op(gate=leaf_gate, up=leaf_up), (leaf_gate, leaf_up), grad_outputs=dy
+            )
 
         return forward_backward
 

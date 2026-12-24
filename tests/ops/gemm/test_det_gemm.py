@@ -28,8 +28,8 @@ except ModuleNotFoundError as exc:
         raise
     _HAS_TRITON = False
 else:
-    from rl_engine.backends.shared.triton.gemm import deterministic_gemm_triton
     from rl_engine.backends.shared.triton.gemm import det_gemm as triton_det_gemm
+    from rl_engine.backends.shared.triton.gemm import deterministic_gemm_triton
     from rl_engine.backends.shared.triton.gemm.det_gemm import (
         _DEFAULT_TREE_LEAF_CONFIG,
         _GFX942_QWEN_FORWARD_LEAF_CONFIGS,

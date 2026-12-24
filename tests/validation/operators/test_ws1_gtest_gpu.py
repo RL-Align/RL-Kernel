@@ -99,13 +99,20 @@ def test_qknorm_scaled_rope_gate(candidate, layer):
         pytest.skip("F2 NVIDIA gate requires SM80 or newer")
     _run(
         "tools/validation/operators/check_operator.py",
-        "--op", "qknorm_scaled_rope",
-        "--candidate", candidate,
-        "--f2-layer", layer,
-        "--device", "cuda",
-        "--dtype", "bf16",
-        "--batch", "2",
-        "--seq", "4",
+        "--op",
+        "qknorm_scaled_rope",
+        "--candidate",
+        candidate,
+        "--f2-layer",
+        layer,
+        "--device",
+        "cuda",
+        "--dtype",
+        "bf16",
+        "--batch",
+        "2",
+        "--seq",
+        "4",
         "--check-grad",
     )
 

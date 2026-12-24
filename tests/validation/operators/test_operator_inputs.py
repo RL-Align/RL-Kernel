@@ -399,8 +399,12 @@ def test_f2_operator_case(layer):
     from rl_engine.validation.operators.op_checks import run_operator_suite
 
     args = _args(
-        op="qknorm_scaled_rope", candidate="pytorch", batch=2, seq=4,
-        input_mode="random", f2_layer=layer,
+        op="qknorm_scaled_rope",
+        candidate="pytorch",
+        batch=2,
+        seq=4,
+        input_mode="random",
+        f2_layer=layer,
     )
     case = make_operator_case(args, torch.bfloat16, torch.device("cpu"))
     assert case.grad_input_names == ("q", "k")
@@ -414,7 +418,11 @@ def test_f2_operator_case(layer):
         assert case.inputs["positions"] is case.inputs["table"] is None
     assert all(t.dtype == torch.float64 for t in case.gold_fn(**case.inputs))
     report = run_operator_suite(
-        args.op, candidates=[make_candidate(args)], cases=[case], check_grad=True, grad_mode="random"
+        args.op,
+        candidates=[make_candidate(args)],
+        cases=[case],
+        check_grad=True,
+        grad_mode="random",
     )
     assert report.passed, report
     for backend in ("cuda", "triton"):

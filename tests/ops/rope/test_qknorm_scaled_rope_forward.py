@@ -63,6 +63,7 @@ def cuda_extension():
                 "--prec-sqrt=true",
             ],
         )
+
         # load_inline does not expose the standard binding's default argument.
         def backward(q, k, gq, gk, rq, rk, p, c, s, local, saved_positions=False):
             return module.qknorm_scaled_rope_backward_cuda(
@@ -136,7 +137,10 @@ def test_forward_matches_fixed_tree_and_saved_rstd(backend, local, tokens, hq, h
 def test_forward_partition_reorder_and_fp64(backend, local, f2_forward_tol):
     q, k, p, c, s = _inputs(7, local=local)
     p[:] = torch.tensor([0, 1, 2047, 2048, 2049, 65535, 131071], device="cuda")
-    run = lambda q, k, p: qknorm_scaled_rope_forward(q, k, p, c, s, is_local=local, backend=backend)
+
+    def run(q, k, p):
+        return qknorm_scaled_rope_forward(q, k, p, c, s, is_local=local, backend=backend)
+
     full = run(q, k, p)
     parts = [run(q[a:b], k[a:b], p[a:b]) for a, b in [(0, 1), (1, 4), (4, 7)]]
     order = torch.tensor([6, 1, 4, 0, 2, 5, 3], device="cuda")

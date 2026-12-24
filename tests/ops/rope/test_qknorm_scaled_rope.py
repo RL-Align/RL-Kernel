@@ -97,6 +97,7 @@ def test_partition_permutation_and_no_mutation(local):
 
 def _fp64_forward_with_model_casts(x, scale, positions):
     """Compute in FP64 between the BF16 boundaries specified by the model."""
+
     def rounded(t):
         return t.bfloat16().double()
 
@@ -109,10 +110,15 @@ def _fp64_forward_with_model_casts(x, scale, positions):
     angles = positions[:, None, None] * freq
     cos, sin = rounded(angles.cos()), rounded(angles.sin())
     lo, hi = z.chunk(2, dim=-1)
-    return rounded(torch.cat((
-        rounded(lo * cos) - rounded(hi * sin),
-        rounded(hi * cos) + rounded(lo * sin),
-    ), dim=-1))
+    return rounded(
+        torch.cat(
+            (
+                rounded(lo * cos) - rounded(hi * sin),
+                rounded(hi * cos) + rounded(lo * sin),
+            ),
+            dim=-1,
+        )
+    )
 
 
 @pytest.mark.parametrize("local", [False, True])
