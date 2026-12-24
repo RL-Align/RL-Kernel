@@ -186,14 +186,19 @@ def test_registry_explicit_device_selects_device_platform(monkeypatch):
     # function under test, so a misattributed device cannot pass by agreeing
     # with itself.
     expected_platform = (
-        "rocm"
-        if torch.version.hip is not None
-        else "musa" if device_ctx.device_type == "musa" else "cuda"
+        "musa"
+        if device_ctx.device_type == "musa"
+        else (
+            "npu"
+            if device_ctx.device_type == "npu"
+            else "rocm" if torch.version.hip is not None else "cuda"
+        )
     )
     expected_by_platform = {
         "cuda": OpBackend.CUDA_FUSED_LOGP_GENERIC,
         "rocm": OpBackend.ROCM_AITER,
         "musa": OpBackend.MUSA_FUSED_LOGP_GENERIC,
+        "npu": OpBackend.ASCEND_FUSED_LOGP,
     }
     assert loaded[0] == expected_by_platform[expected_platform]
 
