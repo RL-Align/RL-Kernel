@@ -318,3 +318,36 @@ def test_the_harness_calls_the_gold_method_the_spec_names():
     )
     assert type(case.gold_fn.__self__).__name__ == "NativeFusedAddNormOp"
     assert isinstance(args, argparse.Namespace)
+
+
+@pytest.mark.parametrize("layer", ["local", "global"])
+def test_f2_operator_case(layer):
+    from rl_engine.validation.operators.op_checks import run_operator_suite
+
+    args = _args(
+        op="qknorm_scaled_rope", candidate="pytorch", batch=2, seq=4,
+        input_mode="random", f2_layer=layer,
+    )
+    case = make_operator_case(args, torch.bfloat16, torch.device("cpu"))
+    assert case.grad_input_names == ("q", "k")
+    assert case.inputs["q"].shape == (8, 32, 128)
+    assert case.inputs["k"].shape == (8, 2, 128)
+    assert case.name.endswith(layer)
+    if layer == "local":
+        assert case.inputs["positions"].tolist() == [0, 1, 2, 3] * 2
+        assert all(t.shape == (4, 64) for t in case.inputs["table"])
+    else:
+        assert case.inputs["positions"] is case.inputs["table"] is None
+    assert all(t.dtype == torch.float64 for t in case.gold_fn(**case.inputs))
+    report = run_operator_suite(
+        args.op, candidates=[make_candidate(args)], cases=[case], check_grad=True, grad_mode="random"
+    )
+    assert report.passed, report
+    for backend in ("cuda", "triton"):
+        args.candidate = backend
+        assert make_candidate(args).fn.backend == backend
+
+
+def test_f2_rejects_non_bf16():
+    with pytest.raises(ValueError, match="BF16"):
+        make_operator_inputs("qknorm_scaled_rope", _args(), torch.float32, torch.device("cpu"))

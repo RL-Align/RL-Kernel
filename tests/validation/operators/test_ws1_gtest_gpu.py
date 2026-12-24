@@ -37,6 +37,7 @@ def test_all_ws1_single_ops_are_registered():
     assert {
         "rms_norm",
         "qk_norm",
+        "qknorm_scaled_rope",
         "fused_post_norm_residual_pre_norm",
         "det_gemm",
         "attention",
@@ -84,6 +85,24 @@ def test_check_operator_runs_ported_ops(op, candidate):
         "1",
         "--seq",
         "2",
+        "--check-grad",
+    )
+
+
+@pytest.mark.parametrize("candidate", ["cuda", "triton"])
+@pytest.mark.parametrize("layer", ["local", "global"])
+def test_qknorm_scaled_rope_gate(candidate, layer):
+    if torch.version.hip is not None or torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("F2 NVIDIA gate requires SM80 or newer")
+    _run(
+        "tools/validation/operators/check_operator.py",
+        "--op", "qknorm_scaled_rope",
+        "--candidate", candidate,
+        "--f2-layer", layer,
+        "--device", "cuda",
+        "--dtype", "bf16",
+        "--batch", "2",
+        "--seq", "4",
         "--check-grad",
     )
 
