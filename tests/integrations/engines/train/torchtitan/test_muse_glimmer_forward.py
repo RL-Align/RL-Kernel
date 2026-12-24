@@ -128,9 +128,21 @@ def test_weight_change_between_forward_and_backward_raises(toy):
     h = model(ids[None], pos[None])[0]
     loss = model.lm_head(h, torch.roll(ids, -1)).sum()
     with torch.no_grad():
-        model.layers["1"].mlp.up_proj.weight.mul_(1)  # bumps the version counter
+        model.layers["1"].mlp.up_proj.weight.mul_(1)  # bumps the version counter, same content: allowed
+        # a write that bypasses the version counter (``.data``) and changes one element is caught
+        model.layers["1"].mlp.up_proj.weight.data.view(-1)[7].add_(1.0)
     with pytest.raises(RuntimeError, match="item 27"):
         loss.backward()
+
+
+def test_unchanged_weights_pass_the_backward_check(toy):
+    model = titan(toy, lora=(32, 64.0))
+    ids, pos = packed(LENS, 512, seed=4)
+    h = model(ids[None], pos[None])[0]
+    with torch.no_grad():
+        model.layers["1"].mlp.up_proj.weight.mul_(1)
+    model.lm_head(h, torch.roll(ids, -1)).sum().backward()
+    assert model._rlk.guard.checked == len(model.layers)
 
 
 def test_refusals(toy):
@@ -170,7 +182,11 @@ def test_gen2_request_without_gen2_l1_raises(toy, monkeypatch):
     model = titan(toy)  # base only: no gen-2 kernel id on any L1 tree
     ids, pos = packed(LENS, 512)
     monkeypatch.setenv("RL_KERNEL_MUSE_GEN2", "1")
-    with pytest.raises(RuntimeError, match="gen-2"):
+    monkeypatch.setenv("CUBLASLT_WORKSPACE_SIZE", "1")
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":16:8")
+    # L1 itself refuses gen 2 on the reference backend (ValueError); a CUDA L1 without the full gen-2 set
+    # is refused by common.muse_strict (Gen2ContractError, a RuntimeError)
+    with pytest.raises((RuntimeError, ValueError), match="gen-2"):
         model(ids[None], pos[None])
 
 

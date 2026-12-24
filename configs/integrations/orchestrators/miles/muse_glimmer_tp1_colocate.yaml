@@ -1,6 +1,8 @@
 # Muse-Glimmer strict LoRA GRPO on Miles 95d7d277, TP1 colocated (plan item 23, M2 phase 2):
 # FSDP DP2 TorchTitan trainer + 2 strict SGLang TP1 engines on the same 2 GPUs, CUDA IPC sync,
-# --lora-base-cpu-backup. Engine i == engine j is checked on a shared probe batch (item 23).
+# --lora-base-cpu-backup. REFUSED by the launcher until its safeguards exist: memory-saver resume (KV
+# re-zero, base digest recheck) and the engine i == engine j probe (item 23) are not implemented yet
+# (~/rlk-muse/miles/REVIEW.md, lens failclosed 9).
 topology: colocate
 trainer_gpus: 2
 rollout_gpus: 2

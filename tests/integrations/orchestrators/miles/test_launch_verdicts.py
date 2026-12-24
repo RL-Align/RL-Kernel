@@ -13,41 +13,90 @@ from rl_engine.integrations.orchestrators.miles.muse_glimmer import launch, reci
 
 SHA = "a" * 64
 SHA2 = "b" * 64
+BASE = "d" * 64
+GEN2_IDS = [f"muse_glimmer.gen2.{op}[k@abcdef012]" for op in ("seg8", "qkvg", "gateup", "resf1", "lora")]
+OV_IDS = [f"muse_overlay.{op}[v1]" for op in ("gated_attn", "lmhead_logp", "res_f1")]
+IDS = sorted(["muse_glimmer.l1[cuda]", "muse_glimmer.lora.p1", *GEN2_IDS, *OV_IDS])
+CONTRACT = "+".join(IDS)
+GEN2_ENV = {"RL_KERNEL_MUSE_OVERLAY": "1", "RL_KERNEL_MUSE_GEN2": "1", "RL_KERNEL_MUSE_GEN2_OPS": None,
+            "RL_KERNEL_MUSE_OVERLAY_OPS": None}
+LAYERS = 4
 
 
-def _marker(side, module, strict=True, contract="c1"):
+def _variant():
+    from rl_engine.models.muse_glimmer.workload import get_variant
+
+    return get_variant("1.0").name
+
+
+def _marker(side, module, strict=True, contract=CONTRACT, gen2=None):
     return dict(schema=MARKER_SCHEMA, side=side, engine="x", module=module, cls="M", strict=strict,
-                contract=contract, tree="t", variant="1.0", tp_rank=0, tp_world=1,
-                gen2={"overlay": True, "gen2": True, "ops": []})
+                contract=contract, tree="t1", variant=_variant(), tp_rank=0, tp_world=1,
+                gen2=GEN2_ENV if gen2 is None else gen2)
 
 
-def make_run(tmp: Path, *, steps=2, mismatches=0, k3=0.0, abs_diff=0.0, rollout_native=False, k=0,
-             installs=None, exports=None, drop_step=False, gen2=True):
+def _evidence(side, step, adapter, mode="score", layers=LAYERS, fallback_free=True):
+    return dict(schema="rlk.muse.forward_evidence.v1", side=side, engine="x", mode=mode, variant=_variant(),
+                rows=3, layers=layers, fallback_free=fallback_free, kernel_ids=IDS, adapter_sha256=adapter,
+                weight_version=step + 1, base_sha256=BASE, tp_rank=0, tp_world=1)
+
+
+def _dump(run, call, train, rollout):
+    import torch
+
+    d = run / "dump" / "policy_loss_debug"
+    d.mkdir(parents=True, exist_ok=True)
+    samples = [dict(old_log_probs=torch.tensor(t), rollout_log_probs=torch.tensor(r),
+                    local_loss_mask=torch.ones(len(t))) for t, r in zip(train, rollout)]
+    torch.save(dict(rank=0, call=call, samples=samples), d / f"rank_0_call_{call}.pt")
+
+
+def make_run(tmp: Path, *, steps=2, mismatches=0, k3=0.0, abs_diff=0.0, ppo_kl=0.0, grad=0.5, rollout_native=False,
+             k=0, installs=None, exports=None, drop_step=False, gen2=True, marker_gen2=None, trainer_digest=None,
+             fallback_free=True, short_series=False, ack=None, bwd_kernel="rlkernel.det_gemm.cublaslt_nosplitk.v1"):
     (tmp / "gate").mkdir(parents=True)
     (tmp / "readback").mkdir()
     (tmp / "ci").mkdir()
-    (tmp / "run.json").write_text(json.dumps(dict(steps=steps, train_wall_s=10.0 * steps, gen2=gen2)))
+    (tmp / "run.json").write_text(json.dumps(dict(steps=steps, train_wall_s=10.0 * steps, gen2=gen2,
+                                                  stage=dict(layers=LAYERS, variant="1.0"))))
+    exports = exports if exports is not None else [SHA] * steps
     with open(tmp / "gate" / "gate-rank0.jsonl", "w") as fh:
         for rid in range(steps - (1 if drop_step else 0)):
-            fh.write(json.dumps(dict(rollout_id=rid, tokens=100, mismatches=mismatches, nonfinite=0, k3_sum=k3,
-                                     adapter_sha256=SHA, selftest_k=k)) + "\n")
-    (tmp / "readback" / "marker-trainer-h-1.json").write_text(json.dumps(_marker("trainer", "rl_engine.t")))
+            pos = list(range(k))
+            a = ack if ack is not None else True
+            fh.write(json.dumps(dict(rank=0, microbatch=rid, rollout_id=rid, tokens=3, response_tokens=3, mismatches=mismatches, nonfinite=0,
+                                     k3_sum=k3, adapter_sha256=SHA, selftest_k=k, selftest_positions=pos,
+                                     adapter_ack=a)) + "\n")
+            _dump(tmp, rid, [[-1.0, -2.0, -3.0]], [[-1.0, -2.0, -3.0]])
+    gen2_m = marker_gen2 if marker_gen2 is not None else (GEN2_ENV if gen2 else {k_: None for k_ in GEN2_ENV})
+    (tmp / "readback" / "marker-trainer-h-1.json").write_text(json.dumps(_marker("trainer", "rl_engine.t", gen2=gen2_m)))
     rmod = "sglang.srt.models.muse_glimmer" if rollout_native else "rl_engine.integrations.engines.rollout.sglang.models.muse_glimmer"
-    lines = [dict(model_module=rmod, model_class="M", contract="c1", strict_marker=not rollout_native, tp_rank=0,
-                  tp_world=1, variant="1.0", tree="t", gen2={"overlay": True, "gen2": True, "ops": []})]
-    for inst in installs if installs is not None else [dict(slot_sha256=SHA, streamed_sha256=SHA)] * steps:
-        lines.append(dict(kind="lora_install", **inst))
+    head = dict(model_module=rmod, model_class="M", contract=CONTRACT, strict_marker=not rollout_native, tp_rank=0,
+                tp_world=1, variant=_variant(), tree="t1", gen2=gen2_m)
+    lines = [dict(head, kind="forward", **{**_evidence("rollout", -1, None), "weight_version": None})]  # health check
+    for i, inst in enumerate(installs if installs is not None else [dict(slot_sha256=SHA, streamed_sha256=SHA)] * steps):
+        lines.append(dict(kind="lora_install", weight_version=i + 1, rank=32, alpha=64.0, **inst))
+        if not rollout_native:
+            lines.append(dict(head, kind="forward", fixed_leaf_calls=0,
+                              **_evidence("rollout", i, inst["slot_sha256"], mode="decode")))
     with open(tmp / "readback" / "sglang-gpu1-9.jsonl", "w") as fh:
         for line in lines:
             fh.write(json.dumps(line) + "\n")
     with open(tmp / "readback" / "adapter-trainer-rank0.jsonl", "w") as fh:
-        for e in exports if exports is not None else [SHA] * steps:
-            fh.write(json.dumps(dict(sha256=e)) + "\n")
-    series = [[i, abs_diff] for i in range(steps)]
+        for i, e in enumerate(exports):
+            fh.write(json.dumps(dict(export_index=i, rollout_id=i - 1, sha256=e, rank=0)) + "\n")
+    with open(tmp / "readback" / "trainer-rank0-7.jsonl", "w") as fh:
+        for rid in range(steps):
+            rec = _evidence("trainer", rid, trainer_digest or exports[min(rid, len(exports) - 1)], fallback_free=fallback_free)
+            fh.write(json.dumps(dict(t=0, forward=rid, rollout_id=rid, fixed_leaf_calls=0, record=rec)) + "\n")
+    with open(tmp / "readback" / "trainer-bwd-rank0.jsonl", "w") as fh:
+        for rid in range(steps):
+            fh.write(json.dumps(dict(rollout_id=rid, rank=0, snapshot={"dx": {"kernel_id": bwd_kernel}})) + "\n")
+    n = steps - 1 if short_series else steps
     with open(tmp / "ci" / "x.jsonl", "w") as fh:
-        for key, s in (("train/train_rollout_logprob_abs_diff", series), ("train/train_rollout_kl", [[i, 0.0] for i in range(steps)]),
-                       ("train/ppo_kl", [[i, 0.0] for i in range(steps)]), ("train/grad_norm", [[i, 0.5] for i in range(steps)])):
-            fh.write(json.dumps(dict(metric=key, series=s)) + "\n")
+        for key, v in (("train/train_rollout_logprob_abs_diff", abs_diff), ("train/train_rollout_kl", 0.0),
+                       ("train/ppo_kl", ppo_kl), ("train/grad_norm", grad)):
+            fh.write(json.dumps(dict(metric=key, series=[[i, v] for i in range(n)])) + "\n")
     return tmp
 
 
@@ -56,6 +105,17 @@ def test_clean_run_passes(tmp_path):
     assert v["status"] == "PASS", v["problems"]
     assert (tmp_path / "bundle_gate.rc").read_text() == "0\n"
     assert v["wall_per_step_s"] == 10.0 and v["miles"]["nonzero_grad_steps"] == 2
+
+
+def test_no_gen2_is_dev_pass_rc1(tmp_path):
+    v = launch.report_run(make_run(tmp_path, gen2=False))
+    assert v["status"] == "DEV-PASS", v["problems"]
+    assert (tmp_path / "bundle_gate.rc").read_text() == "1\n"
+
+
+def test_gen2_asked_but_markers_lack_it_fails(tmp_path):
+    v = launch.report_run(make_run(tmp_path, marker_gen2={k: None for k in GEN2_ENV}))
+    assert v["status"] == "FAIL" and any("markers do not show it" in p for p in v["problems"])
 
 
 def test_missing_step_fails(tmp_path):
@@ -68,8 +128,16 @@ def test_mismatch_fails(tmp_path):
     assert v["status"] == "FAIL" and v["mismatches"] == 6
 
 
-def test_miles_abs_diff_nonzero_fails(tmp_path):
-    assert launch.report_run(make_run(tmp_path, abs_diff=1e-7))["status"] == "FAIL"
+@pytest.mark.parametrize("over,needle", [
+    (dict(abs_diff=1e-7), "train_rollout_logprob_abs_diff"),
+    (dict(ppo_kl=1e-9), "ppo_kl"),
+    (dict(grad=0.0), "grad_norm > 0"),
+    (dict(grad=float("nan")), "non-finite"),
+    (dict(short_series=True), "values for 2 steps"),
+])
+def test_miles_metrics_fail(tmp_path, over, needle):
+    v = launch.report_run(make_run(tmp_path, **over))
+    assert v["status"] == "FAIL" and any(needle in p for p in v["problems"]), v["problems"]
 
 
 def test_missing_markers_fail(tmp_path):
@@ -84,19 +152,66 @@ def test_adapter_ack_mismatch_fails(tmp_path):
     assert v["status"] == "FAIL" and any("trainer export" in p for p in v["problems"])
 
 
+def test_missing_exports_fail(tmp_path):
+    v = launch.report_run(make_run(tmp_path, exports=[SHA]))
+    assert v["status"] == "FAIL" and any("1 exports for 2" in p for p in v["problems"]), v["problems"]
+
+
+def test_stale_trainer_digest_fails(tmp_path):
+    v = launch.report_run(make_run(tmp_path, trainer_digest=SHA2))
+    assert v["status"] == "FAIL" and any("readback" in p for p in v["problems"]), v["problems"]
+
+
+def test_fallback_in_trainer_evidence_fails(tmp_path):
+    v = launch.report_run(make_run(tmp_path, fallback_free=False))
+    assert v["status"] == "FAIL" and any("readback" in p for p in v["problems"]), v["problems"]
+
+
+def test_gen1_backward_under_gen2_fails(tmp_path):
+    v = launch.report_run(make_run(tmp_path, bwd_kernel="muse_glimmer.cuda.fixed_leaf_tree"))
+    assert v["status"] == "FAIL" and any("fixed_leaf" in p for p in v["problems"]), v["problems"]
+
+
+def _nc_a(tmp_path, **over):
+    # the first push is installed, later pushes are skipped: slots keep the initial adapter
+    installs = [dict(slot_sha256=SHA, streamed_sha256=SHA), dict(slot_sha256=SHA, streamed_sha256=SHA2),
+                dict(slot_sha256=SHA, streamed_sha256=SHA2)]
+    return make_run(tmp_path, steps=3, mismatches=0, installs=installs, exports=[SHA, SHA2, SHA2], **over)
+
+
 def test_nc_a_flips(tmp_path):
-    run = make_run(tmp_path, mismatches=5, k3=1e-6, exports=[SHA, SHA2])
-    assert launch.report_run(run, expect_flip="nc-a")["status"] == "PASS-AS-CONTROL"
+    run = _nc_a(tmp_path)
+    for f in (run / "gate").glob("*.jsonl"):
+        rows = [json.loads(x) for x in f.read_text().splitlines()]
+        for r in rows:
+            if r["rollout_id"] >= 1:
+                r.update(mismatches=5, k3_sum=1e-6, adapter_ack=False)
+        f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    v = launch.report_run(run, expect_flip="nc-a")
+    assert v["status"] == "PASS-AS-CONTROL", (v["control_signature"], v["problems"])
+
+
+def test_crashed_nc_a_is_not_a_flip(tmp_path):
+    run = _nc_a(tmp_path)
+    v = launch.report_run(run, expect_flip="nc-a", train_rc=1)
+    assert v["status"] == "FAIL" and any("incomplete" in m for m in v["control_signature"])
 
 
 def test_nc_b_flips(tmp_path):
     run = make_run(tmp_path, mismatches=5, k3=1e-6, rollout_native=True, installs=[])
-    assert launch.report_run(run, expect_flip="nc-b", passthrough=True)["status"] == "PASS-AS-CONTROL"
+    v = launch.report_run(run, expect_flip="nc-b", passthrough=True)
+    assert v["status"] == "PASS-AS-CONTROL", (v["control_signature"], v["problems"])
 
 
 def test_nc_c_flips_exactly_k(tmp_path):
     run = make_run(tmp_path, mismatches=8, k3=1e-12, k=8)
-    assert launch.report_run(run, expect_flip="nc-c")["status"] == "PASS-AS-CONTROL"
+    v = launch.report_run(run, expect_flip="nc-c")
+    assert v["status"] == "PASS-AS-CONTROL", (v["control_signature"], v["problems"])
+
+
+def test_nc_c_zero_k3_is_not_a_flip(tmp_path):
+    run = make_run(tmp_path, mismatches=8, k3=0.0, k=8)
+    assert launch.report_run(run, expect_flip="nc-c")["status"] == "FAIL"
 
 
 def test_control_that_passes_is_a_broken_gate(tmp_path):
@@ -140,6 +255,31 @@ def test_gated_env_sets_gen2_both_sides_and_controls():
 def test_unknown_muse_env_refused():
     with pytest.raises(menv.StrictEnvError, match="unknown"):
         menv.check_known({"RL_KERNEL_MUSE_TYPO": "1"})
+
+
+def test_inherited_switches_checked_not_stripped():
+    planned = menv.gated_env(gate_dir="/g", readback_dir="/r", base={})
+    with pytest.raises(menv.StrictEnvError):
+        menv.check_inherited({"RL_KERNEL_MUSE_TYPO": "1"}, planned)
+    with pytest.raises(menv.StrictEnvError):
+        menv.check_inherited({"RL_KERNEL_MUSE_GEN2": "0"}, planned)
+    assert menv.check_inherited({"RL_KERNEL_MUSE_GEN2": "1"}, planned) == {}
+
+
+def test_gated_env_refuses_op_subsets():
+    for name in ("RL_KERNEL_MUSE_GEN2_OPS", "RL_KERNEL_MUSE_OVERLAY_OPS"):
+        with pytest.raises(menv.StrictEnvError, match="every gen-2"):
+            menv.gated_env(gate_dir="/g", readback_dir="/r", base={name: "seg8"})
+
+
+def test_launcher_refuses_colocate_save_and_m2_mismatch(tmp_path):
+    common = ["--model", "m", "--data", "d", "--reward-fn", "r.py:f", "--steps", "1", "--out", str(tmp_path)]
+    with pytest.raises(launch.LaunchError, match="colocate"):
+        launch.plan(launch._parser().parse_args(["run", *common, "--override", '{"topology": "colocate"}']))
+    with pytest.raises(launch.LaunchError, match="lora/arguments.py"):
+        launch.plan(launch._parser().parse_args(["run", *common, "--save", "/x"]))
+    with pytest.raises(launch.LaunchError, match="rollout-batch-size"):
+        launch.plan(launch._parser().parse_args(["run", *common, "--rollout-batch-size", "3"]))
 
 
 def test_recipe_fails_closed(tmp_path):

@@ -220,10 +220,17 @@ def check_lora_targets(targets: list[str]) -> None:
             raise HookError(f"LoRA target {t!r} is refused (lm_head / embedding / output gate)")
 
 
+STRICT_LORA_RANK = 32  # plan D5: rank 32, alpha 64 (scale 2.0) on both sides
+STRICT_LORA_ALPHA = 64.0
+
+
 def check_strict_lora_args(args: Any) -> None:
     rank = _arg(args, "lora_rank")
-    if type(rank) is not int or rank <= 0 or rank % 32:
-        raise HookError(f"strict Muse LoRA rank must be a positive multiple of 32, got {rank!r}")
+    if type(rank) is not int or rank != STRICT_LORA_RANK:
+        raise HookError(f"strict Muse LoRA rank must be {STRICT_LORA_RANK} (plan D5), got {rank!r}")
+    alpha = _arg(args, "lora_alpha")
+    if alpha is None or float(alpha) != STRICT_LORA_ALPHA:
+        raise HookError(f"strict Muse LoRA alpha must be {STRICT_LORA_ALPHA} (plan D5), got {alpha!r}")
     if _arg(args, "lora_dropout") != 0:
         raise HookError("strict Muse LoRA has no dropout")
     if _arg(args, "lora_type") != "lora":
@@ -267,6 +274,14 @@ def check_strict_args(args: Any) -> None:
     gbs, rbs, n = (_arg(args, k) for k in ("global_batch_size", "rollout_batch_size", "n_samples_per_prompt"))
     need(gbs == rbs * n, f"one optimizer update per rollout step: global batch {gbs} == {rbs} x {n}")
     need(_arg(args, "update_weights_interval") == 1, "--update-weights-interval 1")
+    # paths that replace the strict trainer logprob / loss or the rollout logprob (review lens fallback 15,
+    # lens bits 11, lens failclosed 15); names and defaults at Miles 95d7d277 utils/args/configs/*.py
+    need(_arg(args, "loss_type") == "policy_loss", "--loss-type policy_loss")
+    need(_arg(args, "advantage_estimator") == "grpo", "--advantage-estimator grpo")
+    need(not _arg(args, "use_opsm"), "no --use-opsm")
+    need(not getattr(args, "titan_fp8_recipe", None), "no --titan-fp8-recipe")
+    need(not _arg(args, "recompute_logprobs_via_prefill"), "no --recompute-logprobs-via-prefill (plan section 9)")
+    need(not _arg(args, "fully_async"), "synchronous train.py only (no --fully-async)")
     for tp_key in ("tensor_model_parallel_size", "rollout_num_gpus_per_engine"):
         world = _arg(args, tp_key)
         if world != 1:
@@ -277,6 +292,7 @@ def check_strict_args(args: Any) -> None:
 
 def patch_titan_arguments(arguments_module: Any) -> None:
     pins.verify(arguments_module)
+    pins.verify_all()
     if not _once(arguments_module, "arguments"):
         return
     native_lora = _attr(arguments_module, "_validate_lora_args")
@@ -486,6 +502,26 @@ def publish_rollout_id(rollout_id: int) -> None:
         STATE["train_calls"] += 1
 
 
+def record_backward_kernels(rollout_id: int) -> dict[str, Any]:
+    """Item 28 evidence: the backward kernels this trainer process ran during ``train(rollout_id)``
+    (``rl_engine.ops.autograd.backward_runtime``), one line per step, then reset; under gen 2 a gen-1
+    fixed-leaf backward raises here (and fails the verdict)."""
+    from rl_engine.integrations.common import muse_strict
+    from rl_engine.ops.autograd.backward_runtime import reset_backward_runtime, snapshot_backward_runtime
+
+    snap = snapshot_backward_runtime()
+    reset_backward_runtime()
+    rec = {"rollout_id": int(rollout_id), "rank": _rank(), "snapshot": snap,
+           "gen2": muse_strict.gen2_requested()}
+    out = os.environ.get(menv.READBACK_DIR)
+    if out:
+        _append_jsonl(os.path.join(out, f"trainer-bwd-rank{rec['rank']}.jsonl"), rec)
+    bad = muse_strict.check_gen2_backward(snap)
+    if bad:
+        raise HookError("; ".join(bad))
+    return rec
+
+
 def last_export() -> dict[str, Any] | None:
     with _LOCK:
         return dict(STATE["exports"][-1]) if STATE["exports"] else None
@@ -493,6 +529,7 @@ def last_export() -> dict[str, Any] | None:
 
 def patch_titan_actor(actor_module: Any) -> None:
     pins.verify(actor_module)
+    pins.verify_all()  # every pinned file the strict run depends on (losses.py included), not only the patched ones
     # the train() it inherits lives in torch_native/actor.py; pin that file too
     pins.verify("miles.backends.training_utils.torch_native.actor")
     cls = _attr(actor_module, "TorchtitanTrainRayActor")
@@ -512,7 +549,9 @@ def patch_titan_actor(actor_module: Any) -> None:
 
     def train(self: Any, rollout_id: int, *a: Any, **kw: Any) -> Any:
         publish_rollout_id(rollout_id)
-        return native_train(self, rollout_id, *a, **kw)
+        out = native_train(self, rollout_id, *a, **kw)
+        record_backward_kernels(rollout_id)
+        return out
 
     init.__wrapped__ = native_init  # type: ignore[attr-defined]
     train.__wrapped__ = native_train  # type: ignore[attr-defined]

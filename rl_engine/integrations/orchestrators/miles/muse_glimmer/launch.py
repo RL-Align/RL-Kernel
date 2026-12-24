@@ -114,8 +114,35 @@ def _reward(reward_fn: str) -> tuple[str, str]:
 
 
 # ----------------------------------------------------------------------------- plan
+_M2_ARGS = {  # m2_controls.sh passes these; they must equal the recipe (items 26-27), never change it
+    "rollout_batch_size": lambda cfg: cfg["rollout_batch_size"],
+    "n_samples_per_prompt": lambda cfg: cfg["n_samples_per_prompt"],
+    "global_batch_size": lambda cfg: cfg["rollout_batch_size"] * cfg["n_samples_per_prompt"],
+    "num_steps_per_rollout": lambda cfg: 1,
+    "update_weights_interval": lambda cfg: 1,
+}
+
+
+def _check_m2_args(ns: argparse.Namespace, cfg: dict[str, Any]) -> None:
+    for name, want in _M2_ARGS.items():
+        got = getattr(ns, name, None)
+        if got is not None and got != want(cfg):
+            raise LaunchError(f"--{name.replace('_', '-')} {got} != the strict recipe's {want(cfg)} (items 26-27)")
+    if getattr(ns, "save", None) or getattr(ns, "save_interval", None):
+        # Miles asserts --save/--save-hf/--lora-adapter-path with LoRA (miles/utils/lora/arguments.py:253-264,
+        # plan 0.1 item 5): a resume case cannot run through this launcher at the pin
+        raise LaunchError("--save/--save-interval: Miles 95d7d277 refuses checkpoint save with LoRA "
+                          "(miles/utils/lora/arguments.py:253-264); resume cases are not runnable at the pin")
+
+
 def plan(ns: argparse.Namespace) -> dict[str, Any]:
     cfg = recipe.load_config(ns.config, json.loads(ns.override) if ns.override else None)
+    if cfg["topology"] != "disagg":
+        raise LaunchError(
+            "topology colocate is refused until its safeguards exist (memory-saver resume: KV re-zero and base "
+            "digest recheck; engine i == engine j probe, plan item 23); REVIEW.md lens failclosed 9"
+        )
+    _check_m2_args(ns, cfg)
     out = Path(ns.out).resolve()
     reward_dir, reward_mod = _reward(ns.reward_fn)
     native = ns.native
@@ -130,6 +157,7 @@ def plan(ns: argparse.Namespace) -> dict[str, Any]:
             selftest=ns.selftest,
             observe=ns.observe or ns.passthrough,
             gen2=not ns.no_gen2,
+            verify_weights=str(Path(ns.model).resolve()) if not getattr(ns, "no_verify_weights", False) else None,
         )
         if ns.passthrough:
             env[menv.SGLANG_MODE] = "passthrough"
@@ -148,6 +176,10 @@ def plan(ns: argparse.Namespace) -> dict[str, Any]:
     env["PYTHONUNBUFFERED"] = "1"
     argv_args = dict(model="@staged", data=_data_file(ns.data), reward_fn=reward_mod, steps=ns.steps, out=str(out))
     argv = recipe.miles_argv(cfg, strict=not native, **argv_args)
+    if not native:
+        # hook H3 only runs on Miles' ray_backend launcher; ours runs train.py directly, so the trainer
+        # actors get the strict env explicitly (miles/ray/specs/train.py:223, --train-env-vars JSON)
+        argv += ["--train-env-vars", json.dumps(menv.forwarded(env), sort_keys=True)]
     return dict(cwd=str(MILES_ROOT), argv=argv, env=env, config=cfg, out=str(out),
                 control=ns.control, passthrough=bool(ns.passthrough), native=native, steps=ns.steps,
                 gpus=cfg["trainer_gpus"] + (cfg["rollout_gpus"] if cfg["topology"] == "disagg" else 0))
@@ -203,9 +235,13 @@ def preflight(ns: argparse.Namespace) -> dict[str, Any]:
         staged, info = stage_model(ns.model, Path(tmp))
         if not (staged / "config.json").exists():
             raise LaunchError(f"{staged}: no config.json")
-    env = {**{k: v for k, v in os.environ.items() if not k.startswith(menv.PREFIX)}, **p["env"]}
+    keep = menv.check_inherited(os.environ, p["env"])
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith(menv.PREFIX)}, **p["env"], **keep}
     if not p["native"]:
         menv.check_known(env)
+    if os.environ.get("RAY_ADDRESS"):
+        raise LaunchError("RAY_ADDRESS is set: the launcher starts its own private Ray head (env reaches the "
+                          "workers through it); an external cluster would not carry the strict env")
     return dict(status="OK", miles_revision=rev, stage=info, argv_len=len(p["argv"]), env=p["env"])
 
 
@@ -217,9 +253,12 @@ def run(ns: argparse.Namespace) -> int:
     staged, stage_info = stage_model(ns.model, out)
     argv = [str(staged) if a == "@staged" else a for a in p["argv"]]
     py = os.environ.get("PY", sys.executable)
+    keep = menv.check_inherited(os.environ, p["env"])  # raises on unknown / conflicting caller switches
+    if os.environ.get("RAY_ADDRESS"):
+        raise LaunchError("RAY_ADDRESS is set: the launcher starts its own private Ray head")
     base = {k: v for k, v in os.environ.items() if not k.startswith(menv.PREFIX)}
     base.pop(menv.SGLANG_PACKAGE_ENV, None)
-    env = {**base, **p["env"]}
+    env = {**base, **p["env"], **keep}
     env["M2_REWARD_TOKENIZER"] = str(staged)
     if not p["native"]:
         menv.check_known(env)
@@ -269,6 +308,9 @@ def run(ns: argparse.Namespace) -> int:
 
 
 # ----------------------------------------------------------------------------- report
+_PLACEHOLDER_TREES = ("nogit", "unknown", "", None)
+
+
 def _jsonl(pattern: str) -> list[dict[str, Any]]:
     rows = []
     for path in sorted(glob.glob(pattern)):
@@ -277,6 +319,13 @@ def _jsonl(pattern: str) -> list[dict[str, Any]]:
             if line:
                 rows.append(json.loads(line))
     return rows
+
+
+def _jsonl_files(pattern: str) -> dict[str, list[dict[str, Any]]]:
+    out = {}
+    for path in sorted(glob.glob(pattern)):
+        out[path] = [json.loads(line) for line in open(path) if line.strip()]
+    return out
 
 
 def _ci_metrics(ci_dir: Path) -> dict[str, list[tuple[int, float]]]:
@@ -289,121 +338,370 @@ def _ci_metrics(ci_dir: Path) -> dict[str, list[tuple[int, float]]]:
 
 
 def _metric(metrics: dict[str, list], suffix: str) -> list[tuple[int, Any]]:
-    """The series logged under ``suffix`` (exact, or with a policy prefix ``<p>/<suffix>``)."""
-    for key, series in metrics.items():
-        if key == suffix or key.endswith("/" + suffix):
-            return sorted(series)
-    return []
+    """The series logged under ``suffix`` (exact, or with a policy prefix ``<p>/<suffix>``); two keys
+    matching is ambiguous and raises."""
+    hits = [key for key in metrics if key == suffix or key.endswith("/" + suffix)]
+    if len(hits) > 1:
+        raise LaunchError(f"metric {suffix!r} is ambiguous: {sorted(hits)}")
+    return sorted(metrics[hits[0]]) if hits else []
+
+
+def _finite_zero(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0.0
+
+
+def _finite_pos(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and v not in (float("inf"),) and v > 0
+
+
+def _rollout_files(readback: Path) -> dict[str, list[dict[str, Any]]]:
+    return _jsonl_files(str(readback / "sglang-gpu*.jsonl"))
 
 
 def _markers(readback: Path) -> list[dict[str, Any]]:
-    """Trainer markers (T: marker-*.json) and rollout markers from S's readback records."""
+    """Trainer markers (T: marker-*.json) and one rollout marker per SGLang engine process (S writes
+    its marker fields on every forward record of ``sglang-gpu<dev>-<pid>.jsonl``; one file = one engine
+    rank), so "a marker on every rank" is checked per file, not collapsed by contract."""
     from rl_engine.integrations.common.logprob_gate import MARKER_SCHEMA
 
     out = []
     for path in sorted(glob.glob(str(readback / "marker-*.json"))):
         out.append(json.loads(Path(path).read_text()))
-    seen = set()
-    for row in _jsonl(str(readback / "sglang-gpu*.jsonl")):
-        if row.get("kind") == "lora_install" or "model_module" not in row:
-            continue
-        key = (row.get("model_module"), row.get("model_class"), row.get("contract"), row.get("tp_rank"))
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(dict(
-            schema=MARKER_SCHEMA, side="rollout", engine=row.get("engine", "sglang"),
-            module=row["model_module"], cls=row.get("model_class"), strict=bool(row.get("strict_marker")),
-            contract=row.get("contract"), tree=row.get("tree"), variant=row.get("variant"),
-            tp_rank=row.get("tp_rank", 0), tp_world=row.get("tp_world", 1), gen2=row.get("gen2"),
-        ))
+    for path, rows in _rollout_files(readback).items():
+        for row in rows:
+            if row.get("kind") == "lora_install" or "model_module" not in row:
+                continue
+            out.append(dict(
+                schema=MARKER_SCHEMA, side="rollout", engine=row.get("engine", "sglang"),
+                module=row["model_module"], cls=row.get("model_class"), strict=bool(row.get("strict_marker")),
+                contract=row.get("contract"), tree=row.get("tree"), variant=row.get("variant"),
+                tp_rank=row.get("tp_rank", 0), tp_world=row.get("tp_world", 1), gen2=row.get("gen2"),
+                source=Path(path).name,
+            ))
+            break
     return out
+
+
+def _check_tree_variant(markers: list[dict[str, Any]], variant: str | None) -> list[str]:
+    problems = []
+    trees = sorted({str(m.get("tree")) for m in markers})
+    if len(trees) != 1:
+        problems.append(f"markers name different trees {trees}")
+    for t in trees:
+        if t in map(str, _PLACEHOLDER_TREES) or t.endswith("+dirty"):
+            problems.append(f"marker tree {t!r} is a placeholder or a dirty checkout")
+    variants = sorted({str(m.get("variant")) for m in markers if m.get("variant") is not None})
+    if len(variants) > 1:
+        problems.append(f"markers name different variants {variants}")
+    if variant is not None:
+        from rl_engine.models.muse_glimmer.workload import get_variant
+
+        want = get_variant(variant).name
+        if variants != [want]:
+            problems.append(f"marker variants {variants} are not the cut's {want!r} ({variant})")
+    return problems
+
+
+def _gen2_from_markers(markers: list[dict[str, Any]]) -> dict[str, Any]:
+    """Gen 2 as the markers show it (not as the CLI asked): every marker's switch record has GEN2=1 and
+    the (single) contract names every gen-2 and overlay op of this L1 tree."""
+    from rl_engine.integrations.common import muse_strict
+
+    if not markers:
+        return {"gated_gen2": False, "why": "no markers"}
+    on = all(isinstance(m.get("gen2"), dict) and str(m["gen2"].get(muse_strict.GEN2_ENV)) == "1" for m in markers)
+    contracts = sorted({m.get("contract") for m in markers if m.get("strict")}, key=str)
+    if not on or len(contracts) != 1 or not contracts[0]:
+        return {"gated_gen2": False, "why": f"switch on every marker={on}, contracts={contracts}"}
+    ids = contracts[0].split("+")
+    missing = [op for op in muse_strict.required_gen2_ops() if not any(i.startswith(f"muse_glimmer.gen2.{op}[") for i in ids)]
+    missing += [f"overlay:{op}" for op in muse_strict.required_overlay_ops()
+                if not any(i.startswith(f"muse_overlay.{op}") for i in ids)]
+    return {"gated_gen2": not missing, "why": f"contract lacks {missing}" if missing else "ok"}
+
+
+def _forward_steps(out: Path, *, steps: int, layers: int | None, passthrough: bool) -> dict[str, Any]:
+    """Plan gate 4: per rollout step, every trainer forward (``trainer-rank*.jsonl``, keyed by the
+    ``rollout_id`` it ran under) and every rollout adapter forward (``sglang-gpu*.jsonl``, keyed by the
+    adapter install that preceded it in the same file) through ``check_forward_evidence``."""
+    from rl_engine.integrations.common.logprob_gate import _EVIDENCE_FIELDS, check_forward_evidence
+
+    readback = out / "readback"
+    per_step: dict[int, list[dict[str, Any]]] = {}
+    base_forwards = 0
+    rollout_forwards = 0
+    fixed_leaf = 0
+    for _path, rows in _rollout_files(readback).items():
+        installs_seen = 0
+        for row in rows:
+            if row.get("kind") == "lora_install":
+                installs_seen += 1
+                continue
+            if row.get("kind") != "forward":
+                continue
+            rollout_forwards += 1
+            fixed_leaf += int(row.get("fixed_leaf_calls") or 0)
+            if row.get("adapter_sha256") is None:
+                base_forwards += 1  # admitted health check (S refuses any other base request)
+                continue
+            per_step.setdefault(installs_seen - 1, []).append({k: row[k] for k in _EVIDENCE_FIELDS})
+    trainer_rows = _jsonl(str(readback / "trainer-rank*-*.jsonl"))
+    for row in trainer_rows:
+        rid = row.get("rollout_id")
+        if rid is None:
+            continue
+        fixed_leaf += int(row.get("fixed_leaf_calls") or 0)
+        per_step.setdefault(int(rid), []).append(row["record"])
+    problems: list[str] = []
+    verdicts = {}
+    if not trainer_rows:
+        problems.append("no trainer forward evidence (readback/trainer-rank*.jsonl)")
+    if not passthrough and rollout_forwards == 0:
+        problems.append("no rollout forward evidence (readback/sglang-gpu*.jsonl)")
+    for step in range(steps):
+        recs = per_step.get(step, [])
+        if passthrough:
+            recs = [r for r in recs if r["side"] == "trainer"]
+            if not recs:
+                problems.append(f"step {step}: no trainer forward evidence")
+            continue
+        if layers is None:
+            problems.append("unknown layer count (no cut provenance)")
+            break
+        v = check_forward_evidence(recs, expected_layers=layers)
+        verdicts[step] = v
+        problems += [f"step {step} readback: {m}" for m in v["problems"][:6]]
+    return dict(problems=problems, steps=verdicts, base_forwards=base_forwards, rollout_forwards=rollout_forwards,
+                trainer_forwards=len(trainer_rows), fixed_leaf_calls=fixed_leaf)
+
+
+def _adapter_steps(out: Path, *, steps: int, gate: list[dict[str, Any]]) -> dict[str, Any]:
+    """Plan gate 5 / item 18: per engine, exactly one install per rollout step, keyed by its weight
+    version; install k == export k (the trainer's k-th export) == slot digest."""
+    readback = out / "readback"
+    exports = _jsonl(str(readback / "adapter-trainer-rank*.jsonl"))
+    exports = sorted(exports, key=lambda r: (r.get("rank", 0), r["export_index"]))
+    by_rank: dict[int, list] = {}
+    for e in exports:
+        by_rank.setdefault(int(e.get("rank", 0)), []).append(e)
+    problems: list[str] = []
+    if len(by_rank) != 1:
+        problems.append(f"adapter exports from ranks {sorted(by_rank)}; expected exactly one exporting rank")
+    exp = next(iter(by_rank.values())) if by_rank else []
+    if [e["export_index"] for e in exp] != list(range(len(exp))):
+        problems.append(f"export indices {[e['export_index'] for e in exp]} are not 0..n-1")
+    engines = {}
+    for path, rows in _rollout_files(readback).items():
+        inst = [r for r in rows if r.get("kind") == "lora_install"]
+        if inst:
+            engines[Path(path).name] = inst
+    if not engines:
+        problems.append("no SGLang adapter-install records (adapter ack missing)")
+    for name, inst in engines.items():
+        if len(inst) != steps or len(exp) != steps:
+            problems.append(f"{name}: {len(inst)} installs, {len(exp)} exports for {steps} rollout steps")
+        for k, rec in enumerate(inst):
+            if rec.get("weight_version") != k + 1:
+                problems.append(f"{name}: install {k} has weight_version {rec.get('weight_version')}, expected {k + 1}")
+            if rec.get("slot_sha256") != rec.get("streamed_sha256"):
+                problems.append(f"{name}: install {k}: slot {rec.get('slot_sha256')} != streamed {rec.get('streamed_sha256')}")
+            if k < len(exp) and rec.get("streamed_sha256") != exp[k]["sha256"]:
+                problems.append(f"{name}: install {k}: streamed {rec.get('streamed_sha256')} != trainer export {exp[k]['sha256']}")
+            if rec.get("rank") != 32 or float(rec.get("alpha") or 0) != 64.0:
+                problems.append(f"{name}: install {k}: LoRA r{rec.get('rank')} alpha {rec.get('alpha')} (plan D5: r32 alpha 64)")
+    acks = [g.get("adapter_ack") for g in gate]
+    if gate and not all(a is True for a in acks):
+        problems.append(f"in-loop adapter ack not True on {sum(1 for a in acks if a is not True)} of {len(acks)} microbatches")
+    return dict(problems=problems, installs={k: len(v) for k, v in engines.items()}, exports=len(exp))
+
+
+def _backward_steps(out: Path, *, steps: int, gen2: bool) -> dict[str, Any]:
+    """Item 28: the trainer's backward kernels per rollout step (H6 writes ``snapshot_backward_runtime``
+    after each ``train(rollout_id)``); under gen 2 any gen-1 fixed-leaf backward fails."""
+    from rl_engine.integrations.common import muse_strict
+
+    rows = _jsonl(str(out / "readback" / "trainer-bwd-rank*.jsonl"))
+    problems: list[str] = []
+    seen = {}
+    for r in rows:
+        seen.setdefault(int(r["rollout_id"]), []).append(r)
+    kernels = sorted({rec.get("kernel_id") for r in rows for rec in (r.get("snapshot") or {}).values()}, key=str)
+    for step in range(steps):
+        recs = seen.get(step, [])
+        if not recs or not any(r.get("snapshot") for r in recs):
+            problems.append(f"step {step}: no trainer backward-kernel record")
+        for r in recs:
+            env = {muse_strict.GEN2_ENV: "1"} if gen2 else {}
+            problems += [f"step {step}: {m}" for m in muse_strict.check_gen2_backward(r.get("snapshot") or {}, env)]
+    return dict(problems=problems, kernels=kernels)
+
+
+def _recount(out: Path) -> dict[str, Any]:
+    from rl_engine.validation.models.muse_glimmer.miles_run_report import recount
+
+    try:
+        r = recount(out)
+    except Exception as exc:  # noqa: BLE001 - reported as a failed check, never skipped
+        return {"status": "ERROR", "problems": [f"recount raised {type(exc).__name__}: {exc}"]}
+    return {k: r[k] for k in ("status", "problems", "calls", "tokens", "mismatches", "nonfinite")}
 
 
 def report_run(out: Path, *, expect_flip: str | None = None, train_rc: int | None = None,
                native: bool = False, passthrough: bool = False) -> dict[str, Any]:
-    """The run verdict (section 2 gates 1-6 in their M2 form); writes verdict.json + bundle_gate.*."""
+    """The run verdict (section 2 gates 1-6 in their M2 form); writes verdict.json + bundle_gate.*.
+
+    Status: ``PASS`` only for a gated gen-2 run (gen 2 read from the markers) with every gate met;
+    ``DEV-PASS`` for the same evidence without gen 2 (never an acceptance result, rc 1); controls give
+    ``PASS-AS-CONTROL`` only with their full signature, ``BROKEN-GATE`` when the baseline gate passed."""
     from rl_engine.integrations.common.logprob_gate import check_markers
 
     out = Path(out)
     problems: list[str] = []
     gate = _jsonl(str(out / "gate" / "gate-rank*.jsonl"))
     metrics = _ci_metrics(out / "ci")
-    steps: dict[Any, dict[str, Any]] = {}
+    steps: dict[int, dict[str, Any]] = {}
     for g in gate:
-        s = steps.setdefault(g["rollout_id"], dict(tokens=0, mismatches=0, nonfinite=0, k3_sum=0.0, microbatches=0,
-                                                   adapter=set(), selftest_k=g.get("selftest_k", 0)))
+        s = steps.setdefault(int(g["rollout_id"]), dict(tokens=0, response_tokens=0, mismatches=0, nonfinite=0,
+                                                        k3_sum=0.0, microbatches=0, adapter=set(),
+                                                        selftest_k=g.get("selftest_k", 0), flips=0))
         for k in ("tokens", "mismatches", "nonfinite"):
             s[k] += g[k]
+        s["response_tokens"] += int(g.get("response_tokens", -10**9))
         s["k3_sum"] += g["k3_sum"]
         s["microbatches"] += 1
+        s["flips"] += len(g.get("selftest_positions") or [])
         s["adapter"].add(g.get("adapter_sha256"))
     run_json = json.loads((out / "run.json").read_text()) if (out / "run.json").exists() else {}
-    want_steps = run_json.get("steps")
+    want_steps = int(run_json.get("steps") or len(steps) or 0)
+    layers = (run_json.get("stage") or {}).get("layers")
+    variant = (run_json.get("stage") or {}).get("variant")
     if not native:
         if not gate:
             problems.append("no gate records (the custom-TIS gate never ran)")
-        if want_steps is not None and len(steps) != want_steps:
-            problems.append(f"gate records for {len(steps)} rollout steps, expected {want_steps}")
-        for rid, s in sorted(steps.items(), key=lambda kv: str(kv[0])):
+        if sorted(steps) != list(range(want_steps)):
+            problems.append(f"gate records for rollout steps {sorted(steps)}, expected 0..{want_steps - 1}")
+        for rid, s in sorted(steps.items()):
             if s["tokens"] <= 0:
                 problems.append(f"step {rid}: no compared tokens")
+            if s["tokens"] != s["response_tokens"]:
+                problems.append(f"step {rid}: compared tokens {s['tokens']} != sum of response lengths {s['response_tokens']}")
     abs_diff = _metric(metrics, "train/train_rollout_logprob_abs_diff")
     kl = _metric(metrics, "train/train_rollout_kl")
     ppo_kl = _metric(metrics, "train/ppo_kl")
     grad = _metric(metrics, "train/grad_norm")
-    nonzero_grad = sum(1 for _, v in grad if isinstance(v, (int, float)) and v > 0)
+    nonzero_grad = sum(1 for _, v in grad if _finite_pos(v))
     mismatch_total = sum(s["mismatches"] for s in steps.values())
     bits_ok = bool(steps) and all(s["mismatches"] == 0 and s["nonfinite"] == 0 and s["k3_sum"] == 0.0 for s in steps.values())
-    miles_ok = bool(abs_diff) and all(v == 0.0 for _, v in abs_diff) and bool(kl) and all(v == 0.0 for _, v in kl)
+    if not native and steps and not bits_ok:
+        bad = {rid: (s["mismatches"], s["nonfinite"], s["k3_sum"]) for rid, s in sorted(steps.items())
+               if s["mismatches"] or s["nonfinite"] or s["k3_sum"]}
+        problems.append(f"bits: (mismatches, nonfinite, k3) per failing step {bad}")
+    miles_problems = []
+    for name, series, check in (("train_rollout_logprob_abs_diff", abs_diff, _finite_zero),
+                                ("train_rollout_kl", kl, _finite_zero), ("ppo_kl", ppo_kl, _finite_zero)):
+        if len(series) != want_steps:
+            miles_problems.append(f"Miles {name}: {len(series)} values for {want_steps} steps")
+        bad = [(st, v) for st, v in series if not check(v)]
+        if bad:
+            miles_problems.append(f"Miles {name} != 0.0 at {bad[:4]}")
+    if len(grad) != want_steps:
+        miles_problems.append(f"Miles grad_norm: {len(grad)} values for {want_steps} steps")
+    if any(not (_finite_pos(v) or _finite_zero(v)) for _, v in grad):
+        miles_problems.append(f"Miles grad_norm has a non-finite value: {grad}")
+    if nonzero_grad < 1:
+        miles_problems.append("no step with grad_norm > 0 (item 18: the adapter never trained)")
+    miles_ok = not miles_problems
     markers = _markers(out / "readback")
     marker_verdict = check_markers(markers, expect_strict={"rollout": not passthrough}) if not native else None
-    trainer_exports = _jsonl(str(out / "readback" / "adapter-trainer-rank*.jsonl"))
-    installs = [r for r in _jsonl(str(out / "readback" / "sglang-gpu*.jsonl")) if r.get("kind") == "lora_install"]
-    adapter_problems = []
-    for i, inst in enumerate(installs):
-        if inst.get("slot_sha256") != inst.get("streamed_sha256"):
-            adapter_problems.append(f"install {i}: slot {inst.get('slot_sha256')} != streamed {inst.get('streamed_sha256')}")
-        if i < len(trainer_exports) and inst.get("slot_sha256") != trainer_exports[i]["sha256"]:
-            adapter_problems.append(f"install {i}: slot {inst.get('slot_sha256')} != trainer export {trainer_exports[i]['sha256']}")
+    gen2_state = _gen2_from_markers([m for m in markers if m.get("strict")]) if not native else {"gated_gen2": False}
+    fwd = adapters = bwd = recount = None
     if not native:
+        problems += miles_problems
         if marker_verdict["status"] != "PASS":
             problems += [f"marker: {m}" for m in marker_verdict["problems"]]
-        if not passthrough and not installs:
-            problems.append("no SGLang adapter-install records (adapter ack missing)")
-        problems += adapter_problems
-        if not abs_diff or not kl:
-            problems.append("Miles CI-history lacks train_rollout_logprob_abs_diff / train_rollout_kl")
+        problems += [f"marker: {m}" for m in _check_tree_variant(markers, variant)]
+        fwd = _forward_steps(out, steps=want_steps, layers=layers, passthrough=passthrough)
+        problems += fwd["problems"]
+        if not passthrough:
+            adapters = _adapter_steps(out, steps=want_steps, gate=gate)
+            problems += adapters["problems"]
+        bwd = _backward_steps(out, steps=want_steps, gen2=gen2_state["gated_gen2"])
+        problems += bwd["problems"]
+        recount = _recount(out)
+        if recount["status"] != "AGREE":
+            problems += [f"recount: {m}" for m in recount["problems"][:6]] or ["recount did not AGREE"]
+        if run_json.get("gen2") and not gen2_state["gated_gen2"]:
+            problems.append(f"run asked for gen 2 but the markers do not show it: {gen2_state['why']}")
     if train_rc not in (None, 0):
         problems.append(f"train.py exited {train_rc}")
-    status = "PASS" if (not problems and bits_ok and miles_ok) else "FAIL"
+    gate_ok = not problems and bits_ok and miles_ok
+    if gate_ok:
+        status = "PASS" if gen2_state["gated_gen2"] else "DEV-PASS"
+    else:
+        status = "FAIL"
     flip = None
+    signature: list[str] = []
     if expect_flip:
+        full = train_rc in (None, 0) and sorted(steps) == list(range(want_steps)) and want_steps > 0
+        if not full:
+            signature.append("control run incomplete (train rc != 0 or a rollout step without gate records)")
         if expect_flip == "nc-a":
-            flip = mismatch_total > 0 or bool(adapter_problems)
+            # gate 6(a): the initial adapter stays installed; from the first optimizer step on every
+            # rollout mismatches, grad_norm > 0 at step 0, and the adapter ack fails at those steps
+            later = [rid for rid in steps if rid >= 1]
+            if want_steps < 2:
+                signature.append("NC-A needs >= 2 rollout steps")
+            if steps.get(0, {}).get("mismatches", 1) != 0:
+                signature.append("NC-A step 0 (initial adapter on both sides) must match")
+            if not all(steps[r]["mismatches"] > 0 for r in later) or not later:
+                signature.append("NC-A: a rollout after the first optimizer step had 0 mismatches")
+            if not (grad and _finite_pos(grad[0][1])):
+                signature.append("NC-A precondition grad_norm > 0 at step 0 not met")
+            # the skipped installs leave the slots on the initial adapter: slot != streamed (== export)
+            if not adapters or not any(("trainer export" in m or "slot" in m) for m in adapters["problems"]):
+                signature.append("NC-A: the adapter-digest check did not fail")
+            if not all(g.get("adapter_ack") is False for g in gate if g["rollout_id"] >= 1):
+                signature.append("NC-A: the in-loop adapter ack did not fail after step 0")
         elif expect_flip == "nc-b":
-            # the rollout marker reads native (checked with expect_strict rollout=False) and bits differ
-            flip = mismatch_total > 0 and marker_verdict is not None and marker_verdict["status"] == "PASS"
+            if steps.get(0, {}).get("mismatches", 0) <= 0:
+                signature.append("NC-B: no mismatch at the first rollout step")
+            if marker_verdict is None or marker_verdict["status"] != "PASS":
+                signature.append("NC-B: the rollout marker did not read native")
         elif expect_flip == "nc-c":
-            ks = {s["selftest_k"] for s in steps.values()}
-            per_mb = [g["mismatches"] == g.get("selftest_k") for g in gate]
-            flip = bool(gate) and all(per_mb) and ks and min(ks) > 0
-        status = "PASS-AS-CONTROL" if flip and status == "FAIL" else ("BROKEN-GATE" if status == "PASS" else "FAIL")
+            per_mb = [g["mismatches"] == len(g.get("selftest_positions") or []) for g in gate]
+            full_k = [len(g.get("selftest_positions") or []) == g.get("selftest_k") for g in gate]
+            if not gate or not all(per_mb):
+                signature.append("NC-C: a microbatch's mismatches != its flipped positions")
+            if not any(full_k) or not any(g.get("selftest_k", 0) > 0 for g in gate):
+                signature.append("NC-C: no microbatch flipped the full k (k > 0)")
+            if not all(s["k3_sum"] > 0 for s in steps.values() if s["flips"]):
+                signature.append("NC-C: FP64 k3 == 0 on a step with flips")
+        flip = not signature
+        if status in ("PASS", "DEV-PASS"):
+            status = "BROKEN-GATE"
+        elif flip:
+            status = "PASS-AS-CONTROL" if gen2_state["gated_gen2"] or passthrough else "DEV-PASS-AS-CONTROL"
+        else:
+            status = "FAIL"
     step_time = None
     if run_json.get("train_wall_s") and want_steps:
         step_time = run_json["train_wall_s"] / want_steps
     verdict = dict(
         status=status,
-        gated_gen2=bool(run_json.get("gen2")),
+        gated_gen2=gen2_state["gated_gen2"],
+        gen2_detail=gen2_state,
         overlay=bool(run_json.get("overlay")),
         problems=problems,
-        steps={str(k): {**v, "adapter": sorted(map(str, v["adapter"]))} for k, v in steps.items()},
+        control_signature=signature,
+        steps={str(k): {**v, "adapter": sorted(map(str, v["adapter"]))} for k, v in sorted(steps.items())},
         mismatches=mismatch_total,
         miles=dict(train_rollout_logprob_abs_diff=abs_diff, train_rollout_kl=kl, ppo_kl=ppo_kl,
                    grad_norm=grad, nonzero_grad_steps=nonzero_grad),
         markers=marker_verdict,
-        adapter_installs=len(installs),
-        trainer_exports=len(trainer_exports),
+        readback=None if fwd is None else {k: v for k, v in fwd.items() if k != "steps"},
+        adapters=adapters,
+        backward=bwd,
+        recount=recount,
         expect_flip=expect_flip,
         train_rc=train_rc,
         train_wall_s=run_json.get("train_wall_s"),
@@ -411,10 +709,11 @@ def report_run(out: Path, *, expect_flip: str | None = None, train_rc: int | Non
     )
     (out / "verdict.json").write_text(json.dumps(verdict, indent=2, default=str) + "\n")
     with open(out / "bundle_gate.jsonl", "w") as fh:
-        for rid, s in sorted(verdict["steps"].items()):
-            fh.write(json.dumps({"check": "bits", "step": rid, **s}, default=str) + "\n")
+        for rid, s in sorted(verdict["steps"].items(), key=lambda kv: int(kv[0])):
+            fh.write(json.dumps({"check": "bits", "step": int(rid), **s}, default=str) + "\n")
         fh.write(json.dumps({"check": "markers", **(marker_verdict or {})}, default=str) + "\n")
-        fh.write(json.dumps({"check": "miles_metrics", "abs_diff": abs_diff, "kl": kl}) + "\n")
+        fh.write(json.dumps({"check": "miles_metrics", "abs_diff": abs_diff, "kl": kl, "ppo_kl": ppo_kl}) + "\n")
+        fh.write(json.dumps({"check": "verdict", "status": status, "gated_gen2": gen2_state["gated_gen2"]}) + "\n")
     (out / "bundle_gate.rc").write_text("0\n" if status in ("PASS", "PASS-AS-CONTROL") else "1\n")
     return verdict
 
@@ -442,6 +741,13 @@ def _parser() -> argparse.ArgumentParser:
         sp.add_argument("--overlay", action="store_true",
                         help="with --no-gen2: RL_KERNEL_MUSE_OVERLAY=1 on both sides (ov/all byte-identical ops)")
         sp.add_argument("--timeout", type=int, default=840)
+        sp.add_argument("--no-verify-weights", action="store_true",
+                        help="DEV ONLY: skip SGLang's bitwise view check at load (on by default in gated runs)")
+        # m2_controls.sh arguments: checked equal to the recipe (never change it)
+        for name in _M2_ARGS:
+            sp.add_argument("--" + name.replace("_", "-"), type=int, default=None)
+        sp.add_argument("--save", default=None)
+        sp.add_argument("--save-interval", type=int, default=None)
     rp = sub.add_parser("report")
     rp.add_argument("--out", required=True)
     rp.add_argument("--expect-flip", choices=CONTROLS, default=None)

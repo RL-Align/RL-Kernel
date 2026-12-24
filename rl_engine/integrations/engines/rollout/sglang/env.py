@@ -55,6 +55,7 @@ ALLOW_UNPINNED = PREFIX + "ALLOW_UNPINNED"
 OVERLAY = PREFIX + "OVERLAY"
 GEN2 = PREFIX + "GEN2"
 GEN2_OPS = PREFIX + "GEN2_OPS"
+OVERLAY_OPS = PREFIX + "OVERLAY_OPS"
 SKIP_ADAPTER_SYNC = PREFIX + "SKIP_ADAPTER_SYNC"  # = rl_engine.models.muse_glimmer.lora
 PACKAGE = "rl_engine.integrations.engines.rollout.sglang.models"
 MODES = ("strict", "passthrough")
@@ -178,7 +179,8 @@ def contract_id(model: Any, *, lora: bool | None = None) -> str:
     of the forward evidence its forwards produce, the LoRA kernel id included when adapters are
     on (``lora``; default: an adapter is installed). Same formula as Track T's
     ``strict_contract`` (torchtitan/models/muse_glimmer/model.py), read from L1, never a literal;
-    ``RL_KERNEL_MUSE_GEN2=1`` with no gen-2 kernel id raises (plan 0.1 item 28)."""
+    ``RL_KERNEL_MUSE_GEN2=1`` without the FULL gen-2 + overlay kernel set raises
+    (``common.muse_strict.check_gen2_contract``, plan 0.1 item 28)."""
     on = (getattr(model, "lora", None) is not None) if lora is None else bool(lora)
     ids = list(model.kernel_ids)
     if on:
@@ -187,12 +189,10 @@ def contract_id(model: Any, *, lora: bool | None = None) -> str:
         )
         ids = list(record["kernel_ids"])
     l1_switches()
-    flag = os.environ.get(GEN2, "0").strip()
-    if flag == "1" and not any("gen2" in k for k in ids):
-        raise StrictEnvError(
-            f"{GEN2}=1 but the L1 kernel ids {ids} name no gen-2 kernel; refusing to run gen 1 under "
-            "a gen-2 request (plan 0.1 item 28)"
-        )
+    # item 28: under RL_KERNEL_MUSE_GEN2=1 every gen-2 and overlay op of this L1 must be named
+    from rl_engine.integrations.common.muse_strict import check_gen2_contract
+
+    check_gen2_contract(ids)
     return "+".join(sorted(ids))
 
 

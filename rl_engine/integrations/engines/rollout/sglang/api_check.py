@@ -39,6 +39,16 @@ PINNED_SHA256 = {
         "5755beee2097a79c1f029750a36ede191b7a5d7ee518f9aaff23d59b392461cc"
     ),
     "mem_cache/memory_pool.py": "5d2cd4bc00031bb4ef3defb07ae2625ed82e27becce56b248601e166e776ac42",
+    # files the guards and hooks read fields from (review lens failclosed 7)
+    "managers/req.py": "745d2ac260b75fe1f7f0dfa45de014b626c7ece6a33b8c7d803e92eab7ffe54f",
+    "model_executor/forward_batch_info.py": "f471aca4da680ac62845c78e6f1015038b5a15335e5ae9f2a9820a82a752c761",
+    "sampling/sampling_params.py": "ba81b11abc54a1ef39ed3dfca253640c1c9d83a1ef9fc909dc9cdda259ce4acc",
+    "sampling/sampling_pipeline.py": "af04fe570fe8ba63d038fdbd86b4a2fdfda473d2a616d77a3a42d6daf059a86f",
+    "model_executor/forward_context.py": "9e4b468adb67e141496cc2e9c3c3b1649e6aabd421628dd13edfcdc0723537b3",
+    "runtime_context.py": "842972a9e322e531966e6c8c633a37112d5ae7b8a346e843ad2ef1450d468c62",
+    "model_executor/cuda_graph_config.py": "e88ae77e37167eeafa3de3a1d744a96cc59cabccce3a3b5dfdb677961071d992",
+    "constants.py": "09b8bdb856c27a5c985fcbf5f719bdb86226c59612badd14286c45a30c86b003",
+    "arg_groups/choices.py": "fb3ec23e5a1ed99abfd5713c51c2cd24afa8dc24c5614d7317c6553f3ca14f7b",
 }
 OFFSET_NORM_SUFFIXES = (
     "input_layernorm.weight",

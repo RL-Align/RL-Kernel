@@ -43,8 +43,11 @@ def recount(run: Path) -> dict[str, Any]:
         for s in data["samples"]:
             if "rollout_log_probs" not in s:
                 raise ValueError(f"{path}: a sample without rollout_log_probs")
-            train.append(s["old_log_probs"].float())
-            rollout.append(s["rollout_log_probs"].float())
+            for key in ("old_log_probs", "rollout_log_probs"):
+                if s[key].dtype != torch.float32:
+                    raise ValueError(f"{path}: {key} is {s[key].dtype}, the gate compares FP32 only")
+            train.append(s["old_log_probs"])
+            rollout.append(s["rollout_log_probs"])
             mask.append((s["local_loss_mask"] != 0).to(torch.int32))
         g = compare_logprobs(train, rollout, mask)
         calls.append(dict(rank=rank, call=call, **g.as_dict()))

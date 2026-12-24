@@ -45,9 +45,11 @@ def _rank_info(parallel_state: Any) -> tuple[int, int, int]:
     rank = 0
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         rank = int(torch.distributed.get_rank())
-    tp = getattr(parallel_state, "tp", None)
-    tp_rank = int(getattr(tp, "rank", 0)) if tp is not None else 0
-    tp_size = int(getattr(tp, "size", 1)) if tp is not None else 1
+    if parallel_state is None:
+        raise GateViolation("exact_gate needs Miles' parallel_state (TP size is checked, never assumed)")
+    tp = parallel_state.tp
+    tp_rank = int(tp.rank)
+    tp_size = int(tp.size)
     return rank, tp_rank, tp_size
 
 
@@ -63,10 +65,10 @@ def selftest_positions(lens: list[int], mask: list[torch.Tensor], k: int, seed: 
         keep = (m.reshape(-1).cpu() != 0).nonzero().flatten().tolist()
         candidates.extend(offset + i for i in keep if i != 0)
         offset += n
-    if len(candidates) < k:
-        raise GateViolation(f"NC-C: {k} flips asked, only {len(candidates)} compared positions")
+    # a short microbatch flips every candidate it has (the record carries the actual count; the verdict
+    # requires one microbatch with the full k)
     g = torch.Generator().manual_seed(int(hashlib.sha256(seed.encode()).hexdigest()[:15], 16))
-    pick = torch.randperm(len(candidates), generator=g)[:k].tolist()
+    pick = torch.randperm(len(candidates), generator=g)[: min(k, len(candidates))].tolist()
     return sorted(candidates[i] for i in pick)
 
 
@@ -162,10 +164,13 @@ def exact_gate(
         )
     export = hooks.last_export()
     ack = rollout_adapter_ack()
-    ack_ok = None
-    if ack is not None and export is not None:
-        # plan gate 5: the adapter SGLang installed for this rollout is the trainer's last export
-        ack_ok = ack.get("slot_sha256") == export["sha256"] == ack.get("streamed_sha256")
+    # plan gate 5: the adapter SGLang installed for this rollout is the trainer's last export; missing
+    # evidence on either side is a failed ack (False), never a pass
+    ack_ok = (
+        ack is not None and export is not None
+        and ack.get("slot_sha256") == export["sha256"] == ack.get("streamed_sha256")
+        and bool(ack.get("installed"))
+    )
     record = dict(
         schema=SCHEMA,
         rollout_id=rollout_id,
@@ -174,6 +179,7 @@ def exact_gate(
         microbatch=microbatch,
         samples=len(lens),
         tokens=result.tokens,
+        response_tokens=int(sum(lens)),
         mismatches=result.mismatches,
         nonfinite=result.nonfinite,
         k3_sum=result.k3_sum,
@@ -184,7 +190,7 @@ def exact_gate(
         selftest_positions=flipped,
         rollout_slot_sha256=None if ack is None else ack.get("slot_sha256"),
         adapter_ack=ack_ok,
-        passed=result.passed and ack_ok is not False,
+        passed=result.passed and ack_ok,
     )
     gate_dir = os.environ.get(menv.GATE_DIR)
     if gate_dir and tp_rank == 0:

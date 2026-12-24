@@ -14,6 +14,7 @@ from rl_engine.integrations.orchestrators.miles import hooks
 @pytest.fixture(autouse=True)
 def _no_pins(monkeypatch):
     monkeypatch.setattr(hooks.pins, "verify", lambda *a, **k: "stub")
+    monkeypatch.setattr(hooks.pins, "verify_all", lambda *a, **k: {})
     monkeypatch.setitem(hooks.STATE, "model", None)
     monkeypatch.setitem(hooks.STATE, "exports", [])
     monkeypatch.setitem(hooks.STATE, "rollout_id", None)
@@ -37,6 +38,8 @@ def good_args(**over):
         update_weights_interval=1, tensor_model_parallel_size=1, rollout_num_gpus_per_engine=1,
         lora_rank=32, lora_alpha=64, lora_dropout=0.0, lora_type="lora", exclude_modules=None,
         target_modules=",".join(hooks.ALLOWED_TARGETS),
+        loss_type="policy_loss", advantage_estimator="grpo", use_opsm=False, titan_fp8_recipe=None,
+        recompute_logprobs_via_prefill=False, fully_async=False,
     )
     a.update(over)
     return SimpleNamespace(**a)
@@ -105,9 +108,26 @@ def test_lora_target_refusals(targets, match):
         hooks.check_strict_lora_args(good_args(target_modules=targets))
 
 
-def test_lora_rank_multiple_of_32():
-    with pytest.raises(hooks.HookError, match="multiple of 32"):
-        hooks.check_strict_lora_args(good_args(lora_rank=16))
+@pytest.mark.parametrize("over", [dict(lora_rank=16), dict(lora_rank=64), dict(lora_alpha=16), dict(lora_alpha=None)])
+def test_lora_rank_32_alpha_64_only(over):
+    with pytest.raises(hooks.HookError, match="plan D5"):
+        hooks.check_strict_lora_args(good_args(**over))
+
+
+@pytest.mark.parametrize(
+    "over,match",
+    [
+        (dict(loss_type="sft_loss"), "loss-type policy_loss"),
+        (dict(advantage_estimator="gspo"), "advantage-estimator grpo"),
+        (dict(use_opsm=True), "use-opsm"),
+        (dict(titan_fp8_recipe="rowwise"), "titan-fp8-recipe"),
+        (dict(recompute_logprobs_via_prefill=True), "recompute-logprobs-via-prefill"),
+        (dict(fully_async=True), "fully-async"),
+    ],
+)
+def test_strict_arg_guards_review_round(over, match):
+    with pytest.raises(hooks.HookError, match=match):
+        hooks.check_strict_args(good_args(**over))
 
 
 @pytest.mark.parametrize(

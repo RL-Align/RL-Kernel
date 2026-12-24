@@ -18,7 +18,13 @@ def _env(tmp_path, monkeypatch):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("RL_KERNEL_MUSE_GATE_DIR", str(tmp_path / "gate"))
     monkeypatch.setitem(hooks.STATE, "rollout_id", 7)
-    monkeypatch.setitem(hooks.STATE, "exports", [])
+    # a valid adapter ack by default (install == export); the ack tests replace it
+    monkeypatch.setitem(hooks.STATE, "exports", [dict(export_index=0, sha256="c" * 64)])
+    rb = tmp_path / "rb0"
+    rb.mkdir()
+    (rb / "sglang-gpu1-4.jsonl").write_text(json.dumps(dict(
+        kind="lora_install", t=1.0, slot_sha256="c" * 64, streamed_sha256="c" * 64, installed=True)) + "\n")
+    monkeypatch.setenv("RL_KERNEL_MUSE_READBACK_DIR", str(rb))
     gate._COUNTER.clear()
     return tmp_path
 
@@ -141,7 +147,7 @@ def test_adapter_ack_mismatch_fails_in_loop(_env, monkeypatch, tmp_path):
     rb = tmp_path / "rb"
     rb.mkdir()
     (rb / "sglang-gpu1-5.jsonl").write_text(json.dumps(dict(kind="lora_install", t=1.0, slot_sha256="b" * 64,
-                                                            streamed_sha256="b" * 64)) + "\n")
+                                                            streamed_sha256="b" * 64, installed=True)) + "\n")
     monkeypatch.setenv("RL_KERNEL_MUSE_READBACK_DIR", str(rb))
     monkeypatch.setitem(hooks.STATE, "exports", [dict(export_index=0, sha256="a" * 64)])
     with pytest.raises(gate.GateViolation, match="adapter_ack"):
@@ -149,6 +155,32 @@ def test_adapter_ack_mismatch_fails_in_loop(_env, monkeypatch, tmp_path):
     monkeypatch.setitem(hooks.STATE, "exports", [dict(export_index=0, sha256="b" * 64)])
     _call([torch.tensor([-1.0])], [torch.tensor([-1.0])])
     assert _records(_env)[-1]["adapter_ack"] is True and _records(_env)[-1]["passed"]
+
+
+def test_missing_adapter_evidence_fails_in_loop(_env, monkeypatch, tmp_path):
+    # no trainer export: a missing ack is a failed ack, never a pass (review lens fallback 4)
+    monkeypatch.setitem(hooks.STATE, "exports", [])
+    with pytest.raises(gate.GateViolation, match='"adapter_ack": false'):
+        _call([torch.tensor([-1.0])], [torch.tensor([-1.0])])
+    # no SGLang install line
+    monkeypatch.setitem(hooks.STATE, "exports", [dict(export_index=0, sha256="c" * 64)])
+    monkeypatch.setenv("RL_KERNEL_MUSE_READBACK_DIR", str(tmp_path / "empty"))
+    with pytest.raises(gate.GateViolation, match='"adapter_ack": false'):
+        _call([torch.tensor([-1.0])], [torch.tensor([-1.0])])
+
+
+def test_selftest_short_microbatch_flips_what_it_has(_env, monkeypatch):
+    monkeypatch.setenv("RL_KERNEL_MUSE_GATE_MODE", "observe")
+    monkeypatch.setenv("RL_KERNEL_MUSE_GATE_SELFTEST", "3")
+    _call([torch.tensor([-1.0, -2.0, -3.0])], [torch.tensor([-1.0, -2.0, -3.0])])
+    (rec,) = _records(_env)
+    assert rec["selftest_positions"] == [1, 2] and rec["mismatches"] == 2 and rec["k3_sum"] > 0
+
+
+def test_gate_needs_parallel_state(_env):
+    with pytest.raises(gate.GateViolation, match="parallel_state"):
+        gate.exact_gate(SimpleNamespace(), pg_loss=torch.zeros(1), train_log_probs=[torch.tensor([-1.0])],
+                        rollout_log_probs=[torch.tensor([-1.0])], loss_masks=[torch.ones(1)], parallel_state=None)
 
 
 def _dump(run, call, train, rollout):

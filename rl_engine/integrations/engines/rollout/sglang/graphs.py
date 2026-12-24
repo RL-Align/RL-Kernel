@@ -18,6 +18,12 @@ def require_graphs_disabled() -> None:
 
     cfg = get_exec().graph.cuda_graph_config
     if cfg is None:
+        # no resolved graph config at this pin's call site: fall back to the resolved CLI flags, never pass
+        from sglang.srt.runtime_context import get_server_args
+
+        args = get_server_args()
+        if not (args.disable_prefill_cuda_graph is True and args.disable_decode_cuda_graph is True):
+            raise RuntimeError("strict Muse Glimmer v1 runs eager: no graph config and graphs not disabled")
         return
     for phase_name in ("prefill", "decode"):
         phase = getattr(cfg, phase_name)

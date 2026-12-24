@@ -59,6 +59,19 @@ def check_server_args(args: Any, *, variant: str, lora: bool | None = None) -> N
     need(not _get(args, "enable_hierarchical_cache"), "hierarchical cache refused")
     need(not _get(args, "enable_return_hidden_states"), "enable_return_hidden_states refused")
     need(not _get(args, "enable_custom_logit_processor"), "custom logit processors refused")
+    # sampling / scheduling features that bypass the strict sampler or the 512-chunk rule (review
+    # lens failclosed 8; field names checked on the resolved ServerArgs at sglang-miles 0a126aaf)
+    need(not _get(args, "enable_watermark"), "--enable-watermark refused (sample_if_fused skips the strict sampler)")
+    need(not _get(args, "enable_dynamic_chunking"), "dynamic chunking refused (chunk size % 512)")
+    need(not _get(args, "enable_two_batch_overlap"), "two-batch overlap refused")
+    need(not _get(args, "enable_mis"), "enable_mis refused")
+    need(_get(args, "attn_dp_size") in (1, None), f"attn_dp_size={args.attn_dp_size}: attention DP refused")
+    need(_get(args, "dcp_size") in (1, None), f"dcp_size={args.dcp_size} refused")
+    need(not _get(args, "enable_memory_saver"),
+         "--enable-memory-saver refused until the resume checks (KV re-zero, base digest recheck) exist")
+    backend = _get(args, "sampling_backend")
+    need(backend is None or backend in _builtin_sampling_backends(),
+         f"sampling_backend={backend!r}: only the built-in Sampler (strict hook) is allowed")
     enable_lora = bool(_get(args, "enable_lora"))
     if lora is not None:
         need(enable_lora == lora, f"enable_lora={enable_lora}, expected {lora}")
@@ -81,6 +94,13 @@ def check_server_args(args: Any, *, variant: str, lora: bool | None = None) -> N
         problems.append(str(exc))
     if problems:
         raise StrictServingError("strict SGLang serving refused: " + "; ".join(problems))
+
+
+def _builtin_sampling_backends() -> frozenset:
+    from sglang.srt.layers import sampler
+
+    custom = set(getattr(sampler, "_CUSTOM_SAMPLER_FACTORIES"))
+    return frozenset(set(sampler.BUILT_IN_SAMPLING_BACKENDS) - custom)
 
 
 def _top_k_ok(top_k: int) -> bool:
@@ -119,12 +139,20 @@ def check_request(req: Any) -> None:
         bad.append("custom logit processor")
     if getattr(p, "watermark", None):
         bad.append("watermark")
-    if int(getattr(req, "top_logprobs_num", 0) or 0) > 0:
-        bad.append(f"top_logprobs_num={req.top_logprobs_num}")
-    if getattr(req, "token_ids_logprob", None):
+    # at sglang-miles 0a126aaf these live on ``req.logprob`` (managers/req.py:108-111,626-629)
+    lp = req.logprob
+    if int(lp.top_logprobs_num or 0) > 0:
+        bad.append(f"top_logprobs_num={lp.top_logprobs_num}")
+    if lp.token_ids_logprob or lp.token_ids_logprob_rows:
         bad.append("token_ids_logprob")
+    if req.return_sampling_mask:
+        # native Sampler._build_sampling_mask_output computes selected logprobs from native logits and Miles'
+        # append_sampling_metadata would replace the rollout logprobs with them
+        bad.append("return_sampling_mask")
     if getattr(req, "return_hidden_states", False):
         bad.append("return_hidden_states")
+    if SERVER["lora"] and req.lora_id is None:
+        bad.append("no adapter on a LoRA server (only an admitted health check may run the base model)")
     if bad:
         raise StrictServingError(
             f"strict Muse Glimmer refuses request {getattr(req, 'rid', '?')}: " + ", ".join(bad)
@@ -132,6 +160,7 @@ def check_request(req: Any) -> None:
 
 
 HEALTH_CHECKS = {"admitted": 0}
+SERVER = {"lora": False}  # set by the strict model at init (enable_lora of the resolved args)
 
 
 def _is_health_check(req: Any) -> bool:
@@ -171,9 +200,10 @@ def check_forward(forward_batch: Any, *, lora_enabled: bool, installed_id: str |
     LoRA on the server, or only base requests such as Miles' ``/health_generate``), served with
     the adapters off; an adapter batch must name the adapter installed in the strict slots."""
     forward_mode_name(forward_batch)
-    if getattr(forward_batch, "out_cache_loc_is_physical", True) is not True:
+    # plain attribute access: a renamed field raises instead of reading "base batch" / "physical"
+    if forward_batch.out_cache_loc_is_physical is not True:
         raise RuntimeError("strict Muse Glimmer needs physical out_cache_loc")
-    ids = getattr(forward_batch, "lora_ids", None)
+    ids = forward_batch.lora_ids
     if not lora_enabled:
         if ids and any(i is not None for i in ids):
             raise RuntimeError("a LoRA id reached a server started without LoRA")

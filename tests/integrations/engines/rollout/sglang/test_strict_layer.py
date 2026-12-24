@@ -72,8 +72,16 @@ def test_contract_id_from_l1(monkeypatch):
     cid = env.contract_id(model, lora=True)  # Track T's strict_contract formula
     assert cid == "+".join(sorted(ids + ("muse_glimmer.lora.muse-lora-v1",))) and calls[0]["lora"] == [True]
     monkeypatch.setenv(env.GEN2, "1")
-    with pytest.raises(env.StrictEnvError, match="no gen-2 kernel"):
+    from rl_engine.integrations.common.muse_strict import Gen2ContractError
+
+    with pytest.raises(Gen2ContractError, match="no gen-2 kernel"):
         env.contract_id(model)
+    # a gen-2 SUBSET (one op) is refused too: a gated run runs every gen-2 and overlay op (item 28)
+    sub = ids + ("muse_glimmer.gen2.seg8[k@abcdef012]",)
+    model2 = SimpleNamespace(kernel_ids=sub, lora=None, forward_evidence=evidence)
+    monkeypatch.setenv("RL_KERNEL_MUSE_OVERLAY", "1")
+    with pytest.raises(Gen2ContractError, match="qkvg"):
+        env.contract_id(model2)
 
 
 def test_forwarded_env():
@@ -99,6 +107,8 @@ def _args(**kw):
         enable_hierarchical_cache=False, enable_return_hidden_states=False,
         enable_custom_logit_processor=False, enable_lora=None, max_device_loras=None, page_size=16,
         kv_cache_dtype="bfloat16", speculative_algorithm=None, enable_mixed_chunk=False, context_length=40960,
+        enable_watermark=False, enable_dynamic_chunking=False, enable_two_batch_overlap=False, enable_mis=False,
+        attn_dp_size=1, dcp_size=1, enable_memory_saver=False, sampling_backend=None,
     )
     base.update(kw)
     return SimpleNamespace(**base)
@@ -112,6 +122,9 @@ def test_server_args_guard():
         dict(enable_mixed_chunk=True), dict(context_length=262144), dict(quantization="fp8"),
         dict(rl_on_policy_target="qwen3_dense_true_on_policy_v1"), dict(speculative_algorithm="EAGLE"),
         dict(enable_lora=True, max_device_loras=2), dict(language_model_only=False),
+        dict(enable_watermark=True), dict(enable_dynamic_chunking=True), dict(enable_two_batch_overlap=True),
+        dict(enable_mis=True), dict(attn_dp_size=2), dict(dcp_size=2), dict(enable_memory_saver=True),
+        dict(sampling_backend="my_custom"),
     ):
         with pytest.raises(StrictServingError):
             guards.check_server_args(_args(**bad), variant="1.0")
@@ -127,18 +140,28 @@ def test_request_guard():
         p = dict(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.0, max_new_tokens=16, frequency_penalty=0.0,
                  presence_penalty=0.0, repetition_penalty=1.0, logit_bias=None, json_schema=None,
                  regex=None, ebnf=None, structural_tag=None, custom_params=None, watermark=None)
-        r = dict(rid="r", top_logprobs_num=0, token_ids_logprob=None, return_hidden_states=False,
-                 origin_input_ids=[1, 2], return_logprob=True)
+        r = dict(rid="r", return_hidden_states=False, origin_input_ids=[1, 2], return_logprob=True,
+                 return_sampling_mask=False, lora_id=None)
+        lp = dict(top_logprobs_num=0, token_ids_logprob=None, token_ids_logprob_rows=None)
         for k, v in kw.items():
-            (p if k in p else r)[k] = v
-        return SimpleNamespace(sampling_params=SimpleNamespace(**p), **r)
+            (p if k in p else lp if k in lp else r)[k] = v
+        return SimpleNamespace(sampling_params=SimpleNamespace(**p), logprob=SimpleNamespace(**lp), **r)
 
     guards.check_request(req())
     for bad in (dict(temperature=0.7), dict(top_k=1), dict(top_p=0.9), dict(min_p=0.1),
                 dict(repetition_penalty=1.1), dict(logit_bias={1: 2.0}), dict(regex="a"),
-                dict(top_logprobs_num=5), dict(return_hidden_states=True)):
+                dict(top_logprobs_num=5), dict(return_hidden_states=True), dict(token_ids_logprob=[3]),
+                dict(return_sampling_mask=True)):
         with pytest.raises(StrictServingError):
             guards.check_request(req(**bad))
+    # on a LoRA server a request without the adapter is refused (only the admitted health check runs base)
+    guards.SERVER["lora"] = True
+    try:
+        with pytest.raises(StrictServingError, match="no adapter"):
+            guards.check_request(req())
+        guards.check_request(req(lora_id="a"))
+    finally:
+        guards.SERVER["lora"] = False
     # a tokenizer-minted liveness probe (greedy, 1 token on [0], no logprobs) is admitted ...
     probe = dict(rid="HEALTH_CHECK_abc", temperature=1.0, top_k=1, origin_input_ids=[0], max_new_tokens=1,
                  return_logprob=False)
@@ -152,11 +175,14 @@ def test_request_guard():
 
 
 def test_forward_guard_adapters():
-    fb = SimpleNamespace(forward_mode=SimpleNamespace(name="EXTEND"), lora_ids=None)
+    fb = SimpleNamespace(forward_mode=SimpleNamespace(name="EXTEND"), lora_ids=None, out_cache_loc_is_physical=True)
     assert guards.check_forward(fb, lora_enabled=False, installed_id=None) is None
     with pytest.raises(NotImplementedError):
         guards.check_forward(SimpleNamespace(forward_mode=SimpleNamespace(name="MIXED")), lora_enabled=False,
                              installed_id=None)
+    with pytest.raises(RuntimeError, match="physical"):
+        guards.check_forward(SimpleNamespace(forward_mode=SimpleNamespace(name="EXTEND"), lora_ids=None,
+                                             out_cache_loc_is_physical=False), lora_enabled=False, installed_id=None)
     fb.lora_ids = ["a", "b"]
     with pytest.raises(RuntimeError, match="mixed adapter ids"):
         guards.check_forward(fb, lora_enabled=True, installed_id="a")

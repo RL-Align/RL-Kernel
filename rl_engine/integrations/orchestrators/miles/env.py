@@ -44,6 +44,17 @@ SGLANG_MODES = ("strict", "passthrough")
 GATE_MODES = ("enforce", "observe")
 TP_F_ERROR = "TP>1 not yet qualified (milestone TP-F)"
 
+# Names read by the other tracks (S: SGLang package env, T: TorchTitan package, L1: overlay subset). Kept as
+# literals here because this module is torch-free (the bootstrap imports it at interpreter start);
+# tests/integrations/orchestrators/miles/test_env_names.py asserts this set equals every RL_KERNEL_MUSE_*
+# name the tree reads, so a rename on either side fails a CPU test instead of being refused/ignored at run time.
+SGLANG_VERIFY_WEIGHTS = PREFIX + "SGLANG_VERIFY_WEIGHTS"  # S: bitwise view check vs the checkpoint (plan 6.1)
+SGLANG_CHECK_SLOTS = PREFIX + "SGLANG_CHECK_SLOTS"  # S: KV slot / position checks
+SGLANG_DUMP_LOGITS = PREFIX + "SGLANG_DUMP_LOGITS"  # S: sampling-logits dump dir (probe diagnostic)
+SGLANG_LORA = PREFIX + "SGLANG_LORA"  # S: native | strict_only
+SGLANG_BACKEND = PREFIX + "BACKEND"  # S: L1 backend (cuda default); named in the contract id
+TITAN_BACKEND = PREFIX + "TITAN_BACKEND"  # T: L1 backend (cuda default); named in the contract id
+OVERLAY_OPS = PREFIX + "OVERLAY_OPS"  # L1 overlay subset: refused in gated runs (item 28)
 # Every RL_KERNEL_MUSE_* name this integration knows; any other one in a gated run is refused.
 KNOWN = frozenset(
     {
@@ -58,13 +69,23 @@ KNOWN = frozenset(
         GEN2,
         GEN2_OPS,
         ALLOW_UNPINNED,
-        # L1 / track S diagnostics that a gated run may carry (values recorded, never defaulted)
-        PREFIX + "CHECK_SLOTS",
-        PREFIX + "SGLANG_LORA",
+        SGLANG_VERIFY_WEIGHTS,
+        SGLANG_CHECK_SLOTS,
+        SGLANG_DUMP_LOGITS,
+        SGLANG_LORA,
+        SGLANG_BACKEND,
+        TITAN_BACKEND,
+        OVERLAY_OPS,
     }
 )
+# Caller values the launcher passes through on purpose (diagnostics that do not change the arithmetic);
+# every other inherited RL_KERNEL_MUSE_* must be absent or equal to the planned value.
+PASSTHROUGH = frozenset({SGLANG_DUMP_LOGITS})
+# Deterministic Triton codegen on both sides: Triton 3.9's default for fp fusion, set and recorded so a
+# Triton upgrade (3.10 flips the default) cannot change kernel bytes silently (rehearsal-L16 finding 6).
+TRITON_ENV = {"TRITON_DEFAULT_FP_FUSION": "1"}
 # Forwarded into Ray's runtime_env besides every RL_KERNEL_* name (hook H3)
-FORWARDED_EXACT = (SGLANG_PACKAGE_ENV, CANONICAL_TP, *CUBLAS_ENV, *NCCL_ENV)
+FORWARDED_EXACT = (SGLANG_PACKAGE_ENV, CANONICAL_TP, *CUBLAS_ENV, *NCCL_ENV, *TRITON_ENV)
 
 
 class StrictEnvError(RuntimeError):
@@ -133,6 +154,25 @@ def check_known(env: Mapping[str, str] = os.environ) -> None:
         raise StrictEnvError(f"unknown {PREFIX}* variables (fail closed): {unknown}")
 
 
+def check_inherited(inherited: Mapping[str, str], planned: Mapping[str, str]) -> dict[str, str]:
+    """The caller's ``RL_KERNEL_MUSE_*`` against the launch plan (rehearsal-L16 finding 4: a control switch
+    set by the caller must never be dropped silently). Unknown names raise; a known name whose value differs
+    from the plan raises (use the launcher flag that sets it, e.g. ``--control``); :data:`PASSTHROUGH` names
+    are returned to be passed on."""
+    mine = {k: v for k, v in inherited.items() if k.startswith(PREFIX)}
+    check_known(mine)
+    keep: dict[str, str] = {}
+    for k, v in sorted(mine.items()):
+        if k in PASSTHROUGH:
+            keep[k] = v
+        elif planned.get(k) != v:
+            raise StrictEnvError(
+                f"inherited {k}={v!r} differs from the launch plan ({planned.get(k)!r}); set it through the "
+                "launcher's flags (--control / --observe / --verify-weights ...) or unset it"
+            )
+    return keep
+
+
 def gated_env(
     *,
     gate_dir: str,
@@ -142,14 +182,18 @@ def gated_env(
     gen2: bool = True,
     gen2_ops: str | None = None,
     observe: bool = False,
+    verify_weights: str | None = None,
+    check_slots: bool = True,
     base: Mapping[str, str] = os.environ,
 ) -> dict[str, str]:
     """The variables a gated launch exports on BOTH sides (trainer actors and SGLang engines).
 
     ``control``: ``None`` (baseline), ``"nc-a"`` (skip adapter sync), ``"nc-b"`` (passthrough
     rollout), ``"nc-c"`` (gate selftest flipping ``selftest`` positions). Controls run the gate in
-    observe mode. ``gen2`` sets ``RL_KERNEL_MUSE_OVERLAY=1 RL_KERNEL_MUSE_GEN2=1`` and passes the op
-    list from ``gen2_ops`` or the inherited ``RL_KERNEL_MUSE_GEN2_OPS`` (never invented here).
+    observe mode. ``gen2`` sets ``RL_KERNEL_MUSE_OVERLAY=1 RL_KERNEL_MUSE_GEN2=1`` with every gen-2 op
+    (item 28: an op subset in ``gen2_ops`` or the inherited ``RL_KERNEL_MUSE_GEN2_OPS`` / ``_OVERLAY_OPS``
+    is refused). ``verify_weights`` (checkpoint dir) turns on SGLang's bitwise view check at load (plan 6.1,
+    M1 exit); ``check_slots`` the per-forward KV slot / position checks.
     """
     out = {
         STRICT: "1",
@@ -159,14 +203,20 @@ def gated_env(
         GATE_MODE: "observe" if (observe or control) else "enforce",
         **CUBLAS_ENV,
         **NCCL_ENV,
+        **TRITON_ENV,
         SGLANG_PACKAGE_ENV: SGLANG_PACKAGE,
     }
+    if check_slots:
+        out[SGLANG_CHECK_SLOTS] = "1"
+    if verify_weights:
+        out[SGLANG_VERIFY_WEIGHTS] = str(verify_weights)
+    for name, value in ((GEN2_OPS, gen2_ops if gen2_ops is not None else base.get(GEN2_OPS)),
+                        (OVERLAY_OPS, base.get(OVERLAY_OPS))):
+        if value:
+            raise StrictEnvError(f"{name}={value!r}: a gated run runs every gen-2 / overlay op (plan item 28)")
     if gen2:
         out[OVERLAY] = "1"
         out[GEN2] = "1"
-        ops = gen2_ops if gen2_ops is not None else base.get(GEN2_OPS)
-        if ops:
-            out[GEN2_OPS] = ops
     if control is None:
         pass
     elif control == "nc-a":

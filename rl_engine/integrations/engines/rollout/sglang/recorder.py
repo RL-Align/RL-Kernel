@@ -42,18 +42,34 @@ def write_line(record: dict[str, Any]) -> None:
 
 
 def record_forward(l1: Any, *, mode: str, rows: int, expected_layers: int, extra: dict[str, Any],
-                   lora_kw: dict[str, Any] | None = None) -> dict[str, Any]:
+                   lora_kw: dict[str, Any] | None = None, layers_ran: int | None = None,
+                   fixed_leaf_calls: int = 0) -> dict[str, Any]:
     """Build, check and write one rollout forward-evidence record (``lora_kw`` = the adapter
-    override the forward ran with)."""
+    override the forward ran with). ``layers`` is the number of L1 layers that RAN (counted around
+    ``decoder_layer``) and ``fallback_free`` is false when a gen-1 fixed-leaf GEMM ran under gen 2
+    (``common.muse_strict``); either failing raises, so the request fails."""
+    from rl_engine.integrations.common import muse_strict
+
     rec = l1.forward_evidence(
         side="rollout", engine="sglang", mode=mode, rows=rows, base_sha256=extra.pop("base_sha256", None),
         **(lora_kw or {}),
     )
+    if layers_ran is None:
+        raise RuntimeError("strict forward evidence needs the counted layer visits")
+    rec["layers"] = int(layers_ran)
+    rec["fallback_free"] = bool(rec["fallback_free"]) and (
+        fixed_leaf_calls == 0 or not muse_strict.gen2_requested()
+    )
     if not rec["fallback_free"] or rec["layers"] != expected_layers:
-        raise RuntimeError(f"strict forward evidence incomplete: {rec['layers']} of {expected_layers} layers")
+        raise RuntimeError(
+            f"strict forward evidence incomplete: {rec['layers']} of {expected_layers} layers ran, "
+            f"{fixed_leaf_calls} gen-1 fixed-leaf GEMMs under gen 2"
+        )
     rec.update(extra)
+    rec["fixed_leaf_calls"] = int(fixed_leaf_calls)
     rec["t"] = time.time()
     rec["kind"] = "forward"
+    rec["pid"] = os.getpid()
     _LAST.clear()
     _LAST.update(rec)
     write_line(rec)

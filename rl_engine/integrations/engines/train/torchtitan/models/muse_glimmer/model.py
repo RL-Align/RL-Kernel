@@ -91,7 +91,7 @@ __all__ = [
 ENGINE = "miles-torchtitan"
 READBACK_ENV = "RL_KERNEL_MUSE_READBACK_DIR"
 BACKEND_ENV = "RL_KERNEL_MUSE_TITAN_BACKEND"
-GEN_ENVS = ("RL_KERNEL_MUSE_OVERLAY", "RL_KERNEL_MUSE_GEN2", "RL_KERNEL_MUSE_GEN2_OPS")
+GEN_ENVS = ("RL_KERNEL_MUSE_OVERLAY", "RL_KERNEL_MUSE_GEN2", "RL_KERNEL_MUSE_GEN2_OPS", "RL_KERNEL_MUSE_OVERLAY_OPS")
 TP_NOT_QUALIFIED = "TP>1 not yet qualified (milestone TP-F)"
 _HF_PREFIX = "model.language_model."
 _ATTN = ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj")
@@ -284,6 +284,33 @@ class MuseTitanBlock(Module):
             index=self.index, kind=cfg.layer_types[self.index], next_input_layernorm=nxt, **parts
         )
 
+    def _guarded_tensors(self) -> list[tuple[str, Tensor]]:
+        """This layer's base tensors as the strict layer reads them (FSDP-unsharded inside the unit)."""
+        out = []
+        for name in _NORMS:
+            out.append((name, _dense(getattr(self, name).weight, f"layers.{self.index}.{name}")))
+        for attr in _PROJECTIONS:
+            out.append((attr, _dense(self._projection(attr).weight, f"layers.{self.index}.{attr}")))
+        return out
+
+    def _guard_anchor(self) -> Tensor | None:
+        """A grad-requiring LoRA parameter of this layer: puts the check into the backward graph even when
+        the layer input needs no grad (layer 0)."""
+        ctx = self._rlk_ctx
+        if ctx.lora is None:
+            return None
+        container, proj = ctx.lora.targets[0].split(".")
+        w = getattr(getattr(self, container), proj).lora_a.weight
+        return w if w.requires_grad else None
+
+    def check_weights(self, sums: Tensor) -> None:
+        now = _weight_sums(self._guarded_tensors())
+        if not torch.equal(now, sums):
+            raise RuntimeError(
+                f"layer {self.index}: base weights changed between forward and backward (content checksum "
+                f"{sums.tolist()} -> {now.tolist()}; plan 0.1 item 27)"
+            )
+
     def layer_lora(self) -> MuseLayerLora | None:
         ctx = self._rlk_ctx
         if ctx.lora is None:
@@ -304,7 +331,16 @@ class MuseTitanBlock(Module):
         if ctx is None or ctx.kernels is None:
             raise RuntimeError("block is not bound to a strict Muse model")
         w_i = self.layer_weights(ctx.config, ctx.schema)
-        ctx.guard.record(self.index, w_i)
+        if torch.is_grad_enabled():
+            # plan 0.1 item 27: record this layer's base-weight content and re-check it inside the
+            # layer's backward (after FSDP's pre-backward unshard, before its reshard)
+            sums = _weight_sums(self._guarded_tensors())
+            ctx.guard.record(self.index, sums)
+            anchor = self._guard_anchor()
+            if anchor is not None or residual.requires_grad:
+                residual = _LayerWeightCheck.apply(residual, anchor, self, sums)
+        else:
+            ctx.guard.record(self.index, None)
         out = decoder_layer(
             w_i,
             MuseHidden(residual, normed),
@@ -362,31 +398,50 @@ class MuseTitanHead(Linear):
 # ------------------------------------------------------------- model guard ---
 
 
-class _WeightGuard:
-    """Plan 0.1 item 27: a reshard or update between forward and backward must not change the
-    weights a layer saved. Records each layer's base projection tensors and their in-place
-    version counters at forward; the hidden output's backward hook re-checks them."""
+def _weight_sums(named: list[tuple[str, Tensor]]) -> Tensor:
+    """Exact integer content checksum per tensor: sums of the int16 and int32 views (one GPU reduction
+    each, no host sync). Version counters are not used: FSDP2 re-gathers storage and NCCL / ``.data``
+    writes do not bump them."""
+    parts = []
+    for _, t in named:
+        flat = t.detach().reshape(-1)
+        parts.append(flat.view(torch.int16).sum(dtype=torch.int64))
+        parts.append(flat.view(torch.int32).sum(dtype=torch.int64) if flat.numel() % 2 == 0 else parts[-1])
+    return torch.stack(parts)
 
-    _NAMES = ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj", "mlp_gate_proj",
-              "mlp_up_proj", "mlp_down_proj")
+
+class _LayerWeightCheck(torch.autograd.Function):
+    """Identity on the layer input whose backward re-checks the layer's base-weight checksum."""
+
+    @staticmethod
+    def forward(ctx, x, anchor, block, sums):  # noqa: ARG004 - anchor only puts us in the graph
+        ctx.block = block
+        ctx.sums = sums
+        return x.clone()
+
+    @staticmethod
+    def backward(ctx, grad):
+        ctx.block.check_weights(ctx.sums)
+        ctx.block._rlk_ctx.guard.checked += 1
+        return grad, None, None, None
+
+
+class _WeightGuard:
+    """Per forward: the layers that ran (``seen``; forward evidence ``layers``) and, in grad mode, their
+    base-weight checksums (plan 0.1 item 27, checked by :class:`_LayerWeightCheck` in each layer's
+    backward)."""
 
     def __init__(self) -> None:
-        self.seen: dict[int, list[tuple[str, Tensor, int]]] = {}
+        self.seen: dict[int, Tensor | None] = {}
+        self.checked = 0
 
     def reset(self) -> None:
         self.seen = {}
 
-    def record(self, index: int, w_i: MuseLayerWeights) -> None:
-        self.seen[index] = [(n, getattr(w_i, n), getattr(w_i, n)._version) for n in self._NAMES]
-
-    def check(self) -> None:
-        for index, entries in self.seen.items():
-            for name, t, version in entries:
-                if t._version != version:
-                    raise RuntimeError(
-                        f"layer {index} {name}: base weight changed between forward and backward "
-                        f"(version {version} -> {t._version}; plan 0.1 item 27)"
-                    )
+    def record(self, index: int, sums: Tensor | None) -> None:
+        if index in self.seen:
+            raise RuntimeError(f"layer {index} ran twice in one forward")
+        self.seen[index] = sums
 
 
 # -------------------------------------------------------------------- model ---
@@ -440,6 +495,7 @@ class MuseGlimmerTitanModel(Decoder):
         from rl_engine.models.muse_glimmer.workload import text_weight_schema
 
         backend = _backend()
+        _require_gen2_env()
         self.rlk_config = cfg
         self.rlk_variant = cfg.variant.name
         self.rlk_strict = True
@@ -466,7 +522,9 @@ class MuseGlimmerTitanModel(Decoder):
         self._to_bf16_base()
         self.rlk_contract: str | None = None  # set once kernels are built (device known)
         self._forwards = 0
-        self._digest_cache: tuple[tuple[int, ...], str] | None = None
+        self._digest_cache: tuple[tuple[Any, ...], str] | None = None
+        self._base: tuple[str, dict[str, int]] | None = None
+        self._trip_seen = 0
         self._marker_written = False
         self._bind_miles_head()
 
@@ -553,7 +611,12 @@ class MuseGlimmerTitanModel(Decoder):
             ctx.kernels = MuseKernels.build(
                 ctx.config, ctx.backend, device=device, rope_length=ctx.rope_length
             )
+            from rl_engine.integrations.common import muse_strict
+
+            muse_strict.install_fixed_leaf_tripwire()
+            self._trip_seen = muse_strict.fixed_leaf_calls()
             self.rlk_contract = strict_contract(self)
+            self._base_digest()
             self._write_marker()
         return ctx.kernels
 
@@ -602,11 +665,8 @@ class MuseGlimmerTitanModel(Decoder):
             norm_key = f"{_HF_PREFIX}norm.weight"
             norm_w = _bf16(_gathered(self.norm.weight, norm_key), norm_key, ctx.schema[norm_key])
             hidden = final_norm(residual, norm_w, eps=cfg.rms_eps)
-        if hidden.requires_grad:
-            guard = ctx.guard
-            hidden.register_hook(lambda g: (guard.check(), g)[1])
         self._forwards += 1
-        self._write_evidence(rows=int(ids.numel()))
+        self._write_evidence(rows=int(ids.numel()), layers=len(ctx.guard.seen))
         # a fresh tensor, not a view: FSDP2's pre-backward hook on a view output is dropped by
         # any in-place op downstream
         return hidden.unsqueeze(0).clone()
@@ -634,28 +694,71 @@ class MuseGlimmerTitanModel(Decoder):
     def lora_tensors(self) -> dict[str, Tensor]:
         return lora_tensors(self)
 
+    def _base_digest(self) -> str:
+        """``base_sha256`` of the frozen base as the strict layers read it: the per-tensor digest of every
+        HF-named text weight (``lm_head`` cropped to the vocabulary), the same name table and digest as
+        SGLang's weight views (``common.muse_strict``), so the gate compares both sides' base bytes.
+        Computed once (the base is frozen; item 27 guards forward->backward)."""
+        if self._base is None:
+            from rl_engine.integrations.common.muse_strict import digest_table_sha256, tensor_digest
+
+            ctx = self._rlk
+            table: dict[str, int] = {}
+
+            def add(name: str, t: Tensor, rows: int | None = None) -> None:
+                # gathered (each tensor belongs to its own FSDP unit) and cropped like SGLang's handed views
+                t = _gathered(t, name)
+                if rows is not None:
+                    t = t[:rows]
+                table[name] = tensor_digest(_bf16(t, name, ctx.schema[name]))
+
+            vocab = self.lm_head.vocab
+            add(f"{_HF_PREFIX}embed_tokens.weight", self.tok_embeddings.weight, vocab)
+            add(f"{_HF_PREFIX}norm.weight", self.norm.weight)
+            add("lm_head.weight", self.lm_head.weight, vocab)
+            for block in self.layers.values():
+                base = f"{_HF_PREFIX}layers.{block.index}."
+                for name in _NORMS:
+                    add(f"{base}{name}.weight", getattr(block, name).weight)
+                for attr, (container, proj) in _PROJECTIONS.items():
+                    add(f"{base}{container}.{proj}.weight", block._projection(attr).weight)
+            self._base = (digest_table_sha256(table), table)
+        return self._base[0]
+
+    def _unwrapped_class(self) -> type:
+        """The strict model class under FSDP2's dynamic subclass (``abc.FSDP<cls>``)."""
+        for cls in type(self).__mro__:
+            if cls.__module__ == __name__ and cls.__name__ == "MuseGlimmerTitanModel":
+                return cls
+        raise RuntimeError(f"{type(self)} does not derive from the strict MuseGlimmerTitanModel")
+
     def _write_marker(self) -> None:
         root = os.environ.get(READBACK_ENV)
+        cls = self._unwrapped_class()
+        tp_world = _tp_world()
         record = {
             "schema": "rlk.muse.strict_marker.v1",
             "side": "trainer",
             "engine": ENGINE,
-            "module": type(self).__module__,
-            "cls": type(self).__qualname__,
-            "strict": True,
+            "module": cls.__module__,
+            "cls": cls.__qualname__,
+            "wrapper_cls": type(self).__qualname__,
+            "strict": bool(self.rlk_strict and self._rlk.kernels is not None),
             "contract": self.rlk_contract,
             "tree": _git_tree(),
             "variant": self.rlk_variant,
             "tp_rank": 0,
-            "tp_world": 1,
+            "tp_world": tp_world,
             "gen2": {k: os.environ.get(k) for k in GEN_ENVS},
             "backend": self._rlk.backend,
             "layers": self._rlk.config.num_layers,
             "lora": None if self._rlk.lora is None else self._rlk.lora.peft_config(),
+            "base_sha256": self._base[0] if self._base else None,
+            "rank": _rank(),
         }
         print(
             f"RLK strict MuseGlimmer contract={record['contract']} tree={record['tree']} "
-            f"variant={record['variant']} tp=0/1 side=trainer module={record['module']}",
+            f"variant={record['variant']} tp=0/{tp_world} side=trainer module={record['module']}",
             file=sys.stderr,
             flush=True,
         )
@@ -665,16 +768,21 @@ class MuseGlimmerTitanModel(Decoder):
             path.write_text(json.dumps(record, indent=1, sort_keys=True))
         self._marker_written = True
 
-    def _write_evidence(self, *, rows: int) -> None:
+    def _write_evidence(self, *, rows: int, layers: int) -> None:
+        from rl_engine.integrations.common import muse_strict
+
+        trip = muse_strict.fixed_leaf_calls()
+        fixed_leaf, self._trip_seen = trip - self._trip_seen, trip
         root = os.environ.get(READBACK_ENV)
         if not root:
             return
         view = self.evidence_model()
         lora = None
-        fields: dict[str, Any] = {}
+        rollout_id, weight_version = _miles_step()
+        fields: dict[str, Any] = {"base_sha256": self._base_digest(), "weight_version": weight_version}
         if self._rlk.lora is not None:
             lora = [True]  # any non-None layer marks "adapters ran" for L1's evidence rule
-            fields["adapter_sha256"] = trainer_adapter_sha256(self)
+            fields["adapter_sha256"] = trainer_adapter_sha256(self, rollout_id)
         record = view.forward_evidence(
             side="trainer",
             engine=ENGINE,
@@ -683,21 +791,52 @@ class MuseGlimmerTitanModel(Decoder):
             lora=lora,
             **fields,
         )
+        # the layers that RAN and a gen-1 fixed-leaf GEMM under gen 2 (review: evidence from counters,
+        # not from the configuration)
+        record["layers"] = int(layers)
+        record["fallback_free"] = bool(record["fallback_free"]) and muse_strict.fallback_free(trip - fixed_leaf)
         rank = _rank()
         os.makedirs(root, exist_ok=True)
         with open(Path(root) / f"trainer-rank{rank}-{os.getpid()}.jsonl", "a") as f:
-            f.write(json.dumps({"t": time.time(), "forward": self._forwards, "record": record}) + "\n")
+            f.write(json.dumps({"t": time.time(), "forward": self._forwards, "rollout_id": rollout_id,
+                                "fixed_leaf_calls": fixed_leaf, "record": record}) + "\n")
+        if not record["fallback_free"] or record["layers"] != self._rlk.config.num_layers:
+            raise RuntimeError(
+                f"strict trainer forward evidence incomplete: {record['layers']} of "
+                f"{self._rlk.config.num_layers} layers, {fixed_leaf} gen-1 fixed-leaf GEMMs under gen 2"
+            )
+
+
+def _miles_step() -> tuple[int | None, int | None]:
+    """(rollout id, weight version) from Track M's hooks when they run this process: the weight version
+    of rollout ``r`` is the number of adapter exports so far (export k is installed as version k + 1)."""
+    hooks = sys.modules.get("rl_engine.integrations.orchestrators.miles.hooks")
+    if hooks is None:
+        return None, None
+    state = hooks.STATE
+    exports = len(state["exports"])
+    return state["rollout_id"], (exports if exports else None)
+
+
+def _require_gen2_env() -> None:
+    """Under gen 2 the trainer dX runs cuBLASLt without split-K: both values must be set at process
+    start (plan 0.1 item 28, out-gen2/REPORT.md)."""
+    from rl_engine.integrations.common.muse_strict import gen2_requested
+
+    if not gen2_requested():
+        return
+    want = {"CUBLASLT_WORKSPACE_SIZE": "1", "CUBLAS_WORKSPACE_CONFIG": ":16:8"}
+    bad = {k: os.environ.get(k) for k, v in want.items() if os.environ.get(k) != v}
+    if bad:
+        raise RuntimeError(f"gen-2 trainer needs {want} at process start, got {bad}")
 
 
 def _tp_world() -> int:
-    try:
-        from torchtitan.distributed.spmd_types import spmd_mesh_size
+    # spmd_mesh_size returns 1 when no SPMD mesh is active ([TT] distributed/spmd_types.py:107-115);
+    # no exception is swallowed here
+    from torchtitan.distributed.spmd_types import spmd_mesh_size
 
-        return int(spmd_mesh_size("tp"))
-    except Exception as exc:  # noqa: BLE001 - only "no mesh active" is acceptable
-        if "mesh" in str(exc).lower() or isinstance(exc, (LookupError, AttributeError)):
-            return 1
-        raise
+    return int(spmd_mesh_size("tp"))
 
 
 def _rank() -> int:
@@ -741,16 +880,25 @@ def lora_tensors(model: MuseGlimmerTitanModel) -> dict[str, Tensor]:
     return out
 
 
-def trainer_adapter_sha256(model: MuseGlimmerTitanModel) -> str | None:
-    """L1 ``adapter_sha256`` of the BF16 adapters this forward uses, cached per optimizer step
-    (the cache key is every LoRA parameter's in-place version counter)."""
-    tensors = lora_tensors(model)
-    if not tensors:
+def trainer_adapter_sha256(model: MuseGlimmerTitanModel, step: Any = None) -> str | None:
+    """L1 ``adapter_sha256`` of the BF16 adapters this forward uses. Cached per (``step``, the in-place
+    version counters of the LoRA PARAMETERS themselves): the optimizer updates them in place, which bumps
+    their versions (the gathered ``full_tensor`` copies the old key used were fresh tensors every call, so
+    the digest went stale after an optimizer step: review lens bits 1)."""
+    ctx = model._rlk
+    if ctx.lora is None:
         return None
-    key = tuple(t._version for t in tensors.values()) + tuple(t.data_ptr() for t in tensors.values())
+    params = []
+    for block in model.layers.values():
+        for target in ctx.lora.targets:
+            container, proj = target.split(".")
+            module = getattr(getattr(block, container), proj)
+            params += [module.lora_a.weight, module.lora_b.weight]
+    key = (step, *(id(p) for p in params), *(p._version for p in params))
     cached = model._digest_cache
     if cached is not None and cached[0] == key:
         return cached[1]
+    tensors = lora_tensors(model)
     digest = adapter_sha256({k: v.detach().to(torch.bfloat16) for k, v in tensors.items()})
     model._digest_cache = (key, digest)
     return digest
@@ -760,8 +908,8 @@ def strict_contract(model: MuseGlimmerTitanModel) -> str:
     """The strict-marker contract id: ``"+".join(sorted(kernel ids))`` of the L1 forward
     evidence this model's forwards produce (LoRA profile id included when adapters are
     configured). Read from L1 (``MuseModel.kernel_ids`` / ``forward_evidence``), never a literal.
-    ``RL_KERNEL_MUSE_GEN2=1`` with no gen-2 kernel id among them (an L1 without the switch, or
-    nothing gen-2 configured) raises: a gen-2 request never runs gen 1 (plan 0.1 item 28)."""
+    ``RL_KERNEL_MUSE_GEN2=1`` without the FULL gen-2 + overlay set raises
+    (``common.muse_strict.check_gen2_contract``, plan 0.1 item 28)."""
     view = model.evidence_model()
     ids = list(view.kernel_ids)
     if model._rlk.lora is not None:
@@ -770,13 +918,8 @@ def strict_contract(model: MuseGlimmerTitanModel) -> str:
             adapter_sha256="0" * 64,
         )
         ids = list(record["kernel_ids"])
-    flag = os.environ.get("RL_KERNEL_MUSE_GEN2", "0").strip()
-    if flag not in ("", "0", "1"):
-        raise ValueError(f"RL_KERNEL_MUSE_GEN2 must be 0 or 1, got {flag!r}")
-    if flag == "1" and not any("gen2" in k for k in ids):
-        raise RuntimeError(
-            f"RL_KERNEL_MUSE_GEN2=1 but the L1 kernel ids {ids} name no gen-2 kernel (this L1 "
-            "has no gen-2 switch for what this model runs); refusing to run gen 1 under a gen-2 "
-            "request (plan 0.1 item 28)"
-        )
+    from rl_engine.integrations.common.muse_strict import check_gen2_contract
+
+    # item 28: under RL_KERNEL_MUSE_GEN2=1 every gen-2 and overlay op of this L1 must be named
+    check_gen2_contract(ids)
     return "+".join(sorted(ids))

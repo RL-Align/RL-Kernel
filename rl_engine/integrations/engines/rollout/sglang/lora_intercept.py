@@ -76,10 +76,24 @@ def strict_install(model: Any, lora_name: str, tensors: dict, peft: dict) -> dic
     l1 = model.rlk_l1
     if l1 is None:
         raise RuntimeError("strict Muse Glimmer: adapter streamed before the base weights bound")
+    import os
+
+    from rl_engine.models.muse_glimmer.lora import SKIP_ADAPTER_SYNC_ENV
+
     cfg = MuseLoraConfig.from_peft_config(l1_peft(peft))
     version = _STATE["versions"].get(lora_name, 0) + 1
     tp = model.rlk_tp
-    record = install_adapters(l1, tensors, cfg, tp.rank, tp.world, weight_version=version)
+    nc_a = os.environ.get(SKIP_ADAPTER_SYNC_ENV) == "1"
+    if nc_a and l1.lora is None:
+        # NC-A (plan item 21): the rollout keeps the INITIAL adapter; later pushes are received, checked and
+        # not installed (L1's switch). The first push is installed so the server has an adapter to serve.
+        os.environ.pop(SKIP_ADAPTER_SYNC_ENV)
+        try:
+            record = install_adapters(l1, tensors, cfg, tp.rank, tp.world, weight_version=version)
+        finally:
+            os.environ[SKIP_ADAPTER_SYNC_ENV] = "1"
+    else:
+        record = install_adapters(l1, tensors, cfg, tp.rank, tp.world, weight_version=version)
     slot_sha = adapter_sha256({k: v for k, v in l1.lora.named_tensors().items()}) if l1.lora else None
     if record["installed"] and slot_sha != record["sha256"]:
         raise RuntimeError(f"strict LoRA slots {slot_sha} != streamed {record['sha256']}")
@@ -90,7 +104,7 @@ def strict_install(model: Any, lora_name: str, tensors: dict, peft: dict) -> dic
         "streamed_sha256": record["sha256"], "slot_sha256": slot_sha, "installed": record["installed"],
         "active_sha256": record["active_sha256"], "n_tensors": record["tensors"], "rank": cfg.rank,
         "alpha": cfg.alpha, "targets": list(cfg.targets), "targets_registered": list(peft.get("target_modules") or []), "tp_rank": tp.rank, "tp": tp.world,
-        "contract": model.rlk_contract,
+        "contract": model.rlk_contract, "nc_a": nc_a,
     }
     recorder.write_line(line)
     logger.info("RLK sglang-strict: LoRA install: %s", line)
@@ -114,8 +128,13 @@ def install(mode: str) -> None:
         model = strict_model_of(self)
         ref = self.require_registered(lora_name)
         peft = dict(self.configs[ref.lora_id].hf_config)
-        strict_install(model, lora_name, dict(tensors), peft)
-        model.rlk_lora_id = ref.lora_id
+        line = strict_install(model, lora_name, dict(tensors), peft)
+        if model.rlk_l1.lora is None:
+            raise RuntimeError("strict Muse Glimmer: no adapter in the strict slots after an install")
+        if line["installed"]:
+            model.rlk_lora_id = ref.lora_id
+        elif getattr(model, "rlk_lora_id", None) != ref.lora_id:
+            raise RuntimeError("strict Muse Glimmer: a skipped install (NC-A) for an adapter never installed")
         return result
 
     LoRAManager.apply_streamed_adapter = apply_streamed_adapter

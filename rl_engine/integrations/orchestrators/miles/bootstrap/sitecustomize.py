@@ -146,10 +146,27 @@ def _fatal(exc: BaseException) -> None:
     os._exit(78)
 
 
-_run_shadowed_sitecustomize()
+def check_env_names(env=os.environ) -> None:
+    """Every ``RL_KERNEL_MUSE_*`` name of this process must be one the integration reads (a typo of a
+    control switch must not be ignored). ``orchestrators/miles/env.py`` is loaded by path: importing the
+    ``rl_engine`` package would import torch at interpreter start."""
+    spec = importlib.util.spec_from_file_location(
+        "_rlk_muse_env", os.path.join(_INTEGRATIONS, "orchestrators", "miles", "env.py")
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.check_known(env)
+
+
 try:
+    # inside the try (review lens fallback 11): a shadowed sitecustomize that raises must not leave the
+    # strict hooks uninstalled while site.py swallows the error
+    _run_shadowed_sitecustomize()
     if requested():
+        check_env_names()
         select_sglang_package()
         install()
 except BaseException as exc:  # noqa: BLE001 - fail closed at interpreter start
-    _fatal(exc)
+    if os.environ.get(STRICT_ENV, "0") != "0":  # strict requested (or an invalid switch value): end it
+        _fatal(exc)
+    raise

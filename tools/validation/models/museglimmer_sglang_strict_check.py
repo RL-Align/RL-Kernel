@@ -481,6 +481,14 @@ def cmd_job(a) -> int:
             report["phases"][ptag] = ph
         report["throughput"] = report["phases"][phases[0][0]]["throughput"]
     except Exception as exc:
+        log_text = (out / f"{tag}.server.log").read_text(errors="replace") if (out / f"{tag}.server.log").exists() else ""
+        expected = a.expect_fail and any(m in log_text for m in a.expect_message)
+        if a.expect_fail and not expected:
+            report["status"] = "FAILED_FOR_ANOTHER_REASON"
+            report["error"] = repr(exc)[-3000:]
+            (out / f"{tag}.report.json").write_text(json.dumps(report, indent=1))
+            print(f"[job] {tag} failed, but the server log has none of {a.expect_message}: {repr(exc)[-400:]}")
+            return 1
         if a.expect_fail:
             report["status"] = "FAILED_AS_EXPECTED"
             report["error"] = repr(exc)[-3000:]
@@ -541,7 +549,9 @@ def cmd_job(a) -> int:
         print(f"[job] {tag}: {report['status']}", flush=True)
     report["t_end"] = time.time()
     (out / f"{tag}.report.json").write_text(json.dumps(report, indent=1))
-    return 0 if report.get("status", "").startswith("PASS") or a.no_ref else 1
+    if a.no_ref:
+        return 3  # SKIP: nothing was compared (never reads as a pass)
+    return 0 if report.get("status", "").startswith("PASS") else 1
 
 
 def main() -> int:
@@ -562,6 +572,9 @@ def main() -> int:
     j.add_argument("--verify", action="store_true", help="bitwise weight-view check at load")
     j.add_argument("--no-ref", action="store_true")
     j.add_argument("--expect-fail", action="store_true", help="the server must fail to start")
+    j.add_argument("--expect-message", action="append", default=["StrictServingError", "StrictEnvError",
+                   "RuntimeError: strict", "TP>1 not yet qualified"],
+                   help="with --expect-fail: one of these must appear in the server log")
     j.add_argument("--lora-session", action="store_true", help="M1b: Miles-style adapter pushes v1, v2, LSB flip")
     r = sub.add_parser("reference")
     r.add_argument("--cut", required=True)

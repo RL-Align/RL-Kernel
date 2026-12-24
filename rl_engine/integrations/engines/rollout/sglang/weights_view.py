@@ -7,31 +7,21 @@ Ported from [I] origin/test-Inkling ae646522b
 (``SGLangWeightViews``: parameter table, storage signature, version bump, rebuild on new
 storage, ``verify_against_checkpoint``), generalized over a name map (``sglang_slice``) and
 with the plan's fixes: look-through of ``.base_layer`` (SGLang LoRA wrappers), a GPU 64-bit
-content digest per view (rechecked after every load / resume), and a checkpoint check that
+content digest per view (recomputed after every load; memory-saver resume is refused by the
+guards until a resume recheck exists), and a checkpoint check that
 covers the raw offset norms and the zero padding rows of ``lm_head``.
 """
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
 
-_DIGEST_CHUNK = 1 << 26
-_MULT = 0x9E3779B97F4A7C15 - (1 << 64)  # golden-ratio constant as a signed int64
+from rl_engine.integrations.common.muse_strict import digest_table_sha256, tensor_digest
 
-
-def tensor_digest(t: torch.Tensor) -> int:
-    """64-bit position-weighted content digest, computed on the tensor's device."""
-    flat = t.detach().reshape(-1).view(torch.int16)
-    acc = torch.zeros((), dtype=torch.int64, device=flat.device)
-    for lo in range(0, flat.numel(), _DIGEST_CHUNK):
-        part = flat[lo : lo + _DIGEST_CHUNK].to(torch.int64) & 0xFFFF
-        idx = torch.arange(lo, lo + part.numel(), dtype=torch.int64, device=flat.device)
-        acc += ((part + 1) * (idx * _MULT + 0x5851F42D)).sum()
-    return int(acc.item()) & ((1 << 64) - 1)
+__all__ = ["SGLangWeightViews", "tensor_digest", "verify_against_checkpoint"]
 
 
 class SGLangWeightViews:
@@ -91,11 +81,13 @@ class SGLangWeightViews:
         must invalidate L1 caches keyed on ``_version``)."""
         from torch.autograd.graph import increment_version
 
-        for tensor in self.handed.values():
+        for name, tensor in self.handed.items():
             try:
                 increment_version(tensor)
-            except RuntimeError:  # inference tensors have no version counter
-                pass
+            except RuntimeError as exc:  # inference tensors have no version counter: L1 caches could go stale
+                raise RuntimeError(
+                    f"{name}: cannot invalidate L1 caches after an in-place load ({exc}); refusing to serve"
+                ) from exc
 
     def compute_digests(self) -> dict[str, int]:
         self.digests = {n: tensor_digest(t) for n, t in sorted(self.handed.items())}
@@ -103,10 +95,7 @@ class SGLangWeightViews:
 
     def base_sha256(self) -> str:
         """SHA-256 over the (name, 64-bit digest) table: the ``base_sha256`` evidence field."""
-        h = hashlib.sha256()
-        for name, d in sorted(self.digests.items()):
-            h.update(f"{name}:{d:016x}\n".encode())
-        return h.hexdigest()
+        return digest_table_sha256(self.digests)
 
 
 def _bytes(t: torch.Tensor) -> torch.Tensor:

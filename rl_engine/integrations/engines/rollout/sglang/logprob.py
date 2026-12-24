@@ -105,13 +105,22 @@ def _strict_processor_cls():
                 targets = meta.extend_input_logprob_token_ids_gpu
                 if input_idx is None or targets is None or input_idx.shape[0] != targets.shape[0]:
                     raise RuntimeError("cannot align strict input logprobs with SGLang's rows")
-                out.input_token_logprobs = head.selected_logprob(
-                    pruned[input_idx].contiguous(), targets.to(torch.int64)
+                out.input_token_logprobs = _checked_logprob(
+                    head.selected_logprob(pruned[input_idx].contiguous(), targets.to(torch.int64)),
+                    int(targets.shape[0]), "input",
                 )
             setattr(out, HIDDEN_ATTR, sample_hidden.contiguous())
             return out
 
     return StrictLogitsProcessor
+
+
+def _checked_logprob(lp: torch.Tensor, rows: int, what: str) -> torch.Tensor:
+    """Every returned logprob is MuseHead's FP32 ``[rows]`` (Miles casts the Python floats to FP32 anyway,
+    so the gate could not see another dtype here)."""
+    if lp.dtype != torch.float32 or tuple(lp.shape) != (rows,):
+        raise RuntimeError(f"strict {what} logprobs must be FP32 [{rows}], got {lp.dtype} {tuple(lp.shape)}")
+    return lp
 
 
 def swap_logits_processor(processor: Any, head: StrictHead) -> None:
@@ -162,8 +171,9 @@ def _install_admission_guard() -> None:
     native_write = SamplingParamsPool.write
 
     def write(self, reqs):
-        if _STRICT.get("head") is not None:
-            guards.check_requests(reqs)
+        # installed only by a strict server: every request is admitted through the guard, also before
+        # the head binds (review: the guard must not depend on the head)
+        guards.check_requests(reqs)
         return native_write(self, reqs)
 
     SamplingParamsPool.write = write
@@ -177,13 +187,18 @@ def install_sampler_hook() -> None:
 
     _install_admission_guard()
     native_forward = Sampler.forward
+    # a Sampler subclass that overrides forward (a registered sampling backend) would bypass this hook:
+    # guards.check_server_args refuses any sampling_backend that create_sampler would not build as Sampler()
 
     def forward(self, logits_output, sampling_info, return_logprob, top_logprobs_nums,
                 token_ids_logprobs, positions, **kwargs):
         head = _STRICT.get("head")
         if head is None:
-            return native_forward(self, logits_output, sampling_info, return_logprob,
-                                  top_logprobs_nums, token_ids_logprobs, positions, **kwargs)
+            # installed only by a strict server: a sampled step before the strict head binds would sample
+            # native logits (no silent native passthrough)
+            raise RuntimeError("strict Muse Glimmer: sampler called before the strict head bound")
+        if type(self) is not Sampler:
+            raise RuntimeError(f"strict Muse Glimmer: sampler {type(self).__qualname__} is not the built-in Sampler")
         hidden = getattr(logits_output, HIDDEN_ATTR, None)
         if hidden is None:
             raise RuntimeError("strict Muse Glimmer: no strict hidden for this sampled step")
@@ -197,7 +212,9 @@ def install_sampler_hook() -> None:
         if ids.shape[0] != hidden.shape[0]:
             raise RuntimeError(f"sampled {ids.shape[0]} ids for {hidden.shape[0]} strict rows")
         if return_logprob:
-            logits_output.next_token_logprobs = head.selected_logprob(hidden, ids.to(torch.int64))
+            logits_output.next_token_logprobs = _checked_logprob(
+                head.selected_logprob(hidden, ids.to(torch.int64)), int(hidden.shape[0]), "output"
+            )
         return ids
 
     Sampler.forward = forward

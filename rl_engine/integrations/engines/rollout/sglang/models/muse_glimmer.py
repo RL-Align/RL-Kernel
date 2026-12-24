@@ -98,7 +98,7 @@ class _StrictMuse:
                 "tp_rank": int(get_tensor_model_parallel_rank()),
                 "tp_world": int(get_tensor_model_parallel_world_size()),
                 "tree": env.git_tree(),
-                "gen2": {k: os.environ.get(k) for k in (env.OVERLAY, env.GEN2, env.GEN2_OPS)},
+                "gen2": {k: os.environ.get(k) for k in (env.OVERLAY, env.GEN2, env.GEN2_OPS, env.OVERLAY_OPS)},
             })
             return
         from rl_engine.models.muse_glimmer.model import MuseConfig
@@ -124,7 +124,13 @@ class _StrictMuse:
         guards.check_server_args(get_server_args(), variant=self.rlk_variant)
         graphs.require_graphs_disabled()
         self.rlk_lora_enabled = bool(get_server_args().enable_lora)
+        guards.SERVER["lora"] = self.rlk_lora_enabled
         env.l1_switches()  # gen-2 / overlay switches must exist in this L1, or raise
+        from rl_engine.integrations.common import muse_strict
+
+        muse_strict.install_fixed_leaf_tripwire()
+        muse_strict.install_layer_counter()
+        self.rlk_trip_seen = muse_strict.fixed_leaf_calls()
         env.backend()
         self.checkpoint_norms_are_absolute = True
         self.lm_head = ParallelLMHead(
@@ -158,8 +164,13 @@ class _StrictMuse:
         self.rlk_loads += 1
         views = self.rlk_views
         if views is not None and views.current():
+            before = views.base_sha256()
             views.mark_updated()
             views.compute_digests()
+            if self.rlk_lora_enabled and views.base_sha256() != before:
+                # a LoRA run never changes the base: a changed digest is refused (review lens failclosed 14)
+                raise RuntimeError(f"base weights changed by an in-place load in a LoRA run: {before[:16]} -> "
+                                   f"{views.base_sha256()[:16]}")
             logger.info("RLK sglang-strict: in-place load %d, base digest %s", self.rlk_loads, views.base_sha256()[:16])
             return
         cfg = self.rlk_config
@@ -255,7 +266,14 @@ class _StrictMuse:
         )
         if env.check_slots() and not torch.equal(positions.to(torch.int64), kv.layout.positions):
             raise RuntimeError("SGLang positions disagree with the strict layout")
+        from rl_engine.integrations.common import muse_strict
+
+        layers_before = muse_strict.layer_calls()
         hidden = l1.forward_paged(input_ids, kv.layout, kv.step_kv, **lora_kw)
+        layers_ran = muse_strict.layer_calls() - layers_before
+        trip_now = muse_strict.fixed_leaf_calls()
+        fixed_leaf = trip_now - self.rlk_trip_seen  # since the last record: this forward + the last sampling
+        self.rlk_trip_seen = trip_now
         if kv.mode == "DECODE":
             mode = "decode"
         elif any(r.prefix_len for r in kv.requests):
@@ -264,6 +282,7 @@ class _StrictMuse:
             mode = "prefill"
         recorder.record_forward(
             l1, mode=mode, rows=kv.num_rows, expected_layers=cfg.num_layers, lora_kw=lora_kw,
+            layers_ran=layers_ran, fixed_leaf_calls=fixed_leaf,
             extra={
                 "base_sha256": self.rlk_views.base_sha256(),
                 "contract": self.rlk_contract,
@@ -277,7 +296,7 @@ class _StrictMuse:
                 "tp_world": self.rlk_tp.world,
                 # marker fields M's check_markers compares across sides (same form as T's marker)
                 "tree": env.git_tree(),
-                "gen2": {k: os.environ.get(k) for k in (env.OVERLAY, env.GEN2, env.GEN2_OPS)},
+                "gen2": {k: os.environ.get(k) for k in (env.OVERLAY, env.GEN2, env.GEN2_OPS, env.OVERLAY_OPS)},
             },
         )
         return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
