@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU tests of the generic strict SGLang layer (W3) and the Muse package (W4).
+
+Pattern: [I] ae646522b ``tests/integrations/inkling2/test_sglang_strict_package.py`` (stubs
+for what needs a server). Pure-Python parts run everywhere; parts that import the pinned SGLang
+are skipped where it is not installed.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from rl_engine.integrations.engines.rollout.sglang import env, guards, parallel, paged_kv, recorder
+from rl_engine.integrations.engines.rollout.sglang.muse_glimmer.names import MuseGeometry, sglang_slice
+from rl_engine.integrations.engines.rollout.sglang.weights_view import (
+    SGLangWeightViews,
+    tensor_digest,
+    verify_against_checkpoint,
+)
+from rl_engine.models.muse_glimmer.serving import StrictServingError
+
+HAVE_SGLANG = importlib.util.find_spec("sglang") is not None
+needs_sglang = pytest.mark.skipif(not HAVE_SGLANG, reason="pinned sglang-miles not installed")
+
+
+# ------------------------------------------------------------------------------------ env
+def test_mode_fails_closed():
+    with pytest.raises(env.StrictEnvError, match="refusing to guess"):
+        env.selected_mode({})
+    assert env.selected_mode({env.MODE: "strict"}) == "strict"
+    assert env.selected_mode({env.STRICT: "0"}) == "passthrough"
+    with pytest.raises(env.StrictEnvError):
+        env.selected_mode({env.MODE: "native"})
+    with pytest.raises(env.StrictEnvError, match="unknown"):
+        env.selected_mode({env.MODE: "strict", "RL_KERNEL_MUSE_SGLANG_MDOE": "x"})
+    with pytest.raises(env.StrictEnvError):
+        env.flag01(env.CHECK_SLOTS, {env.CHECK_SLOTS: "yes"})
+    with pytest.raises(env.StrictEnvError):
+        env.backend({env.BACKEND: "torch"})
+    with pytest.raises(NotImplementedError):
+        env.lora_mode({env.LORA_MODE: "strict_only"})
+
+
+def test_l1_switch_without_l1_support_raises(monkeypatch):
+    monkeypatch.setattr(env, "_l1_module", lambda name: None)
+    with pytest.raises(env.StrictEnvError, match="gen-1 L1"):
+        env.l1_switches({env.GEN2: "1"})
+    with pytest.raises(env.StrictEnvError, match="GEN2_OPS"):
+        env.l1_switches({env.GEN2_OPS: "seg8"})
+    assert env.l1_switches({}) == {}
+
+
+def test_contract_id_from_l1(monkeypatch):
+    model = SimpleNamespace(kernel_ids=("muse_glimmer.l1[cuda]", "muse_glimmer.head.selected_logprob[cuda]"))
+    monkeypatch.setattr(env, "l1_switches", lambda e=None: {})
+    cid = env.contract_id(model)
+    assert cid.startswith("muse_glimmer.l1[cuda];") and "lora=muse-lora-v1" in cid
+    gen2 = SimpleNamespace(gen2_ops=lambda: frozenset({"seg8", "lora"}), LORA_TAG="gen2.lora.x")
+    monkeypatch.setattr(env, "l1_switches", lambda e=None: {env.GEN2: gen2})
+    assert env.contract_id(model).endswith("gen2=lora,seg8;gen2.lora.x")
+
+
+def test_forwarded_env():
+    e = {"RL_KERNEL_MUSE_X": "1", "SGLANG_EXTERNAL_MODEL_PACKAGE": env.PACKAGE, "HOME": "/h",
+         "CUBLAS_WORKSPACE_CONFIG": ":16:8", "RL_KERNEL_STRICT_CANONICAL_TP": "1"}
+    assert set(env.forwarded_env(e)) == set(e) - {"HOME"}
+
+
+# ------------------------------------------------------------------------------------ TP
+def test_tp_gt1_raises_item23():
+    assert parallel.tp_context(1, 0).world == 1
+    with pytest.raises(RuntimeError, match=r"TP>1 not yet qualified \(milestone TP-F\)"):
+        parallel.tp_context(2, 0)
+
+
+# ------------------------------------------------------------------------------------ guards
+def _args(**kw):
+    base = dict(
+        tp_size=1, pp_size=1, dp_size=1, attn_cp_size=1, disable_radix_cache=True,
+        disable_hybrid_swa_memory=True, language_model_only=True, disable_prefill_cuda_graph=True,
+        disable_decode_cuda_graph=True, dtype="bfloat16", chunked_prefill_size=512, quantization=None,
+        enable_torch_compile=False, enable_deterministic_inference=False, rl_on_policy_target=None,
+        enable_hierarchical_cache=False, enable_return_hidden_states=False,
+        enable_custom_logit_processor=False, enable_lora=None, max_device_loras=None, page_size=16,
+        kv_cache_dtype="bfloat16", speculative_algorithm=None, enable_mixed_chunk=False, context_length=40960,
+    )
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def test_server_args_guard():
+    guards.check_server_args(_args(), variant="1.0")
+    for bad in (
+        dict(tp_size=2), dict(page_size=1), dict(disable_radix_cache=False), dict(chunked_prefill_size=8000),
+        dict(chunked_prefill_size=None), dict(kv_cache_dtype="fp8_e4m3"), dict(disable_decode_cuda_graph=False),
+        dict(enable_mixed_chunk=True), dict(context_length=262144), dict(quantization="fp8"),
+        dict(rl_on_policy_target="qwen3_dense_true_on_policy_v1"), dict(speculative_algorithm="EAGLE"),
+        dict(enable_lora=True, max_device_loras=2), dict(language_model_only=False),
+    ):
+        with pytest.raises(StrictServingError):
+            guards.check_server_args(_args(**bad), variant="1.0")
+    with pytest.raises(StrictServingError, match="API drift"):
+        args = _args()
+        del args.disable_hybrid_swa_memory
+        guards.check_server_args(args, variant="1.0")
+
+
+@needs_sglang
+def test_request_guard():
+    def req(**kw):
+        p = dict(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.0, frequency_penalty=0.0,
+                 presence_penalty=0.0, repetition_penalty=1.0, logit_bias=None, json_schema=None,
+                 regex=None, ebnf=None, structural_tag=None, custom_params=None, watermark=None)
+        r = dict(rid="r", top_logprobs_num=0, token_ids_logprob=None, return_hidden_states=False)
+        for k, v in kw.items():
+            (p if k in p else r)[k] = v
+        return SimpleNamespace(sampling_params=SimpleNamespace(**p), **r)
+
+    guards.check_request(req())
+    for bad in (dict(temperature=0.7), dict(top_k=1), dict(top_p=0.9), dict(min_p=0.1),
+                dict(repetition_penalty=1.1), dict(logit_bias={1: 2.0}), dict(regex="a"),
+                dict(top_logprobs_num=5), dict(return_hidden_states=True)):
+        with pytest.raises(StrictServingError):
+            guards.check_request(req(**bad))
+
+
+def test_forward_guard_adapters():
+    fb = SimpleNamespace(forward_mode=SimpleNamespace(name="EXTEND"), lora_ids=None)
+    assert guards.check_forward(fb, lora_enabled=False, installed=False) is None
+    with pytest.raises(NotImplementedError):
+        guards.check_forward(SimpleNamespace(forward_mode=SimpleNamespace(name="MIXED")), lora_enabled=False, installed=False)
+    fb.lora_ids = ["a", "b"]
+    with pytest.raises(RuntimeError, match="mixed adapter ids"):
+        guards.check_forward(fb, lora_enabled=True, installed=True)
+    fb.lora_ids = ["a", "a"]
+    with pytest.raises(RuntimeError, match="no adapter installed"):
+        guards.check_forward(fb, lora_enabled=True, installed=False)
+    assert guards.check_forward(fb, lora_enabled=True, installed=True) == "a"
+
+
+# ------------------------------------------------------------------------------------ names / views
+GEO = dict(q_heads=32, kv_heads=2, head_dim=128, intermediate=19968, vocab=202048)
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_qkv_gate_up_row_views(tp):
+    g = MuseGeometry(**GEO, tp=tp)
+    q = sglang_slice("model.language_model.layers.3.self_attn.q_proj.weight", g)
+    k = sglang_slice("model.language_model.layers.3.self_attn.k_proj.weight", g)
+    v = sglang_slice("model.language_model.layers.3.self_attn.v_proj.weight", g)
+    assert q.param == k.param == v.param == "model.layers.3.self_attn.qkv_proj.weight"
+    assert (q.start, q.rows) == (0, 32 // tp * 128)
+    kv = max(1, 2 // tp) * 128
+    assert (k.start, k.rows, v.start, v.rows) == (q.rows, kv, q.rows + kv, kv)
+    gate = sglang_slice("model.language_model.layers.0.mlp.gate_proj.weight", g)
+    up = sglang_slice("model.language_model.layers.0.mlp.up_proj.weight", g)
+    assert (gate.start, gate.rows, up.start, up.rows) == (0, 19968 // tp, 19968 // tp, 19968 // tp)
+    assert sglang_slice("model.language_model.layers.0.self_attn.gate_proj.weight", g).param.endswith(
+        "self_attn.output_gate_proj.weight")
+    assert sglang_slice("model.language_model.layers.0.pre_feedforward_layernorm.weight", g).param.endswith(
+        ".post_attention_layernorm.weight")
+    assert sglang_slice("model.language_model.layers.0.post_attention_layernorm.weight", g).param.endswith(
+        ".post_attn_norm.weight")
+    head = sglang_slice("lm_head.weight", g)
+    assert head.rows == (202048 if tp == 1 else None)
+    with pytest.raises(KeyError):
+        sglang_slice("model.vision_tower.x.weight", g)
+
+
+class _Toy(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.qkv = torch.nn.Linear(4, 6, bias=False).to(torch.bfloat16)
+        lora = torch.nn.Module()
+        lora.base_layer = torch.nn.Linear(4, 2, bias=False).to(torch.bfloat16)
+        self.o = lora
+
+
+def test_weight_views_zero_copy_and_digest():
+    m = _Toy()
+    table = {"q": SimpleNamespace(param="qkv.weight", start=0, rows=4),
+             "k": SimpleNamespace(param="qkv.weight", start=4, rows=2),
+             "o": SimpleNamespace(param="o.weight", start=0, rows=None)}
+    views = SGLangWeightViews(m, table.__getitem__)
+    q, k, o = views.get("q"), views.get("k"), views.get("o")
+    assert q.data_ptr() == m.qkv.weight.data_ptr()
+    assert k.data_ptr() == m.qkv.weight.data[4:].data_ptr()
+    assert o.data_ptr() == m.o.base_layer.weight.data_ptr()  # .base_layer look-through
+    d0 = dict(views.compute_digests())
+    base0 = views.base_sha256()
+    with torch.no_grad():
+        m.qkv.weight.view(torch.int16)[5, 0] ^= 1  # one LSB of k
+    d1 = views.compute_digests()
+    assert d1["k"] != d0["k"] and d1["q"] == d0["q"] and views.base_sha256() != base0
+    assert views.current()
+    m.qkv.weight.data = m.qkv.weight.data.clone()
+    assert not views.current()
+    ref = {"q": q.clone(), "k": k.clone(), "o": o.clone()}
+    rep = verify_against_checkpoint(views, ref.__getitem__, ["q", "k", "o"], lm_head_param=None)
+    assert rep["checked"] == 3 and not rep["mismatched"]
+
+
+def test_verify_lm_head_padding_nonzero():
+    m = torch.nn.Module()
+    m.lm_head = torch.nn.Linear(4, 8, bias=False).to(torch.bfloat16)
+    with torch.no_grad():
+        m.lm_head.weight[6:] = 0
+    views = SGLangWeightViews(m, lambda n: SimpleNamespace(param="lm_head.weight", start=0, rows=6))
+    ref = m.lm_head.weight.data[:6].clone()
+    rep = verify_against_checkpoint(views, lambda n: ref, ["lm_head"], vocab=6)
+    assert rep["padding"] == {"rows": 2, "nonzero": 0} and not rep["mismatched"]
+    with torch.no_grad():
+        m.lm_head.weight[7, 1] = 1
+    assert verify_against_checkpoint(views, lambda n: ref, ["lm_head"], vocab=6)["mismatched"]
+
+
+def test_tensor_digest_position_sensitive():
+    a = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
+    assert tensor_digest(a) != tensor_digest(a.flip(0))
+    assert tensor_digest(a) == tensor_digest(a.clone())
+
+
+# ------------------------------------------------------------------------------------ paged KV
+class _Pool:
+    page_size = 16
+
+    def __init__(self, layers, slots, heads):
+        self.k = [torch.zeros(slots, heads, 128, dtype=torch.bfloat16) for _ in range(layers)]
+        self.v = [torch.zeros(slots, heads, 128, dtype=torch.bfloat16) for _ in range(layers)]
+
+    def get_key_buffer(self, i):
+        return self.k[i]
+
+    def get_value_buffer(self, i):
+        return self.v[i]
+
+
+def _batch(prefix, q, pages_of):
+    """req_to_token with shuffled pages per request (page-aligned slots, like SGLang page 16)."""
+    max_len = 8192
+    r2t = torch.zeros(len(prefix), max_len, dtype=torch.int32)
+    for b, pages in enumerate(pages_of):
+        for p in range(max_len):
+            r2t[b, p] = pages[p // 16] * 16 + p % 16 if p // 16 < len(pages) else 0
+    out = torch.cat([r2t[b, prefix[b]: prefix[b] + q[b]].long() for b in range(len(prefix))])
+    fb = SimpleNamespace(
+        forward_mode=SimpleNamespace(name="EXTEND"), batch_size=len(prefix), extend_seq_lens_cpu=q,
+        extend_prefix_lens_cpu=prefix, req_pool_indices=torch.arange(len(prefix)), out_cache_loc=out,
+        seq_lens_cpu=torch.tensor([p + n for p, n in zip(prefix, q)]),
+    )
+    return fb, r2t
+
+
+def test_paged_kv_tables_origin_and_slots():
+    prefix, q = [0, 3000, 2047], [700, 17, 1]
+    rng = torch.Generator().manual_seed(0)
+    perm = torch.randperm(2000, generator=rng).tolist()
+    pages_of = [perm[i * 400:(i + 1) * 400] for i in range(3)]
+    fb, r2t = _batch(prefix, q, pages_of)
+    pool = _Pool(4, 2000 * 16, 2)
+    types = ("sliding_attention",) * 3 + ("full_attention",)
+    kv = paged_kv.SGLangPagedKV(fb, layer_types=types, layer_ids=range(4), kv_heads_local=2,
+                                check_slots=True, pool=pool, req_to_token=r2t)
+    assert kv.layout.q_lens == (700, 17, 1) and kv.layout.starts == (0, 3000, 2047)
+    origin = kv.step_kv.kv_origin["sliding_attention"].tolist()
+    assert origin == [0, 512, 0]  # floor(max(start - 2047, 0) / 512) * 512
+    t = kv.step_kv.tables["sliding_attention"]
+    assert t[1, 0].item() == pages_of[1][512 // 16]
+    assert kv.step_kv.tables["full_attention"][1, 0].item() == pages_of[1][0]
+    assert kv.step_kv.k_caches[0].shape == (2000, 16, 2, 128)
+    assert kv.step_kv.k_caches[0].data_ptr() == pool.k[0].data_ptr()
+    fb.out_cache_loc = fb.out_cache_loc.clone()
+    fb.out_cache_loc[3] += 1
+    with pytest.raises(RuntimeError, match="out_cache_loc disagrees"):
+        paged_kv.SGLangPagedKV(fb, layer_types=types, layer_ids=range(4), kv_heads_local=2,
+                               check_slots=True, pool=pool, req_to_token=r2t)
+
+
+def test_paged_kv_refuses_page_size():
+    fb, r2t = _batch([0], [5], [[1]])
+    pool = _Pool(1, 64, 2)
+    pool.page_size = 1
+    with pytest.raises(RuntimeError, match="page size"):
+        paged_kv.SGLangPagedKV(fb, layer_types=("sliding_attention",), layer_ids=[0], kv_heads_local=2,
+                               pool=pool, req_to_token=r2t)
+
+
+# ------------------------------------------------------------------------------------ recorder
+def test_recorder_lines(tmp_path, monkeypatch):
+    monkeypatch.setenv(env.READBACK_DIR, str(tmp_path))
+    recorder.write_line({"kind": "lora_install", "x": 1})
+    (f,) = list(tmp_path.glob("sglang-gpu*-*.jsonl"))
+    assert json.loads(f.read_text())["x"] == 1
+
+
+# ------------------------------------------------------------------------------------ package (real pinned SGLang)
+@needs_sglang
+def test_api_check_pinned_and_drift(monkeypatch):
+    from rl_engine.integrations.engines.rollout.sglang import api_check
+
+    assert api_check.problems() == []
+    monkeypatch.setitem(api_check.PINNED_SHA256, "layers/sampler.py", "0" * 64)
+    api_check._RESULT.clear()
+    monkeypatch.delenv(env.ALLOW_UNPINNED, raising=False)
+    with pytest.raises(api_check.SGLangApiDrift, match="layers/sampler.py"):
+        api_check.verify()
+    monkeypatch.setenv(env.ALLOW_UNPINNED, "1")
+    assert api_check.verify() == "unpinned"
+    api_check._RESULT.clear()
+
+
+@needs_sglang
+def test_package_import_fails_closed(monkeypatch):
+    for name in [m for m in sys.modules if m.startswith("rl_engine.integrations.engines.rollout.sglang.models")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.delenv(env.MODE, raising=False)
+    monkeypatch.delenv(env.STRICT, raising=False)
+    with pytest.raises(env.StrictEnvError):
+        importlib.import_module(env.PACKAGE)
+    for name in [m for m in sys.modules if m.startswith(env.PACKAGE)]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setenv(env.MODE, "strict")
+    import rl_engine.integrations.engines.rollout.sglang.models.muse_glimmer as ours
+
+    # a broken submodule must raise at package import (not be skipped by SGLang's registry)
+    for name in [m for m in sys.modules if m.startswith(env.PACKAGE)]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, env.PACKAGE + ".muse_glimmer", None)
+    with pytest.raises(ImportError):
+        importlib.import_module(env.PACKAGE)
+    from sglang.srt.models import muse_glimmer as native
+
+    assert [c.__name__ for c in ours.EntryClass] == [c.__name__ for c in native.EntryClass]
+    assert all(issubclass(o, n) for o, n in zip(ours.EntryClass, native.EntryClass))

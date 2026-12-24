@@ -55,8 +55,17 @@ def server_env(mode: str, readback: str, extra: dict[str, str]) -> dict[str, str
     return e
 
 
+TOKENIZERS = {"1.0": Path.home() / "models/Muse-Glimmer-30B", "1.5": Path.home() / "models/Muse-Glimmer-1.5-30B"}
+
+
+def cut_variant(cut: str) -> str:
+    prov = Path(cut) / "muse_glimmer_provenance.json"
+    return json.loads(prov.read_text())["variant"] if prov.is_file() else ("1.5" if "1.5" in cut else "1.0")
+
+
 def start_server(cut: str, port: int, mode: str, log: Path, readback: str, extra_env: dict, extra_args: list[str]):
     argv = [PY, "-m", "sglang.launch_server", "--model-path", cut, "--host", "127.0.0.1", "--port", str(port),
+            "--tokenizer-path", str(TOKENIZERS[cut_variant(cut)]),
             "--log-level", "info", *STRICT_FLAGS, "--context-length", "40960", "--chunked-prefill-size", "512",
             "--mem-fraction-static", "0.6", *extra_args]
     f = open(log, "w")

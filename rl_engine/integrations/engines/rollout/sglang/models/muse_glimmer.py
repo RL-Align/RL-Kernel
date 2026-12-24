@@ -128,7 +128,7 @@ class _StrictMuse:
             self._rlk_bind_weights()
         return loaded
 
-    def _rlk_bind_weights(self) -> None:
+    def _rlk_bind_weights(self, *, same_base: str | None = None) -> None:
         from rl_engine.models.muse_glimmer.model import MuseModel, MuseWeights
 
         from .. import logprob
@@ -157,6 +157,8 @@ class _StrictMuse:
         self.rlk_views, self.rlk_l1 = views, l1
         self.rlk_builds += 1
         views.compute_digests()
+        if same_base is not None and views.base_sha256() != same_base:
+            raise RuntimeError("SGLang parameters were re-wrapped AND their bytes changed outside a load")
         self.rlk_contract = env.contract_id(l1)
         head = logprob.StrictHead(l1.head.logits, l1.selected_logprob, cfg.vocab)
         if self.rlk_builds == 1:
@@ -200,7 +202,10 @@ class _StrictMuse:
         if l1 is None or self.rlk_views is None:
             raise RuntimeError("strict Muse Glimmer has no weights bound")
         if not self.rlk_views.current():
-            raise RuntimeError("SGLang parameters changed storage outside load_weights")
+            # e.g. SGLang's LoRA manager wrapped the projections (``.base_layer``) after the
+            # load: rebuild the views, which must still hold the same bytes
+            self._rlk_bind_weights(same_base=self.rlk_views.base_sha256())
+            l1 = self.rlk_l1
         guards.check_forward(forward_batch, lora_enabled=self.rlk_lora_enabled, installed=l1.lora is not None)
         cfg = self.rlk_config
         kv = SGLangPagedKV(
