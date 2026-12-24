@@ -51,6 +51,11 @@ constexpr int kSpillBytes = kConsumerThreads * 64 * 4;  // one FP32 tile partial
 constexpr int staging_bytes(int cnt, int out_bytes) {
   return (cnt == 8 || out_bytes == 0) ? 0 : kBM * kBN * out_bytes;
 }
+// In-GEMM tree fold of launches with several subtrees (schedule only): one 32-bit arrival ticket
+// per output tile and launching stream elects the CTA that folds the tile's subtree roots.
+constexpr int kTicketSlots = 8;       // streams per device with their own ticket array
+constexpr int kTicketTiles = 32768;   // output tiles per launch one ticket array covers
+constexpr uint32_t kTicketBar = 3;    // named barrier over the 256 consumer threads
 
 // ---------------------------------------------------------------------------------------------
 // PTX wrappers
@@ -148,6 +153,50 @@ __device__ __forceinline__ void st_shared_b32(uint32_t addr, uint32_t v) {
 __device__ __forceinline__ void st_shared_v2_f32(uint32_t addr, float x, float y) {
   asm volatile("st.shared.v2.f32 [%0], {%1, %2};" ::"r"(addr), "f"(x), "f"(y) : "memory");
 }
+__device__ __forceinline__ uint32_t ld_shared_b32(uint32_t addr) {
+  uint32_t v;
+  asm volatile("ld.shared.b32 %0, [%1];" : "=r"(v) : "r"(addr) : "memory");
+  return v;
+}
+
+// Explicit global-space accesses of the ticket fold (volatile: never hoisted above the ticket
+// barriers; explicit .global so a by-value epilogue struct cannot turn them into generic ST.E).
+__device__ __forceinline__ void st_global_v4_f32(float *p, float4 v) {
+  asm volatile("st.global.v4.f32 [%0], {%1, %2, %3, %4};" ::"l"(p), "f"(v.x), "f"(v.y), "f"(v.z),
+               "f"(v.w)
+               : "memory");
+}
+__device__ __forceinline__ void st_global_v2_b32(void *p, uint32_t x, uint32_t y) {
+  asm volatile("st.global.v2.b32 [%0], {%1, %2};" ::"l"(p), "r"(x), "r"(y) : "memory");
+}
+// L2-only load (cache at global level; the roots of the other CTAs were written through to L2),
+// predicated on `pred` with zeros otherwise. The outputs are defined on every path: a load under a
+// C++ `if` leaves its registers possibly undefined, and ptxas then keeps them live from kernel
+// entry through the whole mainloop (measured: 176-644 B of mainloop spills).
+__device__ __forceinline__ float4 ld_global_cg_v4_f32_if(const float *p, bool pred) {
+  float4 v;
+  asm volatile(
+      "{\n.reg .pred q;\nsetp.ne.b32 q, %5, 0;\n"
+      "mov.f32 %0, 0f00000000;\nmov.f32 %1, 0f00000000;\n"
+      "mov.f32 %2, 0f00000000;\nmov.f32 %3, 0f00000000;\n"
+      "@q ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];\n}\n"
+      : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+      : "l"(p), "r"(static_cast<int>(pred))
+      : "memory");
+  return v;
+}
+// Arrival ticket: GPU-scope acquire-release fetch-add. Release: every root store of this CTA is
+// ordered before it by the preceding CTA barrier (cumulativity); acquire: the roots released by
+// the CTAs that arrived earlier are visible after it (and, through the next CTA barrier, to every
+// thread of the CTA). Same pattern as CUTLASS's semaphore / generic barrier.
+__device__ __forceinline__ uint32_t ticket_arrive(uint32_t *p) {
+  uint32_t old;
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(p) : "memory");
+  return old;
+}
+__device__ __forceinline__ void ticket_reset(uint32_t *p) {
+  asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(0u) : "memory");
+}
 
 __device__ __forceinline__ uint32_t cluster_ctarank() {
   uint32_t r;
@@ -158,6 +207,17 @@ __device__ __forceinline__ uint32_t cluster_ctarank() {
 __device__ __forceinline__ void cluster_sync() {
   asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;"
                ::: "memory");
+}
+
+// Kernel-start cluster barrier, split (CUTLASS pattern). The mbarrier inits are ordered before
+// the arrive by fence.mbarrier_init.release.cluster, so the arrive can be relaxed:
+// `.release` lowers to MEMBAR.ALL.GPU + ERRBAR + CGAERRBAR on every CTA. All threads of the CTA
+// execute both (`.aligned`); work that touches only this CTA may sit between them.
+__device__ __forceinline__ void cluster_arrive_relaxed() {
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+}
+__device__ __forceinline__ void cluster_wait() {
+  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
 }
 
 // Arrive on the mbarrier at CTA-relative offset `bar` of cluster CTA `cta`. Default semantics
@@ -302,6 +362,25 @@ __device__ __forceinline__ void tree_fold(int i, float (&acc)[64], float (&s0)[6
         for (int r = 0; r < 64; ++r) s0[r] = __fadd_rn(spill[r * STRIDE], s1[r]);
         break;
     }
+  }
+}
+
+// Top of the canonical tree over the Z subtree roots r_0..r_{Z-1} of one call (aligned runs of
+// segments / Z segments): Z = 2: r0+r1; Z = 4: (r0+r1)+(r2+r3); Z = 8:
+// ((r0+r1)+(r2+r3))+((r4+r5)+(r6+r7)). Four independent elements per call. The only definition of
+// this fold: seg8_tree_combine_kernel and the in-GEMM ticket fold both call it.
+__device__ __forceinline__ float4 add4(float4 a, float4 b) {
+  return make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z),
+                     __fadd_rn(a.w, b.w));
+}
+template <int Z> __device__ __forceinline__ float4 tree_top4(const float4 (&p)[Z]) {
+  if constexpr (Z == 2) {
+    return add4(p[0], p[1]);
+  } else if constexpr (Z == 4) {
+    return add4(add4(p[0], p[1]), add4(p[2], p[3]));
+  } else {
+    static_assert(Z == 8, "subtree count must be 2, 4 or 8");
+    return add4(add4(add4(p[0], p[1]), add4(p[2], p[3])), add4(add4(p[4], p[5]), add4(p[6], p[7])));
   }
 }
 

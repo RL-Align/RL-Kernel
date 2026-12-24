@@ -7,10 +7,13 @@ consumer warpgroups) for every M; K is cut into fixed segments aligned to the ca
 shards and the FP32 segment partials fold with the canonical tree.
 
 The *schedule* chooses how many consecutive segments one CTA folds itself (``per_cta``) before the
-tree-combine kernel folds the remaining subtree roots. It only decides where FP32 partials live
-(registers / shared memory or a global workspace); every schedule evaluates the same tree, so the
-choice may depend on the shape (it is a launch-occupancy decision for small M and narrow N) without
-changing any output byte.
+remaining subtree roots are folded with the top of the tree: inside the GEMM by the CTA that takes
+the last 32-bit arrival ticket of the output tile (decode M <= ``TICKET_FOLD_MAX_M``, or two
+subtrees on at most one wave of CTAs), or by ``seg8_tree_combine_kernel`` (other launches,
+``fused_fold=False``, or when the stream has no ticket slot / the launch has too many tiles). It
+only decides where FP32 partials live (registers / shared memory or a global workspace) and which
+CTA or kernel folds them; every schedule evaluates the same tree, so the choice may depend on the
+shape (it is a launch-occupancy decision for small M and narrow N) without changing any output byte.
 """
 
 from __future__ import annotations
@@ -74,6 +77,7 @@ def seg8_linear_forward(
     schedule: int | str = "auto",
     cluster_n: int | None = None,
     max_ctas: int | None = None,
+    fused_fold: bool | None = None,
 ) -> torch.Tensor:
     """``a @ w.T`` under ``seg8_fp32_sm90.v1`` for ``a [..., K]`` and ``w [N, K]``.
 
@@ -83,8 +87,12 @@ def seg8_linear_forward(
     ``per_cta`` in (1, 2, 4, 8); ``cluster_n`` (``None`` = kernel default, 1 or 2) is the number
     of N-adjacent CTAs that share the A tile by TMA multicast; ``max_ctas`` (``None`` = kernel
     default: a persistent grid of one CTA per SM for 2-CTA-cluster launches of at most
-    ``PERSISTENT_MAX_KTILES`` k-tiles per work item with more CTAs than SMs, else one CTA per work
-    item; 0 = one CTA per work item) caps a persistent grid. None of them changes the result.
+    ``PERSISTENT_MAX_KTILES`` k-tiles per work item with more CTAs than SMs and at most
+    ``PERSISTENT_MAX_ROUNDS`` work items per CTA, else one CTA per work item; 0 = one CTA per work
+    item) caps a persistent grid; ``fused_fold`` (``None`` = kernel default True) folds several
+    subtree roots inside the GEMM (ticket fold) where the kernel's rule picks it (M <=
+    ``TICKET_FOLD_MAX_M``, or two subtrees on at most one wave of CTAs), ``False`` always uses the
+    tree-combine kernel. None of them changes the result.
     """
 
     _require(a, w)
@@ -117,6 +125,8 @@ def seg8_linear_forward(
             if max_ctas < 0:
                 raise ValueError("max_ctas must be >= 0")
             launch["max_ctas"] = int(max_ctas)
+        if fused_fold is not None:
+            launch["fused_fold"] = bool(fused_fold)
         out = _C.seg8_gemm_sm90(a2d, w, segments, per_cta, out_fp32, **launch)
     return out.reshape(*lead, n)
 

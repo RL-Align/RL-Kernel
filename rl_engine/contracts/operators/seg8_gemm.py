@@ -15,7 +15,8 @@
 
 The bytes depend only on the row of A, the column of W, K and the segment count. M, the batch
 composition, the CTA tile, the rasterization and the schedule (how many segments one CTA folds
-before the tree-combine kernel takes over) never change them. The in-instruction order of WGMMA is
+before the subtree roots are folded by the CTA that arrives last at the tile's ticket, or by the
+tree-combine kernel) never change them. The in-instruction order of WGMMA is
 unspecified by NVIDIA but fixed on SM90, so the contract holds on SM90 (H100) only and is modelled
 by the probe kernel (``rl_engine.reference.gemm.seg8_fp32``).
 """
@@ -43,11 +44,14 @@ TILE_N = 128
 TILE_K = 64
 # 32 KB TMA stages per subtree size. Single-subtree launches store the root with TMA from a shared
 # staging tile (BF16 32 KB, FP32 64 KB; 8-segment subtrees stage in their 64 KB fold buffer);
-# launches with several subtrees write FP32 roots from registers for the tree-combine kernel.
+# launches with several subtrees write FP32 roots from registers to a per-call workspace, where the
+# last CTA of each output tile (or the tree-combine kernel) folds them, and single-subtree launches
+# left non-persistent by PERSISTENT_MAX_ROUNDS store from registers too.
 STAGES = {
     "tma_store_bf16": {8: 5, 4: 6, 2: 6, 1: 6},
     "tma_store_fp32": {8: 5, 4: 5, 2: 5, 1: 5},
     "register_fp32": {8: 5, 4: 7, 2: 7, 1: 7},
+    "register_bf16": {8: 5, 4: 7, 2: 7, 1: 7},
 }
 # One-warpgroup instance for M <= ONE_WG_MAX_M without clusters, register epilogue only (launches
 # with several subtrees): rows 64..127 of the single M-tile are all padding, so the second consumer
@@ -56,9 +60,19 @@ STAGES = {
 # warpgroups at every M.
 ONE_WG_MAX_M = TILE_M // 2
 STAGES_ONE_WG = {8: 6, 4: 9, 2: 9, 1: 9}
-# Default grid: persistent (one CTA per SM) for 2-CTA-cluster launches with at most this many
-# k-tiles per work item and more CTAs than SMs; one CTA per work item otherwise.
+# Default grid: persistent (one CTA per SM) for 2-CTA-cluster launches with at most
+# PERSISTENT_MAX_KTILES k-tiles per work item, more CTAs than SMs and at most
+# PERSISTENT_MAX_ROUNDS work items per CTA (ceil(CTAs / SMs)); one CTA per work item otherwise.
 PERSISTENT_MAX_KTILES = 104
+PERSISTENT_MAX_ROUNDS = 40
+# Launches with several subtrees fold their roots inside the GEMM when M <= TICKET_FOLD_MAX_M, or
+# when they have two subtrees on at most one wave of CTAs (CTAs <= SMs): one 32-bit arrival ticket
+# per output tile and launching stream elects the CTA that folds (schedule only; no atomic
+# arithmetic on data). The first TICKET_SLOTS streams of a device get ticket arrays of TICKET_TILES
+# tiles. Other launches, other streams and larger launches use the tree-combine kernel (same bytes).
+TICKET_FOLD_MAX_M = 8
+TICKET_SLOTS = 8
+TICKET_TILES = 32768
 GROUP_M = 16
 CLUSTER_N = (1, 2)
 SUBTREE_SIZES = (1, 2, 4, 8)
@@ -100,12 +114,16 @@ __all__ = [
     "ONE_WG_MAX_M",
     "OUTPUT_ROUNDING",
     "PERSISTENT_MAX_KTILES",
+    "PERSISTENT_MAX_ROUNDS",
     "SEGMENTS",
     "SEGMENT_MULTIPLE",
     "STAGES",
     "STAGES_ONE_WG",
     "SUBTREE_SIZES",
     "SUPPORTED_TP",
+    "TICKET_FOLD_MAX_M",
+    "TICKET_SLOTS",
+    "TICKET_TILES",
     "TILE_K",
     "TILE_M",
     "TILE_N",
