@@ -119,7 +119,8 @@ def score_limits(
     The candidate must fit that profile. The reference and ``fp32`` are not checked against one,
     because the official run keeps the vendor's kernels and flags.
     ``fp32`` is the reference's code in FP32 on the same inputs. A tensor over its limit still
-    passes if the candidate is at least as close to that run as the reference is (rule 2).
+    passes if the candidate is at least as close to that run as the reference is, and the
+    reference's relative L2 from it is below 1 (rule 2).
     ``cross_runtime`` allows runs on two platforms, such as ROCm against CUDA.
     """
     ours, theirs = candidate.trace.manifest, reference.trace.manifest
