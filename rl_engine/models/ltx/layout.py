@@ -51,8 +51,8 @@ def _check_shape(shape: Sequence[int], axes: str) -> None:
 
 def _check_video_shape(shape: Sequence[int]) -> None:
     _check_shape(shape, "BCFHW")
-    # Frames first or channels last would also pack, into tokens of the wrong width. This finds
-    # them unless their second size is 1, which looks like a mask.
+    # Another axis order would also pack. This finds it only if the size that lands in the channel
+    # position is not an allowed one.
     _require(
         shape[1] in (VIDEO_CHANNELS, VIDEO_MASK_CHANNELS),
         f"video must have {VIDEO_CHANNELS} channels, or {VIDEO_MASK_CHANNELS} for a mask, "
@@ -80,9 +80,9 @@ def _check_tokens(tokens: torch.Tensor, expected: tuple[int, int, int]) -> None:
 def pack_video(latent: torch.Tensor) -> torch.Tensor:
     """Pack ``[B, C, F, H, W]`` into ``[B, F*H*W, C]``. Width changes fastest, then height.
 
-    Exchanged F, H and W cannot be detected here, in ``unpack_video`` or in ``video_positions``:
-    every order is a valid grid. A latent with size 1 where the channels belong, such as
-    ``[C, 1, F, H, W]``, is taken for a mask. The caller must keep the axes in this order.
+    The caller must keep the axes in this order. Of a wrong order, this function,
+    ``unpack_video`` and ``video_positions`` see only the size in the channel position. They
+    accept any order that puts 128 or 1 there, and so any exchange of F, H and W.
     """
     _check_video_shape(latent.shape)
     return latent.flatten(2).transpose(1, 2)
@@ -103,7 +103,8 @@ def unpack_video(tokens: torch.Tensor, shape: Sequence[int]) -> torch.Tensor:
 def pack_audio(latent: torch.Tensor) -> torch.Tensor:
     """Pack ``[B, C, T, M]`` into ``[B, T, C*M]``. The mel bin changes fastest.
 
-    Exchanged T and M cannot be detected when the latent has as many frames as mel bins.
+    The caller must keep the axes in this order. A wrong one is accepted if it puts 8 and 16, or
+    1 and 1, in the positions of C and M, for example exchanged T and M with 16 frames.
     """
     _check_audio_shape(latent.shape)
     return latent.transpose(1, 2).flatten(2)
@@ -141,8 +142,9 @@ def video_positions(
     """
     _check_video_shape(shape)
     _require(device is not None, "device must be given, because the bits depend on it")
-    # A tensor takes another division path on CUDA, which can give other bits. The range excludes
-    # a frame duration such as 1/24, and rates that overflow or vanish in FP32.
+    # A tensor can give other bits: one on CUDA takes another division path, and an FP32 one
+    # rounds the rate first. The range excludes a frame duration such as 1/24, and rates that
+    # overflow or vanish in FP32.
     _require(
         isinstance(fps, (int, float)) and not isinstance(fps, bool) and 1 <= fps <= 1000,
         f"fps must be a Python number from 1 to 1000, got {fps!r}",

@@ -111,6 +111,12 @@ def _first_difference(actual, expected):
     return tuple(different[0].tolist()) if len(different) else None
 
 
+def _max_ulp(actual, expected):
+    assert (actual.dtype, actual.shape) == (expected.dtype, expected.shape)
+    # In int32 the difference between x and -x overflows and would count as below 1.
+    return (_bits(actual.cpu()).long() - _bits(expected).long()).abs().max()
+
+
 # Wrong layouts, to show that the oracle can fail. They never touch the module.
 
 
@@ -235,6 +241,15 @@ def test_cpu_positions_match_fraction_oracle(grid, fps):
     assert _first_difference(actual, _oracle_audio_positions(audio)) is None
 
 
+@on_both_grids
+@pytest.mark.parametrize("fps", [24000 / 1001, 29.97])
+def test_fractional_frame_rate(grid, fps):
+    """The reference divides in FP32 by the rounded rate, so the last bit may differ."""
+    video, _ = GRIDS[grid]
+    expected = _oracle_video_positions(video, Fraction(fps))
+    assert _max_ulp(video_positions(video, fps, device=CPU), expected) <= 1
+
+
 def test_released_position_literals():
     video, audio = GRIDS["released"]
     for positions in (_oracle_video_positions(video, 24), video_positions(video, 24.0, device=CPU)):
@@ -262,9 +277,7 @@ def test_cuda_positions_are_within_one_ulp_of_oracle(grid):
         (audio_positions(audio, device=device), _oracle_audio_positions(audio)),
     ):
         assert actual.device == device
-        assert (actual.dtype, actual.shape) == (expected.dtype, expected.shape)
-        # In int32 the difference between x and -x overflows and would count as below 1.
-        assert (_bits(actual.cpu()).long() - _bits(expected).long()).abs().max() <= 1
+        assert _max_ulp(actual, expected) <= 1
 
 
 VIDEO, AUDIO = GRIDS["reduced"]
@@ -299,7 +312,7 @@ REJECTED = {
     "fps-too-large": lambda: video_positions(VIDEO, 1e39, device=CPU),
     "fps-infinite": lambda: video_positions(VIDEO, float("inf"), device=CPU),
     "fps-nan": lambda: video_positions(VIDEO, float("nan"), device=CPU),
-    # A tensor would take the other division path on CUDA.
+    # A tensor can give other bits, through its device or its dtype.
     "fps-tensor": lambda: video_positions(VIDEO, torch.tensor(24.0), device=CPU),
 }
 
@@ -339,6 +352,10 @@ def test_live_reference_layout(ltx_ref, grid, device):  # noqa: F811
         ("audio positions", audio_positions(audio_shape, device=device), audio_state.positions),
     ):
         assert _first_difference(actual, expected) is None, name
+    for fps in (24000 / 1001, 29.97):
+        tools = VideoLatentTools(VideoLatentPatchifier(1), VideoLatentShape(*video_shape), fps)
+        expected = tools.create_initial_state(device, torch.bfloat16, video).positions
+        assert _first_difference(video_positions(video_shape, fps, device=device), expected) is None
     if device == CPU:
         # The oracle itself is right about the pinned code.
         expected = _oracle_video_positions(video_shape, 24)
