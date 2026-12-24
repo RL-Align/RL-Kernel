@@ -402,6 +402,8 @@ def get_extensions():
             sm90_srcs = [
                 "csrc/cuda/logprob/fused_logp_sm90.cu",
                 "csrc/cuda/logprob/fused_linear_logp_sm90.cu",  # TMA + WGMMA fused linear log-prob
+                # Muse softcap LM-head forward on warp-specialized TMA + WGMMA (overlay, forward only).
+                "csrc/cuda/logprob/softcap_linear_logp_wgmma_sm90.cu",
                 "csrc/cuda/logprob/batch_invariant_logp_kernel_sm90.cu",  # TMA batch-invariant logp
                 "csrc/cuda/rope/rope_sm90.cu",  # RoPE rotate-half apply, gated to SM90 build
                 # Single-card batch-invariant embedding/lm-head.
