@@ -21,10 +21,10 @@ from rl_engine.contracts.operators.loss import (
 from rl_engine.reference.definitions import _fp32_bits
 from rl_engine.reference.logprob.vocab_parallel_logp import (
     _TORCH_TO_CONTRACT_DTYPE,
-    _tile_size,
-    _validate_active_targets,
     DEFAULT_NUM_VOCAB_TILES,
     VocabParallelLogprobOp,
+    _tile_size,
+    _validate_active_targets,
 )
 from rl_engine.reference.loss.group_advantages import group_advantages_fixed_order
 
@@ -188,14 +188,16 @@ def _validate_tensors(
                 f"{name} must be 1-D with one entry per owned token slot; got shape "
                 f"{tuple(tensor.shape)} for {num_rows} slots"
             )
-    for name, tensor in (
+    for name, maybe_tensor in (
         ("action_ids", action_ids),
         ("old_logps", old_logps),
         ("rewards", rewards),
         ("policy_local_logits", policy_local_logits),
         ("ref_local_logits", ref_local_logits),
     ):
-        if tensor is not None and (tensor.layout != torch.strided or tensor.is_quantized):
+        if maybe_tensor is not None and (
+            maybe_tensor.layout != torch.strided or maybe_tensor.is_quantized
+        ):
             raise LossContractError(f"{name} must be a dense, non-quantized tensor")
     if old_logps.device != policy_local_logits.device:
         raise LossContractError(
@@ -653,7 +655,7 @@ class DistributedGRPOLossOp:
 
         local_error: Exception | None = group_error
         normalized_action_ids = action_ids
-        rewards_bits = None
+        rewards_bits: tuple[int, ...] | None = None
         if local_error is None:
             try:
                 normalized_action_ids = _validate_tensors(

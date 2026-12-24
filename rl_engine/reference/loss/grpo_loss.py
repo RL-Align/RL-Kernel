@@ -13,7 +13,6 @@ from rl_engine.reference.definitions import (
     _sp_reward_signature,
     sp_masked_mean,
 )
-
 from rl_engine.reference.loss.group_advantages import group_advantages_fixed_order
 from rl_engine.reference.loss.ratio_kl import NativeRatioKLOp
 
@@ -137,35 +136,39 @@ class NativeGRPOLossOp:
             return policy_loss + beta * kl, policy_loss, kl
 
         prep_error: Exception | None = None
-        signature = None
-        bool_mask: torch.Tensor | None = None
-        policy_loss_terms: torch.Tensor | None = None
-        kl_terms: torch.Tensor | None = None
+        signature: tuple[Any, ...] | None = None
+        sp_bool_mask: torch.Tensor | None = None
+        sp_policy_loss_terms: torch.Tensor | None = None
+        sp_kl_terms: torch.Tensor | None = None
         try:
-            ratio, kl_terms = self._ratio_kl(
+            ratio, sp_kl_terms = self._ratio_kl(
                 policy_logits, ref_logits, action_ids, completion_mask, old_logps
             )
-            bool_mask = completion_mask.bool()
+            sp_bool_mask = completion_mask.bool()
             adv = self.expand_advantages(sample_advantages, completion_mask).float()
             unclipped = ratio * adv
             clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
-            policy_loss_terms = -torch.minimum(unclipped, clipped)
+            sp_policy_loss_terms = -torch.minimum(unclipped, clipped)
             signature = _sp_loss_signature(sample_advantages, clip_eps, beta)
         except Exception as exc:
             prep_error = exc
         _propagate_sp_error(sp_group, prep_error, signature)
-        assert policy_loss_terms is not None and kl_terms is not None and bool_mask is not None
+        assert (
+            sp_policy_loss_terms is not None
+            and sp_kl_terms is not None
+            and sp_bool_mask is not None
+        )
 
         policy_loss = sp_masked_mean(
-            policy_loss_terms,
-            bool_mask,
+            sp_policy_loss_terms,
+            sp_bool_mask,
             sp_group=sp_group,
             token_shard_bounds=token_shard_bounds,
             seq_dim=1,
         )
         kl = sp_masked_mean(
-            kl_terms,
-            bool_mask,
+            sp_kl_terms,
+            sp_bool_mask,
             sp_group=sp_group,
             token_shard_bounds=token_shard_bounds,
             seq_dim=1,
@@ -198,10 +201,10 @@ class NativeGRPOLossOp:
             )
         else:
             adv_error: Exception | None = None
-            signature = None
-            sample_advantages: torch.Tensor | None = None
+            signature: tuple[Any, ...] | None = None
+            sp_advantages: torch.Tensor | None = None
             try:
-                sample_advantages = self.group_advantages(
+                sp_advantages = self.group_advantages(
                     rewards,
                     samples_per_prompt=samples_per_prompt,
                     group_boundaries=group_boundaries,
@@ -211,7 +214,8 @@ class NativeGRPOLossOp:
             except Exception as exc:
                 adv_error = exc
             _propagate_sp_error(sp_group, adv_error, signature)
-            assert sample_advantages is not None
+            assert sp_advantages is not None
+            sample_advantages = sp_advantages
         return self.apply(
             policy_logits,
             ref_logits,
