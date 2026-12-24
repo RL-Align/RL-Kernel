@@ -30,6 +30,27 @@ def _cuda_available() -> bool:
     return _EXT_AVAILABLE and hasattr(_C, "fused_softcap_linear_logp_sm90")
 
 
+def softcap_forward_kernel(hidden_2d: torch.Tensor, bias: Optional[torch.Tensor], cap: float):
+    """The SM90 forward entry: the reference mma.sync kernel, or the Muse overlay's TMA + WGMMA
+    forward (kernel/lmhead-logp a944346a, same partials bit for bit) when
+    ``RL_KERNEL_MUSE_OVERLAY`` selects ``lmhead_logp`` and the call is in its scope (bias-free,
+    rows > 0, hidden size a multiple of 32, cap 20). Returns ``(kernel, overlay)``."""
+    from rl_engine.runtime.muse_overlay import INTEGRATED_OPS, overlay_active
+
+    if not overlay_active("lmhead_logp"):
+        return _C.fused_softcap_linear_logp_sm90, False
+    if bias is not None or hidden_2d.size(0) == 0 or hidden_2d.size(1) % 32 or float(cap) != 20.0:
+        return _C.fused_softcap_linear_logp_sm90, False
+    symbol = INTEGRATED_OPS["lmhead_logp"].symbol
+    kernel = getattr(_C, symbol, None)
+    if kernel is None:
+        raise RuntimeError(
+            f"RL_KERNEL_MUSE_OVERLAY selects lmhead_logp, but _C has no {symbol}; rebuild the "
+            "overlay extension or drop lmhead_logp from RL_KERNEL_MUSE_OVERLAY_OPS"
+        )
+    return kernel, True
+
+
 def _reject_fast_math() -> None:
     value = os.getenv("KERNEL_ALIGN_USE_FAST_MATH", "").strip().lower()
     if value in {"1", "true", "yes", "on"}:
@@ -101,10 +122,9 @@ def _forward_with_inputs(
         weight_c = weight_c.clone()
     target_1d = target_ids.reshape(-1).to(device=hidden_2d.device, dtype=torch.long).contiguous()
     bias_t = bias.contiguous() if bias is not None else None
+    kernel, overlay = softcap_forward_kernel(hidden_2d, bias_t, cap)
     try:
-        logp, lse = _C.fused_softcap_linear_logp_sm90(
-            hidden_2d, weight_c, target_1d, bias_t, float(multiplier), float(cap)
-        )
+        logp, lse = kernel(hidden_2d, weight_c, target_1d, bias_t, float(multiplier), float(cap))
     except RuntimeError as exc:
         if not str(exc).startswith("target_ids out of range:"):
             raise
@@ -112,6 +132,10 @@ def _forward_with_inputs(
             f"{str(exc).splitlines()[0]}. Mask or filter padding / ignore-index "
             "values (e.g. -100) before this op."
         ) from exc
+    if overlay:
+        from rl_engine.runtime.muse_overlay import note_overlay_ran
+
+        note_overlay_ran("lmhead_logp")
     return logp, lse, hidden_2d, weight_c, target_1d, bias_t
 
 
@@ -215,4 +239,5 @@ __all__ = [
     "CONTRACT_VERSION",
     "CudaSoftcapLinearLogpOp",
     "cuda_softcap_linear_logp_forward",
+    "softcap_forward_kernel",
 ]

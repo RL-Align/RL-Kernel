@@ -72,6 +72,16 @@ def fused_softcap_linear_logp_sm90(
     partials_only: bool = False,
     save_projection: bool = False,
 ) -> list[torch.Tensor]: ...
+def fused_softcap_linear_logp_wgmma_sm90(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    bias: torch.Tensor | None,
+    output_multiplier: float,
+    softcap: float,
+    partials_only: bool = False,
+    save_projection: bool = False,
+) -> list[torch.Tensor]: ...
 def merge_softcap_linear_logp_sm90(
     part_max: torch.Tensor, part_sum: torch.Tensor, part_zt: torch.Tensor
 ) -> list[torch.Tensor]: ...

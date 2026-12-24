@@ -65,16 +65,22 @@ def _layout(tp: int) -> tuple[_Shard, ...]:
 
 def _partial_forward(x, weight, target, backend, projections=None):
     if backend == "cuda":
-        from rl_engine.backends.cuda.logprob.softcap_linear_logp import _C, _reject_fast_math
+        from rl_engine.backends.cuda.logprob.softcap_linear_logp import (
+            _reject_fast_math,
+            softcap_forward_kernel,
+        )
 
         _reject_fast_math()
         if x.data_ptr() % 16:
             x = x.clone()
         if weight.data_ptr() % 16:
             weight = weight.clone()
-        parts = _C.fused_softcap_linear_logp_sm90(
-            x, weight, target, None, MULT, CAP, True, projections is not None
-        )
+        kernel, overlay = softcap_forward_kernel(x, None, CAP)
+        parts = kernel(x, weight, target, None, MULT, CAP, True, projections is not None)
+        if overlay:
+            from rl_engine.runtime.muse_overlay import note_overlay_ran
+
+            note_overlay_ran("lmhead_logp")
         if projections is not None:
             projections.append(parts[3])
         return parts[:3]

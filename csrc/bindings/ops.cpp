@@ -54,6 +54,15 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
     double output_multiplier,
     double softcap,
     bool partials_only, bool save_projection);
+// Overlay (kernel/lmhead-logp a944346a, forward only): TMA + WGMMA softcap LM-head forward.
+std::vector<torch::Tensor> fused_softcap_linear_logp_wgmma_sm90_forward(
+    torch::Tensor hidden,
+    torch::Tensor weight,
+    torch::Tensor target,
+    torch::optional<torch::Tensor> bias,
+    double output_multiplier,
+    double softcap,
+    bool partials_only, bool save_projection);
 std::vector<torch::Tensor> merge_softcap_linear_logp_sm90(
     torch::Tensor part_max, torch::Tensor part_sum, torch::Tensor part_zt);
 std::vector<torch::Tensor> fused_linear_logp_sm90_backward(torch::Tensor grad_logp,
@@ -1016,6 +1025,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "CUDA fused backward for linear log-prob, SM90 backend");
     m.def("fused_softcap_linear_logp_sm90", &fused_softcap_linear_logp_sm90_forward,
           "Muse softcap LM-head selected log-prob forward, SM90; canonical 128-tile partials",
+          py::arg("hidden"), py::arg("weight"), py::arg("target"),
+          py::arg("bias") = py::none(), py::arg("output_multiplier"), py::arg("softcap"),
+          py::arg("partials_only") = false, py::arg("save_projection") = false);
+    m.def("fused_softcap_linear_logp_wgmma_sm90", &fused_softcap_linear_logp_wgmma_sm90_forward,
+          "Muse softcap LM-head selected log-prob forward on TMA + WGMMA, SM90; same canonical "
+          "128-tile partials and arithmetic as fused_softcap_linear_logp_sm90 (bias-free)",
           py::arg("hidden"), py::arg("weight"), py::arg("target"),
           py::arg("bias") = py::none(), py::arg("output_multiplier"), py::arg("softcap"),
           py::arg("partials_only") = false, py::arg("save_projection") = false);

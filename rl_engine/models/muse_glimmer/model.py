@@ -843,11 +843,15 @@ class MuseModel:
     @property
     def kernel_ids(self) -> tuple[str, ...]:
         """The strict base kernel set a forward-evidence record names, the same at every TP size
-        (the vocabulary-parallel head is TP1's selected log-probability bit for bit)."""
+        (the vocabulary-parallel head is TP1's selected log-probability bit for bit), plus the
+        id of every ``RL_KERNEL_MUSE_OVERLAY`` kernel that ran in this process (none when the
+        overlay is off)."""
+        from rl_engine.runtime.muse_overlay import overlay_kernel_ids
+
         return (
             f"muse_glimmer.l1[{self.kernels.backend}]",
             f"muse_glimmer.head.selected_logprob[{self.head.backend}]",
-        )
+        ) + overlay_kernel_ids()
 
     def forward_evidence(
         self, *, side: str, engine: str, mode: str, rows: int, lora: Any = _INSTALLED, **fields: Any
