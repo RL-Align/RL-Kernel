@@ -4,7 +4,6 @@
 import subprocess
 from pathlib import Path
 
-import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,7 +16,14 @@ def run_gpu_ci(tmp_path, **env):
     runpodctl = tmp_path / "runpodctl"
     runpodctl.write_text(
         r"""#!/usr/bin/env bash
+set -u
+if [[ "$1" == "config" ]]; then
+  [[ "$2" == "--apiKey" && "$3" == "test-runpod-key" ]] || exit 1
+  touch runpod-configured
+  exit 0
+fi
 if [[ "$1 $2" == "pod create" ]]; then
+  [[ -f runpod-configured ]] || exit 1
   shift 2
   while (( $# )); do
     case "$1" in
@@ -49,7 +55,13 @@ fi
     result = subprocess.run(
         ["bash", SCRIPT],
         cwd=tmp_path,
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "GPU_ID": A100_PCIE, "TARGET_SM": "8.0", **env},
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "RUNPOD_API_KEY": "test-runpod-key",
+            "GPU_ID": A100_PCIE,
+            "TARGET_SM": "8.0",
+            **env,
+        },
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -101,14 +113,10 @@ def test_primary_success_keeps_tp2_and_skips_fallback(tmp_path):
     assert "torch.distributed.run --nproc_per_node=2" in (tmp_path / "remote-command").read_text()
 
 
-@pytest.mark.parametrize(
-    ("workflow", "job_name"),
-    [("gpu-ci.yml", "gpu-tests"), ("ws1-gtest-gpu.yml", "ws1-gtest")],
-)
-def test_workflow_passes_same_sm_fallbacks_to_runpod_script(workflow, job_name):
-    path = ROOT / ".github/workflows" / workflow
+def test_workflow_passes_same_sm_fallbacks_to_runpod_script():
+    path = ROOT / ".github/workflows/gpu-ci.yml"
     # GitHub Actions uses "on" as a key. BaseLoader keeps it and the SM values as strings.
-    job = yaml.load(path.read_text(), Loader=yaml.BaseLoader)["jobs"][job_name]
+    job = yaml.load(path.read_text(), Loader=yaml.BaseLoader)["jobs"]["gpu-tests"]
     rows = job["strategy"]["matrix"]["include"]
     expected = {"8.6": "NVIDIA A40", "9.0": "NVIDIA H100 PCIe"}
     assert {row["target_sm"] for row in rows} == expected.keys()

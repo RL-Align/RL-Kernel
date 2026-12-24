@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+name: DSV4 ROCm AMD launcher CPU checks
+
+on:
+  pull_request:
+    branches: [dsv4-rocm]
+    paths:
+      - 'examples/operators/dsv4_4l/**'
+      - 'tests/examples/test_dsv4_rocm*'
+      - '.github/workflows/dsv4-rocm-amd-launcher.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    runs-on: ubuntu-latest
+    env:
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest
+      - name: Shell syntax and CPU-only tests
+        run: |
+          bash -n examples/operators/dsv4_4l/run_deepseek_v4_flash_rocm_n1_n5.sh
+          python -m py_compile examples/operators/dsv4_4l/prepare_dsv4_rocm_n1_n5.py examples/operators/dsv4_4l/package_dsv4_rocm_report.py
+          python -m pytest -q tests/examples/test_dsv4_rocm_n1_n5_launcher.py tests/examples/test_dsv4_rocm_amd_bootstrap.py
