@@ -383,8 +383,11 @@ def _check_scoring(args: Any, *, with_entropy: bool, entropy_requires_grad: bool
         raise HookError("strict scoring: temperature 1 without true-on-policy mode only")
     # Miles' forward-only scoring pass always asks for entropy as a logged metric
     # (torch_native/actor.py:349-354 keeps it only "if 'entropy' in result"); the strict head returns the
-    # selected logprob only, so that metric is omitted. Entropy that reaches a loss (grad) is refused.
-    if with_entropy and (entropy_requires_grad or torch.is_grad_enabled()):
+    # selected logprob only, so that metric is omitted. Entropy that can reach a loss (grad mode) is refused.
+    # ``entropy_requires_grad`` is not the signal: get_log_probs_and_entropy defaults it to True even under
+    # no_grad (logit_processors.py:180).
+    del entropy_requires_grad
+    if with_entropy and torch.is_grad_enabled():
         raise HookError("strict scoring computes no entropy (entropy_coef 0, no observe_training_entropy)")
     if _arg(args, "loss_type") == "score_centering":
         raise HookError("strict scoring: score centering is unsupported")
