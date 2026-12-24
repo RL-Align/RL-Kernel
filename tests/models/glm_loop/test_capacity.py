@@ -301,9 +301,31 @@ def test_measured_override_and_requires_measurement():
     for peak, verdict in ((79.0, "fits"), (80.0, "tight"), (86.0, "blocked")):
         result = capacity.analyze_capacity("S3", measured={"hbm_peak_gib": peak})
         assert result["verdict"] == verdict
-        assert result["missing_inputs"] == ["h20_measured_host_ram", "sync_timing"]
+        assert result["missing_inputs"] == [
+            "h20_measured_activation",
+            "h20_measured_host_ram",
+            "sync_timing",
+        ]
         assert result["requires_measurement"] is True
         assert result["dimensions"]["hbm"]["verdict_basis_gib"] == peak
+    # Measured HBM without the activation/workspace override is still pending.
+    no_activation = capacity.analyze_capacity(
+        "S3",
+        measured={
+            "hbm_peak_gib": 50.0,
+            "host_ram_peak_gib": 30.0,
+            "sync_ms": 1.2,
+            "sync_bandwidth_gbs": 40.0,
+        },
+    )
+    assert no_activation["requires_measurement"] is True
+    assert no_activation["missing_inputs"] == ["h20_measured_activation"]
+    assert no_activation["dimensions"]["hbm"]["requires_measurement"] is True
+    assert no_activation["dimensions"]["host_ram"]["requires_measurement"] is False
+    assert no_activation["dimensions"]["sync"]["requires_measurement"] is False
+    assert no_activation["scenario"]["activation"]["measured"] is False
+    assert "PENDING H20 measurement" in no_activation["scenario"]["activation"]["assumption"]
+    assert any("h20_measured_activation" in note for note in no_activation["notes"])
     with pytest.raises(ValueError):
         capacity.analyze_capacity("S3", measured={"unknown": 1.0})
     with pytest.raises(ValueError):
@@ -417,6 +439,25 @@ def test_validation_report_pending_pass_blocked():
     assert capacity.build_validation_report(scenario="S3", **worst)["status"] == "blocked"
     with pytest.raises(ValueError):
         capacity.build_validation_report(scenario="S3", measured={"bogus": 1})
+
+
+def test_validation_report_propagates_blocked_analytic():
+    inputs = _pass_inputs()
+    bad = capacity.analyze_capacity({"kv_tokens": 8192})
+    assert bad["verdict"] == "blocked"
+    report = capacity.build_validation_report(analytic=bad, **inputs)
+    assert report["status"] == "blocked"
+    assert "analytic_verdict_blocked" in report["blocking_reasons"]
+    assert any(reason.startswith("analytic:scenario.") for reason in report["blocking_reasons"])
+    assert any(item.startswith("scenario.") for item in report["missing_inputs"])
+    assert report["analytic"]["verdict"] == "blocked"
+    # Analytic over-limit with no blocking_issues still blocks.
+    over = capacity.analyze_capacity("S5", measured={"hbm_peak_gib": 90.0})
+    assert over["verdict"] == "blocked"
+    assert over["blocking_issues"] == []
+    report2 = capacity.build_validation_report(analytic=over, **inputs)
+    assert report2["status"] == "blocked"
+    assert "analytic_verdict_blocked" in report2["blocking_reasons"]
 
 
 def test_budget_cli_json_and_stability(capsys):
