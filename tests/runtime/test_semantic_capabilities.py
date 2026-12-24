@@ -18,9 +18,9 @@ import torch
 
 from rl_engine.reference.logprob.logp import NativeLogpOp
 from rl_engine.runtime.operators import selected_logprobs_with_operator
+from rl_engine.runtime.performance.schema import ExecutionPhase
 from rl_engine.runtime.registry import KernelRegistry
 from rl_engine.runtime.semantic_registry import (
-    ExecutionPhase,
     OperatorBackendDescriptor,
     OperatorFallbackPolicy,
     OperatorLifecycle,
@@ -46,7 +46,7 @@ def _descriptor(**overrides) -> OperatorBackendDescriptor:
         implementation_class_or_factory="rl_engine.utils.logger.logger",
         fallback_policy=OperatorFallbackPolicy.ERROR,
         version_or_build_fingerprint="reference-logp-v1",
-        supported_phases=frozenset({"training"}),
+        supported_phases=frozenset({"train"}),
         supported_state_dtypes=frozenset({"float32"}),
         supports_gradients=True,
         numerical_profiles=frozenset({"strict-bf16-v1"}),
@@ -87,14 +87,29 @@ def test_requirements_normalize_capability_values():
         numerical_profile=" Strict-BF16-v1 ",
     )
 
-    assert requirements.phase == "training"
+    assert requirements.phase == "train"
     assert requirements.state_dtype == "float32"
     assert requirements.gradient is True
     assert requirements.numerical_profile == "strict-bf16-v1"
 
 
-def test_requirements_accept_the_phase_enum():
-    assert _requirements(phase=ExecutionPhase.DECODE).phase == "decode"
+@pytest.mark.parametrize(
+    ("phase", "canonical"),
+    [
+        (ExecutionPhase.TRAIN, "train"),
+        (ExecutionPhase.PREFILL, "prefill"),
+        (ExecutionPhase.DECODE, "decode"),
+        (ExecutionPhase.VERIFY, "verify"),
+    ],
+)
+def test_requirements_accept_the_performance_schema_phase_enum(phase, canonical):
+    assert _requirements(phase=phase).phase == canonical
+
+
+def test_performance_schema_phase_enum_resolves_against_the_declared_phase():
+    resolution = _resolve(requirements=_requirements(phase=ExecutionPhase.TRAIN))
+
+    assert _decisions(resolution)["phase"].passed is True
 
 
 def test_requirements_reject_an_unknown_phase():
@@ -184,12 +199,12 @@ def test_descriptor_rejects_a_bare_string_for_a_declaration_set(field_name):
 
 def test_descriptor_normalizes_the_declared_capabilities():
     descriptor = _descriptor(
-        supported_phases=frozenset({"train", "prefill"}),
+        supported_phases=frozenset({"training", "prefill"}),
         supported_state_dtypes=frozenset({"fp32"}),
         numerical_profiles=frozenset({" Strict-BF16-v1 "}),
     )
 
-    assert descriptor.supported_phases == frozenset({"training", "prefill"})
+    assert descriptor.supported_phases == frozenset({"train", "prefill"})
     assert descriptor.supported_state_dtypes == frozenset({"float32"})
     assert descriptor.numerical_profiles == frozenset({"strict-bf16-v1"})
 
@@ -203,7 +218,7 @@ def test_requirements_that_constrain_nothing_add_no_capability_decisions():
 def test_declared_capabilities_resolve_by_name():
     resolution = _resolve(
         requirements=_requirements(
-            phase="training",
+            phase="train",
             state_dtype="float32",
             gradient=True,
             numerical_profile="strict-bf16-v1",
@@ -268,12 +283,12 @@ def test_declared_phase_mismatch_names_the_requested_value():
 
 
 def test_declared_value_mismatch_lists_the_declaration_deterministically():
-    descriptor = _descriptor(supported_phases=frozenset({"prefill", "training"}))
+    descriptor = _descriptor(supported_phases=frozenset({"prefill", "train"}))
 
     with pytest.raises(OperatorResolutionError) as caught:
         _resolve(descriptor=descriptor, requirements=_requirements(phase="decode"))
 
-    assert "['prefill', 'training']" in str(caught.value)
+    assert "['prefill', 'train']" in str(caught.value)
 
 
 def test_capability_failures_are_not_waived_by_a_non_strict_policy():
@@ -317,10 +332,10 @@ def test_capability_dimensions_are_reported_in_serialized_records():
     requirements = _requirements(phase="training", gradient=True)
     descriptor = _descriptor()
 
-    assert requirements.to_dict()["phase"] == "training"
+    assert requirements.to_dict()["phase"] == "train"
     assert requirements.to_dict()["gradient"] is True
     assert requirements.schema_version == "rlkernel.semantic_operator.requirements.v1"
-    assert descriptor.to_dict()["supported_phases"] == ["training"]
+    assert descriptor.to_dict()["supported_phases"] == ["train"]
     assert descriptor.to_dict()["supports_gradients"] is True
     assert descriptor.schema_version == "rlkernel.semantic_operator.backend_descriptor.v1"
 
@@ -391,8 +406,15 @@ _TRAINING_TOPOLOGY = {"world_size": 1, "sharding": "unsharded"}
         ),
         (
             "rlkernel.reference_logp",
+            "rollout",
+            "prefill",
+            _ROLLOUT_TOPOLOGY,
+            "pytorch.log_softmax_gather",
+        ),
+        (
+            "rlkernel.reference_logp",
             "training",
-            "training",
+            "train",
             _TRAINING_TOPOLOGY,
             "pytorch.log_softmax_gather",
         ),
@@ -406,7 +428,7 @@ _TRAINING_TOPOLOGY = {"world_size": 1, "sharding": "unsharded"}
         (
             "pytorch-vocab-parallel-logp-ws2",
             "training",
-            "training",
+            "train",
             _TRAINING_TOPOLOGY,
             "fixed_global_vocab_tiles",
         ),
@@ -447,7 +469,8 @@ def test_shipped_logprob_descriptors_resolve_declared_capabilities(
     ("target", "phase", "topology"),
     [
         ("rollout", "decode", _ROLLOUT_TOPOLOGY),
-        ("training", "training", _TRAINING_TOPOLOGY),
+        ("rollout", "prefill", _ROLLOUT_TOPOLOGY),
+        ("training", "train", _TRAINING_TOPOLOGY),
     ],
 )
 def test_shipped_reference_logprob_dispatches_and_runs_end_to_end(target, phase, topology):
@@ -518,7 +541,7 @@ def test_smoke_logprob_descriptors_declare_capability_dimensions():
     from rl_engine.validation.fixtures.smoke_ops import smoke_operator_descriptors
 
     for descriptor in smoke_operator_descriptors():
-        assert descriptor.supported_phases == frozenset({"decode", "training"})
+        assert descriptor.supported_phases == frozenset({"decode", "train"})
         assert descriptor.supported_state_dtypes == frozenset({"float32", "bfloat16", "float16"})
         assert descriptor.supports_gradients is True
         assert descriptor.numerical_profiles

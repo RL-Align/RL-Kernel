@@ -234,6 +234,10 @@ def test_registry_rejects_a_malformed_device_index(monkeypatch):
         "CUDA:0",
         " cuda:0",
         "cuda:0 ",
+        "gpu:abc",
+        "rocm:00",
+        "hip:00",
+        "musa:abc",
     ):
         with pytest.raises(RuntimeError, match="(?i)invalid device string|expected one of"):
             registry._platform_for_device(value)
@@ -241,6 +245,8 @@ def test_registry_rejects_a_malformed_device_index(monkeypatch):
     # The same grammar torch accepts must keep working.
     assert registry._platform_for_device("cuda:0") == "cuda"
     assert registry._platform_for_device("cuda:2147483647") == "cuda"
+    assert registry._platform_for_device("gpu:0") == "cuda"
+    assert registry._platform_for_device("rocm:1") == "rocm"
     assert registry._platform_for_device(torch.device("cuda:0")) == "cuda"
     assert registry._platform_for_device(torch.device("cuda")) == "cuda"
 

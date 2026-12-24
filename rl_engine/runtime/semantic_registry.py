@@ -13,7 +13,20 @@ from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
 from types import CodeType, MappingProxyType
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Mapping,
+    Optional,
+    Sequence,
+    TypeGuard,
+    cast,
+)
+
+if TYPE_CHECKING:
+    from rl_engine.runtime.performance.schema import ExecutionPhase
 
 
 class OperatorLifecycle(str, Enum):
@@ -29,25 +42,15 @@ class OperatorFallbackPolicy(str, Enum):
     RUNTIME_MANAGED = "runtime_managed"
 
 
-class ExecutionPhase(str, Enum):
-    """Execution phase a declared operator capability applies to.
-
-    A backend that runs the same kernel in training and in decode still reports
-    each phase it was qualified for, so a request for a phase it never
-    exercised fails instead of silently reusing the other one's evidence.
-    """
-
-    PREFILL = "prefill"
-    DECODE = "decode"
-    TRAINING = "training"
-    VERIFY = "verify"
-
-
+# ``rl_engine.runtime.performance.schema.ExecutionPhase`` owns the canonical
+# phase vocabulary (TRAIN = "train", PREFILL, DECODE, VERIFY). Accepting its
+# members here keeps descriptor fingerprints and validated workload domains on
+# one spelling; ``training`` remains a text alias from the first draft.
 _PHASE_ALIASES = {
     "prefill": "prefill",
     "decode": "decode",
-    "train": "training",
-    "training": "training",
+    "train": "train",
+    "training": "train",
     "verify": "verify",
 }
 _WILDCARD_VALUES = frozenset({"*", "any"})
@@ -129,15 +132,6 @@ class OperatorRequirements(_JsonRecord):
     numerical_profile: Optional[str] = field(default=None, kw_only=True)
     schema_version: str = "rlkernel.semantic_operator.requirements.v1"
 
-    def to_dict(self) -> dict[str, Any]:
-        result = super().to_dict()
-        for name in ("phase", "state_dtype", "gradient", "numerical_profile"):
-            if getattr(self, name) is None:
-                # Unset dimensions are omitted so v1 records written before
-                # task 50 keep their exact serialized shape.
-                result.pop(name)
-        return result
-
     def __post_init__(self) -> None:
         normalized = (
             ("device", _normalize_device(self.device)),
@@ -168,6 +162,11 @@ class OperatorRequirements(_JsonRecord):
         result = super().to_dict()
         if self.workload is None:
             del result["workload"]
+        for name in ("phase", "state_dtype", "gradient", "numerical_profile"):
+            if getattr(self, name) is None:
+                # Unset dimensions are omitted so v1 records keep their exact
+                # serialized shape.
+                result.pop(name)
         return result
 
 
@@ -919,9 +918,8 @@ def _normalize_device(value: Any) -> str:
 
 
 def _normalize_phase(value: Any) -> str:
-    if isinstance(value, ExecutionPhase):
-        return value.value
-    text = str(value).strip().lower()
+    raw = value.value if isinstance(value, Enum) else value
+    text = str(raw).strip().lower()
     if text in _WILDCARD_VALUES:
         return "*"
     canonical = _PHASE_ALIASES.get(text)

@@ -62,7 +62,8 @@ inputs with one of seven `[batch, tokens, vocab]` shapes. These are `(1, 2, 17)`
 `(2, 16, 257)`, `(3, 7, 1025)`, `(4, 128, 4096)`, `(1, 1, 151936)`, `(1, 4, 151936)`
 and `(4, 27, 151936)`. The `train`, `prefill` and
 `decode` tags record validation coverage for phase-aware selection. Direct lookup
-checks the execution target and does not enforce phase tags.
+checks the execution target; when `OperatorRequirements.phase` is set it also checks the
+descriptor's declared phase, while omitting `phase` leaves these tags unenforced.
 The static bound covers four FP32 buffers at the largest declared shape, including
 backward. It overestimates smaller inputs and excludes caller-owned inputs and
 allocator overhead. ROCm, Ascend, sharded vocabularies and speculative decoding
@@ -104,8 +105,11 @@ requirements are not rewritten.
 ## Declared Capabilities
 
 `rl_engine/runtime/semantic_registry.py` compares a request against what each backend
-descriptor declared, one decision per capability dimension: `phase` (prefill, decode,
-training, verify), `state_dtype`, `gradient` and `numerical_profile`. An omitted request
+descriptor declared, one decision per capability dimension: `phase` (`train`, `prefill`,
+`decode`, `verify`), `state_dtype`, `gradient` and `numerical_profile`. Phase values use the
+canonical vocabulary of `rl_engine.runtime.performance.schema.ExecutionPhase` (passing its
+members is supported); the legacy text spelling `training` is accepted and canonicalized to
+`train`, matching the `validated_workloads` phase domains. An omitted request
 constrains nothing and adds no decision, so previously valid requests are unchanged. An empty
 set or `None` on the descriptor means *not declared*, never *supported*: a constrained
 dimension the backend never declared fails under its own name, and the trace names the
@@ -122,8 +126,10 @@ and "not declared" on a descriptor. Unset dimensions are omitted from serialized
 records and undeclared descriptors keep their previous payload and descriptor fingerprint;
 descriptors that declare a capability necessarily change fingerprint because their declared
 identity changed. The shipped deterministic selected-logprob descriptors and the CPU smoke
-fixtures declare the `decode` and `training` phases, the `float32`/`bfloat16`/`float16` state
-dtypes, gradient support, and their algorithm profile. The unresolved runtime-native
+fixtures declare phases, the `float32`/`bfloat16`/`float16` state dtypes, gradient support,
+and their algorithm profile. Reference LogP declares `train`, `prefill` and `decode` to match
+its validated workload domain; vocab-parallel LogP and the smoke fixtures declare `train` and
+`decode`. The unresolved runtime-native
 descriptors and the attention/ffn descriptors carry no declaration yet, so a request that
 constrains one of these dimensions for them fails loudly rather than assuming support.
 

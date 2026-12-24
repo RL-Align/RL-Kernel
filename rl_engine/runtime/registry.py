@@ -327,7 +327,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             ),
             fallback_policy=OperatorFallbackPolicy.ERROR,
             version_or_build_fingerprint="NativeLogpOp-selected-logprob-v1",
-            supported_phases=frozenset({"decode", "training"}),
+            supported_phases=frozenset({"prefill", "decode", "train"}),
             supported_state_dtypes=frozenset({"float32", "bfloat16", "float16"}),
             supports_gradients=True,
             numerical_profiles=frozenset({"pytorch.log_softmax_gather"}),
@@ -368,7 +368,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             ),
             fallback_policy=OperatorFallbackPolicy.ERROR,
             version_or_build_fingerprint="VocabParallelLogprobOp-fixed-tiles-v1",
-            supported_phases=frozenset({"decode", "training"}),
+            supported_phases=frozenset({"decode", "train"}),
             supported_state_dtypes=frozenset({"float32", "bfloat16", "float16"}),
             supports_gradients=True,
             numerical_profiles=frozenset({"fixed_global_vocab_tiles"}),
@@ -780,12 +780,13 @@ def _rocm_strict_attention_available() -> bool:
 
 
 def _is_valid_device_index(index: str) -> bool:
-    """Match torch's device-index grammar: ASCII decimal, no leading zeros, int32.
+    """Match torch's device-index grammar for the MUSA alias.
 
     ``torch.device`` accepts ``cuda:0`` and ``cuda:2147483647`` and rejects
     ``cuda:00``, ``cuda:+1``, non-ASCII digits and anything above 2**31 - 1.
-    Device dispatch parses the index itself, so it must apply the same rule
-    instead of accepting a typo that previously raised.
+    The CUDA-family names delegate that check to ``torch.device``, but
+    ``torch.device("musa")`` only exists once torch_musa is imported, so a
+    valid MUSA request applies the same rule without that import.
     """
 
     if not index or not index.isascii() or not index.isdigit():
@@ -1461,10 +1462,23 @@ class KernelRegistry:
             # upper-cased or padded name is a typo, not an alias.
             if text != canonical:
                 raise RuntimeError(f"invalid device string: {device!r}")
-            if separator and not _is_valid_device_index(index):
-                # ``torch.device`` used to reject these; a typo must not select
-                # a backend and dispatch as if the index were valid.
-                raise RuntimeError(f"invalid device string: {device!r}")
+            if name in {"cuda", "hip"}:
+                # Keep index validation in sync with torch for its own names.
+                try:
+                    torch.device(text)
+                except RuntimeError as exc:
+                    raise RuntimeError(f"invalid device string: {device!r}") from exc
+            elif separator:
+                if name == "musa":
+                    if not _is_valid_device_index(index):
+                        raise RuntimeError(f"invalid device string: {device!r}")
+                else:
+                    # ``gpu`` and ``rocm`` are dispatch aliases without a
+                    # torch device type; validate their index through ``cuda``.
+                    try:
+                        torch.device(f"cuda:{index}")
+                    except RuntimeError as exc:
+                        raise RuntimeError(f"invalid device string: {device!r}") from exc
         if name in {"cuda", "gpu", "hip", "rocm"}:
             # A vendor runtime may expose its devices under the CUDA name; the
             # platform that actually executes wins over the requested name.
