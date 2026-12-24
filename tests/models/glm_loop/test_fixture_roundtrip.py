@@ -897,6 +897,13 @@ def test_sliced_fixture_copies_source_slices(tmp_path, monkeypatch, fmt):
     assert source["verified"] is True
     assert source["repo"] == "test/repo"
     assert source["revision"] == "test-revision"
+    expected_requested = [
+        "config.json",
+        "model-00000-of-00001.safetensors",
+        "model.safetensors.index.json",
+    ]
+    assert source["requested_files"] == expected_requested
+    assert set(source["verified_files"]) >= set(expected_requested)
     assert source["layer_map"] == manifest_dict["layer_map"]
     assert source["expert_map"] == manifest_dict["expert_map"]
     schema = fixture.tensor_schema(target_cfg, fmt)
@@ -994,26 +1001,40 @@ def test_sliced_unverified_and_role_mismatch_are_rejected(tmp_path, monkeypatch)
 
 
 def test_verify_files_result_interpretation_and_fake_row01(monkeypatch, tmp_path):
-    names = ["model-00000-of-00001.safetensors"]
-    for result in (None, True, list(names), {"verified": True, "files": names}):
+    names = [
+        "config.json",
+        "model-00000-of-00001.safetensors",
+        "model.safetensors.index.json",
+    ]
+    for result in (
+        None,
+        True,
+        list(names),
+        {"verified": True, "files": names},
+        {"status": "ok"},
+        {"status": "passed"},
+    ):
         files, failure = fixture._interpret_verify_files_result(result, names)
         assert failure is None
         assert files == names
     files, failure = fixture._interpret_verify_files_result({"verified": True}, names)
     assert failure is None and files == names
     files, failure = fixture._interpret_verify_files_result(
-        {names[0]: {"verified": True, "sha256": "abc"}}, names
+        {names[1]: {"verified": True, "sha256": "abc"}}, names
     )
-    assert failure is None and files == names
+    assert failure is None and files == [names[1]]
     for result in (
         False,
         {"verified": False},
         {"ok": False},
+        {"status": "failed"},
+        {"status": "bogus"},
+        {"state": "unverified"},
         {"errors": ["bad hash"]},
         {"failures": ["bad"]},
         {"verified": True, "errors": ["bad"]},
-        {names[0]: {"verified": False}},
-        [{"file": names[0], "verified": False}],
+        {names[1]: {"verified": False}},
+        [{"file": names[1], "verified": False}],
         [],
         "",
         123,
@@ -1035,6 +1056,25 @@ def test_verify_files_result_interpretation_and_fake_row01(monkeypatch, tmp_path
         with pytest.raises(fixture.FixtureError, match="verify_files|verified"):
             fixture.write_fixture(out, target_cfg, "bf16", source=source_root)
         assert not (out / "fixture_manifest.json").exists()
+    # A partially verified file list must be rejected.
+    monkeypatch.setattr(
+        fixture,
+        "_ckpt_id",
+        SimpleNamespace(
+            verify_files=lambda root, release, names=(): {
+                "verified": True,
+                "files": list(names)[:-1],
+            }
+        ),
+    )
+    with pytest.raises(fixture.FixtureError, match="cover all requested"):
+        fixture.write_fixture(
+            tmp_path / "sliced_partial",
+            target_cfg,
+            "bf16",
+            source=source_root,
+            source_repo="test/repo",
+        )
     monkeypatch.setattr(
         fixture,
         "_ckpt_id",
@@ -1047,16 +1087,77 @@ def test_verify_files_result_interpretation_and_fake_row01(monkeypatch, tmp_path
         ),
     )
     out = tmp_path / "sliced_fake_ok"
-    manifest = fixture.write_fixture(out, target_cfg, "bf16", source=source_root)
+    manifest = fixture.write_fixture(
+        out, target_cfg, "bf16", source=source_root, source_repo="test/repo"
+    )
     assert manifest.data["source"]["verified"] is True
     assert manifest.data["source"]["verified_files"] == names
+    assert manifest.data["source"]["requested_files"] == names
+    assert manifest.data["source"]["repo"] == "test/repo"
     assert manifest.data["source"]["revision"] == "fake-rev"
+    assert manifest.data["source"]["release"] == "GLM-5.4-BF16"
     assert fixture.validate_fixture(out).report_verified is True
     bad_files = tmp_path / "sliced_bad_files"
     shutil.copytree(out, bad_files)
     _set_manifest(bad_files, lambda d: d["source"].__setitem__("verified_files", []))
     with pytest.raises(fixture.FixtureError, match="verified_files"):
         fixture.validate_fixture(bad_files)
+    truncated = tmp_path / "sliced_truncated_files"
+    shutil.copytree(out, truncated)
+    _set_manifest(
+        truncated,
+        lambda d: d["source"].__setitem__("verified_files", d["source"]["verified_files"][:1]),
+    )
+    with pytest.raises(fixture.FixtureError, match="does not cover requested_files"):
+        fixture.load_fixture(truncated)
+    no_identity = tmp_path / "sliced_no_identity"
+    shutil.copytree(out, no_identity)
+    _set_manifest(no_identity, lambda d: d["source"].__setitem__("repo", ""))
+    with pytest.raises(fixture.FixtureError, match="repo"):
+        fixture.load_fixture(no_identity)
+
+
+def test_load_fixture_rejects_incomplete_or_forged_manifest(tiny_fixtures, tmp_path):
+    base = tiny_fixtures["bf16"].root
+
+    def _mutated(name, mutate):
+        root = _copy_fixture(base, tmp_path / name)
+        _set_manifest(root, mutate)
+        return root
+
+    with pytest.raises(fixture.FixtureError, match="layout"):
+        fixture.load_fixture(
+            _mutated("bad_layout", lambda d: d.__setitem__("layout", [7, 4, 1, 4]))
+        )
+    with pytest.raises(fixture.FixtureError, match="seed_policy"):
+        fixture.load_fixture(
+            _mutated("bad_seed_policy", lambda d: d.__setitem__("seed_policy", "tampered"))
+        )
+
+    def sliced_no_source(d):
+        d["provenance"] = "sliced"
+        d["synthetic"] = False
+        d["seed"] = None
+        d["seed_policy"] = "not_applicable_sliced"
+
+    with pytest.raises(fixture.FixtureError, match="source block"):
+        fixture.load_fixture(_mutated("sliced_no_source", sliced_no_source))
+    with pytest.raises(fixture.FixtureError, match="synthetic manifest must not contain"):
+        fixture.load_fixture(
+            _mutated("synthetic_with_source", lambda d: d.__setitem__("source", {}))
+        )
+    with pytest.raises(fixture.FixtureError, match="boolean"):
+        fixture.load_fixture(
+            _mutated("synthetic_string_flag", lambda d: d.__setitem__("synthetic", "false"))
+        )
+    with pytest.raises(fixture.FixtureError, match="layer_map"):
+        fixture.load_fixture(
+            _mutated("bad_layer_map_type", lambda d: d.__setitem__("layer_map", 5))
+        )
+    with pytest.raises(fixture.FixtureError):
+        fixture.validate_fixture(
+            _mutated("bad_layout_validate", lambda d: d.__setitem__("layout", [7, 4, 1, 4]))
+        )
 
 
 @pytest.mark.skipif(
