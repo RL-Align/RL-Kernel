@@ -793,7 +793,7 @@ Thanks to everyone who contributed MiniMax H3 support to RL-Kernel.
 * Unique index_select for the video and audio outputs.
 * SwiGLU with separate and packed inputs.
 
-[ThreeMonth03](https://github.com/ThreeMonth03) (Chun-Shih Chang):
+[ThreeMonth03](https://github.com/ThreeMonth03):
 
 * Conditioning noise mix.
 * Packed row scatter.
