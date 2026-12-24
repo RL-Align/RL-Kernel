@@ -13,6 +13,7 @@ import torch
 
 from rl_engine.contracts.operators.logprob import LogprobContract
 from rl_engine.runtime.semantic_registry import (
+    OperatorExecutionInspection,
     OperatorInstanceProvenance,
     OperatorRequirements,
     OperatorResolution,
@@ -192,6 +193,27 @@ class OperatorBridge:
         if resolution is None:
             raise ValueError(f"operator override does not select target {target!r}")
         return self.session.instance_provenance(resolution, instance)
+
+    def execute_verified(
+        self,
+        resolved: ResolvedOperatorOverride,
+        *,
+        target: ConcreteOperatorTarget,
+        instance: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: Optional[Mapping[str, Any]] = None,
+        method: str = "__call__",
+    ) -> tuple[Any, OperatorExecutionInspection]:
+        resolution = resolved.for_target(target)
+        if resolution is None:
+            raise ValueError(f"operator override does not select target {target!r}")
+        return self.session.execute_verified(
+            resolution,
+            instance,
+            *args,
+            method=method,
+            **dict(kwargs or {}),
+        )
 
 
 def selected_logprobs_with_operator(

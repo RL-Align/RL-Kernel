@@ -246,6 +246,282 @@ _SINGLE_GPU_TP1 = {
 }
 
 
+_ASCEND_TRAINING_CHIP_FAMILIES = ("ascend_910b", "ascend_910c", "ascend_c310")
+_ASCEND_TASK30_VALIDATION_STATUS = "schema_and_cpu_verified_pending_910b_task30_live_run"
+_ASCEND_ALL_PHASES = ("train", "prefill", "decode", "verify")
+_ASCEND_FWD_BWD = ("forward", "forward_backward")
+_ASCEND_SINGLE_CARD_TOPOLOGIES = {
+    "rollout": {
+        "world_size": (1,),
+        "tensor_parallel_size": (1,),
+        "context_parallel_size": (1,),
+    },
+    "training": {
+        "world_size": (1,),
+        "sharding": ("unsharded",),
+    },
+}
+
+
+def _ascend_platform_caps(*required_capabilities: str) -> dict[str, Any]:
+    return {
+        "required_capabilities": tuple(required_capabilities),
+        "allowed_device_kinds": ("npu",),
+        "allowed_chip_families": _ASCEND_TRAINING_CHIP_FAMILIES,
+    }
+
+
+def _ascend_npu_descriptors(
+    logp_shapes: tuple[tuple[int, ...], ...],
+    logp_workspace: int,
+) -> tuple[OperatorBackendDescriptor, ...]:
+    """Build Ascend NPU semantic descriptors with explicit capability & workload contracts."""
+    fp32 = torch.float32.itemsize
+    gemm_shapes = ((1, 128), (16, 256), (64, 2048), (128, 4096), (256, 4096))
+    # Conservative static upper bounds covering saved activations/VJP scratch per domain.
+    gemm_ws = 8 * fp32 * max(map(math.prod, gemm_shapes))
+    sampling_shapes = ((1, 17), (4, 256), (8, 4096), (1, 151936), (4, 151936))
+    sampling_ws = 8 * fp32 * max(map(math.prod, sampling_shapes))
+    hidden_shapes = ((1, 128), (4, 1024), (16, 2048), (64, 4096))
+    vocab_slab_ws = 4 * fp32 * 64 * 151936
+    grpo_shapes = ((1, 16, 128), (2, 32, 1024), (4, 64, 4096))
+    grpo_ws = 6 * fp32 * max(map(math.prod, grpo_shapes))
+    embed_shapes = ((1, 16, 128), (2, 64, 2048), (4, 128, 4096))
+    embed_ws = 4 * fp32 * max(map(math.prod, embed_shapes))
+    rmsnorm_shapes = ((1, 128), (16, 1024), (64, 2048), (256, 4096))
+    rmsnorm_ws = 4 * fp32 * max(map(math.prod, rmsnorm_shapes))
+    rope_shapes = ((1, 4, 16, 128), (2, 8, 64, 128), (4, 16, 128, 128))
+    rope_ws = 4 * fp32 * max(map(math.prod, rope_shapes))
+    act_shapes = ((1, 128), (16, 2048), (64, 4096), (256, 11008))
+    act_ws = 4 * fp32 * max(map(math.prod, act_shapes))
+    attn_shapes = ((1, 4, 16, 128), (2, 8, 64, 128), (2, 8, 128, 128), (1, 4, 64, 256))
+    attn_ws = 8 * fp32 * max(map(math.prod, attn_shapes))
+    all_dtypes = frozenset({"float32", "bfloat16", "float16"})
+    both_targets = frozenset({"rollout", "training"})
+    tp_1248 = {t: {"tensor_parallel_size": (1, 2, 4, 8)} for t in ("rollout", "training")}
+
+    def _ascend(
+        semantic_op: str,
+        backend_id: str,
+        factory: str,
+        fingerprint: str,
+        *,
+        algorithm: str,
+        contract_id: str,
+        shapes: tuple[tuple[int, ...], ...],
+        workspace_bytes: int,
+        dtypes: frozenset[str] = all_dtypes,
+        targets: frozenset[str] = both_targets,
+        topologies: dict[str, Any] | None = None,
+        phases: tuple[str, ...] = _ASCEND_ALL_PHASES,
+        directions: tuple[str, ...] = _ASCEND_FWD_BWD,
+        implementation_kind: str = "ascend_c",
+        required_caps: tuple[str, ...] = ("native_npu_ops",),
+        supports_backward: bool = True,
+        extra: dict[str, Any] | None = None,
+    ) -> OperatorBackendDescriptor:
+        props: dict[str, Any] = {
+            "algorithm": algorithm,
+            "implementation_kind": implementation_kind,
+            "numerical_contract_id": contract_id,
+            "validated_workloads": {
+                "npu": {
+                    "phases": phases,
+                    "directions": directions,
+                    "layouts": ("contiguous",),
+                    "shapes": shapes,
+                }
+            },
+            "workspace_bytes": workspace_bytes,
+            "platform_capabilities": _ascend_platform_caps(*required_caps),
+            "validation_status": _ASCEND_TASK30_VALIDATION_STATUS,
+            "supports_backward": supports_backward,
+            "batch_invariant": True,
+            "deterministic": True,
+            "strict_observable": True,
+            **(extra or {}),
+        }
+        return OperatorBackendDescriptor(
+            semantic_op=semantic_op,
+            backend_id=backend_id,
+            supported_targets=targets,
+            supported_devices=frozenset({"npu"}),
+            supported_dtypes=dtypes,
+            supported_topologies=topologies or {"*": "*"},
+            determinism_or_alignment_properties=props,
+            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+            implementation_class_or_factory=factory,
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint=fingerprint,
+        )
+
+    return (
+        _ascend(
+            "selected_logprob", "rlkernel.ascend.fused_logp.v1",
+            "rl_engine.backends.ascend.logprob.logp.FusedLogpAscendOp", "FusedLogpAscendOp-v1",
+            algorithm="ascend_c_two_pass_fp32_tile_logp",
+            contract_id="contract.selected_logprob.strict.v1",
+            shapes=logp_shapes, workspace_bytes=logp_workspace,
+            topologies=_ASCEND_SINGLE_CARD_TOPOLOGIES,
+            extra={"expected_kernels": ("fused_logp_ascend", "fused_logp_ascend_with_lse")},
+        ),
+        _ascend(
+            "selected_logprob", "rlkernel.ascend.batch_invariant_logp.v1",
+            "rl_engine.backends.ascend.logprob.batch_invariant_logp.BatchInvariantLogpAscendOp",
+            "BatchInvariantLogpAscendOp-v1",
+            algorithm="ascend_c_fixed_tile_logp_with_lse",
+            contract_id="contract.selected_logprob.strict.v1",
+            shapes=logp_shapes, workspace_bytes=logp_workspace,
+            topologies=_ASCEND_SINGLE_CARD_TOPOLOGIES,
+            extra={"expected_kernels": ("batch_invariant_logp_ascend",)},
+        ),
+        _ascend(
+            "linear_logprob", "rlkernel.ascend.fused_linear_logp.v1",
+            "rl_engine.backends.ascend.logprob.linear_logp.FusedLinearLogpAscendOp",
+            "FusedLinearLogpAscendOp-v1",
+            algorithm="ascend_c_tiled_vocab_linear_logp_fp32",
+            contract_id="contract.linear_logprob.strict.v1",
+            shapes=hidden_shapes, workspace_bytes=vocab_slab_ws, topologies=tp_1248,
+        ),
+        _ascend(
+            "det_gemm", "rlkernel.ascend.det_gemm.bf16_tree.v1",
+            "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendOp",
+            "DetGemmAscendOp-bf16-tree-v1",
+            algorithm="ascending_32_leaf_midsplit_tree",
+            contract_id="contract.det_gemm.bf16_tree.strict.v1",
+            shapes=gemm_shapes, workspace_bytes=gemm_ws,
+            dtypes=frozenset({"bfloat16"}), required_caps=("bf16", "native_npu_ops"),
+            extra={
+                "accumulation_dtype": "float32_leaf_bf16_node", "k_chunk_size": 32,
+                "max_reduction_len": 33554432, "supports_bias": True,
+                "supports_empty_inputs": True, "tp_half_k_bitwise": True, "split_k": False,
+            },
+        ),
+        _ascend(
+            "det_gemm", "rlkernel.ascend.det_gemm.fp32_accum.v1",
+            "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendFP32AccumOp",
+            "DetGemmAscendFP32AccumOp-fp32-accum-v1",
+            algorithm="ascending_cube_k64_fp32_or_vec_k32_fp32",
+            contract_id="contract.det_gemm.fp32_accum.strict.v1",
+            shapes=gemm_shapes, workspace_bytes=gemm_ws, required_caps=("fp32", "native_npu_ops"),
+            extra={
+                "accumulation_dtype": "float32", "k_chunk_size": 64,
+                "supports_bias": True, "supports_empty_inputs": True, "split_k": False,
+            },
+        ),
+        _ascend(
+            "sampling", "ascend.sampling.deterministic.v1",
+            "rl_engine.backends.ascend.sampling.deterministic_sampling."
+            "DeterministicSamplingAscendOp",
+            "DeterministicSamplingAscendOp-v1",
+            algorithm="fp32_stable_sort_inverse_cdf",
+            contract_id="contract.sampling.fp32_stable_sort.strict.v1",
+            shapes=sampling_shapes, workspace_bytes=sampling_ws,
+            phases=("prefill", "decode", "verify"), directions=("forward",),
+            implementation_kind="reference", required_caps=("fp32",), supports_backward=False,
+            extra={"tie_breaking_rule": TIE_BREAKING_RULE, "transform_rules": TRANSFORM_RULES},
+        ),
+        OperatorBackendDescriptor(
+            semantic_op="sampling",
+            backend_id="pytorch.sampling.deterministic.v1",
+            supported_targets=both_targets,
+            supported_devices=frozenset({"cpu", "cuda", "rocm", "musa", "npu"}),
+            supported_dtypes=all_dtypes,
+            supported_topologies={"*": "*"},
+            determinism_or_alignment_properties={
+                "algorithm": "fp32_stable_sort_inverse_cdf",
+                "implementation_kind": "reference",
+                "numerical_contract_id": "contract.sampling.fp32_stable_sort.strict.v1",
+                "validated_workloads": {
+                    dev: {
+                        "phases": ("prefill", "decode", "verify"), "directions": ("forward",),
+                        "layouts": ("contiguous",), "shapes": sampling_shapes,
+                    }
+                    for dev in ("cpu", "cuda", "rocm", "musa", "npu")
+                },
+                "workspace_bytes": sampling_ws,
+                "tie_breaking_rule": TIE_BREAKING_RULE,
+                "transform_rules": TRANSFORM_RULES,
+                "supports_backward": False,
+                "batch_invariant": True,
+                "deterministic": True,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+            implementation_class_or_factory=(
+                "rl_engine.backends.cpu.sampling.deterministic_sampling."
+                "PyTorchDeterministicSamplingOp"
+            ),
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="PyTorchDeterministicSamplingOp-v1",
+        ),
+        _ascend(
+            "chunked_grpo", "rlkernel.ascend.chunked_grpo.v1",
+            "rl_engine.backends.ascend.loss.chunked_grpo.AscendChunkedGRPO", "AscendChunkedGRPO-v1",
+            algorithm="ascend_chunked_grpo_fp32_stats",
+            contract_id="contract.chunked_grpo.strict.v1",
+            shapes=grpo_shapes, workspace_bytes=grpo_ws,
+            dtypes=frozenset({"float32", "bfloat16"}), targets=frozenset({"training"}),
+            phases=("train",), implementation_kind="hybrid_torch_npu_and_ascend_c",
+            required_caps=("fp32",),
+        ),
+        _ascend(
+            "embedding", "rlkernel.ascend.embedding.v1",
+            "rl_engine.backends.ascend.embedding.embedding.AscendEmbeddingOp",
+            "AscendEmbeddingOp-v1",
+            algorithm="ascend_c_row_gather_sorted_segment_dweight",
+            contract_id="contract.embedding.strict.v1",
+            shapes=embed_shapes, workspace_bytes=embed_ws,
+        ),
+        _ascend(
+            "lm_head", "rlkernel.ascend.lm_head.v1",
+            "rl_engine.backends.ascend.embedding.lm_head.AscendLMHeadOp", "AscendLMHeadOp-v1",
+            algorithm="ascend_c_fixed_tile_fp32_lm_head",
+            contract_id="contract.lm_head.strict.v1",
+            shapes=hidden_shapes, workspace_bytes=vocab_slab_ws,
+            topologies=_ASCEND_SINGLE_CARD_TOPOLOGIES,
+        ),
+        _ascend(
+            "rmsnorm", "rlkernel.ascend.rmsnorm.v1",
+            "rl_engine.backends.ascend.norm.rmsnorm.RMSNormAscendOp", "RMSNormAscendOp-v1",
+            algorithm="ascend_c_fixed_pair_tree_fp32_rmsnorm",
+            contract_id="contract.rmsnorm.strict.v1",
+            shapes=rmsnorm_shapes, workspace_bytes=rmsnorm_ws,
+        ),
+        _ascend(
+            "rope", "rlkernel.ascend.rope.v1",
+            "rl_engine.backends.ascend.rope.rope.RoPEAscendOp", "RoPEAscendOp-v1",
+            algorithm="ascend_c_canonical_fp32_cos_sin_rope",
+            contract_id="contract.rope.strict.v1",
+            shapes=rope_shapes, workspace_bytes=rope_ws,
+        ),
+        _ascend(
+            "swiglu", "rlkernel.ascend.swiglu.v1",
+            "rl_engine.backends.ascend.activation.swiglu.SwiGLUAscendOp", "SwiGLUAscendOp-v1",
+            algorithm="ascend_c_fp32_elementwise_swiglu",
+            contract_id="contract.swiglu.strict.v1",
+            shapes=act_shapes, workspace_bytes=act_ws,
+        ),
+        _ascend(
+            "silu", "rlkernel.ascend.silu.v1",
+            "rl_engine.backends.ascend.activation.silu.SiLUAscendOp", "SiLUAscendOp-v1",
+            algorithm="ascend_c_fp32_elementwise_silu",
+            contract_id="contract.silu.strict.v1",
+            shapes=act_shapes, workspace_bytes=act_ws,
+        ),
+        _ascend(
+            "attention", "rlkernel.ascend.deterministic_attention.v1",
+            "rl_engine.backends.ascend.attention.deterministic_attn.DeterministicAttentionAscendOp",
+            "DeterministicAttentionAscendOp-v1",
+            algorithm="ascend_c_standard_softmax_64key_tile_no_splitkv",
+            contract_id="contract.attention.deterministic.strict.v1",
+            shapes=attn_shapes, workspace_bytes=attn_ws,
+            dtypes=frozenset({"bfloat16", "float16"}),
+            extra={"supported_head_dims": (128, 256), "split_kv": False},
+        ),
+    )
+
+
 def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
     # Exact [batch, tokens, vocab] shapes validated for contiguous reference LogP on CPU and CUDA.
     logp_shapes = (
@@ -259,6 +535,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
     )
     logp_domain = {
         "phases": ("train", "prefill", "decode"),
+        "directions": ("forward", "forward_backward"),
         "layouts": ("contiguous",),
         "shapes": logp_shapes,
     }
@@ -596,99 +873,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             fallback_policy=OperatorFallbackPolicy.RUNTIME_MANAGED,
             version_or_build_fingerprint="runtime-native-ffn-unresolved-v1",
         ),
-        OperatorBackendDescriptor(
-            semantic_op="det_gemm",
-            backend_id="rlkernel.ascend.det_gemm.bf16_tree.v1",
-            supported_targets=frozenset({"rollout", "training"}),
-            supported_devices=frozenset({"npu"}),
-            supported_dtypes=frozenset({"bfloat16"}),
-            supported_topologies={"*": "*"},
-            determinism_or_alignment_properties={
-                "algorithm": "ascending_32_leaf_midsplit_tree",
-                "accumulation_dtype": "float32_leaf_bf16_node",
-                "k_chunk_size": 32,
-                "max_reduction_len": 33554432,
-                "supports_bias": True,
-                "supports_empty_inputs": True,
-                "supports_backward": True,
-                "tp_half_k_bitwise": True,
-                "batch_invariant": True,
-                "deterministic": True,
-                "split_k": False,
-                "strict_observable": True,
-            },
-            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
-            implementation_class_or_factory=(
-                "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendOp"
-            ),
-            fallback_policy=OperatorFallbackPolicy.ERROR,
-            version_or_build_fingerprint="DetGemmAscendOp-bf16-tree-v1",
-        ),
-        OperatorBackendDescriptor(
-            semantic_op="det_gemm",
-            backend_id="rlkernel.ascend.det_gemm.fp32_accum.v1",
-            supported_targets=frozenset({"rollout", "training"}),
-            supported_devices=frozenset({"npu"}),
-            supported_dtypes=frozenset({"bfloat16", "float16", "float32"}),
-            supported_topologies={"*": "*"},
-            determinism_or_alignment_properties={
-                "algorithm": "ascending_cube_k64_fp32_or_vec_k32_fp32",
-                "accumulation_dtype": "float32",
-                "k_chunk_size": 64,
-                "supports_bias": True,
-                "supports_empty_inputs": True,
-                "supports_backward": True,
-                "batch_invariant": True,
-                "deterministic": True,
-                "split_k": False,
-                "strict_observable": True,
-            },
-            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
-            implementation_class_or_factory=(
-                "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendFP32AccumOp"
-            ),
-            fallback_policy=OperatorFallbackPolicy.ERROR,
-            version_or_build_fingerprint="DetGemmAscendFP32AccumOp-fp32-accum-v1",
-        ),
-        *[
-            OperatorBackendDescriptor(
-                semantic_op="sampling",
-                backend_id=backend_id,
-                supported_targets=frozenset({"rollout", "training"}),
-                supported_devices=devices,
-                supported_dtypes=frozenset({"float32", "bfloat16", "float16"}),
-                supported_topologies={"*": "*"},
-                determinism_or_alignment_properties={
-                    "algorithm": "fp32_stable_sort_inverse_cdf",
-                    "implementation_kind": "reference",
-                    "tie_breaking_rule": TIE_BREAKING_RULE,
-                    "transform_rules": TRANSFORM_RULES,
-                    "batch_invariant": True,
-                    "deterministic": True,
-                    "strict_observable": True,
-                },
-                lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
-                implementation_class_or_factory=factory_path,
-                fallback_policy=OperatorFallbackPolicy.ERROR,
-                version_or_build_fingerprint=fingerprint,
-            )
-            for backend_id, devices, factory_path, fingerprint in (
-                (
-                    "ascend.sampling.deterministic.v1",
-                    frozenset({"npu"}),
-                    "rl_engine.backends.ascend.sampling.deterministic_sampling."
-                    "DeterministicSamplingAscendOp",
-                    "DeterministicSamplingAscendOp-v1",
-                ),
-                (
-                    "pytorch.sampling.deterministic.v1",
-                    frozenset({"cpu", "cuda", "rocm", "musa", "npu"}),
-                    "rl_engine.backends.cpu.sampling.deterministic_sampling."
-                    "PyTorchDeterministicSamplingOp",
-                    "PyTorchDeterministicSamplingOp-v1",
-                ),
-            )
-        ],
+        *_ascend_npu_descriptors(logp_shapes, logp_workspace),
         OperatorBackendDescriptor(
             semantic_op="batch_invariant_linear",
             backend_id="rlkernel.rocm.triton_gemm_a16w16.batch_invariant.v1",

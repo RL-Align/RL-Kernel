@@ -58,6 +58,31 @@ def _is_concrete(value: object) -> bool:
     return isinstance(value, str) and value.strip().lower() not in {"", "*", "any"}
 
 
+_VALID_PHASES = frozenset({"train", "prefill", "decode", "verify"})
+_VALID_DIRECTIONS = frozenset({"forward", "forward_backward", "backward"})
+_DTYPE_PLATFORM_CAPABILITY: Mapping[str, str] = MappingProxyType(
+    {
+        "float32": "fp32",
+        "float16": "fp16",
+        "bfloat16": "bf16",
+        "float8": "fp8",
+        "float8_e4m3fn": "fp8",
+        "float8_e5m2": "fp8",
+    }
+)
+
+
+def _normalize_choice(value: object, valid: frozenset[str], name: str) -> str:
+    if isinstance(value, Enum):
+        value = value.value
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string in {sorted(valid)}")
+    normalized = value.strip().lower()
+    if normalized not in valid:
+        raise ValueError(f"unsupported {name} {value!r}; expected one of {sorted(valid)}")
+    return normalized
+
+
 @dataclass(frozen=True)
 class WorkloadRequirements(_JsonRecord):
     """Concrete input constraints for an exact backend lookup."""
@@ -67,6 +92,9 @@ class WorkloadRequirements(_JsonRecord):
     expert_token_counts: Optional[tuple[int, ...]] = None
     speculative_draft_len: Optional[int] = None
     max_workspace_bytes: Optional[int] = None
+    phase: Optional[str] = field(default=None, kw_only=True)
+    direction: Optional[str] = field(default=None, kw_only=True)
+    requires_grad: Optional[bool] = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not _is_concrete(self.layout):
@@ -83,6 +111,35 @@ class WorkloadRequirements(_JsonRecord):
             raise ValueError("speculative_draft_len must be a nonnegative integer")
         if self.max_workspace_bytes is not None and not _is_size(self.max_workspace_bytes):
             raise ValueError("max_workspace_bytes must be a nonnegative integer")
+        if self.phase is not None:
+            object.__setattr__(self, "phase", _normalize_choice(self.phase, _VALID_PHASES, "phase"))
+        if self.requires_grad is not None and not isinstance(self.requires_grad, bool):
+            raise ValueError("requires_grad must be a boolean or None")
+        if self.direction is not None:
+            norm_dir = _normalize_choice(self.direction, _VALID_DIRECTIONS, "direction")
+            object.__setattr__(self, "direction", norm_dir)
+            if self.requires_grad is True and norm_dir == "forward":
+                raise ValueError("requires_grad=True conflicts with direction='forward'")
+            if self.requires_grad is False and norm_dir in {"forward_backward", "backward"}:
+                raise ValueError(f"requires_grad=False conflicts with direction={norm_dir!r}")
+
+    @property
+    def effective_direction(self) -> Optional[str]:
+        if self.direction is not None:
+            return self.direction
+        if self.requires_grad is True:
+            return "forward_backward"
+        if self.requires_grad is False:
+            return "forward"
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        # Keep the serialized identity of existing callers when optional filters are omitted.
+        result = super().to_dict()
+        for key in ("phase", "direction", "requires_grad"):
+            if result[key] is None:
+                del result[key]
+        return result
 
 
 @dataclass(frozen=True)
@@ -91,10 +148,18 @@ class OperatorRequirements(_JsonRecord):
     dtype: str
     topology: Mapping[str, Any] = field(default_factory=dict)
     workload: Optional[WorkloadRequirements] = field(default=None, kw_only=True)
+    platform_capabilities: Optional[Any] = field(default=None, kw_only=True)
     alignment_properties: Mapping[str, Any] = field(default_factory=dict)
     schema_version: str = "rlkernel.semantic_operator.requirements.v1"
 
     def __post_init__(self) -> None:
+        caps = self.platform_capabilities
+        if caps is not None:
+            required_attrs = ("device", "supports", "check", "fingerprint")
+            if not all(hasattr(caps, attr) for attr in required_attrs):
+                raise TypeError(
+                    "platform_capabilities must provide device, supports, check, and fingerprint"
+                )
         normalized = (
             ("device", _normalize_device(self.device)),
             ("dtype", _normalize_dtype(self.dtype)),
@@ -109,6 +174,10 @@ class OperatorRequirements(_JsonRecord):
         result = super().to_dict()
         if self.workload is None:
             del result["workload"]
+        if self.platform_capabilities is None:
+            del result["platform_capabilities"]
+        else:
+            result["platform_capabilities"] = self.platform_capabilities.fingerprint()
         return result
 
 
@@ -128,6 +197,16 @@ def _workload_domains(domains: Mapping[str, Any]) -> Mapping[str, Any]:
             if choices in ("*", "any"):
                 continue
             if any(value is not None and not valid(value) for value in choices):
+                raise ValueError(f"invalid {key} for {device!r}")
+        for key, valid_set in (("phases", _VALID_PHASES), ("directions", _VALID_DIRECTIONS)):
+            choices = domain.get(key)
+            if choices is None or choices in ("*", "any"):
+                continue
+            if isinstance(choices, (tuple, list, set, frozenset)) and any(
+                value is not None
+                and not (isinstance(value, str) and value.strip().lower() in valid_set)
+                for value in choices
+            ):
                 raise ValueError(f"invalid {key} for {device!r}")
         by_device[device] = domain
     return MappingProxyType(by_device)
@@ -262,6 +341,47 @@ class _InstanceRecord:
     factory_options: Mapping[str, Any]
 
 
+@dataclass(frozen=True)
+class CandidateEvaluation(_JsonRecord):
+    """Per-candidate inclusion or exclusion audit entry from capability filtering."""
+
+    backend_id: str
+    qualified: bool
+    resolution: Optional[OperatorResolution]
+    trace: OperatorResolutionTrace
+    reasons: tuple[str, ...]
+    schema_version: str = "rlkernel.semantic_operator.candidate_evaluation.v1"
+
+
+@dataclass(frozen=True)
+class CandidateFilterReport(_JsonRecord):
+    """Complete candidate partition with inclusion and exclusion explanations."""
+
+    semantic_op: str
+    target: str
+    strict: bool
+    qualified: tuple[OperatorResolution, ...]
+    excluded: tuple[CandidateEvaluation, ...]
+    evaluations: tuple[CandidateEvaluation, ...]
+    schema_version: str = "rlkernel.semantic_operator.candidate_filter_report.v1"
+
+
+@dataclass(frozen=True)
+class OperatorExecutionInspection(_JsonRecord):
+    """Runtime execution audit verifying actual backend identity and zero silent fallback."""
+
+    semantic_op: str
+    resolved_backend_id: str
+    concrete_implementation: str
+    method: str
+    strict: bool
+    observed_kernel: Optional[str]
+    fallback_detected: bool
+    deviation_reasons: tuple[str, ...]
+    passed: bool
+    schema_version: str = "rlkernel.semantic_operator.execution_inspection.v1"
+
+
 class OperatorRegistrationError(ValueError):
     pass
 
@@ -274,6 +394,14 @@ class OperatorResolutionError(RuntimeError):
 
 class OperatorInstantiationError(RuntimeError):
     pass
+
+
+class OperatorExecutionError(RuntimeError):
+    """Raised in strict mode when runtime execution deviates or triggers undeclared fallback."""
+
+    def __init__(self, message: str, inspection: OperatorExecutionInspection):
+        super().__init__(message)
+        self.inspection = inspection
 
 
 class SemanticOperatorCatalog:
@@ -383,6 +511,7 @@ class SemanticOperatorCatalog:
                 requirements.alignment_properties,
                 descriptor.determinism_or_alignment_properties,
             ),
+            *_platform_capability_decisions(requirements, descriptor),
             *_workload_decisions(requirements, descriptor),
             _decision(
                 "strict_observability",
@@ -417,6 +546,137 @@ class SemanticOperatorCatalog:
             )
         return OperatorResolution(descriptor, requirements, target, policy.strict, trace)
 
+    def filter_candidates(
+        self,
+        *,
+        semantic_op: str,
+        target: str,
+        requirements: OperatorRequirements,
+        candidate_backends: Optional[Sequence[str]] = None,
+        policy: _Policy = None,
+        strict: Optional[bool] = None,
+    ) -> CandidateFilterReport:
+        """Evaluate every candidate backend and return explicit inclusion/exclusion reasons."""
+        resolved_policy = _resolve_policy(policy, strict)
+        normalized_op = semantic_op.strip()
+        normalized_target = target.strip().lower()
+        if not normalized_op or not normalized_target:
+            raise ValueError("semantic_op and target must not be empty")
+        if not isinstance(requirements, OperatorRequirements):
+            raise TypeError("requirements must be an OperatorRequirements")
+
+        if candidate_backends is not None:
+            backend_ids = tuple(
+                dict.fromkeys(
+                    b.strip() for b in candidate_backends if isinstance(b, str) and b.strip()
+                )
+            )
+        else:
+            backend_ids = tuple(
+                desc.backend_id for desc in self.backend_descriptors(normalized_op)
+            )
+
+        qualified: list[OperatorResolution] = []
+        excluded: list[CandidateEvaluation] = []
+        evaluations: list[CandidateEvaluation] = []
+        for backend_id in backend_ids:
+            try:
+                res = self._resolve(
+                    semantic_op=normalized_op,
+                    requested_backend=backend_id,
+                    target=normalized_target,
+                    requirements=requirements,
+                    policy=resolved_policy,
+                )
+            except OperatorResolutionError as exc:
+                reasons = tuple(
+                    f"{d.capability}: {d.reason}"
+                    for d in exc.trace.capability_decisions
+                    if not d.passed
+                ) or (str(exc),)
+                ev = CandidateEvaluation(backend_id, False, None, exc.trace, reasons)
+                excluded.append(ev)
+                evaluations.append(ev)
+                continue
+            if resolved_policy.strict and res.trace.status != "resolved":
+                ev = CandidateEvaluation(
+                    backend_id,
+                    False,
+                    None,
+                    res.trace,
+                    (f"strict_observability: status={res.trace.status!r}",),
+                )
+                excluded.append(ev)
+                evaluations.append(ev)
+                continue
+            passed = tuple(
+                f"{d.capability}: {d.reason}"
+                for d in res.trace.capability_decisions
+                if d.passed
+            )
+            ev = CandidateEvaluation(backend_id, True, res, res.trace, passed)
+            qualified.append(res)
+            evaluations.append(ev)
+
+        return CandidateFilterReport(
+            normalized_op,
+            normalized_target,
+            resolved_policy.strict,
+            tuple(qualified),
+            tuple(excluded),
+            tuple(evaluations),
+        )
+
+    def resolve_best(
+        self,
+        *,
+        semantic_op: str,
+        target: str,
+        requirements: OperatorRequirements,
+        candidate_backends: Optional[Sequence[str]] = None,
+        policy: _Policy = None,
+        strict: Optional[bool] = None,
+    ) -> OperatorResolution:
+        """Select the first qualified candidate or fail closed with full exclusion reasons."""
+        resolved_policy = _resolve_policy(policy, strict)
+        report = self.filter_candidates(
+            semantic_op=semantic_op,
+            target=target,
+            requirements=requirements,
+            candidate_backends=candidate_backends,
+            policy=resolved_policy,
+        )
+        if report.qualified:
+            return report.qualified[0]
+        if not report.evaluations:
+            decisions = (_decision("registration", semantic_op.strip(), (), passed=False),)
+            detail = f"no candidates registered for {semantic_op.strip()!r}"
+        else:
+            decisions = tuple(
+                OperatorCapabilityDecision(
+                    f"candidate:{ev.backend_id}",
+                    requirements.device,
+                    tuple(ev.reasons),
+                    False,
+                    f"{ev.backend_id}: " + "; ".join(ev.reasons),
+                )
+                for ev in report.excluded
+            )
+            detail = "; ".join(d.reason for d in decisions)
+        trace = _trace(
+            report.semantic_op,
+            "<candidate_filter>",
+            report.target,
+            resolved_policy,
+            "unsupported",
+            decisions,
+        )
+        raise OperatorResolutionError(
+            f"no qualified candidate for {report.semantic_op!r} on target {report.target!r}: "
+            f"{detail}",
+            trace,
+        )
+
 
 class OperatorSession:
     def __init__(self, catalog: SemanticOperatorCatalog, policy: _Policy = None):
@@ -444,6 +704,101 @@ class OperatorSession:
             requirements=requirements,
             policy=_resolve_policy(policy or self.policy, strict),
         )
+
+    def filter_candidates(
+        self,
+        *,
+        semantic_op: str,
+        target: str,
+        requirements: OperatorRequirements,
+        candidate_backends: Optional[Sequence[str]] = None,
+        policy: _Policy = None,
+        strict: Optional[bool] = None,
+    ) -> CandidateFilterReport:
+        return self.catalog.filter_candidates(
+            semantic_op=semantic_op,
+            target=target,
+            requirements=requirements,
+            candidate_backends=candidate_backends,
+            policy=_resolve_policy(policy or self.policy, strict),
+        )
+
+    def resolve_best(
+        self,
+        *,
+        semantic_op: str,
+        target: str,
+        requirements: OperatorRequirements,
+        candidate_backends: Optional[Sequence[str]] = None,
+        policy: _Policy = None,
+        strict: Optional[bool] = None,
+    ) -> OperatorResolution:
+        return self.catalog.resolve_best(
+            semantic_op=semantic_op,
+            target=target,
+            requirements=requirements,
+            candidate_backends=candidate_backends,
+            policy=_resolve_policy(policy or self.policy, strict),
+        )
+
+    def execute_verified(
+        self,
+        resolution: OperatorResolution,
+        instance: Any,
+        *args: Any,
+        method: str = "__call__",
+        expected_kernels: Optional[Sequence[str]] = None,
+        **kwargs: Any,
+    ) -> tuple[Any, OperatorExecutionInspection]:
+        """Execute a resolved operator and fail closed on backend deviation or silent fallback."""
+        if not isinstance(resolution, OperatorResolution):
+            raise TypeError("resolution must be an OperatorResolution")
+        descriptor = resolution.descriptor
+        concrete = _reference(type(instance)) or repr(type(instance))
+        record = self._records.get(id(instance))
+        session_ok = (
+            record is not None
+            and record.instance is instance
+            and record.descriptor_fingerprint == descriptor.descriptor_fingerprint
+            and record.target == resolution.target
+        )
+        if not session_ok and resolution.strict:
+            inspection = OperatorExecutionInspection(
+                descriptor.semantic_op,
+                descriptor.backend_id,
+                concrete,
+                method,
+                resolution.strict,
+                None,
+                False,
+                ("operator instance was not instantiated for this resolution",),
+                False,
+            )
+            raise OperatorExecutionError(
+                f"strict execution rejected unverified instance {concrete!r} for "
+                f"{descriptor.backend_id!r}",
+                inspection,
+            )
+        fn = getattr(instance, method, None)
+        if not callable(fn):
+            raise OperatorInstantiationError(
+                f"operator instance {concrete!r} has no callable method {method!r}"
+            )
+        output = fn(*args, **kwargs)
+        inspection = inspect_operator_execution(
+            resolution,
+            instance,
+            method=method,
+            expected_kernels=expected_kernels,
+            session_verified=session_ok,
+        )
+        if not inspection.passed and resolution.strict:
+            raise OperatorExecutionError(
+                f"strict execution failed for {descriptor.backend_id!r}: "
+                + "; ".join(inspection.deviation_reasons),
+                inspection,
+            )
+        return output, inspection
 
     def instantiate(
         self,
@@ -615,45 +970,245 @@ def _trace(
     )
 
 
+def inspect_operator_execution(
+    resolution: OperatorResolution,
+    instance: Any,
+    *,
+    method: str = "__call__",
+    expected_kernels: Optional[Sequence[str]] = None,
+    session_verified: bool = True,
+) -> OperatorExecutionInspection:
+    """Inspect runtime execution state for backend deviation or undeclared fallback."""
+    desc = resolution.descriptor
+    props = desc.determinism_or_alignment_properties
+    concrete = _reference(type(instance)) or repr(type(instance))
+    reasons: list[str] = []
+    fallback_detected = False
+    observed_kernel: Optional[str] = None
+
+    if not session_verified:
+        reasons.append("operator instance was not instantiated for this resolution")
+    impl = desc.implementation_class_or_factory
+    if impl is not None:
+        try:
+            expected_factory = _load_factory(impl)
+        except OperatorInstantiationError:
+            expected_factory = None
+        if inspect.isclass(expected_factory) and not isinstance(instance, expected_factory):
+            reasons.append(
+                f"instance type {concrete!r} deviates from resolved class "
+                f"{_reference(expected_factory)!r}"
+            )
+    inst_bid = getattr(instance, "backend_id", None)
+    if isinstance(inst_bid, str) and inst_bid.strip() and inst_bid.strip() != desc.backend_id:
+        reasons.append(f"instance backend_id {inst_bid!r} != resolved {desc.backend_id!r}")
+    for flag in ("used_fallback", "fallback_triggered"):
+        if getattr(instance, flag, False) is True:
+            fallback_detected = True
+            reasons.append(f"instance reported {flag}=True")
+    for attr in ("last_fallback_reason", "fallback_reason"):
+        val = getattr(instance, attr, None)
+        if isinstance(val, str) and val.strip():
+            fallback_detected = True
+            reasons.append(f"instance reported {attr}={val!r}")
+
+    last_run = getattr(instance, "last_run", None)
+    if isinstance(last_run, Mapping):
+        fb_reason = last_run.get("fallback_reason")
+        if last_run.get("fallback") is True:
+            fallback_detected = True
+            reasons.append(
+                "last_run reported undeclared fallback" + (f": {fb_reason}" if fb_reason else "")
+            )
+        elif isinstance(fb_reason, str) and fb_reason.strip():
+            fallback_detected = True
+            reasons.append(f"last_run reported fallback_reason={fb_reason!r}")
+        actual_backend = last_run.get("actual_backend")
+        if (
+            isinstance(actual_backend, str)
+            and actual_backend.strip().lower() == "native"
+            and desc.backend_id != "native"
+        ):
+            fallback_detected = True
+            reasons.append(
+                f"last_run actual_backend={actual_backend!r} deviates from {desc.backend_id!r}"
+            )
+        for key in ("actual_kernel", "forward_kernel", "backward_kernel"):
+            kval = last_run.get(key)
+            if isinstance(kval, str) and kval.strip():
+                observed_kernel = observed_kernel or kval.strip()
+                if "fallback" in kval.lower():
+                    fallback_detected = True
+                    reasons.append(f"last_run[{key!r}]={kval!r} indicates fallback")
+
+    allowed = expected_kernels
+    if allowed is None and isinstance(
+        (declared := props.get("expected_kernels")), (tuple, list, frozenset, set)
+    ):
+        allowed = tuple(str(k) for k in declared)
+    if allowed and observed_kernel is not None and observed_kernel not in allowed:
+        reasons.append(
+            f"observed kernel {observed_kernel!r} not in expected_kernels {tuple(allowed)!r}"
+        )
+    return OperatorExecutionInspection(
+        desc.semantic_op,
+        desc.backend_id,
+        concrete,
+        method,
+        resolution.strict,
+        observed_kernel,
+        fallback_detected,
+        tuple(reasons),
+        not reasons and not fallback_detected,
+    )
+
+
+def workload_domain_matches(allowed: Any, value: Any) -> bool:
+    """Return True iff ``value`` matches a validated workload domain entry."""
+    if isinstance(allowed, str):
+        return allowed in {"*", "any"}
+    if not isinstance(allowed, (set, frozenset, tuple, list)):
+        return False
+    return value in allowed
+
+
+def evaluate_workload_decisions(
+    *,
+    device: str,
+    descriptor: OperatorBackendDescriptor,
+    shape: tuple[int, ...],
+    layout: str,
+    phase: Optional[str] = None,
+    direction: Optional[str] = None,
+    expert_token_counts: Optional[tuple[int, ...]] = None,
+    speculative_draft_len: Optional[int] = None,
+    max_workspace_bytes: Optional[int] = None,
+    expected_contract_id: Optional[str] = None,
+) -> tuple[OperatorCapabilityDecision, ...]:
+    """Single canonical workload & workspace check shared by registry and selector policy."""
+    decisions: list[OperatorCapabilityDecision] = []
+    props = descriptor.determinism_or_alignment_properties
+    raw_domains = props.get("validated_workloads", {})
+    if not isinstance(raw_domains, Mapping):
+        decisions.append(_decision("validated_workloads", device, (), False))
+        return tuple(decisions)
+
+    normalized_device = _normalize_device(device)
+    domain = raw_domains.get(normalized_device, raw_domains.get("*"))
+    if not isinstance(domain, Mapping):
+        decisions.append(
+            _decision("validated_workloads", normalized_device, tuple(raw_domains), False)
+        )
+        return tuple(decisions)
+
+    contract = props.get("numerical_contract_id")
+    if not _is_concrete(contract) or (
+        expected_contract_id is not None and contract != expected_contract_id
+    ):
+        decisions.append(_decision("numerical_contract_id", expected_contract_id, contract, False))
+
+    if phase is not None:
+        phase_choices = domain.get("phases", ())
+        decisions.append(
+            _decision("phase", phase, phase_choices, workload_domain_matches(phase_choices, phase))
+        )
+
+    if direction is not None:
+        dir_choices = domain.get("directions", ())
+        decisions.append(
+            _decision(
+                "direction",
+                direction,
+                dir_choices,
+                workload_domain_matches(dir_choices, direction),
+            )
+        )
+
+    # Match each vector as a single ordered value. An omitted optional axis
+    # still has to match if the backend restricts it.
+    for name, key, value in (
+        ("shape", "shapes", shape),
+        ("layout", "layouts", layout),
+        ("expert_token_counts", "expert_token_counts", expert_token_counts),
+        ("speculative_draft_len", "speculative_draft_len", speculative_draft_len),
+    ):
+        if value is None and key not in domain:
+            continue
+        choices = domain.get(key, ())
+        decisions.append(_decision(name, value, choices, workload_domain_matches(choices, value)))
+
+    if max_workspace_bytes is not None:
+        bound = props.get("workspace_bytes")
+        fits = _is_size(bound) and bound <= max_workspace_bytes
+        decisions.append(_decision("workspace_bytes", max_workspace_bytes, bound, fits))
+
+    return tuple(decisions)
+
+
+def _platform_capability_decisions(
+    requirements: OperatorRequirements,
+    descriptor: OperatorBackendDescriptor,
+) -> Iterable[OperatorCapabilityDecision]:
+    caps = requirements.platform_capabilities
+    if caps is None:
+        return
+    actual_kind = _normalize_device(caps.device.device_kind)
+    if actual_kind != requirements.device:
+        yield _decision("platform_device_kind", requirements.device, actual_kind, False)
+
+    dtype_flag = _DTYPE_PLATFORM_CAPABILITY.get(requirements.dtype)
+    if dtype_flag is not None and not caps.supports(dtype_flag):
+        yield OperatorCapabilityDecision(
+            f"platform_capability:{dtype_flag}",
+            True,
+            False,
+            False,
+            f"platform capability {dtype_flag!r} is unsupported on "
+            f"{caps.device.soc_model} ({caps.device.architecture})",
+        )
+
+    raw_spec = descriptor.determinism_or_alignment_properties.get("platform_capabilities")
+    if raw_spec is None:
+        return
+    from rl_engine.platforms.capabilities import CapabilityRequirements
+
+    cap_reqs = (
+        raw_spec
+        if isinstance(raw_spec, CapabilityRequirements)
+        else CapabilityRequirements(**dict(raw_spec))
+    )
+    result = caps.check(cap_reqs)
+    if result.supported:
+        yield _decision("platform_capabilities", raw_spec, caps.cache_key(), True)
+        return
+    for exc in result.exclusions:
+        yield OperatorCapabilityDecision(
+            f"platform_capability:{exc.capability}",
+            exc.required,
+            exc.actual,
+            False,
+            exc.reason,
+        )
+
+
 def _workload_decisions(
     requirements: OperatorRequirements, descriptor: OperatorBackendDescriptor
 ) -> Iterable[OperatorCapabilityDecision]:
     workload = requirements.workload
     if workload is None:
-        return
-    props = descriptor.determinism_or_alignment_properties
-    domains = props.get("validated_workloads", {})
-    domain = domains.get(requirements.device, domains.get("*"))
-    if domain is None:
-        yield _decision("validated_workloads", requirements.device, tuple(domains), False)
-        return
-
-    contract = props.get("numerical_contract_id")
-    if not _is_concrete(contract):
-        requested = requirements.alignment_properties.get("numerical_contract_id")
-        yield _decision("numerical_contract_id", requested, contract, False)
-
-    # Match each vector as a single ordered value. An omitted optional axis
-    # still has to match if the backend restricts it.
-    for name, key, value in (
-        ("shape", "shapes", workload.shape),
-        ("layout", "layouts", workload.layout),
-        ("expert_token_counts", "expert_token_counts", workload.expert_token_counts),
-        ("speculative_draft_len", "speculative_draft_len", workload.speculative_draft_len),
-    ):
-        if value is None and key not in domain:
-            continue
-        choices = domain.get(key, ())
-        matches = choices in ("*", "any") or (
-            isinstance(choices, (tuple, frozenset)) and value in choices
-        )
-        yield _decision(name, value, choices, matches)
-
-    budget = workload.max_workspace_bytes
-    if budget is not None:
-        bound = props.get("workspace_bytes")
-        fits = _is_size(bound) and bound <= budget
-        yield _decision("workspace_bytes", budget, bound, fits)
+        return ()
+    return evaluate_workload_decisions(
+        device=requirements.device,
+        descriptor=descriptor,
+        shape=workload.shape,
+        layout=workload.layout,
+        phase=workload.phase,
+        direction=workload.effective_direction,
+        expert_token_counts=workload.expert_token_counts,
+        speculative_draft_len=workload.speculative_draft_len,
+        max_workspace_bytes=workload.max_workspace_bytes,
+        expected_contract_id=requirements.alignment_properties.get("numerical_contract_id"),
+    )
 
 
 def _decision(
@@ -749,7 +1304,9 @@ def _normalize_device(value: Any) -> str:
         value = value.removeprefix("torch.device(").removesuffix(")").strip("'\"")
     if value.startswith("cuda:"):
         return "cuda"
-    return {"gpu": "cuda", "hip": "rocm"}.get(value, value)
+    if value.startswith(("npu:", "ascend:")):
+        return "npu"
+    return {"gpu": "cuda", "hip": "rocm", "ascend": "npu"}.get(value, value)
 
 
 def _normalize_dtype(value: Any) -> str:

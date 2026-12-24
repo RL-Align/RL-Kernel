@@ -26,13 +26,12 @@ from rl_engine.runtime.semantic_registry import (
     _freeze,
     _json_value,
     _JsonRecord,
-    _normalize_device,
+    evaluate_workload_decisions,
 )
 
 SELECTION_DECISION_SCHEMA_VERSION = "rlkernel.runtime.selector.decision.v1"
 
 _CONTRACT_ID_KEY = "numerical_contract_id"
-_VALIDATED_WORKLOADS_KEY = "validated_workloads"
 _WORKSPACE_BYTES_KEY = "workspace_bytes"
 
 _TARGET_BY_PHASE: dict[ExecutionPhase, str] = {
@@ -165,43 +164,22 @@ class _Choice(NamedTuple):
     reason: str
 
 
-def _outside_domain(allowed: Any, value: Any) -> bool:
-    """Membership is exact: a validated entry is one value, never a per-element pattern."""
-    if isinstance(allowed, str):
-        return allowed not in {"*", "any"}
-    if not isinstance(allowed, (set, frozenset, tuple, list)):
-        return True
-    return value not in allowed
-
-
 def _workload_rejection(
     workload: OperatorWorkloadKey, descriptor: OperatorBackendDescriptor
 ) -> str | None:
-    properties = descriptor.determinism_or_alignment_properties
-    contract = properties.get(_CONTRACT_ID_KEY)
-    if contract is None:
-        return f"descriptor declares no {_CONTRACT_ID_KEY}"
-    if contract != workload.numerical_contract_id:
-        return f"contract {contract!r} != {workload.numerical_contract_id!r}"
-    raw_workloads = properties.get(_VALIDATED_WORKLOADS_KEY)
-    if not isinstance(raw_workloads, Mapping):
-        return "descriptor has no validated_workloads mapping"
-    normalized_domains = {_normalize_device(k): v for k, v in raw_workloads.items()}
-    domain = normalized_domains.get(workload.device_type, normalized_domains.get("*"))
-    if not isinstance(domain, Mapping):
-        return f"device_type: {workload.device_type!r} has no validated workload domain"
-    for dimension, value in (
-        ("phases", workload.phase.value),
-        ("layouts", workload.layout),
-        ("shapes", workload.shape),
-        ("expert_token_counts", workload.expert_token_counts),
-        ("speculative_draft_len", workload.speculative_draft_len),
-    ):
-        # A declared domain must explicitly allow an absent optional value.
-        if value is None and dimension not in domain:
-            continue
-        if _outside_domain(domain.get(dimension), value):
-            return f"{dimension}: {value!r} is outside the validated workload domain"
+    decisions = evaluate_workload_decisions(
+        device=workload.device_type,
+        descriptor=descriptor,
+        shape=workload.shape,
+        layout=workload.layout,
+        phase=workload.phase.value,
+        expert_token_counts=workload.expert_token_counts,
+        speculative_draft_len=workload.speculative_draft_len,
+        expected_contract_id=workload.numerical_contract_id,
+    )
+    for decision in decisions:
+        if not decision.passed:
+            return f"{decision.capability}: {decision.requested!r} ({decision.reason})"
     return None
 
 
@@ -252,6 +230,27 @@ def _checked_target(
         raise ValueError(
             "workload and requirements must agree on device, dtype, topology, and contract"
         )
+    req_wl = requirements.workload
+    if req_wl is not None:
+        if (
+            req_wl.shape != workload.shape
+            or req_wl.layout != workload.layout
+            or req_wl.expert_token_counts != workload.expert_token_counts
+            or req_wl.speculative_draft_len != workload.speculative_draft_len
+            or (req_wl.phase is not None and req_wl.phase != workload.phase.value)
+        ):
+            raise ValueError(
+                "requirements.workload must agree with OperatorWorkloadKey on shape, layout, "
+                "phase, expert_token_counts, and speculative_draft_len"
+            )
+        if (
+            req_wl.max_workspace_bytes is not None
+            and policy.max_workspace_bytes is not None
+            and req_wl.max_workspace_bytes != policy.max_workspace_bytes
+        ):
+            raise ValueError(
+                "requirements.workload.max_workspace_bytes must match policy.max_workspace_bytes"
+            )
     target = _TARGET_BY_PHASE.get(policy.phase)
     if target is None:
         raise ValueError(f"unsupported execution phase {policy.phase!r}")
