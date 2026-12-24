@@ -19,17 +19,20 @@ THETA = 10000.0
 MAX_SEQ_LEN = 1024
 
 
-def wan_rope_positions(frames: int, height: int, width: int) -> torch.Tensor:
-    """CPU int64 (frame, height, width) positions of a patch grid, frame-major, from zero.
+def wan_rope_positions(
+    frames: int, height: int, width: int, *, start_frame: int = 0
+) -> torch.Tensor:
+    """CPU int64 (frame, height, width) positions of a patch grid, frame-major.
 
-    Sizes count patches after the (1, 2, 2) patch embedding.
+    Sizes count patches after the (1, 2, 2) patch embedding. Height and width start at zero. A
+    chunk of a stream starts at ``start_frame`` and gets its rows of the whole clip's table.
     """
     for name, value in (("frames", frames), ("height", height), ("width", width)):
         if isinstance(value, bool) or not isinstance(value, int):
             raise TypeError(f"{name} must be an integer")
         if not 1 <= value <= MAX_SEQ_LEN:
             raise ValueError(f"{name} must be in [1, {MAX_SEQ_LEN}]")
-    f = torch.arange(frames, device="cpu")
+    f = torch.arange(start_frame, start_frame + frames, device="cpu")
     h = torch.arange(height, device="cpu")
     w = torch.arange(width, device="cpu")
     ff, hh, ww = torch.meshgrid(f, h, w, indexing="ij")

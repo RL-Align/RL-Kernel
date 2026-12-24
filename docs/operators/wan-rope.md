@@ -20,7 +20,7 @@ Semantics follow Diffusers
 | | Contract |
 | --- | --- |
 | Axes | Frame, height, width with widths `[44, 42, 42]`, so 22 + 21 + 21 table columns |
-| Positions | Patch grid in frame-major order, each axis from zero. `build_wan_rope_cos_sin` takes any int32/int64 `[S, 3]` positions |
+| Positions | Patch grid in frame-major order, each axis from zero, or the frame axis from `start_frame`. `build_wan_rope_cos_sin` takes any int32/int64 `[S, 3]` positions |
 | Range | Every coordinate in `[0, 1024)`, the `rope_max_seq_len` of all eight pinned Wan checkpoints; other positions raise |
 | Values | Each axis table is built over all 1,024 positions with FP64 frequencies and FP64 `cos`/`sin`, in Diffusers' shapes and op order, rounded once to FP32, then indexed on the CPU |
 | Source record | `op.trace()` describes the rotation, and its `table_revision` names the Qwen-Image builder. Wan callers record `wan_rope.DIFFUSERS_REVISION` for the table |
@@ -30,6 +30,21 @@ Diffusers uses FP32 frequencies instead. The rotated Q/K equal Diffusers bit for
 and so do the input gradients for FP32 inputs. For BF16 inputs, Diffusers' autograd
 rounds each product's gradient to BF16 before the sum, so its gradient can differ by one
 BF16 spacing; this operator returns the FP32 gradient rounded once.
+
+## Chunks of a stream
+
+Row 05 (`rope_chunk_offset`) of [RFC #1354](https://github.com/RL-Align/RL-Kernel/issues/1354).
+A causal Wan model generates a clip chunk by chunk and reads the K/V of earlier frames from a
+cache. `start_frame` gives a chunk its rows of the whole clip's table, for both cache rules:
+
+| | Stored K | Chunk after `n` history frames |
+| --- | --- | --- |
+| Absolute, as in Self-Forcing | Rotated once, at its own frames | `start_frame=n` |
+| Compacted, as in TempAct | Unrotated. The `m` frames that a chunk reads are rotated as frames `0` to `m - 1`, again at each use | `start_frame=m` |
+
+TempAct reads 9 of 12 history frames, for example. They become frames 0 to 8 and the chunk 9 to 11.
+
+Both projects compute the table and the rotation in FP64. Here both are FP32, as for a whole clip.
 
 ## Validation
 

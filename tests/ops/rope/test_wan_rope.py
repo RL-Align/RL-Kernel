@@ -169,6 +169,86 @@ def test_positions_are_frame_major_from_zero():
     assert positions[-1].tolist() == [1, 2, 4]
 
 
+def test_chunk_tables():
+    clip = build_wan_rope_cos_sin(wan_rope_positions(21, 30, 52))
+    for start_frame in range(19):
+        chunk = build_wan_rope_cos_sin(wan_rope_positions(3, 30, 52, start_frame=start_frame))
+        for table, whole in zip(chunk, clip):
+            assert_bits(table, whole[start_frame * 1560 : (start_frame + 3) * 1560])
+
+
+def test_table_end():
+    assert wan_rope_positions(2, 1, 1, start_frame=1022)[:, 0].tolist() == [1022, 1023]
+    for start_frame in (-1, 1023, 1024):
+        with pytest.raises(ValueError, match="positions must be in"):
+            build_wan_rope_cos_sin(wan_rope_positions(2, 1, 1, start_frame=start_frame))
+
+
+def causal_rope_apply(x, start_frame, frames=3):
+    """Self-Forcing's rotation at 33593df3 on 30 x 52 patches, in FP64 and before its last cast."""
+    axes = torch.arange(start_frame, start_frame + frames), torch.arange(30), torch.arange(52)
+    phase = torch.cat(
+        [
+            torch.outer(axis.flatten(), 1.0 / THETA ** (torch.arange(0, dim, 2).double() / dim))
+            for axis, dim in zip(torch.meshgrid(*axes, indexing="ij"), AXES_DIMS)
+        ],
+        dim=-1,
+    )
+    pairs = torch.view_as_complex(x.double().unflatten(-1, (64, 2)))
+    rotated = pairs * torch.polar(torch.ones_like(phase), phase)[:, None]
+    return torch.view_as_real(rotated).flatten(-2)
+
+
+def causal_qrope_apply(x, start_frame):
+    """TempAct's rotation at 83096848 of Q and the new K of a chunk."""
+    return causal_rope_apply(x, min(9, start_frame))
+
+
+def causal_krope_apply(x, start_frame):
+    """TempAct's rotation of the stored K that a chunk reads."""
+    return causal_rope_apply(x, 0, frames=min(9, start_frame))
+
+
+# The official call after ``history`` frames, and what it rotates at which frame.
+@pytest.mark.parametrize(
+    "official,history,frames,start_frame",
+    [
+        (causal_rope_apply, 0, 3, 0),
+        (causal_rope_apply, 3, 3, 3),
+        (causal_rope_apply, 18, 3, 18),
+        (causal_qrope_apply, 6, 3, 6),
+        (causal_krope_apply, 6, 6, 0),
+        (causal_qrope_apply, 9, 3, 9),
+        (causal_krope_apply, 9, 9, 0),
+        (causal_qrope_apply, 12, 3, 9),
+        (causal_krope_apply, 12, 9, 0),
+    ],
+)
+def test_chunk_rotation(implementation, official, history, frames, start_frame):
+    op, device = implementation
+    keys = bf16_values(1, frames * 1560, 2, 128, seed=1354)
+    positions = wan_rope_positions(frames, 30, 52, start_frame=start_frame)
+    cos, sin = build_wan_rope_cos_sin(positions, device=device)
+    expected = official(keys, history)
+    rotated = op(keys.float().to(device), cos, sin)
+    assert within(rotated.cpu(), expected, torch.float32)
+    rounded = op(keys.to(device), cos, sin)
+    assert_bits(rounded, rotated.bfloat16())
+    assert within(rounded.cpu(), expected.bfloat16(), torch.bfloat16)
+
+
+def test_wrong_tables():
+    op = get_multi_axis_rope_op("reference")
+    keys = bf16_values(1, 3 * 1560, 2, 128, seed=1354).float()
+    expected = causal_rope_apply(keys, 3)
+    chunk = build_wan_rope_cos_sin(wan_rope_positions(3, 30, 52, start_frame=3))
+    assert within(op(keys, *chunk), expected, torch.float32)
+    restarted = build_wan_rope_cos_sin(wan_rope_positions(3, 30, 52))
+    rounded = [table.bfloat16().float() for table in chunk]
+    for wrong in (restarted, rounded):
+        assert not within(op(keys, *wrong), expected, torch.float32)
+
+
 def test_tables_copy_to_device():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
