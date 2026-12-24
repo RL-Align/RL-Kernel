@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 import uuid
@@ -58,6 +59,15 @@ class _RollbackWeightState:
     update_id: Optional[str]
     weight_version: Optional[int]
     update_epoch: int
+
+
+def _validate_drain_timeout(timeout: float, *, name: str) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError(f"{name} must be a finite number >= 0, got {timeout!r}")
+    value = float(timeout)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite number >= 0, got {timeout!r}")
+    return value
 
 
 class RolloutExecutor:
@@ -418,8 +428,7 @@ class RolloutExecutor:
             raise WeightUpdateBarrierError("target weight version must be an integer")
         if target_version < 0:
             raise WeightUpdateBarrierError("target weight version must be >= 0")
-        if timeout < 0:
-            raise WeightUpdateBarrierError("drain timeout must be >= 0")
+        drain_timeout = _validate_drain_timeout(timeout, name="drain timeout")
         with self._condition:
             if self._update_state != "idle":
                 raise WeightUpdateBarrierError(
@@ -467,7 +476,7 @@ class RolloutExecutor:
                 active_version=self.active_weight_version,
                 inflight_requests=inflight_at_start,
             )
-            deadline = time.monotonic() + float(timeout)
+            deadline = time.monotonic() + drain_timeout
             while self._inflight_requests:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1178,8 +1187,7 @@ class RolloutExecutor:
         version before returning to ``"idle"``.
         """
 
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 0:
-            raise WeightUpdateBarrierError("resync drain timeout must be >= 0")
+        drain_timeout = _validate_drain_timeout(timeout, name="resync drain timeout")
 
         with self._condition:
             if self._update_state != "failed" or not self._quarantine_reason:
@@ -1194,7 +1202,7 @@ class RolloutExecutor:
                     "resync; restart/reinitialize the worker before serving requests"
                 )
             if self._inflight_requests:
-                if timeout == 0:
+                if drain_timeout == 0:
                     inflight_ids = sorted(self._inflight_requests)
                     self._record_event(
                         "resync_blocked_inflight",
@@ -1205,7 +1213,7 @@ class RolloutExecutor:
                         f"cannot resync rollout worker {self.worker_id} while rollout requests "
                         f"are still in flight: {inflight_ids}"
                     )
-                deadline = time.monotonic() + float(timeout)
+                deadline = time.monotonic() + drain_timeout
                 while self._inflight_requests:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:

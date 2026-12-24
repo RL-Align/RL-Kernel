@@ -2356,3 +2356,53 @@ def test_resync_blocks_or_drains_inflight_v1_request_after_peer_unfence_failure(
             pass
     finally:
         coordinator.close()
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [float("nan"), float("inf"), float("-inf"), -0.1, True, False, "1.0"],
+)
+def test_resync_and_begin_reject_invalid_or_non_finite_timeout(bad_timeout):
+    model = _model()
+    publisher = AscendSharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    engines = {f"rollout-{i}": _DerivedCacheEngine() for i in range(2)}
+    executors = {
+        worker_id: _make_executor(worker_id, engine=engine)
+        for worker_id, engine in engines.items()
+    }
+    coordinator = WeightUpdateCoordinator(publisher, executors)
+    try:
+        v0 = coordinator.publish(model, weight_version=0, metadata={"step": 0})
+        coordinator.apply_update(v0)
+        worker_a = executors["rollout-0"]
+        worker_b = executors["rollout-1"]
+
+        with pytest.raises(ValueError, match="finite number >= 0"):
+            worker_a.begin_weight_update(1, timeout=bad_timeout)
+        assert worker_a.update_state == "idle"
+        assert worker_a.active_weight_version == 0
+
+        open_leases = []
+
+        def fail_b_unfence(_manifest):
+            open_leases.append(worker_a.begin_request(expected_weight_version=1))
+            raise RuntimeError("injected B unfence failure")
+
+        worker_b.unfence_weight_update = fail_b_unfence
+        _mutate_model(model, 0.5)
+        v1 = coordinator.publish(model, weight_version=1, metadata={"step": 1})
+        v1_weight = model.state_dict()["0.weight"].detach().clone()
+        with pytest.raises(WeightUpdateBarrierError, match="injected B unfence failure"):
+            coordinator.apply_update(v1)
+
+        assert worker_a.update_state == "failed"
+        quarantine_before = worker_a.quarantine_reason
+        assert quarantine_before
+        with pytest.raises(ValueError, match="finite number >= 0"):
+            worker_a.resync_weight_update(timeout=bad_timeout)
+        assert worker_a.update_state == "failed"
+        assert worker_a.quarantine_reason == quarantine_before
+        assert torch.equal(engines["rollout-0"].loaded["0.weight"], v1_weight)
+        worker_a.end_request(open_leases[0].request_id)
+    finally:
+        coordinator.close()
