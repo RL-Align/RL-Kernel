@@ -211,7 +211,7 @@ def _check_wrong_table_fails_before_attention(device, site, wrong_angles):
 
 def test_base_grid_is_correctly_rounded():
     _check_base_grid(SITES["p0"])
-    # Another theta and max_pos, as in row 14.
+    # One axis with another theta and max_pos, so that hard-coded values fail.
     _check_base_grid(Site(HeadLayout(30, 128), rope.RotaryLayout((4096,), 5000.0), ()))
 
 

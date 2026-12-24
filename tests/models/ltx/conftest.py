@@ -9,9 +9,11 @@ import torch
 
 @pytest.fixture(scope="session", autouse=True)
 def _discard_first_cos_and_sin():
-    """With PyTorch 2.13 on the CPU, part of the first ``cos`` of a process can be off by 1.5e-4.
+    """With PyTorch 2.13 on the CPU, the first vector-math call of a process can be partly wrong.
 
-    This happens only in some processes, so a test cannot prove that this call is needed.
+    It was seen with several threads, for ``cos`` (off by 1.5e-4), ``sin``, ``exp``, ``sqrt`` and
+    others, and only in some processes, so a test cannot prove that this call is needed. Processes
+    that a test starts do not run this fixture.
     """
     x = torch.ones(1 << 20)
     x.cos(), x.sin()

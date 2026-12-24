@@ -19,7 +19,7 @@ known to be safe. ``to_q.weight`` and ``to_k.weight`` miss most: in a sweep of 2
 inputs at 672 and 6,144 tokens they were above the limit in 216 and 215, by up to 61.8 and 56.1
 times. Those two maxima are at 6,144 tokens that share a vector, with Q, K and V biases of standard
 deviation 1. The hidden-state gradient reached 0.94 times the limit in this sweep, and 1.17 in one
-of 5 other runs at 672 tokens. (RTX PRO 6000 Blackwell, driver 580.105.08, torch 2.13.0.) The tests
+of 24 other runs at 672 tokens. (RTX PRO 6000 Blackwell, driver 580.105.08, torch 2.13.0.) The tests
 name the inputs for which they hold a tier.
 """
 
