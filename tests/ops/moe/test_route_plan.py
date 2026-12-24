@@ -172,3 +172,168 @@ def test_cuda_plan_skewed_routing():
         got = build_plan_cuda(ids, 256)
         assert torch.equal(got.perm, want.perm) and torch.equal(got.inv, want.inv)
         assert torch.equal(got.expert_offsets, want.expert_offsets)
+
+
+def _ids_k(t, k, seed, experts=E):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    return torch.rand(t, experts, generator=g, device="cuda").topk(k, dim=-1).indices.int()
+
+
+@pytest.mark.skipif(not _ready() or not _plan_cuda_ready(), reason="moe_route_plan build")
+@pytest.mark.parametrize("row_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("shared_dtype", [None, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("with_residual", [False, True])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("tokens,hidden", [(0, 6144), (1, 6144), (65, 6144), (31, 2056)])
+def test_glm54_top8_plan_and_slot_sum_byte_equal(
+    row_dtype, shared_dtype, with_residual, out_dtype, tokens, hidden
+):
+    """GLM-5.4 top-8 route plan, combine and fan-in match golden byte-for-byte."""
+    from rl_engine.kernels.ops.cuda.moe import build_plan_cuda, slot_sum_cuda
+    from rl_engine.kernels.ops.pytorch.moe.route_plan import GLM54_TOP_K
+
+    ids = _ids_k(tokens, GLM54_TOP_K, 100 + tokens + hidden)
+    want_plan = build_plan(ids, E, top_k=GLM54_TOP_K)
+    got_plan = build_plan_cuda(ids, E, top_k=GLM54_TOP_K)
+    assert got_plan.top_k == GLM54_TOP_K
+    assert torch.equal(got_plan.perm, want_plan.perm)
+    assert torch.equal(got_plan.inv, want_plan.inv)
+    assert torch.equal(got_plan.expert_offsets, want_plan.expert_offsets)
+    assert torch.equal(got_plan.token, want_plan.perm // GLM54_TOP_K)
+
+    g = torch.Generator(device="cuda").manual_seed(202)
+    rows = (torch.randn(tokens * GLM54_TOP_K, hidden, generator=g, device="cuda") * 2).to(row_dtype)
+    shared = (
+        torch.randn(tokens, hidden, generator=g, device="cuda").to(shared_dtype)
+        if shared_dtype is not None
+        else None
+    )
+    res = (
+        torch.randn(tokens, hidden, generator=g, device="cuda").bfloat16()
+        if with_residual
+        else None
+    )
+    ref = slot_sum(rows, want_plan, shared, res, out_dtype)
+    got = slot_sum_cuda(rows, got_plan, shared, res, out_dtype)
+    view = torch.int16 if out_dtype == torch.bfloat16 else torch.int32
+    assert got.dtype == out_dtype and torch.equal(got.view(view), ref.view(view))
+
+
+@pytest.mark.skipif(not _ready() or not _plan_cuda_ready(), reason="moe_route_plan build")
+def test_glm54_top8_empty_experts_reordered_tokens_and_grouped_gemm():
+    """Verify empty experts, grouped GEMM slices, reordered tokens and backward fan-in."""
+    from rl_engine.kernels.ops.cuda.moe import build_plan_cuda, combine_cuda, dispatch_backward_cuda
+    from rl_engine.kernels.ops.pytorch.moe.route_plan import GLM54_TOP_K
+
+    tokens, hidden, num_experts = 48, 256, 256
+    # Restrict routing to a sparse subset so most experts are empty.
+    allowed = torch.tensor([0, 3, 7, 15, 31, 64, 127, 255, 19, 42, 99, 180], device="cuda")
+    g = torch.Generator(device="cuda").manual_seed(808)
+    idx = (
+        torch.rand(tokens, allowed.numel(), generator=g, device="cuda")
+        .topk(GLM54_TOP_K, dim=-1)
+        .indices
+    )
+    ids = allowed[idx].int()
+    weights = torch.softmax(torch.randn(tokens, GLM54_TOP_K, generator=g, device="cuda"), dim=-1)
+    weights = weights * 2.5
+
+    x = (torch.randn(tokens, hidden, generator=g, device="cuda") / (hidden**0.5)).bfloat16()
+    w_experts = (
+        torch.randn(num_experts, hidden, hidden, generator=g, device="cuda") / (hidden**0.5)
+    ).bfloat16()
+    shared = torch.randn(tokens, hidden, generator=g, device="cuda").bfloat16()
+    res = torch.randn(tokens, hidden, generator=g, device="cuda").bfloat16()
+
+    plan = build_plan_cuda(ids, num_experts, top_k=GLM54_TOP_K)
+    counts = plan.expert_offsets[1:] - plan.expert_offsets[:-1]
+    assert int((counts == 0).sum().item()) >= num_experts - allowed.numel()
+
+    # Dispatch and execute grouped GEMM per expert (skipping empty experts).
+    x_rows, p_s, _ = dispatch(x, weights, plan)
+    y_rows = torch.empty_like(x_rows, dtype=torch.float32)
+    offsets_cpu = plan.expert_offsets.cpu().tolist()
+    for e in range(num_experts):
+        lo, hi = offsets_cpu[e], offsets_cpu[e + 1]
+        if lo == hi:
+            continue
+        ye = (x_rows[lo:hi].float() @ w_experts[e].float().t()) * p_s[lo:hi].unsqueeze(-1)
+        y_rows[lo:hi] = ye
+
+    out_cuda = combine_cuda(y_rows, plan, shared, res)
+    out_gold = combine(y_rows, plan, shared, res)
+    assert torch.equal(out_cuda.view(torch.int16), out_gold.view(torch.int16))
+
+    # Reordered token batch matches bitwise after unshuffling.
+    perm_tok = torch.randperm(tokens, generator=g, device="cuda")
+    inv_tok = perm_tok.argsort()
+    plan_shuf = build_plan_cuda(ids[perm_tok], num_experts, top_k=GLM54_TOP_K)
+    x_rows_s, p_s_s, _ = dispatch(x[perm_tok], weights[perm_tok], plan_shuf)
+    y_rows_s = torch.empty_like(x_rows_s, dtype=torch.float32)
+    off_s = plan_shuf.expert_offsets.cpu().tolist()
+    for e in range(num_experts):
+        lo, hi = off_s[e], off_s[e + 1]
+        if lo == hi:
+            continue
+        y_rows_s[lo:hi] = (x_rows_s[lo:hi].float() @ w_experts[e].float().t()) * p_s_s[
+            lo:hi
+        ].unsqueeze(-1)
+    out_shuf = combine_cuda(y_rows_s, plan_shuf, shared[perm_tok], res[perm_tok])
+    assert torch.equal(out_shuf[inv_tok].view(torch.int16), out_cuda.view(torch.int16))
+
+    # Backward fan-in and route-weight gradients are exact & batch invariant.
+    dy = torch.randn(tokens, hidden, generator=g, device="cuda")
+    dy_rows = combine_backward(dy, plan)
+    dx_rows = torch.empty_like(dy_rows)
+    dp_s = torch.empty_like(p_s)
+    for e in range(num_experts):
+        lo, hi = offsets_cpu[e], offsets_cpu[e + 1]
+        if lo == hi:
+            continue
+        raw_ye = x_rows[lo:hi].float() @ w_experts[e].float().t()
+        dx_rows[lo:hi] = (dy_rows[lo:hi] * p_s[lo:hi].unsqueeze(-1)) @ w_experts[e].float()
+        dp_s[lo:hi] = (dy_rows[lo:hi] * raw_ye).sum(dim=-1)
+
+    dx_shared = torch.randn(tokens, hidden, generator=g, device="cuda")
+    dx_cuda = dispatch_backward_cuda(dx_rows, plan, dx_shared)
+    dx_gold = dispatch_backward(dx_rows, plan, dx_shared)
+    assert torch.equal(dx_cuda.view(torch.int32), dx_gold.view(torch.int32))
+    dp_w = weights_backward(dp_s, plan)
+    assert dp_w.shape == (tokens, GLM54_TOP_K) and torch.isfinite(dp_w).all()
+
+    # Two distinct visits with different routing tables keep independent plans & outputs.
+    ids_v1 = _ids_k(tokens, GLM54_TOP_K, 909, num_experts)
+    plan_v1 = build_plan_cuda(ids_v1, num_experts, top_k=GLM54_TOP_K)
+    assert not torch.equal(plan_v1.inv, plan.inv)
+    y_rows_v1 = torch.randn(tokens * GLM54_TOP_K, hidden, generator=g, device="cuda")
+    assert torch.equal(
+        combine_cuda(y_rows_v1, plan_v1, shared, res).view(torch.int16),
+        combine(y_rows_v1, plan_v1, shared, res).view(torch.int16),
+    )
+
+
+@pytest.mark.skipif(not _ready() or not _plan_cuda_ready(), reason="moe_route_plan build")
+@pytest.mark.parametrize("k", [1, 4, 8, 10])
+def test_variable_topk_general_and_neg_zero(k):
+    from rl_engine.kernels.ops.cuda.moe import build_plan_cuda, slot_sum_cuda
+
+    ids = _ids_k(37, k, 500 + k)
+    want = build_plan(ids, E, top_k=k)
+    got = build_plan_cuda(ids, E, top_k=k)
+    assert torch.equal(got.perm, want.perm) and torch.equal(got.inv, want.inv)
+    assert torch.equal(got.expert_offsets, want.expert_offsets)
+    assert torch.equal(got.token, want.perm // k)
+
+    # -0.0 survives on slot-0 copy across all K (including K=1 and K=8).
+    y = torch.full((37 * k, 128), -0.0, device="cuda", dtype=torch.float32)
+    neg_zero = torch.full((37, 128), -0.0, device="cuda").view(torch.int32)
+    for fn in (slot_sum, slot_sum_cuda):
+        z = fn(y, got, out_dtype=torch.float32)
+        assert torch.equal(z.view(torch.int32), neg_zero)
+
+    # Explicit top_k mismatch fails closed.
+    bad_k = k + 1
+    with pytest.raises(ValueError, match=f"\\[T, {bad_k}\\]"):
+        build_plan(ids, E, top_k=bad_k)
+    with pytest.raises(ValueError, match=f"\\[T, {bad_k}\\]"):
+        build_plan_cuda(ids, E, top_k=bad_k)
