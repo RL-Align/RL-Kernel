@@ -1245,11 +1245,18 @@ def _validate_runtime_output(
     ) -> None:
         if not _is_tensor_like(tensor):
             reasons.append(f"{label} must be a tensor, got {type(tensor).__name__}")
+            if exp_dtypes:
+                for idx, sub in enumerate(_iter_tensors(tensor)):
+                    dt = _normalize_dtype(sub.dtype)
+                    if dt not in exp_dtypes:
+                        reasons.append(
+                            f"{label}[{idx}] dtype {dt!r} not in expected {sorted(exp_dtypes)!r}"
+                        )
             return
         dev = _normalize_device(getattr(tensor.device, "type", tensor.device))
         if expected_device != "*" and dev != expected_device:
             reasons.append(f"{label} device {dev!r} != resolved device {expected_device!r}")
-        if exp_dtypes and tensor.is_floating_point():
+        if exp_dtypes:
             dt = _normalize_dtype(tensor.dtype)
             if dt not in exp_dtypes:
                 reasons.append(f"{label} dtype {dt!r} not in expected {sorted(exp_dtypes)!r}")
@@ -1261,11 +1268,11 @@ def _validate_runtime_output(
     if contract_kind == "structured_sampling":
         checked = False
         for attr, exp_s, exp_dt in (
-            ("token_ids", base_shape[:-1] if base_shape else None, None),
+            ("token_ids", base_shape[:-1] if base_shape else None, frozenset({"int64", "int32"})),
             ("token_logprobs", base_shape[:-1] if base_shape else None, frozenset({"float32"})),
             ("log_probs", base_shape, frozenset({"float32"})),
             ("probs", base_shape, frozenset({"float32"})),
-            ("keep_mask", base_shape, None),
+            ("keep_mask", base_shape, frozenset({"bool"})),
         ):
             val = getattr(output, attr, None)
             if val is not None:
@@ -1273,7 +1280,12 @@ def _validate_runtime_output(
                 _check_tensor(val, f"output.{attr}", exp_shape=exp_s, exp_dtypes=exp_dt)
         if not checked:
             if _is_tensor_like(output):
-                _check_tensor(output, "output", exp_shape=base_shape[:-1] if base_shape else None)
+                _check_tensor(
+                    output,
+                    "output",
+                    exp_shape=base_shape[:-1] if base_shape else None,
+                    exp_dtypes=frozenset({"int64", "int32"}),
+                )
             else:
                 reasons.append(f"unexpected sampling output type {type(output).__name__}")
         return tuple(reasons)

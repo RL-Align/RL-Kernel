@@ -399,6 +399,32 @@ class _BadOutputShapeOp(_FakeOpBase):
         return torch.zeros(1, dtype=x.dtype, device=x.device)
 
 
+class _BadOutputDtypeOp(_FakeOpBase):
+    backend_id = "test.ascend.baddtype.v1"
+
+    def __init__(self, out_dtype: torch.dtype = torch.int64) -> None:
+        super().__init__()
+        self._out_dtype = out_dtype
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        self.last_run = {"forward_kernel": "approved_kernel", "fallback": False}
+        return x.to(self._out_dtype)
+
+
+class _MixedContainerOutputOp(_FakeOpBase):
+    backend_id = "test.ascend.mixedout.v1"
+
+    def __init__(self, as_dict: bool = False) -> None:
+        super().__init__()
+        self._as_dict = as_dict
+
+    def __call__(self, x: torch.Tensor) -> Any:
+        self.last_run = {"forward_kernel": "approved_kernel", "fallback": False}
+        if self._as_dict:
+            return {"ok": x, "bad": x.to(torch.int64)}
+        return (x, x.to(torch.int64))
+
+
 class _UninstrumentedOp:
     backend_id = "test.ascend.uninst.v1"
 
@@ -817,6 +843,100 @@ class TestRuntimeExecutionInspection:
             ref_logp.descriptor_fingerprint
             == "f3d6dc4068c34c512939627fa7698b8d35091efbfeeb6862b5931af50ba8dc72"
         )
+
+    def test_codex_r3_strict_output_dtype_rejects_non_floating_outputs(self):
+        req_fp32 = OperatorRequirements(
+            device="cpu", dtype="float32",
+            workload=WorkloadRequirements((2, 3), "contiguous"),
+        )
+        x = torch.ones(2, 3, dtype=torch.float32)
+
+        def _make_desc(bid: str, factory: Any, extra_props: dict[str, Any] | None = None):
+            return OperatorBackendDescriptor(
+                semantic_op="test_op", backend_id=bid,
+                supported_targets=frozenset({"rollout"}), supported_devices=frozenset({"cpu"}),
+                supported_dtypes=frozenset({"float32"}), supported_topologies={"*": "*"},
+                determinism_or_alignment_properties={
+                    "numerical_contract_id": "contract.test.v1",
+                    "validated_workloads": {
+                        "cpu": {"shapes": ((2, 3),), "layouts": ("contiguous",)}
+                    },
+                    "expected_kernels": ("approved_kernel",),
+                    "strict_observable": True,
+                    **(extra_props or {}),
+                },
+                lifecycle=OperatorLifecycle.REQUEST,
+                implementation_class_or_factory=factory,
+                fallback_policy=OperatorFallbackPolicy.ERROR,
+                version_or_build_fingerprint="v1",
+            )
+
+        # 1. same_as_input float32 contract returning int64 fails closed.
+        d1 = _make_desc("test.ascend.baddtype.v1", lambda: _BadOutputDtypeOp(torch.int64))
+        s1 = SemanticOperatorCatalog([d1]).session()
+        r1 = s1.resolve(
+            semantic_op="test_op", requested_backend="test.ascend.baddtype.v1",
+            target="rollout", requirements=req_fp32,
+        )
+        i1 = s1.instantiate(r1)
+        with pytest.raises(OperatorExecutionError, match="dtype 'int64' not in expected") as e1:
+            s1.execute_verified(r1, i1, x)
+        assert e1.value.inspection.passed is False
+        insp1 = inspect_operator_execution(r1, i1, output=x.to(torch.int64), args=(x,))
+        assert insp1.passed is False and any("int64" in r for r in insp1.deviation_reasons)
+
+        # 2. Explicit output_dtypes=("float32",) returning int32 or bool fails closed.
+        for bad_dt, name in ((torch.int32, "int32"), (torch.bool, "bool")):
+            d2 = _make_desc(
+                "test.ascend.baddtype.v1",
+                lambda dt=bad_dt: _BadOutputDtypeOp(dt),
+                {"output_dtypes": ("float32",)},
+            )
+            s2 = SemanticOperatorCatalog([d2]).session()
+            r2 = s2.resolve(
+                semantic_op="test_op", requested_backend="test.ascend.baddtype.v1",
+                target="rollout", requirements=req_fp32,
+            )
+            with pytest.raises(OperatorExecutionError, match=f"dtype '{name}' not in expected"):
+                s2.execute_verified(r2, s2.instantiate(r2), x)
+
+        # 3. Mixed tuple/dict output (valid_fp32, bad_int64) under float-only contract fails closed.
+        for as_dict in (False, True):
+            d3 = _make_desc(
+                "test.ascend.mixedout.v1",
+                lambda flag=as_dict: _MixedContainerOutputOp(as_dict=flag),
+                {"output_dtypes": ("float32",)},
+            )
+            s3 = SemanticOperatorCatalog([d3]).session()
+            r3 = s3.resolve(
+                semantic_op="test_op", requested_backend="test.ascend.mixedout.v1",
+                target="rollout", requirements=req_fp32,
+            )
+            with pytest.raises(OperatorExecutionError, match="dtype 'int64' not in expected"):
+                s3.execute_verified(r3, s3.instantiate(r3), x)
+
+        # 4. Positive: matching float32 output AND explicitly declared int64 output both pass.
+        d_ok_f = _make_desc("test.ascend.baddtype.v1", lambda: _BadOutputDtypeOp(torch.float32))
+        s_ok_f = SemanticOperatorCatalog([d_ok_f]).session()
+        r_ok_f = s_ok_f.resolve(
+            semantic_op="test_op", requested_backend="test.ascend.baddtype.v1",
+            target="rollout", requirements=req_fp32,
+        )
+        out_f, insp_f = s_ok_f.execute_verified(r_ok_f, s_ok_f.instantiate(r_ok_f), x)
+        assert out_f.dtype == torch.float32 and insp_f.passed is True
+
+        d_ok_i = _make_desc(
+            "test.ascend.baddtype.v1",
+            lambda: _BadOutputDtypeOp(torch.int64),
+            {"output_dtypes": ("int64",)},
+        )
+        s_ok_i = SemanticOperatorCatalog([d_ok_i]).session()
+        r_ok_i = s_ok_i.resolve(
+            semantic_op="test_op", requested_backend="test.ascend.baddtype.v1",
+            target="rollout", requirements=req_fp32,
+        )
+        out_i, insp_i = s_ok_i.execute_verified(r_ok_i, s_ok_i.instantiate(r_ok_i), x)
+        assert out_i.dtype == torch.int64 and insp_i.passed is True
 
 
 class TestSelectorAndCacheIntegration:
