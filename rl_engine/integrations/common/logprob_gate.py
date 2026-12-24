@@ -1,0 +1,294 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Exact trainer/rollout log-probability gate and the strict forward-evidence schema.
+
+:func:`compare_logprobs` is the in-loop form of ``response_bitwise.compare_fp32_bytes``: a token
+matches only when both FP32 log-probabilities have the same bit pattern, so ``+0`` and ``-0``
+differ. A nonfinite value on either side is a mismatch, and is also counted on its own. The KL
+check is Schulman's k3 estimate of KL(rollout || train), ``exp(r) - 1 - r`` with
+``r = train - rollout``, per token in FP64 (a series below ``|r| = 1e-4``, where
+``expm1(r) - r`` would cancel) and summed with ``math.fsum``. Every term is positive unless the
+two values are equal, so the sum is ``0.0`` exactly when every compared pair agrees in value
+(an FP32 k3 cancels to noise at one ulp). ``+0`` against ``-0`` has k3 ``0``, so the bit count
+stays the primary gate.
+Everything is evaluated on the CPU, so a record does not depend on the producing device.
+
+``rlk.muse.forward_evidence.v1`` (:func:`forward_evidence`) is what each strict forward reports,
+trainer and rollout alike; :func:`check_forward_evidence` is the readback verdict over a step's
+records: both sides present, every forward fallback free over the expected number of layers,
+one kernel-id set and one variant across all records, and per weight version one adapter
+digest on both sides.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+from torch import Tensor
+
+__all__ = [
+    "FORWARD_EVIDENCE_SCHEMA",
+    "FORWARD_MODES",
+    "FORWARD_SIDES",
+    "LogprobGate",
+    "check_forward_evidence",
+    "compare_logprobs",
+    "forward_evidence",
+    "validate_forward_evidence",
+]
+
+FORWARD_EVIDENCE_SCHEMA = "rlk.muse.forward_evidence.v1"
+FORWARD_SIDES = ("trainer", "rollout")
+FORWARD_MODES = ("train", "score", "prefill", "chunked_prefill", "decode", "mixed")
+_EVIDENCE_FIELDS = (
+    "schema",
+    "side",
+    "engine",
+    "mode",
+    "variant",
+    "rows",
+    "layers",
+    "fallback_free",
+    "kernel_ids",
+    "adapter_sha256",
+    "weight_version",
+    "base_sha256",
+    "tp_rank",
+    "tp_world",
+)
+_TP_SIZES = (1, 2, 4, 8)
+_HEX = frozenset("0123456789abcdef")
+# Below this |r|, k3 = r^2 (1/2 + r/6 + r^2/24) to FP64 precision; expm1(r) - r would cancel.
+_SERIES = 1e-4
+
+
+@dataclass(frozen=True)
+class LogprobGate:
+    """The gate over the compared (masked) tokens of one batch."""
+
+    tokens: int
+    mismatches: int
+    nonfinite: int
+    k3_sum: float
+    first_difference: Mapping[str, Any] | None
+
+    @property
+    def passed(self) -> bool:
+        return (
+            self.tokens > 0 and self.mismatches == 0 and self.nonfinite == 0 and self.k3_sum == 0.0
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return dict(
+            status="PASS" if self.passed else "FAIL",
+            tokens=self.tokens,
+            mismatches=self.mismatches,
+            nonfinite=self.nonfinite,
+            k3_sum=self.k3_sum,
+            first_difference=None if self.first_difference is None else dict(self.first_difference),
+        )
+
+
+def _flat(name: str, value: Tensor | Sequence[Tensor], dtypes: tuple[torch.dtype, ...]) -> Tensor:
+    parts = [value] if isinstance(value, Tensor) else value
+    if not isinstance(parts, (list, tuple)):
+        raise TypeError(f"{name} must be a tensor or a sequence of tensors")
+    flat = []
+    for part in parts:
+        if not isinstance(part, Tensor) or part.dtype not in dtypes:
+            raise ValueError(f"{name} must hold {', '.join(map(str, dtypes))} tensors")
+        flat.append(part.detach().reshape(-1).cpu())
+    return torch.cat(flat) if flat else torch.empty(0, dtype=dtypes[0])
+
+
+def _bits(value: Tensor) -> str:
+    return f"0x{int(value.view(torch.int32)) & 0xFFFFFFFF:08x}"
+
+
+def compare_logprobs(
+    train: Tensor | Sequence[Tensor],
+    rollout: Tensor | Sequence[Tensor],
+    mask: Tensor | Sequence[Tensor] | None = None,
+) -> LogprobGate:
+    """Gate FP32 trainer against rollout log-probabilities, token by token.
+
+    Each argument is a tensor or a sequence of per-sample tensors (flattened and concatenated
+    in order); ``mask`` selects the compared tokens (``0`` or ``1``, e.g. a loss mask; default
+    all). ``first_difference.token_index`` counts in the flattened, unmasked order.
+    """
+    t = _flat("train", train, (torch.float32,))
+    r = _flat("rollout", rollout, (torch.float32,))
+    if t.shape != r.shape:
+        raise ValueError(f"train has {t.numel()} tokens, rollout {r.numel()}")
+    if mask is None:
+        keep = torch.ones(t.numel(), dtype=torch.bool)
+    else:
+        m = _flat("mask", mask, (torch.bool, torch.uint8, torch.int32, torch.int64, torch.float32))
+        if m.shape != t.shape:
+            raise ValueError(f"mask has {m.numel()} entries for {t.numel()} tokens")
+        if not ((m == 0) | (m == 1)).all():
+            raise ValueError("mask entries must be 0 or 1")
+        keep = m != 0
+    index = keep.nonzero().flatten()
+    t, r = t[keep], r[keep]
+    finite = torch.isfinite(t) & torch.isfinite(r)
+    differ = (t.view(torch.int32) != r.view(torch.int32)) | ~finite
+    first = None
+    if bool(differ.any()):
+        i = int(differ.nonzero()[0])
+        first = dict(
+            token_index=int(index[i]),
+            train=float(t[i]),
+            rollout=float(r[i]),
+            train_bits=_bits(t[i]),
+            rollout_bits=_bits(r[i]),
+        )
+    d = t[finite].double() - r[finite].double()
+    k3 = torch.where(d.abs() < _SERIES, d * d * (0.5 + d * (1 / 6 + d / 24)), torch.expm1(d) - d)
+    return LogprobGate(
+        tokens=int(t.numel()),
+        mismatches=int(differ.sum()),
+        nonfinite=int((~finite).sum()),
+        k3_sum=math.fsum(k3.tolist()),
+        first_difference=first,
+    )
+
+
+def _digest_or_none(name: str, value: Any) -> None:
+    if value is not None and not (
+        isinstance(value, str) and len(value) == 64 and set(value) <= _HEX
+    ):
+        raise ValueError(f"{name} must be a lowercase SHA-256 hex digest or None")
+
+
+def _count(name: str, value: Any, low: int) -> None:
+    if type(value) is not int or value < low:
+        raise ValueError(f"{name} must be an integer >= {low}, got {value!r}")
+
+
+def validate_forward_evidence(record: Mapping[str, Any]) -> dict[str, Any]:
+    """A JSON-ready copy of one ``rlk.muse.forward_evidence.v1`` record; anything missing,
+    extra or ill-typed raises ``ValueError``."""
+    if not isinstance(record, Mapping):
+        raise ValueError("forward evidence must be a mapping")
+    if set(record) != set(_EVIDENCE_FIELDS):
+        missing = sorted(set(_EVIDENCE_FIELDS) - set(record))
+        extra = sorted(set(record) - set(_EVIDENCE_FIELDS))
+        raise ValueError(f"forward evidence fields differ: {missing=} {extra=}")
+    out = {key: record[key] for key in _EVIDENCE_FIELDS}
+    if out["schema"] != FORWARD_EVIDENCE_SCHEMA:
+        raise ValueError(f"schema must be {FORWARD_EVIDENCE_SCHEMA!r}, got {out['schema']!r}")
+    if out["side"] not in FORWARD_SIDES:
+        raise ValueError(f"side must be one of {FORWARD_SIDES}, got {out['side']!r}")
+    if out["mode"] not in FORWARD_MODES:
+        raise ValueError(f"mode must be one of {FORWARD_MODES}, got {out['mode']!r}")
+    for key in ("engine", "variant"):
+        if not isinstance(out[key], str) or not out[key]:
+            raise ValueError(f"{key} must be a non-empty string")
+    _count("rows", out["rows"], 1)
+    _count("layers", out["layers"], 1)
+    if type(out["fallback_free"]) is not bool:
+        raise ValueError("fallback_free must be a bool")
+    ids = out["kernel_ids"]
+    if (
+        not isinstance(ids, (list, tuple))
+        or not ids
+        or not all(isinstance(k, str) and k for k in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        raise ValueError("kernel_ids must be distinct non-empty strings")
+    out["kernel_ids"] = sorted(ids)
+    _digest_or_none("adapter_sha256", out["adapter_sha256"])
+    _digest_or_none("base_sha256", out["base_sha256"])
+    if out["weight_version"] is not None:
+        _count("weight_version", out["weight_version"], 0)
+    if out["tp_world"] not in _TP_SIZES or type(out["tp_world"]) is not int:
+        raise ValueError(f"tp_world must be one of {_TP_SIZES}")
+    _count("tp_rank", out["tp_rank"], 0)
+    if out["tp_rank"] >= out["tp_world"]:
+        raise ValueError("tp_rank must be below tp_world")
+    return out
+
+
+def forward_evidence(
+    *,
+    side: str,
+    engine: str,
+    mode: str,
+    variant: str,
+    rows: int,
+    layers: int,
+    kernel_ids: Sequence[str],
+    fallback_free: bool,
+    adapter_sha256: str | None = None,
+    weight_version: int | None = None,
+    base_sha256: str | None = None,
+    tp_rank: int = 0,
+    tp_world: int = 1,
+) -> dict[str, Any]:
+    """One validated ``rlk.muse.forward_evidence.v1`` record."""
+    return validate_forward_evidence(
+        dict(
+            schema=FORWARD_EVIDENCE_SCHEMA,
+            side=side,
+            engine=engine,
+            mode=mode,
+            variant=variant,
+            rows=rows,
+            layers=layers,
+            fallback_free=fallback_free,
+            kernel_ids=list(kernel_ids),
+            adapter_sha256=adapter_sha256,
+            weight_version=weight_version,
+            base_sha256=base_sha256,
+            tp_rank=tp_rank,
+            tp_world=tp_world,
+        )
+    )
+
+
+def check_forward_evidence(
+    records: Iterable[Mapping[str, Any]], *, expected_layers: int
+) -> dict[str, Any]:
+    """Readback verdict over one step's forward-evidence records (both sides)."""
+    _count("expected_layers", expected_layers, 1)
+    problems: list[str] = []
+    valid = []
+    for i, record in enumerate(records):
+        try:
+            valid.append(validate_forward_evidence(record))
+        except ValueError as exc:
+            problems.append(f"record {i}: {exc}")
+    for side in FORWARD_SIDES:
+        if not any(r["side"] == side for r in valid):
+            problems.append(f"no {side} forward evidence")
+    for r in valid:
+        where = f"{r['side']} {r['engine']} {r['mode']} forward"
+        if not r["fallback_free"]:
+            problems.append(f"{where} fell back")
+        if r["layers"] != expected_layers:
+            problems.append(f"{where} visited {r['layers']} of {expected_layers} layers")
+    kernels = sorted({tuple(r["kernel_ids"]) for r in valid})
+    if len(kernels) > 1:
+        problems.append(f"kernel ids differ across forwards: {[list(k) for k in kernels]}")
+    variants = sorted({r["variant"] for r in valid})
+    if len(variants) > 1:
+        problems.append(f"variants differ across forwards: {variants}")
+    digests: dict[Any, set[Any]] = {}
+    for r in valid:
+        digests.setdefault(r["weight_version"], set()).add(r["adapter_sha256"])
+    for version, seen in sorted(digests.items(), key=lambda item: str(item[0])):
+        if len(seen) > 1:
+            seen_ = sorted(map(str, seen))
+            problems.append(f"weight version {version}: adapter digests differ {seen_}")
+    return dict(
+        status="FAIL" if problems else "PASS",
+        records=len(valid),
+        problems=problems,
+        kernel_ids=list(kernels[0]) if len(kernels) == 1 else None,
+        adapter_sha256={str(v): next(iter(s)) for v, s in digests.items() if len(s) == 1},
+    )
