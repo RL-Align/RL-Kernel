@@ -167,7 +167,10 @@ class _WanBlockAdaLNFn(torch.autograd.Function):
 
         record_backward(
             "wan_adaln_modulate",
-            kernel_id="rl_engine.backends.shared.triton.norm.wan_adaln_gate._block_adaln_bwd_rows_kernel",
+            kernel_id=(
+                "rl_engine.backends.shared.triton.norm.wan_adaln_gate"
+                "._block_adaln_bwd_rows_kernel"
+            ),
             impl="fixed_tree_fp32_2stage_chunk_fold",
             family="triton",
         )
@@ -298,7 +301,10 @@ class _WanFinalAdaLNNormFn(torch.autograd.Function):
 
         record_backward(
             "wan_final_adaln_norm",
-            kernel_id="rl_engine.backends.shared.triton.norm.wan_adaln_gate._final_adaln_bwd_rows_kernel",
+            kernel_id=(
+                "rl_engine.backends.shared.triton.norm.wan_adaln_gate"
+                "._final_adaln_bwd_rows_kernel"
+            ),
             impl="fixed_tree_fp32_bf16_mod_2stage_fold",
             family="triton",
         )
