@@ -350,9 +350,17 @@ def test_shared_projection_matches_prefix_suffix_and_reads_refit(monkeypatch):
         ),
     )
     monkeypatch.setattr(projections, "LAYER_TYPES", ("linear_attention",))
-    projections.install_projections(
-        SimpleNamespace(layers=[layer], hyper_connection_mixer=SimpleNamespace())
+    head = projection(4096, 2048)
+    head.quant_method = latency.Qwen4ExpLowLatencyEmbeddingMethod()
+    language_model = SimpleNamespace(
+        model=SimpleNamespace(layers=[layer], hyper_connection_mixer=SimpleNamespace()),
+        logits_processor=SimpleNamespace(head_dtype=None),
+        lm_head=head,
     )
+    projections.install_projections(language_model)
+    hidden = rand(9, 2048)
+    logits = head.quant_method.apply(head, hidden[-1:])
+    assert torch.equal(logits, projections.linear_cuda(hidden, head.weight)[-1:])
     # The output gate is sigmoid even though the causal convolution uses SiLU.
     norm = layer.linear_attn.norm
     unit = torch.ones_like(norm.weight)

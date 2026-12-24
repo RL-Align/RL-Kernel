@@ -5,6 +5,7 @@ from functools import partial
 
 import torch
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.platforms import current_platform
 
 from rl_engine.backends.cuda.mhc.qwen4_hc import linear_cuda
@@ -56,7 +57,9 @@ class _FixedOrderLinear(UnquantizedLinearMethod):
 def _install_linear(*projections):
     for projection in projections:
         if (
-            not isinstance(projection.quant_method, UnquantizedLinearMethod)
+            not isinstance(
+                projection.quant_method, (UnquantizedLinearMethod, UnquantizedEmbeddingMethod)
+            )
             or projection.bias is not None
             or projection.weight.dtype != torch.bfloat16
         ):
@@ -74,7 +77,13 @@ def _gated_norm(module, x, z):
     return (scaled * torch.sigmoid(z.float())).to(x.dtype)
 
 
-def install_projections(model):
+def install_projections(language_model):
+    # A one-row decode and a full teacher-forced batch can round the BF16
+    # vocabulary projection differently, before the sampler sees either.
+    # Leave explicit FP32 heads to vLLM's logits processor.
+    if language_model.logits_processor.head_dtype in (None, torch.bfloat16):
+        _install_linear(language_model.lm_head)
+    model = language_model.model
     for decoder, kind in zip(model.layers, LAYER_TYPES, strict=True):
         _install_mixer(decoder.attn_hyper_connection)
         _install_mixer(decoder.mlp_hyper_connection)

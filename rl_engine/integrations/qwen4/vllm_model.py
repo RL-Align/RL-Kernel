@@ -75,7 +75,7 @@ class SharedQwen4ForConditionalGeneration(TrainingGdnQwen4ForConditionalGenerati
             ) from error
 
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        install_projections(self.language_model.model)
+        install_projections(self.language_model)
 
 
 class Qwen4Worker(Worker):
