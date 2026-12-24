@@ -56,6 +56,9 @@ In a fused Bridge weight, each complete group contains 16 query heads,
 627 logical tensors directly from the HF files, including
 the unmodified final norm weight. At TP4/8 each KV head is replicated within
 its contiguous group of query ranks. The attention VJP combines its gradients.
+The first rank of each group contributes that head's K and V gradients to
+the Megatron clipping norm. Other copies carry Megatron's `shared` marker.
+Every copy receives the same clipping factor and optimizer update.
 The canonical reduction tree always has eight leaves.
 
 Packed THD boundaries reset positions and shifted targets. Each local layer

@@ -126,6 +126,61 @@ def test_split_before_optimizer():
     assert all(p.tensor_model_parallel and p.partition_dim == 0 for p in model.parameters())
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@pytest.mark.parametrize("limit", [1.0, 10000.0])
+def test_kv_replica_clipping(monkeypatch, tp, limit):
+    """Model Megatron's norm filter and compare every SGD update with unsharded PyTorch."""
+    from torch import nn
+
+    from rl_engine.integrations.engines.train.megatron import muse_weights as mw
+    from rl_engine.models.muse_glimmer.workload import OFFICIAL_FINGERPRINT
+
+    cfg = dict(OFFICIAL_FINGERPRINT, num_hidden_layers=1, hidden_size=2, intermediate_size=16)
+    schema = text_weight_schema(cfg)
+    monkeypatch.setattr(mw, "text_weight_schema", lambda: schema)
+    reference, shards = {}, []
+    for rank in range(tp):
+        model = nn.Module()
+        model.decoder = nn.Module()
+        layer = nn.Module()
+        model.decoder.layers = nn.ModuleList([layer])
+        layer.self_attention, layer.mlp = nn.Module(), nn.Module()
+        layer.self_attention.linear_qkv = nn.Linear(2, 1, bias=False)
+        layer.mlp.linear_fc1 = nn.Linear(2, 1, bias=False)
+        mw.separate_projections(model, rank, tp)
+        for name, p in layer.named_parameters():
+            key = PREFIX + "layers.0." + name.replace("self_attention.", "self_attn.")
+            if rank == 0:
+                full = reference[key] = nn.Parameter(torch.zeros(schema[key]))
+                # Different gradients for the two KV heads make a missing head observable.
+                full.grad = torch.arange(full.numel()).view_as(full).float() % 7 + 1
+            full = reference[key]
+            is_kv = name in ("self_attention.k_proj.weight", "self_attention.v_proj.weight")
+            parts = min(tp, 2) if is_kv else tp
+            owner = rank * parts // tp
+            assert p.tensor_model_parallel and p.partition_dim == 0
+            assert p.requires_grad and getattr(p, "allreduce", True)
+            assert not getattr(p, "shared_embedding", False)
+            p.detach().zero_()
+            p.grad = full.grad.chunk(parts)[owner].clone()
+            shards.append((p, full, parts, owner, rank))
+
+    # Dense TP shards all participate in the update. Only unique shards enter the norm.
+    norm_sq = sum(p.grad.square().sum() for p, *_ in shards if not getattr(p, "shared", False))
+    expected = torch.nn.utils.clip_grad_norm_(list(reference.values()), limit)
+    torch.testing.assert_close(norm_sq.sqrt(), expected)
+    scale = min(1.0, limit / (norm_sq.sqrt().item() + 1e-6))
+    assert (scale < 1.0) == (limit == 1.0)
+    for p, *_ in shards:
+        p.grad.mul_(scale)
+    torch.optim.SGD([p for p, *_ in shards], lr=0.25).step()
+    torch.optim.SGD(reference.values(), lr=0.25).step()
+    for p, full, parts, owner, rank in shards:
+        assert getattr(p, "shared", False) == (rank % (tp // parts) != 0)
+        torch.testing.assert_close(p.grad, full.grad.chunk(parts)[owner])
+        torch.testing.assert_close(p, full.chunk(parts)[owner])
+
+
 def test_load_preserves_parameters_and_norm_bits(monkeypatch, tmp_path):
     import json
     from types import SimpleNamespace as NS

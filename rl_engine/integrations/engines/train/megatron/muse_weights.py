@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from rl_engine.contracts.operators.gated_attention import NUM_KV_HEADS
 from rl_engine.models.muse_glimmer.loader import check_runtime_binding, verify_checkpoint
 from rl_engine.models.muse_glimmer.workload import OFFICIAL_PARALLEL_LAYOUT, text_weight_schema
 
@@ -38,6 +39,10 @@ def split_fc1(weight: torch.Tensor):
     return weight.chunk(2, dim=0)
 
 
+def _kv_copies(tp):
+    return max(1, tp // NUM_KV_HEADS)
+
+
 def partition(name, shape, rank, tp):
     """Return a safetensors slice and the *physical* size, including zero padding."""
     if tp not in (1, 2, 4, 8) or not 0 <= rank < tp:
@@ -48,8 +53,9 @@ def partition(name, shape, rank, tp):
     dim = int(name.endswith((".o_proj.weight", ".down_proj.weight")))
     if name in (PREFIX + "embed_tokens.weight", "lm_head.weight"):
         size[0] = PADDED
-    if name.endswith((".k_proj.weight", ".v_proj.weight")) and tp > 2:
-        rank, tp = rank // (tp // 2), 2
+    if name.endswith((".k_proj.weight", ".v_proj.weight")):
+        copies = _kv_copies(tp)
+        rank, tp = rank // copies, tp // copies
     size[dim] //= tp
     selection = [slice(None), slice(None)]
     selection[dim] = slice(rank * size[dim], min((rank + 1) * size[dim], shape[dim]))
@@ -101,6 +107,12 @@ def separate_projections(model, rank, tp, *, preserve=False):
             names = [f"{PREFIX}layers.{i}.{kind}.{k}_proj.weight" for k in keys]
             shapes = [partition(n, schema[n], rank, tp)[1] for n in names]
             _split_modules(module, fused, [k + "_proj" for k in keys], shapes, preserve=preserve)
+        if rank % _kv_copies(tp):
+            # KV backward assembles identical full gradients within each contiguous group.
+            # Megatron skips shared copies in the norm and clips every optimizer parameter.
+            # Keep TP shard metadata, shared_embedding and DP sync unchanged.
+            layer.self_attention.k_proj.weight.shared = True
+            layer.self_attention.v_proj.weight.shared = True
 
 
 def logical_weights(model):
