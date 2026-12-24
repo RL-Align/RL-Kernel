@@ -296,6 +296,13 @@ def test_each_sample_uses_its_own_positions(device, site):
     ]
     assert _same_bits(apply_rotary(hidden, table, site.heads), torch.cat(alone))
 
+    # In the module, at one batch size: only the samples whose own table changed may change.
+    module = _module(site, device, BF16)
+    right = module(hidden, table)
+    for i in range(2):
+        output = module(hidden, rope.RotaryTable(*(part[[i, i]] for part in table)))
+        assert [_same_bits(*pair) for pair in zip(output, right)] == [i == 0, i == 1]
+
 
 # --- the module ---------------------------------------------------------------------------------
 
