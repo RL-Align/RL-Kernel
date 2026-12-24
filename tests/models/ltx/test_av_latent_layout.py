@@ -226,7 +226,7 @@ def test_row_order_of_released_grid_literals():
 
 
 @on_both_grids
-@pytest.mark.parametrize("fps", [24.0, 30])
+@pytest.mark.parametrize("fps", [24.0, 30, 1000])
 def test_cpu_positions_match_fraction_oracle(grid, fps):
     video, audio = GRIDS[grid]
     actual = video_positions(video, fps, device=CPU)
@@ -294,6 +294,7 @@ REJECTED = {
     "fps-negative": lambda: video_positions(VIDEO, -24.0, device=CPU),
     "fps-bool": lambda: video_positions(VIDEO, True, device=CPU),
     "fps-frame-duration": lambda: video_positions(VIDEO, 1 / 24, device=CPU),
+    "fps-above-range": lambda: video_positions(VIDEO, 1001, device=CPU),
     # In FP32 this would make every time zero.
     "fps-too-large": lambda: video_positions(VIDEO, 1e39, device=CPU),
     "fps-infinite": lambda: video_positions(VIDEO, float("inf"), device=CPU),

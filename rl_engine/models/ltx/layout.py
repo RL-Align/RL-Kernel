@@ -51,7 +51,8 @@ def _check_shape(shape: Sequence[int], axes: str) -> None:
 
 def _check_video_shape(shape: Sequence[int]) -> None:
     _check_shape(shape, "BCFHW")
-    # Frames first or channels last would also pack, into tokens of the wrong width.
+    # Frames first or channels last would also pack, into tokens of the wrong width. This finds
+    # them unless their second size is 1, which looks like a mask.
     _require(
         shape[1] in (VIDEO_CHANNELS, VIDEO_MASK_CHANNELS),
         f"video must have {VIDEO_CHANNELS} channels, or {VIDEO_MASK_CHANNELS} for a mask, "
@@ -80,7 +81,8 @@ def pack_video(latent: torch.Tensor) -> torch.Tensor:
     """Pack ``[B, C, F, H, W]`` into ``[B, F*H*W, C]``. Width changes fastest, then height.
 
     Exchanged F, H and W cannot be detected here, in ``unpack_video`` or in ``video_positions``:
-    every order is a valid grid. The caller must keep them in this order.
+    every order is a valid grid. A latent with size 1 where the channels belong, such as
+    ``[C, 1, F, H, W]``, is taken for a mask. The caller must keep the axes in this order.
     """
     _check_video_shape(latent.shape)
     return latent.flatten(2).transpose(1, 2)
@@ -99,7 +101,10 @@ def unpack_video(tokens: torch.Tensor, shape: Sequence[int]) -> torch.Tensor:
 
 
 def pack_audio(latent: torch.Tensor) -> torch.Tensor:
-    """Pack ``[B, C, T, M]`` into ``[B, T, C*M]``. The mel bin changes fastest."""
+    """Pack ``[B, C, T, M]`` into ``[B, T, C*M]``. The mel bin changes fastest.
+
+    Exchanged T and M cannot be detected when the latent has as many frames as mel bins.
+    """
     _check_audio_shape(latent.shape)
     return latent.transpose(1, 2).flatten(2)
 
@@ -130,7 +135,7 @@ def video_positions(
     Axis 1 is time in seconds, then height and width in pixels. The last axis is ``[start, end)``.
     The first latent frame covers one pixel frame, and every later one covers eight.
 
-    The bits depend on ``device``: CUDA and CPU times can differ by 1 ULP. Positions are a
+    The bits depend on ``device``: CUDA and CPU times can differ in the last bits. Positions are a
     recorded input of the ledger, so a replay or a training call must use the recorded tensor or
     compute it on the same kind of device. Otherwise its digest does not match.
     """
