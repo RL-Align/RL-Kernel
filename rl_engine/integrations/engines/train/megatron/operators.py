@@ -732,12 +732,26 @@ class MegatronLogpOperator:
         if isinstance(hidden, torch.Tensor):
             if self._linear_logp is None:
                 raise RuntimeError("Megatron linear_logp route is not installed")
-            _require_nvidia_cuda(hidden, "linear_logp")
+            if _is_npu_tensor(hidden):
+                if getattr(request, "with_entropy", False):
+                    raise RuntimeError("Ascend fused linear_logp does not compute entropy")
+                if getattr(context, "reuse_local_logits", False) or (
+                    isinstance(logits, torch.Tensor) and logits.numel()
+                ):
+                    raise RuntimeError(
+                        "Ascend fused linear_logp requires unprojected hidden states"
+                    )
+            else:
+                _require_nvidia_cuda(hidden, "linear_logp")
             result = self._provider(request, linear_logp=self._linear_logp)
             self._last_provenance = {
                 "interface": "vime.selected_logprob_provider",
                 "operator": self.backend_id,
-                "actual_backend": self.backend_id,
+                "actual_backend": (
+                    self._linear_logp.provenance["actual_backend"]
+                    if _is_npu_tensor(hidden)
+                    else self.backend_id
+                ),
                 "fallback": False,
                 "runtime_platform": _device_name(hidden),
                 "triton_used": torch.version.hip is not None,

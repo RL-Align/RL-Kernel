@@ -324,6 +324,21 @@ class VLLMIPCWeightUpdateRequestBuilder:
         return _resolve_cuda_device_uuid(device_index)
 
 
+def _synchronize_reload_devices(
+    *,
+    synchronize_npu: bool,
+    synchronize_cuda: bool,
+) -> None:
+    if synchronize_npu:
+        npu = getattr(torch, "npu", None)
+        npu_is_available = getattr(npu, "is_available", None)
+        npu_sync = getattr(npu, "synchronize", None)
+        if callable(npu_is_available) and npu_is_available() and callable(npu_sync):
+            npu_sync()
+    if synchronize_cuda and torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
 class VLLMInProcessWeightReloadAdapter:
     """
     Install a manifest through vLLM's in-process `reload_weights` utility path.
@@ -344,12 +359,14 @@ class VLLMInProcessWeightReloadAdapter:
         target_device: Optional[torch.device | str] = None,
         is_checkpoint_format: bool = True,
         synchronize_cuda: bool = True,
+        synchronize_npu: bool = True,
     ):
         self.engine = engine
         self.target_dtype = target_dtype
         self.target_device = target_device
         self.is_checkpoint_format = bool(is_checkpoint_format)
         self.synchronize_cuda = bool(synchronize_cuda)
+        self.synchronize_npu = bool(synchronize_npu)
         self.active_weight_version: Optional[int] = None
         self.active_update_id: Optional[str] = None
 
@@ -393,8 +410,7 @@ class VLLMInProcessWeightReloadAdapter:
         try:
             reload_weights = self._resolve_reload_weights()
             reload_weights(weights)
-            if self.synchronize_cuda and torch.cuda.is_available():
-                torch.cuda.synchronize()
+            self._synchronize_device()
         except Exception:
             self.active_update_id = None
             raise
@@ -405,6 +421,12 @@ class VLLMInProcessWeightReloadAdapter:
     def release(self, update_id: str) -> None:
         if self.active_update_id == update_id:
             self.active_update_id = None
+
+    def _synchronize_device(self) -> None:
+        _synchronize_reload_devices(
+            synchronize_npu=self.synchronize_npu,
+            synchronize_cuda=self.synchronize_cuda,
+        )
 
     def _resolve_reload_weights(self) -> Any:
         reload_weights = getattr(self.engine, "reload_weights", None)
@@ -453,6 +475,7 @@ class VLLMCheckpointWeightReloadAdapter:
         metadata_key: str = "vllm_weights_path",
         is_checkpoint_format: bool = True,
         synchronize_cuda: bool = True,
+        synchronize_npu: bool = True,
     ):
         self.engine = engine
         self.weights_path = weights_path
@@ -460,6 +483,7 @@ class VLLMCheckpointWeightReloadAdapter:
         self.metadata_key = metadata_key
         self.is_checkpoint_format = bool(is_checkpoint_format)
         self.synchronize_cuda = bool(synchronize_cuda)
+        self.synchronize_npu = bool(synchronize_npu)
         self.active_weight_version: Optional[int] = None
         self.active_update_id: Optional[str] = None
 
@@ -481,8 +505,7 @@ class VLLMCheckpointWeightReloadAdapter:
         try:
             reload_weights = self._resolve_reload_weights()
             reload_weights(weights_path)
-            if self.synchronize_cuda and torch.cuda.is_available():
-                torch.cuda.synchronize()
+            self._synchronize_device()
         except Exception:
             self.active_update_id = None
             raise
@@ -493,6 +516,12 @@ class VLLMCheckpointWeightReloadAdapter:
     def release(self, update_id: str) -> None:
         if self.active_update_id == update_id:
             self.active_update_id = None
+
+    def _synchronize_device(self) -> None:
+        _synchronize_reload_devices(
+            synchronize_npu=self.synchronize_npu,
+            synchronize_cuda=self.synchronize_cuda,
+        )
 
     def _resolve_weights_path(
         self,
@@ -793,7 +822,18 @@ def _tensor_sha256(tensor: torch.Tensor) -> str:
         snapshot = snapshot.cpu()
     if not snapshot.is_contiguous():
         snapshot = snapshot.contiguous()
-    return hashlib.sha256(bytes(snapshot.untyped_storage())).hexdigest()
+    nbytes = snapshot.numel() * snapshot.element_size()
+    if nbytes == 0:
+        return hashlib.sha256(b"").hexdigest()
+    offset = snapshot.storage_offset() * snapshot.element_size()
+    storage = snapshot.untyped_storage()
+    raw = torch.empty(0, dtype=torch.uint8).set_(storage, offset, (nbytes,))
+    try:
+        return hashlib.sha256(memoryview(raw.numpy())).hexdigest()
+    except (ImportError, RuntimeError):
+        if offset != 0 or storage.nbytes() != nbytes:
+            raw = raw.clone()
+        return hashlib.sha256(bytes(raw.untyped_storage())).hexdigest()
 
 
 def _resolve_cuda_device_uuid(device_index: int) -> str:
@@ -1705,10 +1745,40 @@ class SharedMemoryTensorBridge(LocalTensorCopyBridge):
 
     transport = "shared-memory"
 
-    def __init__(self, *, source_worker: str = "local-training", source_rank: int = 0):
+    def __init__(
+        self,
+        *,
+        source_worker: str = "local-training",
+        source_rank: int = 0,
+        stage_npu_to_cpu: bool = False,
+    ):
         super().__init__(source_worker=source_worker, source_rank=source_rank)
+        self.stage_npu_to_cpu = bool(stage_npu_to_cpu)
         self._shared_memory_segments: dict[str, dict[str, shared_memory.SharedMemory]] = {}
         self._owned_shared_memory_update_ids: set[str] = set()
+
+    def _stage_source_tensor(
+        self,
+        name: str,
+        tensor: torch.Tensor,
+    ) -> tuple[torch.Tensor, str]:
+        device_type = getattr(tensor.device, "type", None)
+        if device_type == "cpu":
+            return tensor.detach().contiguous(), "cpu"
+        if device_type == "npu":
+            if not self.stage_npu_to_cpu:
+                raise WeightBridgeUnavailableError(
+                    "SharedMemoryTensorBridge currently supports CPU tensors only. "
+                    f"Tensor {name} is on {tensor.device}. Use "
+                    "AscendSharedMemoryTensorBridge to stage NPU tensors to CPU."
+                )
+            staged = tensor.detach().to(device="cpu", non_blocking=False)
+            return staged.contiguous(), "npu"
+        raise WeightBridgeUnavailableError(
+            "SharedMemoryTensorBridge supports CPU tensors only "
+            + ("(or NPU tensors with NPU->CPU staging). " if self.stage_npu_to_cpu else ". ")
+            + f"Tensor {name} is on {tensor.device}."
+        )
 
     def publish(
         self,
@@ -1778,16 +1848,13 @@ class SharedMemoryTensorBridge(LocalTensorCopyBridge):
         shared_tensors: dict[str, torch.Tensor] = {}
         segments: dict[str, shared_memory.SharedMemory] = {}
         tensor_metadata: dict[str, dict[str, Any]] = {}
+        source_devices: set[str] = set()
         try:
             for name, tensor in model.state_dict().items():
                 if not isinstance(tensor, torch.Tensor):
                     continue
-                if tensor.device.type != "cpu":
-                    raise WeightBridgeUnavailableError(
-                        "SharedMemoryTensorBridge currently supports CPU tensors only. "
-                        f"Tensor {name} is on {tensor.device}."
-                    )
-                snapshot = tensor.detach().contiguous()
+                snapshot, source_device = self._stage_source_tensor(name, tensor)
+                source_devices.add(source_device)
                 storage_offset = int(snapshot.storage_offset())
                 shape = tuple(int(dim) for dim in snapshot.shape)
                 stride = tuple(int(item) for item in snapshot.stride())
@@ -1846,6 +1913,7 @@ class SharedMemoryTensorBridge(LocalTensorCopyBridge):
             {
                 "format": _SHARED_MEMORY_FORMAT,
                 "tensors": tensor_metadata,
+                "source_devices": sorted(source_devices),
             },
         )
 
@@ -1988,6 +2056,55 @@ class SharedMemoryTensorBridge(LocalTensorCopyBridge):
         self._updates[manifest.update_id] = record
         self._shared_memory_segments[manifest.update_id] = segments
         return record
+
+
+class AscendSharedMemoryTensorBridge(SharedMemoryTensorBridge):
+    """
+    Full-state shared-memory bridge for Ascend NPU training -> rollout handoff.
+
+    NPU tensors are staged once to CPU shared memory on publish; rollout
+    import returns CPU aliases that the selected vLLM/Ascend install adapter
+    moves back to the target device.  This avoids CUDA-only VMM/IPC
+    assumptions while keeping the WeightUpdateManifest lifecycle unchanged.
+    """
+
+    platform = "ascend"
+
+    def __init__(self, *, source_worker: str = "local-training", source_rank: int = 0):
+        super().__init__(
+            source_worker=source_worker,
+            source_rank=source_rank,
+            stage_npu_to_cpu=True,
+        )
+
+
+class AscendLocalTensorCopyBridge(LocalTensorCopyBridge):
+    """
+    In-process Ascend clone bridge that stages NPU tensors to CPU snapshots.
+
+    This is intentionally non-zero-copy and intended for local adapter tests
+    or same-process workers; cross-process Ascend handoff uses
+    ``AscendSharedMemoryTensorBridge``.
+    """
+
+    platform = "ascend"
+
+    def _clone_state_dict(self, model: torch.nn.Module) -> dict[str, torch.Tensor]:
+        cloned: dict[str, torch.Tensor] = {}
+        for name, tensor in model.state_dict().items():
+            if not isinstance(tensor, torch.Tensor):
+                continue
+            device_type = getattr(tensor.device, "type", None)
+            if device_type not in {"cpu", "npu"}:
+                raise WeightBridgeUnavailableError(
+                    f"AscendLocalTensorCopyBridge requires CPU or NPU tensors; "
+                    f"tensor {name} is on {tensor.device}."
+                )
+            snapshot = tensor.detach()
+            if device_type == "npu":
+                snapshot = snapshot.to(device="cpu", non_blocking=False)
+            cloned[name] = snapshot.contiguous().clone(memory_format=torch.preserve_format)
+        return cloned
 
 
 class CUDAVMMTensorBridge(LocalTensorCopyBridge):
@@ -2633,7 +2750,14 @@ def make_weight_bridge(
     *,
     source_worker: str = "local-training",
     source_rank: int = 0,
+    platform: str = "auto",
 ) -> WeightBridge:
+    if platform.strip().lower() in {"ascend", "npu"}:
+        return make_ascend_weight_bridge(
+            transport,
+            source_worker=source_worker,
+            source_rank=source_rank,
+        )
     if transport in {"local", "local-clone"}:
         return LocalTensorCopyBridge(
             source_worker=source_worker,
@@ -2659,7 +2783,96 @@ def make_weight_bridge(
     raise WeightBridgeUnavailableError(f"unknown weight bridge transport: {transport}")
 
 
+def make_ascend_weight_bridge(
+    transport: str = "shared-memory",
+    *,
+    source_worker: str = "local-training",
+    source_rank: int = 0,
+) -> WeightBridge:
+    """Create an Ascend-safe full-state weight bridge and fail closed on CUDA paths."""
+
+    normalized = str(transport).strip().lower()
+    if normalized in {"shared-memory", "shm"}:
+        return AscendSharedMemoryTensorBridge(
+            source_worker=source_worker,
+            source_rank=source_rank,
+        )
+    if normalized in {"local", "local-clone"}:
+        return AscendLocalTensorCopyBridge(
+            source_worker=source_worker,
+            source_rank=source_rank,
+        )
+    if normalized in {"cuda-vmm", "cuda-vmm-fd", "cuda-ipc", "ipc"}:
+        raise WeightBridgeUnavailableError(
+            f"weight transport {transport!r} relies on CUDA-only VMM/IPC and is not "
+            "supported on Ascend NPU; use shared-memory or local-clone (full-state "
+            "CPU staging) instead."
+        )
+    if normalized in {"multi-node", "rdma", "nccl-rdma"}:
+        raise WeightBridgeUnavailableError(
+            f"weight transport {transport!r} is not implemented on Ascend; this v1 "
+            "path is single-node full-state over shared-memory/local-clone."
+        )
+    raise WeightBridgeUnavailableError(
+        f"unknown Ascend weight bridge transport: {transport}. Supported Ascend "
+        "transports are shared-memory and local-clone."
+    )
+
+
+def make_ascend_weight_install_adapter(
+    engine: Any,
+    *,
+    mode: str = "in-process-reload",
+    weights_path: Optional[str] = None,
+    weights_path_resolver: Optional[Any] = None,
+    metadata_key: str = "vllm_weights_path",
+    target_dtype: Optional[torch.dtype] = None,
+    target_device: Optional[torch.device | str] = None,
+    is_checkpoint_format: bool = True,
+    synchronize_cuda: bool = False,
+    synchronize_npu: bool = True,
+) -> WeightInstallAdapter:
+    """Select an Ascend-safe vLLM weight install path, rejecting CUDA-only adapters."""
+
+    normalized = str(mode).strip().lower().replace("_", "-")
+    if normalized in {"in-process-reload", "in-process"}:
+        return VLLMInProcessWeightReloadAdapter(
+            engine,
+            target_dtype=target_dtype,
+            target_device=target_device,
+            is_checkpoint_format=is_checkpoint_format,
+            synchronize_cuda=synchronize_cuda,
+            synchronize_npu=synchronize_npu,
+        )
+    if normalized in {"checkpoint-reload", "checkpoint"}:
+        return VLLMCheckpointWeightReloadAdapter(
+            engine,
+            weights_path=weights_path,
+            weights_path_resolver=weights_path_resolver,
+            metadata_key=metadata_key,
+            is_checkpoint_format=is_checkpoint_format,
+            synchronize_cuda=synchronize_cuda,
+            synchronize_npu=synchronize_npu,
+        )
+    if normalized in {
+        "cuda-vmm",
+        "cuda-vmm-external-storage",
+        "cuda-ipc",
+        "ipc",
+    }:
+        raise WeightBridgeUnavailableError(
+            f"weight install adapter {mode!r} relies on CUDA-only VMM/IPC and is not "
+            "supported on Ascend NPU; use in-process-reload or checkpoint-reload."
+        )
+    raise WeightBridgeUnavailableError(
+        f"unknown Ascend weight install adapter mode: {mode}. Supported modes are "
+        "in-process-reload and checkpoint-reload."
+    )
+
+
 __all__ = [
+    "AscendLocalTensorCopyBridge",
+    "AscendSharedMemoryTensorBridge",
     "CUDAVMMTensorBridge",
     "IPCWeightBridge",
     "LocalTensorCopyBridge",
@@ -2680,5 +2893,7 @@ __all__ = [
     "WeightPublisher",
     "WeightUpdateManifest",
     "WeightUpdateRejectedError",
+    "make_ascend_weight_bridge",
+    "make_ascend_weight_install_adapter",
     "make_weight_bridge",
 ]

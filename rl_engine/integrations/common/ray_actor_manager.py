@@ -148,8 +148,85 @@ class RayRolloutWorkerHandle:
     def update_weights(self, manifest: WeightUpdateManifest) -> Any:
         return self._ray.get(self.actor.update_weights.remote(manifest))
 
+    @property
+    def active_weight_version(self) -> Optional[int]:
+        return self._ray.get(self.actor.active_weight_version.remote())
+
+    @property
+    def cache_epoch(self) -> Optional[int]:
+        return self._ray.get(self.actor.cache_epoch.remote())
+
+    @property
+    def update_state(self) -> Optional[str]:
+        return self._ray.get(self.actor.update_state.remote())
+
+    @property
+    def quarantine_reason(self) -> Optional[str]:
+        return self._ray.get(self.actor.quarantine_reason.remote())
+
+    @property
+    def failed_update_reason(self) -> Optional[str]:
+        return self._ray.get(self.actor.failed_update_reason.remote())
+
     def release_weights(self) -> Any:
         return self._ray.get(self.actor.release_weights.remote())
+
+    def begin_weight_update(self, target_version: int, *, timeout: float = 30.0) -> Any:
+        return self._ray.get(
+            self.actor.begin_weight_update.remote(target_version, timeout=timeout)
+        )
+
+    def stage_weight_update(self, manifest: WeightUpdateManifest) -> Any:
+        return self._ray.get(self.actor.stage_weight_update.remote(manifest))
+
+    def activate_weight_update(self, manifest: WeightUpdateManifest) -> Any:
+        return self._ray.get(self.actor.activate_weight_update.remote(manifest))
+
+    def finalize_weight_update(self, manifest: WeightUpdateManifest) -> Any:
+        return self._ray.get(self.actor.finalize_weight_update.remote(manifest))
+
+    def commit_weight_update(self, manifest: WeightUpdateManifest) -> Any:
+        return self._ray.get(self.actor.commit_weight_update.remote(manifest))
+
+    def unfence_weight_update(self, manifest: WeightUpdateManifest) -> Any:
+        return self._ray.get(self.actor.unfence_weight_update.remote(manifest))
+
+    def abort_weight_update(self, reason: str) -> Any:
+        return self._ray.get(self.actor.abort_weight_update.remote(reason))
+
+    def rollback_committed_weight_update(
+        self,
+        manifest: WeightUpdateManifest,
+        reason: str,
+    ) -> Any:
+        return self._ray.get(
+            self.actor.rollback_committed_weight_update.remote(manifest, reason)
+        )
+
+    def quarantine_weight_update(self, reason: str) -> Any:
+        return self._ray.get(self.actor.quarantine_weight_update.remote(reason))
+
+    def force_fence_weight_update(self, reason: str) -> Any:
+        return self._ray.get(self.actor.force_fence_weight_update.remote(reason))
+
+    def recover_from_failed_update(self) -> Any:
+        return self._ray.get(self.actor.recover_from_failed_update.remote())
+
+    def begin_request(
+        self,
+        *,
+        expected_weight_version: Optional[int] = None,
+        request_id: Optional[str] = None,
+    ) -> Any:
+        return self._ray.get(
+            self.actor.begin_request.remote(
+                expected_weight_version=expected_weight_version,
+                request_id=request_id,
+            )
+        )
+
+    def end_request(self, request_id: str) -> Any:
+        return self._ray.get(self.actor.end_request.remote(request_id))
 
 
 class RayTrainingWorkerHandle:
@@ -215,11 +292,77 @@ class _RayWorkerActor:
             return self.worker.release_weights()
         return self.worker.release_weights(update_id)
 
+    def begin_weight_update(self, target_version: int, *, timeout: float = 30.0) -> Any:
+        return self.worker.begin_weight_update(target_version, timeout=timeout)
+
+    def stage_weight_update(self, manifest: WeightUpdateManifest) -> Any:
+        return self.worker.stage_weight_update(manifest)
+
+    def activate_weight_update(self, manifest: WeightUpdateManifest) -> Any:
+        return self.worker.activate_weight_update(manifest)
+
+    def finalize_weight_update(self, manifest: WeightUpdateManifest) -> Any:
+        return self.worker.finalize_weight_update(manifest)
+
+    def commit_weight_update(self, manifest: WeightUpdateManifest) -> Any:
+        return self.worker.commit_weight_update(manifest)
+
+    def unfence_weight_update(self, manifest: WeightUpdateManifest) -> Any:
+        return self.worker.unfence_weight_update(manifest)
+
+    def abort_weight_update(self, reason: str) -> Any:
+        return self.worker.abort_weight_update(reason)
+
+    def rollback_committed_weight_update(
+        self,
+        manifest: WeightUpdateManifest,
+        reason: str,
+    ) -> Any:
+        return self.worker.rollback_committed_weight_update(manifest, reason)
+
+    def quarantine_weight_update(self, reason: str) -> Any:
+        return self.worker.quarantine_weight_update(reason)
+
+    def force_fence_weight_update(self, reason: str) -> Any:
+        return self.worker.force_fence_weight_update(reason)
+
+    def recover_from_failed_update(self) -> Any:
+        return self.worker.recover_from_failed_update()
+
+    def begin_request(
+        self,
+        *,
+        expected_weight_version: Optional[int] = None,
+        request_id: Optional[str] = None,
+    ) -> Any:
+        return self.worker.begin_request(
+            expected_weight_version=expected_weight_version,
+            request_id=request_id,
+        )
+
+    def end_request(self, request_id: str) -> Any:
+        return self.worker.end_request(request_id)
+
     def health_check(self) -> Mapping[str, Any]:
         return {
             "status": "ok",
             "worker_type": type(self.worker).__name__,
         }
+
+    def active_weight_version(self) -> Optional[int]:
+        return getattr(self.worker, "active_weight_version", None)
+
+    def cache_epoch(self) -> Optional[int]:
+        return getattr(self.worker, "cache_epoch", None)
+
+    def update_state(self) -> Optional[str]:
+        return getattr(self.worker, "update_state", None)
+
+    def quarantine_reason(self) -> Optional[str]:
+        return getattr(self.worker, "quarantine_reason", None)
+
+    def failed_update_reason(self) -> Optional[str]:
+        return getattr(self.worker, "failed_update_reason", None)
 
 
 def _load_ray() -> Any:

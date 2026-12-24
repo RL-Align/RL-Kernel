@@ -306,8 +306,8 @@ class DistributedGRPOLossOp:
     op_class = "grpo_loss"
     is_batch_invariant = True
 
-    def __init__(self) -> None:
-        self._logprob = VocabParallelLogprobOp()
+    def __init__(self, *, workspace=None) -> None:
+        self._logprob = VocabParallelLogprobOp(workspace=workspace)
 
     def __call__(self, *args: Any, **kwargs: Any) -> GRPOLossResult:
         return self.apply(*args, **kwargs)
@@ -369,7 +369,7 @@ class DistributedGRPOLossOp:
                     contract=contract.logprob,
                     tp_group=tp_group,
                     num_vocab_tiles=num_vocab_tiles,
-                    validate=False,
+                    validate=self._logprob.workspace is not None,
                 )
             diff = (logp_ref - logp_policy).masked_fill(~active, 0.0)
             if objective.kl_estimator is KLEstimator.K3_UNBIASED:
