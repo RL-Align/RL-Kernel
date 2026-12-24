@@ -101,7 +101,8 @@ def main() -> None:
             t_ms, _ = _measure_fwd_bwd(lambda: run_strict("triton"), iters=iters)
             print(
                 f"{label:<14} {m:>6} {k:>5} {n:>5} | "
-                f"{cb_ms:>9.3f} {q_ms:>9.3f} {q_ms / cb_ms:>6.2f} {t_ms:>9.3f} {t_ms / cb_ms:>6.2f} | "
+                f"{cb_ms:>9.3f} {q_ms:>9.3f} {q_ms / cb_ms:>6.2f} "
+                f"{t_ms:>9.3f} {t_ms / cb_ms:>6.2f} | "
                 f"{cb_mb:>7.1f} {q_mb:>7.1f} {str(eq):>5}"
             )
 
