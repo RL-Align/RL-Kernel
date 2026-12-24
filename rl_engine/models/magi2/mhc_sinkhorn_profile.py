@@ -75,9 +75,7 @@ def mhc_sinkhorn_backend_id(
     return _select_backend_id(profile, backend)
 
 
-def _select_backend_id(
-    profile: StrictBackendProfile, backend: str | None
-) -> str:
+def _select_backend_id(profile: StrictBackendProfile, backend: str | None) -> str:
     approved = profile.approved_backends[MHC_SINKHORN_OPERATOR]
     if backend is None or backend in ("native", "default"):
         return approved[0]
@@ -121,9 +119,7 @@ def mhc_sinkhorn_request(
             f"operator {MHC_SINKHORN_OPERATOR!r}: input_dtype {normalized_input!r} "
             f"is not in approved dtypes {allowed_dtypes}"
         )
-    normalized_compute = (
-        None if compute_dtype is None else normalize_dtype_name(compute_dtype)
-    )
+    normalized_compute = None if compute_dtype is None else normalize_dtype_name(compute_dtype)
     if normalized_compute is not None:
         allowed_compute = profile.approved_compute_dtypes_for(MHC_SINKHORN_OPERATOR)
         if normalized_compute not in allowed_compute:
@@ -192,15 +188,11 @@ def mhc_sinkhorn_readback(
         operator=request.operator,
         requested_backend_id=request.requested_backend_id,
         actual_backend_id=(
-            request.requested_backend_id
-            if actual_backend_id is None
-            else actual_backend_id
+            request.requested_backend_id if actual_backend_id is None else actual_backend_id
         ),
         requested_dtype=request.requested_dtype,
         actual_dtype=(
-            request.requested_dtype
-            if actual_dtype is None
-            else normalize_dtype_name(actual_dtype)
+            request.requested_dtype if actual_dtype is None else normalize_dtype_name(actual_dtype)
         ),
         fallback_triggered=fallback_triggered,
         fallback_approved=fallback_approved,

@@ -14,25 +14,23 @@ from .dsv4_mhc import (
     mhc_pre_backward_cuda,
     mhc_pre_cuda,
 )
-from .magi2_mhc import (
-    BACKEND_ID as MAGI2_BACKEND_ID,
-    PROFILE as MAGI2_PROFILE,
-    mhc_apply_post as magi2_mhc_apply_post,
-    mhc_apply_post_backward_cuda as magi2_mhc_apply_post_backward_cuda,
-    mhc_apply_post_cuda as magi2_mhc_apply_post_cuda,
-    mhc_apply_pre as magi2_mhc_apply_pre,
-    mhc_apply_pre_backward_cuda as magi2_mhc_apply_pre_backward_cuda,
-    mhc_apply_pre_cuda as magi2_mhc_apply_pre_cuda,
-    mhc_post_affine as magi2_mhc_post_affine,
-    mhc_post_affine_backward_cuda as magi2_mhc_post_affine_backward_cuda,
-    mhc_post_affine_cuda as magi2_mhc_post_affine_cuda,
-    mhc_pre_affine as magi2_mhc_pre_affine,
-    mhc_pre_affine_backward_cuda as magi2_mhc_pre_affine_backward_cuda,
-    mhc_pre_affine_cuda as magi2_mhc_pre_affine_cuda,
-    mhc_res_sinkhorn as magi2_mhc_res_sinkhorn,
-    mhc_res_sinkhorn_backward_cuda as magi2_mhc_res_sinkhorn_backward_cuda,
-    mhc_res_sinkhorn_cuda as magi2_mhc_res_sinkhorn_cuda,
-)
+from .magi2_mhc import BACKEND_ID as MAGI2_BACKEND_ID
+from .magi2_mhc import PROFILE as MAGI2_PROFILE
+from .magi2_mhc import mhc_apply_post as magi2_mhc_apply_post
+from .magi2_mhc import mhc_apply_post_backward_cuda as magi2_mhc_apply_post_backward_cuda
+from .magi2_mhc import mhc_apply_post_cuda as magi2_mhc_apply_post_cuda
+from .magi2_mhc import mhc_apply_pre as magi2_mhc_apply_pre
+from .magi2_mhc import mhc_apply_pre_backward_cuda as magi2_mhc_apply_pre_backward_cuda
+from .magi2_mhc import mhc_apply_pre_cuda as magi2_mhc_apply_pre_cuda
+from .magi2_mhc import mhc_post_affine as magi2_mhc_post_affine
+from .magi2_mhc import mhc_post_affine_backward_cuda as magi2_mhc_post_affine_backward_cuda
+from .magi2_mhc import mhc_post_affine_cuda as magi2_mhc_post_affine_cuda
+from .magi2_mhc import mhc_pre_affine as magi2_mhc_pre_affine
+from .magi2_mhc import mhc_pre_affine_backward_cuda as magi2_mhc_pre_affine_backward_cuda
+from .magi2_mhc import mhc_pre_affine_cuda as magi2_mhc_pre_affine_cuda
+from .magi2_mhc import mhc_res_sinkhorn as magi2_mhc_res_sinkhorn
+from .magi2_mhc import mhc_res_sinkhorn_backward_cuda as magi2_mhc_res_sinkhorn_backward_cuda
+from .magi2_mhc import mhc_res_sinkhorn_cuda as magi2_mhc_res_sinkhorn_cuda
 
 __all__ = [
     "PROFILE",

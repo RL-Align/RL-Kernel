@@ -43,9 +43,7 @@ def _runtime(platform: str) -> RuntimeDeterminismReadback:
         deterministic_warn_only=False,
         cudnn_deterministic=True,
         cudnn_benchmark=False,
-        workspace_config=(
-            DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG if platform == "cuda" else ""
-        ),
+        workspace_config=(DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG if platform == "cuda" else ""),
     )
 
 
@@ -100,9 +98,7 @@ def test_request_readback_matches_profile_contract(
         shape=_shape(),
         expected_topology=Magi2Topology(1, 1, 1),
     )
-    expected_profile_id = (
-        CUDA_STRICT_PROFILE_ID if platform == "cuda" else ROCM_STRICT_PROFILE_ID
-    )
+    expected_profile_id = CUDA_STRICT_PROFILE_ID if platform == "cuda" else ROCM_STRICT_PROFILE_ID
     assert report.profile_id == expected_profile_id
     assert report.operators == (readback,)
 

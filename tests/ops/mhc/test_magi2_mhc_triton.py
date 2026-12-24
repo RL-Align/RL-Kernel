@@ -84,7 +84,11 @@ def test_forward_matches_golden(tokens, hidden, dtype):
     _close(hp, g.mhc_pre_affine(raw_p, ap, bp, scale, out_dtype=dtype), dtype)
     _close(hpo, g.mhc_post_affine(raw_o, ao, bo, scale, out_dtype=dtype), dtype)
     _close(hr, g.mhc_res_sinkhorn(raw_r, ar, br, scale, out_dtype=dtype), dtype)
-    _close(out, g.mhc_apply_pre(g.mhc_pre_affine(raw_p, ap, bp, scale, out_dtype=dtype), streams), dtype)
+    _close(
+        out,
+        g.mhc_apply_pre(g.mhc_pre_affine(raw_p, ap, bp, scale, out_dtype=dtype), streams),
+        dtype,
+    )
     _close(
         new,
         g.mhc_apply_post(
@@ -164,9 +168,7 @@ def test_extreme_and_tie_sinkhorn_matches_golden():
     )
     alpha = torch.ones(1, device="cuda")
     bias = torch.zeros(4, 4, device="cuda")
-    d = torch.randn(
-        2, 4, 4, generator=torch.Generator(device="cuda").manual_seed(3), device="cuda"
-    )
+    d = torch.randn(2, 4, 4, generator=torch.Generator(device="cuda").manual_seed(3), device="cuda")
     for iters in (20, 1):
         _close(
             t.mhc_res_sinkhorn_triton(raw, alpha, bias, 1.0, iters=iters, out_dtype=torch.float32),
@@ -197,7 +199,9 @@ def test_autograd_matches_manual_golden():
     dnew = torch.randn(tokens, 4, hidden, generator=gen, device="cuda").to(dtype)
     (out * dy).sum().add((new * dnew).sum()).backward()
 
-    d_streams_pre, d_hpre = g.mhc_apply_pre_backward(dy, g.mhc_pre_affine(raw_p, ap, bp, scale, out_dtype=dtype), streams)
+    d_streams_pre, d_hpre = g.mhc_apply_pre_backward(
+        dy, g.mhc_pre_affine(raw_p, ap, bp, scale, out_dtype=dtype), streams
+    )
     d_out, d_streams_post, d_hpost, d_hres = g.mhc_apply_post_backward(
         dnew,
         streams,
@@ -222,7 +226,11 @@ def test_zero_tokens():
     sub = torch.empty(0, 384, dtype=dtype, device="cuda")
     assert t.mhc_pre_affine_triton(raw_p, alpha, bias, scale, out_dtype=dtype).shape == (0, 4)
     assert t.mhc_post_affine_triton(raw_p, alpha, bias, scale, out_dtype=dtype).shape == (0, 4)
-    assert t.mhc_res_sinkhorn_triton(raw_r, alpha, bias_r, scale, out_dtype=dtype).shape == (0, 4, 4)
+    assert t.mhc_res_sinkhorn_triton(raw_r, alpha, bias_r, scale, out_dtype=dtype).shape == (
+        0,
+        4,
+        4,
+    )
     hp = torch.empty(0, 4, dtype=dtype, device="cuda")
     hpo = torch.empty(0, 4, dtype=dtype, device="cuda")
     hr = torch.empty(0, 4, 4, dtype=dtype, device="cuda")
@@ -251,9 +259,20 @@ def _full_step(scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub,
     draw_o = t.mhc_post_affine_backward_triton(dhpo, raw_o, ao, bo, scale)
     draw_r = t.mhc_res_sinkhorn_backward_triton(dhr, raw_r, ar, br, scale)
     return (
-        hp, hpo, hr, out, new,
-        ds_pre, dhp, dsub, ds_post, dhpo, dhr,
-        draw_p, draw_o, draw_r,
+        hp,
+        hpo,
+        hr,
+        out,
+        new,
+        ds_pre,
+        dhp,
+        dsub,
+        ds_post,
+        dhpo,
+        dhr,
+        draw_p,
+        draw_o,
+        draw_r,
     )
 
 
@@ -286,8 +305,20 @@ def test_full_step_recompute_and_packed_row_bitwise(dtype):
     dy2 = torch.cat([dy[:4], edy, dy[4:]])
     dnew2 = torch.cat([dnew[:4], ednew, dnew[4:]])
     mixed = _full_step(
-        scale, ap, ao, ar, bp, bo, br,
-        raw_p2, raw_o2, raw_r2, streams2, sub2, dy2, dnew2,
+        scale,
+        ap,
+        ao,
+        ar,
+        bp,
+        bo,
+        br,
+        raw_p2,
+        raw_o2,
+        raw_r2,
+        streams2,
+        sub2,
+        dy2,
+        dnew2,
     )
     keep = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10]
     for a, b in zip(base, mixed, strict=True):
@@ -323,14 +354,24 @@ def test_strict_profile_readback_from_triton_execution():
 
     with strict_backend_environment(profile):
         outputs = _full_step(
-            scale, ap, ao, ar, bp, bo, br,
-            raw_p, raw_o, raw_r, streams, sub, dy, dnew,
+            scale,
+            ap,
+            ao,
+            ar,
+            bp,
+            bo,
+            br,
+            raw_p,
+            raw_o,
+            raw_r,
+            streams,
+            sub,
+            dy,
+            dnew,
         )
         hp, hpo, hr, out, new = outputs[:5]
         assert all(x.dtype == dtype for x in (hp, hpo, hr, out, new))
-        readback = mhc_sinkhorn_readback_from_execution(
-            request, hr, actual_backend_id=backend_id
-        )
+        readback = mhc_sinkhorn_readback_from_execution(request, hr, actual_backend_id=backend_id)
         provider = TorchRuntimeReadbackProvider(
             topology=topology,
             operator_readbacks={MHC_SINKHORN_OPERATOR: readback},

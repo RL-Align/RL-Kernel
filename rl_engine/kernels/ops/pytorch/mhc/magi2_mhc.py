@@ -82,9 +82,7 @@ def _check_out_dtype(out_dtype: torch.dtype) -> None:
         raise ValueError(f"out_dtype must be bfloat16 or float32, got {out_dtype}")
 
 
-def _check_affine_inputs(
-    raw: Tensor, alpha: Tensor, bias: Tensor, rank: int, name: str
-) -> None:
+def _check_affine_inputs(raw: Tensor, alpha: Tensor, bias: Tensor, rank: int, name: str) -> None:
     expected_tail = (HC,) if rank == 2 else (HC, HC)
     if raw.ndim != rank or tuple(raw.shape[1:]) != expected_tail:
         raise ValueError(
@@ -98,9 +96,7 @@ def _check_affine_inputs(
     if alpha.dtype != torch.float32 or bias.dtype != torch.float32:
         raise ValueError("alpha and bias must be float32")
     if tuple(bias.shape) != expected_tail:
-        raise ValueError(
-            f"bias must have shape {expected_tail}, got {tuple(bias.shape)}"
-        )
+        raise ValueError(f"bias must have shape {expected_tail}, got {tuple(bias.shape)}")
     if alpha.device != raw.device or bias.device != raw.device:
         raise ValueError("raw, alpha and bias must be on the same device")
 
@@ -109,9 +105,7 @@ def _check_streams(x: Tensor, name: str) -> None:
     if x.ndim != 3 or x.shape[1] != HC:
         raise ValueError(f"{name} must have shape [T, {HC}, H], got {tuple(x.shape)}")
     if x.shape[2] <= 0 or x.shape[2] % 8 != 0:
-        raise ValueError(
-            f"{name} hidden size must be a positive multiple of 8, got {x.shape[2]}"
-        )
+        raise ValueError(f"{name} hidden size must be a positive multiple of 8, got {x.shape[2]}")
     if x.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError(f"{name} must be bfloat16 or float32, got {x.dtype}")
 
@@ -131,9 +125,7 @@ def _check_grad(x: Tensor, shape: tuple[int, ...], name: str) -> None:
         raise ValueError(f"{name} must be bfloat16 or float32, got {x.dtype}")
 
 
-def _affine_logits(
-    raw: Tensor, alpha: Tensor, bias: Tensor, matmul_scale_value: float
-) -> Tensor:
+def _affine_logits(raw: Tensor, alpha: Tensor, bias: Tensor, matmul_scale_value: float) -> Tensor:
     a = alpha.reshape(1).float()
     scale = _c(float(matmul_scale_value), raw)
     return (a * scale) * raw + bias.unsqueeze(0)
@@ -162,9 +154,9 @@ def _sinkhorn_forward(
     mx = h.amax(dim=(-2, -1), keepdim=True)
     m0 = torch.exp(h - mx)
     max_mask = h == mx
-    max_weight = max_mask.to(torch.float32) / max_mask.sum(
-        dim=(-2, -1), keepdim=True
-    ).to(torch.float32)
+    max_weight = max_mask.to(torch.float32) / max_mask.sum(dim=(-2, -1), keepdim=True).to(
+        torch.float32
+    )
     m = m0
     e = _c(float(eps), h)
     steps: list[tuple[str, Tensor, Tensor]] = []
@@ -263,9 +255,7 @@ def mhc_apply_post(
 
 
 # --------------------------------------------------------------------------- backward
-def mhc_apply_pre_backward(
-    dy: Tensor, h_pre: Tensor, streams: Tensor
-) -> tuple[Tensor, Tensor]:
+def mhc_apply_pre_backward(dy: Tensor, h_pre: Tensor, streams: Tensor) -> tuple[Tensor, Tensor]:
     """Returns ``(d_streams [T, 4, H], d_h_pre [T, 4])`` in FP32."""
     _check_streams(streams, "streams")
     t, h = streams.shape[0], streams.shape[2]
@@ -316,10 +306,7 @@ def mhc_apply_post_backward(
 
     d_out = _tree4(*[hp[:, i, None] * d[:, i, :] for i in range(HC)])
     d_streams = torch.stack(
-        [
-            _tree4(*[hr[:, i, j, None] * d[:, i, :] for i in range(HC)])
-            for j in range(HC)
-        ],
+        [_tree4(*[hr[:, i, j, None] * d[:, i, :] for i in range(HC)]) for j in range(HC)],
         dim=1,
     )
     d_hpost = slice_dot(d, out[:, None, :])

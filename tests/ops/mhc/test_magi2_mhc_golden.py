@@ -118,9 +118,7 @@ def _golden_step(x, out_dtype: torch.dtype = torch.float32):
     new_streams = g.mhc_apply_post(x["streams"], x["sub"], hpo, hr)
 
     ds_pre, dhp = g.mhc_apply_pre_backward(x["dy"], hp, x["streams"])
-    dsub, ds_post, dhpo, dhr = g.mhc_apply_post_backward(
-        x["dnew"], x["streams"], x["sub"], hpo, hr
-    )
+    dsub, ds_post, dhpo, dhr = g.mhc_apply_post_backward(x["dnew"], x["streams"], x["sub"], hpo, hr)
     draw_pre = g.mhc_pre_affine_backward(
         dhp, x["raw_pre"], x["alpha_pre"], x["bias_pre"], x["scale"]
     )
@@ -158,15 +156,18 @@ def test_forward_matches_fp64_reference(t, h):
         x["raw_res"], x["alpha_res"], x["bias_res"], x["scale"], out_dtype=torch.float32
     )
     _assert_close(
-        hp32, _ref_pre(x["raw_pre"], x["alpha_pre"], x["bias_pre"], x["scale"]),
+        hp32,
+        _ref_pre(x["raw_pre"], x["alpha_pre"], x["bias_pre"], x["scale"]),
         FP32_ELEMENTWISE,
     )
     _assert_close(
-        hpo32, _ref_post(x["raw_post"], x["alpha_post"], x["bias_post"], x["scale"]),
+        hpo32,
+        _ref_post(x["raw_post"], x["alpha_post"], x["bias_post"], x["scale"]),
         FP32_ELEMENTWISE,
     )
     _assert_close(
-        hr32, _ref_sinkhorn(x["raw_res"], x["alpha_res"], x["bias_res"], x["scale"]),
+        hr32,
+        _ref_sinkhorn(x["raw_res"], x["alpha_res"], x["bias_res"], x["scale"]),
         FP32_REDUCTION,
     )
     _assert_close(
@@ -175,9 +176,7 @@ def test_forward_matches_fp64_reference(t, h):
         FP32_REDUCTION,
     )
     new32 = g.mhc_apply_post(x["streams"], x["sub"], hpo32, hr32)
-    _assert_close(
-        new32, _ref_apply_post(x["streams"], x["sub"], hpo32, hr32), FP32_REDUCTION
-    )
+    _assert_close(new32, _ref_apply_post(x["streams"], x["sub"], hpo32, hr32), FP32_REDUCTION)
 
     hp16 = g.mhc_pre_affine(
         x["raw_pre"], x["alpha_pre"], x["bias_pre"], x["scale"], out_dtype=torch.bfloat16
@@ -226,9 +225,7 @@ def test_realistic_alpha_init_and_raw_rms():
 @pytest.mark.parametrize("t,h", [(3, 128), (7, 3072)])
 def test_apply_pre_backward_matches_fp64(t, h, dtype):
     x = _make_inputs(t, h, seed=t + 2 * h, stream_dtype=dtype)
-    hp = g.mhc_pre_affine(
-        x["raw_pre"], x["alpha_pre"], x["bias_pre"], x["scale"], out_dtype=dtype
-    )
+    hp = g.mhc_pre_affine(x["raw_pre"], x["alpha_pre"], x["bias_pre"], x["scale"], out_dtype=dtype)
     d_streams, d_hpre = g.mhc_apply_pre_backward(x["dy"], hp, x["streams"])
     p = hp.double().requires_grad_(True)
     st = x["streams"].double().requires_grad_(True)
@@ -406,8 +403,7 @@ def test_recompute_and_packed_row_invariance(dtype):
     per_row = {"raw_pre", "raw_post", "raw_res", "streams", "sub", "dy", "dnew"}
     for lo, hi in ((0, 1), (13, 14), (20, 53)):
         part_x = {
-            key: (val[lo:hi].contiguous() if key in per_row else val)
-            for key, val in full_x.items()
+            key: (val[lo:hi].contiguous() if key in per_row else val) for key, val in full_x.items()
         }
         part = _golden_step(part_x, out_dtype=dtype)
         for a, b in zip(full, part):
@@ -427,10 +423,18 @@ def test_recompute_and_packed_row_invariance(dtype):
 def test_extreme_logits_are_finite():
     raw = torch.tensor(
         [
-            [[1000.0, -1000.0, 500.0, 0.0], [-500.0, 0.0, 1000.0, -1000.0],
-             [0.0, 1.0, -1.0, 0.0], [10.0, 10.0, 10.0, 10.0]],
-            [[-1e4, 1e4, 0.0, 3.0], [2.0, -2.0, 4.0, -4.0],
-             [0.0, 0.0, 0.0, 0.0], [7.0, -3.0, 1.0, 2.0]],
+            [
+                [1000.0, -1000.0, 500.0, 0.0],
+                [-500.0, 0.0, 1000.0, -1000.0],
+                [0.0, 1.0, -1.0, 0.0],
+                [10.0, 10.0, 10.0, 10.0],
+            ],
+            [
+                [-1e4, 1e4, 0.0, 3.0],
+                [2.0, -2.0, 4.0, -4.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [7.0, -3.0, 1.0, 2.0],
+            ],
         ],
         dtype=torch.float32,
     )
@@ -467,9 +471,10 @@ def test_zero_tokens():
     assert d_streams.shape == (t, 4, h) and d_hpre.shape == (t, 4)
     out = g.mhc_apply_post_backward(dnew, streams, sub, hpo, hr)
     assert [x.shape for x in out] == [(t, h), (t, 4, h), (t, 4), (t, 4, 4)]
-    assert g.mhc_pre_affine_backward(
-        torch.zeros(t, 4), raw_pre, alpha, bias_pre, scale
-    ).shape == (t, 4)
+    assert g.mhc_pre_affine_backward(torch.zeros(t, 4), raw_pre, alpha, bias_pre, scale).shape == (
+        t,
+        4,
+    )
     assert g.mhc_res_sinkhorn_backward(
         torch.zeros(t, 4, 4), raw_res, alpha, bias_res, scale
     ).shape == (t, 4, 4)
@@ -496,6 +501,4 @@ def test_rejects_bad_shapes_and_dtypes():
     with pytest.raises(ValueError, match="iters"):
         g.mhc_res_sinkhorn(raw.new_zeros(2, 4, 4), alpha, torch.zeros(4, 4), 0.1, iters=0)
     with pytest.raises(ValueError, match="eps"):
-        g.mhc_res_sinkhorn(
-            raw.new_zeros(2, 4, 4), alpha, torch.zeros(4, 4), 0.1, eps=0.0
-        )
+        g.mhc_res_sinkhorn(raw.new_zeros(2, 4, 4), alpha, torch.zeros(4, 4), 0.1, eps=0.0)

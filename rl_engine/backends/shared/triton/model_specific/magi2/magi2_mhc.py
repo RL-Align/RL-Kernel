@@ -446,9 +446,7 @@ if HAS_TRITON:
             prod = g * mpre
             sums = tl.sum(prod, axis=2)
             den2 = den * den
-            g = tl.div_rn(g, den[:, :, None]) - tl.div_rn(
-                sums[:, :, None], den2[:, :, None]
-            )
+            g = tl.div_rn(g, den[:, :, None]) - tl.div_rn(sums[:, :, None], den2[:, :, None])
             offset = (2 * it) * 16
             mpre = tl.reshape(
                 tl.load(
@@ -462,9 +460,7 @@ if HAS_TRITON:
             prod = g * mpre
             sums = tl.sum(prod, axis=1)
             den2 = den * den
-            g = tl.div_rn(g, den[:, None, :]) - tl.div_rn(
-                sums[:, None, :], den2[:, None, :]
-            )
+            g = tl.div_rn(g, den[:, None, :]) - tl.div_rn(sums[:, None, :], den2[:, None, :])
         gh = g * m0
         row_sums = tl.sum(gh, axis=2)
         total = tl.sum(row_sums, axis=1)
@@ -820,9 +816,7 @@ def mhc_res_sinkhorn_backward_triton(
     t = raw_res.shape[0]
     if t == 0:
         return out
-    steps = torch.empty(
-        (t, 2 * iters, 16), dtype=torch.float32, device=raw_res.device
-    )
+    steps = torch.empty((t, 2 * iters, 16), dtype=torch.float32, device=raw_res.device)
     grid = (triton.cdiv(t, _SINKHORN_BLOCK_T),)
     with torch.cuda.device(raw_res.device):
         _sinkhorn_bwd_save_kernel[grid](
@@ -893,9 +887,7 @@ class MhcPostAffineFunction(torch.autograd.Function):
         raw_post, alpha_post, bias_post = ctx.saved_tensors
         d_hpost = _zeros_if_none(d_hpost, raw_post, (raw_post.shape[0], HC))
         return (
-            mhc_post_affine_backward_triton(
-                d_hpost, raw_post, alpha_post, bias_post, ctx.scale
-            ),
+            mhc_post_affine_backward_triton(d_hpost, raw_post, alpha_post, bias_post, ctx.scale),
             None,
             None,
             None,
@@ -1028,9 +1020,7 @@ def mhc_apply_pre(h_pre: Tensor, streams: Tensor) -> Tensor:
     return MhcApplyPreFunction.apply(h_pre, streams)
 
 
-def mhc_apply_post(
-    streams: Tensor, sublayer_out: Tensor, h_post: Tensor, h_res: Tensor
-) -> Tensor:
+def mhc_apply_post(streams: Tensor, sublayer_out: Tensor, h_post: Tensor, h_res: Tensor) -> Tensor:
     """Autograd Triton sublayer output + four-stream residual mix."""
     _require_triton()
     return MhcApplyPostFunction.apply(streams, sublayer_out, h_post, h_res)

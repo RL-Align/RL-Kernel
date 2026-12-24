@@ -16,12 +16,7 @@ import torch
 from torch import Tensor
 from torch.version import hip as torch_hip
 
-from rl_engine.kernels.ops.pytorch.mhc.magi2_mhc import (
-    HC,
-    POST_MULT,
-    SK_EPS,
-    SK_ITERS,
-)
+from rl_engine.kernels.ops.pytorch.mhc.magi2_mhc import HC, SK_EPS, SK_ITERS
 
 PROFILE = "magi2-mhc-v1"
 BACKEND_ID = "cuda.magi2.mhc_sinkhorn"
@@ -58,9 +53,7 @@ def _bf16_out(out_dtype: torch.dtype) -> bool:
     return out_dtype == torch.bfloat16
 
 
-def _check_affine_inputs(
-    raw: Tensor, alpha: Tensor, bias: Tensor, rank: int, name: str
-) -> None:
+def _check_affine_inputs(raw: Tensor, alpha: Tensor, bias: Tensor, rank: int, name: str) -> None:
     tail = (HC,) if rank == 2 else (HC, HC)
     if raw.ndim != rank or tuple(raw.shape[1:]) != tail:
         raise ValueError(f"{name} must have shape [T, {', '.join(str(x) for x in tail)}]")
@@ -474,9 +467,7 @@ def mhc_apply_pre(h_pre: Tensor, streams: Tensor) -> Tensor:
     return MhcApplyPreFunction.apply(h_pre, streams)
 
 
-def mhc_apply_post(
-    streams: Tensor, sublayer_out: Tensor, h_post: Tensor, h_res: Tensor
-) -> Tensor:
+def mhc_apply_post(streams: Tensor, sublayer_out: Tensor, h_post: Tensor, h_res: Tensor) -> Tensor:
     """Autograd sublayer output + four-stream residual mix."""
     return MhcApplyPostFunction.apply(streams, sublayer_out, h_post, h_res)
 

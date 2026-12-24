@@ -153,12 +153,18 @@ def test_extreme_and_tie_sinkhorn_byte_equal(c):
     alpha = torch.ones(1, device="cuda")
     bias = torch.zeros(4, 4, device="cuda")
     d = torch.randn(2, 4, 4, generator=torch.Generator(device="cuda").manual_seed(3), device="cuda")
-    _same(c.mhc_res_sinkhorn_cuda(raw, alpha, bias, 1.0, out_dtype=torch.float32),
-          g.mhc_res_sinkhorn(raw, alpha, bias, 1.0, out_dtype=torch.float32))
-    _same(c.mhc_res_sinkhorn_cuda(raw, alpha, bias, 1.0, iters=1, out_dtype=torch.float32),
-          g.mhc_res_sinkhorn(raw, alpha, bias, 1.0, iters=1, out_dtype=torch.float32))
-    _same(c.mhc_res_sinkhorn_backward_cuda(d, raw, alpha, bias, 1.0),
-          g.mhc_res_sinkhorn_backward(d, raw, alpha, bias, 1.0))
+    _same(
+        c.mhc_res_sinkhorn_cuda(raw, alpha, bias, 1.0, out_dtype=torch.float32),
+        g.mhc_res_sinkhorn(raw, alpha, bias, 1.0, out_dtype=torch.float32),
+    )
+    _same(
+        c.mhc_res_sinkhorn_cuda(raw, alpha, bias, 1.0, iters=1, out_dtype=torch.float32),
+        g.mhc_res_sinkhorn(raw, alpha, bias, 1.0, iters=1, out_dtype=torch.float32),
+    )
+    _same(
+        c.mhc_res_sinkhorn_backward_cuda(d, raw, alpha, bias, 1.0),
+        g.mhc_res_sinkhorn_backward(d, raw, alpha, bias, 1.0),
+    )
 
 
 def test_batch_invariance_and_recompute(c):
@@ -176,10 +182,12 @@ def test_batch_invariance_and_recompute(c):
     _same(base_new, c.mhc_apply_post_cuda(streams, sub, base_hpo, base_hr))
 
     # Insert an unrelated packed row; every original row must stay bit-identical.
-    extra = torch.randn(1, 4, 384, generator=torch.Generator(device="cuda").manual_seed(8),
-                        device="cuda").to(dtype)
-    extra_sub = torch.randn(1, 384, generator=torch.Generator(device="cuda").manual_seed(9),
-                            device="cuda").to(dtype)
+    extra = torch.randn(
+        1, 4, 384, generator=torch.Generator(device="cuda").manual_seed(8), device="cuda"
+    ).to(dtype)
+    extra_sub = torch.randn(
+        1, 384, generator=torch.Generator(device="cuda").manual_seed(9), device="cuda"
+    ).to(dtype)
     raw_p2 = torch.cat([raw_p[:4], torch.full((1, 4), 99.0, device="cuda"), raw_p[4:]])
     raw_o2 = torch.cat([raw_o[:4], torch.full((1, 4), -99.0, device="cuda"), raw_o[4:]])
     raw_r2 = torch.cat([raw_r[:4], torch.full((1, 4, 4), 77.0, device="cuda"), raw_r[4:]])
@@ -196,8 +204,9 @@ def test_batch_invariance_and_recompute(c):
     _same(c.mhc_apply_post_cuda(streams2, sub2, hpo2, hr2)[keep], base_new)
 
     # Backward packed-row invariance for streams and d_new.
-    dnew = torch.randn(9, 4, 384, generator=torch.Generator(device="cuda").manual_seed(10),
-                       device="cuda").to(dtype)
+    dnew = torch.randn(
+        9, 4, 384, generator=torch.Generator(device="cuda").manual_seed(10), device="cuda"
+    ).to(dtype)
     dnew2 = torch.cat([dnew[:4], torch.randn(1, 4, 384, device="cuda").to(dtype), dnew[4:]])
     got = c.mhc_apply_post_backward_cuda(dnew, streams, sub, base_hpo, base_hr)
     got2 = c.mhc_apply_post_backward_cuda(dnew2, streams2, sub2, hpo2, hr2)
@@ -207,33 +216,39 @@ def test_batch_invariance_and_recompute(c):
     _same(got[3], got2[3][keep])
 
 
-def _full_step(c, scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r,
-               streams, sub, dy, dnew):
+def _full_step(c, scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub, dy, dnew):
     hp = c.mhc_pre_affine_cuda(raw_p, ap, bp, scale, out_dtype=streams.dtype)
     hpo = c.mhc_post_affine_cuda(raw_o, ao, bo, scale, out_dtype=streams.dtype)
     hr = c.mhc_res_sinkhorn_cuda(raw_r, ar, br, scale, out_dtype=streams.dtype)
     out = c.mhc_apply_pre_cuda(hp, streams)
     new = c.mhc_apply_post_cuda(streams, sub, hpo, hr)
     ds_pre, dhp = c.mhc_apply_pre_backward_cuda(dy, hp, streams)
-    dsub, ds_post, dhpo, dhr = c.mhc_apply_post_backward_cuda(
-        dnew, streams, sub, hpo, hr
-    )
+    dsub, ds_post, dhpo, dhr = c.mhc_apply_post_backward_cuda(dnew, streams, sub, hpo, hr)
     draw_p = c.mhc_pre_affine_backward_cuda(dhp, raw_p, ap, bp, scale)
     draw_o = c.mhc_post_affine_backward_cuda(dhpo, raw_o, ao, bo, scale)
     draw_r = c.mhc_res_sinkhorn_backward_cuda(dhr, raw_r, ar, br, scale)
     return (
-        hp, hpo, hr, out, new,
-        ds_pre, dhp, dsub, ds_post, dhpo, dhr,
-        draw_p, draw_o, draw_r,
+        hp,
+        hpo,
+        hr,
+        out,
+        new,
+        ds_pre,
+        dhp,
+        dsub,
+        ds_post,
+        dhpo,
+        dhr,
+        draw_p,
+        draw_o,
+        draw_r,
     )
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_full_step_recompute_and_packed_row_bitwise(c, dtype):
     t, h = 10, 384
-    scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub = _inputs(
-        t, h, dtype, seed=17
-    )
+    scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub = _inputs(t, h, dtype, seed=17)
     gen = torch.Generator(device="cuda").manual_seed(18)
     dy = torch.randn(t, h, generator=gen, device="cuda").to(dtype)
     dnew = torch.randn(t, 4, h, generator=gen, device="cuda").to(dtype)
@@ -257,8 +272,21 @@ def test_full_step_recompute_and_packed_row_bitwise(c, dtype):
     dy2 = torch.cat([dy[:4], edy, dy[4:]])
     dnew2 = torch.cat([dnew[:4], ednew, dnew[4:]])
     mixed = _full_step(
-        c, scale, ap, ao, ar, bp, bo, br,
-        raw_p2, raw_o2, raw_r2, streams2, sub2, dy2, dnew2,
+        c,
+        scale,
+        ap,
+        ao,
+        ar,
+        bp,
+        bo,
+        br,
+        raw_p2,
+        raw_o2,
+        raw_r2,
+        streams2,
+        sub2,
+        dy2,
+        dnew2,
     )
     keep = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10]
     for a, b in zip(base, mixed, strict=True):
@@ -271,9 +299,7 @@ def test_full_step_recompute_and_packed_row_bitwise(c, dtype):
 )
 def test_strict_profile_readback_from_cuda_execution(c):
     t, h, dtype = 4, 384, torch.bfloat16
-    scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub = _inputs(
-        t, h, dtype, seed=20
-    )
+    scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub = _inputs(t, h, dtype, seed=20)
     gen = torch.Generator(device="cuda").manual_seed(21)
     dy = torch.randn(t, h, generator=gen, device="cuda").to(dtype)
     dnew = torch.randn(t, 4, h, generator=gen, device="cuda").to(dtype)
@@ -296,14 +322,25 @@ def test_strict_profile_readback_from_cuda_execution(c):
 
     with strict_backend_environment(profile):
         outputs = _full_step(
-            c, scale, ap, ao, ar, bp, bo, br,
-            raw_p, raw_o, raw_r, streams, sub, dy, dnew,
+            c,
+            scale,
+            ap,
+            ao,
+            ar,
+            bp,
+            bo,
+            br,
+            raw_p,
+            raw_o,
+            raw_r,
+            streams,
+            sub,
+            dy,
+            dnew,
         )
         hp, hpo, hr, out, new = outputs[:5]
         assert all(x.dtype == dtype for x in (hp, hpo, hr, out, new))
-        readback = mhc_sinkhorn_readback_from_execution(
-            request, hr, actual_backend_id=c.BACKEND_ID
-        )
+        readback = mhc_sinkhorn_readback_from_execution(request, hr, actual_backend_id=c.BACKEND_ID)
         provider = TorchRuntimeReadbackProvider(
             topology=topology,
             operator_readbacks={MHC_SINKHORN_OPERATOR: readback},
@@ -324,9 +361,7 @@ def test_strict_profile_readback_from_cuda_execution(c):
 
 def test_autograd_matches_manual_golden(c):
     t, h, dtype = 6, 384, torch.float32
-    scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub = _inputs(
-        t, h, dtype, seed=11
-    )
+    scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub = _inputs(t, h, dtype, seed=11)
     gen = torch.Generator(device="cuda").manual_seed(12)
     dy = torch.randn(t, h, generator=gen, device="cuda")
     dnew = torch.randn(t, 4, h, generator=gen, device="cuda")
@@ -348,9 +383,7 @@ def test_autograd_matches_manual_golden(c):
     hpo_g = g.mhc_post_affine(raw_o, ao, bo, scale, out_dtype=dtype)
     hr_g = g.mhc_res_sinkhorn(raw_r, ar, br, scale, out_dtype=dtype)
     ds_pre, dhp = g.mhc_apply_pre_backward(dy, hp_g, streams)
-    dsub, ds_post, dhpo, dhr = g.mhc_apply_post_backward(
-        dnew, streams, sub, hpo_g, hr_g
-    )
+    dsub, ds_post, dhpo, dhr = g.mhc_apply_post_backward(dnew, streams, sub, hpo_g, hr_g)
     draw_p = g.mhc_pre_affine_backward(dhp, raw_p, ap, bp, scale)
     draw_o = g.mhc_post_affine_backward(dhpo, raw_o, ao, bo, scale)
     draw_r = g.mhc_res_sinkhorn_backward(dhr, raw_r, ar, br, scale)
@@ -367,9 +400,7 @@ def test_autograd_matches_manual_golden(c):
 @pytest.mark.parametrize("t", [0, 1])
 def test_empty_and_single(c, t):
     h, dtype = 8, torch.bfloat16
-    scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub = _inputs(
-        t, h, dtype, seed=13
-    )
+    scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub = _inputs(t, h, dtype, seed=13)
     hp = c.mhc_pre_affine_cuda(raw_p, ap, bp, scale, out_dtype=dtype)
     hpo = c.mhc_post_affine_cuda(raw_o, ao, bo, scale, out_dtype=dtype)
     hr = c.mhc_res_sinkhorn_cuda(raw_r, ar, br, scale, out_dtype=dtype)
@@ -378,26 +409,23 @@ def test_empty_and_single(c, t):
     assert hp.shape == (t, 4) and hr.shape == (t, 4, 4)
     assert out.shape == (t, h) and new.shape == (t, 4, h)
     if t == 0:
-        ds, dhp = c.mhc_apply_pre_backward_cuda(
-            torch.empty(0, h, device="cuda"), hp, streams
-        )
+        ds, dhp = c.mhc_apply_pre_backward_cuda(torch.empty(0, h, device="cuda"), hp, streams)
         assert ds.shape == (0, 4, h) and dhp.shape == (0, 4)
 
 
 def test_rejects_bad_inputs(c):
-    scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub = _inputs(
-        3, 8, torch.bfloat16
-    )
+    scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub = _inputs(3, 8, torch.bfloat16)
     with pytest.raises(ValueError):
         c.mhc_pre_affine_cuda(raw_p, ap, bp, scale, out_dtype=torch.float16)
     bad_streams = torch.empty(3, 4, 7, dtype=torch.bfloat16, device="cuda")
     with pytest.raises(ValueError):
-        c.mhc_apply_pre_cuda(
-            torch.empty(3, 4, dtype=torch.bfloat16, device="cuda"), bad_streams
-        )
+        c.mhc_apply_pre_cuda(torch.empty(3, 4, dtype=torch.bfloat16, device="cuda"), bad_streams)
     with pytest.raises(ValueError):
         c.mhc_res_sinkhorn_cuda(raw_r, ar, br, scale, iters=21)
     with pytest.raises(ValueError):
-        c.mhc_apply_post_cuda(streams, sub.float(), torch.empty(
-            3, 4, dtype=torch.float32, device="cuda"
-        ), torch.empty(3, 4, 4, dtype=torch.float32, device="cuda"))
+        c.mhc_apply_post_cuda(
+            streams,
+            sub.float(),
+            torch.empty(3, 4, dtype=torch.float32, device="cuda"),
+            torch.empty(3, 4, 4, dtype=torch.float32, device="cuda"),
+        )
