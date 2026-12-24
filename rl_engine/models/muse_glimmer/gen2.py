@@ -28,8 +28,15 @@ op this tree does not implement raises instead of running gen 1. Ops:
   same bytes, and its backward is the ``seg8`` one (dX by cuBLASLt no-split-K, F2's own
   backward), never fixed-leaf. Adapted q/k/v (LoRA) also run the composition (the delta is
   added before F2). The fused call reads the row concatenation q | k | v | gate: zero-copy when
-  the four weights are adjacent rows of one buffer, else one cached copy per layer (frozen
-  weights; refreshed when a weight's version or storage changes).
+  the four weights are adjacent rows of one buffer (``MuseWeights`` loads them packed while the op
+  is on: ``pack_layer``); otherwise the call runs the composition (same bytes, no weight copy).
+* ``gateup`` (needs ``seg8``): an MLP whose gate/up carry no adapter runs the strict gate/up +
+  F5 SwiGLU group (``seg8_gateup_swiglu``, gen2/gateup-tail): inference forward by its static
+  route (decode partial-tree / fused split-B / trimmed GEMM + packed F5), bytes equal to
+  ``seg8_linear`` of gate and up + the CUDA F5 SwiGLU; training forward ``gateup_swiglu_train``
+  (same bytes) and its gen-2 backward (packed F5 backward, lane-grouped seg8 dX, any token count;
+  the dW it also computes is discarded: base weights are frozen). Packed ``cat[Wg; Wu]`` as for
+  ``qkvg``; adapted gate/up (LoRA) run the composition.
 """
 
 from __future__ import annotations
@@ -55,7 +62,9 @@ __all__ = [
     "Gen2Op",
     "active_ops",
     "kernel_ids",
+    "gateup_mlp",
     "log_readback",
+    "pack_layer",
     "qkvg_attention_inputs",
     "readback",
     "seg8_dense_linear",
@@ -68,6 +77,7 @@ GEN2_OPS_ENV = "RL_KERNEL_MUSE_GEN2_OPS"
 KNOWN_OPS = ("seg8", "qkvg", "gateup", "resf1", "lora")
 CUBLASLT_DX = "rlkernel.det_gemm.cublaslt_nosplitk.v1"
 QKVG_KERNEL_ID = "rlkernel.gemm.seg8_qkvg_f2_sm90.v1"
+GATEUP_KERNEL_ID = "rlkernel.gemm.seg8_gateup_swiglu_sm90.v1"
 
 
 @dataclass(frozen=True)
@@ -90,6 +100,16 @@ OPS: Mapping[str, Gen2Op] = {
         commit="430612656bb2c11930469641efc90aba824a594b",
         backward=f"dX:{CUBLASLT_DX}",
     ),
+    "gateup": Gen2Op(
+        name="gateup",
+        tag="gateupf5v1",
+        # seg8_fp32_sm90.v1 gate/up GEMM + F5 SwiGLU; dW token-tail rule dw.tokens.zero_pad_to_512.v1.
+        kernel_id=GATEUP_KERNEL_ID,
+        # gen2/gateup-tail a82935e78 (kernel/gateup-swiglu a43c39191 + the any-T dW fix), ported
+        # as its own translation units (namespace seg8gu) onto the seg8 commit above.
+        commit="a82935e7875f95151ea8c34bd4b390b7cc7de4ec",
+        backward="gen2:F5 bwd + seg8 dX lanes (+ dW discarded)",
+    ),
     "qkvg": Gen2Op(
         name="qkvg",
         tag="qkvgf2v1",
@@ -102,7 +122,7 @@ OPS: Mapping[str, Gen2Op] = {
     ),
 }
 # Ops that need another op on (the fallback / training path of ``qkvg`` is ``seg8``'s).
-REQUIRES: Mapping[str, str] = {"qkvg": "seg8"}
+REQUIRES: Mapping[str, str] = {"qkvg": "seg8", "gateup": "seg8"}
 
 
 def active_ops() -> frozenset[str]:
@@ -221,10 +241,28 @@ def seg8_dense_linear(x: Tensor, weight: Tensor) -> Tensor:
 # op qkvg
 # ---------------------------------------------------------------------------------------------
 
-# id(q_proj) -> (q, k, v, gate weak refs, their versions, fused weight); an entry is dropped when
-# its q_proj tensor is freed (weakref callback). Tensors are not hashable by value, so the key is
-# the id and every hit re-checks the four identities.
-_QKVG_CACHE: dict[int, tuple] = {}
+# Row-packed weight groups (``MuseLayerWeights`` attribute names) a fused op reads in place.
+PACKS: Mapping[str, tuple[str, ...]] = {
+    "qkvg": ("q_proj", "k_proj", "v_proj", "gate_proj"),
+    "gateup": ("mlp_gate_proj", "mlp_up_proj"),
+}
+_WARNED: set[str] = set()
+
+
+def pack_layer(parts: dict[str, Tensor], ops: frozenset[str]) -> dict[str, Tensor]:
+    """Load-time layout for the active fused ops: each group of :data:`PACKS` becomes row views of
+    one buffer (bytes unchanged, no second copy kept). Gen 1 (``ops`` empty) is untouched."""
+    for op, names in PACKS.items():
+        if op not in ops or not all(n in parts for n in names):
+            continue
+        ts = [parts[n] for n in names]
+        k = ts[0].shape[1]
+        if any(t.dim() != 2 or t.shape[1] != k or t.dtype != ts[0].dtype or t.device != ts[0].device for t in ts):
+            continue
+        with torch.no_grad():
+            buf = torch.cat(ts, dim=0)
+        parts.update(zip(names, buf.split([t.shape[0] for t in ts], dim=0), strict=True))
+    return parts
 
 
 def _adjacent_rows(parts: tuple[Tensor, ...]) -> Tensor | None:
@@ -244,29 +282,23 @@ def _adjacent_rows(parts: tuple[Tensor, ...]) -> Tensor | None:
     return first.as_strided((rows, k), (k, 1), first.storage_offset())
 
 
-def qkvg_weight(q: Tensor, k: Tensor, v: Tensor, gate: Tensor) -> Tensor:
-    """Row concatenation q | k | v | gate of one layer's frozen projection weights."""
-    parts = (q, k, v, gate)
+def packed_weight(op: str, *parts: Tensor) -> Tensor | None:
+    """The packed weight of ``op`` as a zero-copy view, or ``None`` (not packed: the caller runs
+    the composition, same bytes; warned once per op)."""
     view = _adjacent_rows(parts)
-    if view is not None:
-        return view
-    versions = tuple((p._version, p.data_ptr()) for p in parts)
-    key = id(q)
-    hit = _QKVG_CACHE.get(key)
-    if hit is not None:
-        refs, vers, fused = hit
-        if all(r() is p for r, p in zip(refs, parts, strict=True)) and vers == versions:
-            return fused
-    with torch.no_grad():
-        fused = torch.cat([p.detach() for p in parts], dim=0).contiguous()
-    def _drop(_ref, key=key):
-        entry = _QKVG_CACHE.get(key)
-        if entry is not None and entry[0][0] is _ref:
-            del _QKVG_CACHE[key]
+    if view is None and op not in _WARNED:
+        _WARNED.add(op)
+        logger.warning(
+            "RLK gen2 op=%s: weights are not row-packed (load with the op on); running the "
+            "seg8 composition (same bytes)",
+            op,
+        )
+    return view
 
-    refs = (weakref.ref(q, _drop),) + tuple(weakref.ref(p) for p in parts[1:])
-    _QKVG_CACHE[key] = (refs, versions, fused)
-    return fused
+
+def qkvg_weight(q: Tensor, k: Tensor, v: Tensor, gate: Tensor) -> Tensor | None:
+    """Row concatenation q | k | v | gate of one layer's frozen projection weights (a view)."""
+    return packed_weight("qkvg", q, k, v, gate)
 
 
 def qkvg_applies(u: Tensor, adapted: bool) -> bool:
@@ -287,9 +319,10 @@ def qkvg_attention_inputs(
     *,
     is_local: bool,
     head_dim: int,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+) -> tuple[Tensor, Tensor, Tensor, Tensor] | None:
     """Op ``qkvg``: ``(q, k, v, gate)`` of one attention block from one fused launch, bytes equal
-    to ``seg8_linear`` per projection + ``qknorm_scaled_rope_forward`` (CUDA) on q and k."""
+    to ``seg8_linear`` per projection + ``qknorm_scaled_rope_forward`` (CUDA) on q and k.
+    ``None``: the weights are not row-packed (the caller runs the composition)."""
     from rl_engine.ops.gemm.seg8_qkvg_f2 import seg8_qkvg_f2
 
     if any(w.requires_grad for w in (q_w, k_w, v_w, gate_w)):
@@ -300,6 +333,8 @@ def qkvg_attention_inputs(
     if gate_w.shape[0] != q_w.shape[0]:
         raise ValueError("qkvg: the attention gate must have q's rows")
     w = qkvg_weight(q_w, k_w, v_w, gate_w)
+    if w is None:
+        return None
     x = u if u.is_contiguous() else u.contiguous()
     if is_local and positions is not None and positions.dtype != torch.int64:
         positions = positions.to(torch.int64)
@@ -314,3 +349,61 @@ def qkvg_attention_inputs(
         kv_heads=hk,
     )
     return out.query, out.key, out.value, out.gate
+
+
+# ---------------------------------------------------------------------------------------------
+# op gateup
+# ---------------------------------------------------------------------------------------------
+
+
+class _GateUpFn(torch.autograd.Function):
+    """Training forward ``gateup_swiglu_train`` (bytes of the composition); backward the gen-2
+    gate/up backward (dX; its dW is discarded, base weights are frozen)."""
+
+    @staticmethod
+    def forward(ctx, x, w_gu, wg, wu):
+        from rl_engine.ops.gemm.seg8_gateup_swiglu import gateup_swiglu_train
+
+        wp = {"w_gu": w_gu, "wg": wg, "wu": wu}
+        with torch.no_grad():
+            s, gu = gateup_swiglu_train(x, wp)
+        ctx.save_for_backward(x, gu, w_gu, wg, wu)
+        return s
+
+    @staticmethod
+    def backward(ctx, ds):
+        from rl_engine.ops.gemm.seg8_gateup_swiglu import gateup_swiglu_backward
+
+        x, gu, w_gu, wg, wu = ctx.saved_tensors
+        wp = {"w_gu": w_gu, "wg": wg, "wu": wu}
+        g = ds.reshape(-1, ds.shape[-1])
+        if g.dtype != torch.bfloat16:
+            g = g.to(torch.bfloat16)
+        with torch.no_grad():
+            dx, _dw = gateup_swiglu_backward(g.contiguous(), x, wp, gu, 1)
+        record_backward(
+            "muse_gen2_gateup",
+            kernel_id=GATEUP_KERNEL_ID,
+            impl="muse_gen2_gateup_swiglu_backward",
+            family="cuda",
+        )
+        return dx.reshape(x.shape), None, None, None
+
+
+def gateup_mlp(x: Tensor, w_gate: Tensor, w_up: Tensor) -> Tensor | None:
+    """Op ``gateup``: ``silu(x Wg^T) * (x Wu^T)`` of one un-adapted MLP (BF16 ``[T, N]``), bytes
+    equal to ``seg8_linear`` of gate and up + the CUDA F5 SwiGLU. ``None``: the weights are not
+    row-packed (the caller runs the composition)."""
+    from rl_engine.ops.gemm.seg8_gateup_swiglu import gateup_swiglu
+
+    if w_gate.requires_grad or w_up.requires_grad:
+        raise NotImplementedError("gen-2 op gateup trains no base weight (frozen under LoRA)")
+    w_gu = packed_weight("gateup", w_gate, w_up)
+    if w_gu is None:
+        return None
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _GateUpFn.apply(x, w_gu, w_gate, w_up)
+    with torch.no_grad():
+        return gateup_swiglu(x, {"w_gu": w_gu, "wg": w_gate, "wu": w_up})

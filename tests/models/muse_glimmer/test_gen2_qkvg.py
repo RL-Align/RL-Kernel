@@ -35,6 +35,9 @@ def test_qkvg_needs_seg8(clean_env):
 def test_contract_and_kernel_ids():
     ops = frozenset({"seg8", "qkvg"})
     assert gen2.strict_contract("B", ops) == "B+gen2.seg8v1.qkvgf2v1"
+    assert (
+        gen2.strict_contract("B", ops | {"gateup"}) == "B+gen2.seg8v1.qkvgf2v1.gateupf5v1"
+    )
     assert gen2.kernel_ids(ops) == (
         "muse_glimmer.gen2.seg8[rlkernel.gemm.seg8_fp32_sm90.v1@430612656]",
         "muse_glimmer.gen2.qkvg[rlkernel.gemm.seg8_qkvg_f2_sm90.v1@b4f16ea2c]",
@@ -70,19 +73,47 @@ def test_weight_adjacent_rows_is_a_view():
     assert w.data_ptr() == buf.data_ptr() and w.shape == buf.shape and torch.equal(w, buf)
 
 
-def test_weight_cached_and_refreshed():
+def test_weight_not_packed_runs_composition():
     _, parts = _weights(adjacent=False)
-    w = gen2.qkvg_weight(*parts)
-    assert torch.equal(w, torch.cat(parts))
-    assert gen2.qkvg_weight(*parts) is w  # cached
-    with torch.no_grad():
-        parts[2].add_(1)  # an in-place weight update bumps the version
-    w2 = gen2.qkvg_weight(*parts)
-    assert w2 is not w and torch.equal(w2, torch.cat(parts))
-    # another layer object with the same q tensor but a different k is not served the cache
-    other = (parts[0], parts[1].clone(), parts[2], parts[3])
-    w3 = gen2.qkvg_weight(*other)
-    assert w3 is not w2 and torch.equal(w3, torch.cat(other))
+    assert gen2.qkvg_weight(*parts) is None  # no copy: the caller runs the composition
+    out = gen2.qkvg_attention_inputs(
+        torch.zeros(1, 256, dtype=torch.bfloat16), *parts, None, None, None,
+        is_local=False, head_dim=128,
+    )
+    assert out is None
+
+
+def test_pack_layer_views_same_bytes():
+    g = torch.Generator().manual_seed(1)
+    names = ("q_proj", "k_proj", "v_proj", "gate_proj", "mlp_gate_proj", "mlp_up_proj", "o_proj")
+    rows = (512, 128, 128, 512, 256, 256, 64)
+    parts = {n: torch.randn(r, 256, generator=g).to(torch.bfloat16) for n, r in zip(names, rows)}
+    before = {n: t.clone() for n, t in parts.items()}
+    assert gen2.pack_layer(dict(parts), frozenset()) == parts  # gen 1: untouched
+    packed = gen2.pack_layer(dict(parts), frozenset({"seg8", "qkvg", "gateup"}))
+    for n in names:
+        assert torch.equal(packed[n], before[n]) and packed[n].is_contiguous()
+    assert packed["o_proj"] is parts["o_proj"]
+    w = gen2.qkvg_weight(*(packed[n] for n in names[:4]))
+    assert w is not None and w.data_ptr() == packed["q_proj"].data_ptr()
+    assert torch.equal(w, torch.cat([before[n] for n in names[:4]]))
+    wgu = gen2.packed_weight("gateup", packed["mlp_gate_proj"], packed["mlp_up_proj"])
+    assert wgu is not None and torch.equal(wgu, torch.cat([before["mlp_gate_proj"], before["mlp_up_proj"]]))
+
+
+def test_gateup_needs_seg8(clean_env):
+    clean_env.setenv(gen2.GEN2_ENV, "1")
+    clean_env.setenv(gen2.GEN2_OPS_ENV, "gateup")
+    with pytest.raises(ValueError, match="needs op 'seg8'"):
+        gen2.active_ops()
+    clean_env.setenv(gen2.GEN2_OPS_ENV, "seg8,gateup")
+    assert gen2.active_ops() == frozenset({"seg8", "gateup"})
+
+
+def test_gateup_trainable_weight_refused():
+    w = torch.zeros(256, 256, dtype=torch.bfloat16, requires_grad=True)
+    with pytest.raises(NotImplementedError):
+        gen2.gateup_mlp(torch.zeros(1, 256, dtype=torch.bfloat16), w, w.detach())
 
 
 def test_applies_only_without_adapter_and_gradient():

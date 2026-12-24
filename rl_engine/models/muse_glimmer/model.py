@@ -365,10 +365,13 @@ class MuseWeights:
             t = t.detach()
             return (t if device is None else t.to(device)).contiguous()
 
+        ops = gen2.active_ops()
         layers = []
         for i in range(config.num_layers):
             base = f"{_PREFIX}layers.{i}."
             parts = {attr: load(base + suffix) for attr, suffix in _LAYER_NAMES.items()}
+            if ops:
+                parts = gen2.pack_layer(parts, ops)  # fused gen-2 ops read packed rows
             layers.append(parts)
         built = []
         for i, parts in enumerate(layers):
@@ -486,8 +489,9 @@ class MuseKernels:
             raise ValueError(f"rope_length must be in [1, {config.max_context}]")
         cos, sin = rope_table_for(backend, length, device=device)
         ops = gen2.active_ops()
-        if "qkvg" in ops and backend != "cuda":
-            raise ValueError(f"gen-2 op qkvg fuses the CUDA F2 epilogue; backend {backend!r}")
+        for op in ("qkvg", "gateup"):
+            if op in ops and backend != "cuda":
+                raise ValueError(f"gen-2 op {op} fuses the CUDA epilogue; backend {backend!r}")
         return cls(
             config=config,
             backend=cast(Backend, backend),
@@ -543,7 +547,7 @@ def attention_inputs(
         )
         if gen2.qkvg_applies(u, adapted):
             # Gen-2 op qkvg: one fused launch, the same bytes as the seg8 composition below.
-            return gen2.qkvg_attention_inputs(
+            fused = gen2.qkvg_attention_inputs(
                 u,
                 w_i.q_proj,
                 w_i.k_proj,
@@ -555,6 +559,8 @@ def attention_inputs(
                 is_local=w_i.kind == SLIDING_ATTENTION,
                 head_dim=d,
             )
+            if fused is not None:
+                return fused
     q = _linear(u, w_i.q_proj, be, _factors(lora_i, "self_attn.q_proj"), tp, ops).view(t, -1, d)
     k = _linear(u, w_i.k_proj, be, _factors(lora_i, "self_attn.k_proj"), tp, ops).view(t, -1, d)
     v = _linear(u, w_i.v_proj, be, _factors(lora_i, "self_attn.v_proj"), tp, ops).view(t, -1, d)
@@ -627,6 +633,13 @@ def gated_mlp(
     """gate/up projections (with adapters) and F5 SwiGLU (the down projection closes the
     layer)."""
     be, ops = kernels.backend, kernels.gen2
+    if "gateup" in ops and all(
+        _factors(lora_i, n) is None for n in ("mlp.gate_proj", "mlp.up_proj")
+    ):
+        # Gen-2 op gateup: the strict gate/up + F5 group, the same bytes as the composition below.
+        fused = gen2.gateup_mlp(u, w_i.mlp_gate_proj, w_i.mlp_up_proj)
+        if fused is not None:
+            return fused
     gate = _linear(u, w_i.mlp_gate_proj, be, _factors(lora_i, "mlp.gate_proj"), tp, ops)
     up = _linear(u, w_i.mlp_up_proj, be, _factors(lora_i, "mlp.up_proj"), tp, ops)
     return swiglu(gate, up, backend=be)

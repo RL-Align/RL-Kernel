@@ -289,6 +289,28 @@ bool seg8_gemm_sm90_compiled();
 torch::Tensor seg8_gemm_sm90(torch::Tensor a, torch::Tensor w, int64_t segments, int64_t per_cta,
                              bool out_fp32, int64_t cluster_n, int64_t max_ctas, bool fused_fold);
 torch::Tensor seg8_gemm_probe_sm90(torch::Tensor a, torch::Tensor w, int64_t segments);
+// gen-2 op gateup: gate/up + F5 SwiGLU on seg8_fp32_sm90.v1 (seg8_gateup_gemm_sm90.cu, namespace
+// seg8gu, from gen2/gateup-tail a82935e78)
+torch::Tensor seg8_gemm_sm90_mn(torch::Tensor a, torch::Tensor w, bool a_mn, bool b_mn,
+                                int64_t segments, int64_t per_cta, bool out_fp32,
+                                int64_t cluster_n, int64_t cluster_m, int64_t max_ctas,
+                                int64_t k_total);
+torch::Tensor seg8_gemm_sm90_trim(torch::Tensor a, torch::Tensor w, bool a_mn, bool b_mn,
+                                  int64_t segments, int64_t per_cta, bool out_fp32,
+                                  int64_t cluster_n, int64_t k_total);
+torch::Tensor seg8_gemm_probe_sm90(torch::Tensor a, torch::Tensor w, int64_t segments);
+torch::Tensor seg8_gemm_sm90_mn_lanes(torch::Tensor a, torch::Tensor w, bool a_mn, bool b_mn,
+                                      int64_t lanes, int64_t seg_per_lane, bool combine,
+                                      int64_t cluster_n, int64_t cluster_m, bool trim);
+// Fused gate/up GEMM + F5 SwiGLU epilogue on seg8_fp32_sm90.v1 (packed w_gu read in place)
+std::vector<torch::Tensor> seg8_gateup_swiglu_sm90(torch::Tensor x, torch::Tensor w_gu,
+                                                   int64_t per_cta, bool train, int64_t cluster_n,
+                                                   int64_t max_ctas);
+torch::Tensor seg8_gemm_sm90_partials(torch::Tensor a, torch::Tensor w, int64_t segments,
+                                      int64_t per_cta, int64_t cluster_n, int64_t max_ctas,
+                                      int64_t cluster_m);
+// strict gate/up + F5 SwiGLU decode tail (csrc/cuda/gemm/seg8_gateup_swiglu_sm90.cu)
+torch::Tensor seg8_tree_combine_swiglu_sm90(torch::Tensor part);
 // Fused q|k|v|gate projection + F2 epilogue on seg8_fp32_sm90.v1 (seg8_qkvg_f2_sm90.cu, gen-2 op qkvg)
 std::vector<torch::Tensor> seg8_qkvg_f2_sm90(torch::Tensor h, torch::Tensor w,
                                              c10::optional<torch::Tensor> positions,
@@ -308,6 +330,10 @@ std::vector<torch::Tensor> swiglu_backward_cuda(
     torch::Tensor up);
 torch::Tensor swiglu_packed_forward_cuda(torch::Tensor gate_up);
 std::vector<torch::Tensor> swiglu_packed_backward_cuda(
+    torch::Tensor dy,
+    torch::Tensor gate_up);
+torch::Tensor swiglu_packed_forward_vec_cuda(torch::Tensor gate_up);
+torch::Tensor swiglu_packed_backward_dgu_vec_cuda(
     torch::Tensor dy,
     torch::Tensor gate_up);
 
@@ -649,6 +675,16 @@ std::vector<torch::Tensor> swiglu_packed_backward(
     torch::Tensor dy,
     torch::Tensor gate_up) {
   return swiglu_packed_backward_cuda(dy, gate_up);
+}
+
+torch::Tensor swiglu_packed_forward_vec(torch::Tensor gate_up) {
+  return swiglu_packed_forward_vec_cuda(gate_up);
+}
+
+torch::Tensor swiglu_packed_backward_dgu_vec(
+    torch::Tensor dy,
+    torch::Tensor gate_up) {
+  return swiglu_packed_backward_dgu_vec_cuda(dy, gate_up);
 }
 
 // Deterministic standard-softmax attention (issue #147)
@@ -1260,6 +1296,41 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("is_local"), py::arg("q_heads"), py::arg("kv_heads"), py::arg("per_cta"),
           py::arg("cluster_n"), py::arg("tail_groups") = 0, py::arg("tail_z") = 1,
           py::arg("max_ctas") = -1);
+    m.def("seg8_gemm_sm90_mn", &seg8_gemm_sm90_mn,
+          "seg8_fp32_sm90.v1 with MN-major (transposed) operands read in place: a [M,K] or [K,M] "
+          "(a_mn), w [K,N] (b_mn); must give the bytes of seg8_gemm_sm90 on the transposed copies",
+          py::arg("a"), py::arg("w"), py::arg("a_mn"), py::arg("b_mn"), py::arg("segments"),
+          py::arg("per_cta"), py::arg("out_fp32"), py::arg("cluster_n") = 0,
+          py::arg("cluster_m") = 0, py::arg("max_ctas") = 0, py::arg("k_total") = 0);
+    m.def("seg8_gemm_sm90_trim", &seg8_gemm_sm90_trim,
+          "seg8_fp32_sm90.v1, trimmed fixed-cost instances (cluster_m = 1): modes (a_mn, b_mn) = "
+          "(false, false) w [N,K], (false, true) / (true, true) as seg8_gemm_sm90_mn; must give the "
+          "bytes of the default instances",
+          py::arg("a"), py::arg("w"), py::arg("a_mn"), py::arg("b_mn"), py::arg("segments"),
+          py::arg("per_cta"), py::arg("out_fp32"), py::arg("cluster_n") = 0,
+          py::arg("k_total") = 0);
+    m.def("seg8_gemm_sm90_mn_lanes", &seg8_gemm_sm90_mn_lanes,
+          "seg8_fp32_sm90.v1 MN-major call over `lanes` independent K-blocks side by side (lane l = "
+          "K rows [l K/lanes, (l+1) K/lanes), seg_per_lane contract segments each) in one launch: "
+          "FP32 lane roots [lanes, M, N], or with combine (2 lanes) bf16(root0 + root1); trim: the "
+          "trimmed instances (cluster_m = 1)",
+          py::arg("a"), py::arg("w"), py::arg("a_mn"), py::arg("b_mn"), py::arg("lanes"),
+          py::arg("seg_per_lane"), py::arg("combine"), py::arg("cluster_n") = 0,
+          py::arg("cluster_m") = 0, py::arg("trim") = false);
+    m.def("seg8_gateup_swiglu_sm90", &seg8_gateup_swiglu_sm90,
+          "seg8_fp32_sm90.v1 gate/up GEMM on the packed w_gu = cat[Wg; Wu] with the F5 SwiGLU "
+          "epilogue: [s] or [s, gu] (train)",
+          py::arg("x"), py::arg("w_gu"), py::arg("per_cta"), py::arg("train"),
+          py::arg("cluster_n") = 0, py::arg("max_ctas") = -1);
+    m.def("seg8_gemm_sm90_partials", &seg8_gemm_sm90_partials,
+          "seg8_fp32_sm90.v1: the segments / per_cta FP32 subtree roots [z, M, N] of a @ w^T, "
+          "unfolded, for a fused consumer of the canonical tree top",
+          py::arg("a"), py::arg("w"), py::arg("segments"), py::arg("per_cta"),
+          py::arg("cluster_n") = 0, py::arg("max_ctas") = 0, py::arg("cluster_m") = 0);
+    m.def("seg8_tree_combine_swiglu_sm90", &seg8_tree_combine_swiglu_sm90,
+          "strict gate/up + F5 SwiGLU: s [M, H] from the merged gate/up GEMM's FP32 subtree "
+          "roots [z, M, 2H] (tree top, BF16 gate/up, F5); bytes of swiglu_packed_forward(combine)",
+          py::arg("part"));
 #endif
     // registry RMSNorm
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
@@ -1285,6 +1356,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Batch-invariant SwiGLU forward for [rows, 2 * intermediate]");
     m.def("swiglu_packed_backward", &swiglu_packed_backward,
           "Batch-invariant SwiGLU backward for [rows, 2 * intermediate]");
+    m.def("swiglu_packed_forward_vec", &swiglu_packed_forward_vec,
+          "Vectorized packed SwiGLU forward (bf16, intermediate % 8 == 0); bytes equal "
+          "swiglu_packed_forward");
+    m.def("swiglu_packed_backward_dgu_vec", &swiglu_packed_backward_dgu_vec,
+          "Vectorized packed SwiGLU backward (bf16, intermediate % 8 == 0) with a packed gradient "
+          "d_gate_up [rows, 2 * intermediate]; bytes equal cat(swiglu_packed_backward, dim=1)");
 
     // SM90 fused routed-expert MLP (profile p5-sm90-fused-mlp-v1)
     m.def("fused_shared_expert_fc1_swiglu", &fused_shared_expert_fc1_swiglu,
