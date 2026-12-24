@@ -131,9 +131,9 @@ def _assert_tree_close(
     may use that envelope; the rest must satisfy the contract tolerance.
     """
     out_f, ref_f = out.float(), ref.float()
-    assert torch.isfinite(out_f).all() and torch.isfinite(ref_f).all(), (
-        "NaN/Inf in output or reference; the tolerance checks below would mask it"
-    )
+    assert (
+        torch.isfinite(out_f).all() and torch.isfinite(ref_f).all()
+    ), "NaN/Inf in output or reference; the tolerance checks below would mask it"
     diff = (out_f - ref_f).abs()
     tolerance = _ATOL + _RTOL * ref_f.abs()
     depth = max(0, (num_leaves - 1).bit_length())
