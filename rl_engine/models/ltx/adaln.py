@@ -20,8 +20,8 @@ every gradient that sums over tokens are a *reduction*. The rest is *elementwise
 cosine and sine, the input is the FP32 angle. No tier covers a chain of BF16 roundings, such as the
 whole embedding MLP or the way from sigma to a modulated tensor. So in BF16 each linear of the MLP
 is graded on the tensors that it received. Graded as one operation instead, the MLP's weight
-gradients had up to 1.97 times the allowed error, and those of one dense call, as in the reference,
-up to 1.60 times.
+gradients had up to twice the allowed error, and those of one dense call, as in the reference, up to
+1.6 times.
 
 Two sums in the backward are added in FP32, in a fixed order, and rounded once: over the tokens of a
 modulation row, and over the calls of an embedder. In BF16 both can miss the tier. The first one,
@@ -197,7 +197,8 @@ def _embed_rows(timesteps: torch.Tensor, embedder: TimestepEmbedder) -> tuple[to
 class _PerCall(torch.autograd.Function):
     """One view of a parameter per call, whose backward adds in FP32 in call order.
 
-    Autograd adds the gradients of a tensor that several calls use in the tensor's own dtype.
+    Autograd adds the gradients of a tensor that several calls use in the tensor's own dtype. Unlike
+    autograd, this holds the gradients of all calls until the last one is there.
     """
 
     @staticmethod
@@ -207,9 +208,9 @@ class _PerCall(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx: Any, *gradients: torch.Tensor) -> tuple[torch.Tensor, None]:
-        total = gradients[0].float()
+        total = gradients[0]
         for gradient in gradients[1:]:
-            total = total + gradient
+            total = total.float() + gradient
         return total.to(gradients[0].dtype), None
 
 
