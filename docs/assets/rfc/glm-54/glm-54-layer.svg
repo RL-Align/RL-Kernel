@@ -16,7 +16,7 @@
 .line{fill:none;stroke:#527663;stroke-width:1.75;stroke-linejoin:round}
 .dash{fill:none;stroke:#87a693;stroke-width:1.6;stroke-dasharray:7 6}
 .body{font-size:17px}.small{font-size:15px}.label{font-size:20px}.subtitle{font-size:17px}.green{font-size:19px}.core2{font-size:16px}.core1{font-size:21px}.line{stroke-width:2}.dash{stroke:#527663;stroke-width:2}]]></style><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L0,8 L7.5,4 Z" fill="#527663"/></marker></defs>
-<title>GLM-5.4 — one shared core layer on its second visit</title><desc>The two KV banks feed one softmax. Each visit computes its own MoE routing decisions.</desc><rect width="1600" height="1320" fill="#fff"/>
+<title>GLM-5.4 — shared core layer / numerical boundaries</title><desc>The two KV banks feed one softmax. Each visit computes its own MoE routing decisions.</desc><rect width="1600" height="1320" fill="#fff"/>
 <text class="title" x="72" y="57" text-anchor="start">GLM-5.4 — one shared core layer on its second visit</text>
 <text class="subtitle" x="72" y="89" text-anchor="start">The two KV banks feed one softmax. Each visit computes its own MoE routing decisions.</text>
 <rect class="dashbox" x="532" y="125" width="536" height="70" rx="12"/>
@@ -24,23 +24,23 @@
 <text class="body" x="800" y="180" text-anchor="middle">Physical layer ℓ in 26–53   ·   execution slot ℓ + 28</text>
 <path class="line" d="M800 195V220" marker-end="url(#arrow)"/>
 <rect class="box" x="532" y="222" width="536" height="76" rx="12"/>
-<text class="label" x="800" y="254" text-anchor="middle">RMSNorm and MLA projections</text>
+<text class="label" x="800" y="254" text-anchor="middle">RMSNorm [R] / MLA projections [E]</text>
 <text class="body" x="800" y="280" text-anchor="middle">64 heads   ·   QK 192 + 64   ·   V 256</text>
 <rect class="section" x="104" y="339" width="562" height="254" rx="12"/>
 <rect class="section" x="934" y="339" width="562" height="254" rx="12"/>
 <text class="green" x="385" y="372" text-anchor="middle">Bank A   ·   saved from visit 0</text>
 <text class="green" x="1215" y="372" text-anchor="middle">Bank B   ·   computed on visit 1</text>
 <rect class="dashbox" x="132" y="393" width="506" height="76" rx="12"/>
-<text class="label" x="385" y="425" text-anchor="middle">Selected positions for layer ℓ</text>
+<text class="label" x="385" y="425" text-anchor="middle">Selected positions for layer ℓ [E/N]</text>
 <text class="body" x="385" y="451" text-anchor="middle">Top-2,048 from a 32 × 128 indexer or a prior layer</text>
 <rect class="box" x="132" y="496" width="506" height="76" rx="12"/>
-<text class="label" x="385" y="528" text-anchor="middle">Gather visit 0 KV</text>
+<text class="label" x="385" y="528" text-anchor="middle">Gather visit 0 KV [E]</text>
 <text class="body" x="385" y="554" text-anchor="middle">Use the KV of layer ℓ at those positions</text>
 <rect class="box" x="962" y="393" width="506" height="76" rx="12"/>
 <text class="label" x="1215" y="425" text-anchor="middle">Current layer KV</text>
 <text class="body" x="1215" y="451" text-anchor="middle">Keep visit 1 cache entries separate</text>
 <rect class="box" x="962" y="496" width="506" height="76" rx="12"/>
-<text class="label" x="1215" y="528" text-anchor="middle">128-token causal window</text>
+<text class="label" x="1215" y="528" text-anchor="middle">128-token causal window [N]</text>
 <text class="body" x="1215" y="554" text-anchor="middle">Clip to the current sequence boundary</text>
 <path class="line" d="M385 469V494" marker-end="url(#arrow)"/>
 <path class="line" d="M1215 469V494" marker-end="url(#arrow)"/>
@@ -50,7 +50,7 @@
 <path class="line" d="M385 572V616H551V642" marker-end="url(#arrow)"/>
 <path class="line" d="M1215 572V616H1049V642" marker-end="url(#arrow)"/>
 <rect class="soft" x="340" y="644" width="920" height="88" rx="12"/>
-<text class="label" x="800" y="682" text-anchor="middle">Sparse MLA   ·   one softmax over both banks</text>
+<text class="label" x="800" y="682" text-anchor="middle">Two-bank sparse MLA [N] · one softmax</text>
 <text class="body" x="800" y="708" text-anchor="middle">A position in both banks contributes twice, once with each visit’s KV.</text>
 <path class="line" d="M800 732V754" marker-end="url(#arrow)"/>
 <rect class="box" x="464" y="756" width="672" height="68" rx="12"/>
@@ -62,19 +62,19 @@
 <path class="line" d="M800 906V916H453V939" marker-end="url(#arrow)"/>
 <path class="line" d="M800 916H1147V939" marker-end="url(#arrow)"/>
 <rect class="box" x="158" y="941" width="590" height="114" rx="12"/>
-<text class="label" x="453" y="980" text-anchor="middle">8 of 256 routed experts</text>
+<text class="label" x="453" y="980" text-anchor="middle">8 of 256 routed experts [N]</text>
 <text class="body" x="453" y="1006" text-anchor="middle">FP32 sigmoid scores   ·   bias for selection only</text>
 <text class="body" x="453" y="1029" text-anchor="middle">Normalize selected weights and scale by 2.5</text>
 <rect class="box" x="852" y="941" width="590" height="114" rx="12"/>
-<text class="label" x="1147" y="980" text-anchor="middle">One shared expert</text>
+<text class="label" x="1147" y="980" text-anchor="middle">One shared expert [E]</text>
 <text class="body" x="1147" y="1006" text-anchor="middle">SiLU-gated MLP   ·   intermediate size 2,048</text>
 <text class="body" x="1147" y="1029" text-anchor="middle">The same adapter is used on both visits</text>
 <path class="line" d="M453 1055V1080H1147V1055"/>
 <path class="line" d="M800 1080V1131" marker-end="url(#arrow)"/>
 <rect class="box" x="468" y="1133" width="664" height="60" rx="12"/>
-<text class="label" x="800" y="1169" text-anchor="middle">Combine expert outputs and add the residual</text>
+<text class="label" x="800" y="1169" text-anchor="middle">Ordered top-8 combine [E] + residual</text>
 <path class="line" d="M800 1193V1214" marker-end="url(#arrow)"/>
 <rect class="core" x="526" y="1216" width="548" height="54" rx="12"/>
 <text class="core1" x="800" y="1249" text-anchor="middle">Output hidden states</text>
-<text class="small" x="80" y="1303" text-anchor="start">The damp gate runs once after all 28 core layers. Backward must accumulate gradients from both visits into the same adapter.</text>
+<text class="small" x="80" y="1303" text-anchor="start">[R] Reuse / qualify · [E] Extend · [N] New. Gate runs outside the layer; backward accumulates both visits into one adapter.</text>
 </svg>

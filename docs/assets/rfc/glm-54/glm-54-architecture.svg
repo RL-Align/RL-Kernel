@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1260" viewBox="0 0 1600 1260" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1420" viewBox="0 0 1600 1420" role="img">
 <defs><style><![CDATA[
 .title{font:700 27px Arial,Helvetica,sans-serif;fill:#1f3b2f}
 .subtitle{font:15px Arial,Helvetica,sans-serif;fill:#52655c}
@@ -15,73 +15,4 @@
 .soft{fill:#eaf6ee;stroke:#5c9b77;stroke-width:1.6}
 .line{fill:none;stroke:#527663;stroke-width:1.75;stroke-linejoin:round}
 .dash{fill:none;stroke:#87a693;stroke-width:1.6;stroke-dasharray:7 6}
-.body{font-size:17px}.small{font-size:15px}.label{font-size:20px}.subtitle{font-size:17px}.green{font-size:19px}.core2{font-size:16px}.core1{font-size:21px}.line{stroke-width:2}.dash{stroke:#527663;stroke-width:2}]]></style><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L0,8 L7.5,4 Z" fill="#527663"/></marker></defs>
-<title>GLM-5.4 — RL-Kernel train / rollout consistency map</title><desc>754B MoE  ·  78 physical layers  ·  106 execution slots  ·  Text-only LoRA on BF16 first</desc><rect width="1600" height="1260" fill="#fff"/>
-<text class="title" x="72" y="57" text-anchor="start">GLM-5.4 — RL-Kernel train / rollout consistency map</text>
-<text class="subtitle" x="72" y="89" text-anchor="start">754B MoE  ·  78 physical layers  ·  106 execution slots  ·  Text-only LoRA on BF16 first</text>
-<rect class="dashbox" x="109" y="128" width="382" height="66" rx="12"/>
-<text class="label" x="300" y="155" text-anchor="middle">Text input</text>
-<text class="body" x="300" y="181" text-anchor="middle">Token IDs, positions and packing</text>
-<rect class="box" x="109" y="228" width="382" height="76" rx="12"/>
-<text class="label" x="300" y="260" text-anchor="middle">Token embedding</text>
-<text class="body" x="300" y="286" text-anchor="middle">Vocabulary 154,880  ·  hidden size 6,144</text>
-<rect class="dashbox" x="1109" y="128" width="382" height="66" rx="12"/>
-<text class="label" x="1300" y="155" text-anchor="middle">Image input</text>
-<text class="body" x="1300" y="181" text-anchor="middle">Optional vision path</text>
-<rect class="dashbox" x="1109" y="228" width="382" height="76" rx="12"/>
-<text class="label" x="1300" y="260" text-anchor="middle">Vision encoder and merger</text>
-<text class="body" x="1300" y="286" text-anchor="middle">24 layers  ·  projected image tokens</text>
-<path class="line" d="M300 194V226" marker-end="url(#arrow)"/>
-<path class="dash" d="M1300 194V226" marker-end="url(#arrow)"/>
-<rect class="core" x="498" y="315" width="604" height="76" rx="12"/>
-<text class="core1" x="800" y="347" text-anchor="middle">Logical token stream</text>
-<text class="core2" x="800" y="373" text-anchor="middle">Match token order, positions, masks and policy version</text>
-<path class="line" d="M300 304V353H496" marker-end="url(#arrow)"/>
-<path class="dash" d="M1300 304V353H1104" marker-end="url(#arrow)"/>
-<rect class="section" x="84" y="427" width="1432" height="548" rx="12"/>
-<text class="green" x="800" y="462" text-anchor="middle">GLM-5.4 text decoder     ·     26 + 28 × 2 + 24</text>
-<path class="line" d="M800 391V425" marker-end="url(#arrow)"/>
-<rect class="box" x="446" y="485" width="708" height="76" rx="12"/>
-<text class="label" x="800" y="517" text-anchor="middle">Prelude   ·   layers 0–25</text>
-<text class="body" x="800" y="543" text-anchor="middle">Slots 0–25   ·   3 dense FFNs followed by 23 MoE layers</text>
-<path class="line" d="M800 561V584H422V622" marker-end="url(#arrow)"/>
-<rect class="soft" x="142" y="624" width="560" height="110" rx="12"/>
-<text class="label" x="422" y="661" text-anchor="middle">Core, visit 0   ·   layers 26–53</text>
-<text class="body" x="422" y="687" text-anchor="middle">Slots 26–53   ·   sparse MLA and MoE</text>
-<text class="body" x="422" y="710" text-anchor="middle">Save each layer’s KV and selected positions</text>
-<rect class="soft" x="898" y="624" width="560" height="110" rx="12"/>
-<text class="label" x="1178" y="661" text-anchor="middle">Core, visit 1   ·   layers 26–53</text>
-<text class="body" x="1178" y="687" text-anchor="middle">Slots 54–81   ·   same weights and LoRA adapters</text>
-<text class="body" x="1178" y="710" text-anchor="middle">Use both KV banks and route each token again</text>
-<path class="dash" d="M702 661H896" marker-end="url(#arrow)"/>
-<text class="small" x="800" y="650" text-anchor="middle">KV + indices</text>
-<rect class="box" x="142" y="768" width="560" height="68" rx="12"/>
-<text class="label" x="422" y="796" text-anchor="middle">Damp gate 0</text>
-<text class="body" x="422" y="822" text-anchor="middle">Blend the input and output of visit 0</text>
-<rect class="box" x="898" y="768" width="560" height="68" rx="12"/>
-<text class="label" x="1178" y="796" text-anchor="middle">Damp gate 1</text>
-<text class="body" x="1178" y="822" text-anchor="middle">Blend the input and output of visit 1</text>
-<path class="line" d="M422 734V766" marker-end="url(#arrow)"/>
-<path class="line" d="M1178 734V766" marker-end="url(#arrow)"/>
-<path class="line" d="M702 802H800V712H896" marker-end="url(#arrow)"/>
-<path class="line" d="M1178 836V856H800V876" marker-end="url(#arrow)"/>
-<rect class="box" x="446" y="878" width="708" height="74" rx="12"/>
-<text class="label" x="800" y="909" text-anchor="middle">Coda   ·   layers 54–77</text>
-<text class="body" x="800" y="935" text-anchor="middle">Slots 82–105   ·   24 MoE layers</text>
-<path class="line" d="M800 952V1002" marker-end="url(#arrow)"/>
-<rect class="box" x="500" y="1004" width="600" height="72" rx="12"/>
-<text class="label" x="800" y="1034" text-anchor="middle">Final RMSNorm and LM head</text>
-<text class="body" x="800" y="1060" text-anchor="middle">Vocab-parallel projection and selected-token logprobs</text>
-<path class="line" d="M800 1076V1096H415V1114" marker-end="url(#arrow)"/>
-<path class="line" d="M800 1096H1185V1114" marker-end="url(#arrow)"/>
-<rect class="box" x="150" y="1116" width="530" height="76" rx="12"/>
-<text class="label" x="415" y="1148" text-anchor="middle">SGLang rollout</text>
-<text class="body" x="415" y="1174" text-anchor="middle">Record the score for each generated token</text>
-<rect class="box" x="920" y="1116" width="530" height="76" rx="12"/>
-<text class="label" x="1185" y="1148" text-anchor="middle">Megatron actor</text>
-<text class="body" x="1185" y="1174" text-anchor="middle">Recompute scores on the same tokens and weights</text>
-<path class="line" d="M680 1154H918"/>
-<rect class="core" x="702" y="1129" width="196" height="50" rx="12"/>
-<text class="core1" x="800" y="1160" text-anchor="middle">Bitwise check</text>
-<text class="small" x="80" y="1236" text-anchor="start">WS1 covers fixed-layout parity. WS2 varies batches, packing and parallel layouts. Dashed arrows carry optional image inputs or saved attention state.</text>
-</svg>
+.body{font-size:17px}.small{font-size:15px}.label{font-size:20px}.subtitle{font-size:17px}.green{font-size:19px}.core2{font-size:16px}.core1{font-size:21px}.line{stroke-width:2}.dash{stroke:#527663;stroke-width:2}]]></style><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L0,8 L7.5,4 Z" fill="#527663"/></marker></defs><rect width="1600" height="1420" fill="white"/><text class="title" x="800" y="55" text-anchor="middle">GLM-5.4 — model architecture and RL-Kernel boundaries</text><text class="subtitle" x="800" y="86" text-anchor="middle">754B MoE · 78 physical layers · 106 execution slots · BF16 text LoRA first</text><rect class="dashbox" x="100" y="120" width="420" height="80" rx="12"/><text class="label" x="310" y="150" text-anchor="middle">Text input</text><text class="body" x="310" y="175" text-anchor="middle">Token IDs and positions</text><rect class="dashbox" x="1080" y="120" width="420" height="80" rx="12"/><text class="label" x="1290" y="150" text-anchor="middle">Vision input (P2)</text><text class="body" x="1290" y="175" text-anchor="middle">24-layer encoder and token merge</text><rect class="box" x="100" y="225" width="420" height="80" rx="12"/><text class="label" x="310" y="255" text-anchor="middle">Token embedding [R]</text><text class="body" x="310" y="280" text-anchor="middle">154,880 vocabulary · hidden 6,144</text><path class="line" d="M310 200V225" marker-end="url(#arrow)"/><rect class="core" x="550" y="325" width="500" height="75" rx="12"/><text class="core1" x="800" y="355" text-anchor="middle">Logical token stream</text><text class="core2" x="800" y="380" text-anchor="middle">Same masks, positions and policy version</text><path class="line" d="M310 305V362H550" marker-end="url(#arrow)"/><path class="dash" d="M1290 200V362H1050" marker-end="url(#arrow)"/><rect class="section" x="90" y="430" width="1420" height="690" rx="15"/><text class="green" x="800" y="462" text-anchor="middle">Text decoder · 26 + 28 × 2 + 24 execution slots</text><path class="line" d="M800 400V480" marker-end="url(#arrow)"/><rect class="box" x="490" y="480" width="620" height="75" rx="12"/><text class="label" x="800" y="510" text-anchor="middle">Prelude · layers 0–25</text><text class="body" x="800" y="535" text-anchor="middle">3 dense FFNs + 23 MoE layers</text><path class="line" d="M800 555V580" marker-end="url(#arrow)"/><rect class="soft" x="490" y="580" width="620" height="90" rx="12"/><text class="label" x="800" y="610" text-anchor="middle">Core visit 0 · slots 26–53</text><text class="body" x="800" y="635" text-anchor="middle">Physical layers 26–53 · sparse MLA / MoE</text><text class="body" x="800" y="660" text-anchor="middle">Save per-layer KV and selected indices</text><path class="line" d="M800 670V695" marker-end="url(#arrow)"/><rect class="box" x="490" y="695" width="620" height="75" rx="12"/><text class="label" x="800" y="725" text-anchor="middle">Damp gate 0 [N]</text><text class="body" x="800" y="750" text-anchor="middle">Blend region input and output</text><path class="line" d="M800 770V795" marker-end="url(#arrow)"/><rect class="soft" x="490" y="795" width="620" height="90" rx="12"/><text class="label" x="800" y="825" text-anchor="middle">Core visit 1 · slots 54–81</text><text class="body" x="800" y="850" text-anchor="middle">Same physical layers and LoRA parameters</text><text class="body" x="800" y="875" text-anchor="middle">Two-bank MLA; independent expert routing</text><path class="line" d="M800 885V910" marker-end="url(#arrow)"/><rect class="box" x="490" y="910" width="620" height="75" rx="12"/><text class="label" x="800" y="940" text-anchor="middle">Damp gate 1 [N]</text><text class="body" x="800" y="965" text-anchor="middle">Blend second region input and output</text><path class="line" d="M800 985V1010" marker-end="url(#arrow)"/><rect class="box" x="490" y="1010" width="620" height="75" rx="12"/><text class="label" x="800" y="1040" text-anchor="middle">Coda · layers 54–77</text><text class="body" x="800" y="1065" text-anchor="middle">Slots 82–105 · 24 MoE layers</text><rect class="dashbox" x="125" y="675" width="300" height="100" rx="12"/><text class="label" x="275" y="705" text-anchor="middle">Shared parameters [N]</text><text class="body" x="275" y="730" text-anchor="middle">One 28-layer core</text><text class="body" x="275" y="755" text-anchor="middle">One adapter per target</text><path class="dash" d="M425 700H455V625H490" marker-end="url(#arrow)"/><path class="dash" d="M425 750H455V840H490" marker-end="url(#arrow)"/><rect class="dashbox" x="1175" y="675" width="300" height="100" rx="12"/><text class="label" x="1325" y="705" text-anchor="middle">Visit state [N]</text><text class="body" x="1325" y="730" text-anchor="middle">Saved KV + indices</text><text class="body" x="1325" y="755" text-anchor="middle">Distinct cache identity</text><path class="dash" d="M1110 625H1325V675" marker-end="url(#arrow)"/><path class="dash" d="M1325 775V840H1110" marker-end="url(#arrow)"/><path class="line" d="M800 1085V1140" marker-end="url(#arrow)"/><rect class="box" x="490" y="1140" width="620" height="75" rx="12"/><text class="label" x="800" y="1170" text-anchor="middle">Final norm + LM head [R]</text><text class="body" x="800" y="1195" text-anchor="middle">Selected-token logprob reduction</text><path class="line" d="M800 1215V1240" marker-end="url(#arrow)"/><rect class="core" x="490" y="1240" width="620" height="80" rx="12"/><text class="core1" x="800" y="1270" text-anchor="middle">Independent train / rollout scores</text><text class="core2" x="800" y="1295" text-anchor="middle">Megatron actor vs SGLang rollout</text><text class="green" x="800" y="1350" text-anchor="middle">WS1: fixed layout · WS2: batch, packing and parallel-layout invariance</text><text class="small" x="800" y="1385" text-anchor="middle">[R] Reuse / qualify   [E] Extend   [N] New in RL-Kernel · schematic executed independently by each engine</text></svg>
