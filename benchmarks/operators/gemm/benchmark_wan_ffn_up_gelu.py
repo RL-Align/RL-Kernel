@@ -49,10 +49,13 @@ def _measure_peak_mib(fn) -> float:
 
 
 def main() -> None:
-    print(f"GPU: {torch.cuda.get_device_name(0)} (CC {torch.cuda.get_device_capability(0)})")
+    gpu_name = torch.cuda.get_device_name(0)
+    cc = torch.cuda.get_device_capability(0)
+    sm_tag = f"SM{cc[0]}{cc[1]}"
+    print(f"GPU: {gpu_name} ({sm_tag}, CC {cc})")
     print(f"PyTorch: {torch.__version__}, CUDA: {torch.version.cuda}")
     print(
-        f"{'fixture':<12} {'shape':<20} {'mode':<8} "
+        f"{'fixture':<12} {'shape':<20} {'mode':<8} {'gpu':<7} "
         f"{'native_ms':>10} {'strict_ms':>10} {'ratio':>7} "
         f"{'nat_MiB':>9} {'str_MiB':>9} {'pre_GiB':>8}"
     )
@@ -79,7 +82,7 @@ def main() -> None:
         nat_mem = _measure_peak_mib(native_fwd)
         str_mem = _measure_peak_mib(strict_fwd)
         print(
-            f"{name:<12} {f'{m}x{k}->{n}':<20} {'fwd':<8} "
+            f"{name:<12} {f'{m}x{k}->{n}':<20} {'fwd':<8} {sm_tag:<7} "
             f"{nat_med:10.3f} {str_med:10.3f} {str_med / nat_med:7.3f} "
             f"{nat_mem:9.1f} {str_mem:9.1f} {0.0:8.3f}"
         )
@@ -109,7 +112,7 @@ def main() -> None:
         nat_mem = _measure_peak_mib(native_fwdbwd)
         str_mem = _measure_peak_mib(strict_fwdbwd)
         print(
-            f"{name:<12} {f'{m}x{k}->{n}':<20} {'fwd+bwd':<8} "
+            f"{name:<12} {f'{m}x{k}->{n}':<20} {'fwd+bwd':<8} {sm_tag:<7} "
             f"{nat_med:10.3f} {str_med:10.3f} {str_med / nat_med:7.3f} "
             f"{nat_mem:9.1f} {str_mem:9.1f} {pre_gib:8.3f}"
         )

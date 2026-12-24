@@ -16,6 +16,8 @@ from rl_engine.backends.cuda.gemm.wan_ffn_up_gelu import (
     wan_ffn_up_gelu_backward_fp32,
     wan_gelu_tanh,
 )
+from rl_engine.backends.cuda.gemm.wan_token_linear import gemm as wan_token_gemm
+from rl_engine.backends.cuda.gemm.wan_token_linear import wan_token_linear
 from rl_engine.backends.shared.triton.gemm import wan_ffn_up_gelu as triton_ops
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.reference.gemm.wan_ffn_up_gelu import (
@@ -73,23 +75,44 @@ def test_wan_ffn_up_gelu_accuracy_prerounding_and_backward(k_in, n_out, tokens):
     b = (torch.randn((n_out,), device="cuda", generator=g) * 0.1).bfloat16()
     dy = (torch.randn((tokens, n_out), device="cuda", generator=g) / math.sqrt(n_out)).bfloat16()
 
-    # BF16 path
+    # Separate dy scaled by sqrt(K / M) so RMS(dW) ~ 1 and wrong BF16 dW cannot pass.
+    dy_w = (
+        torch.randn((tokens, n_out), device="cuda", generator=g) * math.sqrt(k_in / tokens)
+    ).bfloat16()
+
+    # BF16 path (dX and db checked with dy; dW checked with dy_w for O(1) RMS).
     x_bf = x.clone().requires_grad_(True)
     w_bf = w.clone().requires_grad_(True)
     b_bf = b.clone().requires_grad_(True)
     y_bf = wan_ffn_up_gelu(x_bf, w_bf, b_bf, out_dtype=torch.bfloat16)
-    dx_bf, dw_bf, db_bf = torch.autograd.grad(y_bf, (x_bf, w_bf, b_bf), dy)
+    dx_bf, _, db_bf = torch.autograd.grad(y_bf, (x_bf, w_bf, b_bf), dy)
 
-    # Pre-rounding FP32 forward and backward (true IEEE FP32, unrounded outputs).
-    y_f32, pre_f32 = triton_ops.ffn_up_gelu_forward(
-        x, w, b, out_dtype=torch.float32, emit_pre=True
-    )
+    w_bf_s = w.clone().requires_grad_(True)
+    y_bf_s = wan_ffn_up_gelu(x, w_bf_s, b, out_dtype=torch.bfloat16)
+    (dw_bf,) = torch.autograd.grad(y_bf_s, (w_bf_s,), dy_w)
+
+    # Pre-rounding FP32 forward and backward (true IEEE FP32 via #1364 triton_ieee_gemm).
+    y_f32, pre_f32 = triton_ops.ffn_up_gelu_forward(x, w, b, out_dtype=torch.float32, emit_pre=True)
     assert pre_f32 is not None
     dx_f32, dw_f32, db_f32 = wan_ffn_up_gelu_backward_fp32(dy.float(), pre_f32, x, w)
     assert db_f32 is not None
 
     # Single-cast parity between BF16 and pre-rounding FP32 forward.
     _assert_bytes(y_bf.detach(), y_f32.bfloat16())
+
+    # Byte parity vs Row 07 (#1364): pre-activation, fused-vs-unfused output, dX, and dW.
+    pre_wtl = wan_token_linear(x, w, b, out_dtype=torch.float32)
+    _assert_bytes(pre_f32, pre_wtl)
+    _assert_bytes(y_bf.detach(), wan_gelu_tanh(pre_wtl, out_dtype=torch.bfloat16))
+    dpre_f32 = triton_ops.gelu_tanh_backward(dy, pre_f32, out_dtype=torch.float32)
+    dpre_bf16 = dpre_f32.to(torch.bfloat16)
+    dx_wtl = wan_token_gemm(dpre_bf16, w, out_dtype=torch.bfloat16)
+    _assert_bytes(dx_bf, dx_wtl)
+    dpre_w_bf16 = triton_ops.gelu_tanh_backward(dy_w, pre_f32, out_dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    dw_wtl = wan_token_gemm(dpre_w_bf16, x, out_dtype=torch.bfloat16, a_t=True)
+    _assert_bytes(dw_bf, dw_wtl)
 
     # Independent FP64 golden.
     x_d = x.double().requires_grad_(True)
@@ -98,6 +121,12 @@ def test_wan_ffn_up_gelu_accuracy_prerounding_and_backward(k_in, n_out, tokens):
     y_ref = wan_ffn_up_gelu_reference_fp64(x_d, w_d, b_d)
     dx_ref, dw_ref, db_ref = torch.autograd.grad(y_ref, (x_d, w_d, b_d), dy.double())
 
+    w_d_s = w.double().requires_grad_(True)
+    y_ref_s = wan_ffn_up_gelu_reference_fp64(x.double(), w_d_s, b.double())
+    (dw_ref_s,) = torch.autograd.grad(y_ref_s, (w_d_s,), dy_w.double())
+    dw_rms = float(dw_ref_s.pow(2).mean().sqrt().item())
+    assert 0.3 <= dw_rms <= 2.0, f"expected RMS(dw_ref) near 1, got {dw_rms:.4f}"
+
     lim_bf16 = _limit("reduction", torch.bfloat16)
     lim_f32 = _limit("reduction", torch.float32)
     lim_bf16_g = _limit("reduction", torch.bfloat16, gradient=True)
@@ -105,12 +134,77 @@ def test_wan_ffn_up_gelu_accuracy_prerounding_and_backward(k_in, n_out, tokens):
 
     torch.testing.assert_close(y_bf.float(), y_ref.float(), atol=lim_bf16.atol, rtol=lim_bf16.rtol)
     torch.testing.assert_close(y_f32, y_ref.float(), atol=lim_f32.atol, rtol=lim_f32.rtol)
-    for actual, ref in ((dx_bf, dx_ref), (dw_bf, dw_ref), (db_bf, db_ref)):
+    for actual, ref in ((dx_bf, dx_ref), (dw_bf, dw_ref_s), (db_bf, db_ref)):
         torch.testing.assert_close(
             actual.float(), ref.float(), atol=lim_bf16_g.atol, rtol=lim_bf16_g.rtol
         )
+    # Negative controls on BF16 dW: zero and negated dW must fail.
+    for bad_dw in (torch.zeros_like(dw_bf), -dw_bf):
+        with pytest.raises(AssertionError):
+            torch.testing.assert_close(
+                bad_dw.float(), dw_ref_s.float(), atol=lim_bf16_g.atol, rtol=lim_bf16_g.rtol
+            )
     for actual, ref in ((dx_f32, dx_ref), (dw_f32, dw_ref), (db_f32, db_ref)):
         torch.testing.assert_close(actual, ref.float(), atol=lim_f32_g.atol, rtol=lim_f32_g.rtol)
+
+    # Rounded-dpre FP32 tier check: dX computed from the BF16-rounded dpre matches
+    # FP64(dpre_bf16 @ W) within the FP32 reduction tier.
+    dx_from_rounded_f32 = wan_token_gemm(dpre_bf16, w, out_dtype=torch.float32)
+    dx_from_rounded_ref = (dpre_bf16.double() @ w.double()).float()
+    torch.testing.assert_close(
+        dx_from_rounded_f32, dx_from_rounded_ref, atol=lim_f32_g.atol, rtol=lim_f32_g.rtol
+    )
+
+
+def test_wan_ffn_up_gelu_real_sequence_length_9360():
+    """Verify Wan 1.3B real sequence length (9,360 tokens, 1,536 -> 8,960)."""
+    tokens, k_in, n_out = 9360, 1536, 8960
+    g = torch.Generator(device="cuda").manual_seed(9360)
+    x = (torch.randn((tokens, k_in), device="cuda", generator=g) / math.sqrt(k_in)).bfloat16()
+    w = torch.randn((n_out, k_in), device="cuda", generator=g).bfloat16()
+    b = (torch.randn((n_out,), device="cuda", generator=g) * 0.1).bfloat16()
+    dy = (torch.randn((tokens, n_out), device="cuda", generator=g) / math.sqrt(n_out)).bfloat16()
+    dy_w = (
+        torch.randn((tokens, n_out), device="cuda", generator=g) * math.sqrt(k_in / tokens)
+    ).bfloat16()
+
+    y_f32, pre_f32 = triton_ops.ffn_up_gelu_forward(x, w, b, out_dtype=torch.float32, emit_pre=True)
+    assert pre_f32 is not None
+    pre_wtl = wan_token_linear(x, w, b, out_dtype=torch.float32)
+    _assert_bytes(pre_f32, pre_wtl)
+
+    y_bf = wan_ffn_up_gelu(x, w, b, out_dtype=torch.bfloat16)
+    _assert_bytes(y_bf, y_f32.bfloat16())
+
+    # Compare FP32 forward and BF16 dX/dW/db against FP64 on the full sequence.
+    lim_f32 = _limit("reduction", torch.float32)
+    lim_bf16_g = _limit("reduction", torch.bfloat16, gradient=True)
+    y_ref = wan_ffn_up_gelu_reference_fp64(x, w, b).float()
+    torch.testing.assert_close(y_f32, y_ref, atol=lim_f32.atol, rtol=lim_f32.rtol)
+
+    x_bf = x.clone().requires_grad_(True)
+    w_bf = w.clone().requires_grad_(True)
+    b_bf = b.clone().requires_grad_(True)
+    y_req = wan_ffn_up_gelu(x_bf, w_bf, b_bf, out_dtype=torch.bfloat16)
+    dx_bf, _, db_bf = torch.autograd.grad(y_req, (x_bf, w_bf, b_bf), dy)
+    w_bf_s = w.clone().requires_grad_(True)
+    y_req_s = wan_ffn_up_gelu(x, w_bf_s, b, out_dtype=torch.bfloat16)
+    (dw_bf,) = torch.autograd.grad(y_req_s, (w_bf_s,), dy_w)
+
+    # FP64 reference gradients from the saved pre-activation for memory efficiency.
+    dpre_f32 = triton_ops.gelu_tanh_backward(dy, pre_f32, out_dtype=torch.float32)
+    dpre_w_f32 = triton_ops.gelu_tanh_backward(dy_w, pre_f32, out_dtype=torch.float32)
+    dx_ref = (dpre_f32.double() @ w.double()).float()
+    dw_ref = (dpre_w_f32.double().t() @ x.double()).float()
+    db_ref = dpre_f32.double().sum(dim=0).float()
+
+    torch.testing.assert_close(dx_bf.float(), dx_ref, atol=lim_bf16_g.atol, rtol=lim_bf16_g.rtol)
+    torch.testing.assert_close(dw_bf.float(), dw_ref, atol=lim_bf16_g.atol, rtol=lim_bf16_g.rtol)
+    torch.testing.assert_close(db_bf.float(), db_ref, atol=lim_bf16_g.atol, rtol=lim_bf16_g.rtol)
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(
+            torch.zeros_like(dw_bf).float(), dw_ref, atol=lim_bf16_g.atol, rtol=lim_bf16_g.rtol
+        )
 
 
 @pytest.mark.parametrize("k_in,n_out", WAN_FFN_SHAPES)

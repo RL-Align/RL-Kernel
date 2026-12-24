@@ -5,20 +5,22 @@
 
 Prior art:
 - ``#541`` (``@luoyueyuguang``, commit ``4e51cd05``): fused ``mlp_up_gemm_gelu``.
-- ``#1364`` (``@daii-0818``, commit ``ab2bd52f``): Wan token linear & 2-stage
+- ``#1364`` (``@daii-0818``, commit ``599e6d4b``): Wan token linear & 2-stage
   deterministic FP32 bias-gradient reduction.
 
 Every kernel uses pinned tile shapes (no autotuning, no split-K, no atomics):
-- Forward (``_wan_ffn_up_gelu_fwd_kernel``): BF16 tensor-core ``tl.dot`` with
-  FP32 accumulation in ascending K-tile order, FP32 bias add, precise libdevice
-  tanh-approximate GELU in FP32, optional FP32 pre-activation emission from the
-  same pass, and a single cast to ``out_dtype`` (BF16 or FP32).
-- Backward:
-  1. Elementwise ``_wan_gelu_tanh_bwd_kernel`` computes FP32 ``dpre``.
-  2. ``db`` reduces FP32 ``dpre`` with a deterministic 2-stage Triton tree.
-  3. ``dx`` and ``dW`` run ``_wan_det_matmul_kernel`` with pinned tiles and
-     ascending K order (BF16 tensor cores for BF16 mode; ``input_precision="ieee"``
-     TRUE FP32 when ``out_dtype == float32`` for pre-rounding verification).
+- Forward (``_wan_ffn_up_gelu_fwd_kernel``): aligned verbatim with ``#1364``
+  ``CONFIG_BF16`` (``128 x 128 x 64``, ``num_warps=8``, ``num_stages=3``,
+  ``enable_fp_fusion=False``, ``int64`` offsets, ``weight.t()`` operand) so the
+  FP32 pre-activation is bitwise identical to
+  ``wan_token_linear(..., out_dtype=torch.float32)``. Adds bias in FP32, applies
+  precise libdevice tanh-approximate GELU in FP32, optionally emits FP32
+  pre-activation from the same pass, and casts once to ``out_dtype``.
+- Standalone ``gelu_tanh_forward`` and ``gelu_tanh_backward`` elementwise Triton
+  kernels serve both the text-projection GELU and the fused backward VJP.
+- Backward ``dX``, ``dW``, and ``db`` reuse Row 07 (``#1364``) directly in
+  ``rl_engine.backends.cuda.gemm.wan_ffn_up_gelu`` (no duplicate GEMM or
+  bias-reduction kernels here).
 """
 
 from __future__ import annotations
@@ -33,21 +35,8 @@ from triton.language.extra.cuda import libdevice
 KERNEL_ID = "rl_engine.backends.shared.triton.gemm.wan_ffn_up_gelu"
 CONTRACT = "wan-ffn-up-gelu-triton-v1"
 
-# Pinned tile schedule (no autotuning, no split-K).
-_BLOCK_M = 128
-_BLOCK_N = 128
-_BLOCK_K = 32
-_NUM_WARPS = 8
-_NUM_STAGES = 3
-_IEEE_BLOCK_M = 64
-_IEEE_BLOCK_N = 64
-_IEEE_BLOCK_K = 16
-_IEEE_NUM_WARPS = 4
-_IEEE_NUM_STAGES = 2
-
-# Fixed 2-stage bias gradient reduction config.
-_BIAS_ROWS_PER_CTA = 256
-_BIAS_BLOCK_N = 64
+# Pinned tile schedule matching Row 07 (#1364) CONFIG_BF16 (changing any changes bytes).
+CONFIG_BF16 = dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, num_warps=8, num_stages=3)
 
 _SQRT_2_OVER_PI = tl.constexpr(math.sqrt(2.0 / math.pi))
 _GELU_COEFF = tl.constexpr(0.044715)
@@ -78,18 +67,18 @@ def _gelu_tanh_grad_f32(dy, pre):
 
 @triton.jit
 def _wan_ffn_up_gelu_fwd_kernel(
-    x_ptr,
-    w_ptr,
+    a_ptr,
     b_ptr,
+    bias_ptr,
     y_ptr,
     pre_ptr,
-    m_size,
-    n_size,
-    k_size,
-    stride_xm,
-    stride_xk,
-    stride_wn,
-    stride_wk,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
     stride_ym,
     stride_yn,
     stride_pm,
@@ -103,105 +92,41 @@ def _wan_ffn_up_gelu_fwd_kernel(
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask_m = offs_m < m_size
-    mask_n = offs_n < n_size
-
+    om = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    on = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    ok = tl.arange(0, BLOCK_K).to(tl.int64)
+    m_mask = om < M
+    n_mask = on < N
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k0 in range(0, k_size, BLOCK_K):
-        offs_k = k0 + tl.arange(0, BLOCK_K)
-        mask_k = offs_k < k_size
+    for k0 in range(0, K, BLOCK_K):
+        offs_k = k0 + ok
+        k_mask = offs_k < K
         a = tl.load(
-            x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
-            mask=mask_m[:, None] & mask_k[None, :],
+            a_ptr + om[:, None] * stride_am + offs_k[None, :] * stride_ak,
+            mask=m_mask[:, None] & k_mask[None, :],
             other=0.0,
         )
         b = tl.load(
-            w_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk,
-            mask=mask_n[:, None] & mask_k[None, :],
+            b_ptr + offs_k[:, None] * stride_bk + on[None, :] * stride_bn,
+            mask=k_mask[:, None] & n_mask[None, :],
             other=0.0,
         )
-        acc = tl.dot(a, tl.trans(b), acc=acc, out_dtype=tl.float32)
-
+        acc = tl.dot(a, b, acc)
     if HAS_BIAS:
-        bias = tl.load(b_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        bias = tl.load(bias_ptr + on, mask=n_mask, other=0.0).to(tl.float32)
         acc = acc + bias[None, :]
-
     if EMIT_PRE:
         tl.store(
-            pre_ptr + offs_m[:, None] * stride_pm + offs_n[None, :] * stride_pn,
+            pre_ptr + om[:, None] * stride_pm + on[None, :] * stride_pn,
             acc,
-            mask=mask_m[:, None] & mask_n[None, :],
+            mask=m_mask[:, None] & n_mask[None, :],
         )
-
     y = _gelu_tanh_f32(acc)
     out = y if OUT_FP32 else y.to(tl.bfloat16)
     tl.store(
-        y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :] * stride_yn,
+        y_ptr + om[:, None] * stride_ym + on[None, :] * stride_yn,
         out,
-        mask=mask_m[:, None] & mask_n[None, :],
-    )
-
-
-@triton.jit
-def _wan_det_matmul_kernel(
-    a_ptr,
-    b_ptr,
-    c_ptr,
-    m_size,
-    n_size,
-    k_size,
-    stride_am,
-    stride_ak,
-    stride_bk,
-    stride_bn,
-    stride_cm,
-    stride_cn,
-    USE_IEEE: tl.constexpr,
-    OUT_FP32: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """Fixed-order matmul ``C[M, N] = A[M, K] @ B[K, N]`` (no split-K, no atomics)."""
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask_m = offs_m < m_size
-    mask_n = offs_n < n_size
-
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k0 in range(0, k_size, BLOCK_K):
-        offs_k = k0 + tl.arange(0, BLOCK_K)
-        mask_k = offs_k < k_size
-        a = tl.load(
-            a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
-            mask=mask_m[:, None] & mask_k[None, :],
-            other=0.0,
-        )
-        b = tl.load(
-            b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn,
-            mask=mask_k[:, None] & mask_n[None, :],
-            other=0.0,
-        )
-        if USE_IEEE:
-            acc = tl.dot(
-                a.to(tl.float32),
-                b.to(tl.float32),
-                acc=acc,
-                input_precision="ieee",
-                out_dtype=tl.float32,
-            )
-        else:
-            acc = tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16), acc=acc, out_dtype=tl.float32)
-
-    out = acc if OUT_FP32 else acc.to(tl.bfloat16)
-    tl.store(
-        c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
-        out,
-        mask=mask_m[:, None] & mask_n[None, :],
+        mask=m_mask[:, None] & n_mask[None, :],
     )
 
 
@@ -239,50 +164,6 @@ def _wan_gelu_tanh_bwd_kernel(
     tl.store(dpre_ptr + offs, out, mask=mask)
 
 
-@triton.jit
-def _wan_bias_grad_stage1_kernel(
-    dpre_ptr,
-    partial_ptr,
-    m_size,
-    n_size,
-    stride_m,
-    stride_n,
-    ROWS_PER_CTA: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    pid_r = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask_n = offs_n < n_size
-    row_start = pid_r * ROWS_PER_CTA
-    row_end = tl.minimum(row_start + ROWS_PER_CTA, m_size)
-
-    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
-    for row in range(row_start, row_end):
-        vals = tl.load(dpre_ptr + row * stride_m + offs_n * stride_n, mask=mask_n, other=0.0)
-        acc = acc + vals.to(tl.float32)
-    tl.store(partial_ptr + pid_r * n_size + offs_n, acc, mask=mask_n)
-
-
-@triton.jit
-def _wan_bias_grad_stage2_kernel(
-    partial_ptr,
-    db_ptr,
-    num_chunks,
-    n_size,
-    OUT_FP32: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    pid_n = tl.program_id(0)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask_n = offs_n < n_size
-    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
-    for chunk in range(0, num_chunks):
-        acc = acc + tl.load(partial_ptr + chunk * n_size + offs_n, mask=mask_n, other=0.0)
-    out = acc if OUT_FP32 else acc.to(tl.bfloat16)
-    tl.store(db_ptr + offs_n, out, mask=mask_n)
-
-
 def ffn_up_gelu_forward(
     x_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -296,37 +177,53 @@ def ffn_up_gelu_forward(
     n_size = weight.shape[0]
     y = torch.empty((m_size, n_size), device=x_2d.device, dtype=out_dtype)
     pre = (
-        torch.empty((m_size, n_size), device=x_2d.device, dtype=torch.float32)
-        if emit_pre
-        else None
+        torch.empty((m_size, n_size), device=x_2d.device, dtype=torch.float32) if emit_pre else None
     )
-    grid = (triton.cdiv(m_size, _BLOCK_M), triton.cdiv(n_size, _BLOCK_N))
-    _wan_ffn_up_gelu_fwd_kernel[grid](
-        x_2d,
-        weight,
-        bias if bias is not None else weight,
-        y,
-        pre if pre is not None else y,
-        m_size,
-        n_size,
-        k_size,
-        x_2d.stride(0),
-        x_2d.stride(1),
-        weight.stride(0),
-        weight.stride(1),
-        y.stride(0),
-        y.stride(1),
-        pre.stride(0) if pre is not None else 0,
-        pre.stride(1) if pre is not None else 0,
-        HAS_BIAS=bias is not None,
-        EMIT_PRE=emit_pre,
-        OUT_FP32=(out_dtype == torch.float32),
-        BLOCK_M=_BLOCK_M,
-        BLOCK_N=_BLOCK_N,
-        BLOCK_K=_BLOCK_K,
-        num_warps=_NUM_WARPS,
-        num_stages=_NUM_STAGES,
+    if m_size == 0 or n_size == 0:
+        return y, pre
+    if k_size == 0:
+        base = (
+            torch.zeros((m_size, n_size), device=x_2d.device, dtype=torch.float32)
+            if bias is None
+            else bias.to(torch.float32).unsqueeze(0).expand(m_size, n_size).contiguous()
+        )
+        if emit_pre:
+            pre = base
+        y = gelu_tanh_forward(base, out_dtype=out_dtype)
+        return y, pre
+    w_t = weight.t()
+    grid = (
+        triton.cdiv(m_size, CONFIG_BF16["BLOCK_M"]),
+        triton.cdiv(n_size, CONFIG_BF16["BLOCK_N"]),
     )
+    with torch.cuda.device(x_2d.device):
+        _wan_ffn_up_gelu_fwd_kernel[grid](
+            x_2d,
+            w_t,
+            bias if bias is not None else y,
+            y,
+            pre if pre is not None else y,
+            m_size,
+            n_size,
+            k_size,
+            x_2d.stride(0),
+            x_2d.stride(1),
+            w_t.stride(0),
+            w_t.stride(1),
+            y.stride(0),
+            y.stride(1),
+            pre.stride(0) if pre is not None else 0,
+            pre.stride(1) if pre is not None else 0,
+            HAS_BIAS=bias is not None,
+            EMIT_PRE=emit_pre,
+            OUT_FP32=(out_dtype == torch.float32),
+            BLOCK_M=CONFIG_BF16["BLOCK_M"],
+            BLOCK_N=CONFIG_BF16["BLOCK_N"],
+            BLOCK_K=CONFIG_BF16["BLOCK_K"],
+            num_warps=CONFIG_BF16["num_warps"],
+            num_stages=CONFIG_BF16["num_stages"],
+            enable_fp_fusion=False,
+        )
     return y, pre
 
 
@@ -337,14 +234,16 @@ def gelu_tanh_forward(x: torch.Tensor, *, out_dtype: torch.dtype) -> torch.Tenso
     numel = xc.numel()
     if numel == 0:
         return y
-    _wan_gelu_tanh_fwd_kernel[(triton.cdiv(numel, _ELEM_BLOCK),)](
-        xc,
-        y,
-        numel,
-        OUT_FP32=(out_dtype == torch.float32),
-        BLOCK=_ELEM_BLOCK,
-        num_warps=4,
-    )
+    with torch.cuda.device(xc.device):
+        _wan_gelu_tanh_fwd_kernel[(triton.cdiv(numel, _ELEM_BLOCK),)](
+            xc,
+            y,
+            numel,
+            OUT_FP32=(out_dtype == torch.float32),
+            BLOCK=_ELEM_BLOCK,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
     return y
 
 
@@ -361,83 +260,25 @@ def gelu_tanh_backward(
     numel = pre_c.numel()
     if numel == 0:
         return out
-    _wan_gelu_tanh_bwd_kernel[(triton.cdiv(numel, _ELEM_BLOCK),)](
-        dy_c,
-        pre_c,
-        out,
-        numel,
-        OUT_FP32=(out_dtype == torch.float32),
-        BLOCK=_ELEM_BLOCK,
-        num_warps=4,
-    )
+    with torch.cuda.device(pre_c.device):
+        _wan_gelu_tanh_bwd_kernel[(triton.cdiv(numel, _ELEM_BLOCK),)](
+            dy_c,
+            pre_c,
+            out,
+            numel,
+            OUT_FP32=(out_dtype == torch.float32),
+            BLOCK=_ELEM_BLOCK,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
     return out
 
 
-def det_matmul(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    *,
-    out_dtype: torch.dtype,
-    use_ieee: bool,
-) -> torch.Tensor:
-    """Deterministic fixed-order matmul ``a @ b`` (no split-K, no autotune)."""
-    m_size, k_size = a.shape
-    n_size = b.shape[1]
-    out = torch.empty((m_size, n_size), device=a.device, dtype=out_dtype)
-    bm = _IEEE_BLOCK_M if use_ieee else _BLOCK_M
-    bn = _IEEE_BLOCK_N if use_ieee else _BLOCK_N
-    bk = _IEEE_BLOCK_K if use_ieee else _BLOCK_K
-    nw = _IEEE_NUM_WARPS if use_ieee else _NUM_WARPS
-    ns = _IEEE_NUM_STAGES if use_ieee else _NUM_STAGES
-    grid = (triton.cdiv(m_size, bm), triton.cdiv(n_size, bn))
-    _wan_det_matmul_kernel[grid](
-        a,
-        b,
-        out,
-        m_size,
-        n_size,
-        k_size,
-        a.stride(0),
-        a.stride(1),
-        b.stride(0),
-        b.stride(1),
-        out.stride(0),
-        out.stride(1),
-        USE_IEEE=use_ieee,
-        OUT_FP32=(out_dtype == torch.float32),
-        BLOCK_M=bm,
-        BLOCK_N=bn,
-        BLOCK_K=bk,
-        num_warps=nw,
-        num_stages=ns,
-    )
-    return out
-
-
-def bias_grad_fp32(dpre_f32: torch.Tensor, *, out_dtype: torch.dtype) -> torch.Tensor:
-    """Deterministic 2-stage FP32 ascending-row bias gradient reduction."""
-    m_size, n_size = dpre_f32.shape
-    num_chunks = triton.cdiv(m_size, _BIAS_ROWS_PER_CTA)
-    partial = torch.empty((num_chunks, n_size), device=dpre_f32.device, dtype=torch.float32)
-    _wan_bias_grad_stage1_kernel[(num_chunks, triton.cdiv(n_size, _BIAS_BLOCK_N))](
-        dpre_f32,
-        partial,
-        m_size,
-        n_size,
-        dpre_f32.stride(0),
-        dpre_f32.stride(1),
-        ROWS_PER_CTA=_BIAS_ROWS_PER_CTA,
-        BLOCK_N=_BIAS_BLOCK_N,
-        num_warps=4,
-    )
-    db = torch.empty((n_size,), device=dpre_f32.device, dtype=out_dtype)
-    _wan_bias_grad_stage2_kernel[(triton.cdiv(n_size, _BIAS_BLOCK_N),)](
-        partial,
-        db,
-        num_chunks,
-        n_size,
-        OUT_FP32=(out_dtype == torch.float32),
-        BLOCK_N=_BIAS_BLOCK_N,
-        num_warps=4,
-    )
-    return db
+__all__ = [
+    "CONFIG_BF16",
+    "CONTRACT",
+    "KERNEL_ID",
+    "ffn_up_gelu_forward",
+    "gelu_tanh_backward",
+    "gelu_tanh_forward",
+]

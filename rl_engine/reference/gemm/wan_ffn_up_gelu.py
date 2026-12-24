@@ -28,11 +28,11 @@ ALLOWED_OUT_DTYPES = (torch.bfloat16, torch.float32)
 ALLOWED_BIAS_DTYPES = (torch.bfloat16, torch.float32)
 
 WAN_FFN_SHAPES = (
-    (1536, 8960),   # Wan2.1-T2V-1.3B
+    (1536, 8960),  # Wan2.1-T2V-1.3B
     (3072, 14336),  # Wan2.2-TI2V-5B
 )
 WAN_TEXT_PROJ_SHAPES = (
-    (512, 1536),   # Wan2.1-T2V-1.3B text projection
+    (512, 1536),  # Wan2.1-T2V-1.3B text projection
     (1024, 3072),  # Wan2.2-TI2V-5B text projection
 )
 
