@@ -252,6 +252,8 @@ def get_extensions():
             # seg8_fp32_sm90.v1 GEMM: TMA + WGMMA, compiled in when KERNEL_ALIGN_DET_GEMM_SM90=1
             # (RL_KERNEL_ENABLE_SM90); other CUDA builds carry host stubs that fail closed.
             cuda_sources.append("csrc/cuda/gemm/seg8_gemm_sm90.cu")
+            # gen-2 op qkvg: fused q|k|v|gate seg8 GEMM + F2 epilogue (own namespace seg8qk).
+            cuda_sources.append("csrc/cuda/gemm/seg8_qkvg_f2_sm90.cu")
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")

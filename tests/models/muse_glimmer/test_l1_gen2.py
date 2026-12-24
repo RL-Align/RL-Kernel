@@ -66,6 +66,7 @@ def test_active_ops(clean_env, flag, ops, want):
         ("1", ",", ValueError),
         ("1", "seg8,bogus", ValueError),
         ("1", "seg8,lora", RuntimeError),  # known op, not in this build: never gen 1
+        ("1", "qkvg", ValueError),  # qkvg needs seg8
     ),
 )
 def test_active_ops_fail_closed(clean_env, flag, ops, error):
@@ -149,6 +150,7 @@ def test_dispatch_on_picks_seg8_off_picks_fixed_leaf(clean_env, tmp_path):
     calls = _Calls(clean_env)
     off = toy_model(tmp_path / "off", layers=LAYERS, vocab=VOCAB)
     clean_env.setenv(gen2.GEN2_ENV, "1")
+    clean_env.setenv(gen2.GEN2_OPS_ENV, "seg8")  # the toy runs backend "reference" (no qkvg)
     on = toy_model(tmp_path / "on", layers=LAYERS, vocab=VOCAB)  # same seed, same weights
     assert off.kernels.gen2 == frozenset() and on.kernels.gen2 == frozenset({"seg8"})
     assert off.kernel_ids == (

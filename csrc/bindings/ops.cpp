@@ -289,6 +289,14 @@ bool seg8_gemm_sm90_compiled();
 torch::Tensor seg8_gemm_sm90(torch::Tensor a, torch::Tensor w, int64_t segments, int64_t per_cta,
                              bool out_fp32, int64_t cluster_n, int64_t max_ctas, bool fused_fold);
 torch::Tensor seg8_gemm_probe_sm90(torch::Tensor a, torch::Tensor w, int64_t segments);
+// Fused q|k|v|gate projection + F2 epilogue on seg8_fp32_sm90.v1 (seg8_qkvg_f2_sm90.cu, gen-2 op qkvg)
+std::vector<torch::Tensor> seg8_qkvg_f2_sm90(torch::Tensor h, torch::Tensor w,
+                                             c10::optional<torch::Tensor> positions,
+                                             c10::optional<torch::Tensor> cosine,
+                                             c10::optional<torch::Tensor> sine, bool is_local,
+                                             int64_t q_heads, int64_t kv_heads, int64_t per_cta,
+                                             int64_t cluster_n, int64_t tail_groups,
+                                             int64_t tail_z, int64_t max_ctas);
 #endif
 // SiLU / SwiGLU Declarations (elementwise activation, general CUDA)
 torch::Tensor silu_forward_cuda(torch::Tensor x);
@@ -1246,6 +1254,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("seg8_gemm_probe_sm90", &seg8_gemm_probe_sm90,
           "seg8_fp32_sm90.v1 probe: FP32 segment partials [segments, M, N] (simulated reference)",
           py::arg("a"), py::arg("w"), py::arg("segments"));
+    m.def("seg8_qkvg_f2_sm90", &seg8_qkvg_f2_sm90,
+          "seg8_fp32_sm90.v1 q|k|v|gate projection with the strict F2 epilogue: (q, k, v, gate)",
+          py::arg("h"), py::arg("w"), py::arg("positions"), py::arg("cosine"), py::arg("sine"),
+          py::arg("is_local"), py::arg("q_heads"), py::arg("kv_heads"), py::arg("per_cta"),
+          py::arg("cluster_n"), py::arg("tail_groups") = 0, py::arg("tail_z") = 1,
+          py::arg("max_ctas") = -1);
 #endif
     // registry RMSNorm
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");

@@ -485,12 +485,15 @@ class MuseKernels:
         if not 1 <= length <= config.max_context:
             raise ValueError(f"rope_length must be in [1, {config.max_context}]")
         cos, sin = rope_table_for(backend, length, device=device)
+        ops = gen2.active_ops()
+        if "qkvg" in ops and backend != "cuda":
+            raise ValueError(f"gen-2 op qkvg fuses the CUDA F2 epilogue; backend {backend!r}")
         return cls(
             config=config,
             backend=cast(Backend, backend),
             cos=cos,
             sin=sin,
-            gen2=gen2.active_ops(),
+            gen2=ops,
         )
 
 
@@ -533,6 +536,25 @@ def attention_inputs(
     layers only). The attention output gate is never adapted."""
     be, d, ops = kernels.backend, kernels.config.head_dim, kernels.gen2
     t = u.shape[0]
+    if "qkvg" in ops:
+        adapted = any(
+            _factors(lora_i, n) is not None
+            for n in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj")
+        )
+        if gen2.qkvg_applies(u, adapted):
+            # Gen-2 op qkvg: one fused launch, the same bytes as the seg8 composition below.
+            return gen2.qkvg_attention_inputs(
+                u,
+                w_i.q_proj,
+                w_i.k_proj,
+                w_i.v_proj,
+                w_i.gate_proj,
+                positions,
+                kernels.cos,
+                kernels.sin,
+                is_local=w_i.kind == SLIDING_ATTENTION,
+                head_dim=d,
+            )
     q = _linear(u, w_i.q_proj, be, _factors(lora_i, "self_attn.q_proj"), tp, ops).view(t, -1, d)
     k = _linear(u, w_i.k_proj, be, _factors(lora_i, "self_attn.k_proj"), tp, ops).view(t, -1, d)
     v = _linear(u, w_i.v_proj, be, _factors(lora_i, "self_attn.v_proj"), tp, ops).view(t, -1, d)
