@@ -85,8 +85,10 @@ def base_shapes() -> dict[str, tuple[int, ...]]:
     return shapes
 
 
-def load_weights(path: Path, shapes: Mapping[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
-    """Load a safetensors file, or the shards of an index, that holds exactly ``shapes`` in BF16.
+def load_weights(
+    path: Path, shapes: Mapping[str, tuple[int, ...]], dtype: torch.dtype = torch.bfloat16
+) -> dict[str, torch.Tensor]:
+    """Load a safetensors file, or the shards of an index, with exactly ``shapes`` in ``dtype``.
 
     The CPU tensors are memory-mapped, so the files must not change while they are in use.
     """
@@ -96,7 +98,7 @@ def load_weights(path: Path, shapes: Mapping[str, tuple[int, ...]]) -> dict[str,
         shards = {path.name}
     tensors = [pair for shard in shards for pair in load_file(path.parent / shard).items()]
     found = Counter((name, tensor.dtype, tuple(tensor.shape)) for name, tensor in tensors)
-    expected = Counter((name, torch.bfloat16, shape) for name, shape in shapes.items())
+    expected = Counter((name, dtype, shape) for name, shape in shapes.items())
     if found != expected:
         missing, unexpected = list(expected - found), list(found - expected)
         raise ValueError(f"{path.name}: missing {missing[:3]}, unexpected {unexpected[:3]}")
