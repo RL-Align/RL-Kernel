@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1480" viewBox="0 0 1600 1480" role="img">
+<defs>
+<style><![CDATA[
+.title{font:700 28px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.subtitle{font:17px Arial,Helvetica,sans-serif;fill:#52655c}
+.label{font:700 19px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.body{font:15px Arial,Helvetica,sans-serif;fill:#4a5f54}
+.small{font:14px Arial,Helvetica,sans-serif;fill:#50675d}
+.green{font:700 19px Arial,Helvetica,sans-serif;fill:#16754f}
+.core1{font:700 20px Arial,Helvetica,sans-serif;fill:#ffffff}
+.core2{font:15px Arial,Helvetica,sans-serif;fill:#e9f7ef}
+.box{fill:#ffffff;stroke:#6b8d7c;stroke-width:1.8}
+.dashbox{fill:#ffffff;stroke:#7ea08d;stroke-width:1.7;stroke-dasharray:7 5}
+.section{fill:#f7fbf8;stroke:#78a38b;stroke-width:1.8}
+.core{fill:#16754f;stroke:#16754f;stroke-width:1.8}
+.soft{fill:#eaf6ee;stroke:#5c9b77;stroke-width:1.7}
+.warn{fill:#fffaf0;stroke:#c48b2c;stroke-width:1.7}
+.line{fill:none;stroke:#527663;stroke-width:2;stroke-linejoin:round}
+.dash{fill:none;stroke:#527663;stroke-width:1.8;stroke-dasharray:7 5}
+]]></style>
+<marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto">
+  <path d="M0,0 L0,8 L7.5,4 Z" fill="#527663"/>
+</marker>
+</defs>
+
+<rect width="1600" height="1480" fill="#ffffff"/>
+
+<!-- Title -->
+<text class="title" x="800" y="50" text-anchor="middle">Hy4.1-flash — one decoder-layer numerical consistency contract</text>
+<text class="subtitle" x="800" y="80" text-anchor="middle">4-stream FP32 iHC · alternating IndexPool Sparse MLA vs 512-window SWA MLA · LatentMoE + Asymmetric Clamp-SwiGLU</text>
+
+<!-- Top: 4-stream Input & Optional Engram -->
+<rect class="core" x="480" y="106" width="560" height="68" rx="12"/>
+<text class="core1" x="760" y="135" text-anchor="middle">4-stream residual state  H ∈ [B, S, 4, 3072] (BF16)</text>
+<text class="core2" x="760" y="159" text-anchor="middle">Identical logical token order, positions &amp; segment bounds across engines</text>
+
+<!-- Engram Branch (Optional on layers 1, 11, 21, 31) -->
+<rect class="dashbox" x="1080" y="106" width="440" height="114" rx="12"/>
+<text class="label" x="1300" y="135" text-anchor="middle">Engram [E] (layers {1, 11, 21, 31})</text>
+<text class="body" x="1300" y="160" text-anchor="middle">Bigram/trigram 8-head prime lookup (host)</text>
+<text class="body" x="1300" y="182" text-anchor="middle">value_proj + 4 key_projs + per-stream scales</text>
+<text class="small" x="1300" y="204" text-anchor="middle">Zeroed where ~ple_mask · frozen tables</text>
+<path class="dash" d="M1080 154H1040"/>
+<path class="dash" d="M1080 198H800" marker-end="url(#arrow)"/>
+
+<!-- Attention Sub-block -->
+<rect class="section" x="80" y="240" width="1440" height="536" rx="15"/>
+<text class="green" x="115" y="270" text-anchor="start">Sub-block 1 — Gated MLA (Sparse or SWA)</text>
+<path class="line" d="M800 174V290" marker-end="url(#arrow)"/>
+
+<!-- iHC Pre-Mix Attn -->
+<rect class="warn" x="360" y="290" width="880" height="66" rx="12"/>
+<text class="label" x="800" y="318" text-anchor="middle">iHC Attn Pre-Mix [N] (strict autocast-off FP32, hc_mult=4, mag=2.0, eps=1e-6)</text>
+<text class="body" x="800" y="342" text-anchor="middle">Produces (post_attn, h_in) → input_layernorm (RMSNorm eps=1e-5) [R]</text>
+
+<!-- Split to Alternative Attention Paths -->
+<path class="line" d="M620 356V382H430V402" marker-end="url(#arrow)"/>
+<path class="line" d="M980 356V382H1170V402" marker-end="url(#arrow)"/>
+
+<!-- Left Path: Sparse IndexPool MLA -->
+<rect class="soft" x="115" y="402" width="630" height="218" rx="12"/>
+<text class="label" x="430" y="432" text-anchor="middle">Path A · Sparse IndexPool Gated MLA (12 layers) [N/E]</text>
+<text class="body" x="430" y="458" text-anchor="middle">32 heads · rope_theta=1e7 · q_lora=1024 · kv_lora=512 · 192+64 QK · 256 V</text>
+<rect class="box" x="140" y="472" width="580" height="62" rx="10"/>
+<text class="body" x="430" y="497" text-anchor="middle"><tspan font-weight="700" fill="#1f3b2f">FP32 KeyCompressor:</tspan> 4-tok gated pooling (16H×128, intra_group_ape)</text>
+<text class="small" x="430" y="520" text-anchor="middle">Must stay FP32 (BF16 flips near-tie recall) · preserve 0–3 incomplete tail tokens</text>
+<rect class="box" x="140" y="544" width="580" height="62" rx="10"/>
+<text class="body" x="430" y="569" text-anchor="middle"><tspan font-weight="700" fill="#1f3b2f">Causal Top-511+Own:</tspan> 511 prior groups + current group → 2,048 KV slots</text>
+<text class="small" x="430" y="592" text-anchor="middle">Skip fine select · stable tie-break · mask -1 sentinels · FP32 learnable sink + gate</text>
+
+<!-- Right Path: SWA 512 MLA -->
+<rect class="soft" x="855" y="402" width="630" height="218" rx="12"/>
+<text class="label" x="1170" y="432" text-anchor="middle">Path B · Sliding-Window Gated MLA (30 layers) [E]</text>
+<text class="body" x="1170" y="458" text-anchor="middle">64 heads · rope_theta=1e4 · q_lora=1024 · kv_lora=512 · 192+64 QK · 256 V</text>
+<rect class="box" x="880" y="472" width="580" height="62" rx="10"/>
+<text class="body" x="1170" y="497" text-anchor="middle"><tspan font-weight="700" fill="#1f3b2f">Causal Window [t−511, t]:</tspan> 512-token local span ∩ packed sample bounds</text>
+<text class="small" x="1170" y="520" text-anchor="middle">Strict eviction at t−512 · Interleaved MRoPE [12, 10, 10] · QK norm</text>
+<rect class="box" x="880" y="544" width="580" height="62" rx="10"/>
+<text class="body" x="1170" y="569" text-anchor="middle"><tspan font-weight="700" fill="#1f3b2f">Gated Output &amp; Sink:</tspan> elementwise linear_gate + FP32 learnable_sink_param</text>
+<text class="small" x="1170" y="592" text-anchor="middle">Sink enters softmax denominator only (never as value) · unmerged LoRA hook</text>
+
+<!-- Merge back to Sandwich Norm & iHC Writeback -->
+<path class="line" d="M430 620V642H800V656" marker-end="url(#arrow)"/>
+<path class="line" d="M1170 620V642H800"/>
+
+<rect class="warn" x="340" y="656" width="920" height="96" rx="12"/>
+<text class="label" x="800" y="686" text-anchor="middle">Sandwich Norm (post_proj_norm, eps=1e-5) [R] → iHC Attn Writeback [N]</text>
+<text class="body" x="800" y="712" text-anchor="middle">H ← (post_attn.float() · out.float() + H_residual.float()).to(bf16)</text>
+<text class="small" x="800" y="736" text-anchor="middle">Strict FP32 residual accumulation · no premature BF16 downcast · independent backward gradient path</text>
+
+<!-- Sub-block 2: FFN / LatentMoE -->
+<rect class="section" x="80" y="802" width="1440" height="534" rx="15"/>
+<text class="green" x="115" y="832" text-anchor="start">Sub-block 2 — Dense (L0) / LatentMoE (L1–41)</text>
+<path class="line" d="M800 752V850" marker-end="url(#arrow)"/>
+
+<!-- iHC Pre-Mix MLP -->
+<rect class="warn" x="360" y="850" width="880" height="64" rx="12"/>
+<text class="label" x="800" y="878" text-anchor="middle">iHC MLP Pre-Mix [N] (FP32) → post_attention_layernorm (RMSNorm eps=1e-5) [R]</text>
+<text class="body" x="800" y="900" text-anchor="middle">Full 3,072-wide normalized activation feeds router, shared expert, and pre-expert projection</text>
+
+<path class="line" d="M560 914V936H295V954" marker-end="url(#arrow)"/>
+<path class="line" d="M800 914V954" marker-end="url(#arrow)"/>
+<path class="line" d="M1040 914V936H1305V954" marker-end="url(#arrow)"/>
+
+<!-- Left: Router -->
+<rect class="box" x="115" y="954" width="360" height="196" rx="12"/>
+<text class="label" x="295" y="984" text-anchor="middle">FP32 Sigmoid Router [N]</text>
+<text class="body" x="295" y="1012" text-anchor="middle">Full 3,072 input → 512 logits (FP32)</text>
+<text class="body" x="295" y="1036" text-anchor="middle">score = sigmoid(logits)</text>
+<text class="body" x="295" y="1060" text-anchor="middle">choice = score + e_score_bias</text>
+<text class="body" x="295" y="1084" text-anchor="middle">Stable Top-16 (bias selects only)</text>
+<text class="body" x="295" y="1108" text-anchor="middle">w = unbiased / (sum + 1e-20) × 3.998</text>
+<text class="small" x="295" y="1134" text-anchor="middle">Records exact expert IDs &amp; weights</text>
+
+<!-- Center: LatentMoE Routed Experts -->
+<rect class="soft" x="505" y="954" width="590" height="196" rx="12"/>
+<text class="label" x="800" y="984" text-anchor="middle">LatentMoE Routed Path (Layers 1–41) [N/E]</text>
+<text class="body" x="800" y="1012" text-anchor="middle">1. pre_expert_proj (routed_expert_down_proj): 3,072 → 1,536</text>
+<text class="body" x="800" y="1038" text-anchor="middle">2. Top-16 fixed-order dispatch (generalized from DSv4 Top-6)</text>
+<text class="body" x="800" y="1064" text-anchor="middle">3. 512 experts (d=1,536) + Asymmetric Clamp-SwiGLU (limit=10.0)</text>
+<text class="small" x="800" y="1088" text-anchor="middle">gate.clamp(max=10.0) · up.clamp(-10.0, 10.0) · unmerged LoRA delta</text>
+<text class="body" x="800" y="1114" text-anchor="middle">4. Fixed-order FP32 slot combine → post_expert_proj (1,536 → 3,072)</text>
+<text class="small" x="800" y="1138" text-anchor="middle">Layer 0 replaces this path with Dense SwiGLU (13,824) + post_fc2_norm</text>
+
+<!-- Right: Shared Expert -->
+<rect class="box" x="1125" y="954" width="360" height="196" rx="12"/>
+<text class="label" x="1305" y="984" text-anchor="middle">Shared Expert [R]</text>
+<text class="body" x="1305" y="1016" text-anchor="middle">1 shared SwiGLU MLP</text>
+<text class="body" x="1305" y="1044" text-anchor="middle">Consumes full 3,072 width</text>
+<text class="body" x="1305" y="1072" text-anchor="middle">Intermediate size = 1,536</text>
+<text class="body" x="1305" y="1100" text-anchor="middle">Deterministic GEMM + LoRA</text>
+<text class="small" x="1305" y="1132" text-anchor="middle">Merged before combine_output_norm</text>
+
+<!-- Router to LatentMoE arrow -->
+<path class="dash" d="M475 1052H505" marker-end="url(#arrow)"/>
+
+<!-- Merge FFN outputs to Sandwich Norm & Writeback -->
+<path class="line" d="M800 1150V1194" marker-end="url(#arrow)"/>
+<path class="line" d="M1305 1150V1174H800"/>
+
+<rect class="warn" x="340" y="1194" width="920" height="106" rx="12"/>
+<text class="label" x="800" y="1224" text-anchor="middle">combine_output_norm (eps=1e-5) [R] → iHC MLP Writeback [N]</text>
+<text class="body" x="800" y="1250" text-anchor="middle">y = combine_output_norm(routed_out + shared_out)   ·   H_next ← (post_mlp.float() · y.float() + H.float()).to(bf16)</text>
+<text class="small" x="800" y="1276" text-anchor="middle">Strict backward applies norm gradient before residual merge · preserves independent router, shared &amp; latent expert gradients</text>
+
+<!-- Output -->
+<path class="line" d="M800 1300V1360" marker-end="url(#arrow)"/>
+<rect class="core" x="450" y="1360" width="700" height="62" rx="12"/>
+<text class="core1" x="800" y="1388" text-anchor="middle">Next layer (or FP32 HyperHead → Final Norm → FP32 LM Head)</text>
+<text class="core2" x="800" y="1410" text-anchor="middle">Every reused DeepSeek op requires Hy4.1 shape, precision, tie-rule &amp; gradient qualification</text>
+
+<!-- Footer -->
+<text class="small" x="800" y="1456" text-anchor="middle">[R] Reuse / qualify   [E] Extend   [N] New in RL-Kernel · yellow boxes mark mandatory FP32 strict boundaries</text>
+</svg>
