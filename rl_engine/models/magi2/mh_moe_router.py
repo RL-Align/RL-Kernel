@@ -15,10 +15,12 @@ flat ``[H * E]`` buffer is accepted and reshaped head-major exactly like
 ``expert_bias.view(H, E)``.
 
 Strict profile contract (row 05): the released router computes in FP32 on FP32
-logits and bias, emits FP32 weights/int32 ids, and has a single approved CUDA
-backend ID ``cuda.magi2.mh_moe_router``. ``route_with_readback`` reports the
-executed backend and fail-closed fallback state; there is no silent PyTorch
-fallback when CUDA is requested. ROCm qualification belongs to row 39.
+logits and bias, emits FP32 weights/int32 ids, and approves two CUDA backend IDs
+``cuda.magi2.mh_moe_router`` (CUDA extension) and
+``triton.magi2.mh_moe_router`` (shared Triton implementation).
+``route_with_readback`` reports the executed backend and fail-closed fallback
+state; there is no silent PyTorch fallback when CUDA/Triton is requested. ROCm
+qualification belongs to row 39.
 """
 
 from __future__ import annotations
@@ -48,6 +50,7 @@ from rl_engine.models.magi2.strict_backend_profile import OperatorReadback, Oper
 MAGI2_ROUTER_OPERATOR = "mh_moe_router"
 ROUTER_DTYPE = "float32"
 CUDA_ROUTER_BACKEND_ID = "cuda.magi2.mh_moe_router"
+TRITON_ROUTER_BACKEND_ID = "triton.magi2.mh_moe_router"
 PYTORCH_ROUTER_BACKEND_ID = "pytorch.magi2.mh_moe_router"
 
 
@@ -147,34 +150,62 @@ class Magi2MoERouter:
             )
         return selected
 
-    def backend_id(self, logits: Tensor, *, use_cuda: bool | None = None) -> str:
+    def backend_id(
+        self,
+        logits: Tensor,
+        *,
+        use_cuda: bool | None = None,
+        use_triton: bool = False,
+    ) -> str:
         self._prepare_logits(logits)
+        if not isinstance(use_triton, bool):
+            raise TypeError("use_triton must be a bool")
+        if use_triton:
+            if use_cuda is True:
+                raise ValueError("use_triton and use_cuda=True are mutually exclusive")
+            if not logits.is_cuda:
+                raise ValueError("use_triton=True requires GPU tensors")
+            return TRITON_ROUTER_BACKEND_ID
         return (
             CUDA_ROUTER_BACKEND_ID
             if self._resolve_cuda(logits, use_cuda)
             else PYTORCH_ROUTER_BACKEND_ID
         )
 
-    def operator_request(self, *, layer: int | None = None) -> OperatorRequest:
+    def operator_request(
+        self, *, layer: int | None = None, backend: str = "cuda"
+    ) -> OperatorRequest:
         """Return the strict-profile request for this router operator."""
+        if backend == "cuda":
+            backend_id = CUDA_ROUTER_BACKEND_ID
+        elif backend == "triton":
+            backend_id = TRITON_ROUTER_BACKEND_ID
+        else:
+            raise ValueError(f"backend must be 'cuda' or 'triton', got {backend!r}")
         return OperatorRequest(
             operator=MAGI2_ROUTER_OPERATOR,
-            requested_backend_id=CUDA_ROUTER_BACKEND_ID,
+            requested_backend_id=backend_id,
             requested_dtype=ROUTER_DTYPE,
             input_dtype=ROUTER_DTYPE,
             compute_dtype=ROUTER_DTYPE,
             layer=layer,
         )
 
-    def _readback(self, actual_backend_id: str, *, layer: int | None) -> OperatorReadback:
+    def _readback(
+        self,
+        actual_backend_id: str,
+        *,
+        requested_backend_id: str = CUDA_ROUTER_BACKEND_ID,
+        layer: int | None,
+    ) -> OperatorReadback:
         if layer is not None and (
             isinstance(layer, bool) or not isinstance(layer, int) or layer < 0
         ):
             raise ValueError(f"layer must be a non-negative integer or None, got {layer!r}")
-        fallback = actual_backend_id != CUDA_ROUTER_BACKEND_ID
+        fallback = actual_backend_id != requested_backend_id
         return OperatorReadback(
             operator=MAGI2_ROUTER_OPERATOR,
-            requested_backend_id=CUDA_ROUTER_BACKEND_ID,
+            requested_backend_id=requested_backend_id,
             actual_backend_id=actual_backend_id,
             requested_dtype=ROUTER_DTYPE,
             actual_dtype=ROUTER_DTYPE,
@@ -182,7 +213,7 @@ class Magi2MoERouter:
             fallback_approved=False,
             fallback_reason=(
                 f"router executed {actual_backend_id!r} instead of requested "
-                f"{CUDA_ROUTER_BACKEND_ID!r}"
+                f"{requested_backend_id!r}"
                 if fallback
                 else None
             ),
@@ -197,12 +228,32 @@ class Magi2MoERouter:
         bias: Tensor,
         *,
         use_cuda: bool | None = None,
+        use_triton: bool = False,
         layer: int | None = None,
     ) -> tuple[Tensor, Tensor, OperatorReadback]:
         """Execute the router and return ``(weights, ids, actual readback)``."""
         logits = self._prepare_logits(logits)
         bias2d = self._prepare_bias(bias, logits)
-        if self._resolve_cuda(logits, use_cuda):
+        if not isinstance(use_triton, bool):
+            raise TypeError("use_triton must be a bool")
+        if use_triton and use_cuda is True:
+            raise ValueError("use_triton and use_cuda=True are mutually exclusive")
+        if use_triton:
+            if not logits.is_cuda:
+                raise ValueError("use_triton=True requires GPU tensors")
+            from rl_engine.kernels.ops.triton.router.magi2_moe_router import route_topk_triton
+
+            weights, ids = route_topk_triton(
+                logits,
+                bias2d,
+                top_k=self.config.top_k,
+                route_scale=self.config.route_scale,
+                route_norm=self.config.route_norm,
+                norm_eps=self.config.norm_eps,
+            )
+            actual = TRITON_ROUTER_BACKEND_ID
+            requested = TRITON_ROUTER_BACKEND_ID
+        elif self._resolve_cuda(logits, use_cuda):
             from rl_engine.kernels.ops.cuda.router.magi2_moe_router import route_topk_cuda
 
             weights, ids = route_topk_cuda(
@@ -213,6 +264,7 @@ class Magi2MoERouter:
                 norm_eps=self.config.norm_eps,
             )
             actual = CUDA_ROUTER_BACKEND_ID
+            requested = CUDA_ROUTER_BACKEND_ID
         else:
             weights, ids = route_topk(
                 logits,
@@ -223,7 +275,8 @@ class Magi2MoERouter:
                 norm_eps=self.config.norm_eps,
             )
             actual = PYTORCH_ROUTER_BACKEND_ID
-        return weights, ids, self._readback(actual, layer=layer)
+            requested = CUDA_ROUTER_BACKEND_ID
+        return weights, ids, self._readback(actual, requested_backend_id=requested, layer=layer)
 
     def route(
         self,
@@ -231,9 +284,12 @@ class Magi2MoERouter:
         bias: Tensor,
         *,
         use_cuda: bool | None = None,
+        use_triton: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Return ``(weights FP32 [H, S, 6], ids int32 [H, S, 6])``."""
-        weights, ids, _ = self.route_with_readback(logits, bias, use_cuda=use_cuda)
+        weights, ids, _ = self.route_with_readback(
+            logits, bias, use_cuda=use_cuda, use_triton=use_triton
+        )
         return weights, ids
 
     def route_plan(
@@ -264,8 +320,28 @@ class Magi2MoERouter:
         d_weights: Tensor,
         *,
         use_cuda: bool | None = None,
+        use_triton: bool = False,
     ) -> Tensor:
         logits = self._prepare_logits(logits)
+        if not isinstance(use_triton, bool):
+            raise TypeError("use_triton must be a bool")
+        if use_triton and use_cuda is True:
+            raise ValueError("use_triton and use_cuda=True are mutually exclusive")
+        if use_triton:
+            if not logits.is_cuda:
+                raise ValueError("use_triton=True requires GPU tensors")
+            from rl_engine.kernels.ops.triton.router.magi2_moe_router import (
+                route_backward_logits_triton,
+            )
+
+            return route_backward_logits_triton(
+                logits,
+                ids,
+                d_weights,
+                route_scale=self.config.route_scale,
+                route_norm=self.config.route_norm,
+                norm_eps=self.config.norm_eps,
+            )
         if self._resolve_cuda(logits, use_cuda):
             from rl_engine.kernels.ops.cuda.router.magi2_moe_router import (
                 route_backward_logits_cuda,
@@ -294,6 +370,7 @@ __all__ = [
     "MAGI2_ROUTER_OPERATOR",
     "PYTORCH_ROUTER_BACKEND_ID",
     "ROUTER_DTYPE",
+    "TRITON_ROUTER_BACKEND_ID",
     "Magi2MoERouter",
     "Magi2MoERouterConfig",
 ]

@@ -19,6 +19,7 @@ from rl_engine.models.magi2.mh_moe_router import (
     MAGI2_ROUTER_OPERATOR,
     PYTORCH_ROUTER_BACKEND_ID,
     ROUTER_DTYPE,
+    TRITON_ROUTER_BACKEND_ID,
     Magi2MoERouter,
     Magi2MoERouterConfig,
 )
@@ -178,7 +179,10 @@ def test_wrapper_route_with_readback_reports_cpu_fallback() -> None:
 
 def test_router_strict_profile_backend_dtype_and_request_contract() -> None:
     profile = get_strict_backend_profile("cuda")
-    assert profile.approved_backends[MAGI2_ROUTER_OPERATOR] == (CUDA_ROUTER_BACKEND_ID,)
+    assert profile.approved_backends[MAGI2_ROUTER_OPERATOR] == (
+        CUDA_ROUTER_BACKEND_ID,
+        TRITON_ROUTER_BACKEND_ID,
+    )
     assert profile.approved_dtypes_for(MAGI2_ROUTER_OPERATOR) == ("float32",)
     assert "bfloat16" not in profile.approved_dtypes_for(MAGI2_ROUTER_OPERATOR)
 
@@ -188,7 +192,16 @@ def test_router_strict_profile_backend_dtype_and_request_contract() -> None:
     assert request.requested_backend_id == CUDA_ROUTER_BACKEND_ID
     assert request.requested_dtype == request.input_dtype == request.compute_dtype == "float32"
     assert request.layer == 2
-
+    triton_request = router.operator_request(layer=2, backend="triton")
+    assert triton_request.requested_backend_id == TRITON_ROUTER_BACKEND_ID
+    with pytest.raises(ValueError):
+        router.operator_request(backend="unknown")
+    with pytest.raises(ValueError):
+        router.backend_id(torch.zeros(12, 2, 16), use_triton=True)
+    with pytest.raises(ValueError):
+        router.route_with_readback(
+            torch.zeros(12, 2, 16), torch.zeros(12, 16), use_cuda=True, use_triton=True
+        )
     default_by_op = {r.operator: r for r in profile.default_requests()}
     default_request = default_by_op[MAGI2_ROUTER_OPERATOR]
     assert default_request.requested_backend_id == CUDA_ROUTER_BACKEND_ID

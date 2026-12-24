@@ -882,8 +882,9 @@ class StrictBackendProfile:
 
 # Canonical det_gemm IDs match rl_engine.ops.gemm.det_gemm.det_gemm_backend_id()
 # (and rl_engine/backends/rocm/gemm/mfma_gemm.py for MFMA).
-# Row 14 confirms cuda.magi2.mh_moe_router; the remaining *.magi2.* IDs below are
-# provisional placeholders to be confirmed by operator rows 10-16.
+# Row 14 confirms cuda.magi2.mh_moe_router and triton.magi2.mh_moe_router; the
+# remaining *.magi2.* IDs below are provisional placeholders to be confirmed by
+# operator rows 10-16.
 CUDA_APPROVED_BACKENDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         "det_gemm": ("rlkernel.det_gemm.sm90.v1", "rlkernel.det_gemm.cublaslt_nosplitk.v1"),
@@ -891,7 +892,7 @@ CUDA_APPROVED_BACKENDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
         "mhc_sinkhorn": ("cuda.magi2.mhc_sinkhorn",),
         "attention_io_transforms": ("cuda.magi2.attention_io_transforms",),
         "varlen_sink_attention": ("cuda.magi2.varlen_sink_attention",),
-        "mh_moe_router": ("cuda.magi2.mh_moe_router",),
+        "mh_moe_router": ("cuda.magi2.mh_moe_router", "triton.magi2.mh_moe_router"),
         "routed_expert_swiglu7": ("cuda.magi2.routed_expert_swiglu7",),
         "slot_accumulation": ("cuda.magi2.slot_accumulation",),
         "fp32_io_adapters": ("cuda.magi2.fp32_io_adapters",),
