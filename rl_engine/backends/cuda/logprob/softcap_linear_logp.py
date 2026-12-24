@@ -4,7 +4,9 @@
 """CUDA SM90 forward for the Muse soft-capped LM-head selected log-prob.
 
 The SM90 kernel emits FP32 partials for 128-column vocabulary tiles.
-Backward recomputes projections using the shared Triton GEMM.
+Backward recomputes projections using the shared Triton GEMM; with the Muse overlay
+(``RL_KERNEL_MUSE_OVERLAY`` selecting ``lmhead_logp``) a bias-free SM90 call runs the
+bounded-scratch CUDA backward instead (same bytes, see ``softcap_backward_sm90``).
 """
 
 from __future__ import annotations
@@ -49,6 +51,26 @@ def softcap_forward_kernel(hidden_2d: torch.Tensor, bias: Optional[torch.Tensor]
             "overlay extension or drop lmhead_logp from RL_KERNEL_MUSE_OVERLAY_OPS"
         )
     return kernel, True
+
+
+def softcap_backward_route(hidden_2d, weight, bias, hidden_dtype, weight_dtype) -> bool:
+    """True when the Muse overlay's bounded-scratch backward runs this call: the overlay selects
+    ``lmhead_logp`` and the call is in its scope (SM90, BF16, bias-free, hidden size a multiple
+    of 32, contiguous aligned operands). Out of scope, or overlay off: the reference backward.
+    Fails closed when the overlay is on but the extension lacks the backward kernels."""
+    from rl_engine.runtime.muse_overlay import overlay_active
+
+    if not overlay_active("lmhead_logp"):
+        return False
+    from rl_engine.backends.cuda.logprob import softcap_backward_sm90 as bounded
+
+    if bounded._ext() is None:
+        raise RuntimeError(
+            "RL_KERNEL_MUSE_OVERLAY selects lmhead_logp, but _C lacks the bounded backward "
+            f"kernels {bounded._SYMBOLS}; rebuild the overlay extension or drop lmhead_logp "
+            "from RL_KERNEL_MUSE_OVERLAY_OPS"
+        )
+    return bounded.bounded_backward_applies(hidden_2d, weight, bias, hidden_dtype, weight_dtype)
 
 
 def _reject_fast_math() -> None:
@@ -159,6 +181,29 @@ class _CudaSoftcapLinearLogpFunction(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_logp):
         hidden_2d, weight, bias_t, target_1d, lse, logp = ctx.saved_tensors
+        if not ctx.needs_input_grad[2] and softcap_backward_route(
+            hidden_2d, weight, bias_t if ctx.has_bias else None, ctx.hidden_dtype, ctx.weight_dtype
+        ):
+            from rl_engine.backends.cuda.logprob.softcap_backward_sm90 import (
+                bounded_softcap_backward_sm90,
+            )
+            from rl_engine.runtime.muse_overlay import note_overlay_backward_ran
+
+            grad_hidden, grad_weight = bounded_softcap_backward_sm90(
+                grad_logp,
+                hidden_2d,
+                weight,
+                target_1d,
+                lse,
+                selected_logp=logp,
+                cap=ctx.cap,
+                multiplier=ctx.multiplier,
+                lead_shape=ctx.lead_shape,
+                compute_grad_hidden=ctx.needs_input_grad[0],
+                compute_grad_weight=ctx.needs_input_grad[1],
+            )
+            note_overlay_backward_ran("lmhead_logp")
+            return grad_hidden, grad_weight, None, None, None, None
         grad_hidden, grad_weight, grad_bias = chunked_softcap_linear_logp_backward(
             grad_logp,
             hidden_2d,
@@ -239,5 +284,6 @@ __all__ = [
     "CONTRACT_VERSION",
     "CudaSoftcapLinearLogpOp",
     "cuda_softcap_linear_logp_forward",
+    "softcap_backward_route",
     "softcap_forward_kernel",
 ]

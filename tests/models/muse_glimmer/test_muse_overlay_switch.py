@@ -41,6 +41,7 @@ def fake_c(monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(cuda_softcap, "_C", _fake_c(calls))
     monkeypatch.setattr(overlay, "_used", {})
+    monkeypatch.setattr(overlay, "_used_backward", {})
     monkeypatch.delenv(overlay.OVERLAY_ENV, raising=False)
     monkeypatch.delenv(overlay.OVERLAY_OPS_ENV, raising=False)
     return calls
@@ -125,7 +126,7 @@ def test_kernel_id_recorded_once(fake_c, monkeypatch, caplog):
         for _ in range(3):
             overlay.note_overlay_ran("lmhead_logp")
     kernel_id = overlay.INTEGRATED_OPS["lmhead_logp"].kernel_id
-    assert kernel_id == f"overlay.lmhead_logp@a944346a3dae:{OVL}"
+    assert kernel_id == f"overlay.lmhead_logp@{overlay.LMHEAD_COMMIT[:12]}:{OVL}"
     assert overlay.overlay_kernel_ids() == (kernel_id,)
     assert sum(kernel_id in r.getMessage() for r in caplog.records) == 1
 
@@ -146,3 +147,60 @@ def test_model_kernel_ids_readback(fake_c, monkeypatch):
     assert MuseModel.kernel_ids.fget(fake) == base + (
         overlay.INTEGRATED_OPS["lmhead_logp"].kernel_id,
     )
+
+
+# Backward: the same switch routes a bias-free SM90 call to the bounded-scratch backward.
+import rl_engine.backends.cuda.logprob.softcap_backward_sm90 as bounded  # noqa: E402
+
+
+@pytest.mark.parametrize("env", [None, "0"])
+def test_backward_route_off_is_reference(fake_c, monkeypatch, env):
+    if env is not None:
+        monkeypatch.setenv(overlay.OVERLAY_ENV, env)
+    monkeypatch.setattr(bounded, "_ext", lambda: pytest.fail("must not look up the kernels"))
+    w = torch.zeros(256, 64, dtype=torch.bfloat16)
+    route = cuda_softcap.softcap_backward_route(_hidden(), w, None, torch.bfloat16, torch.bfloat16)
+    assert route is False
+    assert overlay.overlay_backward_kernel_ids() == ()
+
+
+def test_backward_route_missing_kernels_fails_closed(fake_c, monkeypatch):
+    monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
+    monkeypatch.setattr(bounded, "_ext", lambda: None)
+    w = torch.zeros(256, 64, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="bounded backward"):
+        cuda_softcap.softcap_backward_route(_hidden(), w, None, torch.bfloat16, torch.bfloat16)
+
+
+def test_backward_route_out_of_scope_is_reference(fake_c, monkeypatch):
+    # CPU tensors (and any call bounded_backward_applies rejects) keep the reference backward.
+    monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
+    monkeypatch.setattr(bounded, "_ext", lambda: object())
+    w = torch.zeros(256, 64, dtype=torch.bfloat16)
+    route = cuda_softcap.softcap_backward_route(_hidden(), w, None, torch.bfloat16, torch.bfloat16)
+    assert route is False
+
+
+def test_backward_route_other_op_list_is_reference(fake_c, monkeypatch):
+    monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
+    monkeypatch.setitem(overlay.INTEGRATED_OPS, "other", overlay.INTEGRATED_OPS["lmhead_logp"])
+    monkeypatch.setenv(overlay.OVERLAY_OPS_ENV, "other")
+    monkeypatch.setattr(bounded, "_ext", lambda: pytest.fail("must not look up the kernels"))
+    w = torch.zeros(256, 64, dtype=torch.bfloat16)
+    assert not cuda_softcap.softcap_backward_route(
+        _hidden(), w, None, torch.bfloat16, torch.bfloat16
+    )
+
+
+def test_backward_kernel_id_is_not_forward_evidence(fake_c, monkeypatch, caplog):
+    monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
+    with caplog.at_level("WARNING", logger=overlay.__name__):
+        for _ in range(3):
+            overlay.note_overlay_backward_ran("lmhead_logp")
+    kernel_id = overlay.BACKWARD_KERNELS["lmhead_logp"].kernel_id
+    assert kernel_id == (
+        f"overlay.lmhead_logp_bwd@{overlay.LMHEAD_COMMIT[:12]}:bounded_softcap_backward_sm90"
+    )
+    assert overlay.overlay_backward_kernel_ids() == (kernel_id,)
+    assert overlay.overlay_kernel_ids() == ()
+    assert sum(kernel_id in r.getMessage() for r in caplog.records) == 1
