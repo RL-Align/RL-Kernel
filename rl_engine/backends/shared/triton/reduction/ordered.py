@@ -3,9 +3,13 @@
 """Ordered reductions for tiles already loaded or computed in one Triton program.
 
 Import ``ordered`` from ``rl_engine.backends.shared.triton.reduction`` at module
-scope and call its helpers inside ``@triton.jit``. The caller prepares the tile,
-including its dtype and masked lanes. Every lane participates. A caller
-splitting a row across programs also merges their partial results.
+scope and call its helpers inside ``@triton.jit``. Each reduction must fit in
+one tile in one program. Every lane participates. For a given logical row,
+keep the tile width and padding fixed across batches and autotuning choices.
+
+Launch the outer kernel with ``enable_fp_fusion=False`` to match a reference
+that rounds multiplications and additions separately. The tree fixes operand
+order but cannot undo a rounding difference in the values it receives.
 
 Omitting the ordering selects ``INNER_TREE``.
 """
@@ -60,7 +64,20 @@ def reduce(
         INNER_TREE=_inner_tree,
     ).get(order.value)
     tl.static_assert(implementation is not None, "unknown reduction_ordering")
-    return implementation(input, axis, combine_fn)
+
+    rank: tl.constexpr = len(input.shape)
+    if rank == 0:
+        tl.static_assert(axis is None or axis == 0 or axis == -1, "axis out of range")
+        return input
+    else:
+        if axis is not None:
+            tl.static_assert(-rank <= axis and axis < rank, "axis out of range")
+        width: tl.constexpr = input.numel if axis is None else input.shape[axis]
+        tl.static_assert(width > 0, "ordered reductions require a nonempty reduction axis")
+        tl.static_assert(
+            width & (width - 1) == 0, "ordered reductions require a power-of-two tile width"
+        )
+        return implementation(input, axis, combine_fn)
 
 
 @triton.jit

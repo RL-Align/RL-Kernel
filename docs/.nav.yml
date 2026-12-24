@@ -16,8 +16,8 @@ nav:
       - Hardware Profiling Guide: getting_started/hardware-profiling.md
     - Operators:
       - operators/README.md
-      - operators/activation.md
       - operators/fused-add-rmsnorm.md
+      - operators/activation.md
       - operators/attention.md
       - operators/fused-logp.md
       - operators/linear-logp.md
@@ -28,7 +28,6 @@ nav:
       - operators/lm_head.md
       - operators/ratio-kl.md
       - operators/pack-and-pad.md
-      - operators/ordered-reduction.md
       - operators/sampling.md
       - operators/det-gemm.md
       - operators/embedding.md
