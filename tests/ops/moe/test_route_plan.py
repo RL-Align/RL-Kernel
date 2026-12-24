@@ -301,6 +301,26 @@ def test_glm54_top8_empty_experts_reordered_tokens_and_grouped_gemm():
     dp_w = weights_backward(dp_s, plan)
     assert dp_w.shape == (tokens, GLM54_TOP_K) and torch.isfinite(dp_w).all()
 
+    # Cross-check hand-accumulated dx_cuda (routed part) and dp_w against PyTorch FP64 autograd.
+    x_ref = x.double().requires_grad_(True)
+    w_ref = weights.double().requires_grad_(True)
+    y_ref = torch.zeros((tokens, hidden), device="cuda", dtype=torch.float64)
+    for t_idx in range(tokens):
+        for s_idx in range(GLM54_TOP_K):
+            e_id = int(ids[t_idx, s_idx].item())
+            y_ref[t_idx] = y_ref[t_idx] + w_ref[t_idx, s_idx] * (
+                x_ref[t_idx] @ w_experts[e_id].double().t()
+            )
+    dx_routed_ref, dp_w_ref = torch.autograd.grad(y_ref, (x_ref, w_ref), dy.double())
+    dx_routed_cuda = dispatch_backward_cuda(dx_rows, plan, None)
+    torch.testing.assert_close(dx_routed_cuda, dx_routed_ref.float(), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(dp_w, dp_w_ref.float(), atol=1e-4, rtol=1e-4)
+    # Negative controls: zero and negated gradients must fail decisively.
+    for actual, ref in ((dx_routed_cuda, dx_routed_ref), (dp_w, dp_w_ref)):
+        for bad in (torch.zeros_like(actual), -actual):
+            with pytest.raises(AssertionError):
+                torch.testing.assert_close(bad, ref.float(), atol=1e-4, rtol=1e-4)
+
     # Two distinct visits with different routing tables keep independent plans & outputs.
     ids_v1 = _ids_k(tokens, GLM54_TOP_K, 909, num_experts)
     plan_v1 = build_plan_cuda(ids_v1, num_experts, top_k=GLM54_TOP_K)
@@ -337,3 +357,42 @@ def test_variable_topk_general_and_neg_zero(k):
         build_plan(ids, E, top_k=bad_k)
     with pytest.raises(ValueError, match=f"\\[T, {bad_k}\\]"):
         build_plan_cuda(ids, E, top_k=bad_k)
+
+
+@pytest.mark.skipif(not _ready() or not _plan_cuda_ready(), reason="moe_route_plan build")
+def test_glm54_top8_real_sequence_length_4096_and_validation():
+    """Verify GLM-5.4 top-8 at real sequence length (4,096 tokens, H=6,144) & fail-closed guards."""
+    from rl_engine.kernels.ops.cuda.moe import build_plan_cuda, combine_cuda, dispatch_backward_cuda
+    from rl_engine.kernels.ops.pytorch.moe.route_plan import GLM54_TOP_K
+
+    tokens, hidden = 4096, 6144
+    ids = _ids_k(tokens, GLM54_TOP_K, 4096)
+    want_plan = build_plan(ids, E, top_k=GLM54_TOP_K)
+    got_plan = build_plan_cuda(ids, E, top_k=GLM54_TOP_K)
+    assert torch.equal(got_plan.perm, want_plan.perm)
+    assert torch.equal(got_plan.inv, want_plan.inv)
+    assert torch.equal(got_plan.expert_offsets, want_plan.expert_offsets)
+
+    g = torch.Generator(device="cuda").manual_seed(4096)
+    rows = torch.randn(tokens * GLM54_TOP_K, hidden, generator=g, device="cuda").bfloat16()
+    shared = torch.randn(tokens, hidden, generator=g, device="cuda").bfloat16()
+    res = torch.randn(tokens, hidden, generator=g, device="cuda").bfloat16()
+    out_cuda = combine_cuda(rows, got_plan, shared, res)
+    out_gold = combine(rows, want_plan, shared, res)
+    assert torch.equal(out_cuda.view(torch.int16), out_gold.view(torch.int16))
+
+    dx_cuda = dispatch_backward_cuda(rows, got_plan, shared)
+    dx_gold = dispatch_backward(rows, want_plan, shared)
+    assert torch.equal(dx_cuda.view(torch.int32), dx_gold.view(torch.int32))
+
+    # Fail-closed validation on invalid K / shape.
+    empty_k = torch.empty((4, 0), device="cuda", dtype=torch.int32)
+    ids_1d = torch.zeros((4,), device="cuda", dtype=torch.int32)
+    too_wide = torch.zeros((2, 65), device="cuda", dtype=torch.int32)
+    for bad in (empty_k, ids_1d):
+        with pytest.raises(ValueError, match="\\[T, K\\]"):
+            build_plan(bad, E)
+        with pytest.raises(ValueError, match="\\[T, K\\]"):
+            build_plan_cuda(bad, E)
+    with pytest.raises(RuntimeError, match="1 <= K <= 64"):
+        build_plan_cuda(too_wide, E)

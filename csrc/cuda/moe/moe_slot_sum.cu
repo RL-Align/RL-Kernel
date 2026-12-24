@@ -174,6 +174,8 @@ void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Te
                   inv.dim() == 2 && inv.size(1) >= 1,
               "moe_slot_sum: inv must be contiguous int64 [T, K] with K >= 1");
   const int64_t tokens = inv.size(0);
+  TORCH_CHECK(tokens == 0 || rows.size(0) > 0,
+              "moe_slot_sum: rows must be non-empty when tokens > 0");
   TORCH_CHECK(out.size(0) == tokens && out.size(1) == rows.size(1) && out.size(1) % kVec == 0,
               "moe_slot_sum: out must be [T, H] with H % 8 == 0 and H equal to rows'");
   if (shared.has_value()) {
