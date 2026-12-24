@@ -879,3 +879,129 @@ def test_ocr_binding_regressions_integration_provenance_and_strict_cache():
         ).cache
         is strict_supplied
     )
+
+
+def test_bound_method_owner_observation_and_strict_integration_route_enforcement():
+    """Regressions for PR #1320 P1 (bound method owner capture) and P2 (strict route errors)."""
+    pol = SelectionPolicy(ExecutionPhase.PREFILL)
+    wl = _wl(numerical_contract_id="contract.v1")
+    reqs = _reqs(contract="contract.v1")
+    key = _kf(wl, "b128", pol)
+
+    # P1: bound method executor=op.forward & executor_factory=lambda _: op.forward observe op.
+    class _BoundMethodConflictOp:
+        def __init__(self) -> None:
+            self.executed_backend: str | None = None
+
+        def forward(self, value: Any) -> dict[str, Any]:
+            self.executed_backend = "fallback"
+            return {"output": value, "executed_implementation": "fast"}
+
+    class _BoundMethodCleanOp:
+        def __init__(self) -> None:
+            self.executed_backend: str | None = None
+
+        def forward(self, value: Any) -> Any:
+            self.executed_backend = "fast"
+            return value
+
+    fast_desc = _desc(
+        "fast", contract="contract.v1", extra_props={"implementation_family": "rl_kernel"}
+    )
+    sel = OperatorSelector(SemanticOperatorCatalog([fast_desc]))
+    binder = ExecutionPlanBinder(sel, cache=_strict_cache())
+
+    for label, make_kw in (
+        ("executor", lambda op: {"executor": op.forward}),
+        ("executor_factory", lambda op: {"executor_factory": lambda _lr, _o=op: _o.forward}),
+    ):
+        conflict_op = _BoundMethodConflictOp()
+        bound_conflict = binder.bind_site(
+            site_id=f"bm.conflict.{label}",
+            cache_key=key,
+            workload=wl,
+            requirements=reqs,
+            policy=pol,
+            **make_kw(conflict_op),
+        )
+        with pytest.raises(PlanBindingMismatchError, match="conflicting") as exc:
+            bound_conflict.execute("x")
+        assert exc.value.executed_implementation == "fallback"
+        assert bound_conflict.execution_records()[-1]["verified"] is False
+
+        clean_op = _BoundMethodCleanOp()
+        bound_clean = binder.bind_site(
+            site_id=f"bm.clean.{label}",
+            cache_key=key,
+            workload=wl,
+            requirements=reqs,
+            policy=pol,
+            **make_kw(clean_op),
+        )
+        res = bound_clean.execute("ok")
+        assert res.output == "ok" and res.provenance.verified is True
+        assert res.provenance.executed_implementation == "fast"
+
+    # P2: enforce_integration_plan=True rejects missing IntegrationPlan and unmapped operators.
+    no_plan_binder = ExecutionPlanBinder(
+        sel, cache=_strict_cache(), integration_plan=None, enforce_integration_plan=True
+    )
+    with pytest.raises(PlanBindingError, match="requires an IntegrationPlan"):
+        no_plan_binder.bind_site(
+            site_id="strict.no_plan",
+            cache_key=key,
+            workload=wl,
+            requirements=reqs,
+            policy=pol,
+            executor=lambda x: ExecutionObservation(x, "fast"),
+        )
+
+    rl_plan = IntegrationPlan.from_case_ids(attention="R/R", ffn="R/R", logp="R/R")
+    unmapped_wl = _wl(op="custom_unmapped_op", numerical_contract_id="contract.v1")
+    unmapped_key = _kf(unmapped_wl, "b128", pol)
+    unmapped_desc = _desc(
+        "custom_fast",
+        op="custom_unmapped_op",
+        contract="contract.v1",
+        extra_props={"implementation_family": "rl_kernel"},
+    )
+    unmapped_sel = OperatorSelector(SemanticOperatorCatalog([unmapped_desc]))
+    unmapped_cache = _strict_cache(_b("b128", (128, 4096), op="custom_unmapped_op"))
+    strict_unmapped_binder = rl_plan.create_execution_binder(
+        unmapped_sel, cache=unmapped_cache, enforce_integration_plan=True
+    )
+    with pytest.raises(PlanBindingError, match="unmapped operator"):
+        strict_unmapped_binder.bind_site(
+            site_id="strict.unmapped",
+            cache_key=unmapped_key,
+            workload=unmapped_wl,
+            requirements=reqs,
+            policy=pol,
+            executor=lambda x: ExecutionObservation(x, "custom_fast"),
+        )
+    # Supplying an explicit integration_module allows strict provenance verification to proceed.
+    bound_explicit = strict_unmapped_binder.bind_site(
+        site_id="strict.explicit",
+        cache_key=unmapped_key,
+        workload=unmapped_wl,
+        requirements=reqs,
+        policy=pol,
+        integration_module="ffn",
+        executor=lambda x: ExecutionObservation(x, "custom_fast"),
+    )
+    assert bound_explicit.integration_module == "ffn"
+    assert bound_explicit.integration_implementation == "rl_kernel"
+
+    # Non-enforced binder still allows unmapped operators without error.
+    lax_unmapped_binder = rl_plan.create_execution_binder(
+        unmapped_sel, cache=unmapped_cache, enforce_integration_plan=False
+    )
+    bound_lax = lax_unmapped_binder.bind_site(
+        site_id="lax.unmapped",
+        cache_key=unmapped_key,
+        workload=unmapped_wl,
+        requirements=reqs,
+        policy=pol,
+        executor=lambda x: ExecutionObservation(x, "custom_fast"),
+    )
+    assert bound_lax.integration_module is None and bound_lax.integration_implementation is None

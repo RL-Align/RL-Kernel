@@ -190,10 +190,15 @@ _INSTANCE_LOCKS: dict[int, tuple[weakref.ref[Any], threading.RLock]] = {}
 _STRIPED_FALLBACK_LOCKS: tuple[threading.RLock, ...] = tuple(threading.RLock() for _ in range(64))
 
 
+def _observation_owner(target: Any) -> Any:
+    """Resolve the owning instance of a bound method (or the callable itself)."""
+    owner = getattr(target, "__self__", None)
+    return owner if owner is not None else target
+
+
 def _lock_for_instance(instance: Any) -> threading.RLock:
     """Return a shared RLock bound to object identity without leaking memory."""
-    owner = getattr(instance, "__self__", None)
-    key_obj = owner if owner is not None else instance
+    key_obj = _observation_owner(instance)
     obj_id = id(key_obj)
     with _INSTANCE_LOCKS_GUARD:
         existing = _INSTANCE_LOCKS.get(obj_id)
@@ -279,10 +284,11 @@ def _read_target_observations(
 def _invoke_observed_callable(
     target: Callable[..., Any], args: tuple[Any, ...], kwargs: Mapping[str, Any]
 ) -> tuple[Any, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
-    with _lock_for_instance(target):
-        fresh_attrs, method_fresh = _prepare_fresh_sources(target)
+    owner = _observation_owner(target)
+    with _lock_for_instance(owner):
+        fresh_attrs, method_fresh = _prepare_fresh_sources(owner)
         raw_result = target(*args, **kwargs)
-        fresh, unverified = _read_target_observations(target, fresh_attrs, method_fresh)
+        fresh, unverified = _read_target_observations(owner, fresh_attrs, method_fresh)
         return raw_result, fresh, unverified
 
 
@@ -297,10 +303,11 @@ class _VerifiedInstanceExecutor:
 
     def __init__(self, instance: Any, provenance: OperatorInstanceProvenance) -> None:
         self._instance = instance
+        self._owner = _observation_owner(instance)
         self._provenance = provenance
         self._expected_type = type(instance)
         self._expected_path = stable_operator_path(instance)
-        self._lock = _lock_for_instance(instance)
+        self._lock = _lock_for_instance(self._owner)
         self._tls = threading.local()
 
     @property
@@ -330,14 +337,14 @@ class _VerifiedInstanceExecutor:
                 return _IdentityMutationResult(
                     None, f"mutated:{stable_operator_path(self._instance)}"
                 )
-            fresh_attrs, method_fresh = _prepare_fresh_sources(self._instance)
+            fresh_attrs, method_fresh = _prepare_fresh_sources(self._owner)
             raw_result = self._instance(*args, **kwargs)
             if self._identity_mutated():
                 return _IdentityMutationResult(
                     raw_result, f"mutated:{stable_operator_path(self._instance)}"
                 )
             fresh, unverified = _read_target_observations(
-                self._instance, fresh_attrs, method_fresh
+                self._owner, fresh_attrs, method_fresh
             )
             self._tls.observations = fresh
             self._tls.unverified_observations = unverified
@@ -574,13 +581,22 @@ def _resolve_integration_route(
     enforce: bool,
 ) -> tuple[str | None, str | None]:
     if integration_plan is None:
+        if enforce:
+            raise PlanBindingError(
+                "enforce_integration_plan=True requires an IntegrationPlan"
+            )
         return integration_module, None
     module = (
-        integration_module.strip().lower()
+        integration_module.strip().lower() or None
         if integration_module is not None
         else _INTEGRATION_MODULE_BY_OP.get(operator.strip().lower())
     )
     if module is None:
+        if enforce:
+            raise PlanBindingError(
+                f"enforce_integration_plan=True cannot verify unmapped operator "
+                f"{operator!r}: specify integration_module explicitly"
+            )
         return None, None
     target = _TARGET_BY_PHASE[phase]
     impl = integration_plan.implementation_for(module, target)
