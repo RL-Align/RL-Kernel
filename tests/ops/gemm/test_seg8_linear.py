@@ -133,7 +133,12 @@ def test_every_schedule_gives_the_same_bytes():
 
     a, w = _rand(130, 384, 6656, seed=9)
     with torch.no_grad():
-        outs = [seg8_linear_forward(a, w, schedule=s) for s in (8, 4, 2, 1)]
+        outs = [
+            seg8_linear_forward(a, w, schedule=s, cluster_n=cn, max_ctas=mc)
+            for s in (8, 4, 2, 1)
+            for cn in (1, 2)
+            for mc in (0, 3)
+        ]
         roots = [seg8_linear_forward(a, w, schedule=s, out_fp32=True) for s in (8, 4, 2, 1)]
     assert all(torch.equal(outs[0], o) for o in outs[1:])
     assert all(torch.equal(roots[0].view(torch.int32), r.view(torch.int32)) for r in roots[1:])

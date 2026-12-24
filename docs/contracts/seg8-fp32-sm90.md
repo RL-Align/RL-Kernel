@@ -62,8 +62,15 @@ rasterization, or on the schedule below.
 
 * One tile configuration for every M: CTA tile 128 x 128 x 64, warpgroup 0 issues TMA
   (`SWIZZLE_128B`, out-of-bounds rows zero-filled), warpgroups 1 and 2 each run the WGMMA k-loop on
-  64 rows. Four pipeline stages; one WGMMA group in flight; each segment drains before it folds.
-  M is padded to the tile height by TMA zero fill (M = 1 runs one 128-row tile).
+  64 rows. One WGMMA group in flight; each segment drains before it folds. M is padded to the tile
+  height by TMA zero fill (M = 1 runs one 128-row tile).
+* Pipeline depth 5 (8-segment subtrees, next to the 64 KB fold buffer) or 7 stages; two CTAs of a
+  cluster own N-adjacent tiles and each loads one 64-row half of their common A tile with TMA
+  multicast; the grid can be capped (persistent CTAs walk work items in a fixed static order while
+  the producer runs ahead into the next item). These only change where operands come from and
+  when, never which instructions consume them. Defaults: clusters of two when there are several
+  M-tiles and at least two N-tiles; no grid cap; subtree per CTA = 8 for several M-tiles, and for
+  one M-tile (decode) the size minimising waves x (segments per CTA + 1).
 * The fold of a CTA keeps at most three 64-register FP32 sets live; for an 8-segment subtree
   `(p0+p1)+(p2+p3)` waits in shared memory while `p6` and `p7` accumulate.
 * **Schedule** `per_cta` in {8, 4, 2, 1} (`select_per_cta`): a CTA folds an aligned subtree of

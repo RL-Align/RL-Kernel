@@ -24,9 +24,11 @@ constexpr int kInstrK = 16;         // one wgmma.m64n128k16 k-step
 constexpr int kBM = 128;            // CTA tile rows (2 consumer warpgroups x 64)
 constexpr int kBN = 128;            // CTA tile columns = the wgmma N
 constexpr int kBK = 64;             // TMA k-tile (4 k-steps); 128 B rows -> SWIZZLE_128B
-constexpr int kStages = 4;          // TMA pipeline depth
+// TMA pipeline depth: as many 32 KB stages as fit next to the CNT == 8 spill buffer (64 KB).
+constexpr int stages_for(int cnt) { return cnt == 8 ? 5 : 7; }
 constexpr int kThreads = 384;       // 1 producer + 2 consumer warpgroups
 constexpr int kGroupM = 16;         // grouped rasterization (schedule only; no effect on bits)
+constexpr int kClusterN = 2;        // CTA pair along N shares the A tile (TMA multicast)
 constexpr int kTileBytesA = kBM * kBK * 2;
 constexpr int kTileBytesB = kBN * kBK * 2;
 constexpr int kStageBytes = kTileBytesA + kTileBytesB;
@@ -81,6 +83,42 @@ __device__ __forceinline__ void tma_load_2d(uint32_t dst, const CUtensorMap *tma
       "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes "
       "[%0], [%1, {%2, %3}], [%4];" ::"r"(dst),
       "l"(reinterpret_cast<uint64_t>(tmap)), "r"(x), "r"(y), "r"(bar)
+      : "memory");
+}
+
+// Multicast variant: the box lands at the same CTA-relative offset `dst` in every CTA of
+// `cta_mask` and completes `bytes` on the mbarrier at offset `bar` of each destination CTA.
+__device__ __forceinline__ void tma_load_2d_multicast(uint32_t dst, const CUtensorMap *tmap,
+                                                      int x, int y, uint32_t bar,
+                                                      uint16_t cta_mask) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes"
+      ".multicast::cluster [%0], [%1, {%2, %3}], [%4], %5;" ::"r"(dst),
+      "l"(reinterpret_cast<uint64_t>(tmap)), "r"(x), "r"(y), "r"(bar), "h"(cta_mask)
+      : "memory");
+}
+
+__device__ __forceinline__ uint32_t cluster_ctarank() {
+  uint32_t r;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+  return r;
+}
+
+__device__ __forceinline__ void cluster_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;"
+               ::: "memory");
+}
+
+// Arrive on the mbarrier at CTA-relative offset `bar` of cluster CTA `cta`. Default semantics
+// (release at CTA scope), as CUTLASS does: `.release.cluster` lowers to MEMBAR.ALL.GPU before
+// every arrive, which measured 3x slower. The stage being released was only read by WGMMA,
+// which has retired (wgmma.wait_group) before the arrive.
+__device__ __forceinline__ void mbar_arrive_cluster(uint32_t bar, uint32_t cta) {
+  asm volatile(
+      "{\n.reg .b32 remote;\n"
+      "mapa.shared::cluster.u32 remote, %0, %1;\n"
+      "mbarrier.arrive.shared::cluster.b64 _, [remote];\n}\n" ::"r"(bar),
+      "r"(cta)
       : "memory");
 }
 

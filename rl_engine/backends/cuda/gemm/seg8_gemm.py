@@ -44,13 +44,26 @@ def _require(a: torch.Tensor, w: torch.Tensor) -> None:
 
 
 def select_per_cta(m: int, n: int, segments: int) -> int:
-    """Schedule: segments folded inside one CTA (largest subtree that still fills the GPU)."""
+    """Schedule: segments folded inside one CTA (bytes never depend on it).
 
-    tiles = -(-m // contract.TILE_M) * -(-n // contract.TILE_N)
+    Several M-tiles: the whole subtree in one CTA (FP32 partials would cost more than the waves
+    they fill). One M-tile (decode): pick the subtree size minimising waves x (segments per CTA +
+    one segment of fixed cost), ties to the larger subtree (fewer FP32 partials).
+    """
+
+    m_tiles = -(-m // contract.TILE_M)
+    n_tiles = -(-n // contract.TILE_N)
+    if m_tiles > 1:
+        return segments
+    best, best_cost = segments, None
     per_cta = segments
-    while per_cta > 1 and tiles * (segments // per_cta) < _MIN_CTAS:
+    while per_cta >= 1:
+        items = m_tiles * n_tiles * (segments // per_cta)
+        cost = -(-items // _MIN_CTAS) * (per_cta + 1)
+        if best_cost is None or cost < best_cost:
+            best, best_cost = per_cta, cost
         per_cta //= 2
-    return per_cta
+    return best
 
 
 def seg8_linear_forward(
@@ -60,13 +73,17 @@ def seg8_linear_forward(
     segments: int = contract.SEGMENTS,
     out_fp32: bool = False,
     schedule: int | str = "auto",
+    cluster_n: int | None = None,
+    max_ctas: int | None = None,
 ) -> torch.Tensor:
     """``a @ w.T`` under ``seg8_fp32_sm90.v1`` for ``a [..., K]`` and ``w [N, K]``.
 
     ``segments`` is the number of canonical segments the reduced dimension of this call holds:
     8 at TP1, ``8 / tp`` on a row-parallel TP rank (then ``out_fp32=True`` returns the rank's FP32
     subtree root for the fixed-tree collective). ``schedule`` is ``"auto"`` or an explicit
-    ``per_cta`` in (1, 2, 4, 8); it never changes the result.
+    ``per_cta`` in (1, 2, 4, 8); ``cluster_n`` (``None`` = kernel default, 1 or 2) is the number
+    of N-adjacent CTAs that share the A tile by TMA multicast; ``max_ctas`` (``None`` = kernel
+    default, 0 = one CTA per work item) caps a persistent grid. None of them changes the result.
     """
 
     _require(a, w)
@@ -90,7 +107,16 @@ def seg8_linear_forward(
         if per_cta not in contract.SUBTREE_SIZES or per_cta > segments:
             raise ValueError(f"per_cta must be one of {contract.SUBTREE_SIZES} and <= {segments}")
     with torch.cuda.device(a.device):
-        out = _C.seg8_gemm_sm90(a2d, w, segments, per_cta, out_fp32)
+        launch = {}
+        if cluster_n is not None:
+            if cluster_n not in (1, 2):
+                raise ValueError("cluster_n must be 1 or 2")
+            launch["cluster_n"] = int(cluster_n)
+        if max_ctas is not None:
+            if max_ctas < 0:
+                raise ValueError("max_ctas must be >= 0")
+            launch["max_ctas"] = int(max_ctas)
+        out = _C.seg8_gemm_sm90(a2d, w, segments, per_cta, out_fp32, **launch)
     return out.reshape(*lead, n)
 
 

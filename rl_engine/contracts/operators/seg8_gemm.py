@@ -35,12 +35,15 @@ CANONICAL_TREE = "((p0+p1)+(p2+p3))+((p4+p5)+(p6+p7))"
 ACCUMULATION_DTYPE = "float32"
 OUTPUT_ROUNDING = "bf16_rne_once"
 
-# Fixed launch configuration (schedule only; bytes do not depend on it).
+# Fixed tile configuration for every M, and the schedule knobs (none of them changes bytes):
+# pipeline depth per subtree size, grouped rasterization, the 2-CTA cluster along N that shares
+# the A tile by TMA multicast, and the persistent grid cap.
 TILE_M = 128
 TILE_N = 128
 TILE_K = 64
-STAGES = 4
+STAGES = {8: 5, 4: 7, 2: 7, 1: 7}
 GROUP_M = 16
+CLUSTER_N = (1, 2)
 SUBTREE_SIZES = (1, 2, 4, 8)
 
 SUPPORTED_TP = (1, 2, 4, 8)
@@ -70,6 +73,7 @@ def check_reduced_dim(k: int, segments: int = SEGMENTS) -> int:
 __all__ = [
     "ACCUMULATION_DTYPE",
     "CANONICAL_TREE",
+    "CLUSTER_N",
     "CONTRACT_ID",
     "CONTRACT_VERSION",
     "GROUP_M",
