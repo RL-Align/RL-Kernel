@@ -552,6 +552,23 @@ at::Tensor prefix_shared_attention(
 #endif
 
 #if defined(KERNEL_ALIGN_WITH_CUDA)
+// Wan 2.1/2.2 timestep conditioning (RFC #1352 row 04, ported from test-h3).
+torch::Tensor wan_timestep_sinusoid_forward(torch::Tensor timestep, int64_t num_channels,
+                                            double max_period, bool check_range);
+std::vector<torch::Tensor> wan_det_linear_forward(torch::Tensor x, torch::Tensor weight,
+                                                  c10::optional<torch::Tensor> bias,
+                                                  int64_t activation, bool save_pre_activation,
+                                                  bool out_fp32);
+torch::Tensor wan_det_linear_backward_input(torch::Tensor grad, torch::Tensor weight,
+                                            c10::ScalarType out_dtype);
+torch::Tensor wan_det_linear_backward_input_partials(torch::Tensor grad, torch::Tensor weight);
+torch::Tensor wan_det_linear_fold_chunks(torch::Tensor partial, c10::ScalarType out_dtype);
+std::vector<torch::Tensor> wan_det_linear_backward_weight(torch::Tensor grad, torch::Tensor x,
+                                                          c10::ScalarType w_dtype,
+                                                          bool with_bias);
+#endif
+
+#if defined(KERNEL_ALIGN_WITH_CUDA)
 // DSv4 per-token-group FP8 activation quantization (csrc/cuda/quant/fp8_group_quant.cu)
 std::vector<torch::Tensor> fp8_group_quant_forward(torch::Tensor x, bool scale_ue8m0);
 std::vector<torch::Tensor> fp8_group_quant_tokens_forward(torch::Tensor x, bool scale_ue8m0);
@@ -781,6 +798,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 attention backward: main KV compressor, entry grads -> d [wkv | wgate] score",
           py::arg("score"), py::arg("ape"), py::arg("d_src"), py::arg("meta"), py::arg("norm_w"),
           py::arg("cos_sin"), py::arg("ratio"), py::arg("eps"), py::arg("d_score"));
+    // Wan 2.1/2.2 timestep conditioning (RFC #1352 row 04, ported from test-h3).
+    m.def("wan_timestep_sinusoid_forward",
+          torch::wrap_pybind_function(wan_timestep_sinusoid_forward),
+          "Wan FP32 [cos | sin] timestep features for t in [0, 1000]",
+          py::arg("timestep"), py::arg("num_channels") = 256, py::arg("max_period") = 10000.0,
+          py::arg("check_range") = true);
+    m.def("wan_det_linear_forward", &wan_det_linear_forward,
+          "Batch-invariant warp-per-column / mma.sync linear (optional SiLU and FP32 output)",
+          py::arg("x"), py::arg("weight"), py::arg("bias") = py::none(),
+          py::arg("activation") = 0, py::arg("save_pre_activation") = false,
+          py::arg("out_fp32") = false);
+    m.def("wan_det_linear_backward_input", &wan_det_linear_backward_input,
+          "Deterministic grad @ weight with fixed 64-row N chunks folded in order",
+          py::arg("grad"), py::arg("weight"), py::arg("out_dtype"));
+    m.def("wan_det_linear_backward_input_partials", &wan_det_linear_backward_input_partials,
+          "Per-64-row-chunk FP32 partials of grad @ weight, before the ascending fold",
+          py::arg("grad"), py::arg("weight"));
+    m.def("wan_det_linear_fold_chunks", &wan_det_linear_fold_chunks,
+          "Ascending left fold of wan_det_linear_backward_input_partials, cast once",
+          py::arg("partial"), py::arg("out_dtype"));
+    m.def("wan_det_linear_backward_weight", &wan_det_linear_backward_weight,
+          "Deterministic dW/dbias as ascending-row FP32 folds",
+          py::arg("grad"), py::arg("x"), py::arg("w_dtype"), py::arg("with_bias") = true);
     m.def("moe_swiglu_quant", &moe_swiglu_quant,
           "P5 routed experts: FP32 z -> clamp-SwiGLU * p_s -> (MXFP8 codes, scales, BF16 h), "
           "byte-equal to the fused fc1 epilogue; optional per-token z_add (LoRA fc1 delta)",
