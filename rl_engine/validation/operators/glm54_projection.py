@@ -48,8 +48,9 @@ GLM54_LORA_ALPHA = 32
 GLM54_WEIGHT_INIT_RANGE = 0.02
 GLM54_DIMENSION_SOURCE = (
     "Miles snapshot 96842d30a508c2afd5846a1f8bc94f969e3c0eac "
-    "scripts/models/glm5.4-754B.py + RFC #1388 section 2; "
-    "shapes reconciled with RFC #1388 row 04 capacity_and_fixture design"
+    "scripts/models/glm5.4-754B.py + RFC #1388 section 2 (pinned frozen design); "
+    "row 04 capacity_and_fixture reconciliation and padded vocab 155648 remain "
+    "pending confirmation (R5)"
 )
 WORK_ITEM = "rfc1388-13"
 
@@ -230,6 +231,142 @@ T5_M_DX_LM_NAIVE = (1, 8, 32)
 T5_M_DX_OTHER = (1, 8, 64)
 T5_TP_SIZES = (2, 4, 8)
 
+GLM54_INPUT_DISTRIBUTION = {
+    "x": "N(0,1) -> bfloat16",
+    "weight": "N(0,0.02) -> bfloat16",
+    "dy": "N(0,1) -> bfloat16",
+    "generator": (
+        "torch.randn float32 * scale on target device -> bfloat16; "
+        "seed offsets x=seed, weight=seed+1, dy=seed+2"
+    ),
+    "boundary_second_seed": BOUNDARY_SECOND_SEED,
+    "padded_vocab": (
+        "real weight rows / dy columns use the same generators as the unpadded "
+        "inputs; padding weight rows and dy padding columns are zero"
+    ),
+}
+
+GLM54_ROW04_RECONCILIATION = {
+    "status": "pending_confirmation",
+    "reference": (
+        "read-only check of sibling worktree rlk-1388-04-capacity-fixture "
+        "design doc (RFC #1388 row 04)"
+    ),
+    "observed_head": "0192520484a2f3cd93f08b8aad48fbe6c1dd00ce",
+    "observed_design_sha256": ("0b3932f936c454b1d991e42e38e37016524f4d776d1a3de81ad5d1345265a4c2"),
+    "observed_on": "2026-12-24",
+    "fixture_artifact": (
+        "no committed fixture artifact at check; row 04 implementation in progress"
+    ),
+    "confirmed_shapes": {
+        "hidden_size": 6144,
+        "vocab_size": 154880,
+        "q_a_proj": [2048, 6144],
+        "q_b_proj": [16384, 2048],
+        "kv_a_proj_with_mqa": [576, 6144],
+        "kv_b_proj": [28672, 512],
+        "o_proj": [6144, 16384],
+        "lm_head": [154880, 6144],
+    },
+    "padded_vocab_155648": (
+        "not found in the row 04 design/implementation at check; pending R5 (row 04/28)"
+    ),
+}
+
+DESIGN_CONFIRMATIONS = (
+    {
+        "id": "R1",
+        "status": "pending_confirmation",
+        "assumption": (
+            "Per-path same-topology gold (SM90 leaf-space vs Triton/CUDA-naive "
+            "element-midpoint); no cross-backend bitwise equality claim"
+        ),
+    },
+    {
+        "id": "R2",
+        "status": "pending_confirmation",
+        "assumption": (
+            "LM dX K=154880/155648 is qualified on the deterministic CUDA naive "
+            "element-midpoint fallback; SM90 fast path is not claimed"
+        ),
+    },
+    {
+        "id": "R3",
+        "status": "pending_confirmation",
+        "assumption": (
+            "WS1 contract tolerances + same-path tree gold + FP32 diagnostics + "
+            "raw-bit bits_equal; standard/contract unchanged"
+        ),
+    },
+    {
+        "id": "R4",
+        "status": "pending_confirmation",
+        "assumption": ("SM90LMHeadOp, TritonLMHeadOp and det_gemm_linear LM paths all covered"),
+    },
+    {
+        "id": "R5",
+        "status": "pending_confirmation",
+        "assumption": (
+            "Real vocab 154880 and projection shapes pinned from RFC #1388 section 2/"
+            "Miles snapshot; padded vocab 155648 pending row 04/28 reconciliation"
+        ),
+    },
+    {
+        "id": "R6",
+        "status": "pending_confirmation",
+        "assumption": (
+            "LoRA rank 16/alpha 32 adapter arithmetic and dA/dB gradients are out of scope (row 27)"
+        ),
+    },
+    {
+        "id": "R7",
+        "status": "pending_confirmation",
+        "assumption": (
+            "cublaslt_nosplitk optional T7 path is wired in its own subprocess; not "
+            "part of main evidence unless run"
+        ),
+    },
+    {
+        "id": "R8",
+        "status": "pending_confirmation",
+        "assumption": (
+            "H20 SM90 host/extension availability must be verified on target hardware; "
+            "CPU tests are not GPU evidence"
+        ),
+    },
+    {
+        "id": "R9",
+        "status": "pending_confirmation",
+        "assumption": (
+            "LM accuracy uses small-M subsets with row-chunked gold; row invariance covers larger M"
+        ),
+    },
+    {
+        "id": "R10",
+        "status": "pending_confirmation",
+        "assumption": (
+            "SM90 tile size has no runtime knob; tiling coverage uses Triton leaf "
+            "configs/fused, M chunking, N column splits, K/N split policies, naive "
+            "fallback and optional cublaslt"
+        ),
+    },
+    {
+        "id": "R11",
+        "status": "pending_confirmation",
+        "assumption": (
+            "Synthetic inputs x~N(0,1), W~N(0,0.02), dY~N(0,1) BF16; reconcile with "
+            "the row 04 fixture if it defines another distribution"
+        ),
+    },
+    {
+        "id": "R12",
+        "status": "pending_confirmation",
+        "assumption": (
+            "Local implementation/commit only; no push/PR/GitHub actions; row 04 dependency noted"
+        ),
+    },
+)
+
 # 8-way merge-order negative control: balanced = 1.0078125, left-fold = 1.0.
 LEFT_FOLD_NEGATIVE_PARTIALS = (
     1.0,
@@ -305,6 +442,22 @@ def validate_projection_dimensions(
     if frozen_names != {"kv_b", "lm_head"}:
         failures.append(f"unexpected frozen projections: {sorted(frozen_names)}")
 
+    pinned_literals = (
+        ("GLM54_HIDDEN", GLM54_HIDDEN, 6144),
+        ("GLM54_HEADS", GLM54_HEADS, 64),
+        ("GLM54_Q_LORA_RANK", GLM54_Q_LORA_RANK, 2048),
+        ("GLM54_KV_LORA_RANK", GLM54_KV_LORA_RANK, 512),
+        ("GLM54_QK_HEAD_DIM", GLM54_QK_HEAD_DIM, 192),
+        ("GLM54_QK_ROPE_DIM", GLM54_QK_ROPE_DIM, 64),
+        ("GLM54_V_HEAD_DIM", GLM54_V_HEAD_DIM, 256),
+        ("GLM54_VOCAB", GLM54_VOCAB, 154880),
+        ("GLM54_PADDED_VOCAB", GLM54_PADDED_VOCAB, 155648),
+        ("GLM54_LORA_RANK", GLM54_LORA_RANK, 16),
+        ("GLM54_LORA_ALPHA", GLM54_LORA_ALPHA, 32),
+    )
+    for label, actual, expected in pinned_literals:
+        if actual != expected:
+            failures.append(f"{label} expected {expected}, got {actual}")
     if GLM54_HEADS != 64:
         failures.append(f"GLM54_HEADS expected 64, got {GLM54_HEADS}")
     if GLM54_QK_HEAD_DIM + GLM54_QK_ROPE_DIM != 256:
@@ -1277,7 +1430,10 @@ __all__ = [
     "CHUNK_REORDER_M_P6_CUDA_FWD",
     "CHUNK_REORDER_M_TRITON",
     "CUBLASLT_BACKEND_ID",
+    "DESIGN_CONFIRMATIONS",
     "GLM54_DIMENSION_SOURCE",
+    "GLM54_INPUT_DISTRIBUTION",
+    "GLM54_ROW04_RECONCILIATION",
     "GLM54_HEADS",
     "GLM54_HIDDEN",
     "GLM54_KV_LORA_RANK",

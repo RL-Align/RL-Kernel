@@ -1143,11 +1143,103 @@ def test_tiling_split_failure_and_path_switch_are_reported():
     assert len(rows) == 2
     assert all(row["passed"] is False for row in rows)
     forward_row = [row for row in rows if row["operation"] == "forward"][0]
+    assert forward_row["path_switch"] is True
+    assert forward_row["skipped_raw_bit_compare"] is True
+    assert forward_row["mismatch_count"] == 0
+    assert forward_row["mismatches"] >= 1
     assert any(not check["matched"] for check in forward_row["partial_path_checks"])
     dx_row = [row for row in rows if row["operation"] == "dx"][0]
     assert dx_row["passed"] is False
+    assert dx_row.get("path_switch", False) is False
+    assert dx_row["mismatch_count"] > 0
     assert any("path switch" in failure for failure in failures)
-    assert any("T5 forward K split failed" in failure for failure in failures)
+    assert any("T5 dX N split failed" in failure for failure in failures)
+    assert not any("T5 forward K split failed" in failure for failure in failures)
+
+
+def test_path_switch_with_equal_outputs_never_passes_raw_bit_rows():
+    runtimes = _fake_runtimes()
+    projections = _tiny_projections()
+    plan = harness.QualificationPlan(
+        seed=123,
+        quick=False,
+        accuracy=(),
+        invariance=(),
+        tiling=(
+            harness.TilingCase(
+                "T4",
+                "cuda",
+                "tiny",
+                "forward",
+                "det_gemm",
+                1,
+                {
+                    "split_kind": "forward_output_columns",
+                    "parts": (2,),
+                    "padded_vocab": False,
+                },
+                seed=123,
+            ),
+            harness.TilingCase(
+                "T5",
+                "cuda",
+                "tiny",
+                "forward",
+                "det_gemm",
+                1,
+                {"tp": 2, "split_kind": "forward_k"},
+                seed=123,
+            ),
+        ),
+    )
+
+    def switching_path(operation, k_red, n_out):
+        if operation == "forward" and (k_red < 256 or n_out < 256):
+            path = glm.PATH_C_NAIVE_TREE
+        else:
+            path = glm.cuda_det_gemm_path_id(
+                k_red,
+                n_out,
+                operation=operation,
+                backend_id=glm.SM90_BACKEND_ID,
+            )
+        return {
+            "path_id": path,
+            "det_gemm_backend_id": glm.SM90_BACKEND_ID,
+            "kernel_id": "fake",
+            "actual_backend": "cuda",
+        }
+
+    # Outputs are identical across paths; raw-bit comparison is still forbidden.
+    switching = harness.Glm54Runtime(
+        **{**runtimes["cuda"].__dict__, "det_gemm_path": switching_path}
+    )
+    failures: list[str] = []
+    negative: list[dict] = []
+    not_applicable: list[dict] = []
+    lmemory: dict[str, float | None] = {}
+    with glm.strict_fp32_context("cpu"):
+        rows = harness._execute_tiling_cases(
+            plan,
+            {"cuda": switching},
+            projections,
+            device=torch.device("cpu"),
+            failures=failures,
+            negative_controls=negative,
+            not_applicable=not_applicable,
+            lmemory=lmemory,
+        )
+    assert len(rows) == 2
+    for row in rows:
+        assert row["passed"] is False
+        assert row["path_switch"] is True
+        assert row["skipped_raw_bit_compare"] is True
+        assert row["mismatch_count"] == 0
+        assert row["mismatches"] >= 1
+        assert row["N"] > 0
+    assert any("path switch" in failure for failure in failures)
+    assert not any("T4 forward column split failed" in failure for failure in failures)
+    assert not any("T5 forward K split failed" in failure for failure in failures)
 
 
 def test_t5_negative_control_mode_is_cuda_specific_and_lists_exclusions():
@@ -1208,6 +1300,162 @@ def test_path_assertions_match_design_for_fake_runtimes():
     ]
     assert padded_p6_dx[0]["n_out"] == glm.GLM54_HIDDEN
     assert padded_p6_dx[0]["k_red"] == glm.GLM54_PADDED_VOCAB
+
+
+def test_t1_execution_records_entry_note_and_requires_fused_scalar():
+    runtimes = _fake_runtimes()
+    projections = _tiny_projections()
+    plan = harness.QualificationPlan(
+        seed=123,
+        quick=False,
+        accuracy=(),
+        invariance=(),
+        tiling=(
+            harness.TilingCase(
+                "T1",
+                "triton",
+                "tiny",
+                "forward",
+                "det_gemm",
+                4,
+                {
+                    "variants": ("fused_auto", "fused_scalar"),
+                    "negative": "fused_dot",
+                    "entry_note": "TritonDetGemmOp/_triton_tree_gemm",
+                },
+                seed=123,
+            ),
+            harness.TilingCase(
+                "T1",
+                "triton",
+                "lm_head",
+                "forward",
+                "lm_head",
+                4,
+                {
+                    "variants": ("fused_auto", "fused_scalar"),
+                    "negative": "fused_dot",
+                    "entry_note": "TritonLMHeadOp.forward BF16 uses _triton_tree_gemm",
+                },
+                seed=123,
+            ),
+        ),
+    )
+    failures: list[str] = []
+    negative: list[dict] = []
+    not_applicable: list[dict] = []
+    lmemory: dict[str, float | None] = {}
+    with glm.strict_fp32_context("cpu"):
+        rows = harness._execute_tiling_cases(
+            plan,
+            {"triton": runtimes["triton"]},
+            projections,
+            device=torch.device("cpu"),
+            failures=failures,
+            negative_controls=negative,
+            not_applicable=not_applicable,
+            lmemory=lmemory,
+        )
+    assert failures == []
+    assert len(rows) == 4
+    scalar_rows = [row for row in rows if row["variant_label"] == "fused_scalar"]
+    auto_rows = [row for row in rows if row["variant_label"] == "fused_auto"]
+    assert all(row["passed"] is True for row in scalar_rows)
+    assert all(row["fused_eligible"] is True for row in scalar_rows)
+    assert all(row["effective_schedule"] == "fused_scalar" for row in scalar_rows)
+    assert all(row["fused_eligible"] is False for row in auto_rows)
+    assert all(row["auto_falls_back_to_legacy"] is True for row in auto_rows)
+    for row in rows:
+        assert row["entry_note"]
+        if row["entry_point"] == "lm_head":
+            assert row["direct_tree_gemm_entry"] is True
+            assert "triton_tree_gemm" in row["entry_note"]
+    assert len(negative) == 2
+    assert all(row["passed"] for row in negative)
+    assert {row["name"] for row in negative} == {
+        "T1-fused-dot-rejected-tiny-det_gemm-forward-M4",
+        "T1-fused-dot-rejected-lm_head-lm_head-forward-M4",
+    }
+
+    disabled = harness.Glm54Runtime(
+        **{
+            **runtimes["triton"].__dict__,
+            "triton_fused_eligible": lambda *args, **kwargs: False,
+        }
+    )
+    failures = []
+    negative = []
+    with glm.strict_fp32_context("cpu"):
+        rows = harness._execute_tiling_cases(
+            plan,
+            {"triton": disabled},
+            projections,
+            device=torch.device("cpu"),
+            failures=failures,
+            negative_controls=negative,
+            not_applicable=not_applicable,
+            lmemory=lmemory,
+        )
+    scalar_rows = [row for row in rows if row["variant_label"] == "fused_scalar"]
+    assert all(row["passed"] is False for row in scalar_rows)
+    assert any("T1 fused_scalar not eligible" in failure for failure in failures)
+
+
+def test_t3_execution_and_m_chunked_gold_metadata():
+    runtimes = _fake_runtimes()
+    projections = _tiny_projections()
+    plan = harness.QualificationPlan(
+        seed=123,
+        quick=False,
+        accuracy=(harness.AccuracyCase("triton", "lm_head", "det_gemm", "forward", 4, 123),),
+        invariance=(),
+        tiling=(
+            harness.TilingCase(
+                "T3",
+                "triton",
+                "tiny",
+                "forward",
+                "det_gemm",
+                4,
+                {"rows_per_chunk": 2, "workspace_triggered": False},
+                seed=123,
+            ),
+        ),
+    )
+    contract = load_contract()
+    failures: list[str] = []
+    negative: list[dict] = []
+    not_applicable: list[dict] = []
+    lmemory: dict[str, float | None] = {}
+    with glm.strict_fp32_context("cpu"):
+        accuracy_rows, lm_rows = harness._execute_accuracy_cases(
+            plan,
+            {"triton": runtimes["triton"]},
+            projections,
+            contract=contract,
+            device=torch.device("cpu"),
+            arch_key=None,
+            gold_chunk_rows=2,
+            failures=failures,
+            lmemory=lmemory,
+        )
+        rows = harness._execute_tiling_cases(
+            plan,
+            {"triton": runtimes["triton"]},
+            projections,
+            device=torch.device("cpu"),
+            failures=failures,
+            negative_controls=negative,
+            not_applicable=not_applicable,
+            lmemory=lmemory,
+        )
+    assert failures == []
+    assert accuracy_rows[0]["passed"] is True
+    assert accuracy_rows[0]["gold_chunk_rows"] == 2
+    assert accuracy_rows[0]["gold_chunk_calls"] == 2
+    assert lm_rows and lm_rows[0]["gold_chunk_calls"] == 2
+    assert len(rows) == 1 and rows[0]["passed"] is True
+    assert rows[0]["category"] == "T3"
 
 
 # --------------------------------------------------------------------------- #
@@ -1275,6 +1523,9 @@ def test_validate_preflight_passes_for_valid_sm90_inputs_and_records_tolerances(
     pending_items = {row["item"] for row in result["pending"]}
     assert any("ROCm" in item for item in pending_items)
     assert any("C-CUBLASLT" in item for item in pending_items)
+    assert any("R5" in item for item in pending_items)
+    assert any("R11" in item for item in pending_items)
+    assert any("R1/R3" in item or "R2" in item for item in pending_items)
     resolutions = result["tolerance_resolutions"]
     assert resolutions["cuda_bf16:forward_accuracy:reduction:bfloat16"]["atol"] == 0.05
     assert resolutions["cuda_bf16:gradient_accuracy:reduction:bfloat16"]["atol"] == 0.1
@@ -1493,21 +1744,6 @@ def test_run_qualification_fake_cpu_report_schema_and_quick(tmp_path, monkeypatc
     )
     monkeypatch.setattr(harness, "_execution_device", lambda probe: torch.device("cpu"))
     monkeypatch.setattr(
-        harness,
-        "validate_preflight",
-        lambda **kwargs: {
-            "ok": True,
-            "failures": [],
-            "pending": [
-                {"item": "ROCm gfx942/gfx950", "status": "not_run", "reason": "pending"},
-                {"item": "C-CUBLASLT optional T7", "status": "not_run", "reason": "pending"},
-            ],
-            "tolerance_resolutions": {},
-            "cublaslt_mode": False,
-            "selected_candidates": ["cuda", "triton"],
-        },
-    )
-    monkeypatch.setattr(
         harness, "build_qualification_plan", lambda seed=123, quick=False: _tiny_plan(quick=quick)
     )
     args = harness.parse_args(
@@ -1557,6 +1793,20 @@ def test_run_qualification_fake_cpu_report_schema_and_quick(tmp_path, monkeypatc
     assert "triton_prepared_requires_grad_rejected" in negative_names
     assert all(row["passed"] for row in loaded["negative_controls"])
     assert loaded["path_assertions"] and all(row["matched"] for row in loaded["path_assertions"])
+    assert loaded["confirmations"] and len(loaded["confirmations"]) == 12
+    assert {item["id"] for item in loaded["confirmations"]} == {
+        f"R{index}" for index in range(1, 13)
+    }
+    assert all(item["status"] == "pending_confirmation" for item in loaded["confirmations"])
+    assert set(loaded["input_distribution"]) >= {"x", "weight", "dy"}
+    assert loaded["environment"]["input_distribution"] == loaded["input_distribution"]
+    assert loaded["dimension_reconciliation"]["status"] == "pending_confirmation"
+    assert "padded_vocab_155648" in loaded["dimension_reconciliation"]
+    pending_text = " ".join(row["item"] for row in loaded["pending"])
+    assert "R5" in pending_text and "R11" in pending_text and "R2" in pending_text
+    assert "comparator_tolerance_threshold_boundary" in negative_names
+    assert "noncontiguous_weight_raw_equal_cuda" in negative_names
+    assert "noncontiguous_weight_raw_equal_triton" in negative_names
     assert any(row.get("path_hint") == glm.PATH_T_LMHEAD_FP32 for row in loaded["not_applicable"])
     assert all(
         row["N"] > 0 and row["passed"] for row in loaded["invariance"]
@@ -1650,6 +1900,42 @@ def test_run_qualification_failure_propagates_to_exit_code_and_json(tmp_path, mo
     loaded = json.loads(output_path.read_text(encoding="utf-8"))
     assert loaded["overall_passed"] is False
     assert loaded["failures"] == report["failures"]
+
+
+def test_runtime_setup_failure_writes_json_and_fails_closed(tmp_path, monkeypatch):
+    contract, device_probe, backend_record, extension_info, triton_info = (
+        _valid_fake_preflight_inputs()
+    )
+    monkeypatch.setattr(harness, "collect_device_probe", lambda device: device_probe)
+    monkeypatch.setattr(harness, "collect_extension_info", lambda: extension_info)
+    monkeypatch.setattr(harness, "collect_triton_info", lambda: triton_info)
+    monkeypatch.setattr(harness.glm, "det_gemm_backend_record", lambda: dict(backend_record))
+    monkeypatch.setattr(harness, "_execution_device", lambda probe: torch.device("cpu"))
+
+    def exploding_runtime(record, loaded):
+        raise RuntimeError("simulated runtime setup failure")
+
+    monkeypatch.setattr(harness, "_make_cuda_runtime", exploding_runtime)
+    output_path = tmp_path / "runtime_failure.json"
+    args = harness.parse_args(
+        [
+            "--device",
+            "cuda",
+            "--candidate",
+            "cuda",
+            "--output",
+            str(output_path),
+        ]
+    )
+    report, exit_code = harness.run_qualification(
+        args, environ={"RL_KERNEL_DET_GEMM_BACKEND": "sm90"}
+    )
+    assert exit_code == 1
+    assert report["overall_passed"] is False
+    assert any("harness setup/runtime error" in failure for failure in report["failures"])
+    loaded = json.loads(output_path.read_text(encoding="utf-8"))
+    assert loaded["overall_passed"] is False
+    assert any("simulated runtime setup failure" in f for f in loaded["failures"])
 
 
 def test_preflight_failure_writes_json_before_exit_on_cpu(tmp_path, monkeypatch):

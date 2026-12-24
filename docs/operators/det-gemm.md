@@ -130,7 +130,9 @@ backward and chunked shapes.
 
 ## GLM-5.4 projection GEMM qualification (RFC #1388 work item 13)
 
-`det_gemm` is reused (not modified) to qualify the six GLM-5.4 projection GEMMs
+The `det_gemm` kernel and backend code are reused without modification (the
+reference gold module gains `ElementSplitTreeReferenceOp`) to qualify the six
+GLM-5.4 projection GEMMs
 at pinned dimensions: **Q-A** `6144→2048`, **Q-B** `2048→16384`
 (`64×(192+64)`), **KV-A** `6144→576` (`512+64`), **KV-B** `512→28672`
 (`64×(192+256)`), **O** `16384→6144`, and **LM** `6144→154880` (padded
@@ -182,12 +184,19 @@ Known limitations / pending qualifications:
   and `ElementSplitTreeReferenceOp` (Triton / CUDA naive element-midpoint)
   differ bitwise on non-power-of-two K; CUDA and Triton are qualified against
   their own topology gold and raw-bit invariance, not against each other.
-- **Padded vocab 155648**: real vocab 154880 and projection shapes are
-  reconciled with RFC #1388 row 04; padded width remains pending row 28/04
-  confirmation (design §5 R5). Real columns are gated; padding columns are
-  isolated and excluded from accuracy.
+- **Padded vocab 155648**: real vocab 154880 and projection shapes are pinned
+  from RFC #1388 §2 / the Miles snapshot; a read-only check of the row 04
+  design document matched the real shapes, but no row 04 fixture artifact was
+  available and padded width 155648 remains pending row 04/28 confirmation
+  (design §5 R5). Real columns are gated; padding columns are isolated and
+  excluded from accuracy.
 - **Optional backends/next stages**: `cublaslt_nosplitk` is an optional
   non-tree second strict backend run in its own subprocess with its startup
   environment contract; ROCm gfx942/gfx950 qualification is a separate stage.
   H20 GPU evidence is produced only by running the command above on the target
   host and is not claimed from CPU tests.
+- **Evidence assumptions**: the JSON evidence records the synthetic input
+  distribution (`input_distribution`), lists the frozen design §5 R1–R12
+  assumptions as `pending_confirmation` (`confirmations`, with key items also in
+  `pending`), and records the read-only row 04 design check in
+  `dimension_reconciliation`. CPU tests are not GPU evidence.

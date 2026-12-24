@@ -144,10 +144,16 @@ def _make_cuda_runtime(backend_record: Mapping[str, Any], contract: Mapping[str,
             operation=operation,
             backend_id=backend_id,
         )
+        if path == glm.PATH_C_NAIVE_TREE:
+            kernel_id = "rl_engine._C.det_gemm_fwd:naive_scalar_element_midpoint_tree"
+        elif path == glm.PATH_C_CUBLASLT:
+            kernel_id = "torch.mm:cublaslt_nosplitk"
+        else:
+            kernel_id = backend_id
         return {
             "path_id": path,
             "det_gemm_backend_id": backend_id,
-            "kernel_id": backend_id,
+            "kernel_id": kernel_id,
             "actual_backend": "cuda",
             "requested_backend_env": backend_record.get("requested_backend_env"),
         }
@@ -162,6 +168,8 @@ def _make_cuda_runtime(backend_record: Mapping[str, Any], contract: Mapping[str,
         )
         if entry_point == "lm_head":
             kernel_id = "rl_engine._C.lm_head_sm90_forward"
+        elif path == glm.PATH_C_NAIVE_TREE:
+            kernel_id = "rl_engine._C.det_gemm_fwd:naive_scalar_element_midpoint_tree"
         else:
             kernel_id = "rl_engine._C.det_gemm_fwd"
         return {
@@ -1289,7 +1297,6 @@ def build_tiling_cases(
                     "lm_head",
                     "forward",
                     "lm_head",
-                    lm_head.k,
                     0,
                     {"tp": tp, "split_kind": "forward_k"},
                     applicable=False,
@@ -1502,7 +1509,13 @@ def validate_preflight(
     failures: list[str] = []
     pending: list[dict[str, Any]] = []
     tolerance_resolutions: dict[str, Any] = {}
-    selected = ["cuda", "triton"] if args.candidate == "both" else [args.candidate]
+    if args.candidate not in ("cuda", "triton", "both"):
+        failures.append(f"--candidate must be 'cuda', 'triton' or 'both', got {args.candidate!r}")
+        selected: list[str] = []
+    else:
+        selected = ["cuda", "triton"] if args.candidate == "both" else [args.candidate]
+    if not selected:
+        failures.append("no candidate profile selected; refusing to report empty success")
 
     if args.device != "cuda":
         failures.append(
@@ -1652,6 +1665,42 @@ def validate_preflight(
             "reason": "optional diagnostic only; not a GLM execution path",
         }
     )
+    pending.extend(
+        [
+            {
+                "item": "R1/R3 same-path tree gold and WS1 tolerance interpretation",
+                "status": "pending_confirmation",
+                "reason": (
+                    "implemented per frozen design section 2.4 (same-topology gold + contract "
+                    "tolerances + FP32 diagnostics + bits_equal); owner confirmation pending"
+                ),
+            },
+            {
+                "item": "R2 LM dX CUDA naive element-midpoint fallback",
+                "status": "pending_confirmation",
+                "reason": (
+                    "K=154880/155648 exceeds SM90 K-tree budget; qualified on naive fallback "
+                    "gold, SM90 fast path not claimed; acceptance pending"
+                ),
+            },
+            {
+                "item": "R5 padded vocab 155648 / row 04 fixture reconciliation",
+                "status": "pending_confirmation",
+                "reason": (
+                    "real 154880 and projection shapes pinned; row 04 design checked read-only "
+                    "without a fixture artifact; padded 155648 pending row 04/28 confirmation"
+                ),
+            },
+            {
+                "item": "R11 input distribution",
+                "status": "pending_confirmation",
+                "reason": (
+                    "x~N(0,1), W~N(0,0.02), dY~N(0,1) BF16 synthetic inputs used; reconcile "
+                    "with 04 fixture if it specifies a different distribution"
+                ),
+            },
+        ]
+    )
     return {
         "ok": not failures,
         "failures": failures,
@@ -1760,6 +1809,9 @@ def collect_environment(
         "work_item": glm.WORK_ITEM,
         "dimension_source": glm.GLM54_DIMENSION_SOURCE,
         "hw_role": "1x NVIDIA H20 96GB SM90 (CUDA first; ROCm next)",
+        "input_distribution": dict(glm.GLM54_INPUT_DISTRIBUTION),
+        "dimension_reconciliation": dict(glm.GLM54_ROW04_RECONCILIATION),
+        "confirmations": [dict(item) for item in glm.DESIGN_CONFIRMATIONS],
     }
 
 
@@ -1863,13 +1915,14 @@ def _forward_by_entry(
 
 def _invariance_stats_for_pairs(
     pairs: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    row_maps: Sequence[Sequence[int] | None] | None = None,
 ) -> dict[str, Any]:
     total_n = 0
     mismatch_count = 0
     weighted_abs = 0.0
     max_abs = 0.0
     first = None
-    for actual, expected in pairs:
+    for pair_index, (actual, expected) in enumerate(pairs):
         stats = glm.compare_raw_bits(actual, expected)
         total_n += stats["N"]
         mismatch_count += int(stats["mismatch_count"])
@@ -1877,7 +1930,22 @@ def _invariance_stats_for_pairs(
             weighted_abs += stats["mean_abs_diff"] * stats["N"]
             max_abs = max(max_abs, stats["max_abs_diff"])
         if first is None and not stats["equal"]:
-            first = stats["first_mismatch_row_col"]
+            candidate_first = stats["first_mismatch_row_col"]
+            if (
+                row_maps is not None
+                and pair_index < len(row_maps)
+                and row_maps[pair_index] is not None
+                and candidate_first is not None
+                and len(candidate_first) >= 2
+            ):
+                mapping = row_maps[pair_index]
+                relative_row = int(candidate_first[0])
+                logical_row = (
+                    int(mapping[relative_row]) if relative_row < len(mapping) else relative_row
+                )
+                first = [logical_row, int(candidate_first[1])]
+            else:
+                first = candidate_first
     return {
         "N": total_n,
         "mismatch_count": mismatch_count,
@@ -1899,18 +1967,21 @@ def _diagnostics_in_batch(
     order = torch.randperm(m, generator=torch.Generator().manual_seed(seed + 1 + m))
     assignment = order % p
     pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    row_maps: list[list[int] | None] = []
     for output_index in range(len(output_names)):
         batch_output = recorded[p][output_index]
         for j in range(p):
             positions = torch.nonzero(assignment == j, as_tuple=False).reshape(-1)
             if positions.numel() == 0:
                 continue
+            position_list = [int(value) for value in positions.tolist()]
             positions = positions.to(batch_output.device)
             actual = batch_output.index_select(0, positions)
             reference = recorded[j][output_index]
             expected = reference.expand_as(actual)
             pairs.append((actual, expected))
-    return _invariance_stats_for_pairs(pairs)
+            row_maps.append(position_list)
+    return _invariance_stats_for_pairs(pairs, row_maps)
 
 
 def _diagnostics_chunk(
@@ -1923,15 +1994,21 @@ def _diagnostics_chunk(
         return {"N": 0, "mismatch_count": 0, "mean_abs_diff": 0.0, "max_abs_diff": 0.0}
     full, first, second, reordered, zero_padded, random_padded = recorded
     perm = torch.randperm(m, generator=torch.Generator().manual_seed(seed))
+    perm_list = [int(value) for value in perm.tolist()]
     pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    row_maps: list[list[int] | None] = []
     for output_index in range(len(output_names)):
         full_out = full[output_index]
         chunked = torch.cat([first[output_index], second[output_index]], dim=0)
         pairs.append((chunked, full_out))
+        row_maps.append(None)
         pairs.append((reordered[output_index], full_out.index_select(0, perm.to(full_out.device))))
+        row_maps.append(perm_list)
         pairs.append((zero_padded[output_index][:m], full_out))
+        row_maps.append(None)
         pairs.append((random_padded[output_index][:m], full_out))
-    return _invariance_stats_for_pairs(pairs)
+        row_maps.append(None)
+    return _invariance_stats_for_pairs(pairs, row_maps)
 
 
 def _diagnostics_pair(
@@ -1958,7 +2035,9 @@ def _diagnostics_special(
     ]
     others = torch.ones(m, dtype=torch.bool)
     others[positions] = False
+    other_positions = [index for index in range(m) if index not in positions]
     pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    row_maps: list[list[int] | None] = []
     for index in range(len(output_names)):
         pairs.append(
             (
@@ -1966,13 +2045,15 @@ def _diagnostics_special(
                 clean[index][others.to(clean[index].device)],
             )
         )
+        row_maps.append(other_positions)
     for special_index, pos in enumerate(positions):
         alone = recorded[2 + special_index] if len(recorded) > 2 + special_index else None
         if alone is None:
             continue
         for index in range(len(output_names)):
             pairs.append((special[index][pos : pos + 1], alone[index]))
-    return _invariance_stats_for_pairs(pairs)
+            row_maps.append([pos])
+    return _invariance_stats_for_pairs(pairs, row_maps)
 
 
 def glm_special_values() -> tuple[tuple[str, float], ...]:
@@ -2223,8 +2304,12 @@ def _execute_accuracy_cases(
             "output_columns_compared": candidate_comparison.shape[-1],
             "backend_profile": runtime.backend_profile,
             "actual_backend": runtime.name,
-            "gold_chunk_rows": gold_chunk_rows,
-            "gold_chunk_calls": max(1, (case.m + gold_chunk_rows - 1) // gold_chunk_rows),
+            "gold_chunk_rows": gold_chunk_rows if projection.name == "lm_head" else None,
+            "gold_chunk_calls": (
+                max(1, (case.m + gold_chunk_rows - 1) // gold_chunk_rows)
+                if projection.name == "lm_head"
+                else 1
+            ),
             "fp32_diagnostic": diagnostic,
             "wall_seconds": wall_seconds,
             **_path_extra(path_info),
@@ -2444,6 +2529,7 @@ def _execute_lm_invariance_case(
     failures: list[str],
 ) -> dict[str, Any]:
     projection = _projection_for_case(case.projection, case.params, projections_by_name)
+    enforced = True
     if case.check == "lm_prepared_matches":
         padded = bool(case.params.get("padded_vocab", False))
         inputs = glm.make_glm54_inputs(
@@ -2466,6 +2552,7 @@ def _execute_lm_invariance_case(
                 "entry_point": "lm_head_fp32_prepared",
                 "operation": "forward",
                 "padded_vocab": padded,
+                "enforced": True,
                 "backend_profile": runtime.backend_profile,
                 "actual_backend": runtime.name,
             },
@@ -2487,6 +2574,9 @@ def _execute_lm_invariance_case(
         padded_out = _forward_by_entry(
             runtime, case.entry_point, padded_inputs.x, padded_inputs.weight
         )
+        enforced = not (
+            runtime.name == "cuda" and runtime.det_gemm_backend_id == glm.CUBLASLT_BACKEND_ID
+        )
         row = glm.compare_invariance_tensors(
             padded_out[:, : projection.n],
             real_out,
@@ -2503,11 +2593,17 @@ def _execute_lm_invariance_case(
                 "padded_vocab": True,
                 "real_vocab": projection.n,
                 "padded_vocab_width": padded_inputs.weight.shape[0],
+                "enforced": enforced,
                 "backend_profile": runtime.backend_profile,
                 "actual_backend": runtime.name,
                 **_path_extra(pad_path),
             },
         )
+        if not row["passed"] and not enforced:
+            row["limitation"] = (
+                "C-CUBLASLT may select a different algorithm when vocab width changes from "
+                "real to padded; recorded as a backend limitation, not a tree conclusion"
+            )
     elif case.check == "lm_padding_perturbation":
         padded_inputs = glm.make_glm54_inputs(
             projection, case.m, seed=case.seed, device=device, padded_vocab=True
@@ -2545,13 +2641,14 @@ def _execute_lm_invariance_case(
                 "padded_vocab": True,
                 "padding_rows": pad_rows,
                 "padding_rows_modified": True,
+                "enforced": True,
                 "backend_profile": runtime.backend_profile,
                 "actual_backend": runtime.name,
             },
         )
     else:
         raise ValueError(f"unknown LM invariance check {case.check!r}")
-    if not row["passed"]:
+    if not row["passed"] and enforced:
         failures.append(
             f"LM invariance failed: candidate={case.candidate} entry={case.entry_point} "
             f"check={case.check} M={case.m} mismatch_count={row['mismatch_count']}"
@@ -2589,6 +2686,42 @@ def _check_path_same(
     return record
 
 
+def _path_switch_row(
+    *,
+    variant: str,
+    category: str,
+    m: int,
+    seed: int,
+    n_elements: int,
+    path_checks_key: str,
+    path_checks: Sequence[Mapping[str, Any]],
+    unmatched: int,
+    extra: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Record a path-switch failure without asserting cross-path raw-bit equality."""
+
+    row: dict[str, Any] = {
+        "variant": variant,
+        "category": category,
+        "M": int(m),
+        "m": int(m),
+        "seed": int(seed),
+        "N": int(n_elements),
+        "mismatches": max(1, int(unmatched)),
+        "mismatch_count": 0,
+        "mean_abs_diff": 0.0,
+        "max_abs_diff": 0.0,
+        "first_mismatch_row_col": None,
+        "mismatch_names": [],
+        "path_switch": True,
+        "skipped_raw_bit_compare": True,
+        "passed": False,
+        path_checks_key: [dict(check) for check in path_checks],
+    }
+    row.update(extra)
+    return row
+
+
 def _execute_tiling_cases(
     plan: QualificationPlan,
     runtimes: Mapping[str, Glm54Runtime],
@@ -2601,7 +2734,6 @@ def _execute_tiling_cases(
     lmemory: dict[str, float | None],
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    cublaslt_skip_recorded = False
     for case in plan.tiling:
         runtime = runtimes.get(case.candidate)
         if not case.applicable:
@@ -2625,19 +2757,9 @@ def _execute_tiling_cases(
         if (
             case.kind == "T5"
             and runtime.name == "cuda"
-            and runtime.det_gemm_backend_id == (glm.CUBLASLT_BACKEND_ID)
+            and runtime.det_gemm_backend_id == glm.CUBLASLT_BACKEND_ID
         ):
-            if not cublaslt_skip_recorded:
-                not_applicable.append(
-                    {
-                        "kind": "T5",
-                        "candidate": "cuda",
-                        "reason": (
-                            "C-CUBLASLT is a non-tree cuBLASLt path: K/reduction split positive N/A"
-                        ),
-                    }
-                )
-                cublaslt_skip_recorded = True
+            # static_not_applicable records the single C-CUBLASLT non-tree exclusion.
             continue
         if case.kind == "T1":
             rows.extend(
@@ -2734,10 +2856,13 @@ def _execute_t1(
             "actual_backend": "triton",
             "backend_profile": runtime.backend_profile,
             "reference": "fused=False legacy tree",
+            "entry_note": case.params.get("entry_note", ""),
+            "direct_tree_gemm_entry": case.entry_point == "lm_head",
         }
+        eligible: bool | None = None
         if runtime.triton_fused_eligible is not None:
             try:
-                extra["fused_eligible"] = bool(
+                eligible = bool(
                     runtime.triton_fused_eligible(
                         case.entry_point,
                         case.operation,
@@ -2746,8 +2871,16 @@ def _execute_t1(
                         use_dot=fused_dot,
                     )
                 )
+                extra["fused_eligible"] = eligible
             except Exception as exc:
                 extra["fused_eligible_error"] = f"{type(exc).__name__}: {exc}"
+        if label == "fused_auto":
+            extra["auto_falls_back_to_legacy"] = eligible is not True
+            extra["effective_schedule"] = "fused_auto" if eligible is True else "legacy"
+        else:
+            extra["effective_schedule"] = (
+                "fused_scalar" if eligible is True else "legacy_or_unverified"
+            )
         row = glm.compare_invariance_tensors(
             candidate,
             legacy,
@@ -2757,8 +2890,19 @@ def _execute_t1(
             category="T1",
             extra=extra,
         )
+        fused_positive_failed = label == "fused_scalar" and eligible is not True
+        if fused_positive_failed:
+            row["passed"] = False
+            row["message"] = (
+                "fused_scalar positive did not verify a real fused schedule "
+                f"(fused_eligible={eligible!r})"
+            )
+            failures.append(
+                f"T1 fused_scalar not eligible: {case.candidate} {projection.name} "
+                f"{case.entry_point} {case.operation} M={case.m} fused_eligible={eligible!r}"
+            )
         results.append(row)
-        if not row["passed"]:
+        if not row["passed"] and not fused_positive_failed:
             failures.append(
                 f"T1 failed: {case.candidate} {projection.name} {case.entry_point} "
                 f"{case.operation} M={case.m} variant={label} "
@@ -2783,7 +2927,10 @@ def _execute_t1(
         detail = f"{type(exc).__name__}: {exc}"
     negative_controls.append(
         {
-            "name": f"T1-fused-dot-rejected-{projection.name}-{case.operation}",
+            "name": (
+                f"T1-fused-dot-rejected-{projection.name}-{case.entry_point}-"
+                f"{case.operation}-M{case.m}"
+            ),
             "expected": "RuntimeError on SM90 for fused_dot=True",
             "passed": rejected,
             "detail": detail,
@@ -2835,7 +2982,7 @@ def _execute_t2(
             "M": int(result["m"]),
             "m": int(result["m"]),
             "N": n_elements,
-            "seed": 123,
+            "seed": plan_seed(case),
             "mismatches": 0 if passed else 1,
             "mismatch_count": mismatch_count,
             "mean_abs_diff": 0.0 if passed else max_diff,
@@ -2983,26 +3130,31 @@ def _execute_t4(
             shard_outputs = []
             shard_records = []
             for index, (start, stop) in enumerate(ranges):
+                info = shard_path(stop - start)
+                record = _check_path_same(
+                    full_path,
+                    info,
+                    shard_label=f"shard{index}[{start}:{stop}]",
+                    failures=failures if enforced else [],
+                    context=f"T4 {projection.name} {case.entry_point} forward",
+                )
+                shard_records.append(record)
+                if not record["matched"]:
+                    continue
                 if case.entry_point == "lm_head_fp32_prepared":
                     assert prepared_weight_t is not None
                     shard_weight = prepared_weight_t[:, start:stop].contiguous()
-                    call = _require_callable(runtime, "lm_head_forward_fp32_prepared")
-                    shard_output = call(inputs.x, shard_weight)
+                    shard_output = _require_callable(runtime, "lm_head_forward_fp32_prepared")(
+                        inputs.x, shard_weight
+                    )
                 else:
                     shard_weight = weight_for_split[start:stop].contiguous()
                     shard_output = call_shard(shard_weight)
-                info = shard_path(stop - start)
-                shard_records.append(
-                    _check_path_same(
-                        full_path,
-                        info,
-                        shard_label=f"shard{index}[{start}:{stop}]",
-                        failures=failures if enforced else [],
-                        context=f"T4 {projection.name} {case.entry_point} forward",
-                    )
-                )
                 shard_outputs.append(shard_output)
-            combined = torch.cat(shard_outputs, dim=-1)
+            variant = (
+                f"T4-forward-Nsplit-parts{parts}-{projection.name}-{case.entry_point}"
+                f"{'-padded' if padded else ''}"
+            )
             extra = {
                 "projection": projection.name,
                 "candidate": case.candidate,
@@ -3022,13 +3174,36 @@ def _execute_t4(
                 "actual_backend": runtime.name,
                 "backend_profile": runtime.backend_profile,
             }
+            unmatched = sum(1 for check in shard_records if not check["matched"])
+            if unmatched:
+                row = _path_switch_row(
+                    variant=variant,
+                    category="T4",
+                    m=case.m,
+                    seed=plan_seed(case),
+                    n_elements=int(full.numel()),
+                    path_checks_key="shard_path_checks",
+                    path_checks=shard_records,
+                    unmatched=unmatched,
+                    extra=extra,
+                )
+                row["unmatched_shards"] = [
+                    check["shard"] for check in shard_records if not check["matched"]
+                ]
+                row["mismatch_names"] = list(row["unmatched_shards"])
+                if not enforced:
+                    row["limitation"] = (
+                        "C-CUBLASLT path switch; raw-bit equality skipped per T7 limitation"
+                    )
+                rows.append(row)
+                continue
+            extra["path_switch"] = False
+            extra["skipped_raw_bit_compare"] = False
+            combined = torch.cat(shard_outputs, dim=-1)
             row = glm.compare_invariance_tensors(
                 combined,
                 full,
-                variant=(
-                    f"T4-forward-Nsplit-parts{parts}-{projection.name}-{case.entry_point}"
-                    f"{'-padded' if padded else ''}"
-                ),
+                variant=variant,
                 m=case.m,
                 seed=plan_seed(case),
                 category="T4",
@@ -3083,20 +3258,20 @@ def _execute_t4(
             shard_outputs = []
             shard_records = []
             for index, (start, stop) in enumerate(ranges):
-                shard_weight = inputs.weight[:, start:stop].contiguous()
-                shard_output = call_shard(shard_weight)
                 info = shard_path(stop - start)
-                shard_records.append(
-                    _check_path_same(
-                        full_path,
-                        info,
-                        shard_label=f"shard{index}[{start}:{stop}]",
-                        failures=failures if enforced else [],
-                        context=f"T4 {projection.name} {case.entry_point} dx",
-                    )
+                record = _check_path_same(
+                    full_path,
+                    info,
+                    shard_label=f"shard{index}[{start}:{stop}]",
+                    failures=failures if enforced else [],
+                    context=f"T4 {projection.name} {case.entry_point} dx",
                 )
-                shard_outputs.append(shard_output)
-            combined = torch.cat(shard_outputs, dim=-1)
+                shard_records.append(record)
+                if not record["matched"]:
+                    continue
+                shard_weight = inputs.weight[:, start:stop].contiguous()
+                shard_outputs.append(call_shard(shard_weight))
+            variant = f"T4-dx-hidden-columns-parts{parts}-{case.entry_point}"
             extra = {
                 "projection": projection.name,
                 "candidate": case.candidate,
@@ -3115,15 +3290,46 @@ def _execute_t4(
                 "actual_backend": runtime.name,
                 "backend_profile": runtime.backend_profile,
             }
+            unmatched = sum(1 for check in shard_records if not check["matched"])
+            if unmatched:
+                row = _path_switch_row(
+                    variant=variant,
+                    category="T4",
+                    m=case.m,
+                    seed=plan_seed(case),
+                    n_elements=int(full.numel()),
+                    path_checks_key="shard_path_checks",
+                    path_checks=shard_records,
+                    unmatched=unmatched,
+                    extra=extra,
+                )
+                row["unmatched_shards"] = [
+                    check["shard"] for check in shard_records if not check["matched"]
+                ]
+                row["mismatch_names"] = list(row["unmatched_shards"])
+                if not enforced:
+                    row["limitation"] = (
+                        "C-CUBLASLT path switch; raw-bit equality skipped per T7 limitation"
+                    )
+                rows.append(row)
+                continue
+            extra["path_switch"] = False
+            extra["skipped_raw_bit_compare"] = False
+            combined = torch.cat(shard_outputs, dim=-1)
             row = glm.compare_invariance_tensors(
                 combined,
                 full,
-                variant=f"T4-dx-hidden-columns-parts{parts}-{case.entry_point}",
+                variant=variant,
                 m=case.m,
                 seed=plan_seed(case),
                 category="T4",
                 extra=extra,
             )
+            if not row["passed"] and not enforced:
+                row["limitation"] = (
+                    "C-CUBLASLT selected a different algorithm for different hidden columns; "
+                    "recorded as a backend limitation, not a tree conclusion"
+                )
             rows.append(row)
             if not row["passed"] and enforced:
                 failures.append(
@@ -3159,18 +3365,24 @@ def _execute_t5(
         if case.entry_point == "det_gemm":
             full_info = runtime.det_gemm_path("forward", k_red, n_out)
             full_out = runtime.forward(inputs.x, inputs.weight)
-            call_partial = lambda x_shard, w_shard, k_shard: runtime.forward(  # noqa
-                x_shard, w_shard
-            )
-            partial_path = lambda k_shard: runtime.det_gemm_path("forward", k_shard, n_out)  # noqa
+
+            def call_partial(x_shard: torch.Tensor, w_shard: torch.Tensor) -> torch.Tensor:
+                return runtime.forward(x_shard, w_shard)
+
+            def partial_path(k_shard: int) -> dict[str, Any]:
+                return runtime.det_gemm_path("forward", k_shard, n_out)
+
         elif case.entry_point == "lm_head":
             full_info = _require_callable(runtime, "lm_head_path")("lm_head", n_out, k_red)
-            op = _require_callable(runtime, "lm_head_forward")
-            full_out = op(inputs.x, inputs.weight)
-            call_partial = lambda x_shard, w_shard, k_shard: op(x_shard, w_shard)  # noqa
-            partial_path = lambda k_shard: _require_callable(runtime, "lm_head_path")(  # noqa
-                "lm_head", n_out, k_shard
-            )
+            lm_op = _require_callable(runtime, "lm_head_forward")
+            full_out = lm_op(inputs.x, inputs.weight)
+
+            def call_partial(x_shard: torch.Tensor, w_shard: torch.Tensor) -> torch.Tensor:
+                return lm_op(x_shard, w_shard)
+
+            def partial_path(k_shard: int) -> dict[str, Any]:
+                return _require_callable(runtime, "lm_head_path")("lm_head", n_out, k_shard)
+
         else:
             raise ValueError(f"unsupported T5 forward entry {case.entry_point!r}")
         full_path = str(full_info["path_id"])
@@ -3192,19 +3404,23 @@ def _execute_t5(
         partial_outputs = []
         partial_paths = []
         for index, (start, stop) in enumerate(ranges):
+            record = _check_path_same(
+                full_path,
+                partial_path(stop - start),
+                shard_label=f"partial{index}[{start}:{stop}]",
+                failures=failures,
+                context=f"T5 {projection.name} {case.entry_point} forward K split",
+            )
+            partial_paths.append(record)
+            if not record["matched"]:
+                continue
             x_shard = inputs.x[:, start:stop].contiguous()
             weight_shard = inputs.weight[:, start:stop].contiguous()
-            partial_outputs.append(call_partial(x_shard, weight_shard, stop - start))
-            partial_paths.append(
-                _check_path_same(
-                    full_path,
-                    partial_path(stop - start),
-                    shard_label=f"partial{index}[{start}:{stop}]",
-                    failures=failures,
-                    context=f"T5 {projection.name} {case.entry_point} forward K split",
-                )
-            )
-        combined = glm.balanced_tree_sum(partial_outputs)
+            partial_outputs.append(call_partial(x_shard, weight_shard))
+        variant = (
+            f"T5-Ksplit-tp{tp}-{projection.name}-{case.entry_point}-forward"
+            f"{'-padded' if padded else ''}"
+        )
         extra = {
             "projection": projection.name,
             "candidate": case.candidate,
@@ -3223,13 +3439,32 @@ def _execute_t5(
             "backend_profile": runtime.backend_profile,
             "padded_vocab": padded,
         }
+        unmatched = sum(1 for check in partial_paths if not check["matched"])
+        if unmatched:
+            row = _path_switch_row(
+                variant=variant,
+                category="T5",
+                m=case.m,
+                seed=plan_seed(case),
+                n_elements=int(full_out.numel()),
+                path_checks_key="partial_path_checks",
+                path_checks=partial_paths,
+                unmatched=unmatched,
+                extra=extra,
+            )
+            row["unmatched_partials"] = [
+                check["shard"] for check in partial_paths if not check["matched"]
+            ]
+            row["mismatch_names"] = list(row["unmatched_partials"])
+            rows.append(row)
+            return rows
+        extra["path_switch"] = False
+        extra["skipped_raw_bit_compare"] = False
+        combined = glm.balanced_tree_sum(partial_outputs)
         row = glm.compare_invariance_tensors(
             combined,
             full_out,
-            variant=(
-                f"T5-Ksplit-tp{tp}-{projection.name}-{case.entry_point}-forward"
-                f"{'-padded' if padded else ''}"
-            ),
+            variant=variant,
             m=case.m,
             seed=plan_seed(case),
             category="T5",
@@ -3266,19 +3501,20 @@ def _execute_t5(
         partial_outputs = []
         partial_paths = []
         for index, (start, stop) in enumerate(ranges):
+            record = _check_path_same(
+                full_path,
+                runtime.det_gemm_path("dx", stop - start, output_width),
+                shard_label=f"partial{index}[{start}:{stop}]",
+                failures=failures,
+                context=f"T5 {projection.name} dx N split",
+            )
+            partial_paths.append(record)
+            if not record["matched"]:
+                continue
             dy_shard = inputs.dy[:, start:stop].contiguous()
             weight_shard = inputs.weight[start:stop, :].contiguous()
             partial_outputs.append(runtime.input_gradient(dy_shard, weight_shard))
-            partial_paths.append(
-                _check_path_same(
-                    full_path,
-                    runtime.det_gemm_path("dx", stop - start, output_width),
-                    shard_label=f"partial{index}[{start}:{stop}]",
-                    failures=failures,
-                    context=f"T5 {projection.name} dx N split",
-                )
-            )
-        combined = glm.balanced_tree_sum(partial_outputs)
+        variant = f"T5-Nsplit-tp{tp}-{projection.name}-dx{'-padded' if padded else ''}"
         extra = {
             "projection": projection.name,
             "candidate": case.candidate,
@@ -3297,10 +3533,32 @@ def _execute_t5(
             "actual_backend": runtime.name,
             "backend_profile": runtime.backend_profile,
         }
+        unmatched = sum(1 for check in partial_paths if not check["matched"])
+        if unmatched:
+            row = _path_switch_row(
+                variant=variant,
+                category="T5",
+                m=case.m,
+                seed=plan_seed(case),
+                n_elements=int(full_out.numel()),
+                path_checks_key="partial_path_checks",
+                path_checks=partial_paths,
+                unmatched=unmatched,
+                extra=extra,
+            )
+            row["unmatched_partials"] = [
+                check["shard"] for check in partial_paths if not check["matched"]
+            ]
+            row["mismatch_names"] = list(row["unmatched_partials"])
+            rows.append(row)
+            return rows
+        extra["path_switch"] = False
+        extra["skipped_raw_bit_compare"] = False
+        combined = glm.balanced_tree_sum(partial_outputs)
         row = glm.compare_invariance_tensors(
             combined,
             full_out,
-            variant=(f"T5-Nsplit-tp{tp}-{projection.name}-dx{'-padded' if padded else ''}"),
+            variant=variant,
             m=case.m,
             seed=plan_seed(case),
             category="T5",
@@ -3534,6 +3792,10 @@ def run_path_assertions(
                 )
                 actual = str(info.get("path_id"))
                 matched = actual == expected
+                if operation == "dx":
+                    k_red, n_out = vocab_width, lm_head.k
+                else:
+                    k_red, n_out = lm_head.k, vocab_width
                 row = {
                     "kind": "lm_head_op",
                     "candidate": runtime.name,
@@ -3541,8 +3803,8 @@ def run_path_assertions(
                     "operation": operation,
                     "entry_point": entry_point,
                     "padded_vocab": padded,
-                    "k_red": lm_head.k,
-                    "n_out": vocab_width,
+                    "k_red": k_red,
+                    "n_out": n_out,
                     "expected_path": expected,
                     "actual_path": actual,
                     "matched": matched,
@@ -3641,6 +3903,71 @@ def run_negative_controls(
         perturbed_passed=failed["passed"],
         empty_passed=empty_row["passed"],
     )
+    from rl_engine.contracts.numerical import resolve_tolerance
+
+    tol_spec = resolve_tolerance(
+        contract,
+        judgment="forward_accuracy",
+        op_class="reduction",
+        dtype="bfloat16",
+    )
+    gold_one = torch.tensor([[1.0]], dtype=torch.bfloat16)
+    gold_bits = gold_one.view(torch.int16).clone()
+    one_ulp = (gold_bits + 1).view(torch.bfloat16)
+    ulp = float((one_ulp - gold_one).float().item())
+    threshold = float(tol_spec.atol + tol_spec.rtol * 1.0)
+    above_steps = int(threshold // ulp) + 1
+    within_steps = max(0, above_steps - 1)
+    above_one = (gold_bits + above_steps).view(torch.bfloat16)
+    within_one = (gold_bits + within_steps).view(torch.bfloat16)
+    above_row = glm.compare_accuracy(
+        above_one,
+        gold_one,
+        judgment="forward_accuracy",
+        tolerance_dtype="bfloat16",
+        gold_name="control",
+        gold_arithmetic_role="control",
+        contract=contract,
+    )
+    within_row = glm.compare_accuracy(
+        within_one,
+        gold_one,
+        judgment="forward_accuracy",
+        tolerance_dtype="bfloat16",
+        gold_name="control",
+        gold_arithmetic_role="control",
+        contract=contract,
+    )
+    ulp_row = glm.compare_accuracy(
+        one_ulp,
+        gold_one,
+        judgment="forward_accuracy",
+        tolerance_dtype="bfloat16",
+        gold_name="control",
+        gold_arithmetic_role="control",
+        contract=contract,
+    )
+    record(
+        "comparator_tolerance_threshold_boundary",
+        bool(
+            not above_row["passed"]
+            and within_row["passed"]
+            and ulp_row["passed"]
+            and not bits_equal(one_ulp, gold_one)
+        ),
+        (
+            "perturbation just above contract tolerance fails; just within tolerance and "
+            "single BF16 ULP pass tolerance while differing in raw bits"
+        ),
+        threshold=threshold,
+        ulp=ulp,
+        above_steps=above_steps,
+        within_steps=within_steps,
+        above_passed=above_row["passed"],
+        within_passed=within_row["passed"],
+        single_ulp_tolerance_passed=ulp_row["passed"],
+        single_ulp_raw_bits_equal=bits_equal(one_ulp, gold_one),
+    )
 
     # Backend env / fail-closed controls.
     with _temporary_env({"RL_KERNEL_DET_GEMM_BACKEND": "splitk"}):
@@ -3666,6 +3993,47 @@ def run_negative_controls(
         ),
         "cuda_det_gemm_path_id rejects unknown backend id",
     )
+
+    for runtime in runtimes.values():
+        try:
+            x_view = glm.make_glm54_rows(2, 64, seed=123, device=device)
+            weight_base = glm.make_glm54_rows(64, 64, seed=124, device=device)
+            buffer = torch.zeros((64, 128), dtype=torch.bfloat16, device=device)
+            weight_view = buffer[:, :64]
+            weight_view.copy_(weight_base)
+            contig_out = runtime.forward(x_view, weight_base)
+            view_out = runtime.forward(x_view, weight_view)
+            raw_equal = bits_equal(contig_out, view_out)
+            enforced = not (
+                runtime.name == "cuda" and runtime.det_gemm_backend_id == glm.CUBLASLT_BACKEND_ID
+            )
+            if raw_equal or enforced:
+                record(
+                    f"noncontiguous_weight_raw_equal_{runtime.name}",
+                    raw_equal,
+                    "non-contiguous weight view matches contiguous weight raw bits",
+                    enforced=enforced,
+                )
+            else:
+                controls.append(
+                    {
+                        "name": f"noncontiguous_weight_raw_equal_{runtime.name}",
+                        "passed": True,
+                        "raw_bits_equal": False,
+                        "enforced": False,
+                        "limitation": (
+                            "C-CUBLASLT may select a different algorithm for a "
+                            "non-contiguous B layout"
+                        ),
+                        "detail": "recorded as C-CUBLASLT limitation",
+                    }
+                )
+        except Exception as exc:
+            record(
+                f"noncontiguous_weight_raw_equal_{runtime.name}",
+                False,
+                f"{type(exc).__name__}: {exc}",
+            )
 
     cuda_runtime = runtimes.get("cuda")
     if cuda_runtime is not None and device.type == "cuda" and torch.cuda.is_available():
@@ -3767,6 +4135,133 @@ def run_negative_controls(
                 lm_empty_ok = False
                 lm_empty_detail = f"{type(exc).__name__}: {exc}"
             record("sm90_lm_head_empty_m", lm_empty_ok, lm_empty_detail)
+
+            from rl_engine.backends.cuda.gemm.det_gemm import (
+                DetGemmOp,
+                det_gemm_linear_input_gradient,
+            )
+
+            op = DetGemmOp()
+            dtype_ok = []
+            for dtype in (torch.float32, torch.float16):
+                x_d = torch.zeros((2, 64), dtype=dtype, device=device)
+                w_d = torch.zeros((64, 64), dtype=dtype, device=device)
+                dtype_ok.append(
+                    _expect_raises(
+                        lambda x_d=x_d, w_d=w_d: op(x_d, w_d),
+                        (AssertionError, TypeError, RuntimeError),
+                    )
+                )
+                dtype_ok.append(
+                    _expect_raises(
+                        lambda x_d=x_d, w_d=w_d: det_gemm_linear(x_d, w_d),
+                        (AssertionError, TypeError, RuntimeError),
+                    )
+                )
+            record(
+                "det_gemm_dtype_rejected",
+                all(dtype_ok),
+                "det_gemm_linear and DetGemmOp reject fp32/fp16 inputs",
+            )
+            x_cpu_bf16 = torch.zeros((2, 64), dtype=torch.bfloat16)
+            record(
+                "det_gemm_linear_cpu_cuda_mixed_rejected",
+                _expect_raises(lambda: det_gemm_linear(x_cpu_bf16, weight), RuntimeError),
+                "det_gemm_linear rejects CPU/CUDA mixed inputs",
+            )
+            bad_dy = torch.zeros((2, 63), dtype=torch.bfloat16, device=device)
+            record(
+                "det_gemm_input_gradient_dy_shape_mismatch",
+                _expect_raises(
+                    lambda: det_gemm_linear_input_gradient(bad_dy, weight), RuntimeError
+                ),
+                "det_gemm_linear_input_gradient rejects mismatched dY shape",
+            )
+            empty_dy = torch.empty((0, 64), dtype=torch.bfloat16, device=device)
+            try:
+                empty_grad = det_gemm_linear_input_gradient(empty_dy, weight)
+                _synchronize(device)
+                empty_grad_ok = tuple(empty_grad.shape) == (0, 64)
+                empty_grad_detail = f"shape={tuple(empty_grad.shape)}"
+            except Exception as exc:
+                empty_grad_ok = False
+                empty_grad_detail = f"{type(exc).__name__}: {exc}"
+            record("det_gemm_empty_input_gradient", empty_grad_ok, empty_grad_detail)
+            zero_dy = torch.zeros((2, 64), dtype=torch.bfloat16, device=device)
+            ones_weight = torch.ones((64, 64), dtype=torch.bfloat16, device=device)
+            try:
+                zero_grad = det_gemm_linear_input_gradient(zero_dy, ones_weight)
+                zero_grad_ok = tuple(zero_grad.shape) == (2, 64) and bool(
+                    (zero_grad.float() == 0).all().item()
+                )
+                zero_grad_detail = f"shape={tuple(zero_grad.shape)}"
+            except Exception as exc:
+                zero_grad_ok = False
+                zero_grad_detail = f"{type(exc).__name__}: {exc}"
+            record("det_gemm_zero_input_gradient", zero_grad_ok, zero_grad_detail)
+
+            from rl_engine.backends.cuda.embedding.lm_head import SM90LMHeadOp
+
+            lm_weight_small = torch.zeros((64, 64), dtype=torch.bfloat16, device=device)
+            lm_op_small = SM90LMHeadOp()
+            hidden_cpu = torch.zeros((2, 64), dtype=torch.bfloat16)
+            record(
+                "sm90_lm_head_cpu_cuda_mixed_rejected",
+                _expect_raises(
+                    lambda: lm_op_small.forward(hidden_cpu, lm_weight_small), RuntimeError
+                ),
+                "SM90LMHeadOp rejects CPU/CUDA mixed inputs",
+            )
+            try:
+                hidden_req = torch.zeros(
+                    (2, 64), dtype=torch.bfloat16, device=device, requires_grad=True
+                )
+                logits_req = lm_op_small.forward(hidden_req, lm_weight_small)
+                bad_grad = torch.zeros((2, 63), dtype=torch.bfloat16, device=device)
+                dy_rejected = _expect_raises(
+                    lambda: torch.autograd.grad(logits_req, hidden_req, bad_grad),
+                    RuntimeError,
+                )
+                record(
+                    "sm90_lm_head_dy_shape_mismatch",
+                    dy_rejected,
+                    "SM90LMHeadOp.backward rejects dY vocab shape mismatch",
+                )
+                hidden_zero = torch.zeros(
+                    (2, 64), dtype=torch.bfloat16, device=device, requires_grad=True
+                )
+                logits_zero = lm_op_small.forward(hidden_zero, lm_weight_small)
+                grad_zero = torch.autograd.grad(
+                    logits_zero, hidden_zero, torch.zeros_like(logits_zero)
+                )[0]
+                zero_ok = tuple(grad_zero.shape) == (2, 64) and bool(
+                    (grad_zero.float() == 0).all().item()
+                )
+                record(
+                    "sm90_lm_head_zero_gradient",
+                    zero_ok,
+                    "zero upstream gradient yields zero hidden gradient "
+                    f"shape={tuple(grad_zero.shape)}",
+                )
+                hidden_empty = torch.empty(
+                    (0, 64), dtype=torch.bfloat16, device=device, requires_grad=True
+                )
+                logits_empty = lm_op_small.forward(hidden_empty, lm_weight_small)
+                grad_empty = torch.autograd.grad(
+                    logits_empty, hidden_empty, torch.zeros_like(logits_empty)
+                )[0]
+                empty_ok = tuple(grad_empty.shape) == (0, 64)
+                record(
+                    "sm90_lm_head_empty_gradient",
+                    empty_ok,
+                    f"empty upstream gradient preserves empty shape={tuple(grad_empty.shape)}",
+                )
+            except Exception as exc:
+                record(
+                    "sm90_lm_head_backward_edges",
+                    False,
+                    f"{type(exc).__name__}: {exc}",
+                )
         else:
             # CUBLASLT mode: direct out must be inference-only.
             try:
@@ -3817,17 +4312,36 @@ def run_negative_controls(
     if triton_runtime is not None and device.type == "cuda" and torch.cuda.is_available():
         from rl_engine.backends.shared.triton.embedding.lm_head import TritonLMHeadOp
         from rl_engine.backends.shared.triton.gemm import det_gemm as triton_det_gemm
+        from rl_engine.backends.shared.triton.gemm.det_gemm import TritonDetGemmOp
 
-        x_fp32 = torch.zeros((2, 64), dtype=torch.float32, device=device)
-        w_fp32 = torch.zeros((64, 64), dtype=torch.float32, device=device)
-        try:
-            triton_runtime.forward(x_fp32, w_fp32)
-            triton_dtype_rejected = False
-            triton_dtype_detail = "Triton tree accepted fp32"
-        except (TypeError, ValueError, AssertionError, RuntimeError) as exc:
-            triton_dtype_rejected = True
-            triton_dtype_detail = f"{type(exc).__name__}: {exc}"
-        record("triton_det_gemm_dtype_rejected", triton_dtype_rejected, triton_dtype_detail)
+        triton_op = TritonDetGemmOp()
+        dtype_rejections: list[bool] = []
+        for dtype in (torch.float32, torch.float16):
+            x_d = torch.zeros((2, 64), dtype=dtype, device=device)
+            w_d = torch.zeros((64, 64), dtype=dtype, device=device)
+            dtype_rejections.append(
+                _expect_raises(
+                    lambda x_d=x_d, w_d=w_d: triton_op(x_d, w_d),
+                    (AssertionError, TypeError, ValueError, RuntimeError),
+                )
+            )
+            dtype_rejections.append(
+                _expect_raises(
+                    lambda x_d=x_d, w_d=w_d: triton_det_gemm._triton_tree_gemm(x_d, w_d),
+                    (TypeError, ValueError, AssertionError, RuntimeError),
+                )
+            )
+            dtype_rejections.append(
+                _expect_raises(
+                    lambda x_d=x_d, w_d=w_d: triton_runtime.forward(x_d, w_d),
+                    (TypeError, ValueError, AssertionError, RuntimeError),
+                )
+            )
+        record(
+            "triton_det_gemm_dtype_rejected",
+            all(dtype_rejections),
+            "TritonDetGemmOp and Triton tree reject fp32/fp16 inputs",
+        )
         a_bf16 = torch.zeros((2, 64), dtype=torch.bfloat16, device=device)
         b_kmismatch = torch.zeros((65, 64), dtype=torch.bfloat16, device=device)
         record(
@@ -3873,6 +4387,18 @@ def run_negative_controls(
             all(dtype_rows),
             "forward/forward_fp32/forward_fp32_prepared reject non-BF16 inputs",
         )
+        zero_dy = torch.zeros((2, 64), dtype=torch.bfloat16, device=device)
+        ones_weight = torch.ones((64, 64), dtype=torch.bfloat16, device=device)
+        try:
+            zero_grad = triton_runtime.input_gradient(zero_dy, ones_weight)
+            zero_ok = tuple(zero_grad.shape) == (2, 64) and bool(
+                (zero_grad.float() == 0).all().item()
+            )
+            zero_detail = f"shape={tuple(zero_grad.shape)}"
+        except Exception as exc:
+            zero_ok = False
+            zero_detail = f"{type(exc).__name__}: {exc}"
+        record("triton_zero_input_gradient", zero_ok, zero_detail)
 
     # TritonLMHeadOp prepared-weight contract checks are CPU-safe and always run.
     from rl_engine.backends.shared.triton.embedding.lm_head import TritonLMHeadOp
@@ -3897,6 +4423,17 @@ def run_negative_controls(
             (ValueError, RuntimeError),
         ),
         "shape-mismatched prepared weight rejected",
+    )
+    hidden_fp16 = torch.zeros((2, 4), dtype=torch.float16)
+    weight_fp16 = torch.zeros((5, 4), dtype=torch.float16)
+    record(
+        "triton_lm_head_fp16_dtype_rejected",
+        _expect_raises(lambda: lm_op.forward(hidden_fp16, weight_fp16), TypeError)
+        and _expect_raises(lambda: lm_op.forward_fp32(hidden_fp16, weight_fp16), TypeError)
+        and _expect_raises(
+            lambda: lm_op.forward_fp32_prepared(hidden_fp16, weight_fp16.t()), TypeError
+        ),
+        "TritonLMHeadOp rejects fp16 inputs",
     )
     hidden_req = torch.zeros((2, 4), dtype=torch.bfloat16, requires_grad=True)
     record(
@@ -4075,6 +4612,9 @@ def run_qualification(
         "device": str(device_probe.requested_device),
         "environment": environment,
         "det_gemm_backend_id": backend_record.get("det_gemm_backend_id"),
+        "input_distribution": dict(glm.GLM54_INPUT_DISTRIBUTION),
+        "dimension_reconciliation": dict(glm.GLM54_ROW04_RECONCILIATION),
+        "confirmations": [dict(item) for item in glm.DESIGN_CONFIRMATIONS],
         "tolerance_resolutions": preflight["tolerance_resolutions"],
         "dimension_failures": [
             failure for failure in preflight["failures"] if failure.startswith("dimension table:")
@@ -4104,78 +4644,82 @@ def run_qualification(
         if device_probe.capability
         else None
     )
-    runtimes: dict[str, Glm54Runtime] = {}
-    if "cuda" in preflight["selected_candidates"]:
-        cuda_runtime, cuda_provenance = _make_cuda_runtime(backend_record, contract)
-        runtimes["cuda"] = cuda_runtime
-        report["backend_provenance"].append(cuda_provenance.to_dict())
-    if "triton" in preflight["selected_candidates"]:
-        triton_runtime, triton_provenance = _make_triton_runtime(contract)
-        runtimes["triton"] = triton_runtime
-        report["backend_provenance"].append(triton_provenance.to_dict())
-
-    plan = build_qualification_plan(seed=args.seed, quick=args.quick)
-    projections_by_name = dict(glm.GLM54_PROJECTIONS_BY_NAME)
-    lmemory: dict[str, float | None] = {}
     failures = list(report["failures"])
+    accuracy_rows: list[dict[str, Any]] = []
+    invariance_rows: list[dict[str, Any]] = []
+    tiling_rows: list[dict[str, Any]] = []
+    lm_head_rows: list[dict[str, Any]] = []
+    path_rows: list[dict[str, Any]] = []
     negative_controls: list[dict[str, Any]] = []
     not_applicable: list[dict[str, Any]] = []
-    _reset_torch_peak_memory(device.type)
-    with glm.strict_fp32_context(device.type):
+    lmemory: dict[str, float | None] = {}
+    selected_candidates = list(preflight["selected_candidates"])
+    if not selected_candidates:
+        failures.append("no candidate profile selected; refusing to report empty success")
+    else:
         try:
-            accuracy_rows, lm_head_rows = _execute_accuracy_cases(
-                plan,
-                runtimes,
-                projections_by_name,
-                contract=contract,
-                device=device,
-                arch_key=arch_key,
-                gold_chunk_rows=GOLD_CHUNK_ROWS,
-                failures=failures,
-                lmemory=lmemory,
-            )
-            invariance_rows = _execute_invariance_cases(
-                plan,
-                runtimes,
-                projections_by_name,
-                device=device,
-                failures=failures,
-                lmemory=lmemory,
-            )
-            tiling_rows = _execute_tiling_cases(
-                plan,
-                runtimes,
-                projections_by_name,
-                device=device,
-                failures=failures,
-                negative_controls=negative_controls,
-                not_applicable=not_applicable,
-                lmemory=lmemory,
-            )
-            path_rows = run_path_assertions(
-                runtimes,
-                glm.GLM54_PROJECTIONS,
-                sm90_compiled=extension_info.get("det_gemm_sm90_compiled"),
-                failures=failures,
-            )
-            negative_controls.extend(
-                run_negative_controls(
+            runtimes: dict[str, Glm54Runtime] = {}
+            if "cuda" in selected_candidates:
+                cuda_runtime, cuda_provenance = _make_cuda_runtime(backend_record, contract)
+                runtimes["cuda"] = cuda_runtime
+                report["backend_provenance"].append(cuda_provenance.to_dict())
+            if "triton" in selected_candidates:
+                triton_runtime, triton_provenance = _make_triton_runtime(contract)
+                runtimes["triton"] = triton_runtime
+                report["backend_provenance"].append(triton_provenance.to_dict())
+
+            plan = build_qualification_plan(seed=args.seed, quick=args.quick)
+            projections_by_name = dict(glm.GLM54_PROJECTIONS_BY_NAME)
+            _reset_torch_peak_memory(device.type)
+            with glm.strict_fp32_context(device.type):
+                accuracy_rows, lm_head_rows = _execute_accuracy_cases(
+                    plan,
                     runtimes,
-                    device=device,
+                    projections_by_name,
                     contract=contract,
-                    backend_record=backend_record,
-                    args=args,
+                    device=device,
+                    arch_key=arch_key,
+                    gold_chunk_rows=GOLD_CHUNK_ROWS,
+                    failures=failures,
+                    lmemory=lmemory,
+                )
+                invariance_rows = _execute_invariance_cases(
+                    plan,
+                    runtimes,
+                    projections_by_name,
+                    device=device,
+                    failures=failures,
+                    lmemory=lmemory,
+                )
+                tiling_rows = _execute_tiling_cases(
+                    plan,
+                    runtimes,
+                    projections_by_name,
+                    device=device,
+                    failures=failures,
+                    negative_controls=negative_controls,
+                    not_applicable=not_applicable,
+                    lmemory=lmemory,
+                )
+                path_rows = run_path_assertions(
+                    runtimes,
+                    glm.GLM54_PROJECTIONS,
+                    sm90_compiled=extension_info.get("det_gemm_sm90_compiled"),
                     failures=failures,
                 )
-            )
-            not_applicable.extend(static_not_applicable(runtimes, quick=args.quick))
+                negative_controls.extend(
+                    run_negative_controls(
+                        runtimes,
+                        device=device,
+                        contract=contract,
+                        backend_record=backend_record,
+                        args=args,
+                        failures=failures,
+                    )
+                )
+                not_applicable.extend(static_not_applicable(runtimes, quick=args.quick))
         except Exception as exc:  # fail closed with a recorded failure
-            failures.append(f"harness runtime error: {type(exc).__name__}: {exc}")
-            accuracy_rows = []
-            invariance_rows = []
-            tiling_rows = []
-            lm_head_rows = []
-            path_rows = []
+            failures.append(f"harness setup/runtime error: {type(exc).__name__}: {exc}")
     invariance_rows.extend(tiling_rows)
     report["accuracy"] = accuracy_rows
     report["invariance"] = invariance_rows
@@ -4192,6 +4736,8 @@ def run_qualification(
         "element-midpoint path is qualified separately.",
         "Triton and SM90 tree topologies are not assumed bitwise equal on non-power-of-two K.",
         "C-CUBLASLT K/reduction split positives are not applicable (non-tree).",
+        "Design section 5 R1-R12 assumptions remain pending confirmation (see confirmations); "
+        "R5 padded vocab 155648 and row 04 fixture reconciliation are not confirmed by this run.",
     ]
     if args.quick:
         report["notes"].append("--quick is for local debugging only and is not PR evidence.")

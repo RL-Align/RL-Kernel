@@ -179,4 +179,5 @@ untied, `bias=None`). Row 13 qualifies the LM path through
   elements); larger M uses `SM90LMHeadOp`/`det_gemm_linear` and row-invariance
   checks. The LM `dX` reduction `K=154880/155648` runs the CUDA naive
   element-midpoint fallback, not SM90, and is reported separately. Padded vocab
-  155648 is pending confirmation against row 04/28 (design §5 R5).
+  155648 is pinned from the frozen design and pending confirmation against row
+  04/28 (design §5 R5); the row 04 design check covered real shapes only.

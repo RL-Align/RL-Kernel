@@ -657,16 +657,17 @@ def test_compare_accuracy_uses_contract_thresholds_and_n_positive():
         contract=contract,
     )
     assert empty_row["N"] == 0 and not empty_row["passed"]
+    rectangular = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.bfloat16)
     shape_row = glm.compare_accuracy(
-        gold,
-        gold.t(),
+        rectangular,
+        rectangular[:, :2],
         judgment="forward_accuracy",
         tolerance_dtype="bfloat16",
         gold_name="g",
         gold_arithmetic_role="r",
         contract=contract,
     )
-    assert not shape_row["passed"]
+    assert not shape_row["passed"] and shape_row["message"].startswith("shape mismatch")
 
 
 def test_compare_raw_bits_invariance_rows_and_controls():
@@ -887,6 +888,153 @@ def test_triton_tree_gemm_rejects_dtype_shape_and_device(monkeypatch):
         triton_det_gemm._triton_tree_gemm(a, b)
 
 
+def test_compare_accuracy_near_threshold_and_single_ulp_controls():
+    from rl_engine.contracts.numerical import resolve_tolerance
+
+    contract = load_contract()
+    tol = resolve_tolerance(
+        contract, judgment="forward_accuracy", op_class="reduction", dtype="bfloat16"
+    )
+    gold = torch.tensor([[1.0]], dtype=torch.bfloat16)
+    bits = gold.view(torch.int16)
+    one_ulp = (bits + 1).view(torch.bfloat16)
+    ulp = float((one_ulp - gold).float().item())
+    assert ulp > 0
+    threshold = float(tol.atol + tol.rtol * 1.0)
+    above_steps = int(threshold // ulp) + 1
+    within = (bits + above_steps - 1).view(torch.bfloat16)
+    above = (bits + above_steps).view(torch.bfloat16)
+
+    def compare(candidate):
+        return glm.compare_accuracy(
+            candidate,
+            gold,
+            judgment="forward_accuracy",
+            tolerance_dtype="bfloat16",
+            gold_name="g",
+            gold_arithmetic_role="r",
+            contract=contract,
+        )
+
+    assert not compare(above)["passed"]
+    assert compare(within)["passed"]
+    assert compare(one_ulp)["passed"]
+    assert not bits_equal(one_ulp, gold)
+
+
+def test_glm54_design_confirmations_and_evidence_constants():
+    assert [item["id"] for item in glm.DESIGN_CONFIRMATIONS] == [
+        f"R{index}" for index in range(1, 13)
+    ]
+    assert all(item["status"] == "pending_confirmation" for item in glm.DESIGN_CONFIRMATIONS)
+    assert glm.GLM54_ROW04_RECONCILIATION["status"] == "pending_confirmation"
+    assert glm.GLM54_ROW04_RECONCILIATION["confirmed_shapes"]["hidden_size"] == 6144
+    assert "not found" in glm.GLM54_ROW04_RECONCILIATION["padded_vocab_155648"]
+    assert glm.GLM54_INPUT_DISTRIBUTION["weight"] == "N(0,0.02) -> bfloat16"
+    assert "pending" in glm.GLM54_DIMENSION_SOURCE
+    assert "row 04" in glm.GLM54_DIMENSION_SOURCE
+
+
+def test_det_gemm_and_triton_op_dtype_and_device_rejection(monkeypatch):
+    from rl_engine.backends.cuda.gemm import det_gemm as cuda_det_gemm
+    from rl_engine.backends.shared.triton.gemm import det_gemm as triton_det_gemm
+
+    class FakeExtension:
+        @staticmethod
+        def det_gemm_sm90_compiled():
+            return True
+
+        @staticmethod
+        def det_gemm_fwd(a, b):
+            return a @ b
+
+        @staticmethod
+        def det_gemm_fwd_rhs_transposed(a, bt):
+            return a @ bt.t()
+
+        @staticmethod
+        def det_gemm_db_transposed(a, dc):
+            return dc.t() @ a
+
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "sm90")
+    monkeypatch.setattr(cuda_det_gemm, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(cuda_det_gemm, "_C", FakeExtension())
+    cuda_op = cuda_det_gemm.DetGemmOp()
+    for dtype in (torch.float32, torch.float16):
+        a = torch.zeros(2, 64, dtype=dtype)
+        b = torch.zeros(64, 64, dtype=dtype)
+        with pytest.raises(AssertionError, match="BF16 only"):
+            cuda_op(a, b)
+    a_bf16 = torch.zeros(2, 64, dtype=torch.bfloat16)
+    b_bf16 = torch.zeros(64, 64, dtype=torch.bfloat16)
+    with pytest.raises(AssertionError, match="Inputs must be on CUDA device"):
+        cuda_op(a_bf16, b_bf16)
+
+    empty_dy = torch.empty(0, 64, dtype=torch.bfloat16)
+    weight = torch.ones(64, 64, dtype=torch.bfloat16)
+    empty_grad = cuda_det_gemm.det_gemm_linear_input_gradient(empty_dy, weight)
+    assert empty_grad.shape == (0, 64)
+    zero_grad = cuda_det_gemm.det_gemm_linear_input_gradient(
+        torch.zeros(2, 64, dtype=torch.bfloat16), weight
+    )
+    assert zero_grad.shape == (2, 64) and bool((zero_grad.float() == 0).all().item())
+    with pytest.raises(RuntimeError):
+        cuda_det_gemm.det_gemm_linear_input_gradient(
+            torch.zeros(2, 63, dtype=torch.bfloat16), weight
+        )
+
+    monkeypatch.setattr(triton_det_gemm, "_TRITON_AVAILABLE", True)
+    triton_op = triton_det_gemm.TritonDetGemmOp()
+    for dtype in (torch.float32, torch.float16):
+        a = torch.zeros(2, 64, dtype=dtype)
+        b = torch.zeros(64, 64, dtype=dtype)
+        with pytest.raises(AssertionError, match="BF16 only"):
+            triton_op(a, b)
+    with pytest.raises(AssertionError):
+        triton_op(a_bf16, b_bf16)
+
+
+def test_sm90_lm_head_backward_dy_shape_zero_and_empty_gradient(monkeypatch):
+    from rl_engine.backends.cuda.embedding import lm_head as lm_head_module
+
+    class FakeExtension:
+        @staticmethod
+        def lm_head_sm90_forward(hidden, weight, bias):
+            return hidden @ weight.t()
+
+        @staticmethod
+        def det_gemm_fwd(a, b):
+            return a @ b
+
+    monkeypatch.setattr(lm_head_module, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(lm_head_module, "_C", FakeExtension())
+    monkeypatch.setattr(lm_head_module, "_is_hopper", lambda device: True)
+    monkeypatch.setattr(
+        lm_head_module.SM90LMHeadOp,
+        "_can_use_sm90",
+        staticmethod(lambda hidden, weight, bias: True),
+    )
+    op = lm_head_module.SM90LMHeadOp()
+    weight = torch.zeros(5, 4, dtype=torch.bfloat16)
+    hidden = torch.zeros(2, 4, dtype=torch.bfloat16, requires_grad=True)
+    out = op.forward(hidden, weight)
+    assert out.shape == (2, 5)
+    with pytest.raises(RuntimeError):
+        torch.autograd.grad(out, hidden, torch.zeros(2, 3, dtype=torch.bfloat16))
+
+    hidden_zero = torch.zeros(2, 4, dtype=torch.bfloat16, requires_grad=True)
+    out_zero = op.forward(hidden_zero, weight)
+    grad_zero = torch.autograd.grad(out_zero, hidden_zero, torch.zeros_like(out_zero))[0]
+    assert grad_zero.shape == (2, 4)
+    assert bool((grad_zero.float() == 0).all().item())
+
+    hidden_empty = torch.empty(0, 4, dtype=torch.bfloat16, requires_grad=True)
+    out_empty = op.forward(hidden_empty, weight)
+    assert out_empty.shape == (0, 5)
+    grad_empty = torch.autograd.grad(out_empty, hidden_empty, torch.zeros_like(out_empty))[0]
+    assert grad_empty.shape == (0, 4)
+
+
 def test_triton_lm_head_dtype_and_prepared_contracts():
     from rl_engine.backends.shared.triton.embedding.lm_head import TritonLMHeadOp
 
@@ -899,6 +1047,14 @@ def test_triton_lm_head_dtype_and_prepared_contracts():
         op.forward_fp32(hidden_fp32, weight_fp32)
     with pytest.raises(TypeError, match="requires BF16"):
         op.forward_fp32_prepared(hidden_fp32, weight_fp32.t())
+    hidden_fp16 = torch.zeros(2, 4, dtype=torch.float16)
+    weight_fp16 = torch.zeros(5, 4, dtype=torch.float16)
+    with pytest.raises(TypeError, match="requires BF16"):
+        op.forward(hidden_fp16, weight_fp16)
+    with pytest.raises(TypeError, match="requires BF16"):
+        op.forward_fp32(hidden_fp16, weight_fp16)
+    with pytest.raises(TypeError, match="requires BF16"):
+        op.forward_fp32_prepared(hidden_fp16, weight_fp16.t())
 
     hidden = torch.zeros(2, 4, dtype=torch.bfloat16)
     weight_t = torch.zeros(4, 5, dtype=torch.bfloat16)
