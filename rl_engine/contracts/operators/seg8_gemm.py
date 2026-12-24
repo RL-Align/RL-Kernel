@@ -49,6 +49,13 @@ STAGES = {
     "tma_store_fp32": {8: 5, 4: 5, 2: 5, 1: 5},
     "register_fp32": {8: 5, 4: 7, 2: 7, 1: 7},
 }
+# One-warpgroup instance for M <= ONE_WG_MAX_M without clusters, register epilogue only (launches
+# with several subtrees): rows 64..127 of the single M-tile are all padding, so the second consumer
+# warpgroup exits before any WGMMA and the A stage holds 64 rows (24 KB stages instead of 32 KB).
+# Same instructions and order for every valid row. Single-subtree (TMA-store) launches keep two
+# warpgroups at every M.
+ONE_WG_MAX_M = TILE_M // 2
+STAGES_ONE_WG = {8: 6, 4: 9, 2: 9, 1: 9}
 # Default grid: persistent (one CTA per SM) for 2-CTA-cluster launches with at most this many
 # k-tiles per work item and more CTAs than SMs; one CTA per work item otherwise.
 PERSISTENT_MAX_KTILES = 104
@@ -90,11 +97,13 @@ __all__ = [
     "HARDWARE_SCOPE",
     "INSTRUCTION",
     "INSTRUCTION_K",
+    "ONE_WG_MAX_M",
     "OUTPUT_ROUNDING",
     "PERSISTENT_MAX_KTILES",
     "SEGMENTS",
     "SEGMENT_MULTIPLE",
     "STAGES",
+    "STAGES_ONE_WG",
     "SUBTREE_SIZES",
     "SUPPORTED_TP",
     "TILE_K",

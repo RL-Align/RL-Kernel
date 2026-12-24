@@ -63,13 +63,17 @@ rasterization, or on the schedule below.
 * One tile configuration for every M: CTA tile 128 x 128 x 64, warpgroup 0 issues TMA
   (`SWIZZLE_128B`, out-of-bounds rows zero-filled), warpgroups 1 and 2 each run the WGMMA k-loop on
   64 rows. One WGMMA group in flight; each segment drains before it folds. M is padded to the tile
-  height by TMA zero fill (M = 1 runs one 128-row tile).
+  height by TMA zero fill (M = 1 runs one 128-row tile). For M <= 64 without clusters and with the
+  register epilogue (launches with several subtrees), rows 64..127 of that tile are all padding:
+  warpgroup 2 exits before any WGMMA and the A stage holds rows [0, 64) only (64-row TMA box,
+  24 KB stages); warpgroup 1 runs the identical instruction sequence on the same operand bytes.
+  Single-subtree launches keep both warpgroups at every M.
 * Epilogue: single-subtree launches round the root (BF16 RNE, or keep FP32), write it to a
   shared-memory staging tile in the TMA `SWIZZLE_128B` layout and store it with TMA (rows >= M and
   columns >= N clipped) while the next work item's mainloop runs; launches with several subtrees
   write the FP32 roots from registers. Pipeline depth 5 (8-segment subtrees, next to the 64 KB fold
   buffer, which also serves as the staging tile), 6 (BF16 staging, 32 KB), 5 (FP32 staging, 64 KB)
-  or 7 stages (register epilogue); two CTAs of a
+  or 7 stages (register epilogue; one-warpgroup instance: 6 or 9 stages of 24 KB); two CTAs of a
   cluster own N-adjacent tiles and each loads one 64-row half of their common A tile with TMA
   multicast; the grid can be capped (persistent CTAs walk work items in a fixed static order while
   the producer runs ahead into the next item). These only change where operands come from and
@@ -77,7 +81,8 @@ rasterization, or on the schedule below.
   M-tiles and at least two N-tiles; a persistent grid of one CTA per SM for clustered launches of
   at most 104 k-tiles per work item with more CTAs than SMs, else no grid cap; subtree per CTA = the size minimising
   waves x (segments per CTA + 1), ties to the larger subtree, with an 8-segment subtree counted
-  1.4x for one M-tile (decode streams W through 5 instead of 7 stages).
+  1.4x for one M-tile (decode streams W through 5 instead of 7 stages; 6 instead of 9 for
+  M <= 64).
 * The fold of a CTA keeps at most three 64-register FP32 sets live; for an 8-segment subtree
   `(p0+p1)+(p2+p3)` waits in shared memory while `p6` and `p7` accumulate.
 * **Schedule** `per_cta` in {8, 4, 2, 1} (`select_per_cta`): a CTA folds an aligned subtree of

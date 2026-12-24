@@ -134,30 +134,38 @@ template <bool OUT_F32> struct TmaStoreEpilogue {
 // sees exactly the same operand tiles in shared memory.
 // Shared memory: kStages x (A, B) stages | spill (CNT == 8, 64 KB; also the output staging tile)
 // or staging tile (TMA-store epilogue, CNT <= 4) | mbarriers.
+// ONE_WG (M <= 64, CN = 1, register epilogue): rows 64..127 of the single M-tile are all padding,
+// so warpgroup 2 exits before any WGMMA and the A stage holds rows [0, 64) only (64-row TMA box,
+// 24 KB stages). Warpgroup 1 runs the identical m64n128k16 sequence, k order and tree on the same
+// operand bytes.
 // ---------------------------------------------------------------------------------------------
-template <int CNT, int CN, class Epi>
+template <int CNT, int CN, bool ONE_WG, class Epi>
 __global__ void __launch_bounds__(seg8::kThreads, 1)
     seg8_gemm_sm90_kernel(const __grid_constant__ CUtensorMap tm_a,
                           const __grid_constant__ CUtensorMap tm_b, const __grid_constant__ Epi epi,
                           int M, int N, int seg_len, int m_tiles, int n_groups, int z_count) {
   using namespace seg8;
   static_assert(CN == 1 || CN == 2, "cluster size along N must be 1 or 2");
-  constexpr int kStages = stages_for(CNT, Epi::kOutBytes);
+  static_assert(!ONE_WG || (CN == 1 && !Epi::kStaged),
+                "the one-warpgroup instance runs unclustered with the register epilogue");
+  constexpr int kStages = stages_for(CNT, Epi::kOutBytes, ONE_WG);
   constexpr int kStagingBytes = staging_bytes(CNT, Epi::kOutBytes);
+  constexpr int kTileA = tile_bytes_a(ONE_WG);
+  constexpr int kStage = stage_bytes(ONE_WG);
+  constexpr int kConsumerWarps = ONE_WG ? 4 : 8;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   const uint32_t raw = smem_u32(smem_raw);
   const uint32_t base = (raw + 1023u) & ~1023u;
   uint8_t *smem = smem_raw + (base - raw);
   const uint32_t sa0 = base;
-  const uint32_t sb0 = base + kStages * kTileBytesA;
-  float *spill = reinterpret_cast<float *>(smem + kStages * kStageBytes);
+  const uint32_t sb0 = base + kStages * kTileA;
+  float *spill = reinterpret_cast<float *>(smem + kStages * kStage);
   // Staging tile of consumer warpgroup cw: stage_tile0 + cw * kStagingWG (1024-byte aligned).
   // CNT == 8 stages in the warpgroup's own 32 KB half of the spill buffer.
-  const uint32_t stage_tile0 = base + kStages * kStageBytes;
+  const uint32_t stage_tile0 = base + kStages * kStage;
   constexpr uint32_t kStagingWG =
       CNT == 8 ? kSpillBytes / 2 : static_cast<uint32_t>(kStagingBytes / 2);
-  const uint32_t bar0 =
-      base + kStages * kStageBytes + (CNT == 8 ? kSpillBytes : 0) + kStagingBytes;
+  const uint32_t bar0 = base + kStages * kStage + (CNT == 8 ? kSpillBytes : 0) + kStagingBytes;
   auto full_bar = [&](int s) { return bar0 + 8u * s; };
   auto empty_bar = [&](int s) { return bar0 + 8u * (kStages + s); };
 
@@ -190,7 +198,8 @@ __global__ void __launch_bounds__(seg8::kThreads, 1)
   if (threadIdx.x == 0) {
     for (int s = 0; s < kStages; ++s) {
       mbar_init(full_bar(s), 1);
-      mbar_init(empty_bar(s), 8 * CN);  // one arrive per consumer warp of every cluster CTA
+      // one arrive per consumer warp of every cluster CTA
+      mbar_init(empty_bar(s), kConsumerWarps * CN);
     }
     fence_barrier_init();
   }
@@ -211,12 +220,12 @@ __global__ void __launch_bounds__(seg8::kThreads, 1)
           mbar_wait(empty_bar(s), ph ^ 1);
           const int seg = wk.z * CNT + j / tiles_per_seg;
           const int k = seg * seg_len + (j % tiles_per_seg) * kBK;
-          mbar_arrive_expect_tx(full_bar(s), kStageBytes);
+          mbar_arrive_expect_tx(full_bar(s), kStage);
           if constexpr (CN == 2) {
-            tma_load_2d_multicast(sa0 + s * kTileBytesA + rank * (kTileBytesA / 2), &tm_a, k,
+            tma_load_2d_multicast(sa0 + s * kTileA + rank * (kTileA / 2), &tm_a, k,
                                   wk.m0 + static_cast<int>(rank) * (kBM / 2), full_bar(s), 0x3);
           } else {
-            tma_load_2d(sa0 + s * kTileBytesA, &tm_a, k, wk.m0, full_bar(s));
+            tma_load_2d(sa0 + s * kTileA, &tm_a, k, wk.m0, full_bar(s));
           }
           tma_load_2d(sb0 + s * kTileBytesB, &tm_b, k, wk.n0, full_bar(s));
         }
@@ -232,6 +241,11 @@ __global__ void __launch_bounds__(seg8::kThreads, 1)
   }
 
   setmaxnreg_inc<232>();
+  // ONE_WG: warpgroup 2 would only compute padding rows; it leaves before any WGMMA or barrier
+  // (the empty barriers count warpgroup 1's four warps only).
+  if constexpr (ONE_WG) {
+    if (wg == 2) return;
+  }
   const int cw = wg - 1;               // consumer warpgroup: tile rows [64 cw, 64 cw + 64)
   const int wt = threadIdx.x % 128;    // thread of the consumer warpgroup
   const bool elected = wt == 0;        // issues and waits for the warpgroup's TMA stores
@@ -268,7 +282,7 @@ __global__ void __launch_bounds__(seg8::kThreads, 1)
         const int s = it % kStages;
         const uint32_t ph = (it / kStages) & 1;
         mbar_wait(full_bar(s), ph);
-        const uint64_t da = desc_sw128(sa0 + s * kTileBytesA + cw * 64 * 128);
+        const uint64_t da = desc_sw128(sa0 + s * kTileA + cw * 64 * 128);
         const uint64_t db = desc_sw128(sb0 + s * kTileBytesB);
         wgmma_fence();
 #pragma unroll
@@ -442,16 +456,23 @@ CUtensorMap make_tmap_out(void *ptr, uint64_t rows, uint64_t cols, bool f32) {
   return m;
 }
 
-template <int CNT, int CN, class Epi>
+// One-warpgroup instance (schedule only): M <= 64 (one M-tile whose rows 64..127 are all padding),
+// no cluster, register-store epilogue. The A tensor map of such a launch must use a 64-row box.
+bool use_one_wg(int M, int cn, bool staged_epilogue) {
+  return !staged_epilogue && cn == 1 && M <= seg8::kBM / 2;
+}
+
+template <int CNT, int CN, bool ONE_WG, class Epi>
 void launch_main(const CUtensorMap &ta, const CUtensorMap &tb, const Epi &epi, int M, int N,
                  int seg_len, int z_count, int max_ctas, cudaStream_t stream) {
   using namespace seg8;
   const int m_tiles = (M + kBM - 1) / kBM, n_tiles = (N + kBN - 1) / kBN;
   const int n_groups = (n_tiles + CN - 1) / CN;
-  constexpr int kStages = stages_for(CNT, Epi::kOutBytes);
-  const int smem = kStages * kStageBytes + (CNT == 8 ? kSpillBytes : 0) +
-                   staging_bytes(CNT, Epi::kOutBytes) + 16 * kStages + 1024;
-  auto kernel = seg8_gemm_sm90_kernel<CNT, CN, Epi>;
+  constexpr int kStages = stages_for(CNT, Epi::kOutBytes, ONE_WG);
+  constexpr int smem = kStages * stage_bytes(ONE_WG) + (CNT == 8 ? kSpillBytes : 0) +
+                       staging_bytes(CNT, Epi::kOutBytes) + 16 * kStages + 1024;
+  static_assert(smem <= 227 * 1024, "seg8_gemm_sm90: shared memory exceeds the SM90 limit");
+  auto kernel = seg8_gemm_sm90_kernel<CNT, CN, ONE_WG, Epi>;
   static bool configured[64] = {};  // per template instance and device
   int dev = 0;
   C10_CUDA_CHECK(cudaGetDevice(&dev));
@@ -483,9 +504,17 @@ template <class Epi>
 void launch_main_cnt(int cnt, int cn, const CUtensorMap &ta, const CUtensorMap &tb,
                      const Epi &epi, int M, int N, int seg_len, int z_count, int max_ctas,
                      cudaStream_t stream) {
-#define SEG8_LAUNCH(C)                                                                    \
-  (cn == 2 ? launch_main<C, 2, Epi>(ta, tb, epi, M, N, seg_len, z_count, max_ctas, stream) \
-           : launch_main<C, 1, Epi>(ta, tb, epi, M, N, seg_len, z_count, max_ctas, stream))
+  // M <= 64, unclustered, register epilogue: the one-warpgroup instance (the caller built `ta`
+  // with a 64-row box). TMA-store epilogues never instantiate it (kOneWg is false for them).
+  constexpr bool kOneWg = !Epi::kStaged;
+  const bool one_wg = use_one_wg(M, cn, Epi::kStaged);
+#define SEG8_LAUNCH(C)                                                                          \
+  (cn == 2   ? launch_main<C, 2, false, Epi>(ta, tb, epi, M, N, seg_len, z_count, max_ctas,     \
+                                             stream)                                            \
+   : one_wg ? launch_main<C, 1, kOneWg, Epi>(ta, tb, epi, M, N, seg_len, z_count, max_ctas,     \
+                                              stream)                                           \
+             : launch_main<C, 1, false, Epi>(ta, tb, epi, M, N, seg_len, z_count, max_ctas,     \
+                                             stream))
   switch (cnt) {
     case 1: SEG8_LAUNCH(1); break;
     case 2: SEG8_LAUNCH(2); break;
@@ -579,7 +608,13 @@ torch::Tensor seg8_gemm_sm90(torch::Tensor a, torch::Tensor w, int64_t segments,
   const int n_tiles = (N + seg8::kBN - 1) / seg8::kBN;
   const int cn = cluster_n != 0 ? static_cast<int>(cluster_n)
                                 : (M > seg8::kBM && n_tiles >= 2 ? seg8::kClusterN : 1);
-  const CUtensorMap ta = make_tmap_sw128(a.data_ptr(), M, K, cn == 2 ? seg8::kBM / 2 : seg8::kBM);
+  // Single-subtree launches (z == 1) use the TMA-store epilogue, the others the register one.
+  const bool staged_epilogue = z == 1;
+  // 64-row A box with a 2-CTA cluster (one half each) and for the one-warpgroup instance
+  // (the same rule launch_main_cnt applies).
+  const bool half_a_box = cn == 2 || use_one_wg(M, cn, staged_epilogue);
+  const CUtensorMap ta =
+      make_tmap_sw128(a.data_ptr(), M, K, half_a_box ? seg8::kBM / 2 : seg8::kBM);
   const CUtensorMap tb = make_tmap_sw128(w.data_ptr(), N, K, seg8::kBN);
   const int64_t elems = static_cast<int64_t>(M) * N;
   TORCH_CHECK(max_ctas >= -1 && max_ctas < (int64_t(1) << 31), "seg8_gemm_sm90: max_ctas");
@@ -595,7 +630,7 @@ torch::Tensor seg8_gemm_sm90(torch::Tensor a, torch::Tensor w, int64_t segments,
       if (ctas > sms) mc = sms;
     }
   }
-  if (z == 1) {
+  if (staged_epilogue) {
     if (out_fp32) {
       const TmaStoreEpilogue<true> epi{make_tmap_out(out.data_ptr(), M, N, true)};
       launch_main_cnt(per_cta, cn, ta, tb, epi, M, N, seg_len, 1, mc, stream);

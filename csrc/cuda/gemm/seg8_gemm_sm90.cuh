@@ -27,9 +27,11 @@ constexpr int kBK = 64;             // TMA k-tile (4 k-steps); 128 B rows -> SWI
 // TMA pipeline depth: as many 32 KB stages as fit next to the CNT == 8 spill buffer (64 KB), or
 // next to the output staging tile of the TMA-store epilogue (`out_bytes` = 2 BF16 / 4 FP32 per
 // element: 32 / 64 KB; an 8-segment subtree stages in its spill buffer). `out_bytes` = 0: the
-// epilogue stores from registers and needs no staging.
-constexpr int stages_for(int cnt, int out_bytes = 0) {
-  return cnt == 8 ? 5 : (out_bytes == 0 ? 7 : (out_bytes == 2 ? 6 : 5));
+// epilogue stores from registers and needs no staging. One-warpgroup instance (`one_wg`, register
+// epilogue only): 24 KB stages, 9 within 227 KB, or 6 next to the 64 KB fold buffer.
+constexpr int stages_for(int cnt, int out_bytes = 0, bool one_wg = false) {
+  return one_wg ? (cnt == 8 ? 6 : 9)
+                : (cnt == 8 ? 5 : (out_bytes == 0 ? 7 : (out_bytes == 2 ? 6 : 5)));
 }
 constexpr int kThreads = 384;       // 1 producer + 2 consumer warpgroups
 constexpr int kGroupM = 16;         // grouped rasterization (schedule only; no effect on bits)
@@ -37,6 +39,12 @@ constexpr int kClusterN = 2;        // CTA pair along N shares the A tile (TMA m
 constexpr int kTileBytesA = kBM * kBK * 2;
 constexpr int kTileBytesB = kBN * kBK * 2;
 constexpr int kStageBytes = kTileBytesA + kTileBytesB;
+// One-warpgroup instance (M <= 64 without clusters, register epilogue): rows 64..127 of the single
+// M-tile are all padding, so only consumer warpgroup 1 runs, on rows [0, 64) of the tile, and the A
+// stage holds those 64 rows only (8 KB; 24 KB stages). Same instructions, operands and order for
+// every valid row: schedule only.
+constexpr int tile_bytes_a(bool one_wg) { return one_wg ? kTileBytesA / 2 : kTileBytesA; }
+constexpr int stage_bytes(bool one_wg) { return tile_bytes_a(one_wg) + kTileBytesB; }
 constexpr int kConsumerThreads = 256;
 constexpr int kSpillBytes = kConsumerThreads * 64 * 4;  // one FP32 tile partial (64 regs/thread)
 // Dedicated output staging tile (bytes) of the TMA-store epilogue; CNT == 8 reuses the spill buffer.
