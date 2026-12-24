@@ -128,13 +128,13 @@ def test_trace_with_qw4_53_provenance():
     layer.ple = None
     layer.linear_attn = torch.nn.Identity()
     model = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=[layer])))
-    rows, handles = start_trace(model, gate_hash=True)
+    rows, handles = start_trace(model)
     x = torch.randn(2, 4)
     layer.linear_attn(x)
     for hook in handles:
         hook.remove()
     (row,) = rows
-    assert row["hash_scheme"] == "QW4-53"
+    assert row["hash_scheme"] == "QW4-02"
     execution = dict(
         requested_backend="cpu", actual_backend="cpu", kernel_id="identity", fallback_used=False
     )

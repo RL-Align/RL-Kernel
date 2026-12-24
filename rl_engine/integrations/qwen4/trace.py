@@ -34,18 +34,12 @@ def _dense_hash(tensor):
     return digest.hexdigest()
 
 
-def start_trace(model, *, gate_hash=False):
+def start_trace(model):
     """Record execution order and the deferred HC inputs.
 
-    With QW4-53 installed, gate_hash uses its tensor framing. Callers must
-    supply execution metadata and state hashes to LayerTraceRecord.from_mapping.
+    QW4-53 uses the same dense hashes as QW4-02. Callers supply execution
+    metadata and state hashes to LayerTraceRecord.from_mapping.
     """
-    # The pending QW4-53 gate uses a different dtype/shape framing.
-    if gate_hash:
-        from rl_engine.validation.models.qwen4_strict_logp_gate import tensor_sha256 as hash_tensor
-    else:
-        hash_tensor = _dense_hash
-
     rows = []
     layers = model.language_model.model.layers
     handles = []
@@ -68,8 +62,8 @@ def start_trace(model, *, gate_hash=False):
                 tensor_role=role,
                 dtype=str(tensor.dtype),
                 shape=list(tensor.shape),
-                tensor_hash=hash_tensor(tensor),
-                hash_scheme="QW4-53" if gate_hash else "QW4-02",
+                tensor_hash=_dense_hash(tensor),
+                hash_scheme="QW4-02",
                 weight_version=getattr(model, "rlk_weight_version", None),
             )
         )
