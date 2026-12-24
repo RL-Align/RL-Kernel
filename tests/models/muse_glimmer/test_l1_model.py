@@ -2,7 +2,8 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """L1 Muse Glimmer model on the CPU reference backend: one token's bytes are the same in a
 training pack, a prefill, a chunked prefill (across the 512-chunk and 2048-window edges, with
-local eviction) and a decode step, in any batch composition."""
+local eviction) and a decode step, in any batch composition, KV-cache grouping and autograd
+mode. These compare the model with itself; ``test_l1_oracle.py`` checks what it computes."""
 
 from __future__ import annotations
 

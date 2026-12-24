@@ -4,19 +4,24 @@
 MUSE_GLIMMER_1_5_30B_PATH to the pinned snapshots (SM90 for the CUDA LM head).
 
 A layer cut of the real checkpoint runs train == chunked prefill == decode bitwise on the
-strict CUDA kernels; the layer-cut tool round-trips and is labelled not for closeout."""
+strict CUDA kernels and matches the FP64 oracle (and transformers' MuseGlimmer, when the
+installed transformers has it) within a tolerance; the layer-cut tool round-trips and is
+labelled not for closeout. Run with ``-s`` to see the measured errors."""
 
 from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 import pytest
 import torch
 
-from rl_engine.models.muse_glimmer.loader import PROVENANCE_FILE
+from rl_engine.models.muse_glimmer.loader import INDEX_FILE, PROVENANCE_FILE, truncated_text_config
 from rl_engine.models.muse_glimmer.model import MuseModel, MuseWeights
 from rl_engine.models.muse_glimmer.paged import MuseStepLayout
+from rl_engine.models.muse_glimmer.workload import load_manifest, text_weight_schema
+from tests.models.muse_glimmer.l1_oracle import PREFIX, MuseOracle
 from tests.models.muse_glimmer.l1_toy import run_chunks, tokens
 
 SNAPSHOTS = {"1.0": "MUSE_GLIMMER_30B_PATH", "1.5": "MUSE_GLIMMER_1_5_30B_PATH"}
@@ -58,11 +63,114 @@ def test_layer_cut_tool_round_trip(variant, tmp_path):
     from tools.weights.muse_glimmer_layer_cut import cut_checkpoint
 
     path = _snapshot(variant)
-    cut = cut_checkpoint(path, tmp_path / "cut", layers=LAYERS, variant=variant)
+    cut = cut_checkpoint(path, tmp_path / "cut", layers=LAYERS, variant=variant)  # hashes 60 GB
     record = json.loads((cut / PROVENANCE_FILE).read_text())
     assert record["kind"] == "layer_cut" and record["note"] == "layer cut 4, not for closeout"
+    shards = load_manifest(variant=variant).model_identity["weight_snapshot"]["shards"]
+    assert sorted(record["source"]["shards_hashed"]) == sorted(s["filename"] for s in shards)
     a = MuseWeights.from_checkpoint(cut, variant)
     b = MuseWeights.from_checkpoint(path, variant, layers=LAYERS)
     assert a.provenance["note"] == b.provenance["note"]
     assert torch.equal(a.lm_head, b.lm_head)
     assert all(torch.equal(x.o_proj, y.o_proj) for x, y in zip(a.layers, b.layers))
+
+
+def _hf_tensors(path):
+    """HF-named tensors read straight from the snapshot, bypassing the RL-Kernel name mapping."""
+    from safetensors import safe_open
+
+    weight_map = json.loads((Path(path) / INDEX_FILE).read_text())["weight_map"]
+    handles = {}
+
+    def get(name):
+        shard = weight_map[name]
+        if shard not in handles:
+            handles[shard] = safe_open(str(Path(path) / shard), framework="pt", device="cpu")
+        return handles[shard].get_tensor(name)
+
+    return get
+
+
+def _rel(got, want):
+    return float((got.double() - want.double()).norm() / want.double().norm())
+
+
+def _transformers_muse():
+    try:
+        from transformers.models.muse_glimmer import modeling_muse_glimmer
+    except ImportError:
+        return None
+    return modeling_muse_glimmer
+
+
+def _transformers_run(hf, get, text, ids, dtype):
+    """Final hidden and selected log-probabilities from transformers' MuseGlimmer text model."""
+    config = hf.MuseGlimmerTextConfig(
+        **{k: v for k, v in text.items() if k != "model_type"}, attn_implementation="eager"
+    )
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)  # parameters in dtype; RoPE inv_freq stays FP32
+    try:
+        with torch.device("cuda"):
+            model = hf.MuseGlimmerTextModel(config).eval()
+    finally:
+        torch.set_default_dtype(default)
+    names = [n for n in text_weight_schema(text) if n.startswith(PREFIX)]
+    model.load_state_dict({n[len(PREFIX) :]: get(n) for n in names}, strict=True)
+    tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        with torch.no_grad():
+            hidden = model(input_ids=ids[None], use_cache=False).last_hidden_state[0]
+            head = get("lm_head.weight").to(device="cuda", dtype=dtype)
+            logits = torch.nn.functional.linear(hidden[:-1], head)
+            cap = float(text["final_logit_softcapping"])
+            logits = torch.tanh(logits * float(text["output_multiplier"]) / cap) * cap
+            logp = torch.log_softmax(logits.float(), -1).gather(-1, ids[1:, None])[:, 0]
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+    del model, head, logits
+    torch.cuda.empty_cache()
+    return hidden.float(), logp.double()
+
+
+@pytest.mark.parametrize("variant", ["1.0", "1.5"])
+def test_real_layer_cut_matches_oracle_and_transformers(variant):
+    path = _snapshot(variant)
+    manifest = load_manifest(variant=variant)
+    text = truncated_text_config(manifest.text_config, LAYERS)
+    weights = MuseWeights.from_checkpoint(path, variant, layers=LAYERS, device="cuda")
+    model = MuseModel(weights, backend="cuda")
+    n = 2600  # past the 2048 window
+    ids = tokens(n, weights.config.vocab, seed=2).cuda()
+    with torch.no_grad():
+        hidden = model.forward_train(ids, MuseStepLayout.from_lens([n], device="cuda"))
+        logp = model.selected_logprob(hidden[:-1], ids[1:]).double()
+    del model, weights
+    torch.cuda.empty_cache()
+    get = _hf_tensors(path)
+    oracle = MuseOracle(get, text, manifest.raw["frozen_semantics"], device="cuda")
+    want = oracle.hidden(ids, [n])
+    want_logp = oracle.selected_logprob(want[:-1], ids[1:])
+    strict = (_rel(hidden, want), float((logp - want_logp).abs().mean()))
+    print(
+        f"\n[{variant}] strict vs FP64 oracle: hidden rel {strict[0]:.3e}, logp mae {strict[1]:.3e}"
+    )
+    hf = _transformers_muse()
+    if hf is None:
+        print(f"[{variant}] transformers has no MuseGlimmer; fixed bounds only")
+        # A coarse floor: random toy weights with this check give 0.081 and 0.098.
+        assert strict[0] < 0.1 and strict[1] < 0.15, strict
+        return
+    fp32 = _transformers_run(hf, get, text, ids, torch.float32)
+    bf16 = _transformers_run(hf, get, text, ids, torch.bfloat16)
+    hf32 = (_rel(fp32[0], want), float((fp32[1] - want_logp).abs().mean()))
+    hf16 = (_rel(bf16[0], want), float((bf16[1] - want_logp).abs().mean()))
+    print(f"[{variant}] transformers FP32 vs oracle: {hf32}; transformers BF16 vs oracle: {hf16}")
+    # The oracle is transformers' text model in FP64; the strict BF16 model is about as
+    # accurate as transformers' own BF16 forward.
+    assert hf32[0] < 1e-3 and hf32[1] < 1e-3, hf32
+    assert strict[0] < max(2 * hf16[0], 0.02) and strict[1] < max(2 * hf16[1], 0.02), (
+        strict,
+        hf16,
+    )
