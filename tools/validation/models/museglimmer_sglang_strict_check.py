@@ -178,8 +178,29 @@ def run_probes(url: str, probes: list[str], seed: int, lora: str | None = None) 
     return res
 
 
+def marker_check(server_log: Path, cut: str, readback: dict, tree: str) -> dict:
+    """Gate 7 strict marker (probes/tpgate/strict_marker.py, the one parser): exactly one per rank, the
+    contract the strict forwards recorded, this checkout's tree, the cut's variant; plus the readback line."""
+    import importlib.util
+    import re
+
+    spec = importlib.util.spec_from_file_location("strict_marker", Path.home() / "rlk-muse/probes/tpgate/strict_marker.py")
+    sm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sm)
+    text = server_log.read_text(errors="replace")
+    contracts = readback.get("contracts") or ["<none recorded>"]
+    rep = sm.check_text(text, 1, contracts[0], tree, [cut_variant(cut)])
+    rep["readback_lines"] = re.findall(r"RLK MuseGlimmer collective=\S+ calls=\d+ tp=\d+/\d+", text)[:4]
+    rep["readback_ok"] = len(rep["readback_lines"]) == 1
+    return {k: rep[k] for k in ("pass", "per_rank", "problems", "lines", "readback_lines", "readback_ok")}
+
+
 # ----------------------------------------------------------------------------- LoRA session (M1b)
 LORA_NAME = "miles_lora"  # = miles.utils.lora.utils.LORA_ADAPTER_NAME
+# Miles' LoRA targets (Track T/M, CONTRACTS.md): fnmatch globs over the full HF module name; Miles registers
+# them as the adapter's target_modules and passes them to SGLang as --lora-target-modules
+MILES_TARGETS = ["*.self_attn.q_proj", "*.self_attn.k_proj", "*.self_attn.v_proj", "*.self_attn.o_proj",
+                 "*.mlp.gate_proj", "*.mlp.up_proj", "*.mlp.down_proj"]
 
 
 def make_adapter(cut: str, seed: int, path: Path, version: int) -> dict:
@@ -410,12 +431,14 @@ def cmd_job(a) -> int:
         extra_env.setdefault("RL_KERNEL_MUSE_SGLANG_DUMP_LOGITS", str(out / f"{tag}.dumps"))
     if a.lora_session:
         a.server_arg = list(a.server_arg) + ["--enable-lora", "--max-lora-rank", "32", "--max-device-loras", "1",
-                                             "--lora-target-modules", "q_proj", "k_proj", "v_proj", "o_proj",
-                                             "gate_proj", "up_proj", "down_proj"]
+                                             "--lora-target-modules", *MILES_TARGETS]
     if a.verify:
         extra_env["RL_KERNEL_MUSE_SGLANG_VERIFY_WEIGHTS"] = a.cut
     url = f"http://127.0.0.1:{a.port}"
-    report: dict = {"tag": tag, "cut": a.cut, "mode": a.mode, "t_start": time.time(), "env": extra_env}
+    from rl_engine.integrations.engines.rollout.sglang import env as senv
+
+    report: dict = {"tag": tag, "cut": a.cut, "mode": a.mode, "t_start": time.time(), "env": extra_env,
+                    "tree": senv.git_tree()}
     probes = a.probes.split(",")
     os.environ["CUDA_VISIBLE_DEVICES"] = gpus[0]
     p = None
@@ -435,7 +458,7 @@ def cmd_job(a) -> int:
             report["adapters"] = {"v1": b1["sha256"], "v2": b2["sha256"], "flip_key": fkey}
             phases = [(f"{tag}-v1", (b1["tensors"], 1, True), a1), (f"{tag}-v2", (b2["tensors"], 2, False), a2),
                       (f"{tag}-flip", (flipped, 3, False), a2)]
-            peft = b1["peft_config"]
+            peft = dict(b1["peft_config"], target_modules=list(MILES_TARGETS))
         report["phases"] = {}
         for ptag, push, adapter in phases:
             ph: dict = {"adapter_ref": str(adapter) if adapter else None}
@@ -462,6 +485,7 @@ def cmd_job(a) -> int:
     finally:
         stop_server(p)
     report["readback"] = readback_summary(readback)
+    report["marker"] = marker_check(out / f"{tag}.server.log", a.cut, report["readback"], report["tree"])
     if not a.no_ref:
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpus[-1], PYTHONPATH=str(REPO))
         verdicts = []
@@ -488,11 +512,12 @@ def cmd_job(a) -> int:
                 ph["status"] = "PASS(LSB flip detected)" if ok else "FAIL(LSB flip not detected)"
             elif a.mode == "strict":
                 ok = t["tokens"] > 0 and t["mismatches"] == 0 and t["nonfinite"] == 0 and contracts_ok and \
-                    report["readback"]["fallback_free"] is True and logits_ok
+                    report["readback"]["fallback_free"] is True and logits_ok and report["marker"]["pass"] and \
+                    report["marker"]["readback_ok"]
                 ph["status"] = "PASS" if ok else "FAIL"
             else:
-                ok = t["mismatches"] > 0
-                ph["status"] = "PASS(negative control: mismatches>0)" if ok else "FAIL(native matched)"
+                ok = t["mismatches"] > 0 and not report["marker"]["pass"]
+                ph["status"] = "PASS(negative control: mismatches>0, no strict marker)" if ok else "FAIL(native matched or marked strict)"
             verdicts.append(ok)
             print(f"[job] {ptag}: {ph['status']} total={t}", flush=True)
         if a.lora_session and a.mode == "strict":
