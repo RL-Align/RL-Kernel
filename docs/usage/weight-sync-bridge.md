@@ -444,11 +444,17 @@ checkpoint or a fixture. The model policy rejects the fused projection names
 `qkv_proj`, `qkvg_proj`, `linear_qkv`, `gate_up_proj`, and `linear_fc1`
 during publication, import, and installed-parameter readback.
 
+Muse-Glimmer-1.5-30B uses the same text schema and policy. Pass
+`manifest=load_manifest(variant="1.5")` to both functions on both sides; the
+default is Muse-Glimmer-30B. The policy carries the manifest's `workload_id`,
+and a pinned final norm must come from one of that manifest's shards.
+
 | Invalid input or state | Strict outcome |
 | --- | --- |
 | One changed bit in an installed rank-local parameter or the transport buffer | All rollout ranks reject. Atomic staging discards the candidate, and in-place installation blocks sampling. |
 | Frozen base drift with self-consistent publisher hashes | The verifier rejects against the independent base pin. |
 | Wrong HF checkpoint or altered shard | The loader raises `MuseGlimmerWorkloadError`. |
+| Trainer and rollout on different Muse Glimmer variants | The verifier rejects the publication's `workload_id` and, for pinned checkpoints, its final-norm shard digest. |
 | Final norm stored as `w - 1` or changed by a BF16 `(w - 1) + 1` round trip | Exact BF16 word comparison rejects the update. |
 | Merged LoRA, missing A/B partner, shape drift, or missing adapter scale | The strict LoRA contract rejects the update. |
 | Installed LoRA target, rank, or scaling differs from the trainer's, with identical tensors | The verifier rejects the readback adapter configuration. |

@@ -26,6 +26,7 @@ from rl_engine.models.muse_glimmer.loader import (
 from rl_engine.models.muse_glimmer.workload import (
     CANONICAL_TP,
     OFFICIAL_PROJECTION_GROUPING,
+    MuseGlimmerManifest,
     MuseGlimmerWorkloadError,
     load_manifest,
     padded_vocab_size,
@@ -120,10 +121,14 @@ def reload_final_norm_from_hf(
     require_pinned_checkpoint: bool = True,
     expected_shard_sha256: str | None = None,
     expected_shape: tuple[int, ...] | None = None,
+    manifest: MuseGlimmerManifest | None = None,
 ) -> FinalNormReference:
-    """Read final norm directly from the pinned HF shard, with an explicit fixture mode."""
+    """Read final norm directly from the pinned HF shard, with an explicit fixture mode.
+
+    ``manifest`` selects the variant's pins (default: Muse-Glimmer-30B).
+    """
     root = Path(checkpoint_dir)
-    manifest = load_manifest()
+    manifest = manifest if manifest is not None else load_manifest()
     snapshot = manifest.model_identity["weight_snapshot"]
     pinned_shape = text_weight_schema(manifest.text_config)[FINAL_NORM]
     shape = expected_shape if expected_shape is not None else pinned_shape
@@ -202,11 +207,22 @@ def make_muse_glimmer_weight_sync_policy(
     final_norm: FinalNormReference,
     *,
     text_config: Mapping[str, Any] | None = None,
+    manifest: MuseGlimmerManifest | None = None,
 ) -> WeightSyncPolicy:
-    manifest = load_manifest()
+    """Strict policy stamped with ``manifest``'s workload_id (default: Muse-Glimmer-30B).
+
+    The receiver rejects a publication whose workload_id or final-norm shard differs from its
+    own policy, so a trainer and a rollout on different variants fail at the first sync.
+    """
+    manifest = manifest if manifest is not None else load_manifest()
     if text_config is not None and final_norm.source != "hf_fixture_safetensors":
         raise MuseGlimmerWorkloadError("a custom weight schema requires a pinned HF fixture")
-    specs = muse_glimmer_shard_specs(text_config)
+    pinned = {s["sha256"] for s in manifest.model_identity["weight_snapshot"]["shards"]}
+    if final_norm.source == "hf_pinned_safetensors" and final_norm.shard_sha256 not in pinned:
+        raise MuseGlimmerWorkloadError(
+            f"final_norm comes from a shard outside the {manifest.workload_id} pin"
+        )
+    specs = muse_glimmer_shard_specs(manifest.text_config if text_config is None else text_config)
     reference = final_norm.tensor
     if reference.shape != specs[FINAL_NORM].shape:
         raise MuseGlimmerWorkloadError("HF final_norm shape differs from the weight schema")
