@@ -203,6 +203,10 @@ def bridge(run: Path) -> dict[str, Any]:
             fh.write(json.dumps(r) + "\n")
     (out / "initial_digest").write_text(by_index[0]["sha256"] + "\n")
     (out / "judged_steps").write_text(f"{judge}\n")
+    # the observe-mode gate's exit code as nc_gate means it (non-zero iff one of its own checks failed); the
+    # launcher's bundle_gate.rc is the run verdict instead (0 for PASS-AS-CONTROL)
+    bad = [r for r in brecs if r["ok"] is not True]
+    (out / "bundle_gate.rc").write_text("1\n" if bad else "0\n")
     return {"steps": len(lines), "judged": judge, "trailing_unjudged_rollouts": trailing, "marker": marker,
             "initial": by_index[0]["sha256"],
             "bundle_fail": [(r["step"], r["check"]) for r in brecs if r["ok"] is False]}
