@@ -36,6 +36,7 @@ from rl_engine.contracts.operators.gated_attention import (
     SCHEDULES,
     SM_SCALE,
 )
+from rl_engine.ops import muse_overlay as _muse_overlay
 
 GROUP = GQA_GROUP
 SPLIT_BLOCK_M = SCHEDULES["fwd_split"]["BLOCK_M"]
@@ -448,6 +449,17 @@ def _cuda():
     return _C
 
 
+def _cuda_entry(entry: str, path: str):
+    """``_C.gated_attention_<entry>``, or the Muse overlay op ``gated_attn`` on ``path`` when
+    ``RL_KERNEL_MUSE_OVERLAY`` selects it (same bytes; see ``rl_engine.ops.muse_overlay``)."""
+    ext = _cuda()
+    if _muse_overlay.active("gated_attn", path):
+        _muse_overlay.require("gated_attn", ext)
+        _muse_overlay.note_ran("gated_attn", path)
+        return getattr(ext, f"gated_attention_ov_attn_{entry}")
+    return getattr(ext, f"gated_attention_{entry}")
+
+
 def _seq_of_token(cu_seqlens: Tensor, total: int) -> Tensor:
     tokens = torch.arange(total, dtype=torch.int32, device=cu_seqlens.device)
     return torch.searchsorted(cu_seqlens[1:], tokens, right=True).to(torch.int32)
@@ -507,7 +519,8 @@ def _dispatch_forward(
                 local=local,
             )
     else:
-        y, ob, lse = _cuda().gated_attention_forward(
+        path = "decode" if schedule == "split" else "train" if block_table is None else "prefill"
+        y, ob, lse = _cuda_entry("forward", path)(
             q,
             k,
             v,
@@ -905,7 +918,7 @@ class _GlobalGatedAttention(torch.autograd.Function):
                     local=ctx.local,
                 )
         else:
-            dq, dk, dv, dgate = _cuda().gated_attention_backward(
+            dq, dk, dv, dgate = _cuda_entry("backward", "train")(
                 dy,
                 q,
                 k,

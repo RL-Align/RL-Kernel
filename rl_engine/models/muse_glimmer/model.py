@@ -65,6 +65,7 @@ from rl_engine.models.muse_glimmer.workload import (
     get_variant,
     text_weight_schema,
 )
+from rl_engine.ops import muse_overlay
 from rl_engine.ops.activation.swiglu import swiglu
 from rl_engine.ops.attention.gated_attention import (
     global_gated_attention,
@@ -845,10 +846,12 @@ class MuseModel:
     def kernel_ids(self) -> tuple[str, ...]:
         """The strict base kernel set a forward-evidence record names, the same at every TP size
         (the vocabulary-parallel head is TP1's selected log-probability bit for bit)."""
-        return (
+        ids = (
             f"muse_glimmer.l1[{self.kernels.backend}]",
             f"muse_glimmer.head.selected_logprob[{self.head.backend}]",
-        ) + overlay.kernel_ids()
+        )
+        # Active Muse overlay ops (RL_KERNEL_MUSE_OVERLAY=1; none by default) name themselves.
+        return ids + muse_overlay.kernel_ids(backend=self.kernels.backend)
 
     def forward_evidence(
         self, *, side: str, engine: str, mode: str, rows: int, lora: Any = _INSTALLED, **fields: Any

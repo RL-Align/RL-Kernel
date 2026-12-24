@@ -700,6 +700,18 @@ torch::Tensor gated_attention_check_pages(torch::Tensor cu, torch::Tensor lens,
                                           torch::Tensor table, int64_t pages);
 void gated_attention_write_kv_cache(torch::Tensor k, torch::Tensor v, torch::Tensor k_cache,
                                     torch::Tensor v_cache, torch::Tensor slot_mapping);
+// Muse overlay op gated_attn (kernel loop commit 6ceb637ed), same signatures.
+std::vector<torch::Tensor> gated_attention_ov_attn_forward(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
+    torch::Tensor cu_seqlens_q, torch::Tensor seqlen_k, torch::optional<torch::Tensor> kv_start,
+    torch::optional<torch::Tensor> block_table, torch::optional<torch::Tensor> seq_of_token,
+    int64_t max_seqlen_q, int64_t max_seqlen_k, bool split, bool save_aux, double scale_log2,
+    double log2e, bool local);
+std::vector<torch::Tensor> gated_attention_ov_attn_backward(
+    torch::Tensor dy, torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
+    torch::Tensor ob, torch::Tensor lse, torch::Tensor cu_seqlens, int64_t max_seqlen,
+    double scale_log2, double sm_scale, double log2e, bool local);
+std::string gated_attention_ov_attn_build_id();
 #endif
 
 #if !defined(USE_ROCM)
@@ -1329,6 +1341,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Pack query offsets, KV lengths and per-sequence page validation flags");
     m.def("gated_attention_write_kv_cache", &gated_attention_write_kv_cache,
           "Copy K/V rows into the paged cache by slot");
+    // Muse overlay op gated_attn: selected only by rl_engine/ops/muse_overlay.py.
+    m.def("gated_attention_ov_attn_forward", &gated_attention_ov_attn_forward,
+          "Overlay gated_attn (6ceb637ed) strict gated attention forward (y, O_b, lse2)");
+    m.def("gated_attention_ov_attn_backward", &gated_attention_ov_attn_backward,
+          "Overlay gated_attn (6ceb637ed) strict gated attention backward (dq, dk, dv, dgate)");
+    m.def("gated_attention_ov_attn_build_id", &gated_attention_ov_attn_build_id,
+          "Overlay gated_attn build identity (commit; sm90a)");
 #endif
     // Deterministic standard-softmax attention (issue #147)
     m.def(
