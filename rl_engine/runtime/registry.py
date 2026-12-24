@@ -106,12 +106,15 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_RATIO_KL = "rl_engine.kernels.ops.pytorch.loss.ratio_kl.NativeRatioKLOp"
 
     # Variable-length packing (pack-and-pad), [B,S,...] -> [Total_Active,...]
+    TRAINING_PACK = "rl_engine.ops.packing.training.TrainingPack"
+    ASCEND_TRAINING_PACK = "rl_engine.backends.ascend.packing.training.AscendTrainingPack"
     PYTORCH_PACK = "rl_engine.kernels.ops.pytorch.packing.pack.NativePackOp"
     # Batch-invariant deterministic GEMM (WS1 #146)
     CUDA_DET_GEMM = "rl_engine.kernels.ops.cuda.matmul.det_gemm.DetGemmOp"
     MUSA_DET_GEMM = "rl_engine.backends.musa.gemm.det_gemm.MusaDetGemmOp"
     TRITON_DET_GEMM = "rl_engine.kernels.ops.triton.matmul.det_gemm.TritonDetGemmOp"
     ASCEND_DET_GEMM = "rl_engine.kernels.ops.ascend.matmul.det_gemm.DetGemmAscendOp"
+    ASCEND_DET_GEMM_FP32_ACCUM = "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendFP32AccumOp"
     # NON-deterministic reference (torch.matmul); reference/benchmark ONLY,
     # intentionally excluded from det_gemm dispatch (cuBLAS breaks invariance).
     PYTORCH_GEMM = "rl_engine.kernels.ops.pytorch.matmul.det_gemm.NativeGemmOp"
@@ -356,6 +359,60 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             implementation_class_or_factory=None,
             fallback_policy=OperatorFallbackPolicy.RUNTIME_MANAGED,
             version_or_build_fingerprint="runtime-native-ffn-unresolved-v1",
+        ),
+        OperatorBackendDescriptor(
+            semantic_op="det_gemm",
+            backend_id="rlkernel.ascend.det_gemm.bf16_tree.v1",
+            supported_targets=frozenset({"rollout", "training"}),
+            supported_devices=frozenset({"npu"}),
+            supported_dtypes=frozenset({"bfloat16"}),
+            supported_topologies={"*": "*"},
+            determinism_or_alignment_properties={
+                "algorithm": "ascending_32_leaf_midsplit_tree",
+                "accumulation_dtype": "float32_leaf_bf16_node",
+                "k_chunk_size": 32,
+                "max_reduction_len": 33554432,
+                "supports_bias": True,
+                "supports_empty_inputs": True,
+                "supports_backward": True,
+                "tp_half_k_bitwise": True,
+                "batch_invariant": True,
+                "deterministic": True,
+                "split_k": False,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+            implementation_class_or_factory=(
+                "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendOp"
+            ),
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="DetGemmAscendOp-bf16-tree-v1",
+        ),
+        OperatorBackendDescriptor(
+            semantic_op="det_gemm",
+            backend_id="rlkernel.ascend.det_gemm.fp32_accum.v1",
+            supported_targets=frozenset({"rollout", "training"}),
+            supported_devices=frozenset({"npu"}),
+            supported_dtypes=frozenset({"bfloat16", "float16", "float32"}),
+            supported_topologies={"*": "*"},
+            determinism_or_alignment_properties={
+                "algorithm": "ascending_cube_k64_fp32_or_vec_k32_fp32",
+                "accumulation_dtype": "float32",
+                "k_chunk_size": 64,
+                "supports_bias": True,
+                "supports_empty_inputs": True,
+                "supports_backward": True,
+                "batch_invariant": True,
+                "deterministic": True,
+                "split_k": False,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+            implementation_class_or_factory=(
+                "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendFP32AccumOp"
+            ),
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="DetGemmAscendFP32AccumOp-fp32-accum-v1",
         ),
     )
 
@@ -730,6 +787,7 @@ class KernelRegistry:
                 "rope": [OpBackend.PYTORCH_NATIVE_ROPE],
                 "linear_logp": [OpBackend.PYTORCH_LINEAR_LOGP],
                 "ratio_kl": [OpBackend.PYTORCH_RATIO_KL],
+                "training_pack": [OpBackend.TRAINING_PACK],
                 "pack": [OpBackend.PYTORCH_PACK],
                 "batch_invariant_logp": [OpBackend.PYTORCH_BATCH_INVARIANT_LOGP],
                 "matmul": [OpBackend.PYTORCH_NATIVE_MATMUL],
@@ -763,6 +821,7 @@ class KernelRegistry:
             OpBackend.ASCEND_BATCH_INVARIANT_LOGP,
             OpBackend.PYTORCH_BATCH_INVARIANT_LOGP,
         ]
+        self._priority_map["npu"]["training_pack"] = [OpBackend.ASCEND_TRAINING_PACK]
         self._priority_map["npu"]["rope"] = [
             OpBackend.ASCEND_ROPE,
             OpBackend.PYTORCH_NATIVE_ROPE,
@@ -801,6 +860,9 @@ class KernelRegistry:
         ]
         self._priority_map["npu"]["det_gemm"] = [
             OpBackend.ASCEND_DET_GEMM,
+        ]
+        self._priority_map["npu"]["det_gemm_fp32_accum"] = [
+            OpBackend.ASCEND_DET_GEMM_FP32_ACCUM,
         ]
         logger.info(f"KernelRegistry initialized for {device_ctx.device_type}")
         self._adjust_priority_for_hardware()
@@ -999,11 +1061,9 @@ class KernelRegistry:
     def _adjust_priority_for_hardware(self):
         """Adjust CUDA priorities for hardware-gated kernels."""
 
-        if device_ctx.device_type != "cuda":
+        if device_ctx.device_type != "cuda" or not torch.cuda.is_available():
             return
         try:
-            import torch
-
             from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 
             cc_major, cc_minor = torch.cuda.get_device_capability()

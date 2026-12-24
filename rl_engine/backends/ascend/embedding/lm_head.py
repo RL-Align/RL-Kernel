@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Optional
 
 import torch
+from torch.autograd.function import once_differentiable
 
+from rl_engine.backends.ascend.gemm.det_gemm import _rowwise_fp32
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.utils.logger import logger
 
@@ -21,52 +24,101 @@ except ImportError:  # pragma: no cover - Ascend extension not built
 _SUPPORTED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
 
 
-class _AscendLMHeadFunction(torch.autograd.Function):
-    """Autograd bridge for the Ascend batch-invariant LM-head forward.
+# Bound each FP32 transpose or result slab. Never split the reduction axis.
+_WORKSPACE_ELEMENTS = 1 << 23
+_BACKWARD_IMPL = "ascend_rowwise_fp32_lm_head_vjp"
 
-    The VJP is the standard linear formula computed in fp32 on the NPU
-    (``grad_hidden = grad @ W``, ``grad_weight = grad^T @ H``, bias = the
-    fixed-order row sum), then cast back to the input dtypes. The CUDA op
-    uses its declared deterministic GEMM for the backward; on NPU the
-    plain torch matmuls are the deterministic-in-practice equivalent, and
-    the gtest compares gradients at the reduction contract tolerance.
-    """
+
+def _projection_vjp(hidden, weight, bias, grad_output, needs):
+    rows = math.prod(hidden.shape[:-1])
+    vocab, width = weight.shape
+    grad = grad_output.reshape(rows, vocab)
+    dh = dw = db = None
+    kernels = []
+    if not rows or not vocab:
+        return (
+            torch.zeros_like(hidden) if needs[0] else None,
+            torch.zeros_like(weight) if needs[1] else None,
+            torch.zeros_like(bias) if bias is not None and needs[2] else None,
+            "torch.zeros_like",
+        )
+    if needs[0] or needs[1]:
+        kernels.append("rl_engine._C_npu.det_gemm_rowwise_ascend_fwd_fp32")
+    if needs[0]:
+        # Keep matching low-precision operands in their input dtype for
+        # Cube FP32 accumulation. Bound mixed-dtype conversion by row slabs.
+        step = max(1, _WORKSPACE_ELEMENTS // max(vocab, rows))
+        # An aligned dense Cube RHS is borrowed without a padded copy.
+        # Slabbing it would force a repack and repeat the full K scan.
+        if (
+            grad.device.type == "npu"
+            and grad.dtype == weight.dtype
+            and grad.dtype in (torch.bfloat16, torch.float16)
+            and weight.is_contiguous()
+            and vocab % 16 == 0
+            and width % 16 == 0
+            and rows * width <= _WORKSPACE_ELEMENTS
+        ):
+            step = width
+        row_step = rows
+        if grad.dtype != weight.dtype and grad.dtype != torch.float32:
+            row_step = max(1, _WORKSPACE_ELEMENTS // vocab)
+        dh = hidden.new_empty((rows, width))
+        for start in range(0, width, step):
+            cols = slice(start, start + step)
+            rhs = weight[:, cols]
+            for offset in range(0, rows, row_step):
+                batch = slice(offset, offset + row_step)
+                result = _rowwise_fp32(grad[batch], rhs)
+                dh[batch, cols].copy_(result)
+                del result
+        dh = dh.reshape_as(hidden)
+    if needs[1]:
+        dw = weight.new_empty(weight.shape)
+        x = hidden.reshape(rows, width)
+        native = x.device.type == "npu" and x.dtype == grad.dtype
+        rhs = x.t().contiguous() if native else x.float().contiguous()
+        step = max(1, _WORKSPACE_ELEMENTS // max(rows, width))
+        for start in range(0, vocab, step):
+            slab = slice(start, start + step)
+            lhs = grad[:, slab].t()
+            if native:
+                dw[slab].copy_(_rowwise_fp32(lhs, rhs, rhs_transposed=True))
+            else:
+                dw[slab].copy_(_rowwise_fp32(lhs, rhs))
+    if bias is not None and needs[2]:
+        kernels.append("torch.add")
+        acc = grad.new_zeros(vocab, dtype=torch.float32)
+        for row in range(rows):
+            acc.add_(grad[row].float())
+        db = acc.to(bias.dtype)
+    return dh, dw, db, "+".join(kernels)
+
+
+class _AscendLMHeadFunction(torch.autograd.Function):
+    """Use the same deterministic VJP for both Ascend projection forwards."""
 
     @staticmethod
-    def forward(ctx, hidden, weight, bias, output_fp32: bool):
-        bias_to_save = (
-            bias if bias is not None else torch.empty(0, device=hidden.device, dtype=hidden.dtype)
-        )
-        ctx.save_for_backward(hidden, weight, bias_to_save)
-        ctx.has_bias = bias is not None
-        ctx.output_fp32 = bool(output_fp32)
+    def forward(ctx, hidden, weight, bias, output_fp32, gemm):
+        ctx.save_for_backward(hidden, weight, bias)
+        if gemm is not None:
+            return gemm.linear(hidden, weight)
         return _C_npu.lm_head_ascend(hidden, weight.contiguous(), bias, bool(output_fp32))
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad_output: torch.Tensor):
         hidden, weight, bias = ctx.saved_tensors
-        grad_2d = grad_output.reshape(-1, weight.size(0)).contiguous().float()
-        hidden_2d = hidden.reshape(-1, hidden.size(-1)).contiguous().float()
-        weight_f = weight.contiguous().float()
-        grad_hidden = grad_weight = grad_bias = None
-        if ctx.needs_input_grad[0]:
-            grad_hidden = grad_2d @ weight_f
-            grad_hidden = grad_hidden.reshape_as(hidden).to(hidden.dtype)
-        if ctx.needs_input_grad[1]:
-            grad_weight = (grad_2d.t() @ hidden_2d).to(weight.dtype)
-        if ctx.has_bias and ctx.needs_input_grad[2]:
-            rows = grad_output.reshape(-1, weight.size(0)).float()
-            acc = torch.zeros((rows.shape[1],), device=rows.device, dtype=torch.float32)
-            for index in range(rows.shape[0]):
-                acc = acc + rows[index]
-            grad_bias = acc.to(bias.dtype)
-        record_backward(
-            "lm_head",
-            kernel_id="rl_engine.backends.ascend.embedding.lm_head._AscendLMHeadFunction",
-            impl="ascend_fp32_matmul_vjp",
-            family="ascend",
+        dh, dw, db, kernels = _projection_vjp(
+            hidden, weight, bias, grad_output, ctx.needs_input_grad
         )
-        return grad_hidden, grad_weight, grad_bias, None
+        record_backward("lm_head", kernel_id=kernels, impl=_BACKWARD_IMPL, family="ascend")
+        return dh, dw, db, None, None
+
+
+def megatron_lm_head(hidden, weight, gemm):
+    """Keep Megatron's BF16 tree forward while using FP32 rowwise gradients."""
+    return _AscendLMHeadFunction.apply(hidden, weight, None, False, gemm)
 
 
 class AscendLMHeadOp:
@@ -81,7 +133,7 @@ class AscendLMHeadOp:
 
     op_class = "reduction"
     is_batch_invariant = True
-    backward_impl = "ascend_fp32_matmul_vjp"
+    backward_impl = _BACKWARD_IMPL
 
     def __init__(self) -> None:
         if not _NPU_EXT_AVAILABLE or not hasattr(_C_npu, "lm_head_ascend"):
@@ -112,7 +164,7 @@ class AscendLMHeadOp:
                 "AscendLMHeadOp requires Ascend NPU bf16/fp16/fp32 inputs; "
                 "Native/Triton fallback is forbidden"
             )
-        return _AscendLMHeadFunction.apply(hidden, weight, bias, False)
+        return _AscendLMHeadFunction.apply(hidden, weight, bias, False, None)
 
     def forward_fp32(
         self,
@@ -126,7 +178,7 @@ class AscendLMHeadOp:
                 "AscendLMHeadOp requires Ascend NPU bf16/fp16/fp32 inputs; "
                 "Native/Triton fallback is forbidden"
             )
-        return _AscendLMHeadFunction.apply(hidden, weight, bias, True)
+        return _AscendLMHeadFunction.apply(hidden, weight, bias, True, None)
 
     def parameter_vjp_contributions_fp32(self, *, hidden, weight, grad_output, bias=None):
         del weight, bias

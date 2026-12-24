@@ -21,6 +21,7 @@ from rl_engine.reference.logprob.vocab_parallel_logp import (
     DEFAULT_NUM_VOCAB_TILES,
     VocabParallelLogprobOp,
 )
+from rl_engine.reference.loss.group_advantages import group_advantages_fixed_order
 
 BACKEND_ID = "pytorch-distributed-grpo-loss-ws2"
 
@@ -210,23 +211,18 @@ def _group_advantages(global_rewards: torch.Tensor, contract: GRPOLossContract) 
     Evaluated identically on every rank from an identically shaped input, so no
     merge is involved and the result is bitwise-equal mesh-wide.  The variance
     is two-pass: centring before squaring keeps the result meaningful when the
-    rewards share a large offset, which ``E[x^2] - E[x]^2`` does not.
+    rewards share a large offset, which ``E[x^2] - E[x]^2`` does not.  The
+    arithmetic is :func:`group_advantages_fixed_order`, the same call the native
+    op makes, so the two agree to the bit.
     """
 
     advantage = contract.objective.advantage
-    boundaries = contract.sharding.group_boundaries
-    parts: list[torch.Tensor] = []
-    for index in range(len(boundaries) - 1):
-        start, end = boundaries[index], boundaries[index + 1]
-        group = global_rewards[start:end]
-        count = float(end - start)
-        centered = group - group.sum() / count
-        if advantage.normalizer is AdvantageNormalizer.MEAN_ONLY:
-            parts.append(centered)
-            continue
-        variance = (centered * centered).sum() / count
-        parts.append(centered / variance.clamp_min(advantage.std_eps**2).sqrt())
-    return torch.cat(parts, dim=0)
+    return group_advantages_fixed_order(
+        global_rewards,
+        contract.sharding.group_boundaries,
+        std_eps=advantage.std_eps,
+        mean_only=advantage.normalizer is AdvantageNormalizer.MEAN_ONLY,
+    )
 
 
 def _sequence_totals(values: torch.Tensor, contract: GRPOLossContract) -> torch.Tensor:
@@ -310,8 +306,8 @@ class DistributedGRPOLossOp:
     op_class = "grpo_loss"
     is_batch_invariant = True
 
-    def __init__(self) -> None:
-        self._logprob = VocabParallelLogprobOp()
+    def __init__(self, *, workspace=None) -> None:
+        self._logprob = VocabParallelLogprobOp(workspace=workspace)
 
     def __call__(self, *args: Any, **kwargs: Any) -> GRPOLossResult:
         return self.apply(*args, **kwargs)
@@ -373,7 +369,7 @@ class DistributedGRPOLossOp:
                     contract=contract.logprob,
                     tp_group=tp_group,
                     num_vocab_tiles=num_vocab_tiles,
-                    validate=False,
+                    validate=self._logprob.workspace is not None,
                 )
             diff = (logp_ref - logp_policy).masked_fill(~active, 0.0)
             if objective.kl_estimator is KLEstimator.K3_UNBIASED:

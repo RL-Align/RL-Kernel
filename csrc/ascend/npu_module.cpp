@@ -40,13 +40,34 @@ torch::Tensor embedding_ascend_forward(torch::Tensor token_ids,
 
 torch::Tensor fused_logp_ascend_forward(torch::Tensor logits,
                                         torch::Tensor target);
+std::vector<torch::Tensor> fused_logp_ascend_forward_with_lse(torch::Tensor logits,
+                                                              torch::Tensor target);
+torch::Tensor logprob_backward_ascend(torch::Tensor logits,
+                                      torch::Tensor target,
+                                      torch::Tensor lse,
+                                      torch::Tensor grad_out,
+                                      int64_t ignore_index,
+                                      bool require_target_range,
+                                      torch::optional<torch::Tensor> out_opt);
 
 torch::Tensor lm_head_ascend_forward(torch::Tensor hidden,
                                      torch::Tensor weight,
                                      torch::optional<torch::Tensor> bias,
                                      bool output_fp32);
 
-torch::Tensor det_gemm_rowwise_ascend_fwd_fp32(torch::Tensor a, torch::Tensor b);
+torch::Tensor det_gemm_rowwise_ascend_fwd_fp32(
+    torch::Tensor a,
+    torch::Tensor b,
+    torch::optional<torch::Tensor> bias = torch::nullopt,
+    bool rhs_transposed = false);
+
+torch::Tensor fused_linear_logp_ascend_tiles(
+    torch::Tensor hidden, torch::Tensor weight, torch::optional<torch::Tensor> bias,
+    torch::Tensor target, torch::optional<torch::Tensor> inverse_temperature, torch::Tensor ranges);
+
+torch::Tensor fused_linear_logp_ascend_stats(
+    torch::Tensor hidden, torch::Tensor weight, torch::optional<torch::Tensor> bias,
+    torch::Tensor target, torch::optional<torch::Tensor> inverse_temperature);
 
 torch::Tensor fused_linear_logp_ascend_forward(torch::Tensor hidden,
                                                torch::Tensor weight,
@@ -60,9 +81,16 @@ std::vector<torch::Tensor> swiglu_ascend_backward(
 torch::Tensor silu_ascend_forward(torch::Tensor x);
 torch::Tensor silu_ascend_backward(torch::Tensor grad, torch::Tensor x);
 
-torch::Tensor det_gemm_ascend_fwd(torch::Tensor a, torch::Tensor b);
-torch::Tensor det_gemm_ascend_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt);
-torch::Tensor det_gemm_ascend_fwd_fp32(torch::Tensor a, torch::Tensor b);
+torch::Tensor det_gemm_ascend_fwd(torch::Tensor a,
+                                  torch::Tensor b,
+                                  torch::optional<torch::Tensor> bias = torch::nullopt);
+torch::Tensor det_gemm_ascend_fwd_rhs_transposed(
+    torch::Tensor a,
+    torch::Tensor bt,
+    torch::optional<torch::Tensor> bias = torch::nullopt);
+torch::Tensor det_gemm_ascend_fwd_fp32(torch::Tensor a,
+                                       torch::Tensor b,
+                                       torch::optional<torch::Tensor> bias = torch::nullopt);
 torch::Tensor det_gemm_ascend_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_ascend_db(torch::Tensor a, torch::Tensor dc);
 torch::Tensor det_gemm_ascend_db_transposed(torch::Tensor a, torch::Tensor dc);
@@ -130,9 +158,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("fused_logp_ascend",
           &fused_logp_ascend_forward,
           "Batch-invariant fused selected-token log-probability (Ascend C forward)");
+    m.def("fused_logp_ascend_with_lse",
+          &fused_logp_ascend_forward_with_lse,
+          py::arg("logits"),
+          py::arg("target"),
+          "Batch-invariant fused selected-token log-probability with LSE "
+          "(Ascend C forward)");
+    m.def("logprob_backward_ascend",
+          &logprob_backward_ascend,
+          py::arg("logits"),
+          py::arg("target"),
+          py::arg("lse"),
+          py::arg("grad_out"),
+          py::arg("ignore_index"),
+          py::arg("require_target_range") = false,
+          py::arg("out") = py::none(),
+          "Deterministic fused selected-token log-probability backward (Ascend C)");
     m.def("lm_head_ascend",
           &lm_head_ascend_forward,
           "Batch-invariant LM-head projection (Ascend C forward)");
+    m.def("fused_linear_logp_ascend_tiles", &fused_linear_logp_ascend_tiles,
+          "Centered statistics for contiguous ranges of the local vocabulary");
+    m.def("fused_linear_logp_ascend_stats", &fused_linear_logp_ascend_stats,
+          "Local maximum, centered sum-exp and selected logit per row (Ascend C)");
     m.def("fused_linear_logp_ascend",
           &fused_linear_logp_ascend_forward,
           "Batch-invariant fused linear log-probability (Ascend C forward)");
@@ -142,15 +190,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("silu_backward", &silu_ascend_backward, "SiLU backward (Ascend C)");
     m.def("det_gemm_rowwise_ascend_fwd_fp32",
           &det_gemm_rowwise_ascend_fwd_fp32,
+          py::arg("a"),
+          py::arg("b"),
+          py::arg("bias") = py::none(),
+          py::arg("rhs_transposed") = false,
           "Rowwise FP32-accumulation deterministic GEMM (Ascend C)");
     m.def("det_gemm_ascend_fwd",
           &det_gemm_ascend_fwd,
+          py::arg("a"),
+          py::arg("b"),
+          py::arg("bias") = py::none(),
           "Batch-invariant deterministic GEMM (Ascend C forward, bf16)");
     m.def("det_gemm_ascend_fwd_rhs_transposed",
           &det_gemm_ascend_fwd_rhs_transposed,
+          py::arg("a"),
+          py::arg("bt"),
+          py::arg("bias") = py::none(),
           "Batch-invariant deterministic GEMM with physical [N,K] rhs (Ascend C)");
     m.def("det_gemm_ascend_fwd_fp32",
           &det_gemm_ascend_fwd_fp32,
+          py::arg("a"),
+          py::arg("b"),
+          py::arg("bias") = py::none(),
           "Batch-invariant deterministic GEMM with FP32 output (Ascend C)");
     m.def("det_gemm_ascend_da",
           &det_gemm_ascend_da,
