@@ -161,6 +161,10 @@ def validate_glm54_mlp_inputs(
         ("down_weight", down_weight),
     ]
     if use_fused:
+        if gate_weight is not None or up_weight is not None:
+            raise ValueError(
+                "pass either (gate_weight, up_weight) or fused_gate_up_weight, not both"
+            )
         if not isinstance(fused_gate_up_weight, Tensor):
             raise TypeError("fused_gate_up_weight must be a torch.Tensor")
         if fused_gate_up_weight.shape != (2 * intermediate, hidden):

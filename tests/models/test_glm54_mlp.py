@@ -185,6 +185,12 @@ def test_glm54_mlp_fused_vs_unfused_and_fp64_gradients(kind, intermediate, token
     lim_bf_g = _limit(torch.bfloat16, gradient=True)
     torch.testing.assert_close(y_u.float(), y_ref.float(), atol=lim_bf.atol, rtol=lim_bf.rtol)
     torch.testing.assert_close(dx_u.float(), dx_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol)
+    assert float(dx_ref.pow(2).mean().sqrt().item()) >= 0.25
+    for bad_dx in (torch.zeros_like(dx_u), -dx_u):
+        with pytest.raises(AssertionError):
+            torch.testing.assert_close(
+                bad_dx.float(), dx_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
+            )
     for actual, ref in ((dwg_u, dwg_ref), (dwu_u, dwu_ref), (dwd_u, dwd_ref)):
         rms = float(ref.pow(2).mean().sqrt().item())
         assert rms >= 0.25, f"expected non-trivial dW RMS, got {rms:.4f}"
@@ -267,3 +273,65 @@ def test_glm54_mlp_dimension_guards_and_swapped_gate_up_negative_control():
     y_swapped = glm54_shared_expert_mlp(x, w_up, w_gate, w_down)
     lim_bf = _limit(torch.bfloat16)
     assert not torch.allclose(y_ok.float(), y_swapped.float(), atol=lim_bf.atol, rtol=lim_bf.rtol)
+
+    # Passing both separate (gate, up) and fused_gate_up_weight fails closed.
+    w_fused = torch.cat((w_gate, w_up), dim=0).contiguous()
+    with pytest.raises(ValueError, match="not both"):
+        glm54_shared_expert_mlp(x, w_gate, w_up, w_down, fused_gate_up_weight=w_fused)
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    "kind,intermediate",
+    [
+        ("dense", GLM54_DENSE_INTERMEDIATE_SIZE),
+        ("shared", GLM54_SHARED_EXPERT_INTERMEDIATE_SIZE),
+    ],
+)
+def test_glm54_mlp_real_seq_1024_3d_unfused_module_and_partial_grad(kind, intermediate):
+    """Verify T=1,024 fused/unfused parity, 3D input, unfused module, and partial grad."""
+    hidden = GLM54_HIDDEN_SIZE
+    g = torch.Generator(device="cuda").manual_seed(1024 + intermediate)
+    x_3d = torch.randn((2, 512, hidden), device="cuda", generator=g).bfloat16()
+    w_gate, w_up, w_down = _make_weights(hidden, intermediate, seed=2048 + intermediate)
+    w_fused = torch.cat((w_gate, w_up), dim=0).contiguous()
+
+    mod_u = Glm54SwiGLUMLP(
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        fused_gate_up=False,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    with torch.no_grad():
+        assert mod_u.gate_proj is not None and mod_u.up_proj is not None
+        mod_u.gate_proj.weight.copy_(w_gate)
+        mod_u.up_proj.weight.copy_(w_up)
+        mod_u.down_proj.weight.copy_(w_down)
+
+    fn = glm54_dense_ffn if kind == "dense" else glm54_shared_expert_mlp
+    y_u = mod_u(x_3d)
+    y_f = fn(x_3d, None, None, w_down, fused_gate_up_weight=w_fused)
+    assert y_u.shape == (2, 512, hidden)
+    _assert_bytes(y_u, y_f)
+
+    # Spot-check FP64 reference on the first 32 tokens of the 1,024-token batch.
+    lim_bf = _limit(torch.bfloat16)
+    y_ref = glm54_mlp_reference_fp64(x_3d.reshape(-1, hidden)[:32], w_gate, w_up, w_down)
+    torch.testing.assert_close(
+        y_u.reshape(-1, hidden)[:32].float(), y_ref.float(), atol=lim_bf.atol, rtol=lim_bf.rtol
+    )
+
+    # Partial grad: only down_weight requires grad (x, gate, up frozen).
+    x_sub = x_3d[:, :16, :]
+    dy_sub = (torch.randn_like(x_sub) * (0.8 / math.sqrt(32))).bfloat16()
+    wd_only = w_down.clone().requires_grad_(True)
+    y_p = fn(x_sub, None, None, wd_only, fused_gate_up_weight=w_fused)
+    (dwd_only,) = torch.autograd.grad(y_p, (wd_only,), dy_sub)
+    wd_d = w_down.double().requires_grad_(True)
+    y_pd = glm54_mlp_reference_fp64(x_sub.double(), w_gate.double(), w_up.double(), wd_d)
+    (dwd_ref,) = torch.autograd.grad(y_pd, (wd_d,), dy_sub.double())
+    lim_bf_g = _limit(torch.bfloat16, gradient=True)
+    torch.testing.assert_close(
+        dwd_only.float(), dwd_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
+    )
