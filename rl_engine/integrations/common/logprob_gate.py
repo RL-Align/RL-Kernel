@@ -23,6 +23,7 @@ skipped or stale adapter sync fails.
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -33,11 +34,16 @@ from torch import Tensor
 
 __all__ = [
     "FORWARD_EVIDENCE_SCHEMA",
+    "MARKER_SCHEMA",
+    "check_markers",
+    "log_strict_marker",
+    "strict_marker",
     "FORWARD_MODES",
     "FORWARD_SIDES",
     "LogprobGate",
     "check_forward_evidence",
     "compare_logprobs",
+    "contract_id",
     "forward_evidence",
     "validate_forward_evidence",
 ]
@@ -318,4 +324,151 @@ def check_forward_evidence(
         problems=problems,
         kernel_ids=list(kernels[0]) if len(kernels) == 1 else None,
         adapter=None if pair is None else dict(weight_version=pair[0], adapter_sha256=pair[1]),
+    )
+
+
+# --------------------------------------------------------------------------- strict-class marker
+# Plan item 14: every rank of both sides logs one marker line at model construction and writes the
+# same fields as JSON; the gate asserts one contract across all markers, both sides present and no
+# native SGLang class. ``contract`` is read from the live L1 model (its forward-evidence kernel ids,
+# LoRA profile included), never a literal. Added for the Miles track (CONTRACTS.md, Track M).
+MARKER_SCHEMA = "rlk.muse.strict_marker.v1"
+_MARKER_FIELDS = (
+    "schema",
+    "side",
+    "engine",
+    "module",
+    "cls",
+    "strict",
+    "contract",
+    "tree",
+    "variant",
+    "tp_rank",
+    "tp_world",
+    "gen2",
+)
+_NATIVE_MODULE_PREFIXES = ("sglang.srt.models.", "torchtitan.models.", "miles.backends.")
+
+
+def contract_id(kernel_ids: Sequence[str]) -> str:
+    """The marker's contract id from an L1 model's forward-evidence kernel ids."""
+    ids = list(kernel_ids)
+    if not ids or not all(isinstance(k, str) and k for k in ids) or len(set(ids)) != len(ids):
+        raise ValueError("kernel_ids must be distinct non-empty strings")
+    return "+".join(sorted(ids))
+
+
+def strict_marker(
+    *,
+    side: str,
+    engine: str,
+    model: Any,
+    contract: str,
+    variant: str,
+    tp_rank: int,
+    tp_world: int,
+    tree: str | None = None,
+    gen2: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One validated ``rlk.muse.strict_marker.v1`` record for ``model`` (the engine's model object)."""
+    import os
+
+    if side not in FORWARD_SIDES:
+        raise ValueError(f"side must be one of {FORWARD_SIDES}")
+    if not isinstance(contract, str) or not contract:
+        raise ValueError("contract must be a non-empty string")
+    _count("tp_rank", tp_rank, 0)
+    if tp_world not in _TP_SIZES or tp_rank >= tp_world:
+        raise ValueError(f"bad TP rank {tp_rank} of {tp_world}")
+    if gen2 is None:
+        gen2 = dict(
+            overlay=os.environ.get("RL_KERNEL_MUSE_OVERLAY", "0") == "1",
+            gen2=os.environ.get("RL_KERNEL_MUSE_GEN2", "0") == "1",
+            ops=[o for o in os.environ.get("RL_KERNEL_MUSE_GEN2_OPS", "").split(",") if o],
+        )
+    cls = type(model)
+    return dict(
+        schema=MARKER_SCHEMA,
+        side=side,
+        engine=engine,
+        module=cls.__module__,
+        cls=cls.__name__,
+        strict=bool(getattr(model, "rlk_strict", False)),
+        contract=contract,
+        tree=tree,
+        variant=variant,
+        tp_rank=tp_rank,
+        tp_world=tp_world,
+        gen2=dict(gen2),
+    )
+
+
+def log_strict_marker(record: Mapping[str, Any], readback_dir: str | None = None) -> str:
+    """Log the item-14 marker line and write ``marker-<side>-<host>-<pid>.json``; returns the line."""
+    import json
+    import logging
+    import os
+    import socket
+
+    line = (
+        f"RLK strict MuseGlimmer contract={record['contract']} tree={record['tree']} "
+        f"variant={record['variant']} tp={record['tp_rank']}/{record['tp_world']} "
+        f"side={record['side']} module={record['module']}"
+    )
+    logging.getLogger("rl_engine.muse.marker").warning(line)
+    print(line, flush=True)
+    out = readback_dir if readback_dir is not None else os.environ.get("RL_KERNEL_MUSE_READBACK_DIR")
+    if out:
+        os.makedirs(out, exist_ok=True)
+        name = f"marker-{record['side']}-{socket.gethostname()}-{os.getpid()}.json"
+        with open(os.path.join(out, name), "w") as fh:
+            json.dump(dict(record), fh, sort_keys=True)
+    return line
+
+
+def check_markers(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    expected_sides: Sequence[str] = FORWARD_SIDES,
+    expect_strict: Mapping[str, bool] | None = None,
+) -> dict[str, Any]:
+    """Verdict over a run's markers: every expected side present, one contract, one gen-2 switch,
+    strict classes only (``expect_strict`` may mark a side native, e.g. NC-B's rollout)."""
+    expect = {side: True for side in expected_sides}
+    expect.update(expect_strict or {})
+    problems: list[str] = []
+    seen = []
+    for i, rec in enumerate(records):
+        # required fields present (extra descriptive keys, e.g. T's ``lora``/``layers``, are allowed)
+        if not isinstance(rec, Mapping) or not set(_MARKER_FIELDS) <= set(rec) or rec.get("schema") != MARKER_SCHEMA:
+            problems.append(f"marker {i}: not a {MARKER_SCHEMA} record")
+            continue
+        seen.append(rec)
+    for side in expected_sides:
+        if not any(r["side"] == side for r in seen):
+            problems.append(f"no {side} marker")
+    for r in seen:
+        want = expect.get(r["side"], True)
+        native = r["module"].startswith(_NATIVE_MODULE_PREFIXES)
+        is_strict = bool(r["strict"]) and not native
+        if is_strict != want:
+            problems.append(
+                f"{r['side']} {r['engine']} rank {r['tp_rank']}: class {r['module']}.{r['cls']} "
+                f"is {'strict' if is_strict else 'native'}, expected {'strict' if want else 'native'}"
+            )
+        if r["tp_world"] != 1:
+            problems.append(f"{r['side']} marker at TP {r['tp_world']}: TP>1 not yet qualified (milestone TP-F)")
+    strict = [r for r in seen if bool(r["strict"])]
+    contracts = sorted({r["contract"] for r in strict})
+    if len(contracts) > 1:
+        problems.append(f"contract ids differ across ranks/sides: {contracts}")
+    gens = sorted({json.dumps(r["gen2"], sort_keys=True) for r in seen})
+    if len(gens) > 1:
+        problems.append(f"gen-2 switches differ across ranks/sides: {gens}")
+    return dict(
+        status="FAIL" if problems else "PASS",
+        markers=len(seen),
+        problems=problems,
+        contract=contracts[0] if len(contracts) == 1 else None,
+        modules=sorted({f"{r['side']}:{r['module']}.{r['cls']}" for r in seen}),
     )
