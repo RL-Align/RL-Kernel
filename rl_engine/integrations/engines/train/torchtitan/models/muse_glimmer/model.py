@@ -775,6 +775,12 @@ class MuseGlimmerTitanModel(Decoder):
         fixed_leaf, self._trip_seen = trip - self._trip_seen, trip
         root = os.environ.get(READBACK_ENV)
         if not root:
+            # FIX_REVIEW m-6: the fail-closed counters hold with or without a readback dir
+            if layers != self._rlk.config.num_layers or not muse_strict.fallback_free(trip - fixed_leaf):
+                raise RuntimeError(
+                    f"strict trainer forward incomplete: {layers} of {self._rlk.config.num_layers} layers, "
+                    f"{fixed_leaf} gen-1 fixed-leaf GEMMs under gen 2"
+                )
             return
         view = self.evidence_model()
         lora = None

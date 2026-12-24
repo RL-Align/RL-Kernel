@@ -241,3 +241,13 @@ def test_fsdp2_world1_same_bits_and_lora_grads(toy, monkeypatch):
     finally:
         if owned:
             dist.destroy_process_group()
+
+
+def test_incomplete_forward_raises_without_readback_dir(toy, monkeypatch):
+    """FIX_REVIEW m-6: no READBACK_DIR still fails closed on a forward that skipped layers."""
+    monkeypatch.delenv("RL_KERNEL_MUSE_READBACK_DIR", raising=False)
+    model = titan(toy)
+    ids, pos = packed(LENS, 512)
+    model(ids[None], pos[None])  # complete forward: fine
+    with pytest.raises(RuntimeError, match="strict trainer forward incomplete: 3 of 4 layers"):
+        model._write_evidence(rows=int(ids.numel()), layers=3)
