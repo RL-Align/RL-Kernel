@@ -1,0 +1,1405 @@
+{
+  "calibration_inputs": [
+    "seed17/positive",
+    "seed17/negative",
+    "seed18/positive",
+    "seed18/negative",
+    "seed19/positive",
+    "seed19/negative"
+  ],
+  "constant_output_gradients": [
+    "pre_adapter.output_grad",
+    "post_adapter.output_grad",
+    "layers.0.output_grad",
+    "layers.1.output_grad"
+  ],
+  "forward_limits": {
+    "layers.0.input": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 1.2826820606370994,
+      "measured_max_abs_over_ref_rms": 0.6413410303185497,
+      "measured_max_rel_l2": 0.0016581265150794728,
+      "reason": null,
+      "rel_l2_limit": 0.0033162530301589456,
+      "tensor_key": "layers.0.input",
+      "valid": true
+    },
+    "layers.0.mlp.input": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 2.3343400056558274,
+      "measured_max_abs_over_ref_rms": 1.1671700028279137,
+      "measured_max_rel_l2": 0.0033226397056164325,
+      "reason": null,
+      "rel_l2_limit": 0.006645279411232865,
+      "tensor_key": "layers.0.mlp.input",
+      "valid": true
+    },
+    "layers.0.mlp.output": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.55072844094029,
+      "measured_max_abs_over_ref_rms": 0.275364220470145,
+      "measured_max_rel_l2": 0.0029195751425407294,
+      "reason": null,
+      "rel_l2_limit": 0.005839150285081459,
+      "tensor_key": "layers.0.mlp.output",
+      "valid": true
+    },
+    "layers.0.output": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 1.173237428608851,
+      "measured_max_abs_over_ref_rms": 0.5866187143044255,
+      "measured_max_rel_l2": 0.003640287380933277,
+      "reason": null,
+      "rel_l2_limit": 0.007280574761866554,
+      "tensor_key": "layers.0.output",
+      "valid": true
+    },
+    "layers.1.input": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 1.173237428608851,
+      "measured_max_abs_over_ref_rms": 0.5866187143044255,
+      "measured_max_rel_l2": 0.003640287380933277,
+      "reason": null,
+      "rel_l2_limit": 0.007280574761866554,
+      "tensor_key": "layers.1.input",
+      "valid": true
+    },
+    "layers.1.mlp.input": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.6472244127916628,
+      "measured_max_abs_over_ref_rms": 0.3236122063958314,
+      "measured_max_rel_l2": 0.005456734007844861,
+      "reason": null,
+      "rel_l2_limit": 0.010913468015689721,
+      "tensor_key": "layers.1.mlp.input",
+      "valid": true
+    },
+    "layers.1.mlp.output": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.34003486550734086,
+      "measured_max_abs_over_ref_rms": 0.17001743275367043,
+      "measured_max_rel_l2": 0.010186411793853259,
+      "reason": null,
+      "rel_l2_limit": 0.020372823587706517,
+      "tensor_key": "layers.1.mlp.output",
+      "valid": true
+    },
+    "layers.1.output": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.7803246118253702,
+      "measured_max_abs_over_ref_rms": 0.3901623059126851,
+      "measured_max_rel_l2": 0.005384097227783397,
+      "reason": null,
+      "rel_l2_limit": 0.010768194455566794,
+      "tensor_key": "layers.1.output",
+      "valid": true
+    },
+    "layers.2.input": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.7803246118253702,
+      "measured_max_abs_over_ref_rms": 0.3901623059126851,
+      "measured_max_rel_l2": 0.005384097227783397,
+      "reason": null,
+      "rel_l2_limit": 0.010768194455566794,
+      "tensor_key": "layers.2.input",
+      "valid": true
+    },
+    "layers.2.mlp.input": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.6332532442913942,
+      "measured_max_abs_over_ref_rms": 0.3166266221456971,
+      "measured_max_rel_l2": 0.0057426249458154425,
+      "reason": null,
+      "rel_l2_limit": 0.011485249891630885,
+      "tensor_key": "layers.2.mlp.input",
+      "valid": true
+    },
+    "layers.2.mlp.moe_mlp._route.expert_weights": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.053354358346033075,
+      "measured_max_abs_over_ref_rms": 0.026677179173016537,
+      "measured_max_rel_l2": 0.0011130286114021332,
+      "reason": null,
+      "rel_l2_limit": 0.0022260572228042664,
+      "tensor_key": "layers.2.mlp.moe_mlp._route.expert_weights",
+      "valid": true
+    },
+    "layers.2.mlp.moe_mlp.input": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.10735956002736097,
+      "measured_max_abs_over_ref_rms": 0.053679780013680484,
+      "measured_max_rel_l2": 0.006151873852183183,
+      "reason": null,
+      "rel_l2_limit": 0.012303747704366366,
+      "tensor_key": "layers.2.mlp.moe_mlp.input",
+      "valid": true
+    },
+    "layers.2.mlp.moe_mlp.output": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 31.52827696725012,
+      "measured_max_abs_over_ref_rms": 15.76413848362506,
+      "measured_max_rel_l2": 0.0995435894639802,
+      "reason": null,
+      "rel_l2_limit": 0.1990871789279604,
+      "tensor_key": "layers.2.mlp.moe_mlp.output",
+      "valid": true
+    },
+    "layers.2.mlp.output": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 4.437273472782659,
+      "measured_max_abs_over_ref_rms": 2.2186367363913293,
+      "measured_max_rel_l2": 0.036940298101944845,
+      "reason": null,
+      "rel_l2_limit": 0.07388059620388969,
+      "tensor_key": "layers.2.mlp.output",
+      "valid": true
+    },
+    "layers.2.output": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 3.0349746241265523,
+      "measured_max_abs_over_ref_rms": 1.5174873120632761,
+      "measured_max_rel_l2": 0.0141386384252123,
+      "reason": null,
+      "rel_l2_limit": 0.0282772768504246,
+      "tensor_key": "layers.2.output",
+      "valid": true
+    },
+    "post_adapter.input": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 3.0349746241265523,
+      "measured_max_abs_over_ref_rms": 1.5174873120632761,
+      "measured_max_rel_l2": 0.0141386384252123,
+      "reason": null,
+      "rel_l2_limit": 0.0282772768504246,
+      "tensor_key": "post_adapter.input",
+      "valid": true
+    },
+    "post_adapter.output": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.20472438405848128,
+      "measured_max_abs_over_ref_rms": 0.10236219202924064,
+      "measured_max_rel_l2": 0.002192045796786046,
+      "reason": null,
+      "rel_l2_limit": 0.004384091593572092,
+      "tensor_key": "post_adapter.output",
+      "valid": true
+    },
+    "pre_adapter.input": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.0,
+      "measured_max_abs_over_ref_rms": 0.0,
+      "measured_max_rel_l2": 0.0,
+      "reason": null,
+      "rel_l2_limit": 0.0,
+      "tensor_key": "pre_adapter.input",
+      "valid": true
+    },
+    "pre_adapter.output": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.0,
+      "measured_max_abs_over_ref_rms": 0.0,
+      "measured_max_rel_l2": 0.0,
+      "reason": null,
+      "rel_l2_limit": 0.0,
+      "tensor_key": "pre_adapter.output",
+      "valid": true
+    }
+  },
+  "gradient_limits": {
+    "layers.0.attention.k_norm.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.20974498071252376,
+      "measured_max_abs_over_ref_rms": 0.10487249035626188,
+      "measured_max_rel_l2": 0.009753876791444842,
+      "reason": null,
+      "rel_l2_limit": 0.019507753582889684,
+      "tensor_key": "layers.0.attention.k_norm.weight.grad",
+      "valid": true
+    },
+    "layers.0.attention.linear_g.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.6563947121864839,
+      "measured_max_abs_over_ref_rms": 0.32819735609324197,
+      "measured_max_rel_l2": 0.009833288712975579,
+      "reason": null,
+      "rel_l2_limit": 0.019666577425951157,
+      "tensor_key": "layers.0.attention.linear_g.weight.grad",
+      "valid": true
+    },
+    "layers.0.attention.linear_proj.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.8765672907277501,
+      "measured_max_abs_over_ref_rms": 0.43828364536387504,
+      "measured_max_rel_l2": 0.007904631181312325,
+      "reason": null,
+      "rel_l2_limit": 0.01580926236262465,
+      "tensor_key": "layers.0.attention.linear_proj.weight.grad",
+      "valid": true
+    },
+    "layers.0.attention.linear_qkv.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 5.244433874922683,
+      "measured_max_abs_over_ref_rms": 2.6222169374613413,
+      "measured_max_rel_l2": 0.00848361891966477,
+      "reason": null,
+      "rel_l2_limit": 0.01696723783932954,
+      "tensor_key": "layers.0.attention.linear_qkv.weight.grad",
+      "valid": true
+    },
+    "layers.0.attention.pre_norm.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 1.4690390477676694,
+      "measured_max_abs_over_ref_rms": 0.7345195238838347,
+      "measured_max_rel_l2": 0.02127527931535828,
+      "reason": null,
+      "rel_l2_limit": 0.04255055863071656,
+      "tensor_key": "layers.0.attention.pre_norm.weight.grad",
+      "valid": true
+    },
+    "layers.0.attention.q_norm.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.2916431926287696,
+      "measured_max_abs_over_ref_rms": 0.1458215963143848,
+      "measured_max_rel_l2": 0.011021925480037772,
+      "reason": null,
+      "rel_l2_limit": 0.022043850960075544,
+      "tensor_key": "layers.0.attention.q_norm.weight.grad",
+      "valid": true
+    },
+    "layers.0.attention.sinks.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.32114625951632764,
+      "measured_max_abs_over_ref_rms": 0.16057312975816382,
+      "measured_max_rel_l2": 0.03556637767573834,
+      "reason": null,
+      "rel_l2_limit": 0.07113275535147669,
+      "tensor_key": "layers.0.attention.sinks.grad",
+      "valid": true
+    },
+    "layers.0.mhc_alpha_post_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.05687914924134662,
+      "measured_max_abs_over_ref_rms": 0.02843957462067331,
+      "measured_max_rel_l2": 0.02843957462067331,
+      "reason": null,
+      "rel_l2_limit": 0.05687914924134662,
+      "tensor_key": "layers.0.mhc_alpha_post_attn.grad",
+      "valid": true
+    },
+    "layers.0.mhc_alpha_post_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.01717616992328006,
+      "measured_max_abs_over_ref_rms": 0.00858808496164003,
+      "measured_max_rel_l2": 0.00858808496164003,
+      "reason": null,
+      "rel_l2_limit": 0.01717616992328006,
+      "tensor_key": "layers.0.mhc_alpha_post_mlp.grad",
+      "valid": true
+    },
+    "layers.0.mhc_alpha_pre_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.06598841768644746,
+      "measured_max_abs_over_ref_rms": 0.03299420884322373,
+      "measured_max_rel_l2": 0.03299420884322373,
+      "reason": null,
+      "rel_l2_limit": 0.06598841768644746,
+      "tensor_key": "layers.0.mhc_alpha_pre_attn.grad",
+      "valid": true
+    },
+    "layers.0.mhc_alpha_pre_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.01648645539006707,
+      "measured_max_abs_over_ref_rms": 0.008243227695033535,
+      "measured_max_rel_l2": 0.008243227695033535,
+      "reason": null,
+      "rel_l2_limit": 0.01648645539006707,
+      "tensor_key": "layers.0.mhc_alpha_pre_mlp.grad",
+      "valid": true
+    },
+    "layers.0.mhc_alpha_res_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.028127132726812668,
+      "measured_max_abs_over_ref_rms": 0.014063566363406334,
+      "measured_max_rel_l2": 0.014063566363406334,
+      "reason": null,
+      "rel_l2_limit": 0.028127132726812668,
+      "tensor_key": "layers.0.mhc_alpha_res_attn.grad",
+      "valid": true
+    },
+    "layers.0.mhc_alpha_res_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.1252026626771899,
+      "measured_max_abs_over_ref_rms": 0.06260133133859495,
+      "measured_max_rel_l2": 0.06260133133859495,
+      "reason": null,
+      "rel_l2_limit": 0.1252026626771899,
+      "tensor_key": "layers.0.mhc_alpha_res_mlp.grad",
+      "valid": true
+    },
+    "layers.0.mhc_bias_post_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.04096386982337735,
+      "measured_max_abs_over_ref_rms": 0.020481934911688676,
+      "measured_max_rel_l2": 0.013435197757261872,
+      "reason": null,
+      "rel_l2_limit": 0.026870395514523745,
+      "tensor_key": "layers.0.mhc_bias_post_attn.grad",
+      "valid": true
+    },
+    "layers.0.mhc_bias_post_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.01275980686787158,
+      "measured_max_abs_over_ref_rms": 0.00637990343393579,
+      "measured_max_rel_l2": 0.0045900729285139686,
+      "reason": null,
+      "rel_l2_limit": 0.009180145857027937,
+      "tensor_key": "layers.0.mhc_bias_post_mlp.grad",
+      "valid": true
+    },
+    "layers.0.mhc_bias_pre_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.24733849541133515,
+      "measured_max_abs_over_ref_rms": 0.12366924770566758,
+      "measured_max_rel_l2": 0.06635529591049749,
+      "reason": null,
+      "rel_l2_limit": 0.13271059182099498,
+      "tensor_key": "layers.0.mhc_bias_pre_attn.grad",
+      "valid": true
+    },
+    "layers.0.mhc_bias_pre_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.03295284470753077,
+      "measured_max_abs_over_ref_rms": 0.016476422353765386,
+      "measured_max_rel_l2": 0.010673998335572619,
+      "reason": null,
+      "rel_l2_limit": 0.021347996671145238,
+      "tensor_key": "layers.0.mhc_bias_pre_mlp.grad",
+      "valid": true
+    },
+    "layers.0.mhc_bias_res_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.054467442857521454,
+      "measured_max_abs_over_ref_rms": 0.027233721428760727,
+      "measured_max_rel_l2": 0.012964516521688337,
+      "reason": null,
+      "rel_l2_limit": 0.025929033043376674,
+      "tensor_key": "layers.0.mhc_bias_res_attn.grad",
+      "valid": true
+    },
+    "layers.0.mhc_bias_res_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.09376254102690611,
+      "measured_max_abs_over_ref_rms": 0.046881270513453054,
+      "measured_max_rel_l2": 0.021672457973749053,
+      "reason": null,
+      "rel_l2_limit": 0.043344915947498106,
+      "tensor_key": "layers.0.mhc_bias_res_mlp.grad",
+      "valid": true
+    },
+    "layers.0.mhc_norm.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 1.4592970589739345,
+      "measured_max_abs_over_ref_rms": 0.7296485294869672,
+      "measured_max_rel_l2": 0.011938014517115007,
+      "reason": null,
+      "rel_l2_limit": 0.023876029034230015,
+      "tensor_key": "layers.0.mhc_norm.weight.grad",
+      "valid": true
+    },
+    "layers.0.mhc_phi_fused_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 2.8392292689090093,
+      "measured_max_abs_over_ref_rms": 1.4196146344545046,
+      "measured_max_rel_l2": 0.020993508021862586,
+      "reason": null,
+      "rel_l2_limit": 0.04198701604372517,
+      "tensor_key": "layers.0.mhc_phi_fused_attn.grad",
+      "valid": true
+    },
+    "layers.0.mhc_phi_fused_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.40775409164561177,
+      "measured_max_abs_over_ref_rms": 0.20387704582280589,
+      "measured_max_rel_l2": 0.005278160613146556,
+      "reason": null,
+      "rel_l2_limit": 0.010556321226293111,
+      "tensor_key": "layers.0.mhc_phi_fused_mlp.grad",
+      "valid": true
+    },
+    "layers.0.mlp.down_proj.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.5813918593919358,
+      "measured_max_abs_over_ref_rms": 0.2906959296959679,
+      "measured_max_rel_l2": 0.005442588774928162,
+      "reason": null,
+      "rel_l2_limit": 0.010885177549856325,
+      "tensor_key": "layers.0.mlp.down_proj.weight.grad",
+      "valid": true
+    },
+    "layers.0.mlp.pre_norm.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.4273528420813242,
+      "measured_max_abs_over_ref_rms": 0.2136764210406621,
+      "measured_max_rel_l2": 0.00755816923146104,
+      "reason": null,
+      "rel_l2_limit": 0.01511633846292208,
+      "tensor_key": "layers.0.mlp.pre_norm.weight.grad",
+      "valid": true
+    },
+    "layers.0.mlp.up_gate_proj.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 4.4081022313899645,
+      "measured_max_abs_over_ref_rms": 2.2040511156949822,
+      "measured_max_rel_l2": 0.009711159709110153,
+      "reason": null,
+      "rel_l2_limit": 0.019422319418220306,
+      "tensor_key": "layers.0.mlp.up_gate_proj.weight.grad",
+      "valid": true
+    },
+    "layers.1.attention.k_norm.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.5990019950125995,
+      "measured_max_abs_over_ref_rms": 0.29950099750629977,
+      "measured_max_rel_l2": 0.027477347328987305,
+      "reason": null,
+      "rel_l2_limit": 0.05495469465797461,
+      "tensor_key": "layers.1.attention.k_norm.weight.grad",
+      "valid": true
+    },
+    "layers.1.attention.linear_g.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.33056454318392403,
+      "measured_max_abs_over_ref_rms": 0.16528227159196202,
+      "measured_max_rel_l2": 0.01484582482558215,
+      "reason": null,
+      "rel_l2_limit": 0.0296916496511643,
+      "tensor_key": "layers.1.attention.linear_g.weight.grad",
+      "valid": true
+    },
+    "layers.1.attention.linear_proj.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.4002373983782191,
+      "measured_max_abs_over_ref_rms": 0.20011869918910954,
+      "measured_max_rel_l2": 0.009475398858286395,
+      "reason": null,
+      "rel_l2_limit": 0.01895079771657279,
+      "tensor_key": "layers.1.attention.linear_proj.weight.grad",
+      "valid": true
+    },
+    "layers.1.attention.linear_qkv.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.8100708339604699,
+      "measured_max_abs_over_ref_rms": 0.40503541698023493,
+      "measured_max_rel_l2": 0.009044250510979943,
+      "reason": null,
+      "rel_l2_limit": 0.018088501021959885,
+      "tensor_key": "layers.1.attention.linear_qkv.weight.grad",
+      "valid": true
+    },
+    "layers.1.attention.pre_norm.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.23970336803540684,
+      "measured_max_abs_over_ref_rms": 0.11985168401770342,
+      "measured_max_rel_l2": 0.009479172706244572,
+      "reason": null,
+      "rel_l2_limit": 0.018958345412489145,
+      "tensor_key": "layers.1.attention.pre_norm.weight.grad",
+      "valid": true
+    },
+    "layers.1.attention.q_norm.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.7912507557778665,
+      "measured_max_abs_over_ref_rms": 0.39562537788893326,
+      "measured_max_rel_l2": 0.041017491968392536,
+      "reason": null,
+      "rel_l2_limit": 0.08203498393678507,
+      "tensor_key": "layers.1.attention.q_norm.weight.grad",
+      "valid": true
+    },
+    "layers.1.attention.sinks.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.054902805649896365,
+      "measured_max_abs_over_ref_rms": 0.027451402824948182,
+      "measured_max_rel_l2": 0.009716538530493875,
+      "reason": null,
+      "rel_l2_limit": 0.01943307706098775,
+      "tensor_key": "layers.1.attention.sinks.grad",
+      "valid": true
+    },
+    "layers.1.mhc_alpha_post_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.3215072105815372,
+      "measured_max_abs_over_ref_rms": 0.1607536052907686,
+      "measured_max_rel_l2": 0.1607536052907686,
+      "reason": null,
+      "rel_l2_limit": 0.3215072105815372,
+      "tensor_key": "layers.1.mhc_alpha_post_attn.grad",
+      "valid": true
+    },
+    "layers.1.mhc_alpha_post_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.4199582669447749,
+      "measured_max_abs_over_ref_rms": 0.20997913347238745,
+      "measured_max_rel_l2": 0.20997913347238745,
+      "reason": null,
+      "rel_l2_limit": 0.4199582669447749,
+      "tensor_key": "layers.1.mhc_alpha_post_mlp.grad",
+      "valid": true
+    },
+    "layers.1.mhc_alpha_pre_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.07776012570284857,
+      "measured_max_abs_over_ref_rms": 0.038880062851424285,
+      "measured_max_rel_l2": 0.038880062851424285,
+      "reason": null,
+      "rel_l2_limit": 0.07776012570284857,
+      "tensor_key": "layers.1.mhc_alpha_pre_attn.grad",
+      "valid": true
+    },
+    "layers.1.mhc_alpha_pre_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.39562471404171323,
+      "measured_max_abs_over_ref_rms": 0.19781235702085662,
+      "measured_max_rel_l2": 0.19781235702085662,
+      "reason": null,
+      "rel_l2_limit": 0.39562471404171323,
+      "tensor_key": "layers.1.mhc_alpha_pre_mlp.grad",
+      "valid": true
+    },
+    "layers.1.mhc_alpha_res_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.19141350428441234,
+      "measured_max_abs_over_ref_rms": 0.09570675214220617,
+      "measured_max_rel_l2": 0.09570675214220617,
+      "reason": null,
+      "rel_l2_limit": 0.19141350428441234,
+      "tensor_key": "layers.1.mhc_alpha_res_attn.grad",
+      "valid": true
+    },
+    "layers.1.mhc_alpha_res_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.03892606644178359,
+      "measured_max_abs_over_ref_rms": 0.019463033220891796,
+      "measured_max_rel_l2": 0.019463033220891796,
+      "reason": null,
+      "rel_l2_limit": 0.03892606644178359,
+      "tensor_key": "layers.1.mhc_alpha_res_mlp.grad",
+      "valid": true
+    },
+    "layers.1.mhc_bias_post_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.4583255563084983,
+      "measured_max_abs_over_ref_rms": 0.22916277815424915,
+      "measured_max_rel_l2": 0.11583993224868425,
+      "reason": null,
+      "rel_l2_limit": 0.2316798644973685,
+      "tensor_key": "layers.1.mhc_bias_post_attn.grad",
+      "valid": true
+    },
+    "layers.1.mhc_bias_post_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.11781233757926014,
+      "measured_max_abs_over_ref_rms": 0.05890616878963007,
+      "measured_max_rel_l2": 0.029501175239054725,
+      "reason": null,
+      "rel_l2_limit": 0.05900235047810945,
+      "tensor_key": "layers.1.mhc_bias_post_mlp.grad",
+      "valid": true
+    },
+    "layers.1.mhc_bias_pre_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.11661070624003143,
+      "measured_max_abs_over_ref_rms": 0.05830535312001572,
+      "measured_max_rel_l2": 0.03923337069679691,
+      "reason": null,
+      "rel_l2_limit": 0.07846674139359382,
+      "tensor_key": "layers.1.mhc_bias_pre_attn.grad",
+      "valid": true
+    },
+    "layers.1.mhc_bias_pre_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.49436394982498444,
+      "measured_max_abs_over_ref_rms": 0.24718197491249222,
+      "measured_max_rel_l2": 0.17208524674277575,
+      "reason": null,
+      "rel_l2_limit": 0.3441704934855515,
+      "tensor_key": "layers.1.mhc_bias_pre_mlp.grad",
+      "valid": true
+    },
+    "layers.1.mhc_bias_res_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.18316360218143837,
+      "measured_max_abs_over_ref_rms": 0.09158180109071919,
+      "measured_max_rel_l2": 0.03331287141305601,
+      "reason": null,
+      "rel_l2_limit": 0.06662574282611201,
+      "tensor_key": "layers.1.mhc_bias_res_attn.grad",
+      "valid": true
+    },
+    "layers.1.mhc_bias_res_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.1371555338011052,
+      "measured_max_abs_over_ref_rms": 0.0685777669005526,
+      "measured_max_rel_l2": 0.03172162604529074,
+      "reason": null,
+      "rel_l2_limit": 0.06344325209058148,
+      "tensor_key": "layers.1.mhc_bias_res_mlp.grad",
+      "valid": true
+    },
+    "layers.1.mhc_norm.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.5097683845120781,
+      "measured_max_abs_over_ref_rms": 0.25488419225603903,
+      "measured_max_rel_l2": 0.014034352758189575,
+      "reason": null,
+      "rel_l2_limit": 0.02806870551637915,
+      "tensor_key": "layers.1.mhc_norm.weight.grad",
+      "valid": true
+    },
+    "layers.1.mhc_phi_fused_attn.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.8102327501741576,
+      "measured_max_abs_over_ref_rms": 0.4051163750870788,
+      "measured_max_rel_l2": 0.026944599659437622,
+      "reason": null,
+      "rel_l2_limit": 0.053889199318875244,
+      "tensor_key": "layers.1.mhc_phi_fused_attn.grad",
+      "valid": true
+    },
+    "layers.1.mhc_phi_fused_mlp.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.5960782404447439,
+      "measured_max_abs_over_ref_rms": 0.29803912022237194,
+      "measured_max_rel_l2": 0.013704716951310616,
+      "reason": null,
+      "rel_l2_limit": 0.02740943390262123,
+      "tensor_key": "layers.1.mhc_phi_fused_mlp.grad",
+      "valid": true
+    },
+    "layers.1.mlp.down_proj.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 2.177427964103149,
+      "measured_max_abs_over_ref_rms": 1.0887139820515745,
+      "measured_max_rel_l2": 0.009144146446460971,
+      "reason": null,
+      "rel_l2_limit": 0.018288292892921942,
+      "tensor_key": "layers.1.mlp.down_proj.weight.grad",
+      "valid": true
+    },
+    "layers.1.mlp.pre_norm.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.21391782488222544,
+      "measured_max_abs_over_ref_rms": 0.10695891244111272,
+      "measured_max_rel_l2": 0.011107061601930257,
+      "reason": null,
+      "rel_l2_limit": 0.022214123203860514,
+      "tensor_key": "layers.1.mlp.pre_norm.weight.grad",
+      "valid": true
+    },
+    "layers.1.mlp.up_gate_proj.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 6.15140514840029,
+      "measured_max_abs_over_ref_rms": 3.075702574200145,
+      "measured_max_rel_l2": 0.010949055035288553,
+      "reason": null,
+      "rel_l2_limit": 0.021898110070577105,
+      "tensor_key": "layers.1.mlp.up_gate_proj.weight.grad",
+      "valid": true
+    },
+    "post_adapter.final_linear_audio.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.0,
+      "measured_max_abs_over_ref_rms": 0.0,
+      "measured_max_rel_l2": 0.0,
+      "reason": null,
+      "rel_l2_limit": 0.0,
+      "tensor_key": "post_adapter.final_linear_audio.weight.grad",
+      "valid": true
+    },
+    "post_adapter.final_linear_video.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.0,
+      "measured_max_abs_over_ref_rms": 0.0,
+      "measured_max_rel_l2": 0.0,
+      "reason": null,
+      "rel_l2_limit": 0.0,
+      "tensor_key": "post_adapter.final_linear_video.weight.grad",
+      "valid": true
+    },
+    "post_adapter.final_norm_audio.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.0,
+      "measured_max_abs_over_ref_rms": 0.0,
+      "measured_max_rel_l2": 0.0,
+      "reason": null,
+      "rel_l2_limit": 0.0,
+      "tensor_key": "post_adapter.final_norm_audio.weight.grad",
+      "valid": true
+    },
+    "post_adapter.final_norm_video.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.0,
+      "measured_max_abs_over_ref_rms": 0.0,
+      "measured_max_rel_l2": 0.0,
+      "reason": null,
+      "rel_l2_limit": 0.0,
+      "tensor_key": "post_adapter.final_norm_video.weight.grad",
+      "valid": true
+    },
+    "pre_adapter.audio_embedder.bias.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.0,
+      "measured_max_abs_over_ref_rms": 0.0,
+      "measured_max_rel_l2": 0.0,
+      "reason": null,
+      "rel_l2_limit": 0.0,
+      "tensor_key": "pre_adapter.audio_embedder.bias.grad",
+      "valid": true
+    },
+    "pre_adapter.audio_embedder.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.0,
+      "measured_max_abs_over_ref_rms": 0.0,
+      "measured_max_rel_l2": 0.0,
+      "reason": null,
+      "rel_l2_limit": 0.0,
+      "tensor_key": "pre_adapter.audio_embedder.weight.grad",
+      "valid": true
+    },
+    "pre_adapter.text_embedder.bias.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.0,
+      "measured_max_abs_over_ref_rms": 0.0,
+      "measured_max_rel_l2": 0.0,
+      "reason": null,
+      "rel_l2_limit": 0.0,
+      "tensor_key": "pre_adapter.text_embedder.bias.grad",
+      "valid": true
+    },
+    "pre_adapter.text_embedder.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.0,
+      "measured_max_abs_over_ref_rms": 0.0,
+      "measured_max_rel_l2": 0.0,
+      "reason": null,
+      "rel_l2_limit": 0.0,
+      "tensor_key": "pre_adapter.text_embedder.weight.grad",
+      "valid": true
+    },
+    "pre_adapter.video_embedder.bias.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.0,
+      "measured_max_abs_over_ref_rms": 0.0,
+      "measured_max_rel_l2": 0.0,
+      "reason": null,
+      "rel_l2_limit": 0.0,
+      "tensor_key": "pre_adapter.video_embedder.bias.grad",
+      "valid": true
+    },
+    "pre_adapter.video_embedder.weight.grad": {
+      "calibration_inputs": [
+        "seed17/positive",
+        "seed17/negative",
+        "seed18/positive",
+        "seed18/negative",
+        "seed19/positive",
+        "seed19/negative"
+      ],
+      "max_abs_over_ref_rms_limit": 0.0,
+      "measured_max_abs_over_ref_rms": 0.0,
+      "measured_max_rel_l2": 0.0,
+      "reason": null,
+      "rel_l2_limit": 0.0,
+      "tensor_key": "pre_adapter.video_embedder.weight.grad",
+      "valid": true
+    }
+  },
+  "manifest_digest": "b22240d2f3ba095c8cccaa13413e1b0025d09a7af7e51a94536b53b09ef34318",
+  "rfc_row": "03",
+  "route_agreement": {
+    "seed17/negative": {
+      "agreement_fraction": 0.8298131775330473,
+      "exact_match_count": 577779,
+      "input_id": "seed17/negative",
+      "total_count": 696276
+    },
+    "seed17/positive": {
+      "agreement_fraction": 0.8291690532807989,
+      "exact_match_count": 573251,
+      "input_id": "seed17/positive",
+      "total_count": 691356
+    },
+    "seed18/negative": {
+      "agreement_fraction": 0.8313930108175493,
+      "exact_match_count": 578879,
+      "input_id": "seed18/negative",
+      "total_count": 696276
+    },
+    "seed18/positive": {
+      "agreement_fraction": 0.8299298769374968,
+      "exact_match_count": 573777,
+      "input_id": "seed18/positive",
+      "total_count": 691356
+    },
+    "seed19/negative": {
+      "agreement_fraction": 0.8299151485905014,
+      "exact_match_count": 577850,
+      "input_id": "seed19/negative",
+      "total_count": 696276
+    },
+    "seed19/positive": {
+      "agreement_fraction": 0.8290649101186653,
+      "exact_match_count": 573179,
+      "input_id": "seed19/positive",
+      "total_count": 691356
+    }
+  },
+  "row_name": "official_fixtures_t2va",
+  "schema_version": "magi2-preview-fixtures-v1"
+}
