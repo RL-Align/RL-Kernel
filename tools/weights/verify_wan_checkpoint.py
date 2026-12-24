@@ -905,6 +905,11 @@ def _run_download_transformer(args: argparse.Namespace) -> int:
             auto_created = True
         work_dir.mkdir(parents=True, exist_ok=True)
         digest_flags = args.print_bf16_digest or args.verify_bf16_digest
+        if args.verify_bf16_digest and profile.precision_map.get("bf16_tensor_digest") is None:
+            raise identity.CheckpointIdentityError(
+                f"{profile_id}: bf16_tensor_digest pin is unresolved; run "
+                "--download-transformer --print-bf16-digest and update manifest first"
+            )
         hasher = None
         if digest_flags:
             from rl_engine.models.wan.bf16_digest import (

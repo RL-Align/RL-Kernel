@@ -771,8 +771,9 @@ def expected_transformer_schema(
         add(f"{prefix}.ffn.net.0.proj.bias", [ffn_dim])
         add(f"{prefix}.ffn.net.2.weight", [hidden, ffn_dim])
         add(f"{prefix}.ffn.net.2.bias", [hidden])
-        add(f"{prefix}.norm2.weight", [hidden])
-        add(f"{prefix}.norm2.bias", [hidden])
+        if cfg["cross_attn_norm"]:
+            add(f"{prefix}.norm2.weight", [hidden])
+            add(f"{prefix}.norm2.bias", [hidden])
         add(f"{prefix}.scale_shift_table", [1, 6, hidden])
     add("proj_out.weight", [out_channels * math.prod(patch_size), hidden])
     add("proj_out.bias", [out_channels * math.prod(patch_size)])
@@ -1378,10 +1379,10 @@ def verify_index_and_headers(
         raise CheckpointIdentityError(
             f"{profile.checkpoint_id}: weight_headers must be a non-empty mapping"
         )
-    expected_schema = expected_transformer_schema(transformer_config)
     assignment: dict[str, set[str]] | None = None
     if index is not None:
         assignment = _validate_index(profile, index)
+    expected_schema = expected_transformer_schema(transformer_config)
 
     combined: dict[str, TensorSpec] = {}
     for shard_path in sorted(weight_headers, key=lambda k: str(k).encode("utf-8")):
@@ -1774,6 +1775,14 @@ def _validate_profile_document(checkpoint_id: str, raw: Any) -> CheckpointProfil
     )
 
     vae_view = config_views["vae"]
+    expected_vae_keys = (
+        _VAE_KEYS_1_3B if checkpoint_id == "wan2.1-t2v-1.3b" else _VAE_KEYS_5B
+    )
+    _require_exact_keys(
+        vae_view["raw_fields"],
+        expected_vae_keys,
+        label=f"{checkpoint_id} manifest vae.raw_fields",
+    )
     if len(vae_view["raw_fields"]) != spec["vae_keys"]:
         raise CheckpointIdentityError(
             f"{checkpoint_id}: manifest vae.raw_fields expected {spec['vae_keys']} keys, got "
@@ -1781,7 +1790,7 @@ def _validate_profile_document(checkpoint_id: str, raw: Any) -> CheckpointProfil
         )
     vae_normalized = _normalize_vae_config(
         vae_view["raw_fields"],
-        expected_keys=frozenset(vae_view["raw_fields"]),
+        expected_keys=expected_vae_keys,
         summary_values=True,
     )
     _first_field_mismatch(
@@ -1808,13 +1817,21 @@ def _validate_profile_document(checkpoint_id: str, raw: Any) -> CheckpointProfil
         )
 
     scheduler_view = config_views["scheduler"]
+    expected_scheduler_keys = (
+        _SCHEDULER_KEYS_1_3B if checkpoint_id == "wan2.1-t2v-1.3b" else _SCHEDULER_KEYS_5B
+    )
+    _require_exact_keys(
+        scheduler_view["raw_fields"],
+        expected_scheduler_keys,
+        label=f"{checkpoint_id} manifest scheduler.raw_fields",
+    )
     if len(scheduler_view["raw_fields"]) != spec["scheduler_keys"]:
         raise CheckpointIdentityError(
             f"{checkpoint_id}: manifest scheduler.raw_fields expected {spec['scheduler_keys']} "
             f"keys, got {len(scheduler_view['raw_fields'])}"
         )
     scheduler_normalized = _normalize_scheduler_config(
-        scheduler_view["raw_fields"], expected_keys=frozenset(scheduler_view["raw_fields"])
+        scheduler_view["raw_fields"], expected_keys=expected_scheduler_keys
     )
     _first_field_mismatch(
         scheduler_view["raw_fields"],
@@ -2138,19 +2155,6 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _read_optional_file(
-    root: Path, rel_path: str, *, required: bool
-) -> bytes | None:
-    path = root / rel_path
-    if not path.exists():
-        if required:
-            raise CheckpointIdentityError(f"required file {rel_path!r} is missing under {root}")
-        return None
-    if not path.is_file():
-        raise CheckpointIdentityError(f"{rel_path!r} under {root} is not a regular file")
-    return path.read_bytes()
-
-
 def _check_inventory(
     root: Path,
     profile: CheckpointProfile,
@@ -2456,14 +2460,32 @@ def _read_headers(
             full, label=shard_path, expected_file_size=pinned.size_bytes
         )
         transformer_headers[shard_path] = header
+        pin_matched = (
+            header.header_bytes == pinned.header_bytes
+            and header.header_sha256 == pinned.header_sha256
+            and len(header.tensors) == pinned.tensor_count
+            and header.file_size == pinned.size_bytes
+        )
         checks.append(
             CheckResult(
                 f"header.{shard_path}",
-                "passed",
-                pinned.header_sha256,
-                header.header_sha256,
+                "passed" if pin_matched else "failed",
+                {
+                    "header_bytes": pinned.header_bytes,
+                    "header_sha256": pinned.header_sha256,
+                    "tensor_count": pinned.tensor_count,
+                    "file_size": pinned.size_bytes,
+                },
+                {
+                    "header_bytes": header.header_bytes,
+                    "header_sha256": header.header_sha256,
+                    "tensor_count": len(header.tensors),
+                    "file_size": header.file_size,
+                },
             )
         )
+        if not pin_matched:
+            ok = False
     if ok and transformer_config is not None:
         try:
             verify_config_and_weights(

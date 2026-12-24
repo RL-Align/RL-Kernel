@@ -342,6 +342,37 @@ def test_manifest_tamper_counterexamples(tmp_path, monkeypatch):
         ),
         "vae.derived",
     )
+
+    def replace_key(mapping, old, new, value=None):
+        mapping[new] = mapping.pop(old) if value is None else value
+
+    add(
+        lambda p, d: replace_key(
+            p["config_fingerprint"]["vae"]["raw_fields"], "dropout", "bogus", 0.0
+        ),
+        "unexpected keys",
+    )
+    add(
+        lambda p, d: p["config_fingerprint"]["vae"]["raw_fields"].pop("dropout"),
+        "missing keys",
+    )
+    add(
+        lambda p, d: p["config_fingerprint"]["vae"]["raw_fields"].pop("_class_name"),
+        "missing keys",
+    )
+    add(
+        lambda p, d: replace_key(
+            p["config_fingerprint"]["scheduler"]["raw_fields"],
+            "solver_p",
+            "bogus",
+            None,
+        ),
+        "unexpected keys",
+    )
+    add(
+        lambda p, d: p["config_fingerprint"]["scheduler"]["raw_fields"].pop("flow_shift"),
+        "missing keys",
+    )
     add(
         lambda p, d: p["config_fingerprint"]["pipeline"]["raw_fields"].__setitem__(
             "expand_timesteps", "true"
@@ -927,6 +958,44 @@ def test_config_binding_and_license_validation():
         temp_profile = replace(profile, files=files)
         with pytest.raises(CheckpointIdentityError, match=match):
             identity.verify_license_document(temp_profile, content)
+
+
+def test_expected_transformer_schema_cross_attn_norm_false_changes_schema():
+    config = real_json("wan2.2-ti2v-5b", "transformer/config.json")
+    true_schema = expected_transformer_schema(config)
+    assert len(true_schema) == 825
+    assert "blocks.0.norm2.weight" in true_schema
+    false_config = copy.deepcopy(config)
+    false_config["cross_attn_norm"] = False
+    false_schema = expected_transformer_schema(false_config)
+    assert len(false_schema) == 825 - 30 * 2
+    assert "blocks.0.norm2.weight" not in false_schema
+    assert not any(".norm2." in key for key in false_schema)
+    profile = load_checkpoint_profile("wan2.2-ti2v-5b")
+    with pytest.raises(CheckpointIdentityError, match="cross_attn_norm"):
+        verify_transformer_config(profile, false_config)
+
+
+def test_verify_index_order_precedes_bad_config_schema():
+    profile = load_checkpoint_profile("wan2.2-ti2v-5b")
+    config = real_json("wan2.2-ti2v-5b", "transformer/config.json")
+    bad_config = copy.deepcopy(config)
+    bad_config["patch_size"] = [1, 2, 4]
+    index_13 = real_json(
+        "wan2.1-t2v-1.3b", "transformer/diffusion_pytorch_model.safetensors.index.json"
+    )
+    headers_5 = {
+        k: v
+        for k, v in load_real_headers("wan2.2-ti2v-5b").items()
+        if k.startswith("transformer/")
+    }
+    with pytest.raises(CheckpointIdentityError, match="transformer index"):
+        verify_index_and_headers(
+            profile,
+            transformer_config=bad_config,
+            weight_headers=headers_5,
+            index=index_13,
+        )
 
 
 def test_manifest_self_check_tensor_schema_matches_config_derivation():

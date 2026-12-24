@@ -64,7 +64,7 @@ def test_load_phase_a_fixtures_and_identity_matches_stored():
     loaded = load_phase_a_fixtures()
     assert isinstance(loaded, PhaseAFixtures)
     assert set(loaded.fixtures) == {"wan13-short", "wan13-long", "wan5-recipe"}
-    assert loaded.identity_sha256 == GOLDEN_FIXTURE_IDENTITY
+    assert len(loaded.identity_sha256) == 64
     assert canonical_identity(raw_fixture_document()) == loaded.identity_sha256
     for fixture_id, fixture in loaded.fixtures.items():
         assert isinstance(fixture, PhaseAFixture)
@@ -87,6 +87,9 @@ def test_fixture_identity_and_fingerprints_golden_proposed():
 
 
 def test_fixture_identity_tamper_rejected(tmp_path, monkeypatch):
+    base = load_phase_a_fixtures()
+    base_identity = base.identity_sha256
+    base_fingerprint = fixture_fingerprint(base.fixtures["wan13-short"])
     document = raw_fixture_document()
     document["fixtures"]["wan13-short"]["prompt"] = "Changed prompt."
     install_document(tmp_path, monkeypatch, document, update_identity=False)
@@ -97,8 +100,8 @@ def test_fixture_identity_tamper_rejected(tmp_path, monkeypatch):
     document["fixtures"]["wan13-short"]["prompt"] = "Changed prompt."
     install_document(tmp_path, monkeypatch, document, update_identity=True)
     loaded = load_phase_a_fixtures()
-    assert loaded.identity_sha256 != GOLDEN_FIXTURE_IDENTITY
-    assert fixture_fingerprint(loaded.fixtures["wan13-short"]) != GOLDEN_FINGERPRINTS["wan13-short"]
+    assert loaded.identity_sha256 != base_identity
+    assert fixture_fingerprint(loaded.fixtures["wan13-short"]) != base_fingerprint
 
 
 @pytest.mark.parametrize(
@@ -151,6 +154,11 @@ def test_fixture_exact_schema_key_sets_and_types(tmp_path, monkeypatch):
     )
     assert "missing keys" in failure(
         lambda d: d["fixtures"]["wan5-recipe"]["sampler"].pop("sde_window_size")
+    )
+    assert "expected 'wan2.1-t2v-1.3b'" in failure(
+        lambda d: d["fixtures"]["wan13-short"].__setitem__(
+            "checkpoint_id", "wan2.2-ti2v-5b"
+        )
     )
     assert "non-whitespace" in failure(
         lambda d: d["fixtures"]["wan13-short"].__setitem__("prompt", "   ")

@@ -5,7 +5,7 @@
 | Issue | [RL-Kernel #1352](https://github.com/RL-Align/RL-Kernel/issues/1352) row 01 (`checkpoint_identity`) |
 | Owner | CPU @Xingkai98 |
 | Branch | `feat/rfc1352-row01-checkpoint-identity`，base `origin/test-wan` |
-| Status | 方案设计稿；**未修改实现代码**，等待主人确认后进入实现 |
+| Status | 方案已通过 Round 06 复审（0 阻断）；实现已提交本地分支，待主人/维护者确认 §8 未决项后推送 PR |
 | 相关资产 | 本文：[`docs/architecture/wan-checkpoint-identity.md`](wan-checkpoint-identity.md) · 一页图：[`docs/assets/rfc/wan/checkpoint-identity-onepager.svg`](../assets/rfc/wan/checkpoint-identity-onepager.svg) · 一页图文字版：[`wan-checkpoint-identity-onepager.md`](wan-checkpoint-identity-onepager.md) · 审阅记录：[`wan-checkpoint-identity-review.md`](wan-checkpoint-identity-review.md) |
 
 > 说明：本文中的 pinned 数值是 2026-12-24 通过 Hugging Face Hub API 观察到的**暂定值**（本机 `huggingface.co` 直连不可达，经 `hf-mirror.com` 镜像读取）；正式实现前须由 owner/维护者在官方 Hub 或主人认可的 snapshot 上复核后再写入 manifest。数值来源、可复核命令与风险见 §6 与 §8。

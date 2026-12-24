@@ -283,7 +283,12 @@ def convert_transformer_to_bf16(
 
 
 def add_shard_tensors_to_digest(hasher: Bf16TensorDigest, shard_path: Path | str) -> None:
-    from safetensors import safe_open
+    try:
+        from safetensors import safe_open
+    except ImportError as exc:  # pragma: no cover - optional dependency
+        raise CheckpointIdentityError(
+            "safetensors is required to read transformer shard tensors"
+        ) from exc
 
     path = Path(shard_path)
     try:

@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Wan Phase A fixture identity, geometry and checkpoint binding (row 01)."""
+"""Wan Phase A fixture identity, geometry and checkpoint binding (row 01).
+
+The prompt/seed/negative-prompt literals in ``phase_a_fixtures.json`` follow
+the design §4.6 proposal and remain gated pending owner confirmation (design
+§8 #4/#7); see ``reports/experiments/wan-checkpoint-identity/implementation-report.md``.
+"""
 
 from __future__ import annotations
 
@@ -30,6 +35,11 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _EXPECTED_TEXT_TOKENS = {
     "wan2.1-t2v-1.3b": 512,
     "wan2.2-ti2v-5b": 1024,
+}
+_EXPECTED_FIXTURE_CHECKPOINT = {
+    "wan13-short": "wan2.1-t2v-1.3b",
+    "wan13-long": "wan2.1-t2v-1.3b",
+    "wan5-recipe": "wan2.2-ti2v-5b",
 }
 
 
@@ -222,6 +232,12 @@ def _validate_fixture_raw(fixture_id: str, raw: Any) -> PhaseAFixture:
     if not isinstance(checkpoint_id, str) or not checkpoint_id:
         raise CheckpointIdentityError(
             f"{fixture_id}.checkpoint_id: expected non-empty string, got {checkpoint_id!r}"
+        )
+    expected_checkpoint = _EXPECTED_FIXTURE_CHECKPOINT[fixture_id]
+    if checkpoint_id != expected_checkpoint:
+        raise CheckpointIdentityError(
+            f"{fixture_id}.checkpoint_id: expected {expected_checkpoint!r}, got "
+            f"{checkpoint_id!r}"
         )
     prompt = fixture["prompt"]
     if not isinstance(prompt, str) or not prompt.strip():

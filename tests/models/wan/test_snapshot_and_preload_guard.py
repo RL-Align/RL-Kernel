@@ -629,3 +629,33 @@ def test_snapshot_malformed_header_and_config_raise(tmp_path, monkeypatch):
     monkeypatch.setattr(identity, "load_checkpoint_profile", lambda checkpoint_id: bad_profile)
     with pytest.raises(CheckpointIdentityError, match="invalid JSON"):
         verify_snapshot(root2, checkpoint_id=cid, verify_content=False)
+
+
+def test_snapshot_header_pin_mismatch_status_is_failed(tmp_path):
+    cid = "wan2.1-t2v-1.3b"
+    root, profile = make_sparse_snapshot(
+        tmp_path / "header_pin", cid, full_repo=False
+    )
+    shard_path = sorted(
+        path for path, pinned in profile.files.items() if pinned.role == "transformer_weight"
+    )[0]
+    raw = (
+        DATA_DIR
+        / "headers/wan2.1-t2v-1.3b"
+        / (shard_path.replace("/", "__") + ".header.bin")
+    ).read_bytes()
+    header_bytes = raw[8:]
+    header_obj = json.loads(header_bytes.decode("utf-8"))
+    key = next(k for k in header_obj if k != "__metadata__")
+    replacement = key[:-1] + ("Z" if key[-1] != "Z" else "Y")
+    tampered_header = header_bytes.replace(
+        ('"' + key + '"').encode(), ('"' + replacement + '"').encode(), 1
+    )
+    assert len(tampered_header) == len(header_bytes)
+    with (root / shard_path).open("r+b") as handle:
+        handle.write(raw[:8] + tampered_header)
+    report = verify_snapshot(root, checkpoint_id=cid, verify_content=False)
+    assert not report.ok
+    check = next(c for c in report.checks if c.name == f"header.{shard_path}")
+    assert check.status == "failed"
+    assert check.expected != check.actual
