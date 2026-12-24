@@ -13,7 +13,7 @@ from rl_engine.validation.common.token_logprob_oracle import Policy, ScoredToken
 NAN = float("nan")
 
 
-def make_part(sample, sequence, start, scores, mask=None, dtype=torch.float32):
+def make_part(sample, sequence, start, scores, dtype, mask=None):
     tokens = [100 * sample + 10 * sequence + start + index for index in range(len(scores))]
     policy = Policy("a546af7b", "v0", 1.0, "none")
     scores = torch.tensor(scores, dtype=dtype)
@@ -25,22 +25,24 @@ def make_part(sample, sequence, start, scores, mask=None, dtype=torch.float32):
 def make_sides(dtype=torch.float32):
     """Six tokens on both sides, five of which count. The actor scored them in other parts."""
     rollout = [
-        make_part(1, 0, 4, [-0.4, NAN], [True, False], dtype),
-        make_part(0, 0, 5, [-0.1, -0.2, 0.0], dtype=dtype),
-        make_part(1, 1, 4, [0.0], dtype=dtype),
+        make_part(1, 0, 4, [-0.4, NAN], dtype, [True, False]),
+        make_part(0, 0, 5, [-0.1, -0.2, 0.0], dtype),
+        make_part(1, 1, 4, [0.0], dtype),
     ]
     actor = [
-        make_part(1, 1, 4, [0.0], dtype=dtype),
-        make_part(0, 0, 7, [0.0], dtype=dtype),
-        make_part(1, 0, 4, [-0.4, 0.0], [True, False], dtype),
-        make_part(0, 0, 5, [-0.1, -0.2], dtype=dtype),
+        make_part(1, 1, 4, [0.0], dtype),
+        make_part(0, 0, 7, [0.0], dtype),
+        make_part(1, 0, 4, [-0.4, 0.0], dtype, [True, False]),
+        make_part(0, 0, 5, [-0.1, -0.2], dtype),
     ]
     return rollout, actor
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
 def test_reordered_parts(dtype):
-    assert compare_scores(*make_sides(dtype), 5) == dict(
+    rollout, actor = make_sides(dtype)
+    actor[0].scores.requires_grad_()
+    assert compare_scores(rollout, actor, 5) == dict(
         status="PASS",
         expected_tokens=5,
         compared_tokens=5,
@@ -138,6 +140,6 @@ def test_token_count():
 )
 @pytest.mark.parametrize("value", [NAN, float("-inf")])
 def test_nonfinite_score(dtype, message, value):
-    part = [make_part(0, 0, 5, [-0.1, value], dtype=dtype)]
+    part = [make_part(0, 0, 5, [-0.1, value], dtype)]
     with pytest.raises(ValueError, match=message):
         compare_scores(part, part, 2)

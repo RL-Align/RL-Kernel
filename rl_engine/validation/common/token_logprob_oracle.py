@@ -36,7 +36,7 @@ def _join(side: Sequence[ScoredTokens]) -> tuple[dict, dict]:
     """The identity of each token and the scores that count, by sample, sequence and position."""
     rows, scores = {}, {}
     for part in side:
-        columns = zip(part.tokens, part.mask, part.scores, strict=True)
+        columns = zip(part.tokens, part.mask, part.scores.detach(), strict=True)
         for position, (token, counts, score) in enumerate(columns, part.start):
             key = part.sample, part.sequence, position
             if key in rows:
