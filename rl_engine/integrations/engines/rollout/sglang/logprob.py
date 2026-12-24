@@ -1,0 +1,204 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Strict sampling logits and every returned logprob from L1 ``MuseHead`` (plan 6.1 "Logprob").
+
+Ported from [I] origin/test-Inkling ae646522b
+``rl_engine/integrations/engines/rollout/sglang/inkling2_strict/logprob.py:64-228``
+(``StrictLogitsProcessor`` instance ``__class__`` swap, prefill input logprobs aligned through
+``_get_pruned_states``, ``Sampler.forward`` wrapper, admission guard), with the plan's fixes:
+
+* the swap is over the base ``LogitsProcessor`` ([SM] ``layers/logits_processor.py:676``) and
+  sets ``logit_scale=None``, ``final_logit_softcapping=None``,
+  ``do_tensor_parallel_all_gather=False``: the strict ``MuseHead.logits`` already applies the
+  output multiplier and the softcap once (no double scale/softcap of the sampling logits);
+* ``forward`` is the strict one end to end: it never calls SGLang's LM head or its input
+  logprob processor (whose borrowed-memory path copies to the host before any overwrite);
+  every unsupported feature of the metadata raises;
+* the sampler wrapper takes ``**kwargs`` ([SM] ``layers/sampler.py:145-155`` has
+  ``logprob_logits``) and the guard hooks
+  ``sglang.srt.sampling.sampling_params_pool.SamplingParamsPool.write`` ([SM] ``:172``);
+  the [I] ``sampler_params.SamplerParamsPool`` no longer exists.
+
+Returned logprobs: ``output_token_logprobs`` = ``MuseHead.selected_logprob(final hidden of the
+sampled row, sampled id)``; ``input_token_logprobs`` = the same function over the prompt rows
+SGLang selected. Both are temperature-1 FP32, the values the trainer recomputes.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import torch
+
+from . import guards
+
+_STRICT: dict[str, Any] = {}
+HIDDEN_ATTR = "rlk_hidden"
+
+
+class StrictHead:
+    """``logits(h)``: FP32 ``[T, vocab]`` sampling logits; ``selected_logprob(h, ids)``: the
+    reported FP32 logprob. Both are L1 ``MuseHead`` methods of the bound model."""
+
+    def __init__(
+        self,
+        logits: Callable[[torch.Tensor], torch.Tensor],
+        selected_logprob: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        vocab: int,
+    ):
+        self.logits = logits
+        self.selected_logprob = selected_logprob
+        self.vocab = vocab
+
+
+def _strict_processor_cls():
+    from sglang.srt.layers.logits_processor import (
+        LogitsMetadata,
+        LogitsProcessor,
+        LogitsProcessorOutput,
+    )
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+    class StrictLogitsProcessor(LogitsProcessor):
+        rlk_head: StrictHead
+
+        def _compute_lm_head(self, *args, **kwargs):  # never: the strict forward owns the head
+            raise RuntimeError("strict Muse Glimmer: the native LM head must not run")
+
+        def forward(
+            self,
+            input_ids,
+            hidden_states,
+            lm_head,
+            logits_metadata,
+            aux_hidden_states=None,
+            hidden_states_before_norm=None,
+        ):
+            if not isinstance(logits_metadata, ForwardBatch):
+                raise TypeError("strict Muse Glimmer expects the ForwardBatch")
+            fb = logits_metadata
+            if aux_hidden_states is not None or hidden_states_before_norm is not None:
+                raise RuntimeError("strict Muse Glimmer serves no aux / pre-norm hidden states")
+            if fb.multi_item_delimiter_indices is not None or fb.token_indices_to_pool is not None:
+                raise RuntimeError("strict Muse Glimmer serves no multi-item / position scoring")
+            guards.forward_mode_name(fb)
+            meta = LogitsMetadata.from_forward_batch(fb)
+            if getattr(meta.capture_hidden_mode, "name", "NULL") != "NULL":
+                raise RuntimeError("strict Muse Glimmer does not return hidden states")
+            if meta.extend_return_top_logprob or meta.extend_token_ids_logprob:
+                raise RuntimeError("strict Muse Glimmer returns no top / token-id logprobs")
+            if meta.input_candidate_selectors is not None:
+                raise RuntimeError("strict Muse Glimmer serves no input candidate selectors")
+            if hidden_states.dtype != torch.bfloat16 or hidden_states.ndim != 2:
+                raise RuntimeError(f"unexpected strict hidden {hidden_states.dtype} {tuple(hidden_states.shape)}")
+            pruned, _, _, sample_idx, input_idx, _ = self._get_pruned_states(
+                hidden_states, None, None, meta
+            )
+            sample_hidden = pruned if sample_idx is None else pruned[sample_idx]
+            head = self.rlk_head
+            logits = head.logits(sample_hidden)
+            if logits.dtype != torch.float32 or tuple(logits.shape) != (sample_hidden.shape[0], self.vocab_size):
+                raise RuntimeError(f"strict sampling logits {logits.dtype} {tuple(logits.shape)}")
+            out = LogitsProcessorOutput(next_token_logits=logits)
+            if meta.extend_return_logprob:
+                targets = meta.extend_input_logprob_token_ids_gpu
+                if input_idx is None or targets is None or input_idx.shape[0] != targets.shape[0]:
+                    raise RuntimeError("cannot align strict input logprobs with SGLang's rows")
+                out.input_token_logprobs = head.selected_logprob(
+                    pruned[input_idx].contiguous(), targets.to(torch.int64)
+                )
+            setattr(out, HIDDEN_ATTR, sample_hidden.contiguous())
+            return out
+
+    return StrictLogitsProcessor
+
+
+def swap_logits_processor(processor: Any, head: StrictHead) -> None:
+    from sglang.srt.layers.logits_processor import LogitsProcessor
+
+    if type(processor) is not LogitsProcessor:
+        raise TypeError(f"expected the base LogitsProcessor, got {type(processor)}")
+    if processor.do_tensor_parallel_all_gather_dp_attn:
+        raise RuntimeError("strict Muse Glimmer: no DP-attention logits gather")
+    processor.__class__ = _strict_processor_cls()
+    processor.logit_scale = None
+    processor.final_logit_softcapping = None
+    processor.do_tensor_parallel_all_gather = False
+    set_head(processor, head)
+
+
+def set_head(processor: Any, head: StrictHead) -> None:
+    processor.rlk_head = head
+    _STRICT["head"] = head
+
+
+def strict_head() -> StrictHead | None:
+    return _STRICT.get("head")
+
+
+_INSTALLED = False
+_DUMPS = {"n": 0}
+
+
+def _maybe_dump(hidden: torch.Tensor, logits: torch.Tensor) -> None:
+    """Diagnostic (``RL_KERNEL_MUSE_SGLANG_DUMP_LOGITS``): the first 4 sampled steps' inputs."""
+    import os
+
+    from . import env
+
+    directory = os.environ.get(env.DUMP_LOGITS)
+    if not directory or _DUMPS["n"] >= 4:
+        return
+    os.makedirs(directory, exist_ok=True)
+    torch.save({"hidden": hidden.detach().cpu(), "logits": logits.detach().cpu()},
+               os.path.join(directory, f"logits-{os.getpid()}-{_DUMPS['n']}.pt"))
+    _DUMPS["n"] += 1
+
+
+def _install_admission_guard() -> None:
+    from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
+
+    native_write = SamplingParamsPool.write
+
+    def write(self, reqs):
+        if _STRICT.get("head") is not None:
+            guards.check_requests(reqs)
+        return native_write(self, reqs)
+
+    SamplingParamsPool.write = write
+
+
+def install_sampler_hook() -> None:
+    global _INSTALLED
+    if _INSTALLED:
+        return
+    from sglang.srt.layers.sampler import Sampler
+
+    _install_admission_guard()
+    native_forward = Sampler.forward
+
+    def forward(self, logits_output, sampling_info, return_logprob, top_logprobs_nums,
+                token_ids_logprobs, positions, **kwargs):
+        head = _STRICT.get("head")
+        if head is None:
+            return native_forward(self, logits_output, sampling_info, return_logprob,
+                                  top_logprobs_nums, token_ids_logprobs, positions, **kwargs)
+        hidden = getattr(logits_output, HIDDEN_ATTR, None)
+        if hidden is None:
+            raise RuntimeError("strict Muse Glimmer: no strict hidden for this sampled step")
+        if kwargs.get("logprob_logits") is not None:
+            raise RuntimeError("strict Muse Glimmer: logprob_logits (watermark) is refused")
+        if any(int(n or 0) for n in (top_logprobs_nums or [])) or any(token_ids_logprobs or []):
+            raise RuntimeError("strict Muse Glimmer returns no top / token-id logprobs")
+        _maybe_dump(hidden, logits_output.next_token_logits)
+        ids = native_forward(self, logits_output, sampling_info, return_logprob,
+                             top_logprobs_nums, token_ids_logprobs, positions, **kwargs)
+        if ids.shape[0] != hidden.shape[0]:
+            raise RuntimeError(f"sampled {ids.shape[0]} ids for {hidden.shape[0]} strict rows")
+        if return_logprob:
+            logits_output.next_token_logprobs = head.selected_logprob(hidden, ids.to(torch.int64))
+        return ids
+
+    Sampler.forward = forward
+    _INSTALLED = True
