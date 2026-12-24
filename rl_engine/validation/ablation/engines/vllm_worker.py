@@ -388,7 +388,7 @@ def install_prompt_logprobs_hook(
             num_logprobs: int,
             token_ids: torch.Tensor,
         ) -> Any:
-            out_ids, out_logprobs, out_ranks, extra = orig_gather_logprobs(
+            out_ids, out_logprobs, out_ranks, *extra = orig_gather_logprobs(
                 logprobs, num_logprobs, token_ids
             )
             tgt_ids = token_ids.reshape(-1).to(torch.long)
@@ -441,7 +441,7 @@ def install_prompt_logprobs_hook(
                 chunk_state.pop("raw_logits", None)
             state["prompt_logp_calls"] += 1
             state["prompt_tokens_scored"] += int(tgt_ids.numel())
-            return out_ids, out_logprobs, out_ranks, extra
+            return out_ids, out_logprobs, out_ranks, *extra
 
         had_compute = "compute_logits" in getattr(model_obj, "__dict__", {})
         orig_compute_attr = model_obj.__dict__.get("compute_logits") if had_compute else None
