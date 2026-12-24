@@ -317,7 +317,7 @@ def test_tp_context_seam(model8):
     layout = MuseStepLayout.from_lens([1])
     with pytest.raises(NotImplementedError, match="TP > 1"):
         decoder_layer(w.layers[0], x, layout, tp2, kernels=model8.kernels)
-    with pytest.raises(NotImplementedError, match="LoRA"):
+    with pytest.raises(TypeError, match="MuseLayerLora"):  # adapters: test_l1_lora.py
         decoder_layer(w.layers[0], x, layout, TP1, lora_i=object(), kernels=model8.kernels)
 
 

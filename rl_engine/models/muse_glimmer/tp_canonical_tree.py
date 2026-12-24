@@ -10,7 +10,9 @@ evaluates:
 * row-parallel forward sums -- ``self_attn.o_proj`` over 4,096 (8 shards of 512, 4 heads
   each) and ``mlp.down_proj`` over 19,968 (8 shards of 2,496);
 * column-parallel input gradients -- ``self_attn.q_proj`` / ``self_attn.gate_proj`` and
-  ``mlp.gate_proj`` / ``mlp.up_proj`` reduce over their output dimension.
+  ``mlp.gate_proj`` / ``mlp.up_proj`` reduce over their output dimension;
+* LoRA factors (``lora_projection``) -- a row-parallel host's ``lora_A`` forward and a
+  column-parallel host's ``lora_B`` input gradient reduce over the host's own dimension.
 
 [G] accumulates each 32-term leaf in FP32, rounds it to BF16, and merges leaves in a mid-split
 tree in leaf space, rounding every merge to BF16. Canonical TP is 8 and every canonical shard
@@ -157,6 +159,37 @@ def muse_projection(name: str) -> ProjectionSpec:
             f"{name} is not on the Muse Glimmer canonical TP tree; known: "
             f"{sorted(MUSE_PROJECTIONS)}"
         ) from None
+
+
+def lora_projection(host: ProjectionSpec, rank: int) -> ProjectionSpec:
+    """The LoRA factor of ``host`` whose TP reduction crosses ranks, on the host's tree.
+
+    A row-parallel host's ``lora_A [rank, in]`` is split along ``in`` with the host, so
+    ``x @ A.T`` is a row-parallel product over the host's input. A column-parallel host's
+    ``lora_B [out, rank]`` is split along ``out`` with the host, so the input gradient of
+    ``h @ B.T`` reduces over the host's output. Either way the reduced dimension is the host's,
+    and so are its canonical shards. The pair's other factor is replicated.
+    """
+
+    if type(rank) is not int or rank < 1:
+        raise CanonicalTreeError(f"LoRA rank must be a positive integer, got {rank!r}")
+    host.validate()
+    if host.kind == ROW_PARALLEL:
+        spec = ProjectionSpec(f"{host.name}.lora_A", ROW_PARALLEL, host.in_features, rank)
+    else:
+        spec = ProjectionSpec(f"{host.name}.lora_B", COLUMN_PARALLEL, rank, host.out_features)
+    spec.validate()
+    return spec
+
+
+def muse_lora_a_projection(name: str, rank: int) -> ProjectionSpec:
+    """``lora_A`` of a frozen row-parallel host: ``self_attn.o_proj`` (K = 4,096, shards of
+    512) or ``mlp.down_proj`` (K = 19,968, shards of 2,496)."""
+
+    host = muse_projection(name)
+    if host.kind != ROW_PARALLEL:
+        raise CanonicalTreeError(f"{name} is column-parallel; its lora_A is replicated")
+    return lora_projection(host, rank)
 
 
 # --------------------------------------------------------------------------------------------
@@ -673,6 +706,8 @@ __all__ = [
     "default_tree_linear",
     "fixed_leaf_tree_linear",
     "leaves_per_rank",
+    "lora_projection",
+    "muse_lora_a_projection",
     "muse_projection",
     "owned_leaves",
     "reference_tree_linear",

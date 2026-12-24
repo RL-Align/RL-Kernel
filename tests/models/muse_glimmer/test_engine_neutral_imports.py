@@ -35,7 +35,8 @@ def _imports(path: Path):
 
 def test_no_engine_imports_in_source():
     files = sorted(ROOT.rglob("*.py"))
-    assert {"model.py", "paged.py", "head.py", "serving.py"} <= {f.name for f in files}
+    names = {f.name for f in files}
+    assert {"model.py", "paged.py", "head.py", "serving.py", "lora.py"} <= names
     bad = [
         f"{path.relative_to(ROOT)}: {name}"
         for path in files
@@ -50,6 +51,7 @@ def test_importing_the_model_loads_no_engine():
         "import sys\n"
         "import rl_engine.models.muse_glimmer.model, rl_engine.models.muse_glimmer.paged\n"
         "import rl_engine.models.muse_glimmer.head, rl_engine.models.muse_glimmer.serving\n"
+        "import rl_engine.models.muse_glimmer.lora\n"
         f"print(sorted(m for m in sys.modules if m.split('.')[0] in {ENGINES!r}))\n"
     )
     out = subprocess.run(

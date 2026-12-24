@@ -13,6 +13,9 @@ over paged KV) are loops over it, so training and rollout run the same operator 
                -> F1 post-ff + residual + input_layernorm(i + 1)   (last layer: post-ff + add)
     final norm -> MuseHead (selected log-probability / sampling logits)
 
+With adapters (``lora.py``), each targeted projection adds its strict unmerged LoRA delta once;
+the attention output gate, ``lm_head`` and the embeddings are never adapted.
+
 Every operator is reached through ``rl_engine.ops`` with an explicit backend (``"cuda"``,
 ``"triton"`` or the CPU-capable ``"reference"``); nothing falls back. Because each strict
 operator is batch- and layout-invariant, a token's bytes do not depend on whether it was
@@ -27,7 +30,8 @@ is the seam for the TP canonical-tree work, which raises until it lands.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, cast
@@ -44,6 +48,8 @@ from rl_engine.models.muse_glimmer.loader import (
     layer_cut_note,
     open_weight_source,
 )
+from rl_engine.models.muse_glimmer.lora import PROFILE as LORA_PROFILE
+from rl_engine.models.muse_glimmer.lora import LoraFactors, MuseLayerLora, MuseLora, lora_delta
 from rl_engine.models.muse_glimmer.paged import MuseLayerKV, MuseStepKV, MuseStepLayout
 from rl_engine.models.muse_glimmer.weight_sync import (
     muse_glimmer_shard_specs,
@@ -212,6 +218,18 @@ class MuseConfig:
             max_context=min(v.max_position_embeddings, MAX_CONTEXT),
         )
 
+    def schema_config(self) -> dict[str, int]:
+        """The loaded layers' dimensions, as ``text_weight_schema`` and the ShardSpecs read them."""
+        return {
+            "num_hidden_layers": self.num_layers,
+            "hidden_size": self.hidden,
+            "intermediate_size": self.intermediate,
+            "num_attention_heads": self.q_heads,
+            "num_key_value_heads": self.kv_heads,
+            "head_dim": self.head_dim,
+            "vocab_size": self.vocab,
+        }
+
 
 @dataclass(frozen=True)
 class TPContext:
@@ -324,15 +342,7 @@ class MuseWeights:
             getter: Callable[[str], Tensor] = get.__getitem__
         else:
             getter = get
-        text = {
-            "num_hidden_layers": config.num_layers,
-            "hidden_size": config.hidden,
-            "intermediate_size": config.intermediate,
-            "num_attention_heads": config.q_heads,
-            "num_key_value_heads": config.kv_heads,
-            "head_dim": config.head_dim,
-            "vocab_size": config.vocab,
-        }
+        text = config.schema_config()
         schema = text_weight_schema(text)
         specs = muse_glimmer_shard_specs(text) if tp.world > 1 else None
 
@@ -475,23 +485,43 @@ class MuseKernels:
         return cls(config=config, backend=cast(Backend, backend), cos=cos, sin=sin)
 
 
-def _linear(x: Tensor, weight: Tensor, backend: Backend) -> Tensor:
-    """[G] seam: every projection, and where a fused LoRA GEMM will attach."""
-    return fixed_leaf_linear(x, weight, backend=backend)
+def _linear(
+    x: Tensor,
+    weight: Tensor,
+    backend: Backend,
+    lora: LoraFactors | None = None,
+    tp: TPContext = TP1,
+) -> Tensor:
+    """[G] seam: every projection. A configured adapter adds its delta once; a fused base +
+    LoRA GEMM replaces this whole call."""
+    y = fixed_leaf_linear(x, weight, backend=backend)
+    if lora is None:
+        return y
+    return lora_delta(x, lora.a, lora.b, lora.scale, tp, lora.spec, backend=backend, base=y)
+
+
+def _factors(lora_i: MuseLayerLora | None, target: str) -> LoraFactors | None:
+    return None if lora_i is None else lora_i.get(target)
 
 
 # Each helper below is one fusion group: the unit a fused SM90 kernel replaces whole.
 
 
 def attention_inputs(
-    w_i: MuseLayerWeights, u: Tensor, positions: Tensor, kernels: MuseKernels
+    w_i: MuseLayerWeights,
+    u: Tensor,
+    positions: Tensor,
+    kernels: MuseKernels,
+    lora_i: MuseLayerLora | None = None,
+    tp: TPContext = TP1,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """q/k/v/gate projections, then F2 qk-norm, q scale and RoPE (sliding layers only)."""
+    """q/k/v/gate projections (q/k/v adapted), then F2 qk-norm, q scale and RoPE (sliding
+    layers only). The attention output gate is never adapted."""
     be, d = kernels.backend, kernels.config.head_dim
     t = u.shape[0]
-    q = _linear(u, w_i.q_proj, be).view(t, -1, d)
-    k = _linear(u, w_i.k_proj, be).view(t, -1, d)
-    v = _linear(u, w_i.v_proj, be).view(t, -1, d)
+    q = _linear(u, w_i.q_proj, be, _factors(lora_i, "self_attn.q_proj"), tp).view(t, -1, d)
+    k = _linear(u, w_i.k_proj, be, _factors(lora_i, "self_attn.k_proj"), tp).view(t, -1, d)
+    v = _linear(u, w_i.v_proj, be, _factors(lora_i, "self_attn.v_proj"), tp).view(t, -1, d)
     gate = _linear(u, w_i.gate_proj, be)
     if w_i.kind == SLIDING_ATTENTION:
         q, k = qknorm_scaled_rope(
@@ -529,12 +559,14 @@ def project_add_norm(
     post_weight: Tensor,
     pre_weight: Tensor | None,
     kernels: MuseKernels,
+    lora: LoraFactors | None = None,
+    tp: TPContext = TP1,
 ) -> MuseHidden:
-    """o or down projection, F1 post-norm + residual add + the next pre-norm.
+    """o or down projection (with its adapter), F1 post-norm + residual add + the next pre-norm.
 
     ``pre_weight=None`` (after the last layer) only post-norms and adds."""
     cfg, be = kernels.config, kernels.backend
-    y = _linear(x, weight, be)
+    y = _linear(x, weight, be, lora, tp)
     if pre_weight is None:
         return MuseHidden(post_norm_residual(y, residual, post_weight, eps=cfg.post_eps), None)
     residual, normed = fused_add_norm(
@@ -549,10 +581,19 @@ def project_add_norm(
     return MuseHidden(residual, normed)
 
 
-def gated_mlp(w_i: MuseLayerWeights, u: Tensor, kernels: MuseKernels) -> Tensor:
-    """gate/up projections and F5 SwiGLU (the down projection closes the layer)."""
+def gated_mlp(
+    w_i: MuseLayerWeights,
+    u: Tensor,
+    kernels: MuseKernels,
+    lora_i: MuseLayerLora | None = None,
+    tp: TPContext = TP1,
+) -> Tensor:
+    """gate/up projections (with adapters) and F5 SwiGLU (the down projection closes the
+    layer)."""
     be = kernels.backend
-    return swiglu(_linear(u, w_i.mlp_gate_proj, be), _linear(u, w_i.mlp_up_proj, be), backend=be)
+    gate = _linear(u, w_i.mlp_gate_proj, be, _factors(lora_i, "mlp.gate_proj"), tp)
+    up = _linear(u, w_i.mlp_up_proj, be, _factors(lora_i, "mlp.up_proj"), tp)
+    return swiglu(gate, up, backend=be)
 
 
 def decoder_layer(
@@ -561,7 +602,7 @@ def decoder_layer(
     layout: MuseStepLayout,
     tp: TPContext,
     kv: MuseLayerKV | None = None,
-    lora_i: Any = None,
+    lora_i: MuseLayerLora | None = None,
     *,
     kernels: MuseKernels,
 ) -> MuseHidden:
@@ -569,14 +610,15 @@ def decoder_layer(
 
     ``kv=None`` is the training layout (packed whole sequences, autograd); with ``kv`` the new
     tokens' K/V are written to the paged cache and attention reads it (no autograd).
-    ``lora_i`` is the hook for the strict LoRA adapters of the next stage.
+    ``lora_i`` holds this layer's adapters (inputs, see ``lora.py``); every configured target
+    adds its delta, ``B == 0`` included.
     """
     _require_tp1(tp)
-    if lora_i is not None:
-        raise NotImplementedError("strict LoRA adapters are not wired into the L1 model yet")
+    if lora_i is not None and not isinstance(lora_i, MuseLayerLora):
+        raise TypeError(f"lora_i must be a MuseLayerLora or None, got {type(lora_i).__name__}")
     if x.normed is None:
         raise ValueError("this layer follows the last layer; there is no normed input")
-    q, k, v, gate = attention_inputs(w_i, x.normed, layout.positions, kernels)
+    q, k, v, gate = attention_inputs(w_i, x.normed, layout.positions, kernels, lora_i, tp)
     attn = gated_attention(w_i.kind, q, k, v, gate, layout, kv, kernels)
     mid = project_add_norm(
         attn,
@@ -585,15 +627,19 @@ def decoder_layer(
         w_i.post_attention_layernorm,
         w_i.pre_feedforward_layernorm,
         kernels,
+        _factors(lora_i, "self_attn.o_proj"),
+        tp,
     )
     assert mid.normed is not None
     return project_add_norm(
-        gated_mlp(w_i, mid.normed, kernels),
+        gated_mlp(w_i, mid.normed, kernels, lora_i, tp),
         w_i.mlp_down_proj,
         mid.residual,
         w_i.post_feedforward_layernorm,
         w_i.next_input_layernorm,
         kernels,
+        _factors(lora_i, "mlp.down_proj"),
+        tp,
     )
 
 
@@ -617,6 +663,20 @@ def _check_layout(weights: MuseWeights, input_ids: Tensor, layout: MuseStepLayou
         raise ValueError(f"sequence exceeds the certified context {weights.config.max_context}")
 
 
+LayerLora = MuseLora | Sequence[MuseLayerLora | None]
+
+
+def _check_lora(weights: MuseWeights, lora: LayerLora | None) -> None:
+    if lora is None:
+        return
+    if len(lora) != len(weights.layers):
+        raise ValueError("need one MuseLayerLora (or None) per loaded layer")
+    if isinstance(lora, MuseLora):
+        place = (0, 1) if lora.tp is None else (lora.tp.rank, lora.tp.world)
+        if place != (weights.tp.rank, weights.tp.world):
+            raise ValueError("adapters and weights are on different TP ranks")
+
+
 def _layer_outputs(w_i, residual, normed, layout, tp, lora_i, kernels):
     return tuple(
         decoder_layer(w_i, MuseHidden(residual, normed), layout, tp, None, lora_i, kernels=kernels)
@@ -630,15 +690,17 @@ def forward_train(
     *,
     kernels: MuseKernels,
     recompute: bool = False,
-    lora: Sequence[Any] | None = None,
+    lora: LayerLora | None = None,
 ) -> Tensor:
     """Final-normed BF16 hidden ``[T, hidden]`` of packed whole sequences, with autograd.
 
     ``recompute`` re-runs each layer in backward (non-reentrant activation checkpointing).
+    ``lora`` gives each layer's adapters (a :class:`MuseLora` or one entry per layer).
     """
     if not layout.training:
         raise ValueError("training layouts pack whole sequences from position 0")
     _check_layout(weights, input_ids, layout)
+    _check_lora(weights, lora)
     x = embed(weights, input_ids)
     for i, w_i in enumerate(weights.layers):
         lora_i = None if lora is None else lora[i]
@@ -669,6 +731,7 @@ def forward_paged(
     kv: MuseStepKV | Sequence[MuseLayerKV],
     *,
     kernels: MuseKernels,
+    lora: LayerLora | None = None,
 ) -> Tensor:
     """Final-normed BF16 hidden of one prefill / chunked-prefill / decode step over paged KV.
 
@@ -679,17 +742,18 @@ def forward_paged(
     positions on every sliding layer, so this step is not CUDA-graph capturable.
     """
     _check_layout(weights, input_ids, layout)
+    _check_lora(weights, lora)
     if isinstance(kv, MuseStepKV):
         if tuple(kv.layer_types) != weights.config.layer_types:
             raise ValueError("KV caches do not match the loaded layers")
         with kv.open(layout, backend=kernels.backend) as layer_kv:
-            return _paged_layers(weights, input_ids, layout, layer_kv, kernels)
+            return _paged_layers(weights, input_ids, layout, layer_kv, kernels, lora)
     layer_kv = list(kv)
     if len(layer_kv) != len(weights.layers):
         raise ValueError("need one MuseLayerKV per loaded layer")
     if any(not isinstance(kv_i, MuseLayerKV) or kv_i.metadata is None for kv_i in layer_kv):
         raise ValueError("each MuseLayerKV needs its open paged_attention_step metadata")
-    return _paged_layers(weights, input_ids, layout, layer_kv, kernels)
+    return _paged_layers(weights, input_ids, layout, layer_kv, kernels, lora)
 
 
 def _paged_layers(
@@ -698,15 +762,25 @@ def _paged_layers(
     layout: MuseStepLayout,
     layer_kv: Sequence[MuseLayerKV],
     kernels: MuseKernels,
+    lora: LayerLora | None,
 ) -> Tensor:
     x = embed(weights, input_ids)
-    for w_i, kv_i in zip(weights.layers, layer_kv, strict=True):
-        x = decoder_layer(w_i, x, layout, weights.tp, kv_i, kernels=kernels)
+    for i, (w_i, kv_i) in enumerate(zip(weights.layers, layer_kv, strict=True)):
+        lora_i = None if lora is None else lora[i]
+        x = decoder_layer(w_i, x, layout, weights.tp, kv_i, lora_i, kernels=kernels)
     return final_norm(x.residual, weights.norm, eps=weights.config.rms_eps)
 
 
+_INSTALLED: Any = object()
+
+
 class MuseModel:
-    """Weights, kernels and head bound together; the object engine adapters hold."""
+    """Weights, kernels and head bound together; the object engine adapters hold.
+
+    ``lora`` holds the installed adapters (the rollout's slots, see ``lora.install_adapters``);
+    the forwards use them unless given ``lora=`` (a trainer's own parameters, or ``None``).
+    Inside :meth:`disable_adapter` every forward runs the base model.
+    """
 
     def __init__(
         self,
@@ -725,14 +799,83 @@ class MuseModel:
             weights.config, backend, device=device, rope_length=rope_length
         )
         self.head = MuseHead(weights, backend=logprob_backend or backend)
+        self.lora: MuseLora | None = None
+        self._adapters_disabled = False
 
-    def forward_train(self, input_ids: Tensor, layout: MuseStepLayout, **kw) -> Tensor:
-        return forward_train(self.weights, input_ids, layout, kernels=self.kernels, **kw)
+    def _lora(self, lora: Any) -> LayerLora | None:
+        if self._adapters_disabled:
+            return None
+        return self.lora if lora is _INSTALLED else lora
+
+    @contextmanager
+    def disable_adapter(self) -> Iterator[None]:
+        """The base model (verl's reference policy under LoRA) for the forwards inside."""
+        saved, self._adapters_disabled = self._adapters_disabled, True
+        try:
+            yield
+        finally:
+            self._adapters_disabled = saved
+
+    def forward_train(
+        self, input_ids: Tensor, layout: MuseStepLayout, *, lora: Any = _INSTALLED, **kw
+    ) -> Tensor:
+        return forward_train(
+            self.weights, input_ids, layout, kernels=self.kernels, lora=self._lora(lora), **kw
+        )
 
     def forward_paged(
-        self, input_ids: Tensor, layout: MuseStepLayout, kv: MuseStepKV | Sequence[MuseLayerKV]
+        self,
+        input_ids: Tensor,
+        layout: MuseStepLayout,
+        kv: MuseStepKV | Sequence[MuseLayerKV],
+        *,
+        lora: Any = _INSTALLED,
     ) -> Tensor:
-        return forward_paged(self.weights, input_ids, layout, kv, kernels=self.kernels)
+        return forward_paged(
+            self.weights, input_ids, layout, kv, kernels=self.kernels, lora=self._lora(lora)
+        )
+
+    def readback_installed_lora_adapters(self) -> list[dict[str, Any]]:
+        """``StrictWeightInstallAdapter`` readback: the installed adapters' target, rank and
+        scaling (none when no adapters are installed)."""
+        return [] if self.lora is None else self.lora.readback()
+
+    @property
+    def kernel_ids(self) -> tuple[str, ...]:
+        """The strict kernel set a forward-evidence record names (the same on both sides)."""
+        head = "softcap_linear_logp" if self.weights.tp.world == 1 else "vocab_parallel_logp"
+        return (
+            f"muse_glimmer.l1[{self.kernels.backend}]",
+            f"muse_glimmer.head.{head}[{self.head.backend}]",
+            f"muse_glimmer.lora.{LORA_PROFILE}",
+        )
+
+    def forward_evidence(
+        self, *, side: str, engine: str, mode: str, rows: int, **fields: Any
+    ) -> dict[str, Any]:
+        """An ``rlk.muse.forward_evidence.v1`` record of one forward of this model. It is fallback
+        free by construction (every operator runs on the explicit backend or raises); the
+        installed adapters' digest and weight version are the defaults (``None`` once
+        disabled)."""
+        from rl_engine.integrations.common.logprob_gate import forward_evidence
+
+        active = self._lora(_INSTALLED)
+        if isinstance(active, MuseLora):
+            fields.setdefault("adapter_sha256", active.sha256)
+            fields.setdefault("weight_version", active.weight_version)
+        return forward_evidence(
+            side=side,
+            engine=engine,
+            mode=mode,
+            variant=self.config.variant.name,
+            rows=rows,
+            layers=len(self.weights.layers),
+            kernel_ids=self.kernel_ids,
+            fallback_free=True,
+            tp_rank=self.weights.tp.rank,
+            tp_world=self.weights.tp.world,
+            **fields,
+        )
 
     def selected_logprob(self, hidden: Tensor, target_ids: Tensor) -> Tensor:
         return self.head.selected_logprob(hidden, target_ids)
