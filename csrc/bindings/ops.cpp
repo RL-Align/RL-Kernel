@@ -54,6 +54,15 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
     double output_multiplier,
     double softcap,
     bool partials_only, bool save_projection);
+// Overlay (kernel/lmhead-logp a944346a, forward only): TMA + WGMMA softcap LM-head forward.
+std::vector<torch::Tensor> fused_softcap_linear_logp_wgmma_sm90_forward(
+    torch::Tensor hidden,
+    torch::Tensor weight,
+    torch::Tensor target,
+    torch::optional<torch::Tensor> bias,
+    double output_multiplier,
+    double softcap,
+    bool partials_only, bool save_projection);
 std::vector<torch::Tensor> merge_softcap_linear_logp_sm90(
     torch::Tensor part_max, torch::Tensor part_sum, torch::Tensor part_zt);
 std::vector<torch::Tensor> fused_linear_logp_sm90_backward(torch::Tensor grad_logp,
@@ -283,6 +292,20 @@ torch::Tensor det_gemm_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt, boo
 torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_db(torch::Tensor a, torch::Tensor dc);
 torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc, bool fixed_leaf_tree);
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+// seg8_fp32_sm90.v1 GEMM (csrc/cuda/gemm/seg8_gemm_sm90.cu)
+bool seg8_gemm_sm90_compiled();
+torch::Tensor seg8_gemm_sm90(torch::Tensor a, torch::Tensor w, int64_t segments, int64_t per_cta,
+                             bool out_fp32, int64_t cluster_n, int64_t max_ctas);
+torch::Tensor seg8_gemm_probe_sm90(torch::Tensor a, torch::Tensor w, int64_t segments);
+// res_f1: F1 (residual + post/pre norm) consumer of the seg8 o_proj / down GEMMs
+// (csrc/cuda/gemm/seg8_res_f1_sm90.cu)
+bool seg8_res_f1_sm90_compiled();
+std::vector<torch::Tensor> seg8_res_f1_persist_sm90(std::vector<torch::Tensor> src,
+                                                    torch::Tensor residual, torch::Tensor post_w,
+                                                    torch::Tensor pre_w, double post_eps,
+                                                    double pre_eps);
+#endif
 // SiLU / SwiGLU Declarations (elementwise activation, general CUDA)
 torch::Tensor silu_forward_cuda(torch::Tensor x);
 torch::Tensor silu_backward_cuda(torch::Tensor dy, torch::Tensor x);
@@ -686,6 +709,18 @@ torch::Tensor gated_attention_check_pages(torch::Tensor cu, torch::Tensor lens,
                                           torch::Tensor table, int64_t pages);
 void gated_attention_write_kv_cache(torch::Tensor k, torch::Tensor v, torch::Tensor k_cache,
                                     torch::Tensor v_cache, torch::Tensor slot_mapping);
+// Muse overlay op gated_attn (kernel loop commit 6ceb637ed), same signatures.
+std::vector<torch::Tensor> gated_attention_ov_attn_forward(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
+    torch::Tensor cu_seqlens_q, torch::Tensor seqlen_k, torch::optional<torch::Tensor> kv_start,
+    torch::optional<torch::Tensor> block_table, torch::optional<torch::Tensor> seq_of_token,
+    int64_t max_seqlen_q, int64_t max_seqlen_k, bool split, bool save_aux, double scale_log2,
+    double log2e, bool local);
+std::vector<torch::Tensor> gated_attention_ov_attn_backward(
+    torch::Tensor dy, torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
+    torch::Tensor ob, torch::Tensor lse, torch::Tensor cu_seqlens, int64_t max_seqlen,
+    double scale_log2, double sm_scale, double log2e, bool local);
+std::string gated_attention_ov_attn_build_id();
 #endif
 
 #if !defined(USE_ROCM)
@@ -1019,6 +1054,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("hidden"), py::arg("weight"), py::arg("target"),
           py::arg("bias") = py::none(), py::arg("output_multiplier"), py::arg("softcap"),
           py::arg("partials_only") = false, py::arg("save_projection") = false);
+    m.def("fused_softcap_linear_logp_wgmma_sm90", &fused_softcap_linear_logp_wgmma_sm90_forward,
+          "Muse softcap LM-head selected log-prob forward on TMA + WGMMA, SM90; same canonical "
+          "128-tile partials and arithmetic as fused_softcap_linear_logp_sm90 (bias-free)",
+          py::arg("hidden"), py::arg("weight"), py::arg("target"),
+          py::arg("bias") = py::none(), py::arg("output_multiplier"), py::arg("softcap"),
+          py::arg("partials_only") = false, py::arg("save_projection") = false);
     m.def("merge_softcap_linear_logp_sm90", &merge_softcap_linear_logp_sm90,
           "Merge Muse softcap FP32 partials in ascending global vocabulary order");
     m.def("linear_logp_probs_bf16_forward", &linear_logp_probs_bf16_forward,
@@ -1228,6 +1269,23 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &det_gemm_db_transposed,
         "Batch-invariant deterministic GEMM backward in canonical [N,K] layout",
         py::arg("a"), py::arg("dc"), py::arg("fixed_leaf_tree") = false);
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    m.def("seg8_gemm_sm90_compiled", &seg8_gemm_sm90_compiled,
+          "Whether the extension contains the seg8_fp32_sm90.v1 GEMM");
+    m.def("seg8_gemm_sm90", &seg8_gemm_sm90,
+          "seg8_fp32_sm90.v1: a[M,K] @ w[N,K]^T over fixed K segments, FP32 canonical tree",
+          py::arg("a"), py::arg("w"), py::arg("segments"), py::arg("per_cta"),
+          py::arg("out_fp32"), py::arg("cluster_n") = 0, py::arg("max_ctas") = 0);
+    m.def("seg8_gemm_probe_sm90", &seg8_gemm_probe_sm90,
+          "seg8_fp32_sm90.v1 probe: FP32 segment partials [segments, M, N] (simulated reference)",
+          py::arg("a"), py::arg("w"), py::arg("segments"));
+    m.def("seg8_res_f1_sm90_compiled", &seg8_res_f1_sm90_compiled,
+          "Whether the extension contains the seg8 res_f1 (residual + F1 norm) consumer");
+    m.def("seg8_res_f1_persist_sm90", &seg8_res_f1_persist_sm90,
+          "res_f1: [BF16 hidden] or FP32 rank roots -> (residual_out, pre_normed), F1 bytes",
+          py::arg("src"), py::arg("residual"), py::arg("post_w"), py::arg("pre_w"),
+          py::arg("post_eps"), py::arg("pre_eps"));
+#endif
     // registry RMSNorm
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
     m.def("rmsnorm_backward_dx", &rmsnorm_backward_dx, "Batch-invariant RMSNorm backward dx CUDA");
@@ -1298,6 +1356,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Pack query offsets, KV lengths and per-sequence page validation flags");
     m.def("gated_attention_write_kv_cache", &gated_attention_write_kv_cache,
           "Copy K/V rows into the paged cache by slot");
+    // Muse overlay op gated_attn: selected only by rl_engine/ops/muse_overlay.py.
+    m.def("gated_attention_ov_attn_forward", &gated_attention_ov_attn_forward,
+          "Overlay gated_attn (6ceb637ed) strict gated attention forward (y, O_b, lse2)");
+    m.def("gated_attention_ov_attn_backward", &gated_attention_ov_attn_backward,
+          "Overlay gated_attn (6ceb637ed) strict gated attention backward (dq, dk, dv, dgate)");
+    m.def("gated_attention_ov_attn_build_id", &gated_attention_ov_attn_build_id,
+          "Overlay gated_attn build identity (commit; sm90a)");
 #endif
     // Deterministic standard-softmax attention (issue #147)
     m.def(
