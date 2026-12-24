@@ -5,8 +5,10 @@ MUSE_GLIMMER_1_5_30B_PATH to the pinned snapshots (SM90 for the CUDA LM head).
 
 A layer cut of the real checkpoint runs train == chunked prefill == decode bitwise on the
 strict CUDA kernels and matches the FP64 oracle (and transformers' MuseGlimmer, when the
-installed transformers has it) within a tolerance; the layer-cut tool round-trips and is
-labelled not for closeout. Run with ``-s`` to see the measured errors."""
+installed transformers has it) within a tolerance; with strict LoRA, the trainer's FP32
+masters under autograd equal the installed BF16 adapters in chunked prefill and decode, and
+``B == 0`` is the base model; the layer-cut tool round-trips and is labelled not for closeout.
+Run with ``-s`` to see the measured errors."""
 
 from __future__ import annotations
 
@@ -17,7 +19,16 @@ from pathlib import Path
 import pytest
 import torch
 
+from rl_engine.integrations.common.logprob_gate import check_forward_evidence, compare_logprobs
 from rl_engine.models.muse_glimmer.loader import INDEX_FILE, PROVENANCE_FILE, truncated_text_config
+from rl_engine.models.muse_glimmer.lora import (
+    MuseLora,
+    MuseLoraConfig,
+    adapter_sha256,
+    export_adapters,
+    init_adapters,
+    install_adapters,
+)
 from rl_engine.models.muse_glimmer.model import MuseModel, MuseWeights
 from rl_engine.models.muse_glimmer.paged import MuseStepLayout
 from rl_engine.models.muse_glimmer.workload import load_manifest, text_weight_schema
@@ -56,6 +67,64 @@ def test_real_layer_cut_train_equals_paged(variant):
     got = run_chunks(model, pool, ["a"], {"a": ids}, [{"a": c} for c in chunks])["a"]
     assert torch.equal(got, train)
     assert torch.equal(model.selected_logprob(got[:-1], ids[1:].cuda()), want)
+
+
+@pytest.mark.parametrize("variant", ["1.0", "1.5"])
+def test_real_layer_cut_lora_trainer_equals_rollout(variant):
+    path = _snapshot(variant)
+    weights = MuseWeights.from_checkpoint(path, variant, layers=LAYERS, device="cuda")
+    model = MuseModel(weights, backend="cuda")
+    cfg = MuseLoraConfig()
+    n = 4700
+    ids = tokens(n, weights.config.vocab, seed=3)
+    layout = MuseStepLayout.from_lens([n], device="cuda")
+    chunks = [512, 1000, 600, 455, 1, 1, 1, 30, 2100]  # the 512 / 2048 edges and decodes
+    with torch.no_grad():
+        base = model.forward_train(ids.cuda(), layout, lora=None)
+    for b_std in (0.0, 0.02):
+        logical = init_adapters(weights.config, cfg, seed=7, device="cuda")
+        g = torch.Generator().manual_seed(8)
+        for name, t in logical.items():
+            if name.endswith("lora_B.weight") and b_std:
+                t.copy_(torch.randn(t.shape, generator=g) * b_std)
+        masters = {k: t.requires_grad_(True) for k, t in logical.items()}
+        lora = MuseLora.from_tensors(masters, weights.config, cfg)
+        train = model.forward_train(ids.cuda(), layout, lora=lora)
+        train_logp = model.selected_logprob(train[:-1], ids[1:].cuda())
+        grads = torch.autograd.grad(train_logp.sum(), list(masters.values()))
+        assert all(torch.isfinite(x).all() for x in grads), b_std
+        train, train_logp = train.detach(), train_logp.detach()
+        assert torch.equal(train, base) == (b_std == 0.0), b_std  # B == 0 is the base model
+        exported = export_adapters(lora)
+        install_adapters(model, exported, cfg, weight_version=1)
+        try:
+            pool = model.new_kv_pool({"sliding_attention": 400, "full_attention": 400})
+            pool.add("a")
+            got = run_chunks(model, pool, ["a"], {"a": ids}, [{"a": c} for c in chunks])["a"]
+            assert torch.equal(got.view(torch.int16), train.view(torch.int16)), b_std
+            gate = compare_logprobs(train_logp, model.selected_logprob(got[:-1], ids[1:].cuda()))
+            assert gate.passed and gate.tokens == n - 1, (b_std, gate.as_dict())
+            records = [
+                model.forward_evidence(
+                    side="trainer",
+                    engine="layer-cut",
+                    mode="train",
+                    rows=n,
+                    lora=lora,
+                    adapter_sha256=adapter_sha256(exported),
+                    weight_version=1,
+                ),
+                model.forward_evidence(
+                    side="rollout", engine="layer-cut", mode="chunked_prefill", rows=n
+                ),
+            ]
+            verdict = check_forward_evidence(records, expected_layers=LAYERS)
+            assert verdict["status"] == "PASS", verdict["problems"]
+            assert records[0]["variant"] == variant
+        finally:
+            model.lora = None
+        del masters, lora, grads, exported
+    torch.cuda.empty_cache()
 
 
 @pytest.mark.parametrize("variant", ["1.0", "1.5"])
