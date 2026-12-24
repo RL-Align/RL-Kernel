@@ -237,7 +237,11 @@ def test_h5_refusals():
     hooks.patch_logit_processors(m)
     h = torch.zeros(1, 1, 4, dtype=torch.bfloat16)
     with pytest.raises(hooks.HookError, match="entropy"):
-        m._torch_log_probs_and_entropy(h, **_score_kw(with_entropy=True))
+        m._torch_log_probs_and_entropy(h, **_score_kw(with_entropy=True))  # grad enabled: a loss term
+    with pytest.raises(hooks.HookError, match="entropy"), torch.no_grad():
+        m._torch_log_probs_and_entropy(h, **_score_kw(with_entropy=True, entropy_requires_grad=True))
+    with torch.no_grad():  # Miles' forward-only pass asks for the logged entropy metric: omitted, logprobs strict
+        assert set(m._torch_log_probs_and_entropy(h, **_score_kw(with_entropy=True))) == {"log_probs"}
     with pytest.raises(hooks.HookError, match="BF16"):
         m._torch_log_probs_and_entropy(h.float(), **_score_kw())
     with pytest.raises(hooks.HookError, match="sampling mask"):

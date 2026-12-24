@@ -376,10 +376,15 @@ def patch_hf_weight_iterator(module: Any) -> None:
 
 
 # ----------------------------------------------------------------------------- H5
-def _check_scoring(args: Any, *, with_entropy: bool) -> None:
+def _check_scoring(args: Any, *, with_entropy: bool, entropy_requires_grad: bool) -> None:
+    import torch
+
     if _arg(args, "true_on_policy_mode") or _arg(args, "rollout_temperature") != 1.0:
         raise HookError("strict scoring: temperature 1 without true-on-policy mode only")
-    if with_entropy:
+    # Miles' forward-only scoring pass always asks for entropy as a logged metric
+    # (torch_native/actor.py:349-354 keeps it only "if 'entropy' in result"); the strict head returns the
+    # selected logprob only, so that metric is omitted. Entropy that reaches a loss (grad) is refused.
+    if with_entropy and (entropy_requires_grad or torch.is_grad_enabled()):
         raise HookError("strict scoring computes no entropy (entropy_coef 0, no observe_training_entropy)")
     if _arg(args, "loss_type") == "score_centering":
         raise HookError("strict scoring: score centering is unsupported")
@@ -402,7 +407,7 @@ def strict_packed_log_probs(
     microbatch's response rows in one head call, split back per sample ([I] ``_fused_packed``)."""
     import torch
 
-    _check_scoring(args, with_entropy=with_entropy)
+    _check_scoring(args, with_entropy=with_entropy, entropy_requires_grad=entropy_requires_grad)
     if rollout_sampling_mask is not None:
         raise HookError("strict scoring: no sampling mask")
     if logit_processors.get_parallel_state().tp.size != 1:
