@@ -42,10 +42,10 @@ DRY_RUN=1 STAGE=ab_10step ARM=both KV_FP4=on \
 ## Status
 
 - **Validated on SM90 H20:** `QW4-01` checkpoint SHA-256 verification, 40-layer BF16 vLLM
-  weight load & VRAM sizing on `TP=2` (`33.59 GiB/GPU` weights, `17.08 GiB/GPU` KV cache @ `0.55`
-  util, zero expert quantization), and A/B contract harness unit tests.
-- **Blocked/Pending:** 40-layer `nvfp4` vs `auto` teacher-forced logprob diff (blocked in
-  vLLM `0.35.0rc1` by missing `cutlass` when `VLLM_BATCH_INVARIANT=0` and unsupported
-  `PLE_SHORT_CONV_ATTN` when `VLLM_BATCH_INVARIANT=1`; see
-  `reports/experiments/qwen4-e2e-cuda-bf16-h20.md`), plus full 1/10/200-step `verl + VeOmni`
-  Path A and Path B strict zero-mismatch A/B GRPO runs.
+  weight load & VRAM sizing on `TP=2` (`33.59 GiB/GPU` weights, `17.08–17.19 GiB/GPU` KV cache @
+  `0.55` util, zero expert quantization), full 40-layer BF16 `nvfp4` vs `auto` teacher-forced
+  vLLM probe on `aic-n02` (`73/73` mismatch, `max_abs_diff=2.7320`, `k3_kl=0.0553`, all finite),
+  and A/B contract harness unit tests.
+- **Blocked/Pending:** strict `VLLM_BATCH_INVARIANT=1` rollout (`PLE_SHORT_CONV_ATTN` unsupported
+  in vLLM `0.35.0rc1`; see `reports/experiments/qwen4-e2e-cuda-bf16-h20.md`), plus full
+  1/10/200-step `verl + VeOmni` Path A and Path B strict zero-mismatch A/B GRPO runs.
