@@ -59,7 +59,10 @@ class _Fp32LinearFn(torch.autograd.Function):
         )
         record_backward(
             "fp32_io_adapters",
-            kernel_id="rl_engine.backends.shared.triton.model_specific.magi2.fp32_io_adapters._fp32_ieee_gemm_kernel",
+            kernel_id=(
+                "rl_engine.backends.shared.triton.model_specific.magi2"
+                ".fp32_io_adapters._fp32_ieee_gemm_kernel"
+            ),
             impl="ieee_fp32_linear_2stage_bias_bwd",
             family="cuda",
         )
@@ -83,7 +86,10 @@ class _Fp32RMSNormBias1Fn(torch.autograd.Function):
         dx, dw = triton_ops.rmsnorm_bias1_bwd(x_c, w_c, dy, rstd, need_dw=need_w)
         record_backward(
             "fp32_io_adapters",
-            kernel_id="rl_engine.backends.shared.triton.model_specific.magi2.fp32_io_adapters._rmsnorm_bias1_bwd_rows_kernel",
+            kernel_id=(
+                "rl_engine.backends.shared.triton.model_specific.magi2"
+                ".fp32_io_adapters._rmsnorm_bias1_bwd_rows_kernel"
+            ),
             impl="tiled_fp32_rmsnorm_bias1_bwd",
             family="cuda",
         )
