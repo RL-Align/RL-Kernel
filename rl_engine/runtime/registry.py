@@ -247,7 +247,7 @@ _SINGLE_GPU_TP1 = {
 
 
 _ASCEND_TRAINING_CHIP_FAMILIES = ("ascend_910b", "ascend_910c", "ascend_c310")
-_ASCEND_TASK30_VALIDATION_STATUS = "schema_and_cpu_verified_pending_910b_task30_live_run"
+_ASCEND_TASK30_VALIDATION_STATUS = "verified_910b2c_single_npu"
 _ASCEND_ALL_PHASES = ("train", "prefill", "decode", "verify")
 _ASCEND_FWD_BWD = ("forward", "forward_backward")
 _ASCEND_SINGLE_CARD_TOPOLOGIES = {

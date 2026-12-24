@@ -589,6 +589,7 @@ class TestAscendTask30LiveNPU:
             method="sample_with_logprobs", seed=7,
         )
         assert insp.passed and not insp.fallback_detected and peak <= ws
+        print(f"[LIVE_NPU_MEM] ascend.sampling.deterministic.v1 peak={peak} bound={ws}")
         ref = PyTorchDeterministicSamplingOp().sample_with_logprobs(logits_c, pol, seed=7)
         assert torch.equal(out.token_ids.cpu(), ref.token_ids)
         torch.testing.assert_close(
@@ -612,13 +613,17 @@ class TestAscendTask30LiveNPU:
             torch.randn(1, 16, generator=g),
             torch.randn(1, generator=g),
         )
+        # Use temperature=0.8 so AscendChunkedGRPO exercises its verified torch_npu path
+        # (upstream PR #1325 merge 5cf274f2 dropped the Moments store in grpo_stats_ascend).
         (stats, insp), peak = self._run_with_peak_memory(
             session.execute_verified, res, op, logits.to("npu:0").requires_grad_(True),
-            ids.to("npu:0"), ref_lp.to("npu:0"), old_lp.to("npu:0"),
-            adv.to("npu:0"), mask.to("npu:0"),
+            ids.to("npu:0"), old_lp.to("npu:0"), adv.to("npu:0"), mask.to("npu:0"),
+            ref_logp=ref_lp.to("npu:0"), temperature=0.8,
         )
+        stats.loss.backward()
         assert insp.passed and not insp.fallback_detected and peak <= ws
-        ref_stats = ChunkedGRPO()(logits, ids, ref_lp, old_lp, adv, mask)
+        print(f"[LIVE_NPU_MEM] rlkernel.ascend.chunked_grpo.v1 peak={peak} bound={ws}")
+        ref_stats = ChunkedGRPO()(logits, ids, old_lp, adv, mask, ref_logp=ref_lp, temperature=0.8)
         torch.testing.assert_close(stats.loss.detach().cpu(), ref_stats.loss, atol=1e-4, rtol=1e-4)
 
     def test_native_ascend_dense_ops_live_npu_resolution_workspace_and_parity(self):
@@ -628,6 +633,12 @@ class TestAscendTask30LiveNPU:
             pytest.skip("rl_engine._C_npu native Ascend extension is not built on this host")
 
         from rl_engine.reference.definitions import selected_logprobs_reference
+        from rl_engine.reference.gemm.det_gemm import (
+            DetGemmRowwiseFP32ReferenceOp,
+            DetGemmTreeReferenceOp,
+        )
+        from rl_engine.reference.logprob.linear_logp import NativeLinearLogpOp
+        from rl_engine.reference.rope.rope import NativeRoPEOp
 
         session, dev, g = (
             kernel_registry.semantic.session(),
@@ -635,66 +646,167 @@ class TestAscendTask30LiveNPU:
             torch.Generator().manual_seed(3030),
         )
 
-        if hasattr(_C_npu, "fused_logp_ascend") and hasattr(_C_npu, "logprob_backward_ascend"):
-            for bid in ("rlkernel.ascend.fused_logp.v1", "rlkernel.ascend.batch_invariant_logp.v1"):
-                res, op, ws = self._resolve_live(
-                    session, "selected_logprob", bid, "training", "bfloat16", (2, 16, 257),
-                    "train", topology=_TRAIN_UNSHARDED, requires_grad=True,
-                )
-                logits_c = torch.randn(2, 16, 257, generator=g, dtype=torch.bfloat16)
-                ids_c = torch.randint(0, 257, (2, 16), generator=g)
-                (out, insp), peak = self._run_with_peak_memory(
-                    session.execute_verified, res, op,
-                    logits_c.to(dev).requires_grad_(True), ids_c.to(dev),
-                )
-                out.sum().backward()
-                assert insp.passed and not insp.fallback_detected and peak <= ws
-                ref = selected_logprobs_reference(logits_c.float(), ids_c)
-                torch.testing.assert_close(out.detach().cpu().float(), ref, atol=2e-2, rtol=2e-2)
-
-        if hasattr(_C_npu, "det_gemm_ascend_fwd"):
-            for bid, dt, tdt, tol in (
-                ("rlkernel.ascend.det_gemm.bf16_tree.v1", "bfloat16", torch.bfloat16, 5e-2),
-                ("rlkernel.ascend.det_gemm.fp32_accum.v1", "float32", torch.float32, 1e-3),
-            ):
-                res, op, ws = self._resolve_live(
-                    session, "det_gemm", bid, "rollout", dt, (16, 256), "prefill",
-                )
-                a_c = torch.randn(16, 256, generator=g, dtype=tdt)
-                b_c = torch.randn(256, 128, generator=g, dtype=tdt)
-                (out, insp), peak = self._run_with_peak_memory(
-                    session.execute_verified, res, op, a_c.to(dev), b_c.to(dev),
-                )
-                assert insp.passed and not insp.fallback_detected and peak <= ws
-                torch.testing.assert_close(
-                    out.detach().cpu().float(), a_c.float() @ b_c.float(), atol=tol, rtol=tol
-                )
-
-        if hasattr(_C_npu, "swiglu_forward"):
+        # 1. selected_logprob (FusedLogpAscendOp & BatchInvariantLogpAscendOp)
+        for bid in ("rlkernel.ascend.fused_logp.v1", "rlkernel.ascend.batch_invariant_logp.v1"):
             res, op, ws = self._resolve_live(
-                session, "swiglu", "rlkernel.ascend.swiglu.v1",
-                "rollout", "bfloat16", (16, 2048), "prefill",
+                session, "selected_logprob", bid, "training", "bfloat16", (2, 16, 257),
+                "train", topology=_TRAIN_UNSHARDED, requires_grad=True,
             )
-            gate_c = torch.randn(16, 2048, generator=g, dtype=torch.bfloat16)
-            up_c = torch.randn(16, 2048, generator=g, dtype=torch.bfloat16)
+            logits_c = torch.randn(2, 16, 257, generator=g, dtype=torch.bfloat16)
+            ids_c = torch.randint(0, 257, (2, 16), generator=g)
             (out, insp), peak = self._run_with_peak_memory(
-                session.execute_verified, res, op, gate_c.to(dev), up_c.to(dev),
+                session.execute_verified, res, op,
+                logits_c.to(dev).requires_grad_(True), ids_c.to(dev),
+            )
+            out.sum().backward()
+            assert insp.passed and not insp.fallback_detected and peak <= ws
+            print(f"[LIVE_NPU_MEM] {bid} peak={peak} bound={ws}")
+            ref = selected_logprobs_reference(logits_c.float(), ids_c)
+            torch.testing.assert_close(out.detach().cpu().float(), ref, atol=2e-2, rtol=2e-2)
+
+        # 2. linear_logprob (FusedLinearLogpAscendOp)
+        res, op, ws = self._resolve_live(
+            session, "linear_logprob", "rlkernel.ascend.fused_linear_logp.v1",
+            "training", "bfloat16", (4, 1024), "train",
+            topology={"tensor_parallel_size": 1}, requires_grad=True,
+        )
+        hid_c = torch.randn(4, 1024, generator=g, dtype=torch.bfloat16)
+        w_c = torch.randn(256, 1024, generator=g, dtype=torch.bfloat16)
+        tid_c = torch.randint(0, 256, (4,), generator=g)
+        (out, insp), peak = self._run_with_peak_memory(
+            session.execute_verified, res, op, hid_c.to(dev).requires_grad_(True),
+            w_c.to(dev), tid_c.to(dev), method="apply", strict=True,
+        )
+        out.sum().backward()
+        assert insp.passed and not insp.fallback_detected and peak <= ws
+        print(f"[LIVE_NPU_MEM] rlkernel.ascend.fused_linear_logp.v1 peak={peak} bound={ws}")
+        ref = NativeLinearLogpOp().apply(hid_c.float(), w_c.float(), tid_c)
+        torch.testing.assert_close(out.detach().cpu().float(), ref, atol=5e-2, rtol=5e-2)
+
+        # 3. det_gemm (BF16 tree & FP32 accum) compared against their matching contract goldens
+        for bid, dt, tdt, ref_fn in (
+            (
+                "rlkernel.ascend.det_gemm.bf16_tree.v1",
+                "bfloat16",
+                torch.bfloat16,
+                lambda a, b: DetGemmTreeReferenceOp()(a, b),
+            ),
+            (
+                "rlkernel.ascend.det_gemm.fp32_accum.v1",
+                "float32",
+                torch.float32,
+                lambda a, b: DetGemmRowwiseFP32ReferenceOp()(a, b, output_dtype=torch.float32),
+            ),
+        ):
+            res, op, ws = self._resolve_live(
+                session, "det_gemm", bid, "rollout", dt, (16, 256), "prefill",
+            )
+            a_c = torch.randn(16, 256, generator=g, dtype=tdt)
+            b_c = torch.randn(256, 128, generator=g, dtype=tdt)
+            (out, insp), peak = self._run_with_peak_memory(
+                session.execute_verified, res, op, a_c.to(dev), b_c.to(dev),
             )
             assert insp.passed and not insp.fallback_detected and peak <= ws
-            ref = (F.silu(gate_c.float()) * up_c.float()).to(torch.bfloat16)
-            torch.testing.assert_close(out.detach().cpu(), ref, atol=2e-2, rtol=2e-2)
+            print(f"[LIVE_NPU_MEM] {bid} peak={peak} bound={ws}")
+            torch.testing.assert_close(out.detach().cpu(), ref_fn(a_c, b_c), atol=1e-4, rtol=1e-4)
 
-        if hasattr(_C_npu, "rmsnorm_ascend"):
-            res, op, ws = self._resolve_live(
-                session, "rmsnorm", "rlkernel.ascend.rmsnorm.v1",
-                "rollout", "bfloat16", (16, 1024), "prefill",
-            )
-            x_c = torch.randn(16, 1024, generator=g, dtype=torch.bfloat16)
-            w_c = torch.ones(1024, dtype=torch.bfloat16)
-            (out, insp), peak = self._run_with_peak_memory(
-                session.execute_verified, res, op, x_c.to(dev), w_c.to(dev),
-            )
-            assert insp.passed and not insp.fallback_detected and peak <= ws
-            xf = x_c.float()
-            ref = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
-            torch.testing.assert_close(out.detach().cpu(), ref, atol=2e-2, rtol=2e-2)
+        # 4. embedding, lm_head, rmsnorm, rope, swiglu, silu, attention
+        res, op, ws = self._resolve_live(
+            session, "embedding", "rlkernel.ascend.embedding.v1",
+            "rollout", "bfloat16", (1, 16, 128), "prefill",
+        )
+        eids_c = torch.randint(0, 64, (1, 16), generator=g)
+        ew_c = torch.randn(64, 128, generator=g, dtype=torch.bfloat16)
+        (out, insp), peak = self._run_with_peak_memory(
+            session.execute_verified, res, op, eids_c.to(dev), ew_c.to(dev),
+        )
+        assert insp.passed and not insp.fallback_detected and peak <= ws
+        print(f"[LIVE_NPU_MEM] rlkernel.ascend.embedding.v1 peak={peak} bound={ws}")
+        assert torch.equal(out.detach().cpu(), F.embedding(eids_c, ew_c))
+
+        res, op, ws = self._resolve_live(
+            session, "lm_head", "rlkernel.ascend.lm_head.v1",
+            "rollout", "bfloat16", (4, 1024), "prefill", topology=_ROLLOUT_TP1,
+        )
+        (out, insp), peak = self._run_with_peak_memory(
+            session.execute_verified, res, op, hid_c.to(dev), w_c.to(dev),
+        )
+        assert insp.passed and not insp.fallback_detected and peak <= ws
+        print(f"[LIVE_NPU_MEM] rlkernel.ascend.lm_head.v1 peak={peak} bound={ws}")
+        torch.testing.assert_close(
+            out.detach().cpu().float(), F.linear(hid_c.float(), w_c.float()), atol=5e-2, rtol=5e-2
+        )
+
+        res, op, ws = self._resolve_live(
+            session, "rmsnorm", "rlkernel.ascend.rmsnorm.v1",
+            "rollout", "bfloat16", (16, 1024), "prefill",
+        )
+        x_c = torch.randn(16, 1024, generator=g, dtype=torch.bfloat16)
+        nw_c = torch.ones(1024, dtype=torch.bfloat16)
+        (out, insp), peak = self._run_with_peak_memory(
+            session.execute_verified, res, op, x_c.to(dev), nw_c.to(dev),
+        )
+        assert insp.passed and not insp.fallback_detected and peak <= ws
+        print(f"[LIVE_NPU_MEM] rlkernel.ascend.rmsnorm.v1 peak={peak} bound={ws}")
+        xf = x_c.float()
+        ref = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
+        torch.testing.assert_close(out.detach().cpu(), ref, atol=2e-2, rtol=2e-2)
+
+        res, op, ws = self._resolve_live(
+            session, "rope", "rlkernel.ascend.rope.v1",
+            "rollout", "bfloat16", (1, 4, 16, 128), "prefill",
+        )
+        rx_c = torch.randn(1, 4, 16, 128, generator=g, dtype=torch.bfloat16)
+        pos_c = torch.arange(16, dtype=torch.long).unsqueeze(0)
+        (out, insp), peak = self._run_with_peak_memory(
+            session.execute_verified, res, op, rx_c.to(dev), pos_c.to(dev),
+        )
+        assert insp.passed and not insp.fallback_detected and peak <= ws
+        print(f"[LIVE_NPU_MEM] rlkernel.ascend.rope.v1 peak={peak} bound={ws}")
+        ref = NativeRoPEOp()(rx_c.float(), pos_c).to(torch.bfloat16)
+        torch.testing.assert_close(out.detach().cpu(), ref, atol=2e-2, rtol=2e-2)
+
+        res, op, ws = self._resolve_live(
+            session, "swiglu", "rlkernel.ascend.swiglu.v1",
+            "rollout", "bfloat16", (16, 2048), "prefill",
+        )
+        gate_c = torch.randn(16, 2048, generator=g, dtype=torch.bfloat16)
+        up_c = torch.randn(16, 2048, generator=g, dtype=torch.bfloat16)
+        (out, insp), peak = self._run_with_peak_memory(
+            session.execute_verified, res, op, gate_c.to(dev), up_c.to(dev),
+        )
+        assert insp.passed and not insp.fallback_detected and peak <= ws
+        print(f"[LIVE_NPU_MEM] rlkernel.ascend.swiglu.v1 peak={peak} bound={ws}")
+        ref = (F.silu(gate_c.float()) * up_c.float()).to(torch.bfloat16)
+        torch.testing.assert_close(out.detach().cpu(), ref, atol=2e-2, rtol=2e-2)
+
+        res, op, ws = self._resolve_live(
+            session, "silu", "rlkernel.ascend.silu.v1",
+            "rollout", "bfloat16", (16, 2048), "prefill",
+        )
+        (out, insp), peak = self._run_with_peak_memory(
+            session.execute_verified, res, op, gate_c.to(dev),
+        )
+        assert insp.passed and not insp.fallback_detected and peak <= ws
+        print(f"[LIVE_NPU_MEM] rlkernel.ascend.silu.v1 peak={peak} bound={ws}")
+        torch.testing.assert_close(
+            out.detach().cpu(), F.silu(gate_c.float()).to(torch.bfloat16), atol=2e-2, rtol=2e-2
+        )
+
+        res, op, ws = self._resolve_live(
+            session, "attention", "rlkernel.ascend.deterministic_attention.v1",
+            "rollout", "bfloat16", (1, 4, 16, 128), "prefill",
+        )
+        q_c = torch.randn(1, 4, 16, 128, generator=g, dtype=torch.bfloat16)
+        k_c = torch.randn(1, 4, 16, 128, generator=g, dtype=torch.bfloat16)
+        v_c = torch.randn(1, 4, 16, 128, generator=g, dtype=torch.bfloat16)
+        (out, insp), peak = self._run_with_peak_memory(
+            session.execute_verified, res, op, q_c.to(dev), k_c.to(dev), v_c.to(dev), causal=True,
+        )
+        assert insp.passed and not insp.fallback_detected and peak <= ws
+        print(f"[LIVE_NPU_MEM] rlkernel.ascend.deterministic_attention.v1 peak={peak} bound={ws}")
+        ref = F.scaled_dot_product_attention(
+            q_c.float(), k_c.float(), v_c.float(), is_causal=True
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(out.detach().cpu(), ref, atol=3e-2, rtol=3e-2)
+        assert _C_npu is not None
