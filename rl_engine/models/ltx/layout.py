@@ -5,10 +5,12 @@
 
 Reference: ``VideoLatentPatchifier``, ``AudioPatchifier``, ``get_pixel_coords`` and
 ``VideoLatentTools`` from Lightricks/LTX-2 at c3a7efb18256cba2d76cc32f5b47811d7c9ad642
-(Apache-2.0 code), with patch size 1.
+(Apache-2.0 code), with patch size 1. Only the released settings are covered: causal positions
+from frame 0, without the reference's ``shift``, ``is_causal=False`` or ``causal_fix=False``.
 
-Packing never changes a value or a dtype, and it may return a view of its input. A mask or a
-first-frame marker is packed with the function of its stream, as a latent with one channel.
+Packing and unpacking never change a value or a dtype, and may return a view of the input. A
+mask or a first-frame marker is packed with the function of its stream, as a latent with one
+channel.
 """
 
 from __future__ import annotations
@@ -20,6 +22,9 @@ import torch
 
 # Pixel frames, pixel rows and pixel columns per latent cell.
 VIDEO_STRIDES = (8, 32, 32)
+
+VIDEO_CHANNELS = 128
+VIDEO_MASK_CHANNELS = 1
 
 AUDIO_CHANNELS_AND_MEL_BINS = (8, 16)
 AUDIO_MASK_CHANNELS_AND_MEL_BINS = (1, 1)
@@ -44,6 +49,16 @@ def _check_shape(shape: Sequence[int], axes: str) -> None:
     )
 
 
+def _check_video_shape(shape: Sequence[int]) -> None:
+    _check_shape(shape, "BCFHW")
+    # Frames first or channels last would also pack, into tokens of the wrong width.
+    _require(
+        shape[1] in (VIDEO_CHANNELS, VIDEO_MASK_CHANNELS),
+        f"video must have {VIDEO_CHANNELS} channels, or {VIDEO_MASK_CHANNELS} for a mask, "
+        f"got {shape[1]} in {tuple(shape)}",
+    )
+
+
 def _check_audio_shape(shape: Sequence[int]) -> None:
     _check_shape(shape, "BCTM")
     # Swapped sizes, 16 x 8, also pack to width 128, so no later check would find them.
@@ -62,17 +77,22 @@ def _check_tokens(tokens: torch.Tensor, expected: tuple[int, int, int]) -> None:
 
 
 def pack_video(latent: torch.Tensor) -> torch.Tensor:
-    """Pack ``[B, C, F, H, W]`` into ``[B, F*H*W, C]``. Width changes fastest, then height."""
-    _check_shape(latent.shape, "BCFHW")
+    """Pack ``[B, C, F, H, W]`` into ``[B, F*H*W, C]``. Width changes fastest, then height.
+
+    Exchanged F, H and W cannot be detected here, in ``unpack_video`` or in ``video_positions``:
+    every order is a valid grid. The caller must keep them in this order.
+    """
+    _check_video_shape(latent.shape)
     return latent.flatten(2).transpose(1, 2)
 
 
 def unpack_video(tokens: torch.Tensor, shape: Sequence[int]) -> torch.Tensor:
     """Undo ``pack_video``. ``shape`` is the unpacked ``(B, C, F, H, W)``.
 
-    Take it from a real latent: exchanged height and width give the same number of tokens.
+    Take it from the latent that was packed. Extra tokens are rejected, but padding that
+    ``shape`` already counts looks like any other cell.
     """
-    _check_shape(shape, "BCFHW")
+    _check_video_shape(shape)
     batch, channels, *grid = shape
     _check_tokens(tokens, (batch, math.prod(grid), channels))
     return tokens.transpose(1, 2).unflatten(2, grid)
@@ -85,7 +105,7 @@ def pack_audio(latent: torch.Tensor) -> torch.Tensor:
 
 
 def unpack_audio(tokens: torch.Tensor, shape: Sequence[int]) -> torch.Tensor:
-    """Undo ``pack_audio``. ``shape`` is the unpacked ``(B, C, T, M)``."""
+    """Undo ``pack_audio``. ``shape`` is the unpacked ``(B, C, T, M)``, as for ``unpack_video``."""
     _check_audio_shape(shape)
     batch, channels, frames, mel_bins = shape
     _check_tokens(tokens, (batch, frames, channels * mel_bins))
@@ -114,11 +134,13 @@ def video_positions(
     recorded input of the ledger, so a replay or a training call must use the recorded tensor or
     compute it on the same kind of device. Otherwise its digest does not match.
     """
-    _check_shape(shape, "BCFHW")
-    # A tensor takes another division path on CUDA, which can give other bits.
+    _check_video_shape(shape)
+    _require(device is not None, "device must be given, because the bits depend on it")
+    # A tensor takes another division path on CUDA, which can give other bits. The range excludes
+    # a frame duration such as 1/24, and rates that overflow or vanish in FP32.
     _require(
-        isinstance(fps, (int, float)) and not isinstance(fps, bool) and 0 < fps < math.inf,
-        f"fps must be a finite positive Python number, got {fps!r}",
+        isinstance(fps, (int, float)) and not isinstance(fps, bool) and 1 <= fps <= 1000,
+        f"fps must be a Python number from 1 to 1000, got {fps!r}",
     )
     batch, _, *grid = shape
     frame, row, column = (torch.arange(n, device=device) for n in grid)
@@ -140,6 +162,7 @@ def audio_positions(shape: Sequence[int], *, device: torch.device | str) -> torc
     the recorded tensor, or compute it on the same kind of device.
     """
     _check_audio_shape(shape)
+    _require(device is not None, "device must be given, because the bits depend on it")
     frame = torch.arange(shape[2], dtype=torch.float32, device=device)
     mel_frames = _causal_bounds(frame, MEL_FRAMES_PER_LATENT)
     # Two steps, as in the reference: one factor of 0.01 would round differently.

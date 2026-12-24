@@ -204,6 +204,17 @@ def test_packing_matches_index_oracle_and_inverts(grid, make):
         assert _first_difference(unpack(tokens, unpacked.shape), unpacked) is None
 
 
+def test_packing_keeps_the_gradient():
+    for shape, pack, unpack in (
+        (VIDEO, pack_video, unpack_video),
+        (AUDIO, pack_audio, unpack_audio),
+    ):
+        latent = torch.zeros(shape, requires_grad=True)
+        weight = _numbered(shape).float()
+        (unpack(pack(latent), shape) * weight).sum().backward()
+        assert torch.equal(latent.grad, weight)
+
+
 def test_row_order_of_released_grid_literals():
     video, audio = map(_numbered, GRIDS["released"])
     cells = {0: (0, 0, 0), 1: (0, 0, 1), 24: (0, 1, 0), 384: (1, 0, 0), 6143: (15, 15, 23)}
@@ -252,23 +263,40 @@ def test_cuda_positions_are_within_one_ulp_of_oracle(grid):
     ):
         assert actual.device == device
         assert (actual.dtype, actual.shape) == (expected.dtype, expected.shape)
-        assert (_bits(actual.cpu()) - _bits(expected)).abs().max() <= 1
+        # In int32 the difference between x and -x overflows and would count as below 1.
+        assert (_bits(actual.cpu()).long() - _bits(expected).long()).abs().max() <= 1
 
 
 VIDEO, AUDIO = GRIDS["reduced"]
 REJECTED = {
     "video-rank": lambda: pack_video(torch.zeros(VIDEO[1:])),
     "video-empty": lambda: pack_video(torch.zeros(2, 128, 0, 8, 12)),
+    # Without a channel check, both pack to a plausible [2, 49152, 16].
+    "video-frames-first": lambda: pack_video(torch.zeros(2, 16, 128, 16, 24)),
+    "video-channels-last": lambda: pack_video(torch.zeros(2, 16, 16, 24, 128)),
+    "video-mask-frames-first": lambda: pack_video(torch.zeros(2, 7, 1, 8, 12)),
     "audio-rank": lambda: pack_audio(torch.zeros(AUDIO[1:])),
     "audio-swapped": lambda: pack_audio(torch.zeros(2, 16, 51, 8)),
     # 672 and 51 tokens fit; one more would be padding.
     "video-padded": lambda: unpack_video(torch.zeros(2, 673, 128), VIDEO),
     "video-short": lambda: unpack_video(torch.zeros(2, 671, 128), VIDEO),
+    "video-token-width": lambda: unpack_video(torch.zeros(2, 672, 127), VIDEO),
+    "video-token-batch": lambda: unpack_video(torch.zeros(1, 672, 128), VIDEO),
+    "video-unpack-channels": lambda: unpack_video(torch.zeros(2, 672, 16), (2, 16, 7, 8, 12)),
     "audio-padded": lambda: unpack_audio(torch.zeros(2, 52, 128), AUDIO),
     "unpack-swapped": lambda: unpack_audio(torch.zeros(2, 51, 128), (2, 16, 51, 8)),
     "video-positions-rank": lambda: video_positions(VIDEO[1:], 24.0, device=CPU),
+    "video-positions-frames-first": lambda: video_positions((2, 7, 128, 8, 12), 24.0, device=CPU),
+    "video-positions-no-device": lambda: video_positions(VIDEO, 24.0, device=None),
+    "audio-positions-no-device": lambda: audio_positions(AUDIO, device=None),
     "audio-positions-empty": lambda: audio_positions((2, 8, 0, 16), device=CPU),
     "fps-zero": lambda: video_positions(VIDEO, 0.0, device=CPU),
+    "fps-negative": lambda: video_positions(VIDEO, -24.0, device=CPU),
+    "fps-bool": lambda: video_positions(VIDEO, True, device=CPU),
+    "fps-frame-duration": lambda: video_positions(VIDEO, 1 / 24, device=CPU),
+    # In FP32 this would make every time zero.
+    "fps-too-large": lambda: video_positions(VIDEO, 1e39, device=CPU),
+    "fps-infinite": lambda: video_positions(VIDEO, float("inf"), device=CPU),
     "fps-nan": lambda: video_positions(VIDEO, float("nan"), device=CPU),
     # A tensor would take the other division path on CUDA.
     "fps-tensor": lambda: video_positions(VIDEO, torch.tensor(24.0), device=CPU),
