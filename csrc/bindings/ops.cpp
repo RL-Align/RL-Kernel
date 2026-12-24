@@ -283,6 +283,13 @@ torch::Tensor det_gemm_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt, boo
 torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_db(torch::Tensor a, torch::Tensor dc);
 torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc, bool fixed_leaf_tree);
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+// seg8_fp32_sm90.v1 GEMM (csrc/cuda/gemm/seg8_gemm_sm90.cu)
+bool seg8_gemm_sm90_compiled();
+torch::Tensor seg8_gemm_sm90(torch::Tensor a, torch::Tensor w, int64_t segments, int64_t per_cta,
+                             bool out_fp32);
+torch::Tensor seg8_gemm_probe_sm90(torch::Tensor a, torch::Tensor w, int64_t segments);
+#endif
 // SiLU / SwiGLU Declarations (elementwise activation, general CUDA)
 torch::Tensor silu_forward_cuda(torch::Tensor x);
 torch::Tensor silu_backward_cuda(torch::Tensor dy, torch::Tensor x);
@@ -1228,6 +1235,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &det_gemm_db_transposed,
         "Batch-invariant deterministic GEMM backward in canonical [N,K] layout",
         py::arg("a"), py::arg("dc"), py::arg("fixed_leaf_tree") = false);
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    m.def("seg8_gemm_sm90_compiled", &seg8_gemm_sm90_compiled,
+          "Whether the extension contains the seg8_fp32_sm90.v1 GEMM");
+    m.def("seg8_gemm_sm90", &seg8_gemm_sm90,
+          "seg8_fp32_sm90.v1: a[M,K] @ w[N,K]^T over fixed K segments, FP32 canonical tree",
+          py::arg("a"), py::arg("w"), py::arg("segments"), py::arg("per_cta"),
+          py::arg("out_fp32"));
+    m.def("seg8_gemm_probe_sm90", &seg8_gemm_probe_sm90,
+          "seg8_fp32_sm90.v1 probe: FP32 segment partials [segments, M, N] (simulated reference)",
+          py::arg("a"), py::arg("w"), py::arg("segments"));
+#endif
     // registry RMSNorm
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
     m.def("rmsnorm_backward_dx", &rmsnorm_backward_dx, "Batch-invariant RMSNorm backward dx CUDA");
