@@ -217,15 +217,34 @@ def glm54_final_norm_lm_head_logp(
         raise ValueError(f"hidden_states must be on CUDA, got {hidden_states.device}")
     if hidden_states.ndim != 2:
         raise ValueError(f"hidden_states must be 2-D [T, H], got {tuple(hidden_states.shape)}")
+    if hidden_states.dtype != torch.bfloat16:
+        raise TypeError(f"hidden_states must be bfloat16, got {hidden_states.dtype}")
     if norm_weight.shape != (hidden_states.shape[1],):
         raise ValueError(
             f"norm_weight shape {tuple(norm_weight.shape)} != ({hidden_states.shape[1]},)"
         )
+    if norm_weight.dtype != torch.bfloat16:
+        raise TypeError(f"norm_weight must be bfloat16, got {norm_weight.dtype}")
     if lm_head_weight.ndim != 2 or lm_head_weight.shape[1] != hidden_states.shape[1]:
         raise ValueError(
             f"lm_head_weight must be [V_local, {hidden_states.shape[1]}], "
             f"got {tuple(lm_head_weight.shape)}"
         )
+    if lm_head_weight.dtype != torch.bfloat16:
+        raise TypeError(f"lm_head_weight must be bfloat16, got {lm_head_weight.dtype}")
+    if target_ids.shape != (hidden_states.shape[0],):
+        raise ValueError(
+            f"target_ids shape {tuple(target_ids.shape)} != ({hidden_states.shape[0]},)"
+        )
+    if target_ids.requires_grad:
+        raise ValueError("target_ids must not require grad")
+    for name, tensor in (
+        ("norm_weight", norm_weight),
+        ("lm_head_weight", lm_head_weight),
+        ("target_ids", target_ids),
+    ):
+        if tensor.device != hidden_states.device:
+            raise ValueError(f"{name} is on {tensor.device}, expected {hidden_states.device}")
 
     use_sm90 = _sm90_det_gemm_ready(hidden_states.device)
     if not use_sm90 and not _TRITON_AVAILABLE:
