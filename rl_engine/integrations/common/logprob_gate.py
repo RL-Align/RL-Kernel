@@ -439,7 +439,8 @@ def check_markers(
     problems: list[str] = []
     seen = []
     for i, rec in enumerate(records):
-        if not isinstance(rec, Mapping) or set(rec) != set(_MARKER_FIELDS) or rec.get("schema") != MARKER_SCHEMA:
+        # required fields present (extra descriptive keys, e.g. T's ``lora``/``layers``, are allowed)
+        if not isinstance(rec, Mapping) or not set(_MARKER_FIELDS) <= set(rec) or rec.get("schema") != MARKER_SCHEMA:
             problems.append(f"marker {i}: not a {MARKER_SCHEMA} record")
             continue
         seen.append(rec)
