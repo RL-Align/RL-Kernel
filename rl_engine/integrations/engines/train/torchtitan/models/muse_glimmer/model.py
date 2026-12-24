@@ -233,6 +233,10 @@ class MuseTitanMlp(Module):
 class MuseTitanBlock(Module):
     """One decoder layer's parameters; forward = L1 ``decoder_layer`` over them."""
 
+    # torchtitan's apply_fsdp_to_decoder reads ``block.feed_forward`` to find MoE experts
+    # ([TT] torchtitan/distributed/fsdp.py:373); a strict Muse layer has none.
+    feed_forward = None
+
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
         index: int

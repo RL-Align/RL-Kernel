@@ -373,8 +373,64 @@ def main(argv=None) -> int:
         r.update(tokens=tokens, strict_fwd_ms=fm, strict_fwd_bwd_ms=sm, fwd_tok_s=tokens / fm * 1e3,
                  step_tok_s=tokens / sm * 1e3, fwd_all=fl, step_all=sl,
                  peak_mem_gb=torch.cuda.max_memory_allocated() / 2**30)
+        try:
+            del ref  # free the L1 copy before the native model
+            torch.cuda.empty_cache()
+            nat = native_perf(cfg, LENS, ids, pos, rows, targets)
+            r.update(nat)
+            r["fwd_strict_over_native_time"] = fm / nat["native_fwd_ms"]
+            r["step_strict_over_native_time"] = sm / nat["native_fwd_bwd_ms"]
+        except Exception as exc:  # noqa: BLE001 - reported verbatim
+            import traceback
+
+            r["native_error"] = f"{type(exc).__name__}: {exc}"
+            r["native_traceback"] = traceback.format_exc()[-2000:]
         report["rungs"]["perf"] = r
-        log(f"perf: {json.dumps(r)}")
+        log(f"perf: {json.dumps({k: v for k, v in r.items() if k != 'native_traceback'})}")
+
+    if "fsdp" in rungs:
+        # FSDP2 at world 1, wrapped like torchtitan's apply_fsdp_to_decoder (per block,
+        # [norm, lm_head], tok_embeddings, root; bf16 params, fp32 reduce): the DTensor /
+        # unshard paths of the strict forward give the same bits as the plain module
+        r = {}
+        try:
+            import torch.distributed as dist
+            from torch.distributed.device_mesh import init_device_mesh
+            from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+            if not dist.is_initialized():
+                os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+                os.environ.setdefault("MASTER_PORT", str(29500 + os.getpid() % 1000))
+                dist.init_process_group("nccl", rank=0, world_size=1)
+            mesh = init_device_mesh("cuda", (1,), mesh_dim_names=("dp_shard",))
+            mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+            with torch.no_grad():
+                before, _ = titan_logprob(model, ids, pos, rows, targets)
+            fully_shard(model.tok_embeddings, mesh=mesh, mp_policy=mp)
+            fully_shard([model.norm, model.lm_head], mesh=mesh, mp_policy=mp)
+            for block in model.layers.values():
+                fully_shard(block, mesh=mesh, mp_policy=mp)
+            fully_shard(model, mesh=mesh, mp_policy=mp)
+            with torch.no_grad():
+                after, _ = titan_logprob(model, ids, pos, rows, targets)
+            r["fsdp_vs_plain"] = gate(after, before)
+            model.zero_grad(set_to_none=True)
+            lp, _ = titan_logprob(model, bids if "bids" in dir() else ids, bpos if "bpos" in dir() else pos,
+                                  brows if "brows" in dir() else rows, btg if "btg" in dir() else targets)
+            lp.sum().backward()
+            grads = [p.grad for n, p in model.named_parameters() if ".lora_" in n]
+            r["lora_grads_present"] = sum(g is not None for g in grads)
+            r["lora_params"] = len(grads)
+            r["status"] = "PASS" if (r["fsdp_vs_plain"]["status"] == "PASS"
+                                     and r["lora_grads_present"] == len(grads)) else "FAIL"
+        except Exception as exc:  # noqa: BLE001 - reported verbatim
+            import traceback
+
+            r["status"] = "FAIL"
+            r["error"] = f"{type(exc).__name__}: {exc}"
+            r["traceback"] = traceback.format_exc()[-3000:]
+        report["rungs"]["fsdp"] = r
+        log(f"fsdp: {json.dumps({k: v for k, v in r.items() if k != 'traceback'})}")
 
     report["finished"] = time.strftime("%FT%TZ", time.gmtime())
     path = out / f"{name}-report.json"
@@ -382,6 +438,71 @@ def main(argv=None) -> int:
     statuses = {k: v.get("status") for k, v in report["rungs"].items()}
     log(f"REPORT {path} statuses={statuses}")
     return 0 if all(s in ("PASS", None) for s in statuses.values()) else 1
+
+
+def native_perf(cfg, lens, ids, pos, rows, targets, rank=32, alpha=64.0) -> dict:
+    """Native torchtitan 45e33cd4 ``muse_glimmer`` (fused wqkv/w13, varlen attention) at the
+    cut's shape, random BF16 base, torchtitan LoRATransform rank 32 on every linear except the
+    head/embedding; logprob = FP32 log_softmax of its own soft-capped lm_head, in row chunks."""
+    from torchtitan.config.transform import LoRATransform
+    from torchtitan.config.transform.apply import transform_model_config_
+    from torchtitan.models.common.linear import Linear
+    from torchtitan.models.muse_glimmer import flavors
+
+    tc = flavors._muse_glimmer_config(
+        dim=cfg.hidden, n_layers=cfg.num_layers, n_heads=cfg.q_heads, n_kv_heads=cfg.kv_heads,
+        head_dim=cfg.head_dim, vocab_size=cfg.vocab, max_context_length=8192,
+        window_pattern=[2048, 2048, 2048, 0], output_multiplier=cfg.output_multiplier,
+        attn_backend="varlen", enable_sp=False,
+    )
+    targets_fqn = sorted(
+        fqn for fqn, _, _, _ in tc.traverse(Linear.Config)
+        if fqn.startswith("layers.") and "gate" not in fqn.rsplit(".", 1)[-1]
+    )
+    tc = transform_model_config_(tc, [LoRATransform(rank=rank, alpha=alpha, target_modules=targets_fqn)])
+    saved = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        with torch.device("meta"):
+            model = tc.build()
+    finally:
+        torch.set_default_dtype(saved)
+    model.to_empty(device="cuda")
+    with torch.no_grad():
+        model.init_weights(buffer_device=torch.device("cuda"))
+    for n, p in model.named_parameters():
+        p.requires_grad_(".lora_" in n)
+    model._skip_lm_head = True
+    tok, posc = ids[None].cuda(), pos[None].cuda()
+    meta = model._get_attention_metadata(positions=posc)
+    rows_c, tg_c = rows.cuda(), targets.cuda()
+    adv = torch.randn(rows.numel(), generator=torch.Generator().manual_seed(9)).cuda()
+
+    def logprob():
+        h = model(tok, posc, meta)[0].index_select(0, rows_c)
+        out = []
+        for lo in range(0, h.shape[0], 2048):
+            z = model.lm_head(h[lo: lo + 2048]).float()
+            out.append(torch.log_softmax(z, -1).gather(1, tg_c[lo: lo + 2048, None])[:, 0])
+        return torch.cat(out)
+
+    def fwd():
+        with torch.no_grad():
+            logprob()
+
+    def step():
+        model.zero_grad(set_to_none=True)
+        (-(logprob() * adv).sum()).backward()
+
+    fwd()
+    step()
+    torch.cuda.synchronize()
+    fm, fl = cuda_time(fwd)
+    sm, sl = cuda_time(step)
+    n = int(ids.numel())
+    return dict(native_fwd_ms=fm, native_fwd_bwd_ms=sm, native_fwd_tok_s=n / fm * 1e3,
+                native_step_tok_s=n / sm * 1e3, native_fwd_all=fl, native_step_all=sl,
+                lora_targets=len(targets_fqn))
 
 
 def getattr_hf(ref, name):
