@@ -27,7 +27,7 @@ from rl_engine.integrations.common.linear_logp import (
     clear_rollout_linear_logp_context,
     publish_rollout_linear_logp_context,
 )
-from rl_engine.integrations.common.operators import _strict_attention_projection_op
+from rl_engine.integrations.common.operators import _npu_available, _strict_attention_projection_op
 from rl_engine.integrations.common.state import get_active_integration, set_active_integration
 from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
 from rl_engine.integrations.engines.rollout.vllm.operators import (
@@ -569,7 +569,10 @@ def configure_vllm_environment(plan: IntegrationPlan, *, readback_dir: str | Non
 
     os.environ["RL_KERNEL_VLLM_INTEGRATION"] = "1"
     configure_integration_environment(plan, readback_dir=readback_dir)
-    if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
+    if (
+        not _npu_available()
+        and plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+    ):
         os.environ["VLLM_ATTENTION_BACKEND"] = (
             "ROCM_AITER_FA" if torch.version.hip is not None else "FLASH_ATTN"
         )
@@ -1901,6 +1904,25 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
             raise RuntimeError("vLLM integration is already installed with another plan")
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
+    if _npu_available():
+        # Keep the native FFN, sampler, weight pool and production MLP untouched.
+        # Ascend FFN and LogP stay unsupported until those integrations land.
+        for module in ("ffn", "logp"):
+            if plan.implementation_for(module, "rollout") is Implementation.RL_KERNEL:
+                raise RuntimeError(f"strict Ascend rollout {module} is not supported")
+        restore_attention = None
+        try:
+            if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
+                from .ascend_attention import install_ascend_attention
+
+                restore_attention = install_ascend_attention(integration)
+            set_active_integration("vllm", integration)
+        except Exception:
+            if restore_attention is not None:
+                restore_attention()
+            raise
+        return integration
+
     set_active_integration("vllm", integration)
     # vLLM imports this legacy rotary path even when every operator is routed
     # to production. FA4-only installations need the bundled compatibility
