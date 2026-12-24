@@ -59,3 +59,25 @@ def test_hf_peft_export_names(toy):
 def test_subset_targets_follow_l1(toy):
     model = titan(toy, lora=(32, 64.0), targets=("*.self_attn.q_proj", "*.mlp.down_proj"))
     assert model._rlk.lora.targets == ("self_attn.q_proj", "mlp.down_proj")
+
+
+def test_miles_resolves_the_package_and_reads_its_hf_config(toy, monkeypatch):
+    import inspect
+    from types import SimpleNamespace
+
+    from miles.backends.torchtitan_utils import config as miles_config
+    from miles.utils.hf_utils.config import load_hf_config
+
+    root = "rl_engine.integrations.engines.train.torchtitan.models"
+    monkeypatch.setattr(
+        miles_config, "_MODEL_PACKAGE_ROOTS", (root, *miles_config._MODEL_PACKAGE_ROOTS)
+    )
+    module = miles_config._model_package("rlk_muse_glimmer")
+    assert module.__name__ == f"{root}.rlk_muse_glimmer"
+    assert "hf_config" in inspect.signature(module.build_model_config).parameters
+    hf = load_hf_config(str(toy))
+    cfg = module.build_model_config(
+        "x", parallelism=SimpleNamespace(tensor_parallel_degree=1), seq_len=1024,
+        hf_config=hf, fixture=True,
+    )
+    assert cfg.rlk_layers == 4 and cfg.lm_head.vocab == 512
