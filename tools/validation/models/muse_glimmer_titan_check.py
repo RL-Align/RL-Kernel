@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -373,6 +374,19 @@ def main(argv=None) -> int:
             r["bf16_eager_rel_frobenius_median"] = statistics.median(brels.values())
             r["bf16_eager_logprob_rel"] = float((blp.double() - olp).norm() / olp.norm())
             r["strict_over_bf16_eager_worst"] = rels[worst] / max(brels[worst], 1e-300)
+            # GRPO-shaped loss: one advantage per sequence (info; the status uses per-token)
+            starts = torch.tensor([0, *itertools.accumulate(BWD_LENS)][:-1])
+            seq_of_row = torch.searchsorted(starts, brows.cpu(), right=True) - 1
+            adv_seq = torch.randn(len(BWD_LENS), generator=torch.Generator().manual_seed(6))[seq_of_row]
+            adv_tok = adv
+            adv = adv_seq
+            _, gs = one_backward()
+            ogs, _ = oracle_grads(cut, text, sem, params, lcfg, BWD_LENS, bids, brows, btg, adv_seq)
+            adv = adv_tok
+            srels = {k: float((gs[k].double() - ogs[k]).norm() / ogs[k].norm().clamp_min(1e-300))
+                     for k in gs}
+            r["seq_adv_fp64_rel_frobenius_max"] = max(srels.values())
+            r["seq_adv_fp64_rel_frobenius_median"] = statistics.median(srels.values())
         except Exception as exc:  # noqa: BLE001 - reported, and the rung FAILs
             r["fp64_error"] = f"{type(exc).__name__}: {exc}"
         # one optimizer step, then the next forward must use exactly the stepped weights
@@ -520,13 +534,16 @@ def native_perf(cfg, lens, ids, pos, rows, targets, rank=32, alpha=64.0) -> dict
     for n, p in model.named_parameters():
         p.requires_grad_(".lora_" in n)
     model._skip_lm_head = True
-    tok, posc = ids[None].cuda(), pos[None].cuda()
+    # Miles' call shape (miles/backends/torchtitan_utils/trainer.py:172-195): flat tokens and
+    # positions, metadata from preprocess_inputs' _get_attention_metadata
+    tok, posc = ids.cuda(), pos.cuda()
     meta = model._get_attention_metadata(positions=posc)
     rows_c, tg_c = rows.cuda(), targets.cuda()
     adv = torch.randn(rows.numel(), generator=torch.Generator().manual_seed(9)).cuda()
 
     def logprob():
-        h = model(tok, posc, meta)[0].index_select(0, rows_c)
+        h = model(tok, positions=posc, attention_metadata=meta)
+        h = (h[0] if h.dim() == 3 else h).index_select(0, rows_c)
         out = []
         for lo in range(0, h.shape[0], 2048):
             z = model.lm_head(h[lo: lo + 2048]).float()
