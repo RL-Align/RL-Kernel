@@ -61,6 +61,11 @@ Provide the shared inputs in `config.json` for each run.
   `environment` (driver, clocks, toolchain and libraries)
 - `sampling` and `grpo` with the resolved recipe, seed and batch sizes
 
+On Blackwell, set `TRITON_PTXAS_BLACKWELL_PATH` to the same assembler
+before starting the actor and rollout workers. Record its version and the
+actual MoE backend in `environment`. On SM120 with Triton 3.8, compiling
+the same GDN forward with ptxas 13.0 and 13.3 changed BF16 outputs.
+
 The actor worker must enable replay dispatch as well as have its engine
 configured for R3. In verl `73b8661`, the outer worker only enables
 dispatch for Megatron and VeOmni. The Qwen4 RL-Kernel engine needs
@@ -71,9 +76,9 @@ interval and each server's live vLLM settings. These include scheduling
 limits, chunked prefill, eager/graph mode, KV dtype and skipped layers,
 prefix caching and TP/PP/DP. The release profile requires NVFP4 KV on
 every QSA layer and frozen BF16 PLE on the actor. Each run stores the
-actor's engine settings separately. Compare
-parallelism, precision and offload across arms, keeping kernel choices
-visible since the two engines use different implementations.
+actor's engine settings separately. Compare parallelism, precision and
+offload across arms, keeping kernel choices visible since the two engines
+use different implementations.
 
 Each step includes measurement RPC overhead. `peak_allocated_gib` covers
 actor PyTorch allocations. `sampled_device_peak_gib` is the highest NVML
