@@ -629,6 +629,32 @@ torch::Tensor dsv4_mhc_head_backward(torch::Tensor dy, torch::Tensor res, torch:
                                      torch::Tensor ss, double rms_eps, double eps,
                                      std::optional<torch::Tensor> norm_weight, double norm_eps,
                                      bool bf16_out);
+// MAGI-2 Preview mHC (csrc/cuda/mhc/magi2_mhc.cu)
+torch::Tensor magi2_mhc_pre_affine(torch::Tensor raw, torch::Tensor alpha, torch::Tensor bias,
+                                   double matmul_scale, bool bf16);
+torch::Tensor magi2_mhc_post_affine(torch::Tensor raw, torch::Tensor alpha, torch::Tensor bias,
+                                    double matmul_scale, bool bf16);
+torch::Tensor magi2_mhc_res_sinkhorn(torch::Tensor raw, torch::Tensor alpha, torch::Tensor bias,
+                                     double matmul_scale, int64_t iters, double eps, bool bf16);
+torch::Tensor magi2_mhc_apply_pre(torch::Tensor h_pre, torch::Tensor streams);
+torch::Tensor magi2_mhc_apply_post(torch::Tensor streams, torch::Tensor sublayer_out,
+                                   torch::Tensor h_post, torch::Tensor h_res);
+std::vector<torch::Tensor> magi2_mhc_apply_pre_backward(torch::Tensor dy, torch::Tensor h_pre,
+                                                        torch::Tensor streams);
+std::vector<torch::Tensor> magi2_mhc_apply_post_backward(torch::Tensor d_new,
+                                                         torch::Tensor streams,
+                                                         torch::Tensor sublayer_out,
+                                                         torch::Tensor h_post,
+                                                         torch::Tensor h_res);
+torch::Tensor magi2_mhc_pre_affine_backward(torch::Tensor d_hpre, torch::Tensor raw_pre,
+                                            torch::Tensor alpha_pre, torch::Tensor bias_pre,
+                                            double matmul_scale);
+torch::Tensor magi2_mhc_post_affine_backward(torch::Tensor d_hpost, torch::Tensor raw_post,
+                                             torch::Tensor alpha_post, torch::Tensor bias_post,
+                                             double matmul_scale);
+torch::Tensor magi2_mhc_res_sinkhorn_backward(torch::Tensor d_hres, torch::Tensor raw_res,
+                                              torch::Tensor alpha_res, torch::Tensor bias_res,
+                                              double matmul_scale, int64_t iters, double eps);
 // DSv4.1 mHC (dsv41-mhc-v1, same file)
 std::vector<torch::Tensor> dsv41_mhc_pre(torch::Tensor res, torch::Tensor pmix,
                                          torch::Tensor pss, torch::Tensor scale,
@@ -747,6 +773,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 mHC pre backward (frozen params) -> d_residual");
     m.def("dsv4_mhc_head_backward", &dsv4_mhc_head_backward,
           "DSv4 mHC head backward (frozen params) -> d_residual");
+    m.def("magi2_mhc_pre_affine", &magi2_mhc_pre_affine,
+          "MAGI-2 mHC pre affine: raw_pre -> h_pre");
+    m.def("magi2_mhc_post_affine", &magi2_mhc_post_affine,
+          "MAGI-2 mHC post affine: raw_post -> h_post");
+    m.def("magi2_mhc_res_sinkhorn", &magi2_mhc_res_sinkhorn,
+          "MAGI-2 mHC residual Sinkhorn: raw_res -> h_res");
+    m.def("magi2_mhc_apply_pre", &magi2_mhc_apply_pre,
+          "MAGI-2 mHC pre mix: h_pre + streams -> sublayer input");
+    m.def("magi2_mhc_apply_post", &magi2_mhc_apply_post,
+          "MAGI-2 mHC post mix: streams + out + h_post + h_res -> new streams");
+    m.def("magi2_mhc_apply_pre_backward", &magi2_mhc_apply_pre_backward,
+          "MAGI-2 mHC pre mix backward -> (d_streams, d_h_pre)");
+    m.def("magi2_mhc_apply_post_backward", &magi2_mhc_apply_post_backward,
+          "MAGI-2 mHC post mix backward -> (d_out, d_streams, d_h_post, d_h_res)");
+    m.def("magi2_mhc_pre_affine_backward", &magi2_mhc_pre_affine_backward,
+          "MAGI-2 mHC pre affine backward -> d_raw_pre");
+    m.def("magi2_mhc_post_affine_backward", &magi2_mhc_post_affine_backward,
+          "MAGI-2 mHC post affine backward -> d_raw_post");
+    m.def("magi2_mhc_res_sinkhorn_backward", &magi2_mhc_res_sinkhorn_backward,
+          "MAGI-2 mHC residual Sinkhorn backward -> d_raw_res");
     m.def("dsv41_mhc_pre", &dsv41_mhc_pre,
           "DSv4.1 mHC delayed pre (dsv41-mhc-v1): mix with pre_in (stream 0 if absent) -> "
           "(y, post, comb, pre_out, raw, ss)");

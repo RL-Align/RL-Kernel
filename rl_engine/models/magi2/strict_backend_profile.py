@@ -887,7 +887,7 @@ CUDA_APPROVED_BACKENDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         "det_gemm": ("rlkernel.det_gemm.sm90.v1", "rlkernel.det_gemm.cublaslt_nosplitk.v1"),
         "modal_dense_swiglu7": ("cuda.magi2.modal_dense_swiglu7",),
-        "mhc_sinkhorn": ("cuda.magi2.mhc_sinkhorn",),
+        "mhc_sinkhorn": ("cuda.magi2.mhc_sinkhorn", "cuda.magi2.mhc_sinkhorn.triton"),
         "attention_io_transforms": ("cuda.magi2.attention_io_transforms",),
         "varlen_sink_attention": ("cuda.magi2.varlen_sink_attention",),
         "mh_moe_router": ("cuda.magi2.mh_moe_router",),
@@ -904,7 +904,7 @@ ROCM_APPROVED_BACKENDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
             "rlkernel.det_gemm.triton_tree_rocm.v1",
         ),
         "modal_dense_swiglu7": ("rocm.magi2.modal_dense_swiglu7",),
-        "mhc_sinkhorn": ("rocm.magi2.mhc_sinkhorn",),
+        "mhc_sinkhorn": ("rocm.magi2.mhc_sinkhorn", "rocm.magi2.mhc_sinkhorn.triton"),
         "attention_io_transforms": ("rocm.magi2.attention_io_transforms",),
         "varlen_sink_attention": ("rocm.magi2.varlen_sink_attention.ck_aiter",),
         "mh_moe_router": ("rocm.magi2.mh_moe_router",),
