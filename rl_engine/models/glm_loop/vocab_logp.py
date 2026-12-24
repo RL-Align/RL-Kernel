@@ -65,6 +65,13 @@ def even_vocab_shard_bounds(
     return tuple((rank * shard, (rank + 1) * shard) for rank in range(tp_world_size))
 
 
+def _require_integer_tensor(tensor: Tensor, name: str) -> None:
+    if not isinstance(tensor, Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor)!r}")
+    if tensor.is_floating_point() or tensor.is_complex() or tensor.dtype == torch.bool:
+        raise TypeError(f"{name} must be an integer tensor, got {tensor.dtype}")
+
+
 def shift_response_targets(
     token_ids: Tensor,
     response_mask: Tensor,
@@ -81,6 +88,7 @@ def shift_response_targets(
       EOS token (if marked in ``response_mask``) is scored at ``p = eos_pos - 1``.
     - Inactive positions are filled with ``ignore_index``.
     """
+    _require_integer_tensor(token_ids, "token_ids")
     if token_ids.ndim not in (1, 2):
         raise ValueError(f"token_ids must be 1-D or 2-D, got {tuple(token_ids.shape)}")
     if response_mask.shape != token_ids.shape:
@@ -133,9 +141,19 @@ def glm54_logprob_contract(
         else vocab_shard_bounds
     )
     if isinstance(active_mask, Tensor):
-        mask_tuple = tuple(bool(v) for v in active_mask.detach().reshape(-1).cpu().tolist())
+        if active_mask.dtype != torch.bool:
+            raise TypeError(
+                f"active_mask tensor must have dtype torch.bool, got {active_mask.dtype}"
+            )
+        mask_tuple = tuple(active_mask.detach().reshape(-1).cpu().tolist())
     else:
-        mask_tuple = tuple(bool(v) for v in active_mask)
+        raw = tuple(active_mask)
+        for idx, value in enumerate(raw):
+            if not isinstance(value, bool):
+                raise TypeError(
+                    f"active_mask[{idx}] must be a bool, got {type(value).__name__} ({value!r})"
+                )
+        mask_tuple = raw
     return LogprobContract(
         role=role,
         dtype=dtype,
@@ -162,9 +180,27 @@ def _sm90_det_gemm_ready(device: torch.device | None = None) -> bool:
     return bool(_EXT_AVAILABLE and callable(marker) and marker())
 
 
+def _reduce_dx_tree(parts: list[Tensor]) -> Tensor:
+    """Reduce rank-ordered BF16 partials in balanced binary-tree order (matches K-tree)."""
+    cur = parts
+    while len(cur) > 1:
+        nxt = [cur[i] + cur[i + 1] for i in range(0, len(cur) - 1, 2)]
+        if len(cur) % 2 == 1:
+            nxt.append(cur[-1])
+        cur = nxt
+    return cur[0]
+
+
 class _DetLMHeadFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x_2d: Tensor, weight: Tensor, use_sm90: bool) -> Tensor:
+    def forward(
+        ctx,
+        x_2d: Tensor,
+        weight: Tensor,
+        use_sm90: bool,
+        tp_group: Any,
+        tp_world_size: int,
+    ) -> Tensor:
         xc = x_2d.detach().contiguous()
         wc = weight.detach().contiguous()
         if use_sm90:
@@ -173,6 +209,8 @@ class _DetLMHeadFn(torch.autograd.Function):
             out = _triton_tree_gemm(xc, wc.t().contiguous())
         ctx.save_for_backward(xc, wc)
         ctx.use_sm90 = use_sm90
+        ctx.tp_group = tp_group
+        ctx.tp_world_size = int(tp_world_size)
         return out
 
     @staticmethod
@@ -185,22 +223,33 @@ class _DetLMHeadFn(torch.autograd.Function):
                 dx = det_gemm_linear_input_gradient(dy, wc, native_op=_C.det_gemm_fwd)
             else:
                 dx = _triton_tree_gemm(dy, wc)
+            if ctx.tp_world_size > 1:
+                import torch.distributed as dist
+
+                if not dist.is_available() or not dist.is_initialized():
+                    raise RuntimeError(
+                        "TP > 1 LM head backward requires an initialized torch.distributed group"
+                    )
+                gathered = [torch.empty_like(dx) for _ in range(ctx.tp_world_size)]
+                dist.all_gather(gathered, dx.contiguous(), group=ctx.tp_group)
+                dx = _reduce_dx_tree(gathered)
         if ctx.needs_input_grad[1]:
             if ctx.use_sm90:
                 dw = det_gemm_linear_weight_gradient(xc, dy, native_op=_C.det_gemm_db_transposed)
             else:
                 dw = _triton_tree_gemm(dy.t().contiguous(), xc)
-        record_backward(
-            "glm54_lm_head",
-            kernel_id=(
-                "rl_engine.backends.cuda.gemm.det_gemm"
-                if ctx.use_sm90
-                else "rl_engine.backends.shared.triton.gemm.det_gemm._triton_tree_gemm"
-            ),
-            impl="exact_glm54_det_lm_head_bwd",
-            family="cuda" if ctx.use_sm90 else "triton",
-        )
-        return dx, dw, None
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            record_backward(
+                "glm54_lm_head",
+                kernel_id=(
+                    "rl_engine.backends.cuda.gemm.det_gemm"
+                    if ctx.use_sm90
+                    else "rl_engine.backends.shared.triton.gemm.det_gemm._triton_tree_gemm"
+                ),
+                impl="exact_glm54_det_lm_head_bwd",
+                family="cuda" if ctx.use_sm90 else "triton",
+            )
+        return dx, dw, None, None, None
 
 
 def glm54_final_norm_lm_head_logp(
@@ -235,6 +284,7 @@ def glm54_final_norm_lm_head_logp(
         )
     if lm_head_weight.dtype != torch.bfloat16:
         raise TypeError(f"lm_head_weight must be bfloat16, got {lm_head_weight.dtype}")
+    _require_integer_tensor(target_ids, "target_ids")
     if target_ids.shape != (hidden_states.shape[0],):
         raise ValueError(
             f"target_ids shape {tuple(target_ids.shape)} != ({hidden_states.shape[0]},)"
@@ -266,13 +316,14 @@ def glm54_final_norm_lm_head_logp(
     if not use_sm90 and not _TRITON_AVAILABLE:
         raise RuntimeError("GLM-5.4 LM head requires SM90 det_gemm or Triton K-tree GEMM")
 
-    active_tensor = torch.tensor(
-        contract.mask.active_mask, device=hidden_states.device, dtype=torch.bool
-    )
+    # Pass mask=None to RMSNorm so inactive-row LSE derivatives remain intact;
+    # CudaVocabParallelLogprobOp already suppresses inactive selected-logp gradients.
     normed = RMSNormCuda.apply(
-        hidden_states.contiguous(), norm_weight.contiguous(), active_tensor, float(eps)
+        hidden_states.contiguous(), norm_weight.contiguous(), None, float(eps)
     )
-    local_logits = _DetLMHeadFn.apply(normed, lm_head_weight, use_sm90)
+    local_logits = _DetLMHeadFn.apply(
+        normed, lm_head_weight, use_sm90, tp_group, contract.sharding.tp_world_size
+    )
     op = CudaVocabParallelLogprobOp()
     return op(
         local_logits,

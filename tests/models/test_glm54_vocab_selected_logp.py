@@ -112,6 +112,19 @@ def test_glm54_shift_response_targets_eos_and_contract_cpu():
     with pytest.raises(ValueError, match="zero active tokens"):
         shift_response_targets(token_ids, torch.zeros_like(response_mask))
 
+    # Non-integer targets (e.g. float -0.5) and non-bool masks (e.g. int/float/NaN) are rejected.
+    with pytest.raises(TypeError, match="integer tensor"):
+        shift_response_targets(
+            torch.tensor([[1.0, -0.5]], dtype=torch.float32),
+            torch.tensor([[False, True]]),
+        )
+    with pytest.raises(TypeError, match="torch.bool"):
+        glm54_logprob_contract(num_tokens=2, active_mask=torch.tensor([1, 0], dtype=torch.int64))
+    with pytest.raises(TypeError, match="must be a bool"):
+        glm54_logprob_contract(num_tokens=2, active_mask=[True, 2])
+    with pytest.raises(TypeError, match="must be a bool"):
+        glm54_logprob_contract(num_tokens=2, active_mask=[True, float("nan")])
+
 
 @_requires_gpus(1)
 @pytest.mark.parametrize("padded_vocab", [GLM54_VOCAB_SIZE, GLM54_DEFAULT_PADDED_VOCAB])
@@ -171,7 +184,22 @@ def test_glm54_final_norm_lm_head_logp_vs_fp64_and_padding_isolation(padded_voca
         * 0.5
     )
     grad_lp_w = torch.randn((num_tokens,), device="cuda", generator=g, dtype=torch.float32) * 1.5
-    dx, dwn = torch.autograd.grad(logp, (x_req, wn_req), grad_lp_x)
+    dx, dwn = torch.autograd.grad(logp, (x_req, wn_req), grad_lp_x, retain_graph=True)
+
+    # Inactive-row LSE remains differentiable through RMSNorm (scaled so RMS(dwn_lse) ~ 0.5).
+    grad_lse_inactive = torch.where(
+        ~active,
+        torch.full((num_tokens,), math.sqrt(hidden) * 10.0, device="cuda", dtype=torch.float32),
+        torch.zeros((num_tokens,), device="cuda", dtype=torch.float32),
+    )
+    (dwn_lse_inactive,) = torch.autograd.grad(lse, (wn_req,), grad_lse_inactive)
+
+    logp_cpu = logp.detach().cpu()
+    lse_cpu = lse.detach().cpu()
+    dx_cpu = dx.detach().cpu()
+    dwn_cpu = dwn.detach().cpu()
+    dwn_lse_inactive_cpu = dwn_lse_inactive.detach().cpu()
+    del x_req, wn_req, logp, lse, dx, dwn, dwn_lse_inactive
 
     wlm_only = w_lm.clone().requires_grad_(True)
     logp_w, _ = glm54_final_norm_lm_head_logp(
@@ -187,67 +215,37 @@ def test_glm54_final_norm_lm_head_logp_vs_fp64_and_padding_isolation(padded_voca
     # Padding rows of LM head weight must receive strictly zero gradient.
     if padded_vocab > GLM54_VOCAB_SIZE:
         assert bool((dwlm[GLM54_VOCAB_SIZE:] == 0.0).all())
+    dwlm_real_cpu = dwlm[:GLM54_VOCAB_SIZE].detach().cpu()
+    del wlm_only, logp_w, dwlm
 
-    # Independent FP64 golden on the real vocabulary.
-    x_d = x.double().requires_grad_(True)
-    wn_d = w_norm.double().requires_grad_(True)
-    wlm_d = w_lm[:GLM54_VOCAB_SIZE].double().requires_grad_(True)
-    lp_ref, lse_ref = glm54_vocab_logp_reference_fp64(
-        x_d,
-        wn_d,
-        wlm_d,
-        targets,
-        active,
-        real_vocab_size=GLM54_VOCAB_SIZE,
-        eps=GLM54_FINAL_RMSNORM_EPS,
-    )
-    dx_ref, dwn_ref = torch.autograd.grad(lp_ref, (x_d, wn_d), grad_lp_x.double())
+    # Negative control: padding columns cannot affect logp/lse bytes at all,
+    # and fail-closed validation checks run while w_lm is still on CUDA.
+    if padded_vocab > GLM54_VOCAB_SIZE:
+        w_lm_alt = w_lm.clone()
+        w_lm_alt[GLM54_VOCAB_SIZE:].fill_(-75.0)
+        logp_alt, lse_alt = glm54_final_norm_lm_head_logp(
+            x, w_norm, w_lm_alt, targets, contract=contract, eps=GLM54_FINAL_RMSNORM_EPS
+        )
+        _assert_bytes(logp_cpu, logp_alt.detach().cpu())
+        _assert_bytes(lse_cpu, lse_alt.detach().cpu())
+        del w_lm_alt, logp_alt, lse_alt
 
-    wlm_dw = w_lm[:GLM54_VOCAB_SIZE].double().requires_grad_(True)
-    lp_ref_w, _ = glm54_vocab_logp_reference_fp64(
-        x.double(),
-        w_norm.double(),
-        wlm_dw,
-        targets,
-        active,
-        real_vocab_size=GLM54_VOCAB_SIZE,
-        eps=GLM54_FINAL_RMSNORM_EPS,
-    )
-    (dwlm_ref,) = torch.autograd.grad(lp_ref_w, (wlm_dw,), grad_lp_w.double())
+        # Active target pointing into padding column fails closed inside CudaVocabParallelLogprobOp.
+        bad_targets = targets.clone()
+        bad_targets[active.nonzero()[0, 0]] = GLM54_VOCAB_SIZE
+        with pytest.raises(LogprobContractError, match="real vocabulary"):
+            glm54_final_norm_lm_head_logp(
+                x, w_norm, w_lm, bad_targets, contract=contract, eps=GLM54_FINAL_RMSNORM_EPS
+            )
 
-    lim_bf = _limit("reduction", torch.bfloat16)
-    lim_bf_g = _limit("reduction", torch.bfloat16, gradient=True)
-    torch.testing.assert_close(logp, lp_ref.float(), atol=lim_bf.atol, rtol=lim_bf.rtol)
-    torch.testing.assert_close(lse, lse_ref.float(), atol=lim_bf.atol, rtol=lim_bf.rtol)
-    torch.testing.assert_close(dx.float(), dx_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol)
-    torch.testing.assert_close(dwn.float(), dwn_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol)
-    torch.testing.assert_close(
-        dwlm[:GLM54_VOCAB_SIZE].float(),
-        dwlm_ref.float(),
-        atol=lim_bf_g.atol,
-        rtol=lim_bf_g.rtol,
-    )
-
-    # Gradient sensitivity negative controls: dx, dwn, and active target rows of dwlm
-    # must all have non-trivial RMS and reject all-zero / negated gradients.
-    active_target_ids = targets[active]
-    for actual, ref in (
-        (dx[active], dx_ref[active]),
-        (dwn, dwn_ref),
-        (dwlm[active_target_ids], dwlm_ref[active_target_ids]),
-    ):
-        rms = float(ref.pow(2).mean().sqrt().item())
-        assert rms >= 0.25, f"expected non-trivial grad RMS, got {rms:.4f}"
-        for bad in (torch.zeros_like(actual), -actual):
-            with pytest.raises(AssertionError):
-                torch.testing.assert_close(
-                    bad.float(), ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
-                )
-
-    # Fail-closed validation checks on dtype, target_ids shape, eps, and shard width.
+    # Fail-closed validation checks on dtype, target_ids dtype/shape, eps, and shard width.
     with pytest.raises(TypeError, match="bfloat16"):
         glm54_final_norm_lm_head_logp(
             x.float(), w_norm, w_lm, targets, contract=contract, eps=GLM54_FINAL_RMSNORM_EPS
+        )
+    with pytest.raises(TypeError, match="integer tensor"):
+        glm54_final_norm_lm_head_logp(
+            x, w_norm, w_lm, targets.float(), contract=contract, eps=GLM54_FINAL_RMSNORM_EPS
         )
     with pytest.raises(ValueError, match="target_ids shape"):
         glm54_final_norm_lm_head_logp(
@@ -260,23 +258,81 @@ def test_glm54_final_norm_lm_head_logp_vs_fp64_and_padding_isolation(padded_voca
             x, w_norm, w_lm[:-1], targets, contract=contract, eps=GLM54_FINAL_RMSNORM_EPS
         )
 
-    # Negative control: padding columns cannot affect logp/lse bytes at all.
-    if padded_vocab > GLM54_VOCAB_SIZE:
-        w_lm_alt = w_lm.clone()
-        w_lm_alt[GLM54_VOCAB_SIZE:].fill_(-75.0)
-        logp_alt, lse_alt = glm54_final_norm_lm_head_logp(
-            x, w_norm, w_lm_alt, targets, contract=contract, eps=GLM54_FINAL_RMSNORM_EPS
-        )
-        _assert_bytes(logp, logp_alt)
-        _assert_bytes(lse, lse_alt)
+    # Move inputs to CPU and free GPU weights before building the FP64 golden so
+    # GPU peak memory stays bounded (< 6 GiB) and fits comfortably on <= 24 GiB GPUs.
+    x_cpu = x.detach().cpu()
+    wn_cpu = w_norm.detach().cpu()
+    wlm_real_cpu = w_lm[:GLM54_VOCAB_SIZE].detach().cpu()
+    grad_lp_x_cpu = grad_lp_x.detach().cpu()
+    grad_lp_w_cpu = grad_lp_w.detach().cpu()
+    grad_lse_inactive_cpu = grad_lse_inactive.detach().cpu()
+    del x, w_norm, w_lm, targets, active, grad_lp_x, grad_lp_w, grad_lse_inactive
+    torch.cuda.empty_cache()
 
-        # Active target pointing into padding column fails closed inside CudaVocabParallelLogprobOp.
-        bad_targets = targets.clone()
-        bad_targets[active.nonzero()[0, 0]] = GLM54_VOCAB_SIZE
-        with pytest.raises(LogprobContractError, match="real vocabulary"):
-            glm54_final_norm_lm_head_logp(
-                x, w_norm, w_lm, bad_targets, contract=contract, eps=GLM54_FINAL_RMSNORM_EPS
-            )
+    # Independent FP64 golden on CPU (single wlm_d allocation, zero GPU memory).
+    x_d = x_cpu.double().requires_grad_(True)
+    wn_d = wn_cpu.double().requires_grad_(True)
+    wlm_d = wlm_real_cpu.double().requires_grad_(True)
+    lp_ref, lse_ref = glm54_vocab_logp_reference_fp64(
+        x_d,
+        wn_d,
+        wlm_d,
+        targets_cpu,
+        active_cpu,
+        real_vocab_size=GLM54_VOCAB_SIZE,
+        eps=GLM54_FINAL_RMSNORM_EPS,
+    )
+    dx_ref, dwn_ref = torch.autograd.grad(
+        lp_ref, (x_d, wn_d), grad_lp_x_cpu.double(), retain_graph=True
+    )
+    (dwn_lse_ref,) = torch.autograd.grad(
+        lse_ref, (wn_d,), grad_lse_inactive_cpu.double(), retain_graph=True
+    )
+    (dwlm_ref,) = torch.autograd.grad(lp_ref, (wlm_d,), grad_lp_w_cpu.double())
+
+    lim_bf = _limit("reduction", torch.bfloat16)
+    lim_bf_g = _limit("reduction", torch.bfloat16, gradient=True)
+    torch.testing.assert_close(logp_cpu, lp_ref.float(), atol=lim_bf.atol, rtol=lim_bf.rtol)
+    torch.testing.assert_close(lse_cpu, lse_ref.float(), atol=lim_bf.atol, rtol=lim_bf.rtol)
+    torch.testing.assert_close(
+        dx_cpu.float(), dx_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
+    )
+    torch.testing.assert_close(
+        dwn_cpu.float(), dwn_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
+    )
+    torch.testing.assert_close(
+        dwn_lse_inactive_cpu.float(), dwn_lse_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
+    )
+    assert float(dwn_lse_ref.pow(2).mean().sqrt().item()) >= 0.25
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(
+            torch.zeros_like(dwn_lse_inactive_cpu).float(),
+            dwn_lse_ref.float(),
+            atol=lim_bf_g.atol,
+            rtol=lim_bf_g.rtol,
+        )
+    torch.testing.assert_close(
+        dwlm_real_cpu.float(),
+        dwlm_ref.float(),
+        atol=lim_bf_g.atol,
+        rtol=lim_bf_g.rtol,
+    )
+
+    # Gradient sensitivity negative controls: dx, dwn, and active target rows of dwlm
+    # must all have non-trivial RMS and reject all-zero / negated gradients.
+    active_target_ids = targets_cpu[active_cpu]
+    for actual, ref in (
+        (dx_cpu[active_cpu], dx_ref[active_cpu]),
+        (dwn_cpu, dwn_ref),
+        (dwlm_real_cpu[active_target_ids], dwlm_ref[active_target_ids]),
+    ):
+        rms = float(ref.pow(2).mean().sqrt().item())
+        assert rms >= 0.25, f"expected non-trivial grad RMS, got {rms:.4f}"
+        for bad in (torch.zeros_like(actual), -actual):
+            with pytest.raises(AssertionError):
+                torch.testing.assert_close(
+                    bad.float(), ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
+                )
 
 
 @_requires_gpus(1)
@@ -525,15 +581,19 @@ def _glm54_end_to_end_tp2_worker(rank, init_method, result_queue):
             vocab_shard_bounds=bounds,
             dtype="bf16",
         )
+        x_tp = x.detach().clone().requires_grad_(True)
+        wn_tp = w_norm.detach().clone().requires_grad_(True)
+        wlm_tp = w_lm_full[start:end].detach().contiguous().clone().requires_grad_(True)
         lp_tp, lse_tp = glm54_final_norm_lm_head_logp(
-            x,
-            w_norm,
-            w_lm_full[start:end].contiguous(),
+            x_tp,
+            wn_tp,
+            wlm_tp,
             targets,
             contract=c_tp,
             tp_group=dist.group.WORLD,
             eps=GLM54_FINAL_RMSNORM_EPS,
         )
+        (lp_tp.sum() + 0.5 * lse_tp.sum()).backward()
 
         c_one = glm54_logprob_contract(
             num_tokens=num_tokens,
@@ -544,20 +604,28 @@ def _glm54_end_to_end_tp2_worker(rank, init_method, result_queue):
             padded_vocab_size=vocab,
             dtype="bf16",
         )
+        x_one = x.detach().clone().requires_grad_(True)
+        wn_one = w_norm.detach().clone().requires_grad_(True)
+        wlm_one = w_lm_full.detach().clone().requires_grad_(True)
         lp_one, lse_one = glm54_final_norm_lm_head_logp(
-            x,
-            w_norm,
-            w_lm_full,
+            x_one,
+            wn_one,
+            wlm_one,
             targets,
             contract=c_one,
             eps=GLM54_FINAL_RMSNORM_EPS,
         )
+        (lp_one.sum() + 0.5 * lse_one.sum()).backward()
+
         result_queue.put(
             {
                 "ok": True,
                 "rank": rank,
                 "logp_match": bool((_bits(lp_tp) == _bits(lp_one)).all()),
                 "lse_match": bool((_bits(lse_tp) == _bits(lse_one)).all()),
+                "dx_match": bool((_bits(x_tp.grad) == _bits(x_one.grad)).all()),
+                "dwn_match": bool((_bits(wn_tp.grad) == _bits(wn_one.grad)).all()),
+                "dwlm_match": bool((_bits(wlm_tp.grad) == _bits(wlm_one.grad[start:end])).all()),
             }
         )
     except Exception:  # pragma: no cover
@@ -593,5 +661,6 @@ def test_glm54_end_to_end_final_norm_lm_head_logp_tp2_bitwise_equal_to_tp1():
     for r in results:
         assert r["ok"], r.get("traceback")
         assert r["logp_match"] and r["lse_match"]
+        assert r["dx_match"] and r["dwn_match"] and r["dwlm_match"]
     for p in procs:
         assert p.exitcode == 0
