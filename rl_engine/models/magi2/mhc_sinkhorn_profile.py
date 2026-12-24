@@ -20,6 +20,11 @@ Row 05 owns the strict backend profile and readback contract in
   which fails closed on backend drift, dtype drift, silent switches, and
   unapproved fallbacks.
 
+Native and Triton FP32 kernels can differ in the last bits, so rollout and
+training must use the same backend ID. Use
+``validate_mhc_sinkhorn_backend_consistency`` to reject mixed backend IDs in
+cross-run request/readback evidence.
+
 The CPU golden in ``rl_engine.kernels.ops.pytorch.mhc.magi2_mhc`` is the numeric
 reference, not an approved backend. Its tests use the profile's injected
 provider to validate the row 11 request/readback contract before GPU execution is
@@ -27,6 +32,8 @@ wired.
 """
 
 from __future__ import annotations
+
+from collections.abc import Sequence
 
 import torch
 
@@ -73,6 +80,48 @@ def mhc_sinkhorn_backend_id(
     """
     profile = _resolve_profile(profile_or_platform)
     return _select_backend_id(profile, backend)
+
+
+def validate_mhc_sinkhorn_backend_consistency(
+    entries: Sequence[OperatorRequest | OperatorReadback],
+    *,
+    expected_backend_id: str | None = None,
+) -> str:
+    """Return the single backend ID used by row 11 entries, failing on mixed IDs.
+
+    ``OperatorRequest`` entries contribute ``requested_backend_id``;
+    ``OperatorReadback`` entries contribute ``actual_backend_id``. Entries for
+    other operators are ignored. Native and Triton FP32 kernels may differ in
+    the last bits, so rollout and training must keep this ID identical.
+    """
+    backend_ids: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, (OperatorRequest, OperatorReadback)):
+            raise StrictBackendProfileError(
+                "mhc_sinkhorn backend consistency entries must be "
+                "OperatorRequest or OperatorReadback"
+            )
+        if entry.operator != MHC_SINKHORN_OPERATOR:
+            continue
+        backend_ids.append(
+            entry.actual_backend_id
+            if isinstance(entry, OperatorReadback)
+            else entry.requested_backend_id
+        )
+    if not backend_ids:
+        raise StrictBackendProfileError(
+            f"no {MHC_SINKHORN_OPERATOR!r} entries found for backend consistency check"
+        )
+    unique = sorted(set(backend_ids))
+    if len(unique) > 1:
+        raise StrictBackendProfileError(f"mixed {MHC_SINKHORN_OPERATOR!r} backend IDs: {unique}")
+    backend = unique[0]
+    if expected_backend_id is not None and backend != expected_backend_id:
+        raise StrictBackendProfileError(
+            f"{MHC_SINKHORN_OPERATOR!r} backend ID {backend!r} != expected "
+            f"{expected_backend_id!r}"
+        )
+    return backend
 
 
 def _select_backend_id(profile: StrictBackendProfile, backend: str | None) -> str:
@@ -213,4 +262,5 @@ __all__ = [
     "mhc_sinkhorn_readback",
     "mhc_sinkhorn_readback_from_execution",
     "mhc_sinkhorn_request",
+    "validate_mhc_sinkhorn_backend_consistency",
 ]

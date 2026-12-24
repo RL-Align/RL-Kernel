@@ -13,6 +13,7 @@ from rl_engine.models.magi2.mhc_sinkhorn_profile import (
     mhc_sinkhorn_readback,
     mhc_sinkhorn_readback_from_execution,
     mhc_sinkhorn_request,
+    validate_mhc_sinkhorn_backend_consistency,
 )
 from rl_engine.models.magi2.strict_backend_profile import (
     CUDA_STRICT_PROFILE_ID,
@@ -22,6 +23,7 @@ from rl_engine.models.magi2.strict_backend_profile import (
     ROCM_STRICT_PROFILE_ID,
     Magi2ShapeRequest,
     Magi2Topology,
+    OperatorRequest,
     RuntimeDeterminismReadback,
     StaticTestReadbackProvider,
     StrictBackendProfileError,
@@ -184,6 +186,46 @@ def test_unknown_backend_rejected() -> None:
         mhc_sinkhorn_backend_id("cuda", backend="missing")
     with pytest.raises(StrictBackendProfileError, match="not in approved backends"):
         mhc_sinkhorn_request("cuda", backend="missing")
+
+
+def test_backend_consistency_check_rejects_mixed_backends() -> None:
+    native = mhc_sinkhorn_request("cuda", layer=0)
+    native_2 = mhc_sinkhorn_request("cuda", layer=1)
+    triton = mhc_sinkhorn_request("cuda", backend="triton", layer=0)
+    triton_2 = mhc_sinkhorn_request("cuda", backend="triton", layer=1)
+    other = OperatorRequest(
+        operator="det_gemm",
+        requested_backend_id="rlkernel.det_gemm.sm90.v1",
+        requested_dtype="bfloat16",
+    )
+
+    assert (
+        validate_mhc_sinkhorn_backend_consistency([native, other, native_2])
+        == native.requested_backend_id
+    )
+    assert (
+        validate_mhc_sinkhorn_backend_consistency([triton, triton_2]) == triton.requested_backend_id
+    )
+
+    rb_native = mhc_sinkhorn_readback(native)
+    rb_triton = mhc_sinkhorn_readback(triton)
+    assert validate_mhc_sinkhorn_backend_consistency([rb_native, rb_native]) == (
+        rb_native.actual_backend_id
+    )
+    assert validate_mhc_sinkhorn_backend_consistency([rb_triton]) == (rb_triton.actual_backend_id)
+
+    with pytest.raises(StrictBackendProfileError, match="mixed 'mhc_sinkhorn' backend IDs"):
+        validate_mhc_sinkhorn_backend_consistency([native, triton])
+    with pytest.raises(StrictBackendProfileError, match="mixed 'mhc_sinkhorn' backend IDs"):
+        validate_mhc_sinkhorn_backend_consistency([rb_native, rb_triton])
+    with pytest.raises(StrictBackendProfileError, match="!= expected"):
+        validate_mhc_sinkhorn_backend_consistency(
+            [native], expected_backend_id=triton.requested_backend_id
+        )
+    with pytest.raises(StrictBackendProfileError, match="no 'mhc_sinkhorn' entries"):
+        validate_mhc_sinkhorn_backend_consistency([other])
+    with pytest.raises(StrictBackendProfileError, match="OperatorRequest or OperatorReadback"):
+        validate_mhc_sinkhorn_backend_consistency([object()])
 
 
 def test_approved_triton_backend_silent_switch_still_fails_closed() -> None:
