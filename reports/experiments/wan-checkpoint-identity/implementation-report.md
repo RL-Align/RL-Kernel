@@ -32,12 +32,13 @@
 - 本机到 `huggingface.co` 不可达；`hf-mirror.com` 的 LFS 下载实测约 1 MB/s，
   25.7 GB transformer 权重下载约需 7 小时，当前环境不具备该下载预算，故**未下载
   完整权重**，也未伪造任何权重 SHA/digest 结果。
-- 已实际执行的 metadata 审计：`HF_ENDPOINT=https://hf-mirror.com python3
-  tools/weights/verify_wan_checkpoint.py --profile wan2.1-t2v-1.3b --remote-metadata
-  --redirect-host-allowlist cas-bridge.xethub.hf.co` 通过（`ok=True`，8 个 shard
-  headers range + 小文件校验）；`--profile all` 在 1.3B 完成后对 5B 的 Hub revision
-  请求遇到镜像 HTTP 429 限流，未完成 5B 在线复核。5B 的 metadata/headers 已从镜像
-  单独读取并写入 pin；本地 stub 测试覆盖两个 profile 全部 17 shards。
+- 已实际执行的 metadata 审计：`HF_ENDPOINT=https://hf-mirror.com
+  --redirect-host-allowlist cas-bridge.xethub.hf.co` 下
+  `--profile wan2.1-t2v-1.3b --remote-metadata` 与 `--profile wan2.2-ti2v-5b
+  --remote-metadata` 分别通过（均 `ok=True`，全部 17 个 shard headers range + 小文件
+  校验）。一次 `--profile all` 合并运行在 1.3B 完成后对 5B 的 Hub revision 请求遇到
+  镜像瞬时 HTTP 429 限流，单独重试 5B 通过；本地 stub 测试覆盖两个 profile 全部
+  17 shards 与协议/重定向反例。
 
 ## 门禁与未决事项（需主人/维护者确认）
 
@@ -86,8 +87,8 @@
 - `mkdocs build --strict -f mkdocs.yaml` 未运行：当前环境未安装 `mkdocs`。
 - Remote metadata（镜像实际运行）：
   - `--profile wan2.1-t2v-1.3b` → `ok=True`；
-  - `--profile all` → 1.3B `ok=True`，5B Hub revision 请求遇到镜像 HTTP 429（限流），
-    未完成 5B 在线审计。
+  - `--profile wan2.2-ti2v-5b` → `ok=True`（重试后完成）；
+  - `--profile all` 单次合并运行曾在 5B revision 请求遇到镜像瞬时 HTTP 429（限流）。
 - 完整 25.7 GB 权重下载与实权重 BF16 digest：未运行（带宽/磁盘预算不足），见上。
 
 ## 代码审阅闭环
