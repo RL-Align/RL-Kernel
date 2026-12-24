@@ -18,8 +18,15 @@ from rl_engine.models.muse_glimmer.serving import (
 
 
 def test_strict_defaults_pass():
-    check_strict_serving(StrictServingConfig())
+    check_strict_serving(StrictServingConfig("1.0"))
     check_strict_serving(StrictServingConfig(variant="1.5", context_length=131072, top_k=0))
+
+
+def test_variant_is_required():
+    with pytest.raises(TypeError, match="variant"):
+        StrictServingConfig()  # type: ignore[call-arg]
+    with pytest.raises(StrictServingError, match="variant"):
+        check_strict_serving(StrictServingConfig("2.0"))
 
 
 @pytest.mark.parametrize(
@@ -32,6 +39,7 @@ def test_strict_defaults_pass():
         ({"radix_cache": True}, "radix"),
         ({"speculative_decoding": True}, "speculative"),
         ({"mixed_chunk": True}, "mixed"),
+        ({"cuda_graph": True}, "CUDA-graph"),
         ({"modalities": ("text", "image")}, "text only"),
         ({"temperature": 0.7}, "temperature"),
         ({"top_k": 50}, "top-k"),
@@ -48,11 +56,11 @@ def test_strict_defaults_pass():
 )
 def test_each_non_strict_setting_is_refused(change, message):
     with pytest.raises(StrictServingError, match=message):
-        check_strict_serving(dataclasses.replace(StrictServingConfig(), **change))
+        check_strict_serving(dataclasses.replace(StrictServingConfig("1.5"), **change))
 
 
 def test_every_problem_is_reported_at_once():
-    config = StrictServingConfig(page_size=64, top_p=0.5, radix_cache=True)
+    config = StrictServingConfig("1.0", page_size=64, top_p=0.5, radix_cache=True)
     with pytest.raises(StrictServingError) as info:
         check_strict_serving(config)
     assert all(word in str(info.value) for word in ("page size", "top-p", "radix"))

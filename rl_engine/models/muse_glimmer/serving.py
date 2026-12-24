@@ -5,10 +5,12 @@
 A rollout engine reports its settings as a :class:`StrictServingConfig`;
 :func:`check_strict_serving` refuses every setting under which the rollout's selected-token
 log-probabilities could differ from the trainer's: page size other than 16, a KV cache other
-than BF16, prefix/radix caching, speculative decoding, mixed prefill/decode chunks,
-non-text inputs, temperature other than 1 and any logits processor (top-k, top-p, min-p,
-penalties, logit bias, grammar). Engine adapters translate their own option names into this
-record; nothing here imports an engine.
+than BF16, prefix/radix caching, speculative decoding, mixed prefill/decode chunks, CUDA-graph
+decode (the strict paged step reads the host on every layer, so it runs eager until a
+graph-safe step exists), non-text inputs, temperature other than 1 and any logits processor
+(top-k, top-p, min-p, penalties, logit bias, grammar). Engine adapters translate their own
+option names into this record (vLLM's ``enforce_eager=False``, its default, is
+``cuda_graph=True``); nothing here imports an engine.
 """
 
 from __future__ import annotations
@@ -41,17 +43,19 @@ class StrictServingError(MuseGlimmerWorkloadError):
 class StrictServingConfig:
     """An engine's rollout settings, in engine-neutral names (defaults are the strict ones).
 
-    ``top_k`` of 0 or -1, ``top_p`` of 1 and ``min_p`` of 0 mean disabled, as in the engines.
-    ``context_length`` is the engine's maximum sequence length (``None``: not set).
+    ``variant`` has no default: the adapter names the checkpoint it serves. ``top_k`` of 0 or
+    -1, ``top_p`` of 1 and ``min_p`` of 0 mean disabled, as in the engines. ``context_length``
+    is the engine's maximum sequence length (``None``: not set).
     """
 
-    variant: str = "1.0"
+    variant: MuseGlimmerVariant | str
     page_size: int = PAGE_SIZE
     kv_cache_dtype: str = "bfloat16"
     prefix_cache: bool = False
     radix_cache: bool = False
     speculative_decoding: bool = False
     mixed_chunk: bool = False
+    cuda_graph: bool = False
     modalities: tuple[str, ...] = ("text",)
     temperature: float = 1.0
     top_k: int = -1
@@ -99,6 +103,7 @@ def check_strict_serving(config: StrictServingConfig) -> None:
     need(not config.radix_cache, "radix caching must be disabled")
     need(not config.speculative_decoding, "speculative decoding is not supported")
     need(not config.mixed_chunk, "mixed prefill/decode chunks must be disabled")
+    need(not config.cuda_graph, "CUDA-graph decode is not graph-safe yet; run eager")
     need(tuple(config.modalities) == ("text",), f"text only, got {tuple(config.modalities)}")
     need(float(config.temperature) == 1.0, f"temperature must be 1, got {config.temperature}")
     need(int(config.top_k) in (0, -1), f"top-k must be disabled, got {config.top_k}")
