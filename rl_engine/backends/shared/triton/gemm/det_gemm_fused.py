@@ -887,8 +887,8 @@ def _fused_tree_gemm_impl(
         else:
             _det_gemm_tree_reduce_kernel[
                 (
-                    len(operations),
                     triton.cdiv(m_size * n_size, _REDUCTION_BLOCK),
+                    len(operations),
                 )
             ](
                 workspace,

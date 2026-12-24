@@ -822,7 +822,7 @@ def test_triton_final_tree_level_direct_output_matches_legacy_copy_raw_bytes():
     upper = torch.tensor([1], device=DEV, dtype=torch.int64)
     root = torch.tensor([2], device=DEV, dtype=torch.int64)
     block = 256
-    grid = (1, triton.cdiv(m_size * n_size, block))
+    grid = (triton.cdiv(m_size * n_size, block), 1)
     _det_gemm_tree_reduce_kernel[grid](
         legacy_workspace,
         lower,
