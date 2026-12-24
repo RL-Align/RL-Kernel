@@ -16,6 +16,8 @@ as L1 ``MuseKVPool.prepare``). Write slots are SGLang's ``out_cache_loc``; each 
 
 from __future__ import annotations
 
+import dataclasses
+
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -37,6 +39,13 @@ class Request:
     @property
     def seq_len(self) -> int:
         return self.prefix_len + self.row_end - self.row_start
+
+
+def _h2d(t: torch.Tensor, device) -> torch.Tensor:
+    """Host -> device without a stream sync (caching pinned allocator; the copy's event guards reuse)."""
+    if torch.device(device).type != "cuda":
+        return t.to(device)
+    return t.pin_memory().to(device, non_blocking=True)
 
 
 def sliding_origin(prefix_len: int) -> int:
@@ -86,10 +95,15 @@ class SGLangPagedKV:
         self.mode, self.requests = requests_of(forward_batch)
         self.num_rows = self.requests[-1].row_end
         device = req_to_token.device
-        self.layout = MuseStepLayout.from_lens(
+        host = MuseStepLayout.from_lens(
             [r.row_end - r.row_start for r in self.requests],
             starts=[r.prefix_len for r in self.requests],
-            device=device,
+        )
+        # host-built, then pinned + non_blocking: a pageable H2D copy (``torch.tensor(.., device=cuda)``)
+        # synchronizes the stream every forward and serializes SGLang's CPU scheduling with the GPU
+        self.layout = dataclasses.replace(
+            host, cu_seqlens=_h2d(host.cu_seqlens, device), positions=_h2d(host.positions, device),
+            seq_lens=_h2d(host.seq_lens, device),
         )
         n = len(self.requests)
         req_index = forward_batch.req_pool_indices[:n].to(torch.int64)
@@ -118,7 +132,7 @@ class SGLangPagedKV:
             tables=tables,
             slots={kind: slots for kind in kinds},
             kv_origin=(
-                {SLIDING_ATTENTION: torch.tensor(origins[SLIDING_ATTENTION], dtype=torch.int32, device=device)}
+                {SLIDING_ATTENTION: _h2d(torch.tensor(origins[SLIDING_ATTENTION], dtype=torch.int32), device)}
                 if SLIDING_ATTENTION in kinds
                 else {}
             ),
@@ -135,8 +149,8 @@ class SGLangPagedKV:
     @staticmethod
     def _table(req_to_token, req_index, origin, ends, device) -> torch.Tensor:
         width = max(-(-(e - o) // PAGE_SIZE) for e, o in zip(ends, origin))
-        o = torch.tensor(origin, dtype=torch.int64, device=device)
-        e = torch.tensor(ends, dtype=torch.int64, device=device)
+        o = _h2d(torch.tensor(origin, dtype=torch.int64), device)
+        e = _h2d(torch.tensor(ends, dtype=torch.int64), device)
         pos = o[:, None] + torch.arange(width, device=device, dtype=torch.int64)[None, :] * PAGE_SIZE
         valid = pos < e[:, None]
         safe = torch.where(valid, pos, (e[:, None] - 1) // PAGE_SIZE * PAGE_SIZE)
