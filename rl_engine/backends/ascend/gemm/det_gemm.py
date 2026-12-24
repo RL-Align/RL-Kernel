@@ -7,7 +7,10 @@ Forward: hand-written Ascend C Cube + Vector kernels (`_C_npu.det_gemm_ascend_*`
 32-element leaves along the reduction dimension are accumulated in FP32 on the
 Cube unit (Mmad), rounded once to BF16 (Fixpipe F322BF16), and merged pairwise
 on the Vector unit by the CUDA mid-split BF16-add tree, so per-element numerics
-are batch-invariant and TP=2 half-K additive (matching the CUDA SM90 algorithm).
+are batch-invariant; for a leaf-aligned half-K split (``K % 64 == 0``) a
+simulated TP=2 (a+b) matches TP=1 bitwise (matching the CUDA SM90 half-K
+contract). A split that lands inside a 32-element leaf pads each half
+separately and is not bitwise.
 
 Backward: reuses the forward kernel on transposed operands, exactly like the
 CUDA op: dA = dC @ B^T, dB = A^T @ dC (with the canonical [N,K] layout

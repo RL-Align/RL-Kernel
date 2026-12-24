@@ -47,9 +47,11 @@ explicitly.
 - **Reduction tree**: 32-element leaves accumulate in FP32 in ascending order
   on the Cube unit (`Mmad`) and round once to BF16 (Fixpipe `F322BF16`,
   round-to-nearest-even); leaves merge through the CUDA `mid_tree_merge_count`
-  mid-split tree of BF16 adds on the Vector unit. A contiguous half-K GEMM is
-  one child of the tree, so simulated TP=2 (a+b) matches TP=1 bitwise — the
-  same TP contract as CUDA/Triton.
+  mid-split tree of BF16 adds on the Vector unit. When the two halves are
+  leaf-aligned (i.e. `K % 64 == 0`), a contiguous half-K GEMM is one child of
+  the tree, so simulated TP=2 (a+b) matches TP=1 bitwise — the same TP contract
+  as CUDA/Triton. A split that lands inside a 32-element leaf pads each half
+  separately and is not bitwise.
 - **Reduction length**: `TREE_DEPTH = 20` supports `R <= 32 × 2^20 =
   33,554,432`, lifting the previous 32,768 cap. This covers long-context
   weight gradients (`R = tokens`) and the vocab-sized LM-head input gradient
