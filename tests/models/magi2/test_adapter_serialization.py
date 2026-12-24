@@ -210,7 +210,9 @@ def test_rejects_wrong_base_digest_stale_version_and_corrupted_payload() -> None
         deserialize_adapter_bytes(blob + b"\x00", expected_base_digest=BASE_DIGEST)
 
     # Tamper header metadata without updating manifest_digest.
-    bad_meta = _patch_raw_safetensors(blob, lambda h, _d: h["__metadata__"].update({"alpha": "9.0"}))
+    bad_meta = _patch_raw_safetensors(
+        blob, lambda h, _d: h["__metadata__"].update({"alpha": "9.0"})
+    )
     with pytest.raises(AdapterSerializationError, match="manifest_digest mismatch"):
         deserialize_adapter_bytes(bad_meta, expected_base_digest=BASE_DIGEST)
 
@@ -333,3 +335,72 @@ def test_apply_lora_factors_validates_all_before_copying() -> None:
         )
     assert torch.equal(dst.lora_A, orig_a)
     assert torch.equal(dst.lora_B, orig_b)
+
+
+def test_peft_names_and_unrecognized_factor_names_validated() -> None:
+    # PEFT-style names must be paired and rank-checked (not skipped).
+    with pytest.raises(AdapterSerializationError, match="does not match rank=16"):
+        serialize_adapter_bytes(
+            {
+                "q.lora_A.default.weight": torch.ones(2, 8),
+                "q.lora_B.default.weight": torch.ones(6, 2),
+            },
+            base_checkpoint_digest=BASE_DIGEST,
+            adapter_version="v2",
+            rank=16,
+            alpha=4.0,
+        )
+
+    # Valid PEFT-style pair round-trips cleanly.
+    blob, art = serialize_adapter_bytes(
+        {
+            "q.lora_A.default.weight": torch.ones(2, 8),
+            "q.lora_B.default.weight": torch.ones(6, 2),
+        },
+        base_checkpoint_digest=BASE_DIGEST,
+        adapter_version="v2",
+        rank=2,
+        alpha=4.0,
+    )
+    loaded = deserialize_adapter_bytes(
+        blob, expected_base_digest=BASE_DIGEST, expected_adapter_version="v2"
+    )
+    assert loaded.manifest.manifest_digest == art.manifest.manifest_digest
+
+    # Unpaired PEFT name rejected.
+    with pytest.raises(AdapterSerializationError, match="unpaired LoRA factor"):
+        serialize_adapter_bytes(
+            {"q.lora_A.default.weight": torch.ones(2, 8)},
+            base_checkpoint_digest=BASE_DIGEST,
+            adapter_version="v2",
+            rank=2,
+            alpha=4.0,
+        )
+
+    # Unrecognized factor name (neither lora_A nor lora_B segment) rejected.
+    with pytest.raises(AdapterSerializationError, match="unrecognized LoRA factor name"):
+        serialize_adapter_bytes(
+            {"q.weight": torch.ones(2, 8)},
+            base_checkpoint_digest=BASE_DIGEST,
+            adapter_version="v2",
+            rank=2,
+            alpha=4.0,
+        )
+
+    # A-only and B-only rank mismatches are each caught independently.
+    with pytest.raises(AdapterSerializationError, match="LoRA A shape"):
+        serialize_adapter_bytes(
+            {"lora_A": torch.ones(4, 8), "lora_B": torch.ones(6, 2)},
+            base_checkpoint_digest=BASE_DIGEST,
+            adapter_version="v2",
+            rank=2,
+            alpha=4.0,
+        )
+    with pytest.raises(AdapterSerializationError, match="LoRA B shape"):
+        serialize_adapter_bytes(
+            {"lora_A": torch.ones(2, 8), "lora_B": torch.ones(6, 4)},
+            base_checkpoint_digest=BASE_DIGEST,
+            adapter_version="v2",
+            rank=2,
+            alpha=4.0,
+        )

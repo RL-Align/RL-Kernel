@@ -136,27 +136,38 @@ def _json_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _lora_pair_info(name: str) -> tuple[str, str] | None:
-    """Return ``(prefix, 'A'|'B')`` for ``lora_A``/``lora_B`` keys, else ``None``."""
-    if name == "lora_A":
-        return ("", "A")
-    if name == "lora_B":
-        return ("", "B")
-    if name.endswith(".lora_A"):
-        return (name[: -len(".lora_A")], "A")
-    if name.endswith(".lora_B"):
-        return (name[: -len(".lora_B")], "B")
-    return None
+def _lora_pair_info(name: str) -> tuple[str, str]:
+    """Return ``(pair_key, 'A'|'B')`` for LoRA A/B keys, rejecting unknown names.
+
+    Matches ``lora_A`` / ``lora_B`` as a whole dot-separated path segment so both
+    plain names (``attn.q.lora_A``) and PEFT names (``q.lora_A.default.weight``)
+    are paired and rank-checked.
+    """
+    parts = name.split(".")
+    matches = [
+        (idx, "A" if part == "lora_A" else "B")
+        for idx, part in enumerate(parts)
+        if part in ("lora_A", "lora_B")
+    ]
+    _require(
+        len(matches) == 1,
+        f"unrecognized LoRA factor name {name!r}: expected exactly one "
+        "'lora_A' or 'lora_B' path segment",
+    )
+    idx, side = matches[0]
+    key_parts = parts[:idx] + ["<LORA>"] + parts[idx + 1 :]
+    return (".".join(key_parts), side)
 
 
 def _validate_rank_and_pairs(specs: Sequence[AdapterTensorSpec], rank: int) -> None:
-    """Require every LoRA A has a paired B (and vice versa) matching ``rank``."""
+    """Require every tensor is a valid LoRA A/B factor paired with matching ``rank``."""
     pairs: dict[str, dict[str, tuple[int, ...]]] = {}
     for spec in specs:
-        info = _lora_pair_info(spec.name)
-        if info is None:
-            continue
-        prefix, side = info
+        prefix, side = _lora_pair_info(spec.name)
+        _require(
+            side not in pairs.get(prefix, {}),
+            f"duplicate LoRA {side} factor for {prefix or '<root>'}",
+        )
         pairs.setdefault(prefix, {})[side] = spec.shape
     for prefix, sides in sorted(pairs.items()):
         label = prefix or "<root>"
