@@ -279,6 +279,24 @@ def test_rotation_meets_its_tier(device, site, dtype):
     _check_rotation(device, SITES[site], dtype, _wrong_angles(SITES[site])["H and W swapped"])
 
 
+@on_sites(["small"], ["reduced"])
+def test_each_sample_uses_its_own_positions(device, site):
+    """The second sample is one second later in its clip."""
+    site = SITES[site]
+    first = site.positions(device)
+    later = first + first.new_tensor([1, 0, 0])[:, None, None]
+    angles = site.angles(torch.cat([first, later]))
+    assert _same_bits(angles, torch.cat([site.angles(first), site.angles(later)]))
+    table = rotary_table(angles, site.heads, BF16)
+    assert not _same_bits(*table.cos) and not _same_bits(*table.sin)
+    hidden, _ = _inputs(site, device, BF16, batch=2)
+    alone = [
+        apply_rotary(x, rope.RotaryTable(cos, sin), site.heads)
+        for x, cos, sin in zip(*(part.split(1) for part in (hidden, *table)))
+    ]
+    assert _same_bits(apply_rotary(hidden, table, site.heads), torch.cat(alone))
+
+
 # --- the module ---------------------------------------------------------------------------------
 
 
@@ -432,12 +450,10 @@ def test_module_meets_the_fp32_tier(gated, masked):
 PROJECTIONS = ("to_q", "to_k", "to_v", "to_gate_logits", "to_out.0")
 
 
-@needs_approved_gpu
-@pytest.mark.parametrize("site", ["reduced", "p0"])
-def test_projections_meet_their_tier(site):
+def _check_projections(site):
     """Each linear on the input and the cotangent that it received inside the module."""
-    module, seen = _module(SITES[site], "cuda", BF16), {}
-    hidden, cotangent = _inputs(SITES[site], "cuda", BF16)
+    module, seen = _module(site, "cuda", BF16), {}
+    hidden, cotangent = _inputs(site, "cuda", BF16)
 
     def own_input(linear, args):
         return (args[0].view_as(args[0]),)  # so that each linear has its own input gradient
@@ -449,7 +465,7 @@ def test_projections_meet_their_tier(site):
         linear = module.get_submodule(name)
         linear.register_forward_pre_hook(own_input)
         linear.register_forward_hook(functools.partial(keep, name))
-    output = module(hidden.requires_grad_(), SITES[site].table("cuda", BF16))
+    output = module(hidden.requires_grad_(), site.table("cuda", BF16))
     tensors = [x for name in PROJECTIONS for x in seen[name]]
     gradients = iter(torch.autograd.grad(output, tensors, cotangent))
     tier, results = ("reduction",) * 4, {}
@@ -464,13 +480,20 @@ def test_projections_meet_their_tier(site):
 
 
 @needs_approved_gpu
+@pytest.mark.parametrize("site", ["reduced", "p0"])
+def test_projections_meet_their_tier(site):
+    """The BF16 value and gradients, also those of the weights."""
+    _check_projections(SITES[site])
+
+
+@needs_approved_gpu
 @pytest.mark.parametrize("bias", [0.1, 1.0], ids=["small-bias", "large-bias"])
 def test_cuda_module(bias):
     """The BF16 output and hidden-state gradient, as a check of these fixed inputs only.
 
     No tier is made for the roundings of a whole module, and other inputs can miss it. The docstring
     of ``self_attention.py`` has the numbers. The gradients of the weights are only printed, and
-    some miss it here: the FP32 test and ``LTX2_REF`` cover them.
+    some miss it here: ``test_projections_meet_their_tier`` grades those of the linears.
 
     With a V bias of 1 the tokens of V share a vector, which attention returns whatever its weights
     are. It raises the RMS before ``to_out`` from 0.11 to 1.08, so a mistake in Q or K changes the
