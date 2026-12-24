@@ -69,8 +69,9 @@ rasterization, or on the schedule below.
   multicast; the grid can be capped (persistent CTAs walk work items in a fixed static order while
   the producer runs ahead into the next item). These only change where operands come from and
   when, never which instructions consume them. Defaults: clusters of two when there are several
-  M-tiles and at least two N-tiles; no grid cap; subtree per CTA = 8 for several M-tiles, and for
-  one M-tile (decode) the size minimising waves x (segments per CTA + 1).
+  M-tiles and at least two N-tiles; no grid cap; subtree per CTA = the size minimising
+  waves x (segments per CTA + 1), ties to the larger subtree, with an 8-segment subtree counted
+  1.4x for one M-tile (decode streams W through 5 instead of 7 stages).
 * The fold of a CTA keeps at most three 64-register FP32 sets live; for an 8-segment subtree
   `(p0+p1)+(p2+p3)` waits in shared memory while `p6` and `p7` accumulate.
 * **Schedule** `per_cta` in {8, 4, 2, 1} (`select_per_cta`): a CTA folds an aligned subtree of
