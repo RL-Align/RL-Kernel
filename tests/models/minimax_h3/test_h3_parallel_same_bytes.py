@@ -303,6 +303,47 @@ def test_gemm_f32_reads_strided_views_and_rounds_once():
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
 
+@pytest.mark.parametrize(
+    ("dt_a", "dt_b"),
+    [
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.bfloat16),
+    ],
+    ids=["b16-b16", "b16-f32", "f32-b16"],
+)
+def test_gemm_f32_is_fp32_arithmetic(dt_a, dt_b):
+    """Within FP32's error of the FP64 product, which a TF32 dot of an FP32 operand is not (about
+    1e-4), for values whose low mantissa bits matter."""
+
+    pytest.importorskip("triton")
+    a, b = _t((130, 896), dt_a, 6), _t((896, 70), dt_b, 7)
+    want = a.double() @ b.double()
+    error = float((g.gemm_f32(a, b).double() - want).norm() / want.norm())
+    assert error < 5e-6, error
+
+
+@pytest.mark.parametrize(
+    ("version", "capability", "copies"),
+    [
+        ("3.7.1", (10, 0), True),
+        ("3.8.0", (10, 0), False),
+        ("3.8.0+cu130", (10, 0), False),
+        ("3.7.1", (9, 0), False),
+        ("4.0.0", (10, 0), False),
+    ],
+)
+def test_only_the_affected_triton_and_gpu_copy(monkeypatch, version, capability, copies):
+    pytest.importorskip("triton")
+    monkeypatch.setattr(g.triton, "__version__", version)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index: capability)
+    g._ieee_dot_needs_fp32_loads.cache_clear()
+    try:
+        assert g._ieee_dot_needs_fp32_loads(0) is copies
+    finally:
+        g._ieee_dot_needs_fp32_loads.cache_clear()
+
+
 def test_gemm_f32_refuses_other_dtypes():
     a = torch.zeros(4, 4, dtype=torch.float16, device="cuda")
     with pytest.raises(TypeError):
