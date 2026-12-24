@@ -106,4 +106,5 @@ def test_strict_without_the_sglang_package_ends_the_interpreter(tmp_path):
 def test_strict_selects_the_sglang_package(tmp_path):
     proc = _run("import os; print(os.environ['SGLANG_EXTERNAL_MODEL_PACKAGE'])", {"RL_KERNEL_MUSE_STRICT": "1",
                 "RL_KERNEL_MUSE_SGLANG_MODE": "strict"}, tmp_path)
-    assert proc.returncode == 0 and proc.stdout.strip() == "rl_engine.integrations.engines.rollout.sglang.models"
+    # rl_engine's logger writes its init lines to stdout in the merged tree: the print is the last line
+    assert proc.returncode == 0 and proc.stdout.strip().splitlines()[-1] == "rl_engine.integrations.engines.rollout.sglang.models"
