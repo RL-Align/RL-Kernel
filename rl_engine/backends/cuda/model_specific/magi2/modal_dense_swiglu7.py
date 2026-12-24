@@ -110,7 +110,10 @@ class _SwiGLU7Fn(torch.autograd.Function):
         )
         record_backward(
             "modal_dense_swiglu7",
-            kernel_id="rl_engine.backends.shared.triton.model_specific.magi2.modal_dense_swiglu7._swiglu7_bwd_kernel",
+            kernel_id=(
+                "rl_engine.backends.shared.triton.model_specific.magi2"
+                ".modal_dense_swiglu7._swiglu7_bwd_kernel"
+            ),
             impl="fp32_interleaved_swiglu7_bwd",
             family="cuda",
         )
@@ -140,7 +143,10 @@ class _ModalRMSNormBias1Fn(torch.autograd.Function):
         )
         record_backward(
             "modal_dense_swiglu7",
-            kernel_id="rl_engine.backends.shared.triton.model_specific.magi2.modal_dense_swiglu7._rmsnorm_bias1_bwd_rows_kernel",
+            kernel_id=(
+                "rl_engine.backends.shared.triton.model_specific.magi2"
+                ".modal_dense_swiglu7._rmsnorm_bias1_bwd_rows_kernel"
+            ),
             impl="tiled_fp32_rmsnorm_bias1_bwd",
             family="cuda",
         )
