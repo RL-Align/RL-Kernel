@@ -42,7 +42,7 @@ from torch.utils.checkpoint import checkpoint
 
 from rl_engine.contracts.operators.gated_attention import HEAD_DIM, MAX_CONTEXT
 from rl_engine.integrations.common.weights import WeightManifestValidationError
-from rl_engine.models.muse_glimmer import overlay
+from rl_engine.models.muse_glimmer import overlay as _overlay_res_f1
 from rl_engine.models.muse_glimmer.loader import (
     LAYER_CUT,
     WeightSource,
@@ -571,7 +571,7 @@ def project_add_norm(
     if pre_weight is None:
         return MuseHidden(post_norm_residual(y, residual, post_weight, eps=cfg.post_eps), None)
     # RL_KERNEL_MUSE_OVERLAY=1 (op res_f1): the same bytes from the res_f1 consumer kernel.
-    residual, normed = overlay.fused_add_norm(
+    residual, normed = _overlay_res_f1.fused_add_norm(
         y,
         residual,
         post_weight,
@@ -845,13 +845,17 @@ class MuseModel:
     @property
     def kernel_ids(self) -> tuple[str, ...]:
         """The strict base kernel set a forward-evidence record names, the same at every TP size
-        (the vocabulary-parallel head is TP1's selected log-probability bit for bit)."""
+        (the vocabulary-parallel head is TP1's selected log-probability bit for bit), plus the
+        ids of the ``RL_KERNEL_MUSE_OVERLAY`` ops switched on for these backends (none by
+        default; ``rl_engine.ops.muse_overlay``)."""
         ids = (
             f"muse_glimmer.l1[{self.kernels.backend}]",
             f"muse_glimmer.head.selected_logprob[{self.head.backend}]",
         )
         # Active Muse overlay ops (RL_KERNEL_MUSE_OVERLAY=1; none by default) name themselves.
-        return ids + muse_overlay.kernel_ids(backend=self.kernels.backend)
+        return ids + muse_overlay.kernel_ids(
+            backend=self.kernels.backend, head_backend=self.head.backend
+        )
 
     def forward_evidence(
         self, *, side: str, engine: str, mode: str, rows: int, lora: Any = _INSTALLED, **fields: Any

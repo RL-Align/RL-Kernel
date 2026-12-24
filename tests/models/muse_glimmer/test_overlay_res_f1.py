@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""RL_KERNEL_MUSE_OVERLAY switch for res_f1: OFF = the reference [F1] call, ON = the res_f1
-consumer kernel with the same bytes (GPU check on SM90 builds that carry the kernel)."""
+"""RL_KERNEL_MUSE_OVERLAY switch (``rl_engine.ops.muse_overlay``) for res_f1: OFF = the reference
+[F1] call, ON = the res_f1 consumer kernel with the same bytes (GPU check on SM90 builds that
+carry the kernel)."""
 
 from __future__ import annotations
 
@@ -9,17 +10,19 @@ import pytest
 import torch
 
 from rl_engine.models.muse_glimmer import overlay
+from rl_engine.ops import muse_overlay
 
 H = 6656
+KERNEL = muse_overlay.RES_F1.symbols["no_grad"][0]
 
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
-    monkeypatch.delenv(overlay.ENV, raising=False)
-    monkeypatch.delenv(overlay.ENV_OPS, raising=False)
-    overlay._reset_for_tests()
+    monkeypatch.delenv(muse_overlay.OVERLAY_ENV, raising=False)
+    monkeypatch.delenv(muse_overlay.OVERLAY_OPS_ENV, raising=False)
+    muse_overlay._reset_for_tests()
     yield
-    overlay._reset_for_tests()
+    muse_overlay._reset_for_tests()
 
 
 def _spy(monkeypatch):
@@ -30,7 +33,7 @@ def _spy(monkeypatch):
         return a[1], a[0]
 
     def kern(h2, r2, *a):
-        calls.append(overlay.INTEGRATED["res_f1"][1])
+        calls.append(KERNEL)
         return r2, h2
 
     monkeypatch.setattr(overlay, "_reference_fused_add_norm", ref)
@@ -54,39 +57,39 @@ def _call(backend="cuda"):
         ("1", None, "kernel"),
         ("1", "res_f1", "kernel"),
         ("1", " res_f1 ,", "kernel"),
+        ("1", "res_f1.no_grad", "kernel"),
+        ("1", "gated_attn,lmhead_logp", "reference"),
     ],
 )
 def test_switch_selects_kernel_symbol(monkeypatch, env, ops, expect):
     if env is not None:
-        monkeypatch.setenv(overlay.ENV, env)
+        monkeypatch.setenv(muse_overlay.OVERLAY_ENV, env)
     if ops is not None:
-        monkeypatch.setenv(overlay.ENV_OPS, ops)
+        monkeypatch.setenv(muse_overlay.OVERLAY_OPS_ENV, ops)
     calls = _spy(monkeypatch)
     _call()
-    want = "reference" if expect == "reference" else overlay.INTEGRATED["res_f1"][1]
-    assert calls == [want]
+    assert calls == ["reference" if expect == "reference" else KERNEL]
+    res_ids = [k for k in muse_overlay.kernel_ids() if ".res_f1@" in k]
     if expect == "reference":
-        assert overlay.kernel_ids() == ()
-        assert overlay.readback()["ran"] == {}
+        assert res_ids == []
+        assert muse_overlay.readback()["ran"] == {}
     else:
-        (kid,) = overlay.kernel_ids()
-        assert kid.startswith("muse_glimmer.overlay.res_f1@6e10bd8efa73:")
-        assert "seg8_res_f1_persist_kernel" in kid
-        assert overlay.readback()["ran"] == {kid: 1}
+        assert res_ids == ["muse_overlay.res_f1@6e10bd8ef{no_grad}[" + KERNEL + "]"]
+        assert muse_overlay.readback()["ran"] == {"res_f1.no_grad": 1}
 
 
 def test_non_cuda_backend_stays_reference(monkeypatch):
-    monkeypatch.setenv(overlay.ENV, "1")
+    monkeypatch.setenv(muse_overlay.OVERLAY_ENV, "1")
     calls = _spy(monkeypatch)
     _call(backend="triton")
     assert calls == ["reference"]
 
 
 def test_unknown_op_raises(monkeypatch):
-    monkeypatch.setenv(overlay.ENV, "1")
-    monkeypatch.setenv(overlay.ENV_OPS, "res_f1,nope")
-    with pytest.raises(ValueError, match="unknown overlay ops"):
-        overlay.selected()
+    monkeypatch.setenv(muse_overlay.OVERLAY_ENV, "1")
+    monkeypatch.setenv(muse_overlay.OVERLAY_OPS_ENV, "res_f1,nope")
+    with pytest.raises(ValueError, match="known entries"):
+        muse_overlay.active("res_f1", "no_grad")
 
 
 def test_autograd_and_cpu_are_out_of_scope():
@@ -120,12 +123,12 @@ def test_overlay_bytes_equal_reference(monkeypatch, rows, wdtype):
         ref = overlay.fused_add_norm(
             hidden, residual, post_w, pre_w, post_eps=1e-6, pre_eps=1e-6, backend="cuda"
         )
-        monkeypatch.setenv(overlay.ENV, "1")
-        overlay._reset_for_tests()
+        monkeypatch.setenv(muse_overlay.OVERLAY_ENV, "1")
+        muse_overlay._reset_for_tests()
         out = overlay.fused_add_norm(
             hidden, residual, post_w, pre_w, post_eps=1e-6, pre_eps=1e-6, backend="cuda"
         )
-    assert overlay.readback()["ran"] == {overlay.kernel_id("res_f1"): 1}
+    assert muse_overlay.readback()["ran"] == ({"res_f1.no_grad": 1} if rows else {})
     for a, b in zip(ref, out):
         assert a.dtype == b.dtype and a.shape == b.shape
         assert torch.equal(a.view(torch.int16), b.view(torch.int16))

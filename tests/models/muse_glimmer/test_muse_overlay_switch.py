@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""RL_KERNEL_MUSE_OVERLAY selects the lmhead_logp overlay forward kernel; OFF is the reference.
+"""RL_KERNEL_MUSE_OVERLAY (``rl_engine.ops.muse_overlay``): the lmhead_logp overlay forward kernel
+is selected only when switched on; OFF is the reference. The L1 model's forward-evidence
+``kernel_ids`` name every selected op.
 
 CPU-only: the extension module is replaced by a stand-in whose two forward entries record
 which one ran, so the dispatch of the TP1 backend and of the vocabulary-parallel partial
-forward is checked without a GPU. The kernel bits are the kernel loop's GPU evidence.
+forward is checked without a GPU. The kernel bits are the GPU overlay gate's evidence.
 """
 
 from __future__ import annotations
@@ -15,10 +17,10 @@ import torch
 
 import rl_engine.backends.cuda.logprob.softcap_linear_logp as cuda_softcap
 import rl_engine.models.muse_glimmer.vocab_parallel_softcap_logp as vpsl
-import rl_engine.runtime.muse_overlay as overlay
+from rl_engine.ops import muse_overlay as overlay
 
 REF = "fused_softcap_linear_logp_sm90"
-OVL = overlay.INTEGRATED_OPS["lmhead_logp"].symbol
+OVL = overlay.LMHEAD_LOGP.entry_points[0]
 
 
 def _fake_c(calls):
@@ -36,13 +38,19 @@ def _fake_c(calls):
     return SimpleNamespace(**{REF: entry(REF), OVL: entry(OVL)})
 
 
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch):
+    monkeypatch.delenv(overlay.OVERLAY_ENV, raising=False)
+    monkeypatch.delenv(overlay.OVERLAY_OPS_ENV, raising=False)
+    overlay._reset_for_tests()
+    yield
+    overlay._reset_for_tests()
+
+
 @pytest.fixture
 def fake_c(monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(cuda_softcap, "_C", _fake_c(calls))
-    monkeypatch.setattr(overlay, "_used", {})
-    monkeypatch.delenv(overlay.OVERLAY_ENV, raising=False)
-    monkeypatch.delenv(overlay.OVERLAY_OPS_ENV, raising=False)
     return calls
 
 
@@ -50,16 +58,25 @@ def _hidden(rows=4, dim=64):
     return torch.zeros(rows, dim, dtype=torch.bfloat16)
 
 
-@pytest.mark.parametrize("env", [None, "0", "off", ""])
+@pytest.mark.parametrize("env", [None, "0", ""])
 def test_default_off_selects_reference(fake_c, monkeypatch, env):
     if env is not None:
         monkeypatch.setenv(overlay.OVERLAY_ENV, env)
     kernel, ran = cuda_softcap.softcap_forward_kernel(_hidden(), None, 20.0)
     assert kernel is getattr(cuda_softcap._C, REF) and not ran
-    assert overlay.overlay_kernel_ids() == ()
+    assert overlay.kernel_ids() == () and overlay.ran() == ()
 
 
-@pytest.mark.parametrize("ops", [None, "lmhead_logp", " lmhead_logp , "])
+@pytest.mark.parametrize("env", ["true", "on", "2"])
+def test_switch_value_other_than_0_or_1_raises(fake_c, monkeypatch, env):
+    monkeypatch.setenv(overlay.OVERLAY_ENV, env)
+    with pytest.raises(ValueError, match="must be 0 or 1"):
+        cuda_softcap.softcap_forward_kernel(_hidden(), None, 20.0)
+
+
+@pytest.mark.parametrize(
+    "ops", [None, "all", "lmhead_logp", " lmhead_logp , ", "lmhead_logp.forward,gated_attn"]
+)
 def test_on_selects_overlay_symbol(fake_c, monkeypatch, ops):
     monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
     if ops is not None:
@@ -71,14 +88,16 @@ def test_on_selects_overlay_symbol(fake_c, monkeypatch, ops):
 def test_unknown_op_fails_closed(fake_c, monkeypatch):
     monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
     monkeypatch.setenv(overlay.OVERLAY_OPS_ENV, "lmhead_logp,lmhead_lgop")
-    with pytest.raises(ValueError, match="unknown overlay ops"):
+    with pytest.raises(ValueError, match="known entries"):
+        cuda_softcap.softcap_forward_kernel(_hidden(), None, 20.0)
+    monkeypatch.setenv(overlay.OVERLAY_OPS_ENV, "lmhead_logp.backward")
+    with pytest.raises(ValueError, match="known entries"):
         cuda_softcap.softcap_forward_kernel(_hidden(), None, 20.0)
 
 
 def test_missing_overlay_symbol_fails_closed(monkeypatch):
     monkeypatch.setattr(cuda_softcap, "_C", SimpleNamespace(**{REF: object()}))
     monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
-    monkeypatch.delenv(overlay.OVERLAY_OPS_ENV, raising=False)
     with pytest.raises(RuntimeError, match=OVL):
         cuda_softcap.softcap_forward_kernel(_hidden(), None, 20.0)
 
@@ -100,8 +119,7 @@ def test_out_of_scope_calls_run_reference(fake_c, monkeypatch, hidden, bias, cap
 
 def test_other_op_list_turns_lmhead_back_to_reference(fake_c, monkeypatch):
     monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
-    monkeypatch.setitem(overlay.INTEGRATED_OPS, "other", overlay.INTEGRATED_OPS["lmhead_logp"])
-    monkeypatch.setenv(overlay.OVERLAY_OPS_ENV, "other")
+    monkeypatch.setenv(overlay.OVERLAY_OPS_ENV, "gated_attn,res_f1")
     kernel, ran = cuda_softcap.softcap_forward_kernel(_hidden(), None, 20.0)
     assert kernel is getattr(cuda_softcap._C, REF) and not ran
 
@@ -115,34 +133,47 @@ def test_vocab_parallel_partial_forward_dispatch(fake_c, monkeypatch, on):
     parts = vpsl._partial_forward(x, w, torch.zeros(4, dtype=torch.long), "cuda", projections)
     assert len(parts) == 3 and len(projections) == 1
     assert fake_c == [OVL if on else REF]
-    want = (overlay.INTEGRATED_OPS["lmhead_logp"].kernel_id,) if on else ()
-    assert overlay.overlay_kernel_ids() == want
+    assert overlay.ran() == ((("lmhead_logp", "forward"),) if on else ())
 
 
-def test_kernel_id_recorded_once(fake_c, monkeypatch, caplog):
+def test_kernel_id_logged_once(fake_c, monkeypatch, capsys):
     monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
-    with caplog.at_level("WARNING", logger=overlay.__name__):
-        for _ in range(3):
-            overlay.note_overlay_ran("lmhead_logp")
-    kernel_id = overlay.INTEGRATED_OPS["lmhead_logp"].kernel_id
-    assert kernel_id == f"overlay.lmhead_logp@a944346a3dae:{OVL}"
-    assert overlay.overlay_kernel_ids() == (kernel_id,)
-    assert sum(kernel_id in r.getMessage() for r in caplog.records) == 1
+    for _ in range(3):
+        overlay.note_ran("lmhead_logp", "forward")
+    kernel_id = overlay.LMHEAD_LOGP.kernel_id()
+    assert kernel_id == (
+        "muse_overlay.lmhead_logp@a944346a3{forward}[softcap_linear_logp_wgmma_sm90_kernel]"
+    )
+    err = capsys.readouterr().err
+    assert err.count("[rlk-muse-overlay]") == 1
+    assert f"op=lmhead_logp path=forward commit={overlay.LMHEAD_LOGP.commit}" in err
+    assert f"kernel_id={kernel_id}" in err
+    assert overlay.readback()["ran"] == {"lmhead_logp.forward": 3}
 
 
-def test_model_kernel_ids_readback(fake_c, monkeypatch):
+def _fake_model(l1="cuda", head="cuda"):
+    return SimpleNamespace(kernels=SimpleNamespace(backend=l1), head=SimpleNamespace(backend=head))
+
+
+def test_model_kernel_ids_readback(monkeypatch):
     from rl_engine.models.muse_glimmer.model import MuseModel
 
-    fake = SimpleNamespace(
-        kernels=SimpleNamespace(backend="cuda"), head=SimpleNamespace(backend="cuda")
-    )
-    base = (
-        "muse_glimmer.l1[cuda]",
-        "muse_glimmer.head.selected_logprob[cuda]",
-    )
-    assert MuseModel.kernel_ids.fget(fake) == base
+    ids = MuseModel.kernel_ids.fget
+    base = ("muse_glimmer.l1[cuda]", "muse_glimmer.head.selected_logprob[cuda]")
+    assert ids(_fake_model()) == base
     monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
-    overlay.note_overlay_ran("lmhead_logp")
-    assert MuseModel.kernel_ids.fget(fake) == base + (
-        overlay.INTEGRATED_OPS["lmhead_logp"].kernel_id,
+    every = tuple(overlay.OPS[n].kernel_id() for n in sorted(overlay.DEFAULT_OPS))
+    assert ids(_fake_model()) == base + every
+    # The ids depend only on the switch and the backends (trainer and rollout report the same).
+    assert overlay.ran() == ()
+    # A Triton head runs the reference head; Triton layers run no CUDA layer overlay.
+    assert overlay.LMHEAD_LOGP.kernel_id() not in ids(_fake_model(head="triton"))
+    assert ids(_fake_model(l1="triton", head="triton")) == (
+        "muse_glimmer.l1[triton]",
+        "muse_glimmer.head.selected_logprob[triton]",
+    )
+    monkeypatch.setenv(overlay.OVERLAY_OPS_ENV, "lmhead_logp,gated_attn.decode")
+    assert ids(_fake_model()) == base + (
+        overlay.GATED_ATTN.kernel_id(("decode",)),
+        overlay.LMHEAD_LOGP.kernel_id(),
     )

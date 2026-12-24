@@ -1,19 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Muse kernel overlay switch: kernel-loop ops that pass their bitwise hard contract (same bits as
-68edae5c7), selected per op at the reference call sites.
+"""Muse kernel overlay switch: kernel-loop ops whose bytes equal the reference kernels' (same bits
+as 68edae5c7 / bundle0), selected per op at the reference call sites.
 
-``RL_KERNEL_MUSE_OVERLAY=1`` turns the overlay on (default off: the reference kernels, exactly).
-``RL_KERNEL_MUSE_OVERLAY_OPS=<comma list>`` narrows it (default: every integrated op). An entry
-is an op name (``gated_attn``) or one path of it (``gated_attn.decode``); naming any other entry
-raises, so a typo cannot silently run the reference.
+``RL_KERNEL_MUSE_OVERLAY=1`` turns the overlay on; unset, empty or ``0`` is the reference
+(bundle0) behaviour exactly: no overlay kernel runs and no overlay id is reported. Any other
+value raises. ``RL_KERNEL_MUSE_OVERLAY_OPS=<comma list>`` narrows it (unset, empty or ``all`` =
+:data:`DEFAULT_OPS`). An entry is an op name (``gated_attn``) or one path of it
+(``gated_attn.decode``); any other entry raises, so a typo cannot silently run the reference.
+An op or path left out runs its reference kernel.
 
-Paths of ``gated_attn`` follow the kernel schedule: ``decode`` = the split schedule (single-token
-rows), ``prefill`` = the paged monolithic forward, ``train`` = the packed forward and the backward.
+Ops and paths (:data:`OPS`):
 
-An active op never falls back: if ``_C`` lacks its kernels, the call raises. It reports itself
-twice: :func:`kernel_ids` (added to the L1 model's forward-evidence ``kernel_ids``, the readback
-channel of the strict kernel set) and one stderr line per process and path when it first runs.
+* ``gated_attn``: ``decode`` = the split schedule (single-token rows), ``prefill`` = the paged
+  monolithic forward, ``train`` = the packed forward and the backward.
+* ``res_f1``: ``no_grad`` = residual + F1 norm (``fused_add_norm``) after o_proj / down in
+  forwards without autograd (rollout, scoring); autograd forwards keep the reference kernel.
+* ``lmhead_logp``: ``forward`` = the softcap LM-head selected log-probability forward (TP1 and
+  the vocabulary-parallel partials); the backward stays the reference.
+
+Where an op's scope ends (another backend, dtype, width, bias ...) the call runs the reference
+kernel. An op that is switched on but whose kernels are missing from ``rl_engine._C`` (or whose
+build identity differs) raises; it never falls back silently.
+
+Readback: :func:`kernel_ids` names every selected op (``muse_overlay.<op>@<commit>{<paths>}
+[<kernel symbols>]``); the Muse L1 model appends them to its forward-evidence ``kernel_ids``
+(``rlk.muse.forward_evidence.v1``, the strict kernel-set readback that ``check_forward_evidence``
+compares across forwards). They depend only on the switch and the backends, so the trainer and
+rollout of one run report the same set when both run with the same overlay environment. The first
+time an op's overlay kernel runs on a path, one line ``[rlk-muse-overlay] pid=.. op=.. path=..
+commit=.. kernels=.. kernel_id=..`` goes to stderr (once per process and path); :func:`ran` and
+:func:`readback` list the (op, path) pairs that actually ran, with call counts.
 """
 
 from __future__ import annotations
@@ -22,6 +39,7 @@ import os
 import sys
 import threading
 from dataclasses import dataclass
+from typing import Any
 
 OVERLAY_ENV = "RL_KERNEL_MUSE_OVERLAY"
 OVERLAY_OPS_ENV = "RL_KERNEL_MUSE_OVERLAY_OPS"
@@ -30,16 +48,19 @@ OVERLAY_OPS_ENV = "RL_KERNEL_MUSE_OVERLAY_OPS"
 @dataclass(frozen=True)
 class OverlayOp:
     name: str
+    # Kernel-loop commit the overlay kernels were taken from (its bit gates passed there).
     commit: str
     paths: tuple[str, ...]
-    # L1 kernel backends whose call sites dispatch to the overlay.
+    # Which L1 backend decides whether the op dispatches: the layer kernels ("l1") or the head.
+    site: str
     backends: tuple[str, ...]
-    # _C entry points the overlay needs, and the build identity it must report.
+    # _C entry points the overlay needs; optionally a build identity it must report, or a
+    # compiled marker that must return True.
     entry_points: tuple[str, ...]
-    build_id_fn: str
-    build_id: str
-    # Kernel symbols per path (what torch.profiler / cuobjdump show for this build).
     symbols: dict[str, tuple[str, ...]]
+    build_id_fn: str | None = None
+    build_id: str | None = None
+    compiled_fn: str | None = None
 
     def kernel_id(self, paths=None) -> str:
         """``muse_overlay.<op>@<commit>{<paths>}[<kernel symbols>]`` for the given paths."""
@@ -53,6 +74,7 @@ GATED_ATTN = OverlayOp(
     name="gated_attn",
     commit="6ceb637edf4809ac1c00ec1ce4b30b544113d93a",
     paths=("decode", "prefill", "train"),
+    site="l1",
     backends=("cuda",),
     entry_points=("gated_attention_ov_attn_forward", "gated_attention_ov_attn_backward"),
     build_id_fn="gated_attention_ov_attn_build_id",
@@ -69,23 +91,53 @@ GATED_ATTN = OverlayOp(
     },
 )
 
-OPS: dict[str, OverlayOp] = {GATED_ATTN.name: GATED_ATTN}
+# o_proj / down + residual + F1 norm: the res_f1 consumer kernel (kernel loop res_f1 6e10bd8e,
+# S2 verifier gate ready/res_f1/s1.5) on the reference BF16 projection output (fixed_leaf_linear +
+# LoRA delta, unchanged). P = 0 input (BF16 hidden): bytes == fused_add_norm_fwd_kernel.
+RES_F1 = OverlayOp(
+    name="res_f1",
+    commit="6e10bd8efa7374ea62a0ef99cefe14a4c1ccb94f",
+    paths=("no_grad",),
+    site="l1",
+    backends=("cuda",),
+    entry_points=("seg8_res_f1_persist_sm90",),
+    compiled_fn="seg8_res_f1_sm90_compiled",
+    symbols={"no_grad": ("seg8_res_f1_persist_kernel<P=0>",)},
+)
+
+# Softcap LM-head selected log-prob forward on TMA + WGMMA (kernel loop lmhead_logp a944346a,
+# verifier ready/lmhead_logp/s1.1); same canonical 128-tile partials as the reference forward,
+# whose merge kernel and backward are unchanged.
+LMHEAD_LOGP = OverlayOp(
+    name="lmhead_logp",
+    commit="a944346a3dae0bc6ad51099a84b9754414214819",
+    paths=("forward",),
+    site="head",
+    backends=("cuda",),
+    entry_points=("fused_softcap_linear_logp_wgmma_sm90",),
+    symbols={"forward": ("softcap_linear_logp_wgmma_sm90_kernel",)},
+)
+
+OPS: dict[str, OverlayOp] = {op.name: op for op in (GATED_ATTN, RES_F1, LMHEAD_LOGP)}
+# The ops an unqualified RL_KERNEL_MUSE_OVERLAY=1 runs: those that passed the L1 overlay gate
+# (OFF == ON bytes on the real-weight layer cuts; ~/rlk-muse/out-overlay/REPORT.md).
+DEFAULT_OPS: tuple[str, ...] = ("gated_attn", "lmhead_logp", "res_f1")
 
 _lock = threading.Lock()
 _announced: set[tuple[str, str]] = set()
+_counts: dict[tuple[str, str], int] = {}
 _checked: set[str] = set()
+_cache: dict[tuple[str | None, str | None], dict[str, frozenset[str]]] = {}
 
 
-def _selection() -> dict[str, frozenset[str]]:
-    """Op name -> active paths under the current environment (empty when the overlay is off)."""
-    flag = os.environ.get(OVERLAY_ENV, "0").strip()
+def _parse(flag: str | None, raw: str | None) -> dict[str, frozenset[str]]:
+    flag = (flag or "").strip()
     if flag in ("", "0"):
         return {}
     if flag != "1":
         raise ValueError(f"{OVERLAY_ENV} must be 0 or 1, got {flag!r}")
-    raw = os.environ.get(OVERLAY_OPS_ENV)
     if raw is None or raw.strip().lower() in ("", "all"):
-        return {name: frozenset(op.paths) for name, op in OPS.items()}
+        return {name: frozenset(OPS[name].paths) for name in DEFAULT_OPS}
     chosen: dict[str, set[str]] = {}
     for entry in (part.strip() for part in raw.split(",")):
         if not entry:
@@ -99,8 +151,21 @@ def _selection() -> dict[str, frozenset[str]]:
     return {name: frozenset(paths) for name, paths in chosen.items()}
 
 
+def _selection() -> dict[str, frozenset[str]]:
+    """Op name -> active paths under the current environment (empty when the overlay is off)."""
+    key = (os.environ.get(OVERLAY_ENV), os.environ.get(OVERLAY_OPS_ENV))
+    got = _cache.get(key)
+    if got is None:
+        got = _parse(*key)  # raises on a bad value, every time (nothing cached)
+        with _lock:
+            _cache[key] = got
+    return got
+
+
 def active(op: str, path: str) -> bool:
     """Whether ``op`` runs its overlay kernels on ``path`` now."""
+    if op not in OPS:
+        raise KeyError(f"{op!r} is not an integrated Muse overlay op")
     return path in _selection().get(op, frozenset())
 
 
@@ -108,43 +173,61 @@ def active_ops() -> dict[str, tuple[str, ...]]:
     return {name: tuple(sorted(paths)) for name, paths in _selection().items() if paths}
 
 
-def kernel_ids(backend: str | None = None) -> tuple[str, ...]:
-    """Forward-evidence ids of the active ops (empty when the overlay is off), restricted to the
-    ops that dispatch on ``backend`` when one is given."""
-    return tuple(
-        OPS[name].kernel_id(paths)
-        for name, paths in sorted(active_ops().items())
-        if backend is None or backend in OPS[name].backends
-    )
+def kernel_ids(backend: str | None = None, head_backend: str | None = None) -> tuple[str, ...]:
+    """Forward-evidence ids of the selected ops (empty when the overlay is off). With ``backend``
+    (the L1 layer kernels' backend) / ``head_backend`` given, only the ops that dispatch on those
+    backends are named (``head_backend`` defaults to ``backend``)."""
+    if head_backend is None:
+        head_backend = backend
+    out = []
+    for name, paths in sorted(active_ops().items()):
+        op = OPS[name]
+        where = backend if op.site == "l1" else head_backend
+        if where is None or where in op.backends:
+            out.append(op.kernel_id(paths))
+    return tuple(out)
 
 
 def require(op: str, ext) -> None:
     """Fail closed unless ``ext`` (``rl_engine._C``) carries ``op``'s overlay build."""
-    spec = OPS[op]
     if op in _checked:
         return
-    missing = [n for n in (*spec.entry_points, spec.build_id_fn) if not hasattr(ext, n)]
+    spec = OPS[op]
+    names = [*spec.entry_points]
+    names += [n for n in (spec.build_id_fn, spec.compiled_fn) if n]
+    missing = [n for n in names if ext is None or not hasattr(ext, n)]
     if missing:
         raise RuntimeError(
             f"{OVERLAY_ENV}=1 selects overlay op {op!r}, but rl_engine._C lacks {missing}; "
             f"rebuild _C from the overlay branch or set {OVERLAY_OPS_ENV} without it"
         )
-    got = getattr(ext, spec.build_id_fn)()
-    if got != spec.build_id:
-        raise RuntimeError(f"overlay op {op!r}: _C reports build {got!r}, need {spec.build_id!r}")
+    if spec.build_id_fn:
+        got = getattr(ext, spec.build_id_fn)()
+        if got != spec.build_id:
+            raise RuntimeError(
+                f"overlay op {op!r}: _C reports build {got!r}, need {spec.build_id!r}"
+            )
+    if spec.compiled_fn and not getattr(ext, spec.compiled_fn)():
+        raise RuntimeError(
+            f"overlay op {op!r}: _C.{spec.compiled_fn}() is False (build with "
+            "KERNEL_ALIGN_DET_GEMM_SM90=1 for SM90)"
+        )
     with _lock:
         _checked.add(op)
 
 
 def note_ran(op: str, path: str) -> None:
-    """One stderr line per process and (op, path) the first time the overlay kernels run."""
+    """Count a run of ``op``'s overlay kernels on ``path``; one stderr line per process and
+    (op, path) the first time."""
     key = (op, path)
-    if key in _announced:
-        return
     with _lock:
-        if key in _announced:
-            return
-        _announced.add(key)
+        n = _counts.get(key, 0)
+        _counts[key] = n + 1
+        first = key not in _announced
+        if first:
+            _announced.add(key)
+    if not first:
+        return
     spec = OPS[op]
     print(
         f"[rlk-muse-overlay] pid={os.getpid()} op={op} path={path} commit={spec.commit} "
@@ -159,16 +242,38 @@ def ran() -> tuple[tuple[str, str], ...]:
     return tuple(sorted(_announced))
 
 
+def readback() -> dict[str, Any]:
+    """Process-level readback: the switch, the selected ids and what actually ran (counts)."""
+    return dict(
+        enabled=bool(active_ops()),
+        selected=active_ops(),
+        kernel_ids=list(kernel_ids()),
+        ran={f"{op}.{path}": n for (op, path), n in sorted(_counts.items())},
+    )
+
+
+def _reset_for_tests() -> None:
+    with _lock:
+        _announced.clear()
+        _counts.clear()
+        _checked.clear()
+        _cache.clear()
+
+
 __all__ = [
+    "DEFAULT_OPS",
     "GATED_ATTN",
+    "LMHEAD_LOGP",
     "OPS",
     "OVERLAY_ENV",
     "OVERLAY_OPS_ENV",
+    "RES_F1",
     "OverlayOp",
     "active",
     "active_ops",
     "kernel_ids",
     "note_ran",
     "ran",
+    "readback",
     "require",
 ]

@@ -78,9 +78,9 @@ def _partial_forward(x, weight, target, backend, projections=None):
         kernel, overlay = softcap_forward_kernel(x, None, CAP)
         parts = kernel(x, weight, target, None, MULT, CAP, True, projections is not None)
         if overlay:
-            from rl_engine.runtime.muse_overlay import note_overlay_ran
+            from rl_engine.ops import muse_overlay
 
-            note_overlay_ran("lmhead_logp")
+            muse_overlay.note_ran("lmhead_logp", "forward")
         if projections is not None:
             projections.append(parts[3])
         return parts[:3]
