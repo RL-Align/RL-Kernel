@@ -2264,3 +2264,151 @@ def test_strict_paged_default_selects_fa4_production_core(monkeypatch):
     assert result.provenance["num_splits"] == 1
     assert result.provenance["native_attention_arithmetic"] is True
     assert result.provenance["reference_only"] is False
+
+
+def _guard_fake_fa4(calls):
+    def fake_fa4(
+        q,
+        k,
+        v,
+        *,
+        softmax_scale=None,
+        causal=False,
+        num_splits=0,
+        pack_gqa=None,
+        deterministic=False,
+        return_lse=False,
+    ):
+        calls.append(
+            (
+                tuple(q.shape),
+                tuple(k.shape),
+                softmax_scale,
+                causal,
+                num_splits,
+                pack_gqa,
+                deterministic,
+                return_lse,
+            )
+        )
+        return q.clone(), torch.zeros(
+            q.size(0), q.size(2), q.size(1), dtype=torch.float32, device=q.device
+        )
+
+    return fake_fa4
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "match"),
+    [
+        ("core_id", "other.core", "core_id"),
+        ("strict_schedule", "other.schedule", "strict_schedule"),
+        ("num_splits", 2, "num_splits"),
+        ("num_splits", True, "num_splits"),
+        ("deterministic_backward", False, "deterministic_backward"),
+        ("deterministic_backward", 1, "deterministic_backward"),
+        ("split_kv", SplitKVSpec.fixed(128), "Split-KV to be disabled"),
+        ("split_kv", SplitKVSpec.auto(), "Split-KV to be disabled"),
+        ("split_kv", None, "Split-KV to be disabled"),
+        ("fallback", True, "fallback"),
+        ("reference_only", True, "reference_only"),
+    ],
+)
+def test_fa4_core_strict_guard_rejects_mutated_controls_before_op(
+    attribute, value, match, monkeypatch
+):
+    calls = []
+    core = StrictFlashAttention4Core(
+        _op=_guard_fake_fa4(calls), _package_version="4.test"
+    )
+    monkeypatch.setattr(core, "_validate_bshd_inputs", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(core, attribute, value, raising=False)
+    q = torch.randn(1, 4, 12, 128, dtype=torch.bfloat16)
+    k = torch.randn(1, 6, 12, 128, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+
+    with pytest.raises(ValueError, match=match):
+        core.forward_bshd_with_lse(q, k, v, causal=False, scale=0.125)
+    assert calls == []
+
+
+def test_fa4_core_strict_guard_rejects_missing_control_attribute(monkeypatch):
+    calls = []
+
+    class _MissingNumSplitsCore(StrictFlashAttention4Core):
+        @property
+        def num_splits(self):
+            raise AttributeError("num_splits")
+
+    core = _MissingNumSplitsCore(
+        _op=_guard_fake_fa4(calls), _package_version="4.test"
+    )
+    monkeypatch.setattr(core, "_validate_bshd_inputs", lambda *_args, **_kwargs: None)
+    q = torch.randn(1, 4, 12, 128, dtype=torch.bfloat16)
+    k = torch.randn(1, 6, 12, 128, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+
+    with pytest.raises(ValueError, match="missing strict control 'num_splits'"):
+        core.forward_bshd_with_lse(q, k, v, causal=False, scale=0.125)
+    assert calls == []
+
+
+def test_fa4_paged_core_strict_guard_rejects_mutated_controls_before_op(monkeypatch):
+    calls = []
+
+    def fake_paged(
+        q,
+        k_cache,
+        v_cache,
+        *,
+        page_table,
+        seqused_k,
+        max_seqlen_k,
+        softmax_scale=None,
+        causal=False,
+        num_splits=0,
+        pack_gqa=None,
+        deterministic=False,
+        return_lse=False,
+    ):
+        calls.append((tuple(q.shape), tuple(k_cache.shape), num_splits, deterministic))
+        return q.clone(), torch.zeros(
+            q.size(0), q.size(2), q.size(1), dtype=torch.float32, device=q.device
+        )
+
+    core = StrictFlashAttention4Core(
+        _op=_guard_fake_fa4([]),
+        _paged_op=fake_paged,
+        _package_version="4.test",
+    )
+    monkeypatch.setattr(
+        core, "_validate_paged_bshd_inputs", lambda *_args, **_kwargs: None
+    )
+    q = torch.randn(1, 1, 4, 8, dtype=torch.bfloat16)
+    k = torch.randn(2, 2, 4, 8, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    page_table = torch.zeros(1, 1, dtype=torch.int32)
+    seqused_k = torch.tensor([2], dtype=torch.int32)
+
+    result = core.forward_paged_bshd_with_lse(
+        q,
+        k,
+        v,
+        page_table=page_table,
+        seqused_k=seqused_k,
+        max_seqlen_k=4,
+    )
+    assert len(calls) == 1
+    assert tuple(result.out.shape) == tuple(q.shape)
+
+    monkeypatch.setattr(core, "deterministic_backward", False)
+    with pytest.raises(ValueError, match="deterministic_backward"):
+        core.forward_paged_bshd_with_lse(
+            q,
+            k,
+            v,
+            page_table=page_table,
+            seqused_k=seqused_k,
+            max_seqlen_k=4,
+        )
+    assert len(calls) == 1
