@@ -57,6 +57,8 @@ ATTENTION_PROBES = {
     "video_text": (6144, 128, 1024, True),
     "audio_text": (126, 64, 1024, True),
 }
+# Tokens, full projected width.
+RMS_NORM_PROBES = {"video_rms_norm": (6144, 4096), "audio_rms_norm": (126, 2048)}
 
 
 def run_probe(
@@ -95,6 +97,10 @@ def _check_repeat(first: Sequence[TensorRecord], again: Sequence[TensorRecord], 
     for expected, actual in zip(first, again):
         if not actual.same_tensor(expected):
             raise EvidenceError(actual.name, f"does not repeat {where}")
+
+
+def _rms_norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return F.rms_norm(x, weight.shape, weight, 1e-6)
 
 
 def run_strict_probe(code_revision: str) -> tuple[EvidenceTrace, list[int]]:
@@ -144,6 +150,12 @@ def run_strict_probe(code_revision: str) -> tuple[EvidenceTrace, list[int]]:
         captures.append(
             TensorRecord.capture(torch.cat(parts), name="microbatch.output", layout="BHTD")
         )
+
+        for name, (tokens, width) in RMS_NORM_PROBES.items():
+            x = sample(f"{name}.x", "BTD", 1, tokens, width)
+            weight = sample(f"{name}.weight", "D", width)
+            cotangent = sample(f"{name}.cotangent", "BTD", 1, tokens, width)
+            captures += run_probe(name, _rms_norm, (x, weight), ("BTD", "D"), cotangent, "BTD")
 
     weights = next(record for record in inputs if record.name == "linear.weight")
     manifest = EvidenceManifest(

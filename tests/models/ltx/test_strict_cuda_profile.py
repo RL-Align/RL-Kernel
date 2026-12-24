@@ -65,6 +65,8 @@ ROUTES = {
     "attention_masked.backward": f"{EFFICIENT}_backward",
     "det_gemm": TRITON_GEMM,
     "det_gemm.backward": "triton_det_gemm",
+    "rms_norm": "aten::_fused_rms_norm",
+    "rms_norm.backward": "aten::_fused_rms_norm_backward",
 }
 FLAGS = {
     "torch_compile": False,
@@ -321,6 +323,56 @@ def test_efficient_attention_without_a_mask_is_not_the_masked_route():
     assert (
         record(lambda: efficient(q, k, v, mask, 0.0, False))["route.attention_masked"] == EFFICIENT
     )
+
+
+class StandIn:
+    """The schema and name of an operator without its kernel."""
+
+    def __init__(self, func, output):
+        self.name, self._schema, self._output = func.name, func._schema, output
+
+    def has_kernel_for_dispatch_key(self, key):
+        return False
+
+    def __call__(self, *args, **kwargs):
+        return self._output
+
+
+@needs_newer_torch
+def test_rms_norm_is_recorded():
+    """Only CUDA has the fused kernels, so stand-ins replace them here."""
+
+    def runtime(*dtypes):
+        with record_routes() as recorder:
+            for dtype in dtypes:
+                x, weight = torch.ones(1, 3, 8, dtype=dtype), torch.ones(8, dtype=dtype)
+                scale = torch.ones(1, 3, 1)  # FP32 for every input dtype
+                forward = StandIn(torch.ops.aten._fused_rms_norm.default, (x, scale))
+                recorder.__torch_dispatch__(forward, (), (x, [8], weight, 1e-6))
+                backward = StandIn(torch.ops.aten._fused_rms_norm_backward.default, (x, weight))
+                args = (x, x, [8], scale, weight, [True, True])
+                recorder.__torch_dispatch__(backward, (), args)
+        return recorder.runtime(**DECLARED)
+
+    observed = runtime(torch.bfloat16)
+    for operator in ("rms_norm", "rms_norm.backward"):
+        assert observed[f"route.{operator}"] == ROUTES[operator]
+        assert observed[f"dtype.{operator}"] == "bfloat16"
+    with strict_environment():
+        for dtypes, expected in (
+            ([torch.bfloat16], None),
+            ([torch.float32], "float32"),
+            ([torch.bfloat16, torch.float32], "bfloat16+float32"),
+        ):
+            run = on_approved_gpu(runtime(*dtypes))
+            if expected is None:
+                check_strict_run(manifest(run), ["rms_norm", "rms_norm.backward"])
+            else:
+                rejected(run, "dtype.rms_norm", expected, ["rms_norm"])
+        # The parts of an unfused norm have no route, so the run lacks the operator.
+        x = torch.ones(1, 3, 8, dtype=torch.bfloat16)
+        unfused = record_alone(lambda: F.rms_norm(x, (8,), x[0, 0]), **DECLARED)
+    rejected(on_approved_gpu(unfused), "route.rms_norm", "is missing", ["rms_norm"])
 
 
 def test_batch_size_is_observed():
