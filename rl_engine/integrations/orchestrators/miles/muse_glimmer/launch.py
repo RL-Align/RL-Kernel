@@ -66,7 +66,7 @@ def stage_model(model: str, out: Path) -> tuple[Path, dict[str, Any]]:
     src = Path(model).resolve()
     prov_path = src / "muse_glimmer_provenance.json"
     if (src / "tokenizer.json").exists():
-        return src, {"model": str(src), "staged": False}
+        return src, {"model": str(src), "staged": False, **_checkpoint_identity(src)}
     if not prov_path.exists():
         raise LaunchError(f"{src}: neither a tokenizer nor muse_glimmer_provenance.json (only tool-made cuts)")
     prov = json.loads(prov_path.read_text())
@@ -91,6 +91,23 @@ def stage_model(model: str, out: Path) -> tuple[Path, dict[str, Any]]:
         "layers": prov["layers"],
         "tokenizer_from": str(source),
     }
+
+
+def _checkpoint_identity(src: Path) -> dict[str, Any]:
+    """Variant (L0 ``detect_variant``: config.json sha256 against the registered manifests; an
+    unregistered checkpoint raises) and layer count of a full checkpoint, so the verdict checks the
+    markers' variant and the per-layer forward evidence exactly as for a cut (M3-lite)."""
+    from rl_engine.models.muse_glimmer.workload import VARIANTS, detect_variant
+
+    found = detect_variant(src)
+    key = next((k for k, v in VARIANTS.items() if v is found), None)
+    if key is None:
+        raise LaunchError(f"{src}: variant {found.name!r} has no registry key")
+    cfg = json.loads((src / "config.json").read_text())
+    layers = (cfg.get("text_config") or cfg).get("num_hidden_layers")
+    if type(layers) is not int or layers < 1:
+        raise LaunchError(f"{src}/config.json: no num_hidden_layers")
+    return {"variant": key, "layers": layers}
 
 
 def _data_file(data: str) -> str:

@@ -309,3 +309,24 @@ def test_launcher_unknown_flag_and_control_refused():
     with pytest.raises(SystemExit):
         launch.main(["run", "--model", "m", "--data", "d", "--reward-fn", "r", "--steps", "1", "--out", "o",
                      "--control", "nc-x"])
+
+
+def test_full_checkpoint_stage_names_variant_and_layers(tmp_path):
+    """M3-lite: a full checkpoint (tokenizer present, not staged) carries variant + layer count, so the
+    verdict's per-layer readback and marker-variant checks run (no 'unknown layer count')."""
+    from pathlib import Path
+
+    from rl_engine.integrations.orchestrators.miles.muse_glimmer import launch
+
+    for key, path in launch.SOURCES.items():
+        if not (Path(path) / "config.json").is_file():
+            pytest.skip(f"{path} not on this host")
+        staged, info = launch.stage_model(str(path), tmp_path)
+        assert staged == Path(path).resolve() and info["staged"] is False
+        assert info["variant"] == key and info["layers"] == 52
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / "tokenizer.json").write_text("{}")
+    (bad / "config.json").write_text('{"num_hidden_layers": 52}')
+    with pytest.raises(Exception, match="not a registered"):
+        launch.stage_model(str(bad), tmp_path)
