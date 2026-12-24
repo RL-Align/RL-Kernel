@@ -241,6 +241,10 @@ def test_h5_refusals():
         m._torch_log_probs_and_entropy(h, **_score_kw(with_entropy=True))  # grad enabled: a loss term
     with torch.no_grad():  # Miles' forward-only pass asks for the logged entropy metric: omitted, logprobs strict
         assert set(m._torch_log_probs_and_entropy(h, **_score_kw(with_entropy=True, entropy_requires_grad=True))) == {"log_probs"}
+    four_d = m._torch_log_probs_and_entropy(h.unsqueeze(0), **_score_kw())  # Miles' loss wrapper adds a dim
+    assert [t.tolist() for t in four_d["log_probs"]] == [t.tolist() for t in m._torch_log_probs_and_entropy(h, **_score_kw())["log_probs"]]
+    with pytest.raises(hooks.HookError, match=r"\[1, T, H\]"):
+        m._torch_log_probs_and_entropy(torch.zeros(2, 1, 4, dtype=torch.bfloat16), **_score_kw())
     with pytest.raises(hooks.HookError, match="BF16"):
         m._torch_log_probs_and_entropy(h.float(), **_score_kw())
     with pytest.raises(hooks.HookError, match="sampling mask"):

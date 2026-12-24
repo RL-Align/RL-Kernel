@@ -417,6 +417,12 @@ def strict_packed_log_probs(
         raise RuntimeError(f"strict scoring: {menv.TP_F_ERROR}")
     if hidden.dtype != torch.bfloat16:
         raise HookError(f"strict scoring expects the BF16 final hidden rows, got {hidden.dtype}")
+    # The strict model returns [1, T, H] (CONTRACTS.md, Track M); Miles' TorchTitan loss wrapper adds a
+    # leading dim (torchtitan_utils/loss.py:48 ``pred.unsqueeze(0)``, sized for native [T, V] outputs).
+    if hidden.dim() == 4 and hidden.shape[0] == 1 and hidden.shape[1] == 1:
+        hidden = hidden[0]
+    if hidden.dim() != 3 or hidden.shape[0] != 1:
+        raise HookError(f"strict scoring expects hidden rows [1, T, H] (or [1, 1, T, H]), got {tuple(hidden.shape)}")
     chunks = list(
         logit_processors._iter_response_chunks(
             hidden,
