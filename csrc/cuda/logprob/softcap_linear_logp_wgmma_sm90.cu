@@ -406,7 +406,10 @@ __device__ __forceinline__ void subtile_fast(const float (&acc)[128], const int 
 // kTail: D % 64 == 32 adds one two-step block (test widths). Separate instantiation so the
 // D % 64 == 0 kernel keeps its wgmma pipeline unserialized. kSaveProj: also store the BF16
 // projection (the cache for the backward); a template so the default path has no store branch.
-template <bool kTail, bool kSaveProj>
+// kProjOnly (softcap_projection_wgmma_sm90, the bounded backward's projection recompute): the
+// same mainloop, tile and K-ascending chain; the epilogue only stores bf16(acc) to
+// projection[row * V + col] (the kSaveProj store's words), no softcap, exp or partials.
+template <bool kTail, bool kSaveProj, bool kProjOnly = false>
 __global__ void __launch_bounds__(SW_THREADS, 1) softcap_linear_logp_wgmma_sm90_kernel(
     const __grid_constant__ CUtensorMap h_map, const __grid_constant__ CUtensorMap w_map,
     const int *__restrict__ target, float *__restrict__ part_max, float *__restrict__ part_sum,
@@ -524,6 +527,36 @@ __global__ void __launch_bounds__(SW_THREADS, 1) softcap_linear_logp_wgmma_sm90_
     const int lane = tid % 32;
     const int warp = (tid / 32) % 4;
     const int q = lane % 4;
+    if constexpr (kProjOnly) {
+        // One RN BF16 rounding per accumulator (as the kSaveProj store). Column pairs
+        // (2q, 2q + 1) start even: with an even pitch V each pair is one bf16x2 store; an odd
+        // pitch stores per element. TMA zero-fill rows / columns past N / V are not stored.
+        const bool paired = (V & 1) == 0;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = m0 + cw * 64 + warp * 16 + lane / 4 + 8 * h;
+            if (row >= N)
+                continue;
+            nv_bfloat16 *dst = projection + static_cast<int64_t>(row) * V;
+#pragma unroll
+            for (int j = 0; j < SW_BN / 8; ++j) {
+                const int col = n0 + 8 * j + 2 * q;
+                const float a0 = acc[j * 4 + h * 2];
+                const float a1 = acc[j * 4 + h * 2 + 1];
+                if (paired) {
+                    if (col < V)
+                        *reinterpret_cast<__nv_bfloat162 *>(dst + col) =
+                            __halves2bfloat162(__float2bfloat16_rn(a0), __float2bfloat16_rn(a1));
+                } else {
+                    if (col < V)
+                        dst[col] = __float2bfloat16_rn(a0);
+                    if (col + 1 < V)
+                        dst[col + 1] = __float2bfloat16_rn(a1);
+                }
+            }
+        }
+        return;
+    }
     const int quad_base = lane & ~3;
     constexpr unsigned FULL = 0xffffffffu;
     // A warp runs the fast subtiles only if every accumulator of every lane rounds to a finite
@@ -802,4 +835,66 @@ torch::Tensor softcap_wgmma_epilogue_selftest_sm90(std::vector<double> multiplie
     softcap_pack_selftest_kernel<<<sms * 8, 256, 0, stream>>>(c + 6);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return counts.cpu();
+}
+
+// out[N, Vt] = the BF16 projection hidden[N, D] @ w_tile[Vt, D]^T on the forward's TMA + WGMMA
+// engine (kProjOnly): per element the forward's FP32 accumulator (K-ascending k16 steps), one RN
+// BF16 store, i.e. the words save_projection caches. w_tile is a vocabulary slice weight[v0:v1]
+// (rows contiguous). No host sync (graph-capturable). Bounded backward scratch: called on
+// [row chunk, vocabulary slice] blocks.
+torch::Tensor softcap_projection_wgmma_sm90(torch::Tensor hidden, torch::Tensor w_tile,
+                                            torch::Tensor out) {
+#if defined(RL_KERNEL_USE_FAST_MATH)
+    TORCH_CHECK(false, "softcap LM-head was built with fast math; rebuild with KERNEL_ALIGN_USE_FAST_MATH=0");
+#endif
+    TORCH_CHECK(hidden.is_cuda() && w_tile.is_cuda() && out.is_cuda(),
+                "softcap projection operands must be CUDA tensors");
+    TORCH_CHECK(w_tile.device() == hidden.device() && out.device() == hidden.device(),
+                "softcap projection operands must share a device");
+    c10::cuda::CUDAGuard device_guard(hidden.device());
+    TORCH_CHECK(hidden.dim() == 2 && w_tile.dim() == 2 && out.dim() == 2,
+                "softcap projection operands must be 2-D");
+    TORCH_CHECK(hidden.scalar_type() == at::kBFloat16 && w_tile.scalar_type() == at::kBFloat16 &&
+                    out.scalar_type() == at::kBFloat16,
+                "softcap projection operands and output must be bfloat16");
+    TORCH_CHECK(at::cuda::getDeviceProperties(hidden.get_device())->major == 9,
+                "softcap projection WGMMA kernel requires SM90");
+    TORCH_CHECK(hidden.size(0) <= INT_MAX - 256 && hidden.size(1) <= INT_MAX &&
+                    w_tile.size(0) <= INT_MAX - SW_BN,
+                "dimensions exceed the supported launch range");
+    const int N = hidden.size(0);
+    const int D = hidden.size(1);
+    const int V = w_tile.size(0);
+    TORCH_CHECK(w_tile.size(1) == D, "hidden/w_tile hidden-dim mismatch");
+    TORCH_CHECK(out.size(0) == N && out.size(1) == V, "out must be [hidden rows, w_tile rows]");
+    TORCH_CHECK(D > 0 && D % 32 == 0, "D must be a positive multiple of 32 for the SM90 kernel");
+    if (N == 0 || V == 0)
+        return out;
+    TORCH_CHECK(hidden.is_contiguous() && w_tile.is_contiguous() && out.is_contiguous(),
+                "softcap projection operands and output must be contiguous");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(hidden.data_ptr()) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(w_tile.data_ptr()) % 16 == 0,
+                "TMA inputs require 16-byte-aligned storage");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(out.data_ptr()) % 4 == 0,
+                "projection output must be 4-byte aligned (bf16x2 stores)");
+
+    CUtensorMap h_map, w_map;
+    encode_sw128(&h_map, hidden.data_ptr(), N, D, SW_BM);
+    encode_sw128(&w_map, w_tile.data_ptr(), V, D, SW_BN);
+
+    const bool tail = D % SW_BK != 0;
+    auto kernel = tail ? softcap_linear_logp_wgmma_sm90_kernel<true, false, true>
+                       : softcap_linear_logp_wgmma_sm90_kernel<false, false, true>;
+    C10_CUDA_CHECK(
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SW_SMEM));
+    const int num_m = (N + SW_BM - 1) / SW_BM;
+    const int num_n = (V + SW_BN - 1) / SW_BN;
+    const int64_t blocks = static_cast<int64_t>(num_m) * num_n;
+    TORCH_CHECK(blocks <= INT_MAX, "softcap projection WGMMA grid too large");
+    kernel<<<static_cast<unsigned>(blocks), SW_THREADS, SW_SMEM, at::cuda::getCurrentCUDAStream()>>>(
+        h_map, w_map, /*target=*/nullptr, /*part_max=*/nullptr, /*part_sum=*/nullptr,
+        /*part_zt=*/nullptr, reinterpret_cast<nv_bfloat16 *>(out.data_ptr<at::BFloat16>()), N, D,
+        V, num_m, num_n, /*multiplier=*/1.0f, /*cap=*/20.0f);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
 }

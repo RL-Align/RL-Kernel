@@ -17,7 +17,8 @@ Ops and paths (:data:`OPS`):
 * ``res_f1``: ``no_grad`` = residual + F1 norm (``fused_add_norm``) after o_proj / down in
   forwards without autograd (rollout, scoring); autograd forwards keep the reference kernel.
 * ``lmhead_logp``: ``forward`` = the softcap LM-head selected log-probability forward (TP1 and
-  the vocabulary-parallel partials); the backward stays the reference.
+  the vocabulary-parallel partials); ``backward`` = the TP1 op's bounded-scratch backward
+  (bias-free SM90 BF16; the vocabulary-parallel TP > 1 backward stays the reference).
 
 Where an op's scope ends (another backend, dtype, width, bias ...) the call runs the reference
 kernel. An op that is switched on but whose kernels are missing from ``rl_engine._C`` (or whose
@@ -105,17 +106,34 @@ RES_F1 = OverlayOp(
     symbols={"no_grad": ("seg8_res_f1_persist_kernel<P=0>",)},
 )
 
-# Softcap LM-head selected log-prob forward on TMA + WGMMA (kernel loop lmhead_logp a944346a,
-# verifier ready/lmhead_logp/s1.1); same canonical 128-tile partials as the reference forward,
-# whose merge kernel and backward are unchanged.
+# Softcap LM-head selected log-prob forward on TMA + WGMMA (kernel loop lmhead_logp a944346a
+# forward instances, verifier ready/lmhead_logp/s1.1; same canonical 128-tile partials as the
+# reference forward, whose merge kernel is unchanged) and the bounded-scratch TP1 backward of
+# gen2/lmhead-bwd-bounded 9f52c6809 (reference backward bytes; out-gen2fix/lmhead/REPORT.md).
 LMHEAD_LOGP = OverlayOp(
     name="lmhead_logp",
-    commit="a944346a3dae0bc6ad51099a84b9754414214819",
-    paths=("forward",),
+    commit="9f52c6809c4b5837dc8236fad91fbc526999e3b9",
+    paths=("backward", "forward"),
     site="head",
     backends=("cuda",),
-    entry_points=("fused_softcap_linear_logp_wgmma_sm90",),
-    symbols={"forward": ("softcap_linear_logp_wgmma_sm90_kernel",)},
+    entry_points=(
+        "fused_softcap_linear_logp_wgmma_sm90",
+        "softcap_projection_wgmma_sm90",
+        "softcap_z_bf16",
+        "softcap_dz_vjp_bf16",
+        "softcap_dh_wgmma_sm90",
+        "softcap_dw_wgmma_sm90",
+    ),
+    symbols={
+        "forward": ("softcap_linear_logp_wgmma_sm90_kernel",),
+        "backward": (
+            "softcap_linear_logp_wgmma_sm90_kernel<kProjOnly>",
+            "softcap_z_bf16_kernel",
+            "softcap_dz_vjp_bf16_kernel",
+            "softcap_dh_wgmma_sm90_kernel",
+            "softcap_dw_wgmma_sm90_kernel",
+        ),
+    },
 )
 
 OPS: dict[str, OverlayOp] = {op.name: op for op in (GATED_ATTN, RES_F1, LMHEAD_LOGP)}

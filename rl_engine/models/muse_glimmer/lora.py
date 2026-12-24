@@ -56,6 +56,7 @@ from rl_engine.integrations.common.weight_sync_identity import (
     WeightSyncPolicy,
     tensor_logical_sha256,
 )
+from rl_engine.models.muse_glimmer import gen2_lora
 from rl_engine.models.muse_glimmer.tp_canonical_tree import (
     COLUMN_PARALLEL,
     GEMM_TREE_LEAF,
@@ -99,6 +100,7 @@ __all__ = [
     "init_adapters",
     "install_adapters",
     "lora_delta",
+    "lora_profile",
     "muse_lora_specs",
 ]
 
@@ -311,6 +313,12 @@ def muse_lora_specs(config: MuseConfig, lora: MuseLoraConfig) -> dict[str, MuseL
     return specs
 
 
+def lora_profile() -> str:
+    """The numeric profile adapted projections run: ``muse-lora-v1``, or with the gen-2 switch
+    on (``gen2_lora``) ``muse-lora-v1+gen2.lora.seg8_lora_fp32_sm90.v1``."""
+    return f"{PROFILE}+{gen2_lora.LORA_TAG}" if gen2_lora.lora_active() else PROFILE
+
+
 @cache
 def _tree_linear(backend: str) -> TreeLinear:
     return reference_tree_linear if backend == "reference" else fixed_leaf_tree_linear(backend)
@@ -339,6 +347,11 @@ def lora_delta(
     ``base``, the host's BF16 output, returns ``BF16(FP32(base) + delta)``, the one add;
     without it, the FP32 ``delta``.
     """
+    if gen2_lora.lora_active():
+        raise MuseGlimmerWorkloadError(
+            f"{spec.target}: RL_KERNEL_MUSE_GEN2 lora is on; the gen-1 delta must not run "
+            "(adapted projections go through gen2_lora.lora_linear)"
+        )
     scale = _check_scale(scale)
     _, world, collective = _tp(tp)
     if a.dtype not in (torch.float32, torch.bfloat16) or b.dtype not in (
@@ -514,8 +527,9 @@ class MuseLora:
 
     def readback(self) -> list[dict[str, Any]]:
         """``StrictWeightInstallAdapter.readback_installed_lora_adapters`` entries."""
+        extra = gen2_lora.lora_readback_fields()
         return [
-            {"target": module, "rank": self.config.rank, "scaling": self.config.scale}
+            {"target": module, "rank": self.config.rank, "scaling": self.config.scale, **extra}
             for module in sorted(self.config.modules(len(self.layers)))
         ]
 
@@ -624,7 +638,8 @@ def install_adapters(
         bf16, model.config, cfg, model.weights.tp, sha256=digest, weight_version=weight_version
     ).map(lambda t: t.to(device=device, copy=True).contiguous())
     record = {
-        "profile": PROFILE,
+        "profile": lora_profile(),
+        **gen2_lora.lora_readback_fields(),
         "sha256": digest,
         "weight_version": weight_version,
         "tensors": len(bf16),

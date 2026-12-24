@@ -175,6 +175,16 @@ def det_gemm_linear_input_gradient(
     return _C.det_gemm_fwd(grad_output, weight)
 
 
+def cublaslt_nosplitk_input_gradient(
+    grad_output: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """``dX = dY @ weight`` on cuBLASLt without split-K, whatever ``RL_KERNEL_DET_GEMM_BACKEND``
+    selects; raises unless the process started with the no-split-K contract (SM90)."""
+
+    _configure_cublaslt_nosplitk(grad_output)
+    return torch.mm(grad_output, weight)
+
+
 def det_gemm_linear_weight_gradient(
     a: torch.Tensor,
     grad_output: torch.Tensor,
