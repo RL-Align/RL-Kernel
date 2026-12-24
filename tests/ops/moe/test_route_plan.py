@@ -333,7 +333,7 @@ def test_glm54_top8_empty_experts_reordered_tokens_and_grouped_gemm():
 
 
 @pytest.mark.skipif(not _ready() or not _plan_cuda_ready(), reason="moe_route_plan build")
-@pytest.mark.parametrize("k", [1, 4, 8, 10])
+@pytest.mark.parametrize("k", [1, 4, 8, 10, 64, 65])
 def test_variable_topk_general_and_neg_zero(k):
     from rl_engine.kernels.ops.cuda.moe import build_plan_cuda, slot_sum_cuda
 
@@ -388,11 +388,19 @@ def test_glm54_top8_real_sequence_length_4096_and_validation():
     # Fail-closed validation on invalid K / shape.
     empty_k = torch.empty((4, 0), device="cuda", dtype=torch.int32)
     ids_1d = torch.zeros((4,), device="cuda", dtype=torch.int32)
-    too_wide = torch.zeros((2, 65), device="cuda", dtype=torch.int32)
     for bad in (empty_k, ids_1d):
         with pytest.raises(ValueError, match="\\[T, K\\]"):
             build_plan(bad, E)
         with pytest.raises(ValueError, match="\\[T, K\\]"):
             build_plan_cuda(bad, E)
-    with pytest.raises(RuntimeError, match="1 <= K <= 64"):
-        build_plan_cuda(too_wide, E)
+
+
+def test_moe_slot_sum_rejects_nonempty_tokens_with_empty_rows():
+    """Direct guard test: non-empty tokens with empty rows must raise RuntimeError."""
+    import rl_engine._C as ext
+
+    rows = torch.empty((0, 128), device="cuda", dtype=torch.float32)
+    inv = torch.zeros((2, 6), device="cuda", dtype=torch.int64)
+    out = torch.empty((2, 128), device="cuda", dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="rows must be non-empty"):
+        ext.moe_slot_sum(rows, inv, None, None, out)

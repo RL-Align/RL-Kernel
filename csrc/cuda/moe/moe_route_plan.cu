@@ -22,6 +22,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -29,7 +30,6 @@ namespace {
 constexpr int kChunk = 512;  // pairs per block = threads per block
 constexpr int kWarps = kChunk / 32;
 constexpr int kMaxExperts = 1024;
-constexpr int kMaxTopK = 64;
 
 template <typename Id>
 __global__ void __launch_bounds__(kChunk)
@@ -125,9 +125,9 @@ __global__ void __launch_bounds__(kChunk)
 
 // (perm int64 [P], token int64 [P], inv int64 [T, K], offsets int32 [E + 1]).
 std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts) {
-  TORCH_CHECK(ids.is_cuda() && ids.dim() == 2 && ids.size(1) >= 1 && ids.size(1) <= kMaxTopK &&
-                  ids.is_contiguous(),
-              "moe_route_plan: ids must be contiguous CUDA [T, K] with 1 <= K <= 64");
+  TORCH_CHECK(ids.is_cuda() && ids.dim() == 2 && ids.size(1) >= 1 &&
+                  ids.size(1) <= std::numeric_limits<int>::max() && ids.is_contiguous(),
+              "moe_route_plan: ids must be contiguous CUDA [T, K] with 1 <= K <= INT_MAX");
   TORCH_CHECK(ids.scalar_type() == torch::kInt32 || ids.scalar_type() == torch::kInt64,
               "moe_route_plan: ids must be int32 or int64");
   TORCH_CHECK(num_experts > 0 && num_experts <= kMaxExperts,

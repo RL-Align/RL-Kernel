@@ -21,6 +21,7 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <limits>
 
 namespace {
 
@@ -171,13 +172,15 @@ void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Te
   check_rows(rows, "rows");
   check_rows(out, "out");
   TORCH_CHECK(inv.is_cuda() && inv.scalar_type() == torch::kInt64 && inv.is_contiguous() &&
-                  inv.dim() == 2 && inv.size(1) >= 1,
-              "moe_slot_sum: inv must be contiguous int64 [T, K] with K >= 1");
+                  inv.dim() == 2 && inv.size(1) >= 1 &&
+                  inv.size(1) <= std::numeric_limits<int>::max(),
+              "moe_slot_sum: inv must be contiguous int64 [T, K] with 1 <= K <= INT_MAX");
   const int64_t tokens = inv.size(0);
   TORCH_CHECK(tokens == 0 || rows.size(0) > 0,
               "moe_slot_sum: rows must be non-empty when tokens > 0");
-  TORCH_CHECK(out.size(0) == tokens && out.size(1) == rows.size(1) && out.size(1) % kVec == 0,
-              "moe_slot_sum: out must be [T, H] with H % 8 == 0 and H equal to rows'");
+  TORCH_CHECK(out.size(0) == tokens && out.size(1) == rows.size(1) && out.size(1) % kVec == 0 &&
+                  out.size(1) <= std::numeric_limits<int>::max(),
+              "moe_slot_sum: out must be [T, H] with H % 8 == 0, H <= INT_MAX, and H equal to rows'");
   if (shared.has_value()) {
     check_rows(*shared, "shared");
     TORCH_CHECK(shared->size(0) == tokens && shared->size(1) == out.size(1),
