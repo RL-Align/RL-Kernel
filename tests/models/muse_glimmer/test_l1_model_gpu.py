@@ -57,13 +57,19 @@ def test_train_prefill_chunked_decode_bitwise(model):
     with torch.no_grad():
         (train,) = _train(model, [ids])
         want = _logp(model, train, ids)
-    for chunks in ([n], [512, 1000, 600, 455, 1, 1, 1, 30, 2100], [2047, 1, 1, 2600, 51]):
+    # One prefill; chunks across the 512 / 2048 edges with decodes; a late long chunk. The
+    # last two evict local pages (kv_origin 512 and 2560 when their final chunk starts).
+    for chunks, origin in (
+        ([n], 0),
+        ([512, 1000, 600, 455, 1, 1, 1, 30, 2100], 512),
+        ([2047, 1, 1, 2600, 51], 2560),
+    ):
         pool = model.new_kv_pool({"sliding_attention": 400, "full_attention": 400})
         pool.add("a")
         got = run_chunks(model, pool, ["a"], {"a": ids}, [{"a": c} for c in chunks])["a"]
         assert torch.equal(got, train), chunks
         assert torch.equal(_logp(model, got, ids), want), chunks
-        assert pool._seqs["a"].origin > 0
+        assert pool._seqs["a"].origin == origin, chunks
 
 
 def test_batch_composition_invariance(model):
