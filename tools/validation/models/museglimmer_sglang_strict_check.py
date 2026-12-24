@@ -73,6 +73,9 @@ def start_server(cut: str, port: int, mode: str, log: Path, readback: str, extra
     f = open(log, "w")
     f.write("argv: " + " ".join(argv) + "\n")
     f.flush()
+    if os.environ.get("PROBE_PYSPY"):  # diagnostic: sample the server (all processes) with py-spy, raw stacks
+        argv = [str(Path(PY).parent / "py-spy"), "record", "--subprocesses", "--rate", "200", "--format", "raw",
+                "--nonblocking", "-o", os.environ["PROBE_PYSPY"], "--", *argv]
     p = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, env=server_env(mode, readback, extra_env),
                          cwd=str(REPO), start_new_session=True)
     return p, argv
@@ -81,6 +84,12 @@ def start_server(cut: str, port: int, mode: str, log: Path, readback: str, extra
 def stop_server(p) -> None:
     if p is None or p.poll() is not None:
         return
+    if os.environ.get("PROBE_PYSPY"):
+        try:  # py-spy is the direct child: SIGINT makes it stop sampling and write the profile
+            os.kill(p.pid, signal.SIGINT)
+            p.wait(60)
+        except Exception:
+            pass
     try:
         os.killpg(p.pid, signal.SIGTERM)
         p.wait(60)
