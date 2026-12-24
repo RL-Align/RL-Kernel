@@ -485,9 +485,13 @@ def analyze_capacity(
     }
 
     missing_measurements: list[str] = []
-    hbm_requires_measurement = measured_in["hbm_peak_gib"] is None
-    if hbm_requires_measurement:
+    measured_hbm = measured_in["hbm_peak_gib"]
+    activation_override = measured_in["activation_workspace_gib"] is not None
+    if measured_hbm is None:
         missing_measurements.append("h20_measured_hbm")
+    elif not activation_override:
+        missing_measurements.append("h20_measured_activation")
+    hbm_requires_measurement = measured_hbm is None or not activation_override
     host_ram_requires_measurement = measured_in["host_ram_peak_gib"] is None
     if host_ram_requires_measurement:
         missing_measurements.append("h20_measured_host_ram")
@@ -497,7 +501,6 @@ def analyze_capacity(
     if sync_requires_measurement:
         missing_measurements.append("sync_timing")
 
-    measured_hbm = measured_in["hbm_peak_gib"]
     verdict_basis = float(measured_hbm) if measured_hbm is not None else total_gib
     if blocking:
         verdict = "blocked"
@@ -617,6 +620,11 @@ def analyze_capacity(
             "replay is on host_or_disk so HBM indexer_replay=0; routing replay is "
             "included as a small HBM component"
         )
+    if measured_hbm is not None and not activation_override:
+        notes.append(
+            "measured hbm_peak_gib covers total HBM, but activation_workspace_gib is "
+            "still an assumed reserve (h20_measured_activation remains pending)"
+        )
     if blocking:
         notes.append("blocked by missing/invalid scenario inputs: " + "; ".join(blocking))
 
@@ -715,7 +723,25 @@ def build_validation_report(
         if measured_out[key] is None:
             missing.append(f"measured.{key}")
 
+    analytic_verdict = analytic_dict.get("verdict")
+    analytic_missing = [
+        str(item)
+        for item in analytic_dict.get("missing_inputs", [])
+        if isinstance(item, str) and item.startswith("scenario.")
+    ]
+    for item in analytic_missing:
+        if item not in missing:
+            missing.append(item)
+
     blocking: list[str] = []
+    if analytic_verdict == "blocked":
+        blocking.append("analytic_verdict_blocked")
+    analytic_issues = analytic_dict.get("blocking_issues")
+    if isinstance(analytic_issues, (list, tuple)):
+        for issue in analytic_issues:
+            reason = f"analytic:{issue}"
+            if reason not in blocking:
+                blocking.append(reason)
     if isinstance(checks, Mapping):
         for name, passed in checks.items():
             if not passed:

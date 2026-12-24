@@ -2183,14 +2183,18 @@ class _SourceSlicer:
         self.verified = False
         self.verification: dict[str, Any] = {}
         if source_verify:
-            info = _verify_source_files(
-                self.root,
-                source_release,
-                format=format,
-                names=self.source_files,
-                repo=source_repo,
-            )
-            if not isinstance(info, Mapping) or not info.get("verified", False):
+            try:
+                info = _verify_source_files(
+                    self.root,
+                    source_release,
+                    format=format,
+                    names=self.source_files,
+                    repo=source_repo,
+                )
+            except Exception:
+                self.stack.close()
+                raise
+            if not isinstance(info, Mapping) or info.get("verified") is not True:
                 self.stack.close()
                 raise FixtureError("row01 verify_files did not verify the sliced source")
             self.verified = True
@@ -2362,6 +2366,145 @@ class _SourceSlicer:
         return info
 
 
+_VERIFY_STATUS_KEYS = frozenset(
+    {
+        "verified",
+        "ok",
+        "valid",
+        "success",
+        "errors",
+        "failures",
+        "missing",
+        "extra",
+        "files",
+        "verified_files",
+        "release",
+        "revision",
+        "repo",
+    }
+)
+
+
+def _verify_status_reason(value: Mapping[str, Any]) -> str | None:
+    """Return a failure reason if a verify_files result/status mapping is unsuccessful."""
+    for key in ("verified", "ok", "valid", "success"):
+        if key in value and value[key] is not True:
+            return f"{key}={value[key]!r}"
+    for key in ("errors", "failures", "missing", "extra", "error"):
+        if key in value and value[key]:
+            return f"{key}={value[key]!r}"
+    if any(
+        key in value
+        for key in (
+            "verified",
+            "ok",
+            "valid",
+            "success",
+            "errors",
+            "failures",
+            "files",
+            "verified_files",
+        )
+    ):
+        return None
+    # Mapping-style per-file statuses: {filename: bool | status mapping | hash}.
+    failed: list[str] = []
+    for name, status in value.items():
+        if status is False or status is None:
+            failed.append(str(name))
+            continue
+        if isinstance(status, Mapping):
+            reason = _verify_status_reason(status) or _verify_entry_reason(status)
+            if reason:
+                failed.append(f"{name}: {reason}")
+        elif isinstance(status, str) and status.lower() in {
+            "fail",
+            "failed",
+            "error",
+            "mismatch",
+            "missing",
+            "invalid",
+        }:
+            failed.append(f"{name}: {status}")
+    if failed:
+        return "failed entries: " + ", ".join(failed[:5])
+    return None
+
+
+def _verify_entry_reason(entry: Mapping[str, Any]) -> str | None:
+    if "error" in entry and entry["error"]:
+        return f"error={entry['error']!r}"
+    return None
+
+
+def _interpret_verify_files_result(
+    result: Any, names: Sequence[str]
+) -> tuple[list[str], str | None]:
+    """Interpret row 01 ``verify_files`` return value as (files, failure_reason).
+
+    Supports explicit success/failure booleans, status mappings (``verified`` /
+    ``ok`` / ``valid`` / ``success`` / ``errors`` / ``failures``), per-file status
+    mappings, lists of verified file names or per-file status entries, and the
+    raise-on-failure ``None`` convention.
+    """
+    fallback = [str(name) for name in names]
+    if result is None or result is True:
+        return fallback, None
+    if result is False:
+        return [], "verify_files returned False"
+    if isinstance(result, str):
+        if result:
+            return [result], None
+        return [], "verify_files returned an empty string"
+    if isinstance(result, Mapping):
+        reason = _verify_status_reason(result)
+        if reason is not None:
+            return [], reason
+        explicit = None
+        if "files" in result:
+            explicit = result["files"]
+        elif "verified_files" in result:
+            explicit = result["verified_files"]
+        if explicit is not None:
+            if not isinstance(explicit, (list, tuple, set)) or any(
+                not isinstance(item, str) or not item for item in explicit
+            ):
+                return [], f"invalid verified files list: {explicit!r}"
+            return [str(item) for item in explicit], None
+        filename_keys = [str(key) for key in result if str(key) not in _VERIFY_STATUS_KEYS]
+        if filename_keys:
+            return filename_keys, None
+        return fallback, None
+    if isinstance(result, (list, tuple)):
+        files: list[str] = []
+        for entry in result:
+            if isinstance(entry, str):
+                if entry:
+                    files.append(entry)
+                else:
+                    return [], "verify_files returned an empty file entry"
+            elif isinstance(entry, Mapping):
+                reason = _verify_status_reason(entry)
+                if reason is not None:
+                    return [], reason
+                reason = _verify_entry_reason(entry)
+                if reason is not None:
+                    return [], reason
+                name = entry.get("file") or entry.get("filename") or entry.get("name")
+                if isinstance(name, str) and name:
+                    files.append(name)
+                elif any(key in entry for key in ("verified", "ok", "valid", "success")):
+                    continue
+                else:
+                    return [], f"unrecognized verify_files entry: {entry!r}"
+            else:
+                return [], f"unrecognized verify_files entry: {entry!r}"
+        if not result:
+            return [], "verify_files returned an empty result list"
+        return files or fallback, None
+    return [], f"unrecognized verify_files result type {type(result).__name__}"
+
+
 def _verify_source_files(
     source_root: Path,
     release: str | None,
@@ -2390,18 +2533,19 @@ def _verify_source_files(
         entry = releases.get(release)
         if isinstance(entry, Mapping):
             revision = entry.get("revision") or entry.get("commit")
-    if isinstance(result, Mapping):
-        verified_files = result.get("files") or result.get("verified_files") or list(names)
-    elif isinstance(result, (list, tuple)):
-        verified_files = list(result)
-    else:
-        verified_files = list(names)
+    verified_files, failure = _interpret_verify_files_result(result, names)
+    if failure is not None:
+        raise FixtureError(
+            f"row01 verify_files did not verify sliced source {source_root}: {failure}"
+        )
+    if not verified_files:
+        raise FixtureError(f"row01 verify_files reported no verified files for {source_root}")
     return {
         "repo": repo,
         "release": release,
         "revision": revision,
         "verified": True,
-        "verified_files": [str(v) for v in verified_files],
+        "verified_files": verified_files,
     }
 
 
@@ -3060,6 +3204,13 @@ def _validate_sliced_source_block(
     for key in ("layer_map", "expert_map", "source_slot_map", "verified_files", "format"):
         if key not in source:
             raise FixtureError(f"sliced source metadata missing {key!r}")
+    verified_files = source["verified_files"]
+    if (
+        not isinstance(verified_files, list)
+        or not verified_files
+        or any(not isinstance(item, str) or not item for item in verified_files)
+    ):
+        raise FixtureError("sliced source verified_files must be a non-empty list of names")
     if source["format"] != format:
         raise FixtureError(
             f"sliced source format {source['format']!r} != fixture format {format!r}"

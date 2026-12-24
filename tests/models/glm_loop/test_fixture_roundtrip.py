@@ -993,6 +993,72 @@ def test_sliced_unverified_and_role_mismatch_are_rejected(tmp_path, monkeypatch)
         fixture.write_fixture(tmp_path / "sliced_bad_roles", target_cfg, "bf16", source=bad_source)
 
 
+def test_verify_files_result_interpretation_and_fake_row01(monkeypatch, tmp_path):
+    names = ["model-00000-of-00001.safetensors"]
+    for result in (None, True, list(names), {"verified": True, "files": names}):
+        files, failure = fixture._interpret_verify_files_result(result, names)
+        assert failure is None
+        assert files == names
+    files, failure = fixture._interpret_verify_files_result({"verified": True}, names)
+    assert failure is None and files == names
+    files, failure = fixture._interpret_verify_files_result(
+        {names[0]: {"verified": True, "sha256": "abc"}}, names
+    )
+    assert failure is None and files == names
+    for result in (
+        False,
+        {"verified": False},
+        {"ok": False},
+        {"errors": ["bad hash"]},
+        {"failures": ["bad"]},
+        {"verified": True, "errors": ["bad"]},
+        {names[0]: {"verified": False}},
+        [{"file": names[0], "verified": False}],
+        [],
+        "",
+        123,
+    ):
+        _, failure = fixture._interpret_verify_files_result(result, names)
+        assert failure is not None, result
+
+    source_root = _make_full_source(tmp_path, "bf16")
+    target_cfg = fixture.fixture_config(tiny=True, format="bf16")
+    for idx, result in enumerate(
+        (False, {"verified": False}, {"ok": False}, {"errors": ["bad"]}, [])
+    ):
+        monkeypatch.setattr(
+            fixture,
+            "_ckpt_id",
+            SimpleNamespace(verify_files=lambda *a, _r=result, **k: _r),
+        )
+        out = tmp_path / f"sliced_fail_{idx}"
+        with pytest.raises(fixture.FixtureError, match="verify_files|verified"):
+            fixture.write_fixture(out, target_cfg, "bf16", source=source_root)
+        assert not (out / "fixture_manifest.json").exists()
+    monkeypatch.setattr(
+        fixture,
+        "_ckpt_id",
+        SimpleNamespace(
+            verify_files=lambda root, release, names=(): {
+                "verified": True,
+                "files": list(names),
+            },
+            RELEASES={"GLM-5.4-BF16": {"revision": "fake-rev"}},
+        ),
+    )
+    out = tmp_path / "sliced_fake_ok"
+    manifest = fixture.write_fixture(out, target_cfg, "bf16", source=source_root)
+    assert manifest.data["source"]["verified"] is True
+    assert manifest.data["source"]["verified_files"] == names
+    assert manifest.data["source"]["revision"] == "fake-rev"
+    assert fixture.validate_fixture(out).report_verified is True
+    bad_files = tmp_path / "sliced_bad_files"
+    shutil.copytree(out, bad_files)
+    _set_manifest(bad_files, lambda d: d["source"].__setitem__("verified_files", []))
+    with pytest.raises(fixture.FixtureError, match="verified_files"):
+        fixture.validate_fixture(bad_files)
+
+
 @pytest.mark.skipif(
     os.environ.get("RLK_RUN_GLM54_FULL_FIXTURE") != "1",
     reason="slow: full 15-layer fixture needs ~40GB disk; set RLK_RUN_GLM54_FULL_FIXTURE=1",
