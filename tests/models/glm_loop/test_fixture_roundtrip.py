@@ -635,6 +635,49 @@ def test_verify_weights_cross_check_and_negatives():
         fixture.compat_verify_weights(records, list(logical) + [logical[0]])
 
 
+def test_row03_verify_weights_result_interpretation(monkeypatch):
+    cfg = fixture.fixture_config(format="bf16", tiny=True)
+    schema = fixture.tensor_schema(cfg, "bf16")
+    records = fixture.build_slot_records(cfg)
+    logical = [name for name in sorted(schema) if not schema[name].is_scale]
+    for result in (
+        None,
+        True,
+        {"ok": True},
+        {"verified": True},
+        {"status": "ok"},
+        {"errors": [], "missing": [], "extra": []},
+        [],
+    ):
+        monkeypatch.setattr(
+            fixture,
+            "_arch_fp",
+            SimpleNamespace(verify_weights=lambda records, names, _r=result: _r),
+        )
+        fixture.verify_weights_records(records, logical)
+    for result in (
+        False,
+        {"ok": False},
+        {"verified": False},
+        {"valid": False},
+        {"errors": ["missing weight"]},
+        {"failures": ["bad"]},
+        {"missing": ["layer.0.weight"]},
+        {},
+        {"unexpected": 123},
+        ["non-empty"],
+        "bad",
+        123,
+    ):
+        monkeypatch.setattr(
+            fixture,
+            "_arch_fp",
+            SimpleNamespace(verify_weights=lambda records, names, _r=result: _r),
+        )
+        with pytest.raises(fixture.FixtureError, match="verify_weights"):
+            fixture.verify_weights_records(records, logical)
+
+
 def test_seed_policy_determinism_and_shared_logical_source(tmp_path):
     cfg = fixture.fixture_config(format="bf16", tiny=True)
     schema_bf16 = fixture.tensor_schema(cfg, "bf16")
@@ -912,6 +955,13 @@ def test_sliced_fixture_copies_source_slices(tmp_path, monkeypatch, fmt):
     report = fixture.validate_fixture(out)
     assert report.provenance == "sliced"
     assert report.report_verified is True
+    # check_weights=False must not fail on sliced source hash comparisons.
+    meta_report = fixture.validate_fixture(out, check_weights=False)
+    assert meta_report.provenance == "sliced"
+    assert meta_report.report_verified is False
+    no_hash_report = fixture.validate_fixture(out, check_weights=False, require_hashes=False)
+    assert no_hash_report.provenance == "sliced"
+    assert no_hash_report.report_verified is False
 
     from safetensors.torch import load_file
 

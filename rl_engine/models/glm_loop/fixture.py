@@ -1397,6 +1397,44 @@ def _records_for_row03(records: Sequence[SlotRecord]) -> Sequence[Any]:
     return converted
 
 
+_VERIFY_WEIGHTS_STATUS_KEYS = frozenset(
+    {
+        "ok",
+        "verified",
+        "valid",
+        "success",
+        "status",
+        "state",
+        "errors",
+        "failures",
+        "missing",
+        "extra",
+    }
+)
+
+
+def _interpret_verify_weights_result(result: Any) -> str | None:
+    """Fail-closed interpretation of row 03 ``verify_weights`` return values."""
+    if result is None or result is True:
+        return None
+    if result is False:
+        return "verify_weights returned False"
+    if isinstance(result, Mapping):
+        if not result:
+            return "verify_weights returned an empty mapping"
+        reason = _verify_status_reason(result)
+        if reason is not None:
+            return reason
+        if any(key in result for key in _VERIFY_WEIGHTS_STATUS_KEYS):
+            return None
+        return f"unrecognized verify_weights result mapping: {result!r}"
+    if isinstance(result, (list, tuple)):
+        if not result:
+            return None
+        return f"verify_weights returned non-empty {type(result).__name__}: {result!r}"
+    return f"unexpected verify_weights result type {type(result).__name__}: {result!r}"
+
+
 def verify_weights_records(records: Sequence[SlotRecord], names: Iterable[str]) -> None:
     """Use row 03 ``verify_weights`` when importable, else validate locally."""
     name_list = list(names)
@@ -1404,10 +1442,9 @@ def verify_weights_records(records: Sequence[SlotRecord], names: Iterable[str]) 
         result = _arch_fp.verify_weights(  # type: ignore[attr-defined]
             _records_for_row03(records), name_list
         )
-        if result is False:
-            raise FixtureError("row03 verify_weights rejected fixture weight names")
-        if isinstance(result, Mapping) and result.get("ok") is False:
-            raise FixtureError(f"row03 verify_weights rejected fixture weights: {result}")
+        reason = _interpret_verify_weights_result(result)
+        if reason is not None:
+            raise FixtureError(f"row03 verify_weights rejected fixture weights: {reason}")
         return
     compat_verify_weights(records, name_list)
 
@@ -3627,7 +3664,7 @@ def validate_fixture(
                 if not isinstance(meta, Mapping):
                     raise FixtureError(f"build report shard entry malformed: {filename}")
 
-        tensor_hashes: dict[str, str] | None = {} if require_hashes else None
+        tensor_hashes: dict[str, str] | None = {} if (require_hashes and check_weights) else None
         if check_weights:
             report_tensors: Mapping[str, Any] | None = None
             if report is not None and "tensors" in report:
