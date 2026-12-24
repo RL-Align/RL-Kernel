@@ -51,8 +51,8 @@ def _run_kernels(
     n_rows = x.numel() // n_cols
     block_size = triton.next_power_of_2(n_cols)
 
-    y = torch.full_like(x, float("nan"), dtype=torch.float32)
-    updated_residual = torch.full_like(x, float("nan"), dtype=torch.float32)
+    y = torch.full_like(x, float("nan"), dtype=torch.result_type(x, residual))
+    updated_residual = torch.full_like(y, float("nan"))
     inverse_rms = torch.full((n_rows,), float("nan"), device=x.device, dtype=torch.float32)
     grad_x = torch.full_like(x, float("nan"))
     grad_residual = torch.full_like(residual, float("nan"))
@@ -89,15 +89,7 @@ def _run_kernels(
             num_warps=4,
             enable_fp_fusion=False,
         )
-    module._fused_add_rmsnorm_bwd_weight_kernel[(triton.cdiv(n_cols, 128),)](
-        grad_weight_per_row,
-        grad_weight,
-        n_rows,
-        n_cols,
-        BLOCK_SIZE=128,
-        num_warps=4,
-        enable_fp_fusion=False,
-    )
+    _launch_weight_grad(kernels, grad_weight_per_row, grad_weight)
     return _KernelResults(
         y=y,
         updated_residual=updated_residual,
@@ -109,15 +101,19 @@ def _run_kernels(
     )
 
 
-def _weight_grad_launcher(module, strategy):
-    """Select the standalone reduction under test without constructing a function name."""
-    match strategy:
-        case "sequential":
-            return module._launch_fused_add_rmsnorm_bwd_weight_sequential
-        case "tiled":
-            return module._launch_fused_add_rmsnorm_bwd_weight_tiled
-        case _:
-            raise ValueError(f"No standalone weight reduction for {strategy}")
+def _launch_weight_grad(kernels, rows, out, *, block_cols=128, num_warps=4):
+    """Run the weight kernel directly on a matrix of FP32 row contributions."""
+    triton, module = kernels
+    n_rows, n_cols = rows.shape
+    module._fused_add_rmsnorm_bwd_weight_kernel[(triton.cdiv(n_cols, block_cols),)](
+        rows,
+        out,
+        n_rows,
+        n_cols,
+        BLOCK_SIZE=block_cols,
+        num_warps=num_warps,
+        enable_fp_fusion=False,
+    )
 
 
 def _assert_close(actual, expected):
@@ -176,55 +172,29 @@ def test_kernels_match_native_autograd(
 
 @pytest.mark.parametrize("n_rows,n_cols", [(0, 7), (1, 7), (4, 1), (4, 257)])
 def test_weight_reduction_matches_ordered_fp32_sum(kernels, n_rows, n_cols):
-    triton, module = kernels
     # This cancellation pattern distinguishes the required left-fold from a tree sum.
     values = torch.tensor([1e20, 1.0, -1e20, 1.0], device="cuda", dtype=torch.float32)
     rows = values[:n_rows, None].expand(n_rows, n_cols).contiguous()
     actual = torch.full((n_cols,), float("nan"), device="cuda", dtype=torch.float32)
-    module._fused_add_rmsnorm_bwd_weight_kernel[(triton.cdiv(n_cols, 128),)](
-        rows,
-        actual,
-        n_rows,
-        n_cols,
-        BLOCK_SIZE=128,
-        num_warps=4,
-        enable_fp_fusion=False,
-    )
+    _launch_weight_grad(kernels, rows, actual)
     expected = torch.zeros_like(actual)
     for row in rows:
         expected = expected + row
     assert torch.equal(actual, expected)
 
 
-@pytest.mark.parametrize("strategy", ["sequential", "tiled"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
     "n_rows,n_cols",
     [(0, 129), (1, 1), (1, 7), (31, 127), (32, 128), (33, 129), (65, 2688), (257, 129)],
 )
-def test_weight_reduction_accuracy_tails_and_repeatability(
-    kernels, strategy, dtype, n_rows, n_cols
-):
-    _, module = kernels
+def test_weight_reduction_accuracy_tails_and_repeatability(kernels, dtype, n_rows, n_cols):
     rows = _rand((n_rows, n_cols), 40)
     before = rows.clone()
     # An output guard catches stores beyond the final partial column block.
     buffer = torch.full((n_cols + 8,), float("nan"), device="cuda", dtype=dtype)
     actual = buffer[:n_cols]
-    launch_weight_grad = _weight_grad_launcher(module, strategy)
-
-    def launch():
-        launch_weight_grad(
-            grad_weight_per_row=rows,
-            grad_weight=actual,
-            n_rows=n_rows,
-            n_cols=n_cols,
-            config=module._default_weight_grad_plan(
-                module.RMSNormWeightGradStrategy(strategy)
-            ).config,
-        )
-
-    launch()
+    _launch_weight_grad(kernels, rows, actual)
     expected = rows.double().sum(dim=0).to(dtype)
     _assert_close(actual, expected)
     ordered = torch.zeros(n_cols, device=rows.device, dtype=torch.float32)
@@ -233,7 +203,7 @@ def test_weight_reduction_accuracy_tails_and_repeatability(
     assert torch.equal(actual.view(torch.uint8), ordered.to(dtype).view(torch.uint8))
     first = actual.clone()
     actual.fill_(float("nan"))
-    launch()
+    _launch_weight_grad(kernels, rows, actual)
     assert torch.equal(actual.view(torch.uint8), first.view(torch.uint8))
     assert torch.isnan(buffer[n_cols:]).all()
     assert torch.equal(rows, before)
@@ -286,41 +256,21 @@ def test_zero_residual_sum_has_finite_gradients(kernels):
     _assert_close(result.grad_residual, expected_input_gradient)
 
 
-@pytest.mark.parametrize(
-    "strategy,block_rows,block_cols,num_warps",
-    [
-        ("sequential", 1, 32, 4),
-        ("sequential", 1, 256, 8),
-        ("tiled", 16, 64, 4),
-        ("tiled", 64, 128, 8),
-    ],
-)
+@pytest.mark.parametrize("block_cols,num_warps", [(32, 4), (256, 8)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_configured_reduction_overwrites_output_and_replays_in_graph(
-    kernels, strategy, block_rows, block_cols, num_warps, dtype
+def test_weight_reduction_overwrites_output_and_replays_in_graph(
+    kernels, block_cols, num_warps, dtype
 ):
-    _, module = kernels
-    # Multiple load tiles and an odd width exercise both tails.
-    n_rows, n_cols = 33 * block_rows + 1, 129
+    n_rows, n_cols = 34, 129
     rows = _rand((n_rows, n_cols), 170)
     before = rows.clone()
     buffer = torch.full((n_cols + 8,), float("nan"), device="cuda", dtype=dtype)
     actual = buffer[:n_cols]
-    if strategy == "sequential":
-        config = module._SequentialConfig(block_cols=block_cols, num_warps=num_warps)
-    else:
-        config = module._TiledConfig(
-            block_rows=block_rows, block_cols=block_cols, num_warps=num_warps
-        )
-    kwargs = dict(
-        grad_weight_per_row=rows,
-        grad_weight=actual,
-        n_rows=n_rows,
-        n_cols=n_cols,
-        config=config,
-    )
-    launcher = _weight_grad_launcher(module, strategy)
-    launcher(**kwargs)
+
+    def launch():
+        _launch_weight_grad(kernels, rows, actual, block_cols=block_cols, num_warps=num_warps)
+
+    launch()
     expected = rows.double().sum(dim=0)
     tolerance = {torch.float16: 3e-3, torch.bfloat16: 2e-2, torch.float32: 2e-5}[dtype]
     torch.testing.assert_close(
@@ -335,13 +285,13 @@ def test_configured_reduction_overwrites_output_and_replays_in_graph(
     assert torch.equal(actual.view(torch.uint8), ordered.to(dtype).view(torch.uint8))
     first = actual.clone()
     actual.fill_(float("nan"))
-    launcher(**kwargs)
+    launch()
     assert torch.equal(first.view(torch.uint8), actual.view(torch.uint8))
 
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        launcher(**kwargs)
+        launch()
     for _ in range(2):
         actual.fill_(float("nan"))
         graph.replay()

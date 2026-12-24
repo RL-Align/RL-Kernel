@@ -15,6 +15,9 @@ _DTYPES = [
     (torch.float16, torch.float16, torch.float32),
     (torch.bfloat16, torch.bfloat16, torch.float32),
     (torch.bfloat16, torch.float32, torch.bfloat16),
+    (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+    (torch.float16, torch.bfloat16, torch.float32),
+    (torch.float32, torch.float16, torch.float16),
 ]
 
 
@@ -28,13 +31,12 @@ def triton_module():
     return importlib.import_module("rl_engine.backends.shared.triton.norm.fused_add_rmsnorm")
 
 
-@pytest.fixture(params=["native", "auto", "sequential", "tiled"])
+@pytest.fixture(params=["native", "triton"])
 def implementation(request):
     if request.param == "native":
         return NativeFusedAddRMSNormOp(), "cpu"
     module = request.getfixturevalue("triton_module")
-    strategy = None if request.param == "auto" else module.RMSNormWeightGradStrategy(request.param)
-    return module.TritonFusedAddRMSNormOp(weight_grad_strategy=strategy), "cuda"
+    return module.TritonFusedAddRMSNormOp(), "cuda"
 
 
 def _rand(shape, seed, *, device="cpu", dtype=torch.float32):
@@ -58,10 +60,11 @@ def _inputs(shape, dtypes, device, *, noncontiguous=False):
 
 
 def _fp64_reference(x, residual, weight, eps):
-    # Independent high-precision oracle: no calls into either operator or its backward.
-    updated = x + residual
-    denominator = (updated.square().mean(dim=-1, keepdim=True) + eps).sqrt()
-    return (updated / denominator) * weight, updated
+    # Compute RMSNorm in FP64 while preserving both model rounding points.
+    updated = (x.double() + residual.double()).to(torch.result_type(x, residual))
+    values = updated.double()
+    denominator = (values.square().mean(dim=-1, keepdim=True) + eps).sqrt()
+    return ((values / denominator) * weight.double()).to(updated.dtype), updated
 
 
 def _backward(outputs, inputs, upstream, branch, **kwargs):
@@ -103,18 +106,15 @@ def _assert_close(actual, expected):
 def test_public_forward_backward_against_fp64(implementation, shape, dtypes, branch):
     op, device = implementation
     inputs = _inputs(shape, dtypes, device)
-    reference_inputs = tuple(t.detach().double().requires_grad_(True) for t in inputs)
     upstream = tuple(_rand(shape, seed, device=device) for seed in (110, 111))
     actual = op(*inputs, eps=1e-5)
-    expected = _fp64_reference(*reference_inputs, eps=1e-5)
+    expected = _fp64_reference(*inputs, eps=1e-5)
     for output, reference in zip(actual, expected, strict=True):
         assert output.shape == shape
-        assert output.dtype == torch.float32
+        assert output.dtype == torch.result_type(inputs[0], inputs[1])
         _assert_close(output, reference)
     actual_gradients = _backward(actual, inputs, upstream, branch)
-    expected_gradients = _backward(
-        expected, reference_inputs, tuple(t.double() for t in upstream), branch
-    )
+    expected_gradients = _backward(expected, inputs, upstream, branch)
     for value, gradient, reference in zip(
         inputs, actual_gradients, expected_gradients, strict=True
     ):
@@ -134,14 +134,13 @@ def test_noncontiguous_inputs_and_upstream_gradients(implementation, dtypes):
     inputs = _inputs(shape, dtypes, device, noncontiguous=True)
     assert all(not value.is_contiguous() for value in inputs)
     upstream = tuple(_rand((3, 14), seed, device=device)[:, ::2] for seed in (120, 121))
-    reference_inputs = tuple(t.detach().double().requires_grad_(True) for t in inputs)
     actual = op(*inputs)
-    expected = _fp64_reference(*reference_inputs, eps=1e-5)
+    expected = _fp64_reference(*inputs, eps=1e-5)
     for output, reference in zip(actual, expected, strict=True):
         _assert_close(output, reference)
     for gradient, reference in zip(
         _backward(actual, inputs, upstream, "both"),
-        _backward(expected, reference_inputs, tuple(t.double() for t in upstream), "both"),
+        _backward(expected, inputs, upstream, "both"),
         strict=True,
     ):
         _assert_close(gradient, reference)
@@ -162,7 +161,6 @@ def test_only_one_input_requires_grad(implementation, trainable):
 
 
 @pytest.mark.parametrize("eps", [0.0, -1e-5, float("nan"), float("inf")])
-@pytest.mark.parametrize("implementation", ["native", "auto"], indirect=True)
 def test_invalid_epsilon(implementation, eps):
     op, device = implementation
     with pytest.raises(ValueError, match="eps"):
@@ -170,7 +168,6 @@ def test_invalid_epsilon(implementation, eps):
 
 
 @pytest.mark.parametrize("invalid_input", [0, 1, 2])
-@pytest.mark.parametrize("implementation", ["native", "auto"], indirect=True)
 def test_unsupported_input_dtype(implementation, invalid_input):
     op, device = implementation
     inputs = list(_inputs((3, 7), _DTYPES[0], device))
@@ -189,7 +186,6 @@ def test_unsupported_input_dtype(implementation, invalid_input):
         (((2, 7), (2, 7), (8,)), "weight"),
     ],
 )
-@pytest.mark.parametrize("implementation", ["native", "auto"], indirect=True)
 def test_invalid_shapes(implementation, shapes, match):
     op, device = implementation
     inputs = tuple(torch.zeros(shape, device=device) for shape in shapes)
@@ -204,44 +200,66 @@ def test_native_rejects_mismatched_devices():
 
 
 @pytest.mark.parametrize("dtypes", _DTYPES)
-def test_forward_reuses_fp32_residual_output_and_saves_row_statistics(triton_module, dtypes):
+def test_forward_reuses_residual_output_and_saves_fp32_row_statistics(triton_module, dtypes):
     inputs = _inputs((2, 3, 2688), dtypes, "cuda", noncontiguous=True)
     outputs = triton_module.TritonFusedAddRMSNormOp()(*inputs)
     saved_residual, inverse_rms, saved_weight = outputs[0].grad_fn.saved_tensors
 
-    # Save the FP32 output itself, without retaining or copying the two inputs.
+    # Save the residual output itself, without retaining or copying the two inputs.
     assert saved_residual.data_ptr() == outputs[1].data_ptr()
     assert saved_residual.shape == inputs[0].shape
-    assert saved_residual.dtype == torch.float32
-    assert torch.equal(saved_residual, inputs[0].float() + inputs[1].float())
+    expected_sum = inputs[0] + inputs[1]
+    assert saved_residual.dtype == expected_sum.dtype
+    assert torch.equal(saved_residual, expected_sum)
     assert inverse_rms.shape == (6,)
     assert inverse_rms.dtype == torch.float32
     assert inverse_rms.device == inputs[0].device
     assert torch.equal(saved_weight, inputs[2])
 
     # Independent FP64 statistics check also covers non-power-of-two row widths.
-    updated_fp64 = inputs[0].double() + inputs[1].double()
+    updated_fp64 = expected_sum.double()
     expected = (updated_fp64.square().mean(dim=-1) + 1e-5).rsqrt().reshape(-1)
     torch.testing.assert_close(inverse_rms.double(), expected, rtol=2e-6, atol=1e-7)
 
 
-def test_saved_residual_preserves_low_precision_addition_bits(triton_module):
-    # 1 + 1/256 is exactly representable in FP32, but rounds to 1 in BF16.
-    x = torch.tensor([[1.0, 2.0]], device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    residual = torch.tensor([[1 / 256, 0.0]], device="cuda", dtype=torch.bfloat16)
-    weight = torch.ones(2, device="cuda")
-    outputs = triton_module.TritonFusedAddRMSNormOp()(x, residual, weight)
-    saved_residual = outputs[0].grad_fn.saved_tensors[0]
-    expected = torch.tensor([[1 + 1 / 256, 2.0]], device="cuda")
-    assert torch.equal(saved_residual, expected)
-    assert not torch.equal(saved_residual, expected.bfloat16().float())
+@pytest.mark.parametrize(
+    "residual_dtype,expected_sum,expected_y",
+    [(torch.bfloat16, 256.0, 12.5625), (torch.float32, 257.0, 12.5)],
+)
+def test_residual_precision_controls_normalization(
+    implementation, residual_dtype, expected_sum, expected_y
+):
+    """At D=2688 the first feature's rounding changes the second feature's output."""
+    op, device = implementation
+    x = torch.zeros((1, 2688), device=device, dtype=torch.bfloat16)
+    x[0, 0], x[0, 1] = 256, 64
+    residual = torch.zeros_like(x, dtype=residual_dtype)
+    residual[0, 0] = 1
+    weight = torch.ones(2688, device=device, dtype=torch.float32)
 
-    reference_x = x.detach().double().requires_grad_(True)
-    reference_y, _ = _fp64_reference(reference_x, residual.double(), weight.double(), 1e-5)
-    upstream = torch.tensor([[0.7, -0.4]], device="cuda")
-    actual_gradient = torch.autograd.grad(outputs[0], x, upstream)[0]
-    expected_gradient = torch.autograd.grad(reference_y, reference_x, upstream.double())[0]
-    _assert_close(actual_gradient, expected_gradient)
+    y, updated = op(x, residual, weight)
+    assert y.dtype == updated.dtype == residual_dtype
+    assert updated[0, 0].item() == expected_sum
+    assert y[0, 1].to(torch.bfloat16).item() == expected_y
+
+
+@pytest.mark.parametrize(
+    "residual_dtype,expected_grad", [(torch.bfloat16, 0.0), (torch.float32, 2**-8)]
+)
+def test_norm_gradient_rounds_before_residual_gradient(
+    implementation, residual_dtype, expected_grad
+):
+    """The norm path gives 1 + 2**-8, which rounds to 1 in BF16 before adding -1."""
+    op, device = implementation
+    x = torch.zeros((1, 2), device=device, dtype=torch.bfloat16, requires_grad=True)
+    residual = torch.zeros_like(x, dtype=residual_dtype, requires_grad=True)
+    weight = torch.full((2,), 1 + 2**-8, device=device, dtype=torch.float32)
+    y, updated = op(x, residual, weight, eps=1.0)
+    gradients = torch.autograd.grad(
+        (y, updated), (x, residual), (torch.ones_like(y), -torch.ones_like(updated))
+    )
+    for gradient in gradients:
+        assert torch.equal(gradient, torch.full_like(gradient, expected_grad))
 
 
 def test_modifying_saved_residual_output_is_detected(triton_module):
@@ -254,12 +272,9 @@ def test_modifying_saved_residual_output_is_detected(triton_module):
 
 
 @pytest.mark.parametrize("eps", [1e-5, 1e-3])
-@pytest.mark.parametrize("strategy", ["sequential", "tiled"])
-def test_repeated_backward_preserves_saved_tensors(triton_module, eps, strategy):
+def test_repeated_backward_preserves_saved_tensors(triton_module, eps):
     inputs = _inputs((65, 129), _DTYPES[0], "cuda", noncontiguous=True)
-    op = triton_module.TritonFusedAddRMSNormOp(
-        weight_grad_strategy=triton_module.RMSNormWeightGradStrategy(strategy)
-    )
+    op = triton_module.TritonFusedAddRMSNormOp()
     outputs = op(*inputs, eps=eps)
     saved = outputs[0].grad_fn.saved_tensors
     before = tuple(value.clone() for value in saved)
@@ -273,11 +288,8 @@ def test_repeated_backward_preserves_saved_tensors(triton_module, eps, strategy)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("strategy", ["sequential", "tiled"])
-def test_train_inference_and_row_invariance(triton_module, dtype, strategy):
-    op = triton_module.TritonFusedAddRMSNormOp(
-        weight_grad_strategy=triton_module.RMSNormWeightGradStrategy(strategy)
-    )
+def test_train_inference_and_row_invariance(triton_module, dtype):
+    op = triton_module.TritonFusedAddRMSNormOp()
     inputs = _inputs((7, 2688), (dtype, dtype, torch.float32), "cuda")
     outputs = op(*inputs)
     inverse_rms = outputs[0].grad_fn.saved_tensors[1]
@@ -306,28 +318,20 @@ def test_train_inference_and_row_invariance(triton_module, dtype, strategy):
         assert torch.equal(full[order].view(torch.uint8), subset.view(torch.uint8))
 
 
-@pytest.mark.parametrize("strategy", [None, "sequential", "tiled"])
-def test_launches_use_input_device_and_restore_current_device(triton_module, strategy):
+def test_launches_use_input_device_and_restore_current_device(triton_module):
     if torch.cuda.device_count() < 2:
         pytest.skip("Two GPUs are required to check a noncurrent input device")
     with torch.cuda.device(0):
         inputs = _inputs((3, 2688), _DTYPES[2], "cuda:1")
         upstream = tuple(_rand((3, 2688), seed, device="cuda:1") for seed in (150, 151))
-        reference_inputs = tuple(value.detach().double().requires_grad_(True) for value in inputs)
-        expected = _fp64_reference(*reference_inputs, 1e-5)
+        expected = _fp64_reference(*inputs, 1e-5)
 
-        op = triton_module.TritonFusedAddRMSNormOp(
-            weight_grad_strategy=(
-                triton_module.RMSNormWeightGradStrategy(strategy) if strategy is not None else None
-            )
-        )
+        op = triton_module.TritonFusedAddRMSNormOp()
         outputs = op(*inputs)
         assert torch.cuda.current_device() == 0
         gradients = _backward(outputs, inputs, upstream, "both")
         assert torch.cuda.current_device() == 0
-        expected_gradients = _backward(
-            expected, reference_inputs, tuple(value.double() for value in upstream), "both"
-        )
+        expected_gradients = _backward(expected, inputs, upstream, "both")
         for actual, reference in zip(
             outputs + gradients, expected + expected_gradients, strict=True
         ):
@@ -342,46 +346,19 @@ def test_triton_rejects_cpu_inputs(triton_module):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("rows", [8, 9, 32, 33, 16383, 16384, 16385])
-def test_auto_boundaries_match_explicit_plan_and_preserve_consistency(
-    triton_module, dtype, rows, monkeypatch
-):
-    module = triton_module
-    shape = (1, rows, 2688)  # Leading dimensions are flattened for dispatch.
+def test_flattened_rows_match_native_and_preserve_consistency(triton_module, dtype, rows):
+    shape = (1, rows, 2688)
     inputs = _inputs(shape, (dtype, dtype, torch.float32), "cuda")
     upstream = tuple(_rand(shape, seed, device="cuda") for seed in (190, 191))
-    selected_strategy = module.RMSNormWeightGradStrategy.SEQUENTIAL
-    config = module._SequentialConfig(block_cols=128, num_warps=4)
-    op = module.TritonFusedAddRMSNormOp()
+    op = triton_module.TritonFusedAddRMSNormOp()
     actual = op(*inputs)
-    assert actual[0].grad_fn.weight_grad_plan.strategy == selected_strategy
-    assert actual[0].grad_fn.weight_grad_plan.config == config
-    manual = module.TritonFusedAddRMSNormOp(weight_grad_strategy=selected_strategy)
-    default = module._default_weight_grad_plan(selected_strategy)
-    explicit_plan = module.RMSNormWeightGradPlan(
-        key=None,
-        strategy=selected_strategy,
-        config=config,
-        launch=default.launch,
-    )
-    # Internal launch configuration is not a public constructor argument.
-    with monkeypatch.context() as tuning:
-        tuning.setitem(
-            module._WEIGHT_GRAD_PLANS,
-            selected_strategy,
-            (explicit_plan,),
-        )
-        explicit = manual(*inputs)
     gradients = _backward(actual, inputs, upstream, "both", retain_graph=True)
-    explicit_gradients = _backward(explicit, inputs, upstream, "both")
-    direct_gradients = module._launch_fused_add_rmsnorm_bwd(
+    direct_gradients = triton_module._launch_fused_add_rmsnorm_bwd(
         *actual[0].grad_fn.saved_tensors,
         *upstream,
         x_dtype=dtype,
         residual_dtype=dtype,
-        plan=actual[0].grad_fn.weight_grad_plan,
     )
-    for lhs, rhs in zip(actual + gradients, explicit + explicit_gradients, strict=True):
-        assert torch.equal(lhs.view(torch.uint8), rhs.view(torch.uint8))
     for lhs, rhs in zip(gradients, direct_gradients, strict=True):
         assert torch.equal(lhs.view(torch.uint8), rhs.view(torch.uint8))
 
@@ -405,43 +382,21 @@ def test_auto_boundaries_match_explicit_plan_and_preserve_consistency(
     for full, part in zip(actual + gradients[:2], subset + subset_gradients[:2], strict=True):
         assert torch.equal(full[:, :3].contiguous().view(torch.uint8), part.view(torch.uint8))
 
-    # Reusing/mutating the Op or clearing policy caches cannot change a saved graph's plan.
-    op.weight_grad_strategy = module.RMSNormWeightGradStrategy.TILED
-    module.select_rmsnorm_weight_grad_plan.cache_clear()
     repeated = _backward(actual, inputs, upstream, "both")
     for lhs, rhs in zip(gradients, repeated, strict=True):
         assert torch.equal(lhs.view(torch.uint8), rhs.view(torch.uint8))
 
 
-@pytest.mark.parametrize("dtypes", _DTYPES)
-def test_weight_strategy_does_not_change_outputs_or_any_gradients(triton_module, dtypes):
-    inputs = _inputs((65, 129), dtypes, "cuda")
-    upstream = tuple(_rand((65, 129), seed, device="cuda") for seed in (160, 161))
-    results = []
-    for strategy in triton_module.RMSNormWeightGradStrategy:
-        op = triton_module.TritonFusedAddRMSNormOp(weight_grad_strategy=strategy)
-        outputs = op(*inputs)
-        gradients = _backward(outputs, inputs, upstream, "both")
-        results.append(outputs + gradients)
-    for candidate in results[1:]:
-        for sequential, actual in zip(results[0], candidate, strict=True):
-            assert torch.equal(sequential.view(torch.uint8), actual.view(torch.uint8))
-
-
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("strategy", ["sequential", "tiled"])
-def test_plan_is_saved_per_forward_and_preserves_row_results(triton_module, dtype, strategy):
+def test_reusing_op_preserves_saved_tensors_and_row_results(triton_module, dtype):
     inputs = _inputs((257, 129), (dtype, dtype, torch.float32), "cuda")
     upstream = tuple(_rand((257, 129), seed, device="cuda") for seed in (180, 181))
-    op = triton_module.TritonFusedAddRMSNormOp(
-        weight_grad_strategy=triton_module.RMSNormWeightGradStrategy(strategy),
-    )
+    op = triton_module.TritonFusedAddRMSNormOp()
     outputs = op(*inputs)
     saved_before = tuple(t.clone() for t in outputs[0].grad_fn.saved_tensors)
     first = _backward(outputs, inputs, upstream, "both", retain_graph=True)
-    reference_inputs = tuple(t.detach().double().requires_grad_(True) for t in inputs)
-    reference = _fp64_reference(*reference_inputs, eps=1e-5)
-    gradients = _backward(reference, reference_inputs, tuple(t.double() for t in upstream), "both")
+    reference = _fp64_reference(*inputs, eps=1e-5)
+    gradients = _backward(reference, inputs, upstream, "both")
     for actual, expected in zip(outputs + first[:2], reference + gradients[:2], strict=True):
         _assert_close(actual, expected)
     torch.testing.assert_close(first[2], gradients[2].float(), rtol=2e-5, atol=2e-5 * 257**0.5)
@@ -460,8 +415,6 @@ def test_plan_is_saved_per_forward_and_preserves_row_results(triton_module, dtyp
     for original, selected in zip(first[:2], subset_grads[:2], strict=True):
         assert torch.equal(original[order].view(torch.uint8), selected.view(torch.uint8))
 
-    # Changing the reusable Op after forward must not change this graph's backward.
-    op.weight_grad_strategy = triton_module.RMSNormWeightGradStrategy.SEQUENTIAL
     second = _backward(outputs, inputs, upstream, "both", retain_graph=True)
     for original, repeated in zip(first, second, strict=True):
         assert torch.equal(original.view(torch.uint8), repeated.view(torch.uint8))
@@ -471,24 +424,17 @@ def test_plan_is_saved_per_forward_and_preserves_row_results(triton_module, dtyp
 
 @pytest.mark.filterwarnings("error:.*AccumulateGrad.*:UserWarning")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("strategy", ["auto", "sequential", "tiled"])
+@pytest.mark.parametrize("shape", [(16384, 2688), (65, 129)])
 @pytest.mark.parametrize("mode", ["backward", "forward_backward"])
 def test_public_graph_replay_matches_eager_without_mutating_live_graph(
-    triton_module, dtype, strategy, mode
+    triton_module, dtype, shape, mode
 ):
-    # Large automatic input and explicit load-tile tails use the same ordered fold.
-    shape = (16384, 2688) if strategy == "auto" else (65, 129)
-    selected = None if strategy == "auto" else triton_module.RMSNormWeightGradStrategy(strategy)
-    op = triton_module.TritonFusedAddRMSNormOp(weight_grad_strategy=selected)
+    op = triton_module.TritonFusedAddRMSNormOp()
     inputs = _inputs(shape, (dtype, dtype, torch.float32), "cuda")
     upstream = tuple(_rand(shape, seed, device="cuda") for seed in (190, 191))
     eager_outputs = op(*inputs)
     eager_grads = torch.autograd.grad(eager_outputs, inputs, upstream, retain_graph=True)
     expected = eager_grads if mode == "backward" else eager_outputs + eager_grads
-    if strategy == "auto":
-        assert eager_outputs[0].grad_fn.weight_grad_plan.strategy == (
-            triton_module.RMSNormWeightGradStrategy.SEQUENTIAL
-        )
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())

@@ -96,18 +96,10 @@ def test_every_gradient_matches_ordered_backward_from_same_saved_state(
     gy = torch.randn(x.shape, generator=generator).cuda() if branch != "residual_only" else None
     gr = torch.randn(x.shape, generator=generator).cuda() if branch != "y_only" else None
     _, u, inverse = kernels._launch_fused_add_rmsnorm_fwd(x, residual, weight, eps=1e-5)
-    assert_bitwise(u, x.float() + residual.float())
+    assert_bitwise(u, x + residual)
     expected = ordered_backward(u, inverse, weight, gy, gr, x_dtype=dtype, residual_dtype=dtype)
-    for strategy in kernels.RMSNormWeightGradStrategy:
-        actual = kernels._launch_fused_add_rmsnorm_bwd(
-            u,
-            inverse,
-            weight,
-            gy,
-            gr,
-            x_dtype=dtype,
-            residual_dtype=dtype,
-            plan=kernels._default_weight_grad_plan(strategy),
-        )
-        for name, value in zip(("grad_x", "grad_residual", "grad_weight"), actual, strict=True):
-            assert_bitwise(value, getattr(expected, name), f"{strategy.value} {name}")
+    actual = kernels._launch_fused_add_rmsnorm_bwd(
+        u, inverse, weight, gy, gr, x_dtype=dtype, residual_dtype=dtype
+    )
+    for name, value in zip(("grad_x", "grad_residual", "grad_weight"), actual, strict=True):
+        assert_bitwise(value, getattr(expected, name), name)

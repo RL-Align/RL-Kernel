@@ -29,7 +29,7 @@ def kernels():
 
 
 def test_summing_reduced_microbatches_is_not_the_logical_row_protocol():
-    """A fixed strategy alone cannot make independently rounded partials composable."""
+    """Rounding each microbatch sum can change the final weight gradient."""
     rows = torch.tensor([[1e20], [1.0], [-1e20], [1.0]], dtype=torch.float32)
     whole = reduce_rows_fp32(rows)
     collapsed = reduce_rows_fp32(rows[:2]) + reduce_rows_fp32(rows[2:])
@@ -41,10 +41,8 @@ def test_summing_reduced_microbatches_is_not_the_logical_row_protocol():
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("weight_dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("rows", [33, 65, 257])
-def test_all_gradients_match_across_strategies_with_cancellation(
-    kernels, dtype, weight_dtype, rows
-):
-    """The old 32-lane TILED fold gives zero instead of one for this weight VJP."""
+def test_weight_gradient_preserves_row_order_under_cancellation(kernels, dtype, weight_dtype, rows):
+    """Adding rows 0 and 32 before row 1 would round away the half-ULP contribution."""
     shape = (rows, 129)
     inputs = (
         torch.ones(shape, device="cuda", dtype=dtype, requires_grad=True),
@@ -52,28 +50,19 @@ def test_all_gradients_match_across_strategies_with_cancellation(
         torch.ones(shape[-1], device="cuda", dtype=weight_dtype, requires_grad=True),
     )
     grad_y = torch.zeros(shape, device="cuda", dtype=torch.float32)
-    grad_y[0], grad_y[1], grad_y[32] = 2**24, -(2**24), 1.0
+    # All three values must also be representable in FP16.
+    grad_y[0], grad_y[1], grad_y[32] = 2**14, -(2**14), 2**-10
     grad_residual = torch.full(shape, 0.25, device="cuda")
-    reference = None
-    for strategy in (None, *kernels.RMSNormWeightGradStrategy):
-        op = kernels.TritonFusedAddRMSNormOp(weight_grad_strategy=strategy)
-        # 1 + eps rounds to exactly 1 in FP32: normalized == 1, so dw is
-        # exactly the ordered sum above, with no approximation in the fixture.
-        outputs = op(*inputs, eps=1e-9)
-        gradients = torch.autograd.grad(outputs, inputs, (grad_y, grad_residual))
-        assert torch.equal(gradients[2], torch.ones_like(inputs[2]))
-        values = outputs + gradients
-        if reference is not None:
-            for actual, expected in zip(values, reference, strict=True):
-                _bits(actual, expected)
-        reference = values
+    # 1 + eps rounds to exactly 1 in FP32, so normalized == 1 and dw is the row sum.
+    outputs = kernels.TritonFusedAddRMSNormOp()(*inputs, eps=1e-9)
+    gradients = torch.autograd.grad(outputs, inputs, (grad_y, grad_residual))
+    _bits(gradients[2], torch.full_like(inputs[2], 2**-10))
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("strategy", [None, "sequential", "tiled"])
 @pytest.mark.parametrize("branch", ["both", "residual_only"])
 def test_logical_row_contributions_preserve_all_gradients_across_microbatches(
-    kernels, dtype, strategy, branch
+    kernels, dtype, branch
 ):
     """Exercise actual backward plus its exported contributions under changed layouts.
 
@@ -89,8 +78,7 @@ def test_logical_row_contributions_preserve_all_gradients_across_microbatches(
     upstream = tuple(torch.randn((m, d), generator=generator).cuda() for _ in range(2))
     if branch == "residual_only":
         upstream = (None, upstream[1])
-    choice = None if strategy is None else kernels.RMSNormWeightGradStrategy(strategy)
-    op = kernels.TritonFusedAddRMSNormOp(weight_grad_strategy=choice)
+    op = kernels.TritonFusedAddRMSNormOp()
 
     def evaluate(values, grads):
         outputs = op(*values)

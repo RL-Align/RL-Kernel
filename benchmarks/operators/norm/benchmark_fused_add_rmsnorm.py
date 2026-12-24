@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Compare eager PyTorch and automatic Triton fused add RMSNorm on the same GPU."""
+"""Compare eager PyTorch and Triton fused add RMSNorm on the same GPU."""
 
 import argparse
 import json
 import math
 import platform
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
 import torch
@@ -103,8 +102,8 @@ def _make_workload(op, inputs, upstream, mode):
     raise ValueError(f"Unknown mode: {mode}")
 
 
-def _check_accuracy(native, candidate, inputs, upstream, *, strategy_candidates=()):
-    """Check reference accuracy and every surviving strategy before timing AUTO."""
+def _check_accuracy(native, candidate, inputs, upstream):
+    """Check both outputs, all three gradients and training/inference parity before timing."""
 
     def evaluate(op):
         leaves = tuple(value.detach().requires_grad_(True) for value in inputs)
@@ -123,10 +122,10 @@ def _check_accuracy(native, candidate, inputs, upstream, *, strategy_candidates=
     expected = evaluate(native)
     actual = evaluate(candidate)
     x, residual, weight = inputs
-    # Each row names one result and its required shape/dtype.
+    output_dtype = torch.result_type(x, residual)
     checks = (
-        ("y", x.shape, torch.float32),
-        ("updated_residual", x.shape, torch.float32),
+        ("y", x.shape, output_dtype),
+        ("updated_residual", x.shape, output_dtype),
         ("grad_x", x.shape, x.dtype),
         ("grad_residual", residual.shape, residual.dtype),
         ("grad_weight", weight.shape, weight.dtype),
@@ -139,6 +138,8 @@ def _check_accuracy(native, candidate, inputs, upstream, *, strategy_candidates=
         assert result.shape == shape and result.dtype == dtype
         rtol = {torch.float16: 3e-3, torch.bfloat16: 2e-2, torch.float32: 2e-5}[dtype]
         atol = 2e-5 * math.sqrt(n_rows) if label == "grad_weight" else rtol
+        if label == "updated_residual":
+            rtol = atol = 0.0
         torch.testing.assert_close(result, reference, rtol=rtol, atol=atol)
         errors[label] = {
             "max_abs_error": (result.float() - reference.float()).abs().max().item(),
@@ -153,15 +154,6 @@ def _check_accuracy(native, candidate, inputs, upstream, *, strategy_candidates=
             assert training.shape == inferred.shape and training.dtype == inferred.dtype
             if not torch.equal(training.view(torch.uint8), inferred.view(torch.uint8)):
                 raise AssertionError("Training/inference mismatch")
-    for strategy_name, strategy_op in strategy_candidates:
-        other = evaluate(strategy_op)
-        for label, shape, dtype in checks:
-            result = other[label]
-            assert result.shape == shape and result.dtype == dtype
-            if not torch.equal(
-                result.contiguous().view(torch.uint8), actual[label].contiguous().view(torch.uint8)
-            ):
-                raise AssertionError(f"{strategy_name}: cross-strategy mismatch in {label}")
     return errors
 
 
@@ -190,14 +182,14 @@ def _report(payload):
         f"Warmup: {config['warmup']}; measured repetitions: {config['repeat']}; "
         f"seed: {config['seed']}.",
         "",
-        "Eager NativeFusedAddRMSNormOp vs TritonFusedAddRMSNormOp with automatic selection. "
-        "Inputs x/residual use the listed dtype; weight and both random upstream gradients "
-        "are FP32. eps=1e-5; both outputs are FP32. No torch.compile or CUDA Graph timing.",
+        "Eager NativeFusedAddRMSNormOp vs TritonFusedAddRMSNormOp. "
+        "Activations, residuals, outputs and upstream gradients use the listed dtype. "
+        "The weight is FP32 and eps=1e-5. No torch.compile or CUDA Graph timing.",
         "",
         "The shared PerformanceProfiler accelerator-event timer reports median latency "
         "and sample standard deviation. Timings include public wrapper allocation and "
         "autograd dispatch. Input generation, accuracy checks and JIT compilation are "
-        "outside timing; the selector cache is warm. The profiler releases unused allocator "
+        "outside timing. The profiler releases unused allocator "
         "cache before timing, without explicit GPU data-cache eviction. Small cases can "
         "be dominated by host dispatch gaps.",
         "",
@@ -206,20 +198,19 @@ def _report(payload):
         "Speedup = eager PyTorch / Triton; values below 1 mean Triton was slower.",
         "",
         "Every reported case passed output and random-upstream gradient checks before timing, "
-        "plus byte equality of grad-enabled/no_grad/inference_mode outputs and all five "
-        "results across SEQUENTIAL/TILED. FP32 weight "
+        "plus byte equality of grad-enabled/no_grad/inference_mode outputs. FP32 weight "
         "gradient tolerance is rtol=2e-5, atol=2e-5*sqrt(M). JSON records all error bounds "
         "and measured errors. This is operator validation, not full-model or microbatch parity.",
         "",
-        "| Input | Shape | Triton strategy | Mode | Native ms | Triton ms | "
+        "| Input | Shape | Mode | Native ms | Triton ms | "
         "Speedup | Native extra MiB | Triton extra MiB |",
-        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for result in payload["results"]:
-        native, triton, selected = result["native"], result["triton"], result["triton_plan"]
+        native, triton = result["native"], result["triton"]
         shape = "x".join(map(str, result["shape"]))
         lines.append(
-            f"| {result['dtype']} | {shape} | {selected['strategy']} | {result['mode']} | "
+            f"| {result['dtype']} | {shape} | {result['mode']} | "
             f"{native['median_ms']:.6f} | {triton['median_ms']:.6f} | "
             f"{result['speedup']:.2f}x | {native['peak_extra_mib']:.2f} | "
             f"{triton['peak_extra_mib']:.2f} |"
@@ -239,16 +230,9 @@ def run_benchmark(args):
         raise RuntimeError("Benchmark requires a CUDA or ROCm GPU")
     import triton
 
-    from rl_engine.backends.shared.triton.norm.fused_add_rmsnorm import (
-        RMSNormWeightGradStrategy,
-        TritonFusedAddRMSNormOp,
-    )
+    from rl_engine.backends.shared.triton.norm.fused_add_rmsnorm import TritonFusedAddRMSNormOp
 
     native, candidate = NativeFusedAddRMSNormOp(), TritonFusedAddRMSNormOp()
-    strategy_candidates = tuple(
-        (strategy.value, TritonFusedAddRMSNormOp(weight_grad_strategy=strategy))
-        for strategy in RMSNormWeightGradStrategy
-    )
     with torch.cuda.device(device):
         device = torch.device("cuda", torch.cuda.current_device())
         profiler = PerformanceProfiler(device=device, warmup=args.warmup, repeat=args.repeat)
@@ -283,20 +267,8 @@ def run_benchmark(args):
                 residual = torch.randn_like(x)
                 weight = torch.randn(shape[-1], device=device, dtype=torch.float32)
                 inputs = (x, residual, weight)
-                upstream = tuple(
-                    torch.randn(shape, device=device, dtype=torch.float32) for _ in range(2)
-                )
-                errors = _check_accuracy(
-                    native, candidate, inputs, upstream, strategy_candidates=strategy_candidates
-                )
-                leaves = tuple(value.detach().requires_grad_(True) for value in inputs)
-                y, updated_residual = candidate(*leaves)
-                plan = y.grad_fn.weight_grad_plan
-                selected = {
-                    "strategy": plan.strategy.value,
-                    **asdict(plan.config),
-                }
-                del y, updated_residual, leaves, plan
+                upstream = tuple(torch.randn_like(x) for _ in range(2))
+                errors = _check_accuracy(native, candidate, inputs, upstream)
                 for mode in args.modes:
                     measured = {}
                     for name, op in (("native", native), ("triton", candidate)):
@@ -309,19 +281,14 @@ def run_benchmark(args):
                             "dtype": dtype_name,
                             "shape": list(shape),
                             "mode": mode,
-                            "triton_plan": selected,
                             "errors": errors,
                             "train_inference_bitwise": True,
-                            "strategy_bitwise": [name for name, _ in strategy_candidates],
                             "speedup": speedup,
                             **measured,
                         }
                     )
                     _save(payload, args.output_dir)
-                    print(
-                        f"{dtype_name} {shape} {mode} ({selected['strategy']}): {speedup:.2f}x",
-                        flush=True,
-                    )
+                    print(f"{dtype_name} {shape} {mode}: {speedup:.2f}x", flush=True)
                 del inputs, upstream, x, residual, weight
         assert len(payload["results"]) == payload["case_plan"]["measurement_count"]
         payload["complete"] = True

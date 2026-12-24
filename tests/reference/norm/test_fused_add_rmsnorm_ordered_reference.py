@@ -55,7 +55,7 @@ def test_padded_feature_reductions_use_the_shared_inner_tree():
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("branch", ["both", "y_only", "residual_only"])
 def test_ordered_reference_against_independent_fp64(shape, dtype, branch):
-    """Use ordinary FP64/autograd as an independent accuracy oracle, not for bits."""
+    """Use FP64 RMSNorm and autograd with the same residual and output dtypes."""
     generator = torch.Generator().manual_seed(461)
     x = torch.randn(shape, generator=generator).to(dtype)
     residual = torch.randn(shape, generator=generator).to(dtype)
@@ -63,6 +63,8 @@ def test_ordered_reference_against_independent_fp64(shape, dtype, branch):
     gy = torch.randn(shape, generator=generator) if branch != "residual_only" else None
     gr = torch.randn(shape, generator=generator) if branch != "y_only" else None
     fixed = ordered_forward(x, residual, weight, eps=1e-5)
+    assert_bitwise(fixed.updated_residual, x + residual)
+    assert fixed.y.dtype == dtype
     backward = ordered_backward(
         fixed.updated_residual,
         fixed.inverse_rms,
@@ -73,13 +75,15 @@ def test_ordered_reference_against_independent_fp64(shape, dtype, branch):
         residual_dtype=residual.dtype,
     )
     leaves = tuple(value.double().requires_grad_(True) for value in (x, residual, weight))
-    u = leaves[0] + leaves[1]
-    y = (u / (u.square().mean(dim=-1, keepdim=True) + 1e-5).sqrt()) * leaves[2]
+    u = (leaves[0] + leaves[1]).to(dtype)
+    values = u.double()
+    rms = (values.square().mean(dim=-1, keepdim=True) + 1e-5).sqrt()
+    y = ((values / rms) * leaves[2]).to(dtype)
     outputs, upstream = [], []
     for output, grad in ((y, gy), (u, gr)):
         if grad is not None:
             outputs.append(output)
-            upstream.append(grad.double())
+            upstream.append(grad)
     gradients = torch.autograd.grad(outputs, leaves, upstream, allow_unused=True)
     gradients = tuple(
         torch.zeros_like(value) if gradient is None else gradient

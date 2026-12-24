@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Readable PyTorch counterpart to the Triton FP32 fused add RMSNorm.
+"""PyTorch reference for residual addition followed by FP32 RMSNorm.
 
-Both outputs stay in FP32, and normalization uses the unrounded FP32 residual
-sum. Backward arithmetic uses FP32; each input gradient returns in that input's
-dtype. Model integration must preserve these declared cast points.
+The caller controls residual precision through the input dtypes. The sum
+rounds before normalization and both outputs have the dtype of x + residual.
 """
 
 import math
@@ -36,11 +35,10 @@ def _validate_inputs(
 
 
 class NativeFusedAddRMSNormOp(nn.Module):
-    """FP32-output fused add RMSNorm; PyTorch supplies both output branches' gradients.
+    """Add in the promoted input dtype and normalize the resulting tensor in FP32.
 
-    Inputs may independently use FP16, BF16, or FP32 on the same device.
-    Normalization uses the unrounded FP32 residual sum. Both outputs are FP32;
-    each input gradient returns in that input's dtype.
+    Pass an FP32 residual to keep the sum in FP32. The weight dtype does not
+    affect the sum. PyTorch differentiates both output branches.
     """
 
     op_class = "norm"
@@ -56,39 +54,22 @@ class NativeFusedAddRMSNormOp(nn.Module):
         """Return (y, updated_residual), with gradients provided by PyTorch autograd.
 
         x and residual share shape [..., D] with D > 0; weight has shape [D].
-        All inputs share a device. Both outputs have x's shape and dtype FP32.
+        Both outputs have the shape and dtype of x + residual.
         """
         _validate_inputs(x, residual, weight, eps)
-        x_f = x.to(torch.float32)
-        residual_f = residual.to(torch.float32)
-        weight_f = weight.to(torch.float32)
-
-        # 1. Add corresponding elements; updated_residual has shape [..., D].
-        updated_residual = x_f + residual_f
-
-        # 2. Square each element, then sum across the last dimension (one row).
-        squared = updated_residual * updated_residual
-        sum_squares = squared.sum(dim=-1, keepdim=True)
-
-        # 3. Divide by the actual row width; mean_square has shape [..., 1].
-        n_cols = x.shape[-1]
-        mean_square = sum_squares / n_cols
-
-        # 4. Compute 1 / sqrt(mean_square + eps), one value per row.
-        inverse_rms = torch.rsqrt(mean_square + eps)
-
-        # 5. Broadcast that value over the row, then apply each feature's weight.
-        normalized = updated_residual * inverse_rms
-        y = normalized * weight_f
-
+        updated_residual = x + residual
+        values = updated_residual.to(torch.float32)
+        mean_square = (values * values).mean(dim=-1, keepdim=True)
+        normalized = values * torch.rsqrt(mean_square + eps)
+        y = (normalized * weight.to(torch.float32)).to(updated_residual.dtype)
         return y, updated_residual
 
 
 @dataclass(frozen=True)
 class OrderedForward:
-    """Fixed-path FP32 outputs and row statistics; not an autograd graph.
+    """Ordered outputs and FP32 row statistics for conformance checks.
 
-    y and updated_residual retain the input shape. sum_squares has shape
+    y and updated_residual use the dtype of x + residual. sum_squares has shape
     [..., 1], while inverse_rms is flattened to [M] like the production save.
     """
 
@@ -141,13 +122,14 @@ def ordered_forward(
     across implementations. Inspect sum_squares separately from inverse_rms.
     """
     _validate_inputs(x, residual, weight, eps)
-    updated_residual = x.float() + residual.float()
-    sum_squares = ordered_row_sum(updated_residual * updated_residual)
+    updated_residual = x + residual
+    values = updated_residual.to(torch.float32)
+    sum_squares = ordered_row_sum(values * values)
     divisor = torch.tensor(x.shape[-1], device=x.device, dtype=torch.float32)
     inverse_rms = torch.rsqrt(sum_squares / divisor + eps)
-    normalized = updated_residual * inverse_rms
+    normalized = values * inverse_rms
     return OrderedForward(
-        y=normalized * weight.float(),
+        y=(normalized * weight.to(torch.float32)).to(updated_residual.dtype),
         updated_residual=updated_residual,
         sum_squares=sum_squares,
         inverse_rms=inverse_rms.reshape(-1),
@@ -176,19 +158,24 @@ def ordered_backward(
     """
     n_cols = updated_residual.shape[-1]
     inverse = inverse_rms.reshape(*updated_residual.shape[:-1], 1)
-    upstream_y = torch.zeros_like(updated_residual) if grad_y is None else grad_y.float()
+    # Match autograd's conversion of upstreams to each output's dtype.
+    dtype = updated_residual.dtype
+    upstream_y = torch.zeros_like(updated_residual) if grad_y is None else grad_y.to(dtype)
     upstream_residual = (
         torch.zeros_like(updated_residual)
         if grad_updated_residual_output is None
-        else grad_updated_residual_output.float()
+        else grad_updated_residual_output.to(dtype)
     )
-    normalized = updated_residual * inverse
+    upstream_y = upstream_y.to(torch.float32)
+    normalized = updated_residual.to(torch.float32) * inverse
     grad_normalized = upstream_y * weight.float()
     contributions = (upstream_y * normalized).reshape(-1, n_cols)
     correction_sum = ordered_row_sum(grad_normalized * normalized)
     divisor = torch.tensor(n_cols, device=updated_residual.device, dtype=torch.float32)
     correction = correction_sum / divisor
-    grad_updated = inverse * (grad_normalized - normalized * correction) + upstream_residual
+    # The norm branch crosses the forward cast back to the sum dtype before addition.
+    grad_from_norm = inverse * (grad_normalized - normalized * correction)
+    grad_updated = grad_from_norm.to(dtype) + upstream_residual
     grad_weight = torch.zeros(n_cols, device=weight.device, dtype=torch.float32)
     for row in contributions:
         grad_weight = grad_weight + row
