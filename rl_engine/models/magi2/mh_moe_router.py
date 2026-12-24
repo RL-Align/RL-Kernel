@@ -95,7 +95,7 @@ class Magi2MoERouterConfig:
 
 
 class Magi2MoERouter:
-    """Router wrapper dispatching to the PyTorch golden or CUDA implementation."""
+    """Router wrapper dispatching to PyTorch golden, CUDA, or Triton."""
 
     def __init__(self, config: Magi2MoERouterConfig | None = None) -> None:
         if config is None:

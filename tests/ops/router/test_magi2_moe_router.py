@@ -278,7 +278,7 @@ def test_backward_logits_matches_reference_and_has_zero_unselected_entries() -> 
     assert bool((weights >= 0).all())
 
 
-def weights_match_no_norm(logits: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> bool:
+def _weights_match_no_norm(logits: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> bool:
     selected = sigmoid_fixed(logits).gather(-1, ids.long())
     return bool(torch.allclose(weights, selected * DEFAULT_ROUTE_SCALE, rtol=1e-6, atol=1e-7))
 
@@ -297,7 +297,7 @@ def test_backward_logits_eps_branch_and_no_norm() -> None:
     logits2 = _logits(heads=2, seq_len=2, experts=16, seed=31)
     bias2 = _bias(2, 16, seed=31)
     w, ids2 = route_topk(logits2, bias2, route_norm=False)
-    assert weights_match_no_norm(logits2, ids2, w)
+    assert _weights_match_no_norm(logits2, ids2, w)
     d2 = d_weights[:1, :1].expand(2, 2, TOP_K)
     got2 = route_backward_logits(logits2, ids2, d2, route_norm=False)
     ref2 = _reference_backward(logits2, ids2, d2, route_norm=False)
@@ -381,6 +381,7 @@ def _cuda_ready() -> bool:
         for name in (
             "magi2_moe_router_topk",
             "magi2_moe_router_backward_logits",
+            "magi2_moe_router_global_sort",
             "moe_route_plan",
         )
     )

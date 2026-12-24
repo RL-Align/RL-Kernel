@@ -511,6 +511,11 @@ def build_route_plan_triton(
     pairs = heads * seq_len * TOP_K
     if pairs >= (1 << 31):
         raise ValueError("Triton MAGI-2 route plan pair count exceeds int32 indexing")
+    if pairs > 8192 * 4096:
+        raise ValueError(
+            "Triton MAGI-2 route plan pair count exceeds the 8192-chunk radix limit "
+            f"({8192 * 4096}); got {pairs}"
+        )
 
     device = ids.device
     total_experts = heads * num_experts

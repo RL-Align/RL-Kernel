@@ -4,12 +4,13 @@
 // MAGI-2 Preview per-head sigmoid MoE router (RFC #1114 row 14).
 // Byte-equal golden: rl_engine.kernels.ops.pytorch.router.magi2_moe_router.
 //
-//   topk:      one warp per (head, token) row. Each lane holds experts
-//              lane + 32*j; six warp arg-max rounds select top-6 with the
-//              contract tie rule (higher key, then smaller expert id). Selected
-//              unbiased sigmoid scores are summed in slot order (0..5) with
-//              __fadd_rn, divided by max(sum, eps) with __fdiv_rn, then scaled
-//              with __fmul_rn (separate rounds matching F.normalize then *4.9).
+//   topk:      one warp per (head, token) row. The fast path sorts eight 32-bit
+//              candidates (top 24 ordered-key bits + expert id) per lane and
+//              merges the 32 sorted lists with six warp max reductions; prefix
+//              ties at selected/cutoff positions fall back to the 64-bit exact
+//              path. Selected unbiased sigmoid scores are summed in slot order
+//              (0..5) with __fadd_rn, divided by max(sum, eps) with __fdiv_rn,
+//              then scaled with __fmul_rn (matching F.normalize then *4.9).
 //   backward:  one warp per row computes dL/dscores from dL/dweights with the
 //              L1-normalization coupling, multiplies by sigmoid'(z) = s * (1 - s),
 //              and writes only the six selected logit positions (d_logits is
