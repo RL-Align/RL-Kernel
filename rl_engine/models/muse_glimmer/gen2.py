@@ -286,13 +286,19 @@ _WARNED: set[str] = set()
 
 def pack_layer(parts: dict[str, Tensor], ops: frozenset[str]) -> dict[str, Tensor]:
     """Load-time layout for the active fused ops: each group of :data:`PACKS` becomes row views of
-    one buffer (bytes unchanged, no second copy kept). Gen 1 (``ops`` empty) is untouched."""
+    one buffer (bytes unchanged, no second copy kept). A group that already is consecutive rows of
+    one buffer is kept as is (no copy). Gen 1 (``ops`` empty) is untouched."""
     for op, names in PACKS.items():
         if op not in ops or not all(n in parts for n in names):
             continue
         ts = [parts[n] for n in names]
         k = ts[0].shape[1]
         if any(t.dim() != 2 or t.shape[1] != k or t.dtype != ts[0].dtype or t.device != ts[0].device for t in ts):
+            continue
+        if _adjacent_rows(tuple(ts)) is not None:
+            # already consecutive row blocks of one buffer (e.g. SGLang's stacked gate_up_proj):
+            # the op reads them in place; a cat would keep a second copy next to the owner's
+            # parameter (M3-lite: ~26 GiB for gate|up at 52 layers TP1)
             continue
         with torch.no_grad():
             buf = torch.cat(ts, dim=0)

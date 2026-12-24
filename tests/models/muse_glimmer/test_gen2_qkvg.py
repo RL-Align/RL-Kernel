@@ -140,3 +140,25 @@ def test_trainable_weight_refused():
             is_local=False,
             head_dim=128,
         )
+
+
+def test_pack_layer_keeps_adjacent_rows_in_place():
+    """SGLang's stacked gate_up_proj (and qkv_proj) hand row views of one parameter: no copy."""
+    g = torch.Generator().manual_seed(2)
+    owner_gu = torch.randn(512, 256, generator=g).to(torch.bfloat16)
+    qkv = torch.randn(768, 256, generator=g).to(torch.bfloat16)
+    gate = torch.randn(512, 256, generator=g).to(torch.bfloat16)
+    parts = {
+        "q_proj": qkv[:512], "k_proj": qkv[512:640], "v_proj": qkv[640:768], "gate_proj": gate,
+        "mlp_gate_proj": owner_gu[:256], "mlp_up_proj": owner_gu[256:],
+    }
+    packed = gen2.pack_layer(dict(parts), frozenset({"seg8", "qkvg", "gateup"}))
+    # gate|up: the owner's buffer itself
+    assert packed["mlp_gate_proj"].data_ptr() == owner_gu.data_ptr()
+    assert packed["mlp_up_proj"].data_ptr() == owner_gu[256:].data_ptr()
+    wgu = gen2.packed_weight("gateup", packed["mlp_gate_proj"], packed["mlp_up_proj"])
+    assert wgu is not None and wgu.data_ptr() == owner_gu.data_ptr() and torch.equal(wgu, owner_gu)
+    # q|k|v|gate spans two buffers: packed into a new one, same bytes
+    assert packed["q_proj"].data_ptr() != qkv.data_ptr()
+    w = gen2.qkvg_weight(*(packed[n] for n in ("q_proj", "k_proj", "v_proj", "gate_proj")))
+    assert w is not None and torch.equal(w, torch.cat([qkv, gate]))
