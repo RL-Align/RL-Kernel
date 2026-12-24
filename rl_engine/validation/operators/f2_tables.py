@@ -2,9 +2,9 @@
 """Export F2 fixtures on NVIDIA and verify them against a trusted manifest on HIP."""
 
 import argparse
-from dataclasses import asdict
 import json
 import os
+from dataclasses import asdict
 from pathlib import Path
 
 import torch

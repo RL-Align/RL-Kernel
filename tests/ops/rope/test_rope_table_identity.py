@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-from dataclasses import replace
 import hashlib
 import json
 import struct
+from dataclasses import replace
 
 import pytest
 import torch

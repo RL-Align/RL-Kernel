@@ -5,17 +5,17 @@ Trusted manifests must come from the canonical producer, not from an untrusted
 payload. This is an accidental-misuse contract, not a Python security boundary.
 """
 
-from array import array
-from dataclasses import dataclass
 import hashlib
 import json
 import sys
 import weakref
+from array import array
+from dataclasses import dataclass
 
 import torch
 
 ALGORITHM = "f2-torch-fp32-pow-recip-mul-cos-sin-bf16-v1"
-_REGISTRY = {}
+_REGISTRY: dict[tuple[int, int], tuple] = {}
 
 
 @dataclass(frozen=True)

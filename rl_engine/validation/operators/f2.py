@@ -25,8 +25,12 @@ class _KernelF2:
         from rl_engine.ops.rope.qknorm_scaled_rope import qknorm_scaled_rope
 
         return qknorm_scaled_rope(
-            q, k, positions, *(table or (None, None)),
-            is_local=table is not None, backend=self.backend,
+            q,
+            k,
+            positions,
+            *(table or (None, None)),
+            is_local=table is not None,
+            backend=self.backend,
         )
 
 

@@ -88,8 +88,9 @@ def to_markdown(rows, dev, cap):
 
 
 def _muse_time(op, x, weight, dy, warmup, iters, trace):
-    step = op
-    if dy is not None:
+    if dy is None:
+        step = op
+    else:
 
         def step(a, w):
             return torch.autograd.grad(op(a, w), (a, w), dy)
