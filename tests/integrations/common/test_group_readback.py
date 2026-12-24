@@ -142,3 +142,22 @@ def test_hook_rollback_restores_group_and_module_evidence(previous):
     assert "new" in integration.readback()["groups"]["G4"]["installed_hooks"]
     undo.pop()()
     assert integration.readback() == before
+
+
+def test_group_conflicting_backend_evidence_fails_without_native_retry():
+    integration = _integration(IntegrationPlan.from_groups("G3"))
+    native = Mock()
+
+    def selected():
+        return "result"
+
+    selected.provenance = {
+        "actual_backend": "rlkernel.attention",
+        "execution": {"actual_backend": "test.production.attention_core"},
+    }
+    integration.install_operator("attention", selected)
+    with pytest.raises(RuntimeError, match="conflicting backend evidence"):
+        integration.execute("attention", native)
+    native.assert_not_called()
+    path = integration.readback()["groups"]["G3"]["subpaths"]["attention_core"]
+    assert path["call_count"] == 0 and path["fallback"]

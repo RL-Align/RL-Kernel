@@ -397,15 +397,22 @@ class FrameworkOperatorIntegration:
         )
         if profile_only or _contains_profile_only(provenance):
             return result
-        if _contains_fallback(provenance):
-            reason = f"operator reported fallback to {_actual_backend(provenance) or 'native'}"
+        # Group evidence must retain explicit production IDs. The manifest
+        # resolver normally filters those as placeholders for legacy modules.
+        observed, ambiguous = resolve_backend_evidence(provenance, None, None, subpath)
+        if fallback_reasons(provenance) or ambiguous:
+            reason = (
+                "operator reported conflicting backend evidence"
+                if ambiguous
+                else f"operator reported fallback to {observed or 'native'}"
+            )
             # Provenance alone does not establish that a native retry is safe.
             self._fallback_group(group, subpath, None, reason, coupled_collective, result=result)
             return result
         self.record_group_execution(
             group,
             subpath,
-            _actual_backend(provenance) or backend,
+            observed or backend,
             dependency=_output_dependency(result),
         )
         return result
@@ -640,8 +647,9 @@ class FrameworkOperatorIntegration:
                 provenance = _execution_provenance(
                     selected=selected, args=args, kwargs=kwargs, result=result, infer_platform=False
                 )
-                if not _contains_profile_only(provenance) and _contains_fallback(provenance):
-                    actual = _actual_backend(provenance) or "native"
+                if not _contains_profile_only(provenance) and fallback_reasons(provenance):
+                    observed, _ = resolve_backend_evidence(provenance, None, None, normalized)
+                    actual = observed or "native"
                     self._compiled_fallback(
                         "",
                         normalized,
