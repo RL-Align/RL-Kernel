@@ -287,7 +287,7 @@ torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc, bool fix
 // seg8_fp32_sm90.v1 GEMM (csrc/cuda/gemm/seg8_gemm_sm90.cu)
 bool seg8_gemm_sm90_compiled();
 torch::Tensor seg8_gemm_sm90(torch::Tensor a, torch::Tensor w, int64_t segments, int64_t per_cta,
-                             bool out_fp32);
+                             bool out_fp32, int64_t cluster_n, int64_t max_ctas);
 torch::Tensor seg8_gemm_probe_sm90(torch::Tensor a, torch::Tensor w, int64_t segments);
 #endif
 // SiLU / SwiGLU Declarations (elementwise activation, general CUDA)
@@ -1241,7 +1241,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("seg8_gemm_sm90", &seg8_gemm_sm90,
           "seg8_fp32_sm90.v1: a[M,K] @ w[N,K]^T over fixed K segments, FP32 canonical tree",
           py::arg("a"), py::arg("w"), py::arg("segments"), py::arg("per_cta"),
-          py::arg("out_fp32"));
+          py::arg("out_fp32"), py::arg("cluster_n") = 0, py::arg("max_ctas") = 0);
     m.def("seg8_gemm_probe_sm90", &seg8_gemm_probe_sm90,
           "seg8_fp32_sm90.v1 probe: FP32 segment partials [segments, M, N] (simulated reference)",
           py::arg("a"), py::arg("w"), py::arg("segments"));
