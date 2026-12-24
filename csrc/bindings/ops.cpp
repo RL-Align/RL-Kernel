@@ -307,6 +307,17 @@ torch::Tensor sm90_moe_dequant_t(torch::Tensor w_codes, torch::Tensor w_scales,
                                  torch::Tensor expert_offsets);
 #endif  // RL_KERNEL_ENABLE_MOE_SM90
 
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+std::vector<torch::Tensor> affine_layernorm_forward(
+    torch::Tensor x, torch::Tensor weight, torch::Tensor bias, double eps);
+std::vector<torch::Tensor> affine_layernorm_backward(
+    torch::Tensor dy, torch::Tensor x, torch::Tensor weight, torch::Tensor stats, bool need_params);
+torch::Tensor affine_layernorm_reduce(torch::Tensor rows, bool blocked);
+torch::Tensor affine_layernorm_direct(
+    const std::vector<torch::Tensor>& xs, const std::vector<torch::Tensor>& dys,
+    const std::vector<torch::Tensor>& stats, c10::optional<torch::Tensor> order);
+#endif
+
 // RMSNorm Declarations & Wrappers
 
 void rmsnorm_forward_cuda(
@@ -1064,6 +1075,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "det_gemm_db_transposed",
         &det_gemm_db_transposed,
         "Batch-invariant deterministic GEMM backward in canonical [N,K] layout");
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    m.def("affine_layernorm_forward", &affine_layernorm_forward);
+    m.def("affine_layernorm_backward", &affine_layernorm_backward);
+    m.def("affine_layernorm_reduce", &affine_layernorm_reduce);
+    m.def("affine_layernorm_direct", &affine_layernorm_direct);
+#endif
     // registry RMSNorm
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
     m.def("rmsnorm_backward_dx", &rmsnorm_backward_dx, "Batch-invariant RMSNorm backward dx CUDA");
