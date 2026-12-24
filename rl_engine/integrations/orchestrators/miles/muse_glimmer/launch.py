@@ -133,6 +133,14 @@ def plan(ns: argparse.Namespace) -> dict[str, Any]:
         )
         if ns.passthrough:
             env[menv.SGLANG_MODE] = "passthrough"
+        if getattr(ns, "overlay", False):
+            # ov/all (byte-identical overlay ops) without gen 2: the L1 kernel ids name the overlay ops
+            # on both sides; only valid with --no-gen2 (gen 2 already sets the overlay switch)
+            if not ns.no_gen2:
+                raise LaunchError("--overlay is the gen-1 + ov/all arm; it needs --no-gen2")
+            env[menv.OVERLAY] = "1"
+    elif getattr(ns, "overlay", False):
+        raise LaunchError("--overlay needs the strict arm (not --native)")
     env.update(menv.NCCL_ENV)  # every arm: the broadcast weight-sync group needs stock NCCL on the trainer too
     env["MILES_CI_GATE_RECORD_DIR"] = str(out / "ci")
     env["M2_REWARD_TOKENIZER"] = "@staged"
@@ -226,6 +234,7 @@ def run(ns: argparse.Namespace) -> int:
         "ray": {"tmp": tmp, "port": port},
         "environment": menv.recorded(env),
         "gen2": not p["native"] and not ns.no_gen2,
+        "overlay": p["env"].get(menv.OVERLAY) == "1",
         "started": time.time(),
         "host": socket.gethostname(),
     }
@@ -386,6 +395,7 @@ def report_run(out: Path, *, expect_flip: str | None = None, train_rc: int | Non
     verdict = dict(
         status=status,
         gated_gen2=bool(run_json.get("gen2")),
+        overlay=bool(run_json.get("overlay")),
         problems=problems,
         steps={str(k): {**v, "adapter": sorted(map(str, v["adapter"]))} for k, v in steps.items()},
         mismatches=mismatch_total,
@@ -429,6 +439,8 @@ def _parser() -> argparse.ArgumentParser:
         sp.add_argument("--native", action="store_true", help="unhooked plumbing arm (no gate)")
         sp.add_argument("--no-gen2", action="store_true",
                         help="DEV ONLY: bundle0 L1 has no gen-2 switch; such a run is never a gated (item 28) run")
+        sp.add_argument("--overlay", action="store_true",
+                        help="with --no-gen2: RL_KERNEL_MUSE_OVERLAY=1 on both sides (ov/all byte-identical ops)")
         sp.add_argument("--timeout", type=int, default=840)
     rp = sub.add_parser("report")
     rp.add_argument("--out", required=True)
