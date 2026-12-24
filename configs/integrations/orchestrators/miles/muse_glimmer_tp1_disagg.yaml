@@ -1,0 +1,18 @@
+# Muse-Glimmer strict LoRA GRPO on Miles 95d7d277, TP1 disaggregated (plan item 23, M2 phase 1):
+# TorchTitan trainer on GPU0, one strict SGLang TP1 engine on GPU1, adapter sync by NCCL broadcast.
+# Keys are recipe.DEFAULTS (closed set; an unknown key fails the launch).
+topology: disagg
+trainer_gpus: 1
+rollout_gpus: 1
+tp: 1
+rollout_batch_size: 8        # items 26-27: global batch = 8 x 8 = one optimizer update per rollout step
+n_samples_per_prompt: 8
+rollout_max_response_len: 256
+rollout_max_prompt_len: 1024
+seq_length: 2048
+sglang_context_length: 4096
+sglang_mem_fraction_static: 0.6
+sglang_chunked_prefill_size: 512
+lora_rank: 32                # D5: rank 32, alpha 64 (scale 2.0)
+lora_alpha: 64
+lr: 1.0e-5
