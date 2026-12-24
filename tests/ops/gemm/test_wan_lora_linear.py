@@ -90,8 +90,9 @@ class TestValidation:
 @pytest.mark.parametrize(("m", "k", "n"), [(128, 1536, 1536), (64, 3072, 3072)])
 @pytest.mark.parametrize("lora_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("bias_dtype", [None, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("gemm", ["fast", "ieee"])
 def test_lora_linear_accuracy_and_frozen_base_grads(
-    m: int, k: int, n: int, lora_dtype: torch.dtype, bias_dtype: torch.dtype | None
+    m: int, k: int, n: int, lora_dtype: torch.dtype, bias_dtype: torch.dtype | None, gemm: str
 ) -> None:
     _require_cuda()
     x0, w0, a0, b0, bias0, dy = _make_lora_inputs(
@@ -112,10 +113,12 @@ def test_lora_linear_accuracy_and_frozen_base_grads(
     a = a0.clone().requires_grad_(True)
     b = b0.clone().requires_grad_(True)
     bias = bias0.clone().requires_grad_(False) if bias0 is not None else None
-    y = wll.wan_lora_linear(x, w, a, b, NON_POW2_SCALE, bias)
+    y = wll.wan_lora_linear(x, w, a, b, NON_POW2_SCALE, bias, gemm=gemm)
     y.backward(dy)
 
-    y_f = wll.wan_lora_linear(x0, w0, a0, b0, NON_POW2_SCALE, bias0, out_dtype=torch.float32)
+    y_f = wll.wan_lora_linear(
+        x0, w0, a0, b0, NON_POW2_SCALE, bias0, out_dtype=torch.float32, gemm=gemm
+    )
     torch.testing.assert_close(y_f, y_ref.detach(), **WS1_RED_FP32)
     assert torch.equal(_bits(y.detach()), _bits(y_f.to(torch.bfloat16)))
     assert w.grad is None
@@ -130,14 +133,15 @@ def test_lora_linear_accuracy_and_frozen_base_grads(
 
 
 @pytest.mark.parametrize(("m", "k", "n"), [(128, 1536, 8960), (64, 3072, 14336)])
-def test_lora_ffn_up_gelu_and_zero_b_exact_base(m: int, k: int, n: int) -> None:
+@pytest.mark.parametrize("gemm", ["fast", "ieee"])
+def test_lora_ffn_up_gelu_and_zero_b_exact_base(m: int, k: int, n: int, gemm: str) -> None:
     _require_cuda()
     x0, w0, a0, b0, bias0, dy = _make_lora_inputs(
         m, k, n, 16, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=k + n
     )
     # Zero-B gives exact base output bitwise for wan_lora_linear.
     b_zero = torch.zeros_like(b0)
-    y_lora_zero = wll.wan_lora_linear(x0, w0, a0, b_zero, NON_POW2_SCALE, bias0)
+    y_lora_zero = wll.wan_lora_linear(x0, w0, a0, b_zero, NON_POW2_SCALE, bias0, gemm=gemm)
     y_base = wtl.wan_token_linear(x0, w0, bias0)
     assert torch.equal(_bits(y_lora_zero), _bits(y_base))
 
@@ -153,15 +157,22 @@ def test_lora_ffn_up_gelu_and_zero_b_exact_base(m: int, k: int, n: int) -> None:
     x = x0.clone().requires_grad_(True)
     a = a0.clone().requires_grad_(True)
     b = b0.clone().requires_grad_(True)
-    y = wll.wan_lora_ffn_up_gelu(x, w0, a, b, NON_POW2_SCALE, bias0)
+    y = wll.wan_lora_ffn_up_gelu(x, w0, a, b, NON_POW2_SCALE, bias0, gemm=gemm)
     y.backward(dy)
-    y_f = wll.wan_lora_ffn_up_gelu(x0, w0, a0, b0, NON_POW2_SCALE, bias0, out_dtype=torch.float32)
+    y_f = wll.wan_lora_ffn_up_gelu(
+        x0, w0, a0, b0, NON_POW2_SCALE, bias0, out_dtype=torch.float32, gemm=gemm
+    )
     torch.testing.assert_close(y_f, y_ref.detach(), **WS1_RED_FP32)
     assert torch.equal(_bits(y.detach()), _bits(y_f.to(torch.bfloat16)))
-    torch.testing.assert_close(x.grad.float(), x_ref.grad, **WS1_RED_BF16)
+    if gemm == "fast":
+        dx_s = _rms(x_ref.grad)
+        torch.testing.assert_close(x.grad.float() / dx_s, x_ref.grad / dx_s, **WS1_RED_BF16)
+    else:
+        torch.testing.assert_close(x.grad.float(), x_ref.grad, **WS1_RED_BF16)
     a_s, b_s = _rms(a_ref.grad), _rms(b_ref.grad)
-    torch.testing.assert_close(a.grad / a_s, a_ref.grad / a_s, **WS1_RED_FP32)
-    torch.testing.assert_close(b.grad / b_s, b_ref.grad / b_s, **WS1_RED_FP32)
+    tol_ab = WS1_RED_BF16 if gemm == "fast" else WS1_RED_FP32
+    torch.testing.assert_close(a.grad / a_s, a_ref.grad / a_s, **tol_ab)
+    torch.testing.assert_close(b.grad / b_s, b_ref.grad / b_s, **tol_ab)
 
 
 def test_fused_qkv_matches_three_separate_lora_linears_bitwise() -> None:
