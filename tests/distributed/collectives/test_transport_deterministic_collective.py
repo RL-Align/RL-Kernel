@@ -4,10 +4,15 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from datetime import timedelta
+import os
+import socket
 from typing import Any
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 import rl_engine.distributed as distributed
 import rl_engine.distributed.algorithms.collectives as collectives
@@ -28,7 +33,7 @@ class _FakeDistributed:
         rank: int = 0,
         backend: str = "gloo",
         peer_signatures: list[tuple[Any, ...]] | None = None,
-        peer_capacities: list[int] | None = None,
+        peer_capacities: list[int | tuple[int, int]] | None = None,
     ) -> None:
         self.peer_inputs = peer_inputs
         self.rank = rank
@@ -65,7 +70,19 @@ class _FakeDistributed:
 
     def all_gather_object(self, output: list[Any], value: Any, *, group: Any) -> None:
         self.object_gather_calls += 1
-        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], bool):
+        if isinstance(value, tuple) and len(value) == 3 and isinstance(value[2], bool):
+            if self.peer_capacities is None:
+                values: list[Any] = [value] * len(self.peer_inputs)
+            else:
+                values = [
+                    (cap, value[1], value[2])
+                    if isinstance(cap, int)
+                    else (cap[0], cap[1], value[2])
+                    if isinstance(cap, tuple) and len(cap) == 2
+                    else cap
+                    for cap in self.peer_capacities
+                ]
+        elif isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], bool):
             capacities = self.peer_capacities or [value[0]] * len(self.peer_inputs)
             values = [(capacity, value[1]) for capacity in capacities]
         else:
@@ -130,8 +147,9 @@ def _make_collective(
     rank: int = 0,
     backend: str = "gloo",
     peer_signatures: list[tuple[Any, ...]] | None = None,
-    peer_capacities: list[int] | None = None,
+    peer_capacities: list[int | tuple[int, int]] | None = None,
     max_size_bytes: int = 1024,
+    max_workspace_bytes: int | None = None,
 ) -> tuple[TorchDistributedDeterministicCollective, _FakeDistributed]:
     fake_dist = _FakeDistributed(
         peer_inputs,
@@ -145,6 +163,7 @@ def _make_collective(
         group=object(),
         device="cpu",
         max_size_bytes=max_size_bytes,
+        max_workspace_bytes=max_workspace_bytes,
     )
     return collective, fake_dist
 
@@ -454,6 +473,53 @@ def test_capacity_must_match_on_every_rank(monkeypatch: pytest.MonkeyPatch) -> N
         )
 
 
+def test_workspace_capacity_must_match_on_every_rank(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = [torch.ones(2, 3), torch.ones(2, 3)]
+
+    with pytest.raises(ValueError, match="same max_workspace_bytes"):
+        _make_collective(
+            monkeypatch,
+            peers,
+            max_size_bytes=1024,
+            max_workspace_bytes=4096,
+            peer_capacities=[(1024, 4096), (1024, 1024)],
+        )
+
+    with pytest.raises(ValueError, match="same max_workspace_bytes"):
+        _make_collective(
+            monkeypatch,
+            peers,
+            max_size_bytes=1024,
+            max_workspace_bytes=None,
+            peer_capacities=[(1024, -1), (1024, 1024)],
+        )
+
+
+def test_torch_distributed_collective_validates_and_enforces_max_workspace_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    peers = [torch.ones(2, 3), torch.ones(2, 3)]
+    for bad_budget in (0, -8, True, 1.5, "64"):
+        with pytest.raises(ValueError, match="max_workspace_bytes"):
+            _make_collective(
+                monkeypatch,
+                peers,
+                max_workspace_bytes=bad_budget,  # type: ignore[arg-type]
+            )
+
+    # Two ranks * 6 elements * 4 bytes = 48 bytes of gather workspace.
+    collective, fake_dist = _make_collective(
+        monkeypatch, peers, backend="nccl", max_workspace_bytes=47
+    )
+    assert collective.max_workspace_bytes == 47
+    with pytest.raises(ValueError, match="max_workspace_bytes=47"):
+        collective.all_reduce(peers[0])
+    assert fake_dist.tensor_transport_calls == 0
+
+    sufficient, _ = _make_collective(monkeypatch, peers, backend="nccl", max_workspace_bytes=48)
+    assert torch.equal(sufficient.all_reduce(peers[0]), torch.full((2, 3), 2.0))
+
+
 def test_validation_fails_closed_before_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     peers = [torch.ones(4, 2), torch.ones(4, 2)]
     collective, fake_dist = _make_collective(monkeypatch, peers, max_size_bytes=31)
@@ -545,7 +611,14 @@ def test_factory_dispatches_rocm_to_rccl(monkeypatch: pytest.MonkeyPatch) -> Non
     )
 
     assert result is sentinel
-    assert calls == [{"group": group, "device": "cuda:3", "max_size_bytes": 1234}]
+    assert calls == [
+        {
+            "group": group,
+            "device": "cuda:3",
+            "max_size_bytes": 1234,
+            "max_workspace_bytes": None,
+        }
+    ]
 
 
 def test_factory_preserves_existing_cuda_collective(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -567,4 +640,78 @@ def test_factory_preserves_existing_cuda_collective(monkeypatch: pytest.MonkeyPa
     )
 
     assert result is sentinel
-    assert calls == [{"group": group, "device": "cuda:1", "max_size_bytes": 4321}]
+    assert calls == [
+        {
+            "group": group,
+            "device": "cuda:1",
+            "max_size_bytes": 4321,
+            "max_workspace_bytes": None,
+        }
+    ]
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _gloo_mismatched_workspace_budget_worker(
+    rank: int,
+    port: int,
+    rank0_workspace: int | None,
+    rank1_workspace: int | None,
+) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=10),
+    )
+    try:
+        local_budget = rank0_workspace if rank == 0 else rank1_workspace
+        with pytest.raises(ValueError, match="same max_workspace_bytes"):
+            TorchDistributedDeterministicCollective(
+                group=dist.group.WORLD,
+                device="cpu",
+                max_size_bytes=4096,
+                max_workspace_bytes=local_budget,
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) != 1,
+    reason="multi-rank simulation owns its worker processes",
+)
+@pytest.mark.parametrize(
+    ("rank0_workspace", "rank1_workspace"),
+    [(4096, 1024), (None, 1024)],
+)
+def test_multirank_gloo_mismatched_max_workspace_bytes_fails_closed(
+    rank0_workspace: int | None,
+    rank1_workspace: int | None,
+) -> None:
+    """Mismatched max_workspace_bytes fails closed on all ranks at __init__ without hang."""
+    ctx = mp.get_context("spawn")
+    port = _find_free_port()
+    procs = [
+        ctx.Process(
+            target=_gloo_mismatched_workspace_budget_worker,
+            args=(r, port, rank0_workspace, rank1_workspace),
+        )
+        for r in range(2)
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=20)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=5)
+            pytest.fail(
+                f"worker pid={proc.pid} hung/timed out on mismatched max_workspace_bytes"
+            )
+        assert proc.exitcode == 0, f"worker pid={proc.pid} failed with exitcode={proc.exitcode}"
