@@ -14,6 +14,12 @@ Contract ``wan-token-linear-triton-v1``:
 - 64-bit element offsets are used throughout so ``M=32760, N=14336`` never overflows.
 - ``triton_dbias`` provides a shared deterministic 2-stage FP32 reduction over ``M``
   (fixed ``DBIAS_CHUNK_M=256``) used by both the ``quack`` fast path and Triton path.
+- Known limit: weight and bias gradients depend on how a batch is split into
+  micro-batches (reduction order is fixed within one call).
+
+Porting credit: the fixed-order ascending-K Triton GEMM design follows
+``rl_engine/backends/shared/triton/gemm/h3_projection.py`` on ``test-h3``
+(RL-Kernel Contributors).
 """
 
 from __future__ import annotations
@@ -127,12 +133,12 @@ if HAS_TRITON:
                 a_ptr + om[:, None] * stride_am + offs_k[None, :] * stride_ak,
                 mask=m_mask[:, None] & k_mask[None, :],
                 other=0.0,
-            ).to(tl.float32)
+            )
             b = tl.load(
                 b_ptr + offs_k[:, None] * stride_bk + on[None, :] * stride_bn,
                 mask=k_mask[:, None] & n_mask[None, :],
                 other=0.0,
-            ).to(tl.float32)
+            )
             acc = tl.dot(a, b, acc, input_precision="ieee")
         tl.store(
             c_ptr + om[:, None] * stride_cm + on[None, :] * stride_cn,
@@ -283,11 +289,15 @@ def triton_ieee_gemm(
     a_t: bool = False,
     b_t: bool = False,
 ) -> torch.Tensor:
-    """Fixed-order IEEE FP32 Triton GEMM (used for FP32 output backward paths)."""
+    """Fixed-order IEEE FP32 Triton GEMM (used for FP32 output backward paths).
+
+    Inputs are widened to FP32 *before* launch so Triton on SM100 (e.g. Triton 3.7.1,
+    see PR #1334) never lowers an in-kernel BF16->FP32 cast + ``tl.dot`` to TF32.
+    """
     if not HAS_TRITON:
         raise RuntimeError("triton is required for wan_token_linear IEEE backward")
-    a2 = a.t() if a_t else a
-    b2 = b.t() if b_t else b
+    a2 = (a.t() if a_t else a).to(torch.float32)
+    b2 = (b.t() if b_t else b).to(torch.float32)
     m, k = a2.shape
     kb, n = b2.shape
     if k != kb:
