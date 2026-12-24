@@ -145,6 +145,7 @@ class _GlmLoopDampGateFn(torch.autograd.Function):
             gate_dtype=gate_dtype,
             out_dtype=out_dtype,
         )
+        ctx.set_materialize_grads(False)
         ctx.save_for_backward(x_2d, y_2d, w_1d, beta_2d, beta_f32, rstd)
         ctx.orig_shape = orig_shape
         ctx.cast_gate_in_bf16 = cast_gate_in_bf16

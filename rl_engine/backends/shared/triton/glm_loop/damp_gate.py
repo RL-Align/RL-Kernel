@@ -271,7 +271,7 @@ if HAS_TRITON:
         num_chunks,
         OUT_BF16: tl.constexpr,
     ):
-        acc = 0.0
+        acc = tl.full((), 0.0, dtype=tl.float32)
         for c in range(0, num_chunks):
             c64 = tl.cast(c, tl.int64)
             acc = acc + tl.load(part_ptr + c64).to(tl.float32)
@@ -297,6 +297,10 @@ def damp_gate_triton_forward(
     """Launch deterministic fused damp-gate forward; returns ``(out, beta, beta_f32, rstd)``."""
     if not HAS_TRITON:
         raise RuntimeError("triton is required for GLM-5.4 loop_damp_gate CUDA path")
+    x_2d = x_2d.contiguous()
+    y_2d = y_2d.contiguous()
+    weight_1d = weight_1d.contiguous()
+    bias_1d = None if bias_1d is None else bias_1d.contiguous()
     t_rows, hidden = x_2d.shape
     out = torch.empty((t_rows, hidden), device=x_2d.device, dtype=out_dtype)
     beta = torch.empty((t_rows, 1), device=x_2d.device, dtype=gate_dtype)
@@ -351,6 +355,11 @@ def damp_gate_triton_backward(
     """Launch deterministic damp-gate backward returning ``(dx, dy, dw, db)``."""
     if not HAS_TRITON:
         raise RuntimeError("triton is required for GLM-5.4 loop_damp_gate CUDA backward")
+    x_2d = x_2d.contiguous()
+    y_2d = y_2d.contiguous()
+    weight_1d = weight_1d.contiguous()
+    if dout_2d is not None:
+        dout_2d = dout_2d.contiguous()
     t_rows, hidden = x_2d.shape
     dx = torch.empty((t_rows, hidden), device=x_2d.device, dtype=dx_dtype)
     dy = torch.empty((t_rows, hidden), device=x_2d.device, dtype=dy_dtype)
