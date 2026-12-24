@@ -2655,6 +2655,8 @@ class EPTransferHandle:
         self._post_wait_fn = post_wait_fn
         self._event_recorded = False
         self._completed = False
+        self._failed = False
+        self._failure_error: BaseException | None = None
         self._released = False
         self._lock = threading.Lock()
         if self._recv_lease is not None:
@@ -2672,6 +2674,10 @@ class EPTransferHandle:
 
     def get_output(self) -> torch.Tensor:
         with self._lock:
+            if self._failed:
+                raise EPTransportError(
+                    f"transfer {self.transfer_id} failed: {self._failure_error}"
+                ) from self._failure_error
             if not self._completed:
                 raise EPTransportUnfinishedAccessError(
                     f"transfer {self.transfer_id} is not completed; call wait() before accessing "
@@ -2686,6 +2692,8 @@ class EPTransferHandle:
     def is_completed(self) -> bool:
         """Return True iff all works and the recorded completion event have finished."""
         with self._lock:
+            if self._failed:
+                return False
             if self._post_wait_fn is not None:
                 return False
             for work in self._works:
@@ -2702,6 +2710,11 @@ class EPTransferHandle:
 
     def wait(self, stream: Any = None) -> torch.Tensor:
         with self._lock:
+            if self._failed:
+                raise EPTransportError(
+                    f"HCCLEPTransport is poisoned: transfer {self.transfer_id} failed: "
+                    f"{self._failure_error}"
+                ) from self._failure_error
             if self._completed:
                 if self._released or self._recv_tensor is None:
                     raise EPTransportBufferInUseError(
@@ -2719,26 +2732,53 @@ class EPTransferHandle:
 
             assert self._recv_tensor is not None
             t0 = time.perf_counter()
-            if self.device.type in ("npu", "cuda"):
-                wait_stream = (
-                    self._comm_stream
-                    if self._comm_stream is not None
-                    else (
-                        self._caller_stream
-                        if self._caller_stream is not None
-                        else _current_device_stream(self.device)
+            try:
+                if self.device.type in ("npu", "cuda"):
+                    wait_stream = (
+                        self._comm_stream
+                        if self._comm_stream is not None
+                        else (
+                            self._caller_stream
+                            if self._caller_stream is not None
+                            else _current_device_stream(self.device)
+                        )
                     )
-                )
-                self._wait_stream = wait_stream
-                if wait_stream is not None:
-                    with _device_stream_ctx(self.device, wait_stream):
+                    self._wait_stream = wait_stream
+                    if wait_stream is not None:
+                        with _device_stream_ctx(self.device, wait_stream):
+                            for work in self._works:
+                                work.wait()
+                            if self._post_wait_fn is not None:
+                                self._post_wait_fn()
+                                self._post_wait_fn = None
+                            self.completion_event.record(wait_stream)
+                            self._event_recorded = True
+                    else:
                         for work in self._works:
                             work.wait()
                         if self._post_wait_fn is not None:
                             self._post_wait_fn()
                             self._post_wait_fn = None
-                        self.completion_event.record(wait_stream)
+                        self.completion_event.record()
                         self._event_recorded = True
+
+                    target_stream = (
+                        stream if stream is not None else _current_device_stream(self.device)
+                    )
+                    if target_stream is not None:
+                        if target_stream != wait_stream:
+                            target_stream.wait_event(self.completion_event)
+                            if self._recv_tensor.numel() > 0:
+                                self._recv_tensor.record_stream(target_stream)
+                    else:
+                        self.completion_event.synchronize()
+
+                    if (
+                        self._caller_stream is not None
+                        and self._caller_stream != wait_stream
+                        and self._caller_stream != target_stream
+                    ):
+                        self._caller_stream.wait_event(self.completion_event)
                 else:
                     for work in self._works:
                         work.wait()
@@ -2747,32 +2787,11 @@ class EPTransferHandle:
                         self._post_wait_fn = None
                     self.completion_event.record()
                     self._event_recorded = True
-
-                target_stream = (
-                    stream if stream is not None else _current_device_stream(self.device)
-                )
-                if target_stream is not None:
-                    if target_stream != wait_stream:
-                        target_stream.wait_event(self.completion_event)
-                        if self._recv_tensor.numel() > 0:
-                            self._recv_tensor.record_stream(target_stream)
-                else:
-                    self.completion_event.synchronize()
-
-                if (
-                    self._caller_stream is not None
-                    and self._caller_stream != wait_stream
-                    and self._caller_stream != target_stream
-                ):
-                    self._caller_stream.wait_event(self.completion_event)
-            else:
-                for work in self._works:
-                    work.wait()
-                if self._post_wait_fn is not None:
-                    self._post_wait_fn()
-                    self._post_wait_fn = None
-                self.completion_event.record()
-                self._event_recorded = True
+            except Exception as exc:
+                self._failed = True
+                self._failure_error = exc
+                self._transport._fail_transfer(self, exc)
+                raise
 
             sync_ms = (time.perf_counter() - t0) * 1000.0
             self._completed = True
@@ -2790,6 +2809,11 @@ class EPTransferHandle:
 
     def release(self) -> None:
         with self._lock:
+            if self._failed:
+                raise EPTransportBufferInUseError(
+                    f"cannot release transfer {self.transfer_id}: transfer failed and its buffers "
+                    f"are quarantined ({self._failure_error})"
+                ) from self._failure_error
             if not self._completed:
                 raise EPTransportBufferInUseError(
                     f"cannot release transfer {self.transfer_id} before wait() completes"
@@ -2985,6 +3009,9 @@ class HCCLEPTransport:
     # ------------------------------------------------------------------ #
 
     def all_gather_object(self, obj: Any) -> list[Any]:
+        with self._lock:
+            if self._poisoned:
+                raise EPTransportError(f"HCCLEPTransport is poisoned: {self._poison_reason}")
         if self._world_size == 1:
             return [obj]
         with _group_init_state(self._group).init_lock:
@@ -4259,6 +4286,30 @@ class HCCLEPTransport:
                 self._peak_inflight_ops = len(self._inflight_handles)
 
         return handle
+
+    def _fail_transfer(self, handle: EPTransferHandle, exc: BaseException) -> None:
+        with self._lock:
+            self._inflight_handles.pop(handle.transfer_id, None)
+            self._transfers_failed += 1
+            # Keep potentially in-flight spans, works, tensor refs, and leases
+            # quarantined until group teardown so buffers can never be recycled
+            # while backend operations may still touch them.
+            self._quarantined_ops.append(
+                (
+                    handle.transfer_id,
+                    list(handle._works),
+                    list(handle._send_refs),
+                    list(handle._staging_refs),
+                    handle._recv_tensor,
+                    handle._recv_lease,
+                    list(handle._pinned_send_leases),
+                )
+            )
+            self._poisoned = True
+            if self._poison_reason is None:
+                self._poison_reason = (
+                    f"async transfer {handle.transfer_id} completion failed: {exc}"
+                )
 
     def _complete_transfer(self, handle: EPTransferHandle, *, sync_ms: float) -> None:
         with self._lock:

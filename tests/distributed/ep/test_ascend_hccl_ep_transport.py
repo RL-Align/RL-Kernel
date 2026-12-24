@@ -2274,3 +2274,98 @@ def _worker_two_npu_hccl(rank: int, port: int) -> None:
 def test_two_npu_hccl_ep_transport() -> None:
     port = _find_free_port()
     mp.spawn(_worker_two_npu_hccl, args=(port,), nprocs=2, join=True)
+
+
+def test_async_wait_failure_poisons_transport_and_quarantines_buffers() -> None:
+    """Codex P1 regression: work.wait() failure poisons transport and records failed transfer."""
+
+    class _FailingWork:
+        def is_completed(self) -> bool:
+            return False
+
+        def wait(self) -> None:
+            raise RuntimeError("injected completion failure")
+
+    port = _find_free_port()
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group("gloo", rank=0, world_size=1, timeout=timedelta(seconds=10))
+    try:
+        # 1. CPU wait() path (exact Codex repro: max_inflight_ops=1, all_to_all_async)
+        pool = EPBufferPool("cpu", 16)
+        transport = HCCLEPTransport(
+            device="cpu",
+            buffer_pool=pool,
+            config=HCCLEPTransportConfig(max_inflight_ops=1, max_buffer_bytes=16),
+        )
+        send_lease = pool.acquire(8)
+        recv_lease = pool.acquire(8)
+        x = send_lease.view_as((2,), torch.float32)
+        x.copy_(torch.tensor([1.0, 2.0], dtype=torch.float32))
+
+        handle = transport.all_to_all_async(x, [2], [2], recv_lease=recv_lease)
+        handle._works.append(_FailingWork())
+
+        with pytest.raises(RuntimeError, match="injected completion failure"):
+            handle.wait()
+
+        assert transport.poisoned is True
+        st = transport.stats()
+        assert st.transfers_failed == 1
+        assert st.transfers_completed == 0
+        assert st.active_inflight_ops == 0
+        assert handle.is_completed() is False
+        # Buffers remain quarantined and cannot be released/recycled unsafely.
+        assert recv_lease.state is EPBufferLeaseState.IN_FLIGHT_RECV
+        assert send_lease.in_flight is True
+        with pytest.raises(EPTransportBufferInUseError):
+            handle.release()
+        with pytest.raises(EPTransportBufferInUseError):
+            recv_lease.release()
+        with pytest.raises(EPTransportError, match="injected completion failure"):
+            handle.get_output()
+        # Repeat handle.wait() fails closed with stored poisoned failure.
+        with pytest.raises(EPTransportError, match="injected completion failure"):
+            handle.wait()
+        # Second launch fails closed with poisoned-transport error (NOT EPTransportCapacityError).
+        with pytest.raises(EPTransportError, match="poisoned") as exc_info:
+            transport.all_to_all_async(torch.tensor([3.0, 4.0]), [2], [2])
+        assert not isinstance(exc_info.value, EPTransportCapacityError)
+        with pytest.raises(EPTransportError, match="poisoned"):
+            transport.all_gather_object("ping")
+
+        # 2. Device (npu/cuda) wait() path fails closed identically
+        transport_dev = HCCLEPTransport(
+            device="cpu",
+            config=HCCLEPTransportConfig(max_inflight_ops=1),
+        )
+        handle_dev = transport_dev.all_to_all_async(
+            torch.tensor([5.0, 6.0], dtype=torch.float32), [2], [2]
+        )
+        handle_dev.device = torch.device("cuda:0")
+        handle_dev._comm_stream = object()
+        handle_dev._caller_stream = None
+        handle_dev._works.append(_FailingWork())
+        with (
+            patch(
+                "rl_engine.distributed.transports.hccl._device_stream_ctx",
+                return_value=contextlib.nullcontext(),
+            ),
+            patch(
+                "rl_engine.distributed.transports.hccl._current_device_stream",
+                return_value=None,
+            ),
+            pytest.raises(RuntimeError, match="injected completion failure"),
+        ):
+            handle_dev.wait()
+
+        assert transport_dev.poisoned is True
+        assert transport_dev.stats().transfers_failed == 1
+        assert transport_dev.stats().active_inflight_ops == 0
+        with pytest.raises(EPTransportError, match="injected completion failure"):
+            handle_dev.wait()
+        with pytest.raises(EPTransportError, match="poisoned") as exc_info2:
+            transport_dev.all_to_all_async(torch.tensor([7.0, 8.0]), [2], [2])
+        assert not isinstance(exc_info2.value, EPTransportCapacityError)
+    finally:
+        dist.destroy_process_group()
