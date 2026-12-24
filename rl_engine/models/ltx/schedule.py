@@ -71,6 +71,12 @@ def _require(condition: bool, message: str) -> None:
         raise ScheduleError(message)
 
 
+def token_shift(num_tokens: int) -> float:
+    """Return the shift of the sigma distribution, linear in the token count and never clamped."""
+    slope = (MAX_SHIFT - BASE_SHIFT) / (MAX_SHIFT_ANCHOR - BASE_SHIFT_ANCHOR)
+    return num_tokens * slope + (BASE_SHIFT - slope * BASE_SHIFT_ANCHOR)
+
+
 def compute_sigma_schedule(
     steps: int = ONE_STAGE_STEPS, num_tokens: int = MAX_SHIFT_ANCHOR
 ) -> torch.Tensor:
@@ -80,8 +86,7 @@ def compute_sigma_schedule(
     the 4,096-token anchor even though the P0 video grid has 6,144 tokens.
     """
     _require(steps > 0, f"steps must be positive, got {steps}")
-    slope = (MAX_SHIFT - BASE_SHIFT) / (MAX_SHIFT_ANCHOR - BASE_SHIFT_ANCHOR)
-    shift = num_tokens * slope + (BASE_SHIFT - slope * BASE_SHIFT_ANCHOR)
+    shift = token_shift(num_tokens)
 
     t = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float32, device="cpu")
     sigmas = torch.where(t != 0, math.exp(shift) / (math.exp(shift) + (1 / t - 1)), 0)
