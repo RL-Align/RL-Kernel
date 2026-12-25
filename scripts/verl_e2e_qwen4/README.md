@@ -7,8 +7,11 @@ evaluation harness for `Qwen/Qwen4-35B-A3B` on SM90 CUDA GPUs.
 
 - **Pinned `verl` revision:** `73b8661` (aligned with `#1120` / `QW4-65`). Hydra overrides use
   engine-scoped `actor_rollout_ref.actor.{veomni,rlkernel}.*`,
-  `+actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype={nvfp4,auto}`, and
-  `actor_rollout_ref.rollout.disable_log_stats=false` (so `#1120` captures rollout timings).
+  `+actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype={nvfp4,auto}`,
+  `actor_rollout_ref.rollout.disable_log_stats=false` (so `#1120` captures rollout timings), and
+  explicit GRPO batch/group defaults (`data.train_batch_size=64`,
+  `actor_rollout_ref.actor.ppo_mini_batch_size=64`, `actor_rollout_ref.rollout.n=8`, avoiding
+  singleton `rollout.n=1` GRPO behavior).
 - **Path A (`model_engine=veomni`):** BF16 weights, frozen PLE table at 0-based `layers.1`
   (`ple_layer_ids: [2]`), `actor_rollout_ref.actor.veomni.router_replay.mode=R3`,
   `enable_rollout_routing_replay=True`, raw selected-token logprob drift reported separately from

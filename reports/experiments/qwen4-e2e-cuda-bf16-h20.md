@@ -109,6 +109,10 @@ composition tested against `verl @ 73b8661`:
   `trainer.seed`, which Hydra rejects).
 - `+actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype={nvfp4,auto}` and
   `actor_rollout_ref.rollout.disable_log_stats=false` (required for `#1120` rollout timings).
+- Explicit GRPO batch/group defaults on both arms (matching `verl @ 73b8661`'s Qwen3.8 example and
+  avoiding singleton `rollout.n=1` handling): `data.train_batch_size=64`,
+  `actor_rollout_ref.actor.ppo_mini_batch_size=64`, and `actor_rollout_ref.rollout.n=8`
+  (overridable via `TRAIN_BATCH_SIZE`, `PPO_MINI_BATCH_SIZE`, `ROLLOUT_N`).
 
 ---
 

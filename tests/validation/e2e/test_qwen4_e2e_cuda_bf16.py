@@ -192,3 +192,6 @@ def test_launcher_dry_run_both_arms():
         assert f"actor_rollout_ref.actor.{engine}.router_replay.mode=R3" in proc.stdout
     assert "+actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype=nvfp4" in proc.stdout
     assert "actor_rollout_ref.rollout.disable_log_stats=false" in proc.stdout
+    assert proc.stdout.count("data.train_batch_size=64") == 2
+    assert proc.stdout.count("actor_rollout_ref.actor.ppo_mini_batch_size=64") == 2
+    assert proc.stdout.count("actor_rollout_ref.rollout.n=8") == 2
