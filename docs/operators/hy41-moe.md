@@ -51,6 +51,24 @@ out    = combine_output_norm(merged)            row 07
   its bytes with those of `TILE` on the GPU in use. If that test fails on some setup, that setup
   must keep one tile.
 
+### One rounding, and where LoRA joins
+
+```
+x_lat  = BF16( FP32 sum(x * W_down) + delta_down )
+merged = BF16((FP32 sum(routed * W_up) + delta_up) + FP32(shared))
+```
+
+- Each line rounds to BF16 once, at the end. Rounding the up-projection before the shared add is a
+  different contract with different bytes; Transformers (PR 50903) and SGLang do that.
+- The strict path does not call `torch.addmm`. vLLM's `residual.addmm_` has the same formula, but
+  its sum order belongs to cuBLAS.
+- `delta` is the scaled output of an unmerged LoRA adapter. It joins in FP32, after the base sum
+  and before the shared expert, never after the BF16 cast. Row 19 owns how `delta` itself is
+  computed. The kernel here has no LoRA operand yet: take the base sum from `gemm_cuda` with FP32
+  output and no accumulate input, then add `delta` and `shared` in this order.
+- The trainer and the strict vLLM path (row 25) must call these functions, not a second
+  implementation, and must use the same Triton version, ptxas and GPU architecture.
+
 ## Backward
 
 - The backward of `combine_output_norm` comes first and gives `dy` at width 3072. `dL/dshared` is
