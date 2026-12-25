@@ -28,9 +28,11 @@ Gate (``expect="strict"``), all must hold:
 - RL-Kernel readback evidence from both sides, and no fallback in it. The strict launcher arm
   sets ``RL_KERNEL_READBACK_DIR`` (``launch/readback``) and the CUDA RoPE route for every
   worker. Each training and rollout integration writes ``<framework>-<target>-<uuid>-<pid>.json`` at
-  process exit (hooks, call counts, fallbacks), and the shared RoPE writes
-  ``cuda-rope-<role>-<pid>.json`` at its first call. A complete strict run therefore has, for
-  each side (``training``, ``rollout``), at least one framework readback and a RoPE marker.
+  process exit (hooks, call counts, fallbacks). RoPE leaves its own evidence: the prototype's
+  shared RoPE writes ``cuda-rope-<role>-<pid>.json`` at its first call, and the adapter's group
+  plan counts it in the framework readback (``groups.G1.subpaths.rope``: an RL-Kernel backend,
+  called, without a fallback). A complete strict run therefore has, for each side
+  (``training``, ``rollout``), at least one framework readback and one of the two.
   A side without them was not measured, which is not "no fallback". A file that cannot be read
   or parsed, or does not have the readback layout, is listed as unreadable: it could be the
   side's evidence or carry a fallback, so a complete check fails on it.
@@ -97,7 +99,7 @@ GATE_EVIDENCE: dict[str, str | None] = {
 }
 KEYS = {**COUNTS, **MAXIMA}
 EXPECTATIONS = ("strict", "observe")
-# The two sides of the strict route; each must leave a framework readback and a RoPE marker.
+# The two sides of the strict route; each must leave a framework readback and RoPE evidence.
 READBACK_SIDES = ("training", "rollout")
 DEFAULT_MIN_SAME_VERSION_TOKENS = 1
 
@@ -154,6 +156,19 @@ def _readback_problem(payload: Any) -> str | None:
     return None
 
 
+def _rope_ran(payload: Mapping[str, Any]) -> bool:
+    """Whether a grouped readback shows RL-Kernel's RoPE running on its side."""
+
+    group = (payload.get("groups") or {}).get("G1") or {}
+    rope = (group.get("subpaths") or {}).get("rope") or {}
+    return (
+        group.get("enabled") is True
+        and bool(rope.get("call_count"))
+        and not rope.get("fallback")
+        and str(rope.get("actual_backend", "")).startswith("rlkernel.")
+    )
+
+
 def readback_summary(readback_dir: Path) -> dict[str, Any]:
     """Counts of the RL-Kernel readback files, every fallback they report, and the files that
     could not be read as a readback."""
@@ -184,6 +199,8 @@ def readback_summary(readback_dir: Path) -> dict[str, Any]:
             continue
         name = f"{payload['framework']}-{payload['target']}"
         summary["frameworks"][name] = summary["frameworks"].get(name, 0) + 1
+        if payload["target"] in READBACK_SIDES and _rope_ran(payload):
+            roles.add(payload["target"])
         for fallback in payload["fallbacks"]:
             summary["fallbacks"].append({"source": name, **fallback})
     summary["rope_roles"] = sorted(roles)
@@ -191,8 +208,8 @@ def readback_summary(readback_dir: Path) -> dict[str, Any]:
 
 
 def readback_sides(summary: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """Per side: framework readback files (``<framework>-<side>``) and whether a RoPE marker
-    was written."""
+    """Per side: framework readback files (``<framework>-<side>``) and whether it
+    left RoPE evidence (a marker, or the grouped readback's)."""
 
     frameworks = summary.get("frameworks") or {}
     roles = set(summary.get("rope_roles") or [])
@@ -225,7 +242,7 @@ def readback_problems(summary: Mapping[str, Any] | None, *, required: bool) -> l
         if not evidence["framework_files"]:
             problems.append(f"readback not measured: no {side} framework readback")
         if not evidence["rope"]:
-            problems.append(f"readback not measured: no {side} RoPE marker")
+            problems.append(f"readback not measured: no {side} RoPE evidence")
     return problems
 
 

@@ -23,8 +23,9 @@ baseline, data, model and pins; this wrapper adds what a comparison needs on top
         -- --model <ckpt> --data <data> --areal-root <AReaL> --pins pins.json [run_arm options]
 
 Everything after ``--`` goes to ``run_arm`` as it is (``--phase``/``--seed`` default to
-``pilot_a`` and the phase's seed). The arm is a parameter: B2 (pilot b, task 19) uses the
-same command once a launcher implements relaxed presets.
+the arm's phase and that phase's seed). The arm is a parameter: B2 (pilot b, task 19) uses the
+same command with ``--launcher adapter``. Pilot a's B0 is its reference, so the differences the
+pilot summary exempts for B2 (``pilot_summary.B2_EXPECTED``) are listed and not counted.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from typing import Any
 from rl_engine.integrations.orchestrators.areal.experiments.outcome import (
     consistency_gate,
     matching,
+    pilot_summary,
     run_arm,
 )
 from rl_engine.integrations.orchestrators.areal.experiments.outcome.spec import REPO_ROOT
@@ -94,6 +96,20 @@ def dry_run(arm: str, run_id: str, root: Path, passthrough: list[str]) -> Path:
     return target
 
 
+def compare(
+    args: argparse.Namespace,
+    reference: matching.RunArtefacts,
+    candidate: matching.RunArtefacts,
+    protocol: dict[str, Any],
+) -> dict[str, Any]:
+    """Matched controls; B2's against pilot a's B0 go through the summary's exemptions."""
+
+    result = matching.compare(
+        reference, candidate, protocol=protocol, allow_revision_keys=args.allow_revision_key
+    )
+    return pilot_summary.b2_view(result) if args.arm == "B2" else result
+
+
 def preflight(
     args: argparse.Namespace, passthrough: list[str], protocol: dict[str, Any]
 ) -> dict[str, Any]:
@@ -107,13 +123,13 @@ def preflight(
         source = "run"
     else:
         # No B0 run yet: compare with B0's own plan from this tree and these settings.
-        plan_dir = dry_run(args.reference_arm, f"{args.run_id}-ref-plan", root, passthrough)
+        phase = pilot_summary.PHASE_OF_ARM.get(args.reference_arm, "pilot_a")
+        planned = [*_strip(passthrough, "--phase", "--groups"), "--phase", phase]
+        plan_dir = dry_run(args.reference_arm, f"{args.run_id}-ref-plan", root, planned)
         reference = matching.RunArtefacts.from_dir(plan_dir)
         source = "plan"
     candidate = matching.RunArtefacts.from_dir(candidate_dir)
-    result = matching.compare(
-        reference, candidate, protocol=protocol, allow_revision_keys=args.allow_revision_key
-    )
+    result = compare(args, reference, candidate, protocol)
     result["reference"]["source"] = source
     result["stage"] = "preflight"
     _write(run_dir / "matching-preflight.json", result)
@@ -135,11 +151,11 @@ def after_run(args: argparse.Namespace, protocol: dict[str, Any]) -> tuple[dict,
     )
     result = None
     if args.reference is not None:
-        result = matching.compare(
+        result = compare(
+            args,
             matching.RunArtefacts.from_dir(args.reference, tree=args.reference_tree),
             matching.RunArtefacts.from_dir(run_dir),
-            protocol=protocol,
-            allow_revision_keys=args.allow_revision_key,
+            protocol,
         )
         result["stage"] = "after_run"
         _write(run_dir / "matching.json", result)
@@ -173,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
         passthrough = passthrough[1:]
     passthrough = _strip(passthrough, "--arm", "--run-id", "--out", "--dry-run")
     if "--phase" not in passthrough:
-        passthrough += ["--phase", "pilot_a"]
+        passthrough += ["--phase", pilot_summary.PHASE_OF_ARM.get(args.arm, "pilot_a")]
     args.out = args.out.resolve()
     protocol = _protocol(passthrough)
     run_dir = args.out / args.run_id

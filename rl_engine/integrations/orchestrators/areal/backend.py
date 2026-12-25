@@ -267,6 +267,17 @@ def set_rope_fusion(engine: Any, tf_config: Any, enabled: bool) -> Any:
     return tf_config
 
 
+def require_fused_rope(models: Sequence[Any]) -> None:
+    """Refuse models that were built without the fused RoPE they were asked for."""
+    from megatron.core.models.common.embeddings import rope_utils
+
+    if getattr(rope_utils, "fused_apply_rotary_pos_emb_thd", None) is None:
+        raise RuntimeError("fused RoPE needs Transformer Engine's fused_apply_rotary_pos_emb_thd")
+    for model in models:
+        if not bool(getattr(_unwrap_model(model).config, "apply_rope_fusion", False)):
+            raise RuntimeError("the model was built with apply_rope_fusion=False")
+
+
 def _configure_engine(engine: Any, tf_config: Any, config: ArealConfig) -> Any:
     """Refuse what the enabled groups cannot run on, and set what they need.
 
@@ -804,6 +815,8 @@ class AReaLNumericsBackend:
             raise
 
     def _on_model_built(self, engine: Any, models: Sequence[Any]) -> None:
+        if self._config.native_rope_fusion:
+            require_fused_rope(models)
         if not self._config.replaces_lm_head:
             self._built_checked = True
             return None

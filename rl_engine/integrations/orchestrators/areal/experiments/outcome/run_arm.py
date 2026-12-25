@@ -20,20 +20,24 @@ Writes ``<out>/<run-id>/``::
     revisions.json     AReaL / RL-Kernel / engine revisions of this process
     launch/            config.yaml, run.json, stats.jsonl, trainer.log, fileroot/ (checkpoints)
     run_record.json    written by capture after the run, also when it failed
+    preset_selection.json, preset_evidence.json    B2: the preset, and whether it ran as such
 
-The arm is a parameter: B1/B2 run with the same command once a launcher supports them.
+The arm is a parameter. B2 needs ``--launcher adapter``, which also runs B0 and B1; its preset
+comes from the protocol, and ``--groups`` replaces it for a smoke run.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from rl_engine.integrations.orchestrators.areal.experiments.outcome import (
     capture,
     launcher,
+    relaxed,
     revisions,
 )
 from rl_engine.integrations.orchestrators.areal.experiments.outcome.arms import (
@@ -117,6 +121,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--baseline", type=Path, help="default: baseline_v0.yaml")
     parser.add_argument("--protocol", type=Path, help="default: protocol_v0.yaml")
     parser.add_argument("--launcher", default="prototype", choices=sorted(launcher.LAUNCHERS))
+    parser.add_argument(
+        "--groups",
+        help="deviation: a relaxed arm runs these groups, not the protocol's preset (G1,G3,G4)",
+    )
     parser.add_argument("--steps", type=int, help="deviation: override the phase's steps")
     parser.add_argument(
         "--set",
@@ -157,6 +165,16 @@ def main(argv: list[str] | None = None) -> int:
             flat[KEY_FOR_FIELD[field]] = value
     for key, value in args.override:
         flat[key] = deviations[key] = value
+    arm = get_arm(args.arm)
+    if arm.numerics == "relaxed":
+        if args.groups is None:
+            arm = replace(arm, preset=view.data["arms"][args.arm].get("preset"))
+        else:
+            names = tuple(name.strip() for name in args.groups.split(","))
+            arm = replace(arm, groups=names)
+            deviations["groups"] = list(names)
+    elif args.groups is not None:
+        raise SystemExit(f"[run_arm] --groups selects a relaxed arm's groups, not {arm.name}'s")
     baseline = load_baseline(args.baseline)
     flat = {**(baseline.get("config_overrides") or {}), **flat}
     spec = build_spec(
@@ -168,7 +186,6 @@ def main(argv: list[str] | None = None) -> int:
         config_overrides=flat,
         **fields,
     )
-    arm = get_arm(args.arm)
     check_against_protocol(arm, view.data["arms"][args.arm])
     run_dir = (args.out / spec.run_id).resolve()
     if (run_dir / "launch" / "stats.jsonl").exists() and not args.dry_run:
@@ -190,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
         {**spec.to_dict(), "deviations_from_protocol": deviations, "protocol": view.label},
     )
     _write_json(run_dir / "arm.json", {**arm.to_dict(), "launcher": chosen.name})
+    if plan.selection is not None:
+        _write_json(run_dir / relaxed.SELECTION_FILE, plan.selection)
     snap = revisions.snapshot(args.areal_root, model=args.model)
     _write_json(run_dir / "revisions.json", snap)
     if args.pins:
@@ -211,6 +230,12 @@ def main(argv: list[str] | None = None) -> int:
         f"[run_arm] {spec.run_id}: status={captured['status']} "
         f"steps={captured['steps_completed']}/{captured['steps_planned']}"
     )
+    if plan.selection is not None:
+        evidence = relaxed.write_evidence(run_dir)
+        print(
+            f"[run_arm] {spec.run_id}: groups {evidence['status']} "
+            f"{evidence['reasons'] + evidence['evidence_missing']}"
+        )
     return 0 if captured["status"] == "completed" else 1
 
 
