@@ -33,12 +33,21 @@ def swiglu7_reference_fp32(
     alpha: float = SWIGLU7_ALPHA,
     limit: float = SWIGLU7_LIMIT,
 ) -> torch.Tensor:
-    """Exact SandAI interleaved FP32 SwiGLU7 activation."""
+    """Exact SandAI interleaved FP32 SwiGLU7 activation.
+
+    Uses ``torch.where`` clamping so the boundary subgradient is deterministically
+    pass-through at ``g == +limit`` and ``lin == +/-limit`` across PyTorch versions
+    (PyTorch 2.14 changed ``torch.clamp`` backward at exact boundaries from 1 to 0,
+    whereas MAGI-2's PyTorch <= 2.13 reference passes the gradient through).
+    """
     if x.shape[-1] % 2 != 0:
         raise ValueError(f"swiglu7 last dim must be even, got {x.shape[-1]}")
     xf = x.float()
-    x_glu = xf[..., ::2].clamp(min=None, max=limit)
-    x_lin = xf[..., 1::2].clamp(min=-limit, max=limit)
+    g = xf[..., ::2]
+    lin = xf[..., 1::2]
+    lim = xf.new_tensor(float(limit))
+    x_glu = torch.where(g <= limit, g, lim)
+    x_lin = torch.where(lin < -limit, -lim, torch.where(lin > limit, lim, lin))
     out_glu = x_glu * torch.sigmoid(alpha * x_glu)
     return out_glu * (x_lin + SWIGLU7_LINEAR_BIAS)
 

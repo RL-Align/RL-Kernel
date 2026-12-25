@@ -217,7 +217,14 @@ def magi2_modal_dense_mlp(
     eps: float = RMSNORM_EPS,
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Per-modality RMSNorm(w+1) -> up_gate_proj -> FP32 SwiGLU7 -> down_proj."""
+    """Per-modality RMSNorm(w+1) -> up_gate_proj -> FP32 SwiGLU7 -> down_proj.
+
+    Rounding contract:
+    - RMSNorm output, ``up_gate_proj`` output, and SwiGLU7 output are cast to BF16.
+    - ``down_proj`` output is cast to ``out_dtype`` (default BF16; FP32 allowed).
+    - In backward, incoming ``grad_y`` is rounded to BF16 before the deterministic
+      BF16 ``down_proj`` backward GEMMs even when ``out_dtype=torch.float32``.
+    """
     t_len, num_m, h, _ = validate_modal_dense_mlp_inputs(
         x, modality_ids, norm_weights, up_weights, down_weights, eps=eps, check_values=False
     )

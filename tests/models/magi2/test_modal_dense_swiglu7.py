@@ -88,11 +88,55 @@ def test_swiglu7_clamps_pre_rounding_and_four_negative_controls() -> None:
     with pytest.raises(AssertionError):
         torch.testing.assert_close(y_split, yr.detach(), **WS1_EW_BF16)
 
+    # Exact boundary values at +7.0 and -7.0 in both gate and linear channels:
+    # torch.clamp passes the gradient through at the exact clamp boundary.
+    xb = torch.tensor(
+        [
+            [
+                SWIGLU7_LIMIT,
+                SWIGLU7_LIMIT,
+                SWIGLU7_LIMIT,
+                -SWIGLU7_LIMIT,
+                -SWIGLU7_LIMIT,
+                SWIGLU7_LIMIT,
+                -SWIGLU7_LIMIT,
+                -SWIGLU7_LIMIT,
+                SWIGLU7_LIMIT + 0.5,
+                SWIGLU7_LIMIT + 0.5,
+                -SWIGLU7_LIMIT - 0.5,
+                -SWIGLU7_LIMIT - 0.5,
+            ]
+        ],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    dyb = torch.tensor([[1.0, -1.5, 0.75, -0.5, 1.25, -0.75]], device="cuda", dtype=torch.bfloat16)
+    xbr = xb.float().clone().requires_grad_(True)
+    swiglu7_reference_fp32(xbr).backward(dyb.float())
+    dxb_f32 = mds_triton.swiglu7_bwd(
+        xb, dyb, alpha=SWIGLU7_ALPHA, limit=SWIGLU7_LIMIT, dx_dtype=torch.float32
+    )
+    torch.testing.assert_close(dxb_f32, xbr.grad, **WS1_EW_FP32)
+    # Boundary slots (g==+7, lin==+7, lin==-7) must have strictly non-zero gradients.
+    assert dxb_f32[0, 0].abs().item() > 0.0
+    assert dxb_f32[0, 1].abs().item() > 0.0
+    assert dxb_f32[0, 3].abs().item() > 0.0
+    assert dxb_f32[0, 8].item() == 0.0
+    assert dxb_f32[0, 9].item() == 0.0
+    assert dxb_f32[0, 11].item() == 0.0
+
 
 def test_full_magi2_modal_dense_mlp_fwd_bwd_and_batch_invariance() -> None:
     _require_cuda()
     gen = torch.Generator(device="cuda").manual_seed(1020)
-    mod = torch.tensor([0, 0, 1, 2, 0, 1], device="cuda", dtype=torch.int64)
+    # 257 mixed-modality rows (including modality 3 -> remapped to 2) so projection
+    # weight gradients pass standard WS1 BF16 elementwise limits without loose L2 fallback.
+    base_pattern = [0, 0, 1, 2, 0, 1, 3]
+    mod = torch.tensor(
+        [base_pattern[i % len(base_pattern)] for i in range(257)],
+        device="cuda",
+        dtype=torch.int64,
+    )
     t_len = mod.shape[0]
     x0 = torch.randn((t_len, HIDDEN_SIZE), generator=gen, device="cuda", dtype=torch.bfloat16)
     nw0 = (
@@ -125,10 +169,11 @@ def test_full_magi2_modal_dense_mlp_fwd_bwd_and_batch_invariance() -> None:
     nwr = nw0.clone().requires_grad_(True)
     upr = up0.float().clone().requires_grad_(True)
     dnr = dn0.float().clone().requires_grad_(True)
+    remapped = torch.where(mod == NUM_MODALITIES, NUM_MODALITIES - 1, mod)
     # Build direct FP32 reference graph for exact gradients
     y_ref = torch.zeros((t_len, HIDDEN_SIZE), device="cuda", dtype=torch.float32)
     for m in range(NUM_MODALITIES):
-        idx = (mod == m).nonzero(as_tuple=False).flatten()
+        idx = (remapped == m).nonzero(as_tuple=False).flatten()
         xm = xr.index_select(0, idx)
         rstd = torch.rsqrt(xm.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
         xn = xm * rstd * (nwr[m] + 1.0)
@@ -152,27 +197,90 @@ def test_full_magi2_modal_dense_mlp_fwd_bwd_and_batch_invariance() -> None:
 
     torch.testing.assert_close(y.float(), y_ref.detach(), **WS1_RED_BF16)
     torch.testing.assert_close(x.grad.float(), xr.grad, **WS1_RED_BF16)
-    nw_s = _rms(nwr.grad)
-    assert nw_s > 0.0
-    torch.testing.assert_close(nw.grad / nw_s, nwr.grad / nw_s, **WS1_RED_BF16)
-    # 150M/75M-element weight grads across a 3-stage BF16 chain (with only 1-3 rows per
-    # modality, producing ~38-40x RMS tails) are checked via relative L2 error (< 1%).
-    for got_g, ref_g in ((up.grad.float(), upr.grad), (dn.grad.float(), dnr.grad)):
-        ref_norm = float(ref_g.pow(2).sum().sqrt().item())
-        assert ref_norm > 0.0
-        rel_l2 = float((got_g - ref_g).pow(2).sum().sqrt().item()) / ref_norm
-        assert rel_l2 <= 1.0e-2, f"unexpected rel_l2={rel_l2:.5f}"
+    for got_g, ref_g in (
+        (nw.grad, nwr.grad),
+        (up.grad.float(), upr.grad),
+        (dn.grad.float(), dnr.grad),
+    ):
+        s = _rms(ref_g)
+        assert s > 0.0
+        torch.testing.assert_close(got_g / s, ref_g / s, **WS1_RED_BF16)
 
-    # Batch invariance with an unrelated row: modifying row 3 (text) leaves all other rows'
+    # Batch invariance with an unrelated row: modifying row 3 (text) leaves other rows'
     # forward outputs and input grads bitwise identical.
     x_alt = x0.clone()
     x_alt[3] = torch.randn((HIDDEN_SIZE,), generator=gen, device="cuda", dtype=torch.bfloat16) * 3.0
     x_alt_g = x_alt.clone().requires_grad_(True)
     y_alt = mds.magi2_modal_dense_mlp(x_alt_g, mod, nw0, up0, dn0)
     y_alt.backward(dy)
-    for r in (0, 1, 2, 4, 5):
+    for r in (0, 1, 2, 4, 5, 256):
         assert torch.equal(_bits(y[r].detach()), _bits(y_alt[r].detach()))
         assert torch.equal(_bits(x.grad[r]), _bits(x_alt_g.grad[r]))
+
+
+@pytest.mark.parametrize("modality_id", [0, 1, 2, 3])
+def test_single_modality_fast_path_selects_matching_weights(modality_id: int) -> None:
+    """Single-modality fast path must use the matching modality's weights (not always video)."""
+    _require_cuda()
+    gen = torch.Generator(device="cuda").manual_seed(1040 + modality_id)
+    t_len = 32
+    mod = torch.full((t_len,), modality_id, device="cuda", dtype=torch.int64)
+    x0 = torch.randn((t_len, 256), generator=gen, device="cuda", dtype=torch.bfloat16)
+    nw0 = torch.randn((NUM_MODALITIES, 256), generator=gen, device="cuda", dtype=torch.float32)
+    up0 = (
+        torch.randn((NUM_MODALITIES, 1024, 256), generator=gen, device="cuda", dtype=torch.float32)
+        * (256**-0.5)
+    ).to(torch.bfloat16)
+    dn0 = (
+        torch.randn((NUM_MODALITIES, 256, 512), generator=gen, device="cuda", dtype=torch.float32)
+        * (512**-0.5)
+    ).to(torch.bfloat16)
+    dy = torch.randn((t_len, 256), generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    m_eff = min(modality_id, NUM_MODALITIES - 1)
+    xr = x0.float().clone().requires_grad_(True)
+    nwr = nw0.clone().requires_grad_(True)
+    upr = up0.float().clone().requires_grad_(True)
+    dnr = dn0.float().clone().requires_grad_(True)
+    rstd = torch.rsqrt(xr.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+    xn = xr * rstd * (nwr[m_eff] + 1.0)
+    y_ref = F.linear(swiglu7_reference_fp32(F.linear(xn, upr[m_eff], None)), dnr[m_eff], None)
+    y_ref.backward(dy.float())
+
+    x = x0.clone().requires_grad_(True)
+    nw = nw0.clone().requires_grad_(True)
+    up = up0.clone().requires_grad_(True)
+    dn = dn0.clone().requires_grad_(True)
+    y = mds.magi2_modal_dense_mlp(x, mod, nw, up, dn)
+    y.backward(dy)
+
+    torch.testing.assert_close(y.float(), y_ref.detach(), **WS1_RED_BF16)
+    torch.testing.assert_close(x.grad.float(), xr.grad, **WS1_RED_BF16)
+    for m_other in range(NUM_MODALITIES):
+        if m_other != m_eff:
+            assert torch.all(nw.grad[m_other] == 0.0)
+            assert torch.all(up.grad[m_other] == 0.0)
+            assert torch.all(dn.grad[m_other] == 0.0)
+        else:
+            assert _rms(nw.grad[m_other]) > 0.0
+            assert _rms(up.grad[m_other]) > 0.0
+            assert _rms(dn.grad[m_other]) > 0.0
+
+
+def test_empty_input_forward_and_backward() -> None:
+    _require_cuda()
+    x = torch.empty((0, 256), device="cuda", dtype=torch.bfloat16)
+    mod = torch.empty((0,), device="cuda", dtype=torch.int64)
+    nw = torch.zeros((NUM_MODALITIES, 256), device="cuda", dtype=torch.float32)
+    up = torch.zeros((NUM_MODALITIES, 1024, 256), device="cuda", dtype=torch.bfloat16)
+    dn = torch.zeros((NUM_MODALITIES, 256, 512), device="cuda", dtype=torch.bfloat16)
+    y = mds.magi2_modal_dense_mlp(x, mod, nw, up, dn)
+    assert y.shape == (0, 256) and y.dtype == torch.bfloat16
+    x_sw = torch.empty((0, 1024), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    y_sw = mds.magi2_swiglu7(x_sw)
+    assert y_sw.shape == (0, 512) and y_sw.dtype == torch.bfloat16
+    y_sw.backward(torch.empty_like(y_sw))
+    assert x_sw.grad is not None and x_sw.grad.shape == (0, 1024)
 
 
 def test_quack_vs_triton_bitwise_equality(monkeypatch: pytest.MonkeyPatch) -> None:
