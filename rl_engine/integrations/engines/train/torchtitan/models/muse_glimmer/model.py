@@ -399,15 +399,13 @@ class MuseTitanHead(Linear):
 
 
 def _weight_sums(named: list[tuple[str, Tensor]]) -> Tensor:
-    """Exact integer content checksum per tensor: sums of the int16 and int32 views (one GPU reduction
-    each, no host sync). Version counters are not used: FSDP2 re-gathers storage and NCCL / ``.data``
-    writes do not bump them."""
-    parts = []
-    for _, t in named:
-        flat = t.detach().reshape(-1)
-        parts.append(flat.view(torch.int16).sum(dtype=torch.int64))
-        parts.append(flat.view(torch.int32).sum(dtype=torch.int64) if flat.numel() % 2 == 0 else parts[-1])
-    return torch.stack(parts)
+    """Exact integer content checksum per tensor: sums of the int16 and int32 views (no host sync).
+    Version counters are not used: FSDP2 re-gathers storage and NCCL / ``.data`` writes do not bump them.
+    ``weight_checksum.weight_sums`` gives the same values in one read of the layer's tensors (the
+    definition, ``weight_sums_reference``, makes four passes per tensor)."""
+    from .weight_checksum import weight_sums
+
+    return weight_sums(named)
 
 
 class _LayerWeightCheck(torch.autograd.Function):
