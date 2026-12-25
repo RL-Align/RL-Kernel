@@ -187,6 +187,12 @@ def run_probes(url: str, probes: list[str], seed: int, lora: str | None = None) 
             lens = [64, 128, 256, 512]
             with cf.ThreadPoolExecutor(4) as ex:
                 items = list(ex.map(lambda i: one(ps[i], lens[i], seed + 200 + i), range(4)))
+        elif name.startswith("b") and name[1:].isdigit():
+            # decode bucket probe (plan item 25 graph == eager): b concurrent requests, 32 new tokens each
+            b = int(name[1:])
+            ps = [prompt(rng, rng.randrange(16, 80)) for _ in range(b)]
+            with cf.ThreadPoolExecutor(b) as ex:
+                items = list(ex.map(lambda i: one(ps[i], 32, seed + 1000 * b + i), range(b)))
         else:
             raise ValueError(name)
         dt = time.time() - t0
@@ -576,6 +582,35 @@ def cmd_job(a) -> int:
     return 0 if report.get("status", "").startswith("PASS") else 1
 
 
+def cmd_ge_compare(a) -> int:
+    """Graph arm vs eager arm (plan item 25): per probe group, sampled tokens and every returned logprob
+    (FP32 hex = bitwise) identical, request by request."""
+    g = json.loads(Path(a.graph).read_text())["probes"]
+    e = json.loads(Path(a.eager).read_text())["probes"]
+    out: dict = {"groups": {}, "pass": True}
+    if sorted(g) != sorted(e):
+        out["pass"] = False
+        out["problem"] = f"probe groups differ: {sorted(g)} vs {sorted(e)}"
+    for name in sorted(set(g) & set(e)):
+        gi, ei = g[name]["items"], e[name]["items"]
+        bad_tok = bad_out = bad_in = 0
+        for x, y in zip(gi, ei):
+            if x["prompt"] != y["prompt"]:
+                raise RuntimeError(f"{name}: the arms sent different prompts")
+            bad_tok += x["output"] != y["output"]
+            bad_out += sum(p != q for p, q in zip(x["output_lp"], y["output_lp"])) + abs(len(x["output_lp"]) - len(y["output_lp"]))
+            bad_in += sum(p != q for p, q in zip(x["input_lp"], y["input_lp"])) + abs(len(x["input_lp"]) - len(y["input_lp"]))
+        n_out = sum(len(x["output_lp"]) for x in gi)
+        ok = len(gi) == len(ei) and not bad_tok and not bad_out and not bad_in
+        out["groups"][name] = {"requests": len(gi), "output_tokens": n_out, "token_seq_mismatch": bad_tok,
+                               "output_lp_mismatch": bad_out, "input_lp_mismatch": bad_in, "pass": ok}
+        out["pass"] = out["pass"] and ok
+    Path(a.out_json).write_text(json.dumps(out, indent=1))
+    print(json.dumps({k: (v["pass"], v["requests"], v["output_tokens"]) for k, v in out["groups"].items()}))
+    print("GE", "PASS" if out["pass"] else "FAIL")
+    return 0 if out["pass"] else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -610,7 +645,13 @@ def main() -> int:
     c = sub.add_parser("compare")
     c.add_argument("--probes-json", required=True)
     c.add_argument("--ref-json", required=True)
+    g = sub.add_parser("ge-compare")
+    g.add_argument("--graph", required=True, help="probes.json of the decode-graph arm")
+    g.add_argument("--eager", required=True, help="probes.json of the eager arm (same seed)")
+    g.add_argument("--out-json", required=True)
     a = ap.parse_args()
+    if a.cmd == "ge-compare":
+        return cmd_ge_compare(a)
     if a.cmd == "job":
         return cmd_job(a)
     if a.cmd == "reference":
