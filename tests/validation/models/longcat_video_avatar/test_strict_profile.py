@@ -215,9 +215,16 @@ def test_unapproved_route_is_named():
         "aten::_scaled_dot_product_attention_math",
         "aten::_scaled_dot_product_flash_attention",
         "aten::bmm",
+        "aten::baddbmm",
+        "aten::addmv",
+        "aten::dot",
+        "aten::_addmm_activation",
+        "aten::mkldnn_linear",
         "aten::_softmax",
         "aten::_fused_rms_norm",
-        "aten::group_norm",
+        "aten::native_group_norm",
+        "aten::native_batch_norm",
+        "aten::instance_norm",
         "aten::mkldnn_convolution",
         "flash_attn::_flash_attn_backward[nondeterministic]",
         "xformers::efficient_attention_forward",
@@ -360,8 +367,9 @@ def test_recorder_counts_routes_and_dtypes(cpu_profile):
     def call():
         torch.addmm(weights(), x, weights()).sum().backward()
         torch.mm(weights(torch.bfloat16), weights(torch.bfloat16))
+        weights().addmm_(weights(), weights())  # counts as the same route
 
-    record = run_cpu(call, {"aten::addmm": 1, "aten::mm": 2})
+    record = run_cpu(call, {"aten::addmm": 2, "aten::mm": 2})
     assert record.dtypes["aten::addmm"] == ["float32"]
     assert record.dtypes["aten::mm"] == ["bfloat16", "float32"]
     assert record.flags == {**FLAGS, "autocast": "none", "torch_compile": False}
@@ -394,6 +402,21 @@ def test_recorder_refuses_other_routes(cpu_profile):
     ):
         with pytest.raises(StrictProfileError, match=name):
             run_cpu(call)
+
+
+def test_compiled_backward_is_refused(cpu_profile):
+    x = weights().requires_grad_()
+    with strict_environment("cpu"):
+        output = torch.compile(lambda x: x @ x, backend="aot_eager")(x)
+    with refused("flags.torch_compile"):
+        run_cpu(output.sum().backward)
+
+
+def test_listed_operators_decide_the_device(cpu_profile):
+    elsewhere = torch.ones(3, device="meta")
+    run_cpu(lambda: (elsewhere + 1, torch.mm(weights(), weights())))
+    with refused("identity.device_kind is 'meta'"):
+        run_cpu(lambda: elsewhere + 1)
 
 
 def test_recorder_sees_inside_composite_operators(cpu_profile):
@@ -637,6 +660,10 @@ def test_vendor_block(card, monkeypatch):
         dit = vendor.LongCatVideoAvatarTransformer3DModel(depth=1, enable_flashattn2=True, **config)
     dit = dit.cuda().bfloat16()
     check_vendor_attention(dit)
+    dit.enable_bsa()
+    with refused("blocks.0.attn.enable_bsa is True"):
+        check_vendor_attention(dit)
+    dit.disable_bsa()
     generator = torch.Generator().manual_seed(1210)
 
     def sample(*shape):
