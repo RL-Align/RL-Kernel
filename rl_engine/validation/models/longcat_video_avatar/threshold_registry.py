@@ -147,6 +147,9 @@ class ThresholdEntry(SerializableModel):
                 _check_digest(digest)
         both = sorted(set(self.official_records) & set(self.fp32_records))
         _require(not both, f"{self.entry_id}: {both} is both an official and an FP32 run")
+        digests = [*self.official_records.values(), *self.fp32_records.values()]
+        distinct = len(set(digests)) == len(digests)
+        _require(distinct, f"{self.entry_id}: one record under two run IDs")
         object.__setattr__(self, "inputs", tuple(self.inputs))
         for digest in self.inputs:
             _check_digest(digest)
@@ -394,6 +397,9 @@ def grade(
     case, calibration = (x.strip().casefold() for x in (native.case_id, entry.calibration_case_id))
     seen = case == calibration or native.input_sha256 in entry.inputs
     _require(not seen, f"{label}: a calibration input is not graded against its own limit")
+    known = {run.run_id for run in (native, official, fp32) if run is not None}
+    known &= {*entry.official_records, *entry.fp32_records}
+    _require(not known, f"{label}: {sorted(known)} is a calibration run of this limit")
     dtype = str(official.tensor.dtype)
     _require(dtype == entry.dtype, f"{label}: dtype {dtype}, but the limit is for {entry.dtype}")
 

@@ -156,6 +156,11 @@ def test_schema_records_the_repeat_variance():
         ({"fp32_records": {"fp32-cal": "x"}}, "SHA-256"),
         ({"fp32_records": {" ": _sha(7)}}, "fp32_records"),
         ({"fp32_records": {"official-2": _sha(7)}}, "both an official and an FP32 run"),
+        ({"fp32_records": {"fp32-cal": _sha(4)}}, "one record under two run IDs"),
+        (
+            {"official_records": {"official-1": _sha(4), "official-2": _sha(4)}},
+            "one record under two run IDs",
+        ),
         ({"official_records": {}}, "official_records"),
         ({"official_records": {"official-1": _sha(4)}}, "official_records"),  # no repeat
         ({"official_records": {"official-1": _sha(4), "official-2": "x"}}, "SHA-256"),
@@ -326,6 +331,16 @@ def test_calibration_keeps_the_record_of_every_run(side):
         one_other = [*samples[:i], _with_run(samples[i], side, own, 8), *samples[i + 1 :]]
         with pytest.raises(ValueError, match=f"{own}.*two records"):
             _proposed(one_other)
+
+
+def test_calibration_records_cannot_change():
+    entry, records = _proposed(), {"fp32-cal": _sha(7)}
+    copied = replace(entry, fp32_records=records)
+    records["other"] = _sha(8)
+    assert copied == entry
+    for mapping in (entry.official_records, entry.fp32_records):
+        with pytest.raises(TypeError):
+            mapping["other"] = _sha(8)
 
 
 def test_calibration_run_has_one_role():
@@ -691,6 +706,22 @@ def test_grade_refuses_one_tensor_under_two_run_ids():
             fp32=fp32,
             **where,
         )
+
+
+@pytest.mark.parametrize("run_id", ["official-1", "official-2", "fp32-cal"])
+def test_grade_refuses_a_calibration_run(run_id):
+    """Also under a held-out case and input, and in another role than in the calibration."""
+    native, official, fp32 = _run("native"), _official("official"), _fp32()
+    assert _grade(native, official, fp32=fp32)
+    for runs in (
+        (_run(run_id), official, None),
+        (_run(run_id), official, fp32),
+        (native, _official(run_id), None),
+        (native, _official(run_id), fp32),
+        (native, official, _fp32(run_id=run_id)),
+    ):
+        with pytest.raises(ValueError, match=f"'{run_id}'] is a calibration run"):
+            _grade(*runs[:2], fp32=runs[2])
 
 
 def test_grade_needs_an_approved_entry():
