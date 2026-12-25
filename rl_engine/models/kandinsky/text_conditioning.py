@@ -16,9 +16,8 @@ Diffusers ``Kandinsky6TI2VAPipeline._get_prompt_embeds`` and ``encode_prompt``:
   ``num_videos_per_prompt``, and device/dtype casting.
 
 Tokenizer and encoder objects are injected by the caller; neither ``transformers``
-nor ``diffusers`` is imported here. ``encode_text_conditioning`` is the native path
-and ``reference_encode_text_conditioning`` is an independent reference path that
-mirrors the pinned pipeline call sequence for parity tests and capture replay.
+nor ``diffusers`` is imported here. Tests compare this path directly against the
+pinned Diffusers ``Kandinsky6TI2VAPipeline`` rather than a module-local copy.
 """
 
 from __future__ import annotations
@@ -474,10 +473,20 @@ def _extract_clip_pooled(
 
 
 def _record_padding_side(tokenizer: Any, name: str, *, require_right: bool = False) -> str:
-    padding_side = getattr(tokenizer, "padding_side", "right")
+    targets = [tokenizer]
+    inner = getattr(tokenizer, "tokenizer", None)
+    if inner is not None and inner is not tokenizer:
+        targets.insert(0, inner)
+    padding_side = None
+    for target in targets:
+        candidate = getattr(target, "padding_side", None)
+        if candidate is not None:
+            padding_side = candidate
+            break
     _require(
         isinstance(padding_side, str) and padding_side in {"left", "right"},
-        f"{name} tokenizer padding_side must be 'left' or 'right', got {padding_side!r}",
+        f"{name} tokenizer padding_side must be known as 'left' or 'right', "
+        f"got {padding_side!r}",
     )
     if require_right:
         _require(
@@ -675,109 +684,6 @@ def encode_prompt_branch(
 
     return PromptBranch(
         prompts=tuple(prompts),
-        qwen_input_ids=qwen_input_ids,
-        qwen_attention_mask=qwen_attention_mask,
-        prompt_embeds=prompt_embeds,
-        prompt_attention_mask=prompt_attention_mask,
-        clip_input_ids=clip_input_ids,
-        clip_attention_mask=clip_attention_mask,
-        pooled_prompt_embeds=pooled_prompt_embeds,
-        qwen_padding_side=qwen_padding_side,
-        clip_padding_side=clip_padding_side,
-    )
-
-
-def reference_get_prompt_embeds(
-    prompt: str | Sequence[str],
-    *,
-    qwen_tokenizer: Any,
-    qwen_encoder: Any,
-    clip_tokenizer: Any,
-    clip_encoder: Any,
-    max_sequence_length: int = DEFAULT_MAX_SEQUENCE_LENGTH,
-    device: torch.device | str | None = None,
-) -> PromptBranch:
-    """Independent reference implementation of pinned ``_get_prompt_embeds``."""
-    if isinstance(prompt, str):
-        prompt = [prompt]
-    _require(_is_sequence(prompt), "prompt must be a string or a sequence of strings")
-    prompt_list = [item for item in prompt]
-    _require(bool(prompt_list), "prompt must contain at least one prompt")
-    for index, item in enumerate(prompt_list):
-        _require(
-            isinstance(item, str),
-            f"prompt[{index}] must be a string, got {type(item).__name__}",
-        )
-    max_sequence_length = _validate_max_sequence_length(max_sequence_length)
-    _require_callables(
-        qwen_tokenizer=qwen_tokenizer,
-        qwen_encoder=qwen_encoder,
-        clip_tokenizer=clip_tokenizer,
-        clip_encoder=clip_encoder,
-    )
-    resolved_device = _resolve_device(device, (qwen_encoder, clip_encoder))
-    qwen_padding_side = _record_padding_side(qwen_tokenizer, "Qwen", require_right=True)
-    clip_padding_side = _record_padding_side(clip_tokenizer, "CLIP")
-
-    qwen_inputs = _call_tokenizer(
-        qwen_tokenizer,
-        "Qwen",
-        text=[PROMPT_TEMPLATE.format(item) for item in prompt_list],
-        images=None,
-        videos=None,
-        max_length=max_sequence_length + QWEN_CROP_START,
-        truncation=True,
-        return_tensors="pt",
-        padding="max_length",
-    )
-    qwen_inputs = _move_batch(qwen_inputs, resolved_device, name="Qwen")
-    qwen_input_ids, qwen_attention_mask = _validate_qwen_inputs(
-        _batch_item(qwen_inputs, "input_ids", name="Qwen"),
-        _batch_item(qwen_inputs, "attention_mask", name="Qwen"),
-        batch_size=len(prompt_list),
-    )
-    qwen_output = _call_encoder(
-        qwen_encoder,
-        "Qwen encoder",
-        input_ids=qwen_input_ids,
-        attention_mask=qwen_attention_mask,
-        return_dict=True,
-        output_hidden_states=True,
-    )
-    hidden_states = _extract_qwen_hidden_states(qwen_output)
-    last_hidden = _validate_qwen_last_hidden(hidden_states, qwen_input_ids)
-    prompt_embeds = last_hidden[:, QWEN_CROP_START:]
-    prompt_attention_mask: torch.Tensor | None = qwen_attention_mask[:, QWEN_CROP_START:].to(
-        dtype=torch.bool
-    )
-    if prompt_attention_mask.all():
-        prompt_attention_mask = None
-
-    clip_inputs = _call_tokenizer(
-        clip_tokenizer,
-        "CLIP",
-        prompt_list,
-        max_length=CLIP_MAX_LENGTH,
-        truncation=True,
-        add_special_tokens=True,
-        padding="max_length",
-        return_tensors="pt",
-    )
-    clip_inputs = _move_batch(clip_inputs, resolved_device, name="CLIP")
-    clip_input_ids, clip_attention_mask = _validate_clip_inputs(
-        _batch_item(clip_inputs, "input_ids", name="CLIP"),
-        _optional_batch_item(clip_inputs, "attention_mask"),
-        batch_size=len(prompt_list),
-    )
-    clip_output = _call_encoder(
-        clip_encoder,
-        "CLIP encoder",
-        **_batch_kwargs(clip_inputs, name="CLIP"),
-    )
-    pooled_prompt_embeds = _extract_clip_pooled(clip_output, clip_input_ids=clip_input_ids)
-
-    return PromptBranch(
-        prompts=tuple(prompt_list),
         qwen_input_ids=qwen_input_ids,
         qwen_attention_mask=qwen_attention_mask,
         prompt_embeds=prompt_embeds,
@@ -1116,203 +1022,6 @@ def encode_text_conditioning(
             dtype=dtype,
             num_videos_per_prompt=num_videos_per_prompt,
         )
-    return TextConditioningOutput(
-        positive=positive_branch,
-        negative=negative_branch,
-        do_classifier_free_guidance=do_classifier_free_guidance,
-        num_videos_per_prompt=num_videos_per_prompt,
-        max_sequence_length=max_sequence_length,
-    )
-
-
-def _reference_negative_prompts(
-    negative_prompt: Any,
-    *,
-    batch_size: int,
-) -> list[str]:
-    if negative_prompt is None:
-        negative_prompt = DEFAULT_NEGATIVE_PROMPT
-    elif isinstance(negative_prompt, str):
-        if not negative_prompt:
-            negative_prompt = DEFAULT_NEGATIVE_PROMPT
-    elif _is_sequence(negative_prompt):
-        items = list(negative_prompt)
-        if not items:
-            negative_prompt = DEFAULT_NEGATIVE_PROMPT
-        else:
-            for index, item in enumerate(items):
-                _require(
-                    isinstance(item, str),
-                    f"negative_prompt[{index}] must be a string, got {type(item).__name__}",
-                )
-            negative_prompt = items
-    else:
-        raise TextConditioningError(
-            "negative_prompt must be a string, a sequence of strings, or None, "
-            f"got {type(negative_prompt).__name__}"
-        )
-    if isinstance(negative_prompt, str):
-        negative_prompt = [negative_prompt]
-    if len(negative_prompt) == 1:
-        negative_prompt = negative_prompt * batch_size
-    _require(
-        len(negative_prompt) == batch_size,
-        f"negative_prompt batch size {len(negative_prompt)} does not match prompt batch size "
-        f"{batch_size}",
-    )
-    return negative_prompt
-
-
-def reference_encode_text_conditioning(
-    prompt: str | Sequence[str],
-    negative_prompt: str | Sequence[str] | None = None,
-    *,
-    qwen_tokenizer: Any = None,
-    qwen_encoder: Any = None,
-    clip_tokenizer: Any = None,
-    clip_encoder: Any = None,
-    do_classifier_free_guidance: bool = True,
-    num_videos_per_prompt: int = 1,
-    max_sequence_length: int = DEFAULT_MAX_SEQUENCE_LENGTH,
-    device: torch.device | str | None = None,
-    dtype: torch.dtype | None = None,
-    prompt_embeds: torch.Tensor | None = None,
-    pooled_prompt_embeds: torch.Tensor | None = None,
-    prompt_attention_mask: torch.Tensor | None = None,
-    negative_prompt_embeds: torch.Tensor | None = None,
-    negative_pooled_prompt_embeds: torch.Tensor | None = None,
-    negative_prompt_attention_mask: torch.Tensor | None = None,
-) -> TextConditioningOutput:
-    """Independent reference of pinned ``encode_prompt`` semantics."""
-    if isinstance(prompt, str):
-        prompt_list = [prompt]
-    else:
-        _require(
-            _is_sequence(prompt),
-            "prompt must be a string or a sequence of strings",
-        )
-        prompt_list = list(prompt)
-    _require(bool(prompt_list), "prompt must contain at least one prompt")
-    for index, item in enumerate(prompt_list):
-        _require(
-            isinstance(item, str),
-            f"prompt[{index}] must be a string, got {type(item).__name__}",
-        )
-    do_classifier_free_guidance = _validate_guidance_flag(do_classifier_free_guidance)
-    num_videos_per_prompt = _validate_num_videos_per_prompt(num_videos_per_prompt)
-    max_sequence_length = _validate_max_sequence_length(max_sequence_length)
-    dtype = _validate_dtype(dtype)
-    _validate_passthrough_arguments(
-        batch_size=len(prompt_list),
-        do_classifier_free_guidance=do_classifier_free_guidance,
-        prompt_embeds=prompt_embeds,
-        pooled_prompt_embeds=pooled_prompt_embeds,
-        prompt_attention_mask=prompt_attention_mask,
-        negative_prompt_embeds=negative_prompt_embeds,
-        negative_pooled_prompt_embeds=negative_pooled_prompt_embeds,
-        negative_prompt_attention_mask=negative_prompt_attention_mask,
-    )
-    negative_prompts: list[str] | None = None
-    if do_classifier_free_guidance:
-        negative_prompts = _reference_negative_prompts(negative_prompt, batch_size=len(prompt_list))
-    resolved_device = _resolve_device(
-        device,
-        (qwen_encoder, clip_encoder),
-        (prompt_embeds, negative_prompt_embeds),
-        prefer_tensors=not (
-            prompt_embeds is None
-            or (do_classifier_free_guidance and negative_prompt_embeds is None)
-        ),
-    )
-
-    positive_prompts = prompt_list
-    positive_branch: PromptBranch
-    if prompt_embeds is None:
-        _require_callables(
-            qwen_tokenizer=qwen_tokenizer,
-            qwen_encoder=qwen_encoder,
-            clip_tokenizer=clip_tokenizer,
-            clip_encoder=clip_encoder,
-        )
-        positive_branch = reference_get_prompt_embeds(
-            positive_prompts,
-            qwen_tokenizer=qwen_tokenizer,
-            qwen_encoder=qwen_encoder,
-            clip_tokenizer=clip_tokenizer,
-            clip_encoder=clip_encoder,
-            max_sequence_length=max_sequence_length,
-            device=resolved_device,
-        )
-    else:
-        positive_branch = _precomputed_branch(
-            prompts=tuple(positive_prompts),
-            prompt_embeds=prompt_embeds,
-            pooled_prompt_embeds=pooled_prompt_embeds,
-            prompt_attention_mask=prompt_attention_mask,
-        )
-
-    negative_branch: PromptBranch | None = None
-    if do_classifier_free_guidance:
-        assert negative_prompts is not None
-        if negative_prompt_embeds is None:
-            _require_callables(
-                qwen_tokenizer=qwen_tokenizer,
-                qwen_encoder=qwen_encoder,
-                clip_tokenizer=clip_tokenizer,
-                clip_encoder=clip_encoder,
-            )
-            negative_branch = reference_get_prompt_embeds(
-                negative_prompts,
-                qwen_tokenizer=qwen_tokenizer,
-                qwen_encoder=qwen_encoder,
-                clip_tokenizer=clip_tokenizer,
-                clip_encoder=clip_encoder,
-                max_sequence_length=max_sequence_length,
-                device=resolved_device,
-            )
-        else:
-            negative_branch = _precomputed_branch(
-                prompts=tuple(negative_prompts),
-                prompt_embeds=negative_prompt_embeds,
-                pooled_prompt_embeds=negative_pooled_prompt_embeds,
-                prompt_attention_mask=negative_prompt_attention_mask,
-            )
-
-    def finalize(branch: PromptBranch) -> PromptBranch:
-        repeated_prompts = tuple(
-            item for item in branch.prompts for _ in range(num_videos_per_prompt)
-        )
-
-        def repeat_token_tensor(tensor: torch.Tensor | None) -> torch.Tensor | None:
-            if tensor is None:
-                return None
-            return tensor.to(device=resolved_device).repeat_interleave(num_videos_per_prompt, dim=0)
-
-        prompt_mask = branch.prompt_attention_mask
-        if prompt_mask is not None:
-            prompt_mask = prompt_mask.to(device=resolved_device).repeat_interleave(
-                num_videos_per_prompt, dim=0
-            )
-        return PromptBranch(
-            prompts=repeated_prompts,
-            qwen_input_ids=repeat_token_tensor(branch.qwen_input_ids),
-            qwen_attention_mask=repeat_token_tensor(branch.qwen_attention_mask),
-            prompt_embeds=branch.prompt_embeds.to(
-                device=resolved_device, dtype=dtype
-            ).repeat_interleave(num_videos_per_prompt, dim=0),
-            prompt_attention_mask=prompt_mask,
-            clip_input_ids=repeat_token_tensor(branch.clip_input_ids),
-            clip_attention_mask=repeat_token_tensor(branch.clip_attention_mask),
-            pooled_prompt_embeds=branch.pooled_prompt_embeds.to(
-                device=resolved_device, dtype=dtype
-            ).repeat_interleave(num_videos_per_prompt, dim=0),
-            qwen_padding_side=branch.qwen_padding_side,
-            clip_padding_side=branch.clip_padding_side,
-        )
-
-    positive_branch = finalize(positive_branch)
-    if negative_branch is not None:
-        negative_branch = finalize(negative_branch)
     return TextConditioningOutput(
         positive=positive_branch,
         negative=negative_branch,

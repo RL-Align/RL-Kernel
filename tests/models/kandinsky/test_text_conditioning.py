@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -21,16 +22,14 @@ from rl_engine.models.kandinsky.text_conditioning import (
     _PROMPT_TEMPLATE,
     _QWEN_CROP_START,
     CLIP_MAX_LENGTH,
+    DEFAULT_MAX_SEQUENCE_LENGTH,
     DEFAULT_NEGATIVE_PROMPT,
     PROMPT_TEMPLATE,
     QWEN_CROP_START,
-    PromptBranch,
     TextConditioningError,
     TextConditioningOutput,
     encode_prompt_branch,
     encode_text_conditioning,
-    reference_encode_text_conditioning,
-    reference_get_prompt_embeds,
 )
 
 _CONTRACT = load_contract()
@@ -301,67 +300,123 @@ def _assert_tensors_close(got: torch.Tensor, want: torch.Tensor) -> None:
     )
 
 
-def _assert_branch_equal(
-    got: PromptBranch,
-    want: PromptBranch,
-    *,
-    expect_tokens: bool | None = True,
-) -> None:
-    assert got.prompts == want.prompts
-    assert got.qwen_padding_side == want.qwen_padding_side
-    assert got.clip_padding_side == want.clip_padding_side
-    _assert_tensors_close(got.prompt_embeds, want.prompt_embeds)
-    _assert_tensors_close(got.pooled_prompt_embeds, want.pooled_prompt_embeds)
-    if got.prompt_attention_mask is None or want.prompt_attention_mask is None:
-        assert got.prompt_attention_mask is None and want.prompt_attention_mask is None
-    else:
-        assert got.prompt_attention_mask.dtype == torch.bool
-        assert torch.equal(got.prompt_attention_mask, want.prompt_attention_mask)
-    token_fields = (
-        ("qwen_input_ids", "qwen_attention_mask"),
-        ("clip_input_ids", "clip_attention_mask"),
-        ("prompt_input_ids", None),
+def _pinned_pipeline_cls():
+    pytest.importorskip("transformers")
+    pipeline_module = pytest.importorskip(
+        "diffusers.pipelines.kandinsky6.pipeline_kandinsky6_ti2va"
     )
-    tokens_present = got.qwen_input_ids is not None or want.qwen_input_ids is not None
-    if expect_tokens is True:
-        assert tokens_present
-    elif expect_tokens is False:
-        assert not tokens_present
-    if tokens_present:
-        assert got.qwen_input_ids is not None and want.qwen_input_ids is not None
-        assert torch.equal(got.qwen_input_ids, want.qwen_input_ids)
-        assert torch.equal(got.qwen_attention_mask, want.qwen_attention_mask)
-        assert torch.equal(got.prompt_input_ids, want.prompt_input_ids)
-        assert got.clip_input_ids is not None and want.clip_input_ids is not None
-        assert torch.equal(got.clip_input_ids, want.clip_input_ids)
-        if got.clip_attention_mask is None or want.clip_attention_mask is None:
-            assert got.clip_attention_mask is None and want.clip_attention_mask is None
-        else:
-            assert torch.equal(got.clip_attention_mask, want.clip_attention_mask)
-    else:
-        for first, second in token_fields:
-            assert getattr(got, first) is None and getattr(want, first) is None
-            if second is not None:
-                assert getattr(got, second) is None and getattr(want, second) is None
+    return pipeline_module.Kandinsky6TI2VAPipeline
+
+
+class _PinnedPipelineStub:
+    def __init__(
+        self,
+        *,
+        qwen_tokenizer: Any,
+        qwen_encoder: Any,
+        clip_tokenizer: Any,
+        clip_encoder: Any,
+        device: torch.device,
+    ) -> None:
+        pipeline_cls = _pinned_pipeline_cls()
+        self.tokenizer = qwen_tokenizer
+        self.text_encoder = qwen_encoder
+        self.tokenizer_2 = clip_tokenizer
+        self.text_encoder_2 = clip_encoder
+        self._execution_device = device
+        self._DEFAULT_NEGATIVE_PROMPT = pipeline_cls._DEFAULT_NEGATIVE_PROMPT
+        self._get_prompt_embeds = pipeline_cls._get_prompt_embeds
+
+
+def _resolve_pinned_device(device: Any, encoder: Any) -> torch.device:
+    if device is not None:
+        return torch.device(device)
+    for parameter in encoder.parameters():
+        return parameter.device
+    return torch.device("cpu")
+
+
+def _pinned_get_prompt_embeds(
+    prompt: Any,
+    *,
+    qwen_tokenizer: Any,
+    qwen_encoder: Any,
+    clip_tokenizer: Any,
+    clip_encoder: Any,
+    max_sequence_length: int = DEFAULT_MAX_SEQUENCE_LENGTH,
+    device: Any = None,
+):
+    pipeline_cls = _pinned_pipeline_cls()
+    resolved_device = _resolve_pinned_device(device, qwen_encoder)
+    prompts = [prompt] if isinstance(prompt, str) else list(prompt)
+    return pipeline_cls._get_prompt_embeds(
+        prompts,
+        qwen_tokenizer,
+        qwen_encoder,
+        clip_tokenizer,
+        clip_encoder,
+        max_sequence_length,
+        resolved_device,
+    )
+
+
+def _pinned_encode_text_conditioning(
+    prompt: Any,
+    negative_prompt: Any = None,
+    *,
+    qwen_tokenizer: Any = None,
+    qwen_encoder: Any = None,
+    clip_tokenizer: Any = None,
+    clip_encoder: Any = None,
+    do_classifier_free_guidance: bool = True,
+    num_videos_per_prompt: int = 1,
+    max_sequence_length: int = DEFAULT_MAX_SEQUENCE_LENGTH,
+    device: Any = None,
+    dtype: torch.dtype | None = None,
+    prompt_embeds: torch.Tensor | None = None,
+    pooled_prompt_embeds: torch.Tensor | None = None,
+    prompt_attention_mask: torch.Tensor | None = None,
+    negative_prompt_embeds: torch.Tensor | None = None,
+    negative_pooled_prompt_embeds: torch.Tensor | None = None,
+    negative_prompt_attention_mask: torch.Tensor | None = None,
+):
+    pipeline_cls = _pinned_pipeline_cls()
+    resolved_device = _resolve_pinned_device(device, qwen_encoder)
+    stub = _PinnedPipelineStub(
+        qwen_tokenizer=qwen_tokenizer,
+        qwen_encoder=qwen_encoder,
+        clip_tokenizer=clip_tokenizer,
+        clip_encoder=clip_encoder,
+        device=resolved_device,
+    )
+    return pipeline_cls.encode_prompt(
+        stub,
+        prompt,
+        negative_prompt,
+        do_classifier_free_guidance=do_classifier_free_guidance,
+        num_videos_per_prompt=num_videos_per_prompt,
+        prompt_embeds=prompt_embeds,
+        pooled_prompt_embeds=pooled_prompt_embeds,
+        prompt_attention_mask=prompt_attention_mask,
+        negative_prompt_embeds=negative_prompt_embeds,
+        negative_pooled_prompt_embeds=negative_pooled_prompt_embeds,
+        negative_prompt_attention_mask=negative_prompt_attention_mask,
+        max_sequence_length=max_sequence_length,
+        device=resolved_device,
+        dtype=dtype,
+    )
 
 
 def _assert_outputs_equal(
-    got: TextConditioningOutput,
-    want: TextConditioningOutput,
+    native: TextConditioningOutput,
+    pinned: tuple[Any, ...],
     *,
-    expect_tokens: bool | None = True,
+    expect_tokens: bool | None = None,
 ) -> None:
-    assert got.do_classifier_free_guidance == want.do_classifier_free_guidance
-    assert got.num_videos_per_prompt == want.num_videos_per_prompt
-    assert got.max_sequence_length == want.max_sequence_length
-    _assert_branch_equal(got.positive, want.positive, expect_tokens=expect_tokens)
-    if got.negative is None or want.negative is None:
-        assert got.negative is None and want.negative is None
-    else:
-        _assert_branch_equal(got.negative, want.negative, expect_tokens=expect_tokens)
-    got_tuple = got.as_encode_prompt_tuple()
-    want_tuple = want.as_encode_prompt_tuple()
-    for got_item, want_item in zip(got_tuple, want_tuple, strict=True):
+    del expect_tokens
+    got_tuple = native.as_encode_prompt_tuple()
+    assert len(got_tuple) == len(pinned) == 6
+    for got_item, want_item in zip(got_tuple, pinned, strict=True):
         if got_item is None or want_item is None:
             assert got_item is None and want_item is None
         elif got_item.is_floating_point():
@@ -377,11 +432,11 @@ def _encode_pair(
     padded_mask: bool = True,
     seed: int = 0,
     **kwargs: Any,
-) -> tuple[TextConditioningOutput, TextConditioningOutput, _Fakes, _Fakes]:
+) -> tuple[TextConditioningOutput, tuple[Any, ...], _Fakes, _Fakes]:
     native_fakes = _make_fakes(padded_mask=padded_mask, seed=seed)
     reference_fakes = _make_fakes(padded_mask=padded_mask, seed=seed)
     native = encode_text_conditioning(prompt, negative_prompt, **native_fakes.kwargs(), **kwargs)
-    reference = reference_encode_text_conditioning(
+    reference = _pinned_encode_text_conditioning(
         prompt, negative_prompt, **reference_fakes.kwargs(), **kwargs
     )
     return native, reference, native_fakes, reference_fakes
@@ -493,8 +548,6 @@ def test_unpadded_all_true_mask_returns_none():
     encode_tuple = native.as_encode_prompt_tuple()
     assert encode_tuple[2] is None
     assert encode_tuple[5] is None
-    assert torch.equal(native.positive.prompt_input_ids, reference.positive.prompt_input_ids)
-    assert torch.equal(native.negative.prompt_input_ids, reference.negative.prompt_input_ids)
 
 
 @pytest.mark.parametrize("negative_prompt", [None, "", []])
@@ -505,7 +558,6 @@ def test_default_negative_prompt_substitution(negative_prompt):
     assert native.negative is not None
     expected = (DEFAULT_NEGATIVE_PROMPT, DEFAULT_NEGATIVE_PROMPT)
     assert native.negative.prompts == expected
-    assert native.negative.prompts == reference.negative.prompts
     assert len(native_fakes.qwen_tokenizer.calls) == 2
     assert (
         native_fakes.qwen_tokenizer.calls[1]["text"]
@@ -513,29 +565,63 @@ def test_default_negative_prompt_substitution(negative_prompt):
     )
     assert native_fakes.clip_tokenizer.calls[1]["prompt"] == [DEFAULT_NEGATIVE_PROMPT] * 2
     assert torch.equal(native.negative.qwen_input_ids[0], native.negative.qwen_input_ids[1])
-    assert torch.equal(native.negative.prompt_input_ids, reference.negative.prompt_input_ids)
     assert not torch.equal(native.negative.qwen_input_ids[0], native.positive.qwen_input_ids[0])
+
+
+class _ProcessorShapedTokenizer:
+    def __init__(self, inner: _FakeQwenTokenizer) -> None:
+        self.tokenizer = inner
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.tokenizer(*args, **kwargs)
 
 
 def test_padding_side_is_recorded_and_non_right_qwen_padding_is_rejected():
     fakes = _make_fakes(seed=1)
     native = encode_prompt_branch(["a prompt"], **fakes.kwargs())
-    reference = reference_get_prompt_embeds(["a prompt"], **_make_fakes(seed=1).kwargs())
     assert native.qwen_padding_side == "right"
     assert native.clip_padding_side == "right"
-    assert reference.qwen_padding_side == "right"
-    assert reference.clip_padding_side == "right"
 
     left_fakes = _make_fakes(seed=1, qwen_padding_side="left")
     with pytest.raises(TextConditioningError, match="right padding"):
         encode_text_conditioning(["a prompt"], **left_fakes.kwargs())
-    with pytest.raises(TextConditioningError, match="right padding"):
-        reference_encode_text_conditioning(["a prompt"], **left_fakes.kwargs())
     assert _call_counts(left_fakes) == (0, 0, 0, 0)
 
     bad_side_fakes = _make_fakes(seed=1, qwen_padding_side="middle")
     with pytest.raises(TextConditioningError, match="'left' or 'right'"):
         encode_prompt_branch(["a prompt"], **bad_side_fakes.kwargs())
+
+    # Real Qwen2.5-VL exposes the setting on processor.tokenizer, not on the processor.
+    processor = _ProcessorShapedTokenizer(_FakeQwenTokenizer(padding_side="right"))
+    shaped = encode_text_conditioning(
+        ["a prompt"],
+        qwen_tokenizer=processor,
+        qwen_encoder=fakes.qwen_encoder,
+        clip_tokenizer=fakes.clip_tokenizer,
+        clip_encoder=fakes.clip_encoder,
+    )
+    assert shaped.positive.qwen_padding_side == "right"
+    assert shaped.positive.clip_padding_side == "right"
+
+    left_processor = _ProcessorShapedTokenizer(_FakeQwenTokenizer(padding_side="left"))
+    with pytest.raises(TextConditioningError, match="right padding"):
+        encode_text_conditioning(
+            ["a prompt"],
+            qwen_tokenizer=left_processor,
+            qwen_encoder=fakes.qwen_encoder,
+            clip_tokenizer=fakes.clip_tokenizer,
+            clip_encoder=fakes.clip_encoder,
+        )
+
+    unknown_processor = _ProcessorShapedTokenizer(_FakeQwenTokenizer(padding_side=None))
+    with pytest.raises(TextConditioningError, match="must be known"):
+        encode_text_conditioning(
+            ["a prompt"],
+            qwen_tokenizer=unknown_processor,
+            qwen_encoder=fakes.qwen_encoder,
+            clip_tokenizer=fakes.clip_tokenizer,
+            clip_encoder=fakes.clip_encoder,
+        )
 
     left_clip = encode_prompt_branch(
         ["a prompt"], **_make_fakes(seed=1, clip_padding_side="left").kwargs()
@@ -550,7 +636,6 @@ def test_list_with_empty_string_negative_prompt_is_not_replaced():
         _assert_outputs_equal(native, reference)
         assert native.negative is not None
         assert native.negative.prompts == expected
-        assert native.negative.prompts == reference.negative.prompts
         assert native_fakes.qwen_tokenizer.calls[1]["text"] == [
             PROMPT_TEMPLATE.format(item) for item in expected
         ]
@@ -619,7 +704,7 @@ def test_cfg_toggle_ignores_negative_prompt_and_skips_negative_encoding():
         do_classifier_free_guidance=False,
         **native_fakes.kwargs(),
     )
-    reference = reference_encode_text_conditioning(
+    reference = _pinned_encode_text_conditioning(
         prompts,
         ["ignored negative"],
         do_classifier_free_guidance=False,
@@ -754,10 +839,10 @@ def test_passthrough_embeddings_and_previous_outputs():
     native = encode_text_conditioning(
         prompts, negatives, **native_fakes.kwargs(), **passthrough_kwargs
     )
-    reference = reference_encode_text_conditioning(
+    reference = _pinned_encode_text_conditioning(
         prompts, negatives, **reference_fakes.kwargs(), **passthrough_kwargs
     )
-    _assert_outputs_equal(native, reference, expect_tokens=False)
+    _assert_outputs_equal(native, reference)
     assert _call_counts(native_fakes) == (0, 0, 0, 0)
     assert _call_counts(reference_fakes) == (0, 0, 0, 0)
     assert native.positive.prompts == (
@@ -799,10 +884,10 @@ def test_passthrough_one_side_still_encodes_other():
     native_fakes = _make_fakes(seed=31)
     reference_fakes = _make_fakes(seed=31)
     native = encode_text_conditioning(prompts, None, **native_fakes.kwargs(), **passthrough)
-    reference = reference_encode_text_conditioning(
+    reference = _pinned_encode_text_conditioning(
         prompts, None, **reference_fakes.kwargs(), **passthrough
     )
-    _assert_outputs_equal(native, reference, expect_tokens=None)
+    _assert_outputs_equal(native, reference)
     assert native.negative is not None
     assert native.negative.prompts == (DEFAULT_NEGATIVE_PROMPT,)
     # Positive was passed through; only the default negative branch was encoded.
@@ -909,21 +994,20 @@ def test_validation_rejects_malformed_inputs():
         )
     assert _call_counts(fakes) == (0, 0, 0, 0)
 
-    with pytest.raises(TextConditioningError, match="negative_prompt batch size"):
-        reference_encode_text_conditioning(["a", "b"], ["x", "y", "z"], **fakes.kwargs())
-
 
 class _StaticQwenTokenizer:
-    def __init__(self, output: Any) -> None:
+    def __init__(self, output: Any, *, padding_side: str | None = "right") -> None:
         self.output = output
+        self.padding_side = padding_side
 
     def __call__(self, **kwargs: Any) -> Any:
         return self.output
 
 
 class _StaticClipTokenizer:
-    def __init__(self, output: Any) -> None:
+    def __init__(self, output: Any, *, padding_side: str | None = "right") -> None:
         self.output = output
+        self.padding_side = padding_side
 
     def __call__(self, prompt: Any, **kwargs: Any) -> Any:
         return self.output
@@ -1057,22 +1141,31 @@ def test_malformed_tokenizer_and_encoder_outputs_raise_custom_error():
 class _RaisingCallable:
     def __init__(self, message: str) -> None:
         self.message = message
+        self.padding_side = "right"
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         raise RuntimeError(self.message)
 
 
-def test_reference_get_prompt_embeds_matches_native_branch():
+def test_pinned_get_prompt_embeds_matches_native_branch():
     prompts = ["branch parity prompt one", "branch parity two"]
     native_fakes = _make_fakes(seed=37)
     reference_fakes = _make_fakes(seed=37)
     native = encode_prompt_branch(prompts, **native_fakes.kwargs())
-    reference = reference_get_prompt_embeds(prompts, **reference_fakes.kwargs())
-    _assert_branch_equal(native, reference)
-    assert torch.equal(native.qwen_input_ids, reference.qwen_input_ids)
-    assert torch.equal(native.clip_input_ids, reference.clip_input_ids)
+    pinned_embeds, pinned_pooled, pinned_mask = _pinned_get_prompt_embeds(
+        prompts, **reference_fakes.kwargs()
+    )
+    assert native_fakes.qwen_tokenizer.calls == reference_fakes.qwen_tokenizer.calls
+    assert native_fakes.clip_tokenizer.calls == reference_fakes.clip_tokenizer.calls
+    _assert_tensors_close(native.prompt_embeds, pinned_embeds)
+    _assert_tensors_close(native.pooled_prompt_embeds, pinned_pooled)
     assert native.prompt_attention_mask is not None
-    assert torch.equal(native.prompt_attention_mask, reference.prompt_attention_mask)
+    assert pinned_mask is not None
+    assert torch.equal(native.prompt_attention_mask, pinned_mask)
+    assert native.qwen_input_ids is not None
+    assert native.clip_input_ids is not None
+    assert native.qwen_input_ids.shape[0] == 2
+    assert native.clip_input_ids.shape[0] == 2
 
 
 def test_negative_prompt_does_not_reuse_positive_token_ids():
@@ -1123,7 +1216,7 @@ def test_gpu_text_conditioning_matches_reference_when_available():
     native_fakes = _make_fakes(seed=43, device=device)
     reference_fakes = _make_fakes(seed=43, device=device)
     native = encode_text_conditioning(prompts, negatives, device=device, **native_fakes.kwargs())
-    reference = reference_encode_text_conditioning(
+    reference = _pinned_encode_text_conditioning(
         prompts, negatives, device=device, **reference_fakes.kwargs()
     )
     _assert_outputs_equal(native, reference)
@@ -1137,3 +1230,61 @@ def test_gpu_text_conditioning_matches_reference_when_available():
         assert branch.prompt_attention_mask.device == device
         assert branch.prompt_attention_mask.dtype == torch.bool
     assert native_fakes.qwen_encoder.calls[0]["input_ids"].device == torch.device("cpu")
+
+
+@pytest.mark.skipif(
+    not os.environ.get("KANDINSKY_LITE_RELEASE_DIR"),
+    reason="set KANDINSKY_LITE_RELEASE_DIR to a local copy of the released Lite pipeline",
+)
+def test_matches_pinned_pipeline_with_local_release_encoders():
+    if not torch.cuda.is_available():
+        pytest.skip("real released text encoders are validated on CUDA")
+    transformers = pytest.importorskip("transformers")
+    release_dir = Path(os.environ["KANDINSKY_LITE_RELEASE_DIR"])
+    if not release_dir.is_dir():
+        pytest.skip(f"release directory does not exist: {release_dir}")
+    device = torch.device("cuda", torch.cuda.current_device())
+    qwen_tokenizer = transformers.Qwen2_5_VLProcessor.from_pretrained(
+        release_dir / "tokenizer", local_files_only=True
+    )
+    qwen_encoder = (
+        transformers.Qwen2_5_VLForConditionalGeneration.from_pretrained(
+            release_dir / "text_encoder",
+            torch_dtype=torch.bfloat16,
+            local_files_only=True,
+        )
+        .to(device)
+        .eval()
+    )
+    clip_tokenizer = transformers.CLIPTokenizer.from_pretrained(
+        release_dir / "tokenizer_2", local_files_only=True
+    )
+    clip_encoder = (
+        transformers.CLIPTextModel.from_pretrained(
+            release_dir / "text_encoder_2",
+            torch_dtype=torch.bfloat16,
+            local_files_only=True,
+        )
+        .to(device)
+        .eval()
+    )
+    kwargs = {
+        "qwen_tokenizer": qwen_tokenizer,
+        "qwen_encoder": qwen_encoder,
+        "clip_tokenizer": clip_tokenizer,
+        "clip_encoder": clip_encoder,
+        "do_classifier_free_guidance": True,
+        "num_videos_per_prompt": 1,
+        "max_sequence_length": DEFAULT_MAX_SEQUENCE_LENGTH,
+        "device": device,
+        "dtype": torch.bfloat16,
+    }
+    prompts = ["a cat walking in a park", "a blue dog jumping over a fence"]
+    with torch.inference_mode():
+        native = encode_text_conditioning(prompts, None, **kwargs)
+        pinned = _pinned_encode_text_conditioning(prompts, None, **kwargs)
+    for got_item, want_item in zip(native.as_encode_prompt_tuple(), pinned, strict=True):
+        if got_item is None or want_item is None:
+            assert got_item is None and want_item is None
+        else:
+            assert torch.equal(got_item, want_item)
