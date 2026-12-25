@@ -20,16 +20,20 @@ calibration row checks its records here instead::
             output = dit(...)
     check = check_fp32_run(run.record)                  # for RunTensor(..., run.record.run_id, ...)
 
-Widen weights and inputs before the record begins: a cast from BF16 inside it is refused. Values
-that the released code rounds to BF16, such as the timesteps and the distill factors, must be
-rounded before they are widened. A record holds dtypes, not values, so the caller must check that.
+Widen weights and inputs before the record begins: a cast from BF16 inside it is refused. Only the
+timesteps and the distill factors are rounded to BF16 before they are widened. All other inputs are
+widened as recorded at the DiT, and the FP32 speech features stay as they are, although the released
+DiT rounds them inside. ``dit.float()`` does not widen adapters, because they are not submodules of
+the DiT. Call ``enable_lora_mix`` again, which widens the rounded factors and returns to step 0. A
+record holds dtypes, not values, so the caller must check all this.
 
 These checks do not see:
 
 - That the record belongs to the tensors, the trace or the weights. The run ID and the digest are
   the only link, so the caller takes both from the record of the same block.
-- Kernels that bypass the dispatcher, and work outside the recorded block. Exact counts in
-  ``required`` reveal a replaced FlashAttention call. ``check_vendor_attention`` reads the switches.
+- Kernels that bypass the dispatcher, and work outside the recorded block. For the official run,
+  exact counts in ``required`` reveal a replaced FlashAttention call. An FP32 run has no counts.
+  ``check_vendor_attention`` reads the switches.
 - A cast to BF16 whose result no later operator of the block reads, such as one of the output.
   ``propose`` and ``grade`` need FP32 tensors, but cannot see a rounded value in one.
 - That the two official runs had the same flags, autocast included. Compare ``record.flags``.
@@ -50,35 +54,43 @@ from .threshold_registry import Fp32RunCheck
 _ATTENTION = re.compile(r"(?!aten::|profiler::)|aten::(_softmax$|.*attention)")
 # TF32 rounds the inputs of FP32 products. PyTorch allows it for convolutions by default.
 _FP32_FLAGS = ("tf32", "cudnn_tf32", "float32_matmul_precision")
-_QUERIES = 512  # per chunk: 2.3 GiB of scores for the 37,440 keys of 32 heads
+_QUERIES = 512  # per chunk of fp32_attention
 
 
 def _check_record(record: RunRecord) -> set[str]:
-    """Refuse an edited or incomplete record, and return its attention routes."""
+    """Refuse an edited or incomplete record, or a failed attention call. Return its routes."""
     content = record.to_dict()
     digest = content.pop("digest")
     _require(digest == RunRecord.seal(**content).digest, "digest does not match the record")
     _require(bool(record.routes), "no operator was recorded")
-    complete = record.routes.keys() == record.dtypes.keys() and all(record.dtypes.values())
+    routes = {route.removesuffix("[failed]") for route in record.routes}
+    complete = routes == record.dtypes.keys() and all(record.dtypes.values())
     _require(complete, "dtypes and routes do not name the same operators")
     names = {*STRICT_FLAGS, "autocast", "torch_compile"}
     _require(record.flags.keys() == names, f"flags differ in {record.flags.keys() ^ names}")
     compiled = record.flags["torch_compile"]
     _require(compiled is False, f"flags.torch_compile is {compiled}, so operators can be hidden")
-    return {route for route in record.routes if _ATTENTION.match(route)}
+    attention = {route for route in routes if _ATTENTION.match(route)}
+    for route in sorted(attention):
+        _require(f"{route}[failed]" not in record.routes, f"a call of {route} raised in the run")
+    return attention
 
 
 def check_reference_run(record: RunRecord, profile_id: str, *, required: Mapping[str, int]) -> None:
     """Refuse an official run on another card or software, or with another attention route.
 
     ``required`` gives the exact call count of every FlashAttention route. The backward of the
-    released code is ``..._backward[nondeterministic]``. Flags are recorded and not refused.
+    released code is ``..._backward[nondeterministic]``. Flags are recorded and not refused,
+    except autocast to another dtype than FP32, which the released code does not use.
     """
     attention = _check_record(record)
     _require(record.profile_id == profile_id, f"profile_id is {record.profile_id!r}")
     profiles = load_profiles()
     _require(profile_id in profiles, f"profile {profile_id!r} is not registered")
     _require_equal("identity", record.identity, profiles[profile_id]["identity"])
+    autocast = record.flags["autocast"]
+    allowed = set(autocast.split("+")) <= {"none", "float32"}
+    _require(allowed, f"flags.autocast is {autocast!r}, but the released code has it in FP32 only")
     counted = bool(required) and min(required.values()) > 0
     _require(counted, "required must count the FlashAttention calls")
     approved = profiles[profile_id]["components"].get(record.component, {})
@@ -90,11 +102,13 @@ def check_reference_run(record: RunRecord, profile_id: str, *, required: Mapping
 
 
 def check_fp32_run(record: RunRecord) -> Fp32RunCheck:
-    """Refuse a run with a tensor below FP32 in any operator, or with TF32 allowed.
+    """Refuse a run with a tensor below FP32 in any operator, with TF32 allowed, or with another
+    attention than softmax over matrix products, such as PyTorch's memory-efficient kernel.
 
-    The result vouches for this record only. FP64 is accepted. The card is not checked.
+    The result vouches for this record only. FP64 is accepted. The profile, the component and the
+    card are not checked.
     """
-    _check_record(record)
+    attention = _check_record(record)
     for name in _FP32_FLAGS:
         _require_equal("flags", {name: record.flags[name]}, {name: STRICT_FLAGS[name]})
     seen = set()
@@ -104,6 +118,8 @@ def check_fp32_run(record: RunRecord) -> Fp32RunCheck:
         _require(not lower, f"{route} got {lower} inside the FP32 run")
         seen |= dtypes
     _require("float32" in seen, "no float32 tensor was recorded")
+    other = sorted(attention - {"aten::_softmax"})
+    _require(not other, f"{other} ran in the FP32 run, which needs fp32_attention")
     return Fp32RunCheck(run_id=record.run_id, record_sha256=record.digest, passed=True)
 
 
@@ -141,9 +157,10 @@ def fp32_attention(
 
     It takes the arguments that the pinned code passes, and no others. Queries are handled in
     chunks, and the backward computes the scores again, because a full-size call would keep
-    160 GiB of them. PyTorch's memory-efficient kernel is no replacement: on our
-    RTX PRO 6000 Blackwell with torch 2.7.1, at the DiT's 128 values per head, its FP32 output was
-    about 5 % away from FP64 in relative L2 and did not repeat.
+    160 GiB of them. On our RTX PRO 6000 Blackwell with torch 2.7.1 such a call peaked at 6.8 GiB,
+    and at 13.7 GiB with the backward, inputs included. PyTorch's memory-efficient kernel is no
+    replacement: there, at the DiT's 128 values per head, its FP32 output was about 5 % away from
+    FP64 in relative L2 and did not repeat.
     """
     if any(x.dtype != torch.float32 for x in (q, k, v)):
         raise ValueError(f"expected float32, got {q.dtype}, {k.dtype} and {v.dtype}")

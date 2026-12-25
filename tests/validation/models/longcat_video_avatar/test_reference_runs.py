@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from rl_engine.validation.models.longcat_video_avatar import strict_profile
 from rl_engine.validation.models.longcat_video_avatar.evidence_schema import CaptureProfile
@@ -133,6 +134,31 @@ def test_broken_records_are_refused(make, check):
             check(make(flags={k: v for k, v in good.flags.items() if k != name}))
 
 
+@pytest.mark.parametrize(
+    "make, check",
+    [
+        (make_record, lambda record: check_official(record)),
+        (make_fp32_record, check_fp32_run),
+        (make_record, lambda record: check_trace(record, make_trace_profile())),
+    ],
+)
+def test_failed_attention_is_refused(make, check):
+    """The recorder counts a call that raised as ``<route>[failed]``, and keeps its dtypes."""
+    good = make()
+    for route in (FORWARD, BACKWARD, "aten::_softmax", "xformers::attention"):
+        for succeeded in (0, 3):  # a second try does not repair the run
+            routes = {**good.routes, route: succeeded, f"{route}[failed]": 1}
+            routes = {name: count for name, count in routes.items() if count}
+            dtypes = {**good.dtypes, route: ["float32"]}
+            with refused(f"a call of {route} raised"):
+                check(make(routes=routes, dtypes=dtypes))
+    # Another operator may fail, as in check_strict_run. Its dtypes must still be there.
+    routes = {**good.routes, "aten::add[failed]": 1}
+    check(make(routes=routes, dtypes={**good.dtypes, "aten::add": ["float32"]}))
+    with refused("dtypes"):
+        check(make(routes=routes))
+
+
 # --- The official run ---
 
 
@@ -150,6 +176,16 @@ def test_official_run_keeps_the_vendor_flags():
     # The strict check of a native run refuses the same record.
     with refused("flags"):
         check_strict_run(record, PROFILE, "dit", required=REQUIRED)
+
+
+def test_official_run_has_no_other_autocast():
+    """The pinned model switches on autocast for FP32 only."""
+    flags = make_record().flags
+    for value in ("none", "float32", "float32+none"):
+        check_official(make_record(flags={**flags, "autocast": value}))
+    for value in ("bfloat16", "bfloat16+none", "bfloat16+float32+none", "float16", ""):
+        with refused(f"flags.autocast is {value!r}"):
+            check_official(make_record(flags={**flags, "autocast": value}))
 
 
 @pytest.mark.parametrize("name", list(load_profiles()[PROFILE]["identity"]))
@@ -235,6 +271,23 @@ def test_fp32_run_has_no_lower_precision():
         check_fp32_run(make_fp32_record(routes={"aten::add": 1}, dtypes={"aten::add": ["float64"]}))
     with refused("got"):
         check_fp32_run(make_record(flags=good.flags))
+
+
+def test_fp32_run_has_no_other_attention():
+    """PyTorch's kernels take FP32, but one of them is not accurate. FlashAttention takes none."""
+    good = make_fp32_record()
+    check_fp32_run(make_fp32_record(**with_route(good, "aten::_softmax", "float32")))
+    for route in (
+        "aten::_scaled_dot_product_efficient_attention",
+        "aten::_scaled_dot_product_flash_attention",
+        "aten::_scaled_dot_product_fused_attention_overrideable",
+        "aten::_efficient_attention_backward",
+        "xformers::efficient_attention_forward_cutlass",
+        FORWARD,
+        VARLEN,
+    ):
+        with refused(f"['{route}'] ran in the FP32 run"):
+            check_fp32_run(make_fp32_record(**with_route(good, route, "float32")))
 
 
 def test_fp32_run_has_no_reduced_products():
@@ -392,6 +445,18 @@ def test_fp32_attention_varlen_matches_fp64(device):
     )
 
 
+class LargestTensor(TorchDispatchMode):
+    """The size of the largest tensor that an operator returned."""
+
+    nbytes = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        output = func(*args, **(kwargs or {}))
+        if isinstance(output, torch.Tensor):
+            self.nbytes = max(self.nbytes, output.nbytes)
+        return output
+
+
 def test_fp32_attention_does_not_keep_the_scores():
     """A full-size call would need 160 GiB for them, so the backward computes them again."""
     q, k, v = (x.requires_grad_() for x in sample((1, 1100), (1, 400), (1, 400)))
@@ -399,8 +464,11 @@ def test_fp32_attention_does_not_keep_the_scores():
     with torch.autograd.graph.saved_tensors_hooks(
         lambda x: kept.append(x.nbytes) or x, lambda x: x
     ):
-        fp32_attention(q, k, v)
-    assert max(kept) < 512 * 400 * HEADS * 4  # the scores of one chunk
+        with LargestTensor() as largest:
+            fp32_attention(q, k, v).sum().backward()
+    one_chunk = 512 * 400 * HEADS * 4
+    assert max(kept) < one_chunk
+    assert largest.nbytes == one_chunk  # never the scores of all 1100 queries
 
 
 def test_fp32_attention_rejects_wrong_inputs():
@@ -489,6 +557,14 @@ def test_recorder_shows_a_cast_inside_the_fp32_run(cpu_profile):
     ):
         with refused("got"):
             check_fp32_run(recorded(call)[1])
+
+    def second_try():
+        with pytest.raises(IndexError):
+            torch.softmax(x, dim=9)
+        return fp32_attention(x, x, x)
+
+    with refused("a call of aten::_softmax raised"):
+        check_fp32_run(recorded(second_try)[1])
     leaf = x.clone().requires_grad_()
     record = recorded(lambda: fp32_attention(leaf, leaf, leaf).sum().backward())[1]
     check_fp32_run(record)
