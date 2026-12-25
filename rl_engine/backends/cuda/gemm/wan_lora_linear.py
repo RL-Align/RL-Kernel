@@ -6,7 +6,18 @@ Contract ``wan-lora-linear-v1``:
 - ``y = round(x W^T + bias + scale * ((x A^T) B^T))`` with FP32 accumulation
   and a single cast to ``out_dtype`` (BF16 default, or FP32).
 - ``scale`` is strictly applied **once** in FP32 after ``(x A^T) B^T`` (never
-  folded into a BF16 factor on one side).
+  folded into a BF16 factor on one side; differs from vLLM-Omni's load-time
+  fold into ``B`` so rows 18/19 bind one explicit contract).
+- Factor & gradient rounding points:
+  - When ``lora_a``/``lora_b`` are FP32 (optimizer state), ``d_a`` and ``d_b``
+    are computed via IEEE FP32 ``triton_ieee_gemm`` and returned unrounded in
+    FP32; when BF16 factors are passed, PyTorch autograd requires gradients in
+    the parameter dtype, so ``d_a``/``d_b`` are cast once to BF16 at return.
+  - All FP32 ``triton_ieee_gemm`` calls widen operands before launch for
+    SM100 TF32 safety (PR #1334).
+  - For ``wan_lora_ffn_up_gelu``, the LoRA term is added to the FP32 base
+    projection **before** tanh-GELU and cast once to ``out_dtype`` (no premature
+    BF16 round between base projection and LoRA add).
 - Base GEMM + optional bias uses Row 07's ``wan_token_linear.gemm`` (``quack``
   on SM90/SM100 or fixed-order Triton).
 - ``fused_base_plus_lora`` computes ``base_fp32 + scale * (z @ B^T)`` (and

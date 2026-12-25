@@ -145,6 +145,15 @@ def test_lora_ffn_up_gelu_and_zero_b_exact_base(m: int, k: int, n: int, gemm: st
     y_base = wtl.wan_token_linear(x0, w0, bias0)
     assert torch.equal(_bits(y_lora_zero), _bits(y_base))
 
+    # Zero-B FFN-up+GELU matches merged Row 08's wan_ffn_up_gelu (no premature BF16 round).
+    from rl_engine.backends.cuda.gemm.wan_ffn_up_gelu import wan_ffn_up_gelu
+
+    y_ffn_lora_zero = wll.wan_lora_ffn_up_gelu(
+        x0, w0, a0, b_zero, NON_POW2_SCALE, bias0, out_dtype=torch.float32, gemm=gemm
+    )
+    y_ffn_base = wan_ffn_up_gelu(x0, w0, bias0, out_dtype=torch.float32)
+    torch.testing.assert_close(y_ffn_lora_zero, y_ffn_base, **WS1_RED_FP32)
+
     # wan_lora_ffn_up_gelu matches FP32 reference on pre-rounding output and gradients.
     x_ref = x0.detach().float().requires_grad_(True)
     a_ref = a0.detach().float().requires_grad_(True)
