@@ -65,6 +65,7 @@ FLAGS = {
     "cudnn_deterministic": True,
     "cudnn_benchmark": False,
     "cublas_workspace_config": ":4096:8",
+    "nvidia_tf32_override": "unset",
 }
 MEMORY = {
     "rank": 0,
@@ -216,6 +217,7 @@ def test_unapproved_route_is_named():
     for route in (
         "aten::_scaled_dot_product_attention_math",
         "aten::_scaled_dot_product_flash_attention",
+        "aten::_transformer_encoder_layer_fwd",
         "aten::bmm",
         "aten::baddbmm",
         "aten::addmv",
@@ -344,6 +346,7 @@ def test_memory_belongs_to_its_rank(monkeypatch):
 @pytest.fixture
 def cpu_profile(entries, monkeypatch):
     monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    monkeypatch.delenv("NVIDIA_TF32_OVERRIDE", raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(strict_profile, "_read_memory", lambda: dict(MEMORY))
     components = {"dit": {route: DIT[route] for route in ("aten::mm", "aten::addmm")}}
@@ -641,6 +644,11 @@ def test_environment_sets_checks_and_restores(cpu_profile, entries, monkeypatch)
             with refused("cublas_workspace_config"), strict_environment("cpu"):
                 pass
             assert {**read_flags(), "cublas_workspace_config": ":4096:8"} == outside
+        monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        monkeypatch.setenv("NVIDIA_TF32_OVERRIDE", "1")
+        with refused("nvidia_tf32_override is '1'"), strict_environment("cpu"):
+            pass
+        assert read_flags() == {**outside, "nvidia_tf32_override": "1"}
     finally:
         torch.set_float32_matmul_precision(before["float32_matmul_precision"])
         torch.backends.cudnn.benchmark = before["cudnn_benchmark"]
@@ -726,8 +734,8 @@ def test_record_reads_the_runtime(card):
     del freed  # a peak before the run, which the record must not include
     record = run_card(card, lambda: backward(flash_attention(q, k, v)), {FORWARD: 1, BACKWARD: 1})
     smi = ["nvidia-smi", "--query-gpu=driver_version,name", "--format=csv,noheader"]
-    line = subprocess.run(smi, capture_output=True, text=True, check=True).stdout.splitlines()[0]
-    assert (record.identity["driver"], record.identity["device_name"]) == tuple(line.split(", "))
+    cards = subprocess.run(smi, capture_output=True, text=True, check=True).stdout.splitlines()
+    assert f"{record.identity['driver']}, {record.identity['device_name']}" in cards
     assert record.identity["torch_version"] == torch.__version__
     assert record.identity["flash_attn_version"] == importlib.metadata.version("flash-attn")
     assert record.dtypes[FORWARD] == ["bfloat16"]
