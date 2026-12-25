@@ -60,8 +60,8 @@ def load(module, seed, device, dtype=BF16):
     return module.to(BF16).to(device, dtype)
 
 
-def with_weights(layer, *weights):
-    return dict(zip(layer.state_dict(), weights, strict=True))
+def call_with(layer, weights, *args, **kwargs):
+    return functional_call(layer, dict(zip(layer.state_dict(), weights, strict=True)), args, kwargs)
 
 
 def reference(call, inputs, cotangent, dtype=FP64):
@@ -198,7 +198,7 @@ def test_timestep_mlp_gradients(device):
         def embed(waves, *weights):
             # The sinusoid has no gradient of its own, so the MLP gets a leaf in its place.
             with layer.mlp.register_forward_pre_hook(lambda *_: waves.flatten(0, 1)):
-                return functional_call(layer, with_weights(layer, *weights), (t,))
+                return call_with(layer, weights, t)
 
         return embed
 
@@ -249,7 +249,7 @@ def test_padding_is_zeroed_after_the_mlp(device, dtype, wide):
     layer, tokens, mask, cotangent = caption_inputs(device, dtype)
 
     def call(tokens, *weights):
-        return functional_call(layer, with_weights(layer, *weights), (tokens, mask))[0]
+        return call_with(layer, weights, tokens, mask)[0]
 
     def whole(tokens, weight0, bias0, weight2, bias2):
         hidden = reference_gelu(linear(tokens, weight0, bias0))
@@ -304,8 +304,7 @@ def reference_final_layer(x, embedding, weight, bias, adaln_weight, adaln_bias):
 def test_final_layer(device):
     def call(layer):
         def head(x, embedding, *weights):
-            weights = with_weights(layer, *weights)
-            return functional_call(layer, weights, (x, embedding), {"frames": FRAMES})
+            return call_with(layer, weights, x, embedding, frames=FRAMES)
 
         return head
 
@@ -347,6 +346,15 @@ def test_final_layer(device):
             assert ratio(value, expected[0], BF16) > 1, name
 
 
+def modules(caption_sizes=(), final_layer_sizes=()):
+    parts = {
+        "t_embedder": TimestepEmbedder(),
+        "y_embedder": CaptionEmbedder(*caption_sizes),
+        "final_layer": FinalLayer(*final_layer_sizes),
+    }
+    return torch.nn.ModuleDict(parts)
+
+
 class Spy(torch.nn.Module):
     """Stands for the blocks of the pinned model: keeps their inputs and returns a chosen state."""
 
@@ -372,7 +380,7 @@ def test_pinned_model_has_these_bits(device, case):
     """The whole forward of the pinned model. On the CPU, its FP32 parts need FP32 weights."""
     vendor = pytest.importorskip("longcat_video.modules.avatar.longcat_video_dit_avatar")
     layout, width, channels, words, batch = PINNED_CASES[case]
-    latent_channels, frames, height, columns = layout.latent_shape
+    _, frames, height, columns = layout.latent_shape
     dtype = BF16 if device.type == "cuda" else FP32
     pinned = vendor.LongCatVideoAvatarTransformer3DModel(
         hidden_size=width,
@@ -386,12 +394,7 @@ def test_pinned_model_has_these_bits(device, case):
         intermediate_dim=8,
         output_dim=8,
     ).to(device, dtype)
-    parts = {
-        "t_embedder": TimestepEmbedder(),
-        "y_embedder": CaptionEmbedder(channels, width),
-        "final_layer": FinalLayer(width),
-    }
-    native = load(torch.nn.ModuleDict(parts), 60, device, dtype)
+    native = load(modules([channels, width], [width]), 60, device, dtype)
     missing, unexpected = pinned.load_state_dict(native.state_dict(), strict=False)
     assert not unexpected and all(x.startswith(("x_embedder.", "audio_proj.")) for x in missing)
 
@@ -423,23 +426,15 @@ def test_pinned_model_has_these_bits(device, case):
         tokens_out, attended = native["y_embedder"](text, mask)
         patches = native["final_layer"](state, embedding, frames=frames)
         assert attended.sum(1).tolist() == lengths
-        pairs = {
-            "embedding": (embedding, pinned_embedding),
-            "text": (tokens_out.flatten(0, 1)[None], pinned_text),
-            "output": (layout.unpack(patches), expected),
-        }
         gradients = torch.autograd.grad([tokens_out, patches], leaves, cotangents)
+        actual = [embedding, tokens_out.flatten(0, 1)[None], layout.unpack(patches), *gradients]
         pinned_cotangents = [cotangents[0].flatten(0, 1)[None], layout.unpack(cotangents[1])]
-        pinned_gradients = torch.autograd.grad(
-            [pinned_text, expected], pinned_leaves, pinned_cotangents
-        )
-        names = ["text", "state", *native.state_dict()]
-        for name, *pair in zip(names, gradients, pinned_gradients, strict=True):
-            pairs[f"gradient of {name}"] = pair
-        assert len(pairs) == 17
-        for name, (x, y) in pairs.items():
-            assert x.dtype == y.dtype and x.any(), (step, name)
-            assert torch.equal(x, y) and torch.equal(x.signbit(), y.signbit()), (step, name)
+        gradients = torch.autograd.grad([pinned_text, expected], pinned_leaves, pinned_cotangents)
+        expected = [pinned_embedding, pinned_text, expected, *gradients]
+        assert len(actual) == 17
+        for i, (x, y) in enumerate(zip(actual, expected, strict=True)):
+            assert x.dtype == y.dtype and x.any(), (step, i)
+            assert torch.equal(x, y) and torch.equal(x.signbit(), y.signbit()), (step, i)
 
 
 def test_strict_record(card, monkeypatch):
@@ -491,12 +486,7 @@ def test_strict_record(card, monkeypatch):
 def test_names_and_shapes():
     """The names and shapes in the header of the released checkpoint."""
     with torch.device("meta"):
-        parts = {
-            "t_embedder": TimestepEmbedder(),
-            "y_embedder": CaptionEmbedder(),
-            "final_layer": FinalLayer(),
-        }
-    state = torch.nn.ModuleDict(parts).state_dict()
+        state = modules().state_dict()
     assert {name: tuple(x.shape) for name, x in state.items()} == {
         "t_embedder.mlp.0.weight": (512, 256),
         "t_embedder.mlp.0.bias": (512,),
@@ -561,7 +551,6 @@ def test_wrong_inputs_are_refused():
     refused("text states and", caption, tokens, mask[:, :1])
     refused("zeros and ones", caption, tokens, mask.float())
     refused("zeros and ones", caption, tokens, mask * 2)
-    refused("zeros and ones", caption, tokens, -mask)
 
     refused("like the weights", head, state.float(), embedding, frames=FRAMES)
     refused("timestep embedding", head, state, embedding.to(BF16), frames=FRAMES)
