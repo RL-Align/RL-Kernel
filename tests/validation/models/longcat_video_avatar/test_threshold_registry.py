@@ -342,6 +342,7 @@ def test_calibration_needs_three_runs():
         ((first, again, renamed[0]), "run_id"),
         ((first, again, renamed[1]), "run_id"),
         ((first, replace(again, tensor=first.tensor), fp32), "same tensor"),
+        ((first, replace(again, tensor=first.tensor.detach()), fp32), "same tensor"),
         ((first, replace(again, tensor=again.tensor.float()), fp32), "dtype"),
         ((first, again, replace(fp32, fp32_check=None)), "check_fp32_run"),
         ((first, again, replace(fp32, tensor=fp32.tensor.to(BF16))), "float32"),

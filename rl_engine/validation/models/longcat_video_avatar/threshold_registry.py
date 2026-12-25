@@ -15,8 +15,9 @@ has its module name as the block, such as ``final_layer``. To add or change a li
    another digest than the PR shows.
 
 The digest is no signature. Whether the link is an approval, and whether a hand-edited file got a
-new digest, is for the review of the JSON file. IDs and digests are taken as given: the calling row
-reads them from its sealed manifests and checked run records. Those must also show that the runs
+new digest, is for the review of the JSON file. IDs, digests and the names of stream and block are
+taken as given: a tensor named after another block gets that block's limit. The calling row
+reads them from its sealed manifests, traces and run records. Those must also show that the runs
 had the same weights, adapter phase, code revision, card and versions.
 
 A module checked alone is an operator check (rule 1), not an entry. Whisper on one waveform has
@@ -221,7 +222,7 @@ def _check_runs(label: str, first: RunTensor, second: RunTensor, fp32: RunTensor
         _require(fp32.tensor.dtype == torch.float32, f"{label}: the FP32 run needs torch.float32")
     distinct = len({run.run_id for run in runs}) == len(runs)
     _require(distinct, f"{label}: two tensors have the same run_id")
-    distinct = len({id(run.tensor) for run in runs}) == len(runs)
+    distinct = len({run.tensor.data_ptr() for run in runs}) == len(runs)  # finds views too
     _require(distinct, f"{label}: two runs hold the same tensor")
     for name in ("case_id", "input_sha256"):
         same = len({getattr(run, name) for run in runs}) == 1
