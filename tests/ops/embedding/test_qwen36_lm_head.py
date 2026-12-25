@@ -21,6 +21,7 @@ from rl_engine.ops.embedding.canonical_lm_head import (
     canonical_cuda_lm_head_fp32,
     canonical_row_lm_head,
 )
+from rl_engine.ops.gemm.canonical_linear import canonical_linear_fp32
 from rl_engine.reference.gemm.det_gemm import DetGemmTreeReferenceOp
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -28,6 +29,8 @@ MODEL = json.loads((ROOT / "configs/models/qwen3_6_35b_a3b.json").read_text())["
     "config_fingerprint"
 ]
 V, H = MODEL["vocab_size"], MODEL["hidden_size"]
+# Megatron rounds to 128 * TP. V + 8 separately exercises an unaligned TP8 leaf.
+TP8_PADDED_V = ((V + 1023) // 1024) * 1024
 WS1 = json.loads((ROOT / "rl_engine/contracts/profiles/precision/ws1.json").read_text())[
     "judgments"
 ]
@@ -85,12 +88,13 @@ def canonical(backend, x, w, ids, parameter_id="lm_head"):
         ids,
         parameter_id=parameter_id,
         forward_op=TritonLMHeadOp().forward_fp32,
-        matmul_op=TritonDetGemmOp().forward_accum_fp32,
+        matmul_op=TritonLMHeadOp.matmul_fp32,
     )
 
 
 def test_manifest():
     assert (V, H, MODEL["tie_word_embeddings"]) == (248320, 2048, False)
+    assert TP8_PADDED_V == 248832
 
 
 def test_validation(monkeypatch):
@@ -352,6 +356,41 @@ def test_fp32_store_arithmetic():
 
 
 @HOPPER
+def test_triton_compensation_is_local_to_lm_head():
+    # Place one term in each K tile. The original linear path loses the unit
+    # at the second tile, while the LM head preserves it across cancellation.
+    x = torch.ones((1, 96), device="cuda", dtype=BF16)
+    w = torch.zeros_like(x)
+    w[0, 0], w[0, 32], w[0, 64] = 2**24, 1, -(2**24)
+    with canonical_backward_session():
+        linear = canonical_linear_fp32(
+            x, w, keys(1, "cuda"), parameter_id="q_proj", family="triton"
+        )
+    assert linear.item() == 0
+    assert TritonDetGemmOp().forward_accum_fp32(x, w.t()).item() == 0
+    assert TritonLMHeadOp().forward_fp32(x, w).item() == 1
+
+
+@HOPPER
+@pytest.mark.parametrize("use_canonical", (False, True))
+def test_triton_lm_head_compensates_both_gradients(use_canonical):
+    x = torch.zeros((96, 16), device="cuda", dtype=BF16)
+    x[0], x[32], x[64] = 2**24, 1, -(2**24)
+    w = x.clone().requires_grad_()
+    x.requires_grad_()
+    with canonical_backward_session() as session:
+        y = (
+            canonical("triton", x, w, keys(len(x), "cuda"))
+            if use_canonical
+            else TritonLMHeadOp().forward_fp32(x, w)
+        )
+        dx, dw = torch.autograd.grad(y, (x, w), torch.ones_like(y))
+        session.validate_complete()
+    bits(dx, torch.ones_like(x))
+    bits(dw, torch.ones_like(w))
+
+
+@HOPPER
 @pytest.mark.parametrize("v", (8191, 8192, 31040), ids=lambda v: f"v{v}")
 def test_qwen36_triton_bf16_dw(v):
     torch.manual_seed(64217)
@@ -459,7 +498,7 @@ def layout(dy, w, tp):
 @HOPPER
 @pytest.mark.parametrize("seed", (64217, 64218, 64219), ids=lambda s: f"seed{s}")
 @pytest.mark.parametrize("tp", (1, 2, 4, 8), ids=lambda t: f"tp{t}")
-@pytest.mark.parametrize("v", (248320, 248328), ids=lambda v: f"v{v}")
+@pytest.mark.parametrize("v", (V, V + 8, TP8_PADDED_V), ids=lambda v: f"v{v}")
 def test_qwen36_canonical_tp_dgrad(v, tp, seed, sm90_tp):
     torch.manual_seed(seed)
     dy, w = rand(1, v), rand(v, H).mul_(0.02)
@@ -544,7 +583,7 @@ def test_canonical_weight_gradient(backend):
 
 
 @HOPPER
-@pytest.mark.parametrize("v", (97, 31040, 31057, 62080, 124160, 248320, 248328))
+@pytest.mark.parametrize("v", (97, 31040, 31057, 62080, 124160, V, V + 8, TP8_PADDED_V))
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_standalone_accuracy(backend, v):
     torch.manual_seed(64217)
@@ -611,6 +650,41 @@ def test_missing_backward_symbol(monkeypatch):
     x = torch.zeros(2, 3, dtype=BF16, requires_grad=True)
     with pytest.raises(RuntimeError, match="det_gemm_rowwise_fwd_fp32"):
         sm90.SM90LMHeadOp().forward_fp32(x, x.detach()).sum().backward()
+
+
+@pytest.mark.parametrize("mode", (None, "strict", "audit", "auto"))
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_legacy_bf16_backward_requires_auto_mode(monkeypatch, mode, entry):
+    if mode is None:
+        monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
+    else:
+        monkeypatch.setenv("RL_KERNEL_MODE", mode)
+
+    class LegacyExtension:
+        @staticmethod
+        def lm_head_sm90_forward(x, w, bias):
+            return x.new_zeros((len(x), len(w)))
+
+        @staticmethod
+        def lm_head_sm90_forward_fp32(x, w, bias):
+            return x.new_zeros((len(x), len(w)), dtype=torch.float32)
+
+        det_gemm_fwd = Mock(side_effect=lambda a, b: a.new_zeros((len(a), b.shape[1])))
+
+    monkeypatch.setattr(sm90, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(sm90, "_C", LegacyExtension)
+    monkeypatch.setattr(sm90.SM90LMHeadOp, "_can_use_sm90", staticmethod(lambda *args: True))
+    x = torch.zeros(2, 3, dtype=BF16, requires_grad=True)
+    w = torch.zeros(5, 3, dtype=BF16, requires_grad=True)
+    y = getattr(sm90.SM90LMHeadOp(), entry)(x, w)
+    if mode == "auto" and entry == "forward":
+        y.sum().backward()
+        assert LegacyExtension.det_gemm_fwd.call_count == 2
+        assert snapshot_backward_runtime()["lm_head"]["kernel_ids"] == ["rl_engine._C.det_gemm_fwd"]
+    else:
+        with pytest.raises(RuntimeError, match="det_gemm_rowwise_fwd_fp32"):
+            y.sum().backward()
+        LegacyExtension.det_gemm_fwd.assert_not_called()
 
 
 @HOPPER

@@ -694,6 +694,7 @@ if _TRITON_AVAILABLE:
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
         PROMOTE_INPUTS: tl.constexpr,
+        COMPENSATE: tl.constexpr,
     ):
         # One program = one output tile, walks the whole K in fixed order.
         # No split-K -> K-accumulation order independent of M -> batch-invariant.
@@ -704,7 +705,8 @@ if _TRITON_AVAILABLE:
         a_ptrs = a_ptr + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
         b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        comp = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        if COMPENSATE:
+            comp = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         for k in range(0, tl.cdiv(K, BLOCK_K)):
             k_rem = K - k * BLOCK_K
             a_mask = (offs_m[:, None] < M) & (offs_k[None, :] < k_rem)
@@ -714,26 +716,32 @@ if _TRITON_AVAILABLE:
             if PROMOTE_INPUTS:
                 a = a.to(tl.float32)
                 b = b.to(tl.float32)
-            partial = tl.dot(a, b, allow_tf32=False)
-            # Neumaier / FastTwoSum avoids intermediate overflow near FLT_MAX.
-            s = acc + partial
-            # A non-finite sum has no rounding residual.
-            finite_s = (s - s) == 0.0
-            acc_larger = tl.abs(acc) >= tl.abs(partial)
-            err = tl.where(acc_larger, (acc - s) + partial, (partial - s) + acc)
-            comp = comp + tl.where(finite_s, err, 0.0)
-            acc = s
+            if COMPENSATE:
+                partial = tl.dot(a, b, allow_tf32=False)
+                # Neumaier / FastTwoSum avoids intermediate overflow near FLT_MAX.
+                s = acc + partial
+                # A non-finite sum has no rounding residual.
+                finite_s = (s - s) == 0.0
+                acc_larger = tl.abs(acc) >= tl.abs(partial)
+                err = tl.where(acc_larger, (acc - s) + partial, (partial - s) + acc)
+                comp = comp + tl.where(finite_s, err, 0.0)
+                acc = s
+            else:
+                acc += tl.dot(a, b, allow_tf32=False)
             a_ptrs += BLOCK_K * tl.cast(stride_ak, tl.int64)
             b_ptrs += BLOCK_K * tl.cast(stride_bk, tl.int64)
-        finite_acc = (acc - acc) == 0.0
-        total = tl.where(finite_acc, acc + comp, acc)
-        c = total.to(c_ptr.dtype.element_ty)
+        if COMPENSATE:
+            finite_acc = (acc - acc) == 0.0
+            acc = tl.where(finite_acc, acc + comp, acc)
+        c = acc.to(c_ptr.dtype.element_ty)
         c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         tl.store(c_ptrs, c, mask=mask)
 
 
-def _triton_gemm_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def _triton_gemm_fp32(
+    a: torch.Tensor, b: torch.Tensor, *, compensate: bool = False
+) -> torch.Tensor:
     M, K = a.shape
     _, N = b.shape
     c = torch.empty((M, N), device=a.device, dtype=torch.float32)
@@ -741,6 +749,10 @@ def _triton_gemm_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return c
     if K == 0:
         return c.zero_()
+    # Preserve the original layout and compiler defaults for canonical linear
+    # and ROCm. The LM head reads transposed views and needs separate FP32 adds.
+    if not compensate:
+        a, b = a.contiguous(), b.contiguous()
     grid = (triton.cdiv(M, _BLOCK_M), triton.cdiv(N, _BLOCK_N))
     _det_gemm_fp32_kernel[grid](
         a,
@@ -760,7 +772,8 @@ def _triton_gemm_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         BLOCK_K=_BLOCK_K,
         # Preserve FP32 dot accuracy even when both operands are BF16.
         PROMOTE_INPUTS=True,
-        enable_fp_fusion=False,
+        COMPENSATE=compensate,
+        **({"enable_fp_fusion": False} if compensate else {}),
     )
     return c
 
@@ -770,13 +783,16 @@ def _triton_gemm(
     b: torch.Tensor,
     *,
     output_dtype: torch.dtype | None = None,
+    compensate: bool = False,
 ) -> torch.Tensor:
     """Compatibility entry point for canonical Triton linear operators."""
 
+    if output_dtype == torch.float32:
+        return _triton_gemm_fp32(a, b, compensate=compensate)
+    if compensate:
+        raise ValueError("compensated GEMM requires FP32 output")
     if output_dtype is None or output_dtype == torch.bfloat16:
         return _triton_tree_gemm(a, b)
-    if output_dtype == torch.float32:
-        return _triton_gemm_fp32(a, b)
     raise TypeError(f"unsupported deterministic Triton GEMM output dtype: {output_dtype}")
 
 

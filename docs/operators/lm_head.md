@@ -15,6 +15,10 @@ HF `nn.Linear` `[out, in]` convention. It is independent from the embedding tabl
 
 Qwen3.6-35B-A3B uses `[vocab=248320, hidden=2048]` in `bfloat16`, with
 `tie_word_embeddings=false` and `bias=None`.
+With Megatron vocabulary padding enabled and a multiple of `128 * TP`, TP8
+rounds this vocabulary to 248832 (31104 rows per leaf). The tests also use
+248328 as a synthetic boundary case. Its 31041 rows per leaf require independent
+zero padding to 31072 for the SM90 canonical input gradient.
 
 ## Entry Point
 
@@ -41,7 +45,7 @@ The op exposes the WS1 dual-path contract:
 | --- | --- | --- | --- |
 | PyTorch fallback | `NativeLMHeadOp` | None | Fixed-K, row-wise fp32 ground-truth reference and native fallback on CPU and GPU. |
 | CUDA SM90 (H200/Hopper) | `SM90LMHeadOp` | `_C.lm_head_sm90_forward` / `_C.lm_head_sm90_forward_fp32` | Single-card batch-invariant forward with 16×16×16 BF16 WMMA tiles for BF16 hidden and weight with `H % 16 == 0`, or scalar `Dot2` for fp16, fp32, or non-16-aligned `H`. Both paths use Neumaier/FastTwoSum FP32 compensation and a 64-bit grid-stride launch without an `INT_MAX` work limit or Split-K. Backward uses `_C.det_gemm_rowwise_fwd_fp32` for `dX` and `dW`, preserves FP32 `dY` in `forward_fp32()` backward, and uses `lm_head_bias_gradient` for deterministic pairwise FP32 bias reduction on device. |
-| Shared Triton (Hopper H200 validated) | `TritonLMHeadOp` | `rl_engine.backends.shared.triton.embedding.lm_head` | Batch-invariant BF16-input forward with bf16 or fp32 output. Forward and backward use `_triton_gemm(..., output_dtype=torch.float32)` with `PROMOTE_INPUTS=True`, 64-bit stride addressing, and Neumaier/FastTwoSum FP32 compensation. Backward preserves FP32 `dY` from `forward_fp32()` and uses `lm_head_bias_gradient` for bias. |
+| Shared Triton (Hopper) | `TritonLMHeadOp` | `rl_engine.backends.shared.triton.embedding.lm_head` | Batch-invariant BF16-input forward with bf16 or fp32 output. The LM head opts into compensated FP32 accumulation for logits and gradients with 64-bit stride addressing. Backward preserves FP32 `dY` from `forward_fp32()` and uses `lm_head_bias_gradient` for bias. |
 | Ascend NPU | `AscendLMHeadOp` | `_C_npu.lm_head_ascend` | Single-card batch-invariant forward with one output element per block iteration and full K reduction in fp32 over a fixed tile order. Backward uses the fp32 VJP formula. |
 | ROCm | `NativeLMHeadOp` | None | ROCm dispatch uses the PyTorch native fallback. The shared Triton LM head has not been validated on ROCm hardware. |
 
@@ -121,25 +125,29 @@ per the reduction contract.
 `SM90LMHeadOp` backward flattens the leading dimensions of `hidden` and the output
 gradient `dY`. It computes `dX = dY @ weight` and `dW = dY.T @ hidden_rows` through
 `_C.det_gemm_rowwise_fwd_fp32`, preserving FP32 `dY` from `forward_fp32()` and casting
-each gradient to its input dtype. Older BF16-only extensions can use
-`_C.det_gemm_fwd` only when the row-wise FP32 symbol is missing, `output_fp32=False`,
-and `dY`, `hidden`, and `weight` are all BF16. The wrapper raises an error when the
-required deterministic GEMM is unavailable, with no cuBLAS fallback.
+each gradient to its input dtype. In strict mode (the default), a missing
+row-wise FP32 symbol raises an error when either gradient needs GEMM. Rebuild
+the extension with `KERNEL_ALIGN_FORCE_SM90=1` to provide the required symbol.
+Only explicit `RL_KERNEL_MODE=auto` permits older extensions to use
+`_C.det_gemm_fwd` for ordinary `forward()` with BF16 `dY`, `hidden`, and `weight`.
+That tree rounds intermediate reductions to BF16 and can change gradient bits.
 
 An empty flattened batch (`M=0`) or vocabulary (`V=0`) returns the requested zero
 gradients without invoking GEMM. For `grad_bias`, `lm_head_bias_gradient` sums adjacent
 rows in a deterministic pairwise FP32 reduction on device and casts to the bias dtype.
 Bias-only backward records `lm_head_bias_gradient` as the executed kernel in backward
-provenance. `TritonLMHeadOp` uses the same bias reduction and computes `dX` and `dW`
-with `_triton_gemm(..., output_dtype=torch.float32)`, also preserving FP32 `dY` from
-`forward_fp32()`.
+provenance. `TritonLMHeadOp` uses the same bias reduction and preserves FP32 `dY`
+from `forward_fp32()`. Its `matmul_fp32` helper opts into the Triton kernel's
+`COMPENSATE` specialization for logits, `dX`, and `dW`. General FP32 GEMM,
+canonical Triton linear layers, and ROCm GEMM keep the original accumulation order.
 
 `canonical_cuda_lm_head_fp32` and `canonical_row_lm_head` in
 `rl_engine/ops/embedding/canonical_lm_head.py` provide bias-free LM-head projections
 for an active canonical backward session, which reduces weight gradients in logical
 row order across microbatches. The CUDA helper uses the SM90 FP32 forward and backward
-entry points. The row helper accepts backend-specific operators, including the shared
-Triton LM head and deterministic GEMM.
+entry points. For Triton, pass `TritonLMHeadOp.forward_fp32` on the operator
+instance as `forward_op` and `TritonLMHeadOp.matmul_fp32` as `matmul_op` so the
+canonical backward uses the same compensation as the standalone LM head.
 
 ## Tests
 

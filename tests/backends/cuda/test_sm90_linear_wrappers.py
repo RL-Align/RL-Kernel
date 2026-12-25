@@ -183,8 +183,8 @@ def test_sm90_lm_head_bf16_backward_uses_fp32_reference_vjp(monkeypatch):
             return out.float()
 
         @staticmethod
-        def det_gemm_fwd(a, b):
-            return a.float().matmul(b.float()).to(a.dtype)
+        def det_gemm_rowwise_fwd_fp32(a, b):
+            return a.float().matmul(b.float())
 
     monkeypatch.setattr(lm_head_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(lm_head_module, "_C", FakeExtension)

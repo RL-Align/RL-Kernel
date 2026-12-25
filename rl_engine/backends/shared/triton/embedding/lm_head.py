@@ -36,11 +36,7 @@ class _TritonLMHeadFn(torch.autograd.Function):
         ctx.save_for_backward(hidden, weight, bias if bias is not None else hidden.new_empty(0))
         ctx.has_bias = bias is not None
         flat = hidden.reshape(-1, hidden.size(-1)).contiguous()
-        out = _triton_gemm(
-            flat,
-            weight.t(),
-            output_dtype=torch.float32,
-        )
+        out = TritonLMHeadOp.matmul_fp32(flat, weight.t())
         if bias is not None:
             out = out + bias
         if not output_fp32:
@@ -62,14 +58,10 @@ class _TritonLMHeadFn(torch.autograd.Function):
         elif any(ctx.needs_input_grad[:2]):
             if ctx.needs_input_grad[0]:
                 grad_hidden = (
-                    _triton_gemm(dy, weight, output_dtype=torch.float32)
-                    .reshape_as(hidden)
-                    .to(hidden.dtype)
+                    TritonLMHeadOp.matmul_fp32(dy, weight).reshape_as(hidden).to(hidden.dtype)
                 )
             if ctx.needs_input_grad[1]:
-                grad_weight = _triton_gemm(dy.t(), hidden_rows, output_dtype=torch.float32).to(
-                    weight.dtype
-                )
+                grad_weight = TritonLMHeadOp.matmul_fp32(dy.t(), hidden_rows).to(weight.dtype)
             used_gemm = True
         if ctx.has_bias and ctx.needs_input_grad[2]:
             grad_bias = lm_head_bias_gradient(dy, bias.dtype)
@@ -94,6 +86,11 @@ class TritonLMHeadOp:
     op_class = "reduction"
     is_batch_invariant = True
     backward_impl = "triton_det_gemm"
+
+    @staticmethod
+    def matmul_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """Use the same compensated projection for logits and both kinds of LM-head VJP."""
+        return _triton_gemm(a, b, output_dtype=torch.float32, compensate=True)
 
     def __call__(
         self,

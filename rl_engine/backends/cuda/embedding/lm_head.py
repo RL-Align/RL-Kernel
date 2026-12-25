@@ -10,6 +10,7 @@ import torch
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.ops.embedding.bias_gradient import lm_head_bias_gradient
+from rl_engine.runtime.policy import RLKernelMode, rl_kernel_mode
 from rl_engine.utils.logger import logger
 
 _SUPPORTED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
@@ -62,16 +63,21 @@ class _SM90LMHeadFunction(torch.autograd.Function):
                     "SM90 LM-head backward requires the deterministic GEMM extension"
                 )
             symbol = "det_gemm_rowwise_fwd_fp32"
-            # Older extensions provide a deterministic BF16-only backward.
+            # The legacy BF16 tree rounds intermediate nodes. Only auto mode
+            # permits that change in arithmetic when loading an older extension.
             if (
                 not hasattr(_C, symbol)
+                and rl_kernel_mode() == RLKernelMode.AUTO
                 and not ctx.output_fp32
                 and all(t.dtype == torch.bfloat16 for t in (grad_output, hidden, weight))
             ):
                 symbol = "det_gemm_fwd"
             gemm = getattr(_C, symbol, None)
             if gemm is None:
-                raise RuntimeError(f"SM90 LM-head backward requires _C.{symbol}")
+                raise RuntimeError(
+                    f"SM90 LM-head backward requires _C.{symbol}. "
+                    "Rebuild the extension with KERNEL_ALIGN_FORCE_SM90=1."
+                )
             if ctx.needs_input_grad[0]:
                 grad_hidden = (
                     gemm(dy.contiguous(), weight.contiguous()).reshape_as(hidden).to(hidden.dtype)
