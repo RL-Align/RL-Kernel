@@ -19,19 +19,19 @@ from rl_engine.kernels.ops.cuda.moe import hy41_latent_proj as op
 from rl_engine.kernels.ops.pytorch.moe.hy41_latent_proj import HIDDEN, LATENT
 
 TOKENS = (1, 64, 256, 1024, 4096, 16384)
-SWEEP = [
-    (m, n, k, warps, stages)
-    for m, n, k, warps in (
-        (64, 64, 64, 4),
-        (64, 128, 64, 4),
-        (128, 64, 64, 4),
-        (128, 128, 32, 8),
-        (128, 128, 64, 4),
-        (128, 128, 64, 8),
-        (128, 256, 64, 8),
-        (256, 128, 64, 8),
-    )
-    for stages in (3, 4)
+SWEEP_TOKENS = (1, 256, 4096, 16384)
+SWEEP = [  # BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages, GROUP_M
+    (64, 128, 64, 4, 3, 8),
+    (128, 128, 64, 4, 3, 8),
+    (128, 128, 64, 8, 3, 1),
+    (128, 128, 64, 8, 3, 8),
+    (128, 128, 64, 8, 4, 8),
+    (128, 256, 64, 8, 3, 8),
+    (128, 256, 64, 8, 4, 1),
+    (128, 256, 64, 8, 4, 8),
+    (128, 256, 64, 8, 5, 8),
+    (256, 128, 64, 8, 4, 8),
+    (128, 256, 128, 8, 3, 8),
 ]
 
 
@@ -43,20 +43,41 @@ def _tensors(t, g):
     return rand(t, HIDDEN), down, rand(t, LATENT), up, rand(t, HIDDEN)
 
 
+def _bytes(x):
+    return x.contiguous().view(torch.uint8)
+
+
 def sweep(g):
-    print(f"{'tile m,n,k,warps,stages':>26} | " + " ".join(f"{t:>8}" for t in TOKENS))
-    for m, n, k, warps, stages in SWEEP:
-        tile = dict(BLOCK_M=m, BLOCK_N=n, BLOCK_K=k, num_warps=warps, num_stages=stages)
-        times = []
-        for t in TOKENS:
-            _, _, routed, up, shared = _tensors(t, g)
+    """Times of ``up+shared / down / dW up``, and whether the bytes equal those of ``TILE``."""
+    names = ("BLOCK_M", "BLOCK_N", "BLOCK_K", "num_warps", "num_stages", "GROUP_M")
+    print(
+        f"{'m, n, k, warps, stages, group':>30} | {'bytes':>5} | "
+        + " | ".join(f"{f'T={t}: up, down, dW':>23}" for t in SWEEP_TOKENS)
+    )
+    data = {t: _tensors(t, g) for t in SWEEP_TOKENS}
+    for shape in SWEEP:
+        tile, same, cells = dict(zip(names, shape)), True, []
+        for x, down, routed, up, shared in data.values():
+            calls = (
+                (routed, up.t(), shared, torch.bfloat16),
+                (x, down.t(), None, torch.bfloat16),
+                (x.t(), routed, None, torch.float32),
+            )
+            times = []
+            for a, b, residual, dtype in calls:
+                # FP32 bytes: a BF16 output could hide a different sum.
+                got = op.gemm_cuda(a, b, residual, torch.float32, tile)
+                same &= torch.equal(
+                    _bytes(got), _bytes(op.gemm_cuda(a, b, residual, torch.float32))
+                )
 
-            def run():
-                return op.gemm_cuda(routed, up.t(), shared, torch.bfloat16, tile)
+                def run():
+                    return op.gemm_cuda(a, b, residual, dtype, tile)
 
-            run()
-            times.append(_graph_us(run))
-        print(f"{str((m, n, k, warps, stages)):>26} | " + " ".join(f"{u:8.1f}" for u in times))
+                run()
+                times.append(_graph_us(run))
+            cells.append(" ".join(f"{u:7.1f}" for u in times))
+        print(f"{str(shape):>30} | {str(same):>5} | " + " | ".join(cells), flush=True)
 
 
 def main():

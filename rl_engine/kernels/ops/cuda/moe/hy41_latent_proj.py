@@ -35,7 +35,14 @@ except ModuleNotFoundError as exc:
     triton = None  # type: ignore[assignment]
 
 # Part of the contract: another tile shape may give other bytes.
-TILE = {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64, "num_warps": 8, "num_stages": 3}
+TILE = {
+    "BLOCK_M": 128,
+    "BLOCK_N": 128,
+    "BLOCK_K": 64,
+    "num_warps": 8,
+    "num_stages": 3,
+    "GROUP_M": 8,
+}
 
 if triton is not None:
 
@@ -58,11 +65,19 @@ if triton is not None:
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
         RESIDUAL: tl.constexpr,
-        FULL_K: tl.constexpr,
+        FULL_M: tl.constexpr,
         FULL_N: tl.constexpr,
+        FULL_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
     ):
-        row = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-        col = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+        # Up to GROUP_M row tiles share a column tile's weights before the next column tile.
+        # This and the FULL_* flags change only which addresses are read when, never the sum.
+        tile, cols = tl.program_id(0), tl.cdiv(n, BLOCK_N)
+        first = tile // (GROUP_M * cols) * GROUP_M
+        height = tl.minimum(tl.cdiv(m, BLOCK_M) - first, GROUP_M)
+        in_group = tile % (GROUP_M * cols)
+        row = (first + in_group % height) * BLOCK_M + tl.arange(0, BLOCK_M)
+        col = in_group // height * BLOCK_N + tl.arange(0, BLOCK_N)
         inner = tl.arange(0, BLOCK_K)
         # int64 only where an index meets a row stride.
         row_l, inner_l = row.to(tl.int64), inner.to(tl.int64)
@@ -72,7 +87,10 @@ if triton is not None:
         in_m, in_n = row < m, col < n
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         for start in range(0, k, BLOCK_K):
-            if FULL_K:
+            # A mask along the contiguous dimension stops Triton from vectorizing the access.
+            if FULL_K and FULL_M:
+                lhs = tl.load(a_ptr)
+            elif FULL_K:
                 lhs = tl.load(a_ptr, mask=in_m[:, None], other=0.0)
             else:
                 lhs = tl.load(a_ptr, mask=in_m[:, None] & (start + inner < k)[None, :], other=0.0)
@@ -83,7 +101,10 @@ if triton is not None:
             acc = tl.dot(lhs, rhs, acc)
             a_ptr += tl.cast(BLOCK_K, tl.int64) * a_k
             b_ptr += tl.cast(BLOCK_K, tl.int64) * b_k
-        inside = in_m[:, None] & in_n[None, :]
+        if FULL_N:
+            inside = in_m[:, None]
+        else:
+            inside = in_m[:, None] & in_n[None, :]
         if RESIDUAL:
             r_ptr = r + row_l[:, None] * r_m + col_l[None, :] * r_n
             acc += tl.load(r_ptr, mask=inside, other=0.0).to(tl.float32)
@@ -119,7 +140,7 @@ def gemm_cuda(
         return out
     # Without an accumulate input the pointer is never read.
     r = out if residual is None else residual.resolve_neg()
-    grid = (triton.cdiv(m, tile["BLOCK_M"]), triton.cdiv(n, tile["BLOCK_N"]))
+    grid = (triton.cdiv(m, tile["BLOCK_M"]) * triton.cdiv(n, tile["BLOCK_N"]),)
     with torch.cuda.device(a.device):
         _gemm_kernel[grid](
             a,
@@ -133,8 +154,10 @@ def gemm_cuda(
             *b.stride(),
             *r.stride(),
             RESIDUAL=residual is not None,
-            FULL_K=k % tile["BLOCK_K"] == 0,
+            # Only the weight gradient reads ``a`` along its rows, so only it needs a variant.
+            FULL_M=a.stride(0) == 1 and m % tile["BLOCK_M"] == 0,
             FULL_N=n % tile["BLOCK_N"] == 0,
+            FULL_K=k % tile["BLOCK_K"] == 0,
             **tile,
         )
     return out

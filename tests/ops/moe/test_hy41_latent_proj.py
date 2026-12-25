@@ -164,19 +164,20 @@ def _row_outputs(ops, i, rows):
     return (
         ops.down_proj(i.x[rows], i.down),
         ops.up_proj(i.routed[rows], i.up, i.shared[rows]),
+        ops.up_proj(i.routed[rows], i.up, i.shared[rows], FP32),  # BF16 can hide a changed sum
         ops.up_backward(i.dy[rows], i.up),
         ops.down_backward(i.dx_lat[rows], i.down, i.dx_shared[rows]),
     )
 
 
 def test_rows_do_not_depend_on_the_batch(ops):
-    big = 300 if ops.device == "cuda" else T
+    big = 1300 if ops.device == "cuda" else T
     i = _inputs(ops.device, big)
     full = _row_outputs(ops, i, slice(None))
     perm = torch.randperm(big, generator=torch.Generator().manual_seed(9)).to(ops.device)
     for got, want in zip(_row_outputs(ops, i, perm), full):
         _same(got, want[perm])
-    sizes = (1, 2, 63, 64, 65, 127, 128, 129, 257) if ops.device == "cuda" else (1, 17)
+    sizes = (1, 2, 63, 64, 65, 127, 128, 129, 257, 1024, 1025) if ops.device == "cuda" else (1, 17)
     for size in sizes:
         rows = slice(big - size, big)  # also moves every row to another tile position
         for got, want in zip(_row_outputs(ops, i, rows), full):
@@ -190,6 +191,16 @@ def test_repeated_runs_are_identical(ops):
         again = (*_row_outputs(ops, i, slice(None)), ops.weight_grad(i.x, i.dx_lat))
         for got, want in zip(again, first):
             _same(got, want)
+
+
+def test_padding_tokens_do_not_change_the_weight_grad(ops):
+    """Zero gradients at the end add nothing, also when they fill the last tile."""
+    i = _inputs(ops.device)
+    want = ops.weight_grad(i.routed, i.dy)
+    for pad in (1, 128 - T, 130 - T):
+        x = torch.cat((i.routed, _randn((pad, L), 8, ops.device)))
+        dy = torch.cat((i.dy, i.dy.new_zeros(pad, H)))
+        _same(ops.weight_grad(x, dy), want)
 
 
 def test_strided_operands_match_contiguous(ops):
@@ -206,6 +217,7 @@ def test_empty_batch(ops):
     i = _inputs(ops.device, 0)
     assert [list(o.shape) for o in _row_outputs(ops, i, slice(None))] == [
         [0, L],
+        [0, H],
         [0, H],
         [0, L],
         [0, H],
