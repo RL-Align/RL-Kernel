@@ -152,6 +152,11 @@ def _graph_slots(l1: Any, previous: Any, record: dict) -> str:
         return "layout_changed"
     for k, o in old_t.items():
         o.copy_(new_t[k])
+    # the gen-2 LoRA operands derived from the slots (padded B, k|v concatenations, their preps) are
+    # what the captured kernels read: refresh them in place too
+    from rl_engine.models.muse_glimmer import gen2_lora
+
+    graphs.STATE["lora_refreshed"] = gen2_lora.refresh_in_place(graphs.STATE.get("pinned_operands"))
     # the captured object keeps its identity (the graphs read its tensors); its frozen identity
     # fields follow the install
     object.__setattr__(captured, "sha256", new.sha256)

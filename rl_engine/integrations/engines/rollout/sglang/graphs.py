@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -198,6 +199,10 @@ def install_hooks() -> None:
         model = _strict_model(self)
         if model is None:
             return native_execute(self, forward_batch, pp_proxy_tensors)
+        # every replayed step's flags are read at its result processing (overlap: at most 2 in flight)
+        unread = STATE.get("flag_snapshots", 0) - STATE.get("flag_checks", 0)
+        if unread > 2 or STATE["pending_flags"]:
+            raise RuntimeError(f"strict decode graphs: {unread} replayed steps' device flags were never read")
         model._rlk_graph_pre_replay(forward_batch)
         STATE["last_hidden"] = None
         out = native_execute(self, forward_batch, pp_proxy_tensors)
@@ -220,6 +225,21 @@ def install_hooks() -> None:
             STATE["last_hidden"] = getattr(output, HIDDEN_ATTR, None)
         return native_after(self, output, forward_batch)
 
+    from sglang.srt.managers.scheduler_components.batch_result_processor import (
+        SchedulerBatchResultProcessor as BatchResultProcessor,
+    )
+
+    native_result_decode = BatchResultProcessor.process_batch_result_decode
+
+    def process_batch_result_decode(self, batch, result):
+        # SGLang's post-sampling sync of this step, then the strict device flags, then its outputs
+        if result.copy_done is not None:
+            result.copy_done.synchronize()
+        if result.logits_output is not None:
+            check_flags(result.logits_output)
+        return native_result_decode(self, batch, result)
+
+    BatchResultProcessor.process_batch_result_decode = process_batch_result_decode
     DecodeCudaGraphRunner.capture = capture
     DecodeCudaGraphRunner.can_run_graph = can_run_graph
     DecodeCudaGraphRunner.execute = execute
@@ -227,18 +247,58 @@ def install_hooks() -> None:
     STATE["hooked"] = True
 
 
-def check_error_flags() -> None:
-    """At the post-sampling sync: the device error flags of the replayed step (fail closed)."""
-    if not STATE["pending_flags"]:
-        return
+FLAGS_ATTR = "rlk_graph_flags"
+FLAG_TARGET = 32  # a sampled id outside the vocabulary (the LM-head forward narrowed it on the device)
+
+
+def replay_pending() -> bool:
+    """The step being sampled was a strict decode-graph replay."""
+    return bool(STATE["pending_flags"])
+
+
+@contextmanager
+def device_target_ids():
+    """Scope of the sampled-id selected logprob of a replayed step: the wgmma LM-head forward narrows
+    the ids on the device (no host read); the ids are range-checked into the device flags instead."""
+    from rl_engine.backends.extension import _C
+
+    setter = getattr(_C, "softcap_wgmma_set_device_targets", None)
+    if setter is None:
+        raise RuntimeError("strict decode graphs need rl_engine._C.softcap_wgmma_set_device_targets; rebuild _C")
+    setter(True)
+    try:
+        yield
+    finally:
+        setter(False)
+
+
+def snapshot_flags(logits_output: Any, ids: torch.Tensor, vocab: int) -> None:
+    """After sampling a replayed step: fold the sampled-id range check into the device flags and attach
+    a snapshot to the step's output; SGLang's result processing reads it after its own copy-done
+    sync (``process_batch_result_decode`` hook), before any output of the step is emitted."""
     STATE["pending_flags"] = False
-    model = STATE["model"]
-    graph = None if model is None else getattr(model, "rlk_graph", None)
+    graph = getattr(STATE["model"], "rlk_graph", None)
     if graph is None:
         raise RuntimeError("strict decode graph flags pending without a graph state")
-    code = int(graph.flag.item())
+    bad = ((ids < 0) | (ids >= vocab)).any().to(torch.int32).view(1) * FLAG_TARGET
+    setattr(logits_output, FLAGS_ATTR, graph.flag.bitwise_or(bad))
+    STATE["flag_snapshots"] = STATE.get("flag_snapshots", 0) + 1
+
+
+def check_flags(logits_output: Any) -> None:
+    """At the post-sampling sync of a decode step: a set device flag raises (fail closed)."""
+    snap = getattr(logits_output, FLAGS_ATTR, None)
+    if snap is None:
+        return
+    setattr(logits_output, FLAGS_ATTR, None)
+    code = int(snap.item())
+    STATE["flag_checks"] = STATE.get("flag_checks", 0) + 1
     if code:
-        raise RuntimeError(f"strict decode graph device check failed (flags 0x{code:x}: {graph.describe(code)})")
+        graph = getattr(STATE["model"], "rlk_graph", None)
+        what = graph.describe(code) if graph is not None else "?"
+        if code & FLAG_TARGET:
+            what += ", sampled id outside the vocabulary"
+        raise RuntimeError(f"strict decode graph device check failed (flags 0x{code:x}: {what})")
 
 
 def recapture() -> None:

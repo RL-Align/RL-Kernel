@@ -56,6 +56,9 @@ PINNED_SHA256 = {
     "model_executor/runner_backend/full_cuda_graph_backend.py": (
         "8ff3723e05855eef5de6fd7fd617e3c861a4772da7cdb76f9d54ef8477fcca36"
     ),
+    "managers/scheduler_components/batch_result_processor.py": (
+        "74e6bd18bb0a65877c6b4e2cf1c3e4cda5016689e32ab4899bf4153cb6e008d0"
+    ),
 }
 OFFSET_NORM_SUFFIXES = (
     "input_layernorm.weight",
@@ -92,6 +95,10 @@ SIGNATURES = {
         "sglang.srt.model_executor.runner.decode_cuda_graph_runner",
         "DecodeCudaGraphRunner._process_output_after_replay",
     ): ("self", "output", "forward_batch"),
+    (
+        "sglang.srt.managers.scheduler_components.batch_result_processor",
+        "SchedulerBatchResultProcessor.process_batch_result_decode",
+    ): ("self", "batch", "result"),
     ("sglang.srt.models.muse_glimmer", "MuseGlimmerForCausalLM.load_weights"): ("self", "weights"),
     ("sglang.srt.models.muse_glimmer", "MuseGlimmerForCausalLM.forward"): (
         "self", "input_ids", "positions", "forward_batch", "input_embeds",

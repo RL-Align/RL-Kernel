@@ -336,6 +336,10 @@ class _StrictMuse:
         from .. import graphs
 
         self.rlk_graph.reset_for_capture()
+        # the gen-2 LoRA operand cache entries the captured kernels read stay alive with the graphs
+        from rl_engine.models.muse_glimmer import gen2_lora
+
+        graphs.STATE["pinned_operands"] = gen2_lora.cache_entries()
         if not graphs.STATE["captured_bs"]:
             raise RuntimeError("strict decode graphs: the capture ran no strict forward")
 

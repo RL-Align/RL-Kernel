@@ -211,15 +211,22 @@ def install_sampler_hook() -> None:
                              top_logprobs_nums, token_ids_logprobs, positions, **kwargs)
         if ids.shape[0] != hidden.shape[0]:
             raise RuntimeError(f"sampled {ids.shape[0]} ids for {hidden.shape[0]} strict rows")
+        from . import graphs
+
+        if graphs.replay_pending():
+            # a replayed strict decode graph (plan item 25): no host read here; the sampled ids are
+            # range-checked on the device and every flag is read at SGLang's post-sampling sync
+            ids64 = ids.to(torch.int64)
+            if return_logprob:
+                with graphs.device_target_ids():
+                    lp = head.selected_logprob(hidden, ids64)
+                logits_output.next_token_logprobs = _checked_logprob(lp, int(hidden.shape[0]), "output")
+            graphs.snapshot_flags(logits_output, ids64, head.vocab)
+            return ids
         if return_logprob:
             logits_output.next_token_logprobs = _checked_logprob(
                 head.selected_logprob(hidden, ids.to(torch.int64)), int(hidden.shape[0]), "output"
             )
-        # a replayed strict decode graph: its device error flags, read here at the post-sampling
-        # sync (the selected-logprob read above already waited for the step); a set flag raises
-        from . import graphs
-
-        graphs.check_error_flags()
         return ids
 
     Sampler.forward = forward
