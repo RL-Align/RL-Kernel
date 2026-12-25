@@ -5,8 +5,9 @@
 Same contract as the golden ``rl_engine.kernels.ops.pytorch.moe.hy41_latent_proj``. One Triton
 kernel serves both forwards and all gradients: BF16 operands on tensor cores, one FP32
 accumulator per output tile that walks the whole ``K`` in ascending tiles (no split-K), the
-optional accumulate input added last, one store. The tile shape is fixed, so a row's bytes do not
-depend on the number of rows or on its position.
+optional accumulate input added last, one store. Large outputs use a wider tile for speed. Both
+tiles share ``BLOCK_K`` and give the same bytes, which the tests check on the GPU in use, so a
+row's bytes do not depend on the number of rows or on its position.
 
 ``det_gemm`` does not fit here: outside SM90 its BF16 path rounds every K leaf to BF16. DeepGEMM
 is pinned to SM90. The bytes belong to one Triton version, ptxas and GPU architecture, so the
@@ -34,7 +35,7 @@ except ModuleNotFoundError as exc:
         raise
     triton = None  # type: ignore[assignment]
 
-# Part of the contract: another tile shape may give other bytes.
+# Part of the contract: TILE and WIDE_TILE must give the same bytes. Another shape may not.
 TILE = {
     "BLOCK_M": 128,
     "BLOCK_N": 128,
@@ -43,6 +44,9 @@ TILE = {
     "num_stages": 3,
     "GROUP_M": 8,
 }
+WIDE_TILE = {**TILE, "BLOCK_N": 256, "num_stages": 4}
+# Output elements from which WIDE_TILE is faster on B200: 4096 rows at 3072, 8192 at 1536.
+WIDE_FROM = 4096 * HIDDEN
 
 if triton is not None:
 
@@ -128,11 +132,11 @@ def gemm_cuda(
     out_dtype: torch.dtype,
     tile: dict[str, int] | None = None,
 ) -> Tensor:
-    """``out_dtype(FP32(a @ b) + residual)``. ``tile`` is for the benchmark's sweep only."""
+    """``out_dtype(FP32(a @ b) + residual)``. ``tile`` changes the speed, not the bytes."""
     check_gemm(a, b, residual, out_dtype)
     _require_backend(a)
-    tile = tile or TILE
     (m, k), n = a.shape, b.shape[1]
+    tile = tile or (WIDE_TILE if m * n >= WIDE_FROM else TILE)
     # Triton reads raw storage, so a view that carries a lazy sign must be materialized.
     a, b = a.resolve_neg(), b.resolve_neg()
     out = torch.empty(m, n, dtype=out_dtype, device=a.device)
@@ -189,4 +193,5 @@ def down_backward_cuda(
 
 
 def weight_grad_cuda(x: Tensor, dy: Tensor, out_dtype: torch.dtype = torch.float32) -> Tensor:
-    return gemm_cuda(dy.to(torch.bfloat16).t(), x, None, out_dtype)
+    # The output size is fixed here and the work grows with the tokens; wide pays at any size.
+    return gemm_cuda(dy.to(torch.bfloat16).t(), x, None, out_dtype, WIDE_TILE)

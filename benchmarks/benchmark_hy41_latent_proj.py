@@ -4,8 +4,8 @@
 
 Native is what vLLM runs: ``x @ W.T`` for the down-projection and ``shared.addmm_(routed, W.T)``
 for the up-projection with the shared merge (cuBLAS, not batch invariant). CUDA-graph replay,
-median, microseconds. ``--sweep`` times other tile shapes; the shape is part of the bytes, so
-change ``TILE`` only together with every consumer.
+median, microseconds. ``--sweep`` times other tile shapes and says whether their bytes equal those
+of ``TILE``; only such a shape may replace ``TILE`` or ``WIDE_TILE``.
 """
 
 from __future__ import annotations
@@ -13,25 +13,23 @@ from __future__ import annotations
 import argparse
 
 import torch
+from triton.runtime.errors import OutOfResources
 
 from benchmarks.benchmark_dsv4_moe_combine import _graph_us
 from rl_engine.kernels.ops.cuda.moe import hy41_latent_proj as op
 from rl_engine.kernels.ops.pytorch.moe.hy41_latent_proj import HIDDEN, LATENT
 
 TOKENS = (1, 64, 256, 1024, 4096, 16384)
-SWEEP_TOKENS = (1, 256, 4096, 16384)
+SWEEP_TOKENS = (1, 1024, 2048, 4096, 8192, 16384)
 SWEEP = [  # BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages, GROUP_M
+    (128, 128, 64, 8, 3, 8),  # TILE
+    (128, 256, 64, 8, 4, 8),  # WIDE_TILE
     (64, 128, 64, 4, 3, 8),
-    (128, 128, 64, 4, 3, 8),
-    (128, 128, 64, 8, 3, 1),
-    (128, 128, 64, 8, 3, 8),
-    (128, 128, 64, 8, 4, 8),
     (128, 256, 64, 8, 3, 8),
-    (128, 256, 64, 8, 4, 1),
-    (128, 256, 64, 8, 4, 8),
-    (128, 256, 64, 8, 5, 8),
+    (256, 128, 64, 8, 3, 8),
     (256, 128, 64, 8, 4, 8),
-    (128, 256, 128, 8, 3, 8),
+    (256, 256, 64, 16, 3, 8),
+    (128, 256, 128, 8, 2, 8),
 ]
 
 
@@ -57,6 +55,12 @@ def sweep(g):
     data = {t: _tensors(t, g) for t in SWEEP_TOKENS}
     for shape in SWEEP:
         tile, same, cells = dict(zip(names, shape)), True, []
+        try:  # shared memory depends on the shape only, so one small call tells
+            x, down, *_ = data[1]
+            op.gemm_cuda(x, down.t(), None, torch.float32, tile)
+        except OutOfResources as exc:
+            print(f"{str(shape):>30} | does not fit: {exc}", flush=True)
+            continue
         for x, down, routed, up, shared in data.values():
             calls = (
                 (routed, up.t(), shared, torch.bfloat16),
@@ -67,9 +71,8 @@ def sweep(g):
             for a, b, residual, dtype in calls:
                 # FP32 bytes: a BF16 output could hide a different sum.
                 got = op.gemm_cuda(a, b, residual, torch.float32, tile)
-                same &= torch.equal(
-                    _bytes(got), _bytes(op.gemm_cuda(a, b, residual, torch.float32))
-                )
+                want = op.gemm_cuda(a, b, residual, torch.float32, op.TILE)
+                same &= torch.equal(_bytes(got), _bytes(want))
 
                 def run():
                     return op.gemm_cuda(a, b, residual, dtype, tile)

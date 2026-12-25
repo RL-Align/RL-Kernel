@@ -44,9 +44,12 @@ out    = combine_output_norm(merged)            row 07
 - The kernel matches the golden within the FP32 summation error, not byte for byte: the order
   inside a tile belongs to the hardware. A row's bytes do not depend on the batch size or on its
   position.
-- The bytes belong to one Triton version, ptxas and GPU architecture, and to the tile shape
-  `TILE`. The rollout and the trainer must share all of them. SM90 and SM100 are accepted; every
-  other device raises, and there is no fallback.
+- The bytes belong to one Triton version, ptxas and GPU architecture, and to the tile
+  depth `BLOCK_K`. The rollout and the trainer must share all of them. SM90 and SM100 are
+  accepted; every other device raises, and there is no fallback.
+- Large outputs and the weight gradients use a wider tile, `WIDE_TILE`, for speed. A test compares
+  its bytes with those of `TILE` on the GPU in use. If that test fails on some setup, that setup
+  must keep one tile.
 
 ## Backward
 

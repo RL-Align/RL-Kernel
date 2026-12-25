@@ -351,6 +351,49 @@ def test_cuda_entry_rejects_cpu_tensors(cuda_ops):
 
 
 @needs_cuda
+@pytest.mark.parametrize("spread", [0, 12])
+def test_both_tiles_give_the_same_bytes(cuda_ops, spread):
+    """The tile is chosen by output size, so a row's bytes hold only if the tiles agree.
+
+    ``spread`` scales every element by a random power of two, so the sum depends on its order.
+    """
+
+    def wide_range(x, seed):
+        g = torch.Generator(device="cuda").manual_seed(seed)
+        return x * 2.0 ** torch.randint(-spread, spread + 1, x.shape, generator=g, device="cuda")
+
+    for t in (1, T, 1000, 1024):
+        i = _inputs("cuda", t)
+        x, routed, dy, down, up = (
+            wide_range(v, s).to(BF16)
+            for s, v in enumerate((i.x, i.routed, i.dy, i.down, i.up), start=30)
+        )
+        for a, b, residual in (
+            (x, down.t(), None),
+            (routed, up.t(), i.shared),
+            (dy, up, None),
+            (routed, down, i.dx_shared),
+            (dy.t(), routed, None),
+            (routed.t(), x, None),
+        ):
+            narrow, wide = (
+                cuda_ops.gemm_cuda(a, b, residual, FP32, tile)
+                for tile in (cuda_ops.TILE, cuda_ops.WIDE_TILE)
+            )
+            _same(wide, narrow)
+
+
+@needs_cuda
+def test_rows_keep_their_bytes_across_the_tile_switch(cuda_ops):
+    t = 4200
+    i = _inputs("cuda", t)
+    assert t * H >= cuda_ops.WIDE_FROM > 1000 * H
+    full = cuda_ops.up_proj_cuda(i.routed, i.up, i.shared, FP32)
+    for rows in (slice(0, 1000), slice(3111, 3112), slice(3300, t)):
+        _same(cuda_ops.up_proj_cuda(i.routed[rows], i.up, i.shared[rows], FP32), full[rows])
+
+
+@needs_cuda
 def test_cuda_graph_replay_matches_eager(cuda_ops):
     i = _inputs("cuda")
     routed, shared = i.routed.clone(), i.shared.clone()
