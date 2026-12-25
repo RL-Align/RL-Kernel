@@ -532,6 +532,23 @@ def test_flag_changed_inside_the_run(cpu_profile):
         check_strict_run(run.record, "cpu", "dit", required={})
 
 
+def test_each_flag_is_read_from_the_run(cpu_profile):
+    wrong = {name: not value for name, value in FLAGS.items() if type(value) is bool}
+    wrong |= {"float32_matmul_precision": "high"}
+    del wrong["tf32"]  # follows the precision
+    if torch.version.cuda:  # a CPU build has no cuBLASLt
+        wrong["blas_library"] = "Cublaslt"
+    for name, value in wrong.items():
+        with strict_environment("cpu"):
+            strict_profile._write_flags({**FLAGS, name: value})
+            with record_run("cpu", "dit") as run:
+                torch.mm(weights(), weights())
+        assert run.record.flags[name] == value
+        assert run.record.flags["tf32"] is (name == "float32_matmul_precision")
+        with refused(f"flags.{name} is {value!r}"):
+            check_strict_run(run.record, "cpu", "dit", required={})
+
+
 def test_cudnn_switched_off(cpu_profile):
     """Another kernel then runs under the same operator name."""
     before = torch.backends.cudnn.enabled
