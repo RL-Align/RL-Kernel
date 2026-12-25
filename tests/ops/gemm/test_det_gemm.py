@@ -1015,6 +1015,24 @@ def test_triton_fused_chunks_columns_when_n_exceeds_workspace(monkeypatch):
         assert torch.equal(legacy, fused), f"column chunking differs for {kwargs}"
 
 
+@pytest.mark.cuda_only
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+@pytest.mark.parametrize("k_size", (1120, 6656))
+def test_triton_fixed_leaf_tree_never_takes_the_fused_midpoint_schedule(k_size):
+    """A fused-eligible contiguous B must still reduce on the fixed-leaf tree."""
+
+    torch.manual_seed(73)
+    a = _rand(16, k_size)
+    b = _rand(k_size, 256)
+    # The fused schedule would accept this call, so only the fixed-leaf
+    # guard keeps it off the midpoint tree.
+    assert fused_tree_gemm_eligible(a, b, use_dot=False)
+    expected = _C.det_gemm_fwd(a, b, fixed_leaf_tree=True)
+    for kwargs in ({}, {"fused_dot": False}, {"fused": True, "fused_dot": False}):
+        actual = _triton_tree_gemm(a, b, fixed_leaf_tree=True, **kwargs)
+        _assert_same_raw_bytes(actual, expected)
+
+
 @pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
 def test_triton_fused_backward_eligible_case():
     """Both gradients have eight reduction leaves and can use fusion."""

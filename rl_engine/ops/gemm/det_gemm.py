@@ -2,6 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Platform-selected deterministic GEMM and explicit fixed-leaf linear dispatch."""
 
+from functools import cache
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -30,10 +31,23 @@ else:
     )
 
 
+@cache
+def _reference_tree():
+    from rl_engine.reference.gemm.det_gemm import DetGemmTreeReferenceOp
+
+    return DetGemmTreeReferenceOp()
+
+
 def fixed_leaf_linear(
-    a: torch.Tensor, weight: torch.Tensor, *, backend: Literal["cuda", "triton"]
+    a: torch.Tensor, weight: torch.Tensor, *, backend: Literal["cuda", "triton", "reference"]
 ) -> torch.Tensor:
-    """Apply a native BF16 [N,K] weight using the strict 32-term reduction tree."""
+    """Apply a native BF16 [N,K] weight using the strict 32-term reduction tree.
+
+    ``"reference"`` evaluates the same tree with ``DetGemmTreeReferenceOp`` on any device
+    (slow; for CPU model tests). It is never selected automatically.
+    """
+    if backend == "reference":
+        return _reference_tree()(a, weight.t())
     if backend == "cuda":
         from rl_engine.backends.cuda.gemm import det_gemm as cuda_gemm
 

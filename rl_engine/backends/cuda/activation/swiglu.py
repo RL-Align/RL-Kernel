@@ -37,6 +37,36 @@ def _require_cuda_activation() -> None:
         )
 
 
+def _require_packed_vec() -> None:
+    if not _EXT_AVAILABLE or _C is None or not hasattr(_C, "swiglu_packed_forward_vec"):
+        raise RuntimeError(
+            "The vectorized packed SwiGLU kernels (swiglu_packed_forward_vec / "
+            "swiglu_packed_backward_dgu_vec) are not compiled into _C. Rebuild the extension "
+            "with csrc/cuda/activation/activation.cu."
+        )
+
+
+def swiglu_packed_forward_vec(gate_up: Tensor) -> Tensor:
+    """``silu(gate) * up`` for packed BF16 ``gate_up [rows, 2 * N]`` with ``N % 8 == 0``.
+
+    Same per-element fp32 arithmetic as ``_C.swiglu_packed_forward`` (identical bytes); 8 columns
+    per thread with 16-byte loads and stores. No autograd: callers run it under no_grad.
+    """
+
+    _require_packed_vec()
+    return _C.swiglu_packed_forward_vec(gate_up)
+
+
+def swiglu_packed_backward_dgu_vec(dy: Tensor, gate_up: Tensor) -> Tensor:
+    """Packed gradient ``d_gate_up [rows, 2 * N]`` (``d_gate | d_up``) for BF16 ``dy [rows, N]``.
+
+    Bytes equal ``torch.cat(_C.swiglu_packed_backward(dy, gate_up), dim=1)``.
+    """
+
+    _require_packed_vec()
+    return _C.swiglu_packed_backward_dgu_vec(dy, gate_up)
+
+
 class _SiLUCudaFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: Tensor) -> Tensor:

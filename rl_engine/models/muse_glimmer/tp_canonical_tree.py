@@ -10,7 +10,9 @@ evaluates:
 * row-parallel forward sums -- ``self_attn.o_proj`` over 4,096 (8 shards of 512, 4 heads
   each) and ``mlp.down_proj`` over 19,968 (8 shards of 2,496);
 * column-parallel input gradients -- ``self_attn.q_proj`` / ``self_attn.gate_proj`` and
-  ``mlp.gate_proj`` / ``mlp.up_proj`` reduce over their output dimension.
+  ``mlp.gate_proj`` / ``mlp.up_proj`` reduce over their output dimension;
+* LoRA factors (``lora_projection``) -- a row-parallel host's ``lora_A`` forward and a
+  column-parallel host's ``lora_B`` input gradient reduce over the host's own dimension.
 
 [G] accumulates each 32-term leaf in FP32, rounds it to BF16, and merges leaves in a mid-split
 tree in leaf space, rounding every merge to BF16. Canonical TP is 8 and every canonical shard
@@ -159,6 +161,27 @@ def muse_projection(name: str) -> ProjectionSpec:
         ) from None
 
 
+def lora_projection(host: ProjectionSpec, rank: int) -> ProjectionSpec:
+    """The LoRA factor of ``host`` whose TP reduction crosses ranks, on the host's tree.
+
+    A row-parallel host's ``lora_A [rank, in]`` is split along ``in`` with the host, so
+    ``x @ A.T`` is a row-parallel product over the host's input. A column-parallel host's
+    ``lora_B [out, rank]`` is split along ``out`` with the host, so the input gradient of
+    ``h @ B.T`` reduces over the host's output. Either way the reduced dimension is the host's,
+    and so are its canonical shards. The pair's other factor is replicated.
+    """
+
+    if type(rank) is not int or rank < 1:
+        raise CanonicalTreeError(f"LoRA rank must be a positive integer, got {rank!r}")
+    host.validate()
+    if host.kind == ROW_PARALLEL:
+        spec = ProjectionSpec(f"{host.name}.lora_A", ROW_PARALLEL, host.in_features, rank)
+    else:
+        spec = ProjectionSpec(f"{host.name}.lora_B", COLUMN_PARALLEL, rank, host.out_features)
+    spec.validate()
+    return spec
+
+
 # --------------------------------------------------------------------------------------------
 # Topology and collective checks
 # --------------------------------------------------------------------------------------------
@@ -281,10 +304,37 @@ def _tree_gemm(linear: TreeLinear | None, a: Tensor, w: Tensor) -> Tensor:
     return out
 
 
-def _reduce_across_ranks(local_root: Tensor, collective: Any) -> Tensor:
+def _reduce_across_ranks(roots: Sequence[Tensor], collective: Any) -> list[Tensor]:
+    """Fold each lane's ``[tokens, width]`` subtree root over the TP ranks.
+
+    Lanes share each fixed-tree call. The collective reduces element by element, so every lane
+    keeps its own rank tree, and token rows are independent: the call is split into the fewest
+    token slices that fit ``collective.max_size_bytes`` (the default 64 MiB holds 2,520 tokens
+    of a two-lane Muse dX). Neither changes a byte; a payload that fits is one call, as before.
+    """
+
     if collective is None:
-        return local_root
-    return collective.all_reduce(local_root.contiguous())
+        return list(roots)
+    tokens, width = roots[0].shape
+    rows = tokens
+    capacity = getattr(collective, "max_size_bytes", None)
+    if capacity is not None:
+        row_bytes = len(roots) * width * roots[0].element_size()
+        if capacity < row_bytes:
+            raise CanonicalTreeError(
+                f"TP staging of {capacity} bytes cannot hold one token row of {row_bytes} bytes"
+            )
+        rows = min(tokens, int(capacity) // row_bytes)
+    slices: list[list[Tensor]] = [[] for _ in roots]
+    for start in range(0, tokens, rows):
+        lanes = [root[start : start + rows] for root in roots]
+        if len(lanes) == 1:
+            folded: Sequence[Tensor] = (collective.all_reduce(lanes[0].contiguous()),)
+        else:
+            folded = collective.all_reduce(torch.stack(lanes)).unbind()
+        for pieces, piece in zip(slices, folded, strict=True):
+            pieces.append(piece)
+    return [pieces[0] if len(pieces) == 1 else torch.cat(pieces) for pieces in slices]
 
 
 def _check_tokens(name: str, value: Tensor) -> None:
@@ -337,7 +387,7 @@ def row_parallel_forward(
     tp = require_fixed_tree_collective(collective)
     _check_row_shard(spec, x_shard, w_shard, tp)
     root = _tree_gemm(linear, x_shard.reshape(-1, x_shard.size(-1)), w_shard)
-    total = _reduce_across_ranks(root, collective)
+    total = _reduce_across_ranks([root], collective)[0]
     return total.reshape(*x_shard.shape[:-1], spec.out_features)
 
 
@@ -462,9 +512,9 @@ def column_parallel_input_grad(
     """Input gradient of a column group.
 
     Each lane is [G] over this rank's output-feature shard, which is a subtree root. The lanes
-    are stacked into one fixed-tree collective call; the reduction is element-wise, so each
-    lane keeps its own rank tree. The lanes are then added left to right in declared order in
-    FP32 and rounded to BF16 once.
+    share each fixed-tree collective call (sliced over tokens to fit the collective's staging
+    buffer); the reduction is element-wise, so each lane keeps its own rank tree. The lanes are
+    then added left to right in declared order in FP32 and rounded to BF16 once.
     """
 
     tp = require_fixed_tree_collective(collective)
@@ -481,10 +531,10 @@ def column_parallel_input_grad(
         roots.append(_tree_gemm(linear, g.reshape(-1, local_out), w_shard.t()))
     if len({tuple(r.shape) for r in roots}) != 1:
         raise CanonicalTreeError("column group lanes cover different token counts")
-    reduced = _reduce_across_ranks(torch.stack(roots), collective)
+    reduced = _reduce_across_ranks(roots, collective)
     total = reduced[0].float()
-    for lane in range(1, reduced.size(0)):
-        total = total + reduced[lane].float()
+    for lane in reduced[1:]:
+        total = total + lane.float()
     return total.to(TREE_DTYPE).reshape(*grad_outs[0].shape[:-1], specs[0].in_features)
 
 
@@ -646,6 +696,7 @@ __all__ = [
     "default_tree_linear",
     "fixed_leaf_tree_linear",
     "leaves_per_rank",
+    "lora_projection",
     "muse_projection",
     "owned_leaves",
     "reference_tree_linear",

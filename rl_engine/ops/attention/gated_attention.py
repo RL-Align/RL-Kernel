@@ -6,11 +6,14 @@ first-order autograd.
 Contract ``rlkernel.museglimmer.gated_attention.v1`` in
 ``docs/contracts/global-gated-attention.md``. The CUDA and Triton backends implement the same
 arithmetic and are selected explicitly; there is no automatic fallback between them or to a
-native path, and every unsupported request raises.
+native path, and every unsupported request raises. ``backend="reference"`` (never automatic)
+selects the layout-invariant CPU-capable reference in
+``rl_engine.reference.attention.blocked_gated_attention``; it does not reproduce kernel bits.
 """
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import NamedTuple
@@ -34,6 +37,7 @@ from rl_engine.contracts.operators.gated_attention import (
     SCHEDULES,
     SM_SCALE,
 )
+from rl_engine.ops import muse_overlay as _muse_overlay
 
 GROUP = GQA_GROUP
 SPLIT_BLOCK_M = SCHEDULES["fwd_split"]["BLOCK_M"]
@@ -41,6 +45,7 @@ SPLIT_BLOCK_M = SCHEDULES["fwd_split"]["BLOCK_M"]
 # 16K partials per launch bound split scratch to 260 MiB on this model.
 _MAX_SPLIT_PARTIALS = 16384
 _BACKENDS = ("cuda", "triton")
+REFERENCE = "reference"
 
 
 class GatedAttentionForward(NamedTuple):
@@ -109,7 +114,7 @@ def _check_lengths(host: list[int], total: int | None, max_seqlen: int) -> list[
 def _heads(layout):
     if layout is None:
         return NUM_Q_HEADS, NUM_KV_HEADS
-    from rl_engine.models.muse_glimmer.kv_head_replication import KVHeadLayout
+    from rl_engine.distributed.algorithms.kv_head_layout import KVHeadLayout
 
     if not isinstance(layout, KVHeadLayout):
         raise TypeError("expected a Muse KVHeadLayout")
@@ -143,9 +148,26 @@ def _validate_training(q, k, v, gate, cu_seqlens, max_seqlen, layout=None) -> li
             raise ValueError("invalid max_seqlen for a single sequence")
         _check_device(q)
         return None
-    host = cu_seqlens.cpu().tolist()
+    host = _host_offsets(cu_seqlens)
     _check_lengths(host, q.shape[0], int(max_seqlen))
     _check_device(q)
+    return host
+
+
+# The host copy of the last cu_seqlens read: every layer of a packed forward passes the same tensor,
+# so its device->host read (a stream sync) runs once per forward instead of once per layer. Keyed by
+# the tensor object, its storage and its version counter (an in-place update re-reads).
+_HOST_CU: tuple | None = None
+
+
+def _host_offsets(cu_seqlens: Tensor) -> list[int]:
+    global _HOST_CU
+    hit = _HOST_CU
+    key = (cu_seqlens.data_ptr(), cu_seqlens._version, cu_seqlens.numel())
+    if hit is not None and hit[0]() is cu_seqlens and hit[1] == key:
+        return list(hit[2])
+    host = cu_seqlens.cpu().tolist()
+    _HOST_CU = (weakref.ref(cu_seqlens), key, tuple(host))
     return host
 
 
@@ -331,6 +353,17 @@ def paged_attention_step(
     Use a fresh scope after any change to lengths, page assignments or cache capacity.
     The snapshot owns no KV data. The caller must keep the mapped pages live.
     """
+    if backend == REFERENCE:
+        if not isinstance(num_pages, int) or not 0 <= num_pages <= 2**31 - 1:
+            raise ValueError("invalid num_pages")
+        ref = _reference().ReferencePagedStep(
+            cu_seqlens_q, block_table, seq_lens, max_seqlen_q, num_pages, kv_origin
+        )
+        try:
+            yield ref
+        finally:
+            ref.close()
+        return
     _check_backend(backend)
     if not isinstance(num_pages, int) or not 0 <= num_pages <= 2**31 - 1:
         raise ValueError("invalid num_pages")
@@ -434,6 +467,17 @@ def _cuda():
     return _C
 
 
+def _cuda_entry(entry: str, path: str):
+    """``_C.gated_attention_<entry>``, or the Muse overlay op ``gated_attn`` on ``path`` when
+    ``RL_KERNEL_MUSE_OVERLAY`` selects it (same bytes; see ``rl_engine.ops.muse_overlay``)."""
+    ext = _cuda()
+    if _muse_overlay.active("gated_attn", path):
+        _muse_overlay.require("gated_attn", ext)
+        _muse_overlay.note_ran("gated_attn", path)
+        return getattr(ext, f"gated_attention_ov_attn_{entry}")
+    return getattr(ext, f"gated_attention_{entry}")
+
+
 def _seq_of_token(cu_seqlens: Tensor, total: int) -> Tensor:
     tokens = torch.arange(total, dtype=torch.int32, device=cu_seqlens.device)
     return torch.searchsorted(cu_seqlens[1:], tokens, right=True).to(torch.int32)
@@ -493,7 +537,8 @@ def _dispatch_forward(
                 local=local,
             )
     else:
-        y, ob, lse = _cuda().gated_attention_forward(
+        path = "decode" if schedule == "split" else "train" if block_table is None else "prefill"
+        y, ob, lse = _cuda_entry("forward", path)(
             q,
             k,
             v,
@@ -519,6 +564,12 @@ def _dispatch_forward(
 def _check_backend(backend: str) -> None:
     if backend not in _BACKENDS:
         raise ValueError("backend must be 'cuda' or 'triton'")
+
+
+def _reference():
+    from rl_engine.reference.attention import blocked_gated_attention
+
+    return blocked_gated_attention
 
 
 def global_gated_attention_forward(
@@ -608,6 +659,22 @@ def global_gated_attention_paged(
     Supply raw metadata or an active handle from :func:`paged_attention_step`.
     """
 
+    if backend == REFERENCE:
+        _check_strict_request(window, softcap, scale, rope, layer_kind)
+        _check_inference(q, gate, k_cache, v_cache)
+        return _reference().paged_forward(
+            q,
+            gate,
+            k_cache,
+            v_cache,
+            local=False,
+            metadata=metadata,
+            layout=layout,
+            cu_seqlens_q=cu_seqlens_q,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            max_seqlen_q=max_seqlen_q,
+        )
     _check_backend(backend)
     _check_strict_request(window, softcap, scale, rope, layer_kind)
     _check_inference(q, gate, k_cache, v_cache)
@@ -681,8 +748,28 @@ def _overlap(a: Tensor, b: Tensor) -> bool:
     return a.data_ptr() < b.data_ptr() + b.nbytes and b.data_ptr() < a.data_ptr() + a.nbytes
 
 
+_GRAPH_SAFE = {"depth": 0}
+
+
+@contextmanager
+def graph_safe_slots():
+    """Strict decode-graph scope (plan item 25): ``write_kv_cache`` skips its host slot read.
+
+    Only for a caller that checks the same predicates itself as device error flags read after
+    the step (the SGLang strict decode graph, ``paged_kv.StrictDecodeGraph``). Outside the scope,
+    and under any other capture, the host check runs (and a capture fails on its host read).
+    """
+    _GRAPH_SAFE["depth"] += 1
+    try:
+        yield
+    finally:
+        _GRAPH_SAFE["depth"] -= 1
+
+
 def _check_slots(slots: Tensor, capacity: int) -> None:
     if slots.numel() == 0:
+        return
+    if _GRAPH_SAFE["depth"]:
         return
     # Check both predicates before the first write, with a single host transfer.
     ordered = slots.sort().values if slots.numel() > 1 else slots
@@ -706,6 +793,9 @@ def write_kv_cache(
 ) -> None:
     """Copy ``[T, local KV heads, 128]`` rows to cache slots. Skip negative slots."""
 
+    if backend == REFERENCE:
+        _check_inference(k, v, k_cache, v_cache)
+        return _reference().write_kv_cache(k, v, k_cache, v_cache, slot_mapping, layout=layout)
     _check_backend(backend)
     _, hk = _heads(layout)
     total = k.shape[0]
@@ -866,7 +956,7 @@ class _GlobalGatedAttention(torch.autograd.Function):
                     local=ctx.local,
                 )
         else:
-            dq, dk, dv, dgate = _cuda().gated_attention_backward(
+            dq, dk, dv, dgate = _cuda_entry("backward", "train")(
                 dy,
                 q,
                 k,
@@ -913,9 +1003,15 @@ def global_gated_attention(
     """Differentiable training forward ``y = B(B(attention) * sigmoid(gate))``.
 
     Saves ``q, k, v, gate``, the BF16 attention output and FP32 ``lse2``; the backward is the
-    deterministic contract backward (section 5) of the selected backend.
+    deterministic contract backward (section 5) of the selected backend. The reference backend
+    differentiates its PyTorch forward instead.
     """
 
+    if backend == REFERENCE:
+        _check_strict_request(window, softcap, scale, rope, layer_kind)
+        return _reference().packed_forward(
+            q, k, v, gate, cu_seqlens, max_seqlen, local=False, layout=layout
+        )
     _check_packed_tp(
         q,
         k,

@@ -54,8 +54,31 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
     double output_multiplier,
     double softcap,
     bool partials_only, bool save_projection);
+// Overlay (kernel/lmhead-logp a944346a, forward only): TMA + WGMMA softcap LM-head forward.
+std::vector<torch::Tensor> fused_softcap_linear_logp_wgmma_sm90_forward(
+    torch::Tensor hidden,
+    torch::Tensor weight,
+    torch::Tensor target,
+    torch::optional<torch::Tensor> bias,
+    double output_multiplier,
+    double softcap,
+    bool partials_only, bool save_projection);
+void softcap_wgmma_set_device_targets(bool on);
 std::vector<torch::Tensor> merge_softcap_linear_logp_sm90(
     torch::Tensor part_max, torch::Tensor part_sum, torch::Tensor part_zt);
+// Overlay (kernel/lmhead-logp gen2/lmhead-bwd-bounded): bounded-scratch softcap LM-head backward.
+torch::Tensor softcap_projection_wgmma_sm90(torch::Tensor hidden, torch::Tensor w_tile,
+                                            torch::Tensor out);
+torch::Tensor softcap_dw_wgmma_sm90(torch::Tensor dx, torch::Tensor x, torch::Tensor out,
+                                    int64_t n_rows, c10::optional<torch::Tensor> carry,
+                                    bool carry_in, bool final_store);
+torch::Tensor softcap_dh_wgmma_sm90(torch::Tensor dx, torch::Tensor w_tile, torch::Tensor gh_f32,
+                                    torch::Tensor out_bf16, bool first, bool last);
+torch::Tensor softcap_z_bf16(torch::Tensor p, double multiplier, double cap);
+torch::Tensor softcap_dz_vjp_bf16(torch::Tensor p, torch::Tensor z, torch::Tensor lse,
+                                  torch::Tensor g, torch::Tensor target, torch::Tensor target_grad,
+                                  int64_t v0, double multiplier, double cap, torch::Tensor dx,
+                                  c10::optional<torch::Tensor> dx_t);
 std::vector<torch::Tensor> fused_linear_logp_sm90_backward(torch::Tensor grad_logp,
                                                            torch::Tensor hidden,
                                                            torch::Tensor weight,
@@ -283,6 +306,61 @@ torch::Tensor det_gemm_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt, boo
 torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_db(torch::Tensor a, torch::Tensor dc);
 torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc, bool fixed_leaf_tree);
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+// seg8_fp32_sm90.v1 GEMM (csrc/cuda/gemm/seg8_gemm_sm90.cu)
+bool seg8_gemm_sm90_compiled();
+torch::Tensor seg8_gemm_sm90(torch::Tensor a, torch::Tensor w, int64_t segments, int64_t per_cta,
+                             bool out_fp32, int64_t cluster_n, int64_t max_ctas, bool fused_fold);
+torch::Tensor seg8_gemm_probe_sm90(torch::Tensor a, torch::Tensor w, int64_t segments);
+// gen-2 op gateup: gate/up + F5 SwiGLU on seg8_fp32_sm90.v1 (seg8_gateup_gemm_sm90.cu, namespace
+// seg8gu, from gen2/gateup-tail a82935e78)
+torch::Tensor seg8_gemm_sm90_mn(torch::Tensor a, torch::Tensor w, bool a_mn, bool b_mn,
+                                int64_t segments, int64_t per_cta, bool out_fp32,
+                                int64_t cluster_n, int64_t cluster_m, int64_t max_ctas,
+                                int64_t k_total);
+torch::Tensor seg8_gemm_sm90_trim(torch::Tensor a, torch::Tensor w, bool a_mn, bool b_mn,
+                                  int64_t segments, int64_t per_cta, bool out_fp32,
+                                  int64_t cluster_n, int64_t k_total);
+torch::Tensor seg8_gemm_probe_sm90(torch::Tensor a, torch::Tensor w, int64_t segments);
+torch::Tensor seg8_gemm_sm90_mn_lanes(torch::Tensor a, torch::Tensor w, bool a_mn, bool b_mn,
+                                      int64_t lanes, int64_t seg_per_lane, bool combine,
+                                      int64_t cluster_n, int64_t cluster_m, bool trim);
+// Fused gate/up GEMM + F5 SwiGLU epilogue on seg8_fp32_sm90.v1 (packed w_gu read in place)
+std::vector<torch::Tensor> seg8_gateup_swiglu_sm90(torch::Tensor x, torch::Tensor w_gu,
+                                                   int64_t per_cta, bool train, int64_t cluster_n,
+                                                   int64_t max_ctas);
+torch::Tensor seg8_gemm_sm90_partials(torch::Tensor a, torch::Tensor w, int64_t segments,
+                                      int64_t per_cta, int64_t cluster_n, int64_t max_ctas,
+                                      int64_t cluster_m);
+// strict gate/up + F5 SwiGLU decode tail (csrc/cuda/gemm/seg8_gateup_swiglu_sm90.cu)
+torch::Tensor seg8_tree_combine_swiglu_sm90(torch::Tensor part);
+// Fused q|k|v|gate projection + F2 epilogue on seg8_fp32_sm90.v1 (seg8_qkvg_f2_sm90.cu, gen-2 op qkvg)
+std::vector<torch::Tensor> seg8_qkvg_f2_sm90(torch::Tensor h, torch::Tensor w,
+                                             c10::optional<torch::Tensor> positions,
+                                             c10::optional<torch::Tensor> cosine,
+                                             c10::optional<torch::Tensor> sine, bool is_local,
+                                             int64_t q_heads, int64_t kv_heads, int64_t per_cta,
+                                             int64_t cluster_n, int64_t tail_groups,
+                                             int64_t tail_z, int64_t max_ctas);
+// res_f1: F1 (residual + post/pre norm) consumer of the seg8 o_proj / down GEMMs
+// (csrc/cuda/gemm/seg8_res_f1_sm90.cu)
+bool seg8_res_f1_sm90_compiled();
+std::vector<torch::Tensor> seg8_res_f1_persist_sm90(std::vector<torch::Tensor> src,
+                                                    torch::Tensor residual, torch::Tensor post_w,
+                                                    torch::Tensor pre_w, double post_eps,
+                                                    double pre_eps);
+// seg8_lora_fp32_sm90.v1 fold point (csrc/cuda/gemm/seg8_lora_base_sm90.cu, seg8_lora_fold_sm90.cu)
+torch::Tensor seg8_tmap_sw128_sm90(torch::Tensor t, int64_t box_rows);
+torch::Tensor seg8_gemm_sm90_foldpoint(torch::Tensor a, torch::Tensor w, torch::Tensor w_map,
+                                       c10::optional<torch::Tensor> xw,
+                                       c10::optional<torch::Tensor> xw_map, int64_t segments,
+                                       int64_t per_cta, int64_t cluster_n);
+std::vector<torch::Tensor> seg8_lora_fold_sm90(torch::Tensor planes, int64_t n_out,
+                                               torch::Tensor up, int64_t u_col0, int64_t u_cols,
+                                               torch::Tensor lw, torch::Tensor lw_map, double s,
+                                               int64_t ns, int64_t win, bool scale_l,
+                                               bool write_v);
+#endif
 // SiLU / SwiGLU Declarations (elementwise activation, general CUDA)
 torch::Tensor silu_forward_cuda(torch::Tensor x);
 torch::Tensor silu_backward_cuda(torch::Tensor dy, torch::Tensor x);
@@ -293,6 +371,10 @@ std::vector<torch::Tensor> swiglu_backward_cuda(
     torch::Tensor up);
 torch::Tensor swiglu_packed_forward_cuda(torch::Tensor gate_up);
 std::vector<torch::Tensor> swiglu_packed_backward_cuda(
+    torch::Tensor dy,
+    torch::Tensor gate_up);
+torch::Tensor swiglu_packed_forward_vec_cuda(torch::Tensor gate_up);
+torch::Tensor swiglu_packed_backward_dgu_vec_cuda(
     torch::Tensor dy,
     torch::Tensor gate_up);
 
@@ -636,6 +718,16 @@ std::vector<torch::Tensor> swiglu_packed_backward(
   return swiglu_packed_backward_cuda(dy, gate_up);
 }
 
+torch::Tensor swiglu_packed_forward_vec(torch::Tensor gate_up) {
+  return swiglu_packed_forward_vec_cuda(gate_up);
+}
+
+torch::Tensor swiglu_packed_backward_dgu_vec(
+    torch::Tensor dy,
+    torch::Tensor gate_up) {
+  return swiglu_packed_backward_dgu_vec_cuda(dy, gate_up);
+}
+
 // Deterministic standard-softmax attention (issue #147)
 std::vector<torch::Tensor> deterministic_attention_forward(
     torch::Tensor q,
@@ -686,6 +778,18 @@ torch::Tensor gated_attention_check_pages(torch::Tensor cu, torch::Tensor lens,
                                           torch::Tensor table, int64_t pages);
 void gated_attention_write_kv_cache(torch::Tensor k, torch::Tensor v, torch::Tensor k_cache,
                                     torch::Tensor v_cache, torch::Tensor slot_mapping);
+// Muse overlay op gated_attn (kernel loop commit 6ceb637ed), same signatures.
+std::vector<torch::Tensor> gated_attention_ov_attn_forward(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
+    torch::Tensor cu_seqlens_q, torch::Tensor seqlen_k, torch::optional<torch::Tensor> kv_start,
+    torch::optional<torch::Tensor> block_table, torch::optional<torch::Tensor> seq_of_token,
+    int64_t max_seqlen_q, int64_t max_seqlen_k, bool split, bool save_aux, double scale_log2,
+    double log2e, bool local);
+std::vector<torch::Tensor> gated_attention_ov_attn_backward(
+    torch::Tensor dy, torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
+    torch::Tensor ob, torch::Tensor lse, torch::Tensor cu_seqlens, int64_t max_seqlen,
+    double scale_log2, double sm_scale, double log2e, bool local);
+std::string gated_attention_ov_attn_build_id();
 #endif
 
 #if !defined(USE_ROCM)
@@ -1019,8 +1123,46 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("hidden"), py::arg("weight"), py::arg("target"),
           py::arg("bias") = py::none(), py::arg("output_multiplier"), py::arg("softcap"),
           py::arg("partials_only") = false, py::arg("save_projection") = false);
+    m.def("fused_softcap_linear_logp_wgmma_sm90", &fused_softcap_linear_logp_wgmma_sm90_forward,
+          "Muse softcap LM-head selected log-prob forward on TMA + WGMMA, SM90; same canonical "
+          "128-tile partials and arithmetic as fused_softcap_linear_logp_sm90 (bias-free)",
+          py::arg("hidden"), py::arg("weight"), py::arg("target"),
+          py::arg("bias") = py::none(), py::arg("output_multiplier"), py::arg("softcap"),
+          py::arg("partials_only") = false, py::arg("save_projection") = false);
+    m.def("softcap_wgmma_set_device_targets", &softcap_wgmma_set_device_targets,
+          "Strict decode graphs: narrow the wgmma LM-head target ids on the device (caller-checked)",
+          py::arg("on"));
     m.def("merge_softcap_linear_logp_sm90", &merge_softcap_linear_logp_sm90,
           "Merge Muse softcap FP32 partials in ascending global vocabulary order");
+    m.def("softcap_projection_wgmma_sm90", &softcap_projection_wgmma_sm90,
+          "Muse softcap LM-head BF16 projection of one vocabulary slice on the forward TMA + "
+          "WGMMA engine, SM90: the forward's K-ascending FP32 chain and its BF16 projection "
+          "store (save_projection words), no softcap, partials or host sync",
+          py::arg("hidden"), py::arg("w_tile"), py::arg("out"));
+    m.def("softcap_dw_wgmma_sm90", &softcap_dw_wgmma_sm90,
+          "Muse softcap LM-head dW for one vocabulary tile on TMA + WGMMA, SM90: FP32 fold of "
+          "256-row block chains in registers (first stored, later add.rn), one BF16 store; "
+          "dx [n, Vt] and x [n, D] are read MN-major in place; row-chunked calls continue the "
+          "fold from / store it to an FP32 carry (carry_in, final_store=False), same bits",
+          py::arg("dx"), py::arg("x"), py::arg("out"), py::arg("n_rows"),
+          py::arg("carry") = py::none(), py::arg("carry_in") = false,
+          py::arg("final_store") = true);
+    m.def("softcap_dh_wgmma_sm90", &softcap_dh_wgmma_sm90,
+          "Muse softcap LM-head dHidden for one vocabulary tile on TMA + WGMMA, SM90: one "
+          "K-ascending chain from +0, FP32 add.rn fold into gh_f32 (first: +0 + p), BF16 store on "
+          "the last tile",
+          py::arg("dx"), py::arg("w_tile"), py::arg("gh_f32"), py::arg("out_bf16"),
+          py::arg("first"), py::arg("last"));
+    m.def("softcap_z_bf16", &softcap_z_bf16,
+          "Muse softcap of a BF16 projection with the PyTorch chain's BF16 stores (*multiplier, "
+          "*fp32(1/cap), tanhf, *cap), SM90 build",
+          py::arg("p"), py::arg("multiplier"), py::arg("cap"));
+    m.def("softcap_dz_vjp_bf16", &softcap_dz_vjp_bf16,
+          "Muse softcap LM-head backward of one vocabulary tile: target-excluded dz and the BF16 "
+          "softcap VJP in one pass, writing dx and (optionally) dx^T for the dW kernel, SM90 build",
+          py::arg("p"), py::arg("z"), py::arg("lse"), py::arg("g"), py::arg("target"),
+          py::arg("target_grad"), py::arg("v0"), py::arg("multiplier"), py::arg("cap"),
+          py::arg("dx"), py::arg("dx_t") = py::none());
     m.def("linear_logp_probs_bf16_forward", &linear_logp_probs_bf16_forward,
           "Build bf16 softmax probabilities and selected log-prob from bf16 logits");
     m.def("linear_logp_bf16_forward", &linear_logp_bf16_forward,
@@ -1228,6 +1370,77 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &det_gemm_db_transposed,
         "Batch-invariant deterministic GEMM backward in canonical [N,K] layout",
         py::arg("a"), py::arg("dc"), py::arg("fixed_leaf_tree") = false);
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    m.def("seg8_gemm_sm90_compiled", &seg8_gemm_sm90_compiled,
+          "Whether the extension contains the seg8_fp32_sm90.v1 GEMM");
+    m.def("seg8_gemm_sm90", &seg8_gemm_sm90,
+          "seg8_fp32_sm90.v1: a[M,K] @ w[N,K]^T over fixed K segments, FP32 canonical tree",
+          py::arg("a"), py::arg("w"), py::arg("segments"), py::arg("per_cta"),
+          py::arg("out_fp32"), py::arg("cluster_n") = 0, py::arg("max_ctas") = -1,
+          py::arg("fused_fold") = true);
+    m.def("seg8_gemm_probe_sm90", &seg8_gemm_probe_sm90,
+          "seg8_fp32_sm90.v1 probe: FP32 segment partials [segments, M, N] (simulated reference)",
+          py::arg("a"), py::arg("w"), py::arg("segments"));
+    m.def("seg8_qkvg_f2_sm90", &seg8_qkvg_f2_sm90,
+          "seg8_fp32_sm90.v1 q|k|v|gate projection with the strict F2 epilogue: (q, k, v, gate)",
+          py::arg("h"), py::arg("w"), py::arg("positions"), py::arg("cosine"), py::arg("sine"),
+          py::arg("is_local"), py::arg("q_heads"), py::arg("kv_heads"), py::arg("per_cta"),
+          py::arg("cluster_n"), py::arg("tail_groups") = 0, py::arg("tail_z") = 1,
+          py::arg("max_ctas") = -1);
+    m.def("seg8_gemm_sm90_mn", &seg8_gemm_sm90_mn,
+          "seg8_fp32_sm90.v1 with MN-major (transposed) operands read in place: a [M,K] or [K,M] "
+          "(a_mn), w [K,N] (b_mn); must give the bytes of seg8_gemm_sm90 on the transposed copies",
+          py::arg("a"), py::arg("w"), py::arg("a_mn"), py::arg("b_mn"), py::arg("segments"),
+          py::arg("per_cta"), py::arg("out_fp32"), py::arg("cluster_n") = 0,
+          py::arg("cluster_m") = 0, py::arg("max_ctas") = 0, py::arg("k_total") = 0);
+    m.def("seg8_gemm_sm90_trim", &seg8_gemm_sm90_trim,
+          "seg8_fp32_sm90.v1, trimmed fixed-cost instances (cluster_m = 1): modes (a_mn, b_mn) = "
+          "(false, false) w [N,K], (false, true) / (true, true) as seg8_gemm_sm90_mn; must give the "
+          "bytes of the default instances",
+          py::arg("a"), py::arg("w"), py::arg("a_mn"), py::arg("b_mn"), py::arg("segments"),
+          py::arg("per_cta"), py::arg("out_fp32"), py::arg("cluster_n") = 0,
+          py::arg("k_total") = 0);
+    m.def("seg8_gemm_sm90_mn_lanes", &seg8_gemm_sm90_mn_lanes,
+          "seg8_fp32_sm90.v1 MN-major call over `lanes` independent K-blocks side by side (lane l = "
+          "K rows [l K/lanes, (l+1) K/lanes), seg_per_lane contract segments each) in one launch: "
+          "FP32 lane roots [lanes, M, N], or with combine (2 lanes) bf16(root0 + root1); trim: the "
+          "trimmed instances (cluster_m = 1)",
+          py::arg("a"), py::arg("w"), py::arg("a_mn"), py::arg("b_mn"), py::arg("lanes"),
+          py::arg("seg_per_lane"), py::arg("combine"), py::arg("cluster_n") = 0,
+          py::arg("cluster_m") = 0, py::arg("trim") = false);
+    m.def("seg8_gateup_swiglu_sm90", &seg8_gateup_swiglu_sm90,
+          "seg8_fp32_sm90.v1 gate/up GEMM on the packed w_gu = cat[Wg; Wu] with the F5 SwiGLU "
+          "epilogue: [s] or [s, gu] (train)",
+          py::arg("x"), py::arg("w_gu"), py::arg("per_cta"), py::arg("train"),
+          py::arg("cluster_n") = 0, py::arg("max_ctas") = -1);
+    m.def("seg8_gemm_sm90_partials", &seg8_gemm_sm90_partials,
+          "seg8_fp32_sm90.v1: the segments / per_cta FP32 subtree roots [z, M, N] of a @ w^T, "
+          "unfolded, for a fused consumer of the canonical tree top",
+          py::arg("a"), py::arg("w"), py::arg("segments"), py::arg("per_cta"),
+          py::arg("cluster_n") = 0, py::arg("max_ctas") = 0, py::arg("cluster_m") = 0);
+    m.def("seg8_tree_combine_swiglu_sm90", &seg8_tree_combine_swiglu_sm90,
+          "strict gate/up + F5 SwiGLU: s [M, H] from the merged gate/up GEMM's FP32 subtree "
+          "roots [z, M, 2H] (tree top, BF16 gate/up, F5); bytes of swiglu_packed_forward(combine)",
+          py::arg("part"));
+    m.def("seg8_res_f1_sm90_compiled", &seg8_res_f1_sm90_compiled,
+          "Whether the extension contains the seg8 res_f1 (residual + F1 norm) consumer");
+    m.def("seg8_res_f1_persist_sm90", &seg8_res_f1_persist_sm90,
+          "res_f1: [BF16 hidden] or FP32 rank roots -> (residual_out, pre_normed), F1 bytes",
+          py::arg("src"), py::arg("residual"), py::arg("post_w"), py::arg("pre_w"),
+          py::arg("post_eps"), py::arg("pre_eps"));
+    m.def("seg8_tmap_sw128_sm90", &seg8_tmap_sw128_sm90,
+          "seg8: cached SWIZZLE_128B TMA map (CPU byte record) of a long-lived BF16 operand",
+          py::arg("t"), py::arg("box_rows"));
+    m.def("seg8_gemm_sm90_foldpoint", &seg8_gemm_sm90_foldpoint,
+          "seg8_lora_fp32_sm90.v1: FP32 subtree planes [Z, M, N + U] of a@w^T and a@xw^T (extra N-tile)",
+          py::arg("a"), py::arg("w"), py::arg("w_map"), py::arg("xw"), py::arg("xw_map"),
+          py::arg("segments"), py::arg("per_cta"), py::arg("cluster_n") = 0);
+    m.def("seg8_lora_fold_sm90", &seg8_lora_fold_sm90,
+          "seg8_lora_fp32_sm90.v1 fold point: planes + LoRA term -> BF16 (y or dX) and the rounded u / v",
+          py::arg("planes"), py::arg("n_out"), py::arg("up"), py::arg("u_col0"), py::arg("u_cols"),
+          py::arg("lw"), py::arg("lw_map"), py::arg("s"), py::arg("ns"), py::arg("win"),
+          py::arg("scale_l"), py::arg("write_v"));
+#endif
     // registry RMSNorm
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
     m.def("rmsnorm_backward_dx", &rmsnorm_backward_dx, "Batch-invariant RMSNorm backward dx CUDA");
@@ -1252,6 +1465,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Batch-invariant SwiGLU forward for [rows, 2 * intermediate]");
     m.def("swiglu_packed_backward", &swiglu_packed_backward,
           "Batch-invariant SwiGLU backward for [rows, 2 * intermediate]");
+    m.def("swiglu_packed_forward_vec", &swiglu_packed_forward_vec,
+          "Vectorized packed SwiGLU forward (bf16, intermediate % 8 == 0); bytes equal "
+          "swiglu_packed_forward");
+    m.def("swiglu_packed_backward_dgu_vec", &swiglu_packed_backward_dgu_vec,
+          "Vectorized packed SwiGLU backward (bf16, intermediate % 8 == 0) with a packed gradient "
+          "d_gate_up [rows, 2 * intermediate]; bytes equal cat(swiglu_packed_backward, dim=1)");
 
     // SM90 fused routed-expert MLP (profile p5-sm90-fused-mlp-v1)
     m.def("fused_shared_expert_fc1_swiglu", &fused_shared_expert_fc1_swiglu,
@@ -1298,6 +1517,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Pack query offsets, KV lengths and per-sequence page validation flags");
     m.def("gated_attention_write_kv_cache", &gated_attention_write_kv_cache,
           "Copy K/V rows into the paged cache by slot");
+    // Muse overlay op gated_attn: selected only by rl_engine/ops/muse_overlay.py.
+    m.def("gated_attention_ov_attn_forward", &gated_attention_ov_attn_forward,
+          "Overlay gated_attn (6ceb637ed) strict gated attention forward (y, O_b, lse2)");
+    m.def("gated_attention_ov_attn_backward", &gated_attention_ov_attn_backward,
+          "Overlay gated_attn (6ceb637ed) strict gated attention backward (dq, dk, dv, dgate)");
+    m.def("gated_attention_ov_attn_build_id", &gated_attention_ov_attn_build_id,
+          "Overlay gated_attn build identity (commit; sm90a)");
 #endif
     // Deterministic standard-softmax attention (issue #147)
     m.def(
