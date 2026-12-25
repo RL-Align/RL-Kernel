@@ -67,16 +67,24 @@ Notes:
 
 ## Presets and overrides
 
-- **Presets** are named relaxed selections. Official presets come from the Dense
-  ablation (roadmap task 14) and are listed in `OFFICIAL_PRESETS`, which is empty
-  for now. A preset is either validated or not.
+- **Official 3-unit presets (`OFFICIAL_PRESETS`)** remain empty on the 3-unit
+  `consistency.py` API. Per-group G1–G5 presets (`dense-no-g5` and provisional
+  `relaxed-dense-v0` from roadmap task 14) live in `rl_engine/runtime/groups.py`
+  (`GROUP_PRESETS` and `PROVISIONAL_GROUP_PRESETS`) and resolve natively via
+  `GroupSwitchPlan.resolve("relaxed", preset=...)` and
+  `IntegrationPlan.from_mode("relaxed", preset=...)`. Calling
+  `resolve_consistency("relaxed", preset="relaxed-dense-v0")` on the 3-unit API
+  fails closed with a `ValueError` instead of silently approximating G1–G5 onto
+  `attention`/`ffn`/`logp`. See `relaxed-dense-v0.md` and
+  `docs/integrations/per-group-switches.md`.
 - **Error bounds.** A preset declares `error_bounds`: deviation metric name to a
   finite, non-negative limit, for example
   `{"logp_abs_p99": 1e-3, "importance_ratio_abs_p99": 2e-3}`. A validated preset
   must declare them, because relaxed runs are accepted against these bounds.
-  The metric names are fixed together with the ablation in task 14. The
-  selection carries the bounds of its preset; a selection without a preset has
-  none.
+  The final metric names and limits are fixed together with the formal ablation
+  rerun in task 14; provisional presets leave `error_bounds` empty and
+  `validated=False` rather than fabricating bounds. The selection carries the
+  bounds of its preset; a selection without a preset has none.
 - **Overrides** set individual groups to `rl_kernel` or `native`, on top of a
   preset or on their own. Any override marks the selection unvalidated.
 - A relaxed selection must enable at least one group and keep at least one group

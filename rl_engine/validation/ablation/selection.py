@@ -14,6 +14,8 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping
 
+from rl_engine.runtime.groups import GROUP_PRESETS as _RUNTIME_GROUP_PRESETS
+from rl_engine.runtime.groups import ModelFamily as _RuntimeModelFamily
 from rl_engine.validation.ablation._common import canonical_model_sha256, freeze_str_mapping
 from rl_engine.validation.cross_config.schema import SerializableModel
 
@@ -58,7 +60,13 @@ _MODEL_FAMILIES = ("dense",)
 
 GROUP_DEPENDENCIES = MappingProxyType({"G5": frozenset({"G2"})})
 GROUP_TO_SUMMARY_UNIT = MappingProxyType({"attention": "G3", "ffn": "G2", "logp": "G4"})
-GROUP_PRESETS = MappingProxyType({"dense-no-g5": frozenset({"G1", "G2", "G3", "G4"})})
+GROUP_PRESETS = MappingProxyType(
+    {
+        name: frozenset(group.value for group in groups)
+        for name, (family, groups) in _RUNTIME_GROUP_PRESETS.items()
+        if family is _RuntimeModelFamily.DENSE
+    }
+)
 
 CASE_ENV_VARS = MappingProxyType(
     {
@@ -235,21 +243,15 @@ class GroupGranularity(Granularity):
         env[GROUP_ENV_VARS["preset"]] = selection.preset if selection.preset is not None else ""
         return env
 
-    def decode_env(self, env: Mapping[str, str]) -> GroupSelection:
-        raw_mode = env.get(GROUP_ENV_VARS["mode"])
-        if raw_mode is None or not raw_mode.strip():
-            raise GroupSelectionError(
-                f"{GROUP_ENV_VARS['mode']} must be set and non-empty when group env is active"
-            )
+    def decode_env(self, env: Mapping[str, Any]) -> GroupSelection:
+        mode_key = GROUP_ENV_VARS["mode"]
+        raw_mode = _require_non_empty_env_str(env, mode_key)
         mode = raw_mode.strip().lower()
         if mode not in _CONSISTENCY_MODES:
-            raise GroupSelectionError(f"unsupported {GROUP_ENV_VARS['mode']} {raw_mode!r}")
+            raise GroupSelectionError(f"unsupported {mode_key} {raw_mode!r}")
 
-        raw_groups = env.get(GROUP_ENV_VARS["groups"])
-        if raw_groups is None or not raw_groups.strip():
-            raise GroupSelectionError(
-                f"{GROUP_ENV_VARS['groups']} must be set and non-empty when group env is active"
-            )
+        groups_key = GROUP_ENV_VARS["groups"]
+        raw_groups = _require_non_empty_env_str(env, groups_key)
         stripped_groups = raw_groups.strip()
         if stripped_groups.lower() == "none":
             enabled_groups: tuple[str, ...] = ()
@@ -257,13 +259,19 @@ class GroupGranularity(Granularity):
             tokens = [token.strip() for token in stripped_groups.split(",")]
             if any(not token for token in tokens):
                 raise GroupSelectionError(
-                    f"{GROUP_ENV_VARS['groups']} contains empty group entry: {raw_groups!r}"
+                    f"{groups_key} contains empty group entry: {raw_groups!r}"
                 )
             enabled_groups = tuple(tokens)
 
-        model_family = env.get(GROUP_ENV_VARS["model_family"], "dense").strip().lower()
-        raw_preset = env.get(GROUP_ENV_VARS["preset"])
-        preset = raw_preset.strip() or None if raw_preset is not None else None
+        model_family = (
+            _require_env_str(env, GROUP_ENV_VARS["model_family"], default="dense").strip().lower()
+        )
+        preset_key = GROUP_ENV_VARS["preset"]
+        if preset_key in env:
+            raw_preset = _require_env_str(env, preset_key, default="")
+            preset: str | None = raw_preset.strip() or None
+        else:
+            preset = None
 
         selection = GroupSelection.from_groups(
             enabled_groups,
@@ -273,20 +281,19 @@ class GroupGranularity(Granularity):
         allowed_modes = {"off", "observe"} if selection.is_native() else {selection.mode_name()}
         if mode not in allowed_modes:
             raise GroupSelectionError(
-                f"{GROUP_ENV_VARS['mode']}={mode!r} conflicts with groups "
-                f"{selection.enabled_groups()}"
+                f"{mode_key}={mode!r} conflicts with groups {selection.enabled_groups()}"
             )
 
-        if GROUP_ENV_VARS["validated"] in env:
-            raw_validated = env[GROUP_ENV_VARS["validated"]].strip().lower()
+        validated_key = GROUP_ENV_VARS["validated"]
+        if validated_key in env:
+            raw_validated = _require_env_str(env, validated_key, default="").strip().lower()
             if raw_validated not in {"true", "false"}:
                 raise GroupSelectionError(
-                    f"{GROUP_ENV_VARS['validated']} must be 'true' or 'false'; "
-                    f"got {raw_validated!r}"
+                    f"{validated_key} must be 'true' or 'false'; got {raw_validated!r}"
                 )
             if (raw_validated == "true") != selection.validated:
                 raise GroupSelectionError(
-                    f"{GROUP_ENV_VARS['validated']}={raw_validated!r} conflicts with selection "
+                    f"{validated_key}={raw_validated!r} conflicts with selection "
                     f"validated={selection.validated}"
                 )
         return selection
@@ -434,14 +441,14 @@ class UnitGranularity(Granularity):
     ) -> dict[str, str]:
         return self._base_runtime_env(selection, observe_when_native=observe_when_native)
 
-    def decode_env(self, env: Mapping[str, str]) -> GroupSelection:
+    def decode_env(self, env: Mapping[str, Any]) -> GroupSelection:
         units: dict[str, str] = {}
         for unit in UNIT_IDS:
-            case_id = env.get(CASE_ENV_VARS[unit], "P/P").strip().upper()
+            case_key = CASE_ENV_VARS[unit]
+            case_id = _require_env_str(env, case_key, default="P/P").strip().upper()
             if case_id not in {"R/R", "P/P"}:
                 raise GroupSelectionError(
-                    f"{CASE_ENV_VARS[unit]} must be R/R or P/P for a symmetric selection; "
-                    f"got {case_id!r}"
+                    f"{case_key} must be R/R or P/P for a symmetric selection; got {case_id!r}"
                 )
             units[unit] = "rl_kernel" if case_id == "R/R" else "native"
         return GroupSelection.from_units(units)
@@ -814,15 +821,37 @@ def selection_runtime_env(
     )
 
 
+def _require_env_str(env: Mapping[str, Any], key: str, *, default: str) -> str:
+    if key not in env:
+        return default
+    value = env[key]
+    if not isinstance(value, str):
+        raise GroupSelectionError(f"{key} must be a string; got {type(value).__name__}")
+    return value
+
+
+def _require_non_empty_env_str(env: Mapping[str, Any], key: str) -> str:
+    if key not in env:
+        raise GroupSelectionError(f"{key} must be set and non-empty when group env is active")
+    value = env[key]
+    if not isinstance(value, str):
+        raise GroupSelectionError(f"{key} must be a string; got {type(value).__name__}")
+    if not value.strip():
+        raise GroupSelectionError(f"{key} must be set and non-empty when group env is active")
+    return value
+
+
 def selection_from_environment(
-    environment: Mapping[str, str] | None = None,
+    environment: Mapping[str, Any] | None = None,
 ) -> GroupSelection:
     """Rebuild the selection a process saw, prioritizing group env vars."""
 
-    source = os.environ if environment is None else dict(environment)
-    is_group = any(
-        source.get(key) is not None for key in (GROUP_ENV_VARS["groups"], GROUP_ENV_VARS["mode"])
-    )
+    if environment is not None and not isinstance(environment, Mapping):
+        raise GroupSelectionError(
+            f"environment must be a mapping; got {type(environment).__name__}"
+        )
+    source: Mapping[str, Any] = os.environ if environment is None else dict(environment)
+    is_group = any(key in source for key in (GROUP_ENV_VARS["groups"], GROUP_ENV_VARS["mode"]))
     return get_granularity("group" if is_group else "unit").decode_env(source)
 
 

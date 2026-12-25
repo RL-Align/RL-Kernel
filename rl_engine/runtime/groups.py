@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import Any
@@ -38,9 +41,6 @@ DENSE_GROUPS = frozenset({G1, G2, G3, G4, G5})
 MOE_GROUPS = DENSE_GROUPS | {G6, G7}
 MODEL_GROUPS = MappingProxyType({ModelFamily.DENSE: DENSE_GROUPS, ModelFamily.MOE: MOE_GROUPS})
 GROUP_DEPENDENCIES = MappingProxyType({G5: frozenset({G2})})
-GROUP_PRESETS: Mapping[str, tuple[ModelFamily, frozenset[OperatorGroup]]] = MappingProxyType(
-    {"dense-no-g5": (ModelFamily.DENSE, DENSE_GROUPS - {G5})}
-)
 
 
 def _parse_groups(
@@ -88,6 +88,222 @@ def validate_group_selection(
     else:
         raise ValueError(f"{mode.value} is a legacy mode and does not select operator groups")
     return selected
+
+
+def _normalize_error_bounds(bounds: Mapping[str, float] | None) -> dict[str, float]:
+    """Validate predeclared error bounds: metric name -> finite, non-negative limit."""
+
+    normalized: dict[str, float] = {}
+    for raw_name, raw_value in (bounds or {}).items():
+        name = str(raw_name).strip()
+        if not name:
+            raise ValueError("error bound names must be non-empty")
+        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+            raise ValueError(f"error bound {name!r} must be a number; got {raw_value!r}")
+        value = float(raw_value)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"error bound {name!r} must be finite and non-negative; got {value}")
+        normalized[name] = value
+    return normalized
+
+
+@dataclass(frozen=True)
+class ProvisionalGroupPreset:
+    """Provisional relaxed preset metadata backed by :class:`OperatorGroup` switches.
+
+    Uses :func:`validate_group_selection` as the single source of truth for
+    model-family membership, relaxed proper-subset checks, and group
+    dependencies (``G5 => G2``). Provisional presets always have
+    ``validated=False``, empty or non-final ``error_bounds``, and are never
+    reported as bitwise-consistent.
+    """
+
+    name: str
+    version: str
+    model_family: ModelFamily
+    rl_kernel_groups: frozenset[OperatorGroup]
+    validated: bool = False
+    provisional: bool = True
+    error_bounds: Mapping[str, float] = field(default_factory=dict)
+    source_candidate: str = ""
+    source_reference: str = ""
+    description: str = ""
+    blockers: tuple[str, ...] = ()
+    tbd_fields: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        name = str(self.name).strip()
+        version = str(self.version).strip()
+        if not name:
+            raise ValueError("provisional preset name must be non-empty")
+        if not version:
+            raise ValueError("provisional preset version must be non-empty")
+        family = ModelFamily(self.model_family)
+        selected = validate_group_selection(self.rl_kernel_groups, RLKernelMode.RELAXED, family)
+        bounds = _normalize_error_bounds(self.error_bounds)
+        if self.provisional and self.validated:
+            raise ValueError(
+                f"provisional preset {name!r} must have validated=False until finalized"
+            )
+        if self.validated and not bounds:
+            raise ValueError(f"validated preset {name!r} must declare error_bounds")
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "version", version)
+        object.__setattr__(self, "model_family", family)
+        object.__setattr__(self, "rl_kernel_groups", selected)
+        object.__setattr__(self, "error_bounds", MappingProxyType(bounds))
+        object.__setattr__(self, "blockers", tuple(self.blockers))
+        object.__setattr__(self, "tbd_fields", tuple(self.tbd_fields))
+
+    @property
+    def native_groups(self) -> frozenset[OperatorGroup]:
+        return MODEL_GROUPS[self.model_family] - self.rl_kernel_groups
+
+    @property
+    def requires_bitwise_consistency(self) -> bool:
+        return False
+
+    @property
+    def bitwise_claim(self) -> bool:
+        return False
+
+    @property
+    def group_states(self) -> dict[str, str]:
+        ordered = sorted(MODEL_GROUPS[self.model_family], key=lambda group: group.value)
+        return {
+            group.value: ("rl_kernel" if group in self.rl_kernel_groups else "native")
+            for group in ordered
+        }
+
+    @property
+    def sha256(self) -> str:
+        """Canonical SHA-256 fingerprint of the preset identity."""
+
+        canonical = json.dumps(
+            {
+                "name": self.name,
+                "version": self.version,
+                "model_family": self.model_family.value,
+                "rl_kernel_groups": sorted(group.value for group in self.rl_kernel_groups),
+                "native_groups": sorted(group.value for group in self.native_groups),
+                "validated": self.validated,
+                "error_bounds": dict(self.error_bounds),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def to_group_switch_plan(self) -> GroupSwitchPlan:
+        """Resolve this preset into an executable :class:`GroupSwitchPlan`."""
+
+        return GroupSwitchPlan.resolve(
+            RLKernelMode.RELAXED,
+            model_family=self.model_family,
+            preset=self.name,
+        )
+
+    def to_preset_selection_record(self) -> dict[str, Any]:
+        """Task 19 B2 ``preset_selection.json`` handoff record."""
+
+        return {
+            "schema_version": 1,
+            "mode": RLKernelMode.RELAXED.value,
+            "preset": {
+                "name": self.name,
+                "version": self.version,
+                "sha256": self.sha256,
+                "validated": self.validated,
+                "provisional": self.provisional,
+                "error_bounds": dict(self.error_bounds),
+            },
+            "model_family": self.model_family.value,
+            "rl_kernel_groups": sorted(group.value for group in self.rl_kernel_groups),
+            "native_groups": sorted(group.value for group in self.native_groups),
+            "groups": self.group_states,
+            "validated": self.validated,
+            "requires_bitwise_consistency": self.requires_bitwise_consistency,
+            "bitwise_claim": self.bitwise_claim,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "version": self.version,
+            "sha256": self.sha256,
+            "model_family": self.model_family.value,
+            "rl_kernel_groups": sorted(group.value for group in self.rl_kernel_groups),
+            "native_groups": sorted(group.value for group in self.native_groups),
+            "groups": self.group_states,
+            "validated": self.validated,
+            "provisional": self.provisional,
+            "error_bounds": dict(self.error_bounds),
+            "requires_bitwise_consistency": self.requires_bitwise_consistency,
+            "bitwise_claim": self.bitwise_claim,
+            "source_candidate": self.source_candidate,
+            "source_reference": self.source_reference,
+            "description": self.description,
+            "blockers": list(self.blockers),
+            "tbd_fields": list(self.tbd_fields),
+        }
+
+
+PROVISIONAL_GROUP_PRESETS: Mapping[str, ProvisionalGroupPreset] = MappingProxyType(
+    {
+        "relaxed-dense-v0": ProvisionalGroupPreset(
+            name="relaxed-dense-v0",
+            version="0.1.0-provisional",
+            model_family=ModelFamily.DENSE,
+            rl_kernel_groups=frozenset({G1, G3, G4}),
+            validated=False,
+            provisional=True,
+            error_bounds={},
+            source_candidate="no-G5-no-G2",
+            source_reference=(
+                "RL-Align/RL-Kernel#872 comment 8020761974 (Task 12 H100 r7 preliminary)"
+            ),
+            description=(
+                "Provisional Dense relaxed preset from Task 12 H100 r7 candidate "
+                "no-G5-no-G2 (G1/G3/G4 on RL-Kernel, G2/G5 native). Executable via "
+                "GroupSwitchPlan / IntegrationPlan.from_mode, but unvalidated with "
+                "empty error_bounds until PR #1396, formal Task 12 rerun, and TP4 "
+                "verification finalize it."
+            ),
+            blockers=(
+                "PR #1396 (G4 fix) and removal of the 3 local Python-only r7 fixes",
+                (
+                    "Formal same-revision Task 12 rerun (r7 reused the r5 native "
+                    "baseline on 1xH100) to confirm no-G5-no-G2 and establish final "
+                    "error_bounds"
+                ),
+                (
+                    "Multi-GPU TP4 (2x4 H100) verification of G5 native behavior "
+                    "and step-time overhead"
+                ),
+                (
+                    "Task 19 B2 relaxed launcher wiring (preset_selection.json and "
+                    "preset_evidence.json emission, plus arms.py B2 enablement)"
+                ),
+            ),
+            tbd_fields=(
+                "error_bounds",
+                "validated",
+                "step_time_vs_native",
+                "multi_gpu_g5_verification",
+            ),
+        )
+    }
+)
+
+GROUP_PRESETS: Mapping[str, tuple[ModelFamily, frozenset[OperatorGroup]]] = MappingProxyType(
+    {
+        "dense-no-g5": (ModelFamily.DENSE, DENSE_GROUPS - {G5}),
+        **{
+            name: (preset.model_family, preset.rl_kernel_groups)
+            for name, preset in PROVISIONAL_GROUP_PRESETS.items()
+        },
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -150,6 +366,16 @@ class GroupSwitchPlan:
     @property
     def bitwise_consistent_eligible(self) -> bool:
         return self.mode is RLKernelMode.STRICT
+
+    def to_preset_selection_record(self) -> dict[str, Any]:
+        """Build Task 19 B2 ``preset_selection.json`` record for a registered preset."""
+
+        if self.preset is None or self.preset not in PROVISIONAL_GROUP_PRESETS:
+            raise ValueError(
+                "preset_selection.json metadata is only defined for registered presets; "
+                f"got preset={self.preset!r}"
+            )
+        return PROVISIONAL_GROUP_PRESETS[self.preset].to_preset_selection_record()
 
     def to_dict(self) -> dict[str, Any]:
         return {
