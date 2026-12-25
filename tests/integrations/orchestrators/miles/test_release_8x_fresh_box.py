@@ -94,3 +94,24 @@ def test_run_8x_refuses_a_deadline_shorter_than_the_caps(tmp_path):
     # 21 steps: smoke 900 s + main 900 + 180 x 21 s + 900 s margin = 6480 s; one hour is not enough
     p = _run_8x(tmp_path, int(time.time()) + 3600)
     assert p.returncode == 2 and "need 6480s" in p.stdout, p.stdout + p.stderr
+
+
+def test_run_disables_ray_log_dedup():
+    # 4 engines print the same-pattern views-vs-checkpoint line; Ray's dedup would drop / suffix them
+    from rl_engine.integrations.orchestrators.miles.muse_glimmer import launch
+    import inspect
+    assert 'env["RAY_DEDUP_LOGS"] = "0"' in inspect.getsource(launch.run)
+
+
+def test_views_report_parses_a_ray_dedup_line(tmp_path):
+    import json as _json
+    from rl_engine.integrations.orchestrators.miles import env as menv
+    from rl_engine.integrations.orchestrators.miles.muse_glimmer import launch
+    (tmp_path / "run.json").write_text(_json.dumps({"environment": {menv.SGLANG_VERIFY_WEIGHTS: "/m"}}))
+    rep = '{"checked": 51, "mismatched": [], "padding": {"rows": 704, "nonzero": 0}}'
+    lines = [f"\x1b[36m(CommandActor pid=1)\x1b[0m [t PID2] {launch._VIEWS_LINE}{rep}",
+             f"\x1b[36m(CommandActor pid=3)\x1b[0m [t PID4] {launch._VIEWS_LINE}{rep}\x1b[2m [repeated 3x across cluster]"
+             " (Ray deduplicates logs by default.)\x1b[0m"]
+    (tmp_path / "train.log").write_text("\n".join(lines) + "\n")
+    v = launch._weight_views_verified(tmp_path)
+    assert v["problems"] == [] and len(v["reports"]) == 2

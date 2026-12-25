@@ -27,6 +27,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -309,6 +310,11 @@ def run(ns: argparse.Namespace) -> int:
     base.pop(menv.SGLANG_PACKAGE_ENV, None)
     env = {**base, **p["env"], **keep}
     env["M2_REWARD_TOKENIZER"] = str(staged)
+    # Ray's driver-side log dedup (on by default) folds lines that differ only in numbers across actors into one
+    # "<last line> [repeated Nx across cluster]" (and drops a single repeat): with 4 engines the SGLang
+    # views-vs-checkpoint reports (and decode stats, markers) that the verdict parses from train.log would be
+    # dropped or made unparseable. The 2x layout has one engine and never hit it.
+    env["RAY_DEDUP_LOGS"] = "0"
     if not p["native"]:
         menv.check_known(env)
     _check_gpus(p["layout"], env)
@@ -669,6 +675,7 @@ def _one_update_steps(out: Path, *, steps: int, dp: int, microbatches: int) -> d
 
 
 _VIEWS_LINE = "RLK sglang-strict: weight views vs checkpoint: "
+_RAY_DEDUP_TAIL = re.compile(r"\s*(?:\x1b\[[0-9;]*m)*\s*\[repeated \d+x across cluster\].*$")
 
 
 def _weight_views_verified(out: Path) -> dict[str, Any]:
@@ -686,8 +693,8 @@ def _weight_views_verified(out: Path) -> dict[str, Any]:
         i = line.find(_VIEWS_LINE)
         if i < 0:
             continue
-        try:
-            reports.append(json.loads(line[i + len(_VIEWS_LINE):].strip()))
+        try:  # tolerate a Ray dedup suffix ("... [repeated 3x across cluster]", possibly ANSI-dimmed)
+            reports.append(json.loads(_RAY_DEDUP_TAIL.sub("", line[i + len(_VIEWS_LINE):]).strip()))
         except json.JSONDecodeError:
             problems.append(f"unparseable views-vs-checkpoint report: {line[i:][:160]}")
     if not reports:
