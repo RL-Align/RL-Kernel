@@ -72,17 +72,21 @@ class _CanonicalAscendRMSNorm(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, weight, eps, logical_keys, parameter_id):
-        from rl_engine.backends.ascend.norm.rmsnorm import _C_npu
+        from rl_engine.backends.ascend.norm.rmsnorm import _fixed_rstd, _npu_ext
 
         session = active_session()
         if session is None:
             raise RuntimeError("canonical RMSNorm requires an active backward session")
+        ext = _npu_ext()
+        if ext is None:
+            raise RuntimeError(
+                "rmsnorm_ascend is not compiled into the extension. Rebuild with "
+                "KERNEL_ALIGN_FORCE_ASCEND=1 on an Ascend NPU host: 'pip install -e .'"
+            )
         x_c = x.contiguous()
         weight_c = weight.contiguous()
-        from rl_engine.backends.ascend.norm.rmsnorm import _fixed_rstd
-
         rstd = _fixed_rstd(x_c.float(), float(eps))
-        y = _C_npu.rmsnorm_ascend(x_c, weight_c, rstd)
+        y = ext.rmsnorm_ascend(x_c, weight_c, rstd)
         ctx.save_for_backward(x_c, weight_c, rstd)
         ctx.session = session
         ctx.parameter_id = str(parameter_id)
