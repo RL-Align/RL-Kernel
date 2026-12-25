@@ -20,7 +20,8 @@
         "audio_connector_num_layers": 8,
         "audio_ff_bias": true,
         "connector_ff_bias": true,
-        "use_prompt_adaln_single": true
+        "use_prompt_adaln_single": true,
+        "scale_shift_table_dtype": "float32"
       },
       "metadata": {
         "model_version": "2.5.0",
