@@ -88,7 +88,7 @@ def canonical(backend, x, w, ids, parameter_id="lm_head"):
         ids,
         parameter_id=parameter_id,
         forward_op=TritonLMHeadOp().forward_fp32,
-        matmul_op=TritonLMHeadOp.matmul_fp32,
+        matmul_op=TritonLMHeadOp.matmul_grad,
     )
 
 
@@ -303,7 +303,7 @@ def test_bias_only_backward_provenance(backend, monkeypatch):
     dy = torch.arange(y.numel(), device=y.device, dtype=y.dtype).reshape_as(y)
     # Install spies after forward, which itself projects through GEMM on Triton.
     target, names = (
-        (sm90._C, ("det_gemm_rowwise_fwd_fp32", "det_gemm_fwd"))
+        (sm90._C, ("det_gemm_rowwise_fwd_fp32", "det_gemm_rowwise_fwd_bf16", "det_gemm_fwd"))
         if backend == "sm90"
         else (triton_lm_head, ("_triton_gemm",))
     )
@@ -449,6 +449,80 @@ def test_empty_autograd(backend, entry, m, v):
 
 
 @HOPPER
+@pytest.mark.parametrize(("m", "n"), [(1, 7), (15, 17), (17, 31), (33, 48), (47, 49)])
+@pytest.mark.parametrize("offset", (0, 1))
+def test_sm90_tail_tiles_match_explicit_padding(m, n, offset):
+    torch.manual_seed(64217)
+    x = rand(m * 64 + offset)[offset:].view(m, 64)
+    w = rand(n * 64 + offset)[offset:].view(n, 64)
+    bias = rand(n)
+    layer = op("sm90")
+    padded = layer.forward_fp32(
+        F.pad(x, (0, 0, 0, -m % 16)),
+        F.pad(w, (0, 0, 0, -n % 16)),
+        bias=F.pad(bias, (0, -n % 16)),
+    )
+    bits(layer.forward_fp32(x, w, bias=bias), padded[:m, :n])
+
+
+@HOPPER
+@pytest.mark.parametrize(("k", "n"), [(7, 16), (32, 32), (48, 17), (257, 64), (512, 128)])
+@pytest.mark.parametrize("dtype", (BF16, torch.float32))
+def test_sm90_rowwise_matches_transposed_projection(k, n, dtype):
+    torch.manual_seed(64217)
+    a, b = rand(19, k, dtype=dtype), rand(k, n)
+    for rhs in (b, b.t().contiguous().t(), F.pad(b.flatten(), (1, 0))[1:].view_as(b)):
+        expected = _C.lm_head_sm90_forward_fp32(a, rhs.t().contiguous(), None)
+        bits(_C.det_gemm_rowwise_fwd_fp32(a, rhs), expected)
+        bits(_C.det_gemm_rowwise_fwd_bf16(a, rhs), expected.bfloat16())
+
+
+@HOPPER
+def test_sm90_backward_accepts_strided_dy():
+    x, w = rand(64, 128).requires_grad_(), rand(256, 128).requires_grad_()
+    for entry in ENTRIES:
+        y = getattr(op("sm90"), entry)(x, w)
+        dy = rand(64, 512, dtype=y.dtype)[:, ::2]
+        dx, dw = torch.autograd.grad(y, (x, w), dy)
+        for a, b, actual in ((dy, w, dx), (dy.t(), x, dw)):
+            ref = _C.lm_head_sm90_forward_fp32(a.contiguous(), b.t().contiguous(), None)
+            bits(actual, ref.bfloat16())
+
+
+def incremental_peak(run):
+    run()  # Warm up Triton and autograd before measuring live tensor storage.
+    torch.cuda.reset_peak_memory_stats()
+    baseline = torch.cuda.memory_allocated()
+    result = run()
+    return result, torch.cuda.max_memory_allocated() - baseline
+
+
+@HOPPER
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_lm_head_backward_avoids_full_weight_temporaries(backend, entry):
+    x, w = rand(16, 256).requires_grad_(), rand(8192, 256)
+    forward = getattr(op(backend), entry)
+    y = forward(x, w)
+    dy = torch.randn_like(y)
+    (dx,), peak = incremental_peak(lambda: torch.autograd.grad(y, x, dy, retain_graph=True))
+    assert peak < w.nbytes
+
+    w.requires_grad_()
+    y = forward(x.detach(), w)
+    (dw,), peak = incremental_peak(lambda: torch.autograd.grad(y, w, dy, retain_graph=True))
+    # Allow small input packing buffers, but no extra weight-sized allocation.
+    assert peak < 2 * dw.nbytes
+    for a, b, actual in ((dy, w, dx), (dy.t(), x, dw)):
+        expected = (
+            _C.lm_head_sm90_forward_fp32(a, b.t().contiguous(), None)
+            if backend == "sm90"
+            else TritonLMHeadOp.matmul_fp32(a, b)
+        )
+        bits(actual, expected.bfloat16())
+
+
+@HOPPER
 @pytest.mark.parametrize("m", (8, 64, 512, 4096), ids=lambda m: f"m{m}")
 def test_qwen36_standalone_dx_invariance(m):
     torch.manual_seed(64217)
@@ -540,6 +614,25 @@ def test_leaf_boundaries(k, sm90_tp):
 
 
 @HOPPER
+@pytest.mark.parametrize("h", (63, 64, 128))
+def test_canonical_tp_unaligned_leaf_layout(h, sm90_tp):
+    dy, weight = rand(7, 97), rand(97, h)
+    reference = _C.det_gemm_fwd(F.pad(dy, (0, 31)), F.pad(weight, (0, 0, 0, 31)))
+    bits(_canonical_column_input_gradient(dy, weight, 8), reference)
+
+
+@HOPPER
+def test_sm90_unaligned_weight_storage(sm90_tp):
+    x, w = rand(16, 512), rand(8193, 512)
+    layer = op("sm90")
+    y, peak = incremental_peak(lambda: layer(x, w))
+    assert peak < w.nbytes
+    # One TMA operand plus small padded activation buffers fits under two shards.
+    _, peak = incremental_peak(lambda: _canonical_column_input_gradient(y, w, 8))
+    assert peak < 2 * w.nbytes
+
+
+@HOPPER
 @pytest.mark.parametrize("k", (31040, 31041))
 @pytest.mark.parametrize("seed", (64217, 64218, 64219))
 def test_leaf_accuracy(k, seed, sm90_tp):
@@ -612,7 +705,7 @@ def test_standalone_accuracy(backend, v):
         accuracy("db", db, callback.sum(0))
         kernel = snapshot_backward_runtime()["lm_head"]["kernel_ids"]
         assert kernel == (
-            ["rl_engine._C.det_gemm_rowwise_fwd_fp32"]
+            ["rl_engine._C.det_gemm_rowwise_fwd_bf16"]
             if backend == "sm90"
             else ["rl_engine.backends.shared.triton.gemm.det_gemm._triton_gemm"]
         )

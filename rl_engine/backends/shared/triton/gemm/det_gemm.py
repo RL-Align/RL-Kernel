@@ -2,7 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Batch- and TP-invariant deterministic GEMM, Triton path.
 
-BF16 outputs use the same arithmetic graph as the native deterministic kernel:
+Default BF16 outputs use the same arithmetic graph as the native deterministic kernel:
 each canonical K-tree leaf contains at most 32 values, accumulates in FP32, and
 rounds to BF16.  Separate Triton kernels then evaluate the canonical midpoint
 tree with BF16 nodes.  The strict ROCm leaf keeps the native gfx942 scalar FMA
@@ -12,6 +12,8 @@ does not match the scalar reference at every BF16 rounding boundary.
 
 Autotuning and split-K are intentionally disabled.  FP32-output calls preserve
 the earlier fixed-order, no-split-K contract and do not use BF16 tree nodes.
+The LM head explicitly selects compensated FP32 accumulation and may round
+once to BF16 at the final store.
 """
 
 from __future__ import annotations
@@ -740,11 +742,15 @@ if _TRITON_AVAILABLE:
 
 
 def _triton_gemm_fp32(
-    a: torch.Tensor, b: torch.Tensor, *, compensate: bool = False
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    compensate: bool = False,
+    output_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     M, K = a.shape
     _, N = b.shape
-    c = torch.empty((M, N), device=a.device, dtype=torch.float32)
+    c = torch.empty((M, N), device=a.device, dtype=output_dtype)
     if M == 0 or N == 0:
         return c
     if K == 0:
@@ -787,10 +793,10 @@ def _triton_gemm(
 ) -> torch.Tensor:
     """Compatibility entry point for canonical Triton linear operators."""
 
-    if output_dtype == torch.float32:
-        return _triton_gemm_fp32(a, b, compensate=compensate)
+    if output_dtype == torch.float32 or (compensate and output_dtype == torch.bfloat16):
+        return _triton_gemm_fp32(a, b, compensate=compensate, output_dtype=output_dtype)
     if compensate:
-        raise ValueError("compensated GEMM requires FP32 output")
+        raise ValueError("compensated GEMM requires FP32 or BF16 output")
     if output_dtype is None or output_dtype == torch.bfloat16:
         return _triton_tree_gemm(a, b)
     raise TypeError(f"unsupported deterministic Triton GEMM output dtype: {output_dtype}")

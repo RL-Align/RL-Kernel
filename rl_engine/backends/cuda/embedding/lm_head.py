@@ -16,6 +16,18 @@ from rl_engine.utils.logger import logger
 _SUPPORTED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
 
 
+def _rowwise_gradient_symbol(hidden: torch.Tensor, weight: torch.Tensor) -> str:
+    # Both kernels have the same FP32 reduction. Keep older rowwise builds
+    # working, and never substitute the legacy BF16 reduction tree here.
+    if (
+        hidden.dtype == weight.dtype == torch.bfloat16
+        and hasattr(_C, "det_gemm_rowwise_fwd_fp32")
+        and hasattr(_C, "det_gemm_rowwise_fwd_bf16")
+    ):
+        return "det_gemm_rowwise_fwd_bf16"
+    return "det_gemm_rowwise_fwd_fp32"
+
+
 def _is_hopper(device: torch.device) -> bool:
     try:
         return torch.cuda.get_device_capability(device)[0] == 9
@@ -62,7 +74,7 @@ class _SM90LMHeadFunction(torch.autograd.Function):
                 raise RuntimeError(
                     "SM90 LM-head backward requires the deterministic GEMM extension"
                 )
-            symbol = "det_gemm_rowwise_fwd_fp32"
+            symbol = _rowwise_gradient_symbol(hidden, weight)
             # The legacy BF16 tree rounds intermediate nodes. Only auto mode
             # permits that change in arithmetic when loading an older extension.
             if (
@@ -83,7 +95,8 @@ class _SM90LMHeadFunction(torch.autograd.Function):
                     gemm(dy.contiguous(), weight.contiguous()).reshape_as(hidden).to(hidden.dtype)
                 )
             if ctx.needs_input_grad[1]:
-                grad_weight = gemm(dy.t().contiguous(), hidden_rows.contiguous()).to(weight.dtype)
+                # The rowwise kernel can consume the transposed dY view directly.
+                grad_weight = gemm(dy.t(), hidden_rows.contiguous()).to(weight.dtype)
             used_gemm = True
         if ctx.has_bias and ctx.needs_input_grad[2]:
             grad_bias = lm_head_bias_gradient(dy, bias.dtype)

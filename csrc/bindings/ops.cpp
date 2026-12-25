@@ -81,6 +81,7 @@ torch::Tensor rope_apply_sm90(torch::Tensor x, torch::Tensor cos, torch::Tensor 
 torch::Tensor embedding_sm90_forward(torch::Tensor token_ids, torch::Tensor weight);
 torch::Tensor embedding_sm90_forward_fp32(torch::Tensor token_ids, torch::Tensor weight);
 torch::Tensor det_gemm_rowwise_fwd_fp32(torch::Tensor a, torch::Tensor b);
+torch::Tensor det_gemm_rowwise_fwd_bf16(torch::Tensor a, torch::Tensor b);
 torch::Tensor lm_head_sm90_forward(torch::Tensor hidden,
                                    torch::Tensor weight,
                                    torch::optional<torch::Tensor> bias);
@@ -554,6 +555,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Single-card SM90 batch-invariant embedding forward with fp32 output");
     m.def("det_gemm_rowwise_fwd_fp32", &det_gemm_rowwise_fwd_fp32,
           "Row-independent GEMM with FP32 accumulation and storage");
+    m.def("det_gemm_rowwise_fwd_bf16", &det_gemm_rowwise_fwd_bf16,
+          "Row-independent GEMM with FP32 accumulation and a BF16 final store");
     m.def("lm_head_sm90_forward", &lm_head_sm90_forward,
           "Single-card SM90 batch-invariant LM-head forward");
     m.def("lm_head_sm90_forward_fp32", &lm_head_sm90_forward_fp32,

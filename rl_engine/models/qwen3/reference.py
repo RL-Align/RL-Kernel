@@ -586,7 +586,7 @@ class Qwen3DenseBIModel:
                 keys.reshape(-1, 2),
                 forward_op=lm_head_op.forward_fp32,
                 matmul_op=(
-                    lm_head_op.matmul_fp32
+                    lm_head_op.matmul_grad
                     if lm_family == "triton"
                     else self.profile_ops.get("det_gemm").forward_accum_fp32
                 ),
@@ -797,7 +797,7 @@ class Qwen3DenseBIModel:
                     keys.reshape(-1, 2),
                     forward_op=lm_head_op.forward_fp32,
                     matmul_op=(
-                        lm_head_op.matmul_fp32
+                        lm_head_op.matmul_grad
                         if lm_family == "triton"
                         else self.profile_ops.get("det_gemm").forward_accum_fp32
                     ),

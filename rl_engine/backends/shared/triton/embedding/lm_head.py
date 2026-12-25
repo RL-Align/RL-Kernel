@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -57,11 +58,9 @@ class _TritonLMHeadFn(torch.autograd.Function):
                 grad_weight = torch.zeros_like(weight)
         elif any(ctx.needs_input_grad[:2]):
             if ctx.needs_input_grad[0]:
-                grad_hidden = (
-                    TritonLMHeadOp.matmul_fp32(dy, weight).reshape_as(hidden).to(hidden.dtype)
-                )
+                grad_hidden = TritonLMHeadOp.matmul_grad(dy, weight).reshape_as(hidden)
             if ctx.needs_input_grad[1]:
-                grad_weight = TritonLMHeadOp.matmul_fp32(dy.t(), hidden_rows).to(weight.dtype)
+                grad_weight = TritonLMHeadOp.matmul_grad(dy.t(), hidden_rows)
             used_gemm = True
         if ctx.has_bias and ctx.needs_input_grad[2]:
             grad_bias = lm_head_bias_gradient(dy, bias.dtype)
@@ -89,8 +88,22 @@ class TritonLMHeadOp:
 
     @staticmethod
     def matmul_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        """Use the same compensated projection for logits and both kinds of LM-head VJP."""
+        """Keep logits in FP32 through bias addition."""
         return _triton_gemm(a, b, output_dtype=torch.float32, compensate=True)
+
+    @staticmethod
+    def matmul_grad(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """Round the compensated FP32 result only at the final BF16 store."""
+        # CUDA lowers the store to round-to-nearest-even. The Triton interpreter
+        # truncates this conversion, so keep the original PyTorch cast there
+        # and on backends where the fused store has not been validated.
+        if (
+            a.device.type != "cuda"
+            or torch.version.hip is not None
+            or os.environ.get("TRITON_INTERPRET") == "1"
+        ):
+            return TritonLMHeadOp.matmul_fp32(a, b).to(torch.bfloat16)
+        return _triton_gemm(a, b, output_dtype=torch.bfloat16, compensate=True)
 
     def __call__(
         self,

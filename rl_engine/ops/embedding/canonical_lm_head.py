@@ -26,24 +26,24 @@ class _CanonicalCudaLMHead(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
+        from rl_engine.backends.cuda.embedding.lm_head import _rowwise_gradient_symbol
+
         hidden, weight = ctx.saved_tensors
         hidden_rows = hidden.reshape(-1, hidden.shape[-1])
         grad_rows = grad_out.reshape(hidden_rows.size(0), weight.size(0)).float()
-        grad_hidden = (
-            _C.det_gemm_rowwise_fwd_fp32(grad_rows, weight).reshape_as(hidden).to(hidden.dtype)
-        )
+        symbol = _rowwise_gradient_symbol(hidden, weight)
+        gemm = getattr(_C, symbol)
+        grad_hidden = gemm(grad_rows, weight).reshape_as(hidden).to(hidden.dtype)
 
         def reducer(rows, grads):
-            return _C.det_gemm_rowwise_fwd_fp32(grads.float().t().contiguous(), rows).to(
-                weight.dtype
-            )
+            return gemm(grads.float().t(), rows).to(weight.dtype)
 
         grad_weight = ctx.session.submit_linear(
             ctx.parameter_id, ctx.slot, hidden_rows, grad_rows, reducer
         )
         record_backward(
             "lm_head",
-            kernel_id="rl_engine._C.det_gemm_rowwise_fwd_fp32",
+            kernel_id=f"rl_engine._C.{symbol}",
             impl="cuda_det_gemm",
             family="cuda",
         )
