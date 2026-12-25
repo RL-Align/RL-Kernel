@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -146,10 +148,13 @@ def test_full_magi2_pre_adapter_fwd_bwd_and_batch_invariance() -> None:
 
     assert y_got.dtype == torch.float32 and y_got.shape == (mod.shape[0], ADAPTER_DIM)
     torch.testing.assert_close(y_got.detach(), y_ref.detach(), **WS1_RED_FP32)
-    # First 64 channels overwritten with sinusoidal embedding => zero bias grad on [:64].
+    # First 64 channels overwritten with sinusoidal embedding => zero bias and weight grad on [:64].
     assert torch.all(vbg.grad[:TIME_CHANNEL_DIM] == 0.0)
     assert torch.all(abg.grad[:TIME_CHANNEL_DIM] == 0.0)
     assert torch.all(tbg.grad[:TIME_CHANNEL_DIM] == 0.0)
+    assert torch.all(vwg.grad[:TIME_CHANNEL_DIM] == 0.0)
+    assert torch.all(awg.grad[:TIME_CHANNEL_DIM] == 0.0)
+    assert torch.all(twg.grad[:TIME_CHANNEL_DIM] == 0.0)
     for got_g, ref_g in (
         (xg.grad, xr.grad),
         (vwg.grad, vwr.grad),
@@ -251,3 +256,109 @@ def test_negative_controls_bf16_missing_time_emb_and_rmsnorm_bias1() -> None:
     py_no_bias1 = F.linear(px[0:1] * rstd * vnw, vow, None)
     with pytest.raises(AssertionError):
         torch.testing.assert_close(py_no_bias1, py_good[0:1, :48], **WS1_EW_FP32)
+
+
+def test_time_embedding_independent_formula_and_pinned_values() -> None:
+    """Verify the 64-ch timestep overwrite against an independent copy of SandAI's formula."""
+    _require_cuda()
+    x0, mod, ts, vw0, vb0, aw0, ab0, tw0, tb0, _ = _make_pre_inputs(
+        adapter_dim=256, video_c=48, audio_c=64, text_c=128
+    )
+    y = adapters.magi2_pre_adapter(x0, mod, ts, vw0, vb0, aw0, ab0, tw0, tb0)
+
+    # Independent copy of SandAI sinusoidal_embedding_1d (pos * 1000.0, [cos, sin]).
+    half = TIME_CHANNEL_DIM // 2
+    freqs = torch.exp(
+        -math.log(10000.0)
+        * torch.arange(0, half, dtype=torch.float32, device=ts.device)
+        / float(half)
+    )
+    args = (ts.float() * 1000.0)[:, None] * freqs[None, :]
+    expected = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+    assert torch.equal(_bits(y[:, :TIME_CHANNEL_DIM]), _bits(expected))
+
+    # Pinned scalar spot checks for t=0.5 (row 0), t=0.25 (row 1), t=0.0 (row 3).
+    assert abs(float(y[0, 0].item()) - math.cos(500.0)) < 1e-5
+    assert abs(float(y[0, half].item()) - math.sin(500.0)) < 1e-5
+    assert abs(float(y[1, 1].item()) - math.cos(250.0 * (10000.0 ** (-1.0 / 32.0)))) < 1e-5
+    assert abs(float(y[1, half + 1].item()) - math.sin(250.0 * (10000.0 ** (-1.0 / 32.0)))) < 1e-5
+    assert torch.all(y[3, :half] == 1.0)
+    assert torch.all(y[3, half:TIME_CHANNEL_DIM] == 0.0)
+
+
+@pytest.mark.parametrize("large_m", [2048, 2049, 4500])
+def test_large_batch_bitwise_invariance_across_splitk_chunk_boundary(large_m: int) -> None:
+    """Rows must keep identical bits across M=8, 2048, 2049, and 4500 (split-K chunk boundary)."""
+    _require_cuda()
+    gen = torch.Generator(device="cuda").manual_seed(4848)
+    n_probe = 8
+
+    # 1. PostAdapter forward (K=12288, N=48/64 -> split-K path).
+    vnw = torch.randn((ADAPTER_DIM,), generator=gen, device="cuda", dtype=torch.float32) * 0.1
+    vow = (
+        torch.randn(
+            (VIDEO_IN_CHANNELS, ADAPTER_DIM), generator=gen, device="cuda", dtype=torch.float32
+        )
+        * 0.05
+    )
+    anw = torch.randn((ADAPTER_DIM,), generator=gen, device="cuda", dtype=torch.float32) * 0.1
+    aow = (
+        torch.randn(
+            (AUDIO_IN_CHANNELS, ADAPTER_DIM), generator=gen, device="cuda", dtype=torch.float32
+        )
+        * 0.05
+    )
+    x_post_big = (
+        torch.randn((large_m, ADAPTER_DIM), generator=gen, device="cuda", dtype=torch.float32) * 0.2
+    )
+    mod_post_big = torch.full((large_m,), MODALITY_VIDEO, device="cuda", dtype=torch.int64)
+    mod_post_big[1] = MODALITY_AUDIO
+    mod_post_big[4] = MODALITY_AUDIO
+
+    y_post_small = adapters.magi2_post_adapter(
+        x_post_big[:n_probe], mod_post_big[:n_probe], vnw, vow, anw, aow
+    )
+    y_post_big = adapters.magi2_post_adapter(x_post_big, mod_post_big, vnw, vow, anw, aow)
+    assert torch.equal(_bits(y_post_small), _bits(y_post_big[:n_probe]))
+
+    # 2. PreAdapter backward input gradient (dX = dY @ W has K=12288, N=48/64 -> split-K path).
+    vw = (
+        torch.randn(
+            (ADAPTER_DIM, VIDEO_IN_CHANNELS), generator=gen, device="cuda", dtype=torch.float32
+        )
+        * 0.1
+    )
+    vb = torch.randn((ADAPTER_DIM,), generator=gen, device="cuda", dtype=torch.float32) * 0.1
+    aw = (
+        torch.randn(
+            (ADAPTER_DIM, AUDIO_IN_CHANNELS), generator=gen, device="cuda", dtype=torch.float32
+        )
+        * 0.1
+    )
+    ab = torch.randn((ADAPTER_DIM,), generator=gen, device="cuda", dtype=torch.float32) * 0.1
+    tw = torch.zeros((ADAPTER_DIM, AUDIO_IN_CHANNELS), device="cuda", dtype=torch.float32)
+    tb = torch.zeros((ADAPTER_DIM,), device="cuda", dtype=torch.float32)
+
+    x_pre_big = (
+        torch.randn((large_m, AUDIO_IN_CHANNELS), generator=gen, device="cuda", dtype=torch.float32)
+        * 0.2
+    )
+    ts_big = torch.full((large_m,), 0.25, device="cuda", dtype=torch.float32)
+    dy_pre_big = (
+        torch.randn((large_m, ADAPTER_DIM), generator=gen, device="cuda", dtype=torch.float32) * 0.1
+    )
+
+    for m_id in (MODALITY_VIDEO, MODALITY_AUDIO):
+        mod_pre_big = torch.full((large_m,), m_id, device="cuda", dtype=torch.int64)
+        xs = x_pre_big[:n_probe].clone().requires_grad_(True)
+        ys = adapters.magi2_pre_adapter(
+            xs, mod_pre_big[:n_probe], ts_big[:n_probe], vw, vb, aw, ab, tw, tb
+        )
+        ys.backward(dy_pre_big[:n_probe])
+
+        xb = x_pre_big.clone().requires_grad_(True)
+        yb = adapters.magi2_pre_adapter(xb, mod_pre_big, ts_big, vw, vb, aw, ab, tw, tb)
+        yb.backward(dy_pre_big)
+
+        assert torch.equal(_bits(ys.detach()), _bits(yb[:n_probe].detach()))
+        assert torch.equal(_bits(xs.grad), _bits(xb.grad[:n_probe]))

@@ -33,6 +33,7 @@ _SPLIT_K = 32
 _SPLIT_K_BLOCK_M = 32
 _SPLIT_K_BLOCK_N = 32
 _SPLIT_K_BLOCK_K = 32
+_SPLIT_K_CHUNK_M = 2048
 _BIAS_CHUNK_M = 128
 _BIAS_BLOCK_N = 64
 _RMS_BLOCK_D = 2048
@@ -289,47 +290,58 @@ def fp32_ieee_gemm(
     if bias is not None and not bias.is_contiguous():
         bias = bias.contiguous()
     out = torch.empty((m, n), device=a2.device, dtype=torch.float32)
-    if k >= 2048 and n <= 128 and m <= 2048:
-        # Deterministic fixed-order split-K for tall-K narrow post-adapter projections.
+    if k >= 2048 and n <= 128:
+        # Deterministic fixed-order split-K for tall-K narrow projections, processed in
+        # M-blocks of _SPLIT_K_CHUNK_M so workspace stays bounded while every row keeps
+        # identical summation order and bits regardless of batch size M.
         k_per_split = triton.cdiv(k, _SPLIT_K)
-        part = torch.empty((_SPLIT_K, m, n), device=a2.device, dtype=torch.float32)
-        grid = (
-            triton.cdiv(m, _SPLIT_K_BLOCK_M),
-            triton.cdiv(n, _SPLIT_K_BLOCK_N),
-            _SPLIT_K,
-        )
+        chunk_m = min(m, _SPLIT_K_CHUNK_M)
+        part = torch.empty((_SPLIT_K, chunk_m, n), device=a2.device, dtype=torch.float32)
         with torch.cuda.device(a2.device):
-            _fp32_ieee_gemm_splitk_kernel[grid](
-                a2,
-                b2,
-                part,
-                m,
-                n,
-                k,
-                k_per_split,
-                a2.stride(0),
-                a2.stride(1),
-                b2.stride(0),
-                b2.stride(1),
-                BLOCK_M=_SPLIT_K_BLOCK_M,
-                BLOCK_N=_SPLIT_K_BLOCK_N,
-                BLOCK_K=_SPLIT_K_BLOCK_K,
-                num_warps=4,
-                num_stages=2,
-                enable_fp_fusion=False,
-            )
-            _reduce_splitk_kernel[(m, triton.cdiv(n, 64))](
-                part,
-                bias if bias is not None else out,
-                out,
-                m,
-                n,
-                SPLIT_K=_SPLIT_K,
-                HAS_BIAS=bias is not None,
-                BLOCK_N=64,
-                num_warps=2,
-                enable_fp_fusion=False,
-            )
+            for m0 in range(0, m, _SPLIT_K_CHUNK_M):
+                m1 = min(m0 + _SPLIT_K_CHUNK_M, m)
+                cur_m = m1 - m0
+                a_blk = a2[m0:m1]
+                out_blk = out[m0:m1]
+                part_blk = (
+                    part[:, :cur_m, :] if cur_m == chunk_m else part[:, :cur_m, :].contiguous()
+                )
+                grid = (
+                    triton.cdiv(cur_m, _SPLIT_K_BLOCK_M),
+                    triton.cdiv(n, _SPLIT_K_BLOCK_N),
+                    _SPLIT_K,
+                )
+                _fp32_ieee_gemm_splitk_kernel[grid](
+                    a_blk,
+                    b2,
+                    part_blk,
+                    cur_m,
+                    n,
+                    k,
+                    k_per_split,
+                    a_blk.stride(0),
+                    a_blk.stride(1),
+                    b2.stride(0),
+                    b2.stride(1),
+                    BLOCK_M=_SPLIT_K_BLOCK_M,
+                    BLOCK_N=_SPLIT_K_BLOCK_N,
+                    BLOCK_K=_SPLIT_K_BLOCK_K,
+                    num_warps=4,
+                    num_stages=2,
+                    enable_fp_fusion=False,
+                )
+                _reduce_splitk_kernel[(cur_m, triton.cdiv(n, 64))](
+                    part_blk,
+                    bias if bias is not None else out_blk,
+                    out_blk,
+                    cur_m,
+                    n,
+                    SPLIT_K=_SPLIT_K,
+                    HAS_BIAS=bias is not None,
+                    BLOCK_N=64,
+                    num_warps=2,
+                    enable_fp_fusion=False,
+                )
         return out
     cfg = _GEMM_LARGE_CFG if (n >= 256 and k >= 256) else _GEMM_SMALL_CFG
     grid = (triton.cdiv(m, cfg["BLOCK_M"]), triton.cdiv(n, cfg["BLOCK_N"]))
