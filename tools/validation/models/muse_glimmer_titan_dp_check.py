@@ -153,6 +153,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--tag", default="")
     ap.add_argument("--compare", default="", help="an earlier report of the same cut: grads/export bytes must match")
+    ap.add_argument("--same-batch", action="store_true",
+                    help="every rank uses rank 0's own/backward batch: the reduced grads must then equal a world-1 run's")
     args = ap.parse_args(argv)
 
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -203,7 +205,8 @@ def main(argv=None) -> int:
 
     # ---- score: common batch + rank-own batch
     common = packed(LENS, cfg.vocab, args.seed)
-    own = packed(LENS, cfg.vocab, args.seed + 100 + rank)
+    brank = 0 if args.same_batch else rank
+    own = packed(LENS, cfg.vocab, args.seed + 100 + brank)
     with torch.no_grad():
         lp_c = titan_logprob(model, *common)
         lp_o = titan_logprob(model, *own)
@@ -220,8 +223,8 @@ def main(argv=None) -> int:
         f"{g_o['mismatches']}/{g_o['tokens']} ranks_equal={len(set(shas)) == 1}")
 
     # ---- backward x2 on the rank-own batch (FSDP2 reduce-scatter, fp32 reduce)
-    bids, bpos, brows, btg = packed(BWD_LENS, cfg.vocab, args.seed + 1 + 17 * rank)
-    adv = torch.randn(brows.numel(), generator=torch.Generator().manual_seed(5 + rank)).cuda()
+    bids, bpos, brows, btg = packed(BWD_LENS, cfg.vocab, args.seed + 1 + 17 * brank)
+    adv = torch.randn(brows.numel(), generator=torch.Generator().manual_seed(5 + brank)).cuda()
     lparams = {n: p for n, p in model.named_parameters() if ".lora_" in n}
 
     def one_backward():
@@ -303,19 +306,20 @@ def main(argv=None) -> int:
     dist.all_gather_object(all_res, res)
     rc = 0 if all(r["status"] == "PASS" for r in all_res) else 1
     if rank == 0:
-        report = {"cut": str(cut), "world": world, "tag": args.tag, "lens": LENS, "bwd_lens": BWD_LENS,
+        report = {"cut": str(cut), "world": world, "tag": args.tag, "same_batch": args.same_batch, "lens": LENS, "bwd_lens": BWD_LENS,
                   "env": {k: v for k, v in os.environ.items() if k.startswith(("RL_KERNEL_", "CUBLAS"))},
                   "finished": time.strftime("%FT%TZ", time.gmtime()), "ranks": all_res}
         if args.compare:
             other = json.loads(Path(args.compare).read_text())
             cmp = {}
-            for r, o in zip(all_res, other["ranks"]):
+            for i, r in enumerate(all_res):  # a world-1 report: every rank against its single rank
+                o = other["ranks"][min(i, len(other["ranks"]) - 1)]
                 cmp[f"rank{r['rank']}"] = {
                     "reduced_grad_sha_equal": r["backward"]["reduced_grad_sha256"] == o["backward"]["reduced_grad_sha256"],
                     "export_sha_equal": r["step"]["export_sha256"] == o["step"]["export_sha256"],
                     "common_score_sha_equal": r["score"]["common_int32_sha"] == o["score"]["common_int32_sha"],
                 }
-            report["compare"] = {"other": args.compare, "per_rank": cmp,
+            report["compare"] = {"other": args.compare, "other_world": other["world"], "per_rank": cmp,
                                  "status": "PASS" if all(all(v.values()) for v in cmp.values()) else "FAIL"}
             if report["compare"]["status"] != "PASS":
                 rc = 1
