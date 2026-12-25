@@ -750,6 +750,7 @@ def moe_slot_sum(
     residual: torch.Tensor | None,
     out: torch.Tensor,
 ) -> None: ...
+def k31_moe_combine(rows: torch.Tensor, inv: torch.Tensor, out: torch.Tensor) -> None: ...
 def stable_topk_per_row_out(
     logits: torch.Tensor,
     row_starts: torch.Tensor,
