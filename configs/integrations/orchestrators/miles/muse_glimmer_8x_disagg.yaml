@@ -1,0 +1,22 @@
+# Muse-Glimmer strict LoRA GRPO on Miles 95d7d277, the 8x H100 final-run layout (plan item 23):
+# TorchTitan FSDP2 DP4 trainer on GPUs 0-3, four strict SGLang TP1 engines on GPUs 4-7 (one per GPU),
+# disaggregated; the LoRA adapter is broadcast to every engine after each optimizer step.
+# Values = the M3-lite 52-layer runs (out-m3lite run.json), only the GPU counts differ.
+# Keys are recipe.DEFAULTS (closed set; an unknown key fails the launch).
+topology: disagg
+trainer_gpus: 4              # FSDP2 dp_shard 4 (TP1 trainer)
+rollout_gpus: 4              # 4 engines x TP1
+tp: 1
+rollout_batch_size: 8        # item 26: global batch = 8 x 8 = 64 = one optimizer update per rollout step;
+n_samples_per_prompt: 8      #   16 samples (16 microbatches of 1) per DP rank
+rollout_max_response_len: 256
+rollout_max_prompt_len: 1024
+seq_length: 16384            # tokens per microbatch per DP rank (TorchTitan num_tokens_per_microbatch_per_dp_rank)
+sglang_context_length: 16384
+sglang_mem_fraction_static: 0.85
+sglang_chunked_prefill_size: 512
+lora_rank: 32                # D5: rank 32, alpha 64 (scale 2.0)
+lora_alpha: 64
+lr: 1.0e-5
+micro_batch_size: 1
+titan_model_flavor: full52
