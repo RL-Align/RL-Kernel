@@ -583,6 +583,9 @@ def run_card(card, call, required):
 
 def test_record_reads_the_runtime(card):
     q, k, v = qkv()
+    before = torch.cuda.memory_allocated() / 2**30
+    freed = torch.empty(2**30, dtype=torch.uint8, device="cuda")
+    del freed  # a peak before the run, which the record must not include
     record = run_card(card, lambda: backward(flash_attention(q, k, v)), {FORWARD: 1, BACKWARD: 1})
     smi = ["nvidia-smi", "--query-gpu=driver_version,name", "--format=csv,noheader"]
     line = subprocess.run(smi, capture_output=True, text=True, check=True).stdout.splitlines()[0]
@@ -590,8 +593,9 @@ def test_record_reads_the_runtime(card):
     assert record.identity["torch_version"] == torch.__version__
     assert record.identity["flash_attn_version"] == importlib.metadata.version("flash-attn")
     assert record.dtypes[FORWARD] == ["bfloat16"]
-    # Q, K, V and the output, in GiB. The peak also covers what was allocated before the run.
-    assert 0 < sum(x.nbytes for x in (q, k, v, q)) / 2**30 <= record.memory["peak_allocated_gib"]
+    # The peak covers what is still allocated from before the run, and at least the output.
+    peak = record.memory["peak_allocated_gib"]
+    assert before + q.nbytes / 2**30 <= peak < before + 1
     total = torch.cuda.get_device_properties(0).total_memory / 2**30
     assert (record.memory["total_gib"], record.memory["world_size"]) == (total, 1)
 
