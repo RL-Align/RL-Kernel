@@ -43,7 +43,10 @@ from rl_engine.integrations.orchestrators.miles.muse_glimmer import recipe
 
 REPO = Path(__file__).resolve().parents[5]
 BOOTSTRAP = REPO / "rl_engine/integrations/orchestrators/miles/bootstrap"
-MILES_ROOT = Path(os.environ.get("RLK_MILES_ROOT", str(Path.home() / "rlk-muse/miles-v021")))
+# same default as preflight.py P07 / run_8x.sh ($RLK_ROOT/miles-v021): a box restored to another RLK_ROOT must not
+# launch a different (or missing) Miles checkout than the one preflight checked
+MILES_ROOT = Path(os.environ.get(
+    "RLK_MILES_ROOT", str(Path(os.environ.get("RLK_ROOT", str(Path.home() / "rlk-muse"))) / "miles-v021")))
 SOURCES = {"1.0": Path.home() / "models/Muse-Glimmer-30B", "1.5": Path.home() / "models/Muse-Glimmer-1.5-30B"}
 TOKENIZER_FILES = (
     "tokenizer.json",

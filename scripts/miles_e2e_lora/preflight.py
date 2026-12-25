@@ -36,6 +36,8 @@ Checks (ids are stable; docs/integrations/orchestrators/miles/muse-glimmer.md li
                   M2_REWARD=correct) scores a right / wrong GSM8K and MATH answer 1 / 0 through the tokenizer path
   P16 tools       probes the gate report needs (m2_step_report, nc_gate, m2_rewards, reward_fn, g2_gate,
                   gate7_status) and the verl reward scorers m2_rewards loads
+  P17 limits      host limits that only bite with 8 GPU processes on a fresh box: /dev/shm (NCCL SHM transport,
+                  Ray object store; FAIL < 2 GiB free, WARN < 32) and the open-file soft limit (FAIL < 8192, WARN < 65536)
 """
 
 from __future__ import annotations
@@ -523,7 +525,7 @@ def check_bitcheck(rep: Report, a, new_sku: bool) -> None:
             results.append(f"{tag}: no result JSON (rc={rc})")
             continue
         if rc != 0 or got.get("status") != "PASS" or got.get("fails"):
-            results.append(f"{tag}: self-consistency {got.get('status')} fails={got.get('fails')[:3]}")
+            results.append(f"{tag}: self-consistency {got.get('status')} fails={(got.get('fails') or [])[:3]}")
             continue
         ref_path = ref_dir / f"{tag}-L4.json"
         if not ref_path.exists():
@@ -590,6 +592,36 @@ print(json.dumps(out))
                                    f"for {variants}")
 
 
+def check_limits(rep: Report, a) -> None:
+    """P17: limits that the 2x box never hit but 8 GPU processes (4 engines + 4 trainer ranks + Ray) can: a small
+    /dev/shm (container default 64 MiB) breaks NCCL's SHM transport and shrinks the Ray object store; a low
+    open-file soft limit (often 1024 on a fresh box) can fail Ray or SGLang mid-run. run_8x.sh raises the soft
+    limit to the hard one before preflight, so a FAIL here means the hard limit itself is too low."""
+    import resource
+    try:
+        shm_free = shutil.disk_usage("/dev/shm").free / 2**30
+    except OSError:
+        shm_free = 0.0
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    big = 1 << 40
+    nofile = big if soft == resource.RLIM_INFINITY else soft
+    rep.facts["limits"] = {"dev_shm_free_gib": round(shm_free, 1), "nofile_soft": soft, "nofile_hard": hard}
+    fail, warn = [], []
+    if shm_free < 2:
+        fail.append(f"/dev/shm {shm_free:.2f} GiB free (need >= 2 GiB: NCCL SHM transport, Ray object store)")
+    elif shm_free < 32:
+        warn.append(f"/dev/shm {shm_free:.1f} GiB free (< 32 GiB: Ray spills its object store to /tmp)")
+    if nofile < 8192:
+        fail.append(f"open-file soft limit {soft} < 8192 (hard {hard}): raise the hard limit (limits.conf) and rerun")
+    elif nofile < 65536:
+        warn.append(f"open-file soft limit {soft} < 65536 (hard {hard}; Ray recommends >= 65536)")
+    if fail:
+        rep.hard_fail("P17", "limits", "; ".join(fail + warn))
+    else:
+        rep.add("P17", "limits", "WARN" if warn else "PASS",
+                "; ".join(warn) if warn else f"/dev/shm {shm_free:.0f} GiB free, open files {soft}")
+
+
 def check_tools(rep: Report, a) -> None:
     need = [R / "probes/m2" / f for f in ("m2_step_report.py", "nc_gate.py", "m2_rewards.py", "reward_fn.py")]
     need += [R / "probes/gen2all/g2_gate.py", R / "probes/tpgate/gate7_status.py"]
@@ -632,6 +664,7 @@ def main() -> int:
     check_topology(rep, a)
     check_ram(rep, a)
     check_disk(rep, a)
+    check_limits(rep, a)
     check_env(rep, a)
     tree = check_tree(rep, a)
     check_ext(rep, a)

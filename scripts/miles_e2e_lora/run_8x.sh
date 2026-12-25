@@ -72,6 +72,8 @@ log() { echo "[run_8x] $(date -u +%FT%TZ) $*"; }
 if [ ! -f "$R/envs/miles-env/env.sh" ]; then log "REFUSED: $R/envs/miles-env/env.sh missing"; exit 2; fi
 # env.sh reads $1 as the venv dir: pass it explicitly
 source "$R/envs/miles-env/env.sh" "$MILES_ENV"
+# Ray + 4 SGLang engines + 4 trainer ranks hold many fds; a fresh box often has a soft limit of 1024 (preflight P17)
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 export M2_REWARD=correct            # read by probes/m2/m2_rewards.py in the rollout workers (inherited through ray start)
 GPU_RUN=$R/kernels/gpu_run.sh
 case $QUEUE in
@@ -81,6 +83,21 @@ case $QUEUE in
   *) log "--queue auto|gpu_run|none"; exit 2 ;;
 esac
 [ "$QUEUE" = gpu_run ] && PF_EXTRA+=(--gpu-run "$GPU_RUN")
+# Fresh box: the export can carry the old box's kernels/locks/DEADLINE (a rental hard stop). gpu_run.sh then refuses
+# every stage (rc 75, judged as a FAIL) or silently clamps the stage timeout, which kills the main run mid-way. Refuse
+# here, before anything starts, when the deadline leaves less than preflight P14 + the smoke cap + the main cap.
+if [ "$QUEUE" = gpu_run ] && [ "${GPU_RUN_IGNORE_DEADLINE:-0}" != 1 ]; then
+  DL_FILE=${GPU_RUN_LOCKDIR:-$HOME/rlk-muse/kernels/locks}/DEADLINE   # the lock dir gpu_run.sh itself reads
+  if [ -s "$DL_FILE" ]; then
+    DL=$(head -1 "$DL_FILE" | tr -dc 0-9); DL=${DL:-0}
+    DL_NEED=$(( 900 + (SMOKE == 1 ? SMOKE_CAP : 0) + (SMOKE_ONLY == 1 ? 0 : CAP) ))
+    DL_LEFT=$(( DL - $(date +%s) ))
+    if [ "$DL_LEFT" -lt "$DL_NEED" ]; then
+      DL_MSG="GPU deadline $DL_FILE = $(date -u -d "@$DL" +%FT%TZ) leaves ${DL_LEFT}s, the stages need ${DL_NEED}s (P14 + smoke cap + main cap): gpu_run.sh would refuse (rc 75) or cut the run. Remove or update it (copied from the old box?) or set GPU_RUN_IGNORE_DEADLINE=1"
+      if [ "$DRY" = 1 ]; then log "WOULD REFUSE: $DL_MSG"; else log "REFUSED: $DL_MSG"; exit 2; fi
+    fi
+  fi
+fi
 [ "$REHEARSAL" = 1 ] && log "REHEARSAL on the 2x layout (not the release run)"
 log "tree=$HERE head=$(git -C "$HERE" rev-parse --short=12 HEAD) variant=$VARIANT steps=$STEPS model=$MODEL data=selected-full/$DATASET control=${CONTROL:-none} smoke=$SMOKE cap=${CAP}s queue=$QUEUE out=$OUT"
 
