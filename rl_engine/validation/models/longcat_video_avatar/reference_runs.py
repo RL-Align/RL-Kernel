@@ -8,7 +8,7 @@ calibration row checks its records here instead::
 
     with record_run(profile_id, "dit") as run:          # as released, twice
         output = dit(...)
-    check_reference_run(run.record, profile_id, required={
+    check = check_reference_run(run.record, profile_id, required={
         "flash_attn::_flash_attn_forward": 144,         # 48 blocks, AI2V
         "flash_attn::_flash_attn_varlen_forward": 48,
     })
@@ -18,7 +18,9 @@ calibration row checks its records here instead::
     with strict_environment(profile_id), patch.multiple("flash_attn", **stand_ins):
         with record_run(profile_id, "dit") as run:      # widened weights and recorded inputs
             output = dit(...)
-    check = check_fp32_run(run.record)                  # for RunTensor(..., run.record.run_id, ...)
+    check = check_fp32_run(run.record)
+
+    RunTensor(tensor, run.record.run_id, case_id, input_sha256, check)  # for propose and grade
 
 Widen weights and inputs before the record begins: a cast from BF16 inside it is refused. Only the
 timesteps and the distill factors are rounded to BF16 before they are widened. All other inputs are
@@ -48,7 +50,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .evidence_schema import CaptureProfile
 from .strict_profile import STRICT_FLAGS, RunRecord, _require, _require_equal, load_profiles
-from .threshold_registry import Fp32RunCheck
+from .threshold_registry import RunCheck
 
 # Attention, and every operator outside aten except the markers of torch.profiler.
 _ATTENTION = re.compile(r"(?!aten::|profiler::)|aten::(_softmax$|.*attention)")
@@ -76,7 +78,9 @@ def _check_record(record: RunRecord) -> set[str]:
     return attention
 
 
-def check_reference_run(record: RunRecord, profile_id: str, *, required: Mapping[str, int]) -> None:
+def check_reference_run(
+    record: RunRecord, profile_id: str, *, required: Mapping[str, int]
+) -> RunCheck:
     """Refuse an official run on another card or software, or with another attention route.
 
     ``required`` gives the exact call count of every FlashAttention route. The backward of the
@@ -99,9 +103,10 @@ def check_reference_run(record: RunRecord, profile_id: str, *, required: Mapping
         _require(count == wanted, f"{route} ran {count} times, expected {wanted}")
         dtypes = approved.get(route.replace("[nondeterministic]", "[deterministic]"))
         _require(record.dtypes[route] == dtypes, f"{route} with {record.dtypes[route]}")
+    return RunCheck("official", record.run_id, record.digest)
 
 
-def check_fp32_run(record: RunRecord) -> Fp32RunCheck:
+def check_fp32_run(record: RunRecord) -> RunCheck:
     """Refuse a run with a tensor below FP32 in any operator, with TF32 allowed, or with another
     attention than softmax over matrix products, such as PyTorch's memory-efficient kernel.
 
@@ -120,7 +125,7 @@ def check_fp32_run(record: RunRecord) -> Fp32RunCheck:
     _require("float32" in seen, "no float32 tensor was recorded")
     other = sorted(attention - {"aten::_softmax"})
     _require(not other, f"{other} ran in the FP32 run, which needs fp32_attention")
-    return Fp32RunCheck(run_id=record.run_id, record_sha256=record.digest, passed=True)
+    return RunCheck("fp32", record.run_id, record.digest)
 
 
 def check_trace(record: RunRecord, profile: CaptureProfile) -> None:

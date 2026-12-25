@@ -35,10 +35,13 @@ from rl_engine.validation.models.longcat_video_avatar.strict_profile import (
     strict_environment,
 )
 from rl_engine.validation.models.longcat_video_avatar.threshold_registry import (
+    RunCheck,
     RunTensor,
     approve,
     grade,
+    load_registry,
     propose,
+    save,
 )
 
 FORWARD, VARLEN = "flash_attn::_flash_attn_forward", "flash_attn::_flash_attn_varlen_forward"
@@ -159,11 +162,25 @@ def test_failed_attention_is_refused(make, check):
         check(make(routes=routes))
 
 
+@pytest.mark.parametrize(
+    "make, check, kind",
+    [
+        (make_record, lambda record: check_official(record), "official"),
+        (make_fp32_record, check_fp32_run, "fp32"),
+    ],
+)
+def test_check_names_its_kind_and_record(make, check, kind):
+    first, second = make(), make(run_id="b" * 32)
+    assert first.digest != second.digest
+    for record in (first, second):
+        assert check(record) == RunCheck(kind, record.run_id, record.digest)
+
+
 # --- The official run ---
 
 
 def check_official(record, profile_id=PROFILE, required=REQUIRED):
-    check_reference_run(record, profile_id, required=required)
+    return check_reference_run(record, profile_id, required=required)
 
 
 def test_official_run_keeps_the_vendor_flags():
@@ -244,15 +261,6 @@ def test_flash_attention_really_ran():
 
 
 # --- The FP32 run ---
-
-
-def test_fp32_check_belongs_to_its_record():
-    first, second = make_fp32_record(), make_fp32_record(run_id="b" * 32)
-    for record in (first, second):
-        check = check_fp32_run(record)
-        assert (check.run_id, check.record_sha256) == (record.run_id, record.digest)
-        assert check.passed is True
-    assert first.digest != second.digest
 
 
 def test_fp32_run_has_no_lower_precision():
@@ -534,7 +542,9 @@ def test_fp32_attention_against_flash_attention_on_the_card():
 
 @pytest.fixture
 def cpu_profile(monkeypatch, tmp_path):
-    entry = {"identity": read_identity(torch.device("cpu")), "components": {"dit": {}}}
+    # There is no FlashAttention on the CPU. The official run there uses softmax in BF16.
+    components = {"dit": {"aten::_softmax": ["bfloat16"]}}
+    entry = {"identity": read_identity(torch.device("cpu")), "components": components}
     path = tmp_path / "profiles.json"
     path.write_text(json.dumps({"cpu": {**entry, "memory": []}}))
     monkeypatch.setattr(strict_profile, "PROFILES", path)
@@ -571,7 +581,7 @@ def test_recorder_shows_a_cast_inside_the_fp32_run(cpu_profile):
     assert record.routes["aten::_softmax"] == 2  # the forward, and again in the backward
 
 
-def test_from_an_fp32_run_to_a_verdict(cpu_profile):
+def test_from_the_runs_to_a_verdict(cpu_profile, tmp_path):
     """What row 41 does for one stream of one block, and row 22 after the approval."""
     generator = torch.Generator().manual_seed(17)
     weight = torch.randn(64, 64, generator=generator).to(BF16) / 8
@@ -582,57 +592,86 @@ def test_from_an_fp32_run_to_a_verdict(cpu_profile):
         return attention(x, x, x).flatten(2)
 
     def official(xs):
-        return [block(x, weight, lambda q, k, v: written_out(q, k, v, 0.25)) for x in xs]
+        outputs, record = recorded(
+            lambda: [block(x, weight, lambda q, k, v: written_out(q, k, v, 0.25)) for x in xs]
+        )
+        required = {"aten::_softmax": len(xs)}
+        return outputs, check_reference_run(record, "cpu", required=required), record
 
     def fp32(xs):  # the inputs and the weight are widened before the record begins
         wide, wide_weight = [x.float() for x in xs], weight.float()
-        return recorded(lambda: [block(x, wide_weight, fp32_attention) for x in wide])
+        outputs, record = recorded(lambda: [block(x, wide_weight, fp32_attention) for x in wide])
+        return outputs, check_fp32_run(record), record
 
-    (first, one), (again, two) = (recorded(lambda: official(inputs[:6])) for _ in range(2))
-    exact, record = fp32(inputs[:6])
-    check = check_fp32_run(record)
+    runs = [official(inputs[:6]), official(inputs[:6]), fp32(inputs[:6])]
     with refused("got"):
-        check_fp32_run(one)
+        check_fp32_run(runs[0][2])
+    with refused("aten::_softmax with ['float32']"):
+        check_reference_run(runs[2][2], "cpu", required={"aten::_softmax": 6})
 
-    def samples(check):
+    def samples(*checks):
         for i in range(6):
-            where = ("seed17", f"{i:064x}")
-            yield (
-                RunTensor(first[i], one.run_id, *where),
-                RunTensor(again[i], two.run_id, *where),
-                RunTensor(exact[i], record.run_id, *where, check),
+            yield tuple(
+                RunTensor(outputs[i], record.run_id, "seed17", f"{i:064x}", check)
+                for (outputs, _, record), check in zip(runs, checks, strict=True)
             )
 
     names = {"profile_id": "cpu", "fixture_version": "v1", "stream": "attn", "block": "blocks.0"}
-    entry = propose(samples(check), **names)
-    assert dict(entry.fp32_records) == {record.run_id: record.digest}
+    checks = [check for _, check, _ in runs]
+    entry = propose(samples(*checks), **names)
+    first, again, exact = (record for *_, record in runs)
+    assert dict(entry.official_records) == {x.run_id: x.digest for x in (first, again)}
+    assert dict(entry.fp32_records) == {exact.run_id: exact.digest}
     assert 0 < entry.limits.relative_l2 < 0.1
     url = "https://github.com/RL-Align/RL-Kernel/pull/1500#pullrequestreview-1"
     entry = approve(entry, reviewed_sha256=entry.values_sha256, approval_url=url)
 
-    held_out, where = inputs[6:], ("seed42", "f" * 64)
-    (reference,), theirs = recorded(lambda: official(held_out))
-    (exact_held_out,), record_held_out = fp32(held_out)
-    wide = RunTensor(
-        exact_held_out, record_held_out.run_id, *where, check_fp32_run(record_held_out)
+    where = ("seed42", "f" * 64)
+    theirs, wide = (
+        RunTensor(outputs[0], record.run_id, *where, check)
+        for outputs, check, record in (official(inputs[6:]), fp32(inputs[6:]))
     )
     # Rounding the FP32 values once is as close to them as BF16 can be, on every machine.
-    native = exact_held_out.to(BF16)
+    native = wide.tensor.to(BF16)
 
-    def verdict(native, wide=wide):
+    def verdict(native, theirs=theirs, wide=wide):
         ours = RunTensor(native, "native", *where)
-        theirs_ = RunTensor(reference, theirs.run_id, *where)
-        return grade([entry], ours, theirs_, boundary="step0", fp32=wide, **names)
+        return grade([entry], ours, theirs, boundary="step0", fp32=wide, **names)
 
     assert verdict(native)
     for factor in (0, 0.5, 1.1):
         assert not verdict((native.float() * factor).to(BF16))
 
-    # The check of one record does not vouch for another run.
-    with pytest.raises(ValueError, match="check_fp32_run"):
-        verdict(native, dataclasses.replace(wide, fp32_check=check))
-    with pytest.raises(ValueError, match="check_fp32_run"):
-        propose(samples(wide.fp32_check), **names)
+    # No check, the check of the other kind, and the check of another run of the same kind.
+    for side, function in enumerate(
+        ("check_reference_run", "check_reference_run", "check_fp32_run")
+    ):
+        own, kind = runs[side][2], "official" if side == 2 else "fp32"
+        others = (
+            None,
+            RunCheck(kind, own.run_id, own.digest),
+            (wide if side == 2 else theirs).check,
+        )
+        for other in others:
+            wrong = [*checks[:side], other, *checks[side + 1 :]]
+            with pytest.raises(ValueError, match=f"{own.run_id}.* did not pass {function}"):
+                propose(samples(*wrong), **names)
+    for other in (None, wide.check, checks[0]):
+        with pytest.raises(ValueError, match="did not pass check_reference_run"):
+            verdict(native, theirs=dataclasses.replace(theirs, check=other))
+    for other in (None, theirs.check, checks[2]):
+        with pytest.raises(ValueError, match="did not pass check_fp32_run"):
+            verdict(native, wide=dataclasses.replace(wide, check=other))
+
+    # The approval covers the list of runs.
+    path = tmp_path / "thresholds.json"
+    save([entry], path)
+    assert load_registry(["cpu"], path) == (entry,)
+    text = path.read_text()
+    for old in (first.run_id, first.digest):
+        path.write_text(text.replace(old, "e" * len(old)))
+        with pytest.raises(ValueError, match="changed after its approval"):
+            load_registry(["cpu"], path)
 
 
 def test_pinned_block_on_the_card(monkeypatch):
@@ -683,7 +722,7 @@ def test_pinned_block_on_the_card(monkeypatch):
         # The vendor widens BF16 inputs itself, inside the record.
         with refused("aten::_to_copy got"):
             check_fp32_run(recorded(lambda: run(tensors, timestep), profile_id)[1])
-    assert check_fp32_run(record).record_sha256 == record.digest
+    check_fp32_run(record)
     # Four attention calls, and each again in the backward.
     with refused("aten::_softmax ran 8 times, expected 0"):
         check_reference_run(record, profile_id, required=counts)

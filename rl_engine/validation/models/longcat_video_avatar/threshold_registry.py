@@ -53,6 +53,7 @@ LIMIT_FACTOR = 2.0
 MIN_INPUTS = 6
 KEY = ("profile_id", "fixture_version", "comparator_version", "stream", "block")
 DTYPES = ("torch.bfloat16", "torch.float16", "torch.float32")
+CHECKS = {"official": "check_reference_run", "fp32": "check_fp32_run"}  # in reference_runs.py
 REVIEW_URL = r"https://github\.com/RL-Align/RL-Kernel/pull/[0-9]+#pullrequestreview-[0-9]+"
 
 
@@ -68,14 +69,16 @@ def _require_text(record: object, *names: str) -> None:
 
 
 @dataclass(frozen=True)
-class Fp32RunCheck:
-    """What ``reference_runs.check_fp32_run`` found: no cast to BF16 that rule 2 forbids."""
+class RunCheck:
+    """The record of a run that passed its check. ``CHECKS`` names the function for each kind."""
 
+    kind: str
     run_id: str
     record_sha256: str
-    passed: bool
 
     def __post_init__(self) -> None:
+        _require(self.kind in CHECKS, f"unknown kind of run {self.kind!r}")
+        _require_text(self, "run_id")
         _check_digest(self.record_sha256)
 
 
@@ -86,14 +89,14 @@ class RunTensor:
     ``input_sha256`` is the digest of all recorded inputs of the DiT or component call, taken before
     the FP32 run widens them, plus the output gradient for a gradient. So a tensor that depends only
     on the timestep still has another digest for each seed.
-    A tensor of the official code's FP32 run also needs the ``fp32_check`` of that run.
+    A tensor of the official code also needs the ``check`` of its run. A native one has none.
     """
 
     tensor: torch.Tensor
     run_id: str
     case_id: str
     input_sha256: str
-    fp32_check: Fp32RunCheck | None = None
+    check: RunCheck | None = None
 
     def __post_init__(self) -> None:
         is_float = isinstance(self.tensor, torch.Tensor) and self.tensor.is_floating_point()
@@ -108,7 +111,8 @@ class ThresholdEntry(SerializableModel):
 
     ``measured_*`` compares the official run with its FP32 run, ``repeat_*`` two official runs.
     The tier ``"fp32_reduction"`` is for code that already runs in FP32, where both are zero.
-    ``inputs`` holds the input digests, ``fp32_records`` the record digest of each FP32 run.
+    ``inputs`` holds the input digests. ``official_records`` and ``fp32_records`` give the record
+    digest of each run ID, so that a review can find the evidence.
     """
 
     profile_id: str
@@ -124,6 +128,7 @@ class ThresholdEntry(SerializableModel):
     repeat_relative_l2: float
     repeat_max_abs_over_rms: float
     inputs: Sequence[str]
+    official_records: Mapping[str, str]
     fp32_records: Mapping[str, str]
     calibration_case_id: str
     approval_url: str | None = None
@@ -133,11 +138,17 @@ class ThresholdEntry(SerializableModel):
         _require_text(self, *KEY, "calibration_case_id")
         _require(self.dtype in DTYPES, f"unsupported dtype {self.dtype!r}")
         _require(type(self.revision) is int and self.revision > 0, "expected a positive revision")
-        named = bool(self.fp32_records) and all(run.strip() for run in self.fp32_records)
-        _require(named, "fp32_records: expected at least one run, each with its ID")
-        object.__setattr__(self, "fp32_records", _freeze_mapping(dict(self.fp32_records)))
+        for name, least in (("official_records", 2), ("fp32_records", 1)):
+            records = dict(getattr(self, name))
+            named = len(records) >= least and all(run.strip() for run in records)
+            _require(named, f"{name}: expected at least {least} of them, each with its run ID")
+            object.__setattr__(self, name, _freeze_mapping(records))
+            for digest in records.values():
+                _check_digest(digest)
+        both = sorted(set(self.official_records) & set(self.fp32_records))
+        _require(not both, f"{self.entry_id}: {both} is both an official and an FP32 run")
         object.__setattr__(self, "inputs", tuple(self.inputs))
-        for digest in (*self.inputs, *self.fp32_records.values()):
+        for digest in self.inputs:
             _check_digest(digest)
         enough = len(set(self.inputs)) == len(self.inputs) >= MIN_INPUTS
         _require(enough, f"{self.entry_id}: expected {MIN_INPUTS} or more distinct inputs")
@@ -210,16 +221,23 @@ class Verdict:
         return self.passed
 
 
-def _check_runs(label: str, first: RunTensor, second: RunTensor, fp32: RunTensor | None) -> None:
-    """Require separate runs of one call. Only ``fp32`` may differ in dtype, and it is checked."""
-    runs = [first, second]
-    if fp32 is not None:
-        runs.append(fp32)
-        check = fp32.fp32_check
-        checked = isinstance(check, Fp32RunCheck) and check.passed is True
-        checked = checked and check is not None and check.run_id == fp32.run_id
-        _require(checked, f"{label}: the FP32 run {fp32.run_id!r} did not pass check_fp32_run")
-        _require(fp32.tensor.dtype == torch.float32, f"{label}: the FP32 run needs torch.float32")
+def _check_runs(
+    label: str, first: RunTensor, second: RunTensor, fp32: RunTensor | None, *, native: bool = False
+) -> None:
+    """Require separate runs of one call, each with its own check except a ``native`` first one.
+
+    Only ``fp32`` may differ in dtype.
+    """
+    runs = [first, second] if fp32 is None else [first, second, fp32]
+    for run, kind in zip(runs, ("native" if native else "official", "official", "fp32")):
+        check = run.check
+        if kind == "native":
+            _require(check is None, f"{label}: {run.run_id!r} is not a native run: it has a check")
+            continue
+        passed = isinstance(check, RunCheck) and (check.kind, check.run_id) == (kind, run.run_id)
+        _require(passed, f"{label}: the run {run.run_id!r} did not pass {CHECKS[kind]}")
+    fits = fp32 is None or fp32.tensor.dtype == torch.float32
+    _require(fits, f"{label}: the FP32 run needs torch.float32")
     distinct = len({run.run_id for run in runs}) == len(runs)
     _require(distinct, f"{label}: two tensors have the same run_id")
     distinct = len({run.tensor.data_ptr() for run in runs}) == len(runs)  # finds views too
@@ -253,10 +271,10 @@ def propose(
 
     Each sample is ``(official, repeat, fp32)`` for one input, and a generator can load them.
     """
-    label, inputs, cases, dtypes, released = f"{stream}/{block}", [], set(), set(), set()
+    label, inputs, cases, dtypes = f"{stream}/{block}", [], set(), set()
     distances: list[FixtureMetrics] = []
     repeats: list[FixtureMetrics] = []
-    records: dict[str, str] = {}
+    records: dict[str, dict[str, str]] = {kind: {} for kind in CHECKS}
     for official, repeat, fp32 in samples:
         _check_runs(label, official, repeat, fp32)
         for found, ours, theirs in ((distances, official, fp32), (repeats, repeat, official)):
@@ -267,12 +285,11 @@ def propose(
         inputs.append(official.input_sha256)
         cases.add(official.case_id)
         dtypes.add(str(official.tensor.dtype))
-        released |= {official.run_id, repeat.run_id}
-        if fp32.fp32_check is not None:
-            record = fp32.fp32_check.record_sha256
-            same = records.setdefault(fp32.run_id, record) == record
-            _require(same, f"{label}: the FP32 run {fp32.run_id!r} has two records")
-    _require(not released & set(records), f"{label}: a run is both an official and an FP32 run")
+        for check in (official.check, repeat.check, fp32.check):
+            if check is not None:  # as _check_runs requires
+                known = records[check.kind].setdefault(check.run_id, check.record_sha256)
+                same = known == check.record_sha256
+                _require(same, f"{label}: the run {check.run_id!r} has two records")
     _require(len(cases) == len(dtypes) == 1, f"{label}: expected samples of one case and dtype")
     entry = ThresholdEntry(
         profile_id=profile_id,
@@ -288,7 +305,8 @@ def propose(
         repeat_relative_l2=max(m.relative_l2 for m in repeats),
         repeat_max_abs_over_rms=max(m.max_abs_over_rms or 0.0 for m in repeats),
         inputs=inputs,
-        fp32_records=records,
+        official_records=records["official"],
+        fp32_records=records["fp32"],
         calibration_case_id=cases.pop(),
     )
     same = supersedes is None or supersedes.key == entry.key
@@ -372,7 +390,7 @@ def grade(
     if entry is None:
         raise ValueError(f"there is no threshold for {key}")
     _require(entry.approved, f"{entry.entry_id} is only proposed")
-    _check_runs(label, native, official, fp32)
+    _check_runs(label, native, official, fp32, native=True)
     case, calibration = (x.strip().casefold() for x in (native.case_id, entry.calibration_case_id))
     seen = case == calibration or native.input_sha256 in entry.inputs
     _require(not seen, f"{label}: a calibration input is not graded against its own limit")
