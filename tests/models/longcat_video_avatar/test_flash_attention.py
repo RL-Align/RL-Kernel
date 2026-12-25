@@ -119,9 +119,11 @@ def test_same_bits_as_the_vendor_modules(fa2, monkeypatch):
         text(x, cond, [18, 12])
         args, _, expected = seen["flash_attn_func"]
         assert torch.equal(flash_attention(*args), expected)
+        assert seen["flash_attn_func"][1]["deterministic"] is True
         _, kwargs, expected = seen["flash_attn_varlen_func"]
         q, k, v = (kwargs[name] for name in "qkv")
         assert torch.equal(flash_attention_varlen(q, k, v, [48, 48], [18, 12]), expected)
+        assert seen["flash_attn_varlen_func"][1]["deterministic"] is True
 
 
 def test_wrong_inputs_are_rejected():
