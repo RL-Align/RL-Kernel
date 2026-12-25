@@ -27,7 +27,7 @@ from rl_engine.integrations.common.linear_logp import (
     clear_rollout_linear_logp_context,
     publish_rollout_linear_logp_context,
 )
-from rl_engine.integrations.common.operators import _strict_attention_projection_op
+from rl_engine.integrations.common.operators import _npu_available, _strict_attention_projection_op
 from rl_engine.integrations.common.state import get_active_integration, set_active_integration
 from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
 from rl_engine.integrations.engines.rollout.vllm.operators import (
@@ -35,11 +35,6 @@ from rl_engine.integrations.engines.rollout.vllm.operators import (
     VllmFFNOperator,
     VllmLogpOperator,
 )
-
-if torch.version.hip is not None:
-    from rl_engine.backends.rocm.ffn.ffn import register_packed_inference_observer
-else:
-    from rl_engine.backends.cuda.ffn.ffn import register_packed_inference_observer
 from rl_engine.reference.norm.rms_norm import strict_add_rms_norm, strict_rms_norm
 from rl_engine.runtime.plan import (
     Implementation,
@@ -1012,6 +1007,20 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
     original = Qwen2MLP.forward
 
     if operator is not None:
+        is_npu = _npu_available()
+        if is_npu:
+            from rl_engine.backends.ascend.ffn import ffn as ascend_ffn
+
+            register_observer = ascend_ffn.register_packed_inference_observer
+        elif torch.version.hip is not None:
+            from rl_engine.backends.rocm.ffn import ffn as rocm_ffn
+
+            register_observer = rocm_ffn.register_packed_inference_observer
+        else:
+            from rl_engine.backends.cuda.ffn import ffn as cuda_ffn
+
+            register_observer = cuda_ffn.register_packed_inference_observer
+
         if hasattr(Qwen2MLP, _STRICT_FFN_INIT_MARKER):
             raise RuntimeError("vLLM Qwen2MLP init is already RL-Kernel patched")
         original_init = Qwen2MLP.__init__
@@ -1022,12 +1031,18 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
             original_init(instance, *args, **kwargs)
             _handle, tp_world_size = operator.bind_packed_inference(instance)
             if not compiled_evidence_armed:
+                # A compiled custom op may run during warmup or capture.
+                # Its Python callback cannot prove a device graph replay.
                 execution_mode = (
-                    "compiled_hip_graph"
-                    if getattr(torch.version, "hip", None) is not None
-                    else "compiled_cuda_graph"
+                    "compiled_npu_op"
+                    if is_npu
+                    else (
+                        "compiled_hip_graph"
+                        if getattr(torch.version, "hip", None) is not None
+                        else "compiled_cuda_graph"
+                    )
                 )
-                register_packed_inference_observer(
+                register_observer(
                     lambda: integration.record_execution(
                         "ffn", operator, execution_mode=execution_mode
                     )
@@ -1901,6 +1916,17 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
             raise RuntimeError("vLLM integration is already installed with another plan")
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
+    if _npu_available():
+        # Only the dense FFN is supported. Keep the native attention selector,
+        # sampler, weight pool and production MLP untouched.
+        for module in ("attention", "logp"):
+            if plan.implementation_for(module, "rollout") is Implementation.RL_KERNEL:
+                raise RuntimeError(f"strict Ascend rollout {module} is not supported")
+        if plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL:
+            _patch_qwen_ffn(integration)
+        set_active_integration("vllm", integration)
+        return integration
+
     set_active_integration("vllm", integration)
     # vLLM imports this legacy rotary path even when every operator is routed
     # to production. FA4-only installations need the bundled compatibility
