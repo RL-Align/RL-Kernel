@@ -355,3 +355,26 @@ def test_sampler_ledger():
     entries = sampler.rlk_ledger.entries(["x", "y"])
     assert (entries["x"].token_ids, entries["x"].adapter_id) == ((4,), 5)
     assert entries["y"].logprobs == torch.tensor(-1.5).numpy().tobytes()
+
+
+def test_ledger_survives_vllm_rpc():
+    """The worker's real RPC method, through the encoding vLLM uses between processes."""
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, UtilityResult
+
+    from rl_engine.integrations.hy41_flash.rollout_logprobs import LogprobLedger, read_ledger
+    from rl_engine.integrations.hy41_flash.vllm_worker import Hy41FlashWorkerExtension
+
+    ledger = LogprobLedger()
+    one = torch.tensor([1])
+    ledger.append(["x-00000000"], [5], torch.tensor([4]), torch.tensor([-0.1]), one)
+    ledger.append(["x-00000000"], [5], torch.tensor([6]), torch.tensor([-1.5]), one)
+    worker = Hy41FlashWorkerExtension()
+    worker.model_runner = SimpleNamespace(sampler=SimpleNamespace(rlk_ledger=ledger))
+
+    def rpc(method, args=()):
+        sent = MsgpackEncoder().encode(UtilityResult([getattr(worker, method)(*args)]))
+        return MsgpackDecoder(UtilityResult).decode(sent).result
+
+    got = read_ledger(SimpleNamespace(collective_rpc=rpc), ["x"], drop=False)
+    assert got == ledger.entries(["x"])
+    assert got["x"].token_ids == (4, 6) and len(got["x"].logprobs) == 8

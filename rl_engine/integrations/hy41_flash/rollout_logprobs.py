@@ -144,6 +144,17 @@ def enable(llm: Any) -> None:
         raise RuntimeError("no worker samples tokens, so none can keep a log-prob ledger")
 
 
+def read_ledger(llm: Any, request_ids: Iterable[str], *, drop: bool) -> dict[str, LedgerEntry]:
+    """What the workers sampled for these requests."""
+    ledger: dict[str, LedgerEntry] = {}
+    # Only the last pipeline stage samples; tensor-parallel ranks hold equal copies.
+    for part in llm.collective_rpc("rlk_logprob_ledger", args=(list(request_ids), drop)):
+        for name, (capture_id, token_ids, logprobs, adapter_id) in part.items():
+            entry = LedgerEntry(capture_id, tuple(token_ids), bytes(logprobs), adapter_id)
+            ledger.setdefault(name, entry)
+    return ledger
+
+
 def collect(llm: Any, outputs: Iterable[Any], *, drop: bool = True) -> list[RolloutLogprobs]:
     """Records of finished ``RequestOutput``s, each checked against the workers' ledger.
 
@@ -155,12 +166,7 @@ def collect(llm: Any, outputs: Iterable[Any], *, drop: bool = True) -> list[Roll
             raise NotImplementedError("rollout log-prob records need n=1")
         if out.outputs[0].logprobs is None:
             raise ValueError(f"request {out.request_id} ran without SamplingParams(logprobs=...)")
-    ledger: dict[str, LedgerEntry] = {}
-    ids = [out.request_id for out in outputs]
-    # Only the last pipeline stage samples; tensor-parallel ranks hold equal copies.
-    for part in llm.collective_rpc("rlk_logprob_ledger", args=(ids, drop)):
-        for name, entry in part.items():
-            ledger.setdefault(name, entry)
+    ledger = read_ledger(llm, [out.request_id for out in outputs], drop=drop)
     mode = str(getattr(llm.llm_engine.model_config, "logprobs_mode", "raw_logprobs"))
     records = []
     for out in outputs:

@@ -169,7 +169,10 @@ class _Worker:
 
     def collective_rpc(self, method, args=()):
         assert method == "rlk_logprob_ledger"
-        return [{}, self.ledger.entries(*args)]  # a stage that does not sample, then the last
+        entries = {
+            name: list(dataclasses.astuple(e)) for name, e in self.ledger.entries(*args).items()
+        }
+        return [{}, entries]  # a stage that does not sample, then the last
 
     llm_engine = SimpleNamespace(model_config=SimpleNamespace(logprobs_mode="raw_logprobs"))
 

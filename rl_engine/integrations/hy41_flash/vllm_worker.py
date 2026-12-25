@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
+from dataclasses import astuple
 from typing import Any
 
-from rl_engine.integrations.hy41_flash.rollout_logprobs import LedgerEntry, LogprobLedger
+from rl_engine.integrations.hy41_flash.rollout_logprobs import LogprobLedger
 
 
 class Hy41FlashWorkerExtension:
@@ -28,9 +29,12 @@ class Hy41FlashWorkerExtension:
         sampler.rlk_ledger = LogprobLedger()
         return True
 
-    def rlk_logprob_ledger(self, request_ids: list[str], drop: bool) -> dict[str, LedgerEntry]:
+    def rlk_logprob_ledger(self, request_ids: list[str], drop: bool) -> dict[str, tuple]:
+        """``LedgerEntry`` fields by request; vLLM's RPC does not keep dataclass types."""
         ledger = getattr(getattr(self.model_runner, "sampler", None), "rlk_ledger", None)
-        return ledger.entries(request_ids, drop) if ledger is not None else {}
+        if ledger is None:
+            return {}
+        return {name: astuple(e) for name, e in ledger.entries(request_ids, drop).items()}
 
     def rlk_model_class(self) -> str:
         """The model class vLLM built, to confirm the plugin took effect."""

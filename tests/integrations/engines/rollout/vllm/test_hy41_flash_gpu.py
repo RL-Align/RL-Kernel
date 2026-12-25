@@ -148,16 +148,49 @@ def _score(llm, lora=None) -> torch.Tensor:
     return torch.tensor(out).double()
 
 
-@pytest.fixture(scope="module")
-def base(llm):
-    first, second = _score(llm), _score(llm)
-    noise = float((first - second).abs().max())
-    REPORT[f"base_repeat_max_{'vl' if llm.rlk_vl else 'text'}"] = noise
-    return first, noise
-
-
 def _mean(a, b) -> float:
     return float((a - b).abs().mean())
+
+
+def _spread(runs, others) -> list[dict]:
+    """Differences of each run from each other run, for SHORT and LONG apart."""
+    cut, rows = len(SHORT) - 1, []
+    for i, a in enumerate(runs):
+        for j, b in enumerate(others):
+            for name, part in (("short", slice(cut)), ("long", slice(cut, None))):
+                diff = (a[part] - b[part]).abs()
+                changed = diff.nonzero().flatten()
+                rows.append(
+                    {
+                        "pair": [i, j],
+                        "prompt": name,
+                        "max": float(diff.max()),
+                        "mean": float(diff.mean()),
+                        "changed": len(changed),
+                        "first_changed": int(changed[0]) if len(changed) else None,
+                    }
+                )
+    return rows
+
+
+@pytest.fixture(scope="module")
+def base(llm):
+    """Four runs without an adapter; the first one after start-up is only reported."""
+    cold, *runs = [_score(llm) for _ in range(4)]
+    arch = "vl" if llm.rlk_vl else "text"
+    REPORT[f"base_cold_vs_warm_{arch}"] = _spread([cold], runs)
+    REPORT[f"base_warm_vs_warm_{arch}"] = _spread(runs[:1], runs[1:])
+    REPORT[f"base_scores_{arch}"] = [run.tolist() for run in (cold, *runs)]
+    return runs
+
+
+def _noise(base) -> float:
+    """The engine's own run-to-run mean difference; 0 if warm runs are bit-identical."""
+    return max(_mean(a, b) for a in base for b in base)
+
+
+def _gap(runs, base) -> float:
+    return min(_mean(run, want) for run in runs for want in base)
 
 
 def test_model_class(llm):
@@ -173,9 +206,11 @@ def test_base_matches_reference(llm, base, reference):
 
 
 def test_zero_b_changes_nothing(llm, base, adapters):
-    diff = float((_score(llm, _lora("zero", adapters["zero"])) - base[0]).abs().max())
-    REPORT[f"zero_b_max_{'vl' if llm.rlk_vl else 'text'}"] = diff
-    assert diff <= base[1]
+    runs = [_score(llm, _lora("zero", adapters["zero"])) for _ in range(3)]
+    arch = "vl" if llm.rlk_vl else "text"
+    REPORT[f"zero_b_vs_base_{arch}"] = _spread(runs, base)
+    REPORT[f"zero_b_scores_{arch}"] = [run.tolist() for run in runs]
+    assert _gap(runs, base) <= _noise(base)  # bit-identical if the engine itself is
 
 
 @pytest.mark.parametrize("group", [*GROUPS, "all"])
@@ -192,7 +227,7 @@ def test_target_alone(llm, base, adapters, reference, group):
         "vs_reference_without_lora_mean": drift[None],
     }
     REPORT["targets"][f"{'vl' if llm.rlk_vl else 'text'}:{group}"] = row
-    assert row["change_max"] > base[1]
+    assert _gap([got], base) > _noise(base)
     assert drift[group] < 0.5 * drift[None]
     assert min(drift, key=drift.get) == group  # not some other projection's effect
 
@@ -207,7 +242,7 @@ def test_bad_adapter_is_refused_and_the_engine_survives(llm, base, work):
     save_file(tensors, path / "adapter_model.safetensors")
     with pytest.raises(Exception, match="expected"):
         llm.llm_engine.add_lora(_lora("bad", str(path)))
-    assert _mean(_score(llm), base[0]) <= base[1]
+    assert _gap([_score(llm) for _ in range(3)], base) <= _noise(base)
 
 
 def _generate(llm, lora=None, salt=None, tokens=4):
@@ -266,10 +301,7 @@ def test_rollout_logprobs_come_from_the_sampler(llm, adapters):
     prompts = [{"prompt_token_ids": ids} for ids in (SHORT, LONG, SHORT[:64])]
     params = SamplingParams(max_tokens=16, temperature=1.0, seed=7, logprobs=0)
     outputs = llm.generate(prompts, params, lora_request=loras, use_tqdm=False)
-    ids = [out.request_id for out in outputs]
-    ledger = {}
-    for part in llm.collective_rpc("rlk_logprob_ledger", args=(ids, False)):
-        ledger.update(part)
+    ledger = rollout_logprobs.read_ledger(llm, [o.request_id for o in outputs], drop=False)
     records = rollout_logprobs.collect(llm, outputs)
     assert [r.adapter_id for r in records] == [0, loras[1].lora_int_id, loras[2].lora_int_id]
     assert all(len(r.logprobs) == 4 * len(r.token_ids) > 0 for r in records)
