@@ -57,6 +57,7 @@ from rl_engine.validation.ablation.fixed_input import (
     FixedInputProbability,
     VocabContract,
 )
+from rl_engine.validation.ablation.readback import ReadbackCollector
 from rl_engine.validation.ablation.runner import (
     AblationRunnerError,
     build_side_environment,
@@ -470,6 +471,311 @@ def test_megatron_native_consumes_real_logits_and_trims_padded_vocab(monkeypatch
     res = score_megatron_native_logits(req)
     expected_scaled = F.log_softmax(torch.tensor([[2.0, 4.0]]), dim=-1)[0, 1]
     assert torch.allclose(res.logp, expected_scaled.unsqueeze(0), atol=1e-6)
+
+
+def _stub_megatron_parallel_state(monkeypatch) -> None:
+    from megatron.core import parallel_state as mpu
+
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: None)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 1)
+
+
+class _StubOutputLayer(torch.nn.Module):
+    """Megatron-style output layer recording native forward invocations."""
+
+    def __init__(self, vocab_size: int, hidden_size: int) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            torch.ones((vocab_size, hidden_size), dtype=torch.bfloat16)
+        )
+        self.native_calls = 0
+        self.forward_was_wrapped = False
+
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        self.native_calls += 1
+        self.forward_was_wrapped = "forward" in self.__dict__
+        return F.linear(input_, self.weight)
+
+
+class _StubReadbackGPT(torch.nn.Module):
+    """Minimal GPTModel stand-in feeding [S, B, H] hidden states to output_layer."""
+
+    def __init__(self, output_layer: torch.nn.Module, hidden_size: int, **output_kwargs) -> None:
+        super().__init__()
+        self.output_layer = output_layer
+        self.hidden_size = hidden_size
+        self.output_kwargs = output_kwargs
+
+    def forward(self, input_ids, position_ids, attention_mask=None):
+        del position_ids, attention_mask
+        batch_size, seq_len = input_ids.shape
+        hidden = torch.ones(
+            (seq_len, batch_size, self.hidden_size),
+            dtype=self.output_layer.weight.dtype,
+            device=input_ids.device,
+        )
+        _ = self.output_layer(hidden, **self.output_kwargs)
+        return None
+
+
+def _install_stub_lm_head_projection(monkeypatch, strict_calls) -> None:
+    def _stub_strict_tp_lm_head_logits(
+        hidden, weight, bias, tp_group, *, deterministic_collectives=True
+    ):
+        del tp_group
+        strict_calls.append((tuple(hidden.shape), bool(deterministic_collectives)))
+        logits = F.linear(hidden, weight)
+        if bias is not None:
+            logits = logits + bias
+        return logits
+
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.train.megatron.runtime.strict_tp_lm_head_logits",
+        _stub_strict_tp_lm_head_logits,
+    )
+
+
+def _make_stub_logp_operator(seen):
+    def _stub_logp(request):
+        seen.append(request)
+        context = request.context
+        if context.reuse_local_logits:
+            logits = context.local_logits
+            if not isinstance(logits, torch.Tensor):
+                raise RuntimeError("stub logp operator is missing reusable local logits")
+        else:
+            logits = F.linear(context.hidden, context.projection.weight)
+        trimmed = logits[..., : int(context.vocab_partition.real_size)].float()
+        if float(request.temperature) != 1.0:
+            trimmed = trimmed / float(request.temperature)
+        log_probs = F.log_softmax(trimmed, dim=-1)
+        selected = log_probs.gather(-1, request.target_ids.reshape(-1, 1).to(torch.long)).squeeze(
+            -1
+        )
+        return SimpleNamespace(logp=selected, backend_id="rlkernel.logp.stub.test")
+
+    _stub_logp.backend_id = "rlkernel.logp.stub.test"
+    _stub_logp.provenance = {"fallback": False, "runtime_platform": "cpu"}
+    return _stub_logp
+
+
+def _expected_active_logp_scores(batch, value: float) -> torch.Tensor:
+    expected = torch.zeros(batch.input_ids.shape, dtype=torch.float32)
+    expected[batch.active_mask] = value
+    return expected
+
+
+def test_megatron_unit_plan_with_linear_ce_compat_keeps_unit_semantics(monkeypatch):
+    _stub_megatron_parallel_state(monkeypatch)
+    strict_calls: list = []
+    _install_stub_lm_head_projection(monkeypatch, strict_calls)
+    seen: list = []
+    integration = MegatronIntegration(
+        _make_plan(logp_impl=Implementation.RL_KERNEL),
+        rl_kernel_operators={"logp": _make_stub_logp_operator(seen)},
+    )
+    execute_group_calls: list = []
+    original_execute_group = integration.execute_group
+
+    def _spy_execute_group(*args, **kwargs):
+        execute_group_calls.append(tuple(args)[:2])
+        return original_execute_group(*args, **kwargs)
+
+    integration.execute_group = _spy_execute_group
+    output_layer = _StubOutputLayer(vocab_size=3, hidden_size=4)
+    original_forward = output_layer.forward
+    batch = _batch(
+        _identity(
+            token_ids=((0, 1, 0, 1), (1, 0, 0, 0)),
+            selected_token_ids=((1, 0, 1, 0), (0, 1, 0, 0)),
+        )
+    )
+
+    scores, backend_id = _score_megatron(
+        _StubReadbackGPT(output_layer, hidden_size=4),
+        integration,
+        tensors=batch.to_tensor_dict(),
+        real_vocab_size=2,
+        padded_vocab_size=3,
+        temperature=1.0,
+        score_dtype=torch.float32,
+        logp_impl="rl_kernel",
+        linear_ce_compat=True,
+    )
+
+    assert execute_group_calls == []
+    assert strict_calls == []
+    assert output_layer.native_calls == 1
+    assert output_layer.forward_was_wrapped is False
+    assert output_layer.forward == original_forward
+    assert backend_id == "rlkernel.logp.stub.test"
+    assert torch.allclose(scores, _expected_active_logp_scores(batch, -math.log(2.0)), atol=1e-6)
+    (request,) = seen
+    assert request.context.reuse_local_logits is False
+    assert request.logits is None
+    assert request.context.local_logits is None
+    readback = integration.readback()
+    assert "groups" not in readback
+    assert readback["operators"]["logp"]["call_count"] == 1
+
+
+def test_megatron_grouped_g4_lm_head_readback_reuses_strict_logits(monkeypatch, tmp_path):
+    _stub_megatron_parallel_state(monkeypatch)
+    strict_calls: list = []
+    _install_stub_lm_head_projection(monkeypatch, strict_calls)
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    seen: list = []
+    integration = MegatronIntegration(
+        IntegrationPlan.from_groups(["G4"]),
+        rl_kernel_operators={"logp": _make_stub_logp_operator(seen)},
+    )
+    output_layer = _StubOutputLayer(vocab_size=3, hidden_size=4)
+    original_forward = output_layer.forward
+    batch = _batch(
+        _identity(
+            token_ids=((0, 1, 0, 1), (1, 0, 0, 0)),
+            selected_token_ids=((1, 0, 1, 0), (0, 1, 0, 0)),
+        )
+    )
+
+    scores, backend_id = _score_megatron(
+        _StubReadbackGPT(output_layer, hidden_size=4),
+        integration,
+        tensors=batch.to_tensor_dict(),
+        real_vocab_size=2,
+        padded_vocab_size=3,
+        temperature=1.0,
+        score_dtype=torch.float32,
+        logp_impl="rl_kernel",
+        linear_ce_compat=True,
+    )
+
+    assert backend_id == "rlkernel.logp.stub.test"
+    assert strict_calls == [((2, 4, 4), False)]
+    assert output_layer.native_calls == 0
+    assert output_layer.forward == original_forward
+    assert torch.allclose(scores, _expected_active_logp_scores(batch, -math.log(2.0)), atol=1e-6)
+
+    (request,) = seen
+    context = request.context
+    assert context.reuse_local_logits is True
+    assert isinstance(request.logits, torch.Tensor)
+    assert request.logits is context.local_logits
+    # MegatronLogpOperator gates logits_materialized on request.logits while the
+    # Vime provider gates it on reuse_local_logits or with_entropy; publishing
+    # one tensor at both entry points keeps the provenance flags in agreement.
+    operator_materialized = bool(
+        context.reuse_local_logits and isinstance(request.logits, torch.Tensor)
+    )
+    provider_materialized = bool(context.reuse_local_logits or request.with_entropy)
+    assert operator_materialized is True
+    assert provider_materialized is True
+
+    subpaths = integration.readback()["groups"]["G4"]["subpaths"]
+    assert subpaths["lm_head"]["call_count"] == 1
+    assert subpaths["selected_logp"]["call_count"] == 1
+    assert subpaths["lm_head"]["actual_backend"] == "rlkernel.det_gemm.lm_head.v1"
+    assert subpaths["selected_logp"]["actual_backend"] == "rlkernel.logp.stub.test"
+    evidence = ReadbackCollector().collect(
+        tmp_path,
+        side=ScoreSide.TRAINING,
+        selection=GroupSelection.from_groups(["G4"]),
+        require_strict=True,
+    )
+    assert evidence.valid is True
+
+
+def test_megatron_grouped_plan_without_g4_leaves_output_layer_native(monkeypatch):
+    _stub_megatron_parallel_state(monkeypatch)
+    strict_calls: list = []
+    _install_stub_lm_head_projection(monkeypatch, strict_calls)
+    integration = MegatronIntegration(IntegrationPlan.from_groups(["G1"]), rl_kernel_operators={})
+    output_layer = _StubOutputLayer(vocab_size=3, hidden_size=4)
+    original_forward = output_layer.forward
+    batch = _batch(
+        _identity(
+            token_ids=((0, 1, 0, 1), (1, 0, 0, 0)),
+            selected_token_ids=((1, 0, 1, 0), (0, 1, 0, 0)),
+        )
+    )
+
+    # A grouped plan that disables G4 routes logp to the native side, and the
+    # rl_kernel scoring path fails closed instead of silently reusing it.
+    with pytest.raises(RuntimeError, match="unexpected native fallback"):
+        _score_megatron(
+            _StubReadbackGPT(output_layer, hidden_size=4),
+            integration,
+            tensors=batch.to_tensor_dict(),
+            real_vocab_size=2,
+            padded_vocab_size=3,
+            temperature=1.0,
+            score_dtype=torch.float32,
+            logp_impl="rl_kernel",
+            linear_ce_compat=True,
+        )
+
+    assert output_layer.native_calls == 1
+    assert output_layer.forward_was_wrapped is False
+    assert strict_calls == []
+    assert output_layer.forward == original_forward
+    g4 = integration.readback()["groups"]["G4"]
+    assert g4["call_count"] == 0
+    assert g4["subpaths"] == {}
+
+
+@pytest.mark.parametrize(
+    ("output_kwargs", "match"),
+    [
+        (
+            {"weight": torch.full((3, 4), 7.0, dtype=torch.bfloat16)},
+            "strict LM-head wrapper requires the resolved output weight",
+        ),
+        (
+            {"runtime_gather_output": True},
+            "strict LM-head wrapper does not support gathered output",
+        ),
+        (
+            {"runtime_gather_output": "auto"},
+            "strict LM-head wrapper requires a boolean gather override",
+        ),
+    ],
+)
+def test_megatron_grouped_g4_wrapper_fails_closed_and_restores_forward(
+    monkeypatch, output_kwargs, match
+):
+    _stub_megatron_parallel_state(monkeypatch)
+    strict_calls: list = []
+    _install_stub_lm_head_projection(monkeypatch, strict_calls)
+    integration = MegatronIntegration(IntegrationPlan.from_groups(["G4"]), rl_kernel_operators={})
+    output_layer = _StubOutputLayer(vocab_size=3, hidden_size=4)
+    original_forward = output_layer.forward
+    batch = _batch(
+        _identity(
+            token_ids=((0, 1, 0, 1), (1, 0, 0, 0)),
+            selected_token_ids=((1, 0, 1, 0), (0, 1, 0, 0)),
+        )
+    )
+
+    with pytest.raises(RuntimeError, match=match):
+        _score_megatron(
+            _StubReadbackGPT(output_layer, hidden_size=4, **output_kwargs),
+            integration,
+            tensors=batch.to_tensor_dict(),
+            real_vocab_size=2,
+            padded_vocab_size=3,
+            temperature=1.0,
+            score_dtype=torch.float32,
+            logp_impl="rl_kernel",
+            linear_ce_compat=True,
+        )
+
+    assert strict_calls == []
+    assert output_layer.native_calls == 0
+    assert output_layer.forward == original_forward
+    assert not output_layer._forward_pre_hooks
 
 
 def test_resolve_make_vocab_size_divisible_by_matches_vocab_contract():
