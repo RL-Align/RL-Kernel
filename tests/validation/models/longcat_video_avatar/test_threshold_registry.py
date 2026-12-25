@@ -113,6 +113,7 @@ def test_schema_records_the_repeat_variance():
     spread, single = math.sqrt(3.25**2 + 4.25**2 + 2 * 0.25**2), math.sqrt(25 + 0.375**2)
     assert entry.repeat_relative_l2 == pytest.approx(0.5 / spread, rel=1e-12)
     assert entry.repeat_max_abs_over_rms == pytest.approx(0.5 / single, rel=1e-12)
+    assert entry.limits == _proposed().limits  # the first official run sets them, not the repeat
 
 
 @pytest.mark.parametrize(
@@ -143,6 +144,7 @@ def test_schema_records_the_repeat_variance():
         ({"inputs": 1}, "structure"),
         ({"fp32_records": {}}, "fp32_records"),
         ({"fp32_records": {"fp32-cal": "x"}}, "SHA-256"),
+        ({"fp32_records": {" ": _sha(7)}}, "fp32_records"),
         ({"approval_url": URL}, "approv"),
         ({"approved_sha256": _sha(1)}, "approv"),
     ],
@@ -259,7 +261,8 @@ def test_calibration_tier_must_fit_the_measurements():
 
 def test_calibration_rejects_an_official_run_that_is_all_wrong():
     for error in ((-3, -4, 0, 0), (3, 4, 0, 0)):  # all zeros, and twice the FP32 values
-        with pytest.raises(ValueError, match="relative L2"):
+        # Rule 6 asks for a report of this difference, so the error gives its name and size.
+        with pytest.raises(ValueError, match=f"{STREAM}/{BLOCK}.* relative L2 of 1.0 "):
             _proposed(_samples([SMALL] * 5 + [error]))
 
 
@@ -268,12 +271,41 @@ def test_calibration_with_an_all_zero_fp32_tensor():
     fp32 = replace(fp32, tensor=torch.zeros(4))
     for value in (0, 1e-20):
         tensor = torch.full((4,), value, dtype=BF16)
-        runs = replace(official, tensor=tensor), replace(again, tensor=tensor)
+        runs = replace(official, tensor=tensor), replace(again, tensor=tensor.clone())
         if value == 0:
             assert _proposed([*samples, (*runs, fp32)]).limits == _proposed().limits
         else:
             with pytest.raises(ValueError, match="all zeros"):
                 _proposed([*samples, (*runs, fp32)])
+
+
+def test_calibration_repeat_of_an_all_zero_official_tensor():
+    zeros, *samples = _samples()
+    zeros = tuple(replace(run, tensor=torch.zeros_like(run.tensor)) for run in zeros)
+    assert _proposed([zeros, *samples]).repeat_max_abs_over_rms == 0
+    again = replace(zeros[1], tensor=torch.full((4,), 1e-14, dtype=BF16))
+    with pytest.raises(ValueError, match="all zeros"):
+        _proposed([(zeros[0], again, zeros[2]), *samples])
+
+
+def test_calibration_keeps_the_record_of_every_fp32_run():
+    def with_run(sample, run_id, record):
+        check = Fp32RunCheck(run_id, _sha(record), True)
+        return *sample[:2], replace(sample[2], run_id=run_id, fp32_check=check)
+
+    samples = _samples()
+    several = [with_run(sample, f"fp32-{i}", 100 + i) for i, sample in enumerate(samples)]
+    records = {f"fp32-{i}": _sha(100 + i) for i in range(6)}
+    assert dict(_proposed(several).fp32_records) == records
+    for i in (0, 3, 5):
+        one_other = [*samples[:i], with_run(samples[i], "fp32-cal", 8), *samples[i + 1 :]]
+        with pytest.raises(ValueError, match="fp32-cal.*two records"):
+            _proposed(one_other)
+    for run_id in ("official-1", "official-2"):  # it has the other role in the other samples
+        first = tuple(replace(run, run_id=f"other-{i}") for i, run in enumerate(samples[0][:2]))
+        mixed = with_run((*first, samples[0][2]), run_id, 9)
+        with pytest.raises(ValueError, match="both an official and an FP32 run"):
+            _proposed([mixed, *samples[1:]])
 
 
 @pytest.mark.parametrize("side", range(3))
@@ -306,6 +338,7 @@ def test_calibration_needs_three_runs():
         ((first, first, fp32), "run_id"),
         ((first, again, renamed[0]), "run_id"),
         ((first, again, renamed[1]), "run_id"),
+        ((first, replace(again, tensor=first.tensor), fp32), "same tensor"),
         ((first, replace(again, tensor=again.tensor.float()), fp32), "dtype"),
         ((first, again, replace(fp32, fp32_check=None)), "check_fp32_run"),
         ((first, again, replace(fp32, tensor=fp32.tensor.to(BF16))), "float32"),
@@ -541,7 +574,7 @@ def test_rule_2_nonfinite_values(bad):
 def test_rule_2_all_zeros():
     zeros = torch.zeros(4, dtype=BF16)
     official = _run("official", tensor=zeros)
-    assert _grade(_run("native", tensor=zeros), official)
+    assert _grade(_run("native", tensor=zeros.clone()), official)
     tiny = torch.tensor([0, 0, 0, 1e-30], dtype=BF16)
     for fp32 in (None, _fp32(tensor=zeros.float()), _fp32()):
         assert not _grade(_run("native", tensor=tiny), official, fp32=fp32)
@@ -558,6 +591,33 @@ def test_rule_2_fp32_tier_where_the_official_code_runs_in_fp32():
     for factor in (0, 0.5, 1.1):
         native = _run("native", tensor=factor * official.tensor)
         assert not _grade(native, official, entries, **options)
+
+
+def test_rule_2_fp32_tier_needs_an_official_run_equal_to_its_fp32_run():
+    """The tier is for code that runs in FP32, so there is no exception to earn."""
+    options = {"entries": [_approved(_fp32_tier())], "stream": "speech", "block": "whisper"}
+    official = _run("official", dtype=FP32)
+    assert _grade(_run("native", dtype=FP32), official, fp32=_fp32(), **options)
+    for error in ((0, 0, 0, 1e-6), (0, 0, 0, 1)):
+        for native in (_run("native", error, dtype=FP32), _run("native", dtype=FP32)):
+            with pytest.raises(ValueError, match="differs from its FP32 run"):
+                _grade(native, official, fp32=_fp32(error), **options)
+
+
+def test_grade_refuses_one_tensor_under_two_run_ids():
+    native, official = _run("native"), _run("official")
+    with pytest.raises(ValueError, match="same tensor"):
+        _grade(replace(official, run_id="native"), official)
+    entries, where = [_approved(_fp32_tier())], {"stream": "speech", "block": "whisper"}
+    fp32 = _fp32()
+    with pytest.raises(ValueError, match="same tensor"):
+        _grade(
+            replace(native, tensor=fp32.tensor),
+            _run("official", dtype=FP32),
+            entries,
+            fp32=fp32,
+            **where,
+        )
 
 
 def test_grade_needs_an_approved_entry():
@@ -588,6 +648,7 @@ def test_grade_needs_an_approved_entry():
         ({}, {"input_sha256": _sha(998)}, "input_sha256"),
         ({}, {"case_id": "seed1337"}, "case_id"),
         ({"case_id": "seed17"}, {"case_id": "seed17"}, "calibration"),
+        ({"case_id": "Seed17 "}, {"case_id": "Seed17 "}, "calibration"),
         ({"input_sha256": _sha(4)}, {"input_sha256": _sha(4)}, "calibration"),
         ({}, {"tensor": _values(dtype=FP32)}, "dtype"),
         ({"tensor": _values(dtype=FP32)}, {}, "dtype"),

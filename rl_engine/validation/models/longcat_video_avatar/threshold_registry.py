@@ -11,14 +11,19 @@ has its module name as the block, such as ``final_layer``. To add or change a li
 2. The maintainer reviews that PR. ``approve`` takes the link to the review and the digest that
    the review saw, and ``save`` stores the result. Held-out scores come in a later commit.
 3. A change needs ``propose(..., supersedes=entry)``, a new review, and a rerun of everything that
-   the entry graded. An edited entry does not load.
+   the entry graded. An approved entry does not load after an edit. A proposal does, but with
+   another digest than the PR shows.
 
 The digest is no signature. Whether the link is an approval, and whether a hand-edited file got a
-new digest, is for the review of the JSON file. Run IDs, input digests and profile IDs are taken as
-given: the calling row reads them from its sealed manifests and checked run records, which also
-show that the native and the official run had the same card and versions.
+new digest, is for the review of the JSON file. IDs and digests are taken as given: the calling row
+reads them from its sealed manifests and checked run records. Those must also show that the runs
+had the same weights, adapter phase, code revision, card and versions.
 
-Ported from the LTX-2.5 registry and comparator of PRs #1382 and #1383 (Barry Yeh, ``test-ltx``).
+A module checked alone is an operator check (rule 1), not an entry. Whisper on one waveform has
+fewer than six inputs, so its row calls ``within_fp32_reduction_tier`` directly.
+
+Ported from the LTX-2.5 registry and comparator of PRs #1382 and #1383 (Barry Yeh, ``test-ltx``,
+merge commits fb403ae4 and a9bd1541).
 """
 
 from __future__ import annotations
@@ -75,8 +80,11 @@ class Fp32RunCheck:
 
 @dataclass(frozen=True)
 class RunTensor:
-    """A tensor of one run. ``input_sha256`` covers every input of the call that made it.
+    """A tensor of one run.
 
+    ``input_sha256`` is the digest of all recorded inputs of the DiT or component call, taken before
+    the FP32 run widens them, plus the output gradient for a gradient. So a tensor that depends only
+    on the timestep still has another digest for each seed.
     A tensor of the official code's FP32 run also needs the ``fp32_check`` of that run.
     """
 
@@ -124,7 +132,8 @@ class ThresholdEntry(SerializableModel):
         _require_text(self, *KEY, "calibration_case_id")
         _require(self.dtype in DTYPES, f"unsupported dtype {self.dtype!r}")
         _require(type(self.revision) is int and self.revision > 0, "expected a positive revision")
-        _require(bool(self.fp32_records), "fp32_records: expected at least one run")
+        named = bool(self.fp32_records) and all(run.strip() for run in self.fp32_records)
+        _require(named, "fp32_records: expected at least one run, each with its ID")
         object.__setattr__(self, "fp32_records", _freeze_mapping(dict(self.fp32_records)))
         object.__setattr__(self, "inputs", tuple(self.inputs))
         for digest in (*self.inputs, *self.fp32_records.values()):
@@ -133,7 +142,7 @@ class ThresholdEntry(SerializableModel):
         _require(enough, f"{self.entry_id}: expected {MIN_INPUTS} or more distinct inputs")
         self._check_metric("relative_l2")
         self._check_metric("max_abs_over_rms")
-        self.limits  # FixtureLimits refuses Inf and a relative L2 limit of 1 or more
+        self.limits  # FixtureLimits refuses Inf
         if self.approval_url is not None or self.approved_sha256 is not None:
             linked = re.fullmatch(REVIEW_URL, str(self.approval_url)) is not None
             _require(linked, f"{self.entry_id}: the approval needs a link to a review")
@@ -151,8 +160,10 @@ class ThresholdEntry(SerializableModel):
             return
         _require(self.tier == "measured", f"unknown tier {self.tier!r}")
         _require(measured > 0, f"measured_{metric} is zero: does the official code run in FP32?")
-        enough = LIMIT_FACTOR * measured >= repeat
-        _require(enough, f"the limit of {metric} is below the repeat variance {repeat}")
+        limit = LIMIT_FACTOR * measured
+        _require(limit >= repeat, f"the limit of {metric} is below the repeat variance {repeat}")
+        wide = metric == "relative_l2" and limit >= 1
+        _require(not wide, f"{self.entry_id}: a relative L2 of {measured} is too large for a limit")
 
     @property
     def values_sha256(self) -> str:
@@ -210,6 +221,8 @@ def _check_runs(label: str, first: RunTensor, second: RunTensor, fp32: RunTensor
         _require(fp32.tensor.dtype == torch.float32, f"{label}: the FP32 run needs torch.float32")
     distinct = len({run.run_id for run in runs}) == len(runs)
     _require(distinct, f"{label}: two tensors have the same run_id")
+    distinct = len({id(run.tensor) for run in runs}) == len(runs)
+    _require(distinct, f"{label}: two runs hold the same tensor")
     for name in ("case_id", "input_sha256"):
         same = len({getattr(run, name) for run in runs}) == 1
         _require(same, f"{label}: the runs differ in {name}")
@@ -237,24 +250,28 @@ def propose(
 ) -> ThresholdEntry:
     """Measure one stream of one block. The entry grades nothing before its approval.
 
-    Each sample is ``(official, repeat, fp32)`` for one input. A generator that loads one
-    sample at a time keeps the memory small.
+    Each sample is ``(official, repeat, fp32)`` for one input, and a generator can load them.
     """
-    label, inputs = f"{stream}/{block}", []
-    records, cases, dtypes = {}, set(), set()
-    distances, repeats = [], []
+    label, inputs, cases, dtypes, released = f"{stream}/{block}", [], set(), set(), set()
+    distances: list[FixtureMetrics] = []
+    repeats: list[FixtureMetrics] = []
+    records: dict[str, str] = {}
     for official, repeat, fp32 in samples:
         _check_runs(label, official, repeat, fp32)
-        distance = _measure(official, fp32, stream, block)
-        zeros = distance.max_abs_over_rms is not None or distance.max_abs == 0
-        _require(zeros, f"{label}: FP32 gives all zeros, the official run does not")
-        distances.append(distance)
-        repeats.append(_measure(repeat, official, stream, block))
+        for found, ours, theirs in ((distances, official, fp32), (repeats, repeat, official)):
+            metrics = _measure(ours, theirs, stream, block)
+            same = metrics.max_abs_over_rms is not None or metrics.max_abs == 0
+            _require(same, f"{label}: {theirs.run_id} gives all zeros, {ours.run_id} does not")
+            found.append(metrics)
         inputs.append(official.input_sha256)
         cases.add(official.case_id)
         dtypes.add(str(official.tensor.dtype))
+        released |= {official.run_id, repeat.run_id}
         if fp32.fp32_check is not None:
-            records[fp32.run_id] = fp32.fp32_check.record_sha256
+            record = fp32.fp32_check.record_sha256
+            same = records.setdefault(fp32.run_id, record) == record
+            _require(same, f"{label}: the FP32 run {fp32.run_id!r} has two records")
+    _require(not released & set(records), f"{label}: a run is both an official and an FP32 run")
     _require(len(cases) == len(dtypes) == 1, f"{label}: expected samples of one case and dtype")
     entry = ThresholdEntry(
         profile_id=profile_id,
@@ -343,7 +360,6 @@ def grade(
     """Grade a native tensor against the official one on the same held-out input (rule 2).
 
     ``boundary`` is a free label for the report, such as the step.
-
     A tensor over its limit still passes if it is at least as close to ``fp32``, the official
     code's FP32 run, as the official tensor is, in both metrics, and the official relative L2 is
     below 1. Wrong values give a failed verdict. A comparison that means nothing, for example
@@ -356,13 +372,15 @@ def grade(
         raise ValueError(f"there is no threshold for {key}")
     _require(entry.approved, f"{entry.entry_id} is only proposed")
     _check_runs(label, native, official, fp32)
-    seen = native.case_id == entry.calibration_case_id
-    seen = seen or native.input_sha256 in entry.inputs
+    case, calibration = (x.strip().casefold() for x in (native.case_id, entry.calibration_case_id))
+    seen = case == calibration or native.input_sha256 in entry.inputs
     _require(not seen, f"{label}: a calibration input is not graded against its own limit")
     dtype = str(official.tensor.dtype)
     _require(dtype == entry.dtype, f"{label}: dtype {dtype}, but the limit is for {entry.dtype}")
 
     reference = None if fp32 is None else _measure(official, fp32, stream, boundary)
+    same = reference is None or reference.max_abs == 0 or entry.tier != "fp32_reduction"
+    _require(same, f"{label}: the official run differs from its FP32 run")
     count, total = int(torch.isfinite(native.tensor).sum()), native.tensor.numel()
     if count != total:
         reason = f"{label}: native has {count}/{total} finite values"
@@ -390,6 +408,7 @@ def within_fp32_reduction_tier(x: torch.Tensor, ref: torch.Tensor) -> bool:
     """Compare elementwise under the WS1 FP32 *reduction* tier, both sides over the RMS of ``ref``.
 
     For rule 5, ``ref`` is the whole one-GPU gradient, so a wrong overall factor stays visible.
+    That hides errors in a tensor far below this RMS: rows 30 and 31 also check each tensor alone.
     """
     _require(x.shape == ref.shape and ref.numel() > 0, "expected matching nonempty shapes")
     _require(x.dtype == ref.dtype == torch.float32, "expected torch.float32 on both sides")
