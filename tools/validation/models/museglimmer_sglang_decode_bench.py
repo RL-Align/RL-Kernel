@@ -48,7 +48,7 @@ def variant(cut: str) -> str:
     return "1.5" if "1.5" in Path(cut).name or "m15" in Path(cut).name or '"glimmer_1_5"' in text else "1.0"
 
 
-def arm_argv(arm: str, cut: str, port: int, max_bs: int) -> tuple[list[str], dict]:
+def arm_argv(arm: str, cut: str, port: int, max_bs: int, chunk: int = 512) -> tuple[list[str], dict]:
     argv = [PY, "-s", "-m", "sglang.launch_server", "--model-path", cut, "--host", "127.0.0.1", "--port", str(port),
             "--tokenizer-path", str(TOKENIZERS[variant(cut)]), *SHARED]
     env = dict(os.environ)
@@ -60,7 +60,7 @@ def arm_argv(arm: str, cut: str, port: int, max_bs: int) -> tuple[list[str], dic
     env.update(SGLANG_EXTERNAL_MODEL_PACKAGE="rl_engine.integrations.engines.rollout.sglang.models",
                RL_KERNEL_MUSE_SGLANG_MODE="strict",
                PYTHONPATH=str(REPO) + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""))
-    argv += STRICT
+    argv += STRICT[:-1] + [str(chunk)]
     if arm == "strict-graph":
         env["RL_KERNEL_MUSE_SGLANG_GRAPHS"] = "decode"
         argv += ["--cuda-graph-backend-decode", "full", "--cuda-graph-max-bs-decode", str(max_bs)]
@@ -104,12 +104,21 @@ def main() -> int:
     ap.add_argument("--c-prompt", type=int, default=256)
     ap.add_argument("--c-new", type=int, default=256)
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--chunk", type=int, default=512, help="strict arms' --chunked-prefill-size (recipe: 512)")
+    ap.add_argument("--tag-suffix", default="")
+    ap.add_argument("--py-spy", type=float, default=0, help="record the scheduler for this many seconds of the b1 phase")
     ap.add_argument("--load-timeout", type=float, default=500)
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    tag = f"{Path(a.cut).name}-{a.arm}"
-    argv, env = arm_argv(a.arm, a.cut, a.port, a.max_bs)
+    tag = f"{Path(a.cut).name}-{a.arm}{a.tag_suffix}"
+    argv, env = arm_argv(a.arm, a.cut, a.port, a.max_bs, a.chunk)
+    spy = None
+    if a.py_spy:
+        # an ancestor of the scheduler (ptrace_scope 1): py-spy launches the server; stopped by SIGINT
+        spy = out / f"{tag}.pyspy.txt"
+        argv = [str(Path(PY).parent / "py-spy"), "record", "--subprocesses", "--nonblocking", "-r", "100", "-f", "raw",
+                "-o", str(spy), "--", *argv]
     log = open(out / f"{tag}.server.log", "w")
     log.write("argv: " + " ".join(argv) + "\n")
     log.flush()
@@ -163,6 +172,12 @@ def main() -> int:
         res["status"] = "ERROR"
         res["error"] = repr(exc)[-2000:]
     finally:
+        if spy is not None:
+            try:
+                os.kill(p.pid, signal.SIGINT)
+                time.sleep(15)
+            except Exception:
+                pass
         try:
             os.killpg(p.pid, signal.SIGTERM)
             p.wait(30)
