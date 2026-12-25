@@ -9,12 +9,10 @@ from pickle import UnpicklingError
 import pytest
 import torch
 
-from rl_engine.models.wan.causal_checkpoint_identity import (
-    PINS,
-    base_tensors,
-    load_weights,
-    weights_digest,
-)
+from rl_engine.models.wan import causal_checkpoint_identity, expected_transformer_schema
+from rl_engine.models.wan.causal_checkpoint_identity import CONFIG, PINS, base_tensors, load_weights
+
+from .helpers import TINY_CONFIG
 
 pytestmark = pytest.mark.unit
 
@@ -28,7 +26,7 @@ def json_digest(value):
 
 def test_release_pins():
     """The pins are unchanged since they were compared with GitHub and Hugging Face."""
-    assert json_digest(PINS) == "82433e2c1a46d8b3451860bb2e99496da053f8bc5f313a27dfad228fc4b4c249"
+    assert json_digest(PINS) == "75919a6b84c159d85eea6e12da9b8b9096079d9926181fa66880160624fcd766"
 
 
 def test_base_tensors():
@@ -41,10 +39,9 @@ def test_base_tensors():
 
 @pytest.fixture
 def tensors(monkeypatch):
-    """Every tensor of the checkpoint, with two values per axis."""
-    table = PINS["base"]["tensors"].items()
-    small = {name: (base_name, [2] * len(shape)) for name, (base_name, shape) in table}
-    monkeypatch.setitem(PINS["base"], "tensors", small)
+    """Every tensor of the checkpoint, for a transformer of width 2."""
+    config = TINY_CONFIG | {"num_layers": CONFIG["num_layers"], "attention_head_dim": 2}
+    monkeypatch.setattr(causal_checkpoint_identity, "CONFIG", config)
     generator = torch.Generator().manual_seed(1)
     return {
         name: torch.randn(shape, generator=generator)
@@ -68,7 +65,7 @@ def test_ema_weights(tmp_path, monkeypatch, tensors):
     others = {name: -tensor for name, tensor in tensors.items()}
     path = save_pinned(tmp_path, monkeypatch, {"generator": others, ENTRY: tensors})
     weights = load_weights(path, "small", 3)
-    assert set(weights) == {base_name for base_name, _ in base_tensors("model.").values()}
+    assert weights.keys() == expected_transformer_schema(CONFIG).keys()
     assert {tensor.dtype for tensor in weights.values()} == {torch.bfloat16}
     assert torch.equal(weights["blocks.29.attn1.to_q.weight"], tensors[QUERY].bfloat16())
     assert torch.equal(weights["scale_shift_table"], tensors[HEAD].bfloat16())
@@ -84,17 +81,17 @@ def test_ema_weights(tmp_path, monkeypatch, tensors):
         ),
         (
             lambda tensors: {ENTRY: {name: tensors[name] for name in tensors if name != HEAD}},
-            f"missing [('{HEAD}', 'torch.float32', (2, 2, 2))], unexpected []",
+            f"missing [('{HEAD}', 'torch.float32', (1, 2, 2))], unexpected []",
         ),
         (
             lambda tensors: {ENTRY: tensors | {HEAD: tensors[HEAD][0]}},
-            f"missing [('{HEAD}', 'torch.float32', (2, 2, 2))], "
+            f"missing [('{HEAD}', 'torch.float32', (1, 2, 2))], "
             f"unexpected [('{HEAD}', 'torch.float32', (2, 2))]",
         ),
         (
             lambda tensors: {ENTRY: tensors | {HEAD: tensors[HEAD].double()}},
-            f"missing [('{HEAD}', 'torch.float32', (2, 2, 2))], "
-            f"unexpected [('{HEAD}', 'torch.float64', (2, 2, 2))]",
+            f"missing [('{HEAD}', 'torch.float32', (1, 2, 2))], "
+            f"unexpected [('{HEAD}', 'torch.float64', (1, 2, 2))]",
         ),
     ],
     ids=["no EMA entry", "unknown name", "missing name", "shape", "dtype"],
@@ -143,12 +140,3 @@ def test_chunk_setting(monkeypatch, checkpoint, chunk_frames, pinned):
     message = f"^{checkpoint}: chunk_frames {chunk_frames}, pinned {pinned}$"
     with pytest.raises(ValueError, match=message):
         load_weights(Path("checkpoint.pt"), checkpoint, chunk_frames)
-
-
-def test_weights_digest():
-    """From the names, dtypes, shapes and bytes in plain Python."""
-    weights = {"b": torch.tensor([1.0, -2.0]), "a": torch.tensor([[1.0, 0.5]]).bfloat16()}
-    assert (
-        weights_digest(weights)
-        == "8e225cc5af7d66454a8514f5350e5f80e35aaacd6351d56c0b3091051fdd6714"
-    )

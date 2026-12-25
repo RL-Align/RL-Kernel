@@ -232,6 +232,55 @@ class StrictFlashAttention4Core:
         torch.cuda.synchronize(target)
         del result, q, k, v, positions, core
 
+    def _validate_strict_controls(self) -> None:
+        """Fail closed if a reduction-affecting control was altered after construction.
+
+        ``__init__`` fixes these controls, but Python callers can still mutate
+        instance attributes or subclass the core.  Re-checking before every
+        launch keeps strict provenance honest and prevents a silent launch with
+        Split-KV, non-deterministic backward, or fallback arithmetic.
+        """
+        missing = object()
+
+        def read(name: str) -> Any:
+            value = getattr(self, name, missing)
+            if value is missing:
+                raise ValueError(f"strict FA4 core is missing strict control {name!r}")
+            return value
+
+        core_id = read("core_id")
+        if not isinstance(core_id, str) or core_id != STRICT_ATTENTION_PRODUCTION_CORE_ID:
+            raise ValueError(
+                f"strict FA4 core requires core_id={STRICT_ATTENTION_PRODUCTION_CORE_ID!r}"
+            )
+        schedule = read("strict_schedule")
+        if not isinstance(schedule, str) or schedule != STRICT_ATTENTION_FA4_SCHEDULE_ID:
+            raise ValueError(
+                "strict FA4 core requires strict_schedule=" f"{STRICT_ATTENTION_FA4_SCHEDULE_ID!r}"
+            )
+        num_splits = read("num_splits")
+        if type(num_splits) is not int or num_splits != 1:
+            raise ValueError(f"strict FA4 core requires num_splits=1; got {num_splits!r}")
+        deterministic_backward = read("deterministic_backward")
+        if deterministic_backward is not True:
+            raise ValueError(
+                "strict FA4 core requires deterministic_backward=True; "
+                f"got {deterministic_backward!r}"
+            )
+        split_kv = read("split_kv")
+        if not isinstance(split_kv, SplitKVSpec) or split_kv.mode is not SplitKVMode.DISABLED:
+            raise ValueError(
+                "strict FA4 core requires Split-KV to be disabled; " f"got {split_kv!r}"
+            )
+        fallback = read("fallback")
+        if fallback is not False:
+            raise ValueError(f"strict FA4 core requires fallback=False; got {fallback!r}")
+        reference_only = read("reference_only")
+        if reference_only is not False:
+            raise ValueError(
+                f"strict FA4 core requires reference_only=False; got {reference_only!r}"
+            )
+
     @staticmethod
     def _validate_api(op: Callable[..., Any]) -> None:
         try:
@@ -328,6 +377,7 @@ class StrictFlashAttention4Core:
         output_dtype: torch.dtype | None = None,
     ) -> DeterministicAttentionCoreResult:
         """Run strict FA4 on tensors already laid out as [B, S, H, D]."""
+        self._validate_strict_controls()
         self._validate_bshd_inputs(q, k, v, key_padding_mask)
         self._validate_positions_cached(
             q.transpose(1, 2),
@@ -416,6 +466,7 @@ class StrictFlashAttention4Core:
     ) -> DeterministicAttentionCoreResult:
         """Run the strict FA4 schedule directly over a paged KV cache."""
 
+        self._validate_strict_controls()
         if self._paged_op is None:
             raise StrictFlashAttentionUnavailable(
                 "strict paged Attention requires flash_attn_varlen_func"
