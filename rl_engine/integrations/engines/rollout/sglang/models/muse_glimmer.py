@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -174,6 +175,7 @@ class _StrictMuse:
             logger.info("RLK sglang-strict: in-place load %d, base digest %s", self.rlk_loads, views.base_sha256()[:16])
             return
         cfg = self.rlk_config
+        t_bind = [("start", time.perf_counter())]  # phase times of the bind, logged with the views check
         geo = MuseGeometry(cfg.q_heads, cfg.kv_heads, cfg.head_dim, cfg.intermediate, cfg.vocab, self.rlk_tp.world)
         views = SGLangWeightViews(self, lambda n: sglang_slice(n, geo))
         weights = MuseWeights.from_getter(
@@ -181,24 +183,32 @@ class _StrictMuse:
             provenance={"kind": "sglang_views", "closeout_eligible": False},
             local_shards=self.rlk_tp.world > 1,
         )
+        t_bind.append(("l1_weights", time.perf_counter()))
         backend = env.backend()
         l1 = MuseModel(weights, backend=backend)
         if self.rlk_l1 is not None and self.rlk_l1.lora is not None:
             l1.lora = self.rlk_l1.lora  # installed adapters survive a base rebuild
         self.rlk_views, self.rlk_l1 = views, l1
         self.rlk_builds += 1
+        t_bind.append(("l1_model", time.perf_counter()))
         views.compute_digests()
+        t_bind.append(("digests", time.perf_counter()))
         if same_base is not None and views.base_sha256() != same_base:
             raise RuntimeError("SGLang parameters were re-wrapped AND their bytes changed outside a load")
         self.rlk_contract = env.contract_id(l1, lora=self.rlk_lora_enabled)
         head = logprob.StrictHead(l1.head.logits, l1.selected_logprob, cfg.vocab)
         if self.rlk_builds == 1:
             logprob.swap_logits_processor(self.logits_processor, head)
+            t_bind.append(("contract_head", time.perf_counter()))
             ckpt = env.verify_weights_dir()
             if ckpt:
                 ref = MuseWeights.from_checkpoint(ckpt, self.rlk_variant, layers=cfg.num_layers, device="cpu")
+                t_bind.append(("ckpt_ref", time.perf_counter()))
                 ref_get = _ref_getter(ref)
                 report = verify_against_checkpoint(views, ref_get, list(views.handed), vocab=cfg.vocab)
+                t_bind.append(("verify", time.perf_counter()))
+                logger.info("RLK sglang-strict: bind phases (s): %s", json.dumps(
+                    {name: round(t - prev, 2) for (_, prev), (name, t) in zip(t_bind, t_bind[1:])}))
                 logger.info("RLK sglang-strict: weight views vs checkpoint: %s", json.dumps(report))
                 if report["mismatched"] or report["checked"] != len(views.handed):
                     raise RuntimeError(f"weight views differ from the checkpoint: {report['mismatched'][:4]}")

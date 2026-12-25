@@ -111,7 +111,10 @@ def verify_against_checkpoint(
     vocab: int | None = None,
 ) -> dict[str, Any]:
     """Bitwise compare each view with ``get_ref(name)`` (raw checkpoint bytes); also checks
-    that the padding rows of ``lm_head`` are zero. Returns ``{checked, mismatched, padding}``."""
+    that the padding rows of ``lm_head`` are zero. Returns ``{checked, mismatched, padding}``.
+
+    The bytes are compared on the view's device: the checkpoint tensor is copied there (one
+    tensor at a time), instead of copying every view to the host and comparing on the CPU."""
     mismatched, checked = [], 0
     for n in sorted(names):
         ref = get_ref(n)
@@ -119,7 +122,7 @@ def verify_against_checkpoint(
         same = (
             tuple(got.shape) == tuple(ref.shape)
             and got.dtype == ref.dtype
-            and torch.equal(_bytes(got.cpu()), _bytes(ref))
+            and torch.equal(_bytes(got), _bytes(ref.to(got.device)))
         )
         checked += 1
         if not same:
