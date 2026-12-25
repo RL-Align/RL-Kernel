@@ -189,8 +189,8 @@ def _missed(ratios):
     return [i for i, ratio in enumerate(ratios) if not ratio <= 1]
 
 
-def _assert_tier_rejects_wrong_results(expected, dtype, tier):
-    for scale in (0, 0.5, 1.1):
+def _assert_tier_rejects_wrong_results(expected, dtype, tier, too_large=1.1):
+    for scale in (0, 0.5, too_large):
         assert min(_ratios([(x * scale).to(dtype) for x in expected], expected, tier)) > 1, scale
     rounded = [x.to(dtype) for x in expected]
     for i, x in enumerate(rounded):
