@@ -153,6 +153,8 @@ def gated_delta_rule_recurrent(
     Arguments follow :class:`GDNContract.validate`, except that ``A_log`` and
     ``dt_bias`` may also be BF16 (the Qwen3.6 checkpoint dtype); they are
     widened to FP32 exactly before use. Forward only (Task 25 owns backward).
+    ``contract.profile="train_fp32_v1"`` selects the arithmetic of the QW4-18
+    training forward; it needs FP32 state.
     """
     if not isinstance(contract, GDNContract):
         raise ValueError("contract must be a GDNContract")
@@ -187,6 +189,7 @@ def gated_delta_rule_recurrent(
         num_k_heads=contract.num_k_heads,
         scale=contract.scale,
         use_qk_l2norm=contract.use_qk_l2norm,
+        profile=contract.profile,
     )
 
 
@@ -210,8 +213,8 @@ def gated_delta_rule_decode_(
     ``[blocks, HV, V, K]`` FP32 or BF16 bank and ``indices`` ``[B]`` its
     distinct slots, on the device. The output and the new slot contents are bitwise equal to
     :func:`gated_delta_rule_recurrent` with ``cu_seqlens = arange(B + 1)``
-    (same kernel and per-token expression order, ``vllm_decode_v1``); other
-    slots are not touched. ``out`` may be a preallocated contiguous ``[B, HV,
+    (same kernel and per-token expression order, in either contract profile);
+    other slots are not touched. ``out`` may be a preallocated contiguous ``[B, HV,
     V]`` (or ``[B, 1, HV, V]``) buffer in the input dtype.
 
     It launches the recurrence's own kernel (one binary for prefill and
@@ -245,6 +248,7 @@ def gated_delta_rule_decode_(
         or not state.is_contiguous()
     ):
         raise ValueError("state must be a contiguous FP32/BF16 [blocks, HV, V, K] bank")
+    contract.check_state_dtype(state.dtype)
     # Updated in place, so not copied to a layout that keeps the bits (see _dense_aligned).
     if state.numel() and (state.data_ptr() % 16 or state.stride(0) != hv * vd * kd):
         raise ValueError("state must be dense and 16-byte aligned: other layouts move the last bit")
@@ -282,6 +286,7 @@ def gated_delta_rule_decode_(
         num_k_heads=h,
         scale=contract.scale,
         use_qk_l2norm=contract.use_qk_l2norm,
+        profile=contract.profile,
     )
     return out.view(sequences, hv, vd)
 

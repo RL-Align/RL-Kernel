@@ -310,3 +310,108 @@ def test_empty_batch_is_a_no_op():
     out = _decode(qkv, a, b, params, live, torch.zeros(0, dtype=torch.int32, device=DEV))
     assert out.shape == (0, HV, V)
     assert _same(live, bank)
+
+
+TRAIN_CONTRACT = GDNContract(H, HV, K, V, scale=K**-0.5, profile="train_fp32_v1")
+
+
+def _train_case(lengths, scale, seed=18):
+    g = torch.Generator().manual_seed(seed)
+    tokens = sum(lengths)
+
+    def draw(*shape):
+        return (torch.randn(*shape, generator=g) * scale).to(DEV)
+
+    # FP32 activations, so outputs are compared before any cast to BF16
+    qkv, a, b = draw(tokens, WIDTH), draw(tokens, HV), draw(tokens, HV)
+    bank = draw(len(lengths) + 2, HV, V, K)
+    slots = torch.arange(len(lengths), device=DEV).flip(0)
+    cu = torch.tensor([0, *lengths]).cumsum(0)
+    return qkv, a, b, (draw(HV), draw(HV)), bank, slots, cu
+
+
+def _decode_all(case, lengths, contract):
+    qkv, a, b, params, bank, slots, cu = case
+    live, out = bank.clone(), torch.empty(sum(lengths), HV, V, device=DEV, dtype=qkv.dtype)
+    for step in range(max(lengths)):
+        seqs = [i for i, n in enumerate(lengths) if step < n]
+        rows = [int(cu[i]) + step for i in seqs]
+        with torch.no_grad():
+            out[rows] = gated_delta_rule_decode_(
+                qkv[rows], a[rows], b[rows], *params, live, slots[seqs], contract=contract
+            )
+    return out, live
+
+
+@pytest.mark.parametrize("scale", [0.1, 1.0])
+@pytest.mark.parametrize("lengths", [(1,), (1, 0, 5), (17, 32, 65)])
+def test_train_profile_equals_training_forward_before_the_bf16_cast(lengths, scale):
+    training = pytest.importorskip(
+        "rl_engine.ops.linear_attn.qwen4_gdn_backward", reason="needs QW4-18 (#1019)"
+    )
+    case = _train_case(lengths, scale)
+    qkv, a, b, params, bank, slots, cu = case
+    with torch.no_grad():
+        want_out, want_bank = training.qwen4_gdn_training(
+            qkv, a, b, *params, bank, slots, cu, contract=CONTRACT, gradient_policy=training.POLICY
+        )
+        got_out, got_bank = gated_delta_rule_recurrent(
+            qkv, a, b, *params, bank, slots, cu, contract=TRAIN_CONTRACT
+        )
+    assert want_out.dtype == torch.float32
+    assert _same(got_out, want_out) and _same(got_bank, want_bank)
+    step_out, step_bank = _decode_all(case, lengths, TRAIN_CONTRACT)
+    assert _same(step_out, want_out) and _same(step_bank, want_bank)
+
+
+def test_train_profile_decode_equals_prefill_and_differs_from_default():
+    lengths = (17, 0, 32, 65)
+    case = _train_case(lengths, 1.0)
+    qkv, a, b, params, bank, slots, cu = case
+    with torch.no_grad():
+        out, state = gated_delta_rule_recurrent(
+            qkv, a, b, *params, bank, slots, cu, contract=TRAIN_CONTRACT
+        )
+    step_out, step_bank = _decode_all(case, lengths, TRAIN_CONTRACT)
+    assert _same(step_out, out) and _same(step_bank, state)
+    default_out, default_state = _recurrent(qkv, a, b, params, bank, slots, cu)
+    assert not _same(default_out, out) and not _same(default_state, state)
+    torch.testing.assert_close(default_out, out, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(default_state, state, rtol=1e-4, atol=1e-5)
+
+
+def test_train_profile_keeps_the_softplus_tail():
+    # exp(-18) is lost in 1 + exp(x); exp(A_log) = exp(18) makes the decay exp(-1)
+    qkv, b = torch.zeros(1, WIDTH, device=DEV), torch.zeros(1, HV, device=DEV)
+    a, A_log = torch.full((1, HV), -18.0, device=DEV), torch.full((HV,), 18.0, device=DEV)
+    decay = {}
+    for contract in (CONTRACT, TRAIN_CONTRACT):
+        bank = torch.ones(1, HV, V, K, device=DEV)
+        slot = torch.tensor([0], device=DEV)
+        gated_delta_rule_decode_(
+            qkv, a, b, A_log, torch.zeros(HV, device=DEV), bank, slot, contract=contract
+        )
+        decay[contract.profile] = bank
+    assert bool((decay["vllm_decode_v1"] == 1).all())
+    torch.testing.assert_close(
+        decay["train_fp32_v1"], torch.full_like(bank, -1.0).exp(), rtol=1e-5, atol=0
+    )
+
+
+def test_train_profile_accepts_small_k_and_rejects_bf16_state():
+    contract = GDNContract(1, 2, 8, 8, scale=8**-0.5, profile="train_fp32_v1")
+    qkv, gates = torch.randn(3, 32, device=DEV), torch.randn(2, 3, 2, device=DEV)
+    params, bank = torch.randn(2, 2, device=DEV), torch.randn(1, 2, 8, 8, device=DEV)
+    slot, cu = torch.tensor([0], device=DEV), torch.tensor([0, 3])
+    default = GDNContract(1, 2, 8, 8, scale=8**-0.5)
+    got = gated_delta_rule_recurrent(qkv, *gates, *params, bank, slot, cu, contract=contract)
+    want = gated_delta_rule_recurrent(qkv, *gates, *params, bank, slot, cu, contract=default)
+    for x, y in zip(got, want, strict=True):
+        torch.testing.assert_close(x, y, rtol=1e-4, atol=1e-5)
+    low = bank.bfloat16()
+    with pytest.raises(ValueError, match="FP32 recurrent state"):
+        gated_delta_rule_recurrent(qkv, *gates, *params, low, slot, cu, contract=contract)
+    with pytest.raises(ValueError, match="FP32 recurrent state"):
+        gated_delta_rule_decode_(
+            qkv[:1], gates[0, :1], gates[1, :1], *params, low, slot, contract=contract
+        )

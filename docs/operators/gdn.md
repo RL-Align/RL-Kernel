@@ -318,6 +318,26 @@ Both the state update and the K reductions depend on how the compiler
 schedules the whole kernel, so tile shape, warps and specialization stay
 pinned.
 
+### Training-parity profile
+
+`GDNContract(..., profile="train_fp32_v1")` makes the recurrence and the decode
+bitwise equal to the forward of the QW4-18 training operator
+(`qwen4_gdn_training`). It is opt-in: `vllm_decode_v1` stays the default, since
+native vLLM uses it. Same kernel and tile shape, with four differences:
+
+| | `vllm_decode_v1` | `train_fp32_v1` |
+| --- | --- | --- |
+| softplus | `log(1 + exp(x))` | `log1p(exp(x))` |
+| sums over K | `tl.sum` | groups of 32, then the group sums |
+| FP contraction | on | off |
+| `scale` | runtime argument | compile-time constant |
+
+All four are needed. A runtime `scale` moves the last bit of some FP32 outputs
+with ptxas 13.0.88; a comparison after the BF16 cast can miss it. Compare both
+sides with the same ptxas. The profile needs FP32 state. To match
+`qwen4_gdn_conv_training` as a whole, also pass FP32 inputs, weight and history
+to `causal_conv1d_sequence`.
+
 Qwen4's config sets `mamba_ssm_dtype: float32`, and vLLM 0.33 takes the serving
 state dtype from it; BF16 state is the `--mamba-ssm-cache-dtype bfloat16`
 override. Both are supported, and they are a named profile difference: BF16
