@@ -381,6 +381,7 @@ def _score_megatron(
     temperature: float,
     score_dtype: torch.dtype,
     logp_impl: str,
+    linear_ce_compat: bool = False,
 ) -> tuple[torch.Tensor, str]:
     from megatron.core import parallel_state as mpu
 
@@ -409,16 +410,97 @@ def _score_megatron(
     local_vocab_size = int(lm_weight.size(0))
 
     if logp_impl == "rl_kernel":
+        from rl_engine.integrations.engines.train.megatron.runtime import (
+            G4,
+            G5,
+            strict_tp_lm_head_logits,
+        )
+
+        wire_lm_head_readback = (
+            linear_ce_compat
+            and integration.plan.uses_group_routing
+            and integration.plan.group_enabled(G4)
+        )
         captured: dict[str, torch.Tensor] = {}
+        routed_logits: dict[str, torch.Tensor] = {}
 
         def _capture_hidden(_module: Any, hook_args: tuple[Any, ...]) -> None:
             captured["hidden"] = hook_args[0].detach()
 
         hook_handle = m_gpt.output_layer.register_forward_pre_hook(_capture_hidden)
+        output_layer = getattr(m_gpt, "output_layer", None)
+        original_output_forward = getattr(output_layer, "forward", None)
+        if output_layer is None or not callable(original_output_forward):
+            hook_handle.remove()
+            raise RuntimeError("Megatron model did not expose output_layer.forward")
+
+        def strict_output_forward(
+            input_: torch.Tensor,
+            weight: Optional[torch.Tensor] = None,
+            runtime_gather_output: Optional[bool] = None,
+            *args: Any,
+            **kwargs: Any,
+        ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+            if args or kwargs:
+                raise RuntimeError("strict LM-head wrapper does not accept extra forward arguments")
+            if weight is None:
+                if getattr(output_layer, "weight", None) is not lm_weight:
+                    raise RuntimeError("strict LM-head wrapper requires the resolved output weight")
+            elif not isinstance(weight, torch.Tensor) or weight is not lm_weight:
+                raise RuntimeError("strict LM-head wrapper requires the resolved output weight")
+            if runtime_gather_output is not None and not isinstance(runtime_gather_output, bool):
+                raise RuntimeError("strict LM-head wrapper requires a boolean gather override")
+            gather_output = (
+                bool(getattr(output_layer, "gather_output", False))
+                if runtime_gather_output is None
+                else runtime_gather_output
+            )
+            if gather_output:
+                raise RuntimeError("strict LM-head wrapper does not support gathered output")
+            if bool(getattr(output_layer, "sequence_parallel", False)):
+                raise RuntimeError("strict LM-head wrapper does not support sequence parallel")
+            if bool(getattr(output_layer, "skip_bias_add", False)):
+                raise RuntimeError("strict LM-head wrapper does not support skip bias add")
+            if input_.ndim != 3:
+                raise RuntimeError(
+                    f"strict LM-head wrapper expects [S, B, H], got {tuple(input_.shape)}"
+                )
+            hidden_bsh = input_.transpose(0, 1).contiguous()
+            deterministic_collectives = bool(integration.plan.group_enabled(G5))
+            model_logits_bsv = strict_tp_lm_head_logits(
+                hidden_bsh,
+                lm_weight,
+                lm_bias,
+                tp_group,
+                deterministic_collectives=deterministic_collectives,
+            )
+            routed_logits["model_logits"] = model_logits_bsv
+            return model_logits_bsv.transpose(0, 1).contiguous(), None
+
         try:
+            if wire_lm_head_readback:
+
+                def wrapped_output_forward(input_: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+                    def native_output_layer() -> Any:
+                        return original_output_forward(input_, *args, **kwargs)
+
+                    def aligned_output_layer() -> Any:
+                        return strict_output_forward(input_, *args, **kwargs)
+
+                    return integration.execute_group(
+                        G4,
+                        "lm_head",
+                        aligned_output_layer,
+                        native_output_layer,
+                        backend="rlkernel.det_gemm.lm_head.v1",
+                    )
+
+                output_layer.forward = wrapped_output_forward
             with torch.no_grad():
                 _ = m_gpt(input_ids=input_ids, position_ids=position_ids, attention_mask=None)
         finally:
+            if wire_lm_head_readback:
+                output_layer.forward = original_output_forward
             hook_handle.remove()
 
         hidden_sbh = captured.get("hidden")
@@ -426,6 +508,14 @@ def _score_megatron(
             raise RuntimeError("Megatron forward did not invoke output_layer")
         hidden_bsh = hidden_sbh.transpose(0, 1).contiguous()
         flat_hidden = hidden_bsh[valid_mask]
+
+        model_logits = routed_logits.get("model_logits")
+        if wire_lm_head_readback:
+            if model_logits is None:
+                raise RuntimeError("strict LM-head wrapper did not produce local logits")
+            local_logits = model_logits[valid_mask]
+        else:
+            local_logits = None
 
         request = SimpleNamespace(
             target_ids=flat_targets,
@@ -446,11 +536,12 @@ def _score_megatron(
                     real_size=real_vocab_size,
                     padded_size=padded_vocab_size,
                 ),
-                reuse_local_logits=False,
+                reuse_local_logits=wire_lm_head_readback,
+                local_logits=local_logits,
             ),
             with_entropy=False,
             log_prob_keep_mask=None,
-            logits=None,
+            logits=local_logits,
         )
         result = integration.execute("logp", _unexpected_native_logp, request)
     else:
@@ -568,6 +659,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             temperature=float(manifest.probability.temperature),
             score_dtype=score_dtype,
             logp_impl=logp_impl,
+            linear_ce_compat=linear_ce_compat,
         )
         persist_integration_readback(integration)
 
