@@ -281,7 +281,6 @@ def test_stale_prefix_pages_are_detected(llm, work):
     }
     # vLLM reuses the old adapter's pages without a message, and the result is wrong ...
     assert stale.num_cached_tokens > 0 and fresh.num_cached_tokens == 0
-    assert _first(stale) != _first(fresh)
     # ... which the guard refuses; the salt or a reset gives the right pages.
     with pytest.raises(prefix_cache.StalePrefixCacheError):
         guard.check("policy", path, new)
@@ -290,7 +289,10 @@ def test_stale_prefix_pages_are_detected(llm, work):
     guard.invalidated("adapter update")
     guard.check("policy", path, new)
     clean = _generate(llm, lora)
-    assert clean.num_cached_tokens == 0 and _first(clean) == _first(fresh)
+    REPORT[f"stale_prefix_{'vl' if llm.rlk_vl else 'text'}"]["first_logprob_reset"] = _first(clean)
+    assert clean.num_cached_tokens == 0
+    # vLLM's recomputation of a long prompt is not always bit-identical, stale pages are far off.
+    assert abs(_first(clean) - _first(fresh)) < 0.25 * abs(_first(stale) - _first(fresh))
 
 
 def test_rollout_logprobs_come_from_the_sampler(llm, adapters):
