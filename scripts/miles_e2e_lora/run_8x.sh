@@ -5,6 +5,7 @@
 #   scripts/miles_e2e_lora/run_8x.sh [--variant 1.0|1.5] [--steps N] [--out DIR] [--model DIR] [--data-set m10|m15|both]
 #                                    [--control nc-a|nc-b|nc-c] [--no-smoke] [--smoke-only] [--cap S] [--smoke-cap S]
 #                                    [--queue auto|gpu_run|none] [--no-hash-shards] [--bitcheck always|sku] [--dry-run]
+#                                    [--rehearsal-2x]
 #
 # Layout (configs/integrations/orchestrators/miles/muse_glimmer_8x_tp1x4_fsdp4.yaml): TorchTitan FSDP2 DP4 trainer on
 # GPUs 0-3, four strict SGLang TP1 engines on GPUs 4-7, LoRA r32/a64 (7 fully qualified targets) broadcast to the four
@@ -16,16 +17,17 @@
 # The smoke runs the same layout and gate on the variant's 4-layer cut with the M2 recipe sizes (seq 2048, response
 # 256, probe256-trainer, the m2_dense reward: a cut emits no correct answers) and must PASS before the main run starts.
 # --dry-run: preflight in dry-run mode (hardware checks skipped), then the full Miles argv and env of every stage;
-# nothing is launched. Exit codes: 0 PASS (or PASS-AS-CONTROL with --control), 1 FAIL, 2 refused (preflight/usage).
+# nothing is launched. --rehearsal-2x: the same runbook on the 2x box (trainer GPU0 + one strict engine GPU1, the smoke
+# stage only, referees at world size 1) to exercise run_8x.sh itself; it is never the release run. Exit codes: 0 PASS (or PASS-AS-CONTROL with --control), 1 FAIL, 2 refused (preflight/usage).
 # Outputs: <out>/{preflight,smoke,main}/, <out>/RELEASE_VERDICT.json, <out>/run_8x.log.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
 R=${RLK_ROOT:-$HOME/rlk-muse}
 MILES_ENV=${MILES_ENV:-$R/miles-env}
 CONFIG=$HERE/configs/integrations/orchestrators/miles/muse_glimmer_8x_tp1x4_fsdp4.yaml
-VARIANT=1.0 STEPS= OUT= MODEL= DATASET= CONTROL= SMOKE=1 SMOKE_ONLY=0 CAP= SMOKE_CAP=900 QUEUE=auto DRY=0
+VARIANT=1.0 STEPS= OUT= MODEL= DATASET= CONTROL= SMOKE=1 SMOKE_ONLY=0 CAP= SMOKE_CAP=900 QUEUE=auto DRY=0 REHEARSAL=0
 PF_EXTRA=()
-usage() { sed -n '2,22p' "$0"; exit 2; }
+usage() { sed -n '2,25p' "$0"; exit 2; }
 while [ $# -gt 0 ]; do
   case $1 in
     --variant) VARIANT=$2; shift 2 ;;
@@ -42,6 +44,7 @@ while [ $# -gt 0 ]; do
     --no-hash-shards) PF_EXTRA+=(--no-hash-shards); shift ;;
     --bitcheck) PF_EXTRA+=(--bitcheck "$2"); shift 2 ;;
     --dry-run) DRY=1; shift ;;
+    --rehearsal-2x) REHEARSAL=1; shift ;;
     -h|--help) usage ;;
     *) echo "[run_8x] unknown option $1 (fail closed)"; exit 2 ;;
   esac
@@ -50,6 +53,12 @@ case $VARIANT in 1.0) TAG=m10 DEF_STEPS=21 ;; 1.5) TAG=m15 DEF_STEPS=6 ;; *) ech
 case ${CONTROL:-none} in none|nc-a|nc-b|nc-c) ;; *) echo "[run_8x] --control nc-a|nc-b|nc-c"; exit 2 ;; esac
 [ "$SMOKE" = 1 ] || [ "$SMOKE_ONLY" = 0 ] || { echo "[run_8x] --no-smoke and --smoke-only exclude each other"; exit 2; }
 STEPS=${STEPS:-$DEF_STEPS}
+WORLD=4 GPUS=0,1,2,3,4,5,6,7 LAYOUT_JSON=
+if [ "$REHEARSAL" = 1 ]; then   # 2x rehearsal of the runbook: smoke only, 1 trainer + 1 engine (never the release run)
+  [ "$SMOKE" = 1 ] || { echo "[run_8x] --rehearsal-2x runs the smoke stage; drop --no-smoke"; exit 2; }
+  SMOKE_ONLY=1 WORLD=1 GPUS=0,1 LAYOUT_JSON='"trainer_gpus":1,"rollout_gpus":1,'
+  PF_EXTRA+=(--layout 2x)
+fi
 [[ $STEPS =~ ^[0-9]+$ ]] && [ "$STEPS" -ge 2 ] || { echo "[run_8x] --steps must be an integer >= 2 (J+1 trained, J judged)"; exit 2; }
 MODEL=${MODEL:-$([ "$VARIANT" = 1.0 ] && echo "$HOME/models/Muse-Glimmer-30B" || echo "$HOME/models/Muse-Glimmer-1.5-30B")}
 DATASET=${DATASET:-$TAG}
@@ -72,6 +81,7 @@ case $QUEUE in
   *) log "--queue auto|gpu_run|none"; exit 2 ;;
 esac
 [ "$QUEUE" = gpu_run ] && PF_EXTRA+=(--gpu-run "$GPU_RUN")
+[ "$REHEARSAL" = 1 ] && log "REHEARSAL on the 2x layout (not the release run)"
 log "tree=$HERE head=$(git -C "$HERE" rev-parse --short=12 HEAD) variant=$VARIANT steps=$STEPS model=$MODEL data=selected-full/$DATASET control=${CONTROL:-none} smoke=$SMOKE cap=${CAP}s queue=$QUEUE out=$OUT"
 
 # ------------------------------------------------------------------------------------------- 1. preflight
@@ -84,7 +94,7 @@ if ! "${PF[@]}"; then
 fi
 
 LAUNCH=(env PYTHONPATH="$HERE" "$PY" -s -m rl_engine.integrations.orchestrators.miles.muse_glimmer.launch)
-SMOKE_ARGS=(--config "$CONFIG" --override '{"seq_length":2048,"sglang_context_length":4096,"sglang_mem_fraction_static":0.6,"rollout_max_response_len":256,"titan_model_flavor":"cut"}'
+SMOKE_ARGS=(--config "$CONFIG" --override "{${LAYOUT_JSON}\"seq_length\":2048,\"sglang_context_length\":4096,\"sglang_mem_fraction_static\":0.6,\"rollout_max_response_len\":256,\"titan_model_flavor\":\"cut\"}"
             --model "$R/probes/phaseB/bcuts/$TAG-L4" --data "$R/data/m2-mix/probe256-trainer"
             --reward-fn "$R/probes/m2/reward_fn.py:miles_reward" --steps 3 --out "$OUT/smoke")
 MAIN_ARGS=(--config "$CONFIG" --model "$MODEL" --data "$R/data/m2-mix/selected-full/$DATASET"
@@ -132,9 +142,9 @@ launch_stage() {  # $1 = stage dir name, $2 = cap seconds, rest = launch args
   local run=("${LAUNCH[@]}" run --timeout $((cap - 60)) "$@")
   log "launch $stage (cap ${cap}s)"
   if [ "$QUEUE" = gpu_run ]; then
-    "$GPU_RUN" --priority 0,1,2,3,4,5,6,7 "$cap" "${run[@]}" || return 1
+    "$GPU_RUN" --priority "$GPUS" "$cap" "${run[@]}" || return 1
   else
-    env CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 "${run[@]}" || return 1
+    env CUDA_VISIBLE_DEVICES="$GPUS" "${run[@]}" || return 1
   fi
 }
 
@@ -149,13 +159,13 @@ referee() {  # $1 = run dir, $2 = baseline|NC-A|NC-B|NC-C; writes <run>/referee.
   fi
   n=$(cat "$run/m2/judged_steps"); minf=0.5; [ "$kind" = baseline ] || minf=0
   "$PY" -s "$m2/m2_step_report.py" --framework miles --metrics "$run/m2/events" --rollout-dumps "$run/m2/rollout/{rollout_id}.pt" \
-    --adapter-dir "$run/adapters" --wid-log "$run/weight_identity" --world-size 4 --total-steps "$n" --first-step 1 \
+    --adapter-dir "$run/adapters" --wid-log "$run/weight_identity" --world-size "$WORLD" --total-steps "$n" --first-step 1 \
     --min-frac "$minf" --json "$run/step_report.json" --md "$run/step_report.md" > "$run/step_report.log" 2>&1 || rc=1
   res step_report "$(grep -o 'verdict=[A-Z-]*' "$run/step_report.log" | tail -n 1 | cut -d= -f2)" \
       "$(grep '^nonzero_grad_steps=' "$run/step_report.log" | tail -n 1)"
   brc=$(tr -dc '0-9' < "$run/m2/bundle_gate.rc" 2>/dev/null || true)
   local common=(--metrics "$run/m2/events" --metrics "$run/m2/metrics.jsonl" --step-offset 1 --server-log "$run/rollout_engine.log"
-                --weight-decay 0.0 --framework miles --wid-log "$run/weight_identity" --world-size 4
+                --weight-decay 0.0 --framework miles --wid-log "$run/weight_identity" --world-size "$WORLD"
                 --initial-digest "$(cat "$run/m2/initial_digest")" --bundle-gate-log "$run/m2/bundle_gate.jsonl" ${brc:+--bundle-gate-rc $brc})
   if [ "$kind" = baseline ]; then
     "$PY" -s "$m2/nc_gate.py" gate "${common[@]}" --mode observe --record "$run/gate_observe.jsonl" > "$run/gate.log" 2>&1 || rc=1

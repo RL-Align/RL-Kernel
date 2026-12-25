@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RELEASE v1 8x preflight (plan 0.1 item 23: 4 strict SGLang TP1 engines + TorchTitan FSDP2 DP4 trainer).
 #   scripts/miles_e2e_lora/preflight.sh --out DIR [--variant 1.0|1.5|both] [--model DIR] [--data-set m10|m15|both]
-#                                       [--steps N] [--gpus 8] [--no-hash-shards] [--bitcheck always|sku|never]
+#                                       [--steps N] [--layout 8x|2x] [--no-hash-shards] [--bitcheck always|sku|never]
 #                                       [--gpu-run PATH] [--dry-run]
 # Exit 0 only when every check passes (PREFLIGHT PASS); a failure prints the check id (P01-P16) and the reason.
 # --dry-run: the checks that need the 8x hardware or a GPU are skipped, the rest run; exit 0, verdict WOULD REFUSE

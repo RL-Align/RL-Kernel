@@ -170,6 +170,8 @@ Options:
 - `--cap S`: default 900 + 180 x steps.
 - `--queue auto|gpu_run|none`: `auto` uses `~/rlk-muse/kernels/gpu_run.sh` when present.
 - `--no-hash-shards` and `--bitcheck always|sku`.
+- `--rehearsal-2x`: exercises the runbook itself on the 2x box (preflight `--layout 2x`, trainer GPU0 + one strict
+  engine GPU1, the smoke stage only, referees at world size 1). It is never the release run.
 
 Outputs: `<out>/{preflight,smoke,main}/`. Each run dir holds `run.json`, `verdict.json`, `bundle_gate.jsonl`, `gate/`,
 `readback/`, `weight_identity/`, `adapters/`, `dump/`, `m2/`, `step_report.*`, `gate.log`, `judge.json` and `train.log`.

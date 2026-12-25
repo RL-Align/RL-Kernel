@@ -71,6 +71,8 @@ DATA_PINS = {
 BITCHECK_REF = REPO / "docs/validation/muse-glimmer-miles-sglang/bitcheck-ref"
 LORA_TARGETS = "*.self_attn.q_proj,*.self_attn.k_proj,*.self_attn.v_proj,*.self_attn.o_proj,*.mlp.gate_proj,*.mlp.up_proj,*.mlp.down_proj"
 GATE_PATH = "rl_engine.integrations.orchestrators.miles.gate.exact_gate"
+# --layout 2x: a runbook rehearsal on the 2x box (trainer GPU0 + one engine GPU1), never the release run
+REHEARSAL_2X = {"trainer_gpus": 1, "rollout_gpus": 1}
 
 
 class Report:
@@ -176,6 +178,9 @@ def check_idle(rep: Report, a) -> None:
         rep.add("P02", "gpu_idle", "SKIP", f"dry-run ({len(out.splitlines()) if rc == 0 else '?'} compute processes now)")
         return
     busy = [ln for ln in out.splitlines() if ln.strip()] if rc == 0 else ["nvidia-smi failed"]
+    if busy and a.layout == "2x":  # the shared 2x box: the rehearsal's GPU jobs queue on gpu_run.sh
+        rep.add("P02", "gpu_idle", "WARN", f"2x rehearsal on a shared box, busy now: {busy[:4]}")
+        return
     rep.add("P02", "gpu_idle", "FAIL" if busy else "PASS", f"busy: {busy[:4]}" if busy else "no compute process")
 
 
@@ -387,7 +392,8 @@ def launch_args(a, variant: str) -> list[str]:
     return ["--config", str(CONFIG_8X), "--model", str(Path(a.model) if a.model else MODELS[variant]),
             "--data", str(R / f"data/m2-mix/selected-full/{a.data_set or VTAG[variant]}"),
             "--reward-fn", str(R / "probes/m2/m2_rewards.py") + ":miles_reward",
-            "--steps", str(a.steps or 21), "--out", str(a.out / "plan")]
+            "--steps", str(a.steps or 21), "--out", str(a.out / "plan")] + (
+        ["--override", json.dumps(REHEARSAL_2X)] if a.layout == "2x" else [])
 
 
 def check_launch(rep: Report, a, variant: str) -> None:
@@ -410,7 +416,8 @@ def check_launch(rep: Report, a, variant: str) -> None:
     problems = [f"{k}={e.get(k)!r} (want {v!r})" for k, v in want_env.items() if e.get(k) != v]
     problems += [f"{k} set (op subsets are refused, item 28)" for k in ("RL_KERNEL_MUSE_GEN2_OPS", "RL_KERNEL_MUSE_OVERLAY_OPS")
                  if e.get(k)]
-    want_argv = {"--actor-num-gpus-per-node": "4", "--rollout-num-gpus": "4", "--rollout-num-gpus-per-engine": "1",
+    n = "1" if a.layout == "2x" else "4"
+    want_argv = {"--actor-num-gpus-per-node": n, "--rollout-num-gpus": n, "--rollout-num-gpus-per-engine": "1",
                  "--tensor-model-parallel-size": "1", "--seq-length": "16384", "--sglang-context-length": "16384",
                  "--rollout-batch-size": "8", "--n-samples-per-prompt": "8", "--global-batch-size": "64",
                  "--num-steps-per-rollout": "1", "--update-weights-interval": "1", "--lora-rank": "32",
@@ -419,8 +426,8 @@ def check_launch(rep: Report, a, variant: str) -> None:
     problems += [f"{k} {val(k)!r} (want {v!r})" for k, v in want_argv.items() if val(k) != v]
     if "--colocate" in argv:
         problems.append("--colocate in argv")
-    if p.get("gpus") != 8:
-        problems.append(f"plan wants {p.get('gpus')} GPUs, not 8")
+    if p.get("gpus") != a.gpus:
+        problems.append(f"plan wants {p.get('gpus')} GPUs, not {a.gpus}")
     # plan item 25 (graph track): the strict decode graphs need the server flag gone AND the strict package's switch
     # RL_KERNEL_MUSE_SGLANG_GRAPHS=decode in the gated env (CONTRACTS "Release 8x layout")
     flag_off = "--sglang-disable-decode-cuda-graph" in argv
@@ -437,7 +444,7 @@ def check_launch(rep: Report, a, variant: str) -> None:
         problems.append(f"launch preflight rc={rc2}: {out2.splitlines()[-1] if out2 else ''}")
     status = "FAIL" if problems else ("WARN" if graphs != "ON" else "PASS")
     rep.add("P11", f"launch {variant}", status,
-            "; ".join(problems) or f"gen 2 both sides, CUBLAS env, 4 x TP1 engines + DP4, seq 16384, 1 update/step, "
+            "; ".join(problems) or f"gen 2 both sides, CUBLAS env, {n} x TP1 engines + DP{n}, seq 16384, 1 update/step, "
                                    f"LoRA r32/a64 x7, exact gate; decode CUDA graph {graphs}")
 
 
@@ -601,13 +608,15 @@ def main() -> int:
     ap.add_argument("--data-set", default=None, help="data/m2-mix/selected-full/<set> (default m10 / m15 per variant)")
     ap.add_argument("--steps", type=int, default=None)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--gpus", type=int, default=8)
+    ap.add_argument("--layout", choices=("8x", "2x"), default="8x",
+                    help="2x = runbook rehearsal on the 2x box (1 trainer + 1 engine GPU); never the release run")
     ap.add_argument("--py", default=os.environ.get("PY", sys.executable))
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-hash-shards", dest="hash_shards", action="store_false")
     ap.add_argument("--bitcheck", choices=("always", "sku", "never"), default="always")
     ap.add_argument("--gpu-run", default=None, help="path of gpu_run.sh: wrap the P14 GPU job with it")
     a = ap.parse_args()
+    a.gpus = 2 if a.layout == "2x" else 8
     a.out = Path(a.out).resolve()
     a.out.mkdir(parents=True, exist_ok=True)
     a.stamp_dir = Path(os.environ.get("RLK_PREFLIGHT_STAMPS", str(R / "out-release/preflight-stamps")))
