@@ -151,6 +151,7 @@ def check_trace(record: RunRecord, profile: CaptureProfile) -> None:
     }
     found = {name: getattr(profile, name) for name in expected}
     found["dtype"] = profile.dtype.removeprefix("torch.")
+    found["torch_version"] = str(profile.torch_version)  # torch.__version__ is a subclass of str
     _require_equal("trace", found, expected)
 
 

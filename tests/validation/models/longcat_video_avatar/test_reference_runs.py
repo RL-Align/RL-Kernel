@@ -338,6 +338,8 @@ def test_trace_agrees_with_the_record():
     record = make_record()
     check_trace(record, make_trace_profile())
     check_trace(record, make_trace_profile(dtype="torch.bfloat16"))  # the trace accepts both
+    version = type(torch.__version__)(record.identity["torch_version"])
+    check_trace(record, make_trace_profile(torch_version=version))  # as the capture tests set it
     for name, value in (
         ("device", "Other GPU"),
         ("driver", "1.2"),
