@@ -5,6 +5,7 @@
 import copy
 import json
 import math
+import os
 from functools import partial
 
 import pytest
@@ -195,10 +196,11 @@ def test_command_line_compares_files(tmp_path, capsys):
 
 
 @pytest.fixture
-def card(monkeypatch):
+def card():
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
-    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    if os.environ.get("CUBLAS_WORKSPACE_CONFIG") != ":4096:8":  # cuBLAS has read it by now
+        pytest.skip("start pytest with CUBLAS_WORKSPACE_CONFIG=:4096:8")
     try:
         return current_profile_id()
     except StrictProfileError as error:
