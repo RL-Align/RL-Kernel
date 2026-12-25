@@ -39,7 +39,7 @@ def test_variant_is_required():
         ({"radix_cache": True}, "radix"),
         ({"speculative_decoding": True}, "speculative"),
         ({"mixed_chunk": True}, "mixed"),
-        ({"cuda_graph": True}, "CUDA-graph"),
+        ({"cuda_graph": True}, "CUDA graphs other than the graph-safe strict decode graphs"),
         ({"modalities": ("text", "image")}, "text only"),
         ({"temperature": 0.7}, "temperature"),
         ({"top_k": 50}, "top-k"),
