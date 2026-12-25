@@ -827,7 +827,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "FAIL", "problems": [f"{out}/run.json has no train_rc"]}, indent=2))
         return 1
     v = report_run(out, expect_flip=ns.expect_flip, train_rc=rj["train_rc"], native=bool(rj.get("native")),
-                   passthrough=ns.passthrough or bool(rj.get("passthrough")))
+                   passthrough=ns.passthrough or bool(rj.get("passthrough")) or rj.get("control") == "nc-b")
     print(json.dumps({k: v[k] for k in ("status", "problems", "mismatches", "wall_per_step_s")}, indent=2))
     return 0 if v["status"] in ("PASS", "PASS-AS-CONTROL") else 1
 
