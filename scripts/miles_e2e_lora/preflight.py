@@ -421,8 +421,13 @@ def check_launch(rep: Report, a, variant: str) -> None:
         problems.append("--colocate in argv")
     if p.get("gpus") != 8:
         problems.append(f"plan wants {p.get('gpus')} GPUs, not 8")
-    graphs = "OFF (--sglang-disable-decode-cuda-graph: plan item 25 not in this tree)" \
-        if "--sglang-disable-decode-cuda-graph" in argv else "ON"
+    # plan item 25 (graph track): the strict decode graphs need the server flag gone AND the strict package's switch
+    # RL_KERNEL_MUSE_SGLANG_GRAPHS=decode in the gated env (CONTRACTS "Release 8x layout")
+    flag_off = "--sglang-disable-decode-cuda-graph" in argv
+    switch = e.get("RL_KERNEL_MUSE_SGLANG_GRAPHS")
+    graphs = "ON" if (not flag_off and switch == "decode") else (
+        f"OFF (--sglang-disable-decode-cuda-graph {'present' if flag_off else 'absent'}, "
+        f"RL_KERNEL_MUSE_SGLANG_GRAPHS={switch!r}: plan item 25 not active in this tree)")
     rep.facts.setdefault("decode_cuda_graph", {})[variant] = graphs
     rc2, out2 = sh([a.py, "-s", "-m", "rl_engine.integrations.orchestrators.miles.muse_glimmer.launch", "preflight",
                     *launch_args(a, variant)], env=py_env(PYTHONPATH=str(REPO), **{
