@@ -22,6 +22,7 @@ from rl_engine.integrations.orchestrators.areal import config as config_module
 from rl_engine.integrations.orchestrators.areal.config import (
     CANONICAL_TP_FIELD,
     CANONICAL_VOCAB_FIELD,
+    GROUPS_FIELD,
     MODE_ENV,
     MODE_FIELD,
     MODES,
@@ -101,8 +102,10 @@ def test_off_selects_no_group() -> None:
 
 @pytest.mark.parametrize("mode", MODES)
 def test_mode_is_case_insensitive(mode: str) -> None:
-    readback = {READBACK_FIELD: "/tmp/readbacks"} if mode == "observe" else {}
-    config = ArealConfig.from_mapping({MODE_FIELD: f"  {mode.upper()}  ", **readback})
+    extra = {READBACK_FIELD: "/tmp/readbacks"} if mode in ("observe", "relaxed") else {}
+    if mode == "relaxed":
+        extra[GROUPS_FIELD] = "G1"
+    config = ArealConfig.from_mapping({MODE_FIELD: f"  {mode.upper()}  ", **extra})
     assert config.mode == mode
 
 
@@ -112,11 +115,10 @@ def test_unknown_modes_are_rejected(mode: str) -> None:
         ArealConfig.from_mapping({MODE_FIELD: mode})
 
 
-def test_relaxed_points_at_the_unexposed_preset_fields() -> None:
-    with pytest.raises(ValueError, match="does not expose yet"):
-        ArealConfig.from_mapping({MODE_FIELD: "relaxed"})
-    # Direct construction resolves through the consistency module too.
-    with pytest.raises(ValueError):
+def test_relaxed_needs_a_preset_or_a_group_list() -> None:
+    with pytest.raises(ValueError, match="exactly one of"):
+        ArealConfig.from_mapping({MODE_FIELD: "relaxed", READBACK_FIELD: "/tmp/readbacks"})
+    with pytest.raises(ValueError, match="exactly one of"):
         ArealConfig(mode="relaxed")
 
 

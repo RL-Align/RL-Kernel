@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from rl_engine.integrations.common.readiness import selected_modules, strict_readiness_issues
+from rl_engine.integrations.common.runtime import _REQUIRED_SUBPATHS
+from rl_engine.runtime.groups import OperatorGroup
 
 #: Both sides of one run have to agree on which tokens are "the same version";
 #: a strict claim needs evidence from both.
@@ -38,6 +40,7 @@ class FileVerdict:
     selected: tuple[str, ...]
     issues: tuple[str, ...]
     call_counts: Mapping[str, int] = field(default_factory=dict)
+    deviations: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -52,6 +55,7 @@ class FileVerdict:
             "issues": list(self.issues),
             "call_counts": dict(self.call_counts),
             "ok": self.ok,
+            **({"deviations": list(self.deviations)} if self.deviations else {}),
         }
 
 
@@ -75,6 +79,14 @@ class RunVerdict:
             and not self.worker_count_issues
             and all(f.ok for f in self.files)
         )
+
+    def deviations(self) -> list[str]:
+        """Recorded fallbacks of a relaxed run: findings, not failures."""
+        return [
+            f"{verdict.path.name} ({verdict.target}): {deviation}"
+            for verdict in self.files
+            for deviation in verdict.deviations
+        ]
 
     def failures(self) -> list[str]:
         problems: list[str] = []
@@ -113,6 +125,56 @@ def _load(path: Path) -> Mapping[str, Any] | None:
     return payload if isinstance(payload, Mapping) else None
 
 
+def _is_local_collective(evidence: Mapping[str, Any]) -> bool:
+    """A TP1/CP1 group has nothing to reduce and records backend ``none`` with its size."""
+    return evidence.get("actual_backend") == "none" and bool(evidence.get("tp_world"))
+
+
+def group_evidence(
+    payload: Mapping[str, Any], expected_groups: Iterable[str]
+) -> tuple[list[str], list[str]]:
+    """``(issues, deviations)`` of one grouped readback against the groups launched.
+
+    An issue means the readback does not show the selection: another plan, an enabled
+    group that was not hooked or never ran, or a native group that ran RL-Kernel. A
+    deviation is a recorded fallback: the worker ran the native path and said why.
+    """
+    expected = set(expected_groups)
+    groups = payload.get("groups")
+    if not isinstance(groups, Mapping) or not all(isinstance(g, Mapping) for g in groups.values()):
+        return ["no operator-group evidence"], []
+    enabled = {name for name, evidence in groups.items() if evidence.get("enabled") is True}
+    issues: list[str] = []
+    deviations: list[str] = []
+    if enabled != expected:
+        issues.append(f"worker enabled groups {sorted(enabled)}, launched {sorted(expected)}")
+    for name, evidence in sorted(groups.items()):
+        paths = evidence.get("subpaths") or {}
+        if name not in expected:
+            ran = sorted(
+                path
+                for path, item in paths.items()
+                if str(item.get("actual_backend", "")).startswith("rlkernel.")
+            )
+            if ran:
+                issues.append(f"native group {name} ran RL-Kernel: {', '.join(ran)}")
+            continue
+        required = _REQUIRED_SUBPATHS.get(OperatorGroup(name), ())
+        if not evidence.get("installed_hooks"):
+            issues.append(f"{name} was not installed")
+        if not required and not evidence.get("call_count") and not _is_local_collective(evidence):
+            issues.append(f"{name} never ran")
+        for path in dict.fromkeys((*required, *paths)):
+            item = paths.get(path) or {}
+            if item.get("fallback"):
+                deviations.append(f"{name}.{path} fell back: {item.get('fallback_reason')}")
+            elif path in required and not item.get("call_count"):
+                issues.append(f"{name}.{path} never ran")
+    if payload.get("deviated_from_preset") and not deviations:
+        deviations.append("worker reports a deviation from its groups")
+    return issues, deviations
+
+
 def check_directory(
     directory: str | Path,
     *,
@@ -122,13 +184,18 @@ def check_directory(
     expected_routes: Iterable[str] | None = None,
     expected_layout: Mapping[str, Any] | None = None,
     require_observation: bool = False,
+    expected_groups: Iterable[str] | None = None,
 ) -> RunVerdict:
     """Read every ``*.json`` readback in ``directory`` and judge the run.
 
     ``require_strict`` refuses a run whose plan selects no RL-Kernel route at
     all. When supplied, the launch plan defines the required strict routes
     and the canonical layout each expected target must record.
+
+    ``expected_groups`` are the operator groups launched. Under ``require_strict`` a
+    fallback in one of them fails the run; otherwise (relaxed) it is a deviation.
     """
+    launched = None if expected_groups is None else tuple(expected_groups)
     root = Path(directory)
     counts = dict(expected_worker_counts or {})
     if any(type(count) is not int or count < 0 for count in counts.values()):
@@ -136,7 +203,11 @@ def check_directory(
     targets = DEFAULT_EXPECTED_TARGETS if expected_targets is None else expected_targets
     expected = tuple(dict.fromkeys((*targets, *counts)))
     check_empty = (
-        require_strict or require_observation or expected_targets is not None or bool(counts)
+        require_strict
+        or require_observation
+        or launched is not None
+        or expected_targets is not None
+        or bool(counts)
     )
     required_routes = set(expected_routes) if expected_routes is not None else set()
     verdicts: list[FileVerdict] = []
@@ -155,7 +226,8 @@ def check_directory(
         operators = payload.get("operators")
         issues: list[str] = []
         if not isinstance(operators, Mapping) or not operators:
-            if check_empty or not target:
+            # A relaxed run may enable only G1, which has no module of its own.
+            if (check_empty and (launched is None or require_strict)) or not target:
                 issues.append("empty or missing operators")
         call_counts = (
             {
@@ -188,9 +260,17 @@ def check_directory(
         layout = payload.get("canonical_layout")
         layouts.setdefault(target, []).append(layout)
         selected: tuple[str, ...] = ()
+        deviations: list[str] = []
         try:
             selected = tuple(selected_modules(payload))
-            issues.extend(strict_readiness_issues(payload))
+            if launched is None or require_strict:
+                issues.extend(strict_readiness_issues(payload))
+            if launched is not None:
+                group_issues, deviations = group_evidence(payload, launched)
+                issues.extend(group_issues)
+                if require_strict:
+                    issues.extend(deviations)
+                    deviations = []
         except (AttributeError, TypeError, ValueError) as error:
             issues.append(f"invalid readback: {error}")
         if not isinstance(payload.get("framework"), str) or not payload["framework"]:
@@ -228,6 +308,7 @@ def check_directory(
                 selected=selected,
                 issues=tuple(issues),
                 call_counts=call_counts,
+                deviations=tuple(deviations),
             )
         )
 
@@ -347,5 +428,6 @@ __all__ = [
     "FileVerdict",
     "RunVerdict",
     "check_directory",
+    "group_evidence",
     "main",
 ]
