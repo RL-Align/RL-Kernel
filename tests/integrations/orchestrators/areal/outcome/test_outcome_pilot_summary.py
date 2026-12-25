@@ -117,9 +117,53 @@ def test_row4_no_gain_none_faster(view):
                   record(view, "B2", ramp(190), step_s=11.0))  # fmt: skip
     d = s["decision"]
     assert d["outcome"] == "no_gain" and d["arms"] == []
-    assert d["next_runs"]["seeds"] == [2, 3] and d["next_runs"]["arms"] == ["B0", "B1", "B2"]
+    # The protocol: B0 and the most promising arm. B2 is closer to a gain (shorter steps).
+    assert d["next_runs"]["seeds"] == [2, 3] and d["next_runs"]["arms"] == ["B0", "B2"]
+    assert "most promising arm, B2 (lowest time-to-target ratio)" in d["next_runs"]["note"]
     comment = pilot_summary.render_comment(s, view)
     assert "`no_gain`" in comment  # negative results are published as such
+
+
+def test_most_promising_arm_is_the_lowest_time_ratio(view):
+    faster_b1 = summarize(view, record(view, "B0", B0), record(view, "B1", ramp(190), step_s=11.0),
+                          record(view, "B2", ramp(190), step_s=12.0))  # fmt: skip
+    assert faster_b1["decision"]["next_runs"]["arms"] == ["B0", "B1"]
+    only_b1 = summarize(view, record(view, "B0", B0), record(view, "B1", ramp(190), step_s=12.0))
+    assert only_b1["decision"]["next_runs"]["arms"] == ["B0", "B1"]
+    # Neither arm reaches the target: the lower step ratio does not exist either, so B1 first.
+    never = summarize(view, record(view, "B0", B0), record(view, "B1", ramp(190, final=0.45)),
+                      record(view, "B2", ramp(190, final=0.45)))  # fmt: skip
+    nxt = never["decision"]["next_runs"]
+    assert nxt["arms"] == ["B0", "B1"]
+    assert "B1 (no arm has a time- or steps-to-target ratio" in nxt["note"]
+    assert "lowest" not in nxt["note"]
+
+
+def test_most_promising_names_what_it_was_chosen_by():
+    def item(arm, time, steps):
+        return {"arm": arm, "time_ratio": time, "steps_ratio": steps}
+
+    ran = ["B0", "B1", "B2"]
+    best = pilot_summary.most_promising
+    assert best([item("B1", 1.3, 1.0), item("B2", 1.2, 1.1)], ran) == (
+        "B2", "lowest time-to-target ratio")  # fmt: skip
+    # One arm is censored: the other has the only ratio.
+    assert best([item("B1", None, None), item("B2", 1.2, 1.1)], ran) == (
+        "B2", "lowest time-to-target ratio")  # fmt: skip
+    arm, reason = best([item("B1", None, 1.2), item("B2", None, 1.1)], ran)
+    assert arm == "B2" and reason.startswith("lowest steps-to-target ratio")
+    assert best([], ["B0"]) is None
+
+
+def test_targets_come_from_b0_only(view):
+    """B1's step-0 score does not stand in for a B0 run that has none."""
+
+    b0 = record(view, "B0", B0)
+    for points in b0["evals"].values():
+        points[:] = [p for p in points if p["updates"] > 0]
+    s = summarize(view, b0, record(view, "B1", ramp(95), step_s=12.0))
+    assert s["targets"][view.primary] is None
+    assert s["target_notes"][view.primary] == "no B0 step-0 or final-window score"
 
 
 def test_row4_no_gain_outside_margin(view):

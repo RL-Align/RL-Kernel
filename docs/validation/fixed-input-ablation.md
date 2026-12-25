@@ -18,8 +18,8 @@ It is a measurement device, not a conclusion:
 | In scope | Out of scope |
 | --- | --- |
 | Freeze one scoring identity and seal it | Choosing a relaxed preset |
-| Score the frozen input per configuration on both sides | Built-in cost, latency, and memory producers (`cost` slot is reserved) |
-| Report mismatch counts, logp error percentiles, FP64 ratio statistics, and honest readback flags | Online ratio decomposition in async runs |
+| Score the frozen input per configuration on both sides and record `ablation.cost.v1` wall-clock rollout/training ms | GPU profiling and peak-memory measurement (deferred to GPU PR2/PR3) |
+| Report mismatch counts, logp error percentiles, FP64 ratio statistics, and honest readback flags, plus the deterministic cost-quality Pareto frontier | Online ratio decomposition in async runs |
 | Prove reruns are bitwise and readback reproducible | Any kernel, runtime or training change |
 
 ### Known harness boundaries
@@ -43,8 +43,8 @@ It is a measurement device, not a conclusion:
 | --- | --- | --- |
 | 1. Fixed input | Sealed identity: checkpoint, tokens, masks, positions, probability definition, parallel layout | `rl_engine/validation/ablation/fixed_input.py`, `dumper.py` |
 | 2. Group selection | Dual-granularity G1-G5 / 3-unit configuration vector, coupling validation, env bridge, default matrices | `rl_engine/validation/ablation/selection.py` |
-| 3. Scoring and matrix runner | Isolated subprocess execution, readback aggregation/validation, sealed case attempts, `matrix.json` | `rl_engine/validation/ablation/{readback,scoring,runner}.py`, `engines/` |
-| 4. Report and CLI | One row per configuration, 9 honest flags, FP64/log-domain metrics, strict `ReproducibilityReport`, unified CLI, smoke | `rl_engine/validation/ablation/{report,smoke,__main__}.py` |
+| 3. Scoring and matrix runner | Isolated subprocess execution, readback aggregation/validation, sealed case attempts, `matrix.json`, `ablation.cost.v1` runner wall-clock cost | `rl_engine/validation/ablation/{readback,scoring,runner}.py`, `engines/` |
+| 4. Report, Pareto, and CLI | One row per configuration, 9 honest flags, FP64/log-domain metrics, strict `ReproducibilityReport`, deterministic `ablation.pareto.v1` frontier, matrix-config scaffold, unified CLI, smoke | `rl_engine/validation/ablation/{report,pareto,matrix_config,smoke,__main__}.py`, `configs/ablations/` |
 
 ## Operator-group configuration (`G1`–`G5`) and coupling rules
 
@@ -124,6 +124,41 @@ and `RL_KERNEL_PRESET` when set). `selection_from_environment()` prioritizes the
 group environment variables (normalizing empty `RL_KERNEL_PRESET=""` to `None`)
 and falls back to `RL_KERNEL_*_CASE` when absent.
 
+## Matrix config scaffold (`configs/ablations/`)
+
+`rl_engine/validation/ablation/matrix_config.py` provides
+`load_ablation_matrix_config(path)` for declarative JSON matrix files
+(`MATRIX_CONFIG_SCHEMA_VERSION = "ablation.matrix_config.v1"`). It validates the
+non-empty `cases` array by delegating each row to
+`selection.ablation_case_from_dict` (same group/unit vocabulary and coupling
+rules, `GroupSelectionError` on failure) and rejects duplicate or empty
+`case_id`s. Optional plan metadata (`experiment_id`, `model`, `dump_spec`,
+`samples`, `parallel`, `include_g5`, `description`, `g5_note`) is type-checked
+only; loading never touches GPUs, checkpoints, or the referenced sample file.
+When `include_g5` is explicitly `false`, any case whose selection enables `G5`
+(`"G5" in case.selection.enabled_groups()`) is rejected with
+`GroupSelectionError`, keeping the metadata and the case rows consistent.
+
+The shipped scaffold is:
+
+- `configs/ablations/qwen3_8b_dense_matrix.json`: 10-case single-GPU Qwen3-8B
+  dense ablation matrix (`include_g5: false`), matching
+  `build_default_matrix(include_g5=False)` (enforced by the drift test in
+  `test_matrix_config.py`). It pins `Qwen/Qwen3-8B` at
+  `/data/share/Qwen3-8B`, `tp=1, cp=1`, `max_seq_len=2048`,
+  `score_dtype=float32`, and `vocab_divisible_by=128`, with relative samples
+  path `qwen3_8b_samples.jsonl` (`configs/ablations/qwen3_8b_samples.jsonl`,
+  six text-mode samples).
+- G5 (tensor-parallel collectives) rows are deferred to the multi-GPU
+  collaborator follow-up (PR3): on the single-GPU `tp=1, cp=1` slice G5 is an
+  explicit no-op and the runner rejects `tp>1`/`cp>1` preflight.
+- `run --matrix-config <path>` loads these exact cases via
+  `load_ablation_matrix_config` and consumes `cases` only; the other metadata
+  keys (`experiment_id`, `model`, `samples`, `dump_spec`, `parallel`,
+  `include_g5`, `description`, `g5_note`) are type-checked plan data for
+  follow-up runs, not passed as CLI overrides. The flag is mutually exclusive
+  with `--granularity`, `--no-g5`, and `--cases`.
+
 ## Scoring, Readback Evidence, and the Matrix Runner
 
 `BaseCaseScorer` (`rl_engine/validation/ablation/scoring.py`) defines the
@@ -198,9 +233,17 @@ manifests and all 5 batch tensors on every run, manage append-only attempts via
 
 ## Known harness boundaries and limitations
 
-- **No built-in `cost` producer.** `CaseReportRow.cost` reads and preserves an
-  optional `cost` mapping from `actual.json` for downstream profiling, but
-  current ablation runners do not populate `cost`.
+- **Cost is wall-clock only (`ablation.cost.v1`).** `run_ablation_case` records
+  `cost` in `actual.json` before `COMPLETE` sealing:
+  `{"schema_version": "ablation.cost.v1", "measurement": "runner_wall_clock",
+  "rollout_ms": ..., "training_ms": ...}`, measured with `time.perf_counter()`
+  around each side's scorer invocation (non-finite/negative durations clamp to
+  `0.0`). `cost` is excluded from `environment_fingerprint`, resumed attempts
+  keep their original sealed cost, and
+  `ABLATION_RUNNER_IMPLEMENTATION_FINGERPRINT` is
+  `ablation.fixed_input_runner.v4`. `CaseReportRow.cost` preserves the optional
+  mapping; GPU profiler timings and peak-memory producers remain deferred to
+  GPU PR2/PR3.
 - **Canonical `checkpoint_path` sealing.** `CheckpointInputDumper` seals
   `manifest.model.checkpoint_path` as an absolute canonical path. Cross-machine
   reproduction requires placing the checkpoint at the identical canonical path
@@ -396,10 +439,80 @@ containing `CaseReproducibilityResult` entries and enforces:
 - Bit-pattern equality on active tokens via integer views (`float32 -> int32`, `float16/bfloat16 -> int16`, `float64 -> int64`) after asserting identical `dtype`, `shape`, `active_mask`, and finiteness inside `active_mask` (catching `-0.0` vs `+0.0` and `fp16` vs `fp32`).
 - When `check_readback=True` (default), identical per-side readback signatures covering `valid`, `fallback_detected`, `fallback_owner`, `runtime_granularity`, `group_readback_degraded`, `prompt_logp_route`, `backends`, and `unverified_strict`.
 
+## Cost boundary and the Pareto frontier
+
+`run_ablation_case` seals a per-attempt `cost` block in `actual.json` before
+`COMPLETE`:
+
+```json
+{
+  "schema_version": "ablation.cost.v1",
+  "measurement": "runner_wall_clock",
+  "rollout_ms": 12.5,
+  "training_ms": 18.0
+}
+```
+
+- `measurement` is always `"runner_wall_clock"`: rollout and training ms are
+  wall-clock durations wrapping the full `_invoke_scorer(...)` call
+  (`apply_runtime_env` plus `score()`), not GPU kernel profiling or marginal
+  kernel time. For subprocess engines this includes Python startup, imports,
+  checkpoint load, forward, and teardown, and the first `native` case absorbs
+  cold-start effects. In-process `--engine reference` timings are therefore not
+  comparable to subprocess `--engine vllm-megatron` timings. Both values are
+  finite and non-negative (negative/non-finite clock observations are clamped
+  to `0.0`).
+- `cost` is not part of `environment_fingerprint` (reproducibility compares
+  numerical artifacts, not timing), and resumed attempts never rewrite a sealed
+  `actual.json`. `ABLATION_RUNNER_IMPLEMENTATION_FINGERPRINT` is
+  `ablation.fixed_input_runner.v4`; bumping it from `v3` to `v4` invalidates
+  resume against older `v3` cost-less sealed attempts, so those attempts must
+  be re-run to obtain `cost` (the old attempt directories remain on disk).
+- GPU profiler timing and peak-memory producers are still out of scope and
+  deferred to GPU PR2/PR3.
+
+`rl_engine/validation/ablation/pareto.py` derives a byte-deterministic
+cost-quality view from the sealed `AblationReport` (no timestamps, hostnames, or
+model re-execution), writing `pareto_report.json` and `pareto_report.md`
+(schema `ablation.pareto.v1`):
+
+- Every matrix row is kept in matrix order; rows lacking usable evidence or
+  failing validity/provenance checks keep an honest `excluded_reason` and
+  `pareto_eligible=False` with `pareto_optimal=None` instead of being dropped.
+  Exclusion reasons are `row_missing`, `invalid_metrics`, `failed_status`,
+  `failure_reason`, `selection_mismatch`, `readback_invalid`,
+  `unverified_strict`, `fallback_detected`, `synthetic_model`, `cost_missing`,
+  and `quality_missing` (comma-joined when several apply). `ParetoRow` carries
+  the corresponding `CaseReportRow` fields (`invalid_metrics`,
+  `selection_match`, `readback_valid`, `unverified_strict`,
+  `fallback_detected`, `synthetic_model`, `group_readback_degraded`,
+  `failure_reason`, `status`) for auditability. Synthetic-model rows are
+  excluded from the measured frontier and flagged `[SYNTHETIC]`;
+  `group_readback_degraded` is an audit-only flag (`[READBACK-DEGRADED]`)
+  that does not exclude a row by itself.
+- Cost is `total_ms = rollout_ms + training_ms` (requiring both finite
+  non-negative numbers). Quality values must be finite and non-negative; a
+  negative quality value is treated as missing (`quality_missing`, excluded
+  with `pareto_optimal=None`). The quality axis is selected by
+  `--quality-metric` from `QUALITY_METRICS = ("mismatch_rate", "logp_abs_p99",
+  "clip_rate", "tis_trunc_rate")`, defaulting to
+  `DEFAULT_QUALITY_METRIC = "mismatch_rate"`.
+- A participating row (present, valid/verified provenance, with cost and finite
+  non-negative quality) is Pareto-optimal when no other participant weakly
+  beats it on both minimized axes with at least one strict improvement; exact
+  ties are both optimal. Invalid/unverified rows are excluded before dominance
+  and cannot dominate valid rows. `cost_vs_native` and `quality_vs_native` are
+  ratios to the `native` row only when the native baseline itself passes the
+  same eligibility checks (present, valid/verified provenance, finite cost and
+  quality) and its cost and quality references are positive; otherwise every
+  row's ratio is `None`.
+- `build_pareto_report`, `render_pareto_markdown`, and `write_pareto_report`
+  are re-exported from `rl_engine.validation.ablation`.
+
 ## CLI
 
 The unified CLI entrypoint is `python -m rl_engine.validation.ablation` with
-five subcommands:
+six subcommands:
 
 ```bash
 # 1. Dump and seal fixed inputs from a checkpoint and JSONL samples
@@ -415,14 +528,25 @@ python -m rl_engine.validation.ablation run \
   --engine vllm-megatron --granularity group \
   --dtype bfloat16 --gpu-memory-utilization 0.35
 
+# 2b. Or run the exact cases from a declarative matrix config
+python -m rl_engine.validation.ablation run \
+  --root runs/qwen3-8b --experiment-id qwen3-8b-dense \
+  --engine vllm-megatron \
+  --matrix-config configs/ablations/qwen3_8b_dense_matrix.json
+
 # 3. Render deterministic JSON + Markdown reports from sealed attempts
 python -m rl_engine.validation.ablation report runs/a qwen3-0.6b \
   --output-dir runs/a/report --clip-epsilon 0.2 --tis-cap 2.0
 
-# 4. Gate bitwise + readback reproducibility across two independent runs
+# 4. Derive the deterministic cost-quality Pareto frontier from sealed attempts
+python -m rl_engine.validation.ablation pareto runs/a qwen3-0.6b \
+  --output-dir runs/a/pareto --clip-epsilon 0.2 --tis-cap 2.0 \
+  --quality-metric mismatch_rate
+
+# 5. Gate bitwise + readback reproducibility across two independent runs
 python -m rl_engine.validation.ablation reproducibility runs/a runs/b qwen3-0.6b
 
-# 5. Synthetic quick self-check (tagged "kind": "synthetic_smoke")
+# 6. Synthetic quick self-check (tagged "kind": "synthetic_smoke")
 python -m rl_engine.validation.ablation smoke --root runs/smoke --device cpu
 ```
 
@@ -432,10 +556,20 @@ Notes on CLI behavior:
   auto-derive `max(2048, max_recovered_prompt_len + 1)`.
 - `run --engine reference` requires `--checkpoint` and loads the real HF
   checkpoint (`AutoModelForCausalLM`); it never falls back to a synthetic toy model.
+- `run --matrix-config` loads cases with `load_ablation_matrix_config` and runs
+  exactly those cases; combining it with `--granularity`, `--no-g5`, or
+  `--cases` is rejected via `parser.error`.
+- `pareto` reads sealed evidence through `build_matrix_report` (never re-runs a
+  model), prints the `ablation.pareto.v1` markdown table to stdout, and writes
+  `pareto_report.json` + `pareto_report.md` when `--output-dir` is supplied.
+  `--quality-metric` accepts `QUALITY_METRICS` (`mismatch_rate`,
+  `logp_abs_p99`, `clip_rate`, `tis_trunc_rate`; default `mismatch_rate`). It
+  exits `1` when zero rows participate (no row with a present attempt,
+  valid/verified provenance, sealed cost, and finite quality), and `0` otherwise.
 - `--no-g5` with `--granularity unit` is rejected; `--score-dtype` accepts only
   `float32`, `bfloat16`, and `float16`.
-- `reproducibility` and `smoke` exit non-zero on failure so they can gate CI or
-  automated acceptance runs.
+- `reproducibility`, `pareto`, and `smoke` exit non-zero on failure so they can
+  gate CI or automated acceptance runs.
 
 ## What synthetic smoke proves vs. real dual-engine runs
 
@@ -448,3 +582,9 @@ selection, report rendering, and the reproducibility gate, not cross-engine
 divergence (`--simulate-divergence` only exercises the mismatch path with a
 labeled perturbation). Real cross-engine measurement requires
 `run --engine vllm-megatron` with readback verification enabled.
+
+`smoke` uses the stable experiment id `SMOKE_EXPERIMENT_ID =
+"fixed-input-smoke"` and writes both `run-a` and `run-b` under `--root`;
+readers can therefore run
+`python -m rl_engine.validation.ablation pareto <root>/run-a fixed-input-smoke`
+directly after `smoke`, without extra discovery flags.

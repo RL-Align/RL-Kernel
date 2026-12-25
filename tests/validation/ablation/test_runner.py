@@ -6,8 +6,11 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
+import math
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -32,7 +35,9 @@ from rl_engine.validation.ablation.fixed_input import (
     dump_fixed_input,
 )
 from rl_engine.validation.ablation.runner import (
+    ABLATION_RUNNER_IMPLEMENTATION_FINGERPRINT,
     AblationRunnerError,
+    CaseAttempt,
     MatrixManifest,
     build_side_environment,
     load_matrix_manifest,
@@ -43,6 +48,7 @@ from rl_engine.validation.ablation.scoring import (
     ReferenceScorerError,
     ReferenceTorchScorer,
     ScorerExecutionError,
+    ScoringContext,
     SideScore,
 )
 from rl_engine.validation.ablation.selection import (
@@ -53,9 +59,11 @@ from rl_engine.validation.ablation.selection import (
     build_default_matrix,
 )
 from rl_engine.validation.cross_config.artifacts import ArtifactStore
+from rl_engine.validation.cross_config.comparison import compare_score_artifacts
 from rl_engine.validation.cross_config.schema import (
     CanonicalScoringBatch,
     RuntimeProvenance,
+    ScoreArtifact,
     ScorerSpec,
     ScoreSide,
     SemanticIdentitySpec,
@@ -382,6 +390,10 @@ def _write_dummy_worker(tmp_path: Path) -> Path:
     mod_dir.mkdir(parents=True, exist_ok=True)
     (mod_dir / "dummy_ablation_worker.py").write_text(_DUMMY_WORKER_CODE, encoding="utf-8")
     return mod_dir
+
+
+def test_runner_implementation_fingerprint_is_pinned():
+    assert ABLATION_RUNNER_IMPLEMENTATION_FINGERPRINT == "ablation.fixed_input_runner.v4"
 
 
 def test_build_side_environment_contracts(tmp_path):
@@ -846,6 +858,190 @@ def test_run_matrix_rejects_duplicate_case_ids(tmp_path):
             training_scorer=training,
             cases=cases,
         )
+
+
+def test_run_matrix_records_wall_clock_cost_and_seals_actual_json(tmp_path):
+    manifest = _manifest()
+    store = _dumped_store(tmp_path, manifest)
+    rollout, training = _reference_pair()
+
+    results = run_matrix(
+        store,
+        manifest=manifest,
+        batch=_batch(manifest.identity),
+        rollout_scorer=rollout,
+        training_scorer=training,
+        cases=(_native_case(),),
+    )
+
+    assert len(results) == 1
+    result = results[0]
+    actual_path = result.attempt_dir / "actual.json"
+    actual = json.loads(actual_path.read_text(encoding="utf-8"))
+    cost = actual["cost"]
+    assert set(cost) == {"schema_version", "measurement", "rollout_ms", "training_ms"}
+    assert cost["schema_version"] == "ablation.cost.v1"
+    assert cost["measurement"] == "runner_wall_clock"
+    for key in ("rollout_ms", "training_ms"):
+        assert isinstance(cost[key], float)
+        assert math.isfinite(cost[key])
+        assert cost[key] >= 0.0
+    assert "cost" not in actual["environment"]
+    canonical_env = json.dumps(actual["environment"], sort_keys=True, separators=(",", ":"))
+    assert (
+        actual["environment_fingerprint"]
+        == hashlib.sha256(canonical_env.encode("utf-8")).hexdigest()
+    )
+    store.validate_completed_attempt(result.attempt_dir, expected_case_id="native")
+
+
+def test_resumed_attempt_keeps_original_sealed_cost_untouched(tmp_path):
+    manifest = _manifest()
+    store = _dumped_store(tmp_path, manifest)
+    rollout, training = _reference_pair()
+    case = _native_case()
+
+    fresh = run_matrix(
+        store,
+        manifest=manifest,
+        batch=_batch(manifest.identity),
+        rollout_scorer=rollout,
+        training_scorer=training,
+        cases=(case,),
+    )
+    actual_path = fresh[0].attempt_dir / "actual.json"
+    sealed_bytes = actual_path.read_bytes()
+    sealed_cost = json.loads(sealed_bytes)["cost"]
+
+    resumed = run_matrix(
+        store,
+        manifest=manifest,
+        batch=_batch(manifest.identity),
+        rollout_scorer=rollout,
+        training_scorer=training,
+        cases=(case,),
+    )
+
+    assert resumed[0].resumed is True
+    assert resumed[0].attempt_dir == fresh[0].attempt_dir
+    assert actual_path.read_bytes() == sealed_bytes
+    assert json.loads(actual_path.read_text(encoding="utf-8"))["cost"] == sealed_cost
+    store.validate_completed_attempt(resumed[0].attempt_dir, expected_case_id="native")
+
+
+def test_write_results_without_cost_omits_cost_key(tmp_path):
+    manifest = _manifest()
+    store = _dumped_store(tmp_path, manifest)
+    case = _native_case()
+    batch = _batch(manifest.identity)
+    rollout_scorer, training_scorer = _reference_pair()
+    attempt = CaseAttempt.allocate(store, manifest, case)
+    rollout_ctx = ScoringContext(
+        manifest=manifest,
+        case=case,
+        attempt_dir=attempt.attempt_dir,
+        readback_dir=attempt.rollout_readback_dir,
+        runtime_env={},
+    )
+    training_ctx = ScoringContext(
+        manifest=manifest,
+        case=case,
+        attempt_dir=attempt.attempt_dir,
+        readback_dir=attempt.training_readback_dir,
+        runtime_env={},
+    )
+    rollout_score = rollout_scorer.score(batch, case.selection, context=rollout_ctx)
+    training_score = training_scorer.score(batch, case.selection, context=training_ctx)
+    rollout_artifact = ScoreArtifact(
+        case_id=case.case_id,
+        attempt_id=attempt.attempt_id,
+        side=ScoreSide.ROLLOUT,
+        identity=batch.identity,
+        scorer=rollout_score.scorer,
+        selected_logprobs=rollout_score.selected_logprobs,
+        active_mask=rollout_score.active_mask,
+        provenance=rollout_score.provenance,
+    )
+    training_artifact = ScoreArtifact(
+        case_id=case.case_id,
+        attempt_id=attempt.attempt_id,
+        side=ScoreSide.TRAINING,
+        identity=batch.identity,
+        scorer=training_score.scorer,
+        selected_logprobs=training_score.selected_logprobs,
+        active_mask=training_score.active_mask,
+        provenance=training_score.provenance,
+    )
+    alignment = compare_score_artifacts(rollout_artifact, training_artifact)
+    environment = {"selection_match": True}
+
+    attempt.write_results(
+        rollout_artifact=rollout_artifact,
+        training_artifact=training_artifact,
+        alignment=alignment,
+        environment=environment,
+        readback_evidence={},
+        runtime_granularity="none",
+        fallback_detected=False,
+        unverified_strict=False,
+        execution_fingerprint="test-execution-fingerprint",
+    )
+
+    actual = json.loads((attempt.attempt_dir / "actual.json").read_text(encoding="utf-8"))
+    assert "cost" not in actual
+    assert actual["environment"] == environment
+    assert actual["rollout"] == rollout_artifact.provenance.to_dict()
+    assert actual["training"] == training_artifact.provenance.to_dict()
+
+
+def test_cost_does_not_change_environment_fingerprint(tmp_path, monkeypatch):
+    manifest = _manifest()
+    rollout, training = _reference_pair()
+
+    baseline_ticks = [10.0, 10.25, 20.0, 21.5]
+    monkeypatch.setattr(
+        "rl_engine.validation.ablation.runner.time",
+        SimpleNamespace(perf_counter=lambda: baseline_ticks.pop(0)),
+    )
+    store_dir = tmp_path / "store"
+    baseline_store = _dumped_store(store_dir, manifest)
+    baseline_results = run_matrix(
+        baseline_store,
+        manifest=manifest,
+        batch=_batch(manifest.identity),
+        rollout_scorer=rollout,
+        training_scorer=training,
+        cases=(_native_case(),),
+    )
+    baseline_actual = json.loads(
+        (baseline_results[0].attempt_dir / "actual.json").read_text(encoding="utf-8")
+    )
+
+    faster_ticks = [1.0, 1.1, 2.0, 2.05]
+    monkeypatch.setattr(
+        "rl_engine.validation.ablation.runner.time",
+        SimpleNamespace(perf_counter=lambda: faster_ticks.pop(0)),
+    )
+    shutil.rmtree(store_dir)
+    faster_store = _dumped_store(store_dir, manifest)
+    faster_results = run_matrix(
+        faster_store,
+        manifest=manifest,
+        batch=_batch(manifest.identity),
+        rollout_scorer=rollout,
+        training_scorer=training,
+        cases=(_native_case(),),
+    )
+    faster_actual = json.loads(
+        (faster_results[0].attempt_dir / "actual.json").read_text(encoding="utf-8")
+    )
+
+    assert baseline_actual["cost"]["rollout_ms"] == pytest.approx(250.0)
+    assert baseline_actual["cost"]["training_ms"] == pytest.approx(1500.0)
+    assert faster_actual["cost"]["rollout_ms"] == pytest.approx(100.0)
+    assert faster_actual["cost"]["training_ms"] == pytest.approx(50.0)
+    assert baseline_actual["environment_fingerprint"] == faster_actual["environment_fingerprint"]
+    assert "cost" not in baseline_actual["environment"]
 
 
 def test_subprocess_scorer_env_whitelist_isolation_and_forbidden_extra_env(tmp_path, monkeypatch):

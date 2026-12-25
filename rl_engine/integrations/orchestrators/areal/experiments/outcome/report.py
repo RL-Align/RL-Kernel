@@ -133,13 +133,19 @@ def step0_score(points: Sequence[Point], bench: str) -> float | None:
 # --------------------------------------------------------------------------- stability
 
 
-def steady_durations(record: Mapping[str, Any], skip: int = STEADY_SKIP) -> list[float]:
+def steady_updates(record: Mapping[str, Any], skip: int = STEADY_SKIP) -> list[tuple[int, float]]:
+    """(update, duration) of every steady-state update that has a usable duration."""
+
     values = []
     for step in record.get("steps", [])[skip:]:
         duration = float(step["duration_s"]) - float(step.get("excluded_s", 0.0))
         if duration > 0:
-            values.append(duration)
+            values.append((int(step["updates"]), duration))
     return values
+
+
+def steady_durations(record: Mapping[str, Any], skip: int = STEADY_SKIP) -> list[float]:
+    return [duration for _, duration in steady_updates(record, skip)]
 
 
 def stability_events(record: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -300,9 +306,7 @@ def resolve_targets(
             targets[bench] = float(view.frozen_targets[bench])
             notes[bench] = "frozen"
             continue
-        s0 = _mean([r.step0[bench] for r in b0])
-        if s0 is None:
-            s0 = _mean([r.step0[bench] for r in runs])
+        s0 = _mean([r.step0[bench] for r in b0])  # targets come from B0 only (Targets, rule 1)
         final = _mean([r.final[bench] for r in b0])
         if s0 is None or final is None:
             targets[bench] = None

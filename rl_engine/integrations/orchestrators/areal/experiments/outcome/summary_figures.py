@@ -7,8 +7,8 @@
   one line per arm, the target as a dashed line, the sustained time-to-target point ringed;
 - ``pilot-cost-to-target.png``: updates, hours and GPU-hours to the target per arm (small
   multiples, one scale each); arms that did not reach it are hatched to the end of their run;
-- ``pilot-step-time.png``: steady-state step time vs B0 with its 95 % block-bootstrap interval
-  and the share of updates the arm must save to break even on wall-clock.
+- ``pilot-step-time.png``: steady-state step time vs B0 with its 95 % paired block-bootstrap
+  interval and the share of updates the arm must save to break even on wall-clock.
 
 Colours follow the categorical order of the dataviz reference palette (light): B0 blue, B1
 orange, B2 aqua, B0+ yellow; every series is also labelled directly.
@@ -226,7 +226,7 @@ def step_time_figure(summary: Mapping[str, Any], path: Path) -> None:
     ax.tick_params(axis="y", length=0)
     ax.set_xlabel("steady-state time per update / B0")
     ax.margins(x=0.45)
-    ax.set_title("Step time vs native (95 % block-bootstrap interval)")
+    ax.set_title("Step time vs native (95 % paired block-bootstrap interval)")
     _note(fig, _source(summary))
     fig.tight_layout(rect=(0, 0.08, 1, 1))
     path.parent.mkdir(parents=True, exist_ok=True)
