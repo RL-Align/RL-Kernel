@@ -19,9 +19,7 @@ from rl_engine.models.longcat_video_avatar.modulation import (
 )
 from rl_engine.validation.models.longcat_video_avatar.strict_probe import error_over_tier
 from rl_engine.validation.models.longcat_video_avatar.strict_profile import (
-    StrictProfileError,
     check_strict_run,
-    current_profile_id,
     record_run,
     strict_environment,
 )
@@ -39,7 +37,7 @@ FFN = ("ffn.w1.weight", "ffn.w2.weight", "ffn.w3.weight")
 
 
 def draw_weights(width, device, dtype=BF16):
-    """Weights under the names of the checkpoint, so that every result has an RMS near 1."""
+    """Weights under the names of the checkpoint, so that every state has an RMS near 1."""
     with torch.device("meta"):
         shapes = {name: tuple(p.shape) for name, p in Block(width).named_parameters()}
     rms = {name: shape[-1] ** -0.5 for name, shape in shapes.items()}
@@ -205,18 +203,13 @@ def test_full_grid_matches_bits(card, reference):
     assert not differing(trace(ours, *inputs), trace(reference, *inputs))
 
 
-def test_strict_record(card, monkeypatch):
-    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-    try:
-        profile = current_profile_id()
-    except StrictProfileError as error:
-        pytest.skip(str(error))
+def test_strict_record(card, profile_id, monkeypatch):
     inputs = block_inputs(card, 512, frames=4, size=24)
 
     def record():
-        with strict_environment(profile), record_run(profile, "dit") as run:
+        with strict_environment(profile_id), record_run(profile_id, "dit") as run:
             result = trace(ours, *inputs)
-        check_strict_run(run.record, profile, "dit", required={})
+        check_strict_run(run.record, profile_id, "dit", required={})
         return result, run.record
 
     (first, run), (second, _) = record(), record()
@@ -261,7 +254,7 @@ def make_mlp(device, dtype, width=128):
 def test_mlp_operations_meet_their_tier(device, dtype, cancelling):
     """Each operation is graded on the tensors that it received.
 
-    The whole MLP is only printed: where gradients cancel, correct BF16 code misses the tier.
+    The whole BF16 MLP is only printed: where gradients cancel, correct code misses the tier.
     """
     layer, (x, cotangent) = make_mlp(device, dtype), mlp_inputs(device, dtype, cancelling)
     x.requires_grad_()
@@ -311,8 +304,9 @@ def test_mlp_operations_meet_their_tier(device, dtype, cancelling):
         for i, (right, *wrong) in enumerate(grade(*args)):
             assert right <= 1, (name, i)
             assert all(r > 1 for r in wrong), (name, i, wrong)
-    ratios = grade(everything, (x, w1, w2, w3), cotangent, (y, *whole), "reduction")
-    print(f"whole MLP {dtype} cancelling={cancelling}:", [f"{r[0]:.3g}" for r in ratios])
+    ratios = [r[0] for r in grade(everything, (x, w1, w2, w3), cotangent, (y, *whole), "reduction")]
+    print(f"whole MLP {dtype} cancelling={cancelling}:", [f"{r:.3g}" for r in ratios])
+    assert dtype == BF16 or max(ratios) <= 1
 
     with torch.no_grad():
         expected = swiglu(*(z.to({BF16: FP32, FP32: FP64}[dtype]) for z in (gate, value)))

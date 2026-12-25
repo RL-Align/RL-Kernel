@@ -15,13 +15,14 @@ values and their gradients are tested at the FP32 WS1 tier, with two random samp
 at width 128 and a state RMS near 1: *reduction* for the AdaLN values, the modulation and the
 gradient of the gate, *elementwise* for the rest of the gated sum.
 
-Outputs have equal bits only between calls with the same batch size, frames and tokens per frame,
-as in the pinned code. The bits of the AdaLN values can also depend on the memory layout of the
-embedding, such as a transposed view.
+The AdaLN values have equal bits only between calls with the same batch size and frames, as in the
+pinned code. Their bits can also depend on the memory layout of the embedding, such as a transposed
+view.
 
-Not checked here: NaN, and what has the right shape, namely values of another sublayer or timestep,
-shift and scale exchanged, and tokens that are not in frame order. The transformer block that calls
-these functions has to be compared with the pinned one.
+Not checked here: NaN and Inf, TF32, which must be off, and what has the right shape, namely values
+of another sublayer or timestep, shift and scale exchanged, and tokens that are not in frame order.
+Take ``frames`` from the latent grid: taken from an embedding of one frame, it hides the missing
+frames. The transformer block that calls these functions has to be compared with the pinned one.
 """
 
 import torch
