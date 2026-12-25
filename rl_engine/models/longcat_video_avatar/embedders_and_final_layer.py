@@ -5,6 +5,24 @@
 Ported from LongCat-Video at 58eb336edc5c: ``TimestepEmbedder``, ``CaptionEmbedder`` and
 ``FinalLayer_FP32`` in ``modules/blocks.py``, with the casts and the padding step of
 ``LongCatVideoAvatarTransformer3DModel.forward``. The parameter names are those of the checkpoint.
+
+The checkpoint is BF16. The timestep embedder and the final layer widen their weights in the call
+and return FP32, and the caption MLP runs in BF16. Two BF16 roundings are part of the FP32 modules:
+the timesteps, and the modulated state before the last linear. With weights, text and state in
+FP32, everything but the timesteps stays in FP32, for reference runs. An outer autocast around the
+forward changes nothing; the backward must run outside of it, as PyTorch asks.
+
+Outputs have equal bits only between calls with the same batch size, frames and tokens per frame,
+as in the pinned code.
+
+Tested at the WS1 tiers, *reduction* unless noted: in FP32, the embedding, the final layer before
+its inner rounding and its last linear, with the angles and waves *elementwise*; in BF16, the
+output and gradients of the final layer, the output of the caption MLP, and each of its operations
+(GELU *elementwise*). The gradients of the whole caption MLP are tested in FP32 only.
+
+Not checked here, because the shapes are the same: NaN, ``sigma`` in place of ``1000 * sigma``, a
+timestep on the wrong frame or from another step, a mask of other text, and tokens that are not in
+frame order. The caller has to compare its inputs with those of the pinned pipeline.
 """
 
 import math
@@ -12,7 +30,7 @@ import math
 import torch
 from torch import nn
 
-from .modulation import FP32Linear
+from .modulation import AdaLNModulation, FP32Linear, modulate
 
 
 def timestep_angles(timesteps: torch.Tensor, count: int) -> torch.Tensor:
@@ -79,3 +97,25 @@ class CaptionEmbedder(nn.Module):
         with torch.autocast(tokens.device.type, enabled=False):
             # The padding does not become zero in the MLP, because the linears have a bias.
             return self.y_proj(tokens)[:, 0] * mask[..., None], torch.ones_like(mask)
+
+
+class FinalLayer(nn.Module):
+    """Norm with AdaLN and a linear, named ``adaLN_modulation.1`` and ``linear``."""
+
+    def __init__(self, width: int = 4096, embed_width: int = 512, patch_values: int = 64) -> None:
+        super().__init__()
+        self.linear = FP32Linear(width, patch_values)
+        self.adaLN_modulation = AdaLNModulation(embed_width, width, 2)
+
+    def forward(self, x: torch.Tensor, embedding: torch.Tensor, *, frames: int) -> torch.Tensor:
+        """Map the ``[B, N, width]`` state to FP32 ``[B, N, patch_values]``.
+
+        ``embedding`` is the FP32 ``[B, frames, embed_width]`` output of ``TimestepEmbedder``.
+        """
+        # An FP32 state would skip the rounding of `modulate`, and so change the released model.
+        if x.dtype != self.linear.weight.dtype:
+            raise ValueError(
+                f"expected a state in {self.linear.weight.dtype} like the weights, got {x.dtype}"
+            )
+        shift, scale = self.adaLN_modulation(embedding)
+        return self.linear(modulate(x, shift, scale, frames=frames))

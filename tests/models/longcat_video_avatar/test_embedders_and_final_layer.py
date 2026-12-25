@@ -14,15 +14,32 @@ from torch.func import functional_call
 
 from rl_engine.models.longcat_video_avatar.embedders_and_final_layer import (
     CaptionEmbedder,
+    FinalLayer,
     TimestepEmbedder,
     timestep_angles,
 )
+from rl_engine.models.longcat_video_avatar.modulation import modulate
 from rl_engine.models.longcat_video_avatar.schedule_phase_plan import SchedulePhasePlan
+from rl_engine.models.longcat_video_avatar.video_latent_layout import VideoLatentLayout
 from rl_engine.validation.models.longcat_video_avatar.strict_probe import error_over_tier
-from tests.models.longcat_video_avatar.test_modulation import check_rounded_once, draw, run
+from rl_engine.validation.models.longcat_video_avatar.strict_profile import (
+    StrictProfileError,
+    check_strict_run,
+    current_profile_id,
+    record_run,
+    strict_environment,
+)
+from tests.models.longcat_video_avatar.test_modulation import (
+    check_rounded_once,
+    draw,
+    reference_adaln,
+    reference_modulate,
+    run,
+)
 
 BF16, FP32, FP64 = torch.bfloat16, torch.float32, torch.float64
-BATCH, FRAMES, EMBED, WIDTH, WORDS = 2, 4, 512, 128, 16
+BATCH, FRAMES, SIZE, WORDS = 2, 4, 6, 16  # SIZE is the number of tokens per frame
+EMBED, WIDTH = 512, 128
 SCHEDULE = SchedulePhasePlan().timesteps  # row 05's eight steps, FP32
 # Steps after `step`, for each generated frame of each sample.
 OFFSETS = {"ai2v": [[0, 0, 0], [3, 3, 3]], "all different": [[0, 1, 2], [3, 4, 5]]}
@@ -269,3 +286,286 @@ def test_padding_is_zeroed_after_the_mlp(device, dtype, wide):
         tokens = tokens.detach().clone()
         tokens[:, 0][padded] = torch.nan
         assert torch.equal(layer(tokens, mask)[0].isnan().all(-1), padded)
+
+
+def final_layer_inputs(device, dtype):
+    """The state has a mean, so that the norm matters, and frame 0 has the embedding of zero."""
+    layer = load(FinalLayer(WIDTH), 40, device, dtype)
+    state = (draw(50, BATCH, FRAMES * SIZE, WIDTH) + 0.5).to(BF16).to(device, dtype)
+    embedding = load(TimestepEmbedder(), 0, device)(frame_timesteps(3).to(device)).detach()
+    return layer, state, embedding, draw(51, BATCH, FRAMES * SIZE, 64).to(device)
+
+
+def reference_final_layer(x, embedding, weight, bias, adaln_weight, adaln_bias):
+    values = reference_adaln(embedding, adaln_weight, adaln_bias).unsqueeze(2)
+    return linear(reference_modulate(x, *values.chunk(2, -1)), weight, bias)
+
+
+def test_final_layer(device):
+    def call(layer):
+        def head(x, embedding, *weights):
+            weights = with_weights(layer, *weights)
+            return functional_call(layer, weights, (x, embedding), {"frames": FRAMES})
+
+        return head
+
+    # Without the inner rounding, everything holds the FP32 tier.
+    layer, state, embedding, cotangent = final_layer_inputs(device, FP32)
+    inputs = [state, embedding, *layer.parameters()]
+    expected = reference(reference_final_layer, inputs, cotangent)
+    actual = run(call(layer), inputs, cotangent)
+    check_tiers("final layer, FP32 state", actual, expected, FP32)
+
+    # The released model rounds the modulated state to BF16. The linear after it runs in FP32.
+    layer, state, embedding, _ = final_layer_inputs(device, BF16)
+    inputs = [state, embedding, *layer.parameters()]
+    output, seen = record_layers(layer, lambda: layer(state, embedding, frames=FRAMES))
+    rounded = seen[layer.linear][0].detach()
+    assert rounded.dtype == BF16 and output.dtype == FP32
+    weight, bias = layer.linear.parameters()
+    exact = linear(rounded.double(), weight.double(), bias.double()).detach()
+    with torch.no_grad():
+        shift, scale = layer.adaLN_modulation(embedding)
+        check_tiers("final linear on its BF16 input", [output], [exact], FP32)
+        unrounded = modulate(state.float(), shift, scale, frames=FRAMES)
+        assert ratio(layer.linear(unrounded), exact) > 1
+        assert ratio(F.linear(rounded, weight, bias), exact) > 1
+
+    actual = run(call(layer), inputs, cotangent)
+    assert [value.dtype for value in actual] == [FP32, BF16, FP32] + [BF16] * 4
+    check_tiers("final layer, BF16 state", actual, expected, BF16)
+    with torch.no_grad():
+        plain = state.float().unflatten(1, (FRAMES, -1)) * (scale + 1) + shift
+        wrong = {
+            "one frame late": layer(state, embedding.roll(1, 1), frames=FRAMES),
+            "samples exchanged": layer(state, embedding.flip(0), frames=FRAMES),
+            "first sample's embedding": layer(state, embedding[[0, 0]], frames=FRAMES),
+            "shift and scale exchanged": layer.linear(modulate(state, scale, shift, frames=FRAMES)),
+            "no norm": layer.linear(plain.flatten(1, 2)),
+        }
+        for name, value in wrong.items():
+            assert ratio(value, expected[0], BF16) > 1, name
+
+
+class Spy(torch.nn.Module):
+    """Stands for the blocks of the pinned model: keeps their inputs and returns a chosen state."""
+
+    def __init__(self, state):
+        super().__init__()
+        self.state = state
+
+    def forward(self, x, text, embedding, text_lengths, *_):
+        assert x.shape == self.state.shape
+        self.seen = text, embedding, text_lengths
+        return self.state
+
+
+PINNED_CASES = {
+    "one sample": (VideoLatentLayout(9, 64, 96), 256, 192, 16, 1),
+    "two samples": (VideoLatentLayout(9, 64, 96), 256, 192, 16, 2),
+    "full width": (VideoLatentLayout(93, 128, 128), 4096, 4096, 512, 2),
+}
+
+
+@pytest.mark.parametrize("case", PINNED_CASES)
+def test_pinned_model_has_these_bits(device, case):
+    """The whole forward of the pinned model. On the CPU, its FP32 parts need FP32 weights."""
+    vendor = pytest.importorskip("longcat_video.modules.avatar.longcat_video_dit_avatar")
+    layout, width, channels, words, batch = PINNED_CASES[case]
+    latent_channels, frames, height, columns = layout.latent_shape
+    dtype = BF16 if device.type == "cuda" else FP32
+    pinned = vendor.LongCatVideoAvatarTransformer3DModel(
+        hidden_size=width,
+        depth=0,
+        num_heads=width // 128,
+        caption_channels=channels,
+        cp_split_hw=(1, 1),
+        text_tokens_zero_pad=True,
+        audio_block=5,
+        audio_channel=8,
+        intermediate_dim=8,
+        output_dim=8,
+    ).to(device, dtype)
+    parts = {
+        "t_embedder": TimestepEmbedder(),
+        "y_embedder": CaptionEmbedder(channels, width),
+        "final_layer": FinalLayer(width),
+    }
+    native = load(torch.nn.ModuleDict(parts), 60, device, dtype)
+    missing, unexpected = pinned.load_state_dict(native.state_dict(), strict=False)
+    assert not unexpected and all(x.startswith(("x_embedder.", "audio_proj.")) for x in missing)
+
+    tokens = height * columns // 4 * frames
+    state = draw(80, batch, tokens, width, dtype=BF16).to(device, dtype).requires_grad_()
+    # A transposed view: the memory layout of the text may not matter.
+    text = draw(81, batch, 1, channels, words, dtype=BF16).to(device, dtype).mT.requires_grad_()
+    mask = (torch.arange(words) < torch.tensor([[words // 3], [words - 3]])[:batch]).long()
+    mask = mask.to(device)
+    leaves = [text, state, *native.parameters()]
+    pinned_leaves = [text, state, *(pinned.get_parameter(n) for n in native.state_dict())]
+    cotangents = [draw(82, batch, words, width, dtype=BF16).to(device, dtype)]
+    cotangents.append(draw(83, batch, tokens, 64).to(device))
+    for step in range(8) if width < 4096 else (3,):
+        t = SCHEDULE[(step + 3 * torch.arange(batch)) % 8, None].expand(-1, frames - 1)
+        t = F.pad(t, (1, 0)).to(device)
+        pinned.blocks = torch.nn.ModuleList([Spy(state)])
+        expected = pinned(
+            torch.zeros(batch, *layout.latent_shape, device=device),
+            t if dtype == BF16 else t.to(BF16),  # it rounds them to the dtype of its weights
+            text,
+            mask,
+            num_cond_latents=1,
+            audio_embs=torch.zeros(batch, 4 * frames - 3, 5, 5, 8, device=device),
+        )
+        pinned_text, pinned_embedding, lengths = pinned.blocks[0].seen
+
+        embedding = native["t_embedder"](t)
+        tokens_out, attended = native["y_embedder"](text, mask)
+        patches = native["final_layer"](state, embedding, frames=frames)
+        assert attended.sum(1).tolist() == lengths
+        pairs = {
+            "embedding": (embedding, pinned_embedding),
+            "text": (tokens_out.flatten(0, 1)[None], pinned_text),
+            "output": (layout.unpack(patches), expected),
+        }
+        gradients = torch.autograd.grad([tokens_out, patches], leaves, cotangents)
+        pinned_cotangents = [cotangents[0].flatten(0, 1)[None], layout.unpack(cotangents[1])]
+        pinned_gradients = torch.autograd.grad(
+            [pinned_text, expected], pinned_leaves, pinned_cotangents
+        )
+        names = ["text", "state", *native.state_dict()]
+        for name, *pair in zip(names, gradients, pinned_gradients, strict=True):
+            pairs[f"gradient of {name}"] = pair
+        assert len(pairs) == 17
+        for name, (x, y) in pairs.items():
+            assert x.dtype == y.dtype and x.any(), (step, name)
+            assert torch.equal(x, y) and torch.equal(x.signbit(), y.signbit()), (step, name)
+
+
+def test_strict_record(card, monkeypatch):
+    """The profile lists BF16 and FP32 for the DiT, so each module's dtypes are checked here."""
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    try:
+        profile_id = current_profile_id()
+    except StrictProfileError as error:
+        pytest.skip(str(error))
+    frames, size, width, words = 24, 64, 4096, 512
+    embedder = load(TimestepEmbedder(), 0, card)
+    caption = load(CaptionEmbedder(width, width), 20, card)
+    head = load(FinalLayer(width), 40, card)
+    t = F.pad(SCHEDULE[3].expand(1, frames - 1), (1, 0)).to(card)
+    text = draw(30, 1, 1, words, width, dtype=BF16).to(card)
+    mask = (torch.arange(words, device=card) < 100).long()[None]
+    state = draw(50, 1, frames * size, width, dtype=BF16).to(card)
+    embedding = embedder(t).detach()
+
+    linears = ["aten::addmm", "aten::mm"]
+    norm = ["aten::native_layer_norm", "aten::native_layer_norm_backward"]
+    cases = {
+        "embedder": (embedder, lambda: embedder(t), [], linears, "float32"),
+        "caption": (caption, lambda text: caption(text, mask)[0], [text], linears, "bfloat16"),
+        "final layer": (
+            head,
+            lambda state, embedding: head(state, embedding, frames=frames),
+            [state, embedding],
+            linears + norm,
+            "float32",
+        ),
+    }
+    for name, (module, call, inputs, routes, dtype) in cases.items():
+        results = []
+        for _ in range(2):
+            leaves = [x.detach().clone().requires_grad_() for x in inputs]
+            with strict_environment(profile_id), record_run(profile_id, "dit") as record:
+                output = call(*leaves)
+                cotangent = torch.ones_like(output)
+                gradients = torch.autograd.grad(output, [*leaves, *module.parameters()], cotangent)
+            check_strict_run(record.record, profile_id, "dit", required={})
+            dtypes = record.record.dtypes
+            found = {x: dtypes[x] for x in linears + norm if x in dtypes}
+            assert found == dict.fromkeys(routes, [dtype]), name
+            results.append([output, *gradients])
+        assert all(map(torch.equal, *results)), name
+
+
+def test_names_and_shapes():
+    """The names and shapes in the header of the released checkpoint."""
+    with torch.device("meta"):
+        parts = {
+            "t_embedder": TimestepEmbedder(),
+            "y_embedder": CaptionEmbedder(),
+            "final_layer": FinalLayer(),
+        }
+    state = torch.nn.ModuleDict(parts).state_dict()
+    assert {name: tuple(x.shape) for name, x in state.items()} == {
+        "t_embedder.mlp.0.weight": (512, 256),
+        "t_embedder.mlp.0.bias": (512,),
+        "t_embedder.mlp.2.weight": (512, 512),
+        "t_embedder.mlp.2.bias": (512,),
+        "y_embedder.y_proj.0.weight": (4096, 4096),
+        "y_embedder.y_proj.0.bias": (4096,),
+        "y_embedder.y_proj.2.weight": (4096, 4096),
+        "y_embedder.y_proj.2.bias": (4096,),
+        "final_layer.linear.weight": (64, 4096),
+        "final_layer.linear.bias": (64,),
+        "final_layer.adaLN_modulation.1.weight": (8192, 512),
+        "final_layer.adaLN_modulation.1.bias": (8192,),
+    }
+
+
+@pytest.mark.parametrize("dtype", [BF16, FP32], ids=["bf16", "fp32"])
+def test_outer_autocast(device, dtype):
+    """The backward runs outside of the autocast, as PyTorch asks."""
+    embedder = load(TimestepEmbedder(), 0, device, dtype)
+    caption, tokens, mask, text_cotangent = caption_inputs(device, dtype)
+    head, state, embedding, cotangent = final_layer_inputs(device, dtype)
+    t = frame_timesteps(3).to(device)
+    cases = {
+        "embedder": (embedder, [t], embedding),
+        "caption": (lambda tokens: caption(tokens, mask)[0], [tokens], text_cotangent),
+        "final layer": (lambda *x: head(*x, frames=FRAMES), [state, embedding], cotangent),
+    }
+    for name, (call, inputs, dy) in cases.items():
+
+        def under_autocast(*leaves):
+            with torch.autocast(device.type, dtype=BF16):
+                assert F.linear(state.float(), head.linear.weight.float()).dtype == BF16
+                return call(*leaves)
+
+        results = run(call, inputs, dy), run(under_autocast, inputs, dy)
+        for x, y in zip(*results, strict=True):
+            assert x.dtype == y.dtype and torch.equal(x, y), name
+
+
+def test_wrong_inputs_are_refused():
+    """One case for each check: without that check, its case fails."""
+    cpu = torch.device("cpu")
+    embedder = load(TimestepEmbedder(), 0, cpu)
+    caption, tokens, mask, _ = caption_inputs(cpu, BF16)
+    head, state, embedding, _ = final_layer_inputs(cpu, BF16)
+    t = frame_timesteps(3)
+
+    def refused(message, call, *args, **kwargs):
+        with pytest.raises(ValueError, match=message):
+            call(*args, **kwargs)
+
+    refused("timesteps", embedder, t[:, 1])  # the pinned model would use it for frame 0 too
+    refused("timesteps", embedder, t[..., None])
+    refused("timesteps", embedder, t.long())
+
+    refused("like the weights", caption, tokens.float(), mask)
+    refused("text states and", caption, tokens[:, 0], mask)
+    refused("text states and", caption, tokens, mask[..., None])
+    refused("text states and", caption, tokens.expand(-1, 2, -1, -1), mask)
+    refused("text states and", caption, tokens, mask[:1])  # it would broadcast
+    refused("text states and", caption, tokens, mask[:, :1])
+    refused("zeros and ones", caption, tokens, mask.float())
+    refused("zeros and ones", caption, tokens, mask * 2)
+    refused("zeros and ones", caption, tokens, -mask)
+
+    refused("like the weights", head, state.float(), embedding, frames=FRAMES)
+    refused("timestep embedding", head, state, embedding.to(BF16), frames=FRAMES)
+    refused("shift must be FP32", head, state, embedding[:, :1], frames=FRAMES)
+    refused("shift must be FP32", head, state, embedding[:1], frames=FRAMES)
+    refused("shift must be FP32", head, state, embedding, frames=2)
+    refused("whole frames", head, state[:, 1:], embedding, frames=FRAMES)
