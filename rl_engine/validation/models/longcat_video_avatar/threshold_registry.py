@@ -69,7 +69,7 @@ def _require_text(record: object, *names: str) -> None:
 
 @dataclass(frozen=True)
 class Fp32RunCheck:
-    """What ``check_fp32_run`` found for one run: no cast to BF16 that rule 2 forbids."""
+    """What ``reference_runs.check_fp32_run`` found: no cast to BF16 that rule 2 forbids."""
 
     run_id: str
     record_sha256: str
