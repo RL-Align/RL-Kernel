@@ -38,6 +38,7 @@ These checks do not see:
   ``check_vendor_attention`` reads the switches.
 - A cast to BF16 whose result no later operator of the block reads, such as one of the output.
   ``propose`` and ``grade`` need FP32 tensors, but cannot see a rounded value in one.
+- That the code was the released one. A strict native run can pass ``check_reference_run`` too.
 - That the two official runs had the same flags, autocast included. Compare ``record.flags``.
 - The memory of a run. ``check_memory`` checks that part of a record.
 """
@@ -53,14 +54,16 @@ from .strict_profile import STRICT_FLAGS, RunRecord, _require, _require_equal, l
 from .threshold_registry import RunCheck
 
 # Attention, and every operator outside aten except the markers of torch.profiler.
-_ATTENTION = re.compile(r"(?!aten::|profiler::)|aten::(_softmax$|.*attention)")
+_ATTENTION = re.compile(
+    r"(?!aten::|profiler::)|aten::(_softmax$|_transformer_encoder_layer|.*attention)"
+)
 # TF32 rounds the inputs of FP32 products. PyTorch allows it for convolutions by default.
-_FP32_FLAGS = ("tf32", "cudnn_tf32", "float32_matmul_precision")
+_FP32_FLAGS = ("tf32", "cudnn_tf32", "float32_matmul_precision", "nvidia_tf32_override")
 _QUERIES = 512  # per chunk of fp32_attention
 
 
 def _check_record(record: RunRecord) -> set[str]:
-    """Refuse an edited or incomplete record, or a failed attention call. Return its routes."""
+    """Return the attention routes. Refuse an edited or incomplete record, or a failed route."""
     content = record.to_dict()
     digest = content.pop("digest")
     _require(digest == RunRecord.seal(**content).digest, "digest does not match the record")

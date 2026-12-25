@@ -290,6 +290,7 @@ def test_fp32_run_has_no_other_attention():
         "aten::_scaled_dot_product_flash_attention",
         "aten::_scaled_dot_product_fused_attention_overrideable",
         "aten::_efficient_attention_backward",
+        "aten::_transformer_encoder_layer_fwd",  # attention inside one operator
         "xformers::efficient_attention_forward_cutlass",
         FORWARD,
         VARLEN,
@@ -305,6 +306,7 @@ def test_fp32_run_has_no_reduced_products():
         ("tf32", (True, "False+True")),
         ("cudnn_tf32", (True, "False+True")),
         ("float32_matmul_precision", ("high", "medium", "high+highest")),
+        ("nvidia_tf32_override", ("1", "0", "1+unset")),  # PyTorch's flags do not show it
     ):
         for value in values:
             with refused(f"flags.{name} is {value!r}"):
