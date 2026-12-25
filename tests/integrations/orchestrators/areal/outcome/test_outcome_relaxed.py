@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -189,6 +191,9 @@ def inputs(tmp_path):
     example = tmp_path / "AReaL" / launcher.EXAMPLE_CONFIG
     example.parent.mkdir(parents=True)
     example.write_text(EXAMPLE)
+    git = ["git", "-C", str(tmp_path / "AReaL"), "-c", "user.name=t", "-c", "user.email=t@t"]
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "--no-verify", "-m", "x"]):
+        subprocess.run([*git, *command], check=True)
     rest = [
         "--model", str(model), "--data", str(tmp_path / "data"), "--areal-root",
         str(tmp_path / "AReaL"), "--no-validate", "--launcher", "adapter",
@@ -217,6 +222,16 @@ def test_a_group_list_is_not_pilot_b(inputs):
     check = json.loads((out / "smoke" / "matching-preflight.json").read_text())
     differences = [diff["key"] for diff in check["controls"]["protocol"]["differences"]]
     assert "spec.deviations_from_protocol.groups" in differences
+
+
+def test_pilot_b_needs_a_recorded_areal_commit(inputs, registered_preset):
+    out, rest = inputs
+    shutil.rmtree(Path(rest[rest.index("--areal-root") + 1]) / ".git")
+    argv = ["--arm", "B2", "--run-id", "b2", "--out", str(out), "--preflight-only", "--", *rest]
+    assert pilot_a.main(argv) == pilot_a.EXIT_NOT_MATCHED
+    check = json.loads((out / "b2" / "matching-preflight.json").read_text())
+    assert check["mismatched_controls"] == ["software_revisions"]
+    assert any("AReaL commit is not recorded" in note for note in check["notes"])
 
 
 def test_pilot_b_launches_against_the_b0_plan_and_judges_the_run(

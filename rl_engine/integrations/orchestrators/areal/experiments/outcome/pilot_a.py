@@ -107,7 +107,16 @@ def compare(
     result = matching.compare(
         reference, candidate, protocol=protocol, allow_revision_keys=args.allow_revision_key
     )
-    return pilot_summary.b2_view(result) if args.arm == "B2" else result
+    if args.arm != "B2":
+        return result
+    problem = pilot_summary.b2_areal_problem(candidate.revisions)
+    if problem:
+        control = result["controls"]["software_revisions"]
+        control["differences"].append(
+            {"key": "revisions.areal.commit", "reference": "a recorded commit", "candidate": None}
+        )
+        result["notes"].append(problem)
+    return pilot_summary.b2_view(result)
 
 
 def preflight(

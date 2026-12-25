@@ -136,8 +136,10 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_a
 - **Preset**: the protocol's `arms.B2.preset`, looked up in `rl_engine/runtime/groups.py`. The
   launch stops when it is not registered or has no version and hash.
 - **Matched controls** against pilot a's B0, with the exemptions of `pilot_summary.B2_EXPECTED`
-  (phase, RL-Kernel revision and code, launcher) listed as `b2_expected_differences`. AReaL's
-  revision is not exempted.
+  (phase, RL-Kernel revision and code, launcher) listed as `b2_expected_differences`.
+- **AReaL**: `$AREAL` is a git checkout of `pilot_summary.B2_AREAL`, pilot a's AReaL 2.1.1 plus
+  RL-Align/AReaL PRs 1-3 (hook, vLLM extra arguments, consistency statistics). The exemption is
+  for that commit only; another commit, a dirty tree or no recorded commit is a mismatch.
 - **Evidence**: `as_preset` needs every group of the preset, and every path of it, to have run on
   both sides in every worker without a fallback. Relaxed is not held to the zero-mismatch gate.
 - **Smoke run**: `run_arm --arm B2 --phase pilot_b --launcher adapter --groups G1,G3,G4 --steps 2`.
@@ -172,7 +174,7 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_s
 - **B2's exemptions** are exact keys (`B2_ARM_KEYS`, `B2_AMENDED_KEYS`): its phase and consistency
   selection, and the RL-Kernel revision, launcher, code and built `_C` that relaxed needs. The
   latter are a matched control in the protocol, so the decision text states them as a protocol
-  amendment. `code.software.capture` (it defines the clocks), the protocol, graders, evaluation,
+  amendment, and so is AReaL's revision, exempted for one pinned commit (`B2_AREAL`). `code.software.capture` (it defines the clocks), the protocol, graders, evaluation,
   data preparation and a clean tree stay matched.
 - **`--frozen-targets-from`** scores a later seed on pilot a's targets. The file must be a summary
   of the pilot seed under the same targets rule, with targets from its own completed B0. The
