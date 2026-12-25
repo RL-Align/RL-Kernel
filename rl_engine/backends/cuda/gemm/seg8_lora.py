@@ -46,6 +46,19 @@ def pad64(t: torch.Tensor) -> torch.Tensor:
     return t.contiguous() if kp == k else F.pad(t, (0, kp - k)).contiguous()
 
 
+def _pad64_t(t: torch.Tensor, cols: int | None = None) -> torch.Tensor:
+    """``pad64(t.t().contiguous())`` (or ``t.T`` zero-padded to ``cols`` columns) in one zero-fill and
+    one transposing copy: the same bytes as transposing, then padding."""
+
+    rows = t.size(0)
+    kp = _cdiv(rows, contract.LORA_K_TILE) * contract.LORA_K_TILE if cols is None else cols
+    if kp == rows:
+        return t.t().contiguous()
+    out = t.new_zeros(t.size(1), kp)
+    out[:, :rows].copy_(t.t())
+    return out
+
+
 def _map(t: torch.Tensor) -> torch.Tensor:
     return _C.seg8_tmap_sw128_sm90(t, seg8_contract.TILE_N)
 
@@ -69,7 +82,7 @@ def ride_fits(m: int, n: int, segments: int, per_cta: int) -> bool:
 class LoraPrep:
     """Weight-derived operands and their cached TMA maps (W frozen; A, B per weight update)."""
 
-    def __init__(self, w, a, b, slices, backward):
+    def __init__(self, w, a, b, slices, backward, forward=True):
         n, k = w.shape
         u = a.size(0)
         if slices < 1 or u % slices or n % slices:
@@ -85,24 +98,34 @@ class LoraPrep:
             if t.dtype != torch.bfloat16 or not t.is_cuda:
                 raise ValueError(f"{contract.CONTRACT_VERSION}: BF16 CUDA weights only")
         self.n, self.k, self.u, self.r, self.ns, self.slices = n, k, u, r, ns, slices
-        self.w = w.contiguous()
-        self.a = a.contiguous()
-        self.bpad = pad64(b)  # [N, 64]: pad64(B_i) of every slice, stacked
-        self.w_map, self.a_map, self.bpad_map = _map(self.w), _map(self.a), _map(self.bpad)
+        self.forward = forward
+        if forward:
+            self.w = w.contiguous()
+            self.a = a.contiguous()
+            self.bpad = pad64(b)  # [N, 64]: pad64(B_i) of every slice, stacked
+            self.w_map, self.a_map, self.bpad_map = _map(self.w), _map(self.a), _map(self.bpad)
+        else:  # backward-only prep (autograd backward): the dX / dA / dB operands only
+            if not backward:
+                raise ValueError(f"{contract.CONTRACT_VERSION}: a prep needs forward or backward operands")
+            self.w = self.a = self.bpad = self.w_map = self.a_map = self.bpad_map = None
         self.backward = backward
         if backward:
             self.wt = w.t().contiguous()  # [K, N]
-            bbd_t = torch.zeros(u, n, dtype=b.dtype, device=b.device)
-            for i in range(slices):
-                bbd_t[i * r:(i + 1) * r, i * ns:(i + 1) * ns] = b[i * ns:(i + 1) * ns].t()
+            if slices == 1:  # the one diagonal block is all of Bbd^T
+                bbd_t = b.t().contiguous()
+            else:
+                bbd_t = torch.zeros(u, n, dtype=b.dtype, device=b.device)
+                for i in range(slices):
+                    bbd_t[i * r:(i + 1) * r, i * ns:(i + 1) * ns] = b[i * ns:(i + 1) * ns].t()
             self.bbd_t = bbd_t  # [U, N] block-diagonal Bbd^T
-            self.at_pad = pad64(a.t().contiguous())  # [K, 64]
+            self.at_pad = _pad64_t(a)  # [K, 64] = pad64(A^T)
             self.wt_map, self.bbd_map, self.at_map = _map(self.wt), _map(self.bbd_t), _map(self.at_pad)
 
 
-def lora_prep(w, a, b, slices, *, backward=False) -> LoraPrep:
+def lora_prep(w, a, b, slices, *, backward=False, forward=True) -> LoraPrep:
+    """``forward=False`` (with ``backward=True``) skips the forward-only operands and maps."""
     base._require(a, w)
-    return LoraPrep(w, a, b, slices, backward)
+    return LoraPrep(w, a, b, slices, backward, forward)
 
 
 def foldpoint_planes(act, w, w_map, xw, xw_map, segments, *, ride="auto"):
@@ -125,6 +148,8 @@ def lora_forward(x, s, p: LoraPrep, *, segments, write_u=False, ride="auto"):
     """``y`` (and the rounded ``u`` when ``write_u``) of ``x [M, K]``."""
 
     seg8_contract.check_reduced_dim(p.k, segments)
+    if not p.forward:
+        raise ValueError(f"{contract.CONTRACT_VERSION}: this prep holds backward operands only")
     planes, up, c0 = foldpoint_planes(x, p.w, p.w_map, p.a, p.a_map, segments, ride=ride)
     y, u = _C.seg8_lora_fold_sm90(planes, p.n, up, c0, p.u, p.bpad, p.bpad_map, float(s), p.ns,
                                   p.r, True, write_u)
@@ -148,16 +173,28 @@ def _token_root(p, q):
     return base.seg8_linear_forward(p, q, segments=seg8_contract.SEGMENTS, out_fp32=True)
 
 
-def lora_grads(x, g, u, v, s, p: LoraPrep):
-    """``(dA, dB)``: token reductions over 8 segments of M / 8 (needs M % 512 == 0)."""
+def lora_grads(x, g, u, v, s, p: LoraPrep, *, pad_to: int | None = None):
+    """``(dA, dB)``: token reductions over 8 segments of M / 8 (needs M % 512 == 0).
 
-    db_full = _token_root(g.t().contiguous(), u.t().contiguous())  # [N, U]
+    ``pad_to`` (a multiple of 512, >= M): the inputs hold M unpadded tokens, zero-padded to
+    ``pad_to`` inside the transposes (the same operands as padding first)."""
+
+    if pad_to is None:
+        def tr(t):
+            return t.t().contiguous()
+    else:
+        if pad_to < x.size(0) or pad_to % contract.TOKEN_MULTIPLE:
+            raise ValueError(f"{contract.CONTRACT_VERSION}: pad_to {pad_to} for {x.size(0)} tokens")
+
+        def tr(t):
+            return _pad64_t(t, pad_to)
+    db_full = _token_root(tr(g), tr(u))  # [N, U]
     if p.slices == 1:
         db = (db_full * s).to(torch.bfloat16)
     else:
         blocks = [db_full[i * p.ns:(i + 1) * p.ns, i * p.r:(i + 1) * p.r] for i in range(p.slices)]
         db = (torch.cat(blocks, 0) * s).to(torch.bfloat16)
-    da = _token_root(v.t().contiguous(), x.t().contiguous()).to(torch.bfloat16)
+    da = _token_root(tr(v), tr(x)).to(torch.bfloat16)
     return da, db
 
 

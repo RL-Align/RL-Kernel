@@ -148,13 +148,6 @@ def _cached(sources: tuple[Tensor, ...], build):
     return value
 
 
-def _pad_tokens(t: Tensor, mp: int) -> Tensor:
-    m = t.size(0)
-    if m == mp:
-        return t
-    return torch.nn.functional.pad(t, (0, 0, 0, mp - m))
-
-
 def _token_grads(x, g, u, v, s, p):
     """dA, dB by the contract's seg8 token reductions; tokens zero-padded to M % 512 == 0."""
 
@@ -163,8 +156,8 @@ def _token_grads(x, g, u, v, s, p):
     mult = contract.TOKEN_MULTIPLE
     m = x.size(0)
     mp = -(-m // mult) * mult
-    x, g, u, v = (_pad_tokens(t, mp) for t in (x, g, u, v))
-    return _be().lora_grads(x, g, u, v, s, p)
+    # the zero token padding happens inside the backend's operand transposes (same operands)
+    return _be().lora_grads(x, g, u, v, s, p, pad_to=mp)
 
 
 class _Seg8LoraLinear(torch.autograd.Function):
@@ -183,7 +176,8 @@ class _Seg8LoraLinear(torch.autograd.Function):
     def backward(ctx, gy):
         x, w, a, b, u = ctx.saved_tensors
         be = _be()
-        p = be.lora_prep(w, a, b, ctx.slices, backward=True)  # W^T transient (not kept)
+        # W^T transient (not kept); the forward-only operands and maps are not rebuilt
+        p = be.lora_prep(w, a, b, ctx.slices, backward=True, forward=False)
         g = gy.to(torch.bfloat16).contiguous()
         dx, v = be.lora_dx(g, ctx.scale, p, segments=_SEGMENTS)
         da, db = _token_grads(x, g, u, v, ctx.scale, p)
