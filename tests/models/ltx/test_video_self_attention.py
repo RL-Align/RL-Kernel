@@ -660,7 +660,11 @@ def _check_residual(device, site, dtype, gate_shape):
     expected = row11._widened(pinned, inputs, cotangent)
     actual = row11._run(residual, inputs, cotangent)
     _assert_in_tier("value, state, update, gate", row11._ratios(actual, expected, tier))
-    row11._assert_tier_rejects_wrong_results(expected, dtype, tier)
+    # For the gradient of a *reduction* the BF16 limit is 0.1 RMS + 0.02 |x|. The largest value is
+    # at least the RMS, so its limit is at most 12 % of it, and a factor of 1.25 always misses.
+    # 1.1 needs a value of about 1.25 RMS, but the gradient of a ``B 1 1`` gate has two values here.
+    too_large = 1.25 if gate_shape == (1, 1) else 1.1
+    row11._assert_tier_rejects_wrong_results(expected, dtype, tier, too_large)
     assert all(map(_same_bits, actual, row11._run(pinned, inputs, cotangent)))
     if samplewise:  # an audio-video sublayer, lines 311 to 320 of the same file
         residual_av = lambda s, u, g: gated_residual(s, u * g, kept, samplewise=True)  # noqa: E731
