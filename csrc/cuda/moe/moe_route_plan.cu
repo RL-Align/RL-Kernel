@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 RL-Kernel Contributors
 //
-// DSv4 MoE route plan as a counting sort (rl_engine.kernels.ops.pytorch.moe.route_plan):
-// the T * 6 (token, slot) pairs, stably sorted by expert. A stable sort's result is unique,
-// so this equals the golden's torch.sort(stable=True) exactly; all integer work.
+// DSv4 / GLM-5.4 MoE route plan as a counting sort
+// (rl_engine.kernels.ops.pytorch.moe.route_plan): the T * K (token, slot) pairs,
+// stably sorted by expert (DSv4 K=6, GLM-5.4 K=8, or any K >= 1). A stable sort's
+// result is unique, so this equals the golden's torch.sort(stable=True) exactly;
+// all integer work.
 //
 //   count:   one block per chunk of kChunk pairs: per-expert histogram -> counts[chunk][E].
 //   scan:    one block: base[chunk][e] = (pairs of experts < e) + (pairs of expert e in
 //            earlier chunks); offsets[e] for e in 0..E.
 //   scatter: one block per chunk: each pair's position = base[chunk][e] + (pairs of expert e
 //            earlier in the chunk), from per-warp counts and __match_any_sync ranks.
-//            Writes perm[pos] = pair, token[pos] = pair / 6, inv[pair] = pos.
-// No host synchronization: the launch sizes depend only on T and E.
+//            Writes perm[pos] = pair, token[pos] = pair / K, inv[pair] = pos.
+// No host synchronization: the launch sizes depend only on T, K, and E.
 
 #include <torch/extension.h>
 
@@ -20,11 +22,11 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace {
 
-constexpr int kTopK = 6;
 constexpr int kChunk = 512;  // pairs per block = threads per block
 constexpr int kWarps = kChunk / 32;
 constexpr int kMaxExperts = 1024;
@@ -85,9 +87,9 @@ __global__ void __launch_bounds__(kMaxExperts)
   }
 }
 
-template <typename Id>
+template <typename Id, int kTopK>
 __global__ void __launch_bounds__(kChunk)
-    scatter_kernel(const Id* __restrict__ ids, int64_t pairs, int experts,
+    scatter_kernel(const Id* __restrict__ ids, int64_t pairs, int experts, int top_k,
                    const int32_t* __restrict__ base, int64_t* __restrict__ perm,
                    int64_t* __restrict__ token, int64_t* __restrict__ inv) {
   extern __shared__ int32_t wcount[];  // [kWarps][experts], then exclusive prefixes
@@ -114,28 +116,31 @@ __global__ void __launch_bounds__(kChunk)
   if (valid) {
     const int64_t pos = wcount[warp * experts + key] + rank;
     perm[pos] = i;
-    token[pos] = i / kTopK;
+    token[pos] = (kTopK > 0) ? (i / kTopK) : (i / top_k);
     inv[i] = pos;
   }
 }
 
 }  // namespace
 
-// (perm int64 [P], token int64 [P], inv int64 [T, 6], offsets int32 [E + 1]).
+// (perm int64 [P], token int64 [P], inv int64 [T, K], offsets int32 [E + 1]).
 std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts) {
-  TORCH_CHECK(ids.is_cuda() && ids.dim() == 2 && ids.size(1) == kTopK && ids.is_contiguous(),
-              "moe_route_plan: ids must be contiguous CUDA [T, 6]");
+  TORCH_CHECK(ids.is_cuda() && ids.dim() == 2 && ids.size(1) >= 1 &&
+                  ids.size(1) <= std::numeric_limits<int>::max() && ids.is_contiguous(),
+              "moe_route_plan: ids must be contiguous CUDA [T, K] with 1 <= K <= INT_MAX");
   TORCH_CHECK(ids.scalar_type() == torch::kInt32 || ids.scalar_type() == torch::kInt64,
               "moe_route_plan: ids must be int32 or int64");
   TORCH_CHECK(num_experts > 0 && num_experts <= kMaxExperts,
               "moe_route_plan: 1..1024 experts supported");
   const c10::cuda::CUDAGuard guard(ids.device());
-  const int64_t t = ids.size(0), pairs = t * kTopK;
-  TORCH_CHECK(pairs < (int64_t{1} << 31), "moe_route_plan: too many pairs");
+  const int64_t t = ids.size(0);
+  const int top_k = static_cast<int>(ids.size(1));
+  TORCH_CHECK(t <= ((int64_t{1} << 31) - 1) / top_k, "moe_route_plan: too many pairs");
+  const int64_t pairs = t * top_k;
   const int experts = static_cast<int>(num_experts);
   auto i64 = ids.options().dtype(torch::kInt64);
   auto perm = torch::empty({pairs}, i64), token = torch::empty({pairs}, i64);
-  auto inv = torch::empty({t, kTopK}, i64);
+  auto inv = torch::empty({t, top_k}, i64);
   auto offsets = torch::empty({experts + 1}, ids.options().dtype(torch::kInt32));
   if (pairs == 0) {
     offsets.zero_();
@@ -147,9 +152,19 @@ std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts
   const size_t scatter_smem = sizeof(int32_t) * kWarps * experts;
   if (scatter_smem > 48 * 1024) {
     AT_DISPATCH_INDEX_TYPES(ids.scalar_type(), "moe_route_plan_attr", [&] {
-      C10_CUDA_CHECK(cudaFuncSetAttribute(scatter_kernel<index_t>,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                          static_cast<int>(scatter_smem)));
+      if (top_k == 6) {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(scatter_kernel<index_t, 6>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(scatter_smem)));
+      } else if (top_k == 8) {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(scatter_kernel<index_t, 8>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(scatter_smem)));
+      } else {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(scatter_kernel<index_t, 0>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(scatter_smem)));
+      }
     });
   }
   AT_DISPATCH_INDEX_TYPES(ids.scalar_type(), "moe_route_plan", [&] {
@@ -160,9 +175,19 @@ std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts
     scan_kernel<<<1, kMaxExperts, 0, stream>>>(base.data_ptr<int32_t>(), chunks, experts,
                                                offsets.data_ptr<int32_t>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    scatter_kernel<index_t><<<chunks, kChunk, scatter_smem, stream>>>(
-        p, pairs, experts, base.data_ptr<int32_t>(), perm.data_ptr<int64_t>(),
-        token.data_ptr<int64_t>(), inv.data_ptr<int64_t>());
+    if (top_k == 6) {
+      scatter_kernel<index_t, 6><<<chunks, kChunk, scatter_smem, stream>>>(
+          p, pairs, experts, top_k, base.data_ptr<int32_t>(), perm.data_ptr<int64_t>(),
+          token.data_ptr<int64_t>(), inv.data_ptr<int64_t>());
+    } else if (top_k == 8) {
+      scatter_kernel<index_t, 8><<<chunks, kChunk, scatter_smem, stream>>>(
+          p, pairs, experts, top_k, base.data_ptr<int32_t>(), perm.data_ptr<int64_t>(),
+          token.data_ptr<int64_t>(), inv.data_ptr<int64_t>());
+    } else {
+      scatter_kernel<index_t, 0><<<chunks, kChunk, scatter_smem, stream>>>(
+          p, pairs, experts, top_k, base.data_ptr<int32_t>(), perm.data_ptr<int64_t>(),
+          token.data_ptr<int64_t>(), inv.data_ptr<int64_t>());
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   });
   return {perm, token, inv, offsets};

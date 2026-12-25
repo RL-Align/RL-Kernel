@@ -1,24 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""DSv4 MoE route plan (golden): dispatch order, combine and the backward fan-in.
+"""DSv4 / GLM-5.4 MoE route plan (golden): dispatch order, combine and backward fan-in.
 
-From the router's ``ids`` / ``weights`` ``[T, 6]`` (slot order), the plan sorts
-the ``T * 6`` (token, slot) pairs by ``(expert, token, slot)``; ``token`` is the
-global token id, so with expert parallelism the rows an expert receives keep the
-same order whichever rank they come from. Row ``r`` of the dispatched batch is
-flat pair ``perm[r] = token * 6 + slot``; ``inv[token, slot]`` is its row. All
-plan arithmetic is integer, so it is exact.
+From the router's ``ids`` / ``weights`` ``[T, K]`` (slot order; DSv4 uses ``K=6``,
+GLM-5.4 uses ``K=8``), the plan sorts the ``T * K`` (token, slot) pairs by
+``(expert, token, slot)``; ``token`` is the global token id, so with expert
+parallelism the rows an expert receives keep the same order whichever rank they
+come from. Row ``r`` of the dispatched batch is flat pair
+``perm[r] = token * K + slot``; ``inv[token, slot]`` is its row. All plan
+arithmetic is integer, so it is exact.
 
 The routed-expert kernel (P5) multiplies each row by its route weight ``p_s``
 once (``already-weighted-per-slot-rows``, P6 policy), and a row's bytes depend
 only on that row, so where a row lands inside its expert does not change it.
 
 Combine (``combine_cuda``, ``csrc/cuda/moe/moe_slot_sum.cu``), per token,
-in FP32: the slot-0 row is copied, slots 1..5 are added in order, then the shared
-expert output is added once and the residual once, and the result is rounded to
-BF16 (RNE)::
+in FP32: the slot-0 row is copied, slots ``1..K-1`` are added in order, then
+the shared expert output is added once and the residual once, and the result is
+rounded to BF16 (RNE)::
 
-    acc = y[inv[t, 0]];  acc = acc + y[inv[t, s]]  for s = 1..5
+    acc = y[inv[t, 0]];  acc = acc + y[inv[t, s]]  for s = 1..K-1
     out = bf16((acc + shared[t]) + residual[t])
 
 Backward: the gradient of the combine is ``dy[t]`` for every row of token ``t``
@@ -35,31 +36,40 @@ import torch
 from torch import Tensor
 
 TOP_K = 6
+GLM54_TOP_K = 8
 
 
 @dataclass
 class RoutePlan:
-    perm: Tensor  # int64 [P], flat (token * 6 + slot) of each dispatched row
-    inv: Tensor  # int64 [T, 6], dispatched row of each (token, slot)
+    perm: Tensor  # int64 [P], flat (token * K + slot) of each dispatched row
+    inv: Tensor  # int64 [T, K], dispatched row of each (token, slot)
     expert_offsets: Tensor  # int32 [E + 1]
     num_tokens: int
     num_experts: int
-    token_ids: Tensor | None = None  # int64 [P], perm // 6 when a builder provides it
+    token_ids: Tensor | None = None  # int64 [P], perm // K when a builder provides it
+
+    @property
+    def top_k(self) -> int:
+        """Number of routed expert slots per token (``K``)."""
+        return int(self.inv.shape[1])
 
     @property
     def token(self) -> Tensor:
         """Source token of each dispatched row, int64 [P]."""
-        return self.token_ids if self.token_ids is not None else self.perm // TOP_K
+        return self.token_ids if self.token_ids is not None else self.perm // self.top_k
 
     @property
     def rows(self) -> int:
-        return self.num_tokens * TOP_K
+        return self.num_tokens * self.top_k
 
 
-def build_plan(ids: Tensor, num_experts: int) -> RoutePlan:
-    """Plan for ``ids`` int ``[T, 6]`` in ``[0, num_experts)`` (no host sync)."""
-    if ids.dim() != 2 or ids.shape[1] != TOP_K:
-        raise ValueError("ids must be [T, 6]")
+def build_plan(ids: Tensor, num_experts: int, *, top_k: int | None = None) -> RoutePlan:
+    """Plan for ``ids`` int ``[T, K]`` in ``[0, num_experts)`` (no host sync)."""
+    if ids.dim() != 2 or ids.shape[1] < 1:
+        raise ValueError("ids must be [T, K] with K >= 1")
+    k = int(ids.shape[1])
+    if top_k is not None and k != int(top_k):
+        raise ValueError(f"ids must be [T, {top_k}], got {tuple(ids.shape)}")
     t = ids.shape[0]
     flat = ids.reshape(-1).to(torch.int64)
     # Stable sort by expert keeps (token, slot) ascending within an expert.
@@ -68,7 +78,7 @@ def build_plan(ids: Tensor, num_experts: int) -> RoutePlan:
     offsets = torch.searchsorted(sorted_ids, bounds).to(torch.int32)
     inv = torch.empty_like(perm)
     inv[perm] = torch.arange(perm.numel(), device=ids.device)
-    return RoutePlan(perm, inv.view(t, TOP_K), offsets, t, num_experts)
+    return RoutePlan(perm, inv.view(t, k), offsets, t, num_experts)
 
 
 def dispatch(x: Tensor, weights: Tensor, plan: RoutePlan) -> tuple[Tensor, Tensor, Tensor]:
@@ -87,7 +97,7 @@ def slot_sum(
 ) -> Tensor:
     """``((sum_s rows[inv[t, s]]) + shared[t]) + residual[t]`` in FP32, slot order."""
     acc = rows.index_select(0, plan.inv[:, 0]).float()
-    for s in range(1, TOP_K):
+    for s in range(1, plan.top_k):
         acc = acc + rows.index_select(0, plan.inv[:, s]).float()
     if shared is not None:
         acc = acc + shared.float()
@@ -114,5 +124,5 @@ def dispatch_backward(dx_rows: Tensor, plan: RoutePlan, dx_shared: Tensor | None
 
 
 def weights_backward(dp_s: Tensor, plan: RoutePlan) -> Tensor:
-    """``dL/dweights`` FP32 ``[T, 6]`` from ``dL/dp_s`` ``[P]``."""
+    """``dL/dweights`` FP32 ``[T, K]`` from ``dL/dp_s`` ``[P]``."""
     return dp_s.to(torch.float32)[plan.inv]
