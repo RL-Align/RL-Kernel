@@ -228,6 +228,23 @@ def test_tensor_identity_binds_layout_dtype_shape_and_bits():
     assert not record.same_tensor(TensorRecord.capture(base, name="probe", layout="CT"))
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_capture_accepts_one_element_with_any_stride(dtype):
+    """PyTorch calls these views contiguous, but refuses to view their bytes. The pinned pipeline
+    makes the first one: ``sigma.expand(batch)`` at batch size 1."""
+    sigma, grid = torch.tensor(0.5, dtype=dtype), torch.tensor([0.0, 0.5, 1.0, 2.0], dtype=dtype)
+    for view, stride in (
+        (sigma.expand(1), (0,)),
+        (sigma.expand(1, 1, 1), (0, 0, 0)),
+        (grid[1:2:2], (2,)),
+    ):
+        assert view.stride() == stride and view.is_contiguous()
+        layout = "BTC"[: view.ndim]
+        dense = torch.full(view.shape, 0.5, dtype=dtype)
+        expected = TensorRecord.capture(dense, name="sigma", layout=layout)
+        assert TensorRecord.capture(view, name="sigma", layout=layout) == expected
+
+
 def test_scalar_has_an_empty_layout():
     """A loss or a CPS score is a 0-d tensor."""
     record = TensorRecord.capture(torch.tensor(1.0), name="loss", layout="")
