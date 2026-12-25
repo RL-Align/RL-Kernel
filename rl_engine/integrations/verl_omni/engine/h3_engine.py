@@ -109,7 +109,6 @@ class RLKernelH3Engine(BaseEngine):
     # verl-omni's own batch handling; it reads the names below from this engine.
     prepare_model_inputs = PPODiffusersFSDPEngine.prepare_model_inputs
     prepare_model_outputs = PPODiffusersFSDPEngine.prepare_model_outputs
-    postprocess_batch_func = PPODiffusersFSDPEngine.postprocess_batch_func
     _unpad_condition_rows = PPODiffusersFSDPEngine._unpad_condition_rows
     _unpad_nested_embeds = staticmethod(PPODiffusersFSDPEngine._unpad_nested_embeds)
     use_ulysses_sp = False
@@ -356,7 +355,11 @@ class RLKernelH3Engine(BaseEngine):
         for i in range(len(micro_batches)):
             passes = [results[i * steps + step][0] for step in range(steps)]
             output_lst.append({key: [out[key] for out in passes] for key in passes[0]})
-        out = self.postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
+        # It reads only static helpers from the engine, which differ between verl-omni versions.
+        upstream: Any = PPODiffusersFSDPEngine
+        out = upstream.postprocess_batch_func(
+            upstream, output_lst=output_lst, indices=indices, data=data
+        )
 
         tag = METRIC_PREFIX if forward_only else METRIC_PREFIX + "train_"
         counts = {tag + "digests_skipped": 4 * total}  # two fields x two modalities per pass
