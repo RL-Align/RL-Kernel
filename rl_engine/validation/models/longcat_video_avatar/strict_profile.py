@@ -15,8 +15,9 @@ entry (``strict_probe --propose``). A row uses it like this::
     })
 
 The record counts every operator that PyTorch dispatched and that returned. The check refuses each
-one whose name matches ``_LISTED``, unless the entry lists it with the dtypes of its inputs. It does
-not show:
+one whose name matches ``_LISTED``, unless the entry lists it with the dtypes of its inputs. A call
+that raised is recorded as ``<route>[failed]``. For a listed name it is refused, even if a second
+try succeeded. The record does not show:
 
 - Kernels that bypass the dispatcher (xFormers, FlashAttention 3, Triton). A wrong count in
   ``required`` reveals one that replaced a listed call. ``check_vendor_attention`` reads the
@@ -27,7 +28,8 @@ not show:
 - The dtype and device of operators that ``_LISTED`` leaves out, such as ``aten::mul``. The record
   has the dtypes, and the device only if no listed operator ran.
 - Which layer used which dtype, if a route is listed with more than one.
-- The parts of a TorchScript function that PyTorch has fused.
+- The parts of a TorchScript function that PyTorch has fused, and autocast that such a function or
+  another dispatch mode switches on itself.
 - Work outside the block, in another process or in another Python thread, and whether
   ``CUBLAS_WORKSPACE_CONFIG`` was set before the first CUDA call, as it must be.
 - The memory peak before a reset or a nested ``record_run`` inside the block.
@@ -404,7 +406,7 @@ def record_run(profile_id: str, component: str) -> Iterator[StrictRun]:
     """Record the operators of the block, and read ``run.record`` after it.
 
     It changes no flag, and it resets PyTorch's peak memory statistics. The flags are read at both
-    ends and at each operator, which costs about 20 us per operator.
+    ends and at each operator. In all, the recorder adds about 20 us per operator on an idle host.
     """
     _get_profile(profile_id, component)
     run = StrictRun()

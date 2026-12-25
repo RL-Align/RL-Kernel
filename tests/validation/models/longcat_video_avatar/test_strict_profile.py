@@ -543,7 +543,7 @@ def test_failed_call_does_not_count(cpu_profile, entries, failing):
     entries({"cpu": entry})
 
     def switch():
-        with contextlib.suppress(NotImplementedError):
+        with pytest.raises(NotImplementedError):  # the caller gets the error
             failing(weights())
 
     for required in ({route: 1}, {route: 0}):
@@ -551,7 +551,7 @@ def test_failed_call_does_not_count(cpu_profile, entries, failing):
             run_cpu(switch, required)
 
     def wrong_shapes():
-        with contextlib.suppress(RuntimeError):
+        with pytest.raises(RuntimeError):
             torch.mm(weights(), torch.ones(3, 3))
 
     with refused("route aten::mm[failed]"):
@@ -756,7 +756,7 @@ def test_flash_attention_route(card):
 
     def failed_call():
         wide = torch.ones(1, 8, 1, 264, device="cuda", dtype=torch.bfloat16)
-        with contextlib.suppress(RuntimeError):  # FlashAttention refuses more than 256
+        with pytest.raises(RuntimeError):  # FlashAttention refuses more than 256
             flash_attention(wide, wide, wide)
 
     for call, name in (
