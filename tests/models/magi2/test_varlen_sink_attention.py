@@ -31,6 +31,83 @@ def _cu_seqlens(lengths: list[int], device: torch.device) -> torch.Tensor:
     return torch.tensor(out, device=device, dtype=torch.int32)
 
 
+def _rms(t: torch.Tensor) -> float:
+    return float(t.float().pow(2).mean().sqrt().item())
+
+
+def _assert_bf16_grads_rms_normalized(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    sink: torch.Tensor | None,
+    cu_q: torch.Tensor,
+    cu_k: torch.Tensor,
+    grad_out: torch.Tensor,
+    *,
+    softcap: float,
+    causal: bool,
+) -> None:
+    """Check each BF16 gradient with ``dy`` scaled so its FP32 oracle gradient has RMS ~= 1."""
+    q_r0 = q.float().detach().requires_grad_(True)
+    k_r0 = k.float().detach().requires_grad_(True)
+    v_r0 = v.float().detach().requires_grad_(True)
+    s_r0 = sink.float().detach().requires_grad_(True) if sink is not None else None
+    out_r0, _ = varlen_sink_attention_reference(
+        q_r0, k_r0, v_r0, cu_q, cu_k, sink=s_r0, softcap=softcap, causal=causal
+    )
+    out_r0.backward(grad_out.float())
+
+    targets: list[tuple[str, torch.Tensor]] = [
+        ("dq", q_r0.grad),
+        ("dk", k_r0.grad),
+        ("dv", v_r0.grad),
+    ]
+    if s_r0 is not None:
+        targets.append(("dsink", s_r0.grad))
+
+    for name, ref_base in targets:
+        rms = _rms(ref_base)
+        assert rms > 0.0, f"{name} reference gradient must be non-trivial"
+        dy_scaled = (grad_out.float() / rms).to(q.dtype)
+
+        q_c = q.detach().clone().requires_grad_(True)
+        k_c = k.detach().clone().requires_grad_(True)
+        v_c = v.detach().clone().requires_grad_(True)
+        s_c = sink.detach().clone().requires_grad_(True) if sink is not None else None
+        out_c, _ = varlen_sink_attention(
+            q_c, k_c, v_c, cu_q, cu_k, sink=s_c, softcap=softcap, causal=causal
+        )
+        out_c.backward(dy_scaled)
+
+        q_r = q.float().detach().requires_grad_(True)
+        k_r = k.float().detach().requires_grad_(True)
+        v_r = v.float().detach().requires_grad_(True)
+        s_r = sink.float().detach().requires_grad_(True) if sink is not None else None
+        out_r, _ = varlen_sink_attention_reference(
+            q_r, k_r, v_r, cu_q, cu_k, sink=s_r, softcap=softcap, causal=causal
+        )
+        out_r.backward(dy_scaled.float())
+
+        got_map = {
+            "dq": q_c.grad,
+            "dk": k_c.grad,
+            "dv": v_c.grad,
+            "dsink": s_c.grad if s_c is not None else None,
+        }
+        ref_map = {
+            "dq": q_r.grad,
+            "dk": k_r.grad,
+            "dv": v_r.grad,
+            "dsink": s_r.grad if s_r is not None else None,
+        }
+        got = got_map[name]
+        ref = ref_map[name]
+        assert got is not None and ref is not None
+        if name == "dsink":
+            assert got.dtype == torch.float32
+        torch.testing.assert_close(got.float(), ref, atol=5e-2, rtol=2e-2)
+
+
 def _make_inputs(
     q_lens: list[int],
     k_lens: list[int],
@@ -140,16 +217,83 @@ def test_bf16_forward_lse_and_backward_match_fp32_oracle(
     )
     out_r.backward(grad_out.float())
 
-    # WS1 attention BF16 tier (atol=5e-2, rtol=2e-2); LSE in FP32.
+    # WS1 attention BF16 tier (atol=5e-2, rtol=2e-2); LSE is FP32 (atol=1e-4, rtol=1e-4).
     torch.testing.assert_close(res.out.float(), out_r, atol=5e-2, rtol=2e-2)
-    torch.testing.assert_close(res.lse, lse_r, atol=2e-2, rtol=1e-2)
-    torch.testing.assert_close(q_c.grad.float(), q_r.grad, atol=5e-2, rtol=2e-2)
-    torch.testing.assert_close(k_c.grad.float(), k_r.grad, atol=5e-2, rtol=2e-2)
-    torch.testing.assert_close(v_c.grad.float(), v_r.grad, atol=5e-2, rtol=2e-2)
+    torch.testing.assert_close(res.lse, lse_r, atol=1e-4, rtol=1e-4)
     if s_c is not None and s_r is not None:
         assert s_c.grad.dtype == torch.float32
         assert torch.any(s_c.grad != 0.0), "sink gradient must be non-trivial"
-        torch.testing.assert_close(s_c.grad, s_r.grad, atol=5e-2, rtol=2e-2)
+    _assert_bf16_grads_rms_normalized(
+        q, k, v, sink, cu_q, cu_k, grad_out, softcap=softcap, causal=causal
+    )
+
+
+def test_softcap_backward_exercises_tanh_derivative_near_cap() -> None:
+    """Use small softcap and large scores so 1 - tanh^2(s/c) << 1 is strongly exercised."""
+    q, k, v, sink, cu_q, cu_k, grad_out = _make_inputs(
+        [33, 47],
+        [33, 47],
+        num_heads_q=8,
+        num_heads_kv=4,
+        head_dim=64,
+        dtype=torch.float32,
+        num_sinks=1,
+        seed=314,
+    )
+    # Scale Q and K up so raw attention logits are O(3-6) against softcap=2.0 ->
+    # tanh(s / 2.0) approaches +-1 and 1 - tanh^2(s / 2.0) is far below 1.
+    q_big = q * 4.0
+    k_big = k * 4.0
+    softcap = 2.0
+
+    # Verify the test actually saturates the softcap significantly.
+    raw_scores = (
+        torch.matmul(
+            q_big[:33].permute(1, 0, 2), k_big[:33].repeat_interleave(2, dim=1).permute(1, 2, 0)
+        )
+        / 8.0
+    )
+    mean_sech2 = float((1.0 - torch.tanh(raw_scores / softcap).pow(2)).mean().item())
+    assert (
+        mean_sech2 < 0.75
+    ), f"expected strong softcap saturation, got mean sech^2={mean_sech2:.3f}"
+
+    # FP32 exact check.
+    q_c = q_big.clone().requires_grad_(True)
+    k_c = k_big.clone().requires_grad_(True)
+    v_c = v.clone().requires_grad_(True)
+    s_c = sink.clone().requires_grad_(True)
+    out_c, lse_c = varlen_sink_attention(q_c, k_c, v_c, cu_q, cu_k, sink=s_c, softcap=softcap)
+    out_c.backward(grad_out)
+
+    q_r = q_big.clone().requires_grad_(True)
+    k_r = k_big.clone().requires_grad_(True)
+    v_r = v.clone().requires_grad_(True)
+    s_r = sink.clone().requires_grad_(True)
+    out_r, lse_r = varlen_sink_attention_reference(
+        q_r, k_r, v_r, cu_q, cu_k, sink=s_r, softcap=softcap
+    )
+    out_r.backward(grad_out)
+
+    torch.testing.assert_close(out_c, out_r, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(lse_c, lse_r, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(q_c.grad, q_r.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(k_c.grad, k_r.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(v_c.grad, v_r.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(s_c.grad, s_r.grad, atol=1e-4, rtol=1e-4)
+
+    # BF16 RMS-normalized gradient check with the same saturated softcap.
+    _assert_bf16_grads_rms_normalized(
+        q_big.to(torch.bfloat16),
+        k_big.to(torch.bfloat16),
+        v.to(torch.bfloat16),
+        sink,
+        cu_q,
+        cu_k,
+        grad_out.to(torch.bfloat16),
+        softcap=softcap,
+        causal=False,
+    )
 
 
 def test_fp32_exact_ieee_matches_fp32_oracle_tightly() -> None:
@@ -230,11 +374,10 @@ def test_empty_segment_boundaries_and_asymmetric_zero_key_or_query() -> None:
     out_r, lse_r = varlen_sink_attention_reference(q_r, k_r, v_r, cu_q, cu_k, sink=s_r)
     out_r.backward(grad_out.float())
     torch.testing.assert_close(out_c.float(), out_r, atol=5e-2, rtol=2e-2)
-    torch.testing.assert_close(lse_c, lse_r, atol=2e-2, rtol=1e-2)
-    torch.testing.assert_close(q_c.grad.float(), q_r.grad, atol=5e-2, rtol=2e-2)
-    torch.testing.assert_close(k_c.grad.float(), k_r.grad, atol=5e-2, rtol=2e-2)
-    torch.testing.assert_close(v_c.grad.float(), v_r.grad, atol=5e-2, rtol=2e-2)
-    torch.testing.assert_close(s_c.grad, s_r.grad, atol=5e-2, rtol=2e-2)
+    torch.testing.assert_close(lse_c, lse_r, atol=1e-4, rtol=1e-4)
+    _assert_bf16_grads_rms_normalized(
+        q, k, v, sink, cu_q, cu_k, grad_out, softcap=0.0, causal=False
+    )
 
     # All-empty batch must work cleanly without error.
     dev = q.device
@@ -355,4 +498,36 @@ def test_input_validation_rejects_bad_cu_seqlens_and_sinks() -> None:
     with pytest.raises(ValueError, match="float32"):
         varlen_sink_attention(q, k, v, cu_q, cu_k, sink=sink.bfloat16())
     with pytest.raises(ValueError, match="softcap"):
-        varlen_sink_attention(q, k, v, cu_q, cu_k, sink=sink, softcap=-1.0)
+        varlen_sink_attention(q, k, v, cu_q, cu_k, sink=sink, softcap=float("nan"))
+
+    # Any softcap <= 0 (notably -1.0 from magi2_config.py) means "off" and matches softcap=0.0.
+    for off_cap in (-1.0, -30.0):
+        q0 = q.clone().requires_grad_(True)
+        k0 = k.clone().requires_grad_(True)
+        v0 = v.clone().requires_grad_(True)
+        s0 = sink.clone().requires_grad_(True)
+        o0, l0 = varlen_sink_attention(q0, k0, v0, cu_q, cu_k, sink=s0, softcap=0.0)
+        dy = torch.ones_like(o0)
+        o0.backward(dy)
+
+        q1 = q.clone().requires_grad_(True)
+        k1 = k.clone().requires_grad_(True)
+        v1 = v.clone().requires_grad_(True)
+        s1 = sink.clone().requires_grad_(True)
+        o1, l1 = varlen_sink_attention(q1, k1, v1, cu_q, cu_k, sink=s1, softcap=off_cap)
+        o1.backward(dy)
+
+        assert torch.equal(o0, o1)
+        assert torch.equal(l0, l1)
+        assert torch.equal(q0.grad, q1.grad)
+        assert torch.equal(k0.grad, k1.grad)
+        assert torch.equal(v0.grad, v1.grad)
+        assert torch.equal(s0.grad, s1.grad)
+        o_ref0, l_ref0 = varlen_sink_attention_reference(
+            q, k, v, cu_q, cu_k, sink=sink, softcap=0.0
+        )
+        o_ref1, l_ref1 = varlen_sink_attention_reference(
+            q, k, v, cu_q, cu_k, sink=sink, softcap=off_cap
+        )
+        assert torch.equal(o_ref0, o_ref1)
+        assert torch.equal(l_ref0, l_ref1)
