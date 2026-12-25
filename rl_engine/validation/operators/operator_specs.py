@@ -22,6 +22,8 @@ class OperatorSpec:
     gold_method: str
     candidate_paths: dict[str, str]
     grad_input_names: tuple[str, ...] = ()
+    grad_output_mode: str = "unit"
+    gold_grad_dtype: torch.dtype | None = None
 
 
 def _load_object(path: str) -> Any:
@@ -84,6 +86,21 @@ OP_SPECS = {
             ),
         },
         grad_input_names=("q", "k", "v"),
+    ),
+    "gen_joint_attention": OperatorSpec(
+        name="gen_joint_attention",
+        op_class="attention",
+        gold_path="rl_engine.reference.attention.gen_joint_attention.GenJointAttentionFP64Op",
+        gold_method="forward",
+        candidate_paths={
+            "cuda": "rl_engine.backends.cuda.attention.gen_joint_attention.GenJointAttentionOp",
+            "cuda-sm90": (
+                "rl_engine.backends.cuda.attention.gen_joint_attention.GenJointAttentionSm90Op"
+            ),
+        },
+        grad_input_names=("q", "k", "v"),
+        grad_output_mode="token_mean",
+        gold_grad_dtype=torch.float64,
     ),
     # GRPO decode: every G group attends over one shared K/V sequence
     # ([B, Skv, D] instead of [B, Hkv, Skv, D]). Forward-only (no backward),
@@ -365,6 +382,8 @@ def make_operator_case(
         inputs=make_operator_inputs(args.op, args, dtype, device),
         gold_fn=gold_fn,
         grad_input_names=spec.grad_input_names,
+        grad_output_mode=spec.grad_output_mode,
+        gold_grad_dtype=spec.gold_grad_dtype,
     )
 
 
