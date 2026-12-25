@@ -14,20 +14,26 @@ entry (``strict_probe --propose``). A row uses it like this::
         "flash_attn::_flash_attn_backward[deterministic]": 3,
     })
 
-The record counts every operator that PyTorch dispatched. The check refuses each operator that has
-a choice of kernels, or that comes from outside ``aten``, unless the entry lists it with the
-dtypes of its inputs. It does not show:
+The record counts every operator that PyTorch dispatched and that returned. The check refuses each
+one whose name matches ``_LISTED``, unless the entry lists it with the dtypes of its inputs. It does
+not show:
 
 - Kernels that bypass the dispatcher (xFormers, FlashAttention 3, Triton). A wrong count in
   ``required`` reveals one that replaced a listed call. ``check_vendor_attention`` reads the
   switches of the pinned model.
+- Attention made of other operators: ``required={}`` states only that no FlashAttention route ran.
 - The mode of a backward that did not run: FlashAttention's forward does not carry the
   ``deterministic`` argument. Its other arguments, such as dropout and scale, are not checked.
-- The dtypes of other operators, such as ``aten::mul``. They are recorded and never refused.
-- Work outside the block or in another process, and whether ``CUBLAS_WORKSPACE_CONFIG`` was set
-  before the first CUDA call, as it must be.
+- The dtype and device of operators that ``_LISTED`` leaves out, such as ``aten::mul``. The record
+  has the dtypes, and the device only if no listed operator ran.
 - Which layer used which dtype, if a route is listed with more than one.
+- The parts of a TorchScript function that PyTorch has fused.
+- Work outside the block, in another process or in another Python thread, and whether
+  ``CUBLAS_WORKSPACE_CONFIG`` was set before the first CUDA call, as it must be.
+- The memory peak before a reset or a nested ``record_run`` inside the block.
 - That the values are correct.
+
+The probe must run every route of ``dit``. Add a component for others, such as collectives.
 
 Move inputs to the GPU before the block and take timings outside it. The recorder and the flags
 are ported from ``rl_engine/models/ltx/strict_profile.py`` (#1382).
@@ -51,7 +57,6 @@ from typing import Any
 import torch
 from torch._C import DispatchKey
 from torch._dynamo import eval_frame
-from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from rl_engine.validation.cross_config._execution import canonical_fingerprint
@@ -60,7 +65,7 @@ from rl_engine.validation.cross_config.schema import SerializableModel
 
 PROFILES = Path(__file__).with_name("strict_profiles.json")
 # The same for every card, so an entry cannot weaken them. The pinned demo keeps PyTorch's defaults,
-# except for cudnn.benchmark, which it turns on.
+# except for cudnn.benchmark with --compile_vae. Without cuDNN, aten::convolution has another kernel.
 STRICT_FLAGS: dict[str, Any] = {
     "tf32": False,
     "cudnn_tf32": False,
@@ -68,6 +73,7 @@ STRICT_FLAGS: dict[str, Any] = {
     "bf16_reduced_precision_reduction": False,
     "deterministic": True,
     "deterministic_warn_only": False,
+    "cudnn_enabled": True,
     "cudnn_deterministic": True,
     "cudnn_benchmark": False,
     "cublas_workspace_config": ":4096:8",
@@ -76,14 +82,15 @@ _MATMUL, _CUDNN = torch.backends.cuda.matmul, torch.backends.cudnn
 _FLAG_ATTRIBUTES: dict[str, tuple[Any, str]] = {
     "cudnn_tf32": (_CUDNN, "allow_tf32"),
     "bf16_reduced_precision_reduction": (_MATMUL, "allow_bf16_reduced_precision_reduction"),
+    "cudnn_enabled": (_CUDNN, "enabled"),
     "cudnn_deterministic": (_CUDNN, "deterministic"),
     "cudnn_benchmark": (_CUDNN, "benchmark"),
 }
-# Operators that an entry must list: matrix products, attention, convolutions, normalizations, and
-# everything outside aten except the markers of torch.profiler.
+# The names that an entry must list. They cover the usual matrix products, attention, convolutions and
+# normalizations, a failed call of one, and all outside aten except the markers of torch.profiler.
 _LISTED = re.compile(
     r"(?!aten::|profiler::)|aten::(_softmax|v?dot|.*(mm|mv|_addmm_activation|mkldnn_linear)"
-    r"|.*(attention|convolution|(layer|rms|batch|group|instance)_norm).*)$"
+    r"|.*(attention|convolution|(layer|rms|batch|group|instance)_norm).*)(\[failed\])?$"
 )
 _SIZES = ("peak_allocated_gib", "peak_reserved_gib", "total_gib")
 
@@ -318,19 +325,6 @@ def _in_compiled_call() -> bool:
     )
 
 
-class _AutocastWatch(TorchFunctionMode):
-    """Records autocast around each PyTorch call. Inside an operator it always reads as off."""
-
-    def __init__(self, seen: set[Any]) -> None:
-        super().__init__()
-        self._seen = seen
-
-    def __torch_function__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
-        dtype = str(torch.get_autocast_dtype("cuda")).removeprefix("torch.")
-        self._seen.add(dtype if torch.is_autocast_enabled("cuda") else "none")
-        return func(*args, **(kwargs or {}))
-
-
 class StrictRun(TorchDispatchMode):
     """Collects the operators of a run. Create it with ``record_run``."""
 
@@ -354,6 +348,12 @@ class StrictRun(TorchDispatchMode):
 
     def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
         kwargs = kwargs or {}
+        self._observe_flags()
+        self._flags["torch_compile"].add(_in_compiled_call())
+        with torch._C._RestorePythonTLSSnapshot():  # inside an operator, autocast reads as off
+            autocast = torch.is_autocast_enabled("cuda")
+        dtype = str(torch.get_autocast_dtype("cuda")).removeprefix("torch.")
+        self._flags["autocast"].add(dtype if autocast else "none")
         composite, *kernels = map(
             func.has_kernel_for_dispatch_key,
             (DispatchKey.CompositeImplicitAutograd, DispatchKey.CUDA, DispatchKey.CPU),
@@ -367,15 +367,17 @@ class StrictRun(TorchDispatchMode):
             route += "[deterministic]" if named["deterministic"] else "[nondeterministic]"
         tensors = list(_tensors(named.values()))
         dtypes = {str(x.dtype).removeprefix("torch.") for x in tensors if x.is_floating_point()}
-        listed = bool(_LISTED.match(route))
-        self._routes[route] += 1
         self._dtypes[route].add("+".join(sorted(dtypes)))
         # Like PyTorch, treat a CPU scalar as a number without a device.
+        listed = bool(_LISTED.match(route))
         self._devices[listed] |= {x.device for x in tensors if x.dim() or x.is_cuda}
-        self._flags["torch_compile"].add(_in_compiled_call())
-        if listed:
-            self._observe_flags()
-        return func(*args, **kwargs)
+        try:
+            output = func(*args, **kwargs)
+        except Exception:
+            self._routes[f"{route}[failed]"] += 1
+            raise
+        self._routes[route] += 1
+        return output
 
     def _finish(self, profile_id: str, component: str) -> None:
         self._observe_flags()
@@ -402,14 +404,13 @@ def record_run(profile_id: str, component: str) -> Iterator[StrictRun]:
     """Record the operators of the block, and read ``run.record`` after it.
 
     It changes no flag, and it resets PyTorch's peak memory statistics. The flags are read at both
-    ends and at each listed operator.
+    ends and at each operator, which costs about 20 us per operator.
     """
     _get_profile(profile_id, component)
     run = StrictRun()
     run._observe_flags()
-    run._flags["autocast"].add("none")
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
-    with _AutocastWatch(run._flags["autocast"]), run:
+    with run:
         yield run
     run._finish(profile_id, component)

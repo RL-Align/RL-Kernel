@@ -133,6 +133,7 @@ def test_wrong_inputs_are_rejected():
         ((q.float(), k, v), "q must be"),
         ((q, k.float(), v), "k must be"),
         ((q, k, v.half()), "v must be"),
+        ((q, k.to("meta"), v), "k must be bfloat16 on cpu"),
         ((q[0], k[0], v[0]), "4 dimensions"),
         ((q, k, v[:, :4]), "one shape"),
         ((q, k[:1], v[:1]), "batch"),

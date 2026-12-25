@@ -5,6 +5,7 @@
 The CPU tests use a stand-in profile. The GPU tests run on every card with an entry.
 """
 
+import contextlib
 import dataclasses
 import importlib.metadata
 import json
@@ -60,6 +61,7 @@ FLAGS = {
     "bf16_reduced_precision_reduction": False,
     "deterministic": True,
     "deterministic_warn_only": False,
+    "cudnn_enabled": True,
     "cudnn_deterministic": True,
     "cudnn_benchmark": False,
     "cublas_workspace_config": ":4096:8",
@@ -91,7 +93,7 @@ def test_registered_profile():
         "cuda_version": "12.8",
         "flash_attn_version": "2.7.4.post1",
     }
-    assert profile["components"] == {"dit": DIT}
+    assert profile["components"]["dit"] == DIT
     assert [row["rank"] for row in profile["memory"]] == [0]
 
 
@@ -374,6 +376,23 @@ def test_recorder_counts_routes_and_dtypes(cpu_profile):
     assert record.dtypes["aten::mm"] == ["bfloat16", "float32"]
     assert record.flags == {**FLAGS, "autocast": "none", "torch_compile": False}
     assert record.routes["aten::sum"] == 1
+
+
+def test_recorder_reads_every_tensor_argument(cpu_profile):
+    def call():
+        torch.cat([weights(), weights(torch.float64)])  # a list
+        torch.add(weights(), weights(), out=weights(torch.float64))  # a keyword
+        torch.mm(weights(), weights())
+
+    record = run_cpu(call)
+    assert record.dtypes["aten::cat"] == record.dtypes["aten::add"] == ["float32+float64"]
+
+
+def test_each_run_has_its_own_id(cpu_profile):
+    def call():
+        torch.mm(weights(), weights())
+
+    record = run_cpu(call)
     assert run_cpu(call).run_id != record.run_id
 
 
@@ -412,11 +431,17 @@ def test_compiled_backward_is_refused(cpu_profile):
         run_cpu(output.sum().backward)
 
 
+def test_function_excluded_from_compiling_passes(cpu_profile):
+    run_cpu(torch.compiler.disable(lambda: torch.mm(weights(), weights())))
+
+
 def test_listed_operators_decide_the_device(cpu_profile):
     elsewhere = torch.ones(3, device="meta")
     run_cpu(lambda: (elsewhere + 1, torch.mm(weights(), weights())))
     with refused("identity.device_kind is 'meta'"):
         run_cpu(lambda: elsewhere + 1)
+    with refused("identity.device_kind is 'meta'"):  # a CPU scalar is only a number
+        run_cpu(lambda: elsewhere * torch.tensor(2.0))
 
 
 def test_recorder_sees_inside_composite_operators(cpu_profile):
@@ -447,6 +472,18 @@ def standin():
     library._destroy()
 
 
+@pytest.fixture
+def failing():
+    def fail(x):
+        raise NotImplementedError
+
+    library = torch.library.Library("longcat_failing", "DEF")
+    library.define("kernel(Tensor x) -> Tensor")
+    library.impl("kernel", fail, "CompositeExplicitAutograd")
+    yield torch.ops.longcat_failing.kernel
+    library._destroy()
+
+
 def test_deterministic_argument_is_part_of_the_route(cpu_profile, entries, standin):
     route = "longcat_standin::kernel[deterministic]"
     entry = json.loads(strict_profile.PROFILES.read_text())["cpu"]
@@ -459,18 +496,119 @@ def test_deterministic_argument_is_part_of_the_route(cpu_profile, entries, stand
 
 
 def test_flag_changed_inside_the_run(cpu_profile):
-    def flip_and_restore():
+    def around(operator):
         torch.backends.cudnn.allow_tf32 = True
-        torch.mm(weights(), weights())
+        operator()
         torch.backends.cudnn.allow_tf32 = False
 
     def flip_at_the_end():
         torch.mm(weights(), weights())
         torch.use_deterministic_algorithms(False)
 
-    for call, name in ((flip_and_restore, "cudnn_tf32"), (flip_at_the_end, "deterministic")):
+    for call, name in (
+        (lambda: around(lambda: torch.mm(weights(), weights())), "cudnn_tf32"),
+        (lambda: around(lambda: weights().index_add_(0, torch.arange(4), weights())), "cudnn_tf32"),
+        (flip_at_the_end, "deterministic"),
+    ):
         with refused(f"flags.{name} is 'False+True'"):
             run_cpu(call)
+    with strict_environment("cpu"):
+        torch.backends.cudnn.benchmark = True
+        with record_run("cpu", "dit") as run:  # wrong at the start, before any operator
+            torch.backends.cudnn.benchmark = False
+            torch.mm(weights(), weights())
+    with refused("flags.cudnn_benchmark is 'False+True'"):
+        check_strict_run(run.record, "cpu", "dit", required={})
+
+
+def test_cudnn_switched_off(cpu_profile):
+    """Another kernel then runs under the same operator name."""
+    before = torch.backends.cudnn.enabled
+    try:
+        torch.backends.cudnn.enabled = False
+        with record_run("cpu", "dit") as run:
+            torch.mm(weights(), weights())
+        assert run.record.flags["cudnn_enabled"] is False
+        run_cpu(lambda: torch.mm(weights(), weights()))  # strict_environment switches it on
+        assert torch.backends.cudnn.enabled is False
+    finally:
+        torch.backends.cudnn.enabled = before
+
+
+def test_failed_call_does_not_count(cpu_profile, entries, failing):
+    """A caller that catches the error may have used a kernel that leaves no trace."""
+    route = "longcat_failing::kernel"
+    entry = json.loads(strict_profile.PROFILES.read_text())["cpu"]
+    entry["components"]["dit"][route] = ["float32"]
+    entries({"cpu": entry})
+
+    def switch():
+        with contextlib.suppress(NotImplementedError):
+            failing(weights())
+
+    for required in ({route: 1}, {route: 0}):
+        with refused(f"route {route}[failed]"):
+            run_cpu(switch, required)
+
+    def wrong_shapes():
+        with contextlib.suppress(RuntimeError):
+            torch.mm(weights(), torch.ones(3, 3))
+
+    with refused("route aten::mm[failed]"):
+        run_cpu(wrong_shapes)
+
+
+@contextlib.contextmanager
+def cuda_autocast(dtype):
+    """What ``torch.autocast("cuda")`` sets, also on a machine without CUDA."""
+    before = torch.get_autocast_dtype("cuda")
+    torch.set_autocast_enabled("cuda", True)
+    torch.set_autocast_dtype("cuda", dtype)
+    try:
+        yield
+    finally:
+        torch.set_autocast_enabled("cuda", False)
+        torch.set_autocast_dtype("cuda", before)
+
+
+class AutocastBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        return x * 2
+
+    @staticmethod
+    def backward(ctx, gradient):
+        with cuda_autocast(torch.bfloat16):
+            return torch.mm(gradient, gradient)
+
+
+@torch.jit.script
+def scripted(x):
+    return torch.mm(x, x)
+
+
+def test_autocast_is_seen_at_each_operator(cpu_profile):
+    def without_torch_function():
+        with torch._C.DisableTorchFunction():
+            torch.mm(weights(), weights())
+
+    @torch.inference_mode()
+    def composite():
+        F.linear(weights(), weights())
+
+    for call in (
+        without_torch_function,
+        composite,
+        lambda: scripted(weights()),
+        lambda: torch.ops.aten.mm(weights(), weights()),
+    ):
+        with refused("flags.autocast is 'bfloat16'"), cuda_autocast(torch.bfloat16):
+            run_cpu(call)
+        with cuda_autocast(torch.float32):
+            assert run_cpu(call).flags["autocast"] == "float32"
+    x = weights().requires_grad_()
+    with refused("flags.autocast is 'bfloat16+none'"):
+        run_cpu(lambda: AutocastBackward.apply(x).sum().backward())
 
 
 def test_failed_or_running_block_has_no_record(cpu_profile):
@@ -615,7 +753,14 @@ def test_flash_attention_route(card):
         lambda: backward(flash_attention_varlen(*packed, [96], [32])),
         {VARLEN: 1, VARLEN_BACKWARD: 1},
     )
+
+    def failed_call():
+        wide = torch.ones(1, 8, 1, 264, device="cuda", dtype=torch.bfloat16)
+        with contextlib.suppress(RuntimeError):  # FlashAttention refuses more than 256
+            flash_attention(wide, wide, wide)
+
     for call, name in (
+        (failed_call, "_flash_attn_forward[failed]"),
         (
             lambda: backward(flash_attn.flash_attn_func(q, k, v)),
             "_flash_attn_backward[nondeterministic]",
@@ -635,9 +780,22 @@ def test_autocast_around_the_run(card):
         with torch.autocast("cuda", dtype=dtype):
             torch.mm(x, weight)
 
-    assert run_card(card, lambda: call(torch.float32), {}).flags["autocast"] == "float32+none"
-    with refused("flags.autocast is 'bfloat16+none'"):
+    assert run_card(card, lambda: call(torch.float32), {}).flags["autocast"] == "float32"
+    with refused("flags.autocast is 'bfloat16'"):
         run_card(card, lambda: call(torch.bfloat16), {})
+
+
+def test_flag_around_a_nondeterministic_operator(card):
+    x, index = torch.randn(64, 64, device="cuda"), torch.zeros(64, dtype=torch.int64, device="cuda")
+
+    def call():
+        torch.mm(x, x)
+        torch.use_deterministic_algorithms(False)
+        torch.zeros(4, 64, device="cuda").index_add_(0, index, x)
+        torch.use_deterministic_algorithms(True)
+
+    with refused("flags.deterministic is 'False+True'"):
+        run_card(card, call, {})
 
 
 def test_tensor_on_the_cpu(card):
