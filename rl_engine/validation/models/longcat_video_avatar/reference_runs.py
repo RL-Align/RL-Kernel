@@ -162,10 +162,10 @@ def fp32_attention(
 
     It takes the arguments that the pinned code passes, and no others. Queries are handled in
     chunks, and the backward computes the scores again, because a full-size call would keep
-    160 GiB of them. On our RTX PRO 6000 Blackwell with torch 2.7.1 such a call peaked at 6.8 GiB,
-    and at 13.7 GiB with the backward, inputs included. PyTorch's memory-efficient kernel is no
-    replacement: there, at the DiT's 128 values per head, its FP32 output was about 5 % away from
-    FP64 in relative L2 and did not repeat.
+    160 GiB of them. On our RTX PRO 6000 Blackwell with torch 2.7.1 such a call peaked at about
+    7 GiB, and at about 14 GiB with the backward, inputs included. PyTorch's memory-efficient
+    kernel is no replacement: there, at the DiT's 128 values per head, its FP32 output was about
+    5 % away from FP64 in relative L2 and did not repeat.
     """
     if any(x.dtype != torch.float32 for x in (q, k, v)):
         raise ValueError(f"expected float32, got {q.dtype}, {k.dtype} and {v.dtype}")
