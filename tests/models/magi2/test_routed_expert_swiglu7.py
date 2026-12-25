@@ -197,6 +197,16 @@ def test_routed_experts_real_shape_ws1_accuracy_and_empty_experts() -> None:
         assert torch.count_nonzero(wug.grad[empty_e]).item() == 0
         assert torch.count_nonzero(wdg.grad[empty_e]).item() == 0
 
+    # Repeated backward calls must produce bit-identical dx (guards B200 Triton pipelining bug).
+    ref_dx_bits = _bits(xg.grad.detach()).clone()
+    for _ in range(7):
+        xr_det = x0.detach().clone().requires_grad_(True)
+        wgr_det = wg0.detach().clone().requires_grad_(True)
+        wur_det = wu0.detach().clone().requires_grad_(True)
+        wdr_det = wd0.detach().clone().requires_grad_(True)
+        re_ops.magi2_routed_expert_swiglu7(xr_det, offs, wgr_det, wur_det, wdr_det).backward(dy)
+        assert torch.equal(_bits(xr_det.grad.detach()), ref_dx_bits)
+
     # Zero-routed fast path returns empty output with zero parameter grads.
     x_e = torch.empty(
         (0, MAGI2_EXPERT_HIDDEN), device="cuda", dtype=torch.bfloat16, requires_grad=True
