@@ -36,6 +36,12 @@ sys.argv = ["train.py", *argv, *json.loads(sys.argv[4])]
 from miles.utils.arguments import parse_args
 args = parse_args()
 import sitecustomize
+def g(name):
+    for ns in (args, getattr(args, "backend", None)):
+        v = getattr(ns, name, None) if ns is not None else None
+        if v is not None:
+            return v
+    return None
 print("RESULT " + json.dumps(dict(
     applied=sorted(sitecustomize.APPLIED),
     targets=list(args.lora_adapter_targets),
@@ -43,6 +49,16 @@ print("RESULT " + json.dumps(dict(
     tis=str(args.custom_tis_function_path),
     mismatch=args.get_mismatch_metrics,
     transfer=args.update_weight_transfer_mode,
+    actor_gpus=g('actor_num_gpus_per_node'),
+    actor_nodes=g('actor_num_nodes'),
+    rollout_gpus=g('rollout_num_gpus'),
+    engine_gpus=g('rollout_num_gpus_per_engine'),
+    colocate=bool(g('colocate')),
+    tp=g('tensor_model_parallel_size'),
+    mbs=g('micro_batch_size'),
+    seq=g('seq_length'),
+    steps_per_rollout=g('num_steps_per_rollout'),
+    argv=argv,
 )))
 """
 
@@ -110,6 +126,29 @@ def test_golden_argv_parses_with_the_real_parser():
     assert "miles.backends.torchtitan_utils.arguments" in res["applied"]
 
 
+def test_golden_argv_8x_parses_with_the_real_parser():
+    """Plan item 23 8x layout (4 strict SGLang TP1 engines + TorchTitan FSDP2 DP4, disaggregated) through
+    the real Miles 95d7d277 parser and the strict argument guards (DP even split included)."""
+    import yaml
+
+    cfg = yaml.safe_load((ROOT / "configs/integrations/orchestrators/miles/muse_glimmer_8x_disagg.yaml").read_text())
+    proc = _parse(overrides=cfg)
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    res = _result(proc)
+    assert (res["actor_nodes"], res["actor_gpus"], res["rollout_gpus"], res["engine_gpus"]) == (1, 4, 4, 1)
+    assert res["colocate"] is False and res["transfer"] == "broadcast" and res["gbs"] == 64
+    argv = res["argv"]
+    pairs = dict(zip(argv[::1], argv[1::1]))
+    assert pairs["--tensor-model-parallel-size"] == "1" and pairs["--micro-batch-size"] == "1"
+    assert pairs["--num-steps-per-rollout"] == "1" and pairs["--seq-length"] == "16384"
+    # parsed values the TrainerConfig namespaces expose at top level (None = nested; argv checked above)
+    assert res["tp"] in (None, 1) and res["mbs"] in (None, 1) and res["seq"] in (None, 16384)
+    assert "rl_engine.integrations.orchestrators.miles.gate.exact_gate" in res["tis"]
+    out = os.environ.get("RLK_GOLDEN_8X_OUT")
+    if out:
+        Path(out).write_text(json.dumps(res["argv"], indent=1) + "\n")
+
+
 @pytest.mark.parametrize(
     "extra,match",
     [
@@ -117,6 +156,7 @@ def test_golden_argv_parses_with_the_real_parser():
         (["--entropy-coef", "0.01"], "entropy-coef 0"),
         (["--rollout-temperature", "0.7"], "temperature"),
         (["--rollout-num-gpus-per-engine", "2"], r"TP>1 not yet qualified \(milestone TP-F\)"),
+        (["--actor-num-gpus-per-node", "3"], "splits evenly over DP 3"),
         (["--titan-model-name", "muse_glimmer"], "qwen3"),
         (["--target-modules", "gate_proj,up_proj"], "attention output gate|fully qualified"),
         (["--no-such-flag"], "unrecognized|no-such-flag"),

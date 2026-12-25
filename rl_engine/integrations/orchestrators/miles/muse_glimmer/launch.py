@@ -651,7 +651,8 @@ def _one_update_steps(out: Path, *, steps: int, dp: int, microbatches: int) -> d
         ok, detail = fbi.check_step(by_rank, world_size=dp)
         if not ok:
             problems.append(f"step {k - 1}: weight identity {'missing' if ok is None else 'FAIL'}: {json.dumps(detail)[:240]}")
-            continue
+            if ok is None:
+                continue
         opt = {r: (rec.get("n") or {}).get("opt_pre", 0) for r, rec in by_rank.items()}
         fwd = {r: (rec.get("n") or {}).get("fwd", 0) for r, rec in by_rank.items()}
         if any(v != 1 for v in opt.values()):

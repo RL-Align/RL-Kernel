@@ -580,3 +580,12 @@ def test_weight_guard_report_required(tmp_path):
     rows = [json.loads(x) for x in f.read_text().splitlines()]
     f.write_text("".join(json.dumps({k: v for k, v in r.items() if k != "weight_guard"}) + "\n" for r in rows))
     assert launch.report_run(run)["status"] == "FAIL"
+
+
+def test_8x_recipe_argv_equals_the_golden_file():
+    """golden_8x_argv.json = the 8x train.py argv (contract_miles.py parses the same argv with the real Miles
+    95d7d277 parser). A change to the recipe or the 8x config must update both on purpose."""
+    golden = json.loads((Path(__file__).with_name("golden_8x_argv.json")).read_text())
+    argv = recipe.miles_argv(recipe.load_config(str(CFG_8X)), model="<MODEL>", data="<DATA>",
+                             reward_fn="reward_fn.miles_reward", steps=20, out="<OUT>")
+    assert argv == golden
