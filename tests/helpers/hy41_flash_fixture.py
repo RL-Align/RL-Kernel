@@ -272,11 +272,14 @@ def write_checkpoint(out_dir, *, vl: bool = False, seed: int = 0) -> pathlib.Pat
     return root
 
 
-def target_groups() -> dict[str, list[str]]:
-    """Each supported target on its own: a label and the checkpoint modules it covers."""
-    layout = FlashLoraLayout.from_config(TEXT_CONFIG)
+def target_groups(config=TEXT_CONFIG, layers=None) -> dict[str, list[str]]:
+    """Each supported target on its own: a label and the checkpoint modules it covers, in all
+    layers or in ``layers``."""
+    layout = FlashLoraLayout.from_config(config)
     groups: dict[str, list[str]] = {}
-    for i, kind in enumerate(TEXT_CONFIG["layer_types"]):
+    for i, kind in enumerate(config["layer_types"]):
+        if layers is not None and i not in layers:
+            continue
         attention = "window" if kind == "sliding_attention" else "sparse"
         for target in layout.layer_targets(i):
             part, *middle, leaf = target.name.split(".")[3:]
@@ -293,11 +296,14 @@ def target_groups() -> dict[str, list[str]]:
 
 
 def adapter_tensors(
-    names, *, rank: int = 4, seed: int = 1, gain: float = 1.0
+    names, *, rank: int = 4, seed: int = 1, gain: float = 1.0, config=TEXT_CONFIG, scales=None
 ) -> dict[str, torch.Tensor]:
     """LoRA A/B for ``names``; ``gain=0`` gives a zero B. Experts need all three projections of
-    all experts, so an adapted expert's other projections are added with a zero B."""
-    layout = FlashLoraLayout.from_config(TEXT_CONFIG)
+    all experts, so an adapted expert's other projections are added with a zero B.
+
+    With ``gain=1`` the entries of ``B A`` are as large as the fixture's weights;
+    ``scales`` gives a further factor per module name, for other weights."""
+    layout = FlashLoraLayout.from_config(config)
     known = layout.targets()
     active, every = set(names), dict.fromkeys(names)
     for module in dict.fromkeys(known[n].module for n in names if known[n].expert is not None):
@@ -307,17 +313,17 @@ def adapter_tensors(
     for name in every:
         t = known[name]
         a = _random(f"{name}.A", (rank, t.in_features), t.in_features**-0.5, seed, torch.float32)
-        scale = gain if name in active else 0.0
+        scale = gain * (scales[name] if scales else 1.0) if name in active else 0.0
         b = _random(f"{name}.B", (t.out_features, rank), rank**-0.5, seed, torch.float32) * scale
         tensors[f"base_model.model.{name}.lora_A.weight"] = a.contiguous()
         tensors[f"base_model.model.{name}.lora_B.weight"] = b.contiguous()
     return tensors
 
 
-def write_adapter(out_dir, names, *, rank: int = 4, seed: int = 1, gain: float = 1.0):
+def write_adapter(out_dir, names, *, rank: int = 4, **kwargs):
     root = pathlib.Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
-    tensors = adapter_tensors(names, rank=rank, seed=seed, gain=gain)
+    tensors = adapter_tensors(names, rank=rank, **kwargs)
     leaves = sorted({k.split(".")[-3] for k in tensors})
     config = dict(
         peft_type="LORA",
@@ -330,6 +336,32 @@ def write_adapter(out_dir, names, *, rank: int = 4, seed: int = 1, gain: float =
     save_file(tensors, root / "adapter_model.safetensors", metadata={"format": "pt"})
     (root / "adapter_config.json").write_text(json.dumps(config, indent=2))
     return root
+
+
+def weight_scales(checkpoint, names) -> dict[str, float]:
+    """``std(W) * sqrt(in_features)`` of each module in a checkpoint, for :func:`adapter_tensors`.
+    One value per expert projection and layer, from expert 0."""
+    from safetensors import safe_open
+
+    root = pathlib.Path(checkpoint)
+    files = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    scales: dict[str, float] = {}
+    seen: dict[tuple[str, str], float] = {}
+    for name in names:
+        module, _, leaf = name.rpartition(".")
+        expert = module.rpartition(".")[2].isdigit()
+        key = (module.rpartition(".")[0], leaf) if expert else (module, leaf)
+        if key not in seen:
+            stored = name + ".weight"
+            if expert:
+                stored = f"{key[0]}.{'down_proj' if leaf == 'down_proj' else 'gate_up_proj'}"
+            with safe_open(root / files[stored], framework="pt") as f:
+                weight = f.get_slice(stored)[0] if expert else f.get_tensor(stored)
+            if expert and leaf != "down_proj":
+                weight = weight.chunk(2, dim=0)[0 if leaf == "gate_proj" else 1]
+            seen[key] = float(weight.float().std()) * weight.shape[-1] ** 0.5
+        scales[name] = seen[key]
+    return scales
 
 
 if __name__ == "__main__":

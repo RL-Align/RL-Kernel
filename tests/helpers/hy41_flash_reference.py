@@ -6,7 +6,8 @@ Runs in its own process, with a Transformers that has ``hy_v4_flash``
 (huggingface/transformers PR 50903) first on ``PYTHONPATH``; vLLM and RL-Kernel's kernels are
 not imported. Each adapter stays unmerged: the delta is computed beside the base projection.
 Everything runs in FP32: in BF16 the shrunk random model turns rounding alone into a mean
-log-prob change of about 0.1.
+log-prob change of about 0.1. With several GPUs the layers are spread over them (needs
+``accelerate``); the released weights take about 880 GB in FP32.
 
     python tests/helpers/hy41_flash_reference.py CHECKPOINT_VL JOBS.json OUT.json
 
@@ -48,12 +49,14 @@ def load_adapter(root: str) -> dict[str, tuple[torch.Tensor, torch.Tensor, float
     return out
 
 
-def attach(text_model, adapter, device, dtype) -> list:
+def attach(text_model, adapter, dtype) -> list:
     """Hook every adapted module; returns the undo callables."""
     undo, experts = [], {}
     for name, (a, b, scale) in adapter.items():
-        a, b = a.to(device, dtype), b.to(device, dtype) * scale
         match = re.fullmatch(r"model\.(layers\.\d+\.mlp\.experts)\.(\d+)\.(\w+)", name)
+        module = text_model.get_submodule(match[1] if match else name.removeprefix("model."))
+        device = next(module.parameters()).device
+        a, b = a.to(device, dtype), b.to(device, dtype) * scale
         if match:
             experts.setdefault(match[1], {})[int(match[2]), match[3]] = (a, b)
             continue
@@ -61,7 +64,6 @@ def attach(text_model, adapter, device, dtype) -> list:
         def hook(module, args, output, a=a, b=b):
             return output + F.linear(F.linear(args[0], a), b)
 
-        module = text_model.get_submodule(name.removeprefix("model."))
         undo.append(module.register_forward_hook(hook).remove)
     for name, table in experts.items():
         module = text_model.get_submodule(name)
@@ -92,30 +94,36 @@ def _expert_forward(module, table):
 
 
 @torch.no_grad()
-def score(model, token_ids, device) -> list[float]:
-    ids = torch.tensor([token_ids], device=device)
+def score(model, token_ids) -> list[float]:
+    ids = torch.tensor([token_ids], device=model.get_input_embeddings().weight.device)
     logits = model(input_ids=ids, use_cache=False).logits[0, :-1].float()
-    return logits.log_softmax(-1).gather(1, ids[0, 1:, None])[:, 0].tolist()
+    return logits.log_softmax(-1).gather(1, ids[0, 1:, None].to(logits.device))[:, 0].tolist()
 
 
 def main(checkpoint: str, jobs_path: str, out_path: str) -> None:
     from transformers.models.hy_v4_flash import HYV4FlashForConditionalGeneration
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    spread = {"device_map": "auto"} if torch.cuda.device_count() > 1 else {}
     model, info = HYV4FlashForConditionalGeneration.from_pretrained(
-        checkpoint, dtype=torch.float32, attn_implementation="eager", output_loading_info=True
+        checkpoint,
+        dtype=torch.float32,
+        attn_implementation="eager",
+        output_loading_info=True,
+        **spread,
     )
     missing = [k for k in info["missing_keys"] if "vision_tower" not in k and "merger" not in k]
     if missing or info["unexpected_keys"] or info["mismatched_keys"]:
         raise RuntimeError(f"checkpoint does not fit: {missing} {info}")
-    model.to(device).eval()
+    if not spread:
+        model.to("cuda" if torch.cuda.is_available() else "cpu")
+    model.eval()
     text = model.model.language_model
     results = []
     for job in json.loads(pathlib.Path(jobs_path).read_text()):
         undo = []
         if job["adapter"]:
-            undo = attach(text, load_adapter(job["adapter"]), device, torch.float32)
-        results.append(score(model, job["token_ids"], device))
+            undo = attach(text, load_adapter(job["adapter"]), torch.float32)
+        results.append(score(model, job["token_ids"]))
         for restore in undo:
             restore()
     pathlib.Path(out_path).write_text(json.dumps(results))

@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Hy4.1-flash rollout in vLLM with unmerged LoRA, on the shrunk F4 fixture.
+"""Hy4.1-flash rollout in vLLM with unmerged LoRA, on the shrunk F4 fixture or the release.
 
 ``vl`` and ``text`` need one GPU. ``tp2`` and ``tp4`` shard every module over 2 or 4 GPUs;
 ``ep2`` and ``ep4`` add expert parallelism, where each rank holds whole experts instead. They
 run the VL architecture, which the release resolves to, and skip with fewer GPUs.
 
+``release_tp8`` and ``release_ep8`` run the same checks on the released BF16 weights, whose
+directory ``RL_KERNEL_HY41_RELEASE`` names (440 GB), with text prompts and adapters on five
+layers. ``release_ep8`` is the parallel layout of the release's own serving command.
+
 vLLM is the native engine here, so differences from the PyTorch reference are measured and
-reported, not required to be zero. ``RL_KERNEL_HY41_REFERENCE`` names a directory with a
-Transformers that has ``hy_v4_flash``; without it the reference tests skip.
-``RL_KERNEL_HY41_REPORT`` names a JSON file for the measured numbers.
+reported, not required to be zero. ``RL_KERNEL_HY41_REFERENCE`` is the ``PYTHONPATH`` of a
+Transformers that has ``hy_v4_flash`` (and of ``accelerate`` for the release); without it the
+reference tests skip. ``RL_KERNEL_HY41_REPORT`` names a JSON file for the measured numbers.
 """
 
 import json
@@ -33,14 +37,12 @@ pytestmark = [
 ]
 
 ROOT = pathlib.Path(__file__).resolve().parents[5]
-GROUPS = fixture.target_groups()
-_rng = random.Random(0)
-SHORT = [_rng.randrange(4000) for _ in range(192)]
-LONG = [_rng.randrange(4000) for _ in range(2600)]  # more than IndexPool's 2,048 tokens
+GROUPS = list(fixture.target_groups())
 REPORT: dict = {"fixture": fixture.MARK, "targets": {}}
+LAYOUTS = ["vl", "text", "tp2", "ep2", "tp4", "ep4", "release_ep8", "release_tp8"]
 
 
-@pytest.fixture(scope="module", autouse=True)
+@pytest.fixture(autouse=True)
 def report():
     yield
     if path := os.environ.get("RL_KERNEL_HY41_REPORT"):
@@ -52,38 +54,111 @@ def work(tmp_path_factory):
     return tmp_path_factory.mktemp("hy41")
 
 
-@pytest.fixture(scope="module")
-def adapters(work):
-    paths = {g: str(fixture.write_adapter(work / g, names)) for g, names in GROUPS.items()}
-    every = [name for names in GROUPS.values() for name in names]
-    paths["zero"] = str(fixture.write_adapter(work / "zero", every, gain=0.0))
-    paths["all"] = str(fixture.write_adapter(work / "all", every, gain=0.3))
-    return paths
+class Suite:
+    """A checkpoint with its prompts, adapters and reference scores."""
+
+    def __init__(self, work, release: str | None) -> None:
+        self.work, self.release = work, release
+        if release:
+            config = json.loads((pathlib.Path(release) / "config.json").read_text())
+            self.config = config["text_config"]
+            kinds = self.config["layer_types"]
+            window = [i for i, kind in enumerate(kinds) if kind == "sliding_attention"]
+            # The dense layer, both sparse MoE layers after it, the first and last window layer.
+            sparse = [i for i in range(len(kinds)) if i not in window][:3]
+            self.groups = fixture.target_groups(self.config, {*sparse, window[0], window[-1]})
+            self.checkpoint = release
+            self.short = self.encode((ROOT / "LICENSE").read_text())[:192]
+            self.long = self.encode((ROOT / "README.md").read_text())[:2600]
+            every = [name for names in self.groups.values() for name in names]
+            self.scales, self.gain = fixture.weight_scales(release, every), 0.5
+        else:
+            rng = random.Random(0)
+            self.config, self.groups = fixture.TEXT_CONFIG, fixture.target_groups()
+            self.checkpoint = str(fixture.write_checkpoint(work / "vl", vl=True))
+            self.short = [rng.randrange(4000) for _ in range(192)]
+            self.long = [rng.randrange(4000) for _ in range(2600)]
+            self.scales, self.gain = None, 1.0
+        assert len(self.long) == 2600  # more than IndexPool's 2,048 tokens
+        assert list(self.groups) == GROUPS
+        every = [name for names in self.groups.values() for name in names]
+        self.adapters = {g: self.adapter(g, names) for g, names in self.groups.items()}
+        self.adapters["zero"] = self.adapter("zero", every, gain=0.0)
+        self.adapters["all"] = self.adapter("all", every, gain=0.3)
+        self._reference = None
+
+    def tokenizer(self):
+        from tokenizers import Tokenizer
+
+        return Tokenizer.from_file(str(pathlib.Path(self.release) / "tokenizer.json"))
+
+    def encode(self, text: str) -> list[int]:
+        return self.tokenizer().encode(text, add_special_tokens=False).ids
+
+    def adapter(self, label, names, *, gain: float = 1.0, seed: int = 1) -> str:
+        out = self.work / ("release" if self.release else "fixture") / label
+        gain *= self.gain
+        fixture.write_adapter(
+            out, names, gain=gain, seed=seed, config=self.config, scales=self.scales
+        )
+        return str(out)
+
+    def reference(self) -> dict | None:
+        """Log-probs of both prompts from Transformers with a plain B(Ax), by adapter."""
+        path = os.environ.get("RL_KERNEL_HY41_REFERENCE")
+        if self._reference is None and path:
+            names = [None, *self.adapters]
+            jobs = [
+                {"adapter": self.adapters.get(name), "token_ids": ids}
+                for name in names
+                for ids in (self.short, self.long)
+            ]
+            tag = "release" if self.release else "fixture"
+            jobs_path, out = self.work / f"{tag}-jobs.json", self.work / f"{tag}-reference.json"
+            jobs_path.write_text(json.dumps(jobs))
+            env = {**os.environ, "PYTHONPATH": path}
+            if not self.release:  # one GPU is enough
+                env["CUDA_VISIBLE_DEVICES"] = env.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
+            script = ROOT / "tests/helpers/hy41_flash_reference.py"
+            subprocess.run(
+                [sys.executable, script, self.checkpoint, jobs_path, out], env=env, check=True
+            )
+            scores = json.loads(out.read_text())
+            self._reference = {
+                name: torch.tensor(scores[2 * i] + scores[2 * i + 1]).double()
+                for i, name in enumerate(names)
+            }
+        return self._reference
+
+
+_suites: dict[bool, Suite] = {}
+
+
+@pytest.fixture(scope="module", params=LAYOUTS)
+def layout(request):
+    ranks = int(request.param[-1]) if request.param[-1].isdigit() else 1
+    if torch.cuda.device_count() < ranks:
+        pytest.skip(f"needs {ranks} GPUs")
+    return request.param, ranks
 
 
 @pytest.fixture(scope="module")
-def reference(work, adapters):
-    """Log-probs of SHORT and LONG from Transformers with a plain B(Ax), by adapter."""
-    path = os.environ.get("RL_KERNEL_HY41_REFERENCE")
-    if not path:
+def suite(layout, work):
+    release = layout[0].startswith("release")
+    path = os.environ.get("RL_KERNEL_HY41_RELEASE")
+    if release and not path:
+        pytest.skip("RL_KERNEL_HY41_RELEASE is not set")
+    if release not in _suites:
+        _suites[release] = Suite(work, path if release else None)
+    _suites[release].reference()  # before vLLM takes the GPUs
+    return _suites[release]
+
+
+@pytest.fixture(scope="module")
+def reference(suite):
+    if suite.reference() is None:
         pytest.skip("RL_KERNEL_HY41_REFERENCE is not set")
-    checkpoint = fixture.write_checkpoint(work / "reference", vl=True)
-    names = [None, *adapters]
-    jobs = [
-        {"adapter": adapters.get(name), "token_ids": ids} for name in names for ids in (SHORT, LONG)
-    ]
-    (work / "jobs.json").write_text(json.dumps(jobs))
-    script = ROOT / "tests/helpers/hy41_flash_reference.py"
-    subprocess.run(
-        [sys.executable, script, checkpoint, work / "jobs.json", work / "reference.json"],
-        env={**os.environ, "PYTHONPATH": path},
-        check=True,
-    )
-    scores = json.loads((work / "reference.json").read_text())
-    return {
-        name: torch.tensor(scores[2 * i] + scores[2 * i + 1]).double()
-        for i, name in enumerate(names)
-    }
+    return suite.reference()
 
 
 def _plugin_path(work) -> str:
@@ -96,23 +171,22 @@ def _plugin_path(work) -> str:
     return os.pathsep.join([str(ROOT), str(info.parent), os.environ.get("PYTHONPATH", "")])
 
 
-@pytest.fixture(scope="module", params=["vl", "text", "tp2", "ep2", "tp4", "ep4"])
-def llm(request, work):
+@pytest.fixture(scope="module")
+def llm(layout, suite, work):
     from vllm import LLM
 
-    name = request.param
-    vl, ranks = name != "text", int(name[2:]) if name[2:].isdigit() else 1
-    if torch.cuda.device_count() < ranks:
-        pytest.skip(f"needs {ranks} GPUs")
+    name, ranks = layout
+    vl = name != "text"
+    checkpoint = suite.checkpoint if vl else str(fixture.write_checkpoint(work / name))
     env = pytest.MonkeyPatch()
     env.setenv("RL_KERNEL_HY41_ROLLOUT", "1")
     env.setenv("PYTHONPATH", _plugin_path(work))
     env.syspath_prepend(str(work / "plugin"))
     env.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     engine = LLM(
-        model=str(fixture.write_checkpoint(work / name, vl=vl)),
+        model=checkpoint,
         tensor_parallel_size=ranks,
-        enable_expert_parallel=name.startswith("ep"),
+        enable_expert_parallel="ep" in name[-3:],
         skip_tokenizer_init=True,
         language_model_only=vl,
         dtype="bfloat16",
@@ -121,14 +195,14 @@ def llm(request, work):
         max_loras=2,
         max_cpu_loras=4,
         max_model_len=4096,
-        max_num_batched_tokens=2048,  # LONG is prefilled in two chunks
+        max_num_batched_tokens=2048,  # the long prompt is prefilled in two chunks
         max_num_seqs=8,
         enable_prefix_caching=True,
-        gpu_memory_utilization=0.3,
+        gpu_memory_utilization=0.7 if suite.release else 0.3,
         enforce_eager=True,
         worker_extension_cls=rollout_logprobs.WORKER_EXTENSION,
     )
-    engine.rlk_name, engine.rlk_ranks = name, ranks
+    engine.rlk_name, engine.rlk_ranks, engine.rlk_suite = name, ranks, suite
     yield engine
     engine.llm_engine.engine_core.shutdown()
     del engine
@@ -145,12 +219,12 @@ def _lora(name, path, **kw):
 
 
 def _score(llm, lora=None) -> torch.Tensor:
-    """vLLM's log-probs of the fixed tokens of SHORT and LONG, one request at a time."""
+    """vLLM's log-probs of the tokens of both prompts, one request at a time."""
     from vllm import SamplingParams
 
     params = SamplingParams(max_tokens=1, temperature=0.0, prompt_logprobs=0)
     out = []
-    for ids in (SHORT, LONG):
+    for ids in (llm.rlk_suite.short, llm.rlk_suite.long):
         prompt = {"prompt_token_ids": ids}
         result = llm.generate(prompt, params, lora_request=lora, use_tqdm=False)[0]
         out += [step[t].logprob for t, step in zip(ids[1:], result.prompt_logprobs[1:])]
@@ -162,8 +236,8 @@ def _mean(a, b) -> float:
 
 
 def _spread(runs, others) -> list[dict]:
-    """Differences of each run from each other run, for SHORT and LONG apart."""
-    cut, rows = len(SHORT) - 1, []
+    """Differences of each run from each other run, for both prompts apart."""
+    cut, rows = 191, []
     for i, a in enumerate(runs):
         for j, b in enumerate(others):
             for name, part in (("short", slice(cut)), ("long", slice(cut, None))):
@@ -207,9 +281,9 @@ def test_model_class(llm):
     want = "RlkHYV4FlashForCausalLM" if text else "RlkHYV4FlashVLForConditionalGeneration"
     layouts = llm.collective_rpc("rlk_model_layout")
     assert [model for model, _, _ in layouts] == [want] * llm.rlk_ranks
-    # With expert parallelism the ranks split the 32 experts; otherwise each has a part of all.
-    split = llm.rlk_ranks if llm.rlk_name.startswith("ep") else 1
-    size = fixture.TEXT_CONFIG["n_routed_experts"] // split
+    # With expert parallelism the ranks split the experts; otherwise each has a part of all.
+    split = llm.rlk_ranks if "ep" in llm.rlk_name[-3:] else 1
+    size = llm.rlk_suite.config["n_routed_experts"] // split
     assert sorted(first for _, first, _ in layouts) == [
         rank * size if split > 1 else 0 for rank in range(llm.rlk_ranks)
     ]
@@ -223,8 +297,25 @@ def test_base_matches_reference(llm, base, reference):
     assert drift < 0.4
 
 
-def test_zero_b_changes_nothing(llm, base, adapters):
-    runs = [_score(llm, _lora("zero", adapters["zero"])) for _ in range(3)]
+def test_release_is_coherent(llm, base):
+    suite = llm.rlk_suite
+    if not suite.release:
+        pytest.skip("random weights")
+    from vllm import SamplingParams
+
+    prompt = {"prompt_token_ids": suite.encode("The capital of France is the city of")}
+    params = SamplingParams(max_tokens=8, temperature=0.0)
+    text = suite.tokenizer().decode(
+        list(llm.generate(prompt, params, use_tqdm=False)[0].outputs[0].token_ids)
+    )
+    REPORT[f"generated_{llm.rlk_name}"] = text
+    REPORT[f"mean_logprob_{llm.rlk_name}"] = [float(p.mean()) for p in base[0].split([191, 2599])]
+    assert "Paris" in text
+    assert min(REPORT[f"mean_logprob_{llm.rlk_name}"]) > -4
+
+
+def test_zero_b_changes_nothing(llm, base, suite):
+    runs = [_score(llm, _lora("zero", suite.adapters["zero"])) for _ in range(3)]
     arch = llm.rlk_name
     REPORT[f"zero_b_vs_base_{arch}"] = _spread(runs, base)
     REPORT[f"zero_b_scores_{arch}"] = [run.tolist() for run in runs]
@@ -232,9 +323,9 @@ def test_zero_b_changes_nothing(llm, base, adapters):
 
 
 @pytest.mark.parametrize("group", [*GROUPS, "all"])
-def test_target_alone(llm, base, adapters, reference, group):
+def test_target_alone(llm, base, suite, reference, group):
     """The adapter changes the output, and changes it as the reference's same adapter does."""
-    got = _score(llm, _lora(group, adapters[group]))
+    got = _score(llm, _lora(group, suite.adapters[group]))
     drift = {name: _mean(got, want) for name, want in reference.items() if name != "zero"}
     row = {
         "change_mean": _mean(got, base[0]),
@@ -250,10 +341,10 @@ def test_target_alone(llm, base, adapters, reference, group):
     assert min(drift, key=drift.get) == group  # not some other projection's effect
 
 
-def test_bad_adapter_is_refused_and_the_engine_survives(llm, base, work):
+def test_bad_adapter_is_refused_and_the_engine_survives(llm, base, suite):
     from safetensors.torch import load_file, save_file
 
-    path = fixture.write_adapter(work / "bad", GROUPS["sparse.kv_a_proj_with_mqa"])
+    path = pathlib.Path(suite.adapter("bad", suite.groups["sparse.kv_a_proj_with_mqa"]))
     tensors = load_file(path / "adapter_model.safetensors")
     key = "base_model.model.model.layers.0.self_attn.kv_a_proj_with_mqa.lora_B.weight"
     tensors[key] = tensors[key][:512].clone()  # the rope rows vLLM would leave at zero
@@ -266,20 +357,21 @@ def test_bad_adapter_is_refused_and_the_engine_survives(llm, base, work):
 def _generate(llm, lora=None, salt=None, tokens=4):
     from vllm import SamplingParams
 
-    prompt = {"prompt_token_ids": LONG, **({"cache_salt": salt} if salt else {})}
-    params = SamplingParams(max_tokens=tokens, temperature=0.0, logprobs=0, ignore_eos=True)
+    prompt = {"prompt_token_ids": llm.rlk_suite.long, **({"cache_salt": salt} if salt else {})}
+    params = SamplingParams(max_tokens=tokens, temperature=0.0, logprobs=20, ignore_eos=True)
     return llm.generate(prompt, params, lora_request=lora, use_tqdm=False)[0]
 
 
-def _first(out) -> float:
-    completion = out.outputs[0]
-    return completion.logprobs[0][completion.token_ids[0]].logprob
+def _first_gap(a, b) -> float:
+    """Largest difference of the first step's log-probs over the tokens both runs list."""
+    a, b = a.outputs[0].logprobs[0], b.outputs[0].logprobs[0]
+    return max(abs(a[t].logprob - b[t].logprob) for t in a.keys() & b.keys())
 
 
-def test_stale_prefix_pages_are_detected(llm, work):
-    names = GROUPS["sparse.kv_a_proj_with_mqa"] + GROUPS["window.kv_a_proj_with_mqa"]
-    path = str(work / "policy")
-    old = prefix_cache.adapter_digest(fixture.write_adapter(path, names, seed=1))
+def test_stale_prefix_pages_are_detected(llm, suite):
+    names = suite.groups["sparse.kv_a_proj_with_mqa"] + suite.groups["window.kv_a_proj_with_mqa"]
+    path = suite.adapter("policy", names, seed=1)
+    old = prefix_cache.adapter_digest(path)
     guard = prefix_cache.PrefixCacheGuard(lambda event: None)
     llm.reset_prefix_cache()
 
@@ -288,15 +380,10 @@ def test_stale_prefix_pages_are_detected(llm, work):
     assert _generate(llm, lora).num_cached_tokens == 0
     assert _generate(llm, lora).num_cached_tokens > 0  # the cache works for this model
 
-    new = prefix_cache.adapter_digest(fixture.write_adapter(path, names, seed=2))
+    new = prefix_cache.adapter_digest(suite.adapter("policy", names, seed=2))
     llm.llm_engine.add_lora(_lora("policy", path, load_inplace=True))
     stale = _generate(llm, lora)
     fresh = _generate(llm, lora, salt=prefix_cache.adapter_salt(new))
-    REPORT[f"stale_prefix_{llm.rlk_name}"] = {
-        "cached_tokens": stale.num_cached_tokens,
-        "first_logprob_stale": _first(stale),
-        "first_logprob_fresh": _first(fresh),
-    }
     # vLLM reuses the old adapter's pages without a message, and the result is wrong ...
     assert stale.num_cached_tokens > 0 and fresh.num_cached_tokens == 0
     # ... which the guard refuses; the salt or a reset gives the right pages.
@@ -307,18 +394,27 @@ def test_stale_prefix_pages_are_detected(llm, work):
     guard.invalidated("adapter update")
     guard.check("policy", path, new)
     clean = _generate(llm, lora)
-    REPORT[f"stale_prefix_{llm.rlk_name}"]["first_logprob_reset"] = _first(clean)
     assert clean.num_cached_tokens == 0
+    row = {
+        "cached_tokens": stale.num_cached_tokens,
+        "stale_vs_fresh": _first_gap(stale, fresh),
+        "reset_vs_fresh": _first_gap(clean, fresh),
+    }
+    REPORT[f"stale_prefix_{llm.rlk_name}"] = row
     # vLLM's recomputation of a long prompt is not always bit-identical, stale pages are far off.
-    assert abs(_first(clean) - _first(fresh)) < 0.25 * abs(_first(stale) - _first(fresh))
+    assert row["reset_vs_fresh"] < 0.25 * row["stale_vs_fresh"]
 
 
-def test_rollout_logprobs_come_from_the_sampler(llm, adapters):
+def test_rollout_logprobs_come_from_the_sampler(llm, suite):
     from vllm import SamplingParams
 
     rollout_logprobs.enable(llm)
-    loras = [None, _lora("dense.up_proj", adapters["dense.up_proj"]), _lora("all", adapters["all"])]
-    prompts = [{"prompt_token_ids": ids} for ids in (SHORT, LONG, SHORT[:64])]
+    loras = [
+        None,
+        _lora("dense.up_proj", suite.adapters["dense.up_proj"]),
+        _lora("all", suite.adapters["all"]),
+    ]
+    prompts = [{"prompt_token_ids": ids} for ids in (suite.short, suite.long, suite.short[:64])]
     params = SamplingParams(max_tokens=16, temperature=1.0, seed=7, logprobs=0)
     outputs = llm.generate(prompts, params, lora_request=loras, use_tqdm=False)
     ledger = rollout_logprobs.read_ledger(llm, [o.request_id for o in outputs], drop=False)
@@ -328,7 +424,7 @@ def test_rollout_logprobs_come_from_the_sampler(llm, adapters):
 
     # The actor's scores of the same tokens: one full pass instead of prefill plus decode.
     record, lora = records[2], loras[2]
-    tokens = [*SHORT[:64], *record.token_ids]
+    tokens = [*suite.short[:64], *record.token_ids]
     scoring = SamplingParams(max_tokens=1, prompt_logprobs=0)
     scored = llm.generate({"prompt_token_ids": tokens}, scoring, lora_request=lora, use_tqdm=False)[
         0
