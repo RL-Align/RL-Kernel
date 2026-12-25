@@ -57,10 +57,13 @@ the latent. In our runs, video velocities differed by 3.2–3.6% in relative L2,
 differed by only about 1e-5. Even an exact match on the average would leave the individual predictions unchecked.
 
 We kept verl-omni's FP32 metrics, `rollout_corr/logprob_abs_diff_mean` and `rollout_corr/logprob_abs_diff_max`,
-and added two checks. For each sample, SDE step, and modality, we compare digests of the velocity and the
-transition mean (`actor/rlk_velocity_mismatch` and `actor/rlk_mean_mismatch`). We allow no tolerance.
+and added digest checks on the velocity and the transition mean of each sample, SDE step, and modality.
+They run when the trainer replays the rollout (`actor/rlk_velocity_mismatch` and `actor/rlk_mean_mismatch`)
+and again in the training forward pass, before the step's first weight update (`actor/rlk_train_velocity_mismatch`
+and `actor/rlk_train_mean_mismatch`). These four counts and `rollout_corr/logprob_abs_diff_max` are the five checks
+we report below. We allow no tolerance.
 
-Figure 1 compares the stock recipe (P/P) with RL-Kernel on both sides of the run (R/R). We used the same prompts and seeds within each pair. The stock recipe had a nonzero gap
+Figure 1 compares the stock recipe, which runs the production implementation in both rollout and trainer (P/P), with RL-Kernel in both (R/R). We used the same prompts and seeds within each pair. The stock recipe had a nonzero gap
 at every step. With RL-Kernel, the gap stayed at zero through all 100 steps as we updated the adapter.
 
 ![H100 results over 100 FlowGRPO steps with the maximum log-probability gap on the left and training reward on the right.](../assets/blog/h3-zero-mismatch/h3-fig1-g6-h100-final.svg)
@@ -105,8 +108,12 @@ ROLLOUT_TP=4 bash examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_
     actor_rollout_ref.rollout.rollout_attn_backend=TORCH_SDPA
 ```
 
-The last three settings stay on the command line because the launcher sets them too. Other layouts, such as
-TP4 with two-way context parallelism (CP2), are set with `rl_kernel_h3.tp`, `cp` and `dp`. From verl-omni's perspective there's still one data-parallel rank. Every actor rank
+The last three settings stay on the command line because the launcher sets them too. verl-omni also ships this
+command as a script, [`run_minimax_h3_t2va_lora_v1_rlkernel.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_rlkernel.sh), with a [short guide](https://github.com/verl-project/verl-omni/blob/main/docs/algo/rl_kernel_zero_mismatch.md).
+
+Other layouts, such as TP4 with two-way context parallelism (CP2), are set with
+`actor_rollout_ref.actor.rl_kernel_h3.{tp,cp,dp}`. A TP1 actor also needs `rollout_tp`, the TP size of the
+rollout engines it feeds. From verl-omni's perspective there's still one data-parallel rank. Every actor rank
 receives the full batch, and RL-Kernel divides the passes between replicas.
 
 Three details mattered when we connected the two systems.
@@ -330,7 +337,8 @@ trainer's, every DiT call replayed exactly on one GPU, and all four batched requ
 individual runs.
 
 Matching the model is only useful if the next rollout picks up the right adapter. With TP4 on both
-sides, trainer rank `r` sends its 650-tensor shard to rollout rank `r` on the same GPU, which loads it directly.
+sides, trainer rank `r` sends its shard to rollout rank `r` on the same GPU, which loads it directly.
+A shard holds 650 tensors for the 50 DiT blocks, or 674 with the two text-refiner blocks.
 The adapter stays separate from the base weights. Each receiver checks the sender's SHA-256 digest,
 and the ranks commit the update together.
 
@@ -437,7 +445,7 @@ with training and rollout colocated. We held the verl-omni base commit, data, se
 optimizer settings fixed within each pair.
 
 - **Generation.** Each step used four prompts with four samples each. We generated 121 frames of
-  256 × 384 video (about 5 s at 24 fps) with audio, using 10 denoising steps and a three-step SDE window.
+  256 × 384 (height × width) video (about 5 s at 24 fps) with audio, using 10 denoising steps and a three-step SDE window.
 - **Training.** We made 25 passes over 16 prompts we wrote, with two optimizer updates per training step.
   LoRA rank was 64, alpha 128, and learning rate 3e-4. Training reward was the sum of CLAP and ImageBind scores.
 - **Execution.** The stock actor used FSDP2 with Ulysses SP2 and the rollout ran vLLM-Omni's DiT.
@@ -494,8 +502,8 @@ the median of four requests.
 
 | One rollout call | H100, RL-Kernel | H100, vLLM-Omni | B200, RL-Kernel | B200, vLLM-Omni |
 | --- | --- | --- | --- | --- |
-| 768p (1344 × 768, 5 s) | 25.00 s | 21.78 s | 14.96 s | 12.15 s |
-| Training shape (384 × 256) | 2.34 s | 2.11 s | 1.46 s | 1.38 s |
+| 768p (768 × 1344, 5 s) | 25.00 s | 21.78 s | 14.96 s | 12.15 s |
+| Training shape (256 × 384) | 2.34 s | 2.11 s | 1.46 s | 1.38 s |
 
 ### Training curves: what bitwise consistency changes
 
@@ -505,8 +513,8 @@ with the actor. It logs the rollout score and applies no rollout importance weig
 in the PPO ratio therefore come from the trainer.
 
 What do we gain by making the rollout score accurate enough to use directly? We tested both paths
-on eight B200s across two nodes with a TP4 × DP2 actor, three seeds per configuration, and 100 steps
-per seed.
+on eight B200s across two nodes, with three seeds per configuration and 100 steps per seed. RL-Kernel used a
+TP4 × DP2 actor, and the stock runs used FSDP2 with Ulysses SP2.
 
 We drew training prompts from 2,048 AudioCaps captions that name a visible sound source. Each
 step used 16 prompts and eight samples per prompt. Every 10 steps we evaluated 64 held-out prompts
@@ -644,13 +652,14 @@ where applicable. The sync test deliberately corrupts one shard.
 ## Quick Start
 
 The recipe in [RL-Align/RL-Kernel#1090](https://github.com/RL-Align/RL-Kernel/pull/1090)
-targets two nodes with four GPUs each. Setup installs OS packages and a locked environment, then
-downloads roughly 210 GB of model and reward weights. Start with the two-step consistency check
+uses eight GPUs, on one node by default. Our 100-step comparisons used two nodes with four GPUs each. The host needs
+`uv`, `git`, `ffmpeg`, and a CUDA 13.0 toolkit. Setup then installs a locked environment and downloads roughly
+210 GB of model and reward weights. Start with the two-step consistency check
 before running the two eight-step comparisons. The commands below use the merged recipe on `test-h3`.
 
 ```bash
 git clone -b test-h3 https://github.com/RL-Align/RL-Kernel && cd RL-Kernel
-bash scripts/h3_verl_omni/setup.sh all     # OS packages, locked environment (~10 min), MiniMax H3 + reward weights (~210 GB), prompts
+bash scripts/h3_verl_omni/setup.sh all     # locked environment (~10 min), MiniMax H3 + reward weights (~210 GB), prompts
 bash scripts/h3_verl_omni/run.sh gate      # 2 steps: R/R gate 0 on every step
 bash scripts/h3_verl_omni/run.sh rr        # 8 steps, RL-Kernel + verl-omni (R/R), actor TP4 x DP2
 bash scripts/h3_verl_omni/run.sh stock     # 8 steps, stock verl-omni (P/P)
@@ -661,7 +670,9 @@ bash scripts/h3_verl_omni/run.sh stock     # 8 steps, stock verl-omni (P/P)
 - **Container.** Build with `docker build -f docker/Dockerfile.h3 -t rl-kernel:h3-verl-omni .` and run
   `CONTAINER=rl-kernel:h3-verl-omni bash scripts/h3_verl_omni/run.sh rr`. The recipe README includes
   an Enroot option for machines without Docker.
-- **Batch job.** The two-node script in `scripts/h3_verl_omni/` runs the same sequence on eight GPUs.
+- **Two nodes.** Under Slurm, run `VARIANT=rr sbatch -N 2 --gpus-per-node=4 scripts/h3_verl_omni/slurm/h3.sbatch`
+  from the repository root, adding your partition. Without Slurm, set `NNODES=2` and start `run.sh` on each node
+  as the recipe README describes.
 
 > **Which verl-omni checkout to use.** `setup.sh` checks out unmodified verl-omni at `a634f4d8`, and RL-Kernel connects to it as a plug-in.
 > The runs in this post used an earlier version of the same integration in our [verl-omni fork](https://github.com/fusheng-ji/verl-omni/tree/d87ba139312c5cb509fcdd05cc91086f2b92433f).
