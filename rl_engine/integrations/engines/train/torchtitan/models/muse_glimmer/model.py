@@ -419,9 +419,9 @@ def _weight_sums(named: list[tuple[str, Tensor]]) -> Tensor:
     int32 sums kept their value when a regather permuted or misplaced 4-byte blocks (wrong FSDP2 shard
     order, swapped rows). Version counters are not used: FSDP2 re-gathers storage and NCCL / ``.data``
     writes do not bump them."""
-    from rl_engine.integrations.common.muse_strict import position_digest
+    from rl_engine.integrations.common.muse_strict import position_digests
 
-    return torch.stack([position_digest(t) for _, t in named])
+    return position_digests([t for _, t in named])  # one Triton launch per layer on CUDA, bit-equal
 
 
 class _LayerWeightCheck(torch.autograd.Function):
