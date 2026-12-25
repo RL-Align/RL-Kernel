@@ -3,7 +3,7 @@
 """Repeatable probes of the strict CUDA profile.
 
 Every kernel that the ``dit`` component lists runs forward and backward on synthetic inputs, at
-sizes of the pinned AI2V run. A report passes if the run holds the profile, each tensor repeats
+the sizes of one latent frame of the pinned AI2V run. A report passes if the run holds the profile, each tensor repeats
 bit for bit, and each is within its WS1 tier. Other sizes and real weights are up to each row.
 
 To add a card, build flash-attn for it and set ``CUBLAS_WORKSPACE_CONFIG=:4096:8``. Then::
@@ -12,6 +12,8 @@ To add a card, build flash-attn for it and set ``CUBLAS_WORKSPACE_CONFIG=:4096:8
     $probe --propose NEW_ID           # 1. add the printed entry to strict_profiles.json
     $probe --out a.json; $probe --out b.json
     $probe --compare a.json b.json    # 2. two processes must give equal bits
+    # 3. optional: put ``record.memory`` of a real run into the entry's ``memory``, and describe the
+    #    run as its ``workload``
 """
 
 from __future__ import annotations
@@ -164,7 +166,7 @@ def check_report(report: dict[str, Any]) -> RunRecord:
 
 
 def compare_reports(first: dict[str, Any], second: dict[str, Any]) -> None:
-    """Refuse two reports that are not equal runs of one profile in two processes."""
+    """Refuse two reports that are not equal runs of one profile. Make them in two processes."""
     a, b = check_report(first), check_report(second)
     _require(a.run_id != b.run_id, "both reports are of the same run")
     _require(a.profile_id == b.profile_id, f"profiles {a.profile_id} and {b.profile_id} differ")
