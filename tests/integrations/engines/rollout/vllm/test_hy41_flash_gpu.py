@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Hy4.1-flash rollout in vLLM with unmerged LoRA, on one GPU and the shrunk F4 fixture.
+"""Hy4.1-flash rollout in vLLM with unmerged LoRA, on the shrunk F4 fixture.
+
+``vl`` and ``text`` need one GPU. ``tp2`` and ``tp4`` shard every module over 2 or 4 GPUs;
+``ep2`` and ``ep4`` add expert parallelism, where each rank holds whole experts instead. They
+run the VL architecture, which the release resolves to, and skip with fewer GPUs.
 
 vLLM is the native engine here, so differences from the PyTorch reference are measured and
 reported, not required to be zero. ``RL_KERNEL_HY41_REFERENCE`` names a directory with a
@@ -92,18 +96,23 @@ def _plugin_path(work) -> str:
     return os.pathsep.join([str(ROOT), str(info.parent), os.environ.get("PYTHONPATH", "")])
 
 
-@pytest.fixture(scope="module", params=["vl", "text"])
+@pytest.fixture(scope="module", params=["vl", "text", "tp2", "ep2", "tp4", "ep4"])
 def llm(request, work):
     from vllm import LLM
 
-    vl = request.param == "vl"
+    name = request.param
+    vl, ranks = name != "text", int(name[2:]) if name[2:].isdigit() else 1
+    if torch.cuda.device_count() < ranks:
+        pytest.skip(f"needs {ranks} GPUs")
     env = pytest.MonkeyPatch()
     env.setenv("RL_KERNEL_HY41_ROLLOUT", "1")
     env.setenv("PYTHONPATH", _plugin_path(work))
     env.syspath_prepend(str(work / "plugin"))
     env.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     engine = LLM(
-        model=str(fixture.write_checkpoint(work / request.param, vl=vl)),
+        model=str(fixture.write_checkpoint(work / name, vl=vl)),
+        tensor_parallel_size=ranks,
+        enable_expert_parallel=name.startswith("ep"),
         skip_tokenizer_init=True,
         language_model_only=vl,
         dtype="bfloat16",
@@ -119,7 +128,7 @@ def llm(request, work):
         enforce_eager=True,
         worker_extension_cls=rollout_logprobs.WORKER_EXTENSION,
     )
-    engine.rlk_vl = vl
+    engine.rlk_name, engine.rlk_ranks = name, ranks
     yield engine
     engine.llm_engine.engine_core.shutdown()
     del engine
@@ -177,7 +186,7 @@ def _spread(runs, others) -> list[dict]:
 def base(llm):
     """Four runs without an adapter; the first one after start-up is only reported."""
     cold, *runs = [_score(llm) for _ in range(4)]
-    arch = "vl" if llm.rlk_vl else "text"
+    arch = llm.rlk_name
     REPORT[f"base_cold_vs_warm_{arch}"] = _spread([cold], runs)
     REPORT[f"base_warm_vs_warm_{arch}"] = _spread(runs[:1], runs[1:])
     REPORT[f"base_scores_{arch}"] = [run.tolist() for run in (cold, *runs)]
@@ -194,20 +203,29 @@ def _gap(runs, base) -> float:
 
 
 def test_model_class(llm):
-    want = "RlkHYV4FlashVLForConditionalGeneration" if llm.rlk_vl else "RlkHYV4FlashForCausalLM"
-    assert set(llm.collective_rpc("rlk_model_class")) == {want}
+    text = llm.rlk_name == "text"
+    want = "RlkHYV4FlashForCausalLM" if text else "RlkHYV4FlashVLForConditionalGeneration"
+    layouts = llm.collective_rpc("rlk_model_layout")
+    assert [model for model, _, _ in layouts] == [want] * llm.rlk_ranks
+    # With expert parallelism the ranks split the 32 experts; otherwise each has a part of all.
+    split = llm.rlk_ranks if llm.rlk_name.startswith("ep") else 1
+    size = fixture.TEXT_CONFIG["n_routed_experts"] // split
+    assert sorted(first for _, first, _ in layouts) == [
+        rank * size if split > 1 else 0 for rank in range(llm.rlk_ranks)
+    ]
+    assert {count for _, _, count in layouts} == {size}
 
 
 def test_base_matches_reference(llm, base, reference):
     drift = _mean(base[0], reference[None])
-    REPORT[f"base_vs_reference_mean_{'vl' if llm.rlk_vl else 'text'}"] = drift
+    REPORT[f"base_vs_reference_mean_{llm.rlk_name}"] = drift
     # Independent random log-softmax values over 4,096 tokens would differ by more than 1.
     assert drift < 0.4
 
 
 def test_zero_b_changes_nothing(llm, base, adapters):
     runs = [_score(llm, _lora("zero", adapters["zero"])) for _ in range(3)]
-    arch = "vl" if llm.rlk_vl else "text"
+    arch = llm.rlk_name
     REPORT[f"zero_b_vs_base_{arch}"] = _spread(runs, base)
     REPORT[f"zero_b_scores_{arch}"] = [run.tolist() for run in runs]
     assert _gap(runs, base) <= _noise(base)  # bit-identical if the engine itself is
@@ -226,7 +244,7 @@ def test_target_alone(llm, base, adapters, reference, group):
         "vs_reference_max": float((got - reference[group]).abs().max()),
         "vs_reference_without_lora_mean": drift[None],
     }
-    REPORT["targets"][f"{'vl' if llm.rlk_vl else 'text'}:{group}"] = row
+    REPORT["targets"][f"{llm.rlk_name}:{group}"] = row
     assert _gap([got], base) > _noise(base)
     assert drift[group] < 0.5 * drift[None]
     assert min(drift, key=drift.get) == group  # not some other projection's effect
@@ -274,7 +292,7 @@ def test_stale_prefix_pages_are_detected(llm, work):
     llm.llm_engine.add_lora(_lora("policy", path, load_inplace=True))
     stale = _generate(llm, lora)
     fresh = _generate(llm, lora, salt=prefix_cache.adapter_salt(new))
-    REPORT[f"stale_prefix_{'vl' if llm.rlk_vl else 'text'}"] = {
+    REPORT[f"stale_prefix_{llm.rlk_name}"] = {
         "cached_tokens": stale.num_cached_tokens,
         "first_logprob_stale": _first(stale),
         "first_logprob_fresh": _first(fresh),
@@ -289,7 +307,7 @@ def test_stale_prefix_pages_are_detected(llm, work):
     guard.invalidated("adapter update")
     guard.check("policy", path, new)
     clean = _generate(llm, lora)
-    REPORT[f"stale_prefix_{'vl' if llm.rlk_vl else 'text'}"]["first_logprob_reset"] = _first(clean)
+    REPORT[f"stale_prefix_{llm.rlk_name}"]["first_logprob_reset"] = _first(clean)
     assert clean.num_cached_tokens == 0
     # vLLM's recomputation of a long prompt is not always bit-identical, stale pages are far off.
     assert abs(_first(clean) - _first(fresh)) < 0.25 * abs(_first(stale) - _first(fresh))
@@ -316,9 +334,7 @@ def test_rollout_logprobs_come_from_the_sampler(llm, adapters):
         0
     ].prompt_logprobs[64:]
     actor = [step[t].logprob for t, step in zip(record.token_ids, scored)]
-    REPORT[f"rescore_max_{'vl' if llm.rlk_vl else 'text'}"] = max(
-        abs(a - b) for a, b in zip(actor, record.values())
-    )
+    REPORT[f"rescore_max_{llm.rlk_name}"] = max(abs(a - b) for a, b in zip(actor, record.values()))
     for scores in (rollout_logprobs.fp32_bytes(actor), record.logprobs):  # even if bit-equal
         echoed = rollout_logprobs.RolloutLogprobs(
             record.request_id, record.token_ids, scores, record.logprobs_mode, lora.lora_int_id, ""

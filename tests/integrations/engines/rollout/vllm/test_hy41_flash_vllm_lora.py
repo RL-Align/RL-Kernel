@@ -29,6 +29,7 @@ from rl_engine.integrations.hy41_flash.lora_targets import (  # noqa: E402
     LoraTargetError,
 )
 from rl_engine.integrations.hy41_flash.rollout_logprobs import LogprobLedger  # noqa: E402
+from rl_engine.integrations.hy41_flash.vllm_worker import Hy41FlashWorkerExtension  # noqa: E402
 from tests.helpers import hy41_flash_fixture as fixture  # noqa: E402
 
 pytestmark = pytest.mark.unit
@@ -152,6 +153,9 @@ def test_architecture_resolves_and_wraps_every_target(engine, vl):
     up = modules[f"{model.rlk_lora_root}model.layers.1.mlp.routed_expert_up_proj"]
     assert type(up) is vllm_lora.LatentUpProjectionWithLoRA
     assert up.reduce_commutative is True
+    extension = Hy41FlashWorkerExtension()
+    extension.model_runner = SimpleNamespace(get_model=lambda: model)
+    assert extension.rlk_model_layout() == (type(model).__name__, 0, 32)
 
 
 @pytest.mark.parametrize("vl", [False, True], ids=["text", "vl"])
@@ -362,7 +366,6 @@ def test_ledger_survives_vllm_rpc():
     from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, UtilityResult
 
     from rl_engine.integrations.hy41_flash.rollout_logprobs import LogprobLedger, read_ledger
-    from rl_engine.integrations.hy41_flash.vllm_worker import Hy41FlashWorkerExtension
 
     ledger = LogprobLedger()
     one = torch.tensor([1])

@@ -36,6 +36,13 @@ class Hy41FlashWorkerExtension:
             return {}
         return {name: astuple(e) for name, e in ledger.entries(request_ids, drop).items()}
 
-    def rlk_model_class(self) -> str:
-        """The model class vLLM built, to confirm the plugin took effect."""
-        return type(self.model_runner.get_model()).__name__
+    def rlk_model_layout(self) -> tuple[str, int, int]:
+        """The model class vLLM built, and this rank's first routed expert and their number."""
+        from vllm.lora.layers import FusedMoEWithLoRA
+
+        model = self.model_runner.get_model()
+        for module in model.modules():
+            if isinstance(module, FusedMoEWithLoRA):
+                experts = module.local_expert_range
+                return type(model).__name__, experts.start, len(experts)
+        return type(model).__name__, 0, 0
