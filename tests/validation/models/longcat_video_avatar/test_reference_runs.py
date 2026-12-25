@@ -5,6 +5,7 @@
 import dataclasses
 import json
 import math
+import os
 import re
 from unittest.mock import patch
 
@@ -676,13 +677,14 @@ def test_from_the_runs_to_a_verdict(cpu_profile, tmp_path):
             load_registry(["cpu"], path)
 
 
-def test_pinned_block_on_the_card(monkeypatch):
+def test_pinned_block_on_the_card():
     """The official block as released, then in FP32: each check accepts its own run only."""
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
+    if os.environ.get("CUBLAS_WORKSPACE_CONFIG") != ":4096:8":  # cuBLAS has read it by now
+        pytest.skip("start pytest with CUBLAS_WORKSPACE_CONFIG=:4096:8")
     pytest.importorskip("flash_attn")
     vendor = pytest.importorskip("longcat_video.modules.avatar.longcat_video_dit_avatar")
-    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     try:
         profile_id = current_profile_id()
     except StrictProfileError as error:
