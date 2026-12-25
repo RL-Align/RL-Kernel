@@ -52,6 +52,8 @@ SGLANG_VERIFY_WEIGHTS = PREFIX + "SGLANG_VERIFY_WEIGHTS"  # S: bitwise view chec
 SGLANG_CHECK_SLOTS = PREFIX + "SGLANG_CHECK_SLOTS"  # S: KV slot / position checks
 SGLANG_DUMP_LOGITS = PREFIX + "SGLANG_DUMP_LOGITS"  # S: sampling-logits dump dir (probe diagnostic)
 SGLANG_LORA = PREFIX + "SGLANG_LORA"  # S: native | strict_only
+SGLANG_GRAPHS = PREFIX + "SGLANG_GRAPHS"  # S: eager | decode (plan item 25 strict decode CUDA graphs)
+SGLANG_GRAPH_NC_STALE = PREFIX + "SGLANG_GRAPH_NC_STALE"  # S: negative control (stale captured adapters)
 SGLANG_BACKEND = PREFIX + "BACKEND"  # S: L1 backend (cuda default); named in the contract id
 TITAN_BACKEND = PREFIX + "TITAN_BACKEND"  # T: L1 backend (cuda default); named in the contract id
 OVERLAY_OPS = PREFIX + "OVERLAY_OPS"  # L1 overlay subset: refused in gated runs (item 28)
@@ -77,6 +79,8 @@ KNOWN = frozenset(
         SGLANG_CHECK_SLOTS,
         SGLANG_DUMP_LOGITS,
         SGLANG_LORA,
+        SGLANG_GRAPHS,
+        SGLANG_GRAPH_NC_STALE,
         SGLANG_BACKEND,
         TITAN_BACKEND,
         OVERLAY_OPS,
@@ -190,6 +194,7 @@ def gated_env(
     verify_weights: str | None = None,
     check_slots: bool = True,
     m2_dir: str | None = None,
+    decode_graphs: bool = False,
     base: Mapping[str, str] = os.environ,
 ) -> dict[str, str]:
     """The variables a gated launch exports on BOTH sides (trainer actors and SGLang engines).
@@ -218,6 +223,9 @@ def gated_env(
         out[SGLANG_VERIFY_WEIGHTS] = str(verify_weights)
     if m2_dir:
         out[M2_DIR] = str(m2_dir)
+    out[SGLANG_GRAPHS] = "decode" if decode_graphs else "eager"
+    if base.get(SGLANG_GRAPH_NC_STALE):
+        raise StrictEnvError(f"{SGLANG_GRAPH_NC_STALE} is a probe-only negative control, refused in a gated run")
     for name, value in ((GEN2_OPS, gen2_ops if gen2_ops is not None else base.get(GEN2_OPS)),
                         (OVERLAY_OPS, base.get(OVERLAY_OPS))):
         if value:
