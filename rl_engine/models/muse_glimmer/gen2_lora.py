@@ -171,9 +171,13 @@ def _copy_into(old: Any, new: Any) -> None:
         return
     if hasattr(old, "__dict__"):
         for name, o in vars(old).items():
+            # *_map: TMA descriptors encode the address of their operand; the old operand keeps its
+            # address (refreshed in place), so its descriptor stays valid and must not be replaced
+            if name.endswith("_map"):
+                continue
             if isinstance(o, (Tensor, tuple, list)):
                 _copy_into(o, getattr(new, name))
-    # other leaves (ints, TMA maps of the OLD storage, kept) stay
+    # other leaves (ints, flags) stay
 
 
 def refresh_in_place(entries: list[list[Any]] | None = None) -> int:
