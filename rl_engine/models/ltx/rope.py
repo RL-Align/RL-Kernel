@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""LTX-2.5 split RoPE: positions to angles, to a table, to rotated Q and K (RFC #1208 row 12).
+"""LTX-2.5 split RoPE: positions to angles, to a table, to rotated Q and K (RFC #1208 rows 12, 13).
 
 Reference: Lightricks/LTX-2 at c3a7efb18256cba2d76cc32f5b47811d7c9ad642 (Apache-2.0 code):
 ``generate_freq_grid_np``, ``generate_freqs``, ``split_freqs_cis`` and ``apply_split_rotary_emb``
@@ -83,6 +83,9 @@ class RotaryLayout:
 
 
 VIDEO_ROTARY = RotaryLayout((20, 2048, 2048), 10000.0)  # seconds, pixel rows, pixel columns
+# Seconds, for the audio stream and for both streams of audio-video attention. As for video, these
+# are the defaults of the pinned ``model_configurator.py``. Row 20 compares them with the header.
+TIME_ROTARY = RotaryLayout((20,), 10000.0)
 
 
 class RotaryTable(NamedTuple):
