@@ -922,6 +922,16 @@ def lora_tensors(model: MuseGlimmerTitanModel) -> dict[str, Tensor]:
     return out
 
 
+def _param_version(p: Tensor) -> tuple[int, ...]:
+    """In-place version of a LoRA parameter. Under FSDP2 the parameter is a ``Shard(0)`` DTensor: an
+    optimizer step updates its LOCAL shard in place and bumps only the local tensor's counter, not the
+    DTensor wrapper's (release mgpu DP2: the cached digest stayed at the pre-step value)."""
+    loc = getattr(p, "_local_tensor", None)
+    if loc is None:
+        return (p._version,)
+    return (p._version, id(loc), loc._version)
+
+
 def trainer_adapter_sha256(model: MuseGlimmerTitanModel, step: Any = None) -> str | None:
     """L1 ``adapter_sha256`` of the BF16 adapters this forward uses. Cached per (``step``, the in-place
     version counters of the LoRA PARAMETERS themselves): the optimizer updates them in place, which bumps
@@ -936,7 +946,7 @@ def trainer_adapter_sha256(model: MuseGlimmerTitanModel, step: Any = None) -> st
             container, proj = target.split(".")
             module = getattr(getattr(block, container), proj)
             params += [module.lora_a.weight, module.lora_b.weight]
-    key = (step, *(id(p) for p in params), *(p._version for p in params))
+    key = (step, *(id(p) for p in params), *(_param_version(p) for p in params))
     cached = model._digest_cache
     if cached is not None and cached[0] == key:
         return cached[1]
