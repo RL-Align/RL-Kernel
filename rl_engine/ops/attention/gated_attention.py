@@ -730,8 +730,28 @@ def _overlap(a: Tensor, b: Tensor) -> bool:
     return a.data_ptr() < b.data_ptr() + b.nbytes and b.data_ptr() < a.data_ptr() + a.nbytes
 
 
+_GRAPH_SAFE = {"depth": 0}
+
+
+@contextmanager
+def graph_safe_slots():
+    """Strict decode-graph scope (plan item 25): ``write_kv_cache`` skips its host slot read.
+
+    Only for a caller that checks the same predicates itself as device error flags read after
+    the step (the SGLang strict decode graph, ``paged_kv.StrictDecodeGraph``). Outside the scope,
+    and under any other capture, the host check runs (and a capture fails on its host read).
+    """
+    _GRAPH_SAFE["depth"] += 1
+    try:
+        yield
+    finally:
+        _GRAPH_SAFE["depth"] -= 1
+
+
 def _check_slots(slots: Tensor, capacity: int) -> None:
     if slots.numel() == 0:
+        return
+    if _GRAPH_SAFE["depth"]:
         return
     # Check both predicates before the first write, with a single host transfer.
     ordered = slots.sort().values if slots.numel() > 1 else slots

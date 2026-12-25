@@ -215,6 +215,11 @@ def install_sampler_hook() -> None:
             logits_output.next_token_logprobs = _checked_logprob(
                 head.selected_logprob(hidden, ids.to(torch.int64)), int(hidden.shape[0]), "output"
             )
+        # a replayed strict decode graph: its device error flags, read here at the post-sampling
+        # sync (the selected-logprob read above already waited for the step); a set flag raises
+        from . import graphs
+
+        graphs.check_error_flags()
         return ids
 
     Sampler.forward = forward

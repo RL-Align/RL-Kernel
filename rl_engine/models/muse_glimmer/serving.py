@@ -56,6 +56,9 @@ class StrictServingConfig:
     speculative_decoding: bool = False
     mixed_chunk: bool = False
     cuda_graph: bool = False
+    # plan item 25: full CUDA graphs for pure-decode batches over the graph-safe strict decode
+    # path (static buffers, upper-bound geometry, device error flags); prefill stays eager
+    decode_cuda_graph: bool = False
     modalities: tuple[str, ...] = ("text",)
     temperature: float = 1.0
     top_k: int = -1
@@ -103,7 +106,7 @@ def check_strict_serving(config: StrictServingConfig) -> None:
     need(not config.radix_cache, "radix caching must be disabled")
     need(not config.speculative_decoding, "speculative decoding is not supported")
     need(not config.mixed_chunk, "mixed prefill/decode chunks must be disabled")
-    need(not config.cuda_graph, "CUDA-graph decode is not graph-safe yet; run eager")
+    need(not config.cuda_graph, "CUDA graphs other than the graph-safe strict decode graphs are refused; run eager")
     need(tuple(config.modalities) == ("text",), f"text only, got {tuple(config.modalities)}")
     need(float(config.temperature) == 1.0, f"temperature must be 1, got {config.temperature}")
     need(int(config.top_k) in (0, -1), f"top-k must be disabled, got {config.top_k}")

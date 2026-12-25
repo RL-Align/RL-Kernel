@@ -29,8 +29,11 @@ def _get(args: Any, name: str) -> Any:
     return getattr(args, name)
 
 
-def check_server_args(args: Any, *, variant: str, lora: bool | None = None) -> None:
-    """Raise :class:`StrictServingError` naming every non-strict resolved setting."""
+def check_server_args(args: Any, *, variant: str, lora: bool | None = None, graph_mode: str = "eager") -> None:
+    """Raise :class:`StrictServingError` naming every non-strict resolved setting.
+
+    ``graph_mode`` (``graphs.graph_mode()``): ``eager`` needs both CUDA-graph phases disabled;
+    ``decode`` (plan item 25) needs the prefill graph disabled and the decode graph enabled."""
     problems: list[str] = []
 
     def need(ok: bool, message: str) -> None:
@@ -45,7 +48,13 @@ def check_server_args(args: Any, *, variant: str, lora: bool | None = None) -> N
     need(_get(args, "disable_hybrid_swa_memory") is True, "--disable-hybrid-swa-memory is required")
     need(_get(args, "language_model_only") is True, "--language-model-only is required")
     need(_get(args, "disable_prefill_cuda_graph") is True, "--disable-prefill-cuda-graph is required")
-    need(_get(args, "disable_decode_cuda_graph") is True, "--disable-decode-cuda-graph is required")
+    if graph_mode == "decode":
+        need(_get(args, "disable_decode_cuda_graph") is False,
+             "strict decode-graph mode needs the decode CUDA graph (drop --disable-decode-cuda-graph)")
+    elif graph_mode == "eager":
+        need(_get(args, "disable_decode_cuda_graph") is True, "--disable-decode-cuda-graph is required")
+    else:
+        need(False, f"unknown strict graph mode {graph_mode!r}")
     need(str(_get(args, "dtype")) in ("bfloat16", "bf16"), f"--dtype bfloat16, got {args.dtype}")
     chunk = _get(args, "chunked_prefill_size")
     need(
@@ -86,7 +95,9 @@ def check_server_args(args: Any, *, variant: str, lora: bool | None = None) -> N
                 radix_cache=not args.disable_radix_cache,
                 speculative_decoding=_get(args, "speculative_algorithm") is not None,
                 mixed_chunk=bool(_get(args, "enable_mixed_chunk")),
-                cuda_graph=not (args.disable_prefill_cuda_graph and args.disable_decode_cuda_graph),
+                cuda_graph=not args.disable_prefill_cuda_graph
+                or (not args.disable_decode_cuda_graph and graph_mode != "decode"),
+                decode_cuda_graph=not args.disable_decode_cuda_graph and graph_mode == "decode",
                 context_length=_get(args, "context_length"),
             )
         )

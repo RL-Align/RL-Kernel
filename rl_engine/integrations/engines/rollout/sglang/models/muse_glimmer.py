@@ -121,8 +121,10 @@ class _StrictMuse:
         self.rlk_config = MuseConfig.from_text_config(source.text_config, source.variant, layers=source.layers)
         if int(config.num_hidden_layers) != self.rlk_config.num_layers:
             raise RuntimeError("SGLang and L1 disagree on the layer count")
-        guards.check_server_args(get_server_args(), variant=self.rlk_variant)
-        graphs.require_graphs_disabled()
+        self.rlk_graph_mode = graphs.require_graph_config()  # the effective mode: eager | decode
+        guards.check_server_args(get_server_args(), variant=self.rlk_variant, graph_mode=self.rlk_graph_mode)
+        self.rlk_graph = None
+        graphs.STATE["model"] = self
         self.rlk_lora_enabled = bool(get_server_args().enable_lora)
         guards.SERVER["lora"] = self.rlk_lora_enabled
         env.l1_switches()  # gen-2 / overlay switches must exist in this L1, or raise
@@ -212,8 +214,9 @@ class _StrictMuse:
         if self.rlk_builds == 1:
             # the Gate 7 strict marker (probes/tpgate/strict_marker.py): exactly one per rank
             logger.info(
-                "RLK strict MuseGlimmer contract=%s tree=%s variant=%s tp=%d/%d %s",
+                "RLK strict MuseGlimmer contract=%s tree=%s variant=%s tp=%d/%d %s graphs=%s",
                 self.rlk_contract, env.git_tree(), self.rlk_variant, self.rlk_tp.rank, self.rlk_tp.world, detail,
+                self.rlk_graph_mode,
             )
             # the readback line (own line, never the marker prefix); TP1: no collective, 0 calls
             from ..parallel import collective_readback
@@ -239,6 +242,8 @@ class _StrictMuse:
         from ..muse_glimmer import kv as muse_kv
         from ..paged_kv import SGLangPagedKV
 
+        if graphs.capturing():
+            return self._rlk_forward_graph(input_ids, positions, forward_batch, input_embeds)
         graphs.refuse_capture()
         if input_embeds is not None or forward_batch.contains_mm_inputs():
             raise RuntimeError("strict Muse Glimmer serves token ids only")
@@ -297,8 +302,135 @@ class _StrictMuse:
                 # marker fields M's check_markers compares across sides (same form as T's marker)
                 "tree": env.git_tree(),
                 "gen2": {k: os.environ.get(k) for k in (env.OVERLAY, env.GEN2, env.GEN2_OPS, env.OVERLAY_OPS)},
+                "graph": {"mode": self.rlk_graph_mode, "replay": False},
             },
         )
+        return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
+
+    # ------------------------------------------------------------------ strict decode graphs (item 25)
+    def _rlk_graph_begin_capture(self, runner) -> None:
+        from .. import graphs
+        from ..muse_glimmer import kv as muse_kv
+        from ..paged_kv import StrictDecodeGraph
+
+        cfg = self.rlk_config
+        max_bs = int(runner.max_bs)
+        if self.rlk_graph is None or self.rlk_graph.max_bs < max_bs:
+            self.rlk_graph = StrictDecodeGraph(
+                max_bs=max_bs,
+                layer_types=cfg.layer_types,
+                layer_ids=muse_kv.layer_ids(cfg.num_layers),
+                kv_heads_local=muse_kv.kv_heads_local(cfg.kv_heads, self.rlk_tp.world),
+                rope_rows=int(self.rlk_l1.kernels.cos.shape[0]),
+                check_slots=env.check_slots(),
+            )
+        self.rlk_graph.reset_for_capture()
+        graphs.STATE["captured_l1"] = self.rlk_l1
+        graphs.STATE["captured_lora"] = self.rlk_l1.lora
+        graphs.STATE["captured_views"] = self.rlk_views.storage_signature() if hasattr(
+            self.rlk_views, "storage_signature") else None
+
+    def _rlk_graph_end_capture(self, runner) -> None:
+        from .. import graphs
+
+        self.rlk_graph.reset_for_capture()
+        if not graphs.STATE["captured_bs"]:
+            raise RuntimeError("strict decode graphs: the capture ran no strict forward")
+
+    def _rlk_graph_refusal(self, forward_batch) -> str | None:
+        """Why this decode batch must run eager (``None``: the captured graph serves it)."""
+        from .. import graphs
+
+        if self.rlk_l1 is None or self.rlk_l1 is not graphs.STATE["captured_l1"]:
+            return "L1 model rebound after capture"
+        if self.rlk_views is None or not self.rlk_views.current():
+            return "weight views re-wrapped after capture"
+        ids = forward_batch.lora_ids
+        adapter = bool(ids) and any(i is not None for i in ids)
+        captured = graphs.STATE["captured_lora"]
+        if adapter:
+            if captured is None:
+                return "adapter batch, base-model graphs"
+            if self.rlk_l1.lora is not captured and os.environ.get(graphs.NC_STALE_ENV) != "1":
+                # (NC only: the stale captured slots replay, the gate must show mismatches)
+                return "adapter slots replaced after capture"
+        elif captured is not None:
+            return "base batch, adapter graphs"
+        return None
+
+    def _rlk_graph_pre_replay(self, forward_batch) -> None:
+        """Host side of one replay: guards, the CPU-metadata check + static fill, the evidence record."""
+        from rl_engine.integrations.common import muse_strict
+
+        from .. import graphs, guards, recorder
+
+        reason = self._rlk_graph_refusal(forward_batch)
+        if reason is not None:  # can_run_graph admitted it: the state changed in between
+            raise RuntimeError(f"strict decode graph replay refused: {reason}")
+        l1 = self.rlk_l1
+        adapter_id = guards.check_forward(
+            forward_batch, lora_enabled=self.rlk_lora_enabled,
+            installed_id=getattr(self, "rlk_lora_id", None) if l1.lora is not None else None,
+        )
+        lora_kw = {} if adapter_id is not None or not self.rlk_lora_enabled else {"lora": None}
+        rows = self.rlk_graph.fill(forward_batch)
+        trip_now = muse_strict.fixed_leaf_calls()
+        fixed_leaf = trip_now - self.rlk_trip_seen
+        self.rlk_trip_seen = trip_now
+        cfg = self.rlk_config
+        recorder.record_forward(
+            l1, mode="decode", rows=rows, expected_layers=cfg.num_layers, lora_kw=lora_kw,
+            layers_ran=cfg.num_layers,  # the captured graph ran every layer (counted at capture)
+            fixed_leaf_calls=fixed_leaf,
+            extra={
+                "base_sha256": self.rlk_views.base_sha256(),
+                "contract": self.rlk_contract,
+                "model_class": type(self).__qualname__,
+                "model_module": type(self).__module__,
+                "strict_marker": True,
+                "api": self.rlk_api,
+                "requests": rows,
+                "adapter_id": adapter_id,
+                "tp_rank": self.rlk_tp.rank,
+                "tp_world": self.rlk_tp.world,
+                "tree": env.git_tree(),
+                "gen2": {k: os.environ.get(k) for k in (env.OVERLAY, env.GEN2, env.GEN2_OPS, env.OVERLAY_OPS)},
+                "graph": {"mode": self.rlk_graph_mode, "replay": True, "replays": graphs.STATE["replays"] + 1},
+            },
+        )
+
+    def _rlk_forward_graph(self, input_ids, positions, forward_batch, input_embeds):
+        """The captured strict decode forward: device-only, over ``StrictDecodeGraph``'s buffers."""
+        from rl_engine.integrations.common import muse_strict
+        from rl_engine.ops.attention.gated_attention import graph_safe_slots
+
+        from .. import graphs, guards
+
+        if not graphs.decode_graphs_on():
+            raise RuntimeError("strict decode graph forward outside the decode-graph mode")
+        if input_embeds is not None:
+            raise RuntimeError("strict Muse Glimmer serves token ids only")
+        if guards.forward_mode_name(forward_batch) != "DECODE":
+            raise RuntimeError("strict decode graphs capture pure-decode batches only")
+        bs = int(forward_batch.batch_size)
+        if input_ids.ndim != 1 or input_ids.shape[0] != bs:
+            raise RuntimeError(f"strict decode graph: {tuple(input_ids.shape)} ids for {bs} rows")
+        l1 = self.rlk_l1
+        if l1 is None or l1 is not graphs.STATE["captured_l1"]:
+            raise RuntimeError("strict decode graph capture: the L1 model changed during capture")
+        layout, layer_kv = self.rlk_graph.capture_step(bs)
+        lora_kw = {} if graphs.STATE["captured_lora"] is not None else {"lora": None}
+        layers_before = muse_strict.layer_calls()
+        trip_before = muse_strict.fixed_leaf_calls()
+        with graph_safe_slots():
+            hidden = l1.forward_paged(input_ids, layout, layer_kv, **lora_kw)
+        layers_ran = muse_strict.layer_calls() - layers_before
+        fixed_leaf = muse_strict.fixed_leaf_calls() - trip_before
+        if layers_ran != self.rlk_config.num_layers:
+            raise RuntimeError(f"strict decode graph capture ran {layers_ran} of {self.rlk_config.num_layers} layers")
+        if fixed_leaf and muse_strict.gen2_requested():
+            raise RuntimeError(f"strict decode graph capture: {fixed_leaf} gen-1 fixed-leaf GEMMs under gen 2")
+        graphs.STATE["captured_bs"].append(bs)
         return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
 
 

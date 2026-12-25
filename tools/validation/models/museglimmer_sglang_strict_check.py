@@ -67,10 +67,19 @@ def cut_variant(cut: str) -> str:
     return json.loads(prov.read_text())["variant"] if prov.is_file() else ("1.5" if "1.5" in cut else "1.0")
 
 
-def start_server(cut: str, port: int, mode: str, log: Path, readback: str, extra_env: dict, extra_args: list[str]):
+def strict_flags(decode_graphs: int = 0) -> list[str]:
+    """``decode_graphs`` > 0: strict decode CUDA graphs (plan item 25) up to that batch size."""
+    if decode_graphs <= 0:
+        return list(STRICT_FLAGS)
+    flags = [f for f in STRICT_FLAGS if f != "--disable-decode-cuda-graph"]
+    return flags + ["--cuda-graph-backend-decode", "full", "--cuda-graph-max-bs-decode", str(decode_graphs)]
+
+
+def start_server(cut: str, port: int, mode: str, log: Path, readback: str, extra_env: dict, extra_args: list[str],
+                 decode_graphs: int = 0):
     argv = [PY, "-m", "sglang.launch_server", "--model-path", cut, "--host", "127.0.0.1", "--port", str(port),
             "--tokenizer-path", str(TOKENIZERS[cut_variant(cut)]),
-            "--log-level", "info", *STRICT_FLAGS, "--context-length", "40960", "--chunked-prefill-size", "512",
+            "--log-level", "info", *strict_flags(decode_graphs), "--context-length", "40960", "--chunked-prefill-size", "512",
             "--mem-fraction-static", "0.6", "--skip-server-warmup", *extra_args]
     f = open(log, "w")
     f.write("argv: " + " ".join(argv) + "\n")
@@ -423,6 +432,10 @@ def readback_summary(readback: str) -> dict:
         "adapters": sorted({(r["adapter_sha256"], r["weight_version"]) for r in fwd}, key=str),
         "classes": sorted({r["model_module"] + "." + r["model_class"] for r in fwd}),
         "lora_installs": [r for r in recs if r.get("kind") == "lora_install"],
+        "graph_replays": sum(1 for r in fwd if (r.get("graph") or {}).get("replay")),
+        "graph_replay_rows": sorted({r["rows"] for r in fwd if (r.get("graph") or {}).get("replay")}),
+        "eager_decode_forwards": sum(1 for r in fwd if r["mode"] == "decode" and not (r.get("graph") or {}).get("replay")),
+        "graph_modes": sorted({(r.get("graph") or {}).get("mode", "eager") for r in fwd}),
     }
 
 
@@ -445,6 +458,8 @@ def cmd_job(a) -> int:
                                              "--lora-target-modules", *MILES_TARGETS]
     if a.verify:
         extra_env["RL_KERNEL_MUSE_SGLANG_VERIFY_WEIGHTS"] = a.cut
+    if a.decode_graphs > 0:
+        extra_env.setdefault("RL_KERNEL_MUSE_SGLANG_GRAPHS", "decode")
     url = f"http://127.0.0.1:{a.port}"
     from rl_engine.integrations.engines.rollout.sglang import env as senv
 
@@ -454,7 +469,8 @@ def cmd_job(a) -> int:
     os.environ["CUDA_VISIBLE_DEVICES"] = gpus[0]
     p = None
     try:
-        p, argv = start_server(a.cut, a.port, a.mode, out / f"{tag}.server.log", readback, extra_env, a.server_arg)
+        p, argv = start_server(a.cut, a.port, a.mode, out / f"{tag}.server.log", readback, extra_env, a.server_arg,
+                               a.decode_graphs)
         report["argv"] = argv
         report["ready_s"] = wait_ready(url, p, a.load_timeout, out / f"{tag}.server.log")
         print(f"[job] {tag} ready in {report['ready_s']:.1f}s", flush=True)
@@ -531,9 +547,12 @@ def cmd_job(a) -> int:
                 ok = t["mismatches"] > 0
                 ph["status"] = "PASS(LSB flip detected)" if ok else "FAIL(LSB flip not detected)"
             elif a.mode == "strict":
+                # decode graphs requested: the run must prove it replayed graphs (else it secretly ran eager)
+                graphs_ok = a.decode_graphs <= 0 or (report["readback"]["graph_replays"] > 0 and
+                                                     report["readback"]["graph_modes"] == ["decode"])
                 ok = t["tokens"] > 0 and t["mismatches"] == 0 and t["nonfinite"] == 0 and contracts_ok and \
                     report["readback"]["fallback_free"] is True and logits_ok and report["marker"]["pass"] and \
-                    report["marker"]["readback_ok"]
+                    report["marker"]["readback_ok"] and graphs_ok
                 ph["status"] = "PASS" if ok else "FAIL"
             else:
                 ok = t["mismatches"] > 0 and not report["marker"]["pass"]
@@ -579,6 +598,8 @@ def main() -> int:
                    help="with --expect-fail: one of these must appear in the server log; given messages REPLACE "
                         f"the default {list(_DEFAULT_EXPECT)} (FIX_REVIEW m-3)")
     j.add_argument("--lora-session", action="store_true", help="M1b: Miles-style adapter pushes v1, v2, LSB flip")
+    j.add_argument("--decode-graphs", type=int, default=0,
+                   help="strict decode CUDA graphs (plan item 25) up to this batch size; 0 = eager")
     r = sub.add_parser("reference")
     r.add_argument("--cut", required=True)
     r.add_argument("--probes-json", required=True)
