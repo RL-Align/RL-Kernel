@@ -12,17 +12,18 @@ the timesteps, and the modulated state before the last linear. With weights, tex
 FP32, everything but the timesteps stays in FP32, for reference runs. An outer autocast around the
 forward changes nothing; the backward must run outside of it, as PyTorch asks.
 
-Outputs have equal bits only between calls with the same batch size, frames and tokens per frame,
-as in the pinned code.
+Outputs have equal bits only between calls with the same batch size, frames, tokens per frame and
+number of text tokens, padding included, as in the pinned code.
 
 Tested at the WS1 tiers, *reduction* unless noted: in FP32, the embedding, the final layer on an
 FP32 state and its last linear, with the angles and waves *elementwise*; in BF16, the output and
 gradients of the final layer on a BF16 state, the output of the caption MLP, and each of its
 operations (GELU *elementwise*). The gradients of the whole caption MLP are tested in FP32 only.
 
-Not checked here, because the shapes are the same: NaN, ``sigma`` in place of ``1000 * sigma``, a
-timestep on the wrong frame or from another step, a mask of other text, and tokens that are not in
-frame order. The caller has to compare its inputs with those of the pinned pipeline.
+Not checked here: NaN, timesteps outside 0 to 1000 (such as ``1000 * t``, negative or infinite
+ones), ``sigma`` in place of ``1000 * sigma``, a timestep on the wrong frame or from another step, a
+mask of other text or with no word at all, and tokens that are not in frame order. The caller has
+to compare its inputs with those of the pinned pipeline.
 """
 
 import math
@@ -30,10 +31,10 @@ import math
 import torch
 from torch import nn
 
-from .modulation import AdaLNModulation, FP32Linear, modulate
+from .modulation import _DTYPES, AdaLNModulation, FP32Linear, modulate
 
 
-def timestep_angles(timesteps: torch.Tensor, count: int) -> torch.Tensor:
+def _timestep_angles(timesteps: torch.Tensor, count: int) -> torch.Tensor:
     """Multiply FP32 timesteps by ``count`` frequencies, which go from 1 towards 1 / 10000."""
     # The pinned code computes them on the CPU. `exp` has other bits on CUDA.
     steps = torch.arange(count, dtype=torch.float32, device="cpu")
@@ -60,7 +61,7 @@ class TimestepEmbedder(nn.Module):
             )
         # The pinned model rounds the timesteps to the dtype of its weights before the FP32 MLP.
         rounded = timesteps.to(torch.bfloat16).float().flatten()
-        angles = timestep_angles(rounded, self.mlp[0].in_features // 2)
+        angles = _timestep_angles(rounded, self.mlp[0].in_features // 2)
         waves = torch.cat((angles.cos(), angles.sin()), dim=-1)
         return self.mlp(waves).unflatten(0, timesteps.shape)
 
@@ -79,21 +80,28 @@ class CaptionEmbedder(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Map ``[B, 1, N, C]`` text states to ``[B, N, width]`` and zero the padding.
 
-        ``mask`` is ``[B, N]`` with 1 for a word and 0 for padding. The blocks attend to the zeroed
-        padding too, so the second result is their mask: all ones.
+        ``mask`` is ``[B, N]`` with 1 for each word and then 0 for the padding. It may be all zeros,
+        as in the pinned model. The blocks attend to the zeroed padding too, so the second result is
+        their mask: all ones.
         """
         dtype = self.y_proj[0].weight.dtype
-        if tokens.dtype != dtype:
+        if dtype not in _DTYPES or tokens.dtype != dtype:
             raise ValueError(
-                f"expected text states in {dtype} like the weights, got {tokens.dtype}"
+                "expected BF16 or FP32 text states like the weights, "
+                f"got {tokens.dtype} with weights in {dtype}"
             )
         if mask.ndim != 2 or tokens.shape[:-1] != (mask.shape[0], 1, mask.shape[1]):
             raise ValueError(
                 "expected [B, 1, N, C] text states and a [B, N] mask, "
                 f"got {tuple(tokens.shape)} and {tuple(mask.shape)}"
             )
-        if mask.dtype != torch.int64 or not ((mask == 0) | (mask == 1)).all():
-            raise ValueError(f"expected an int64 mask of zeros and ones, got {mask.dtype}")
+        if mask.dtype != torch.int64:
+            raise ValueError(f"expected an int64 mask, got {mask.dtype}")
+        if not ((mask == 0) | (mask == 1)).all():
+            raise ValueError("expected a mask of zeros and ones, got other values")
+        # The tokenizer pads on the right. An inverted mask would zero the words.
+        if (mask.diff(dim=1) > 0).any():
+            raise ValueError("the mask has padding before a word")
         with torch.autocast(tokens.device.type, enabled=False):
             # The padding does not become zero in the MLP, because the linears have a bias.
             return self.y_proj(tokens)[:, 0] * mask[..., None], torch.ones_like(mask)

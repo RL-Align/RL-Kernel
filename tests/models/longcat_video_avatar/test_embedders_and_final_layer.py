@@ -16,7 +16,7 @@ from rl_engine.models.longcat_video_avatar.embedders_and_final_layer import (
     CaptionEmbedder,
     FinalLayer,
     TimestepEmbedder,
-    timestep_angles,
+    _timestep_angles,
 )
 from rl_engine.models.longcat_video_avatar.modulation import modulate
 from rl_engine.models.longcat_video_avatar.schedule_phase_plan import SchedulePhasePlan
@@ -174,11 +174,11 @@ def test_timesteps_are_rounded_once(device):
 @torch.no_grad()
 def test_sinusoid(device):
     t = F.pad(SCHEDULE.to(BF16).float(), (1, 0)).to(device)
-    angles, expected = timestep_angles(t, 128), reference_angles(t)
+    angles, expected = _timestep_angles(t, 128), reference_angles(t)
     assert angles.dtype == FP32
     error = ratio(angles, expected, op="elementwise")
     # The frequencies come from the CPU: `exp` can have other bits on the card.
-    assert torch.equal(angles.cpu(), timestep_angles(t.cpu(), 128))
+    assert torch.equal(angles.cpu(), _timestep_angles(t.cpu(), 128))
 
     layer, angles = load(TimestepEmbedder(), 0, device), angles.double()
     waves, _ = record_layers(layer, lambda: layer(t[None]))[1][layer.mlp[0]]
@@ -275,7 +275,8 @@ def test_padding_is_zeroed_after_the_mlp(device, dtype, wide):
         wrong = {
             "zeroed before": layer(tokens * mask[:, None, :, None], every_word),
             "not zeroed": layer(tokens, every_word),
-            "one word late": layer(tokens, mask.roll(1, 1)),
+            "one word too many": layer(tokens, F.pad(mask[:, :-1], (1, 0), value=1)),
+            "one word too few": layer(tokens, F.pad(mask[:, 1:], (0, 1))),
             "masks exchanged": layer(tokens, mask.flip(0)),
             "first sample's mask": layer(tokens, mask[[0, 0]]),
         }
@@ -543,16 +544,29 @@ def test_wrong_inputs_are_refused():
     refused("timesteps", embedder, t[..., None])
     refused("timesteps", embedder, t.long())
 
-    refused("like the weights", caption, tokens.float(), mask)
+    refused("text states like the weights", caption, tokens.float(), mask)
+    for dtype in (torch.float16, FP64):  # a cast of the whole model makes one
+        refused(
+            "BF16 or FP32", load(CaptionEmbedder(96, WIDTH), 20, cpu, dtype), tokens.to(dtype), mask
+        )
     refused("text states and", caption, tokens[:, 0], mask)
     refused("text states and", caption, tokens, mask[..., None])
     refused("text states and", caption, tokens.expand(-1, 2, -1, -1), mask)
     refused("text states and", caption, tokens, mask[:1])  # it would broadcast
     refused("text states and", caption, tokens, mask[:, :1])
-    refused("zeros and ones", caption, tokens, mask.float())
+    refused("int64 mask", caption, tokens, mask.float())
     refused("zeros and ones", caption, tokens, mask * 2)
+    negative, late = mask.clone(), mask.clone()
+    negative[1, -1], late[1, -1] = -1, 1
+    refused("zeros and ones", caption, tokens, negative)
+    refused("padding before a word", caption, tokens, late)
+    refused("padding before a word", caption, tokens, 1 - mask)
+    refused("padding before a word", caption, tokens, mask.flip(1))
+    assert not caption(tokens, torch.zeros_like(mask))[0].any()  # the pinned model accepts it
 
-    refused("like the weights", head, state.float(), embedding, frames=FRAMES)
+    refused("state in .*bfloat16 like the weights", head, state.float(), embedding, frames=FRAMES)
+    wide = final_layer_inputs(cpu, FP32)[0]
+    refused("state in .*float32 like the weights", wide, state, embedding, frames=FRAMES)
     refused("timestep embedding", head, state, embedding.to(BF16), frames=FRAMES)
     refused("shift must be FP32", head, state, embedding[:, :1], frames=FRAMES)
     refused("shift must be FP32", head, state, embedding[:1], frames=FRAMES)
