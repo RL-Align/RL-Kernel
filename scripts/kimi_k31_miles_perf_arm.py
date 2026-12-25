@@ -59,8 +59,8 @@ def drop_flags(train_args: str, flags: tuple[str, ...] = DROPPED_FROM_RECIPE) ->
 
 
 # --loss policy: the recipe's score-centering switches -> Miles' GRPO policy loss (row 54's
-# ``--loss policy``). Its logprob goes through ``math_utils.compute_log_probs`` (item 39's ``logp``
-# seam); score-centering's ``selected_log_probs_and_entropy`` is not bound by item 39.
+# ``--loss policy``). Its logprob goes through ``math_utils.compute_log_probs``; the recipe's goes
+# through score centering's ``selected_log_probs_and_entropy``. Item 39 binds both to ``logp``.
 LOSS_SWAP = {"--loss-type": "policy_loss"}
 LOSS_DROPPED = ("--rollout-top-logprobs-num", "--score-centering-is")
 

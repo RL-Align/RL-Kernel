@@ -58,9 +58,26 @@ B200 and the reduced fixtures.
   `MemTotal - MemAvailable`. They include other tenants on the node, and the co-tenant job count
   per node is recorded with each run.
 - HBM is NVML `used` per GPU, so it covers both SGLang's static pool and the trainer.
-  `trainer_allocator_peak_bytes` is the PyTorch allocator peak of the trainer processes.
+  `trainer_allocator_peak_bytes` is the PyTorch allocator peak of the trainer processes. The
+  sampler does not record memory per process, so a difference in NVML peak between the arms cannot
+  be assigned to the trainer or to SGLang from these records.
 - GPU-hours are measured-window GPU-hours, not billed hours.
-- The arms of a cell run one after the other. Each arm needs its own JIT caches
+- **Token counts.** The arms sample different tokens, so they do not generate exactly the same
+  number. `generated_tokens` and `optimized_tokens` are recorded per step; compare each phase per
+  generated token, not only as a median of seconds. Window throughput times the *median* step does
+  not give the tokens per step: throughput divides by the sum of all step times, so one slow step
+  lowers it and leaves the median unchanged. Per-response lengths are not recorded, so padding and
+  micro-batch shape cannot be normalised afterwards (Miles logs the mean, median, minimum and
+  maximum length and the micro-batch count per rollout).
+- **Readback.** The strict arm writes its dispatch readback when `RL_KERNEL_KIMI_K31_READBACK_DIR`
+  is set: one ledger snapshot (host synchronisation) and one JSON line per *eager* SGLang forward,
+  which is prefill; decode batches replayed from CUDA graphs write none. The native arm has no such
+  step. For timing, leave the variable unset and collect the provenance in a separate strict run.
+- **Arm order.** The arms of a cell run one after the other, native first, so anything that changes
+  with time on the node (page cache, other tenants) is confounded with the arm. Interleave the arms
+  (native, strict, native, strict) on an exclusive node for a timing claim, and report the spread
+  over steps and between the repeats.
+- Each arm needs its own JIT caches
   (`TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `XDG_CACHE_HOME`). With a shared cache the
   second arm starts with the first arm's compiled kernels: in one 4L cell the first arm compiled
   140 Triton kernels during measured steps (106 in a single step) and the second arm none. That
@@ -72,48 +89,42 @@ B200 and the reduced fixtures.
   loads it right away; on the shared filesystem that load intermittently failed with `CUDA
   driver error: file not found` or `Stale file handle` and killed the arm.
 - Even with cold per-arm caches, the native arm can still compile Triton kernels in measured
-  steps (new sequence-length shapes). That raises the native window time, so the median step is
-  the more robust number; window throughput is reported as well.
+  steps (new sequence-length shapes). That raises the native window time but not its median step.
+  Neither number alone is enough: report the median, the window total and the range over steps.
 
 ## policy_loss cell
 
 `scripts/kimi_k31_miles_perf_arm.py --loss policy` replaces the recipe's `--loss-type
 score_centering --rollout-top-logprobs-num 128 --score-centering-is none` with `--loss-type
 policy_loss` in both arms, as row 54's `--loss policy` does. The policy loss gets its logp from
-`math_utils.compute_log_probs`, which item 39 binds, so this cell exercises the strict trainer
+`math_utils.compute_log_probs`, the recipe's loss from score centering's
+`selected_log_probs_and_entropy`. Item 39 binds both, so both cells exercise the strict trainer
 logp. #992 pins `algorithm == score_centering`, so the conditions check uses
 `kimi_k31_comparison_b200 --substitute-loss`. That mode has its own `checker_mode`, and its output
 is always a conditions-only record, never a comparison check. `strict_provenance.accepted` in that
 record says whether the real strict provenance passes #992. The loss is also printed in each
 chart title.
 
-## What a B200 cell does not show
+## What a cell does not show
 
-- **Independent trainer logp before #1003 `8cd0b3d32`.** The recipe's `score_centering` loss
-  computes logp through `score_centering.selected_log_probs_and_entropy`, not
-  `compute_log_probs`. Before `8cd0b3d32`, item 39 bound only the latter, so its `logp` operator
-  recorded 0 visits and #992 rejected strict provenance with `independent_logp is not true`; such
-  a cell is a conditions-only record. From `8cd0b3d32` on, the strict arm records `logp:cuda` and
-  #992 accepts the cell in the labelled scope mode (`comparison-check.v1`), which #994's
-  `perf_report` then reads.
 - **Row 54 consistency.** #995's `create` also needs `strict/consistency.json`, a
   `kimi-k31.multiupdate-report.v1` for the same strict run ID, with `pass` true and zero
-  mismatched tokens. Row 55 does not produce it, and row 54's checker cannot be run on a row 55
-  run afterwards: it needs row 54's per-step trainer / rollout token captures and per-sync
-  digests, which a row 55 arm does not record. Row 54's own reports cover only its own runs (and
-  do not pass yet, since most of the forward is still native on both sides). A cell is therefore
-  packed with `create-probe` and `verify`; a full bundle needs a strict run that records both
-  row 54's captures and row 55's probe.
-- **Pending rollout seams (item 40).** In the item 40 revision these cells merge, only `kda`,
-  `router_top16` and `situ_glu` are bound and strict in SGLang. `attn_res`,
-  `dense_projections`, `dsa_indexer_topk`, `dsa_sparse_attention`, `gated_mla_projections`,
-  `lm_head_selected_logp` and `routed_experts_mxfp4` are still native. Later item 40 revisions
-  bind more rollout seams, and their strict `logp` refuses top-k logprob requests, which the
-  recipe's `score_centering` makes (`--rollout-top-logprobs-num 128`); with such a revision only
-  the `policy_loss` cells can run a strict rollout.
+  mismatched tokens. A row 55 cell does not produce it, and row 54's checker cannot be run on it
+  afterwards: it needs row 54's per-step trainer / rollout token captures and per-sync digests. A
+  cell is therefore packed with `create-probe` and `verify`. A full bundle needs a strict run that
+  records row 54's captures and row 55's probe together, with every rollout seam bound (strict
+  arithmetic v4).
+- **Rollout seams that are still native (item 40).** The strict arm binds `attn_res`, `dsa_topk`,
+  `kda`, `kda_conv`, `kda_norm`, `logp` (including the top-128 logprobs of `score_centering`),
+  `rmsnorm`, `router_top16` and `situ_glu` in SGLang. `dense_projections`, `dsa_indexer_scores`,
+  `dsa_sparse_attention`, `gated_mla_projections`, `lm_head` and `routed_experts_mxfp4` still run
+  SGLang's own kernels (`PENDING_SEAMS` in
+  `rl_engine/integrations/engines/rollout/sglang/kimi_k31_strict/seams.py`). The cost of a cell is
+  the cost of the bound seams, not of a fully strict rollout.
 - **Already-aligned arms.** SGLang deterministic inference supports the attention backends
   `ascend`, `fa3`, `fa4`, `flashinfer`, `intel_xpu` and `triton`, but not `dsa`. Kimi-K3.1 uses
   `dsa`, so `--sglang-enable-deterministic-inference` does not start on this image, and Miles
   `--true-on-policy-mode` depends on it. The cell records the attempt as
   `aligned-sgldet/UNSUPPORTED.json`.
-- **Full checkpoint, 32xH200 and H100.** Not run here.
+- **Full checkpoint and 32xH200.** Not run. The same path runs on H100 with `--hardware H100`
+  and the reduced fixtures.
