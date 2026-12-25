@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -298,6 +299,7 @@ def _run_case_backward(
                 gradient_spec.comparison_rhs_role if gradient_spec is not None else "fp32_reference"
             ),
             message=f"gradient:{name}",
+            check_relative_l2=case.grad_output_mode == "token_mean",
         )
         for index, (name, candidate_grad, gold_grad) in enumerate(
             zip(case.grad_input_names, candidate_grads, gold_grads, strict=True)
@@ -572,7 +574,16 @@ def _compare_output(
     comparison_lhs_role: str = "bf16_candidate",
     comparison_rhs_role: str = "fp32_reference",
     message: str = "",
+    check_relative_l2: bool = False,
 ) -> OutputCheck:
+    # Exact comparison already rejects every nonzero error. Otherwise an
+    # absolute tolerance alone can hide an entire token-mean gradient.
+    if check_relative_l2 and not (atol == rtol == 0 or 0 < rtol < math.inf):
+        raise ValueError(
+            "token_mean gradient checks require a finite rtol > 0 "
+            "or exact comparison (atol=rtol=0)"
+        )
+
     if candidate.shape != gold.shape:
         return OutputCheck(
             output_index=output_index,
@@ -605,6 +616,18 @@ def _compare_output(
         rel_error = abs_error / gold_ref.abs().clamp_min(1e-12)
         max_rel_error = float(rel_error.max().item())
 
+    passed = bool(torch.allclose(candidate_ref, gold_ref, atol=atol, rtol=rtol))
+    if check_relative_l2 and rtol > 0:
+        # The 1/T scale can put an entire nonzero gradient below atol. Also
+        # enforce the relative tolerance on the vector as a whole, without
+        # amplifying pointwise errors near zero. Zero references keep the atol gate.
+        reference_norm = torch.linalg.vector_norm(gold_ref).item()
+        if reference_norm > 0:
+            relative_l2 = torch.linalg.vector_norm(abs_error).item() / reference_norm
+            if relative_l2 > rtol:
+                passed = False
+                message += f" relative_l2={relative_l2:.6g} exceeds rtol={rtol:.6g}"
+
     return OutputCheck(
         output_index=output_index,
         shape=tuple(candidate.shape),
@@ -615,7 +638,7 @@ def _compare_output(
         max_abs_error=max_abs_error,
         mean_abs_error=mean_abs_error,
         max_rel_error=max_rel_error,
-        passed=bool(torch.allclose(candidate_ref, gold_ref, atol=atol, rtol=rtol)),
+        passed=passed,
         judgment=judgment,
         comparison_lhs_role=comparison_lhs_role,
         comparison_rhs_role=comparison_rhs_role,
