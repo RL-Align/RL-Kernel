@@ -25,11 +25,15 @@ The exported environment has one source per field, mirroring
     owned by this adapter: exported when configured, removed otherwise, so a
     mode switch never leaves a stale directory behind.
 Strict-only toggles
-    ``VIME_RL_KERNEL_STRICT``, ``RL_KERNEL_STRICT_CANONICAL_{TP,VOCAB_SIZE}``,
-    ``RL_KERNEL_MEGATRON_STRICT_MOE`` and ``RL_KERNEL_CANONICAL_CP_GRAD`` --
-    the last two are read by :func:`initialize_from_environment` -- exist only
-    under ``strict``: strict passes the launcher's values through, observe and
-    off remove them so no strict-only operator survives a mode switch.
+    ``VIME_RL_KERNEL_STRICT``, ``RL_KERNEL_MEGATRON_STRICT_MOE`` and
+    ``RL_KERNEL_CANONICAL_CP_GRAD`` -- the last two are read by
+    :func:`initialize_from_environment` -- exist only under ``strict``: strict
+    passes the launcher's values through, the other modes remove them so no
+    strict-only operator survives a mode switch.
+Reduction layout
+    ``RL_KERNEL_STRICT_CANONICAL_{TP,VOCAB_SIZE}`` and the rollout vocabulary
+    pair are exported when a selected kernel needs them: strict, and relaxed
+    with G4 or G5.
 """
 
 from __future__ import annotations
@@ -61,6 +65,7 @@ from rl_engine.integrations.orchestrators.areal.consistency_stats import (
     install_consistency_stats_fallback,
 )
 from rl_engine.runtime.consistency import CONSISTENCY_ENV
+from rl_engine.runtime.groups import OperatorGroup
 from rl_engine.runtime.plan import apply_environment_updates, integration_environment_updates
 
 PROVIDER_STRICT_ENV = "VIME_RL_KERNEL_STRICT"
@@ -89,9 +94,10 @@ def _runtime_environment_updates(
         # The managed-name shape for "nothing configured": the off selection.
         config = ArealConfig(mode="off")
     strict = config.provider_strict
-    canonical_tp = config.canonical_tp if strict else None
-    canonical_vocab = config.canonical_vocab_size if strict else None
-    real_vocab = config.real_vocab_size if strict else None
+    layout = config.requires_canonical_layout
+    canonical_tp = config.canonical_tp if layout else None
+    canonical_vocab = config.canonical_vocab_size if layout else None
+    real_vocab = config.real_vocab_size if layout else None
     if rollout and real_vocab is not None:
         if canonical_vocab is None:
             raise ValueError(
@@ -253,6 +259,16 @@ def assert_installation_ready(
         expected = frozenset(expected_modules)
         selected = [module for module in selected if module in expected]
     missing = [module for module in selected if module not in hooks]
+    if config.plan.uses_group_routing:
+        # G1 and G5 have no module of their own, so the cases above cannot show them.
+        deferred = expected_modules is not None and "logp" not in expected
+        missing += [
+            name
+            for name, evidence in readback["groups"].items()
+            if evidence["enabled"]
+            and not evidence["installed_hooks"]
+            and not (deferred and name == OperatorGroup.G4.value)
+        ]
     if missing:
         raise RuntimeError(
             "AReaL integration is not ready: selected route(s) not installed: " + ", ".join(missing)

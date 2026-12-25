@@ -279,10 +279,7 @@ def test_reinstalling_an_equivalent_config_leaves_environment_untouched(tmp_path
     "change",
     [
         {"mode": "observe", "selection": None},
-        {
-            "mode": "relaxed",
-            "selection": resolve_consistency("relaxed", overrides={"attention": "rl_kernel"}),
-        },
+        {"mode": "relaxed", "selection": None, "groups": ("G3",)},
         {"readback_dir": "/tmp/conflicting-path"},
         {"canonical_tp": 4},
         {"canonical_vocab_size": 256},

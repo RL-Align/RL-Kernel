@@ -202,8 +202,8 @@ def test_main_refuses_a_config_file_that_is_not_an_object(tmp_path) -> None:
         worker_entry.main(["--rlk-config", str(path)], runner=lambda: None)
 
 
-def test_main_rejects_an_unknown_mode_before_serving(tmp_path) -> None:
+def test_main_rejects_relaxed_without_groups_before_serving(tmp_path) -> None:
     config = _write_config(tmp_path, {MODE_FIELD: "relaxed", READBACK_FIELD: str(tmp_path)})
 
-    with pytest.raises(ValueError, match="does not expose yet"):
+    with pytest.raises(ValueError, match="exactly one of"):
         worker_entry.main(["--rlk-config", str(config)], runner=lambda: None)

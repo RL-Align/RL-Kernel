@@ -28,10 +28,39 @@ Pinned stock AReaL runs through `--injection cmd` or `--injection env` (the
 | `off` | none installed | stock AReaL | none |
 | `observe` | pass-through hooks only | stock AReaL | execution records, requires `--readback-dir` |
 | `strict` | attention, FFN, and log-probability (`R/R`) | RL-Kernel operators, fail closed | execution records when `--readback-dir` is set |
+| `relaxed` | the groups of `--preset` or `--groups` (G1–G5) | RL-Kernel operators in those groups, stock AReaL in the others | per-group execution records, requires `--readback-dir` |
 
 `--mode strict --variant strict-no-attention` uses
 `attention=P/P, ffn=R/R, logp=R/R`. The default strict variant selects all
-three RL-Kernel routes.
+three RL-Kernel routes. `--variant strict-groups` runs strict through the
+operator groups G1–G5 instead of the three routes, which also aligns RoPE on CUDA.
+
+### Relaxed
+
+Relaxed switches the same operator groups on in training and rollout and leaves the
+others native:
+
+```bash
+python -m rl_engine.integrations.orchestrators.areal.launch \
+  --areal-config /abs/path/to/config.yaml \
+  --script examples/math/gsm8k_rl.py \
+  --mode relaxed --groups G1,G3 \
+  --readback-dir /abs/path/to/run/readbacks
+```
+
+- Give exactly one of `--preset NAME` (a preset of `rl_engine/runtime/groups.py`) and
+  `--groups`. A group list is recorded without a preset.
+- It needs `--injection native`, which `auto` selects for relaxed, a Megatron actor and
+  a rollout section.
+- Each group brings its own engine requirements. G4 (LM head and selected
+  log-probability) needs chunked logits, a BF16 LM head and the two vocabulary sizes.
+  G2 to G5 turn Megatron's sequence parallelism off. G1 turns the fused RoPE off.
+- With G1 native, `--native-rope-fusion` turns on Transformer Engine's fused RoPE, for
+  comparisons with a fused native baseline.
+- An unsupported call falls back to the native operator and records why. The launcher
+  prints such deviations as warnings. The run fails when an enabled group was not
+  installed or never ran, when a native group ran RL-Kernel, or when a worker enabled
+  other groups than the launch.
 
 ## Run it
 
