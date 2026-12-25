@@ -514,7 +514,7 @@ def check_bitcheck(rep: Report, a, new_sku: bool) -> None:
             cmd = [a.gpu_run, "--priority", "any1", "300", "env", *[f"{k}={env[k]}" for k in (
                 "PYTHONPATH", "RL_KERNEL_REQUIRE_EXT", "RL_KERNEL_MUSE_OVERLAY", "RL_KERNEL_MUSE_GEN2",
                 "CUBLASLT_WORKSPACE_SIZE", "CUBLAS_WORKSPACE_CONFIG")], *cmd]
-            env.pop("CUDA_VISIBLE_DEVICES")
+            env.pop("CUDA_VISIBLE_DEVICES", None)  # gpu_run.sh picks the GPU (2nd variant: already popped)
         rc, log = sh(cmd, env=env, timeout=600, cwd="/tmp")
         (a.out / f"bitcheck-{tag}-L4.log").write_text(log + "\n")
         try:
