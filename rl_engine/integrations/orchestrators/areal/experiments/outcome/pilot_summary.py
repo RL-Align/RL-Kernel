@@ -110,7 +110,9 @@ B2_AMENDED_KEYS = (
 )
 B2_EXPECTED = frozenset(B2_ARM_KEYS + B2_AMENDED_KEYS)
 # Update durations are autocorrelated (they follow the output length, which drifts over tens of
-# updates), so the step-time interval resamples blocks of updates, not single updates.
+# updates), so the step-time interval resamples blocks of updates, not single updates. The seed
+# fixes the data order of both arms, so update i of one run and of the other see the same prompts
+# and the drift is largely shared: both arms are resampled at the same block starts.
 BLOCK_UPDATES = 30
 COMBINED_PHASE = "pilot"
 PHASE_OF_ARM = {"B0": "pilot_a", "B1": "pilot_a", "B2": "pilot_b"}
@@ -548,19 +550,24 @@ def _prefix_sums(values: Sequence[float]) -> list[float]:
     return [0.0, *itertools.accumulate([*values, *values])]
 
 
-def _block_mean(prefix: Sequence[float], block: int, rng: random.Random) -> float:
-    n = (len(prefix) - 1) // 2
-    total, left = 0.0, n
+def _block_means(
+    prefixes: Sequence[Sequence[float]], block: int, rng: random.Random
+) -> list[float]:
+    """Means of one circular-block resample, the same blocks taken from every run."""
+
+    n = (len(prefixes[0]) - 1) // 2
+    totals, left = [0.0] * len(prefixes), n
     while left > 0:
         start, size = rng.randrange(n), min(block, left)
-        total += prefix[start + size] - prefix[start]
+        for i, prefix in enumerate(prefixes):
+            totals[i] += prefix[start + size] - prefix[start]
         left -= size
-    return total / n
+    return [total / n for total in totals]
 
 
 def block_ratio_ci(
-    base: Sequence[float],
-    candidate: Sequence[float],
+    base: Sequence[tuple[int, float]],
+    candidate: Sequence[tuple[int, float]],
     *,
     block: int = BLOCK_UPDATES,
     samples: int = report.BOOTSTRAP_SAMPLES,
@@ -568,16 +575,22 @@ def block_ratio_ci(
 ) -> list[float] | None:
     """95 % interval of mean(candidate)/mean(base), resampling circular blocks of updates.
 
-    None with fewer than two blocks per run: the runs are then too short to see how much their
-    autocorrelated durations vary.
+    Each run is its (update, duration) pairs, as ``report.steady_updates`` gives them.
+    Both runs are resampled at the same block starts, because update i of each saw the same
+    prompts: the drift they share cancels in the ratio and is not counted as noise. None for runs
+    that do not cover the same updates (they do not pair) and with fewer than two blocks per run
+    (too short to see how much the autocorrelated durations vary).
     """
 
-    if min(len(base), len(candidate)) < 2 * block:
+    if [update for update, _ in base] != [update for update, _ in candidate]:
+        return None
+    if len(base) < 2 * block:
         return None
     rng = random.Random(seed)
-    ours, theirs = _prefix_sums(candidate), _prefix_sums(base)
+    prefixes = tuple(_prefix_sums([seconds for _, seconds in run]) for run in (candidate, base))
     draws = sorted(
-        _block_mean(ours, block, rng) / _block_mean(theirs, block, rng) for _ in range(samples)
+        ours / theirs
+        for ours, theirs in (_block_means(prefixes, block, rng) for _ in range(samples))
     )
     return [draws[int(0.025 * samples)], draws[int(0.975 * samples) - 1]]
 
@@ -614,8 +627,34 @@ def _outcome_next(view: ProtocolView, outcome: str) -> str:
     return REVISE_PROTOCOL if outcome == report.UNINFORMATIVE else ""
 
 
+def most_promising(
+    results: Sequence[Mapping[str, Any]], ran: Sequence[str]
+) -> tuple[str, str] | None:
+    """The candidate that comes closest to a gain, and what it was chosen by: the lowest
+    time-to-target ratio, else the lowest steps-to-target ratio, else the first that ran (B1
+    before B2)."""
+
+    candidates = [arm for arm in CANDIDATES if arm in ran]
+    by_arm = {item["arm"]: item for item in results}
+
+    def rank(arm: str) -> tuple[bool, float, bool, float]:
+        item = by_arm.get(arm) or {}
+        time, steps = item.get("time_ratio"), item.get("steps_ratio")
+        return (time is None, time or 0.0, steps is None, steps or 0.0)
+
+    if not candidates:
+        return None
+    best = min(candidates, key=rank)
+    no_time, _, no_steps, _ = rank(best)
+    if not no_time:
+        return best, "lowest time-to-target ratio"
+    if not no_steps:
+        return best, "lowest steps-to-target ratio; no arm has a time-to-target ratio"
+    return best, "no arm has a time- or steps-to-target ratio, so the first in arm order"
+
+
 def next_runs(view: ProtocolView, outcome: str | None, arms: Sequence[str], ran: Sequence[str],
-              seed: int) -> dict[str, Any]:  # fmt: skip
+              seed: int, results: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:  # fmt: skip
     """What to run after the pilot, per the decision table."""
 
     full = view.phase("full_async")
@@ -642,7 +681,10 @@ def next_runs(view: ProtocolView, outcome: str | None, arms: Sequence[str], ran:
         )
         if seed in check_seeds:
             note = f"seed {seed} is part of that check; read it with the other seeds. " + note
-        return {"phase": "pilot check", "arms": ["B0", *[a for a in CANDIDATES if a in ran]],
+        best = most_promising(results, ran)
+        if best is not None:
+            note += f". Run B0 and the most promising arm, {best[0]} ({best[1]})"
+        return {"phase": "pilot check", "arms": ["B0", *([best[0]] if best else [])],
                 "seeds": check_seeds, "note": note}  # fmt: skip
     if outcome == report.UNINFORMATIVE:
         return {"phase": "protocol revision", "arms": [], "seeds": [],
@@ -897,7 +939,7 @@ def build_summary(
             "revisions": _short_revisions(record.get("revisions") or {}),
         }
     rows = group["rows"] if group else []
-    durations = {arm: report.steady_durations(run.record) for arm, run in used.items()}
+    durations = {arm: report.steady_updates(run.record) for arm, run in used.items()}
     for row in rows:
         row["step_time_vs_native_ci95_iid"] = row["step_time_vs_native_ci95"]
         row["step_time_vs_native_ci95"] = (
@@ -940,7 +982,9 @@ def build_summary(
             "faster_time_ratio": view.faster_time_ratio,
             "fewer_steps_ratio": view.fewer_steps_ratio,
             "cadence": view.cadence,
-            "next_runs": next_runs(view, outcome, winners, list(used), seed),
+            "next_runs": next_runs(
+                view, outcome, winners, list(used), seed, decision["results"] if decision else ()
+            ),
         },
         "arms": arms_out,
         "missing_arms": missing,
@@ -953,20 +997,38 @@ def build_summary(
 def protocol_amendments(arms: Mapping[str, Any]) -> list[str]:
     """Where the comparison departs from the protocol on purpose, for the decision text."""
 
-    b2 = arms.get("B2")
-    if b2 is None:
-        return []
-    used = [key for key in (b2["controls"] or {}).get("expected", []) if key in B2_AMENDED_KEYS]
-    if not used:
-        return []
-    ours = b2["revisions"]["rl_kernel"] or "not recorded"
-    base = (arms.get("B0") or {"revisions": {}})["revisions"].get("rl_kernel") or "not recorded"
-    return [
-        f"B2 runs on RL-Kernel {ours}, pilot a's B0 on {base}. The protocol lists the RL-Kernel "
-        "revision as a matched control (Matched controls); B2 is exempted from it because relaxed "
-        "needs code, a launcher and a kernel build that pilot a's tree does not have. Differences "
-        f"under this exemption: {', '.join(used)}"
-    ]
+    def commit(arm: str) -> str:
+        revisions = (arms.get(arm) or {}).get("revisions") or {}
+        return str(revisions.get("rl_kernel") or "not recorded")
+
+    base = commit("B0")
+    out = []
+    controls = (arms.get("B1") or {}).get("controls") or {}
+    allowed = list(controls.get("allowed_revision_differences") or [])
+    if allowed:
+        ours = commit("B1")
+        if controls.get("ok"):
+            rest = "No other revision, code fingerprint or built `_C` hash differs"
+        elif controls.get("mismatched_controls"):
+            rest = f"Other controls differ too: {', '.join(controls['mismatched_controls'])}"
+        else:
+            rest = "Whether anything else differs is not verified"
+        out.append(
+            f"B1 runs on RL-Kernel {ours}, pilot a's B0 on {base}. The protocol lists the "
+            "RL-Kernel revision as a matched control (Matched controls); B1's launch allowed "
+            f"these revision names to differ: {', '.join(allowed)}. {rest}"
+        )
+    expected = ((arms.get("B2") or {}).get("controls") or {}).get("expected", [])
+    used = [key for key in expected if key in B2_AMENDED_KEYS]
+    if used:
+        ours = commit("B2")
+        out.append(
+            f"B2 runs on RL-Kernel {ours}, pilot a's B0 on {base}. The protocol lists the "
+            "RL-Kernel revision as a matched control (Matched controls); B2 is exempted from it "
+            "because relaxed needs code, a launcher and a kernel build that pilot a's tree does "
+            f"not have. Differences under this exemption: {', '.join(used)}"
+        )
+    return out
 
 
 def _short_revisions(rev: Mapping[str, Any]) -> dict[str, Any]:
@@ -1076,6 +1138,8 @@ def arm_detail_lines(summary: Mapping[str, Any]) -> list[str]:
             ctl = f"matched ({controls['reference']})" if controls["ok"] else f"differ: {differ}"
         if controls is not None and controls["expected"]:
             ctl += f"; {len(controls['expected'])} exempted for B2"
+        if controls is not None and controls["allowed_revision_differences"]:
+            ctl += f"; {len(controls['allowed_revision_differences'])} revision names allowed"
         if arm == "B2" and info["preset"]:
             p = info["preset"]
             consistency = (
@@ -1137,8 +1201,9 @@ def provenance_line(summary: Mapping[str, Any]) -> str:
 
 def interval_note() -> str:
     return (
-        f"Step-time interval: 95 % bootstrap over blocks of {BLOCK_UPDATES} updates (update "
-        "durations are autocorrelated)."
+        f"Step-time interval: 95 % bootstrap over blocks of {BLOCK_UPDATES} updates, the same "
+        "blocks in both arms (update durations are autocorrelated and the arms see the same "
+        "prompts)."
     )
 
 
