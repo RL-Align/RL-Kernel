@@ -118,8 +118,8 @@ def validate_varlen_sink_attention_inputs(
             raise ValueError(f"sink must be on {q.device}, got {sink.device}")
         normalize_sink_tensor(sink, num_heads_q=num_heads_q, sink_layout=sink_layout)
 
-    if not math.isfinite(float(softcap)) or float(softcap) < 0.0:
-        raise ValueError(f"softcap must be finite and >= 0.0, got {softcap}")
+    if not math.isfinite(float(softcap)):
+        raise ValueError(f"softcap must be finite, got {softcap}")
 
     scale = (1.0 / math.sqrt(head_dim)) if softmax_scale is None else float(softmax_scale)
     if not math.isfinite(scale) or scale <= 0.0:
@@ -154,7 +154,8 @@ def varlen_sink_attention_reference(
             (``sink_layout="sh"``) or ``(num_heads_q,)``.
         sink_layout: Must be ``"sh"``.
         softmax_scale: Optional query-key scale; defaults to ``head_dim ** -0.5``.
-        softcap: Optional logit softcap (``> 0`` applies ``softcap * tanh(s / softcap)``).
+        softcap: Optional logit softcap (``> 0`` applies ``softcap * tanh(s / softcap)``;
+            any value ``<= 0``, including ``-1.0``, disables softcapping).
         causal: Whether to apply causal masking (lower-right aligned for ``len_q != len_k``).
         compute_dtype: Reference precision (``torch.float32`` default, or ``torch.float64``).
 

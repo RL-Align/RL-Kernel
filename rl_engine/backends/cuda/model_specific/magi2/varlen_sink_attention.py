@@ -192,7 +192,7 @@ def varlen_sink_attention(
         sink: Optional FP32 sink logits of shape ``(S, num_heads_q)`` or ``(num_heads_q,)``.
         sink_layout: Must be ``"sh"``.
         softmax_scale: Optional attention scale; defaults to ``head_dim ** -0.5``.
-        softcap: Optional logit softcap (``0.0`` disables softcap).
+        softcap: Optional logit softcap (``<= 0.0``, including ``-1.0``, disables softcap).
         causal: Whether to apply causal masking (default ``False`` for MAGI-2 DiT).
         out_dtype: Optional output dtype (``bfloat16`` or ``float32``; defaults to ``q.dtype``).
 
@@ -240,7 +240,7 @@ def varlen_sink_attention(
         resolved_max_q,
         resolved_max_k,
         scale,
-        float(softcap),
+        float(softcap) if float(softcap) > 0.0 else 0.0,
         bool(causal),
         sink_layout,
         resolved_out_dtype,
