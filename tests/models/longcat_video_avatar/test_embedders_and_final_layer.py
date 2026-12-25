@@ -23,9 +23,7 @@ from rl_engine.models.longcat_video_avatar.schedule_phase_plan import SchedulePh
 from rl_engine.models.longcat_video_avatar.video_latent_layout import VideoLatentLayout
 from rl_engine.validation.models.longcat_video_avatar.strict_probe import error_over_tier
 from rl_engine.validation.models.longcat_video_avatar.strict_profile import (
-    StrictProfileError,
     check_strict_run,
-    current_profile_id,
     record_run,
     strict_environment,
 )
@@ -438,13 +436,8 @@ def test_pinned_model_has_these_bits(device, case):
             assert torch.equal(x, y) and torch.equal(x.signbit(), y.signbit()), (step, i)
 
 
-def test_strict_record(card, monkeypatch):
+def test_strict_record(card, profile_id):
     """The profile lists BF16 and FP32 for the DiT, so each module's dtypes are checked here."""
-    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-    try:
-        profile_id = current_profile_id()
-    except StrictProfileError as error:
-        pytest.skip(str(error))
     frames, size, width, words = 24, 64, 4096, 512
     embedder = load(TimestepEmbedder(), 0, card)
     caption = load(CaptionEmbedder(width, width), 20, card)
