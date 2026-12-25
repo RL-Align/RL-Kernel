@@ -79,4 +79,6 @@ markers = [
     "ws1: single-device operator and model-chain acceptance",
     "ws2: distributed numerical acceptance",
     "e2e: real rollout and training engine acceptance",
+    "real_weights: optional local real-weight integration tests",
+    "network: optional Hub network integration tests",
 ]
