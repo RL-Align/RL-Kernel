@@ -73,8 +73,8 @@ if HAS_TRITON:
         d_out_g = dy * (l_c + 1.0)
         dg_c = d_out_g * (sig + out_g * ALPHA * (1.0 - sig))
         dl_c = dy * out_g
-        dg = tl.where(g < LIMIT, dg_c, 0.0)
-        dl = tl.where((lin > -LIMIT) & (lin < LIMIT), dl_c, 0.0)
+        dg = tl.where(g <= LIMIT, dg_c, 0.0)
+        dl = tl.where((lin >= -LIMIT) & (lin <= LIMIT), dl_c, 0.0)
         out2 = tl.reshape(tl.join(dg, dl), (2 * BLOCK,))
         tl.store(DX + in_base + cols2, out2.to(DX.dtype.element_ty), mask=mask2)
 
