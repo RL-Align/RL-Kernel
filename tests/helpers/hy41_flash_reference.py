@@ -5,14 +5,14 @@
 Runs in its own process, with a Transformers that has ``hy_v4_flash``
 (huggingface/transformers PR 50903) first on ``PYTHONPATH``; vLLM and RL-Kernel's kernels are
 not imported. Each adapter stays unmerged: the delta is computed beside the base projection.
-Everything runs in FP32: in BF16 the shrunk random model turns rounding alone into a mean
-log-prob change of about 0.1. With several GPUs the layers are spread over them (needs
-``accelerate``); the released weights take about 880 GB in FP32.
+It runs in FP32 by default: in BF16 the shrunk random model turns rounding alone into a mean
+log-prob change of about 0.1. ``bfloat16`` shows what rounding does. With several GPUs the
+layers are spread over them (needs ``accelerate``); the released weights take about 880 GB in FP32.
 
-    python tests/helpers/hy41_flash_reference.py CHECKPOINT_VL JOBS.json OUT.json
+    python tests/helpers/hy41_flash_reference.py CHECKPOINT_VL JOBS.json OUT.json [bfloat16]
 
 ``JOBS.json`` lists ``{"adapter": dir | null, "token_ids": [...]}``; ``OUT.json`` gets, per job,
-the FP32 log-prob of every token after the first.
+the log-prob of every token after the first.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ _RENAMES = (
 )
 
 
-def load_adapter(root: str, gain: float = 1.0, bf16: bool = False) -> dict[str, tuple]:
+def load_adapter(root: str, gain: float = 1.0) -> dict[str, tuple]:
     path = pathlib.Path(root)
     config = json.loads((path / "adapter_config.json").read_text())
     tensors = load_file(path / "adapter_model.safetensors")
@@ -45,8 +45,6 @@ def load_adapter(root: str, gain: float = 1.0, bf16: bool = False) -> dict[str, 
             b = tensors[key.replace(".lora_A.", ".lora_B.")]
             for old, new in _RENAMES:
                 name = name.replace(old, new)
-            if bf16:  # as vLLM stores them
-                a, b = a.bfloat16().float(), b.bfloat16().float()
             out[name] = (a, b, gain * config["lora_alpha"] / config["r"])
     return out
 
@@ -102,13 +100,13 @@ def score(model, token_ids) -> list[float]:
     return logits.log_softmax(-1).gather(1, ids[0, 1:, None].to(logits.device))[:, 0].tolist()
 
 
-def main(checkpoint: str, jobs_path: str, out_path: str) -> None:
+def main(checkpoint: str, jobs_path: str, out_path: str, dtype: str = "float32") -> None:
     from transformers.models.hy_v4_flash import HYV4FlashForConditionalGeneration
 
     spread = {"device_map": "auto"} if torch.cuda.device_count() > 1 else {}
     model, info = HYV4FlashForConditionalGeneration.from_pretrained(
         checkpoint,
-        dtype=torch.float32,
+        dtype=getattr(torch, dtype),
         attn_implementation="eager",
         output_loading_info=True,
         **spread,
@@ -124,11 +122,8 @@ def main(checkpoint: str, jobs_path: str, out_path: str) -> None:
     for job in json.loads(pathlib.Path(jobs_path).read_text()):
         undo = []
         if job["adapter"]:
-            undo = attach(
-                text,
-                load_adapter(job["adapter"], job.get("gain", 1.0), job.get("bf16", False)),
-                torch.float32,
-            )
+            adapter = load_adapter(job["adapter"], job.get("gain", 1.0))
+            undo = attach(text, adapter, getattr(torch, dtype))
         results.append(score(model, job["token_ids"]))
         for restore in undo:
             restore()
@@ -136,4 +131,4 @@ def main(checkpoint: str, jobs_path: str, out_path: str) -> None:
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:4])
+    main(*sys.argv[1:5])

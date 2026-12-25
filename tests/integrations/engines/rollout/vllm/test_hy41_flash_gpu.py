@@ -56,9 +56,7 @@ def work(tmp_path_factory):
     return tmp_path_factory.mktemp("hy41")
 
 
-# A release adapter changes the reference by this much per token (vLLM's noise is 0.035), and by
-# this many times what rounding the adapter to BF16, as vLLM does, changes it.
-MIN_CHANGE, MIN_STABLE = 0.2, 5.0
+MIN_CHANGE = 0.2  # of the reference's log-probs by a release adapter; vLLM's noise is 0.035
 
 
 class Suite:
@@ -67,8 +65,7 @@ class Suite:
     def __init__(self, work, release: str | None) -> None:
         self.work, self.release = work, release
         self.gains: dict[str | None, float] = {}
-        self.strong: dict[str | None, bool] = {}
-        self.sensitivity: dict[str, tuple[float, float]] = {}
+        self.bf16: dict[str | None, torch.Tensor] = {}  # the reference in BF16; fixture: FP32
         if release:
             config = json.loads((pathlib.Path(release) / "config.json").read_text())
             self.config = config["text_config"]
@@ -120,48 +117,46 @@ class Suite:
         """Log-probs of both prompts from Transformers with a plain B(Ax), by adapter."""
         path = os.environ.get("RL_KERNEL_HY41_REFERENCE")
         if self._reference is None and path:
-            runs = [(None, 1.0, False)] + [
-                (name, gain, bf16)
+            runs = [(None, 1.0)] + [
+                (name, gain)
                 for name in self.adapters
-                for bf16 in ((False, True) if self.release and name != "zero" else (False,))
                 for gain in (
                     (2.0, 4.0, 8.0, 16.0, 32.0) if self.release and name != "zero" else (1.0,)
                 )
             ]
-            jobs = [
-                {"adapter": self.adapters.get(name), "gain": gain, "bf16": bf16, "token_ids": ids}
-                for name, gain, bf16 in runs
-                for ids in (self.short, self.long)
-            ]
-            tag = "release" if self.release else "fixture"
-            jobs_path, out = self.work / f"{tag}-jobs.json", self.work / f"{tag}-reference.json"
-            jobs_path.write_text(json.dumps(jobs))
-            env = {**os.environ, "PYTHONPATH": path}
-            if not self.release:  # one GPU is enough
-                env["CUDA_VISIBLE_DEVICES"] = env.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
-            script = ROOT / "tests/helpers/hy41_flash_reference.py"
-            subprocess.run(
-                [sys.executable, script, self.checkpoint, jobs_path, out], env=env, check=True
-            )
-            scores = json.loads(out.read_text())
-            table = {
-                run: torch.tensor(scores[2 * i] + scores[2 * i + 1]).double()
-                for i, run in enumerate(runs)
-            }
-            self._reference = {}
-            for name, gain, bf16 in runs:
-                if bf16 or self.strong.get(name):
-                    continue
-                run = table[name, gain, False]
-                change = _mean(run, table[None, 1.0, False])
-                rounding = _mean(run, table.get((name, gain, True), run))
-                self.sensitivity[f"{name}@{gain:g}"] = (change, rounding)
-                self._reference[name], self.gains[name] = run, gain
-                self.strong[name] = change >= max(MIN_CHANGE, MIN_STABLE * rounding)
+            fp32 = self._run_reference(path, runs, "float32")
+            bf16 = self._run_reference(path, runs, "bfloat16") if self.release else fp32
+            self._reference, self.bf16 = {}, {}
+            for name, gain in runs:
+                before = self._reference.get(name)
+                if before is None or _mean(before, fp32[None, 1.0]) < MIN_CHANGE:
+                    self._reference[name], self.bf16[name] = fp32[name, gain], bf16[name, gain]
+                    self.gains[name] = gain
             for name, gain in self.gains.items():
                 if gain != 1.0:
                     self._scale_adapter(self.adapters[name], gain)
         return self._reference
+
+    def _run_reference(self, path: str, runs, dtype: str) -> dict:
+        jobs = [
+            {"adapter": self.adapters.get(name), "gain": gain, "token_ids": ids}
+            for name, gain in runs
+            for ids in (self.short, self.long)
+        ]
+        tag = f"{'release' if self.release else 'fixture'}-{dtype}"
+        jobs_path, out = self.work / f"{tag}-jobs.json", self.work / f"{tag}-reference.json"
+        jobs_path.write_text(json.dumps(jobs))
+        env = {**os.environ, "PYTHONPATH": path}
+        if not self.release:  # one GPU is enough
+            env["CUDA_VISIBLE_DEVICES"] = env.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
+        script = ROOT / "tests/helpers/hy41_flash_reference.py"
+        command = [sys.executable, script, self.checkpoint, jobs_path, out, dtype]
+        subprocess.run(command, env=env, check=True)
+        scores = json.loads(out.read_text())
+        return {
+            run: torch.tensor(scores[2 * i] + scores[2 * i + 1]).double()
+            for i, run in enumerate(runs)
+        }
 
     @staticmethod
     def _scale_adapter(path: str, gain: float) -> None:
@@ -347,7 +342,9 @@ def test_base_matches_reference(llm, base, reference):
     drift = _mean(base[0], reference[None])
     kind = "release" if llm.rlk_suite.release else "fixture"
     REPORT[f"reference_scores_{kind}"] = {str(k): v.tolist() for k, v in reference.items()}
-    REPORT[f"change_and_rounding_{kind}"] = llm.rlk_suite.sensitivity
+    REPORT[f"bf16_reference_scores_{kind}"] = {
+        str(k): v.tolist() for k, v in llm.rlk_suite.bf16.items()
+    }
     REPORT[f"gains_{kind}"] = {str(k): v for k, v in llm.rlk_suite.gains.items()}
     REPORT[f"base_vs_reference_mean_{llm.rlk_name}"] = drift
     # Independent random log-softmax values over 4,096 tokens would differ by more than 1.
@@ -404,14 +401,21 @@ def test_zero_b_changes_nothing(llm, base, suite):
 
 @pytest.mark.parametrize("group", [*GROUPS, "all"])
 def test_target_alone(llm, base, suite, reference, group):
-    """The adapter changes the output, and changes it as the reference's same adapter does."""
+    """The adapter changes the output, and changes it as the reference's same adapter does.
+
+    Strong adapters amplify rounding: with all targets adapted, the release's reference in BF16,
+    vLLM's precision, can be 0.3 from the one in FP32 while each block agrees to BF16 rounding.
+    So the release is compared with both, and must be about as close to FP32 as BF16 allows."""
     got = _score(llm, _lora(group, suite.adapters[group]))
-    drift = {name: _mean(got, want) for name, want in reference.items() if name != "zero"}
+    names = [name for name in reference if name != "zero"]
+    drift = {n: min(_mean(got, reference[n]), _mean(got, suite.bf16[n])) for n in names}
     row = {
         "change_mean": _mean(got, base[0]),
         "change_max": float((got - base[0]).abs().max()),
         "reference_change_mean": _mean(reference[group], reference[None]),
-        "vs_reference_mean": drift[group],
+        "vs_reference_mean": _mean(got, reference[group]),
+        "vs_nearer_reference_mean": drift[group],
+        "bf16_vs_fp32_reference_mean": _mean(suite.bf16[group], reference[group]),
         "vs_reference_max": float((got - reference[group]).abs().max()),
         "vs_reference_without_lora_mean": drift[None],
     }
@@ -420,6 +424,9 @@ def test_target_alone(llm, base, suite, reference, group):
     assert _gap([got], base) > _noise(base)
     assert drift[group] < 0.5 * drift[None]
     assert min(drift, key=drift.get) == group  # not some other projection's effect
+    if suite.release:
+        rounding = max(row["bf16_vs_fp32_reference_mean"], _noise(base))
+        assert row["vs_reference_mean"] < 1.5 * rounding
 
 
 def test_bad_adapter_is_refused_and_the_engine_survives(llm, base, suite):
