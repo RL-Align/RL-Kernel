@@ -39,6 +39,7 @@ import os
 import re
 import subprocess
 import sys
+import traceback
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
@@ -83,6 +84,7 @@ _LISTED = re.compile(
     r"(?!aten::|profiler::)|aten::(_softmax|v?dot|.*(mm|mv|_addmm_activation|mkldnn_linear)"
     r"|.*(attention|convolution|(layer|rms|batch|group|instance)_norm).*)$"
 )
+_SIZES = ("peak_allocated_gib", "peak_reserved_gib", "total_gib")
 
 
 class StrictProfileError(ValueError):
@@ -106,8 +108,9 @@ def load_profiles() -> dict[str, Any]:
 
 
 def _get_profile(profile_id: str, component: str | None = None) -> dict[str, Any]:
-    profile = load_profiles().get(profile_id)
-    _require(profile is not None, f"profile {profile_id!r} is not registered")
+    profiles = load_profiles()
+    _require(profile_id in profiles, f"profile {profile_id!r} is not registered")
+    profile = profiles[profile_id]
     known = component is None or component in profile["components"]
     _require(known, f"component {component!r} is not in {profile_id}")
     return profile
@@ -254,8 +257,8 @@ def check_strict_run(
 
 def check_memory(memory: Mapping[str, Any]) -> None:
     """Refuse a memory record without a valid rank, or with sizes that contradict each other."""
-    sizes = [memory.get(f"{name}_gib") for name in ("peak_allocated", "peak_reserved", "total")]
-    ranks = [0, memory.get("rank"), memory.get("world_size")]
+    sizes: list[Any] = [memory.get(name) for name in _SIZES]
+    ranks: list[Any] = [0, memory.get("rank"), memory.get("world_size")]
     _require(
         [type(x) for x in ranks + sizes] == [int] * 3 + [float] * 3
         and ranks[0] <= ranks[1] < ranks[2]
@@ -273,8 +276,7 @@ def _read_memory() -> dict[str, Any]:
     if torch.cuda.is_available():
         sizes = [torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()]
         sizes.append(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
-    names = ("peak_allocated_gib", "peak_reserved_gib", "total_gib")
-    gib = {name: size / 2**30 for name, size in zip(names, sizes)}
+    gib = {name: size / 2**30 for name, size in zip(_SIZES, sizes)}
     return {"rank": rank, "world_size": world_size, **gib}
 
 
@@ -307,15 +309,12 @@ def _in_compiled_call() -> bool:
     PyTorch runs a compiled function eagerly while it is being recorded, so the operators look the
     same. The ``callback`` of the wrapper is ``None`` for ``torch.compiler.disable``.
     """
-    frame: Any = sys._getframe(1)
-    while frame is not None:
-        name = frame.f_code.co_filename
-        if name == eval_frame.__file__ and callable(frame.f_locals.get("callback")):
-            return True
-        if "_aot_autograd" in name:
-            return True
-        frame = frame.f_back
-    return False
+    return any(
+        "_aot_autograd" in frame.f_code.co_filename
+        or frame.f_code.co_filename == eval_frame.__file__
+        and callable(frame.f_locals.get("callback"))
+        for frame, _ in traceback.walk_stack(sys._getframe())
+    )
 
 
 class _AutocastWatch(TorchFunctionMode):

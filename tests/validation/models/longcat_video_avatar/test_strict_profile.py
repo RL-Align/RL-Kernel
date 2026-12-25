@@ -305,9 +305,28 @@ def test_memory_record():
     ):
         with refused("memory"):
             check(make_record(memory={**MEMORY, **change}))
+    for name in ("peak_allocated_gib", "peak_reserved_gib", "total_gib"):
+        with refused("memory"):
+            check_memory({**MEMORY, name: float("nan")})
     for name in MEMORY:
         with refused("memory"):
             check(make_record(memory={k: v for k, v in MEMORY.items() if k != name}))
+
+
+def test_memory_belongs_to_its_rank(monkeypatch):
+    def ranks():
+        memory = strict_profile._read_memory()
+        return memory["rank"], memory["world_size"]
+
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    assert ranks() == (0, 1)
+    monkeypatch.setenv("RANK", "2")
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    assert ranks() == (2, 4)
+    for name, value in (("is_initialized", True), ("get_rank", 5), ("get_world_size", 8)):
+        monkeypatch.setattr(torch.distributed, name, lambda value=value: value)
+    assert ranks() == (5, 8)
 
 
 # --- The recorder, on the CPU with a stand-in profile ---
@@ -570,7 +589,10 @@ def test_flash_attention_route(card):
         {VARLEN: 1, VARLEN_BACKWARD: 1},
     )
     for call, name in (
-        (lambda: backward(flash_attn.flash_attn_func(q, k, v)), "_flash_attn_backward[nondeterministic]"),
+        (
+            lambda: backward(flash_attn.flash_attn_func(q, k, v)),
+            "_flash_attn_backward[nondeterministic]",
+        ),
         (lambda: sdpa(SDPBackend.MATH), "aten::"),
         (lambda: sdpa(SDPBackend.FLASH_ATTENTION), "aten::_scaled_dot_product_flash_attention"),
         (lambda: flash_attn.flash_attn_func(q.half(), k.half(), v.half()), "float16"),
@@ -637,4 +659,3 @@ def test_vendor_block(card, monkeypatch):
     monkeypatch.setattr(flash_attn, "flash_attn_func", lambda q, k, v, **kw: q + v.sum())
     with refused("ran 0 times, expected 3"):
         run_card(card, call, counts)
-

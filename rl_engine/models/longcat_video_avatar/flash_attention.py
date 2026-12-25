@@ -20,9 +20,7 @@ def flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.
     """Attend over BF16 ``[B, S, H, D]`` tensors. All keys are attended."""
     package = _checked_package(q, k, v, ndim=4)
     scale = q.shape[-1] ** -0.5
-    return package.flash_attn_func(
-        q, k, v, dropout_p=0.0, softmax_scale=scale, deterministic=True
-    )
+    return package.flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=scale, deterministic=True)
 
 
 def flash_attention_varlen(
