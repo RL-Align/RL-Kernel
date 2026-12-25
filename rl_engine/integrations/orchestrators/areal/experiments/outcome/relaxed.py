@@ -101,6 +101,7 @@ def _collect(
     enabled: set[bool] = set()
     backends: set[str] = set()
     calls: dict[str, int] = {}
+    ran_in: dict[str, int] = {}
     fallbacks: list[dict[str, Any]] = []
     workers = 0
     for name, payload in readbacks:
@@ -112,6 +113,7 @@ def _collect(
         for path, item in (evidence.get("subpaths") or {}).items():
             calls[path] = calls.get(path, 0) + int(item.get("call_count") or 0)
             if item.get("call_count"):
+                ran_in[path] = ran_in.get(path, 0) + 1
                 backends.add(str(item.get("actual_backend", "unobserved")))
             if item.get("fallback") or item.get("fallback_reason"):
                 fallbacks.append(
@@ -123,6 +125,7 @@ def _collect(
         "backends": sorted(backends),
         "calls": sum(calls.values()),
         "subpath_calls": dict(sorted(calls.items())),
+        "subpath_workers": dict(sorted(ran_in.items())),
         "fallbacks": fallbacks,
     }
 
@@ -163,12 +166,16 @@ def evidence_from_readbacks(
                 reasons.append(f"{name} {side}: {len(seen['fallbacks'])} fallback(s) to native")
             if not seen["calls"]:
                 missing.append(f"{name}/{side}")
-            else:
-                missing += [
-                    f"{name}.{path}/{side}"
-                    for path in required
-                    if not seen["subpath_calls"].get(path)
-                ]
+                continue
+            # Every tensor-parallel rank runs every path, sampling included. Processes that run no
+            # model may leave a readback too, so the count is a minimum, not an equality.
+            count = (expected_workers or {}).get(side, 1)
+            for path in required or seen["subpath_workers"]:
+                ran_in = seen["subpath_workers"].get(path, 0)
+                if not ran_in:
+                    missing.append(f"{name}.{path}/{side}")
+                elif ran_in < count:
+                    missing.append(f"{name}.{path}/{side}: ran in {ran_in} of {count} workers")
         groups[name] = entry
     flagged = [name for name, payload in readbacks if payload.get("deviated_from_preset")]
     if flagged and not any(entry[side]["fallbacks"] for entry in groups.values() for side in SIDES):

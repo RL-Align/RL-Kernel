@@ -121,6 +121,11 @@ def test_a_run_that_kept_its_preset(tmp_path):
         ({"training0": _readback("training", "G1,G2,G3,G4")}, "deviated", "native group ran"),
         ({"rollout0": _readback("rollout", "G1,G3")}, "deviated", "G4 rollout: enabled"),
         ({"training": 3}, "evidence_missing", "training: 3 of 4 workers"),
+        (
+            {"rollout3": _readback("rollout", silent=("lm_head",))},
+            "evidence_missing",
+            "G4.lm_head/rollout: ran in 3 of 4 workers",
+        ),
         ({"rollout": 0}, "evidence_missing", "G3/rollout"),
         ({"training": 0, "rollout": 0}, "no_evidence", "G1/training"),
     ],
@@ -132,6 +137,15 @@ def test_a_run_that_did_not_is_never_as_preset(tmp_path, change, status, text):
     assert not evidence["adherence_verified"]
     assert any(text in line for line in evidence["reasons"] + evidence["evidence_missing"])
     assert relaxed.main([str(run)]) == 1
+
+
+def test_a_process_without_a_model_is_not_counted(tmp_path):
+    idle = _readback("rollout", silent=[path for paths in PATHS.values() for path in paths])
+    run = _run_dir(tmp_path, rollout=5, rollout4=idle)
+    evidence = relaxed.write_evidence(run)
+    assert evidence["status"] == "as_preset", evidence["evidence_missing"]
+    assert evidence["groups"]["G1"]["rollout"]["workers"] == 5
+    assert evidence["groups"]["G1"]["rollout"]["subpath_workers"] == {"rmsnorm": 4, "rope": 4}
 
 
 def test_a_required_path_that_never_ran_is_missing():
