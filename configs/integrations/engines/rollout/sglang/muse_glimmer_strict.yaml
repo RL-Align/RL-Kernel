@@ -6,6 +6,7 @@ env:
   RL_KERNEL_MUSE_BACKEND: cuda
   RL_KERNEL_MUSE_READBACK_DIR: null         # set per run
   RL_KERNEL_MUSE_SGLANG_CHECK_SLOTS: "0"    # 1 in probes (host sync)
+  RL_KERNEL_MUSE_SGLANG_GRAPHS: decode      # item 25 strict decode graphs (eager: disable_decode_cuda_graph)
   # gen 2 (plan item 28), read by L1 on both sides:
   # RL_KERNEL_MUSE_OVERLAY: "1"
   # RL_KERNEL_MUSE_GEN2: "1"
@@ -18,7 +19,9 @@ server_args:
   page_size: 16
   disable_radix_cache: true
   disable_prefill_cuda_graph: true
-  disable_decode_cuda_graph: true
+  disable_decode_cuda_graph: false          # strict decode graphs (pure-decode buckets only)
+  cuda_graph_backend_decode: full
+  cuda_graph_max_bs_decode: 64
   disable_hybrid_swa_memory: true
   enable_mixed_chunk: false
   chunked_prefill_size: 8192                # -1 or a multiple of 512

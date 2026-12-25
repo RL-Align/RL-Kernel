@@ -38,9 +38,9 @@ DEFAULTS: dict[str, Any] = {
     "sglang_mem_fraction_static": 0.6,
     "sglang_chunked_prefill_size": 512,
     "sglang_server_concurrency": 512,
-    # plan item 25: strict decode CUDA graphs (pure-decode buckets up to this batch; 0 = eager, the
-    # release default until the graph gate is green; prefill/mixed batches always run eager)
-    "sglang_decode_graph_max_bs": 0,
+    # plan item 25: strict decode CUDA graphs over pure-decode buckets up to this batch (gated at 64 on
+    # m10-L4 and m15-L4: graph == eager bitwise per bucket); 0 = eager decode. Prefill/mixed run eager.
+    "sglang_decode_graph_max_bs": 64,
     "lora_rank": 32,
     "lora_alpha": 64,
     "lora_targets": list(hn.ALLOWED_TARGETS),
