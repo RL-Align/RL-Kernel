@@ -2,12 +2,22 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import itertools
+import json
 import os
 from unittest.mock import patch
 
 import pytest
 
-from rl_engine.runtime.groups import DENSE_GROUPS, validate_group_selection
+from rl_engine.runtime.groups import (
+    DENSE_GROUPS,
+    GROUP_PRESETS,
+    PROVISIONAL_GROUP_PRESETS,
+    GroupSwitchPlan,
+    ModelFamily,
+    OperatorGroup,
+    ProvisionalGroupPreset,
+    validate_group_selection,
+)
 from rl_engine.runtime.plan import (
     Implementation,
     IntegrationPlan,
@@ -77,6 +87,7 @@ def test_mode_resolution():
         IntegrationPlan.from_mode("strict"),
         IntegrationPlan.from_mode("off"),
         IntegrationPlan.from_mode("relaxed", preset="dense-no-g5"),
+        IntegrationPlan.from_mode("relaxed", preset="relaxed-dense-v0"),
     ],
 )
 @pytest.mark.parametrize("readback_dir", [None, ""], ids=["none", "empty"])
@@ -132,6 +143,7 @@ def test_malformed_environment(monkeypatch, mode, groups):
         (["G1"], None, False),
         (["G2", "G5"], None, False),
         (["G1", "G2", "G3", "G4"], "dense-no-g5", False),
+        (["G1", "G3", "G4"], "relaxed-dense-v0", False),
         (["G1", "G2", "G3", "G4", "G5"], None, False),
     ],
 )
@@ -182,3 +194,227 @@ def test_legacy_refresh_preserves_caller_readback_directory(monkeypatch, tmp_pat
     monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
     configure_integration_environment(IntegrationPlan.from_case_ids())
     assert os.environ["RL_KERNEL_READBACK_DIR"] == str(tmp_path)
+
+
+@patch.dict(os.environ)
+def test_provisional_relaxed_dense_v0_preset_contract_and_execution():
+    assert "relaxed-dense-v0" in GROUP_PRESETS
+    assert GROUP_PRESETS["relaxed-dense-v0"] == (
+        ModelFamily.DENSE,
+        frozenset({OperatorGroup.G1, OperatorGroup.G3, OperatorGroup.G4}),
+    )
+
+    spec = PROVISIONAL_GROUP_PRESETS["relaxed-dense-v0"]
+    assert spec.name == "relaxed-dense-v0"
+    assert spec.version == "0.1.0-provisional"
+    assert spec.model_family is ModelFamily.DENSE
+    assert spec.rl_kernel_groups == frozenset(
+        {OperatorGroup.G1, OperatorGroup.G3, OperatorGroup.G4}
+    )
+    assert spec.native_groups == frozenset({OperatorGroup.G2, OperatorGroup.G5})
+    assert spec.group_states == {
+        "G1": "rl_kernel",
+        "G2": "native",
+        "G3": "rl_kernel",
+        "G4": "rl_kernel",
+        "G5": "native",
+    }
+    assert spec.validated is False
+    assert spec.provisional is True
+    assert dict(spec.error_bounds) == {}
+    assert spec.requires_bitwise_consistency is False
+    assert spec.bitwise_claim is False
+    assert spec.source_candidate == "no-G5-no-G2"
+    assert "8020761974" in spec.source_reference
+    assert not any("#909" in blocker for blocker in spec.blockers)
+    assert any("#1396" in blocker for blocker in spec.blockers)
+    assert "error_bounds" in spec.tbd_fields
+    assert "validated" in spec.tbd_fields
+
+    # Resolving via GroupSwitchPlan and IntegrationPlan routes G1/G3/G4 natively.
+    plan = IntegrationPlan.from_mode("relaxed", preset="relaxed-dense-v0")
+    assert plan.uses_group_routing is True
+    assert plan.group_plan == spec.to_group_switch_plan()
+    assert plan.group_plan == GroupSwitchPlan.resolve("relaxed", preset="relaxed-dense-v0")
+    assert plan.group_plan.validated is False
+    assert plan.group_plan.fail_on_fallback is False
+    assert plan.group_plan.bitwise_consistent_eligible is False
+    for group in (OperatorGroup.G1, OperatorGroup.G3, OperatorGroup.G4):
+        assert plan.group_enabled(group) is True
+    for group in (OperatorGroup.G2, OperatorGroup.G5):
+        assert plan.group_enabled(group) is False
+
+    configure_integration_environment(plan)
+    assert os.environ["RL_KERNEL_GROUPS"] == "G1,G3,G4"
+    assert os.environ["RL_KERNEL_GROUP_MODE"] == "relaxed"
+    assert os.environ["RL_KERNEL_PRESET"] == "relaxed-dense-v0"
+    assert os.environ["RL_KERNEL_GROUPS_VALIDATED"] == "false"
+    assert integration_plan_from_environment() == plan
+
+    os.environ["RL_KERNEL_GROUPS_VALIDATED"] = "true"
+    with pytest.raises(ValueError, match="RL_KERNEL_GROUPS_VALIDATED"):
+        integration_plan_from_environment()
+
+
+def test_provisional_preset_serialization_and_fingerprint_sensitivity():
+    spec = PROVISIONAL_GROUP_PRESETS["relaxed-dense-v0"]
+    assert len(spec.sha256) == 64
+    assert spec.sha256 == PROVISIONAL_GROUP_PRESETS["relaxed-dense-v0"].sha256
+
+    different_version = ProvisionalGroupPreset(
+        name="relaxed-dense-v0",
+        version="0.2.0-provisional",
+        model_family=ModelFamily.DENSE,
+        rl_kernel_groups=frozenset({OperatorGroup.G1, OperatorGroup.G3, OperatorGroup.G4}),
+    )
+    different_groups = ProvisionalGroupPreset(
+        name="relaxed-dense-v0",
+        version=spec.version,
+        model_family=ModelFamily.DENSE,
+        rl_kernel_groups=frozenset(
+            {OperatorGroup.G1, OperatorGroup.G2, OperatorGroup.G3, OperatorGroup.G4}
+        ),
+    )
+    assert spec.sha256 != different_version.sha256
+    assert spec.sha256 != different_groups.sha256
+
+    payload = json.loads(json.dumps(spec.to_dict()))
+    assert payload["name"] == "relaxed-dense-v0"
+    assert payload["validated"] is False
+    assert payload["provisional"] is True
+    assert payload["error_bounds"] == {}
+    assert payload["requires_bitwise_consistency"] is False
+    assert payload["bitwise_claim"] is False
+    assert payload["rl_kernel_groups"] == ["G1", "G3", "G4"]
+    assert payload["native_groups"] == ["G2", "G5"]
+    assert payload["sha256"] == spec.sha256
+
+    record = json.loads(json.dumps(spec.to_preset_selection_record()))
+    assert record == spec.to_group_switch_plan().to_preset_selection_record()
+    assert record["mode"] == "relaxed"
+    assert record["preset"] == {
+        "name": "relaxed-dense-v0",
+        "version": "0.1.0-provisional",
+        "sha256": spec.sha256,
+        "validated": False,
+        "provisional": True,
+        "error_bounds": {},
+    }
+    assert record["rl_kernel_groups"] == ["G1", "G3", "G4"]
+    assert record["native_groups"] == ["G2", "G5"]
+    assert record["groups"] == spec.group_states
+    assert record["validated"] is False
+    assert record["requires_bitwise_consistency"] is False
+    assert record["bitwise_claim"] is False
+
+    # Plans without a registered preset metadata entry fail closed on to_preset_selection_record.
+    with pytest.raises(ValueError, match="registered presets"):
+        GroupSwitchPlan.resolve("relaxed", groups_override="G1").to_preset_selection_record()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        (
+            {
+                "name": "",
+                "version": "0.1.0-provisional",
+                "model_family": ModelFamily.DENSE,
+                "rl_kernel_groups": frozenset({OperatorGroup.G1}),
+            },
+            "name must be non-empty",
+        ),
+        (
+            {
+                "name": "p",
+                "version": " ",
+                "model_family": ModelFamily.DENSE,
+                "rl_kernel_groups": frozenset({OperatorGroup.G1}),
+            },
+            "version must be non-empty",
+        ),
+        (
+            {
+                "name": "p",
+                "version": "0.1.0-provisional",
+                "model_family": ModelFamily.DENSE,
+                "rl_kernel_groups": frozenset({OperatorGroup.G1, OperatorGroup.G3}),
+                "validated": True,
+                "provisional": True,
+                "error_bounds": {"logp_abs_p99": 1e-3},
+            },
+            "validated=False",
+        ),
+        (
+            {
+                "name": "p",
+                "version": "0.1.0",
+                "model_family": ModelFamily.DENSE,
+                "rl_kernel_groups": frozenset({OperatorGroup.G1, OperatorGroup.G3}),
+                "validated": True,
+                "provisional": False,
+                "error_bounds": {},
+            },
+            "must declare error_bounds",
+        ),
+        (
+            {
+                "name": "p",
+                "version": "0.1.0-provisional",
+                "model_family": ModelFamily.DENSE,
+                "rl_kernel_groups": frozenset({OperatorGroup.G1, OperatorGroup.G5}),
+            },
+            "G5 requires G2",
+        ),
+        (
+            {
+                "name": "p",
+                "version": "0.1.0-provisional",
+                "model_family": ModelFamily.DENSE,
+                "rl_kernel_groups": DENSE_GROUPS,
+            },
+            "use strict",
+        ),
+        (
+            {
+                "name": "p",
+                "version": "0.1.0-provisional",
+                "model_family": ModelFamily.DENSE,
+                "rl_kernel_groups": frozenset(),
+            },
+            "use off",
+        ),
+        (
+            {
+                "name": "p",
+                "version": "0.1.0-provisional",
+                "model_family": ModelFamily.DENSE,
+                "rl_kernel_groups": frozenset({OperatorGroup.G6}),
+            },
+            "dense does not support G6",
+        ),
+        (
+            {
+                "name": "p",
+                "version": "0.1.0-provisional",
+                "model_family": ModelFamily.DENSE,
+                "rl_kernel_groups": frozenset({OperatorGroup.G1}),
+                "error_bounds": {"logp_abs_p99": -0.1},
+            },
+            "non-negative",
+        ),
+        (
+            {
+                "name": "p",
+                "version": "0.1.0-provisional",
+                "model_family": ModelFamily.DENSE,
+                "rl_kernel_groups": frozenset({OperatorGroup.G1}),
+                "error_bounds": {"logp_abs_p99": True},
+            },
+            "must be a number",
+        ),
+    ],
+)
+def test_provisional_preset_rejects_invalid_definitions(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        ProvisionalGroupPreset(**kwargs)

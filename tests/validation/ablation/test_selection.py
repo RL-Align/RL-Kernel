@@ -714,3 +714,273 @@ def test_fingerprints_and_backward_compatible_serialization():
         )
     with pytest.raises(GroupSelectionError, match="path component"):
         AblationCase(case_id="a/b", selection=unit_sel, category="custom")
+
+
+def test_provisional_relaxed_dense_v0_selection_reaches_groups_runtime():
+    from rl_engine.runtime.groups import GROUP_PRESETS as RUNTIME_GROUP_PRESETS
+    from rl_engine.runtime.plan import integration_plan_from_environment
+
+    assert GROUP_PRESETS["relaxed-dense-v0"] == frozenset({"G1", "G3", "G4"})
+    assert GROUP_PRESETS["relaxed-dense-v0"] == frozenset(
+        group.value for group in RUNTIME_GROUP_PRESETS["relaxed-dense-v0"][1]
+    )
+
+    sel = GroupSelection.from_groups(("G1", "G3", "G4"), preset="relaxed-dense-v0")
+    assert sel.granularity == "group"
+    assert sel.preset == "relaxed-dense-v0"
+    assert sel.mode_name() == "relaxed"
+    assert sel.validated is False
+    assert sel.enabled_groups() == ("G1", "G3", "G4")
+    assert sel.native_groups() == ("G2", "G5")
+
+    # Distinct from unpresetted no-G5-no-G2 in fingerprint, while default matrix stays unchanged.
+    raw = GroupSelection.from_groups(("G1", "G3", "G4"))
+    assert selection_fingerprint(sel) != selection_fingerprint(raw)
+    full_map = {case.case_id: case for case in build_default_matrix(include_g5=True)}
+    assert full_map["no-G5-no-G2"].selection.preset is None
+
+    # Wrong group sets and unit-granularity requests are rejected.
+    with pytest.raises(GroupSelectionError, match="requires relaxed group set"):
+        GroupSelection.from_groups(("G1", "G2", "G3", "G4"), preset="relaxed-dense-v0")
+    with pytest.raises(GroupSelectionError, match="requires relaxed group set"):
+        GroupSelection.from_groups(("G1", "G3"), preset="relaxed-dense-v0")
+    with pytest.raises(GroupSelectionError, match="preset is not supported for 'unit'"):
+        GroupSelection(
+            units={"attention": "rl_kernel", "ffn": "native", "logp": "rl_kernel"},
+            granularity="unit",
+            preset="relaxed-dense-v0",
+        )
+
+    # Resolves directly against the real GroupSwitchPlan from rl_engine.runtime.groups.
+    switch_plan = sel.to_group_switch_plan()
+    assert switch_plan.preset == "relaxed-dense-v0"
+    assert switch_plan.validated is False
+    assert switch_plan.bitwise_consistent_eligible is False
+    assert {g.value for g in switch_plan.enabled_groups} == {"G1", "G3", "G4"}
+
+    # Runtime env exports validated=false and round-trips through selection_from_environment
+    # and integration_plan_from_environment.
+    env = selection_runtime_env(sel)
+    assert env[GROUP_ENV_VARS["groups"]] == "G1,G3,G4"
+    assert env[GROUP_ENV_VARS["mode"]] == "relaxed"
+    assert env[GROUP_ENV_VARS["preset"]] == "relaxed-dense-v0"
+    assert env[GROUP_ENV_VARS["validated"]] == "false"
+    assert env[RUNTIME_MODE_ENV] == "relaxed"
+    assert env[PROVIDER_STRICT_ENV] == "0"
+
+    round_tripped = selection_from_environment(env)
+    assert round_tripped == sel
+    assert round_tripped.validated is False
+
+    old_env = {key: os.environ.get(key) for key in env}
+    try:
+        os.environ.update(env)
+        runtime_plan = integration_plan_from_environment()
+        assert runtime_plan.uses_group_routing is True
+        assert runtime_plan.group_plan == switch_plan
+    finally:
+        for key, prev in old_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+
+    for valid_false in ("false", " False ", "fAlSe"):
+        decoded = selection_from_environment({**env, GROUP_ENV_VARS["validated"]: valid_false})
+        assert decoded == sel
+        assert decoded.validated is False
+
+    for invalid_true in ("true", " True ", "tRuE"):
+        with pytest.raises(GroupSelectionError, match="conflicts with selection validated=False"):
+            selection_from_environment({**env, GROUP_ENV_VARS["validated"]: invalid_true})
+
+    # Upstream G1-G5 ConsistencySelection adapter keeps relaxed-dense-v0 unvalidated.
+    @dataclass
+    class FakeGroupSelection:
+        groups: dict[str, str]
+        mode: str = "relaxed"
+        preset: str = "relaxed-dense-v0"
+        model_family: str = "dense"
+
+    adapted = GroupSelection.from_consistency_selection(
+        FakeGroupSelection(
+            groups={
+                "G1": "rl_kernel",
+                "G2": "native",
+                "G3": "rl_kernel",
+                "G4": "rl_kernel",
+                "G5": "native",
+            }
+        )
+    )
+    assert adapted == sel
+    assert adapted.validated is False
+
+
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [
+        # Non-string values for RL_KERNEL_GROUPS_VALIDATED must raise GroupSelectionError.
+        (
+            {
+                GROUP_ENV_VARS["groups"]: "G1,G3,G4",
+                GROUP_ENV_VARS["mode"]: "relaxed",
+                GROUP_ENV_VARS["preset"]: "relaxed-dense-v0",
+                GROUP_ENV_VARS["validated"]: False,
+            },
+            "must be a string",
+        ),
+        (
+            {
+                GROUP_ENV_VARS["groups"]: "G1,G3,G4",
+                GROUP_ENV_VARS["mode"]: "relaxed",
+                GROUP_ENV_VARS["preset"]: "relaxed-dense-v0",
+                GROUP_ENV_VARS["validated"]: True,
+            },
+            "must be a string",
+        ),
+        (
+            {
+                GROUP_ENV_VARS["groups"]: "G1,G3,G4",
+                GROUP_ENV_VARS["mode"]: "relaxed",
+                GROUP_ENV_VARS["preset"]: "relaxed-dense-v0",
+                GROUP_ENV_VARS["validated"]: ["false"],
+            },
+            "must be a string",
+        ),
+        (
+            {
+                GROUP_ENV_VARS["groups"]: "G1,G3,G4",
+                GROUP_ENV_VARS["mode"]: "relaxed",
+                GROUP_ENV_VARS["preset"]: "relaxed-dense-v0",
+                GROUP_ENV_VARS["validated"]: None,
+            },
+            "must be a string",
+        ),
+        # Non-string values for mode, groups, model_family, preset, and unit CASE vars.
+        (
+            {GROUP_ENV_VARS["groups"]: "G1", GROUP_ENV_VARS["mode"]: True},
+            "must be a string",
+        ),
+        (
+            {GROUP_ENV_VARS["groups"]: "G1", GROUP_ENV_VARS["mode"]: None},
+            "must be a string",
+        ),
+        (
+            {GROUP_ENV_VARS["groups"]: ["G1"], GROUP_ENV_VARS["mode"]: "relaxed"},
+            "must be a string",
+        ),
+        (
+            {GROUP_ENV_VARS["groups"]: None, GROUP_ENV_VARS["mode"]: "relaxed"},
+            "must be a string",
+        ),
+        (
+            {GROUP_ENV_VARS["groups"]: None},
+            GROUP_ENV_VARS["mode"],
+        ),
+        (
+            {
+                GROUP_ENV_VARS["groups"]: "G1",
+                GROUP_ENV_VARS["mode"]: "relaxed",
+                GROUP_ENV_VARS["model_family"]: ["dense"],
+            },
+            "must be a string",
+        ),
+        (
+            {
+                GROUP_ENV_VARS["groups"]: "G1",
+                GROUP_ENV_VARS["mode"]: "relaxed",
+                GROUP_ENV_VARS["model_family"]: None,
+            },
+            "must be a string",
+        ),
+        (
+            {
+                GROUP_ENV_VARS["groups"]: "G1,G3,G4",
+                GROUP_ENV_VARS["mode"]: "relaxed",
+                GROUP_ENV_VARS["preset"]: None,
+            },
+            "must be a string",
+        ),
+        (
+            {
+                GROUP_ENV_VARS["groups"]: "G1,G3,G4",
+                GROUP_ENV_VARS["mode"]: "relaxed",
+                GROUP_ENV_VARS["preset"]: ["relaxed-dense-v0"],
+            },
+            "must be a string",
+        ),
+        (
+            {CASE_ENV_VARS["attention"]: True},
+            "must be a string",
+        ),
+        (
+            {CASE_ENV_VARS["attention"]: ["R/R"]},
+            "must be a string",
+        ),
+        (
+            {CASE_ENV_VARS["attention"]: None},
+            "must be a string",
+        ),
+    ],
+)
+def test_selection_from_environment_rejects_non_string_env_values(env, match):
+    with pytest.raises(GroupSelectionError, match=match):
+        selection_from_environment(env)
+
+
+def test_selection_from_environment_normalizes_validated_and_rejects_non_mapping():
+    with pytest.raises(GroupSelectionError, match="environment must be a mapping"):
+        selection_from_environment(["RL_KERNEL_GROUPS=G1"])  # type: ignore[arg-type]
+
+    # Strict selection has validated=True: mixed-case / padded true succeeds, false fails.
+    for valid_true in (" True ", "tRuE"):
+        decoded = selection_from_environment(
+            {
+                GROUP_ENV_VARS["groups"]: "G1,G2,G3,G4,G5",
+                GROUP_ENV_VARS["mode"]: "strict",
+                GROUP_ENV_VARS["validated"]: valid_true,
+            }
+        )
+        assert decoded.is_strict()
+        assert decoded.validated is True
+
+    for invalid_false in (" False ", "fAlSe"):
+        with pytest.raises(GroupSelectionError, match="conflicts with selection validated=True"):
+            selection_from_environment(
+                {
+                    GROUP_ENV_VARS["groups"]: "G1,G2,G3,G4,G5",
+                    GROUP_ENV_VARS["mode"]: "strict",
+                    GROUP_ENV_VARS["validated"]: invalid_false,
+                }
+            )
+
+    # Named presets (dense-no-g5, relaxed-dense-v0) both have validated=False under #909.
+    for groups_str, preset_name in (
+        ("G1,G2,G3,G4", "dense-no-g5"),
+        ("G1,G3,G4", "relaxed-dense-v0"),
+    ):
+        for valid_false in (" False ", "fAlSe"):
+            decoded = selection_from_environment(
+                {
+                    GROUP_ENV_VARS["groups"]: groups_str,
+                    GROUP_ENV_VARS["mode"]: "relaxed",
+                    GROUP_ENV_VARS["preset"]: preset_name,
+                    GROUP_ENV_VARS["validated"]: valid_false,
+                }
+            )
+            assert decoded.preset == preset_name
+            assert decoded.validated is False
+
+        for invalid_true in (" True ", "tRuE"):
+            with pytest.raises(
+                GroupSelectionError, match="conflicts with selection validated=False"
+            ):
+                selection_from_environment(
+                    {
+                        GROUP_ENV_VARS["groups"]: groups_str,
+                        GROUP_ENV_VARS["mode"]: "relaxed",
+                        GROUP_ENV_VARS["preset"]: preset_name,
+                        GROUP_ENV_VARS["validated"]: invalid_true,
+                    }
+                )

@@ -29,9 +29,10 @@ configure_integration_environment(plan)
 - `strict` enables G1–G5 for Dense and raises if a selected group encounters
   an unsupported route.
 - `relaxed` requires a nonempty proper subset. Pass explicit
-  `groups_override` to `from_mode()`, use `from_groups()`, or choose the
-  `dense-no-g5` preset. The preset names G1–G4 but has no declared error
-  bounds. Both the preset and custom subsets report `validated=False`
+  `groups_override` to `from_mode()`, use `from_groups()`, or choose a
+  registered preset (`dense-no-g5` for G1–G4, or the provisional Task 14 preset
+  `relaxed-dense-v0` for G1/G3/G4). Neither preset declares finalized Task 14
+  error bounds yet. Both presets and custom subsets report `validated=False`
   in the plan, ablation harness and worker environment. Relaxed selections
   are ineligible for a bitwise-consistency claim.
 - `off` and `observe` disable all groups. `audit` and `auto` retain the

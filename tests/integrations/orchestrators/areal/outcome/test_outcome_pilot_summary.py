@@ -12,6 +12,7 @@ import pytest
 
 from rl_engine.integrations.orchestrators.areal.experiments.outcome import pilot_summary
 from rl_engine.integrations.orchestrators.areal.experiments.outcome.protocol_view import load_view
+from rl_engine.runtime.groups import PROVISIONAL_GROUP_PRESETS, GroupSwitchPlan
 
 pytestmark = pytest.mark.unit
 
@@ -276,6 +277,42 @@ def test_b2_preset_identity_and_deviation(view):
 def test_b2_without_selection_file_is_flagged(view):
     s = summarize(view, record(view, "B0", B0), record(view, "B2", ramp(155), step_s=10.5))
     assert s["arms"]["B2"]["preset"]["adherence"] == "no_selection"
+
+
+def test_b2_provisional_preset_record_matches_pilot_summary_contract(view):
+    provisional = PROVISIONAL_GROUP_PRESETS["relaxed-dense-v0"]
+    plan = GroupSwitchPlan.resolve("relaxed", preset="relaxed-dense-v0")
+    selection = plan.to_preset_selection_record()
+    assert selection == provisional.to_preset_selection_record()
+    evidence = {
+        "preset": {"sha256": provisional.sha256},
+        "status": "as_preset",
+        "deviates_from_preset": False,
+        "reasons": [],
+        "evidence_missing": [],
+    }
+    s = summarize(
+        view,
+        record(view, "B0", B0),
+        record(view, "B1", ramp(190), step_s=12.0),
+        record(view, "B2", ramp(155), step_s=10.5),
+        selection=selection,
+        evidence=evidence,
+    )
+    preset = s["arms"]["B2"]["preset"]
+    assert preset["problems"] == []
+    assert preset["name"] == "relaxed-dense-v0"
+    assert preset["version"] == "0.1.0-provisional"
+    assert preset["sha256"] == provisional.sha256
+    assert preset["rl_kernel_groups"] == ["G1", "G3", "G4"]
+    assert preset["native_groups"] == ["G2", "G5"]
+    assert preset["error_bounds"] == {}
+    assert preset["adherence"] == "as_preset"
+    assert preset["bitwise_claim"] is False
+    assert s["arms"]["B2"]["bitwise"] == "not bitwise (relaxed)"
+    detail = "\n".join(pilot_summary.arm_detail_lines(s))
+    assert "relaxed `relaxed-dense-v0` 0.1.0-provisional" in detail
+    assert "not bitwise (relaxed)" in detail
 
 
 def test_b0_plus_shown_but_not_decided(view):
