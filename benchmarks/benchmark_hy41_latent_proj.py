@@ -2,10 +2,10 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Benchmark the Hy4.1-flash latent projections (3072 <-> 1536) against native PyTorch.
 
-Native is what vLLM runs: ``x @ W.T`` for the down-projection and ``shared.addmm_(routed, W.T)``
-for the up-projection with the shared merge (cuBLAS, not batch invariant). CUDA-graph replay,
-median, microseconds. ``--sweep`` times other tile shapes and says whether their bytes equal those
-of ``TILE``; only such a shape may replace ``TILE`` or ``WIDE_TILE``.
+Native is what vLLM runs: ``x @ W.T`` for the down-projection and ``shared.addmm_(routed, W.T)`` for
+the up-projection with the shared merge (cuBLAS). CUDA-graph replay, median, microseconds.
+``--sweep`` times other tile shapes and says whether their bytes equal those of ``TILE``; only such
+a shape may replace ``TILE`` or ``WIDE_TILE``.
 """
 
 from __future__ import annotations

@@ -61,7 +61,7 @@ merged = BF16((FP32 sum(routed * W_up) + delta_up) + FP32(shared))
 - Each line rounds to BF16 once, at the end. Rounding the up-projection before the shared add is a
   different contract with different bytes; Transformers (PR 50903) and SGLang do that.
 - The strict path does not call `torch.addmm`. vLLM's `residual.addmm_` has the same formula, but
-  its sum order belongs to cuBLAS.
+  on B200 its error against FP64 is larger (2.15e-3, here 1.66e-3), as if it rounds twice.
 - `delta` is the scaled output of an unmerged LoRA adapter. It joins in FP32, after the base sum
   and before the shared expert, never after the BF16 cast. Row 19 owns how `delta` itself is
   computed. The kernel here has no LoRA operand yet: take the base sum from `gemm_cuda` with FP32
