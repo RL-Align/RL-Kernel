@@ -682,6 +682,8 @@ std::vector<torch::Tensor> moe_swiglu_quant(torch::Tensor z, torch::Tensor p_s,
                                             c10::optional<torch::Tensor> token);
 // DSv4 MoE route plan (csrc/cuda/moe/moe_route_plan.cu)
 std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts);
+// Hy4.1-flash Top-16 instance of the same counting sort
+std::vector<torch::Tensor> moe_route_plan_top16(torch::Tensor ids, int64_t num_experts);
 // DSv4 MoE combine / backward fan-in (csrc/cuda/moe/moe_slot_sum.cu)
 void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Tensor> shared,
                   std::optional<torch::Tensor> residual, torch::Tensor out);
@@ -791,6 +793,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("moe_route_plan", &moe_route_plan,
           "DSv4 MoE route plan: stable counting sort of (token, slot) pairs by expert"
           " -> (perm, token, inv, expert_offsets)");
+    m.def("moe_route_plan_top16", &moe_route_plan_top16,
+          "Hy4.1-flash MoE route plan: moe_route_plan for ids [T, 16]");
     m.def("moe_slot_sum", &moe_slot_sum,
           "DSv4 MoE combine / dX fan-in: slot-ordered FP32 sum + shared + residual",
           py::arg("rows"), py::arg("inv"), py::arg("shared"), py::arg("residual"),
