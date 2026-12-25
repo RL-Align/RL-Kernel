@@ -1,7 +1,12 @@
-# Muse-Glimmer zero-mismatch LoRA RL on Miles + strict SGLang: release v1 (DRAFT)
+# Muse-Glimmer zero-mismatch LoRA RL on Miles + strict SGLang: release v1
 
-Status: DRAFT. Written 2026-12-25 on the 2x H100 box. The release regression fills in the fields marked PENDING:
-the tag, item 25 and the final regression. Tag: `release/muse-miles-v1` (PENDING: the commit and tree of the tag).
+Status: RELEASE v1, 2026-12-25, 2x H100 box. Tag `release/muse-miles-v1` (local tag on this commit; `git show
+release/muse-miles-v1` gives the commit, tree, contract ids and evidence paths). The final regression ran on
+`12f668a1c` (Miles runs) and `22929ae54` (= 12f668a1c + the regenerated P14 reference: P14 bit check and the
+`run_8x.sh --rehearsal-2x` runbook rehearsal); the tagged commit adds only this documentation on top of 22929ae54. Full report: `~/rlk-muse/out-release/REPORT.md`.
+
+The 8x run (4 strict SGLang TP1 engines + TorchTitan FSDP2 DP4, plan item 23) has not run yet:
+`scripts/miles_e2e_lora/run_8x.sh --variant 1.0`, then `--variant 1.5`, on the 8x box.
 
 ## What is in
 
@@ -70,9 +75,11 @@ the tag, item 25 and the final regression. Tag: `release/muse-miles-v1` (PENDING
 | M2 (L16, 10 judged steps per variant) | 1.0 and 1.5 pass: 0/179977 and 0/179532, nc_gate GATE PASS 10/10, NC-A/B/C PASS-AS-CONTROL |
 | M3-lite (52 layers, seq 16384) | 1.0: 24 steps (4 runs, 20 judged), 0/387748. 1.5: 16 steps (13 judged), 0/262084. 52L controls PASS-AS-CONTROL |
 | Rollout cost, strict vs native, same strict-v1 flags | L16 1.06-1.09x; 52L 0.94-1.01x per step (parity) |
-| Trainer cost | forward 1.05x native, forward+backward 2.4x native (L16 standalone) |
-| Item 25: graph-safe strict decode, vs native SGLang defaults (budget <= 1.10x end to end) | **PENDING**: graph == eager per bucket; measured ratio; gap if > 1.10x |
-| Final regression at the tag | **PENDING** |
+| Trainer cost (bwdperf track) | L16 standalone forward+backward 1.13x native at 383 tokens, 1.29x at 2.1k tokens (was 2.4x); forward at parity. 52L 383 tokens 769 -> 248 ms |
+| Item 25: graph-safe strict decode (release default, `sglang_decode_graph_max_bs` 64) | graph == eager bitwise in all 17 probe groups (decode buckets b1..b64) on m10-L4 and m15-L4, at the graph track and again at the regression; adapter push under graphs 0/6805; stale-adapter NC caught (2042) |
+| Item 25 speed vs native SGLang defaults (budget <= 1.10x) | **MISSED.** m10-L16, 1 H100: batch-1 decode 118.7 vs 135.9 tok/s (native 1.145x faster), concurrency-64 4907 vs 6513 tok/s (1.33x; 1.22x with chunked prefill 8192). Strict eager was 76.7 / 3492 |
+| Miles step at L16, release head, 1 trainer GPU + 1 engine | m10 17.4-17.7 s, m15 17.7-18.2 s per steady step (M2: 32.2 / 33.2 s); rollout 3.6 s / 3.9-4.0 s; native rollout under the same strict flags (NC-B) 3.2 s, so strict rollout 1.12x, whole step at parity or better |
+| Final regression (`12f668a1c`) | **PASS.** Miles 1+1, release default flags, gen 2 both sides: m10-L4 and m15-L4 2 steps 0 mismatches, k3 0, abs_diff/kl/ppo_kl 0, recount AGREE, every decode step a graph replay; NC-B PASS-AS-CONTROL; m10-L16 and m15-L16 3 steps 0 mismatches; P14 bit check PASS (121/121 digests equal on both cuts, reference regenerated at the release tree); runbook rehearsal (`run_8x.sh --rehearsal-2x`) PASS for 1.0 (preflight P01-P16 PASS, smoke 3 steps 0/49152, referees PASS) and PASS for 1.5 (preflight P01-P16 PASS, smoke 3 steps 0/49152, referees PASS); both on `22929ae54` |
 | 8x final run | not run here; the user runs `run_8x.sh` on 8x H100 |
 
 ## Known gaps
@@ -82,10 +89,15 @@ the tag, item 25 and the final regression. Tag: `release/muse-miles-v1` (PENDING
 - **M4 long context is not in v1.** A TP1 engine holds about two 128k sequences, so M4 needs TP-F. v1 is certified at
   seq/context 16384 for training. The SGLang context cap is 131072.
 - **verl / vLLM:** out of scope for this release.
-- **Item 25: graph-safe strict decode.** PENDING, filled by the release regression:
-  - graph == eager bitwise per decode bucket:
-  - end-to-end ratio vs native SGLang defaults:
-  - gap vs the 1.10x budget:
+- **Item 25: graph-safe strict decode is in and is the default, but the 1.10x budget is missed.**
+  - graph == eager bitwise per decode bucket: yes (b1..b64, both variants).
+  - vs native SGLang defaults: 1.145x at batch 1, 1.33x at concurrency 64 (decode throughput, m10-L16, 1 H100).
+  - The gap is GPU time: the deterministic gen-2 kernels and the second vocab-size LM-head pass
+    (`MuseHead.selected_logprob` after sampling). The SGLang scheduler waits on the GPU 55% of its loop. Closing it
+    needs kernel work.
+  - Batches over 64 rows, prefill/mixed batches and the batch after an adapter layout change run eager (counted in the
+    readback, bitwise equal). Eager decode: `--override '{"sglang_decode_graph_max_bs": 0}'`.
+  - Full (non-LoRA) weight updates do not refresh the gen-2 packed weight copies (as before); the recipe is LoRA-only.
 - **M3.0 (20 steps in one run, plus controls on it) was not done on 2x.** M3-lite ran 4 x 6 steps (1.0) and 4 + 6 + 6
   steps (1.5) as independent runs, because of the 15-min job cap and the lack of LoRA save at the pin. The 8x 1.0 run
   (21 trained / 20 judged steps) is the first 20-step single run.
@@ -95,16 +107,20 @@ the tag, item 25 and the final regression. Tag: `release/muse-miles-v1` (PENDING
 - **Item 24 (sample from the reported projection) is deferred to L1.** The sampling-logits equality test passes, but
   the sampler uses a second projection.
 - **FIX_REVIEW findings open:**
-  - M-2: the item-27 checksum ignores position and does not cover LoRA. It matters for the DP4 trainer; see CONTRACTS
-    "Release 8x layout" for the harden track's status.
-  - m-1, m-2, m-4 and the nits.
-- **The engine i == engine j probe (item 23, 8x only)** is owned by the harden track. See CONTRACTS "Release 8x layout"
-  for its flag and status.
+  - M-2 fixed: the item-27 guard is a position-aware digest over base and LoRA (`muse_strict.position_digest`), one
+    Triton launch per layer (`position_digests`, bit-equal to the definition). m-1, m-2, n-1, n-2 fixed.
+  - Open: m-4 (the trainer base digest is computed once, not per step), n-3, n-4.
+- **The engine i == engine j probe (item 23, 8x only) is not built.** The verdict checks that the engines agree on
+  structure (base weights, adapter, contract, layers), and each engine is compared bit for bit with the trainer on its
+  own samples, so engine equality holds only indirectly.
 - **Untested at 8x.** The 4-engine broadcast group (world 5) and the DP4 trainer are covered by the multi-GPU track on
   2 GPUs only. On the 8x box, `run_8x.sh` runs the L4-cut smoke on the full 8x layout first.
 - **Performance.**
-  - The strict SGLang weight load takes ~97 s, against ~10 s native.
+  - Decode is 1.145x / 1.33x slower than native SGLang defaults (item 25 above).
+  - The strict SGLang weight load: L16 49.9 -> 25.9 s (native 3.5 s); 52L measured 97 s before the bwdperf fix
+    (views check on the GPU now), ~20 s projected, not measured.
   - SGLang copies q|k|v|gate (~5.6 GiB at 52L).
-  - The trainer forward+backward is 2.4x native (bwdperf track).
+  - Trainer forward+backward 1.13-1.29x native at L16 (a full weight transpose per LoRA backward remains). The 52L
+    Miles step was not re-measured (M3-lite 93.5-102 s; projected ~55-60 s).
 - **Bytes depend on the build environment.** One build (miles-env) must serve trainer and rollout. On a new box,
   preflight P14 compares the gen-2 digests with this box's before anything runs.

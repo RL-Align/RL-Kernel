@@ -34,12 +34,13 @@ The runbook is [`docs/integrations/orchestrators/miles/muse-glimmer.md`](../inte
 | L1 backward memory | `fix/l1-bwd-mem` fad0ece78 + 03cb1166a | bits unchanged | **Fixed** (torch 2.7 only; see below). Not needed in miles-env | `~/rlk-muse/out-b0/BWD_MEMORY.md` |
 | **M0**, env + plumbing (gen 1 + ov/all) | miles/muse `f1f6f0aee` | gen-1 / overlay contract (`gated_gen2: false`) | **PASS (plumbing, not gated).** See "M0" below | `~/rlk-muse/out-miles-m0/REPORT.md` |
 | **M1**, full gate, gen 2 both sides (L1/L4 cuts) | `829649c65` (gen2/all merged as 3a995d8a7; tree `c3efb4b4acdb`) | C2 | **1.0 green, 1.5 green.** See "M1" below | `~/rlk-muse/out-miles-m1/REPORT.md`, `tables.md`, `g7/state` |
-| FIX_REVIEW of f1f6f0aee..829649c65 | - | - | No BLOCKER; 3 major, 6 minor, 4 nit. M-1, M-3, m-3, m-5 and m-6 fixed later; M-2, m-1, m-2 and m-4 open | `~/rlk-muse/miles/FIX_REVIEW.md`, `REVIEW.md` |
+| FIX_REVIEW of f1f6f0aee..829649c65 | - | - | No BLOCKER; 3 major, 6 minor, 4 nit. M-1, M-3, m-3, m-5 and m-6 fixed later; M-2, m-1, m-2, n-1, n-2 fixed in the release (rel/harden, Triton digest 206eeab19); m-4, n-3, n-4 open | `~/rlk-muse/miles/FIX_REVIEW.md`, `REVIEW.md` |
 | **M2** short, L16 cuts, 10 judged steps + NC-A/B/C | `3ec56469e` (frozen worktree m2run; 8386aa7c2 and 3f59f3442 change only the referee) | C2 | **1.0 pass, 1.5 pass.** See "M2" below | `~/rlk-muse/out-m2/REPORT.md`, `tables.md`, `results.tsv` |
 | **M3-lite**, full 52 layers, TP1, seq 16384 | `a38d78a46` + `b2e805eb1` (frozen worktree m3run, tree `cd5b8f22cc51`) | C2 | **1.0 pass (24 steps), 1.5 pass (16 steps).** See "M3-lite" below | `~/rlk-muse/out-m3lite/REPORT.md`, `results.tsv`, `~/rlk-muse/out-m2/FINAL_EVIDENCE.md` |
 | Verdict hardening after M3-lite | `009aeda62`, `5d00ac978`, `0ee2b0203`, `59df92bbb`, `cffb26cb2` | - | FIX_REVIEW M-1 (a strict verdict needs a clean SGLang views-vs-checkpoint report; applied afterwards to the M3-lite logs: 627/627 clean), M-3, m-3, m-5, m-6 | `git log 3f59f3442..cffb26cb2` on miles/muse |
 | Gate 7 pre-W10 (TP2 == TP1 framework gate) | tree `c3efb4b4acdb` (M1) | - | (a), (b) and (c) green; see "Gate 7" below | `~/rlk-muse/out-miles-m1/g7/state/gate7_status.json`, `~/rlk-muse/out-gate7/` |
-| Graph-safe strict decode (item 25) | graph track `rel/graph` (first cut `49b6baa5a`, `RL_KERNEL_MUSE_SGLANG_GRAPHS=decode`) | must keep C2 bytes (graph == eager per bucket) | **PENDING (filled by the release regression)**: graph == eager per decode bucket, end-to-end ratio vs native SGLang defaults | `~/rlk-muse/out-release/` (release regression) |
+| Graph-safe strict decode (item 25) | `rel/graph` a5d1eb5a3, merged; release default | C2 (graph == eager per bucket) | graph == eager bitwise, 17/17 probe groups (b1..b64), m10-L4 and m15-L4; M1a with graphs 0/30906; LoRA under graphs 0/6805; stale-adapter NC 2042 | `~/rlk-muse/out-release/graph/REPORT.md`, `~/rlk-muse/out-release/final/` |
+| Release final regression | `12f668a1c` | C2 | PASS (see the release notes) | `~/rlk-muse/out-release/REPORT.md` |
 | 8x final run (item 23) | release tag `release/muse-miles-v1` | C2 | **NOT RUN on this rental.** The user runs it with `scripts/miles_e2e_lora/run_8x.sh` | `<out>/RELEASE_VERDICT.json` on the 8x box |
 
 ### Gen-2 kernel gate
@@ -125,7 +126,8 @@ All controls read PASS-AS-CONTROL on both the launcher and nc_gate.
 | M3-lite 52L steady step (2 GPUs; trainer ~77-82 s of it) | 93.5-96.4 s (1.0), 96.3-102.1 s (1.5) | out-m3lite/REPORT.md |
 | M3-lite SGLang weight load, strict vs native | 97 s vs 9.9 s (views check over 627 tensors + q\|k\|v\|gate pack); 60.3 vs 52.1 GB | out-m3lite/REPORT.md |
 | Native SGLang defaults (the item-25 budget denominator; decode graphs, radix, page 1) vs the strict-v1 flags | strict-v1 flags give 0.34-0.38x native output tok/s (TP2, plan 0.1) | plan.md 0.1 "Throughput facts" |
-| Graph-safe strict decode end to end vs native defaults (budget <= 1.10x) | **PENDING (release regression; gap stated in the release notes)** | `~/rlk-muse/out-release/` |
+| Graph-safe strict decode vs native defaults (budget <= 1.10x) | MISSED: b1 118.7 vs 135.9 tok/s (1.145x), conc-64 4907 vs 6513 (1.33x) | `~/rlk-muse/out-release/graph/REPORT.md` |
+| Release head Miles L16 steady step (1+1) | m10 17.4-17.7 s, m15 17.7-18.2 s (M2 32.2 / 33.2 s) | `~/rlk-muse/out-release/final/` |
 
 "Native" in the M2 and M3-lite rows is NC-B: the native SGLang Muse class under the same strict-v1 flags (no CUDA
 graphs, no radix, page 16). It is not SGLang's defaults.

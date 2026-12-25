@@ -280,8 +280,8 @@ Nothing falls back silently. Each of the following stops the run, or makes the v
 - **TP>1 (TP-F, W10) is not qualified.** Engines and trainer arithmetic are TP1. Gate 7 is recorded but does not block
   the TP1 run. Long context (M4, 128k) needs TP>1, because a TP1 engine holds about two 128k sequences.
 - **verl / vLLM are not part of this release.**
-- **Graph-safe strict decode (item 25).** The state is recorded by P11 (decode CUDA graph ON/OFF in the argv). The
-  end-to-end budget is <= 1.10x native SGLang defaults. The release notes state the measured gap.
+- **Graph-safe strict decode (item 25)** is the default (P11 reads ON). Decode is 1.145x (batch 1) / 1.33x
+  (concurrency 64) slower than native SGLang defaults: the 1.10x budget is missed (release notes).
 - **M3.0 (20 steps in one 2x run, plus controls on it) was not done on 2x.** M3-lite instead ran 4 x 6 steps (1.0) and
   4 + 6 + 6 steps (1.5), with the controls in separate runs. The 8x 1.0 run (21 trained / 20 judged) covers the
   20-steps-in-one-run shape.
@@ -290,10 +290,11 @@ Nothing falls back silently. Each of the following stops the run, or makes the v
 - **Colocated topology is refused** (no memory-saver safeguards). The 8x run is disaggregated.
 - **Item 24 (sample from the reported projection) is deferred to L1.** The sampler logits come from a second projection
   of the same head. The mismatch gate cannot see that off-policy gap.
-- **Item-27 weight checksum (FIX_REVIEW M-2)** ignores position and does not cover LoRA. It is weaker under a
-  multi-rank FSDP trainer, so the harden track owns the fix (see CONTRACTS).
-- **Trainer backward** is 2.4x native forward+backward at L16. The strict SGLang weight load takes ~97 s (views check
-  + q|k|v|gate pack), against ~10 s native. SGLang still copies q|k|v|gate (~5.6 GiB at 52L).
+- **Item-27 weight checksum (FIX_REVIEW M-2)** is fixed: a position-aware digest over base and LoRA, one Triton
+  launch per layer. The engine i == engine j probe (item 23) is not built (release notes).
+- **Trainer forward+backward** is 1.13-1.29x native at L16 (was 2.4x before the bwdperf work). The strict SGLang
+  weight load is 25.9 s at L16 (native 3.5 s); at 52L it was 97 s before the views check moved to the GPU (~20 s
+  projected, not measured). SGLang still copies q|k|v|gate (~5.6 GiB at 52L).
 - **Trainer FP64 relative Frobenius 0.020 > the M1c tool's 1e-2** (non-bitwise heuristic). The grads are byte-identical
   run to run.
 - **Bytes differ across environments.** venv-t37 and miles-env give different bytes for gen 1 and gen 2 alike, so
