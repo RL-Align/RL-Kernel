@@ -205,8 +205,23 @@ def card(monkeypatch):
         pytest.skip(str(error))
 
 
-def test_probe_repeats(card, tmp_path):
+def test_probe_repeats(card, tmp_path, monkeypatch):
+    graded = []
+
+    def spy(actual, expected, dtype, op_class, judgment):
+        graded.append((dtype, op_class, judgment))
+        return error_over_tier(actual, expected, dtype, op_class, judgment)
+
+    monkeypatch.setattr(strict_probe, "error_over_tier", spy)
     main(["--out", str(tmp_path / "a.json")])
+    assert graded == [
+        (
+            "float32" if "fp32" in name else "bfloat16",
+            "attention" if "attention" in name else "reduction",
+            "forward_accuracy" if name.endswith("output") else "gradient_accuracy",
+        )
+        for name in TENSORS
+    ]
     first = json.loads((tmp_path / "a.json").read_text())
     assert list(first["tensors"]) == TENSORS
     for name, tensor in first["tensors"].items():
