@@ -46,6 +46,7 @@ nav:
       - operators/dsv4-lora.md
       - operators/embedding.md
       - operators/dsv4-moe.md
+      - operators/hy41-moe.md
       - operators/fp8-group-quant.md
       - operators/stable-topk.md
       - operators/indexer-q.md
