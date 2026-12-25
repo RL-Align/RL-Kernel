@@ -49,7 +49,7 @@ Every operator page should include:
   - [DSv4 mHC](dsv4-mhc.md)
   - [DSv4 Decoder Layer and Model](dsv4-model.md)
   - [DSv4 Selected-Token Log-Probability](dsv4-logprob.md)
-- [Hy4.1-flash MoE Plan and Fan-in](hy41-moe.md)
+- [Hy4.1-flash Latent MoE and Fan-in](hy41-moe.md)
 - [Final Logit Softcap](final-logit-softcap.md)
 - [Learned Router Weights and Capacity](learned-route.md)
 - [Router Backward and Result Records](router-training.md)
