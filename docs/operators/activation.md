@@ -173,7 +173,21 @@ upstream gradients contiguous before invoking the kernels. Both kernels use fixe
 FP32-to-FP16/BF16 uses ties-to-even rounding (`CAST_RINT`), as specified by the
 [Ascend C Cast API](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/81RC1alpha002/apiref/ascendcopapi/atlasascendc_api_07_0073.html).
 `forward_fp32` returns FP32 while retaining gradients to the original inputs.
-Only first-order autograd is supported by this backend.
+No-grad forward calls the raw `_C_npu.silu_forward` / `_C_npu.swiglu_forward`
+entry; the grad path calls the C++ `torch::autograd::Function` entries
+`_C_npu.silu_autograd` / `_C_npu.swiglu_autograd`, which save the original
+inputs and launch the same `*_ascend_forward` / `*_ascend_backward` kernels for
+first-order backward. When grad mode is enabled during backward
+(`create_graph=True`), backward rebuilds the VJP in FP32 ATen ops from the
+saved inputs and `grad_outputs`, so higher-order gradients keep their
+dependence on inputs and upstream gradients.
+
+The C++ autograd wrappers save both the original operands (for differentiable
+`create_graph=True` backward) and the contiguous copies already materialized for
+the forward kernel, so first-order backward reuses those copies instead of
+copying non-contiguous views such as `packed.chunk(2, dim=-1)` a second time.
+Backward skips building gradients for inputs that do not require them and
+returns an undefined gradient when an upstream `grad_outputs` entry is absent.
 
 The tests cover dtype accuracy, both input gradients, tails, multiple tiles,
 noncontiguous views, input validation, batch-position invariance, stream ordering
@@ -199,7 +213,10 @@ out = gate_f * torch.sigmoid(gate_f) * up.float()
 - **Axis A — batch invariance**: element-wise and row-independent, so a row's output is
   bitwise-identical regardless of batch size or padding (`torch.equal`, `atol=0`).
 - **Axis B — tolerance**: as `elementwise` ops, low-precision tolerance follows the
-  `elementwise` row of the WS1 numerical contract (`tolerance_contract.json`).
+  `elementwise` row of the WS1 numerical contract
+  (`rl_engine/contracts/profiles/precision/ws1.json`, `op_class="elementwise"`):
+  BF16 forward/gradient `atol=2e-2, rtol=1.6e-2`; FP16 `1e-3/1e-3`; FP32
+  `1e-5/1e-5`; invariance bitwise `atol=0, rtol=0`.
 
 ## Ground-truth harness
 
@@ -299,6 +316,7 @@ accuracy against the FP32 gold path.
 - `rl_engine/validation/operators/operator_specs.py`
 - `tests/ops/activation/test_swiglu.py`
 - `tests/backends/ascend/test_silu_ascend.py`
+- `tests/backends/ascend/test_silu_swiglu_ascend.py`
 
 ## Known Limitations
 

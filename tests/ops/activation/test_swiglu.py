@@ -20,6 +20,7 @@ import pytest
 import torch
 
 from rl_engine.backends.ascend.activation import swiglu as ascend
+from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.contracts.operators.activation import SwiGLUPackedOrder
 from rl_engine.platforms.device import _npu_available, device_ctx
 from rl_engine.reference.activation.swiglu import NativeSiLUOp, NativeSwiGLUOp
@@ -968,7 +969,9 @@ def test_missing_extension_symbols_raise_actionable_error(monkeypatch, symbols):
 
 def test_npu_registry_selects_ascend_and_falls_back_without_extension(monkeypatch):
     monkeypatch.setattr(device_ctx, "device_type", "npu")
-    symbols = SimpleNamespace(swiglu_forward=object(), swiglu_backward=object())
+    symbols = SimpleNamespace(
+        swiglu_forward=object(), swiglu_backward=object(), swiglu_autograd=object()
+    )
     monkeypatch.setattr(ascend, "_C_npu", symbols)
     assert isinstance(KernelRegistry().get_op("swiglu"), ascend.SwiGLUAscendOp)
     assert isinstance(KernelRegistry().get_op("swiglu", device="cpu"), NativeSwiGLUOp)
@@ -984,7 +987,11 @@ def test_ascend_candidate_is_exposed_to_accuracy_harness():
 def test_ascend_wrapper_rejects_cpu_inputs(monkeypatch, method):
     """An available Ascend extension must still reject CPU operands in both output modes."""
     monkeypatch.setattr(
-        ascend, "_C_npu", SimpleNamespace(swiglu_forward=object(), swiglu_backward=object())
+        ascend,
+        "_C_npu",
+        SimpleNamespace(
+            swiglu_forward=object(), swiglu_backward=object(), swiglu_autograd=object()
+        ),
     )
     with pytest.raises(RuntimeError, match="requires NPU tensors"):
         getattr(ascend.SwiGLUAscendOp(), method)(gate=torch.ones(3), up=torch.ones(3))
@@ -993,24 +1000,24 @@ def test_ascend_wrapper_rejects_cpu_inputs(monkeypatch, method):
 @pytest.mark.parametrize("needs_grad", [(True, True), (True, False), (False, True)])
 @pytest.mark.parametrize("fp32_output", [False, True])
 def test_autograd_wrapper_contiguity_and_gradient_routing(monkeypatch, needs_grad, fp32_output):
-    """Exercise the Python autograd boundary; this does not emulate Ascend C."""
+    """Exercise the wrapper boundary to the native forward/autograd entries."""
     calls = []
 
     def forward(gate, up):
         """Record the wrapper's dtype and verify contiguous inputs at the mocked boundary."""
         assert gate.is_contiguous() and up.is_contiguous()
-        calls.append(("forward", gate.dtype))
+        calls.append(("forward", gate.dtype, up.dtype))
         return NativeSwiGLUOp()(gate=gate, up=up)
 
-    def backward(grad_out, gate, up):
-        assert all(x.is_contiguous() for x in (grad_out, gate, up))
-        calls.append(("backward", grad_out.dtype))
-        g, u, dy = gate.float(), up.float(), grad_out.float()
-        s = torch.sigmoid(g)
-        return ((dy * u) * (s * (1 + g * (1 - s)))).to(gate.dtype), (dy * (g * s)).to(up.dtype)
+    def autograd(gate, up):
+        calls.append(("autograd", gate.dtype, up.dtype))
+        gate_c, up_c = gate.contiguous(), up.contiguous()
+        return (gate_c.float() * torch.sigmoid(gate_c.float()) * up_c.float()).to(gate_c.dtype)
 
     monkeypatch.setattr(
-        ascend, "_C_npu", SimpleNamespace(swiglu_forward=forward, swiglu_backward=backward)
+        ascend,
+        "_C_npu",
+        SimpleNamespace(swiglu_forward=forward, swiglu_backward=object(), swiglu_autograd=autograd),
     )
     # CPU-only test of the wrapper; real device guards are tested separately.
     monkeypatch.setattr(ascend, "_validate_inputs", lambda gate, up: None)
@@ -1021,21 +1028,43 @@ def test_autograd_wrapper_contiguity_and_gradient_routing(monkeypatch, needs_gra
     result = getattr(ascend.SwiGLUAscendOp(), method)(gate=gate, up=up)
     result.backward(grad_out.to(result.dtype))
 
-    # The wrapper hands the kernel contiguous copies, so the reference must see the
-    # same memory layout: CPU sigmoid's SIMD body and scalar tail differ by 1 ulp,
-    # and a transposed view routes different elements through the tail.
     ref_gate = gate.detach().contiguous().requires_grad_(needs_grad[0])
     ref_up = up.detach().contiguous().requires_grad_(needs_grad[1])
     ref = getattr(NativeSwiGLUOp(), method)(gate=ref_gate, up=ref_up)
     ref.backward(grad_out.to(ref.dtype))
     torch.testing.assert_close(result, ref, rtol=0, atol=0)
+    atol, rtol = _ascend_dtype_tolerance(torch.bfloat16, "gradient_accuracy")
     for actual, expected in ((gate.grad, ref_gate.grad), (up.grad, ref_up.grad)):
         if expected is None:
             assert actual is None
         else:
-            torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
     expected_dtype = torch.float32 if fp32_output else torch.bfloat16
-    assert calls == [("forward", expected_dtype), ("backward", expected_dtype)]
+    assert calls == [("autograd", expected_dtype, expected_dtype)]
+
+
+@pytest.mark.parametrize("fp32_output", [False, True])
+def test_wrapper_forward_no_grad_calls_native_forward(monkeypatch, fp32_output):
+    calls = []
+
+    def forward(gate, up):
+        assert gate.is_contiguous() and up.is_contiguous()
+        calls.append(("forward", gate.dtype, up.dtype))
+        return NativeSwiGLUOp()(gate=gate, up=up)
+
+    monkeypatch.setattr(
+        ascend,
+        "_C_npu",
+        SimpleNamespace(swiglu_forward=forward, swiglu_backward=object(), swiglu_autograd=object()),
+    )
+    monkeypatch.setattr(ascend, "_validate_inputs", lambda gate, up: None)
+    gate = torch.randn(7, 5, dtype=torch.bfloat16).t()
+    up = torch.randn(7, 5, dtype=torch.bfloat16).t()
+    method = "forward_fp32" if fp32_output else "forward"
+    result = getattr(ascend.SwiGLUAscendOp(), method)(gate, up)
+    expected_dtype = torch.float32 if fp32_output else torch.bfloat16
+    assert result.dtype is expected_dtype
+    assert calls == [("forward", expected_dtype, expected_dtype)]
 
 
 @pytest.fixture
@@ -1043,12 +1072,16 @@ def npu_op():
     return ascend.SwiGLUAscendOp()
 
 
-def _ascend_dtype_tolerance(dtype):
-    return {
-        torch.float32: (1e-5, 1e-5),
-        torch.float16: (1e-3, 1e-3),
-        torch.bfloat16: (2e-2, 1.6e-2),
-    }[dtype]
+def _ascend_dtype_tolerance(dtype, judgment="gradient_accuracy"):
+    """Resolve the ws1.json elementwise tolerance (atol, rtol) for ascend_bf16."""
+    spec = resolve_tolerance(
+        load_contract(),
+        judgment=judgment,
+        op_class="elementwise",
+        dtype=dtype,
+        backend_profile="ascend_bf16",
+    )
+    return spec.atol, spec.rtol
 
 
 @requires_npu
@@ -1087,9 +1120,9 @@ def test_npu_forward_backward_and_fp32_path(npu_op, dtype, shape):
         assert out.dtype == ref.dtype
         out.backward(grad_cpu.to(device="npu", dtype=out.dtype))
         ref.backward(grad_cpu.to(ref.dtype))
-        rtol, atol = _ascend_dtype_tolerance(out.dtype)
+        atol, rtol = _ascend_dtype_tolerance(out.dtype, "forward_accuracy")
         torch.testing.assert_close(out.cpu(), ref, rtol=rtol, atol=atol)
-        rtol, atol = _ascend_dtype_tolerance(dtype)
+        atol, rtol = _ascend_dtype_tolerance(dtype, "gradient_accuracy")
         torch.testing.assert_close(gate.grad.cpu(), gate_cpu.grad, rtol=rtol, atol=atol)
         torch.testing.assert_close(up.grad.cpu(), up_cpu.grad, rtol=rtol, atol=atol)
     torch.testing.assert_close(gate.detach().cpu(), gate_cpu.detach(), rtol=0, atol=0)
@@ -1111,8 +1144,9 @@ def test_npu_strided_inputs_and_upstream_gradient(npu_op, dtype):
     ref_gate, ref_up = ref_packed.chunk(2, dim=-1)
     ref = NativeSwiGLUOp()(gate=ref_gate, up=ref_up)
     ref.backward(dy.cpu())
-    rtol, atol = _ascend_dtype_tolerance(dtype)
+    atol, rtol = _ascend_dtype_tolerance(dtype, "forward_accuracy")
     torch.testing.assert_close(result.cpu(), ref, rtol=rtol, atol=atol)
+    atol, rtol = _ascend_dtype_tolerance(dtype, "gradient_accuracy")
     torch.testing.assert_close(packed.grad.cpu(), ref_packed.grad, rtol=rtol, atol=atol)
 
 
