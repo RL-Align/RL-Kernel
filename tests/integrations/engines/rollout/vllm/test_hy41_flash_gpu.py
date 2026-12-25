@@ -8,7 +8,9 @@ run the VL architecture, which the release resolves to, and skip with fewer GPUs
 
 ``release_tp8`` and ``release_ep8`` run the same checks on the released BF16 weights, whose
 directory ``RL_KERNEL_HY41_RELEASE`` names (440 GB), with text prompts and adapters on five
-layers. ``release_ep8`` is the parallel layout of the release's own serving command.
+layers. There vLLM's own repeats of a long prompt differ by about 0.035 per token on average, so
+each adapter is made strong enough to change the reference by much more than that.
+``release_ep8`` is the parallel layout of the release's own serving command.
 
 vLLM is the native engine here, so differences from the PyTorch reference are measured and
 reported, not required to be zero. ``RL_KERNEL_HY41_REFERENCE`` is the ``PYTHONPATH`` of a
@@ -54,11 +56,15 @@ def work(tmp_path_factory):
     return tmp_path_factory.mktemp("hy41")
 
 
+MIN_CHANGE = 0.2  # of the reference's log-probs by a release adapter; vLLM's noise is 0.035
+
+
 class Suite:
     """A checkpoint with its prompts, adapters and reference scores."""
 
     def __init__(self, work, release: str | None) -> None:
         self.work, self.release = work, release
+        self.gains: dict[str | None, float] = {}
         if release:
             config = json.loads((pathlib.Path(release) / "config.json").read_text())
             self.config = config["text_config"]
@@ -85,6 +91,9 @@ class Suite:
         self.adapters = {g: self.adapter(g, names) for g, names in self.groups.items()}
         self.adapters["zero"] = self.adapter("zero", every, gain=0.0)
         self.adapters["all"] = self.adapter("all", every, gain=0.3)
+        self.zeros = {
+            g: self.adapter(f"zero.{g}", names, gain=0.0) for g, names in self.groups.items()
+        }
         self._reference = None
 
     def tokenizer(self):
@@ -107,10 +116,14 @@ class Suite:
         """Log-probs of both prompts from Transformers with a plain B(Ax), by adapter."""
         path = os.environ.get("RL_KERNEL_HY41_REFERENCE")
         if self._reference is None and path:
-            names = [None, *self.adapters]
+            runs = [(None, 1.0)] + [
+                (name, gain)
+                for name in self.adapters
+                for gain in ((2.0, 8.0) if self.release and name != "zero" else (1.0,))
+            ]
             jobs = [
-                {"adapter": self.adapters.get(name), "token_ids": ids}
-                for name in names
+                {"adapter": self.adapters.get(name), "gain": gain, "token_ids": ids}
+                for name, gain in runs
                 for ids in (self.short, self.long)
             ]
             tag = "release" if self.release else "fixture"
@@ -124,11 +137,27 @@ class Suite:
                 [sys.executable, script, self.checkpoint, jobs_path, out], env=env, check=True
             )
             scores = json.loads(out.read_text())
-            self._reference = {
-                name: torch.tensor(scores[2 * i] + scores[2 * i + 1]).double()
-                for i, name in enumerate(names)
+            table = {
+                run: torch.tensor(scores[2 * i] + scores[2 * i + 1]).double()
+                for i, run in enumerate(runs)
             }
+            self._reference = {}
+            for name, gain in runs:
+                before = self._reference.get(name)
+                if before is None or _mean(before, table[None, 1.0]) < MIN_CHANGE:
+                    self._reference[name], self.gains[name] = table[name, gain], gain
+            for name, gain in self.gains.items():
+                if gain != 1.0:
+                    self._scale_adapter(self.adapters[name], gain)
         return self._reference
+
+    @staticmethod
+    def _scale_adapter(path: str, gain: float) -> None:
+        from safetensors.torch import load_file, save_file
+
+        file = pathlib.Path(path) / "adapter_model.safetensors"
+        tensors = load_file(file)
+        save_file({k: t * gain if ".lora_B." in k else t for k, t in tensors.items()}, file)
 
 
 _suites: dict[bool, Suite] = {}
@@ -292,6 +321,9 @@ def test_model_class(llm):
 
 def test_base_matches_reference(llm, base, reference):
     drift = _mean(base[0], reference[None])
+    kind = "release" if llm.rlk_suite.release else "fixture"
+    REPORT[f"reference_scores_{kind}"] = {str(k): v.tolist() for k, v in reference.items()}
+    REPORT[f"gains_{kind}"] = {str(k): v for k, v in llm.rlk_suite.gains.items()}
     REPORT[f"base_vs_reference_mean_{llm.rlk_name}"] = drift
     # Independent random log-softmax values over 4,096 tokens would differ by more than 1.
     assert drift < 0.4
@@ -319,6 +351,15 @@ def test_zero_b_changes_nothing(llm, base, suite):
     arch = llm.rlk_name
     REPORT[f"zero_b_vs_base_{arch}"] = _spread(runs, base)
     REPORT[f"zero_b_scores_{arch}"] = [run.tolist() for run in runs]
+    short = slice(191)
+    if all(torch.equal(run[short], base[0][short]) for run in base):
+        changed = [int((run[short] != base[0][short]).sum()) for run in runs]
+        if any(changed):  # name the modules that do it
+            by_group = {g: _score(llm, _lora(f"zero.{g}", p)) for g, p in suite.zeros.items()}
+            REPORT[f"zero_b_changed_{arch}"] = {
+                g: int((run[short] != base[0][short]).sum()) for g, run in by_group.items()
+            }
+        assert not any(changed), REPORT[f"zero_b_changed_{arch}"]
     assert _gap(runs, base) <= _noise(base)  # bit-identical if the engine itself is
 
 
@@ -336,6 +377,7 @@ def test_target_alone(llm, base, suite, reference, group):
         "vs_reference_without_lora_mean": drift[None],
     }
     REPORT["targets"][f"{llm.rlk_name}:{group}"] = row
+    REPORT.setdefault("target_scores", {})[f"{llm.rlk_name}:{group}"] = got.tolist()
     assert _gap([got], base) > _noise(base)
     assert drift[group] < 0.5 * drift[None]
     assert min(drift, key=drift.get) == group  # not some other projection's effect
