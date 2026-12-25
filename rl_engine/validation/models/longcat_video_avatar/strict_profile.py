@@ -26,6 +26,7 @@ dtypes of its inputs. It does not show:
 - The dtypes of other operators, such as ``aten::mul``. They are recorded and never refused.
 - Work outside the block or in another process, and whether ``CUBLAS_WORKSPACE_CONFIG`` was set
   before the first CUDA call, as it must be.
+- Which layer used which dtype, if a route is listed with more than one.
 - That the values are correct.
 
 Move inputs to the GPU before the block and take timings outside it. The recorder and the flags
@@ -380,6 +381,9 @@ class StrictRun(TorchDispatchMode):
         self._observe_flags()
         # The listed operators decide the device, because others may prepare inputs on the CPU.
         devices = self._devices[True] or self._devices[False] or {torch.device("cpu")}
+        for device in devices:
+            current = device.type != "cuda" or device.index == torch.cuda.current_device()
+            _require(current, f"the run used {device}, but memory is read from the current card")
         identities = [read_identity(device) for device in devices]
         self._record = RunRecord.seal(
             profile_id=profile_id,

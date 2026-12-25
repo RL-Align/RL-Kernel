@@ -618,6 +618,13 @@ def test_tensor_on_the_cpu(card):
         run_card(card, lambda: torch.mm(weights(), weights()), {})
 
 
+def test_another_card_than_the_current_one(card, monkeypatch):
+    x = torch.ones(4, 4, device="cuda")
+    with refused("the run used cuda:0"), record_run(card, "dit"):
+        torch.mm(x, x)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+
+
 def test_vendor_block(card, monkeypatch):
     """One pinned block, forward and backward, stays on the list with our deterministic calls."""
     flash_attn = pytest.importorskip("flash_attn")
