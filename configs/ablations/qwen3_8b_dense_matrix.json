@@ -1,0 +1,213 @@
+{
+  "schema_version": "ablation.matrix_config.v1",
+  "experiment_id": "qwen3-8b-dense",
+  "description": "Task 12 Dense ablation matrix for Qwen3-8B: the single-GPU G1-G4 operator-group slice (10 cases, include_g5=false); G5 TP-collective rows are deferred to the multi-GPU collaborator follow-up.",
+  "model": {
+    "model_id": "Qwen/Qwen3-8B",
+    "checkpoint_path": "/data/share/Qwen3-8B"
+  },
+  "samples": "qwen3_8b_samples.jsonl",
+  "dump_spec": {
+    "max_seq_len": 2048,
+    "score_dtype": "float32",
+    "vocab_divisible_by": 128
+  },
+  "parallel": {
+    "tp": 1,
+    "cp": 1
+  },
+  "include_g5": false,
+  "g5_note": "G5 (tensor-parallel collectives) rows are deferred to the multi-GPU collaborator follow-up: this slice pins tp=1/cp=1, where G5 is an explicit single-GPU no-op and the runner rejects any tp>1/cp>1 preflight.",
+  "cases": [
+    {
+      "case_id": "native",
+      "selection": {
+        "units": {
+          "G1": "native",
+          "G2": "native",
+          "G3": "native",
+          "G4": "native",
+          "G5": "native"
+        },
+        "granularity": "group",
+        "model_family": "dense",
+        "preset": null,
+        "schema_version": "ablation.group_selection.v1"
+      },
+      "category": "native-baseline",
+      "description": "every operator group native on both sides; the reference row",
+      "schema_version": "ablation.ablation_case.v1"
+    },
+    {
+      "case_id": "dense-no-g5",
+      "selection": {
+        "units": {
+          "G1": "rl_kernel",
+          "G2": "rl_kernel",
+          "G3": "rl_kernel",
+          "G4": "rl_kernel",
+          "G5": "native"
+        },
+        "granularity": "group",
+        "model_family": "dense",
+        "preset": "dense-no-g5",
+        "schema_version": "ablation.group_selection.v1"
+      },
+      "category": "custom",
+      "description": "single-GPU dense preset with G1-G4 enabled and G5 native",
+      "schema_version": "ablation.ablation_case.v1"
+    },
+    {
+      "case_id": "only-G1",
+      "selection": {
+        "units": {
+          "G1": "rl_kernel",
+          "G2": "native",
+          "G3": "native",
+          "G4": "native",
+          "G5": "native"
+        },
+        "granularity": "group",
+        "model_family": "dense",
+        "preset": null,
+        "schema_version": "ablation.group_selection.v1"
+      },
+      "category": "single-group",
+      "description": "only G1 on RL-Kernel against native baseline",
+      "schema_version": "ablation.ablation_case.v1"
+    },
+    {
+      "case_id": "only-G2",
+      "selection": {
+        "units": {
+          "G1": "native",
+          "G2": "rl_kernel",
+          "G3": "native",
+          "G4": "native",
+          "G5": "native"
+        },
+        "granularity": "group",
+        "model_family": "dense",
+        "preset": null,
+        "schema_version": "ablation.group_selection.v1"
+      },
+      "category": "single-group",
+      "description": "only G2 on RL-Kernel against native baseline",
+      "schema_version": "ablation.ablation_case.v1"
+    },
+    {
+      "case_id": "only-G3",
+      "selection": {
+        "units": {
+          "G1": "native",
+          "G2": "native",
+          "G3": "rl_kernel",
+          "G4": "native",
+          "G5": "native"
+        },
+        "granularity": "group",
+        "model_family": "dense",
+        "preset": null,
+        "schema_version": "ablation.group_selection.v1"
+      },
+      "category": "single-group",
+      "description": "only G3 on RL-Kernel against native baseline",
+      "schema_version": "ablation.ablation_case.v1"
+    },
+    {
+      "case_id": "only-G4",
+      "selection": {
+        "units": {
+          "G1": "native",
+          "G2": "native",
+          "G3": "native",
+          "G4": "rl_kernel",
+          "G5": "native"
+        },
+        "granularity": "group",
+        "model_family": "dense",
+        "preset": null,
+        "schema_version": "ablation.group_selection.v1"
+      },
+      "category": "single-group",
+      "description": "only G4 on RL-Kernel against native baseline",
+      "schema_version": "ablation.ablation_case.v1"
+    },
+    {
+      "case_id": "no-G5-no-G1",
+      "selection": {
+        "units": {
+          "G1": "native",
+          "G2": "rl_kernel",
+          "G3": "rl_kernel",
+          "G4": "rl_kernel",
+          "G5": "native"
+        },
+        "granularity": "group",
+        "model_family": "dense",
+        "preset": null,
+        "schema_version": "ablation.group_selection.v1"
+      },
+      "category": "leave-one-out",
+      "description": "dense-no-g5 with G1 left native",
+      "schema_version": "ablation.ablation_case.v1"
+    },
+    {
+      "case_id": "no-G5-no-G2",
+      "selection": {
+        "units": {
+          "G1": "rl_kernel",
+          "G2": "native",
+          "G3": "rl_kernel",
+          "G4": "rl_kernel",
+          "G5": "native"
+        },
+        "granularity": "group",
+        "model_family": "dense",
+        "preset": null,
+        "schema_version": "ablation.group_selection.v1"
+      },
+      "category": "leave-one-out",
+      "description": "dense-no-g5 with G2 left native",
+      "schema_version": "ablation.ablation_case.v1"
+    },
+    {
+      "case_id": "no-G5-no-G3",
+      "selection": {
+        "units": {
+          "G1": "rl_kernel",
+          "G2": "rl_kernel",
+          "G3": "native",
+          "G4": "rl_kernel",
+          "G5": "native"
+        },
+        "granularity": "group",
+        "model_family": "dense",
+        "preset": null,
+        "schema_version": "ablation.group_selection.v1"
+      },
+      "category": "leave-one-out",
+      "description": "dense-no-g5 with G3 left native",
+      "schema_version": "ablation.ablation_case.v1"
+    },
+    {
+      "case_id": "no-G5-no-G4",
+      "selection": {
+        "units": {
+          "G1": "rl_kernel",
+          "G2": "rl_kernel",
+          "G3": "rl_kernel",
+          "G4": "native",
+          "G5": "native"
+        },
+        "granularity": "group",
+        "model_family": "dense",
+        "preset": null,
+        "schema_version": "ablation.group_selection.v1"
+      },
+      "category": "leave-one-out",
+      "description": "dense-no-g5 with G4 left native",
+      "schema_version": "ablation.ablation_case.v1"
+    }
+  ]
+}

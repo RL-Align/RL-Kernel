@@ -224,7 +224,7 @@ class VllmAttentionOperator:
         )
         self._projection_collective_backend = projection_collective_backend
         self._projection_stats = projection_stats
-        self._last_provenance: dict[str, Any] = {}
+        self._last_phase: str | None = None
         self._tp_coordinates: tuple[int, int, Any] | None = None
         self._metadata_cache_key: tuple[Any, ...] | None = None
         self._metadata_cache_owners: set[int] = set()
@@ -386,27 +386,26 @@ class VllmAttentionOperator:
 
     @property
     def provenance(self) -> Mapping[str, Any]:
-        execution = dict(self._phase_provenance.get("decode", self._last_provenance))
-        det_proj = execution.get("deterministic_projection")
-        if self._projection_stats is not None and isinstance(det_proj, Mapping):
-            execution["deterministic_projection"] = {
-                **dict(det_proj),
-                **dict(self._projection_stats()),
+        # Keep the phase and backend from the same call, even after a decode.
+        phase = self._last_phase
+        execution = self._phase_provenance[phase] if phase is not None else {}
+        return self.live_provenance(
+            {
+                "interface": "vllm.attention.forward",
+                "phase": phase,
+                "operator": self.backend_id,
+                "fallback": False,
+                "semantic_instance": self._handle.provenance,
+                "execution": {
+                    **execution,
+                    "captured_attention_phases": sorted(self._phase_provenance),
+                },
             }
-        return {
-            "interface": "vllm.attention.forward",
-            "operator": self.backend_id,
-            "fallback": False,
-            "semantic_instance": self._handle.provenance,
-            "execution": {
-                **execution,
-                "captured_attention_phases": sorted(self._phase_provenance),
-            },
-        }
+        )
 
     def _record_phase_provenance(self, phase: str, provenance: dict[str, Any]) -> None:
-        self._last_provenance = provenance
         self._phase_provenance[phase] = provenance
+        self._last_phase = phase
 
     @staticmethod
     def _metadata_tensor(metadata: Any, *names: str) -> torch.Tensor:
