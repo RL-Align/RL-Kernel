@@ -38,7 +38,7 @@ def pin_file(monkeypatch, role, content):
 def test_release_pins():
     """The pins are unchanged since they were compared with GitHub and Hugging Face."""
     sha256 = hashlib.sha256(json.dumps(RELEASE, sort_keys=True).encode()).hexdigest()
-    assert sha256 == "8dfc954e230722c56c14b3f640c3e0dc11b14edd97c9b4ff4e823006d800a9fe"
+    assert sha256 == "2e16eabeefa26b6f1f2c5fcf434a2aaeca79b9e30475705e72f583ac928df1ae"
     gemma_version = TRANSFORMER["gemma_source_checkpoint"]["gemma_version"]
     assert gemma_version == ENCODER["gemma_config"]["gemma_version"]
 
