@@ -92,6 +92,30 @@ B200 and the reduced fixtures.
   steps (new sequence-length shapes). That raises the native window time but not its median step.
   Neither number alone is enough: report the median, the window total and the range over steps.
 
+## Interleaved timing run
+
+For a strict against native timing claim, run the arms in blocks in one job on an exclusive node:
+`native-1 strict-1 native-2 strict-2`, then `strict-readback`.
+
+- Every arm uses `--fixed-response-len`: Miles generates with `ignore_eos` through
+  `rl_engine/integrations/orchestrators/miles/kimi_k31_megatron/fixed_length.py`, so each step has
+  exactly samples x `--max-response-len` tokens in both arms. A response of another length stops
+  the run.
+- The timed strict arms leave `RL_KERNEL_KIMI_K31_READBACK_DIR` unset. The last arm sets it: it
+  carries the strict provenance for the row 53 check against `native-1`, and its difference from the
+  timed strict arms is the cost of the readback.
+- `kimi_k31_node_sampler --per-process` also records GPU memory per process. `kimi_k31_perf_steps`
+  then splits the HBM peak of the step, the rollout and the train phase into trainer, SGLang, other
+  processes and the rest NVML does not assign (`hbm_by_role`).
+- `python -m tools.validation.kimi_k31_perf_repeats --launch-dir <run> --perf-dir <perf> --out
+  repeats.json --markdown repeats.md --chart repeats.png` writes the medians with their range and
+  the ratio of each block. It refuses arms with unequal tokens, different Miles arguments or
+  readback in a timed arm. A phase is called slower or faster only if the step ranges of the two
+  arms do not overlap, in the same direction, in every block.
+
+A fixed length removes the new sequence shapes that make the native arm compile kernels in measured
+steps. The result is the steady-state cost, not the cost of the variable-length workload.
+
 ## policy_loss cell
 
 `scripts/kimi_k31_miles_perf_arm.py --loss policy` replaces the recipe's `--loss-type

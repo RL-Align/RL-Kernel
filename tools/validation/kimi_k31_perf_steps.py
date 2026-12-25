@@ -26,7 +26,9 @@ the Pyxis container ``/proc/self/cgroup`` resolves to the node's root memory cgr
 neither the job nor its resident memory. Node-wide memory includes other tenants; the launcher
 records the co-tenant job count per node next to the run. The writer also adds the trainer
 processes' cumulative CUDA allocator peaks (``trainer_allocator_peak_bytes``) as a non-required
-field.
+field, the shortest and longest response of the step, and, when the sampler ran with
+``--per-process``, the HBM peak of the step, the rollout and the train phase split by process role
+(``hbm_by_role``).
 
 Writes ``<out>`` (JSONL, the schema of ``tools.validation.kimi_k31_perf_report``) and
 ``<out>.meta.json`` (methods, node count, GPUs, phase counts). Host names are not written.
@@ -75,6 +77,51 @@ def load_mem(mem_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, list[d
     return headers, samples
 
 
+def load_titles(mem_dir: Path) -> dict[tuple[str, int], str]:
+    """Last recorded process title per (host, pid); empty without ``--per-process``."""
+    return {
+        (row["host"], int(row["pid"])): str(row["title"])
+        for row in _read_jsonl(list(mem_dir.glob("mem-*.jsonl")))
+        if row.get("kind") == "process"
+    }
+
+
+def hbm_by_role(
+    mem_samples: dict[str, list[dict[str, Any]]],
+    window: tuple[float, float],
+    trainers: set[tuple[str, int]],
+    titles: dict[tuple[str, int], str],
+) -> dict[str, int] | None:
+    """The highest NVML ``used`` of any GPU inside ``window``, split by the role of its processes.
+
+    ``trainer``: the pids that recorded a ``train`` phase; ``sglang``: titles starting with
+    ``sglang``; ``other``: any other process; ``unattributed``: NVML ``used`` minus their sum
+    (driver reservation). ``None`` when the samples carry no per-process memory.
+    """
+    best: tuple[int, str, list[list[int]]] | None = None
+    for host, samples in mem_samples.items():
+        for sample in samples:
+            if "gpu_processes" not in sample or not window[0] <= sample["t"] <= window[1]:
+                continue
+            for used, procs in zip(sample["gpu_used_bytes"], sample["gpu_processes"]):
+                if best is None or used > best[0]:
+                    best = (int(used), host, procs)
+    if best is None:
+        return None
+    used, host, procs = best
+    out = {"used": used, "trainer": 0, "sglang": 0, "other": 0}
+    for pid, size in procs:
+        if (host, pid) in trainers:
+            role = "trainer"
+        elif titles.get((host, pid), "").startswith("sglang"):
+            role = "sglang"
+        else:
+            role = "other"
+        out[role] += int(size)
+    out["unattributed"] = used - out["trainer"] - out["sglang"] - out["other"]
+    return out
+
+
 def _per_process(
     rows: list[dict[str, Any]], name: str
 ) -> dict[tuple[str, int], list[dict[str, Any]]]:
@@ -100,6 +147,7 @@ def build_rows(
     run_id: str,
     steps: int,
     host_order: list[str] | None = None,
+    titles: dict[tuple[str, int], str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     syncs = sorted((r for r in probe if r.get("kind") == "sync"), key=lambda r: r["t0"])
     initial = [s for s in syncs if s.get("rollout_id") is None]
@@ -182,6 +230,23 @@ def build_rows(
                 "trainer_allocator_peak_bytes": max(alloc) if alloc else None,
             }
         )
+        lengths = tokens[step].get("response_lengths")
+        if lengths:
+            rows[-1]["response_length_min"] = int(min(lengths))
+            rows[-1]["response_length_max"] = int(max(lengths))
+        train_window = (min(e["t0"] for e in train_events), max(e["t1"] for e in train_events))
+        by_phase = {
+            name: hbm_by_role(
+                {h: mem_samples[h] for h in hosts}, window, set(train_procs), titles or {}
+            )
+            for name, window in (
+                ("step", (start, end)),
+                ("rollout", (rollout["t0"], rollout["t1"])),
+                ("train", train_window),
+            )
+        }
+        if by_phase["step"] is not None:
+            rows[-1]["hbm_by_role"] = by_phase
         start = end
     meta = {
         "schema": "kimi-k31.perf-steps-meta.v1",
@@ -218,7 +283,9 @@ def main() -> None:
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
     _, samples = load_mem(args.mem)
-    rows, meta = build_rows(load_probe(args.probe), samples, args.run_id, args.steps)
+    rows, meta = build_rows(
+        load_probe(args.probe), samples, args.run_id, args.steps, titles=load_titles(args.mem)
+    )
     for header_path in sorted(args.mem.glob("mem-*.jsonl")):
         with header_path.open() as stream:
             first = json.loads(stream.readline())

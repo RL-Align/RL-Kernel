@@ -25,7 +25,9 @@ in both arms and recorded in ``launch.json``:
   advantage; Miles' own K3.1 4-layer CI makes the same substitution);
 * small batch (``--rollout-batch-size`` prompts x ``--n-samples``) and ``--num-rollout`` steps;
 * ``--sglang-disable-radix-cache`` (the strict SGLang KDA seam does not write radix snapshots);
-* fixed ``--seed`` / ``--rollout-seed``; no checkpoint saving.
+* fixed ``--seed`` / ``--rollout-seed``; no checkpoint saving;
+* with ``--fixed-response-len`` (timing runs, same in every arm): every response has exactly
+  ``--max-response-len`` tokens (``ignore_eos``), so the arms do equal work.
 
 The arm is chosen *only* by the environment the caller exports (``RL_KERNEL_KIMI_K31_STRICT=1``
 for strict); ``RL_KERNEL_KIMI_K31_PERF_DIR`` turns the row-55 probe on in both arms.
@@ -42,6 +44,10 @@ from pathlib import Path
 from typing import Any
 
 LAYERS = (4, 13)
+# rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.fixed_length.PATH (a test compares)
+FIXED_LENGTH_GENERATE = (
+    "rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.fixed_length.generate"
+)
 DROPPED_FROM_RECIPE = (
     "--use-rollout-logprobs",
     "--ci-test",
@@ -89,6 +95,10 @@ def swap_loss(train_args: str) -> str:
     return " ".join(shlex.quote(t) for t in out)
 
 
+def fixed_length_args(enabled: bool) -> str:
+    return f"--custom-generate-function-path {FIXED_LENGTH_GENERATE} " if enabled else ""
+
+
 def _plain(value: Any) -> Any:
     try:
         json.dumps(value)
@@ -119,6 +129,11 @@ def main() -> None:
     p.add_argument("--rollout-batch-size", type=int, default=8)
     p.add_argument("--n-samples", type=int, default=8)
     p.add_argument("--max-response-len", type=int, default=3072)
+    p.add_argument(
+        "--fixed-response-len",
+        action="store_true",
+        help="ignore EOS: every response has exactly --max-response-len tokens",
+    )
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument(
         "--extra-args",
@@ -157,6 +172,7 @@ def main() -> None:
         f"--seed {a.seed} --rollout-seed {a.seed} --sglang-disable-radix-cache "
         "--use-miles-router "
         f"{'--num-experts ' + str(experts) + ' ' if experts != 896 else ''}"
+        f"{fixed_length_args(a.fixed_response_len)}"
         f"{a.extra_args}"
     )
     args = W4A16LoraArgs(
@@ -222,6 +238,7 @@ def _write_launch(a: argparse.Namespace, args: Any, captured: dict[str, Any]) ->
         "num_nodes": a.num_nodes,
         "hardware": a.hardware,
         "arm_extra_args": a.extra_args,
+        "fixed_response_len": a.max_response_len if a.fixed_response_len else None,
         "script_args": {f.name: _plain(getattr(args, f.name)) for f in dataclasses.fields(args)},
         "derived": {
             "tensor_parallel_size": args.tensor_parallel_size,

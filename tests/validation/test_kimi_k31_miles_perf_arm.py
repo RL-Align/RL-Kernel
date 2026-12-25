@@ -53,3 +53,12 @@ def test_swap_loss_replaces_score_centering_by_policy_loss():
 def test_swap_loss_refuses_a_recipe_without_a_loss_type():
     with pytest.raises(ValueError, match="--loss-type"):
         arm.swap_loss("--seed 1")
+
+
+def test_fixed_length_flag_names_the_generate_function():
+    from rl_engine.integrations.orchestrators.miles.kimi_k31_megatron import fixed_length
+
+    assert arm.fixed_length_args(False) == ""
+    assert shlex.split(arm.fixed_length_args(True)) == [
+        "--custom-generate-function-path", fixed_length.PATH,
+    ]  # fmt: skip
