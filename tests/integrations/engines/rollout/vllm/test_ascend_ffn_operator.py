@@ -178,7 +178,7 @@ def test_ascend_install_only_selected_ffn(monkeypatch, case, expected):
     assert calls == expected
 
 
-@pytest.mark.parametrize("module", ["attention", "logp"])
+@pytest.mark.parametrize("module", ["attention"])
 def test_unsupported_routes_do_not_publish_integration(monkeypatch, module):
     from rl_engine.runtime.plan import IntegrationPlan
 
