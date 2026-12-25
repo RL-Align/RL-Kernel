@@ -128,9 +128,18 @@ def bridge(run: Path) -> dict[str, Any]:
             (ro_out / src.name).symlink_to(src)
     lines, brecs = [], []
     for rid in [r for r in sorted(steps) if r < judge]:
-        mbs = sorted(steps[rid], key=lambda g: int(g["microbatch"]))
-        if [int(g["microbatch"]) for g in mbs] != list(range(len(mbs))):
-            raise LayoutError(f"rollout {rid}: microbatch numbering {[g['microbatch'] for g in mbs]} has gaps/duplicates")
+        # the gate numbers microbatches per (rollout, DP rank) (gate.py _COUNTER): under FSDP2 DP-N every rank
+        # writes microbatch 0..m_r-1 to gate-rank<r>.jsonl, so order rank-major and check each rank's numbering
+        # (a global 0..n-1 check fails every DP > 1 run: the 8x DP4 smoke would never reach a verdict)
+        mbs = sorted(steps[rid], key=lambda g: (int(g.get("rank", 0)), int(g["microbatch"])))
+        per_rank: dict[int, list[int]] = {}
+        for g in mbs:
+            per_rank.setdefault(int(g.get("rank", 0)), []).append(int(g["microbatch"]))
+        if sorted(per_rank) != list(range(len(per_rank))):
+            raise LayoutError(f"rollout {rid}: gate records from DP ranks {sorted(per_rank)} (gap)")
+        for r, nums in per_rank.items():
+            if nums != list(range(len(nums))):
+                raise LayoutError(f"rollout {rid} rank {r}: microbatch numbering {nums} has gaps/duplicates")
         lens, mpos, spos, seq = [], [], [], 0
         for g in mbs:
             sl = [int(x) for x in g.get("sample_lengths") or []]
@@ -221,16 +230,31 @@ def offline_ncc(run: Path, k: int) -> dict[str, Any]:
     from rl_engine.integrations.common.logprob_gate import compare_logprobs
     from rl_engine.integrations.orchestrators.miles.gate import _flip_lsb, selftest_positions
 
-    files = sorted(glob.glob(str(run / "dump" / "train_data" / "*_0.pt")), key=lambda p: int(Path(p).name.split("_")[0]))
-    if not files:
+    # Miles writes one file per DP rank, <rollout_id>_<rank>.pt (save_debug_train_data_for_rank): under FSDP2 DP-N
+    # each rank holds only its slice, so every rank's file is checked (rank 0 alone covers 1/N of the samples)
+    by_rid: dict[int, dict[int, str]] = {}
+    for path in glob.glob(str(run / "dump" / "train_data" / "*_*.pt")):
+        rid_s, _, rank_s = Path(path).stem.partition("_")
+        if rid_s.isdigit() and rank_s.isdigit():
+            by_rid.setdefault(int(rid_s), {})[int(rank_s)] = path
+    if not by_rid:
         raise LayoutError(f"{run}/dump/train_data: no saved per-step tensors")
-    out: dict[str, Any] = {"k": k, "steps": {}}
-    for path in files:
-        rid = int(Path(path).name.split("_")[0])
-        d = torch.load(path, weights_only=False)["rollout_data"]
-        tr, ro, masks = d["log_probs"], d["rollout_log_probs"], d["loss_masks"]
-        if not (len(tr) == len(ro) == len(masks)):
-            raise LayoutError(f"{path}: sample counts differ")
+    ranks = sorted(by_rid[min(by_rid)])
+    if ranks != list(range(len(ranks))) or any(sorted(v) != ranks for v in by_rid.values()):
+        seen = {rid: sorted(v) for rid, v in sorted(by_rid.items())}
+        raise LayoutError(f"{run}/dump/train_data: rank files per rollout step differ or have gaps: {seen}")
+    out: dict[str, Any] = {"k": k, "steps": {}, "ranks": len(ranks)}
+    for rid in sorted(by_rid):
+        tr, ro, masks = [], [], []
+        for rank in ranks:
+            path = by_rid[rid][rank]
+            d = torch.load(path, weights_only=False)["rollout_data"]
+            if not (len(d["log_probs"]) == len(d["rollout_log_probs"]) == len(d["loss_masks"])):
+                raise LayoutError(f"{path}: sample counts differ")
+            tr += list(d["log_probs"])
+            ro += list(d["rollout_log_probs"])
+            masks += list(d["loss_masks"])
+        path = f"{run}/dump/train_data/{rid}_*.pt"
         base_mm = base_tok = flip_mm = pos0 = exact = nflips = short = 0
         k3_base = k3_flip = 0.0
         for i, (t, r, m) in enumerate(zip(tr, ro, masks)):
