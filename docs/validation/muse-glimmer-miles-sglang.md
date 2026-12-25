@@ -15,15 +15,24 @@ The runbook is [`docs/integrations/orchestrators/miles/muse-glimmer.md`](../inte
   - Also checked: adapter slot == streamed == export, one contract id on every marker, and the offline recount.
 - **Gen 2 on both sides.** This holds for M1 and every later run (item 28): `RL_KERNEL_MUSE_OVERLAY=1
   RL_KERNEL_MUSE_GEN2=1`, all 5 gen-2 ops + 3 overlay ops, `CUBLASLT_WORKSPACE_SIZE=1 CUBLAS_WORKSPACE_CONFIG=:16:8`.
-- **Contract id (C2).** M1, M2 and M3-lite all show the same one, read from the L1 kernel_ids on the trainer and
-  rollout markers:
+- **Contract id (C2).** M1, M2, M3-lite and the release final regression all show the same one, read from the L1
+  kernel_ids on the trainer and rollout markers. The string in `markers.contract` is byte-identical in all 8 M1, 9 M2,
+  12 M3-lite and 16 release-final `verdict.json` files (sha256 `5dae282f4a44ca5f4aaf370a67731032615d64f3cbced0e3fff70d5b59a1a97a`,
+  1239 bytes). Short form:
 
   `muse_glimmer.gen2.gateup[rlkernel.gemm.seg8_gateup_swiglu_sm90.v1@a82935e78]+muse_glimmer.gen2.lora[rlkernel.gemm.seg8_lora_fp32_sm90.v1@73bd38171]+muse_glimmer.gen2.qkvg[rlkernel.gemm.seg8_qkvg_f2_sm90.v1@b4f16ea2c]+muse_glimmer.gen2.resf1[rlkernel.muse.res_f1.f1_consumer.v1:rl_engine._C.seg8_res_f1_persist_sm90:seg8_res_f1_persist_kernel<P=0>@6e10bd8ef]+muse_glimmer.gen2.seg8[rlkernel.gemm.seg8_fp32_sm90.v1@430612656]+muse_glimmer.head.selected_logprob[cuda]+muse_glimmer.l1[cuda]+muse_glimmer.lora.muse-lora-v1+gen2.lora.seg8_lora_fp32_sm90.v1+muse_overlay.gated_attn@6ceb637ed{decode,prefill,train}[...]+muse_overlay.lmhead_logp@9f52c6809{backward,forward}[...]+muse_overlay.res_f1@6e10bd8ef{no_grad}[...]`
 
-  The full string, with kernel lists, is in any gated `verdict.json` under `markers.contract`.
+  The full string, exactly as the markers print it:
+
+  ```
+  muse_glimmer.gen2.gateup[rlkernel.gemm.seg8_gateup_swiglu_sm90.v1@a82935e78]+muse_glimmer.gen2.lora[rlkernel.gemm.seg8_lora_fp32_sm90.v1@73bd38171]+muse_glimmer.gen2.qkvg[rlkernel.gemm.seg8_qkvg_f2_sm90.v1@b4f16ea2c]+muse_glimmer.gen2.resf1[rlkernel.muse.res_f1.f1_consumer.v1:rl_engine._C.seg8_res_f1_persist_sm90:seg8_res_f1_persist_kernel<P=0>@6e10bd8ef]+muse_glimmer.gen2.seg8[rlkernel.gemm.seg8_fp32_sm90.v1@430612656]+muse_glimmer.head.selected_logprob[cuda]+muse_glimmer.l1[cuda]+muse_glimmer.lora.muse-lora-v1+gen2.lora.seg8_lora_fp32_sm90.v1+muse_overlay.gated_attn@6ceb637ed{decode,prefill,train}[rlk_gated_attention_ov_attn::bwd_combine_kernel+rlk_gated_attention_ov_attn::fwd_split_merge_kernel+rlk_gated_attention_ov_attn::fwd_split_partial_kernel+rlk_gated_attention_ov_attn::wg::bwd_delta_dq_kernel+rlk_gated_attention_ov_attn::wg::bwd_dkdv_wgmma_kernel+rlk_gated_attention_ov_attn::wg::fwd_wgmma_kernel]+muse_overlay.lmhead_logp@9f52c6809{backward,forward}[softcap_dh_wgmma_sm90_kernel+softcap_dw_wgmma_sm90_kernel+softcap_dz_vjp_bf16_kernel+softcap_linear_logp_wgmma_sm90_kernel+softcap_linear_logp_wgmma_sm90_kernel<kProjOnly>+softcap_z_bf16_kernel]+muse_overlay.res_f1@6e10bd8ef{no_grad}[seg8_res_f1_persist_kernel<P=0>]
+  ```
 - **Trainer backward.** `rlkernel.det_gemm.cublaslt_nosplitk.v1` dX + `rl_engine._C.fused_add_norm_backward`, and no
   gen-1 fixed-leaf call.
-- **Build.** `_C` sha256 84d3ac73... is the miles-env build of gen2/all 20751cf1e, used by M1, M2 and M3-lite.
+- **Build.** `_C` sha256 84d3ac73... is the miles-env build of gen2/all 20751cf1e, used by M1, M2 and M3-lite. The
+  release build (in place at `ff596a5aa`..`12f668a1c`) is sha256 `4de8500ccf20d0367c492dc1a71dfdc8b2cac7007df8b10885967dc099d05fe9`
+  (`~/rlk-muse/out-release/final/build.log`). Its gen-2 output bytes equal the 20751cf1e build: P14 matches all 61
+  20751cf1e reference digests, and all 121 digests of the regenerated reference.
 - **Commits.** Every commit is `-s` as rlk-h100, with no AI trailer.
 
 ## Milestones
@@ -39,8 +48,11 @@ The runbook is [`docs/integrations/orchestrators/miles/muse-glimmer.md`](../inte
 | **M3-lite**, full 52 layers, TP1, seq 16384 | `a38d78a46` + `b2e805eb1` (frozen worktree m3run, tree `cd5b8f22cc51`) | C2 | **1.0 pass (24 steps), 1.5 pass (16 steps).** See "M3-lite" below | `~/rlk-muse/out-m3lite/REPORT.md`, `results.tsv`, `~/rlk-muse/out-m2/FINAL_EVIDENCE.md` |
 | Verdict hardening after M3-lite | `009aeda62`, `5d00ac978`, `0ee2b0203`, `59df92bbb`, `cffb26cb2` | - | FIX_REVIEW M-1 (a strict verdict needs a clean SGLang views-vs-checkpoint report; applied afterwards to the M3-lite logs: 627/627 clean), M-3, m-3, m-5, m-6 | `git log 3f59f3442..cffb26cb2` on miles/muse |
 | Gate 7 pre-W10 (TP2 == TP1 framework gate) | tree `c3efb4b4acdb` (M1) | - | (a), (b) and (c) green; see "Gate 7" below | `~/rlk-muse/out-miles-m1/g7/state/gate7_status.json`, `~/rlk-muse/out-gate7/` |
-| Graph-safe strict decode (item 25) | `rel/graph` a5d1eb5a3, merged; release default | C2 (graph == eager per bucket) | graph == eager bitwise, 17/17 probe groups (b1..b64), m10-L4 and m15-L4; M1a with graphs 0/30906; LoRA under graphs 0/6805; stale-adapter NC 2042 | `~/rlk-muse/out-release/graph/REPORT.md`, `~/rlk-muse/out-release/final/` |
-| Release final regression | `12f668a1c` | C2 | PASS (see the release notes) | `~/rlk-muse/out-release/REPORT.md` |
+| Graph-safe strict decode (item 25) | `rel/graph` a5d1eb5a3, merged; release default | C2 (graph == eager per bucket) | **GREEN** (see "Item 25" below); 1.10x budget vs native defaults MISSED | `~/rlk-muse/out-release/graph/REPORT.md`, `graph/ge/`, `graph/m1a/`, `graph/nc/`, `graph/bench2/`, `graph/bench3/`, `graph/miles/m10-L4-2step/verdict.json` |
+| Trainer / load performance (bwdperf) | `rel/bwdperf` 154963f2f, merged | bits unchanged (forward int32, LoRA grad bytes) | **green**: Miles L16 step 32.2 -> 20.0 s on the branch, PASS gated_gen2 0 mismatches | `~/rlk-muse/out-release/bwdperf/REPORT.md` |
+| Hardening + 8x layout | `rel/harden` e9f6e7af1, merged | - | FIX_REVIEW M-1, M-2, m-1, m-2, n-1, n-2; per-engine / per-rank verdict; CPU 247 pass, gloo world 2/4 | `git log cffb26cb2..e9f6e7af1` |
+| Multi-GPU, 2 GPUs (DP2, 2 engines) | `rel/mgpu` d300fc32f (fix 2f54e205e), merged | C2 | **PASS** (see "Multi-GPU" below) | `~/rlk-muse/out-release/mgpu/REPORT.md` |
+| **Release final regression** | Miles runs on `12f668a1c`; P14 + rehearsal on `22929ae54`; tag `a47d9f6aa` | C2 | **PASS** (see "Final regression" below) | `~/rlk-muse/out-release/REPORT.md`, `~/rlk-muse/out-release/final/` |
 | 8x final run (item 23) | release tag `release/muse-miles-v1` | C2 | **NOT RUN on this rental.** The user runs it with `scripts/miles_e2e_lora/run_8x.sh` | `<out>/RELEASE_VERDICT.json` on the 8x box |
 
 ### Gen-2 kernel gate
@@ -103,6 +115,66 @@ All controls read PASS-AS-CONTROL on both the launcher and nc_gate.
 - **Controls live at 52L.** NC-A (1.0), NC-B (1.0 and 1.5) and NC-C (1.0): all PASS-AS-CONTROL.
 - **Peak memory.** GPU0 78.5 GiB, GPU1 75.9 GiB.
 
+### Item 25: graph-safe strict decode (rel/graph a5d1eb5a3; gen 2; m10-L4 and m15-L4)
+
+- **graph == eager bitwise.** 17/17 probe groups per cut: score, solo, concurrent-16, chunked, decode-4, and b1 b2 b4
+  b8 b12 b16 b24 b32 b40 b48 b56 b64. Sampled tokens and the output and input logprob hex were compared. The same
+  17/17 held again at the regression on `ff596a5aa` (`out-release/final/{m10,m15}/ge/`).
+- **M1a with graphs vs L1.** 0/30906 per cut, with 1024 graph replays over all 13 buckets and 0 eager decode.
+- **Adapter push under graphs.**
+  - v1 (recapture) and v2 (in place): 0/6805 each.
+  - LSB flip detected: 3863 (m10) and 3023 (m15).
+  - NC with a stale captured adapter: 2042/6805, so control PASS.
+  - The first try of this gate found a real bug: stale and freed gen-2 LoRA derived operands. It is fixed in place.
+- **Miles 1+1 m10-L4, 2 steps, graph defaults.** PASS 0/32768, with 510/510 decode steps graph replays. Step-1
+  rollout was 1.77 s against 2.98 s eager.
+- **Host syncs on a replayed step.** Two remain: a non-blocking metadata copy, and a 4-byte error flag read at SGLang's
+  existing copy_done sync.
+
+### Multi-GPU (rel/mgpu; 2 GPUs; gen 2; strict eager decode flags, before graphs landed)
+
+- **TorchTitan FSDP2 DP2, m10-L4 and m15-L4.**
+  - Score vs L1: 0/11752 per rank, on the shared batch and on each rank's own batch.
+  - Two backwards are byte-identical, and the reduced grads are equal across ranks and launches.
+  - After one AdamW step, export == digest, and the post-step forward == L1, 0/11752.
+  - Peak 23.75 GiB allocated / 28.36 GiB reserved per rank.
+  - The first try failed on the stale FSDP2 adapter digest; fixed by 2f54e205e.
+- **DP2 == world 1.** Reduced grads, the exported adapter and scores are byte-identical (grads m10
+  `8238e4539c4d7375`, m15 `bfc5e6f975d51b17`).
+- **Two strict TP1 engines, same pushes.**
+  - v1 and v2: 0/6805 on both engines; flip detected (3863 / 3023).
+  - slot == streamed == pushed for all 3 installs.
+  - Engine A and engine B tokens and logprobs are byte-identical in every phase.
+  - Ready in 57-59 s; pushes take 0.54-0.64 s.
+- **Miles 1+1 m10-L4, 2 steps, on rel/mgpu + rel/harden** (detached merge `72c92f534`). PASS gated_gen2 0/32768, one
+  update per step, layout record correct. Steps took 16.7 / 10.2 s.
+
+### Final regression (release default flags; trainer GPU0 + strict SGLang TP1 GPU1; gen 2 both sides)
+
+| run | head | verdict | mismatches / compared | steady step / rollout |
+|---|---|---|---|---|
+| Miles m10-L4, 2 steps | 12f668a1c | PASS | 0/32588 | 6.57 s / 1.76 s |
+| Miles m15-L4, 2 steps | 12f668a1c | PASS | 0/32685 | 6.74 s / 1.90 s |
+| Miles m10-L16, 3 steps | 12f668a1c | PASS | 0/49152 | 17.43, 17.72 s / 3.63, 3.59 s |
+| Miles m15-L16, 3 steps | 12f668a1c | PASS | 0/49152 | 17.69, 18.17 s / 3.92, 4.02 s |
+| NC-B m10-L4, 2 steps | 12f668a1c | PASS-AS-CONTROL | 32766/32768 | 5.92 s / 1.30 s |
+| NC-B m10-L16, 3 steps | ff596a5aa | PASS-AS-CONTROL | 49151/49152 | 24.88, 26.30 s / 3.22, 3.26 s |
+| graph == eager, m10-L4 / m15-L4 | ff596a5aa | PASS | 17/17 groups each | - |
+| P14 bit check (g2_gate E,B,C) | 12f668a1c / 22929ae54 | PASS | 121/121 digests, m10-L4 and m15-L4 | - |
+| `run_8x.sh --variant 1.0 --rehearsal-2x` | 22929ae54 | PASS | smoke 3 steps 0/49152 | 6.60, 7.52 s / 1.80, 1.83 s |
+| `run_8x.sh --variant 1.5 --rehearsal-2x` | 22929ae54 | PASS | smoke 3 steps 0/49152 | 6.90, 6.72 s / 1.97, 1.91 s |
+
+- **Every PASS run** shows k3 0 and Miles abs_diff/kl/ppo_kl 0, recount AGREE, markers PASS with one contract (C2),
+  adapters slot == streamed == export, one update per step, 0 fixed-leaf calls, verify-weights on, and every decode step
+  a graph replay.
+- **Rehearsal preflight.** P01-P16 PASS, with P05 WARN (host RAM below 600 GiB). Referees: step_report PASS, nc_gate
+  PASS, offline NC-C PASS-AS-CONTROL.
+- **Two failures, both on stale test files.** The first m10 run on ff596a5aa read FAIL only because the marker tree
+  was dirty (test files were edited during the job); the rerun on the committed head passed. The early CPU run had 1
+  failing serving test because the refusal message wording changed; it was fixed in ff596a5aa.
+- **CPU tests at the release head.** 637 passed, 137 skipped, 0 failed (`final/cpu_tests_head.log`). The real pinned
+  Miles parser gives 12 passed, 1 skipped (`final/contract_miles.log`).
+
 ### Gate 7
 
 - (a) gloo TP2/4/8 == TP1: 31 tests + the CPU tree validator.
@@ -126,8 +198,12 @@ All controls read PASS-AS-CONTROL on both the launcher and nc_gate.
 | M3-lite 52L steady step (2 GPUs; trainer ~77-82 s of it) | 93.5-96.4 s (1.0), 96.3-102.1 s (1.5) | out-m3lite/REPORT.md |
 | M3-lite SGLang weight load, strict vs native | 97 s vs 9.9 s (views check over 627 tensors + q\|k\|v\|gate pack); 60.3 vs 52.1 GB | out-m3lite/REPORT.md |
 | Native SGLang defaults (the item-25 budget denominator; decode graphs, radix, page 1) vs the strict-v1 flags | strict-v1 flags give 0.34-0.38x native output tok/s (TP2, plan 0.1) | plan.md 0.1 "Throughput facts" |
-| Graph-safe strict decode vs native defaults (budget <= 1.10x) | MISSED: b1 118.7 vs 135.9 tok/s (1.145x), conc-64 4907 vs 6513 (1.33x) | `~/rlk-muse/out-release/graph/REPORT.md` |
-| Release head Miles L16 steady step (1+1) | m10 17.4-17.7 s, m15 17.7-18.2 s (M2 32.2 / 33.2 s) | `~/rlk-muse/out-release/final/` |
+| Graph-safe strict decode vs native defaults (budget <= 1.10x), m10-L16, 1 H100, TP1, temperature 1, logprobs on | **MISSED**: b1 118.7 vs 135.9 tok/s (native 1.145x faster), conc-64 4907 vs 6513 (1.33x); chunked prefill 8192: 119.0 / 5341 (1.22x at conc-64); strict eager 76.7 / 3492 (1.77x / 1.87x) | `~/rlk-muse/out-release/graph/REPORT.md`, `graph/bench2/`, `graph/bench3/` (py-spy: scheduler 55% in copy_done waiting on the GPU) |
+| Trainer standalone L16 fwd+bwd after bwdperf, strict vs native | 383 tokens 81.3 vs 71.7 ms (1.13x; was 241.0 ms); 2.1k tokens 233.5 vs 181.0 ms (1.29x; was 434.0 ms); 52L 383 tokens 769.0 -> 248.2 ms (no native arm) | `~/rlk-muse/out-release/bwdperf/REPORT.md` |
+| Strict SGLang weight load after bwdperf | L16 49.9 -> 25.9 s (native 3.5 s); 52L views-vs-checkpoint check 34.3 -> 5.8 s; 52L load not re-measured (97 s at M3-lite, ~20 s projected) | `~/rlk-muse/out-release/bwdperf/REPORT.md` |
+| Release head Miles steady step (1+1), strict vs M2 | m10-L16 17.43-17.72 s (rollout 3.59-3.63, actor_train 9.77-10.06), m15-L16 17.69-18.17 s (M2 32.2 / 33.2 s, about 1.8x) | `~/rlk-muse/out-release/final/head-m10-L16`, `head-m15-L16` |
+| Release head rollout, strict vs native under the release flags (NC-B, decode graphs on) | m10-L16 3.6 vs 3.2 s (1.12x, ff596a5aa); m10-L4 1.76 vs 1.30 s (1.35x), whole L4 step 6.57 vs 5.92 s (1.11x) | `~/rlk-muse/out-release/final/` |
+| 52L Miles step after the performance work | not measured (M3-lite 93.5-102.1 s; projected ~55-60 s) | - |
 
 "Native" in the M2 and M3-lite rows is NC-B: the native SGLang Muse class under the same strict-v1 flags (no CUDA
 graphs, no radix, page 16). It is not SGLang's defaults.
@@ -137,5 +213,6 @@ graphs, no radix, page 16). It is not SGLang's defaults.
 The user runs `scripts/miles_e2e_lora/run_8x.sh --variant 1.0`, then `--variant 1.5`. Record here:
 - the tag/commit and `RELEASE_VERDICT.json`;
 - `preflight/preflight.json`, including P03 SKU, P13 gate 7 and P14 bit check;
-- the smoke and main `judge.json`: steps, mismatches / compared tokens, wall per step;
-- the engine i == j probe result.
+- the smoke and main `judge.json` and `verdict.json`: steps, mismatches / compared tokens, `layout` (4 engines, DP4),
+  `markers.contract` (must equal C2 above), wall per step;
+- the engine i == j probe: **not built in v1** (no result to record; equality between engines is indirect).

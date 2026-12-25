@@ -223,8 +223,10 @@ Every step of a gated run has to show all of the following. Missing evidence fai
 8. **SGLang load.** The bitwise views-vs-checkpoint report is clean: all tensors checked, none mismatched, padding rows
    zero.
 9. **Offline recount** (`miles_run_report`) AGREEs with the in-loop records call by call.
-10. **8x only (item 23).** Engine i == engine j on a shared probe batch, before step 1 and after every sync. See
-    CONTRACTS "Release 8x layout"; this is owned by the harden track.
+10. **8x only (item 23).** Engine i == engine j on a shared probe batch, before step 1 and after every sync. **Not
+    built in v1 and not judged.** The verdict checks only that the engines agree on structure (base weights, adapter,
+    contract, layers). Each engine is compared bitwise with the trainer on its own samples, so equality between engines
+    holds only indirectly. See CONTRACTS "Release 8x layout".
 
 Verdict statuses (`launch report`):
 - `PASS`: gated gen 2 taken from the markers, and every gate passed.
