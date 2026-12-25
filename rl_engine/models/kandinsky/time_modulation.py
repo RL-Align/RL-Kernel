@@ -491,8 +491,6 @@ class KandinskyFusedBlockModulation(nn.Module):
             model_dim_a if not cross_gates else model_dim_a * 2 + model_dim,
             1 if cross_gates else 3,
         )
-        self.va_normalization = nn.LayerNorm(model_dim, elementwise_affine=False)
-        self.av_normalization = nn.LayerNorm(model_dim_a, elementwise_affine=False)
 
     def video_modulation(self, t_v: Tensor) -> BlockModulationParams:
         _validate_feature_tensor(
@@ -566,12 +564,15 @@ class KandinskyFusedBlockModulation(nn.Module):
         )
 
     def cast_to_pinned_precision(self, execution_dtype: torch.dtype = torch.bfloat16) -> None:
-        """Keep every modulation projection in FP32, matching the released map."""
-        _require_execution_dtype(execution_dtype)
-        self.video_dec_block.to(dtype=torch.float32)
-        self.audio_dec_block.to(dtype=torch.float32)
-        self.va_modulation.to(dtype=torch.float32)
-        self.av_modulation.to(dtype=torch.float32)
+        """Cast this module to ``execution_dtype`` under the released loader rule.
+
+        The pinned loader matches ``time_embeddings`` and ``modulation`` against
+        whole parts of a tensor name. No tensor in this module has a whole part
+        equal to either string, so every tensor here follows ``execution_dtype``;
+        the two FP32 output-head modulations live in the head modules.
+        """
+        execution_dtype = _require_execution_dtype(execution_dtype)
+        self.to(dtype=execution_dtype)
 
     def forward(
         self,
@@ -663,16 +664,14 @@ class KandinskyTimeModulation(nn.Module):
         return self.in_text_dim2
 
     def cast_to_pinned_precision(self, execution_dtype: torch.dtype = torch.bfloat16) -> None:
-        """Match the released runtime precision map for time conditioning.
+        """Cast this module to ``execution_dtype`` under the released loader rule.
 
-        Timestep embeddings stay FP32; the pooled CLIP projections are not in the
-        pinned FP32 keep-list, so they run in ``execution_dtype`` before the sum.
+        The pinned loader's FP32 keep-list matches whole name parts, so the
+        timestep embeddings and pooled CLIP projections here are rounded to
+        ``execution_dtype`` as well; only the output-head modulations stay FP32.
         """
         execution_dtype = _require_execution_dtype(execution_dtype)
-        self.video_time_embeddings.to(dtype=torch.float32)
-        self.audio_time_embeddings.to(dtype=torch.float32)
-        self.video_pooled_text_embeddings.to(dtype=execution_dtype)
-        self.audio_pooled_text_embeddings.to(dtype=execution_dtype)
+        self.to(dtype=execution_dtype)
 
     def forward(
         self,

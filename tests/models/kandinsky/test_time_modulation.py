@@ -621,7 +621,33 @@ def test_cross_gate_source_exchange_is_rejected(cross_gates: bool):
         _ = audio_signal * wrong_audio_gate
 
 
-def test_pinned_precision_map_keeps_time_and_modulation_fp32():
+def _pinned_dtype_for_name(name: str, execution_dtype: torch.dtype) -> torch.dtype:
+    keep_in_fp32 = ("time_embeddings", "modulation")
+    if any(part in name.split(".") for part in keep_in_fp32):
+        return torch.float32
+    return execution_dtype
+
+
+def test_pinned_precision_map_matches_released_segment_rule():
+    assert (
+        _pinned_dtype_for_name("out_layer.modulation.out_layer.weight", torch.bfloat16)
+        == torch.float32
+    )
+    assert (
+        _pinned_dtype_for_name("audio_out_layer.modulation.out_layer.bias", torch.bfloat16)
+        == torch.float32
+    )
+    assert (
+        _pinned_dtype_for_name(
+            "video_time_embeddings.timestep_embedder.linear_1.weight", torch.bfloat16
+        )
+        == torch.bfloat16
+    )
+    assert (
+        _pinned_dtype_for_name("video_dec_block.visual_modulation.out_layer.weight", torch.bfloat16)
+        == torch.bfloat16
+    )
+
     torch.manual_seed(63)
     module = KandinskyTimeModulation(
         model_dim=_MODEL_DIM,
@@ -631,46 +657,24 @@ def test_pinned_precision_map_keeps_time_and_modulation_fp32():
         in_text_dim2=_TEXT_DIM,
     ).to(torch.bfloat16)
     module.cast_to_pinned_precision(torch.bfloat16)
-    for prefix in ("video_time_embeddings", "audio_time_embeddings"):
-        for name, parameter in getattr(module, prefix).named_parameters():
-            assert parameter.dtype == torch.float32, f"{prefix}.{name}"
-    for prefix in ("video_pooled_text_embeddings", "audio_pooled_text_embeddings"):
-        for name, parameter in getattr(module, prefix).named_parameters():
-            assert parameter.dtype == torch.bfloat16, f"{prefix}.{name}"
+    for name, parameter in module.named_parameters():
+        assert parameter.dtype == _pinned_dtype_for_name(name, torch.bfloat16), name
+        assert parameter.dtype == torch.bfloat16, name
 
     timesteps = _reference_timesteps()
     pooled = torch.randn(_BATCH, _TEXT_DIM, dtype=torch.bfloat16)
     output = module(timesteps, pooled)
-    assert output.video.dtype == torch.float32
-    assert output.audio.dtype == torch.float32
+    assert output.video.dtype == torch.bfloat16
+    assert output.audio.dtype == torch.bfloat16
     params = _detached_params(module)
-    for prefix, stream in (("video", output.video), ("audio", output.audio)):
-        time_emb = _reference_time_embeddings(
-            timesteps,
-            params[f"{prefix}_time_embeddings.timestep_embedder.linear_1.weight"],
-            params[f"{prefix}_time_embeddings.timestep_embedder.linear_1.bias"],
-            params[f"{prefix}_time_embeddings.timestep_embedder.linear_2.weight"],
-            params[f"{prefix}_time_embeddings.timestep_embedder.linear_2.bias"],
-            cast_dtype=torch.float32,
-            compute_dtype=torch.float32,
-        )
-        pooled_emb = _reference_text_embeddings(
-            pooled,
-            params[f"{prefix}_pooled_text_embeddings.in_layer.weight"],
-            params[f"{prefix}_pooled_text_embeddings.in_layer.bias"],
-            params[f"{prefix}_pooled_text_embeddings.norm.weight"],
-            params[f"{prefix}_pooled_text_embeddings.norm.bias"],
-        )
-        _assert_close(stream, time_emb + pooled_emb, ELEMENTWISE_TOL)
-
-    # Wrongly casting timestep embeddings to BF16 changes both dtype and values.
-    wrong_time = KandinskyTimeModulation(
-        _MODEL_DIM, _TIME_DIM, _MODEL_DIM_A, _TIME_DIM_A, _TEXT_DIM
-    ).to(torch.bfloat16)
-    wrong_time.load_state_dict(module.state_dict(), strict=True)
-    wrong_output = wrong_time(timesteps, pooled)
-    assert wrong_output.video.dtype == torch.bfloat16
-    assert wrong_output.audio.dtype == torch.bfloat16
+    expected_video, expected_audio = _reference_time_modulation(
+        timesteps,
+        pooled,
+        params,
+        cast_dtype=torch.bfloat16,
+    )
+    assert torch.equal(output.video, expected_video)
+    assert torch.equal(output.audio, expected_audio)
 
     block = KandinskyFusedBlockModulation(
         _MODEL_DIM,
@@ -681,11 +685,13 @@ def test_pinned_precision_map_keeps_time_and_modulation_fp32():
         fix_modulation=True,
     ).to(torch.bfloat16)
     block.cast_to_pinned_precision(torch.bfloat16)
-    assert all(parameter.dtype == torch.float32 for parameter in block.parameters())
+    for name, parameter in block.named_parameters():
+        assert parameter.dtype == _pinned_dtype_for_name(name, torch.bfloat16), name
+        assert parameter.dtype == torch.bfloat16, name
     t_v, t_a = _fused_block_time_embeddings()
-    block_output = block(t_v, t_a)
+    block_output = block(t_v.to(torch.bfloat16), t_a.to(torch.bfloat16))
     assert all(
-        piece.dtype == torch.float32 for piece in _flatten_modulation_output(block_output).values()
+        piece.dtype == torch.bfloat16 for piece in _flatten_modulation_output(block_output).values()
     )
     with pytest.raises(TimeModulationError, match="execution_dtype"):
         module.cast_to_pinned_precision(torch.int64)
