@@ -151,6 +151,11 @@ _GUARD_CHUNK = 1 << 25  # int32 elements per product chunk of position_digest (1
 
 
 def position_digest(t: Any) -> Any:
+    """``_position_digest_ref`` (the definition), through the one-launch Triton path on CUDA."""
+    return position_digests([t])[0]
+
+
+def _position_digest_ref(t: Any) -> Any:
     """Position-aware integer digest of a tensor as a 0-dim int64 tensor on its device (no host sync): the
     raw bits as int32 words ``x[r, c]`` (rows = the leading dim) weighted ``x * cw[c]`` (odd 31-bit column
     weights, int32 wrap), row sums ``s[r]`` (mod 2^32), then ``sum s[r] * rw[r]`` (64-bit row weights, int64
@@ -185,6 +190,105 @@ def position_digest(t: Any) -> Any:
         rw = torch.arange(lo, lo + part.shape[0], dtype=torch.int64, device=x.device) * _MULT + 0x5851F42D
         acc += (s * rw).sum()
     return acc
+
+
+# One Triton launch for a list of tensors (the item-27 guard digests a layer's 25 tensors in every grad forward
+# and again in its backward): the same exact integer math as position_digest, bit-equal by construction.
+# Column weight cw[c] and row weight rw[r] depend only on the index, so one table per device serves every
+# tensor; the tables are built with the reference torch expressions.
+_PD_BLOCK_R = 8
+_PD_BLOCK_C = 512
+_PD_PROGRAMS = 264  # per tensor: 2 per H100 SM; tensors with fewer row blocks leave the extra programs idle
+_pd_kernel = None
+_PD_TABLES: dict[Any, tuple[Any, Any]] = {}
+
+
+def _pd_build():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _pdigest(meta, cw, rw, out, T, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr, PROGRAMS: tl.constexpr):
+        pid = tl.program_id(0)
+        t = tl.program_id(1)
+        base = tl.load(meta + t).to(tl.pointer_type(tl.int32))
+        rows = tl.load(meta + T + t)
+        cols = tl.load(meta + 2 * T + t)
+        roffs = tl.arange(0, BLOCK_R).to(tl.int64)
+        coffs = tl.arange(0, BLOCK_C).to(tl.int64)
+        acc = tl.zeros([BLOCK_R], dtype=tl.int64)
+        start = pid.to(tl.int64) * BLOCK_R
+        for r0 in range(start, rows, PROGRAMS * BLOCK_R):
+            r = r0 + roffs
+            rm = r < rows
+            s = tl.zeros([BLOCK_R], dtype=tl.int32)
+            for c0 in range(0, cols, BLOCK_C):
+                c = c0 + coffs
+                cm = c < cols
+                w = tl.load(cw + c, mask=cm, other=0)
+                x = tl.load(base + r[:, None] * cols + c[None, :], mask=rm[:, None] & cm[None, :], other=0)
+                # int32 products and row sums wrap mod 2^32 (order free), as (part * cw).sum(dtype=int32)
+                s += tl.sum(x * w[None, :], axis=1).to(tl.int32)
+            rwv = tl.load(rw + r, mask=rm, other=0)
+            acc += s.to(tl.int64) * rwv  # sign-extended row sum x 64-bit row weight, int64 wrap
+        tl.atomic_add(out + t, tl.sum(acc, axis=0))
+
+    return _pdigest
+
+
+def _pd_words(x: Any) -> tuple[Any, int, int] | None:
+    """(int32 word view, rows, cols) as position_digest reads it, or None for the reference path."""
+    import torch
+
+    if not x.is_cuda or not x.is_contiguous() or x.numel() == 0 or x.data_ptr() % 4:
+        return None
+    if not (x.element_size() == 4 or (x.element_size() == 2 and (x.numel() * 2) % 4 == 0)):
+        return None
+    words = x.reshape(-1).view(torch.int32)
+    n = words.numel()
+    rows = int(x.shape[0]) if x.dim() >= 2 and x.shape[0] > 0 and n % int(x.shape[0]) == 0 else 1
+    return words, rows, n // rows
+
+
+def _pd_tables(device: Any, rows: int, cols: int) -> tuple[Any, Any]:
+    import torch
+
+    hit = _PD_TABLES.get(device)
+    if hit is not None and hit[0].numel() >= cols and hit[1].numel() >= rows:
+        return hit
+    nc = max(cols, hit[0].numel() if hit else 0, 1 << 12)
+    nr = max(rows, hit[1].numel() if hit else 0, 1 << 12)
+    ci = torch.arange(nc, dtype=torch.int64, device=device)
+    cw = (((ci * 0x9E3779B1 + 0x7F4A7C15) & 0x7FFFFFFF) | 1).to(torch.int32)
+    rw = torch.arange(0, nr, dtype=torch.int64, device=device) * _MULT + 0x5851F42D
+    _PD_TABLES[device] = (cw, rw)
+    return cw, rw
+
+
+def position_digests(tensors: list[Any]) -> Any:
+    """``[len(tensors)]`` int64: ``position_digest`` of each tensor (bit-equal), one Triton launch for the CUDA
+    tensors of one device; anything else takes the reference path. No host sync (the pointer table is a
+    pinned, non-blocking upload)."""
+    import torch
+
+    xs = [t.detach() for t in tensors]
+    views = [_pd_words(x) for x in xs]
+    dev = xs[0].device if xs else None
+    if not xs or any(v is None for v in views) or any(x.device != dev for x in xs):
+        return torch.stack([_position_digest_ref(x) for x in xs])
+    global _pd_kernel
+    if _pd_kernel is None:
+        _pd_kernel = _pd_build()
+    n_t = len(xs)
+    cw, rw = _pd_tables(dev, max(v[1] for v in views), max(v[2] for v in views))
+    meta_h = torch.tensor([v[0].data_ptr() for v in views] + [v[1] for v in views] + [v[2] for v in views],
+                          dtype=torch.int64).pin_memory()
+    meta = meta_h.to(dev, non_blocking=True)
+    out = torch.zeros(n_t, dtype=torch.int64, device=dev)
+    with torch.cuda.device(dev):
+        _pd_kernel[(_PD_PROGRAMS, n_t)](meta, cw, rw, out, n_t, BLOCK_R=_PD_BLOCK_R, BLOCK_C=_PD_BLOCK_C,
+                                        PROGRAMS=_PD_PROGRAMS)
+    return out
 
 
 def digest_table_sha256(digests: Mapping[str, int]) -> str:
