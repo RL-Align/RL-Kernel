@@ -273,13 +273,18 @@ def check_strict_args(args: Any) -> None:
     need(_arg(args, "num_steps_per_rollout") in (1, None), "--num-steps-per-rollout 1")
     gbs, rbs, n = (_arg(args, k) for k in ("global_batch_size", "rollout_batch_size", "n_samples_per_prompt"))
     need(gbs == rbs * n, f"one optimizer update per rollout step: global batch {gbs} == {rbs} x {n}")
+    # plan item 23 (8x: FSDP2 DP4): the one update holds at any DP only if every DP rank gets an equal share
+    dp = _arg(args, "actor_num_nodes") * _arg(args, "actor_num_gpus_per_node")
+    mbs = _arg(args, "micro_batch_size")
+    need(isinstance(gbs, int) and gbs % (dp * mbs) == 0,
+         f"global batch {gbs} splits evenly over DP {dp} x micro batch {mbs} (item 26 at DP {dp})")
     need(_arg(args, "update_weights_interval") == 1, "--update-weights-interval 1")
     # paths that replace the strict trainer logprob / loss or the rollout logprob (review lens fallback 15,
     # lens bits 11, lens failclosed 15); names and defaults at Miles 95d7d277 utils/args/configs/*.py
     need(_arg(args, "loss_type") == "policy_loss", "--loss-type policy_loss")
     need(_arg(args, "advantage_estimator") == "grpo", "--advantage-estimator grpo")
     need(not _arg(args, "use_opsm"), "no --use-opsm")
-    need(not getattr(args, "titan_fp8_recipe", None), "no --titan-fp8-recipe")
+    need(not _arg(args, "titan_fp8_recipe"), "no --titan-fp8-recipe")  # FIX_REVIEW n-1: field exists at the pin
     need(not _arg(args, "recompute_logprobs_via_prefill"), "no --recompute-logprobs-via-prefill (plan section 9)")
     need(not _arg(args, "fully_async"), "synchronous train.py only (no --fully-async)")
     for tp_key in ("tensor_model_parallel_size", "rollout_num_gpus_per_engine"):
@@ -516,21 +521,35 @@ def publish_rollout_id(rollout_id: int) -> None:
         STATE["train_calls"] += 1
 
 
-def record_backward_kernels(rollout_id: int) -> dict[str, Any]:
+def weight_guard_report(actor: Any) -> dict[str, Any]:
+    """FIX_REVIEW m-1 at runtime: the strict model's item-27 guard report for this ``train()`` call (every
+    grad forward checked every layer in its backward). A model part without the report raises."""
+    for part in _attr(actor, "model_parts"):
+        for module in part.modules():
+            report = getattr(module, "weight_guard_report", None)
+            if callable(report):
+                return report(reset=True)
+    raise HookError("strict actor: no model part has weight_guard_report (not the strict Muse model?)")
+
+
+def record_backward_kernels(rollout_id: int, weight_guard: dict[str, Any] | None = None) -> dict[str, Any]:
     """Item 28 evidence: the backward kernels this trainer process ran during ``train(rollout_id)``
     (``rl_engine.ops.autograd.backward_runtime``), one line per step, then reset; under gen 2 a gen-1
-    fixed-leaf backward raises here (and fails the verdict)."""
+    fixed-leaf backward raises here (and fails the verdict). ``weight_guard`` (item 27, m-1) is recorded
+    with it and raises when not ok."""
     from rl_engine.integrations.common import muse_strict
     from rl_engine.ops.autograd.backward_runtime import reset_backward_runtime, snapshot_backward_runtime
 
     snap = snapshot_backward_runtime()
     reset_backward_runtime()
     rec = {"rollout_id": int(rollout_id), "rank": _rank(), "snapshot": snap,
-           "gen2": muse_strict.gen2_requested()}
+           "gen2": muse_strict.gen2_requested(), "weight_guard": weight_guard}
     out = os.environ.get(menv.READBACK_DIR)
     if out:
         _append_jsonl(os.path.join(out, f"trainer-bwd-rank{rec['rank']}.jsonl"), rec)
     bad = muse_strict.check_gen2_backward(snap)
+    if weight_guard is not None and not weight_guard.get("ok"):
+        bad.append(f"item-27 weight guard incomplete in train({rollout_id}): {weight_guard}")
     if bad:
         raise HookError("; ".join(bad))
     return rec
@@ -595,7 +614,7 @@ def patch_titan_actor(actor_module: Any) -> None:
         out = native_train(self, rollout_id, *a, **kw)
         if self._rlk_wid is not None:
             self._rlk_wid.end_step()
-        record_backward_kernels(rollout_id)
+        record_backward_kernels(rollout_id, weight_guard_report(self))
         return out
 
     init.__wrapped__ = native_init  # type: ignore[attr-defined]

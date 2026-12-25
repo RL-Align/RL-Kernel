@@ -1,0 +1,42 @@
+# Muse-Glimmer strict LoRA GRPO on Miles 95d7d277, the 8x H100 final-run layout (plan item 23):
+# TorchTitan FSDP2 DP4 trainer on GPUs 0-3, four strict SGLang TP1 engines on GPUs 4-7 (one per GPU),
+# disaggregated; the LoRA adapter is broadcast to every engine after each optimizer step.
+# Values = the M3-lite 52-layer runs (out-m3lite run.json), only the GPU counts differ.
+# Keys are recipe.DEFAULTS (closed set; an unknown key fails the launch).
+#
+# Expected trainer peak per GPU (GiB of 79.6), seq_length 16384 as the cap, micro batch 1 = one sample of
+# <= 1024 + 256 tokens per microbatch (the M3-lite workload). Inputs: M3-lite 52L DP1 (out-m3lite/REPORT.md:
+# nvidia-smi peak 78.5, allocator reserved peak 69.1, steady allocated 54.7 = BF16 base 52.1 + LoRA/Adam 2.6),
+# shapes (embed / lm_head 202048 x 6656 BF16 = 2.505 each; one layer 483.9M params = 0.901), out-b0/BWD_MEMORY.md.
+#   steady, FSDP2-sharded over 4:  52.1/4 + 2.6/4                                   = 13.7
+#   FSDP2 unsharded working set: root (embed + lm_head) 5.0 + 2 blocks (current +
+#     prefetched) 2 x 0.90                                                          =  6.8  (+2.5 worst case:
+#     a full_tensor copy of the embedding at forward start)
+#   per-microbatch activations + backward working set: DP1 reserved - steady
+#     69.1 - 54.7 = 14.4, minus the old item-27 guard's int64 copy of the largest
+#     tensor (132.9M x 8 B = 0.99) now a <= 0.125 product chunk                    = 13.5  (not sharded by FSDP)
+#   outside the allocator (CUDA context, NCCL, cuBLASLt): DP1 78.5 - 69.1 = 9.4,
+#     plus ~1.0 for the DP4 FSDP communicator                                       = 10.4
+#   total                                                                           ~ 44.4  (46.9 worst case)
+# so ~33 GiB of headroom against ~2 GiB at DP1. A longer sample costs ~0.0128 GiB per token (52 x (243,000 B L1
+# saved + 13,312 B guard clone) + 370,000 B backward working set): the longest microbatch can grow to ~3.9K tokens.
+# A full 16384-token microbatch (~209 GiB of activations) does not fit at any DP: FSDP shards weights, not
+# activations, and the strict TorchTitan block has no recompute path (TorchTitan activation remat re-runs the block
+# and the strict guard refuses a layer that runs twice). Engines (GPUs 4-7): as M3-lite's GPU1, 68.9-75.9.
+topology: disagg
+trainer_gpus: 4              # FSDP2 dp_shard 4 (TP1 trainer)
+rollout_gpus: 4              # 4 engines x TP1
+tp: 1
+rollout_batch_size: 8        # item 26: global batch = 8 x 8 = 64 = one optimizer update per rollout step;
+n_samples_per_prompt: 8      #   16 samples (16 microbatches of 1) per DP rank
+rollout_max_response_len: 256
+rollout_max_prompt_len: 1024
+seq_length: 16384            # tokens per microbatch per DP rank (TorchTitan num_tokens_per_microbatch_per_dp_rank)
+sglang_context_length: 16384
+sglang_mem_fraction_static: 0.85
+sglang_chunked_prefill_size: 512
+lora_rank: 32                # D5: rank 32, alpha 64 (scale 2.0)
+lora_alpha: 64
+lr: 1.0e-5
+micro_batch_size: 1
+titan_model_flavor: full52

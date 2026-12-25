@@ -23,6 +23,7 @@ from rl_engine.integrations.orchestrators.miles import env as menv
 from rl_engine.integrations.orchestrators.miles import hooks as hn
 
 TOPOLOGIES = ("disagg", "colocate")
+NODE_GPUS = 8  # one node (--actor-num-nodes 1): the 8x H100 box of plan item 23
 # Closed key set of configs/integrations/orchestrators/miles/muse_glimmer_*.yaml
 DEFAULTS: dict[str, Any] = {
     "topology": "disagg",
@@ -84,6 +85,7 @@ def load_config(path: str | None, overrides: Mapping[str, Any] | None = None) ->
     if cfg["topology"] not in TOPOLOGIES:
         raise RecipeError(f"topology must be one of {TOPOLOGIES}")
     menv.require_tp1(cfg["tp"], "muse_glimmer recipe")
+    layout(cfg)  # GPU counts, engine count, DP size and the one-update split (plan items 23, 26)
     if cfg["seq_length"] <= cfg["rollout_max_response_len"]:
         raise RecipeError("seq_length must exceed rollout_max_response_len (plan item 8)")
     if cfg["seq_length"] < cfg["rollout_max_prompt_len"] + cfg["rollout_max_response_len"]:
@@ -96,6 +98,40 @@ def load_config(path: str | None, overrides: Mapping[str, Any] | None = None) ->
         if t not in hn.ALLOWED_TARGETS:
             raise RecipeError(f"LoRA target {t!r} not in {hn.ALLOWED_TARGETS}")
     return cfg
+
+
+def layout(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """The deployment of plan item 23 as numbers (fail closed): N strict SGLang TP1 engines, one per rollout
+    GPU, and a TorchTitan FSDP2 DP-M trainer, one rank per trainer GPU; disaggregated = separate GPUs (Miles
+    places the trainer on the first ``trainer_gpus`` GPUs, the engines on the next ``rollout_gpus``). One
+    optimizer update per rollout step at any DP (item 26): global batch = rollout batch, split evenly over
+    DP x micro batch. 1+1 is M2/M3; 4+4 is the 8x final run."""
+    for key in ("trainer_gpus", "rollout_gpus", "tp", "micro_batch_size", "rollout_batch_size", "n_samples_per_prompt"):
+        if type(cfg[key]) is not int or cfg[key] < 1:
+            raise RecipeError(f"{key} must be a positive int, got {cfg[key]!r}")
+    menv.require_tp1(cfg["tp"], "muse_glimmer layout")
+    if cfg["rollout_gpus"] % cfg["tp"]:
+        raise RecipeError(f"rollout_gpus {cfg['rollout_gpus']} is not a multiple of the engine TP {cfg['tp']}")
+    engines = cfg["rollout_gpus"] // cfg["tp"]
+    dp = cfg["trainer_gpus"]  # TP1 trainer: FSDP2 dp_shard = world (Miles _parallelism_config, no replicate)
+    total = cfg["trainer_gpus"] + cfg["rollout_gpus"] if cfg["topology"] == "disagg" else cfg["trainer_gpus"]
+    if total > NODE_GPUS:
+        raise RecipeError(f"{total} GPUs > {NODE_GPUS} on one node (trainer {cfg['trainer_gpus']} + rollout "
+                          f"{cfg['rollout_gpus']})")
+    if cfg["topology"] == "colocate" and cfg["rollout_gpus"] != cfg["trainer_gpus"]:
+        raise RecipeError("colocate shares the GPUs: rollout_gpus must equal trainer_gpus")
+    gbs = cfg["rollout_batch_size"] * cfg["n_samples_per_prompt"]
+    if gbs % (dp * cfg["micro_batch_size"]):
+        raise RecipeError(f"global batch {gbs} does not split evenly over DP {dp} x micro batch "
+                          f"{cfg['micro_batch_size']} (one update per rollout step, item 26)")
+    trainer = list(range(cfg["trainer_gpus"]))
+    rollout = list(range(total - cfg["rollout_gpus"], total))
+    return dict(
+        topology=cfg["topology"], total_gpus=total, trainer_gpus=trainer, engine_gpus=rollout,
+        engines=engines, engine_tp=cfg["tp"], trainer_dp=dp, trainer_tp=1,
+        global_batch=gbs, samples_per_dp_rank=gbs // dp, microbatches_per_dp_rank=gbs // dp // cfg["micro_batch_size"],
+        optimizer_updates_per_rollout_step=1,
+    )
 
 
 # strict-v1 SGLang flags verified at sglang-miles 0a126aaf (smoke.md section 1), Miles' --sglang- prefix

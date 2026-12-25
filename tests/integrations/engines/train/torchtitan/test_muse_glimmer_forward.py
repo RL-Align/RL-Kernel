@@ -145,6 +145,57 @@ def test_unchanged_weights_pass_the_backward_check(toy):
     assert model._rlk.guard.checked == len(model.layers)
 
 
+@pytest.mark.parametrize("mutate", ["swap", "lora"])
+def test_row_swap_and_lora_change_between_forward_and_backward_raise(toy, mutate):
+    """FIX_REVIEW M-2: a regather that swaps two rows keeps every int16/int32 sum but not the position-aware
+    digest; a LoRA factor written between forward and backward is caught too."""
+    model = titan(toy, lora=(32, 64.0))
+    ids, pos = packed(LENS, 512, seed=4)
+    h = model(ids[None], pos[None])[0]
+    loss = model.lm_head(h, torch.roll(ids, -1)).sum()
+    with torch.no_grad():
+        if mutate == "swap":
+            w = model.layers["1"].mlp.up_proj.weight.data
+
+            def sums():
+                flat = w.reshape(-1)
+                return (int(flat.view(torch.int16).sum(dtype=torch.int64)),
+                        int(flat.view(torch.int32).sum(dtype=torch.int64)))
+
+            old = sums()
+            w[[0, 1]] = w[[1, 0]].clone()
+            assert sums() == old and not torch.equal(w[0], w[1])
+        else:
+            model.layers["0"].self_attn.q_proj.lora_b.weight.data.view(-1)[3].add_(1.0)
+    with pytest.raises(RuntimeError, match="item 27"):
+        loss.backward()
+
+
+def test_weight_guard_report_counts_every_layer(toy):
+    """FIX_REVIEW m-1: the runtime report needs checked == armed == layers x grad forwards."""
+    model = titan(toy, lora=(32, 64.0))
+    ids, pos = packed(LENS, 512, seed=4)
+    assert model.weight_guard_report()["ok"] is False  # no grad forward yet
+    for _ in range(2):
+        with torch.no_grad():
+            model(ids[None], pos[None])  # a scoring forward arms nothing
+        h = model(ids[None], pos[None])[0]
+        model.lm_head(h, torch.roll(ids, -1)).sum().backward()
+    rep = model.weight_guard_report()
+    assert rep == {"layers": len(model.layers), "grad_forwards": 2, "armed": 2 * len(model.layers),
+                   "checked": 2 * len(model.layers), "skipped": 0, "ok": True}
+    model(ids[None], pos[None])  # a grad forward whose backward never ran
+    rep = model.weight_guard_report()
+    assert rep["ok"] is False and rep["checked"] == 0 and rep["armed"] == len(model.layers)
+    from rl_engine.integrations.orchestrators.miles import hooks
+
+    hooks.STATE["model"] = None
+    nolora = titan(toy)
+    nolora(ids[None], pos[None])  # grad mode, no LoRA anchor, frozen embedding: the check cannot be inserted
+    rep = nolora.weight_guard_report()
+    assert rep["ok"] is False and rep["skipped"] == len(nolora.layers)
+
+
 def test_refusals(toy):
     model = titan(toy)
     ids, pos = packed(LENS, 512)

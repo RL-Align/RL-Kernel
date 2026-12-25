@@ -160,6 +160,11 @@ def plan(ns: argparse.Namespace) -> dict[str, Any]:
             "digest recheck; engine i == engine j probe, plan item 23); REVIEW.md lens failclosed 9"
         )
     _check_m2_args(ns, cfg)
+    lay = recipe.layout(cfg)
+    if getattr(ns, "no_verify_weights", False) and not ns.native:
+        # FIX_REVIEW M-1: a disabled check never reaches a gated verdict (row 7 rests on the views check)
+        raise LaunchError("--no-verify-weights is refused on a gated run: SGLang's bitwise views-vs-checkpoint "
+                          "check is part of the verdict (FIX_REVIEW M-1); only the --native plumbing arm skips it")
     out = Path(ns.out).resolve()
     reward_dir, reward_mod = _reward(ns.reward_fn)
     native = ns.native
@@ -200,7 +205,29 @@ def plan(ns: argparse.Namespace) -> dict[str, Any]:
         argv += ["--train-env-vars", json.dumps(menv.forwarded(env), sort_keys=True)]
     return dict(cwd=str(MILES_ROOT), argv=argv, env=env, config=cfg, out=str(out),
                 control=ns.control, passthrough=bool(ns.passthrough), native=native, steps=ns.steps,
-                gpus=cfg["trainer_gpus"] + (cfg["rollout_gpus"] if cfg["topology"] == "disagg" else 0))
+                gpus=lay["total_gpus"], layout=lay)
+
+
+def _visible_gpus(environ: dict[str, str]) -> int:
+    """GPUs this launch may use: CUDA_VISIBLE_DEVICES when set, else ``nvidia-smi -L``."""
+    cvd = environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd is not None:
+        return len([d for d in cvd.split(",") if d.strip() not in ("", "-1")])
+    try:
+        out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    return sum(1 for line in out.splitlines() if line.startswith("GPU "))
+
+
+def _check_gpus(lay: dict[str, Any], environ: dict[str, str]) -> int:
+    """Plan item 23: the layout's GPU count must be visible (Ray gets exactly that many)."""
+    have = _visible_gpus(environ)
+    if have < lay["total_gpus"]:
+        raise LaunchError(f"layout needs {lay['total_gpus']} GPUs (trainer DP{lay['trainer_dp']} on "
+                          f"{lay['trainer_gpus']}, {lay['engines']} TP1 engines on {lay['engine_gpus']}), "
+                          f"{have} visible")
+    return have
 
 
 def _check_miles_checkout() -> str:
@@ -280,11 +307,12 @@ def run(ns: argparse.Namespace) -> int:
     env["M2_REWARD_TOKENIZER"] = str(staged)
     if not p["native"]:
         menv.check_known(env)
+    _check_gpus(p["layout"], env)
     tmp = tempfile.mkdtemp(prefix="rlkm", dir="/tmp")  # short: Ray's unix socket paths are length-limited
     port = _free_port()
     env["RAY_ADDRESS"] = f"127.0.0.1:{port}"
     record = {
-        **{k: p[k] for k in ("cwd", "control", "passthrough", "native", "steps", "gpus", "config")},
+        **{k: p[k] for k in ("cwd", "control", "passthrough", "native", "steps", "gpus", "config", "layout")},
         "argv": [py, "-s", "train.py", *argv],
         "miles_revision": rev,
         "stage": stage_info,
@@ -400,6 +428,33 @@ def _markers(readback: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _run_layout(run_json: dict[str, Any]) -> dict[str, Any] | None:
+    """The run's layout (plan item 23): recorded by ``run``; older records (1+1) carry only the config."""
+    if run_json.get("layout"):
+        return run_json["layout"]
+    cfg = run_json.get("config")
+    if not cfg:
+        return None
+    try:
+        return recipe.layout({**recipe.DEFAULTS, **cfg})
+    except (recipe.RecipeError, RuntimeError, KeyError, TypeError):
+        return None
+
+
+def _check_marker_counts(markers: list[dict[str, Any]], lay: dict[str, Any], *, passthrough: bool) -> list[str]:
+    """FIX_REVIEW n-2 / item 23: one trainer marker per DP rank and one rollout marker per engine (an engine
+    restart or a missing engine changes the count)."""
+    problems = []
+    trainer = [m for m in markers if m.get("side") == "trainer"]
+    rollout = [m for m in markers if m.get("side") == "rollout"]
+    if len(trainer) != lay["trainer_dp"]:
+        problems.append(f"{len(trainer)} trainer markers for trainer DP {lay['trainer_dp']}")
+    if not passthrough and len(rollout) != lay["engines"]:
+        problems.append(f"{len(rollout)} rollout engine markers ({sorted(m.get('source') for m in rollout)}) for "
+                        f"{lay['engines']} engines")
+    return problems
+
+
 def _check_tree_variant(markers: list[dict[str, Any]], variant: str | None) -> list[str]:
     problems = []
     trees = sorted({str(m.get("tree")) for m in markers})
@@ -449,8 +504,10 @@ def _forward_steps(out: Path, *, steps: int, layers: int | None, passthrough: bo
     base_forwards = 0
     rollout_forwards = 0
     fixed_leaf = 0
-    for _path, rows in _rollout_files(readback).items():
+    per_engine: dict[str, int] = {}
+    for path, rows in _rollout_files(readback).items():
         installs_seen = 0
+        per_engine[Path(path).name] = 0
         for row in rows:
             if row.get("kind") == "lora_install":
                 installs_seen += 1
@@ -462,6 +519,7 @@ def _forward_steps(out: Path, *, steps: int, layers: int | None, passthrough: bo
             if row.get("adapter_sha256") is None:
                 base_forwards += 1  # admitted health check (S refuses any other base request)
                 continue
+            per_engine[Path(path).name] += 1
             per_step.setdefault(installs_seen - 1, []).append({k: row[k] for k in _EVIDENCE_FIELDS})
     trainer_rows = _jsonl(str(readback / "trainer-rank*-*.jsonl"))
     for row in trainer_rows:
@@ -476,6 +534,12 @@ def _forward_steps(out: Path, *, steps: int, layers: int | None, passthrough: bo
         problems.append("no trainer forward evidence (readback/trainer-rank*.jsonl)")
     if not passthrough and rollout_forwards == 0:
         problems.append("no rollout forward evidence (readback/sglang-gpu*.jsonl)")
+    if not passthrough:
+        # item 23: every engine served adapter forwards (the per-step records then go through the same
+        # check_forward_evidence: one base digest, one (weight_version, adapter) per step, every layer)
+        idle = sorted(name for name, n in per_engine.items() if n == 0)
+        if idle:
+            problems.append(f"engines without an adapter forward: {idle}")
     for step in range(steps):
         recs = per_step.get(step, [])
         if passthrough:
@@ -490,12 +554,15 @@ def _forward_steps(out: Path, *, steps: int, layers: int | None, passthrough: bo
         verdicts[step] = v
         problems += [f"step {step} readback: {m}" for m in v["problems"][:6]]
     return dict(problems=problems, steps=verdicts, base_forwards=base_forwards, rollout_forwards=rollout_forwards,
-                trainer_forwards=len(trainer_rows), fixed_leaf_calls=fixed_leaf)
+                trainer_forwards=len(trainer_rows), fixed_leaf_calls=fixed_leaf, engine_forwards=per_engine)
 
 
-def _adapter_steps(out: Path, *, steps: int, gate: list[dict[str, Any]]) -> dict[str, Any]:
-    """Plan gate 5 / item 18: per engine, exactly one install per rollout step, keyed by its weight
-    version; install k == export k (the trainer's k-th export) == slot digest."""
+def _adapter_steps(out: Path, *, steps: int, gate: list[dict[str, Any]], engines_expected: int = 1,
+                   dp: int = 1) -> dict[str, Any]:
+    """Plan gate 5 / item 18 / item 23: per engine (every one of ``engines_expected``), exactly one install
+    per rollout step, keyed by its weight version; install k == export k (rank 0's k-th export) == slot
+    digest. Under FSDP2 DP-N every rank gathers the full adapter, so a rank > 0 that records its exports
+    must record exactly rank 0's sequence (a rank outside 0..DP-1 or a different digest fails)."""
     readback = out / "readback"
     exports = _jsonl(str(readback / "adapter-trainer-rank*.jsonl"))
     exports = sorted(exports, key=lambda r: (r.get("rank", 0), r["export_index"]))
@@ -503,18 +570,22 @@ def _adapter_steps(out: Path, *, steps: int, gate: list[dict[str, Any]]) -> dict
     for e in exports:
         by_rank.setdefault(int(e.get("rank", 0)), []).append(e)
     problems: list[str] = []
-    if len(by_rank) != 1:
-        problems.append(f"adapter exports from ranks {sorted(by_rank)}; expected exactly one exporting rank")
-    exp = next(iter(by_rank.values())) if by_rank else []
+    if 0 not in by_rank or not set(by_rank) <= set(range(dp)):
+        problems.append(f"adapter exports from ranks {sorted(by_rank)}; expected rank 0 (and only ranks 0..{dp - 1})")
+    exp = by_rank.get(0, [])
     if [e["export_index"] for e in exp] != list(range(len(exp))):
         problems.append(f"export indices {[e['export_index'] for e in exp]} are not 0..n-1")
+    for r, seq in sorted(by_rank.items()):
+        if r and [(e["export_index"], e["sha256"]) for e in seq] != [(e["export_index"], e["sha256"]) for e in exp]:
+            problems.append(f"rank {r} exported a different adapter sequence than rank 0 (FSDP2 regather)")
     engines = {}
     for path, rows in _rollout_files(readback).items():
         inst = [r for r in rows if r.get("kind") == "lora_install"]
-        if inst:
-            engines[Path(path).name] = inst
-    if not engines:
+        engines[Path(path).name] = inst
+    if not any(engines.values()):
         problems.append("no SGLang adapter-install records (adapter ack missing)")
+    if len(engines) != engines_expected:
+        problems.append(f"{len(engines)} SGLang engine record files {sorted(engines)} for {engines_expected} engines")
     for name, inst in engines.items():
         if len(inst) != steps or len(exp) != steps:
             problems.append(f"{name}: {len(inst)} installs, {len(exp)} exports for {steps} rollout steps")
@@ -530,12 +601,15 @@ def _adapter_steps(out: Path, *, steps: int, gate: list[dict[str, Any]]) -> dict
     acks = [g.get("adapter_ack") for g in gate]
     if gate and not all(a is True for a in acks):
         problems.append(f"in-loop adapter ack not True on {sum(1 for a in acks if a is not True)} of {len(acks)} microbatches")
-    return dict(problems=problems, installs={k: len(v) for k, v in engines.items()}, exports=len(exp))
+    return dict(problems=problems, installs={k: len(v) for k, v in engines.items()}, exports=len(exp),
+                exporting_ranks=sorted(by_rank))
 
 
-def _backward_steps(out: Path, *, steps: int, gen2: bool) -> dict[str, Any]:
-    """Item 28: the trainer's backward kernels per rollout step (H6 writes ``snapshot_backward_runtime``
-    after each ``train(rollout_id)``); under gen 2 any gen-1 fixed-leaf backward fails."""
+def _backward_steps(out: Path, *, steps: int, gen2: bool, dp: int = 1) -> dict[str, Any]:
+    """Item 28: the trainer's backward kernels per rollout step and DP rank (H6 writes
+    ``snapshot_backward_runtime`` after each ``train(rollout_id)``). Under gen 2 each record must hold
+    exactly the gated gen-2 backward set (FIX_REVIEW m-2, ``muse_strict.check_gen2_backward_required``);
+    item 27 / m-1: each record's weight-guard report is ok (every layer checked in every backward)."""
     from rl_engine.integrations.common import muse_strict
 
     rows = _jsonl(str(out / "readback" / "trainer-bwd-rank*.jsonl"))
@@ -548,10 +622,46 @@ def _backward_steps(out: Path, *, steps: int, gen2: bool) -> dict[str, Any]:
         recs = seen.get(step, [])
         if not recs or not any(r.get("snapshot") for r in recs):
             problems.append(f"step {step}: no trainer backward-kernel record")
+        ranks = sorted(int(r.get("rank", 0)) for r in recs)
+        if recs and ranks != list(range(dp)):
+            problems.append(f"step {step}: backward records from ranks {ranks}, expected one per DP rank 0..{dp - 1}")
         for r in recs:
-            env = {muse_strict.GEN2_ENV: "1"} if gen2 else {}
-            problems += [f"step {step}: {m}" for m in muse_strict.check_gen2_backward(r.get("snapshot") or {}, env)]
+            snap = r.get("snapshot") or {}
+            if gen2:
+                problems += [f"step {step} rank {r.get('rank')}: {m}" for m in muse_strict.check_gen2_backward_required(snap)]
+            guard = r.get("weight_guard")
+            if not isinstance(guard, dict) or guard.get("ok") is not True:
+                problems.append(f"step {step} rank {r.get('rank')}: item-27 weight guard not ok: {guard}")
     return dict(problems=problems, kernels=kernels)
+
+
+def _one_update_steps(out: Path, *, steps: int, dp: int, microbatches: int) -> dict[str, Any]:
+    """Items 26-27 at any DP: per rollout step, a weight-identity record (``fwd_bwd_identity``, 1-based
+    steps) from every DP rank, each judged ok (forward -> backward -> optimizer saw one weight set) with
+    exactly one optimizer step, and the grad forwards of all ranks summing to the global batch's
+    microbatches (global batch = rollout batch, split over the DP ranks)."""
+    from rl_engine.integrations.orchestrators.miles import fwd_bwd_identity as fbi
+
+    path = out / "weight_identity"
+    problems: list[str] = []
+    recs = fbi.read_records(str(path)) if path.exists() else {}
+    per_step = {}
+    for k in range(1, steps + 1):
+        by_rank = recs.get(k, {})
+        ok, detail = fbi.check_step(by_rank, world_size=dp)
+        if not ok:
+            problems.append(f"step {k - 1}: weight identity {'missing' if ok is None else 'FAIL'}: {json.dumps(detail)[:240]}")
+            if ok is None:
+                continue
+        opt = {r: (rec.get("n") or {}).get("opt_pre", 0) for r, rec in by_rank.items()}
+        fwd = {r: (rec.get("n") or {}).get("fwd", 0) for r, rec in by_rank.items()}
+        if any(v != 1 for v in opt.values()):
+            problems.append(f"step {k - 1}: optimizer steps per rank {opt}, expected exactly 1 (item 26)")
+        if sum(fwd.values()) != microbatches or any(v < 1 for v in fwd.values()):
+            problems.append(f"step {k - 1}: grad forwards per rank {fwd} (sum {sum(fwd.values())}), expected "
+                            f"{microbatches} microbatches over {dp} ranks (global batch = rollout batch)")
+        per_step[k - 1] = {"opt": opt, "fwd": fwd}
+    return dict(problems=problems, steps=per_step)
 
 
 _VIEWS_LINE = "RLK sglang-strict: weight views vs checkpoint: "
@@ -564,6 +674,9 @@ def _weight_views_verified(out: Path) -> dict[str, Any]:
     checkpoint == rollout views) rests on this check."""
     problems: list[str] = []
     reports = []
+    env = (json.loads((out / "run.json").read_text()) if (out / "run.json").exists() else {}).get("environment") or {}
+    if not env.get(menv.SGLANG_VERIFY_WEIGHTS):
+        problems.append(f"run.json environment has no {menv.SGLANG_VERIFY_WEIGHTS} (weight verification off; FIX_REVIEW M-1)")
     log = out / "train.log"
     for line in log.read_text(errors="replace").splitlines() if log.exists() else []:
         i = line.find(_VIEWS_LINE)
@@ -622,12 +735,22 @@ def report_run(out: Path, *, expect_flip: str | None = None, train_rc: int | Non
     want_steps = int(run_json.get("steps") or len(steps) or 0)
     layers = (run_json.get("stage") or {}).get("layers")
     variant = (run_json.get("stage") or {}).get("variant")
+    lay = _run_layout(run_json)
+    dp = lay["trainer_dp"] if lay else 1
     if not native:
         # FIX_REVIEW m-5: the step count and the variant come from the launch record, never from the evidence
         if not run_json.get("steps"):
             problems.append("no run.json step count (the step-count check cannot run)")
         if variant is None:
             problems.append("no run.json stage variant (the marker-variant check cannot run)")
+        if lay is None:
+            problems.append("no run.json layout/config (engine count and DP size cannot be checked; item 23)")
+        gate_ranks: dict[int, set[int]] = {}
+        for g in gate:
+            gate_ranks.setdefault(int(g["rollout_id"]), set()).add(int(g.get("rank", 0)))
+        for rid, ranks in sorted(gate_ranks.items()):
+            if sorted(ranks) != list(range(dp)):
+                problems.append(f"step {rid}: gate records from trainer ranks {sorted(ranks)}, expected every DP rank 0..{dp - 1}")
         if not gate:
             problems.append("no gate records (the custom-TIS gate never ran)")
         if sorted(steps) != list(range(want_steps)):
@@ -666,19 +789,26 @@ def report_run(out: Path, *, expect_flip: str | None = None, train_rc: int | Non
     markers = _markers(out / "readback")
     marker_verdict = check_markers(markers, expect_strict={"rollout": not passthrough}) if not native else None
     gen2_state = _gen2_from_markers([m for m in markers if m.get("strict")]) if not native else {"gated_gen2": False}
-    fwd = adapters = bwd = recount = None
+    fwd = adapters = bwd = recount = updates = None
     if not native:
         problems += miles_problems
         if marker_verdict["status"] != "PASS":
             problems += [f"marker: {m}" for m in marker_verdict["problems"]]
         problems += [f"marker: {m}" for m in _check_tree_variant(markers, variant)]
+        if lay is not None:
+            problems += [f"marker: {m}" for m in _check_marker_counts(markers, lay, passthrough=passthrough)]
         fwd = _forward_steps(out, steps=want_steps, layers=layers, passthrough=passthrough)
         problems += fwd["problems"]
         if not passthrough:
-            adapters = _adapter_steps(out, steps=want_steps, gate=gate)
+            adapters = _adapter_steps(out, steps=want_steps, gate=gate, engines_expected=lay["engines"] if lay else 1,
+                                      dp=dp)
             problems += adapters["problems"]
-        bwd = _backward_steps(out, steps=want_steps, gen2=gen2_state["gated_gen2"])
+        bwd = _backward_steps(out, steps=want_steps, gen2=gen2_state["gated_gen2"], dp=dp)
         problems += bwd["problems"]
+        if lay is not None:
+            mbs = int((run_json.get("config") or {}).get("micro_batch_size") or 1)
+            updates = _one_update_steps(out, steps=want_steps, dp=dp, microbatches=lay["global_batch"] // mbs)
+            problems += updates["problems"]
         if not passthrough:
             views = _weight_views_verified(out)
             problems += views["problems"]
@@ -756,6 +886,8 @@ def report_run(out: Path, *, expect_flip: str | None = None, train_rc: int | Non
         readback=None if fwd is None else {k: v for k, v in fwd.items() if k != "steps"},
         adapters=adapters,
         backward=bwd,
+        one_update=updates,
+        layout=lay,
         recount=recount,
         expect_flip=expect_flip,
         train_rc=train_rc,
@@ -797,7 +929,7 @@ def _parser() -> argparse.ArgumentParser:
                         help="with --no-gen2: RL_KERNEL_MUSE_OVERLAY=1 on both sides (ov/all byte-identical ops)")
         sp.add_argument("--timeout", type=int, default=840)
         sp.add_argument("--no-verify-weights", action="store_true",
-                        help="DEV ONLY: skip SGLang's bitwise view check at load (on by default in gated runs)")
+                        help="--native arm only: a gated run refuses it (FIX_REVIEW M-1)")
         # m2_controls.sh arguments: checked equal to the recipe (never change it)
         for name in _M2_ARGS:
             sp.add_argument("--" + name.replace("_", "-"), type=int, default=None)
