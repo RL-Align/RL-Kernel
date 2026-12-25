@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Wan video diffusion trajectory records; checkpoint identity and Phase A fixture contracts (RFC #1352 row 01)."""
+"""Wan trajectory records, checkpoint identity and Phase A fixtures (RFC #1352)."""
 
 from rl_engine.models.wan.checkpoint_identity import (
     CheckpointIdentityError,
