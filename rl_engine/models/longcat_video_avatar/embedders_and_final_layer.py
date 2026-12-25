@@ -45,3 +45,37 @@ class TimestepEmbedder(nn.Module):
         angles = timestep_angles(rounded, self.mlp[0].in_features // 2)
         waves = torch.cat((angles.cos(), angles.sin()), dim=-1)
         return self.mlp(waves).unflatten(0, timesteps.shape)
+
+
+class CaptionEmbedder(nn.Module):
+    """MLP over the UMT5 states with the checkpoint names ``y_proj.0`` and ``y_proj.2``."""
+
+    def __init__(self, channels: int = 4096, width: int = 4096) -> None:
+        super().__init__()
+        self.y_proj = nn.Sequential(
+            nn.Linear(channels, width), nn.GELU(approximate="tanh"), nn.Linear(width, width)
+        )
+
+    def forward(
+        self, tokens: torch.Tensor, mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Map ``[B, 1, N, C]`` text states to ``[B, N, width]`` and zero the padding.
+
+        ``mask`` is ``[B, N]`` with 1 for a word and 0 for padding. The blocks attend to the zeroed
+        padding too, so the second result is their mask: all ones.
+        """
+        dtype = self.y_proj[0].weight.dtype
+        if tokens.dtype != dtype:
+            raise ValueError(
+                f"expected text states in {dtype} like the weights, got {tokens.dtype}"
+            )
+        if mask.ndim != 2 or tokens.shape[:-1] != (mask.shape[0], 1, mask.shape[1]):
+            raise ValueError(
+                "expected [B, 1, N, C] text states and a [B, N] mask, "
+                f"got {tuple(tokens.shape)} and {tuple(mask.shape)}"
+            )
+        if mask.dtype != torch.int64 or not ((mask == 0) | (mask == 1)).all():
+            raise ValueError(f"expected an int64 mask of zeros and ones, got {mask.dtype}")
+        with torch.autocast(tokens.device.type, enabled=False):
+            # The padding does not become zero in the MLP, because the linears have a bias.
+            return self.y_proj(tokens)[:, 0] * mask[..., None], torch.ones_like(mask)
