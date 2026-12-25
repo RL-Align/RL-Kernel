@@ -7,10 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
-import shutil
 import struct
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -18,17 +15,10 @@ import torch
 from safetensors.torch import save_file
 
 from rl_engine.models.wan import checkpoint_identity as identity
-from rl_engine.models.wan import (
-    CheckpointProfile,
-    PinnedFile,
-    TensorSpec,
-    expected_transformer_schema,
-    load_checkpoint_profile,
-    read_safetensors_header,
-)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DATA_DIR = REPO_ROOT / "tests" / "data" / "wan"
+PROFILES = ("wan2.1-t2v-1.3b", "wan2.2-ti2v-5b")
 
 
 def real_files_dir(checkpoint_id: str) -> Path:
@@ -40,9 +30,7 @@ def real_file_bytes(checkpoint_id: str, rel_path: str) -> bytes:
 
 
 def real_json(checkpoint_id: str, rel_path: str) -> Any:
-    return identity.parse_strict_json_bytes(
-        real_file_bytes(checkpoint_id, rel_path), label=rel_path
-    )
+    return json.loads(real_file_bytes(checkpoint_id, rel_path).decode("utf-8"))
 
 
 def recorded_header_bytes(checkpoint_id: str, shard_path: str) -> bytes:
@@ -51,326 +39,185 @@ def recorded_header_bytes(checkpoint_id: str, shard_path: str) -> bytes:
 
 
 def load_real_headers(checkpoint_id: str, *, transformer_only: bool = False) -> dict[str, Any]:
-    profile = load_checkpoint_profile(checkpoint_id)
-    headers: dict[str, Any] = {}
-    for path in sorted(profile.files, key=lambda p: p.encode("utf-8")):
-        pinned = profile.files[path]
+    profile = identity.load_checkpoint_profile(checkpoint_id)
+    headers = {}
+    for path in sorted(profile["files"]):
+        pin = profile["files"][path]
         if not path.endswith(".safetensors"):
             continue
-        if transformer_only and pinned.role != "transformer_weight":
+        if transformer_only and not path.startswith("transformer/"):
             continue
-        headers[path] = read_safetensors_header(
+        headers[path] = identity.read_safetensors_header(
             recorded_header_bytes(checkpoint_id, path),
             label=path,
-            expected_file_size=pinned.size_bytes,
+            expected_file_size=pin["size_bytes"],
         )
     return headers
 
 
-def write_sparse_file(path: Path, prefix: bytes, size: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("wb") as handle:
-        handle.write(prefix)
-        handle.truncate(size)
-
-
-def make_sparse_snapshot(
-    root: Path, checkpoint_id: str, *, full_repo: bool = False
-) -> tuple[Path, CheckpointProfile]:
-    profile = load_checkpoint_profile(checkpoint_id)
-    root.mkdir(parents=True, exist_ok=True)
-    transformer_required = {
-        "transformer/config.json",
-        "transformer/diffusion_pytorch_model.safetensors.index.json",
-    }
-    for path, pinned in profile.files.items():
-        if full_repo:
-            if path.endswith(".safetensors"):
-                write_sparse_file(
-                    root / path, recorded_header_bytes(checkpoint_id, path), pinned.size_bytes
-                )
-            elif pinned.sha256_source == "hf_lfs_oid":
-                write_sparse_file(root / path, b"", pinned.size_bytes)
-            else:
-                dest = root / path
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(real_files_dir(checkpoint_id) / path, dest)
-        else:
-            if path in transformer_required:
-                dest = root / path
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(real_files_dir(checkpoint_id) / path, dest)
-            elif pinned.role == "transformer_weight":
-                write_sparse_file(
-                    root / path, recorded_header_bytes(checkpoint_id, path), pinned.size_bytes
-                )
-    return root, profile
-
-
-def _sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def reference_f32_to_bf16_bits(value: float) -> int:
-    """Independent pure-bit RNE reference for finite F32 values."""
-
-    bits = struct.unpack("<I", struct.pack("<f", value))[0]
-    if (bits & 0x7F800000) == 0x7F800000:
-        raise ValueError("reference expects finite F32 input")
-    lsb = (bits >> 16) & 1
-    rounded = bits + 0x7FFF + lsb
-    out = (rounded >> 16) & 0xFFFF
-    if (out & 0x7F80) == 0x7F80 and (out & 0x7F) == 0:
-        raise OverflowError("rounded to BF16 infinity")
-    return out
-
-
-def reference_bf16_tensor_digest(
-    tensors: dict[str, torch.Tensor],
-    *,
-    checkpoint_id: str,
-    precision_map_id: str = identity.PRECISION_MAP_ID,
-    digest_spec: str = identity.BF16_DIGEST_SPEC,
-) -> str:
-    records: dict[str, bytes] = {}
-    names_shapes: dict[str, tuple[int, ...]] = {}
-    for name, tensor in tensors.items():
-        shape = tuple(int(dim) for dim in tensor.shape)
-        names_shapes[name] = shape
-        values = tensor.detach().cpu().contiguous().reshape(-1).tolist()
-        raw = bytearray()
-        for value in values:
-            bf16 = reference_f32_to_bf16_bits(float(value))
-            raw.extend(struct.pack("<H", bf16))
-        name_bytes = name.encode("utf-8")
-        h = hashlib.sha256()
-        h.update(struct.pack("<I", len(name_bytes)))
-        h.update(name_bytes)
-        h.update(struct.pack("<B", len(shape)))
-        for dim in shape:
-            h.update(struct.pack("<Q", dim))
-        h.update(b"BF16")
-        h.update(struct.pack("<Q", len(raw)))
-        h.update(bytes(raw))
-        records[name] = h.digest()
-    final = hashlib.sha256()
-    final.update(digest_spec.encode("utf-8") + b"\x00")
-    pm = precision_map_id.encode("utf-8")
-    ck = checkpoint_id.encode("utf-8")
-    final.update(struct.pack("<I", len(pm)))
-    final.update(pm)
-    final.update(struct.pack("<I", len(ck)))
-    final.update(ck)
-    final.update(struct.pack("<Q", len(records)))
-    for name in sorted(records, key=lambda k: k.encode("utf-8")):
-        nb = name.encode("utf-8")
-        final.update(struct.pack("<I", len(nb)))
-        final.update(nb)
-        final.update(records[name])
-    return final.hexdigest()
-
-
-def make_precision_map(
-    tensor_count: int,
-    payload_bytes: int,
-    digest: str | None = None,
-) -> dict[str, Any]:
+def real_bundle(checkpoint_id: str) -> dict[str, Any]:
     return {
-        "precision_map_id": identity.PRECISION_MAP_ID,
-        "source_dtype": "F32",
-        "target_dtype": "BF16",
-        "rounding": "round-to-nearest-even",
-        "scope": identity.BF16_SCOPE,
-        "tensor_count": tensor_count,
-        "bf16_payload_bytes": payload_bytes // 2,
-        "bf16_digest_spec": identity.BF16_DIGEST_SPEC,
-        "bf16_tensor_digest": digest,
+        "profile": identity.load_checkpoint_profile(checkpoint_id),
+        "config": real_json(checkpoint_id, "transformer/config.json"),
+        "index": real_json(
+            checkpoint_id, "transformer/diffusion_pytorch_model.safetensors.index.json"
+        ),
+        "headers": load_real_headers(checkpoint_id),
     }
 
 
-def make_tiny_profile(
-    transformer_tensors: dict[str, TensorSpec],
-    *,
-    checkpoint_id: str = "wan-test-tiny",
-    digest: str | None = None,
-) -> CheckpointProfile:
-    payload = identity._tensor_payload_bytes(transformer_tensors)
-    precision = make_precision_map(len(transformer_tensors), payload, digest)
-    return CheckpointProfile(
-        checkpoint_id=checkpoint_id,
-        hf_repo="Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
-        revision="0" * 40,
-        license="Apache-2.0",
-        config_fingerprint={},
-        files={},
-        transformer_tensors=transformer_tensors,
-        precision_map=precision,
-    )
+def bf16_bits_from_f32_bits(bits: int) -> int:
+    """Independent round-to-nearest-even F32 -> BF16 reference."""
+
+    lsb = (bits >> 16) & 1
+    return ((bits + 0x7FFF + lsb) >> 16) & 0xFFFF
 
 
-@dataclass
-class TinyCheckpoint:
-    profile: CheckpointProfile
-    root: Path
-    state_dict: dict[str, torch.Tensor]
-    shards: list[Path]
-    digest: str
-    config: dict[str, Any]
-    index: dict[str, Any]
+def f32_tensor_from_bits(bits: list[int], shape: tuple[int, ...]) -> torch.Tensor:
+    values = [struct.unpack("<f", struct.pack("<I", item))[0] for item in bits]
+    return torch.tensor(values, dtype=torch.float32).reshape(shape)
 
 
-def build_tiny_checkpoint(
-    tmp_path: Path,
-    *,
-    digest_pin: str | None | object = "computed",
-    shard_count: int = 2,
-    checkpoint_id: str = "wan2.2-ti2v-5b",
-) -> TinyCheckpoint:
-    """Build a tiny 5B-geometry-matching profile and real small safetensors snapshot."""
+def bf16_tensor_from_bits(bits: list[int], shape: tuple[int, ...]) -> torch.Tensor:
+    return torch.tensor(bits, dtype=torch.uint16).view(torch.bfloat16).reshape(shape)
 
-    root = tmp_path / "tiny_snapshot"
-    transformer_cfg = {
-        "_class_name": "WanTransformer3DModel",
-        "_diffusers_version": "0.0.0-tiny",
-        "added_kv_proj_dim": None,
-        "attention_head_dim": 2,
-        "cross_attn_norm": True,
-        "eps": 1e-06,
-        "ffn_dim": 4,
-        "freq_dim": 2,
-        "image_dim": None,
-        "in_channels": 48,
-        "num_attention_heads": 1,
-        "num_layers": 1,
-        "out_channels": 48,
-        "patch_size": [1, 2, 2],
-        "pos_embed_seq_len": None,
-        "qk_norm": "rms_norm_across_heads",
-        "rope_max_seq_len": 1024,
-        "text_dim": 2,
+
+def reference_digest_from_f32(tensors: dict[str, torch.Tensor]) -> str:
+    """Independent #1435-style digest of the RNE-converted BF16 tensors."""
+
+    lines = []
+    for name in sorted(tensors):
+        tensor = tensors[name].detach().contiguous()
+        words = []
+        for value in tensor.reshape(-1).tolist():
+            bits = struct.unpack("<I", struct.pack("<f", float(value)))[0]
+            words.append(struct.pack("<H", bf16_bits_from_f32_bits(bits)))
+        sha = hashlib.sha256(b"".join(words)).hexdigest()
+        lines.append(f"{name} torch.bfloat16{list(tensor.shape)} {sha}\n")
+    return hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
+def _pin_entry(root: Path, path: str, *, lfs: bool = False) -> dict[str, Any]:
+    data = (root / path).read_bytes()
+    entry: dict[str, Any] = {
+        "size_bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "lfs": lfs,
     }
-    pipeline_cfg = real_json(checkpoint_id, "model_index.json")
-    vae_config = real_json(checkpoint_id, "vae/config.json")
-    vae_raw = dict(vae_config)
-    vae_raw["latents_mean"] = {"type": "float_list", "length": 48}
-    vae_raw["latents_std"] = {"type": "float_list", "length": 48}
-    scheduler_cfg = real_json(checkpoint_id, "scheduler/scheduler_config.json")
-    text_encoder_cfg = real_json(checkpoint_id, "text_encoder/config.json")
-    schema = expected_transformer_schema(transformer_cfg, model_index=pipeline_cfg)
-    state_dict: dict[str, torch.Tensor] = {}
-    for index, name in enumerate(sorted(schema, key=lambda k: k.encode("utf-8"))):
-        spec = schema[name]
-        numel = math.prod(spec.shape) if spec.shape else 1
-        values = torch.arange(numel, dtype=torch.float32).reshape(spec.shape)
-        state_dict[name] = (values * 0.03125 - 0.5 + index * 0.001).contiguous()
+    if path.endswith(".safetensors"):
+        header = identity.read_safetensors_header(
+            root / path, label=path, expected_file_size=len(data)
+        )
+        entry.update(
+            {
+                "header_bytes": header.header_bytes,
+                "header_sha256": header.header_sha256,
+                "tensor_count": len(header.tensors),
+                "tensor_layout_sha256": identity.tensor_layout_sha256(header.tensors),
+                "dtypes": sorted({spec.dtype for spec in header.tensors.values()}),
+            }
+        )
+    return entry
 
-    base_profile = make_tiny_profile(schema, checkpoint_id=checkpoint_id, digest=None)
-    reference_digest = reference_bf16_tensor_digest(
-        state_dict, checkpoint_id=checkpoint_id
-    )
-    if digest_pin == "computed":
-        pinned_digest: str | None = reference_digest
-    elif digest_pin is None:
-        pinned_digest = None
-    else:
-        pinned_digest = str(digest_pin)
-    precision = make_precision_map(
-        len(schema), base_profile.precision_map["bf16_payload_bytes"] * 2, pinned_digest
-    )
 
-    transformer_dir = root / "transformer"
-    transformer_dir.mkdir(parents=True, exist_ok=True)
-    names = sorted(schema, key=lambda k: k.encode("utf-8"))
-    split = max(1, len(names) // shard_count)
-    chunks = [names[i : i + split] for i in range(0, len(names), split)]
-    if len(chunks) > shard_count:
-        chunks[-2].extend(chunks[-1])
-        chunks.pop()
-    if len(chunks) < shard_count:
-        raise AssertionError("not enough tensors to split into requested shard_count")
-    shard_paths: list[Path] = []
+TINY_CONFIG = {
+    "_class_name": "WanTransformer3DModel",
+    "_diffusers_version": "0.0.0-tiny",
+    "added_kv_proj_dim": None,
+    "attention_head_dim": 1,
+    "cross_attn_norm": True,
+    "eps": 1e-06,
+    "ffn_dim": 2,
+    "freq_dim": 1,
+    "image_dim": None,
+    "in_channels": 1,
+    "num_attention_heads": 1,
+    "num_layers": 1,
+    "out_channels": 1,
+    "patch_size": [1, 1, 1],
+    "pos_embed_seq_len": None,
+    "qk_norm": "rms_norm_across_heads",
+    "rope_max_seq_len": 4,
+    "text_dim": 1,
+}
+
+
+def write_tiny_snapshot(tmp_path: Path, checkpoint_id: str = "tiny") -> dict[str, Any]:
+    """Build a self-contained tiny manifest/snapshot for offline verification."""
+
+    root = tmp_path / "snapshot"
+    transformer = root / "transformer"
+    transformer.mkdir(parents=True)
+    (root / "vae").mkdir()
+    (root / "README.md").write_bytes(real_file_bytes("wan2.1-t2v-1.3b", "README.md"))
+    (transformer / "config.json").write_text(
+        json.dumps(TINY_CONFIG, indent=2, sort_keys=True) + "\n"
+    )
+    schema = identity.expected_transformer_schema(TINY_CONFIG)
+    names = sorted(schema)
+    state: dict[str, torch.Tensor] = {}
+    for index, name in enumerate(names):
+        numel = 1
+        for dim in schema[name].shape:
+            numel *= dim
+        values = torch.arange(numel, dtype=torch.float32).reshape(schema[name].shape)
+        state[name] = (values * 0.03125 - 0.25 + index * 0.001).contiguous()
+    split = len(names) // 2
+    chunks = (names[:split], names[split:])
     weight_map: dict[str, str] = {}
-    files: dict[str, PinnedFile] = {}
     for number, chunk in enumerate(chunks, start=1):
         basename = f"diffusion_pytorch_model-{number:05d}-of-{len(chunks):05d}.safetensors"
-        path = transformer_dir / basename
-        save_file({name: state_dict[name] for name in chunk}, str(path), metadata={"format": "pt"})
-        rel_path = f"transformer/{basename}"
-        shard_paths.append(path)
+        save_file(
+            {name: state[name] for name in chunk},
+            str(transformer / basename),
+            metadata={"format": "pt"},
+        )
         for name in chunk:
             weight_map[name] = basename
-        header = read_safetensors_header(
-            path, label=rel_path, expected_file_size=path.stat().st_size
-        )
-        files[rel_path] = PinnedFile(
-            path=rel_path,
-            size_bytes=path.stat().st_size,
-            sha256=_sha256_file(path),
-            sha256_source="computed_at_revision",
-            role="transformer_weight",
-            header_bytes=header.header_bytes,
-            header_sha256=header.header_sha256,
-            tensor_count=len(header.tensors),
-            tensor_layout_sha256=identity.tensor_layout_sha256(header.tensors),
-            dtypes=("F32",),
-        )
-    payload = identity._tensor_payload_bytes(schema)
-    index_doc = {"metadata": {"total_size": payload}, "weight_map": weight_map}
-    config_path = transformer_dir / "config.json"
-    config_path.write_text(json.dumps(transformer_cfg, indent=2, sort_keys=True) + "\n")
-    index_path = transformer_dir / "diffusion_pytorch_model.safetensors.index.json"
-    index_path.write_text(json.dumps(index_doc, indent=2, sort_keys=True) + "\n")
-    real_vae_config_path = root / "vae" / "config.json"
-    real_vae_config_path.parent.mkdir(parents=True, exist_ok=True)
-    real_vae_config_path.write_text(json.dumps(vae_config, indent=2, sort_keys=True) + "\n")
-    for rel_path, role in (
-        ("transformer/config.json", "transformer_config"),
-        ("transformer/diffusion_pytorch_model.safetensors.index.json", "transformer_index"),
-        ("vae/config.json", "vae_config"),
-    ):
-        path = root / rel_path
-        files[rel_path] = PinnedFile(
-            path=rel_path,
-            size_bytes=path.stat().st_size,
-            sha256=_sha256_file(path),
-            sha256_source="computed_at_revision",
-            role=role,
-        )
-    config_fingerprint = {
-        "pipeline": {"raw_fields": pipeline_cfg, "derived": {}},
-        "transformer": {
-            "raw_fields": transformer_cfg,
-            "derived": {
-                "inner_dim": transformer_cfg["num_attention_heads"]
-                * transformer_cfg["attention_head_dim"]
-            },
+    total_size = sum(tensor.numel() * 4 for tensor in state.values())
+    index = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
+    (transformer / "diffusion_pytorch_model.safetensors.index.json").write_text(
+        json.dumps(index, indent=2, sort_keys=True) + "\n"
+    )
+    save_file(
+        {"vae.weight": torch.tensor([1.0, 2.0], dtype=torch.float32)},
+        str(root / "vae" / "diffusion_pytorch_model.safetensors"),
+        metadata={"format": "pt"},
+    )
+    paths = sorted(
+        {
+            "README.md",
+            "transformer/config.json",
+            "transformer/diffusion_pytorch_model.safetensors.index.json",
+            "vae/diffusion_pytorch_model.safetensors",
+            *(f"transformer/{name}" for name in weight_map.values()),
+        }
+    )
+    files = {path: _pin_entry(root, path, lfs=path.endswith(".safetensors")) for path in paths}
+    manifest = {
+        "schema_version": "wan-checkpoint-identity-v1",
+        "checkpoints": {
+            checkpoint_id: {
+                "hf_repo": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+                "revision": "0" * 40,
+                "license": "Apache-2.0",
+                "license_source": {
+                    "path": "README.md",
+                    "size_bytes": files["README.md"]["size_bytes"],
+                    "sha256": files["README.md"]["sha256"],
+                },
+                "bf16_sha256": reference_digest_from_f32(state),
+                "config": TINY_CONFIG,
+                "files": files,
+            }
         },
-        "vae": {
-            "raw_fields": vae_raw,
-            "derived": {
-                "latent_spatial_stride": 16,
-                "latent_temporal_stride": 4,
-            },
-        },
-        "scheduler": {"raw_fields": scheduler_cfg, "derived": {}},
-        "text_encoder": {"raw_fields": text_encoder_cfg, "derived": {}},
     }
-    profile = CheckpointProfile(
-        checkpoint_id=checkpoint_id,
-        hf_repo="Wan-AI/Wan2.2-TI2V-5B-Diffusers",
-        revision="b8fff7315c768468a5333511427288870b2e9635",
-        license="Apache-2.0",
-        config_fingerprint=config_fingerprint,
-        files=files,
-        transformer_tensors=schema,
-        precision_map=precision,
-    )
-    return TinyCheckpoint(
-        profile=profile,
-        root=root,
-        state_dict=state_dict,
-        shards=shard_paths,
-        digest=reference_digest,
-        config=transformer_cfg,
-        index=index_doc,
-    )
+    manifest_path = tmp_path / "checkpoint.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return {
+        "root": root,
+        "manifest": manifest_path,
+        "document": manifest,
+        "state": state,
+        "shards": sorted(transformer.glob("*.safetensors")),
+    }

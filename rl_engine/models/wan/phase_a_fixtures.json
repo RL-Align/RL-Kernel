@@ -1,5 +1,4 @@
 {
-  "fixture_identity_sha256": "664c14e0ea27378754c2319d8706b8f3f642a454a8c7388d0e9a7852bc43e033",
   "fixtures": {
     "wan13-long": {
       "checkpoint_id": "wan2.1-t2v-1.3b",
