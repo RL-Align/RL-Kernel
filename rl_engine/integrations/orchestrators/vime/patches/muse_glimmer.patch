@@ -1,0 +1,28 @@
+--- a/vime/backends/megatron_utils/checkpoint.py
++++ b/vime/backends/megatron_utils/checkpoint.py
+@@ -134,11 +134,20 @@
+ 
+     logger.info(f"Load checkpoint from HuggingFace model into Megatron (path={load_path})")
+ 
+-    with megatron_bridge_utils.patch_megatron_model(ddp_model):
+-        bridge = megatron_bridge_utils.patch_auto_bridge_hf_config(
+-            AutoBridge.from_hf_pretrained(load_path, trust_remote_code=True)
+-        )
+-        bridge.load_hf_weights(ddp_model)
++    owner = ddp_model[0]
++    while hasattr(owner, "module"):
++        owner = owner.module
++    load_muse = getattr(owner, "_vime_load_muse_text", None)
++    if load_muse is not None:
++        if len(ddp_model) != 1:
++            raise ValueError("Muse requires a single model chunk")
++        load_muse(owner, load_path)
++    else:
++        with megatron_bridge_utils.patch_megatron_model(ddp_model):
++            bridge = megatron_bridge_utils.patch_auto_bridge_hf_config(
++                AutoBridge.from_hf_pretrained(load_path, trust_remote_code=True)
++            )
++            bridge.load_hf_weights(ddp_model)
+ 
+     # Copied from Megatron-core :: load_checkpoint (with simplifications)
+     if (args.fp16 or args.bf16) and optimizer is not None:
