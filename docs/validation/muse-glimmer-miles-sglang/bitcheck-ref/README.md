@@ -11,3 +11,12 @@ each (train fwd+bwd hidden / logprobs / all LoRA grads, recompute, M2 B=64 rows,
 equal to these. The integration head changed no kernel bytes after 20751cf1e (`a38d78a46` keeps already-consecutive packed
 rows in place, bytes unchanged; the graph-safe decode work must keep graph == eager bitwise). If the release regression
 regenerates the reference at the release tree, it replaces these two files (same command, `--out` here) and notes the tree.
+
+## Regenerated at the release tree (2026-12-25 03:48Z)
+
+The files above were replaced by the release regression (`~/rlk-muse/out-release/final/bitcheck.sh`, same command and
+env, both cuts, miles-env, `_C` sha256 4de8500c..., tree `12f668a1c`, the same H100 80GB HBM3 box). Reason: the 61
+digests of the 20751cf1e reference are all EQUAL at the release tree, but `probes/gen2all/g2_gate.py` gained 60 more
+digests after the reference was written (19:58Z: `input.ids8`, `input.lora`, `gen1.train8.*`), and P14 compares the
+union of keys, so the old files made P14 fail on every box. The new files hold all 121 digests; the 61 old ones are
+unchanged byte for byte. The rehearsal `run_8x.sh --rehearsal-2x` re-ran P14 against them on this box.
