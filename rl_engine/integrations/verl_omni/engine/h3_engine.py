@@ -266,21 +266,26 @@ class RLKernelH3Engine(BaseEngine):
         grid_inputs = {k: v for k, v in model_inputs.items() if not k.startswith("_h3_")}
         held: dict[str, Any] = {}
 
+        def prepare_model_outputs(**kwargs):
+            # verl-omni versions differ in what a training step returns, so keep the mean from here.
+            outputs = self.prepare_model_outputs(**kwargs)
+            held["mean"] = outputs["prev_sample_mean"]
+            return outputs
+
         def replay(video: torch.Tensor, audio: torch.Tensor) -> torch.Tensor:
             upstream: Any = SimpleNamespace(
                 module=_GridVelocity(video, audio),
                 scheduler=self.scheduler,
                 model_config=self.model_config,
                 prepare_model_inputs=lambda **_: (model_inputs, None),
-                prepare_model_outputs=self.prepare_model_outputs,
+                prepare_model_outputs=prepare_model_outputs,
                 get_data_parallel_group=self.get_data_parallel_group,
             )
             loss, held["output"] = PPODiffusersFSDPEngine.forward_step(
                 upstream, micro_batch, loss_function, forward_only, step
             )
             if digests:
-                mean = held["output"]["model_output"]["prev_sample_mean"]
-                held["digests"] = self._step_digests(video, audio, mean, model_inputs)
+                held["digests"] = self._step_digests(video, audio, held["mean"], model_inputs)
             return loss
 
         if forward_only:
