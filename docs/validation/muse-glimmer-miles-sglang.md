@@ -33,7 +33,10 @@ The runbook is [`docs/integrations/orchestrators/miles/muse-glimmer.md`](../inte
   release build (in place at `ff596a5aa`..`12f668a1c`) is sha256 `4de8500ccf20d0367c492dc1a71dfdc8b2cac7007df8b10885967dc099d05fe9`
   (`~/rlk-muse/out-release/final/build.log`). Its gen-2 output bytes equal the 20751cf1e build: P14 matches all 61
   20751cf1e reference digests, and all 121 digests of the regenerated reference.
-- **Commits.** Every commit is `-s` as rlk-h100, with no AI trailer.
+- **Commits.** Every commit is signed off by Ryan Huang (`git commit -s`), with no AI trailer. The history was rewritten
+  to that identity on 2026-12-25 and the ids here refer to the rewritten commits. The `_C` sha256 values above were
+  measured on the H100 box before the rewrite; a build of the rewritten tree differs only in embedded id strings (the
+  SASS of every changed kernel is identical).
 
 ## Milestones
 

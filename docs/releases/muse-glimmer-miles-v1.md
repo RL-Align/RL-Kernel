@@ -144,8 +144,8 @@ Integration on `miles/muse`, base `cffb26cb2`:
 | `a47d9f6aa` | release docs. **Tag `release/muse-miles-v1`** |
 | (this commit) | final release notes and evidence index, docs only |
 
-Every release commit is `git commit -s` as rlk-h100 with no AI trailer. Older commits keep their original trailers, by
-the user's 17:45Z decision.
+Every commit is signed off by Ryan Huang (`git commit -s`) and carries no AI trailer. The H100 history was rewritten to
+that identity on 2026-12-25; every commit id and the contract digest in these notes refer to the rewritten commits.
 
 ## Evidence summary (2x H100; paths in `docs/validation/muse-glimmer-miles-sglang.md`)
 
