@@ -78,11 +78,16 @@ def test_round_trip_preserves_tensor_identity(trace):
     assert json.loads(other.to_json())["sha256"] != json.loads(trace.to_json())["sha256"]
 
 
-def test_missing_step_and_wrong_phase(trace):
+@pytest.mark.parametrize("step, wrong, expected", [(3, "opsd", "dmd"), (4, "dmd", "opsd")])
+def test_wrong_phase(trace, step, wrong, expected):
     data = json.loads(trace.to_json())
-    data["steps"][4]["adapter"] = "dmd"
-    with pytest.raises(ValueError, match="step 4 with opsd"):
+    data["steps"][step]["adapter"] = wrong
+    with pytest.raises(ValueError, match=f"step {step} with {expected}"):
         AvatarTrace.from_json(json.dumps(data))
+
+
+def test_missing_step(trace):
+    data = json.loads(trace.to_json())
     del data["steps"][4]
     with pytest.raises(ValueError, match="eight AI2V steps"):
         AvatarTrace.from_json(json.dumps(data))
