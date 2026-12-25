@@ -58,17 +58,19 @@ B200 and the reduced fixtures.
   `MemTotal - MemAvailable`. They include other tenants on the node, and the co-tenant job count
   per node is recorded with each run.
 - HBM is NVML `used` per GPU, so it covers both SGLang's static pool and the trainer.
-  `trainer_allocator_peak_bytes` is the PyTorch allocator peak of the trainer processes. The
-  sampler does not record memory per process, so a difference in NVML peak between the arms cannot
-  be assigned to the trainer or to SGLang from these records.
+  `trainer_allocator_peak_bytes` is the PyTorch allocator peak of the trainer processes. By
+  default the sampler records no memory per process, and the matrix cells were measured that way, so
+  a difference in their NVML peak cannot be assigned to the trainer or to SGLang. The interleaved
+  timing run below records it with `--per-process`.
 - GPU-hours are measured-window GPU-hours, not billed hours.
 - **Token counts.** The arms sample different tokens, so they do not generate exactly the same
   number. `generated_tokens` and `optimized_tokens` are recorded per step; compare each phase per
   generated token, not only as a median of seconds. Window throughput times the *median* step does
   not give the tokens per step: throughput divides by the sum of all step times, so one slow step
-  lowers it and leaves the median unchanged. Per-response lengths are not recorded, so padding and
-  micro-batch shape cannot be normalised afterwards (Miles logs the mean, median, minimum and
-  maximum length and the micro-batch count per rollout).
+  lowers it and leaves the median unchanged. The matrix cells did not
+  record per-response lengths, so their padding and micro-batch shape cannot be normalised
+  afterwards (Miles logs the mean, median, minimum and maximum length and the micro-batch count per
+  rollout). The probe now records `response_lengths`, and the interleaved timing run fixes them.
 - **Readback.** The strict arm writes its dispatch readback when `RL_KERNEL_KIMI_K31_READBACK_DIR`
   is set: one ledger snapshot (host synchronisation) and one JSON line per *eager* SGLang forward,
   which is prefill; decode batches replayed from CUDA graphs write none. The native arm has no such
