@@ -442,7 +442,8 @@ if HAS_TRITON:
         e64 = e.to(tl.int64)
         wg_base = w_gate_ptr + e64 * stride_wge
         wu_base = w_up_ptr + e64 * stride_wue
-        acc = tl.zeros((BLOCK_T_C, BLOCK_H_C), dtype=tl.float32)
+        acc_g = tl.zeros((BLOCK_T_C, BLOCK_H_C), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_T_C, BLOCK_H_C), dtype=tl.float32)
         for k0 in range(0, I, BLOCK_K_C):
             ok = (k0 + tl.arange(0, BLOCK_K_C)).to(tl.int64)
             if DIVISIBLE_I:
@@ -489,8 +490,10 @@ if HAS_TRITON:
                     mask=wm,
                     other=0.0,
                 )
-            acc = tl.dot(dg_tile, wgt_tile, acc=acc, out_dtype=tl.float32)
-            acc = tl.dot(du_tile, wut_tile, acc=acc, out_dtype=tl.float32)
+            acc_g = tl.dot(dg_tile, wgt_tile, acc=acc_g, out_dtype=tl.float32)
+            acc_u = tl.dot(du_tile, wut_tile, acc=acc_u, out_dtype=tl.float32)
+
+        acc = acc_g + acc_u
 
         out_mask = row_mask[:, None] if DIVISIBLE_H else (row_mask[:, None] & col_mask[None, :])
         tl.store(
