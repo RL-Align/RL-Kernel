@@ -37,6 +37,7 @@ def _resolve_redirect(hub: StubHub, path: str, repo: str, rev: str) -> str:
 
 
 def test_remote_metadata_default_hub_path_and_cdn_redirect(monkeypatch, capsys):
+    monkeypatch.setenv("no_proxy", "*")
     original = socket.getaddrinfo
 
     def fake_getaddrinfo(host, port, *args, **kwargs):
@@ -76,6 +77,7 @@ def test_remote_metadata_default_hub_path_and_cdn_redirect(monkeypatch, capsys):
 
 
 def test_remote_metadata_rejects_bad_revision_sha_size_and_header(monkeypatch, capsys):
+    monkeypatch.setenv("no_proxy", "*")
     profile = identity.load_checkpoint_profile(REAL_13B)
     repo = profile["hf_repo"]
 

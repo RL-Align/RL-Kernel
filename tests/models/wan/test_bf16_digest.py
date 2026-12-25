@@ -75,15 +75,25 @@ def test_rne_midpoint_bits_and_golden_digest():
     }
     assert expected_bits["blocks.0.weight"] == [0x3F80, 0x3F82, 0x3F80, 0x3F81]
     assert expected_bits["blocks.1.weight"] == [0xBF80, 0xBF82, 0x3F80, 0xBF80]
+    converted = {name: tensor.bfloat16() for name, tensor in f32_weights().items()}
     assert reference_digest_from_f32(f32_weights()) == GOLDEN_DIGEST
-    assert weights_digest(f32_weights()) == GOLDEN_DIGEST
+    assert weights_digest(converted) == GOLDEN_DIGEST
     assert weights_digest(bf16_weights()) == GOLDEN_DIGEST
 
 
+def test_1435_mixed_dtype_golden():
+    weights = {"b": torch.tensor([1.0, -2.0]), "a": torch.tensor([[1.0, 0.5]]).bfloat16()}
+    assert (
+        weights_digest(weights)
+        == "8e225cc5af7d66454a8514f5350e5f80e35aaacd6351d56c0b3091051fdd6714"
+    )
+
+
 def test_order_independence_and_shards(tmp_path):
-    f32 = f32_weights()
-    reversed_order = {name: f32[name] for name in reversed(sorted(f32))}
+    bf16 = {name: tensor.bfloat16() for name, tensor in f32_weights().items()}
+    reversed_order = {name: bf16[name] for name in reversed(sorted(bf16))}
     assert weights_digest(reversed_order) == GOLDEN_DIGEST
+    f32 = f32_weights()
     shard_one = tmp_path / "part-00001.safetensors"
     shard_two = tmp_path / "part-00002.safetensors"
     save_file(

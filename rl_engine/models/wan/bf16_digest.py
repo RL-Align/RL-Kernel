@@ -15,8 +15,8 @@ from rl_engine.moe.contract import tensor_sha256
 
 
 def _line(name: str, tensor: torch.Tensor) -> bytes:
-    bf16 = tensor.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
-    return f"{name} {bf16.dtype}{list(bf16.shape)} {tensor_sha256(bf16)}\n".encode()
+    tensor = tensor.detach().to(device="cpu").contiguous()
+    return f"{name} {tensor.dtype}{list(tensor.shape)} {tensor_sha256(tensor)}\n".encode()
 
 
 def weights_digest(weights: Mapping[str, torch.Tensor]) -> str:
@@ -39,7 +39,7 @@ def weights_digest_from_shards(paths: Iterable[Path | str]) -> str:
             for name in shard.keys():
                 if name in rows:
                     raise ValueError(f"duplicate tensor {name!r} in {path}")
-                rows[name] = _line(name, shard.get_tensor(name))
+                rows[name] = _line(name, shard.get_tensor(name).bfloat16())
     digest = hashlib.sha256()
     for name in sorted(rows):
         digest.update(rows[name])
