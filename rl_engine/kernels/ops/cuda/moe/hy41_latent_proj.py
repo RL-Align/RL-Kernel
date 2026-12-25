@@ -45,8 +45,8 @@ TILE = {
     "GROUP_M": 8,
 }
 WIDE_TILE = {**TILE, "BLOCK_N": 256, "num_stages": 4}
-# Output elements from which WIDE_TILE is faster on B200: 4096 rows at 3072, 8192 at 1536.
-WIDE_FROM = 4096 * HIDDEN
+# Output elements from which WIDE_TILE pays on B200: 1024 rows at 3072, 2048 at 1536.
+WIDE_FROM = 1024 * HIDDEN
 
 if triton is not None:
 
