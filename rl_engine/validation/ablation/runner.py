@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
@@ -73,7 +75,7 @@ __all__ = [
     "run_matrix",
 ]
 
-ABLATION_RUNNER_IMPLEMENTATION_FINGERPRINT = "ablation.fixed_input_runner.v3"
+ABLATION_RUNNER_IMPLEMENTATION_FINGERPRINT = "ablation.fixed_input_runner.v4"
 MATRIX_MANIFEST_SCHEMA_VERSION = "ablation.matrix_manifest.v1"
 MATRIX_MANIFEST_FILENAME = "matrix.json"
 
@@ -541,27 +543,27 @@ class CaseAttempt:
         fallback_detected: bool,
         unverified_strict: bool,
         execution_fingerprint: str,
+        cost: Optional[Mapping[str, Any]] = None,
     ) -> None:
-        self.store.write_json(
-            self.attempt_dir,
-            "actual",
-            {
-                "case_id": self.case.case_id,
-                "attempt_id": self.attempt_id,
-                "schema_version": "cross_config.actual.v1",
-                "execution_fingerprint": execution_fingerprint,
-                "environment": dict(environment),
-                "environment_fingerprint": _canonical_json_sha256(environment),
-                "runner_implementation_fingerprint": ABLATION_RUNNER_IMPLEMENTATION_FINGERPRINT,
-                "operator_source": "case_scorer_pair",
-                "runtime_granularity": runtime_granularity,
-                "fallback_detected": fallback_detected,
-                "unverified_strict": unverified_strict,
-                "readback_evidence": dict(readback_evidence),
-                "rollout": rollout_artifact.provenance.to_dict(),
-                "training": training_artifact.provenance.to_dict(),
-            },
-        )
+        actual_payload: dict[str, Any] = {
+            "case_id": self.case.case_id,
+            "attempt_id": self.attempt_id,
+            "schema_version": "cross_config.actual.v1",
+            "execution_fingerprint": execution_fingerprint,
+            "environment": dict(environment),
+            "environment_fingerprint": _canonical_json_sha256(environment),
+            "runner_implementation_fingerprint": ABLATION_RUNNER_IMPLEMENTATION_FINGERPRINT,
+            "operator_source": "case_scorer_pair",
+            "runtime_granularity": runtime_granularity,
+            "fallback_detected": fallback_detected,
+            "unverified_strict": unverified_strict,
+            "readback_evidence": dict(readback_evidence),
+            "rollout": rollout_artifact.provenance.to_dict(),
+            "training": training_artifact.provenance.to_dict(),
+        }
+        if cost is not None:
+            actual_payload["cost"] = dict(cost)
+        self.store.write_json(self.attempt_dir, "actual", actual_payload)
         self.store.write_tensor_bundle(
             self.attempt_dir,
             "score_rollout",
@@ -776,12 +778,23 @@ def run_ablation_case(
     )
 
     try:
+        rollout_start = time.perf_counter()
         rollout_score = _invoke_scorer(rollout_scorer, batch, case.selection, context=rollout_ctx)
+        rollout_end = time.perf_counter()
+        training_start = time.perf_counter()
         training_score = _invoke_scorer(
             training_scorer, batch, case.selection, context=training_ctx
         )
+        training_end = time.perf_counter()
     except ReferenceScorerError as exc:
         raise AblationRunnerError(f"case {case.case_id!r} cannot be scored: {exc}") from exc
+
+    cost = {
+        "schema_version": "ablation.cost.v1",
+        "measurement": "runner_wall_clock",
+        "rollout_ms": _elapsed_ms(rollout_start, rollout_end),
+        "training_ms": _elapsed_ms(training_start, training_end),
+    }
 
     rollout_artifact = _score_artifact(
         case.case_id, attempt.attempt_id, ScoreSide.ROLLOUT, batch, rollout_score
@@ -843,6 +856,7 @@ def run_ablation_case(
         fallback_detected=fallback_detected,
         unverified_strict=unverified_strict,
         execution_fingerprint=execution_fingerprint,
+        cost=cost,
     )
     summary = CaseAttempt.build_summary(
         case=case,
@@ -865,6 +879,13 @@ def run_ablation_case(
         alignment=alignment,
         summary=summary,
     )
+
+
+def _elapsed_ms(start: float, end: float) -> float:
+    elapsed_ms = (end - start) * 1000.0
+    if not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
+        return 0.0
+    return elapsed_ms
 
 
 def _invoke_scorer(
