@@ -6,6 +6,10 @@
 # e.g. scripts/miles_e2e_lora/run.sh -- --model ~/rlk-muse/probes/phaseB/bcuts/m10-L16 \
 #        --data ~/rlk-muse/data/m2-mix/selected-full/m10 --reward-fn ~/rlk-muse/probes/m2/reward_fn.py:miles_reward \
 #        --steps 10 --out ~/rlk-muse/out-miles/track-m/m2-m10-L16 [--control nc-a|nc-b|nc-c] [--passthrough] [--no-gen2]
+# 8x H100 (plan item 23; 4 strict SGLang TP1 engines on GPUs 4-7 + TorchTitan FSDP2 DP4 on GPUs 0-3; the launcher
+# checks that 8 GPUs are visible): CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 scripts/miles_e2e_lora/run.sh --no-queue --
+#        --config configs/integrations/orchestrators/miles/muse_glimmer_8x_disagg.yaml --model ~/models/Muse-Glimmer-30B ...
+#   (--no-queue: gpu_run.sh is the 2-GPU box's queue; --cap sets the launcher timeout to cap - 60 s)
 # Never `python -I` with PYTHONPATH (plan item 15); the launcher exports the strict env before its private `ray start`.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
