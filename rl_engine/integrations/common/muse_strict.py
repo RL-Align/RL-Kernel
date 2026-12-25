@@ -101,6 +101,33 @@ def check_gen2_backward(snapshot: Mapping[str, Mapping[str, Any]], env: Mapping[
     return bad
 
 
+# The trainer backward records of a gated gen-2 step (FIX_REVIEW m-2: a positive list, not only the absence of
+# fixed_leaf). Recorded by every M2/M3-lite gen-2 run (out-m2, out-m3lite trainer-bwd-rank*.jsonl, 1.0 and 1.5).
+GEN2_BACKWARD_KERNELS: dict[str, str] = {
+    "fused_post_norm_residual_pre_norm":
+        "rl_engine._C.fused_add_norm_backward+rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32",
+    "muse_gen2_seg8": "rlkernel.det_gemm.cublaslt_nosplitk.v1",
+}
+
+
+def check_gen2_backward_required(snapshot: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Problems with one step's gen-2 backward snapshot: every :data:`GEN2_BACKWARD_KERNELS` kind ran
+    (``execution_count`` > 0) with exactly its kernel id, no other kind was recorded, no fixed-leaf id."""
+    bad = check_gen2_backward(snapshot, {GEN2_ENV: "1"})
+    for kind, want in GEN2_BACKWARD_KERNELS.items():
+        rec = snapshot.get(kind)
+        if rec is None:
+            bad.append(f"backward {kind}: no record (the gen-2 backward did not run; item 28)")
+            continue
+        if str(rec.get("kernel_id")) != want:
+            bad.append(f"backward {kind}: kernel {rec.get('kernel_id')!r}, the gated gen-2 one is {want!r}")
+        if not isinstance(rec.get("execution_count"), int) or rec["execution_count"] <= 0:
+            bad.append(f"backward {kind}: execution_count {rec.get('execution_count')!r}")
+    for kind in sorted(set(snapshot) - set(GEN2_BACKWARD_KERNELS)):
+        bad.append(f"backward {kind}: not a gated gen-2 backward kind {sorted(GEN2_BACKWARD_KERNELS)}")
+    return bad
+
+
 # ------------------------------------------------------------------ base weight digests ---
 _DIGEST_CHUNK = 1 << 26
 _MULT = 0x9E3779B97F4A7C15 - (1 << 64)  # golden-ratio constant as a signed int64
@@ -118,6 +145,46 @@ def tensor_digest(t: Any) -> int:
         idx = torch.arange(lo, lo + part.numel(), dtype=torch.int64, device=flat.device)
         acc += ((part + 1) * (idx * _MULT + 0x5851F42D)).sum()
     return int(acc.item()) & ((1 << 64) - 1)
+
+
+_GUARD_CHUNK = 1 << 25  # int32 elements per product chunk of position_digest (128 MiB transient)
+
+
+def position_digest(t: Any) -> Any:
+    """Position-aware integer digest of a tensor as a 0-dim int64 tensor on its device (no host sync): the
+    raw bits as int32 words ``x[r, c]`` (rows = the leading dim) weighted ``x * cw[c]`` (odd 31-bit column
+    weights, int32 wrap), row sums ``s[r]`` (mod 2^32), then ``sum s[r] * rw[r]`` (64-bit row weights, int64
+    wrap). Any 4-byte block moved to another row or column (a misplaced FSDP2 shard, swapped rows, a shifted
+    regather) changes it; plain sums do not (FIX_REVIEW M-2). The product is chunked by rows, so the extra
+    memory is <= 128 MiB, not an int64 copy of the tensor. Exact integer math: equal on every rank and run."""
+    import torch
+
+    x = t.detach()
+    if not x.is_contiguous():
+        x = x.contiguous()
+    nbytes = x.numel() * x.element_size()
+    if x.element_size() == 4 or (x.element_size() == 2 and nbytes % 4 == 0):
+        words = x.reshape(-1).view(torch.int32)
+    elif x.element_size() == 2:
+        words = x.reshape(-1).view(torch.int16).to(torch.int32)
+    else:
+        raise TypeError(f"position_digest: unsupported dtype {x.dtype}")
+    n = words.numel()
+    rows = int(x.shape[0]) if x.dim() >= 2 and x.shape[0] > 0 and n % int(x.shape[0]) == 0 else 1
+    cols = n // rows if rows else 0
+    acc = torch.zeros((), dtype=torch.int64, device=x.device)
+    if n == 0:
+        return acc
+    m = words.view(rows, cols)
+    ci = torch.arange(cols, dtype=torch.int64, device=x.device)
+    cw = (((ci * 0x9E3779B1 + 0x7F4A7C15) & 0x7FFFFFFF) | 1).to(torch.int32)
+    step = max(1, _GUARD_CHUNK // max(cols, 1))
+    for lo in range(0, rows, step):
+        part = m[lo : lo + step]
+        s = (part * cw).sum(dim=1, dtype=torch.int32).to(torch.int64)
+        rw = torch.arange(lo, lo + part.shape[0], dtype=torch.int64, device=x.device) * _MULT + 0x5851F42D
+        acc += (s * rw).sum()
+    return acc
 
 
 def digest_table_sha256(digests: Mapping[str, int]) -> str:

@@ -285,12 +285,22 @@ class MuseTitanBlock(Module):
         )
 
     def _guarded_tensors(self) -> list[tuple[str, Tensor]]:
-        """This layer's base tensors as the strict layer reads them (FSDP-unsharded inside the unit)."""
+        """This layer's base tensors and LoRA factors as the strict layer reads them (FSDP-unsharded inside
+        the unit). The optimizer only steps after the backward, so the LoRA factors are fixed between a
+        layer's forward and its backward too (FIX_REVIEW M-2: LoRA inside the item-27 guard)."""
         out = []
         for name in _NORMS:
             out.append((name, _dense(getattr(self, name).weight, f"layers.{self.index}.{name}")))
         for attr in _PROJECTIONS:
             out.append((attr, _dense(self._projection(attr).weight, f"layers.{self.index}.{attr}")))
+        ctx = self._rlk_ctx
+        if ctx is not None and ctx.lora is not None:
+            for target in ctx.lora.targets:
+                container, proj = target.split(".")
+                module = getattr(getattr(self, container), proj)
+                for factor in ("lora_a", "lora_b"):
+                    key = f"layers.{self.index}.{target}.{factor}"
+                    out.append((key, _dense(getattr(module, factor).weight, key)))
         return out
 
     def _guard_anchor(self) -> Tensor | None:
@@ -306,9 +316,11 @@ class MuseTitanBlock(Module):
     def check_weights(self, sums: Tensor) -> None:
         now = _weight_sums(self._guarded_tensors())
         if not torch.equal(now, sums):
+            names = [name for name, _ in self._guarded_tensors()]
+            moved = [names[i] for i in range(min(len(names), now.numel())) if not torch.equal(now[i], sums[i])]
             raise RuntimeError(
-                f"layer {self.index}: base weights changed between forward and backward (content checksum "
-                f"{sums.tolist()} -> {now.tolist()}; plan 0.1 item 27)"
+                f"layer {self.index}: weights changed between forward and backward (position-aware digest "
+                f"differs for {moved}; plan 0.1 item 27)"
             )
 
     def layer_lora(self) -> MuseLayerLora | None:
@@ -339,6 +351,9 @@ class MuseTitanBlock(Module):
             anchor = self._guard_anchor()
             if anchor is not None or residual.requires_grad:
                 residual = _LayerWeightCheck.apply(residual, anchor, self, sums)
+                ctx.guard.armed += 1
+            else:
+                ctx.guard.skipped += 1  # FIX_REVIEW m-1: counted, and refused by weight_guard_report()
         else:
             ctx.guard.record(self.index, None)
         out = decoder_layer(
@@ -399,15 +414,14 @@ class MuseTitanHead(Linear):
 
 
 def _weight_sums(named: list[tuple[str, Tensor]]) -> Tensor:
-    """Exact integer content checksum per tensor: sums of the int16 and int32 views (one GPU reduction
-    each, no host sync). Version counters are not used: FSDP2 re-gathers storage and NCCL / ``.data``
+    """Exact position-aware integer digest per tensor (``muse_strict.position_digest``: row- and
+    column-weighted int32 words, no host sync, <= 128 MiB transient). FIX_REVIEW M-2: the former int16 /
+    int32 sums kept their value when a regather permuted or misplaced 4-byte blocks (wrong FSDP2 shard
+    order, swapped rows). Version counters are not used: FSDP2 re-gathers storage and NCCL / ``.data``
     writes do not bump them."""
-    parts = []
-    for _, t in named:
-        flat = t.detach().reshape(-1)
-        parts.append(flat.view(torch.int16).sum(dtype=torch.int64))
-        parts.append(flat.view(torch.int32).sum(dtype=torch.int64) if flat.numel() % 2 == 0 else parts[-1])
-    return torch.stack(parts)
+    from rl_engine.integrations.common.muse_strict import position_digest
+
+    return torch.stack([position_digest(t) for _, t in named])
 
 
 class _LayerWeightCheck(torch.autograd.Function):
@@ -434,6 +448,11 @@ class _WeightGuard:
     def __init__(self) -> None:
         self.seen: dict[int, Tensor | None] = {}
         self.checked = 0
+        # FIX_REVIEW m-1: per train() call (MuseGlimmerTitanModel.weight_guard_report): grad forwards, checks
+        # inserted, layers whose check could not be inserted
+        self.grad_forwards = 0
+        self.armed = 0
+        self.skipped = 0
 
     def reset(self) -> None:
         self.seen = {}
@@ -666,6 +685,8 @@ class MuseGlimmerTitanModel(Decoder):
             norm_w = _bf16(_gathered(self.norm.weight, norm_key), norm_key, ctx.schema[norm_key])
             hidden = final_norm(residual, norm_w, eps=cfg.rms_eps)
         self._forwards += 1
+        if torch.is_grad_enabled():
+            ctx.guard.grad_forwards += 1
         self._write_evidence(rows=int(ids.numel()), layers=len(ctx.guard.seen))
         # a fresh tensor, not a view: FSDP2's pre-backward hook on a view output is dropped by
         # any in-place op downstream
@@ -693,6 +714,21 @@ class MuseGlimmerTitanModel(Decoder):
 
     def lora_tensors(self) -> dict[str, Tensor]:
         return lora_tensors(self)
+
+    def weight_guard_report(self, *, reset: bool = True) -> dict[str, Any]:
+        """FIX_REVIEW m-1, at runtime: since the last report, every grad forward inserted the item-27 check in
+        every layer and every inserted check ran in a backward (``checked == armed == layers x grad
+        forwards``, nothing skipped, at least one grad forward). The Miles actor hook calls it after each
+        ``train(rollout_id)`` and raises on ``ok`` False; the record goes into the backward evidence."""
+        g = self._rlk.guard
+        layers = self._rlk.config.num_layers
+        rep = {"layers": layers, "grad_forwards": g.grad_forwards, "armed": g.armed, "checked": g.checked,
+               "skipped": g.skipped}
+        rep["ok"] = (g.grad_forwards >= 1 and g.skipped == 0
+                     and g.armed == g.checked == layers * g.grad_forwards)
+        if reset:
+            g.grad_forwards = g.armed = g.checked = g.skipped = 0
+        return rep
 
     def _base_digest(self) -> str:
         """``base_sha256`` of the frozen base as the strict layers read it: the per-tensor digest of every

@@ -40,6 +40,7 @@ def good_args(**over):
         target_modules=",".join(hooks.ALLOWED_TARGETS),
         loss_type="policy_loss", advantage_estimator="grpo", use_opsm=False, titan_fp8_recipe=None,
         recompute_logprobs_via_prefill=False, fully_async=False,
+        actor_num_nodes=1, actor_num_gpus_per_node=1, micro_batch_size=1,
     )
     a.update(over)
     return SimpleNamespace(**a)
@@ -123,6 +124,8 @@ def test_lora_rank_32_alpha_64_only(over):
         (dict(titan_fp8_recipe="rowwise"), "titan-fp8-recipe"),
         (dict(recompute_logprobs_via_prefill=True), "recompute-logprobs-via-prefill"),
         (dict(fully_async=True), "fully-async"),
+        (dict(actor_num_gpus_per_node=3), "splits evenly over DP 3"),
+        (dict(actor_num_gpus_per_node=4, micro_batch_size=32), "splits evenly over DP 4 x micro batch 32"),
     ],
 )
 def test_strict_arg_guards_review_round(over, match):
@@ -148,6 +151,12 @@ def test_strict_arg_guards_review_round(over, match):
 def test_strict_arg_guards(over, match):
     with pytest.raises(hooks.HookError, match=match):
         hooks.check_strict_args(good_args(**over))
+
+
+@pytest.mark.parametrize("dp", [1, 2, 4, 8])
+def test_strict_args_accept_dp_n_with_one_update(dp):
+    """Item 23 8x layout: FSDP2 DP-N with global batch = rollout batch (64 = 8 x 8) passes the guard."""
+    hooks.check_strict_args(good_args(actor_num_gpus_per_node=dp))
 
 
 @pytest.mark.parametrize("key", ["tensor_model_parallel_size", "rollout_num_gpus_per_engine"])
@@ -340,10 +349,26 @@ def test_h6_train_publishes_rollout_id_and_init_checks_tp():
     class TorchtitanTrainRayActor(Base):
         pass
 
+    class Model(torch.nn.Module):
+        def __init__(self, ok):
+            super().__init__()
+            self.ok = ok
+
+        def weight_guard_report(self, *, reset):
+            return {"ok": self.ok, "reset": reset}
+
     m = _mod("actor", TorchtitanTrainRayActor=TorchtitanTrainRayActor)
     hooks.patch_titan_actor(m)
     actor = TorchtitanTrainRayActor()
+    actor.model_parts = [Model(True)]
     assert actor.train(5, None) == ("trained", 5) and hooks.STATE["rollout_id"] == 5
+    # FIX_REVIEW m-1: an incomplete item-27 guard (a layer check skipped or never run) fails the step
+    actor.model_parts = [Model(False)]
+    with pytest.raises(hooks.HookError, match="item-27 weight guard incomplete"):
+        actor.train(6, None)
+    actor.model_parts = [torch.nn.Linear(2, 2)]
+    with pytest.raises(hooks.HookError, match="weight_guard_report"):
+        actor.train(7, None)
     ok = SimpleNamespace(backend=SimpleNamespace(titan_model_name="rlk_muse_glimmer", tensor_model_parallel_size=1))
     assert actor.init(ok, "actor") == "init"
     bad = SimpleNamespace(backend=SimpleNamespace(titan_model_name="rlk_muse_glimmer", tensor_model_parallel_size=2))
