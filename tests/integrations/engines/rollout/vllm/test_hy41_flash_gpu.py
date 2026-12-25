@@ -119,7 +119,9 @@ class Suite:
             runs = [(None, 1.0)] + [
                 (name, gain)
                 for name in self.adapters
-                for gain in ((2.0, 8.0) if self.release and name != "zero" else (1.0,))
+                for gain in (
+                    (2.0, 4.0, 8.0, 16.0, 32.0) if self.release and name != "zero" else (1.0,)
+                )
             ]
             jobs = [
                 {"adapter": self.adapters.get(name), "gain": gain, "token_ids": ids}
@@ -305,6 +307,18 @@ def _gap(runs, base) -> float:
     return min(_mean(run, want) for run in runs for want in base)
 
 
+def _short_changes(runs, base) -> list[int]:
+    """Changed log-probs of the short prompt in each run; vLLM repeats that prompt bit for bit."""
+    short = slice(191)
+    assert all(torch.equal(run[short], base[0][short]) for run in base)
+    return [int((run[short] != base[0][short]).sum()) for run in runs]
+
+
+def _within_noise(runs, base) -> bool:
+    """Like another run of ``base``; the closest pairs of two samples of runs vary somewhat."""
+    return _gap(runs, base) <= 1.5 * _noise(base)
+
+
 def test_model_class(llm):
     text = llm.rlk_name == "text"
     want = "RlkHYV4FlashForCausalLM" if text else "RlkHYV4FlashVLForConditionalGeneration"
@@ -351,16 +365,13 @@ def test_zero_b_changes_nothing(llm, base, suite):
     arch = llm.rlk_name
     REPORT[f"zero_b_vs_base_{arch}"] = _spread(runs, base)
     REPORT[f"zero_b_scores_{arch}"] = [run.tolist() for run in runs]
-    short = slice(191)
-    if all(torch.equal(run[short], base[0][short]) for run in base):
-        changed = [int((run[short] != base[0][short]).sum()) for run in runs]
-        if any(changed):  # name the modules that do it
-            by_group = {g: _score(llm, _lora(f"zero.{g}", p)) for g, p in suite.zeros.items()}
-            REPORT[f"zero_b_changed_{arch}"] = {
-                g: int((run[short] != base[0][short]).sum()) for g, run in by_group.items()
-            }
-        assert not any(changed), REPORT[f"zero_b_changed_{arch}"]
-    assert _gap(runs, base) <= _noise(base)  # bit-identical if the engine itself is
+    changed = _short_changes(runs, base)
+    if any(changed):  # name the modules that do it
+        by_group = {g: _score(llm, _lora(f"zero.{g}", p)) for g, p in suite.zeros.items()}
+        changed = dict(zip(by_group, _short_changes(by_group.values(), base)))
+        REPORT[f"zero_b_changed_{arch}"] = changed
+        pytest.fail(f"changed log-probs of the short prompt: {changed}")
+    assert _within_noise(runs, base)
 
 
 @pytest.mark.parametrize("group", [*GROUPS, "all"])
@@ -393,7 +404,10 @@ def test_bad_adapter_is_refused_and_the_engine_survives(llm, base, suite):
     save_file(tensors, path / "adapter_model.safetensors")
     with pytest.raises(Exception, match="expected"):
         llm.llm_engine.add_lora(_lora("bad", str(path)))
-    assert _gap([_score(llm) for _ in range(3)], base) <= _noise(base)
+    runs = [_score(llm) for _ in range(3)]
+    REPORT[f"base_after_adapters_{llm.rlk_name}"] = _spread(runs, base)
+    assert not any(_short_changes(runs, base))
+    assert _within_noise(runs, base)
 
 
 def _generate(llm, lora=None, salt=None, tokens=4):
@@ -404,10 +418,16 @@ def _generate(llm, lora=None, salt=None, tokens=4):
     return llm.generate(prompt, params, lora_request=lora, use_tqdm=False)[0]
 
 
+def _first_step(outs) -> dict[int, float]:
+    """The first step's log-probs, averaged over runs, of the tokens that all runs list."""
+    steps = [out.outputs[0].logprobs[0] for out in outs]
+    tokens = set.intersection(*(set(step) for step in steps))
+    return {t: sum(step[t].logprob for step in steps) / len(steps) for t in tokens}
+
+
 def _first_gap(a, b) -> float:
-    """Largest difference of the first step's log-probs over the tokens both runs list."""
-    a, b = a.outputs[0].logprobs[0], b.outputs[0].logprobs[0]
-    return max(abs(a[t].logprob - b[t].logprob) for t in a.keys() & b.keys())
+    a, b = _first_step(a), _first_step(b)
+    return sum(abs(a[t] - b[t]) for t in a.keys() & b.keys()) / len(a.keys() & b.keys())
 
 
 def test_stale_prefix_pages_are_detected(llm, suite):
@@ -424,21 +444,25 @@ def test_stale_prefix_pages_are_detected(llm, suite):
 
     new = prefix_cache.adapter_digest(suite.adapter("policy", names, seed=2))
     llm.llm_engine.add_lora(_lora("policy", path, load_inplace=True))
-    stale = _generate(llm, lora)
-    fresh = _generate(llm, lora, salt=prefix_cache.adapter_salt(new))
+    salt = prefix_cache.adapter_salt(new)
+    stale = [_generate(llm, lora) for _ in range(3)]
+    fresh = [_generate(llm, lora, salt=s) for s in (salt, f"{salt}.1", f"{salt}.2")]
     # vLLM reuses the old adapter's pages without a message, and the result is wrong ...
-    assert stale.num_cached_tokens > 0 and fresh.num_cached_tokens == 0
+    assert all(out.num_cached_tokens > 0 for out in stale)
+    assert all(out.num_cached_tokens == 0 for out in fresh)
     # ... which the guard refuses; the salt or a reset gives the right pages.
     with pytest.raises(prefix_cache.StalePrefixCacheError):
         guard.check("policy", path, new)
-    guard.check("policy", path, new, prefix_cache.adapter_salt(new))
-    llm.reset_prefix_cache()
-    guard.invalidated("adapter update")
-    guard.check("policy", path, new)
-    clean = _generate(llm, lora)
-    assert clean.num_cached_tokens == 0
+    guard.check("policy", path, new, salt)
+    clean = []
+    for _ in range(3):
+        llm.reset_prefix_cache()
+        guard.invalidated("adapter update")
+        guard.check("policy", path, new)
+        clean.append(_generate(llm, lora))
+    assert all(out.num_cached_tokens == 0 for out in clean)
     row = {
-        "cached_tokens": stale.num_cached_tokens,
+        "cached_tokens": stale[0].num_cached_tokens,
         "stale_vs_fresh": _first_gap(stale, fresh),
         "reset_vs_fresh": _first_gap(clean, fresh),
     }
