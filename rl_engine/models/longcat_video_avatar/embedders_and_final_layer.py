@@ -15,10 +15,10 @@ forward changes nothing; the backward must run outside of it, as PyTorch asks.
 Outputs have equal bits only between calls with the same batch size, frames and tokens per frame,
 as in the pinned code.
 
-Tested at the WS1 tiers, *reduction* unless noted: in FP32, the embedding, the final layer before
-its inner rounding and its last linear, with the angles and waves *elementwise*; in BF16, the
-output and gradients of the final layer, the output of the caption MLP, and each of its operations
-(GELU *elementwise*). The gradients of the whole caption MLP are tested in FP32 only.
+Tested at the WS1 tiers, *reduction* unless noted: in FP32, the embedding, the final layer on an
+FP32 state and its last linear, with the angles and waves *elementwise*; in BF16, the output and
+gradients of the final layer on a BF16 state, the output of the caption MLP, and each of its
+operations (GELU *elementwise*). The gradients of the whole caption MLP are tested in FP32 only.
 
 Not checked here, because the shapes are the same: NaN, ``sigma`` in place of ``1000 * sigma``, a
 timestep on the wrong frame or from another step, a mask of other text, and tokens that are not in
