@@ -58,7 +58,7 @@ differed by only about 1e-5. Even an exact match on the average would leave the 
 
 We kept verl-omni's FP32 metrics, `rollout_corr/logprob_abs_diff_mean` and `rollout_corr/logprob_abs_diff_max`,
 and added two checks. For each sample, SDE step, and modality, we compare digests of the velocity and the
-transition mean (`rollout_corr/rlk_velocity_mismatch` and `rlk_mean_mismatch`). We allow no tolerance.
+transition mean (`actor/rlk_velocity_mismatch` and `actor/rlk_mean_mismatch`). We allow no tolerance.
 
 Figure 1 compares the stock recipe (P/P) with RL-Kernel on both sides of the run (R/R). We used the same prompts and seeds within each pair. The stock recipe had a nonzero gap
 at every step. With RL-Kernel, the gap stayed at zero through all 100 steps as we updated the adapter.
@@ -84,37 +84,29 @@ Each node also runs one TP4 rollout engine. That puts matching actor and rollout
 
 | Component | How verl-omni connects to RL-Kernel |
 | --- | --- |
-| Trainer | `diffusion/model_engine=rl_kernel_h3` and `actor.strategy=rl_kernel_h3` select the H3 actor engine. We use `rl_kernel_h3.cp=1 rl_kernel_h3.dp=2` and deterministic FlashAttention 4. |
-| Rollout | `rollout.engine_kwargs.vllm_omni.worker_extension_cls` registers the extension. It binds the sharded DiT on the first weight sync. |
-| Weight sync | Both sides load the base checkpoint. With `RL_KERNEL_H3_MODE=strict`, actor rank `r` sends its LoRA shard to rollout rank `r`, which verifies the SHA-256 digest. |
-| Checks | `rollout.calculate_log_probs=True` enables the log-probability comparison. The engine reports `rollout_corr/rlk_*` mismatch counts at every step. |
+| Trainer | `+rl_kernel=h3_t2va_lora` and `actor.strategy=rl_kernel_h3` select the H3 actor engine, which `model.external_lib` registers in every worker. We use TP4 × DP2 and deterministic FlashAttention 4. |
+| Rollout | `rollout.engine_kwargs.vllm_omni.worker_extension_cls` registers the extension. It binds the sharded DiT on the first weight sync. `rollout.external_lib` registers the pipeline that returns the digests. |
+| Weight sync | Both sides load the base checkpoint. The LoRA uses verl-omni's own colocated sync: actor rank `r` sends its shard to rollout rank `r`, which verifies the SHA-256 digest. |
+| Checks | `rollout.calculate_log_probs=True` enables the log-probability comparison. The engine reports `actor/rlk_*` mismatch counts at every step. |
 
 ![Two eight-GPU layouts pair each rollout rank with an FSDP2 actor rank in stock verl-omni or a matching TP4 shard in RL-Kernel.](../assets/blog/h3-zero-mismatch/h3-fig-placement.svg)
 
 *Figure 2: (a) Stock verl-omni gathers the LoRA from FSDP shards and sends a full copy to every rollout worker. (b) With matching TP4 layouts, each actor rank hands its shard to the rollout rank on the same GPU (purple).*
 
-We added these overrides to the recipe's launcher, keeping its data, LoRA, SDE, and reward settings.
+RL-Kernel ships these settings as one Hydra group. We add it to verl-omni's own launcher and keep the recipe's
+data, LoRA, SDE, and reward settings.
 
 ```bash
-export RL_KERNEL_H3_MODE=strict
-python3 -m verl_omni.trainer.main_diffusion_v1 \
-    diffusion/model_engine=rl_kernel_h3 \
+ROLLOUT_TP=4 bash examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1.sh \
+    "hydra.searchpath=[pkg://rl_engine.integrations.verl_omni.hydra_config]" \
+    +rl_kernel=h3_t2va_lora \
     actor_rollout_ref.actor.strategy=rl_kernel_h3 \
-    actor_rollout_ref.actor.rl_kernel_h3.attention=fa4 \
-    actor_rollout_ref.actor.rl_kernel_h3.cp_mode=ulysses \
-    actor_rollout_ref.actor.rl_kernel_h3.lora_gemm=fast \
-    actor_rollout_ref.actor.rl_kernel_h3.cp=1 \
-    actor_rollout_ref.actor.rl_kernel_h3.dp=2 \
-    actor_rollout_ref.rollout.enforce_eager=True \
-    actor_rollout_ref.rollout.step_execution=False \
-    actor_rollout_ref.rollout.calculate_log_probs=True \
-    +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.worker_extension_cls=verl_omni.integrations.rl_kernel.rollout.worker_extension.RLKernelH3OmniWorkerExtension \
-    +ray_kwargs.ray_init.runtime_env.env_vars.RL_KERNEL_H3_MODE=strict \
-    ...  # the recipe's data, LoRA (rank 64), SDE and reward settings, unchanged
+    actor_rollout_ref.model.attn_backend=native \
+    actor_rollout_ref.rollout.rollout_attn_backend=TORCH_SDPA
 ```
 
-The fork defaults to TP4 with two-way context parallelism (CP2) and ring attention. These overrides switch
-the actor to TP4 × DP2. From verl-omni's perspective there's still one data-parallel rank. Every actor rank
+The last three settings stay on the command line because the launcher sets them too. Other layouts, such as
+TP4 with two-way context parallelism (CP2), are set with `rl_kernel_h3.tp`, `cp` and `dp`. From verl-omni's perspective there's still one data-parallel rank. Every actor rank
 receives the full batch, and RL-Kernel divides the passes between replicas.
 
 Three details mattered when we connected the two systems.
@@ -194,8 +186,8 @@ and check it again after compilation. We chose to share the whole DiT implementa
 > the configured kernel could reproduce its own outputs and gradients across repeats, head splits, and
 > batch sizes. It failed those checks. Matching a pair of forward calls is a weaker test.
 
-Our verl-omni fork adds `verl_omni/integrations/rl_kernel/`, its Hydra configs, and 46 lines across five
-existing files. We used unmodified vLLM-Omni, Diffusers, and PEFT.
+The integration is a plug-in in RL-Kernel (`rl_engine/integrations/verl_omni/`). verl-omni, vLLM-Omni,
+Diffusers, and PEFT are unmodified.
 
 ## What makes MiniMax H3 hard
 
@@ -338,7 +330,7 @@ trainer's, every DiT call replayed exactly on one GPU, and all four batched requ
 individual runs.
 
 Matching the model is only useful if the next rollout picks up the right adapter. With TP4 on both
-sides, trainer rank `r` writes its 650-tensor shard and rollout rank `r` on the same GPU loads it directly.
+sides, trainer rank `r` sends its 650-tensor shard to rollout rank `r` on the same GPU, which loads it directly.
 The adapter stays separate from the base weights. Each receiver checks the sender's SHA-256 digest,
 and the ranks commit the update together.
 
@@ -671,10 +663,9 @@ bash scripts/h3_verl_omni/run.sh stock     # 8 steps, stock verl-omni (P/P)
   an Enroot option for machines without Docker.
 - **Batch job.** The two-node script in `scripts/h3_verl_omni/` runs the same sequence on eight GPUs.
 
-> **Which verl-omni checkout to use.** The runs here used our [verl-omni fork](https://github.com/fusheng-ji/verl-omni/tree/d87ba139312c5cb509fcdd05cc91086f2b92433f).
-> `setup.sh` checks out that commit.
-> The `rl_kernel_h3` engine, worker extension, and LoRA sync hook were still outside upstream
-> verl-omni at the time of the experiments.
+> **Which verl-omni checkout to use.** `setup.sh` checks out unmodified verl-omni at `a634f4d8`, and RL-Kernel connects to it as a plug-in.
+> The runs in this post used an earlier version of the same integration in our [verl-omni fork](https://github.com/fusheng-ji/verl-omni/tree/d87ba139312c5cb509fcdd05cc91086f2b92433f).
+> The plug-in passes the same per-step checks in two-step runs on eight B200s.
 
 ### Reproduce the bypass comparison
 
@@ -695,7 +686,7 @@ SEED=42 R=actor_rollout_ref.rollout V=actor_rollout_ref.rollout.val_kwargs.pipel
 args=(actor_rollout_ref.actor.optim.lr=1e-4 data.seed=$SEED $R.seed=$SEED $R.algo.sde_window_seed=$SEED
       trainer.test_freq=10 trainer.val_before_train=True
       $V.height=256 $V.width=384 $V.num_frames=121 $V.frame_rate=24.0
-      $V.num_inference_steps=10 $V.true_cfg_scale=1.0 +$V.output_type=pt
+      $V.num_inference_steps=10 $V.true_cfg_scale=1.0 ++$V.output_type=pt
       actor_rollout_ref.actor.diffusion_loss.clip_ratio=1e-5)
 bypass=algorithm.rollout_correction.bypass_mode=True
 
