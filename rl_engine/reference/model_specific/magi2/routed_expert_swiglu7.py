@@ -3,70 +3,91 @@
 """Reference FP32 contract for MAGI-2 routed expert SwiGLU7 (RFC #1114 row 15).
 
 Matches SandAI ``MAGI-2-preview`` (commit ``073c84f2102ec3c9287623113a103c14402770ad``):
-- For a supplied route plan (``expert_offsets`` of shape ``(E + 1,)`` over
-  dispatched rows ``x`` of shape ``(N_routed, H)``), each expert ``e`` applies
-  ``up_gate_proj(w_up[e])`` -> interleaved FP32 ``SwiGLU7(alpha=1.702, limit=7.0, linear+1.0)``
-  -> ``down_proj(w_down[e])``, with no bias.
-- Empty experts (``offsets[e] == offsets[e + 1]``) produce no output rows and
+- Native routed-expert layout: 12 heads × 256 experts = ``E = 3072`` experts with
+  ``hidden_size = 256``, ``intermediate_size = 1280``, and three separate weight
+  tensors ``w_gate`` ``(E, H, I)``, ``w_up`` ``(E, H, I)``, and ``w_down`` ``(E, I, H)``.
+- For each expert ``e`` over its contiguous dispatched slice
+  ``x[offs[e]:offs[e+1]]``:
+  ``gate_fp32 = x_e @ w_gate[e]``, ``up_fp32 = x_e @ w_up[e]``,
+  ``act_fp32 = SwiGLU7(gate_fp32, up_fp32)``, ``out = act_fp32 @ w_down[e]``.
+  No intermediate BF16 rounding occurs before SwiGLU7.
+- Empty experts (``offsets[e] == offsets[e + 1]``) emit no output rows and
   receive zero weight gradients.
-- Reordering unrelated experts' work produces identical results per expert row.
+- ``swiglu7_split_reference_fp32`` uses ``torch.where`` clamping so exact ``±7``
+  boundary subgradients stay pass-through across PyTorch 2.13 and 2.14.x (aligned
+  with RFC #1114 row 10 / PR #1390).
 """
 
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 
+MAGI2_NUM_EXPERTS = 3072
+MAGI2_EXPERT_HIDDEN = 256
+MAGI2_EXPERT_INTER = 1280
 SWIGLU7_ALPHA = 1.702
 SWIGLU7_LIMIT = 7.0
 SWIGLU7_LINEAR_BIAS = 1.0
 
 
-def swiglu7_reference_fp32(
-    x: torch.Tensor,
+def swiglu7_split_reference_fp32(
+    gate: torch.Tensor,
+    up: torch.Tensor,
     *,
     alpha: float = SWIGLU7_ALPHA,
     limit: float = SWIGLU7_LIMIT,
 ) -> torch.Tensor:
-    """Exact SandAI interleaved FP32 SwiGLU7 activation."""
-    if x.shape[-1] % 2 != 0:
-        raise ValueError(f"swiglu7 last dim must be even, got {x.shape[-1]}")
-    xf = x.float()
-    x_glu = xf[..., ::2].clamp(min=None, max=limit)
-    x_lin = xf[..., 1::2].clamp(min=-limit, max=limit)
-    out_glu = x_glu * torch.sigmoid(alpha * x_glu)
-    return out_glu * (x_lin + SWIGLU7_LINEAR_BIAS)
+    """Exact SandAI FP32 SwiGLU7 on separate ``gate`` and ``up`` tensors.
+
+    Uses ``torch.where`` clamping so the boundary subgradient is deterministically
+    pass-through at ``gate == +limit`` and ``up == +/-limit`` across PyTorch
+    versions (PyTorch 2.14 changed ``torch.clamp`` backward at exact boundaries
+    from 1 to 0).
+    """
+    gf = gate.float()
+    uf = up.float()
+    lim = gf.new_tensor(float(limit))
+    g_c = torch.where(gf <= limit, gf, lim)
+    u_c = torch.where(uf < -limit, -lim, torch.where(uf > limit, lim, uf))
+    return (g_c * torch.sigmoid(alpha * g_c)) * (u_c + SWIGLU7_LINEAR_BIAS)
 
 
 def validate_routed_expert_inputs(
     x: torch.Tensor,
     expert_offsets: torch.Tensor,
-    up_weights: torch.Tensor,
-    down_weights: torch.Tensor,
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
     *,
     check_offsets: bool = True,
 ) -> tuple[int, int, int, int]:
-    """Validate MAGI-2 routed expert SwiGLU7 inputs.
+    """Validate MAGI-2 routed expert SwiGLU7 inputs in native 3-tensor layout.
 
     Returns ``(n_routed, num_experts, hidden_size, intermediate_size)``.
     """
     if x.ndim != 2 or x.dtype != torch.bfloat16:
         raise ValueError(f"x must be 2-D bfloat16 (N, H), got {tuple(x.shape)} {x.dtype}")
     n_routed, hidden = x.shape
-    if up_weights.ndim != 3 or down_weights.ndim != 3:
-        raise ValueError("up_weights and down_weights must be 3-D (E, out, in)")
-    if up_weights.dtype != torch.bfloat16 or down_weights.dtype != torch.bfloat16:
-        raise TypeError("up_weights and down_weights must be bfloat16")
-    num_experts = up_weights.shape[0]
-    if down_weights.shape[0] != num_experts:
-        raise ValueError("expert count mismatch between up_weights and down_weights")
-    if up_weights.shape[2] != hidden or up_weights.shape[1] % 2 != 0:
-        raise ValueError(f"invalid up_weights shape {tuple(up_weights.shape)} for H={hidden}")
-    inter = up_weights.shape[1] // 2
-    if down_weights.shape[1] != hidden or down_weights.shape[2] != inter:
+    if w_gate.ndim != 3 or w_up.ndim != 3 or w_down.ndim != 3:
+        raise ValueError("w_gate, w_up, and w_down must be 3-D tensors")
+    if (
+        w_gate.dtype != torch.bfloat16
+        or w_up.dtype != torch.bfloat16
+        or w_down.dtype != torch.bfloat16
+    ):
+        raise TypeError("w_gate, w_up, and w_down must be bfloat16")
+    num_experts = w_gate.shape[0]
+    if w_up.shape != w_gate.shape:
         raise ValueError(
-            f"down_weights must have shape ({num_experts}, {hidden}, {inter}), "
-            f"got {tuple(down_weights.shape)}"
+            f"w_up shape {tuple(w_up.shape)} must match w_gate shape {tuple(w_gate.shape)}"
+        )
+    if w_gate.shape[1] != hidden:
+        raise ValueError(f"w_gate hidden dim ({w_gate.shape[1]}) must match x.shape[1] ({hidden})")
+    inter = w_gate.shape[2]
+    if w_down.shape != (num_experts, inter, hidden):
+        raise ValueError(
+            f"w_down must have shape ({num_experts}, {inter}, {hidden}), "
+            f"got {tuple(w_down.shape)}"
         )
     if expert_offsets.ndim != 1 or expert_offsets.shape[0] != num_experts + 1:
         raise ValueError(
@@ -94,15 +115,16 @@ def validate_routed_expert_inputs(
 def routed_expert_swiglu7_reference_fp32(
     x: torch.Tensor,
     expert_offsets: torch.Tensor,
-    up_weights: torch.Tensor,
-    down_weights: torch.Tensor,
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
     *,
     alpha: float = SWIGLU7_ALPHA,
     limit: float = SWIGLU7_LIMIT,
 ) -> torch.Tensor:
     """Pure FP32 (no-TF32) independent per-expert loop reference."""
     n_routed, num_experts, hidden, _ = validate_routed_expert_inputs(
-        x, expert_offsets, up_weights, down_weights
+        x, expert_offsets, w_gate, w_up, w_down
     )
     if n_routed == 0:
         return torch.zeros((0, hidden), device=x.device, dtype=torch.float32)
@@ -116,9 +138,10 @@ def routed_expert_swiglu7_reference_fp32(
             if end == start:
                 continue
             xe = x[start:end].float()
-            up = F.linear(xe, up_weights[e].float(), None)
-            act = swiglu7_reference_fp32(up, alpha=alpha, limit=limit)
-            dn = F.linear(act, down_weights[e].float(), None)
+            gate = torch.matmul(xe, w_gate[e].float())
+            up = torch.matmul(xe, w_up[e].float())
+            act = swiglu7_split_reference_fp32(gate, up, alpha=alpha, limit=limit)
+            dn = torch.matmul(act, w_down[e].float())
             chunks.append(dn)
         return (
             torch.cat(chunks, dim=0)
@@ -130,10 +153,13 @@ def routed_expert_swiglu7_reference_fp32(
 
 
 __all__ = [
+    "MAGI2_EXPERT_HIDDEN",
+    "MAGI2_EXPERT_INTER",
+    "MAGI2_NUM_EXPERTS",
     "SWIGLU7_ALPHA",
     "SWIGLU7_LIMIT",
     "SWIGLU7_LINEAR_BIAS",
     "routed_expert_swiglu7_reference_fp32",
-    "swiglu7_reference_fp32",
+    "swiglu7_split_reference_fp32",
     "validate_routed_expert_inputs",
 ]
