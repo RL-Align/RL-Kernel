@@ -2318,9 +2318,7 @@ def test_fa4_core_strict_guard_rejects_mutated_controls_before_op(
     attribute, value, match, monkeypatch
 ):
     calls = []
-    core = StrictFlashAttention4Core(
-        _op=_guard_fake_fa4(calls), _package_version="4.test"
-    )
+    core = StrictFlashAttention4Core(_op=_guard_fake_fa4(calls), _package_version="4.test")
     monkeypatch.setattr(core, "_validate_bshd_inputs", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(core, attribute, value, raising=False)
     q = torch.randn(1, 4, 12, 128, dtype=torch.bfloat16)
@@ -2340,9 +2338,7 @@ def test_fa4_core_strict_guard_rejects_missing_control_attribute(monkeypatch):
         def num_splits(self):
             raise AttributeError("num_splits")
 
-    core = _MissingNumSplitsCore(
-        _op=_guard_fake_fa4(calls), _package_version="4.test"
-    )
+    core = _MissingNumSplitsCore(_op=_guard_fake_fa4(calls), _package_version="4.test")
     monkeypatch.setattr(core, "_validate_bshd_inputs", lambda *_args, **_kwargs: None)
     q = torch.randn(1, 4, 12, 128, dtype=torch.bfloat16)
     k = torch.randn(1, 6, 12, 128, dtype=torch.bfloat16)
@@ -2381,9 +2377,7 @@ def test_fa4_paged_core_strict_guard_rejects_mutated_controls_before_op(monkeypa
         _paged_op=fake_paged,
         _package_version="4.test",
     )
-    monkeypatch.setattr(
-        core, "_validate_paged_bshd_inputs", lambda *_args, **_kwargs: None
-    )
+    monkeypatch.setattr(core, "_validate_paged_bshd_inputs", lambda *_args, **_kwargs: None)
     q = torch.randn(1, 1, 4, 8, dtype=torch.bfloat16)
     k = torch.randn(2, 2, 4, 8, dtype=torch.bfloat16)
     v = torch.randn_like(k)

@@ -256,8 +256,7 @@ class StrictFlashAttention4Core:
         schedule = read("strict_schedule")
         if not isinstance(schedule, str) or schedule != STRICT_ATTENTION_FA4_SCHEDULE_ID:
             raise ValueError(
-                "strict FA4 core requires strict_schedule="
-                f"{STRICT_ATTENTION_FA4_SCHEDULE_ID!r}"
+                "strict FA4 core requires strict_schedule=" f"{STRICT_ATTENTION_FA4_SCHEDULE_ID!r}"
             )
         num_splits = read("num_splits")
         if type(num_splits) is not int or num_splits != 1:
@@ -271,8 +270,7 @@ class StrictFlashAttention4Core:
         split_kv = read("split_kv")
         if not isinstance(split_kv, SplitKVSpec) or split_kv.mode is not SplitKVMode.DISABLED:
             raise ValueError(
-                "strict FA4 core requires Split-KV to be disabled; "
-                f"got {split_kv!r}"
+                "strict FA4 core requires Split-KV to be disabled; " f"got {split_kv!r}"
             )
         fallback = read("fallback")
         if fallback is not False:

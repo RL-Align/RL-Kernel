@@ -34,9 +34,7 @@ if str(REPO_ROOT) not in sys.path:
 # Keep the default RL-Kernel logger on stderr so ``--json`` stdout stays parseable.
 os.environ.setdefault("RL_KERNEL_LOG_STREAM", "stderr")
 
-from rl_engine.backends.cuda.model_specific.wan.fa4_attention import (  # noqa: E402
-    WanAttentionFA4,
-)
+from rl_engine.backends.cuda.model_specific.wan.fa4_attention import WanAttentionFA4  # noqa: E402
 from rl_engine.validation.operators.wan_attention_fa4 import (  # noqa: E402
     CHUNK_SIZE,
     PARITY_SHAPES,
@@ -148,9 +146,7 @@ def _environment_info() -> dict[str, Any]:
         "cuda": torch.version.cuda,
         "hip": torch.version.hip,
         "ws1_contract": ws1_contract_provenance(),
-        "driver": _command(
-            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]
-        ),
+        "driver": _command(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]),
         "nvidia_smi": {
             "list": _command(["nvidia-smi", "-L"]),
             "query": _command(
@@ -298,16 +294,10 @@ def _measure_timing_and_memory(
     blocks: dict[str, list[dict[str, Any]]] = {"fwd_only": [], "fwd_bwd": []}
     round_orders: list[list[str]] = []
     for round_index in range(rounds):
-        order = (
-            ["fwd_only", "fwd_bwd"]
-            if round_index % 2 == 0
-            else ["fwd_bwd", "fwd_only"]
-        )
+        order = ["fwd_only", "fwd_bwd"] if round_index % 2 == 0 else ["fwd_bwd", "fwd_only"]
         round_orders.append(order)
         for mode in order:
-            blocks[mode].append(
-                _timing_block(wrapper, inputs, mode, timed=timed)
-            )
+            blocks[mode].append(_timing_block(wrapper, inputs, mode, timed=timed))
 
     fwd_ms_rounds = [block["mean_ms"] for block in blocks["fwd_only"]]
     fwd_bwd_ms_rounds = [block["mean_ms"] for block in blocks["fwd_bwd"]]
@@ -361,17 +351,11 @@ def _run_repeats(
     lse_repeat = bits_equal(lse_a, lse_b)
     del lse_a, lse_b
 
-    result_a, _ = _run_candidate(
-        wrapper, inputs.q, inputs.k, inputs.v, inputs.grad_out
-    )
-    result_b, _ = _run_candidate(
-        wrapper, inputs.q, inputs.k, inputs.v, inputs.grad_out
-    )
+    result_a, _ = _run_candidate(wrapper, inputs.q, inputs.k, inputs.v, inputs.grad_out)
+    result_b, _ = _run_candidate(wrapper, inputs.q, inputs.k, inputs.v, inputs.grad_out)
     backward_same = _results_bits_equal(result_a, result_b)
     del result_b
-    result_new, _ = _run_candidate(
-        fresh_wrapper, inputs.q, inputs.k, inputs.v, inputs.grad_out
-    )
+    result_new, _ = _run_candidate(fresh_wrapper, inputs.q, inputs.k, inputs.v, inputs.grad_out)
     backward_new = _results_bits_equal(result_a, result_new)
     forward_only_vs_grad = bits_equal(out_a, result_a.out)
     del result_a, result_new, out_a
@@ -449,9 +433,7 @@ def _run_batch_equality(
     shuffled_k = batch_inputs.k.index_select(0, permutation)
     shuffled_v = batch_inputs.v.index_select(0, permutation)
     shuffled_grad = batch_inputs.grad_out.index_select(0, permutation)
-    shuffled_result, _ = _run_candidate(
-        wrapper, shuffled_q, shuffled_k, shuffled_v, shuffled_grad
-    )
+    shuffled_result, _ = _run_candidate(wrapper, shuffled_q, shuffled_k, shuffled_v, shuffled_grad)
     checks.update(
         {
             "shuffled_sample1_at0_out": bits_equal(shuffled_result.out[0:1], alone1.out),
@@ -571,11 +553,7 @@ def _qualify_shape(
             rounds=rounds,
         )
         entry.update(timing)
-        entry["passed"] = bool(
-            accuracy_passed
-            and entry["repeat_equal"]
-            and entry["batch_equal"]
-        )
+        entry["passed"] = bool(accuracy_passed and entry["repeat_equal"] and entry["batch_equal"])
     except Exception as exc:  # noqa: BLE001 - record shape failure in evidence
         entry["error"] = f"{type(exc).__name__}: {exc}"
         entry["passed"] = False
@@ -610,10 +588,7 @@ def _print_table(report: dict[str, Any]) -> None:
     print(f"git_commit: {environment.get('git_commit')}")
     print(f"device: {device.get('name')} (count={device.get('count')})")
     print(f"torch: {environment.get('torch')} cuda={environment.get('cuda')}")
-    print(
-        "fa4: "
-        f"{report.get('fa_api_source')} version={report.get('fa_package_version')}"
-    )
+    print("fa4: " f"{report.get('fa_api_source')} version={report.get('fa_package_version')}")
     if "chunked_reference_parity" in report:
         print(f"chunked_reference_parity: {report['chunked_reference_parity'].get('passed')}")
     header = (
@@ -646,9 +621,7 @@ def _print_table(report: dict[str, Any]) -> None:
         print(f"error: {error}")
 
 
-def _attach_environment_aliases(
-    report: dict[str, Any], environment: dict[str, Any]
-) -> None:
+def _attach_environment_aliases(report: dict[str, Any], environment: dict[str, Any]) -> None:
     for key in (
         "timestamp",
         "git_commit",
@@ -674,9 +647,7 @@ def _qualify(args: argparse.Namespace, report: dict[str, Any]) -> int:
         wrapper = WanAttentionFA4()
         readback = wrapper.readback()
     except Exception as exc:  # noqa: BLE001 - fail closed with evidence
-        report["errors"] = [
-            f"strict FA4 core unavailable: {type(exc).__name__}: {exc}"
-        ]
+        report["errors"] = [f"strict FA4 core unavailable: {type(exc).__name__}: {exc}"]
         report["status"] = "failed"
         report["qualification_passed"] = False
         _write_report(report, json_output=args.json, output=args.output)

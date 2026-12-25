@@ -16,9 +16,7 @@ from typing import Any
 
 import torch
 
-from rl_engine.backends.cuda.attention.deterministic_attn import (
-    DeterministicAttentionCoreResult,
-)
+from rl_engine.backends.cuda.attention.deterministic_attn import DeterministicAttentionCoreResult
 from rl_engine.backends.cuda.attention.flash_attn import StrictFlashAttention4Core
 from rl_engine.contracts.operators.attention import (
     STRICT_ATTENTION_FA4_SCHEDULE_ID,
@@ -51,9 +49,7 @@ class WanAttentionFA4:
         deterministic: bool = True,
     ) -> None:
         if deterministic is not True:
-            raise ValueError(
-                f"WanAttentionFA4 requires deterministic=True; got {deterministic!r}"
-            )
+            raise ValueError(f"WanAttentionFA4 requires deterministic=True; got {deterministic!r}")
         if split_kv is None:
             requested = SplitKVSpec.disabled()
         elif isinstance(split_kv, SplitKVSpec):
@@ -65,8 +61,7 @@ class WanAttentionFA4:
             )
         if requested.mode is not SplitKVMode.DISABLED:
             raise ValueError(
-                "WanAttentionFA4 requires Split-KV to be disabled; "
-                f"got {requested.mode.value!r}"
+                "WanAttentionFA4 requires Split-KV to be disabled; " f"got {requested.mode.value!r}"
             )
 
         self.requested_split_kv = requested
@@ -208,9 +203,7 @@ class WanAttentionFA4:
                 f"q/k/v batch sizes must match; got q={q.size(0)}, k={k.size(0)}, v={v.size(0)}"
             )
         if k.shape != v.shape:
-            raise fail(
-                f"k/v shapes must match exactly; got k={tuple(k.shape)}, v={tuple(v.shape)}"
-            )
+            raise fail(f"k/v shapes must match exactly; got k={tuple(k.shape)}, v={tuple(v.shape)}")
         for name, tensor in (("q", q), ("k", k), ("v", v)):
             if tensor.dtype is not torch.bfloat16:
                 raise fail(f"{name} must use BF16; got {tensor.dtype}")

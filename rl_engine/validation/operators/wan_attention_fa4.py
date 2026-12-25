@@ -64,9 +64,7 @@ class WanAttentionShape:
 
     @property
     def label(self) -> str:
-        return (
-            f"{self.kind}-h{self.heads}-q{self.q_tokens}-kv{self.kv_tokens}-b{self.batch}"
-        )
+        return f"{self.kind}-h{self.heads}-q{self.q_tokens}-kv{self.kv_tokens}-b{self.batch}"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -128,9 +126,7 @@ def strict_fp32_context(device_type: str):
     """Disable TF32 and autocast for the full forward/backward reference path."""
 
     previous_matmul = None
-    if hasattr(torch.backends.cuda, "matmul") and hasattr(
-        torch.backends.cuda.matmul, "allow_tf32"
-    ):
+    if hasattr(torch.backends.cuda, "matmul") and hasattr(torch.backends.cuda.matmul, "allow_tf32"):
         previous_matmul = torch.backends.cuda.matmul.allow_tf32
         torch.backends.cuda.matmul.allow_tf32 = False
     previous_cudnn = None
@@ -399,15 +395,12 @@ def _calibrate_scales(
             chunk_size=chunk_size,
         )
         if not all(
-            math.isfinite(value)
-            and (value == 0.0 if name in degenerate else value > 0.0)
+            math.isfinite(value) and (value == 0.0 if name in degenerate else value > 0.0)
             for name, value in estimated.items()
         ):
             raise RuntimeError(f"Wan FA4 calibration produced invalid RMS {estimated}")
         deviation = max(
-            abs(math.log(value))
-            for name, value in estimated.items()
-            if name not in degenerate
+            abs(math.log(value)) for name, value in estimated.items() if name not in degenerate
         )
         if deviation <= CALIBRATION_TOLERANCE:
             converged = True
@@ -428,9 +421,7 @@ def _calibrate_scales(
         scales = (aq, ak, c, d)
     if not converged:
         deviation = max(
-            abs(math.log(value))
-            for name, value in estimated.items()
-            if name not in degenerate
+            abs(math.log(value)) for name, value in estimated.items() if name not in degenerate
         )
         if deviation > 0.15:
             raise RuntimeError(
@@ -652,9 +643,7 @@ def bits_equal(actual: torch.Tensor, expected: torch.Tensor) -> bool:
         return False
     if actual.numel() == 0:
         return True
-    if not (
-        torch.isfinite(actual).all().item() and torch.isfinite(expected).all().item()
-    ):
+    if not (torch.isfinite(actual).all().item() and torch.isfinite(expected).all().item()):
         return False
     return torch.equal(
         actual.detach().contiguous().view(torch.uint8),
@@ -670,10 +659,7 @@ def assert_bits_equal(
 ) -> None:
     """Assert raw-bit equality (distinguishing ``+0`` and ``-0``)."""
 
-    if (
-        not isinstance(actual, torch.Tensor)
-        or not isinstance(expected, torch.Tensor)
-    ):
+    if not isinstance(actual, torch.Tensor) or not isinstance(expected, torch.Tensor):
         raise AssertionError(f"{name}: operands must be tensors")
     if tuple(actual.shape) != tuple(expected.shape):
         raise AssertionError(
@@ -683,9 +669,7 @@ def assert_bits_equal(
         raise AssertionError(f"{name}: dtype mismatch {actual.dtype} vs {expected.dtype}")
     if actual.numel() == 0:
         return
-    if not (
-        torch.isfinite(actual).all().item() and torch.isfinite(expected).all().item()
-    ):
+    if not (torch.isfinite(actual).all().item() and torch.isfinite(expected).all().item()):
         raise AssertionError(f"{name}: non-finite values prevent bitwise comparison")
     actual_bytes = actual.detach().contiguous().view(torch.uint8)
     expected_bytes = expected.detach().contiguous().view(torch.uint8)
@@ -704,9 +688,7 @@ def assert_tensor_mapping_bits_equal(
     label: str = "",
 ) -> None:
     if set(actual) != set(expected):
-        raise AssertionError(
-            f"{label}: tensor keys differ {sorted(actual)} vs {sorted(expected)}"
-        )
+        raise AssertionError(f"{label}: tensor keys differ {sorted(actual)} vs {sorted(expected)}")
     for key in sorted(actual):
         assert_bits_equal(
             actual[key],

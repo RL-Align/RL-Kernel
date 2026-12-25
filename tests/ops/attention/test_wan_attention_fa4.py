@@ -514,14 +514,9 @@ _STATIC_CORE_MUTATIONS = [
 @pytest.mark.parametrize(
     ("attribute", "value", "match"),
     _STATIC_CORE_MUTATIONS,
-    ids=[
-        f"{case[0]}-{index}"
-        for index, case in enumerate(_STATIC_CORE_MUTATIONS)
-    ],
+    ids=[f"{case[0]}-{index}" for index, case in enumerate(_STATIC_CORE_MUTATIONS)],
 )
-def test_wan_wrapper_rejects_mutated_core_controls_cpu(
-    attribute, value, match, monkeypatch
-):
+def test_wan_wrapper_rejects_mutated_core_controls_cpu(attribute, value, match, monkeypatch):
     q, k, v = _cpu_inputs()
 
     construction_op = _FakeFA4()
@@ -663,9 +658,7 @@ def test_wan_provenance_rejects_missing_split_kv_field_cpu(
     [None, [], "disabled", 0, ()],
     ids=["none", "list", "str", "int", "tuple"],
 )
-def test_wan_provenance_rejects_non_dict_cpu(
-    provenance, monkeypatch, allow_cpu_wrapper_inputs
-):
+def test_wan_provenance_rejects_non_dict_cpu(provenance, monkeypatch, allow_cpu_wrapper_inputs):
     op = _FakeFA4()
     core = _CorruptibleCore(op, corrupt=_replace_provenance(provenance))
     wrapper = WanAttentionFA4(core=core)
@@ -775,9 +768,7 @@ def test_wan_provenance_rejects_bad_values_cpu(
     assert core.calls == 1 and len(op.calls) == 1
 
 
-def test_wan_accepts_valid_provenance_and_merges_fields_cpu(
-    monkeypatch, allow_cpu_wrapper_inputs
-):
+def test_wan_accepts_valid_provenance_and_merges_fields_cpu(monkeypatch, allow_cpu_wrapper_inputs):
     op = _FakeFA4()
     core = _CorruptibleCore(
         op,
@@ -897,9 +888,7 @@ def test_wan_forward_with_lse_matches_call_and_gradient_path_cpu(
     assert_bits_equal(no_grad_out, call_result.out, name="no_grad_vs_grad_out")
 
 
-def test_wan_noncontiguous_inputs_match_contiguous_cpu(
-    monkeypatch, allow_cpu_wrapper_inputs
-):
+def test_wan_noncontiguous_inputs_match_contiguous_cpu(monkeypatch, allow_cpu_wrapper_inputs):
     op = _FakeFA4()
     core = _fake_core(monkeypatch, op)
     wrapper = WanAttentionFA4(core=core)
@@ -915,12 +904,9 @@ def test_wan_noncontiguous_inputs_match_contiguous_cpu(
     grad_out = torch.randn(1, 4, 12, 128, dtype=torch.bfloat16)
 
     out_nc = wrapper(q_nc, k_nc, v_nc)
-    dq_base, dk_base, dv_base = torch.autograd.grad(
-        out_nc, (base_q, base_k, base_v), grad_out
-    )
+    dq_base, dk_base, dv_base = torch.autograd.grad(out_nc, (base_q, base_k, base_v), grad_out)
     assert all(
-        call["q_contiguous"] and call["k_contiguous"] and call["v_contiguous"]
-        for call in op.calls
+        call["q_contiguous"] and call["k_contiguous"] and call["v_contiguous"] for call in op.calls
     )
 
     q_contig = q_nc.detach().contiguous().requires_grad_(True)
@@ -1135,15 +1121,9 @@ def test_wan_exact_repeats_gpu(shape):
     assert torch.isfinite(lse_result_1.lse).all()
     assert lse_result_1.lse.requires_grad is False
 
-    result_same_1, _ = _run_candidate(
-        wrapper, inputs.q, inputs.k, inputs.v, inputs.grad_out
-    )
-    result_same_2, _ = _run_candidate(
-        wrapper, inputs.q, inputs.k, inputs.v, inputs.grad_out
-    )
-    result_new, _ = _run_candidate(
-        fresh_wrapper, inputs.q, inputs.k, inputs.v, inputs.grad_out
-    )
+    result_same_1, _ = _run_candidate(wrapper, inputs.q, inputs.k, inputs.v, inputs.grad_out)
+    result_same_2, _ = _run_candidate(wrapper, inputs.q, inputs.k, inputs.v, inputs.grad_out)
+    result_new, _ = _run_candidate(fresh_wrapper, inputs.q, inputs.k, inputs.v, inputs.grad_out)
     assert_bits_equal(
         out_same_1,
         result_same_1.out,
