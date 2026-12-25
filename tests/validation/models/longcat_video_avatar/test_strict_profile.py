@@ -67,6 +67,8 @@ FLAGS = {
     "cudnn_benchmark": False,
     "cublas_workspace_config": ":4096:8",
     "nvidia_tf32_override": "unset",
+    "blas_library": "Cublas",
+    "torch_cudnn_v8_api_disabled": "unset",
 }
 MEMORY = {
     "rank": 0,
@@ -255,6 +257,10 @@ def test_dtypes_per_route():
     ):
         with refused(f"route {route} with ['{dtype}']"):
             check(make_record(dtypes={**good.dtypes, route: [dtype]}))
+    norm = "aten::native_layer_norm"
+    with refused(f"route {norm} with ['float64']"):
+        routes, dtypes = {**good.routes, norm: 1}, {**good.dtypes, norm: ["float64"]}
+        check(make_record(routes=routes, dtypes=dtypes))
     with refused("addmm"):
         check(make_record(dtypes={k: v for k, v in good.dtypes.items() if k != "aten::addmm"}))
 
@@ -347,7 +353,8 @@ def test_memory_belongs_to_its_rank(monkeypatch):
 @pytest.fixture
 def cpu_profile(entries, monkeypatch):
     monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-    monkeypatch.delenv("NVIDIA_TF32_OVERRIDE", raising=False)
+    for name in ("NVIDIA_TF32_OVERRIDE", "TORCH_CUDNN_V8_API_DISABLED"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(strict_profile, "_read_memory", lambda: dict(MEMORY))
     components = {"dit": {route: DIT[route] for route in ("aten::mm", "aten::addmm")}}
@@ -631,6 +638,8 @@ def test_environment_sets_checks_and_restores(cpu_profile, entries, monkeypatch)
     before = read_flags()
     torch.set_float32_matmul_precision("high")
     torch.backends.cudnn.benchmark = True
+    if torch.version.cuda:  # a CPU build has no cuBLASLt
+        torch.backends.cuda.preferred_blas_library("cublaslt")
     outside = read_flags()
     try:
         with pytest.raises(ZeroDivisionError), strict_environment("cpu"):
@@ -646,13 +655,16 @@ def test_environment_sets_checks_and_restores(cpu_profile, entries, monkeypatch)
                 pass
             assert {**read_flags(), "cublas_workspace_config": ":4096:8"} == outside
         monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-        monkeypatch.setenv("NVIDIA_TF32_OVERRIDE", "1")
-        with refused("nvidia_tf32_override is '1'"), strict_environment("cpu"):
-            pass
-        assert read_flags() == {**outside, "nvidia_tf32_override": "1"}
+        for name in ("NVIDIA_TF32_OVERRIDE", "TORCH_CUDNN_V8_API_DISABLED"):
+            monkeypatch.setenv(name, "1")
+            with refused(f"{name.lower()} is '1'"), strict_environment("cpu"):
+                pass
+            assert read_flags() == {**outside, name.lower(): "1"}
+            monkeypatch.delenv(name)
     finally:
         torch.set_float32_matmul_precision(before["float32_matmul_precision"])
         torch.backends.cudnn.benchmark = before["cudnn_benchmark"]
+        torch.backends.cuda.preferred_blas_library(before["blas_library"].lower())
 
 
 def test_unlisted_card_gets_a_hint(cpu_profile, entries):

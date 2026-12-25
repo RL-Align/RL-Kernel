@@ -21,7 +21,7 @@ one whose name matches ``_LISTED``, unless the entry lists it with the dtypes of
 that raised is recorded as ``<route>[failed]``. For a listed name it is refused, even if a second
 try succeeded. The record does not show:
 
-- Kernels that bypass the dispatcher (xFormers, FlashAttention 3, Triton). A wrong count in
+- Kernels that bypass the dispatcher, such as those of Triton. A wrong count in
   ``required`` reveals one that replaced a listed call. ``check_vendor_attention`` reads the
   switches of the pinned model.
 - Operators that another one calls inside, such as ``aten::cudnn_convolution``, or that a tensor
@@ -34,9 +34,9 @@ try succeeded. The record does not show:
 - Which layer used which dtype, if a route is listed with more than one.
 - The parts of a TorchScript function that PyTorch has fused, and autocast that such a function or
   another dispatch mode switches on itself.
-- Work outside the block, in another process or in another Python thread, and whether
-  ``CUBLAS_WORKSPACE_CONFIG`` and ``NVIDIA_TF32_OVERRIDE`` had their recorded values before the
-  first CUDA call, as they must.
+- Work outside the block, in another process or in another Python thread, and whether the recorded
+  environment variables had their values before the first CUDA call, as they must.
+- Which cuBLAS and cuDNN were loaded. ``cuda_version`` is the one that PyTorch was built for.
 - The memory peak before a reset or a nested ``record_run`` inside the block.
 - That the values are correct.
 
@@ -85,6 +85,9 @@ STRICT_FLAGS: dict[str, Any] = {
     "cudnn_benchmark": False,
     "cublas_workspace_config": ":4096:8",
     "nvidia_tf32_override": "unset",  # 1 turns TF32 on in cuBLAS, and PyTorch's flags stay off
+    # cuBLASLt and the old cuDNN API give other bits under the same operator names.
+    "blas_library": "Cublas",
+    "torch_cudnn_v8_api_disabled": "unset",
 }
 _MATMUL, _CUDNN = torch.backends.cuda.matmul, torch.backends.cudnn
 _FLAG_ATTRIBUTES: dict[str, tuple[Any, str]] = {
@@ -179,12 +182,15 @@ def read_flags() -> dict[str, Any]:
         "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
         "cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG", "unset"),
         "nvidia_tf32_override": os.environ.get("NVIDIA_TF32_OVERRIDE", "unset"),
+        "blas_library": torch.backends.cuda.preferred_blas_library().name,
+        "torch_cudnn_v8_api_disabled": os.environ.get("TORCH_CUDNN_V8_API_DISABLED", "unset"),
         **{flag: getattr(*where) for flag, where in _FLAG_ATTRIBUTES.items()},
     }
 
 
 def _write_flags(flags: Mapping[str, Any]) -> None:
     torch.set_float32_matmul_precision(flags["float32_matmul_precision"])  # also sets tf32
+    torch.backends.cuda.preferred_blas_library(flags["blas_library"].lower())
     torch.use_deterministic_algorithms(
         flags["deterministic"], warn_only=flags["deterministic_warn_only"]
     )
@@ -196,8 +202,8 @@ def _write_flags(flags: Mapping[str, Any]) -> None:
 def strict_environment(profile_id: str) -> Iterator[None]:
     """Check the card and the software, set the strict flags, and restore the old ones.
 
-    ``CUBLAS_WORKSPACE_CONFIG`` and ``NVIDIA_TF32_OVERRIDE`` are only checked: cuBLAS reads them
-    once, so setting them here would hide a problem.
+    Environment variables are only checked: the libraries read them once, so setting them here would
+    hide a problem.
     """
     _require_equal("identity", read_identity(), _get_profile(profile_id)["identity"])
     before = read_flags()
@@ -242,7 +248,7 @@ def check_strict_run(
     """Refuse a record that differs from the profile, and name the first difference.
 
     ``required`` gives the exact call count of routes that must have run. It must name every
-    FlashAttention route of the run, so ``{}`` states that the run has no attention.
+    FlashAttention route of the run, so ``{}`` states that no such route ran.
     """
     content = record.to_dict()
     digest = content.pop("digest")

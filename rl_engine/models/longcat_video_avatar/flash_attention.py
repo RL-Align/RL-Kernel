@@ -4,7 +4,7 @@
 
 The calls have the arguments of LongCat-Video at 58eb336edc5c (``enable_flashattn2``), with one
 difference: ``deterministic=True``. FlashAttention ignores ``torch.use_deterministic_algorithms``,
-and its default backward does not repeat bit for bit.
+and its default backward may not repeat bit for bit.
 
 There is no fallback. Another dtype, a CPU tensor or a missing package raises an error.
 """
