@@ -34,9 +34,7 @@ _RENAMES = (
 )
 
 
-def load_adapter(
-    root: str, gain: float = 1.0
-) -> dict[str, tuple[torch.Tensor, torch.Tensor, float]]:
+def load_adapter(root: str, gain: float = 1.0, bf16: bool = False) -> dict[str, tuple]:
     path = pathlib.Path(root)
     config = json.loads((path / "adapter_config.json").read_text())
     tensors = load_file(path / "adapter_model.safetensors")
@@ -47,6 +45,8 @@ def load_adapter(
             b = tensors[key.replace(".lora_A.", ".lora_B.")]
             for old, new in _RENAMES:
                 name = name.replace(old, new)
+            if bf16:  # as vLLM stores them
+                a, b = a.bfloat16().float(), b.bfloat16().float()
             out[name] = (a, b, gain * config["lora_alpha"] / config["r"])
     return out
 
@@ -124,7 +124,11 @@ def main(checkpoint: str, jobs_path: str, out_path: str) -> None:
     for job in json.loads(pathlib.Path(jobs_path).read_text()):
         undo = []
         if job["adapter"]:
-            undo = attach(text, load_adapter(job["adapter"], job.get("gain", 1.0)), torch.float32)
+            undo = attach(
+                text,
+                load_adapter(job["adapter"], job.get("gain", 1.0), job.get("bf16", False)),
+                torch.float32,
+            )
         results.append(score(model, job["token_ids"]))
         for restore in undo:
             restore()

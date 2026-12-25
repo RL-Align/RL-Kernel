@@ -56,7 +56,9 @@ def work(tmp_path_factory):
     return tmp_path_factory.mktemp("hy41")
 
 
-MIN_CHANGE = 0.2  # of the reference's log-probs by a release adapter; vLLM's noise is 0.035
+# A release adapter changes the reference by this much per token (vLLM's noise is 0.035), and by
+# this many times what rounding the adapter to BF16, as vLLM does, changes it.
+MIN_CHANGE, MIN_STABLE = 0.2, 5.0
 
 
 class Suite:
@@ -65,6 +67,8 @@ class Suite:
     def __init__(self, work, release: str | None) -> None:
         self.work, self.release = work, release
         self.gains: dict[str | None, float] = {}
+        self.strong: dict[str | None, bool] = {}
+        self.sensitivity: dict[str, tuple[float, float]] = {}
         if release:
             config = json.loads((pathlib.Path(release) / "config.json").read_text())
             self.config = config["text_config"]
@@ -116,16 +120,17 @@ class Suite:
         """Log-probs of both prompts from Transformers with a plain B(Ax), by adapter."""
         path = os.environ.get("RL_KERNEL_HY41_REFERENCE")
         if self._reference is None and path:
-            runs = [(None, 1.0)] + [
-                (name, gain)
+            runs = [(None, 1.0, False)] + [
+                (name, gain, bf16)
                 for name in self.adapters
+                for bf16 in ((False, True) if self.release and name != "zero" else (False,))
                 for gain in (
                     (2.0, 4.0, 8.0, 16.0, 32.0) if self.release and name != "zero" else (1.0,)
                 )
             ]
             jobs = [
-                {"adapter": self.adapters.get(name), "gain": gain, "token_ids": ids}
-                for name, gain in runs
+                {"adapter": self.adapters.get(name), "gain": gain, "bf16": bf16, "token_ids": ids}
+                for name, gain, bf16 in runs
                 for ids in (self.short, self.long)
             ]
             tag = "release" if self.release else "fixture"
@@ -144,10 +149,15 @@ class Suite:
                 for i, run in enumerate(runs)
             }
             self._reference = {}
-            for name, gain in runs:
-                before = self._reference.get(name)
-                if before is None or _mean(before, table[None, 1.0]) < MIN_CHANGE:
-                    self._reference[name], self.gains[name] = table[name, gain], gain
+            for name, gain, bf16 in runs:
+                if bf16 or self.strong.get(name):
+                    continue
+                run = table[name, gain, False]
+                change = _mean(run, table[None, 1.0, False])
+                rounding = _mean(run, table.get((name, gain, True), run))
+                self.sensitivity[f"{name}@{gain:g}"] = (change, rounding)
+                self._reference[name], self.gains[name] = run, gain
+                self.strong[name] = change >= max(MIN_CHANGE, MIN_STABLE * rounding)
             for name, gain in self.gains.items():
                 if gain != 1.0:
                     self._scale_adapter(self.adapters[name], gain)
@@ -337,6 +347,7 @@ def test_base_matches_reference(llm, base, reference):
     drift = _mean(base[0], reference[None])
     kind = "release" if llm.rlk_suite.release else "fixture"
     REPORT[f"reference_scores_{kind}"] = {str(k): v.tolist() for k, v in reference.items()}
+    REPORT[f"change_and_rounding_{kind}"] = llm.rlk_suite.sensitivity
     REPORT[f"gains_{kind}"] = {str(k): v for k, v in llm.rlk_suite.gains.items()}
     REPORT[f"base_vs_reference_mean_{llm.rlk_name}"] = drift
     # Independent random log-softmax values over 4,096 tokens would differ by more than 1.
@@ -360,6 +371,16 @@ def test_release_is_coherent(llm, base):
     assert min(REPORT[f"mean_logprob_{llm.rlk_name}"]) > -4
 
 
+def _finalizes_two_ways(llm) -> bool:
+    """Whether vLLM uses FlashInfer's BF16 LoRA experts (``TrtLlmBf16LoRAExperts``).
+
+    They need a multiple of 128 as each rank's expert width. A batch without any adapter then
+    skips the LoRA code and lets FlashInfer sum the experts; with one, vLLM's own kernel does.
+    """
+    ranks = 1 if "ep" in llm.rlk_name[-3:] else llm.rlk_ranks
+    return llm.rlk_suite.config["moe_intermediate_size"] // ranks % 128 == 0
+
+
 def test_zero_b_changes_nothing(llm, base, suite):
     runs = [_score(llm, _lora("zero", suite.adapters["zero"])) for _ in range(3)]
     arch = llm.rlk_name
@@ -370,7 +391,14 @@ def test_zero_b_changes_nothing(llm, base, suite):
         by_group = {g: _score(llm, _lora(f"zero.{g}", p)) for g, p in suite.zeros.items()}
         changed = dict(zip(by_group, _short_changes(by_group.values(), base)))
         REPORT[f"zero_b_changed_{arch}"] = changed
-        pytest.fail(f"changed log-probs of the short prompt: {changed}")
+        assert _finalizes_two_ways(llm), f"changed log-probs of the short prompt: {changed}"
+        # Two roundings of the same sum: one result for every adapter, no further from FP32.
+        short = slice(191)
+        assert all(torch.equal(run[short], runs[0][short]) for run in by_group.values())
+        if (want := suite.reference()) is not None:
+            far = [_mean(run[short], want[None][short]) for run in (runs[0], base[0])]
+            REPORT[f"zero_b_and_base_vs_reference_{arch}"] = far
+            assert far[0] < 2 * far[1]
     assert _within_noise(runs, base)
 
 
