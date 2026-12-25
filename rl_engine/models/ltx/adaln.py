@@ -9,7 +9,7 @@ Reference: Lightricks/LTX-2 at c3a7efb18256cba2d76cc32f5b47811d7c9ad642 (Apache-
 both change bits: FP32 up to the sinusoid, then each step rounds to the dtype of the weights.
 
 A token's timestep is its mask value times sigma. Each mask value of a sample is embedded in a call
-of its own, with one row, because the bits of the BF16 linears depend on the number of rows.
+of its own, with one row, because the bits of the BF16 linears can depend on the number of rows.
 So a token's values do not depend on other tokens or samples. The reference embeds all timesteps in
 one call: distinct ones in the pipeline, one per token in the trainer, and one per sample for prompt
 and gate. The bits are equal if that call has one row.
