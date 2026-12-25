@@ -65,7 +65,7 @@ from rl_engine.validation.cross_config.schema import SerializableModel
 
 PROFILES = Path(__file__).with_name("strict_profiles.json")
 # The same for every card, so an entry cannot weaken them. The pinned demo keeps PyTorch's defaults,
-# except for cudnn.benchmark with --compile_vae. Without cuDNN, aten::convolution has another kernel.
+# except for cudnn.benchmark with --compile_vae. Without cuDNN, aten::convolution changes its kernel.
 STRICT_FLAGS: dict[str, Any] = {
     "tf32": False,
     "cudnn_tf32": False,
@@ -86,8 +86,8 @@ _FLAG_ATTRIBUTES: dict[str, tuple[Any, str]] = {
     "cudnn_deterministic": (_CUDNN, "deterministic"),
     "cudnn_benchmark": (_CUDNN, "benchmark"),
 }
-# The names that an entry must list. They cover the usual matrix products, attention, convolutions and
-# normalizations, a failed call of one, and all outside aten except the markers of torch.profiler.
+# The names that an entry must list: common matrix products, attention, convolutions, normalizations,
+# a failed call of one, and all outside aten except the markers of torch.profiler.
 _LISTED = re.compile(
     r"(?!aten::|profiler::)|aten::(_softmax|v?dot|.*(mm|mv|_addmm_activation|mkldnn_linear)"
     r"|.*(attention|convolution|(layer|rms|batch|group|instance)_norm).*)(\[failed\])?$"

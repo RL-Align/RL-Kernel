@@ -3,8 +3,9 @@
 """Repeatable probes of the strict CUDA profile.
 
 Every kernel that the ``dit`` component lists runs forward and backward on synthetic inputs, at
-the sizes of one latent frame of the pinned AI2V run. A report passes if the run holds the profile, each tensor repeats
-bit for bit, and each is within its WS1 tier. Other sizes and real weights are up to each row.
+the size of one latent frame of the pinned AI2V run. A report passes if the run holds the profile,
+each tensor repeats bit for bit, and each is within its WS1 tier. Other sizes and real weights are
+up to each row.
 
 To add a card, build flash-attn for it and set ``CUBLAS_WORKSPACE_CONFIG=:4096:8``. Then::
 
