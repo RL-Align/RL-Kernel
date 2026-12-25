@@ -6,10 +6,10 @@ Branch: `feat/qw4-61-e2e-cuda-bf16` (base `upstream/test-qwen4-35b-a3b` @ `ae642
 
 > **Status summary:** Checkpoint verification, 40-layer BF16 weight loading/memory sizing on
 > 2 × NVIDIA H20 (96 GB), **full 40-layer BF16 `nvfp4` vs `auto` teacher-forced vLLM rollout
-> logprob comparison** (on `aic-n02`, zero expert quantization), and paired A/B harness unit tests
-> are **validated**. Strict `VLLM_BATCH_INVARIANT=1` rollout (`PLE_SHORT_CONV_ATTN`) and paired
-> 1/10/200-step `verl` GRPO runs remain **pending** (`#1246`, `QW4-50`, `#1121`, `#1119`, `#1136`,
-> `#1120`).
+> logprob comparison** (on `aic-n02`, zero expert quantization), launcher alignment with
+> `verl @ 73b8661` (shared with `#1120`), and paired A/B harness unit tests are **validated**.
+> Paired 1/10/200-step `verl @ 73b8661` GRPO runs remain **pending** (`#1246`, `QW4-50`, `#1121`,
+> `#1119`, `#1136`, `#1120`).
 
 ---
 
@@ -20,7 +20,7 @@ Captured directly via `scripts/verl_e2e_qwen4/harness.py`:
 | Field | `n01` (load & BI probe) | `aic-n02` (40-layer `nvfp4` vs `auto` probe) |
 | --- | --- | --- |
 | Model ID | `Qwen/Qwen4-35B-A3B` | `Qwen/Qwen4-35B-A3B` |
-| Pinned HF / ModelScope rev | `849378c8db0d4537b7c6731738147378729d8920` / `04cbdb17f3178938b2528c7056c7115056fa285c` | same |
+| Pinned HF / ModelScope / `verl` rev | `849378c8db0d4537b7c6731738147378729d8920` / `04cbdb17f3178938b2528c7056c7115056fa285c` / `73b8661` (`#1120`) | same |
 | `config.json` SHA-256 | `14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba` (`QW4-01` match) | same |
 | `tokenizer_config.json` SHA-256 | `905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15` (`QW4-01` match) | same |
 | GPU / SM | 2 × `NVIDIA H20` (96 GB, `sm_90`) | 2 × `NVIDIA H20` (96 GB, `sm_90`, GPUs 5 & 7) |
@@ -82,7 +82,7 @@ the venv-bundled `nvidia/cu13` toolkit so `qsa_nvfp4_paged_attention` could JIT-
 
 ---
 
-## 4. Strict Mode Blocker Found in vLLM `0.35.0rc1.dev1014+gea639809b`
+## 4. `VLLM_BATCH_INVARIANT=1` vs `RL_KERNEL_QWEN4_ROLLOUT=strict` & `verl @ 73b8661` Alignment
 
 On `n01` (`VLLM_BATCH_INVARIANT=1`), after loading all 40 BF16 layers cleanly, KV cache
 initialization failed with:
@@ -91,13 +91,24 @@ initialization failed with:
 RuntimeError: VLLM batch_invariant mode is not supported for PLE_SHORT_CONV_ATTN.
 ```
 
-Source: `vllm/v1/attention/backends/short_conv_attn.py:147`. Also, without `nvidia-cutlass-dsl`,
+Source: `vllm/v1/attention/backends/short_conv_attn.py:144-156` and worker check
+`vllm/v1/worker/gpu/attn_utils.py:270-278`. vLLM intentionally keeps batch invariance disabled
+for dilated PLE. Per `#1419` coordination with `@WEIXILIN0307`, **`VLLM_BATCH_INVARIANT=1` and
+`#1121`'s `RL_KERNEL_QWEN4_ROLLOUT=strict` are separate settings**: the `PLE_SHORT_CONV_ATTN`
+check should remain in place in vLLM and is **not** a blocker for `#1121` strict mode, which
+still requires end-to-end parity verification. Also, without `nvidia-cutlass-dsl`,
 `VLLM_BATCH_INVARIANT=0` fails at `vllm/models/qwen4_exp/nvidia/hyperconnection.py:182`
 (`ModuleNotFoundError: No module named 'cutlass'`).
 
-**Actionable note for `QW4-48` (`#1121`) and `QW4-61` Path B:** vLLM's `VLLM_BATCH_INVARIANT=1`
-path needs deterministic `PLE_SHORT_CONV_ATTN` support (or plugin override on layer `1`,
-`ple_layer_ids: [2]`).
+**Pinned `verl` revision (`73b8661`, shared with `#1120`):** Hydra overrides in
+`scripts/verl_e2e_qwen4/run_qwen4_e2e_ab.sh` are updated to match `VeOmniEngineConfig`
+composition tested against `verl @ 73b8661`:
+- Engine-scoped overrides under `actor_rollout_ref.actor.{veomni,rlkernel}.*`: `seed`,
+  `param_offload`, `optimizer_offload`, `ulysses_parallel_size`, `expert_parallel_size`,
+  `ple_parallel_size`, `freeze_ple_embeddings=true`, and `router_replay.mode=R3` (dropped
+  `trainer.seed`, which Hydra rejects).
+- `+actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype={nvfp4,auto}` and
+  `actor_rollout_ref.rollout.disable_log_stats=false` (required for `#1120` rollout timings).
 
 ---
 
@@ -109,6 +120,7 @@ path needs deterministic `PLE_SHORT_CONV_ATTN` support (or plugin override on la
 | 40-layer BF16 weight load & VRAM sizing on 2 × H20 (`TP=2`) | ✅ Validated | `33.59 GiB/GPU` weights, `17.08–17.19 GiB/GPU` KV @ `0.55` util |
 | 40-layer BF16 `nvfp4` vs `auto` teacher-forced vLLM probe | ✅ Validated | `73/73` mismatch, `max_abs_diff=2.7320`, `k3_kl=0.0553`, all finite |
 | Paired A/B contract harness & launcher (`DRY_RUN=1`) | ✅ Validated | `tests/validation/e2e/test_qwen4_e2e_cuda_bf16.py` (6/6 passed) |
-| Strict `VLLM_BATCH_INVARIANT=1` rollout | ⏳ Blocked | `PLE_SHORT_CONV_ATTN` unsupported (`short_conv_attn.py:147`) |
-| Path A (`verl + VeOmni`) 1/10/200-step GRPO baseline | ⏳ Pending | Needs `verl` + `VeOmni` + `#1246` (`QW4-07`) + `QW4-03`/`QW4-49`/`QW4-55` |
-| Path B (`verl + RL-Kernel`) strict 0-mismatch A/B | ⏳ Pending | Needs `QW4-50`, `#1121` (`QW4-48`), `#1119` (`QW4-54`), `#1136` (`QW4-53`), `#1120` (`QW4-65`) |
+| `VLLM_BATCH_INVARIANT=1` on dilated PLE | ℹ️ Upstream guard | Disabled by design in vLLM (`short_conv_attn.py:144-156`); separate from `RL_KERNEL_QWEN4_ROLLOUT=strict` (`#1121`) |
+| `verl @ 73b8661` Hydra overrides (`#1120` alignment) | ✅ Updated | `actor_rollout_ref.actor.{veomni,rlkernel}.*`, `+...engine_kwargs.vllm.kv_cache_dtype`, `disable_log_stats=false` |
+| Path A (`verl @ 73b8661 + VeOmni`) 1/10/200-step GRPO | ⏳ Pending | Needs `verl @ 73b8661` + `VeOmni` + `#1246` (`QW4-07`) + `QW4-03`/`QW4-49`/`QW4-55` |
+| Path B (`verl @ 73b8661 + RL-Kernel`) strict 0-mismatch A/B | ⏳ Pending | Needs `QW4-50`, `#1121` (`QW4-48`), `#1119` (`QW4-54`), `#1136` (`QW4-53`), `#1120` (`QW4-65`) |

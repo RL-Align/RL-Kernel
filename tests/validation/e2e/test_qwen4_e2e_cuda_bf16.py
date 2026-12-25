@@ -162,6 +162,7 @@ def test_summarize_ab_perf_threshold():
 
 
 def test_launcher_dry_run_both_arms():
+    assert harness.PINNED_VERL_REVISION == "73b8661"
     script = HARNESS_DIR / "run_qwen4_e2e_ab.sh"
     env = dict(os.environ)
     env.update(
@@ -175,8 +176,19 @@ def test_launcher_dry_run_both_arms():
     proc = subprocess.run(
         ["bash", str(script)], env=env, capture_output=True, text=True, check=True
     )
+    assert "trainer.seed=" not in proc.stdout
+    assert "actor_rollout_ref.rollout.kv_cache_dtype=" not in proc.stdout
     assert "model_engine=veomni" in proc.stdout
     assert "model_engine=rlkernel" in proc.stdout
     assert "RL_KERNEL_QWEN4_ROLLOUT=strict" in proc.stdout
-    assert "kv_cache_dtype=nvfp4" in proc.stdout
-    assert "router_replay.mode=R3" in proc.stdout
+    for engine in ("veomni", "rlkernel"):
+        assert f"actor_rollout_ref.actor.{engine}.seed=42" in proc.stdout
+        assert f"actor_rollout_ref.actor.{engine}.param_offload=true" in proc.stdout
+        assert f"actor_rollout_ref.actor.{engine}.optimizer_offload=true" in proc.stdout
+        assert f"actor_rollout_ref.actor.{engine}.ulysses_parallel_size=2" in proc.stdout
+        assert f"actor_rollout_ref.actor.{engine}.expert_parallel_size=8" in proc.stdout
+        assert f"actor_rollout_ref.actor.{engine}.ple_parallel_size=8" in proc.stdout
+        assert f"actor_rollout_ref.actor.{engine}.freeze_ple_embeddings=true" in proc.stdout
+        assert f"actor_rollout_ref.actor.{engine}.router_replay.mode=R3" in proc.stdout
+    assert "+actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype=nvfp4" in proc.stdout
+    assert "actor_rollout_ref.rollout.disable_log_stats=false" in proc.stdout

@@ -6,6 +6,10 @@
 # Mirrors scripts/verl_e2e_lora/experiments.sh while keeping Path A (verl Native
 # VeOmni + vLLM) and Path B (verl + RL-Kernel strict) identically configured.
 #
+# Pinned verl revision: 73b8661 (shared with #1120 / QW4-65).
+# Note: RL_KERNEL_QWEN4_ROLLOUT=strict (#1121) is separate from vLLM's
+# VLLM_BATCH_INVARIANT=1, which vLLM intentionally disables for dilated PLE.
+#
 # Usage:
 #   STAGE=rollout_probe CHECKPOINT=/path/to/Qwen4-35B-A3B bash run_qwen4_e2e_ab.sh
 #   DRY_RUN=1 STAGE=ab_10step ARM=both KV_FP4=on bash run_qwen4_e2e_ab.sh
@@ -92,21 +96,23 @@ run_arm() {
     "trainer.nnodes=${NNODES}"
     "trainer.n_gpus_per_node=${GPUS_PER_NODE}"
     "trainer.total_training_steps=${STEPS}"
-    "trainer.seed=${SEED}"
     "data.train_files=${DATASET_TRAIN}"
     "actor_rollout_ref.model.path=${CHECKPOINT}"
     "actor_rollout_ref.model.trust_remote_code=True"
     "actor_rollout_ref.actor.use_remove_padding=True"
-    "actor_rollout_ref.actor.fsdp_config.param_offload=True"
-    "actor_rollout_ref.actor.fsdp_config.optimizer_offload=True"
-    "actor_rollout_ref.actor.ulysses_sequence_parallel_size=${SP_SIZE}"
-    "actor_rollout_ref.actor.expert_parallel_size=${EP_SIZE}"
-    "actor_rollout_ref.actor.ple_parallel_size=${PLE_PARALLEL_SIZE}"
-    "actor_rollout_ref.actor.router_replay.mode=R3"
+    "actor_rollout_ref.actor.${engine}.seed=${SEED}"
+    "actor_rollout_ref.actor.${engine}.param_offload=true"
+    "actor_rollout_ref.actor.${engine}.optimizer_offload=true"
+    "actor_rollout_ref.actor.${engine}.ulysses_parallel_size=${SP_SIZE}"
+    "actor_rollout_ref.actor.${engine}.expert_parallel_size=${EP_SIZE}"
+    "actor_rollout_ref.actor.${engine}.ple_parallel_size=${PLE_PARALLEL_SIZE}"
+    "actor_rollout_ref.actor.${engine}.freeze_ple_embeddings=true"
+    "actor_rollout_ref.actor.${engine}.router_replay.mode=R3"
     "actor_rollout_ref.rollout.name=vllm"
     "actor_rollout_ref.rollout.tensor_model_parallel_size=${ROLLOUT_TP_SIZE}"
     "actor_rollout_ref.rollout.dtype=bfloat16"
-    "actor_rollout_ref.rollout.kv_cache_dtype=${KV_CACHE_DTYPE}"
+    "+actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype=${KV_CACHE_DTYPE}"
+    "actor_rollout_ref.rollout.disable_log_stats=false"
     "actor_rollout_ref.rollout.enable_rollout_routing_replay=True"
     "actor_rollout_ref.rollout.calculate_log_probs=True"
     "actor_rollout_ref.rollout.max_model_len=${MAX_MODEL_LEN}"

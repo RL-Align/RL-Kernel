@@ -5,13 +5,19 @@ evaluation harness for `Qwen/Qwen4-35B-A3B` on SM90 CUDA GPUs.
 
 ## Scope & Alignment with RFC #923
 
+- **Pinned `verl` revision:** `73b8661` (aligned with `#1120` / `QW4-65`). Hydra overrides use
+  engine-scoped `actor_rollout_ref.actor.{veomni,rlkernel}.*`,
+  `+actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype={nvfp4,auto}`, and
+  `actor_rollout_ref.rollout.disable_log_stats=false` (so `#1120` captures rollout timings).
 - **Path A (`model_engine=veomni`):** BF16 weights, frozen PLE table at 0-based `layers.1`
-  (`ple_layer_ids: [2]`), `router_replay.mode=R3`, `enable_rollout_routing_replay=True`,
-  raw selected-token logprob drift reported separately from any rollout-correction terms.
+  (`ple_layer_ids: [2]`), `actor_rollout_ref.actor.veomni.router_replay.mode=R3`,
+  `enable_rollout_routing_replay=True`, raw selected-token logprob drift reported separately from
+  any rollout-correction terms.
 - **Path B (`model_engine=rlkernel`):** identical GRPO config, parallelism (`SP/EP/PLE`),
   checkpoint revision, teacher-forced tokens, and `QW4-05` precision profile (`BF16_KV_FP4`
-  release gate vs `BF16_KV_FP4_OFF` diagnostic profile). Target: **0 FP32 bit mismatches**
-  and >= 90% of Path A throughput (initial planning threshold).
+  release gate vs `BF16_KV_FP4_OFF` diagnostic profile). Sets `RL_KERNEL_QWEN4_ROLLOUT=strict`
+  (`#1121`), which is separate from vLLM's `VLLM_BATCH_INVARIANT=1`. Target: **0 FP32 bit
+  mismatches** and >= 90% of Path A throughput (initial planning threshold).
 
 ## Hardware Sizing
 
@@ -46,6 +52,8 @@ DRY_RUN=1 STAGE=ab_10step ARM=both KV_FP4=on \
   `0.55` util, zero expert quantization), full 40-layer BF16 `nvfp4` vs `auto` teacher-forced
   vLLM probe on `aic-n02` (`73/73` mismatch, `max_abs_diff=2.7320`, `k3_kl=0.0553`, all finite),
   and A/B contract harness unit tests.
-- **Blocked/Pending:** strict `VLLM_BATCH_INVARIANT=1` rollout (`PLE_SHORT_CONV_ATTN` unsupported
-  in vLLM `0.35.0rc1`; see `reports/experiments/qwen4-e2e-cuda-bf16-h20.md`), plus full
-  1/10/200-step `verl + VeOmni` Path A and Path B strict zero-mismatch A/B GRPO runs.
+- **Pending / Notes:** vLLM `0.35.0rc1` intentionally disables `VLLM_BATCH_INVARIANT=1` for
+  dilated `PLE_SHORT_CONV_ATTN`, which is separate from `#1121`'s
+  `RL_KERNEL_QWEN4_ROLLOUT=strict` end-to-end parity setting (see
+  `reports/experiments/qwen4-e2e-cuda-bf16-h20.md`). Full 1/10/200-step `verl @ 73b8661` Path A
+  and Path B strict zero-mismatch A/B GRPO runs remain pending.
