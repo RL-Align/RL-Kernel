@@ -150,6 +150,7 @@ def test_architecture_resolves_and_wraps_every_target(engine, vl):
     modules = worker._adapter_manager.modules
     assert {model.rlk_lora_root + t.module for t in TARGETS.values()} <= set(modules)
     up = modules[f"{model.rlk_lora_root}model.layers.1.mlp.routed_expert_up_proj"]
+    assert type(up) is vllm_lora.LatentUpProjectionWithLoRA
     assert up.reduce_commutative is True
 
 
@@ -192,6 +193,39 @@ def test_each_target_reaches_its_slice(engine, tmp_path, group, vl):
             assert not others.any()
         assert want.any()
         torch.testing.assert_close(got, want, rtol=0.05, atol=0.02)
+    worker.remove_adapter(request.lora_int_id)
+
+
+def test_latent_up_projection_adds_the_shared_output(engine, tmp_path):
+    """Called as vLLM's MoE runner calls it: ``shared + x W^T + B(Ax)``."""
+    model, worker = engine()
+    names = GROUPS["routed_expert_up_proj"]
+    target = TARGETS[names[0]]
+    request = _request(tmp_path, names)
+    assert worker.add_adapter(request)
+    manager = worker._adapter_manager
+    wrapper = manager.modules[target.module]
+    moe = model.get_submodule(target.module.rpartition(".")[0])
+    runner = moe.experts.base_layer
+    assert runner.routed_output_transform is wrapper
+    assert runner.routed_output_transform.accumulates_residual
+    slot = manager.lora_index_to_id.index(request.lora_int_id)
+    x = torch.randn(5, target.in_features, dtype=torch.bfloat16)
+    shared = torch.randn(5, target.out_features, dtype=torch.bfloat16)
+    base = shared.clone().addmm_(x, wrapper.weight.t())
+    tensors = fixture.adapter_tensors(names)
+    a, b = (tensors[f"base_model.model.{names[0]}.lora_{k}.weight"].bfloat16() for k in "AB")
+    delta = F.linear(F.linear(x, a), b)
+    for index, want in ((slot, base + delta), (None, base)):
+        punica = wrapper.punica_wrapper = PunicaWrapperCPU(64, max_batches=1, device="cpu")
+        punica._token_lora_indices[:] = -1 if index is None else index
+        punica.indices_len[0] = len(x)
+        punica.is_prefill = False
+        if index is None:
+            punica.add_lora_linear = lambda output, *args, **kw: output
+        got = runner.apply_routed_output_transform(x, residual=shared.clone())
+        torch.testing.assert_close(got, want, rtol=0.05, atol=0.02)
+    assert delta.any() and torch.equal(got, base)
     worker.remove_adapter(request.lora_int_id)
 
 

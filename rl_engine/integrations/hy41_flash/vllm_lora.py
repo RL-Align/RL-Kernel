@@ -7,9 +7,9 @@ Loading, packing, slots and the LoRA kernels stay vLLM's. This adds, for the mod
 
 - before loading: :func:`lora_targets.check_adapter` on the tensor names and shapes;
 - after loading: every adapted projection is read back from its GPU slot;
-- at start-up: the latent up-projection's wrapper keeps ``reduce_commutative``. vLLM's
-  generic wrapper hides that attribute, so with tensor parallelism the MoE runner reduces
-  the routed output early while the sandwich norm reduces the sum again.
+- at start-up: the latent up-projection gets :class:`LatentUpProjectionWithLoRA`. vLLM's
+  generic wrapper forwards ``accumulates_residual`` from the base layer, so the MoE runner
+  passes ``residual=``, which that wrapper's ``forward`` does not take.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import torch
-from vllm.lora.layers import FusedMoEWithLoRA
+from vllm.lora.layers import FusedMoEWithLoRA, ReplicatedLinearWithLoRA
 from vllm.lora.request import _TensorLoRARequest
 from vllm.lora.utils import get_adapter_absolute_path
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
@@ -126,6 +126,16 @@ def _on_other_stage(model, name: str) -> bool:
     return is_pp_missing_parameter(name, model)
 
 
+class LatentUpProjectionWithLoRA(ReplicatedLinearWithLoRA):
+    """The wrapper for Flash's ``LatentUpProjection``, which can add the shared output itself."""
+
+    def forward(self, input_: torch.Tensor, residual: torch.Tensor | None = None):
+        if residual is None:
+            return super().forward(input_)
+        output, bias = self.base_layer(input_, residual)
+        return self._apply_lora_to_output(input_, output), bias
+
+
 class Hy41WorkerLoRAManager(LRUCacheWorkerLoRAManager):
     """vLLM's worker LoRA manager; other models pass through unchanged."""
 
@@ -149,8 +159,8 @@ class Hy41WorkerLoRAManager(LRUCacheWorkerLoRAManager):
             raise RuntimeError(f"vLLM did not wrap these Hy4.1-flash LoRA targets: {missing}")
         for name, wrapper in manager.modules.items():
             if name.endswith(".mlp.routed_expert_up_proj"):
-                # B(Ax) commutes with the sum over ranks, as the base projection does.
-                wrapper.reduce_commutative = wrapper.base_layer.reduce_commutative
+                # Same state, so the MoE runner's reference to this wrapper stays valid.
+                wrapper.__class__ = LatentUpProjectionWithLoRA
         return model
 
     def _rlk_targets(self, request) -> list[LoraTarget]:
