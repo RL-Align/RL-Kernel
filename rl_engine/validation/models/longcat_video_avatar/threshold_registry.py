@@ -11,8 +11,8 @@ has its module name as the block, such as ``final_layer``. To add or change a li
 2. The maintainer reviews that PR. ``approve`` takes the link to the review and the digest that
    the review saw, and ``save`` stores the result. Held-out scores come in a later commit.
 3. A change needs ``propose(..., supersedes=entry)``, a new review, and a rerun of everything that
-   the entry graded. An approved entry does not load after an edit. A proposal does, but with
-   another digest than the PR shows.
+   the entry graded. An approved entry does not load after an edit of its values. A proposal
+   does, but with another digest than the PR shows.
 
 The digest is no signature. Whether the link is an approval, and whether a hand-edited file got a
 new digest, is for the review of the JSON file. IDs, digests and the names of stream and block are
