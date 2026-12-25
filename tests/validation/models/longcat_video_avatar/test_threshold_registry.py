@@ -23,15 +23,14 @@ from rl_engine.validation.models.longcat_video_avatar.threshold_registry import 
     within_fp32_reduction_tier,
 )
 
-PROFILE, FIXTURE, STREAM = "cuda-test", "ai2v-v1", "self_attn.output"
+PROFILE, FIXTURE, STREAM, BLOCK = "cuda-test", "ai2v-v1", "self_attn.output", "blocks.0"
 URL = "https://github.com/RL-Align/RL-Kernel/pull/1500#pullrequestreview-123"
 BF16, FP32 = torch.bfloat16, torch.float32
 BASE = (3.0, 4.0, 0.0, 0.0)
-BLOCKS = ("blocks.0", "blocks.47")
-# Two blocks with six inputs. The relative L2 is largest for SPREAD (0.5 / 5 = 0.1), the maximum
-# over the RMS for SINGLE (0.375 / 2.5 = 0.15), and neither is the first or the last point.
+# One block with six inputs. The relative L2 is largest for SPREAD (0.5 / 5 = 0.1), the maximum
+# over the RMS for SINGLE (0.375 / 2.5 = 0.15), and neither is the first or the last sample.
 SMALL, SPREAD, SINGLE = (0, 0, 0, 0.0625), (0.25,) * 4, (0, 0, 0, 0.375)
-ERRORS = [SMALL] * 3 + [SPREAD] + [SMALL] * 4 + [SINGLE] + [SMALL] * 3
+ERRORS = [SMALL, SMALL, SPREAD, SINGLE, SMALL, SMALL]
 RELATIVE_L2, MAX_OVER_RMS = 0.1, 0.15
 
 
@@ -52,19 +51,19 @@ def _fp32(error=(0,) * 4, *, run_id="fp32", check=None, **changes):
     return replace(run, fp32_check=check or Fp32RunCheck(run_id, _sha(7), True))
 
 
-def _samples(errors=ERRORS, *, dtype=BF16, repeat=(0,) * 4, blocks=BLOCKS):
+def _samples(errors=ERRORS, *, dtype=BF16, repeats=((0,) * 4,) * 6):
     samples = []
-    for i, error in enumerate(errors):
+    for i, (error, repeat) in enumerate(zip(errors, repeats)):
         where = {"case": "seed17", "sha": _sha(i)}
         official = _run("official-1", error, dtype=dtype, **where)
         again = _run("official-2", torch.tensor(error) + torch.tensor(repeat), dtype=dtype, **where)
-        block = blocks[i * len(blocks) // len(errors)]
-        samples.append((block, official, again, _fp32(run_id="fp32-cal", **where)))
+        samples.append((official, again, _fp32(run_id="fp32-cal", **where)))
     return samples
 
 
 def _proposed(samples=None, **options):
-    options = {"profile_id": PROFILE, "fixture_version": FIXTURE, "stream": STREAM, **options}
+    names = {"profile_id": PROFILE, "fixture_version": FIXTURE, "stream": STREAM, "block": BLOCK}
+    options = {**names, **options}
     return propose(_samples() if samples is None else samples, **options)
 
 
@@ -74,8 +73,8 @@ def _approved(entry=None):
 
 
 def _fp32_tier():
-    samples = _samples([(0,) * 4] * 6, dtype=FP32, blocks=["whisper"])
-    return _proposed(samples, stream="speech", tier="fp32_reduction")
+    samples = _samples([(0,) * 4] * 6, dtype=FP32)
+    return _proposed(samples, stream="speech", block="whisper", tier="fp32_reduction")
 
 
 def _grade(native, official=None, entries=None, **options):
@@ -84,7 +83,8 @@ def _grade(native, official=None, entries=None, **options):
         "profile_id": PROFILE,
         "fixture_version": FIXTURE,
         "stream": STREAM,
-        "boundary": "blocks.0/step3",
+        "block": BLOCK,
+        "boundary": "step3",
         **options,
     }
     return grade(entries, native, official or _run("official"), **options)
@@ -99,21 +99,20 @@ def test_schema_records_the_largest_differences():
     assert entry.measured_max_abs_over_rms == pytest.approx(MAX_OVER_RMS, rel=1e-12)
     assert entry.limits.relative_l2 == pytest.approx(0.2, rel=1e-12)
     assert entry.limits.max_abs_over_rms == pytest.approx(0.3, rel=1e-12)
-    assert {block: len(inputs) for block, inputs in entry.inputs.items()} == dict.fromkeys(
-        BLOCKS, 6
-    )
+    assert entry.inputs == tuple(_sha(i) for i in range(6))
     assert dict(entry.fp32_records) == {"fp32-cal": _sha(7)}
-    assert (entry.stream, entry.dtype) == (STREAM, "torch.bfloat16")
+    assert (entry.stream, entry.block, entry.dtype) == (STREAM, BLOCK, "torch.bfloat16")
     assert (entry.revision, entry.calibration_case_id, entry.approved) == (1, "seed17", False)
 
 
 def test_schema_records_the_repeat_variance():
-    # The last value of the repeat is 0.25 higher than in the first run. The smallest reference
-    # norm gives the largest ratio: sqrt(25 + 0.0625**2).
-    entry = _proposed(_samples(repeat=(0, 0, 0, 0.25)))
-    norm = math.sqrt(25 + 0.0625**2)
-    assert entry.repeat_relative_l2 == pytest.approx(0.25 / norm, rel=1e-12)
-    assert entry.repeat_max_abs_over_rms == pytest.approx(0.5 / norm, rel=1e-12)
+    # Neither maximum is at the first or the last sample, and each is at another one.
+    none = (0,) * 4
+    repeats = [none, none, (0.25,) * 4, (0, 0, 0, 0.25), none, none]
+    entry = _proposed(_samples(repeats=repeats))
+    spread, single = math.sqrt(3.25**2 + 4.25**2 + 2 * 0.25**2), math.sqrt(25 + 0.375**2)
+    assert entry.repeat_relative_l2 == pytest.approx(0.5 / spread, rel=1e-12)
+    assert entry.repeat_max_abs_over_rms == pytest.approx(0.5 / single, rel=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -135,11 +134,13 @@ def test_schema_records_the_repeat_variance():
         ({"repeat_relative_l2": 0.21}, "repeat"),
         ({"repeat_max_abs_over_rms": 0.31}, "repeat"),
         ({"tier": "fp32_reduction", "dtype": "torch.float32"}, "fp32_reduction"),
-        ({"inputs": {}}, "inputs"),
-        ({"inputs": {"b": [_sha(i) for i in range(5)]}}, "b: .*distinct"),
-        ({"inputs": {"b": [_sha(i) for i in (0, 1, 2, 3, 4, 4)]}}, "b: .*distinct"),
-        ({"inputs": {"b": ["x"] * 6}}, "SHA-256"),
-        ({"inputs": [1]}, "structure"),
+        ({"block": " "}, "block"),
+        ({"inputs": []}, "distinct"),
+        ({"inputs": [_sha(i) for i in range(5)]}, "distinct"),
+        ({"inputs": [_sha(i) for i in (0, 1, 2, 3, 4, 4)]}, "distinct"),
+        ({"inputs": ["x"] * 6}, "SHA-256"),
+        ({"inputs": {BLOCK: [_sha(i) for i in range(6)]}}, "SHA-256"),
+        ({"inputs": 1}, "structure"),
         ({"fp32_records": {}}, "fp32_records"),
         ({"fp32_records": {"fp32-cal": "x"}}, "SHA-256"),
         ({"approval_url": URL}, "approv"),
@@ -224,7 +225,7 @@ def test_schema_comparator_version_covers_its_constants():
     tier = load_contract()["judgments"]["forward_accuracy"]["by_op_class"]["reduction"]["float32"]
     assert registry.COMPARATOR_VERSION == "longcat-fixture-comparator-v1"
     assert fixture_comparators.RELATIVE_L2_EPS_V1 == 1e-12
-    assert (registry.LIMIT_FACTOR, registry.MIN_INPUTS_PER_BLOCK) == (2, 6)
+    assert (registry.LIMIT_FACTOR, registry.MIN_INPUTS) == (2, 6)
     assert (tier["atol"], tier["rtol"]) == (1e-4, 1e-4)
 
 
@@ -233,13 +234,13 @@ def test_schema_comparator_version_covers_its_constants():
 
 def test_calibration_needs_enough_consistent_samples():
     samples = _samples()
-    case = [replace(run, case_id="seed42") for run in samples[11][1:]]
+    case = tuple(replace(run, case_id="seed42") for run in samples[5])
     for wrong, reason in (
         ([], "one case and dtype"),
-        (samples[:11], "blocks.47: .*distinct"),
-        (samples[:11] + samples[10:11], "blocks.47: .*distinct"),
-        (samples[:11] + _samples(dtype=FP32)[11:], "one case and dtype"),
-        (samples[:11] + [("blocks.47", *case)], "one case and dtype"),
+        (samples[:5], "distinct"),
+        (samples[:5] + samples[4:5], "distinct"),
+        (samples[:5] + _samples(dtype=FP32)[5:], "one case and dtype"),
+        (samples[:5] + [case], "one case and dtype"),
     ):
         with pytest.raises(ValueError, match=reason):
             _proposed(wrong)
@@ -250,8 +251,8 @@ def test_calibration_tier_must_fit_the_measurements():
     entry, equal = _fp32_tier(), [(0,) * 4] * 6
     assert (entry.tier, entry.measured_relative_l2) == ("fp32_reduction", 0)
     with pytest.raises(ValueError, match="is zero"):
-        _proposed(_samples(equal * 2, dtype=FP32))
-    for samples in (_samples(dtype=FP32), _samples(equal * 2)):  # different, or not in FP32
+        _proposed(_samples(equal, dtype=FP32))
+    for samples in (_samples(dtype=FP32), _samples(equal)):  # different, or not in FP32
         with pytest.raises(ValueError, match="fp32_reduction"):
             _proposed(samples, tier="fp32_reduction")
 
@@ -259,23 +260,23 @@ def test_calibration_tier_must_fit_the_measurements():
 def test_calibration_rejects_an_official_run_that_is_all_wrong():
     for error in ((-3, -4, 0, 0), (3, 4, 0, 0)):  # all zeros, and twice the FP32 values
         with pytest.raises(ValueError, match="relative L2"):
-            _proposed(_samples([SMALL] * 11 + [error]))
+            _proposed(_samples([SMALL] * 5 + [error]))
 
 
 def test_calibration_with_an_all_zero_fp32_tensor():
-    *samples, (block, official, again, fp32) = _samples()
+    *samples, (official, again, fp32) = _samples()
     fp32 = replace(fp32, tensor=torch.zeros(4))
     for value in (0, 1e-20):
         tensor = torch.full((4,), value, dtype=BF16)
         runs = replace(official, tensor=tensor), replace(again, tensor=tensor)
         if value == 0:
-            assert _proposed([*samples, (block, *runs, fp32)]).limits == _proposed().limits
+            assert _proposed([*samples, (*runs, fp32)]).limits == _proposed().limits
         else:
             with pytest.raises(ValueError, match="all zeros"):
-                _proposed([*samples, (block, *runs, fp32)])
+                _proposed([*samples, (*runs, fp32)])
 
 
-@pytest.mark.parametrize("side", [1, 2, 3])
+@pytest.mark.parametrize("side", range(3))
 @pytest.mark.parametrize(
     "changes, reason",
     [
@@ -296,7 +297,7 @@ def test_calibration_runs_must_belong_together(side, changes, reason):
 
 def test_calibration_needs_three_runs():
     samples = _samples()
-    block, first, again, fp32 = samples[0]
+    first, again, fp32 = samples[0]
     renamed = [
         replace(fp32, run_id=name, fp32_check=Fp32RunCheck(name, _sha(7), True))
         for name in ("official-1", "official-2")
@@ -310,7 +311,7 @@ def test_calibration_needs_three_runs():
         ((first, again, replace(fp32, tensor=fp32.tensor.to(BF16))), "float32"),
     ):
         with pytest.raises(ValueError, match=reason):
-            _proposed([(block, *runs), *samples[1:]])
+            _proposed([runs, *samples[1:]])
 
 
 # Approval
@@ -360,7 +361,8 @@ def test_approval_needs_a_link_to_a_review(url):
         ("measured_max_abs_over_rms", 0.16),
         ("repeat_relative_l2", 0.01),
         ("repeat_max_abs_over_rms", 0.01),
-        ("inputs", {"blocks.0": [_sha(i) for i in range(6)]}),
+        ("block", "blocks.1"),
+        ("inputs", [_sha(i) for i in range(7)]),
         ("calibration_case_id", "seed1337"),
         ("fp32_records", {"c": _sha(8)}),
     ],
@@ -379,7 +381,7 @@ def test_approval_does_not_cover_an_edit(tmp_path, name, value):
 def test_approval_of_a_change_needs_a_new_revision(tmp_path):
     path = tmp_path / "thresholds.json"
     first = _approved()
-    changed = _samples([SMALL] * 11 + [SINGLE])
+    changed = _samples([SMALL] * 5 + [SINGLE])
     save([_proposed()], path)
     save([_proposed(changed)], path)  # nothing is approved yet
     save([_proposed()], path)
@@ -406,6 +408,8 @@ def test_approval_of_a_change_needs_a_new_revision(tmp_path):
     assert _grade(_run("native"), entries=load_registry([PROFILE], path))
     with pytest.raises(ValueError, match="supersede"):
         _proposed(stream="ffn.output", supersedes=first)
+    with pytest.raises(ValueError, match="supersede"):
+        _proposed(block="blocks.1", supersedes=first)
 
 
 # Rule 2
@@ -428,8 +432,29 @@ def test_rule_2_limits(error, relative, scaled, passed):
     assert (verdict.passed, bool(verdict)) == (passed, passed)
     assert verdict.native_vs_official.relative_l2 == pytest.approx(relative, rel=1e-12)
     assert verdict.native_vs_official.max_abs_over_rms == pytest.approx(scaled, rel=1e-12)
-    assert verdict.entry_id.endswith(f"{STREAM}/r1")
+    assert verdict.entry_id.endswith(f"{STREAM}/{BLOCK}/r1")
     assert (verdict.limits.approved, verdict.native_vs_fp32) == (True, None)
+
+
+def test_rule_2_each_block_has_its_own_limit(tmp_path):
+    """The last block of the official code is 20 % away from FP32, the first one 1.25 %."""
+    path, far = tmp_path / "thresholds.json", (0, 0, 0, 1.0)
+    first, last = _proposed(_samples([SMALL] * 6)), _proposed(
+        _samples([far] * 6), block="blocks.47"
+    )
+    save([_approved(first), _approved(last)], path)
+    entries = load_registry([PROFILE], path)
+    assert first.limits.relative_l2 == pytest.approx(0.025, rel=1e-12)
+    assert last.limits.relative_l2 == pytest.approx(0.4, rel=1e-12)
+    official = _run("official")
+    for factor in (1.1, 0.75):  # 10 % too large, and 25 % too small
+        native = _run("native", tensor=(factor * official.tensor.float()).to(BF16))
+        verdict = _grade(native, official, entries)
+        assert not verdict and verdict.reason.startswith(f"{STREAM}/{BLOCK}/step3")
+        assert verdict.native_vs_official.boundary == f"{BLOCK}/step3"
+        assert _grade(native, official, entries, block="blocks.47")
+        with pytest.raises(ValueError, match="there is no threshold"):
+            _grade(native, official, entries, block="blocks.5")
 
 
 def _error(first=0.0, last=0.0):
@@ -523,7 +548,7 @@ def test_rule_2_all_zeros():
 
 
 def test_rule_2_fp32_tier_where_the_official_code_runs_in_fp32():
-    entries, options = [_approved(_fp32_tier())], {"stream": "speech"}
+    entries, options = [_approved(_fp32_tier())], {"stream": "speech", "block": "whisper"}
     official = _run("official", dtype=FP32)
     # An RMS of 2.5 scales the absolute part: 2.5e-4 at a value of zero.
     for error, passed in ((2.4e-4, True), (2.6e-4, False), (-2.6e-4, False)):
@@ -547,6 +572,8 @@ def test_grade_needs_an_approved_entry():
         ([entry], {"profile_id": "other"}),
         ([entry], {"fixture_version": "v2"}),
         ([entry], {"stream": "ffn.output"}),
+        ([entry], {"block": "blocks.1"}),
+        ([_approved(_proposed(block="blocks.47"))], {}),
         ([_approved(replace(_proposed(), comparator_version="v0"))], {}),
     ):
         with pytest.raises(ValueError, match="there is no threshold"):
@@ -561,7 +588,7 @@ def test_grade_needs_an_approved_entry():
         ({}, {"input_sha256": _sha(998)}, "input_sha256"),
         ({}, {"case_id": "seed1337"}, "case_id"),
         ({"case_id": "seed17"}, {"case_id": "seed17"}, "calibration"),
-        ({"input_sha256": _sha(8)}, {"input_sha256": _sha(8)}, "calibration"),
+        ({"input_sha256": _sha(4)}, {"input_sha256": _sha(4)}, "calibration"),
         ({}, {"tensor": _values(dtype=FP32)}, "dtype"),
         ({"tensor": _values(dtype=FP32)}, {}, "dtype"),
         ({"tensor": _values(dtype=FP32)}, {"tensor": _values(dtype=FP32)}, "dtype"),

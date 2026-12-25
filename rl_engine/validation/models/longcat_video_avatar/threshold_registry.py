@@ -2,8 +2,9 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Approved limits against the official code (RFC #1210 row 08, section 3, rules 2, 3, 5 and 6).
 
-``thresholds.json`` holds one entry per profile, fixture version, comparator version and stream.
-A stream is one tensor name, such as one LoRA factor's gradient. To add or change a limit:
+``thresholds.json`` holds one entry per profile, fixture version, comparator version, stream and
+block. A stream is one tensor name, such as one LoRA factor's gradient. A tensor outside the blocks
+has its module name as the block, such as ``final_layer``. To add or change a limit:
 
 1. The calibration row opens a PR with the entry from ``propose`` and shows its
    ``values_sha256`` in the PR text. The entry cannot grade anything yet.
@@ -43,8 +44,8 @@ THRESHOLDS_PATH = Path(__file__).with_name("thresholds.json")
 # Raise it with any change to measure_fixture, LIMIT_FACTOR or the FP32 reduction tier.
 COMPARATOR_VERSION = "longcat-fixture-comparator-v1"
 LIMIT_FACTOR = 2.0
-MIN_INPUTS_PER_BLOCK = 6
-KEY = ("profile_id", "fixture_version", "comparator_version", "stream")
+MIN_INPUTS = 6
+KEY = ("profile_id", "fixture_version", "comparator_version", "stream", "block")
 DTYPES = ("torch.bfloat16", "torch.float16", "torch.float32")
 REVIEW_URL = r"https://github\.com/RL-Align/RL-Kernel/pull/[0-9]+#pullrequestreview-[0-9]+"
 
@@ -94,17 +95,18 @@ class RunTensor:
 
 @dataclass(frozen=True)
 class ThresholdEntry(SerializableModel):
-    """The largest differences of a calibration. The limits are ``LIMIT_FACTOR`` times them.
+    """The largest differences of one stream in one block, times ``LIMIT_FACTOR`` its limits.
 
     ``measured_*`` compares the official run with its FP32 run, ``repeat_*`` two official runs.
     The tier ``"fp32_reduction"`` is for code that already runs in FP32, where both are zero.
-    ``inputs`` lists the input digests of each block, ``fp32_records`` the record of each FP32 run.
+    ``inputs`` holds the input digests, ``fp32_records`` the record digest of each FP32 run.
     """
 
     profile_id: str
     fixture_version: str
     comparator_version: str
     stream: str
+    block: str
     dtype: str
     revision: int
     tier: str
@@ -112,7 +114,7 @@ class ThresholdEntry(SerializableModel):
     measured_max_abs_over_rms: float
     repeat_relative_l2: float
     repeat_max_abs_over_rms: float
-    inputs: Mapping[str, Sequence[str]]
+    inputs: Sequence[str]
     fp32_records: Mapping[str, str]
     calibration_case_id: str
     approval_url: str | None = None
@@ -122,16 +124,13 @@ class ThresholdEntry(SerializableModel):
         _require_text(self, *KEY, "calibration_case_id")
         _require(self.dtype in DTYPES, f"unsupported dtype {self.dtype!r}")
         _require(type(self.revision) is int and self.revision > 0, "expected a positive revision")
-        for name in ("inputs", "fp32_records"):
-            _require(bool(getattr(self, name)), f"{name}: expected at least one item")
-            object.__setattr__(self, name, _freeze_mapping(dict(getattr(self, name))))
-        for digest in self.fp32_records.values():
+        _require(bool(self.fp32_records), "fp32_records: expected at least one run")
+        object.__setattr__(self, "fp32_records", _freeze_mapping(dict(self.fp32_records)))
+        object.__setattr__(self, "inputs", tuple(self.inputs))
+        for digest in (*self.inputs, *self.fp32_records.values()):
             _check_digest(digest)
-        for block, digests in self.inputs.items():
-            for digest in digests:
-                _check_digest(digest)
-            enough = len(set(digests)) == len(digests) >= MIN_INPUTS_PER_BLOCK
-            _require(enough, f"{block}: expected {MIN_INPUTS_PER_BLOCK} or more distinct inputs")
+        enough = len(set(self.inputs)) == len(self.inputs) >= MIN_INPUTS
+        _require(enough, f"{self.entry_id}: expected {MIN_INPUTS} or more distinct inputs")
         self._check_metric("relative_l2")
         self._check_metric("max_abs_over_rms")
         self.limits  # FixtureLimits refuses Inf and a relative L2 limit of 1 or more
@@ -227,40 +226,42 @@ def _measure(ours: RunTensor, theirs: RunTensor, stream: str, boundary: str) -> 
 
 
 def propose(
-    samples: Iterable[tuple[str, RunTensor, RunTensor, RunTensor]],
+    samples: Iterable[tuple[RunTensor, RunTensor, RunTensor]],
     *,
     profile_id: str,
     fixture_version: str,
     stream: str,
+    block: str,
     tier: str = "measured",
     supersedes: ThresholdEntry | None = None,
 ) -> ThresholdEntry:
-    """Measure one stream and return its entry, which grades nothing before its approval.
+    """Measure one stream of one block. The entry grades nothing before its approval.
 
-    Each sample is ``(block, official, repeat, fp32)`` for one input. A generator that loads one
+    Each sample is ``(official, repeat, fp32)`` for one input. A generator that loads one
     sample at a time keeps the memory small.
     """
-    inputs: dict[str, list[str]] = {}
+    label, inputs = f"{stream}/{block}", []
     records, cases, dtypes = {}, set(), set()
     distances, repeats = [], []
-    for block, official, repeat, fp32 in samples:
-        _check_runs(f"{stream}/{block}", official, repeat, fp32)
+    for official, repeat, fp32 in samples:
+        _check_runs(label, official, repeat, fp32)
         distance = _measure(official, fp32, stream, block)
         zeros = distance.max_abs_over_rms is not None or distance.max_abs == 0
-        _require(zeros, f"{stream}/{block}: FP32 gives all zeros, the official run does not")
+        _require(zeros, f"{label}: FP32 gives all zeros, the official run does not")
         distances.append(distance)
         repeats.append(_measure(repeat, official, stream, block))
-        inputs.setdefault(block, []).append(official.input_sha256)
+        inputs.append(official.input_sha256)
         cases.add(official.case_id)
         dtypes.add(str(official.tensor.dtype))
         if fp32.fp32_check is not None:
             records[fp32.run_id] = fp32.fp32_check.record_sha256
-    _require(len(cases) == len(dtypes) == 1, f"{stream}: expected samples of one case and dtype")
+    _require(len(cases) == len(dtypes) == 1, f"{label}: expected samples of one case and dtype")
     entry = ThresholdEntry(
         profile_id=profile_id,
         fixture_version=fixture_version,
         comparator_version=COMPARATOR_VERSION,
         stream=stream,
+        block=block,
         dtype=dtypes.pop(),
         revision=1 if supersedes is None else supersedes.revision + 1,
         tier=tier,
@@ -335,24 +336,28 @@ def grade(
     profile_id: str,
     fixture_version: str,
     stream: str,
+    block: str,
     boundary: str,
     fp32: RunTensor | None = None,
 ) -> Verdict:
     """Grade a native tensor against the official one on the same held-out input (rule 2).
+
+    ``boundary`` is a free label for the report, such as the step.
 
     A tensor over its limit still passes if it is at least as close to ``fp32``, the official
     code's FP32 run, as the official tensor is, in both metrics, and the official relative L2 is
     below 1. Wrong values give a failed verdict. A comparison that means nothing, for example
     without an approved entry, raises a ``ValueError``.
     """
-    key = (profile_id, fixture_version, COMPARATOR_VERSION, stream)
-    entry, label = _by_key(entries).get(key), f"{stream}/{boundary}"
+    key = (profile_id, fixture_version, COMPARATOR_VERSION, stream, block)
+    entry, boundary = _by_key(entries).get(key), f"{block}/{boundary}"
+    label = f"{stream}/{boundary}"
     if entry is None:
         raise ValueError(f"there is no threshold for {key}")
     _require(entry.approved, f"{entry.entry_id} is only proposed")
     _check_runs(label, native, official, fp32)
     seen = native.case_id == entry.calibration_case_id
-    seen = seen or any(native.input_sha256 in digests for digests in entry.inputs.values())
+    seen = seen or native.input_sha256 in entry.inputs
     _require(not seen, f"{label}: a calibration input is not graded against its own limit")
     dtype = str(official.tensor.dtype)
     _require(dtype == entry.dtype, f"{label}: dtype {dtype}, but the limit is for {entry.dtype}")
