@@ -217,3 +217,20 @@ def test_ncdhw_layout_and_batch_invariance() -> None:
 
     assert torch.equal(_bits(yf[2:3].detach()), _bits(y1.detach()))
     assert torch.equal(_bits(xf.grad[2:3]), _bits(x1.grad))
+
+
+def test_output_token_order_three_distinct_axes_negative_controls() -> None:
+    """Output token order must be (F', H', W'); swapping any two axes fails."""
+    _require_cuda()
+    # F'=3, H'=5, W'=7 -> input (F=3, H=10, W=14): all three output axes differ.
+    f_out, h_out, w_out = 3, 5, 7
+    x, w, b, _ = _make_inputs(16, 1536, f_out, h_out * 2, w_out * 2, batch=2, seed=919)
+    y_ref = wan_patch_embed_reference_fp32(x, w, b, output_layout="tokens")
+    y_good = wpe.wan_patch_embed(x, w, b, output_layout="tokens")
+    torch.testing.assert_close(y_good.float(), y_ref, **WS1_RED_BF16)
+
+    y_5d = y_good.reshape(2, f_out, h_out, w_out, 1536)
+    for perm in ((0, 2, 1, 3, 4), (0, 1, 3, 2, 4), (0, 3, 2, 1, 4)):
+        y_swapped = y_5d.permute(*perm).contiguous().reshape(2, f_out * h_out * w_out, 1536)
+        with pytest.raises(AssertionError):
+            torch.testing.assert_close(y_swapped.float(), y_ref, **WS1_RED_BF16)
