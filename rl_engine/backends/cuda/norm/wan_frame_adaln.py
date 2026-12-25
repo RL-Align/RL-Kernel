@@ -97,7 +97,7 @@ def wan_frame_timestep_condition(
     if resolved_out not in (torch.bfloat16, torch.float32):
         raise TypeError(f"out_dtype must be bfloat16 or float32, got {resolved_out}")
     sinus = _sinusoid_fp32_unchecked(timesteps)
-    h1 = _det_frame_linear_fp32(sinus.to(w1.dtype), w1, b1)
+    h1 = _det_frame_linear_fp32(sinus, w1, b1)
     temb_f32 = _det_frame_linear_fp32(h1, w2, b2, apply_silu_in=True)
     tp_f32 = _det_frame_linear_fp32(temb_f32, tp_w, tp_b, apply_silu_in=True)
     return temb_f32.to(resolved_out), tp_f32.view(b, f, 6, temb_f32.shape[-1]).to(resolved_out)
@@ -166,7 +166,10 @@ class _WanFrameAdaLNFn(torch.autograd.Function):
                 )
         record_backward(
             "wan_frame_adaln_modulate",
-            kernel_id="rl_engine.backends.shared.triton.norm.wan_frame_adaln._frame_adaln_bwd_rows_kernel",
+            kernel_id=(
+                "rl_engine.backends.shared.triton.norm.wan_frame_adaln"
+                "._frame_adaln_bwd_rows_kernel"
+            ),
             impl="per_frame_fixed_tree_chunk_fold",
             family="triton",
         )
@@ -203,7 +206,10 @@ class _WanFrameGatedResidualFn(torch.autograd.Function):
         )
         record_backward(
             "wan_frame_gated_residual",
-            kernel_id="rl_engine.backends.shared.triton.norm.wan_frame_adaln._frame_gated_residual_dgate_stage1_kernel",
+            kernel_id=(
+                "rl_engine.backends.shared.triton.norm.wan_frame_adaln"
+                "._frame_gated_residual_dgate_stage1_kernel"
+            ),
             impl="per_frame_2stage_chunk_dgate",
             family="triton",
         )
@@ -255,7 +261,10 @@ class _WanFrameFinalAdaLNFn(torch.autograd.Function):
                 )
         record_backward(
             "wan_frame_final_adaln_norm",
-            kernel_id="rl_engine.backends.shared.triton.norm.wan_frame_adaln._frame_final_adaln_bwd_rows_kernel",
+            kernel_id=(
+                "rl_engine.backends.shared.triton.norm.wan_frame_adaln"
+                "._frame_final_adaln_bwd_rows_kernel"
+            ),
             impl="per_frame_fixed_tree_bf16_mod_fold",
             family="triton",
         )

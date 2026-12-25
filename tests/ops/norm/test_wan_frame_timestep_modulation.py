@@ -168,3 +168,60 @@ def test_clean_pass_timestep_zero_and_negative_control() -> None:
         torch.testing.assert_close(y_wrong.float(), y_clean.float(), **WS1_EW_BF16)
     assert (y_wrong.float() - y_clean.float()).abs().max().item() >= 10.0 * WS1_EW_BF16["atol"]
     assert not torch.equal(_bits(g_wrong), _bits(g_clean))
+
+
+def test_distinct_timesteps_per_frame_catches_wrong_frame_index() -> None:
+    """Every frame in a chunk carries a distinct timestep so frame-index bugs fail."""
+    _require_cuda()
+    gen = torch.Generator(device="cuda").manual_seed(135405)
+    b, f, p, h = 2, 3, 256, 1536
+    w1 = torch.randn((h, WAN_FREQ_DIM), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.05
+    b1 = torch.randn((h,), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((h, h), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.02
+    b2 = torch.randn((h,), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.05
+    tp_w = torch.randn((6 * h, h), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.02
+    tp_b = torch.randn((6 * h,), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.05
+
+    ts_distinct = torch.tensor(
+        [[0.0, 250.0, 750.0], [100.0, 500.0, 950.0]], device="cuda", dtype=torch.float32
+    )
+    temb_ref, tp_ref = wan_frame_timestep_condition_reference_fp32(
+        ts_distinct, w1, b1, w2, b2, tp_w, tp_b
+    )
+    temb_got, tp_got = wfa.wan_frame_timestep_condition(
+        ts_distinct, w1, b1, w2, b2, tp_w, tp_b, out_dtype=torch.float32
+    )
+    torch.testing.assert_close(temb_got, temb_ref, **WS1_RED_FP32)
+    torch.testing.assert_close(tp_got, tp_ref, **WS1_RED_FP32)
+
+    x = torch.randn((b, f * p, h), generator=gen, device="cuda", dtype=torch.bfloat16)
+    res = torch.randn((b, f * p, h), generator=gen, device="cuda", dtype=torch.bfloat16)
+    tbl = torch.randn((1, 6, h), generator=gen, device="cuda", dtype=torch.float32) * 0.25
+    tbl_f = torch.randn((1, 2, h), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.25
+
+    y_ref, g_ref = wan_frame_adaln_modulate_reference_fp32(x, tp_got, tbl, num_frames=f)
+    y_got, g_got = wfa.wan_frame_adaln_modulate(x, tp_got, tbl, num_frames=f)
+    gr_got = wfa.wan_frame_gated_residual(res, y_got, g_got, num_frames=f)
+    fn_got = wfa.wan_frame_final_adaln_norm(
+        gr_got, temb_got.to(torch.bfloat16), tbl_f, num_frames=f
+    )
+    torch.testing.assert_close(y_got.float(), y_ref, **WS1_EW_BF16)
+    torch.testing.assert_close(g_got, g_ref, **WS1_EW_FP32)
+    torch.testing.assert_close(
+        gr_got.float(),
+        wan_frame_gated_residual_reference_fp32(res, y_got, g_got, num_frames=f),
+        **WS1_EW_BF16,
+    )
+    torch.testing.assert_close(
+        fn_got.float(),
+        wan_frame_final_adaln_norm_reference_fp32(
+            gr_got, temb_got.to(torch.bfloat16), tbl_f, num_frames=f
+        ),
+        **WS1_EW_BF16,
+    )
+
+    # Swapping frame indices (0 <-> 2) must fail clearly against unswapped reference.
+    tp_swapped = tp_got[:, [2, 1, 0]].contiguous()
+    y_swapped, _ = wfa.wan_frame_adaln_modulate(x, tp_swapped, tbl, num_frames=f)
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(y_swapped.float(), y_ref, **WS1_EW_BF16)
