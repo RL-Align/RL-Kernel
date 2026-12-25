@@ -11,12 +11,12 @@ from dataclasses import dataclass
 
 import torch
 
+from rl_engine.models.longcat_video_avatar.schedule_phase_plan import PHASES
 from rl_engine.validation.cross_config._execution import canonical_fingerprint
 from rl_engine.validation.cross_config._json import strict_json_loads
 from rl_engine.validation.cross_config.schema import SerializableModel
 
 SCHEMA = "longcat-video-avatar-1.6.ai2v.v1"
-PHASES = ("dmd",) * 4 + ("opsd",) * 4
 INPUTS = (
     "initial_rng_state",
     "initial_latents",
