@@ -239,6 +239,7 @@ def test_plugin_writes_readback_only_in_model_loading_worker(
     monkeypatch.setattr(sampling_support, "install_capture", lambda: None)
     for name in (
         "_install_flash_attn_ops_compatibility",
+        "_allow_vllm_parameters_on_eager_fast_path",
         "_patch_qwen3_strict_model",
         "_patch_rocm_weight_cache_refresh",
         "_patch_qwen3_layer_alignment_diagnostics",

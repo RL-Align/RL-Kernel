@@ -308,11 +308,19 @@ def _chunked_local_linear_logp_stats(
     return local_max, local_sum, local_target_logit, owner_count
 
 
+def _native_tp_all_gather(tensor: torch.Tensor, tp_group: Any, world_size: int) -> torch.Tensor:
+    dist = _require_distributed_initialized()
+    chunks = [torch.empty_like(tensor) for _ in range(world_size)]
+    dist.all_gather(chunks, tensor, group=tp_group)
+    return torch.stack(chunks, dim=0)
+
+
 def _merge_tp_local_logp(
     local_lse: torch.Tensor,
     local_target_logit: torch.Tensor,
     *,
     tp_group: Any,
+    deterministic_collectives: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge one or more contiguous vocab summaries in global vocab order.
 
@@ -345,6 +353,8 @@ def _merge_tp_local_logp(
     local_stats = torch.stack((local_lse_summaries, local_target_summaries), dim=0).contiguous()
     if world_size <= 1:
         gathered = local_stats.unsqueeze(0)
+    elif not deterministic_collectives:
+        gathered = _native_tp_all_gather(local_stats, tp_group, world_size)
     elif local_stats.is_cuda:
         collective = collective_for_group(
             tp_group,

@@ -70,41 +70,40 @@ def _restore_rope(out_2d: Tensor, x: Tensor, positions: Tensor) -> Tensor:
     return out_2d.reshape(heads, batch, seq, dim).permute(1, 0, 2, 3).contiguous()
 
 
-class _RoPEFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: Tensor, positions: Tensor, theta: float) -> Tensor:
-        x_2d, cos, sin = _rope_table(x, positions, theta)
-        ctx.save_for_backward(cos, sin)
-        ctx.x_shape = tuple(x.shape)
-        ctx.pos_dim = positions.dim()
-        out_2d = _rope_apply(x_2d, cos, sin, 1.0)
-        return _restore_rope(out_2d, x, positions)
+@torch.library.custom_op("rl_kernel::rope_apply_sm90", mutates_args=())
+def _rope_apply_sm90(x: Tensor, cos: Tensor, sin: Tensor, direction: float) -> Tensor:
+    # Keep the extension call opaque to Dynamo and Inductor.
+    return _C.rope_apply_sm90(x, cos, sin, direction)
 
-    @staticmethod
-    def backward(ctx, grad_out: Tensor):
-        cos, sin = ctx.saved_tensors
-        grad_x = None
-        if ctx.needs_input_grad[0]:
-            if ctx.pos_dim == 2 and len(ctx.x_shape) == 4:
-                g_2d = grad_out.permute(1, 0, 2, 3).contiguous().reshape(-1, ctx.x_shape[-1])
-                out_2d = _rope_apply(g_2d, cos, sin, -1.0)
-                heads, batch, seq, dim = (
-                    ctx.x_shape[1],
-                    ctx.x_shape[0],
-                    ctx.x_shape[2],
-                    ctx.x_shape[3],
-                )
-                grad_x = out_2d.reshape(heads, batch, seq, dim).permute(1, 0, 2, 3).contiguous()
-            else:
-                g_2d = grad_out.contiguous().reshape(-1, grad_out.shape[-1])
-                grad_x = _rope_apply(g_2d, cos, sin, -1.0).reshape(grad_out.shape)
-        return grad_x, None, None
+
+@_rope_apply_sm90.register_fake
+def _rope_apply_sm90_fake(x: Tensor, cos: Tensor, sin: Tensor, direction: float) -> Tensor:
+    return torch.empty_like(x)
 
 
 def _rope_apply(x: Tensor, cos: Tensor, sin: Tensor, sin_sign: float) -> Tensor:
     if torch.version.hip is not None:
         return _C.deterministic_rope_apply_rocm(x, cos, sin, sin_sign)
-    return _C.rope_apply_sm90(x, cos, sin, sin_sign)
+    return _rope_apply_sm90(x, cos, sin, sin_sign)
+
+
+class _RoPEFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+        ctx.save_for_backward(cos, sin)
+        return _rope_apply(x, cos, sin, 1.0)
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor):
+        cos, sin = ctx.saved_tensors
+        return _rope_apply(grad_out.contiguous(), cos, sin, -1.0), None, None
+
+
+def _rotate_positions(x: Tensor, positions: Tensor, theta: float) -> Tensor:
+    # Leave the layout operations in autograd so both table sources share
+    # the same inverse rotation, including the batched head permutation.
+    rows, cos, sin = _rope_table(x, positions, theta)
+    return _restore_rope(_RoPEFunction.apply(rows, cos, sin), x, positions)
 
 
 def _is_hopper(device: torch.device) -> bool:
@@ -136,6 +135,28 @@ class RoPESM90Op:
         return self.forward(x, positions, theta=theta)
 
     def forward(self, x: Tensor, positions: Tensor, *, theta: float = 1_000_000.0) -> Tensor:
+        self._check_device(x)
+        return _rotate_positions(x, positions, theta)
+
+    def forward_from_freqs(self, x: Tensor, angles: Tensor) -> Tensor:
+        """Use supplied FP32 NeoX angles [tokens, D/2] for [heads, tokens, D]."""
+        self._check_device(x)
+        if (
+            x.ndim != 3
+            or x.numel() == 0
+            or x.shape[-1] % 2
+            or angles.shape != (x.shape[1], x.shape[2] // 2)
+            or angles.device != x.device
+            or angles.dtype != torch.float32
+            or angles.requires_grad
+        ):
+            raise ValueError("expected one fixed FP32 half-width angle row per token")
+        rows = x.contiguous().view(-1, x.shape[-1])
+        angles = angles.contiguous()
+        return _RoPEFunction.apply(rows, angles.cos(), angles.sin()).view_as(x)
+
+    @staticmethod
+    def _check_device(x: Tensor) -> None:
         if x.device.type != "cuda":
             raise RuntimeError(f"RoPESM90Op requires a CUDA tensor, got device '{x.device}'.")
         if not _is_hopper(x.device):
@@ -143,7 +164,6 @@ class RoPESM90Op:
                 "RoPESM90Op requires Hopper (SM90) CUDA; "
                 f"got compute capability {torch.cuda.get_device_capability(x.device)}"
             )
-        return _RoPEFunction.apply(x, positions, theta)
 
 
 class RocmDeterministicRoPEOp:
@@ -169,7 +189,7 @@ class RocmDeterministicRoPEOp:
             raise RuntimeError("ROCm deterministic RoPE requires a GPU tensor")
         if x.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("ROCm deterministic RoPE requires FP16 or BF16")
-        return _RoPEFunction.apply(x, positions, theta)
+        return _rotate_positions(x, positions, theta)
 
 
 __all__ = ["RoPESM90Op", "RocmDeterministicRoPEOp"]
