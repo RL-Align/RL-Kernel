@@ -13,7 +13,8 @@ FP32, everything but the timesteps stays in FP32, for reference runs. An outer a
 forward changes nothing; the backward must run outside of it, as PyTorch asks.
 
 Outputs have equal bits only between calls with the same batch size, frames, tokens per frame and
-number of text tokens, padding included, as in the pinned code.
+number of text tokens, padding included, and with the same memory layout of the inputs, as in the
+pinned code.
 
 Tested at the WS1 tiers, *reduction* unless noted: in FP32, the embedding, the final layer on an
 FP32 state and its last linear, with the angles and waves *elementwise*; in BF16, the output and

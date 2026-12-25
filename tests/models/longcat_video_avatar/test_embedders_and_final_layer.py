@@ -399,7 +399,7 @@ def test_pinned_model_has_these_bits(device, case):
 
     tokens = height * columns // 4 * frames
     state = draw(80, batch, tokens, width, dtype=BF16).to(device, dtype).requires_grad_()
-    # A transposed view: the memory layout of the text may not matter.
+    # A transposed view has other bits than a contiguous text, and the same ones in both codes.
     text = draw(81, batch, 1, channels, words, dtype=BF16).to(device, dtype).mT.requires_grad_()
     mask = (torch.arange(words) < torch.tensor([[words // 3], [words - 3]])[:batch]).long()
     mask = mask.to(device)
