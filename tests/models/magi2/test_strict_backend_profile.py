@@ -1192,6 +1192,8 @@ def test_torch_runtime_readback_provider_live_gpu() -> None:
             actual_backend_id=r.requested_backend_id,
             requested_dtype=r.requested_dtype,
             actual_dtype=r.requested_dtype,
+            input_dtype=r.input_dtype,
+            compute_dtype=r.compute_dtype,
         )
         for r in reqs
     }
