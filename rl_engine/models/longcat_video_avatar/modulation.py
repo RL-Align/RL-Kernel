@@ -6,18 +6,22 @@ Ported from LongCat-Video at 58eb336edc5c: ``modulate_fp32`` and ``LayerNorm_FP3
 ``modules/blocks.py``, and the AdaLN values and gates of ``LongCatAvatarSingleStreamBlock``.
 
 The checkpoint and the state are BF16. The AdaLN linear, the norm, its modulation and the gated sum
-run in FP32, and each result is rounded once to the dtype of the state. An outer autocast around
-the forward changes nothing; the backward must run outside of it, as PyTorch asks. With a state in
-FP32, the functions return the value before that rounding. That value and its gradients are tested
-at the FP32 WS1 tier: *reduction* for the AdaLN values, the modulation and the gradient of the
-gate, *elementwise* for the rest of the gated sum.
+run in FP32. The AdaLN values stay FP32; ``modulate`` and ``gated_residual`` round their result once
+to the dtype of the state. An outer autocast around the forward changes nothing; the backward must
+run outside of it, as PyTorch asks.
+
+With a state in FP32, both functions return the value before that rounding. That value, the AdaLN
+values and their gradients are tested at the FP32 WS1 tier, with two random samples of four frames
+at width 128 and a state RMS near 1: *reduction* for the AdaLN values, the modulation and the
+gradient of the gate, *elementwise* for the rest of the gated sum.
 
 Outputs have equal bits only between calls with the same batch size, frames and tokens per frame,
-as in the pinned code.
+as in the pinned code. The bits of the AdaLN values can also depend on the memory layout of the
+embedding, such as a transposed view.
 
-Not checked here, because the shapes are the same: values of another sublayer or timestep, shift
-and scale exchanged, and tokens that are not in frame order. The transformer block that calls these
-functions has to be compared with the pinned one.
+Not checked here: NaN, and what has the right shape, namely values of another sublayer or timestep,
+shift and scale exchanged, and tokens that are not in frame order. The transformer block that calls
+these functions has to be compared with the pinned one.
 """
 
 import torch
@@ -28,11 +32,12 @@ _DTYPES = (torch.bfloat16, torch.float32)
 
 
 class FP32Linear(nn.Linear):
-    """A linear that widens its input and weights in the call. The output is FP32."""
+    """A linear that widens its BF16 or FP32 input and parameters in the call, with FP32 output."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.dtype not in _DTYPES:
-            raise ValueError(f"expected a BF16 or FP32 input, got {x.dtype}")
+        for name, z in (("input", x), ("weight", self.weight), ("bias", self.bias)):
+            if z is not None and z.dtype not in _DTYPES:
+                raise ValueError(f"expected a BF16 or FP32 {name}, got {z.dtype}")
         with torch.autocast(x.device.type, enabled=False):
             bias = None if self.bias is None else self.bias.float()
             return F.linear(x.float(), self.weight.float(), bias)

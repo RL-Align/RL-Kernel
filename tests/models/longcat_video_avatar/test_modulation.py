@@ -328,6 +328,10 @@ def test_wrong_inputs_are_refused():
     refused("timestep embedding", layer, t.to(BF16))  # an FSDP input cast makes one
     refused("timestep embedding", layer, t[0])
     refused("BF16 or FP32 input", layer[1], t.half())
+    for dtype in (torch.float16, FP64, torch.int8):  # a cast to FP32 would hide them
+        for name, parameter in layer[1].state_dict().items():
+            wrong = {name: parameter.to(dtype)}
+            refused(f"FP32 {name}", torch.func.functional_call, layer[1], wrong, (t,))
 
     def modulated(x, value, frames):
         modulate(x, value, value, frames=frames)
