@@ -2,9 +2,9 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Hy4.1-flash latent projections and the shared-expert merge (RFC #1408 row 17a).
 
-Contract tests run on the CPU golden and, on SM90 or SM100, on the CUDA kernel. The kernel's
-accumulation order inside a tile belongs to the hardware, so it is compared with an FP64 oracle
-under the FP32 summation bound, and byte for byte only with itself. Synthetic inputs at the
+Contract tests run on the CPU golden and, on SM90 or SM100, on the CUDA operators. The order of
+a cuBLAS sum is not documented, so it is compared with an FP64 oracle under the FP32 summation
+bound, and byte for byte only with itself. Synthetic inputs at the
 released widths, 3072 and 1536.
 """
 
@@ -36,31 +36,27 @@ def _few_threads():
 def _cuda_ready() -> bool:
     if not torch.cuda.is_available() or torch.version.hip is not None:
         return False
-    try:
-        import triton  # noqa: F401
-    except ImportError:
-        return False
     return torch.cuda.get_device_capability()[0] in (9, 10)
 
 
-needs_cuda = pytest.mark.skipif(not _cuda_ready(), reason="needs Triton and an SM90 or SM100 GPU")
+needs_cuda = pytest.mark.skipif(not _cuda_ready(), reason="needs an SM90 or SM100 GPU")
+
+
+OPS = ("gemm", "down_proj", "up_proj", "up_backward", "down_backward", "weight_grad")
+
+
+@pytest.fixture
+def ops_cuda():
+    from rl_engine.kernels.ops.cuda.moe import hy41_latent_proj as cuda
+
+    return SimpleNamespace(device="cuda", **{n: getattr(cuda, f"{n}_cuda") for n in OPS})
 
 
 @pytest.fixture(params=["golden", pytest.param("cuda", marks=needs_cuda)])
 def ops(request):
-    names = ("gemm", "down_proj", "up_proj", "up_backward", "down_backward", "weight_grad")
     if request.param == "golden":
-        return SimpleNamespace(device="cpu", **{n: getattr(golden, n) for n in names})
-    from rl_engine.kernels.ops.cuda.moe import hy41_latent_proj as cuda
-
-    return SimpleNamespace(device="cuda", **{n: getattr(cuda, f"{n}_cuda") for n in names})
-
-
-@pytest.fixture
-def cuda_ops():
-    from rl_engine.kernels.ops.cuda.moe import hy41_latent_proj as cuda
-
-    return cuda
+        return SimpleNamespace(device="cpu", **{n: getattr(golden, n) for n in OPS})
+    return request.getfixturevalue("ops_cuda")
 
 
 def _randn(shape, seed, device="cpu", dtype=BF16, std=1.0):
@@ -340,70 +336,80 @@ def test_other_dtypes_are_rejected(ops):
         ops.up_proj(i.routed, i.up, i.shared, torch.float16)
 
 
-def test_cuda_entry_rejects_cpu_tensors(cuda_ops):
-    """No silent fallback to the golden or to cuBLAS."""
+def test_cuda_entry_rejects_cpu_tensors(ops_cuda):
+    """No silent fallback to the golden."""
     i = _inputs("cpu", 2)
     with pytest.raises(RuntimeError, match="need"):
-        cuda_ops.down_proj_cuda(i.x, i.down)
+        ops_cuda.down_proj(i.x, i.down)
 
 
 # --- CUDA only ------------------------------------------------------------------------------
 
 
+def _wide_range(x, seed):
+    """Scale every element by a random power of two, so that a sum depends on its order."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    return x * 2.0 ** torch.randint(-12, 13, x.shape, generator=g, device="cuda")
+
+
 @needs_cuda
-@pytest.mark.parametrize("spread", [0, 12])
-def test_both_tiles_give_the_same_bytes(cuda_ops, spread):
-    """The tile is chosen by output size, so a row's bytes hold only if the tiles agree.
+@pytest.mark.parametrize("wide", [False, True])
+def test_rows_keep_their_bytes_at_every_batch_size(ops_cuda, wide):
+    """cuBLAS picks its kernel from the shape and does not promise equal rows, so try them all."""
+    big = 4096
+    i = _inputs("cuda", big)
+    if wide:
+        for seed, name in enumerate(("x", "down", "routed", "up", "dy", "dx_lat"), start=30):
+            value = getattr(i, name)
+            setattr(i, name, _wide_range(value, seed).to(value.dtype))
+    full = _row_outputs(ops_cuda, i, slice(None))
+    changed = {}
+    for size in (*range(1, 1101), 1536, 2000, 2047, 2048, 3000, 4000):
+        for rows in (slice(0, size), slice(big - size, big)):
+            for n, (got, want) in enumerate(zip(_row_outputs(ops_cuda, i, rows), full)):
+                if not torch.equal(got, want[rows]):
+                    changed.setdefault(n, []).append(size)
+    assert not changed
 
-    ``spread`` scales every element by a random power of two, so the sum depends on its order.
-    """
 
-    def wide_range(x, seed):
-        g = torch.Generator(device="cuda").manual_seed(seed)
-        return x * 2.0 ** torch.randint(-spread, spread + 1, x.shape, generator=g, device="cuda")
-
-    for t in (1, T, 1000, 1024):
-        i = _inputs("cuda", t)
-        x, routed, dy, down, up = (
-            wide_range(v, s).to(BF16)
-            for s, v in enumerate((i.x, i.routed, i.dy, i.down, i.up), start=30)
-        )
-        for a, b, residual in (
-            (x, down.t(), None),
-            (routed, up.t(), i.shared),
-            (dy, up, None),
-            (routed, down, i.dx_shared),
-            (dy.t(), routed, None),
-            (routed.t(), x, None),
-        ):
-            narrow, wide = (
-                cuda_ops.gemm_cuda(a, b, residual, FP32, tile)
-                for tile in (cuda_ops.TILE, cuda_ops.WIDE_TILE)
+@needs_cuda
+def test_bytes_do_not_depend_on_the_bf16_reduction_setting(ops_cuda):
+    """A trainer that has set up ``det_gemm`` has this switched off; a rollout engine may not."""
+    i = _inputs("cuda", 1300)
+    matmul = torch.backends.cuda.matmul
+    before = matmul.allow_bf16_reduced_precision_reduction
+    try:
+        outputs = []
+        for allowed in (True, False):
+            matmul.allow_bf16_reduced_precision_reduction = allowed
+            outputs.append(
+                (*_row_outputs(ops_cuda, i, slice(None)), ops_cuda.weight_grad(i.x, i.dx_lat))
             )
-            _same(wide, narrow)
+            assert matmul.allow_bf16_reduced_precision_reduction is allowed
+    finally:
+        matmul.allow_bf16_reduced_precision_reduction = before
+    for got, want in zip(*outputs):
+        _same(got, want)
 
 
 @needs_cuda
-def test_rows_keep_their_bytes_across_the_tile_switch(cuda_ops):
-    t = 4200
-    i = _inputs("cuda", t)
-    assert t * H >= cuda_ops.WIDE_FROM > 1000 * H
-    full = cuda_ops.up_proj_cuda(i.routed, i.up, i.shared, FP32)
-    for rows in (slice(0, 1000), slice(3111, 3112), slice(3300, t)):
-        _same(cuda_ops.up_proj_cuda(i.routed[rows], i.up, i.shared[rows], FP32), full[rows])
+def test_results_carry_no_autograd_graph(ops_cuda):
+    """Native autograd would replace the explicit backward."""
+    i = _inputs("cuda", 2)
+    assert not ops_cuda.up_proj(i.routed, i.up.requires_grad_(), i.shared).requires_grad
+    assert not ops_cuda.down_proj(i.x, i.down.requires_grad_()).requires_grad
 
 
 @needs_cuda
-def test_cuda_graph_replay_matches_eager(cuda_ops):
+def test_cuda_graph_replay_matches_eager(ops_cuda):
     i = _inputs("cuda")
     routed, shared = i.routed.clone(), i.shared.clone()
-    cuda_ops.up_proj_cuda(routed, i.up, shared)  # compile outside the capture
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = cuda_ops.up_proj_cuda(routed, i.up, shared)
+        out = ops_cuda.up_proj(routed, i.up, shared)
     for seed in (20, 21):
         routed.copy_(_randn(routed.shape, seed, "cuda"))
         shared.copy_(_randn(shared.shape, seed + 10, "cuda"))
         graph.replay()
         torch.cuda.synchronize()
-        _same(out, cuda_ops.up_proj_cuda(routed, i.up, shared))
+        _same(out, ops_cuda.up_proj(routed, i.up, shared))

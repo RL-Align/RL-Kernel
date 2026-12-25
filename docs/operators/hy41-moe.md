@@ -9,8 +9,8 @@ the expert-parallel exchange (30a) are separate items.
 |---|---|---|---|
 | Plan | `build_plan` | `build_plan_cuda` | `moe_route_plan_top16` in `csrc/cuda/moe/moe_route_plan.cu` |
 | Combine, `dx` fan-in | `combine`, `dispatch_backward` | `combine_cuda`, `dispatch_backward_cuda` | `csrc/cuda/moe/k31_moe_combine.cu` with 16 slots |
-| Projections, shared merge | `hy41_latent_proj.py`: `down_proj`, `up_proj` | `hy41_latent_proj.py`: `down_proj_cuda`, `up_proj_cuda` | Triton, same file |
-| Projection gradients | `up_backward`, `down_backward`, `weight_grad` | the same names with `_cuda` | same Triton kernel |
+| Projections, shared merge | `hy41_latent_proj.py`: `down_proj`, `up_proj` | `hy41_latent_proj.py`: `down_proj_cuda`, `up_proj_cuda` | cuBLAS, `torch.mm` with FP32 output |
+| Projection gradients | `up_backward`, `down_backward`, `weight_grad` | the same names with `_cuda` | same |
 | Gathers | `dispatch`, `combine_backward`, `weights_backward` | same functions | exact copies |
 
 ## Order of the block
@@ -34,22 +34,24 @@ out    = combine_output_norm(merged)            row 07
 
 ## Projections and the shared merge
 
-- One kernel serves both forwards and all gradients: BF16 operands on tensor cores, one FP32
-  accumulator per output tile over the whole `K` in ascending tiles, no split-K, one store.
+- Both forwards and all gradients are one `torch.mm`. With an accumulate input the product has
+  FP32 output, and one further pass adds the input in FP32 and rounds as it stores. That product
+  is a temporary FP32 `[T, 3072]` tensor.
 - The shared expert's output is the accumulate input of the up-projection. The FP32 sum takes it
   last and is rounded once, as in vLLM's `LatentUpProjection` (`residual.addmm_`). Transformers
   rounds the up-projection first and then adds, so the two differ in low bits.
 - `shared` and `dx_shared` are required. A caller that forgets one gets an error, not the routed
   half.
-- The kernel matches the golden within the FP32 summation error, not byte for byte: the order
-  inside a tile belongs to the hardware. A row's bytes do not depend on the batch size or on its
-  position.
-- The bytes belong to one Triton version, ptxas and GPU architecture, and to the tile
-  depth `BLOCK_K`. The rollout and the trainer must share all of them. SM90 and SM100 are
-  accepted; every other device raises, and there is no fallback.
-- Large outputs and the weight gradients use a wider tile, `WIDE_TILE`, for speed. A test compares
-  its bytes with those of `TILE` on the GPU in use. If that test fails on some setup, that setup
-  must keep one tile.
+- The CUDA result matches the golden within the FP32 summation error, not byte for byte: cuBLAS
+  does not document its order.
+- cuBLAS does not promise that a row's bytes are independent of the batch size. It is measured for
+  these shapes: the tests compare every batch size from 1 to 1100, and some up to 4000, with the
+  same rows of a 4096-row batch. Run them on each GPU architecture and torch version in use. If
+  they fail there, that setup needs another kernel.
+- The bytes belong to one GPU architecture and one cuBLAS version. The rollout and the trainer
+  must share both, and `torch.backends.cuda.preferred_blas_library`. The BF16 reduction setting of
+  PyTorch does not matter, because the operators switch it off for their own calls. SM90 and SM100
+  are accepted; every other device raises, and there is no fallback.
 
 ### One rounding, and where LoRA joins
 
@@ -64,10 +66,10 @@ merged = BF16((FP32 sum(routed * W_up) + delta_up) + FP32(shared))
   on B200 its error against FP64 is larger (2.15e-3, here 1.66e-3), as if it rounds twice.
 - `delta` is the scaled output of an unmerged LoRA adapter. It joins in FP32, after the base sum
   and before the shared expert, never after the BF16 cast. Row 19 owns how `delta` itself is
-  computed. The kernel here has no LoRA operand yet: take the base sum from `gemm_cuda` with FP32
-  output and no accumulate input, then add `delta` and `shared` in this order.
+  computed. The operators here have no LoRA operand yet: take the base sum from `gemm_cuda` with
+  FP32 output and no accumulate input, then add `delta` and `shared` in this order.
 - The trainer and the strict vLLM path (row 25) must call these functions, not a second
-  implementation, and must use the same Triton version, ptxas and GPU architecture.
+  implementation, on the same GPU architecture and cuBLAS version.
 
 ## Backward
 
