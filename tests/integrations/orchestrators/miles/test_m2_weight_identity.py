@@ -49,3 +49,31 @@ def test_fsdp2_weight_identity_clean_and_mutation(gloo_world1):
     m(torch.randn(2, 8)).sum().backward()
     opt.step()
     assert t.end_step()["rlk/wid/ok"] == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA (Triton kernel)")
+def test_batched_checksums_equal_the_chunked_definition():
+    """tensor_checksums gives tensor_checksum's (s1, s2, s3) exactly: more than one CHUNK of words, extreme
+    words, FP32 / BF16 / int8, an odd BF16 count (tail bytes), an odd storage offset and a CPU tensor."""
+    from rl_engine.integrations.orchestrators.miles import fwd_bwd_identity as fbi
+
+    g = torch.Generator().manual_seed(7)
+    big = torch.randint(-(2**31), 2**31, (fbi.CHUNK + 12345,), generator=g, dtype=torch.int64).to(torch.int32)
+    flat = torch.randn(4097, generator=g).to(torch.bfloat16).cuda()
+    tensors = [
+        big.cuda(),
+        torch.full((3 * 2048 + 5,), -1, dtype=torch.int32, device="cuda"),  # every word 0xFFFFFFFF
+        torch.full((777,), 2**31 - 1, dtype=torch.int32, device="cuda"),
+        torch.randn(512, 6656, generator=g).cuda(),
+        torch.randn(19, 33, generator=g).to(torch.bfloat16).cuda(),
+        torch.randint(-128, 128, (1001,), generator=g, dtype=torch.int8).cuda(),
+        torch.randn(5, generator=g).to(torch.bfloat16).cuda(),  # 10 bytes: 2 words + 2 tail bytes
+        flat[1:4001],  # odd 2-byte offset: hashed from a copy
+        torch.randn(64, generator=g),
+    ]
+    got = fbi.tensor_checksums(tensors)
+    for t, s in zip(tensors, got, strict=True):
+        want = fbi.tensor_checksum(t)
+        assert torch.equal(s.cpu(), want.cpu()), (t.dtype, tuple(t.shape))
+    named = [(f"t{i}", t) for i, t in enumerate(tensors)]
+    assert fbi.checksum_digest(named) == fbi.checksum_digest(list(reversed(named)))

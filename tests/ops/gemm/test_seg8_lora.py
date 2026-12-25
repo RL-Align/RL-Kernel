@@ -161,3 +161,32 @@ def test_batch_invariance_determinism_and_graph_replay():
         graph.replay()
         torch.cuda.synchronize()
         _assert_bits(out, fwd(xn))
+
+
+@needs_sm90
+@pytest.mark.parametrize("slices", (1, 2))
+def test_backward_only_prep_and_padding_inside_the_transposes(slices):
+    """The autograd backward's prep (forward=False) and ``lora_grads(..., pad_to=)`` on unpadded
+    tokens give the bytes of the full prep and of padding the tokens first."""
+    n, k, m = 512, 1024, 300
+    w, a, b = _weights(n, k, slices)
+    x, g = _x(m, k, 3), _x(m, n, 4)
+    full = be.lora_prep(w, a, b, slices, backward=True)
+    lean = be.lora_prep(w, a, b, slices, backward=True, forward=False)
+    for name in ("wt", "bbd_t", "at_pad"):
+        _assert_bits(getattr(lean, name), getattr(full, name))
+    with pytest.raises(ValueError, match="backward operands only"):
+        be.lora_forward(x, 2.0, lean, segments=8)
+    _, u = be.lora_forward(x, 2.0, full, segments=8, write_u=True)
+    dx, v = be.lora_dx(g, 2.0, lean, segments=8)
+    dx_full, v_full = be.lora_dx(g, 2.0, full, segments=8)
+    _assert_bits(dx, dx_full)
+    _assert_bits(v, v_full)
+
+    def pad(t):
+        return torch.nn.functional.pad(t, (0, 0, 0, 512 - m))
+
+    da, db = be.lora_grads(x, g, u, v, 2.0, lean, pad_to=512)
+    da_ref, db_ref = be.lora_grads(pad(x), pad(g), pad(u), pad(v), 2.0, full)
+    _assert_bits(da, da_ref)
+    _assert_bits(db, db_ref)

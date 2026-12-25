@@ -76,7 +76,8 @@ def _fake_backend(calls):
             out[rows, cols] = p.b[rows].double()
         return out
 
-    def lora_prep(w, a, b, slices, *, backward=False):
+    def lora_prep(w, a, b, slices, *, backward=False, forward=True):
+        assert forward or backward
         calls.append(("prep", tuple(w.shape), slices, backward))
         return _Prep(w, a, b, slices, backward)
 
@@ -93,7 +94,9 @@ def _fake_backend(calls):
         dx = g.double() @ p.w.double() + v.double() @ p.a.double()
         return dx.to(torch.bfloat16), v
 
-    def lora_grads(x, g, u, v, s, p):
+    def lora_grads(x, g, u, v, s, p, *, pad_to=None):
+        if pad_to is not None:  # the backend zero-pads the tokens to pad_to
+            x, g, u, v = (torch.nn.functional.pad(t, (0, 0, 0, pad_to - t.size(0))) for t in (x, g, u, v))
         calls.append(("grads", tuple(p.w.shape), p.slices, x.size(0)))
         assert x.size(0) % 512 == 0  # tokens padded for the token reductions
         db_full = g.double().t() @ u.double() * s

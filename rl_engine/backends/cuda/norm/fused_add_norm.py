@@ -265,11 +265,13 @@ class _FusedAddNormCuda(torch.autograd.Function):
             impl="cuda_fused_add_norm_declared_fp32_rowfold_dw",
             family="cuda",
         )
+        # A frozen norm weight (needs_input_grad False) gets no dW: its row fold would be discarded by
+        # autograd anyway. d_hidden / d_residual do not depend on it.
         return (
             d_hidden.view_as(hidden).to(hidden.dtype),
             d_residual.view_as(hidden).to(hidden.dtype),
-            reduce_rows_fp32(partial_post).to(post_w.dtype),
-            reduce_rows_fp32(partial_pre).to(pre_w.dtype),
+            reduce_rows_fp32(partial_post).to(post_w.dtype) if ctx.needs_input_grad[2] else None,
+            reduce_rows_fp32(partial_pre).to(pre_w.dtype) if ctx.needs_input_grad[3] else None,
             None,
             None,
         )

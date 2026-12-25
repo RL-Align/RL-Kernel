@@ -13,6 +13,7 @@ selects the layout-invariant CPU-capable reference in
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import NamedTuple
@@ -147,9 +148,26 @@ def _validate_training(q, k, v, gate, cu_seqlens, max_seqlen, layout=None) -> li
             raise ValueError("invalid max_seqlen for a single sequence")
         _check_device(q)
         return None
-    host = cu_seqlens.cpu().tolist()
+    host = _host_offsets(cu_seqlens)
     _check_lengths(host, q.shape[0], int(max_seqlen))
     _check_device(q)
+    return host
+
+
+# The host copy of the last cu_seqlens read: every layer of a packed forward passes the same tensor,
+# so its device->host read (a stream sync) runs once per forward instead of once per layer. Keyed by
+# the tensor object, its storage and its version counter (an in-place update re-reads).
+_HOST_CU: tuple | None = None
+
+
+def _host_offsets(cu_seqlens: Tensor) -> list[int]:
+    global _HOST_CU
+    hit = _HOST_CU
+    key = (cu_seqlens.data_ptr(), cu_seqlens._version, cu_seqlens.numel())
+    if hit is not None and hit[0]() is cu_seqlens and hit[1] == key:
+        return list(hit[2])
+    host = cu_seqlens.cpu().tolist()
+    _HOST_CU = (weakref.ref(cu_seqlens), key, tuple(host))
     return host
 
 
