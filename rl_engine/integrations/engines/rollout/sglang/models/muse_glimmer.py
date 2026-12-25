@@ -323,6 +323,8 @@ class _StrictMuse:
                 kv_heads_local=muse_kv.kv_heads_local(cfg.kv_heads, self.rlk_tp.world),
                 rope_rows=int(self.rlk_l1.kernels.cos.shape[0]),
                 check_slots=env.check_slots(),
+                pool=runner.model_runner.token_to_kv_pool,
+                req_to_token=runner.model_runner.req_to_token_pool.req_to_token,
             )
         self.rlk_graph.reset_for_capture()
         graphs.STATE["captured_l1"] = self.rlk_l1
