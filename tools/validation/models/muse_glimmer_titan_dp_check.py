@@ -153,6 +153,7 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--tag", default="")
     ap.add_argument("--compare", default="", help="an earlier report of the same cut: grads/export bytes must match")
+    ap.add_argument("--dump-grads", default="", help="rank 0 saves the gathered fp32 LoRA grads (diagnostic)")
     ap.add_argument("--same-batch", action="store_true",
                     help="every rank uses rank 0's own/backward batch: the reduced grads must then equal a world-1 run's")
     args = ap.parse_args(argv)
@@ -230,7 +231,9 @@ def main(argv=None) -> int:
     def one_backward():
         model.zero_grad(set_to_none=True)
         lp = titan_logprob(model, bids, bpos, brows, btg)
-        (-(lp * adv).sum()).backward()
+        # torchtitan's apply_fsdp_to_decoder sets gradient_divide_factor 1.0 (SUM reduce-scatter); Miles scales
+        # the loss by 1 / (dp_replicate * dp_shard * cp) instead ([MI] torchtitan_utils/trainer.py:346): same here
+        (-(lp * adv).sum() * (1.0 / world)).backward()
         torch.cuda.synchronize()
         return lp.detach(), {n: local(p.grad).detach().clone() for n, p in lparams.items()}
 
@@ -246,6 +249,9 @@ def main(argv=None) -> int:
     lp_identical = torch.equal(lp1.float().view(torch.int32), lp2.float().view(torch.int32))
     gfull = {n: full(p.grad).detach() for n, p in lparams.items()}  # collective: same order on every rank
     gdig, gper = grads_digest(gfull)
+    if args.dump_grads and rank == 0:
+        torch.save({k: v.cpu() for k, v in gfull.items()} | {"__local1__": {k: v.cpu() for k, v in g1.items()}},
+                   args.dump_grads)
     gd_all = [None] * world
     dist.all_gather_object(gd_all, gdig)
     nonzero = sum(int(bool(v.abs().sum() > 0)) for v in gfull.values())
@@ -259,6 +265,7 @@ def main(argv=None) -> int:
         "backward_runtime": bwd_rt,
         "gen1_fixed_leaf_backward_seen": any("fixed_leaf" in v[0] for v in bwd_rt.values()),
         "tokens": int(brows.numel()),
+        "loss_scale": 1.0 / world,
     }
     checks["backward_byte_identical_x2"] = local_identical and lp_identical
     checks["backward_reduced_grad_equal_across_ranks"] = len(set(gd_all)) == 1
