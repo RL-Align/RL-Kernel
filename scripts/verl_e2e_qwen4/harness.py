@@ -42,6 +42,7 @@ DEFAULT_PROMPTS: tuple[str, ...] = (
 )
 
 DEFAULT_KV_RECIPE_ID = "e4m3-per16/nvfp4-roundtrip-v1"
+PINNED_VERL_REVISION = "73b8661"
 THROUGHPUT_PLANNING_THRESHOLD = 0.90
 
 
@@ -155,7 +156,7 @@ def collect_provenance(
         tokenizer_sha256=tok_sha,
         config_matches_qw4_01=cfg_ok,
         tokenizer_matches_qw4_01=tok_ok,
-        pinned_revisions=dict(REVISIONS),
+        pinned_revisions={**REVISIONS, "verl": PINNED_VERL_REVISION},
         gpu_name=gpu_name,
         gpu_count=gpu_count,
         sm_capability=sm_cap,
