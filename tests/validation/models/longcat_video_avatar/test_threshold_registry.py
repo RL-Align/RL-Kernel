@@ -126,7 +126,10 @@ def test_schema_records_the_repeat_variance():
         ({"tier": "attention"}, "tier"),
         ({"revision": 0}, "revision"),
         ({"revision": True}, "revision"),
-        ({"measured_relative_l2": 0.5}, "relative L2"),  # a limit of exactly 1 passes all zeros
+        (
+            {"measured_relative_l2": 0.5},
+            "relative L2 of 0.5",
+        ),  # a limit of exactly 1 passes all zeros
         ({"measured_relative_l2": 0.0}, "measured"),
         ({"measured_max_abs_over_rms": 0.0}, "measured"),
         ({"measured_max_abs_over_rms": -0.1}, "measured_max_abs_over_rms"),
