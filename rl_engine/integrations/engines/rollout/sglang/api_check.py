@@ -49,6 +49,16 @@ PINNED_SHA256 = {
     "model_executor/cuda_graph_config.py": "e88ae77e37167eeafa3de3a1d744a96cc59cabccce3a3b5dfdb677961071d992",
     "constants.py": "09b8bdb856c27a5c985fcbf5f719bdb86226c59612badd14286c45a30c86b003",
     "arg_groups/choices.py": "fb3ec23e5a1ed99abfd5713c51c2cd24afa8dc24c5614d7317c6553f3ca14f7b",
+    # strict decode graphs (plan item 25) hook the decode runner; replay returns the captured output
+    "model_executor/runner/decode_cuda_graph_runner.py": (
+        "f81c0eec4f094a79ccaefa6660cd9c71f4c4200c7511dfc0f35b6dc1e6b50d57"
+    ),
+    "model_executor/runner_backend/full_cuda_graph_backend.py": (
+        "8ff3723e05855eef5de6fd7fd617e3c861a4772da7cdb76f9d54ef8477fcca36"
+    ),
+    "managers/scheduler_components/batch_result_processor.py": (
+        "74e6bd18bb0a65877c6b4e2cf1c3e4cda5016689e32ab4899bf4153cb6e008d0"
+    ),
 }
 OFFSET_NORM_SUFFIXES = (
     "input_layernorm.weight",
@@ -74,6 +84,21 @@ SIGNATURES = {
     ("sglang.srt.lora.lora_manager", "LoRAManager.apply_streamed_adapter"): (
         "self", "lora_name", "tensors",
     ),
+    ("sglang.srt.model_executor.runner.decode_cuda_graph_runner", "DecodeCudaGraphRunner.execute"): (
+        "self", "forward_batch", "pp_proxy_tensors",
+    ),
+    ("sglang.srt.model_executor.runner.decode_cuda_graph_runner", "DecodeCudaGraphRunner.can_run_graph"): (
+        "self", "forward_batch",
+    ),
+    ("sglang.srt.model_executor.runner.decode_cuda_graph_runner", "DecodeCudaGraphRunner.capture"): ("self",),
+    (
+        "sglang.srt.model_executor.runner.decode_cuda_graph_runner",
+        "DecodeCudaGraphRunner._process_output_after_replay",
+    ): ("self", "output", "forward_batch"),
+    (
+        "sglang.srt.managers.scheduler_components.batch_result_processor",
+        "SchedulerBatchResultProcessor.process_batch_result_decode",
+    ): ("self", "batch", "result"),
     ("sglang.srt.models.muse_glimmer", "MuseGlimmerForCausalLM.load_weights"): ("self", "weights"),
     ("sglang.srt.models.muse_glimmer", "MuseGlimmerForCausalLM.forward"): (
         "self", "input_ids", "positions", "forward_batch", "input_embeds",

@@ -138,14 +138,70 @@ def _cached(sources: tuple[Tensor, ...], build):
     hit = _CACHE.get(key)
     versions = tuple(t._version for t in sources)
     if hit is not None:
-        refs, vers, value = hit
+        refs, vers, value, _ = hit
         if vers == versions and all(r() is t for r, t in zip(refs, sources, strict=True)):
             return value
     value = build()
     if len(_CACHE) >= _CACHE_MAX:
         _CACHE.clear()
-    _CACHE[key] = (tuple(weakref.ref(t) for t in sources), versions, value)
+    # a list (mutable in place): [source refs, source versions, value, build]
+    _CACHE[key] = [tuple(weakref.ref(t) for t in sources), versions, value, build]
     return value
+
+
+def cache_entries() -> list[list[Any]]:
+    """The live cache entries (strong references: a captured CUDA graph reads their values'
+    storage, so the SGLang strict decode graphs keep them for as long as the graphs live)."""
+    return list(_CACHE.values())
+
+
+def _copy_into(old: Any, new: Any) -> None:
+    if isinstance(old, Tensor):
+        if old is new:
+            return
+        if not isinstance(new, Tensor) or old.shape != new.shape or old.dtype != new.dtype:
+            raise RuntimeError("cached LoRA operand layout changed; cannot refresh in place")
+        old.copy_(new)
+        return
+    if isinstance(old, (tuple, list)):
+        if len(old) != len(new):
+            raise RuntimeError("cached LoRA operand layout changed; cannot refresh in place")
+        for o, n in zip(old, new, strict=True):
+            _copy_into(o, n)
+        return
+    if hasattr(old, "__dict__"):
+        for name, o in vars(old).items():
+            # *_map: TMA descriptors encode the address of their operand; the old operand keeps its
+            # address (refreshed in place), so its descriptor stays valid and must not be replaced
+            if name.endswith("_map"):
+                continue
+            if isinstance(o, (Tensor, tuple, list)):
+                _copy_into(o, getattr(new, name))
+    # other leaves (ints, flags) stay
+
+
+def refresh_in_place(entries: list[list[Any]] | None = None) -> int:
+    """Rebuild every cached operand whose sources changed in place (an adapter install that copies
+    into the installed slots) and copy the new bytes into the cached storage, keeping every value
+    object (and its TMA maps) alive and at its address. Derived entries (k/v operands -> their prep)
+    settle within a few passes. Returns the number of refreshed entries."""
+    pool = {id(e): e for e in (entries or []) + list(_CACHE.values())}
+    done = 0
+    for _ in range(4):
+        stale = []
+        for e in pool.values():
+            srcs = [r() for r in e[0]]
+            if any(t is None for t in srcs):
+                continue
+            if tuple(t._version for t in srcs) != e[1]:
+                stale.append((e, srcs))
+        if not stale:
+            return done
+        for e, srcs in stale:
+            _copy_into(e[2], e[3]())
+            e[1] = tuple(t._version for t in srcs)
+            done += 1
+    raise RuntimeError("cached LoRA operands did not settle after an in-place refresh")
 
 
 def _token_grads(x, g, u, v, s, p):

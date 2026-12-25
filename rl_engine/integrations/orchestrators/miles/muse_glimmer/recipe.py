@@ -39,6 +39,9 @@ DEFAULTS: dict[str, Any] = {
     "sglang_mem_fraction_static": 0.6,
     "sglang_chunked_prefill_size": 512,
     "sglang_server_concurrency": 512,
+    # plan item 25: strict decode CUDA graphs over pure-decode buckets up to this batch (gated at 64 on
+    # m10-L4 and m15-L4: graph == eager bitwise per bucket); 0 = eager decode. Prefill/mixed run eager.
+    "sglang_decode_graph_max_bs": 64,
     "lora_rank": 32,
     "lora_alpha": 64,
     "lora_targets": list(hn.ALLOWED_TARGETS),
@@ -92,6 +95,9 @@ def load_config(path: str | None, overrides: Mapping[str, Any] | None = None) ->
         raise RecipeError("seq_length must hold the longest prompt plus the whole response")
     if cfg["sglang_context_length"] > 131072:
         raise RecipeError("context above 131072 is not certified (W11)")
+    mbs = cfg["sglang_decode_graph_max_bs"]
+    if type(mbs) is not int or not 0 <= mbs <= 512:
+        raise RecipeError("sglang_decode_graph_max_bs must be an int in [0, 512] (0 = eager decode)")
     if cfg["sglang_chunked_prefill_size"] != -1 and cfg["sglang_chunked_prefill_size"] % 512:
         raise RecipeError("chunked prefill must be a multiple of 512 or -1 (plan 6.1 guards)")
     for t in cfg["lora_targets"]:
@@ -136,13 +142,18 @@ def layout(cfg: Mapping[str, Any]) -> dict[str, Any]:
 
 # strict-v1 SGLang flags verified at sglang-miles 0a126aaf (smoke.md section 1), Miles' --sglang- prefix
 def sglang_args(cfg: Mapping[str, Any]) -> list[str]:
+    mbs = cfg.get("sglang_decode_graph_max_bs", 0)
+    # item 25: the strict decode-graph mode (graphs.require_graph_config checks the resolved args;
+    # RL_KERNEL_MUSE_SGLANG_GRAPHS=decode is set by the launcher from the same key)
+    decode = (["--sglang-cuda-graph-backend-decode", "full", "--sglang-cuda-graph-max-bs-decode", str(mbs)]
+              if mbs else ["--sglang-disable-decode-cuda-graph"])
     return [
         "--sglang-dtype", "bfloat16",
         "--sglang-kv-cache-dtype", "bfloat16",
         "--sglang-page-size", "16",
         "--sglang-disable-radix-cache",
         "--sglang-disable-prefill-cuda-graph",
-        "--sglang-disable-decode-cuda-graph",
+        *decode,
         "--sglang-disable-hybrid-swa-memory",
         "--sglang-language-model-only",
         "--sglang-context-length", str(cfg["sglang_context_length"]),

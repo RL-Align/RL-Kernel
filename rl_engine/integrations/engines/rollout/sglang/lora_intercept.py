@@ -20,6 +20,7 @@ Any failure of 2-3 raises (the session reports it); nothing falls back to native
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Any
 
@@ -84,6 +85,7 @@ def strict_install(model: Any, lora_name: str, tensors: dict, peft: dict) -> dic
     version = _STATE["versions"].get(lora_name, 0) + 1
     tp = model.rlk_tp
     nc_a = os.environ.get(SKIP_ADAPTER_SYNC_ENV) == "1"
+    previous = l1.lora
     if nc_a and l1.lora is None:
         # NC-A (plan item 21): the rollout keeps the INITIAL adapter; later pushes are received, checked and
         # not installed (L1's switch). The first push is installed so the server has an adapter to serve.
@@ -94,6 +96,7 @@ def strict_install(model: Any, lora_name: str, tensors: dict, peft: dict) -> dic
             os.environ[SKIP_ADAPTER_SYNC_ENV] = "1"
     else:
         record = install_adapters(l1, tensors, cfg, tp.rank, tp.world, weight_version=version)
+    graph = _graph_slots(l1, previous, record)
     slot_sha = adapter_sha256({k: v for k, v in l1.lora.named_tensors().items()}) if l1.lora else None
     if record["installed"] and slot_sha != record["sha256"]:
         raise RuntimeError(f"strict LoRA slots {slot_sha} != streamed {record['sha256']}")
@@ -104,11 +107,62 @@ def strict_install(model: Any, lora_name: str, tensors: dict, peft: dict) -> dic
         "streamed_sha256": record["sha256"], "slot_sha256": slot_sha, "installed": record["installed"],
         "active_sha256": record["active_sha256"], "n_tensors": record["tensors"], "rank": cfg.rank,
         "alpha": cfg.alpha, "targets": list(cfg.targets), "targets_registered": list(peft.get("target_modules") or []), "tp_rank": tp.rank, "tp": tp.world,
-        "contract": model.rlk_contract, "nc_a": nc_a,
+        "contract": model.rlk_contract, "nc_a": nc_a, "graph": graph,
     }
     recorder.write_line(line)
     logger.info("RLK sglang-strict: LoRA install: %s", line)
     return line
+
+
+def _graph_slots(l1: Any, previous: Any, record: dict) -> str:
+    """Strict decode graphs (plan item 25): keep the captured adapter storage.
+
+    A graph captured with adapters reads the slots' storage: an install copies the new BF16 shards
+    into the captured tensors in place (same names, shapes, dtypes, config and scale; else the
+    graphs are refused and adapter batches run eager). The first install on a server captured
+    without adapters re-captures the decode graphs over the new slots. Returns what happened.
+    """
+    from . import graphs
+
+    if not graphs.decode_graphs_on() or not record["installed"]:
+        return "eager" if not graphs.decode_graphs_on() else "not_installed"
+    new = l1.lora
+    captured = graphs.STATE["captured_lora"]
+    if captured is None:
+        if previous is None:
+            graphs.STATE["recapture_pending"] = True
+            return "recapture"
+        return "base_graphs"
+    if previous is not captured:
+        return "slots_replaced_before"
+    if os.environ.get(graphs.NC_STALE_ENV) == "1":
+        logger.warning("RLK sglang-strict: %s=1 (NC): adapter NOT copied into the captured slots",
+                       graphs.NC_STALE_ENV)
+        return "nc_stale"
+    old_t, new_t = captured.named_tensors(), new.named_tensors()
+    same = (
+        captured.config == new.config
+        and set(old_t) == set(new_t)
+        and all(o.shape == new_t[k].shape and o.dtype == new_t[k].dtype and o.device == new_t[k].device
+                for k, o in old_t.items())
+        and [la.scale for la in captured.layers] == [lb.scale for lb in new.layers]
+    )
+    if not same:
+        logger.warning("RLK sglang-strict: adapter layout changed; decode graphs refused for adapter batches")
+        return "layout_changed"
+    for k, o in old_t.items():
+        o.copy_(new_t[k])
+    # the gen-2 LoRA operands derived from the slots (padded B, k|v concatenations, their preps) are
+    # what the captured kernels read: refresh them in place too
+    from rl_engine.models.muse_glimmer import gen2_lora
+
+    graphs.STATE["lora_refreshed"] = gen2_lora.refresh_in_place(graphs.STATE.get("pinned_operands"))
+    # the captured object keeps its identity (the graphs read its tensors); its frozen identity
+    # fields follow the install
+    object.__setattr__(captured, "sha256", new.sha256)
+    object.__setattr__(captured, "weight_version", new.weight_version)
+    l1.lora = captured
+    return "in_place"
 
 
 def install(mode: str) -> None:
@@ -129,6 +183,12 @@ def install(mode: str) -> None:
         ref = self.require_registered(lora_name)
         peft = dict(self.configs[ref.lora_id].hf_config)
         line = strict_install(model, lora_name, dict(tensors), peft)
+        from . import graphs
+
+        if graphs.STATE.pop("recapture_pending", False):
+            graphs.recapture()
+            if graphs.STATE["captured_lora"] is not model.rlk_l1.lora:
+                raise RuntimeError("strict decode graphs: the re-capture did not take the installed adapters")
         if model.rlk_l1.lora is None:
             raise RuntimeError("strict Muse Glimmer: no adapter in the strict slots after an install")
         if line["installed"]:

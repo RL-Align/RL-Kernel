@@ -63,6 +63,7 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_wgmma_sm90_forward(
     double output_multiplier,
     double softcap,
     bool partials_only, bool save_projection);
+void softcap_wgmma_set_device_targets(bool on);
 std::vector<torch::Tensor> merge_softcap_linear_logp_sm90(
     torch::Tensor part_max, torch::Tensor part_sum, torch::Tensor part_zt);
 // Overlay (kernel/lmhead-logp gen2/lmhead-bwd-bounded): bounded-scratch softcap LM-head backward.
@@ -1128,6 +1129,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("hidden"), py::arg("weight"), py::arg("target"),
           py::arg("bias") = py::none(), py::arg("output_multiplier"), py::arg("softcap"),
           py::arg("partials_only") = false, py::arg("save_projection") = false);
+    m.def("softcap_wgmma_set_device_targets", &softcap_wgmma_set_device_targets,
+          "Strict decode graphs: narrow the wgmma LM-head target ids on the device (caller-checked)",
+          py::arg("on"));
     m.def("merge_softcap_linear_logp_sm90", &merge_softcap_linear_logp_sm90,
           "Merge Muse softcap FP32 partials in ascending global vocabulary order");
     m.def("softcap_projection_wgmma_sm90", &softcap_projection_wgmma_sm90,

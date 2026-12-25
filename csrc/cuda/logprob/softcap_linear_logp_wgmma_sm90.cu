@@ -31,6 +31,7 @@
 
 #include "softcap_target_ids.cuh"
 
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -707,6 +708,13 @@ void encode_sw128(CUtensorMap *map, const void *ptr, uint64_t rows, uint64_t col
 } // namespace
 
 // Same interface and outputs as fused_softcap_linear_logp_sm90 (bias-free only).
+// Strict decode graphs (plan item 25): the sampled ids of a replayed decode step are range-checked
+// on the device by the caller (an error flag read at the post-sampling sync), so the forward may
+// narrow them on the device instead of the host read below. Off by default; the caller scopes it.
+static std::atomic<bool> g_softcap_wgmma_device_targets{false};
+
+void softcap_wgmma_set_device_targets(bool on) { g_softcap_wgmma_device_targets.store(on); }
+
 std::vector<torch::Tensor> fused_softcap_linear_logp_wgmma_sm90_forward(
     torch::Tensor hidden, torch::Tensor weight, torch::Tensor target,
     torch::optional<torch::Tensor> bias, double output_multiplier, double softcap, bool partials_only,
@@ -762,7 +770,7 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_wgmma_sm90_forward(
 
     const int min_id = partials_only ? -1 : 0;
     torch::Tensor target_i;
-    if (!softcap_stream_is_capturing()) {
+    if (!softcap_stream_is_capturing() && !g_softcap_wgmma_device_targets.load()) {
         // Eager: host range check (ValueError contract), then narrow.
         const int64_t target_min = N == 1 ? target.item<int64_t>() : target.min().item<int64_t>();
         const int64_t target_max = N == 1 ? target_min : target.max().item<int64_t>();

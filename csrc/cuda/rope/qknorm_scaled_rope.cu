@@ -199,7 +199,12 @@ static F2Inputs check_f2_inputs(
                     cos.scalar_type() == at::kBFloat16 && sin.scalar_type() == at::kBFloat16 &&
                     cos.is_contiguous() && sin.is_contiguous(),
                     "F2 tables must be contiguous BF16 on the Q/K device");
-        if (!saved_positions && pos.numel()) {
+        // Under CUDA-graph capture (strict SGLang decode graphs, plan item 25) the host read below
+        // cannot run: the captured positions come from a static buffer the caller filled from
+        // host-checked scheduler metadata (every position < table length) before each replay.
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        C10_CUDA_CHECK(cudaStreamIsCapturing(at::cuda::getCurrentCUDAStream(), &capture));
+        if (!saved_positions && pos.numel() && capture == cudaStreamCaptureStatusNone) {
             auto invalid = torch::empty({}, pos.options().dtype(at::kInt));
             f2_check_positions<<<1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
                 pos.data_ptr<int64_t>(), pos.numel(), cos.size(0), invalid.data_ptr<int>());
