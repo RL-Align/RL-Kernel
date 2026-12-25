@@ -117,8 +117,8 @@ def _launch(state: CaseState, *, direct_root_output: bool) -> None:
             )
         else:
             grid = (
-                len(operations),
                 triton.cdiv(case.m_size * case.n_size, reduction_block),
+                len(operations),
             )
             det_gemm._det_gemm_tree_reduce_kernel[grid](
                 state.workspace,

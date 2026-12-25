@@ -525,9 +525,9 @@ if _TRITON_AVAILABLE:
         N: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        operation = tl.program_id(0)
-        block = tl.program_id(1)
-        offsets = (block * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+        block = tl.program_id(0).to(tl.int64)
+        operation = tl.program_id(1)
+        offsets = block * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         elements = tl.cast(M, tl.int64) * N  # int64: M * N may pass 2**31
         mask = offsets < elements
         lower_node = tl.load(lower_nodes_ptr + operation).to(tl.int64)
@@ -1027,7 +1027,7 @@ def _triton_tree_gemm(
                     BLOCK=reduction_block,
                 )
             else:
-                reduction_grid = (len(operations), triton.cdiv(m_size * n_size, reduction_block))
+                reduction_grid = (triton.cdiv(m_size * n_size, reduction_block), len(operations))
                 _det_gemm_tree_reduce_kernel[reduction_grid](
                     workspace,
                     lower,
