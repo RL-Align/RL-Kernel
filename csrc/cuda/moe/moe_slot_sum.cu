@@ -27,6 +27,8 @@ namespace {
 
 constexpr int kThreads = 256;
 constexpr int kVec = 8;
+constexpr int64_t kMaxGridDimY = 65535;
+constexpr int64_t kMaxHidden = kMaxGridDimY * kThreads * kVec;
 
 __device__ __forceinline__ void load8(const float* p, float (&v)[kVec]) {
   const float4 a = __ldg(reinterpret_cast<const float4*>(p));
@@ -179,8 +181,9 @@ void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Te
   TORCH_CHECK(tokens == 0 || rows.size(0) > 0,
               "moe_slot_sum: rows must be non-empty when tokens > 0");
   TORCH_CHECK(out.size(0) == tokens && out.size(1) == rows.size(1) && out.size(1) % kVec == 0 &&
-                  out.size(1) <= std::numeric_limits<int>::max(),
-              "moe_slot_sum: out must be [T, H] with H % 8 == 0, H <= INT_MAX, and H equal to rows'");
+                  out.size(1) <= kMaxHidden,
+              "moe_slot_sum: out must be [T, H] with H % 8 == 0, H <= ", kMaxHidden,
+              " (gridDim.y <= 65535), and H equal to rows'");
   if (shared.has_value()) {
     check_rows(*shared, "shared");
     TORCH_CHECK(shared->size(0) == tokens && shared->size(1) == out.size(1),

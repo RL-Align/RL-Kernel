@@ -409,6 +409,7 @@ def test_glm54_top8_real_sequence_length_4096_and_validation():
             build_plan_cuda(bad, E)
 
 
+@pytest.mark.skipif(not _ready() or not _plan_cuda_ready(), reason="moe_route_plan build")
 def test_moe_slot_sum_rejects_nonempty_tokens_with_empty_rows():
     """Direct guard test: non-empty tokens with empty rows must raise RuntimeError."""
     import rl_engine._C as ext
