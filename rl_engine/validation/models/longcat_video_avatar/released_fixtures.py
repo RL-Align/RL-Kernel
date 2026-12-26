@@ -18,6 +18,7 @@ the official code with widened weights on the inputs of ``official``. Seed 17 se
 - ``audio_attn.output`` lacks the first latent frame: the pinned block discards that part.
 - ``local.block.output`` and ``grad.*`` come from one block alone, on its recorded input. All other
   streams come from a whole DiT call.
+- ``noise`` is ``initial_latents`` without its first latent frame, which is the image.
 - An FP32 block gets the FP32 timestep embedding and an FP32 DiT the FP32 speech as recorded.
 
 The loader checks the manifest against its pin, and each tensor when it is read. It does not see
@@ -31,7 +32,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -51,6 +52,7 @@ SCHEMA = "longcat-video-avatar-1.6.released-fixtures.v1"
 PINS = Path(__file__).with_name("released_fixtures.json")
 # Another prompt, image, waveform, geometry or list of blocks needs another version.
 FIXTURE_VERSION = "longcat-video-avatar-1.6.ai2v-480p.v1"
+DOCUMENTS = ("README.md", "LICENSE", "NOTICE")  # the only files that no manifest lists
 ROLES = {17: "calibration", 42: "held_out", 1337: "held_out"}
 KINDS = {"official": "official", "repeat": "official", "fp32": "fp32"}
 STEPS = range(len(PHASES))
@@ -198,6 +200,17 @@ class FixtureCase(SerializableModel):
     def latent_shape(self) -> tuple[int, ...]:
         return 1, 16, (self.num_frames - 1) // 4 + 1, self.height // 8, self.width // 8
 
+    def check_shapes(self, latents: Sequence[int], tokens: Sequence[int]) -> None:
+        """The pipeline takes the size from the image, so another image can change it."""
+        _require(latents == self.latent_shape, f"latents {latents}, not {self.latent_shape}")
+        _require(tokens == (1, self.max_sequence_length), f"prompt of {tokens} tokens")
+
+    def check_version(self, other: FixtureCase) -> None:
+        """Only the seed may differ between the cases of a dataset."""
+        names = [x.name for x in fields(self) if getattr(self, x.name) != getattr(other, x.name)]
+        same = names in ([], ["seed"])
+        _require(same, f"{self.case_id} differs in {names} from {other.case_id} in this dataset")
+
     @property
     def block_names(self) -> tuple[str, ...]:
         return tuple(f"blocks.{i}" for i in self.blocks)
@@ -241,7 +254,7 @@ def _published(case: FixtureCase, run: str, stream: str, step: int) -> bool:
 
 def expected_tensors(case: FixtureCase) -> set[str]:
     """The names of all published tensors of a case."""
-    names = {*INPUTS, "token_ids", "noise", "image_latent", *(f"next_latents.{i}" for i in STEPS)}
+    names = {*INPUTS, "token_ids", "noise", *(f"next_latents.{i}" for i in STEPS)}
     calls = [("model", DIT_LAYOUTS, STEPS)]
     calls += [(block, BLOCK_LAYOUTS, case.block_steps) for block in case.block_names]
     for part, layouts, steps in calls:
@@ -376,10 +389,8 @@ class CaseManifest(SerializableModel):
             check_trace(run.record, self.trace.profile)
         for name, record in records.items():
             _require(self.tensors[name].record == record, f"{name} differs from the trace")
-        shape = self.trace.initial_latents.shape
-        _require(shape == self.case.latent_shape, f"latents {shape}, not {self.case.latent_shape}")
-        tokens = self.trace.prompt_attention_mask.shape
-        _require(tokens == (1, self.case.max_sequence_length), f"prompt of {tokens} tokens")
+        latents, mask = self.trace.initial_latents, self.trace.prompt_attention_mask
+        self.case.check_shapes(latents.shape, mask.shape)
 
     @property
     def identity_sha256(self) -> str:
@@ -495,9 +506,8 @@ class ReleasedCase:
             self.tensor(name)
         for name in ("image", "waveform"):
             self.source(name)
-        whole = torch.cat([self.tensor("image_latent"), self.tensor("noise")], dim=2)
-        same = torch.equal(whole, self.tensor("initial_latents"))
-        _require(same, "image_latent and noise are not the initial latents")
+        same = torch.equal(self.tensor("initial_latents")[:, :, 1:], self.tensor("noise"))
+        _require(same, "the noise is not the one of the initial latents")
 
 
 def load_pins(path: Path = PINS) -> dict[str, Any]:
@@ -506,13 +516,13 @@ def load_pins(path: Path = PINS) -> dict[str, Any]:
     names = {"schema", "dataset", "cases", "files"}
     fits = isinstance(pins, dict) and pins.keys() == names and pins["schema"] == SCHEMA
     _require(fits, f"{path.name}: unsupported structure")
-    known = {f"ai2v-seed{seed}": role for seed, role in ROLES.items()}
+    known = [f"ai2v-seed{seed}" for seed in ROLES]
     for case_id, pin in pins["cases"].items():
-        _require(case_id in known, f"unexpected case {case_id!r}, expected one of {sorted(known)}")
-        fits = pin.keys() == {"role", "identity_sha256", "manifest_sha256"}
-        _require(fits and pin["role"] == known[case_id], f"{case_id} has the role {known[case_id]}")
-        for name in ("identity_sha256", "manifest_sha256"):
-            _check_digest(pin[name])
+        _require(case_id in known, f"unexpected case {case_id!r}, expected one of {known}")
+        fits = pin.keys() == {"identity_sha256", "manifest_sha256"}
+        _require(fits, f"{case_id}: unsupported structure")
+        for digest in pin.values():
+            _check_digest(digest)
     return pins
 
 
@@ -549,22 +559,29 @@ def _dataset_files(root: Path) -> Iterator[str]:
 
 
 def build_pins(root: Path, dataset: Mapping[str, Any]) -> dict[str, Any]:
-    """Pin all cases and files of a folder."""
-    cases = {}
+    """Pin all cases and files of a folder. Refuse a file that is neither of a case nor known."""
+    cases, listed = {}, set(DOCUMENTS)
     for path in sorted(root.glob("*/manifest.json")):
         manifest = CaseManifest.from_json(path.read_text(encoding="utf-8"))
-        cases[manifest.case.case_id] = {
-            "role": ROLES[manifest.case.seed],
+        case = manifest.case
+        listed |= {f"{case.case_id}/{name}.json" for name in ("manifest", "metrics")}
+        listed |= {case.image["path"], case.waveform["path"]}
+        listed |= {stored.file for stored in manifest.tensors.values()}
+        cases[case.case_id] = {
             "identity_sha256": manifest.identity_sha256,
             "manifest_sha256": manifest.sha256,
         }
-    files = {name: _file_sha256(root / name) for name in _dataset_files(root)}
+    names = list(_dataset_files(root))
+    other = [name for name in names if name not in listed]
+    _require(not other, f"{root}: no manifest lists {other[:3]}, remove them")
+    files = {name: _file_sha256(root / name) for name in names}
     return {"schema": SCHEMA, "dataset": dict(dataset), "cases": cases, "files": files}
 
 
-def verify_dataset(root: Path, *, pins: Path = PINS) -> None:
+def verify_dataset(root: Path, *, pins: Path = PINS) -> list[ReleasedCase]:
     """Check a complete copy: the three cases, the list of files, every file and every tensor.
 
+    The cases differ only in the seed, and come from one checkpoint, code and scheduler.
     A download by ``hf download --local-dir`` also shows its revision. For another copy only the
     content is checked.
     """
@@ -578,5 +595,12 @@ def verify_dataset(root: Path, *, pins: Path = PINS) -> None:
         note = root / ".cache/huggingface/download" / f"{name}.metadata"
         revision = note.read_text().split()[0] if note.exists() else pinned["dataset"]["revision"]
         _require(revision == pinned["dataset"]["revision"], f"{name} is of revision {revision}")
-    for case_id in sorted(ids):
-        load_case(root, case_id, pins=pins).verify()
+    cases = [load_case(root, f"ai2v-seed{seed}", pins=pins) for seed in ROLES]
+    for case in cases:
+        case.case.check_version(cases[0].case)
+        for name in ("checkpoint_sha256", "code_revision", "scheduler_sha256"):
+            same = getattr(case.trace.profile, name) == getattr(cases[0].trace.profile, name)
+            _require(same, f"{case.case_id} has another {name} than {cases[0].case_id}")
+    for case in cases:
+        case.verify()
+    return cases

@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+import shutil
 from dataclasses import replace
 
 import pytest
@@ -114,7 +115,6 @@ def make_case(root, seed=17, tag="", profile=None, case=None, scale=None, **chan
     }
     values |= {k: v for k, v in changes.items() if k in values}
     values["noise"] = values["initial_latents"][:, :, 1:]
-    values["image_latent"] = values["initial_latents"][:, :, :1]
     values |= {k: v for k, v in changes.items() if k in values}
     layouts = dict(zip(INPUTS, ("N", "BCTHW", "BT", "BNSD", "BS", "TGD", "TW", "S")))
     layouts["token_ids"] = "BS"
@@ -185,18 +185,41 @@ def make_case(root, seed=17, tag="", profile=None, case=None, scale=None, **chan
 
 
 def pin(root):
-    path = root.parent / f"{root.name}-pins.json"
+    path = root.parent / "released_fixtures.json"
     dataset = {"repo_id": "someone/fixtures", "revision": "a" * 40}
     path.write_text(json.dumps(fixtures.build_pins(root, dataset)))
     return path
 
 
+def measure(root, manifest):
+    """Write metrics.json, and return the entries. Runs and steps that no file has are filled in."""
+    names = "case", "settings", "trace"
+    case = fixtures.ReleasedCase(root, *(getattr(manifest, x) for x in names), {}, {})
+    case.runs, case.tensors = dict(manifest.runs), dict(manifest.tensors)
+    if case.case.calibration:
+        for stream, block in case.case.streams:
+            for run, other in (("official", "official"), ("repeat", "official"), ("fp32", "fp32")):
+                for step in range(8):
+                    name, first = (f"{other}/{stream}/{block}/{i}" for i in (step, 3))
+                    found = case.tensors.get(name, case.tensors[first])
+                    case.tensors.setdefault(f"{run}/{stream}/{block}/{step}", found)
+    metrics, entries = runner.measure_case(case)
+    (root / case.case_id / "metrics.json").write_text(json.dumps(metrics))
+    return entries
+
+
 @pytest.fixture(scope="module")
 def dataset(tmp_path_factory):
-    """Three cases. Tests do not write to it."""
+    """Three cases with their measurements and entries. Tests do not write to it."""
     root = tmp_path_factory.mktemp("released") / "dataset"
     manifests = {seed: make_case(root, seed) for seed in (17, 42, 1337)}
+    entries = [entry for manifest in manifests.values() for entry in measure(root, manifest)]
+    save(entries, root.parent / "thresholds.json")
     return root, pin(root), manifests
+
+
+def verify(output):
+    runner.main(["--stage", "verify", "--output", str(output)])
 
 
 def refused(match):
@@ -303,7 +326,7 @@ def test_the_released_case_has_the_planned_size():
     assert len(fixtures.expected_runs(case)) == 3 * (8 + 40)
     held_out = replace(case, seed=42)
     assert len(fixtures.expected_runs(held_out)) == 2 * (8 + 10)
-    trace = 8 + 3 + 8
+    trace = 8 + 2 + 8
     inputs = 8 * 5 + 40 * 5
     everywhere = 3 * 8 * (2 + 5)  # prediction, timestep embedding and five block outputs
     at_the_switch = 2 * 2 * (1 + 5 * 9)
@@ -578,11 +601,7 @@ def test_three_cases_are_pinned(dataset, tmp_path):
         with refused("expected the cases"):
             fixtures.verify_dataset(root)
     good = json.loads(pins.read_text())
-    assert {k: v["role"] for k, v in good["cases"].items()} == {
-        "ai2v-seed17": "calibration",
-        "ai2v-seed42": "held_out",
-        "ai2v-seed1337": "held_out",
-    }
+    assert good["cases"].keys() == {"ai2v-seed17", "ai2v-seed42", "ai2v-seed1337"}
     path = tmp_path / "pins.json"
 
     def write(cases, **changes):
@@ -599,8 +618,8 @@ def test_three_cases_are_pinned(dataset, tmp_path):
     second = {**good["cases"], "ai2v-seed42-b": good["cases"]["ai2v-seed42"]}
     with refused("unexpected case 'ai2v-seed42-b'"):
         fixtures.load_pins(write(second))
-    held_out = {**good["cases"]["ai2v-seed17"], "role": "held_out"}
-    with refused("ai2v-seed17 has the role calibration"):
+    held_out = {**good["cases"]["ai2v-seed17"], "role": "held_out"}  # the seed gives the role
+    with refused("ai2v-seed17: unsupported structure"):
         fixtures.load_pins(write({**good["cases"], "ai2v-seed17": held_out}))
     with refused("SHA-256"):
         missing = {**good["cases"]["ai2v-seed17"], "manifest_sha256": None}
@@ -703,11 +722,46 @@ def test_files_are_checked_when_they_are_read(tmp_path):
         case.source("image")
 
 
-def test_noise_and_image_latent_belong_to_the_latents(tmp_path):
-    make_case(tmp_path / "a", image_latent=random("other", shape=(1, 16, 1, 2, 2)))
+def test_noise_belongs_to_the_latents(tmp_path):
+    make_case(tmp_path / "a", noise=random("other", shape=(1, 16, 1, 2, 2)))
     case = fixtures.load_case(tmp_path / "a", "ai2v-seed17", pins=pin(tmp_path / "a"))
-    with refused("not the initial latents"):
+    with refused("not the one of the initial latents"):
         case.verify()
+
+
+OTHER_VERSION = {
+    "prompt": dict(case={"prompt": "bye"}),
+    "image": dict(case={"image": {"path": "sources/image", "sha256": "e" * 64}}),
+    "waveform": dict(case={"waveform": {"path": "sources/waveform", "sha256": "e" * 64}}),
+    "fixture_version": dict(case={"fixture_version": "small.v2"}),
+    "blocks": dict(case={"blocks": (0, 1)}),
+    "checkpoint_sha256": dict(profile={"checkpoint_sha256": "e" * 64}),
+    "code_revision": dict(profile={"code_revision": "59eb"}),
+    "scheduler_sha256": dict(profile={"scheduler_sha256": "e" * 64}),
+}
+
+
+@pytest.mark.parametrize("name", OTHER_VERSION)
+@pytest.mark.parametrize("seed", [17, 1337])
+def test_cases_differ_only_in_the_seed(dataset, tmp_path, name, seed):
+    root = shutil.copytree(dataset[0], tmp_path / "dataset")
+    shutil.rmtree(root / f"ai2v-seed{seed}")
+    make_case(root, seed, **OTHER_VERSION[name])
+    with refused(f"differs in .*'{name}'|has another {name} than"):
+        fixtures.verify_dataset(root, pins=pin(root))
+
+
+def test_only_listed_files_are_pinned(dataset, tmp_path):
+    root = shutil.copytree(dataset[0], tmp_path / "dataset")
+    for name in ("README.md", "LICENSE", "NOTICE", ".gitattributes"):
+        (root / name).write_text("text")
+    fixtures.verify_dataset(root, pins=pin(root))
+    assert {"README.md", "LICENSE", "NOTICE"} <= json.loads(pin(root).read_text())["files"].keys()
+    for name in ("ai2v-seed17/old.safetensors", "ai2v-seed17/README.md", "notes.txt"):
+        (root / name).write_text("left over")
+        with refused(f"no manifest lists .'{name}'"):
+            pin(root)
+        (root / name).unlink()
 
 
 # The streams that seed 17 publishes at all eight steps, for two of the blocks.
@@ -753,25 +807,150 @@ def test_from_the_files_to_a_verdict(dataset, tmp_path):
         grade(entries, replace(native, input_sha256=phase), official, fp32=wide, **where)
 
 
-def test_metrics_match_the_entries(dataset):
-    """Each entry holds the largest of its measurements, so one changed number is seen."""
+@pytest.fixture
+def check(dataset, tmp_path):
+    """Check the entries of the dataset with other measurements of a seed."""
     root, pins, _ = dataset
-    case = fixtures.load_case(root, "ai2v-seed17", pins=pins)
-    metrics, entries = runner.measure_case(case, STREAMS)
-    runner.check_metrics(metrics, entries)
+    entries = load_registry([PROFILE_ID], root.parent / "thresholds.json")
+    names = {seed: f"ai2v-seed{seed}" for seed in (17, 42, 1337)}
+    cases = {seed: fixtures.load_case(root, name, pins=pins) for seed, name in names.items()}
+
+    def run(change=lambda metrics: None, seed=17, entries=entries):
+        name = names[seed]
+        metrics = json.loads((root / name / "metrics.json").read_text())
+        metrics = change(metrics) or metrics
+        (tmp_path / name).mkdir(exist_ok=True)
+        (tmp_path / name / "metrics.json").write_text(json.dumps(metrics))
+        runner.check_metrics(replace(cases[seed], root=tmp_path), entries)
+        return metrics
+
+    run.entries = entries
+    return run
+
+
+def test_largest_measurements_are_the_entries(check):
+    """The largest numbers of seed 17 give the limits. A larger one and a missing one are seen."""
+    metrics = check()
+    assert len(metrics["measurements"]) == 8 * len(check.entries) == 8 * 23
     for number, row in enumerate(metrics["measurements"]):
         for kind, metric in ((k, m) for k in ("measured", "repeat") for m in METRICS):
-            rows = [dict(x) for x in metrics["measurements"]]
-            rows[number][kind] = {**row[kind], metric: 0.4}
-            with refused(f"{row['stream']}/{row['block']}: |reported_only differs"):
-                runner.check_metrics({**metrics, "measurements": rows}, entries)
-    for content, message in (
-        ({**metrics, "measurements": metrics["measurements"][1:]}, "other inputs than the entry"),
-        ({**metrics, "measurements": metrics["measurements"][8:]}, "entries and measurements"),
-        ({**metrics, "reported_only": {"prediction/model": "wide"}}, "reported_only differs"),
-    ):
-        with refused(message):
-            runner.check_metrics(content, entries)
+            name = f"{row['stream']}/{row['block']}"
+            same = [x[kind] for x in metrics["measurements"] if x["block"] == row["block"]]
+            same = [x[metric] or 0 for x in same if x["stream"] == row["stream"]]
+
+            def change(content, value):
+                content["measurements"][number][kind][metric] = value
+
+            values = [0.4]
+            if same.count(row[kind][metric]) == 1 and row[kind][metric] == max(same) > 0:
+                values.append(0.0)
+            for value in values:
+                with refused(f"{name}: |reported_only differs"):
+                    check(lambda content: change(content, value))
+    with refused("reported_only differs"):
+        check(lambda content: content.update(reported_only={"prediction/model": "wide"}))
+    first = check.entries[0]
+    for entries in (check.entries[1:], [replace(first, profile_id="other"), *check.entries[1:]]):
+        with refused("entries and measurements differ"):
+            check(entries=entries)
+    for name in ("official_records", "fp32_records"):
+        records = dict(getattr(first, name))
+        records[next(iter(records))] = "e" * 64
+        with refused(f"prediction/model: the entry names other {name.split('_')[0]} runs"):
+            check(entries=[replace(first, **{name: records}), *check.entries[1:]])
+    with refused("other inputs than the entry"):
+        check(entries=[replace(first, inputs=first.inputs[::-1]), *check.entries[1:]])
+
+
+@pytest.mark.parametrize("seed", [17, 42, 1337])
+def test_measurements_are_complete(check, seed):
+    """For the held-out seeds this is all that is checked: they have no entries."""
+    metrics = check(seed=seed)
+    rows, last = metrics["measurements"], len(metrics["measurements"]) - 1
+    kinds = ("measured", "repeat") if seed == 17 else ("measured",)
+    assert all(row.keys() & {"measured", "repeat"} == {*kinds} for row in rows)
+    assert len(rows) == (184 if seed == 17 else 2 * 8 + 2 * 2 * 6)
+    for wrong in (rows[1:], rows[:-1], [*rows, rows[-1]], [rows[1], rows[0], *rows[2:]], []):
+        with refused("not one measurement for each run"):
+            check(lambda content: {**content, "measurements": wrong}, seed)
+    for number in (0, last):
+        row = rows[number]
+        records = {**row["records"], "fp32": "e" * 64}
+        for change in (
+            {"step": 5 if row["step"] != 5 else 4},
+            {"records": records},
+            {"records": {k: v for k, v in row["records"].items() if k != "official"}},
+            {"input_sha256": "e" * 64},
+            {"note": "x"},
+        ):
+            wrong = [*rows[:number], {**row, **change}, *rows[number + 1 :]]
+            with refused("not one measurement for each run"):
+                check(lambda content: {**content, "measurements": wrong}, seed)
+        for kind in kinds:
+            fields = row[kind]
+            for value, message in (
+                (None, f"no valid {kind}"),
+                ({k: v for k, v in fields.items() if k != "relative_l2"}, f"no valid {kind}"),
+                ({**fields, "relative_l2": None}, "invalid comparison metric|no valid"),
+                ({**fields, "relative_l2": -1.0}, "invalid comparison metric"),
+                ({**fields, "max_abs": float("inf")}, "invalid comparison|constant|finite"),
+                ({**fields, "boundary": "model/step9"}, "holds a comparison of"),
+                ({**fields, "stream": "ffn.output"}, "holds a comparison of"),
+            ):
+                wrong = [*rows[:number], {**row, kind: value}, *rows[number + 1 :]]
+                with refused(message):
+                    check(lambda content: {**content, "measurements": wrong}, seed)
+            missing = {k: v for k, v in row.items() if k != kind}
+            with refused(f"no valid {kind}"):
+                wrong = [*rows[:number], missing, *rows[number + 1 :]]
+                check(lambda content: {**content, "measurements": wrong}, seed)
+    with refused("unsupported structure"):
+        check(lambda content: {"anything": 1}, seed)
+    for change in ({"case_id": "ai2v-seed18"}, {"fixture_version": "small.v2"}):
+        with refused("is of another case"):
+            check(lambda content: {**content, **change}, seed)
+
+
+def test_verify_compares_runs_measurements_and_entries(dataset, tmp_path):
+    """A stage that is repeated needs new measurements and entries, for every seed."""
+    root = shutil.copytree(dataset[0].parent, tmp_path / "out") / "dataset"
+    verify(root.parent)
+    for seed in (42, 17):
+        manifest = make_case(root, seed, tag="again")  # equal tensors of other runs
+        pin(root)
+        with refused("not one measurement for each run"):
+            verify(root.parent)
+        entries = measure(root, manifest)
+        pin(root)
+        if seed == 17:
+            with refused("the entry names other official runs"):
+                verify(root.parent)
+            save(entries, root.parent / "thresholds.json")
+        verify(root.parent)
+    path = root / "ai2v-seed1337/metrics.json"
+    path.write_text(json.dumps({"anything": 1}))
+    pin(root)
+    with refused("unsupported structure"):
+        verify(root.parent)
+
+
+def test_seal_refuses_measurements_of_other_runs(dataset, tmp_path):
+    root, pins, _ = dataset
+    entries = load_registry([PROFILE_ID], root.parent / "thresholds.json")
+    where = tmp_path / "dataset", tmp_path / "pins.json"
+    for seed in (17, 42, 1337):
+        case = fixtures.load_case(root, f"ai2v-seed{seed}", pins=pins)
+        key = "fp32/model/3"
+        other = replace(case.runs[key], record=record("fp32", "model", "repeated"))
+        with refused("not one measurement for each run"):
+            runner.seal(replace(case, runs={**case.runs, key: other}), *where, entries)
+        assert not (tmp_path / f"dataset/{case.case_id}").exists()
+        if seed == 17:
+            with refused("entries and measurements differ"):
+                runner.seal(case, *where, ())
+        runner.seal(case, *where, entries)
+    fixtures.verify_dataset(where[0], pins=where[1])
+    assert json.loads(where[1].read_text())["cases"] == json.loads(pins.read_text())["cases"]
 
 
 @pytest.mark.parametrize(
@@ -786,4 +965,5 @@ def test_a_stream_without_a_valid_limit_is_only_reported(tmp_path, scale, messag
     assert len(metrics["measurements"]) == 16
     assert metrics["reported_only"].keys() == {"prediction/model"}
     assert message in metrics["reported_only"]["prediction/model"]
-    runner.check_metrics(metrics, entries)
+    save(measure(tmp_path / "a", manifest), tmp_path / "thresholds.json")
+    runner.check_metrics(case, load_registry([PROFILE_ID], tmp_path / "thresholds.json"))

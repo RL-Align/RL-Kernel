@@ -16,8 +16,13 @@ Each stage is one process, writes its files and skips what is complete::
 
 ``--weights`` holds ``LongCat-Video-Avatar-1.6`` and ``LongCat-Video``. ``case.json`` has the fields
 of ``FixtureCase`` without the seed, and its sources are relative to its folder. ``propose`` writes
-``<output>/thresholds.json``, and ``seal`` writes ``<output>/released_fixtures.json``. After that,
-the work files of a seed can be deleted. The GPU stages need ``CUBLAS_WORKSPACE_CONFIG=:4096:8``.
+``<output>/thresholds.json``, and ``seal`` writes ``<output>/released_fixtures.json``. The GPU
+stages need ``CUBLAS_WORKSPACE_CONFIG=:4096:8``. A case that differs in more than the seed needs
+another ``--output``, also after a stop at a wrong image.
+
+Only ``seal`` pins files, and it needs the work files. So put ``README.md``, ``LICENSE`` and
+``NOTICE`` into the dataset folder first, then seal the last seed, then delete the work files. A
+stage that is repeated needs ``propose`` and ``seal`` again.
 
 It runs only the distilled AI2V path, because ``capture_reference`` accepts no other. A row with
 another path uses ``input_sha256``, the manifest and the two gradient functions.
@@ -55,7 +60,7 @@ from rl_engine.validation.cross_config._json import strict_json_loads
 
 from . import released_fixtures as fixtures
 from .evidence_schema import INPUTS, PHASES, AvatarTrace, CaptureProfile, TensorRecord
-from .fixture_comparators import measure_fixture
+from .fixture_comparators import FixtureMetrics, measure_fixture
 from .reference_capture import REFERENCE_REVISION, capture_reference
 from .reference_runs import fp32_attention, fp32_attention_varlen
 from .released_fixtures import (
@@ -71,6 +76,7 @@ from .released_fixtures import (
     input_sha256,
 )
 from .strict_profile import (
+    STRICT_FLAGS,
     RunRecord,
     check_vendor_attention,
     current_profile_id,
@@ -145,13 +151,11 @@ def check_release(weights: Path, components: Iterable[str]) -> None:
         verify_component(weights / SNAPSHOTS[COMPONENTS[component][0]], component)
 
 
-def load_dit(weights: Path, device: str) -> torch.nn.Module:
+def load_dit(
+    weights: Path, device: str, components: Iterable[str] = ("dit", "dmd", "opsd")
+) -> torch.nn.Module:
     """Load the DiT and both adapters like the demo. ``enable_lora_mix`` rounds them to BF16."""
-    check_release(weights, ("dit", "dmd", "opsd"))
-    return _build_dit(weights, device)
-
-
-def _build_dit(weights: Path, device: str) -> torch.nn.Module:
+    check_release(weights, components)
     from longcat_video.modules.avatar.longcat_video_dit_avatar import (
         LongCatVideoAvatarTransformer3DModel,
     )
@@ -168,8 +172,7 @@ def _build_dit(weights: Path, device: str) -> torch.nn.Module:
 
 def load_pipeline(weights: Path) -> tuple[Any, CaptureProfile]:
     """Load the pipeline of ``run_demo_avatar_single_audio_to_video.py`` on the current card."""
-    check_release(weights, COMPONENTS)
-    dit = _build_dit(weights, "cuda")
+    dit = load_dit(weights, "cuda", COMPONENTS)
     from longcat_video.audio_process import get_audio_encoder, get_audio_feature_extractor
     from longcat_video.pipeline_longcat_video_avatar import (
         AutoencoderKLWan,
@@ -233,12 +236,11 @@ def read_call(
 def active_adapter(dit: torch.nn.Module) -> str:
     """Read the phase from every layer of both released adapters. Exactly one must be on."""
     mix = dit.lora_mix_config or {}
-    keys = {"dmd": mix.get("dmd_key"), "opsd": mix.get("opsd_key")}
-    enabled = sorted(dit.active_loras) == sorted(map(str, keys.values()))
-    _require(enabled, f"the enabled adapters are {dit.active_loras}")
+    named = [mix.get("dmd_key"), mix.get("opsd_key")] == sorted(dit.active_loras) == ["dmd", "opsd"]
+    _require(named, f"the enabled adapters are {dit.active_loras}, mixed as {mix}")
     on = []
-    for phase, key in keys.items():
-        states = {(lora.use_lora, float(lora.multiplier)) for lora in dit.lora_dict[key].loras}
+    for phase in ("dmd", "opsd"):
+        states = {(lora.use_lora, float(lora.multiplier)) for lora in dit.lora_dict[phase].loras}
         _require(len(states) == 1, f"the layers of {phase} differ: {sorted(states)}")
         used, multiplier = states.pop()
         _require(multiplier == float(used), f"{phase} has the multiplier {multiplier}")
@@ -515,9 +517,8 @@ def generate(pipe: Any, profile: CaptureProfile, work: WorkCase) -> tuple[Avatar
         )
     tensors = {name: capture.tensors[name] for name in INPUTS}
     tensors |= {f"next_latents.{i}": capture.tensors[f"{i}.next_latents"] for i in STEPS}
-    latents = tensors["initial_latents"]
-    tensors |= {"image_latent": latents[:, :, :1], "noise": latents[:, :, 1:]}
-    return capture.trace, {**tensors, "token_ids": tokens[0]}
+    noise = tensors["initial_latents"][:, :, 1:]
+    return capture.trace, {**tensors, "noise": noise, "token_ids": tokens[0]}
 
 
 def run_official(load: Callable[[], tuple[Any, CaptureProfile]], work: WorkCase, run: str) -> None:
@@ -539,6 +540,8 @@ def run_official(load: Callable[[], tuple[Any, CaptureProfile]], work: WorkCase,
 
     def call(step: int, args: tuple, kwargs: Mapping[str, Any]) -> torch.Tensor:
         inputs, key = read_call(forward, args, kwargs, DIT_ARGUMENTS), f"{run}/model/{step}"
+        latents, mask = inputs["hidden_states"], inputs["encoder_attention_mask"]
+        work.case.check_shapes(tuple(latents.shape), tuple(mask.shape))
         adapter = active_adapter(dit)
         digest = input_sha256(inputs, DIT_LAYOUTS, adapter)
         result, outputs, new, record = record_dit(
@@ -578,6 +581,7 @@ def run_fp32(load: Callable[[], torch.nn.Module], work: WorkCase) -> None:
     mix = dit.lora_mix_config
     dit.enable_lora_mix(mix["dmd_key"], mix["opsd_key"], mix["mix_alpha"], mix["mix_steps"])
     require_rounded(weights_of(dit))
+    torch.cuda.empty_cache()  # the BF16 weights would count as reserved
     for step in STEPS:
         if f"fp32/model/{step}" in work.runs:
             continue
@@ -603,7 +607,11 @@ def make_output_gradient(block: int, shape: tuple[int, ...]) -> torch.Tensor:
 
 
 def run_gradients(load: Callable[[], torch.nn.Module], work: WorkCase) -> None:
-    """Run each selected block alone on its recorded inputs, with only that block on the card."""
+    """Run each selected block alone on its recorded inputs, with only that block on the card.
+
+    In BF16 its output must be the ``block.output`` of the DiT call. An FP32 block gets rounded
+    inputs, so nothing recorded is equal to its output.
+    """
     work.require_official()
     dit, profile_id = load(), current_profile_id()
     dit.requires_grad_(False)
@@ -616,6 +624,7 @@ def run_gradients(load: Callable[[], torch.nn.Module], work: WorkCase) -> None:
             for module in modules:
                 dtype = torch.float32 if run == "fp32" else torch.bfloat16
                 module.requires_grad_(False).to("cuda", dtype)
+            torch.cuda.empty_cache()
             function = fp32_gradients if run == "fp32" else official_gradients
             for step in work.case.block_steps:
                 key = f"{run}/{name}/{step}"
@@ -626,14 +635,38 @@ def run_gradients(load: Callable[[], torch.nn.Module], work: WorkCase) -> None:
                 gradient = make_output_gradient(index, inputs["x"].shape)
                 new = {"output_gradient": gradient}
                 digest = input_sha256({**inputs, **new}, BLOCK_LAYOUTS, adapter)
-                outputs, record = function(
-                    block, _move(inputs, "cuda"), gradient.cuda(), profile_id
-                )
+                recorded = work.tensor(f"official/block.output/{name}/{step}")
+
+                def compare(module: Any, args: Any, result: torch.Tensor) -> None:
+                    same = torch.equal(_cpu(result), recorded)
+                    _require(same, f"{key}: the block alone does not give the recorded output")
+
+                official = run != "fp32"
+                with block.register_forward_hook(compare) if official else contextlib.nullcontext():
+                    outputs, record = function(
+                        block, _move(inputs, "cuda"), gradient.cuda(), profile_id
+                    )
                 named = {(stream, name): x for stream, x in outputs.items()}
                 found = FixtureRun(adapter, digest, record)
                 work.add_call(key, found, named, {name: new} if run == "official" else {})
         for module in modules:
             module.to("cpu", torch.bfloat16)
+
+
+def _measured_steps(case: FixtureCase, stream: str) -> list[int]:
+    return [x for x in STEPS if case.calibration or fixtures._published(case, "fp32", stream, x)]
+
+
+def _measurement(work: ReleasedCase, stream: str, block: str, step: int) -> dict[str, Any]:
+    """What a measurement compares: the input and the record of each run."""
+    runs = {run: work.runs[fixtures.run_key(run, stream, block, step)] for run in work.case.runs}
+    return dict(
+        stream=stream,
+        block=block,
+        step=step,
+        input_sha256=runs["official"].input_sha256,
+        records={run: found.record.digest for run, found in runs.items()},
+    )
 
 
 def measure_case(
@@ -651,12 +684,11 @@ def measure_case(
         stream, block = item
         samples = {
             step: [work.run_tensor(run, stream, block, step) for run in case.runs]
-            for step in STEPS
-            if case.calibration or f"fp32/{stream}/{block}/{step}" in work.tensors
+            for step in _measured_steps(case, stream)
         }
         rows = []
         for step, (official, *repeat, fp32) in samples.items():
-            row = dict(stream=stream, block=block, step=step, input_sha256=official.input_sha256)
+            row = _measurement(work, stream, block, step)
             pairs = [("measured", official, fp32), *(("repeat", x, official) for x in repeat)]
             for kind, ours, theirs in pairs:
                 where = dict(stream=stream, boundary=f"{block}/step{step}")
@@ -702,32 +734,58 @@ def _limit_problem(rows: list[dict[str, Any]]) -> str | None:
     return None
 
 
-def report(metrics: Mapping[str, Any], entries: Iterable[ThresholdEntry]) -> None:
-    """Print the largest distance to FP32 per stream. It is no grade."""
-    known = {f"{e.stream}/{e.block}": e.measured_relative_l2 for e in entries}
-    for name, rows in _by_stream(metrics).items():
-        worst, limit = _largest(rows, "measured", "relative_l2"), known.get(name)
-        share = f", {worst / limit:.2f} of the entry" if limit else ""
-        print(f"{metrics['case_id']} {name}: {worst:.3e} at {len(rows)} steps{share}")
+def check_metrics(work: ReleasedCase, entries: Iterable[ThresholdEntry]) -> None:
+    """Check ``metrics.json`` of a case, and for seed 17 the entries, against the runs of the case.
 
-
-def _by_stream(metrics: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    Every stream, block, step and comparison is there once and finite, with the records of the
+    runs. The largest values of seed 17 are those of the entries, which name the same records. It
+    measures nothing again, so another number that is too small is not seen.
+    """
+    case, path = work.case, work.root / work.case_id / "metrics.json"
+    metrics = strict_json_loads(path.read_text(encoding="utf-8"))
+    names = {"case_id", "fixture_version", "measurements", "reported_only"}
+    fits = isinstance(metrics, dict) and metrics.keys() == names
+    _require(fits, f"{path}: unsupported structure")
+    same = (metrics["case_id"], metrics["fixture_version"]) == (case.case_id, case.fixture_version)
+    _require(same, f"{path} is of another case")
+    kinds = ("measured", "repeat") if case.calibration else ("measured",)
+    expected = [
+        _measurement(work, stream, block, step)
+        for stream, block in case.streams
+        for step in _measured_steps(case, stream)
+    ]
+    found = [{k: v for k, v in row.items() if k not in kinds} for row in metrics["measurements"]]
+    _require(found == expected, f"{path}: not one measurement for each run, repeat propose")
     rows: dict[str, list[dict[str, Any]]] = {}
     for row in metrics["measurements"]:
-        rows.setdefault(f"{row['stream']}/{row['block']}", []).append(row)
-    return rows
-
-
-def check_metrics(metrics: Mapping[str, Any], entries: Iterable[ThresholdEntry]) -> None:
-    """Refuse measurements of seed 17 that do not give exactly the entries."""
-    rows, version = _by_stream(metrics), metrics["fixture_version"]
-    found = {f"{e.stream}/{e.block}": e for e in entries if e.fixture_version == version}
+        name = f"{row['stream']}/{row['block']}"
+        rows.setdefault(name, []).append(row)
+        for kind in kinds:
+            try:
+                value = FixtureMetrics(**row[kind])
+            except (KeyError, TypeError) as error:
+                raise ValueError(f"{path}: {name} has no valid {kind}: {error}") from error
+            same = (value.stream, value.boundary) == (
+                row["stream"],
+                f"{row['block']}/step{row['step']}",
+            )
+            _require(same, f"{path}: {name} holds a comparison of {value.stream} {value.boundary}")
     listed = {name: _limit_problem(x) for name, x in rows.items() if _limit_problem(x)}
     _require(listed == metrics["reported_only"], "reported_only differs from the measurements")
-    _require(found.keys() == rows.keys() - listed.keys(), "entries and measurements differ")
-    for name, entry in found.items():
+    if not case.calibration:
+        return
+    key = work.runs["official/model/0"].record.profile_id, case.fixture_version
+    proposed = {
+        f"{e.stream}/{e.block}": e for e in entries if (e.profile_id, e.fixture_version) == key
+    }
+    _require(proposed.keys() == rows.keys() - listed.keys(), "entries and measurements differ")
+    for name, entry in proposed.items():
         inputs = [row["input_sha256"] for row in rows[name]]
         _require(inputs == list(entry.inputs), f"{name}: other inputs than the entry")
+        for kind, runs in (("official", ("official", "repeat")), ("fp32", ("fp32",))):
+            digests = {row["records"][run] for row in rows[name] for run in runs}
+            same = digests == set(getattr(entry, f"{kind}_records").values())
+            _require(same, f"{name}: the entry names other {kind} runs, repeat propose")
         for kind in ("measured", "repeat"):
             for metric in ("relative_l2", "max_abs_over_rms"):
                 value = _largest(rows[name], kind, metric)
@@ -735,11 +793,17 @@ def check_metrics(metrics: Mapping[str, Any], entries: Iterable[ThresholdEntry])
                 _require(same, f"{name}: {kind}_{metric} is not the largest measurement")
 
 
-def seal(work: WorkCase, dataset: Path, pins: Path) -> CaseManifest:
-    """Link the published files of a complete case into ``dataset`` and pin the whole folder."""
+def seal(
+    work: ReleasedCase, dataset: Path, pins: Path, entries: Iterable[ThresholdEntry]
+) -> CaseManifest:
+    """Link the published files of a complete case into ``dataset`` and pin the whole folder.
+
+    Both are on one file system. A file in ``dataset`` that no case lists is refused.
+    """
     names = fixtures.expected_tensors(work.case)
     tensors = {name: x for name, x in work.tensors.items() if name in names}
     manifest = CaseManifest(work.case, work.settings, work.trace, work.runs, tensors)
+    check_metrics(work, entries)
     files = {stored.file for stored in tensors.values()} | {f"{work.case_id}/metrics.json"}
     files |= {work.case.image["path"], work.case.waveform["path"]}
     for name in ("image", "waveform"):
@@ -748,10 +812,7 @@ def seal(work: WorkCase, dataset: Path, pins: Path) -> CaseManifest:
         path = dataset / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.unlink(missing_ok=True)
-        try:
-            os.link(work.root / name, path)
-        except OSError:  # another file system
-            shutil.copyfile(work.root / name, path)
+        os.link(work.root / name, path)
     text = manifest.to_json(indent=1)
     (dataset / work.case_id / "manifest.json").write_text(text, encoding="utf-8")
     before = fixtures.load_pins(pins if pins.exists() else fixtures.PINS)
@@ -760,9 +821,12 @@ def seal(work: WorkCase, dataset: Path, pins: Path) -> CaseManifest:
     return manifest
 
 
-def _open_work(case_path: Path, seed: int, output: Path) -> WorkCase:
+def _open_work(case_path: Path, seed: int, output: Path, dataset: Path) -> WorkCase:
     fields = strict_json_loads(case_path.read_text(encoding="utf-8"))
     case = FixtureCase(**{**fields, "seed": seed})
+    for path in (*output.glob("work/*/case.json"), *dataset.glob("*/manifest.json")):
+        content = strict_json_loads(path.read_text(encoding="utf-8"))
+        case.check_version(FixtureCase(**content.get("case", content)))
     work = WorkCase(output / "work", case)
     for name, source in (("image", case.image), ("waveform", case.waveform)):
         path = work.root / source["path"]
@@ -792,39 +856,39 @@ def main(argv: list[str] | None = None) -> None:
         pins, thresholds = args.output / pins.name, args.output / thresholds.name
     entries = load_registry(load_profiles(), thresholds) if thresholds.exists() else ()
     if args.stage == "verify":
-        fixtures.verify_dataset(dataset, pins=pins)
-        metrics = (dataset / "ai2v-seed17/metrics.json").read_text(encoding="utf-8")
-        check_metrics(strict_json_loads(metrics), entries)
+        for case in fixtures.verify_dataset(dataset, pins=pins):
+            check_metrics(case, entries)
         print(f"{dataset}: verified against {pins}")
         return
     _require(None not in (args.output, args.case, args.seed), "expected --output, --case, --seed")
-    work = _open_work(args.case, args.seed, args.output)
     if args.stage in ("official", "fp32", "gradients"):
         _require(args.weights is not None, "expected --weights")
-        before = set(work.runs)
-        if args.stage == "fp32":
-            run_fp32(lambda: load_dit(args.weights, "cuda"), work)
-        elif args.stage == "gradients":
-            run_gradients(lambda: load_dit(args.weights, "cpu"), work)
-        elif args.run == "b":
-            run_official(lambda: load_pipeline(args.weights), work, "repeat")
-        else:
-            free = shutil.disk_usage(args.output).free / 2**30
-            enough = free >= args.min_free_gib or not work.case.calibration
-            _require(enough, f"{free:.0f} GiB free, expected {args.min_free_gib}")
-            run_official(lambda: load_pipeline(args.weights), work, "official")
-        peaks = [work.runs[k].record.memory["peak_reserved_gib"] for k in work.runs.keys() - before]
-        print(f"{len(peaks)} new runs, {max(peaks, default=0):.2f} GiB reserved at most")
+        name, value = "CUBLAS_WORKSPACE_CONFIG", STRICT_FLAGS["cublas_workspace_config"]
+        _require(os.environ.get(name) == value, f"start Python with {name}={value}")
+    work = _open_work(args.case, args.seed, args.output, dataset)
+    before = set(work.runs)
+    if args.stage == "fp32":
+        run_fp32(lambda: load_dit(args.weights, "cuda"), work)
+    elif args.stage == "gradients":
+        run_gradients(lambda: load_dit(args.weights, "cpu"), work)
+    elif args.stage == "official":
+        free = shutil.disk_usage(args.output).free / 2**30
+        enough = free >= args.min_free_gib or args.run == "b" or not work.case.calibration
+        _require(enough, f"{free:.0f} GiB free, expected {args.min_free_gib}")
+        run = {"a": "official", "b": "repeat"}[args.run]
+        run_official(lambda: load_pipeline(args.weights), work, run)
     elif args.stage == "propose":
         metrics, new = measure_case(work)
-        report(metrics, entries)
         work.write("metrics.json", metrics)
         if new:
             save(new, thresholds)
-            print(f"{len(new)} entries in {thresholds}, not proposed: {metrics['reported_only']}")
+        print(f"{work.case_id}: {len(new)} entries, reported only: {metrics['reported_only']}")
     else:
-        manifest = seal(work, dataset, pins)
+        manifest = seal(work, dataset, pins, entries)
         print(f"{work.case_id}: identity {manifest.identity_sha256}, manifest {manifest.sha256}")
+    peaks = [work.runs[k].record.memory["peak_reserved_gib"] for k in work.runs.keys() - before]
+    if peaks:
+        print(f"{len(peaks)} new runs, {max(peaks):.2f} GiB reserved at most")
 
 
 if __name__ == "__main__":

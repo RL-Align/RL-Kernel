@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -81,10 +83,13 @@ def weights(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "CODE_SHA256", hashlib.sha256(lines.encode()).hexdigest())
     monkeypatch.setattr(runner, "_code_root", lambda: code)
 
-    def build(*args):
+    def build(*args, **kwargs):
         raise RuntimeError("loading starts")
 
-    monkeypatch.setattr(runner, "_build_dit", build)
+    model = SimpleNamespace(from_pretrained=build)
+    vendor = SimpleNamespace(LongCatVideoAvatarTransformer3DModel=model)
+    name = "longcat_video.modules.avatar.longcat_video_dit_avatar"
+    monkeypatch.setitem(sys.modules, name, vendor)
     return root, code
 
 
@@ -126,10 +131,81 @@ def test_wrong_weights_stop_before_loading(weights):
     stops("loading starts", loaders[1:], error=RuntimeError)
 
 
+@pytest.fixture
+def start(tmp_path, monkeypatch):
+    """Start a GPU stage by the command line. The loaders raise."""
+
+    def load(*args):
+        raise RuntimeError("loading starts")
+
+    monkeypatch.setattr(runner, "load_pipeline", load)
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    (tmp_path / "sources").mkdir()
+    output = tmp_path / "out"
+
+    def run(seed, **changes):
+        case = {**CASE, **changes}
+        for name in ("image", "waveform"):
+            path = tmp_path / f"sources/{name}"
+            path.write_text(changes.get(name, name))
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            case[name] = {"path": f"sources/{name}", "sha256": digest}
+        (tmp_path / "case.json").write_text(json.dumps(case))
+        where = ["--weights", tmp_path, "--case", tmp_path / "case.json", "--output", output]
+        args = ["--stage", "official", "--seed", seed, "--min-free-gib", 0, *where]
+        runner.main([str(x) for x in args])
+
+    return run, output
+
+
+@pytest.mark.parametrize("value", [None, ":16:8", ""])
+def test_gpu_stage_needs_the_cublas_setting(start, monkeypatch, value):
+    run, output = start
+    with pytest.raises(RuntimeError, match="loading starts"):
+        run(17)
+    shutil.rmtree(output)
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG")
+    if value is not None:
+        monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", value)
+    with refused("start Python with CUBLAS_WORKSPACE_CONFIG=:4096:8"):
+        run(17)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+def test_other_version_stops_before_loading(start, sealed):
+    """The first case is in the work folder, or its work files are gone after the seal."""
+    run, output = start
+    with pytest.raises(RuntimeError, match="loading starts"):
+        run(17)
+    if sealed:
+        case = json.loads((output / "work/ai2v-seed17/case.json").read_text())
+        (output / "dataset/ai2v-seed17").mkdir(parents=True)
+        (output / "dataset/ai2v-seed17/manifest.json").write_text(json.dumps({"case": case}))
+        shutil.rmtree(output / "work")
+    changes = dict(prompt="bye", image="other", waveform="other", fixture_version="small.v2")
+    for name, value in {**changes, "blocks": [0], "num_frames": 9}.items():
+        for seed in (17, 42):
+            with refused(f"differs in .*'{name}'.* from ai2v-seed17"):
+                run(seed, **{name: value})
+            assert not (output / "work/ai2v-seed42").exists()
+    for seed in (42, 17):  # a refused case leaves nothing behind
+        with pytest.raises(RuntimeError, match="loading starts"):
+            run(seed)
+
+
 def test_active_adapter_reads_the_network(build_dit):
     dit = build_dit(2)
     with refused("the enabled adapters are"):
         runner.active_adapter(dit)
+    dit.enable_lora_mix("opsd", "dmd", mix_alpha=1.0, mix_steps=4)  # each has the other's steps
+    with refused("mixed as .*'dmd_key': 'opsd'"):
+        runner.active_adapter(dit)
+    dit.lora_dict["other"] = dit.lora_dict["opsd"]
+    dit.enable_lora_mix("dmd", "other", mix_alpha=1.0, mix_steps=4)
+    with refused("mixed as .*'opsd_key': 'other'"):
+        runner.active_adapter(dit)
+    del dit.lora_dict["other"]
     dit.enable_lora_mix("dmd", "opsd", mix_alpha=1.0, mix_steps=4)
     for step in (0, 3, 4, 7, 3):
         dit.set_lora_mix_step(step)
@@ -346,6 +422,28 @@ def unfinished(made, tmp_path, seed, drop):
     return runner.WorkCase(tmp_path / "work", case)
 
 
+def test_image_of_another_size_stops_at_the_first_call(made, tmp_path):
+    """The pipeline takes the size from the ratio of the image, like the uncropped demo image."""
+    from PIL import Image
+
+    case = json.loads((made / "case.json").read_text())
+    shutil.copytree(made / "sources", tmp_path / "sources")
+    path = tmp_path / case["image"]["path"]
+    Image.open(path).resize((768, 512)).save(path)
+    case["image"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    (tmp_path / "case.json").write_text(json.dumps(case))
+    where = {"weights": made / "weights", "case": tmp_path / "case.json", "output": tmp_path}
+    args = [str(x) for name, value in where.items() for x in (f"--{name}", value)]
+
+    def must_not_run(*args):
+        raise AssertionError("the DiT runs")
+
+    with patch.object(runner, "record_dit", must_not_run):
+        with refused(r"latents \(1, 16, 2, 64, 96\), not \(1, 16, 2, 60, 104\)"):
+            runner.main(["--stage", "official", "--seed", "17", "--min-free-gib", "1", *args])
+    assert not list(tmp_path.glob("work/*/calls/*"))
+
+
 @pytest.fixture
 def watch():
     """Read the streams of a DiT call without hooks: wrap each forward that the block calls."""
@@ -445,6 +543,32 @@ def test_fp32_runs_on_the_published_inputs(made, dit, watch, profile_id):
             values = [x.detach().cpu() for x in (output, *grads)]
             local = [(stream, name) for stream in fixtures.LOCAL]
             require_equal_bits(case, "fp32", step, dict(zip(local, values)))
+
+
+def test_gradient_stage_runs_the_recorded_block(made, tmp_path):
+    """The two blocks are exchanged with their adapters, so every call looks right."""
+    work = unfinished(made, tmp_path, 17, "*-blocks")
+    kept = set(work.runs)
+
+    def exchanged():
+        dit = runner.load_dit(made / "weights", "cpu")
+        dit.blocks = torch.nn.ModuleList(reversed(dit.blocks))
+        name = "blocks___lorahyphen___{}"
+        for network in dit.lora_dict.values():
+            for lora in network.loras:
+                old = int(name.format(1) in lora.lora_name)
+                lora.lora_name = lora.lora_name.replace(name.format(old), name.format(1 - old))
+        return dit
+
+    def backward(*args):
+        raise AssertionError("the backward runs")
+
+    with patch.object(torch.autograd, "grad", backward):
+        with refused("official/blocks.0/0: the block alone does not give the recorded output"):
+            runner.run_gradients(exchanged, work)
+    assert set(work.runs) == kept
+    runner.run_gradients(lambda: runner.load_dit(made / "weights", "cpu"), work)
+    assert fixtures.expected_runs(work.case) == work.runs.keys()
 
 
 def test_small_model_end_to_end(made, entries):
