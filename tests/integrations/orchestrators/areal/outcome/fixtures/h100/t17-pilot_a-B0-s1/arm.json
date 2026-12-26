@@ -1,0 +1,8 @@
+{
+  "launcher": "prototype",
+  "launcher_arm": "native",
+  "name": "B0",
+  "native_fused_kernels": true,
+  "numerics": "native",
+  "requires": []
+}

@@ -1,0 +1,118 @@
+{
+ "t17-pilot_a-B0-s1": {
+  "run_id": "pilot_a-B0-s1",
+  "arm": "B0",
+  "phase": "pilot_a",
+  "mode": "async",
+  "seed": 1,
+  "protocol_id": "areal-dense-v0",
+  "status": "completed",
+  "startup_s": 280.38828895479674,
+  "elapsed_s": 18181.920191526413,
+  "steps_planned": 300,
+  "steps_completed": 300,
+  "segments": [
+   {
+    "updates": 1,
+    "duration_s": 48.571874,
+    "excluded_s": 0.000549,
+    "tokens": 162063,
+    "save_s": 0.000334
+   },
+   {
+    "updates": 27,
+    "duration_s": 31.328191,
+    "excluded_s": 2.00378,
+    "tokens": 220345,
+    "save_s": 2.003718
+   },
+   {
+    "updates": 272,
+    "duration_s": 62.358753,
+    "excluded_s": 2.71309,
+    "tokens": 564493,
+    "save_s": 2.712999
+   }
+  ],
+  "evals": {
+   "aime2024": {
+    "0": 0.025,
+    "280": 0.23229166666666667,
+    "290": 0.22916666666666666,
+    "300": 0.23958333333333334
+   },
+   "gsm8k": {
+    "0": 0.7210007581501138,
+    "280": 0.9401061410159212,
+    "290": 0.9423805913570887,
+    "300": 0.9378316906747536
+   },
+   "math500": {
+    "0": 0.424,
+    "280": 0.713,
+    "290": 0.7295,
+    "300": 0.7275
+   }
+  }
+ },
+ "t17-full_sync_control-B0-s1": {
+  "run_id": "full_sync_control-B0-s1",
+  "arm": "B0",
+  "phase": "full_sync_control",
+  "mode": "sync",
+  "seed": 1,
+  "protocol_id": "areal-dense-v0",
+  "status": "completed",
+  "startup_s": 301.56203384901164,
+  "elapsed_s": 13652.237696409225,
+  "steps_planned": 150,
+  "steps_completed": 150,
+  "segments": [
+   {
+    "updates": 1,
+    "duration_s": 63.535832,
+    "excluded_s": 0.000574,
+    "tokens": 184059,
+    "save_s": 0.000358
+   },
+   {
+    "updates": 149,
+    "duration_s": 88.865723,
+    "excluded_s": 2.68994,
+    "tokens": 432436,
+    "save_s": 2.689868
+   }
+  ],
+  "evals": {}
+ },
+ "t18-pilot_a-B1-s1-attempt1": {
+  "run_id": "pilot_a-B1-s1",
+  "arm": "B1",
+  "phase": "pilot_a",
+  "mode": "async",
+  "seed": 1,
+  "protocol_id": "areal-dense-v0",
+  "status": "timeout",
+  "startup_s": 283.2319532565307,
+  "elapsed_s": null,
+  "steps_planned": 300,
+  "steps_completed": 28,
+  "segments": [
+   {
+    "updates": 1,
+    "duration_s": 67.01887,
+    "excluded_s": 0.000555,
+    "tokens": 155445,
+    "save_s": 0.000353
+   },
+   {
+    "updates": 27,
+    "duration_s": 43.92404,
+    "excluded_s": 1.992298,
+    "tokens": 201404,
+    "save_s": 1.992232
+   }
+  ],
+  "evals": {}
+ }
+}
