@@ -18,6 +18,7 @@
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 
 namespace {
 
@@ -81,6 +82,12 @@ torch::Tensor rope_apply_sm90(
   const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
   auto out = torch::empty_like(x);
 
+  // An empty batch (n_rows == 0) or a zero-width head (D == 0) would launch
+  // <<<0, threads>>>, an invalid grid that leaves a sticky CUDA error pending.
+  if (n_rows == 0 || half == 0) {
+    return out;
+  }
+
   const int64_t total = n_rows * static_cast<int64_t>(half);
   const int threads = 256;
   const int64_t blocks = (total + threads - 1) / threads;
@@ -98,5 +105,6 @@ torch::Tensor rope_apply_sm90(
             half,
             static_cast<float>(sin_sign));
       });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
