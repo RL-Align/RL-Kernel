@@ -1,0 +1,283 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Tests for Hy4.1-flash 512-token SWA Gated MLA + FP32 Sink (RFC #1408 item 14)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from rl_engine.backends.shared.triton.hy41_flash.swa_mla import (
+    _TRITON_AVAILABLE,
+    SWA_BWD_DKV_KERNEL_ID,
+    SWA_BWD_DQ_KERNEL_ID,
+    SWA_BWD_DSINK_KERNEL_ID,
+    SWA_GATE_BWD_KERNEL_ID,
+)
+from rl_engine.models.hy41_flash.swa_mla import (
+    HY41_SWA_NUM_HEADS,
+    HY41_SWA_QK_HEAD_DIM,
+    HY41_SWA_V_HEAD_DIM,
+    HY41_SWA_WINDOW,
+    Hy41SwaKvCache,
+    hy41_swa_512_attention,
+    hy41_swa_512_attention_reference_fp64,
+)
+from rl_engine.ops.autograd.backward_runtime import (
+    reset_backward_runtime,
+    snapshot_backward_runtime,
+)
+
+
+def _requires_cuda_triton():
+    return pytest.mark.skipif(
+        not (torch.cuda.is_available() and _TRITON_AVAILABLE),
+        reason="requires CUDA + Triton",
+    )
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    if t.dtype == torch.bfloat16:
+        return t.contiguous().view(torch.uint16)
+    if t.dtype == torch.float32:
+        return t.contiguous().view(torch.int32)
+    return t.contiguous()
+
+
+def _assert_bytes(a: torch.Tensor, b: torch.Tensor) -> None:
+    assert a.shape == b.shape and a.dtype == b.dtype
+    assert torch.equal(_bits(a), _bits(b))
+
+
+def test_hy41_swa_512_validation_cpu():
+    q = torch.randn(4, 8, 64, dtype=torch.bfloat16)
+    k = torch.randn(4, 8, 64, dtype=torch.bfloat16)
+    v = torch.randn(4, 8, 64, dtype=torch.bfloat16)
+    s = torch.zeros(8, dtype=torch.float32)
+    with pytest.raises(ValueError, match="window_size"):
+        hy41_swa_512_attention(q, k, v, s, window_size=0)
+    with pytest.raises(ValueError, match="must be on CUDA"):
+        hy41_swa_512_attention(q, k, v, s)
+    with pytest.raises(ValueError, match="ring capacity"):
+        Hy41SwaKvCache(num_seqs=1, num_heads=8, window_size=512, capacity=256, device="cpu")
+
+
+@_requires_cuda_triton()
+@pytest.mark.parametrize("seq_len", [511, 512, 513, 1024])
+def test_hy41_swa_512_boundaries_prefill_chunked_cached_decode_bitwise(seq_len):
+    """Test exact 511/512/513/1024 boundaries + 0-bit prefill == chunked == ring-cache decode."""
+    torch.manual_seed(1400 + seq_len)
+    num_heads = 16 if seq_len == 1024 else 8
+    q = torch.randn(seq_len, num_heads, HY41_SWA_QK_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(seq_len, num_heads, HY41_SWA_QK_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(seq_len, num_heads, HY41_SWA_V_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn(seq_len, num_heads, HY41_SWA_V_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    sinks = torch.linspace(0.2, 1.8, num_heads, device="cuda", dtype=torch.float32)
+
+    # 1. Full prefill vs FP64 masked oracle.
+    out_full, lse_full = hy41_swa_512_attention(
+        q, k, v, sinks, gate=gate, window_size=HY41_SWA_WINDOW, return_lse=True
+    )
+    out_ref, lse_ref = hy41_swa_512_attention_reference_fp64(
+        q, k, v, sinks, gate=gate, window_size=HY41_SWA_WINDOW
+    )
+    torch.testing.assert_close(out_full.double(), out_ref, atol=2e-2, rtol=1e-2)
+    torch.testing.assert_close(lse_full.double(), lse_ref, atol=2e-4, rtol=2e-4)
+
+    # 2. Chunked prefill with uneven chunks + evicting ring-buffer cache (capacity=768 < 1024):
+    #    MUST match full prefill BIT-FOR-BIT!
+    cache_chunk = Hy41SwaKvCache(
+        num_seqs=1,
+        num_heads=num_heads,
+        window_size=HY41_SWA_WINDOW,
+        capacity=HY41_SWA_WINDOW + 256,
+        device="cuda",
+    )
+    chunk_outs, chunk_lses = [], []
+    chunk_sizes = [137, 251, 125, 199, 173, 139]
+    pos = 0
+    for cs in chunk_sizes:
+        if pos >= seq_len:
+            break
+        end = min(seq_len, pos + cs)
+        o_c, l_c = cache_chunk.append_and_attend(
+            q[pos:end], k[pos:end], v[pos:end], sinks, gate=gate[pos:end], return_lse=True
+        )
+        chunk_outs.append(o_c)
+        chunk_lses.append(l_c)
+        pos = end
+    _assert_bytes(out_full, torch.cat(chunk_outs, dim=0))
+    _assert_bytes(lse_full, torch.cat(chunk_lses, dim=0))
+
+    # 3. Cached decode (prefill prefix + 1-token-at-a-time decode across boundary):
+    #    Minimal 512-slot evicting ring buffer for decode (after prefix <= 512) -> 0-bit parity!
+    prefix_len = min(HY41_SWA_WINDOW, max(1, seq_len - 8))
+    cache_dec = Hy41SwaKvCache(
+        num_seqs=1,
+        num_heads=num_heads,
+        window_size=HY41_SWA_WINDOW,
+        capacity=HY41_SWA_WINDOW,
+        device="cuda",
+    )
+    if seq_len > HY41_SWA_WINDOW:
+        with pytest.raises(ValueError, match="exceeding ring capacity"):
+            cache_dec.append_and_attend(q, k, v, sinks)
+    dec_outs = [
+        cache_dec.append_and_attend(
+            q[:prefix_len], k[:prefix_len], v[:prefix_len], sinks, gate=gate[:prefix_len]
+        )
+    ]
+    for t in range(prefix_len, seq_len):
+        dec_outs.append(
+            cache_dec.append_and_attend(
+                q[t : t + 1], k[t : t + 1], v[t : t + 1], sinks, gate=gate[t : t + 1]
+            )
+        )
+    _assert_bytes(out_full, torch.cat(dec_outs, dim=0))
+
+
+@_requires_cuda_triton()
+def test_hy41_swa_512_negative_control_excludes_t_minus_512_and_cross_sample_leak():
+    """Mandatory negative controls: t-512 strictly evicted; packed samples strictly isolated."""
+    torch.manual_seed(1409)
+    num_heads = 16
+    # 1. Poison key 0 with extreme value: at t=511 (512th token) key 0 IS visible;
+    #    at t=512 (513th token) key 0 = t - 512 MUST have ZERO effect!
+    seq_len = 515
+    q = torch.randn(seq_len, num_heads, HY41_SWA_QK_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(seq_len, num_heads, HY41_SWA_QK_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(seq_len, num_heads, HY41_SWA_V_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    sinks = torch.zeros(num_heads, device="cuda", dtype=torch.float32)
+
+    out_base, lse_base = hy41_swa_512_attention(q, k, v, sinks, return_lse=True)
+
+    k_poison = k.clone()
+    v_poison = v.clone()
+    k_poison[0] = q[512] * 5.0  # would dominate softmax at t=512 if t-512 leaked!
+    v_poison[0].fill_(50.0)
+    out_poison, lse_poison = hy41_swa_512_attention(q, k_poison, v_poison, sinks, return_lse=True)
+
+    # At t=511 (key 0 is inside [0, 511]), poisoning key 0 MUST change output.
+    assert not torch.equal(_bits(out_base[511]), _bits(out_poison[511]))
+    # At t=512, 513, 514 (key 0 is <= t-512), output & LSE MUST be byte-identical!
+    _assert_bytes(out_base[512:], out_poison[512:])
+    _assert_bytes(lse_base[512:], lse_poison[512:])
+
+    # Negative control: buggy [t-512, t] oracle disagrees massively at t=512!
+    out_buggy, _ = hy41_swa_512_attention_reference_fp64(
+        q, k_poison, v_poison, sinks, buggy_retain_t_minus_w=True
+    )
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(out_poison[512].double(), out_buggy[512], atol=1e-1, rtol=1e-1)
+
+    # 2. Packed multi-sample isolation: [513, 511, 520] packed into one tensor.
+    lens = [513, 511, 520]
+    cu = [0, 513, 513 + 511, 513 + 511 + 520]
+    tot = cu[-1]
+    qp = torch.randn(tot, num_heads, HY41_SWA_QK_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    kp = torch.randn(tot, num_heads, HY41_SWA_QK_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    vp = torch.randn(tot, num_heads, HY41_SWA_V_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+
+    out_packed = hy41_swa_512_attention(qp, kp, vp, sinks, cu_seqlens_q=cu, cu_seqlens_k=cu)
+    # Poison entire sample 0 -> samples 1 and 2 MUST stay bit-for-bit unchanged!
+    kp_bad = kp.clone()
+    vp_bad = vp.clone()
+    kp_bad[:513].fill_(10.0)
+    vp_bad[:513].fill_(-50.0)
+    out_packed_bad = hy41_swa_512_attention(
+        qp, kp_bad, vp_bad, sinks, cu_seqlens_q=cu, cu_seqlens_k=cu
+    )
+    _assert_bytes(out_packed[513:], out_packed_bad[513:])
+
+    # Also verify each packed sample matches running it standalone bit-for-bit!
+    for r in range(len(lens)):
+        s0, s1 = cu[r], cu[r + 1]
+        out_single = hy41_swa_512_attention(qp[s0:s1], kp[s0:s1], vp[s0:s1], sinks)
+        _assert_bytes(out_packed[s0:s1], out_single)
+
+
+@_requires_cuda_triton()
+def test_hy41_swa_512_64h_backward_vs_fp64_and_evicted_key_zero_grad():
+    """Full 64H SWA-512 Gated MLA + Sink backward vs FP64 (with O(1) RMS & negative controls)."""
+    torch.manual_seed(1414)
+    # Packed two samples [520, 515] at full Hy4.1-flash 64H SWA head count!
+    cu = [0, 520, 1035]
+    tot = cu[-1]
+    q = torch.randn(
+        tot, HY41_SWA_NUM_HEADS, HY41_SWA_QK_HEAD_DIM, device="cuda", dtype=torch.bfloat16
+    )
+    k = torch.randn(
+        tot, HY41_SWA_NUM_HEADS, HY41_SWA_QK_HEAD_DIM, device="cuda", dtype=torch.bfloat16
+    )
+    v = torch.randn(
+        tot, HY41_SWA_NUM_HEADS, HY41_SWA_V_HEAD_DIM, device="cuda", dtype=torch.bfloat16
+    )
+    gate = torch.randn(
+        tot, HY41_SWA_NUM_HEADS, HY41_SWA_V_HEAD_DIM, device="cuda", dtype=torch.bfloat16
+    )
+    sinks = torch.linspace(0.5, 2.0, HY41_SWA_NUM_HEADS, device="cuda", dtype=torch.float32)
+
+    q_req = q.detach().clone().requires_grad_(True)
+    k_req = k.detach().clone().requires_grad_(True)
+    v_req = v.detach().clone().requires_grad_(True)
+    g_req = gate.detach().clone().requires_grad_(True)
+    s_req = sinks.detach().clone().requires_grad_(True)
+
+    reset_backward_runtime()
+    out = hy41_swa_512_attention(
+        q_req, k_req, v_req, s_req, cu_seqlens_q=cu, cu_seqlens_k=cu, gate=g_req
+    )
+    # Verify key 0 of sample 0 receives ZERO gradient if only queries >= 512 carry upstream grad!
+    d_out_evict = torch.zeros_like(out)
+    d_out_evict[512:520].normal_(0.0, 2.0)
+    (out * d_out_evict).sum().backward()
+    assert torch.equal(k_req.grad[0], torch.zeros_like(k_req.grad[0]))
+    assert torch.equal(v_req.grad[0], torch.zeros_like(v_req.grad[0]))
+    assert float(k_req.grad[1:520].abs().max().item()) > 0.0
+    # Sample 1 must also receive strictly zero gradient when only sample 0 carries upstream grad!
+    assert torch.equal(q_req.grad[520:], torch.zeros_like(q_req.grad[520:]))
+    assert torch.equal(k_req.grad[520:], torch.zeros_like(k_req.grad[520:]))
+    assert torch.equal(v_req.grad[520:], torch.zeros_like(v_req.grad[520:]))
+
+    events = snapshot_backward_runtime()
+    kid = events["hy41_swa_512_mla"]["kernel_id"]
+    assert SWA_BWD_DQ_KERNEL_ID in kid
+    assert SWA_BWD_DKV_KERNEL_ID in kid
+    assert SWA_BWD_DSINK_KERNEL_ID in kid
+    assert events["hy41_swa_gate_mul"]["kernel_id"] == SWA_GATE_BWD_KERNEL_ID
+
+    # Full dense gradient comparison vs FP64 golden on [515, 513] packed with 8H (fast FP64).
+    cu_s = [0, 515, 1028]
+    tot_s = cu_s[-1]
+    qs = torch.randn(tot_s, 8, HY41_SWA_QK_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    ks = torch.randn(tot_s, 8, HY41_SWA_QK_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    vs = torch.randn(tot_s, 8, HY41_SWA_V_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    gs = torch.randn(tot_s, 8, HY41_SWA_V_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    ss = torch.linspace(0.5, 2.0, 8, device="cuda", dtype=torch.float32)
+    dy = torch.randn_like(vs) * 10.0
+
+    q1, k1, v1, g1, s1 = [t.detach().clone().requires_grad_(True) for t in (qs, ks, vs, gs, ss)]
+    o1 = hy41_swa_512_attention(q1, k1, v1, s1, cu_seqlens_q=cu_s, cu_seqlens_k=cu_s, gate=g1)
+    (o1 * dy).sum().backward()
+
+    q2, k2, v2, g2, s2 = [t.detach().double().requires_grad_(True) for t in (qs, ks, vs, gs, ss)]
+    o2, _ = hy41_swa_512_attention_reference_fp64(
+        q2, k2, v2, s2, cu_seqlens_q=cu_s, cu_seqlens_k=cu_s, gate=g2
+    )
+    (o2 * dy.double()).sum().backward()
+
+    torch.testing.assert_close(o1.double(), o2, atol=2e-2, rtol=1e-2)
+    for name, got, ref, lim in (
+        ("dq", q1.grad.double(), q2.grad, (8e-2, 2e-2)),
+        ("dk", k1.grad.double(), k2.grad, (8e-2, 2e-2)),
+        ("dv", v1.grad.double(), v2.grad, (8e-2, 2e-2)),
+        ("dgate", g1.grad.double(), g2.grad, (8e-2, 2e-2)),
+        ("dsink", s1.grad.double(), s2.grad, (6e-1, 2e-2)),
+    ):
+        rms = float(ref.pow(2).mean().sqrt().item())
+        assert rms >= 0.25, f"{name} RMS too small: {rms:.4f}"
+        torch.testing.assert_close(got, ref, atol=lim[0], rtol=lim[1])
+        for bad in (torch.zeros_like(got), -got):
+            with pytest.raises(AssertionError):
+                torch.testing.assert_close(bad, ref, atol=lim[0], rtol=lim[1])
