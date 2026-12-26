@@ -10,6 +10,7 @@ import io
 import os
 import pathlib
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from types import MethodType
 from typing import Any
 
@@ -1209,6 +1210,15 @@ def _patch_npu_logp() -> None:
     setattr(GPTModel, _NPU_LOGP_PATCH_MARKER, True)
 
 
+def _record_installed_hook(integration: MegatronIntegration, module: str, hook: str) -> None:
+    prev = integration.readback()["installed_hooks"].get(module)
+    if prev:
+        existing = prev.split(",")
+        additions = [item for item in hook.split(",") if item and item not in existing]
+        hook = ",".join((*existing, *additions))
+    integration.record_installed_hook(module, hook)
+
+
 def install_megatron_integration(
     plan: IntegrationPlan,
     *,
@@ -1249,68 +1259,81 @@ def install_megatron_integration(
     if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL and not resolved_ffn:
         raise RuntimeError("R/R Megatron FFN selected but no supported class was found")
 
-    set_active_integration("megatron", integration)
-    _patch_layer_alignment_diagnostics()
-    npu_logp_patched = False
-    structural_npu = ascend_linear_logp_provider and _npu_available()
-    if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-        # NPU uses the Ascend LM-head / fused-logp path (MindSpeed core r0.18
-        # has no LinearCrossEntropyModule). Non-NPU must install the strict
-        # LinearCrossEntropyModule patch for real; do not swallow ImportError
-        # and then claim the hook is installed.
-        if _npu_available():
-            # The structural provider owns its projection and must not install
-            # a second projection through the logits-input compatibility hook.
-            if not structural_npu:
-                _patch_npu_logp()
-                npu_logp_patched = True
-        else:
-            _patch_strict_logp_output_layer()
-    if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
-        _patch_strict_rocm_rope()
-        _patch_strict_attention_projections()
-        if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL:
+    with ExitStack() as undo:
+        _patch_layer_alignment_diagnostics()
+        npu_logp_patched = False
+        structural_npu = ascend_linear_logp_provider and _npu_available()
+        if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
+            # NPU uses the Ascend LM-head / fused-logp path (MindSpeed core r0.18
+            # has no LinearCrossEntropyModule). Non-NPU must install the strict
+            # LinearCrossEntropyModule patch for real; do not swallow ImportError
+            # and then claim the hook is installed.
             if _npu_available():
-                from megatron.core.transformer.transformer_block import TransformerBlock
-
-                from rl_engine.integrations.common.ascend_block_norm import bind_training, install
-
-                install(TransformerBlock, bind_training)
-                integration.record_installed_hook("attention", "TransformerBlock.ascend_block_norm")
+                # The structural provider owns its projection and must not install
+                # a second projection through the logits-input compatibility hook.
+                if not structural_npu:
+                    _patch_npu_logp()
+                    npu_logp_patched = True
             else:
-                _patch_strict_te_rms_norm()
-    for cls in resolved_attention:
-        _patch_forward(cls, integration=integration, module="attention")
-    if resolved_attention:
-        integration.record_installed_hook(
-            "attention",
-            ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_attention),
-        )
-    for cls in resolved_ffn:
-        _patch_forward(cls, integration=integration, module="ffn")
-    if resolved_ffn:
-        integration.record_installed_hook(
-            "ffn",
-            ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
-        )
-    if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-        if structural_npu:
-            integration.record_installed_hook(
-                "logp",
-                "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider",
+                _patch_strict_logp_output_layer()
+        if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
+            _patch_strict_rocm_rope()
+            _patch_strict_attention_projections()
+            if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL:
+                if _npu_available():
+                    from megatron.core.transformer.transformer_block import TransformerBlock
+
+                    from rl_engine.integrations.common.ascend_block_norm import (
+                        bind_training,
+                        install,
+                    )
+
+                    restore_block_norm = install(TransformerBlock, bind_training)
+                    undo.callback(restore_block_norm)
+                    _record_installed_hook(
+                        integration, "attention", "TransformerBlock.ascend_block_norm"
+                    )
+                else:
+                    _patch_strict_te_rms_norm()
+        for cls in resolved_attention:
+            _patch_forward(cls, integration=integration, module="attention")
+        if resolved_attention:
+            _record_installed_hook(
+                integration,
+                "attention",
+                ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_attention),
             )
-        elif npu_logp_patched:
-            integration.record_installed_hook(
-                "logp",
-                "megatron.core.models.gpt.gpt_model.GPTModel.output_layer,"
-                "megatron.core.tensor_parallel.vocab_parallel_cross_entropy",
+        for cls in resolved_ffn:
+            _patch_forward(cls, integration=integration, module="ffn")
+        if resolved_ffn:
+            _record_installed_hook(
+                integration,
+                "ffn",
+                ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
             )
-        else:
-            integration.record_installed_hook(
-                "logp",
-                "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
-                "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
-            )
+        if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
+            if structural_npu:
+                _record_installed_hook(
+                    integration,
+                    "logp",
+                    "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider",
+                )
+            elif npu_logp_patched:
+                _record_installed_hook(
+                    integration,
+                    "logp",
+                    "megatron.core.models.gpt.gpt_model.GPTModel.output_layer,"
+                    "megatron.core.tensor_parallel.vocab_parallel_cross_entropy",
+                )
+            else:
+                _record_installed_hook(
+                    integration,
+                    "logp",
+                    "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
+                    "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
+                )
+        set_active_integration("megatron", integration)
+        undo.pop_all()
     return integration
 
 

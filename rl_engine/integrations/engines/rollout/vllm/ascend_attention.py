@@ -177,7 +177,7 @@ def _capturing():
         from vllm_ascend.ascend_forward_context import _EXTRA_CTX
     except ImportError:
         return False
-    return bool(_EXTRA_CTX.capturing)
+    return bool(getattr(_EXTRA_CTX, "capturing", False))
 
 
 class AscendRolloutAttention:

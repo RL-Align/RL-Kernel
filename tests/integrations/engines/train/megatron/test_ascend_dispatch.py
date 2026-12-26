@@ -343,3 +343,90 @@ def test_npu_logp_skips_non_final_pipeline_stage(monkeypatch):
 
     final = GPTModel(post_process=True)
     assert getattr(final.output_layer, "_rlk_npu_output_layer", False) is True
+
+
+def _install_fake_transformer_block(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    for name in (
+        "megatron",
+        "megatron.core",
+        "megatron.core.transformer",
+        "megatron.core.transformer.transformer_block",
+    ):
+        module = ModuleType(name)
+        module.__package__ = name
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, name, module)
+        parent_name, _, child = name.rpartition(".")
+        if parent_name and parent_name in sys.modules:
+            setattr(sys.modules[parent_name], child, module)
+
+    class TransformerBlock:
+        def __init__(self):
+            self.layers = []
+
+    sys.modules["megatron.core.transformer.transformer_block"].TransformerBlock = TransformerBlock
+    return TransformerBlock
+
+
+def test_megatron_install_joins_attention_hooks_and_rolls_back_block_norm(monkeypatch):
+    from rl_engine.integrations.common.state import (
+        clear_active_integration,
+        get_active_integration,
+    )
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    TransformerBlock = _install_fake_transformer_block(monkeypatch)
+    original_init = TransformerBlock.__init__
+
+    class FakeAttention:
+        def forward(self, value):
+            return value
+
+    class FakeFFN:
+        def forward(self, value):
+            return value
+
+    monkeypatch.setattr(megatron_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(megatron_runtime, "_patch_layer_alignment_diagnostics", lambda: None)
+    monkeypatch.setattr(megatron_runtime, "_patch_strict_rocm_rope", lambda: None)
+    monkeypatch.setattr(megatron_runtime, "_patch_strict_attention_projections", lambda: None)
+
+    plan = IntegrationPlan.from_case_ids(attention="R/P", ffn="R/P")
+    clear_active_integration("megatron")
+    try:
+        # Failure after TransformerBlock install must restore TransformerBlock.__init__
+        # and avoid publishing a half-installed integration.
+        original_patch_forward = megatron_runtime._patch_forward
+
+        def fail_patch_forward(*args, **kwargs):
+            del args, kwargs
+            raise RuntimeError("forward patch failed")
+
+        monkeypatch.setattr(megatron_runtime, "_patch_forward", fail_patch_forward)
+        with pytest.raises(RuntimeError, match="forward patch failed"):
+            megatron_runtime.install_megatron_integration(
+                plan,
+                attention_classes=(FakeAttention,),
+                ffn_classes=(FakeFFN,),
+            )
+        assert TransformerBlock.__init__ is original_init
+        assert get_active_integration("megatron") is None
+
+        # Retry succeeds and preserves both TransformerBlock.ascend_block_norm and FakeAttention.
+        monkeypatch.setattr(megatron_runtime, "_patch_forward", original_patch_forward)
+        integration = megatron_runtime.install_megatron_integration(
+            plan,
+            attention_classes=(FakeAttention,),
+            ffn_classes=(FakeFFN,),
+        )
+        assert TransformerBlock.__init__ is not original_init
+        assert integration.readback()["installed_hooks"]["attention"] == (
+            "TransformerBlock.ascend_block_norm,"
+            f"{FakeAttention.__module__}.{FakeAttention.__name__}.forward"
+        )
+    finally:
+        clear_active_integration("megatron")
+        TransformerBlock.__init__ = original_init
