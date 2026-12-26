@@ -44,6 +44,7 @@ nav:
       - operators/qwen4-hc-lowrank-mix.md
       - operators/dsv4-model.md
       - operators/dsv4-logprob.md
+      - operators/qsa-indexer-score.md
       - operators/final-logit-softcap.md
   - Developer Guide:
     - contributing/README.md
