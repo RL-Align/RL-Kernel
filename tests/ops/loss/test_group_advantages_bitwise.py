@@ -77,6 +77,18 @@ def test_uniform_spec_and_explicit_boundaries_agree_to_the_bit():
     assert torch.equal(by_size, by_bounds)
 
 
+@pytest.mark.parametrize("bounds", [[1, 3, 5], [-1, 1, 3]])
+def test_native_rejects_shifted_group_boundaries(bounds):
+    # Both groups have the right size, but the offsets do not cover the rewards.
+    with pytest.raises(ValueError, match="group_boundaries must start at 0"):
+        NativeGRPOLossOp().group_advantages(torch.arange(4.0), group_boundaries=bounds)
+
+
+def test_native_rejects_incomplete_group_coverage():
+    with pytest.raises(ValueError, match="group sizes sum to 3"):
+        NativeGRPOLossOp().group_advantages(torch.arange(4.0), group_boundaries=[0, 2, 3])
+
+
 @pytest.mark.parametrize("value", [100.1, 0.1, 3.3, -7.7])
 @pytest.mark.parametrize("size", [2, 7, 10, 33])
 def test_constant_group_has_exactly_zero_advantage(value, size):
