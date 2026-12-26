@@ -693,17 +693,20 @@ def test_noise_and_image_latent_belong_to_the_latents(tmp_path):
         case.verify()
 
 
+# The streams that seed 17 publishes at all eight steps, for two of the blocks.
+STREAMS = [("prediction", "model"), ("t_embedder.output", "t_embedder")]
+STREAMS += [("block.output", "blocks.0"), ("block.output", "blocks.2")]
+METRICS = ("relative_l2", "max_abs_over_rms")
+
+
 def test_from_the_files_to_a_verdict(dataset, tmp_path):
     """Propose on seed 17, approve, and grade a native run on a held-out seed."""
     root, pins, _ = dataset
     calibration = fixtures.load_case(root, "ai2v-seed17", pins=pins)
     with refused("has no 'official/x_embedder.output/x_embedder/0'"):  # published at two steps
         runner.measure_case(calibration)
-    streams = [("prediction", "model"), ("t_embedder.output", "t_embedder")]
-    streams += [("block.output", "blocks.0"), ("block.output", "blocks.2")]
-    metrics, proposed = runner.measure_case(calibration, streams)
-    assert [(e.stream, e.block) for e in proposed] == streams
-    check_metrics_against(metrics, proposed)
+    _, proposed = runner.measure_case(calibration, STREAMS)
+    assert [(e.stream, e.block) for e in proposed] == STREAMS
     measured, none = runner.measure_case(fixtures.load_case(root, "ai2v-seed42", pins=pins))
     steps = {}
     for row in measured["measurements"]:
@@ -733,8 +736,11 @@ def test_from_the_files_to_a_verdict(dataset, tmp_path):
         grade(entries, replace(native, input_sha256=phase), official, fp32=wide, **where)
 
 
-def check_metrics_against(metrics, entries):
+def test_metrics_match_the_entries(dataset):
     """Each entry holds the largest of its measurements, so one changed number is seen."""
+    root, pins, _ = dataset
+    case = fixtures.load_case(root, "ai2v-seed17", pins=pins)
+    metrics, entries = runner.measure_case(case, STREAMS)
     runner.check_metrics(metrics, entries)
     for number, row in enumerate(metrics["measurements"]):
         for kind, metric in ((k, m) for k in ("measured", "repeat") for m in METRICS):
@@ -749,9 +755,6 @@ def check_metrics_against(metrics, entries):
     ):
         with refused(message):
             runner.check_metrics(content, entries)
-
-
-METRICS = ("relative_l2", "max_abs_over_rms")
 
 
 @pytest.mark.parametrize(
