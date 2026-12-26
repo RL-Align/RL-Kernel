@@ -3,23 +3,19 @@
 
 """RFC #642 Task 25 evidence: GDN backward and state gradients on one CUDA device.
 
-Writes one JSON report (``must_hold`` flags and measurements) covering:
+Writes one JSON report covering what the unit tests cannot: real weights and cost. The
+oracle, bitwise-determinism, packing, split-call and edge-case checks live in
+``tests/ops/linear_attn/test_gdn_backward.py``.
 
-* ``oracle``: gradients of ``mixed_qkv``, ``a``, ``b``, ``A_log``, ``dt_bias`` and the
-  state bank against the FP64 autograd oracle at the Qwen3.6 geometry, FP32 and BF16;
-* ``determinism``: repeated runs, checkpoint-interval independence, packing
-  independence, split-call state handoff, forward-with-checkpoints equal to the
-  plain forward (all bitwise);
-* ``edges``: zero-length sequences, unused slots, a zero-token call;
-* ``layers`` (with ``--weights``): real Qwen3.6 GDN layer weights, projection GEMM ->
-  causal conv -> gates -> recurrence, gradients of the hidden states, every
-  parameter and both state banks against the same chain in FP64;
+* ``layers`` (with ``--weights``, a ``must_hold`` flag each): real Qwen3.6 GDN layer
+  weights, projection GEMM -> causal conv -> gates -> recurrence, gradients of the hidden
+  states, every parameter and both state banks against the same chain in FP64;
 * ``perf``: forward-only and forward+backward time and peak memory.
 
     python benchmarks/operators/linear_attn/gdn_backward_check.py --out report.json \
         [--weights <dir with config.json, index and shards> --layers 0 1]
 
-Exit code 0 iff every ``must_hold`` flag is true.
+Exit code 0 unless a ``must_hold`` flag is false.
 """
 
 from __future__ import annotations
@@ -42,9 +38,6 @@ from rl_engine.ops.linear_attn import causal_conv1d_sequence, gated_delta_rule_r
 from rl_engine.reference.linear_attn.fp64_autograd import gated_delta_rule_fp64_autograd
 
 GEOM = (16, 32, 128, 128)  # Qwen3.6-35B-A3B: key heads, value heads, K, V
-NAMES = ("dmixed_qkv", "da", "db", "dA_log", "ddt_bias", "dstate")
-ORACLE_TOL = 2e-4
-BF16_TOL = 1.5e-2
 LAYER_TOL = 1e-3
 
 
@@ -62,10 +55,6 @@ def rel(got: torch.Tensor, ref: torch.Tensor) -> float:
 def within(errors: dict[str, float], tol: float) -> bool:
     """Every error finite and below ``tol`` (``max`` can hide a NaN)."""
     return all(math.isfinite(e) and e < tol for e in errors.values())
-
-
-def same(x: torch.Tensor, y: torch.Tensor) -> bool:
-    return bool(torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8)))
 
 
 def make_case(lengths, *, dtype=torch.float32, param_dtype=torch.float32, seed=0, blocks=None):
@@ -103,137 +92,6 @@ def kernel_grads(contract, args, weights, interval=32):
     )
     loss = (out.double() * weights[0].double()).sum() + (bank.double() * weights[1].double()).sum()
     return torch.autograd.grad(loss, leaves), out.detach(), bank.detach()
-
-
-def oracle_grads(contract, args, weights, device):
-    leaves = [t.detach().to(device).double().requires_grad_(True) for t in args[:6]]
-    out, bank = gated_delta_rule_fp64_autograd(
-        *leaves, args[6].to(device), args[7], contract=contract
-    )
-    loss = (out * weights[0].to(device).double()).sum() + (
-        bank * weights[1].to(device).double()
-    ).sum()
-    return torch.autograd.grad(loss, leaves), out.detach(), bank.detach()
-
-
-def check_oracle(device):
-    res = {}
-    for label, dtype, tol in (
-        ("fp32", torch.float32, ORACLE_TOL),
-        ("bf16", torch.bfloat16, BF16_TOL),
-    ):
-        contract, args, weights = make_case(
-            [160, 1, 47, 24], dtype=dtype, param_dtype=dtype, seed=1
-        )
-        got, out, bank = kernel_grads(contract, args, weights, 32)
-        ref, out_ref, bank_ref = oracle_grads(contract, args, weights, device)
-        errs = {n: rel(g, r) for n, g, r in zip(NAMES, got, ref, strict=True)}
-        res[label] = {
-            "tokens": int(args[0].shape[0]),
-            "rel_err": errs,
-            "rel_err_out": rel(out, out_ref),
-            "rel_err_bank": rel(bank, bank_ref),
-            "tolerance": tol,
-            "must_hold": within(errs, tol),
-        }
-    res["must_hold"] = all(v["must_hold"] for v in res.values())
-    return res
-
-
-def check_determinism():
-    res = {}
-    contract, args, weights = make_case([96, 1, 40, 17], seed=2)
-    base, out0, bank0 = kernel_grads(contract, args, weights, 32)
-    res["grad_sha256"] = {n: sha(g) for n, g in zip(NAMES, base, strict=True)}
-    res["out_sha256"], res["bank_sha256"] = sha(out0), sha(bank0)
-
-    repeats = []
-    for _ in range(5):
-        again, _, _ = kernel_grads(contract, args, weights, 32)
-        repeats.append(all(same(g, r) for g, r in zip(again, base, strict=True)))
-    res["repeat_5x_bitwise"] = all(repeats)
-
-    intervals = {}
-    for interval in (1, 7, 64, 4096):
-        got, out, bank = kernel_grads(contract, args, weights, interval)
-        intervals[str(interval)] = (
-            same(out, out0)
-            and same(bank, bank0)
-            and all(same(g, r) for g, r in zip(got, base, strict=True))
-        )
-    res["checkpoint_interval_bitwise"] = intervals
-
-    with torch.no_grad():
-        plain_out, plain_bank = gated_delta_rule_recurrent(*args, contract=contract)
-    res["forward_with_checkpoints_equals_plain"] = same(plain_out, out0) and same(plain_bank, bank0)
-
-    qkv, a, b, A_log, dt_bias, state, slots, cu = args
-    lo, hi = 96, 97  # the one-token sequence packed in the middle
-    solo_args = [qkv[lo:hi], a[lo:hi], b[lo:hi], A_log, dt_bias, state, slots[1:2]]
-    solo_args.append(torch.tensor([0, 1]))
-    keep = torch.zeros_like(weights[1])
-    keep[slots[1]] = weights[1][slots[1]]
-    solo, _, _ = kernel_grads(contract, solo_args, (weights[0][lo:hi], keep), 32)
-    slot = int(slots[1])
-    res["packing_independent_bitwise"] = all(
-        same(base[i][lo:hi], solo[i]) for i in range(3)
-    ) and same(base[5][slot], solo[5][slot])
-
-    # Split calls with state handoff against one call: a single 232-token sequence.
-    contract, args, weights = make_case([232], seed=3)
-    whole, out_whole, bank_whole = kernel_grads(contract, args, weights, 32)
-    leaves = [t.clone().requires_grad_(True) for t in args[:6]]
-    bank, pos, outs = leaves[5], 0, []
-    for n in (1, 100, 131):
-        sl = slice(pos, pos + n)
-        o, bank = gated_delta_rule_recurrent(
-            leaves[0][sl], leaves[1][sl], leaves[2][sl], leaves[3], leaves[4], bank, args[6],
-            torch.tensor([0, n]), contract=contract, checkpoint_interval=16,
-        )  # fmt: skip
-        outs.append(o)
-        pos += n
-    out = torch.cat(outs)
-    loss = (out.double() * weights[0].double()).sum() + (bank.double() * weights[1].double()).sum()
-    split = torch.autograd.grad(loss, leaves)
-    res["split_handoff"] = {
-        "forward_bitwise": same(out, out_whole) and same(bank.detach(), bank_whole),
-        "input_and_state_grads_bitwise": all(same(split[i], whole[i]) for i in (0, 1, 2, 5)),
-        "param_grads_rel_diff": {
-            "dA_log": rel(split[3], whole[3]),
-            "ddt_bias": rel(split[4], whole[4]),
-        },
-    }
-    res["must_hold"] = bool(
-        res["repeat_5x_bitwise"]
-        and all(intervals.values())
-        and res["forward_with_checkpoints_equals_plain"]
-        and res["packing_independent_bitwise"]
-        and res["split_handoff"]["forward_bitwise"]
-        and res["split_handoff"]["input_and_state_grads_bitwise"]
-        and within(res["split_handoff"]["param_grads_rel_diff"], 1e-5)
-    )
-    return res
-
-
-def check_edges():
-    contract, args, weights = make_case([6, 0, 4, 0], blocks=9, seed=4)
-    got, _, _ = kernel_grads(contract, args, weights, 4)
-    slots = args[6].tolist()
-    used_empty = [slots[1], slots[3]]
-    unused = [s for s in range(9) if s not in slots]
-    passthrough = all(same(got[5][s], weights[1][s]) for s in used_empty + unused)
-    contract0, args0, weights0 = make_case([0, 0], seed=5)
-    got0, out0, _ = kernel_grads(contract0, args0, weights0, 4)
-    zero_ok = (
-        out0.shape[0] == 0
-        and same(got0[5], weights0[1])
-        and not any(bool(g.any()) for g in got0[:5])
-    )
-    return {
-        "empty_and_unused_slots_pass_gradient_through": passthrough,
-        "zero_token_call": zero_ok,
-        "must_hold": bool(passthrough and zero_ok),
-    }
 
 
 def load_layer(weights: Path, layer: int) -> dict[str, torch.Tensor]:
@@ -381,13 +239,6 @@ def main() -> int:
         },
     }
     t0 = time.time()
-    for name, fn in (
-        ("oracle", lambda: check_oracle(ns.oracle_device)),
-        ("determinism", check_determinism),
-        ("edges", check_edges),
-    ):
-        report[name] = fn()
-        print(name, "must_hold", report[name]["must_hold"], flush=True)
     if ns.weights is not None:
         report["layers"] = [check_layer(ns.weights, i, ns.oracle_device) for i in ns.layers]
         for item in report["layers"]:
@@ -396,13 +247,12 @@ def main() -> int:
             )
     if not ns.skip_perf:
         report["perf"] = check_perf(ns.long)
-    flags = [report[k]["must_hold"] for k in ("oracle", "determinism", "edges")]
-    flags += [item["must_hold"] for item in report.get("layers", [])]
-    report["all_must_hold"] = bool(all(flags))
+    flags = [item["must_hold"] for item in report.get("layers", [])]
+    report["all_must_hold"] = all(flags) if flags else None  # None: no weights were given
     report["seconds"] = round(time.time() - t0, 1)
     ns.out.write_text(json.dumps(report, indent=2) + "\n")
     print("all_must_hold", report["all_must_hold"], "seconds", report["seconds"])
-    return 0 if report["all_must_hold"] else 1
+    return 1 if report["all_must_hold"] is False else 0
 
 
 if __name__ == "__main__":

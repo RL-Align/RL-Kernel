@@ -30,6 +30,9 @@ DEV = "cuda"
 QWEN3_6 = (16, 32, 128, 128)
 SMALL = (2, 4, 48, 40)  # K and V are not powers of two: masked K lanes and a V-tile tail
 NAMES = ("dqkv", "da", "db", "dA_log", "ddt_bias", "dstate")
+# FP32 kernels against the FP64 oracle: the worst error over these cases is 6.2e-7 on B200
+# (2.7e-7 in the evidence case on B200 and H100), so this is about 8x the worst measured.
+ORACLE_TOL = 5e-6
 
 
 def _bits(t):
@@ -134,7 +137,7 @@ def test_gradients_match_fp64_autograd_oracle(geom, lengths, interval, l2norm):
     assert _rel(bank, bank_ref) < 1e-5
     for name, g, r in zip(NAMES, got, ref, strict=True):
         assert g.shape == r.shape and g.dtype == torch.float32, name
-        assert _rel(g, r) < 2e-4, (name, _rel(g, r))
+        assert _rel(g, r) < ORACLE_TOL, (name, _rel(g, r))
 
 
 def test_gradients_match_cpu_reference_autograd():
@@ -328,7 +331,7 @@ def test_empty_sequences_and_unused_slots_pass_the_state_gradient_through():
     for s in unused:
         assert torch.equal(got[5][s], w_state[s])
     ref, _, _ = _fp64_oracle_grads(contract, args, weights)
-    assert _rel(got[5], ref[5]) < 2e-4
+    assert _rel(got[5], ref[5]) < ORACLE_TOL
 
 
 def test_zero_token_call_returns_zero_gradients():

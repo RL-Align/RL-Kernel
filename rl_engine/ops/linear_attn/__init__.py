@@ -13,8 +13,8 @@ Entry points:
   (Task 23), same signature and semantics as
   :func:`rl_engine.reference.linear_attn.gated_delta_rule_sequence`;
 * backward (Task 25): all three of the gate, Q/K-norm and recurrence operators
-  are differentiable. The recurrence backward replays the forward from
-  checkpoints taken every ``checkpoint_interval`` tokens and returns gradients
+  are differentiable. The recurrence backward replays from checkpoints (see
+  ``docs/operators/gdn.md``) and returns gradients
   for ``mixed_qkv``, ``a``, ``b``, ``A_log``, ``dt_bias`` and the state bank
   (initial state of every sequence, pass-through for unused slots). No atomics:
   repeated calls give identical bits (see ``docs/operators/gdn.md``);
@@ -175,10 +175,8 @@ def gated_delta_rule_recurrent(
 
     Differentiable in ``mixed_qkv``, ``a``, ``b``, ``A_log``, ``dt_bias`` and
     ``state`` (Task 25). The forward kernel is the same with or without a
-    gradient. The backward saves the state entering every
-    ``checkpoint_interval``-th token of each sequence (FP32) and replays from
-    those anchors: at the Qwen3.6 geometry the gradients do not depend on the
-    interval (bitwise) and memory scales as ``1 / interval``.
+    gradient; the backward replays from checkpoints taken every
+    ``checkpoint_interval`` tokens (``docs/operators/gdn.md``, "Checkpoint replay").
     Both returned tensors may feed a loss: the gradient of the returned state
     bank becomes the final-state gradient of every sequence in ``indices`` and
     passes through unchanged for other slots. A BF16 state rounds every token in

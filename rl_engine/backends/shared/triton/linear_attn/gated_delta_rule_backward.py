@@ -23,17 +23,12 @@ state after token ``t``) held in registers::
     dk   -= sum_V(du * hd)         dhd   = dh - outer(du, k)
     dg    = sum_VK(dhd * hd)       dh    = dhd * exp(g)         (gradient of the previous state)
 
-Checkpoint replay: the backward first runs ``_state_checkpoint_kernel``, which saves the
-state before every ``C``-th token of a sequence (``C`` = ``checkpoint_interval``; one
-state-only pass, the forward kernel itself is unmodified). The backward replays one chunk from
-its checkpoint with the *same* expression sequence as the forward, keeps that
-chunk's pre-token states in a per-program scratch strip, and reverses through
-it. The replay uses the forward's launch configuration (one warp, 32-row V tiles), so at
-the Qwen3.6 geometry (K = V = 128) the replayed states equal the forward's bit for bit
-and the gradients do not depend on ``C`` (checked bitwise). Other widths may get a
-different reduction layout from the compiler: states then move by about one ulp.
-A BF16 state bank rounds after every token in the forward; the backward treats
-that rounding as the identity (straight-through), as the contract requires.
+Checkpoint replay (design, bitwise guarantees and memory: ``docs/operators/gdn.md``):
+``_state_checkpoint_kernel`` saves the state entering every ``checkpoint_interval``-th
+token, and the backward replays one chunk at a time from those anchors through
+``_replay_token``, the forward's update statements, keeping the chunk's pre-token states in
+a per-program scratch strip. A BF16 state bank rounds after every token in the forward; the
+backward treats that rounding as the identity (straight-through), as the contract requires.
 
 Reduction schedule (all fixed by constexprs, never by the batch):
 
@@ -67,6 +62,11 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule import (
+    BLOCK_V,
+    NUM_STAGES,
+    NUM_WARPS,
+)
 from rl_engine.backends.shared.triton.linear_attn.gdn_gates import (
     L2NORM_EPS,
     SOFTPLUS_THRESHOLD,
@@ -74,10 +74,6 @@ from rl_engine.backends.shared.triton.linear_attn.gdn_gates import (
     gdn_l2_normalize,
 )
 
-BLOCK_V = 32
-NUM_WARPS = 1
-NUM_STAGES = 2
-DEFAULT_CHECKPOINT_INTERVAL = 32
 GATE_BLOCK_T = 128
 #: Upper bound on the replay strips; more sequences than fit are launched in groups.
 REPLAY_BUDGET_BYTES = 2 << 30
@@ -116,6 +112,51 @@ def _l2norm_vjp(grad, val, n, CUBE_SAFE_NORM: tl.constexpr):
 
 
 @triton.jit
+def _replay_token(
+    b_h,
+    mixed_qkv,
+    a,
+    b,
+    t,
+    i_hv,
+    A_log_val,
+    dt_bias_val,
+    k_off,
+    v_off,
+    mask_k,
+    mask_v,
+    stride_qkv_tok,
+    stride_a_tok,
+    stride_b_tok,
+    USE_QK_L2NORM: tl.constexpr,
+    ROUND_STATE: tl.constexpr,
+    ROUND_DTYPE: tl.constexpr,
+    SOFTPLUS_THRESHOLD: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    """The state after token ``t``: the forward kernel's update statements, in its order.
+
+    The checkpoint pass and the backward's chunk replay both call this, so the two cannot
+    drift apart; both are checked bitwise against the forward kernel's states.
+    """
+    row = mixed_qkv + t * stride_qkv_tok
+    b_k = tl.load(row + k_off, mask=mask_k, other=0).to(tl.float32)
+    b_v = tl.load(row + v_off, mask=mask_v, other=0).to(tl.float32)
+    if USE_QK_L2NORM:
+        b_k = gdn_l2_normalize(b_k, EPS)
+    a_val = tl.load(a + t * stride_a_tok + i_hv).to(tl.float32)
+    b_val = tl.load(b + t * stride_b_tok + i_hv).to(tl.float32)
+    g_val, beta_val = gdn_gate_values(a_val, b_val, A_log_val, dt_bias_val, SOFTPLUS_THRESHOLD)
+    b_h *= tl.exp(g_val)
+    b_v -= tl.sum(b_h * b_k[None, :], 1)
+    b_v *= beta_val
+    b_h += b_v[:, None] * b_k[None, :]
+    if ROUND_STATE:
+        b_h = b_h.to(ROUND_DTYPE).to(tl.float32)
+    return b_h
+
+
+@triton.jit
 def _state_checkpoint_kernel(
     mixed_qkv,
     a,
@@ -145,13 +186,7 @@ def _state_checkpoint_kernel(
     SOFTPLUS_THRESHOLD: tl.constexpr,
     EPS: tl.constexpr,
 ):
-    """The canonical state update only: save the state entering every ``C``-th token.
-
-    Same program layout, tile shape and update statements as the forward kernel, so the
-    saved states are the forward's states (checked bitwise at the Qwen3.6 geometry). It
-    is a separate kernel so that the forward kernel itself is untouched: a training
-    forward and an inference forward are the same compiled code.
-    """
+    """Save the state entering every ``C``-th token (see ``docs/operators/gdn.md``)."""
     # (sequence, head) on grid x: CUDA caps y at 65,535 (2,048 sequences x 32 heads).
     i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -175,20 +210,28 @@ def _state_checkpoint_kernel(
         if (t - bos) % C == 0:
             loc = ((cp0 + (t - bos) // C) * HV + i_hv) * V * K
             tl.store(ckpt + loc + o_v[:, None] * K + o_k[None, :], b_h, mask=mask_h)
-        row = mixed_qkv + t * stride_qkv_tok
-        b_k = tl.load(row + k_off, mask=mask_k, other=0).to(tl.float32)
-        b_v = tl.load(row + v_off, mask=mask_v, other=0).to(tl.float32)
-        if USE_QK_L2NORM:
-            b_k = gdn_l2_normalize(b_k, EPS)
-        a_val = tl.load(a + t * stride_a_tok + i_hv).to(tl.float32)
-        b_val = tl.load(b + t * stride_b_tok + i_hv).to(tl.float32)
-        g_val, beta_val = gdn_gate_values(a_val, b_val, A_log_val, dt_bias_val, SOFTPLUS_THRESHOLD)
-        b_h *= tl.exp(g_val)
-        b_v -= tl.sum(b_h * b_k[None, :], 1)
-        b_v *= beta_val
-        b_h += b_v[:, None] * b_k[None, :]
-        if ROUND_STATE:
-            b_h = b_h.to(ROUND_DTYPE).to(tl.float32)
+        b_h = _replay_token(
+            b_h,
+            mixed_qkv,
+            a,
+            b,
+            t,
+            i_hv,
+            A_log_val,
+            dt_bias_val,
+            k_off,
+            v_off,
+            mask_k,
+            mask_v,
+            stride_qkv_tok,
+            stride_a_tok,
+            stride_b_tok,
+            USE_QK_L2NORM,
+            ROUND_STATE,
+            ROUND_DTYPE,
+            SOFTPLUS_THRESHOLD,
+            EPS,
+        )
     tl.store(final + tile, b_h.to(final.dtype.element_ty), mask=mask_h)
 
 
@@ -252,7 +295,7 @@ def launch_state_checkpoints(
             SOFTPLUS_THRESHOLD=SOFTPLUS_THRESHOLD,
             EPS=L2NORM_EPS,
             num_warps=NUM_WARPS,
-            num_stages=3,
+            num_stages=NUM_STAGES,
         )
     return ckpt, ckpt_start, final
 
@@ -339,22 +382,28 @@ def _gated_delta_rule_backward_kernel(
         for j in range(0, n):
             t = t0 + j
             tl.store(strip + (j * BV + tl.arange(0, BV))[:, None] * BK + o_k[None, :], b_h)
-            row = mixed_qkv + t * stride_qkv_tok
-            b_k = tl.load(row + k_off, mask=mask_k, other=0).to(tl.float32)
-            b_v = tl.load(row + v_off, mask=mask_v, other=0).to(tl.float32)
-            if USE_QK_L2NORM:
-                b_k = gdn_l2_normalize(b_k, EPS)
-            a_val = tl.load(a + t * stride_a_tok + i_hv).to(tl.float32)
-            b_val = tl.load(b + t * stride_b_tok + i_hv).to(tl.float32)
-            g_val, beta_val = gdn_gate_values(
-                a_val, b_val, A_log_val, dt_bias_val, SOFTPLUS_THRESHOLD
+            b_h = _replay_token(
+                b_h,
+                mixed_qkv,
+                a,
+                b,
+                t,
+                i_hv,
+                A_log_val,
+                dt_bias_val,
+                k_off,
+                v_off,
+                mask_k,
+                mask_v,
+                stride_qkv_tok,
+                stride_a_tok,
+                stride_b_tok,
+                USE_QK_L2NORM,
+                ROUND_STATE,
+                ROUND_DTYPE,
+                SOFTPLUS_THRESHOLD,
+                EPS,
             )
-            b_h *= tl.exp(g_val)
-            b_v -= tl.sum(b_h * b_k[None, :], 1)
-            b_v *= beta_val
-            b_h += b_v[:, None] * b_k[None, :]
-            if ROUND_STATE:
-                b_h = b_h.to(ROUND_DTYPE).to(tl.float32)
         tl.debug_barrier()
 
         # Reverse through the chunk.

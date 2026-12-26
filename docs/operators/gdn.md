@@ -186,7 +186,11 @@ one chain. Kernels: `backends/shared/triton/linear_attn/gated_delta_rule_backwar
   reduction layout for these kernels, which moves a state by about one ulp
   (about 1e-9 absolute in the tests); those geometries agree to FP32
   round-off, not bit for bit. Nothing but the inputs is held between forward
-  and backward; checkpoint memory scales as `1/interval`.
+  and backward; checkpoint memory scales as `1/interval`. The state-only pass is
+  a separate kernel, not a `SAVE_CKPT` branch of the forward, because saving
+  during the forward would hold the checkpoints (128 MiB per layer for 2048
+  tokens at the Qwen3.6 geometry, interval 32) from each layer's forward until its
+  backward, and would give the training forward its own compiled kernel.
 - **Rounding:** a BF16 state bank rounds after every token in the forward; the
   backward treats that rounding (and the output cast) as the identity.
 - **No atomics:** every output element has one writer. Sums over V tiles and
@@ -203,15 +207,17 @@ one chain. Kernels: `backends/shared/triton/linear_attn/gated_delta_rule_backwar
   Q/K partials, plus the checkpoints and the replay strips (`min(checkpoint_interval,
   longest sequence)` states per program, held for as many sequences at a time as
   fit in 2 GiB; larger batches run in groups of sequences that reuse the buffer
-  and give the same bits); the extra state-only pass costs about one forward. It is a correctness baseline: the backward walks every token of
-  a sequence serially, like the forward.
+  and give the same bits). The state-only pass costs about 0.75 of a forward
+  (B200, 2048 tokens: 3.3 ms against 4.4 ms). It is a correctness baseline: the
+  backward walks every token of a sequence serially, like the forward.
 
 Reference: a per-token FP64 PyTorch recurrence differentiated by autograd
 (`rl_engine/reference/linear_attn/fp64_autograd.py`, no shared code with the
 kernels), and the Task 20 CPU reference's autograd.
 
-Results (B200, development; `benchmarks/operators/linear_attn/gdn_backward_check.py`,
-torch 2.13, Triton 3.7.1; Hopper results reported separately):
+Results (B200, development; the unit tests, plus
+`benchmarks/operators/linear_attn/gdn_backward_check.py` for the real-weights and cost
+rows; torch 2.13, Triton 3.7.1; Hopper results reported separately):
 
 - **Accuracy vs FP64 autograd** (Qwen3.6 geometry, 232 tokens in 4 sequences,
   FP32): relative error (max abs error / max abs value) of `dmixed_qkv`, `da`,
