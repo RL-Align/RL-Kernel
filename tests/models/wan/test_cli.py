@@ -10,7 +10,7 @@ import socket
 from rl_engine.models.wan import checkpoint_identity as identity
 from tools.weights import verify_wan_checkpoint as cli
 
-from .helpers import recorded_header_bytes, write_tiny_snapshot
+from .helpers import PROFILES, recorded_header_bytes, write_tiny_snapshot
 from .stub_hub import StubHub
 
 REAL_13B = "wan2.1-t2v-1.3b"
@@ -38,6 +38,7 @@ def _resolve_redirect(hub: StubHub, path: str, repo: str, rev: str) -> str:
 
 def test_remote_metadata_default_hub_path_and_cdn_redirect(monkeypatch, capsys):
     monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(cli, "PROFILES", PROFILES)
     original = socket.getaddrinfo
 
     def fake_getaddrinfo(host, port, *args, **kwargs):

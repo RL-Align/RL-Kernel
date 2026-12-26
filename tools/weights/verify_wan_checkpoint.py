@@ -23,7 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 from rl_engine.models.wan import checkpoint_identity as identity  # noqa: E402
 from rl_engine.models.wan.bf16_digest import weights_digest_from_shards  # noqa: E402
 
-PROFILES = ("wan2.1-t2v-1.3b", "wan2.2-ti2v-5b")
+PROFILES = ("wan2.1-t2v-1.3b", "wan2.2-ti2v-5b", "wan2.1-vace-1.3b", "wan2.1-vace-14b")
 _MAX_META = 8 * 1024 * 1024
 _require = identity._require
 
@@ -95,6 +95,11 @@ def _verify_remote(profile):
         identity.verify_header_pin(profile, path, header)
         if path.startswith("transformer/"):
             headers[path] = header
+    before, _, rest = contents.get("README.md", b"").partition(b"---\n")
+    front_matter, end, _ = rest.partition(b"---\n")
+    license_line = f"license: {profile['license'].lower()}".encode()
+    ok = not before and end and license_line in front_matter.splitlines()
+    _require(ok, f"{repo}: README.md: license is not {profile['license']}")
     config = json.loads(contents[identity.CONFIG_PATH])
     index = json.loads(contents[identity.INDEX_PATH])
     identity.verify_config_and_weights(profile, config, index, headers)
@@ -121,11 +126,10 @@ def main(argv=None):
                 if path.startswith("transformer/") and path.endswith(".safetensors")
             ]
             digest = weights_digest_from_shards(shards)
-            _require(
-                digest == profile["bf16_sha256"],
-                f"{profile_ids[0]}: bf16_sha256 {digest} mismatch",
-            )
-            print(f"{profile_ids[0]}: snapshot ok; bf16_sha256 {digest} ok")
+            pinned = profile.get("bf16_sha256")
+            _require(pinned in (None, digest), f"{profile_ids[0]}: bf16_sha256 {digest} mismatch")
+            state = "ok" if pinned else "not pinned"
+            print(f"{profile_ids[0]}: snapshot ok; bf16_sha256 {digest} {state}")
             return 0
         ok = True
         for checkpoint_id in profile_ids:

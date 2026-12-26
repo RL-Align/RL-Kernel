@@ -183,6 +183,229 @@
           "dtypes": ["F32"]
         }
       }
+    },
+    "wan2.1-vace-1.3b": {
+      "hf_repo": "Wan-AI/Wan2.1-VACE-1.3B-diffusers",
+      "revision": "ec4d2cb062b548996b179d493fdd05340de702a1",
+      "license": "Apache-2.0",
+      "license_source": {"path": "README.md", "size_bytes": 43987, "sha256": "3ad19d252b37620ee21281a571ad112a496c668d57abf866c61159f42a13cee8"},
+      "bf16_sha256": "71e98b3f1f407499f546104a47faf2fcfeb1a5115f47f7ca300786a625190677",
+      "config": {
+        "_class_name": "WanVACETransformer3DModel",
+        "_diffusers_version": "0.34.0.dev0",
+        "added_kv_proj_dim": null,
+        "attention_head_dim": 128,
+        "cross_attn_norm": true,
+        "eps": 1e-06,
+        "ffn_dim": 8960,
+        "freq_dim": 256,
+        "image_dim": null,
+        "in_channels": 16,
+        "num_attention_heads": 12,
+        "num_layers": 30,
+        "out_channels": 16,
+        "patch_size": [1, 2, 2],
+        "pos_embed_seq_len": null,
+        "qk_norm": "rms_norm_across_heads",
+        "rope_max_seq_len": 1024,
+        "text_dim": 4096,
+        "vace_in_channels": 96,
+        "vace_layers": [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28]
+      },
+      "files": {
+        "README.md": {"size_bytes": 43987, "sha256": "3ad19d252b37620ee21281a571ad112a496c668d57abf866c61159f42a13cee8", "lfs": false},
+        "model_index.json": {"size_bytes": 408, "sha256": "078a0c056f61edae212c2e7e78fcb061e48a9bc886c08fb245bf5e165e371ea2", "lfs": false},
+        "scheduler/scheduler_config.json": {"size_bytes": 751, "sha256": "070dc020808eec985634b83015c1596425c264d8fa80afe22aa1e02e9e903e6c", "lfs": false},
+        "text_encoder/config.json": {"size_bytes": 850, "sha256": "6de5b5703cea483f528659de1e9f3b81955833a027b2a785d3c0f17dc07a938c", "lfs": false},
+        "text_encoder/model-00001-of-00003.safetensors": {
+          "size_bytes": 4935812536, "sha256": "a8e861969c7433e707cc5a74065d795d36cca07ec96eb6763eb4083df7248f58", "lfs": true,
+          "header_bytes": 9648, "header_sha256": "c223957d594481a432d7d1ac5f5d9cdb3e8acd85dde450e548f9c98677107b01",
+          "tensor_count": 77, "tensor_layout_sha256": "aec0cd6c6379031516f8e50ec0a5369e1b65933e4d84135688adb0db9fd27de8",
+          "dtypes": ["BF16"]
+        },
+        "text_encoder/model-00002-of-00003.safetensors": {
+          "size_bytes": 4983103192, "sha256": "d57d948ece4837d850b7a859a4415121d57cacf8b9ee1d4db200c67f592902d7", "lfs": true,
+          "header_bytes": 16080, "header_sha256": "742093ec629fd817ce8c388dc889203b2d89474b26cf24b8fd27c48441b506cc",
+          "tensor_count": 127, "tensor_layout_sha256": "5eb4c233bd61330e540c37e7f7fd2f473fce224da02edd55978fc0d5218c23de",
+          "dtypes": ["BF16"]
+        },
+        "text_encoder/model-00003-of-00003.safetensors": {
+          "size_bytes": 1442935480, "sha256": "0da9ee284e21d1406df708788db1d502d95d75f69faa25cd26151bf8829b7c5f", "lfs": true,
+          "header_bytes": 4784, "header_sha256": "9eb4d4f12ef2e60960349f7dcb51a0637eb472de702316923f8969244cf0a8c9",
+          "tensor_count": 38, "tensor_layout_sha256": "5d23892cd1d634f281181202ad4906cfae9a1a9d995f34dc66a34c1d42481c47",
+          "dtypes": ["BF16"]
+        },
+        "text_encoder/model.safetensors.index.json": {"size_bytes": 22476, "sha256": "31c4c7bcce679eaa0dd4667462394ddb013dc2f748e0bffc893dc9146a320dab", "lfs": false},
+        "tokenizer/special_tokens_map.json": {"size_bytes": 7079, "sha256": "456b58fd240a06c743a7c2cf8008bec501240d68ebd1fc4018ea569505fea270", "lfs": false},
+        "tokenizer/spiece.model": {"size_bytes": 4548313, "sha256": "e3909a67b780650b35cf529ac782ad2b6b26e6d1f849d3fbb6a872905f452458", "lfs": true},
+        "tokenizer/tokenizer.json": {"size_bytes": 16837459, "sha256": "20a46ac256746594ed7e1e3ef733b83fbc5a6f0922aa7480eda961743de080ef", "lfs": true},
+        "tokenizer/tokenizer_config.json": {"size_bytes": 61786, "sha256": "89bef11d01c80a229079666dd470d536aba87b8eaa00b51cc481ba625be59269", "lfs": false},
+        "transformer/config.json": {"size_bytes": 662, "sha256": "58a07adcbe6ae67624d66918ca2ba65615f931c4a26d8f384ae8ac1e68de0608", "lfs": false},
+        "transformer/diffusion_pytorch_model-00001-of-00002.safetensors": {
+          "size_bytes": 4999964504, "sha256": "192804a4e10b5bb0a13f5c224bc4ec9707b3b8cc0def8eea005dbce7c9d6752a", "lfs": true,
+          "header_bytes": 74576, "header_sha256": "8a44993ad765da6584755b04b72566cd9f660b67206004e6555209760314db54",
+          "tensor_count": 736, "tensor_layout_sha256": "0cffcef61f94f7e9aa4d9780265e0ff81222cca75a0ebf4022e236a2c4ab9a3e",
+          "dtypes": ["BF16", "F32"]
+        },
+        "transformer/diffusion_pytorch_model-00002-of-00002.safetensors": {
+          "size_bytes": 2146103400, "sha256": "dadaf1d5e9ccf826e2c497aa9fc2756a044f606d0aa919e5405a734a121bcf7e", "lfs": true,
+          "header_bytes": 55648, "header_sha256": "61a95ec413e1004b962d719e6b7478c4497fd4d40451687376e9e53e1e8a9add",
+          "tensor_count": 528, "tensor_layout_sha256": "ed5f9ab829e7536c6d5afb2329673960f6270dc4858c9cad6fe22f2ba04bf929",
+          "dtypes": ["BF16", "F32"]
+        },
+        "transformer/diffusion_pytorch_model.safetensors.index.json": {"size_bytes": 114130, "sha256": "2ed4b491e7a7f3e8185526d5d9a259944871a122a1eec86808bac9194a965d83", "lfs": false},
+        "vae/config.json": {"size_bytes": 724, "sha256": "7a3afcf422b9a9d63e0b6ca7e0d3b5193220a61f5b203bb8417900bc090705e8", "lfs": false},
+        "vae/diffusion_pytorch_model.safetensors": {
+          "size_bytes": 507591892, "sha256": "d6e524b3fffede1787a74e81b30976dce5400c4439ba64222168e607ed19e793", "lfs": true,
+          "header_bytes": 21760, "header_sha256": "959622a85cfaa21ba9f47215a2bd6b597ad7b248c1ca19dcf5fc9bd9fa41a6b1",
+          "tensor_count": 194, "tensor_layout_sha256": "fa02cf349bd00bee5b82504b06553dd787cae3a6008358bfa5ccf40a7b3bef7b",
+          "dtypes": ["F32"]
+        }
+      }
+    },
+    "wan2.1-vace-14b": {
+      "hf_repo": "Wan-AI/Wan2.1-VACE-14B-diffusers",
+      "revision": "db79b90c60bbb45ceec9e41b9d5a4df934538ac4",
+      "license": "Apache-2.0",
+      "license_source": {"path": "README.md", "size_bytes": 43986, "sha256": "0ca0a1e6421ad4bf5e079e5e7d88927aff9b6a8463183fc9d5f4e13647d354b8"},
+      "config": {
+        "_class_name": "WanVACETransformer3DModel",
+        "_diffusers_version": "0.34.0.dev0",
+        "added_kv_proj_dim": null,
+        "attention_head_dim": 128,
+        "cross_attn_norm": true,
+        "eps": 1e-06,
+        "ffn_dim": 13824,
+        "freq_dim": 256,
+        "image_dim": null,
+        "in_channels": 16,
+        "num_attention_heads": 40,
+        "num_layers": 40,
+        "out_channels": 16,
+        "patch_size": [1, 2, 2],
+        "pos_embed_seq_len": null,
+        "qk_norm": "rms_norm_across_heads",
+        "rope_max_seq_len": 1024,
+        "text_dim": 4096,
+        "vace_in_channels": 96,
+        "vace_layers": [0, 5, 10, 15, 20, 25, 30, 35]
+      },
+      "files": {
+        "README.md": {"size_bytes": 43986, "sha256": "0ca0a1e6421ad4bf5e079e5e7d88927aff9b6a8463183fc9d5f4e13647d354b8", "lfs": false},
+        "model_index.json": {"size_bytes": 408, "sha256": "078a0c056f61edae212c2e7e78fcb061e48a9bc886c08fb245bf5e165e371ea2", "lfs": false},
+        "scheduler/scheduler_config.json": {"size_bytes": 751, "sha256": "070dc020808eec985634b83015c1596425c264d8fa80afe22aa1e02e9e903e6c", "lfs": false},
+        "text_encoder/config.json": {"size_bytes": 850, "sha256": "6de5b5703cea483f528659de1e9f3b81955833a027b2a785d3c0f17dc07a938c", "lfs": false},
+        "text_encoder/model-00001-of-00003.safetensors": {
+          "size_bytes": 4935812536, "sha256": "a8e861969c7433e707cc5a74065d795d36cca07ec96eb6763eb4083df7248f58", "lfs": true,
+          "header_bytes": 9648, "header_sha256": "c223957d594481a432d7d1ac5f5d9cdb3e8acd85dde450e548f9c98677107b01",
+          "tensor_count": 77, "tensor_layout_sha256": "aec0cd6c6379031516f8e50ec0a5369e1b65933e4d84135688adb0db9fd27de8",
+          "dtypes": ["BF16"]
+        },
+        "text_encoder/model-00002-of-00003.safetensors": {
+          "size_bytes": 4983103192, "sha256": "d57d948ece4837d850b7a859a4415121d57cacf8b9ee1d4db200c67f592902d7", "lfs": true,
+          "header_bytes": 16080, "header_sha256": "742093ec629fd817ce8c388dc889203b2d89474b26cf24b8fd27c48441b506cc",
+          "tensor_count": 127, "tensor_layout_sha256": "5eb4c233bd61330e540c37e7f7fd2f473fce224da02edd55978fc0d5218c23de",
+          "dtypes": ["BF16"]
+        },
+        "text_encoder/model-00003-of-00003.safetensors": {
+          "size_bytes": 1442935480, "sha256": "0da9ee284e21d1406df708788db1d502d95d75f69faa25cd26151bf8829b7c5f", "lfs": true,
+          "header_bytes": 4784, "header_sha256": "9eb4d4f12ef2e60960349f7dcb51a0637eb472de702316923f8969244cf0a8c9",
+          "tensor_count": 38, "tensor_layout_sha256": "5d23892cd1d634f281181202ad4906cfae9a1a9d995f34dc66a34c1d42481c47",
+          "dtypes": ["BF16"]
+        },
+        "text_encoder/model.safetensors.index.json": {"size_bytes": 22476, "sha256": "31c4c7bcce679eaa0dd4667462394ddb013dc2f748e0bffc893dc9146a320dab", "lfs": false},
+        "tokenizer/special_tokens_map.json": {"size_bytes": 7079, "sha256": "456b58fd240a06c743a7c2cf8008bec501240d68ebd1fc4018ea569505fea270", "lfs": false},
+        "tokenizer/spiece.model": {"size_bytes": 4548313, "sha256": "e3909a67b780650b35cf529ac782ad2b6b26e6d1f849d3fbb6a872905f452458", "lfs": true},
+        "tokenizer/tokenizer.json": {"size_bytes": 16837459, "sha256": "20a46ac256746594ed7e1e3ef733b83fbc5a6f0922aa7480eda961743de080ef", "lfs": true},
+        "tokenizer/tokenizer_config.json": {"size_bytes": 61786, "sha256": "89bef11d01c80a229079666dd470d536aba87b8eaa00b51cc481ba625be59269", "lfs": false},
+        "transformer/config.json": {"size_bytes": 610, "sha256": "02132795259b6876e6758c4ce211c292ba3468d2ba468eba440dc7967d302993", "lfs": false},
+        "transformer/diffusion_pytorch_model-00001-of-00013.safetensors": {
+          "size_bytes": 4867114424, "sha256": "bd8bbb8834a274525ab65cbb063f21aa58973a054bfd1638bfe395504c9d9b99", "lfs": true,
+          "header_bytes": 9648, "header_sha256": "2f9bf6eab36b11b01c4169f088b48d0b42925181cfcd9681116939be13c6f347",
+          "tensor_count": 94, "tensor_layout_sha256": "4f2858f38aba968002022d2f9122d6c30875294ecc22210f40e1fc4c5d3fd7a6",
+          "dtypes": ["BF16", "F32"]
+        },
+        "transformer/diffusion_pytorch_model-00002-of-00013.safetensors": {
+          "size_bytes": 4919594456, "sha256": "8d24b40a5ea6bb21cdc0115128241ffeb44184b2419f4b1585af1573ed5c7839", "lfs": true,
+          "header_bytes": 9680, "header_sha256": "4aba8ac05d9aaffb09283f2dcb9fe8279f17bc1a6474b53fc1c835a3fdc93804",
+          "tensor_count": 96, "tensor_layout_sha256": "a0c2ce99d53342198e3a1d446374e72851c76638f73778a9fdce4483a627cd28",
+          "dtypes": ["F32"]
+        },
+        "transformer/diffusion_pytorch_model-00003-of-00013.safetensors": {
+          "size_bytes": 4919465128, "sha256": "7f550f93b3c36c13015dd551109ff63528251864c9513acc2e0a502807b8a91c", "lfs": true,
+          "header_bytes": 9376, "header_sha256": "4bba8edd437fd3928fb4e1450fbf1657c0f590f60dd7c83559464355cc4cac53",
+          "tensor_count": 93, "tensor_layout_sha256": "f10a1cd62eec21f69fbdefaad50c243fde586ff2063be0e7e302aaa111ae6788",
+          "dtypes": ["F32"]
+        },
+        "transformer/diffusion_pytorch_model-00004-of-00013.safetensors": {
+          "size_bytes": 4919594536, "sha256": "6a701d601e2cbe3da3515b24d59f56deb5ca2c973c778ff7911f579ec5b8ec11", "lfs": true,
+          "header_bytes": 9760, "header_sha256": "6b8f284276d9db624b69a1ca2529b4b9125a4bada3ff60490a1e4649f605389d",
+          "tensor_count": 96, "tensor_layout_sha256": "e6ac635541d29200ab8aab37dc94ceb6ff4f0b6789c349b86d0b0408418469d8",
+          "dtypes": ["F32"]
+        },
+        "transformer/diffusion_pytorch_model-00005-of-00013.safetensors": {
+          "size_bytes": 4919465224, "sha256": "7eb65433e529b975f84897f6572af1ae148d82e7fd0ee7c5f4191158736b104f", "lfs": true,
+          "header_bytes": 9472, "header_sha256": "11050d46b2d1438b4b8a12516effb5315e23dc47407f47d90b8560697a7d741f",
+          "tensor_count": 93, "tensor_layout_sha256": "952237a9ad9427c6156ee80b8f8412b5f04d4c123cb96dae99238cb07ea7afdb",
+          "dtypes": ["F32"]
+        },
+        "transformer/diffusion_pytorch_model-00006-of-00013.safetensors": {
+          "size_bytes": 4919594552, "sha256": "aae199dea0aeb96347e9af9e3cb90679c1c8c2f42c76ee3cead2ea240c909d07", "lfs": true,
+          "header_bytes": 9776, "header_sha256": "486debdf7478a86716199d69bbf2a83e5c060586f81e9561bf508ec7ed2b205c",
+          "tensor_count": 96, "tensor_layout_sha256": "c37dfc71ae4a02219a3c615ffac4d8a15091670bd4ffc09341dfc2c2abc4cf0e",
+          "dtypes": ["F32"]
+        },
+        "transformer/diffusion_pytorch_model-00007-of-00013.safetensors": {
+          "size_bytes": 4919465224, "sha256": "53c24e663dece6ff0737b03e5cc670118998231877ba7bad29824ff0500589d4", "lfs": true,
+          "header_bytes": 9472, "header_sha256": "63c60514acca7c4bd0ce92e7623b14dcbd2966d2be2c7456696fa7964ed4705d",
+          "tensor_count": 93, "tensor_layout_sha256": "4d8a56b80ab5e7dee8a5bce150a533796ef130fa46327fb2028abcfabcdd73ba",
+          "dtypes": ["F32"]
+        },
+        "transformer/diffusion_pytorch_model-00008-of-00013.safetensors": {
+          "size_bytes": 4919594552, "sha256": "333eaca9dce56bf3083bbab4630aa081b7c403a27ba94894a7756d631529fd9a", "lfs": true,
+          "header_bytes": 9776, "header_sha256": "43e41a93b5382742b1e538364499228ae8b79db4de4dabdbae77101821cd0da9",
+          "tensor_count": 96, "tensor_layout_sha256": "6c29a76755cd0222d3081a305b667e37864efd44026b6357fa4630472efcbae4",
+          "dtypes": ["F32"]
+        },
+        "transformer/diffusion_pytorch_model-00009-of-00013.safetensors": {
+          "size_bytes": 4919465224, "sha256": "8af811e7ed2ab64a3f6d07827d1b975a9804b78d63c2b3989024bc1b67ac6e5d", "lfs": true,
+          "header_bytes": 9472, "header_sha256": "9570775b75cdba7f370168d33f3ebf07a02dd490deeeec9fad94c486c673606e",
+          "tensor_count": 93, "tensor_layout_sha256": "5f7762db4bf8e8fb708d64a1cf386ae8c7bc5c6831a9c8223199a1a6c06a7908",
+          "dtypes": ["F32"]
+        },
+        "transformer/diffusion_pytorch_model-00010-of-00013.safetensors": {
+          "size_bytes": 4919594552, "sha256": "e8b631e38f0ad21a63c631069658d4be4b55e0cb15e8f5848567482b5862ba63", "lfs": true,
+          "header_bytes": 9776, "header_sha256": "903308f63f64b03ad70ea43fc16c41a9bed9dffcc178d39b65078bbbb4b11299",
+          "tensor_count": 96, "tensor_layout_sha256": "1d4ea2283a8bd523386763e93edaab644214c902679a87a74a70a399b627f638",
+          "dtypes": ["F32"]
+        },
+        "transformer/diffusion_pytorch_model-00011-of-00013.safetensors": {
+          "size_bytes": 4919465224, "sha256": "21032fe150df6f3ac26780fb8ca38d05c4a9585a1b774ceadb5d42bc96ff1b27", "lfs": true,
+          "header_bytes": 9472, "header_sha256": "0c6f766615ffd48e0d88b2513dd95bf62d30a1e9f44c4f4f57e206a87aa5ae84",
+          "tensor_count": 93, "tensor_layout_sha256": "f4de9bf63037504e2a4af32656a72a8509df4f607873675437dcfa1f3fa14373",
+          "dtypes": ["F32"]
+        },
+        "transformer/diffusion_pytorch_model-00012-of-00013.safetensors": {
+          "size_bytes": 4971935336, "sha256": "e48bce2ab6bb0885d72ff5e79c56c29335051e5ad715a03807267e248addaff8", "lfs": true,
+          "header_bytes": 13920, "header_sha256": "5f6bc89752ecc1096c89d95857e21dfb047b0275aba38aeb685b522cff3cec80",
+          "tensor_count": 133, "tensor_layout_sha256": "06e2ed54a7d913d5b76b9810ecfc4c7bf5b6b591311e31245c328b1bef673e15",
+          "dtypes": ["BF16", "F32"]
+        },
+        "transformer/diffusion_pytorch_model-00013-of-00013.safetensors": {
+          "size_bytes": 4217957112, "sha256": "e0e39ee859fc696ebd2c0982202a5d1cf8206eeb82b3b582d954707b9f980f12", "lfs": true,
+          "header_bytes": 16880, "header_sha256": "5f9d00914191f1466ebb63d6b32983d4e892864d82d584c1a60e8689479ae9c2",
+          "tensor_count": 159, "tensor_layout_sha256": "49e70fd7db270780d528ad0e1f2d0a1cb1c502d632f16b5453116c691b44d517",
+          "dtypes": ["BF16", "F32"]
+        },
+        "transformer/diffusion_pytorch_model.safetensors.index.json": {"size_bytes": 119173, "sha256": "efc7a2aa098dc74d6b73793fac1a5a9542953669b60e05ea36636529be55bf40", "lfs": false},
+        "vae/config.json": {"size_bytes": 724, "sha256": "7a3afcf422b9a9d63e0b6ca7e0d3b5193220a61f5b203bb8417900bc090705e8", "lfs": false},
+        "vae/diffusion_pytorch_model.safetensors": {
+          "size_bytes": 507591892, "sha256": "d6e524b3fffede1787a74e81b30976dce5400c4439ba64222168e607ed19e793", "lfs": true,
+          "header_bytes": 21760, "header_sha256": "959622a85cfaa21ba9f47215a2bd6b597ad7b248c1ca19dcf5fc9bd9fa41a6b1",
+          "tensor_count": 194, "tensor_layout_sha256": "fa02cf349bd00bee5b82504b06553dd787cae3a6008358bfa5ccf40a7b3bef7b",
+          "dtypes": ["F32"]
+        }
+      }
     }
   }
 }
