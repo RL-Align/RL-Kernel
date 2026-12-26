@@ -1,0 +1,435 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Tests for Hy4.1-flash CP2/CP4 SWA halo (31a) & cross-rank IndexPool (31b) (RFC #1408 #31)."""
+
+from __future__ import annotations
+
+import os
+import socket
+import traceback
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from rl_engine.backends.shared.triton.hy41_flash.cp_attn import _TRITON_AVAILABLE, cp_swa_fwd_triton
+from rl_engine.models.hy41_flash.cp_window_group import (
+    HY41_INDEX_BUDGET,
+    HY41_SWA_WINDOW,
+    Hy41CPShardPlan,
+    cp_indexpool_compress_fp32,
+    cp_indexpool_select_global,
+    hy41_cp_sparse_attention,
+    hy41_cp_swa_attention,
+)
+
+
+def _requires_gpus(n: int):
+    return pytest.mark.skipif(
+        not (_TRITON_AVAILABLE and torch.cuda.is_available() and torch.cuda.device_count() >= n),
+        reason=f"requires Triton and >= {n} CUDA GPUs",
+    )
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    if t.dtype == torch.bfloat16:
+        return t.contiguous().view(torch.uint16)
+    if t.dtype == torch.float32:
+        return t.contiguous().view(torch.int32)
+    return t.contiguous()
+
+
+def test_hy41_cp_shard_plan_and_validation_cpu():
+    plan = Hy41CPShardPlan.even(2060, cp_rank=1, cp_world_size=4, cu_seqlens=[0, 1030, 2060])
+    assert plan.rank_lengths == (515, 515, 515, 515)
+    assert plan.local_start == 515 and plan.local_end == 1030
+    with pytest.raises(ValueError, match="cp_rank"):
+        Hy41CPShardPlan.even(1024, cp_rank=4, cp_world_size=4)
+    with pytest.raises(ValueError, match="cu_seqlens"):
+        Hy41CPShardPlan.even(1024, cp_rank=0, cp_world_size=2, cu_seqlens=[0, 500])
+
+
+def _cp_swa_worker(rank: int, world_size: int, init_method: str, total_len: int, cu_seqlens, q_out):
+    try:
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
+        torch.cuda.set_device(rank)
+        dev = torch.device(f"cuda:{rank}")
+        dist.init_process_group(
+            backend="nccl", init_method=init_method, world_size=world_size, rank=rank
+        )
+        torch.manual_seed(3100 + total_len)
+        num_heads, d_qk, d_v = 8, 256, 256
+        q_full = torch.randn(total_len, num_heads, d_qk, device=dev, dtype=torch.bfloat16)
+        k_full = torch.randn(total_len, num_heads, d_qk, device=dev, dtype=torch.bfloat16)
+        v_full = torch.randn(total_len, num_heads, d_v, device=dev, dtype=torch.bfloat16)
+        sinks = torch.linspace(0.4, 1.8, num_heads, device=dev, dtype=torch.float32)
+        dy_full = torch.randn(total_len, num_heads, d_v, device=dev, dtype=torch.bfloat16) * 2.0
+
+        plan_cp = Hy41CPShardPlan.even(total_len, rank, world_size, cu_seqlens=cu_seqlens)
+        s0, s1 = plan_cp.local_start, plan_cp.local_end
+
+        # CP > 1 forward + backward
+        q_l = q_full[s0:s1].detach().clone().requires_grad_(True)
+        k_l = k_full[s0:s1].detach().clone().requires_grad_(True)
+        v_l = v_full[s0:s1].detach().clone().requires_grad_(True)
+        s_l = sinks.detach().clone().requires_grad_(True)
+        out_l, lse_l = hy41_cp_swa_attention(
+            q_l, k_l, v_l, s_l, plan=plan_cp, cp_group=dist.group.WORLD, return_lse=True
+        )
+        (out_l * dy_full[s0:s1]).sum().backward()
+
+        # Unsplit CP1 reference on same device
+        plan_1 = Hy41CPShardPlan.even(total_len, 0, 1, cu_seqlens=cu_seqlens)
+        q_1 = q_full.detach().clone().requires_grad_(True)
+        k_1 = k_full.detach().clone().requires_grad_(True)
+        v_1 = v_full.detach().clone().requires_grad_(True)
+        s_1 = sinks.detach().clone().requires_grad_(True)
+        out_1, lse_1 = hy41_cp_swa_attention(q_1, k_1, v_1, s_1, plan=plan_1, return_lse=True)
+        (out_1 * dy_full).sum().backward()
+
+        # Negative controls on rank 1: (1) local position reset; (2) stale/missing halo.
+        neg_local_reset_diff = True
+        neg_stale_halo_diff = True
+        if rank == 1:
+            local_pos_buggy = torch.arange(plan_cp.local_len, device=dev, dtype=torch.int32)
+            zero_start = torch.zeros_like(local_pos_buggy)
+            out_reset, _ = cp_swa_fwd_triton(
+                q_l.detach(),
+                k_l.detach(),
+                v_l.detach(),
+                sinks,
+                q_global_pos=local_pos_buggy,
+                q_sample_start=zero_start,
+                ext_start=0,
+                scale=d_qk ** (-0.5),
+                window_size=HY41_SWA_WINDOW,
+            )
+            neg_local_reset_diff = not bool((_bits(out_reset) == _bits(out_1[s0:s1])).all())
+            # Stale halo: pass zeroed halo prefix instead of rank 0's KV.
+            halo_len = min(s0, HY41_SWA_WINDOW - 1)
+            k_stale = torch.cat(
+                [
+                    torch.zeros(halo_len, num_heads, d_qk, device=dev, dtype=torch.bfloat16),
+                    k_l.detach(),
+                ],
+                dim=0,
+            )
+            v_stale = torch.cat(
+                [
+                    torch.zeros(halo_len, num_heads, d_v, device=dev, dtype=torch.bfloat16),
+                    v_l.detach(),
+                ],
+                dim=0,
+            )
+            g_pos_all, s_start_all, _ = plan_cp.global_sample_bounds(dev)
+            out_stale, _ = cp_swa_fwd_triton(
+                q_l.detach(),
+                k_stale,
+                v_stale,
+                sinks,
+                q_global_pos=g_pos_all[s0:s1],
+                q_sample_start=s_start_all[s0:s1],
+                ext_start=s0 - halo_len,
+                scale=d_qk ** (-0.5),
+                window_size=HY41_SWA_WINDOW,
+            )
+            neg_stale_halo_diff = not bool((_bits(out_stale) == _bits(out_1[s0:s1])).all())
+
+        q_out.put(
+            {
+                "ok": True,
+                "rank": rank,
+                "out_match": bool((_bits(out_l) == _bits(out_1[s0:s1])).all()),
+                "lse_match": bool((_bits(lse_l) == _bits(lse_1[s0:s1])).all()),
+                "dq_match": bool((_bits(q_l.grad) == _bits(q_1.grad[s0:s1])).all()),
+                "dk_match": bool((_bits(k_l.grad) == _bits(k_1.grad[s0:s1])).all()),
+                "dv_match": bool((_bits(v_l.grad) == _bits(v_1.grad[s0:s1])).all()),
+                "dsink_match": bool((_bits(s_l.grad) == _bits(s_1.grad)).all()),
+                "neg_local_reset_diff": neg_local_reset_diff,
+                "neg_stale_halo_diff": neg_stale_halo_diff,
+            }
+        )
+    except Exception:  # pragma: no cover
+        q_out.put({"ok": False, "rank": rank, "traceback": traceback.format_exc()})
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _cp_indexpool_worker(rank: int, world_size: int, init_method: str, total_len: int, q_out):
+    try:
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
+        torch.cuda.set_device(rank)
+        dev = torch.device(f"cuda:{rank}")
+        dist.init_process_group(
+            backend="nccl", init_method=init_method, world_size=world_size, rank=rank
+        )
+        torch.manual_seed(3150 + total_len)
+        num_heads, d_qk, d_v = 4, 128, 128
+        h_idx, d_idx = 4, 64
+
+        # Full sequence > 2,048 tokens with non-multiple-of-4 CP shards (e.g., 2060 / 4 = 515)!
+        k_idx_full = torch.randn(total_len, d_idx, device=dev, dtype=torch.bfloat16)
+        q_idx_full = torch.randn(total_len, h_idx, d_idx, device=dev, dtype=torch.bfloat16)
+        qw_full = torch.rand(total_len, h_idx, device=dev, dtype=torch.float32) + 0.1
+        vp_w = torch.randn(d_idx, d_idx, device=dev, dtype=torch.float32) * 0.1
+        gp_w = torch.randn(d_idx, d_idx, device=dev, dtype=torch.float32) * 0.1
+        pos_bias = torch.randn(4, d_idx, device=dev, dtype=torch.float32) * 0.1
+        norm_w = torch.ones(d_idx, device=dev, dtype=torch.float32)
+
+        q_full = torch.randn(total_len, num_heads, d_qk, device=dev, dtype=torch.bfloat16)
+        k_full = torch.randn(total_len, num_heads, d_qk, device=dev, dtype=torch.bfloat16)
+        v_full = torch.randn(total_len, num_heads, d_v, device=dev, dtype=torch.bfloat16)
+        sinks = torch.linspace(0.3, 1.5, num_heads, device=dev, dtype=torch.float32)
+        dy_full = torch.randn(total_len, num_heads, d_v, device=dev, dtype=torch.bfloat16) * 2.0
+
+        plan_cp = Hy41CPShardPlan.even(total_len, rank, world_size)
+        plan_1 = Hy41CPShardPlan.even(total_len, 0, 1)
+        s0, s1 = plan_cp.local_start, plan_cp.local_end
+
+        # 1. Cross-rank 4-token FP32 IndexPool compression: CP vs CP1 bitwise equality!
+        gk_cp = cp_indexpool_compress_fp32(
+            k_idx_full[s0:s1],
+            vp_w,
+            gp_w,
+            pos_bias,
+            norm_w,
+            plan=plan_cp,
+            cp_group=dist.group.WORLD,
+        )
+        gk_1 = cp_indexpool_compress_fp32(k_idx_full, vp_w, gp_w, pos_bias, norm_w, plan=plan_1)
+        gk_match = bool((_bits(gk_cp) == _bits(gk_1)).all())
+
+        # 2. Global deterministic Top-511+own selection (2,048 slots) vs CP1!
+        idx_cp = cp_indexpool_select_global(q_idx_full[s0:s1], qw_full[s0:s1], gk_cp, plan=plan_cp)
+        idx_1 = cp_indexpool_select_global(q_idx_full, qw_full, gk_1, plan=plan_1)
+        assert idx_cp.shape == (plan_cp.local_len, HY41_INDEX_BUDGET)
+        idx_match = bool(torch.equal(idx_cp, idx_1[s0:s1]))
+
+        # Negative control on rank >= 1: rank-local Top-K MUST diverge from global Top-511+own!
+        neg_rank_local_diff = True
+        if rank >= 1:
+            idx_local_only = cp_indexpool_select_global(
+                q_idx_full[s0:s1],
+                qw_full[s0:s1],
+                gk_cp,
+                plan=plan_cp,
+                buggy_rank_local_only=True,
+            )
+            neg_rank_local_diff = not bool(torch.equal(idx_local_only, idx_1[s0:s1]))
+
+        # 3. Cross-rank sparse KV gather + canonical atomic-free backward: CP vs CP1 bitwise!
+        q_l = q_full[s0:s1].detach().clone().requires_grad_(True)
+        k_l = k_full[s0:s1].detach().clone().requires_grad_(True)
+        v_l = v_full[s0:s1].detach().clone().requires_grad_(True)
+        s_l = sinks.detach().clone().requires_grad_(True)
+        out_l, lse_l = hy41_cp_sparse_attention(
+            q_l, k_l, v_l, s_l, idx_cp, plan=plan_cp, cp_group=dist.group.WORLD, return_lse=True
+        )
+        (out_l * dy_full[s0:s1]).sum().backward()
+
+        q_1 = q_full.detach().clone().requires_grad_(True)
+        k_1 = k_full.detach().clone().requires_grad_(True)
+        v_1 = v_full.detach().clone().requires_grad_(True)
+        s_1 = sinks.detach().clone().requires_grad_(True)
+        out_1, lse_1 = hy41_cp_sparse_attention(
+            q_1, k_1, v_1, s_1, idx_1, plan=plan_1, return_lse=True
+        )
+        (out_1 * dy_full).sum().backward()
+
+        q_out.put(
+            {
+                "ok": True,
+                "rank": rank,
+                "gk_match": gk_match,
+                "idx_match": idx_match,
+                "neg_rank_local_diff": neg_rank_local_diff,
+                "out_match": bool((_bits(out_l) == _bits(out_1[s0:s1])).all()),
+                "lse_match": bool((_bits(lse_l) == _bits(lse_1[s0:s1])).all()),
+                "dq_match": bool((_bits(q_l.grad) == _bits(q_1.grad[s0:s1])).all()),
+                "dk_match": bool((_bits(k_l.grad) == _bits(k_1.grad[s0:s1])).all()),
+                "dv_match": bool((_bits(v_l.grad) == _bits(v_1.grad[s0:s1])).all()),
+                "dsink_match": bool((_bits(s_l.grad) == _bits(s_1.grad)).all()),
+            }
+        )
+    except Exception:  # pragma: no cover
+        q_out.put({"ok": False, "rank": rank, "traceback": traceback.format_exc()})
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _run_mp(target, world_size: int, extra_args: tuple):
+    ctx = mp.get_context("spawn")
+    q_out = ctx.Queue()
+    init_method = f"tcp://127.0.0.1:{_free_port()}"
+    procs = [
+        ctx.Process(target=target, args=(r, world_size, init_method, *extra_args, q_out))
+        for r in range(world_size)
+    ]
+    for p in procs:
+        p.start()
+    results = [q_out.get(timeout=180) for _ in range(world_size)]
+    for p in procs:
+        p.join(timeout=60)
+        assert p.exitcode == 0, f"worker exited with {p.exitcode}"
+    return results
+
+
+@_requires_gpus(1)
+def test_hy41_cp_swa_and_sparse_reference_accuracy_fp64():
+    """Verify CP1 SWA-512 and Sparse-MLA kernels against exact FP64 autograd ground truth."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(3199)
+    # 1. Packed SWA-512 forward + backward vs FP64 reference (boundary across window=512).
+    total_len, num_heads, d_qk, d_v = 600, 4, 128, 128
+    cu = [0, 520, 600]
+    scale = d_qk ** (-0.5)
+    q = torch.randn(total_len, num_heads, d_qk, device=dev, dtype=torch.bfloat16)
+    k = torch.randn(total_len, num_heads, d_qk, device=dev, dtype=torch.bfloat16)
+    v = torch.randn(total_len, num_heads, d_v, device=dev, dtype=torch.bfloat16)
+    sinks = torch.linspace(0.3, 1.5, num_heads, device=dev, dtype=torch.float32)
+    dy = torch.randn(total_len, num_heads, d_v, device=dev, dtype=torch.bfloat16) * 2.0
+
+    plan = Hy41CPShardPlan.even(total_len, 0, 1, cu_seqlens=cu)
+    q_t = q.clone().requires_grad_(True)
+    k_t = k.clone().requires_grad_(True)
+    v_t = v.clone().requires_grad_(True)
+    s_t = sinks.clone().requires_grad_(True)
+    out_t, lse_t = hy41_cp_swa_attention(q_t, k_t, v_t, s_t, plan=plan, return_lse=True)
+    (out_t * dy).sum().backward()
+
+    q_r = q.double().requires_grad_(True)
+    k_r = k.double().requires_grad_(True)
+    v_r = v.double().requires_grad_(True)
+    s_r = sinks.double().requires_grad_(True)
+    g_pos, s_start, _ = plan.global_sample_bounds(dev)
+    q_idx = g_pos.to(torch.int64).unsqueeze(1)
+    k_idx = g_pos.to(torch.int64).unsqueeze(0)
+    mask = (k_idx <= q_idx) & (k_idx >= torch.clamp(q_idx - (HY41_SWA_WINDOW - 1), min=0))
+    mask = mask & (k_idx >= s_start.to(torch.int64).unsqueeze(1))
+    scores = torch.einsum("qhd,khd->hqk", q_r, k_r) * scale
+    scores = scores.masked_fill(~mask.unsqueeze(0), float("-inf"))
+    sink_col = s_r.view(num_heads, 1, 1).expand(num_heads, total_len, 1)
+    aug = torch.cat([scores, sink_col], dim=-1)
+    lse_r = torch.logsumexp(aug, dim=-1).transpose(0, 1)
+    probs = torch.softmax(aug, dim=-1)[..., :-1]
+    out_r = torch.einsum("hqk,khd->qhd", probs, v_r)
+    (out_r * dy.double()).sum().backward()
+
+    assert torch.allclose(out_t.float(), out_r.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(lse_t.float(), lse_r.float(), atol=2e-2, rtol=2e-2)
+    for g_t, g_r, atol in [
+        (q_t.grad, q_r.grad, 5e-2),
+        (k_t.grad, k_r.grad, 5e-2),
+        (v_t.grad, v_r.grad, 5e-2),
+        (s_t.grad, s_r.grad, 1e-1),
+    ]:
+        assert g_r.float().pow(2).mean().sqrt().item() > 0.25
+        assert torch.allclose(g_t.float(), g_r.float(), atol=atol, rtol=3e-2)
+
+    # 2. Sparse-MLA forward + backward vs FP64 reference on explicit non-contiguous indices.
+    s_sp, budget = 96, 32
+    q2 = torch.randn(s_sp, num_heads, d_qk, device=dev, dtype=torch.bfloat16)
+    k2 = torch.randn(s_sp, num_heads, d_qk, device=dev, dtype=torch.bfloat16)
+    v2 = torch.randn(s_sp, num_heads, d_v, device=dev, dtype=torch.bfloat16)
+    dy2 = torch.randn(s_sp, num_heads, d_v, device=dev, dtype=torch.bfloat16) * 4.0
+    sel = torch.full((s_sp, budget), -1, device=dev, dtype=torch.int32)
+    for qi in range(s_sp):
+        valid = torch.arange(0, qi + 1, device=dev, dtype=torch.int32)
+        if valid.numel() > budget:
+            pick = torch.linspace(0, qi, budget, device=dev).round().to(torch.int32)
+            valid = torch.unique(pick, sorted=True)
+        sel[qi, : valid.numel()] = valid
+
+    plan2 = Hy41CPShardPlan.even(s_sp, 0, 1)
+    q2_t = q2.clone().requires_grad_(True)
+    k2_t = k2.clone().requires_grad_(True)
+    v2_t = v2.clone().requires_grad_(True)
+    s2_t = sinks.clone().requires_grad_(True)
+    out2_t, lse2_t = hy41_cp_sparse_attention(
+        q2_t, k2_t, v2_t, s2_t, sel, plan=plan2, return_lse=True
+    )
+    (out2_t * dy2).sum().backward()
+
+    q2_r = q2.double().requires_grad_(True)
+    k2_r = k2.double().requires_grad_(True)
+    v2_r = v2.double().requires_grad_(True)
+    s2_r = sinks.double().requires_grad_(True)
+    sp_mask = torch.zeros((s_sp, s_sp), device=dev, dtype=torch.bool)
+    for qi in range(s_sp):
+        row = sel[qi]
+        row = row[row >= 0].to(torch.int64)
+        sp_mask[qi, row] = True
+    sc2 = torch.einsum("qhd,khd->hqk", q2_r, k2_r) * scale
+    sc2 = sc2.masked_fill(~sp_mask.unsqueeze(0), float("-inf"))
+    sink2 = s2_r.view(num_heads, 1, 1).expand(num_heads, s_sp, 1)
+    aug2 = torch.cat([sc2, sink2], dim=-1)
+    lse2_r = torch.logsumexp(aug2, dim=-1).transpose(0, 1)
+    p2 = torch.softmax(aug2, dim=-1)[..., :-1]
+    out2_r = torch.einsum("hqk,khd->qhd", p2, v2_r)
+    (out2_r * dy2.double()).sum().backward()
+
+    assert torch.allclose(out2_t.float(), out2_r.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(lse2_t.float(), lse2_r.float(), atol=2e-2, rtol=2e-2)
+    for g_t, g_r, atol in [
+        (q2_t.grad, q2_r.grad, 5e-2),
+        (k2_t.grad, k2_r.grad, 5e-2),
+        (v2_t.grad, v2_r.grad, 5e-2),
+        (s2_t.grad, s2_r.grad, 1e-1),
+    ]:
+        assert g_r.float().pow(2).mean().sqrt().item() > 0.25
+        assert torch.allclose(g_t.float(), g_r.float(), atol=atol, rtol=3e-2)
+
+
+@_requires_gpus(2)
+def test_hy41_cp2_swa_512_halo_fwd_bwd_bitwise_equal_to_cp1():
+    # Single continuous 1,030-token sequence -> rank 1 needs 511-token halo from rank 0!
+    results = _run_mp(_cp_swa_worker, 2, (1030, None))
+    for r in results:
+        assert r["ok"], r.get("traceback")
+        assert r["out_match"] and r["lse_match"]
+        assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
+        assert r["neg_local_reset_diff"] and r["neg_stale_halo_diff"]
+
+
+@_requires_gpus(4)
+def test_hy41_cp4_swa_512_multi_hop_halo_and_packed_samples_bitwise_equal_to_cp1():
+    # 1,024 tokens across CP4 -> S_local=256 < 511 (multi-hop halo across 2 prior ranks!)
+    # Packed as [700, 324] so sample 0 spans ranks 0,1,2 and sample 1 spans ranks 2,3!
+    results = _run_mp(_cp_swa_worker, 4, (1024, [0, 700, 1024]))
+    for r in results:
+        assert r["ok"], r.get("traceback")
+        assert r["out_match"] and r["lse_match"]
+        assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
+        assert r["neg_local_reset_diff"] and r["neg_stale_halo_diff"]
+
+
+@_requires_gpus(2)
+def test_hy41_cp2_indexpool_4tok_and_global_top511_sparse_mla_bitwise_equal_to_cp1():
+    # 2,060 tokens (> 2,048!) split across CP2 = [1030, 1030] -> boundary splits a 4-tok group!
+    results = _run_mp(_cp_indexpool_worker, 2, (2060,))
+    for r in results:
+        assert r["ok"], r.get("traceback")
+        assert r["gk_match"] and r["idx_match"] and r["neg_rank_local_diff"]
+        assert r["out_match"] and r["lse_match"]
+        assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
+
+
+@_requires_gpus(4)
+def test_hy41_cp4_indexpool_4tok_and_global_top511_sparse_mla_bitwise_equal_to_cp1():
+    # 2,060 tokens (> 2,048) across CP4 = [515]*4 -> EVERY boundary splits a 4-tok group!
+    results = _run_mp(_cp_indexpool_worker, 4, (2060,))
+    for r in results:
+        assert r["ok"], r.get("traceback")
+        assert r["gk_match"] and r["idx_match"] and r["neg_rank_local_diff"]
+        assert r["out_match"] and r["lse_match"]
+        assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
