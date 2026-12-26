@@ -41,6 +41,7 @@ nav:
       - operators/compressor.md
       - operators/dsv4-router.md
       - operators/dsv4-mhc.md
+      - operators/qwen4-hc-lowrank-mix.md
       - operators/dsv4-model.md
       - operators/dsv4-logprob.md
       - operators/final-logit-softcap.md
