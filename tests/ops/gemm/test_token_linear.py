@@ -3,11 +3,13 @@
 
 """Cosmos3-Edge projections, adapted from @daii-0818's Wan tests (#1364)."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.nn.functional as F
 
-from rl_engine.backends.cuda.gemm.token_linear import _gemm, token_linear
+from rl_engine.backends.cuda.gemm.token_linear import _bf16_launcher, _gemm, token_linear
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.reference.gemm.token_linear import token_linear_reference_fp32
 
@@ -143,6 +145,55 @@ def test_bias_rounding_and_reduction_order(backend):
     dy[256:] = dy[:4]
     (db,) = torch.autograd.grad(result, bias, dy[:, None].expand_as(result))
     _same_bits(db, torch.full_like(db, 2 * eps))
+
+
+@pytest.mark.parametrize("backend", ["quack"], indirect=True)
+def test_quack_padded_k_backward_contract(backend):
+    x = torch.ones(16, 200, device="cuda", dtype=torch.bfloat16)[:, :193]
+    w = x.new_ones((64, 200))[:, :193]
+    for a, b in ((x.detach().requires_grad_(), w), (x, w.detach().requires_grad_())):
+        with pytest.raises(ValueError, match="backward.*K=193"):
+            token_linear(a, b, backend=backend)
+
+    bias = x.new_zeros(64, requires_grad=True)
+    y = token_linear(x, w, bias, backend=backend)
+    (db,) = torch.autograd.grad(y.sum(), bias)
+    _same_bits(db, torch.full_like(bias, 16))
+
+    x.requires_grad_()
+    with torch.no_grad():
+        _same_bits(token_linear(x, w, backend=backend), y)
+    pre = token_linear(x, w, out_dtype=torch.float32, backend=backend)
+    (dx,) = torch.autograd.grad(pre.sum(), x)
+    _same_bits(dx, torch.full_like(x, 64))
+
+
+def test_reused_projection_reads_current_operands(backend):
+    _bf16_launcher.cache_clear()
+    x = torch.eye(64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.arange(64 * 64, device="cuda").view(64, 64).bfloat16()
+    # Forward and dX share shapes and strides but use opposite weight orientations.
+    for weight in (w, w + 8, w.t()):
+        y = token_linear(x, weight, backend=backend)
+        (dx,) = torch.autograd.grad(y, x, x.detach())
+        _same_bits(y, weight.t())
+        _same_bits(dx, weight)
+
+    # Replacing the bias must preserve its current values and precision.
+    bias = torch.arange(64, device="cuda").bfloat16()
+    for offset in (bias, bias + 8, bias.float() + 0.25):
+        y = token_linear(x, w, offset, backend=backend)
+        _same_bits(y, (w.t().float() + offset).bfloat16())
+
+    # The second weight reuses forward and dX, the second BF16 bias reuses forward.
+    assert _bf16_launcher.cache_info().hits == 3
+    if backend == "quack":
+        import quack.gemm as quack
+
+        if hasattr(quack, "run_gemm_plan"):
+            with patch.object(quack, "gemm", wraps=quack.gemm) as build:
+                token_linear(x, w, bias, backend=backend)
+                build.assert_not_called()
 
 
 def test_gqa_fusion_and_row_invariance(backend):

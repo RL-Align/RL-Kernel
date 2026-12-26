@@ -98,6 +98,18 @@ def _gemm_config(device, m, n, k, a_stride, b_stride, dtype):
     return grid, params, warps, stages
 
 
+def prepare_bf16(device, m, n, k, a_stride, b_stride, bias_dtype):
+    """Bind the launch arguments once for an aligned BF16 matrix product."""
+    grid, params, warps, stages = _gemm_config(device, m, n, k, a_stride, b_stride, torch.bfloat16)
+    dtypes = (torch.bfloat16, torch.bfloat16, bias_dtype, torch.bfloat16)
+    run = _launcher(_gemm, device, grid, dtypes, params, warps, stages)
+
+    def launch(a, b, bias, out):
+        run(a, b, bias, out, *params)
+
+    return launch
+
+
 def gemm(a: Tensor, b: Tensor, bias: Tensor | None, out_dtype: torch.dtype) -> Tensor:
     """Compute a @ b, then add bias in FP32 before the final store."""
     m, k = a.shape

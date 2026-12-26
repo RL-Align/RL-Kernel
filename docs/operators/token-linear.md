@@ -21,18 +21,24 @@ and K ≥ 1,024, SM90 uses 128×256 tiles. All configurations traverse K in the
 same order, 64 elements at a time. The kernel omits K bounds checks when K
 is divisible by 64.
 
-For aligned inputs, eager execution caches launch parameters and compiled
-kernels by device, dtypes, shapes, strides and launch settings. The caches
-hold no tensors. Offset views that are not 16-byte aligned use Triton's
-regular JIT dispatch.
+For aligned BF16 products, eager execution reuses a Triton launcher or a
+Quack execution plan. RL-Kernel's launcher cache holds up to 128 entries.
+Triton and Quack manage their own caches separately. The launcher key
+includes the device, matrix dimensions and strides, backend, weight
+orientation and bias type (absent, BF16 or FP32). Each call uses the current
+tensors and CUDA stream. The cache retains no tensors. FP32 results and
+`torch.compile` bypass this cache. Misaligned Triton views use regular JIT
+dispatch.
 
-On SM90 and SM100, `backend="quack"` uses the dense 2D GEMM from
-`quack-kernels` (tested with 0.6.5). On SM90, outputs up to 1,048,576
-elements use 64×128 tiles without clustering. Other sizes and SM100 use
-Quack's architecture defaults. All calls use a single K partition with no
-autotuning. Quack requires 16-byte aligned operands and bias. Each output
-row must span a multiple of 16 bytes (8 BF16 or 4 FP32 elements). Backward
-copies the upstream gradient only if a Quack GEMM needs a different layout.
+On SM90 and SM100, `backend="quack"` uses `quack-kernels`. With the plan
+API, small SM90 outputs (up to 1,048,576 elements) use 64×128 tiles without
+clustering. Larger outputs and SM100 use Quack's architecture defaults.
+Older releases without plan replay use Quack's untuned GEMM interface.
+Quack requires 16-byte aligned operands and bias. Each output row must span
+a multiple of 16 bytes (8 BF16 or 4 FP32 elements). For BF16 output, Quack
+also requires K divisible by 8 when computing input or weight gradients.
+This extra constraint does not apply to inference or bias-only gradients.
+Backward copies the upstream gradient only if a Quack GEMM needs a different layout.
 
 FP32 upstream gradients use the IEEE Triton path for both backends. Bias
 gradients accumulate in FP32 in groups of 256 rows, then in group order.
