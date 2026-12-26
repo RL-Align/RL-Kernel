@@ -138,19 +138,53 @@ def _positions(x, freqs, cu):
         raise RuntimeError("Ascend RoPE expects FP32 [S,1,1,128] frequencies")
     pos = freqs[:, 0, 0, 0].contiguous()
     if x.ndim == 4 and cu is None:
+        if pos.numel() < x.size(0):
+            raise RuntimeError(
+                f"Ascend RoPE frequency table too short: {pos.numel()} < {x.size(0)}"
+            )
         return pos[: x.size(0)]
     if x.ndim != 3 or cu is None or cu.ndim != 1 or cu.numel() < 2:
         raise RuntimeError("Ascend packed THD RoPE requires cu_seqlens")
     if cu.dtype not in (torch.int32, torch.int64):
         raise RuntimeError("Ascend packed THD RoPE requires integer cu_seqlens")
-    if pos.numel() == x.size(0):
-        return pos
-    # For a max-length table every sequence starts from the first entry.
-    # The attention adapter validates cu_seqlens against the packed rows.
-    starts = cu[:-1].to(device=x.device, dtype=torch.long)
-    lengths = cu.diff().to(device=x.device, dtype=torch.long)
-    offsets = torch.repeat_interleave(starts, lengths, output_size=x.size(0))
-    return pos.index_select(0, torch.arange(x.size(0), device=x.device) - offsets)
+    cu_vals = cu.detach().to(device="cpu", dtype=torch.int64).tolist()
+    if cu_vals[0] != 0:
+        raise RuntimeError(f"Ascend packed THD RoPE requires cu_seqlens[0] == 0, got {cu_vals[0]}")
+    lengths_list = [right - left for left, right in zip(cu_vals[:-1], cu_vals[1:], strict=True)]
+    if any(length < 0 for length in lengths_list):
+        raise RuntimeError("Ascend packed THD RoPE requires non-decreasing cu_seqlens")
+    total = cu_vals[-1]
+    if total != x.size(0):
+        raise RuntimeError(
+            "Ascend packed THD RoPE requires cu_seqlens[-1] == token count "
+            f"({total} != {x.size(0)})"
+        )
+    if total == 0:
+        return pos[:0]
+    nonempty_starts = [
+        start for start, length in zip(cu_vals[:-1], lengths_list, strict=True) if length > 0
+    ]
+    if pos.numel() == total and len(nonempty_starts) > 1:
+        boundaries = torch.tensor(nonempty_starts[1:], device=pos.device, dtype=torch.long)
+        if bool(torch.all(pos.index_select(0, boundaries) <= pos.index_select(0, boundaries - 1))):
+            return pos
+        expected_monotone = pos[0] + torch.arange(total, device=pos.device, dtype=pos.dtype)
+        if not bool(torch.equal(pos, expected_monotone)):
+            raise RuntimeError(
+                f"Ascend packed THD RoPE received ambiguous freqs of length {total} "
+                "for multi-sequence cu_seqlens"
+            )
+    max_len = max(lengths_list)
+    if max_len > pos.numel():
+        raise RuntimeError(
+            "Ascend packed THD RoPE frequency table too short: "
+            f"max segment length {max_len} exceeds {pos.numel()}"
+        )
+    # For a max-length or monotone length-T table every sequence starts from the first entry.
+    starts = cu[:-1].to(device=pos.device, dtype=torch.long)
+    lengths = cu.diff().to(device=pos.device, dtype=torch.long)
+    offsets = torch.repeat_interleave(starts, lengths, output_size=total)
+    return pos.index_select(0, torch.arange(total, device=pos.device) - offsets)
 
 
 _ACTIVE = ContextVar("rl_kernel_ascend_qk", default=None)
