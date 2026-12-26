@@ -107,12 +107,13 @@ def test_gradients(roundings, width, eps):
     hidden, weight = make_inputs(256, width)
     hidden /= 16
     inputs = hidden, weight, hidden.flip(0)
-    actual = run_backward(partial(NORMS[roundings], eps=eps), *inputs)
+    actual = run_backward(partial(NORMS[roundings], eps=eps), *inputs)[1:]
     exact = run_backward(
         partial(reference, eps=eps, roundings=roundings), *(value.double() for value in inputs)
-    )
+    )[1:]
     split = reduce_rows_fp32(split_contributions(roundings, eps, *inputs)).bfloat16()
-    for ours, wanted in ((actual[1], exact[1]), (actual[2], exact[2]), (split, exact[2])):
+    assert bits_equal(split, actual[1])
+    for ours, wanted in zip(actual, exact):
         assert 0.5 < wanted.square().mean().sqrt() < 2
         assert ours.dtype == torch.bfloat16
         assert_tier(ours, wanted, "gradient_accuracy")
@@ -154,12 +155,11 @@ def test_reduction_order(roundings, width, eps):
     grad[rows] = torch.tensor([[2], [-255 / 256], [5 * 2**-26]], dtype=grad.dtype, device="cuda")
     weight = torch.ones_like(hidden[0])
     fn = partial(NORMS[roundings], eps=eps)
+    active = hidden[rows], weight, grad[rows]
     values = (
         run_backward(fn, hidden, weight, grad)[2],
-        run_backward(fn, hidden[rows], weight, grad[rows])[2],
-        reduce_rows_fp32(
-            split_contributions(roundings, eps, hidden[rows], weight, grad[rows])
-        ).bfloat16(),
+        run_backward(fn, *active)[2],
+        reduce_rows_fp32(split_contributions(roundings, eps, *active)).bfloat16(),
     )
     assert all((value == 1.0078125).all() for value in values)
 
