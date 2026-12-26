@@ -195,7 +195,8 @@ def _fused_add_rmsnorm_bwd_weight_kernel(
     mask = cols < n_cols
 
     grad_weight = tl.full((BLOCK_SIZE,), 0.0, tl.float32)
-    for row in range(n_rows):
+    # Unroll loads while keeping one FP32 accumulator in row order.
+    for row in tl.range(n_rows, loop_unroll_factor=4):
         offsets = tl.cast(row, tl.int64) * n_cols + cols
         contribution = tl.load(grad_weight_per_row_ptr + offsets, mask=mask, other=0.0).to(
             tl.float32

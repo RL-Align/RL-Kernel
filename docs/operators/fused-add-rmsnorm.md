@@ -130,9 +130,10 @@ The first backward kernel writes `grad_x`, `grad_residual` and one FP32 weight
 contribution per row and feature. The contributions use `4 * M * D` bytes of
 temporary storage, or 672 MiB for `[65536, 2688]`.
 
-The second kernel assigns 128 columns to each program. Both backends start
-each column at FP32 positive zero and add contributions in flattened row
-order, rounding after each addition. They cast the final sum to `weight.dtype` once.
+The second kernel assigns 128 columns to each program. Triton unrolls the row
+loop by four so it can overlap loads. Each column still has a single FP32
+accumulator. Both backends start at positive zero, add contributions in
+flattened row order and cast the final sum to `weight.dtype` once.
 For zero rows the wrapper returns empty input gradients and a zero weight
 gradient without launching a kernel.
 

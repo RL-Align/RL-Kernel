@@ -186,7 +186,7 @@ def test_weight_reduction_matches_ordered_fp32_sum(kernels, n_rows, n_cols):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
     "n_rows,n_cols",
-    [(0, 129), (1, 1), (1, 7), (31, 127), (32, 128), (33, 129), (65, 2688), (257, 129)],
+    [(0, 129), (1, 1), (1, 7), (6, 129), (31, 127), (32, 128), (33, 129), (65, 2688), (257, 129)],
 )
 def test_weight_reduction_accuracy_tails_and_repeatability(kernels, dtype, n_rows, n_cols):
     rows = _rand((n_rows, n_cols), 40)
