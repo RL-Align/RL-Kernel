@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="1085" viewBox="0 0 960 1085" role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
+<title id="title">Qwen3-TTS · Architecture</title>
+<desc id="desc">The talker scores codebook zero in FP32. A frozen code predictor reads codebook zero and the last hidden state and feeds codebooks one to fifteen back for the next frame.</desc>
+<marker id="arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#475d73"/></marker>
+<rect width="960" height="1085" fill="#ffffff"/>
+<text x="24" y="38" font-size="27" fill="#152840" font-weight="700" text-anchor="start">Qwen3-TTS · Architecture</text>
+<text x="24" y="62" font-size="14" fill="#475d73" font-weight="400" text-anchor="start">Shared talker · Framewise rollout and full-sequence training</text>
+<g data-card="true">
+<rect x="32" y="82" width="360" height="78" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+<text x="42" y="101" font-size="12" fill="#245983" font-weight="700" text-anchor="start">row 16</text>
+<text x="42" y="118" font-size="14" fill="#245983" font-weight="700" text-anchor="start">Rollout: vLLM-Omni</text>
+<text x="42" y="135" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Frame by frame with a KV cache</text>
+</g>
+<g data-card="true">
+<rect x="568" y="82" width="360" height="78" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+<text x="578" y="101" font-size="12" fill="#245983" font-weight="700" text-anchor="start">row 17</text>
+<text x="578" y="118" font-size="14" fill="#245983" font-weight="700" text-anchor="start">Training: Transformers in VeRL-Omni</text>
+<text x="578" y="135" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">All frames in one forward</text>
+</g>
+<path d="M568 140 L392 140" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<text x="480" y="104" font-size="12" fill="#475d73" font-weight="700" text-anchor="middle">row 18</text>
+<text x="480" y="119" font-size="12" fill="#475d73" font-weight="700" text-anchor="middle">Weight sync and</text>
+<text x="480" y="134" font-size="12" fill="#475d73" font-weight="700" text-anchor="middle">derived-value rebuild</text>
+<path d="M212 160 L212 172 L480 172" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M748 160 L748 172 L480 172 L480 184" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="14" y="184" width="932" height="115" rx="10" fill="#f6f9fc" stroke="#cad8e6"/>
+<text x="28" y="209" font-size="15" fill="#245983" font-weight="700" text-anchor="start">ONE FRAME · SUM THE INPUT EMBEDDINGS</text>
+<g data-card="true">
+<rect x="28" y="222" width="266" height="48" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="241" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 05</text>
+<text x="38" y="258" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Projected text row</text>
+</g>
+<g data-card="true">
+<rect x="343" y="222" width="266" height="58" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="353" y="241" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 05</text>
+<text x="353" y="258" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Codebook 0</text>
+</g>
+<g data-card="true">
+<rect x="658" y="222" width="270" height="62" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="668" y="241" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 05</text>
+<text x="668" y="258" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Codebooks 1 to 15</text>
+<text x="668" y="275" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">One after another</text>
+</g>
+<text x="318" y="253" font-size="20" fill="#475d73" font-weight="700" text-anchor="middle">+</text>
+<text x="633" y="253" font-size="20" fill="#475d73" font-weight="700" text-anchor="middle">+</text>
+<rect x="14" y="316" width="932" height="312" rx="10" fill="#f6f9fc" stroke="#cad8e6"/>
+<text x="28" y="341" font-size="15" fill="#245983" font-weight="700" text-anchor="start">× 28 LAYERS · 0.6B: 1,024 WIDE · 1.7B (P1): 2,048 WIDE</text>
+<g data-card="true">
+<rect x="28" y="355" width="160" height="79" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="374" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 07</text>
+<text x="38" y="391" font-size="14" fill="#152840" font-weight="700" text-anchor="start">RMSNorm</text>
+</g>
+<g data-card="true">
+<rect x="210" y="355" width="160" height="79" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="220" y="374" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 08</text>
+<text x="220" y="391" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Q, K, V linear</text>
+</g>
+<path d="M188 394 L210 394" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="392" y="355" width="160" height="79" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="402" y="374" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 07</text>
+<text x="402" y="391" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Q/K RMSNorm</text>
+</g>
+<path d="M370 394 L392 394" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="574" y="355" width="160" height="79" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="584" y="374" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 06</text>
+<text x="584" y="391" font-size="14" fill="#152840" font-weight="700" text-anchor="start">RoPE</text>
+<text x="584" y="408" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Three roundings</text>
+</g>
+<path d="M552 394 L574 394" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="756" y="355" width="160" height="79" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="766" y="374" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 10</text>
+<text x="766" y="391" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Causal attention</text>
+<text x="766" y="408" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">16 Q / 8 KV heads</text>
+</g>
+<path d="M734 394 L756 394" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="756" y="466" width="160" height="79" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="766" y="485" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 08</text>
+<text x="766" y="502" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Output linear</text>
+</g>
+<path d="M836 434 L836 450 L836 450 L836 466" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="574" y="466" width="160" height="79" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="584" y="485" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 07</text>
+<text x="584" y="502" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Residual,</text>
+<text x="584" y="519" font-size="14" fill="#152840" font-weight="700" text-anchor="start">rounded</text>
+</g>
+<path d="M756 505 L734 505" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="392" y="466" width="160" height="79" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="402" y="485" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 07</text>
+<text x="402" y="502" font-size="14" fill="#152840" font-weight="700" text-anchor="start">RMSNorm</text>
+</g>
+<path d="M574 505 L552 505" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="210" y="466" width="160" height="79" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="220" y="485" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 09</text>
+<text x="220" y="502" font-size="14" fill="#152840" font-weight="700" text-anchor="start">SwiGLU FFN</text>
+</g>
+<path d="M392 505 L370 505" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="28" y="466" width="160" height="79" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="485" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 07</text>
+<text x="38" y="502" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Residual,</text>
+<text x="38" y="519" font-size="14" fill="#152840" font-weight="700" text-anchor="start">rounded</text>
+</g>
+<path d="M210 505 L188 505" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="409" y="558" width="520" height="54" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+<text x="419" y="577" font-size="12" fill="#245983" font-weight="700" text-anchor="start">rows 10, 14</text>
+<text x="419" y="594" font-size="14" fill="#245983" font-weight="700" text-anchor="start">One new row over stored keys = the same row in a full forward</text>
+</g>
+<path d="M916 394 L937 394 L937 585 L929 585" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4"/>
+<path d="M476 299 L476 308 L19 308 L19 394 L28 394" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="14" y="645" width="932" height="132" rx="10" fill="#e7f6f1" stroke="#a5cdbf"/>
+<text x="28" y="670" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">FINAL HEAD AND POLICY SCORE</text>
+<g data-card="true">
+<rect x="28" y="682" width="208" height="82" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="701" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 07</text>
+<text x="38" y="718" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Final RMSNorm</text>
+</g>
+<g data-card="true">
+<rect x="258" y="682" width="208" height="82" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="268" y="701" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 08</text>
+<text x="268" y="718" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Output head</text>
+<text x="268" y="735" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">3,072 entries</text>
+</g>
+<g data-card="true">
+<rect x="488" y="682" width="208" height="82" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="498" y="701" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 11</text>
+<text x="498" y="718" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Allowed tokens</text>
+<text x="498" y="735" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Codes; end token only</text>
+<text x="498" y="751" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">from frame 2 on</text>
+</g>
+<g data-card="true">
+<rect x="718" y="682" width="208" height="82" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="728" y="701" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 11</text>
+<text x="728" y="718" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Log-probability in FP32</text>
+</g>
+<path d="M236 723 L258 723" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M466 723 L488 723" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M696 723 L718 723" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M108 545 L108 634 L20 634 L20 723 L28 723" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M20 723 L8 723 L8 931 L353 931" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="630" y="801" width="298" height="63" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+<text x="640" y="820" font-size="14" fill="#245983" font-weight="700" text-anchor="start">Sample codebook 0</text>
+<text x="640" y="837" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Trained policy</text>
+</g>
+<g data-card="true">
+<rect x="630" y="895" width="298" height="73" rx="8" fill="#f6f9fc" stroke="#cad8e6" stroke-dasharray="6 4"/>
+<text x="640" y="914" font-size="14" fill="#245983" font-weight="700" text-anchor="start">Code predictor · Frozen</text>
+<text x="640" y="931" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Samples codebooks 1 to 15 from</text>
+<text x="640" y="947" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">codebook 0 and the last hidden state.</text>
+</g>
+<g data-card="true">
+<rect x="353" y="895" width="248" height="73" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="363" y="914" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Last hidden state</text>
+<text x="363" y="931" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">From talker before the output</text>
+<text x="363" y="947" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">head</text>
+</g>
+<g data-card="true">
+<rect x="28" y="801" width="464" height="63" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+<text x="38" y="820" font-size="12" fill="#7d4712" font-weight="700" text-anchor="start">row 15</text>
+<text x="38" y="837" font-size="14" fill="#7d4712" font-weight="700" text-anchor="start">Replay gate</text>
+<text x="38" y="854" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Require every log-probability to match, including the end token.</text>
+</g>
+<path d="M822 764 L822 782 L779 782 L779 801" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M779 864 L779 879 L779 879 L779 895" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+<path d="M601 931 L630 931" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+<path d="M838 764 L838 786 L260 786 L260 801" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M928 931 L950 931 L950 251 L928 251" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+<text x="928" y="210" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">Next frame</text>
+<rect x="14" y="1003" width="932" height="42" rx="8" fill="#fbf8fd" stroke="#c4b1d6" stroke-dasharray="6 4"/>
+<text x="27" y="1029" font-size="13" fill="#594276" font-weight="700" text-anchor="start">P1 · 1.7B, LoRA, tensor parallel, prefix cache, CUDA graphs and streaming (rows 22 to 26)</text>
+<text x="25" y="1069" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Out of scope: training the code predictor, speaker encoder, waveform decoder, reward models</text>
+</svg>
