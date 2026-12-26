@@ -48,20 +48,21 @@ def calibrate(runs: Iterable[tuple[Tensors, Tensors]]) -> tuple[Errors, Errors]:
     return limits, invalid
 
 
-def observe_kernels(run: Callable[[], object]) -> set[str]:
+def observe_kernels(run: Callable[[], object]) -> str:
     """The kernels that PyTorch SDPA starts in the forward passes of a run."""
     with profile(activities=[ProfilerActivity.CPU]) as events:
         run()
     prefix = "aten::_scaled_dot_product_"
-    return {
+    kernels = {
         event.name.removeprefix(prefix)
         for event in events.events()
         if event.name.startswith(prefix) and not event.name.endswith("_backward")
     }
+    return " + ".join(sorted(kernels))
 
 
-def check_kernels(recorded: Mapping[str, str], observed: Mapping[str, set[str]]) -> None:
+def check_kernels(recorded: Mapping[str, str], observed: Mapping[str, str]) -> None:
     """A comparison records the attention kernel of each side."""
     for side, kernels in observed.items():
-        if kernels != {recorded.get(side)}:
-            raise ValueError(f"{side}: {sorted(kernels)} ran, recorded {recorded.get(side)}")
+        if not kernels or kernels != recorded.get(side):
+            raise ValueError(f"{side}: {kernels or None} ran, recorded {recorded.get(side)}")

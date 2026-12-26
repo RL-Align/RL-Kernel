@@ -43,7 +43,6 @@ from tools.validation.models.cosmos3_layer_calibration import (
     WARMUP_STEPS,
     add_adapter,
     gpu_names,
-    kernel_names,
     load_trainer,
     make_factors,
     make_scheduler,
@@ -146,7 +145,7 @@ def compare_rollouts(pipe: Any, trainer: Any) -> tuple[dict, dict[str, torch.Ten
             ),
             "trainer": observe_kernels(replay),
         }
-        attention = attention or kernel_names(observed)
+        attention = attention or observed
         check_kernels(attention, observed)
         (latents, velocities, trajectory), (_, repeated, _) = rollouts
         for step, (latent, velocity) in enumerate(zip(latents, velocities)):
@@ -291,11 +290,11 @@ def compare_operators(
     def compare_prediction(**kwargs: Any) -> torch.Tensor:
         return compare("prediction", predict(**kwargs))
 
-    def record_prediction(module: torch.nn.Module, args: tuple, output: Any) -> None:
+    def on_prediction(module: torch.nn.Module, args: tuple, output: Any) -> None:
         # Both sides combine the branches in FP32.
         values["prediction"].append(_extract_vision_sample(output).float())
 
-    hooks.append(trainer.register_forward_hook(record_prediction))
+    hooks.append(trainer.register_forward_hook(on_prediction))
 
     def run_trainer() -> None:
         values["velocity"].append(trainer_velocity(trainer, latent, timestep, 0))
@@ -369,13 +368,13 @@ def time_steps(
     elapsed, memory = defaultdict(list), defaultdict(float)
 
     def measure(name: str, run: Callable[[], object], side: str | None = None) -> None:
-        if side:
-            check_kernels(attention, {side: observe_kernels(run)})
         torch.cuda.reset_peak_memory_stats()
         baseline = torch.cuda.memory_allocated()
         elapsed[name] += measure_steps(run)
         peak = torch.cuda.max_memory_allocated() - baseline
         memory[name] = max(memory[name], peak / 2**30)
+        if side:
+            check_kernels(attention, {side: observe_kernels(run)})
 
     trainer.enable_gradient_checkpointing()
     caches = dict(zip(NO_CACHES, run_rollout(NO_CACHES)[1:]))

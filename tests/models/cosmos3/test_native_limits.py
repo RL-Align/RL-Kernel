@@ -36,11 +36,11 @@ def test_errors():
 
 def test_maxima():
     """Each measure has its largest value in another run."""
-    spread = REFERENCE + 0.25
-    single = REFERENCE + torch.tensor([0, 0, 0, 0.375])
+    spread = REFERENCE + 0.4375
+    single = REFERENCE + torch.tensor([0, 0, 0, 0.75])
     runs = [({"x": value}, {"x": REFERENCE}) for value in (REFERENCE, spread, single)]
     for ordered in (runs, runs[::-1]):
-        assert calibrate(ordered) == ({"x": (0.5, 0.75)}, {})
+        assert calibrate(ordered) == ({"x": (0.875, 1.5)}, {})
 
 
 def test_invalid_threshold():
@@ -67,18 +67,28 @@ def test_other_tensors(names):
 def test_attention_kernels():
     """The kernel that ran counts. A comparison that records another one is rejected."""
     query = torch.ones(1, 2, 3, 8, requires_grad=True)
-    observed = {}
-    for side, backend in (("rollout", SDPBackend.MATH), ("trainer", SDPBackend.FLASH_ATTENTION)):
-        with sdpa_kernel(backend):
-            observed[side] = observe_kernels(
-                lambda: scaled_dot_product_attention(query, query, query).sum().backward()
-            )
-    recorded = {"rollout": "attention_math", "trainer": "flash_attention_for_cpu"}
+
+    def attend(*backends):
+        for backend in backends:
+            with sdpa_kernel(backend):
+                scaled_dot_product_attention(query, query, query).sum().backward()
+
+    math, flash = SDPBackend.MATH, SDPBackend.FLASH_ATTENTION
+    observed = {
+        "rollout": observe_kernels(lambda: attend(math)),
+        "trainer": observe_kernels(lambda: attend(flash)),
+        "both": observe_kernels(lambda: attend(flash, math)),
+    }
+    recorded = {
+        "rollout": "attention_math",
+        "trainer": "flash_attention_for_cpu",
+        "both": "attention_math + flash_attention_for_cpu",
+    }
     check_kernels(recorded, observed)
-    message = r"^trainer: \['flash_attention_for_cpu'\] ran, recorded "
+    message = r"^trainer: flash_attention_for_cpu ran, recorded "
     with pytest.raises(ValueError, match=message + r"attention_math\Z"):
         check_kernels(recorded | {"trainer": "attention_math"}, observed)
     with pytest.raises(ValueError, match=message + r"None\Z"):
         check_kernels({"rollout": "attention_math"}, observed)
-    with pytest.raises(ValueError, match=r"^rollout: \[\] ran"):
-        check_kernels(recorded, {"rollout": observe_kernels(lambda: None)})
+    with pytest.raises(ValueError, match=r"^rollout: None ran, recorded \Z"):
+        check_kernels({"rollout": ""}, {"rollout": observe_kernels(lambda: None)})

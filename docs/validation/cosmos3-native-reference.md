@@ -19,7 +19,7 @@ python -m tools.validation.models.cosmos3_layer_calibration time ROOT FOLDER
 ```
 
 On another GPU model, take `*-inputs.safetensors` and `adapter.safetensors` from
-[the dataset](https://huggingface.co/datasets/abinzzz/cosmos3-edge-native-reference/tree/6c129752d9ed3b59eb333206eaafc73b09cfdc2a)
+[the dataset](https://huggingface.co/datasets/abinzzz/cosmos3-edge-native-reference/tree/ac209492d1a6ffaeb372a6fc6f477649cbfc4182)
 and repeat only `run`. It writes `limits.json` for that GPU. Do not record the inputs again: limits
 of the gradients differed by up to a factor of 2.2 between four recordings, and by less than 0.1 %
 between two runs on the same inputs.
@@ -67,7 +67,7 @@ Splitting the operations of one side so that both round at the same points is th
 
 **Repeat.** A second run gives equal bits for all velocities. The gradients do not repeat: the
 backward of the flash kernel changes the gradient of Q between two equal calls. After one trained
-step, 218 of 224 LoRA gradients differ, by up to 2.3 % in relative L2. The math kernel repeats.
+step, 218 of 224 LoRA gradients differ, by up to 3.0 % in relative L2. The math kernel repeats.
 
 ## Timing protocol
 
@@ -77,11 +77,11 @@ ratio of medians within one job.
 
 | Arm | Median | Peak memory above the start |
 | --- | ---: | ---: |
-| Rollout step | 46.52 ms | 0.014 GiB |
-| Rollout step, aligned | 48.79 ms, 1.05 × | 0.014 GiB |
-| Rollout step that fills the text cache | 83.18 ms | 0.019 GiB |
-| Forward and backward of one trained step, with gradient checkpointing | 428.99 ms | 0.170 GiB |
-| Optimizer step on the adapter | 4.01 ms | 0.287 GiB |
+| Rollout step | 46.36 ms | 0.014 GiB |
+| Rollout step, aligned | 49.29 ms, 1.06 × | 0.014 GiB |
+| Rollout step that fills the text cache | 82.63 ms | 0.022 GiB |
+| Forward and backward of one trained step, with gradient checkpointing | 430.65 ms | 0.266 GiB |
+| Optimizer step on the adapter | 3.63 ms | 0.287 GiB |
 
 The layer alone, forward and backward, takes 4.0 to 7.2 ms. The value is stable within a process and
 changes between processes, so time a strict layer in the same process as the native one.

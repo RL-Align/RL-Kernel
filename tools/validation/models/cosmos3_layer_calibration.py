@@ -64,10 +64,6 @@ def add_adapter(model: Cosmos3OmniTransformer, factors: dict[str, torch.Tensor])
             parameter.data = factors[name.replace(".default", "")].cuda()
 
 
-def kernel_names(observed: dict[str, set[str]]) -> dict[str, str]:
-    return {side: " + ".join(sorted(kernels)) for side, kernels in observed.items()}
-
-
 def gpu_names() -> dict[str, str]:
     gpu = describe(torch.device("cuda"))
     return {"gpu": gpu.name, "architecture": gpu.arch_key}
@@ -213,11 +209,10 @@ def run_precision(root: Path, paths: list[Path], dtype: str) -> tuple[list[dict]
         results[path] |= {name: value.detach().cpu() for name, value in tensors.items()}
 
     def run_velocity(path: Path, arm: str) -> None:
-        inputs = load_file(path, device="cuda")
+        inputs = load_file(path)
+        latent, timestep = (inputs[name].cuda() for name in ("latent", "timestep"))
         with torch.no_grad():
-            velocity = trainer_velocity(
-                model, inputs["latent"], inputs["timestep"], int(inputs["prompt"])
-            )
+            velocity = trainer_velocity(model, latent, timestep, int(inputs["prompt"]))
         results[path][f"velocity.{arm}"] = velocity.cpu()
 
     observed = [
@@ -230,10 +225,9 @@ def run_precision(root: Path, paths: list[Path], dtype: str) -> tuple[list[dict]
     add_adapter(model, load_file(paths[0].with_name(ADAPTER)))
     for path, kernels in zip(paths, observed):
         kernels["velocity.lora"] = observe_kernels(lambda: run_velocity(path, "lora"))
-    attention = kernel_names(observed[0])
     for kernels in observed:
-        check_kernels(attention, kernels)
-    return [results[path] for path in paths], attention
+        check_kernels(observed[0], kernels)
+    return [results[path] for path in paths], observed[0]
 
 
 def run_inputs(root: Path, folder: Path) -> None:
@@ -275,7 +269,7 @@ def benchmark(root: Path, folder: Path) -> None:
         value for _ in range(3) for value in measure_steps(lambda: differentiate(layer, inputs))
     ]
     kernels = observe_kernels(lambda: differentiate(layer, inputs))
-    gpu = " ".join([*gpu_names().values(), *kernels])
+    gpu = " ".join([*gpu_names().values(), kernels])
     print(f"{gpu}: forward and backward of layer {LAYER} take {median(elapsed):.2f} ms")
 
 
