@@ -1,0 +1,237 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="1685" viewBox="0 0 960 1685" role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
+<title id="title">LingBot-VLA 2.0 · Architecture</title>
+<desc id="desc">LingBot-VLA 2.0 shares a frozen prefix and a trainable action expert between rollout and training. The prefix provides cached keys and values. The native action loop records log-probabilities for replay.</desc>
+<marker id="arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#475d73"/></marker>
+<rect width="960" height="1685" fill="#ffffff"/>
+<text x="24" y="38" font-size="27" fill="#152840" font-weight="700" text-anchor="start">LingBot-VLA 2.0 · Architecture</text>
+<text x="24" y="62" font-size="14" fill="#475d73" font-weight="400" text-anchor="start">Shared robot policy · Frozen prefix and trainable action expert</text>
+<g data-card="true">
+<rect x="32" y="82" width="360" height="78" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+<text x="42" y="101" font-size="12" fill="#245983" font-weight="700" text-anchor="start">row 25</text>
+<text x="42" y="118" font-size="14" fill="#245983" font-weight="700" text-anchor="start">Rollout: RLinf</text>
+<text x="42" y="135" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">SGLang in P1</text>
+</g>
+<g data-card="true">
+<rect x="568" y="82" width="360" height="78" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+<text x="578" y="101" font-size="12" fill="#245983" font-weight="700" text-anchor="start">row 25</text>
+<text x="578" y="118" font-size="14" fill="#245983" font-weight="700" text-anchor="start">Training: RLinf with FSDP2</text>
+</g>
+<path d="M212 160 L212 172 L480 172" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M748 160 L748 172 L480 172 L480 184" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="14" y="184" width="932" height="363" rx="10" fill="#f6f9fc" stroke="#cad8e6"/>
+<text x="28" y="209" font-size="15" fill="#245983" font-weight="700" text-anchor="start">PREFIX INPUTS</text>
+<text x="927" y="209" font-size="13" fill="#475d73" font-weight="400" text-anchor="end">Different chunk sizes on the two sides. Goal: the same bits.</text>
+<g data-card="true">
+<rect x="28" y="222" width="289" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="241" font-size="14" fill="#152840" font-weight="700" text-anchor="start">3 camera images, 256 × 256</text>
+</g>
+<g data-card="true">
+<rect x="28" y="287" width="289" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="306" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 07</text>
+<text x="38" y="323" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Patch layer, positions, 2D RoPE</text>
+</g>
+<g data-card="true">
+<rect x="28" y="352" width="289" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="371" font-size="12" fill="#152840" font-weight="700" text-anchor="start">rows 08, 09</text>
+<text x="38" y="388" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Vision tower × 24</text>
+<text x="38" y="405" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">LayerNorm, attention, tanh GELU</text>
+</g>
+<g data-card="true">
+<rect x="28" y="417" width="289" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="436" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 08</text>
+<text x="38" y="453" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Merger</text>
+<text x="38" y="470" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">64 tokens each</text>
+</g>
+<path d="M172 282 L172 284 L172 284 L172 287" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M172 347 L172 349 L172 349 L172 352" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M172 412 L172 414 L172 414 L172 417" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M172 477 L172 493" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="336" y="222" width="290" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="346" y="241" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Instruction as token IDs</text>
+<text x="346" y="258" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">72 tokens</text>
+</g>
+<g data-card="true">
+<rect x="336" y="287" width="290" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="346" y="306" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 18</text>
+<text x="346" y="323" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Embedding</text>
+</g>
+<path d="M481 282 L481 284 L481 284 L481 287" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M481 347 L481 493" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="645" y="222" width="287" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="655" y="241" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 18</text>
+<text x="655" y="258" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Query tokens</text>
+<text x="655" y="275" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Current depth 8 · future depth 8</text>
+</g>
+<path d="M788 282 L788 493" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="28" y="493" width="904" height="45" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+<text x="38" y="512" font-size="14" fill="#245983" font-weight="700" text-anchor="start">Prefix · 286 tokens · runs once</text>
+</g>
+<rect x="14" y="560" width="932" height="103" rx="10" fill="#f6f9fc" stroke="#cad8e6"/>
+<text x="28" y="585" font-size="15" fill="#245983" font-weight="700" text-anchor="start">ACTION INPUTS</text>
+<g data-card="true">
+<rect x="342" y="592" width="158" height="62" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="352" y="611" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 06</text>
+<text x="352" y="628" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Robot state → 1</text>
+<text x="352" y="645" font-size="14" fill="#152840" font-weight="700" text-anchor="start">token</text>
+</g>
+<g data-card="true">
+<rect x="520" y="592" width="408" height="62" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="530" y="611" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 06</text>
+<text x="530" y="628" font-size="14" fill="#152840" font-weight="700" text-anchor="start">50 noisy actions joined with time features</text>
+<text x="530" y="645" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">50 tokens</text>
+</g>
+<rect x="14" y="678" width="932" height="624" rx="10" fill="#f6f9fc" stroke="#cad8e6"/>
+<text x="28" y="703" font-size="15" fill="#245983" font-weight="700" text-anchor="start">× 36 LAYERS</text>
+<text x="28" y="721" font-size="15" fill="#245983" font-weight="700" text-anchor="start">Prefix model · 2,560 wide · frozen</text>
+<text x="426" y="721" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">Action expert · 768 wide · trained</text>
+<g data-card="true">
+<rect x="28" y="733" width="300" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="752" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 11</text>
+<text x="38" y="769" font-size="14" fill="#152840" font-weight="700" text-anchor="start">RMSNorm</text>
+<text x="38" y="786" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Two roundings</text>
+</g>
+<g data-card="true">
+<rect x="28" y="801" width="300" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="820" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 05</text>
+<text x="38" y="837" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Q, K, V linear</text>
+</g>
+<g data-card="true">
+<rect x="28" y="869" width="300" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="888" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 10</text>
+<text x="38" y="905" font-size="14" fill="#152840" font-weight="700" text-anchor="start">mRoPE 24 / 20 / 20</text>
+</g>
+<g data-card="true">
+<rect x="28" y="937" width="300" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="956" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 16</text>
+<text x="38" y="973" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Attention, causal mask</text>
+<text x="38" y="990" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">FP32</text>
+</g>
+<g data-card="true">
+<rect x="28" y="1005" width="300" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="1024" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 11</text>
+<text x="38" y="1041" font-size="14" fill="#152840" font-weight="700" text-anchor="start">RMSNorm</text>
+</g>
+<g data-card="true">
+<rect x="28" y="1073" width="300" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="1092" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 12</text>
+<text x="38" y="1109" font-size="14" fill="#152840" font-weight="700" text-anchor="start">SwiGLU</text>
+</g>
+<path d="M178 793 L178 797 L178 797 L178 801" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M178 861 L178 865 L178 865 L178 869" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M178 929 L178 933 L178 933 L178 937" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M178 997 L178 1001 L178 1001 L178 1005" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M178 1065 L178 1069 L178 1069 L178 1073" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="426" y="733" width="305" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="436" y="752" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 11</text>
+<text x="436" y="769" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Adaptive RMSNorm</text>
+<text x="436" y="786" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Scale, shift</text>
+</g>
+<g data-card="true">
+<rect x="426" y="801" width="305" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="436" y="820" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 05</text>
+<text x="436" y="837" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Q, K, V linear</text>
+</g>
+<g data-card="true">
+<rect x="426" y="869" width="305" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="436" y="888" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 10</text>
+<text x="436" y="905" font-size="14" fill="#152840" font-weight="700" text-anchor="start">mRoPE</text>
+</g>
+<g data-card="true">
+<rect x="426" y="937" width="305" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="436" y="956" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 17 · FP32</text>
+<text x="436" y="973" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Attention over prefix and action</text>
+<text x="436" y="990" font-size="14" fill="#152840" font-weight="700" text-anchor="start">keys</text>
+</g>
+<g data-card="true">
+<rect x="426" y="1005" width="305" height="60" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="436" y="1024" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 11</text>
+<text x="436" y="1041" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Adaptive RMSNorm</text>
+</g>
+<path d="M578 793 L578 797 L578 797 L578 801" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M578 861 L578 865 L578 865 L578 869" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M578 929 L578 933 L578 933 L578 937" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M578 997 L578 1001 L578 1001 L578 1005" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M165 538 L165 552 L20 552 L20 763 L28 763" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M28 380 L9 380 L9 780 L28 780" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+<path d="M9 616 L16 616 M24 616 L32 616" fill="none" stroke="#475d73" stroke-width="1.5" stroke-dasharray="3 2"/>
+<text x="38" y="621" font-size="12" fill="#475d73" font-weight="700" text-anchor="start">row 18 · Features of 3 middle layers</text>
+<path d="M724 654 L724 667 L740 667 L740 727 L655 727 L655 733" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M421 654 L421 670 L736 670 L736 731 L630 731 L630 733" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M724 654 L724 671 L748 671 L748 763 L731 763" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+<path d="M748 763 L748 1035 L731 1035" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+<path d="M328 967 L426 967" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<text x="377" y="952" font-size="12" fill="#475d73" font-weight="700" text-anchor="middle">Stored K, V</text>
+<rect x="348" y="1116" width="584" height="155" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
+<text x="360" y="1138" font-size="14" fill="#17665d" font-weight="700" text-anchor="start">ROUTED EXPERTS</text>
+<g data-card="true">
+<rect x="359" y="1150" width="172" height="105" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+<text x="369" y="1169" font-size="12" fill="#245983" font-weight="700" text-anchor="start">row 13</text>
+<text x="369" y="1186" font-size="14" fill="#245983" font-weight="700" text-anchor="start">Router</text>
+<text x="369" y="1203" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">FP32 sigmoid, best 4</text>
+<text x="369" y="1219" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">of 32, frozen</text>
+</g>
+<g data-card="true">
+<rect x="546" y="1150" width="177" height="105" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="556" y="1169" font-size="12" fill="#152840" font-weight="700" text-anchor="start">rows 14, 15</text>
+<text x="556" y="1186" font-size="14" fill="#152840" font-weight="700" text-anchor="start">4 routed experts</text>
+<text x="556" y="1203" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Grouped GEMM and</text>
+<text x="556" y="1219" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">backward</text>
+</g>
+<g data-card="true">
+<rect x="738" y="1150" width="183" height="105" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="748" y="1169" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 12</text>
+<text x="748" y="1186" font-size="14" fill="#152840" font-weight="700" text-anchor="start">+ shared expert</text>
+<text x="748" y="1203" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">SwiGLU</text>
+</g>
+<path d="M578 1065 L578 1145 L445 1145 L445 1150" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M531 1202 L546 1202" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M723 1202 L738 1202" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M178 1133 L178 1312" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true">
+<rect x="28" y="1312" width="300" height="73" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+<text x="38" y="1331" font-size="12" fill="#245983" font-weight="700" text-anchor="start">row 20</text>
+<text x="38" y="1348" font-size="14" fill="#245983" font-weight="700" text-anchor="start">Mean of valid tokens + robot state</text>
+<text x="38" y="1365" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Value head</text>
+</g>
+<rect x="14" y="1410" width="932" height="132" rx="10" fill="#e7f6f1" stroke="#a5cdbf"/>
+<text x="28" y="1435" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">ACTION OUTPUT AND REPLAY</text>
+<g data-card="true">
+<rect x="28" y="1448" width="212" height="83" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="38" y="1467" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 06</text>
+<text x="38" y="1484" font-size="14" fill="#152840" font-weight="700" text-anchor="start">action_out_proj →</text>
+<text x="38" y="1501" font-size="14" fill="#152840" font-weight="700" text-anchor="start">velocity</text>
+</g>
+<g data-card="true">
+<rect x="258" y="1448" width="212" height="83" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="268" y="1467" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 19</text>
+<text x="268" y="1484" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Denoising step</text>
+<text x="268" y="1501" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">One random step per sample</text>
+<text x="268" y="1517" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">adds noise</text>
+</g>
+<g data-card="true">
+<rect x="488" y="1448" width="212" height="83" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="498" y="1467" font-size="12" fill="#152840" font-weight="700" text-anchor="start">row 19</text>
+<text x="498" y="1484" font-size="14" fill="#152840" font-weight="700" text-anchor="start">Log-probability in FP32</text>
+<text x="498" y="1501" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">14 of 55 dimensions</text>
+</g>
+<g data-card="true">
+<rect x="718" y="1448" width="212" height="83" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+<text x="728" y="1467" font-size="12" fill="#7d4712" font-weight="700" text-anchor="start">row 24</text>
+<text x="728" y="1484" font-size="14" fill="#7d4712" font-weight="700" text-anchor="start">Replay gate</text>
+<text x="728" y="1501" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Require exact replay at</text>
+<text x="728" y="1517" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">another chunk size</text>
+</g>
+<path d="M240 1489 L258 1489" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M470 1489 L488 1489" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M700 1489 L718 1489" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M829 1255 L829 1401 L134 1401 L134 1410" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M364 1531 L364 1554 L951 1554 L951 553 L724 553 L724 592" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+<text x="924" y="1571" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">N steps</text>
+<rect x="14" y="1603" width="932" height="42" rx="8" fill="#fbf8fd" stroke="#c4b1d6" stroke-dasharray="6 4"/>
+<text x="27" y="1629" font-size="13" fill="#594276" font-weight="700" text-anchor="start">P1 · SGLang rollout, hanging_mug GRPO, faster rollout expert kernel, FP32 profile (rows 30 to 33)</text>
+<text x="25" y="1669" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Out of scope: depth and video heads, training the router, other LingBot models, the simulator</text>
+</svg>

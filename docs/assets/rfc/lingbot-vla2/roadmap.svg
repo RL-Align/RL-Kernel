@@ -1,0 +1,362 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1116" height="1695" viewBox="0 0 1116 1695" role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
+<title id="title">LingBot-VLA 2.0 · 40 work items</title>
+<desc id="desc">Five roadmap bands. Each card lists every direct prerequisite. Arrows mark selected prerequisites within the same band. P1 includes a separate ROCm track.</desc>
+<marker id="arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#475d73"/></marker>
+<rect width="1116" height="1695" fill="#ffffff"/>
+<text x="26" y="38" font-size="26" fill="#152840" font-weight="700" text-anchor="start">LingBot-VLA 2.0 · 40 work items</text>
+<text x="26" y="63" font-size="14" fill="#475d73" font-weight="400" text-anchor="start">White card = work item    ·    Yellow card = gate or sign-off    ·    Arrow = must merge first</text>
+<text x="26" y="84" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Arrows stay inside each band. Every card lists all of its prerequisites.</text>
+<rect x="14" y="102" width="1088" height="527" rx="10" fill="#e0edfc" stroke="#a8c7e4"/>
+<text x="28" y="127" font-size="16" fill="#245983" font-weight="700" text-anchor="start">P0 · Foundation and operators</text>
+<path d="M213 452 L226 452 L226 202 L438 202 L438 338 L467 338" fill="none" stroke="#e0edfc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 452 L226 452 L226 202 L438 202 L438 338 L467 338" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="05" data-to="08"/>
+<path d="M213 482 L229 482 L229 191 L445 191 L445 442 L467 442" fill="none" stroke="#e0edfc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 482 L229 482 L229 191 L445 191 L445 442 L467 442" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="05" data-to="11"/>
+<path d="M213 442 L233 442 L233 180 L658 180 L658 234 L685 234" fill="none" stroke="#e0edfc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 442 L233 442 L233 180 L658 180 L658 234 L685 234" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="05" data-to="12"/>
+<path d="M213 546 L236 546 L236 546 L249 546" fill="none" stroke="#e0edfc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 546 L236 546 L236 546 L249 546" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="13" data-to="14"/>
+<path d="M431 546 L453 546 L453 546 L467 546" fill="none" stroke="#e0edfc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M431 546 L453 546 L453 546 L467 546" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="14" data-to="15"/>
+<path d="M213 462 L239 462 L239 169 L667 169 L667 338 L685 338" fill="none" stroke="#e0edfc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 462 L239 462 L239 169 L667 169 L667 338 L685 338" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="05" data-to="18"/>
+<path d="M213 338 L242 338 L242 158 L460 158 L460 234 L467 234" fill="none" stroke="#e0edfc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 338 L242 338 L242 158 L460 158 L460 234 L467 234" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="02" data-to="19"/>
+<path d="M213 492 L246 492 L246 147 L676 147 L676 442 L685 442" fill="none" stroke="#e0edfc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 492 L246 492 L246 147 L676 147 L676 442 L685 442" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="05" data-to="20"/>
+<path d="M213 234 L220 234 L220 234 L249 234" fill="none" stroke="#e0edfc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 234 L220 234 L220 234 L249 234" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="01" data-to="04"/>
+<path d="M213 388 L216 388 L216 355 L249 355" fill="none" stroke="#e0edfc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 388 L216 388 L216 355 L249 355" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="02" data-to="03"/>
+<path d="M213 472 L223 472 L223 432 L249 432" fill="none" stroke="#e0edfc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 472 L223 472 L223 432 L249 432" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="05" data-to="06"/>
+<g data-card="true" data-row="01" data-name="checkpoint_identity" data-platform="CPU" data-depends-on="" aria-label="01 checkpoint_identity. CPU. Needs: none">
+<rect x="31" y="212" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="41" y="231" font-size="15" fill="#152840" font-weight="700" text-anchor="start">01</text>
+<text x="203" y="231" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CPU</text>
+<text x="41" y="250" font-size="13" fill="#152840" font-weight="700" text-anchor="start">checkpoint_identity</text>
+<text x="41" y="281" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: none</text>
+</g>
+<g data-card="true" data-row="02" data-name="trajectory_record" data-platform="CPU" data-depends-on="" aria-label="02 trajectory_record. CPU. Needs: none">
+<rect x="31" y="316" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="41" y="335" font-size="15" fill="#152840" font-weight="700" text-anchor="start">02</text>
+<text x="203" y="335" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CPU</text>
+<text x="41" y="354" font-size="13" fill="#152840" font-weight="700" text-anchor="start">trajectory_record</text>
+<text x="41" y="385" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: none</text>
+</g>
+<g data-card="true" data-row="03" data-name="strict_backend_profile" data-platform="CPU" data-depends-on="02" aria-label="03 strict_backend_profile. CPU. Needs: 02">
+<rect x="249" y="316" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="259" y="335" font-size="15" fill="#152840" font-weight="700" text-anchor="start">03</text>
+<text x="421" y="335" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CPU</text>
+<text x="259" y="354" font-size="13" fill="#152840" font-weight="700" text-anchor="start">strict_backend_profile</text>
+<text x="259" y="385" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 02</text>
+</g>
+<g data-card="true" data-row="04" data-name="native_reference" data-platform="CUDA, 1 GPU" data-depends-on="01" aria-label="04 native_reference. CUDA, 1 GPU. Needs: 01">
+<rect x="249" y="212" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="259" y="231" font-size="15" fill="#152840" font-weight="700" text-anchor="start">04</text>
+<text x="421" y="231" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA, 1 GPU</text>
+<text x="259" y="250" font-size="13" fill="#152840" font-weight="700" text-anchor="start">native_reference</text>
+<text x="259" y="281" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 01</text>
+</g>
+<g data-card="true" data-row="05" data-name="token_linear" data-platform="CUDA" data-depends-on="" aria-label="05 token_linear. CUDA. Needs: none">
+<rect x="31" y="420" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="41" y="439" font-size="15" fill="#152840" font-weight="700" text-anchor="start">05</text>
+<text x="203" y="439" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="41" y="458" font-size="13" fill="#152840" font-weight="700" text-anchor="start">token_linear</text>
+<text x="41" y="489" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: none</text>
+</g>
+<g data-card="true" data-row="06" data-name="action_projections" data-platform="CUDA" data-depends-on="05" aria-label="06 action_projections. CUDA. Needs: 05">
+<rect x="249" y="420" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="259" y="439" font-size="15" fill="#152840" font-weight="700" text-anchor="start">06</text>
+<text x="421" y="439" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="259" y="458" font-size="13" fill="#152840" font-weight="700" text-anchor="start">action_projections</text>
+<text x="259" y="489" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 05</text>
+</g>
+<g data-card="true" data-row="07" data-name="vision_embed_and_rope" data-platform="CUDA" data-depends-on="" aria-label="07 vision_embed_and_rope. CUDA. Needs: none">
+<rect x="685" y="524" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="695" y="543" font-size="15" fill="#152840" font-weight="700" text-anchor="start">07</text>
+<text x="857" y="543" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="695" y="562" font-size="13" fill="#152840" font-weight="700" text-anchor="start">vision_embed_and_</text>
+<text x="695" y="577" font-size="13" fill="#152840" font-weight="700" text-anchor="start">rope</text>
+<text x="695" y="593" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: none</text>
+</g>
+<g data-card="true" data-row="08" data-name="vision_norm_and_mlp" data-platform="CUDA" data-depends-on="05" aria-label="08 vision_norm_and_mlp. CUDA. Needs: 05">
+<rect x="467" y="316" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="477" y="335" font-size="15" fill="#152840" font-weight="700" text-anchor="start">08</text>
+<text x="639" y="335" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="477" y="354" font-size="13" fill="#152840" font-weight="700" text-anchor="start">vision_norm_and_mlp</text>
+<text x="477" y="385" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 05</text>
+</g>
+<g data-card="true" data-row="09" data-name="vision_attention" data-platform="CUDA" data-depends-on="" aria-label="09 vision_attention. CUDA. Needs: none">
+<rect x="903" y="212" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="913" y="231" font-size="15" fill="#152840" font-weight="700" text-anchor="start">09</text>
+<text x="1075" y="231" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="913" y="250" font-size="13" fill="#152840" font-weight="700" text-anchor="start">vision_attention</text>
+<text x="913" y="281" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: none</text>
+</g>
+<g data-card="true" data-row="10" data-name="mrope" data-platform="CUDA" data-depends-on="" aria-label="10 mrope. CUDA. Needs: none">
+<rect x="903" y="316" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="913" y="335" font-size="15" fill="#152840" font-weight="700" text-anchor="start">10</text>
+<text x="1075" y="335" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="913" y="354" font-size="13" fill="#152840" font-weight="700" text-anchor="start">mrope</text>
+<text x="913" y="385" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: none</text>
+</g>
+<g data-card="true" data-row="11" data-name="rmsnorm_and_adarms" data-platform="CUDA" data-depends-on="05" aria-label="11 rmsnorm_and_adarms. CUDA. Needs: 05">
+<rect x="467" y="420" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="477" y="439" font-size="15" fill="#152840" font-weight="700" text-anchor="start">11</text>
+<text x="639" y="439" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="477" y="458" font-size="13" fill="#152840" font-weight="700" text-anchor="start">rmsnorm_and_adarms</text>
+<text x="477" y="489" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 05</text>
+</g>
+<g data-card="true" data-row="12" data-name="swiglu_mlp" data-platform="CUDA" data-depends-on="05" aria-label="12 swiglu_mlp. CUDA. Needs: 05">
+<rect x="685" y="212" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="695" y="231" font-size="15" fill="#152840" font-weight="700" text-anchor="start">12</text>
+<text x="857" y="231" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="695" y="250" font-size="13" fill="#152840" font-weight="700" text-anchor="start">swiglu_mlp</text>
+<text x="695" y="281" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 05</text>
+</g>
+<g data-card="true" data-row="13" data-name="expert_router" data-platform="CUDA" data-depends-on="" aria-label="13 expert_router. CUDA. Needs: none">
+<rect x="31" y="524" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="41" y="543" font-size="15" fill="#152840" font-weight="700" text-anchor="start">13</text>
+<text x="203" y="543" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="41" y="562" font-size="13" fill="#152840" font-weight="700" text-anchor="start">expert_router</text>
+<text x="41" y="593" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: none</text>
+</g>
+<g data-card="true" data-row="14" data-name="expert_forward" data-platform="CUDA" data-depends-on="13" aria-label="14 expert_forward. CUDA. Needs: 13">
+<rect x="249" y="524" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="259" y="543" font-size="15" fill="#152840" font-weight="700" text-anchor="start">14</text>
+<text x="421" y="543" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="259" y="562" font-size="13" fill="#152840" font-weight="700" text-anchor="start">expert_forward</text>
+<text x="259" y="593" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 13</text>
+</g>
+<g data-card="true" data-row="15" data-name="expert_backward" data-platform="CUDA" data-depends-on="14" aria-label="15 expert_backward. CUDA. Needs: 14">
+<rect x="467" y="524" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="477" y="543" font-size="15" fill="#152840" font-weight="700" text-anchor="start">15</text>
+<text x="639" y="543" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="477" y="562" font-size="13" fill="#152840" font-weight="700" text-anchor="start">expert_backward</text>
+<text x="477" y="593" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 14</text>
+</g>
+<g data-card="true" data-row="16" data-name="prefix_attention" data-platform="CUDA" data-depends-on="" aria-label="16 prefix_attention. CUDA. Needs: none">
+<rect x="903" y="420" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="913" y="439" font-size="15" fill="#152840" font-weight="700" text-anchor="start">16</text>
+<text x="1075" y="439" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="913" y="458" font-size="13" fill="#152840" font-weight="700" text-anchor="start">prefix_attention</text>
+<text x="913" y="489" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: none</text>
+</g>
+<g data-card="true" data-row="17" data-name="action_attention" data-platform="CUDA" data-depends-on="" aria-label="17 action_attention. CUDA. Needs: none">
+<rect x="903" y="524" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="913" y="543" font-size="15" fill="#152840" font-weight="700" text-anchor="start">17</text>
+<text x="1075" y="543" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="913" y="562" font-size="13" fill="#152840" font-weight="700" text-anchor="start">action_attention</text>
+<text x="913" y="593" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: none</text>
+</g>
+<g data-card="true" data-row="18" data-name="prefix_queries" data-platform="CUDA" data-depends-on="05" aria-label="18 prefix_queries. CUDA. Needs: 05">
+<rect x="685" y="316" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="695" y="335" font-size="15" fill="#152840" font-weight="700" text-anchor="start">18</text>
+<text x="857" y="335" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="695" y="354" font-size="13" fill="#152840" font-weight="700" text-anchor="start">prefix_queries</text>
+<text x="695" y="385" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 05</text>
+</g>
+<g data-card="true" data-row="19" data-name="flow_sde_step" data-platform="CPU, CUDA" data-depends-on="02" aria-label="19 flow_sde_step. CPU, CUDA. Needs: 02">
+<rect x="467" y="212" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="477" y="231" font-size="15" fill="#152840" font-weight="700" text-anchor="start">19</text>
+<text x="639" y="231" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CPU, CUDA</text>
+<text x="477" y="250" font-size="13" fill="#152840" font-weight="700" text-anchor="start">flow_sde_step</text>
+<text x="477" y="281" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 02</text>
+</g>
+<g data-card="true" data-row="20" data-name="value_head" data-platform="CUDA" data-depends-on="05" aria-label="20 value_head. CUDA. Needs: 05">
+<rect x="685" y="420" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="695" y="439" font-size="15" fill="#152840" font-weight="700" text-anchor="start">20</text>
+<text x="857" y="439" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="695" y="458" font-size="13" fill="#152840" font-weight="700" text-anchor="start">value_head</text>
+<text x="695" y="489" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 05</text>
+</g>
+<rect x="14" y="639" width="1088" height="149" rx="10" fill="#f6f9fc" stroke="#cad8e6"/>
+<text x="28" y="664" font-size="16" fill="#245983" font-weight="700" text-anchor="start">P0 · Layer, prefix, velocity and replay</text>
+<path d="M270 705 L289 705 L289 705 L308 705" fill="none" stroke="#f6f9fc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M270 705 L289 705 L289 705 L308 705" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="21" data-to="22"/>
+<path d="M539 705 L558 705 L558 705 L577 705" fill="none" stroke="#f6f9fc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M539 705 L558 705 L558 705 L577 705" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="22" data-to="23"/>
+<path d="M808 705 L827 705 L827 705 L846 705" fill="none" stroke="#f6f9fc" stroke-width="5" stroke-linejoin="round"/>
+<path d="M808 705 L827 705 L827 705 L846 705" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="23" data-to="24"/>
+<g data-card="true" data-row="21" data-name="layer_gate" data-platform="CUDA, 1 GPU" data-depends-on="03, 04, 07, 08, 09, 10, 11, 12, 15, 16, 17" aria-label="21 layer_gate. CUDA, 1 GPU. Needs: 03, 04, 07, 08, 09, 10, 11, 12, 15, 16, 17">
+<rect x="39" y="683" width="231" height="91" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+<text x="49" y="702" font-size="15" fill="#7d4712" font-weight="700" text-anchor="start">21</text>
+<text x="260" y="702" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA, 1 GPU</text>
+<text x="49" y="721" font-size="13" fill="#7d4712" font-weight="700" text-anchor="start">layer_gate</text>
+<text x="49" y="752" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 03, 04, 07, 08, 09, 10, 11,</text>
+<text x="49" y="766" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">12, 15, 16, 17</text>
+</g>
+<g data-card="true" data-row="22" data-name="prefix_gate" data-platform="CUDA, 1 GPU" data-depends-on="01, 18, 20, 21" aria-label="22 prefix_gate. CUDA, 1 GPU. Needs: 01, 18, 20, 21">
+<rect x="308" y="683" width="231" height="91" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+<text x="318" y="702" font-size="15" fill="#7d4712" font-weight="700" text-anchor="start">22</text>
+<text x="529" y="702" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA, 1 GPU</text>
+<text x="318" y="721" font-size="13" fill="#7d4712" font-weight="700" text-anchor="start">prefix_gate</text>
+<text x="318" y="752" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 01, 18, 20, 21</text>
+</g>
+<g data-card="true" data-row="23" data-name="velocity_gate" data-platform="CUDA, 1 GPU" data-depends-on="06, 22" aria-label="23 velocity_gate. CUDA, 1 GPU. Needs: 06, 22">
+<rect x="577" y="683" width="231" height="91" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+<text x="587" y="702" font-size="15" fill="#7d4712" font-weight="700" text-anchor="start">23</text>
+<text x="798" y="702" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA, 1 GPU</text>
+<text x="587" y="721" font-size="13" fill="#7d4712" font-weight="700" text-anchor="start">velocity_gate</text>
+<text x="587" y="752" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 06, 22</text>
+</g>
+<g data-card="true" data-row="24" data-name="replay_gate" data-platform="CUDA, 1 GPU" data-depends-on="19, 23" aria-label="24 replay_gate. CUDA, 1 GPU. Needs: 19, 23">
+<rect x="846" y="683" width="231" height="91" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+<text x="856" y="702" font-size="15" fill="#7d4712" font-weight="700" text-anchor="start">24</text>
+<text x="1067" y="702" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA, 1 GPU</text>
+<text x="856" y="721" font-size="13" fill="#7d4712" font-weight="700" text-anchor="start">replay_gate</text>
+<text x="856" y="752" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 19, 23</text>
+</g>
+<rect x="14" y="798" width="1088" height="357" rx="10" fill="#e7f6f1" stroke="#a5cdbf"/>
+<text x="28" y="823" font-size="16" fill="#17665d" font-weight="700" text-anchor="start">P0 · Integration and sign-off</text>
+<path d="M386 968 L398 968 L398 864 L436 864" fill="none" stroke="#e7f6f1" stroke-width="5" stroke-linejoin="round"/>
+<path d="M386 968 L398 968 L398 864 L436 864" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="25" data-to="26"/>
+<path d="M386 993 L411 993 L411 968 L436 968" fill="none" stroke="#e7f6f1" stroke-width="5" stroke-linejoin="round"/>
+<path d="M386 993 L411 993 L411 968 L436 968" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="25" data-to="27"/>
+<path d="M386 1018 L424 1018 L424 1072 L436 1072" fill="none" stroke="#e7f6f1" stroke-width="5" stroke-linejoin="round"/>
+<path d="M386 1018 L424 1018 L424 1072 L436 1072" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="25" data-to="28"/>
+<path d="M680 864 L692 864 L692 968 L730 968" fill="none" stroke="#e7f6f1" stroke-width="5" stroke-linejoin="round"/>
+<path d="M680 864 L692 864 L692 968 L730 968" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="26" data-to="29"/>
+<path d="M680 968 L705 968 L705 993 L730 993" fill="none" stroke="#e7f6f1" stroke-width="5" stroke-linejoin="round"/>
+<path d="M680 968 L705 968 L705 993 L730 993" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="27" data-to="29"/>
+<path d="M680 1072 L718 1072 L718 1018 L730 1018" fill="none" stroke="#e7f6f1" stroke-width="5" stroke-linejoin="round"/>
+<path d="M680 1072 L718 1072 L718 1018 L730 1018" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="28" data-to="29"/>
+<g data-card="true" data-row="25" data-name="rlinf_binding" data-platform="CUDA, multi-GPU" data-depends-on="24" aria-label="25 rlinf_binding. CUDA, multi-GPU. Needs: 24">
+<rect x="142" y="946" width="244" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="152" y="965" font-size="15" fill="#152840" font-weight="700" text-anchor="start">25</text>
+<text x="376" y="965" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA, multi-GPU</text>
+<text x="152" y="984" font-size="13" fill="#152840" font-weight="700" text-anchor="start">rlinf_binding</text>
+<text x="152" y="1015" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 24</text>
+</g>
+<g data-card="true" data-row="26" data-name="click_bell_ppo" data-platform="CUDA, multi-GPU" data-depends-on="25" aria-label="26 click_bell_ppo. CUDA, multi-GPU. Needs: 25">
+<rect x="436" y="842" width="244" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="446" y="861" font-size="15" fill="#152840" font-weight="700" text-anchor="start">26</text>
+<text x="670" y="861" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA, multi-GPU</text>
+<text x="446" y="880" font-size="13" fill="#152840" font-weight="700" text-anchor="start">click_bell_ppo</text>
+<text x="446" y="911" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 25</text>
+</g>
+<g data-card="true" data-row="27" data-name="click_bell_grpo" data-platform="CUDA, multi-GPU" data-depends-on="25" aria-label="27 click_bell_grpo. CUDA, multi-GPU. Needs: 25">
+<rect x="436" y="946" width="244" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="446" y="965" font-size="15" fill="#152840" font-weight="700" text-anchor="start">27</text>
+<text x="670" y="965" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA, multi-GPU</text>
+<text x="446" y="984" font-size="13" fill="#152840" font-weight="700" text-anchor="start">click_bell_grpo</text>
+<text x="446" y="1015" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 25</text>
+</g>
+<g data-card="true" data-row="28" data-name="perf_gate" data-platform="CUDA" data-depends-on="25" aria-label="28 perf_gate. CUDA. Needs: 25">
+<rect x="436" y="1050" width="244" height="91" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+<text x="446" y="1069" font-size="15" fill="#7d4712" font-weight="700" text-anchor="start">28</text>
+<text x="670" y="1069" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="446" y="1088" font-size="13" fill="#7d4712" font-weight="700" text-anchor="start">perf_gate</text>
+<text x="446" y="1119" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 25</text>
+<text x="446" y="1135" font-size="12" fill="#7d4712" font-weight="400" text-anchor="start">Speed target: at most 1.10 × native</text>
+</g>
+<g data-card="true" data-row="29" data-name="phase_a_signoff" data-platform="CUDA, multi-GPU" data-depends-on="26, 27, 28" aria-label="29 phase_a_signoff. CUDA, multi-GPU. Needs: 26, 27, 28">
+<rect x="730" y="946" width="244" height="91" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+<text x="740" y="965" font-size="15" fill="#7d4712" font-weight="700" text-anchor="start">29</text>
+<text x="964" y="965" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA, multi-GPU</text>
+<text x="740" y="984" font-size="13" fill="#7d4712" font-weight="700" text-anchor="start">phase_a_signoff</text>
+<text x="740" y="1015" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 26, 27, 28</text>
+</g>
+<rect x="14" y="1165" width="1088" height="149" rx="10" fill="#fbf8fd" stroke="#c4b1d6" stroke-dasharray="6 4"/>
+<text x="28" y="1190" font-size="16" fill="#594276" font-weight="700" text-anchor="start">P1 · SGLang, harder task, more profiles</text>
+<g data-card="true" data-row="30" data-name="sglang_rollout" data-platform="CUDA, multi-GPU" data-depends-on="25" aria-label="30 sglang_rollout. CUDA, multi-GPU. Needs: 25">
+<rect x="39" y="1209" width="231" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="49" y="1228" font-size="15" fill="#152840" font-weight="700" text-anchor="start">30</text>
+<text x="260" y="1228" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA, multi-GPU</text>
+<text x="49" y="1247" font-size="13" fill="#152840" font-weight="700" text-anchor="start">sglang_rollout</text>
+<text x="49" y="1278" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 25</text>
+</g>
+<g data-card="true" data-row="31" data-name="hanging_mug_grpo" data-platform="CUDA, multi-GPU" data-depends-on="27, 28" aria-label="31 hanging_mug_grpo. CUDA, multi-GPU. Needs: 27, 28">
+<rect x="308" y="1209" width="231" height="91" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+<text x="318" y="1228" font-size="15" fill="#7d4712" font-weight="700" text-anchor="start">31</text>
+<text x="529" y="1228" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA, multi-GPU</text>
+<text x="318" y="1247" font-size="13" fill="#7d4712" font-weight="700" text-anchor="start">hanging_mug_grpo</text>
+<text x="318" y="1278" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 27, 28</text>
+</g>
+<g data-card="true" data-row="32" data-name="rollout_expert_kernel" data-platform="CUDA" data-depends-on="14, 28" aria-label="32 rollout_expert_kernel. CUDA. Needs: 14, 28">
+<rect x="577" y="1209" width="231" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="587" y="1228" font-size="15" fill="#152840" font-weight="700" text-anchor="start">32</text>
+<text x="798" y="1228" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="587" y="1247" font-size="13" fill="#152840" font-weight="700" text-anchor="start">rollout_expert_kernel</text>
+<text x="587" y="1278" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 14, 28</text>
+</g>
+<g data-card="true" data-row="33" data-name="fp32_profile" data-platform="CUDA" data-depends-on="24" aria-label="33 fp32_profile. CUDA. Needs: 24">
+<rect x="846" y="1209" width="231" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="856" y="1228" font-size="15" fill="#152840" font-weight="700" text-anchor="start">33</text>
+<text x="1067" y="1228" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">CUDA</text>
+<text x="856" y="1247" font-size="13" fill="#152840" font-weight="700" text-anchor="start">fp32_profile</text>
+<text x="856" y="1278" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 24</text>
+</g>
+<rect x="14" y="1324" width="1088" height="357" rx="10" fill="#fbf8fd" stroke="#c4b1d6" stroke-dasharray="6 4"/>
+<text x="28" y="1349" font-size="16" fill="#594276" font-weight="700" text-anchor="start">P1 · ROCm track</text>
+<path d="M213 1494 L222 1494 L222 1390 L249 1390" fill="none" stroke="#fbf8fd" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 1494 L222 1494 L222 1390 L249 1390" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="34" data-to="35"/>
+<path d="M213 1519 L231 1519 L231 1494 L249 1494" fill="none" stroke="#fbf8fd" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 1519 L231 1519 L231 1494 L249 1494" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="34" data-to="36"/>
+<path d="M213 1544 L240 1544 L240 1598 L249 1598" fill="none" stroke="#fbf8fd" stroke-width="5" stroke-linejoin="round"/>
+<path d="M213 1544 L240 1544 L240 1598 L249 1598" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="34" data-to="37"/>
+<path d="M431 1390 L440 1390 L440 1494 L467 1494" fill="none" stroke="#fbf8fd" stroke-width="5" stroke-linejoin="round"/>
+<path d="M431 1390 L440 1390 L440 1494 L467 1494" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="35" data-to="38"/>
+<path d="M431 1494 L449 1494 L449 1519 L467 1519" fill="none" stroke="#fbf8fd" stroke-width="5" stroke-linejoin="round"/>
+<path d="M431 1494 L449 1494 L449 1519 L467 1519" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="36" data-to="38"/>
+<path d="M431 1598 L458 1598 L458 1544 L467 1544" fill="none" stroke="#fbf8fd" stroke-width="5" stroke-linejoin="round"/>
+<path d="M431 1598 L458 1598 L458 1544 L467 1544" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="37" data-to="38"/>
+<path d="M649 1494 L667 1494 L667 1494 L685 1494" fill="none" stroke="#fbf8fd" stroke-width="5" stroke-linejoin="round"/>
+<path d="M649 1494 L667 1494 L667 1494 L685 1494" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="38" data-to="39"/>
+<path d="M867 1494 L885 1494 L885 1494 L903 1494" fill="none" stroke="#fbf8fd" stroke-width="5" stroke-linejoin="round"/>
+<path d="M867 1494 L885 1494 L885 1494 L903 1494" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="39" data-to="40"/>
+<g data-card="true" data-row="34" data-name="rocm_strict_backend_profile" data-platform="ROCm, 1 GPU" data-depends-on="03" aria-label="34 rocm_strict_backend_profile. ROCm, 1 GPU. Needs: 03">
+<rect x="31" y="1472" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="41" y="1491" font-size="15" fill="#152840" font-weight="700" text-anchor="start">34</text>
+<text x="203" y="1491" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">ROCm, 1 GPU</text>
+<text x="41" y="1510" font-size="13" fill="#152840" font-weight="700" text-anchor="start">rocm_strict_backend_</text>
+<text x="41" y="1525" font-size="13" fill="#152840" font-weight="700" text-anchor="start">profile</text>
+<text x="41" y="1541" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 03</text>
+</g>
+<g data-card="true" data-row="35" data-name="rocm_operators" data-platform="ROCm, 1 GPU" data-depends-on="05, 06, 07, 08, 10, 11, 12, 18, 20, 34" aria-label="35 rocm_operators. ROCm, 1 GPU. Needs: 05, 06, 07, 08, 10, 11, 12, 18, 20, 34">
+<rect x="249" y="1368" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="259" y="1387" font-size="15" fill="#152840" font-weight="700" text-anchor="start">35</text>
+<text x="421" y="1387" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">ROCm, 1 GPU</text>
+<text x="259" y="1406" font-size="13" fill="#152840" font-weight="700" text-anchor="start">rocm_operators</text>
+<text x="259" y="1437" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 05, 06, 07, 08, 10,</text>
+<text x="259" y="1451" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">11, 12, 18, 20, 34</text>
+</g>
+<g data-card="true" data-row="36" data-name="rocm_routed_experts" data-platform="ROCm, 1 GPU" data-depends-on="13, 14, 15, 34" aria-label="36 rocm_routed_experts. ROCm, 1 GPU. Needs: 13, 14, 15, 34">
+<rect x="249" y="1472" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="259" y="1491" font-size="15" fill="#152840" font-weight="700" text-anchor="start">36</text>
+<text x="421" y="1491" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">ROCm, 1 GPU</text>
+<text x="259" y="1510" font-size="13" fill="#152840" font-weight="700" text-anchor="start">rocm_routed_experts</text>
+<text x="259" y="1541" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 13, 14, 15, 34</text>
+</g>
+<g data-card="true" data-row="37" data-name="rocm_attention" data-platform="ROCm, 1 GPU" data-depends-on="09, 16, 17, 34" aria-label="37 rocm_attention. ROCm, 1 GPU. Needs: 09, 16, 17, 34">
+<rect x="249" y="1576" width="182" height="91" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+<text x="259" y="1595" font-size="15" fill="#152840" font-weight="700" text-anchor="start">37</text>
+<text x="421" y="1595" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">ROCm, 1 GPU</text>
+<text x="259" y="1614" font-size="13" fill="#152840" font-weight="700" text-anchor="start">rocm_attention</text>
+<text x="259" y="1645" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 09, 16, 17, 34</text>
+</g>
+<g data-card="true" data-row="38" data-name="rocm_forward_replay_gate" data-platform="ROCm, 1 GPU" data-depends-on="24, 35, 36, 37" aria-label="38 rocm_forward_replay_gate. ROCm, 1 GPU. Needs: 24, 35, 36, 37">
+<rect x="467" y="1472" width="182" height="91" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+<text x="477" y="1491" font-size="15" fill="#7d4712" font-weight="700" text-anchor="start">38</text>
+<text x="639" y="1491" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">ROCm, 1 GPU</text>
+<text x="477" y="1510" font-size="13" fill="#7d4712" font-weight="700" text-anchor="start">rocm_forward_replay_</text>
+<text x="477" y="1525" font-size="13" fill="#7d4712" font-weight="700" text-anchor="start">gate</text>
+<text x="477" y="1541" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 24, 35, 36, 37</text>
+</g>
+<g data-card="true" data-row="39" data-name="rocm_rollout_and_training" data-platform="ROCm, multi-GPU" data-depends-on="26, 38" aria-label="39 rocm_rollout_and_training. ROCm, multi-GPU. Needs: 26, 38">
+<rect x="685" y="1472" width="182" height="91" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+<text x="695" y="1491" font-size="15" fill="#7d4712" font-weight="700" text-anchor="start">39</text>
+<text x="857" y="1491" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">ROCm, multi-GPU</text>
+<text x="695" y="1510" font-size="13" fill="#7d4712" font-weight="700" text-anchor="start">rocm_rollout_and_</text>
+<text x="695" y="1525" font-size="13" fill="#7d4712" font-weight="700" text-anchor="start">training</text>
+<text x="695" y="1541" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 26, 38</text>
+</g>
+<g data-card="true" data-row="40" data-name="rocm_perf_signoff" data-platform="ROCm" data-depends-on="28, 39" aria-label="40 rocm_perf_signoff. ROCm. Needs: 28, 39">
+<rect x="903" y="1472" width="182" height="91" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+<text x="913" y="1491" font-size="15" fill="#7d4712" font-weight="700" text-anchor="start">40</text>
+<text x="1075" y="1491" font-size="12" fill="#475d73" font-weight="700" text-anchor="end">ROCm</text>
+<text x="913" y="1510" font-size="13" fill="#7d4712" font-weight="700" text-anchor="start">rocm_perf_signoff</text>
+<text x="913" y="1541" font-size="12" fill="#475d73" font-weight="400" text-anchor="start">Needs: 28, 39</text>
+</g>
+</svg>
