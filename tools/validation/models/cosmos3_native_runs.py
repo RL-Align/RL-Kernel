@@ -258,9 +258,7 @@ def compare_operators(
     rms_norm, rotate = torch.nn.functional.rms_norm, engine._apply_rotary_pos_emb
 
     def compare_norm(value: torch.Tensor, shape: tuple, weight: torch.Tensor, eps: float) -> Any:
-        name = norms.get(id(weight))
-        if name is None:
-            return rms_norm(value, shape, weight, eps)
+        name = norms[id(weight)]
         value = compare(f"{name}.input", value)
         return compare(f"{name}.output", rms_norm(value, shape, weight, eps))
 

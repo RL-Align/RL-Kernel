@@ -110,7 +110,10 @@ def step_log_prob(
 
 @contextmanager
 def record_boundaries(layer: torch.nn.Module) -> Iterator[dict[str, torch.Tensor]]:
-    """Output of every operator of the layer. A sum or product is the input of the next module."""
+    """Output of every operator. A sum or product is the input of the next module.
+
+    The last two sums are the outputs of the layer, which ``differentiate`` returns.
+    """
     seen: dict[str, torch.Tensor] = {}
 
     def make_recorder(name: str) -> Callable:
