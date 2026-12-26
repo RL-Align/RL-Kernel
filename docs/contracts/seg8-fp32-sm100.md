@@ -54,11 +54,14 @@ uses it, so it needs run-to-run determinism only.
 
 ## Schedule (never changes a byte)
 
-* One CTA covers 128 rows x 256 columns; `cta_group::2` pairs two CTAs for 256 rows when M > 128.
-* Tensor memory holds two FP32 accumulators, which consecutive segments use in turn.
-* Decode splits a tile's segments over several CTAs. Each stores an FP32 subtree root, and the last
-  to arrive (one 32-bit ticket per tile) folds them. Eight streams per device get a ticket array;
-  a further stream folds whole trees in one CTA.
+* More than 128 rows: one CTA covers 128 rows x 256 columns of a whole tree; `cta_group::2` pairs two
+  CTAs for 256 rows. Tensor memory holds two FP32 accumulators, which consecutive segments use in turn.
+* Up to 128 rows (decode): W is cut into (128 columns, segment) items and every SM streams its share
+  of them, storing FP32 roots of aligned subtrees in a workspace. A second kernel folds them and runs
+  the epilogue on all SMs.
+* The launch picks between the two with a cost model of B200; `per_cta` and `cta_group` force one.
+* MMAs, commits and TMA loads are issued by a whole warp and predicated by one `elect.sync`. Issued
+  under `if (lane == 0)`, the compiler wraps each of them in a loop of 70 to 100 cycles.
 * As on SM90, CUDA graphs captured on one stream must not be replayed concurrently on several.
 
 ## Fail-closed rules
@@ -68,8 +71,9 @@ uses it, so it needs run-to-run determinism only.
   kernels only: with the overlay off, a bias, or a hidden size that is not a multiple of 32, it raises.
 * The strict contract id reads `+gen2.sm100.<ops>` and each kernel id names its SM100 kernel and the
   digest of the SM100 sources (`SOURCE_ID`), so an H100 marker and a B200 marker never match.
-* Gated attention runs the `mma.sync` schedule of the overlay source
-  (`gated_attention_ov_attn.cu`, build id suffix `;sm100a=1`); there is no `tcgen05` version.
+* Gated attention has its own SM100 schedules (`csrc/cuda/attention/gated_attention_sm100.cuh`, build
+  id suffix `;sm100a=2`). They return the bytes of the `mma.sync` kernels of the pinned overlay
+  source; see [global-gated-attention](global-gated-attention.md#10-sm100-schedules).
 * Tensor parallelism above 1 is not qualified on SM100.
 
 ## Gates

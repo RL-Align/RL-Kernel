@@ -241,3 +241,24 @@ with each `lengths` in `ACCURACY_SHAPES` and each seed in `(0, 1, 2)`. Pass
 `*_inputs(lengths, seed)` to `_eager` and `_reference`, then compare their dQ
 with `_worst` using 32 heads and floor fractions 0 and 0.1. The regression
 test `test_accuracy_against_fp64` separately uses `seed=sum(lengths)`.
+
+## 10. SM100 schedules
+
+An SM100 build (`KERNEL_ALIGN_SM100=1`) serves the `gated_attn` overlay op with the kernels of
+`csrc/cuda/attention/gated_attention_sm100.cuh`. They follow sections 3 to 7 step by step and, for
+finite inputs, return the bytes of the `mma.sync` kernels of the pinned source. Only the schedule
+differs:
+
+| Path | Work of one CTA | Products |
+| --- | --- | --- |
+| Prefill, training forward | 128 query rows of one Q head | `tcgen05.mma`, state in tensor memory |
+| Backward `delta`, `dQ` | 128 query rows of one Q head | `tcgen05.mma` |
+| Backward `dK`, `dV` partials | 128 keys, one head group and query chunk | `tcgen05.mma` |
+| Decode, chunk states | one (sequence, 512-key chunk, KV head); chunks that hold keys only | `tcgen05.mma` for S, `mma.sync` for PV |
+| Decode, merge | one (sequence, Q head) with more than one chunk | none |
+
+* Tiles without a visible key are skipped. The pinned kernels multiply their zero weights with V, so
+  an infinite or NaN V entry behind the mask reaches the output there and does not here.
+* Key rows past the end of a sequence are read as zero, whatever their page holds.
+* `div.rn` is evaluated as a reciprocal with one correction step where that is exactly the rounded
+  quotient, and with `div.rn` elsewhere.
