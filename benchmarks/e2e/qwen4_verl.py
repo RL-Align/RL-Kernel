@@ -10,6 +10,7 @@ from threading import Event
 
 import ray
 import torch
+from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import TRAINER_REGISTRY
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
 from verl.workers.rollout.llm_server import LLMServerManager
@@ -160,15 +161,21 @@ class MeasuredTrainer(PPOTrainerSync):
             or not rollout.enable_rollout_routing_replay
         ):
             raise ValueError("need vLLM metrics and R3")
-        if mtp and mtp.enable and mtp.enable_rollout:
+        if mtp and mtp.enable and (mtp.enable_train or mtp.enable_rollout):
             raise ValueError("the paired profile requires MTP off")
         self.path = Path(os.environ["RLK_QWEN4_PERF_OUTPUT"])
         if self.path.exists():
             raise FileExistsError(self.path)
         self.journal = self.path.with_suffix(self.path.suffix + ".jsonl")
         config = json.loads(Path(os.environ["RLK_QWEN4_PERF_CONFIG"]).read_text())
+        # execute_all_sync uses the method name on WorkerDict, bypassing spawn's role aliases.
+        role = (
+            Role.ActorRolloutRef
+            if Role.ActorRolloutRef in self.role_worker_mapping
+            else Role.ActorRollout
+        )
         settings = self.actor_rollout_wg.execute_all_sync(
-            "execute_with_func_generator", _actor_settings
+            f"{role}_execute_with_func_generator", _actor_settings
         )
         if (
             not settings

@@ -90,14 +90,58 @@ def test_completed_step_survives_interruption(hooks, tmp_path, monkeypatch):
     assert json.loads(trainer.journal.read_text()) == trainer.measurements["steps"][0]
 
 
-def test_actor_replay_requires_verl_dispatch(hooks):
+@pytest.fixture
+def trainer(hooks, monkeypatch, tmp_path):
+    trainer = object.__new__(hooks.MeasuredTrainer)
+    trainer.config = SimpleNamespace(
+        actor_rollout_ref=SimpleNamespace(
+            model={},
+            rollout=SimpleNamespace(
+                name="vllm", disable_log_stats=False, enable_rollout_routing_replay=True
+            ),
+        )
+    )
+    config = tmp_path / "config.json"
+    config.write_text("{}")
+    monkeypatch.setenv("RLK_QWEN4_PERF_CONFIG", str(config))
+    monkeypatch.setenv("RLK_QWEN4_PERF_OUTPUT", str(tmp_path / "run.json"))
+    return trainer
+
+
+@pytest.mark.parametrize("flag", ["enable_train", "enable_rollout"])
+def test_trainer_rejects_mtp(trainer, flag):
+    from verl.workers.config.model import MtpConfig
+
+    trainer.config.actor_rollout_ref.model["mtp"] = MtpConfig(enable=True, **{flag: True})
+    with pytest.raises(ValueError, match="MTP off"):
+        trainer.on_train_begin()
+
+
+@pytest.mark.parametrize("with_ref", [False, True])
+def test_colocated_actor_replay(trainer, with_ref):
+    import ray
+    from verl.single_controller.base.worker import Worker
+    from verl.single_controller.ray import RayClassWithInitArgs, create_colocated_worker_cls
+    from verl.trainer.ppo.utils import Role
     from verl.workers.config.engine import EngineRouterReplayConfig, VeOmniEngineConfig
 
-    cfg = VeOmniEngineConfig(router_replay=EngineRouterReplayConfig(mode="R3"))
-    worker = SimpleNamespace(
-        actor=SimpleNamespace(engine=SimpleNamespace(engine_config=cfg)),
-        enable_routing_replay=False,
+    role = Role.ActorRolloutRef if with_ref else Role.ActorRollout
+    trainer.role_worker_mapping = {role: ray.remote(Worker)}
+    cls = create_colocated_worker_cls(
+        {str(role): RayClassWithInitArgs(trainer.role_worker_mapping[role])}
     )
-    assert hooks._actor_settings(worker)["router_replay"] == "disabled"
+    # Exercise verl's generated methods in-process without starting a Ray cluster.
+    with patch.object(Worker, "__init__", return_value=None):
+        outer = cls.cls.__ray_actor_class__()
+    trainer.actor_rollout_wg = SimpleNamespace(
+        execute_all_sync=lambda name, fn: [getattr(outer, name)(fn)]
+    )
+    worker = outer.worker_dict[str(role)]
+    cfg = VeOmniEngineConfig(router_replay=EngineRouterReplayConfig(mode="R3"))
+    worker.actor = SimpleNamespace(engine=SimpleNamespace(engine_config=cfg))
+    worker.enable_routing_replay = False
+    with pytest.raises(ValueError, match="R3"):
+        trainer.on_train_begin()
     worker.enable_routing_replay = True
-    assert hooks._actor_settings(worker)["router_replay"] == "R3"
+    trainer.on_train_begin()
+    assert trainer.measurements["actor_settings"]["router_replay"] == "R3"

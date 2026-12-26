@@ -42,7 +42,8 @@ export RLK_QWEN4_PERF_OUTPUT="$PWD/A.json"
 ```
 
 Keep trainer mode `sync`. Enable R3 on the actor and rollout, set
-`actor_rollout_ref.rollout.disable_log_stats=false` and disable MTP.
+`actor_rollout_ref.rollout.disable_log_stats=false` and disable MTP
+for both training and rollout (`actor_rollout_ref.model.mtp.enable=false`).
 Use one completion per request, no filtering, padding or prompt rewriting.
 Run without diagnostic hooks or the QSA capture plugin. A uses native
 rollout. B requires a working `rlkernel` actor and
@@ -67,7 +68,7 @@ actual MoE backend in `environment`. On SM120 with Triton 3.8, compiling
 the same GDN forward with ptxas 13.0 and 13.3 changed BF16 outputs.
 
 The actor worker must enable replay dispatch as well as have its engine
-configured for R3. In verl `73b8661`, the outer worker only enables
+configured for R3. In verl `73b8661`, `ActorRolloutRefWorker` only enables
 dispatch for Megatron and VeOmni. The Qwen4 RL-Kernel engine needs
 equivalent wiring before a B run can qualify.
 
