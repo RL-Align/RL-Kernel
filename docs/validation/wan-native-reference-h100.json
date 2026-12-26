@@ -136,6 +136,29 @@
       "512-256": "a86df93651f8199d3e65772b750c2051da5fda69cef8aeeb4cfecd4e4a36d5fc",
       "256-256": "b62e69f978f4afd0be00c588384ccd56ffa3ea005808dc16cdb3015b0a42fe3a"
     },
+    "pinned": {"XBLOCK": 2, "num_warps": 8, "num_stages": 1},
+    "vs_512_512": {
+      "512-512": {
+        "matching_probes": ["coldB", "warmD"],
+        "block0_pre_cross_attention_layernorm": {"changed": 0, "total": 14376960, "changed_pct": 0.0, "max_abs": 0.0},
+        "velocity": {"changed": 0, "total": 599040, "changed_pct": 0.0, "max_abs": 0.0}
+      },
+      "256-512": {
+        "matching_probes": ["coldC"],
+        "block0_pre_cross_attention_layernorm": {"changed": 601, "total": 14376960, "changed_pct": 0.00418, "max_abs": 0.0078125},
+        "velocity": {"changed": 453773, "total": 599040, "changed_pct": 75.750033, "max_abs": 0.328125}
+      },
+      "512-256": {
+        "matching_probes": [],
+        "block0_pre_cross_attention_layernorm": {"changed": 0, "total": 14376960, "changed_pct": 0.0, "max_abs": 0.0},
+        "velocity": {"changed": 454599, "total": 599040, "changed_pct": 75.887921, "max_abs": 0.328125}
+      },
+      "256-256": {
+        "matching_probes": [],
+        "block0_pre_cross_attention_layernorm": {"changed": 601, "total": 14376960, "changed_pct": 0.00418, "max_abs": 0.0078125},
+        "velocity": {"changed": 454650, "total": 599040, "changed_pct": 75.896434, "max_abs": 0.34375}
+      }
+    },
     "full_timing_velocity_sha256": "fd8ff2dcb7d75508295f312ae218ab33314baf0776fdb8f33a88445ac1c2d53f"
   }
 }

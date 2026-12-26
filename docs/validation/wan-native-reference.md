@@ -62,8 +62,29 @@ transitions. Within-process repeat drift was zero.
 | `wan13-long` | 1.188e-3 | 1.542e-3 | 1.789e-3 | 1,496.72 | 8,025.60 | 0.866 / 9.867 |
 | `wan5-recipe` | 1.000e-4 | 1.451e-4 | 1.391e-4 | 107.82 | 766.36 | 0.128 / 10.559 |
 
-On `wan13-short`, two cold compilations first diverged at step 0, block 0.
-Holding the pre-FFN reduction block at 512 and switching the pre-cross-attention
-LayerNorm `R0_BLOCK` between 512 and 256 reproduced both velocity digests.
-Reusing the first cache reproduced its result. The timing run had a different
-digest. All three cache probes matched on `wan13-long`.
+## Cross-process reproducibility
+
+For each 1.3B fixture, three processes replayed step 0 on the same H100 with the
+same weights, inputs and seed. Eager outputs matched across processes. The table
+shows SHA-256 prefixes of the compiled CFG velocity. B and C started with empty
+compilation caches. D reused B’s cache.
+
+| Fixture | B (cold) | C (cold) | D (B’s cache) |
+| --- | --- | --- | --- |
+| `wan13-short` | `dd6b52187850` | `d7fc8e7ad2b2` | `dd6b52187850` |
+| `wan13-long` | `d5d46cc250b5` | `d5d46cc250b5` | `d5d46cc250b5` |
+
+On `wan13-short`, B and C first diverged at transformer block 0. Varying
+`R0_BLOCK` in two fused LayerNorm kernels reproduced both outputs. Velocity
+differences are relative to `(512, 512)`.
+
+| Pre-cross-attention | Pre-FFN | Matching probes | Max absolute velocity difference |
+| ---: | ---: | --- | ---: |
+| 512 | 512 | B, D | 0 |
+| 256 | 512 | C | 0.328125 |
+| 512 | 256 | — | 0.328125 |
+| 256 | 256 | — | 0.343750 |
+
+At `(256, 512)`, 0.00418% of the pre-cross-attention LayerNorm output elements
+in block 0 differed from baseline, as did 75.75% of the final CFG velocity
+elements. The separate timing run matched none of the four velocity digests.
