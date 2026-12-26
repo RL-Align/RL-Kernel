@@ -12,6 +12,7 @@ from safetensors.torch import save_file
 
 from rl_engine.models.longcat_video_avatar.schedule_phase_plan import SchedulePhasePlan
 from rl_engine.validation.models.longcat_video_avatar import released_fixtures as fixtures
+from rl_engine.validation.models.longcat_video_avatar import released_runner as runner
 from rl_engine.validation.models.longcat_video_avatar.evidence_schema import (
     INPUTS,
     PHASES,
@@ -25,9 +26,17 @@ from rl_engine.validation.models.longcat_video_avatar.strict_profile import (
     RunRecord,
     load_profiles,
 )
+from rl_engine.validation.models.longcat_video_avatar.threshold_registry import (
+    RunTensor,
+    approve,
+    grade,
+    load_registry,
+    save,
+)
 
 BF16 = torch.bfloat16
 PROFILE_ID, PROFILE = next(iter(load_profiles().items()))
+URL = "https://github.com/RL-Align/RL-Kernel/pull/1500#pullrequestreview-1"
 SMALL = dict(fixture_version="small.v1", depth=3, blocks=(0, 2), height=16, width=16)
 SMALL |= dict(num_frames=5, max_sequence_length=3)
 SETTINGS = {
@@ -682,3 +691,79 @@ def test_noise_and_image_latent_belong_to_the_latents(tmp_path):
     case = fixtures.load_case(tmp_path / "a", "ai2v-seed17", pins=pin(tmp_path / "a"))
     with refused("not the initial latents"):
         case.verify()
+
+
+def test_from_the_files_to_a_verdict(dataset, tmp_path):
+    """Propose on seed 17, approve, and grade a native run on a held-out seed."""
+    root, pins, _ = dataset
+    calibration = fixtures.load_case(root, "ai2v-seed17", pins=pins)
+    with refused("has no 'official/x_embedder.output/x_embedder/0'"):  # published at two steps
+        runner.measure_case(calibration)
+    streams = [("prediction", "model"), ("t_embedder.output", "t_embedder")]
+    streams += [("block.output", "blocks.0"), ("block.output", "blocks.2")]
+    metrics, proposed = runner.measure_case(calibration, streams)
+    assert [(e.stream, e.block) for e in proposed] == streams
+    check_metrics_against(metrics, proposed)
+    measured, none = runner.measure_case(fixtures.load_case(root, "ai2v-seed42", pins=pins))
+    steps = {}
+    for row in measured["measurements"]:
+        assert "repeat" not in row
+        steps.setdefault(row["stream"], set()).add(row["step"])
+    assert none == [] and steps.pop("prediction") == steps.pop("t_embedder.output") == {*range(8)}
+    assert steps == dict.fromkeys(("block.output", *fixtures.LOCAL), {3, 4})
+    assert all(len(entry.inputs) == 8 and not entry.approved for entry in proposed)
+    where = dict(profile_id=PROFILE_ID, fixture_version="small.v1", boundary="step 4")
+    case = fixtures.load_case(root, "ai2v-seed42", pins=pins)
+    name = ("block.output", "blocks.2")
+    where |= dict(stream=name[0], block=name[1])
+    official, wide = (case.run_tensor(run, *name, 4) for run in ("official", "fp32"))
+    digest = fixtures.input_sha256(case.dit_inputs(4), fixtures.DIT_LAYOUTS, "opsd")
+    native = RunTensor(official.tensor.clone(), "native", "ai2v-seed42", digest)
+    with refused("is only proposed"):
+        grade(proposed, native, official, fp32=wide, **where)
+    entries = [approve(e, reviewed_sha256=e.values_sha256, approval_url=URL) for e in proposed]
+    save(entries, tmp_path / "thresholds.json")
+    entries = load_registry([PROFILE_ID], tmp_path / "thresholds.json")
+    assert grade(entries, native, official, fp32=wide, **where)
+    for factor in (0, 0.5, 1.1):
+        wrong = replace(native, tensor=(official.tensor.float() * factor).to(BF16))
+        assert not grade(entries, wrong, official, fp32=wide, **where)
+    phase = fixtures.input_sha256(case.dit_inputs(4), fixtures.DIT_LAYOUTS, "dmd")
+    with refused("differ in input_sha256"):
+        grade(entries, replace(native, input_sha256=phase), official, fp32=wide, **where)
+
+
+def check_metrics_against(metrics, entries):
+    """Each entry holds the largest of its measurements, so one changed number is seen."""
+    runner.check_metrics(metrics, entries)
+    for number, row in enumerate(metrics["measurements"]):
+        for kind, metric in ((k, m) for k in ("measured", "repeat") for m in METRICS):
+            rows = [dict(x) for x in metrics["measurements"]]
+            rows[number][kind] = {**row[kind], metric: 0.4}
+            with refused(f"{row['stream']}/{row['block']}: |reported_only differs"):
+                runner.check_metrics({**metrics, "measurements": rows}, entries)
+    for content, message in (
+        ({**metrics, "measurements": metrics["measurements"][1:]}, "other inputs than the entry"),
+        ({**metrics, "measurements": metrics["measurements"][8:]}, "entries and measurements"),
+        ({**metrics, "reported_only": {"prediction/model": "wide"}}, "reported_only differs"),
+    ):
+        with refused(message):
+            runner.check_metrics(content, entries)
+
+
+METRICS = ("relative_l2", "max_abs_over_rms")
+
+
+@pytest.mark.parametrize(
+    "scale, message", [({"fp32": 3}, "is not below 1"), ({"repeat": 1.2}, "below the repeat")]
+)
+def test_a_stream_without_a_valid_limit_is_only_reported(tmp_path, scale, message):
+    manifest = make_case(tmp_path / "a", scale=scale)
+    case = fixtures.load_case(tmp_path / "a", manifest.case.case_id, pins=pin(tmp_path / "a"))
+    streams = [("prediction", "model"), ("t_embedder.output", "t_embedder")]
+    metrics, entries = runner.measure_case(case, streams)
+    assert [entry.stream for entry in entries] == ["t_embedder.output"]
+    assert len(metrics["measurements"]) == 16
+    assert metrics["reported_only"].keys() == {"prediction/model"}
+    assert message in metrics["reported_only"]["prediction/model"]
+    runner.check_metrics(metrics, entries)

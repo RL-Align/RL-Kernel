@@ -1,0 +1,530 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""The runner of the released fixtures: guards on the CPU, all stages on a small model on CUDA."""
+
+import hashlib
+import json
+import os
+import shutil
+from contextlib import nullcontext
+from dataclasses import replace
+from unittest.mock import patch
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from rl_engine.models.longcat_video_avatar.checkpoint_identity import CHECKPOINT
+from rl_engine.validation.models.longcat_video_avatar import released_fixtures as fixtures
+from rl_engine.validation.models.longcat_video_avatar import released_runner as runner
+from rl_engine.validation.models.longcat_video_avatar.evidence_schema import PHASES
+from rl_engine.validation.models.longcat_video_avatar.fixture_comparators import measure_fixture
+from rl_engine.validation.models.longcat_video_avatar.strict_profile import (
+    StrictProfileError,
+    current_profile_id,
+    strict_environment,
+)
+from rl_engine.validation.models.longcat_video_avatar.threshold_registry import (
+    RunTensor,
+    approve,
+    grade,
+    load_registry,
+)
+
+BF16 = torch.bfloat16
+URL = "https://github.com/RL-Align/RL-Kernel/pull/1500#pullrequestreview-1"
+CASE = dict(prompt="hello world", fixture_version="small.v1", depth=2, blocks=[0, 1])
+CASE |= dict(num_frames=5, max_sequence_length=16)
+
+
+def refused(match):
+    return pytest.raises(ValueError, match=match)
+
+
+# --- CPU -----------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def weights(tmp_path, monkeypatch):
+    """Two small snapshots and one checkout, with pins that fit them."""
+    root, pins = tmp_path / "weights", {"avatar": {}, "video": {}}
+    layout = hashlib.sha256(b'{"x":["F32",[2]]}').hexdigest()
+    for snapshot, name in (
+        ("avatar", "base_model/a.safetensors"),
+        ("avatar", "loraA/lora.safetensors"),
+        ("avatar", "loraB/lora.safetensors"),
+        ("avatar", "whisper-large-v3/a.safetensors"),
+        ("avatar", "scheduler/a.safetensors"),
+        ("video", "text_encoder/a.safetensors"),
+        ("video", "tokenizer/a.safetensors"),
+        ("video", "vae/a.safetensors"),
+    ):
+        path = root / runner.SNAPSHOTS[snapshot] / name
+        path.parent.mkdir(parents=True)
+        save_file({"x": torch.tensor([1.0, len(str(path))]) * len(pins["avatar"])}, path)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        pins[snapshot][name] = {"sha256": digest, "layout_sha256": layout}
+    for snapshot, files in pins.items():
+        monkeypatch.setitem(CHECKPOINT[snapshot], "files", files)
+    code = tmp_path / "longcat_video"
+    (code / "modules").mkdir(parents=True)
+    (code / "modules/a.py").write_text("a = 1\n")
+    (code / "b.py").write_text("b = 1\n")
+    lines = "".join(
+        f"{hashlib.sha256((code / name).read_bytes()).hexdigest()}  {name}\n"
+        for name in ("b.py", "modules/a.py")
+    )
+    monkeypatch.setattr(runner, "CODE_SHA256", hashlib.sha256(lines.encode()).hexdigest())
+    monkeypatch.setattr(runner, "_code_root", lambda: code)
+
+    def build(*args):
+        raise RuntimeError("loading starts")
+
+    monkeypatch.setattr(runner, "_build_dit", build)
+    return root, code
+
+
+def test_wrong_weights_stop_before_loading(weights):
+    root, code = weights
+    avatar = root / runner.SNAPSHOTS["avatar"]
+    loaders = (runner.load_pipeline, lambda path: runner.load_dit(path, "cpu"))
+
+    def stops(message, loaders=loaders, error=ValueError):
+        for load in loaders:
+            with pytest.raises(error, match=message):
+                load(root)
+
+    stops("loading starts", error=RuntimeError)
+    path = avatar / "base_model/a.safetensors"
+    data = path.read_bytes()
+    path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    stops("base_model/a.safetensors: SHA-256 mismatch")
+    path.unlink()
+    stops("base_model", error=FileNotFoundError)
+    path.write_bytes(data)
+    first, second = (avatar / f"{name}/lora.safetensors" for name in ("loraA", "loraB"))
+    a, b = first.read_bytes(), second.read_bytes()
+    first.write_bytes(b)
+    second.write_bytes(a)
+    stops("loraA/lora.safetensors: SHA-256 mismatch")
+    first.write_bytes(a)
+    stops("loraB/lora.safetensors: SHA-256 mismatch")
+    second.write_bytes(b)
+    stops("loading starts", error=RuntimeError)
+    vae = root / runner.SNAPSHOTS["video"] / "vae/a.safetensors"
+    vae.write_bytes(a)
+    stops("vae/a.safetensors: SHA-256 mismatch", loaders[:1])
+    for path, text in ((code / "b.py", "b = 2\n"), (code / "c.py", "")):
+        old = path.read_text() if path.exists() else None
+        path.write_text(text)
+        stops("is not LongCat-Video 58eb336e")
+        path.unlink() if old is None else path.write_text(old)
+    stops("loading starts", loaders[1:], error=RuntimeError)
+
+
+def test_active_adapter_reads_the_network(build_dit):
+    dit = build_dit(2)
+    with refused("the enabled adapters are"):
+        runner.active_adapter(dit)
+    dit.enable_lora_mix("dmd", "opsd", mix_alpha=1.0, mix_steps=4)
+    for step in (0, 3, 4, 7, 3):
+        dit.set_lora_mix_step(step)
+        assert runner.active_adapter(dit) == PHASES[step]
+    dmd, opsd = dit.lora_dict["dmd"], dit.lora_dict["opsd"]
+    dit.set_lora_mix_step(0)
+    dit.lora_dict["opsd"].set_use_lora(True)
+    with refused("opsd has the multiplier 0.0"):
+        runner.active_adapter(dit)
+    opsd.set_multiplier(1.0)
+    with refused(r"got \['dmd', 'opsd'\]"):
+        runner.active_adapter(dit)
+    for network in (dmd, opsd):
+        network.set_multiplier(0.0)
+        network.set_use_lora(False)
+    with refused(r"got \[\]"):
+        runner.active_adapter(dit)
+    for network, layer in ((dmd, 1), (opsd, 0)):
+        dit._lora_mix_active = None
+        dit.set_lora_mix_step(0)
+        network.loras[layer].set_use_lora(network is opsd)
+        with refused("layers of .* differ"):
+            runner.active_adapter(dit)
+    dit.enable_lora_mix("dmd", "opsd", mix_alpha=0.5, mix_steps=4)
+    with refused("multiplier 0.5"):
+        runner.active_adapter(dit)
+    dit.disable_all_loras()
+    with refused("the enabled adapters are"):
+        runner.active_adapter(dit)
+
+
+def test_fp32_run_needs_rounded_values(build_dit):
+    def widen(dit, order):
+        for step in order:
+            dit.float() if step == "widen" else dit.enable_lora_mix("dmd", "opsd", 1.0, 4)
+        return runner.weights_of(dit)
+
+    weights = widen(build_dit(2), ("round", "widen", "round"))
+    assert {x.dtype for x in weights.values()} == {torch.float32}
+    assert sum("lora_down" in name for name in weights) == 4
+    runner.require_rounded(weights)
+    with refused("dmd.*lora.* was not rounded to BF16"):
+        runner.require_rounded(widen(build_dit(2), ("widen", "round")))
+    times = torch.tensor([[0.0, 954.49]])
+    runner.require_rounded({"timestep": times.to(BF16).float(), "num_cond_latents": 1})
+    with refused("timestep was not rounded"):
+        runner.require_rounded({"timestep": times})
+    weights["dit.blocks.1.attn.qkv.weight"].data[0, 0] += 1e-4
+    with refused("blocks.1.attn.qkv.weight was not rounded"):
+        runner.require_rounded(weights)
+
+
+def test_other_arguments_keep_their_defaults(build_dit):
+    dit, x = build_dit(1), torch.zeros(1)
+    given = dict.fromkeys(fixtures.DIT_LAYOUTS, x)
+    assert runner.read_call(dit.forward, (), given, runner.DIT_ARGUMENTS) == given
+    for name, value in (("skip_crs_attn", True), ("ref_target_masks", x), ("num_ref_latents", 0)):
+        with refused(f"argument {name} is"):
+            runner.read_call(dit.forward, (), {**given, name: value}, runner.DIT_ARGUMENTS)
+    block, names = dit.blocks[0], runner.BLOCK_ARGUMENTS
+    args = ("x", "y", "t", [3], (2, 1, 1), 1, False, None, False, None, "audio", None, None)
+    found = runner.read_call(block.forward, args, {}, names)
+    assert found == dict(
+        x="x",
+        text="y",
+        timestep="t",
+        audio="audio",
+        num_cond_latents=1,
+        latent_shape=(2, 1, 1),
+        y_seqlen=[3],
+    )
+    with refused("argument return_kv is True"):
+        runner.read_call(block.forward, (*args[:6], True, *args[7:]), {}, names)
+
+
+def test_waveform_has_the_length_of_the_demo(tmp_path):
+    soundfile = pytest.importorskip("soundfile")
+    source = {"path": "a", "sha256": "a" * 64}
+    case = fixtures.FixtureCase(seed=17, image=source, waveform=source, **CASE)
+    path, wave = tmp_path / "a.wav", torch.linspace(-0.5, 0.5, 19200).numpy()  # 5 frames and 1 s
+    soundfile.write(path, wave, 16000, subtype="FLOAT")
+    assert (runner._read_waveform(path, case) == wave).all()
+    for samples, rate in ((wave[1:], 16000), (wave, 24000), (wave.reshape(-1, 2), 16000)):
+        soundfile.write(path, samples, rate, subtype="FLOAT")
+        with refused("expected 19200 mono samples at 16 kHz"):
+            runner._read_waveform(path, case)
+
+
+# --- CUDA ----------------------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def profile_id():
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if os.environ.get("CUBLAS_WORKSPACE_CONFIG") != ":4096:8":  # cuBLAS has read it by now
+        pytest.skip("start pytest with CUBLAS_WORKSPACE_CONFIG=:4096:8")
+    for name in ("flash_attn", "longcat_video", "soundfile"):
+        pytest.importorskip(name)
+    try:
+        return current_profile_id()
+    except StrictProfileError as error:
+        pytest.skip(str(error))
+
+
+@pytest.fixture(scope="module")
+def made(profile_id, build_pipeline, tmp_path_factory):
+    """Every stage for all three seeds, by the command line. Only the loading is replaced."""
+    import numpy as np
+    import soundfile
+    from PIL import Image
+
+    root = tmp_path_factory.mktemp("small")
+    pipe, profile = build_pipeline(depth=2)
+    profile = runner.capture_profile(pipe, profile.checkpoint_sha256)
+
+    def load_dit(weights, device):
+        dit = pipe.dit.to(device, BF16)  # lossless: every value is a BF16 value
+        dit.enable_lora_mix("dmd", "opsd", mix_alpha=1.0, mix_steps=4)
+        return dit
+
+    (root / "sources").mkdir()
+    pixels = np.random.default_rng(17).integers(0, 256, (480, 832, 3), dtype=np.uint8)
+    Image.fromarray(pixels).save(root / "sources/image.png")
+    wave = np.sin(np.arange(19200) * 0.09).astype("float32") * 0.2
+    soundfile.write(root / "sources/speech.wav", wave, 16000, subtype="FLOAT")
+    case = dict(CASE)
+    for name, file in (("image", "sources/image.png"), ("waveform", "sources/speech.wav")):
+        digest = hashlib.sha256((root / file).read_bytes()).hexdigest()
+        case[name] = {"path": file, "sha256": digest}
+    (root / "case.json").write_text(json.dumps(case))
+    where = [
+        "--weights",
+        "unused",
+        "--case",
+        str(root / "case.json"),
+        "--output",
+        str(root / "out"),
+    ]
+    where += ["--min-free-gib", "1"]
+
+    def needs_no_card(*args):
+        raise AssertionError("a CPU stage used the card or the weights")
+
+    def stage(name, *args):
+        load_dit(None, "cuda")
+        fakes = dict(load_pipeline=lambda path: (pipe, profile), load_dit=load_dit)
+        if name in ("propose", "seal", "verify"):
+            fakes = dict.fromkeys((*fakes, "current_profile_id", "read_identity"), needs_no_card)
+        with patch.multiple(runner, **fakes):
+            runner.main(["--stage", name, *where, *args])
+
+    for seed in ("17", "42", "1337"):
+        stage("official", "--seed", seed)
+        if seed == "17":
+            stage("official", "--seed", seed, "--run", "b")
+        for name in ("fp32", "gradients", "propose", "seal"):
+            stage(name, "--seed", seed)
+    # Work files can go before the check of the dataset.
+    (root / "out/work").rename(root / "work")
+    stage("verify")
+    return dict(root=root, pipe=pipe, profile=profile, load=lambda: load_dit(None, "cuda"))
+
+
+@pytest.fixture(scope="module")
+def entries(made, profile_id):
+    proposed = load_registry([profile_id], made["root"] / "out/thresholds.json")
+    return [approve(e, reviewed_sha256=e.values_sha256, approval_url=URL) for e in proposed]
+
+
+def released(made, seed):
+    pins = made["root"] / "out/released_fixtures.json"
+    return fixtures.load_case(made["root"] / "out/dataset", f"ai2v-seed{seed}", pins=pins)
+
+
+def unfinished(made, tmp_path, seed, drop):
+    """A copy of the work folder without some calls."""
+    shutil.copytree(made["root"] / "work", tmp_path / "work", copy_function=os.link)
+    folder = tmp_path / f"work/ai2v-seed{seed}"
+    for path in folder.glob(f"calls/{drop}*.json"):
+        path.unlink()
+    case = fixtures.FixtureCase(**json.loads((folder / "case.json").read_text()))
+    return runner.WorkCase(tmp_path / "work", case)
+
+
+def test_small_model_end_to_end(made, entries):
+    case = released(made, 17)
+    assert len(case.runs) == 3 * (8 + 2 * 8)
+    assert {(e.stream, e.block) for e in entries} == set(case.case.streams)
+    assert len(entries) == 3 + 2 * 10 and all(len(e.inputs) == 8 for e in entries)
+    for entry in entries:
+        zero = entry.stream == "t_embedder.output"
+        assert (entry.tier == "fp32_reduction") == zero, entry.entry_id
+        print(f"{entry.stream} {entry.block}: {entry.measured_relative_l2:.2e}", end=", ")
+        print(f"repeat {entry.repeat_relative_l2:.2e}")
+    ids = [run.record.run_id for run in case.runs.values()]
+    assert len(set(ids)) == len(ids)
+    manifest = fixtures.CaseManifest(case.case, case.settings, case.trace, case.runs, case.tensors)
+    official, repeat = (case.runs[f"{run}/model/2"] for run in ("official", "repeat"))
+    content = repeat.record.to_dict()
+    del content["digest"]
+    flags = {**content["flags"], "cudnn_benchmark": True}
+    for wrong, message in (
+        (official, "have the same record"),
+        (replace(repeat, record=type(repeat.record).seal(**{**content, "flags": flags})), "flags"),
+        (replace(repeat, input_sha256=case.runs["official/model/3"].input_sha256), "other inputs"),
+    ):
+        with refused(message):
+            replace(manifest, runs={**case.runs, "repeat/model/2": wrong})
+
+
+def test_saved_inputs_reproduce_the_block(made, entries, profile_id):
+    """The official block fed from the public files, with each wrong input."""
+    case, name, step = released(made, 17), "blocks.1", 4
+    dit = made["load"]()
+    dit.set_lora_mix_step(step)
+    limits = {e.stream: e.limits for e in entries if e.block == name}
+    recorded = {s: case.run_tensor("official", s, name, step).tensor for s in fixtures.LOCAL}
+
+    def run(inputs, gradient):
+        inputs = runner._move(inputs, "cuda")
+        return runner.official_gradients(dit.blocks[1], inputs, gradient.cuda(), profile_id)[0]
+
+    def distances(outputs):
+        assert outputs.keys() == recorded.keys()
+        found = {}
+        for stream, value in outputs.items():
+            metrics = measure_fixture(value, recorded[stream], stream=stream, boundary="4")
+            found[stream] = metrics.within_limits(replace(limits[stream], approved=True))
+        return found
+
+    inputs, gradient = case.block_inputs(name, step), case.output_gradient(name)
+    outputs = run(inputs, gradient)
+    assert torch.equal(outputs["local.block.output"], recorded["local.block.output"])
+    same = case.run_tensor("official", "block.output", name, step).tensor
+    assert torch.equal(same, recorded["local.block.output"])
+    assert all(distances(outputs).values())
+    for wrong in (case.block_inputs(name, 3), case.block_inputs("blocks.0", step)):
+        for role in ("x", "timestep"):
+            if torch.equal(wrong[role], inputs[role]):
+                continue
+            assert not distances(run({**inputs, role: wrong[role]}, gradient))["local.block.output"]
+    second = runner.make_output_gradient(5, gradient.shape)
+    found = distances(run(inputs, second))
+    assert found.pop("local.block.output") and not any(found.values())
+    layer = dit.lora_dict["opsd"].loras[0].lora_up.weight.requires_grad_()  # as row 27 will ask
+    arguments = (runner._move(inputs, "cuda"), gradient.cuda(), profile_id)
+    index = int("blocks___lorahyphen___1" in dit.lora_dict["opsd"].loras[0].lora_name)
+    grads, _ = runner.official_gradients(dit.blocks[index], *arguments, {"up": layer})
+    assert grads.keys() == {*recorded, "grad.up"} and grads["grad.up"].any()
+    layer.requires_grad_(False)
+    with refused("a parameter is named as an input"):
+        runner.official_gradients(dit.blocks[1], *arguments, {"x": layer})
+
+
+def test_held_out_seed_in_the_strict_environment(made, entries, profile_id):
+    """The official code with strict flags stands in for the native run of a later row."""
+    case, dit = released(made, 42), made["load"]()
+    passed = 0
+    where = dict(profile_id=profile_id, fixture_version="small.v1")
+
+    def call(step, phase_step, part, **changes):
+        dit.set_lora_mix_step(phase_step)
+        adapter = runner.active_adapter(dit)
+        with strict_environment(profile_id), torch.no_grad():
+            if part == "model":
+                inputs, layouts = case.dit_inputs(step) | changes, fixtures.DIT_LAYOUTS
+                digest = fixtures.input_sha256(inputs, layouts, adapter)
+                wide = runner._move(inputs, "cuda")
+                outputs = runner.record_dit(dit, (0, 1), profile_id, lambda: dit(**wide))[1]
+                return outputs, digest
+            inputs, gradient = case.block_inputs(part, step) | changes, case.output_gradient(part)
+            whole = {**inputs, "output_gradient": gradient}
+            digest = fixtures.input_sha256(whole, fixtures.BLOCK_LAYOUTS, adapter)
+            arguments = runner._move(inputs, "cuda"), gradient.cuda(), profile_id
+            outputs, _ = runner.official_gradients(dit.blocks[int(part[-1])], *arguments)
+            return {(stream, part): x for stream, x in outputs.items()}, digest
+
+    def verdict(value, digest, name, step):
+        official = case.run_tensor("official", *name, step)
+        fp32 = (
+            case.run_tensor("fp32", *name, step)
+            if f"fp32/{'/'.join(name)}/{step}" in case.tensors
+            else None
+        )
+        native = RunTensor(value, "native", "ai2v-seed42", digest)
+        stream, block = name
+        return grade(
+            entries,
+            native,
+            official,
+            stream=stream,
+            block=block,
+            boundary=f"step{step}",
+            fp32=fp32,
+            **where,
+        )
+
+    for step in fixtures.SWITCH:
+        for part in ("model", "blocks.0", "blocks.1"):
+            outputs, digest = call(step, step, part)
+            for name, value in outputs.items():
+                assert verdict(value, digest, name, step), name
+                passed += 1
+                for factor in (0, 0.5, 1.1):
+                    wrong = (value.float() * factor).to(value.dtype)
+                    assert not verdict(wrong, digest, name, step), (name, factor)
+            other, wrong_digest = call(step, 7 - step, part)  # the other adapter
+            name = ("prediction", "model") if part == "model" else ("local.block.output", part)
+            with refused("differ in input_sha256"):
+                verdict(other[name], wrong_digest, name, step)
+            assert not verdict(other[name], digest, name, step), "the other adapter passes"
+    # Height and width swapped can stay within the limits, so only the digest can refuse it.
+    shape = case.settings["block"]["latent_shape"]
+    changed, digest = call(3, 3, "blocks.0", latent_shape=(shape[0], shape[2], shape[1]))
+    with refused("differ in input_sha256"):
+        verdict(changed["grad.x", "blocks.0"], digest, ("grad.x", "blocks.0"), 3)
+    assert passed == 2 * len(entries)
+    print(f"{passed} comparisons on seed 42 passed")
+
+
+@pytest.mark.parametrize(
+    "mistake, message",
+    [
+        ("none", None),
+        ("inputs in BF16", "got .'bfloat16'. inside the FP32 run"),
+        ("PyTorch attention", "needs fp32_attention"),
+        ("adapters not rounded", "lora_up.weight was not rounded"),
+        ("adapters at step 0", "step 4 with dmd: not the call of the official run"),
+    ],
+)
+def test_wrong_fp32_run(made, tmp_path, mistake, message):
+    work = unfinished(made, tmp_path, 1337, "fp32-model")
+    dit = made["load"]()
+    select, move, scope = dit.set_lora_mix_step, runner._move, nullcontext()
+    if mistake == "inputs in BF16":
+        scope = patch.object(runner, "_move", lambda inputs, device, dtype: move(inputs, device))
+    elif mistake == "PyTorch attention":
+
+        def attention(q, k, v, **unused):
+            q, k, v = (x.transpose(1, 2) for x in (q, k, v))
+            return torch.nn.functional.scaled_dot_product_attention(q, k, v).transpose(1, 2)
+
+        scope = patch.object(runner, "fp32_attention", attention)
+    elif mistake == "adapters at step 0":
+        scope = patch.object(dit, "set_lora_mix_step", lambda step: select(0))
+    elif mistake == "adapters not rounded":
+        dit.float()
+        dit.enable_lora_mix("dmd", "opsd", mix_alpha=1.0, mix_steps=4)
+        dit.lora_dict["opsd"].loras[0].lora_up.weight.data += 1e-4
+    try:
+        with scope, refused(message) if message else nullcontext():
+            runner.run_fp32(lambda: dit, work)
+        assert message or fixtures.expected_runs(work.case) <= work.runs.keys()
+    finally:
+        made["load"]()
+
+
+def test_second_run_with_other_inputs(made, tmp_path, capsys):
+    """From the first other input on, the second run starts from the recorded ones."""
+    work, dit, count = unfinished(made, tmp_path, 17, "repeat-model"), made["load"](), []
+    pipeline = made["pipe"], made["profile"]
+
+    def must_not_load():
+        raise AssertionError("loaded the weights before the check")
+
+    def disturb(module, args, result):
+        count.append(None)
+        return result + 0.25 if len(count) == 3 else None
+
+    with dit.register_forward_hook(disturb):
+        runner.run_official(lambda: pipeline, work, "repeat")
+    assert "in ['steps'], DiT inputs at steps [3, 4, 5, 6, 7]" in capsys.readouterr().out
+    assert fixtures.expected_runs(work.case) <= work.runs.keys()
+    fixtures.check_runs(work.runs, 2)
+    with refused("is held out and needs no second run"):
+        other = unfinished(made, tmp_path / "b", 42, "none")
+        runner.run_official(must_not_load, other, "repeat")
+    with refused("has its official run"):
+        runner.run_official(must_not_load, work, "official")
+    work.trace = None
+    with refused("holds an unfinished official run"):
+        runner.run_official(must_not_load, work, "official")
+
+
+def test_loudness_norm_is_refused(made, tmp_path):
+    pipe = made["pipe"]
+    made["load"]()
+    shutil.copytree(made["root"] / "sources", tmp_path / "sources")
+    work = runner.WorkCase(tmp_path, released(made, 17).case)
+    speech = pipe.get_audio_embedding_whisper
+
+    def loud(*args, **kwargs):
+        return speech(*args, **{**kwargs, "use_loudness_norm": True})  # the pinned default
+
+    with patch.object(pipe, "get_audio_embedding_whisper", loud):
+        with refused("without loudness normalization"):
+            runner.run_official(lambda: (pipe, made["profile"]), work, "official")
+    assert not work.runs
+    for stage in (runner.run_fp32, runner.run_gradients):
+        with refused("run --stage official --run a"):
+            stage(None, work)
