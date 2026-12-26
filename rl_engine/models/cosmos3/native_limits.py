@@ -19,11 +19,11 @@ def measure_errors(actual: torch.Tensor, reference: torch.Tensor) -> tuple[float
         raise ValueError(f"shape {tuple(actual.shape)}, reference {tuple(reference.shape)}")
     reference = reference.double()
     difference = actual - reference
-    if not reference.any():
+    norm = reference.norm()
+    if not norm:
         # Only another zero tensor matches.
         error = float("inf") if difference.any() else 0.0
         return error, error
-    norm = reference.norm()
     rms = norm / reference.numel() ** 0.5
     return (difference.norm() / norm).item(), (difference.abs().max() / rms).item()
 
@@ -54,9 +54,9 @@ def observe_kernels(run: Callable[[], object]) -> set[str]:
         run()
     prefix = "aten::_scaled_dot_product_"
     return {
-        event.key.removeprefix(prefix)
-        for event in events.key_averages()
-        if event.key.startswith(prefix) and not event.key.endswith("_backward")
+        event.name.removeprefix(prefix)
+        for event in events.events()
+        if event.name.startswith(prefix) and not event.name.endswith("_backward")
     }
 
 

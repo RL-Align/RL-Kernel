@@ -19,9 +19,9 @@ python -m tools.validation.models.cosmos3_layer_calibration time ROOT FOLDER
 ```
 
 On another GPU model, take `*-inputs.safetensors` and `adapter.safetensors` from
-[the dataset](https://huggingface.co/datasets/abinzzz/cosmos3-edge-native-reference/tree/4d0199d90e24ce14f944f52821e694fb83288097)
+[the dataset](https://huggingface.co/datasets/abinzzz/cosmos3-edge-native-reference/tree/6c129752d9ed3b59eb333206eaafc73b09cfdc2a)
 and repeat only `run`. It writes `limits.json` for that GPU. Do not record the inputs again: limits
-of the gradients differed by up to a factor of 2.2 between three recordings, and by less than 0.1 %
+of the gradients differed by up to a factor of 2.2 between four recordings, and by less than 0.1 %
 between two runs on the same inputs.
 
 ## Native runs
@@ -51,7 +51,9 @@ steps, three for each prompt.
 Each operator of the engine also ran on the inputs that it has in the trainer, for prompt 0 at
 timestep 900, in both guidance branches and all layers. Both sides calculate the rotary tables in
 FP32 and round them to BF16, the engine one for the text and one for the image, the trainer one for
-both. The tables, all operators and the guidance have equal bits, except:
+both. The tables, all operators, the prediction of each branch and the guidance have equal bits, except
+for the two groups below. The last sum and norm of the text are left out, since the velocity does not
+use them.
 
 | Operator | Rollout | Trainer | Largest relative L2 |
 | --- | --- | --- | ---: |
@@ -65,7 +67,7 @@ Splitting the operations of one side so that both round at the same points is th
 
 **Repeat.** A second run gives equal bits for all velocities. The gradients do not repeat: the
 backward of the flash kernel changes the gradient of Q between two equal calls. After one trained
-step, 218 of 224 LoRA gradients differ, by up to 2.5 % in relative L2. The math kernel repeats.
+step, 218 of 224 LoRA gradients differ, by up to 2.3 % in relative L2. The math kernel repeats.
 
 ## Timing protocol
 
@@ -75,11 +77,11 @@ ratio of medians within one job.
 
 | Arm | Median | Peak memory above the start |
 | --- | ---: | ---: |
-| Rollout step | 46.99 ms | 0.014 GiB |
-| Rollout step, aligned | 49.74 ms, 1.06 × | 0.014 GiB |
-| Rollout step that fills the text cache | 83.82 ms | 0.022 GiB |
-| Forward and backward of one trained step, with gradient checkpointing | 430.41 ms | 0.266 GiB |
-| Optimizer step on the adapter | 4.04 ms | 0.287 GiB |
+| Rollout step | 46.52 ms | 0.014 GiB |
+| Rollout step, aligned | 48.79 ms, 1.05 × | 0.014 GiB |
+| Rollout step that fills the text cache | 83.18 ms | 0.019 GiB |
+| Forward and backward of one trained step, with gradient checkpointing | 428.99 ms | 0.170 GiB |
+| Optimizer step on the adapter | 4.01 ms | 0.287 GiB |
 
 The layer alone, forward and backward, takes 4.0 to 7.2 ms. The value is stable within a process and
 changes between processes, so time a strict layer in the same process as the native one.
@@ -94,8 +96,9 @@ the flash kernel, and FP32, which that kernel does not support, with the memory-
 | Tensors | Relative L2 limits |
 | --- | ---: |
 | 32 boundaries and outputs of the layer | 0.0021 to 0.0135 |
-| 21 gradients | 0.0042 to 0.0508 |
+| 21 gradients | 0.0041 to 0.0653 |
 | Guided velocity, without and with LoRA | 0.1260, 0.1271 |
 
-FP32 runs with the BF16 weight values, layer inputs, rotary table and output gradient. The FP32
-velocity starts from the unrounded latent. None of the limits is invalid.
+The FP32 layer runs with the BF16 weight values, inputs, rotary table and output gradient. The FP32
+velocity has the same weight values, but starts from the unrounded latent and keeps its rotary table
+in FP32. None of the limits is invalid.

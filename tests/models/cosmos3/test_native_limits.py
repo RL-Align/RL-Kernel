@@ -45,9 +45,9 @@ def test_maxima():
 
 def test_invalid_threshold():
     """Twice a relative error of 0.5 is 1, which is not a limit."""
-    bf16 = {"x": ZEROS, "y": REFERENCE + 0.5, "z": ZEROS}
-    fp32 = {"x": ZEROS, "y": REFERENCE, "z": ZEROS}
-    assert calibrate([(bf16, fp32)]) == ({"x": (0, 0), "z": (0, 0)}, {"y": (0.5, 0.5)})
+    wrong = REFERENCE + 0.5
+    runs = [({"x": wrong, "y": ZEROS, "z": wrong}, {"x": REFERENCE, "y": ZEROS, "z": REFERENCE})]
+    assert calibrate(runs) == ({"y": (0, 0)}, {"x": (0.5, 0.5), "z": (0.5, 0.5)})
 
 
 def test_nan_error():

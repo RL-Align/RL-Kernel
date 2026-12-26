@@ -100,13 +100,12 @@ def trainer_velocity(
 
 
 def step_log_prob(
-    velocity: torch.Tensor, latent: torch.Tensor, next_sample: torch.Tensor, step: int
+    velocity: torch.Tensor, latent: torch.Tensor, next_sample: torch.Tensor, timestep: torch.Tensor
 ) -> torch.Tensor:
-    scheduler, timesteps = make_scheduler()
-    return scheduler.sample_previous_step(
+    return make_scheduler()[0].sample_previous_step(
         sample=latent,
         model_output=velocity,
-        timestep=timesteps[step : step + 1],
+        timestep=timestep[None],
         prev_sample=next_sample,
         noise_level=EDGE_T2I["noise_level"],
         sde_type=EDGE_T2I["sde_type"],
@@ -126,11 +125,11 @@ def record_boundaries(layer: torch.nn.Module) -> Iterator[dict[str, torch.Tensor
 
         return hook
 
-    attention, rotated = native.dispatch_attention_fn, []
+    dispatch, rotated = native.dispatch_attention_fn, []
 
     def record_attention(query: torch.Tensor, key: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         rotated.extend((query, key))
-        return attention(query, key, *args, **kwargs)
+        return dispatch(query, key, *args, **kwargs)
 
     with ExitStack() as hooks, patch.object(native, "dispatch_attention_fn", record_attention):
         for name, module in layer.named_modules():
@@ -164,7 +163,9 @@ def differentiate(layer: torch.nn.Module, inputs: dict[str, torch.Tensor]) -> di
 
 def record_input(model: Any, rollout: dict[str, torch.Tensor], prompt: int, step: int) -> dict:
     """What the layer gets for the prompt, and the gradient of the log-probability at its output."""
-    latent = rollout[f"latent.{prompt}.{step}"].cuda()
+    latent, next_sample, timestep = (
+        rollout[f"{name}.{prompt}.{step}"].cuda() for name in ("latent", "next", "timestep")
+    )
     recorded: dict[str, torch.Tensor] = {}
     outputs = []
 
@@ -181,10 +182,10 @@ def record_input(model: Any, rollout: dict[str, torch.Tensor], prompt: int, step
 
     layer = model.layers[LAYER]
     hooks = layer.register_forward_pre_hook(start), layer.register_forward_hook(on_output)
-    velocity = trainer_velocity(model, latent, make_scheduler()[1][step], prompt)
-    log_prob = step_log_prob(velocity, latent, rollout[f"next.{prompt}.{step}"].cuda(), step)
+    velocity = trainer_velocity(model, latent, timestep, prompt)
+    log_prob = step_log_prob(velocity, latent, next_sample, timestep)
     recorded |= zip(("grad_und", "grad_gen"), torch.autograd.grad(log_prob.sum(), outputs))
-    recorded |= {"latent": latent, "prompt": torch.tensor(prompt), "step": torch.tensor(step)}
+    recorded |= {"latent": latent, "timestep": timestep, "prompt": torch.tensor(prompt)}
     return {name: value.detach().cpu().contiguous() for name, value in recorded.items()}
 
 
@@ -203,7 +204,6 @@ def record_inputs(root: Path, folder: Path) -> None:
 def run_precision(root: Path, paths: list[Path], dtype: str) -> tuple[list[dict], dict[str, str]]:
     """The tensors of each input, and the attention kernels."""
     model = load_trainer(root, getattr(torch, dtype))
-    timesteps = make_scheduler()[1]
     results: dict[Path, dict[str, torch.Tensor]] = defaultdict(dict)
 
     def run_boundaries(path: Path) -> None:
@@ -213,10 +213,11 @@ def run_precision(root: Path, paths: list[Path], dtype: str) -> tuple[list[dict]
         results[path] |= {name: value.detach().cpu() for name, value in tensors.items()}
 
     def run_velocity(path: Path, arm: str) -> None:
-        inputs = load_file(path)
-        timestep, prompt = timesteps[inputs["step"]], int(inputs["prompt"])
+        inputs = load_file(path, device="cuda")
         with torch.no_grad():
-            velocity = trainer_velocity(model, inputs["latent"].cuda(), timestep, prompt)
+            velocity = trainer_velocity(
+                model, inputs["latent"], inputs["timestep"], int(inputs["prompt"])
+            )
         results[path][f"velocity.{arm}"] = velocity.cpu()
 
     observed = [
@@ -273,7 +274,8 @@ def benchmark(root: Path, folder: Path) -> None:
     elapsed = [
         value for _ in range(3) for value in measure_steps(lambda: differentiate(layer, inputs))
     ]
-    gpu = " ".join(gpu_names().values())
+    kernels = observe_kernels(lambda: differentiate(layer, inputs))
+    gpu = " ".join([*gpu_names().values(), *kernels])
     print(f"{gpu}: forward and backward of layer {LAYER} take {median(elapsed):.2f} ms")
 
 

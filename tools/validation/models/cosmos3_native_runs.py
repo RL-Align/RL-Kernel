@@ -26,6 +26,7 @@ import torch
 import vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 as engine
 import vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_edge as edge_engine
 from safetensors.torch import save_file
+from verl_omni.pipelines.cosmos3_flow_grpo.diffusers_training_adapter import _extract_vision_sample
 from verl_omni.pipelines.cosmos3_flow_grpo.vllm_omni_rollout_adapter import _select_sde_steps
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.forward_context import set_forward_context
@@ -164,8 +165,11 @@ def compare_rollouts(pipe: Any, trainer: Any) -> tuple[dict, dict[str, torch.Ten
                 next_sample = trajectory["all_next_latents"][:, index]
                 recorded[f"latent.{prompt}.{step}"] = trajectory["trajectory_latents"][:, index]
                 recorded[f"next.{prompt}.{step}"] = next_sample
+                recorded[f"timestep.{prompt}.{step}"] = trajectory["trajectory_timesteps"][0, index]
                 rollout = trajectory["trajectory_log_probs"][:, index]
-                replay_log_prob = step_log_prob(replayed, latent, next_sample.cuda(), step).cpu()
+                replay_log_prob = step_log_prob(
+                    replayed, latent, next_sample.cuda(), timesteps[step]
+                ).cpu()
                 row["log_prob_difference"] = (rollout - replay_log_prob).abs().item()
                 row["log_prob_equal"] = bits_equal(rollout, replay_log_prob)
             rows.append(row)
@@ -188,7 +192,7 @@ def repeat_gradients(
 
     def differentiate() -> None:
         velocity = trainer_velocity(trainer, latent, timestep, 0)
-        log_prob = step_log_prob(velocity, latent, next_sample, 3)
+        log_prob = step_log_prob(velocity, latent, next_sample, timestep)
         found.append(torch.autograd.grad(log_prob.sum(), factors))
 
     for _ in range(2):
@@ -282,6 +286,17 @@ def compare_operators(
     def compare_image(*args: torch.Tensor) -> tuple:
         return tuple(map(compare, ("query_gen", "key_gen"), rotate(*args)))
 
+    predict = pipe._predict_noise_via_pp_driver
+
+    def compare_prediction(**kwargs: Any) -> torch.Tensor:
+        return compare("prediction", predict(**kwargs))
+
+    def record_prediction(module: torch.nn.Module, args: tuple, output: Any) -> None:
+        # Both sides combine the branches in FP32.
+        values["prediction"].append(_extract_vision_sample(output).float())
+
+    hooks.append(trainer.register_forward_hook(record_prediction))
+
     def run_trainer() -> None:
         values["velocity"].append(trainer_velocity(trainer, latent, timestep, 0))
 
@@ -295,6 +310,7 @@ def compare_operators(
         patch.object(torch.nn.functional, "rms_norm", compare_norm),
         patch.object(edge_engine, "_apply_rotary_pos_emb", compare_text),
         patch.object(engine, "_apply_rotary_pos_emb", compare_image),
+        patch.object(pipe, "_predict_noise_via_pp_driver", compare_prediction),
     ):
         observed["rollout"] = observe_kernels(run_engine)
     check_kernels(attention, observed)
@@ -329,10 +345,15 @@ def align_engine(pipe: Any, trainer: Any) -> Iterator[None]:
             del module.forward
 
 
-def time_steps(pipe: Any, trainer: Any, latent: torch.Tensor, next_sample: torch.Tensor) -> dict:
+def time_steps(
+    pipe: Any,
+    trainer: Any,
+    latent: torch.Tensor,
+    next_sample: torch.Tensor,
+    attention: dict[str, str],
+) -> dict:
     """Three alternating rounds with LoRA on. A step has both guidance branches."""
-    step = 3
-    timestep = make_scheduler()[1][step]
+    timestep = make_scheduler()[1][3]
     inputs = rollout_inputs(0) | {"full_latents": latent, "timestep": timestep}
     factors = [value for name, value in trainer.named_parameters() if ".lora_" in name]
     optimizer = torch.optim.AdamW(factors, lr=0.0)
@@ -343,11 +364,13 @@ def time_steps(pipe: Any, trainer: Any, latent: torch.Tensor, next_sample: torch
 
     def run_training() -> None:
         velocity = trainer_velocity(trainer, latent, timestep, 0)
-        step_log_prob(velocity, latent, next_sample, step).sum().backward()
+        step_log_prob(velocity, latent, next_sample, timestep).sum().backward()
 
     elapsed, memory = defaultdict(list), defaultdict(float)
 
-    def measure(name: str, run: Callable[[], object]) -> None:
+    def measure(name: str, run: Callable[[], object], side: str | None = None) -> None:
+        if side:
+            check_kernels(attention, {side: observe_kernels(run)})
         torch.cuda.reset_peak_memory_stats()
         baseline = torch.cuda.memory_allocated()
         elapsed[name] += measure_steps(run)
@@ -357,11 +380,11 @@ def time_steps(pipe: Any, trainer: Any, latent: torch.Tensor, next_sample: torch
     trainer.enable_gradient_checkpointing()
     caches = dict(zip(NO_CACHES, run_rollout(NO_CACHES)[1:]))
     for _ in range(3):
-        measure("rollout", lambda: run_rollout(caches))
+        measure("rollout", lambda: run_rollout(caches), "rollout")
         with align_engine(pipe, trainer):
-            measure("rollout_aligned", lambda: run_rollout(caches))
-        measure("rollout_cache_fill", lambda: run_rollout(NO_CACHES))
-        measure("train", run_training)
+            measure("rollout_aligned", lambda: run_rollout(caches), "rollout")
+        measure("rollout_cache_fill", lambda: run_rollout(NO_CACHES), "rollout")
+        measure("train", run_training, "trainer")
         measure("optimizer", optimizer.step)
     trainer.disable_gradient_checkpointing()
     return {
@@ -423,7 +446,8 @@ def main() -> None:
         report["lora_gradient_repeat"] = repeat_gradients(
             trainer, latent, next_sample, report["lora"]["attention"]
         )
-        report["timing"] = protocol | {"steps": time_steps(pipe, trainer, latent, next_sample)}
+        steps = time_steps(pipe, trainer, latent, next_sample, report["lora"]["attention"])
+        report["timing"] = protocol | {"steps": steps}
     (args.folder / "native_runs.json").write_text(json.dumps(report, indent=1) + "\n")
 
 
