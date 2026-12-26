@@ -74,8 +74,10 @@ def reference_images(fixture: dict[str, Any]) -> list[np.ndarray]:
     """Return the reference images of a VACE fixture as ``uint8`` RGB, ``[height, width, 3]``.
 
     They have the size of the video, so the pipelines neither resize nor pad them. The pipelines
-    put each image before the ones already there: the last image is latent frame 0. Pass
-    ``images or None``, because Diffusers fails on an empty list.
+    put each image before the ones already there: the last image is latent frame 0.
+
+    Convert each image with ``PIL.Image.fromarray``, and pass ``None`` instead of an empty list.
+    Diffusers rejects arrays and empty lists; vLLM-Omni takes arrays, but does not scale them.
 
     They serve numerical tests only: a row that measures a reward needs real images.
     """
