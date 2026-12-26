@@ -294,6 +294,24 @@ def test_waveform_has_the_length_of_the_demo(tmp_path):
             runner._read_waveform(path, case)
 
 
+def test_a_shared_file_is_not_overwritten(tmp_path):
+    """Equal tensors of two runs share a file. A repeat of one run alone must not change it."""
+    source = {"path": "sources/a", "sha256": "a" * 64}
+    case = fixtures.FixtureCase(17, "hello world", source, source)
+    work = runner.WorkCase(tmp_path, case)
+    first, second = (f"{run}/grad.text/blocks.0/0" for run in ("official", "repeat"))
+    for name in (first, second):
+        kept = work._store({name: (torch.zeros(1, 2, 3), "BSD")})
+        work._add(kept)
+    assert work.tensors[first].file == work.tensors[second].file
+
+    work = runner.WorkCase(tmp_path, case)
+    work._add(kept)  # the call of the first run was deleted
+    with refused(f"another run uses .*/{first}.safetensors"):
+        work._store({first: (torch.ones(1, 2, 3), "BSD")})
+    assert torch.equal(work.tensor(second), torch.zeros(1, 2, 3))
+
+
 # --- CUDA ----------------------------------------------------------------------------------------
 
 

@@ -406,9 +406,12 @@ class WorkCase(ReleasedCase):
             role = name.split("/")[1] if "/" in name else name.split(".")[0]
             record = TensorRecord.capture(tensor, layout, role=role)
             if record.sha256 not in self._files:
+                file = f"{self.case_id}/{name}.safetensors"
+                shared = file in self._files.values()
+                _require(not shared, f"another run uses {file}: delete the calls of both runs")
                 content = {"tensor": _cpu(tensor).contiguous()}
                 self._replace(f"{name}.safetensors", lambda path: save_file(content, path))
-                self._files[record.sha256] = f"{self.case_id}/{name}.safetensors"
+                self._files[record.sha256] = file
             stored[name] = StoredTensor(record, self._files[record.sha256]).to_dict()
         return stored
 
