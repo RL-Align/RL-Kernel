@@ -261,6 +261,9 @@ class FrameworkOperatorIntegration:
                 continue
             if module not in payload["installed_hooks"]:
                 missing_hooks.append(module)
+            allow_npu = module in {"ffn", "logp"} or (
+                module == "attention" and self.framework == "vllm"
+            )
             operator = payload["operators"].get(module)
             if operator is None or int(operator["call_count"]) <= 0:
                 missing_calls.append(module)
@@ -271,11 +274,9 @@ class FrameworkOperatorIntegration:
             elif _contains_triton(operator):
                 wrong_backends.append(f"{module}=triton")
             elif _runtime_platform(operator.get("provenance")) not in (
-                {"cuda", "rocm", "npu"} if module in {"ffn", "logp"} else {"cuda", "rocm"}
+                {"cuda", "rocm", "npu"} if allow_npu else {"cuda", "rocm"}
             ):
-                wrong_backends.append(
-                    f"{module}=non-cuda/rocm" + ("/npu" if module in {"ffn", "logp"} else "")
-                )
+                wrong_backends.append(f"{module}=non-cuda/rocm" + ("/npu" if allow_npu else ""))
         failures: list[str] = []
         if missing_hooks:
             failures.append("missing hooks: " + ", ".join(missing_hooks))
