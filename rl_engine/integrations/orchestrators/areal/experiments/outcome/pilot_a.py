@@ -102,12 +102,15 @@ def compare(
     candidate: matching.RunArtefacts,
     protocol: dict[str, Any],
 ) -> dict[str, Any]:
-    """Matched controls; B2's against pilot a's B0 go through the summary's exemptions."""
+    """Matched controls; pilot b's B2 against pilot a's B0 goes through the summary's exemptions.
+
+    In any other phase the arms run from one tree, so B2 gets no exemption there.
+    """
 
     result = matching.compare(
         reference, candidate, protocol=protocol, allow_revision_keys=args.allow_revision_key
     )
-    if args.arm != "B2":
+    if args.arm != "B2" or candidate.spec.get("phase") != pilot_summary.PHASE_OF_ARM["B2"]:
         return result
     problem = pilot_summary.b2_areal_problem(candidate.revisions)
     if problem:
@@ -124,20 +127,22 @@ def preflight(
 ) -> dict[str, Any]:
     run_dir = args.out / args.run_id
     root = run_dir / PREFLIGHT
-    candidate_dir = dry_run(args.arm, args.run_id, root, passthrough)
+    candidate = matching.RunArtefacts.from_dir(dry_run(args.arm, args.run_id, root, passthrough))
     if args.reference is not None:
         if not (args.reference / "run_spec.json").is_file():
             raise SystemExit(f"[pilot_a] reference {args.reference} has no run_spec.json")
         reference = matching.RunArtefacts.from_dir(args.reference, tree=args.reference_tree)
         source = "run"
     else:
-        # No B0 run yet: compare with B0's own plan from this tree and these settings.
-        phase = pilot_summary.PHASE_OF_ARM.get(args.reference_arm, "pilot_a")
+        # No B0 run yet: compare with B0's own plan from this tree and these settings. An arm in
+        # its pilot phase is compared with B0 in B0's pilot phase, any other with B0 in its own.
+        phase = candidate.spec["phase"]
+        if phase == pilot_summary.PHASE_OF_ARM.get(args.arm):
+            phase = pilot_summary.PHASE_OF_ARM.get(args.reference_arm, phase)
         planned = [*_strip(passthrough, "--phase", "--groups"), "--phase", phase]
         plan_dir = dry_run(args.reference_arm, f"{args.run_id}-ref-plan", root, planned)
         reference = matching.RunArtefacts.from_dir(plan_dir)
         source = "plan"
-    candidate = matching.RunArtefacts.from_dir(candidate_dir)
     result = compare(args, reference, candidate, protocol)
     result["reference"]["source"] = source
     result["stage"] = "preflight"

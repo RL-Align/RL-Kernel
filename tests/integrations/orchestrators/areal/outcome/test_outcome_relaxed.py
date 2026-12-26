@@ -286,6 +286,35 @@ def test_pilot_b_launches_against_the_b0_plan_and_judges_the_run(
     assert gate["expect"] == "observe"  # relaxed is never held to the zero-mismatch gate
 
 
+@pytest.mark.parametrize("arm", ["B0", "B1", "B2"])
+def test_full_comparison_arms_are_checked_against_b0_in_the_same_phase(
+    inputs, registered_preset, arm
+):
+    out, rest = inputs
+    argv = ["--arm", arm, "--run-id", "x", "--out", str(out), "--preflight-only", "--", *rest]
+    assert pilot_a.main([*argv, "--phase", "full_async"]) == 0
+    check = json.loads((out / "x" / "matching-preflight.json").read_text())
+    assert check["matched"] and check["reference"]["source"] == "plan"
+    assert "b2_expected_differences" not in check
+
+
+def test_only_pilot_b_may_run_on_another_tree_than_b0(inputs, registered_preset):
+    out, rest = inputs
+    for phase, code in (("pilot_b", 0), ("full_async", pilot_a.EXIT_NOT_MATCHED)):
+        native = "pilot_a" if phase == "pilot_b" else phase
+        b0 = out / f"b0-{phase}"
+        run_arm.main(["--arm", "B0", "--phase", native, "--run-id", b0.name, "--out", str(out),
+                      "--dry-run", *rest])  # fmt: skip
+        revisions = json.loads((b0 / "revisions.json").read_text())
+        revisions["rl_kernel"]["tree_id"] = "another tree"
+        (b0 / "revisions.json").write_text(json.dumps(revisions))
+        argv = ["--arm", "B2", "--run-id", f"b2-{phase}", "--out", str(out), "--reference",
+                str(b0), "--preflight-only", "--", *rest, "--phase", phase]  # fmt: skip
+        assert pilot_a.main(argv) == code
+        check = json.loads((out / f"b2-{phase}" / "matching-preflight.json").read_text())
+        assert check["mismatched_controls"] == ([] if code == 0 else ["software_revisions"])
+
+
 def test_run_arm_takes_b2_from_the_protocol_and_refuses_what_it_cannot_run(inputs, monkeypatch):
     out, rest = inputs
     base = ["--out", str(out), "--dry-run", *rest]
