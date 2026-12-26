@@ -109,6 +109,18 @@ B2_AMENDED_KEYS = (
     "code.software.run_arm",
 )
 B2_EXPECTED = frozenset(B2_ARM_KEYS + B2_AMENDED_KEYS)
+# AReaL is exempted by value, not by key. B2 needs the numerics-backend hook, so it runs on pilot
+# a's AReaL (2.1.1) plus RL-Align/AReaL PRs 1-3 and nothing else; any other AReaL is a mismatch.
+# Pilot a installed AReaL as a package, so its records may hold no commit.
+AREAL_KEY = "revisions.areal."
+PILOT_A_AREAL = {
+    "commit": "b7ae4034740756fbc6f97e7ac8896e8495de55d0",
+    "tree": "44174eac85b69a0313b7269856eceeb3e7d80f3c",
+}
+B2_AREAL = {
+    "commit": "ee91b91754d8eb6ca6ab1f49c35f01621d72c1ac",
+    "tree": "d6d0834f1f2558012f654728a7ace3503dbd7c71",
+}
 # Update durations are autocorrelated (they follow the output length, which drifts over tens of
 # updates), so the step-time interval resamples blocks of updates, not single updates. The seed
 # fixes the data order of both arms, so update i of one run and of the other see the same prompts
@@ -339,9 +351,31 @@ def bitwise_status(arm: str, sv: Mapping[str, Any]) -> str:
     return "bitwise unverified (no strict gate result)"
 
 
-def b2_expected(key: str, diff: Mapping[str, Any] | None = None) -> bool:
-    """Whether a matched-controls difference is one B2 may have (exact keys only)."""
+def _b2_areal_expected(leaf: str, diff: Mapping[str, Any]) -> bool:
+    """Whether an AReaL revision difference is pilot a's AReaL against B2's pinned one."""
 
+    reference, candidate = diff.get("reference"), diff.get("candidate")
+    if leaf in B2_AREAL:
+        return candidate == B2_AREAL[leaf] and reference in (None, PILOT_A_AREAL[leaf])
+    if leaf == "describe":  # "<tag>-<n>-g<short commit>", or the short commit without tags
+        short = str(candidate or "").rsplit("-g", 1)[-1]
+        return len(short) >= 7 and B2_AREAL["commit"].startswith(short)
+    return leaf == "dirty" and reference is None and candidate is False
+
+
+def b2_areal_problem(revisions: Mapping[str, Any]) -> str | None:
+    """Two unrecorded commits compare as equal, so B2 has to record the AReaL it ran on."""
+
+    if (revisions.get("areal") or {}).get("commit"):
+        return None
+    return "B2's AReaL commit is not recorded (run it from a git checkout, --areal-root)"
+
+
+def b2_expected(key: str, diff: Mapping[str, Any] | None = None) -> bool:
+    """Whether a matched-controls difference is one B2 may have (exact keys; AReaL by value)."""
+
+    if key.startswith(AREAL_KEY) and diff is not None:
+        return _b2_areal_expected(key.removeprefix(AREAL_KEY), diff)
     if key == "spec.extra_env" and diff is not None:
         # an empty extra_env flattens to one leaf; B2's selection export replaces it
         return all(diff.get(side) in ({}, None) for side in ("reference", "candidate"))
@@ -385,7 +419,7 @@ def b2_view(result: Mapping[str, Any]) -> dict[str, Any]:
     out["b2_expected_differences"] = expected
     out["mismatched_controls"] = mismatched
     out["matched"] = not mismatched
-    out["b2_rule"] = sorted(B2_EXPECTED)
+    out["b2_rule"] = [*sorted(B2_EXPECTED), f"{AREAL_KEY}commit={B2_AREAL['commit']}"]
     return out
 
 
@@ -472,6 +506,8 @@ def controls_against_b0(
         return out
     if run.arm == "B2":
         results = {name: b2_view(result) for name, result in results.items()}
+        areal = b2_areal_problem(run.record.get("revisions") or {})
+        out["problems"] += [areal] if areal else []
     differences: set[str] = set()
     expected: set[str] = set()
     allowed_keys: set[str] = set()
@@ -1027,6 +1063,14 @@ def protocol_amendments(arms: Mapping[str, Any]) -> list[str]:
             "RL-Kernel revision as a matched control (Matched controls); B2 is exempted from it "
             "because relaxed needs code, a launcher and a kernel build that pilot a's tree does "
             f"not have. Differences under this exemption: {', '.join(used)}"
+        )
+    if any(key.startswith(AREAL_KEY) for key in expected):
+        theirs = _areal((arms.get("B0") or {}).get("revisions") or {})
+        out.append(
+            f"B2 runs on AReaL {B2_AREAL['commit'][:9]}, pilot a's B0 on {theirs}. The protocol "
+            "lists the AReaL revision as a matched control (Matched controls); B2 is exempted "
+            "from it for this one commit: pilot a's AReaL plus the numerics-backend hook, the "
+            "vLLM extra arguments and the consistency statistics (RL-Align/AReaL PRs 1-3)"
         )
     return out
 

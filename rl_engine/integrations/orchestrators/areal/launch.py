@@ -42,9 +42,12 @@ from rl_engine.integrations.orchestrators.areal.bootstrap import CONFIG_ENV
 from rl_engine.integrations.orchestrators.areal.config import (
     CANONICAL_TP_FIELD,
     CANONICAL_VOCAB_FIELD,
+    GROUPS_FIELD,
     MODE_FIELD,
     MODES,
+    NATIVE_ROPE_FUSION_FIELD,
     PADDED_VOCAB_ENV,
+    PRESET_FIELD,
     READBACK_ENV,
     READBACK_FIELD,
     REAL_VOCAB_ENV,
@@ -111,6 +114,8 @@ class LaunchPlan:
 
     variant: str = "default"
     expected_worker_counts: Mapping[str, int] = field(default_factory=dict)
+    preset: str | None = None
+    groups: tuple[str, ...] | None = None
 
     def describe(self) -> str:
         lines = [
@@ -124,6 +129,9 @@ class LaunchPlan:
             "env:     "
             + " ".join(f"{key}={value}" for key, value in sorted(self.environment.items())),
         ]
+        if self.groups is not None:
+            source = f"preset {self.preset}" if self.preset else "group list, no preset"
+            lines.append(f"groups:  {','.join(self.groups)} ({source})")
         if self.canonical_tp is not None:
             lines.append(f"tree:    canonical TP={self.canonical_tp}")
         if self.canonical_vocab_size is not None:
@@ -156,6 +164,16 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="Where the generated YAML and config JSON go (default: a new temporary directory)",
     )
     parser.add_argument("--variant", choices=VARIANTS, default="default")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--preset", help="Relaxed: the operator-group preset to run")
+    selection.add_argument(
+        "--groups", help="Relaxed: run these groups instead of a preset, e.g. G1,G3,G4"
+    )
+    parser.add_argument(
+        "--native-rope-fusion",
+        action="store_true",
+        help="Relaxed with G1 native: keep Transformer Engine's fused RoPE in training",
+    )
     parser.add_argument("--verify-output", type=Path, help="Write the worker verification JSON")
     parser.add_argument("--areal-override", action="append", default=[], metavar="KEY=VAL")
     parser.add_argument("--output", type=Path, help="Path for the generated AReaL YAML")
@@ -178,7 +196,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         choices=STRATEGIES,
         help=(
             "How to attach RL-Kernel to AReaL (default: auto; resolves to cmd for "
-            "scheduler.type=local and env for SPMD launchers)"
+            "scheduler.type=local and env for SPMD launchers, and to native for relaxed)"
         ),
     )
     parser.add_argument(
@@ -488,9 +506,30 @@ def prepare(
     canonical_vocab_size: int | None = None,
     real_vocab_size: int | None = None,
     variant: str = "default",
+    preset: str | None = None,
+    groups: str | Sequence[str] | None = None,
+    native_rope_fusion: bool = False,
     areal_overrides: Sequence[str] = (),
 ) -> LaunchPlan:
     """Write the generated configuration and return the command to run it."""
+    try:
+        selection = ArealConfig(
+            mode=mode,
+            variant=variant,
+            preset=preset,
+            groups=cast(Any, groups),
+            native_rope_fusion=native_rope_fusion,
+        )
+    except ValueError as error:
+        raise SystemExit(f"{areal_config}: {error}") from error
+    if mode == "relaxed":
+        # Only the numerics-backend hook replaces AReaL's LM-head log-probability and
+        # checks the engine per group; the other strategies cannot attach G4.
+        if injection not in ("auto", "native"):
+            raise SystemExit(
+                f"{areal_config}: relaxed requires --injection native, got {injection!r}"
+            )
+        injection = "native"
     explicit_directories = []
     if work_dir is not None:
         explicit_directories.append(("--work-dir", Path(work_dir)))
@@ -535,6 +574,8 @@ def prepare(
         effective_readback = _resolve_readback_dir(
             readback_dir if readback_dir is not None else os.getenv(READBACK_ENV)
         )
+        if mode == "relaxed" and not effective_readback:
+            raise SystemExit(f"{areal_config}: relaxed requires --readback-dir")
         if effective_readback and not readback_dir:
             explicit_directories.append(("--readback-dir", Path(effective_readback)))
     try:
@@ -566,7 +607,7 @@ def prepare(
     if effective_readback:
         _check_readback_directory(Path(effective_readback))
 
-    if mode == "strict":
+    if selection.installs_kernels:
         try:
             actor_backend = topology.select_leaf(resolved, "actor.backend")
         except topology.ParallelismError as error:
@@ -575,12 +616,13 @@ def prepare(
             not isinstance(actor_backend, str)
             or actor_backend.partition(":")[0].partition("[")[0] != "megatron"
         ):
-            raise SystemExit(f"{areal_config}: strict injection requires a Megatron actor backend")
+            raise SystemExit(f"{areal_config}: {mode} injection requires a Megatron actor backend")
 
     canonical_tp, canonical_vocab_size, resolved_real_vocab = _canonical_layout(
         areal_config,
         resolved,
         mode=mode,
+        required=selection.requires_canonical_layout,
         canonical_tp=canonical_tp,
         canonical_vocab_size=canonical_vocab_size,
         real_vocab_size=real_vocab_size,
@@ -595,6 +637,12 @@ def prepare(
         settings[CANONICAL_VOCAB_FIELD] = canonical_vocab_size
     if resolved_real_vocab is not None:
         settings[REAL_VOCAB_FIELD] = resolved_real_vocab
+    if selection.preset is not None:
+        settings[PRESET_FIELD] = selection.preset
+    if selection.groups is not None:
+        settings[GROUPS_FIELD] = ",".join(selection.groups)
+    if native_rope_fusion:
+        settings[NATIVE_ROPE_FUSION_FIELD] = True
     config = ArealConfig.from_mapping(settings)
     rewritten, roles = strategy.rewrite(
         effective, config=config, python=python, config_path=config_path, provenance=provenance
@@ -670,12 +718,21 @@ def prepare(
         real_vocab_size=config.real_vocab_size,
         variant=config.variant,
         expected_worker_counts=expected_workers,
+        preset=config.preset,
+        groups=_enabled_groups(config),
         expected_routes=tuple(
             module
             for module, case in config.plan.cases.items()
             if Implementation.RL_KERNEL in (case.training, case.rollout)
         ),
     )
+
+
+def _enabled_groups(config: ArealConfig) -> tuple[str, ...] | None:
+    group_plan = config.plan.group_plan
+    if group_plan is None:
+        return None
+    return tuple(sorted(group.value for group in group_plan.enabled_groups))
 
 
 def strategy_artifacts(
@@ -918,19 +975,20 @@ def _canonical_layout(
     document: Mapping[str, Any],
     *,
     mode: str,
+    required: bool,
     canonical_tp: int | None,
     canonical_vocab_size: int | None,
     real_vocab_size: int | None = None,
 ) -> tuple[int | None, int | None, int | None]:
-    """One reduction tree for both sides of a strict run, or a refusal.
+    """One reduction tree for both sides of a run that reduces, or a refusal.
 
-    Only strict installs kernels that reduce, so only strict has a tree to agree
-    on.  The tree is derived from the two topologies the AReaL configuration
-    already declares -- ``actor``/``ref`` for training, ``rollout`` for the vLLM
-    servers -- and published on both channels, which is what stops each side from
-    defaulting the shared variable to its own TP.
+    Only strict, and relaxed with G4 or G5, install kernels that reduce or shard the
+    vocabulary, so only they have a layout to agree on.  The tree is derived from the
+    two topologies the AReaL configuration already declares -- ``actor``/``ref`` for
+    training, ``rollout`` for the vLLM servers -- and published on both channels,
+    which is what stops each side from defaulting the shared variable to its own TP.
     """
-    if mode != "strict":
+    if not required:
         if (
             canonical_tp is not None
             or canonical_vocab_size is not None
@@ -939,6 +997,7 @@ def _canonical_layout(
             raise SystemExit(
                 f"{path}: --canonical-tp/--canonical-vocab-size/--real-vocab-size describe the "
                 f"reduction tree of a strict run; mode={mode} installs no strict kernel"
+                + (" without G4 or G5" if mode == "relaxed" else "")
             )
         return None, None, None
 
@@ -992,7 +1051,7 @@ def _canonical_layout(
 
     if resolved_real_vocab is None or explicit_vocab is None:
         raise SystemExit(
-            f"{path}: strict mode requires both --real-vocab-size and --canonical-vocab-size; "
+            f"{path}: {mode} mode requires both --real-vocab-size and --canonical-vocab-size; "
             f"use {REAL_VOCAB_ENV} or local actor.path/config.json for the real size, "
             f"and {topology.CANONICAL_VOCAB_ENV} for the canonical size"
         )
@@ -1066,6 +1125,9 @@ def main(
         canonical_vocab_size=args.canonical_vocab_size,
         real_vocab_size=args.real_vocab_size,
         variant=args.variant,
+        preset=args.preset,
+        groups=args.groups,
+        native_rope_fusion=args.native_rope_fusion,
         areal_overrides=args.areal_override,
     )
     print(plan.describe())
@@ -1114,6 +1176,7 @@ def _combine_with_verdict(
     if plan.mode == "off":
         return exit_code
     strict = plan.mode == "strict"
+    relaxed = plan.mode == "relaxed"
     if not readback:
         print(
             "warning: strict run without --readback-dir; strict readiness is unverified",
@@ -1123,21 +1186,28 @@ def _combine_with_verdict(
     verdict = check_directory(
         readback,
         require_strict=strict,
-        require_observation=not strict,
+        require_observation=plan.mode == "observe",
         expected_worker_counts=plan.expected_worker_counts,
         expected_routes=plan.expected_routes if strict else None,
+        expected_groups=plan.groups,
         expected_layout=(
             {
                 topology.CANONICAL_TP_ENV: str(plan.canonical_tp),
                 topology.CANONICAL_VOCAB_ENV: str(plan.canonical_vocab_size),
             }
-            if strict
+            if plan.canonical_tp is not None
             else None
         ),
     )
     if on_verify is not None:
         on_verify(verdict)
-    label = "strict-ready" if strict else "observation-ready"
+    label = {"strict": "strict-ready", "relaxed": "relaxed-ready"}.get(
+        plan.mode, "observation-ready"
+    )
+    if relaxed and verdict.deviations():
+        print(f"warning: the run deviated from its groups: {readback}", file=sys.stderr)
+        for deviation in verdict.deviations():
+            print(f"  - {deviation}", file=sys.stderr)
     if verdict.ok:
         print(f"{label}: {len(verdict.files)} readback(s) in {readback}")
         return 0
