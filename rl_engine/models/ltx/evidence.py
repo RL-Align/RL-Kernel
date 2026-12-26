@@ -288,7 +288,8 @@ class TensorRecord(_Record):
         """Hash a dense copy of ``tensor`` on the CPU and count its nonfinite and nonzero values."""
         dtype, shape = str(tensor.dtype).replace("torch.", ""), tuple(tensor.shape)
         _require(dtype in TENSOR_DTYPES, "dtype", f"{dtype!r} is not supported")
-        dense = tensor.detach().cpu().contiguous()
+        # ``contiguous`` would return a one-element view with its stride, which has no byte view.
+        dense = tensor.detach().cpu().clone(memory_format=torch.contiguous_format)
         digest = hashlib.sha256(json.dumps([layout, dtype, shape], separators=(",", ":")).encode())
         digest.update(dense.view(-1).view(torch.uint8).numpy())
         nonfinite = int((~torch.isfinite(dense)).sum())
