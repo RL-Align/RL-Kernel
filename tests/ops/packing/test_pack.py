@@ -110,6 +110,22 @@ def test_pack_all_active_is_identity_flatten():
     assert packed.data_ptr() != x.data_ptr()
 
 
+def test_pack_all_active_with_transposed_tail_is_contiguous():
+    x = torch.arange(36.0).reshape(2, 3, 2, 3).transpose(-1, -2).requires_grad_()
+    mask = torch.ones(2, 3, dtype=torch.bool)
+
+    packed, cu_seqlens = NativePackOp()(x, mask)
+
+    assert torch.equal(packed, x[mask])
+    assert cu_seqlens.tolist() == [0, 3, 6]
+    assert packed.data_ptr() != x.data_ptr()
+    assert packed.is_contiguous()
+
+    grad = torch.arange(packed.numel(), dtype=x.dtype).reshape_as(packed)
+    packed.backward(grad)
+    assert torch.equal(x.grad, grad.reshape_as(x))
+
+
 def test_pack_none_active_is_empty():
     batch = _batch(seed=4, valid_density=0.0)
     x = _dense(batch, seed=104)
