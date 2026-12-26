@@ -137,7 +137,8 @@ def _replay_token(
     """The state after token ``t``: the forward kernel's update statements, in its order.
 
     The checkpoint pass and the backward's chunk replay both call this, so the two cannot
-    drift apart; both are checked bitwise against the forward kernel's states.
+    drift apart. Both are checked bitwise against the forward kernel's states at the Qwen3.6
+    geometry (K = V = 128); other widths may differ by about one ulp (``docs/operators/gdn.md``).
     """
     row = mixed_qkv + t * stride_qkv_tok
     b_k = tl.load(row + k_off, mask=mask_k, other=0).to(tl.float32)

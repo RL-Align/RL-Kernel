@@ -187,10 +187,13 @@ one chain. Kernels: `backends/shared/triton/linear_attn/gated_delta_rule_backwar
   (about 1e-9 absolute in the tests); those geometries agree to FP32
   round-off, not bit for bit. Nothing but the inputs is held between forward
   and backward; checkpoint memory scales as `1/interval`. The state-only pass is
-  a separate kernel, not a `SAVE_CKPT` branch of the forward, because saving
-  during the forward would hold the checkpoints (128 MiB per layer for 2048
-  tokens at the Qwen3.6 geometry, interval 32) from each layer's forward until its
-  backward, and would give the training forward its own compiled kernel.
+  a separate kernel, not a `SAVE_CKPT` branch of the forward. During development
+  (2026-12-13, BF16 state, before #919's layout fixes) a checkpoint store inside
+  the forward kernel changed the forward's bits; that has not been re-tested
+  since. Saving during the forward would also hold the checkpoints (128 MiB per
+  layer for 2048 tokens at the Qwen3.6 geometry, interval 32) from each layer's
+  forward until its backward, and would give the training forward its own
+  compiled kernel.
 - **Rounding:** a BF16 state bank rounds after every token in the forward; the
   backward treats that rounding (and the output cast) as the identity.
 - **No atomics:** every output element has one writer. Sums over V tiles and
