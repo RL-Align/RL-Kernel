@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Muse-Glimmer-30B architecture fingerprint, strict loader and operator trace (RFC #501)."""
+"""Muse Glimmer architecture fingerprint, strict loader and operator trace (RFC #501).
+
+Muse-Glimmer-30B (1.0) is the default; Muse-Glimmer-1.5-30B (1.5) tests are at the end.
+"""
 
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import json
 import os
@@ -21,6 +25,7 @@ from rl_engine.models.muse_glimmer.loader import (
     read_safetensors_header,
     verify_checkpoint,
     verify_config,
+    verify_prompt_identity,
     verify_weight_map,
 )
 from rl_engine.models.muse_glimmer.operator_trace import (
@@ -160,25 +165,28 @@ def _write_header_only_shard(
     path.write_bytes(struct.pack("<Q", len(blob)) + blob + data)
 
 
-@pytest.fixture()
-def fake_checkpoint(tmp_path):
-    m = w.load_manifest()
-    schema = w.text_weight_schema()
+def _write_fake_checkpoint(root: Path, m: w.MuseGlimmerManifest) -> Path:
+    schema = w.text_weight_schema(m.text_config)
     names = sorted(schema)
     shard_files = [s["filename"] for s in m.model_identity["weight_snapshot"]["shards"]]
-    split = len(names) // 2
-    parts = {shard_files[0]: names[:split], shard_files[1]: names[split:]}
+    total, k = len(names), len(shard_files)
+    parts = {f: names[i * total // k : (i + 1) * total // k] for i, f in enumerate(shard_files)}
     for filename, part in parts.items():
-        _write_header_only_shard(tmp_path / filename, {n: schema[n] for n in part})
+        _write_header_only_shard(root / filename, {n: schema[n] for n in part})
     weight_map = {n: f for f, part in parts.items() for n in part}
-    weight_map["model.vision_tower.ln_pre.weight"] = shard_files[1]
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    weight_map["model.vision_tower.ln_pre.weight"] = shard_files[-1]
+    (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
     config = {
         "architectures": ["MuseGlimmerForConditionalGeneration"],
         "text_config": m.text_config,
     }
-    (tmp_path / "config.json").write_text(json.dumps(config))
-    return tmp_path
+    (root / "config.json").write_text(json.dumps(config))
+    return root
+
+
+@pytest.fixture()
+def fake_checkpoint(tmp_path):
+    return _write_fake_checkpoint(tmp_path, w.load_manifest())
 
 
 def test_loader_accepts_matching_checkpoint(fake_checkpoint):
@@ -387,3 +395,217 @@ def test_reference_cli_emits_json():
     payload = json.loads(out.stdout)
     assert payload["revision"] == "a4e59da52a7bc87ae7251dd5545c0dd437c44b68"
     assert payload["parallel_layout"]["padded_vocab_size"] == 202752
+
+
+# --- variants: Muse-Glimmer-30B (1.0) and Muse-Glimmer-1.5-30B (1.5) ----------------------
+
+_V15_REVISION = "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+
+
+@pytest.mark.parametrize("name", sorted(w.VARIANTS))
+def test_variant_manifest_loads_and_shares_the_architecture(name):
+    m = w.load_manifest(variant=name)
+    v = w.get_variant(name)
+    base = w.load_manifest().raw
+    assert m.variant is v
+    assert m.model_identity["model_id"] == v.model_id
+    assert m.raw["fixture_identity_sha256"] == w.manifest_identity_hash(m.raw)
+    for key in ("version", "frozen_semantics", "projection_grouping", "parallel_layout"):
+        assert m.raw[key] == base[key]
+    assert m.model_identity["semantics_source"] == base["model_identity"]["semantics_source"]
+    assert w.text_weight_schema(m.text_config) == w.text_weight_schema()
+    assert m.text_config["max_position_embeddings"] == v.max_position_embeddings
+    assert m.text_config["pad_token_id"] == v.pad_token_id
+
+
+def test_variant_text_configs_differ_only_in_context_and_pad():
+    a = w.load_manifest(variant="1.0").text_config
+    b = w.load_manifest(variant="1.5").text_config
+    assert {k: (a.get(k), b.get(k)) for k in a.keys() | b.keys() if a.get(k) != b.get(k)} == {
+        "max_position_embeddings": (131072, 1048576),
+        "pad_token_id": (None, 200018),
+    }
+
+
+def test_v10_pins_are_unchanged_by_the_registry():
+    m = w.load_manifest()
+    assert m.variant.name == w.DEFAULT_VARIANT == "1.0"
+    assert m.path == w.default_manifest_path() == w.get_variant("1.0").manifest_path
+    assert w.get_variant("1.0").fingerprint == w.OFFICIAL_FINGERPRINT
+    assert m.raw["fixture_identity_sha256"] == (
+        "5c9b44b73bdba67cac6b1156a6cb81f43e30ab423b3c5156a546638a01c66edb"
+    )
+
+
+def test_v15_manifest_pins_revision_config_and_shards():
+    m = w.load_manifest(variant="1.5")
+    ident = m.model_identity
+    snap = ident["weight_snapshot"]
+    assert m.workload_id == "museglimmer-1.5-30b-dense-text-v1"
+    assert ident["revision"] == _V15_REVISION
+    assert ident["config_sha256"] == (
+        "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e"
+    )
+    assert snap["index_sha256"] == (
+        "4f2dfe74a36e18dc6ce8f2a45e9c44eb4bd513d689a37c0c17c0385add651780"
+    )
+    assert [s["filename"] for s in snap["shards"]] == [
+        f"model-{i:05d}-of-00012.safetensors" for i in range(1, 13)
+    ]
+    assert snap["content_hash"] == (
+        "dc5097057eae68ea62b382745ed62e4fc0a070cbe9b91b29f720776babd16663"
+    )
+    assert snap["weight_files_total_size_bytes"] == 59553432752
+    assert snap["tensor_total_size_bytes"] == 59553253376
+    assert snap["total_parameters"] == 29776626688
+    vision = ident["config_fingerprint"]["vision_config_phase_b"]
+    assert vision["use_ij_pos_encoding"] is True
+    assert vision["video_compression_ratio"] == 4
+
+
+@pytest.mark.parametrize(("src", "dst"), [("1.0", "1.5"), ("1.5", "1.0")])
+def test_config_of_the_other_variant_rejected(src, dst):
+    m = w.load_manifest(variant=dst)
+    config = {
+        "architectures": [m.model_identity["architecture"]],
+        "text_config": w.load_manifest(variant=src).text_config,
+    }
+    with pytest.raises(w.MuseGlimmerWorkloadError, match="max_position_embeddings"):
+        verify_config(config, m)
+
+
+def test_unknown_variant_model_id_and_config_rejected(raw, tmp_path):
+    with pytest.raises(w.MuseGlimmerWorkloadError, match="unknown Muse-Glimmer variant"):
+        w.load_manifest(variant="2.0")
+    with pytest.raises(w.MuseGlimmerWorkloadError, match="pins Muse-Glimmer-1.5-30B, not"):
+        w.load_manifest(w.get_variant("1.5").manifest_path, variant="1.0")
+    raw["model_identity"]["model_id"] = "meta-models/Muse-Glimmer-2-30B"
+    with pytest.raises(w.MuseGlimmerWorkloadError, match="not a registered"):
+        w.validate_manifest(_resealed(raw))
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(w.MuseGlimmerWorkloadError, match="not a registered Muse-Glimmer variant"):
+        w.detect_variant(tmp_path)
+
+
+@pytest.mark.parametrize("name", sorted(w.VARIANTS))
+def test_auto_variant_selects_the_matching_pin(tmp_path, monkeypatch, name):
+    m = w.load_manifest(variant=name)
+    _write_fake_checkpoint(tmp_path, m)
+    digest = hashlib.sha256((tmp_path / "config.json").read_bytes()).hexdigest()
+    load = w.load_manifest
+
+    def pin_fake_config(path=None, *, variant=None):
+        loaded = load(path, variant=variant)
+        if loaded.variant.name == name:
+            loaded.raw["model_identity"]["config_sha256"] = digest
+        return loaded
+
+    monkeypatch.setattr(w, "load_manifest", pin_fake_config)
+    assert w.detect_variant(tmp_path).name == name
+    report = verify_checkpoint(tmp_path, variant="auto", require_pinned_bytes=False)
+    assert (report.variant, report.workload_id) == (name, m.workload_id)
+    assert len(report.headers_checked) == len(m.model_identity["weight_snapshot"]["shards"])
+    other = "1.5" if name == "1.0" else "1.0"
+    with pytest.raises(w.MuseGlimmerWorkloadError, match="max_position_embeddings"):
+        verify_checkpoint(tmp_path, variant=other, require_pinned_bytes=False)
+    with pytest.raises(w.MuseGlimmerWorkloadError, match="not the requested"):
+        verify_checkpoint(tmp_path, m, variant=other, require_pinned_bytes=False)
+
+
+def test_v15_operator_trace_equals_v10():
+    a = MuseGlimmerSpec.from_manifest(w.load_manifest(variant="1.0"))
+    b = MuseGlimmerSpec.from_manifest(w.load_manifest(variant="1.5"))
+    assert a.gemm_shapes() == b.gemm_shapes()
+    assert a.trace() == b.trace()
+    assert (b.workload_id, b.max_position_embeddings) == (
+        "museglimmer-1.5-30b-dense-text-v1",
+        1048576,
+    )
+
+
+def test_prompt_identity_matches_one_accepted_revision(tmp_path, monkeypatch):
+    files = {"chat_template.jinja": b"a", "tokenizer.json": b"b"}
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    digest = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    old = {**digest, "chat_template.jinja": "0" * 64}
+    variant = dataclasses.replace(
+        w.get_variant("1.0"), prompt_identities={"old": old, "new": digest}
+    )
+    monkeypatch.setitem(w.VARIANTS, "1.0", variant)
+    assert verify_prompt_identity(tmp_path, "1.0") == "new"
+    (tmp_path / "chat_template.jinja").write_bytes(b"c")
+    with pytest.raises(w.MuseGlimmerWorkloadError, match="match no accepted"):
+        verify_prompt_identity(tmp_path, "1.0")
+    (tmp_path / "tokenizer.json").unlink()
+    with pytest.raises(w.MuseGlimmerWorkloadError, match="missing tokenizer.json"):
+        verify_prompt_identity(tmp_path, "1.0")
+
+
+# HF chat_template.jinja, tokenizer_config.json and generation_config.json SHA-256 per revision.
+_PROMPT_PINS = {
+    "1.0": {
+        "a4e59da52a7bc87ae7251dd5545c0dd437c44b68": (
+            "cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678",
+            "781e6c74f571642c71202167b67d9255b28cc439bdda1582ff31346182f5a9c5",
+            "1fa51889b1f8d3659802dedaa27e005b81e5c58483f13ecf13f2d97306bc6e35",
+        ),
+        "1b461a261934254dc8f8a1cdce71687c72498b50": (
+            "a76e17585a2ec4f00a4a398a17c9cdf9b9d8a870d5939e21c7ea0b234b92df99",
+            "e72d21f5db53b54cc5b197b6e0f30958258948a8158db6ba9dce0f8574e1c0b7",
+            "1fa51889b1f8d3659802dedaa27e005b81e5c58483f13ecf13f2d97306bc6e35",
+        ),
+    },
+    "1.5": {
+        _V15_REVISION: (
+            "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+            "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f",
+            "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+        ),
+    },
+}
+
+
+@pytest.mark.parametrize("name", sorted(w.VARIANTS))
+def test_prompt_identities_pin_the_hf_files(name):
+    tokenizer = "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+    assert w.get_variant(name).prompt_identities == {
+        revision: {
+            "chat_template.jinja": chat,
+            "tokenizer_config.json": tokenizer_config,
+            "tokenizer.json": tokenizer,
+            "generation_config.json": generation,
+        }
+        for revision, (chat, tokenizer_config, generation) in _PROMPT_PINS[name].items()
+    }
+
+
+def test_prompt_identity_rejects_the_other_variants_files(tmp_path, monkeypatch):
+    (tmp_path / "chat_template.jinja").write_bytes(b"a")
+    accepted = {"chat_template.jinja": hashlib.sha256(b"a").hexdigest()}
+    for name, files in (("1.0", accepted), ("1.5", {"chat_template.jinja": "0" * 64})):
+        variant = dataclasses.replace(w.get_variant(name), prompt_identities={name: files})
+        monkeypatch.setitem(w.VARIANTS, name, variant)
+    assert verify_prompt_identity(tmp_path, "1.0") == "1.0"
+    with pytest.raises(w.MuseGlimmerWorkloadError, match="no accepted Muse-Glimmer-1.5-30B"):
+        verify_prompt_identity(tmp_path, "1.5")
+
+
+def test_reference_cli_selects_variant():
+    out = subprocess.run(
+        [sys.executable, str(REFERENCE_SCRIPT), "--variant", "1.5", "--emit-json", "-"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    payload = json.loads(out.stdout)
+    assert payload["workload_id"] == "museglimmer-1.5-30b-dense-text-v1"
+    assert payload["revision"] == _V15_REVISION
+    for argv, match in (
+        (["--variant", "auto"], "require --checkpoint"),
+        (["--manifest", str(w.get_variant("1.5").manifest_path), "--variant", "1.0"], "pins"),
+    ):
+        bad = subprocess.run(
+            [sys.executable, str(REFERENCE_SCRIPT), *argv], capture_output=True, text=True
+        )
+        assert bad.returncode == 2 and match in bad.stderr

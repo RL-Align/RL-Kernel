@@ -135,3 +135,18 @@ def load_shared_rope_table(cos, sin, *, expected: RoPETableIdentity, device):
         if _digest(c, s) != expected.sha256:
             raise ValueError("RoPE table content does not match trusted identity")
         return _register(c, s, expected)
+
+
+def rope_table_for(backend: str, length: int, *, device):
+    """F2 cos/sin tables for an explicit backend.
+
+    ``"cuda"`` and ``"triton"`` get the canonical registered build above. ``"reference"``
+    gets the unregistered reference build, on any device, which only the reference F2 accepts.
+    """
+    if backend in ("cuda", "triton"):
+        return build_shared_rope_table(length, device=device)
+    if backend == "reference":
+        from rl_engine.reference.rope.qknorm_scaled_rope import build_rope_table
+
+        return build_rope_table(length, device=device)
+    raise ValueError(f"unknown F2 backend {backend!r}")

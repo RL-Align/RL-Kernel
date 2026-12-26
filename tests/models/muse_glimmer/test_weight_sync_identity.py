@@ -242,15 +242,13 @@ def test_wrong_checkpoint_and_unpinned_fixture_rejected(checkpoint):
         _fixture_policy(root, digest)
 
 
-@pytest.mark.parametrize("tamper", [None, "config.json", _INDEX, "fixture.safetensors"])
-def test_default_loader_checks_all_checkpoint_pins(tmp_path, monkeypatch, tamper):
-    # Test the pinned code path with a local manifest carrying the fixture's digests.
-    manifest = deepcopy(load_manifest())
+def _pin_fixture(root: Path, manifest):
+    """Write a schema-complete fixture checkpoint and point ``manifest``'s pins at it."""
     identity = manifest.raw["model_identity"]
     snapshot = identity["weight_snapshot"]
     original = torch.ones(manifest.text_config["hidden_size"], dtype=torch.bfloat16)
-    shard, digest = _write_fixture(tmp_path, original, text_weight_schema(manifest.text_config))
-    config = tmp_path / "config.json"
+    shard, digest = _write_fixture(root, original, text_weight_schema(manifest.text_config))
+    config = root / "config.json"
     config.write_text(
         json.dumps(
             {
@@ -261,8 +259,16 @@ def test_default_loader_checks_all_checkpoint_pins(tmp_path, monkeypatch, tamper
         encoding="utf-8",
     )
     identity["config_sha256"] = hashlib.sha256(config.read_bytes()).hexdigest()
-    snapshot["index_sha256"] = hashlib.sha256((tmp_path / _INDEX).read_bytes()).hexdigest()
+    snapshot["index_sha256"] = hashlib.sha256((root / _INDEX).read_bytes()).hexdigest()
     snapshot["shards"] = [{"filename": shard.name, "sha256": digest}]
+    return original, digest
+
+
+@pytest.mark.parametrize("tamper", [None, "config.json", _INDEX, "fixture.safetensors"])
+def test_default_loader_checks_all_checkpoint_pins(tmp_path, monkeypatch, tamper):
+    # Test the pinned code path with a local manifest carrying the fixture's digests.
+    manifest = deepcopy(load_manifest())
+    original, digest = _pin_fixture(tmp_path, manifest)
     monkeypatch.setattr(weight_sync, "load_manifest", lambda: manifest)
     if tamper:
         path = tmp_path / tamper
@@ -274,6 +280,36 @@ def test_default_loader_checks_all_checkpoint_pins(tmp_path, monkeypatch, tamper
         assert reference.source == "hf_pinned_safetensors"
         assert reference.shard_sha256 == digest
         verify_final_norm_exact(reference.tensor, original)
+
+
+def test_policy_follows_the_variant_and_rejects_another_variants_final_norm(tmp_path):
+    # Pinned code path, with a 1.5 manifest carrying the fixture's digests passed explicitly.
+    manifest = deepcopy(load_manifest(variant="1.5"))
+    _, digest = _pin_fixture(tmp_path, manifest)
+    reference = reload_final_norm_from_hf(tmp_path, manifest=manifest)
+    assert (reference.source, reference.shard_sha256) == ("hf_pinned_safetensors", digest)
+    policy = make_muse_glimmer_weight_sync_policy(reference, manifest=manifest)
+    assert policy.workload_id == "museglimmer-1.5-30b-dense-text-v1"
+    assert policy.final_norm_shard_sha256 == digest
+    with pytest.raises(MuseGlimmerWorkloadError, match="outside the museglimmer-30b-dense-text-v1"):
+        make_muse_glimmer_weight_sync_policy(reference)
+    with pytest.raises(MuseGlimmerWorkloadError, match="config.json sha256 differs"):
+        reload_final_norm_from_hf(tmp_path)
+
+
+def test_trainer_and_rollout_on_different_variants_fail_at_first_sync(checkpoint):
+    reference, rollout_policy = _fixture_policy(*checkpoint)
+    trainer_policy = make_muse_glimmer_weight_sync_policy(
+        reference, text_config=_TEXT_CONFIG, manifest=load_manifest(variant="1.5")
+    )
+    assert rollout_policy.workload_id == "museglimmer-30b-dense-text-v1"
+    weights = _logical_weights(trainer_policy.shard_specs, reference.tensor)
+    update = CrossTPWeightSyncCoordinator(trainer_policy).publish(
+        {0: weights}, {0: LocalTensorCopyBridge()}, weight_version=1, rollout_tp=1
+    )[0]
+    WeightSyncIdentityVerifier(trainer_policy).validate_manifest(update)
+    with pytest.raises(WeightUpdateRejectedError, match="inconsistent strict weight-sync metadata"):
+        WeightSyncIdentityVerifier(rollout_policy).validate_manifest(update)
 
 
 @pytest.mark.parametrize("projection", OFFICIAL_PROJECTION_GROUPING["fail_closed"])

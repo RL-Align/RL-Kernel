@@ -7,10 +7,15 @@ This module freezes the meta-models/Muse-Glimmer-30B text-model identity used by
 later Muse Glimmer gate (RFC #501). It pins the checkpoint revision, the published config,
 the semantics the config does not state, the projection grouping, and the canonical TP /
 padded vocabulary. It does not run the model.
+
+meta-models/Muse-Glimmer-1.5-30B shares that text architecture; :data:`VARIANTS` registers
+each published checkpoint with its own sealed manifest. Muse-Glimmer-30B (1.0) stays the
+default everywhere.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -177,12 +182,137 @@ class MuseGlimmerWorkloadError(ValueError):
     """Raised when the Muse Glimmer fingerprint manifest is missing a pin or inconsistent."""
 
 
+_TOKENIZER_JSON_SHA256 = "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+_V10_GENERATION_CONFIG_SHA256 = "1fa51889b1f8d3659802dedaa27e005b81e5c58483f13ecf13f2d97306bc6e35"
+
+
+@dataclass(frozen=True, eq=False)
+class MuseGlimmerVariant:
+    """One published checkpoint of the shared Muse Glimmer text architecture.
+
+    1.0 and 1.5 have the same tensor names, shapes and dtypes, and the same text_config apart
+    from ``max_position_embeddings`` and ``pad_token_id``. Both use the HF architecture name
+    MuseGlimmerForConditionalGeneration, so a variant is identified by its manifest's
+    ``model_id`` or, for a snapshot, by its config.json SHA-256. ``prompt_identities`` maps
+    each accepted HF revision to the SHA-256 of its chat template and tokenizer files.
+    """
+
+    name: str
+    model_id: str
+    manifest_filename: str
+    max_position_embeddings: int
+    pad_token_id: int | None
+    prompt_identities: Mapping[str, Mapping[str, str]]
+
+    @property
+    def display_name(self) -> str:
+        return self.model_id.rsplit("/", 1)[-1]
+
+    @property
+    def manifest_path(self) -> Path:
+        return _MANIFEST_PATH.with_name(self.manifest_filename)
+
+    @property
+    def fingerprint(self) -> dict[str, Any]:
+        """OFFICIAL_FINGERPRINT with this variant's pins; 1.0's is OFFICIAL_FINGERPRINT."""
+        pins = dict(OFFICIAL_FINGERPRINT, max_position_embeddings=self.max_position_embeddings)
+        if self.pad_token_id is not None:
+            pins["pad_token_id"] = self.pad_token_id
+        return pins
+
+
+VARIANTS: dict[str, MuseGlimmerVariant] = {
+    "1.0": MuseGlimmerVariant(
+        name="1.0",
+        model_id="meta-models/Muse-Glimmer-30B",
+        manifest_filename="museglimmer_manifest.json",
+        max_position_embeddings=131072,
+        pad_token_id=None,
+        # config.json, the index and both shards are byte-identical at both revisions; of the
+        # model files only chat_template.jinja and tokenizer_config.json changed.
+        prompt_identities={
+            "a4e59da52a7bc87ae7251dd5545c0dd437c44b68": {
+                "chat_template.jinja": (
+                    "cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678"
+                ),
+                "tokenizer_config.json": (
+                    "781e6c74f571642c71202167b67d9255b28cc439bdda1582ff31346182f5a9c5"
+                ),
+                "tokenizer.json": _TOKENIZER_JSON_SHA256,
+                "generation_config.json": _V10_GENERATION_CONFIG_SHA256,
+            },
+            "1b461a261934254dc8f8a1cdce71687c72498b50": {
+                "chat_template.jinja": (
+                    "a76e17585a2ec4f00a4a398a17c9cdf9b9d8a870d5939e21c7ea0b234b92df99"
+                ),
+                "tokenizer_config.json": (
+                    "e72d21f5db53b54cc5b197b6e0f30958258948a8158db6ba9dce0f8574e1c0b7"
+                ),
+                "tokenizer.json": _TOKENIZER_JSON_SHA256,
+                "generation_config.json": _V10_GENERATION_CONFIG_SHA256,
+            },
+        },
+    ),
+    # The 1.5 manifest keeps 1.0's semantics_source (transformers 856157a2). It covers the text
+    # path only: it reads neither vision_config.use_ij_pos_encoding nor
+    # video_compression_ratio, so the 1.5 vision path needs its own source before phase B.
+    "1.5": MuseGlimmerVariant(
+        name="1.5",
+        model_id="meta-models/Muse-Glimmer-1.5-30B",
+        manifest_filename="museglimmer_1_5_manifest.json",
+        # The strict F2/F3/F4 kernels still stop at gated_attention.MAX_CONTEXT (131072).
+        max_position_embeddings=1048576,
+        # HF builds embed_tokens with padding_idx=200018, so HF/FSDP training gives that row a
+        # zero gradient; Megatron and vLLM have no padding_idx. The forward is unchanged.
+        pad_token_id=200018,
+        prompt_identities={
+            "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa": {
+                "chat_template.jinja": (
+                    "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+                ),
+                "tokenizer_config.json": (
+                    "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f"
+                ),
+                "tokenizer.json": _TOKENIZER_JSON_SHA256,
+                "generation_config.json": (
+                    "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9"
+                ),
+            },
+        },
+    ),
+}
+DEFAULT_VARIANT = "1.0"
+
+
+def get_variant(variant: MuseGlimmerVariant | str) -> MuseGlimmerVariant:
+    if isinstance(variant, MuseGlimmerVariant):
+        return variant
+    if variant not in VARIANTS:
+        raise MuseGlimmerWorkloadError(
+            f"unknown Muse-Glimmer variant {variant!r}; registered: {sorted(VARIANTS)}"
+        )
+    return VARIANTS[variant]
+
+
+def variant_for_model_id(model_id: str) -> MuseGlimmerVariant:
+    for variant in VARIANTS.values():
+        if variant.model_id == model_id:
+            return variant
+    raise MuseGlimmerWorkloadError(
+        f"model_id {model_id!r} is not a registered Muse-Glimmer variant"
+    )
+
+
 @dataclass
 class MuseGlimmerManifest:
-    """Validated in-memory view of museglimmer_manifest.json."""
+    """Validated in-memory view of one variant's manifest (default museglimmer_manifest.json)."""
 
     raw: dict[str, Any]
     path: Path = field(default=_MANIFEST_PATH)
+
+    @property
+    def variant(self) -> MuseGlimmerVariant:
+        return variant_for_model_id(str(self.raw["model_identity"]["model_id"]))
 
     @property
     def version(self) -> str:
@@ -252,14 +382,42 @@ def text_weight_schema(text_config: Mapping[str, Any] | None = None) -> dict[str
     return schema
 
 
-def load_manifest(path: str | Path | None = None) -> MuseGlimmerManifest:
-    manifest_path = Path(path) if path is not None else _MANIFEST_PATH
+def load_manifest(
+    path: str | Path | None = None, *, variant: MuseGlimmerVariant | str | None = None
+) -> MuseGlimmerManifest:
+    """Load and validate a manifest: ``path``, else ``variant``'s, else the 1.0 manifest."""
+    if path is not None:
+        manifest_path = Path(path)
+    elif variant is not None:
+        manifest_path = get_variant(variant).manifest_path
+    else:
+        manifest_path = _MANIFEST_PATH
     with manifest_path.open("r", encoding="utf-8") as fh:
         raw = json.load(fh)
     if not isinstance(raw, dict):
         raise MuseGlimmerWorkloadError("manifest root must be a JSON object")
     validate_manifest(raw)
-    return MuseGlimmerManifest(raw=raw, path=manifest_path)
+    manifest = MuseGlimmerManifest(raw=raw, path=manifest_path)
+    if variant is not None and manifest.variant.name != get_variant(variant).name:
+        raise MuseGlimmerWorkloadError(
+            f"{manifest_path.name} pins {manifest.variant.display_name}, not "
+            f"{get_variant(variant).display_name}"
+        )
+    return manifest
+
+
+def detect_variant(checkpoint_dir: str | Path) -> MuseGlimmerVariant:
+    """Identify a local snapshot by its config.json SHA-256; anything unregistered fails."""
+    config = Path(checkpoint_dir) / "config.json"
+    if not config.is_file():
+        raise MuseGlimmerWorkloadError(f"checkpoint is missing {config.name}")
+    digest = hashlib.sha256(config.read_bytes()).hexdigest()
+    for variant in VARIANTS.values():
+        if load_manifest(variant=variant).model_identity["config_sha256"] == digest:
+            return variant
+    raise MuseGlimmerWorkloadError(
+        f"config.json sha256 {digest} is not a registered Muse-Glimmer variant"
+    )
 
 
 def validate_manifest(raw: Mapping[str, Any]) -> None:
@@ -268,6 +426,7 @@ def validate_manifest(raw: Mapping[str, Any]) -> None:
     if missing:
         raise MuseGlimmerWorkloadError(f"manifest missing top-level keys: {missing}")
     _validate_model_identity(raw["model_identity"])
+    name = variant_for_model_id(str(raw["model_identity"]["model_id"])).display_name
     for key, expected in (
         ("frozen_semantics", OFFICIAL_FROZEN_SEMANTICS),
         ("projection_grouping", OFFICIAL_PROJECTION_GROUPING),
@@ -275,7 +434,7 @@ def validate_manifest(raw: Mapping[str, Any]) -> None:
     ):
         if raw[key] != expected:
             raise MuseGlimmerWorkloadError(
-                f"{key} does not match the pinned Muse-Glimmer-30B contract; change "
+                f"{key} does not match the pinned {name} contract; change "
                 "workload_id/version and the pin in workload.py together"
             )
     vocab = int(raw["model_identity"]["config_fingerprint"]["text_config"]["vocab_size"])
@@ -335,21 +494,24 @@ def _validate_model_identity(identity: Mapping[str, Any]) -> None:
     fp = identity["config_fingerprint"]
     if not isinstance(fp, Mapping) or not isinstance(fp.get("text_config"), Mapping):
         raise MuseGlimmerWorkloadError("config_fingerprint.text_config must be an object")
-    validate_text_config(fp["text_config"])
+    validate_text_config(fp["text_config"], variant_for_model_id(str(identity["model_id"])))
     if not identity.get("exit_forbids_architecture_shrink", False):
         raise MuseGlimmerWorkloadError("exit_forbids_architecture_shrink must be true")
     _validate_weight_snapshot(identity["weight_snapshot"])
 
 
-def validate_text_config(text: Mapping[str, Any]) -> None:
-    """Check an HF ``text_config`` against the official pins. Shared with the strict loader."""
-    for key, expected in OFFICIAL_FINGERPRINT.items():
+def validate_text_config(
+    text: Mapping[str, Any], variant: MuseGlimmerVariant | str = DEFAULT_VARIANT
+) -> None:
+    """Check an HF ``text_config`` against a variant's pins. Shared with the strict loader."""
+    v = get_variant(variant)
+    for key, expected in v.fingerprint.items():
         if key not in text:
             raise MuseGlimmerWorkloadError(f"text_config missing {key!r}")
         if text[key] != expected:
             raise MuseGlimmerWorkloadError(
                 f"text_config {key}={text[key]!r} does not match official "
-                f"Muse-Glimmer-30B pin {expected!r}; architecture shrink is forbidden"
+                f"{v.display_name} pin {expected!r}; architecture shrink is forbidden"
             )
     num_layers = int(text["num_hidden_layers"])
     layer_types = text.get("layer_types")
@@ -430,18 +592,23 @@ def reference_payload(manifest: MuseGlimmerManifest | None = None) -> dict[str, 
 
 __all__ = [
     "CANONICAL_TP",
+    "DEFAULT_VARIANT",
     "FULL_ATTENTION",
     "LAYER_PERIOD",
     "MuseGlimmerManifest",
+    "MuseGlimmerVariant",
     "MuseGlimmerWorkloadError",
     "OFFICIAL_FINGERPRINT",
     "OFFICIAL_FROZEN_SEMANTICS",
     "OFFICIAL_PARALLEL_LAYOUT",
     "OFFICIAL_PROJECTION_GROUPING",
     "SLIDING_ATTENTION",
+    "VARIANTS",
     "VOCAB_TILE",
     "default_manifest_path",
+    "detect_variant",
     "expected_layer_types",
+    "get_variant",
     "load_manifest",
     "manifest_identity_hash",
     "padded_vocab_size",
@@ -449,5 +616,6 @@ __all__ = [
     "text_weight_schema",
     "validate_manifest",
     "validate_text_config",
+    "variant_for_model_id",
     "weight_snapshot_hash",
 ]

@@ -11,6 +11,9 @@ Example:
   python tools/validation/models/museglimmer_reference.py --emit-json -
   python tools/validation/models/museglimmer_reference.py --checkpoint /path/to/Muse-Glimmer-30B
   python tools/validation/models/museglimmer_reference.py --checkpoint DIR --verify-shard-sha256
+  python tools/validation/models/museglimmer_reference.py --variant 1.5 --checkpoint DIR
+  python tools/validation/models/museglimmer_reference.py --variant auto --checkpoint DIR \
+      --check-prompt-identity
 """
 
 from __future__ import annotations
@@ -24,19 +27,29 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from rl_engine.models.muse_glimmer import workload  # noqa: E402
-from rl_engine.models.muse_glimmer.loader import verify_checkpoint  # noqa: E402
+from rl_engine.models.muse_glimmer.loader import (  # noqa: E402
+    verify_checkpoint,
+    verify_prompt_identity,
+)
 from rl_engine.models.muse_glimmer.operator_trace import MuseGlimmerSpec  # noqa: E402
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Emit the pinned Muse-Glimmer-30B fingerprint: model identity, config, frozen "
-            "semantics, projection grouping, parallel layout and weight snapshot."
+            "Emit a pinned Muse Glimmer fingerprint (default Muse-Glimmer-30B): model "
+            "identity, config, frozen semantics, projection grouping, parallel layout and "
+            "weight snapshot."
         )
     )
     parser.add_argument(
         "--manifest", type=Path, default=None, help="Manifest path (default: package manifest)."
+    )
+    parser.add_argument(
+        "--variant",
+        choices=(*workload.VARIANTS, "auto"),
+        default=None,
+        help="Registered variant (default 1.0); 'auto' identifies --checkpoint by config.json.",
     )
     parser.add_argument(
         "--workload-id", default=None, help="If set, must match the manifest workload_id."
@@ -55,13 +68,25 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --checkpoint, also hash every shard (about 60 GB of reads).",
     )
+    parser.add_argument(
+        "--check-prompt-identity",
+        action="store_true",
+        help="With --checkpoint, match the chat template and tokenizer files to the variant.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        manifest = workload.load_manifest(args.manifest)
+        variant = args.variant
+        if args.checkpoint is None and (variant == "auto" or args.check_prompt_identity):
+            raise workload.MuseGlimmerWorkloadError(
+                "--variant auto and --check-prompt-identity require --checkpoint"
+            )
+        if variant == "auto":
+            variant = workload.detect_variant(args.checkpoint).name
+        manifest = workload.load_manifest(args.manifest, variant=variant)
         if args.workload_id is not None and args.workload_id != manifest.workload_id:
             raise workload.MuseGlimmerWorkloadError(
                 f"--workload-id {args.workload_id!r} does not match manifest "
@@ -74,6 +99,11 @@ def main(argv: list[str] | None = None) -> int:
                 args.checkpoint, manifest, verify_shard_sha256=args.verify_shard_sha256
             )
             if args.checkpoint is not None
+            else None
+        )
+        prompt_revision = (
+            verify_prompt_identity(args.checkpoint, manifest.variant)
+            if args.check_prompt_identity
             else None
         )
     except (workload.MuseGlimmerWorkloadError, ValueError, KeyError, OSError) as exc:
@@ -111,6 +141,8 @@ def main(argv: list[str] | None = None) -> int:
     if report is not None:
         hashed = "all shards hashed" if report.shards_hashed else "shard hashes not checked"
         print(f"checkpoint: OK {report.path} ({report.text_tensor_count} text tensors, {hashed})")
+    if prompt_revision is not None:
+        print(f"prompt_identity: OK (files of revision {prompt_revision})")
 
     if args.emit_json:
         out_path = Path(args.emit_json)

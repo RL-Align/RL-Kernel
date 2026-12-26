@@ -1,0 +1,54 @@
+# Muse-Glimmer strict LoRA GRPO on Miles 95d7d277: the 8x H100 final run (plan 0.1 item 23; RELEASE v1).
+#   trainer : TorchTitan `rlk_muse_glimmer`, FSDP2 dp_shard 4 (TP1 arithmetic), GPUs 0-3
+#   rollout : four strict SGLang TP1 engines, one per GPU, GPUs 4-7
+#   sync    : LoRA-only NCCL broadcast from trainer rank 0 to the four engines (one group, world 5)
+#   gen 2 on both sides (RL_KERNEL_MUSE_OVERLAY=1 RL_KERNEL_MUSE_GEN2=1, CUBLASLT_WORKSPACE_SIZE=1,
+#   CUBLAS_WORKSPACE_CONFIG=:16:8): the launcher sets these (env.gated_env). Nothing here can turn them off.
+#
+# One recipe for both variants. The variant switch is `scripts/miles_e2e_lora/run_8x.sh --variant 1.0|1.5`.
+# It picks the checkpoint, the selected prompt set and the step count; see
+# docs/integrations/orchestrators/miles/muse-glimmer.md, section "The 8x run".
+# Keys are recipe.DEFAULTS, a closed set: an unknown key fails the launch (recipe.load_config).
+# Keys added by the release tracks for the 8x layout (decode CUDA graphs, engine i == j probe) are listed in
+# ~/rlk-muse/miles/CONTRACTS.md, section "Release 8x layout".
+topology: disagg              # colocate is refused by the launcher (no memory-saver safeguards)
+trainer_gpus: 4               # Miles --actor-num-gpus-per-node 4; TorchTitan dp_shard = world = 4 (no dp_replicate, TP1)
+rollout_gpus: 4               # Miles --rollout-num-gpus 4 --rollout-num-gpus-per-engine 1 = four TP1 engines
+tp: 1                         # TP>1 raises "TP>1 not yet qualified (milestone TP-F)" (env.require_tp1)
+# plan items 19, 26: 8 prompts x n=8 = 64 samples = the global batch, so there is exactly one optimizer update per
+# rollout step (Miles --global-batch-size 64 --num-steps-per-rollout 1 --update-weights-interval 1). That is
+# 16 samples per DP rank and 16 sequences per engine per step.
+rollout_batch_size: 8
+n_samples_per_prompt: 8
+# The selection's sampling setting: the selected sets (0 < pass rate < 1 at n=8) were measured with max_new 512,
+# T=1, top_p 1 (probes/m2/sample_job.sh). A sequence is then at most 1024 + 512 tokens, far below the KV cap
+# (17 x 16384-token sequences per engine, 8X_READINESS 6b.7).
+rollout_max_response_len: 512
+rollout_max_prompt_len: 1024
+seq_length: 16384             # plan item 8 cap of the 30B trainer flavor; the M3 / 8x context
+sglang_context_length: 16384
+# Measured at 52 layers, strict TP1, context 16384 (M3-lite): static 0.85 gives weights 60.3 GB + KV, with a peak of
+# 75.9 GiB on the engine GPU and decode CUDA graphs off. Pinned to one value on all four engines (8X_READINESS 6b.3a).
+sglang_mem_fraction_static: 0.85
+sglang_chunked_prefill_size: 512   # the M1/M2/M3-lite gated value (a multiple of 512, plan 6.1)
+sglang_server_concurrency: 512
+lora_rank: 32                 # D5: rank 32, alpha 64 (scale 2.0)
+lora_alpha: 64
+lora_targets:                 # plan item 4: fully qualified; never the attention output gate, lm_head or embeddings
+  - "*.self_attn.q_proj"
+  - "*.self_attn.k_proj"
+  - "*.self_attn.v_proj"
+  - "*.self_attn.o_proj"
+  - "*.mlp.gate_proj"
+  - "*.mlp.up_proj"
+  - "*.mlp.down_proj"
+lr: 1.0e-5
+weight_decay: 0.0
+adam_beta1: 0.9
+adam_beta2: 0.98
+eps_clip: 0.2
+eps_clip_high: 0.28
+micro_batch_size: 1
+seed: 1234
+titan_model_flavor: full52    # a label only; the geometry comes from the checkpoint (52 layers)
+dump_details: true            # <out>/dump: the offline recount (miles_run_report) and the offline NC-C

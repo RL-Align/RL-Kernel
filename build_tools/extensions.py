@@ -249,6 +249,21 @@ def get_extensions():
             # CUDA IPC and the fixed-tree collective implementation are not
             # part of the ROCm extension.
             cuda_sources.append("csrc/cuda/collectives/deterministic_collective.cu")
+            # seg8_fp32_sm90.v1 GEMM: TMA + WGMMA, compiled in when KERNEL_ALIGN_DET_GEMM_SM90=1
+            # (RL_KERNEL_ENABLE_SM90); other CUDA builds carry host stubs that fail closed.
+            cuda_sources.append("csrc/cuda/gemm/seg8_gemm_sm90.cu")
+            # res_f1: residual + F1 norm consumer of the seg8 o_proj / down GEMMs (cp.async.bulk;
+            # same RL_KERNEL_ENABLE_SM90 gate and fail-closed host stubs as seg8).
+            cuda_sources.append("csrc/cuda/gemm/seg8_res_f1_sm90.cu")
+            # gen-2 op qkvg: fused q|k|v|gate seg8 GEMM + F2 epilogue (own namespace seg8qk).
+            cuda_sources.append("csrc/cuda/gemm/seg8_qkvg_f2_sm90.cu")
+            # gen-2 op gateup: gate/up + F5 SwiGLU seg8 kernels (own namespace seg8gu).
+            cuda_sources.append("csrc/cuda/gemm/seg8_gateup_gemm_sm90.cu")
+            cuda_sources.append("csrc/cuda/gemm/seg8_gateup_swiglu_sm90.cu")
+            # seg8_lora_fp32_sm90.v1 fold point: the base launch writing the FP32 subtree planes
+            # (own TU, namespace seg8lb) and the light kernel folding them with the LoRA term.
+            cuda_sources.append("csrc/cuda/gemm/seg8_lora_base_sm90.cu")
+            cuda_sources.append("csrc/cuda/gemm/seg8_lora_fold_sm90.cu")
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
@@ -287,6 +302,9 @@ def get_extensions():
             # Muse Glimmer gated attention (RFC #501 F4): NVIDIA PTX (mma.sync, ex2/lg2).
             # ROCm runs the Triton kernels of the same contract instead.
             cuda_sources.append("csrc/cuda/attention/gated_attention.cu")
+            # Muse overlay op gated_attn (kernel loop commit 6ceb637ed) under its own names;
+            # Python selects it only with RL_KERNEL_MUSE_OVERLAY=1 (rl_engine/ops/muse_overlay.py).
+            cuda_sources.append("csrc/cuda/attention/gated_attention_ov_attn.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
@@ -393,6 +411,13 @@ def get_extensions():
             sm90_srcs = [
                 "csrc/cuda/logprob/fused_logp_sm90.cu",
                 "csrc/cuda/logprob/fused_linear_logp_sm90.cu",  # TMA + WGMMA fused linear log-prob
+                # Muse softcap LM-head forward on warp-specialized TMA + WGMMA (overlay) and the
+                # overlay's bounded-scratch backward kernels (projection recompute in the forward
+                # file; dW with FP32 carry, dHidden, fused dz / VJP).
+                "csrc/cuda/logprob/softcap_linear_logp_wgmma_sm90.cu",
+                "csrc/cuda/logprob/softcap_dw_wgmma_sm90.cu",
+                "csrc/cuda/logprob/softcap_dh_wgmma_sm90.cu",
+                "csrc/cuda/logprob/softcap_vjp_sm90.cu",
                 "csrc/cuda/logprob/batch_invariant_logp_kernel_sm90.cu",  # TMA batch-invariant logp
                 "csrc/cuda/rope/rope_sm90.cu",  # RoPE rotate-half apply, gated to SM90 build
                 # Single-card batch-invariant embedding/lm-head.
@@ -405,6 +430,8 @@ def get_extensions():
                 cuda_sources.extend(present_sm90)
                 nvcc_flags.append(f"-gencode=arch=compute_{tma_arch},code=sm_{tma_arch}")
                 cxx_flags.append("-DKERNEL_ALIGN_WITH_SM90")
+                # Only gated_attention_ov_attn.cu reads it (its WGMMA kernels need sm_90a).
+                nvcc_flags.append("-DRLK_OV_ATTN_SM90A")
                 if "-lcuda" not in extra_link_args:
                     extra_link_args.append("-lcuda")
 

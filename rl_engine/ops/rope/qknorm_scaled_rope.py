@@ -182,5 +182,15 @@ def qknorm_scaled_rope(
 
     Q/K must be finite BF16 with finite FP32 squares and partial sums in each
     128-channel head. Overflow silently zeros the affected head's forward output.
+
+    ``backend="reference"`` (never automatic) runs the fixed-tree PyTorch reference on any
+    device with ordinary autograd and accepts unregistered tables such as
+    ``rl_engine.reference.rope.qknorm_scaled_rope.build_rope_table``.
     """
+    if backend == "reference":
+        from rl_engine.reference.rope.qknorm_scaled_rope import (
+            qknorm_scaled_rope_fixed_tree_reference,
+        )
+
+        return qknorm_scaled_rope_fixed_tree_reference(q, k, positions, cos, sin, is_local=is_local)
     return _QKNormScaledRoPE.apply(q, k, positions, cos, sin, is_local, backend)

@@ -1,0 +1,38 @@
+# Strict Muse Glimmer SGLang rollout (plan 0.1 strict-v1 flags; guards.py checks the RESOLVED args).
+# sglang-miles 0a126aaf; package rl_engine.integrations.engines.rollout.sglang.models.
+env:
+  SGLANG_EXTERNAL_MODEL_PACKAGE: rl_engine.integrations.engines.rollout.sglang.models
+  RL_KERNEL_MUSE_SGLANG_MODE: strict        # passthrough = NC-B
+  RL_KERNEL_MUSE_BACKEND: cuda
+  RL_KERNEL_MUSE_READBACK_DIR: null         # set per run
+  RL_KERNEL_MUSE_SGLANG_CHECK_SLOTS: "0"    # 1 in probes (host sync)
+  RL_KERNEL_MUSE_SGLANG_GRAPHS: decode      # item 25 strict decode graphs (eager: disable_decode_cuda_graph)
+  # gen 2 (plan item 28), read by L1 on both sides:
+  # RL_KERNEL_MUSE_OVERLAY: "1"
+  # RL_KERNEL_MUSE_GEN2: "1"
+  # RL_KERNEL_MUSE_GEN2_OPS: seg8,qkvg,gateup,resf1,lora
+server_args:
+  tp_size: 1                                # TP>1 not yet qualified (milestone TP-F)
+  language_model_only: true
+  dtype: bfloat16
+  kv_cache_dtype: bfloat16
+  page_size: 16
+  disable_radix_cache: true
+  disable_prefill_cuda_graph: true
+  disable_decode_cuda_graph: false          # strict decode graphs (pure-decode buckets only)
+  cuda_graph_backend_decode: full
+  cuda_graph_max_bs_decode: 64
+  disable_hybrid_swa_memory: true
+  enable_mixed_chunk: false
+  chunked_prefill_size: 8192                # -1 or a multiple of 512
+  context_length: 40960                     # <= 131072 (certified)
+lora:
+  enable_lora: true
+  max_lora_rank: 32
+  max_device_loras: 1
+  lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+admission:                                  # refused otherwise
+  temperature: 1.0
+  top_p: 1.0
+  top_k: -1
+  min_p: 0.0

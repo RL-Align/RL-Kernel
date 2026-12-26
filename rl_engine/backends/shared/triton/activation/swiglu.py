@@ -8,8 +8,11 @@ dtype on store — the same dual-path contract as the PyTorch references:
   silu(x)      = x * sigmoid(x)
   swiglu(g, u) = silu(g) * u
 
-All launches disable implicit FMA so the multiply and add in the SiLU
-derivative round separately in FP32 on every backend.
+On NVIDIA the launches keep Triton's default FP contraction. nvcc's default
+build of ``csrc/cuda/activation/activation.cu`` fuses ``1 + expf(-x)`` and
+``1 + x * (1 - s)`` into FMAs, and Triton fuses the same two sites, so the CUDA
+and Triton kernels stay bitwise equal. Other backends disable implicit FMA so
+the multiply and add in the SiLU derivative round separately in FP32.
 FP16 and BF16 outputs and gradients keep the FP32 product's sign when they round to zero.
 Element-wise and row-independent, so Axis-A batch invariance holds bitwise.
 
@@ -46,6 +49,7 @@ from rl_engine.contracts.operators.activation import SwiGLUPackedOrder
 _SUPPORTED_DEVICES = ("cuda", "hip", "xpu", "musa")
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _USE_HIP_FP16_CAST = tl.constexpr(torch.version.hip is not None)
+_ENABLE_FP_FUSION = torch.version.cuda is not None and torch.version.hip is None
 
 
 def _validate_dtype(x: Tensor, name: str) -> None:
@@ -293,7 +297,7 @@ def _launch_silu_fwd(x: Tensor) -> Tensor:
     grid = (triton.cdiv(n, _BLOCK),)
     device_module = torch.get_device_module(x_c.device)
     with device_module.device(x_c.device):
-        _silu_fwd_kernel[grid](x_c, y, n, BLOCK=_BLOCK, enable_fp_fusion=False)
+        _silu_fwd_kernel[grid](x_c, y, n, BLOCK=_BLOCK, enable_fp_fusion=_ENABLE_FP_FUSION)
     return y
 
 
@@ -308,7 +312,7 @@ def _launch_silu_bwd(dy: Tensor, x: Tensor) -> Tensor:
     grid = (triton.cdiv(n, _BLOCK),)
     device_module = torch.get_device_module(x_c.device)
     with device_module.device(x_c.device):
-        _silu_bwd_kernel[grid](dy_c, x_c, dx, n, BLOCK=_BLOCK, enable_fp_fusion=False)
+        _silu_bwd_kernel[grid](dy_c, x_c, dx, n, BLOCK=_BLOCK, enable_fp_fusion=_ENABLE_FP_FUSION)
     return dx
 
 
@@ -329,7 +333,9 @@ def _launch_swiglu_fwd(gate: Tensor, up: Tensor) -> Tensor:
     # backend's guard (torch.cuda also covers ROCm) and restore the caller on exit.
     device_module = torch.get_device_module(gate_c.device)
     with device_module.device(gate_c.device):
-        _swiglu_fwd_kernel[grid](gate_c, up_c, y, n, BLOCK=_BLOCK, enable_fp_fusion=False)
+        _swiglu_fwd_kernel[grid](
+            gate_c, up_c, y, n, BLOCK=_BLOCK, enable_fp_fusion=_ENABLE_FP_FUSION
+        )
     return y
 
 
@@ -361,7 +367,7 @@ def _launch_swiglu_bwd(dy: Tensor, gate: Tensor, up: Tensor) -> tuple[Tensor, Te
             d_up,
             n,
             BLOCK=_BLOCK,
-            enable_fp_fusion=False,
+            enable_fp_fusion=_ENABLE_FP_FUSION,
         )
         _swiglu_dgate_kernel[grid](
             dy_c,
@@ -370,7 +376,7 @@ def _launch_swiglu_bwd(dy: Tensor, gate: Tensor, up: Tensor) -> tuple[Tensor, Te
             d_gate,
             n,
             BLOCK=_BLOCK,
-            enable_fp_fusion=False,
+            enable_fp_fusion=_ENABLE_FP_FUSION,
         )
     return d_gate, d_up
 
@@ -398,7 +404,7 @@ def _launch_swiglu_packed_fwd(
             WIDTH=width,
             GATE_FIRST=packed_order is SwiGLUPackedOrder.GATE_UP,
             BLOCK=_BLOCK,
-            enable_fp_fusion=False,
+            enable_fp_fusion=_ENABLE_FP_FUSION,
         )
     return y
 
@@ -425,7 +431,7 @@ def _launch_swiglu_packed_bwd(
             WIDTH=width,
             GATE_FIRST=packed_order is SwiGLUPackedOrder.GATE_UP,
             BLOCK=_BLOCK,
-            enable_fp_fusion=False,
+            enable_fp_fusion=_ENABLE_FP_FUSION,
         )
         _swiglu_packed_bwd_gate_kernel[grid](
             grad_y_c,
@@ -435,7 +441,7 @@ def _launch_swiglu_packed_bwd(
             WIDTH=width,
             GATE_FIRST=packed_order is SwiGLUPackedOrder.GATE_UP,
             BLOCK=_BLOCK,
-            enable_fp_fusion=False,
+            enable_fp_fusion=_ENABLE_FP_FUSION,
         )
     return grad_packed_input
 

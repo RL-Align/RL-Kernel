@@ -370,6 +370,184 @@ def test_left_fold_collective_is_detected(tool, monkeypatch):
     assert not torch.equal(outs[0], tp1)
 
 
+# --- bounded collective staging -------------------------------------------------------------
+
+
+def _bounded_collective(tool, capacity):
+    """The simulated fixed-tree collective with the production ``max_size_bytes`` check."""
+
+    class Bounded(tool.ThreadedBalancedTreeCollective):
+        max_size_bytes = capacity
+
+        def __init__(self, shared, rank):
+            super().__init__(shared, rank)
+            self.calls = []
+
+        def all_reduce(self, input):
+            nbytes = input.numel() * input.element_size()
+            if nbytes > self.max_size_bytes:
+                # Same check as TorchDistributedDeterministicCollective / DeterministicCollective.
+                raise ValueError(
+                    f"input requires {nbytes} bytes but max_size_bytes={self.max_size_bytes}"
+                )
+            self.calls.append(tuple(input.shape))
+            return super().all_reduce(input)
+
+    return Bounded
+
+
+def _run_ranks(tp, fn):
+    shared = {"world": tp, "barrier": threading.Barrier(tp), "slots": {}}
+    results = {}
+
+    def worker(rank):
+        try:
+            results[rank] = fn(rank, shared)
+        except BaseException as exc:
+            shared["barrier"].abort()
+            results[rank] = exc
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in range(tp)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for rank in range(tp):
+        if isinstance(results[rank], BaseException):
+            raise results[rank]
+    return [results[rank] for rank in range(tp)]
+
+
+def _single_call_input_grad(grads, weights, collective, linear):
+    """The pre-slicing column dX: all lanes stacked into ONE all_reduce, FP32 lane sum."""
+
+    roots = [linear(g, w.t()) for g, w in zip(grads, weights, strict=True)]
+    reduced = collective.all_reduce(torch.stack(roots))
+    total = reduced[0].float()
+    for lane in range(1, reduced.size(0)):
+        total = total + reduced[lane].float()
+    return total.to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("tp", [2, 8])
+def test_token_slices_match_the_single_call_bytewise(tool, monkeypatch, tp):
+    """A staging buffer of 3 two-lane rows forces slices; bytes equal one call and TP1."""
+
+    monkeypatch.setattr(
+        tct, "FIXED_TREE_COLLECTIVES", tct.FIXED_TREE_COLLECTIVES | {tool.SIMULATED_BACKEND_ID}
+    )
+    tokens, hidden = 10, 64
+    specs = [tct.ProjectionSpec(f"lane{i}", tct.COLUMN_PARALLEL, hidden, 8 * 32) for i in (0, 1)]
+    row = tct.ProjectionSpec("row", tct.ROW_PARALLEL, 8 * 32, hidden)
+    gen = torch.Generator().manual_seed(11)
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=gen).to(torch.bfloat16)
+
+    grads = [randn(tokens, s.out_features) for s in specs]
+    weights = [randn(s.out_features, hidden) for s in specs]
+    x, w_row = randn(tokens, row.in_features), randn(hidden, row.in_features)
+    tp1_dx = tct.column_parallel_input_grad(grads, weights, specs)
+    tp1_y = tct.row_parallel_forward(x, w_row, row)
+    bounded = _bounded_collective(tool, 3 * 2 * hidden * 2)
+    linear = tct.reference_tree_linear
+
+    def rank_fn(rank, shared):
+        g = [tct.shard_activation(t, s, rank, tp) for t, s in zip(grads, specs, strict=True)]
+        ws = [tct.shard_weight(t, s, rank, tp) for t, s in zip(weights, specs, strict=True)]
+        sliced = bounded(shared, rank)
+        dx = tct.column_parallel_input_grad(g, ws, specs, collective=sliced)
+        y = tct.row_parallel_forward(
+            tct.shard_activation(x, row, rank, tp),
+            tct.shard_weight(w_row, row, rank, tp),
+            row,
+            collective=sliced,
+        )
+        single = _single_call_input_grad(
+            g, ws, tool.ThreadedBalancedTreeCollective(shared, rank), linear
+        )
+        with pytest.raises(ValueError, match="max_size_bytes"):
+            _single_call_input_grad(g, ws, sliced, linear)
+        return dx, y, single, sliced.calls
+
+    for dx, y, single, calls in _run_ranks(tp, rank_fn):
+        assert torch.equal(dx, single)
+        assert torch.equal(dx, tp1_dx)
+        assert torch.equal(y, tp1_y)
+        # Column dX: 3 + 3 + 3 + 1 token rows of two lanes; row output: 6 + 4 token rows.
+        assert calls == [(2, 3, hidden)] * 3 + [(2, 1, hidden), (6, hidden), (4, hidden)]
+
+
+def _exact_leaf_tree_linear(a, w):
+    """[G] for small-integer inputs: FP32 32-term leaves are exact in any order, so a matmul
+    per leaf gives the gold leaf; leaves and merges round to BF16 on the leaf-space mid-split."""
+
+    leaf = tct.GEMM_TREE_LEAF
+    leaves = [
+        (a[:, k : k + leaf].float() @ w[:, k : k + leaf].float().t()).to(torch.bfloat16)
+        for k in range(0, a.size(1), leaf)
+    ]
+
+    def merge(lo, hi):
+        if hi - lo == 1:
+            return leaves[lo]
+        mid = lo + (hi - lo) // 2
+        return merge(lo, mid) + merge(mid, hi)
+
+    return merge(0, len(leaves))
+
+
+def test_column_group_above_default_staging_matches_tp1(tool, monkeypatch):
+    """Muse width at the first token count whose stacked two-lane dX exceeds 64 MiB."""
+
+    from rl_engine.distributed.transports.rccl import _DEFAULT_MAX_SIZE_BYTES
+
+    monkeypatch.setattr(
+        tct, "FIXED_TREE_COLLECTIVES", tct.FIXED_TREE_COLLECTIVES | {tool.SIMULATED_BACKEND_ID}
+    )
+    hidden = int(w.OFFICIAL_FINGERPRINT["hidden_size"])
+    two_lane_row = 2 * hidden * 2
+    tokens = _DEFAULT_MAX_SIZE_BYTES // two_lane_row + 1
+    assert tokens == 2521 and tokens * two_lane_row > _DEFAULT_MAX_SIZE_BYTES
+    specs = [tct.ProjectionSpec(f"lane{i}", tct.COLUMN_PARALLEL, hidden, 8 * 32) for i in (0, 1)]
+    gen = torch.Generator().manual_seed(5)
+
+    def randint(*shape):
+        return torch.randint(-8, 9, shape, generator=gen).to(torch.bfloat16)
+
+    grads = [randint(tokens, s.out_features) for s in specs]
+    weights = [randint(s.out_features, hidden) for s in specs]
+    linear = _exact_leaf_tree_linear
+    # Pin the fast linear to the [G] gold on these inputs; leaves and merges do round.
+    head = grads[0][:4], weights[0].t()
+    assert torch.equal(linear(*head), tct.reference_tree_linear(*head))
+    tp1 = tct.column_parallel_input_grad(grads, weights, specs, linear=linear)
+    bounded = _bounded_collective(tool, _DEFAULT_MAX_SIZE_BYTES)
+
+    def rank_fn(rank, shared):
+        g = [tct.shard_activation(t, s, rank, 2) for t, s in zip(grads, specs, strict=True)]
+        ws = [tct.shard_weight(t, s, rank, 2) for t, s in zip(weights, specs, strict=True)]
+        collective = bounded(shared, rank)
+        with pytest.raises(ValueError, match="max_size_bytes"):
+            _single_call_input_grad(g, ws, collective, linear)
+        dx = tct.column_parallel_input_grad(g, ws, specs, collective=collective, linear=linear)
+        return dx, collective.calls
+
+    for dx, calls in _run_ranks(2, rank_fn):
+        assert torch.equal(dx, tp1)
+        assert calls == [(2, tokens - 1, hidden), (2, 1, hidden)]
+
+
+def test_staging_below_one_token_row_fails_closed():
+    spec = tct.ProjectionSpec("p", tct.ROW_PARALLEL, 8 * 32, 64)
+    collective = _FakeCollective("torch_distributed_balanced_tree")
+    collective.max_size_bytes = 64 * 2 - 1
+    x = torch.zeros(3, spec.in_features // 2, dtype=torch.bfloat16)
+    weight = torch.zeros(spec.out_features, spec.in_features // 2, dtype=torch.bfloat16)
+    with pytest.raises(tct.CanonicalTreeError, match="one token row"):
+        tct.row_parallel_forward(x, weight, spec, collective=collective)
+
+
 def test_validation_tool_threads_end_to_end(tool, tmp_path):
     allowed = tct.FIXED_TREE_COLLECTIVES
     report = tmp_path / "report.json"

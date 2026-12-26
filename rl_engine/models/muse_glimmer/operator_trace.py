@@ -14,7 +14,6 @@ from typing import Any
 
 from rl_engine.models.muse_glimmer.workload import (
     FULL_ATTENTION,
-    OFFICIAL_FINGERPRINT,
     OFFICIAL_PARALLEL_LAYOUT,
     SLIDING_ATTENTION,
     MuseGlimmerManifest,
@@ -119,7 +118,7 @@ class MuseGlimmerSpec:
         m = manifest if manifest is not None else load_manifest()
         ident = m.model_identity
         text = m.text_config
-        for key, expected in OFFICIAL_FINGERPRINT.items():
+        for key, expected in m.variant.fingerprint.items():
             if text.get(key) != expected:
                 raise ValueError(
                     f"museglimmer_operator_trace forbids architecture shrink/drift: text_config "

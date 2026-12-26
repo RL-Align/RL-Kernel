@@ -9,8 +9,9 @@ import torch
 import torch.distributed as dist
 
 from rl_engine.distributed.algorithms.collectives import create_deterministic_collective
+from rl_engine.distributed.algorithms.kv_head_layout import KVHeadLayout
 from rl_engine.models.muse_glimmer.dense_gemm import dense_gemm
-from rl_engine.models.muse_glimmer.kv_head_replication import KVHeadLayout, project_qkvg
+from rl_engine.models.muse_glimmer.kv_head_replication import project_qkvg
 from rl_engine.ops.attention.gated_attention import (
     global_gated_attention,
     global_gated_attention_paged,

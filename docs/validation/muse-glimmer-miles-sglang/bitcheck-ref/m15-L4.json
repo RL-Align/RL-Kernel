@@ -1,0 +1,367 @@
+{
+ "cases": {
+  "_checks": {
+   "gen1 model has no gen-2 op": true,
+   "E gen1 contract == base": true,
+   "E gen2 contract differs from gen1": true,
+   "E tag of qkvg": true,
+   "E kernel id qkvg": true,
+   "E tag of gateup": true,
+   "E kernel id gateup": true,
+   "E tag of lora": true,
+   "E kernel id lora": true,
+   "E tag of resf1": true,
+   "E kernel id resf1": true,
+   "E tag of seg8": true,
+   "E kernel id seg8": true,
+   "E readback lists every op with kernel id + commit": true,
+   "E overlay ids present": true,
+   "E evidence trainer gen2 == rollout gen2 PASS": true,
+   "E evidence trainer gen2 vs rollout gen1 refused": true,
+   "B no fixed-leaf / gen-1 LoRA call in a gen-2 train fwd+bwd + logits": true,
+   "B train8 fwd+bwd run-to-run byte-identical": true,
+   "B recompute == no recompute (bytes)": true,
+   "B grads finite + non-zero": true,
+   "B counter control: gen-1 run is counted": true,
+   "C train8 no-grad == autograd forward": true,
+   "C train rows B=8 == B=1 (LoRA)": true,
+   "C train rows B=8 == B=1 (no LoRA: fused qkvg/gateup/resf1)": true,
+   "C M2 B=64 == B=8 == B=1 rows (lora)": true,
+   "C M2 B=64 == B=8 == B=1 rows (base)": true,
+   "C LoRA B=0 (masters, autograd) == base (no LoRA, no grad, fused ops)": true,
+   "C installed BF16 adapters (train layout) == FP32 masters autograd": true,
+   "C paged 512-chunks B=8 (+2 decodes) == trainer masters rows": true,
+   "C paged B=1 prefill + decodes (2047/2048/2049) == trainer rows": true,
+   "C paged 1000-chunks B=8 == trainer rows": true,
+   "C logprob gate trainer vs rollout": true,
+   "C decode B=64 == B=8 == B=1 rows (prefill + 6 decodes)": true,
+   "C decode rows == train-layout rows (installed adapters)": true
+  }
+ },
+ "digests": {
+  "train8.hidden": "01d68bfbbcfa1d03601ffc03af840bec2eb878533a5ec40c7b54ce5f320f3237",
+  "train8.logp": "ffb8a083fe645ef236fed60bea184629611678e83176417845e1d86465c5a9c4",
+  "train8.grad.model.language_model.layers.0.mlp.down_proj.lora_A.weight": "ae204ed1e463f4491743640107c94c149e4d01a4feda8852d70a2933060ae7f7",
+  "train8.grad.model.language_model.layers.0.mlp.down_proj.lora_B.weight": "6aa45c5822db03122dad133325fea14b43afae3ca5dad667e481865dd5396cdd",
+  "train8.grad.model.language_model.layers.0.mlp.gate_proj.lora_A.weight": "ec8b9ebda5eb24b4e4d4284d4f621bb4ab0cd0ee764d1b1bcedb7fe4fab486c0",
+  "train8.grad.model.language_model.layers.0.mlp.gate_proj.lora_B.weight": "fe66d151316cd3f648366959cb1b9762ee3c05f3a2c3ed6259240ba2344b4ae1",
+  "train8.grad.model.language_model.layers.0.mlp.up_proj.lora_A.weight": "9f264ad4a156afc19553b55bfde079514c1b00011c84c49ca1df7cfe879695df",
+  "train8.grad.model.language_model.layers.0.mlp.up_proj.lora_B.weight": "1368e57a28e7768b0f9a55a9cff08708378b882fd893bc4fb826a59ea1cc9391",
+  "train8.grad.model.language_model.layers.0.self_attn.k_proj.lora_A.weight": "d1937c0182809a808c2bd4f3ff09e848d747902b9a9e6038c5cd32ed22c956e4",
+  "train8.grad.model.language_model.layers.0.self_attn.k_proj.lora_B.weight": "0e9f712f286c8cd3c846da510342a998c6cac074bf4618e589007fea49b67f43",
+  "train8.grad.model.language_model.layers.0.self_attn.o_proj.lora_A.weight": "53c31c20b8a2e61b3e5f8781f15606064bcc808dece9df21568b231a8b8850fc",
+  "train8.grad.model.language_model.layers.0.self_attn.o_proj.lora_B.weight": "43c5b95ed5aa130cadc348040dc27098eb1474d90deee8cedbe4fae303280e2b",
+  "train8.grad.model.language_model.layers.0.self_attn.q_proj.lora_A.weight": "399bb39e0076feefc2a4e70e211416254ed09d0c67a16a760e7f583dfa1fe9dc",
+  "train8.grad.model.language_model.layers.0.self_attn.q_proj.lora_B.weight": "68320cb96d37b6c5dce8abf8cf5aa3e412f546cf984f474ff70cc0d0e96beb2a",
+  "train8.grad.model.language_model.layers.0.self_attn.v_proj.lora_A.weight": "f968418a3d6a5d2cdfcfd72ccd11145079ef08212e66566b0a6644b5c606c2a3",
+  "train8.grad.model.language_model.layers.0.self_attn.v_proj.lora_B.weight": "7815c325007a007f1f3b7492aeee8f94019842fc6c7309f4795df2bf71f8689b",
+  "train8.grad.model.language_model.layers.1.mlp.down_proj.lora_A.weight": "eec48d76801e7cd6725513703c41be90c55d6f166db6e1949d5a46f4404c3093",
+  "train8.grad.model.language_model.layers.1.mlp.down_proj.lora_B.weight": "19d4085942c0946656ae2cb1bc065f04a0dc78210cf40f58986e5fca708a2365",
+  "train8.grad.model.language_model.layers.1.mlp.gate_proj.lora_A.weight": "546fa4828441ff75bb9f16f9e07e135e45ace1027fbc48cf9622f3e6f8140fa0",
+  "train8.grad.model.language_model.layers.1.mlp.gate_proj.lora_B.weight": "8ba565783b35be30ec5dbfa531b5d89b2bbfb918db9d290ddc27a5802fdbb62e",
+  "train8.grad.model.language_model.layers.1.mlp.up_proj.lora_A.weight": "280774cc3a4de5b42b037cf98bb4101c3d550c4844a01531cce3916bf1af879b",
+  "train8.grad.model.language_model.layers.1.mlp.up_proj.lora_B.weight": "b2cec8a5970b21f028c32f8648af498d0c46e4c5e53099ca4d225778d0a4a126",
+  "train8.grad.model.language_model.layers.1.self_attn.k_proj.lora_A.weight": "044e4f0781cb24a2fe0e62f38c8c9be60846bb5767f806b85283c6c5666b51ce",
+  "train8.grad.model.language_model.layers.1.self_attn.k_proj.lora_B.weight": "d778549e2e0da4c095f4268cadde07185e4b6df6d34146f9bbed5cd0929dbb9a",
+  "train8.grad.model.language_model.layers.1.self_attn.o_proj.lora_A.weight": "a34f0506c1d841d845c46a1c82cd2bd5dc7806b920c715cd4cfc6725915bdb84",
+  "train8.grad.model.language_model.layers.1.self_attn.o_proj.lora_B.weight": "ec0fc7d570cfaf3c2857379a1e2b13446e46d5213a9b600d226328cbc52ee4ca",
+  "train8.grad.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": "fb141cc8697e07825c1fd7cd89d912d0cb0dca7dc120be7bb200d7a7f06be4d1",
+  "train8.grad.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": "6d42fe8768c2b99073d3796236dc80e66062294bce736656432ef27d710f2a6c",
+  "train8.grad.model.language_model.layers.1.self_attn.v_proj.lora_A.weight": "f2107f34843ba970e614e6ba962707c1ff84eaf48bab3db98fe0171cda224c27",
+  "train8.grad.model.language_model.layers.1.self_attn.v_proj.lora_B.weight": "10659929fdb45ec6abbd1f3bdddd25df90cf4ab035f0f25e4d3db230b5272719",
+  "train8.grad.model.language_model.layers.2.mlp.down_proj.lora_A.weight": "dc2c7517e3369693ebe0b321bc9aafd5efa426292d4ea14a4126802b30db6c06",
+  "train8.grad.model.language_model.layers.2.mlp.down_proj.lora_B.weight": "890adae9d8fc29a6b36709b431337a28bccc4e083961b4982c40f50c4ef2391f",
+  "train8.grad.model.language_model.layers.2.mlp.gate_proj.lora_A.weight": "cd923c2daf900674b89a07bd6d1ddcd69c527e68d56a722b0664a28a3ef68ffb",
+  "train8.grad.model.language_model.layers.2.mlp.gate_proj.lora_B.weight": "08fd436b1adcdf7deae7672691f9ab6e7b081b9f5d6ff99f5ed24a7e550b182c",
+  "train8.grad.model.language_model.layers.2.mlp.up_proj.lora_A.weight": "2075718b5a7c211647be4c0b159840e7d103f097285760580a84e45fcee15373",
+  "train8.grad.model.language_model.layers.2.mlp.up_proj.lora_B.weight": "5923ea03851331dcefe55fbe0574cce8a09dbd3c3cac304956d6850c7ce0425a",
+  "train8.grad.model.language_model.layers.2.self_attn.k_proj.lora_A.weight": "8afffaed6220cf0dcc9bd305de3433dc2fed11d2a2ed3d4fac7c74e43b24e30c",
+  "train8.grad.model.language_model.layers.2.self_attn.k_proj.lora_B.weight": "402c68773d200fdb08494d6ec0b1e5292fff19c73b3701726a73f696bbcc7adf",
+  "train8.grad.model.language_model.layers.2.self_attn.o_proj.lora_A.weight": "9a24ba7ae4d0bb0088faa1a7c9101073a8f7a949967e1b02d850726b6f6df795",
+  "train8.grad.model.language_model.layers.2.self_attn.o_proj.lora_B.weight": "3cc1e57cf64cced293f41263ae52c59ab5116a4e54f32301f7419bf8eba454ed",
+  "train8.grad.model.language_model.layers.2.self_attn.q_proj.lora_A.weight": "60ccb1c9d743f59984dfae9091a8f4575b941fb7b1673697b30388a1c3b35ec2",
+  "train8.grad.model.language_model.layers.2.self_attn.q_proj.lora_B.weight": "c60219f65932a4a64e65ffabcf30faf655e04a9d5b53dd4265b2b45d2a637122",
+  "train8.grad.model.language_model.layers.2.self_attn.v_proj.lora_A.weight": "6ec9d67e283abf9f7d18d6556ed6d2e1bebd14c4bc66b49552c1da84f3536b9c",
+  "train8.grad.model.language_model.layers.2.self_attn.v_proj.lora_B.weight": "9ff4e88956e20dfe443c3ad0834569c549a7ebce9fa7ad4449327b4a9fe49800",
+  "train8.grad.model.language_model.layers.3.mlp.down_proj.lora_A.weight": "9ce8dcfff8239de5189ee26a976fa458a618234630c4d904582f77d313b69d69",
+  "train8.grad.model.language_model.layers.3.mlp.down_proj.lora_B.weight": "e454fe20765a3c8654a2a975067bb6ae837791c47359dae89adcd5ce94920369",
+  "train8.grad.model.language_model.layers.3.mlp.gate_proj.lora_A.weight": "3a2cdb27474b4db99cd196909fce5cb7c92755d0521aecca9eaa9ecc15b67ca1",
+  "train8.grad.model.language_model.layers.3.mlp.gate_proj.lora_B.weight": "75e8615c4b294769db5c10c81bc192b91cf73f3d4c6f2328db49622539946114",
+  "train8.grad.model.language_model.layers.3.mlp.up_proj.lora_A.weight": "2bc068456e0decc939786f11f269195bf2c42e1f2721a43b531bad5b7cce8bf7",
+  "train8.grad.model.language_model.layers.3.mlp.up_proj.lora_B.weight": "be3d45f4ef2d69efa6c444284b7ea7abeb53b60ec559ad3e22d4185cd73579d8",
+  "train8.grad.model.language_model.layers.3.self_attn.k_proj.lora_A.weight": "27006ebcc99f1d4789cee4fd9efccc5fca267d4f67f9120d6fc35765fc1c9ef7",
+  "train8.grad.model.language_model.layers.3.self_attn.k_proj.lora_B.weight": "b1cbd8e507b69cd07a2cb4dc2a803e7579156f8747ae742c44204e844260d466",
+  "train8.grad.model.language_model.layers.3.self_attn.o_proj.lora_A.weight": "9765e843915f3d6da6e20b5a85f4a9ca26ca06408b19c147d51ed414e5750890",
+  "train8.grad.model.language_model.layers.3.self_attn.o_proj.lora_B.weight": "835dc4bf519956124ecaf38d0848e2f04fe25d3a282a3bc8be1ada7c59a505b5",
+  "train8.grad.model.language_model.layers.3.self_attn.q_proj.lora_A.weight": "6455ad8f5b32710eac6d1b1b8a502c658441fc9a2f06f96e75a341266c303f6e",
+  "train8.grad.model.language_model.layers.3.self_attn.q_proj.lora_B.weight": "f8a7514ec42e7eaa086b56ebd97c8fb8e3c12f7ce270c7648b7c048933c8c404",
+  "train8.grad.model.language_model.layers.3.self_attn.v_proj.lora_A.weight": "5681872ae3282017e31bbf56f47a62d6bd883568041d24a3bbda43167daf696f",
+  "train8.grad.model.language_model.layers.3.self_attn.v_proj.lora_B.weight": "7bd403bae0edc00232074fadcbe21c505b305bf3915e2b68cf4e511ee9220ecf",
+  "input.ids8": "cd7ed8c7017f42b2cd638a9991c9a22f26198ea66fe0444311fffa40700633a6",
+  "input.lora": "3c366877b487396754c0ec37a2dbc9fff48e859adbfc77a0b5297300fa0a60a0",
+  "gen1.train8.hidden": "e0c5d86e63178dbe351151e5d345cedfd0505bd47e1bcf2bbf8daf3835d021fe",
+  "gen1.train8.logp": "0e82ffeb542671a181542ae0a53dfa643a612cc6927ecd55385594fc2930c943",
+  "gen1.train8.grad.model.language_model.layers.0.mlp.down_proj.lora_A.weight": "fd5b9df73788407f07e78b1fa58b1b4e84e79cb900b253d1675bb4e4c045d9de",
+  "gen1.train8.grad.model.language_model.layers.0.mlp.down_proj.lora_B.weight": "3a3e9722241223c80895dc988fa3536090fee5ecc0b84cdf0d9b97df76615e5a",
+  "gen1.train8.grad.model.language_model.layers.0.mlp.gate_proj.lora_A.weight": "c4b99dbb0830421972ca03a452123070635eb86c70446f17fa228fd9a7040617",
+  "gen1.train8.grad.model.language_model.layers.0.mlp.gate_proj.lora_B.weight": "3daa4a7eb338a7693362d3e76630facd6714b659d3327b9492471d1f5e75e276",
+  "gen1.train8.grad.model.language_model.layers.0.mlp.up_proj.lora_A.weight": "f32ab03e3cd304bbbd3aa6915412743fff1be680c24692365f7fc31ff9b8ffeb",
+  "gen1.train8.grad.model.language_model.layers.0.mlp.up_proj.lora_B.weight": "acc10e8635f84b7027bc10c420554ebedabf56d5331afd3a8f887d17c52db180",
+  "gen1.train8.grad.model.language_model.layers.0.self_attn.k_proj.lora_A.weight": "d9641c7acc16e2dfd0a56be93ba351a0d64dc260c8ecb52e2c9ab49f0cc39a8e",
+  "gen1.train8.grad.model.language_model.layers.0.self_attn.k_proj.lora_B.weight": "4787fc185b8d99df3f493a6fc9907ba19534eff9d09e3c00c7759f7220fe7894",
+  "gen1.train8.grad.model.language_model.layers.0.self_attn.o_proj.lora_A.weight": "633e6cb9cb599de462b9112e85ed1e1dae9f0d7f8c60223542b5f257ca5a73c7",
+  "gen1.train8.grad.model.language_model.layers.0.self_attn.o_proj.lora_B.weight": "bb4cb81f552ab1e549510d4595e21a4be636a7c6bde74e596034961704d5ca48",
+  "gen1.train8.grad.model.language_model.layers.0.self_attn.q_proj.lora_A.weight": "3d642d7f26732d7ca921d35a58680e654e636fc97e0a31f01b1b9725fc6abcc8",
+  "gen1.train8.grad.model.language_model.layers.0.self_attn.q_proj.lora_B.weight": "e629653717cccb18558ba6d77b377e7ec87c51146c96399daa971116e8fd3051",
+  "gen1.train8.grad.model.language_model.layers.0.self_attn.v_proj.lora_A.weight": "c597a4d45a1cd5fb0f187dd923b0ccbf9bd71bd8ab420700ebb4425f18eb8f12",
+  "gen1.train8.grad.model.language_model.layers.0.self_attn.v_proj.lora_B.weight": "6ada78bd768d0bb97cc28aa9ffbb05545ac62f76cfc7d22edaa5cf1d585faf6a",
+  "gen1.train8.grad.model.language_model.layers.1.mlp.down_proj.lora_A.weight": "31b0d777f18eb5db7e433084f85bc7b8a8625f08872a27711897ee11ed931d73",
+  "gen1.train8.grad.model.language_model.layers.1.mlp.down_proj.lora_B.weight": "45f3de4f55f1e930f04a013d9f97dd01b9ce3ba805bef0d7d6eef50a61be6253",
+  "gen1.train8.grad.model.language_model.layers.1.mlp.gate_proj.lora_A.weight": "36021ed413e1a5fb0bc9720a599b177eb6fc4b15080e27f89ced01e12e047ac3",
+  "gen1.train8.grad.model.language_model.layers.1.mlp.gate_proj.lora_B.weight": "d7d8a236d27d20c211c220b5265a05f07da5bfe40e8bd89102597c5a7df95419",
+  "gen1.train8.grad.model.language_model.layers.1.mlp.up_proj.lora_A.weight": "77f9e6e7a35b09bc531e1339b86c5e26b9d89452e6416c559bc98e2e28bfa1b0",
+  "gen1.train8.grad.model.language_model.layers.1.mlp.up_proj.lora_B.weight": "395793ba26dc9eebb616ededc45958d85f41b864dcda45188e011a03dbe54aae",
+  "gen1.train8.grad.model.language_model.layers.1.self_attn.k_proj.lora_A.weight": "6fd820e59b3a992b962328645ca92175426c65af10c783cf202035f6cf16a7b2",
+  "gen1.train8.grad.model.language_model.layers.1.self_attn.k_proj.lora_B.weight": "d30d65a463f51f5d6ae184cca76555d19a9eb5ab7c74735083c40c51f9a6b50d",
+  "gen1.train8.grad.model.language_model.layers.1.self_attn.o_proj.lora_A.weight": "c38480a76c1c9b059d19106cff54baf5059c281345cd4fdaa4d876221524f34c",
+  "gen1.train8.grad.model.language_model.layers.1.self_attn.o_proj.lora_B.weight": "0c11e60d6cf812eb975d5e9c98a884026e197709728ce60dc71e4dc874f60c54",
+  "gen1.train8.grad.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": "0fa4c2bbba37c71f9a4ce0cd00bdaacb1f504a5ec0ebb74eb44550043d1c047b",
+  "gen1.train8.grad.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": "8198df8592a030291ba95ce1488847ff2bae185585e40fece7ef6833256f8042",
+  "gen1.train8.grad.model.language_model.layers.1.self_attn.v_proj.lora_A.weight": "73291b5eb4d6b98ec6677bbf88972bc2cbf83bfefcba99451fb5dcff050607d6",
+  "gen1.train8.grad.model.language_model.layers.1.self_attn.v_proj.lora_B.weight": "dff83e33bd3cefec3361f05fa5312d6cceaa4371fc21995269659b466691a7a4",
+  "gen1.train8.grad.model.language_model.layers.2.mlp.down_proj.lora_A.weight": "8ed1a421fe413f2b1e0e23f21a61c00b973b251deef7e4296459b4698409d12f",
+  "gen1.train8.grad.model.language_model.layers.2.mlp.down_proj.lora_B.weight": "d68307dd1966076677c00e34a97f0b39adaefb75731c13a3c28baa33c485e117",
+  "gen1.train8.grad.model.language_model.layers.2.mlp.gate_proj.lora_A.weight": "5b0a02e100fe8130e4be6e2535a9635d3e517063d3e08f134ab7c45783b15db8",
+  "gen1.train8.grad.model.language_model.layers.2.mlp.gate_proj.lora_B.weight": "40a6b56a45dfcff95ff239009ad7c749ad07f835f17aa6719a2a6fdecdd38ac4",
+  "gen1.train8.grad.model.language_model.layers.2.mlp.up_proj.lora_A.weight": "5b3807ed7edf64a11111c3b715242301b968a38189550f0628a7eef5c34d55d5",
+  "gen1.train8.grad.model.language_model.layers.2.mlp.up_proj.lora_B.weight": "e5dd629c4f7228b032140d47ece61a451f448c1d9588423b5f2852fd70a21db5",
+  "gen1.train8.grad.model.language_model.layers.2.self_attn.k_proj.lora_A.weight": "218673bf58c53941c6c0c7898c014340afb7da260867d5f37cc79ba9bc1852d3",
+  "gen1.train8.grad.model.language_model.layers.2.self_attn.k_proj.lora_B.weight": "ea796729c27d341b4c38babc516a9f347056c906b97293f12a1a254fc4535500",
+  "gen1.train8.grad.model.language_model.layers.2.self_attn.o_proj.lora_A.weight": "fc2e3b097dab4a5d824a99ce1414f95c98f71a80e4c0d7b451f0e1437561e111",
+  "gen1.train8.grad.model.language_model.layers.2.self_attn.o_proj.lora_B.weight": "8dd2b65f00792049adf2fe4bddd1c36aba207cb9c94ebcd374643ddec0f3090e",
+  "gen1.train8.grad.model.language_model.layers.2.self_attn.q_proj.lora_A.weight": "3b666e1453e8ad17ed4dbbcb9892a7e7d89077d3dddbe32f8761d345b77d9436",
+  "gen1.train8.grad.model.language_model.layers.2.self_attn.q_proj.lora_B.weight": "07bfdfa98105c1696af8442debad83b1e94a407a13f6f1d0a0c0f760d50365a6",
+  "gen1.train8.grad.model.language_model.layers.2.self_attn.v_proj.lora_A.weight": "8686d50fca05c14d44f227936fb2924cdbe55caa64f87c080e74d173a1cff233",
+  "gen1.train8.grad.model.language_model.layers.2.self_attn.v_proj.lora_B.weight": "09d406342d0c775d2bfe2c2c8bc45d99cd7ef5302627e2a12a22bd97f8aabc05",
+  "gen1.train8.grad.model.language_model.layers.3.mlp.down_proj.lora_A.weight": "8df5e3880862dc17143dd4e03db72307b6adcb6ffc80c5511a7819352cd54edf",
+  "gen1.train8.grad.model.language_model.layers.3.mlp.down_proj.lora_B.weight": "9820320c12f3102f8cd03fd9896a57f9e6d6ecc2bef1b0ecd2b04d03a800a731",
+  "gen1.train8.grad.model.language_model.layers.3.mlp.gate_proj.lora_A.weight": "5751376df8367e25e6553f09fb7d50c90508d7a17d359986565b4dda917baf47",
+  "gen1.train8.grad.model.language_model.layers.3.mlp.gate_proj.lora_B.weight": "15aa9e6d20849857e9009325330cc874040c11d0d037e215dbc27e881f53c372",
+  "gen1.train8.grad.model.language_model.layers.3.mlp.up_proj.lora_A.weight": "0f8eaa194323092cac2c5093b364f4234e2e97edffd4db04dc97eba6deb6fcc0",
+  "gen1.train8.grad.model.language_model.layers.3.mlp.up_proj.lora_B.weight": "48e115f4087d3ed98650008ccf2754e75cb663b853febe8248172ad0e6bd7385",
+  "gen1.train8.grad.model.language_model.layers.3.self_attn.k_proj.lora_A.weight": "3fadec2fe890f144cc63104ad1391fc04c91278fa76a01da830e09d3621cbf66",
+  "gen1.train8.grad.model.language_model.layers.3.self_attn.k_proj.lora_B.weight": "f858c2ffbb4db8fc352d5c2667986e754442ab35d816bb0d36e9c90e6d4268e1",
+  "gen1.train8.grad.model.language_model.layers.3.self_attn.o_proj.lora_A.weight": "3f6d7b7f44bc1b1f122d9076325779a9490290e191ced63405d019d795b0bcd7",
+  "gen1.train8.grad.model.language_model.layers.3.self_attn.o_proj.lora_B.weight": "64c0c39dd880fd9470dbae2a1f9ac41869de28bb86953887ca79263c25d80a3b",
+  "gen1.train8.grad.model.language_model.layers.3.self_attn.q_proj.lora_A.weight": "30c61781b54b5072886610ddbd8372de4e4285b2e4d5c8209458fc0d7e0eda68",
+  "gen1.train8.grad.model.language_model.layers.3.self_attn.q_proj.lora_B.weight": "2f7d4958e1e9ffb8fde97fac076c8903430282f34661bd48b402d3aa5c161111",
+  "gen1.train8.grad.model.language_model.layers.3.self_attn.v_proj.lora_A.weight": "17212ac55c9880755281bb78205bc7cd118017ea8be1bffeaf458c13632f6e0f",
+  "gen1.train8.grad.model.language_model.layers.3.self_attn.v_proj.lora_B.weight": "de3f1c6963dd486f9b7757285324bd01a495cd80502addf1260cb4bd04b37144",
+  "m2_64.lora.hidden": "4105433e7f81ecbde1635692c09d8b3a405697943329a56350e6478798fc04e5",
+  "m2_64.base.hidden": "baf1633f4db3c30d5fd293c2f55c2e98ed627c7878eac006f29e2cf146127c69",
+  "decode64.hidden": "65467b1b6fc9e7b1e5281749ad5d6afce11cc25a385313b60c7d0fe9f4cd181d"
+ },
+ "fails": [],
+ "notes": [],
+ "errors": {},
+ "variant": "1.5",
+ "cut": "/home/ubuntu/rlk-muse/probes/phaseB/bcuts/m15-L4",
+ "layers": 4,
+ "pid": 1968145,
+ "env": {
+  "RL_KERNEL_MUSE_OVERLAY": "1",
+  "RL_KERNEL_MUSE_GEN2": "1",
+  "CUBLASLT_WORKSPACE_SIZE": "1",
+  "CUBLAS_WORKSPACE_CONFIG": ":16:8"
+ },
+ "device": "NVIDIA H100 80GB HBM3",
+ "start": "2026-12-25T03:48:18Z",
+ "gen2_ops": [
+  "gateup",
+  "lora",
+  "qkvg",
+  "resf1",
+  "seg8"
+ ],
+ "timing_s": {
+  "E": 0.1,
+  "B": 5.5,
+  "C": 4.9
+ },
+ "results": {
+  "E": {
+   "contract_gen2": "rlk.muse_glimmer.strict.bundle0+gen2.seg8v1.qkvgf2v1.gateupf5v1.resf1v1.lorav1",
+   "contract_gen1": "rlk.muse_glimmer.strict.bundle0",
+   "kernel_ids_gen2": [
+    "muse_glimmer.l1[cuda]",
+    "muse_glimmer.head.selected_logprob[cuda]",
+    "muse_overlay.gated_attn@6ceb637ed{decode,prefill,train}[rlk_gated_attention_ov_attn::bwd_combine_kernel+rlk_gated_attention_ov_attn::fwd_split_merge_kernel+rlk_gated_attention_ov_attn::fwd_split_partial_kernel+rlk_gated_attention_ov_attn::wg::bwd_delta_dq_kernel+rlk_gated_attention_ov_attn::wg::bwd_dkdv_wgmma_kernel+rlk_gated_attention_ov_attn::wg::fwd_wgmma_kernel]",
+    "muse_overlay.lmhead_logp@9f52c6809{backward,forward}[softcap_dh_wgmma_sm90_kernel+softcap_dw_wgmma_sm90_kernel+softcap_dz_vjp_bf16_kernel+softcap_linear_logp_wgmma_sm90_kernel+softcap_linear_logp_wgmma_sm90_kernel<kProjOnly>+softcap_z_bf16_kernel]",
+    "muse_overlay.res_f1@6e10bd8ef{no_grad}[seg8_res_f1_persist_kernel<P=0>]",
+    "muse_glimmer.gen2.seg8[rlkernel.gemm.seg8_fp32_sm90.v1@430612656]",
+    "muse_glimmer.gen2.qkvg[rlkernel.gemm.seg8_qkvg_f2_sm90.v1@b4f16ea2c]",
+    "muse_glimmer.gen2.gateup[rlkernel.gemm.seg8_gateup_swiglu_sm90.v1@a82935e78]",
+    "muse_glimmer.gen2.resf1[rlkernel.muse.res_f1.f1_consumer.v1:rl_engine._C.seg8_res_f1_persist_sm90:seg8_res_f1_persist_kernel<P=0>@6e10bd8ef]",
+    "muse_glimmer.gen2.lora[rlkernel.gemm.seg8_lora_fp32_sm90.v1@73bd38171]"
+   ],
+   "kernel_ids_gen1": [
+    "muse_glimmer.l1[cuda]",
+    "muse_glimmer.head.selected_logprob[cuda]",
+    "muse_overlay.gated_attn@6ceb637ed{decode,prefill,train}[rlk_gated_attention_ov_attn::bwd_combine_kernel+rlk_gated_attention_ov_attn::fwd_split_merge_kernel+rlk_gated_attention_ov_attn::fwd_split_partial_kernel+rlk_gated_attention_ov_attn::wg::bwd_delta_dq_kernel+rlk_gated_attention_ov_attn::wg::bwd_dkdv_wgmma_kernel+rlk_gated_attention_ov_attn::wg::fwd_wgmma_kernel]",
+    "muse_overlay.lmhead_logp@9f52c6809{backward,forward}[softcap_dh_wgmma_sm90_kernel+softcap_dw_wgmma_sm90_kernel+softcap_dz_vjp_bf16_kernel+softcap_linear_logp_wgmma_sm90_kernel+softcap_linear_logp_wgmma_sm90_kernel<kProjOnly>+softcap_z_bf16_kernel]",
+    "muse_overlay.res_f1@6e10bd8ef{no_grad}[seg8_res_f1_persist_kernel<P=0>]"
+   ],
+   "readback_gen2": [
+    {
+     "op": "seg8",
+     "tag": "seg8v1",
+     "kernel_id": "rlkernel.gemm.seg8_fp32_sm90.v1",
+     "commit": "430612656bb2c11930469641efc90aba824a594b",
+     "backward": "dX:rlkernel.det_gemm.cublaslt_nosplitk.v1"
+    },
+    {
+     "op": "qkvg",
+     "tag": "qkvgf2v1",
+     "kernel_id": "rlkernel.gemm.seg8_qkvg_f2_sm90.v1",
+     "commit": "b4f16ea2c1794a7cdc0304b62172b650670f9370",
+     "backward": "train:composition(seg8+F2) dX:rlkernel.det_gemm.cublaslt_nosplitk.v1"
+    },
+    {
+     "op": "gateup",
+     "tag": "gateupf5v1",
+     "kernel_id": "rlkernel.gemm.seg8_gateup_swiglu_sm90.v1",
+     "commit": "a82935e7875f95151ea8c34bd4b390b7cc7de4ec",
+     "backward": "gen2:F5 bwd + seg8 dX lanes (+ dW discarded)"
+    },
+    {
+     "op": "resf1",
+     "tag": "resf1v1",
+     "kernel_id": "rlkernel.muse.res_f1.f1_consumer.v1:rl_engine._C.seg8_res_f1_persist_sm90:seg8_res_f1_persist_kernel<P=0>",
+     "commit": "6e10bd8efa7374ea62a0ef99cefe14a4c1ccb94f",
+     "backward": "F1:CudaFusedAddNormOp (autograd forwards run the F1 kernel, same bytes)"
+    },
+    {
+     "op": "lora",
+     "tag": "lorav1",
+     "kernel_id": "rlkernel.gemm.seg8_lora_fp32_sm90.v1",
+     "commit": "73bd381711a7755dafd2934ac5a3b3cc4f6d964c",
+     "backward": "gen2:seg8_lora dX (base incl.) + dA/dB token reductions (no dW)"
+    }
+   ],
+   "overlay_readback": {
+    "enabled": true,
+    "selected": {
+     "gated_attn": [
+      "decode",
+      "prefill",
+      "train"
+     ],
+     "lmhead_logp": [
+      "backward",
+      "forward"
+     ],
+     "res_f1": [
+      "no_grad"
+     ]
+    },
+    "kernel_ids": [
+     "muse_overlay.gated_attn@6ceb637ed{decode,prefill,train}[rlk_gated_attention_ov_attn::bwd_combine_kernel+rlk_gated_attention_ov_attn::fwd_split_merge_kernel+rlk_gated_attention_ov_attn::fwd_split_partial_kernel+rlk_gated_attention_ov_attn::wg::bwd_delta_dq_kernel+rlk_gated_attention_ov_attn::wg::bwd_dkdv_wgmma_kernel+rlk_gated_attention_ov_attn::wg::fwd_wgmma_kernel]",
+     "muse_overlay.lmhead_logp@9f52c6809{backward,forward}[softcap_dh_wgmma_sm90_kernel+softcap_dw_wgmma_sm90_kernel+softcap_dz_vjp_bf16_kernel+softcap_linear_logp_wgmma_sm90_kernel+softcap_linear_logp_wgmma_sm90_kernel<kProjOnly>+softcap_z_bf16_kernel]",
+     "muse_overlay.res_f1@6e10bd8ef{no_grad}[seg8_res_f1_persist_kernel<P=0>]"
+    ],
+    "ran": {}
+   },
+   "evidence_gen2_gen2": "PASS",
+   "evidence_gen2_gen1": "FAIL",
+   "evidence_gen2_gen1_problems": [
+    "kernel ids differ across forwards: [['muse_glimmer.gen2.gateup[rlkernel.gemm.seg8_gateup_swiglu_sm90.v1@a82935e78]', 'muse_glimmer.gen2.lora[rlkernel.gemm.seg8_lora_fp32_sm90.v1@73bd38171]', 'muse_glimmer.gen2.qkvg[rlkernel.gemm.seg8_qkvg_f2_sm90.v1@b4f16ea2c]', 'muse_glimmer.gen2.resf1[rlkernel.muse.res_f1.f1_consumer.v1:rl_engine._C.seg8_res_f1_persist_sm90:seg8_res_f1_persist_kernel<P=0>@6e10bd8ef]', 'muse_glimmer.gen2.seg8[rlkernel.gemm.seg8_fp32_sm90.v1@430612656]', 'muse_glimmer.head.selected_logprob[cuda]', 'muse_glimmer.l1[cuda]', 'muse_glimmer.lora.muse-lora-v1+gen2.lora.seg8_lora_fp32_sm90.v1', 'muse_overlay.gated_attn@6ceb637ed{decode,prefill,train}[rlk_gated_attention_ov_attn::bwd_combine_kernel+rlk_gated_attention_ov_attn::fwd_split_merge_kernel+rlk_gated_attention_ov_attn::fwd_split_partial_kernel+rlk_gated_attention_ov_attn::wg::bwd_delta_dq_kernel+rlk_gated_attention_ov_attn::wg::bwd_dkdv_wgmma_kernel+rlk_gated_attention_ov_attn::wg::fwd_wgmma_kernel]', 'muse_overlay.lmhead_logp@9f52c6809{backward,forward}[softcap_dh_wgmma_sm90_kernel+softcap_dw_wgmma_sm90_kernel+softcap_dz_vjp_bf16_kernel+softcap_linear_logp_wgmma_sm90_kernel+softcap_linear_logp_wgmma_sm90_kernel<kProjOnly>+softcap_z_bf16_kernel]', 'muse_overlay.res_f1@6e10bd8ef{no_grad}[seg8_res_f1_persist_kernel<P=0>]'], ['muse_glimmer.head.selected_logprob[cuda]', 'muse_glimmer.l1[cuda]', 'muse_glimmer.lora.muse-lora-v1', 'muse_overlay.gated_attn@6ceb637ed{decode,prefill,train}[rlk_gated_attention_ov_attn::bwd_combine_kernel+rlk_gated_attention_ov_attn::fwd_split_merge_kernel+rlk_gated_attention_ov_attn::fwd_split_partial_kernel+rlk_gated_attention_ov_attn::wg::bwd_delta_dq_kernel+rlk_gated_attention_ov_attn::wg::bwd_dkdv_wgmma_kernel+rlk_gated_attention_ov_attn::wg::fwd_wgmma_kernel]', 'muse_overlay.lmhead_logp@9f52c6809{backward,forward}[softcap_dh_wgmma_sm90_kernel+softcap_dw_wgmma_sm90_kernel+softcap_dz_vjp_bf16_kernel+softcap_linear_logp_wgmma_sm90_kernel+softcap_linear_logp_wgmma_sm90_kernel<kProjOnly>+softcap_z_bf16_kernel]', 'muse_overlay.res_f1@6e10bd8ef{no_grad}[seg8_res_f1_persist_kernel<P=0>]']]"
+   ],
+   "lora_profile_record_kernel": [
+    "muse_glimmer.gen2.lora[rlkernel.gemm.seg8_lora_fp32_sm90.v1@73bd38171]",
+    "muse_glimmer.lora.muse-lora-v1+gen2.lora.seg8_lora_fp32_sm90.v1"
+   ]
+  },
+  "B": {
+   "gen1_calls_during_gen2_train_and_logits": {
+    "model": 0,
+    "head": 0,
+    "lora_delta": 0
+   },
+   "tensors": 58,
+   "run_to_run": true,
+   "recompute": true,
+   "grads_nonzero": 56,
+   "grads_finite": true,
+   "gen1_calls_during_gen1_train_control": {
+    "model": 32,
+    "head": 0,
+    "lora_delta": 28
+   },
+   "gen2_vs_gen1": {
+    "hidden_rel": 0.01062699519419552,
+    "logp_maxabs": 0.19068431854248047,
+    "grad_rel_median": 0.01643252931535244,
+    "grad_rel_max": 0.04071371631210258
+   }
+  },
+  "C": {
+   "train8_nograd_eq_grad": true,
+   "train_B8_eq_B1": true,
+   "train_B8_eq_B1_base": true,
+   "m2_B64_eq_B8_eq_B1_lora": true,
+   "m2_B64_eq_B8_eq_B1_base": true,
+   "B0_eq_base": true,
+   "installed_train_eq_masters": true,
+   "paged_512chunks_B8_eq_train": true,
+   "paged_B1_prefill_decode_eq_train": true,
+   "paged_1000chunks_B8_eq_train": true,
+   "logprob_gate": {
+    "status": "PASS",
+    "tokens": 8981,
+    "mismatches": 0,
+    "nonfinite": 0,
+    "k3_sum": 0.0,
+    "first_difference": null
+   },
+   "decode_B64_eq_B8_eq_B1": true,
+   "decode_eq_train": true
+  }
+ },
+ "gen2_counts": {
+  "resf1": {
+   "res_f1": 574,
+   "f1": 35
+  }
+ },
+ "overlay_readback": {
+  "enabled": true,
+  "selected": {
+   "gated_attn": [
+    "decode",
+    "prefill",
+    "train"
+   ],
+   "lmhead_logp": [
+    "backward",
+    "forward"
+   ],
+   "res_f1": [
+    "no_grad"
+   ]
+  },
+  "kernel_ids": [
+   "muse_overlay.gated_attn@6ceb637ed{decode,prefill,train}[rlk_gated_attention_ov_attn::bwd_combine_kernel+rlk_gated_attention_ov_attn::fwd_split_merge_kernel+rlk_gated_attention_ov_attn::fwd_split_partial_kernel+rlk_gated_attention_ov_attn::wg::bwd_delta_dq_kernel+rlk_gated_attention_ov_attn::wg::bwd_dkdv_wgmma_kernel+rlk_gated_attention_ov_attn::wg::fwd_wgmma_kernel]",
+   "muse_overlay.lmhead_logp@9f52c6809{backward,forward}[softcap_dh_wgmma_sm90_kernel+softcap_dw_wgmma_sm90_kernel+softcap_dz_vjp_bf16_kernel+softcap_linear_logp_wgmma_sm90_kernel+softcap_linear_logp_wgmma_sm90_kernel<kProjOnly>+softcap_z_bf16_kernel]",
+   "muse_overlay.res_f1@6e10bd8ef{no_grad}[seg8_res_f1_persist_kernel<P=0>]"
+  ],
+  "ran": {
+   "gated_attn.decode": 140,
+   "gated_attn.prefill": 68,
+   "gated_attn.train": 164,
+   "lmhead_logp.backward": 5,
+   "lmhead_logp.forward": 37
+  }
+ },
+ "end": "2026-12-25T03:48:37Z",
+ "status": "PASS"
+}
