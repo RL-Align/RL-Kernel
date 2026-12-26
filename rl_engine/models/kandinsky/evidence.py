@@ -146,11 +146,25 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def dense_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a CPU tensor with a dense last stride, safe for byte views.
+
+    ``Tensor.contiguous()`` is a no-op on size-1 dimensions regardless of stride,
+    so ``t.expand(1)`` or a one-element slice can keep a stride of 0 or N and
+    fail ``.view(torch.uint8)``. Cloning with ``contiguous_format`` materializes
+    the same bytes densely; digests of ordinary tensors are unchanged.
+    """
+    cpu = tensor.detach().to("cpu").contiguous()
+    if cpu.dim() > 0 and cpu.stride(-1) != 1:
+        cpu = cpu.clone(memory_format=torch.contiguous_format)
+    return cpu
+
+
 def tensor_digest(tensor: torch.Tensor, *, layout: str) -> str:
     """Digest a CPU tensor including its dtype, shape and layout metadata."""
     _require(isinstance(tensor, torch.Tensor), "tensor_digest expects a torch.Tensor")
     _validate_layout(layout)
-    cpu = tensor.detach().to("cpu").contiguous()
+    cpu = dense_cpu_tensor(tensor)
     dtype = str(cpu.dtype).replace("torch.", "")
     shape = tuple(int(dim) for dim in cpu.shape)
     raw = cpu.reshape(-1).view(torch.uint8).numpy().tobytes()
@@ -222,7 +236,7 @@ class TensorRecord:
         device: str | None = None,
     ) -> "TensorRecord":
         _require(isinstance(tensor, torch.Tensor), "from_tensor expects a torch.Tensor")
-        cpu = tensor.detach().to("cpu").contiguous()
+        cpu = dense_cpu_tensor(tensor)
         if cpu.is_floating_point() or cpu.is_complex():
             nonfinite_count = int((~torch.isfinite(cpu)).sum().item())
         else:

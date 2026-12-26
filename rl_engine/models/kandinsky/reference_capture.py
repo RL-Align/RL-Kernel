@@ -21,7 +21,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 import numpy as np
 import torch
 
-from rl_engine.models.kandinsky.evidence import BranchTrace, TensorRecord
+from rl_engine.models.kandinsky.evidence import BranchTrace, TensorRecord, dense_cpu_tensor
 
 REFERENCE_CAPTURE_SCHEMA_VERSION = "kandinsky6-reference-capture-v1"
 _ZERO_DIGEST = "0" * 64
@@ -1004,8 +1004,8 @@ def _tensor_mismatch(
         return f"dtype {expected.dtype} != {actual.dtype}"
     if expected_device != actual_device:
         return f"device {expected_device} != {actual_device}"
-    expected_bytes = expected.detach().to(device="cpu").contiguous().reshape(-1).view(torch.uint8)
-    actual_bytes = actual.detach().to(device="cpu").contiguous().reshape(-1).view(torch.uint8)
+    expected_bytes = dense_cpu_tensor(expected).reshape(-1).view(torch.uint8)
+    actual_bytes = dense_cpu_tensor(actual).reshape(-1).view(torch.uint8)
     if not torch.equal(expected_bytes, actual_bytes):
         return "tensor bytes differ"
     return None

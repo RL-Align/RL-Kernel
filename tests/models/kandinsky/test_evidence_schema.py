@@ -434,6 +434,31 @@ def test_tensor_digest_sensitivity_and_bf16():
         )
 
 
+def test_tensor_digest_handles_expanded_and_sliced_single_element():
+    timestep = torch.tensor([1000.0])
+    expanded = torch.tensor(1000.0).expand(1)
+    assert expanded.stride(-1) == 0
+    assert tensor_digest(expanded, layout="B") == tensor_digest(timestep, layout="B")
+    expanded_two = timestep.expand(2)
+    assert expanded_two.stride(-1) == 0
+    assert tensor_digest(expanded_two, layout="B") == tensor_digest(
+        torch.tensor([1000.0, 1000.0]), layout="B"
+    )
+
+    base = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    sliced = base[:1, 0]
+    assert sliced.stride(-1) == 4
+    assert tensor_digest(sliced, layout="B") == tensor_digest(torch.tensor([0.0]), layout="B")
+    record = TensorRecord.from_tensor(sliced, name="timestep", role="timestep", layout="B")
+    assert record.shape == (1,)
+    assert record.digest == tensor_digest(sliced, layout="B")
+    expanded_record = TensorRecord.from_tensor(
+        expanded, name="timestep", role="timestep", layout="B"
+    )
+    assert expanded_record.shape == (1,)
+    assert expanded_record.digest == tensor_digest(timestep, layout="B")
+
+
 def test_adapter_provenance_validation_and_round_trip():
     base = AdapterProvenance.base("a" * 64)
     assert AdapterProvenance.from_dict(base.to_dict()) == base

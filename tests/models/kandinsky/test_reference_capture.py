@@ -1217,3 +1217,29 @@ def test_invalid_capture_inputs_are_rejected():
             inputs={"x": tensor},
             generators=(object(),),
         )
+
+
+def test_tensor_mismatch_handles_expanded_and_sliced_single_element():
+    base = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    sliced = base[:1, 0]
+    assert sliced.stride(-1) == 4
+    assert (
+        reference_capture._tensor_mismatch(
+            sliced, torch.tensor([0.0]), expected_device="cpu", actual_device="cpu"
+        )
+        is None
+    )
+    expanded = torch.tensor(1000.0).expand(1)
+    assert expanded.stride(-1) == 0
+    assert (
+        reference_capture._tensor_mismatch(
+            expanded, torch.tensor([1000.0]), expected_device="cpu", actual_device="cpu"
+        )
+        is None
+    )
+    assert (
+        reference_capture._tensor_mismatch(
+            sliced, torch.tensor([1.0]), expected_device="cpu", actual_device="cpu"
+        )
+        == "tensor bytes differ"
+    )

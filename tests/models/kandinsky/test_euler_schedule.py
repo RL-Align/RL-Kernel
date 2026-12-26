@@ -24,7 +24,7 @@ from rl_engine.models.kandinsky.schedule import (
 # shift=5.0 and set_timesteps(50). The pinned scheduler applies the static shift
 # once in __init__ to derive sigma_min/sigma_max and again in set_timesteps.
 PINNED_DIFFUSERS_COMMIT = "ef7ba9b21e62e9d6febe970c1c2f59be0c8f3098"
-PINNED_DIFFUSERS_VERSION = "0.42.0"
+PINNED_DIFFUSERS_VERSION = "0.44.0.dev0"
 PINNED_50_STEP_TIMESTEPS = (
     1000.0,
     995.87158203125,
