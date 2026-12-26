@@ -74,7 +74,10 @@ def reference_images(fixture: dict[str, Any]) -> list[np.ndarray]:
     """Return the reference images of a VACE fixture as ``uint8`` RGB, ``[height, width, 3]``.
 
     They have the size of the video, so the pipelines neither resize nor pad them. The pipelines
-    put each image before the ones already there: the last image is latent frame 0.
+    put each image before the ones already there: the last image is latent frame 0. Pass
+    ``images or None``, because Diffusers fails on an empty list.
+
+    They serve numerical tests only: a row that measures a reward needs real images.
     """
     pixels = fixture["pixels"]
     height, width = pixels["height"], pixels["width"]

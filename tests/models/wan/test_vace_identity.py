@@ -25,9 +25,9 @@ LAYOUT_SHA = {
     LARGE: "42963e00923b1dca6092c73e9ad93f4c5ff2ae2f7da30866317ec3fda6be3701",
 }
 FINGERPRINT = {
-    "vace-recipe": "0a4bc946ce5f309104a787390a46f93705c23b38a848b6125a861c102a0e9a88",
-    "vace-noref": "c3bee0a8c88beb4a1ce0ede21af5500c237fdc2096b6f976c5e8c1efbfe9a0a4",
-    "vace-long": "7b5c87ef41c1209434a6e59f515b9f4b0d2fe6e166808069c231753a6b228451",
+    "vace-recipe": "1784822c64dc5cf1e641e66a253f5db272750ca0d5f9bc719aede50f0966d796",
+    "vace-noref": "a2de24eed1563bf228255e3f578ef46c68d46da3f943a80fdd1dfcd957746a25",
+    "vace-long": "2b650e3931c51befb7bd0b15ab078076941075214975140e8355e5949d7324d2",
 }
 
 
@@ -175,7 +175,10 @@ def test_fixtures(name, images, latent, tokens, steps):
     assert fixture["tokens"] == tokens == latent[0] * (latent[1] // 2) * (latent[2] // 2)
     sampler = fixture["sampler"]
     assert (sampler["num_inference_steps"], sampler["run_steps"]) == steps
+    assert sampler["diffusers"] == IDENTITY_GRPO["diffusers"]
     assert sampler["sigmas"] == recipe_sigmas(steps[0], sampler["shift"])
+    # The scheduler truncates; rounding gives other timesteps.
+    assert sampler["timesteps"] == [int(1000 * sigma) for sigma in sampler["sigmas"][:-1]]
     assert len(reference_images(fixture)) == images
     with pytest.raises(ValueError):
         require_fixture(name, LARGE)
