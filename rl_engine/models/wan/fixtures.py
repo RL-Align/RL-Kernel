@@ -77,7 +77,8 @@ def reference_images(fixture: dict[str, Any]) -> list[np.ndarray]:
     put each image before the ones already there: the last image is latent frame 0.
 
     Convert each image with ``PIL.Image.fromarray``, and pass ``None`` instead of an empty list.
-    Diffusers rejects arrays and empty lists; vLLM-Omni takes arrays, but does not scale them.
+    Diffusers rejects arrays and empty lists; vLLM-Omni takes arrays, but does not scale
+    them to [-1, 1].
 
     They serve numerical tests only: a row that measures a reward needs real images.
     """
