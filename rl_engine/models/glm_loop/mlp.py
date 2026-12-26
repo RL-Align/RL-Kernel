@@ -255,6 +255,7 @@ class _Glm54SwiGLUMLPFn(torch.autograd.Function):
                 ran_gemm = True
                 d_gate, d_up = _C.swiglu_packed_backward(d_act, gate_up)
                 swiglu_kid = "rl_engine._C.swiglu_packed_backward"
+                d_gate_up: Tensor | None = None
                 if ctx.needs_input_grad[0]:
                     inter = d_gate.shape[1]
                     if 2 * inter <= 32:
@@ -269,7 +270,8 @@ class _Glm54SwiGLUMLPFn(torch.autograd.Function):
                             ctx.orig_shape
                         )
                 if ctx.needs_input_grad[3]:
-                    d_gate_up = torch.cat((d_gate, d_up), dim=-1).contiguous()
+                    if d_gate_up is None:
+                        d_gate_up = torch.cat((d_gate, d_up), dim=-1).contiguous()
                     d_fused_w = _det_linear_dw(x_2d, d_gate_up, gemm_backend=gemm_backend)
         else:
             x_2d, gate_c, up_c, down_c, gate, up, activated = ctx.saved_tensors
