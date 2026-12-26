@@ -159,6 +159,12 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     TRITON_RMS_NORM = "rl_engine.kernels.ops.triton.rmsnorm_triton.RMSNormTritonOp"
     PYTORCH_NATIVE_RMS_NORM = "rl_engine.kernels.ops.pytorch.norm.rms_norm.NativeRMSNormOp"
 
+    # Stable mapping from router slots to contiguous expert segments.
+    PYTORCH_MOE_DISPATCH_PLAN = "rl_engine.reference.moe.dispatch_plan.PyTorchMoEDispatchPlanOp"
+    TRITON_MOE_DISPATCH_PLAN = (
+        "rl_engine.backends.shared.triton.moe.dispatch_plan.TritonMoEDispatchPlanOp"
+    )
+
     # Generic fallback
     TRITON_GENERIC = "rl_engine.kernels.ops.triton.generic.TritonOp"
     PYTORCH_ATTN = "rl_engine.kernels.ops.pytorch.attention.NativeAttentionOp"
@@ -606,6 +612,10 @@ class KernelRegistry:
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
+                "moe_dispatch_plan": [
+                    OpBackend.TRITON_MOE_DISPATCH_PLAN,
+                    OpBackend.PYTORCH_MOE_DISPATCH_PLAN,
+                ],
                 "silu": [
                     OpBackend.CUDA_SILU,
                     OpBackend.TRITON_SILU,
@@ -673,6 +683,10 @@ class KernelRegistry:
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
+                "moe_dispatch_plan": [
+                    OpBackend.TRITON_MOE_DISPATCH_PLAN,
+                    OpBackend.PYTORCH_MOE_DISPATCH_PLAN,
+                ],
                 "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
                 "final_logit_softcap": [
@@ -726,6 +740,7 @@ class KernelRegistry:
                     OpBackend.TRITON_EMBEDDING,
                     OpBackend.PYTORCH_NATIVE_EMBEDDING,
                 ],
+                "moe_dispatch_plan": [OpBackend.PYTORCH_MOE_DISPATCH_PLAN],
                 "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
@@ -753,6 +768,7 @@ class KernelRegistry:
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
+                "moe_dispatch_plan": [OpBackend.PYTORCH_MOE_DISPATCH_PLAN],
                 "silu": [OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.PYTORCH_NATIVE_SWIGLU],
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
