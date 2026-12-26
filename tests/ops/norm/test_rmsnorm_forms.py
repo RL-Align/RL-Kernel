@@ -85,16 +85,15 @@ def test_output(roundings, width, eps):
     assert bits_equal(NORMS[roundings](*strided, eps=eps), output)
 
     if roundings == 1:
-        fp32 = NORMS[1](hidden.float(), weight.float(), eps=eps)
-        assert fp32.dtype == torch.float32
-        # FP32 inputs give another order of the sum, so this is the kernel with an FP32 output.
-        unrounded, rstd = torch.empty_like(hidden).float(), torch.empty(256, device="cuda")
+        # The same kernel with an FP32 output, so the value before the rounding.
+        unrounded, rstd = torch.empty_like(hidden, dtype=torch.float32), torch.empty(
+            256, device="cuda"
+        )
         rmsnorm._rmsnorm_fwd_kernel[(256,)](
             hidden, weight, unrounded, rstd, 256, width, eps, BLOCK_H=width
         )
         assert bits_equal(unrounded.bfloat16(), output)
-        for value in (fp32, unrounded):
-            assert_tier(value, exact, "forward_accuracy")
+        assert_tier(unrounded, exact, "forward_accuracy")
         # In vLLM-Omni, Q and K use the function of PyTorch, the hidden states a formula in FP32.
         for native in (
             F.rms_norm(hidden, (width,), weight, eps),

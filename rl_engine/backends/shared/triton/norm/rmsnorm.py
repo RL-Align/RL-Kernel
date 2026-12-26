@@ -169,7 +169,7 @@ class RMSNormTritonOp:
     def parameter_vjp_contributions_fp32(self, *, x, weight, grad_output, eps: float = 1e-6):
         # The mean of PyTorch adds in an order that depends on the number of rows.
         x_2d = x.contiguous().view(-1, x.shape[-1])
-        _, rstd = rmsnorm_triton_forward_with_rstd(x_2d, weight.contiguous(), eps)
+        rstd = rmsnorm_triton_forward_with_rstd(x_2d, weight.contiguous(), eps)[1]
         rows = rmsnorm_dweight_rows_fp32(x, grad_output, rstd=rstd.view(x.shape[:-1]))
         return {"weight": rows}
 
