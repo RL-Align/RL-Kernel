@@ -718,6 +718,7 @@ def _patch_strict_attention_projections(
         det_gemm = _strict_attention_projection_op()
 
     attention_init = self_attention_cls.__init__
+    ascend_qk = _npu_available()
     column_forward_impl = column_linear_cls._forward_impl
     row_forward_impl = row_linear_cls._forward_impl
 
@@ -914,6 +915,11 @@ def _patch_strict_attention_projections(
 
     def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
         attention_init(instance, *args, **kwargs)
+        if ascend_qk and getattr(getattr(instance, "config", None), "qk_layernorm", False):
+            from rl_engine.integrations.common.ascend_qk import bind_training_qk
+
+            attention_module = importlib.import_module("megatron.core.transformer.attention")
+            bind_training_qk(instance, attention_module)
         for norm_name in ("q_layernorm", "k_layernorm"):
             norm = getattr(instance, norm_name, None)
             if norm is not None:
