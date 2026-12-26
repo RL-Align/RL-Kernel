@@ -100,6 +100,7 @@ BACKEND_ID = "rl_engine.inkling2.strict"
 _V_NORM_EPS = 1e-6
 MUTATION_FALLBACK = "diagnostic_mutation"
 _LOGIT_ROWS = 1024
+_SIDE_STREAM_ROWS = 512  # a larger batch already fills the GPU
 
 
 @dataclass
@@ -131,6 +132,7 @@ class _ForwardContext:
         self.kernel_id = ""
         self.overrides: list[str] = []
         self.mutation = mutation
+        self.side_stream: torch.cuda.Stream | None = None  # see StrictInkling2Model.side_stream
 
     def call(self, site: str, visit: int | None, fn: Callable[..., Any], *args, **kwargs):
         """Run ``fn`` at a named site; a mutation may replace the call (diagnostics only)."""
@@ -194,6 +196,10 @@ class StrictInkling2Model:
         every forward, so the trainer and the engine switch together."""
         self.weights = weights
         self.packed_q: PackedWeights | None = None
+        # An engine may set a second stream. A captured decode batch then computes V and the
+        # relative logits of a visit on it, beside K: neither reads the other's output, and
+        # a small batch leaves most of the GPU idle. Same kernels, so the same bits.
+        self.side_stream: torch.cuda.Stream | None = None
         self.config: StrictInkling2Config = weights.config
         self.device = weights.embed.device
         self.attention_backend = attention_backend
@@ -428,19 +434,51 @@ class StrictInkling2Model:
             r = linear("wr", q_in, lw.wr)
             gate = linear("gate", q_in, lw.gate)
             sinks = linear("sink", q_in, lw.sink)
-        k = linear("wk", k_in, lw.wk)
-        v = linear("wv", v_in, lw.wv)
+        tau = None if lw.is_local else layout.tau
+
+        def relative(r):
+            r = ctx.call(
+                "l2_clip.r",
+                j,
+                l2_clip,
+                r.view(n, H, cfg.d_rel),
+                threshold=cfg.rel_clip,
+                scale=lw.rel_scale,
+                output_scale=tau,
+            )
+            return ctx.call("relative_logits", j, relative_logits, r, lw.rel_proj)
+
+        assert lw.is_local or (lw.k_sconv_proj is not None and lw.v_sconv_proj is not None)
+        side, rel, k_dyn, v_dyn = ctx.side_stream, None, None, None
+        if side is not None:
+            # The allocator hands a freed block out again without waiting for another stream.
+            # So v_in and r stay referenced until the join, and the side stream allocates
+            # nothing after v (its block) is freed here, until the next visit's wait.
+            main = torch.cuda.current_stream()
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                v = linear("wv", v_in, lw.wv)
+                if not lw.is_local:
+                    v_dyn = linear("v_sconv_proj", v_in, lw.v_sconv_proj)
+                v_ready = side.record_event()
+                rel = relative(r)
+                rel_ready = side.record_event()
+            k = linear("wk", k_in, lw.wk)
+            if not lw.is_local:
+                k_dyn = linear("k_sconv_proj", k_in, lw.k_sconv_proj)
+            main.wait_event(v_ready)
+        else:
+            k = linear("wk", k_in, lw.wk)
+            v = linear("wv", v_in, lw.wv)
+            if not lw.is_local:
+                k_dyn = linear("k_sconv_proj", k_in, lw.k_sconv_proj)
+                v_dyn = linear("v_sconv_proj", v_in, lw.v_sconv_proj)
         if lw.is_local:
             k, v = self._conv_kv(ctx, visit, k, v, lw.k_sconv, lw.v_sconv)
-            tau = None
         else:
-            assert lw.k_sconv_proj is not None and lw.v_sconv_proj is not None
-            k_dyn = linear("k_sconv_proj", k_in, lw.k_sconv_proj)
-            v_dyn = linear("v_sconv_proj", v_in, lw.v_sconv_proj)
             k, v = self._conv_kv(
                 ctx, visit, k, v, lw.k_sconv, lw.v_sconv, dyn=(k_dyn, v_dyn), heads=Hkv
             )
-            tau = layout.tau
         q = ctx.call(
             "l2_clip.q",
             j,
@@ -455,17 +493,11 @@ class StrictInkling2Model:
             v = ctx.call("rmsnorm.v", j, rmsnorm_tree, v.view(n, Hkv, Dh), None, eps=_V_NORM_EPS)
         else:
             v = ctx.call("rmsnorm.v", j, rmsnorm, v.view(n, Hkv, Dh), None, _V_NORM_EPS)
-        r = ctx.call(
-            "l2_clip.r",
-            j,
-            l2_clip,
-            r.view(n, H, cfg.d_rel),
-            threshold=cfg.rel_clip,
-            scale=lw.rel_scale,
-            output_scale=tau,
-        )
-        rel = ctx.call("relative_logits", j, relative_logits, r, lw.rel_proj)
+        if side is None:
+            rel = relative(r)
         k_store, v_store, table, block = self._kv(ctx, visit, k, v)
+        if side is not None:
+            main.wait_event(rel_ready)
         # A backend with a fused sink/gate epilogue returns the gated BF16 rows
         # directly (bitwise equal to the separate epilogue below + BF16 cast).
         fuse = bool(getattr(ctx.attention, "fused_sink_gate", False))
@@ -880,6 +912,15 @@ class StrictInkling2Model:
         version, ctx.attention, ctx.moe, ctx.kernel_id, ctx.overrides = self._backends()
         ctx.v2 = version in ("v2", "v3")  # tensor-core GEMM, Triton attention/MoE/conv/embedding
         ctx.v3 = version == "v3"  # plus fused tree-RMSNorm AttnRes, gate+norm, tc LM head
+        if (
+            self.side_stream is not None
+            and cache is not None
+            and ctx.v2
+            and mutation is None
+            and layout.pos.numel() <= _SIDE_STREAM_ROWS
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            ctx.side_stream = self.side_stream
         tokens = tokens.to(device=self.device, dtype=torch.long)
         if debug_checks() and bool(((tokens < 0) | (tokens >= cfg.vocab_size)).any()):
             raise ValueError("token id outside the embedding table")

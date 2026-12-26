@@ -204,6 +204,10 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
         # every forward, exactly as the trainer does; nothing is pinned here
         self.rlk_strict = StrictInkling2Model(strict_weights)
         self.rlk_strict.pack_query_projections()
+        if env.decode_graph():
+            if getattr(self, "rlk_side_stream", None) is None:
+                self.rlk_side_stream = torch.cuda.Stream()
+            self.rlk_strict.side_stream = self.rlk_side_stream
         logger.info("strict Inkling2 arithmetic: %s", json.dumps(env.backend_names()))
         self.rlk_builds = getattr(self, "rlk_builds", 0) + 1
         logger.info(
