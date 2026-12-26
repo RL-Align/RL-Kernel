@@ -15,6 +15,7 @@ from rl_engine.backends.shared.triton.glm_loop import damp_gate as triton_dg
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.models.glm_loop.damp_gate import (
     GLM54_HIDDEN_SIZE,
+    GlmLoopDampGate,
     GlmLoopDampGates,
     damp_gate_module_name,
     default_damp_gate_eps,
@@ -474,6 +475,20 @@ def test_damp_gate_real_seq_4096_beta_only_bwd_empty_and_validation():
     b_zero = torch.zeros((1,), device="cuda", dtype=torch.bfloat16)
     out_edge = glm_loop_damp_gate(x_edge, y_edge, w_zero, b_zero)
     assert torch.equal(out_edge, torch.full_like(out_edge, -0.0625))
+
+    # Module wrappers forward cast_gate_input identically; cycles=1 initializes beta=0.5.
+    gate1 = GlmLoopDampGate(hidden_size=hidden, cycles=1, dtype=torch.bfloat16, device="cuda")
+    assert float(gate1.linear.bias.item()) == 0.0
+    gates_mod = GlmLoopDampGates(hidden_size=hidden, cycles=2, dtype=torch.bfloat16, device="cuda")
+    with torch.no_grad():
+        gates_mod[0].linear.weight.copy_(w)
+        gates_mod[0].linear.bias.copy_(b)
+    o_fn_nc, b_fn_nc = glm_loop_damp_gate(
+        x[:4], y[:4], w, b, cast_gate_input=False, return_beta=True
+    )
+    o_m_nc, b_m_nc = gates_mod.apply_cycle(0, x[:4], y[:4], cast_gate_input=False, return_beta=True)
+    assert torch.equal(o_m_nc.view(torch.uint16), o_fn_nc.view(torch.uint16))
+    assert torch.equal(b_m_nc.view(torch.uint16), b_fn_nc.view(torch.uint16))
 
     # Fail-closed validation checks.
     with pytest.raises(ValueError, match="eps"):

@@ -328,7 +328,7 @@ class GlmLoopDampGate(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        """Miles reference initialization: every cycle starts at ``beta = 1 / cycles``."""
+        """Miles reference init: ``beta = 1 / cycles`` for ``cycles >= 2`` (``0.5`` if ``1``)."""
         nn.init.zeros_(self.linear.weight)
         init_bias = -math.log(self.cycles - 1) if self.cycles > 1 else 0.0
         nn.init.constant_(self.linear.bias, init_bias)
@@ -339,6 +339,7 @@ class GlmLoopDampGate(nn.Module):
         cycle_output: torch.Tensor,
         *,
         eps: float | None = None,
+        cast_gate_input: bool | None = None,
         gate_dtype: torch.dtype | None = None,
         out_dtype: torch.dtype | None = None,
         return_beta: bool = False,
@@ -349,6 +350,7 @@ class GlmLoopDampGate(nn.Module):
             self.linear.weight,
             self.linear.bias,
             eps=eps,
+            cast_gate_input=cast_gate_input,
             gate_dtype=gate_dtype,
             out_dtype=out_dtype,
             return_beta=return_beta,
@@ -383,6 +385,7 @@ class GlmLoopDampGates(nn.ModuleList):
         cycle_output: torch.Tensor,
         *,
         eps: float | None = None,
+        cast_gate_input: bool | None = None,
         gate_dtype: torch.dtype | None = None,
         out_dtype: torch.dtype | None = None,
         return_beta: bool = False,
@@ -391,6 +394,7 @@ class GlmLoopDampGates(nn.ModuleList):
             cycle_input,
             cycle_output,
             eps=eps,
+            cast_gate_input=cast_gate_input,
             gate_dtype=gate_dtype,
             out_dtype=out_dtype,
             return_beta=return_beta,
