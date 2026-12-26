@@ -4,9 +4,10 @@
 """LTX-2.5 self-attention with STG value-passthrough, and the gated residual (RFC #1208 row 12).
 
 Reference: Lightricks/LTX-2 at c3a7efb18256cba2d76cc32f5b47811d7c9ad642 (Apache-2.0 code):
-``Attention`` in ``ltx_core/model/transformer/attention.py``, called without a context, and the
-residuals of ``ltx_core/model/transformer/transformer.py``. The tensor operations keep the
-reference's order and dtypes, because both change bits. That is its pipeline path, without autocast.
+``Attention`` in ``ltx_core/model/transformer/attention.py``, which ``SelfAttention`` calls without
+a context, and the residuals of ``ltx_core/model/transformer/transformer.py``. The tensor operations
+keep the reference's order and dtypes, because both change bits. That is its pipeline path, without
+autocast.
 
 Each operation has a WS1 tier on the inputs that it receives
 (``docs/contracts/ws1-numerical-precision-standard.md``): a linear is a *reduction*, and
@@ -40,15 +41,20 @@ from rl_engine.models.ltx.attention import (
 from rl_engine.models.ltx.rope import RotaryTable, apply_rotary
 
 
-class SelfAttention(torch.nn.Module):
-    """Self-attention of one stream, with the parameter names of the checkpoint.
+class HeadAttention(torch.nn.Module):
+    """The layers of one attention site, with the parameter names of the checkpoint.
+
+    Q comes from a hidden state, K and V from a context. Their widths need not be ``heads.width``.
+    Strict loading finds a wrong width.
 
     ``eps`` and ``gated`` are ``norm_eps`` and ``apply_gated_attention`` of the checkpoint header.
     They have no default, so that a missing header value cannot turn into one. Strict loading finds
     a wrong ``gated``. Nothing here finds a wrong ``eps``: row 20 compares the header.
     """
 
-    def __init__(self, heads: HeadLayout, *, eps: float, gated: bool) -> None:
+    def __init__(
+        self, heads: HeadLayout, *, query_width: int, context_width: int, eps: float, gated: bool
+    ) -> None:
         super().__init__()
         _require(isinstance(gated, bool), f"gated must be a bool, got {gated!r}")
         # Checked here too, because an all-perturbed call never reaches the norm.
@@ -58,14 +64,56 @@ class SelfAttention(torch.nn.Module):
         )
         width = heads.width
         self.heads = heads
+        self.query_width = query_width
+        self.context_width = context_width
         self.eps = eps
         self.q_norm = torch.nn.RMSNorm(width, eps=eps)
         self.k_norm = torch.nn.RMSNorm(width, eps=eps)
-        self.to_q = torch.nn.Linear(width, width)
-        self.to_k = torch.nn.Linear(width, width)
-        self.to_v = torch.nn.Linear(width, width)
-        self.to_gate_logits = torch.nn.Linear(width, heads.heads) if gated else None
-        self.to_out = torch.nn.Sequential(torch.nn.Linear(width, width), torch.nn.Identity())
+        self.to_q = torch.nn.Linear(query_width, width)
+        self.to_k = torch.nn.Linear(context_width, width)
+        self.to_v = torch.nn.Linear(context_width, width)
+        self.to_gate_logits = torch.nn.Linear(query_width, heads.heads) if gated else None
+        self.to_out = torch.nn.Sequential(torch.nn.Linear(width, query_width), torch.nn.Identity())
+
+    def _attend(
+        self,
+        hidden: torch.Tensor,
+        context: torch.Tensor,
+        v: torch.Tensor,
+        query_table: RotaryTable,
+        context_table: RotaryTable,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return the gated attention output before ``to_out``. ``v`` is ``to_v(context)``."""
+        q = projected_rms_norm(self.to_q(hidden), self.q_norm.weight, self.heads, eps=self.eps)
+        k = projected_rms_norm(self.to_k(context), self.k_norm.weight, self.heads, eps=self.eps)
+        q = apply_rotary(q, query_table, self.heads)
+        k = apply_rotary(k, context_table, self.heads)
+        out = head_attention(q, k, v, self.heads, mask)
+        if self.to_gate_logits is not None:
+            out = head_gate(out, self.to_gate_logits(hidden), self.heads)
+        return out
+
+
+def _any_and_all_kept(keep: torch.Tensor | None, batch: int) -> tuple[bool, bool]:
+    """Check a CPU ``[B]`` row of ``GuidancePlan.keep_mask``. ``None`` keeps every sample."""
+    if keep is None:
+        return True, True
+    _require_tensor(keep, "keep")
+    _require(
+        keep.device.type == "cpu" and keep.shape == (batch,),
+        f"keep must be a CPU [B] = [{batch}] tensor, got {tuple(keep.shape)} on {keep.device}",
+    )
+    _require(bool(((keep == 0) | (keep == 1)).all()), f"keep must hold only 0 and 1, got {keep}")
+    return bool(keep.any()), bool(keep.all())
+
+
+class SelfAttention(HeadAttention):
+    """Self-attention of one stream: Q, K and V come from one state, as wide as all heads."""
+
+    def __init__(self, heads: HeadLayout, *, eps: float, gated: bool) -> None:
+        width = heads.width
+        super().__init__(heads, query_width=width, context_width=width, eps=eps, gated=gated)
 
     def forward(
         self,
@@ -92,29 +140,12 @@ class SelfAttention(torch.nn.Module):
         of this block and stream. Row 18 binds both.
         """
         _require_projected(hidden, "hidden", self.heads)
-        any_kept = all_kept = True
-        if keep is not None:
-            _require_tensor(keep, "keep")
-            _require(
-                keep.device.type == "cpu" and keep.shape == hidden.shape[:1],
-                f"keep must be a CPU [B] = [{hidden.shape[0]}] tensor, "
-                f"got {tuple(keep.shape)} on {keep.device}",
-            )
-            _require(
-                bool(((keep == 0) | (keep == 1)).all()), f"keep must hold only 0 and 1, got {keep}"
-            )
-            any_kept, all_kept = bool(keep.any()), bool(keep.all())
+        any_kept, all_kept = _any_and_all_kept(keep, hidden.shape[0])
 
         v = self.to_v(hidden)
         if not any_kept:
             return self.to_out(v)
-        q = projected_rms_norm(self.to_q(hidden), self.q_norm.weight, self.heads, eps=self.eps)
-        k = projected_rms_norm(self.to_k(hidden), self.k_norm.weight, self.heads, eps=self.eps)
-        q = apply_rotary(q, table, self.heads)
-        k = apply_rotary(k, table, self.heads)
-        out = head_attention(q, k, v, self.heads, mask)
-        if self.to_gate_logits is not None:
-            out = head_gate(out, self.to_gate_logits(hidden), self.heads)
+        out = self._attend(hidden, hidden, v, table, table, mask)
         if keep is not None and not all_kept:
             kept = keep.to(out.device, out.dtype).view(-1, 1, 1)
             out = out * kept + v * (1 - kept)
