@@ -17,9 +17,9 @@ from rl_engine.reference.norm.rms_norm import NativeRMSNormOp
 try:
     from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 
+    # Mirrors the registry selector: dW is a Python row fold, not a kernel.
     _HAS_CUDA_RMSNORM = _EXT_AVAILABLE and all(
-        hasattr(_C, name)
-        for name in ("rmsnorm_forward", "rmsnorm_backward_dx", "rmsnorm_backward_dw")
+        hasattr(_C, name) for name in ("rmsnorm_forward", "rmsnorm_backward_dx")
     )
 except ImportError:  # pragma: no cover - import can fail when the extension is not built.
     _HAS_CUDA_RMSNORM = False
@@ -259,7 +259,7 @@ def test_registry_dispatches_rms_norm():
         else:
             assert isinstance(op, NativeRMSNormOp)
             assert hasattr(op, "forward") and hasattr(op, "forward_fp32")
-    elif torch.cuda.is_available() and _HAS_CUDA_RMSNORM:
+    elif device_ctx.device_type == "cuda" and not device_ctx.is_rocm and _HAS_CUDA_RMSNORM:
         assert isinstance(op, RMSNormCudaOp)
         assert hasattr(op, "forward")
     elif _ascend_rmsnorm_available():
@@ -333,6 +333,87 @@ def test_cuda_triton_rms_norm_deterministic_repeat(impl):
         assert torch.equal(y0, y)
         assert torch.equal(dx0, dx)
         assert torch.equal(dw0, dw)
+
+
+@requires_cuda_rmsnorm
+@pytest.mark.parametrize("shape", [(0, _HIDDEN), (2, 0, _HIDDEN)])
+def test_cuda_rms_norm_empty_input(shape):
+    """No rows: empty y and dx, zero dW, and no CUDA error left for a later call."""
+    x = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
+    weight = torch.ones(_HIDDEN, device="cuda", dtype=torch.bfloat16)
+
+    y, dx, dw = _run_forward_backward(RMSNormCudaOp(), x, weight, x)
+
+    assert y.shape == dx.shape == x.shape
+    assert torch.equal(dw, torch.zeros_like(weight))
+
+
+@requires_cuda_rmsnorm
+def test_cuda_rms_norm_empty_input_still_checks_dtype():
+    x = torch.empty((0, _HIDDEN), device="cuda", dtype=torch.int32)
+    weight = torch.ones(_HIDDEN, device="cuda")
+    rstd = torch.empty((0,), device="cuda")
+
+    with pytest.raises(RuntimeError, match="not implemented for"):
+        _C.rmsnorm_forward(x, weight, _EPS)
+    with pytest.raises(RuntimeError, match="not implemented for"):
+        _C.rmsnorm_backward_dx(x, x, weight, rstd)
+
+
+@requires_cuda_rmsnorm
+@pytest.mark.skipif(
+    not hasattr(_C, "rmsnorm_backward_dw"), reason="the extension has no rmsnorm_backward_dw"
+)
+def test_cuda_rms_norm_dw_kernel_accepts_empty_input():
+    x = torch.empty((0, _HIDDEN), device="cuda", dtype=torch.bfloat16)
+    rstd = torch.empty((0,), device="cuda", dtype=torch.float32)
+    mask = torch.empty((0,), device="cuda", dtype=torch.bool)
+
+    dw = _C.rmsnorm_backward_dw(x, x, rstd, mask)
+
+    assert torch.equal(dw, torch.zeros(_HIDDEN, device="cuda"))
+
+
+@requires_cuda_rmsnorm
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
+def test_cuda_rms_norm_launches_on_the_input_device():
+    """Inputs on cuda:1 while cuda:0 is current must run on cuda:1.
+
+    The launchers read the current stream, so without a device guard they
+    launch on cuda:0 with cuda:1 pointers. With peer access enabled that can
+    still give the right values, so the kernels' device is checked directly.
+    """
+    from torch.autograd import DeviceType
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.manual_seed(0)
+    x = torch.randn(64, _HIDDEN, dtype=torch.bfloat16)
+    weight = torch.randn(_HIDDEN, dtype=torch.bfloat16)
+    dy = torch.randn(64, _HIDDEN, dtype=torch.bfloat16)
+
+    def run():
+        return _run_forward_backward(
+            rmsnorm_cuda, x.to("cuda:1"), weight.to("cuda:1"), dy.to("cuda:1")
+        )
+
+    with torch.cuda.device(1):
+        expected = run()
+        torch.cuda.synchronize(1)
+    with torch.cuda.device(0):
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            got = run()
+            torch.cuda.synchronize(0)
+            torch.cuda.synchronize(1)
+    kernels = [
+        event
+        for event in prof.events()
+        if event.device_type == DeviceType.CUDA and "rmsnorm" in event.name
+    ]
+    assert kernels, "no RMSNorm kernel was recorded"
+    assert {event.device_index for event in kernels} == {1}
+    for want, have in zip(expected, got, strict=True):
+        assert have.device == torch.device("cuda:1")
+        assert torch.equal(want, have)
 
 
 @requires_cuda
