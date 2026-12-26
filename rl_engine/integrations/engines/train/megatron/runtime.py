@@ -49,6 +49,15 @@ _STRICT_ROCM_ROPE_PATCH_MARKER = "__rl_kernel_original_rocm_rope_apply__"
 _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_forward__"
 
 
+def _noop() -> None:
+    return None
+
+
+def _register_undo(undo: ExitStack, restore: Callable[[], None] | None) -> None:
+    if restore is not None:
+        undo.callback(restore)
+
+
 def _alignment_diagnostics_enabled() -> bool:
     value = os.getenv(
         "RL_KERNEL_LAYER_ALIGNMENT_DIAGNOSTICS",
@@ -151,13 +160,15 @@ def _save_megatron_layer_diagnostic(
     )
 
 
-def _patch_layer_alignment_diagnostics() -> None:
+def _patch_layer_alignment_diagnostics() -> Callable[[], None]:
     if not _alignment_diagnostics_enabled():
-        return
+        return _noop
     from megatron.core.transformer.transformer_layer import TransformerLayer
 
     if hasattr(TransformerLayer, _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER):
-        return
+        return _noop
+    had_own_forward = "forward" in TransformerLayer.__dict__
+    original_raw = TransformerLayer.__dict__.get("forward")
     original = TransformerLayer.forward
 
     def wrapped(instance: Any, *args: Any, **kwargs: Any) -> Any:
@@ -239,6 +250,23 @@ def _patch_layer_alignment_diagnostics() -> None:
 
     setattr(TransformerLayer, _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER, original)
     TransformerLayer.forward = wrapped
+
+    restored = False
+
+    def restore() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        if TransformerLayer.__dict__.get("forward") is wrapped:
+            if had_own_forward:
+                TransformerLayer.forward = original_raw
+            else:
+                del TransformerLayer.forward
+        if TransformerLayer.__dict__.get(_STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER) is original:
+            delattr(TransformerLayer, _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER)
+
+    return restore
 
 
 def _strict_rocm_rope_positions(
@@ -327,17 +355,18 @@ def _apply_strict_rocm_rope(
     raise RuntimeError(f"strict ROCm RoPE expects 3-D or 4-D tensors, got {tensor.shape}")
 
 
-def _patch_strict_rocm_rope() -> None:
+def _patch_strict_rocm_rope() -> Callable[[], None]:
     """Use one deterministic RoPE implementation for Megatron and vLLM."""
 
     if torch.version.hip is None:
-        return
+        return _noop
     attention_module = importlib.import_module("megatron.core.transformer.attention")
     if hasattr(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER):
-        return
+        return _noop
     from rl_engine.backends.rocm.rope.rope import RocmDeterministicRoPEOp
 
     operator = RocmDeterministicRoPEOp()
+    had_apply = "apply_rotary_pos_emb" in attention_module.__dict__
     original = attention_module.apply_rotary_pos_emb
 
     def strict_apply_rotary_pos_emb(
@@ -365,6 +394,23 @@ def _patch_strict_rocm_rope() -> None:
     strict_apply_rotary_pos_emb.__name__ = getattr(original, "__name__", "apply_rotary_pos_emb")
     setattr(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER, original)
     setattr(attention_module, "apply_rotary_pos_emb", strict_apply_rotary_pos_emb)
+
+    restored = False
+
+    def restore() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        if attention_module.__dict__.get("apply_rotary_pos_emb") is strict_apply_rotary_pos_emb:
+            if had_apply:
+                attention_module.apply_rotary_pos_emb = original
+            else:
+                del attention_module.apply_rotary_pos_emb
+        if attention_module.__dict__.get(_STRICT_ROCM_ROPE_PATCH_MARKER) is original:
+            delattr(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER)
+
+    return restore
 
 
 def _install_torch_dist_object_compatibility() -> None:
@@ -678,9 +724,11 @@ def _patch_forward(
     *,
     integration: MegatronIntegration,
     module: str,
-) -> None:
+) -> Callable[[], None]:
     if hasattr(cls, _PATCH_MARKER):
         raise RuntimeError(f"{cls.__module__}.{cls.__name__} is already RL-Kernel patched")
+    had_own_forward = "forward" in cls.__dict__
+    original_raw = cls.__dict__.get("forward")
     original = cls.forward
 
     def wrapped(instance: Any, *args: Any, **kwargs: Any) -> Any:
@@ -694,6 +742,23 @@ def _patch_forward(
     setattr(cls, _PATCH_MARKER, original)
     cls.forward = wrapped
 
+    restored = False
+
+    def restore() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        if cls.__dict__.get("forward") is wrapped:
+            if had_own_forward:
+                cls.forward = original_raw
+            else:
+                del cls.forward
+        if cls.__dict__.get(_PATCH_MARKER) is original:
+            delattr(cls, _PATCH_MARKER)
+
+    return restore
+
 
 def _patch_strict_attention_projections(
     *,
@@ -703,7 +768,7 @@ def _patch_strict_attention_projections(
     det_gemm: Any | None = None,
     copy_to_tp: Callable[[torch.Tensor], torch.Tensor] | None = None,
     reduce_from_tp: Callable[[torch.Tensor], torch.Tensor] | None = None,
-) -> None:
+) -> Callable[[], None]:
     """Use the shared deterministic GEMM for Megatron Attention projections."""
 
     if self_attention_cls is None or column_linear_cls is None or row_linear_cls is None:
@@ -714,13 +779,19 @@ def _patch_strict_attention_projections(
         column_linear_cls = ColumnParallelLinear
         row_linear_cls = RowParallelLinear
     if hasattr(self_attention_cls, _STRICT_ATTENTION_PATCH_MARKER):
-        return
+        return _noop
     if det_gemm is None:
         det_gemm = _strict_attention_projection_op()
 
+    had_own_init = "__init__" in self_attention_cls.__dict__
+    original_init_raw = self_attention_cls.__dict__.get("__init__")
     attention_init = self_attention_cls.__init__
     ascend_qk = _npu_available()
+    had_own_col_impl = "_forward_impl" in column_linear_cls.__dict__
+    original_col_impl_raw = column_linear_cls.__dict__.get("_forward_impl")
     column_forward_impl = column_linear_cls._forward_impl
+    had_own_row_impl = "_forward_impl" in row_linear_cls.__dict__
+    original_row_impl_raw = row_linear_cls.__dict__.get("_forward_impl")
     row_forward_impl = row_linear_cls._forward_impl
 
     def deterministic_projection(
@@ -1023,19 +1094,48 @@ def _patch_strict_attention_projections(
     column_linear_cls._forward_impl = column_forward_impl_wrapped
     row_linear_cls._forward_impl = row_forward_impl_wrapped
 
+    restored = False
 
-def _patch_strict_te_rms_norm(rms_norm_cls: type[Any] | None = None) -> None:
+    def restore() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        if row_linear_cls.__dict__.get("_forward_impl") is row_forward_impl_wrapped:
+            if had_own_row_impl:
+                row_linear_cls._forward_impl = original_row_impl_raw
+            else:
+                del row_linear_cls._forward_impl
+        if column_linear_cls.__dict__.get("_forward_impl") is column_forward_impl_wrapped:
+            if had_own_col_impl:
+                column_linear_cls._forward_impl = original_col_impl_raw
+            else:
+                del column_linear_cls._forward_impl
+        if self_attention_cls.__dict__.get("__init__") is attention_init_wrapped:
+            if had_own_init:
+                self_attention_cls.__init__ = original_init_raw
+            else:
+                del self_attention_cls.__init__
+        if self_attention_cls.__dict__.get(_STRICT_ATTENTION_PATCH_MARKER) is attention_init:
+            delattr(self_attention_cls, _STRICT_ATTENTION_PATCH_MARKER)
+
+    return restore
+
+
+def _patch_strict_te_rms_norm(rms_norm_cls: type[Any] | None = None) -> Callable[[], None]:
     """Match standalone TE RMSNorm modules to the strict rollout arithmetic."""
 
     if rms_norm_cls is None:
         try:
             from transformer_engine.pytorch import RMSNorm
         except ImportError:
-            return
+            return _noop
 
         rms_norm_cls = RMSNorm
     if hasattr(rms_norm_cls, _STRICT_TE_RMS_NORM_PATCH_MARKER):
-        return
+        return _noop
+    had_own_forward = "forward" in rms_norm_cls.__dict__
+    original_raw = rms_norm_cls.__dict__.get("forward")
     original = rms_norm_cls.forward
 
     def wrapped(instance: Any, input_value: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
@@ -1053,10 +1153,27 @@ def _patch_strict_te_rms_norm(rms_norm_cls: type[Any] | None = None) -> None:
     setattr(rms_norm_cls, _STRICT_TE_RMS_NORM_PATCH_MARKER, original)
     rms_norm_cls.forward = wrapped
 
+    restored = False
+
+    def restore() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        if rms_norm_cls.__dict__.get("forward") is wrapped:
+            if had_own_forward:
+                rms_norm_cls.forward = original_raw
+            else:
+                del rms_norm_cls.forward
+        if rms_norm_cls.__dict__.get(_STRICT_TE_RMS_NORM_PATCH_MARKER) is original:
+            delattr(rms_norm_cls, _STRICT_TE_RMS_NORM_PATCH_MARKER)
+
+    return restore
+
 
 def _patch_strict_logp_output_layer(
     linear_cross_entropy_cls: type[Any] | None = None,
-) -> None:
+) -> Callable[[], None]:
     """Replace Megatron's duplicate LM-head path with one reusable strict result."""
 
     if linear_cross_entropy_cls is None:
@@ -1064,8 +1181,12 @@ def _patch_strict_logp_output_layer(
 
         linear_cross_entropy_cls = LinearCrossEntropyModule
     if hasattr(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER):
-        return
+        return _noop
+    had_own_forward = "forward" in linear_cross_entropy_cls.__dict__
+    original_raw = linear_cross_entropy_cls.__dict__.get("forward")
     original = linear_cross_entropy_cls.forward
+    had_reusable = _STRICT_LOGP_REUSABLE_MARKER in linear_cross_entropy_cls.__dict__
+    prev_reusable = linear_cross_entropy_cls.__dict__.get(_STRICT_LOGP_REUSABLE_MARKER)
 
     def wrapped(
         instance: Any,
@@ -1116,8 +1237,30 @@ def _patch_strict_logp_output_layer(
     setattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER, True)
     linear_cross_entropy_cls.forward = wrapped
 
+    restored = False
 
-def _patch_npu_logp() -> None:
+    def restore() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        if linear_cross_entropy_cls.__dict__.get("forward") is wrapped:
+            if had_own_forward:
+                linear_cross_entropy_cls.forward = original_raw
+            else:
+                del linear_cross_entropy_cls.forward
+        if linear_cross_entropy_cls.__dict__.get(_STRICT_LOGP_REUSABLE_MARKER) is True:
+            if had_reusable:
+                setattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER, prev_reusable)
+            else:
+                delattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER)
+        if linear_cross_entropy_cls.__dict__.get(_STRICT_LOGP_OUTPUT_PATCH_MARKER) is original:
+            delattr(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER)
+
+    return restore
+
+
+def _patch_npu_logp() -> Callable[[], None]:
     """Send verl's existing LM head and vocab cross entropy through Ascend ops."""
 
     import megatron.core.tensor_parallel as tensor_parallel
@@ -1131,7 +1274,7 @@ def _patch_npu_logp() -> None:
     from rl_engine.backends.ascend.logprob.logp import FusedLogpAscendOp
 
     if getattr(GPTModel, _NPU_LOGP_PATCH_MARKER, False):
-        return
+        return _noop
     if (
         parallel_state.model_parallel_is_initialized()
         and parallel_state.get_tensor_model_parallel_world_size() != 1
@@ -1140,7 +1283,18 @@ def _patch_npu_logp() -> None:
 
     gemm = DetGemmAscendOp()
     logp = FusedLogpAscendOp()
+    had_own_gpt_init = "__init__" in GPTModel.__dict__
+    original_init_raw = GPTModel.__dict__.get("__init__")
     original_init = GPTModel.__init__
+    had_own_col_forward = "forward" in ColumnParallelLinear.__dict__
+    original_forward_raw = ColumnParallelLinear.__dict__.get("forward")
+    original_forward = ColumnParallelLinear.forward
+    had_tp_ce = "vocab_parallel_cross_entropy" in tensor_parallel.__dict__
+    original_cross_entropy = tensor_parallel.vocab_parallel_cross_entropy
+    had_ce_ce = "vocab_parallel_cross_entropy" in cross_entropy.__dict__
+    original_ce_attr = cross_entropy.__dict__.get("vocab_parallel_cross_entropy")
+    had_npu_marker = _NPU_LOGP_PATCH_MARKER in GPTModel.__dict__
+    prev_npu_marker = GPTModel.__dict__.get(_NPU_LOGP_PATCH_MARKER)
 
     def init_wrapped(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
@@ -1160,9 +1314,6 @@ def _patch_npu_logp() -> None:
         if getattr(layer, "bias", None) is not None:
             raise RuntimeError("strict Ascend logprob does not support output bias")
         setattr(layer, _NPU_OUTPUT_LAYER_MARKER, True)
-
-    GPTModel.__init__ = init_wrapped
-    original_forward = ColumnParallelLinear.forward
 
     def forward_wrapped(self, input_, weight=None, runtime_gather_output=None):
         if getattr(self, _NPU_OUTPUT_LAYER_MARKER, False) and _is_npu_tensor(input_):
@@ -1187,9 +1338,6 @@ def _patch_npu_logp() -> None:
             runtime_gather_output=runtime_gather_output,
         )
 
-    ColumnParallelLinear.forward = forward_wrapped
-    original_cross_entropy = tensor_parallel.vocab_parallel_cross_entropy
-
     def cross_entropy_wrapped(vocab_parallel_logits, target, label_smoothing=0.0):
         if _is_npu_tensor(vocab_parallel_logits):
             if label_smoothing != 0.0:
@@ -1205,18 +1353,116 @@ def _patch_npu_logp() -> None:
             label_smoothing=label_smoothing,
         )
 
+    GPTModel.__init__ = init_wrapped
+    ColumnParallelLinear.forward = forward_wrapped
     tensor_parallel.vocab_parallel_cross_entropy = cross_entropy_wrapped
     cross_entropy.vocab_parallel_cross_entropy = cross_entropy_wrapped
     setattr(GPTModel, _NPU_LOGP_PATCH_MARKER, True)
 
+    restored = False
 
-def _record_installed_hook(integration: MegatronIntegration, module: str, hook: str) -> None:
-    prev = integration.readback()["installed_hooks"].get(module)
-    if prev:
-        existing = prev.split(",")
-        additions = [item for item in hook.split(",") if item and item not in existing]
-        hook = ",".join((*existing, *additions))
-    integration.record_installed_hook(module, hook)
+    def restore() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        if GPTModel.__dict__.get(_NPU_LOGP_PATCH_MARKER) is True:
+            if had_npu_marker:
+                setattr(GPTModel, _NPU_LOGP_PATCH_MARKER, prev_npu_marker)
+            else:
+                delattr(GPTModel, _NPU_LOGP_PATCH_MARKER)
+        if cross_entropy.__dict__.get("vocab_parallel_cross_entropy") is cross_entropy_wrapped:
+            if had_ce_ce:
+                cross_entropy.vocab_parallel_cross_entropy = original_ce_attr
+            else:
+                del cross_entropy.vocab_parallel_cross_entropy
+        if tensor_parallel.__dict__.get("vocab_parallel_cross_entropy") is cross_entropy_wrapped:
+            if had_tp_ce:
+                tensor_parallel.vocab_parallel_cross_entropy = original_cross_entropy
+            else:
+                del tensor_parallel.vocab_parallel_cross_entropy
+        if ColumnParallelLinear.__dict__.get("forward") is forward_wrapped:
+            if had_own_col_forward:
+                ColumnParallelLinear.forward = original_forward_raw
+            else:
+                del ColumnParallelLinear.forward
+        if GPTModel.__dict__.get("__init__") is init_wrapped:
+            if had_own_gpt_init:
+                GPTModel.__init__ = original_init_raw
+            else:
+                del GPTModel.__init__
+
+    return restore
+
+
+def _normalize_hook_entries(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    entries: list[str] = []
+    seen: set[str] = set()
+    for item in raw.split(","):
+        normalized = item.strip()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            entries.append(normalized)
+    return entries
+
+
+def _record_installed_hook(
+    integration: MegatronIntegration,
+    module: str,
+    hook: str,
+) -> Callable[[], None]:
+    normalized_module = module.strip().lower()
+    existing_hooks = integration.readback()["installed_hooks"]
+    had_prev = normalized_module in existing_hooks
+    prev = existing_hooks.get(normalized_module)
+    merged: list[str] = []
+    seen: set[str] = set()
+    for source in (prev, hook):
+        for item in _normalize_hook_entries(source):
+            if item not in seen:
+                seen.add(item)
+                merged.append(item)
+    merged_hook = ",".join(merged)
+
+    def _restore_in_memory() -> None:
+        hooks = getattr(integration, "_installed_hooks", None)
+        if hooks is None:
+            return
+        lock = getattr(integration, "_lock", None)
+        if lock is not None:
+            with lock:
+                if hooks.get(normalized_module) == merged_hook:
+                    if had_prev and prev is not None:
+                        hooks[normalized_module] = prev
+                    else:
+                        hooks.pop(normalized_module, None)
+        elif hooks.get(normalized_module) == merged_hook:
+            if had_prev and prev is not None:
+                hooks[normalized_module] = prev
+            else:
+                hooks.pop(normalized_module, None)
+
+    try:
+        integration.record_installed_hook(module, merged_hook)
+    except BaseException:
+        _restore_in_memory()
+        raise
+
+    restored = False
+
+    def restore() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        _restore_in_memory()
+        persist = getattr(integration, "_persist_readback", None)
+        if callable(persist):
+            persist()
+
+    return restore
 
 
 def install_megatron_integration(
@@ -1260,7 +1506,7 @@ def install_megatron_integration(
         raise RuntimeError("R/R Megatron FFN selected but no supported class was found")
 
     with ExitStack() as undo:
-        _patch_layer_alignment_diagnostics()
+        _register_undo(undo, _patch_layer_alignment_diagnostics())
         npu_logp_patched = False
         structural_npu = ascend_linear_logp_provider and _npu_available()
         if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
@@ -1272,13 +1518,13 @@ def install_megatron_integration(
                 # The structural provider owns its projection and must not install
                 # a second projection through the logits-input compatibility hook.
                 if not structural_npu:
-                    _patch_npu_logp()
+                    _register_undo(undo, _patch_npu_logp())
                     npu_logp_patched = True
             else:
-                _patch_strict_logp_output_layer()
+                _register_undo(undo, _patch_strict_logp_output_layer())
         if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
-            _patch_strict_rocm_rope()
-            _patch_strict_attention_projections()
+            _register_undo(undo, _patch_strict_rocm_rope())
+            _register_undo(undo, _patch_strict_attention_projections())
             if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL:
                 if _npu_available():
                     from megatron.core.transformer.transformer_block import TransformerBlock
@@ -1288,49 +1534,65 @@ def install_megatron_integration(
                         install,
                     )
 
-                    restore_block_norm = install(TransformerBlock, bind_training)
-                    undo.callback(restore_block_norm)
-                    _record_installed_hook(
-                        integration, "attention", "TransformerBlock.ascend_block_norm"
+                    _register_undo(undo, install(TransformerBlock, bind_training))
+                    _register_undo(
+                        undo,
+                        _record_installed_hook(
+                            integration, "attention", "TransformerBlock.ascend_block_norm"
+                        ),
                     )
                 else:
-                    _patch_strict_te_rms_norm()
+                    _register_undo(undo, _patch_strict_te_rms_norm())
         for cls in resolved_attention:
-            _patch_forward(cls, integration=integration, module="attention")
+            _register_undo(undo, _patch_forward(cls, integration=integration, module="attention"))
         if resolved_attention:
-            _record_installed_hook(
-                integration,
-                "attention",
-                ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_attention),
+            attention_hooks = ",".join(
+                f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_attention
+            )
+            _register_undo(
+                undo,
+                _record_installed_hook(integration, "attention", attention_hooks),
             )
         for cls in resolved_ffn:
-            _patch_forward(cls, integration=integration, module="ffn")
+            _register_undo(undo, _patch_forward(cls, integration=integration, module="ffn"))
         if resolved_ffn:
-            _record_installed_hook(
-                integration,
-                "ffn",
-                ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
+            _register_undo(
+                undo,
+                _record_installed_hook(
+                    integration,
+                    "ffn",
+                    ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
+                ),
             )
         if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
             if structural_npu:
-                _record_installed_hook(
-                    integration,
-                    "logp",
-                    "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider",
+                _register_undo(
+                    undo,
+                    _record_installed_hook(
+                        integration,
+                        "logp",
+                        "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider",
+                    ),
                 )
             elif npu_logp_patched:
-                _record_installed_hook(
-                    integration,
-                    "logp",
-                    "megatron.core.models.gpt.gpt_model.GPTModel.output_layer,"
-                    "megatron.core.tensor_parallel.vocab_parallel_cross_entropy",
+                _register_undo(
+                    undo,
+                    _record_installed_hook(
+                        integration,
+                        "logp",
+                        "megatron.core.models.gpt.gpt_model.GPTModel.output_layer,"
+                        "megatron.core.tensor_parallel.vocab_parallel_cross_entropy",
+                    ),
                 )
             else:
-                _record_installed_hook(
-                    integration,
-                    "logp",
-                    "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
-                    "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
+                _register_undo(
+                    undo,
+                    _record_installed_hook(
+                        integration,
+                        "logp",
+                        "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
+                        "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
+                    ),
                 )
         set_active_integration("megatron", integration)
         undo.pop_all()
