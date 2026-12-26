@@ -2045,14 +2045,17 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
     if _npu_available():
-        restore_attention = None
         with ExitStack() as undo:
             token = _install_undo.set(undo)
             try:
                 if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
                     from .ascend_attention import install_ascend_attention
+                    from .ascend_qk import install_ascend_qk
 
                     restore_attention = install_ascend_attention(integration)
+                    undo.callback(restore_attention)
+                    restore_qk = install_ascend_qk(integration)
+                    undo.callback(restore_qk)
                 if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
                     from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
 
@@ -2065,10 +2068,6 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                     _patch_qwen_ffn(integration)
                 set_active_integration("vllm", integration)
                 undo.pop_all()
-            except Exception:
-                if restore_attention is not None:
-                    restore_attention()
-                raise
             finally:
                 _install_undo.reset(token)
         return integration

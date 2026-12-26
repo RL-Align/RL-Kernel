@@ -13,6 +13,7 @@ import torch
 
 from rl_engine.backends.ascend.attention.vllm_paged_dense import paged_dense_attention
 from rl_engine.integrations.engines.rollout.vllm import ascend_attention as hooks
+from rl_engine.integrations.engines.rollout.vllm import ascend_qk as qk_hooks
 from rl_engine.integrations.engines.rollout.vllm import runtime
 from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
 from rl_engine.reference.attention.standard_attn import NativeAttentionOp
@@ -174,6 +175,7 @@ def test_route_selection(monkeypatch, case):
     monkeypatch.setattr(runtime, "get_active_integration", lambda *_: None)
     monkeypatch.setattr(runtime, "set_active_integration", lambda *_: None)
     monkeypatch.setattr(hooks, "install_ascend_attention", lambda *_: calls.append("attention"))
+    monkeypatch.setattr(qk_hooks, "install_ascend_qk", lambda *_: lambda: None)
     for key in (
         "RL_KERNEL_VLLM_INTEGRATION",
         "RL_KERNEL_ATTENTION_CASE",
@@ -279,6 +281,7 @@ def test_ascend_all_three_routes(monkeypatch):
     monkeypatch.setattr(runtime, "get_active_integration", lambda *_: None)
     monkeypatch.setattr(runtime, "set_active_integration", lambda *_: calls.append("published"))
     monkeypatch.setattr(hooks, "install_ascend_attention", lambda *_: calls.append("attention"))
+    monkeypatch.setattr(qk_hooks, "install_ascend_qk", lambda *_: lambda: None)
     monkeypatch.setattr(gemm, "DetGemmAscendOp", object)
     monkeypatch.setattr(runtime, "_patch_qwen_lm_head_padding", lambda: None)
     monkeypatch.setattr(runtime, "_patch_strict_lm_head_linear", lambda **kw: None)
@@ -338,6 +341,7 @@ def test_later_hook_failure_releases_attention(monkeypatch):
     monkeypatch.setattr(runtime, "_npu_available", lambda: True)
     monkeypatch.setattr(runtime, "get_active_integration", lambda *_: None)
     monkeypatch.setattr(hooks, "install_ascend_attention", lambda *_: lambda: restored.append(True))
+    monkeypatch.setattr(qk_hooks, "install_ascend_qk", lambda *_: lambda: None)
 
     def fail(integration):
         raise RuntimeError("FFN unavailable")
