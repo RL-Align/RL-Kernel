@@ -92,3 +92,38 @@ def test_invalid_tensor_step_inputs(latents, method, sigma, sigma_next, error):
             noise_level=0.7,
             sde_type=method,
         )
+
+
+@pytest.mark.parametrize("method", ["sde", "cps"])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+        ),
+    ],
+)
+def test_edge_t2i_log_prob_bits_do_not_depend_on_batch_size(method, device):
+    generator = torch.Generator(device="cpu").manual_seed(0)
+    shape = (8, 48, 1, 32, 32)
+    sample, velocity, noise = (
+        torch.randn(shape, generator=generator, dtype=torch.float32).to(device) for _ in range(3)
+    )
+    observed = sample + 0.1 * noise
+    options = {
+        "sigma": torch.tensor(0.75, dtype=torch.float32, device=device),
+        "sigma_next": torch.tensor(0.67, dtype=torch.float32, device=device),
+        "noise_level": 0.9,
+        "sde_type": method,
+    }
+    inputs = sample, velocity, observed
+    single = [
+        score_tensor_step(*(tensor[i : i + 1] for tensor in inputs), **options).log_prob
+        for i in range(shape[0])
+    ]
+    expected = torch.cat(single)
+    for batch_size in (8, 2, 3, 4, 5):
+        groups = zip(*(tensor.split(batch_size) for tensor in inputs), strict=True)
+        batched = torch.cat([score_tensor_step(*group, **options).log_prob for group in groups])
+        _assert_fp32_bits(batched, expected)

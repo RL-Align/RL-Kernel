@@ -104,7 +104,9 @@ def score_tensor_step(
         log_prob = -((observed - mean) ** 2)
 
     batch = sample.shape[0]
-    log_prob = log_prob.mean(dim=tuple(range(1, log_prob.ndim)))
+    # Each row must use the same reduction order when scored alone or in a batch.
+    reduce_dims = tuple(range(1, log_prob.ndim))
+    log_prob = torch.cat([row.mean(dim=reduce_dims) for row in log_prob.split(1)])
     return RecordedStep(
         mean, std_dev_t.reshape(-1).expand(batch), noise_scale.reshape(-1).expand(batch), log_prob
     )
