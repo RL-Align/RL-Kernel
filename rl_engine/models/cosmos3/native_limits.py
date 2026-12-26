@@ -53,11 +53,11 @@ def observe_kernels(run: Callable[[], object]) -> str:
     with profile(activities=[ProfilerActivity.CPU]) as events:
         run()
     prefix = "aten::_scaled_dot_product_"
-    kernels = {
+    kernels = dict.fromkeys(
         event.name.removeprefix(prefix)
         for event in events.events()
         if event.name.startswith(prefix) and not event.name.endswith("_backward")
-    }
+    )
     return " + ".join(sorted(kernels))
 
 

@@ -41,15 +41,15 @@ WARMUP_STEPS, TIMED_STEPS = 5, 20
 
 
 def load_trainer(root: Path, dtype: torch.dtype = torch.bfloat16) -> Cosmos3OmniTransformer:
-    model = Cosmos3OmniTransformer.from_pretrained(root / "transformer", torch_dtype=dtype)
-    return model.cuda().requires_grad_(False)
+    trainer = Cosmos3OmniTransformer.from_pretrained(root / "transformer", torch_dtype=dtype)
+    return trainer.cuda().requires_grad_(False)
 
 
-def make_factors(model: Cosmos3OmniTransformer) -> dict[str, torch.Tensor]:
+def make_factors(trainer: Cosmos3OmniTransformer) -> dict[str, torch.Tensor]:
     """The fixed LoRA adapter: rank 64, scale 1, FP32 factors that are both nonzero."""
     generator = torch.Generator().manual_seed(1)
     factors = {}
-    for name, module in model.named_modules():
+    for name, module in trainer.named_modules():
         if name.endswith(tuple(LORA_TARGETS)):
             down = torch.randn(64, module.in_features, generator=generator) / 64
             up = torch.randn(module.out_features, 64, generator=generator) * 1e-3
@@ -57,9 +57,9 @@ def make_factors(model: Cosmos3OmniTransformer) -> dict[str, torch.Tensor]:
     return factors
 
 
-def add_adapter(model: Cosmos3OmniTransformer, factors: dict[str, torch.Tensor]) -> None:
-    model.add_adapter(LoraConfig(r=64, lora_alpha=64, target_modules=LORA_TARGETS))
-    for name, parameter in model.named_parameters():
+def add_adapter(trainer: Cosmos3OmniTransformer, factors: dict[str, torch.Tensor]) -> None:
+    trainer.add_adapter(LoraConfig(r=64, lora_alpha=64, target_modules=LORA_TARGETS))
+    for name, parameter in trainer.named_parameters():
         if ".lora_" in name:
             parameter.data = factors[name.replace(".default", "")].cuda()
 
@@ -76,12 +76,12 @@ def make_scheduler() -> tuple[FlowMatchSDEDiscreteScheduler, torch.Tensor]:
 
 
 def trainer_velocity(
-    model: Any, latent: torch.Tensor, timestep: torch.Tensor, prompt: int
+    trainer: Any, latent: torch.Tensor, timestep: torch.Tensor, prompt: int
 ) -> torch.Tensor:
     """The guided forward of the trainer in VeRL-Omni."""
     return Cosmos3FlowGRPO._predict_single_sample(
-        model,
-        model.config,
+        trainer,
+        trainer.config,
         sample_x_gen=latent,
         sample_reference=None,
         timestep=timestep,
@@ -91,7 +91,7 @@ def trainer_velocity(
         fps=24.0,
         guidance_scale=EDGE_T2I["guidance_scale"],
         guidance_interval=tuple(EDGE_T2I["guidance_interval"]),
-        model_dtype=model.proj_in.weight.dtype,
+        model_dtype=trainer.proj_in.weight.dtype,
     )
 
 
@@ -121,27 +121,29 @@ def record_boundaries(layer: torch.nn.Module) -> Iterator[dict[str, torch.Tensor
 
         return hook
 
-    dispatch, rotated = native.dispatch_attention_fn, []
-
-    def record_attention(query: torch.Tensor, key: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
-        rotated.extend((query, key))
-        return dispatch(query, key, *args, **kwargs)
-
-    with ExitStack() as hooks, patch.object(native, "dispatch_attention_fn", record_attention):
+    with record_rotations() as layers, ExitStack() as hooks:
         for name, module in layer.named_modules():
             if hasattr(module, "weight"):
                 hooks.enter_context(module.register_forward_hook(make_recorder(name)))
         yield seen
-    seen |= rotated_tensors(*rotated)
+    seen |= layers[0]
 
 
-def rotated_tensors(
-    text_query: torch.Tensor, text_key: torch.Tensor, image_query: torch.Tensor, keys: torch.Tensor
-) -> dict[str, torch.Tensor]:
-    """The rotations of one layer. The image attends to keys of the text and of the image."""
-    split = keys.tensor_split([text_key.shape[1]], dim=1)
+@contextmanager
+def record_rotations() -> Iterator[list[dict[str, torch.Tensor]]]:
+    """The rotated Q and K of each layer. The image attends to keys of the text and of the image."""
+    dispatch, calls, layers = native.dispatch_attention_fn, [], []
+
+    def record_attention(query: torch.Tensor, key: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        calls.append((query, key))
+        return dispatch(query, key, *args, **kwargs)
+
+    with patch.object(native, "dispatch_attention_fn", record_attention):
+        yield layers
     names = ("query_und", "key_und", "query_gen", "key_und_for_gen", "key_gen")
-    return dict(zip(names, (text_query, text_key, image_query, *split)))
+    for text, (query, keys) in zip(calls[::2], calls[1::2]):
+        split = keys.tensor_split([text[1].shape[1]], dim=1)
+        layers.append(dict(zip(names, (*text, query, *split))))
 
 
 def differentiate(layer: torch.nn.Module, inputs: dict[str, torch.Tensor]) -> dict:
@@ -157,7 +159,7 @@ def differentiate(layer: torch.nn.Module, inputs: dict[str, torch.Tensor]) -> di
     return found | dict(zip(("output_und", "output_gen"), outputs))
 
 
-def record_input(model: Any, rollout: dict[str, torch.Tensor], prompt: int, step: int) -> dict:
+def record_input(trainer: Any, rollout: dict[str, torch.Tensor], prompt: int, step: int) -> dict:
     """What the layer gets for the prompt, and the gradient of the log-probability at its output."""
     latent, next_sample, timestep = (
         rollout[f"{name}.{prompt}.{step}"].cuda() for name in ("latent", "next", "timestep")
@@ -176,9 +178,9 @@ def record_input(model: Any, rollout: dict[str, torch.Tensor], prompt: int, step
         for hook in hooks:
             hook.remove()
 
-    layer = model.layers[LAYER]
+    layer = trainer.layers[LAYER]
     hooks = layer.register_forward_pre_hook(start), layer.register_forward_hook(on_output)
-    velocity = trainer_velocity(model, latent, timestep, prompt)
+    velocity = trainer_velocity(trainer, latent, timestep, prompt)
     log_prob = step_log_prob(velocity, latent, next_sample, timestep)
     recorded |= zip(("grad_und", "grad_gen"), torch.autograd.grad(log_prob.sum(), outputs))
     recorded |= {"latent": latent, "timestep": timestep, "prompt": torch.tensor(prompt)}
@@ -187,23 +189,23 @@ def record_input(model: Any, rollout: dict[str, torch.Tensor], prompt: int, step
 
 def record_inputs(root: Path, folder: Path) -> None:
     """Every other trained step of the rollouts, which covers all prompts."""
-    model = load_trainer(root)
+    trainer = load_trainer(root)
     rollout = load_file(folder / "rollouts.safetensors")
     names = sorted(name for name in rollout if name.startswith("latent."))[::2]
     for index, name in enumerate(names):
         prompt, step = map(int, name.split(".")[1:])
         save_file(
-            record_input(model, rollout, prompt, step), folder / f"{index}-inputs.safetensors"
+            record_input(trainer, rollout, prompt, step), folder / f"{index}-inputs.safetensors"
         )
 
 
 def run_precision(root: Path, paths: list[Path], dtype: str) -> tuple[list[dict], dict[str, str]]:
     """The tensors of each input, and the attention kernels."""
-    model = load_trainer(root, getattr(torch, dtype))
+    trainer = load_trainer(root, getattr(torch, dtype))
     results: dict[Path, dict[str, torch.Tensor]] = defaultdict(dict)
 
     def run_boundaries(path: Path) -> None:
-        layer = model.layers[LAYER]
+        layer = trainer.layers[LAYER]
         with record_boundaries(layer) as tensors:
             tensors |= differentiate(layer, load_file(path))
         results[path] |= {name: value.detach().cpu() for name, value in tensors.items()}
@@ -212,7 +214,7 @@ def run_precision(root: Path, paths: list[Path], dtype: str) -> tuple[list[dict]
         inputs = load_file(path)
         latent, timestep = (inputs[name].cuda() for name in ("latent", "timestep"))
         with torch.no_grad():
-            velocity = trainer_velocity(model, latent, timestep, int(inputs["prompt"]))
+            velocity = trainer_velocity(trainer, latent, timestep, int(inputs["prompt"]))
         results[path][f"velocity.{arm}"] = velocity.cpu()
 
     observed = [
@@ -222,7 +224,7 @@ def run_precision(root: Path, paths: list[Path], dtype: str) -> tuple[list[dict]
         }
         for path in paths
     ]
-    add_adapter(model, load_file(paths[0].with_name(ADAPTER)))
+    add_adapter(trainer, load_file(paths[0].with_name(ADAPTER)))
     for path, kernels in zip(paths, observed):
         kernels["velocity.lora"] = observe_kernels(lambda: run_velocity(path, "lora"))
     for kernels in observed:

@@ -12,7 +12,7 @@ import platform
 import subprocess
 from collections import defaultdict
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from importlib.metadata import version
 from itertools import cycle
 from pathlib import Path
@@ -21,7 +21,6 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
 
-import diffusers.models.transformers.transformer_cosmos3 as native
 import torch
 import vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 as engine
 import vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_edge as edge_engine
@@ -47,7 +46,7 @@ from tools.validation.models.cosmos3_layer_calibration import (
     make_factors,
     make_scheduler,
     measure_steps,
-    rotated_tensors,
+    record_rotations,
     step_log_prob,
     trainer_velocity,
 )
@@ -238,16 +237,6 @@ def compare_operators(
     def make_output_hook(name: str) -> Callable:
         return lambda module, args, output: compare(f"{name}.output", output)
 
-    dispatch, rotated = native.dispatch_attention_fn, []
-
-    def record_attention(query: torch.Tensor, key: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
-        rotated.extend((query, key))
-        if len(rotated) == 4:
-            for name, value in rotated_tensors(*rotated).items():
-                values[name].append(value)
-            rotated.clear()
-        return dispatch(query, key, *args, **kwargs)
-
     hooks, norms = [], {}
     for name, engine_module, module in operator_modules(pipe, trainer):
         hooks.append(module.register_forward_hook(make_recorder(name)))
@@ -303,8 +292,11 @@ def compare_operators(
         inputs = rollout_inputs(0) | {"full_latents": latent, "timestep": timestep}
         compare("velocity", pipe._predict_guided_velocity(**inputs, **NO_CACHES)[0])
 
-    with patch.object(native, "dispatch_attention_fn", record_attention):
+    with record_rotations() as layers:
         observed = {"trainer": observe_kernels(run_trainer)}
+    for rotations in layers:
+        for name, value in rotations.items():
+            values[name].append(value)
     with (
         patch.object(torch.nn.functional, "rms_norm", compare_norm),
         patch.object(edge_engine, "_apply_rotary_pos_emb", compare_text),
@@ -330,18 +322,15 @@ def align_engine(pipe: Any, trainer: Any) -> Iterator[None]:
     embedder = pipe.transformer.time_embedder
     embed = embedder.forward
     tokens = EDGE_T2I["latent_shape"][-1] * EDGE_T2I["latent_shape"][-2] // 4
-    embedder.forward = lambda timestep: embed(timestep.expand(tokens))[:1]
-    changed = [embedder]
-    for _, engine_module, module in operator_modules(pipe, trainer):
-        if hasattr(module, "lora_A"):
-            # PEFT multiplies FP32 factors and rounds after the sum.
-            engine_module.forward = module.forward
-            changed.append(engine_module)
-    try:
+    with ExitStack() as patches:
+        patches.enter_context(
+            patch.object(embedder, "forward", lambda timestep: embed(timestep.expand(tokens))[:1])
+        )
+        for _, engine_module, module in operator_modules(pipe, trainer):
+            if hasattr(module, "lora_A"):
+                # PEFT multiplies FP32 factors and rounds after the sum.
+                patches.enter_context(patch.object(engine_module, "forward", module.forward))
         yield
-    finally:
-        for module in changed:
-            del module.forward
 
 
 def time_steps(
