@@ -926,7 +926,7 @@ class LinearLogpWrapper:
             "strict_entrypoint": strict_entrypoint,
             "local_logits_shape": list(local_logits.shape),
             "target_shape": list(target_ids.shape),
-            "tp_group_present": True,
+            "tp_group_present": tp_group is not None,
             "vocab_start_index": int(vocab_start_index),
             "global_vocab_size": requested_global,
             "real_vocab_size": real,

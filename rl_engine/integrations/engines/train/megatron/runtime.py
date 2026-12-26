@@ -17,6 +17,7 @@ import torch
 
 from rl_engine.distributed.algorithms import canonical_cp
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
+from rl_engine.integrations.common.linear_logp_provider import _provider_impl
 from rl_engine.integrations.common.operators import _strict_attention_projection_op
 from rl_engine.integrations.common.state import (
     MegatronInstallTransaction,
@@ -33,7 +34,6 @@ from rl_engine.integrations.engines.train.megatron.operators import (
     MegatronLogpOperator,
     _fused_rms_norm_input,
 )
-from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import _provider_impl
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
 _PATCH_MARKER = "__rl_kernel_original_forward__"
@@ -1391,7 +1391,7 @@ def _install_megatron_integration(
         pending.check_owner()
         integration.record_installed_hook(
             "logp",
-            "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
+            "rl_engine.integrations.common.linear_logp_provider.provider,"
             "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
         )
     pending.check_owner()

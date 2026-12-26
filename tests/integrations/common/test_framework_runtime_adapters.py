@@ -1555,6 +1555,42 @@ def test_strict_readback_accepts_rocm_without_triton():
     integration.assert_strict_ready()
 
 
+def test_strict_readback_preserves_rejected_candidates_and_detects_triton_execution():
+    prior_rejections = [
+        "TRITON_ATTENTION: backend_id=triton-attention does not match "
+        "requested_backend=rlkernel.cuda.fa4"
+    ]
+    result_provenance = {
+        "runtime_platform": "cuda",
+        "actual_backend": "rlkernel.cuda.fa4",
+        "prior_rejections": prior_rejections,
+    }
+
+    def attention(value):
+        return SimpleNamespace(context=value, provenance=result_provenance)
+
+    attention.provenance = {"provider": dict(result_provenance)}
+    plan = IntegrationPlan.from_case_ids(attention="R/R")
+    integration = FrameworkOperatorIntegration(
+        framework="megatron",
+        target="training",
+        plan=plan,
+        rl_kernel_operators={"attention": attention},
+    )
+    integration.record_installed_hook("attention", "test.attention")
+    integration.execute("attention", lambda value: value, "x")
+    integration.assert_strict_ready()
+
+    provenance = integration.readback()["operators"]["attention"]["provenance"]
+    assert provenance["provider"]["prior_rejections"] == prior_rejections
+    assert provenance["result"]["prior_rejections"] == prior_rejections
+
+    result_provenance["actual_backend"] = "triton.attention"
+    integration.execute("attention", lambda value: value, "x")
+    with pytest.raises(RuntimeError, match="triton"):
+        integration.assert_strict_ready()
+
+
 def test_production_readback_infers_platform_from_real_execution_tensors():
     plan = IntegrationPlan.from_case_ids(attention="P/P")
     integration = FrameworkOperatorIntegration(

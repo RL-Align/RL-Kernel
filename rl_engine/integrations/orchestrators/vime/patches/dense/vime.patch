@@ -1,5 +1,5 @@
 diff --git a/scripts/run-qwen3-8B-rlkernel-tp2-cp2.sh b/scripts/run-qwen3-8B-rlkernel-tp2-cp2.sh
-index d84dbdf2..bb272d79 100755
+index d84dbdf..defd4c3 100755
 --- a/scripts/run-qwen3-8B-rlkernel-tp2-cp2.sh
 +++ b/scripts/run-qwen3-8B-rlkernel-tp2-cp2.sh
 @@ -86,8 +86,8 @@ ROLLOUT_GPUS_PER_ENGINE="${ROLLOUT_GPUS_PER_ENGINE:-2}"
@@ -50,6 +50,15 @@ index d84dbdf2..bb272d79 100755
  PROMPT_DATA="${PROMPT_DATA:-/root/dapo-math-17k/dapo-math-17k.jsonl}"
  
  if ! command -v nvidia-smi >/dev/null 2>&1; then
+@@ -187,7 +204,7 @@ PARALLEL_ARGS=(
+ RL_KERNEL_ARGS=()
+ if [[ "${RL_KERNEL_MODE}" != off ]]; then
+   RL_KERNEL_ARGS=(
+-    --linear-logp-provider rl_engine.integrations.vime.linear_logp_provider.provider
++    --linear-logp-provider "${RL_KERNEL_LINEAR_LOGP_PROVIDER:-rl_engine.integrations.vime.linear_logp_provider.provider}"
+     --linear-logp-provider-mode "${LINEAR_LOGP_PROVIDER_MODE}"
+     --custom-megatron-init-path rl_engine.integrations.megatron_runtime.initialize_from_environment
+   )
 diff --git a/scripts/run-qwen3-8B-rlkernel-tp4-cp2.sh b/scripts/run-qwen3-8B-rlkernel-tp4-cp2.sh
 new file mode 100755
 index 00000000..55ab3f35
@@ -72,7 +81,7 @@ index 00000000..55ab3f35
 +SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 +exec "${SCRIPT_DIR}/run-qwen3-8B-rlkernel-tp2-cp2.sh" "$@"
 diff --git a/tests/test_linear_logp_provider.py b/tests/test_linear_logp_provider.py
-index eef9c411..63603eeb 100644
+index eef9c411..9b30d001 100644
 --- a/tests/test_linear_logp_provider.py
 +++ b/tests/test_linear_logp_provider.py
 @@ -1,5 +1,6 @@
@@ -90,7 +99,15 @@ index eef9c411..63603eeb 100644
  from vime.backends.megatron_utils.linear_logp_provider import (
      LinearLogpContext,
      LinearLogpProviderUnavailable,
-@@ -74,12 +76,19 @@ def _args(path=None, mode="auto"):
+@@ -29,6 +31,7 @@ def _request(*, with_entropy: bool = False) -> LinearLogpRequest:
+         with_entropy=with_entropy,
+         with_entropy_grad=with_entropy,
+         chunk_size=64,
++        metadata={"data_parallel_rank": 0, "invocation_id": "fixture-call"},
+     )
+ 
+ 
+@@ -74,12 +77,19 @@ def _args(path=None, mode="auto"):
      return SimpleNamespace(linear_logp_provider=path, linear_logp_provider_mode=mode)
  
  
@@ -112,7 +129,7 @@ index eef9c411..63603eeb 100644
  
  
  def test_provider_receives_structured_request_and_returns_result(monkeypatch):
-@@ -154,9 +163,10 @@ def test_provider_may_return_a_structural_result_from_an_external_package(monkey
+@@ -154,9 +164,10 @@ def test_provider_may_return_a_structural_result_from_an_external_package(monkey
      torch.testing.assert_close(actual, request.logits[:, :1])
  
  
@@ -124,7 +141,7 @@ index eef9c411..63603eeb 100644
  
      def provider(_request):
          raise LinearLogpProviderUnavailable("unsupported topology")
-@@ -166,11 +176,13 @@ def test_auto_mode_only_falls_back_for_explicit_unavailability(monkeypatch):
+@@ -166,11 +177,13 @@ def test_auto_mode_only_falls_back_for_explicit_unavailability(monkeypatch):
          return _native(*args, **kwargs)
  
      path = _install_provider(monkeypatch, provider)
@@ -139,6 +156,34 @@ index eef9c411..63603eeb 100644
  
  
  def test_strict_mode_rejects_unavailable_provider(monkeypatch):
+@@ -203,3 +216,27 @@ def test_provider_error_never_silently_falls_back(monkeypatch):
+     path = _install_provider(monkeypatch, provider)
+     with pytest.raises(AttributeError, match="provider bug"):
+         compute_linear_logp(args=_args(path), request=_request(), native=_native)
++
++
++@pytest.mark.parametrize("metadata", [{}, {"data_parallel_rank": True}, {"data_parallel_rank": -1}])
++def test_configured_dispatcher_requires_explicit_data_parallel_rank(monkeypatch, metadata):
++    request = _structural_request(metadata={"invocation_id": "call-a", **metadata})
++
++    def provider(request):
++        return LinearLogpResult(request.logits[:, :1], None, "fixture", "fixture")
++
++    path = _install_provider(monkeypatch, provider)
++    with pytest.raises(ValueError, match="data_parallel_rank"):
++        compute_linear_logp(args=_args(path, "strict"), request=request, native=_native)
++
++
++@pytest.mark.parametrize("invocation_id", [None, "", "   ", 0])
++def test_configured_dispatcher_requires_shared_invocation_id(monkeypatch, invocation_id):
++    request = _structural_request(metadata={"data_parallel_rank": 0, "invocation_id": invocation_id})
++
++    def provider(request):
++        return LinearLogpResult(request.logits[:, :1], None, "fixture", "fixture")
++
++    path = _install_provider(monkeypatch, provider)
++    with pytest.raises(ValueError, match="invocation_id"):
++        compute_linear_logp(args=_args(path, "strict"), request=request, native=_native)
 diff --git a/tests/test_vllm_rollout.py b/tests/test_vllm_rollout.py
 index 9e4b7db2..097c970a 100644
 --- a/tests/test_vllm_rollout.py
@@ -372,19 +417,53 @@ index d752c065..419cacd4 100644
          elif self.args.offload_train:
              destroy_process_groups()
 diff --git a/vime/backends/megatron_utils/linear_logp_provider.py b/vime/backends/megatron_utils/linear_logp_provider.py
-index 47a95786..fa91cd73 100644
+index 47a95786..ac42055c 100644
 --- a/vime/backends/megatron_utils/linear_logp_provider.py
 +++ b/vime/backends/megatron_utils/linear_logp_provider.py
-@@ -17,6 +17,8 @@ import torch
+@@ -8,15 +8,19 @@ The boundary is intentionally model- and provider-package agnostic.
+ from __future__ import annotations
+ 
+ import importlib
++import json
+ import logging
+ from collections.abc import Callable, Mapping
+ from dataclasses import dataclass, field
+ from typing import Any, Literal, Protocol, runtime_checkable
++from uuid import uuid4
+ 
+ import torch
++import torch.distributed as dist
  
  logger = logging.getLogger(__name__)
- _LOGGED_PROVIDER_IDENTITIES: set[tuple[str, str]] = set()
+-_LOGGED_PROVIDER_IDENTITIES: set[tuple[str, str]] = set()
 +_LOGGED_NATIVE_IDENTITIES: set[tuple[str, str, str]] = set()
 +_NATIVE_CONTRACT_ID = "vime.native.linear_logp.v1"
  
  ProviderMode = Literal["auto", "strict"]
  TokenLayoutKind = Literal["single", "zigzag", "allgather"]
-@@ -202,7 +204,7 @@ def compute_linear_logp(
+@@ -187,11 +191,21 @@ def linear_logp_provider_mode(args: Any) -> ProviderMode:
+     return mode  # type: ignore[return-value]
+ 
+ 
++def _shared_invocation_id(group: dist.ProcessGroup, device: torch.device) -> str:
++    if dist.get_rank(group) == 0:
++        token = torch.tensor(list(uuid4().bytes), dtype=torch.uint8, device=device)
++    else:
++        token = torch.empty(16, dtype=torch.uint8, device=device)
++    dist.broadcast(token, src=dist.get_global_rank(group, 0), group=group)
++    return bytes(token.tolist()).hex()
++
++
+ def compute_linear_logp(
+     *,
+     args: Any,
+     request: LinearLogpRequest,
+     native: Callable[..., tuple[torch.Tensor, torch.Tensor | None]],
++    invocation_group: dist.ProcessGroup | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor | None]:
+     """Use an external provider when configured, otherwise execute native code.
+ 
+@@ -202,16 +216,28 @@ def compute_linear_logp(
  
      path = linear_logp_provider_path(args)
      if path is None:
@@ -392,8 +471,21 @@ index 47a95786..fa91cd73 100644
 +        return _native(request, native, route="unconfigured")
  
      mode = linear_logp_provider_mode(args)
++    data_parallel_rank = request.metadata.get("data_parallel_rank")
++    if type(data_parallel_rank) is not int or data_parallel_rank < 0:
++        raise ValueError(
++            "linear_logp provider requires an explicit non-negative integer data_parallel_rank"
++        )
++    invocation_id = (
++        _shared_invocation_id(invocation_group, request.logits.device)
++        if invocation_group is not None
++        else request.metadata.get("invocation_id")
++    )
++    if not isinstance(invocation_id, str) or not invocation_id.strip():
++        raise ValueError("linear_logp provider requires a shared invocation_id")
      try:
-@@ -211,7 +213,7 @@ def compute_linear_logp(
+         provider = _load_provider(path)
+     except (ImportError, AttributeError) as exc:
          if mode == "strict":
              raise RuntimeError(f"linear_logp provider {path!r} is unavailable: {exc}") from exc
          logger.warning("linear_logp provider %s is unavailable; using native path: %s", path, exc)
@@ -402,7 +494,7 @@ index 47a95786..fa91cd73 100644
      try:
          result = provider(request)
      except Exception as exc:
-@@ -220,7 +222,7 @@ def compute_linear_logp(
+@@ -220,11 +246,16 @@ def compute_linear_logp(
          if mode == "strict":
              raise RuntimeError(f"linear_logp provider {path!r} is unavailable: {exc}") from exc
          logger.warning("linear_logp provider %s is unavailable; using native path: %s", path, exc)
@@ -411,7 +503,17 @@ index 47a95786..fa91cd73 100644
  
      normalized = _normalize_result(result)
      _validate_result(normalized, request, strict=mode == "strict")
-@@ -241,8 +243,10 @@ def _load_provider(path: str) -> LinearLogpProvider:
+-    _log_provider_identity(normalized)
++    _log_provider_execution(
++        normalized,
++        path=path,
++        mode=mode,
++        invocation={"data_parallel_rank": data_parallel_rank, "invocation_id": invocation_id},
++    )
+     return normalized.logp, normalized.entropy
+ 
+ 
+@@ -241,8 +272,10 @@ def _load_provider(path: str) -> LinearLogpProvider:
  def _native(
      request: LinearLogpRequest,
      native: Callable[..., tuple[torch.Tensor, torch.Tensor | None]],
@@ -423,7 +525,7 @@ index 47a95786..fa91cd73 100644
          request.logits,
          request.target_ids,
          request.tensor_parallel_group,
-@@ -251,6 +255,27 @@ def _native(
+@@ -251,6 +284,27 @@ def _native(
          chunk_size=request.chunk_size,
          log_prob_keep_mask=request.log_prob_keep_mask,
      )
@@ -451,8 +553,36 @@ index 47a95786..fa91cd73 100644
  
  
  def _is_provider_unavailable(exc: Exception) -> bool:
+@@ -323,16 +377,20 @@ def _validate_result(result: LinearLogpResult, request: LinearLogpRequest, *, st
+             raise ValueError("strict linear_logp entropy is detached from autograd")
+ 
+ 
+-def _log_provider_identity(result: LinearLogpResult) -> None:
+-    identity = (result.backend_id, result.contract_id)
+-    if identity in _LOGGED_PROVIDER_IDENTITIES:
+-        return
+-    _LOGGED_PROVIDER_IDENTITIES.add(identity)
++def _log_provider_execution(
++    result: LinearLogpResult, *, path: str, mode: ProviderMode, invocation: dict[str, int | str]
++) -> None:
++    provenance = dict(
++        result.provenance, provider=path, mode=mode, contract_id=result.contract_id, invocation=invocation
++    )
+     logger.info(
+-        "linear_logp provider active: backend_id=%s contract_id=%s provenance=%s",
++        "linear_logp provider active: path=%s mode=%s backend_id=%s "
++        "contract_id=%s provenance=%s",
++        path,
++        mode,
+         result.backend_id,
+         result.contract_id,
+-        dict(result.provenance),
++        json.dumps(provenance, default=str),
+     )
+ 
+ 
 diff --git a/vime/backends/megatron_utils/loss.py b/vime/backends/megatron_utils/loss.py
-index a33f1243..190a5c6c 100644
+index a33f1243..0f0fc437 100644
 --- a/vime/backends/megatron_utils/loss.py
 +++ b/vime/backends/megatron_utils/loss.py
 @@ -1,3 +1,4 @@
@@ -460,7 +590,22 @@ index a33f1243..190a5c6c 100644
  import warnings
  from argparse import Namespace
  from collections.abc import Callable, Iterator, Mapping
-@@ -65,7 +66,7 @@ def _maybe_capture_log_probs(batch: RolloutBatch, log_probs: list[torch.Tensor])
+@@ -31,7 +32,13 @@ from .cp_utils import (
+     get_sum_of_sample_mean,
+     slice_log_prob_with_cp,
+ )
+-from .linear_logp_provider import LinearLogpContext, LinearLogpRequest, TokenLayout, compute_linear_logp
++from .linear_logp_provider import (
++    LinearLogpContext,
++    LinearLogpRequest,
++    TokenLayout,
++    compute_linear_logp,
++    linear_logp_provider_path,
++)
+ 
+ ROLLOUT_TOP_P_TOKEN_KEYS = (
+     "rollout_top_p_token_ids",
+@@ -65,7 +72,7 @@ def _maybe_capture_log_probs(batch: RolloutBatch, log_probs: list[torch.Tensor])
  
  
  def get_rollout_top_p_logprob_kwargs(args: Namespace, batch: dict[str, Any]) -> dict[str, Any]:
@@ -469,7 +614,7 @@ index a33f1243..190a5c6c 100644
          return {}
  
      top_p_token_ids = batch.get("rollout_top_p_token_ids")
-@@ -313,6 +314,29 @@ def _build_shifted_tokens(
+@@ -313,6 +320,29 @@ def _build_shifted_tokens(
      return full_tokens
  
  
@@ -499,7 +644,7 @@ index a33f1243..190a5c6c 100644
  def _fill_topp_mask_rows(
      keep: torch.Tensor,
      ids: list[int],
-@@ -512,6 +536,7 @@ def get_log_probs_and_entropy(
+@@ -512,6 +542,7 @@ def get_log_probs_and_entropy(
      top_p_token_ids: list[list[int]] | None = None,
      top_p_token_offsets: list[list[int]] | None = None,
      linear_logp_context: LinearLogpContext | None = None,
@@ -507,7 +652,7 @@ index a33f1243..190a5c6c 100644
  ) -> dict[str, list[torch.Tensor]]:
      """Compute per-token log-probabilities (and optionally entropy) on responses.
  
-@@ -531,7 +556,16 @@ def get_log_probs_and_entropy(
+@@ -531,7 +562,16 @@ def get_log_probs_and_entropy(
  
      # Apply rollout temperature scaling to logits to match rollout-time log-probs.
      rollout_temperature = getattr(args, "rollout_temperature", 1.0)
@@ -525,7 +670,7 @@ index a33f1243..190a5c6c 100644
          logits = logits / rollout_temperature
      logits = logits.contiguous()
      T = logits.size(0)
-@@ -547,7 +581,7 @@ def get_log_probs_and_entropy(
+@@ -547,7 +587,7 @@ def get_log_probs_and_entropy(
  
      # --- build top-p nucleus keep-mask (logprob only; entropy stays unmasked) ---
      top_p_keep_mask = None
@@ -534,7 +679,7 @@ index a33f1243..190a5c6c 100644
          top_p_keep_mask = _build_topp_keep_mask(
              T,
              logits.size(-1),
-@@ -559,6 +593,18 @@ def get_log_probs_and_entropy(
+@@ -559,6 +599,18 @@ def get_log_probs_and_entropy(
              args.allgather_cp,
          )
  
@@ -553,7 +698,7 @@ index a33f1243..190a5c6c 100644
      cp_world_size = mpu.get_context_parallel_world_size()
      cp_layout = "single" if cp_world_size == 1 else "allgather" if args.allgather_cp else "zigzag"
      request = LinearLogpRequest(
-@@ -577,7 +623,8 @@ def get_log_probs_and_entropy(
+@@ -577,10 +629,12 @@ def get_log_probs_and_entropy(
          context=linear_logp_context,
          temperature=rollout_temperature,
          metadata={
@@ -563,6 +708,22 @@ index a33f1243..190a5c6c 100644
              "real_vocab_size": getattr(args, "vocab_size", None),
              "padded_vocab_size": getattr(args, "padded_vocab_size", None),
              "tp_rank": mpu.get_tensor_model_parallel_rank(),
++            "data_parallel_rank": mpu.get_data_parallel_rank(),
+             "tp_world_size": mpu.get_tensor_model_parallel_world_size(),
+         },
+     )
+@@ -591,6 +645,11 @@ def get_log_probs_and_entropy(
+         args=args,
+         request=request,
+         native=calculate_log_probs_and_entropy,
++        invocation_group=(
++            mpu.get_tensor_and_context_parallel_group()
++            if linear_logp_provider_path(args) is not None
++            else None
++        ),
+     )
+     log_prob_full = log_prob_full.squeeze(-1)  # [T, 1] -> [T]
+ 
 diff --git a/vime/backends/megatron_utils/model.py b/vime/backends/megatron_utils/model.py
 index bf9b9911..a9af7ef2 100644
 --- a/vime/backends/megatron_utils/model.py

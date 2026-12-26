@@ -18,6 +18,15 @@ from typing import Any
 import torch
 
 from rl_engine.integrations.common.runtime import _contains_triton, _runtime_platform
+from rl_engine.integrations.orchestrators.vime.experiments.dense.provider_evidence import (
+    provider_execution_matches,
+)
+from rl_engine.integrations.orchestrators.vime.experiments.dense.run import (
+    RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS,
+    STRICT_LINEAR_LOGP_BACKEND_ID,
+    provider_execution_records,
+)
+from rl_engine.integrations.orchestrators.vime.experiments.dense.run_arm import data_parallel_size
 
 RECORD_RE = re.compile(r"\b(rollout|step|perf)\s+(\d+):\s+(\{.*\})\s*$")
 FRAMEWORKS = (("megatron", "training"), ("vllm", "rollout"))
@@ -35,9 +44,6 @@ CASE_FIELDS = {
     "ffn": "ffn_case",
     "logp": "logp_case",
 }
-RL_KERNEL_LINEAR_LOGP_PROVIDER = (
-    "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider"
-)
 VIME_NATIVE_LINEAR_LOGP_MARKER = (
     "linear_logp native active: "
     "backend_id=vime.utils.ppo_utils.calculate_log_probs_and_entropy "
@@ -50,6 +56,14 @@ CUDA_GRAPH_LAUNCHER_MARKERS = (
 )
 
 
+def _matrix_data_parallel_size(topology: Mapping[str, Any]) -> int | None:
+    inferred = data_parallel_size(
+        topology.get("actor_gpus"), topology.get("tp"), topology.get("cp"), topology.get("pp")
+    )
+    declared = topology.get("dp", inferred)
+    return inferred if type(declared) is int and declared == inferred else None
+
+
 def _validate_topology(value: Any) -> list[str]:
     if not isinstance(value, Mapping):
         return ["manifest does not contain the required colocated topology"]
@@ -59,19 +73,11 @@ def _validate_topology(value: Any) -> list[str]:
         if value.get(key) != expected
     ]
     rollout_gpus = value.get("rollout_gpus")
-    actor_gpus = value.get("actor_gpus")
     tensor_parallel = value.get("tp")
     context_parallel = value.get("cp")
-    if (
-        not isinstance(actor_gpus, int)
-        or not isinstance(tensor_parallel, int)
-        or not isinstance(context_parallel, int)
-        or tensor_parallel <= 0
-        or context_parallel <= 0
-        or tensor_parallel * context_parallel != actor_gpus
-    ):
-        errors.append("manifest training tp * cp must equal actor_gpus")
-    elif any(size % tensor_parallel for size in (32, 8, 152064)):
+    if _matrix_data_parallel_size(value) != 1:
+        errors.append("manifest training tp * cp must equal actor_gpus with pp=dp=1")
+    elif any(size % value["tp"] for size in (32, 8, 152064)):
         errors.append("manifest training tp does not divide Qwen3-8B heads/groups/vocabulary")
     rollout_gpus_per_engine = value.get("rollout_gpus_per_engine")
     rollout_cp = value.get("rollout_cp", 1)
@@ -278,7 +284,7 @@ def _validate_pcp_readbacks(readbacks, topology, arm):
     cp = int(topology.get("rollout_cp", 1))
     if cp == 1 or _side(str(arm[CASE_FIELDS["attention"]]), "rollout") != "rl_kernel":
         return {"passed": True, "required": False, "errors": []}
-    tp = int(topology["rollout_tp"])
+    tp = topology["rollout_tp"]
     expected_per_rank = tp * int(topology["rollout_engines"])
     counts = [0] * cp
     errors = []
@@ -545,11 +551,54 @@ def _inspect_offline_dumps(directory: Path) -> dict[str, Any]:
     }
 
 
+def _command_option_values(command: list[str], flag: str) -> set[str]:
+    values: set[str] = set()
+    for index, argument in enumerate(command):
+        if argument == "--":
+            break
+        name, separator, value = argument.partition("=")
+        if name == flag:
+            if not separator and index + 1 < len(command):
+                value = command[index + 1]
+            values.add(value)
+    return values
+
+
+def _configures_linear_logp_provider(train_command: list[str]) -> bool:
+    """Whether all occurrences select one accepted provider path."""
+
+    providers = _command_option_values(train_command, "--linear-logp-provider")
+    return len(providers) == 1 and providers.issubset(RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS)
+
+
+def _expected_provider_vocab_size(manifest: Mapping[str, Any]) -> int | None:
+    runtime_env = manifest.get("runtime_env")
+    env_vars = runtime_env.get("env_vars") if isinstance(runtime_env, Mapping) else None
+    value = (
+        env_vars.get("RL_KERNEL_VLLM_PADDED_VOCAB_SIZE") if isinstance(env_vars, Mapping) else None
+    )
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,17}", value):
+        return int(value)
+    return None
+
+
 def validate_run(run_dir: Path) -> dict[str, Any]:
     manifest = _load_json(run_dir / "manifest.json")
     arm = manifest.get("arm")
     if not isinstance(arm, Mapping):
         raise ValueError("manifest.arm is missing")
+    topology = manifest.get("topology")
+    if not isinstance(topology, Mapping):
+        raise ValueError("manifest.topology must be an object")
+    training_tp = topology.get("tp")
+    if type(training_tp) is not int or training_tp <= 0:
+        raise ValueError(f"manifest.topology.tp must be a positive integer; got {training_tp!r}")
+    if "rollout_tp" in topology or topology.get("rollout_cp", 1) != 1:
+        rollout_tp = topology.get("rollout_tp")
+        if type(rollout_tp) is not int or rollout_tp <= 0:
+            raise ValueError(
+                f"manifest.topology.rollout_tp must be a positive integer; got {rollout_tp!r}"
+            )
     log_text = (run_dir / "run.log").read_text(encoding="utf-8", errors="replace")
     records = _parse_runtime_records(log_text)
     require_zero = all(str(arm[CASE_FIELDS[module]]) == "R/R" for module in MODULES)
@@ -557,7 +606,7 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
     pd_disaggregation = _validate_pd_disaggregation(manifest, log_text)
     raw_readbacks = _load_readbacks(run_dir / "readbacks")
     readbacks = _validate_readbacks(raw_readbacks, arm, log_text)
-    pcp = _validate_pcp_readbacks(raw_readbacks, manifest["topology"], arm)
+    pcp = _validate_pcp_readbacks(raw_readbacks, topology, arm)
     runtime_logprobs = _validate_runtime_logprobs(
         records["step"],
         int(manifest["num_rollout"]),
@@ -567,8 +616,8 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
     logprobs = _compare_mismatch_sidecars(
         run_dir / "mismatch-sidecars",
         require_exact=require_zero,
-        tensor_parallel_size=int(manifest["topology"]["tp"]),
-        context_parallel_size=int(manifest["topology"]["cp"]),
+        tensor_parallel_size=training_tp,
+        context_parallel_size=int(topology["cp"]),
     )
     global_errors = list(runtime_logprobs["errors"])
     status_path = run_dir / "ray-status.txt"
@@ -607,9 +656,7 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
         for index in range(max(0, len(train_command) - 1))
     ):
         global_errors.append("train command does not explicitly select GRPO")
-    topology = manifest.get("topology")
     global_errors.extend(_validate_topology(topology))
-    topology = topology if isinstance(topology, Mapping) else {}
     required_command_pairs = [
         ("--actor-num-gpus-per-node", "8"),
         ("--rollout-num-gpus", "8"),
@@ -627,6 +674,7 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
                 str(topology["rollout_cp"]),
             )
         )
+    provider_execution = provider_execution_records(log_text)
     if isinstance(train_command, list):
         for flag, value in required_command_pairs:
             if not any(
@@ -647,27 +695,36 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
         if "--offload-rollout" not in train_command:
             global_errors.append("train command does not offload rollout during training")
         training_logp_implementation = _side(str(arm["logp_case"]), "training")
-        provider_pair = ["--linear-logp-provider", RL_KERNEL_LINEAR_LOGP_PROVIDER]
-        strict_mode_pair = ["--linear-logp-provider-mode", "strict"]
-        has_provider = any(
-            train_command[index : index + 2] == provider_pair
-            for index in range(max(0, len(train_command) - 1))
-        )
-        has_strict_mode = any(
-            train_command[index : index + 2] == strict_mode_pair
-            for index in range(max(0, len(train_command) - 1))
-        )
+        provider_modes = _command_option_values(train_command, "--linear-logp-provider-mode")
         if training_logp_implementation == "production":
-            if "--linear-logp-provider" in train_command:
+            if _command_option_values(train_command, "--linear-logp-provider"):
                 global_errors.append(
                     "production Megatron logp must not configure a linear_logp provider"
                 )
-            if "--linear-logp-provider-mode" in train_command:
+            if provider_modes:
                 global_errors.append("production Megatron logp must not configure provider mode")
-        elif not has_provider or not has_strict_mode:
+            if provider_execution:
+                global_errors.append("production Megatron logp reported provider execution")
+        elif not _configures_linear_logp_provider(train_command) or provider_modes != {"strict"}:
             global_errors.append(
                 "RL-Kernel Megatron logp must configure the strict RL-Kernel provider"
             )
+        else:
+            [requested_provider] = _command_option_values(train_command, "--linear-logp-provider")
+            if not provider_execution_matches(
+                provider_execution,
+                requested_provider,
+                "strict",
+                STRICT_LINEAR_LOGP_BACKEND_ID,
+                tp=training_tp,
+                cp=topology.get("cp"),
+                dp_size=_matrix_data_parallel_size(topology),
+                padded_vocab_size=_expected_provider_vocab_size(manifest),
+            ):
+                global_errors.append(
+                    "worker linear_logp execution or provenance did not match "
+                    f"strict provider {requested_provider}"
+                )
     expected_recompute = {
         "recompute_granularity": "full",
         "recompute_method": "uniform",
@@ -696,6 +753,7 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
         "cudagraph": cudagraph,
         "pd_disaggregation": pd_disaggregation,
         "runtime_readbacks": readbacks,
+        "linear_logp_provider_execution": provider_execution,
         "pcp_execution": pcp,
         "train_rollout_logprob": logprobs,
         "runtime_scalar_logprob": runtime_logprobs,
