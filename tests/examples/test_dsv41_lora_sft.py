@@ -7,6 +7,8 @@ import torch
 
 from examples.post_training.dsv41_lora_sft import (
     build_samples,
+    check_batch_plan,
+    keep_samples,
     make_synthetic_rows,
     masked_nll,
     plain_render,
@@ -78,3 +80,19 @@ def test_synthetic_rows_are_deterministic_and_supervisable():
     assert a == b
     assert [plain_render(r)[-1][1] for r in a] == ["assistant"] * 4
     assert all(s["mask"].any() for s in build_samples(a, _CharTokenizer()))
+
+
+def test_keep_samples_drops_sequences_without_a_target():
+    samples = [{"ids": torch.zeros(n, dtype=torch.long)} for n in (1, 2, 5, 9)]
+    assert [int(s["ids"].numel()) for s in keep_samples(samples, 8)] == [2, 5]
+
+
+def test_check_batch_plan_rejects_configurations_that_do_not_train():
+    assert check_batch_plan(64, 16, 8) == 4
+    assert check_batch_plan(17, 16, 8) == 1  # the remainder row is simply never sampled
+    for n in (8, 0):  # fewer usable samples than one global batch
+        with pytest.raises(SystemExit):
+            check_batch_plan(n, 16, 8)
+    for gb in (17, 4, 0, -8):  # not a positive multiple of world_size
+        with pytest.raises(SystemExit):
+            check_batch_plan(64, gb, 8)

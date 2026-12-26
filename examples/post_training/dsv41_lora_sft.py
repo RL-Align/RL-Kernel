@@ -163,12 +163,16 @@ def load_adapter(model, out_dir: str, peft_prefix: str = "") -> int:
 
     sd = load_file(os.path.join(out_dir, "adapter_model.safetensors"))
     n = 0
-    for layer in model.layers:
-        for t, ad in layer.attn.w.lora.items():
-            key = f"{peft_prefix}layers.{layer.index}.attn.{t}"
-            ad.a.copy_(sd[f"{key}.lora_A.weight"].to(ad.a.device))
-            ad.b.copy_(sd[f"{key}.lora_B.weight"].to(ad.b.device))
-            n += 2
+    # The adapter tensors are leaves with requires_grad=True, so an in-place copy_ under
+    # grad mode raises "a leaf Variable that requires grad is being used in an in-place
+    # operation"; restore them with grad recording off (identity and trainability stay).
+    with torch.no_grad():
+        for layer in model.layers:
+            for t, ad in layer.attn.w.lora.items():
+                key = f"{peft_prefix}layers.{layer.index}.attn.{t}"
+                ad.a.copy_(sd[f"{key}.lora_A.weight"].to(ad.a.device))
+                ad.b.copy_(sd[f"{key}.lora_B.weight"].to(ad.b.device))
+                n += 2
     return n
 
 
@@ -186,6 +190,36 @@ def _forward(model, ids, batch, caches, windows, recompute: str):
                 "(forward_train(..., recompute_offload='cpu')); use --recompute device"
             ) from exc
     return model.forward_train(ids, batch, caches, recompute=True, **kwargs)
+
+
+def keep_samples(samples: list[dict], max_len: int) -> list[dict]:
+    """Sequences with a next-token target and within ``max_len``.
+
+    A one-token sequence has no target at all, and ``Dsv41Batch.from_lens([1], [1], ...)``
+    marks it as decode, which the attention backward rejects (it needs full prefill).
+    """
+    return [s for s in samples if 2 <= s["ids"].numel() <= max_len]
+
+
+def check_batch_plan(n_samples: int, global_batch: int, world: int) -> int:
+    """Validate the batch geometry before the model is loaded; returns steps per epoch.
+
+    A global batch that is not a positive multiple of the world size would leave rows
+    unprocessed while their supervised tokens still counted in the loss denominator, and
+    too few samples for one global batch would silently schedule zero steps and save an
+    untrained adapter.
+    """
+    if global_batch <= 0 or global_batch % world:
+        raise SystemExit(
+            f"global_batch {global_batch} must be a positive multiple of world_size {world}"
+        )
+    steps = n_samples // global_batch
+    if steps < 1:
+        raise SystemExit(
+            f"only {n_samples} usable samples: need at least global_batch {global_batch} "
+            f"for one optimizer step"
+        )
+    return steps
 
 
 def train(args) -> None:
@@ -208,13 +242,12 @@ def train(args) -> None:
     samples = build_samples(rows, Tokenizer.from_file(tokenizer_json),
                             render=load_renderer(args.renderer), bos=args.bos,
                             supervise_roles=tuple(args.supervise_roles.split(",")))
-    kept = [s for s in samples if s["ids"].numel() <= args.max_len]
+    kept = keep_samples(samples, args.max_len)
     if r == 0:
         print(f"rows {len(samples)} (kept {len(kept)} within max_len {args.max_len}), "
               f"supervised tokens {sum(int(target_mask(s['mask']).sum()) for s in kept)}",
               flush=True)
-    if len(kept) < world:
-        raise SystemExit("not enough samples for one global batch")
+    steps_per_epoch = check_batch_plan(len(kept), args.global_batch, world)
 
     cfg = Dsv41Config.from_pretrained(args.model)
     token_map, _ = build_compressed_token_map(tokenizer_json)
@@ -231,10 +264,14 @@ def train(args) -> None:
 
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95), eps=1e-8)
     per_step = args.global_batch // world
-    steps_per_epoch = len(kept) // args.global_batch
     total_steps = steps_per_epoch * args.epochs
     if args.max_steps:
         total_steps = min(total_steps, args.max_steps)
+    if total_steps < 1:
+        raise SystemExit(
+            f"no optimizer step scheduled: steps_per_epoch {steps_per_epoch}, "
+            f"epochs {args.epochs}, max_steps {args.max_steps}"
+        )
     warm = int(math.ceil(args.warmup_ratio * total_steps))
     step, tstart = 0, time.time()
     for ep in range(args.epochs):
