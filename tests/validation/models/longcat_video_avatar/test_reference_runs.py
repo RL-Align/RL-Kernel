@@ -344,6 +344,7 @@ def test_trace_agrees_with_the_record():
         ("device", "Other GPU"),
         ("driver", "1.2"),
         ("torch_version", "2.6.0"),
+        ("torch_version", "2.7.1+cu126"),
         ("dtype", "float32"),
         ("attention_route", "xformers"),
         ("deterministic", True),
