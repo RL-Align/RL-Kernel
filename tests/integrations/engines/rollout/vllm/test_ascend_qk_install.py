@@ -9,7 +9,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from rl_engine.integrations.engines.rollout.vllm import ascend_attention
+from rl_engine.integrations.engines.rollout.vllm import ascend_attention, ascend_block_norm
 from rl_engine.integrations.engines.rollout.vllm import runtime as vllm_runtime
 from rl_engine.runtime.plan import IntegrationPlan
 
@@ -93,6 +93,7 @@ def test_failed_later_hook_restores_qk_init(monkeypatch):
         raise RuntimeError("ffn hook failed")
 
     monkeypatch.setattr(ascend_attention, "install_ascend_attention", lambda *_: lambda: None)
+    monkeypatch.setattr(ascend_block_norm, "install_ascend_block_norm", lambda *_: lambda: None)
     monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", fail)
     with pytest.raises(RuntimeError, match="ffn hook failed"):
         vllm_runtime.install_vllm_integration(

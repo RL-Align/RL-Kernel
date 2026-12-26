@@ -2045,10 +2045,12 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
     if _npu_available():
+        attention_r = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+        ffn_r = plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
         with ExitStack() as undo:
             token = _install_undo.set(undo)
             try:
-                if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
+                if attention_r:
                     from .ascend_attention import install_ascend_attention
                     from .ascend_qk import install_ascend_qk
 
@@ -2056,6 +2058,11 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                     undo.callback(restore_attention)
                     restore_qk = install_ascend_qk(integration)
                     undo.callback(restore_qk)
+                    if ffn_r:
+                        from .ascend_block_norm import install_ascend_block_norm
+
+                        restore_block_norm = install_ascend_block_norm(integration)
+                        undo.callback(restore_block_norm)
                 if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
                     from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
 
@@ -2064,7 +2071,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                     _patch_strict_lm_head_linear(det_gemm=gemm)
                     _patch_qwen_compute_logits(integration)
                     _patch_sampler(integration, strict_linear_logp=True)
-                if plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL:
+                if ffn_r:
                     _patch_qwen_ffn(integration)
                 set_active_integration("vllm", integration)
                 undo.pop_all()
