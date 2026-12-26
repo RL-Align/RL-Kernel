@@ -16,20 +16,19 @@ from tests.helpers.softcapped_checks import (
     assert_fp32_accuracy,
     fp32_backward_reference,
     fp32_reference,
+    triton_op,
 )
 
 
 @pytest.mark.parametrize("check", INDEPENDENT_CHECKS)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("vocab", (1025, 262144))
-@pytest.mark.parametrize("forward_impl", (None, "row", "parallel", "row_pipelined"))
+@pytest.mark.parametrize("schedule", ("auto", "row", "parallel"))
 @pytest.mark.parametrize("softcap", (30.0, 50.0))
-def test_triton_noncurrent_device_forward_backward(dtype, vocab, forward_impl, softcap, check):
+def test_triton_noncurrent_device_forward_backward(dtype, vocab, schedule, softcap, check):
     if torch.cuda.device_count() < 2:
         pytest.skip("Two CUDA or ROCm GPUs are required for the noncurrent-device regression")
     from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        SoftcappedLogprobStrategy,
-        TritonSoftcappedSelectedLogprobOp,
         _launch_softcapped_selected_logprob_bwd,
     )
 
@@ -40,8 +39,7 @@ def test_triton_noncurrent_device_forward_backward(dtype, vocab, forward_impl, s
     logits = storage[:, ::2].detach().requires_grad_(True)
     token_ids = torch.tensor([0, 0, vocab // 2, 0, vocab - 1, 0], device=device)[::2]
     upstream = torch.tensor([0.25, 0, -2.0, 0, 1.5, 0], device=device)[::2]
-    strategy = None if forward_impl is None else SoftcappedLogprobStrategy(forward_impl)
-    op = TritonSoftcappedSelectedLogprobOp(forward_impl=strategy)
+    op = triton_op(schedule)
 
     with torch.cuda.device(0):
         output = op(logits, token_ids, softcap=softcap)
@@ -167,7 +165,7 @@ def test_triton_parallel_forward_scratch_and_output_bounds(dtype, vocab, merge_u
         num_warps=4,
         **math_options,
     )
-    expected = _launch_softcapped_selected_logprob_fwd(logits, ids, softcap=30.0)
+    expected = _launch_softcapped_selected_logprob_fwd(logits, ids, softcap=30.0, parallel=False)
     assert torch.isfinite(scratch).all()
     assert_bitwise(scratch, scratch_before)
     assert_bitwise(row_max, expected.row_max)
@@ -208,7 +206,7 @@ def test_triton_backward_tile_coverage_and_output_bounds(dtype, vocab):
     grad_logits.fill_(float("nan"))
 
     def backward_into_guarded_output(x, token_ids, grad_output):
-        result = _launch_softcapped_selected_logprob_fwd(x, token_ids, softcap=30.0)
+        result = _launch_softcapped_selected_logprob_fwd(x, token_ids, softcap=30.0, parallel=False)
         _softcapped_selected_logprob_bwd_kernel[
             (n_rows, triton.cdiv(vocab, REDUCTION_CONFIG.tile_size))
         ](

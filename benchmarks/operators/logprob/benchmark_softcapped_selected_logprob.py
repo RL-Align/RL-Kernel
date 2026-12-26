@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Compare public softcapped logprob Ops and optionally tune forward schedules."""
+"""Benchmark softcapped logprob with automatic or pinned forward schedules."""
 
 from __future__ import annotations
 
@@ -12,9 +12,8 @@ import statistics
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -34,52 +33,6 @@ from rl_engine.reference.logprob.softcapped_selected_logprob import (  # noqa: E
 DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}
 MODES = ("forward", "backward", "forward_backward")
 DEFAULT_SHAPES = ("1x1025", "1x262144", "16x262144", "128x262144", "1024x262144")
-DEFAULT_PIPELINE_STAGES = (1, 2, 3, 4, 5, 6, 8)
-
-
-@dataclass(frozen=True)
-class _Provider:
-    """One public Op and an optional benchmark-only pipeline depth override."""
-
-    name: str
-    op: object
-    pipeline_stages: int | None = None
-
-
-@contextmanager
-def _pipeline_depth(core, stages):
-    """Temporarily tune the public pipelined Op outside timed calls.
-
-    This standalone benchmark is single-threaded. Save and restore the table
-    and fallback even on failure; clear the selector cache at both boundaries.
-    The normal public validation, selector and autograd path remain in use.
-    No production rule is changed on disk, and AUTO runs with the original table.
-    """
-    if stages is None:
-        yield
-        return
-    original_rules = core.ROW_PIPELINE_CONFIGS
-    original_default = core.DEFAULT_ROW_PIPELINE_CONFIG
-    config = core.RowPipelineConfig(pipeline_stages=stages)
-    try:
-        core.ROW_PIPELINE_CONFIGS = {}
-        core.DEFAULT_ROW_PIPELINE_CONFIG = config
-        core.select_softcapped_logprob_pipeline_config.cache_clear()
-        yield
-    finally:
-        core.ROW_PIPELINE_CONFIGS = original_rules
-        core.DEFAULT_ROW_PIPELINE_CONFIG = original_default
-        core.select_softcapped_logprob_pipeline_config.cache_clear()
-
-
-def _configured_check_op(core, provider):
-    """Apply a provider's temporary config for untimed correctness calls only."""
-
-    def checked(logits, token_ids, *, softcap):
-        with _pipeline_depth(core, provider.pipeline_stages):
-            return provider.op(logits, token_ids, softcap=softcap)
-
-    return checked
 
 
 def _positive_int(value: str) -> int:
@@ -216,15 +169,11 @@ def _assert_same_bits(actual, expected, label):
 
 
 def _case_plan(args):
-    stages = list(dict.fromkeys(args.pipeline_stages))
-    explicit_names = ["row", "parallel", *[f"row_pipelined_s{stage}" for stage in stages]]
-    providers = (
-        ["native", "triton", *explicit_names] if args.compare_strategies else ["native", "triton"]
-    )
-    per_case = sum(
-        len(providers) if args.compare_strategies and mode != "backward" else 2
-        for mode in args.modes
-    )
+    providers = ["native", "triton"]
+    compare = args.compare_strategies and any(mode != "backward" for mode in args.modes)
+    if compare:
+        providers.extend(("row", "parallel"))
+    per_case = sum(2 if mode == "backward" else len(providers) for mode in args.modes)
     return {
         "softcap": args.softcap,
         "dtypes": args.dtypes,
@@ -232,9 +181,8 @@ def _case_plan(args):
         "modes": args.modes,
         "case_count": len(args.dtypes) * len(args.shapes),
         "measurement_count": len(args.dtypes) * len(args.shapes) * len(args.modes),
-        "compare_forward_strategies": args.compare_strategies,
-        "forward_timing_rounds": args.rounds if args.compare_strategies else 1,
-        "pipeline_stages": stages if args.compare_strategies else [],
+        "compare_forward_strategies": compare,
+        "forward_timing_rounds": args.rounds if compare else 1,
         "comparison_providers": providers,
         "provider_measurement_count": len(args.dtypes) * len(args.shapes) * per_case,
     }
@@ -264,26 +212,22 @@ def _measure_strategy_comparison(
     upstream,
     *,
     softcap,
-    core=None,
     mode="forward",
     rounds=4,
 ):
-    """Rotate public providers, including AUTO and each explicit pipeline depth.
+    """Rotate Native, automatic dispatch and the two pinned forward schedules.
 
-    Config changes and graph preparation happen outside timing. Warmup fills
-    the selector cache after each override. Offsets span the provider list;
-    each provider occupies every position when rounds equals provider count.
-    Report all round samples and their median; backward-only uses one shared kernel.
+    Four rounds put each provider in every timing position once. Graph
+    preparation stays outside timing. The backward-only workload is shared.
     """
-    samples = {provider.name: [] for provider in providers}
+    samples = {name: [] for name, _ in providers}
     for round_index in range(rounds):
-        start = (round_index * len(providers) // rounds) % len(providers)
-        for position, provider in enumerate(providers[start:] + providers[:start]):
-            with _pipeline_depth(core, provider.pipeline_stages):
-                fn = _make_workload(provider.op, logits, ids, upstream, mode, softcap=softcap)
-                sample = _measure(profiler, fn)
-                del fn
-            samples[provider.name].append(dict(sample, round=round_index, position=position))
+        start = round_index * len(providers) // rounds
+        for position, (name, op) in enumerate(providers[start:] + providers[:start]):
+            fn = _make_workload(op, logits, ids, upstream, mode, softcap=softcap)
+            sample = _measure(profiler, fn)
+            del fn
+            samples[name].append(dict(sample, round=round_index, position=position))
     measurements = {}
     for name, round_samples in samples.items():
         deviations = [sample["std_ms"] for sample in round_samples if sample["std_ms"] is not None]
@@ -350,8 +294,8 @@ def _environment(device, args, triton_version, block_v, target: GPUTargetInfo):
         ),
         "candidate": "TritonSoftcappedSelectedLogprobOp with automatic forward selection",
         "triton_arithmetic": "FP32 whole-row maximum shift; ordered tile sums",
-        "cache_policy": "reused contiguous inputs, warm selector cache, no explicit eviction",
-        "scope": "Public wrappers, including allocation and autograd dispatch; no graph capture",
+        "cache_policy": "reused contiguous inputs, no explicit eviction",
+        "scope": "Input validation, allocation and autograd dispatch without graph capture",
         "backward": "Random FP32 upstream gradient; prebuilt retained graph; no forward timing",
         "memory": "Extra peak allocated MiB per call; excludes inputs and any prebuilt graph",
     }
@@ -380,8 +324,8 @@ def _markdown(report):
         "Independent FP64 mathematical checks are available through the optional "
         "tools.validation.operators.check_softcapped_math diagnostic.",
         "Contiguous inputs are reused without explicit cache eviction. Median accelerator-event "
-        "latency includes public wrapper allocation and autograd dispatch. Input generation, "
-        "accuracy checks and JIT compilation are outside timing; the selector cache is warm. "
+        "latency includes allocation and autograd dispatch. Input generation, "
+        "accuracy checks and JIT compilation are outside timing. "
         "Small cases can be dominated by host dispatch gaps.",
         "Forward uses no_grad. Backward reuses a prebuilt graph; forward+backward builds a "
         "fresh graph per call. Extra peak allocation excludes inputs and prebuilt graphs.",
@@ -411,19 +355,13 @@ def _markdown(report):
                 "",
                 "## Forward schedule tuning",
                 "",
-                "Configured rounds rotate PyTorch, AUTO, ROW, PARALLEL and explicit "
-                "ROW_PIPELINED depths for forward and, when requested, forward+backward. "
-                "Values are medians of round medians; JSON retains every round, its sample "
-                "standard deviation and peak allocation. Aggregate std_ms is the maximum "
-                "within-round deviation, not a confidence interval. All providers pass "
-                "reference output/gradient checks before timing. Saved maximum/log-sum, "
-                "outputs and gradients must match AUTO bitwise at every depth; each "
-                "candidate also passes training/no_grad/inference_mode checks. Pipeline "
-                "overrides and cache resets happen outside timed calls and are restored "
-                "before AUTO. Backward-only timing uses the shared automatic Op.",
-                "AUTO / best explicit compares public-call latency, including AUTO dispatch; "
-                "values above 1 expose overhead or a slower choice. Near ties need repeated "
-                "measurements; this check does not automatically rewrite the policy.",
+                "Forward and forward+backward rotate PyTorch, AUTO, ROW and PARALLEL. "
+                "The two pinned schedules use the same validation and autograd as AUTO. "
+                "Backward-only timing compares PyTorch and AUTO because both schedules "
+                "share a backward kernel. The table reports medians of round medians. "
+                "JSON retains every round and the largest within-round standard deviation. "
+                "AUTO / best explicit divides public call latency by the faster pinned "
+                "latency. Repeat noisy cases before changing a threshold.",
                 "",
                 "| Input | Shape | Mode | Provider | ms | PyTorch / provider | Round max/min |",
                 "| --- | --- | --- | --- | ---: | ---: | ---: |",
@@ -472,14 +410,7 @@ def build_arg_parser():
     parser.add_argument(
         "--compare-strategies",
         action="store_true",
-        help="Time ROW, PARALLEL and candidate ROW_PIPELINED depths in forward/forward+backward",
-    )
-    parser.add_argument(
-        "--pipeline-stages",
-        nargs="+",
-        type=_positive_int,
-        default=list(DEFAULT_PIPELINE_STAGES),
-        help="Candidate depths for --compare-strategies (default: 1 2 3 4 5 6 8)",
+        help="Time ROW and PARALLEL alongside Native and AUTO in forward and forward+backward",
     )
     parser.add_argument("--rounds", type=_positive_int, default=4, help="Rotated comparison rounds")
     parser.add_argument(
@@ -501,43 +432,16 @@ def run_benchmark(args):
     import triton
 
     from rl_engine.backends.shared.triton.logprob import softcapped_selected_logprob as core
-    from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        SoftcappedLogprobStrategy,
-        TritonSoftcappedSelectedLogprobOp,
-        select_softcapped_logprob_pipeline_config,
-        select_softcapped_logprob_strategy,
-        softcapped_logprob_device_key,
-    )
 
     with torch.cuda.device(device):
         profiler = PerformanceProfiler(device=device, warmup=args.warmup, repeat=args.repeat)
         native = NativeSoftcappedSelectedLogprobOp()
-        candidate = TritonSoftcappedSelectedLogprobOp()
-        strategy_candidates = [
-            (strategy.value, TritonSoftcappedSelectedLogprobOp(forward_impl=strategy))
-            for strategy in SoftcappedLogprobStrategy
+        candidate = core.TritonSoftcappedSelectedLogprobOp()
+        schedules = [
+            ("row", partial(core._forward, parallel=False)),
+            ("parallel", partial(core._forward, parallel=True)),
         ]
-        explicit = []
-        if args.compare_strategies and any(mode != "backward" for mode in args.modes):
-            explicit = [
-                _Provider(strategy.value, TritonSoftcappedSelectedLogprobOp(forward_impl=strategy))
-                for strategy in (SoftcappedLogprobStrategy.ROW, SoftcappedLogprobStrategy.PARALLEL)
-            ]
-            explicit.extend(
-                _Provider(
-                    name=f"row_pipelined_s{stage}",
-                    op=TritonSoftcappedSelectedLogprobOp(
-                        forward_impl=SoftcappedLogprobStrategy.ROW_PIPELINED
-                    ),
-                    pipeline_stages=stage,
-                )
-                for stage in dict.fromkeys(args.pipeline_stages)
-            )
-            strategy_candidates.extend(
-                (provider.name, _configured_check_op(core, provider))
-                for provider in explicit
-                if provider.pipeline_stages is not None
-            )
+        baselines = [("native", native), ("triton", candidate)]
         env = _environment(
             device, args, triton.__version__, REDUCTION_CONFIG.tile_size, profiler.gpu_info
         )
@@ -574,40 +478,32 @@ def run_benchmark(args):
                     ids,
                     upstream,
                     softcap=args.softcap,
-                    strategy_candidates=strategy_candidates,
+                    strategy_candidates=schedules,
                     check_saved_statistics=True,
                 )
                 # Descriptive metadata only: the timed Op still selects its strategy itself.
-                strategy = select_softcapped_logprob_strategy(
-                    softcapped_logprob_device_key(logits.device), logits.dtype, *shape
-                ).value
-                pipeline_config = select_softcapped_logprob_pipeline_config(
-                    softcapped_logprob_device_key(logits.device), logits.dtype, *shape
-                )
+                strategy = "parallel" if core._use_parallel(*shape) else "row"
                 for mode in args.modes:
+                    compare = args.compare_strategies and mode != "backward"
                     measurements = {}
-                    if explicit and mode != "backward":
+                    if compare:
+                        providers = baselines + schedules
                         print(
-                            f"  {mode}: {len(explicit) + 2} providers, {args.rounds} rounds",
+                            f"  {mode}: {len(providers)} providers, {args.rounds} rounds",
                             flush=True,
                         )
                         measurements = _measure_strategy_comparison(
                             profiler,
-                            [
-                                _Provider("native", native),
-                                _Provider("triton", candidate),
-                                *explicit,
-                            ],
+                            providers,
                             logits,
                             ids,
                             upstream,
                             softcap=args.softcap,
-                            core=core,
                             mode=mode,
                             rounds=args.rounds,
                         )
                     else:
-                        for name, op in (("native", native), ("triton", candidate)):
+                        for name, op in baselines:
                             fn = _make_workload(
                                 op, logits, ids, upstream, mode, softcap=args.softcap
                             )
@@ -620,28 +516,21 @@ def run_benchmark(args):
                         "triton_strategy": strategy,
                         "accuracy": accuracy,
                         "train_inference_bitwise": True,
-                        "strategy_bitwise": [name for name, _ in strategy_candidates],
+                        "strategy_bitwise": [name for name, _ in schedules],
                         "saved_statistics_bitwise": True,
-                        "row_pipeline_stages": pipeline_config.pipeline_stages,
                         "native": measurements["native"],
                         "triton": measurements["triton"],
                         "speedup": measurements["native"]["median_ms"]
                         / measurements["triton"]["median_ms"],
                     }
-                    if explicit and mode != "backward":
-                        best = min(
-                            explicit, key=lambda provider: measurements[provider.name]["median_ms"]
-                        )
+                    if compare:
+                        pinned = {name: measurements[name] for name, _ in schedules}
+                        best = min(pinned, key=lambda name: pinned[name]["median_ms"])
                         row["strategy_comparison"] = {
-                            "providers": {
-                                provider.name: measurements[provider.name] for provider in explicit
-                            },
-                            "pipeline_stages": {
-                                provider.name: provider.pipeline_stages for provider in explicit
-                            },
-                            "best_explicit": best.name,
+                            "providers": pinned,
+                            "best_explicit": best,
                             "auto_over_best_explicit": measurements["triton"]["median_ms"]
-                            / measurements[best.name]["median_ms"],
+                            / pinned[best]["median_ms"],
                         }
                     report["results"].append(row)
                     # Retain completed cases on interruption; disk I/O is outside timing.

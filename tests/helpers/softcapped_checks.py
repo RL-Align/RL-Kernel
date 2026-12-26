@@ -7,6 +7,8 @@ operator's tests or validators. The ordered arithmetic reference is separate
 from Native FP32, which supplies the numerical-accuracy baseline.
 """
 
+from functools import partial
+
 import pytest
 import torch
 
@@ -71,27 +73,33 @@ def native_backward(logits, token_ids, upstream, *, softcap=30.0):
     return torch.autograd.grad(output, leaf, grad_outputs=upstream)[0]
 
 
-def triton_forward(logits, token_ids, *, forward_impl="row", softcap=30.0):
-    """Exercise a forward launcher directly, without the public autograd wrapper."""
+def triton_op(schedule="auto"):
+    """Use the public Op or pin one internal schedule for bitwise comparisons."""
+    from rl_engine.backends.shared.triton.logprob import softcapped_selected_logprob as core
+
+    if schedule == "auto":
+        return core.TritonSoftcappedSelectedLogprobOp()
+    return partial(core._forward, parallel={"row": False, "parallel": True}[schedule])
+
+
+def triton_forward(logits, token_ids, *, parallel=False, softcap=30.0):
+    """Exercise a forward schedule directly, without the public autograd wrapper."""
     from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        _FORWARD_LAUNCHERS,
-        SoftcappedLogprobStrategy,
+        _launch_softcapped_selected_logprob_fwd,
     )
 
-    launch = _FORWARD_LAUNCHERS[SoftcappedLogprobStrategy(forward_impl)]
-    return launch(logits, token_ids, softcap).selected_logprob
+    result = _launch_softcapped_selected_logprob_fwd(logits, token_ids, softcap, parallel=parallel)
+    return result.selected_logprob
 
 
-def triton_backward(logits, token_ids, upstream, *, forward_impl="row", softcap=30.0):
+def triton_backward(logits, token_ids, upstream, *, parallel=False, softcap=30.0):
     """Pass matching forward statistics to the direct backward launcher."""
     from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        _FORWARD_LAUNCHERS,
-        SoftcappedLogprobStrategy,
         _launch_softcapped_selected_logprob_bwd,
+        _launch_softcapped_selected_logprob_fwd,
     )
 
-    launch = _FORWARD_LAUNCHERS[SoftcappedLogprobStrategy(forward_impl)]
-    result = launch(logits, token_ids, softcap)
+    result = _launch_softcapped_selected_logprob_fwd(logits, token_ids, softcap, parallel=parallel)
     return _launch_softcapped_selected_logprob_bwd(
         logits, token_ids, upstream, result.row_max, result.log_sum_exp_shifted, softcap
     )

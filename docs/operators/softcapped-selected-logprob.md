@@ -39,7 +39,7 @@ There is no ignore-index or token-masking argument.
 
 Public forward validates inputs once and always calls the custom autograd
 Function; PyTorch determines whether backward state needs to be retained.
-The selected launcher prepares contiguous inputs once and returns those same
+The shared launcher prepares contiguous inputs once and returns those same
 tensors for autograd to save. Backward uses the saved state without repeating
 forward validation; it still accepts strided upstreams and tensors restored by
 saved-tensor hooks. Every call owns its output and temporary storage; buffers
@@ -76,13 +76,11 @@ from rl_engine.reference.logprob.softcapped_selected_logprob import (
     NativeSoftcappedSelectedLogprobOp,
 )
 from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-    SoftcappedLogprobStrategy,
     TritonSoftcappedSelectedLogprobOp,
 )
 
 reference = NativeSoftcappedSelectedLogprobOp()
 auto = TritonSoftcappedSelectedLogprobOp()
-row = TritonSoftcappedSelectedLogprobOp(forward_impl=SoftcappedLogprobStrategy.ROW)
 expected = reference(logits, token_ids, softcap=50.0)
 actual = auto(logits, token_ids, softcap=50.0)
 ```
@@ -134,7 +132,7 @@ remain separate; the kernel does not reconstruct and round an unshifted
 not remove floating-point rounding error. Both forward log-sum paths explicitly
 use `libdevice.log`.
 
-ROW and ROW_PIPELINED scan raw logits for their maximum. PARALLEL writes raw
+`ROW` scans raw logits for the maximum. `PARALLEL` writes raw
 tile maxima, merges them, and applies the same scalar softcap arithmetic once
 per row. All paths still save the **softcapped** maximum for backward and
 canonicalize zero to positive zero. Regression tests compare this maximum
@@ -198,9 +196,6 @@ Shared input and arithmetic configuration lives in
   PyTorch references remain usable on CPU.
 - `REDUCTION_CONFIG.tile_size` sets the positive power-of-two vocabulary
   tile width shared by every forward schedule and the ordered PyTorch reference.
-- Strategy types, device keys, tuning ranges and cached selection are defined
-  at the start of `backends/shared/triton/logprob/softcapped_selected_logprob.py`.
-  Input validation, kernels, launchers and the public autograd Op follow in that order.
 
 The contract contains no kernels or tensor computation. The native PyTorch
 `log_softmax`/autograd reference remains independent of the ordered reduction;
@@ -216,7 +211,7 @@ the accuracy tests do not reuse the fixed-order helper.
 3. Start at FP32 positive zero and add tile totals in ascending vocabulary
    order. The final tile may contain just one valid term.
 
-ROW and ROW_PIPELINED keep the running total in the row program. PARALLEL
+`ROW` keeps the running total in the row program. `PARALLEL`
 stores each tile total in a fixed slot, then a second program reads the slots
 in order. Producers may finish in any order. The merge belongs to this operator
 because the shared reduction works within a single program. A row can contain
@@ -228,107 +223,38 @@ It exposes both the tile totals and their left-to-right sum. Tests use FP32
 half-ULP inputs to check the two orders independently. The native PyTorch Op
 uses `log_softmax` and autograd for independent accuracy checks.
 
-Cross-strategy consistency is required **at the same configured width**. Changing
-`REDUCTION_CONFIG.tile_size` changes arithmetic grouping and the policy's tile
-counts; it requires numerical and performance qualification, not equality with
-the old width. Set the configuration before importing implementations: reference
-width defaults and the backward launcher's default block width bind at import time.
+Both schedules must produce identical bits at the same tile width. Changing
+`REDUCTION_CONFIG.tile_size` changes FP32 pairings and the number of tiles,
+so a new width needs its own accuracy and performance checks.
 
-| Strategy | Execution | Temporary global storage |
-| --- | --- | --- |
-| `ROW` | One program per row: scan raw logits for the maximum, softcap once, then scan for shifted sums | No tile scratch |
-| `ROW_PIPELINED` | Same scans and arithmetic, with a loop pipeline depth selected by device, dtype and shape range | No tile scratch |
-| `PARALLEL` | Four kernels: raw-logit tile maxima, maximum merge + scalar softcap, shifted tile sums, sum merge | FP32 `[M, ceil(V / 1024)]`, reused between maxima and sums |
+## Automatic forward selection
+
+The public Op chooses a schedule from the input shape `[M, V]`. All supported
+dtypes and devices follow the same rule. With the default width of 1024,
+`V=31744` fills 31 tiles and `V=31745` starts the 32nd tile.
+
+| Schedule | When it runs | Execution | Extra scratch |
+| --- | --- | --- | --- |
+| `PARALLEL` | 1–4096 rows and at least 32 tiles per row | Compute tile maxima, merge maxima, compute shifted tile sums, then merge sums | One FP32 buffer of shape `[M, ceil(V / tile_size)]` |
+| `ROW` | Other nonempty batches | One program per row scans for the maximum and then accumulates shifted tile sums | None |
+
+An empty batch returns an empty FP32 output without a kernel launch. The
+thresholds come from earlier H100 measurements at softcap 30. Use the
+[benchmark](#benchmark-and-performance-evidence) to check the crossover on a
+target workload before retuning them.
 
 Parallel kernels launch on the input GPU's same current stream. Dependent
 stages execute in order without host synchronization. Strategy changes preserve
 the tile tree and ascending tile fold, including when automatic selection
 changes after a batch split.
 
-All strategies save two FP32 values per row (`8 * M` bytes) and share one
+Both schedules save two FP32 values per row (`8 * M` bytes) and share one
 backward kernel. Each backward program owns a disjoint row/vocabulary tile:
 it recomputes scores, evaluates `libdevice.exp((score - row_max) - log_sum_exp_shifted)`,
 applies the analytic derivative, and casts only the final gradient store.
 Backward contains no reduction. Neither direction saves a full score or
 probability matrix. Direct backward callers must supply the statistics and cap
 from the same forward invocation.
-
-`ROW_PIPELINE_CONFIGS` in the Triton operator module maps `ForwardConfigKey` ranges to
-`RowPipelineConfig(pipeline_stages=...)`. The key uses the input GPU model/backend,
-dtype, inclusive row range and vocabulary tile-count range. The pipelined launcher
-resolves parameters for each call, so different shapes can select different depths
-even when using the same public Op instance. Concrete-device matches precede shared
-defaults; overlapping matches at the same scope are rejected.
-
-The pipeline table is deliberately empty pending server benchmarks. Unmatched
-inputs, including shapes beyond measured ranges, use `DEFAULT_ROW_PIPELINE_CONFIG`
-with the provisional depth of 3. This is a candidate, not a measured optimum. Compare
-depths with the benchmark's `--compare-strategies --pipeline-stages` sweep, check
-output/statistic/gradient consistency, then record measured ranges in `ROW_PIPELINE_CONFIGS`.
-Changes to this table or its fallback require
-`select_softcapped_logprob_pipeline_config.cache_clear()`. The selector caches 1024
-exact `(device, dtype, M, V)` combinations and ignores gradient mode and input values.
-Pipeline tuning does not alter the separate automatic strategy policy or the shared
-reduction tree. Tests use synthetic depth-switching ranges to check batch-split
-invariance; those ranges are not production tuning recommendations.
-
-## Automatic strategy selection
-
-`rl_engine/backends/shared/triton/logprob/softcapped_selected_logprob.py`
-keeps tuning policy and execution together, organized in dependency order:
-
-1. Strategy/device types, shape-range keys, defaults and the two tuning maps
-   (`FORWARD_STRATEGY_CONFIGS` and `ROW_PIPELINE_CONFIGS`).
-2. Cached strategy/pipeline selectors and device lookup.
-3. Input validation and numerical compiler options.
-4. Shared arithmetic helpers, ROW/parallel forward kernels, then backward.
-5. Launcher interfaces, forward/backward launchers and the strategy-to-launcher map.
-6. Autograd state management and the public Op.
-
-Shared arithmetic configuration remains in contracts. CPU-only policy tests
-execute the production host definitions without importing Triton kernels.
-
-Importing the operator requires Triton but does not query hardware. Device lookup
-happens during automatic strategy selection or ROW_PIPELINED parameter selection.
-`_FORWARD_LAUNCHERS`, defined after the
-launchers, binds strategies to their implementations. Public operator registration
-and the native PyTorch reference do not change.
-
-Each `ForwardConfigKey`
-contains a device variant, logits dtype, inclusive row range and inclusive
-vocabulary tile-count range. `max_tiles=None` leaves the upper range open.
-
-- `SoftcappedLogprobDefaultDevice()` carries no hardware fields and shares a policy.
-- `SoftcappedLogprobDevice(backend=..., gpu_name=...)` identifies a concrete GPU
-  model. ROCm and CUDA remain distinct; the ordinal is not part of the model key.
-
-Selection checks concrete-device rules, then shared defaults, then the ROW
-fallback. Overlapping matches at the same scope raise an error. Hardware-query
-errors propagate. Explicit strategies bypass automatic strategy matching;
-ROW_PIPELINED still selects its pipeline parameters from input metadata.
-
-The current shared rules use the same range for all three input dtypes:
-
-| Rows M | Vocabulary tile count `ceil(V / 1024)` | Strategy |
-| --- | --- | --- |
-| 1–4096 | 32 or more | `PARALLEL` |
-| All other valid shapes | Any | `ROW` |
-
-These are scheduling bounds, not input restrictions. The 32-tile boundary
-starts at `V=31745`; the input is not rounded to a power of two or padded by
-selection. `ROW_PIPELINED` is explicit-only.
-
-The selector caches 1024 exact `(device, dtype, M, V)` combinations. GPU names
-are cached by backend and resolved device index. Selection does not inspect
-input values, gradient mode or runtime benchmark files. Clear
-`select_softcapped_logprob_strategy.cache_clear()` after changing the map or
-fallback at runtime.
-
-The initial ranges came from earlier H100 80GB HBM3 measurements at cap 30.
-Those measurements preceded the current maximum-shifted kernels and explicit
-addition tree. They explain the starting policy, but **do not validate current
-speedups or optimal dispatch boundaries**. Re-run the benchmark before updating
-performance claims or tuning another device.
 
 ## Tests
 
@@ -342,7 +268,7 @@ layers, so an accuracy failure cannot suppress a consistency check.
 | `tests/ops/logprob/test_softcapped_selected_logprob_invariance.py` | Raw-bit equality across strategies, batch splits, permutations, layouts and inference modes |
 | `tests/ops/logprob/test_softcapped_selected_logprob_ordered.py` | Explicit PyTorch tile tree and staged arithmetic conformance |
 | `tests/backends/shared/triton/logprob/test_softcapped_selected_logprob_launch.py` | Two-GPU device restoration, scratch/output bounds and 64-bit row offsets |
-| `tests/backends/shared/triton/logprob/test_softcapped_selected_logprob_config.py` | Range selection, ambiguity, device lookup and caches |
+| `tests/backends/shared/triton/logprob/test_softcapped_selected_logprob_config.py` | Dispatch boundaries, input validation, saved state and compiler flags |
 | Runtime, validation-harness and benchmark tests | Registry binding, shared validation integration, timing boundaries and report generation |
 
 The fixed-order functions in `rl_engine/reference/logprob/softcapped_selected_logprob.py`
@@ -430,44 +356,35 @@ case; FP64 diagnosis is separate.
 
 Timing uses `PerformanceProfiler` accelerator events, 10 warmups and 50 repeats
 by default. No `torch.compile`, CUDA Graph capture or explicit cache eviction
-is used. Inputs are reused and the selector cache is warm. Compilation, input
-preparation and correctness checks are outside timing; public wrapper allocation
-and dispatch are included. Native divisor creation is included in forward.
+is used. The benchmark reuses its inputs and times allocation and dispatch
+inside the public wrapper. Compilation, input preparation and correctness
+checks run outside timing. Native divisor creation is included in forward.
 Forward uses `no_grad`; backward reuses a retained graph; forward+backward builds
 a fresh graph per call. Extra peak allocation excludes inputs/prebuilt graphs.
 Small cases can be dominated by host dispatch gaps.
 
-`--compare-strategies` times Native, AUTO, ROW, PARALLEL and ROW_PIPELINED at
-`--pipeline-stages 1 2 3 4 5 6 8` by default. These are 11 providers, including
-seven independently named `row_pipelined_sN` candidates. `--rounds` controls the
-rotated timing rounds (default 4); setting it to the provider count places each
-provider in every position once. Forward and forward+backward compare all
-candidates; backward-only compares Native with AUTO because all strategies
-share the same backward kernel. Reports retain each round's timing position,
-standard deviation and memory, the median of round medians, round max/min, and
-AUTO latency divided by the fastest explicit candidate. Near ties and noisy
-rounds require repeated measurements before changing a dispatch range.
+Use `--compare-strategies` to time four providers for forward and for combined
+forward and backward. Native and AUTO use the public Ops. ROW and PARALLEL
+each pin one schedule and share validation and autograd with AUTO.
+The default four rounds rotate each provider through every timing position once. Backward-only
+compares Native with AUTO because the two schedules share one backward kernel.
 
-The standalone, single-threaded benchmark temporarily replaces the in-memory
-pipeline table/fallback for each candidate, then restores both and clears the
-selector cache, including on failure. This happens **outside timing**. Timed
-calls still use the public Op, its normal selector, allocations and autograd.
-Warmup fills the cache. AUTO always uses the original policy. Production source
-and arithmetic settings are unchanged; no benchmark result edits the Map.
+Reports retain the timing position, standard deviation and peak allocation
+for each round. They also show the median of round medians, the ratio of
+slowest to fastest rounds and AUTO latency divided by the faster pinned
+schedule. Repeat noisy cases before changing a threshold.
 
 Every candidate must match AUTO's output, saved maximum, saved shifted log-sum,
 and gradient bytes. Training/no_grad/inference_mode outputs are also compared
 for each candidate. AUTO is checked against independent Native FP32/autograd;
 byte equality then transfers those same accuracy bounds to the other candidates.
-No failing candidate is timed. `row_pipeline_stages` records the unmodified
-shape-selected default; each timing candidate's actual override is recorded
-separately. The plan distinguishes input/mode comparisons (`measurement_count`)
-from provider measurements (`provider_measurement_count`); neither counts
-warmups or individual repetitions. For range validation:
+Only passing cases reach timing. The plan counts input and mode combinations
+in `measurement_count` and individual providers in `provider_measurement_count`.
+The following command checks both dispatch boundaries.
 
 ```bash
 python benchmarks/operators/logprob/benchmark_softcapped_selected_logprob.py \
-  --softcap 30 --compare-strategies --pipeline-stages 1 2 3 4 5 6 8 \
+  --softcap 30 --compare-strategies \
   --modes forward --rounds 4 --warmup 10 --repeat 50 \
   --shapes 16x31744 16x31745 16x32768 4096x32768 4097x32768 \
     16x65537 1024x202048 4096x202048 4097x202048 16x2097153 \

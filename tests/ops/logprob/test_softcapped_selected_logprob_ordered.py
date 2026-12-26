@@ -21,7 +21,7 @@ from rl_engine.reference.logprob.softcapped_selected_logprob import (
     ordered_forward,
     selected_from_statistics,
 )
-from tests.helpers.softcapped_checks import assert_bitwise
+from tests.helpers.softcapped_checks import assert_bitwise, triton_op
 
 pytestmark = pytest.mark.softcap_consistency
 _DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -165,7 +165,7 @@ def test_all_strategy_maxima_match_previous_per_element_softcap(dtype, vocab, so
     separate; this test isolates the maximum-pass optimization itself.
     """
     from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        _FORWARD_LAUNCHERS,
+        _launch_softcapped_selected_logprob_fwd,
         _math_launch_options,
     )
     from tests.helpers.softcapped_path_kernels import softcap_before_max_probe
@@ -182,9 +182,9 @@ def test_all_strategy_maxima_match_previous_per_element_softcap(dtype, vocab, so
         num_warps=4,
         **_math_launch_options(logits.device),
     )
-    for strategy, launch in _FORWARD_LAUNCHERS.items():
-        actual = launch(logits, ids, softcap)
-        assert_bitwise(actual.row_max, previous_max, f"{strategy.value}: previous maximum")
+    for parallel in (False, True):
+        actual = _launch_softcapped_selected_logprob_fwd(logits, ids, softcap, parallel=parallel)
+        assert_bitwise(actual.row_max, previous_max, f"{parallel=}: previous maximum")
 
 
 _PATH_CASES = [(1025, cap) for cap in _CAPS] + [
@@ -213,13 +213,7 @@ def test_all_strategies_with_configured_tile_width(dtype, tile_size, monkeypatch
 
     reduction_config = SoftcappedLogprobReductionConfig(tile_size=tile_size)
     monkeypatch.setattr(core, "REDUCTION_CONFIG", reduction_config)
-    core.select_softcapped_logprob_strategy.cache_clear()
-    core.select_softcapped_logprob_pipeline_config.cache_clear()
-    try:
-        _check_all_strategies_fixed_arithmetic(dtype, 2 * tile_size + 1, 30.0, tile_size)
-    finally:
-        core.select_softcapped_logprob_strategy.cache_clear()
-        core.select_softcapped_logprob_pipeline_config.cache_clear()
+    _check_all_strategies_fixed_arithmetic(dtype, 2 * tile_size + 1, 30.0, tile_size)
 
 
 def _check_all_strategies_fixed_arithmetic(dtype, vocab, softcap, tile_size):
@@ -234,8 +228,6 @@ def _check_all_strategies_fixed_arithmetic(dtype, vocab, softcap, tile_size):
     import triton
 
     from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        SoftcappedLogprobStrategy,
-        TritonSoftcappedSelectedLogprobOp,
         _math_launch_options,
         _softcapped_selected_logprob_fwd_partial_kernel,
     )
@@ -284,13 +276,12 @@ def _check_all_strategies_fixed_arithmetic(dtype, vocab, softcap, tile_size):
     expected_gradient = gradient_from_probability(
         expected.tanh_scaled, primitive_probabilities, ids, upstream, output_dtype=dtype
     )
-    for strategy in (*SoftcappedLogprobStrategy, None):
-        op = TritonSoftcappedSelectedLogprobOp(forward_impl=strategy)
+    for label in ("row", "parallel", "auto"):
+        op = triton_op(label)
         leaf = logits.detach().requires_grad_(True)
         output = op(leaf, ids, softcap=softcap)
         _, _, maximum, logarithm = output.grad_fn.saved_tensors
         gradient = torch.autograd.grad(output, leaf, grad_outputs=upstream)[0]
-        label = "auto" if strategy is None else strategy.value
         assert_bitwise(maximum, expected.row_max, f"{label}: row maximum")
         assert_bitwise(logarithm, primitive_logs, f"{label}: ordered total and log")
         assert_bitwise(output, expected_output, f"{label}: final subtraction")

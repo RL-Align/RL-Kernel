@@ -2,27 +2,13 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Shared softcap + selected logprob with a fixed FP32 reduction order.
 
-ROW, ROW_PIPELINED and PARALLEL share a whole-row maximum, the explicit
-configured tile tree (1024 elements by default) and an ascending fold of tile sums. They change the
-execution schedule while preserving the arithmetic and saved statistics.
-Backward reuses the maximum and shifted log-sum, with one program per
-row/vocabulary tile and no reduction. No full score/probability buffer is saved.
-
-File order follows the dependencies used by the public Op:
-1. Strategy/device types, range keys, tuning defaults and maps.
-2. Cached strategy/pipeline selection and device lookup.
-3. Input validation and numerical compiler options.
-4. Shared kernel helpers, ROW/parallel forward kernels, then backward.
-5. Launcher interfaces, forward/backward launchers and strategy dispatch.
-6. Autograd state management and the public Op.
-Independent PyTorch accuracy and fixed-order test references remain separate.
+Both forward schedules use the same row maximum, ordered tile sums and
+ascending fold of tile totals. Backward reuses the maximum and shifted
+log-sum without saving a full score or probability matrix.
 """
 
 import math
 from dataclasses import dataclass
-from enum import Enum
-from functools import lru_cache
-from typing import Protocol, TypeAlias
 
 import torch
 import triton
@@ -36,264 +22,12 @@ from rl_engine.contracts.operators.softcapped_selected_logprob import (
     TRITON_SUPPORTED_DEVICES,
 )
 
-# Strategy, device and tuning configuration types.
 
-
-class SoftcappedLogprobStrategy(str, Enum):
-    """Choose the forward execution schedule; all strategies share one backward."""
-
-    ROW = "row"
-    """One program per row: find its maximum, then accumulate shifted tile sums in order."""
-
-    ROW_PIPELINED = "row_pipelined"
-    """Use ROW arithmetic with configured loop pipeline stages; explicit selection only."""
-
-    PARALLEL = "parallel"
-    """Find a shared row maximum in two stages, then shifted sums in two more stages."""
-
-
-@dataclass(frozen=True)
-class SoftcappedLogprobDefaultDevice:
-    """Default variant: a shared policy with no device-specific attributes."""
-
-
-@dataclass(frozen=True)
-class SoftcappedLogprobDevice:
-    """Concrete device variant, identified by backend and GPU model.
-
-    This describes a hardware model, not a device ordinal such as cuda:0.
-    Equal models on the same backend share rules; different backends do not.
-    Frozen fields make the object usable as a dictionary and selector-cache key.
-    """
-
-    backend: str
-    """Backend identity, e.g. 'cuda' or 'rocm'; ROCm is distinct despite torch.cuda."""
-
-    gpu_name: str
-    """GPU model returned by the backend; empty for backends without a model lookup."""
-
-
-SoftcappedLogprobDeviceKey: TypeAlias = SoftcappedLogprobDefaultDevice | SoftcappedLogprobDevice
-"""Device variants: Default carries no data; a concrete Device carries backend and model."""
-
-
-@dataclass(frozen=True)
-class ForwardConfigKey:
-    """A rectangular range of row counts and configured vocabulary tile counts.
-
-    Bounds are inclusive. max_tiles=None leaves the vocabulary range open-ended.
-    Tile counts describe work per row; the tensor and kernel use the original V.
-    Rules for the same device and dtype must not overlap in both dimensions.
-    Frozen fields make this configuration a hashable, immutable map key.
-    """
-
-    device: SoftcappedLogprobDeviceKey
-    """DefaultDevice shares a policy; Device requires an exact backend and model match."""
-
-    dtype: torch.dtype
-    """Logits storage dtype: FP16, BF16 or FP32; arithmetic and output remain FP32."""
-
-    min_rows: int
-    """Inclusive lower bound on M in logits.shape == [M, V]; no input padding is performed."""
-
-    max_rows: int
-    """Inclusive upper bound on M; larger batches continue to other rules or the fallback."""
-
-    min_tiles: int
-    """Inclusive lower bound on ceil(V / REDUCTION_CONFIG.tile_size)."""
-
-    max_tiles: int | None
-    """Inclusive upper tile-count bound; None includes larger, potentially unmeasured V."""
-
-    def matches(
-        self,
-        device: SoftcappedLogprobDeviceKey,
-        dtype: torch.dtype,
-        n_rows: int,
-        n_tiles: int,
-    ) -> bool:
-        """Match one device scope and the actual row/tile counts, including range endpoints.
-
-        Selectors check the concrete device and default scope separately, in
-        that order. Strategy and pipeline tuning use the same range semantics.
-        """
-        return (
-            self.device == device
-            and self.dtype == dtype
-            and self.min_rows <= n_rows <= self.max_rows
-            and self.min_tiles <= n_tiles
-            and (self.max_tiles is None or n_tiles <= self.max_tiles)
-        )
-
-
-@dataclass(frozen=True)
-class RowPipelineConfig:
-    """Scheduling parameters used only by ROW_PIPELINED, with ROW's arithmetic."""
-
-    pipeline_stages: int
-    """Positive tl.range pipeline depth, selected for a device/dtype/shape range."""
-
-    def __post_init__(self) -> None:
-        """Reject invalid depths before they reach the Triton compiler."""
-        if self.pipeline_stages <= 0:
-            raise ValueError("pipeline_stages must be positive")
-
-
-# Tuning defaults and range maps; arithmetic configuration comes from contracts.
-
-
-DEFAULT_FORWARD_STRATEGY = SoftcappedLogprobStrategy.ROW
-"""Fallback when no device-specific or default range matches.
-
-ROW needs one forward launch and no partial-sum scratch. This is a conservative
-execution policy, not a claim that ROW is fastest outside the configured ranges.
-Clear the selector cache after changing this fallback at runtime.
-"""
-
-
-DEFAULT_ROW_PIPELINE_CONFIG = RowPipelineConfig(pipeline_stages=3)
-"""Provisional candidate for shapes without a measured pipeline range.
-
-This retains the previous experimental depth, not a claim of optimal performance.
-Clear select_softcapped_logprob_pipeline_config's cache after changing it.
-"""
-
-
-_DEFAULT_DEVICE = SoftcappedLogprobDefaultDevice()
-"""Shared policy scope, consulted after rules for the input tensor's concrete device."""
-
-
-# fmt: off
-FORWARD_STRATEGY_CONFIGS: dict[ForwardConfigKey, SoftcappedLogprobStrategy] = {
-    ForwardConfigKey(device=_DEFAULT_DEVICE, dtype=torch.float16, min_rows=1, max_rows=4096, min_tiles=32, max_tiles=None): SoftcappedLogprobStrategy.PARALLEL,  # noqa: E501
-    ForwardConfigKey(device=_DEFAULT_DEVICE, dtype=torch.bfloat16, min_rows=1, max_rows=4096, min_tiles=32, max_tiles=None): SoftcappedLogprobStrategy.PARALLEL,  # noqa: E501
-    ForwardConfigKey(device=_DEFAULT_DEVICE, dtype=torch.float32, min_rows=1, max_rows=4096, min_tiles=32, max_tiles=None): SoftcappedLogprobStrategy.PARALLEL,  # noqa: E501
-}
-# fmt: on
-"""Static forward policy, with concrete-device overrides before the shared default.
-
-Initial policy derived from earlier H100 measurements at softcap=30.
-The current maximum-shifted kernels and explicit reduction tree still need
-performance qualification. These ranges are scheduling choices, not input
-limits or a guarantee of the fastest strategy on every shape and device.
-Separate dtype entries allow future tuning without changing the selector.
-ROW_PIPELINED remains an explicit-only experiment.
-Clear select_softcapped_logprob_strategy's cache after modifying this map.
-"""
-
-
-ROW_PIPELINE_CONFIGS: dict[ForwardConfigKey, RowPipelineConfig] = {}
-"""Measured ROW_PIPELINED depths by device, dtype, row range and vocabulary tile range.
-
-Intentionally empty until server benchmarks establish useful ranges. This table
-selects parameters only when ROW_PIPELINED runs; it does not change which strategy
-automatic dispatch selects. Concrete-device rules precede shared default rules.
-Unmatched inputs use DEFAULT_ROW_PIPELINE_CONFIG, including larger unseen shapes.
-Clear select_softcapped_logprob_pipeline_config's cache after changing this table.
-"""
-
-
-# Resolve the execution schedule and pipeline depth from input metadata.
-
-
-@lru_cache(maxsize=2**10)
-def select_softcapped_logprob_strategy(
-    device_key: SoftcappedLogprobDevice,
-    dtype: torch.dtype,
-    n_rows: int,
-    vocab_size: int,
-) -> SoftcappedLogprobStrategy:
-    """Match device ranges, then default ranges, then DEFAULT_FORWARD_STRATEGY.
-
-    Cache by exact device, dtype, row count and vocabulary size. Repeated
-    metadata skips matching after warmup; unseen or evicted keys scan the map.
-    Clear this cache after changing FORWARD_STRATEGY_CONFIGS at runtime.
-    Reject ambiguous matches instead of allowing insertion order to decide.
-    An explicit device ROW rule overrides a default PARALLEL rule. Only metadata
-    is inspected, never tensor values or gradient mode.
-
-    Args:
-        device_key: Concrete backend/GPU model returned by softcapped_logprob_device_key.
-        dtype: Logits storage dtype; each rule matches this dtype exactly.
-        n_rows: Actual number of rows M, including zero for empty inputs.
-        vocab_size: Actual vocabulary width V; matching uses the shared arithmetic tile size.
-
-    Returns:
-        The matched strategy, or DEFAULT_FORWARD_STRATEGY when no rule matches.
-
-    Raises:
-        ValueError: More than one range matches in the same device scope.
-    """
+def _use_parallel(n_rows: int, vocab_size: int) -> bool:
+    """Split wide rows across programs when there are few enough rows to benefit."""
     tile_size = REDUCTION_CONFIG.tile_size
     n_tiles = (vocab_size + tile_size - 1) // tile_size
-    for scope in (device_key, _DEFAULT_DEVICE):
-        matched = None
-        for key, strategy in FORWARD_STRATEGY_CONFIGS.items():
-            if key.matches(scope, dtype, n_rows, n_tiles):
-                if matched is not None:
-                    raise ValueError("overlapping forward strategy ranges")
-                matched = strategy
-        if matched is not None:
-            return matched
-    return DEFAULT_FORWARD_STRATEGY
-
-
-@lru_cache(maxsize=2**10)
-def select_softcapped_logprob_pipeline_config(
-    device_key: SoftcappedLogprobDevice,
-    dtype: torch.dtype,
-    n_rows: int,
-    vocab_size: int,
-) -> RowPipelineConfig:
-    """Choose ROW_PIPELINED parameters for this input, independently of strategy selection.
-
-    Match concrete-device ranges first, shared ranges second, then use the
-    provisional default. Reject overlapping matches at the same scope. Cache
-    exact (device, dtype, M, V) metadata, without inspecting values or grad mode.
-    Clear this cache after changing ROW_PIPELINE_CONFIGS, its fallback, or the
-    reduction tile width. Explicit and automatic ROW_PIPELINED use this selector.
-    """
-    n_tiles = (vocab_size + REDUCTION_CONFIG.tile_size - 1) // REDUCTION_CONFIG.tile_size
-    for scope in (device_key, _DEFAULT_DEVICE):
-        matched = None
-        for key, config in ROW_PIPELINE_CONFIGS.items():
-            if key.matches(scope, dtype, n_rows, n_tiles):
-                if matched is not None:
-                    raise ValueError("overlapping row pipeline ranges")
-                matched = config
-        if matched is not None:
-            return matched
-    return DEFAULT_ROW_PIPELINE_CONFIG
-
-
-@lru_cache(maxsize=2**10)
-def _cuda_device_key(backend: str, index: int) -> SoftcappedLogprobDevice:
-    """Cache the GPU model for a resolved CUDA/ROCm device index.
-
-    The cache distinguishes indices; the returned key describes the model so
-    identical GPUs can share tuning rules. Hardware-query errors propagate.
-    """
-    return SoftcappedLogprobDevice(backend=backend, gpu_name=torch.cuda.get_device_name(index))
-
-
-def softcapped_logprob_device_key(device: torch.device) -> SoftcappedLogprobDevice:
-    """Use the input tensor's GPU, including ROCm's torch.cuda namespace.
-
-    Resolve an unspecified index before caching so changing the current GPU
-    cannot accidentally reuse another GPU's configuration.
-    Always return the concrete Device variant; DefaultDevice is reserved for
-    shared configuration rules. Backends without a model lookup carry their
-    actual backend name and an empty gpu_name, rather than becoming DefaultDevice.
-    """
-    if device.type == "cuda":
-        backend = "rocm" if torch.version.hip is not None else "cuda"
-        index = device.index if device.index is not None else torch.cuda.current_device()
-        return _cuda_device_key(backend=backend, index=index)
-    # No model-specific tuning is available for the other accepted backends.
-    return SoftcappedLogprobDevice(backend=device.type, gpu_name="")
-
-
-# Input validation and compiler options for the shared numerical contract.
+    return 1 <= n_rows <= 4096 and n_tiles >= 32
 
 
 def _validate_softcap(softcap: float, vocab_size: int) -> None:
@@ -448,16 +182,12 @@ def _softcapped_selected_logprob_fwd_kernel(
     vocab_size: tl.constexpr,
     BLOCK_V: tl.constexpr,
     SOFTCAP: tl.constexpr,
-    PIPELINE_STAGES: tl.constexpr = None,
 ):
     """Scan raw logits for the maximum, then compute the ordered shifted-exp sum.
 
     Positive softcap is monotone: apply it once to the maximum logit instead
     of applying division/tanh to every element during the first scan. The saved
     row_max still contains a softcapped score, as required by backward.
-    ROW and ROW_PIPELINED use this kernel with the same arithmetic configuration.
-    PIPELINE_STAGES changes loop scheduling; tile totals still accumulate in
-    ascending vocabulary order from positive zero.
     """
     # One program handles one row; widen before multiplying the row offset.
     row = tl.program_id(0).to(tl.int64)
@@ -466,7 +196,7 @@ def _softcapped_selected_logprob_fwd_kernel(
 
     # 1. Find the maximum raw logit; padding must not replace a negative maximum.
     max_logit = tl.full((), float("-inf"), tl.float32)
-    for start in tl.range(0, vocab_size, BLOCK_V, num_stages=PIPELINE_STAGES):
+    for start in tl.range(0, vocab_size, BLOCK_V):
         vocab_offsets = start + cols
         mask = vocab_offsets < vocab_size
         logits = tl.load(logits_ptr + row_start + vocab_offsets, mask=mask, other=0.0).to(tl.float32)  # noqa: E501 # fmt: skip
@@ -480,7 +210,7 @@ def _softcapped_selected_logprob_fwd_kernel(
     # 2. Compute each tile locally and fold its sum in ascending tile order.
     n_tiles: tl.constexpr = (vocab_size + BLOCK_V - 1) // BLOCK_V
     sum_exp = tl.full((), 0.0, tl.float32)
-    for tile in tl.range(0, n_tiles, num_stages=PIPELINE_STAGES):
+    for tile in tl.range(0, n_tiles):
         tile_sum_exp = _softcapped_exp_tile_sum(
             logits_ptr + row_start,
             vocab_size,
@@ -678,7 +408,7 @@ def _softcapped_selected_logprob_bwd_kernel(
 class _ForwardResult:
     """Forward output and the exact inputs/statistics needed by its backward.
 
-    Launchers make strided inputs contiguous once, then return those same
+    Forward makes strided inputs contiguous once, then returns those same
     tensors for autograd to save. This object only holds references; it does
     not copy inputs or recompute statistics. Output and statistics are FP32
     [M] tensors on the logits device, allocated separately for each call.
@@ -700,26 +430,64 @@ class _ForwardResult:
     """log(sum(exp(softcapped - row_max))) per row, saved separately from row_max."""
 
 
-class _ForwardLauncher(Protocol):
-    """Common callable interface for all forward strategies."""
+def _launch_parallel_forward(
+    result: _ForwardResult,
+    softcap: float,
+    math_options: dict[str, bool],
+    merge_unroll: int,
+) -> None:
+    """Reuse one FP32 scratch buffer for tile maxima and then shifted sums.
 
-    def __call__(
-        self,
-        logits: torch.Tensor,
-        token_ids: torch.Tensor,
-        softcap: float,
-    ) -> _ForwardResult:
-        """Launch forward using validated inputs.
-
-        Args:
-            logits: Floating scores with shape [M, V] on a supported GPU.
-            token_ids: Int64 selected column indices [M] on the logits device.
-            softcap: Positive softcap value for this call, with no internal default.
-
-        Returns:
-            The selected logprob and matching row maximum/shifted log-sum.
-        """
-        ...
+    The caller selects the input device. All four launches run on its current
+    stream, so the maximum merge finishes reading the scratch before reuse.
+    """
+    n_rows, vocab_size = result.logits.shape
+    n_tiles = triton.cdiv(vocab_size, REDUCTION_CONFIG.tile_size)
+    tile_partials = result.row_max.new_empty((n_rows, n_tiles))
+    _softcapped_selected_logprob_fwd_max_partial_kernel[(n_rows, n_tiles)](
+        result.logits,
+        tile_partials,
+        vocab_size,
+        n_tiles,
+        BLOCK_V=REDUCTION_CONFIG.tile_size,
+        num_warps=4,
+        **math_options,
+    )
+    _softcapped_selected_logprob_fwd_max_merge_kernel[(n_rows,)](
+        tile_partials,
+        result.row_max,
+        n_tiles,
+        SOFTCAP=softcap,
+        num_warps=4,
+        **math_options,
+    )
+    # The maximum merge has consumed the scratch; reuse it for shifted sums.
+    _softcapped_selected_logprob_fwd_partial_kernel[(n_rows, n_tiles)](
+        result.logits,
+        result.row_max,
+        tile_partials,
+        vocab_size,
+        n_tiles,
+        BLOCK_V=REDUCTION_CONFIG.tile_size,
+        SOFTCAP=softcap,
+        num_warps=4,
+        **math_options,
+    )
+    # Merge in ascending tile order, not in program completion order.
+    _softcapped_selected_logprob_fwd_merge_kernel[(n_rows,)](
+        result.logits,
+        result.token_ids,
+        result.row_max,
+        tile_partials,
+        result.selected_logprob,
+        result.log_sum_exp_shifted,
+        vocab_size,
+        n_tiles,
+        MERGE_UNROLL=merge_unroll,
+        SOFTCAP=softcap,
+        num_warps=4,
+        **math_options,
+    )
 
 
 def _launch_softcapped_selected_logprob_fwd(
@@ -727,156 +495,45 @@ def _launch_softcapped_selected_logprob_fwd(
     token_ids: torch.Tensor,
     softcap: float,
     *,
-    pipeline_stages: int | None = None,
-) -> _ForwardResult:
-    """Return the selected logprob and named FP32 [M] backward statistics.
-
-    The caller must validate tensor metadata and softcap before launching.
-    Valid token IDs in [0, V) are a caller precondition. The kernel masks
-    invalid IDs to NaN to avoid out-of-bounds reads, without a host/GPU sync.
-    pipeline_stages sets the loop hint, not the launch num_stages. ROW_PIPELINED
-    selects a depth by input metadata; None retains the unhinted ROW baseline.
-    Benchmarks can supply candidate depths directly without editing range rules.
-    """
-    n_rows, vocab_size = logits.shape
-    logits_c = logits.contiguous()
-    token_ids_c = token_ids.contiguous()
-    output = torch.empty((n_rows,), device=logits.device, dtype=torch.float32)
-    row_max = torch.empty((n_rows,), device=logits.device, dtype=torch.float32)
-    log_sum_exp_shifted = torch.empty((n_rows,), device=logits.device, dtype=torch.float32)
-    result = _ForwardResult(
-        logits=logits_c,
-        token_ids=token_ids_c,
-        selected_logprob=output,
-        row_max=row_max,
-        log_sum_exp_shifted=log_sum_exp_shifted,
-    )
-    if n_rows == 0:
-        return result
-
-    math_options = _math_launch_options(logits.device)
-    device_module = torch.get_device_module(logits.device)
-    with device_module.device(logits.device):
-        _softcapped_selected_logprob_fwd_kernel[(n_rows,)](
-            logits_c,
-            token_ids_c,
-            output,
-            row_max,
-            log_sum_exp_shifted,
-            vocab_size,
-            BLOCK_V=REDUCTION_CONFIG.tile_size,
-            SOFTCAP=softcap,
-            PIPELINE_STAGES=pipeline_stages,
-            num_warps=4,
-            **math_options,
-        )
-    return result
-
-
-def _launch_softcapped_selected_logprob_fwd_pipelined(
-    logits: torch.Tensor,
-    token_ids: torch.Tensor,
-    softcap: float,
-) -> _ForwardResult:
-    """Resolve this call's pipeline depth by shape, then launch the shared ROW kernel.
-
-    The caller validates inputs. Only tensor metadata and the input GPU identity
-    select the config; batch splits may choose different depths without changing
-    the prescribed reduction order. Backward reuses the saved forward statistics
-    and has no pipeline configuration to resolve.
-    """
-    n_rows, vocab_size = logits.shape
-    config = select_softcapped_logprob_pipeline_config(
-        softcapped_logprob_device_key(logits.device), logits.dtype, n_rows, vocab_size
-    )
-    return _launch_softcapped_selected_logprob_fwd(
-        logits, token_ids, softcap, pipeline_stages=config.pipeline_stages
-    )
-
-
-def _launch_softcapped_selected_logprob_fwd_parallel(
-    logits: torch.Tensor,
-    token_ids: torch.Tensor,
-    softcap: float,
-    *,
+    parallel: bool,
     merge_unroll: int = 1,
 ) -> _ForwardResult:
-    """Four stages with one reusable FP32 [M, ceil(V / tile_size)] scratch array.
+    """Prepare contiguous inputs and FP32 statistics once for either schedule.
 
-    The caller must validate tensor metadata and softcap before launching.
-    Return the same named output and backward statistics as the row loop.
-    First merge raw-logit tile maxima and softcap the row maximum once. After
-    that merge finishes, overwrite the same tile scratch with shifted sums,
-    then add them in ROW's order.
-    All four kernels use the same stream; no host synchronization is needed.
-    tile_size comes from REDUCTION_CONFIG. merge_unroll accepts positive integers
-    for conformance checks; normal dispatch uses 1.
+    Inputs are already validated. The caller supplies IDs in [0, V). Both
+    schedules mask invalid reads and return NaN without a host synchronization.
+    Tests can vary the parallel merge unroll factor to check the order of sums.
     """
     n_rows, vocab_size = logits.shape
-    logits_c = logits.contiguous()
-    token_ids_c = token_ids.contiguous()
     output = torch.empty((n_rows,), device=logits.device, dtype=torch.float32)
-    row_max = torch.empty((n_rows,), device=logits.device, dtype=torch.float32)
-    log_sum_exp_shifted = torch.empty((n_rows,), device=logits.device, dtype=torch.float32)
     result = _ForwardResult(
-        logits=logits_c,
-        token_ids=token_ids_c,
+        logits=logits.contiguous(),
+        token_ids=token_ids.contiguous(),
         selected_logprob=output,
-        row_max=row_max,
-        log_sum_exp_shifted=log_sum_exp_shifted,
+        row_max=torch.empty_like(output),
+        log_sum_exp_shifted=torch.empty_like(output),
     )
     if n_rows == 0:
         return result
 
-    n_tiles = triton.cdiv(vocab_size, REDUCTION_CONFIG.tile_size)
-    tile_partials = torch.empty((n_rows, n_tiles), device=logits.device, dtype=torch.float32)
     math_options = _math_launch_options(logits.device)
     device_module = torch.get_device_module(logits.device)
     with device_module.device(logits.device):
-        _softcapped_selected_logprob_fwd_max_partial_kernel[(n_rows, n_tiles)](
-            logits_c,
-            tile_partials,
-            vocab_size,
-            n_tiles,
-            BLOCK_V=REDUCTION_CONFIG.tile_size,
-            num_warps=4,
-            **math_options,
-        )
-        _softcapped_selected_logprob_fwd_max_merge_kernel[(n_rows,)](
-            tile_partials,
-            row_max,
-            n_tiles,
-            SOFTCAP=softcap,
-            num_warps=4,
-            **math_options,
-        )
-        # The maximum merge has consumed the scratch; reuse it for shifted sums.
-        _softcapped_selected_logprob_fwd_partial_kernel[(n_rows, n_tiles)](
-            logits_c,
-            row_max,
-            tile_partials,
-            vocab_size,
-            n_tiles,
-            BLOCK_V=REDUCTION_CONFIG.tile_size,
-            SOFTCAP=softcap,
-            num_warps=4,
-            **math_options,
-        )
-        # Merge in ascending tile order, not in program completion order.
-        _softcapped_selected_logprob_fwd_merge_kernel[(n_rows,)](
-            logits_c,
-            token_ids_c,
-            row_max,
-            tile_partials,
-            output,
-            log_sum_exp_shifted,
-            vocab_size,
-            n_tiles,
-            MERGE_UNROLL=merge_unroll,
-            SOFTCAP=softcap,
-            num_warps=4,
-            **math_options,
-        )
+        if parallel:
+            _launch_parallel_forward(result, softcap, math_options, merge_unroll)
+        else:
+            _softcapped_selected_logprob_fwd_kernel[(n_rows,)](
+                result.logits,
+                result.token_ids,
+                result.selected_logprob,
+                result.row_max,
+                result.log_sum_exp_shifted,
+                vocab_size,
+                BLOCK_V=REDUCTION_CONFIG.tile_size,
+                SOFTCAP=softcap,
+                num_warps=4,
+                **math_options,
+            )
     return result
 
 
@@ -931,18 +588,6 @@ def _launch_softcapped_selected_logprob_bwd(
     return grad_logits
 
 
-# Register new implementations here; the autograd wrapper only dispatches by key.
-_FORWARD_LAUNCHERS: dict[SoftcappedLogprobStrategy, _ForwardLauncher] = {
-    SoftcappedLogprobStrategy.ROW: _launch_softcapped_selected_logprob_fwd,
-    # Pipeline scheduling is opt-in; automatic selection uses ROW or PARALLEL.
-    SoftcappedLogprobStrategy.ROW_PIPELINED: _launch_softcapped_selected_logprob_fwd_pipelined,
-    SoftcappedLogprobStrategy.PARALLEL: _launch_softcapped_selected_logprob_fwd_parallel,
-}
-
-
-# Autograd state and the public operator interface.
-
-
 class _SoftcappedSelectedLogprobTritonFunction(torch.autograd.Function):
     """Connect validated public inputs and their saved statistics to PyTorch autograd."""
 
@@ -951,11 +596,12 @@ class _SoftcappedSelectedLogprobTritonFunction(torch.autograd.Function):
         ctx,
         logits: torch.Tensor,
         token_ids: torch.Tensor,
-        strategy: SoftcappedLogprobStrategy,
         softcap: float,
+        parallel: bool,
     ) -> torch.Tensor:
-        launch_forward = _FORWARD_LAUNCHERS[strategy]
-        result = launch_forward(logits, token_ids, softcap)
+        result = _launch_softcapped_selected_logprob_fwd(
+            logits, token_ids, softcap, parallel=parallel
+        )
         ctx.save_for_backward(
             result.logits, result.token_ids, result.row_max, result.log_sum_exp_shifted
         )
@@ -975,30 +621,36 @@ class _SoftcappedSelectedLogprobTritonFunction(torch.autograd.Function):
                 log_sum_exp_shifted,
                 ctx.softcap,
             )
-        # Token IDs, the strategy and the scalar softcap have no gradient.
+        # Token IDs, the scalar softcap and the schedule have no gradient.
         return grad_logits, None, None, None
 
 
-class TritonSoftcappedSelectedLogprobOp:
-    """Selected logprob after FP32 softcap, with first-order autograd.
+def _forward(
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
+    *,
+    softcap: float,
+    parallel: bool | None = None,
+) -> torch.Tensor:
+    """Run the validated autograd path. Only benchmarks and tests pin a schedule."""
+    _validate_inputs(logits, token_ids, softcap)
+    if parallel is None:
+        parallel = _use_parallel(*logits.shape)
+    return _SoftcappedSelectedLogprobTritonFunction.apply(
+        logits, token_ids, float(softcap), parallel
+    )
 
-    logits [M, V] must use a supported floating dtype on an accepted GPU; token_ids
-    [M] must be int64 on the same device with values in [0, V). Output is FP32
-    [M], and gradients use the logits dtype. Each forward call requires softcap
-    as a positive scalar within the FP32 exp/sum range for
-    the vocabulary. Autograd saves that call's value for its own backward.
-    forward_impl=None selects by device, dtype, vocabulary width and row count.
-    Explicit SoftcappedLogprobStrategy values bypass strategy selection;
-    ROW_PIPELINED still selects its pipeline depth from input metadata. All strategies
-    reuse the same backward. ROW, ROW_PIPELINED and PARALLEL preserve arithmetic
-    order, outputs, saved statistics and gradients. The row maximum, shifted
-    exponentials, ordered sum, log and final subtraction all use FP32.
+
+class TritonSoftcappedSelectedLogprobOp:
+    """Compute one FP32 selected logprob per row with first-order autograd.
+
+    Pass logits [M, V], int64 token_ids [M] on the same GPU with values in
+    [0, V), and a positive softcap within the FP32 range for this vocabulary.
+    The input shape selects the forward schedule. Both schedules save the same
+    FP32 statistics and return gradients in the logits dtype.
     """
 
     op_class = "logprob"
-
-    def __init__(self, *, forward_impl: SoftcappedLogprobStrategy | None = None):
-        self.forward_impl = forward_impl
 
     def __call__(
         self, logits: torch.Tensor, token_ids: torch.Tensor, *, softcap: float
@@ -1009,18 +661,4 @@ class TritonSoftcappedSelectedLogprobOp:
         self, logits: torch.Tensor, token_ids: torch.Tensor, *, softcap: float
     ) -> torch.Tensor:
         """Compute with this call's softcap and save it for the matching backward."""
-        # Validate before reading [M, V] or querying hardware. No GPU data is
-        # read to choose a strategy, and training/inference use the same rule.
-        _validate_inputs(logits, token_ids, softcap)
-        strategy = self.forward_impl
-        if strategy is None:
-            n_rows, vocab_size = logits.shape
-            strategy = select_softcapped_logprob_strategy(
-                softcapped_logprob_device_key(logits.device),
-                logits.dtype,
-                n_rows,
-                vocab_size,
-            )
-        return _SoftcappedSelectedLogprobTritonFunction.apply(
-            logits, token_ids, strategy, float(softcap)
-        )
+        return _forward(logits, token_ids, softcap=softcap)

@@ -18,6 +18,7 @@ target; they are neither skipped nor marked as expected failures.
 
 import math
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -62,25 +63,22 @@ _GRADIENT_MATH_ATOL = {
         "native_gpu",
         "row",
         "parallel",
-        "row_pipelined",
         "auto",
     )
 )
 def math_impl(request):
-    """Qualify Native independently and check each public Triton strategy too."""
+    """Check Native, automatic dispatch and both internal Triton schedules."""
     if request.param == "native_cpu":
         return NativeSoftcappedSelectedLogprobOp(), "cpu"
     if not torch.cuda.is_available():
         pytest.skip("A CUDA or ROCm GPU is required")
     if request.param == "native_gpu":
         return NativeSoftcappedSelectedLogprobOp(), "cuda"
-    from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        SoftcappedLogprobStrategy,
-        TritonSoftcappedSelectedLogprobOp,
-    )
+    from rl_engine.backends.shared.triton.logprob import softcapped_selected_logprob as core
 
-    strategy = None if request.param == "auto" else SoftcappedLogprobStrategy(request.param)
-    return TritonSoftcappedSelectedLogprobOp(forward_impl=strategy), "cuda"
+    if request.param == "auto":
+        return core.TritonSoftcappedSelectedLogprobOp(), "cuda"
+    return partial(core._forward, parallel=request.param == "parallel"), "cuda"
 
 
 def _fp64_reference(logits, token_ids, upstream, *, softcap):

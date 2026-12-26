@@ -27,6 +27,7 @@ from tests.helpers.softcapped_checks import (
     native_backward,
     triton_backward,
     triton_forward,
+    triton_op,
 )
 
 _VALUE_CHECKS = (
@@ -36,14 +37,13 @@ _VALUE_CHECKS = (
 )
 
 
-@pytest.fixture(params=("pytorch", "triton", "triton_parallel", "triton_row_pipelined"))
+@pytest.fixture(params=("pytorch", "triton", "triton_parallel"))
 def forward_impl(request):
     if request.param == "pytorch":
         return NativeSoftcappedSelectedLogprobOp(), "cpu"
     if not torch.cuda.is_available():
         pytest.skip("A CUDA or ROCm GPU is required")
-    impl = request.param.removeprefix("triton_") if request.param != "triton" else "row"
-    return partial(triton_forward, forward_impl=impl), "cuda"
+    return partial(triton_forward, parallel=request.param == "triton_parallel"), "cuda"
 
 
 def _assert_forward(op, logits, token_ids, *, softcap=30.0, accuracy=True):
@@ -108,14 +108,13 @@ def test_noncontiguous_inputs(forward_impl, dtype):
     _assert_forward(op, logits, token_ids)
 
 
-@pytest.fixture(params=("pytorch", "triton", "triton_parallel", "triton_row_pipelined"))
+@pytest.fixture(params=("pytorch", "triton", "triton_parallel"))
 def backward_impl(request):
     if request.param == "pytorch":
         return native_backward, "cpu"
     if not torch.cuda.is_available():
         pytest.skip("A CUDA or ROCm GPU is required")
-    impl = request.param.removeprefix("triton_") if request.param != "triton" else "row"
-    return partial(triton_backward, forward_impl=impl), "cuda"
+    return partial(triton_backward, parallel=request.param == "triton_parallel"), "cuda"
 
 
 @pytest.mark.parametrize("check", INDEPENDENT_CHECKS)
@@ -563,51 +562,22 @@ def test_softcap_range_depends_on_vocabulary(operator_impl):
 @pytest.mark.parametrize("softcap", SOFTCAPS)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("value", _VALUE_CHECKS)
-def test_configurable_softcap_auto_switch(softcap, dtype, value, monkeypatch, request):
+def test_configurable_softcap_auto_switch(softcap, dtype, value, monkeypatch):
     """Check an automatic strategy switch without mixing accuracy and bitwise failures.
 
     Output accuracy, gradient accuracy and batch-split invariance are separate
     cases. A reference accuracy failure cannot hide the gradient or bitwise
     checks. Invariance compares output, both saved statistics and all gradients.
     """
-    from rl_engine.backends.shared.triton.logprob import softcapped_selected_logprob as config
-    from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        SoftcappedLogprobStrategy,
-        TritonSoftcappedSelectedLogprobOp,
-        select_softcapped_logprob_strategy,
-        softcapped_logprob_device_key,
-    )
+    from rl_engine.backends.shared.triton.logprob import softcapped_selected_logprob as core
 
-    select_softcapped_logprob_strategy.cache_clear()
-    request.addfinalizer(select_softcapped_logprob_strategy.cache_clear)
-    monkeypatch.setattr(
-        config,
-        "FORWARD_STRATEGY_CONFIGS",
-        {
-            config.ForwardConfigKey(
-                device=config._DEFAULT_DEVICE,
-                dtype=dtype,
-                min_rows=1,
-                max_rows=16,
-                min_tiles=32,
-                max_tiles=None,
-            ): SoftcappedLogprobStrategy.PARALLEL,
-        },
-    )
+    # Exercise the schedule switch with 17 rows instead of allocating 4097 rows per cap.
+    monkeypatch.setattr(core, "_use_parallel", lambda rows, vocab: rows <= 16)
     generator = torch.Generator().manual_seed(438)
     logits = (torch.randn((17, 32767), generator=generator) * softcap).to("cuda", dtype)
     ids = torch.arange(17, device="cuda") * 1025
     upstream = torch.randn(17, generator=generator).cuda()
-    device = softcapped_logprob_device_key(logits.device)
-    assert (
-        select_softcapped_logprob_strategy(device, dtype, 17, 32767)
-        == SoftcappedLogprobStrategy.ROW
-    )
-    assert (
-        select_softcapped_logprob_strategy(device, dtype, 16, 32767)
-        == SoftcappedLogprobStrategy.PARALLEL
-    )
-    op = partial(TritonSoftcappedSelectedLogprobOp(), softcap=softcap)
+    op = partial(core.TritonSoftcappedSelectedLogprobOp(), softcap=softcap)
     whole = evaluate_triton_with_statistics(op, logits, ids, upstream)
     output, _, _, gradient = whole
     if value == "output":
@@ -675,32 +645,18 @@ def test_backward_noncontiguous_inputs(backward_impl, dtype):
     assert_backward(op, logits, token_ids, grad_selected_logprob)
 
 
-@pytest.fixture(
-    params=(
-        "pytorch",
-        "triton",
-        "triton_parallel",
-        "triton_row_pipelined",
-        "triton_auto",
-    )
-)
-def operator_impl(request):
+@pytest.fixture(params=("pytorch", "triton_row", "triton_parallel", "triton_auto"))
+def operator_impl(request, monkeypatch):
     if request.param == "pytorch":
         return NativeSoftcappedSelectedLogprobOp(), "cpu"
     if not torch.cuda.is_available():
         pytest.skip("A CUDA or ROCm GPU is required")
-    from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        SoftcappedLogprobStrategy,
-        TritonSoftcappedSelectedLogprobOp,
-    )
+    from rl_engine.backends.shared.triton.logprob import softcapped_selected_logprob as core
 
-    impl = {
-        "triton": SoftcappedLogprobStrategy.ROW,
-        "triton_parallel": SoftcappedLogprobStrategy.PARALLEL,
-        "triton_row_pipelined": SoftcappedLogprobStrategy.ROW_PIPELINED,
-        "triton_auto": None,
-    }[request.param]
-    return TritonSoftcappedSelectedLogprobOp(forward_impl=impl), "cuda"
+    if request.param != "triton_auto":
+        parallel = request.param == "triton_parallel"
+        monkeypatch.setattr(core, "_use_parallel", lambda rows, vocab: parallel)
+    return core.TritonSoftcappedSelectedLogprobOp(), "cuda"
 
 
 @pytest.mark.parametrize("check", INDEPENDENT_CHECKS)
@@ -752,22 +708,17 @@ def test_operator_autograd_and_inference(operator_impl, dtype, layout, check):
 @pytest.mark.parametrize("check", INDEPENDENT_CHECKS)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", ((0, 7), (3, 1025), (2, 262144)))
-@pytest.mark.parametrize("forward_impl", ("row", "parallel", "row_pipelined"))
-def test_triton_saved_shifted_statistics_and_repeated_backward(dtype, shape, forward_impl, check):
+@pytest.mark.parametrize("schedule", ("row", "parallel"))
+def test_triton_saved_shifted_statistics_and_repeated_backward(dtype, shape, schedule, check):
     if not torch.cuda.is_available():
         pytest.skip("A CUDA or ROCm GPU is required")
-    from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        SoftcappedLogprobStrategy,
-        TritonSoftcappedSelectedLogprobOp,
-    )
-
     generator = torch.Generator().manual_seed(424)
     logits = (torch.randn(shape, generator=generator) * 15).to(device="cuda", dtype=dtype)
     logits.requires_grad_(True)
     ids = torch.tensor(
         [0, shape[1] - 1, shape[1] // 2][: shape[0]], device="cuda", dtype=torch.int64
     )
-    op = TritonSoftcappedSelectedLogprobOp(forward_impl=SoftcappedLogprobStrategy(forward_impl))
+    op = triton_op(schedule)
     output = op(logits, ids, softcap=30.0)
     _, _, row_max, log_sum_exp_shifted = output.grad_fn.saved_tensors
     for statistic in (row_max, log_sum_exp_shifted):
@@ -808,67 +759,16 @@ def test_triton_saved_shifted_statistics_and_repeated_backward(dtype, shape, for
 
 @pytest.mark.parametrize("check", INDEPENDENT_CHECKS)
 @pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("vocab", (1, 1025, 2049, 4097, 262144))
-@pytest.mark.parametrize("stages", (2, 3))
-def test_triton_pipeline_matches_its_unhinted_family(dtype, vocab, stages, check):
-    if not torch.cuda.is_available():
-        pytest.skip("A CUDA or ROCm GPU is required")
-    from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        _launch_softcapped_selected_logprob_bwd,
-        _launch_softcapped_selected_logprob_fwd,
-    )
-
-    generator = torch.Generator().manual_seed(430)
-    logits = (torch.randn((5, vocab), generator=generator) * 30).to(device="cuda", dtype=dtype)
-    logits[0].zero_()
-    logits[1].fill_(3000.0)
-    logits[2].fill_(-3000.0)
-    ids = torch.tensor([0, vocab - 1, vocab // 2, vocab - 1, 0], device="cuda")
-    upstream = torch.tensor([1.0, -2.0, 0.0, -0.75, 0.25], device="cuda")
-    expected = _launch_softcapped_selected_logprob_fwd(logits, ids, softcap=30.0)
-    actual = _launch_softcapped_selected_logprob_fwd(
-        logits, ids, softcap=30.0, pipeline_stages=stages
-    )
-    if check == "consistency":
-        assert_bitwise(actual.selected_logprob, expected.selected_logprob)
-        assert_bitwise(actual.row_max, expected.row_max)
-        assert_bitwise(actual.log_sum_exp_shifted, expected.log_sum_exp_shifted)
-    grad_expected = _launch_softcapped_selected_logprob_bwd(
-        logits, ids, upstream, expected.row_max, expected.log_sum_exp_shifted, softcap=30.0
-    )
-    grad_actual = _launch_softcapped_selected_logprob_bwd(
-        logits, ids, upstream, actual.row_max, actual.log_sum_exp_shifted, softcap=30.0
-    )
-    if check == "consistency":
-        assert_bitwise(grad_actual, grad_expected)
-    else:
-        assert_fp32_accuracy(
-            actual.selected_logprob, fp32_reference(logits, ids), "forward_accuracy"
-        )
-        assert_fp32_accuracy(
-            grad_actual,
-            fp32_backward_reference(logits, ids, upstream),
-            "gradient_accuracy",
-        )
-
-
-@pytest.mark.parametrize("check", INDEPENDENT_CHECKS)
-@pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("softcap", (0.125, 30.0, 50.0, 64.0, 70.0))
 def test_shifted_maxima_tails_and_signed_zero_preserve_all_strategy_bits(dtype, softcap, check):
     """Exercise negative maxima, tied maxima, signed zeros and a maximum in a tail.
 
     Validate outputs and all input gradients against Native FP32, then require
     exact agreement of outputs, both saved statistics and gradients across
-    every public strategy and AUTO. Uniform rows also have a known logprob.
+    both schedules and automatic dispatch. Uniform rows also have a known logprob.
     """
     if not torch.cuda.is_available():
         pytest.skip("A CUDA or ROCm GPU is required")
-    from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        SoftcappedLogprobStrategy,
-        TritonSoftcappedSelectedLogprobOp,
-    )
-
     vocab = 3073
     logits = torch.full((6, vocab), -3000.0, device="cuda", dtype=dtype)
     logits[1].fill_(3000.0)
@@ -887,8 +787,8 @@ def test_shifted_maxima_tails_and_signed_zero_preserve_all_strategy_bits(dtype, 
         expected_max = (softcap * torch.tanh(torch.div(logits.float(), divisor))).amax(dim=-1)
         expected_uniform = torch.full((3,), -math.log(vocab), device="cuda", dtype=torch.float32)
     reference = None
-    for strategy in (*SoftcappedLogprobStrategy, None):
-        op = partial(TritonSoftcappedSelectedLogprobOp(forward_impl=strategy), softcap=softcap)
+    for schedule in ("row", "parallel", "auto"):
+        op = partial(triton_op(schedule), softcap=softcap)
         actual = evaluate_triton_with_statistics(op, logits, ids, upstream)
         output, row_max, log_sum, gradient = actual
         if check == "accuracy":
@@ -908,37 +808,6 @@ def test_shifted_maxima_tails_and_signed_zero_preserve_all_strategy_bits(dtype, 
             for context in (torch.no_grad(), torch.inference_mode()):
                 with context:
                     assert_bitwise(op(logits, ids), output)
-
-
-@pytest.mark.softcap_accuracy
-def test_triton_explicit_row_and_parallel_bypass_device_lookup_and_auto_validates_first(
-    monkeypatch,
-):
-    if not torch.cuda.is_available():
-        pytest.skip("A CUDA or ROCm GPU is required")
-    from rl_engine.backends.shared.triton.logprob import softcapped_selected_logprob as module
-    from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        SoftcappedLogprobStrategy,
-    )
-
-    def unexpected_lookup(device):
-        pytest.fail("Explicit ROW/PARALLEL and invalid inputs must not query hardware")
-
-    monkeypatch.setattr(module, "softcapped_logprob_device_key", unexpected_lookup)
-    logits = torch.zeros((1, 1025), device="cuda")
-    ids = torch.tensor([1024], device="cuda")
-    outputs = [
-        module.TritonSoftcappedSelectedLogprobOp(forward_impl=choice)(logits, ids, softcap=30.0)
-        for choice in (SoftcappedLogprobStrategy.ROW, SoftcappedLogprobStrategy.PARALLEL)
-    ]
-    for output in outputs[1:]:
-        assert_bitwise(output, outputs[0])
-    with pytest.raises(ValueError, match="shape"):
-        module.TritonSoftcappedSelectedLogprobOp()(logits[0], ids, softcap=30.0)
-    with pytest.raises(TypeError, match="int64"):
-        module.TritonSoftcappedSelectedLogprobOp()(logits, ids.float(), softcap=30.0)
-    with pytest.raises(ValueError, match="softcap"):
-        module.TritonSoftcappedSelectedLogprobOp()(logits, ids, softcap=0.0)
 
 
 @pytest.mark.softcap_accuracy
