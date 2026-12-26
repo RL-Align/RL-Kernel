@@ -195,7 +195,7 @@ def test_named_controls_fail(monkeypatch: pytest.MonkeyPatch, control: str) -> N
 @needs_cuda
 def test_sample_alone_equals_sample_in_batch() -> None:
     # 105 tokens per sample: samples 1 to 3 do not start at a multiple of 64 rows.
-    c, w, b, dy, _ = _inputs("three_axes", batch=4)
+    c, w, b, dy, tokens = _inputs("three_axes", batch=4)
     seq_len = dy.shape[1]
     y, dx, _, _ = _run(wvc.wan_vace_condition_embed, c, w, b, dy, seq_len)
     for i in range(4):
@@ -204,10 +204,11 @@ def test_sample_alone_equals_sample_in_batch() -> None:
         assert _same_bits(y[one], y_one) and _same_bits(dx[one], dx_one), i
         assert all(not torch.equal(y[i], y[j]) for j in range(i)), i
 
-    # Flip the sign bit of the largest value of sample 1, in the condition and in dY.
+    # Flip the sign bit of the largest value of sample 1, in the condition and in dY. A flip in
+    # the padded part of dY would change nothing.
     c_flip, dy_flip = c.clone(), dy.clone()
-    for t in (c_flip, dy_flip):
-        flat = t[1].view(-1)
+    for t in (c_flip[1], dy_flip[1, :tokens]):
+        flat = t.view(-1)
         flat[flat.float().abs().argmax()] *= -1
     y_flip, dx_flip, _, _ = _run(wvc.wan_vace_condition_embed, c_flip, w, b, dy_flip, seq_len)
     for i in range(4):
