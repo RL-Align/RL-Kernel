@@ -60,3 +60,12 @@ def test_8x_plan_refuses_tp2_and_colocate(tmp_path):
         _plan(tmp_path, "--override", '{"tp": 2}')
     with pytest.raises(launch.LaunchError, match="colocate"):
         _plan(tmp_path, "--override", '{"topology": "colocate"}')
+
+
+@pytest.mark.parametrize("sm100, control, expected", [(True, None, True), (True, "nc-b", False), (False, None, False)])
+def test_only_a_strict_server_on_an_sm100_build_drops_the_flashinfer_autotune(
+    monkeypatch, tmp_path, sm100, control, expected
+):
+    monkeypatch.setattr(launch, "sm100_build", lambda: sm100)
+    argv = _plan(tmp_path, *(["--control", control] if control else []))["argv"]
+    assert ("--sglang-disable-flashinfer-autotune" in argv) is expected

@@ -73,7 +73,9 @@ cd <tree> && CXX=~/rlk-muse/envs/miles-env/cxx20-wrap/g++ TORCH_CUDA_ARCH_LIST=9
 ```
 
   On B200 the switches are `TORCH_CUDA_ARCH_LIST=10.0 KERNEL_ALIGN_SM100=1` instead (sm_100a only; the SM90 switches
-  must be unset). The kernels then follow [`seg8_fp32_sm100.v1`](../../../contracts/seg8-fp32-sm100.md).
+  must be unset). The kernels then follow [`seg8_fp32_sm100.v1`](../../../contracts/seg8-fp32-sm100.md). On such a build
+  the launcher adds `--sglang-disable-flashinfer-autotune` to the strict server, and the server refuses to start without
+  it.
 
   On the 2x box this goes through `gpu_run.sh any1 1800`, since builds are exempt from the lock.
 - Never use `python -I` together with `PYTHONPATH` (plan item 15). Use `-s`.
