@@ -389,6 +389,23 @@ def test_manifest_is_complete(dataset):
                     fixtures.CaseManifest.from_json(json.dumps(whole))
 
 
+def test_trace_has_eight_steps_in_order(dataset):
+    whole = json.loads(dataset[2][17].to_json())
+    steps = whole["trace"]["steps"]
+    early = {**steps[3], "adapter": "opsd"}
+    for wrong, message in (
+        (steps[:7], "expected eight AI2V steps"),
+        ([*steps, steps[7]], "expected eight AI2V steps"),
+        ([*steps[:2], steps[3], steps[2], *steps[4:]], "expected step 2 with dmd"),
+        ([*steps[:3], early, *steps[4:]], "expected step 3 with dmd"),
+    ):
+        whole["trace"]["steps"] = wrong
+        with refused(message):
+            fixtures.CaseManifest.from_json(json.dumps(whole))
+    whole["trace"]["steps"] = steps
+    assert fixtures.CaseManifest.from_json(json.dumps(whole)) == dataset[2][17]
+
+
 def test_runs_must_agree(dataset):
     manifest = dataset[2][17]
     runs, depth = manifest.runs, manifest.case.depth
