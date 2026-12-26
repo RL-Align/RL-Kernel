@@ -3,7 +3,9 @@
 
 import importlib.util
 import os
+import subprocess
 import sysconfig
+import time
 import warnings
 from distutils.errors import CompileError
 from distutils.spawn import find_executable
@@ -493,8 +495,45 @@ def _ascend_extensions():
     return [Extension(name="rl_engine._C_npu", sources=sources, language="asc")]
 
 
+def _compile_ascend_objects(commands: list[tuple[str, list[str]]]) -> None:
+    """Compile independent objects, leaving the link order to the caller."""
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+    raw = os.environ.get("MAX_JOBS", "1").strip()
+    if not raw.isdecimal() or int(raw) < 1:
+        raise ValueError(f"MAX_JOBS must be a positive integer, got {raw!r}")
+    total = len(commands)
+    jobs = min(int(raw), total)
+    print(f"[Ascend] Compiling {total} sources (jobs={jobs})", flush=True)
+
+    def compile_one(src, cmd):
+        start = time.monotonic()
+        try:
+            subprocess.check_call(cmd)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise CompileError(f"bisheng failed for {src}: {exc}") from exc
+        return time.monotonic() - start
+
+    # Submit at most one wave ahead so a failure leaves no long queue to drain.
+    pending = {}
+    submitted = completed = 0
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        while completed < total:
+            while submitted < total and len(pending) < jobs:
+                src, cmd = commands[submitted]
+                submitted += 1
+                print(f"[Ascend] Compiling {src}", flush=True)
+                pending[pool.submit(compile_one, src, cmd)] = src
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                src = pending.pop(future)
+                elapsed = future.result()
+                completed += 1
+                print(f"[Ascend] [{completed}/{total}] {src} ({elapsed:.1f}s)", flush=True)
+
+
 def _bisheng_compile_cmd(ext, ext_fullpath):
-    """Single-command bisheng build for an Ascend C extension (see op-plugin example)."""
+    """Compile mixed sources if needed and return the final bisheng command."""
     import torch
     import torch.utils.cpp_extension as cpp_extension
     import torch_npu
@@ -529,14 +568,14 @@ def _bisheng_compile_cmd(ext, ext_fullpath):
         # Mixed extension (C++ pybind host + .asc kernels): the -x asc driver
         # cannot compile C++, so compile each source to an object and link them
         # in a second step.
-        import subprocess
         import tempfile
 
         build_temp = tempfile.mkdtemp(prefix="rl_kernel_ascend_")
         objects = []
-        for src in ext.sources:
+        commands = []
+        for index, src in enumerate(ext.sources):
             src = str(src)
-            obj = os.path.join(build_temp, Path(src).name + ".o")
+            obj = os.path.join(build_temp, f"{index}_{Path(src).name}.o")
             src_cmd = [
                 "bisheng",
                 "-std=c++17",
@@ -550,8 +589,10 @@ def _bisheng_compile_cmd(ext, ext_fullpath):
                 src_cmd += ["-x", "asc", f"--npu-arch={soc}"]
             src_cmd += [f"-I{d}" for d in include_dirs if d]
             src_cmd += [src, "-o", obj]
-            subprocess.check_call(src_cmd)
+            commands.append((src, src_cmd))
             objects.append(obj)
+        _compile_ascend_objects(commands)
+        print(f"[Ascend] Linking {ext.name}", flush=True)
         cmd = [
             "bisheng",
             "-shared",
@@ -610,7 +651,10 @@ def get_cmdclass():
             ext_fullpath = self.get_ext_fullpath(ext.name)
             os.makedirs(os.path.dirname(ext_fullpath), exist_ok=True)
             try:
+                start = time.monotonic()
                 self.spawn(_bisheng_compile_cmd(ext, ext_fullpath))
+                elapsed = time.monotonic() - start
+                print(f"[Ascend] Built {ext.name} in {elapsed:.1f}s", flush=True)
             except Exception as e:
                 raise CompileError(str(e)) from e
 

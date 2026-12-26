@@ -55,6 +55,7 @@ nav:
       - operators/dsv4-model.md
       - operators/dsv4-logprob.md
       - operators/final-logit-softcap.md
+      - operators/ordered-reduction.md
       - operators/dsv4-expert-training.md
       - operators/learned-route.md
       - operators/router-training.md

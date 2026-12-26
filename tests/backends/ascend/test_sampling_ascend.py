@@ -313,7 +313,7 @@ class TestDeterminismAndInvariance:
         ):
             assert torch.equal(lp, old_lp)
 
-        monkeypatch.setattr(vllm_ops, "_require_nvidia_cuda", lambda *_: None)
+        monkeypatch.setattr(vllm_ops, "_require_logp_accelerator", lambda *_: "cuda")
         monkeypatch.setattr(torch.version, "hip", None)
         ctx = SimpleNamespace(
             hidden=torch.zeros(1, 2),
