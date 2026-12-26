@@ -73,14 +73,164 @@ jobs:
           esac
           echo "configured=true" >> "$GITHUB_OUTPUT"
 
+      # A diff larger than the model context and token budget can only be
+      # reviewed partially. Ask the author to split such PRs instead of
+      # spending the budget on an unreliable review. PRs carrying a skip label
+      # (type: refactor by default) are large by nature: skip OCR and leave
+      # them to maintainers. Labels can only be applied by users with triage
+      # access, so fork authors cannot opt out themselves. Only GitHub API
+      # metadata is read; no PR content is checked out or executed.
+      - name: Check PR size
+        id: size
+        if: steps.config.outputs.configured == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          OCR_MAX_CHANGED_LINES: ${{ vars.OCR_MAX_CHANGED_LINES }}
+          OCR_OVERSIZE_SKIP_LABELS: ${{ vars.OCR_OVERSIZE_SKIP_LABELS }}
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const marker = '<!-- ocr-pr-size-gate -->';
+            const reminderMarker = '<!-- ocr-maintainer-review-reminder -->';
+            // Defaults apply when the repository variables are unset.
+            const rawLimit = (process.env.OCR_MAX_CHANGED_LINES || '20000').trim();
+            if (!/^[0-9]+$/.test(rawLimit)) {
+              core.setFailed('OCR_MAX_CHANGED_LINES must be a base-10 integer >= 0 (0 disables the size check).');
+              return;
+            }
+            const limit = Number(rawLimit);
+            const skipLabels = (process.env.OCR_OVERSIZE_SKIP_LABELS || 'type: refactor')
+              .split(',')
+              .map((name) => name.trim())
+              .filter(Boolean);
+            const { owner, repo } = context.repo;
+            const number = context.payload.pull_request.number;
+            // Match bot comments on the leading marker only: other bot comments
+            // (e.g. the OCR summary) may quote PR content containing a marker.
+            const isBot = (comment) => comment.user?.login === 'github-actions[bot]';
+            const listComments = () => github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: number,
+              per_page: 100,
+            });
+            // OCR will not review this head: drop the "review completed"
+            // reminder left by an earlier head. Best effort, never blocks.
+            const dropReminder = async (comments) => {
+              try {
+                const reminder = (comments ?? (await listComments())).find((comment) =>
+                  isBot(comment) && comment.body?.startsWith(reminderMarker));
+                if (reminder) {
+                  await github.rest.issues.deleteComment({ owner, repo, comment_id: reminder.id });
+                }
+              } catch (error) {
+                core.warning(`Could not remove the review-completed reminder: ${error.message}`);
+              }
+            };
+            // Read fresh metadata: a re-run reuses the original event payload,
+            // but should see labels a maintainer added afterwards.
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            // OCR must review exactly the head and base measured here. The
+            // action otherwise takes them from the event payload, which is
+            // stale on a re-run and would let an oversized older head through.
+            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('base_ref', pr.base.ref);
+            const eventHead = context.payload.pull_request.head?.sha;
+            if (eventHead && eventHead !== pr.head.sha) {
+              core.info(`Event head ${eventHead} is stale; checking and reviewing current head ${pr.head.sha}.`);
+            }
+            // A re-run reuses the event's draft flag; the PR may have been
+            // converted to draft since. Never call the provider for a draft.
+            if (pr.draft) {
+              core.setOutput('decision', 'draft');
+              core.notice('OCR review skipped: the pull request is currently a draft.');
+              await dropReminder();
+              return;
+            }
+            // Fail closed: unknown size must not be treated as an empty diff.
+            if (!Number.isInteger(pr.additions) || !Number.isInteger(pr.deletions)) {
+              core.setFailed('GitHub API did not report PR diff statistics; cannot enforce OCR_MAX_CHANGED_LINES.');
+              await dropReminder();
+              return;
+            }
+            const additions = pr.additions;
+            const deletions = pr.deletions;
+            const files = pr.changed_files ?? 0;
+            const changed = additions + deletions;
+            const skipLabel = (pr.labels || [])
+              .map((label) => label.name)
+              .find((name) => skipLabels.some((skip) => skip.toLowerCase() === name.toLowerCase()));
+            const oversized = limit > 0 && changed > limit;
+            const decision = !oversized ? 'review' : skipLabel ? 'skip' : 'split';
+            core.setOutput('decision', decision);
+            core.setOutput('changed_lines', String(changed));
+
+            const fmt = (n) => n.toLocaleString('en-US');
+            const size = `${fmt(changed)} changed lines (+${fmt(additions)} / -${fmt(deletions)} in ${fmt(files)} files)`;
+            const limitText = limit > 0 ? `${fmt(limit)} changed lines` : 'disabled';
+            core.info(`PR #${number}: ${size}; limit ${limitText}; decision ${decision}${skipLabel ? ` (label: ${skipLabel})` : ''}.`);
+
+            let body = null;
+            if (decision === 'split') {
+              const labelHint = skipLabels.length
+                ? `If this is a refactor that cannot reasonably be split, ask a maintainer to add the \`${skipLabels[0]}\` label and re-run this check; oversized refactor PRs skip OCR and go directly to maintainer review.`
+                : '';
+              body = [
+                marker,
+                `@${pr.user.login} This PR has ${size}, which exceeds the automated OCR review limit of ${fmt(limit)} changed lines. A diff this large does not fit the review model's context and token budget, so OCR could only review part of it. **OCR review was not run.**`,
+                '',
+                'Please split it into smaller PRs that can be reviewed independently, each within the limit. For example, separate mechanical moves or renames, generated or vendored files, and functional changes, or submit a stack of dependent PRs. OCR reviews a PR automatically once it is within the limit.',
+                '',
+                labelHint,
+              ].join('\n').trimEnd();
+              core.warning(`OCR review skipped: ${size} exceeds the limit of ${fmt(limit)}. The author was asked to split the PR.`);
+            } else if (decision === 'skip') {
+              body = [
+                marker,
+                `This PR has ${size}, above the automated OCR review limit of ${fmt(limit)} changed lines, and carries the \`${skipLabel}\` label. **OCR review was skipped**; maintainers will review it manually.`,
+              ].join('\n');
+              core.notice(`OCR review skipped: oversized PR labeled "${skipLabel}".`);
+            }
+
+            if (body) {
+              await core.summary
+                .addRaw(body.replace(marker, '').trim())
+                .write();
+            }
+
+            // Comment upkeep must not block the review decision above.
+            let comments = null;
+            try {
+              comments = await listComments();
+              const previous = comments.find((comment) =>
+                isBot(comment) && comment.body?.startsWith(marker));
+              if (body && previous) {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: previous.id, body });
+              } else if (body) {
+                await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+              } else if (previous) {
+                // The PR is now within the limit (split or limit raised).
+                await github.rest.issues.deleteComment({ owner, repo, comment_id: previous.id });
+              }
+            } catch (error) {
+              core.warning(`Could not update the PR size comment: ${error.message}`);
+            }
+            // After the size comment, so a failed cleanup cannot suppress it.
+            if (body) {
+              await dropReminder(comments);
+            }
+
       # The action checks out the trusted base and reads the PR head from Git
       # objects. Do not add a PR-head checkout, build, install, or test step here.
       # Pin both the action and its separately installed CLI.
       - name: Review PR changes
-        if: steps.config.outputs.configured == 'true'
+        if: steps.config.outputs.configured == 'true' && steps.size.outputs.decision == 'review'
         uses: alibaba/open-code-review@375f64cd6f67a48a135da83cfcf59c52669a09cb
         with:
           ocr_version: '1.13.3'
+          # Review the head and base the size check measured (fresh API data).
+          head_sha: ${{ steps.size.outputs.head_sha }}
+          base_ref: ${{ steps.size.outputs.base_ref }}
           llm_url: ${{ secrets.OCR_LLM_URL }}
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           llm_model: ${{ vars.OCR_LLM_MODEL }}
@@ -123,7 +273,9 @@ jobs:
             docs/contributing/contributor-guide.md for repository boundaries.
 
       - name: Remind contributor before maintainer review
-        if: steps.config.outputs.configured == 'true' && success()
+        if: >-
+          steps.config.outputs.configured == 'true' &&
+          steps.size.outputs.decision == 'review' && success()
         continue-on-error: true
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
@@ -144,7 +296,7 @@ jobs:
               per_page: 100,
             });
             const previous = comments.find((comment) =>
-              comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker));
+              comment.user?.login === 'github-actions[bot]' && comment.body?.startsWith(marker));
             if (previous) {
               await github.rest.issues.updateComment({
                 owner: context.repo.owner,

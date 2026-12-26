@@ -24,6 +24,35 @@ The reminder asks that contributor to address automated review findings before
 maintainers begin manual review; it is resolved per PR and is never hard-coded to
 one account.
 
+## PR size limit
+
+Before calling the model, the workflow reads the PR's changed-line count
+(additions plus deletions, as reported by GitHub) from the API. A diff larger than
+`OCR_MAX_CHANGED_LINES` (default 20,000) does not fit the model's context and token
+budget, so OCR could only review part of it:
+
+- **Ordinary PR over the limit.** OCR is not run. The workflow posts one comment
+  mentioning the author and asking them to split the PR into smaller PRs that can
+  be reviewed independently, each within the limit. The maintainer review reminder
+  is not posted, and a reminder left by an earlier in-limit head is deleted. The
+  comment is updated on later pushes and deleted once the PR is
+  within the limit, at which point OCR reviews it normally.
+- **Refactor PR over the limit.** If the PR carries one of the
+  `OCR_OVERSIZE_SKIP_LABELS` labels (default `type: refactor`), OCR is skipped
+  without asking for a split, and the comment states that maintainers review it
+  manually. Refactor PRs within the limit are still reviewed.
+
+Only users with triage access can apply labels, so the skip is a maintainer
+decision. Adding or removing a label does not start a run; after labeling an
+oversized PR, re-run the OCR job from the Actions UI or push a commit. The check
+reads the current labels, size, head and base from the API rather than the original
+event payload, and OCR reviews that same head against that base, so a re-run
+cannot review an older head than the one it measured. A PR that is a draft at
+that point is skipped, even when the run was started while it was ready. If the API
+does not report the changed-line count, the job fails rather than assuming the PR
+is small. Skipping OCR does not imply the PR passed review, and the job does not
+fail when it skips.
+
 ## Maintainer setup
 
 Merge `.github/workflows/ocr-review.yml`, `.opencodereview/rule.json` and this guide
@@ -37,6 +66,8 @@ configure these values in the upstream repository, not a contributor's fork:
 | Variable | `OCR_LLM_MODEL` | The model identifier supported by that endpoint |
 | Variable | `OCR_LLM_USE_ANTHROPIC` | `true` for Anthropic messages; `false` for OpenAI-compatible chat completions (default) |
 | Variable, optional | `OCR_REVIEW_ENABLED` | Set to `false` to disable the job; any other value leaves it enabled |
+| Variable, optional | `OCR_MAX_CHANGED_LINES` | Changed-line limit (additions + deletions) above which OCR is not run; default `20000`, `0` disables the limit |
+| Variable, optional | `OCR_OVERSIZE_SKIP_LABELS` | Comma-separated labels that let an oversized PR skip OCR without a split request; default `type: refactor` |
 
 The workflow sends OpenCode Go chat completions a fixed body,
 `{"reasoning_effort":"low"}`, and the header
