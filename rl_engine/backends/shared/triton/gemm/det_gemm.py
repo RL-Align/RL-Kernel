@@ -730,8 +730,8 @@ if _TRITON_AVAILABLE:
                 a = a.to(tl.float32)
                 b = b.to(tl.float32)
             acc += tl.dot(a, b, allow_tf32=False)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+            a_ptrs += tl.full((), BLOCK_K, tl.int64) * stride_ak
+            b_ptrs += tl.full((), BLOCK_K, tl.int64) * stride_bk
         c = acc.to(c_ptr.dtype.element_ty)
         c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)

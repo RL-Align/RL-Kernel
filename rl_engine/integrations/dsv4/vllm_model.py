@@ -127,6 +127,7 @@ ENV_TEST_LORA = "RL_KERNEL_DSV4_TEST_LORA"
 ENV_NON_BI = "RL_KERNEL_DSV4_NON_BI"
 ENV_EP_STATIC = "RL_KERNEL_DSV4_EP_STATIC_TOKENS"
 ENV_LORA = "RL_KERNEL_DSV4_LORA"
+ENV_LORA_CACHE = "RL_KERNEL_DSV4_LORA_CACHE"
 
 
 def batch_invariant() -> bool:
@@ -451,18 +452,10 @@ def add_lora(module: nn.Module, slices: list[tuple[str, int, int]]) -> None:
         from rl_engine.models.deepseek_v4.lora import lora_apply
 
         y = out[0] if isinstance(out, tuple) else out
-        parts, last = [], 0
-        for target, lo, hi in slices:
-            ad = module.rlk_adapters.get(target)
-            if ad is None:
-                continue
-            parts += [y[:, last:lo], lora_apply(y[:, lo:hi], x, ad)]
-            last = hi
-        if last == 0:
+        result = lora_apply(y, x, module.rlk_adapters, slices=slices)
+        if result is y:
             return out
-        parts.append(y[:, last:])
-        y = torch.cat([p for p in parts if p.shape[1]], dim=1)
-        return (y, *out[1:]) if isinstance(out, tuple) else y
+        return (result, *out[1:]) if isinstance(out, tuple) else result
 
     module.forward = forward
 
@@ -489,7 +482,7 @@ def _lora_list(adapters: list[tuple[dict, MoeLora | None]]) -> list:
     """Every ``LoraAdapter`` of a per-layer adapter list, in a fixed order."""
     out = []
     for attn, moe in adapters:
-        out += [attn[k] for k in sorted(attn)]
+        out += [attn[k] for k in sorted(attn) if attn[k] is not None]
         out += [ad for _, ad in moe.adapters()] if moe is not None else []
     return out
 
@@ -501,7 +494,10 @@ def _same_lora_layout(
 
     def names(adapters):
         return [
-            (sorted(attn), [n for n, _ in moe.adapters()] if moe is not None else None)
+            (
+                sorted(k for k, ad in attn.items() if ad is not None),
+                [n for n, _ in moe.adapters()] if moe is not None else None,
+            )
             for attn, moe in adapters
         ]
 
@@ -776,12 +772,23 @@ class RlkDeepseekV4Model(vm.DeepseekV4Model):
                 for old, new in zip(_lora_list(cur), _lora_list(adapters)):
                     old.a.copy_(new.a)
                     old.b.copy_(new.b)
+            if getattr(self, "rlk_padded_lora", False):
+                # IPC synchronization boundary. Publish after every strided B copy.
+                torch.cuda.current_stream(self.hc_head_fn.device).synchronize()
             return
         if getattr(self, "rlk_lora_reserved", False):
             raise ValueError(
                 f"the adapters differ from the ones {ENV_LORA} reserved (targets, shapes or "
                 "alpha), with which the CUDA graphs were captured"
             )
+        padded = os.environ.get(ENV_LORA_CACHE) == "1"
+        if padded:
+            from rl_engine.models.deepseek_v4.lora import prepare_rollout_adapters
+
+            prepare_rollout_adapters(adapters)
+            # First install and layout changes may also run on a separate stream.
+            torch.cuda.current_stream(self.hc_head_fn.device).synchronize()
+        self.rlk_padded_lora = padded
         self.rlk_lora = adapters
         for layer, (attn_lora, moe_lora) in zip(self.rlk_layers(), adapters):
             attn = layer.attn
