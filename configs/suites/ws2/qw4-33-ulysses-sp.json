@@ -1,0 +1,65 @@
+{
+  "schema_version": "ws2_suite/v1",
+  "suite_id": "qw4-33-ulysses-sp",
+  "claim_scope": [
+    "CPU/Gloo Ulysses exchange byte preservation",
+    "in-process simulated SP1-equivalence harness (QSA dense causal stand-in; GDN recurrence proxy)"
+  ],
+  "hardware_gates": {
+    "cpu": "required",
+    "cuda_nccl": "hardware_gated"
+  },
+  "pytest_targets": [
+    "tests/distributed/collectives/test_ulysses_sp.py",
+    "tests/distributed/transports/test_ulysses_sp_transport.py",
+    "tests/models/qwen4/test_ulysses_sp_layout.py",
+    "tests/validation/common/test_tensor_comparison.py",
+    "tests/validation/distributed/test_qwen4_ulysses_sp.py"
+  ],
+  "cases": [
+    {
+      "name": "qsa_sp1",
+      "runner": "run_qwen4_qsa_sp_equivalence",
+      "kwargs": {
+        "sp_size": 1,
+        "document_lengths": [2, 2],
+        "activation_dtype": "float32",
+        "seed": 34
+      }
+    },
+    {
+      "name": "qsa_sp2",
+      "runner": "run_qwen4_qsa_sp_equivalence",
+      "kwargs": {
+        "sp_size": 2,
+        "shard_lengths": [2, 2],
+        "document_lengths": [2, 2],
+        "activation_dtype": "float32",
+        "seed": 34
+      }
+    },
+    {
+      "name": "gdn_sp1",
+      "runner": "run_qwen4_gdn_sp_equivalence",
+      "kwargs": {
+        "sp_size": 1,
+        "sequence_lengths": [1, 1],
+        "activation_dtype": "float32",
+        "state_dtype": "float32",
+        "seed": 33
+      }
+    },
+    {
+      "name": "gdn_sp2",
+      "runner": "run_qwen4_gdn_sp_equivalence",
+      "kwargs": {
+        "sp_size": 2,
+        "shard_lengths": [1, 1],
+        "sequence_lengths": [1, 1],
+        "activation_dtype": "float32",
+        "state_dtype": "float32",
+        "seed": 33
+      }
+    }
+  ]
+}

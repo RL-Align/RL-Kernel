@@ -739,3 +739,34 @@ def test_projection_contract_rejects_split_k_and_wrong_collective_identity():
 def test_sharding_rejects_out_of_range_sp_rank():
     with pytest.raises(AttentionContractError, match="sp_rank=2"):
         _sharding(sp_rank=2, sp_world_size=2)
+
+
+def test_ulysses_head_and_zero_token_sharding_cannot_be_represented():
+    values = {
+        "tp_rank": 0,
+        "tp_world_size": 1,
+        "cp_rank": 0,
+        "cp_world_size": 1,
+        "global_q_heads": 16,
+        "global_kv_heads": 2,
+        "local_q_head_start": 0,
+        "local_q_heads": 8,
+        "local_kv_head_start": 0,
+        "local_kv_heads": 1,
+        "global_sequence_length": 4,
+        "local_sequence_length": 4,
+        "global_block_indices": (0,),
+        "global_block_token_starts": (0,),
+        "local_block_offsets": (0, 4),
+    }
+    with pytest.raises(AttentionContractError):
+        ShardingSpec(**values)
+    zero = dict(values)
+    zero.update(
+        local_q_heads=16,
+        local_kv_heads=2,
+        local_sequence_length=0,
+        local_block_offsets=(0, 0),
+    )
+    with pytest.raises(AttentionContractError):
+        ShardingSpec(**zero)
