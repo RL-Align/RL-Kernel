@@ -1,0 +1,122 @@
+diff --git a/verl/trainer/ppo/v1/agent_loop_tq.py b/verl/trainer/ppo/v1/agent_loop_tq.py
+--- a/verl/trainer/ppo/v1/agent_loop_tq.py
++++ b/verl/trainer/ppo/v1/agent_loop_tq.py
+@@ -205,4 +205,21 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
+ 
++    async def _run_agent_loop(self, sampling_params, trajectory, **kwargs):
++        v1 = self.config.trainer.v1
++        if trajectory["validate"] or v1.get("qw4_68") is None:
++            return await super()._run_agent_loop(sampling_params, trajectory, **kwargs)
++        if v1["trainer_mode"] != "colocate_async":
++            raise ValueError("QW4-68 requires the colocate_async trainer")
++        from rl_engine.integrations.engines.rollout.qwen4_async import ResponseTrace
++        from verl.workers.rollout.llm_server import qw4_68_trace
++
++        # Both pins use uid_session_index. Check it against the actual queue key before writing.
++        key = f"{kwargs['uid']}_{kwargs['session_id']}_0"
++        token = qw4_68_trace.set(ResponseTrace(key))
++        try:
++            return await super()._run_agent_loop(sampling_params, trajectory, **kwargs)
++        finally:
++            qw4_68_trace.reset(token)
++
+     async def _agent_loop_postprocess(
+         self, output: AgentLoopOutput | list[AgentLoopOutput], validate, **kwargs
+     ) -> None:
+@@ -213,6 +230,14 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
+             logger.warning(f"Empty output for prompt {uid}_{session_id}")
+             return
+ 
++        from verl.workers.rollout.llm_server import qw4_68_trace
++
++        policy_trace = qw4_68_trace.get()
++        if policy_trace is not None:
++            # Exclude any scoring and teacher RPCs from generation provenance.
++            qw4_68_trace.set(None)
++            if len(outputs) != 1:
++                raise ValueError("QW4-68 requires one response per session")
+         await self._compute_score(outputs, kwargs=kwargs)
+ 
+         final_output = outputs[-1]
+@@ -271,6 +296,11 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
+                 }
+             )
+ 
++        if policy_trace is not None:
++            from rl_engine.integrations.orchestrators.verl.qwen4_async import attach_policy_versions
++
++            attach_policy_versions(policy_trace, keys[0], fields[0], tags[0])
++
+         await tq.async_kv_batch_put(
+             keys=keys,
+             fields=list_of_dict_to_tensordict(fields),
+diff --git a/verl/trainer/ppo/v1/trainer_colocate_async.py b/verl/trainer/ppo/v1/trainer_colocate_async.py
+--- a/verl/trainer/ppo/v1/trainer_colocate_async.py
++++ b/verl/trainer/ppo/v1/trainer_colocate_async.py
+@@ -29,5 +29,30 @@ class PPOTrainerColocateAsync(PPOTrainer):
+ 
+     def on_init_end(self):
++        self.qw4_68 = None
++        settings = self.config.trainer.v1.get("qw4_68")
++        if settings is not None:
++            import torch
++
++            from rl_engine.contracts import qwen4_trainer_mode  # noqa: F401 (require QW4-38 at startup)
++            from rl_engine.integrations.orchestrators.verl.qwen4_async import AsyncTrainerProfile
++
++            if self.config.trainer.device != "cuda" or torch.version.hip is not None:
++                raise ValueError("This QW4-68 adapter targets CUDA")
++            self.qw4_68 = AsyncTrainerProfile(self.config.trainer.v1, self.parameter_sync_step)
+         # update weights after loading checkpoint
+-        self.checkpoint_manager.update_weights(self.global_steps)
++        self._publish_weights()
++
++    def _publish_weights(self):
++        if self.qw4_68 is None:
++            self.checkpoint_manager.update_weights(self.global_steps)
++        else:
++            self.qw4_68.publish(self.checkpoint_manager, self.global_steps)
++
++    def _compute_old_log_prob(self, batch, metrics):
++        if self.qw4_68 is not None:
++            import transfer_queue as tq
++
++            # The actor has completed the previous step. No update has run for this step.
++            self.qw4_68.before_scoring(tq, batch, self.global_steps - 1, metrics)
++        return super()._compute_old_log_prob(batch, metrics)
+ 
+@@ -34,7 +59,7 @@ class PPOTrainerColocateAsync(PPOTrainer):
+     def on_step_end(self):
+         with marked_timer("update_weights", self.timing_raw, color="red"):
+             # wake up all replicas to update weights
+-            self.checkpoint_manager.update_weights(self.global_steps)
++            self._publish_weights()
+             # resume generation
+             self.checkpoint_manager.resume_generation_replicas()
+ 
+diff --git a/verl/workers/rollout/llm_server.py b/verl/workers/rollout/llm_server.py
+--- a/verl/workers/rollout/llm_server.py
++++ b/verl/workers/rollout/llm_server.py
+@@ -20,4 +20,5 @@ Utility classes for manage and request LLM servers:
+ 
+ import asyncio
++import contextvars
+ import logging
+ import os
+@@ -47,4 +48,7 @@
+ logger = logging.getLogger(__file__)
+ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+ 
++# One task per trajectory, including its retries and tool turns.
++qw4_68_trace = contextvars.ContextVar("qw4_68_trace", default=None)
++
+ 
+@@ -190,6 +194,8 @@ class LLMServerClient:
+                 session_id=request_id,
+                 **kwargs,
+             )
++            if (trace := qw4_68_trace.get()) is not None:
++                trace.record_verl_output(output)
+             global_steps = output.extra_fields.get("global_steps")
+             output.extra_fields.setdefault("min_global_steps", global_steps)
+             output.extra_fields.setdefault("max_global_steps", global_steps)
