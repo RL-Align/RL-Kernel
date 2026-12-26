@@ -31,8 +31,22 @@ single source of truth. Official `config.json` values used by tests include
 | Embedding | `E[token_ids]` BF16/FP32 row gather | None (lossless row copy) |
 | RMSNorm | `BF16((FP32(x) * rsqrt(mean(x^2) + 1e-5)) * FP32(weight))` | Output write-back; order `(x * r) * w` |
 | Residual add | `BF16(FP32(hidden) + FP32(delta))` | Output; inputs must already be BF16 |
-| LoRA epilogue | `h = BF16(x A^T)`, `delta = FP32(h B^T) * (alpha/rank)`, `y = BF16(FP32(y_base) + delta)` | `h`, `y_base` (owner GEMM), final `y` |
+| LoRA epilogue | `h = BF16(x A^T)`, `delta = FP32(h B^T) * (alpha/rank)`, `y = BF16(FP32(y_base) + delta)` | `h`, `y_base` (owner GEMM), final `y`; backward keeps `dh` FP32 |
 | Layer shell | norm -> attention (BF16) -> residual, norm -> MLP (BF16) -> residual | Callbacks must return BF16 contiguous tensors |
+
+The LoRA forward/backward used by the composite-chain tests
+(`_StagedLoraFunction` / `_staged_lora`, `_ref_lora64`) is a **test-only helper,
+not production code**. Its backward keeps `dh` in FP32 (Option A), matching the
+existing `dsv4-lora-v1` CUDA contract in `rl_engine/models/deepseek_v4/lora.py`;
+only `h`'s `_bf16_ste` uses `round_grad=False`, while `y_base` and the final
+`y` keep the default `round_grad=True`, and the candidate/`dsv4-lora-v1` full
+backward never rounds `dh` through BF16. Row 12 settles this row only, and
+row 27 owns the final GLM LoRA gradient contract. Native Miles appears to
+round `dh` through BF16 autograd; that difference is recorded in the design
+document. The reference uses plain FP32/FP64 reductions and does not mirror
+the implementation's chunk-32 order. Composite-chain `embedding` gradient
+assertions use the `reduction` class because they pass through LoRA GEMMs;
+standalone embedding tests stay `elementwise`.
 
 `attn_fn`/`mlp_fn` returning FP32, wrong shape/device, or non-contiguous output are
 rejected (`TypeError`/`ValueError`), so an implicit FP32 residual stream cannot form.
@@ -123,9 +137,14 @@ pending owner confirmation:
 - **R3** `SM90EmbeddingOp` direct backward accumulates repeated-id rows in BF16;
   canonical embedding uses FP32 row folding. Tests assert the difference and use
   canonical for layout-invariant dweight.
-- **R4** row 12 vs row 27 adapter boundary, pure-PyTorch pinned LoRA oracle, and
-  mapping LoRA `dA/dB/dx` to reduction gradient tolerance remain pending owner
-  confirmation; `dA/dB` layout bitwise is not claimed.
+- **R4 (resolved for row 12, 2026-12-26)** the test LoRA is a test-only
+  pure-PyTorch helper rather than production code, and Option A keeps `dh` FP32
+  in the backward (matching `dsv4-lora-v1`). Row 12 only settles its own
+  boundary; row 27 owns the final GLM LoRA gradient contract, with Native Miles
+  rounding `dh` through BF16 autograd recorded as a difference. LoRA
+  `dA/dB/dx` and composite-chain `embedding` gradients use the `reduction`
+  gradient tolerance; standalone embedding tests remain `elementwise`; `dA/dB`
+  layout bitwise is not claimed.
 - **R5** non-finite padding: canonical `keys=-1` excludes it; direct `RMSNormCuda`
   mask preserves `NaN * 0 = NaN` IEEE behavior (documented in tests).
 - **R6** `T=0`: embedding/residual add support empty outputs; RMSNorm/shell

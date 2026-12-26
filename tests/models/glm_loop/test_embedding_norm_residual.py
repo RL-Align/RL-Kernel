@@ -475,24 +475,29 @@ def _embedding_dweight_reference(
 
 
 class _Bf16RoundFunction(torch.autograd.Function):
-    """Model a BF16 storage boundary in the FP64 reference.
+    """Model a BF16 storage boundary in the FP64/FP32 reference.
 
-    Forward rounds to BF16; the backward cast returns the upstream gradient
-    converted to the pre-cast dtype (and, at BF16 tensor boundaries, its BF16
-    representation), matching the documented cast-VJP contract.
+    Forward rounds to BF16; the default backward cast returns the upstream
+    gradient converted to the pre-cast dtype (and, at BF16 tensor boundaries,
+    its BF16 representation), matching the documented cast-VJP contract. With
+    ``round_grad=False`` the boundary is forward-only and the backward keeps
+    the upstream gradient in the reference dtype.
     """
 
     @staticmethod
-    def forward(ctx: Any, x: torch.Tensor) -> torch.Tensor:
+    def forward(ctx: Any, x: torch.Tensor, round_grad: bool = True) -> torch.Tensor:
+        ctx.round_grad = round_grad
         return x.detach().to(torch.bfloat16).to(x.dtype)
 
     @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor) -> torch.Tensor:
-        return grad_output.to(torch.bfloat16).to(grad_output.dtype)
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[Any, ...]:
+        if not ctx.round_grad:
+            return grad_output, None
+        return grad_output.to(torch.bfloat16).to(grad_output.dtype), None
 
 
-def _bf16_ste(x: torch.Tensor) -> torch.Tensor:
-    return _Bf16RoundFunction.apply(x)
+def _bf16_ste(x: torch.Tensor, *, round_grad: bool = True) -> torch.Tensor:
+    return _Bf16RoundFunction.apply(x, round_grad)
 
 
 def _ref_norm64(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -514,7 +519,11 @@ def _ref_lora64(
 ) -> torch.Tensor:
     scale = float(alpha) / float(a.shape[0])
     y_base = _bf16_ste(x @ base_weight.t())
-    h = _bf16_ste(x @ a.t())
+    # Option A: ``h`` is BF16 in the forward, but the backward keeps ``dh``
+    # in FP32 (FP64 for the CPU reference) without a BF16 round, matching the
+    # ``dsv4-lora-v1`` CUDA contract. Row 27 owns the final GLM LoRA gradient
+    # contract; Native Miles rounds ``dh`` through BF16 autograd.
+    h = _bf16_ste(x @ a.t(), round_grad=False)
     delta = (h @ b.t()) * scale
     return _bf16_ste(y_base + delta)
 
@@ -2878,7 +2887,7 @@ def test_lora_dense_shared_chain_gradients(mode: str, intermediate: int) -> None
                 grad,
                 ref_grads[key],
                 judgment="gradient_accuracy",
-                op_class="elementwise" if key == "embedding" else "reduction",
+                op_class="reduction",
             )
         _assert_accuracy(
             result["out"],
@@ -3142,7 +3151,7 @@ def test_lora_attention_q_a_proj_chain_gradients(mode: str) -> None:
                 grad,
                 ref_grads[key],
                 judgment="gradient_accuracy",
-                op_class="elementwise" if key == "embedding" else "reduction",
+                op_class="reduction",
             )
         _assert_accuracy(
             result["out"],
@@ -3230,13 +3239,14 @@ def _assert_sparse_embedding_grad_accuracy(
     ids: torch.Tensor,
     *,
     label: str,
+    op_class: str,
 ) -> None:
     unique_ids = torch.unique(ids.reshape(-1).to(torch.long))
     _assert_accuracy(
         candidate[unique_ids].cpu(),
         reference[unique_ids].cpu(),
         judgment="gradient_accuracy",
-        op_class="elementwise",
+        op_class=op_class,
     )
     unused = [value for value in (0, 1) if value not in set(unique_ids.tolist())]
     for row in unused:
@@ -3563,13 +3573,30 @@ def test_cuda_residual_add_and_shell_glm_shape() -> None:
     assert torch.isfinite(shell_out).all()
 
 
+# Seed 1700 covers the reported dense-12288 embedding tolerance case and is
+# intentionally kept for dense 2048 as well. On CPU, dense 2048 seed 1700 has
+# a known single-element w_in boundary (index 2140) from the chunk-32 vs plain
+# rstd BF16 rounding difference; it is reported as-is, not xfailed/skipped,
+# and the reduction tolerance is not relaxed.
+_REAL_SHAPE_DENSE_CASES = (
+    (12288, 700),
+    (12288, 1100),
+    (12288, 1700),
+    (12288, 2300),
+    (2048, 700),
+    (2048, 1100),
+    (2048, 1700),
+    (2048, 2300),
+)
+_REAL_SHAPE_ATTENTION_SEEDS = (800, 1200, 1700, 2400)
+
+
 @pytest.mark.parametrize("mode", ["frozen", "unfrozen"])
-@pytest.mark.parametrize("intermediate", [12288, 2048])
+@pytest.mark.parametrize(("intermediate", "seed"), _REAL_SHAPE_DENSE_CASES)
 @requires_cuda_rmsnorm
 @requires_sm90_embedding
-def test_cuda_lora_dense_shared_chain_real_shape(mode: str, intermediate: int) -> None:
+def test_cuda_lora_dense_shared_chain_real_shape(mode: str, intermediate: int, seed: int) -> None:
     T = 32
-    seed = 700
     with _tf32_disabled():
         result = _run_dense_chain(
             mode,
@@ -3648,8 +3675,14 @@ def test_cuda_lora_dense_shared_chain_real_shape(mode: str, intermediate: int) -
                 grad = result["grads"][key]
                 assert grad is not None and torch.isfinite(grad).all()
                 if key == "embedding":
+                    # The composite chain passes the embedding gradient
+                    # through LoRA GEMMs, so it uses the reduction class.
                     _assert_sparse_embedding_grad_accuracy(
-                        grad, ref_grads[key], result["ids"], label="dense real embedding"
+                        grad,
+                        ref_grads[key],
+                        result["ids"],
+                        label="dense real embedding",
+                        op_class="reduction",
                     )
                 else:
                     assert int((grad != 0).sum()) > 0
@@ -3680,11 +3713,11 @@ def test_cuda_lora_dense_shared_chain_real_shape(mode: str, intermediate: int) -
 
 
 @pytest.mark.parametrize("mode", ["frozen", "unfrozen"])
+@pytest.mark.parametrize("seed", _REAL_SHAPE_ATTENTION_SEEDS)
 @requires_cuda_rmsnorm
 @requires_sm90_embedding
-def test_cuda_lora_attention_q_a_proj_chain_real_shape(mode: str) -> None:
+def test_cuda_lora_attention_q_a_proj_chain_real_shape(mode: str, seed: int) -> None:
     T = 32
-    seed = 800
     with _tf32_disabled():
         result = _run_attention_chain(
             mode,
@@ -3749,8 +3782,14 @@ def test_cuda_lora_attention_q_a_proj_chain_real_shape(mode: str) -> None:
                 grad = result["grads"][key]
                 assert grad is not None and torch.isfinite(grad).all()
                 if key == "embedding":
+                    # The composite chain passes the embedding gradient
+                    # through LoRA GEMMs, so it uses the reduction class.
                     _assert_sparse_embedding_grad_accuracy(
-                        grad, ref_grads[key], result["ids"], label="attention real embedding"
+                        grad,
+                        ref_grads[key],
+                        result["ids"],
+                        label="attention real embedding",
+                        op_class="reduction",
                     )
                 else:
                     assert int((grad != 0).sum()) > 0
