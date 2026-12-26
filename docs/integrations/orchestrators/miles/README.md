@@ -115,4 +115,6 @@ their caller-owned provenance role under `provenance["execution"]["role"]`:
 The Vime shim re-exports the common provider types without subclassing them and
 delegates to the common provider with its Vime provenance role. Vime's
 `providers/attention.py` remains ROCm-only and is not moved into the common
-layer yet; decoupling `canonical_cp` is tracked separately.
+layer yet. `canonical_cp.install()` is now parameterized with Vime isolated in
+`orchestrators/vime/canonical_cp.py`, and Miles fails closed on
+`RL_KERNEL_CANONICAL_CP_GRAD=1` until Task 45 PR-C qualifies hybrid/Miles targets.

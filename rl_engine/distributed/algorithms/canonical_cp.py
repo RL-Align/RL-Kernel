@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Canonical logical-token parameter reductions for packed Megatron batches."""
+from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
+from typing import Any
 
 import torch
 
@@ -228,23 +230,48 @@ class CPEmbedding(torch.autograd.Function):
         return None, dw, None, None
 
 
-def install(*, patch_attribute=setattr, is_active=lambda: True):
-    """Install at the batch/model boundaries; no arithmetic changes in VIME."""
+def _snapshot_owner_attributes(owners: Sequence[Any], attribute: str) -> list[tuple[Any, Any]]:
+    """Deduplicate owners and read required attributes before any patching."""
+    seen: set[int] = set()
+    snapshot: list[tuple[Any, Any]] = []
+    for owner in owners:
+        if id(owner) in seen:
+            continue
+        seen.add(id(owner))
+        missing = object()
+        original = getattr(owner, attribute, missing)
+        if original is missing:
+            raise AttributeError(
+                f"canonical_cp.install() owner {owner!r} is missing attribute {attribute!r}"
+            )
+        snapshot.append((owner, original))
+    return snapshot
+
+
+def install(
+    *,
+    patch_attribute=setattr,
+    is_active=lambda: True,
+    loss_owners: Sequence[Any] | None = None,
+    batch_owners: Sequence[Any] | None = None,
+):
+    """Install at the batch/model boundaries of the given owners."""
+    if not loss_owners or not batch_owners:
+        raise ValueError(
+            "canonical_cp.install() requires explicit non-empty loss_owners and batch_owners"
+        )
     from megatron.core import parallel_state as mpu
     from megatron.core.models.gpt.gpt_model import GPTModel
     from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
     from megatron.core.tensor_parallel.mappings import reduce_from_tensor_model_parallel_region
-    from vime.backends.megatron_utils import data
-    from vime.backends.megatron_utils import loss as loss_module
-    from vime.backends.megatron_utils import model
 
     if getattr(GPTModel, "_rlk_cp_parameter_grads", False):
         return
+    loss_entries = _snapshot_owner_attributes(loss_owners, "loss_function")
+    batch_entries = _snapshot_owner_attributes(batch_owners, "get_batch")
     from rl_engine.ops.norm.reproducible import install as install_norm
 
     install_norm(patch_attribute=patch_attribute, is_active=is_active)
-    original_loss = model.loss_function
-    original_loss_module = loss_module.loss_function
 
     def wrap_loss(native):
         @wraps(native)
@@ -260,13 +287,15 @@ def install(*, patch_attribute=setattr, is_active=lambda: True):
 
         return loss_function
 
-    model_loss = wrap_loss(original_loss)
-    patch_attribute(model, "loss_function", model_loss)
-    patch_attribute(
-        loss_module,
-        "loss_function",
-        (model_loss if original_loss_module is original_loss else wrap_loss(original_loss_module)),
-    )
+    loss_wrappers: list[tuple[Any, Any]] = []
+    for owner, original_loss in loss_entries:
+        for original, wrapper in loss_wrappers:
+            if original is original_loss:
+                break
+        else:
+            wrapper = wrap_loss(original_loss)
+            loss_wrappers.append((original_loss, wrapper))
+        patch_attribute(owner, "loss_function", wrapper)
     from megatron.core.tensor_parallel.random import CheckpointFunction
 
     checkpoint_forward = CheckpointFunction.forward
@@ -281,8 +310,6 @@ def install(*, patch_attribute=setattr, is_active=lambda: True):
         return checkpoint_forward(ctx, function, distribute_saved_activations, *args)
 
     patch_attribute(CheckpointFunction, "forward", staticmethod(checkpoint))
-    original_batch = data.get_batch
-    original_model_batch = model.get_batch
 
     def wrap_batch(native):
         @wraps(native)
@@ -297,17 +324,15 @@ def install(*, patch_attribute=setattr, is_active=lambda: True):
 
         return get_batch
 
-    data_batch = wrap_batch(original_batch)
-    patch_attribute(data, "get_batch", data_batch)
-    patch_attribute(
-        model,
-        "get_batch",
-        (
-            data_batch
-            if original_model_batch is original_batch
-            else wrap_batch(original_model_batch)
-        ),
-    )
+    batch_wrappers: list[tuple[Any, Any]] = []
+    for owner, original_batch in batch_entries:
+        for original, wrapper in batch_wrappers:
+            if original is original_batch:
+                break
+        else:
+            wrapper = wrap_batch(original_batch)
+            batch_wrappers.append((original_batch, wrapper))
+        patch_attribute(owner, "get_batch", wrapper)
     original_forward = GPTModel.forward
 
     @wraps(original_forward)
