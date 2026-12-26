@@ -4,7 +4,6 @@
 import pytest
 import torch
 
-from rl_engine.backends.shared.triton.loss.grpo_loss import TritonGRPOLossOp
 from rl_engine.platforms.device import device_ctx
 from rl_engine.reference.loss.grpo_loss import NativeGRPOLossOp
 from rl_engine.validation.common import (
@@ -17,10 +16,12 @@ from rl_engine.validation.common import (
 
 try:
     import triton  # noqa: F401
-
-    _HAS_TRITON = True
 except ImportError:  # pragma: no cover
     _HAS_TRITON = False
+else:
+    from rl_engine.backends.shared.triton.loss.grpo_loss import TritonGRPOLossOp
+
+    _HAS_TRITON = True
 
 requires_triton_cuda = pytest.mark.skipif(
     not (_HAS_TRITON and torch.cuda.is_available()),
@@ -142,6 +143,125 @@ def test_group_advantages_two_pass_variance_with_large_offset():
     assert torch.allclose(got, _offset_free_advantages(), atol=1e-5)
     shifted = op.group_advantages(rewards[:4] - 10000.0, samples_per_prompt=4)
     assert torch.allclose(got[:4], shifted, atol=1e-5)
+
+
+@pytest.fixture(
+    params=[
+        "native_cpu",
+        pytest.param(
+            "native_cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available"),
+        ),
+        pytest.param("triton", marks=requires_triton_cuda),
+    ],
+)
+def group_normalizer(request):
+    if request.param == "triton":
+        return TritonGRPOLossOp(), "cuda"
+    return NativeGRPOLossOp(), "cpu" if request.param == "native_cpu" else "cuda"
+
+
+@pytest.mark.parametrize(
+    "dtype,offset,step",
+    [
+        (torch.float32, 10000.0, 1.0),
+        (torch.float16, 10000.0, 16.0),
+        (torch.bfloat16, 16384.0, 256.0),
+    ],
+)
+@pytest.mark.parametrize(
+    "values,bounds,group_kwargs",
+    [
+        pytest.param([0, 1, 10, 12], [0, 2, 4], {"samples_per_prompt": 2}, id="uniform"),
+        pytest.param(
+            [0, 1, 2, 10, 12, 14], [0, 3, 6], {"samples_per_prompt": 3}, id="non_power_of_two"
+        ),
+        pytest.param(
+            [0, 2, 4, 10, 12, 42],
+            [0, 3, 5, 6],
+            {"group_boundaries": [0, 3, 5, 6]},
+            id="variable_and_singleton",
+        ),
+        pytest.param([2, 2, 2, 12, 12, 12], [0, 3, 6], {"samples_per_prompt": 3}, id="constant"),
+    ],
+)
+def test_group_advantages_is_stable_under_large_reward_offset(
+    group_normalizer, dtype, offset, step, values, bounds, group_kwargs
+):
+    """Compare group normalization with an FP64 reference for large-offset rewards."""
+    op, device = group_normalizer
+    # Keep the reward differences representable in each input dtype.
+    rewards = (torch.tensor(values, device=device, dtype=torch.float32) * step + offset).to(dtype)
+    reference = []
+    for start, end in zip(bounds[:-1], bounds[1:], strict=True):
+        group = rewards[start:end].double()
+        reference.append((group - group.mean()) / group.std(unbiased=False).clamp_min(1e-6))
+    expected = torch.cat(reference).float()
+
+    got = op.group_advantages(rewards, **group_kwargs)
+
+    # Allow for rounding in the FP32 tree reduction against the FP64 reference.
+    torch.testing.assert_close(got, expected)
+
+
+@pytest.mark.parametrize(
+    "values,group_kwargs,expected",
+    [
+        pytest.param(
+            [100000000.0, 100000008.0],
+            {"samples_per_prompt": 2},
+            [-1.0, 1.0],
+            id="rounded_mean_uniform",
+        ),
+        pytest.param(
+            [100000000.0, 100000008.0],
+            {"group_boundaries": [0, 2]},
+            [-1.0, 1.0],
+            id="rounded_mean_boundaries",
+        ),
+        pytest.param([100.1] * 7, {"samples_per_prompt": 7}, [0.0] * 7, id="constant_uniform"),
+        pytest.param(
+            [100.1] * 7, {"group_boundaries": [0, 7]}, [0.0] * 7, id="constant_boundaries"
+        ),
+        pytest.param(
+            [100000000.0, 100000008.0] + [100.1] * 7 + [42.0, -100000008.0, -100000000.0],
+            {"group_boundaries": [0, 2, 9, 10, 12]},
+            [-1.0, 1.0] + [0.0] * 8 + [-1.0, 1.0],
+            id="independent_variable_groups",
+        ),
+    ],
+)
+def test_group_advantages_offset_centering_preserves_exact_results(
+    group_normalizer, values, group_kwargs, expected
+):
+    """Avoid absolute-mean rounding and give constant groups exactly zero advantage."""
+    op, device = group_normalizer
+    rewards = torch.tensor(values, device=device, dtype=torch.float32)
+
+    got = op.group_advantages(rewards, **group_kwargs)
+
+    torch.testing.assert_close(
+        got, torch.tensor(expected, device=device, dtype=torch.float32), atol=0.0, rtol=0.0
+    )
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available"),
+        ),
+    ],
+)
+def test_native_group_advantages_offset_centering_preserves_empty_input(device):
+    """An empty batch has no group reference to gather and stays empty."""
+    rewards = torch.empty(0, device=device)
+
+    got = NativeGRPOLossOp().group_advantages(rewards, samples_per_prompt=2)
+
+    torch.testing.assert_close(got, rewards, atol=0.0, rtol=0.0)
 
 
 def test_requires_exactly_one_group_spec():
