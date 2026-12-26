@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Fixed-order GEMM adapted from @daii-0818's Wan linear (#1364, bcc2dde6).
+
+The Wan kernel follows the ascending-K order of H3 projections. Each program
+owns its output tile for the entire reduction, independent of the token count.
+"""
+
+from functools import lru_cache
+
+import torch
+import triton
+import triton.language as tl
+from torch import Tensor
+
+
+@triton.jit
+def _gemm(
+    A,
+    B,
+    Bias,
+    C,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
+    cols = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
+    offsets = tl.arange(0, BK).to(tl.int64)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for start in range(0, K, BK):
+        k = offsets + start
+        mask_a = rows[:, None] < M
+        mask_b = cols[None, :] < N
+        if not EVEN_K:
+            mask_a = mask_a & (k[None, :] < K)
+            mask_b = mask_b & (k[:, None] < K)
+        a = tl.load(A + rows[:, None] * stride_am + k[None, :] * stride_ak, mask_a, other=0.0)
+        b = tl.load(B + k[:, None] * stride_bk + cols[None, :] * stride_bn, mask_b, other=0.0)
+        acc = tl.dot(a, b, acc, input_precision="ieee")
+    if Bias is not None:
+        bias = tl.load(Bias + cols, cols < N, other=0.0).to(tl.float32)
+        acc += bias[None, :]
+    tl.store(C + rows[:, None] * N + cols[None, :], acc, (rows[:, None] < M) & (cols[None, :] < N))
+
+
+@lru_cache(maxsize=128)
+def _launcher(kernel, device, grid, dtypes, params, warps, stages):
+    """Cache device-specific code only. The launcher picks up the current stream on each call."""
+    compiled = kernel.warmup(
+        *dtypes, *params, grid=grid, num_warps=warps, num_stages=stages, enable_fp_fusion=False
+    )
+    return compiled[(*grid, 1)]
+
+
+def _launch(kernel, grid, tensors, params, warps, stages=3):
+    # Dtype-only warmup assumes 16-byte alignment. Otherwise use regular JIT dispatch.
+    compiling = torch.compiler.is_compiling()
+    dtypes = []
+    for t in tensors:
+        if compiling or (t is not None and t.data_ptr() % 16):
+            kernel[grid](
+                *tensors, *params, num_warps=warps, num_stages=stages, enable_fp_fusion=False
+            )
+            return
+        dtypes.append(t.dtype if t is not None else None)
+    launch = _launcher(kernel, tensors[0].get_device(), grid, tuple(dtypes), params, warps, stages)
+    launch(*tensors, *params)
+
+
+@lru_cache(maxsize=128)
+def _gemm_config(device, m, n, k, a_stride, b_stride, dtype):
+    """Cache shape-dependent launch parameters, never the operands."""
+    if dtype == torch.float32:
+        bm, bn, bk, warps, stages = 64, 64, 32, 4, 3
+    else:
+        sm90 = torch.cuda.get_device_capability(device) == (9, 0)
+        if m * n <= 64 * 128 * 128:
+            # Use a deeper pipeline only when there are enough K tiles to fill it.
+            bm, bn, bk, warps = 64, 64, 64, 4
+            stages = 5 if sm90 and k >= 5 * bk else 3
+        elif sm90 and m * n >= 128 * 128 * 256 and k >= 1024:
+            # A wider tile reuses A across more columns and needs 144 KiB of shared memory.
+            bm, bn, bk, warps, stages = 128, 256, 64, 8, 3
+        else:
+            bm, bn, bk, warps, stages = 128, 128, 64, 8, 3
+    grid = ((m + bm - 1) // bm, (n + bn - 1) // bn)
+    params = (m, n, k, *a_stride, *b_stride, bm, bn, bk, k % bk == 0)
+    return grid, params, warps, stages
+
+
+def gemm(a: Tensor, b: Tensor, bias: Tensor | None, out_dtype: torch.dtype) -> Tensor:
+    """Compute a @ b, then add bias in FP32 before the final store."""
+    m, k = a.shape
+    n = b.shape[1]
+    if a.dtype == torch.float32:
+        # Widen before launch to keep mixed FP32/BF16 backward off TF32 on SM100.
+        b = b.float()
+    grid, params, warps, stages = _gemm_config(
+        a.get_device(), m, n, k, a.stride(), b.stride(), a.dtype
+    )
+    out = a.new_empty((m, n), dtype=out_dtype)
+    _launch(_gemm, grid, (a, b, bias, out), params, warps, stages)
+    return out
+
+
+@triton.jit
+def _sum_columns(X, Out, M, N, stride_m, stride_n, chunk, BN: tl.constexpr):
+    group = tl.program_id(0)
+    cols = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
+    start = group * chunk
+    acc = tl.zeros((BN,), tl.float32)
+    # Pipeline loads without changing the order of the FP32 additions.
+    for row in tl.range(start, tl.minimum(start + chunk, M), loop_unroll_factor=8, num_stages=3):
+        offset = tl.cast(row, tl.int64) * stride_m + cols * stride_n
+        acc += tl.load(X + offset, mask=cols < N, other=0.0).to(tl.float32)
+    tl.store(Out + group * N + cols, acc, mask=cols < N)
+
+
+def bias_gradient(dy: Tensor, dtype: torch.dtype) -> Tensor:
+    """Match Wan: sum rows in order within groups of 256, then sum the FP32 partials."""
+    n = dy.shape[1]
+    blocks = (n + 31) // 32
+
+    def reduce_rows(x, chunk, out_dtype):
+        m = x.shape[0]
+        groups = (m + chunk - 1) // chunk
+        out = x.new_empty((groups, n), dtype=out_dtype)
+        params = (m, n, *x.stride(), chunk, 32)
+        _launch(_sum_columns, (groups, blocks), (x, out), params, 1)
+        return out
+
+    if dy.shape[0] > 256:
+        dy = reduce_rows(dy, 256, torch.float32)
+    return reduce_rows(dy, dy.shape[0], dtype)[0]
