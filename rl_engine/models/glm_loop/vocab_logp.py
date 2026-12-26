@@ -56,6 +56,8 @@ def even_vocab_shard_bounds(
     """Return even ``(vocab_start, vocab_end)`` shard bounds across ``tp_world_size`` ranks."""
     if tp_world_size < 1:
         raise ValueError(f"tp_world_size must be >= 1, got {tp_world_size}")
+    if padded_vocab_size <= 0:
+        raise ValueError(f"padded_vocab_size must be > 0, got {padded_vocab_size}")
     if padded_vocab_size % tp_world_size != 0:
         raise ValueError(
             f"padded_vocab_size={padded_vocab_size} must be divisible by "
@@ -181,14 +183,46 @@ def _sm90_det_gemm_ready(device: torch.device | None = None) -> bool:
 
 
 def _reduce_dx_tree(parts: list[Tensor]) -> Tensor:
-    """Reduce rank-ordered BF16 partials in balanced binary-tree order (matches K-tree)."""
+    """Reduce rank-ordered BF16 partials in balanced power-of-2 binary-tree order."""
+    n = len(parts)
+    if n < 1 or (n & (n - 1)) != 0:
+        raise ValueError(
+            f"_reduce_dx_tree requires a non-empty power-of-2 shard count to match "
+            f"midpoint K-tree reduction, got {n}"
+        )
     cur = parts
     while len(cur) > 1:
-        nxt = [cur[i] + cur[i + 1] for i in range(0, len(cur) - 1, 2)]
-        if len(cur) % 2 == 1:
-            nxt.append(cur[-1])
-        cur = nxt
+        cur = [cur[i] + cur[i + 1] for i in range(0, len(cur), 2)]
     return cur[0]
+
+
+def _validate_tp_dx_reduction(
+    tp_world_size: int,
+    shard_widths: tuple[int, ...],
+    tp_group: Any,
+) -> None:
+    """Fail closed if TP > 1 dx reduction cannot match TP1 midpoint K-tree order."""
+    import torch.distributed as dist
+
+    if tp_world_size & (tp_world_size - 1) != 0:
+        raise ValueError(
+            f"TP > 1 LM head backward requires power-of-2 tp_world_size to match "
+            f"midpoint K-tree reduction, got {tp_world_size}"
+        )
+    if len(shard_widths) != tp_world_size or len(set(shard_widths)) != 1:
+        raise ValueError(
+            f"TP > 1 LM head backward requires even vocab shard widths across "
+            f"{tp_world_size} ranks, got {shard_widths}"
+        )
+    if not dist.is_available() or not dist.is_initialized():
+        raise RuntimeError(
+            "TP > 1 LM head backward requires an initialized torch.distributed group"
+        )
+    actual_world_size = dist.get_world_size(tp_group)
+    if actual_world_size != tp_world_size:
+        raise ValueError(
+            f"tp_group world size ({actual_world_size}) != contract tp_world_size ({tp_world_size})"
+        )
 
 
 class _DetLMHeadFn(torch.autograd.Function):
@@ -200,6 +234,7 @@ class _DetLMHeadFn(torch.autograd.Function):
         use_sm90: bool,
         tp_group: Any,
         tp_world_size: int,
+        shard_widths: tuple[int, ...],
     ) -> Tensor:
         xc = x_2d.detach().contiguous()
         wc = weight.detach().contiguous()
@@ -211,6 +246,7 @@ class _DetLMHeadFn(torch.autograd.Function):
         ctx.use_sm90 = use_sm90
         ctx.tp_group = tp_group
         ctx.tp_world_size = int(tp_world_size)
+        ctx.shard_widths = tuple(int(w) for w in shard_widths)
         return out
 
     @staticmethod
@@ -226,10 +262,7 @@ class _DetLMHeadFn(torch.autograd.Function):
             if ctx.tp_world_size > 1:
                 import torch.distributed as dist
 
-                if not dist.is_available() or not dist.is_initialized():
-                    raise RuntimeError(
-                        "TP > 1 LM head backward requires an initialized torch.distributed group"
-                    )
+                _validate_tp_dx_reduction(ctx.tp_world_size, ctx.shard_widths, ctx.tp_group)
                 gathered = [torch.empty_like(dx) for _ in range(ctx.tp_world_size)]
                 dist.all_gather(gathered, dx.contiguous(), group=ctx.tp_group)
                 dx = _reduce_dx_tree(gathered)
@@ -249,7 +282,7 @@ class _DetLMHeadFn(torch.autograd.Function):
                 impl="exact_glm54_det_lm_head_bwd",
                 family="cuda" if ctx.use_sm90 else "triton",
             )
-        return dx, dw, None, None, None
+        return dx, dw, None, None, None, None
 
 
 def glm54_final_norm_lm_head_logp(
@@ -321,8 +354,14 @@ def glm54_final_norm_lm_head_logp(
     normed = RMSNormCuda.apply(
         hidden_states.contiguous(), norm_weight.contiguous(), None, float(eps)
     )
+    shard_widths = tuple(e - s for s, e in contract.sharding.vocab_shard_bounds)
     local_logits = _DetLMHeadFn.apply(
-        normed, lm_head_weight, use_sm90, tp_group, contract.sharding.tp_world_size
+        normed,
+        lm_head_weight,
+        use_sm90,
+        tp_group,
+        contract.sharding.tp_world_size,
+        shard_widths,
     )
     op = CudaVocabParallelLogprobOp()
     return op(

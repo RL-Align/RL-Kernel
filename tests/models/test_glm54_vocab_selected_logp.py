@@ -27,6 +27,8 @@ from rl_engine.models.glm_loop.vocab_logp import (
     GLM54_FINAL_RMSNORM_EPS,
     GLM54_HIDDEN_SIZE,
     GLM54_VOCAB_SIZE,
+    _reduce_dx_tree,
+    _validate_tp_dx_reduction,
     even_vocab_shard_bounds,
     glm54_final_norm_lm_head_logp,
     glm54_logprob_contract,
@@ -124,6 +126,34 @@ def test_glm54_shift_response_targets_eos_and_contract_cpu():
         glm54_logprob_contract(num_tokens=2, active_mask=[True, 2])
     with pytest.raises(TypeError, match="must be a bool"):
         glm54_logprob_contract(num_tokens=2, active_mask=[True, float("nan")])
+
+
+def test_glm54_tp_dx_reduction_and_shard_bounds_guards_cpu(monkeypatch):
+    """Fail closed on non-positive vocab, non-power-of-2/uneven TP splits, and group mismatch."""
+    import torch.distributed as dist
+
+    for bad_vocab in (0, -128):
+        with pytest.raises(ValueError, match="padded_vocab_size must be > 0"):
+            even_vocab_shard_bounds(bad_vocab, 2)
+
+    t = torch.ones((2, 4), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="power-of-2"):
+        _reduce_dx_tree([])
+    with pytest.raises(ValueError, match="power-of-2"):
+        _reduce_dx_tree([t, t, t])
+    assert torch.equal(_reduce_dx_tree([t, t]), t + t)
+
+    with pytest.raises(ValueError, match="power-of-2"):
+        _validate_tp_dx_reduction(3, (64, 64, 64), None)
+    with pytest.raises(ValueError, match="even vocab shard widths"):
+        _validate_tp_dx_reduction(2, (64, 128), None)
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    with pytest.raises(ValueError, match="tp_group world size"):
+        _validate_tp_dx_reduction(4, (64, 64, 64, 64), None)
+    _validate_tp_dx_reduction(2, (64, 64), None)
 
 
 @_requires_gpus(1)
