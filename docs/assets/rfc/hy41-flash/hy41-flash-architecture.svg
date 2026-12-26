@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1480" viewBox="0 0 1600 1480" role="img">
+<defs>
+<style><![CDATA[
+.title{font:700 28px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.subtitle{font:17px Arial,Helvetica,sans-serif;fill:#52655c}
+.label{font:700 20px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.body{font:16px Arial,Helvetica,sans-serif;fill:#4a5f54}
+.small{font:14px Arial,Helvetica,sans-serif;fill:#50675d}
+.green{font:700 19px Arial,Helvetica,sans-serif;fill:#16754f}
+.core1{font:700 21px Arial,Helvetica,sans-serif;fill:#ffffff}
+.core2{font:16px Arial,Helvetica,sans-serif;fill:#e9f7ef}
+.box{fill:#ffffff;stroke:#6b8d7c;stroke-width:1.8}
+.dashbox{fill:#ffffff;stroke:#7ea08d;stroke-width:1.7;stroke-dasharray:7 5}
+.section{fill:#f7fbf8;stroke:#78a38b;stroke-width:1.8}
+.core{fill:#16754f;stroke:#16754f;stroke-width:1.8}
+.soft{fill:#eaf6ee;stroke:#5c9b77;stroke-width:1.7}
+.warn{fill:#fffaf0;stroke:#c48b2c;stroke-width:1.7;stroke-dasharray:6 4}
+.line{fill:none;stroke:#527663;stroke-width:2;stroke-linejoin:round}
+.dash{fill:none;stroke:#527663;stroke-width:1.8;stroke-dasharray:7 5}
+]]></style>
+<marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto">
+  <path d="M0,0 L0,8 L7.5,4 Z" fill="#527663"/>
+</marker>
+</defs>
+
+<rect width="1600" height="1480" fill="#ffffff"/>
+
+<!-- Title -->
+<text class="title" x="800" y="52" text-anchor="middle">Hy4.1-flash — model architecture and RL-Kernel boundaries</text>
+<text class="subtitle" x="800" y="82" text-anchor="middle">220B total (~12B active) · 42 decoder layers (12 Sparse / 30 SWA) · 4-stream FP32 iHC · BF16 text LoRA via verl + mLite + vLLM first</text>
+
+<!-- Inputs -->
+<rect class="dashbox" x="100" y="114" width="430" height="78" rx="12"/>
+<text class="label" x="315" y="144" text-anchor="middle">Text input + chat template [E]</text>
+<text class="body" x="315" y="170" text-anchor="middle">Token IDs · explicit reasoning_effort (high / no_think)</text>
+
+<rect class="dashbox" x="1050" y="114" width="460" height="78" rx="12"/>
+<text class="label" x="1280" y="144" text-anchor="middle">Vision input (Phase B / P2) [N]</text>
+<text class="body" x="1280" y="170" text-anchor="middle">27L SigLIP2 ViT · 2×2 merge · image/video</text>
+
+<!-- Embedding -->
+<rect class="box" x="100" y="218" width="430" height="78" rx="12"/>
+<text class="label" x="315" y="248" text-anchor="middle">Token embedding + 4-stream broadcast [R]</text>
+<text class="body" x="315" y="274" text-anchor="middle">Vocab 120,832 · hidden 3,072 → [B, S, 4, 3072]</text>
+<path class="line" d="M315 192V218" marker-end="url(#arrow)"/>
+
+<!-- Logical token stream -->
+<rect class="core" x="560" y="318" width="480" height="76" rx="12"/>
+<text class="core1" x="800" y="348" text-anchor="middle">Logical token &amp; cache stream (Item 45)</text>
+<text class="core2" x="800" y="374" text-anchor="middle">Matched positions, response mask, ple_mask &amp; policy version</text>
+<path class="line" d="M315 296V356H560" marker-end="url(#arrow)"/>
+<path class="dash" d="M1280 192V356H1040" marker-end="url(#arrow)"/>
+
+<!-- Main Decoder Section -->
+<rect class="section" x="80" y="420" width="1440" height="630" rx="15"/>
+<text class="green" x="112" y="452" text-anchor="start">Text decoder · 42 layers (12 Sparse / 30 SWA)</text>
+<path class="line" d="M800 394V474" marker-end="url(#arrow)"/>
+
+<!-- Left Side Panel: Host-offloaded Engram -->
+<rect class="soft" x="112" y="510" width="330" height="220" rx="12"/>
+<text class="label" x="277" y="542" text-anchor="middle">Engram N-gram memory [E]</text>
+<text class="body" x="277" y="570" text-anchor="middle">63.5B frozen host-offloaded tables</text>
+<text class="body" x="277" y="596" text-anchor="middle">Bigram + trigram · 8 heads × 10.31M</text>
+<text class="body" x="277" y="622" text-anchor="middle">1-based [2, 12, 22, 32]</text>
+<text class="body" x="277" y="648" text-anchor="middle">→ 0-based layers {1, 11, 21, 31}</text>
+<text class="small" x="277" y="680" text-anchor="middle">4-stream iHC gated injection + ple_mask</text>
+<text class="small" x="277" y="704" text-anchor="middle">Host transfer parity · excluded from grads</text>
+
+<!-- Left Bottom: Unmerged LoRA -->
+<rect class="warn" x="112" y="760" width="330" height="190" rx="12"/>
+<text class="label" x="277" y="792" text-anchor="middle">Unmerged LoRA adapters [E]</text>
+<text class="body" x="277" y="820" text-anchor="middle">Frozen BF16 base (no weight merge)</text>
+<text class="body" x="277" y="846" text-anchor="middle">Attention, dense/shared &amp; latent MoE</text>
+<text class="body" x="277" y="872" text-anchor="middle">Versioned adapter-only publish (I4)</text>
+<text class="small" x="277" y="904" text-anchor="middle">Requires vLLM LoRA enablement (I3)</text>
+<text class="small" x="277" y="928" text-anchor="middle">Per-rank digest + ACK before rollout</text>
+
+<!-- Center Backbone Layers -->
+<rect class="box" x="490" y="474" width="620" height="84" rx="12"/>
+<text class="label" x="800" y="504" text-anchor="middle">Layer 0 · Sparse IndexPool MLA + Dense FFN</text>
+<text class="body" x="800" y="530" text-anchor="middle">32H · θ=1e7 · 4-stream FP32 iHC · Dense SwiGLU (13,824) + post_fc2_norm</text>
+<path class="line" d="M800 558V586" marker-end="url(#arrow)"/>
+
+<rect class="soft" x="490" y="586" width="620" height="96" rx="12"/>
+<text class="label" x="800" y="616" text-anchor="middle">Layer 1 · Engram + Sparse IndexPool MLA + LatentMoE</text>
+<text class="body" x="800" y="642" text-anchor="middle">32H · θ=1e7 · 511 prior groups + own group → 2,048 KV · FP32 sink</text>
+<text class="body" x="800" y="666" text-anchor="middle">512 routed experts (top-16, latent 1,536) + 1 shared + combine_output_norm</text>
+<path class="line" d="M800 682V710" marker-end="url(#arrow)"/>
+
+<rect class="box" x="490" y="710" width="620" height="106" rx="12"/>
+<text class="label" x="800" y="740" text-anchor="middle">10 × Repeating Stage (Layers 2–41)</text>
+<text class="body" x="800" y="768" text-anchor="middle">3 × SWA Gated MLA (64H · θ=1e4 · 512 causal window) + LatentMoE</text>
+<text class="body" x="800" y="794" text-anchor="middle">→ 1 × Sparse IndexPool MLA (32H · θ=1e7 · 2,048 keys) + LatentMoE</text>
+<path class="line" d="M800 816V846" marker-end="url(#arrow)"/>
+
+<rect class="soft" x="490" y="846" width="620" height="82" rx="12"/>
+<text class="label" x="800" y="876" text-anchor="middle">Tail collapse · FP32 iHC HyperHead [N]</text>
+<text class="body" x="800" y="902" text-anchor="middle">Autocast-off FP32 sigmoid + hc_eps=1e-6 collapse (4 streams → 1 stream)</text>
+<path class="line" d="M800 928V954" marker-end="url(#arrow)"/>
+
+<rect class="box" x="490" y="954" width="620" height="74" rx="12"/>
+<text class="label" x="800" y="984" text-anchor="middle">Final RMSNorm (1e-5) + FP32 LM Head [R]</text>
+<text class="body" x="800" y="1008" text-anchor="middle">enable_lm_head_fp32=true · vocab-parallel selected-token logprob (120,832)</text>
+
+<!-- Arrows from Left panels to Backbone -->
+<path class="dash" d="M442 634H490" marker-end="url(#arrow)"/>
+<path class="dash" d="M442 710H468V760H490" marker-end="url(#arrow)"/>
+<path class="dash" d="M442 840H468V785H490" marker-end="url(#arrow)"/>
+
+<!-- Right Side Panel: Cache & Optional Serving Extensions -->
+<rect class="dashbox" x="1158" y="510" width="330" height="200" rx="12"/>
+<text class="label" x="1323" y="542" text-anchor="middle">Logical Cache State [N]</text>
+<text class="body" x="1323" y="570" text-anchor="middle">Latent KV spans (kv_lora=512)</text>
+<text class="body" x="1323" y="596" text-anchor="middle">Complete 4-tok pools + 0–3 tail</text>
+<text class="body" x="1323" y="622" text-anchor="middle">SWA window start + Engram history</text>
+<text class="small" x="1323" y="654" text-anchor="middle">Invalidated on adapter publish (I4)</text>
+<text class="small" x="1323" y="678" text-anchor="middle">Fixtures: F4 (SSWW) · F12 (4S/8W)</text>
+<path class="dash" d="M1110 634H1158" marker-end="url(#arrow)"/>
+<path class="dash" d="M1158 670H1134V760H1110" marker-end="url(#arrow)"/>
+
+<rect class="dashbox" x="1158" y="742" width="330" height="218" rx="12"/>
+<text class="label" x="1323" y="774" text-anchor="middle">Separate Gates (G4 / G5)</text>
+<text class="body" x="1323" y="804" text-anchor="middle">• INT4 release (compressed-tensors)</text>
+<text class="small" x="1323" y="828" text-anchor="middle">  W4A8 experts + 128×128 FP8 attn</text>
+<text class="body" x="1323" y="858" text-anchor="middle">• DFly2.1 5-layer drafter (0.85B)</text>
+<text class="small" x="1323" y="882" text-anchor="middle">  KV &amp; Index share on [25,29,33,37,41]</text>
+<text class="body" x="1323" y="912" text-anchor="middle">• ROCm · 32K–1M · P/D serving</text>
+<text class="small" x="1323" y="936" text-anchor="middle">  Tracked separately · never block G0–G3</text>
+<path class="dash" d="M1110 785H1134V858H1158" marker-end="url(#arrow)"/>
+
+<!-- Bottom: Integration & Three-View Consistency Comparison -->
+<rect class="section" x="80" y="1080" width="1440" height="295" rx="15"/>
+<text class="green" x="120" y="1112" text-anchor="start">Integration Boundaries (I1–I4) &amp; Three-View Check</text>
+<path class="line" d="M800 1028V1134" marker-end="url(#arrow)"/>
+
+<rect class="box" x="120" y="1134" width="420" height="118" rx="12"/>
+<text class="label" x="330" y="1164" text-anchor="middle">Actor · verl + Megatron Lite (I1, I2)</text>
+<text class="body" x="330" y="1192" text-anchor="middle">I1: opt-in Hy protocol in mLite dev registry</text>
+<text class="body" x="330" y="1216" text-anchor="middle">I2: mlite_actor · frozen base · LoRA step</text>
+<text class="small" x="330" y="1240" text-anchor="middle">Independent old-policy + grad-enabled forward</text>
+
+<rect class="core" x="590" y="1134" width="420" height="118" rx="12"/>
+<text class="core1" x="800" y="1164" text-anchor="middle">Bitwise FP32 Logprob Oracle</text>
+<text class="core2" x="800" y="1192" text-anchor="middle">Rollout vs Old-Policy vs Grad-Actor</text>
+<text class="core2" x="800" y="1216" text-anchor="middle">Strict: N&gt;0, 0/N mismatches at v0 &amp; v1</text>
+<text class="core2" x="800" y="1240" text-anchor="middle">Native drift measured first · no silent fallback</text>
+
+<rect class="box" x="1060" y="1134" width="420" height="118" rx="12"/>
+<text class="label" x="1270" y="1164" text-anchor="middle">Rollout · vLLM Plugin (I3)</text>
+<text class="body" x="1270" y="1192" text-anchor="middle">Enable unmerged Hy LoRA + page mapping</text>
+<text class="body" x="1270" y="1216" text-anchor="middle">FLASHMLA_SPARSE / SWA / Engram hooks</text>
+<text class="small" x="1270" y="1240" text-anchor="middle">Per-rank kernel provenance &amp; cache invalidation</text>
+
+<path class="line" d="M540 1193H590" marker-end="url(#arrow)"/>
+<path class="line" d="M1060 1193H1010" marker-end="url(#arrow)"/>
+
+<rect class="soft" x="120" y="1278" width="1360" height="74" rx="12"/>
+<text class="label" x="800" y="1308" text-anchor="middle">Publication &amp; Mode Audit (I4 · Item 26)</text>
+<text class="body" x="800" y="1334" text-anchor="middle">Adapter-only sync → per-rank digest &amp; ACK → stale cache invalidation → commit policy v1 → RL_KERNEL_MODE (Off / Audit / Strict / Auto)</text>
+<path class="dash" d="M330 1252V1278" marker-end="url(#arrow)"/>
+<path class="dash" d="M1270 1278V1252" marker-end="url(#arrow)"/>
+
+<!-- Footer -->
+<text class="green" x="800" y="1418" text-anchor="middle">WS1: fixed layout (F4/F12 → full 42L) · WS2: batch, chunk/graph, TP/SP, EP-512 + Engram offload, CP window/group</text>
+<text class="small" x="800" y="1448" text-anchor="middle">[R] Reuse / qualify   [E] Extend   [N] New in RL-Kernel · schematic executed independently by actor and rollout engines</text>
+</svg>
