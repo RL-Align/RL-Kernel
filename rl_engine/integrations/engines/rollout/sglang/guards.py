@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from rl_engine.backends.extension import sm100_build
 from rl_engine.models.muse_glimmer.serving import (
     StrictServingConfig,
     StrictServingError,
@@ -61,6 +62,10 @@ def check_server_args(args: Any, *, variant: str, lora: bool | None = None, grap
         chunk is not None and (chunk == -1 or (chunk > 0 and chunk % CHUNK == 0)),
         f"chunked_prefill_size={chunk} must be -1 or a positive multiple of {CHUNK}",
     )
+    # On SM100 SGLang's default attention backend (trtllm_mha) starts with a FlashInfer autotune forward
+    # over dummy KV slots, which the strict slot check rejects. The strict forward has no FlashInfer kernel.
+    need(not sm100_build() or _get(args, "disable_flashinfer_autotune") is True,
+         "--disable-flashinfer-autotune is required on an SM100 build")
     need(_get(args, "quantization") is None, f"quantization={args.quantization} is refused")
     need(_get(args, "enable_torch_compile") is False, "torch.compile is refused")
     need(not _get(args, "enable_deterministic_inference"), "enable_deterministic_inference refused")

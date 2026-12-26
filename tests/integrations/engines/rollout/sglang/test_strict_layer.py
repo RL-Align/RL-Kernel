@@ -109,9 +109,22 @@ def _args(**kw):
         kv_cache_dtype="bfloat16", speculative_algorithm=None, enable_mixed_chunk=False, context_length=40960,
         enable_watermark=False, enable_dynamic_chunking=False, enable_two_batch_overlap=False, enable_mis=False,
         attn_dp_size=1, dcp_size=1, enable_memory_saver=False, sampling_backend=None,
+        disable_flashinfer_autotune=True,
     )
     base.update(kw)
     return SimpleNamespace(**base)
+
+
+@pytest.mark.parametrize("sm100", [False, True])
+def test_flashinfer_autotune_is_refused_on_sm100_builds_only(monkeypatch, sm100):
+    monkeypatch.setattr(guards, "sm100_build", lambda: sm100)
+    guards.check_server_args(_args(), variant="1.0")
+    args = _args(disable_flashinfer_autotune=False)
+    if sm100:
+        with pytest.raises(StrictServingError, match="--disable-flashinfer-autotune is required"):
+            guards.check_server_args(args, variant="1.0")
+    else:
+        guards.check_server_args(args, variant="1.0")
 
 
 def test_server_args_guard():

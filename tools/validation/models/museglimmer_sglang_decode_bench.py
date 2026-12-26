@@ -34,6 +34,10 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+from rl_engine.backends.extension import sm100_build  # noqa: E402
+
 PY = sys.executable
 TOKENIZERS = {"1.0": Path.home() / "models/Muse-Glimmer-30B", "1.5": Path.home() / "models/Muse-Glimmer-1.5-30B"}
 SHARED = ["--tp-size", "1", "--language-model-only", "--dtype", "bfloat16", "--context-length", "40960",
@@ -61,6 +65,8 @@ def arm_argv(arm: str, cut: str, port: int, max_bs: int, chunk: int = 512) -> tu
                RL_KERNEL_MUSE_SGLANG_MODE="strict",
                PYTHONPATH=str(REPO) + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""))
     argv += STRICT[:-1] + [str(chunk)]
+    if sm100_build():
+        argv.append("--disable-flashinfer-autotune")
     if arm == "strict-graph":
         env["RL_KERNEL_MUSE_SGLANG_GRAPHS"] = "decode"
         argv += ["--cuda-graph-backend-decode", "full", "--cuda-graph-max-bs-decode", str(max_bs)]

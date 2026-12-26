@@ -258,13 +258,17 @@ def replay_pending() -> bool:
 
 @contextmanager
 def device_target_ids():
-    """Scope of the sampled-id selected logprob of a replayed step: the wgmma LM-head forward narrows
-    the ids on the device (no host read); the ids are range-checked into the device flags instead."""
-    from rl_engine.backends.extension import _C
+    """Scope of the sampled-id selected logprob of a replayed step: the overlay LM-head forward narrows
+    the ids on the device (no host read); the ids are range-checked into the device flags instead.
+    """
+    from rl_engine.backends.extension import _C, sm100_build
 
-    setter = getattr(_C, "softcap_wgmma_set_device_targets", None)
+    name = (
+        "softcap_sm100_set_device_targets" if sm100_build() else "softcap_wgmma_set_device_targets"
+    )
+    setter = getattr(_C, name, None)
     if setter is None:
-        raise RuntimeError("strict decode graphs need rl_engine._C.softcap_wgmma_set_device_targets; rebuild _C")
+        raise RuntimeError(f"strict decode graphs need rl_engine._C.{name}; rebuild _C")
     setter(True)
     try:
         yield
