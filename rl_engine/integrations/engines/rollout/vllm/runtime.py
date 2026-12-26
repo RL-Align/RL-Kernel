@@ -2042,11 +2042,18 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
     if _npu_available():
-        if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
+        attention_r = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+        ffn_r = plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
+        if attention_r and not ffn_r:
             raise RuntimeError("strict Ascend rollout attention is not supported")
+        restore_block_norm = None
         with ExitStack() as undo:
             token = _install_undo.set(undo)
             try:
+                if attention_r and ffn_r:
+                    from .ascend_block_norm import install_ascend_block_norm
+
+                    restore_block_norm = install_ascend_block_norm(integration)
                 if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
                     from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
 
@@ -2059,6 +2066,10 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                     _patch_qwen_ffn(integration)
                 set_active_integration("vllm", integration)
                 undo.pop_all()
+            except Exception:
+                if restore_block_norm is not None:
+                    restore_block_norm()
+                raise
             finally:
                 _install_undo.reset(token)
         return integration

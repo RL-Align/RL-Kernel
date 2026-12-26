@@ -187,7 +187,7 @@ def test_unsupported_routes_do_not_publish_integration(monkeypatch, module):
     monkeypatch.setattr(vllm_runtime, "set_active_integration", lambda *_: pytest.fail())
     with pytest.raises(RuntimeError, match=module):
         vllm_runtime.install_vllm_integration(
-            IntegrationPlan.from_case_ids(ffn="P/R", **{module: "P/R"})
+            IntegrationPlan.from_case_ids(ffn="P/P", **{module: "P/R"})
         )
 
 
