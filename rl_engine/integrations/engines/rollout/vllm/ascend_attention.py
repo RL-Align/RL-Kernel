@@ -14,6 +14,7 @@ import torch
 from rl_engine.backends.ascend.attention.deterministic_attn import DeterministicAttentionAscendOp
 from rl_engine.backends.ascend.attention.vllm_paged_dense import paged_dense_attention
 from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+from rl_engine.integrations.common.ascend_qk import bind_rollout_qk
 from rl_engine.integrations.common.operators import (
     _is_npu_tensor,
     _strict_attention_projection_provenance,
@@ -151,6 +152,8 @@ def _bind_layer(layer, backend_cls, linear_classes, gemm, integration):
         if projection.tp_size != 1 or getattr(projection, "skip_bias_add", False):
             raise RuntimeError("strict Ascend projections require TP=1 and inline bias")
 
+    bind_rollout_qk(layer)
+
     def project(module, x):
         # At TP=1 neither projection needs a collective. OOT layers may bypass
         # quant_method.apply via custom_op, so bind the two modules directly.
@@ -194,6 +197,7 @@ def install_ascend_attention(integration: VllmIntegration) -> Callable[[], None]
 
     integration.install_operator("attention", operator)
     integration.record_installed_hook("attention", "Qwen3Attention.attn.impl.forward_impl")
+    integration.record_installed_hook("attention", "Qwen3Attention.q_norm,k_norm,rotary_emb")
     Qwen3Attention._rl_kernel_ascend_original_init = original
     Qwen3Attention.__init__ = init
 

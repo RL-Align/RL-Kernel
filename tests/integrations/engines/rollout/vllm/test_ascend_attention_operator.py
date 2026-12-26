@@ -218,6 +218,7 @@ def test_instance_hooks_keep_framework_cache_write_and_profile_out_of_evidence(m
         ("vllm_ascend.ops.linear", dict(AscendUnquantizedLinearMethod=Linear)),
     ):
         monkeypatch.setitem(sys.modules, path, NS(**attrs))
+    monkeypatch.setattr(hooks, "bind_rollout_qk", lambda layer: None)
     monkeypatch.setattr(hooks, "DetGemmAscendOp", lambda: NS(linear=torch.nn.functional.linear))
     monkeypatch.setattr(hooks, "DeterministicAttentionAscendOp", NativeAttentionOp)
     integration = VllmIntegration(
