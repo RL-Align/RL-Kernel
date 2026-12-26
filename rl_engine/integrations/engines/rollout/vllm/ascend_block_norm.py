@@ -15,5 +15,13 @@ def install_ascend_block_norm(integration: VllmIntegration) -> Callable[[], None
     from vllm.model_executor.models.qwen3 import Qwen3Model
 
     restore = install(Qwen3Model, bind_rollout)
-    integration.record_installed_hook("attention", "Qwen3Model.ascend_block_norm")
+    hook = "Qwen3Model.ascend_block_norm"
+    try:
+        prev = integration.readback()["installed_hooks"].get("attention")
+        if prev:
+            hook = prev if hook in prev else f"{prev},{hook}"
+        integration.record_installed_hook("attention", hook)
+    except Exception:
+        restore()
+        raise
     return restore
