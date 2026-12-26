@@ -25,7 +25,6 @@ def pin(root, monkeypatch, role, state):
     save_file(state, path)
     entry = {"sha256": _file_sha256(path), "layout_sha256": _layout_sha256(path)}
     monkeypatch.setitem(CHECKPOINT["avatar"]["files"], name, entry)
-    return path
 
 
 @pytest.fixture
@@ -54,15 +53,19 @@ def block(tmp_path, monkeypatch):
     assert len(loader.DISTILL_TARGETS) == 48 * 7
     targets = {k: v for k, v in loader.DISTILL_TARGETS.items() if k.startswith("dit.blocks.0.")}
     monkeypatch.setattr(loader, "DISTILL_TARGETS", targets)
+    # The roles share a layout but produce opposite deltas.
+    opsd = {k: -v if k.endswith("lora_down.weight") else v for k, v in state.items()}
     pin(tmp_path, monkeypatch, "dmd", state)
-    return model, base, state
+    pin(tmp_path, monkeypatch, "opsd", opsd)
+    return model, base, state, opsd
 
 
 def test_split_factors_and_frozen_base(block, tmp_path):
-    _, base, state = block
+    _, base, state, _ = block
     before = {k: w.clone() for k, w in base.items()}
     factors = loader.load_distill_adapter(tmp_path, "dmd", base)
-    assert factors.keys() == {k.removesuffix(".weight") for k in base}
+    opsd = loader.load_distill_adapter(tmp_path, "opsd", base)
+    assert factors.keys() == opsd.keys() == {k.removesuffix(".weight") for k in base}
     x = torch.arange(8, dtype=torch.bfloat16).view(2, 4)
     for name, f in factors.items():
         assert (f.rank, f.alpha) == (128, 64)
@@ -72,9 +75,12 @@ def test_split_factors_and_frozen_base(block, tmp_path):
         down = state[prefix + ".lora_down.weight"].bfloat16()
         up = [state[k].bfloat16() for k in sorted(state) if k.startswith(prefix + ".lora_up")]
         parts = [F.linear(F.linear(x, d), u) for d, u in zip(down.split(128), up, strict=True)]
-        assert torch.equal(f.delta(x), torch.cat(parts, -1) * 0.5)
+        expected = torch.cat(parts, -1) * 0.5
+        assert torch.equal(f.delta(x), expected)
+        assert torch.equal(opsd[name].delta(x), -expected)
     digest = loader.factor_digest(factors)
     assert digest == loader.factor_digest(dict(reversed(factors.items())))
+    assert digest != loader.factor_digest(opsd)  # Only the down factors differ.
     factors["dit.blocks.0.attn.qkv"].up[2].zero_()
     assert digest != loader.factor_digest(factors)
     del factors["dit.blocks.0.ffn.w1"]
@@ -83,10 +89,9 @@ def test_split_factors_and_frozen_base(block, tmp_path):
 
 
 @torch.random.fork_rng(devices=[])
-def test_vendor_outputs(block, tmp_path, monkeypatch):
+def test_vendor_outputs(block, tmp_path):
     vendor = pytest.importorskip("longcat_video.modules.lora_utils")
-    model, base, state = block
-    pin(tmp_path, monkeypatch, "opsd", state)
+    model, base, _, state = block
     factors = loader.load_distill_adapter(tmp_path, "opsd", base)
     net = vendor.create_lora_network(model, state, 1.0, 128, 64)
     net.load_state_dict(state, strict=True)
@@ -100,10 +105,8 @@ def test_vendor_outputs(block, tmp_path, monkeypatch):
 
 
 def test_reject_swapped_and_missing(block, tmp_path, monkeypatch):
-    _, base, state = block
-    down = next(k for k in state if k.endswith("lora_down.weight"))
-    path = pin(tmp_path, monkeypatch, "opsd", {**state, down: -state[down]})
-    shutil.copyfile(tmp_path / ADAPTER_PATHS["dmd"], path)
+    _, base, state, _ = block
+    shutil.copyfile(tmp_path / ADAPTER_PATHS["dmd"], tmp_path / ADAPTER_PATHS["opsd"])
     with pytest.raises(ValueError, match="SHA-256"):
         loader.load_distill_adapter(tmp_path, "opsd", base)
     missing = "dit.blocks.0.ffn.w3.weight"
@@ -111,6 +114,10 @@ def test_reject_swapped_and_missing(block, tmp_path, monkeypatch):
         loader.load_distill_adapter(
             tmp_path, "dmd", {k: v for k, v in base.items() if k != missing}
         )
+    scale = next(k for k in state if k.endswith("alpha_scale"))
+    pin(tmp_path, monkeypatch, "dmd", {**state, scale: torch.tensor(1.0)})
+    with pytest.raises(ValueError, match="wrong alpha"):
+        loader.load_distill_adapter(tmp_path, "dmd", base)
     del state[next(k for k in state if k.endswith("blocks.2.weight"))]
     pin(tmp_path, monkeypatch, "dmd", state)
     with pytest.raises(ValueError, match="lora_up.blocks.2"):
