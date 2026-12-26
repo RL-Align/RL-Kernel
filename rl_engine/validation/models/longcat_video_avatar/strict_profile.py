@@ -49,6 +49,7 @@ are ported from ``rl_engine/models/ltx/strict_profile.py`` (#1382).
 from __future__ import annotations
 
 import contextlib
+import importlib.metadata
 import os
 import re
 import subprocess
@@ -159,10 +160,9 @@ def read_identity(device: torch.device | None = None) -> dict[str, str]:
         capability = ".".join(map(str, torch.cuda.get_device_capability(device)))
         command = ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]
         driver = subprocess.check_output(command, text=True).split()[0]
-    with contextlib.suppress(ImportError):
-        import flash_attn
-
-        flash_attn_version = str(flash_attn.__version__)
+    with contextlib.suppress(importlib.metadata.PackageNotFoundError):
+        # Not flash_attn.__version__, which leaves out the local part that names the build.
+        flash_attn_version = importlib.metadata.version("flash-attn")
     return {
         "device_kind": kind,
         "device_name": name,

@@ -215,6 +215,13 @@ def test_each_identity_field(name):
         check(make_record(identity={**identity, name: "other"}))
 
 
+def test_identity_names_the_flash_attn_build(monkeypatch):
+    """Two builds of one release differ only in the local part of the wheel's version."""
+    builds = {"flash-attn": "2.8.4+cu130torch2110"}
+    monkeypatch.setattr(importlib.metadata, "version", builds.__getitem__)
+    assert read_identity(torch.device("cpu"))["flash_attn_version"] == "2.8.4+cu130torch2110"
+
+
 def test_unapproved_route_is_named():
     good = make_record()
     for route in (
