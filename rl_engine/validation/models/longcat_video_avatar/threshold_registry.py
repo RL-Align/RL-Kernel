@@ -19,6 +19,8 @@ new digest, is for the review of the JSON file. IDs, digests and the names of st
 taken as given: a tensor named after another block gets that block's limit. The calling row
 reads them from its sealed manifests, traces and run records. Those must also show that the runs
 had the same weights, adapter phase, code revision, card and versions.
+For the released fixtures, ``released_fixtures`` has the names of streams and blocks, and its
+``input_sha256`` makes the digest of a call, with the adapter phase in it.
 
 A module checked alone is an operator check (rule 1), not an entry. Whisper on one waveform has
 fewer than six inputs, so its row calls ``within_fp32_reduction_tier`` directly.
