@@ -3,5 +3,6 @@
 # Unified patches contain whitespace-only context lines by design.
 *.patch text eol=lf -whitespace
 
-# Archived evidence is relocated verbatim, including its original line endings.
+# Archived evidence and hash-pinned upstream fixtures keep exact raw bytes.
 reports/archive/** -text -whitespace
+tests/models/qwen4/fixtures/** -text -whitespace
