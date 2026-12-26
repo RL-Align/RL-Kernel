@@ -1,0 +1,73 @@
+# Batch-invariant token linear
+
+Use the same projection for a single token, a batch of tokens or packed Q/K/V
+weights. The caller chooses the projection dimensions and bias.
+
+```python
+from rl_engine.backends.cuda.gemm.token_linear import token_linear
+
+y = token_linear(x, weight, bias)
+```
+
+The CUDA operator takes BF16 `x[..., K]` and `weight[N, K]` with an optional
+BF16 or FP32 `bias[N]`. Each row accumulates in FP32 in a fixed order. Bias
+is added in FP32 before rounding once to BF16. Set `out_dtype=torch.float32`
+to inspect the accumulator. The output shape is `[..., N]`.
+
+For BF16 inputs, Triton uses 64×64 tiles for up to 1,048,576 output elements
+and 128×128 tiles for larger outputs. On SM90, small tiles use five pipeline
+stages when K ≥ 320 and three otherwise. For at least 4,194,304 output elements
+and K ≥ 1,024, SM90 uses 128×256 tiles. All configurations traverse K in the
+same order, 64 elements at a time. The kernel omits K bounds checks when K
+is divisible by 64.
+
+For aligned BF16 products, eager execution reuses a Triton launcher or a
+Quack execution plan. RL-Kernel's launcher cache holds up to 128 entries.
+Triton and Quack manage their own caches separately. The launcher key
+includes the device, matrix dimensions and strides, backend, weight
+orientation and bias type (absent, BF16 or FP32). Each call uses the current
+tensors and CUDA stream. The cache retains no tensors. FP32 results and
+`torch.compile` bypass this cache. Misaligned Triton views use regular JIT
+dispatch.
+
+On SM90 and SM100, `backend="quack"` uses `quack-kernels`. With the plan
+API, small SM90 outputs (up to 1,048,576 elements) use 64×128 tiles without
+clustering. Larger outputs and SM100 use Quack's architecture defaults.
+Older releases without plan replay use Quack's untuned GEMM interface.
+Quack requires 16-byte aligned operands and bias. Each output row must span
+a multiple of 16 bytes (8 BF16 or 4 FP32 elements). For BF16 output, Quack
+also requires K divisible by 8 when computing input or weight gradients.
+This extra constraint does not apply to inference or bias-only gradients.
+Backward copies the upstream gradient only if a Quack GEMM needs a different layout.
+
+FP32 upstream gradients use the IEEE Triton path for both backends. Bias
+gradients accumulate in FP32 in groups of 256 rows, then in group order.
+There is no cuBLAS fallback.
+
+With identical weights and upstream rows, regrouping tokens preserves each
+output row and input gradient. Weight and bias gradients reduce the rows
+of one call in a fixed order. Accumulating separately rounded microbatch
+gradients can change their bits.
+
+Packing Q/K/V into one weight gives the same output and weight-gradient
+bytes as three projections. The packed input gradient rounds once after
+the full dot product. Three separate calls round their input gradients
+before autograd adds them, so their sum can differ. We check both against
+the same FP64 reference under the WS1 gradient tolerance. Keep the packing
+fixed across training runs that require bitwise reproducibility.
+
+## Reproduce
+
+Run from the repository root. The operator check uses the WS1 reduction
+tolerances. The benchmark reports median CUDA time and peak allocated memory
+against PyTorch/cuBLAS for 256, 390 and 2,730 tokens. Add `--quack` to include
+the optional backend.
+
+```bash
+python -m pytest -q tests/ops/gemm/test_token_linear.py
+python tools/validation/operators/check_operator.py --op token_linear --candidate cuda --device cuda --dtype bf16 --batch 1 --seq 256 --k-dim 192 --n-dim 2048 --check-grad
+python -m benchmarks.operators.gemm.benchmark_token_linear
+```
+
+Adapted from [Wan row 07 by @daii-0818](https://github.com/RL-Align/RL-Kernel/pull/1364)
+for [Cosmos3 row 10](https://github.com/RL-Align/RL-Kernel/issues/1476).
