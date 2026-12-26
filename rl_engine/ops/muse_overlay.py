@@ -139,21 +139,25 @@ LMHEAD_LOGP = OverlayOp(
     },
 )
 
-# SM100 build (KERNEL_ALIGN_SM100=1): the same ops on kernels for B200, under their own ids. gated_attn is
-# the mma.sync schedule of the same source ("both schedules produce the same bytes"); no tcgen05 version
-# exists. An op without its SM100 kernels in _C raises (``require``), as on SM90.
+# SM100 build (KERNEL_ALIGN_SM100=1): the same ops on kernels for B200, under their own ids.
+# gated_attn runs the schedules of csrc/cuda/attention/gated_attention_sm100.cuh, which return the
+# bytes of the mma.sync kernels of the pinned source. An op without its SM100 kernels in _C raises
+# (``require``), as on SM90.
 if sm100_build():
     GATED_ATTN = replace(
         GATED_ATTN,
-        build_id="gated_attn@6ceb637edf4809ac1c00ec1ce4b30b544113d93a;sm100a=1",
+        build_id="gated_attn@6ceb637edf4809ac1c00ec1ce4b30b544113d93a;sm100a=2",
         symbols={
-            "decode": GATED_ATTN.symbols["decode"],
-            "prefill": (f"{_GA_NS}::fwd_monolithic_kernel",),
+            "decode": (
+                f"{_GA_NS}::sm100::decode_sm100_kernel",
+                f"{_GA_NS}::sm100::decode_merge_sm100_kernel",
+            ),
+            "prefill": (f"{_GA_NS}::sm100::fwd_sm100_kernel",),
             "train": (
-                f"{_GA_NS}::fwd_monolithic_kernel",
-                f"{_GA_NS}::bwd_delta_kernel",
-                f"{_GA_NS}::bwd_dq_kernel",
-                f"{_GA_NS}::bwd_dkdv_partial_kernel",
+                f"{_GA_NS}::sm100::fwd_sm100_kernel",
+                f"{_GA_NS}::bwd_preprocess_kernel",
+                f"{_GA_NS}::sm100::bwd_dq_sm100_kernel",
+                f"{_GA_NS}::sm100::bwd_dkdv_sm100_kernel",
                 f"{_GA_NS}::bwd_combine_kernel",
             ),
         },
