@@ -36,6 +36,8 @@ try succeeded. The record does not show:
   another dispatch mode switches on itself.
 - Work outside the block, in another process or in another Python thread, and whether the recorded
   environment variables had their values before the first CUDA call, as they must.
+- Which copy of flash_attn was imported. ``flash_attn_version`` is the one of the installed wheel.
+  It names the build only if the wheel has a local version.
 - Which cuBLAS and cuDNN were loaded. ``cuda_version`` is the one that PyTorch was built for.
 - The memory peak before a reset or a nested ``record_run`` inside the block.
 - That the values are correct.

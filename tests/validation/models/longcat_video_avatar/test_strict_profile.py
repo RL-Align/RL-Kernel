@@ -222,6 +222,14 @@ def test_identity_names_the_flash_attn_build(monkeypatch):
     assert read_identity(torch.device("cpu"))["flash_attn_version"] == "2.8.4+cu130torch2110"
 
 
+def test_identity_without_flash_attn(monkeypatch):
+    def missing(name):
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", missing)
+    assert read_identity(torch.device("cpu"))["flash_attn_version"] == "none"
+
+
 def test_unapproved_route_is_named():
     good = make_record()
     for route in (
