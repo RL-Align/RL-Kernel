@@ -9,6 +9,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from rl_engine.integrations.engines.rollout.vllm import ascend_attention
 from rl_engine.integrations.engines.rollout.vllm import runtime as vllm_runtime
 from rl_engine.runtime.plan import IntegrationPlan
 
@@ -43,6 +44,7 @@ def test_attention_rollout_binds_qk_without_attention_kernel(monkeypatch):
         "rl_engine.integrations.engines.rollout.vllm.ascend_qk.bind_rollout_qk",
         lambda layer: bound.append(layer),
     )
+    monkeypatch.setattr(ascend_attention, "install_ascend_attention", lambda *_: lambda: None)
     monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", lambda *_: None)
 
     integration = vllm_runtime.install_vllm_integration(
@@ -90,6 +92,7 @@ def test_failed_later_hook_restores_qk_init(monkeypatch):
     def fail(*_args, **_kwargs):
         raise RuntimeError("ffn hook failed")
 
+    monkeypatch.setattr(ascend_attention, "install_ascend_attention", lambda *_: lambda: None)
     monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", fail)
     with pytest.raises(RuntimeError, match="ffn hook failed"):
         vllm_runtime.install_vllm_integration(
