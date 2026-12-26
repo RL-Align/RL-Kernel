@@ -97,7 +97,7 @@ _SEEN: set = set()
 def maybe_inspect(forward_batch, model) -> None:
     """Never raises: a failed description is written instead."""
     target = os.environ.get("RL_KERNEL_INKLING2_SGLANG_INSPECT")
-    if not target or torch.cuda.is_current_stream_capturing():
+    if not target or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
         return
     mode = getattr(forward_batch.forward_mode, "name", str(forward_batch.forward_mode))
     if mode in _SEEN or forward_batch.batch_size < 2:
