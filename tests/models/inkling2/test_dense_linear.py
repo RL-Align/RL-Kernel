@@ -225,13 +225,15 @@ def test_bf16_forward_and_dx_dispatch_by_arch(monkeypatch, major):
 
 
 @pytest.mark.parametrize("name,k,n,out", [*SHAPES, ("q_group", 2304, 6552, BF16)])
-@pytest.mark.parametrize("rows", [1, 17, 64, 200, 512, 513])
+@pytest.mark.parametrize("rows", [1, 8, 16, 17, 64, 200, 512, 513])
 def test_small_tile_gives_the_pinned_bits(name, k, n, out, rows):
     """A decode-sized forward takes small tiles on SM100 and keeps every bit."""
     x, w = _make(k, n, rows, seed=31)
     small = dl._small_tile(x, w)
     sm100 = torch.cuda.get_device_capability()[0] >= 10
     assert (small is not None) == (sm100 and rows <= dl.SMALL_ROWS and k % 128 == 0)
+    if small is not None:
+        assert small.rows == (16 if rows <= 16 and n > 1024 and k % 256 == 0 else 64)
     pinned = dl._triton_forward(x, w, out)
     got = dl._forward(x, w, out)
     assert got.dtype == pinned.dtype and torch.equal(got, pinned)

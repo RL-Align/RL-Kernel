@@ -46,6 +46,7 @@ FAST_LINEAR_KERNEL_ID = (
     "[bf16-mma,fp32-acc,bm128-bk64,no-split-k;dw=row-chunks-in-order;cast-in-epilogue]"
     "+bf16-fwd-dx[sm100]=torch._grouped_mm[cutlass,no-split-k]"
     "+fwd-rows<=512[sm100]=bm64-bk128"
+    "+fwd-rows<=16[sm100,n>1024]=bm16-bk256"
 )
 FAST_GEMM_KERNEL_ID = (
     "rl_engine.triton.inkling2_rowwise_tc_gemm"
@@ -88,7 +89,9 @@ def _one_group(m: int, device: torch.device) -> torch.Tensor:
 
 # Forward GEMMs of a decode-sized batch.  Measured on B200 (64 rows, 128 to 6552 outputs):
 # 6-8 us instead of 10-21 us, every tested tile bitwise equal to the pinned one.
+# At most 16 rows and more than 1024 outputs: 7 us with 16-row tiles instead of 10-13 us.
 SMALL_ROWS = 512
+_TINY_ROWS = 16
 _SMALL_MAX_N = 8192  # wider outputs (the LM head) already have enough tiles
 
 
@@ -105,6 +108,8 @@ def _small_tile(x: torch.Tensor, weight: torch.Tensor) -> _k.GemmTile | None:
         or not _k._is_sm100(x.device)
     ):
         return None
+    if x.shape[0] <= _TINY_ROWS and n > 1024 and k % 256 == 0:
+        return _k.GemmTile(rows=16, cols=32 if n <= 4096 else 64, k=256, stages=4)
     return _k.GemmTile(rows=64, cols=32 if n <= 256 else 64, k=128, stages=4)
 
 
