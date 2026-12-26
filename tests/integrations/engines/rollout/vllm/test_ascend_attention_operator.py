@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Check paged layouts, dynamic request boundaries and eager-only Ascend hooks."""
+"""Check paged layouts, dynamic request boundaries and Ascend eager and decode graph hooks."""
 
 from __future__ import annotations
 
@@ -190,6 +190,9 @@ def test_route_selection(monkeypatch, case):
 
 
 def test_instance_hooks_keep_framework_cache_write_and_profile_out_of_evidence(monkeypatch):
+    # This mock eager forward runs outside the vLLM worker forward context.
+    monkeypatch.setattr(hooks, "_capturing", lambda: False)
+
     class Linear:
         pass
 
@@ -349,3 +352,110 @@ def test_unexpected_capture_is_rejected(monkeypatch):
     monkeypatch.setattr(torch, "npu", NS(is_current_stream_capturing=lambda: True), raising=False)
     with pytest.raises(RuntimeError, match="enforce_eager"):
         hooks.AscendRolloutAttention(None)(None, None, None, None, None, None, None)
+
+
+def test_decode_graph_config():
+    impl = Backend()
+    impl.vllm_config.model_config.enforce_eager = False
+    impl.vllm_config.compilation_config = NS(cudagraph_mode=NS(name="FULL_DECODE_ONLY"))
+    hooks._validate_impl(impl, Backend)
+
+
+@pytest.mark.parametrize("bnsd", [False, True])
+@pytest.mark.parametrize("device", ["cpu", "npu"])
+def test_decode_graph_replay(bnsd, device):
+    from rl_engine.platforms.device import _npu_available
+
+    if device == "npu" and not _npu_available():
+        pytest.skip("requires Ascend graph runtime and _C_npu")
+    real = device == "npu"
+    kernel = hooks.DeterministicAttentionAscendOp() if real else NativeAttentionOp()
+    dtype = torch.bfloat16 if real else torch.float32
+    torch.manual_seed(892)
+    cache = torch.randn(2, 4, 128, 2, 128, dtype=dtype)
+    cache[:, 3].fill_(float("nan"))
+    if bnsd:
+        cache = cache.transpose(2, 3).contiguous()
+    cache = cache.to(device)
+    q = torch.randn(2, 4, 128, dtype=dtype).to(device)
+    out = torch.empty_like(q)
+    meta = metadata(2, [0, 1, 2], [1, 1], [[0, -1], [1, -1]])
+    meta.slot_mapping = torch.tensor([0, 128], device=device)
+    meta.seq_lens_gpu = meta.seq_lens_gpu.to(device)
+    meta.block_tables = meta.block_tables.to(device)
+    meta.attn_state = NS(name="DecodeOnly")
+    meta.max_query_len = 1
+
+    def step():
+        return paged_dense_attention(
+            kernel,
+            q,
+            cache,
+            meta,
+            out,
+            num_kv_heads=2,
+            scale=128**-0.5,
+            use_bnsd=bnsd,
+            graph_decode=True,
+        )
+
+    with torch.inference_mode():
+        if real:
+            stream = torch.npu.Stream()
+            stream.wait_stream(torch.npu.current_stream())
+            with torch.npu.stream(stream):
+                for _ in range(3):
+                    step()
+            torch.npu.current_stream().wait_stream(stream)
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, stream=stream):
+                step()
+            replay = graph.replay
+        else:
+            replay = step
+        for lengths, pages, slots in [
+            ([127, 128], [[1, -1], [0, 3]], [254, 127]),
+            ([129, 0], [[2, 0], [-1, -1]], [0, -1]),
+            ([128, 135], [[0, 3], [1, 2]], [127, 262]),
+        ]:
+            q.add_(0.125)
+            meta.seq_lens_gpu.copy_(torch.tensor(lengths, dtype=torch.int32))
+            meta.block_tables.copy_(torch.tensor(pages, dtype=torch.int32))
+            meta.slot_mapping.copy_(torch.tensor(slots))
+            replay()
+            # Compare against the unpadded eager path after in-place metadata changes.
+            meta.num_actual_tokens = 1 if slots[1] < 0 else 2
+            expected = run(q, cache, meta, bnsd, kernel)
+            if real:
+                assert torch.equal(out, expected)
+            else:
+                torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-6)
+        meta.block_tables[0, 0] = 99
+        replay()
+        assert out[0].isnan().all()
+        assert out[1].isfinite().all()
+
+
+def test_graph_hook_uses_device_metadata(monkeypatch):
+    monkeypatch.setattr(hooks, "_capturing", lambda: True)
+    monkeypatch.setattr(hooks, "_is_npu_tensor", lambda x: True)
+    impl = Backend()
+    impl._rl_decode_graph = True
+    op = hooks.AscendRolloutAttention(NativeAttentionOp())
+    meta = metadata(0, [], [1, 0], [[0], [-1]])
+    meta.slot_mapping = torch.tensor([0, -1])
+    meta.attn_state = NS(name="DecodeOnly")
+    meta.max_query_len = 1
+    q = torch.randn(2, 4, 128, dtype=torch.bfloat16)
+    cache = torch.randn(2, 1, 4, 2, 128, dtype=q.dtype)
+    out = torch.empty_like(q)
+    op(impl, q, None, None, cache, meta, out)
+    assert op.provenance["profile_only"]
+    assert torch.equal(out[0], cache[1, 0, 0].repeat_interleave(2, dim=0))
+    assert not out[1].count_nonzero()
+    meta.seq_lens_gpu = None
+    with pytest.raises(ValueError, match="resident"):
+        op(impl, q, None, None, cache, meta, out)
+    meta.max_query_len = 2
+    with pytest.raises(RuntimeError, match="FULL_DECODE_ONLY"):
+        op(impl, q, None, None, cache, meta, out)

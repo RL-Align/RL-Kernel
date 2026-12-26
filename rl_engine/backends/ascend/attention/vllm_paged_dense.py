@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Eager paged KV reader for the Ascend dense deterministic attention kernel."""
+"""Paged KV reader for the Ascend dense deterministic attention kernel."""
 
 from __future__ import annotations
 
@@ -72,9 +72,10 @@ def paged_dense_attention(
     num_kv_heads: int,
     scale: float,
     use_bnsd: bool,
+    graph_decode: bool = False,
 ) -> Tensor:
     """Consume the cache after the framework's write. Query rows are packed THD."""
-    actual = int(metadata.num_actual_tokens)
+    actual = query.size(0) if graph_decode else int(metadata.num_actual_tokens)
     if query.ndim != 3 or not 0 <= actual <= query.size(0):
         raise ValueError("invalid packed query or num_actual_tokens")
     if (
@@ -105,6 +106,10 @@ def paged_dense_attention(
         or table.dtype not in (torch.int32, torch.int64)
     ):
         raise ValueError("expected a 2-D integer block table")
+    if graph_decode:
+        return _graph_decode(
+            kernel, query, key, value, metadata, output, block_size, scale, use_bnsd
+        )
     requests = _requests(metadata, actual, block_size, table)
     # Validate all live pages before writing any output. Unused slots may be -1.
     pages = torch.cat([r[3] for r in requests]).to(device=query.device, dtype=torch.long)
@@ -122,4 +127,62 @@ def paged_dense_attention(
         # Bottom-right causal alignment includes the entire cached prefix.
         result = kernel.forward(q, k, v, causal=True, scale=scale)
         heads[start:end].copy_(result.squeeze(0).transpose(0, 1))
+    return output
+
+
+def _graph_decode(kernel, query, key, value, metadata, output, block_size, scale, bnsd):
+    """One token per row. All replay-dependent decisions stay on device."""
+    rows = query.size(0)
+    table = metadata.block_tables
+    lengths = getattr(metadata, "seq_lens_gpu", None)
+    slots = getattr(metadata, "slot_mapping", None)
+    for x in (lengths, slots):
+        if (
+            not isinstance(x, Tensor)
+            or x.ndim != 1
+            or x.size(0) < rows
+            or x.device != query.device
+            or x.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError("graph decode requires resident seq_lens_gpu and slot_mapping")
+    if table.device != query.device or table.size(0) < rows or not table.size(1) or not key.size(0):
+        raise ValueError("graph decode requires a resident block table covering the bucket")
+    capacity = block_size * table.size(1)
+    positions = torch.arange(capacity, device=query.device, dtype=torch.int32)
+    # Bound temporary dense storage per launch. Loop bounds depend only on
+    # capture shapes, never the live batch, page IDs or sequence lengths.
+    row_bytes = table.size(1) * key[0].numel() * key.element_size()
+    chunk = max(1, (32 << 20) // row_bytes)
+    for start in range(0, rows, chunk):
+        batch = slice(start, min(start + chunk, rows))
+        ids = table[batch]
+        size = lengths[batch, None]
+        active = slots[batch, None] >= 0
+        valid = (positions[None, :] < size) & active
+        legal = (ids >= 0) & (ids < key.size(0))
+        needed = valid.view(ids.size(0), -1, block_size).any(dim=-1)
+        bad = (needed & ~legal).any(dim=1, keepdim=True) | (size > capacity) | (size <= 0)
+        pages = torch.where(needed & legal, ids, 0).flatten().long()
+
+        def gather(cache):
+            blocks = cache.index_select(0, pages)
+            if bnsd:
+                blocks = blocks.transpose(1, 2)
+            dense = blocks.reshape(ids.size(0), capacity, blocks.size(2), blocks.size(3))
+            # Padded cache values can be uninitialized (including NaN).
+            return torch.where(valid[:, :, None, None], dense, 0.0).transpose(1, 2).contiguous()
+
+        # Give padded rows a finite dummy key. Invalid live metadata produces
+        # a visible NaN rather than silently attending to a substituted page.
+        mask = valid | (positions[None, :] == 0)
+        result = kernel.forward(
+            query[batch].unsqueeze(2),
+            gather(key),
+            gather(value),
+            causal=True,
+            scale=scale,
+            key_padding_mask=mask,
+        ).squeeze(2)
+        result = torch.where(bad[:, :, None], float("nan"), result)
+        output.view_as(query)[batch].copy_(torch.where(active[:, :, None], result, 0.0))
     return output
