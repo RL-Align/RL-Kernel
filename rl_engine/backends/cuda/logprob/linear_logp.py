@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 from typing import Any, Optional
 
@@ -48,6 +49,26 @@ SM90_LINEAR_LOGP_CONTRACT_VERSION = "cuda-fused-linear-logp-sm90-contract-v1"
 # ``csrc/cuda/logprob/fused_linear_logp_sm90.cu``: the vocab-split count is a function
 # of V only, never of batch shape, occupancy, or SM count.
 SM90_N_SPLIT_CONTRACT = 64
+
+
+@contextlib.contextmanager
+def _ieee_fp32_matmul():
+    """Run FP32 matmuls in full FP32 regardless of the process-wide TF32 setting."""
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, "fp32_precision"):  # torch >= 2.9
+        saved = matmul.fp32_precision
+        matmul.fp32_precision = "ieee"
+        try:
+            yield
+        finally:
+            matmul.fp32_precision = saved
+    else:
+        saved = matmul.allow_tf32
+        matmul.allow_tf32 = False
+        try:
+            yield
+        finally:
+            matmul.allow_tf32 = saved
 
 
 def _env_disabled(name: str) -> bool:
@@ -1025,7 +1046,12 @@ class _StrictLinearLogpAutograd(torch.autograd.Function):
         if grad_logp is None and grad_lse is None:
             return (None, None, None, None, None, None)
         temp = temperature if temperature.numel() else None
-        with torch.no_grad():
+        need_hidden, need_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        need_bias = ctx.has_bias and ctx.needs_input_grad[2]
+        # The FP32 GEMMs below must not pick up a process-wide TF32 switch
+        # (Megatron-style trainers often enable it), or the strict gradient bytes
+        # would depend on it.
+        with torch.no_grad(), _ieee_fp32_matmul():
             # Keep the backward GEMMs dtype-consistent. The fused forward
             # contract is BF16 input/output-weight, while its log-sum-exp
             # statistics and the autograd upstream are FP32.
@@ -1057,12 +1083,16 @@ class _StrictLinearLogpAutograd(torch.autograd.Function):
             dlogits[rows, target] += logp_grad
             if temp is not None:
                 dlogits = dlogits / temp.reshape(-1, 1)
-            grad_hidden = dlogits.matmul(weight_f)
-            grad_weight = dlogits.transpose(0, 1).matmul(hidden_f)
-            grad_bias = dlogits.sum(0) if ctx.has_bias else None
+            # Only the requested gradients: a frozen LM head (LoRA) must not pay for a
+            # [V, D] FP32 weight gradient.
+            grad_hidden = dlogits.matmul(weight_f) if need_hidden else None
+            grad_weight = dlogits.transpose(0, 1).matmul(hidden_f) if need_weight else None
+            grad_bias = dlogits.sum(0) if need_bias else None
         return (
-            grad_hidden.reshape((*tuple(ctx.lead_shape), weight.size(1))).to(ctx.hidden_dtype),
-            grad_weight.to(ctx.weight_dtype),
+            None
+            if grad_hidden is None
+            else grad_hidden.reshape((*tuple(ctx.lead_shape), weight.size(1))).to(ctx.hidden_dtype),
+            None if grad_weight is None else grad_weight.to(ctx.weight_dtype),
             None if grad_bias is None else grad_bias.to(ctx.bias_dtype),
             None,
             None,
