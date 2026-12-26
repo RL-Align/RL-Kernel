@@ -731,3 +731,153 @@ def test_record_installed_hook_deduplicates_whitespace_and_empty_entries():
 
     restore_second()
     assert integration.readback()["installed_hooks"]["attention"] == "a, , b"
+
+
+def test_record_installed_hook_rollback_persistence_error_does_not_mask_original_exception():
+    from contextlib import ExitStack
+
+    from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    plan = IntegrationPlan.from_case_ids(attention="R/P")
+    integration = MegatronIntegration(plan, rl_kernel_operators={})
+    integration.record_installed_hook("attention", "prior.hook")
+
+    persist_calls = 0
+
+    def fail_persist():
+        nonlocal persist_calls
+        persist_calls += 1
+        raise RuntimeError("rollback persistence failed")
+
+    restore_cb = megatron_runtime._record_installed_hook(integration, "attention", "new.hook")
+    assert integration.readback()["installed_hooks"]["attention"] == "prior.hook,new.hook"
+    integration._persist_readback = fail_persist
+
+    with pytest.raises(ValueError, match="original installation failure") as exc_info:
+        with ExitStack() as undo:
+            undo.callback(restore_cb)
+            raise ValueError("original installation failure")
+
+    assert isinstance(exc_info.value, ValueError)
+    assert str(exc_info.value) == "original installation failure"
+    assert integration.readback()["installed_hooks"]["attention"] == "prior.hook"
+    assert persist_calls == 1
+
+    # Calling restore a second time is an idempotent no-op and does not re-persist.
+    restore_cb()
+    assert integration.readback()["installed_hooks"]["attention"] == "prior.hook"
+    assert persist_calls == 1
+
+
+def test_megatron_install_rollback_persistence_error_preserves_original_exception(monkeypatch):
+    import rl_engine.backends.ascend.gemm.det_gemm as det_gemm
+    import rl_engine.backends.ascend.logprob.logp as logp_mod
+    from rl_engine.integrations.common.state import (
+        clear_active_integration,
+        get_active_integration,
+    )
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    fake = _install_full_fake_megatron_for_rollback(monkeypatch)
+    monkeypatch.setenv("RL_KERNEL_LAYER_ALIGNMENT_DIAGNOSTICS", "1")
+    monkeypatch.setattr(megatron_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(det_gemm, "DetGemmAscendOp", lambda: SimpleNamespace())
+    monkeypatch.setattr(logp_mod, "FusedLogpAscendOp", lambda: SimpleNamespace())
+    monkeypatch.setattr(
+        megatron_runtime, "_strict_attention_projection_op", lambda: SimpleNamespace()
+    )
+
+    class FakeAttention:
+        def forward(self, value):
+            return value
+
+    class FakeFFN:
+        def forward(self, value):
+            return value
+
+    orig_layer_fwd = fake.TransformerLayer.forward
+    orig_gpt_init = fake.GPTModel.__init__
+    orig_col_fwd = fake.ColumnParallelLinear.forward
+    orig_col_impl = fake.ColumnParallelLinear._forward_impl
+    orig_row_impl = fake.RowParallelLinear._forward_impl
+    orig_tp_ce = fake.tensor_parallel.vocab_parallel_cross_entropy
+    orig_ce_ce = fake.cross_entropy.vocab_parallel_cross_entropy
+    orig_attn_init = fake.SelfAttention.__init__
+    orig_block_init = fake.TransformerBlock.__init__
+    orig_fake_attn_fwd = FakeAttention.forward
+    orig_fake_ffn_fwd = FakeFFN.forward
+
+    created_integrations = []
+    real_integration_cls = megatron_runtime.MegatronIntegration
+    fail_on_persist = {"armed": False, "calls": 0}
+
+    def capture_integration(*args, **kwargs):
+        inst = real_integration_cls(*args, **kwargs)
+        orig_persist = inst._persist_readback
+
+        def flaky_persist():
+            if fail_on_persist["armed"]:
+                fail_on_persist["calls"] += 1
+                raise RuntimeError("rollback persistence failed")
+            return orig_persist()
+
+        inst._persist_readback = flaky_persist
+        created_integrations.append(inst)
+        return inst
+
+    monkeypatch.setattr(megatron_runtime, "MegatronIntegration", capture_integration)
+
+    real_set_active = megatron_runtime.set_active_integration
+
+    def arm_and_fail_publish(*args, **kwargs):
+        del args, kwargs
+        fail_on_persist["armed"] = True
+        raise ValueError("original installation failure")
+
+    monkeypatch.setattr(megatron_runtime, "set_active_integration", arm_and_fail_publish)
+
+    plan = IntegrationPlan.from_case_ids(attention="R/P", ffn="R/P", logp="R/P")
+    clear_active_integration("megatron")
+    try:
+        with pytest.raises(ValueError, match="original installation failure") as exc_info:
+            megatron_runtime.install_megatron_integration(
+                plan,
+                attention_classes=(FakeAttention,),
+                ffn_classes=(FakeFFN,),
+            )
+
+        assert isinstance(exc_info.value, ValueError)
+        assert fail_on_persist["calls"] > 0
+        assert created_integrations[-1].readback()["installed_hooks"] == {}
+        assert get_active_integration("megatron") is None
+        assert fake.TransformerLayer.forward is orig_layer_fwd
+        assert not hasattr(
+            fake.TransformerLayer, megatron_runtime._STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER
+        )
+        assert fake.GPTModel.__init__ is orig_gpt_init
+        assert not hasattr(fake.GPTModel, megatron_runtime._NPU_LOGP_PATCH_MARKER)
+        assert fake.ColumnParallelLinear.forward is orig_col_fwd
+        assert fake.ColumnParallelLinear._forward_impl is orig_col_impl
+        assert fake.RowParallelLinear._forward_impl is orig_row_impl
+        assert fake.tensor_parallel.vocab_parallel_cross_entropy is orig_tp_ce
+        assert fake.cross_entropy.vocab_parallel_cross_entropy is orig_ce_ce
+        assert fake.SelfAttention.__init__ is orig_attn_init
+        assert not hasattr(fake.SelfAttention, megatron_runtime._STRICT_ATTENTION_PATCH_MARKER)
+        assert fake.TransformerBlock.__init__ is orig_block_init
+        assert FakeAttention.forward is orig_fake_attn_fwd
+        assert not hasattr(FakeAttention, megatron_runtime._PATCH_MARKER)
+        assert FakeFFN.forward is orig_fake_ffn_fwd
+        assert not hasattr(FakeFFN, megatron_runtime._PATCH_MARKER)
+
+        # Clean retry succeeds once failures are cleared.
+        fail_on_persist["armed"] = False
+        monkeypatch.setattr(megatron_runtime, "set_active_integration", real_set_active)
+        integration = megatron_runtime.install_megatron_integration(
+            plan,
+            attention_classes=(FakeAttention,),
+            ffn_classes=(FakeFFN,),
+        )
+        assert get_active_integration("megatron") is integration
+    finally:
+        clear_active_integration("megatron")

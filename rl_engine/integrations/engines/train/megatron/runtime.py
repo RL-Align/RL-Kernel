@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import io
+import logging
 import os
 import pathlib
 from collections.abc import Callable, Iterable
@@ -35,6 +36,8 @@ from rl_engine.integrations.engines.train.megatron.operators import (
 )
 from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import _provider_impl
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
+
+logger = logging.getLogger(__name__)
 
 _PATCH_MARKER = "__rl_kernel_original_forward__"
 _STRICT_ATTENTION_PATCH_MARKER = "__rl_kernel_original_strict_attention_init__"
@@ -1447,7 +1450,14 @@ def _record_installed_hook(
     try:
         integration.record_installed_hook(module, merged_hook)
     except BaseException:
-        _restore_in_memory()
+        try:
+            _restore_in_memory()
+        except Exception:
+            logger.warning(
+                "failed to restore in-memory Megatron hook state for %s during rollback",
+                normalized_module,
+                exc_info=True,
+            )
         raise
 
     restored = False
@@ -1460,7 +1470,14 @@ def _record_installed_hook(
         _restore_in_memory()
         persist = getattr(integration, "_persist_readback", None)
         if callable(persist):
-            persist()
+            try:
+                persist()
+            except Exception:
+                logger.warning(
+                    "failed to persist Megatron readback for %s during hook rollback",
+                    normalized_module,
+                    exc_info=True,
+                )
 
     return restore
 
