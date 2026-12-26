@@ -13,6 +13,7 @@ import torch
 
 _DIM = 128
 _BASE = 1_000_000.0
+_MAX_EXACT_FP32_POS = 1 << 24
 
 
 @cache
@@ -136,7 +137,19 @@ def _positions(x, freqs, cu):
     # offsets and already-packed position resets supplied by Megatron.
     if freqs.ndim != 4 or freqs.shape[1:] != (1, 1, _DIM) or freqs.dtype != torch.float32:
         raise RuntimeError("Ascend RoPE expects FP32 [S,1,1,128] frequencies")
-    pos = freqs[:, 0, 0, 0].contiguous()
+    raw_pos = freqs[:, 0, 0, 0].contiguous()
+    if not bool(torch.isfinite(raw_pos).all()):
+        raise RuntimeError("Ascend RoPE expects finite integer positions in freqs")
+    if not bool((raw_pos >= 0).all()):
+        raise RuntimeError("Ascend RoPE expects non-negative integer positions in freqs")
+    if not bool(torch.equal(raw_pos, torch.trunc(raw_pos))):
+        raise RuntimeError("Ascend RoPE expects exact integer positions in freqs")
+    if not bool((raw_pos <= float(_MAX_EXACT_FP32_POS)).all()):
+        raise RuntimeError(
+            "Ascend RoPE positions in freqs exceed exact FP32 integer limit "
+            f"({_MAX_EXACT_FP32_POS})"
+        )
+    pos = raw_pos.to(torch.int64)
     if x.ndim == 4 and cu is None:
         if pos.numel() < x.size(0):
             raise RuntimeError(

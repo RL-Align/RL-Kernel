@@ -16,6 +16,10 @@ def norm(x, weight, *, eps):
 
 def rope(x, positions, *, theta):
     assert theta == 1_000_000
+    if not isinstance(positions, torch.Tensor):
+        raise TypeError(f"positions must be a Tensor, got {type(positions).__name__}")
+    if positions.dtype == torch.bool or positions.is_floating_point() or positions.is_complex():
+        raise TypeError(f"positions must have an integer dtype, got {positions.dtype}")
     freq = positions.float()[:, None] / theta ** (torch.arange(64, device=x.device) / 64)
     a, b = x.float().chunk(2, -1)
     c, s = freq.cos(), freq.sin()
@@ -303,3 +307,54 @@ def test_positions_packed_thd_edge_cases_and_validation():
     # SBHD freqs shorter than S fails closed.
     with pytest.raises(RuntimeError, match="frequency table too short"):
         qk._positions(torch.empty(5, 2, 4, 128), _make_freqs([0, 1, 2]), None)
+
+
+def test_positions_returns_int64_and_validates_freqs_values():
+    cu = torch.tensor([0, 2, 5], dtype=torch.int32)
+
+    sbhd_pos = qk._positions(
+        torch.empty(5, 2, 4, 128), _make_freqs([127, 128, 129, 255, 256]), None
+    )
+    assert sbhd_pos.dtype == torch.int64
+    assert sbhd_pos.tolist() == [127, 128, 129, 255, 256]
+
+    exact_pos = qk._positions(torch.empty(5, 2, 128), _make_freqs([0, 1, 0, 1, 2]), cu)
+    assert exact_pos.dtype == torch.int64
+    assert exact_pos.tolist() == [0, 1, 0, 1, 2]
+
+    packed_pos = qk._positions(torch.empty(5, 2, 128), _make_freqs([0, 1, 2]), cu)
+    assert packed_pos.dtype == torch.int64
+    assert packed_pos.tolist() == [0, 1, 0, 1, 2]
+
+    monotone_pos = qk._positions(torch.empty(5, 2, 128), _make_freqs([0, 1, 2, 3, 4]), cu)
+    assert monotone_pos.dtype == torch.int64
+    assert monotone_pos.tolist() == [0, 1, 0, 1, 2]
+
+    empty_pos = qk._positions(
+        torch.empty(0, 2, 128), _make_freqs([0, 1]), torch.tensor([0, 0], dtype=torch.int32)
+    )
+    assert empty_pos.dtype == torch.int64
+    assert empty_pos.numel() == 0
+
+    max_exact = 1 << 24
+    boundary_pos = qk._positions(torch.empty(1, 1, 1, 128), _make_freqs([float(max_exact)]), None)
+    assert boundary_pos.dtype == torch.int64
+    assert boundary_pos.tolist() == [max_exact]
+
+    # Fail closed on fractional, negative, non-finite, and > 2**24 freqs values.
+    x3 = torch.empty(3, 1, 1, 128)
+    with pytest.raises(RuntimeError, match="exact integer"):
+        qk._positions(x3, _make_freqs([0.0, 0.5, 1.0]), None)
+    with pytest.raises(RuntimeError, match="non-negative"):
+        qk._positions(x3, _make_freqs([-1.0, 0.0, 1.0]), None)
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(RuntimeError, match="finite"):
+            qk._positions(x3, _make_freqs([0.0, bad, 2.0]), None)
+    with pytest.raises(RuntimeError, match="exact FP32 integer limit"):
+        qk._positions(torch.empty(1, 1, 1, 128), _make_freqs([float(max_exact + 2)]), None)
+
+    # CPU mock stub enforces integer positions dtype matching real RoPEAscendOp.
+    x_rope = torch.zeros(2, 2, 128, dtype=torch.bfloat16)
+    for bad_pos in (torch.tensor([0.0, 1.0], dtype=torch.float32), torch.tensor([False, True])):
+        with pytest.raises(TypeError, match="integer dtype"):
+            rope(x_rope, bad_pos, theta=1_000_000)
