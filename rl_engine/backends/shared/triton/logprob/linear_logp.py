@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum_rows
 from rl_engine.reference.logprob.linear_logp import (
     _merge_tp_local_logp,
     _require_distributed_initialized,
@@ -80,12 +81,14 @@ def _linear_logp_fwd_kernel(
             acc += tl.load(b_ptr + vcols, mask=vmask, other=0.0).to(tl.float32)[None, :]
 
         is_t = (vcols[None, :] == target[:, None]) & vmask[None, :]
-        z_t += tl.sum(tl.where(is_t, acc, 0.0), axis=1)
+        z_t += tl.sum(tl.where(is_t, acc, 0.0), axis=1)  # one nonzero lane: exact in any order
         acc = tl.where(vmask[None, :], acc, float("-inf"))
 
         tile_max = tl.max(acc, axis=1)
         new_m = tl.maximum(m, tile_max)
-        s = s * tl.exp(m - new_m) + tl.sum(tl.exp(acc - new_m[:, None]), axis=1)
+        # each row's sum over the tile in the adjacent-pair order (pair_tree)
+        tile_sum = pair_tree_sum_rows(tl.exp(acc - new_m[:, None]))
+        s = s * tl.exp(m - new_m) + tile_sum
         m = new_m
 
     lse = m + tl.log(s)
@@ -255,7 +258,9 @@ class TritonLinearLogpOp:
 #                             count
 #   * within a split ........ ascending-v0 online-softmax chain over
 #                             BLOCK_V-wide tiles; fixed BLOCK_D K-chain inside
-#                             tl.dot with IEEE FP32 accumulation
+#                             tl.dot with IEEE FP32 accumulation; each tile's
+#                             sum of exponentials in the adjacent-pair order
+#                             (pair_tree), not left to Triton's lowering (v2)
 #   * cross-split merge ..... ascending-split sequential scalar chains
 #   * padding lanes ......... -inf to max, exp() -> exact 0 to sum
 #   * temperature ........... multiplies stats and the selected logit by
@@ -266,7 +271,7 @@ class TritonLinearLogpOp:
 # numerically independent, so it is bit-neutral and may be tuned freely.
 # ---------------------------------------------------------------------------
 
-TRITON_LINEAR_LOGP_CONTRACT_VERSION = "triton-fused-linear-logp-contract-v1"
+TRITON_LINEAR_LOGP_CONTRACT_VERSION = "triton-fused-linear-logp-contract-v2"
 TRITON_N_SPLIT_CONTRACT = 64
 
 _DET_BLOCK_N = 32  # bit-neutral row tile
@@ -364,6 +369,7 @@ def _det_linear_logp_partial_kernel(
             val = val * inv_t[:, None]
 
         is_target = (vcols[None, :].to(tl.int64) + vocab_start) == target[:, None]
+        # one nonzero lane at most: exact in any order
         zt += tl.sum(tl.where(is_target & real_mask[None, :], val, 0.0), axis=1)
 
         tile_max = tl.max(val, axis=1)
@@ -371,7 +377,7 @@ def _det_linear_logp_partial_kernel(
         finite = new_m != float("-inf")
         alpha = tl.where(finite, tl.exp(m - new_m), 1.0)
         p = tl.where(finite[:, None], tl.exp(val - new_m[:, None]), 0.0)
-        s = s * alpha + tl.sum(p, axis=1)
+        s = s * alpha + pair_tree_sum_rows(p)  # adjacent-pair order
         m = new_m
 
     base = split.to(tl.int64) * N + rows
