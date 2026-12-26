@@ -1,0 +1,14 @@
+{
+  "scope": "eager cache copies and host lifecycle only",
+  "mode": "gpu",
+  "passed": true,
+  "counts": {
+    "tests": 158,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "process_returncode": 0,
+  "memcheck_requested": true,
+  "full_qw4_19_acceptance": false
+}
