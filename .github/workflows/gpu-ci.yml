@@ -32,9 +32,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Keep each fallback GPU at the same compute capability as target_sm.
         include:
-          - { gpu_id: "NVIDIA RTX A4000",      target_sm: "8.6" }   # SM86
-          - { gpu_id: "NVIDIA H100 80GB HBM3", target_sm: "9.0", force_sm90: "1" }  # SM90
+          - { gpu_id: "NVIDIA RTX A4000", fallback_gpu_id: "NVIDIA A40", target_sm: "8.6" }   # SM86
+          - { gpu_id: "NVIDIA H100 80GB HBM3", fallback_gpu_id: "NVIDIA H100 PCIe", target_sm: "9.0", force_sm90: "1" }  # SM90
 
     steps:
       - name: Checkout secure orchestrator script from base branch
@@ -64,26 +65,13 @@ jobs:
           chmod 600 ~/.ssh/id_ed25519
           ssh-keygen -y -f ~/.ssh/id_ed25519 > /dev/null && echo "key OK" || echo "key BROKEN"
 
-      # Follow-up (#191): to test multiple architectures, add a matrix and pass
-      # GPU_ID + TARGET_SM (+ KERNEL_ALIGN_FORCE_SM90 for Hopper) through to the script.
-      # run_gpu_ci.sh reads all three, normalizes TARGET_SM, asserts the pod matches it,
-      # and forwards KERNEL_ALIGN_FORCE_SM90 into the remote build:
-      #   strategy:
-      #     matrix:
-      #       include:
-      #         - { gpu_id: "NVIDIA RTX A4000",      target_sm: "8.6" }   # Ampere
-      #         - { gpu_id: "NVIDIA A100 80GB PCIe", target_sm: "8.0" }
-      #         - { gpu_id: "NVIDIA H100 PCIe",      target_sm: "9.0", force_sm90: "1" }  # build Hopper TMA/WGMMA kernels
-      #         - { gpu_id: "NVIDIA B200",           target_sm: "10.0" }
-      # Per-arch jobs must NOT fall back to a different-capability GPU: the script
-      # fails fast when the pod arch != requested TARGET_SM, so keep fallback within
-      # the same compute capability (or unset it for these jobs).
       - name: Run GPU tests on RunPod
         env:
           RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
           PR_REPO_URL: ${{ github.event.pull_request.head.repo.clone_url }}
           PR_SHA: ${{ github.event.pull_request.head.sha }}
           GPU_ID: ${{ matrix.gpu_id }}
+          FALLBACK_GPU_ID: ${{ matrix.fallback_gpu_id }}
           TARGET_SM: ${{ matrix.target_sm }}
           KERNEL_ALIGN_FORCE_SM90: ${{ matrix.force_sm90 }}
         run: bash ci/scripts/run_gpu_ci.sh

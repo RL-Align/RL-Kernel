@@ -71,6 +71,9 @@ jobs:
       - name: Check refactor packaging and compatibility
         run: python ci/run.py layout -q
 
+      - name: Run GPU Provisioning Regression Tests (CPU-only)
+        run: python -m pytest -q tests/entrypoints/test_run_gpu_ci.py
+
       - name: Run Mocked Hardware Discovery Tests
         run: |
           python -m pytest tests/runtime/test_dispatch.py -v
