@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+import hashlib
 import json
 
+import numpy as np
 import pytest
 
 from rl_engine.models.wan import checkpoint_identity as identity
+from rl_engine.models.wan import fixture_fingerprint, require_fixture
+from rl_engine.models.wan.fixtures import IDENTITY_GRPO, reference_images
 from tools.weights import verify_wan_checkpoint as cli
 
 from .helpers import TINY_CONFIG, real_file_bytes, write_tiny_snapshot
@@ -20,6 +24,18 @@ LAYOUT_SHA = {
     SMALL: "1f59df2dd7fee22e52b0b228d2e2692e58f67a9b0d6d7a423409b66ba59c735c",
     LARGE: "42963e00923b1dca6092c73e9ad93f4c5ff2ae2f7da30866317ec3fda6be3701",
 }
+FINGERPRINT = {
+    "vace-recipe": "0a4bc946ce5f309104a787390a46f93705c23b38a848b6125a861c102a0e9a88",
+    "vace-noref": "c3bee0a8c88beb4a1ce0ede21af5500c237fdc2096b6f976c5e8c1efbfe9a0a4",
+    "vace-long": "7b5c87ef41c1209434a6e59f515b9f4b0d2fe6e166808069c231753a6b228451",
+}
+
+
+def test_pins():
+    """The pins are unchanged since they were compared with Hugging Face and GitHub."""
+    pins = [identity.load_checkpoint_profile(cid) for cid in (SMALL, LARGE)] + [IDENTITY_GRPO]
+    digest = hashlib.sha256(json.dumps(pins, sort_keys=True).encode()).hexdigest()
+    assert digest == "0f17cb4019765df8a458adc971d22beab05834c0455fd39d99d31c6181d0d47d"
 
 
 @pytest.mark.parametrize(
@@ -133,3 +149,54 @@ def test_remote_license(tmp_path, monkeypatch, capsys, old, new, code):
         monkeypatch.setenv("HF_ENDPOINT", hub.endpoint)
         assert cli.main(["--remote-metadata", "--profile", T2V]) == code
     assert ("README.md: license is not Apache-2.0" in capsys.readouterr().err) == bool(code)
+
+
+def recipe_sigmas(steps, shift):
+    """Sigma table of Diffusers 0.35.0, which the recipe requires. v0.43.0 has another one."""
+    sigmas = 1.0 - np.linspace(1, 1 / 1000, steps + 1)
+    sigmas = np.flip(shift * sigmas / (1 + (shift - 1) * sigmas))[:-1]
+    return np.append(sigmas, 0).astype(np.float32).tolist()
+
+
+@pytest.mark.parametrize(
+    "name, images, latent, tokens, steps",
+    [
+        ("vace-recipe", 2, (11, 30, 52), 4290, (25, 25)),
+        ("vace-noref", 0, (9, 30, 52), 3510, (25, 1)),
+        ("vace-long", 1, (22, 60, 104), 34320, (10, 10)),
+    ],
+)
+def test_fixtures(name, images, latent, tokens, steps):
+    fixture = require_fixture(name, SMALL)
+    assert fixture_fingerprint(fixture) == FINGERPRINT[name]
+    frames, height, width = (fixture["pixels"][key] for key in ("frames", "height", "width"))
+    assert latent == ((frames - 1) // 4 + 1 + images, height // 8, width // 8)
+    assert latent == tuple(fixture["latent"][key] for key in ("frames", "height", "width"))
+    assert fixture["tokens"] == tokens == latent[0] * (latent[1] // 2) * (latent[2] // 2)
+    sampler = fixture["sampler"]
+    assert (sampler["num_inference_steps"], sampler["run_steps"]) == steps
+    assert sampler["sigmas"] == recipe_sigmas(steps[0], sampler["shift"])
+    assert len(reference_images(fixture)) == images
+    with pytest.raises(ValueError):
+        require_fixture(name, LARGE)
+
+
+def test_recipe_fixture_uses_the_recipe_settings():
+    fixture, settings = require_fixture("vace-recipe", SMALL), IDENTITY_GRPO["settings"]
+    assert fixture["pixels"] == {key: settings[key] for key in ("frames", "height", "width")}
+    assert fixture["sampler"]["num_inference_steps"] == settings["sample.num_steps"]
+    assert fixture["sampler"]["cfg_scale"] == settings["sample.guidance_scale"]
+    assert set(fixture["seeds"].values()) == {settings["seed"]}
+
+
+def test_reference_images():
+    fixture = require_fixture("vace-recipe", SMALL)
+    first, second = reference_images(fixture)
+    assert first.shape == (240, 416, 3) and first.dtype == np.uint8
+    assert first[0, -1].tolist()[:2] == [255, 0] and first[-1, 0].tolist()[:2] == [0, 255]
+    for other in (second, first[::-1], first[:, ::-1], first[..., ::-1]):
+        assert not np.array_equal(first, other)
+    digests = fixture["reference_images"]
+    for wrong in (digests[::-1], digests[:1], digests * 2, []):
+        with pytest.raises(identity.CheckpointIdentityError, match="reference images differ"):
+            reference_images(fixture | {"reference_images": wrong})

@@ -1,0 +1,52 @@
+{
+  "repo": "alibaba/identity-grpo",
+  "revision": "c46b2c09dd4d54f5aebc31d7f04a95251a648707",
+  "license": "MIT",
+  "diffusers": "0.35.0",
+  "files": {
+    "LICENSE": "bb5934b02ed3c9518bc9654721a1317604938c5befdd46b08254102bdcbb7c87",
+    "config/base.py": "03b4f054c5a2b7784282783994f30fd86f18201d6c5a74239fd44a56ec5cf87c",
+    "config/dgx.py": "eefe864a54ac9fc8cd22639c75391dd112313ef9e21200c4cce7d64dcbdaa7cb",
+    "train_wan2_1_vace.py": "2cd3ca14fa32550100e1dacc94cfce24c9a8648781e3dd9674d1d482cfba31e0",
+    "flow_grpo/diffusers_patch/wan_vace_pipeline_with_logprob.py": "045c86901e104ac5b42a3d4cd65b4850478ceb562779522309dbacba61ee6efc",
+    "flow_grpo/stat_tracking.py": "00a15e78252fa5fc80cd3c8e7a8b125c9861e892548b2a2d3d5319b09b7f8b57",
+    "dataset/generated_img/train.csv": "523292eb5b755de279b0b521eed9fa7370852b052d70a9c589bb079d08e27169"
+  },
+  "settings": {
+    "seed": 42,
+    "height": 240,
+    "width": 416,
+    "frames": 33,
+    "mixed_precision": "bf16",
+    "allow_tf32": true,
+    "sample.num_steps": 25,
+    "sample.guidance_scale": 4.5,
+    "sample.num_image_per_prompt": 8,
+    "sample.num_batches_per_epoch": 8,
+    "sample.global_std": false,
+    "sample.kl_reward": 0,
+    "train.gradient_accumulation_steps": 4,
+    "train.cfg": true,
+    "train.timestep_fraction": 0.99,
+    "train.clip_range": 0.001,
+    "train.adv_clip_max": 5,
+    "train.beta": 0.004,
+    "train.learning_rate": 0.0001,
+    "train.adam_beta1": 0.9,
+    "train.adam_beta2": 0.999,
+    "train.adam_weight_decay": 0.0001,
+    "train.adam_epsilon": 1e-08,
+    "train.max_grad_norm": 1.0,
+    "train.ema": true
+  },
+  "lora": {
+    "r": 32,
+    "lora_alpha": 32,
+    "init_lora_weights": "gaussian",
+    "target_modules": ["add_k_proj", "add_q_proj", "add_v_proj", "to_add_out", "to_k", "to_out.0", "to_q", "to_v"]
+  },
+  "ema": {
+    "decay": 0.9,
+    "update_step_interval": 8
+  }
+}

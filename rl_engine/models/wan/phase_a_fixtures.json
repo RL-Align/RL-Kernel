@@ -1,5 +1,106 @@
 {
   "fixtures": {
+    "vace-long": {
+      "checkpoint_id": "wan2.1-vace-1.3b",
+      "fixture_id": "vace-long",
+      "latent": {
+        "channels": 16,
+        "frames": 22,
+        "height": 60,
+        "width": 104
+      },
+      "negative_prompt": "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走",
+      "pixels": {
+        "frames": 81,
+        "height": 480,
+        "width": 832
+      },
+      "prompt": "Two individuals are baking cookies at a backyard together. The first person is a woman with medium skin tone, long brown hair, and a neutral expression. The second individual is a man with light skin tone, short dark hair styled upwards, and a cheerful smile. They appear to be enjoying their time outdoors, likely preparing a batch of cookies for a treat.",
+      "reference_images": [
+        "7a3d9bbede72e499e83ec15c8235213b1697f0ccfb8f3b9f9fef58c5cacd9157"
+      ],
+      "sampler": {
+        "cfg_scale": 4.5,
+        "conditioning_scale": 1.0,
+        "num_inference_steps": 10,
+        "run_steps": 10,
+        "shift": 3.0,
+        "sigmas": [0.9996664524078369, 0.9639410972595215, 0.9227216839790344, 0.8746352195739746, 0.8178097009658813, 0.7496247887611389, 0.666296124458313, 0.5621483325958252, 0.42826521396636963, 0.24979163706302643, 0.0]
+      },
+      "seeds": {
+        "data": 135301,
+        "rollout": 135301
+      },
+      "text_tokens": 512,
+      "tokens": 34320
+    },
+    "vace-noref": {
+      "checkpoint_id": "wan2.1-vace-1.3b",
+      "fixture_id": "vace-noref",
+      "latent": {
+        "channels": 16,
+        "frames": 9,
+        "height": 30,
+        "width": 52
+      },
+      "negative_prompt": "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走",
+      "pixels": {
+        "frames": 33,
+        "height": 240,
+        "width": 416
+      },
+      "prompt": "Two individuals, a woman with long brown hair and a man with short dark hair, are discussing work at an amusement park together. The woman has a warm complexion and is wearing red earrings, while the man has a light complexion and is dressed in a plaid shirt. They appear to be standing in front of a red background, possibly at a promotional event or a casual meeting.",
+      "reference_images": [],
+      "sampler": {
+        "cfg_scale": 4.5,
+        "conditioning_scale": 1.0,
+        "num_inference_steps": 25,
+        "run_steps": 1,
+        "shift": 3.0,
+        "sigmas": [0.9996664524078369, 0.9859633445739746, 0.9714885950088501, 0.9561749696731567, 0.9399474263191223, 0.9227216839790344, 0.9044026732444763, 0.8848828673362732, 0.8640403151512146, 0.8417357206344604, 0.8178097009658813, 0.7920788526535034, 0.7643308639526367, 0.7343188524246216, 0.7017540335655212, 0.666296124458313, 0.6275417804718018, 0.5850088000297546, 0.5381162762641907, 0.48615768551826477, 0.42826521396636963, 0.36336082220077515, 0.290088415145874, 0.20671816170215607, 0.11100821942090988, 0.0]
+      },
+      "seeds": {
+        "data": 42,
+        "rollout": 42
+      },
+      "text_tokens": 512,
+      "tokens": 3510
+    },
+    "vace-recipe": {
+      "checkpoint_id": "wan2.1-vace-1.3b",
+      "fixture_id": "vace-recipe",
+      "latent": {
+        "channels": 16,
+        "frames": 11,
+        "height": 30,
+        "width": 52
+      },
+      "negative_prompt": "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走",
+      "pixels": {
+        "frames": 33,
+        "height": 240,
+        "width": 416
+      },
+      "prompt": "Two individuals, a woman with long brown hair and a man with short dark hair, are discussing work at an amusement park together. The woman has a warm complexion and is wearing red earrings, while the man has a light complexion and is dressed in a plaid shirt. They appear to be standing in front of a red background, possibly at a promotional event or a casual meeting.",
+      "reference_images": [
+        "be87b223b739e0c5cb6650898db7c8ee990d18d43186b0a6f8f24e84bf5e7756",
+        "8337713660f9f7044eb5951560c11ab3ef389fe1e7bd8943b983b3b7a1e4a868"
+      ],
+      "sampler": {
+        "cfg_scale": 4.5,
+        "conditioning_scale": 1.0,
+        "num_inference_steps": 25,
+        "run_steps": 25,
+        "shift": 3.0,
+        "sigmas": [0.9996664524078369, 0.9859633445739746, 0.9714885950088501, 0.9561749696731567, 0.9399474263191223, 0.9227216839790344, 0.9044026732444763, 0.8848828673362732, 0.8640403151512146, 0.8417357206344604, 0.8178097009658813, 0.7920788526535034, 0.7643308639526367, 0.7343188524246216, 0.7017540335655212, 0.666296124458313, 0.6275417804718018, 0.5850088000297546, 0.5381162762641907, 0.48615768551826477, 0.42826521396636963, 0.36336082220077515, 0.290088415145874, 0.20671816170215607, 0.11100821942090988, 0.0]
+      },
+      "seeds": {
+        "data": 42,
+        "rollout": 42
+      },
+      "text_tokens": 512,
+      "tokens": 4290
+    },
     "wan13-long": {
       "checkpoint_id": "wan2.1-t2v-1.3b",
       "fixture_id": "wan13-long",
