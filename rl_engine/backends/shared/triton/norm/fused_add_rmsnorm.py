@@ -18,6 +18,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from rl_engine.backends.shared.triton.reduction import ordered
 
@@ -224,25 +225,6 @@ def _validate_inputs(
         raise ValueError(f"Triton fused add RMSNorm requires a device in {_SUPPORTED_DEVICES}.")
 
 
-def _validate_backward_inputs(
-    updated_residual: torch.Tensor,
-    inverse_rms: torch.Tensor,
-    weight: torch.Tensor,
-) -> None:
-    """Check saved tensor shapes, shared device, and the weight dtype for backward."""
-    if updated_residual.ndim == 0 or updated_residual.shape[-1] == 0:
-        raise ValueError("updated_residual must have shape [..., D] with D > 0.")
-    if updated_residual.device.type not in _SUPPORTED_DEVICES:
-        raise ValueError(f"Triton fused add RMSNorm requires a device in {_SUPPORTED_DEVICES}.")
-    n_cols = updated_residual.shape[-1]
-    if inverse_rms.shape != (updated_residual.numel() // n_cols,):
-        raise ValueError("inverse_rms must have one value per flattened input row.")
-    if weight.shape != (n_cols,) or weight.dtype not in _SUPPORTED_DTYPES:
-        raise ValueError("weight must have shape [D] and a supported floating dtype.")
-    if inverse_rms.device != updated_residual.device or weight.device != updated_residual.device:
-        raise ValueError("saved tensors must be on the same device.")
-
-
 def _launch_fused_add_rmsnorm_fwd(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -294,24 +276,23 @@ def _launch_fused_add_rmsnorm_bwd(
     updated_residual: torch.Tensor,
     inverse_rms: torch.Tensor,
     weight: torch.Tensor,
-    grad_y: torch.Tensor | None,
-    grad_updated_residual_output: torch.Tensor | None,
+    grad_y: torch.Tensor,
+    grad_updated_residual_output: torch.Tensor,
     *,
     x_dtype: torch.dtype,
     residual_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute input gradients per row, then sum the weight contributions in row order.
 
-    An unused output contributes zero. The FP32 normalization gradient rounds
-    to the sum dtype before the residual branch contributes its gradient.
+    Autograd supplies zeros for unused outputs. The FP32 normalization gradient
+    rounds to the sum dtype before the residual branch contributes its gradient.
 
     Args:
         updated_residual: Returned residual sum [..., D] saved by forward.
         inverse_rms: FP32 inverse RMS [M] saved by forward.
         weight: Original scale vector [D], retaining its input dtype.
-        grad_y: Upstream gradient for y, or None when that output was unused.
-        grad_updated_residual_output: Upstream gradient for the residual output,
-            or None when that output was unused.
+        grad_y: Upstream gradient for y.
+        grad_updated_residual_output: Upstream gradient for the residual output.
         x_dtype: Original x dtype, used to allocate grad_x.
         residual_dtype: Original residual dtype, used to allocate grad_residual.
 
@@ -319,7 +300,6 @@ def _launch_fused_add_rmsnorm_bwd(
         (grad_x, grad_residual, grad_weight), with each gradient stored in its
         corresponding original input dtype and shape.
     """
-    _validate_backward_inputs(updated_residual, inverse_rms, weight)
     device = updated_residual.device
     shape = updated_residual.shape
     n_cols = shape[-1]
@@ -335,17 +315,11 @@ def _launch_fused_add_rmsnorm_bwd(
 
     device_module = torch.get_device_module(device)
     with device_module.device(device):
-        # Unused outputs supply zero upstream gradients.
         updated_residual = updated_residual.contiguous()
         inverse_rms = inverse_rms.contiguous()
         weight = weight.contiguous()
-
-        grad_y = torch.zeros_like(updated_residual) if grad_y is None else grad_y.contiguous()
-        grad_updated_residual_output = (
-            torch.zeros_like(updated_residual)
-            if grad_updated_residual_output is None
-            else grad_updated_residual_output.contiguous()
-        )
+        grad_y = grad_y.contiguous()
+        grad_updated_residual_output = grad_updated_residual_output.contiguous()
 
         contributions = torch.empty((n_rows, n_cols), device=device, dtype=torch.float32)
         _fused_add_rmsnorm_bwd_kernel[(n_rows,)](
@@ -376,6 +350,47 @@ def _launch_fused_add_rmsnorm_bwd(
     return grad_x, grad_residual, grad_weight
 
 
+def _launch_fused_add_rmsnorm_parameter_vjp(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    grad_output: torch.Tensor | None,
+    *,
+    eps: float,
+) -> dict[str, torch.Tensor]:
+    """Export per-token FP32 contributions keyed by the corresponding forward input."""
+    if grad_output is not None:
+        if grad_output.shape != x.shape or grad_output.device != x.device:
+            raise ValueError("grad_output must have the same shape and device as x.")
+        if grad_output.dtype not in _SUPPORTED_DTYPES:
+            raise TypeError(f"grad_output must have dtype in {_SUPPORTED_DTYPES}.")
+
+    if grad_output is None or x.numel() == 0:
+        # The residual output has no weight dependency. Skip the forward recomputation.
+        _validate_inputs(x, residual, weight, eps)
+        n_cols = x.shape[-1]
+        rows = x.new_zeros((x.numel() // n_cols, n_cols), dtype=torch.float32)
+    else:
+        _, updated_residual, inverse_rms = _launch_fused_add_rmsnorm_fwd(
+            x, residual, weight, eps=eps
+        )
+        n_rows, n_cols = inverse_rms.numel(), x.shape[-1]
+        rows = x.new_empty((n_rows, n_cols), dtype=torch.float32)
+        device_module = torch.get_device_module(x.device)
+        with device_module.device(x.device):
+            _fused_add_rmsnorm_weight_contributions_kernel[(n_rows,)](
+                updated_residual,
+                inverse_rms,
+                grad_output.contiguous(),
+                rows,
+                n_cols,
+                BLOCK_SIZE=triton.next_power_of_2(n_cols),
+                num_warps=_NUM_WARPS,
+                enable_fp_fusion=False,
+            )
+    return {"weight": rows}
+
+
 class _FusedAddRMSNormTritonFunction(torch.autograd.Function):
     """Connect the two outputs and three input gradients to PyTorch autograd."""
 
@@ -389,15 +404,12 @@ class _FusedAddRMSNormTritonFunction(torch.autograd.Function):
         ctx.save_for_backward(updated_residual, inverse_rms, weight)
         ctx.x_dtype = x.dtype
         ctx.residual_dtype = residual.dtype
-        # Backward explicitly handles an output that was not used by the loss.
-        ctx.set_materialize_grads(False)
         return y, updated_residual
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad_y, grad_updated_residual_output):
         """Combine both output paths and return gradients in forward-argument order."""
-        if grad_y is None and grad_updated_residual_output is None:
-            return None, None, None, None
         updated_residual, inverse_rms, weight = ctx.saved_tensors
         grad_x, grad_residual, grad_weight = _launch_fused_add_rmsnorm_bwd(
             updated_residual=updated_residual,
@@ -471,44 +483,10 @@ class TritonFusedAddRMSNormOp:
         grad_output: torch.Tensor | None,
         eps: float = 1e-5,
     ) -> dict[str, torch.Tensor]:
-        """Return unreduced weight VJPs for the logical-token aggregation protocol.
+        """Return each token's weight gradient contribution as FP32 rows [M, D].
 
-        grad_output is rounded to the dtype of y. The residual output is independent
-        of weight and contributes nothing here; pass None when only it is used.
-        The returned weight tensor is FP32 [M, D], even for a low-precision
-        weight. This recomputes forward statistics with the production kernel
-        and uses backward's exact contribution expression, not a PyTorch oracle.
-
-        For batch/chunk invariance, callers retain token identities, restore
-        these rows to the common logical order, and left-fold from FP32 zero.
-        Cast to weight.dtype only once after the full logical batch. Adding
-        already-reduced microbatch weight.grad tensors is not this protocol.
-        Ordinary backward uses this same fold when its input rows are already
-        in logical order.
+        Pass the gradient of y, or None for a residual-only loss. Restore the
+        rows to logical token order before summing across microbatches in FP32.
+        Cast to the weight dtype only after the final sum.
         """
-        if grad_output is not None:
-            if grad_output.shape != x.shape or grad_output.device != x.device:
-                raise ValueError("grad_output must have the same shape and device as x.")
-            if grad_output.dtype not in _SUPPORTED_DTYPES:
-                raise TypeError(f"grad_output must have dtype in {_SUPPORTED_DTYPES}.")
-        _, updated_residual, inverse_rms = _launch_fused_add_rmsnorm_fwd(
-            x, residual, weight, eps=eps
-        )
-        n_rows, n_cols = inverse_rms.numel(), x.shape[-1]
-        if grad_output is None:
-            return {"weight": torch.zeros((n_rows, n_cols), device=x.device, dtype=torch.float32)}
-        contributions = torch.empty((n_rows, n_cols), device=x.device, dtype=torch.float32)
-        if n_rows:
-            device_module = torch.get_device_module(x.device)
-            with device_module.device(x.device):
-                _fused_add_rmsnorm_weight_contributions_kernel[(n_rows,)](
-                    updated_residual,
-                    inverse_rms,
-                    grad_output.contiguous(),
-                    contributions,
-                    n_cols,
-                    BLOCK_SIZE=triton.next_power_of_2(n_cols),
-                    num_warps=_NUM_WARPS,
-                    enable_fp_fusion=False,
-                )
-        return {"weight": contributions}
+        return _launch_fused_add_rmsnorm_parameter_vjp(x, residual, weight, grad_output, eps=eps)

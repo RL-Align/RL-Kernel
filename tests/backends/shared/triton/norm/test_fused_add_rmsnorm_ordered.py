@@ -93,13 +93,19 @@ def test_every_gradient_matches_ordered_backward_from_same_saved_state(
     x = torch.randn((33, width), generator=generator).to(device="cuda", dtype=dtype)
     residual = torch.randn((33, width), generator=generator).to(device="cuda", dtype=dtype)
     weight = torch.randn(width, generator=generator).to(device="cuda", dtype=dtype)
-    gy = torch.randn(x.shape, generator=generator).cuda() if branch != "residual_only" else None
-    gr = torch.randn(x.shape, generator=generator).cuda() if branch != "y_only" else None
+    # Direct calls bypass autograd, so supply the zeros for unused outputs here.
+    gy = torch.randn(x.shape, generator=generator).cuda()
+    gr = torch.randn(x.shape, generator=generator).cuda()
+    if branch == "residual_only":
+        gy = torch.zeros_like(x)
+    elif branch == "y_only":
+        gr = torch.zeros_like(x)
     _, u, inverse = kernels._launch_fused_add_rmsnorm_fwd(x, residual, weight, eps=1e-5)
     assert_bitwise(u, x + residual)
     expected = ordered_backward(u, inverse, weight, gy, gr, x_dtype=dtype, residual_dtype=dtype)
     actual = kernels._launch_fused_add_rmsnorm_bwd(
         u, inverse, weight, gy, gr, x_dtype=dtype, residual_dtype=dtype
     )
-    for name, value in zip(("grad_x", "grad_residual", "grad_weight"), actual, strict=True):
-        assert_bitwise(value, getattr(expected, name), name)
+    names = ("grad_x", "grad_residual", "grad_weight")
+    for name, value, reference in zip(names, actual, expected, strict=True):
+        assert_bitwise(value, reference, name)

@@ -188,6 +188,17 @@ def test_only_one_input_requires_grad(implementation, trainable):
             assert value.grad is None
 
 
+def test_backward_is_first_order_only(implementation):
+    """The explicit VJP must reject a second derivative on both backends."""
+    op, device = implementation
+    x, residual, weight = _inputs((3, 7), _DTYPES[0], device)
+    y, _ = op(x, residual, weight)
+    upstream = torch.ones_like(y, requires_grad=True)
+    (grad_x,) = torch.autograd.grad(y, x, upstream, create_graph=True)
+    with pytest.raises(RuntimeError, match="once_differentiable"):
+        grad_x.sum().backward()
+
+
 @pytest.mark.parametrize("eps", [0.0, -1e-5, float("nan"), float("inf")])
 def test_invalid_epsilon(implementation, eps):
     op, device = implementation

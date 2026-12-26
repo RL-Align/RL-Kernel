@@ -141,14 +141,13 @@ gradient without launching a kernel.
 Adding already-reduced microbatch `weight.grad` values introduces extra
 rounding points. Permuting rows can also change the weight gradient.
 
-`TritonFusedAddRMSNormOp.parameter_vjp_contributions_fp32` exposes the existing
-project's parameter-contribution protocol for integration. It returns a
-`{"weight": rows}` mapping with unreduced FP32 `[M, D]` contributions. It
-recomputes statistics with this operator's production forward kernel and uses
-the exact contribution expression from its backward. The kernel rounds
-`grad_output` to the dtype of `y` before computing the FP32 contribution.
-Pass `grad_output=None` when only the residual output is used. That output
-has no weight dependency.
+Both `NativeFusedAddRMSNormOp` and `TritonFusedAddRMSNormOp` expose
+`parameter_vjp_contributions_fp32`. It returns `{"weight": rows}` with
+unreduced FP32 contributions of shape `[M, D]`. Each backend recomputes its
+own forward statistics and rounds `grad_output` to the dtype of `y` before
+applying the same FP32 multiplication as its backward pass.
+Pass `grad_output=None` for a residual-only loss. Both backends return
+zero contributions without recomputing the forward pass.
 
 The caller must retain each row's logical token identity, collect all chunks,
 restore their common logical order, and call the project's `reduce_rows_fp32`
@@ -179,9 +178,12 @@ The tests cover the following cases.
   replay. Captures use fresh leaves to isolate stream metadata from live graphs.
 - Noncurrent-device launches and device restoration when two GPUs are available.
 
-The public Native op calls `ordered_forward` and `ordered_backward` through
-`torch.autograd.Function`. Both helpers also expose their intermediate sums
-for diagnostics. The tests check three properties.
+The Native autograd function calls `ordered_forward` and `ordered_backward`.
+Like the Triton launchers, they return `(y, updated_residual, inverse_rms)`
+and `(grad_x, grad_residual, grad_weight)`, respectively. Autograd supplies
+zeros for unused output gradients. Direct calls to either backward helper
+must pass zero tensors for those gradients. Tests inspect intermediate sums
+in `_rmsnorm_row_statistics` and `_rmsnorm_row_correction`.
 
 - Run each backend's forward independently on the same GPU. Compare the
   saved inverse RMS, both outputs and all three gradients byte for byte.
