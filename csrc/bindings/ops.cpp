@@ -289,6 +289,17 @@ int64_t rmsnorm_backward_dw_chunks_cuda(int64_t rows);
 void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor rows,
   torch::Tensor output);
+
+// MoE router (RFC #642 task 29). CUDA only: the kernel assumes 32-thread warps.
+std::vector<torch::Tensor> moe_router_forward_cuda(
+    torch::Tensor logits,
+    int64_t top_k,
+    c10::optional<torch::Tensor> replay_ids);
+torch::Tensor moe_router_backward_cuda(
+    torch::Tensor grad_weights,
+    torch::Tensor weights,
+    torch::Tensor ids,
+    int64_t num_experts);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -726,6 +737,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "reduce_rows_fp32_left_fold",
         &reduce_rows_fp32_left_fold,
         "Ascending-row FP32 left-fold reduction CUDA");
+    m.def(
+        "moe_router_forward",
+        &moe_router_forward_cuda,
+        "MoE router forward (moe.router.v1): expert ids and FP32 weights",
+        py::arg("logits"),
+        py::arg("top_k"),
+        py::arg("replay_ids") = py::none());
+    m.def(
+        "moe_router_backward",
+        &moe_router_backward_cuda,
+        "MoE router backward (moe.router.v1): FP32 logits gradient");
 #endif
 
     // registry SiLU / SwiGLU (elementwise activation)

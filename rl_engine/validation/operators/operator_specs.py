@@ -224,6 +224,17 @@ OP_SPECS = {
         },
         grad_input_names=("x",),
     ),
+    "moe_router": OperatorSpec(
+        name="moe_router",
+        op_class="reduction",
+        gold_path="rl_engine.reference.moe.router.NativeMoERouterOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.moe.router.NativeMoERouterOp",
+            "cuda": "rl_engine.backends.cuda.moe.router.MoERouterCudaOp",
+        },
+        grad_input_names=("logits",),
+    ),
     "silu": OperatorSpec(
         name="silu",
         op_class="elementwise",

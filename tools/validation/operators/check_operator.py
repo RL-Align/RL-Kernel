@@ -115,6 +115,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--head-dim", type=int, default=128)
     parser.add_argument("--k-dim", type=int, default=4096)
     parser.add_argument("--n-dim", type=int, default=4096)
+    parser.add_argument("--num-experts", type=int, default=256, help="moe_router only")
+    parser.add_argument("--top-k", type=int, default=8, help="moe_router only")
     parser.add_argument(
         "--theta",
         type=float,

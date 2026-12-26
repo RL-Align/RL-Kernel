@@ -86,6 +86,13 @@ jobs:
             tests/ops/rope/test_qwen3_6_partial_rope.py \
             tests/benchmarks/test_qwen3_6_partial_rope_benchmark.py
 
+      - name: Run MoE Router Tests (CPU-safe; GPU cases skip)
+        run: |
+          python -m pytest -q -rs \
+            tests/contracts/operators/test_moe_router_contract.py \
+            tests/reference/test_moe_router_reference.py \
+            tests/ops/moe/test_moe_router.py
+
       - name: Run Cross-Configuration Contract Tests (CPU-safe)
         run: |
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
