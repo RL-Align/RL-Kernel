@@ -132,7 +132,8 @@ __device__ __forceinline__ void subtile(float *z, int col0, int tgt, int V, floa
 
 template <bool kSaveProj> struct SoftcapEpi {
   static constexpr int kSmem = (kTanhBytes + 15) / 16 * 16;
-  CUtensorMap proj;
+  static constexpr bool kLane = true;
+  OutMap proj;
   const int *target;
   float *part_max, *part_sum, *part_zt;  // [canonical tiles, tokens], row pitch part_ld
   int64_t part_ld;
@@ -215,7 +216,7 @@ int64_t pad64(int64_t k) { return (k + 63) / 64 * 64; }
 struct Out {
   torch::Tensor dst, tmp;
   bool f32;
-  CUtensorMap map;
+  OutMap map;
   Out(const torch::Tensor &t, int64_t rows, int64_t cols, at::ScalarType dtype, const char *name)
       : dst(t), f32(dtype == at::kFloat) {
     TORCH_CHECK(t.is_cuda() && t.scalar_type() == dtype && t.dim() == 2 && t.size(0) == rows &&
@@ -290,7 +291,7 @@ std::vector<torch::Tensor> softcap_linear_logp_sm100_forward(
       ids = softcap_narrow_target_ids_on_device(target, min_id, V);
     }
     Launch l("softcap_linear_logp_sm100", hidden, weight, 1, false, false, pad64(D));
-    l.schedule(0, 0);
+    l.schedule(0, 0, /*lane_epilogue=*/true);
     auto forward = [&](auto epi) {
       epi.target = ids.data_ptr<int>();
       epi.part_max = part_max.data_ptr<float>();

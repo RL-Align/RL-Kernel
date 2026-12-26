@@ -76,8 +76,9 @@ torch::Tensor seg8_gemm_sm100(torch::Tensor a, torch::Tensor w, int64_t segments
   Launch l("seg8_gemm_sm100", a, w, segments, a_mn, b_mn, k_total);
   auto out = torch::empty({l.p.M, l.p.N}, a.options().dtype(out_fp32 ? at::kFloat : at::kBFloat16));
   if (l.p.M == 0) return out;
+  l.narrow();
   l.schedule(per_cta, cta_group);
-  const CUtensorMap om = out_map(out.data_ptr(), l.p.M, l.p.N, out_fp32);
+  const OutMap om = out_map(out.data_ptr(), l.p.M, l.p.N, out_fp32);
   if (out_fp32) run(l, StoreEpi<true>{{}, om, static_cast<float>(scale), plus_zero, nullptr, 0});
   else run(l, StoreEpi<false>{{}, om, static_cast<float>(scale), plus_zero, nullptr, 0});
   return out;
@@ -94,6 +95,7 @@ torch::Tensor seg8_lora_sm100(torch::Tensor a, torch::Tensor w, int64_t segments
   auto out = torch::empty({l.p.M, l.p.N}, a.options());
   if (l.p.M == 0) return out;
   l.lora(la, lb, lb_mn, slices, static_cast<float>(scale));
+  l.narrow();
   l.schedule(per_cta, cta_group);
   run(l, StoreEpi<false>{{}, out_map(out.data_ptr(), l.p.M, l.p.N, false), 1.0f, false, nullptr, 0});
   return out;

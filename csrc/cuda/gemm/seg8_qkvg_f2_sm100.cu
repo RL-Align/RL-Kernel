@@ -30,19 +30,25 @@ using namespace seg8s;
 // rotate-half with the shared BF16 table.
 // ---------------------------------------------------------------------------------------------
 struct QkvgEpi : EpiBase {
-  CUtensorMap q, k, v, g;
+  OutMap q, k, v, g;
   int nq, nkv;
   const int64_t *pos;
   const bf16 *cos, *sin;
   int64_t table_rows;
   bool local;
 
-  __device__ __forceinline__ void run(const Item &it) const {
-    int n0 = it.col(0), kind = 0;
+  // Output of w row n0 (0 q, 1 k, 2 v, 3 gate), n0 -> its column there.
+  __device__ __forceinline__ const OutMap *target(int &n0, int &kind) const {
+    kind = 0;
     if (n0 >= nq) { n0 -= nq; kind = 1; }
     if (kind == 1 && n0 >= nkv) { n0 -= nkv; kind = 2; }
     if (kind == 2 && n0 >= nkv) { n0 -= nkv; kind = 3; }
-    const CUtensorMap *out = kind == 0 ? &q : kind == 1 ? &k : kind == 2 ? &v : &g;
+    return kind == 0 ? &q : kind == 1 ? &k : kind == 2 ? &v : &g;
+  }
+
+  __device__ __forceinline__ void run(const Item &it) const {
+    int n0 = it.col(0), kind;
+    const OutMap *out = target(n0, kind);
 
     uint32_t x[64];  // the row's 128 BF16 values, two per register
 #pragma unroll
@@ -50,6 +56,49 @@ struct QkvgEpi : EpiBase {
     if (kind < 2 && it.warp_ok()) f2_row(it, kind == 0, x);
 #pragma unroll
     for (int h = 0; h < 2; ++h) it.put(x + 32 * h, out, n0 + kBoxN * h, true);
+  }
+
+  __device__ __forceinline__ void fold(const Unit &u) const {
+    namespace f2 = seg8qk::qkvg;
+    int n0 = u.col(0), kind;
+    const OutMap *out = target(n0, kind);
+    float(&x)[8] = u.x;  // columns d = c + i and d + 64, i < 4
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] = f2::round_bf16(x[i]);
+    // The pair tree 64/32/16/8/4/2/1: 64 in the thread, 32..4 across the 16 threads, 2 and 1 here.
+    float t[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) t[i] = __fadd_rn(__fmul_rn(x[i], x[i]), __fmul_rn(x[4 + i], x[4 + i]));
+#pragma unroll
+    for (int s = 8; s >= 1; s /= 2)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) t[i] = __fadd_rn(t[i], __shfl_xor_sync(0xffffffffu, t[i], s));
+    if (kind < 2 && u.ok) {
+      const float rs = f2::f2_rstd(__fadd_rn(__fadd_rn(t[0], t[2]), __fadd_rn(t[1], t[3])));
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        x[i] = f2::round_bf16(__fmul_rn(x[i], rs));
+        if (kind == 0) x[i] = f2::round_bf16(__fmul_rn(x[i], f2::kQScale));
+      }
+      if (local) {  // an out-of-table position fails the launch and reads table row 0
+        int64_t p = pos[u.m];
+        const bool bad = p < 0 || p >= table_rows;
+        f2::fail_launch_if(bad);
+        if (bad) p = 0;
+        const uint2 cq = __ldg(reinterpret_cast<const uint2 *>(cos + p * 64 + u.c));
+        const uint2 sq = __ldg(reinterpret_cast<const uint2 *>(sin + p * 64 + u.c));
+        const float ct[4] = {bf16_lo(cq.x), bf16_hi(cq.x), bf16_lo(cq.y), bf16_hi(cq.y)};
+        const float st[4] = {bf16_lo(sq.x), bf16_hi(sq.x), bf16_lo(sq.y), bf16_hi(sq.y)};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float lo = x[i], hi = x[4 + i];
+          x[i] = f2::rope_term(lo, ct[i], -hi, st[i]);
+          x[4 + i] = f2::rope_term(hi, ct[i], lo, st[i]);
+        }
+      }
+    }
+    u.put<false>(x, *out, n0);
+    u.put<false>(x + 4, *out, n0 + kBoxN);
   }
 
   __device__ __forceinline__ void f2_row(const Item &it, bool is_q, uint32_t (&x)[64]) const {

@@ -13,7 +13,7 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <mutex>
+#include <type_traits>
 
 #include "seg8_sm100.cuh"
 
@@ -34,39 +34,25 @@ inline void encode_map(CUtensorMap *m, const void *ptr, int64_t rows, int64_t co
 }
 
 // Output [rows, cols] row-major, stored in boxes of 128 rows x 128 bytes.
-inline CUtensorMap out_map(void *ptr, int64_t rows, int64_t cols, bool f32, int64_t pitch = 0) {
+inline OutMap out_map(void *ptr, int64_t rows, int64_t cols, bool f32, int64_t pitch = 0) {
   if (pitch == 0) pitch = cols;
   TORCH_CHECK(pitch * (f32 ? 4 : 2) % 16 == 0 && reinterpret_cast<uintptr_t>(ptr) % 16 == 0,
               "seg8_sm100: output rows must be 16-byte aligned");
-  CUtensorMap m;
-  encode_map(&m, ptr, rows, cols, pitch, f32 ? 32 : 64, kBM, f32, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+  const int64_t esz = f32 ? 4 : 2;
+  OutMap m{{}, static_cast<uint8_t *>(ptr), pitch * esz, cols * esz};
+  encode_map(&m.map, ptr, rows, cols, pitch, f32 ? 32 : 64, kBM, f32, CU_TENSOR_MAP_L2_PROMOTION_NONE);
   return m;
-}
-
-// Ticket array of `stream` on `dev`: the first kTicketSlots streams get one each; -1 = none left
-// (the caller then folds whole trees inside one CTA: same bytes).
-inline int ticket_slot(int dev, cudaStream_t stream) {
-  constexpr int kMaxDevices = 64;
-  static std::mutex mu;
-  static cudaStream_t streams[kMaxDevices][seg8::kTicketSlots];
-  static int used[kMaxDevices] = {};
-  if (dev < 0 || dev >= kMaxDevices) return -1;
-  const std::lock_guard<std::mutex> lock(mu);
-  for (int i = 0; i < used[dev]; ++i)
-    if (streams[dev][i] == stream) return i;
-  if (used[dev] == seg8::kTicketSlots) return -1;
-  streams[dev][used[dev]] = stream;
-  return used[dev]++;
 }
 
 struct Launch {
   const char *op;
   Maps maps{};
   Params p{};
+  Cuts cuts{};
   int segments, sms = 0, dev, a_rows = kBoxN;
   c10::TensorOptions options;
   int cg = 1;
-  at::Tensor part, spill;  // workspaces; stream-ordered release by the caching allocator
+  at::Tensor whole, part, spill;  // workspaces; stream-ordered release by the caching allocator
 
   // 2-D BF16 operand with unit column stride -> TMA map of 64 x 64 boxes.
   void operand(CUtensorMap *m, const torch::Tensor &t, const char *name, int box_rows = kBoxN) const {
@@ -110,6 +96,7 @@ struct Launch {
     p.n_half = kBoxN;
     // Few rows (decode): one short A box; the tile rows it leaves out are never stored.
     a_rows = a_mn || M > kBoxN ? kBoxN : static_cast<int>((M + 7) / 8 * 8);
+    p.mma_n = kBN;
     p.a_boxes = M > kBoxN ? 2 : 1;
     p.a_bytes = a_rows * kBK * 2;
     p.seg_tiles = static_cast<int>(k_total / segs / kBK);
@@ -148,8 +135,16 @@ struct Launch {
     p.scale = scale;
   }
 
-  // Schedule only: the pair (cta_group, segments per CTA) with the smallest estimated time.
-  void schedule(int64_t per_cta, int64_t cta_group) {
+  // One tile narrower than 256 columns: the MMA computes the live columns only. Columns past N are
+  // then undefined in the epilogue, so only for epilogues that treat columns independently.
+  void narrow() {
+    if (p.N < kBN && p.n_step == kBN) p.mma_n = (p.N + 7) / 8 * 8;
+  }
+
+  // Schedule only: whole tiles (cta_group 1 or 2) or runs of segments (the stream kernel),
+  // whichever is estimated faster. per_cta: 0 = auto, `segments` = whole tiles, less = that many
+  // segments per CTA of the stream kernel.
+  void schedule(int64_t per_cta, int64_t cta_group, bool lane_epilogue = false) {
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
     p.n_tiles = (p.n_live + p.n_step - 1) / p.n_step;
     const bool chain = p.fold == Fold::kChain;
@@ -158,50 +153,94 @@ struct Launch {
     TORCH_CHECK(cta_group >= 0 && cta_group <= 2, op, ": cta_group must be 0 (auto), 1 or 2");
     TORCH_CHECK(cta_group != 2 || per_cta == 0 || per_cta == segments, op,
                 ": cta_group 2 folds whole trees");
-    int64_t best = -1;
-    int slot = -2;
+    p.cnt = segments;
+    const int halves = (p.n_live + p.n_mid - 1) / p.n_mid;  // 128-column lane halves
+    double best = -1;
+    // Cycles, fitted to B200 timings: `waves` tiles of `kt` k-tiles each, slower when all SMs read.
     for (int g = 1; g <= 2; ++g) {
-      if (cta_group != 0 && g != cta_group) continue;
+      if ((cta_group != 0 && g != cta_group) || (per_cta != 0 && per_cta != segments)) continue;
       const int64_t mt = (p.M + g * kBM - 1) / (g * kBM), tiles = mt * p.n_tiles;
-      for (int c = segments; c >= (chain ? segments : 1); c /= 2) {
-        if (per_cta != 0 && c != per_cta) continue;
-        if (c < segments) {
-          if (g == 2 || tiles > seg8::kTicketTiles) continue;
-          if (slot == -2) slot = ticket_slot(dev, at::cuda::getCurrentCUDAStream());
-          if (slot < 0) continue;
-        }
-        // Cycles: k-tiles at the MMA rate (cta_group 1 is bound by its 48 KB of loads), one
-        // tensor-memory hand-off per item, and the workspace fold of a split tile.
-        const int64_t items = tiles * (segments / c), waves = (items + sms / g - 1) / (sms / g);
-        if (per_cta == 0 && c < segments && items > sms && p.M > 8) continue;
-        const int64_t kt = static_cast<int64_t>(c) * p.seg_tiles + (p.lora ? 1 : 0);
-        const int64_t rate = g == 2 ? 520 : p.a_boxes == 1 ? 540 : 640;
-        const int64_t cost = waves * (kt * rate + 2000) + (c < segments ? 4000 : 0);
-        if (best < 0 || cost < best) {
-          best = cost;
-          cg = g;
-          p.cnt = c;
-          p.m_tiles = static_cast<int>(mt);
-        }
+      const int64_t slots = std::max(1, sms / g), waves = (tiles + slots - 1) / slots;
+      const double kt = static_cast<double>(segments) * p.seg_tiles + (p.lora ? 1 : 0);
+      const double busy = static_cast<double>(std::min(tiles, slots)) / slots;
+      const double cost = waves * (kt * (g == 2 ? 600 + 260 * busy : 700 + 350 * busy) + 2000);
+      if (best < 0 || cost < best) {
+        best = cost;
+        cg = g;
+        p.m_tiles = static_cast<int>(mt);
       }
     }
-    // A split tree needs a free ticket slot: without one the call folds whole trees (same bytes).
-    if (best < 0 && per_cta != 0) return schedule(0, cta_group);
-    p.ticket_slot = std::max(slot, 0);
-    p.z_count = segments / p.cnt;
-    p.total_work = p.m_tiles * p.n_tiles * p.z_count;
-    // One work item per CTA when a tile has several subtrees (the fold reuses the operand stages);
-    // else a persistent grid of at most one CTA per SM.
-    p.stride = p.z_count > 1 ? p.total_work : std::min(p.total_work, std::max(1, sms / cg));
-    if (p.z_count > 1) {
-      part = torch::empty({p.z_count, p.M, p.N}, options.dtype(at::kFloat));
-      p.part = part.data_ptr<float>();
+    if (!chain && cta_group != 2 && (per_cta != segments || segments == 1 || p.M <= kStrRows)) {
+      const int rows = p.M <= kBoxN ? kBoxN : kStrRows;
+      const int64_t mt = (p.M + rows - 1) / rows, items = mt * halves * segments;
+      TORCH_CHECK(items < (int64_t(1) << 31), op, ": too many work items");
+      // Up to 128 rows it streams w at the memory bandwidth; more rows read w again per row tile.
+      const double cost = p.M <= kStrRows ? -1 : 850.0 * items / sms * p.seg_tiles + 8000;
+      if (sms <= kMaxCuts && (best < 0 || cost < best))
+        stream_schedule(items, rows, per_cta, lane_epilogue);
     }
+    if (p.stream) return;
+    if (best < 0) return schedule(segments, cta_group, lane_epilogue);  // too many SMs for the cut table
+    if (cg == 2) p.mma_n = kBN;
+    p.b_boxes = cg == 2 ? kBBoxes<2> : (p.mma_n + kBoxN - 1) / kBoxN;
+    p.total_work = p.m_tiles * p.n_tiles;
+    p.stride = std::min(p.total_work, std::max(1, sms / cg));  // persistent: at most one per SM
     if (p.cnt == 8 && p.fold == Fold::kTree) {
       spill = torch::empty({static_cast<int64_t>(p.stride) * cg, kSpillFloats},
                            options.dtype(at::kFloat));
       p.spill = spill.data_ptr<float>();
     }
+  }
+
+  // `items` in runs of `chunk` (0: one run per SM), and the trees that the run boundaries cut.
+  void stream_schedule(int64_t items, int rows, int64_t chunk, bool lane_epilogue) {
+    // Few rows: single segments, dealt round robin, balance best. Otherwise runs of whole subtrees cut
+    // fewer trees: take them when they are not longer than an even split.
+    const int64_t longest = (items + sms - 1) / sms;
+    if (chunk == 0 && p.M <= 32 && segments > 1) chunk = 1;
+    if (chunk == 0 && longest <= segments && (longest & (longest - 1)) == 0) chunk = longest;
+    p.stream = true;
+    cg = 1;
+    p.a_boxes = rows / kBoxN;
+    p.m_tiles = (p.M + rows - 1) / rows;
+    p.total_work = static_cast<int>(items);
+    p.chunk = static_cast<int>(chunk);
+    p.stride = static_cast<int>(std::min<int64_t>(chunk > 0 ? (items + chunk - 1) / chunk : items, sms));
+    p.mma_n = std::min(p.mma_n, kLaneN);
+    p.b_boxes = (p.mma_n + kBoxN - 1) / kBoxN;
+    const int R = std::min(rows, p.M), trees = static_cast<int>(items / segments);
+    int64_t slots = 0, cut = 0;
+    auto cut_tree = [&](int t, int slot) {
+      const int first = t * segments;
+      int bits = p.lora ? 1 << 8 : 0;
+      for (int a = 0; a < segments;) {
+        const int b = std::min(run_begin(p, run_owner(p, first + a) + 1) - first, segments);
+        for (; a < b; a += run_node(segments, a, b)) bits |= 1 << a;
+      }
+      cuts.have[slot] = static_cast<uint16_t>(bits);
+    };
+    if (p.chunk > 0 && p.chunk % segments != 0) {
+      slots = cut = trees;
+      cut_tree(0, 0);
+    } else if (p.chunk == 0) {
+      for (int c = 0; c + 1 < p.stride; ++c) {
+        const int end = run_begin(p, c + 1), t = (end - 1) / segments;
+        if (end % segments == 0 || run_begin(p, c) > t * segments) continue;  // whole, or not first
+        cut_tree(t, c);
+        slots = p.stride;
+        ++cut;
+      }
+    }
+    if (slots > 0) {
+      part = torch::empty({slots, kStrParts, R, kLaneN}, options.dtype(at::kFloat));
+      p.part = part.data_ptr<float>();
+    }
+    if (!lane_epilogue && cut < trees) {
+      whole = torch::empty({trees, 3, R, kLaneN}, options.dtype(at::kFloat));
+      p.whole = whole.data_ptr<float>();
+    }
+    const int64_t lanes = int64_t(trees) * R;
+    p.fold_lanes = static_cast<int>(std::min<int64_t>((lanes + sms - 1) / sms, kFoldLanes));
   }
 };
 
@@ -220,18 +259,53 @@ template <int CG, class Epi> static void launch(const Launch &l, const Epi &epi)
   cfg.blockDim = dim3(kThreads, 1, 1);
   cfg.dynamicSmemBytes = kSmemBytes + Epi::kSmem;
   cfg.stream = at::cuda::getCurrentCUDAStream();
-  cudaLaunchAttribute attr[1];
-  attr[0].id = cudaLaunchAttributeClusterDimension;
-  attr[0].val.clusterDim.x = CG;
-  attr[0].val.clusterDim.y = 1;
-  attr[0].val.clusterDim.z = 1;
+  cudaLaunchAttribute attr[2];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  attr[1].id = cudaLaunchAttributeClusterDimension;
+  attr[1].val.clusterDim.x = CG;
+  attr[1].val.clusterDim.y = 1;
+  attr[1].val.clusterDim.z = 1;
   cfg.attrs = attr;
-  cfg.numAttrs = 1;
+  cfg.numAttrs = 2;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, l.maps, epi, l.p));
 }
 
+// Contiguous runs, then roots and epilogue (ordered by the stream).
+template <class Epi> static void launch_stream(const Launch &l, const Epi &epi) {
+  using StreamEpi = std::conditional_t<Epi::kLane, Epi, RootEpi>;
+  auto kernel = seg8_sm100_stream_kernel<StreamEpi>;
+  static bool configured[64] = {};
+  if (l.dev >= 64 || !configured[l.dev]) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        kStrSmem + StreamEpi::kSmem));
+    if (l.dev < 64) configured[l.dev] = true;
+  }
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(static_cast<unsigned>(l.p.stride), 1, 1);
+  cfg.blockDim = dim3(32 * kStrWarps, 1, 1);
+  cfg.dynamicSmemBytes = kStrSmem + StreamEpi::kSmem;
+  cfg.stream = at::cuda::getCurrentCUDAStream();
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  if constexpr (Epi::kLane) {
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, l.maps, epi, l.p));
+  } else {
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, l.maps, StreamEpi{}, l.p));
+    const int64_t lanes = int64_t(l.p.total_work / l.p.cnt) * std::min(l.p.a_boxes * kBoxN, l.p.M);
+    cfg.gridDim = dim3(static_cast<unsigned>((lanes + l.p.fold_lanes - 1) / l.p.fold_lanes), 1, 1);
+    cfg.blockDim = dim3(kFoldThreads, 1, 1);
+    cfg.dynamicSmemBytes = 0;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, seg8_sm100_fold_kernel<Epi>, epi, l.cuts, l.p));
+  }
+}
+
 template <class Epi> static void run(const Launch &l, const Epi &epi) {
-  if (l.cg == 1) launch<1>(l, epi);
+  if (l.p.stream) launch_stream(l, epi);
+  else if (l.cg == 1) launch<1>(l, epi);
   else launch<2>(l, epi);
 }
 

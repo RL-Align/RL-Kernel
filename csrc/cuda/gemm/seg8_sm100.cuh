@@ -11,7 +11,7 @@
 //   LoRA = root + fl32(scale * l), l = one more accumulation over the rank, zero-padded to 64.
 //
 // Everything else is schedule and never changes a byte: which CTA folds which segments, the
-// tensor-memory slot of a segment, cta_group::1 or ::2, persistence, tickets.
+// tensor-memory slot of a segment, cta_group::1 or ::2, persistence, workspaces.
 //
 // Tile of one CTA: 128 rows x 256 columns x 64 K. N = 256 is what the SM100 tensor core needs for
 // its full rate (a k-tile of 128 columns takes 450-477 cycles, one of 256 columns 512). The
@@ -19,10 +19,16 @@
 // between two slots and the partial tree lives in the registers of the epilogue warps; the first
 // half of an 8-segment tree waits in a per-CTA global scratch (L2) while the second half folds.
 // cta_group::2 (M > 128): a CTA pair computes 256 rows; each CTA loads its 128 rows of A and half
-// of the B tile. cta_group::1 otherwise, with several CTAs per output tile when tiles are fewer
-// than SMs (decode); the last CTA to arrive folds their FP32 subtree roots.
+// of the B tile. cta_group::1 otherwise.
 //
-// CTA = warp 0 TMA producer, warp 1 MMA issuer, warps 2..9 epilogue in two halves of 128 columns:
+// Up to 128 rows (decode) are bound by reading w, not by the MMA, and a grid of whole 256-column
+// tiles leaves many SMs without work. seg8_sm100_stream_kernel cuts w into (128 columns, segment)
+// items and gives every SM one contiguous run of them, so all SMs stream until the end. It writes
+// aligned subtree sums of up to 4 segments (as large as its run allows) to a workspace;
+// seg8_sm100_fold_kernel then finishes the roots and runs the epilogue, 8 columns per thread, spread
+// over all SMs.
+//
+// Whole-tile CTA = warp 0 TMA producer, warp 1 MMA issuer, warps 2..9 epilogue in two halves of 128 columns:
 // a lane owns 128 consecutive columns of one output row (warp w: rows [32 (w % 4), +32)).
 
 #pragma once
@@ -90,35 +96,47 @@ __device__ __forceinline__ void tc_before_sync() {
 __device__ __forceinline__ void tc_wait_ld() {
   asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
 }
+// MMAs, their commits and the box loads are issued by one thread but take their operands from uniform
+// registers. Code that only lane 0 runs makes the compiler wrap each of them in a loop over the active
+// lanes (about 13 instructions, 70 to 100 cycles; an N = 128 step takes 64). So the whole warp runs the
+// issuing code, with the same values in every lane, and `one` (elect_one, once per CTA) picks the thread.
+__device__ __forceinline__ uint32_t elect_one() {
+  uint32_t one;
+  asm volatile("{\n.reg .pred p;\nelect.sync _|p, 0xffffffff;\nselp.b32 %0, 1, 0, p;\n}\n" : "=r"(one));
+  return one;
+}
 // D [CG * 128 x 256] (+)= A [.. x 16] B [256 x 16]^T; `keep` == 0 starts the accumulator.
 template <int CG>
 __device__ __forceinline__ void umma(uint32_t slot, uint64_t da, uint64_t db, uint32_t idesc,
-                                     uint32_t keep) {
+                                     uint32_t keep, uint32_t one) {
   if constexpr (CG == 1)
     asm volatile(
-        "{\n.reg .pred p;\nsetp.ne.b32 p, %4, 0;\n"
-        "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n}\n" ::"r"(slot),
-        "l"(da), "l"(db), "r"(idesc), "r"(keep)
+        "{\n.reg .pred p, q;\nsetp.ne.b32 p, %4, 0;\nsetp.ne.b32 q, %5, 0;\n"
+        "@q tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n}\n" ::"r"(slot),
+        "l"(da), "l"(db), "r"(idesc), "r"(keep), "r"(one)
         : "memory");
   else
     asm volatile(
-        "{\n.reg .pred p;\nsetp.ne.b32 p, %4, 0;\n"
-        "tcgen05.mma.cta_group::2.kind::f16 [%0], %1, %2, %3, p;\n}\n" ::"r"(slot),
-        "l"(da), "l"(db), "r"(idesc), "r"(keep)
+        "{\n.reg .pred p, q;\nsetp.ne.b32 p, %4, 0;\nsetp.ne.b32 q, %5, 0;\n"
+        "@q tcgen05.mma.cta_group::2.kind::f16 [%0], %1, %2, %3, p;\n}\n" ::"r"(slot),
+        "l"(da), "l"(db), "r"(idesc), "r"(keep), "r"(one)
         : "memory");
 }
-// Arrive once on `bar` (of both CTAs of a cta_group::2) when every earlier tcgen05.mma of this
-// thread has completed.
-template <int CG> __device__ __forceinline__ void umma_commit(uint32_t bar) {
+// Arrive once on `bar` (of both CTAs of a cta_group::2) when every earlier tcgen05.mma of the
+// issuing thread has completed.
+template <int CG> __device__ __forceinline__ void umma_commit(uint32_t bar, uint32_t one) {
   if constexpr (CG == 1)
-    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(
-                     bar)
-                 : "memory");
+    asm volatile(
+        "{\n.reg .pred q;\nsetp.ne.b32 q, %1, 0;\n"
+        "@q tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];\n}\n" ::"r"(bar),
+        "r"(one)
+        : "memory");
   else
     asm volatile(
-        "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 "
-        "[%0], %1;" ::"r"(bar),
-        "h"(static_cast<uint16_t>(3))
+        "{\n.reg .pred q;\nsetp.ne.b32 q, %2, 0;\n"
+        "@q tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 "
+        "[%0], %1;\n}\n" ::"r"(bar),
+        "h"(static_cast<uint16_t>(3)), "r"(one)
         : "memory");
 }
 
@@ -126,22 +144,36 @@ template <int CG> __device__ __forceinline__ void umma_commit(uint32_t bar) {
 // (bit 24 of a shared address selects the peer), where the MMA issuer waits.
 template <int CG>
 __device__ __forceinline__ void tma_box(uint32_t dst, const CUtensorMap *map, int k, int mn,
-                                        bool mn_major, uint32_t bar) {
+                                        bool mn_major, uint32_t bar, uint32_t one) {
   const int x = mn_major ? mn : k, y = mn_major ? k : mn;
   if constexpr (CG == 1)
-    seg8::tma_load_2d(dst, map, x, y, bar);
+    asm volatile(
+        "{\n.reg .pred q;\nsetp.ne.b32 q, %5, 0;\n"
+        "@q cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes "
+        "[%0], [%1, {%2, %3}], [%4];\n}\n" ::"r"(dst),
+        "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(bar), "r"(one)
+        : "memory");
   else
     asm volatile(
-        "cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes "
-        "[%0], [%1, {%2, %3}], [%4];" ::"r"(dst),
-        "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(bar & 0xFEFFFFFFu)
+        "{\n.reg .pred q;\nsetp.ne.b32 q, %5, 0;\n"
+        "@q cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes "
+        "[%0], [%1, {%2, %3}], [%4];\n}\n" ::"r"(dst),
+        "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(bar & 0xFEFFFFFFu), "r"(one)
         : "memory");
 }
 
-// Instruction descriptor: BF16 operands, FP32 accumulator, M = CG * 128, N = 256.
-template <int CG> __device__ __forceinline__ uint32_t make_idesc(bool a_mn, bool b_mn) {
+// Programmatic dependent launch: a kernel lets the next one of the stream set up while it still
+// runs; the next one waits before it touches global memory. All launches of this file allow it, and
+// a foreign kernel that does not opt in still starts after the last CTA.
+__device__ __forceinline__ void grid_launch_dependents() {
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+__device__ __forceinline__ void grid_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+
+// Instruction descriptor: BF16 operands, FP32 accumulator, M = CG * 128, N = `n` (<= 256).
+template <int CG> __device__ __forceinline__ uint32_t make_idesc(bool a_mn, bool b_mn, int n) {
   return (1u << 4) | (1u << 7) | (1u << 10) | (a_mn ? 1u << 15 : 0u) | (b_mn ? 1u << 16 : 0u) |
-         (static_cast<uint32_t>(kBN >> 3) << 17) | (static_cast<uint32_t>((CG * kBM) >> 4) << 24);
+         (static_cast<uint32_t>(n >> 3) << 17) | (static_cast<uint32_t>((CG * kBM) >> 4) << 24);
 }
 // Shared-memory descriptor (version 1) of an operand held as consecutive 64 x 64 SWIZZLE_128B
 // boxes. K-major: 128-byte rows = k, 8-row atoms 1 KB apart (a box continues the previous one).
@@ -191,6 +223,19 @@ __device__ __forceinline__ float4 ld_shared_v4_f32(uint32_t addr) {
                : "memory");
   return v;
 }
+// Four FP32 values, or -0 where `pred` is false.
+__device__ __forceinline__ float4 ld_global_cg_v4_f32_or_negz(const float *p, bool pred) {
+  float4 v;
+  asm volatile(
+      "{\n.reg .pred q;\nsetp.ne.b32 q, %5, 0;\n"
+      "mov.f32 %0, 0f80000000;\nmov.f32 %1, 0f80000000;\n"
+      "mov.f32 %2, 0f80000000;\nmov.f32 %3, 0f80000000;\n"
+      "@q ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];\n}\n"
+      : "=&f"(v.x), "=&f"(v.y), "=&f"(v.z), "=&f"(v.w)
+      : "l"(p), "r"(static_cast<int>(pred))
+      : "memory");
+  return v;
+}
 __device__ __forceinline__ uint32_t pack_bf16x2(float x, float y) {
   __nv_bfloat162 p = __floats2bfloat162_rn(x, y);
   return *reinterpret_cast<uint32_t *>(&p);
@@ -209,45 +254,50 @@ enum class Fold : int {
 struct Params {
   int M, N;             // output rows; columns of B (for a split B: both halves together)
   int seg_tiles;        // 64-wide k-tiles per segment
-  int cnt;              // segments folded by one work item
-  int z_count;          // work items (subtrees) per output tile
+  int cnt;              // segments of the tree or chain
+  bool stream;          // seg8_sm100_stream_kernel instead of whole tiles
+  int chunk;            // stream: items per run, or 0 = one run per CTA (total_work spread evenly)
+  int fold_lanes;       // output lanes (row, 128 columns) of one fold CTA, <= kFoldLanes
   int m_tiles, n_tiles;
   // Columns of box j (0, 1: 64 columns each) of lane half h (0, 1) of tile tn:
   // [tn * n_step + h * n_mid + j * n_half, +64). Contiguous tile: 256 / 128 / 64.
   int n_step, n_mid, n_half;
   int n_live;           // a half with tn * n_step + h * n_mid < n_live owns output columns
   int total_work, stride;  // work items; CTA groups in the grid
+  int mma_n, b_boxes;   // columns of one MMA (256; fewer when N is smaller), B boxes of a stage
   int a_boxes, a_bytes;    // A boxes per CTA and stage, bytes of one (shorter boxes for few rows)
   Fold fold;
   bool a_mn, b_mn;      // operand stored [K, MN] instead of [MN, K]
   bool lora, lb_mn;     // extra 64-wide k-tile: la [M, r] (K-major) x lb
   int lora_ns;          // columns per LoRA slice (la map = column / lora_ns); whole tiles
   float scale;          // LoRA scale
-  float *part;          // [z_count, M, N] FP32 subtree roots (z_count > 1)
+  // stream: FP32 subtree sums of the trees inside a run [trees, 3, rows, kLaneN] (segments 0-3, 4-7,
+  // LoRA term) and of the trees cut by a run boundary [slots, 9, rows, kLaneN] (first segment, LoRA).
+  float *whole, *part;
   float *spill;         // [CTAs, kSpillFloats] (cnt == 8)
   const float *carry;   // kChain: [M, ld_carry] FP32 start value of the chain, or null
   int64_t ld_carry;
-  int ticket_slot;
 };
 
 struct Maps {
   CUtensorMap a, b, la[2], lb;
 };
 
-// Arrival tickets of launches with several subtrees per tile: [stream slot][output tile]. Zero at
-// module load; the last arrival of a tile resets it, so every stream-ordered launch starts at zero.
-static __device__ uint32_t g_tickets[seg8::kTicketSlots][seg8::kTicketTiles];
-
-struct Work {
-  int tm, tn, z;
+// Row-major output [rows, cols]: TMA map (boxes of 128 rows x 128 bytes) and the plain address.
+struct OutMap {
+  CUtensorMap map;
+  uint8_t *ptr;
+  int64_t pitch, cols;  // bytes from row to row, bytes of a row
 };
-__device__ __forceinline__ Work decode_work(const Params &p, int w) {
-  const int tiles = p.m_tiles * p.n_tiles;
-  const int z = w / tiles, t = w % tiles;
+
+struct Tile {
+  int tm, tn;
+};
+__device__ __forceinline__ Tile decode_tile(const Params &p, int t) {
   const int per_group = kGroupM * p.n_tiles;
   const int first_m = (t / per_group) * kGroupM;
   const int group_m = min(p.m_tiles - first_m, kGroupM);
-  return Work{first_m + (t % per_group) % group_m, (t % per_group) / group_m, z};
+  return Tile{first_m + (t % per_group) % group_m, (t % per_group) / group_m};
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -289,9 +339,23 @@ struct Item {
       seg8::bulk_commit_group();
     }
   }
-  // Store 64 BF16 columns (two per word) or 32 FP32 columns of this lane's row at column x.
-  __device__ __forceinline__ void put(const uint32_t *w, const CUtensorMap *map, int x,
-                                      bool on) const {
+  // Store 64 BF16 columns (two per word) or 32 FP32 columns of this lane's row at column x, all of
+  // them inside or outside the output (`on`).
+  template <bool F32 = false>
+  __device__ __forceinline__ void put(const uint32_t *w, const OutMap *out, int x, bool on) const {
+    if (p.stream) {
+      if (!on || !row_ok()) return;
+      uint8_t *const dst = out->ptr + (m0 + row) * out->pitch + static_cast<int64_t>(x) * (F32 ? 4 : 2);
+      const int64_t left = out->cols - static_cast<int64_t>(x) * (F32 ? 4 : 2);
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        if (16 * j < left)
+          seg8::st_global_v4_f32(reinterpret_cast<float *>(dst + 16 * j),
+                                 make_float4(__uint_as_float(w[4 * j]), __uint_as_float(w[4 * j + 1]),
+                                             __uint_as_float(w[4 * j + 2]), __uint_as_float(w[4 * j + 3])));
+      return;
+    }
+    const CUtensorMap *const map = &out->map;
     box_begin();
     if (warp_ok()) {
 #pragma unroll
@@ -301,7 +365,7 @@ struct Item {
     box_store(map, x, on);
   }
   // All 128 columns, BF16 (one rounding) or FP32, at their output columns.
-  template <bool F32> __device__ __forceinline__ void put_all(const CUtensorMap *map) const {
+  template <bool F32> __device__ __forceinline__ void put_all(const OutMap *out) const {
     constexpr int kCols = F32 ? 32 : 64;  // columns of one 128-byte box row
 #pragma unroll
     for (int b = 0; b < kLaneN / kCols; ++b) {
@@ -312,7 +376,7 @@ struct Item {
         else w[i] = pack_bf16x2(v[b * kCols + 2 * i], v[b * kCols + 2 * i + 1]);
       }
       const int x = col(b * kCols / kBoxN) + (b * kCols) % kBoxN;
-      put(w, map, x, x < p.N);
+      put<F32>(w, out, x, x < p.N);
     }
   }
 };
@@ -326,15 +390,45 @@ __device__ __forceinline__ void load_row4(const Item &it, const float *src, int6
   x[0] = q.x; x[1] = q.y; x[2] = q.z; x[3] = q.w;
 }
 
-// Epilogues without shared state derive from this.
+// Epilogue view of one fold thread of the stream schedule: root columns x[0..4) = lane columns
+// [c, c + 4) and x[4..8) = [c + 64, c + 68) of output row m. The 16 threads c = 0, 4, .. 60 of a lane
+// are consecutive lanes of one warp. fold() is called by whole warps; `ok` = the row exists.
+struct Unit {
+  const Params &p;
+  float (&x)[8];
+  int m, tn, half, c;
+  bool ok;
+
+  __device__ __forceinline__ int col(int j) const {
+    return tn * p.n_step + half * p.n_mid + j * p.n_half + c;
+  }
+  // Four values at output column `n`: FP32, or BF16 with one rounding.
+  template <bool F32>
+  __device__ __forceinline__ void put(const float *y, const OutMap &out, int n) const {
+    const int64_t esz = F32 ? 4 : 2;
+    if (!ok || n * esz >= out.cols) return;
+    uint8_t *const dst = out.ptr + m * out.pitch + n * esz;
+    if constexpr (F32) {
+      seg8::st_global_v4_f32(reinterpret_cast<float *>(dst), make_float4(y[0], y[1], y[2], y[3]));
+    } else {
+      asm volatile("st.global.v2.b32 [%0], {%1, %2};" ::"l"(dst), "r"(pack_bf16x2(y[0], y[1])),
+                   "r"(pack_bf16x2(y[2], y[3]))
+                   : "memory");
+    }
+  }
+};
+
+// Epilogues without shared state derive from this. kLane: runs in the stream kernel on whole lanes
+// (run()); otherwise the fold kernel runs it (fold()).
 struct EpiBase {
   static constexpr int kSmem = 0;
+  static constexpr bool kLane = false;
   __device__ __forceinline__ void setup(uint32_t, int, int) const {}
 };
 
 // out = scale * root (+ `add`, or + (+0)): FP32, or BF16 with one rounding.
 template <bool F32> struct StoreEpi : EpiBase {
-  CUtensorMap out;
+  OutMap out;
   float scale;
   bool plus_zero;        // the accumulator chain starts from +0 (a -0 root becomes +0)
   const float *add;      // [M, ld] FP32 addend or null: add.rn(add, scale * root)
@@ -342,18 +436,44 @@ template <bool F32> struct StoreEpi : EpiBase {
 
   __device__ __forceinline__ void run(const Item &it) const {
     float(&v)[kLaneN] = it.v;
+    if (scale != 1.0f || plus_zero || add != nullptr) {
 #pragma unroll
-    for (int c = 0; c < kLaneN; c += 4) {
-      float x[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      if (add != nullptr) load_row4(it, add, ld, c, x);
+      for (int c = 0; c < kLaneN; c += 4) {
+        float x[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (add != nullptr) load_row4(it, add, ld, c, x);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        v[c + i] = __fmul_rn(scale, v[c + i]);
-        if (plus_zero || add != nullptr) v[c + i] = __fadd_rn(x[i], v[c + i]);
+        for (int i = 0; i < 4; ++i) {
+          v[c + i] = __fmul_rn(scale, v[c + i]);
+          if (plus_zero || add != nullptr) v[c + i] = __fadd_rn(x[i], v[c + i]);
+        }
       }
     }
     it.template put_all<F32>(&out);
   }
+  __device__ __forceinline__ void fold(const Unit &u) const {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int n = u.col(j);
+      float *const x = u.x + 4 * j;
+      if (scale != 1.0f || plus_zero || add != nullptr) {
+        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (add != nullptr)
+          a = seg8::ld_global_cg_v4_f32_if(add + static_cast<int64_t>(u.m) * ld + n, u.ok && n < u.p.N);
+        const float y[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          x[i] = __fmul_rn(scale, x[i]);
+          if (plus_zero || add != nullptr) x[i] = __fadd_rn(y[i], x[i]);
+        }
+      }
+      u.put<F32>(x, out, n);
+    }
+  }
+};
+
+// Stands for every fold() epilogue in the stream kernel, which only stores roots for them.
+struct RootEpi : EpiBase {
+  __device__ __forceinline__ void run(const Item &) const {}
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -375,7 +495,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   auto empty_bar = [&](int s) { return bar0 + 8u * (kSt + s); };
   auto slot_full = [&](int s) { return bar0 + 8u * (2 * kSt + s); };
   auto slot_free = [&](int s) { return bar0 + 8u * (2 * kSt + kSlots + s); };
-  const uint32_t scratch = bar0 + 8u * (2 * kSt + 2 * kSlots);  // TMEM base, ticket flag
+  const uint32_t scratch = bar0 + 8u * (2 * kSt + 2 * kSlots);  // TMEM base
   const uint32_t extra = bar0 + kBarrierBytes;
 
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
@@ -394,51 +514,54 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
     fence_barrier_init();
   }
+  grid_launch_dependents();
   if constexpr (CG == 2) cluster_sync();
   if (warp == 1) tmem_alloc<CG>(scratch, kTmemCols);
   if constexpr (CG == 2) cluster_sync();
   else __syncthreads();
   const uint32_t tm0 = ld_shared_b32(scratch);
+  grid_wait();
 
   if (warp == 0) {
     // ------------------------------------------------------------------ TMA producer
-    if (lane == 0) {
-      prefetch_tmap(&maps.a);
-      prefetch_tmap(&maps.b);
+    {
+      const uint32_t one = elect_one();
+      if (one) prefetch_tmap(&maps.a), prefetch_tmap(&maps.b);
       int it = 0;
       auto acquire = [&](int bytes) {
         const int s = it % kSt, round = it / kSt;
         if (round > 0) mbar_wait(empty_bar(s), (round - 1) & 1);
-        if (rank == 0) mbar_arrive_expect_tx(full_bar(s), CG * bytes);
+        if (rank == 0 && one) mbar_arrive_expect_tx(full_bar(s), CG * bytes);
         ++it;
         return s;
       };
       auto load_b = [&](uint32_t dst, const CUtensorMap *map, int k, int tn, bool mn, uint32_t bar) {
 #pragma unroll
         for (int i = 0; i < kBBoxes<CG>; ++i) {
+          if (i >= p.b_boxes) break;
           const int b = rank * 2 + i;
           const int n = tn * p.n_step + (b / 2) * p.n_mid + (b % 2) * p.n_half;
-          tma_box<CG>(dst + i * kHalfBytes, map, k, n, mn, bar);
+          tma_box<CG>(dst + i * kHalfBytes, map, k, n, mn, bar, one);
         }
       };
       for (int w = first_work; w < p.total_work; w += p.stride) {
-        const Work wk = decode_work(p, w);
+        const Tile wk = decode_tile(p, w);
         const int m0 = (wk.tm * CG + rank) * kBM;
-        const int bytes = p.a_boxes * p.a_bytes + kBBoxes<CG> * kHalfBytes;
+        const int bytes = p.a_boxes * p.a_bytes + p.b_boxes * kHalfBytes;
         for (int j = 0; j < seg_kt; ++j) {
           const int s = acquire(bytes);
           const uint32_t sa = base + s * kStB, bar = full_bar(s);
-          const int k = (wk.z * seg_kt + j) * kBK;
-          tma_box<CG>(sa, &maps.a, k, m0, p.a_mn, bar);
-          if (p.a_boxes == 2) tma_box<CG>(sa + kHalfBytes, &maps.a, k, m0 + kBoxN, p.a_mn, bar);
+          const int k = j * kBK;
+          tma_box<CG>(sa, &maps.a, k, m0, p.a_mn, bar, one);
+          if (p.a_boxes == 2) tma_box<CG>(sa + kHalfBytes, &maps.a, k, m0 + kBoxN, p.a_mn, bar, one);
           load_b(sa + kTileBytes, &maps.b, k, wk.tn, p.b_mn, bar);
         }
         if (p.lora) {
           const int s = acquire(bytes);
           const uint32_t sa = base + s * kStB, bar = full_bar(s);
           const CUtensorMap *la = &maps.la[min(wk.tn * p.n_step / p.lora_ns, 1)];
-          tma_box<CG>(sa, la, 0, m0, false, bar);
-          if (p.a_boxes == 2) tma_box<CG>(sa + kHalfBytes, la, 0, m0 + kBoxN, false, bar);
+          tma_box<CG>(sa, la, 0, m0, false, bar, one);
+          if (p.a_boxes == 2) tma_box<CG>(sa + kHalfBytes, la, 0, m0 + kBoxN, false, bar, one);
           load_b(sa + kTileBytes, &maps.lb, 0, wk.tn, p.lb_mn, bar);
         }
       }
@@ -449,8 +572,10 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
   } else if (warp == 1) {
     // ------------------------------------------------------------------ MMA issuer (first CTA)
-    if (lane == 0 && rank == 0) {
-      const uint32_t id = make_idesc<CG>(p.a_mn, p.b_mn), idl = make_idesc<CG>(false, p.lb_mn);
+    if (rank == 0) {
+      const uint32_t one = elect_one();
+      const uint32_t id = make_idesc<CG>(p.a_mn, p.b_mn, p.mma_n),
+                     idl = make_idesc<CG>(false, p.lb_mn, p.mma_n);
       int it = 0, step = 0;
       auto claim = [&]() {
         const int n = step / kSlots;
@@ -466,22 +591,22 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll
         for (int kk = 0; kk < kBK / kInstrK; ++kk) {
           umma<CG>(tm0 + (step % kSlots) * kBN, da + kk * desc_step(a_mn), db + kk * desc_step(b_mn),
-                   idesc, !(first && kk == 0));
+                   idesc, !(first && kk == 0), one);
         }
-        umma_commit<CG>(empty_bar(s));
+        umma_commit<CG>(empty_bar(s), one);
         ++it;
       };
       for (int w = first_work; w < p.total_work; w += p.stride) {
         for (int seg = 0; seg < p.cnt; ++seg) {
           claim();
           for (int t = 0; t < p.seg_tiles; ++t) stage(p.a_mn, p.b_mn, id, t == 0);
-          umma_commit<CG>(slot_full(step % kSlots));
+          umma_commit<CG>(slot_full(step % kSlots), one);
           ++step;
         }
         if (p.lora) {
           claim();
           stage(false, p.lb_mn, idl, true);
-          umma_commit<CG>(slot_full(step % kSlots));
+          umma_commit<CG>(slot_full(step % kSlots), one);
           ++step;
         }
       }
@@ -558,7 +683,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
 
     for (int w = first_work; w < p.total_work; w += p.stride) {
-      const Work wk = decode_work(p, w);
+      const Tile wk = decode_tile(p, w);
       const Item it{p, v, (wk.tm * CG + rank) * kBM, row, lane, wk.tn, half, box, elected, extra};
       const bool live = wk.tn * p.n_step + half * p.n_mid < p.n_live;
       if (p.fold == Fold::kChain) {
@@ -602,56 +727,6 @@ __global__ void __launch_bounds__(kThreads, 1)
           }
         }
       }
-      bool run = live;
-      if (p.z_count > 1) {
-        // Subtree root -> workspace; the CTA whose ticket is the last one of the tile folds the
-        // z_count roots in z order (schedule only: the ticket never touches data). This is the
-        // only work item of the CTA, so its operand stages are free once the last step finished.
-        const int64_t elems = static_cast<int64_t>(p.M) * p.N;
-        if (live && it.warp_ok()) {
-#pragma unroll
-          for (int c = 0; c < kLaneN; c += 4) {
-            const int gc = it.col(c / kBoxN) + c % kBoxN;
-            if (it.row_ok() && gc < p.N)
-              st_global_v4_f32(p.part + wk.z * elems + static_cast<int64_t>(it.m0 + row) * p.N + gc,
-                               make_float4(v[c], v[c + 1], v[c + 2], v[c + 3]));
-          }
-        }
-        if (p.lora) wait_step(step);
-        named_bar_sync(3, 32 * kEpiWarps);
-        if (tid == 64) {
-          uint32_t *const ticket = &g_tickets[p.ticket_slot][wk.tm * p.n_tiles + wk.tn];
-          const bool last = ticket_arrive(ticket) == static_cast<uint32_t>(p.z_count - 1);
-          if (last) ticket_reset(ticket);
-          st_shared_b32(scratch + 4, last ? 1u : 0u);
-        }
-        named_bar_sync(3, 32 * kEpiWarps);
-        const bool last = ld_shared_b32(scratch + 4) != 0u;
-        run = run && last;
-        if (last) {
-          const int total = min(kBM, p.M - it.m0) * (kBN / 4);
-          for (int i = tid - 64; i < total; i += 32 * kEpiWarps) {
-            const int r = i / (kBN / 4), tc = (i % (kBN / 4)) * 4, h = tc / kLaneN;
-            const int gc = wk.tn * p.n_step + h * p.n_mid + (tc / kBoxN % 2) * p.n_half + tc % kBoxN;
-            const float *src = p.part + static_cast<int64_t>(it.m0 + r) * p.N + gc;
-            float4 q[8];
-#pragma unroll
-            for (int z = 0; z < 8; ++z)
-              q[z] = ld_global_cg_v4_f32_if(src + z * elems, z < p.z_count && gc < p.N);
-            float4 t = add4(q[0], q[1]);
-            if (p.z_count >= 4) t = add4(t, add4(q[2], q[3]));
-            if (p.z_count == 8) t = add4(t, add4(add4(q[4], q[5]), add4(q[6], q[7])));
-            st_shared_v4_f32(base + r * (kBN * 4) + tc * 4, t);
-          }
-          named_bar_sync(3, 32 * kEpiWarps);
-          const uint32_t src = base + row * (kBN * 4) + half * (kLaneN * 4);
-#pragma unroll
-          for (int c = 0; c < kLaneN; c += 4) {
-            const float4 q = ld_shared_v4_f32(src + 4 * c);
-            v[c] = q.x; v[c + 1] = q.y; v[c + 2] = q.z; v[c + 3] = q.w;
-          }
-        }
-      }
       if (p.lora) {
         wait_step(step);
 #pragma unroll
@@ -664,7 +739,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         }
         free_step(step++);
       }
-      if (run) epi.run(it);
+      if (live) epi.run(it);
     }
     if (elected) bulk_wait_group<0>();  // the staging box stays valid until stored
   }
@@ -672,6 +747,293 @@ __global__ void __launch_bounds__(kThreads, 1)
   if constexpr (CG == 2) cluster_sync();
   else __syncthreads();
   if (warp == 1) tmem_free<CG>(tm0, kTmemCols);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Up to 128 rows: contiguous runs of (row tile, 128 columns, segment) items, segments fastest.
+// Warps 0-3 = output lanes (rows [32 w, +32) of 128 columns), warps 4-5 load (one thread cannot
+// issue the TMA loads of 45 GB/s in 8 KB boxes), warp 6 issues the MMA.
+// ---------------------------------------------------------------------------------------------
+constexpr int kStrWarps = 7;
+constexpr int kStrSlots = kTmemCols / kLaneN;  // 4 accumulators of 128 columns
+constexpr int kStrStages = 8;                  // of 24 KB (one A box), or 6 of 32 KB
+constexpr int kStrParts = 9;
+constexpr int kStrRows = 128;
+static_assert(kStrStages * 3 * kHalfBytes == kStageArea && 6 * 4 * kHalfBytes == kStageArea);
+constexpr int kStrSmem = 1024 + kStageArea + 8 * (2 * kStrStages + 2 * kStrSlots) + 16;
+
+// Run r = items [run_begin(r), run_begin(r + 1)); tree t = items [t * cnt, +cnt). chunk > 0: runs of
+// `chunk` items, CTA c takes runs c, c + grid, ...; chunk == 0: one run per CTA, of even length.
+// Workspace slot of a cut tree: the tree (chunk > 0) or the run that owns its first item.
+__host__ __device__ __forceinline__ int run_begin(const Params &p, int c) {
+  if (p.chunk > 0) return c * p.chunk < p.total_work ? c * p.chunk : p.total_work;
+  return static_cast<int>(static_cast<int64_t>(c) * p.total_work / p.stride);
+}
+__host__ __device__ __forceinline__ int run_owner(const Params &p, int i) {
+  if (p.chunk > 0) return i / p.chunk;
+  return static_cast<int>(((i + int64_t(1)) * p.stride - 1) / p.total_work);
+}
+// Size of the aligned subtree (at most 4 segments) stored for items [a, ...) of a tree by a CTA that
+// owns them up to b.
+__host__ __device__ __forceinline__ int run_node(int cnt, int a, int b) {
+  int n = 1;
+  while (n < cnt && n < 4 && a % (2 * n) == 0 && a + 2 * n <= b) n *= 2;
+  return n;
+}
+__host__ __device__ __forceinline__ int tree_col(const Params &p, int half) {
+  return half / 2 * p.n_step + half % 2 * p.n_mid;
+}
+
+template <class Epi>
+__global__ void __launch_bounds__(32 * kStrWarps, 1)
+    seg8_sm100_stream_kernel(const __grid_constant__ Maps maps, const __grid_constant__ Epi epi,
+                             const Params p) {
+  using namespace seg8;
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  const uint32_t base = (smem_u32(smem_raw) + 1023u) & ~1023u;
+  const uint32_t bar0 = base + kStageArea;
+  const int kSt = p.a_boxes == 1 ? kStrStages : 6;
+  const uint32_t stage_bytes = (p.a_boxes + 2) * kHalfBytes, b_off = p.a_boxes * kHalfBytes;
+  auto full_bar = [&](int s) { return bar0 + 8u * s; };
+  auto empty_bar = [&](int s) { return bar0 + 8u * (kStrStages + s); };
+  auto slot_full = [&](int s) { return bar0 + 8u * (2 * kStrStages + s); };
+  auto slot_free = [&](int s) { return bar0 + 8u * (2 * kStrStages + kStrSlots + s); };
+  const uint32_t scratch = bar0 + 8u * (2 * kStrStages + 2 * kStrSlots);  // TMEM base
+  const uint32_t extra = scratch + 16;
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int rows = p.a_boxes * kBoxN, epi_warps = rows / 32;  // output rows of one tile
+  grid_launch_dependents();
+  if (tid == 0) {
+    for (int s = 0; s < kStrStages; ++s) {
+      mbar_init(full_bar(s), 1);
+      mbar_init(empty_bar(s), 1);
+    }
+    for (int s = 0; s < kStrSlots; ++s) {
+      mbar_init(slot_full(s), 1);
+      mbar_init(slot_free(s), epi_warps);
+    }
+    fence_barrier_init();
+  }
+  if constexpr (Epi::kSmem > 0) epi.setup(extra, tid, 32 * kStrWarps);
+  if (warp == 6) tmem_alloc<1>(scratch, kTmemCols);
+  __syncthreads();
+  const uint32_t tm0 = ld_shared_b32(scratch);
+  grid_wait();
+
+  const int runs = p.chunk > 0 ? (p.total_work + p.chunk - 1) / p.chunk : p.stride;
+  const int halves = (p.n_live + p.n_mid - 1) / p.n_mid;
+  // Stage ring position: stage index and barrier phase, advanced without divisions.
+  struct Ring {
+    int s, phase;
+    __device__ __forceinline__ void next(int by, int size) {
+      s += by;
+      if (s >= size) {
+        s -= size;
+        phase ^= 1;
+      }
+    }
+  };
+
+  if (warp == 4 || warp == 5) {
+    {
+      const int me = warp - 4;  // even / odd stages
+      const uint32_t one = elect_one();
+      if (one) prefetch_tmap(&maps.a), prefetch_tmap(&maps.b);
+      Ring r{me, 0};
+      int turn = 0;
+      bool first_round = true;
+      const int bytes = p.a_boxes * p.a_bytes + p.b_boxes * kHalfBytes;
+      auto load = [&](const CUtensorMap *a, const CUtensorMap *b, bool a_mn, bool b_mn, int m0, int n,
+                      int k) {
+        if (!first_round) mbar_wait(empty_bar(r.s), r.phase ^ 1);
+        const uint32_t sa = base + r.s * stage_bytes, bar = full_bar(r.s);
+        if (one) mbar_arrive_expect_tx(bar, bytes);
+        tma_box<1>(sa, a, k, m0, a_mn, bar, one);
+        if (p.a_boxes == 2) tma_box<1>(sa + kHalfBytes, a, k, m0 + kBoxN, a_mn, bar, one);
+        tma_box<1>(sa + b_off, b, k, n, b_mn, bar, one);
+        if (p.b_boxes == 2) tma_box<1>(sa + b_off + kHalfBytes, b, k, n + p.n_half, b_mn, bar, one);
+        r.next(2, kSt);
+        if (r.s == me) first_round = false;
+      };
+      for (int run = blockIdx.x; run < runs; run += p.stride) {
+        const int w1 = run_begin(p, run + 1);
+        int w = run_begin(p, run), t = w / p.cnt, z = w % p.cnt;
+        for (; w < w1; ++w) {
+          const int m0 = t / halves * rows, n = tree_col(p, t % halves), k0 = z * p.seg_tiles * kBK;
+          for (int j = turn ^ me; j < p.seg_tiles; j += 2)
+            load(&maps.a, &maps.b, p.a_mn, p.b_mn, m0, n, k0 + j * kBK);
+          turn = (turn + p.seg_tiles) & 1;
+          if (++z == p.cnt) {
+            if (p.lora) {
+              if (turn == me)
+                load(&maps.la[min(n / p.lora_ns, 1)], &maps.lb, false, p.lb_mn, m0, n, 0);
+              turn ^= 1;
+            }
+            z = 0;
+            ++t;
+          }
+        }
+      }
+    }
+  } else if (warp == 6) {
+    {
+      const uint32_t one = elect_one();
+      Ring r{0, 0};
+      int step = 0;
+      auto chain = [&](int k_tiles, bool a_mn, bool b_mn) {
+        const uint32_t id = make_idesc<1>(a_mn, b_mn, p.mma_n);
+        const int slot = step % kStrSlots;
+        if (step >= kStrSlots) mbar_wait(slot_free(slot), (step / kStrSlots - 1) & 1);
+        for (int j = 0; j < k_tiles; ++j) {
+          mbar_wait(full_bar(r.s), r.phase);
+          tc_after_sync();
+          const uint32_t sa = base + r.s * stage_bytes;
+          const uint64_t da = make_desc(sa, a_mn), db = make_desc(sa + b_off, b_mn);
+#pragma unroll
+          for (int kk = 0; kk < kBK / kInstrK; ++kk)
+            umma<1>(tm0 + slot * kLaneN, da + kk * desc_step(a_mn), db + kk * desc_step(b_mn), id,
+                    j > 0 || kk > 0, one);
+          umma_commit<1>(empty_bar(r.s), one);
+          r.next(1, kSt);
+        }
+        umma_commit<1>(slot_full(slot), one);
+        ++step;
+      };
+      for (int run = blockIdx.x; run < runs; run += p.stride) {
+        const int w1 = run_begin(p, run + 1);
+        int w = run_begin(p, run), z = w % p.cnt;
+        for (; w < w1; ++w) {
+          chain(p.seg_tiles, p.a_mn, p.b_mn);
+          if (++z == p.cnt) {
+            if (p.lora) chain(1, false, p.lb_mn);
+            z = 0;
+          }
+        }
+      }
+    }
+  } else if (warp < epi_warps) {
+    const uint32_t tm = tm0 | (static_cast<uint32_t>(warp * 32) << 16);
+    auto wait_step = [&](int e) { mbar_wait(slot_full(e % kStrSlots), (e / kStrSlots) & 1); };
+    auto free_step = [&](int e) {
+      if (lane == 0) mbar_arrive(slot_free(e % kStrSlots));
+    };
+    int step = 0;
+    if constexpr (Epi::kLane) {
+      // Single-segment trees: the epilogue runs here, on the 128 columns of a lane.
+      float v[kLaneN];
+      for (int run = blockIdx.x; run < runs; run += p.stride)
+      for (int t = run_begin(p, run), w1 = run_begin(p, run + 1); t < w1; ++t) {
+        wait_step(step);
+        tc_after_sync();
+#pragma unroll
+        for (int c = 0; c < kLaneN; c += 32) tmem_ld32(tm + (step % kStrSlots) * kLaneN + c, v + c);
+        tc_wait_ld();
+        tc_before_sync();
+        free_step(step++);
+        const int m0 = t / halves * rows;
+        if (m0 + warp * 32 < p.M)
+          epi.run(Item{p, v, m0, tid, lane, t % halves / 2, t % halves % 2, 0, false, extra});
+      }
+    } else {
+      for (int run = blockIdx.x; run < runs; run += p.stride)
+      for (int w0 = run_begin(p, run), w1 = run_begin(p, run + 1), t = w0 / p.cnt; t * p.cnt < w1; ++t) {
+        const int a = max(w0 - t * p.cnt, 0), b = min(w1 - t * p.cnt, p.cnt);
+        const bool whole = b - a == p.cnt, row_ok = t / halves * rows + tid < p.M;
+        const int slot = whole ? t : p.chunk > 0 ? t : run_owner(p, t * p.cnt);
+        float *const to = whole ? p.whole : p.part;
+        for (int z = a; z < b + (p.lora && b == p.cnt);) {
+          const int n = z == p.cnt ? 1 : run_node(p.cnt, z, b);
+          const int at = z == p.cnt ? 8 : z, index = whole ? slot * 3 + at / 4 : slot * kStrParts + at;
+          float *const dst = to + (static_cast<int64_t>(index) * min(rows, p.M) + tid) * kLaneN;
+#pragma unroll
+          for (int i = 0; i < kStrSlots; ++i)
+            if (i < n) wait_step(step + i);
+          tc_after_sync();
+          for (int c = 0; c < kLaneN; c += 16) {
+            float x[4][16];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+              if (i < n) tmem_ld16(tm + ((step + i) % kStrSlots) * kLaneN + c, x[i]);
+            tc_wait_ld();
+            if (n >= 2)
+#pragma unroll
+              for (int i = 0; i < 16; ++i) x[0][i] = __fadd_rn(x[0][i], x[1][i]);
+            if (n == 4)
+#pragma unroll
+              for (int i = 0; i < 16; ++i) x[0][i] = __fadd_rn(x[0][i], __fadd_rn(x[2][i], x[3][i]));
+            if (row_ok)
+#pragma unroll
+              for (int i = 0; i < 16; i += 4)
+                st_global_v4_f32(dst + c + i, make_float4(x[0][i], x[0][i + 1], x[0][i + 2], x[0][i + 3]));
+          }
+          tc_before_sync();
+#pragma unroll
+          for (int i = 0; i < kStrSlots; ++i)
+            if (i < n) free_step(step + i);
+          step += n;
+          z += n;
+        }
+      }
+    }
+  }
+  __syncthreads();
+  if (warp == 6) tmem_free<1>(tm0, kTmemCols);
+}
+
+// Subtrees of the cut trees of a stream launch, bit z = the one that starts at segment z, bit 8 = the
+// LoRA term: have[slot], or have[0] for every tree (chunk > 0).
+constexpr int kMaxCuts = 256;
+struct Cuts {
+  uint16_t have[kMaxCuts];
+};
+
+// Roots and epilogue. Lane = (row of a tile, tree), R = min(rows of a tile, M) lanes per tree; a CTA
+// takes fold_lanes consecutive lanes, 16 threads each.
+constexpr int kFoldLanes = 16;
+constexpr int kFoldThreads = 16 * kFoldLanes;
+template <class Epi>
+__global__ void __launch_bounds__(kFoldThreads)
+    seg8_sm100_fold_kernel(const __grid_constant__ Epi epi, const __grid_constant__ Cuts cuts,
+                           const Params p) {
+  using namespace seg8;
+  grid_launch_dependents();
+  const int rows = p.a_boxes * kBoxN, R = min(rows, p.M), trees = p.total_work / p.cnt;
+  const int halves = (p.n_live + p.n_mid - 1) / p.n_mid;
+  const int local = threadIdx.x / 16, c = threadIdx.x % 16 * 4;
+  int n = blockIdx.x * p.fold_lanes + local;
+  const bool live = local < p.fold_lanes && n < trees * R;
+  if (!live) n = 0;
+  const int t = n / R, r = n % R, m = t / halves * rows + r;
+  const int slot = p.chunk > 0 ? t : run_owner(p, t * p.cnt);
+  const bool whole = run_begin(p, run_owner(p, t * p.cnt) + 1) >= (t + 1) * p.cnt;
+  const bool ok = live && m < p.M;
+  grid_wait();
+
+  const int64_t elems = static_cast<int64_t>(R) * kLaneN;
+  const float *const src = (whole ? p.whole + t * elems * 3 : p.part + slot * elems * kStrParts) +
+                           r * kLaneN + c;
+  uint32_t have = 0;
+  if (ok) have = whole ? (p.cnt == 8 ? 0x11 : 1) | (p.lora ? 0x100 : 0) : cuts.have[p.chunk > 0 ? 0 : slot];
+  float4 y[2][kStrParts];  // an absent subtree sum is -0: x + (-0) = x
+#pragma unroll
+  for (int j = 0; j < 2; ++j)
+#pragma unroll
+    for (int z = 0; z < kStrParts; ++z)
+      y[j][z] = ld_global_cg_v4_f32_or_negz(src + j * kBoxN + (whole ? z / 4 : z) * elems, have >> z & 1);
+  float x[8];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const float4 q = add4(add4(add4(y[j][0], y[j][1]), add4(y[j][2], y[j][3])),
+                          add4(add4(y[j][4], y[j][5]), add4(y[j][6], y[j][7])));
+    x[4 * j] = q.x; x[4 * j + 1] = q.y; x[4 * j + 2] = q.z; x[4 * j + 3] = q.w;
+    if (p.lora) {
+      x[4 * j] = __fadd_rn(q.x, __fmul_rn(p.scale, y[j][8].x));
+      x[4 * j + 1] = __fadd_rn(q.y, __fmul_rn(p.scale, y[j][8].y));
+      x[4 * j + 2] = __fadd_rn(q.z, __fmul_rn(p.scale, y[j][8].z));
+      x[4 * j + 3] = __fadd_rn(q.w, __fmul_rn(p.scale, y[j][8].w));
+    }
+  }
+  epi.fold(Unit{p, x, m, t % halves / 2, t % halves % 2, c, ok});
 }
 
 }  // namespace seg8s
