@@ -782,12 +782,19 @@ torch::Tensor deterministic_rope_apply_rocm(
               "ROCm RoPE: invalid cos/sin table shape");
   TORCH_CHECK(x.size(0) % cos.size(0) == 0,
               "ROCm RoPE: row count must be divisible by the position table size");
+  TORCH_CHECK(
+      x.scalar_type() == torch::kFloat || x.scalar_type() == torch::kDouble ||
+          x.scalar_type() == torch::kHalf || x.scalar_type() == torch::kBFloat16,
+      "ROCm RoPE: x dtype must be float32, float64, float16 or bfloat16");
 
   const at::cuda::OptionalCUDAGuard guard(device_of(x));
   auto out = torch::empty_like(x);
   const int64_t n_rows = x.size(0);
   const int half = static_cast<int>(x.size(1) / 2);
   const int table_rows = static_cast<int>(cos.size(0));
+  if (n_rows == 0 || half == 0) {
+    return out;
+  }
   const int64_t count = n_rows * static_cast<int64_t>(half);
   constexpr int threads = 256;
   const int64_t blocks = (count + threads - 1) / threads;
@@ -837,10 +844,17 @@ torch::Tensor deterministic_rope_apply_token_major_rocm(
   TORCH_CHECK(x.get_device() == positions.get_device() &&
                   x.get_device() == cos.get_device() && x.get_device() == sin.get_device(),
               "ROCm token-major RoPE: all tensors must share one device");
+  TORCH_CHECK(
+      x.scalar_type() == torch::kFloat || x.scalar_type() == torch::kDouble ||
+          x.scalar_type() == torch::kHalf || x.scalar_type() == torch::kBFloat16,
+      "ROCm token-major RoPE: x dtype must be float32, float64, float16 or bfloat16");
 
   const at::cuda::OptionalCUDAGuard guard(device_of(x));
   auto out = torch::empty({x.size(0), x.size(1)}, x.options());
   const int64_t tokens = x.size(0);
+  if (tokens == 0 || x.size(1) == 0) {
+    return out;
+  }
   const int heads = static_cast<int>(x.size(1) / head_dim);
   const int half = static_cast<int>(head_dim / 2);
   const int table_rows = static_cast<int>(cos.size(0));

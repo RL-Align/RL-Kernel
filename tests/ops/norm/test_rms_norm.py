@@ -453,6 +453,78 @@ def test_cuda_rms_norm_masked_dw_layout_invariance():
     torch.testing.assert_close(dw3.float(), ref_dw3.float(), atol=atol, rtol=rtol)
 
 
+@requires_cuda_rmsnorm
+def test_cuda_rms_norm_empty_shapes_avoid_invalid_launches():
+    from rl_engine.backends.extension import _C
+
+    device = torch.device("cuda")
+    weight = torch.randn(8, device=device, dtype=torch.float32)
+    x = torch.empty((0, 8), device=device, dtype=torch.float32)
+    y, rstd = _C.rmsnorm_forward(x, weight, 1e-6)
+    assert y.shape == (0, 8) and rstd.shape == (0,)
+    dx = _C.rmsnorm_backward_dx(torch.empty_like(x), x, weight, rstd)
+    assert dx.shape == (0, 8)
+    mask = torch.empty((0,), device=device, dtype=torch.bool)
+    dw = _C.rmsnorm_backward_dw(torch.empty_like(x), x, rstd, mask)
+    assert dw.shape == (8,)
+    assert torch.equal(dw, torch.zeros_like(dw))
+
+    x_h0 = torch.empty((4, 0), device=device, dtype=torch.float32)
+    w_h0 = torch.empty((0,), device=device, dtype=torch.float32)
+    y_h0, rstd_h0 = _C.rmsnorm_forward(x_h0, w_h0, 1e-6)
+    assert y_h0.shape == (4, 0) and rstd_h0.shape == (4,)
+    assert torch.isnan(rstd_h0).all()
+    dx_h0 = _C.rmsnorm_backward_dx(torch.empty_like(x_h0), x_h0, w_h0, rstd_h0)
+    assert dx_h0.shape == (4, 0)
+    mask_h0 = torch.ones((4,), device=device, dtype=torch.bool)
+    dw_h0 = _C.rmsnorm_backward_dw(torch.empty_like(x_h0), x_h0, rstd_h0, mask_h0)
+    assert dw_h0.shape == (0,)
+
+
+@requires_cuda_rmsnorm
+def test_cuda_rms_norm_op_handles_empty_hidden_shape():
+    op = RMSNormCudaOp()
+    x = torch.empty((4, 0), device="cuda", dtype=torch.float32)
+    weight = torch.empty((0,), device="cuda", dtype=torch.float32)
+    y = op(x, weight)
+    assert y.shape == (4, 0)
+
+
+@requires_cuda_rmsnorm
+def test_cuda_rms_norm_empty_input_rejects_invalid_dtypes():
+    from rl_engine.backends.extension import _C
+
+    device = torch.device("cuda")
+    x = torch.empty((0, 8), device=device, dtype=torch.int64)
+    weight = torch.ones(8, device=device, dtype=torch.int64)
+    with pytest.raises(RuntimeError, match="float32, float64, float16 or bfloat16"):
+        _C.rmsnorm_forward(x, weight, 1e-6)
+    dy = torch.empty_like(x)
+    rstd = torch.empty((0,), device=device, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="float32, float64, float16 or bfloat16"):
+        _C.rmsnorm_backward_dx(dy, x, weight, rstd)
+    mask = torch.empty((0,), device=device, dtype=torch.bool)
+    with pytest.raises(RuntimeError, match="float32, float64, float16 or bfloat16"):
+        _C.rmsnorm_backward_dw(dy, x, rstd, mask)
+
+    x_f32 = torch.empty((0, 8), device=device, dtype=torch.float32)
+    dy_f32 = torch.empty_like(x_f32)
+    w_f32 = torch.ones(8, device=device, dtype=torch.float32)
+    rstd_f64 = torch.empty((0,), device=device, dtype=torch.float64)
+    with pytest.raises(RuntimeError, match="rstd must be float32"):
+        _C.rmsnorm_backward_dx(dy_f32, x_f32, w_f32, rstd_f64)
+    with pytest.raises(RuntimeError, match="rstd must be float32"):
+        _C.rmsnorm_backward_dw(dy_f32, x_f32, rstd_f64, mask)
+    dy_bf16 = torch.empty_like(x_f32, dtype=torch.bfloat16)
+    rstd_f32 = torch.empty((0,), device=device, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="same dtype"):
+        _C.rmsnorm_backward_dx(dy_bf16, x_f32, w_f32, rstd_f32)
+    with pytest.raises(RuntimeError, match="same dtype"):
+        _C.rmsnorm_backward_dw(dy_bf16, x_f32, rstd_f32, mask)
+    with pytest.raises(RuntimeError, match="weight.size\\(0\\) must equal x.size\\(1\\)"):
+        _C.rmsnorm_backward_dx(dy_f32, x_f32, torch.empty((4,), device=device), rstd_f32)
+
+
 # ---------------------------------------------------------------------------
 # Ascend C kernel (rl_engine._C_npu.rmsnorm_ascend)
 # ---------------------------------------------------------------------------
