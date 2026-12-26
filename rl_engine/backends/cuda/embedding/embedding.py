@@ -13,11 +13,37 @@ from rl_engine.utils.logger import logger
 _SUPPORTED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
 
 
-def _is_hopper(device: torch.device) -> bool:
+def _is_sm90_or_newer(device: torch.device) -> bool:
+    """Plain gather kernel is validated on SM90 and SM120."""
     try:
-        return torch.cuda.get_device_capability(device)[0] == 9
+        return torch.cuda.get_device_capability(device)[0] in (9, 12)
     except Exception:
         return False
+
+
+def _probe_embedding_kernel_runnable() -> None:
+    """One-time launch probe at construction.
+
+    The extension can expose ``embedding_sm90_forward`` yet contain only another
+    arch's cubin (e.g. an ``sm_90`` build loaded on ``sm_120``). The registry only
+    checks symbol presence and its fallback does not observe launch failures, so
+    surface an incompatible image here: raising makes the registry fall back to
+    the native op instead of failing on the first real forward.
+    """
+    if not torch.cuda.is_available():
+        return
+    device = torch.device("cuda", torch.cuda.current_device())
+    try:
+        ids = torch.zeros(1, dtype=torch.long, device=device)
+        weight = torch.zeros((1, 1), dtype=torch.bfloat16, device=device)
+        _C.embedding_sm90_forward(ids, weight)
+    except RuntimeError as exc:
+        message = str(exc).lower()
+        if "no kernel image" in message or "invalid device function" in message:
+            raise RuntimeError(
+                f"embedding_sm90 kernel is not runnable on this device ({device}): {exc}"
+            ) from exc
+        raise
 
 
 class _SM90EmbeddingFunction(torch.autograd.Function):
@@ -68,14 +94,16 @@ class SM90EmbeddingOp(torch.nn.Module):
         if not _EXT_AVAILABLE or not hasattr(_C, "embedding_sm90_forward"):
             raise RuntimeError(
                 "embedding_sm90_forward is not compiled into the extension. "
-                "Rebuild on Hopper with KERNEL_ALIGN_FORCE_SM90=1."
+                "Rebuild the CUDA extension for the target arch "
+                "(e.g. TORCH_CUDA_ARCH_LIST=12.0 on SM120)."
             )
+        _probe_embedding_kernel_runnable()
         logger.info("Successfully linked to precompiled _C.embedding_sm90_forward kernel.")
 
     def forward(self, token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if not self._can_use_sm90(token_ids, weight):
             raise RuntimeError(
-                "SM90EmbeddingOp requires Hopper CUDA bf16/fp16/fp32 inputs; "
+                "SM90EmbeddingOp requires SM90/SM120 CUDA bf16/fp16/fp32 inputs; "
                 "Native/Triton fallback is forbidden"
             )
         return _SM90EmbeddingFunction.apply(token_ids, weight, False)
@@ -83,7 +111,7 @@ class SM90EmbeddingOp(torch.nn.Module):
     def forward_fp32(self, token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if not self._can_use_sm90(token_ids, weight):
             raise RuntimeError(
-                "SM90EmbeddingOp requires Hopper CUDA bf16/fp16/fp32 inputs; "
+                "SM90EmbeddingOp requires SM90/SM120 CUDA bf16/fp16/fp32 inputs; "
                 "Native/Triton fallback is forbidden"
             )
         return _SM90EmbeddingFunction.apply(token_ids, weight, True)
@@ -94,7 +122,7 @@ class SM90EmbeddingOp(torch.nn.Module):
             token_ids.is_cuda
             and weight.is_cuda
             and token_ids.device == weight.device
-            and _is_hopper(weight.device)
+            and _is_sm90_or_newer(weight.device)
             and weight.dim() == 2
             and weight.dtype in _SUPPORTED_DTYPES
         )
