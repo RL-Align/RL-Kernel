@@ -1,0 +1,10 @@
+{
+  "launcher": "prototype",
+  "launcher_arm": "rlkernel",
+  "name": "B1",
+  "native_fused_kernels": false,
+  "numerics": "strict",
+  "requires": [
+    "strict launcher (prototype rlkernel arm, later the task 4 adapter)"
+  ]
+}

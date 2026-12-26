@@ -24,6 +24,8 @@ functions (`experiments/protocol.py`: `arm_overrides`, `target_from_b0`,
 | `pilot_a.py` | one pilot-a arm (task 18): matched-controls preflight against B0, `run_arm`, then the gate and the matched check of the launched run |
 | `pilot_a_report.py` | pilot-a report: B0 vs B1 curves, time-to-target, step-time breakdown, realized staleness, consistency, task 13's `same_version_ratio_abs_dev` / `stale_ratio_abs_dev` side by side (never subtracted), the partial pilot-decision row |
 | `pilot_summary.py`, `summary_figures.py` | pilot summary (task 19): B0, B1 (pilot a) and B2 (pilot b) of one seed joined into one comparison; the #872 summary table, the protocol's pilot decision and what to confirm next; per-arm matched controls, same-version consistency, B2 preset identity and adherence, step-time breakdown; a draft summary comment and charts |
+| `full_plan.py` | full comparison (task 20): arm selection from the pilot summary (or explicit, with a reason), B2's preset pin, the arms × seeds matrix with a native run per seed, per-arm time limits and the allocation split from measured runs, GPU-hours |
+| `full_comparison.py` | full comparison queue: pinned plan, resumable state, one attempt = matched preflight against the seed's B0 + `run_arm` + gate + matched check, rerun policy, per-run `manifest.json`, `comparison.json` (pairs, attempts, matched checks across arms and seeds) |
 
 `run_arm` needs the prototype launcher (`launch`, `run_trainer`, `worker` under
 `rl_engine/integrations/orchestrators/areal/`, hihaluemen/RL-Kernel#1) on the import path
@@ -169,3 +171,43 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_s
 - Writes `pilot_summary.json`, `PILOT_SUMMARY.md`, `comment-872.md` (a draft of the #872
   summary comment, chart links as `{{ASSET:<file>}}`) and `figures/`, with the protocol file's
   sha256 and the RL-Kernel revision that made them; no absolute paths, hosts or users.
+
+## Full comparison (task 20)
+
+The arms come from the pilot summary (task 19, `pilot_summary.json`: `decision.next_runs`); the
+protocol adds B0+ and B0, seeds 1-3 async (300 updates) and a sync control (B0 + selected, seed 1,
+150 updates). `init` pins the selection, B2's preset (from pilot b's `preset_selection.json`), the
+frozen targets and the per-run time limits computed from measured B0 runs and arm/B0 step-time
+ratios. The targets are the protocol's `targets.frozen_targets`; while that is empty they are
+computed once from the pilot a B0 record (`--target-record`, protocol `freeze_after: pilot_a_b0`)
+by the report's rule, and full-comparison seeds never recompute them:
+
+```bash
+FC=rl_engine.integrations.orchestrators.areal.experiments.outcome.full_comparison
+python -m $FC init --root "$CMP" --pilot-summary "$PILOT/pilot_summary.json" \
+    [--preset-selection "$RUNS/pilot_b-B2-s1/preset_selection.json"] \
+    --target-record "$RUNS/pilot_a-B0-s1/run_record.json" \
+    --b0-async "$RUNS/pilot_a-B0-s1/run_record.json" \
+    --b0-sync "$RUNS/full_sync_control-B0-s1/run_record.json" \
+    --ratio-record B1="$RUNS/pilot_a-B1-s1/run_record.json"
+python -m $FC gate --root "$CMP"          # exit 3 until arms, B2's preset, targets pinned
+python -m $FC next --root "$CMP" --shell  # train | eval | blocked | running | done
+python -m $FC start --root "$CMP" --cell full_async-B0-s1
+python -m $FC launch --root "$CMP" --run-id full_async-B0-s1 -- --model ... --data ... --areal-root ...
+python -m $FC finish --root "$CMP" --run-id full_async-B0-s1
+```
+
+- **Pairs**: every non-native cell has the B0 cell of its phase and seed; B0 runs first in each
+  seed, the other arms follow in an order rotated by seed. Same seed = same data order (the
+  matched check compares `spec.seed`, `config.seed` and the data manifest).
+- **Matched controls**: each attempt is checked before launch against its seed's completed B0
+  run (or B0's plan) and after the run; `check` compares every arm with its seed's B0 and every
+  B0 with seed 1's B0, where only `*.seed` keys may differ. Differences an arm has by
+  construction (B2's `RL_KERNEL_*` preset export) are named in the plan and listed apart.
+- **Rerun policy** (protocol `controls.rerun_policy`): a failed run gets one rerun with the same
+  seed; a run stopped by hand or by scheduling is replaced without using the rerun; a timeout,
+  a strict-gate failure, a mismatch or an untrusted run stops the queue until the owner
+  requeues (optionally with a new limit) or retains it. Every attempt is kept and listed.
+- **Records**: `runs/<run id>/manifest.json` per attempt and `comparison.json` (task 21's input)
+  with the selection, frozen targets, pairs, attempts and the matched checks. Run ids: `<phase>-<arm>-s<seed>`
+  (`B0plus` for B0+), `-a<n>` for attempt n > 1.
