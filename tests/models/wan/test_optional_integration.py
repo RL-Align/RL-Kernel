@@ -12,7 +12,7 @@ from rl_engine.models.wan import verify_snapshot
 from rl_engine.models.wan.bf16_digest import weights_digest_from_shards
 from tools.weights import verify_wan_checkpoint as cli
 
-PROFILES = ("wan2.1-t2v-1.3b", "wan2.2-ti2v-5b")
+PROFILES = ("wan2.1-t2v-1.3b", "wan2.2-ti2v-5b", "wan2.1-vace-1.3b")
 
 
 def _real_snapshots() -> list[tuple[str, Path]]:

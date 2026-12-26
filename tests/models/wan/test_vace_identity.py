@@ -38,6 +38,11 @@ def test_pins():
     assert digest == "0f17cb4019765df8a458adc971d22beab05834c0455fd39d99d31c6181d0d47d"
 
 
+def test_tool_checks_every_profile():
+    manifest = json.loads(identity.MANIFEST_PATH.read_bytes())
+    assert sorted(cli.PROFILES) == sorted(manifest["checkpoints"])
+
+
 @pytest.mark.parametrize(
     "cid, blocks, count", [(SMALL, SMALL_LIST, 1264), (LARGE, LARGE_LIST, 1331)]
 )
