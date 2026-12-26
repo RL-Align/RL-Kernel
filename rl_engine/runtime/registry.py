@@ -544,6 +544,28 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
         ),
         OperatorBackendDescriptor(
             semantic_op="ffn",
+            backend_id="rlkernel.ascend.ffn.qwen3.deterministic.v1",
+            supported_targets=frozenset({"rollout"}),
+            supported_devices=frozenset({"npu"}),
+            supported_dtypes=frozenset({"bfloat16"}),
+            supported_topologies={
+                "world_size": 1,
+                "tensor_parallel_size": 1,
+                "context_parallel_size": 1,
+            },
+            determinism_or_alignment_properties={
+                "algorithm": "qwen3_swiglu_fixed_reduction_gemm",
+                "batch_invariant": True,
+                "deterministic": True,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.DISTRIBUTED_CONTEXT,
+            implementation_class_or_factory="rl_engine.backends.ascend.ffn.ffn.Qwen3FFNOp",
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="Qwen3FFNOp-ascend-tp1-v1",
+        ),
+        OperatorBackendDescriptor(
+            semantic_op="ffn",
             backend_id="rlkernel.ffn.qwen3.deterministic.v1",
             supported_targets=frozenset({"rollout", "training"}),
             supported_devices=frozenset({"cuda", "rocm"}),

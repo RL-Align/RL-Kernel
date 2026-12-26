@@ -35,13 +35,13 @@ def test_split_padding_reads_current_weight(monkeypatch, rank, reserved):
     if reserved:
         ad = reserve_padded(ad)
     x = torch.randn(7, 24, dtype=torch.bfloat16)
-    monkeypatch.setattr(lora, "_gemm_nt", lambda x, w: x.float() @ w.float().T)
+    base = torch.randn(7, 27, dtype=torch.bfloat16)
     rp = ((rank + 63) // 64) * 64
 
     def unused(*args):
         pytest.fail("prepared the unused side of the projection")
 
-    for seed in (2, 3):
+    for seed in (2, 3, 1):
         new = LoraAdapter.init(24, 27, rank, 32, device="cpu", seed=seed, zero_b=False)
         ad.a.copy_(new.a)
         ad.b.copy_(new.b)
@@ -58,6 +58,9 @@ def test_split_padding_reads_current_weight(monkeypatch, rank, reserved):
         assert hidden.is_contiguous()
         assert torch.equal(hidden, h[:, :rank])
         assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(lora.lora_delta(x, ad).view(torch.uint8), expected.view(torch.uint8))
+        ref_y = (base.float() + expected).bfloat16()
+        assert torch.equal(lora.lora_apply(base, x, ad).view(torch.uint8), ref_y.view(torch.uint8))
         for got, ref in zip(lora._padded(ad), (a, b), strict=True):
             assert got.is_contiguous()
             assert torch.equal(got.view(torch.uint8), ref.view(torch.uint8))
