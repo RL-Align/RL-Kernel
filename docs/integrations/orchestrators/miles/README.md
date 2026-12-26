@@ -98,3 +98,21 @@ wrapper cannot swallow strict provider exceptions. Metric-only tiled entropy
 (`_metric_entropy_from_strict_lse`) partitions across TP ranks and vocab tiles
 (`tile_width=None`), so its least-significant bits can vary across TP layouts with
 zero effect on gradients.
+
+## Selected-logprob provider routes
+
+The WS2 selected-logprob provider lives in
+`rl_engine.integrations.common.selected_logp_provider` (`provider`,
+`ProviderResult`, `SelectedLogprobProviderUnavailable`). Routes differ only in
+their caller-owned provenance role under `provenance["execution"]["role"]`:
+
+| Route | Provenance role |
+| --- | --- |
+| `rl_engine.integrations.common.selected_logp_provider.provider` | `common_selected_logp` by default; callers may pass `execution_role=` |
+| `rl_engine.integrations.orchestrators.vime.providers.logp.provider` (Vime shim) | `vime_training_selected_logprob` |
+| `rl_engine.integrations.vime.logp.provider` (legacy alias) | `vime_training_selected_logprob` |
+
+The Vime shim re-exports the common provider types without subclassing them and
+delegates to the common provider with its Vime provenance role. Vime's
+`providers/attention.py` remains ROCm-only and is not moved into the common
+layer yet; decoupling `canonical_cp` is tracked separately.
