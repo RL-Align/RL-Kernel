@@ -25,8 +25,10 @@ SUITES = {
         "tests/integrations/orchestrators/miles",
         "tests/integrations/common/test_framework_operator_integrations.py",
         "tests/integrations/common/test_linear_logp_provider_public.py",
+        "tests/integrations/common/test_selected_logp_provider_public.py",
         "tests/integrations/common/test_execution_readback_persistence.py",
         "tests/integrations/orchestrators/vime/test_vime_linear_logp_provider.py",
+        "tests/integrations/orchestrators/vime/test_vime_logprob_provider.py",
         "tests/integrations/orchestrators/vime/test_vime_tp4_example.py",
     ],
     "miles-contract": [
