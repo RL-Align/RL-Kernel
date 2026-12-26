@@ -25,8 +25,8 @@ rows around it.
 
 | Backend | Deterministic | Notes |
 |---|---|---|
-| CUDA (`DetGemmOp`) | yes | Hand-written kernel. First milestone is a naive FP32 implementation (correctness first); a tensor-core (`mma.sync`) pass matching `prefix_shared_attention.cu` follows. NVIDIA SM80+. |
-| Triton (`TritonDetGemmOp`) | yes | Autotune/split-K disabled. CUDA fuses canonical leaf groups; SM12x uses an FP32 IEEE dot leaf, other CUDA keeps the established schedule. ROCm keeps the swept gfx942 leaf table. |
+| CUDA (`DetGemmOp`) | yes | Naive FP32 scalar kernel by default (SM80+, the correctness ground truth). An opt-in tensor-core path (TMA + `mma.sync.m16n8k16`, same mid-split K tree) builds for SM90/SM100/SM120 and is enabled with `KERNEL_ALIGN_DET_GEMM_TC=1`. |
+| Triton (`TritonDetGemmOp`) | yes | Autotune/split-K disabled. CUDA fuses canonical leaf groups; SM12x uses an FP32 IEEE dot leaf, other CUDA keeps the established schedule. ROCm keeps the swept gfx942 leaf table. Portable / ROCm fallback and cross-backend reference. |
 | Ascend (`DetGemmAscendOp`) | yes | Ascend C (CANN) forward + backward. Mirrors the CUDA kernel's mid-split K tree: 32-element FP32 leaves rounded to BF16, merged with BF16 adds in fixed ascending leaf order; every output row-tile is reduced end-to-end by one AI-core block with a `MAX_BLOCKS`-capped strided launch, so no split-K merge exists. |
 | PyTorch (`NativeGemmOp`) | **no** | Plain `torch.matmul`. Reference & benchmark target ONLY — cuBLAS is not batch-invariant. Excluded from registry dispatch. |
 
@@ -62,6 +62,43 @@ explicitly.
 Dtypes: BF16 in, FP32 accumulation, BF16 out (`forward_fp32` returns FP32).
 The reduction dimension is capped at 32768 (the training contract), matching
 the CUDA tree-depth budget.
+
+### Tensor-core path (opt-in, SM90 / SM100 / SM120)
+
+Hardware validation for this path is on SM120 (RTX 5090); SM90/SM100 are build-
+supported but not run on hardware in this PR.
+
+`csrc/cuda/gemm/det_gemm_kernel.cu` also carries a tensor-core path: TMA
+(`cp.async.bulk.tensor`) + warp-level `mma.sync.m16n8k16` (BF16 in, FP32
+accum), the same mid-split K tree, no split-K. It builds for SM90, SM100 and
+SM120. It is **opt-in** because it is a different (not bitwise-equal) numerical
+path from the naive kernel:
+
+- Build: `RL_KERNEL_REQUIRE_EXT=1 KERNEL_ALIGN_DET_GEMM_TC=1 python -m pip install --no-build-isolation -e .`
+  (install a matching CUDA-enabled PyTorch first; the alias is
+  `KERNEL_ALIGN_DET_GEMM_SM90=1`). `--no-build-isolation` lets the build use the
+  installed PyTorch, and `RL_KERNEL_REQUIRE_EXT=1` fails if `_C` cannot be built.
+  It uses a det_gemm-specific macro (`RL_KERNEL_ENABLE_DET_GEMM_TC`) so enabling it
+  does not also compile the SM90 code paths in the MoE sources.
+- Requires `N % 64 == 0` and `K % 32 == 0`. M need not be aligned: it is padded to
+  the next multiple of 128 (e.g. M=129 → 256). **Every M uses the same kernel**,
+  because M is the batch dimension and switching kernels by M would itself break
+  batch-invariance.
+- **Prefill (large M)** is ~12–13× faster than the naive kernel on RTX 5090.
+  **Decode (M=1/8)** is slower than naive because M is padded to 128 — opt in
+  only for prefill-heavy workloads.
+- Only the forward GEMM uses the tensor-core kernel. The backward helpers
+  (`da`, `db`, `db_transposed`) stay on the naive deterministic path, so the
+  autograd worker does not depend on TMA descriptor encoding.
+- Numerical: both paths are batch-invariant and deterministic but **not bitwise
+  equal** (the intra-leaf accumulation order differs; the BF16 tree rounds every
+  node, so under cancellation a one-ULP leaf flip can grow). The det_gemm contract
+  is **per-path bitwise batch-invariance**, not cross-path equality. When the
+  tensor-core path is built, the generic forward reference-equality tests skip
+  the CUDA backend; the forward path is covered by the bitwise batch-invariance
+  suite plus a non-negative (no-cancellation) accuracy check against the
+  fp32-leaf reference, and the backward paths keep reference-equality coverage.
+  The default naive build keeps every reference-equality test exact.
 
 ## Usage
 
@@ -127,3 +164,19 @@ same workspace cap as the baseline. `python -m pytest
 tests/ops/gemm/test_det_gemm.py -q -k triton` checks the fused and legacy
 schedules against the sequential FP32/BF16 oracle bit-for-bit, including
 backward and chunked shapes.
+
+### Opt-in tensor-core path (CUDA, SM90/SM100/SM120)
+
+RTX 5090 (SM120), BF16, `KERNEL_ALIGN_DET_GEMM_TC=1` (tensor-core) vs the
+default naive kernel and cuBLAS (TF32 off):
+
+| shape | naive | tensor-core | cuBLAS | tc vs naive |
+|---|---|---|---|---|
+| qkv 4096×4096×12288 | 79.49 ms | 6.03 ms | 1.80 ms | 13.2× |
+| o_proj 4096×4096×4096 | 25.21 ms | 2.11 ms | 0.66 ms | 12.0× |
+| mlp_up 4096×4096×14336 | 97.29 ms | 7.21 ms | 2.23 ms | 13.5× |
+| decode M=1 1×4096×4096 | 0.151 ms | 0.358 ms | 0.027 ms | 0.42× |
+
+The tensor-core path is ~3.3× slower than cuBLAS on prefill (the determinism
+tax) but ~12–13× faster than naive; on decode it is slower than naive because M
+is padded to 128.
