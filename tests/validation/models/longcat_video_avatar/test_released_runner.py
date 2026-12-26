@@ -14,7 +14,11 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from rl_engine.models.longcat_video_avatar.checkpoint_identity import CHECKPOINT
+from rl_engine.models.longcat_video_avatar.checkpoint_identity import (
+    ADAPTER_PATHS,
+    CHECKPOINT,
+    _layout_sha256,
+)
 from rl_engine.validation.models.longcat_video_avatar import released_fixtures as fixtures
 from rl_engine.validation.models.longcat_video_avatar import released_runner as runner
 from rl_engine.validation.models.longcat_video_avatar.evidence_schema import PHASES
@@ -231,22 +235,51 @@ def profile_id():
         pytest.skip(str(error))
 
 
+def save_weights(pipe, root):
+    """Save the small pipeline like the released snapshots, and return pins that fit it."""
+    avatar, video = (root / name for name in runner.SNAPSHOTS.values())
+    for part, folder in (
+        (pipe.dit, avatar / "base_model"),
+        (pipe.audio_encoder, avatar / "whisper-large-v3"),
+        (pipe.audio_feature_extractor, avatar / "whisper-large-v3"),
+        (pipe.scheduler, avatar / "scheduler"),
+        (pipe.text_encoder, video / "text_encoder"),
+        (pipe.tokenizer, video / "tokenizer"),
+        (pipe.vae, video / "vae"),
+    ):
+        part.save_pretrained(folder)
+    generator = torch.Generator().manual_seed(17)
+    for name, path in ADAPTER_PATHS.items():
+        factors = {}
+        for lora in pipe.dit.lora_dict[name].loras:  # rank 128, and FP32 values that BF16 rounds
+            for factor in ("lora_down", "lora_up"):
+                shape = (128, 256) if factor == "lora_down" else (256, 128)
+                value = torch.randn(shape, generator=generator) / 32
+                factors[f"{lora.lora_name}.{factor}.weight"] = value
+            factors[f"{lora.lora_name}.alpha_scale"] = torch.tensor(0.5)
+        (avatar / path).parent.mkdir()
+        save_file(factors, avatar / path)
+    pins = {}
+    for snapshot, folder in (("avatar", avatar), ("video", video)):
+        files = [path for path in sorted(folder.rglob("*")) if path.is_file()]
+        pins[snapshot] = {
+            path.relative_to(folder).as_posix(): {
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "layout_sha256": _layout_sha256(path) if path.suffix == ".safetensors" else None,
+            }
+            for path in files
+        }
+    return pins
+
+
 @pytest.fixture(scope="module")
 def made(profile_id, build_pipeline, tmp_path_factory):
-    """Every stage for all three seeds, by the command line. Only the loading is replaced."""
+    """Every stage for all three seeds, by the command line. Only the pins of the weights differ."""
     import numpy as np
     import soundfile
     from PIL import Image
 
     root = tmp_path_factory.mktemp("small")
-    pipe, profile = build_pipeline(depth=2)
-    profile = runner.capture_profile(pipe, profile.checkpoint_sha256)
-
-    def load_dit(weights, device):
-        dit = pipe.dit.to(device, BF16)  # lossless: every value is a BF16 value
-        dit.enable_lora_mix("dmd", "opsd", mix_alpha=1.0, mix_steps=4)
-        return dit
-
     (root / "sources").mkdir()
     pixels = np.random.default_rng(17).integers(0, 256, (480, 832, 3), dtype=np.uint8)
     Image.fromarray(pixels).save(root / "sources/image.png")
@@ -257,53 +290,55 @@ def made(profile_id, build_pipeline, tmp_path_factory):
         digest = hashlib.sha256((root / file).read_bytes()).hexdigest()
         case[name] = {"path": file, "sha256": digest}
     (root / "case.json").write_text(json.dumps(case))
-    where = [
-        "--weights",
-        "unused",
-        "--case",
-        str(root / "case.json"),
-        "--output",
-        str(root / "out"),
-    ]
-    where += ["--min-free-gib", "1"]
+    where = {"weights": root / "weights", "case": root / "case.json", "output": root / "out"}
+    where = [str(x) for name, path in where.items() for x in (f"--{name}", path)]
 
     def needs_no_card(*args):
         raise AssertionError("a CPU stage used the card or the weights")
 
     def stage(name, *args):
-        load_dit(None, "cuda")
-        fakes = dict(load_pipeline=lambda path: (pipe, profile), load_dit=load_dit)
-        if name in ("propose", "seal", "verify"):
-            fakes = dict.fromkeys((*fakes, "current_profile_id", "read_identity"), needs_no_card)
-        with patch.multiple(runner, **fakes):
-            runner.main(["--stage", name, *where, *args])
+        names = ("load_pipeline", "load_dit", "current_profile_id", "read_identity")
+        on_cpu = name in ("propose", "seal", "verify")
+        fakes = dict.fromkeys(names, needs_no_card) if on_cpu else {}
+        with patch.multiple(runner, **fakes) if fakes else nullcontext():
+            runner.main(["--stage", name, "--min-free-gib", "1", *where, *args])
 
-    for seed in ("17", "42", "1337"):
-        stage("official", "--seed", seed)
-        if seed == "17":
-            stage("official", "--seed", seed, "--run", "b")
-        for name in ("fp32", "gradients", "propose", "seal"):
-            stage(name, "--seed", seed)
-    # Work files can go before the check of the dataset.
-    (root / "out/work").rename(root / "work")
-    stage("verify")
-    return dict(root=root, pipe=pipe, profile=profile, load=lambda: load_dit(None, "cuda"))
+    pins = save_weights(build_pipeline(depth=2)[0], root / "weights")
+    with (
+        patch.dict(CHECKPOINT["avatar"], files=pins["avatar"]),
+        patch.dict(CHECKPOINT["video"], files=pins["video"]),
+    ):
+        for seed in ("17", "42", "1337"):
+            stage("official", "--seed", seed)
+            if seed == "17":
+                stage("official", "--seed", seed, "--run", "b")
+            for name in ("fp32", "gradients", "propose", "seal"):
+                stage(name, "--seed", seed)
+        # Work files can go before the check of the dataset.
+        (root / "out/work").rename(root / "work")
+        stage("verify")
+        yield root
+
+
+@pytest.fixture
+def dit(made):
+    return runner.load_dit(made / "weights", "cuda")
 
 
 @pytest.fixture(scope="module")
 def entries(made, profile_id):
-    proposed = load_registry([profile_id], made["root"] / "out/thresholds.json")
+    proposed = load_registry([profile_id], made / "out/thresholds.json")
     return [approve(e, reviewed_sha256=e.values_sha256, approval_url=URL) for e in proposed]
 
 
 def released(made, seed):
-    pins = made["root"] / "out/released_fixtures.json"
-    return fixtures.load_case(made["root"] / "out/dataset", f"ai2v-seed{seed}", pins=pins)
+    pins = made / "out/released_fixtures.json"
+    return fixtures.load_case(made / "out/dataset", f"ai2v-seed{seed}", pins=pins)
 
 
 def unfinished(made, tmp_path, seed, drop):
     """A copy of the work folder without some calls."""
-    shutil.copytree(made["root"] / "work", tmp_path / "work", copy_function=os.link)
+    shutil.copytree(made / "work", tmp_path / "work", copy_function=os.link)
     folder = tmp_path / f"work/ai2v-seed{seed}"
     for path in folder.glob(f"calls/{drop}*.json"):
         path.unlink()
@@ -337,10 +372,9 @@ def test_small_model_end_to_end(made, entries):
             replace(manifest, runs={**case.runs, "repeat/model/2": wrong})
 
 
-def test_saved_inputs_reproduce_the_block(made, entries, profile_id):
+def test_saved_inputs_reproduce_the_block(made, dit, entries, profile_id):
     """The official block fed from the public files, with each wrong input."""
     case, name, step = released(made, 17), "blocks.1", 4
-    dit = made["load"]()
     dit.set_lora_mix_step(step)
     limits = {e.stream: e.limits for e in entries if e.block == name}
     recorded = {s: case.run_tensor("official", s, name, step).tensor for s in fixtures.LOCAL}
@@ -381,9 +415,9 @@ def test_saved_inputs_reproduce_the_block(made, entries, profile_id):
         runner.official_gradients(dit.blocks[1], *arguments, {"x": layer})
 
 
-def test_held_out_seed_in_the_strict_environment(made, entries, profile_id):
+def test_held_out_seed_in_the_strict_environment(made, dit, entries, profile_id):
     """The official code with strict flags stands in for the native run of a later row."""
-    case, dit = released(made, 42), made["load"]()
+    case = released(made, 42)
     passed = 0
     where = dict(profile_id=profile_id, fixture_version="small.v1")
 
@@ -457,9 +491,8 @@ def test_held_out_seed_in_the_strict_environment(made, entries, profile_id):
         ("adapters at step 0", "step 4 with dmd: not the call of the official run"),
     ],
 )
-def test_wrong_fp32_run(made, tmp_path, mistake, message):
+def test_wrong_fp32_run(made, dit, tmp_path, mistake, message):
     work = unfinished(made, tmp_path, 1337, "fp32-model")
-    dit = made["load"]()
     select, move, scope = dit.set_lora_mix_step, runner._move, nullcontext()
     if mistake == "inputs in BF16":
         scope = patch.object(runner, "_move", lambda inputs, device, dtype: move(inputs, device))
@@ -476,18 +509,15 @@ def test_wrong_fp32_run(made, tmp_path, mistake, message):
         dit.float()
         dit.enable_lora_mix("dmd", "opsd", mix_alpha=1.0, mix_steps=4)
         dit.lora_dict["opsd"].loras[0].lora_up.weight.data += 1e-4
-    try:
-        with scope, refused(message) if message else nullcontext():
-            runner.run_fp32(lambda: dit, work)
-        assert message or fixtures.expected_runs(work.case) <= work.runs.keys()
-    finally:
-        made["load"]()
+    with scope, refused(message) if message else nullcontext():
+        runner.run_fp32(lambda: dit, work)
+    assert message or fixtures.expected_runs(work.case) <= work.runs.keys()
 
 
 def test_second_run_with_other_inputs(made, tmp_path, capsys):
     """From the first other input on, the second run starts from the recorded ones."""
-    work, dit, count = unfinished(made, tmp_path, 17, "repeat-model"), made["load"](), []
-    pipeline = made["pipe"], made["profile"]
+    work, count = unfinished(made, tmp_path, 17, "repeat-model"), []
+    pipe, profile = runner.load_pipeline(made / "weights")
 
     def must_not_load():
         raise AssertionError("loaded the weights before the check")
@@ -496,8 +526,8 @@ def test_second_run_with_other_inputs(made, tmp_path, capsys):
         count.append(None)
         return result + 0.25 if len(count) == 3 else None
 
-    with dit.register_forward_hook(disturb):
-        runner.run_official(lambda: pipeline, work, "repeat")
+    with pipe.dit.register_forward_hook(disturb):
+        runner.run_official(lambda: (pipe, profile), work, "repeat")
     assert "in ['steps'], DiT inputs at steps [3, 4, 5, 6, 7]" in capsys.readouterr().out
     assert fixtures.expected_runs(work.case) <= work.runs.keys()
     fixtures.check_runs(work.runs, 2)
@@ -512,9 +542,8 @@ def test_second_run_with_other_inputs(made, tmp_path, capsys):
 
 
 def test_loudness_norm_is_refused(made, tmp_path):
-    pipe = made["pipe"]
-    made["load"]()
-    shutil.copytree(made["root"] / "sources", tmp_path / "sources")
+    pipe, profile = runner.load_pipeline(made / "weights")
+    shutil.copytree(made / "sources", tmp_path / "sources")
     work = runner.WorkCase(tmp_path, released(made, 17).case)
     speech = pipe.get_audio_embedding_whisper
 
@@ -523,7 +552,7 @@ def test_loudness_norm_is_refused(made, tmp_path):
 
     with patch.object(pipe, "get_audio_embedding_whisper", loud):
         with refused("without loudness normalization"):
-            runner.run_official(lambda: (pipe, made["profile"]), work, "official")
+            runner.run_official(lambda: (pipe, profile), work, "official")
     assert not work.runs
     for stage in (runner.run_fp32, runner.run_gradients):
         with refused("run --stage official --run a"):
