@@ -9,6 +9,9 @@ The test suite validates two orthogonal properties:
    regardless of batch size, batch position, padding, or mixed-batch layout.
 """
 
+from collections.abc import Callable
+from dataclasses import dataclass
+
 import pytest
 import torch
 
@@ -101,6 +104,26 @@ def _make_row(seed: int, vocab: int = _V, device: str = "cpu") -> torch.Tensor:
     return torch.randn(1, vocab, generator=gen, device=device)
 
 
+def _assert_same_bits(actual, expected):
+    """Compare on CPU so the accelerator need not support dtype reinterpretation."""
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    actual = actual.detach().cpu().contiguous().flatten()
+    expected = expected.detach().cpu().contiguous().flatten()
+    assert torch.isfinite(actual).all()
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+def _check_reference(op, device, shape, dtype, atol):
+    logits = torch.randn(shape, device=device, dtype=dtype)
+    target = torch.randint(0, shape[-1], shape[:-1], device=device)
+    out = op(logits, target)
+    assert out.shape == target.shape
+    assert out.dtype == torch.float32
+    assert out.device == logits.device
+    assert torch.allclose(out, _reference_logp(logits, target), atol=atol)
+
+
 # ---------------------------------------------------------------------------
 # 1. Correctness tests
 # ---------------------------------------------------------------------------
@@ -110,13 +133,7 @@ class TestCorrectness:
     """Output must match the canonical ``log_softmax + gather`` reference."""
 
     def test_matches_reference_basic(self):
-        op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(8, _V)
-        target = torch.randint(0, _V, (8,))
-        out = op(logits, target)
-        ref = _reference_logp(logits, target)
-        assert out.dtype == torch.float32
-        assert torch.allclose(out, ref, atol=1e-6)
+        _check_reference(NativeBatchInvariantLogpOp(), "cpu", (8, _V), torch.float32, 1e-6)
 
     def test_matches_native_logp_op(self):
         bi_op = NativeBatchInvariantLogpOp()
@@ -128,39 +145,16 @@ class TestCorrectness:
         assert torch.allclose(out_bi, out_native, atol=1e-6)
 
     def test_leading_shape_preserved(self):
-        op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(3, 5, _V)
-        target = torch.randint(0, _V, (3, 5))
-        out = op(logits, target)
-        assert out.shape == (3, 5)
-        ref = _reference_logp(logits, target)
-        assert torch.allclose(out, ref, atol=1e-6)
+        _check_reference(NativeBatchInvariantLogpOp(), "cpu", (3, 5, _V), torch.float32, 1e-6)
 
     def test_bf16_input_fp32_output(self):
-        op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(8, _V, dtype=torch.bfloat16)
-        target = torch.randint(0, _V, (8,))
-        out = op(logits, target)
-        assert out.dtype == torch.float32
-        ref = _reference_logp(logits.float(), target)
-        assert torch.allclose(out, ref, atol=1e-5)
+        _check_reference(NativeBatchInvariantLogpOp(), "cpu", (8, _V), torch.bfloat16, 1e-5)
 
     def test_fp16_input_fp32_output(self):
-        op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(8, _V, dtype=torch.float16)
-        target = torch.randint(0, _V, (8,))
-        out = op(logits, target)
-        assert out.dtype == torch.float32
-        ref = _reference_logp(logits.float(), target)
-        assert torch.allclose(out, ref, atol=1e-5)
+        _check_reference(NativeBatchInvariantLogpOp(), "cpu", (8, _V), torch.float16, 1e-5)
 
     def test_single_token(self):
-        op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(1, _V)
-        target = torch.randint(0, _V, (1,))
-        out = op(logits, target)
-        ref = _reference_logp(logits, target)
-        assert torch.allclose(out, ref, atol=1e-6)
+        _check_reference(NativeBatchInvariantLogpOp(), "cpu", (1, _V), torch.float32, 1e-6)
 
     def test_vocab_size_1(self):
         op = NativeBatchInvariantLogpOp()
@@ -170,12 +164,7 @@ class TestCorrectness:
         assert torch.allclose(out, torch.zeros(4), atol=1e-6)
 
     def test_large_vocab(self):
-        op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(4, 128256)
-        target = torch.randint(0, 128256, (4,))
-        out = op(logits, target)
-        ref = _reference_logp(logits, target)
-        assert torch.allclose(out, ref, atol=1e-5)
+        _check_reference(NativeBatchInvariantLogpOp(), "cpu", (4, 128256), torch.float32, 1e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -183,73 +172,31 @@ class TestCorrectness:
 # ---------------------------------------------------------------------------
 
 
+def _batch_with_row(row, target, size, pos):
+    vocab = row.size(-1)
+    logits = torch.randn(size, vocab, device=row.device)
+    ids = torch.randint(0, vocab, (size,), device=row.device)
+    logits[pos] = row.squeeze(0)
+    ids[pos] = target.squeeze(0)
+    return logits, ids
+
+
+def _check_mixed_batch(op, device):
+    row = _make_row(77, device=device)
+    target = torch.tensor([25], device=device)
+    expected = op(row, target).clone()
+    for trial in range(20):
+        torch.manual_seed(trial * 1000)
+        logits, ids = _batch_with_row(row, target, 8, 3)
+        _assert_same_bits(op(logits, ids)[3:4], expected)
+
+
 class TestBatchInvariance:
     """Same row must produce bitwise-identical output regardless of batch context."""
 
-    def _get_row_result_in_batch(self, row_logits, row_target, batch_size, position):
-        """Embed ``row_logits`` at *position* in a random batch of *batch_size*
-        and return the selected logprob for that row."""
-        op = NativeBatchInvariantLogpOp()
-        vocab = row_logits.size(-1)
-        batch_logits = torch.randn(batch_size, vocab)
-        batch_target = torch.randint(0, vocab, (batch_size,))
-        batch_logits[position] = row_logits.squeeze(0)
-        batch_target[position] = row_target.squeeze(0)
-        out = op(batch_logits, batch_target)
-        return out[position]
-
-    def test_batch_size_1_vs_n(self):
-        """Same row in batch=1 vs batch=N must be bitwise equal."""
-        op = NativeBatchInvariantLogpOp()
-        row = _make_row(42)
-        target = torch.tensor([7])
-
-        result_alone = op(row, target).item()
-
-        for batch_size in [2, 4, 8, 16, 32, 64, 128]:
-            result_in_batch = self._get_row_result_in_batch(
-                row, target, batch_size, position=0
-            ).item()
-            assert result_alone == result_in_batch, (
-                f"Drift at batch_size={batch_size}: "
-                f"alone={result_alone}, in_batch={result_in_batch}"
-            )
-
-    def test_different_positions_in_batch(self):
-        """Same row at different positions in the same batch must be bitwise equal."""
-        row = _make_row(99)
-        target = torch.tensor([13])
-
-        batch_size = 16
-        results = []
-        for pos in range(batch_size):
-            val = self._get_row_result_in_batch(row, target, batch_size, pos).item()
-            results.append(val)
-
-        assert all(
-            r == results[0] for r in results
-        ), f"Position-dependent drift detected: unique values = {set(results)}"
-
     def test_mixed_batch_content(self):
         """Changing *other* rows in the batch must not affect our row's result."""
-        op = NativeBatchInvariantLogpOp()
-        row = _make_row(77)
-        target = torch.tensor([25])
-
-        batch_size = 8
-        results = []
-        for trial_seed in range(20):
-            torch.manual_seed(trial_seed * 1000)
-            batch_logits = torch.randn(batch_size, _V)
-            batch_target = torch.randint(0, _V, (batch_size,))
-            batch_logits[3] = row.squeeze(0)
-            batch_target[3] = target.squeeze(0)
-            out = op(batch_logits, batch_target)
-            results.append(out[3].item())
-
-        assert all(
-            r == results[0] for r in results
-        ), f"Mixed-batch drift: unique values = {set(results)}"
+        _check_mixed_batch(NativeBatchInvariantLogpOp(), "cpu")
 
     def test_padding_layout_invariance(self):
         """Left-padding vs right-padding must not affect real rows."""
@@ -269,17 +216,7 @@ class TestBatchInvariance:
         out_left = op(batch_left, target_left)
         out_right = op(batch_right, target_right)
 
-        assert out_left[2].item() == out_right[0].item(), "Padding layout changed the result"
-
-    def test_repeated_runs_deterministic(self):
-        """Same input repeated N times must produce bitwise-identical output."""
-        op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(16, _V)
-        target = torch.randint(0, _V, (16,))
-
-        results = [op(logits, target) for _ in range(50)]
-        for i, r in enumerate(results[1:], 1):
-            assert torch.equal(r, results[0]), f"Run {i} differs from run 0"
+        _assert_same_bits(out_left[2], out_right[0])
 
     def test_batch_invariance_with_ignore_index(self):
         """Ignored positions must not affect other rows and must output 0.0."""
@@ -294,7 +231,7 @@ class TestBatchInvariance:
         target_b = torch.tensor([target_val, -100, -100, -100])
         out_b = op(batch_a, target_b)
 
-        assert out_a[0].item() == out_b[0].item(), "ignore_index on other rows changed row 0"
+        _assert_same_bits(out_a[0], out_b[0])
         assert out_b[1].item() == 0.0
         assert out_b[2].item() == 0.0
         assert out_b[3].item() == 0.0
@@ -393,45 +330,39 @@ def test_ascend_backward_formula_accepts_empty_batch():
 # ---------------------------------------------------------------------------
 
 
+def _check_backward(op, device, shape, dtype, atol):
+    logits = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+    target = torch.randint(0, shape[-1], shape[:-1], device=device)
+    ref_logits = logits.detach().to(torch.float32, copy=True).requires_grad_()
+    op(logits, target).sum().backward()
+    _reference_logp(ref_logits, target).sum().backward()
+    assert torch.allclose(logits.grad.float(), ref_logits.grad, atol=atol)
+
+
+def _check_gradient_invariance(op, device, *, atol=None):
+    row = _make_row(42, device=device)
+    target = torch.tensor([7], device=device)
+    alone = row.clone().requires_grad_()
+    op(alone, target).sum().backward()
+    for size in (4, 16, 64):
+        logits, ids = _batch_with_row(row, target, size, 0)
+        op(logits.requires_grad_(), ids).sum().backward()
+        grad = logits.grad[:1]
+        if atol is None:
+            _assert_same_bits(grad, alone.grad)
+        else:
+            assert torch.allclose(
+                alone.grad, grad, atol=atol
+            ), f"gradient drift at batch size {size}"
+
+
 class TestBackward:
-    """Gradient must match the reference log_softmax + gather backward."""
-
     def test_backward_matches_reference(self):
-        op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(4, _V, requires_grad=True)
-        target = torch.randint(0, _V, (4,))
-
-        out = op(logits, target).sum()
-        out.backward()
-        grad = logits.grad.detach().clone()
-
-        ref_logits = logits.detach().clone().requires_grad_(True)
-        ref = _reference_logp(ref_logits, target).sum()
-        ref.backward()
-
-        assert torch.allclose(grad, ref_logits.grad, atol=1e-6)
+        _check_backward(NativeBatchInvariantLogpOp(), "cpu", (4, _V), torch.float32, 1e-6)
 
     def test_gradient_batch_invariance(self):
         """Same row's gradient must be bitwise equal in batch=1 vs batch=N."""
-        op = NativeBatchInvariantLogpOp()
-        row = _make_row(42)
-        target = torch.tensor([7])
-
-        logits_alone = row.clone().requires_grad_(True)
-        op(logits_alone, target).sum().backward()
-        grad_alone = logits_alone.grad.detach().clone()
-
-        for batch_size in [4, 16, 64]:
-            batch_logits = torch.randn(batch_size, _V)
-            batch_logits[0] = row.squeeze(0)
-            batch_logits.requires_grad_(True)
-            batch_target = torch.randint(0, _V, (batch_size,))
-            batch_target[0] = target.squeeze(0)
-            op(batch_logits, batch_target).sum().backward()
-            grad_in_batch = batch_logits.grad[0:1].detach().clone()
-            assert torch.equal(
-                grad_alone, grad_in_batch
-            ), f"Gradient drift at batch_size={batch_size}"
+        _check_gradient_invariance(NativeBatchInvariantLogpOp(), "cpu")
 
 
 # ---------------------------------------------------------------------------
@@ -468,77 +399,18 @@ class TestCUDACorrectness:
     """Correctness on CUDA device."""
 
     def test_matches_reference_cuda(self):
-        op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(8, _V, device="cuda")
-        target = torch.randint(0, _V, (8,), device="cuda")
-        out = op(logits, target)
-        ref = _reference_logp(logits, target)
-        assert out.device.type == "cuda"
-        assert out.dtype == torch.float32
-        assert torch.allclose(out, ref, atol=1e-6)
+        _check_reference(NativeBatchInvariantLogpOp(), "cuda", (8, _V), torch.float32, 1e-6)
 
     def test_bf16_cuda(self):
-        op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(8, _V, device="cuda", dtype=torch.bfloat16)
-        target = torch.randint(0, _V, (8,), device="cuda")
-        out = op(logits, target)
-        assert out.dtype == torch.float32
-        ref = _reference_logp(logits.float(), target)
-        assert torch.allclose(out, ref, atol=1e-5)
+        _check_reference(NativeBatchInvariantLogpOp(), "cuda", (8, _V), torch.bfloat16, 1e-5)
 
     def test_large_vocab_cuda(self):
-        op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(4, 128256, device="cuda")
-        target = torch.randint(0, 128256, (4,), device="cuda")
-        out = op(logits, target)
-        ref = _reference_logp(logits, target)
-        assert torch.allclose(out, ref, atol=1e-5)
+        _check_reference(NativeBatchInvariantLogpOp(), "cuda", (4, 128256), torch.float32, 1e-5)
 
 
 @requires_cuda
 class TestCUDABatchInvariance:
     """Batch-invariance on CUDA - the most important GPU validation."""
-
-    def test_batch_size_1_vs_n_cuda(self):
-        op = NativeBatchInvariantLogpOp()
-        row = _make_row(42, device="cuda")
-        target = torch.tensor([7], device="cuda")
-        result_alone = op(row, target).item()
-
-        for batch_size in [2, 4, 8, 16, 32, 64, 128]:
-            batch_logits = torch.randn(batch_size, _V, device="cuda")
-            batch_target = torch.randint(0, _V, (batch_size,), device="cuda")
-            batch_logits[0] = row.squeeze(0)
-            batch_target[0] = target.squeeze(0)
-            result_in_batch = op(batch_logits, batch_target)[0].item()
-            assert result_alone == result_in_batch, (
-                f"CUDA drift at batch_size={batch_size}: "
-                f"alone={result_alone}, in_batch={result_in_batch}"
-            )
-
-    def test_different_positions_cuda(self):
-        op = NativeBatchInvariantLogpOp()
-        row = _make_row(99, device="cuda")
-        target = torch.tensor([13], device="cuda")
-        batch_size = 16
-        results = []
-        for pos in range(batch_size):
-            batch_logits = torch.randn(batch_size, _V, device="cuda")
-            batch_target = torch.randint(0, _V, (batch_size,), device="cuda")
-            batch_logits[pos] = row.squeeze(0)
-            batch_target[pos] = target.squeeze(0)
-            results.append(op(batch_logits, batch_target)[pos].item())
-        assert all(
-            r == results[0] for r in results
-        ), f"CUDA position drift: unique = {set(results)}"
-
-    def test_repeated_runs_cuda(self):
-        op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(16, _V, device="cuda")
-        target = torch.randint(0, _V, (16,), device="cuda")
-        results = [op(logits, target) for _ in range(50)]
-        for i, r in enumerate(results[1:], 1):
-            assert torch.equal(r, results[0]), f"CUDA run {i} differs from run 0"
 
     def test_cpu_gpu_cross_check(self):
         """Same input on CPU vs CUDA should match within tolerance."""
@@ -553,376 +425,220 @@ class TestCUDABatchInvariance:
 
 
 # ---------------------------------------------------------------------------
-# 7. Triton backend tests
+# 7. Shared accelerator checks and backend-specific regressions
 # ---------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# Correctness: Triton vs reference
-# ---------------------------------------------------------------------------
+
+def _triton_op():
+    from rl_engine.backends.shared.triton.logprob.batch_invariant_logp import (
+        TritonBatchInvariantLogpOp,
+    )
+
+    return TritonBatchInvariantLogpOp()
+
+
+def _sm90_op():
+    from rl_engine.backends.cuda.logprob.batch_invariant_logp import BatchInvariantLogpSM90Op
+
+    return BatchInvariantLogpSM90Op()
+
+
+def _ascend_op():
+    from rl_engine.backends.ascend.logprob.batch_invariant_logp import BatchInvariantLogpAscendOp
+
+    return BatchInvariantLogpAscendOp()
+
+
+@dataclass(frozen=True)
+class _LogpCase:
+    build: Callable
+    device: str
+    vocab: int
+    bulk_dtype: torch.dtype = torch.float32
+    fp32_atol: float = 1e-6
+    bf16_atol: float = 1e-5
+    large_atol: float = 1e-5
+
+
+# Compiled kernels use aligned vocabularies and BF16 for large, 3D and repeat cases.
+_ACCELERATORS = [
+    pytest.param(
+        _LogpCase(_triton_op, "cuda", _V, fp32_atol=1e-5, bf16_atol=1e-4),
+        marks=requires_triton_cuda,
+        id="triton",
+    ),
+    pytest.param(
+        _LogpCase(
+            _sm90_op, "cuda", _VC, torch.bfloat16, fp32_atol=1e-4, bf16_atol=1e-3, large_atol=2e-3
+        ),
+        marks=requires_sm90,
+        id="sm90",
+    ),
+    pytest.param(
+        _LogpCase(
+            _ascend_op, "npu", _VC, torch.bfloat16, fp32_atol=1e-4, bf16_atol=1e-3, large_atol=2e-3
+        ),
+        marks=requires_ascend,
+        id="ascend",
+    ),
+]
+
+
+@pytest.mark.parametrize("case", _ACCELERATORS)
+class TestAcceleratedCorrectness:
+    def test_matches_reference_fp32(self, case):
+        _check_reference(case.build(), case.device, (8, case.vocab), torch.float32, case.fp32_atol)
+
+    def test_matches_reference_bf16(self, case):
+        _check_reference(case.build(), case.device, (8, case.vocab), torch.bfloat16, case.bf16_atol)
+
+    def test_large_vocab(self, case):
+        _check_reference(case.build(), case.device, (4, 128256), case.bulk_dtype, case.large_atol)
+
+    def test_single_token(self, case):
+        _check_reference(case.build(), case.device, (1, case.vocab), torch.float32, case.fp32_atol)
+
+    def test_3d_logits(self, case):
+        atol = case.fp32_atol if case.bulk_dtype == torch.float32 else case.bf16_atol
+        _check_reference(case.build(), case.device, (2, 3, case.vocab), case.bulk_dtype, atol)
+
+    def test_matches_pytorch_op(self, case):
+        op = case.build()
+        logits = torch.randn(16, case.vocab, device=case.device)
+        target = torch.randint(0, case.vocab, (16,), device=case.device)
+        expected = NativeBatchInvariantLogpOp()(logits, target)
+        assert torch.allclose(op(logits, target), expected, atol=case.fp32_atol)
+
+    def test_backward_matches_reference(self, case):
+        _check_backward(case.build(), case.device, (4, case.vocab), torch.float32, case.fp32_atol)
+
+    def test_ignored_row_grad_is_zero(self, case):
+        op = case.build()
+        logits = torch.randn(4, case.vocab, device=case.device, requires_grad=True)
+        target = torch.tensor([0, -100, 2, -100], device=case.device)
+        op(logits, target).sum().backward()
+        assert torch.count_nonzero(logits.grad[[1, 3]]) == 0
+
+    def test_ignore_outputs_zero(self, case):
+        op = case.build()
+        logits = torch.randn(4, case.vocab, device=case.device)
+        target = torch.tensor([0, -100, 2, -100], device=case.device)
+        out = op(logits, target)
+        assert out[1].item() == out[3].item() == 0.0
+        ref = _reference_logp(logits[[0, 2]], target[[0, 2]])
+        assert torch.allclose(out[[0, 2]], ref, atol=case.fp32_atol)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            _LogpCase(NativeBatchInvariantLogpOp, "cpu", _V),
+            id="native",
+        ),
+        pytest.param(
+            _LogpCase(NativeBatchInvariantLogpOp, "cuda", _V),
+            marks=requires_cuda,
+            id="native-cuda",
+        ),
+        *_ACCELERATORS,
+    ],
+)
+class TestRowInvariance:
+    def test_batch_size_1_vs_n(self, case):
+        op = case.build()
+        vocab, device = case.vocab, case.device
+        row = _make_row(42, vocab, device)
+        target = torch.tensor([7], device=device)
+        alone = op(row, target).clone()
+        for size in (2, 4, 8, 16, 32, 64, 128):
+            logits, ids = _batch_with_row(row, target, size, 0)
+            _assert_same_bits(op(logits, ids)[:1], alone)
+
+    def test_different_positions(self, case):
+        op = case.build()
+        vocab, device = case.vocab, case.device
+        row = _make_row(99, vocab, device)
+        target = torch.tensor([13], device=device)
+        alone = op(row, target).clone()
+        for pos in range(16):
+            logits, ids = _batch_with_row(row, target, 16, pos)
+            _assert_same_bits(op(logits, ids)[pos : pos + 1], alone)
+
+    def test_repeated_runs(self, case):
+        op = case.build()
+        vocab, device = case.vocab, case.device
+        logits = torch.randn(16, vocab, device=device, dtype=case.bulk_dtype)
+        target = torch.randint(0, vocab, (16,), device=device)
+        baseline = op(logits, target).clone()
+        for _ in range(49):
+            _assert_same_bits(op(logits, target), baseline)
 
 
 @requires_triton_cuda
 class TestTritonCorrectness:
-    """Triton kernel output must match log_softmax + gather reference."""
-
-    def _get_op(self):
-        from rl_engine.backends.shared.triton.logprob.batch_invariant_logp import (
-            TritonBatchInvariantLogpOp,
-        )
-
-        return TritonBatchInvariantLogpOp()
-
-    def test_matches_reference_fp32(self):
-        op = self._get_op()
-        logits = torch.randn(8, _V, device="cuda")
-        target = torch.randint(0, _V, (8,), device="cuda")
-        out = op(logits, target)
-        ref = _reference_logp(logits, target)
-        assert out.dtype == torch.float32
-        assert torch.allclose(out, ref, atol=1e-5)
-
-    def test_matches_reference_bf16(self):
-        op = self._get_op()
-        logits = torch.randn(8, _V, device="cuda", dtype=torch.bfloat16)
-        target = torch.randint(0, _V, (8,), device="cuda")
-        out = op(logits, target)
-        ref = _reference_logp(logits.float(), target)
-        assert out.dtype == torch.float32
-        assert torch.allclose(out, ref, atol=1e-4)
-
     def test_matches_reference_fp16(self):
-        op = self._get_op()
-        logits = torch.randn(8, _V, device="cuda", dtype=torch.float16)
-        target = torch.randint(0, _V, (8,), device="cuda")
-        out = op(logits, target)
-        ref = _reference_logp(logits.float(), target)
-        assert out.dtype == torch.float32
-        assert torch.allclose(out, ref, atol=1e-4)
-
-    def test_large_vocab(self):
-        op = self._get_op()
-        logits = torch.randn(4, 128256, device="cuda")
-        target = torch.randint(0, 128256, (4,), device="cuda")
-        out = op(logits, target)
-        ref = _reference_logp(logits, target)
-        assert torch.allclose(out, ref, atol=1e-5)
-
-    def test_single_token(self):
-        op = self._get_op()
-        logits = torch.randn(1, _V, device="cuda")
-        target = torch.randint(0, _V, (1,), device="cuda")
-        out = op(logits, target)
-        ref = _reference_logp(logits, target)
-        assert torch.allclose(out, ref, atol=1e-5)
-
-    def test_3d_logits(self):
-        op = self._get_op()
-        logits = torch.randn(2, 3, _V, device="cuda")
-        target = torch.randint(0, _V, (2, 3), device="cuda")
-        out = op(logits, target)
-        assert out.shape == (2, 3)
-        ref = _reference_logp(logits, target)
-        assert torch.allclose(out, ref, atol=1e-5)
-
-    def test_matches_pytorch_op(self):
-        """Triton and PyTorch ops should agree within tolerance."""
-        from rl_engine.reference.logprob.batch_invariant_logp import NativeBatchInvariantLogpOp
-
-        triton_op = self._get_op()
-        pytorch_op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(16, _V, device="cuda")
-        target = torch.randint(0, _V, (16,), device="cuda")
-        out_triton = triton_op(logits, target)
-        out_pytorch = pytorch_op(logits, target)
-        assert torch.allclose(out_triton, out_pytorch, atol=1e-5)
-
-
-# ---------------------------------------------------------------------------
-# Batch-invariance on GPU via Triton
-# ---------------------------------------------------------------------------
+        _check_reference(_triton_op(), "cuda", (8, _V), torch.float16, 1e-4)
 
 
 @requires_triton_cuda
 class TestTritonBatchInvariance:
-    """Triton kernel must be bitwise batch-invariant."""
-
-    def _get_op(self):
-        from rl_engine.backends.shared.triton.logprob.batch_invariant_logp import (
-            TritonBatchInvariantLogpOp,
-        )
-
-        return TritonBatchInvariantLogpOp()
-
-    def test_batch_size_1_vs_n(self):
-        op = self._get_op()
-        row = _make_row(42, device="cuda")
-        target = torch.tensor([7], device="cuda")
-        result_alone = op(row, target).item()
-
-        for batch_size in [2, 4, 8, 16, 32, 64, 128]:
-            batch_logits = torch.randn(batch_size, _V, device="cuda")
-            batch_target = torch.randint(0, _V, (batch_size,), device="cuda")
-            batch_logits[0] = row.squeeze(0)
-            batch_target[0] = target.squeeze(0)
-            result_in_batch = op(batch_logits, batch_target)[0].item()
-            assert result_alone == result_in_batch, (
-                f"Triton drift at batch_size={batch_size}: "
-                f"alone={result_alone}, in_batch={result_in_batch}"
-            )
-
-    def test_different_positions(self):
-        op = self._get_op()
-        row = _make_row(99, device="cuda")
-        target = torch.tensor([13], device="cuda")
-        batch_size = 16
-        results = []
-        for pos in range(batch_size):
-            batch_logits = torch.randn(batch_size, _V, device="cuda")
-            batch_target = torch.randint(0, _V, (batch_size,), device="cuda")
-            batch_logits[pos] = row.squeeze(0)
-            batch_target[pos] = target.squeeze(0)
-            results.append(op(batch_logits, batch_target)[pos].item())
-        assert all(
-            r == results[0] for r in results
-        ), f"Triton position drift: unique = {set(results)}"
-
-    def test_repeated_runs(self):
-        op = self._get_op()
-        logits = torch.randn(16, _V, device="cuda")
-        target = torch.randint(0, _V, (16,), device="cuda")
-        results = [op(logits, target) for _ in range(50)]
-        for i, r in enumerate(results[1:], 1):
-            assert torch.equal(r, results[0]), f"Triton run {i} differs from run 0"
-
     def test_mixed_batch_content(self):
-        op = self._get_op()
-        row = _make_row(77, device="cuda")
-        target = torch.tensor([25], device="cuda")
-        batch_size = 8
-        results = []
-        for trial_seed in range(20):
-            torch.manual_seed(trial_seed * 1000)
-            batch_logits = torch.randn(batch_size, _V, device="cuda")
-            batch_target = torch.randint(0, _V, (batch_size,), device="cuda")
-            batch_logits[3] = row.squeeze(0)
-            batch_target[3] = target.squeeze(0)
-            results.append(op(batch_logits, batch_target)[3].item())
-        assert all(
-            r == results[0] for r in results
-        ), f"Triton mixed-batch drift: unique = {set(results)}"
-
-
-# ---------------------------------------------------------------------------
-# Backward / gradient
-# ---------------------------------------------------------------------------
+        _check_mixed_batch(_triton_op(), "cuda")
 
 
 @requires_triton_cuda
 class TestTritonBackward:
-    """Gradient through the Triton op must match reference."""
-
-    def _get_op(self):
-        from rl_engine.backends.shared.triton.logprob.batch_invariant_logp import (
-            TritonBatchInvariantLogpOp,
-        )
-
-        return TritonBatchInvariantLogpOp()
-
-    def test_backward_matches_reference(self):
-        op = self._get_op()
-        logits = torch.randn(4, _V, device="cuda", requires_grad=True)
-        target = torch.randint(0, _V, (4,), device="cuda")
-
-        out = op(logits, target).sum()
-        out.backward()
-        grad = logits.grad.detach().clone()
-
-        ref_logits = logits.detach().clone().requires_grad_(True)
-        ref = _reference_logp(ref_logits, target).sum()
-        ref.backward()
-
-        assert torch.allclose(grad, ref_logits.grad, atol=1e-5)
-
     def test_gradient_batch_invariance(self):
-        op = self._get_op()
-        row = _make_row(42, device="cuda")
-        target = torch.tensor([7], device="cuda")
-
-        logits_alone = row.clone().requires_grad_(True)
-        op(logits_alone, target).sum().backward()
-        grad_alone = logits_alone.grad.detach().clone()
-
-        for batch_size in [4, 16, 64]:
-            batch_logits = torch.randn(batch_size, _V, device="cuda")
-            batch_logits[0] = row.squeeze(0)
-            batch_logits.requires_grad_(True)
-            batch_target = torch.randint(0, _V, (batch_size,), device="cuda")
-            batch_target[0] = target.squeeze(0)
-            op(batch_logits, batch_target).sum().backward()
-            grad_in_batch = batch_logits.grad[0:1].detach().clone()
-            assert torch.allclose(
-                grad_alone, grad_in_batch, atol=1e-5
-            ), f"Triton gradient drift at batch_size={batch_size}"
-
-    def test_ignored_row_grad_is_zero(self):
-        """Ignored rows must have zero gradient across the entire vocab."""
-        op = self._get_op()
-        logits = torch.randn(4, _V, device="cuda", requires_grad=True)
-        target = torch.tensor([0, -100, 2, -100], device="cuda")
-        op(logits, target).sum().backward()
-        assert torch.equal(logits.grad[1], torch.zeros(_V, device="cuda"))
-        assert torch.equal(logits.grad[3], torch.zeros(_V, device="cuda"))
+        _check_gradient_invariance(_triton_op(), "cuda", atol=1e-5)
 
     def test_backward_bf16_input(self):
-        """Backward with bf16 logits should match fp32 reference within tolerance."""
-        op = self._get_op()
-        logits = torch.randn(8, _V, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        target = torch.randint(0, _V, (8,), device="cuda")
-
-        op(logits, target).sum().backward()
-        grad = logits.grad.detach().clone()
-
-        ref_logits = logits.detach().float().requires_grad_(True)
-        _reference_logp(ref_logits, target).sum().backward()
-
-        assert torch.allclose(grad.float(), ref_logits.grad, atol=1e-2)
+        _check_backward(_triton_op(), "cuda", (8, _V), torch.bfloat16, 1e-2)
 
     def test_backward_fp16_input(self):
-        """Backward with fp16 logits should match fp32 reference within tolerance."""
-        op = self._get_op()
-        logits = torch.randn(8, _V, device="cuda", dtype=torch.float16, requires_grad=True)
-        target = torch.randint(0, _V, (8,), device="cuda")
-
-        op(logits, target).sum().backward()
-        grad = logits.grad.detach().clone()
-
-        ref_logits = logits.detach().float().requires_grad_(True)
-        _reference_logp(ref_logits, target).sum().backward()
-
-        assert torch.allclose(grad.float(), ref_logits.grad, atol=1e-2)
-
-
-# ---------------------------------------------------------------------------
-# ignore_index handling
-# ---------------------------------------------------------------------------
+        _check_backward(_triton_op(), "cuda", (8, _V), torch.float16, 1e-2)
 
 
 @requires_triton_cuda
 class TestTritonIgnoreIndex:
-    def _get_op(self):
-        from rl_engine.backends.shared.triton.logprob.batch_invariant_logp import (
-            TritonBatchInvariantLogpOp,
-        )
-
-        return TritonBatchInvariantLogpOp()
-
-    def test_ignore_outputs_zero(self):
-        op = self._get_op()
-        logits = torch.randn(4, _V, device="cuda")
-        target = torch.tensor([0, -100, 2, -100], device="cuda")
-        out = op(logits, target)
-        assert out[1].item() == 0.0
-        assert out[3].item() == 0.0
-        ref = _reference_logp(logits[[0, 2]], target[[0, 2]])
-        assert torch.allclose(out[[0, 2]], ref, atol=1e-5)
-
     def test_all_ignore(self):
-        op = self._get_op()
+        op = _triton_op()
         logits = torch.randn(4, _V, device="cuda")
         target = torch.full((4,), -100, device="cuda")
         out = op(logits, target)
         assert torch.equal(out, torch.zeros(4, device="cuda"))
 
 
-# ---------------------------------------------------------------------------
-# Validation
-# ---------------------------------------------------------------------------
-
-
 @requires_triton
 class TestTritonCPUValidation:
-    """Tests that only need Triton importable, not a GPU."""
-
-    def _get_op(self):
-        from rl_engine.backends.shared.triton.logprob.batch_invariant_logp import (
-            TritonBatchInvariantLogpOp,
-        )
-
-        return TritonBatchInvariantLogpOp()
-
     def test_rejects_cpu_tensor(self):
-        op = self._get_op()
+        op = _triton_op()
         with pytest.raises(RuntimeError, match="requires a GPU"):
             op(torch.randn(4, _V), torch.randint(0, _V, (4,)))
 
 
 @requires_triton_cuda
 class TestTritonValidation:
-    def _get_op(self):
-        from rl_engine.backends.shared.triton.logprob.batch_invariant_logp import (
-            TritonBatchInvariantLogpOp,
-        )
-
-        return TritonBatchInvariantLogpOp()
-
     def test_rejects_1d_logits(self):
-        op = self._get_op()
+        op = _triton_op()
         with pytest.raises(ValueError, match="at least 2-D"):
             op(torch.randn(10, device="cuda"), torch.tensor([0], device="cuda"))
 
     def test_rejects_invalid_target(self):
-        op = self._get_op()
+        op = _triton_op()
         logits = torch.randn(4, _V, device="cuda")
         target = torch.tensor([0, -1, 2, 3], device="cuda")
         with pytest.raises(ValueError, match="outside"):
             op(logits, target, validate=True)
 
 
-# ---------------------------------------------------------------------------
-# 7b. CUDA SM90 TMA kernel backend
-# ---------------------------------------------------------------------------
-
-
 @requires_sm90
 class TestCudaSM90Correctness:
-    """Compiled SM90 TMA kernel output must match log_softmax + gather."""
-
-    def _get_op(self):
-        from rl_engine.backends.cuda.logprob.batch_invariant_logp import BatchInvariantLogpSM90Op
-
-        return BatchInvariantLogpSM90Op()
-
-    def test_matches_reference_fp32(self):
-        op = self._get_op()
-        logits = torch.randn(8, _VC, device="cuda")
-        target = torch.randint(0, _VC, (8,), device="cuda")
-        out = op(logits, target)
-        ref = _reference_logp(logits, target)
-        assert out.dtype == torch.float32
-        assert torch.allclose(out, ref, atol=1e-4)
-
-    def test_matches_reference_bf16(self):
-        op = self._get_op()
-        logits = torch.randn(8, _VC, device="cuda", dtype=torch.bfloat16)
-        target = torch.randint(0, _VC, (8,), device="cuda")
-        out = op(logits, target)
-        ref = _reference_logp(logits.float(), target)
-        assert out.dtype == torch.float32
-        assert torch.allclose(out, ref, atol=1e-3)
-
-    def test_large_vocab(self):
-        op = self._get_op()
-        logits = torch.randn(4, 128256, device="cuda", dtype=torch.bfloat16)
-        target = torch.randint(0, 128256, (4,), device="cuda")
-        out = op(logits, target)
-        ref = _reference_logp(logits.float(), target)
-        assert torch.allclose(out, ref, atol=2e-3)
-
     def test_unaligned_vocab(self):
         # V is 16-byte aligned (TMA row stride) but not a TMA box multiple,
         # so the kernel's global-read tail path runs. 50257 is *not* aligned
         # (V*2 % 16 != 0) and is rejected before launch.
-        op = self._get_op()
+        op = _sm90_op()
         vocab = 50264
         logits = torch.randn(8, vocab, device="cuda", dtype=torch.bfloat16)
         target = torch.randint(0, vocab, (8,), device="cuda")
@@ -931,220 +647,27 @@ class TestCudaSM90Correctness:
         assert torch.allclose(out, ref, atol=2e-3)
 
     def test_unaligned_row_stride_is_rejected(self):
-        op = self._get_op()
+        op = _sm90_op()
         logits = torch.randn(8, 50257, device="cuda", dtype=torch.bfloat16)
         target = torch.randint(0, 50257, (8,), device="cuda")
         with pytest.raises(RuntimeError, match="16-byte-aligned"):
             op(logits, target)
 
-    def test_single_token(self):
-        op = self._get_op()
-        logits = torch.randn(1, _VC, device="cuda")
-        target = torch.randint(0, _VC, (1,), device="cuda")
-        out = op(logits, target)
-        ref = _reference_logp(logits, target)
-        assert torch.allclose(out, ref, atol=1e-4)
-
-    def test_3d_logits(self):
-        op = self._get_op()
-        logits = torch.randn(2, 3, _VC, device="cuda", dtype=torch.bfloat16)
-        target = torch.randint(0, _VC, (2, 3), device="cuda")
-        out = op(logits, target)
-        assert out.shape == (2, 3)
-        ref = _reference_logp(logits.float(), target)
-        assert torch.allclose(out, ref, atol=1e-3)
-
-    def test_matches_pytorch_op(self):
-        op = self._get_op()
-        pytorch_op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(16, _VC, device="cuda")
-        target = torch.randint(0, _VC, (16,), device="cuda")
-        assert torch.allclose(op(logits, target), pytorch_op(logits, target), atol=1e-4)
-
-
-@requires_sm90
-class TestCudaSM90BatchInvariance:
-    """SM90 kernel must be bitwise batch-invariant (one CTA per row)."""
-
-    def _get_op(self):
-        from rl_engine.backends.cuda.logprob.batch_invariant_logp import BatchInvariantLogpSM90Op
-
-        return BatchInvariantLogpSM90Op()
-
-    def test_batch_size_1_vs_n(self):
-        op = self._get_op()
-        row = _make_row(42, vocab=_VC, device="cuda")
-        target = torch.tensor([7], device="cuda")
-        result_alone = op(row, target).item()
-
-        for batch_size in [2, 4, 8, 16, 32, 64, 128]:
-            batch_logits = torch.randn(batch_size, _VC, device="cuda")
-            batch_target = torch.randint(0, _VC, (batch_size,), device="cuda")
-            batch_logits[0] = row.squeeze(0)
-            batch_target[0] = target.squeeze(0)
-            result_in_batch = op(batch_logits, batch_target)[0].item()
-            assert result_alone == result_in_batch, (
-                f"SM90 drift at batch_size={batch_size}: "
-                f"alone={result_alone}, in_batch={result_in_batch}"
-            )
-
-    def test_different_positions(self):
-        op = self._get_op()
-        row = _make_row(99, vocab=_VC, device="cuda")
-        target = torch.tensor([13], device="cuda")
-        batch_size = 16
-        results = []
-        for pos in range(batch_size):
-            batch_logits = torch.randn(batch_size, _VC, device="cuda")
-            batch_target = torch.randint(0, _VC, (batch_size,), device="cuda")
-            batch_logits[pos] = row.squeeze(0)
-            batch_target[pos] = target.squeeze(0)
-            results.append(op(batch_logits, batch_target)[pos].item())
-        assert all(
-            r == results[0] for r in results
-        ), f"SM90 position drift: unique = {set(results)}"
-
-    def test_repeated_runs(self):
-        op = self._get_op()
-        logits = torch.randn(16, _VC, device="cuda", dtype=torch.bfloat16)
-        target = torch.randint(0, _VC, (16,), device="cuda")
-        results = [op(logits, target) for _ in range(50)]
-        for i, r in enumerate(results[1:], 1):
-            assert torch.equal(r, results[0]), f"SM90 run {i} differs from run 0"
-
-
-@requires_sm90
-class TestCudaSM90Backward:
-    """Gradient through the SM90 op must match reference."""
-
-    def _get_op(self):
-        from rl_engine.backends.cuda.logprob.batch_invariant_logp import BatchInvariantLogpSM90Op
-
-        return BatchInvariantLogpSM90Op()
-
-    def test_backward_matches_reference(self):
-        op = self._get_op()
-        logits = torch.randn(4, _VC, device="cuda", requires_grad=True)
-        target = torch.randint(0, _VC, (4,), device="cuda")
-        op(logits, target).sum().backward()
-        grad = logits.grad.detach().clone()
-
-        ref_logits = logits.detach().clone().requires_grad_(True)
-        _reference_logp(ref_logits, target).sum().backward()
-        assert torch.allclose(grad, ref_logits.grad, atol=1e-4)
-
-    def test_ignored_row_grad_is_zero(self):
-        op = self._get_op()
-        logits = torch.randn(4, _VC, device="cuda", requires_grad=True)
-        target = torch.tensor([0, -100, 2, -100], device="cuda")
-        op(logits, target).sum().backward()
-        assert torch.equal(logits.grad[1], torch.zeros(_VC, device="cuda"))
-        assert torch.equal(logits.grad[3], torch.zeros(_VC, device="cuda"))
-
-
-@requires_sm90
-class TestCudaSM90IgnoreIndex:
-    def _get_op(self):
-        from rl_engine.backends.cuda.logprob.batch_invariant_logp import BatchInvariantLogpSM90Op
-
-        return BatchInvariantLogpSM90Op()
-
-    def test_ignore_outputs_zero(self):
-        op = self._get_op()
-        logits = torch.randn(4, _VC, device="cuda")
-        target = torch.tensor([0, -100, 2, -100], device="cuda")
-        out = op(logits, target)
-        assert out[1].item() == 0.0
-        assert out[3].item() == 0.0
-        ref = _reference_logp(logits[[0, 2]], target[[0, 2]])
-        assert torch.allclose(out[[0, 2]], ref, atol=1e-4)
-
 
 @requires_sm90
 class TestCudaSM90UnsupportedInputs:
-    """WS1 SM90 logp does not silently fall back to Triton or Native."""
-
-    def _get_op(self):
-        from rl_engine.backends.cuda.logprob.batch_invariant_logp import BatchInvariantLogpSM90Op
-
-        return BatchInvariantLogpSM90Op()
-
     def test_fp16_is_rejected(self):
-        op = self._get_op()
+        op = _sm90_op()
         logits = torch.randn(8, _VC, device="cuda", dtype=torch.float16)
         target = torch.randint(0, _VC, (8,), device="cuda")
         with pytest.raises(RuntimeError, match="fallback is forbidden"):
             op(logits, target)
 
 
-# ---------------------------------------------------------------------------
-# 7c. Ascend C kernel backend
-# ---------------------------------------------------------------------------
-
-
 @requires_ascend
 class TestAscendCorrectness:
-    """Compiled Ascend C kernel output must match log_softmax + gather."""
-
-    def _get_op(self):
-        from rl_engine.backends.ascend.logprob.batch_invariant_logp import (
-            BatchInvariantLogpAscendOp,
-        )
-
-        return BatchInvariantLogpAscendOp()
-
-    def test_matches_reference_fp32(self):
-        op = self._get_op()
-        logits = torch.randn(8, _VC, device="npu")
-        target = torch.randint(0, _VC, (8,), device="npu")
-        out = op(logits, target)
-        ref = _reference_logp(logits, target)
-        assert out.dtype == torch.float32
-        assert torch.allclose(out, ref, atol=1e-4)
-
-    def test_matches_reference_bf16(self):
-        op = self._get_op()
-        logits = torch.randn(8, _VC, device="npu", dtype=torch.bfloat16)
-        target = torch.randint(0, _VC, (8,), device="npu")
-        out = op(logits, target)
-        ref = _reference_logp(logits.float(), target)
-        assert out.dtype == torch.float32
-        assert torch.allclose(out, ref, atol=1e-3)
-
-    def test_large_vocab(self):
-        op = self._get_op()
-        logits = torch.randn(4, 128256, device="npu", dtype=torch.bfloat16)
-        target = torch.randint(0, 128256, (4,), device="npu")
-        out = op(logits, target)
-        ref = _reference_logp(logits.float(), target)
-        assert torch.allclose(out, ref, atol=2e-3)
-
-    def test_single_token(self):
-        op = self._get_op()
-        logits = torch.randn(1, _VC, device="npu")
-        target = torch.randint(0, _VC, (1,), device="npu")
-        out = op(logits, target)
-        ref = _reference_logp(logits, target)
-        assert torch.allclose(out, ref, atol=1e-4)
-
-    def test_3d_logits(self):
-        op = self._get_op()
-        logits = torch.randn(2, 3, _VC, device="npu", dtype=torch.bfloat16)
-        target = torch.randint(0, _VC, (2, 3), device="npu")
-        out = op(logits, target)
-        assert out.shape == (2, 3)
-        ref = _reference_logp(logits.float(), target)
-        assert torch.allclose(out, ref, atol=1e-3)
-
-    def test_matches_pytorch_op(self):
-        op = self._get_op()
-        pytorch_op = NativeBatchInvariantLogpOp()
-        logits = torch.randn(16, _VC, device="npu")
-        target = torch.randint(0, _VC, (16,), device="npu")
-        assert torch.allclose(op(logits, target), pytorch_op(logits, target), atol=1e-4)
-
     def test_empty_batch(self):
-        op = self._get_op()
+        op = _ascend_op()
         logits = torch.empty(0, _VC, device="npu", requires_grad=True)
         target = torch.empty(0, device="npu", dtype=torch.long)
         out = op(logits, target)
@@ -1155,117 +678,9 @@ class TestAscendCorrectness:
 
 
 @requires_ascend
-class TestAscendBatchInvariance:
-    """Ascend kernel must be bitwise batch-invariant (one block per row)."""
-
-    def _get_op(self):
-        from rl_engine.backends.ascend.logprob.batch_invariant_logp import (
-            BatchInvariantLogpAscendOp,
-        )
-
-        return BatchInvariantLogpAscendOp()
-
-    def test_batch_size_1_vs_n(self):
-        op = self._get_op()
-        row = _make_row(42, vocab=_VC, device="npu")
-        target = torch.tensor([7], device="npu")
-        result_alone = op(row, target).item()
-
-        for batch_size in [2, 4, 8, 16, 32, 64, 128]:
-            batch_logits = torch.randn(batch_size, _VC, device="npu")
-            batch_target = torch.randint(0, _VC, (batch_size,), device="npu")
-            batch_logits[0] = row.squeeze(0)
-            batch_target[0] = target.squeeze(0)
-            result_in_batch = op(batch_logits, batch_target)[0].item()
-            assert result_alone == result_in_batch, (
-                f"Ascend drift at batch_size={batch_size}: "
-                f"alone={result_alone}, in_batch={result_in_batch}"
-            )
-
-    def test_different_positions(self):
-        op = self._get_op()
-        row = _make_row(99, vocab=_VC, device="npu")
-        target = torch.tensor([13], device="npu")
-        batch_size = 16
-        results = []
-        for pos in range(batch_size):
-            batch_logits = torch.randn(batch_size, _VC, device="npu")
-            batch_target = torch.randint(0, _VC, (batch_size,), device="npu")
-            batch_logits[pos] = row.squeeze(0)
-            batch_target[pos] = target.squeeze(0)
-            results.append(op(batch_logits, batch_target)[pos].item())
-        assert all(
-            r == results[0] for r in results
-        ), f"Ascend position drift: unique = {set(results)}"
-
-    def test_repeated_runs(self):
-        op = self._get_op()
-        logits = torch.randn(16, _VC, device="npu", dtype=torch.bfloat16)
-        target = torch.randint(0, _VC, (16,), device="npu")
-        results = [op(logits, target) for _ in range(50)]
-        for i, r in enumerate(results[1:], 1):
-            assert torch.equal(r, results[0]), f"Ascend run {i} differs from run 0"
-
-
-@requires_ascend
-class TestAscendBackward:
-    """Gradient through the Ascend op must match reference."""
-
-    def _get_op(self):
-        from rl_engine.backends.ascend.logprob.batch_invariant_logp import (
-            BatchInvariantLogpAscendOp,
-        )
-
-        return BatchInvariantLogpAscendOp()
-
-    def test_backward_matches_reference(self):
-        op = self._get_op()
-        logits = torch.randn(4, _VC, device="npu", requires_grad=True)
-        target = torch.randint(0, _VC, (4,), device="npu")
-        op(logits, target).sum().backward()
-        grad = logits.grad.detach().clone()
-
-        ref_logits = logits.detach().clone().requires_grad_(True)
-        _reference_logp(ref_logits, target).sum().backward()
-        assert torch.allclose(grad, ref_logits.grad, atol=1e-4)
-
-    def test_ignored_row_grad_is_zero(self):
-        op = self._get_op()
-        logits = torch.randn(4, _VC, device="npu", requires_grad=True)
-        target = torch.tensor([0, -100, 2, -100], device="npu")
-        op(logits, target).sum().backward()
-        assert torch.equal(logits.grad[1], torch.zeros(_VC, device="npu"))
-        assert torch.equal(logits.grad[3], torch.zeros(_VC, device="npu"))
-
-
-@requires_ascend
-class TestAscendIgnoreIndex:
-    def _get_op(self):
-        from rl_engine.backends.ascend.logprob.batch_invariant_logp import (
-            BatchInvariantLogpAscendOp,
-        )
-
-        return BatchInvariantLogpAscendOp()
-
-    def test_ignore_outputs_zero(self):
-        op = self._get_op()
-        logits = torch.randn(4, _VC, device="npu")
-        target = torch.tensor([0, -100, 2, -100], device="npu")
-        out = op(logits, target)
-        assert out[1].item() == 0.0
-        assert out[3].item() == 0.0
-        ref = _reference_logp(logits[[0, 2]], target[[0, 2]])
-        assert torch.allclose(out[[0, 2]], ref, atol=1e-4)
-
-
-@requires_ascend
 class TestAscendValidation:
     def test_rejects_invalid_target_when_requested(self):
-        from rl_engine.backends.ascend.logprob.batch_invariant_logp import (
-            BatchInvariantLogpAscendOp,
-        )
-
-        op = BatchInvariantLogpAscendOp()
+        op = _ascend_op()
         logits = torch.randn(4, _VC, device="npu")
         target = torch.tensor([0, -1, 2, 3], device="npu")
         with pytest.raises(ValueError, match="outside"):
@@ -1274,17 +689,8 @@ class TestAscendValidation:
 
 @requires_ascend
 class TestAscendFallback:
-    """Inputs the Ascend path can't take must silently fall back and stay correct."""
-
-    def _get_op(self):
-        from rl_engine.backends.ascend.logprob.batch_invariant_logp import (
-            BatchInvariantLogpAscendOp,
-        )
-
-        return BatchInvariantLogpAscendOp()
-
     def test_fp16_falls_back(self):
-        op = self._get_op()
+        op = _ascend_op()
         logits = torch.randn(8, _VC, device="npu", dtype=torch.float16)
         target = torch.randint(0, _VC, (8,), device="npu")
         out = op(logits, target)
