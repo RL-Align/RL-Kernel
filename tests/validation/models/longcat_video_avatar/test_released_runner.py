@@ -518,6 +518,7 @@ def test_second_run_with_other_inputs(made, tmp_path, capsys):
     """From the first other input on, the second run starts from the recorded ones."""
     work, count = unfinished(made, tmp_path, 17, "repeat-model"), []
     pipe, profile = runner.load_pipeline(made / "weights")
+    runner.generate(pipe, profile, work)  # a used pipeline has the prompt in its cache
 
     def must_not_load():
         raise AssertionError("loaded the weights before the check")
