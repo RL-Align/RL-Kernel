@@ -1,11 +1,12 @@
-# Qwen3-8B Dense paired profiles and V0->V1 weight update on one Ascend 910B
+# Qwen3-8B Dense paired profiles on one Ascend 910B
 
-**Status: local configuration, CPU/mock validation and CPU/Gloo protocol tests only.
+**Status: local configuration and CPU/mock validation only.
 Not NPU-qualified.**
 This first version covers single-node, single-NPU Qwen3-8B Dense with BF16 weights,
-TP=1 and CP=1. PR #892 (`feat/ascend-vllm-rollout-r`) is still open and unmerged;
-this branch merges its head content locally and records the exact commit in each
-profile's provenance.
+TP=1 and CP=1. It builds on the merged Task 36 Ascend training and vLLM-Ascend
+rollout hooks on `test-qwen36-ascend` (`62868953`, integrating `#752`, `#1372`,
+`#1375`, `#1507`, `#1509`, and `#1510`, which supersede the earlier draft PR
+`#892`) and records those exact commits in each profile's provenance.
 
 ## Files
 
@@ -14,15 +15,22 @@ profile's provenance.
 - `configs/integrations/orchestrators/verl/ascend/qwen3-8b-dense-tp1-cp1-rlkernel.json`
   — RL-Kernel R path (`rl_kernel` training and rollout Attention/FFN/LogP).
 - `rl_engine/integrations/orchestrators/verl/ascend_qwen3_8b.py` — schema
-  validation, P-vs-R pairing invariants, entry-point resolution, launch command
-  construction and the dry-run record builder.
-- `rl_engine/integrations/orchestrators/verl/ascend_v0_v1.py` — V0 -> training
-  update -> V1 validation harness (CPU/mock adapters by default, device-gated
-  `device="npu"` path).
-- `rl_engine/integrations/common/weight_update.py` — versioned update coordinator
-  and barrier, request/cache epoch registry and vLLM cache fence adapter.
+  validation, P-vs-R pairing invariants, entry-point and Task 36 hook resolution,
+  launch command construction and the dry-run record builder.
+- `rl_engine/integrations/orchestrators/verl/launch.py` — verl launcher wrapper
+  that runs `initialize_from_environment` in the driver and exports the worker
+  import hook via `VERL_USE_EXTERNAL_MODULES`.
+- `rl_engine/integrations/orchestrators/verl/megatron_worker_init.py` — worker
+  import hook loaded by verl in every Ray worker process.
 - `scripts/check_ascend_qwen3_8b_paired_config.py` — validation/dry-run CLI.
-- `scripts/check_ascend_qwen3_8b_weight_update.py` — V0/V1 harness CLI.
+- `tests/integrations/orchestrators/verl/test_ascend_qwen3_8b_paired_config.py` —
+  CPU/mock and Hydra schema validation tests.
+
+The Task 40 V0->V1 weight-update harness (`ascend_v0_v1.py`,
+`scripts/check_ascend_qwen3_8b_weight_update.py`) is tracked separately from
+Task 39, while the shared coordinator/fence module
+(`rl_engine/integrations/common/weight_update.py`) is referenced by the paired
+`weight_update` contract.
 
 The two profiles pin Qwen3-8B (`Qwen/Qwen3-8B` revision
 `b968826d9c46dd6066d109eabc6255188de91218`), Ascend 910B single-node/one-device
@@ -36,7 +44,8 @@ Attention/FFN/LogP implementation matrix. They differ only in:
 - `operators` (`production` vs `rl_kernel` for training and rollout);
 - the launch hook/plugin wiring: `RL_KERNEL_*_CASE`, `RL_KERNEL_VLLM_INTEGRATION`,
   the R-only RL-Kernel vLLM vocab env vars, the R-only launcher/training hook
-  (`custom_init_path`, #752) and rollout plugin (#892).
+  (`custom_init_path`, `#752`/`#1509`/`#1510`) and the vLLM rollout plugin
+  (`register_vllm_plugin`, `#1372`/`#1375`/`#1507`/`#1509`/`#1510`).
 
 Every other field, including model, hardware, software pins, precision, batching,
 sampling, data, update policy, paths and defaults, is identical and enforced by
@@ -47,22 +56,26 @@ the CPU tests.
 Run the local validation and dry-run record from the repository root:
 
 ```bash
-PYTHONPATH=. /tmp/rlk-venv/bin/python scripts/check_ascend_qwen3_8b_paired_config.py \
+PYTHONPATH=. python scripts/check_ascend_qwen3_8b_paired_config.py \
   --mode validate \
   --config-dir configs/integrations/orchestrators/verl/ascend
 
-PYTHONPATH=. /tmp/rlk-venv/bin/python scripts/check_ascend_qwen3_8b_paired_config.py \
+PYTHONPATH=. python scripts/check_ascend_qwen3_8b_paired_config.py \
   --mode dry-run \
   --config-dir configs/integrations/orchestrators/verl/ascend \
   --output artifacts/ascend-qwen3-8b-dry-run.json
 ```
 
 The dry-run record resolves both the native and RL-Kernel entry points (including
-the #752 Megatron Ascend hooks and #892 vLLM-Ascend rollout Attention/FFN/LogP
-wiring), validates the actual configured entry/hook wiring, emits the planned
-launch commands and environment, and leaves correctness (`compared_tokens`,
-`raw_bit_mismatches`, `max_abs_dlogp`), `peak_memory`, `step_time`, runtime
-`operator_provenance` and all NPU fields as explicitly untested/`null`.
+the merged Task 36 Megatron Ascend training hooks `_patch_npu_logp`,
+`bind_training_qk`, and `TransformerBlock` `ascend_block_norm`, and the merged
+vLLM-Ascend rollout hooks `_npu_available`, `install_ascend_attention`
+(`FULL_DECODE_ONLY` / eager), `install_ascend_qk`, `install_ascend_block_norm`,
+FFN, and LogP/LM-head wiring with 3-way `ExitStack` rollback), validates the
+actual configured entry/hook wiring, emits the planned launch commands and
+environment, and leaves correctness (`compared_tokens`, `raw_bit_mismatches`,
+`max_abs_dlogp`), `peak_memory`, `step_time`, runtime `operator_provenance` and
+all NPU fields as explicitly untested/`null`.
 
 The commands never emit the unverified Vime `--custom-megatron-init-path` flag.
 The native path runs `verl.trainer.main_ppo`; the RL-Kernel path runs the
@@ -70,8 +83,9 @@ The native path runs `verl.trainer.main_ppo`; the RL-Kernel path runs the
 profile exports
 `VERL_USE_EXTERNAL_MODULES=rl_engine.integrations.orchestrators.verl.megatron_worker_init`
 so verl 0.6 imports the worker hook in the driver and in every Ray worker
-process; importing that module executes the #752
-`initialize_from_environment` entry contract in each training worker. The
+process; importing that module executes the merged
+`initialize_from_environment` entry contract (`#752`/`#1509`/`#1510`) in each
+training worker. The
 native P path explicitly strips inherited `VERL_USE_EXTERNAL_MODULES` and
 `RL_KERNEL_*` variables before applying its own declared environment, so a
 native child launched from a shell that previously ran RL-Kernel never loads
@@ -186,14 +200,14 @@ this full path with two mock rollout workers, a deterministic toy model, shared
 memory, the real coordinator/bridge/adapter code and a mock vLLM-Ascend engine:
 
 ```bash
-PYTHONPATH=. /tmp/rlk-venv/bin/python scripts/check_ascend_qwen3_8b_weight_update.py \
+PYTHONPATH=. python scripts/check_ascend_qwen3_8b_weight_update.py \
   --device cpu --num-rollout-workers 2 \
   --output artifacts/ascend-qwen3-8b-v0-v1.json
 
 # Negative fault injections must be detected and fail closed:
-PYTHONPATH=. /tmp/rlk-venv/bin/python scripts/check_ascend_qwen3_8b_weight_update.py \
+PYTHONPATH=. python scripts/check_ascend_qwen3_8b_weight_update.py \
   --fault-injection retain-old-weights
-PYTHONPATH=. /tmp/rlk-venv/bin/python scripts/check_ascend_qwen3_8b_weight_update.py \
+PYTHONPATH=. python scripts/check_ascend_qwen3_8b_weight_update.py \
   --fault-injection stale-kv
 ```
 
@@ -209,21 +223,19 @@ not as a detected fault injection.
 ## Tests
 
 ```bash
-PYTHONPATH=. /tmp/rlk-venv/bin/python -m pytest \
-  tests/integrations/orchestrators/verl/test_ascend_qwen3_8b_paired_config.py \
-  tests/integrations/orchestrators/verl/test_ascend_v0_v1_harness.py \
-  tests/integrations/common/test_weight_update_barrier.py -q
+PYTHONPATH=. python -m pytest \
+  tests/integrations/orchestrators/verl/test_ascend_qwen3_8b_paired_config.py -q
 ```
 
 ## Current limitations
 
-- PR #892 is open; local rollout wiring comes from its head commit
-  `a061970da0dcdd0039cd98ccebf452f47d630b97`.
+- Task 36 training and rollout hooks (`#752`, `#1372`, `#1375`, `#1507`, `#1509`,
+  `#1510`) are merged on `test-qwen36-ascend` (`62868953`) and resolved by the
+  validator, but have not been executed end-to-end on an Ascend 910B host here.
 - Only single-node, single-device TP=1/CP=1 Dense is in scope; multi-TP/CP
   selections fail closed in validation.
 - Hardware execution, vLLM-Ascend install, NPU memory/timing and end-to-end
   train/rollout logprob parity are untested pending an Ascend 910B host.
-- The V0/V1 harness uses a deterministic toy model and mock vLLM-Ascend engine on
-  CPU; the NPU harness path fails closed until a real Qwen3-8B device/model path
-  replaces the toy model. Real vLLM-Ascend cache-reset hooks may require explicit
-  callables when wired into Task 36's verl packaging.
+- The Task 40 V0/V1 harness is delivered separately; real vLLM-Ascend
+  cache-reset hooks may require explicit callables when wired into verl
+  packaging.

@@ -21,18 +21,41 @@
         "scope": "Megatron/MindSpeed Ascend training init hooks"
       },
       {
-        "number": 892,
-        "state": "open",
-        "branch": "feat/ascend-vllm-rollout-r",
-        "head": "a061970da0dcdd0039cd98ccebf452f47d630b97",
-        "scope": "vLLM-Ascend rollout Attention/FFN/LogP R wiring"
+        "number": 1372,
+        "state": "merged",
+        "commit": "891764cbc9cdac7c110fc0a5a12bdd8d73664ce1",
+        "scope": "vLLM-Ascend deterministic Qwen3 FFN rollout wiring"
+      },
+      {
+        "number": 1375,
+        "state": "merged",
+        "commit": "b7ff09f42dbb60e887e9e9a5a61bd4769952e333",
+        "scope": "vLLM-Ascend deterministic rollout LogP and LM-head wiring"
+      },
+      {
+        "number": 1507,
+        "state": "merged",
+        "commit": "9819c1a42c928d7a4be0a5accdd0c72310b05d6b",
+        "scope": "vLLM-Ascend Qwen3 deterministic attention and FULL_DECODE_ONLY ACL Graph decode"
+      },
+      {
+        "number": 1509,
+        "state": "merged",
+        "commit": "6203ee4ed74644aeca1fca4ae75c2fd556d19e2b",
+        "scope": "Shared Qwen3 Q/K RMSNorm and RoPE across Megatron and vLLM"
+      },
+      {
+        "number": 1510,
+        "state": "merged",
+        "commit": "367022afdecd5cf4d9f6c0dad0a0e34c128e05d4",
+        "scope": "Aligned Qwen3 decoder RMSNorm and BF16 residuals across Megatron and vLLM"
       }
     ],
-    "base_main_commit": "3c483c62317f6627c0210f936aa226e275eaaac3",
-    "pr_892_merge_commit": "cf2c27ef35a631cafae042df561ada28ad1a9cb4",
+    "base_main_commit": "367022afdecd5cf4d9f6c0dad0a0e34c128e05d4",
+    "base_target_commit": "628689530f84e57b1e251479ef1feae27503b277",
     "hardware_validation": {
       "executed": false,
-      "status": "pending_ascend_hardware_and_pr_892_merge",
+      "status": "pending_ascend_hardware",
       "note": "Configuration and CPU/mock validation only; no NPU end-to-end result is claimed."
     }
   },
@@ -91,8 +114,13 @@
     "verl": "0.6.0",
     "megatron_core": "0.18.0",
     "mindspeed": "0.18.0",
+    "rl_kernel_target_commit": "628689530f84e57b1e251479ef1feae27503b277",
     "rl_kernel_pr_752_commit": "5ba0e5f836d2c3e577e0f13c035a3ec6268ef19f",
-    "rl_kernel_pr_892_head": "a061970da0dcdd0039cd98ccebf452f47d630b97"
+    "rl_kernel_pr_1372_commit": "891764cbc9cdac7c110fc0a5a12bdd8d73664ce1",
+    "rl_kernel_pr_1375_commit": "b7ff09f42dbb60e887e9e9a5a61bd4769952e333",
+    "rl_kernel_pr_1507_commit": "9819c1a42c928d7a4be0a5accdd0c72310b05d6b",
+    "rl_kernel_pr_1509_commit": "6203ee4ed74644aeca1fca4ae75c2fd556d19e2b",
+    "rl_kernel_pr_1510_commit": "367022afdecd5cf4d9f6c0dad0a0e34c128e05d4"
   },
   "precision": {
     "weights": "bfloat16",

@@ -229,8 +229,13 @@ REQUIRED_SOFTWARE_KEYS = (
     "verl",
     "megatron_core",
     "mindspeed",
+    "rl_kernel_target_commit",
     "rl_kernel_pr_752_commit",
-    "rl_kernel_pr_892_head",
+    "rl_kernel_pr_1372_commit",
+    "rl_kernel_pr_1375_commit",
+    "rl_kernel_pr_1507_commit",
+    "rl_kernel_pr_1509_commit",
+    "rl_kernel_pr_1510_commit",
 )
 REQUIRED_PRECISION_KEYS = (
     "weights",
@@ -332,9 +337,25 @@ EXPECTED_PROVENANCE_PRS = {
         "state": "merged",
         "commit": "5ba0e5f836d2c3e577e0f13c035a3ec6268ef19f",
     },
-    892: {
-        "state": "open",
-        "head": "a061970da0dcdd0039cd98ccebf452f47d630b97",
+    1372: {
+        "state": "merged",
+        "commit": "891764cbc9cdac7c110fc0a5a12bdd8d73664ce1",
+    },
+    1375: {
+        "state": "merged",
+        "commit": "b7ff09f42dbb60e887e9e9a5a61bd4769952e333",
+    },
+    1507: {
+        "state": "merged",
+        "commit": "9819c1a42c928d7a4be0a5accdd0c72310b05d6b",
+    },
+    1509: {
+        "state": "merged",
+        "commit": "6203ee4ed74644aeca1fca4ae75c2fd556d19e2b",
+    },
+    1510: {
+        "state": "merged",
+        "commit": "367022afdecd5cf4d9f6c0dad0a0e34c128e05d4",
     },
 }
 
@@ -454,7 +475,7 @@ def _validate_provenance(profile: Mapping[str, Any]) -> None:
             "tasks",
             "prs",
             "base_main_commit",
-            "pr_892_merge_commit",
+            "base_target_commit",
             "hardware_validation",
         ),
         "provenance",
@@ -466,7 +487,7 @@ def _validate_provenance(profile: Mapping[str, Any]) -> None:
     if not isinstance(tasks, list) or not {"Task 39", "Task 40"} <= set(tasks):
         raise PairedConfigError("provenance.tasks must list Task 39 and Task 40")
     _expect_sha256(provenance["base_main_commit"], "provenance.base_main_commit")
-    _expect_sha256(provenance["pr_892_merge_commit"], "provenance.pr_892_merge_commit")
+    _expect_sha256(provenance["base_target_commit"], "provenance.base_target_commit")
     prs = provenance["prs"]
     if not isinstance(prs, list):
         raise PairedConfigError("provenance.prs must be a list")
@@ -599,17 +620,19 @@ def _validate_software(software: Mapping[str, Any], provenance: Mapping[str, Any
     _expect_keys(software, REQUIRED_SOFTWARE_KEYS, "software")
     for key in REQUIRED_SOFTWARE_KEYS:
         _expect_str(software[key], f"software.{key}")
+    _expect_exact(
+        software["rl_kernel_target_commit"],
+        provenance["base_target_commit"],
+        "software.rl_kernel_target_commit",
+    )
     pr_commits = {item["number"]: item for item in provenance["prs"] if isinstance(item, Mapping)}
-    _expect_exact(
-        software["rl_kernel_pr_752_commit"],
-        pr_commits[752].get("commit"),
-        "software.rl_kernel_pr_752_commit",
-    )
-    _expect_exact(
-        software["rl_kernel_pr_892_head"],
-        pr_commits[892].get("head"),
-        "software.rl_kernel_pr_892_head",
-    )
+    for number in EXPECTED_PROVENANCE_PRS:
+        key = f"rl_kernel_pr_{number}_commit"
+        _expect_exact(
+            software[key],
+            pr_commits[number].get("commit"),
+            f"software.{key}",
+        )
 
 
 def _validate_precision(precision: Mapping[str, Any]) -> None:
@@ -1040,8 +1063,8 @@ def _validate_launch_command_template(
             if flag in token:
                 raise PairedConfigError(
                     f"{path} emits the unverified Vime flag {flag!r}; verl.trainer.main_ppo "
-                    "does not consume it. Wire the #752 training hook through the configured "
-                    "launcher instead."
+                    "does not consume it. Wire the Ascend Megatron training hook through the "
+                    "configured launcher instead."
                 )
     if command[:3] != ["{python}", "-m", "{launch_target}"]:
         raise PairedConfigError(
@@ -1309,7 +1332,7 @@ def _declared_plugin_entry_point() -> str:
 
 
 def validate_plugin_entry_point(*, require_installed: bool = False) -> dict[str, Any]:
-    """Verify the vLLM general-plugin wiring consumed by #892 rollout."""
+    """Verify the vLLM general-plugin wiring consumed by Ascend rollout."""
 
     declared = _declared_plugin_entry_point()
     source = "pyproject.toml"
@@ -1562,7 +1585,7 @@ def _resolve_module_reference(reference: str) -> dict[str, Any]:
 
 
 def resolve_entrypoints(profile: Mapping[str, Any]) -> dict[str, Any]:
-    """Resolve the configured launch entry points and #752/#892 hooks."""
+    """Resolve the configured launch entry points and merged Task 36 Ascend hooks."""
 
     validate_profile(profile)
     role = profile["pair"]["role"]
@@ -1581,7 +1604,21 @@ def resolve_entrypoints(profile: Mapping[str, Any]) -> dict[str, Any]:
     megatron_runtime = importlib.import_module(
         "rl_engine.integrations.engines.train.megatron.runtime"
     )
+    common_ascend_qk = importlib.import_module("rl_engine.integrations.common.ascend_qk")
+    common_ascend_block_norm = importlib.import_module(
+        "rl_engine.integrations.common.ascend_block_norm"
+    )
+    common_linear_logp = importlib.import_module("rl_engine.integrations.common.linear_logp")
     vllm_runtime = importlib.import_module("rl_engine.integrations.engines.rollout.vllm.runtime")
+    vllm_ascend_attention = importlib.import_module(
+        "rl_engine.integrations.engines.rollout.vllm.ascend_attention"
+    )
+    vllm_ascend_qk = importlib.import_module(
+        "rl_engine.integrations.engines.rollout.vllm.ascend_qk"
+    )
+    vllm_ascend_block_norm = importlib.import_module(
+        "rl_engine.integrations.engines.rollout.vllm.ascend_block_norm"
+    )
     vllm_operators = importlib.import_module(
         "rl_engine.integrations.engines.rollout.vllm.operators"
     )
@@ -1590,14 +1627,23 @@ def resolve_entrypoints(profile: Mapping[str, Any]) -> dict[str, Any]:
         "training_npu_dispatch_tp1_guard": callable(
             getattr(megatron_runtime, "install_megatron_integration", None)
         ),
-        "rollout_npu_platform_detector": callable(getattr(vllm_runtime, "_rollout_platform", None)),
-        "rollout_npu_attention_hook": callable(
-            getattr(vllm_runtime, "_install_ascend_attention_hooks", None)
+        "training_ascend_qk_hook": callable(getattr(common_ascend_qk, "bind_training_qk", None)),
+        "training_ascend_block_norm_hook": callable(
+            getattr(common_ascend_block_norm, "bind_training", None)
+        ),
+        "rollout_npu_detector": callable(getattr(vllm_runtime, "_npu_available", None)),
+        "rollout_ascend_attention_hook": callable(
+            getattr(vllm_ascend_attention, "install_ascend_attention", None)
+        ),
+        "rollout_ascend_qk_hook": callable(getattr(vllm_ascend_qk, "install_ascend_qk", None)),
+        "rollout_ascend_block_norm_hook": callable(
+            getattr(vllm_ascend_block_norm, "install_ascend_block_norm", None)
         ),
         "rollout_plugin_hook": callable(getattr(vllm_runtime, "register_vllm_plugin", None)),
-        "rollout_attention_operator": hasattr(vllm_operators, "VllmAttentionOperator"),
+        "rollout_attention_operator": hasattr(vllm_ascend_attention, "AscendRolloutAttention"),
         "rollout_ffn_operator": hasattr(vllm_operators, "VllmFFNOperator"),
         "rollout_logp_operator": hasattr(vllm_operators, "VllmLogpOperator"),
+        "common_linear_logp_wrapper": hasattr(common_linear_logp, "LinearLogpWrapper"),
         "training_worker_hook_module": bool(training_worker_hook["available"]),
     }
     plugin_entry_point = None
@@ -1609,7 +1655,7 @@ def resolve_entrypoints(profile: Mapping[str, Any]) -> dict[str, Any]:
         ]
         if missing:
             raise PairedConfigError(
-                "RL-Kernel Ascend hooks from #752/#892 are missing: " + ", ".join(missing)
+                "RL-Kernel Ascend Task 36 hooks are missing: " + ", ".join(missing)
             )
         if not training_rl_kernel["available"] or not training_rl_kernel["callable"]:
             raise PairedConfigError(
@@ -1628,7 +1674,7 @@ def resolve_entrypoints(profile: Mapping[str, Any]) -> dict[str, Any]:
         if launcher is None or not launcher["available"] or not launcher["callable"]:
             reason = launcher["reason"] if launcher is not None else "no launcher configured"
             raise PairedConfigError(
-                f"RL-Kernel verl launcher wrapping the #752 training init hook is unavailable: "
+                "RL-Kernel verl launcher wrapping the Megatron training init hook is unavailable: "
                 f"{reason}"
             )
         plugin_entry_point = validate_plugin_entry_point(require_installed=False)
@@ -1756,7 +1802,7 @@ def _untested_fields() -> list[str]:
     return [
         "real_ascend_hardware_execution",
         "vllm_ascend_runtime_install_and_import",
-        "pr_892_unmerged_rollout_wiring_on_npu",
+        "ascend_task36_rollout_and_training_hooks_on_npu",
         "end_to_end_train_rollout_logprob_parity_on_npu",
         "npu_peak_memory_per_rank",
         "npu_step_and_iteration_time",
@@ -1916,7 +1962,11 @@ def build_dry_run_record(
             "untested": _untested_fields(),
         },
         "limitations": [
-            "PR #892 is open and unmerged; this branch merges its head content locally.",
+            (
+                "Merged Task 36 Ascend training/rollout hooks (#752, #1372, #1375, #1507, "
+                "#1509, #1510) are resolved on test-qwen36-ascend (62868953) but were not "
+                "executed on an Ascend 910B host in this dry run."
+            ),
             "No Ascend 910B host, CANN/torch_npu stack, vLLM-Ascend or verl runtime was executed.",
             "Hardware correctness, memory and timing fields are intentionally null.",
         ],

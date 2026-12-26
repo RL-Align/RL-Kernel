@@ -268,6 +268,14 @@ def test_provenance_execution_claim_and_schema_completeness_fail_closed():
     with pytest.raises(PairedConfigError, match=r"prs\[#752\]"):
         validate_profile(bad_pr)
 
+    bad_rollout_pr = copy.deepcopy(native)
+    for item in bad_rollout_pr["provenance"]["prs"]:
+        if item["number"] == 1507:
+            item["commit"] = "0" * 40
+            break
+    with pytest.raises(PairedConfigError, match=r"prs\[#1507\]"):
+        validate_profile(bad_rollout_pr)
+
 
 def test_pairing_invariant_rejects_drift_outside_launch_hooks():
     native, rl_kernel = _profiles()
@@ -319,6 +327,22 @@ def test_resolve_entrypoints_finds_native_and_rl_kernel_hooks():
     hooks = rl_resolved["hooks_present"]
     assert hooks
     assert all(hooks.values())
+    assert {
+        "training_npu_logp_hook",
+        "training_npu_dispatch_tp1_guard",
+        "training_ascend_qk_hook",
+        "training_ascend_block_norm_hook",
+        "rollout_npu_detector",
+        "rollout_ascend_attention_hook",
+        "rollout_ascend_qk_hook",
+        "rollout_ascend_block_norm_hook",
+        "rollout_plugin_hook",
+        "rollout_attention_operator",
+        "rollout_ffn_operator",
+        "rollout_logp_operator",
+        "common_linear_logp_wrapper",
+        "training_worker_hook_module",
+    } <= set(hooks)
 
 
 def test_dry_run_record_marks_hardware_fields_untested(tmp_path: Path):
@@ -900,7 +924,9 @@ def test_entrypoint_hook_resolution_validates_plugin_and_fails_closed(monkeypatc
         }
 
     monkeypatch.setattr(paired, "_resolve_launcher", missing_launcher)
-    with pytest.raises(PairedConfigError, match="launcher wrapping the #752"):
+    with pytest.raises(
+        PairedConfigError, match="launcher wrapping the Megatron training init hook"
+    ):
         resolve_entrypoints(rl_kernel)
     monkeypatch.setattr(paired, "_resolve_launcher", original_launcher)
 

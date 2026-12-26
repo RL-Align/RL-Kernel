@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Launcher wiring the #752 Megatron hook into verl's real main_ppo entry.
+"""Launcher wiring the Ascend Megatron training hook into verl's main_ppo entry.
 
 The Vime orchestrator accepts ``--custom-megatron-init-path`` through its own
 wrapper, but ``verl.trainer.main_ppo`` has no such option.  The RL-Kernel
-profile therefore runs through this module.  The launcher installs the #752
-hook in the driver for early validation, and exports the worker-side import
-hook through ``VERL_USE_EXTERNAL_MODULES`` so every verl/Ray worker process
-that imports verl executes the same training hook before building its model.
+profile therefore runs through this module.  The launcher installs the merged
+Task 36 Megatron training hook (#752/#1509/#1510) in the driver for early
+validation, and exports the worker-side import hook through
+``VERL_USE_EXTERNAL_MODULES`` so every verl/Ray worker process that imports
+verl executes the same training hook before building its model.
 """
 
 from __future__ import annotations
@@ -71,7 +72,7 @@ def validate_required_external_modules(
 def configure_worker_hook_environment(
     environ: Optional[MutableMapping[str, str]] = None,
 ) -> str:
-    """Ensure verl workers inherit the #752 worker import hook module."""
+    """Ensure verl workers inherit the Ascend Megatron worker import hook module."""
 
     target = os.environ if environ is None else environ
     modules = [item.strip() for item in target.get(WORKER_HOOK_ENV, "").split(",") if item.strip()]
