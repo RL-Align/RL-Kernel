@@ -9,7 +9,7 @@ except ImportError:
     _TRITON_AVAILABLE = False
 
 from rl_engine.ops.autograd.backward_runtime import record_backward
-from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
+from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32, rmsnorm_dweight_rows_fp32
 
 if _TRITON_AVAILABLE:
 
@@ -24,7 +24,7 @@ if _TRITON_AVAILABLE:
         EPS: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         offs = tl.arange(0, BLOCK_H)
         mask = offs < H
 
@@ -50,7 +50,7 @@ if _TRITON_AVAILABLE:
         H: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         offs = tl.arange(0, BLOCK_H)
         mask = offs < H
 
@@ -110,6 +110,11 @@ def rmsnorm_triton_backward_rows(grad_out, x, weight, rstd):
     return dx, partial_dw
 
 
+def _weight_gradient(rows, weight):
+    """The rows are summed in FP32 in a fixed order."""
+    return reduce_rows_fp32(rows).to(weight.dtype)
+
+
 class RMSNormTriton(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, eps: float = 1e-6):
@@ -126,8 +131,8 @@ class RMSNormTriton(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         x, weight, rstd = ctx.saved_tensors
-        dx, partial_dw = rmsnorm_triton_backward_rows(grad_out, x, weight, rstd)
-        dw = reduce_rows_fp32(partial_dw)
+        dx, partial_dw = rmsnorm_triton_backward_rows(grad_out.contiguous(), x, weight, rstd)
+        dw = _weight_gradient(partial_dw, weight)
         record_backward(
             "rms_norm",
             kernel_id=(
@@ -137,7 +142,7 @@ class RMSNormTriton(torch.autograd.Function):
             impl="triton_rmsnorm_dx_declared_fp32_rowfold_dw",
             family="triton",
         )
-        return dx, dw.to(weight.dtype), None
+        return dx, dw, None
 
 
 def rmsnorm_triton(x, weight, eps: float = 1e-6):
@@ -162,8 +167,36 @@ class RMSNormTritonOp:
         return y_2d.view_as(x)
 
     def parameter_vjp_contributions_fp32(self, *, x, weight, grad_output, eps: float = 1e-6):
-        del weight
-        x32 = x.float()
-        rstd = torch.rsqrt(x32.square().mean(dim=-1) + float(eps))
-        rows = grad_output.float() * x32 * rstd.unsqueeze(-1)
+        # The mean of PyTorch adds in an order that depends on the number of rows.
+        x_2d = x.contiguous().view(-1, x.shape[-1])
+        _, rstd = rmsnorm_triton_forward_with_rstd(x_2d, weight.contiguous(), eps)
+        rows = rmsnorm_dweight_rows_fp32(x, grad_output, rstd=rstd.view(x.shape[:-1]))
         return {"weight": rows}
+
+
+class _WeightProduct(torch.autograd.Function):
+    """``normed * weight``. Autograd would sum the weight gradient in another order."""
+
+    @staticmethod
+    def forward(ctx, normed, weight):
+        ctx.save_for_backward(normed, weight)
+        return normed * weight
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        normed, weight = ctx.saved_tensors
+        rows = (grad_out.float() * normed).reshape(-1, weight.numel())
+        return grad_out * weight, _weight_gradient(rows, weight)
+
+
+class TwoRoundingsOp:
+    """RMSNorm that rounds to the dtype of ``x`` before and after the weight."""
+
+    def __call__(self, x, weight, *, eps: float):
+        return _WeightProduct.apply(self._normalization(x, weight, eps), weight)
+
+    def parameter_vjp_contributions_fp32(self, *, x, weight, grad_output, eps: float):
+        return {"weight": grad_output.float() * self._normalization(x, weight, eps)}
+
+    def _normalization(self, x, weight, eps):
+        return RMSNormTritonOp()(x, torch.ones_like(weight), eps=eps)
