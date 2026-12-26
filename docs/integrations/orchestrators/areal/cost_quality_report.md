@@ -95,7 +95,7 @@ secondary):
 | Step time | steady-state mean per-update wall time (first update skipped, checkpoint and evaluation time removed), as task 17 |
 | Step-time breakdown | mean `timeperf` per update: rollout, recompute logp, train step, weight update, other |
 | Realized staleness | token-weighted lag-0, lag-1, lag-2+ fractions, mean and maximum lag (task 17 capture) |
-| Correction metrics | same-version mismatch rate, train/rollout logp gap, behaviour-weight clamp fraction (B0+), and task 13's numeric and policy-lag ratio deviation when present |
+| Correction metrics | same-version mismatch rate, train/rollout logp gap, behaviour-weight clamp fraction (B0+), and task 13's importance-ratio deviation on same-version and on stale tokens (`same_version_ratio_abs_dev`, `stale_ratio_abs_dev`; disjoint token sets, never subtracted) when present |
 | Stability | the protocol's five event kinds (task 17 `stability_events`), maximum drawdown of the primary score |
 
 ## Paired comparison against native

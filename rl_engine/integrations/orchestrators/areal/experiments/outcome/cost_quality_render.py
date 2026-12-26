@@ -237,7 +237,7 @@ def _staleness_lines(group: Mapping[str, Any]) -> list[str]:
     lines = [
         "| Arm | lag 0 | lag 1 | lag 2+ | mean lag | max lag "
         "| Δ lag 0 vs native, points (per seed) | same-version mismatch | logp abs diff "
-        "| clamp fraction | ratio dev. numeric | ratio dev. policy lag |",
+        "| clamp fraction | ratio dev., same version | ratio dev., stale |",
         "|" + " --- |" * 12,
     ]
     for row in group["arms"]:
@@ -255,8 +255,8 @@ def _staleness_lines(group: Mapping[str, Any]) -> list[str]:
             f"| {_num(st['lag2plus_fraction'], 3)} | {_num(st['mean_lag'])} | "
             f"{_num(st['max_lag'], 0)} | {diff} | {_num(co['same_version_mismatch_rate'], 4)} | "
             f"{_num(co['train_infer_logp_abs_diff'], 4)} | {_num(co['behave_filtered_ratio'], 4)}"
-            f" | {_num(co['ratio_deviation_numeric'], 4)} | "
-            f"{_num(co['ratio_deviation_policy_lag'], 4)} |"
+            f" | {_num(co['same_version_ratio_abs_dev'], 4)} | "
+            f"{_num(co['stale_ratio_abs_dev'], 4)} |"
         )
     return lines
 

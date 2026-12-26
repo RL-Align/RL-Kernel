@@ -65,8 +65,8 @@ CORRECTION_FIELDS = (
     "train_infer_logp_abs_diff",
     "train_infer_kl_k3",
     "behave_filtered_ratio",
-    "ratio_deviation_numeric",
-    "ratio_deviation_policy_lag",
+    "same_version_ratio_abs_dev",
+    "stale_ratio_abs_dev",
 )
 STALENESS_FIELDS = ("lag0_fraction", "lag1_fraction", "lag2plus_fraction", "mean_lag", "max_lag")
 TARGET_SOURCES = ("frozen_protocol", "frozen_comparison", "pilot_a_b0", "group_b0", "none")

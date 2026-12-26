@@ -328,6 +328,11 @@ def test_correction_arm_and_comparison_with_it(tmp_path, view):
     assert group["vs_correction"][0]["ref"] == "B0+"
     b0p = _row(built, "B0+")
     assert b0p["correction"]["behave_filtered_ratio"] == pytest.approx(0.003)
+    # task 13's fields under the names capture writes: a renamed field would leave a blank column
+    for row in group["arms"]:
+        assert row["correction"]["stale_ratio_abs_dev"] == pytest.approx(0.03)
+        rate = row["correction"]["same_version_mismatch_rate"]
+        assert row["correction"]["same_version_ratio_abs_dev"] == pytest.approx(0.01 * rate)
     assert b0p["verdict"] is not None  # same statistics as the RL-Kernel arms
 
 

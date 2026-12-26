@@ -110,6 +110,8 @@ def _stats_rows(a: Arm) -> list[dict[str, Any]]:
             "ppo_actor/update/version_stats/age_1_fraction": 1 - a.lag0,
             "compute_logp/consistency/n_same_version_tokens": 1e5,
             "compute_logp/consistency/same_version_mismatch_tokens": 1e5 * a.mismatch,
+            "compute_logp/consistency/same_version_importance_ratio_abs_dev/avg": 0.01 * a.mismatch,
+            "compute_logp/consistency/stale_importance_ratio_abs_dev/avg": 0.03,
         }
         if a.arm == "B0+":
             stats["ppo_actor/update/behave_filtered_ratio/avg"] = 0.003
