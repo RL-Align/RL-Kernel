@@ -117,8 +117,8 @@ def _launch(state: CaseState, *, direct_root_output: bool) -> None:
             )
         else:
             grid = (
-                len(operations),
                 triton.cdiv(case.m_size * case.n_size, reduction_block),
+                len(operations),
             )
             det_gemm._det_gemm_tree_reduce_kernel[grid](
                 state.workspace,
@@ -148,7 +148,9 @@ def _block_median_ms(state: CaseState, direct: bool, samples: int) -> float:
         _launch(state, direct_root_output=direct)
         end.record()
     torch.cuda.synchronize()
-    return statistics.median(start.elapsed_time(end) for start, end in zip(starts, ends))
+    return statistics.median(
+        start.elapsed_time(end) for start, end in zip(starts, ends, strict=True)
+    )
 
 
 def _run_case(case: Case, *, warmup: int, samples: int, blocks: int) -> dict[str, object]:
