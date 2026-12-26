@@ -24,12 +24,15 @@ What the recorder cannot see:
   returned and the last backward that the operator reported, not the kernel launch.
 - The name of a custom operator registered as ``CompositeImplicitAutograd``, except under
   ``inference_mode``. Elsewhere PyTorch hands over only the operators that it calls.
-- ``aten`` operators other than dense matrix products, convolutions, attention and the fused
-  RMSNorm, such as ``torch.sparse.mm``. Nor is their device reported next to a recorded operator.
+- ``aten`` operators other than dense matrix products, convolutions, attention, the fused RMSNorm
+  and LayerNorm, such as ``torch.sparse.mm``. Nor is their device reported next to a recorded
+  operator.
 - An RMSNorm that PyTorch splits into ``pow``, ``mean`` and ``rsqrt``, or the forward of RL-Kernel's
   own kernel, next to a fused one. Without a fused one, ``route.rms_norm`` is missing.
-- The width that an RMSNorm normalizes over. A norm over single heads takes the same route, so only
-  a comparison of values or a shape check finds it.
+- The width that an RMSNorm or a LayerNorm normalizes over, and its ``eps``. A norm over single
+  heads takes the same route. A shape check or a comparison of values finds the width. Within a
+  tier, a wrong ``eps`` shows only in a state of low energy. A comparison of bits can find it at any
+  energy.
 - The batch size of anything but the forward of an attention call. Without one, also if its
   backward is in the block, ``compute_dtype`` and ``max_batch_size`` are what the caller declared.
 - Dropout and ``is_causal`` of an attention call.
@@ -106,7 +109,7 @@ ATTENTION_PINS = {
 class OperatorRoute(_Record):
     """The approved kernel of one operator and its floating-point dtype.
 
-    The dtype covers the inputs and, except for attention and RMSNorm, the output.
+    The dtype covers the inputs and, except for attention and the norms, the output.
     """
 
     route: str
@@ -188,6 +191,8 @@ STRICT_PROFILES = profile_table(
             "det_gemm.backward": OperatorRoute("triton_det_gemm", None),
             "rms_norm": OperatorRoute("aten::_fused_rms_norm", "bfloat16"),
             "rms_norm.backward": OperatorRoute("aten::_fused_rms_norm_backward", "bfloat16"),
+            "layer_norm": OperatorRoute("aten::native_layer_norm", "bfloat16"),
+            "layer_norm.backward": OperatorRoute("aten::native_layer_norm_backward", "bfloat16"),
         },
         compute_dtype="bfloat16",
         max_batch_size=1,
@@ -278,8 +283,13 @@ _MATRIX_PRODUCTS = frozenset(
     "_scaled_mm mkldnn_linear".split()
 )
 _LINEAR_NODES = {"MmBackward0": "linear.backward", "AddmmBackward0": "linear_bias.backward"}
-_RMS_NORMS = {"_fused_rms_norm": "rms_norm", "_fused_rms_norm_backward": "rms_norm.backward"}
-# Of attention and RMSNorm. Their other tensors include results of the forward that are always FP32.
+_NORMS = {
+    "_fused_rms_norm": "rms_norm",
+    "_fused_rms_norm_backward": "rms_norm.backward",
+    "native_layer_norm": "layer_norm",
+    "native_layer_norm_backward": "layer_norm.backward",
+}
+# Of attention and the norms. Their other tensors include FP32 results of a BF16 forward.
 _KERNEL_INPUTS = "query key value attn_mask attn_bias input weight grad_out grad_out_".split()
 
 
@@ -316,8 +326,8 @@ def _operator(name: str, arguments: Mapping[str, Any]) -> str | None:
         mask = arguments.get("attn_mask", arguments.get("attn_bias"))
         operator = "attention_unmasked" if mask is None else "attention_masked"
         return f"{operator}.backward" if base.endswith("_backward") else operator
-    if base in _RMS_NORMS:
-        return _RMS_NORMS[base]
+    if base in _NORMS:
+        return _NORMS[base]
     return name if base in _MATRIX_PRODUCTS or "convolution" in base else None
 
 
@@ -389,7 +399,7 @@ class RouteRecorder(TorchDispatchMode):
         operator = _operator(name, arguments)
         if operator is not None:
             values = [*arguments.values(), output]
-            if operator.startswith(("attention", "rms_norm")):
+            if operator.startswith(("attention", "rms_norm", "layer_norm")):
                 values = [arguments.get(key) for key in _KERNEL_INPUTS]
             if operator in ("attention_unmasked", "attention_masked"):
                 self.attention_batches.append(arguments["query"].shape[0])

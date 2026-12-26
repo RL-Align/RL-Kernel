@@ -59,6 +59,7 @@ ATTENTION_PROBES = {
 }
 # Tokens, full projected width.
 RMS_NORM_PROBES = {"video_rms_norm": (6144, 4096), "audio_rms_norm": (126, 2048)}
+LAYER_NORM_PROBES = {"video_layer_norm": (6144, 4096), "audio_layer_norm": (126, 2048)}
 
 
 def run_probe(
@@ -101,6 +102,10 @@ def _check_repeat(first: Sequence[TensorRecord], again: Sequence[TensorRecord], 
 
 def _rms_norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return F.rms_norm(x, weight.shape, weight, 1e-6)
+
+
+def _layer_norm(x: torch.Tensor) -> torch.Tensor:
+    return F.layer_norm(x, x.shape[-1:], eps=1e-6)
 
 
 def run_strict_probe(code_revision: str) -> tuple[EvidenceTrace, list[int]]:
@@ -156,6 +161,11 @@ def run_strict_probe(code_revision: str) -> tuple[EvidenceTrace, list[int]]:
             weight = sample(f"{name}.weight", "D", width)
             cotangent = sample(f"{name}.cotangent", "BTD", 1, tokens, width)
             captures += run_probe(name, _rms_norm, (x, weight), ("BTD", "D"), cotangent, "BTD")
+
+        for name, (tokens, width) in LAYER_NORM_PROBES.items():
+            x = sample(f"{name}.x", "BTD", 1, tokens, width)
+            cotangent = sample(f"{name}.cotangent", "BTD", 1, tokens, width)
+            captures += run_probe(name, _layer_norm, (x,), ("BTD",), cotangent, "BTD")
 
     weights = next(record for record in inputs if record.name == "linear.weight")
     manifest = EvidenceManifest(

@@ -67,6 +67,8 @@ ROUTES = {
     "det_gemm.backward": "triton_det_gemm",
     "rms_norm": "aten::_fused_rms_norm",
     "rms_norm.backward": "aten::_fused_rms_norm_backward",
+    "layer_norm": "aten::native_layer_norm",
+    "layer_norm.backward": "aten::native_layer_norm_backward",
 }
 FLAGS = {
     "torch_compile": False,
@@ -373,6 +375,52 @@ def test_rms_norm_is_recorded():
         x = torch.ones(1, 3, 8, dtype=torch.bfloat16)
         unfused = record_alone(lambda: F.rms_norm(x, (8,), x[0, 0]), **DECLARED)
     rejected(on_approved_gpu(unfused), "route.rms_norm", "is missing", ["rms_norm"])
+
+
+@needs_newer_torch
+def test_layer_norm_is_recorded():
+    """The CPU runs the same operators as CUDA. Only its mean and deviation are BF16, so stand-ins
+    return them in FP32 at the end.
+    """
+    operators = ["layer_norm", "layer_norm.backward"]
+
+    def layer_norm(x):
+        return F.layer_norm(x, (8,), eps=1e-6)
+
+    def runtime(norm, *dtypes, mode=torch.enable_grad):
+        def call():
+            for dtype in dtypes:
+                with mode():
+                    output = norm(torch.randn(1, 3, 8, dtype=dtype, requires_grad=True))
+                if output.requires_grad:
+                    output.sum().backward()
+
+        with strict_environment():
+            return on_approved_gpu(record_alone(call, **DECLARED))
+
+    observed = runtime(layer_norm, torch.bfloat16)
+    routes = {key: value for key, value in observed.items() if key.startswith(("route.", "dtype."))}
+    expected = {f"route.{name}": ROUTES[name] for name in operators}
+    assert routes == {**expected, **{f"dtype.{name}": "bfloat16" for name in operators}}
+    check_strict_run(manifest(observed), operators)
+    for mode in (torch.no_grad, torch.inference_mode):
+        forward = runtime(layer_norm, torch.bfloat16, mode=mode)
+        check_strict_run(manifest(forward), operators[:1])
+        rejected(forward, "route.layer_norm.backward", "is missing", operators)
+    rejected(runtime(layer_norm, torch.float32), "dtype.layer_norm", "'float32'", operators)
+    mixed = runtime(layer_norm, torch.bfloat16, torch.float32)
+    rejected(mixed, "dtype.layer_norm", "bfloat16+float32", [])
+    for other in (lambda x: F.rms_norm(x, (8,)), lambda x: x - x.mean(-1, keepdim=True)):
+        rejected(runtime(other, torch.bfloat16), "route.layer_norm", "is missing", operators)
+
+    x, stat = torch.ones(1, 3, 8, dtype=torch.bfloat16), torch.ones(1, 3, 1)
+    forward = StandIn(torch.ops.aten.native_layer_norm.default, (x, stat, stat))
+    backward = StandIn(torch.ops.aten.native_layer_norm_backward.default, (x, None, None))
+    with strict_environment(), record_routes() as recorder:
+        recorder.__torch_dispatch__(forward, (), (x, [8], None, None, 1e-6))
+        args = (x, x, [8], stat, stat, None, None, [True, False, False])
+        recorder.__torch_dispatch__(backward, (), args)
+    check_strict_run(manifest(on_approved_gpu(recorder.runtime(**DECLARED))), operators)
 
 
 def test_batch_size_is_observed():
@@ -788,6 +836,7 @@ def test_probe_records_routes_and_repeats(tmp_path):
     for name, shape in (("video", (1, 6144, 4096)), ("audio", (1, 126, 2048))):
         assert shapes[f"{name}_rms_norm.output"] == shapes[f"{name}_rms_norm.gradient0"] == shape
         assert shapes[f"{name}_rms_norm.gradient1"] == shape[-1:]
+        assert all(shapes[f"{name}_layer_norm.{x}"] == shape for x in ("output", "gradient0"))
 
 
 @needs_approved_gpu
