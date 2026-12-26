@@ -100,7 +100,8 @@ class NativeLogpOp:
         )
         if output.is_contiguous():
             output.reshape(-1)[indices] = values
-        elif indices.numel():
+        elif indices.numel() or values.requires_grad:
+            # An empty write still connects logits to the output for a zero gradient.
             # ``reshape`` may allocate for a strided output view. Convert the
             # logical flat rows back to coordinates so the caller's storage is
             # updated in place.
