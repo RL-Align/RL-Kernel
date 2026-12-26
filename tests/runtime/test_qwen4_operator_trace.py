@@ -14,6 +14,7 @@ from rl_engine.models.qwen4.trace_topology import (
     MTP_NUM_LAYERS,
     PLE_LAYER_IDS,
     VIT_NUM_LAYERS,
+    validate_layer_site,
 )
 from rl_engine.runtime.provenance.qwen4_trace import (
     HEADER_ANNOTATION_FIELDS,
@@ -55,6 +56,13 @@ HEADER = RuntimeProvenance(
     weight_version=7,
     num_layers=40,
 )
+_STATE_FIELD_BY_OP = {
+    "gdn_scan": "gdn_state_hash",
+    "ple_conv": "ple_conv_state_hash",
+    "qsa_block_select": "qsa_selected_block_hash",
+    "qsa_kv_fp4": "kv_fp4_scale_hash",
+    "moe_router": "route_replay_hash",
+}
 
 
 def row(layer, kind, sublayer, **overrides):
@@ -81,144 +89,45 @@ def row(layer, kind, sublayer, **overrides):
 
 
 def backbone(count, *, request_id="req_0", logical_position=0):
+    pos_kw = dict(request_id=request_id, logical_position=logical_position)
     rows = [
-        row(
-            0,
-            "embedding",
-            "token_embedding",
-            request_id=request_id,
-            logical_position=logical_position,
-        ),
-        row(
-            0,
-            "embedding",
-            "hc_expand",
-            hc_stream=0,
-            request_id=request_id,
-            logical_position=logical_position,
-        ),
+        row(0, "embedding", "token_embedding", **pos_kw),
+        row(0, "embedding", "hc_expand", hc_stream=0, **pos_kw),
     ]
     for layer in range(count):
+        if layer in PLE_LAYER_IDS:
+            rows.append(row(layer, "ple", "ple_conv", ple_conv_state_hash=DIGEST, **pos_kw))
         kind = "qsa" if layer % 4 == 3 else "gdn"
-        rows.append(
-            row(layer, kind, "hc_combine", request_id=request_id, logical_position=logical_position)
-        )
-        if layer == 2:
-            rows.append(
-                row(
-                    layer,
-                    "ple",
-                    "ple_conv",
-                    ple_conv_state_hash=DIGEST,
-                    request_id=request_id,
-                    logical_position=logical_position,
-                )
-            )
+        rows.append(row(layer, kind, "hc_combine", **pos_kw))
         if kind == "qsa":
             rows.extend(
                 [
-                    row(
-                        layer,
-                        kind,
-                        "qsa_block_select",
-                        qsa_selected_block_hash=DIGEST,
-                        request_id=request_id,
-                        logical_position=logical_position,
-                    ),
-                    row(
-                        layer,
-                        kind,
-                        "qsa_kv_fp4",
-                        kv_fp4_scale_hash=DIGEST,
-                        request_id=request_id,
-                        logical_position=logical_position,
-                    ),
-                    row(
-                        layer,
-                        kind,
-                        "qsa_out_proj",
-                        request_id=request_id,
-                        logical_position=logical_position,
-                    ),
+                    row(layer, kind, "qsa_block_select", qsa_selected_block_hash=DIGEST, **pos_kw),
+                    row(layer, kind, "qsa_kv_fp4", kv_fp4_scale_hash=DIGEST, **pos_kw),
+                    row(layer, kind, "qsa_out_proj", **pos_kw),
                 ]
             )
         else:
             rows.extend(
                 [
-                    row(
-                        layer,
-                        kind,
-                        "gdn_scan",
-                        gdn_state_hash=DIGEST,
-                        request_id=request_id,
-                        logical_position=logical_position,
-                    ),
-                    row(
-                        layer,
-                        kind,
-                        "gdn_out_norm",
-                        request_id=request_id,
-                        logical_position=logical_position,
-                    ),
-                    row(
-                        layer,
-                        kind,
-                        "gdn_out_proj",
-                        request_id=request_id,
-                        logical_position=logical_position,
-                    ),
+                    row(layer, kind, "gdn_scan", gdn_state_hash=DIGEST, **pos_kw),
+                    row(layer, kind, "gdn_out_norm", **pos_kw),
+                    row(layer, kind, "gdn_out_proj", **pos_kw),
                 ]
             )
         rows.extend(
             [
-                row(
-                    layer,
-                    kind,
-                    "moe_router",
-                    route_replay_hash=DIGEST,
-                    request_id=request_id,
-                    logical_position=logical_position,
-                ),
-                row(
-                    layer,
-                    kind,
-                    "moe_shared_expert",
-                    request_id=request_id,
-                    logical_position=logical_position,
-                ),
+                row(layer, kind, "moe_router", route_replay_hash=DIGEST, **pos_kw),
+                row(layer, kind, "moe_shared_expert", **pos_kw),
             ]
         )
+    terminal = count - 1
     rows.extend(
         [
-            row(
-                count - 1,
-                "output",
-                "hc_reduce",
-                hc_stream=0,
-                request_id=request_id,
-                logical_position=logical_position,
-            ),
-            row(
-                count - 1,
-                "output",
-                "final_rms_norm",
-                request_id=request_id,
-                logical_position=logical_position,
-            ),
-            row(
-                count - 1,
-                "output",
-                "lm_head",
-                request_id=request_id,
-                logical_position=logical_position,
-            ),
-            row(
-                count - 1,
-                "output",
-                "selected_token_logprob",
-                request_id=request_id,
-                logical_position=logical_position,
-            ),
+            row(terminal, "output", "hc_reduce", hc_stream=0, **pos_kw),
+            row(terminal, "output", "final_rms_norm", **pos_kw),
+            row(terminal, "output", "lm_head", **pos_kw),
+            row(terminal, "output", "selected_token_logprob", **pos_kw),
         ]
     )
     return OperatorTrace(replace(HEADER, num_layers=count), tuple(rows))
@@ -227,9 +136,24 @@ def backbone(count, *, request_id="req_0", logical_position=0):
 def test_topology_derived_from_qwen4_spec():
     assert FULL_NUM_LAYERS == OFFICIAL_FINGERPRINT["num_hidden_layers"] == 40
     assert HC_STREAM_COUNT == OFFICIAL_FINGERPRINT["hc_count"] == 4
-    assert PLE_LAYER_IDS == tuple(OFFICIAL_FINGERPRINT["ple_layer_ids"]) == (2,)
+    # Checkpoint fingerprint keeps 1-based [2], while trace topology uses 0-based (1,).
+    assert OFFICIAL_FINGERPRINT["ple_layer_ids"] == [2]
+    assert PLE_LAYER_IDS == tuple(i - 1 for i in OFFICIAL_FINGERPRINT["ple_layer_ids"]) == (1,)
     assert MTP_NUM_LAYERS == MTP_PROFILE["num_hidden_layers"] == 1
     assert VIT_NUM_LAYERS == VISION_PROFILE["depth"] == 27
+
+
+def test_ple_zero_based_layer_indexing_matches_vllm_and_veomni():
+    for depth in (4, 40):
+        validate_layer_site(1, LayerType.PLE, OpName.PLE_CONV, None, num_layers=depth)
+        with pytest.raises(ValueError, match=r"PLE requires layer_id in \(1,\)"):
+            validate_layer_site(2, LayerType.PLE, OpName.PLE_CONV, None, num_layers=depth)
+    ple_rec = row(1, "ple", "ple_conv", tensor_role="ple", ple_conv_state_hash=DIGEST)
+    gdn_rec = row(1, "gdn", "gdn_scan", gdn_state_hash=DIGEST)
+    moe_rec = row(1, "gdn", "moe_router", route_replay_hash=DIGEST)
+    trace = OperatorTrace(HEADER, (ple_rec, gdn_rec, moe_rec))
+    assert {r.layer_id for r in trace.records} == {1}
+    assert_strict_provenance(trace)
 
 
 def test_header_field_partition_is_complete_and_disjoint():
@@ -245,6 +169,7 @@ def test_ordered_backbone(count):
     trace = backbone(count)
     assert sum(r.sublayer == "gdn_scan" for r in trace.records) == count * 3 // 4
     assert sum(r.sublayer == "qsa_block_select" for r in trace.records) == count // 4
+    assert [r.layer_id for r in trace.records if r.layer_type == "ple"] == [1]
     assert_strict_provenance(trace)
     result = compare_traces(trace, OperatorTrace.from_json(trace.to_json()))
     assert result.aligned and not result.has_drift and not result.has_policy_violation
@@ -255,7 +180,8 @@ def test_ordered_backbone(count):
     [
         (0, "qsa", "qsa_qkv"),
         (3, "gdn", "gdn_scan"),
-        (1, "ple", "ple_proj"),
+        (0, "ple", "ple_proj"),
+        (2, "ple", "ple_proj"),
         (True, "gdn", "hc_norm"),
         (40, "gdn", "hc_norm"),
         (-1, "qsa", "hc_norm"),
@@ -288,7 +214,7 @@ def test_num_layers_enforces_terminal_output_and_bounds():
     assert valid_4_qsa_terminal.records[0].op_name is OpName.LM_HEAD
 
 
-def test_trace_site_three_arg_ergonomics_and_stack_disambiguation():
+def test_trace_site_three_arg_ergonomics_and_fail_closed_validation():
     qsa_rec = row(3, "qsa", "qsa_out_proj")
     assert TraceSite(3, OpName.QSA_OUT_PROJ, TensorRole.OUTPUT) == qsa_rec.site
     assert TraceSite(3, "qsa_out_proj", "output") == qsa_rec.site
@@ -297,6 +223,16 @@ def test_trace_site_three_arg_ergonomics_and_stack_disambiguation():
     assert TraceSite(0, OpName.MOE_ROUTER, TensorRole.OUTPUT) == gdn_moe.site
     assert TraceSite(0, OpName.MOE_ROUTER, TensorRole.OUTPUT, LayerType.MTP) == mtp_moe.site
     assert gdn_moe.site != mtp_moe.site
+
+    for bad_args in (
+        (-1, "moe_router", "output"),
+        (0, "gdn_scan", "output", "vit"),
+        (2, "ple_conv", "ple"),
+        (0, "gdn_proj", "output", "gdn", 0),
+        (0, OpName.GDN_OUT_PROJ, LayerType.GDN, TensorRole.GDN),
+    ):
+        with pytest.raises(ValueError):
+            TraceSite(*bad_args)
 
 
 @pytest.mark.parametrize("bad_num_layers", [0, 8, 39, True, "40"])
@@ -331,6 +267,7 @@ def test_invalid_stream(stream):
 
 def test_stream_only_on_hc():
     assert replace(row(0, "gdn", "hc_norm"), hc_stream=3).hc_stream == 3
+    assert replace(row(0, "gdn", "moe_hc_norm"), hc_stream=2).hc_stream == 2
     with pytest.raises(ValueError, match="hc_stream"):
         replace(row(0, "gdn", "gdn_proj"), hc_stream=0)
 
@@ -367,7 +304,7 @@ def test_site_distinguishes_gdn_vs_mtp_moe_and_hc_streams():
         (0, "gdn", "gdn_conv", {"qsa_selected_block_hash": DIGEST}, "qsa_selected_block_hash"),
         (3, "qsa", "qsa_qkv", {"gdn_state_hash": DIGEST}, "gdn_state_hash"),
         (3, "qsa", "qsa_indexer", {"ple_conv_state_hash": DIGEST}, "ple_conv_state_hash"),
-        (2, "ple", "ple_conv", {}, "ple_conv_state_hash"),
+        (1, "ple", "ple_conv", {}, "ple_conv_state_hash"),
         (0, "gdn", "gdn_scan", {}, "gdn_state_hash"),
         (3, "qsa", "qsa_block_select", {}, "qsa_selected_block_hash"),
         (3, "qsa", "qsa_kv_fp4", {}, "kv_fp4_scale_hash"),
@@ -383,13 +320,11 @@ def test_qsa_layer_wide_state_coverage_and_order_independence():
     kv = row(3, "qsa", "qsa_kv_fp4", kv_fp4_scale_hash=DIGEST)
     sel = row(3, "qsa", "qsa_block_select", qsa_selected_block_hash=DIGEST)
     proj = row(3, "qsa", "qsa_out_proj")
-    # qsa_kv_fp4 executed BEFORE qsa_block_select is valid and aligns with the reverse order.
     kv_first = OperatorTrace(replace(HEADER, num_layers=4), (kv, sel, proj))
     sel_first = OperatorTrace(replace(HEADER, num_layers=4), (sel, kv, proj))
     assert_strict_provenance(kv_first)
     assert compare_traces(kv_first, sel_first, strict=True).aligned
 
-    # Missing kv_fp4_scale_hash across the QSA layer fails strict mode.
     incomplete = OperatorTrace(replace(HEADER, num_layers=4), (sel, proj))
     with pytest.raises(ValueError, match="kv_fp4_scale_hash"):
         assert_strict_provenance(incomplete)
@@ -401,25 +336,16 @@ def test_qsa_layer_wide_state_coverage_and_order_independence():
 
 
 def test_chunk_boundary_state_coverage_across_positions_in_layer():
-    # Per-token gdn_out_proj at pos=0..3 with gdn_scan state hash emitted once at chunk end pos=3.
     hdr = replace(HEADER, num_layers=4)
     chunk_rows = tuple(
         row(0, "gdn", "gdn_out_proj", request_id="req_A", logical_position=p) for p in range(4)
     ) + (
-        row(
-            0,
-            "gdn",
-            "gdn_scan",
-            request_id="req_A",
-            logical_position=3,
-            gdn_state_hash=DIGEST,
-        ),
+        row(0, "gdn", "gdn_scan", request_id="req_A", logical_position=3, gdn_state_hash=DIGEST),
     )
     chunk_trace = OperatorTrace(hdr, chunk_rows)
     assert_strict_provenance(chunk_trace)
     assert compare_traces(chunk_trace, chunk_trace, strict=True).aligned
 
-    # If the entire layer for req_A has NO gdn_state_hash at any position, strict rejects it.
     no_state = OperatorTrace(hdr, chunk_rows[:-1])
     with pytest.raises(ValueError, match="gdn_state_hash"):
         assert_strict_provenance(no_state)
@@ -441,13 +367,25 @@ def test_hash_logical_values(dtype):
     assert hash_tensor(view) != hash_tensor(view.flatten())
 
 
-def test_hash_tensor_exact_framing_prefix():
-    digest = hash_tensor(torch.tensor([1.0], dtype=torch.float32))
-    assert digest.startswith("edc1ca1031a4")
+def test_hash_tensor_exact_framing_prefix_and_numpy_free_fallback(monkeypatch):
+    one = torch.tensor([1.0], dtype=torch.float32)
+    offset_slice = torch.arange(10, dtype=torch.bfloat16)[2:]
+    empty = torch.empty(0, dtype=torch.float32)
+    expected_one = hash_tensor(one)
+    expected_slice = hash_tensor(offset_slice)
+    expected_empty = hash_tensor(empty)
+    assert expected_one.startswith("edc1ca1031a4")
+
+    def _no_numpy(_self):
+        raise RuntimeError("Numpy is not available")
+
+    monkeypatch.setattr(torch.Tensor, "numpy", _no_numpy)
+    assert hash_tensor(one) == expected_one
+    assert hash_tensor(offset_slice) == expected_slice
+    assert hash_tensor(empty) == expected_empty
 
 
 def test_canonical_row_token_rows_and_shard_combine():
-    # Train [B=2, T=4, H=6] with right padding vs ragged rollout [5, 6].
     train_tensor = torch.arange(2 * 4 * 6, dtype=torch.bfloat16).reshape(2, 4, 6)
     active_mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.int64)
     rollout_ragged = torch.cat([train_tensor[0, :3], train_tensor[1, :2]], dim=0)
@@ -459,7 +397,6 @@ def test_canonical_row_token_rows_and_shard_combine():
         train_tensor[0, 0], contract_dtype="bfloat16", logical_shape=(6,)
     )
 
-    # Multi-dim per-token rows [B, T, heads, head_dim] vs [T, heads, head_dim].
     heads_4d = torch.arange(2 * 3 * 2 * 4, dtype=torch.float32).reshape(2, 3, 2, 4)
     mask_2d = torch.tensor([[True, True, False], [True, False, False]])
     heads_ragged = torch.cat([heads_4d[0, :2], heads_4d[1, :1]], dim=0)
@@ -467,13 +404,11 @@ def test_canonical_row_token_rows_and_shard_combine():
         heads_4d, contract_dtype="float32", active_mask=mask_2d, row_ndim=2
     ) == hash_token_rows(heads_ragged, contract_dtype="float32", row_ndim=2)
 
-    # Never silently cast contract_dtype.
     with pytest.raises(ValueError, match="contract_dtype"):
         hash_canonical_row(train_tensor[0, 0], contract_dtype="float32")
     with pytest.raises(ValueError, match="contract_dtype"):
         hash_token_rows(train_tensor, contract_dtype="float32")
 
-    # Fixed-order shard hash combining.
     h0 = hash_tensor(torch.tensor([1.0]))
     h1 = hash_tensor(torch.tensor([2.0]))
     assert combine_shard_hashes([h0, h1], axis="tp", num_shards=2) != combine_shard_hashes(
@@ -484,8 +419,6 @@ def test_canonical_row_token_rows_and_shard_combine():
 
 
 def test_tp_sharded_gather_and_hf_head_order_equivalence():
-    # Train: [B=2, num_heads=8, T=4, head_dim=16] (head_first=True) with right padding.
-    # Rollout (TP=4): 4 shards of [T_active=5, num_heads//4=2, head_dim=16] in HF head order.
     torch.manual_seed(7)
     train_bhtd = torch.randn(2, 8, 4, 16, dtype=torch.bfloat16)
     mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.bool)
@@ -493,16 +426,41 @@ def test_tp_sharded_gather_and_hf_head_order_equivalence():
         train_bhtd, contract_dtype="bfloat16", active_mask=mask, row_ndim=2, head_first=True
     )
 
-    hf_bthd = train_bhtd.transpose(1, 2).contiguous()
-    rollout_ragged = torch.cat([hf_bthd[0, :3], hf_bthd[1, :2]], dim=0)  # [5, 8, 16]
-    tp_shards = list(torch.chunk(rollout_ragged, 4, dim=1))  # 4 x [5, 2, 16]
-    rollout_hashes = gather_and_hash_token_rows(
-        tp_shards, shard_dim=-2, contract_dtype="bfloat16", row_ndim=2
+    # head_first=True TP shards ([B, H_local, T, D]) default shard_dim to -3 (num_heads),
+    # while still accepting explicit shard_dim=-1 for head_dim sharding.
+    bhtd_head_shards = list(torch.chunk(train_bhtd, 4, dim=1))
+    assert (
+        gather_and_hash_token_rows(
+            bhtd_head_shards,
+            contract_dtype="bfloat16",
+            active_mask=mask,
+            row_ndim=2,
+            head_first=True,
+        )
+        == train_hashes
     )
+    bhtd_dim_shards = list(torch.chunk(train_bhtd, 2, dim=-1))
+    assert (
+        gather_and_hash_token_rows(
+            bhtd_dim_shards,
+            shard_dim=-1,
+            contract_dtype="bfloat16",
+            active_mask=mask,
+            row_ndim=2,
+            head_first=True,
+        )
+        == train_hashes
+    )
+    with pytest.raises(ValueError, match="head_first"):
+        gather_and_hash_token_rows(bhtd_head_shards, row_ndim=2, head_first=1)
+
+    hf_bthd = train_bhtd.transpose(1, 2).contiguous()
+    rollout_ragged = torch.cat([hf_bthd[0, :3], hf_bthd[1, :2]], dim=0)
+    tp_shards = list(torch.chunk(rollout_ragged, 4, dim=1))
+    rollout_hashes = gather_and_hash_token_rows(tp_shards, contract_dtype="bfloat16", row_ndim=2)
     assert len(train_hashes) == 5
     assert train_hashes == rollout_hashes
 
-    # Flipping 1 bit in shard 2 at active token 3 alters ONLY token 3's hash.
     mutated = [s.clone() for s in tp_shards]
     v = mutated[2][3, 1, 5]
     mutated[2][3, 1, 5] = torch.nextafter(v, v + torch.tensor(1.0, dtype=torch.bfloat16))
@@ -511,7 +469,6 @@ def test_tp_sharded_gather_and_hf_head_order_equivalence():
     )
     assert [i for i, (a, b) in enumerate(zip(train_hashes, mutated_hashes)) if a != b] == [3]
 
-    # Hidden-dim TP sharding: [B, T, H] vs 4 x [T_active, H//4] with shard_dim=-1.
     hidden_train = torch.randn(2, 4, 16, dtype=torch.float32)
     hidden_ragged = torch.cat([hidden_train[0, :3], hidden_train[1, :2]], dim=0)
     hidden_shards = list(torch.chunk(hidden_ragged, 4, dim=-1))
@@ -555,7 +512,6 @@ def test_strict_gate_reports_each_violation():
 
 
 def test_strict_compare_intercepts_identical_fallback_and_disallowed_backend():
-    # @Flink-ddd: identical traces with fallback_used=True must fail strict compare_traces.
     clean = backbone(4)
     fb_rows = tuple(
         replace(r, fallback_used=True) if idx == 0 else r for idx, r in enumerate(clean.records)
@@ -569,7 +525,6 @@ def test_strict_compare_intercepts_identical_fallback_and_disallowed_backend():
     assert {v.side for v in strict_res.policy_violations} == {"train", "rollout"}
     assert compare_traces(fb_trace, fb_trace, strict=False).aligned
 
-    # Identical traces with concrete backend substitution must fail strict compare_traces.
     sub_rows = tuple(
         replace(r, requested_backend="cuda", actual_backend="triton") if idx == 0 else r
         for idx, r in enumerate(clean.records)
@@ -581,7 +536,6 @@ def test_strict_compare_intercepts_identical_fallback_and_disallowed_backend():
     assert sub_res.has_policy_violation
     assert all(v.code == "backend_substitution" for v in sub_res.policy_violations)
 
-    # requested_backend="auto" with actual_backend="pytorch_eager" rejected by allowlist.
     auto_rows = tuple(
         replace(r, requested_backend="auto", actual_backend="pytorch_eager") if idx == 0 else r
         for idx, r in enumerate(clean.records)
@@ -597,8 +551,25 @@ def test_strict_compare_intercepts_identical_fallback_and_disallowed_backend():
     assert allow_res.has_policy_violation
     assert all(v.code == "backend_not_allowed" for v in allow_res.policy_violations)
 
-    # Bare string in allowed_backends (top-level or per-op mapping value) fails closed.
-    for bad_allowlist in ("cuda", {"gdn_scan": "cuda"}, {"gdn_scan": b"cuda"}, {"*": [""]}):
+    # Partial Mapping without '*' fails closed on uncovered ops instead of failing open.
+    partial_res = compare_traces(clean, clean, strict=True, allowed_backends={"gdn_scan": {"cuda"}})
+    assert not partial_res.aligned and partial_res.has_policy_violation
+    assert all(v.code == "backend_not_allowed" for v in partial_res.policy_violations)
+
+    for bad_allowlist in (
+        "cuda",
+        set(),
+        {},
+        {"gdn_scan": "cuda"},
+        {"gdn_scan": b"cuda"},
+        {"*": {"cuda"}, "qsa": "cuda"},
+        {"*": {"cuda"}, "gdn_typo": {"cuda"}},
+        {"*": {"cuda"}, "default": {"triton"}},
+        {"*": {"cuda": False}},
+        {TensorRole.OUTPUT: {"cuda"}},
+        {"*": [""]},
+        {"*": set()},
+    ):
         with pytest.raises(ValueError, match="allowed_backends"):
             compare_traces(clean, clean, strict=True, allowed_backends=bad_allowlist)
     assert compare_traces(
@@ -627,6 +598,22 @@ def test_simultaneous_drift_and_policy_violation_reported_together():
         "backend_substitution",
         "backend_not_allowed",
     }
+
+
+def _layer_site_plan(layer: int, *, qsa_kv_first: bool) -> list[tuple[str, str]]:
+    sites: list[tuple[str, str]] = []
+    if layer in PLE_LAYER_IDS:
+        sites.append(("ple", "ple_conv"))
+    if layer % 4 == 3:
+        qsa_ops = (
+            ("qsa_kv_fp4", "qsa_block_select", "qsa_out_proj", "moe_router")
+            if qsa_kv_first
+            else ("qsa_block_select", "qsa_kv_fp4", "qsa_out_proj", "moe_router")
+        )
+        sites.extend(("qsa", op) for op in qsa_ops)
+    else:
+        sites.extend(("gdn", op) for op in ("gdn_scan", "gdn_out_proj", "moe_router"))
+    return sites
 
 
 def _build_heterogeneous_pair(num_layers: int, *, flip_target: tuple[str, int, int, str] | None):
@@ -668,15 +655,9 @@ def _build_heterogeneous_pair(num_layers: int, *, flip_target: tuple[str, int, i
         topology=Topology(fsdp=1, ep=1, sp=1, ple_parallel=1, tp=4),
     )
 
-    # Pre-generate deterministic [B, T, H] activations per (layer, op) for train & rollout.
     site_tensors: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
     for layer in range(num_layers):
-        ops = (
-            ("qsa_block_select", "qsa_kv_fp4", "qsa_out_proj", "moe_router")
-            if layer % 4 == 3
-            else ("gdn_scan", "gdn_out_proj", "moe_router")
-        )
-        for op in ops:
+        for _, op in _layer_site_plan(layer, qsa_kv_first=False):
             base = torch.randn(2, max_t, hidden, dtype=torch.float32)
             roll = base.clone()
             if flip_target is not None:
@@ -687,94 +668,68 @@ def _build_heterogeneous_pair(num_layers: int, *, flip_target: tuple[str, int, i
                     roll[b_idx, t_pos, 3] = torch.nextafter(val, val + 1)
             site_tensors[(layer, op)] = (base, roll)
 
-    # Train emits in layer-major order with active_mask dropping padding tokens.
+    def make_record(layer: int, kind: str, op: str, req_id: str, pos: int, digest: str, **exec_kw):
+        state_field = _STATE_FIELD_BY_OP.get(op)
+        states = {state_field: DIGEST} if state_field is not None else {}
+        return row(
+            layer,
+            kind,
+            op,
+            requested_backend="auto",
+            tensor_hash=digest,
+            request_id=req_id,
+            logical_position=pos,
+            **exec_kw,
+            **states,
+        )
+
     train_rows: list[OperatorTraceRecord] = []
     for layer in range(num_layers):
-        kind = "qsa" if layer % 4 == 3 else "gdn"
-        ops = (
-            ("qsa_block_select", "qsa_kv_fp4", "qsa_out_proj", "moe_router")
-            if kind == "qsa"
-            else ("gdn_scan", "gdn_out_proj", "moe_router")
-        )
-        for op in ops:
+        for kind, op in _layer_site_plan(layer, qsa_kv_first=False):
             t_tensor, _ = site_tensors[(layer, op)]
             hashes = hash_token_rows(t_tensor, contract_dtype="float32", active_mask=active_mask)
             for (req_id, pos), digest in zip(token_coords, hashes):
-                states = {}
-                if op == "gdn_scan":
-                    states["gdn_state_hash"] = DIGEST
-                elif op == "qsa_block_select":
-                    states["qsa_selected_block_hash"] = DIGEST
-                elif op == "qsa_kv_fp4":
-                    states["kv_fp4_scale_hash"] = DIGEST
-                elif op == "moe_router":
-                    states["route_replay_hash"] = DIGEST
                 train_rows.append(
-                    row(
+                    make_record(
                         layer,
                         kind,
                         op,
-                        requested_backend="auto",
+                        req_id,
+                        pos,
+                        digest,
                         actual_backend="triton",
                         kernel_id=f"veomni.{op}.chunked",
                         schedule_id="train_chunk64",
                         split_policy="fsdp_chunked",
-                        tensor_hash=digest,
-                        request_id=req_id,
-                        logical_position=pos,
-                        **states,
                     )
                 )
 
-    # Rollout emits chunked prefill (pos 0..1 across all layers) then token-major decode
-    # (one token at a time across all layers), reversed request order, and qsa_kv_fp4 BEFORE
-    # qsa_block_select!
     rollout_rows: list[OperatorTraceRecord] = []
 
     def emit_rollout_slice(req_id: str, positions: list[int], layer: int) -> None:
         b_idx = 0 if req_id == "req_A" else 1
-        kind = "qsa" if layer % 4 == 3 else "gdn"
-        ops = (
-            ("qsa_kv_fp4", "qsa_block_select", "qsa_out_proj", "moe_router")
-            if kind == "qsa"
-            else ("gdn_scan", "gdn_out_proj", "moe_router")
-        )
-        for op in ops:
+        for kind, op in _layer_site_plan(layer, qsa_kv_first=True):
             _, r_tensor = site_tensors[(layer, op)]
-            ragged = r_tensor[b_idx, positions, :]
-            hashes = hash_token_rows(ragged, contract_dtype="float32")
+            hashes = hash_token_rows(r_tensor[b_idx, positions, :], contract_dtype="float32")
             for pos, digest in zip(positions, hashes):
-                states = {}
-                if op == "gdn_scan":
-                    states["gdn_state_hash"] = DIGEST
-                elif op == "qsa_block_select":
-                    states["qsa_selected_block_hash"] = DIGEST
-                elif op == "qsa_kv_fp4":
-                    states["kv_fp4_scale_hash"] = DIGEST
-                elif op == "moe_router":
-                    states["route_replay_hash"] = DIGEST
                 rollout_rows.append(
-                    row(
+                    make_record(
                         layer,
                         kind,
                         op,
-                        requested_backend="auto",
+                        req_id,
+                        pos,
+                        digest,
                         actual_backend="cuda",
                         kernel_id=f"vllm.{op}.paged",
                         schedule_id="decode_step",
                         split_policy="vllm_paged",
-                        tensor_hash=digest,
-                        request_id=req_id,
-                        logical_position=pos,
-                        **states,
                     )
                 )
 
-    # Prefill prompt tokens [0, 1] layer-by-layer (req_B first, then req_A).
     for layer in range(num_layers):
         emit_rollout_slice("req_B", [0, 1], layer)
         emit_rollout_slice("req_A", [0, 1], layer)
-    # Decode remaining tokens of req_A one token at a time through all layers.
     for decode_pos in (2, 3):
         for layer in range(num_layers):
             emit_rollout_slice("req_A", [decode_pos], layer)
@@ -819,18 +774,21 @@ def test_heterogeneous_one_bit_negative_control_pinpoints_exact_site():
     )
 
 
-def test_causal_order_beats_alphabetical_and_visit_order():
-    # Alphabetically gdn_conv < gdn_proj and moe_combine < moe_router, but causally reversed.
+def test_causal_order_beats_alphabetical_visit_and_post_attn_hc_inversion():
     base_rows = (
+        row(0, "gdn", "hc_combine", tensor_role="output"),
         row(0, "gdn", "gdn_conv"),
         row(0, "gdn", "gdn_proj"),
         row(0, "gdn", "gdn_scan", gdn_state_hash=DIGEST),
+        row(0, "gdn", "gdn_out_proj", tensor_role="gdn"),
+        # PR #1121 / #1272 post-attention (pre-MoE) HC combine & injection:
+        row(0, "gdn", "hc_combine", tensor_role="hc_hidden"),
+        row(0, "gdn", "hc_lowrank_mix", tensor_role="hc_injection"),
         row(0, "gdn", "moe_combine"),
         row(0, "gdn", "moe_router", route_replay_hash=DIGEST),
     )
     hdr = replace(HEADER, num_layers=4)
     train = OperatorTrace(hdr, base_rows)
-    # Drift both gdn_conv and gdn_proj (and reverse rollout record order).
     drifted = tuple(
         replace(r, tensor_hash="c" * 64) if r.sublayer in ("gdn_conv", "gdn_proj") else r
         for r in reversed(base_rows)
@@ -839,7 +797,20 @@ def test_causal_order_beats_alphabetical_and_visit_order():
     assert res.first_drift_key is not None
     assert res.first_drift_key[2].op_name is OpName.GDN_PROJ
 
-    # Drift both moe_combine and moe_router -> causal order picks moe_router first.
+    # Drifting gdn_out_proj AND downstream post-attention hc_combine(hc_hidden)
+    # must pinpoint gdn_out_proj first, never the downstream pre-MoE hc_combine.
+    drifted_post_attn = tuple(
+        (
+            replace(r, tensor_hash="e" * 64)
+            if (r.sublayer == "gdn_out_proj" or r.tensor_role in ("hc_hidden", "hc_injection"))
+            else r
+        )
+        for r in reversed(base_rows)
+    )
+    res_post = compare_traces(train, OperatorTrace(hdr, drifted_post_attn), strict=True)
+    assert res_post.first_drift_key is not None
+    assert res_post.first_drift_key[2].op_name is OpName.GDN_OUT_PROJ
+
     drifted_moe = tuple(
         replace(r, tensor_hash="d" * 64) if r.sublayer in ("moe_combine", "moe_router") else r
         for r in reversed(base_rows)
@@ -847,6 +818,26 @@ def test_causal_order_beats_alphabetical_and_visit_order():
     res_moe = compare_traces(train, OperatorTrace(hdr, drifted_moe), strict=True)
     assert res_moe.first_drift_key is not None
     assert res_moe.first_drift_key[2].op_name is OpName.MOE_ROUTER
+
+    # Tie-break between remapped hc_combine(hc_hidden) and explicit moe_hc_combine(hc_hidden)
+    # must be injective and independent of record visit order.
+    hc_alias = row(0, "gdn", "hc_combine", tensor_role="hc_hidden")
+    hc_explicit = row(0, "gdn", "moe_hc_combine", tensor_role="hc_hidden")
+    drifted_pair = (
+        replace(hc_alias, tensor_hash="f" * 64),
+        replace(hc_explicit, tensor_hash="f" * 64),
+    )
+    fwd_cmp = compare_traces(
+        OperatorTrace(hdr, (hc_alias, hc_explicit, base_rows[3])),
+        OperatorTrace(hdr, (*drifted_pair, base_rows[3])),
+        strict=True,
+    )
+    rev_cmp = compare_traces(
+        OperatorTrace(hdr, (hc_explicit, hc_alias, base_rows[3])),
+        OperatorTrace(hdr, (*reversed(drifted_pair), base_rows[3])),
+        strict=True,
+    )
+    assert fwd_cmp.first_drift_key == rev_cmp.first_drift_key == hc_alias.alignment_key
 
 
 @pytest.mark.parametrize(
@@ -875,11 +866,9 @@ def test_first_drift(stage, field_name):
 
 def test_order_length_and_header_contract_vs_annotation():
     trace = backbone(4)
-    # Reordering records does not trigger drift.
     reordered = replace(trace, records=tuple(reversed(trace.records)))
     assert compare_traces(trace, reordered, strict=True).aligned
 
-    # Dropping a record flags missing_in_rollout at the exact dropped alignment_key.
     short = replace(trace, records=trace.records[:-1])
     short_res = compare_traces(trace, short, strict=True)
     assert not short_res.aligned and short_res.has_drift
@@ -887,7 +876,6 @@ def test_order_length_and_header_contract_vs_annotation():
     assert short_res.first_drift_key == trace.records[-1].alignment_key
     assert short_res.differences == ("missing_in_rollout",)
 
-    # Header contract drift (dtype, weight_version int vs int, int vs str).
     changed = replace(trace, header=replace(trace.header, gdn_state_dtype="bfloat16"))
     assert compare_traces(trace, changed).differences == ("header.gdn_state_dtype",)
 
@@ -897,8 +885,6 @@ def test_order_length_and_header_contract_vs_annotation():
     wv_type_diff = replace(trace, header=replace(trace.header, weight_version="7"))
     assert compare_traces(trace, wv_type_diff).differences == ("header.weight_version",)
 
-    # Header annotation differences (accumulator_dtype, topology, schedule, split_policy,
-    # ple_placement) do NOT trigger drift.
     diff_env = replace(
         trace,
         header=replace(
@@ -921,8 +907,7 @@ def test_order_length_and_header_contract_vs_annotation():
     }
 
 
-def test_cross_pr_1136_and_1121_compatibility():
-    # PR #1136 LayerTraceRecord.from_mapping inspects asdict(record) flat keys and requires str.
+def test_cross_pr_1136_1121_and_1272_compatibility():
     rec = row(0, "gdn", "gdn_scan", gdn_state_hash=DIGEST)
     flat = asdict(rec)
     required_1136_keys = (
@@ -940,25 +925,31 @@ def test_cross_pr_1136_and_1121_compatibility():
         assert k in flat
     for str_k in ("layer_type", "sublayer", "tensor_role"):
         assert isinstance(flat[str_k], str) and flat[str_k].strip()
+    # Python 3.11+ str()/f-string must render raw string values, not EnumClass.MEMBER.
+    assert f"{flat['layer_type']}/{flat['sublayer']}/{flat['tensor_role']}" == (
+        "gdn/gdn_scan/output"
+    )
 
-    # PR #1121 emits 10 concrete tensor roles including shared + shared_gate under same sublayer.
-    roles_1121 = (
-        ("ple", "ple", "ple_conv", 2, {"ple_conv_state_hash": DIGEST}),
-        ("gdn", "gdn", "gdn_out_proj", 0, {}),
+    roles_1121_and_1272 = (
+        ("ple", "ple", "ple_conv", 1, {"ple_conv_state_hash": DIGEST}),
+        ("output", "gdn", "hc_combine", 1, {}),
+        ("gdn", "gdn", "gdn_out_proj", 1, {}),
+        ("hc_hidden", "gdn", "hc_combine", 1, {}),
+        ("hc_injection", "gdn", "hc_lowrank_mix", 1, {}),
+        ("output", "gdn", "moe_hc_combine", 1, {}),
+        ("output", "gdn", "moe_hc_lowrank_mix", 1, {}),
+        ("moe", "gdn", "moe_combine", 1, {}),
+        ("routed", "gdn", "moe_routed_experts", 1, {"route_replay_hash": DIGEST}),
+        ("shared", "gdn", "moe_shared_expert", 1, {}),
+        ("shared_gate", "gdn", "moe_shared_expert", 1, {}),
         ("qsa_blocks", "qsa", "qsa_block_select", 3, {"qsa_selected_block_hash": DIGEST}),
         ("qsa", "qsa", "qsa_out_proj", 3, {}),
-        ("hc_hidden", "gdn", "hc_combine", 0, {}),
-        ("hc_injection", "gdn", "hc_lowrank_mix", 0, {}),
-        ("moe", "gdn", "moe_combine", 0, {}),
-        ("routed", "gdn", "moe_routed_experts", 0, {"route_replay_hash": DIGEST}),
-        ("shared", "gdn", "moe_shared_expert", 0, {}),
-        ("shared_gate", "gdn", "moe_shared_expert", 0, {}),
     )
     recs = [
         row(layer_id, kind, sub, tensor_role=role, **states)
-        for role, kind, sub, layer_id, states in roles_1121
+        for role, kind, sub, layer_id, states in roles_1121_and_1272
     ]
-    assert len({r.alignment_key for r in recs}) == len(roles_1121)
+    assert len({r.alignment_key for r in recs}) == len(roles_1121_and_1272)
 
 
 def test_envelope_tampering():

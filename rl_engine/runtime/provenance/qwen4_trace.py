@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import re
 import sys
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from enum import Enum
 from hashlib import sha256
 from math import prod
 from typing import Any
@@ -15,18 +17,8 @@ from typing import Any
 import torch
 
 from rl_engine.models.qwen4.trace_topology import (
-    EMBEDDING,
     FULL_NUM_LAYERS,
-    GDN,
-    HC,
-    HC_STAGES,
     LAYER_REQUIRED_STATE_HASHES,
-    MOE,
-    OUTPUT,
-    PLE,
-    QSA,
-    SUBLAYERS,
-    SUPPORTED_NUM_LAYERS,
     LayerType,
     OpName,
     TensorRole,
@@ -82,6 +74,12 @@ RECORD_ANNOTATION_FIELDS: tuple[str, ...] = (
 )
 AUTO_BACKEND_REQUESTS: frozenset[str] = frozenset({"auto", "default"})
 DISALLOWED_ACTUAL_BACKENDS: frozenset[str] = frozenset({"fallback"})
+_WILDCARD_ALLOWLIST_KEYS: frozenset[str] = frozenset({"*", "default"})
+_VALID_ALLOWLIST_STR_KEYS: frozenset[str] = (
+    _WILDCARD_ALLOWLIST_KEYS
+    | frozenset(op.value for op in OpName)
+    | frozenset(kind.value for kind in LayerType)
+)
 
 AlignmentKey = tuple[str, int, TraceSite]
 BackendAllowlist = Collection[str] | Mapping[str | OpName | LayerType, Collection[str]] | None
@@ -150,9 +148,8 @@ def hash_tensor(tensor: torch.Tensor) -> str:
             )
         x = x.int_repr()
     x = x.resolve_conj().resolve_neg().contiguous().reshape(-1)
-    if x.numel() == 0:
-        raw = torch.empty(0, dtype=torch.uint8)
-    else:
+    digest = sha256(_json(metadata).encode() + b"\0")
+    if x.numel() != 0:
         # A one-element strided slice counts as contiguous even with a non-unit stride.
         if x.stride(0) != 1:
             x = x.clone(memory_format=torch.contiguous_format)
@@ -161,8 +158,11 @@ def hash_tensor(tensor: torch.Tensor) -> str:
             # Complex numbers store two adjacent real scalars, each with its own byte order.
             width = x.element_size() // (2 if x.is_complex() else 1)
             raw = raw.reshape(-1, width).flip([1]).reshape(-1)
-    digest = sha256(_json(metadata).encode() + b"\0")
-    digest.update(raw.numpy().tobytes())
+        try:
+            payload = raw.numpy().tobytes()
+        except RuntimeError:
+            payload = ctypes.string_at(raw.data_ptr(), raw.numel())
+        digest.update(payload)
     return digest.hexdigest()
 
 
@@ -241,24 +241,31 @@ def hash_token_rows(
 def gather_and_hash_token_rows(
     shards: Sequence[torch.Tensor],
     *,
-    shard_dim: int = -2,
+    shard_dim: int | None = None,
     contract_dtype: torch.dtype | str | None = None,
     active_mask: torch.Tensor | Sequence[Any] | None = None,
     row_ndim: int = 1,
     head_first: bool = False,
 ) -> list[str]:
-    """Gather TP/EP shards into unsharded logical layout and hash each active token row."""
+    """Gather TP/EP shards into unsharded logical layout and hash each active token row.
+
+    When ``shard_dim`` is omitted, defaults to ``-3`` (``num_heads``) for ``head_first=True``
+    and ``-2`` for ``head_first=False``.
+    """
     if isinstance(shards, torch.Tensor) or not isinstance(shards, Sequence) or not shards:
         raise ValueError("shards: expected a non-empty sequence of torch.Tensor shards")
-    if type(shard_dim) is not int:
+    if type(head_first) is not bool:
+        raise ValueError("head_first: expected a boolean")
+    resolved_dim = (-3 if head_first else -2) if shard_dim is None else shard_dim
+    if type(resolved_dim) is not int:
         raise ValueError("shard_dim: expected an integer")
     first = shards[0]
     if not isinstance(first, torch.Tensor):
         raise ValueError("shards[0]: expected a torch.Tensor")
     ndim = first.ndim
-    if not -ndim <= shard_dim < ndim:
-        raise ValueError(f"shard_dim {shard_dim} out of range for ndim={ndim}")
-    norm_dim = shard_dim if shard_dim >= 0 else ndim + shard_dim
+    if not -ndim <= resolved_dim < ndim:
+        raise ValueError(f"shard_dim {resolved_dim} out of range for ndim={ndim}")
+    norm_dim = resolved_dim if resolved_dim >= 0 else ndim + resolved_dim
     cpu_shards: list[torch.Tensor] = []
     for idx, shard in enumerate(shards):
         if not isinstance(shard, torch.Tensor):
@@ -365,14 +372,6 @@ class RuntimeProvenance:
         else:
             raise ValueError("weight_version: expected a non-negative int or non-empty str")
         validate_num_layers(self.num_layers)
-
-    @property
-    def contract(self) -> dict[str, Any]:
-        return {name: getattr(self, name) for name in HEADER_CONTRACT_FIELDS}
-
-    @property
-    def annotations(self) -> dict[str, Any]:
-        return {name: getattr(self, name) for name in HEADER_ANNOTATION_FIELDS}
 
 
 @dataclass(frozen=True)
@@ -564,36 +563,70 @@ class PolicyViolation:
 
 
 def _as_backend_set(values: Any) -> set[str]:
-    if isinstance(values, (str, bytes)) or not isinstance(values, Collection):
+    if isinstance(values, (str, bytes, Mapping)) or not isinstance(values, Collection):
         raise ValueError("allowed_backends entries must be collections of backend names")
     out: set[str] = set()
     for item in values:
         if not isinstance(item, str) or not item.strip():
             raise ValueError("allowed_backends entries must contain non-empty backend names")
         out.add(item)
+    if not out:
+        raise ValueError("allowed_backends entries must not be empty")
     return out
 
 
-def _resolve_allowed_backends(
+def _validate_allowed_backends(
     allowed_backends: BackendAllowlist,
+) -> set[str] | dict[str, set[str]] | None:
+    if allowed_backends is None:
+        return None
+    if isinstance(allowed_backends, Mapping):
+        if not allowed_backends:
+            raise ValueError("allowed_backends mapping must not be empty")
+        normalized: dict[str, set[str]] = {}
+        for raw_key, raw_values in allowed_backends.items():
+            if isinstance(raw_key, (OpName, LayerType)):
+                key = raw_key.value
+            elif (
+                not isinstance(raw_key, Enum)
+                and isinstance(raw_key, str)
+                and raw_key in _VALID_ALLOWLIST_STR_KEYS
+            ):
+                key = "*" if raw_key == "default" else raw_key
+            else:
+                raise ValueError(f"allowed_backends: unknown key {raw_key!r}")
+            backends = _as_backend_set(raw_values)
+            if key in normalized and normalized[key] != backends:
+                raise ValueError(f"allowed_backends: conflicting entries for key {key!r}")
+            normalized[key] = backends
+        return normalized
+    return _as_backend_set(allowed_backends)
+
+
+def _resolve_allowed_backends(
+    validated_allowlist: set[str] | dict[str, set[str]] | None,
     *,
     op_name: OpName | None = None,
     layer_type: LayerType | None = None,
 ) -> set[str] | None:
-    if allowed_backends is None:
+    if validated_allowlist is None:
         return None
-    if isinstance(allowed_backends, Mapping):
-        candidates: list[Any] = []
-        if op_name is not None:
-            candidates.extend([op_name, op_name.value])
-        if layer_type is not None:
-            candidates.extend([layer_type, layer_type.value])
-        candidates.extend(["*", "default"])
-        for candidate in candidates:
-            if candidate in allowed_backends:
-                return _as_backend_set(allowed_backends[candidate])
-        return None
-    return _as_backend_set(allowed_backends)
+    if isinstance(validated_allowlist, set):
+        return validated_allowlist
+    if op_name is None and layer_type is None:
+        # Header-level check: prefer wildcard fallback, else union of declared allowlists.
+        if "*" in validated_allowlist:
+            return validated_allowlist["*"]
+        return set().union(*validated_allowlist.values())
+    for candidate in (
+        op_name.value if op_name is not None else None,
+        layer_type.value if layer_type is not None else None,
+        "*",
+    ):
+        if candidate is not None and candidate in validated_allowlist:
+            return validated_allowlist[candidate]
+    # Fail closed when a partial Mapping omits '*' and leaves an observed site uncovered.
+    return set()
 
 
 def collect_policy_violations(
@@ -606,6 +639,7 @@ def collect_policy_violations(
     """Collect strict provenance policy violations without mutating or raising."""
     if not isinstance(trace, OperatorTrace):
         raise ValueError("trace must be an OperatorTrace")
+    validated_allowlist = _validate_allowed_backends(allowed_backends)
     violations: list[PolicyViolation] = []
     header = trace.header
     if header.fallback_state:
@@ -629,7 +663,7 @@ def collect_policy_violations(
                 detail=f"header backend: {header.requested_backend} -> {header.actual_backend}",
             )
         )
-    header_allowlist = _resolve_allowed_backends(allowed_backends)
+    header_allowlist = _resolve_allowed_backends(validated_allowlist)
     if header.actual_backend in DISALLOWED_ACTUAL_BACKENDS or (
         header_allowlist is not None and header.actual_backend not in header_allowlist
     ):
@@ -677,7 +711,7 @@ def collect_policy_violations(
                 )
             )
         rec_allowlist = _resolve_allowed_backends(
-            allowed_backends, op_name=record.sublayer, layer_type=record.layer_type
+            validated_allowlist, op_name=record.sublayer, layer_type=record.layer_type
         )
         if record.actual_backend in DISALLOWED_ACTUAL_BACKENDS or (
             rec_allowlist is not None and record.actual_backend not in rec_allowlist
@@ -687,9 +721,7 @@ def collect_policy_violations(
                     side=side,
                     scope="record",
                     code="backend_not_allowed",
-                    detail=(
-                        f"record[{index}] actual_backend not allowed: " f"{record.actual_backend!r}"
-                    ),
+                    detail=f"record[{index}] actual_backend not allowed: {record.actual_backend!r}",
                     alignment_key=record.alignment_key,
                     layer_id=record.layer_id,
                     layer_type=record.layer_type,
@@ -884,22 +916,12 @@ def compare_traces(
 __all__ = [
     "AUTO_BACKEND_REQUESTS",
     "DISALLOWED_ACTUAL_BACKENDS",
-    "EMBEDDING",
     "FULL_NUM_LAYERS",
-    "GDN",
-    "HC",
-    "HC_STAGES",
     "HEADER_ANNOTATION_FIELDS",
     "HEADER_CONTRACT_FIELDS",
     "LAYER_REQUIRED_STATE_HASHES",
-    "MOE",
-    "OUTPUT",
-    "PLE",
-    "QSA",
     "RECORD_ANNOTATION_FIELDS",
     "RECORD_NUMERIC_FIELDS",
-    "SUBLAYERS",
-    "SUPPORTED_NUM_LAYERS",
     "AlignmentKey",
     "LayerType",
     "OpName",

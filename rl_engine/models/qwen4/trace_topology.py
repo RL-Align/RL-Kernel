@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import TypeVar
 
 from rl_engine.contracts.profiles.precision.qwen4 import AXES as PRECISION_AXES
 from rl_engine.models.qwen4.spec import (
@@ -19,7 +20,18 @@ FULL_NUM_LAYERS: int = int(OFFICIAL_FINGERPRINT["num_hidden_layers"])
 FULL_ATTENTION_INTERVAL: int = int(OFFICIAL_FINGERPRINT["full_attention_interval"])
 SUPPORTED_NUM_LAYERS: tuple[int, ...] = (FULL_ATTENTION_INTERVAL, FULL_NUM_LAYERS)
 HC_STREAM_COUNT: int = int(OFFICIAL_FINGERPRINT["hc_count"])
-PLE_LAYER_IDS: tuple[int, ...] = tuple(int(i) for i in OFFICIAL_FINGERPRINT["ple_layer_ids"])
+_RAW_PLE_LAYER_IDS = OFFICIAL_FINGERPRINT["ple_layer_ids"]
+if (
+    not isinstance(_RAW_PLE_LAYER_IDS, (list, tuple))
+    or not _RAW_PLE_LAYER_IDS
+    or not all(type(i) is int and 1 <= i <= FULL_NUM_LAYERS for i in _RAW_PLE_LAYER_IDS)
+    or len(set(_RAW_PLE_LAYER_IDS)) != len(_RAW_PLE_LAYER_IDS)
+):
+    raise RuntimeError(
+        f"spec.OFFICIAL_FINGERPRINT.ple_layer_ids invalid 1-based IDs: {_RAW_PLE_LAYER_IDS!r}"
+    )
+# Checkpoint config uses 1-based PLE layer IDs (e.g. [2] -> 0-based layers.1.ple).
+PLE_LAYER_IDS: tuple[int, ...] = tuple(i - 1 for i in _RAW_PLE_LAYER_IDS)
 EMBEDDING_NUM_LAYERS: int = 1
 MTP_NUM_LAYERS: int = int(MTP_PROFILE["num_hidden_layers"])
 VIT_NUM_LAYERS: int = int(VISION_PROFILE["depth"])
@@ -42,7 +54,14 @@ if list(TEXT_SEMANTICS["output_pipeline"]) != ["hc_reduce", "final_rms_norm", "l
     raise RuntimeError("spec.TEXT_SEMANTICS.output_pipeline drifted from trace topology")
 
 
-class LayerType(str, Enum):
+class _TraceEnum(str, Enum):
+    """str-backed Enum preserving raw value under str()/f-strings on Python 3.11+."""
+
+    def __str__(self) -> str:
+        return str(self.value)
+
+
+class LayerType(_TraceEnum):
     """Fixed stack/layer type enum (str subclass for flat JSON and PR #1136 compatibility)."""
 
     EMBEDDING = "embedding"
@@ -54,7 +73,7 @@ class LayerType(str, Enum):
     VIT = "vit"
 
 
-class OpName(str, Enum):
+class OpName(_TraceEnum):
     """Fixed operator/sublayer enum in Qwen4 causal topology."""
 
     TOKEN_EMBEDDING = "token_embedding"
@@ -62,6 +81,9 @@ class OpName(str, Enum):
     HC_COMBINE = "hc_combine"
     HC_NORM = "hc_norm"
     HC_LOWRANK_MIX = "hc_lowrank_mix"
+    MOE_HC_COMBINE = "moe_hc_combine"
+    MOE_HC_NORM = "moe_hc_norm"
+    MOE_HC_LOWRANK_MIX = "moe_hc_lowrank_mix"
     HC_REDUCE = "hc_reduce"
 
     GDN_PROJ = "gdn_proj"
@@ -103,8 +125,8 @@ class OpName(str, Enum):
     VIT_NORM = "vit_norm"
 
 
-class TensorRole(str, Enum):
-    """Fixed tensor role enum covering canonical sites and PR #1121/#1136 hooks."""
+class TensorRole(_TraceEnum):
+    """Fixed tensor role enum covering canonical sites and PR #1121/#1136/#1272 hooks."""
 
     INPUT = "input"
     OUTPUT = "output"
@@ -115,7 +137,7 @@ class TensorRole(str, Enum):
     LOGPROB = "logprob"
     STATE = "state"
     KV_SCALE = "kv_scale"
-    # Concrete Qwen4 integration hook roles emitted by PR #1121.
+    # Concrete Qwen4 integration hook roles emitted by PR #1121 / #1272.
     PLE = "ple"
     GDN = "gdn"
     QSA_BLOCKS = "qsa_blocks"
@@ -129,6 +151,11 @@ class TensorRole(str, Enum):
 
 
 HC: tuple[OpName, ...] = (OpName.HC_COMBINE, OpName.HC_NORM, OpName.HC_LOWRANK_MIX)
+MOE_HC: tuple[OpName, ...] = (
+    OpName.MOE_HC_COMBINE,
+    OpName.MOE_HC_NORM,
+    OpName.MOE_HC_LOWRANK_MIX,
+)
 EMBEDDING: tuple[OpName, ...] = (OpName.TOKEN_EMBEDDING, OpName.HC_EXPAND)
 MOE: tuple[OpName, ...] = (
     OpName.MOE_ROUTER,
@@ -163,11 +190,11 @@ OUTPUT: tuple[OpName, ...] = (
     OpName.LM_HEAD,
     OpName.SELECTED_TOKEN_LOGPROB,
 )
-HC_STAGES: tuple[OpName, ...] = HC + (OpName.HC_EXPAND, OpName.HC_REDUCE)
+HC_STAGES: tuple[OpName, ...] = HC + MOE_HC + (OpName.HC_EXPAND, OpName.HC_REDUCE)
 SUBLAYERS: dict[LayerType, tuple[OpName, ...]] = {
     LayerType.EMBEDDING: EMBEDDING,
-    LayerType.GDN: HC + GDN + MOE,
-    LayerType.QSA: HC + QSA + MOE,
+    LayerType.GDN: HC + GDN + MOE_HC + MOE,
+    LayerType.QSA: HC + QSA + MOE_HC + MOE,
     LayerType.PLE: PLE,
     LayerType.OUTPUT: OUTPUT,
     LayerType.MTP: (OpName.MTP_ATTENTION, OpName.MTP_PROJ) + MOE,
@@ -195,8 +222,32 @@ _OP_ORDER: dict[LayerType, dict[OpName, int]] = {
     kind: {op: idx for idx, op in enumerate(ops + (OUTPUT if kind is LayerType.QSA else ()))}
     for kind, ops in SUBLAYERS.items()
 }
-
+_POST_ATTN_HC_MAP: dict[OpName, OpName] = dict(zip(HC, MOE_HC))
 _ROLE_ORDER: dict[TensorRole, int] = {role: idx for idx, role in enumerate(TensorRole)}
+_E = TypeVar("_E", bound=Enum)
+
+
+def _coerce_enum(enum_cls: type[_E], value: str | _E, field_name: str, label: str) -> _E:
+    if isinstance(value, enum_cls):
+        return value
+    if isinstance(value, Enum) or not isinstance(value, str):
+        raise ValueError(f"{field_name}: expected a {enum_cls.__name__} string, got {value!r}")
+    try:
+        return enum_cls(value)
+    except ValueError as exc:
+        raise ValueError(f"invalid {label}: {value!r}") from exc
+
+
+def coerce_layer_type(value: str | LayerType) -> LayerType:
+    return _coerce_enum(LayerType, value, "layer_type", "layer_type")
+
+
+def coerce_op_name(value: str | OpName) -> OpName:
+    return _coerce_enum(OpName, value, "sublayer", "sublayer/op_name")
+
+
+def coerce_tensor_role(value: str | TensorRole) -> TensorRole:
+    return _coerce_enum(TensorRole, value, "tensor_role", "tensor_role")
 
 
 @dataclass(frozen=True)
@@ -219,17 +270,10 @@ class TraceSite:
             if self.layer_type is None
             else coerce_layer_type(self.layer_type)
         )
-        if self.hc_stream is not None and type(self.hc_stream) is not int:
-            raise ValueError(f"hc_stream: expected an integer or None, got {self.hc_stream!r}")
+        validate_layer_site(self.layer_id, kind, op, self.hc_stream, num_layers=None)
         object.__setattr__(self, "op_name", op)
         object.__setattr__(self, "tensor_role", role)
         object.__setattr__(self, "layer_type", kind)
-
-    @property
-    def compact(self) -> tuple[int, OpName, TensorRole]:
-        assert isinstance(self.op_name, OpName)
-        assert isinstance(self.tensor_role, TensorRole)
-        return (self.layer_id, self.op_name, self.tensor_role)
 
 
 def infer_layer_type(layer_id: int, op_name: OpName) -> LayerType:
@@ -264,39 +308,6 @@ def validate_num_layers(num_layers: int) -> int:
     if type(num_layers) is not int or num_layers not in SUPPORTED_NUM_LAYERS:
         raise ValueError(f"num_layers: expected one of {SUPPORTED_NUM_LAYERS}, got {num_layers!r}")
     return num_layers
-
-
-def coerce_layer_type(value: str | LayerType) -> LayerType:
-    if isinstance(value, LayerType):
-        return value
-    if not isinstance(value, str):
-        raise ValueError(f"layer_type: expected a LayerType string, got {value!r}")
-    try:
-        return LayerType(value)
-    except ValueError as exc:
-        raise ValueError(f"invalid layer_type: {value!r}") from exc
-
-
-def coerce_op_name(value: str | OpName) -> OpName:
-    if isinstance(value, OpName):
-        return value
-    if not isinstance(value, str):
-        raise ValueError(f"sublayer: expected an OpName string, got {value!r}")
-    try:
-        return OpName(value)
-    except ValueError as exc:
-        raise ValueError(f"invalid sublayer/op_name: {value!r}") from exc
-
-
-def coerce_tensor_role(value: str | TensorRole) -> TensorRole:
-    if isinstance(value, TensorRole):
-        return value
-    if not isinstance(value, str):
-        raise ValueError(f"tensor_role: expected a TensorRole string, got {value!r}")
-    try:
-        return TensorRole(value)
-    except ValueError as exc:
-        raise ValueError(f"invalid tensor_role: {value!r}") from exc
 
 
 def backbone_layer_type(layer_id: int) -> LayerType:
@@ -379,13 +390,23 @@ def state_hash_rules(layer_type: LayerType, op_name: OpName) -> tuple[tuple[str,
 
 def causal_site_sort_key(
     request_id: str, logical_position: int, site: TraceSite
-) -> tuple[int, int, int, int, str, int, int, int]:
-    """Deterministic causal-topological sort key independent of engine execution order."""
+) -> tuple[int, int, int, int, str, int, int, int, int]:
+    """Deterministic injective causal-topological sort key independent of visit order."""
     assert isinstance(site.layer_type, LayerType)
     assert isinstance(site.op_name, OpName)
     assert isinstance(site.tensor_role, TensorRole)
     phase, sub_phase = _STACK_PHASE[site.layer_type]
-    op_idx = _OP_ORDER[site.layer_type][site.op_name]
+    raw_op_idx = _OP_ORDER[site.layer_type][site.op_name]
+    ordered_op = site.op_name
+    # PR #1121 / #1272 emit post-attention (pre-MoE) HC observations using
+    # sublayer="hc_combine"/"hc_lowrank_mix" with tensor_role="hc_hidden"/"hc_injection".
+    if (
+        site.layer_type in (LayerType.GDN, LayerType.QSA)
+        and ordered_op in _POST_ATTN_HC_MAP
+        and site.tensor_role in (TensorRole.HC_HIDDEN, TensorRole.HC_INJECTION)
+    ):
+        ordered_op = _POST_ATTN_HC_MAP[ordered_op]
+    op_idx = _OP_ORDER[site.layer_type][ordered_op]
     stream_idx = -1 if site.hc_stream is None else site.hc_stream
     role_idx = _ROLE_ORDER[site.tensor_role]
     return (
@@ -397,4 +418,5 @@ def causal_site_sort_key(
         logical_position,
         stream_idx,
         role_idx,
+        raw_op_idx,
     )
