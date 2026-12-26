@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 
@@ -120,6 +121,41 @@ def _runtime(
     return StrictCudaRuntime(**values)
 
 
+def _profile_of_this_gpu() -> StrictCudaProfile:
+    try:
+        return qualified_cuda_profile_for_device(torch.cuda.get_device_name(0))
+    except StrictCudaProfileError as exc:
+        pytest.skip(str(exc))
+
+
+@pytest.mark.parametrize(
+    "device_name, profile_id",
+    [
+        ("NVIDIA RTX 6000D", "kandinsky6-lite-cuda-bf16-strict-rtx-6000d-v1"),
+        (
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            "kandinsky6-lite-cuda-bf16-strict-rtx-pro-6000-blackwell-server-v1",
+        ),
+    ],
+)
+def test_qualified_gpu_keeps_its_profile_id(device_name, profile_id):
+    assert qualified_cuda_profile_for_device(device_name).profile_id == profile_id
+
+
+@pytest.mark.parametrize("profile", QUALIFIED_CUDA_PROFILES.profiles, ids=lambda p: p.profile_id)
+def test_each_qualified_profile_is_as_strict_as_the_first(profile):
+    first = LITE_STRICT_CUDA_PROFILE
+    assert profile == dataclasses.replace(
+        first, profile_id=profile.profile_id, qualified_sku=profile.qualified_sku
+    )
+    validate_strict_cuda_runtime(_runtime(profile=profile), profile)
+    names = {p.qualified_sku for p in QUALIFIED_CUDA_PROFILES.profiles}
+    names.add("NVIDIA RTX PRO 6000 Blackwell Workstation Edition")
+    for name in names - {profile.qualified_sku}:
+        with pytest.raises(StrictCudaProfileError, match="unapproved CUDA SKU"):
+            validate_strict_cuda_runtime(_runtime(profile=profile, device_name=name), profile)
+
+
 def test_strict_profile_rejects_unapproved_route_dtype_and_sku():
     profile = LITE_STRICT_CUDA_PROFILE
     assert profile.validate_attention_route("native") == "native"
@@ -167,6 +203,8 @@ def test_qualified_cuda_profile_registry_supports_multiple_exact_skus():
     assert "rtx-6000d" in LITE_STRICT_CUDA_PROFILE_ID
     assert QUALIFIED_CUDA_PROFILES.for_sku(FIRST_QUALIFIED_CUDA_SKU) == LITE_STRICT_CUDA_PROFILE
     assert qualified_cuda_profile_for_device(FIRST_QUALIFIED_CUDA_SKU) == LITE_STRICT_CUDA_PROFILE
+    with pytest.raises(StrictCudaProfileError, match="no qualified CUDA profile"):
+        qualified_cuda_profile_for_device("NVIDIA RTX PRO 6000 Blackwell Workstation Edition")
 
     h100_pcie = StrictCudaProfile(
         profile_id="kandinsky6-lite-cuda-bf16-strict-h100-pcie-v1",
@@ -484,6 +522,17 @@ def test_collect_cuda_runtime_does_not_set_cublas_workspace(monkeypatch):
     assert runtime.attention_kernels == ("flash", "mem_efficient")
 
 
+def test_default_profile_stays_the_rtx_6000d(monkeypatch):
+    assert strict_cuda_profile.strict_cuda_runtime_issues(_runtime()) == ()
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG)
+    _patch_fake_cuda(monkeypatch)
+    other = "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda index: other)
+    for call in (collect_cuda_runtime, run_strict_cuda_probe):
+        with pytest.raises(StrictCudaProfileError, match="qualified SKU: 'NVIDIA RTX 6000D'"):
+            call()
+
+
 def test_collect_cuda_runtime_records_actual_enabled_kernels(monkeypatch):
     monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG)
     _patch_fake_cuda(monkeypatch)
@@ -514,22 +563,21 @@ def test_invalid_profile_and_probe_arguments_are_rejected():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for the row 07 probe")
 def test_strict_cuda_probe_reports_sku_memory_and_repeatable_digest():
-    if torch.cuda.get_device_name(0) != FIRST_QUALIFIED_CUDA_SKU:
-        pytest.skip(f"row 07 first qualified SKU is {FIRST_QUALIFIED_CUDA_SKU!r}")
+    profile = _profile_of_this_gpu()
     previous = _read_ambient_flags()
-    runtime = collect_cuda_runtime()
-    assert runtime.device_name == FIRST_QUALIFIED_CUDA_SKU
+    runtime = collect_cuda_runtime(profile=profile)
+    assert runtime.device_name == profile.qualified_sku
     assert runtime.settings.to_dict() == _read_ambient_flags_dict_expected(previous)
     assert _read_ambient_flags() == previous
 
     current_device = torch.cuda.current_device()
-    report = run_strict_cuda_probe(probe_seed=17, repeats=2)
+    report = run_strict_cuda_probe(profile=profile, probe_seed=17, repeats=2)
     assert torch.cuda.current_device() == current_device
     assert report.passed is True
     assert report.errors == ()
-    assert report.profile_id == LITE_STRICT_CUDA_PROFILE.profile_id
-    assert report.qualified_sku == FIRST_QUALIFIED_CUDA_SKU
-    assert report.runtime.device_name == FIRST_QUALIFIED_CUDA_SKU
+    assert report.profile_id == profile.profile_id
+    assert report.qualified_sku == profile.qualified_sku
+    assert report.runtime.device_name == profile.qualified_sku
     assert report.runtime.device_count == torch.cuda.device_count()
     assert report.runtime.compute_capability
     assert report.runtime.total_memory_bytes > 0
@@ -559,10 +607,9 @@ def test_strict_cuda_probe_reports_sku_memory_and_repeatable_digest():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for the row 07 probe")
 def test_strict_cuda_probe_rejects_invalid_cublas_workspace(monkeypatch):
-    if torch.cuda.get_device_name(0) != FIRST_QUALIFIED_CUDA_SKU:
-        pytest.skip(f"row 07 first qualified SKU is {FIRST_QUALIFIED_CUDA_SKU!r}")
+    profile = _profile_of_this_gpu()
     monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", "garbage")
-    report = run_strict_cuda_probe(probe_seed=17, repeats=2)
+    report = run_strict_cuda_probe(profile=profile, probe_seed=17, repeats=2)
     assert report.passed is False
     assert any("CUBLAS_WORKSPACE_CONFIG" in error for error in report.errors)
 
@@ -582,12 +629,11 @@ def _profile_sdpa(call):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for SDPA probe")
 def test_flash_and_mem_efficient_kernels_selected_by_mask():
-    if torch.cuda.get_device_name(0) != FIRST_QUALIFIED_CUDA_SKU:
-        pytest.skip(f"row 07 first qualified SKU is {FIRST_QUALIFIED_CUDA_SKU!r}")
+    profile = _profile_of_this_gpu()
     query = torch.randn(1, 4, 16, 64, device="cuda", dtype=torch.bfloat16)
     mask = torch.zeros(16, 16, device="cuda", dtype=torch.bool)
     mask[:, :8] = True
-    with strict_cuda_environment():
+    with strict_cuda_environment(profile):
         unmasked, unmasked_ops = _profile_sdpa(
             lambda: torch.nn.functional.scaled_dot_product_attention(
                 query,
