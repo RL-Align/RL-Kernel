@@ -41,18 +41,21 @@ def test_patch_order_and_unpatch():
     assert torch.equal(LAYOUT.unpack(tokens), x)
 
 
+def reference_angles(t, h, w, dtype):
+    # 44 temporal channels and 42 per spatial axis in a 128-wide head.
+    pos = torch.arange(t * h * w)
+    coords = (pos // (h * w), pos // w % h, pos % w)
+    parts = [
+        p[:, None] / 10000 ** (torch.arange(0, d, 2, dtype=dtype) / d)
+        for p, d in zip(coords, (44, 42, 42), strict=True)
+    ]
+    return torch.cat(parts, dim=1)
+
+
 def test_rotary_table():
     angles = rotary_angles(VideoLatentLayout())
     assert angles.shape == (37440, 64) and angles.dtype == torch.float32
-    # 44 temporal channels and 42 per spatial axis in a 128-wide head.
-    pos = torch.arange(37440)
-    coords = (pos // 1560, pos // 52 % 30, pos % 52)
-    dims = (44, 42, 42)
-    parts = [
-        p[:, None] / 10000 ** (torch.arange(0, d, 2).double() / d)
-        for p, d in zip(coords, dims, strict=True)
-    ]
-    check(angles, torch.cat(parts, dim=1))
+    check(angles, reference_angles(24, 30, 52, torch.float64))
     table = Rotary3D(VideoLatentLayout())
     assert table.cos.dtype == table.sin.dtype == torch.float32
     check(table.cos, angles.double().cos())
@@ -96,22 +99,23 @@ def test_patch_gradients():
 def test_conditioned_rotations():
     torch.manual_seed(17)
     rotate = Rotary3D(LAYOUT, device="cuda")
-    q, k = torch.randn(2, 1, 2, 18, 128, device="cuda", dtype=torch.bfloat16).unbind()
-    inputs = (q.requires_grad_(), k.requires_grad_())
+    raw = torch.randn(2, 1, 2, 18, 128, device="cuda", dtype=torch.float32).unbind()
+    inputs = tuple(x.bfloat16().requires_grad_() for x in raw)
     fp32 = tuple(x.detach().float().requires_grad_() for x in inputs)
     # The upstream rotate_half rule repeats each phase over two adjacent channels.
-    phase = rotary_angles(LAYOUT).cuda().repeat_interleave(2, dim=-1)
+    phase = reference_angles(3, 2, 3, torch.float32).cuda().repeat_interleave(2, dim=-1)
 
     def reference(x):
         a, b = x[..., ::2], x[..., 1::2]
         half = torch.stack((-b, a), dim=-1).flatten(-2)
         return x * phase.cos() + half * phase.sin()
 
+    for y, x in zip(rotate(*raw), raw, strict=True):
+        assert y.dtype == torch.float32
+        check(y, reference(x))
     ref = tuple(reference(x) for x in fp32)
-    for y, gold in zip(rotate(*fp32), ref, strict=True):
-        check(y, gold)
-    actual = rotate(q, k)
-    suffix = (q[:, :, 6:], k[:, :, 6:])
+    actual = rotate(*inputs)
+    suffix = tuple(x[:, :, 6:] for x in inputs)
     shifted = rotate(*suffix, token_offset=6)
     wrong = rotate(*suffix)
     for i, (y, gold) in enumerate(zip(actual, ref, strict=True)):
