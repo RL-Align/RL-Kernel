@@ -1,0 +1,37 @@
+{
+  "longcat-video-avatar-1.6-bf16-rtx-pro-6000-blackwell-server-v1": {
+    "identity": {
+      "device_kind": "cuda",
+      "device_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "compute_capability": "12.0",
+      "driver": "580.105.08",
+      "torch_version": "2.7.1+cu128",
+      "cuda_version": "12.8",
+      "flash_attn_version": "2.7.4.post1"
+    },
+    "components": {
+      "dit": {
+        "aten::addmm": ["bfloat16", "float32"],
+        "aten::convolution": ["bfloat16"],
+        "aten::convolution_backward": ["bfloat16"],
+        "aten::mm": ["bfloat16", "float32"],
+        "aten::native_layer_norm": ["bfloat16", "float32"],
+        "aten::native_layer_norm_backward": ["bfloat16+float32", "float32"],
+        "flash_attn::_flash_attn_forward": ["bfloat16"],
+        "flash_attn::_flash_attn_backward[deterministic]": ["bfloat16+float32"],
+        "flash_attn::_flash_attn_varlen_forward": ["bfloat16"],
+        "flash_attn::_flash_attn_varlen_backward[deterministic]": ["bfloat16+float32"]
+      }
+    },
+    "memory": [
+      {
+        "workload": "one DiT forward of 48 blocks without gradients, AI2V latents [1, 16, 24, 60, 104], random BF16 weights, no adapter, text encoder, VAE or Whisper",
+        "rank": 0,
+        "world_size": 1,
+        "peak_allocated_gib": 34.52,
+        "peak_reserved_gib": 36.63,
+        "total_gib": 94.97
+      }
+    ]
+  }
+}
