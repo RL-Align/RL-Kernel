@@ -4,6 +4,7 @@
 #include <torch/extension.h>
 #include <cuda_bf16.h>
 #include <limits>
+#include <variant>
 
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
@@ -914,6 +915,14 @@ void k31_router_backward_dx(torch::Tensor logits, torch::Tensor ids, torch::Tens
 // P5-1 MXFP8 activation quantization (csrc/cuda/moe/mxfp8_act_quant.cu)
 std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool check_finite);
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
+// Kimi K3.1 MXFP4 weight dequantization and reproducible epilogue.
+torch::Tensor k31_mxfp4_dequant_bf16(const torch::Tensor& packed, const torch::Tensor& scales);
+torch::Tensor k31_mxfp4_dequant_fp32(const torch::Tensor& packed, const torch::Tensor& scales);
+std::variant<torch::Tensor, std::vector<torch::Tensor>> k31_mxfp4_epilogue(
+    const torch::Tensor& acc, const std::optional<torch::Tensor>& row_scale,
+    const std::optional<torch::Tensor>& col_scale, const std::optional<torch::Tensor>& delta,
+    float lora_scale, const std::optional<torch::Tensor>& out_scale_vec, float out_scale,
+    bool requant, const std::optional<torch::Tensor>& out_nonfinite_flag);
 // Kimi-K3.1 strict KDA recurrence, kda-recurrent-cuda-v1 (csrc/cuda/linear_attn/kda_recurrent.cu)
 void kda_recurrent_fwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
                             torch::Tensor beta, torch::Tensor A_log, torch::Tensor dt_bias,
@@ -1079,6 +1088,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("check_finite") = true);
     m.def("mxfp8_act_quant_ste_backward", &mxfp8_act_quant_ste_backward_cuda,
           "Straight-through estimator backward for mxfp8_act_quant (dX = dY)");
+    m.def("k31_mxfp4_dequant_bf16", &k31_mxfp4_dequant_bf16,
+          py::arg("packed"), py::arg("scales"));
+    m.def("k31_mxfp4_dequant_fp32", &k31_mxfp4_dequant_fp32,
+          py::arg("packed"), py::arg("scales"));
+    m.def("k31_mxfp4_epilogue", &k31_mxfp4_epilogue,
+          py::arg("acc"), py::arg("row_scale") = py::none(), py::arg("col_scale") = py::none(),
+          py::arg("delta") = py::none(), py::arg("lora_scale") = 1.0f,
+          py::arg("out_scale_vec") = py::none(), py::arg("out_scale") = 1.0f,
+          py::arg("requant") = false, py::arg("out_nonfinite_flag") = py::none());
     m.def("kda_recurrent_fwd", &kda_recurrent_fwd_cuda,
           "Strict KDA recurrent forward (kda-recurrent-cuda-v1)");
     m.def("kda_recurrent_bwd", &kda_recurrent_bwd_cuda,
