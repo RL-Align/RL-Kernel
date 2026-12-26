@@ -44,12 +44,12 @@ class _SM90EmbeddingFunction(torch.autograd.Function):
                 grad_rows,
                 weight_shape=ctx.weight_shape,
                 weight_dtype=ctx.weight_dtype,
+                allow_triton=False,
             )
         record_backward(
             "embedding",
             kernel_id=(
-                "rl_engine.backends.cuda.embedding.embedding."
-                "_deterministic_embedding_grad_weight"
+                "rl_engine.backends.cuda.embedding.embedding._deterministic_embedding_grad_weight"
             ),
             impl="cuda_sorted_segment_dweight",
             family="cuda",
