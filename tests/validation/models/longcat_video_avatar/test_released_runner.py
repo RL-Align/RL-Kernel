@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import shutil
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -344,6 +344,107 @@ def unfinished(made, tmp_path, seed, drop):
         path.unlink()
     case = fixtures.FixtureCase(**json.loads((folder / "case.json").read_text()))
     return runner.WorkCase(tmp_path / "work", case)
+
+
+@pytest.fixture
+def watch():
+    """Read the streams of a DiT call without hooks: wrap each forward that the block calls."""
+
+    def run(dit, inputs):
+        seen = {}
+
+        def wrap(stack, name, module, pick=lambda result: result):
+            forward = module.forward
+
+            def call(*args, **kwargs):
+                result = forward(*args, **kwargs)
+                assert name not in seen
+                seen[name] = pick(result).detach().cpu().clone()
+                return result
+
+            stack.enter_context(patch.object(module, "forward", call))
+
+        with ExitStack() as stack, torch.no_grad():
+            wrap(stack, ("prediction", "model"), dit)
+            wrap(stack, ("x_embedder.output", "x_embedder"), dit.x_embedder)
+            wrap(stack, ("t_embedder.output", "t_embedder"), dit.t_embedder)
+            for i, block in enumerate(dit.blocks):
+                name = f"blocks.{i}"
+                wrap(stack, ("block.output", name), block)
+                wrap(stack, ("ffn.output", name), block.ffn)
+                wrap(stack, ("text_attn.output", name), block.cross_attn)
+                wrap(stack, ("self_attn.output", name), block.attn, lambda result: result[0])
+                speech = block.audio_cross_attn  # returns the first frame and the others
+                wrap(stack, ("audio_attn.output", name), speech, lambda result: result[1])
+            dit(**inputs)
+        return seen
+
+    return run
+
+
+def on_card(inputs, wide=False):
+    found = {}
+    for name, value in inputs.items():
+        if torch.is_tensor(value):
+            value = value.cuda()
+            value = value.float() if wide and value.is_floating_point() else value
+        found[name] = value
+    return found
+
+
+def require_equal_bits(case, run, step, found):
+    for (stream, block), value in found.items():
+        published = case.run_tensor(run, stream, block, step).tensor
+        same = value.dtype == published.dtype and torch.equal(value, published)
+        assert same, (run, stream, block, step)
+
+
+def test_streams_are_the_outputs_of_their_modules(made, dit, watch):
+    case = released(made, 17)
+    whole = {name for name in case.case.streams if name[0] not in fixtures.LOCAL}
+    for step in fixtures.SWITCH:
+        dit.set_lora_mix_step(step)
+        found = watch(dit, on_card(case.dit_inputs(step)))
+        assert found.keys() == whole
+        require_equal_bits(case, "official", step, found)
+
+
+def test_fp32_runs_on_the_published_inputs(made, dit, watch, profile_id):
+    """Widen the loaded weights and the published inputs here, without the code of the runner."""
+    case = released(made, 17)
+    for module in (dit, *dit.lora_dict.values()):  # BF16 as loaded
+        assert {x.dtype for x in module.parameters()} == {BF16}
+        module.float().requires_grad_(False)
+
+    for step in fixtures.SWITCH:
+        dit.set_lora_mix_step(step)
+        speech = case.dit_inputs(step)["audio_embs"]
+        assert speech.dtype == torch.float32 and not torch.equal(speech, speech.to(BF16).float())
+        with runner.fp32_environment(profile_id):
+            found = watch(dit, on_card(case.dit_inputs(step), wide=True))
+        require_equal_bits(case, "fp32", step, found)
+        for i, block in enumerate(dit.blocks):
+            name = f"blocks.{i}"
+            inputs = case.block_inputs(name, step)
+            time = inputs["timestep"]
+            assert time.dtype == torch.float32 and not torch.equal(time, time.to(BF16).float())
+            inputs = on_card(inputs, wide=True)
+            leaves = [inputs[k].requires_grad_() for k in ("x", "text", "timestep", "audio")]
+            with runner.fp32_environment(profile_id):
+                output = block(
+                    inputs["x"],
+                    inputs["text"],
+                    inputs["timestep"],
+                    inputs["y_seqlen"],
+                    inputs["latent_shape"],
+                    num_cond_latents=inputs["num_cond_latents"],
+                    audio_hidden_states=inputs["audio"],
+                )
+                gradient = case.output_gradient(name).cuda().float()
+                grads = torch.autograd.grad(output, leaves, gradient)
+            values = [x.detach().cpu() for x in (output, *grads)]
+            local = [(stream, name) for stream in fixtures.LOCAL]
+            require_equal_bits(case, "fp32", step, dict(zip(local, values)))
 
 
 def test_small_model_end_to_end(made, entries):
