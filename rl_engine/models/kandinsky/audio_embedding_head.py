@@ -29,13 +29,13 @@ import torch
 from torch import Tensor, nn
 
 from rl_engine.models.kandinsky.av_layout import KANDINSKY_LITE_AUDIO_SPEC, AudioLayoutSpec
+from rl_engine.models.kandinsky.time_modulation import LAYER_NORM_EPS, apply_scale_shift
 
 IN_AUDIO_DIM = 40
 OUT_AUDIO_DIM = 40
 MODEL_DIM_A = 896
 TIME_DIM_A = 512
 NUM_MODULATION_PARAMS = 2
-LAYER_NORM_EPS = 1e-5
 
 
 class AudioEmbeddingHeadError(ValueError):
@@ -187,19 +187,6 @@ def channel_first_indices(
         return layout.channel_first_indices(audio_shape)
     except ValueError as exc:
         raise AudioEmbeddingHeadError(f"channel_first_indices: {exc}") from exc
-
-
-def apply_scale_shift(normed: Tensor, x: Tensor, scale: Tensor, shift: Tensor) -> Tensor:
-    """Apply the pinned AdaLN affine in FP32 and cast back to ``x.dtype``.
-
-    ``normed`` is computed by the caller as ``norm(x.float())``. ``scale`` and
-    ``shift`` are cast to FP32 after adding the unit offset to ``scale``.
-    """
-    if x.ndim > 2 and scale.ndim == 2:
-        shape = (scale.shape[0],) + (1,) * (x.ndim - 2) + (scale.shape[-1],)
-        scale = scale.reshape(shape)
-        shift = shift.reshape(shape)
-    return (normed * (scale.float() + 1.0) + shift.float()).to(dtype=x.dtype)
 
 
 class AudioInputProjection(nn.Module):

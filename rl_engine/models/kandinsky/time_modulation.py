@@ -33,6 +33,9 @@ from typing import Any, NamedTuple
 import torch
 from torch import Tensor, nn
 
+# PyTorch's default. Every LayerNorm of the pinned transformer uses it.
+LAYER_NORM_EPS = 1e-5
+
 
 class TimeModulationError(ValueError):
     """Raised when time-modulation inputs or configuration are invalid."""
@@ -372,6 +375,19 @@ class ModulationParams(NamedTuple):
     shift: Tensor
     scale: Tensor
     gate: Tensor
+
+
+def apply_scale_shift(normed: Tensor, x: Tensor, scale: Tensor, shift: Tensor) -> Tensor:
+    """Apply the pinned AdaLN affine in FP32 and cast back to ``x.dtype``.
+
+    ``normed`` is computed by the caller as ``norm(x.float())``. ``scale`` and
+    ``shift`` are cast to FP32 before the unit offset is added to ``scale``.
+    """
+    if x.ndim > 2 and scale.ndim == 2:
+        shape = (scale.shape[0],) + (1,) * (x.ndim - 2) + (scale.shape[-1],)
+        scale = scale.reshape(shape)
+        shift = shift.reshape(shape)
+    return (normed * (scale.float() + 1.0) + shift.float()).to(dtype=x.dtype)
 
 
 class BlockModulationParams(NamedTuple):
@@ -714,9 +730,11 @@ __all__ = [
     "KandinskyFusedBlockModulationOutput",
     "KandinskyTimeModulation",
     "KandinskyTimeModulationOutput",
+    "LAYER_NORM_EPS",
     "ModulationParams",
     "TimeModulationError",
     "TimestepEmbedding",
     "Timesteps",
+    "apply_scale_shift",
     "get_timestep_embedding",
 ]
