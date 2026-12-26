@@ -275,6 +275,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/logprob/dsv4_logprob.cu")
             # DSv4 MoE router (top-6 / hash routing and its dX backward).
             cuda_sources.append("csrc/cuda/router/dsv4_router.cu")
+            # MAGI-2 Preview per-head sigmoid MoE router (top-6, L1 norm, weights, backward).
+            cuda_sources.append("csrc/cuda/router/magi2_moe_router.cu")
             # DSv4 MoE combine / backward fan-in (fixed slot order).
             cuda_sources.append("csrc/cuda/moe/moe_slot_sum.cu")
             # DSv4 MoE route plan (counting sort by expert).
