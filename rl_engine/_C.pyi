@@ -821,4 +821,21 @@ def k31_ep_token_ownership_map(
     topk_ids: torch.Tensor,
     num_experts: int,
     ep_world: int,
+def k31_lora_pack_expert_slice(
+    lora_a: torch.Tensor,
+    lora_b: torch.Tensor,
+    expert_ids: torch.Tensor,
+    seed: int,
+) -> list[torch.Tensor]: ...
+def k31_lora_unpack_verify_expert_slice(
+    packed_in: torch.Tensor,
+    expected_digests: torch.Tensor,
+    expert_ids: torch.Tensor,
+    dst_a: torch.Tensor,
+    dst_b: torch.Tensor,
+    seed: int,
+) -> list[torch.Tensor]: ...
+def k31_lora_delta_diff_stats(
+    train_out: torch.Tensor,
+    rollout_out: torch.Tensor,
 ) -> list[torch.Tensor]: ...
