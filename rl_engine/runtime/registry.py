@@ -31,7 +31,7 @@ from rl_engine.contracts.operators.logprob import (
     LogprobRole,
     MaskMode,
 )
-from rl_engine.platforms.device import device_ctx
+from rl_engine.platforms.device import device_ctx, resolve_device_type
 from rl_engine.runtime.semantic_registry import (
     OperatorBackendDescriptor,
     OperatorFallbackPolicy,
@@ -327,6 +327,10 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             ),
             fallback_policy=OperatorFallbackPolicy.ERROR,
             version_or_build_fingerprint="NativeLogpOp-selected-logprob-v1",
+            supported_phases=frozenset({"prefill", "decode", "train"}),
+            supported_state_dtypes=frozenset({"float32", "bfloat16", "float16"}),
+            supports_gradients=True,
+            numerical_profiles=frozenset({"pytorch.log_softmax_gather"}),
         ),
         OperatorBackendDescriptor(
             semantic_op="selected_logprob",
@@ -364,6 +368,10 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             ),
             fallback_policy=OperatorFallbackPolicy.ERROR,
             version_or_build_fingerprint="VocabParallelLogprobOp-fixed-tiles-v1",
+            supported_phases=frozenset({"decode", "train"}),
+            supported_state_dtypes=frozenset({"float32", "bfloat16", "float16"}),
+            supports_gradients=True,
+            numerical_profiles=frozenset({"fixed_global_vocab_tiles"}),
         ),
         OperatorBackendDescriptor(
             semantic_op="router_aux_loss",
@@ -769,6 +777,27 @@ def _rocm_strict_attention_available() -> bool:
     except Exception:  # StrictRocmAttentionUnavailable and vendor import errors
         return False
     return True
+
+
+def _is_valid_device_index(index: str) -> bool:
+    """Match torch's device-index grammar for the MUSA alias.
+
+    ``torch.device`` accepts ``cuda:0`` and ``cuda:2147483647`` and rejects
+    ``cuda:00``, ``cuda:+1``, non-ASCII digits and anything above 2**31 - 1.
+    The CUDA-family names delegate that check to ``torch.device``, but
+    ``torch.device("musa")`` only exists once torch_musa is imported, so a
+    valid MUSA request applies the same rule without that import.
+    """
+
+    if not index or not index.isascii() or not index.isdigit():
+        return False
+    if index != "0" and index.startswith("0"):
+        return False
+    # At most 10 digits can be <= 2**31 - 1; the guard also keeps int() away
+    # from CPython's 4300-digit conversion limit.
+    if len(index) > 10:
+        return False
+    return int(index) <= 2**31 - 1
 
 
 class KernelRegistry:
@@ -1425,14 +1454,51 @@ class KernelRegistry:
     def _platform_for_device(self, device: torch.device | str | None) -> str:
         if device is None:
             return self._platform()
-        resolved = torch.device(device)
-        if resolved.type == "cuda":
-            return "rocm" if torch.version.hip is not None else "cuda"
-        if resolved.type == "musa":
+        text = str(device)
+        canonical = text.strip().lower()
+        name, separator, index = canonical.partition(":")
+        if name in {"cuda", "gpu", "hip", "rocm", "musa"}:
+            # Match torch's own strictness: device names are exact, so an
+            # upper-cased or padded name is a typo, not an alias.
+            if text != canonical:
+                raise RuntimeError(f"invalid device string: {device!r}")
+            if name in {"cuda", "hip"}:
+                # Keep index validation in sync with torch for its own names.
+                try:
+                    torch.device(text)
+                except RuntimeError as exc:
+                    raise RuntimeError(f"invalid device string: {device!r}") from exc
+            elif separator:
+                if name == "musa":
+                    if not _is_valid_device_index(index):
+                        raise RuntimeError(f"invalid device string: {device!r}")
+                else:
+                    # ``gpu`` and ``rocm`` are dispatch aliases without a
+                    # torch device type; validate their index through ``cuda``.
+                    try:
+                        torch.device(f"cuda:{index}")
+                    except RuntimeError as exc:
+                        raise RuntimeError(f"invalid device string: {device!r}") from exc
+        if name in {"cuda", "gpu", "hip", "rocm"}:
+            # A vendor runtime may expose its devices under the CUDA name; the
+            # platform that actually executes wins over the requested name.
+            return resolve_device_type(name)
+        if name == "musa":
+            if device_ctx.device_type != "musa":
+                raise RuntimeError(
+                    "a MUSA device was requested but the runtime reports "
+                    f"{device_ctx.device_type!r}; refusing to dispatch it to another platform"
+                )
+            # ``torch.device("musa")`` only exists once torch_musa is imported,
+            # so a valid MUSA request must not depend on that import.
             return "musa"
+        resolved = torch.device(device)
         if resolved.type in self._priority_map:
             return resolved.type
-        return "cpu"
+        raise RuntimeError(
+            f"unsupported device type {resolved.type!r}; expected one of "
+            f"{sorted(self._priority_map)}"
+        )
 
     def register_logprob_backend(
         self,
