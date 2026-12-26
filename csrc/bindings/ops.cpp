@@ -723,6 +723,24 @@ std::variant<torch::Tensor, std::vector<torch::Tensor>> k31_mxfp4_epilogue(
     const std::optional<torch::Tensor>& col_scale, const std::optional<torch::Tensor>& delta,
     float lora_scale, const std::optional<torch::Tensor>& out_scale_vec, float out_scale,
     bool requant, const std::optional<torch::Tensor>& out_nonfinite_flag);
+// Kimi-K3.1 strict KDA recurrence, kda-recurrent-cuda-v1 (csrc/cuda/linear_attn/kda_recurrent.cu)
+void kda_recurrent_fwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
+                            torch::Tensor beta, torch::Tensor A_log, torch::Tensor dt_bias,
+                            torch::Tensor cu_seqlens, torch::Tensor o,
+                            std::optional<torch::Tensor> h0, std::optional<torch::Tensor> h0_idx,
+                            std::optional<torch::Tensor> ht, std::optional<torch::Tensor> ht_idx,
+                            std::optional<torch::Tensor> ckpt,
+                            std::optional<torch::Tensor> ckpt_offsets, int64_t gate_mode,
+                            double lower_bound, double scale, double eps, bool l2norm,
+                            int64_t ckpt_interval);
+void kda_recurrent_bwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
+                            torch::Tensor beta, torch::Tensor A_log, torch::Tensor dt_bias,
+                            torch::Tensor cu_seqlens, torch::Tensor dout, torch::Tensor ckpt,
+                            torch::Tensor ckpt_offsets, std::optional<torch::Tensor> dht,
+                            torch::Tensor scratch, torch::Tensor dqs, torch::Tensor dkn,
+                            torch::Tensor dgk, torch::Tensor dbeta, torch::Tensor dv,
+                            std::optional<torch::Tensor> dh0, int64_t gate_mode, double lower_bound,
+                            double scale, double eps, bool l2norm, int64_t ckpt_interval);
 // DSv4 attention backward helpers (csrc/cuda/attention/dsv4_attn_bwd.cu)
 void dsv4_norm_rope_backward(torch::Tensor dy, c10::optional<torch::Tensor> src_rows,
                              c10::optional<torch::Tensor> x, c10::optional<torch::Tensor> w,
@@ -855,6 +873,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("delta") = py::none(), py::arg("lora_scale") = 1.0f,
           py::arg("out_scale_vec") = py::none(), py::arg("out_scale") = 1.0f,
           py::arg("requant") = false, py::arg("out_nonfinite_flag") = py::none());
+    m.def("kda_recurrent_fwd", &kda_recurrent_fwd_cuda,
+          "Strict KDA recurrent forward (kda-recurrent-cuda-v1)");
+    m.def("kda_recurrent_bwd", &kda_recurrent_bwd_cuda,
+          "Strict KDA recurrent backward (kda-recurrent-cuda-v1)");
     m.def("dsv4_norm_rope_backward", &dsv4_norm_rope_backward,
           "DSv4 attention backward: (gathered) rows -> RoPE transpose -> RMSNorm backward",
           py::arg("dy"), py::arg("src_rows"), py::arg("x"), py::arg("w"), py::arg("positions"),
