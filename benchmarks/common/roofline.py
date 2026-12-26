@@ -63,7 +63,7 @@ def device_roofs() -> DeviceRoofs:
     name = torch.cuda.get_device_name()
     if "H100" in name and "HBM3" in name:
         return H100_SXM
-    if "H20" in name:
+    if "H20" in name.replace("-", " ").split():
         return H20
     raise RuntimeError(f"no roofline table for {name!r}; add one to benchmarks/common/roofline.py")
 
