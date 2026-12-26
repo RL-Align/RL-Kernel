@@ -1,142 +1,134 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Record of a Streaming Wan rollout, a sequence of ``Chunk`` (RFC #1354 row 02).
-
-The caller decides which tensors to keep. In place of the others the record holds their digest. The
-fields follow the order in which the model runs, so ``first_divergence`` names the first place where
-two streams differ.
-"""
+"""Record of a Streaming Wan rollout, a sequence of ``StreamChunk`` (RFC #1354 row 02)."""
 
 from __future__ import annotations
 
 import hashlib
-import json
-from collections.abc import Sequence
-from dataclasses import dataclass, is_dataclass
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from itertools import zip_longest
-from os import PathLike
-from typing import Any
+from typing import NamedTuple
 
 import torch
-from safetensors import safe_open
-from safetensors.torch import save_file
 from torch import Tensor
 
-from rl_engine.moe.contract import tensor_sha256
+from rl_engine.models.wan.trajectory import (
+    TrajectoryMismatch,
+    WanTrajectory,
+    _tensor_bytes,
+    compare_trajectories,
+)
+
+NO_ADAPTER = "none"  # version of a forward without an adapter
 
 
-@dataclass(frozen=True, eq=False)
-class CacheEntry:
-    """K/V in the cache of one block."""
+class CacheEntry(NamedTuple):
+    """K/V of one block, each [B, tokens, heads, head_dim] or its ``digest``."""
 
     frames: tuple[int, ...]  # kept latent frames of the clip, in the order of K/V
     positions: tuple[int, ...]  # temporal position at which each of them is rotated
     rotated: bool  # whether K is stored after the rotation
-    adapter_version: str | None  # of the weights that computed K/V
-    keys: Tensor | str
-    values: Tensor | str
+    adapter_version: str  # of the weights that computed K/V
+    keys: Tensor
+    values: Tensor
+
+
+torch.serialization.add_safe_globals([CacheEntry])  # so that ``StreamChunk.load`` accepts it
+
+
+def digest(tensor: Tensor) -> Tensor:
+    """SHA-256 of dtype, shape and bytes of each sample, [B, 32]. A digest is returned as it is."""
+    if tensor.dtype == torch.uint8:
+        return tensor
+    rows = []
+    for x in tensor:
+        row = hashlib.sha256(f"{x.dtype}{list(x.shape)}".encode())
+        row.update(_tensor_bytes(x).contiguous().numpy().data)
+        rows.append(row.digest())
+    return torch.tensor(rows, dtype=torch.uint8)
+
+
+def _entry_digests(name: str, entries: Sequence[CacheEntry]) -> Iterator[tuple[None, str, Tensor]]:
+    for block, entry in enumerate(entries):
+        metadata = hashlib.sha256(repr(entry[:3]).encode()).digest()
+        yield None, f"{name}[{block}]", torch.tensor([metadata], dtype=torch.uint8)
+        yield None, f"{name}[{block}].keys", digest(entry.keys)
+        yield None, f"{name}[{block}].values", digest(entry.values)
+    yield None, f"{name}[{len(entries)}]", torch.empty(0)  # never equal to a further entry
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
-class Step:
-    """One forward of a chunk. A rollout ends each chunk with the timestep-0 pass."""
-
-    adapter_version: str | None  # None without an adapter
-    timestep: Tensor | str  # as passed to the model
-    sigmas: Tensor | str | None = None  # FP32, of this step and of the next one
-    latents: Tensor | str
-    # Output of each block, in the timestep-0 pass the K/V that the block writes.
-    blocks: tuple[Tensor | str | CacheEntry, ...] = ()
-    velocity: Tensor | str | None = None
-    clean_estimate: Tensor | str | None = None
-    noise: Tensor | str | None = None  # added after the step
-    log_prob: Tensor | str | None = None  # only where noise is added
-
-
-@dataclass(frozen=True, eq=False)
-class Chunk:
-    """One chunk of latent frames."""
+class StreamChunk(WanTrajectory):
+    """One chunk with initial noise in its first latent and the policy's ``adapter_version``."""
 
     index: int
     start_frame: int
     prompt_id: str
-    noise: Tensor | str
-    history: tuple[CacheEntry, ...]  # what every forward of the chunk reads, one entry per block
-    steps: tuple[Step, ...]
+    step_versions: tuple[str, ...]  # adapter of each denoising step
+    history: tuple[CacheEntry, ...]  # read by every step, one entry per block
+    block_outputs: Tensor  # [B, T, blocks, tokens, dim], or the digests [B, T, blocks, 32]
+    clean_estimates: Tensor  # [B, T, C, F, H, W]
+    clean_pass: tuple[CacheEntry, ...]  # written by the timestep-0 pass on the last latent
+
+    def __post_init__(self, take_ownership: bool) -> None:
+        super().__post_init__(take_ownership)
+
+        def snapshot(tensor: Tensor) -> Tensor:
+            """As in the base class: no graph, and no copy of a buffer that is handed over."""
+            tensor = tensor.detach()
+            if not take_ownership or tensor.untyped_storage().nbytes() > tensor.nbytes:
+                tensor = tensor.clone()
+            return tensor
+
+        for name in ("history", "clean_pass"):
+            entries = tuple(
+                entry._replace(
+                    adapter_version=str(entry.adapter_version),
+                    keys=snapshot(entry.keys),
+                    values=snapshot(entry.values),
+                )
+                for entry in getattr(self, name)
+            )
+            object.__setattr__(self, name, entries)
+        # ``load`` accepts no subclass of ``str``.
+        object.__setattr__(self, "prompt_id", str(self.prompt_id))
+        object.__setattr__(self, "step_versions", tuple(map(str, self.step_versions)))
+
+        steps = self.all_timesteps.shape[1]
+        allowed = [(self.adapter_version,) * steps]
+        if not self.clean_pass:
+            # The KL forward of TempAct has no adapter, reads history built with one, writes no K/V.
+            allowed.append((NO_ADAPTER,) * steps)
+        versions = {entry.adapter_version for entry in self.history + self.clean_pass}
+        if self.step_versions not in allowed or versions - {self.adapter_version}:
+            raise ValueError(
+                f"chunk {self.index} of {self.adapter_version} mixes adapters: "
+                f"steps {self.step_versions}, cache {sorted(versions)}"
+            )
+
+    def _observations(self) -> Iterator[tuple[int | None, str, Tensor]]:
+        yield from _entry_digests("history", self.history)
+        for step, name, tensor in super()._observations():
+            if name == "velocity":
+                for block, output in enumerate(self.block_outputs[:, step].unbind(1)):
+                    yield step, f"block_outputs[{block}]", digest(output)
+            yield step, name, tensor
+            if name == "velocity":
+                yield step, "clean_estimates", self.clean_estimates[:, step]
+        yield from _entry_digests("clean_pass", self.clean_pass)
 
 
-def digest(tensor: Tensor) -> str:
-    """Dtype, shape and SHA-256 of the bytes."""
-    # squeeze, because tensor_sha256 fails for one value out of a row, such as log_probs[:, 1].
-    return f"{tensor.dtype}{list(tensor.shape)} {tensor_sha256(tensor.squeeze())}"
-
-
-def save_chunk(chunk: Chunk, path: str | PathLike[str]) -> None:
-    """Write a chunk and the tensors that it keeps as one safetensors file."""
-    tensors = {}
-
-    def encode(node: Any) -> Any:
-        if not isinstance(node, Tensor):
-            return vars(node)
-        # A copy, because safetensors rejects overlapping views, such as the sigmas of two steps.
-        tensor = node.to("cpu", copy=True, memory_format=torch.contiguous_format)
-        name = digest(tensor)
-        tensors[name] = tensor
-        return {"tensor": name}
-
-    record = json.dumps(chunk, default=encode)
-    sha256 = hashlib.sha256(record.encode()).hexdigest()
-    save_file(tensors, path, metadata={"chunk": record, "sha256": sha256})
-
-
-def load_chunk(path: str | PathLike[str]) -> Chunk:
-    """Read a chunk. Its record, its tensors and its adapter versions are checked."""
-    with safe_open(path, framework="pt") as file:
-        metadata = file.metadata()
-        if hashlib.sha256(metadata["chunk"].encode()).hexdigest() != metadata["sha256"]:
-            raise ValueError(f"the record in {path} has changed")
-
-        def build_node(node: dict[str, Any]) -> Tensor | CacheEntry | Step | Chunk:
-            if "tensor" in node:
-                tensor = file.get_tensor(node["tensor"])
-                if (found := digest(tensor)) != node["tensor"]:
-                    raise ValueError(f"{path} holds {found} as {node['tensor']}")
-                return tensor
-            node = {name: tuple(v) if isinstance(v, list) else v for name, v in node.items()}
-            kind = CacheEntry if "frames" in node else Step if "timestep" in node else Chunk
-            return kind(**node)
-
-        chunk = json.loads(metadata["chunk"], object_hook=build_node)
-    versions = {entry.adapter_version for entry in chunk.history}
-    for step in chunk.steps:
-        written = {entry.adapter_version for entry in step.blocks if isinstance(entry, CacheEntry)}
-        # The KL forward of TempAct has no adapter, reads history built with one and writes no K/V.
-        if step.adapter_version is not None or written:
-            versions |= {step.adapter_version, *written}
-    if len(versions) > 1:
-        raise ValueError(f"chunk {chunk.index} mixes the adapters {sorted(map(str, versions))}")
-    return chunk
-
-
-def _divergence(expected: Any, actual: Any, place: str) -> str | None:
-    """First place at or below ``place`` where two nodes of a record differ."""
-    if isinstance(expected, tuple) and isinstance(actual, tuple):
-        pairs = enumerate(zip_longest(expected, actual))
-        found = (_divergence(*pair, f"{place}[{idx}]") for idx, pair in pairs)
-    elif is_dataclass(expected) and is_dataclass(actual):
-        fields = vars(expected).items()
-        found = (_divergence(v, getattr(actual, name), f"{place}.{name}") for name, v in fields)
-    else:
-        expected, actual = (digest(v) if isinstance(v, Tensor) else v for v in (expected, actual))
-        return None if expected == actual else place
-    return next(filter(None, found), None)
-
-
-def first_divergence(expected: Sequence[Chunk], actual: Sequence[Chunk]) -> str | None:
-    """Place of the first value that differs between two streams, or None if they are equal."""
-    for pair in zip_longest(expected, actual):
-        index = next(chunk.index for chunk in pair if chunk)
-        if place := _divergence(*pair, f"chunk[{index}]"):
-            return place
+def compare_streams(
+    expected: Sequence[StreamChunk], actual: Sequence[StreamChunk]
+) -> tuple[int, TrajectoryMismatch] | None:
+    """The first chunk that differs and the first place in it. Its history precedes step zero."""
+    for lhs, rhs in zip_longest(expected, actual):
+        index = (lhs or rhs).index
+        for field in ("index", "start_frame", "prompt_id", "step_versions"):
+            if getattr(lhs, field, None) != getattr(rhs, field, None):
+                return index, TrajectoryMismatch(field)
+        if mismatch := compare_trajectories(lhs, rhs):
+            return index, mismatch
     return None
