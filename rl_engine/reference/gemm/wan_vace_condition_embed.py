@@ -22,8 +22,12 @@ def validate_wan_vace_condition(
 ) -> int:
     """Check shapes, dtypes and devices, and return the token count before padding.
 
-    Not checked, because the tensors do not show it: the channel order and the finite values
-    of the condition, and whether its token grid and batch size fit the main chain.
+    Accepted without an error, with the row of RFC #1353 or the caller that has to check it:
+    - NaN or Inf: in the stored condition row 03, in weight and bias the caller. A check here
+      would stall the GPU at every step.
+    - Channels, frames or samples in the wrong order (rows 02 and 03).
+    - Missing frames, which are padded (row 02).
+    - A token grid or batch size that does not fit the main chain (row 05).
     """
     _, channels, _, frames, height, width = validate_wan_patch_embed(condition, weight, bias)
     if channels != VACE_CONDITION_CHANNELS:
@@ -32,9 +36,9 @@ def validate_wan_vace_condition(
         raise TypeError(f"a bfloat16 bias is required, got {None if bias is None else bias.dtype}")
     if type(seq_len) is not int:
         raise TypeError(f"seq_len must be an int, got {type(seq_len).__name__}")
+    if condition.numel() == 0:
+        raise ValueError(f"condition is empty, got shape {tuple(condition.shape)}")
     tokens = frames * height * width
-    if tokens == 0:
-        raise ValueError(f"condition has no tokens, got shape {tuple(condition.shape)}")
     if seq_len < tokens:
         raise ValueError(f"seq_len ({seq_len}) is below the {tokens} tokens of the condition")
     return tokens

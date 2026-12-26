@@ -35,7 +35,11 @@ def wan_vace_condition_embed(
 
     ``weight`` is ``(N, 96, 1, 2, 2)`` and ``bias`` is ``(N,)``, both BF16. ``seq_len`` is the
     token count of the main chain, with any sequence-parallel padding; a longer condition is
-    refused. ``out_dtype`` is BF16 (default) or FP32, the value before the cast.
+    refused. ``out_dtype`` is BF16 (default) or FP32, the value before the cast. An FP32 output
+    takes another backward kernel, and its gradients can have other bits: runs that must agree
+    use the same ``out_dtype``.
+
+    Do not change the output in place. Without padding it is a view that autograd protects.
     """
     validate_wan_vace_condition(condition, weight, bias, seq_len=seq_len)
     tokens = wan_patch_embed(condition, weight, bias, out_dtype=out_dtype)

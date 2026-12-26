@@ -25,7 +25,7 @@ from rl_engine.reference.gemm.wan_vace_condition_embed import (
 BF16, FP32 = torch.bfloat16, torch.float32
 TIER = {BF16: (5.0e-2, 2.0e-2), FP32: (1.0e-4, 1.0e-4)}  # atol, rtol
 
-# (N, F, H, W, extra tokens), batch 2. ``recipe`` is the condition of the ``vace-recipe`` fixture.
+# (N, F, H, W, extra tokens). ``recipe`` has the shape of the ``vace-recipe`` condition.
 CASES = {
     "recipe": (1536, 11, 30, 52, 2),
     "width_5120": (5120, 3, 16, 20, 40),
@@ -61,12 +61,20 @@ def _inputs(case: str, batch: int = 2):
     return condition, weight, bias, draw(batch, tokens + extra, n), tokens
 
 
-def _run(fn, condition, weight, bias, dy, seq_len):
+def _run(fn, condition, weight, bias, dy, seq_len, **kwargs):
     """Output and the gradients of condition, weight and bias."""
     leaves = [t.clone().requires_grad_() for t in (condition, weight, bias)]
-    y = fn(*leaves, seq_len=seq_len)
+    y = fn(*leaves, seq_len=seq_len, **kwargs)
     y.backward(dy)
     return [y.detach(), *(t.grad for t in leaves)]
+
+
+def _assert_in_tier(name: str, value: torch.Tensor, ref: torch.Tensor, dtype: torch.dtype) -> None:
+    ratio = _ratio(value, ref, dtype)
+    print(f"{name} {dtype}: {ratio:.3f} of the limit")
+    assert ratio <= 1.0, name
+    for factor in (0.0, 0.5, 1.1):
+        assert _ratio(value.double() * factor, ref, dtype) > 1.0, (name, factor)
 
 
 def _reference(condition, weight, bias, dy):
@@ -86,7 +94,8 @@ def _wrong_inputs():
         "condition_4d": (ValueError, "5-D", dict(c=zeros(96, 2, 4, 6))),
         "odd_height": (ValueError, "divisible", dict(c=zeros(1, 96, 2, 5, 6))),
         "odd_width": (ValueError, "divisible", dict(c=zeros(1, 96, 2, 4, 7))),
-        "no_frames": (ValueError, "no tokens", dict(c=zeros(1, 96, 0, 4, 6))),
+        "no_frames": (ValueError, "empty", dict(c=zeros(1, 96, 0, 4, 6))),
+        "no_samples": (ValueError, "empty", dict(c=zeros(0, 96, 2, 4, 6))),
         "condition_fp32": (TypeError, "bfloat16", dict(c=zeros(1, 96, 2, 4, 6, dtype=FP32))),
         "weight_fp32": (TypeError, "bfloat16", dict(w=zeros(8, 96, 1, 2, 2, dtype=FP32))),
         "bias_fp32": (TypeError, "bfloat16 bias", dict(b=zeros(8, dtype=FP32))),
@@ -144,9 +153,11 @@ def test_reduction_tier(case: str) -> None:
     assert y.dtype == BF16 and y.is_contiguous()
     assert not y[:, tokens:].view(torch.int16).any()  # +0.0, not -0.0
 
-    # The same launches with an FP32 output. dX is compared per patch, dW per flat kernel.
+    # The same launches with an FP32 output. dX is compared per patch.
     patches, grad = unfold_wan_patches(c), dy[:, :tokens].flatten(0, 1).contiguous()
-    y_fp32 = wvc.wan_vace_condition_embed(c, w, b, seq_len=seq_len, out_dtype=FP32)
+    y_fp32, *grads_fp32_output = _run(
+        wvc.wan_vace_condition_embed, c, w, b, dy.float(), seq_len, out_dtype=FP32
+    )
     dx_fp32 = wtl.gemm(grad, w.flatten(1), out_dtype=FP32).view_as(patches)
     dw_fp32 = wtl.gemm(grad, patches.flatten(0, 1), a_t=True, out_dtype=FP32).view_as(w)
     db_fp32 = triton_dbias(grad, out_dtype=FP32)
@@ -158,12 +169,13 @@ def test_reduction_tier(case: str) -> None:
         ("dbias", db, db_fp32, db_ref),
     ):
         assert _same_bits(fp32.to(BF16), public), name
-        for value, dtype in ((fp32, FP32), (public, BF16)):
-            ratio = _ratio(value, ref, dtype)
-            print(f"{case} {name} {dtype}: {ratio:.3f} of the limit")
-            assert ratio <= 1.0, name
-            for factor in (0.0, 0.5, 1.1):
-                assert _ratio(value.double() * factor, ref, dtype) > 1.0, (name, factor)
+        _assert_in_tier(f"{case} {name}", fp32, ref, FP32)
+        _assert_in_tier(f"{case} {name}", public, ref, BF16)
+
+    # An FP32 output takes another backward kernel. Its gradients are BF16 too.
+    for name, value, ref in zip(("dX", "dW", "dbias"), grads_fp32_output, (dx_ref, dw_ref, db_ref)):
+        assert value.dtype == BF16, name
+        _assert_in_tier(f"{case} {name} of the FP32 output", value, ref, BF16)
 
 
 @needs_cuda
