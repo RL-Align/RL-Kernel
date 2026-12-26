@@ -13,7 +13,7 @@ from threading import Lock
 
 import torch
 
-from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+from rl_engine.backends.extension import _C, _EXT_AVAILABLE, sm100_build
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.runtime.policy import rl_kernel_mode, route_report_enabled
 
@@ -21,7 +21,7 @@ _BACKEND_ENV = "RL_KERNEL_DET_GEMM_BACKEND"
 _AUTO_BACKEND = "auto"
 _SM90_BACKEND = "sm90"
 _CUBLASLT_BACKEND = "cublaslt_nosplitk"
-_CUBLASLT_CONFIGURED = False
+_CUBLASLT_CONFIGURED: int | None = None  # compute capability (major) the contract was validated for
 _ROUTE_REPORTED = False
 _ROUTE_REPORT_LOCK = Lock()
 
@@ -99,17 +99,18 @@ def _report_strict_route_once() -> None:
     )
 
 
-def _configure_cublaslt_nosplitk(a: torch.Tensor | None = None) -> None:
-    """Validate the Hopper batch-invariant cuBLASLt contract once per process."""
+def _configure_cublaslt_nosplitk(a: torch.Tensor | None = None, *, major: int = 9) -> None:
+    """Validate the Hopper batch-invariant cuBLASLt contract once per process (``major`` 10: the
+    no-split-K setting only, for the input gradient of an SM100 build)."""
 
     global _CUBLASLT_CONFIGURED
-    if _CUBLASLT_CONFIGURED:
+    if _CUBLASLT_CONFIGURED == major:
         return
     if torch._dynamo.is_compiling():
         raise RuntimeError("cublaslt_nosplitk must be configured before torch.compile tracing")
     device = None if a is None else a.device
-    if torch.cuda.get_device_capability(device)[0] != 9:
-        raise RuntimeError("cublaslt_nosplitk is currently validated only on SM90")
+    if torch.cuda.get_device_capability(device)[0] != major:
+        raise RuntimeError(f"cublaslt_nosplitk is currently validated only on SM{major}0")
     workspace = os.getenv("CUBLAS_WORKSPACE_CONFIG", "").strip()
     if workspace != ":16:8":
         raise RuntimeError(
@@ -122,7 +123,7 @@ def _configure_cublaslt_nosplitk(a: torch.Tensor | None = None) -> None:
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
     torch.backends.cuda.preferred_blas_library("cublaslt")
-    _CUBLASLT_CONFIGURED = True
+    _CUBLASLT_CONFIGURED = major
 
 
 def _require_sm90_backend() -> None:
@@ -179,9 +180,10 @@ def cublaslt_nosplitk_input_gradient(
     grad_output: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
     """``dX = dY @ weight`` on cuBLASLt without split-K, whatever ``RL_KERNEL_DET_GEMM_BACKEND``
-    selects; raises unless the process started with the no-split-K contract (SM90)."""
+    selects; raises unless the process started with the no-split-K contract (SM90, or SM100 in a
+    ``KERNEL_ALIGN_SM100=1`` build: deterministic run to run, no forward uses it there)."""
 
-    _configure_cublaslt_nosplitk(grad_output)
+    _configure_cublaslt_nosplitk(grad_output, major=10 if sm100_build() else 9)
     return torch.mm(grad_output, weight)
 
 

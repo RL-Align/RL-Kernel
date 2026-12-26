@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import torch
 
-from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+from rl_engine.backends.cuda.gemm import seg8_sm100 as sm100
+from rl_engine.backends.cuda.gemm.seg8_gemm import _require, seg8_sm90_available
+from rl_engine.backends.extension import _C, sm100_build
 from rl_engine.contracts.operators import seg8_gemm as contract
 
 # Fold segments in-CTA while the grid has at least this many CTAs (H100: 132 SMs).
@@ -29,25 +31,6 @@ _MIN_CTAS = 132
 # tokens and dW over the N_out rows) run the capped persistent grid with the TMA-store epilogue
 # (``max_ctas=-1``); smaller ones keep one cluster per work item (``max_ctas=0``). Schedule only.
 _PERSIST_MN_MIN_M = 2048
-
-
-def seg8_sm90_available() -> bool:
-    marker = getattr(_C, "seg8_gemm_sm90_compiled", None)
-    return bool(_EXT_AVAILABLE and callable(marker) and marker())
-
-
-def _require(a: torch.Tensor, w: torch.Tensor) -> None:
-    if not seg8_sm90_available():
-        raise RuntimeError(
-            f"{contract.CONTRACT_VERSION} requires rl_engine._C built with "
-            "KERNEL_ALIGN_DET_GEMM_SM90=1; refusing any fallback"
-        )
-    if not (a.is_cuda and w.is_cuda) or a.device != w.device:
-        raise RuntimeError(f"{contract.CONTRACT_VERSION}: inputs must share one CUDA device")
-    if torch.cuda.get_device_capability(a.device)[0] != 9:
-        raise RuntimeError(f"{contract.CONTRACT_VERSION} is scoped to SM90 (H100)")
-    if a.dtype != torch.bfloat16 or w.dtype != torch.bfloat16:
-        raise RuntimeError(f"{contract.CONTRACT_VERSION}: BF16 inputs only")
 
 
 def select_per_cta(m: int, n: int, segments: int) -> int:
@@ -228,6 +211,17 @@ def seg8_gemm_mn(
             "pass contiguous tensors (no transposing copy is made)"
         )
     n = w.size(1)
+    if sm100_build():
+        return sm100.gemm(
+            a,
+            w,
+            a_mn=a_mn,
+            b_mn=True,
+            segments=segments,
+            out_fp32=out_fp32,
+            schedule=schedule,
+            k_total=kt,
+        )
     if isinstance(schedule, str):
         if schedule != "auto":
             raise ValueError(f"unknown {contract.CONTRACT_VERSION} schedule {schedule!r}")
@@ -303,6 +297,17 @@ def seg8_gemm_trim(
             "pass contiguous tensors (no copy is made)"
         )
     n = w.size(1) if b_mn else w.size(0)
+    if sm100_build():
+        return sm100.gemm(
+            a,
+            w,
+            a_mn=a_mn,
+            b_mn=b_mn,
+            segments=segments,
+            out_fp32=out_fp32,
+            schedule=schedule,
+            k_total=kt,
+        )
     if isinstance(schedule, str):
         if schedule != "auto":
             raise ValueError(f"unknown {contract.CONTRACT_VERSION} schedule {schedule!r}")
@@ -371,6 +376,10 @@ def seg8_gemm_mn_lanes(
             raise ValueError(f"{name} must be 1 or 2")
     if trim and cluster_m not in (None, 1):
         raise ValueError("the trimmed instances run cluster_m = 1 only")
+    if sm100_build():
+        return sm100.gemm_lanes(
+            a, w, lanes=int(lanes), seg_per_lane=int(seg_per_lane), combine=combine, a_mn=a_mn
+        )
     with torch.cuda.device(a.device):
         return _C.seg8_gemm_sm90_mn_lanes(
             a, w, bool(a_mn), True, int(lanes), int(seg_per_lane), bool(combine),

@@ -25,7 +25,8 @@ that does not grow with the token count:
 Peak scratch (D = 6656): dHidden pass DH_ROWS x (4 D + 6 x 16384) bytes = 183 MiB (FP32 gh
 rows + BF16 projection, softcap and dx blocks), dW pass DW_COLS x 4 D + 6 x DW_ROWS x DW_COLS
 bytes = 200 MiB (FP32 carry + the three BF16 blocks), whatever the token count (plus the [N]
-row vectors, 20 bytes per row). The outputs (grad_hidden [N, D], grad_weight [V, D], BF16) are not
+row vectors, 20 bytes per row). A ``KERNEL_ALIGN_SM100=1`` build runs the SM100 engine kernels
+(``_C.softcap_{projection,dh,dw}_sm100``) in the same passes. The outputs (grad_hidden [N, D], grad_weight [V, D], BF16) are not
 scratch. Nothing is cached by the forward. No host synchronisation.
 """
 
@@ -35,6 +36,8 @@ from typing import Optional
 
 import torch
 
+from rl_engine.backends.extension import sm100_build
+
 ROW_TILE = 256  # the reference's dW row block
 VOCAB_TILE = 1 << 14  # the reference's vocabulary tile (dHidden chain length)
 
@@ -43,13 +46,13 @@ DW_COLS = 4096  # vocabulary columns per dW carry slice (any count: columns are 
 DW_ROWS = 4096  # rows per dW chunk (a multiple of ROW_TILE: the fold splits at block edges)
 assert DW_ROWS % ROW_TILE == 0
 
-_SYMBOLS = (
-    "softcap_projection_wgmma_sm90",
-    "softcap_z_bf16",
-    "softcap_dz_vjp_bf16",
-    "softcap_dh_wgmma_sm90",
-    "softcap_dw_wgmma_sm90",
+# The engine kernels of this _C build; z and the dz / VJP are architecture-independent.
+_PROJECTION, _DH, _DW = (
+    ("softcap_projection_sm100", "softcap_dh_sm100", "softcap_dw_sm100")
+    if sm100_build()
+    else ("softcap_projection_wgmma_sm90", "softcap_dh_wgmma_sm90", "softcap_dw_wgmma_sm90")
 )
+_SYMBOLS = (_PROJECTION, "softcap_z_bf16", "softcap_dz_vjp_bf16", _DH, _DW)
 # Every [rows, columns] block of this backward stays far below int32 element offsets.
 _INT32 = 1 << 31
 
@@ -71,7 +74,7 @@ def bounded_backward_applies(
     hidden_dtype: torch.dtype,
     weight_dtype: torch.dtype,
 ) -> bool:
-    """True when this backward covers the call: SM90 CUDA, BF16, bias-free, D % 32 == 0,
+    """True when this backward covers the call: the CUDA architecture of the _C build, BF16, bias-free, D % 32 == 0,
     contiguous 16-byte-aligned operands and an extension that has the five kernels."""
     if bias is not None or torch.version.hip:
         return False
@@ -90,7 +93,7 @@ def bounded_backward_applies(
         return False
     if hidden_2d.data_ptr() % 16 or weight.data_ptr() % 16:
         return False
-    if torch.cuda.get_device_capability(hidden_2d.device)[0] != 9:
+    if torch.cuda.get_device_capability(hidden_2d.device)[0] != (10 if sm100_build() else 9):
         return False
     return _ext() is not None
 
@@ -101,7 +104,7 @@ def _pitch(cols: int) -> int:
 
 def _tile_dx(C, x_rows, w_tile, proj, dx, rows, v0, lse, grad, target, target_grad, mult, cap):
     """dx [rows, w] (BF16) of one [row chunk, vocabulary slice] block, written into ``dx``."""
-    C.softcap_projection_wgmma_sm90(x_rows, w_tile, proj)
+    getattr(C, _PROJECTION)(x_rows, w_tile, proj)
     z = C.softcap_z_bf16(proj, mult, cap)
     C.softcap_dz_vjp_bf16(proj, z, lse, grad, target, target_grad, v0, mult, cap, dx)
     del z
@@ -171,7 +174,7 @@ def bounded_softcap_backward_sm90(
                     )
                     if compute_grad_hidden:
                         last = i == len(tiles) - 1
-                        C.softcap_dh_wgmma_sm90(
+                        getattr(C, _DH)(
                             dx,
                             wt,
                             gh[:rows] if gh is not None else unused,
@@ -181,7 +184,7 @@ def bounded_softcap_backward_sm90(
                         )
                     if fused and compute_grad_weight:
                         # All n rows are in this chunk: the single-call 256-row block fold.
-                        C.softcap_dw_wgmma_sm90(dx, x, gw[v0:v1], n)
+                        getattr(C, _DW)(dx, x, gw[v0:v1], n)
             # Release the pass's blocks (the loop's views too) before the dW pass allocates.
             del proj, dx, proj_flat, dx_buf, gh
         if compute_grad_weight and not fused:
@@ -204,9 +207,7 @@ def bounded_softcap_backward_sm90(
                         C, x[r0:r1], wt, proj, dx, rows, v0,
                         lp[r0:r1], grad[r0:r1], tp[r0:r1], tg[r0:r1], mult, cap,
                     )
-                    C.softcap_dw_wgmma_sm90(
-                        dx, x[r0:r1], gw[v0:v1], rows, carry[:w], r0 > 0, r1 == n
-                    )
+                    getattr(C, _DW)(dx, x[r0:r1], gw[v0:v1], rows, carry[:w], r0 > 0, r1 == n)
             del proj, dx, proj_flat, dx_buf, carry
     if gh_out is not None:
         gh_out = gh_out.reshape(tuple(lead_shape) + (d,))

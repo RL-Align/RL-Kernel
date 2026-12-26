@@ -2,7 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """seg8_fp32_sm90.v1 MN-major (transposed) operand mode and the strict gate/up + SwiGLU op.
 
-GPU tests (SM90 builds only): the MN-major GEMM read in place gives the bytes of the K-major GEMM
+GPU tests (SM90 or SM100 builds): the MN-major GEMM read in place gives the bytes of the K-major GEMM
 on the transposed copies for every schedule; the trimmed fixed-cost instances (``seg8_gemm_trim``)
 give the bytes of the default instances in every mode and schedule; the lane-grouped MN-major call
 gives the bytes of the per-lane calls; the vectorized packed F5 kernels give the bytes of the scalar
@@ -15,22 +15,10 @@ GEMM -> F5 for every schedule; and the op's forward / backward equal the strict 
 import pytest
 import torch
 
-HAS_SM90 = (
-    torch.cuda.is_available()
-    and getattr(torch.version, "hip", None) is None
-    and torch.cuda.get_device_capability()[0] == 9
-)
+from tests.helpers.strict_build import strict_major
 
-
-def _sm90_ext() -> bool:
-    if not HAS_SM90:
-        return False
-    from rl_engine.backends.cuda.gemm.seg8gu_gemm import seg8_sm90_available
-
-    return seg8_sm90_available()
-
-
-needs_sm90 = pytest.mark.skipif(not _sm90_ext(), reason="needs SM90 and the seg8 SM90 extension")
+needs_seg8 = pytest.mark.skipif(not strict_major(), reason="needs SM90 or SM100 and its seg8 build")
+needs_sm90 = pytest.mark.skipif(strict_major() != 9, reason="an SM90 schedule; needs that build")
 
 
 # --------------------------------------------------------------------------------------------
@@ -68,12 +56,18 @@ def test_trim_entry_surface():
         assert callable(_C.seg8_gemm_sm90_trim)
 
 
-def test_static_routes_of_the_muse_gate_up_shapes():
+def test_static_routes_of_the_muse_gate_up_shapes(monkeypatch):
     """CPU: every route is a static function of the shapes. Inference: decode (M <= 64) takes the
     partial-tree tail, M = 2048 the trimmed GEMM + vectorized F5, M = 8192 the fused split-B
     launch (TP1 and TP2). dW: the persistent TMA-store grid at T = 2048, trimmed at T = 8192."""
+    from rl_engine.backends import extension
     from rl_engine.ops.gemm import seg8_gateup_swiglu as op
 
+    monkeypatch.setattr(extension, "sm100_build", lambda: True)  # one fused launch at every M
+    for m in (1, 64, 2048, 8192):
+        assert op._forward_route(m, 2 * 19968) == "fused"
+        assert op._forward_route(m, 2 * 4000) == "gemm_f5"
+    monkeypatch.setattr(extension, "sm100_build", lambda: False)
     for n2 in (2 * 19968, 2 * 9984):
         for m in (1, 8, 64):
             assert op._forward_route(m, n2) == "partial_tree"
@@ -107,7 +101,7 @@ def _kmajor_reference_copy(t: torch.Tensor) -> torch.Tensor:
     return t.t().contiguous()
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize(
     "a_mn,m,n,k,segments",
     [
@@ -165,7 +159,7 @@ def _mixed_bf16(shape, seed: int) -> torch.Tensor:
 _F5_SHAPES = [(1, 19968), (3, 19968), (64, 9984), (257, 9984), (5, 8), (70000, 8), (2, 4104)]
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize(
     "a_mn,b_mn,m,n,k,segments",
     [
@@ -205,7 +199,7 @@ def test_trim_instances_equal_default_instances(a_mn, b_mn, m, n, k, segments):
                     assert torch.equal(_bits(again), _bits(out)), (s, cn, out_fp32)
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("rows,width", _F5_SHAPES)
 @pytest.mark.parametrize("gen", (_random_bf16_bits, _mixed_bf16))
 def test_vec_packed_f5_matches_the_scalar_kernels_bits(rows, width, gen):
@@ -226,7 +220,7 @@ def test_vec_packed_f5_matches_the_scalar_kernels_bits(rows, width, gen):
     assert torch.equal(_bits(dgu[:, width:]), _bits(ref_u))
 
 
-@needs_sm90
+@needs_seg8
 def test_vec_packed_f5_fails_closed():
     from rl_engine.backends.extension import _C
 
@@ -239,7 +233,7 @@ def test_vec_packed_f5_fails_closed():
         _C.swiglu_packed_backward_dgu_vec(_rand((4, 8), seed=3), _rand((4, 32), seed=4))
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize(
     "m,n,k_lane,seg_per_lane",
     [
@@ -274,7 +268,7 @@ def test_mn_lanes_equal_the_per_lane_calls(m, n, k_lane, seg_per_lane):
                 assert torch.equal(_bits(dx), _bits((roots[0] + roots[1]).to(torch.bfloat16)))
 
 
-@needs_sm90
+@needs_seg8
 def test_mn_lanes_fail_closed():
     from rl_engine.backends.cuda.gemm.seg8gu_gemm import seg8_gemm_mn_lanes
 
@@ -291,7 +285,7 @@ def test_mn_lanes_fail_closed():
         seg8_gemm_mn_lanes(a, w[:512], lanes=2, seg_per_lane=4, combine=True)  # K mismatch
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize(
     "m,n,k_lane,seg_per_lane",
     [
@@ -374,7 +368,7 @@ def test_mn_major_persistent_tma_store_is_schedule_only(a_mn, m, n, k, segments)
                     assert torch.equal(_bits(out2), _bits(out)), (s, mc, out_fp32)
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("tp,n_full", ((1, 2048), (2, 2048), (8, 2560)))
 def test_gateup_swiglu_matches_the_strict_composition(tp, n_full):
     from rl_engine.backends.cuda.gemm.seg8gu_gemm import seg8_linear_forward
@@ -413,7 +407,7 @@ def test_gateup_swiglu_matches_the_strict_composition(tp, n_full):
             assert torch.equal(_bits(dx[0]), _bits(rg)) and torch.equal(_bits(dx[1]), _bits(ru))
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("tp", (1, 2))
 def test_gateup_swiglu_large_m_routes_match_the_strict_composition(tp):
     """T = 4608 tokens: the fused inference forward (M >= 4096) and the trimmed dW (72 k-tiles per
@@ -453,7 +447,7 @@ def test_gateup_swiglu_large_m_routes_match_the_strict_composition(tp):
             assert torch.equal(_bits(dx[0]), _bits(rg)) and torch.equal(_bits(dx[1]), _bits(ru))
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize(
     "m,ns,k",
     [
@@ -509,7 +503,7 @@ def test_fused_forward_matches_the_composition_for_every_schedule(m, ns, k):
         assert torch.equal(_bits(out), _bits(seg8_gateup_swiglu_forward(x2, w_gu)))
 
 
-@needs_sm90
+@needs_seg8
 def test_mn_major_fails_closed():
     from rl_engine.backends.cuda.gemm.seg8gu_gemm import seg8_gemm_mn
 
@@ -650,7 +644,7 @@ def test_tree_combine_swiglu_equals_combine_then_f5(m, h):
                            _bits(_C.swiglu_packed_forward(root)))
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("tp", (1, 2))
 def test_decode_forward_matches_the_composition_and_replays_in_a_graph(tp):
     from rl_engine.backends.cuda.gemm.seg8gu_gemm import seg8_linear_forward
@@ -719,7 +713,7 @@ def _zero_pad_rows(t: torch.Tensor, rows: int) -> torch.Tensor:
     return out
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("t", (1, 63, 511, 513, 700, 2049))
 @pytest.mark.parametrize("persistent", (True, False))
 def test_mn_tail_k_total_equals_the_zero_padded_call(t, persistent):
@@ -750,7 +744,7 @@ def test_mn_tail_k_total_equals_the_zero_padded_call(t, persistent):
             assert torch.equal(_bits(out), _bits(ref))
 
 
-@needs_sm90
+@needs_seg8
 def test_mn_tail_k_total_fails_closed():
     from rl_engine.backends.cuda.gemm.seg8gu_gemm import seg8_gemm_mn, seg8_gemm_trim
 
@@ -764,10 +758,14 @@ def test_mn_tail_k_total_fails_closed():
     with pytest.raises(RuntimeError):
         from rl_engine.backends.extension import _C
 
-        _C.seg8_gemm_sm90_mn(_rand((264, 700), seed=86), w, False, True, 8, 8, False, k_total=1024)
+        a = _rand((264, 700), seed=86)  # an [M, K] operand has no token tail
+        if strict_major() == 10:
+            _C.seg8_gemm_sm100(a, w, 8, a_mn=False, b_mn=True, k_total=1024)
+        else:
+            _C.seg8_gemm_sm90_mn(a, w, False, True, 8, 8, False, k_total=1024)
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("tp", (1, 2))
 @pytest.mark.parametrize("t", (1, 511, 513, 700, 2049))
 def test_gateup_swiglu_token_tail_matches_the_padded_composition(tp, t):

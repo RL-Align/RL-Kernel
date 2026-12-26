@@ -11,6 +11,7 @@ import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from rl_engine.backends.extension import sm100_build
 from rl_engine.reference.logprob.softcap_linear_logp import (
     CANONICAL_VOCAB_TILE,
     SoftcapLinearLogpOp,
@@ -20,6 +21,7 @@ from rl_engine.reference.logprob.softcap_linear_logp import (
     softcap_linear_logp_tile_partials,
     softcap_transform,
 )
+from tests.helpers.strict_build import strict_major
 
 MULT = 0.19611613513818404
 CAP = 20.0
@@ -846,8 +848,11 @@ def test_partials_and_autograd_reject_out_of_range_targets(device):
                 entry(hidden, weight, target, cap=CAP, multiplier=MULT)
 
 
+SOFTCAP_KERNEL = "softcap_linear_logp_sm100" if sm100_build() else "fused_softcap_linear_logp_sm90"
+
+
 def _softcap_cuda_available():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+    if not strict_major():
         return False
     try:
         from rl_engine.backends.cuda.logprob.softcap_linear_logp import _cuda_available
@@ -857,10 +862,30 @@ def _softcap_cuda_available():
         return False
 
 
-requires_sm90 = pytest.mark.skipif(
+requires_strict_cuda = pytest.mark.skipif(
     not _softcap_cuda_available(),
-    reason="CUDA softcap kernel requires an SM90 device and a built extension symbol",
+    reason="CUDA softcap kernel requires an SM90 or SM100 device and its extension build",
 )
+
+
+@pytest.fixture(autouse=True)
+def _sm100_kernels(monkeypatch):
+    """An SM100 build has the Muse overlay's kernels only (no reference path to fall back to)."""
+
+    if sm100_build():
+        from rl_engine.ops import muse_overlay
+
+        monkeypatch.setenv(muse_overlay.OVERLAY_ENV, "1")
+
+
+def _refused_on_sm100(call):
+    """Out of the SM100 kernels' scope: the call must raise there (True); elsewhere it runs."""
+
+    if not sm100_build():
+        return False
+    with pytest.raises(RuntimeError, match="refusing any other path"):
+        call()
+    return True
 
 
 @pytest.fixture(
@@ -929,7 +954,7 @@ def test_triton_concentrated_target_gradient(target_probability_case):
     _check_concentrated_target(triton_softcap_linear_logp, "cuda", target_probability_case)
 
 
-@requires_sm90
+@requires_strict_cuda
 def test_cuda_concentrated_target_gradient(target_probability_case):
     from rl_engine.backends.cuda.logprob.softcap_linear_logp import CudaSoftcapLinearLogpOp
     from rl_engine.backends.shared.triton.logprob.softcap_linear_logp import (
@@ -971,7 +996,7 @@ def test_triton_forward_matches_fp64_and_backward(n, d, v):
     assert _normalized_rms(dw, rdw) <= GRAD_RMS
 
 
-@requires_sm90
+@requires_strict_cuda
 def test_cuda_forward_matches_reference():
     from rl_engine.backends.cuda.logprob.softcap_linear_logp import (
         CudaSoftcapLinearLogpOp,
@@ -1003,7 +1028,7 @@ def test_cuda_forward_matches_reference():
     assert _normalized_rms(dw, rdw) <= GRAD_RMS
 
 
-@requires_sm90
+@requires_strict_cuda
 def test_cuda_rejects_ragged_d():
     from rl_engine.backends.cuda.logprob.softcap_linear_logp import CudaSoftcapLinearLogpOp
 
@@ -1014,7 +1039,7 @@ def test_cuda_rejects_ragged_d():
         op(hidden, weight, target, cap=CAP, multiplier=MULT)
 
 
-@requires_sm90
+@requires_strict_cuda
 def test_cuda_non_default_stream_ordering():
     from rl_engine.backends.cuda.logprob.softcap_linear_logp import CudaSoftcapLinearLogpOp
 
@@ -1056,7 +1081,7 @@ def test_triton_jit_smoke():
     assert torch.isfinite(out).all()
 
 
-@requires_sm90
+@requires_strict_cuda
 @pytest.mark.parametrize(
     "n,d,v", [(1, 32, 1), (5, 64, 63), (33, 96, 129), (65, 128, 257), (3, 6656, 513)]
 )
@@ -1077,6 +1102,10 @@ def test_cuda_triton_strict_equal_and_batch_invariance(n, d, v, with_bias):
     hidden, weight, target = hidden.cuda(), weight.cuda(), target.cuda()
     bias = bias.float().cuda() if bias is not None else None
     cuda_op = CudaSoftcapLinearLogpOp()
+    if with_bias and _refused_on_sm100(
+        lambda: cuda_op(hidden, weight, target, bias, cap=CAP, multiplier=MULT)
+    ):
+        return
     triton_op = TritonSoftcapLinearLogpOp()
     cuda_logp, cuda_lse = cuda_softcap_linear_logp_forward(
         hidden, weight, target, bias, cap=CAP, multiplier=MULT
@@ -1182,7 +1211,8 @@ def test_triton_backward_reprojection_matches_forward_on_cancellation(monkeypatc
     )
 
 
-@requires_sm90
+@requires_strict_cuda
+@pytest.mark.skipif(sm100_build(), reason="spies on the reference backward, which SM100 never runs")
 def test_cuda_backward_reprojection_matches_forward_on_cancellation(monkeypatch):
     from rl_engine.backends.cuda.logprob.softcap_linear_logp import CudaSoftcapLinearLogpOp
     from rl_engine.backends.shared.triton.logprob import softcap_backward
@@ -1192,33 +1222,35 @@ def test_cuda_backward_reprojection_matches_forward_on_cancellation(monkeypatch)
     )
 
 
-@requires_sm90
+@requires_strict_cuda
 def test_cuda_binding_rejects_invalid_scalars():
     from rl_engine.backends.extension import _C
 
     h, w, t, _ = _case(1, 32, 2, dtype=torch.bfloat16)
     h, w, t = h.cuda(), w.cuda(), t.cuda()
+    kernel = getattr(_C, SOFTCAP_KERNEL)
     with pytest.raises(RuntimeError, match="Muse.*softcap.*20"):
-        _C.fused_softcap_linear_logp_sm90(h, w, t, None, MULT, 30.0)
+        kernel(h, w, t, None, MULT, 30.0)
     for multiplier in (1e300, -1e300, float("nan")):
         with pytest.raises(RuntimeError, match="output multiplier"):
-            _C.fused_softcap_linear_logp_sm90(h, w, t, None, multiplier, CAP)
+            kernel(h, w, t, None, multiplier, CAP)
 
 
-@requires_sm90
+@requires_strict_cuda
 def test_cuda_binding_rejects_target_before_int32_narrowing():
     from rl_engine.backends.extension import _C
 
     hidden, weight, target, _ = _case(1, 32, 128, dtype=torch.bfloat16)
     hidden, weight, target = hidden.cuda(), weight.cuda(), target.cuda()
     target.fill_(2**32)
+    kernel = getattr(_C, SOFTCAP_KERNEL)
     with pytest.raises(RuntimeError, match="out of range"):
-        _C.fused_softcap_linear_logp_sm90(hidden, weight, target, None, MULT, CAP)
-    with pytest.raises(RuntimeError, match="int32 or int64"):
-        _C.fused_softcap_linear_logp_sm90(hidden, weight, target.float(), None, MULT, CAP)
+        kernel(hidden, weight, target, None, MULT, CAP)
+    with pytest.raises(RuntimeError, match="int32 (or|/) int64"):
+        kernel(hidden, weight, target.float(), None, MULT, CAP)
 
 
-@requires_sm90
+@requires_strict_cuda
 def test_cuda_wrapper_preserves_target_range_error():
     from rl_engine.backends.cuda.logprob.softcap_linear_logp import CudaSoftcapLinearLogpOp
 
@@ -1231,7 +1263,7 @@ def test_cuda_wrapper_preserves_target_range_error():
             op(hidden, weight, target, cap=CAP, multiplier=MULT)
 
 
-@requires_sm90
+@requires_strict_cuda
 def test_cuda_accepts_contiguous_unaligned_views():
     from rl_engine.backends.cuda.logprob.softcap_linear_logp import CudaSoftcapLinearLogpOp
 
@@ -1356,13 +1388,15 @@ def test_triton_backward_batch_position_invariance(d, v, with_bias):
     )
 
 
-@requires_sm90
+@requires_strict_cuda
 @pytest.mark.parametrize("d,v", [(64, 257), (6656, 129)])
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_cuda_backward_batch_position_invariance(d, v, with_bias):
     from rl_engine.backends.cuda.logprob.softcap_linear_logp import CudaSoftcapLinearLogpOp
 
     op = CudaSoftcapLinearLogpOp()
+    if with_bias and sm100_build():
+        pytest.skip("an SM100 build refuses a bias")
     _assert_backward_batch_position_invariance(
         lambda h, w, t, b: op(h, w, t, b, cap=CAP, multiplier=MULT),
         "cuda",
@@ -1391,7 +1425,7 @@ def test_triton_autocast_noncontiguous_and_empty_backward():
     )
 
     ops = [TritonSoftcapLinearLogpOp()]
-    if _softcap_cuda_available():
+    if _softcap_cuda_available() and not sm100_build():  # SM100 refuses the bias below
         from rl_engine.backends.cuda.logprob.softcap_linear_logp import CudaSoftcapLinearLogpOp
 
         ops.append(CudaSoftcapLinearLogpOp())
@@ -1462,7 +1496,7 @@ def test_gpu_shared_backward_crosses_row_and_vocab_tiles(needs):
             assert torch.equal(actual, expected)
 
 
-@requires_sm90
+@requires_strict_cuda
 def test_cuda_rejects_missing_backward_backend(monkeypatch):
     import importlib.util
 
@@ -1640,6 +1674,9 @@ def test_cuda_wrapper_copies_strided_weight_once(monkeypatch, n, expected_copies
     from rl_engine.backends.cuda.logprob import softcap_linear_logp as cuda_backend
 
     weight = torch.zeros(32, 64, dtype=torch.bfloat16).t()
+
+    monkeypatch.setattr(cuda_backend, "sm100_build", lambda: False)
+    monkeypatch.delenv("RL_KERNEL_MUSE_OVERLAY", raising=False)
 
     def kernel(h, w, *args):
         assert w.shape == weight.shape and (not n or w.is_contiguous())

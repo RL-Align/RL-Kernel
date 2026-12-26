@@ -15,7 +15,7 @@ from collections.abc import Sequence
 
 import torch
 
-from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+from rl_engine.backends.extension import _C, _EXT_AVAILABLE, sm100_build
 from rl_engine.contracts.operators import seg8_gemm as contract
 
 _NAME = "seg8_res_f1"
@@ -25,6 +25,14 @@ _WEIGHT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 def seg8_res_f1_sm90_available() -> bool:
     marker = getattr(_C, "seg8_res_f1_sm90_compiled", None)
     return bool(_EXT_AVAILABLE and callable(marker) and marker())
+
+
+def res_f1_kernel():
+    """The consumer kernel of this ``_C`` build (SM90 or SM100), or ``None``."""
+
+    if sm100_build():
+        return _C.seg8_res_f1_persist_sm100
+    return _C.seg8_res_f1_persist_sm90 if seg8_res_f1_sm90_available() else None
 
 
 def res_f1_consume(
@@ -43,10 +51,11 @@ def res_f1_consume(
     and round to BF16 once before the norm, exactly as the fixed-tree collective would.
     """
 
-    if not seg8_res_f1_sm90_available():
+    kernel = res_f1_kernel()
+    if kernel is None:
         raise RuntimeError(
-            f"{_NAME} requires rl_engine._C built with KERNEL_ALIGN_DET_GEMM_SM90=1; "
-            "refusing any fallback"
+            f"{_NAME} requires rl_engine._C built with KERNEL_ALIGN_DET_GEMM_SM90=1 (or "
+            "KERNEL_ALIGN_SM100=1); refusing any fallback"
         )
     src = list(src)
     if not src:
@@ -59,7 +68,7 @@ def res_f1_consume(
             f"{post_w.dtype} and {pre_w.dtype}"
         )
     if not residual.is_cuda:
-        # The binding takes a device guard on the residual and checks SM90 there.
+        # The binding takes a device guard on the residual and checks the architecture there.
         raise RuntimeError(f"{_NAME} ({contract.CONTRACT_VERSION} consumer) needs CUDA tensors")
     width = residual.shape[-1]
     for t in src:
@@ -72,7 +81,7 @@ def res_f1_consume(
     res2d = residual.reshape(-1, width)
     if not res2d.is_contiguous():
         res2d = res2d.contiguous()
-    res_out, pre_out = _C.seg8_res_f1_persist_sm90(
+    res_out, pre_out = kernel(
         flat,
         res2d,
         post_w.contiguous(),
@@ -83,4 +92,4 @@ def res_f1_consume(
     return res_out.view(residual.shape), pre_out.view(residual.shape)
 
 
-__all__ = ["res_f1_consume", "seg8_res_f1_sm90_available"]
+__all__ = ["res_f1_consume", "res_f1_kernel", "seg8_res_f1_sm90_available"]

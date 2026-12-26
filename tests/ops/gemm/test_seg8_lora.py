@@ -1,31 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 """Contract seg8_lora_fp32_sm90.v1: fold-point schedule (CPU) and the SM90 kernels against the
-simulated reference, schedule invariance, batch invariance, determinism and CUDA graphs (GPU)."""
+simulated reference, schedule invariance, batch invariance, determinism and CUDA graphs (GPU). A
+KERNEL_ALIGN_SM100=1 build runs the GPU tests on contract seg8_lora_fp32_sm100.v1."""
 
 import pytest
 import torch
 
 from rl_engine.backends.cuda.gemm import seg8_lora as be
 from rl_engine.contracts.operators import seg8_lora as contract
+from tests.helpers.strict_build import strict_major
 
-HAS_SM90 = (
-    torch.cuda.is_available()
-    and getattr(torch.version, "hip", None) is None
-    and torch.cuda.get_device_capability()[0] == 9
-)
-
-
-def _sm90_ext() -> bool:
-    if not HAS_SM90:
-        return False
-    from rl_engine.backends.cuda.gemm.seg8_gemm import seg8_sm90_available
-    from rl_engine.backends.extension import _C
-
-    return seg8_sm90_available() and hasattr(_C, "seg8_lora_fold_sm90")
-
-
-needs_sm90 = pytest.mark.skipif(not _sm90_ext(), reason="needs SM90 and the seg8 SM90 extension")
+needs_seg8 = pytest.mark.skipif(not strict_major(), reason="needs SM90 or SM100 and its seg8 build")
 
 
 # --------------------------------------------------------------------------------------------
@@ -87,7 +73,7 @@ SHAPES = [  # (N, K, slices, segments)
 ]
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("n,k,slices,segments", SHAPES)
 @pytest.mark.parametrize("m", (1, 64, 300))
 def test_forward_matches_reference_for_both_u_launches(n, k, slices, segments, m):
@@ -104,7 +90,7 @@ def test_forward_matches_reference_for_both_u_launches(n, k, slices, segments, m
     _assert_bits(STRICT.forward(x, w, a, b, 2.0, slices=slices, seg_k=segments, prep=p), ref)
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("n,k,slices", [(512, 1024, 1), (512, 1024, 2)])
 def test_forward_backward_matches_reference(n, k, slices):
     from rl_engine.ops.gemm.seg8_lora import STRICT
@@ -129,7 +115,7 @@ def test_forward_backward_matches_reference(n, k, slices):
     _assert_bits(STRICT.forward(x, w, a, b, 2.0, slices=slices, seg_k=8, prep=p), y)
 
 
-@needs_sm90
+@needs_seg8
 def test_batch_invariance_determinism_and_graph_replay():
     from rl_engine.ops.gemm.seg8_lora import STRICT
 
@@ -163,7 +149,7 @@ def test_batch_invariance_determinism_and_graph_replay():
         _assert_bits(out, fwd(xn))
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("slices", (1, 2))
 def test_backward_only_prep_and_padding_inside_the_transposes(slices):
     """The autograd backward's prep (forward=False) and ``lora_grads(..., pad_to=)`` on unpadded
@@ -173,7 +159,12 @@ def test_backward_only_prep_and_padding_inside_the_transposes(slices):
     x, g = _x(m, k, 3), _x(m, n, 4)
     full = be.lora_prep(w, a, b, slices, backward=True)
     lean = be.lora_prep(w, a, b, slices, backward=True, forward=False)
-    for name in ("wt", "bbd_t", "at_pad"):
+    names = (
+        "wt",
+        "bbd_t",
+        "at_pad",
+    )  # an SM100 prep only builds the block-diagonal B of two slices
+    for name in names if strict_major() == 9 else ("bbd",) * (slices - 1):
         _assert_bits(getattr(lean, name), getattr(full, name))
     with pytest.raises(ValueError, match="backward operands only"):
         be.lora_forward(x, 2.0, lean, segments=8)

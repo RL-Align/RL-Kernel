@@ -7,6 +7,9 @@ The SM90 kernel emits FP32 partials for 128-column vocabulary tiles.
 Backward recomputes projections using the shared Triton GEMM; with the Muse overlay
 (``RL_KERNEL_MUSE_OVERLAY`` selecting ``lmhead_logp``) a bias-free SM90 call runs the
 bounded-scratch CUDA backward instead (same bytes, see ``softcap_backward_sm90``).
+
+A ``KERNEL_ALIGN_SM100=1`` build has the overlay's SM100 forward and backward only: a call the overlay
+does not select or cover raises.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ from typing import Optional
 import torch
 from torch.autograd.function import once_differentiable
 
-from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+from rl_engine.backends.extension import _C, _EXT_AVAILABLE, sm100_build
 from rl_engine.reference.logprob.softcap_linear_logp import (
     _validate_shapes,
     chunked_softcap_linear_logp_backward,
@@ -29,7 +32,15 @@ CANONICAL_VOCAB_TILE = 128
 
 
 def _cuda_available() -> bool:
-    return _EXT_AVAILABLE and hasattr(_C, "fused_softcap_linear_logp_sm90")
+    return sm100_build() or (_EXT_AVAILABLE and hasattr(_C, "fused_softcap_linear_logp_sm90"))
+
+
+def _refuse_sm100(what: str) -> RuntimeError:
+    return RuntimeError(
+        f"softcap LM-head {what}: an SM100 build runs only the overlay kernels "
+        "(RL_KERNEL_MUSE_OVERLAY=1 selecting lmhead_logp; bias-free BF16, hidden size a multiple of "
+        "32, cap 20, contiguous 16-byte-aligned operands); refusing any other path"
+    )
 
 
 def softcap_forward_kernel(hidden_2d: torch.Tensor, bias: Optional[torch.Tensor], cap: float):
@@ -42,9 +53,11 @@ def softcap_forward_kernel(hidden_2d: torch.Tensor, bias: Optional[torch.Tensor]
     "forward")``."""
     from rl_engine.ops import muse_overlay
 
-    if not muse_overlay.active("lmhead_logp", "forward"):
-        return _C.fused_softcap_linear_logp_sm90, False
-    if bias is not None or hidden_2d.size(0) == 0 or hidden_2d.size(1) % 32 or float(cap) != 20.0:
+    in_scope = bias is None and hidden_2d.size(1) % 32 == 0 and float(cap) == 20.0
+    if sm100_build():
+        if not (in_scope and muse_overlay.active("lmhead_logp", "forward")):
+            raise _refuse_sm100("forward")
+    elif not (in_scope and hidden_2d.size(0) and muse_overlay.active("lmhead_logp", "forward")):
         return _C.fused_softcap_linear_logp_sm90, False
     muse_overlay.require("lmhead_logp", _C)
     return getattr(_C, muse_overlay.LMHEAD_LOGP.entry_points[0]), True
@@ -58,6 +71,8 @@ def softcap_backward_route(hidden_2d, weight, bias, hidden_dtype, weight_dtype) 
     from rl_engine.ops import muse_overlay
 
     if not muse_overlay.active("lmhead_logp", "backward"):
+        if sm100_build():
+            raise _refuse_sm100("backward")
         return False
     from rl_engine.backends.cuda.logprob import softcap_backward_sm90 as bounded
 
@@ -68,7 +83,10 @@ def softcap_backward_route(hidden_2d, weight, bias, hidden_dtype, weight_dtype) 
             f"backward kernels {bounded._SYMBOLS}; rebuild the overlay extension or drop "
             "lmhead_logp.backward from RL_KERNEL_MUSE_OVERLAY_OPS"
         )
-    return bounded.bounded_backward_applies(hidden_2d, weight, bias, hidden_dtype, weight_dtype)
+    applies = bounded.bounded_backward_applies(hidden_2d, weight, bias, hidden_dtype, weight_dtype)
+    if sm100_build() and not applies:
+        raise _refuse_sm100("backward")
+    return applies
 
 
 def _reject_fast_math() -> None:
@@ -131,7 +149,10 @@ def _forward_with_inputs(
         hidden, weight, target_ids, bias, multiplier, cap, check_target_range=False
     )
     _check_cuda_inputs(hidden, weight, target_ids)
-    if torch.cuda.get_device_capability(hidden.device)[0] != 9:
+    if sm100_build():
+        if torch.cuda.get_device_capability(hidden.device)[0] != 10:
+            raise RuntimeError("CUDA softcap_linear_logp of this build requires an SM100 device")
+    elif torch.cuda.get_device_capability(hidden.device)[0] != 9:
         raise RuntimeError("CUDA softcap_linear_logp requires an SM90 (Hopper) device")
     hidden_2d = hidden.reshape(-1, hidden.size(-1)).contiguous()
     weight_c = weight.contiguous() if hidden_2d.size(0) else weight

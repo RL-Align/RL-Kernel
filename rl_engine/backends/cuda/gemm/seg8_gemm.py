@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""CUDA backend of GEMM contract ``seg8_fp32_sm90.v1`` (SM90 TMA + WGMMA).
+"""CUDA backend of GEMM contract ``seg8_fp32_sm90.v1`` (SM90 TMA + WGMMA); a
+``KERNEL_ALIGN_SM100=1`` build runs ``seg8_fp32_sm100.v1`` instead (``seg8_sm100``).
 
 Kernel: ``csrc/cuda/gemm/seg8_gemm_sm90.cu``. One tile configuration (128 x 128 x 64, two
 consumer warpgroups) for every M; K is cut into fixed segments aligned to the canonical TP8
@@ -20,7 +21,8 @@ from __future__ import annotations
 
 import torch
 
-from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+from rl_engine.backends.cuda.gemm import seg8_sm100 as sm100
+from rl_engine.backends.extension import _C, _EXT_AVAILABLE, sm100_build
 from rl_engine.contracts.operators import seg8_gemm as contract
 
 # Fold segments in-CTA while the grid has at least this many CTAs (H100: 132 SMs).
@@ -33,6 +35,8 @@ def seg8_sm90_available() -> bool:
 
 
 def _require(a: torch.Tensor, w: torch.Tensor) -> None:
+    if sm100_build():
+        return  # the SM100 launches check their operands and refuse any other device
     if not seg8_sm90_available():
         raise RuntimeError(
             f"{contract.CONTRACT_VERSION} requires rl_engine._C built with "
@@ -107,6 +111,9 @@ def seg8_linear_forward(
     if not w.is_contiguous():
         w = w.contiguous()
     m, n = a2d.size(0), w.size(0)
+    if sm100_build():
+        out = sm100.gemm(a2d, w, segments=segments, out_fp32=out_fp32, schedule=schedule)
+        return out.reshape(*lead, n)
     if isinstance(schedule, str):
         if schedule != "auto":
             raise ValueError(f"unknown {contract.CONTRACT_VERSION} schedule {schedule!r}")

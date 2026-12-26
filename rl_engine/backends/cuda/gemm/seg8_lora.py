@@ -19,6 +19,10 @@ Launches per call:
 
 Which launch carries u and how many segments one CTA folds are schedule decisions: the bytes are
 those of the contract for every choice (gated bitwise).
+
+A ``KERNEL_ALIGN_SM100=1`` build runs contract ``seg8_lora_fp32_sm100.v1`` behind the same four entry
+points (``lora_prep``, ``lora_forward``, ``lora_dx``, ``lora_grads``; see ``seg8_sm100``). ``p`` is
+the ``LoraPrep`` that ``lora_prep`` of the same build returned.
 """
 
 from __future__ import annotations
@@ -27,7 +31,8 @@ import torch
 import torch.nn.functional as F
 
 from rl_engine.backends.cuda.gemm import seg8_gemm as base
-from rl_engine.backends.extension import _C
+from rl_engine.backends.cuda.gemm import seg8_sm100 as sm100
+from rl_engine.backends.extension import _C, sm100_build
 from rl_engine.contracts.operators import seg8_gemm as seg8_contract
 from rl_engine.contracts.operators import seg8_lora as contract
 
@@ -122,8 +127,10 @@ class LoraPrep:
             self.wt_map, self.bbd_map, self.at_map = _map(self.wt), _map(self.bbd_t), _map(self.at_pad)
 
 
-def lora_prep(w, a, b, slices, *, backward=False, forward=True) -> LoraPrep:
+def lora_prep(w, a, b, slices, *, backward=False, forward=True):
     """``forward=False`` (with ``backward=True``) skips the forward-only operands and maps."""
+    if sm100_build():
+        return sm100.LoraPrep(w, a, b, slices, backward, forward)
     base._require(a, w)
     return LoraPrep(w, a, b, slices, backward, forward)
 
@@ -144,9 +151,11 @@ def foldpoint_planes(act, w, w_map, xw, xw_map, segments, *, ride="auto"):
     return planes, up, 0
 
 
-def lora_forward(x, s, p: LoraPrep, *, segments, write_u=False, ride="auto"):
+def lora_forward(x, s, p, *, segments, write_u=False, ride="auto"):
     """``y`` (and the rounded ``u`` when ``write_u``) of ``x [M, K]``."""
 
+    if sm100_build():
+        return sm100.lora_forward(x, s, p, segments=segments, write_u=write_u)
     seg8_contract.check_reduced_dim(p.k, segments)
     if not p.forward:
         raise ValueError(f"{contract.CONTRACT_VERSION}: this prep holds backward operands only")
@@ -156,9 +165,11 @@ def lora_forward(x, s, p: LoraPrep, *, segments, write_u=False, ride="auto"):
     return y, u
 
 
-def lora_dx(g, s, p: LoraPrep, *, segments, ride="auto"):
+def lora_dx(g, s, p, *, segments, ride="auto"):
     """``(dX, v)`` of ``g [M, N]`` (reduction over the canonical segments of N)."""
 
+    if sm100_build():
+        return sm100.lora_dx(g, s, p, segments=segments)
     seg8_contract.check_reduced_dim(p.n, segments)
     planes, up, c0 = foldpoint_planes(g, p.wt, p.wt_map, p.bbd_t, p.bbd_map, segments, ride=ride)
     dx, v = _C.seg8_lora_fold_sm90(planes, p.k, up, c0, p.u, p.at_pad, p.at_map, float(s), p.k,
@@ -173,12 +184,14 @@ def _token_root(p, q):
     return base.seg8_linear_forward(p, q, segments=seg8_contract.SEGMENTS, out_fp32=True)
 
 
-def lora_grads(x, g, u, v, s, p: LoraPrep, *, pad_to: int | None = None):
+def lora_grads(x, g, u, v, s, p, *, pad_to: int | None = None):
     """``(dA, dB)``: token reductions over 8 segments of M / 8 (needs M % 512 == 0).
 
     ``pad_to`` (a multiple of 512, >= M): the inputs hold M unpadded tokens, zero-padded to
     ``pad_to`` inside the transposes (the same operands as padding first)."""
 
+    if sm100_build():
+        return sm100.lora_grads(x, g, u, v, s, p, pad_to=pad_to)
     if pad_to is None:
         def tr(t):
             return t.t().contiguous()

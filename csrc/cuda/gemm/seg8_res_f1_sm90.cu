@@ -30,7 +30,7 @@
 // refills a stage for row i+S once the CTA barrier after row i's last shared-memory read has
 // passed. The (1 + w) gains are formed once per CTA and held in registers.
 //
-// SM90 only (cp.async.bulk + mbarrier tx counts). Non-SM90 builds compile host stubs that fail
+// SM90 and SM100 (cp.async.bulk + mbarrier tx counts). Other builds compile host stubs that fail
 // closed.
 
 #include <torch/extension.h>
@@ -45,7 +45,12 @@
 #include <cstdint>
 #include <vector>
 
-#if defined(RL_KERNEL_ENABLE_SM90)
+// The same kernel runs on SM100 (KERNEL_ALIGN_SM100=1 builds bind it as seg8_res_f1_persist_sm100).
+#if defined(RL_KERNEL_ENABLE_SM90) || defined(RL_KERNEL_ENABLE_SM100)
+#define SEG8_RES_F1_KERNEL 1
+#endif
+
+#if defined(SEG8_RES_F1_KERNEL)
 #include "seg8_gemm_sm90.cuh"
 
 namespace {
@@ -334,7 +339,7 @@ bool aligned16(const torch::Tensor &t) {
 }
 
 }  // namespace
-#endif  // RL_KERNEL_ENABLE_SM90
+#endif  // SEG8_RES_F1_KERNEL
 
 bool seg8_res_f1_sm90_compiled() {
 #if defined(RL_KERNEL_ENABLE_SM90)
@@ -351,7 +356,7 @@ std::vector<torch::Tensor> seg8_res_f1_persist_sm90(std::vector<torch::Tensor> s
                                                     torch::Tensor residual, torch::Tensor post_w,
                                                     torch::Tensor pre_w, double post_eps,
                                                     double pre_eps) {
-#if defined(RL_KERNEL_ENABLE_SM90)
+#if defined(SEG8_RES_F1_KERNEL)
   TORCH_CHECK(!src.empty() && src.size() <= kMaxPlanes, "seg8_res_f1: 1 to 8 source tensors");
   TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == at::kBFloat16 &&
                   residual.dim() == 2 && residual.is_contiguous(),
@@ -387,7 +392,11 @@ std::vector<torch::Tensor> seg8_res_f1_persist_sm90(std::vector<torch::Tensor> s
   int major = 0;
   C10_CUDA_CHECK(
       cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, residual.get_device()));
+#if defined(RL_KERNEL_ENABLE_SM100)
+  TORCH_CHECK(major == 10, "seg8_res_f1 of this build is scoped to SM100; device is sm_", major, "x");
+#else
   TORCH_CHECK(major == 9, "seg8_res_f1 is scoped to SM90 (H100); device is sm_", major, "x");
+#endif
 
   auto res_out = torch::empty({M64, H64}, residual.options());
   auto pre_out = torch::empty({M64, H64}, residual.options());

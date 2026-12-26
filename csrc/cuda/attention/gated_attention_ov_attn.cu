@@ -45,7 +45,10 @@
 
 // Build identity the Python switch checks before it selects these kernels.
 std::string gated_attention_ov_attn_build_id() {
-#if defined(KERNEL_ALIGN_WITH_SM90)
+#if defined(RL_KERNEL_ENABLE_SM100)
+  // KERNEL_ALIGN_SM100=1 build: the mma.sync schedule of the same source, compiled for sm_100a.
+  return "gated_attn@6ceb637edf4809ac1c00ec1ce4b30b544113d93a;sm100a=1";
+#elif defined(KERNEL_ALIGN_WITH_SM90)
   return "gated_attn@6ceb637edf4809ac1c00ec1ce4b30b544113d93a;sm90a=1";
 #else
   return "gated_attn@6ceb637edf4809ac1c00ec1ce4b30b544113d93a;sm90a=0";

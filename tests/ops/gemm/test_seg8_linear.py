@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 """Contract seg8_fp32_sm90.v1: canonical tree (CPU) and the SM90 kernel against its simulated
-reference, determinism, batch invariance, schedules and TP shards (GPU, SM90 builds only)."""
+reference, determinism, batch invariance, schedules and TP shards (GPU). A KERNEL_ALIGN_SM100=1 build
+runs the same tests on contract seg8_fp32_sm100.v1."""
 
 import pytest
 import torch
@@ -9,23 +10,10 @@ import torch
 from rl_engine.contracts.numerical import load_contract
 from rl_engine.contracts.operators import seg8_gemm as contract
 from rl_engine.reference.gemm.seg8_fp32 import canonical_tree_fp32, fp64_linear
+from tests.helpers.strict_build import strict_major
 
-HAS_SM90 = (
-    torch.cuda.is_available()
-    and getattr(torch.version, "hip", None) is None
-    and torch.cuda.get_device_capability()[0] == 9
-)
-
-
-def _sm90_ext() -> bool:
-    if not HAS_SM90:
-        return False
-    from rl_engine.backends.cuda.gemm.seg8_gemm import seg8_sm90_available
-
-    return seg8_sm90_available()
-
-
-needs_sm90 = pytest.mark.skipif(not _sm90_ext(), reason="needs SM90 and the seg8 SM90 extension")
+needs_seg8 = pytest.mark.skipif(not strict_major(), reason="needs SM90 or SM100 and its seg8 build")
+needs_sm90 = pytest.mark.skipif(strict_major() != 9, reason="an SM90 schedule; needs that build")
 
 
 # --------------------------------------------------------------------------------------------
@@ -83,7 +71,7 @@ def _rand(m, n, k, seed=0, kind="randn"):
     return a.to(torch.bfloat16), w.to(torch.bfloat16)
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize(
     "m,n,k,kind",
     [
@@ -109,7 +97,7 @@ def test_bitwise_equal_to_simulated_reference_and_fp64_accurate(m, n, k, kind):
     assert bool(((out.double() - exact).abs() <= tol["atol"] + tol["rtol"] * exact.abs()).all())
 
 
-@needs_sm90
+@needs_seg8
 def test_deterministic_and_batch_invariant():
     from rl_engine.ops.gemm import seg8_linear
 
@@ -127,7 +115,7 @@ def test_deterministic_and_batch_invariant():
         assert torch.equal(chunks, runs[0])
 
 
-@needs_sm90
+@needs_seg8
 def test_every_schedule_gives_the_same_bytes():
     from rl_engine.backends.cuda.gemm.seg8_gemm import seg8_linear_forward
 
@@ -169,7 +157,7 @@ def test_ticket_fold_gives_the_combine_kernel_bytes(m):
                         assert torch.equal(_bits(seg8_linear_forward(a, w, **kw)), _bits(ref))
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize(("m", "s"), ((8, 1), (64, 4)))
 def test_ticket_fold_streams_beyond_the_slots_and_graph_replay(m, s):
     from rl_engine.backends.cuda.gemm.seg8_gemm import seg8_linear_forward
@@ -207,7 +195,7 @@ def test_ticket_fold_streams_beyond_the_slots_and_graph_replay(m, s):
             assert torch.equal(_bits(static_out), _bits(eager))
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("tp", (2, 4, 8))
 def test_tp_shards_reproduce_tp1(tp):
     from rl_engine.ops.gemm import seg8_linear, seg8_linear_partial
@@ -232,7 +220,7 @@ def test_tp_shards_reproduce_tp1(tp):
             assert torch.equal(shard, full[:, r * cols : (r + 1) * cols])
 
 
-@needs_sm90
+@needs_seg8
 def test_fails_closed_under_autograd_and_bad_shapes():
     from rl_engine.ops.gemm import seg8_linear
 

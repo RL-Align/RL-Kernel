@@ -2553,8 +2553,14 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
     TORCH_CHECK(hidden.dim() == 2 && weight.dim() == 2, "hidden/weight must be 2-D tensors");
     TORCH_CHECK(hidden.scalar_type() == at::kBFloat16, "hidden must be bfloat16");
     TORCH_CHECK(weight.scalar_type() == at::kBFloat16, "weight must be bfloat16");
+#if defined(RL_KERNEL_ENABLE_SM100)
+    // SM100 builds bind this mma.sync kernel as the test reference of the SM100 forward only.
+    TORCH_CHECK(at::cuda::getDeviceProperties(hidden.get_device())->major == 10,
+                "this build's softcap CUDA kernel requires SM100");
+#else
     TORCH_CHECK(at::cuda::getDeviceProperties(hidden.get_device())->major == 9,
                 "softcap CUDA kernel requires SM90");
+#endif
     TORCH_CHECK(hidden.size(0) <= INT_MAX - 256 && hidden.size(1) <= INT_MAX &&
                 weight.size(0) <= 65535LL * SS_TILE_V,
                 "dimensions exceed the supported launch range");
