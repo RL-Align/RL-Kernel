@@ -1,0 +1,660 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Deterministic Triton kernels for Hy4.1-flash Engram lookup & 4-stream injection (RFC #1408 #18).
+
+All kernels use pinned tile schedules, fixed ascending-chunk ``BLOCK_D = 1024``
+FP32 reductions, precise ``libdevice.exp`` / ``libdevice.sqrt`` / ``libdevice.rsqrt``,
+zero atomics, and ``enable_fp_fusion=False``.
+
+Every forward and token-gradient kernel is strictly row-local over tokens ``T``,
+guaranteeing 0-bit batch and permutation invariance and exact zero update / zero
+gradient leakage into Engram parameters on ``~ple_mask`` positions.
+"""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor
+
+try:
+    import triton
+    import triton.language as tl
+    from triton.language.extra.cuda import libdevice
+
+    _TRITON_AVAILABLE = True
+except Exception:  # pragma: no cover
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    libdevice = None  # type: ignore[assignment]
+    _TRITON_AVAILABLE = False
+
+CONTRACT = "hy41-engram-triton-v1"
+LOOKUP_NORM_KERNEL_ID = (
+    "rl_engine.backends.shared.triton.hy41_flash.engram._hy41_engram_per_head_rmsnorm_kernel"
+)
+INJECT_FWD_KERNEL_ID = (
+    "rl_engine.backends.shared.triton.hy41_flash.engram._hy41_engram_inject_fwd_kernel"
+)
+INJECT_BWD_STREAM_KERNEL_ID = (
+    "rl_engine.backends.shared.triton.hy41_flash.engram._hy41_engram_inject_bwd_stream_kernel"
+)
+INJECT_BWD_VAL_KERNEL_ID = (
+    "rl_engine.backends.shared.triton.hy41_flash.engram._hy41_engram_inject_bwd_value_kernel"
+)
+INJECT_BWD_REDUCE_KERNEL_ID = (
+    "rl_engine.backends.shared.triton.hy41_flash.engram._hy41_engram_param_reduce_kernel"
+)
+
+_BLOCK_D = 1024
+_GATE_CLAMP_EPS = 1e-6
+
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _stable_sigmoid_f32(x):
+        pos = 1.0 / (1.0 + libdevice.exp(-x))
+        ex = libdevice.exp(x)
+        return tl.where(x >= 0.0, pos, ex / (1.0 + ex))
+
+    @triton.jit
+    def _hy41_engram_per_head_rmsnorm_kernel(
+        x_ptr,
+        gamma_ptr,
+        out_ptr,
+        T,
+        HEADS,
+        DIM,
+        eps,
+        BLOCK_D: tl.constexpr,
+        OUT_BF16: tl.constexpr,
+    ):
+        th = tl.program_id(0).to(tl.int64)
+        t = th // HEADS
+        h = th - t * HEADS
+        if t >= T:
+            return
+        d = tl.arange(0, BLOCK_D).to(tl.int64)
+        mask = d < DIM
+        row_base = (t * HEADS + h) * DIM
+        x = tl.load(x_ptr + row_base + d, mask=mask, other=0.0).to(tl.float32)
+        ss = tl.sum(x * x, axis=0)
+        rstd = libdevice.rsqrt(ss / DIM + eps)
+        g = tl.load(gamma_ptr + h * DIM + d, mask=mask, other=0.0).to(tl.float32)
+        y = x * rstd * g
+        out = y.to(tl.bfloat16) if OUT_BF16 else y
+        tl.store(out_ptr + row_base + d, out, mask=mask)
+
+    @triton.jit
+    def _hy41_engram_inject_fwd_kernel(
+        hidden_ptr,
+        keys_ptr,
+        value_ptr,
+        norm_key_w_ptr,
+        norm_query_w_ptr,
+        pre_gamma_ptr,
+        hc_scales_ptr,
+        ple_mask_ptr,
+        out_ptr,
+        gates_ptr,
+        rstd_v_ptr,
+        rstd_k_ptr,
+        rstd_q_ptr,
+        dot_ptr,
+        T,
+        HC_MULT: tl.constexpr,
+        H: tl.constexpr,
+        eps,
+        inv_sqrt_h,
+        ADD_RESIDUAL: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        OUT_BF16: tl.constexpr,
+    ):
+        t = tl.program_id(0).to(tl.int64)
+        c = tl.program_id(1).to(tl.int64)
+        if t >= T or c >= HC_MULT:
+            return
+
+        live = tl.load(ple_mask_ptr + t) != 0
+        h_base = (t * HC_MULT + c) * H
+        v_base = t * H
+        c_base = c * H
+        offs_d = tl.arange(0, BLOCK_D).to(tl.int64)
+
+        if not live:
+            for d0 in range(0, H, BLOCK_D):
+                d = d0 + offs_d
+                mask = d < H
+                if ADD_RESIDUAL:
+                    hv = tl.load(hidden_ptr + h_base + d, mask=mask, other=0.0)
+                    tl.store(out_ptr + h_base + d, hv, mask=mask)
+                else:
+                    z = tl.zeros((BLOCK_D,), dtype=tl.bfloat16 if OUT_BF16 else tl.float32)
+                    tl.store(out_ptr + h_base + d, z, mask=mask)
+            tl.store(gates_ptr + t * HC_MULT + c, 0.0)
+            tl.store(rstd_k_ptr + t * HC_MULT + c, 0.0)
+            tl.store(rstd_q_ptr + t * HC_MULT + c, 0.0)
+            tl.store(dot_ptr + t * HC_MULT + c, 0.0)
+            if c == 0:
+                tl.store(rstd_v_ptr + t, 0.0)
+            return
+
+        # Pass 1: fixed ascending-chunk FP32 RMS sums for query, key, value.
+        ss_q = 0.0
+        ss_k = 0.0
+        ss_v = 0.0
+        for d0 in range(0, H, BLOCK_D):
+            d = d0 + offs_d
+            mask = d < H
+            qv = tl.load(hidden_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+            kv = tl.load(keys_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+            vv = tl.load(value_ptr + v_base + d, mask=mask, other=0.0).to(tl.float32)
+            ss_q = ss_q + tl.sum(qv * qv, axis=0)
+            ss_k = ss_k + tl.sum(kv * kv, axis=0)
+            ss_v = ss_v + tl.sum(vv * vv, axis=0)
+
+        rstd_q = libdevice.rsqrt(ss_q / H + eps)
+        rstd_k = libdevice.rsqrt(ss_k / H + eps)
+        rstd_v = libdevice.rsqrt(ss_v / H + eps)
+
+        # Pass 2: fixed ascending-chunk FP32 dot product of normalized key & query.
+        dot_acc = 0.0
+        for d0 in range(0, H, BLOCK_D):
+            d = d0 + offs_d
+            mask = d < H
+            qv = tl.load(hidden_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+            kv = tl.load(keys_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+            gqw = tl.load(norm_query_w_ptr + c_base + d, mask=mask, other=0.0).to(tl.float32)
+            gkw = tl.load(norm_key_w_ptr + c_base + d, mask=mask, other=0.0).to(tl.float32)
+            qn = qv * rstd_q * gqw
+            kn = kv * rstd_k * gkw
+            dot_acc = dot_acc + tl.sum(kn * qn, axis=0)
+
+        dot = dot_acc * inv_sqrt_h
+        abs_dot = tl.abs(dot)
+        mag = libdevice.sqrt(tl.maximum(abs_dot, 1e-6))
+        sign = tl.where(dot > 0.0, 1.0, tl.where(dot < 0.0, -1.0, 0.0))
+        gate = _stable_sigmoid_f32(sign * mag)
+
+        tl.store(gates_ptr + t * HC_MULT + c, gate)
+        tl.store(rstd_k_ptr + t * HC_MULT + c, rstd_k)
+        tl.store(rstd_q_ptr + t * HC_MULT + c, rstd_q)
+        tl.store(dot_ptr + t * HC_MULT + c, dot)
+        if c == 0:
+            tl.store(rstd_v_ptr + t, rstd_v)
+
+        # Pass 3: compute (gate + hc_scale) * main_signal and add residual (single cast).
+        for d0 in range(0, H, BLOCK_D):
+            d = d0 + offs_d
+            mask = d < H
+            vv = tl.load(value_ptr + v_base + d, mask=mask, other=0.0).to(tl.float32)
+            pg = tl.load(pre_gamma_ptr + d, mask=mask, other=0.0).to(tl.float32)
+            hs = tl.load(hc_scales_ptr + c_base + d, mask=mask, other=0.0).to(tl.float32)
+            signal = pg * (vv * rstd_v)
+            delta = (gate + hs) * signal
+            if ADD_RESIDUAL:
+                hv = tl.load(hidden_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+                res = hv + delta
+            else:
+                res = delta
+            out = res.to(tl.bfloat16) if OUT_BF16 else res
+            tl.store(out_ptr + h_base + d, out, mask=mask)
+
+    @triton.jit
+    def _hy41_engram_inject_bwd_stream_kernel(
+        hidden_ptr,
+        keys_ptr,
+        value_ptr,
+        norm_key_w_ptr,
+        norm_query_w_ptr,
+        pre_gamma_ptr,
+        hc_scales_ptr,
+        ple_mask_ptr,
+        dout_ptr,
+        gates_ptr,
+        rstd_v_ptr,
+        rstd_k_ptr,
+        rstd_q_ptr,
+        dot_ptr,
+        dhidden_ptr,
+        dkeys_ptr,
+        d_nkw_tok_ptr,
+        d_nqw_tok_ptr,
+        d_hcs_tok_ptr,
+        T,
+        HC_MULT: tl.constexpr,
+        H: tl.constexpr,
+        inv_sqrt_h,
+        ADD_RESIDUAL: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        OUT_BF16: tl.constexpr,
+    ):
+        t = tl.program_id(0).to(tl.int64)
+        c = tl.program_id(1).to(tl.int64)
+        if t >= T or c >= HC_MULT:
+            return
+        live = tl.load(ple_mask_ptr + t) != 0
+        h_base = (t * HC_MULT + c) * H
+        v_base = t * H
+        c_base = c * H
+        offs_d = tl.arange(0, BLOCK_D).to(tl.int64)
+
+        if not live:
+            for d0 in range(0, H, BLOCK_D):
+                d = d0 + offs_d
+                mask = d < H
+                if ADD_RESIDUAL:
+                    do_v = tl.load(dout_ptr + h_base + d, mask=mask, other=0.0)
+                    tl.store(dhidden_ptr + h_base + d, do_v, mask=mask)
+                else:
+                    z_out = tl.zeros((BLOCK_D,), dtype=tl.bfloat16 if OUT_BF16 else tl.float32)
+                    tl.store(dhidden_ptr + h_base + d, z_out, mask=mask)
+                z_k = tl.zeros((BLOCK_D,), dtype=tl.bfloat16 if OUT_BF16 else tl.float32)
+                z_f = tl.zeros((BLOCK_D,), dtype=tl.float32)
+                tl.store(dkeys_ptr + h_base + d, z_k, mask=mask)
+                tl.store(d_nkw_tok_ptr + h_base + d, z_f, mask=mask)
+                tl.store(d_nqw_tok_ptr + h_base + d, z_f, mask=mask)
+                tl.store(d_hcs_tok_ptr + h_base + d, z_f, mask=mask)
+            return
+
+        gate = tl.load(gates_ptr + t * HC_MULT + c).to(tl.float32)
+        rstd_v = tl.load(rstd_v_ptr + t).to(tl.float32)
+        rstd_k = tl.load(rstd_k_ptr + t * HC_MULT + c).to(tl.float32)
+        rstd_q = tl.load(rstd_q_ptr + t * HC_MULT + c).to(tl.float32)
+        dot = tl.load(dot_ptr + t * HC_MULT + c).to(tl.float32)
+
+        # Pass 1: d_gate = sum_d (dout * main_signal)
+        dgate_acc = 0.0
+        for d0 in range(0, H, BLOCK_D):
+            d = d0 + offs_d
+            mask = d < H
+            do_v = tl.load(dout_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+            vv = tl.load(value_ptr + v_base + d, mask=mask, other=0.0).to(tl.float32)
+            pg = tl.load(pre_gamma_ptr + d, mask=mask, other=0.0).to(tl.float32)
+            signal = pg * (vv * rstd_v)
+            dgate_acc = dgate_acc + tl.sum(do_v * signal, axis=0)
+
+        abs_dot = tl.abs(dot)
+        dm_du = tl.where(
+            abs_dot > 1e-6,
+            0.5 / libdevice.sqrt(tl.maximum(abs_dot, 1e-6)),
+            0.0,
+        )
+        du = dgate_acc * gate * (1.0 - gate) * dm_du
+        du_scaled = du * inv_sqrt_h
+
+        # Pass 2: RMSNorm backward scalar contractions c_k and c_q
+        ck_acc = 0.0
+        cq_acc = 0.0
+        for d0 in range(0, H, BLOCK_D):
+            d = d0 + offs_d
+            mask = d < H
+            qv = tl.load(hidden_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+            kv = tl.load(keys_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+            gqw = tl.load(norm_query_w_ptr + c_base + d, mask=mask, other=0.0).to(tl.float32)
+            gkw = tl.load(norm_key_w_ptr + c_base + d, mask=mask, other=0.0).to(tl.float32)
+            q_hat = qv * rstd_q
+            k_hat = kv * rstd_k
+            qn = q_hat * gqw
+            kn = k_hat * gkw
+            dkn = du_scaled * qn
+            dqn = du_scaled * kn
+            ck_acc = ck_acc + tl.sum(dkn * gkw * k_hat, axis=0)
+            cq_acc = cq_acc + tl.sum(dqn * gqw * q_hat, axis=0)
+        ck = ck_acc / H
+        cq = cq_acc / H
+
+        # Pass 3: write d_hidden, d_keys, and per-token param gradient partials.
+        for d0 in range(0, H, BLOCK_D):
+            d = d0 + offs_d
+            mask = d < H
+            do_v = tl.load(dout_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+            qv = tl.load(hidden_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+            kv = tl.load(keys_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+            vv = tl.load(value_ptr + v_base + d, mask=mask, other=0.0).to(tl.float32)
+            gqw = tl.load(norm_query_w_ptr + c_base + d, mask=mask, other=0.0).to(tl.float32)
+            gkw = tl.load(norm_key_w_ptr + c_base + d, mask=mask, other=0.0).to(tl.float32)
+            pg = tl.load(pre_gamma_ptr + d, mask=mask, other=0.0).to(tl.float32)
+            q_hat = qv * rstd_q
+            k_hat = kv * rstd_k
+            qn = q_hat * gqw
+            kn = k_hat * gkw
+            dkn = du_scaled * qn
+            dqn = du_scaled * kn
+
+            dk = rstd_k * (dkn * gkw - k_hat * ck)
+            dh_gate = rstd_q * (dqn * gqw - q_hat * cq)
+            dh = (do_v + dh_gate) if ADD_RESIDUAL else dh_gate
+            signal = pg * (vv * rstd_v)
+
+            tl.store(
+                dhidden_ptr + h_base + d,
+                dh.to(tl.bfloat16) if OUT_BF16 else dh,
+                mask=mask,
+            )
+            tl.store(
+                dkeys_ptr + h_base + d,
+                dk.to(tl.bfloat16) if OUT_BF16 else dk,
+                mask=mask,
+            )
+            tl.store(d_nkw_tok_ptr + h_base + d, dkn * k_hat, mask=mask)
+            tl.store(d_nqw_tok_ptr + h_base + d, dqn * q_hat, mask=mask)
+            tl.store(d_hcs_tok_ptr + h_base + d, do_v * signal, mask=mask)
+
+    @triton.jit
+    def _hy41_engram_inject_bwd_value_kernel(
+        value_ptr,
+        pre_gamma_ptr,
+        hc_scales_ptr,
+        ple_mask_ptr,
+        dout_ptr,
+        gates_ptr,
+        rstd_v_ptr,
+        dvalue_ptr,
+        d_pg_tok_ptr,
+        T,
+        HC_MULT: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        OUT_BF16: tl.constexpr,
+    ):
+        t = tl.program_id(0).to(tl.int64)
+        if t >= T:
+            return
+        live = tl.load(ple_mask_ptr + t) != 0
+        v_base = t * H
+        offs_d = tl.arange(0, BLOCK_D).to(tl.int64)
+        if not live:
+            for d0 in range(0, H, BLOCK_D):
+                d = d0 + offs_d
+                mask = d < H
+                z_v = tl.zeros((BLOCK_D,), dtype=tl.bfloat16 if OUT_BF16 else tl.float32)
+                z_f = tl.zeros((BLOCK_D,), dtype=tl.float32)
+                tl.store(dvalue_ptr + v_base + d, z_v, mask=mask)
+                tl.store(d_pg_tok_ptr + v_base + d, z_f, mask=mask)
+            return
+
+        rstd_v = tl.load(rstd_v_ptr + t).to(tl.float32)
+        # Pass 1: c_v = (1/H) * sum_d (d_signal[d] * pre_gamma[d] * v_hat[d])
+        cv_acc = 0.0
+        for d0 in range(0, H, BLOCK_D):
+            d = d0 + offs_d
+            mask = d < H
+            ds = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            for c in range(HC_MULT):
+                h_base = (t * HC_MULT + c) * H
+                do_v = tl.load(dout_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+                gate = tl.load(gates_ptr + t * HC_MULT + c).to(tl.float32)
+                hs = tl.load(hc_scales_ptr + c * H + d, mask=mask, other=0.0).to(tl.float32)
+                ds = ds + do_v * (gate + hs)
+            vv = tl.load(value_ptr + v_base + d, mask=mask, other=0.0).to(tl.float32)
+            pg = tl.load(pre_gamma_ptr + d, mask=mask, other=0.0).to(tl.float32)
+            v_hat = vv * rstd_v
+            cv_acc = cv_acc + tl.sum(ds * pg * v_hat, axis=0)
+        cv = cv_acc / H
+
+        # Pass 2: store d_value and per-token d_pre_gamma partial.
+        for d0 in range(0, H, BLOCK_D):
+            d = d0 + offs_d
+            mask = d < H
+            ds = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            for c in range(HC_MULT):
+                h_base = (t * HC_MULT + c) * H
+                do_v = tl.load(dout_ptr + h_base + d, mask=mask, other=0.0).to(tl.float32)
+                gate = tl.load(gates_ptr + t * HC_MULT + c).to(tl.float32)
+                hs = tl.load(hc_scales_ptr + c * H + d, mask=mask, other=0.0).to(tl.float32)
+                ds = ds + do_v * (gate + hs)
+            vv = tl.load(value_ptr + v_base + d, mask=mask, other=0.0).to(tl.float32)
+            pg = tl.load(pre_gamma_ptr + d, mask=mask, other=0.0).to(tl.float32)
+            v_hat = vv * rstd_v
+            dv = rstd_v * (ds * pg - v_hat * cv)
+            tl.store(
+                dvalue_ptr + v_base + d,
+                dv.to(tl.bfloat16) if OUT_BF16 else dv,
+                mask=mask,
+            )
+            tl.store(d_pg_tok_ptr + v_base + d, ds * v_hat, mask=mask)
+
+    @triton.jit
+    def _hy41_engram_param_reduce_kernel(
+        tok_ptr,
+        out_ptr,
+        T,
+        COLS,
+        BLOCK_C: tl.constexpr,
+        OUT_BF16: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        c = pid * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        mask = c < COLS
+        acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        for t in range(T):
+            acc = acc + tl.load(tok_ptr + t * COLS + c, mask=mask, other=0.0).to(tl.float32)
+        out = acc.to(tl.bfloat16) if OUT_BF16 else acc
+        tl.store(out_ptr + c, out, mask=mask)
+
+
+def _require_triton() -> None:
+    if not _TRITON_AVAILABLE:
+        raise RuntimeError("Triton is required for Hy4.1-flash Engram kernels")
+
+
+def engram_per_head_rmsnorm_triton(x: Tensor, gamma: Tensor, *, eps: float = 1e-5) -> Tensor:
+    """Deterministic per-head RMSNorm over ``[T, HEADS, DIM]``."""
+    _require_triton()
+    t_size, heads, dim = x.shape
+    xc = x.contiguous()
+    gc = gamma.contiguous()
+    out = torch.empty_like(xc)
+    if t_size == 0 or heads == 0:
+        return out
+    block_d = triton.next_power_of_2(dim)
+    with torch.cuda.device(xc.device):
+        _hy41_engram_per_head_rmsnorm_kernel[(t_size * heads,)](
+            xc,
+            gc,
+            out,
+            t_size,
+            heads,
+            dim,
+            float(eps),
+            BLOCK_D=block_d,
+            OUT_BF16=(xc.dtype == torch.bfloat16),
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return out
+
+
+def engram_inject_forward_triton(
+    hidden: Tensor,
+    keys: Tensor,
+    value: Tensor,
+    norm_key_w: Tensor,
+    norm_query_w: Tensor,
+    pre_gamma: Tensor,
+    hc_scales: Tensor,
+    ple_mask: Tensor,
+    *,
+    eps: float = 1e-5,
+    add_residual: bool = True,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Deterministic Triton 4-stream Engram gated injection forward."""
+    _require_triton()
+    t_size, hc_mult, h_dim = hidden.shape
+    hc = hidden.contiguous()
+    kc = keys.contiguous()
+    vc = value.contiguous()
+    nkw = norm_key_w.contiguous()
+    nqw = norm_query_w.contiguous()
+    pg = pre_gamma.contiguous()
+    hcs = hc_scales.contiguous()
+    pm = ple_mask.to(torch.uint8).contiguous()
+
+    out = torch.empty_like(hc)
+    gates = torch.empty((t_size, hc_mult), device=hc.device, dtype=torch.float32)
+    rstd_v = torch.empty((t_size,), device=hc.device, dtype=torch.float32)
+    rstd_k = torch.empty((t_size, hc_mult), device=hc.device, dtype=torch.float32)
+    rstd_q = torch.empty((t_size, hc_mult), device=hc.device, dtype=torch.float32)
+    dot = torch.empty((t_size, hc_mult), device=hc.device, dtype=torch.float32)
+    if t_size == 0:
+        return out, gates, rstd_v, rstd_k, rstd_q, dot
+
+    with torch.cuda.device(hc.device):
+        _hy41_engram_inject_fwd_kernel[(t_size, hc_mult)](
+            hc,
+            kc,
+            vc,
+            nkw,
+            nqw,
+            pg,
+            hcs,
+            pm,
+            out,
+            gates,
+            rstd_v,
+            rstd_k,
+            rstd_q,
+            dot,
+            t_size,
+            HC_MULT=int(hc_mult),
+            H=int(h_dim),
+            eps=float(eps),
+            inv_sqrt_h=float(h_dim ** (-0.5)),
+            ADD_RESIDUAL=bool(add_residual),
+            BLOCK_D=_BLOCK_D,
+            OUT_BF16=(hc.dtype == torch.bfloat16),
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return out, gates, rstd_v, rstd_k, rstd_q, dot
+
+
+def _reduce_param_tok(tok: Tensor, out_dtype: torch.dtype) -> Tensor:
+    t_size = tok.shape[0]
+    tail = tok.shape[1:]
+    cols = int(tok.numel() // max(1, t_size)) if t_size > 0 else int(torch.Size(tail).numel())
+    out = torch.zeros(tail, device=tok.device, dtype=out_dtype)
+    if t_size == 0 or cols == 0:
+        return out
+    block_c = 256
+    with torch.cuda.device(tok.device):
+        _hy41_engram_param_reduce_kernel[(triton.cdiv(cols, block_c),)](
+            tok.contiguous(),
+            out,
+            t_size,
+            cols,
+            BLOCK_C=block_c,
+            OUT_BF16=(out_dtype == torch.bfloat16),
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return out
+
+
+def engram_inject_backward_triton(
+    hidden: Tensor,
+    keys: Tensor,
+    value: Tensor,
+    norm_key_w: Tensor,
+    norm_query_w: Tensor,
+    pre_gamma: Tensor,
+    hc_scales: Tensor,
+    ple_mask: Tensor,
+    dout: Tensor,
+    gates: Tensor,
+    rstd_v: Tensor,
+    rstd_k: Tensor,
+    rstd_q: Tensor,
+    dot: Tensor,
+    *,
+    add_residual: bool = True,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Deterministic atomic-free backward for 4-stream Engram gated injection."""
+    _require_triton()
+    t_size, hc_mult, h_dim = hidden.shape
+    hc = hidden.contiguous()
+    kc = keys.contiguous()
+    vc = value.contiguous()
+    doc = dout.contiguous()
+    pm = ple_mask.to(torch.uint8).contiguous()
+
+    dhidden = torch.empty_like(hc)
+    dkeys = torch.empty_like(kc)
+    dvalue = torch.empty_like(vc)
+    d_nkw_tok = torch.empty((t_size, hc_mult, h_dim), device=hc.device, dtype=torch.float32)
+    d_nqw_tok = torch.empty((t_size, hc_mult, h_dim), device=hc.device, dtype=torch.float32)
+    d_hcs_tok = torch.empty((t_size, hc_mult, h_dim), device=hc.device, dtype=torch.float32)
+    d_pg_tok = torch.empty((t_size, h_dim), device=hc.device, dtype=torch.float32)
+
+    if t_size > 0:
+        with torch.cuda.device(hc.device):
+            _hy41_engram_inject_bwd_stream_kernel[(t_size, hc_mult)](
+                hc,
+                kc,
+                vc,
+                norm_key_w.contiguous(),
+                norm_query_w.contiguous(),
+                pre_gamma.contiguous(),
+                hc_scales.contiguous(),
+                pm,
+                doc,
+                gates.contiguous(),
+                rstd_v.contiguous(),
+                rstd_k.contiguous(),
+                rstd_q.contiguous(),
+                dot.contiguous(),
+                dhidden,
+                dkeys,
+                d_nkw_tok,
+                d_nqw_tok,
+                d_hcs_tok,
+                t_size,
+                HC_MULT=int(hc_mult),
+                H=int(h_dim),
+                inv_sqrt_h=float(h_dim ** (-0.5)),
+                ADD_RESIDUAL=bool(add_residual),
+                BLOCK_D=_BLOCK_D,
+                OUT_BF16=(hc.dtype == torch.bfloat16),
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+            _hy41_engram_inject_bwd_value_kernel[(t_size,)](
+                vc,
+                pre_gamma.contiguous(),
+                hc_scales.contiguous(),
+                pm,
+                doc,
+                gates.contiguous(),
+                rstd_v.contiguous(),
+                dvalue,
+                d_pg_tok,
+                t_size,
+                HC_MULT=int(hc_mult),
+                H=int(h_dim),
+                BLOCK_D=_BLOCK_D,
+                OUT_BF16=(vc.dtype == torch.bfloat16),
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+
+    d_nkw = _reduce_param_tok(d_nkw_tok, norm_key_w.dtype)
+    d_nqw = _reduce_param_tok(d_nqw_tok, norm_query_w.dtype)
+    d_pg = _reduce_param_tok(d_pg_tok, pre_gamma.dtype)
+    d_hcs = _reduce_param_tok(d_hcs_tok, hc_scales.dtype)
+    return dhidden, dkeys, dvalue, d_nkw, d_nqw, d_pg, d_hcs
+
+
+__all__ = [
+    "CONTRACT",
+    "INJECT_BWD_REDUCE_KERNEL_ID",
+    "INJECT_BWD_STREAM_KERNEL_ID",
+    "INJECT_BWD_VAL_KERNEL_ID",
+    "INJECT_FWD_KERNEL_ID",
+    "LOOKUP_NORM_KERNEL_ID",
+    "_TRITON_AVAILABLE",
+    "engram_inject_backward_triton",
+    "engram_inject_forward_triton",
+    "engram_per_head_rmsnorm_triton",
+]
