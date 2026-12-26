@@ -128,8 +128,8 @@ def test_switch_parsing(monkeypatch):
     assert lora_profile() == PROFILE and gen2_lora.lora_readback_fields() == {}
     monkeypatch.setenv(gen2_lora.GEN2_ENV, "1")
     assert gen2_lora.gen2_ops() == frozenset(gen2_lora.GEN2_OPS) and gen2_lora.lora_active()
-    assert lora_profile() == "muse-lora-v1+gen2.lora.seg8_lora_fp32_sm90.v1"
-    assert gen2_lora.lora_readback_fields()["kernel"] == "rlkernel.gemm.seg8_lora_fp32_sm90.v1"
+    assert lora_profile() == f"muse-lora-v1+gen2.lora.{gen2_lora.LORA_CONTRACT}"
+    assert gen2_lora.lora_readback_fields()["kernel"] == f"rlkernel.gemm.{gen2_lora.LORA_CONTRACT}"
     monkeypatch.setenv(gen2_lora.GEN2_OPS_ENV, "seg8,qkvg")
     assert not gen2_lora.lora_active() and lora_profile() == PROFILE
     monkeypatch.setenv(gen2_lora.GEN2_OPS_ENV, "lora")

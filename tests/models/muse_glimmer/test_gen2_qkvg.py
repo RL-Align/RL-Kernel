@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from rl_engine.contracts.operators import seg8_sm100
 from rl_engine.models.muse_glimmer import gen2
 
 
@@ -34,13 +35,21 @@ def test_qkvg_needs_seg8(clean_env):
 
 def test_contract_and_kernel_ids():
     ops = frozenset({"seg8", "qkvg"})
-    assert gen2.strict_contract("B", ops) == "B+gen2.seg8v1.qkvgf2v1"
+    prefix = gen2.CONTRACT_PREFIX
+    assert gen2.strict_contract("B", ops) == f"B{prefix}seg8v1.qkvgf2v1"
+    assert gen2.strict_contract("B", ops | {"gateup"}) == f"B{prefix}seg8v1.qkvgf2v1.gateupf5v1"
+    sha = seg8_sm100.SOURCE_ID[:9]
     assert (
-        gen2.strict_contract("B", ops | {"gateup"}) == "B+gen2.seg8v1.qkvgf2v1.gateupf5v1"
-    )
-    assert gen2.kernel_ids(ops) == (
-        "muse_glimmer.gen2.seg8[rlkernel.gemm.seg8_fp32_sm90.v1@430612656]",
-        "muse_glimmer.gen2.qkvg[rlkernel.gemm.seg8_qkvg_f2_sm90.v1@b4f16ea2c]",
+        gen2.kernel_ids(ops)
+        == (
+            f"muse_glimmer.gen2.seg8[rlkernel.gemm.seg8_fp32_sm100.v1@{sha}]",
+            f"muse_glimmer.gen2.qkvg[rlkernel.gemm.seg8_qkvg_f2_sm100.v1@{sha}]",
+        )
+        if gen2.SM100
+        else (
+            "muse_glimmer.gen2.seg8[rlkernel.gemm.seg8_fp32_sm90.v1@430612656]",
+            "muse_glimmer.gen2.qkvg[rlkernel.gemm.seg8_qkvg_f2_sm90.v1@b4f16ea2c]",
+        )
     )
     rb = gen2.readback(ops)
     assert [r["op"] for r in rb] == ["seg8", "qkvg"]

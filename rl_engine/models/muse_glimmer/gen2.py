@@ -48,6 +48,11 @@ op this tree does not implement raises instead of running gen 1. Ops:
   ``docs/contracts/seg8-lora-fp32-sm90.md``) on trainer and rollout; its backward is the same
   contract's dX (base included) and dA/dB kernels. ``B == 0`` gives the ``seg8`` base bytes.
   TP1 only (TP > 1 raises); bundle0's ``lora_delta`` refuses to run while it is on.
+
+SM100 (B200): a ``KERNEL_ALIGN_SM100=1`` build runs the same ops on the SM100 contracts
+(``seg8_fp32_sm100.v1`` and ``seg8_lora_fp32_sm100.v1``, ``docs/contracts/seg8-fp32-sm100.md``). The
+strict contract id then reads ``+gen2.sm100.<tags>`` and every kernel id names its SM100 kernel, so an
+H100 side and a B200 side never pass the marker check together.
 """
 
 from __future__ import annotations
@@ -55,12 +60,14 @@ from __future__ import annotations
 import os
 import weakref
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import Tensor
 
+from rl_engine.backends.extension import sm100_build
 from rl_engine.contracts.operators import seg8_gemm as seg8_contract
+from rl_engine.contracts.operators import seg8_sm100
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.ops.gemm.seg8_linear import seg8_linear
 from rl_engine.ops.norm.fused_add_norm import fused_add_norm
@@ -93,6 +100,12 @@ CUBLASLT_DX = "rlkernel.det_gemm.cublaslt_nosplitk.v1"
 QKVG_KERNEL_ID = "rlkernel.gemm.seg8_qkvg_f2_sm90.v1"
 GATEUP_KERNEL_ID = "rlkernel.gemm.seg8_gateup_swiglu_sm90.v1"
 RESF1_SYMBOL = "rl_engine._C.seg8_res_f1_persist_sm90:seg8_res_f1_persist_kernel<P=0>"
+# One _C build targets one architecture, so the op table is fixed per process.
+SM100 = sm100_build()
+if SM100:
+    QKVG_KERNEL_ID = "rlkernel.gemm.seg8_qkvg_f2_sm100.v1"
+    GATEUP_KERNEL_ID = "rlkernel.gemm.seg8_gateup_swiglu_sm100.v1"
+    RESF1_SYMBOL = "rl_engine._C.seg8_res_f1_persist_sm100:seg8_res_f1_persist_kernel<P=0>"
 
 
 @dataclass(frozen=True)
@@ -155,8 +168,26 @@ OPS: Mapping[str, Gen2Op] = {
         backward="F1:CudaFusedAddNormOp (autograd forwards run the F1 kernel, same bytes)",
     ),
 }
+if SM100:
+    # The SM90 sources' commits do not name these kernels; the digest of the SM100 sources does. The
+    # res_f1 consumer is the same source on both architectures.
+    OPS = {
+        name: (
+            op
+            if name == "resf1"
+            else replace(
+                op,
+                kernel_id={"seg8": seg8_sm100.CONTRACT_ID, "lora": seg8_sm100.LORA_CONTRACT_ID}.get(
+                    name, op.kernel_id
+                ),
+                commit=seg8_sm100.SOURCE_ID,
+            )
+        )
+        for name, op in OPS.items()
+    }
 # Ops that need another op on (the fallback / training path of ``qkvg``, ``gateup`` and the
 # GEMM under ``resf1`` are ``seg8``'s).
+CONTRACT_PREFIX = "+gen2.sm100." if SM100 else "+gen2."
 REQUIRES: Mapping[str, str] = {"qkvg": "seg8", "gateup": "seg8", "resf1": "seg8", "lora": "seg8"}
 
 
@@ -195,10 +226,10 @@ def _ordered(ops: frozenset[str]) -> list[Gen2Op]:
 
 def strict_contract(base: str, ops: frozenset[str]) -> str:
     """The strict contract id of a model running ``ops``: ``base`` (gen 1) or, for example,
-    ``base + "+gen2.seg8v1"``."""
+    ``base + "+gen2.seg8v1"`` (``base + "+gen2.sm100.seg8v1"`` on an SM100 build)."""
     if not ops:
         return base
-    return f"{base}+gen2." + ".".join(op.tag for op in _ordered(ops))
+    return f"{base}{CONTRACT_PREFIX}" + ".".join(op.tag for op in _ordered(ops))
 
 
 def kernel_ids(ops: frozenset[str]) -> tuple[str, ...]:
@@ -484,21 +515,21 @@ def _resf1_in_scope(
         return False
     if any(w.dim() != 1 or w.shape[0] != width for w in (post_w, pre_w)):
         return False
-    return torch.cuda.get_device_capability(hidden.device)[0] == 9
+    return torch.cuda.get_device_capability(hidden.device)[0] == (10 if SM100 else 9)
 
 
 def _resf1_kernel(
     h2: Tensor, r2: Tensor, post_w: Tensor, pre_w: Tensor, post_eps: float, pre_eps: float
 ) -> tuple[Tensor, Tensor]:
-    from rl_engine.backends.cuda.gemm.seg8_res_f1 import seg8_res_f1_sm90_available
-    from rl_engine.backends.extension import _C
+    from rl_engine.backends.cuda.gemm.seg8_res_f1 import res_f1_kernel
 
-    if not seg8_res_f1_sm90_available():
+    kernel = res_f1_kernel()
+    if kernel is None:
         raise RuntimeError(
-            f"gen-2 op resf1 is on but rl_engine._C has no seg8_res_f1_persist_sm90 (build with "
-            f"KERNEL_ALIGN_DET_GEMM_SM90=1), or drop resf1 from {GEN2_OPS_ENV}"
+            f"gen-2 op resf1 is on but rl_engine._C has no res_f1 consumer (build with "
+            f"KERNEL_ALIGN_DET_GEMM_SM90=1 or KERNEL_ALIGN_SM100=1), or drop resf1 from {GEN2_OPS_ENV}"
         )
-    res_out, pre_out = _C.seg8_res_f1_persist_sm90(
+    res_out, pre_out = kernel(
         [h2], r2, post_w.contiguous(), pre_w.contiguous(), float(post_eps), float(pre_eps)
     )
     return res_out, pre_out

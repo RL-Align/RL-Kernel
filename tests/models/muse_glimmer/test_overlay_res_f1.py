@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 """RL_KERNEL_MUSE_OVERLAY switch (``rl_engine.ops.muse_overlay``) for res_f1: OFF = the reference
-[F1] call, ON = the res_f1 consumer kernel with the same bytes (GPU check on SM90 builds that
-carry the kernel)."""
+[F1] call, ON = the res_f1 consumer kernel with the same bytes (GPU check on SM90 or
+SM100 builds that carry the kernel)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import torch
 
 from rl_engine.models.muse_glimmer import overlay
 from rl_engine.ops import muse_overlay
+from tests.helpers.strict_build import strict_major
 
 H = 6656
 KERNEL = muse_overlay.RES_F1.symbols["no_grad"][0]
@@ -102,15 +103,7 @@ def test_autograd_and_cpu_are_out_of_scope():
         assert not overlay._res_f1_eligible(xg, xg.detach(), wg, wg)
 
 
-def _sm90_kernel():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
-        return False
-    from rl_engine.backends.cuda.gemm.seg8_res_f1 import seg8_res_f1_sm90_available
-
-    return seg8_res_f1_sm90_available()
-
-
-@pytest.mark.skipif(not _sm90_kernel(), reason="needs SM90 and _C with seg8_res_f1_persist_sm90")
+@pytest.mark.skipif(not strict_major(), reason="needs SM90 or SM100 and its res_f1 build")
 @pytest.mark.parametrize("rows", [0, 1, 7, 64, 333, 2048])
 @pytest.mark.parametrize("wdtype", [torch.bfloat16, torch.float32])
 def test_overlay_bytes_equal_reference(monkeypatch, rows, wdtype):
@@ -128,7 +121,7 @@ def test_overlay_bytes_equal_reference(monkeypatch, rows, wdtype):
         out = overlay.fused_add_norm(
             hidden, residual, post_w, pre_w, post_eps=1e-6, pre_eps=1e-6, backend="cuda"
         )
-    assert muse_overlay.readback()["ran"] == ({"res_f1.no_grad": 1} if rows else {})
+    assert muse_overlay.readback()["ran"] == {"res_f1.no_grad": 1}
     for a, b in zip(ref, out):
         assert a.dtype == b.dtype and a.shape == b.shape
         assert torch.equal(a.view(torch.int16), b.view(torch.int16))

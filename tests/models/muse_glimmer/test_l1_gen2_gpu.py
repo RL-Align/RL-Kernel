@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Gen-2 op ``seg8`` on the GPU (SM90, ``RL_KERNEL_MUSE_GEN2=1``): a toy with the real head
+"""Gen-2 op ``seg8`` on the GPU (SM90 or SM100, ``RL_KERNEL_MUSE_GEN2=1``): a toy with the real head
 layout and seg8-compatible widths (every reduced dimension a multiple of 512). The gen-2 model
 is checked against itself as the gen-1 tests check gen 1: train == prefill == chunked prefill ==
 decode bitwise with LoRA (FP32 masters, BF16 transport, installed adapters), ``B == 0`` is the
@@ -29,22 +29,13 @@ from rl_engine.models.muse_glimmer.lora import (
     install_adapters,
 )
 from rl_engine.models.muse_glimmer.paged import MuseStepLayout
+from rl_engine.ops import muse_overlay
 from rl_engine.ops.gemm.seg8_linear import seg8_linear
+from tests.helpers.strict_build import strict_major
 from tests.models.muse_glimmer.l1_toy import run_chunks, tokens, toy_model
 
-
-def _ready() -> bool:
-    if not torch.cuda.is_available() or torch.version.hip is not None:
-        return False
-    if torch.cuda.get_device_capability()[0] != 9:
-        return False
-    from rl_engine.backends.cuda.gemm.seg8_gemm import seg8_sm90_available
-
-    return seg8_sm90_available()
-
-
 pytestmark = [
-    pytest.mark.skipif(not _ready(), reason="needs SM90 and the seg8 SM90 extension"),
+    pytest.mark.skipif(not strict_major(), reason="needs SM90 or SM100 and its seg8 build"),
     pytest.mark.skipif(
         os.environ.get("CUBLASLT_WORKSPACE_SIZE") != "1"
         or os.environ.get("CUBLAS_WORKSPACE_CONFIG") != ":16:8",
@@ -73,6 +64,14 @@ def model(tmp_path_factory):
         )
     assert m.kernels.gen2 == frozenset({"seg8"})
     return m
+
+
+@pytest.fixture(autouse=True)
+def sm100_head(monkeypatch):
+    """An SM100 build has the overlay LM head only."""
+
+    if strict_major() == 10:
+        monkeypatch.setenv(muse_overlay.OVERLAY_ENV, "1")
 
 
 @pytest.fixture(autouse=True)

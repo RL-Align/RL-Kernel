@@ -39,8 +39,11 @@ from __future__ import annotations
 import os
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
+
+from rl_engine.backends.extension import sm100_build
+from rl_engine.contracts.operators import seg8_sm100
 
 OVERLAY_ENV = "RL_KERNEL_MUSE_OVERLAY"
 OVERLAY_OPS_ENV = "RL_KERNEL_MUSE_OVERLAY_OPS"
@@ -135,6 +138,54 @@ LMHEAD_LOGP = OverlayOp(
         ),
     },
 )
+
+# SM100 build (KERNEL_ALIGN_SM100=1): the same ops on kernels for B200, under their own ids. gated_attn is
+# the mma.sync schedule of the same source ("both schedules produce the same bytes"); no tcgen05 version
+# exists. An op without its SM100 kernels in _C raises (``require``), as on SM90.
+if sm100_build():
+    GATED_ATTN = replace(
+        GATED_ATTN,
+        build_id="gated_attn@6ceb637edf4809ac1c00ec1ce4b30b544113d93a;sm100a=1",
+        symbols={
+            "decode": GATED_ATTN.symbols["decode"],
+            "prefill": (f"{_GA_NS}::fwd_monolithic_kernel",),
+            "train": (
+                f"{_GA_NS}::fwd_monolithic_kernel",
+                f"{_GA_NS}::bwd_delta_kernel",
+                f"{_GA_NS}::bwd_dq_kernel",
+                f"{_GA_NS}::bwd_dkdv_partial_kernel",
+                f"{_GA_NS}::bwd_combine_kernel",
+            ),
+        },
+    )
+    RES_F1 = replace(
+        RES_F1,
+        entry_points=("seg8_res_f1_persist_sm100",),
+        compiled_fn=None,
+        symbols={"no_grad": ("seg8_res_f1_persist_sm100:seg8_res_f1_persist_kernel<P=0>",)},
+    )
+    LMHEAD_LOGP = replace(
+        LMHEAD_LOGP,
+        commit=seg8_sm100.SOURCE_ID,
+        entry_points=(
+            "softcap_linear_logp_sm100",
+            "softcap_projection_sm100",
+            "softcap_z_bf16",
+            "softcap_dz_vjp_bf16",
+            "softcap_dh_sm100",
+            "softcap_dw_sm100",
+        ),
+        symbols={
+            "forward": ("softcap_linear_logp_sm100",),
+            "backward": (
+                "softcap_projection_sm100",
+                "softcap_z_bf16_kernel",
+                "softcap_dz_vjp_bf16_kernel",
+                "softcap_dh_sm100",
+                "softcap_dw_sm100",
+            ),
+        },
+    )
 
 OPS: dict[str, OverlayOp] = {op.name: op for op in (GATED_ATTN, RES_F1, LMHEAD_LOGP)}
 # The ops an unqualified RL_KERNEL_MUSE_OVERLAY=1 runs: those that passed the L1 overlay gate

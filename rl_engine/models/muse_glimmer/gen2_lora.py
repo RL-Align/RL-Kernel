@@ -26,7 +26,8 @@ No gen-1 (fixed-leaf) kernel runs on this path. TP1 only (the TP1 deployment); T
 
 The marker: the LoRA profile becomes ``muse-lora-v1+gen2.lora.seg8_lora_fp32_sm90.v1`` (install
 record, forward-evidence kernel id) so a trainer / rollout contract mismatch fails the marker
-check; the readback names the kernel id and commit.
+check; the readback names the kernel id and commit. On a ``KERNEL_ALIGN_SM100=1`` build the contract
+is ``seg8_lora_fp32_sm100.v1`` and the marker names it.
 """
 
 from __future__ import annotations
@@ -38,18 +39,23 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from rl_engine.backends.extension import sm100_build
+from rl_engine.contracts.operators import seg8_sm100
 from rl_engine.utils.logger import logger
 
 GEN2_ENV = "RL_KERNEL_MUSE_GEN2"
 GEN2_OPS_ENV = "RL_KERNEL_MUSE_GEN2_OPS"
 GEN2_OPS = ("seg8", "qkvg", "gateup", "resf1", "lora")
 
-LORA_CONTRACT = "seg8_lora_fp32_sm90.v1"
+_SM100 = sm100_build()  # one _C build targets one architecture
+LORA_CONTRACT = seg8_sm100.LORA_CONTRACT_VERSION if _SM100 else "seg8_lora_fp32_sm90.v1"
 LORA_KERNEL_ID = f"rlkernel.gemm.{LORA_CONTRACT}"
 LORA_TAG = f"gen2.lora.{LORA_CONTRACT}"
 # kernel/lora-gemm 73bd38171 (lora_gemm loop v2 best, i2) ported onto gen2/seg8 4d444070f
 # (kv2/seg8_gemm 43061265) by gen2/lora 4cac59e00.
 LORA_KERNEL_COMMIT = "gen2/lora 4cac59e00 (kernel/lora-gemm 73bd38171 on gen2/seg8 4d444070f)"
+if _SM100:
+    LORA_KERNEL_COMMIT = f"sm100 sources {seg8_sm100.SOURCE_ID[:9]}"
 _SEGMENTS = 8  # TP1: the 8 canonical segments of every reduced dimension
 
 __all__ = [

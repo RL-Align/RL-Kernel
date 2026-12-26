@@ -17,9 +17,12 @@ import torch
 
 import rl_engine.backends.cuda.logprob.softcap_linear_logp as cuda_softcap
 import rl_engine.models.muse_glimmer.vocab_parallel_softcap_logp as vpsl
+from rl_engine.backends.extension import sm100_build
 from rl_engine.ops import muse_overlay as overlay
 
 REF = "fused_softcap_linear_logp_sm90"
+SM100 = sm100_build()
+no_reference = pytest.mark.skipif(SM100, reason="an SM100 build has no reference path; it raises")
 OVL = overlay.LMHEAD_LOGP.entry_points[0]
 
 
@@ -59,6 +62,7 @@ def _hidden(rows=4, dim=64):
     return torch.zeros(rows, dim, dtype=torch.bfloat16)
 
 
+@no_reference
 @pytest.mark.parametrize("env", [None, "0", ""])
 def test_default_off_selects_reference(fake_c, monkeypatch, env):
     if env is not None:
@@ -114,10 +118,18 @@ def test_missing_overlay_symbol_fails_closed(monkeypatch):
 )
 def test_out_of_scope_calls_run_reference(fake_c, monkeypatch, hidden, bias, cap):
     monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
+    if SM100:
+        if hidden.size(0) == 0:  # the SM100 kernel takes an empty batch itself
+            assert cuda_softcap.softcap_forward_kernel(hidden, bias, cap)[1]
+            return
+        with pytest.raises(RuntimeError, match="refusing any other path"):
+            cuda_softcap.softcap_forward_kernel(hidden, bias, cap)
+        return
     kernel, ran = cuda_softcap.softcap_forward_kernel(hidden, bias, cap)
     assert kernel is getattr(cuda_softcap._C, REF) and not ran
 
 
+@no_reference
 def test_other_op_list_turns_lmhead_back_to_reference(fake_c, monkeypatch):
     monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
     monkeypatch.setenv(overlay.OVERLAY_OPS_ENV, "gated_attn,res_f1")
@@ -125,6 +137,7 @@ def test_other_op_list_turns_lmhead_back_to_reference(fake_c, monkeypatch):
     assert kernel is getattr(cuda_softcap._C, REF) and not ran
 
 
+@no_reference
 @pytest.mark.parametrize("on", [False, True])
 def test_vocab_parallel_partial_forward_dispatch(fake_c, monkeypatch, on):
     if on:
@@ -142,9 +155,10 @@ def test_kernel_id_logged_once(fake_c, monkeypatch, capsys):
     for _ in range(3):
         overlay.note_ran("lmhead_logp", "forward")
     kernel_id = overlay.LMHEAD_LOGP.kernel_id(("forward",))
-    assert kernel_id == (
-        "muse_overlay.lmhead_logp@9f52c6809{forward}[softcap_linear_logp_wgmma_sm90_kernel]"
-    )
+    symbol = OVL if SM100 else "softcap_linear_logp_wgmma_sm90_kernel"
+    commit = overlay.LMHEAD_LOGP.commit[:9]
+    assert SM100 or commit == "9f52c6809"
+    assert kernel_id == f"muse_overlay.lmhead_logp@{commit}{{forward}}[{symbol}]"
     err = capsys.readouterr().err
     assert err.count("[rlk-muse-overlay]") == 1
     assert f"op=lmhead_logp path=forward commit={overlay.LMHEAD_LOGP.commit}" in err
@@ -198,7 +212,11 @@ def test_backward_route_off_is_reference(fake_c, monkeypatch, env, ops):
     if ops is not None:
         monkeypatch.setenv(overlay.OVERLAY_OPS_ENV, ops)
     monkeypatch.setattr(bounded, "_ext", lambda: pytest.fail("must not look up the kernels"))
-    assert _route() is False
+    if SM100:
+        with pytest.raises(RuntimeError, match="refusing any other path"):
+            _route()
+    else:
+        assert _route() is False
     assert overlay.ran() == ()
 
 
@@ -208,7 +226,7 @@ def test_backward_route_missing_kernels_fails_closed(monkeypatch, ops):
     monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
     if ops is not None:
         monkeypatch.setenv(overlay.OVERLAY_OPS_ENV, ops)
-    with pytest.raises(RuntimeError, match="softcap_dw_wgmma_sm90"):
+    with pytest.raises(RuntimeError, match=bounded._DW):
         _route()
 
 
@@ -217,6 +235,10 @@ def test_backward_route_out_of_scope_is_reference(fake_c, monkeypatch):
     monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
     monkeypatch.setenv(overlay.OVERLAY_OPS_ENV, "lmhead_logp.backward")
     monkeypatch.setattr(bounded, "_ext", lambda: object())
+    if SM100:
+        with pytest.raises(RuntimeError, match="refusing any other path"):
+            _route()
+        return
     assert _route() is False
 
 
@@ -225,8 +247,9 @@ def test_backward_kernel_id_and_log(fake_c, monkeypatch, capsys):
     for _ in range(2):
         overlay.note_ran("lmhead_logp", "backward")
     kernel_id = overlay.LMHEAD_LOGP.kernel_id(("backward",))
-    assert kernel_id.startswith("muse_overlay.lmhead_logp@9f52c6809{backward}[")
-    assert "softcap_dw_wgmma_sm90_kernel" in kernel_id
+    commit = overlay.LMHEAD_LOGP.commit[:9]
+    assert kernel_id.startswith(f"muse_overlay.lmhead_logp@{commit}{{backward}}[")
+    assert (bounded._DW if SM100 else "softcap_dw_wgmma_sm90_kernel") in kernel_id
     err = capsys.readouterr().err
     assert err.count("[rlk-muse-overlay]") == 1 and f"kernel_id={kernel_id}" in err
     assert overlay.readback()["ran"] == {"lmhead_logp.backward": 2}
