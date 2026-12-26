@@ -758,6 +758,15 @@ def stable_topk_per_row_out(
     top_k: int,
     threads: int = 0,
 ) -> None: ...
+def topk_divergence_out(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    first_rank: torch.Tensor,
+    a_only: torch.Tensor,
+    b_only: torch.Tensor,
+    summary: torch.Tensor,
+    key_bits: int = 32,
+) -> None: ...
 def silu_and_mul_clamp_quant_forward(
     z: torch.Tensor, limit: float, scale_ue8m0: bool, write_h: bool
 ) -> list[torch.Tensor]: ...
