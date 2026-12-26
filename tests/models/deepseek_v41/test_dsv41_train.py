@@ -221,7 +221,13 @@ def test_cpu_offload_recompute_same_bytes_same_gradients_less_memory(model):
         f"{held_c / 2**20:.1f} MiB cpu-offload"
     )
     assert held_c < 0.5 * held_a, (held_a, held_c)
-    assert held_c <= held_b * 1.01, (held_b, held_c)
+    # 0.5 * held_a is already met by plain device recomputation (held_b), so this bound alone
+    # would not notice a "cpu" mode that kept the saved inputs on the device. Require the
+    # offloaded run to be smaller than the device run by at least half of the bytes that the
+    # offload is supposed to move (streams: [T, hc_mult, H] BF16, one per layer).
+    cfg = model.config
+    saved = T * cfg.hc_mult * cfg.hidden_size * 2 * cfg.num_hidden_layers
+    assert held_c < held_b - 0.5 * saved, (held_b, held_c, saved)
 
 
 def test_recompute_offload_argument_validation(model):

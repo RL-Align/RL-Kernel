@@ -260,7 +260,9 @@ class Dsv41Model:
         (:class:`_OffloadedRecomputedLayer`, which copies them to host memory and back; requires
         ``recompute=True``). ``"cpu"`` keeps the same bytes and gradients; each layer's
         ``streams`` is ``[T, hc_mult, H]`` BF16 (626 MiB at 16K tokens, ~24 GiB over 40 layers),
-        which is the memory it moves off the device.
+        which is the memory it moves off the device. With ``return_streams=True`` each layer's
+        output is additionally kept in ``per_layer`` and stays on the device until the caller
+        releases it; that part is not offloaded.
         """
         from rl_engine.kernels.ops.cuda.mhc.dsv41_mhc import hc_collapse
 
