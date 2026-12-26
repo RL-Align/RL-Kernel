@@ -40,8 +40,12 @@ not production code**. Its backward keeps `dh` in FP32 (Option A), matching the
 existing `dsv4-lora-v1` CUDA contract in `rl_engine/models/deepseek_v4/lora.py`;
 only `h`'s `_bf16_ste` uses `round_grad=False`, while `y_base` and the final
 `y` keep the default `round_grad=True`, and the candidate/`dsv4-lora-v1` full
-backward never rounds `dh` through BF16. Row 12 settles this row only, and
-row 27 owns the final GLM LoRA gradient contract. Native Miles appears to
+backward never rounds `dh` through BF16. The reference also models BF16
+per-edge gradient boundaries at the input entries of `_ref_lora64` and
+`_ref_norm64` via `_bf16_ste` (forward values unchanged; each consumer edge's
+FP32 input gradient is cast to BF16 as PyTorch does for BF16 tensors), without
+changing the internal FP32/FP64 `dh` contract. Row 12 settles this row only,
+and row 27 owns the final GLM LoRA gradient contract. Native Miles appears to
 round `dh` through BF16 autograd; that difference is recorded in the design
 document. The reference uses plain FP32/FP64 reductions and does not mirror
 the implementation's chunk-32 order. Composite-chain `embedding` gradient

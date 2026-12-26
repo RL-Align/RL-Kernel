@@ -501,6 +501,10 @@ def _bf16_ste(x: torch.Tensor, *, round_grad: bool = True) -> torch.Tensor:
 
 
 def _ref_norm64(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    # Candidate RMSNorm inputs are BF16 tensors and PyTorch casts each
+    # consumer's backward edge to the input dtype; model that per-edge BF16
+    # gradient boundary while keeping plain FP32/FP64 reductions.
+    x = _bf16_ste(x)
     rstd = torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + float(eps))
     return _bf16_ste((x * rstd) * weight)
 
@@ -517,6 +521,11 @@ def _ref_lora64(
     *,
     alpha: float = float(GLM54_LORA_ALPHA),
 ) -> torch.Tensor:
+    # The BF16 input edge rounds each consumer's backward gradient to BF16
+    # (matching PyTorch's cast of a custom Function's FP32 input gradient);
+    # the forward BF16 storage boundaries stay y_base/h/y, and ``dh`` stays
+    # FP32/FP64 internally (Option A / dsv4-lora-v1).
+    x = _bf16_ste(x)
     scale = float(alpha) / float(a.shape[0])
     y_base = _bf16_ste(x @ base_weight.t())
     # Option A: ``h`` is BF16 in the forward, but the backward keeps ``dh``
