@@ -1258,7 +1258,15 @@ def install_megatron_integration(
         _patch_strict_rocm_rope()
         _patch_strict_attention_projections()
         if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL:
-            _patch_strict_te_rms_norm()
+            if _npu_available():
+                from megatron.core.transformer.transformer_block import TransformerBlock
+
+                from rl_engine.integrations.common.ascend_block_norm import bind_training, install
+
+                install(TransformerBlock, bind_training)
+                integration.record_installed_hook("attention", "TransformerBlock.ascend_block_norm")
+            else:
+                _patch_strict_te_rms_norm()
     for cls in resolved_attention:
         _patch_forward(cls, integration=integration, module="attention")
     if resolved_attention:
