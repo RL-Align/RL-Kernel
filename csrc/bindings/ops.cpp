@@ -638,6 +638,18 @@ torch::Tensor k31_grouped_expert_lora_down_cuda(torch::Tensor x, torch::Tensor l
 torch::Tensor k31_grouped_expert_lora_up_add_cuda(torch::Tensor y_base, torch::Tensor h,
                                                   torch::Tensor lora_b, torch::Tensor expert_ids,
                                                   double scale);
+// Kimi-K3.1 DSA sparse attention forward helpers (csrc/cuda/attention/kimi_k31_dsa_fwd.cu)
+void kimi_k31_dsa_canonicalize_indices(
+    torch::Tensor indices, std::optional<torch::Tensor> seq_starts, int64_t max_kv_len,
+    std::optional<torch::Tensor> block_table, std::optional<torch::Tensor> token_req,
+    std::optional<torch::Tensor> seq_lens, int64_t block_size, int64_t total_slots,
+    torch::Tensor out_indices, torch::Tensor out_lengths,
+    std::optional<torch::Tensor> error_flag);
+void kimi_k31_dsa_gather_kv(
+    torch::Tensor kv_cache, torch::Tensor block_table, torch::Tensor token_req,
+    torch::Tensor canonical_logical_ids, torch::Tensor workspace, torch::Tensor compact_indices,
+    std::optional<torch::Tensor> error_flag);
+void kimi_k31_dsa_pad_q(torch::Tensor q, torch::Tensor q_pad, bool zero_tail);
 // DSv4 selected-token log-probability (csrc/cuda/logprob/dsv4_logprob.cu)
 std::vector<torch::Tensor> dsv4_logprob_tile_stats(torch::Tensor z, int64_t tile_len,
                                                    double temperature);
@@ -795,6 +807,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4: dequantize fp8_ds_mla cache entries by slot into BF16 rows");
     m.def("dsv4_save_states", &dsv4_save_states,
           "DSv4 compressor: write [kv | score + ape] state rows by slot");
+    m.def("kimi_k31_dsa_canonicalize_indices", &kimi_k31_dsa_canonicalize_indices,
+          "Kimi-K3.1 DSA: ascending canonical sort + valid count + optional paged slot translation",
+          py::arg("indices"), py::arg("seq_starts"), py::arg("max_kv_len"),
+          py::arg("block_table"), py::arg("token_req"), py::arg("seq_lens"),
+          py::arg("block_size"), py::arg("total_slots"), py::arg("out_indices"),
+          py::arg("out_lengths"), py::arg("error_flag") = py::none());
+    m.def("kimi_k31_dsa_gather_kv", &kimi_k31_dsa_gather_kv,
+          "Kimi-K3.1 DSA: exact BF16 paged latent KV gather into contiguous compact workspace",
+          py::arg("kv_cache"), py::arg("block_table"), py::arg("token_req"),
+          py::arg("canonical_logical_ids"), py::arg("workspace"), py::arg("compact_indices"),
+          py::arg("error_flag") = py::none());
+    m.def("kimi_k31_dsa_pad_q", &kimi_k31_dsa_pad_q,
+          "Kimi-K3.1 DSA: exact BF16 query head zero-padding to FlashMLA head bucket",
+          py::arg("q"), py::arg("q_pad"), py::arg("zero_tail") = true);
     m.def("dsv4_logprob_tile_stats", &dsv4_logprob_tile_stats,
           "DSv4 logprob (dsv4-logprob-v1): FP32 logits -> per-tile (max, sumexp) [n, tiles]");
     m.def("dsv4_logprob_merge", &dsv4_logprob_merge,
