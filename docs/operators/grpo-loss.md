@@ -15,10 +15,10 @@ fused ratio/KL kernel (logits → ratio/KL via online softmax), and the group-no
 logits --[ratio_kl op]--> (ratio, kl) --[group adv + clipped surrogate]--> loss
 ```
 
-The backends above consume dense `[B, T, V]` logits and reduce with a plain masked
-mean, so they are single-shard only. For vocab-parallel TP, or when the reduction
-must be bitwise reproducible across parallel degrees, see [Tensor and Data
-Parallel](#tensor-and-data-parallel) below.
+The native and Triton backends consume dense `[B, T, V]` logits. With an
+`sp_group`, each rank supplies its local token slice and the same per-sequence
+rewards, grouping, and loss settings. See [Context and sequence parallelism](#context-and-sequence-parallelism)
+for the reduction and gradient contract.
 
 ## Entry Point
 ```python
@@ -95,13 +95,13 @@ can change the answer is the final sum over tokens.
 1. Selected logprobs come from `VocabParallelLogprobOp`, so ratio and KL inherit
    cross-TP bitwise equality for free. TP needs no further handling here: by the
    time the objective sees a logprob, the vocabulary has already been reduced.
-2. A DP rank owns each of its sequences **whole**. `sequence_shard_bounds` is a
+2. Each DP rank owns a contiguous range of sequences. `sequence_shard_bounds` is a
    contiguous `[0, num_sequences)` partition in DP-rank order, exactly like
    `ShardingSpec.vocab_shard_bounds` for the vocabulary.
 3. Two nested reductions, each with a contract-fixed extent: `padded_seq_len`
-   token slots → one sequence total (entirely local, since the rank owns the
-   whole sequence); `num_sequences` totals → the scalar numerator.
-4. Only per-sequence totals cross a rank boundary. They travel by `all_gather`
+   token slots → one sequence total after CP assembly, then
+   `num_sequences` totals → the scalar numerator.
+4. Per-sequence totals cross DP ranks by `all_gather`
    and are concatenated in DP-rank order into a `[num_sequences]` vector. The
    collective moves bytes and placement is an exact copy, so every degree
    performs identical arithmetic on identical inputs. `all_reduce` is excluded on
@@ -114,25 +114,26 @@ can change the answer is the final sum over tokens.
 6. The normalizer divides by a **global** active-token count, gathered as
    integers so it is exact at every degree.
 
-Step 3 is why the determinism argument is short: because no sequence's token sum
-is ever split across ranks, there is no partial-sequence state to merge and no
-alignment rule to get wrong.
-
 ```python
 sequence_shard_bounds = ((0, 8),)              # DP=1
 sequence_shard_bounds = ((0, 4), (4, 8))       # DP=2
 ```
 
-### Context parallelism is out of scope
+### Context and sequence parallelism
 
-`cp_world_size` must be 1; anything else raises `LossContractError` rather than
-silently reducing over a partial batch. CP is an attention-level concern — attention
-is the only op with a cross-token dependency — and this operator consumes logits, by
-which point CP has already been resolved upstream. Supporting it here would mean
-splitting a sequence's token sum across ranks and reducing over the very axis the
-logprob contract declares a *non-merge* axis. In a CP job that reduction belongs to
-the caller. `cp_rank`/`cp_world_size` are carried for provenance only, mirroring
-`ShardingSpec`.
+When `cp_world_size > 1`, the loss and logprob contracts must agree on the CP
+rank and degree. Each CP rank owns the same token interval in each local
+sequence. For example, `token_shard_bounds=((0, 7), (7, 24))` splits a padded
+length of 24 into widths 7 and 17. Omit the bounds for equal splits.
+The distributed loss gathers token contributions in CP rank order before
+summing each sequence. This preserves the single-rank summation order.
+
+The native and Triton SP paths check agreement on reward values, grouping,
+normalization epsilon, sample advantages, clipping, and KL weight. NCCL groups
+require CUDA values. Only the local shard remains connected to autograd.
+Sum shared parameter gradients across the ranks that partition the work.
+If the training engine averages those gradients, scale the loss by that
+averaging group's size before calling `backward()`.
 
 ### Normalizer semantics
 
@@ -146,13 +147,12 @@ numerical identity and travels in the contract fingerprint.
 | `per_sequence_then_mean` | per-sequence count, then mean over live sequences | Original GRPO form; sequences weigh equally. |
 | `fixed_constant` | declared constant | Dr.GRPO form; independent of the mask. |
 
-Usage goes through the contract-aware entry point:
+The reference operator accepts a GRPO loss contract and the active subgroups.
 
 ```python
-from rl_engine.runtime.registry import kernel_registry
+from rl_engine.reference.loss.distributed_grpo_loss import DistributedGRPOLossOp
 
-dispatched = kernel_registry.get_loss_op(contract)   # GRPOLossContract from
-result = dispatched.op.apply(                        # rl_engine.contracts.operators.loss
+result = DistributedGRPOLossOp().apply(
     policy_local_logits,   # [n, local_vocab] differentiable
     action_ids,            # [n]
     old_logps,             # [n]
@@ -161,20 +161,21 @@ result = dispatched.op.apply(                        # rl_engine.contracts.opera
     ref_local_logits=ref_local_logits,   # required when beta > 0
     tp_group=tp_group,     # vocab-parallel subgroup
     dp_group=dp_group,     # data-parallel subgroup
+    cp_group=cp_group,     # token-sharding subgroup, or None for CP=1
 )
 result.loss.backward()     # gradients flow into policy_local_logits only
 
 loss, policy_loss, kl = result   # unpacks like the single-GPU op
 ```
 
-A preflight `all_gather_object` runs on **both** the DP and TP axes before any other
-collective. Neither alone suffices: the loss is replicated across TP, so two TP
-siblings disagreeing on `beta` would compute different losses for one sharded model,
-and the logprob path's own preflight cannot see that because `beta` is not part of
-the logprob contract. Other loud failures, with no silent fallback: sequence bounds
-that are non-contiguous or leave a gap; a nested logprob contract whose token count
-disagrees with the owned sequences; a determinism scope stronger or weaker than the
-logprob path's; and population-std advantages over a singleton group.
+Preflight checks the ordered membership of each DP, CP, and TP subgroup
+against the Cartesian grid of one replica. Independent replicas can run
+separately. CP and TP peers must agree on the FP32 rewards for their DP
+slice. With `validate=False`, preflight still verifies shard geometry,
+reduction, reward grouping, objective, and NCCL CUDA device compatibility
+across active subgroups. Dense CPU action IDs
+are moved to the logits device before the nested logprob collective.
+Sparse or quantized inputs are rejected during collective validation.
 
 ### Comparing configurations
 

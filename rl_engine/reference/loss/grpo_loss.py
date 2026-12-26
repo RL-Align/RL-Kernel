@@ -3,10 +3,16 @@
 
 from __future__ import annotations
 
-from typing import Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import torch
 
+from rl_engine.reference.definitions import (
+    _propagate_sp_error,
+    _sp_loss_signature,
+    _sp_reward_signature,
+    sp_masked_mean,
+)
 from rl_engine.reference.loss.group_advantages import group_advantages_fixed_order
 from rl_engine.reference.loss.ratio_kl import NativeRatioKLOp
 
@@ -36,6 +42,8 @@ class NativeGRPOLossOp:
         samples_per_prompt: Optional[int] = None,
         group_boundaries: Optional[Sequence[int] | torch.Tensor] = None,
         eps: float = 1e-6,
+        sp_group: Any = None,
+        token_shard_bounds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.forward(
             policy_logits,
@@ -49,6 +57,8 @@ class NativeGRPOLossOp:
             samples_per_prompt=samples_per_prompt,
             group_boundaries=group_boundaries,
             eps=eps,
+            sp_group=sp_group,
+            token_shard_bounds=token_shard_bounds,
         )
 
     def group_advantages(
@@ -96,24 +106,73 @@ class NativeGRPOLossOp:
         *,
         clip_eps: float = 0.2,
         beta: float = 0.0,
+        sp_group: Any = None,
+        token_shard_bounds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute ``(loss, policy_loss, kl)`` from logits + per-sequence advantages.
 
         ``sample_advantages`` is per-sequence and is broadcast to per-token here.
         The ratio and KL come from the fused ratio/KL op; gradients flow into
-        ``policy_logits``.
+        ``policy_logits``. When ``sp_group`` is provided, ``loss`` is globally
+        normalized over active tokens across ``sp_group`` while keeping only the
+        local shard live in autograd; ``backward()`` produces exact local
+        per-token gradients, so shared parameter gradients across ``sp_group``
+        must be SUM-reduced (or ``loss`` scaled by ``sp_world_size`` before
+        ``backward()`` if an engine averages across SP ranks).
         """
-        ratio, kl_terms = self._ratio_kl(
-            policy_logits, ref_logits, action_ids, completion_mask, old_logps
-        )
-        bool_mask = completion_mask.bool()
-        adv = self.expand_advantages(sample_advantages, completion_mask).float()
-        unclipped = ratio * adv
-        clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
-        policy_loss_terms = -torch.minimum(unclipped, clipped)
+        if sp_group is None:
+            if token_shard_bounds is not None:
+                raise ValueError("token_shard_bounds requires a non-None sp_group")
+            ratio, kl_terms = self._ratio_kl(
+                policy_logits, ref_logits, action_ids, completion_mask, old_logps
+            )
+            bool_mask = completion_mask.bool()
+            adv = self.expand_advantages(sample_advantages, completion_mask).float()
+            unclipped = ratio * adv
+            clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
+            policy_loss_terms = -torch.minimum(unclipped, clipped)
+            policy_loss = self._masked_mean(policy_loss_terms, bool_mask)
+            kl = self._masked_mean(kl_terms, bool_mask)
+            return policy_loss + beta * kl, policy_loss, kl
 
-        policy_loss = self._masked_mean(policy_loss_terms, bool_mask)
-        kl = self._masked_mean(kl_terms, bool_mask)
+        prep_error: Exception | None = None
+        signature: tuple[Any, ...] | None = None
+        sp_bool_mask: torch.Tensor | None = None
+        sp_policy_loss_terms: torch.Tensor | None = None
+        sp_kl_terms: torch.Tensor | None = None
+        try:
+            ratio, sp_kl_terms = self._ratio_kl(
+                policy_logits, ref_logits, action_ids, completion_mask, old_logps
+            )
+            sp_bool_mask = completion_mask.bool()
+            adv = self.expand_advantages(sample_advantages, completion_mask).float()
+            unclipped = ratio * adv
+            clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
+            sp_policy_loss_terms = -torch.minimum(unclipped, clipped)
+            signature = _sp_loss_signature(sample_advantages, clip_eps, beta)
+        except Exception as exc:
+            prep_error = exc
+        _propagate_sp_error(sp_group, prep_error, signature)
+        assert (
+            sp_policy_loss_terms is not None
+            and sp_kl_terms is not None
+            and sp_bool_mask is not None
+        )
+
+        policy_loss = sp_masked_mean(
+            sp_policy_loss_terms,
+            sp_bool_mask,
+            sp_group=sp_group,
+            token_shard_bounds=token_shard_bounds,
+            seq_dim=1,
+        )
+        kl = sp_masked_mean(
+            sp_kl_terms,
+            sp_bool_mask,
+            sp_group=sp_group,
+            token_shard_bounds=token_shard_bounds,
+            seq_dim=1,
+        )
         return policy_loss + beta * kl, policy_loss, kl
 
     def forward(
@@ -130,13 +189,33 @@ class NativeGRPOLossOp:
         samples_per_prompt: Optional[int] = None,
         group_boundaries: Optional[Sequence[int] | torch.Tensor] = None,
         eps: float = 1e-6,
+        sp_group: Any = None,
+        token_shard_bounds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        sample_advantages = self.group_advantages(
-            rewards,
-            samples_per_prompt=samples_per_prompt,
-            group_boundaries=group_boundaries,
-            eps=eps,
-        )
+        if sp_group is None:
+            sample_advantages = self.group_advantages(
+                rewards,
+                samples_per_prompt=samples_per_prompt,
+                group_boundaries=group_boundaries,
+                eps=eps,
+            )
+        else:
+            adv_error: Exception | None = None
+            signature: tuple[Any, ...] | None = None
+            sp_advantages: torch.Tensor | None = None
+            try:
+                sp_advantages = self.group_advantages(
+                    rewards,
+                    samples_per_prompt=samples_per_prompt,
+                    group_boundaries=group_boundaries,
+                    eps=eps,
+                )
+                signature = _sp_reward_signature(rewards, group_boundaries, samples_per_prompt, eps)
+            except Exception as exc:
+                adv_error = exc
+            _propagate_sp_error(sp_group, adv_error, signature)
+            assert sp_advantages is not None
+            sample_advantages = sp_advantages
         return self.apply(
             policy_logits,
             ref_logits,
@@ -146,6 +225,8 @@ class NativeGRPOLossOp:
             completion_mask,
             clip_eps=clip_eps,
             beta=beta,
+            sp_group=sp_group,
+            token_shard_bounds=token_shard_bounds,
         )
 
     # ------------------------------------------------------------------ #
