@@ -782,6 +782,10 @@ class RlkDeepseekV4Model(vm.DeepseekV4Model):
                 f"the adapters differ from the ones {ENV_LORA} reserved (targets, shapes or "
                 "alpha), with which the CUDA graphs were captured"
             )
+        # Validate every layer before replacing any captured adapter or module reference.
+        from rl_engine.models.deepseek_v4.moe import validate_packed_adapters
+
+        validate_packed_adapters([layer.ffn.moe for layer in self.rlk_layers()], adapters)
         self.rlk_lora = adapters
         for layer, (attn_lora, moe_lora) in zip(self.rlk_layers(), adapters):
             attn = layer.attn
@@ -904,6 +908,16 @@ class RlkDeepseekV4ForCausalLM(vm.DeepseekV4ForCausalLM):
             self.model.rlk_load()
             self._rlk_test_lora()
             self._rlk_reserve_lora()
+            from rl_engine.models.deepseek_v4.moe import configure_static_ep
+
+            layers = list(self.model.rlk_layers())
+            if layers:
+                configure_static_ep(
+                    [layer.ffn.moe for layer in layers],
+                    packed=os.environ.get("RL_KERNEL_DSV4_EP_PACKED") == "1",
+                    limit=layers[0].ffn.ep_static_limit,
+                    top_k=self.model.rlk_config.num_experts_per_tok,
+                )
         return loaded
 
     def _rlk_reserve_lora(self) -> None:
