@@ -140,6 +140,24 @@ def test_constant_lm_head_inputs_match_operator_contract():
     assert operator_shape_name("lm_head", args) == "1x2x128x17"
 
 
+def test_fixed_slot_combine_preserves_router_precision_and_unrounded_gold():
+    args = _args(op="fixed_slot_combine", candidate="pytorch", input_mode="random", seq=3)
+    case = make_operator_case(args, torch.bfloat16, torch.device("cpu"))
+    assert case.inputs["expert_outputs"].shape == (24, 128)
+    assert case.inputs["gate_weights"].dtype == torch.float32
+    assert case.inputs["slot_to_row"].shape == (3, 8)
+    assert torch.equal(case.inputs["slot_to_row"].flatten().sort().values, torch.arange(24))
+    assert case.grad_input_names == ()
+    assert operator_shape_name(args.op, args) == "3x8x128"
+
+    actual = make_candidate(args).fn(**case.inputs)
+    gold = case.gold_fn(**case.inputs)
+    assert gold.dtype == torch.float32
+    assert actual.dtype == torch.bfloat16
+    assert torch.equal(actual, gold.bfloat16())
+    assert not torch.equal(actual.float(), gold)
+
+
 def test_qwen3_6_partial_rope_packed_positions_and_gradient_spec():
     """Packing resets positions per sequence and keeps coefficient tables FP32."""
     args = _args(op="qwen3_6_partial_rope", batch=2, seq=3, n_heads=2, position_offset=5)

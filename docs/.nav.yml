@@ -27,11 +27,13 @@ nav:
       - operators/lm_head.md
       - operators/ratio-kl.md
       - operators/pack-and-pad.md
+      - operators/ordered-reduction.md
       - operators/sampling.md
       - operators/det-gemm.md
       - operators/embedding.md
       - operators/final-logit-softcap.md
       - operators/qwen3-6-partial-rope.md
+      - operators/fixed-slot-combine.md
   - Developer Guide:
     - contributing/README.md
     - Contributor Guide: contributing/contributor-guide.md
