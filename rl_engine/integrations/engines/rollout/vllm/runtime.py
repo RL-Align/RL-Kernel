@@ -566,7 +566,10 @@ def configure_vllm_environment(plan: IntegrationPlan, *, readback_dir: str | Non
 
     os.environ["RL_KERNEL_VLLM_INTEGRATION"] = "1"
     configure_integration_environment(plan, readback_dir=readback_dir)
-    if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
+    if (
+        not _npu_available()
+        and plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+    ):
         os.environ["VLLM_ATTENTION_BACKEND"] = (
             "ROCM_AITER_FA" if torch.version.hip is not None else "FLASH_ATTN"
         )
@@ -2042,11 +2045,14 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
     if _npu_available():
-        if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
-            raise RuntimeError("strict Ascend rollout attention is not supported")
+        restore_attention = None
         with ExitStack() as undo:
             token = _install_undo.set(undo)
             try:
+                if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
+                    from .ascend_attention import install_ascend_attention
+
+                    restore_attention = install_ascend_attention(integration)
                 if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
                     from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
 
@@ -2059,6 +2065,10 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                     _patch_qwen_ffn(integration)
                 set_active_integration("vllm", integration)
                 undo.pop_all()
+            except Exception:
+                if restore_attention is not None:
+                    restore_attention()
+                raise
             finally:
                 _install_undo.reset(token)
         return integration
