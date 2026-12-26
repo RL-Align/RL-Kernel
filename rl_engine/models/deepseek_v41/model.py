@@ -242,6 +242,7 @@ class Dsv41Model:
         engram_mask: Tensor | None = None,
         return_streams: bool = False,
         recompute: bool = False,
+        recompute_offload: str = "device",
     ):
         """:meth:`forward_batch` under autograd, byte-equal to it (full-prefill batches).
 
@@ -253,8 +254,23 @@ class Dsv41Model:
         ``recompute``: activation recompute per layer (:class:`_RecomputedLayer`): autograd
         keeps each layer's input streams and carried pre and reruns the layer in the
         backward. Same forward bytes, same gradients (up to the attention backward's atomics).
+
+        ``recompute_offload``: where those saved per-layer inputs live between the forward and
+        the backward — ``"device"`` (default, :class:`_RecomputedLayer` unchanged) or ``"cpu"``
+        (:class:`_OffloadedRecomputedLayer`, which copies them to host memory and back; requires
+        ``recompute=True``). ``"cpu"`` keeps the same bytes and gradients; each layer's
+        ``streams`` is ``[T, hc_mult, H]`` BF16 (626 MiB at 16K tokens, ~24 GiB over 40 layers),
+        which is the memory it moves off the device.
         """
         from rl_engine.kernels.ops.cuda.mhc.dsv41_mhc import hc_collapse
+
+        if recompute_offload not in ("device", "cpu"):
+            raise ValueError(
+                f'recompute_offload must be "device" or "cpu", got {recompute_offload!r}'
+            )
+        if recompute_offload == "cpu" and not recompute:
+            raise ValueError('recompute_offload="cpu" requires recompute=True')
+        recompute_layer = _OffloadedRecomputedLayer if recompute_offload == "cpu" else _RecomputedLayer
 
         input_ids = input_ids.long()
         hashes = self.engram_hashes(engram_windows)
@@ -268,7 +284,7 @@ class Dsv41Model:
             group_in = handles.get(role.kv_source) if role.ratio and role.kv_source != i else None
             args = (batch, cache, shared, hashes, engram_mask)
             if recompute:
-                streams, pre, handle = _RecomputedLayer.apply(
+                streams, pre, handle = recompute_layer.apply(
                     streams, pre, group_in, layer, *args, *layer.lora_parameters()
                 )
             else:
@@ -319,6 +335,71 @@ class _RecomputedLayer(torch.autograd.Function):
         x = streams.detach().requires_grad_(ctx.needs_input_grad[0])
         p = pre.detach().requires_grad_(ctx.needs_input_grad[1]) if ctx.has_pre else None
         g = group_in.detach().requires_grad_(True) if ctx.has_group else None
+        params = layer.lora_parameters()
+        wanted = [q for q, need in zip(params, ctx.needs_input_grad[9:]) if need]
+        inputs = [t for t in (x, p, g) if t is not None and t.requires_grad] + wanted
+        with torch.enable_grad():
+            out, new_pre, handle = layer.forward_train(x, p, *ctx.args, g)
+        outs, grads_out = [out, new_pre], [d_streams, d_pre]
+        if layer.attn.c.is_kv_source:
+            outs.append(handle)
+            grads_out.append(d_handle)
+        pairs = [(o, d) for o, d in zip(outs, grads_out) if d is not None]
+        grads = torch.autograd.grad(
+            [o for o, _ in pairs], inputs, [d for _, d in pairs], allow_unused=True
+        )
+        ctx.layer = ctx.args = None
+        it = iter(grads)
+        dx = next(it) if x.requires_grad else None
+        dp = next(it) if p is not None and p.requires_grad else None
+        dg = next(it) if g is not None else None
+        dparams = [next(it) if need else None for need in ctx.needs_input_grad[9:]]
+        return (dx, dp, dg, None, None, None, None, None, None, *dparams)
+
+
+class _OffloadedRecomputedLayer(torch.autograd.Function):
+    """``_RecomputedLayer`` with the saved per-layer inputs held in host memory.
+
+    Same math, same bytes, same gradients as :class:`_RecomputedLayer` — the backward reruns
+    :meth:`Dsv41DecoderLayer.forward_train` on the same tensors. The only difference is where
+    the forward leaves the tensors the backward needs: ``streams`` (``[T, hc_mult, H]`` BF16,
+    626 MiB per layer at 16K tokens), the carried ``pre`` and a KV group's ``group_in`` are
+    copied to the host in ``forward`` and copied back to the device that produced them in
+    ``backward``. Selected by ``Dsv41Model.forward_train(..., recompute_offload="cpu")``.
+    """
+
+    @staticmethod
+    def forward(ctx, streams, pre, group_in, layer, batch, caches, shared, hashes, mask, *lora):
+        ctx.layer, ctx.args = layer, (batch, caches, shared, hashes, mask)
+        ctx.has_pre, ctx.has_group = pre is not None, group_in is not None
+        ctx.device = streams.device
+        ctx.save_for_backward(
+            streams.detach().to("cpu"),
+            pre.detach().to("cpu") if pre is not None else None,
+            group_in.detach().to("cpu") if group_in is not None else None,
+        )
+        out, new_pre = layer.forward_batch(streams, pre, batch, caches, shared, hashes, mask)
+        c = layer.attn.c
+        if c.is_kv_source:
+            width = max(batch.entries[c.ratio][3], 1)
+            handle = torch.zeros(
+                batch.seq_lens.shape[0], width, c.head_dim, dtype=torch.float32, device=out.device
+            )
+        else:
+            handle = torch.empty(0, device=out.device)
+            ctx.mark_non_differentiable(handle)
+        return out, new_pre, handle
+
+    @staticmethod
+    def backward(ctx, d_streams, d_pre, d_handle):
+        s_cpu, p_cpu, g_cpu = ctx.saved_tensors
+        streams = s_cpu.to(ctx.device).detach()
+        pre = p_cpu.to(ctx.device).detach() if ctx.has_pre else None
+        group_in = g_cpu.to(ctx.device).detach() if ctx.has_group else None
+        layer = ctx.layer
+        x = streams.requires_grad_(ctx.needs_input_grad[0])
+        p = pre.requires_grad_(ctx.needs_input_grad[1]) if ctx.has_pre else None
+        g = group_in.requires_grad_(True) if ctx.has_group else None
         params = layer.lora_parameters()
         wanted = [q for q, need in zip(params, ctx.needs_input_grad[9:]) if need]
         inputs = [t for t in (x, p, g) if t is not None and t.requires_grad] + wanted
