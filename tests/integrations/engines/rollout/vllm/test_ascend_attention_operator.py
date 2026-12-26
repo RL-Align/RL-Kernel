@@ -466,3 +466,27 @@ def test_graph_hook_uses_device_metadata(monkeypatch):
     meta.max_query_len = 2
     with pytest.raises(RuntimeError, match="FULL_DECODE_ONLY"):
         op(impl, q, None, None, cache, meta, out)
+
+
+def test_capturing_handles_none_and_active_extra_ctx(monkeypatch):
+    monkeypatch.setattr(torch, "npu", NS(is_current_stream_capturing=lambda: False), raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_forward_context",
+        NS(_EXTRA_CTX=None),
+    )
+    assert hooks._capturing() is False
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_forward_context",
+        NS(_EXTRA_CTX=NS(capturing=False)),
+    )
+    assert hooks._capturing() is False
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_forward_context",
+        NS(_EXTRA_CTX=NS(capturing=True)),
+    )
+    assert hooks._capturing() is True

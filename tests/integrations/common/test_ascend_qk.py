@@ -215,3 +215,91 @@ def test_fullgraph_live_positions(monkeypatch, device):
     for gm in graphs:
         for name in ("ascend_qk_norm_inference", "ascend_qk_rope_inference"):
             assert sum(name in str(node.target) for node in gm.graph.nodes) == 2
+
+
+def _make_freqs(values):
+    freq = torch.tensor(values, dtype=torch.float32)[:, None, None, None]
+    angles = freq / 1e6 ** (torch.arange(64).float() / 64)
+    return torch.cat([angles, angles], dim=-1)
+
+
+def test_packed_thd_monotone_freqs_resets_sequences_and_matches_reference(monkeypatch):
+    monkeypatch.setattr(qk, "_ops", lambda: (norm, rope))
+    module = NS(apply_rotary_pos_emb=lambda: "native")
+    torch.manual_seed(1509)
+    model = train_layer(module, "cpu")
+    cu = torch.tensor([0, 2, 5], dtype=torch.int32)
+    # Monotone length-T frequency table (Megatron rotary_seq_len == T).
+    monotone_freqs = _make_freqs([0, 1, 2, 3, 4])
+    q = torch.randn(5, 32, 128, dtype=torch.bfloat16)
+    k = torch.randn(5, 8, 128, dtype=torch.bfloat16)
+
+    q_out, k_out = model.forward(q, k, monotone_freqs, cu)
+
+    expected_positions = torch.tensor([0, 1, 0, 1, 2])
+    for src, actual in ((q, q_out), (k, k_out)):
+        normed = norm(src, torch.ones(128, dtype=torch.bfloat16), eps=1e-6)
+        expected = rope(normed.transpose(0, 1), expected_positions, theta=1e6).transpose(0, 1)
+        assert torch.equal(actual, expected)
+        # Specifically verify sequence >= 1 uses [0, 1, 2] rather than shifted [2, 3, 4].
+        wrong = rope(normed[2:].transpose(0, 1), torch.tensor([2, 3, 4]), theta=1e6).transpose(0, 1)
+        assert not torch.equal(actual[2:], wrong)
+
+
+def test_positions_packed_thd_edge_cases_and_validation():
+    x5 = torch.empty(5, 2, 128)
+    cu = torch.tensor([0, 2, 5], dtype=torch.int32)
+
+    # Monotone length-T (with and without offset) resets per sequence.
+    assert qk._positions(x5, _make_freqs([0, 1, 2, 3, 4]), cu).tolist() == [0, 1, 0, 1, 2]
+    assert qk._positions(x5, _make_freqs([12, 13, 14, 15, 16]), cu).tolist() == [
+        12,
+        13,
+        12,
+        13,
+        14,
+    ]
+    # Pre-reset per-sample positions (including length-1 first sequence) are preserved.
+    assert qk._positions(x5, _make_freqs([0, 1, 0, 1, 2]), cu).tolist() == [0, 1, 0, 1, 2]
+    x3 = torch.empty(3, 2, 128)
+    cu1 = torch.tensor([0, 1, 3], dtype=torch.int32)
+    assert qk._positions(x3, _make_freqs([0, 1, 2]), cu1).tolist() == [0, 0, 1]
+    assert qk._positions(x3, _make_freqs([0, 0, 1]), cu1).tolist() == [0, 0, 1]
+    # Single-sequence, zero-length segment, and empty packed THD.
+    cu_single = torch.tensor([0, 5], dtype=torch.int32)
+    assert qk._positions(x5, _make_freqs([0, 1, 2, 3, 4]), cu_single).tolist() == [0, 1, 2, 3, 4]
+    assert qk._positions(x5, _make_freqs(list(range(8))), cu_single).tolist() == [0, 1, 2, 3, 4]
+    assert qk._positions(
+        x5, _make_freqs([0, 1, 2, 3, 4]), torch.tensor([0, 2, 2, 5], dtype=torch.int32)
+    ).tolist() == [0, 1, 0, 1, 2]
+    assert (
+        qk._positions(
+            torch.empty(0, 2, 128), _make_freqs([0, 1]), torch.tensor([0, 0], dtype=torch.int32)
+        ).numel()
+        == 0
+    )
+
+    # Padded THD tail (cu[-1] < T) and overflow (cu[-1] > T) fail closed.
+    with pytest.raises(RuntimeError, match="token count"):
+        qk._positions(torch.empty(8, 2, 128), _make_freqs([0, 1, 2]), cu)
+    with pytest.raises(RuntimeError, match="token count"):
+        qk._positions(x5, _make_freqs([0, 1, 2, 3]), torch.tensor([0, 2, 6], dtype=torch.int32))
+    # cu[0] != 0 fails closed.
+    with pytest.raises(RuntimeError, match=r"cu_seqlens\[0\] == 0"):
+        qk._positions(x5, _make_freqs([0, 1, 2, 3]), torch.tensor([1, 3, 6], dtype=torch.int32))
+    # Negative segment length fails closed.
+    with pytest.raises(RuntimeError, match="non-decreasing"):
+        qk._positions(x5, _make_freqs([0, 1, 2, 3, 4]), torch.tensor([0, 4, 2, 5]))
+    # max_len > pos.numel() fails closed with contextual message instead of IndexError.
+    with pytest.raises(RuntimeError, match="frequency table too short"):
+        qk._positions(x5, _make_freqs([0, 1]), cu)
+    # Ambiguous multi-sequence length-T freqs fails closed.
+    with pytest.raises(RuntimeError, match="ambiguous"):
+        qk._positions(
+            torch.empty(6, 2, 128),
+            _make_freqs([0, 1, 0, 1, 2, 3]),
+            torch.tensor([0, 2, 4, 6], dtype=torch.int32),
+        )
+    # SBHD freqs shorter than S fails closed.
+    with pytest.raises(RuntimeError, match="frequency table too short"):
+        qk._positions(torch.empty(5, 2, 4, 128), _make_freqs([0, 1, 2]), None)
