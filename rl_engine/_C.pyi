@@ -822,3 +822,12 @@ def k31_ep_token_ownership_map(
     num_experts: int,
     ep_world: int,
 ) -> list[torch.Tensor]: ...
+def k31_miles_independent_selected_logp(
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
+) -> list[torch.Tensor]: ...
+def k31_miles_logp_audit_compare(
+    trainer_logp: torch.Tensor,
+    rollout_logp: torch.Tensor,
+    active_mask: torch.Tensor | None = None,
+) -> torch.Tensor: ...

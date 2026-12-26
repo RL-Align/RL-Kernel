@@ -357,6 +357,14 @@ std::vector<torch::Tensor> k31_ep_token_ownership_map(
     torch::Tensor topk_ids,
     int64_t num_experts,
     int64_t ep_world);
+// Kimi-K3.1 Miles mode switch & independent selected-logp audit (RFC #924 item 42)
+std::vector<torch::Tensor> k31_miles_independent_selected_logp(
+    torch::Tensor logits,
+    torch::Tensor token_ids);
+torch::Tensor k31_miles_logp_audit_compare(
+    torch::Tensor trainer_logp,
+    torch::Tensor rollout_logp,
+    c10::optional<torch::Tensor> active_mask);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -1231,6 +1239,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "k31_ep_token_ownership_map",
         &k31_ep_token_ownership_map,
         "Kimi-K3.1 EP 896-expert token ownership map, counts & routing digest CUDA");
+#if !defined(USE_ROCM)
+    // Kimi-K3.1 Miles mode switch & independent selected-logp audit (RFC #924 item 42)
+    m.def(
+        "k31_miles_independent_selected_logp",
+        &k31_miles_independent_selected_logp,
+        "Kimi-K3.1 batch-invariant single-pass selected-token logp recompute CUDA");
+    m.def(
+        "k31_miles_logp_audit_compare",
+        &k31_miles_logp_audit_compare,
+        "Kimi-K3.1 trainer-vs-rollout independent selected-logp drift audit CUDA",
+        py::arg("trainer_logp"),
+        py::arg("rollout_logp"),
+        py::arg("active_mask") = py::none());
 #endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
