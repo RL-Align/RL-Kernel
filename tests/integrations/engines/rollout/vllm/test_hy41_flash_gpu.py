@@ -445,24 +445,23 @@ def test_bad_adapter_is_refused_and_the_engine_survives(llm, base, suite):
     assert _within_noise(runs, base)
 
 
-def _generate(llm, lora=None, salt=None, tokens=4):
+def _generate(llm, lora=None, salt=None, score=None):
     from vllm import SamplingParams
 
     prompt = {"prompt_token_ids": llm.rlk_suite.long, **({"cache_salt": salt} if salt else {})}
-    params = SamplingParams(max_tokens=tokens, temperature=0.0, logprobs=20, ignore_eos=True)
+    params = SamplingParams(
+        max_tokens=4, temperature=0.0, logprobs=20, logprob_token_ids=score, ignore_eos=True
+    )
     return llm.generate(prompt, params, lora_request=lora, use_tqdm=False)[0]
 
 
-def _first_step(outs) -> dict[int, float]:
-    """The first step's log-probs, averaged over runs, of the tokens that all runs list."""
-    steps = [out.outputs[0].logprobs[0] for out in outs]
-    tokens = set.intersection(*(set(step) for step in steps))
-    return {t: sum(step[t].logprob for step in steps) / len(steps) for t in tokens}
+def _first_gap(a, b, tokens) -> float:
+    """Mean difference of the first step's log-probs of ``tokens``, averaged over the runs."""
 
+    def mean(outs, token) -> float:
+        return sum(out.outputs[0].logprobs[0][token].logprob for out in outs) / len(outs)
 
-def _first_gap(a, b) -> float:
-    a, b = _first_step(a), _first_step(b)
-    return sum(abs(a[t] - b[t]) for t in a.keys() & b.keys()) / len(a.keys() & b.keys())
+    return sum(abs(mean(a, t) - mean(b, t)) for t in tokens) / len(tokens)
 
 
 def test_stale_prefix_pages_are_detected(llm, suite):
@@ -480,8 +479,11 @@ def test_stale_prefix_pages_are_detected(llm, suite):
     new = prefix_cache.adapter_digest(suite.adapter("policy", names, seed=2))
     llm.llm_engine.add_lora(_lora("policy", path, load_inplace=True))
     salt = prefix_cache.adapter_salt(new)
-    stale = [_generate(llm, lora) for _ in range(3)]
-    fresh = [_generate(llm, lora, salt=s) for s in (salt, f"{salt}.1", f"{salt}.2")]
+    # The new adapter's 20 best tokens; the old pages can rank none of them among their best.
+    best = _generate(llm, lora, salt=f"{salt}.0").outputs[0].logprobs[0]
+    score = sorted(best, key=lambda t: best[t].rank)[:20]
+    stale = [_generate(llm, lora, score=score) for _ in range(3)]
+    fresh = [_generate(llm, lora, f"{salt}{s}", score) for s in ("", ".1", ".2")]
     # vLLM reuses the old adapter's pages without a message, and the result is wrong ...
     assert all(out.num_cached_tokens > 0 for out in stale)
     assert all(out.num_cached_tokens == 0 for out in fresh)
@@ -494,12 +496,12 @@ def test_stale_prefix_pages_are_detected(llm, suite):
         llm.reset_prefix_cache()
         guard.invalidated("adapter update")
         guard.check("policy", path, new)
-        clean.append(_generate(llm, lora))
+        clean.append(_generate(llm, lora, score=score))
     assert all(out.num_cached_tokens == 0 for out in clean)
     row = {
         "cached_tokens": stale[0].num_cached_tokens,
-        "stale_vs_fresh": _first_gap(stale, fresh),
-        "reset_vs_fresh": _first_gap(clean, fresh),
+        "stale_vs_fresh": _first_gap(stale, fresh, score),
+        "reset_vs_fresh": _first_gap(clean, fresh, score),
     }
     REPORT[f"stale_prefix_{llm.rlk_name}"] = row
     # vLLM's recomputation of a long prompt is not always bit-identical, stale pages are far off.
