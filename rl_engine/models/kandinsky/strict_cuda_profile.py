@@ -17,6 +17,8 @@ from typing import Any, Iterator, Mapping
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from rl_engine.models.kandinsky.evidence import dense_cpu_tensor
+
 STRICT_CUDA_PROFILE_SCHEMA_VERSION = "kandinsky6-strict-cuda-profile-v1"
 STRICT_CUDA_PROBE_SCHEMA_VERSION = "kandinsky6-strict-cuda-probe-v1"
 FIRST_QUALIFIED_CUDA_SKU = "NVIDIA RTX 6000D"
@@ -569,7 +571,7 @@ def validate_strict_cuda_runtime(
 def _tensors_sha256(*tensors: torch.Tensor) -> str:
     digest = hashlib.sha256()
     for tensor in tensors:
-        payload = tensor.detach().to(device="cpu").contiguous().reshape(-1).view(torch.uint8)
+        payload = dense_cpu_tensor(tensor).reshape(-1).view(torch.uint8)
         digest.update(payload.numpy().tobytes())
     return digest.hexdigest()
 

@@ -629,6 +629,20 @@ def test_flash_and_mem_efficient_kernels_selected_by_mask():
     assert torch.equal(masked, repeated_masked)
 
 
+def test_tensors_sha256_handles_non_dense_single_element():
+    base = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    sliced = base[:1, 0]
+    expanded = torch.tensor(1000.0).expand(1)
+    assert sliced.stride(-1) == 4
+    assert expanded.stride(-1) == 0
+    assert strict_cuda_profile._tensors_sha256(sliced) == strict_cuda_profile._tensors_sha256(
+        torch.tensor([0.0])
+    )
+    assert strict_cuda_profile._tensors_sha256(expanded) == strict_cuda_profile._tensors_sha256(
+        torch.tensor([1000.0])
+    )
+
+
 def _read_ambient_flags_dict_expected(
     flags: tuple[bool, bool, bool, bool, bool, bool],
 ) -> dict[str, bool]:
