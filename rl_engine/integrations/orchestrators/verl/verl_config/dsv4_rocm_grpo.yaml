@@ -1,0 +1,8 @@
+defaults:
+  - dsv4_rocm_base
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+    - pkg://rl_engine.integrations.orchestrators.verl.verl_config
