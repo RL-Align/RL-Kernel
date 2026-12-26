@@ -225,9 +225,10 @@ def test_provisional_relaxed_dense_v0_preset_contract_and_execution():
     assert spec.requires_bitwise_consistency is False
     assert spec.bitwise_claim is False
     assert spec.source_candidate == "no-G5-no-G2"
-    assert "8020761974" in spec.source_reference
+    assert "8070163297" in spec.source_reference
     assert not any("#909" in blocker for blocker in spec.blockers)
-    assert any("#1396" in blocker for blocker in spec.blockers)
+    assert not any("#1396" in blocker for blocker in spec.blockers)
+    assert any("Task 19" in blocker for blocker in spec.blockers)
     assert "error_bounds" in spec.tbd_fields
     assert "validated" in spec.tbd_fields
 

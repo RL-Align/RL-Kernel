@@ -81,8 +81,8 @@ Notes:
   finite, non-negative limit, for example
   `{"logp_abs_p99": 1e-3, "importance_ratio_abs_p99": 2e-3}`. A validated preset
   must declare them, because relaxed runs are accepted against these bounds.
-  The final metric names and limits are fixed together with the formal ablation
-  rerun in task 14; provisional presets leave `error_bounds` empty and
+  Task 15 finalizes the metrics and limits after Tasks 19 and 20.
+  Provisional presets leave `error_bounds` empty and
   `validated=False` rather than fabricating bounds. The selection carries the
   bounds of its preset; a selection without a preset has none.
 - **Overrides** set individual groups to `rl_kernel` or `native`, on top of a

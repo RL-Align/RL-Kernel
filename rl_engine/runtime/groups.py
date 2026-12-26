@@ -260,30 +260,17 @@ PROVISIONAL_GROUP_PRESETS: Mapping[str, ProvisionalGroupPreset] = MappingProxyTy
             error_bounds={},
             source_candidate="no-G5-no-G2",
             source_reference=(
-                "RL-Align/RL-Kernel#872 comment 8020761974 (Task 12 H100 r7 preliminary)"
+                "RL-Align/RL-Kernel#872 comment 8070163297 (Task 12, areal-dev a5a4062f)"
             ),
             description=(
-                "Provisional Dense relaxed preset from Task 12 H100 r7 candidate "
-                "no-G5-no-G2 (G1/G3/G4 on RL-Kernel, G2/G5 native). Executable via "
-                "GroupSwitchPlan / IntegrationPlan.from_mode, but unvalidated with "
-                "empty error_bounds until PR #1396, formal Task 12 rerun, and TP4 "
-                "verification finalize it."
+                "Provisional Dense preset selected from the Task 12 Pareto frontier: "
+                "no-G5-no-G2 (G1/G3/G4 on RL-Kernel, G2/G5 native). Single-GPU "
+                "observations do not establish validated error bounds."
             ),
             blockers=(
-                "PR #1396 (G4 fix) and removal of the 3 local Python-only r7 fixes",
-                (
-                    "Formal same-revision Task 12 rerun (r7 reused the r5 native "
-                    "baseline on 1xH100) to confirm no-G5-no-G2 and establish final "
-                    "error_bounds"
-                ),
-                (
-                    "Multi-GPU TP4 (2x4 H100) verification of G5 native behavior "
-                    "and step-time overhead"
-                ),
-                (
-                    "Task 19 B2 relaxed launcher wiring (preset_selection.json and "
-                    "preset_evidence.json emission, plus arms.py B2 enablement)"
-                ),
+                "Task 19 B2 launcher and TP4 readback of native G5 and enabled groups",
+                "Task 19 B2 measured errors and training step time relative to B0",
+                "Task 15 final error bounds and validation after Tasks 19 and 20",
             ),
             tbd_fields=(
                 "error_bounds",

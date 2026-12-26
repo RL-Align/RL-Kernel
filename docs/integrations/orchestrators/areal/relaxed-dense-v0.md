@@ -10,15 +10,15 @@ of truth by `rl_engine/validation/ablation/selection.py` (`GROUP_PRESETS`).
 With per-group G1–G5 switches from PR #909 merged into `areal-dev`,
 `IntegrationPlan.from_mode("relaxed", preset="relaxed-dense-v0")` and
 `GroupSwitchPlan.resolve("relaxed", preset="relaxed-dense-v0")` resolve and
-route `G1/G3/G4` natively. The preset remains **provisional**: it is **not**
+route `G1/G3/G4` through RL-Kernel. The preset remains **provisional**: it is **not**
 marked `validated=True`, has **no** finalized `error_bounds`, is **never**
 reported as bitwise-consistent, and is **not** placed in 3-unit
 `OFFICIAL_PRESETS`.
 
 ## Candidate selection (`no-G5-no-G2`)
 
-The provisional candidate comes from the preliminary Task 12 H100 r7 fixed-input
-ablation row `no-G5-no-G2` (issue #872 comment 8020761974):
+The [Task 12 Pareto table](https://github.com/RL-Align/RL-Kernel/issues/872#issuecomment-8070163297)
+identifies `no-G5-no-G2` as the only Pareto-optimal row with zero observed mismatches.
 
 | Field | Value |
 | --- | --- |
@@ -34,33 +34,30 @@ ablation row `no-G5-no-G2` (issue #872 comment 8020761974):
 | `requires_bitwise_consistency` | `False` |
 | `bitwise_claim` / `bitwise_consistent_eligible` | `False` (relaxed mode is never reported as bitwise-consistent) |
 
-### Preliminary r7 observation (provisional / non-final)
+### Task 12 fixed-input measurements
 
-In the Task 12 H100 r7 preliminary fixed-input ablation (`1xH100`, `TP=1`,
-`CP=1`), row `no-G5-no-G2` recorded:
+All ten Qwen3-8B cases ran fresh on one H100 (TP=1) at `areal-dev`
+`a5a4062f` after #1396, including a fresh native baseline. Both engines
+confirmed the selected paths with no fallback.
 
-- `total_ms`: `6.846e+05 ms` (provisional fixed-input observation, not a final
-  end-to-end training step-time ratio)
-- `mismatch_bits`: `0` (fixed-input sample observation only; relaxed mode is
-  still **never** reported as bitwise-consistent)
-- `pareto_optimal`: `yes`
+| Case | Mismatches | Absolute logp error p99 | Clip rate | Runner wall time (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 319/324 | 0.1663 | 0.6173% | 952,500 |
+| `no-G5-no-G2` | 0/324 | 0 | 0% | 731,700 |
 
-### r7 disclosures (why `validated=False`)
+The reported 0.7682× ratio includes startup and checkpoint loading. Native ran
+first and may have paid extra warm-up costs. This measurement cannot establish
+training throughput. TP=1 does not exercise G5, and the 324-token sample does
+not establish a general error bound.
 
-`relaxed-dense-v0` remains provisional (`validated=False`, empty `error_bounds`)
-because the preliminary r7 evidence has the following known caveats:
+### Task 18 training baseline
 
-1. **Local Python-only fixes in r7.** The r7 run relied on 3 local Python-only
-   fixes before PR #909 and PR #1396 (G4 fix). PR #909 has since merged; PR
-   #1396 and a clean post-merge rerun remain pending.
-2. **Reused native baseline.** r7 reused the r5 native baseline on `1xH100`
-   rather than running a clean, same-revision end-to-end ablation matrix.
-3. **Single-GPU `G5` boundary.** `1xH100` (`TP=1, CP=1`) makes `G5` a no-op;
-   multi-GPU behavior on the Task 16/19 AReaL layout (`2x4 H100`, Megatron TP4
-   + vLLM TP4) has not yet been measured.
-4. **No finalized error bounds or training step-time ratios.** Predeclared
-   `error_bounds` and end-to-end AReaL step-time overhead remain TBD until the
-   formal Task 12 rerun and Pilot B (`B2`) measurements exist.
+[Three paired seeds](https://github.com/RL-Align/RL-Kernel/issues/872#issuecomment-8096793332)
+covered asynchronous Qwen3-8B on 2×4 H100 for 300 updates. Native (B0) showed
+66.1–68.9% same-version token mismatches. Strict (B1) had zero, but took
+1.39–1.44× as long per generated token and 1.32× as long to reach the MATH-500
+target (geometric mean). Both reached it at the same evaluation in each pair.
+This motivates testing B2. The pilot measured only B0 and B1.
 
 ## Executable paths vs fail-closed boundaries
 
@@ -73,27 +70,13 @@ because the preliminary r7 evidence has the following known caveats:
 | `GroupSelection(..., granularity="unit", preset="relaxed-dense-v0")` | **Fail-closed** (`GroupSelectionError`) | Legacy 3-unit granularity rejects presets |
 | `rl_engine/integrations/orchestrators/areal/config.py` (`ArealConfig`) & `outcome/arms.py` (`B2`) | **Fail-closed** until Task 19 B2 launcher wiring lands | AReaL orchestrator config currently exposes `off`, `observe`, and `strict` only |
 
-## Remaining Ready-gate blockers & TBD fields
+## Validation after Task 14
 
-Before `relaxed-dense-v0` can be finalized (`validated=True` with predeclared
-`error_bounds`):
-
-1. Merge PR #1396 (G4 fix) and remove the 3 local Python-only r7 fixes.
-2. Run a formal same-revision Task 12 ablation matrix (without reusing the r5
-   native baseline) to confirm `no-G5-no-G2` on the Pareto frontier and fix
-   final `error_bounds` metric names and limits.
-3. Verify `G5` native vs enabled behavior and overhead on the multi-GPU TP4
-   (`2x4 H100`) layout.
-4. Wire Task 19 B2 relaxed launch (`preset_selection.json` /
-   `preset_evidence.json` emission and `arms.py` B2 enablement).
-
-| Field | Current value | Populated by |
-| --- | --- | --- |
-| `error_bounds` | `{}` (empty) | Formal same-revision Task 12 rerun after PR #1396 |
-| `validated` | `False` | Finalization once `error_bounds` are fixed and verified |
-| `version` | `0.1.0-provisional` | Promoted to `0.1.0` (or `1.0.0` per Task 15) when finalized |
-| `step_time_vs_native` | TBD | Multi-GPU `2x4 H100` AReaL Pilot B (`B2`) vs Pilot A (`B0`) |
-| `multi_gpu_g5_verification` | TBD | Multi-GPU TP4 ablation / Pilot B readback check confirming `G5` stays native and `G1/G3/G4` execute without fallback |
+Task 14 supplies the provisional preset for the B2 launcher (#1462, #1463).
+Task 19 measures B2 errors and training step time against matched B0 on
+2×4 H100 (TP4). Verify that G5 stays native and G1/G3/G4 execute on both
+sides without fallback. Record any deviations in the pilot summary.
+Task 15 uses Tasks 19 and 20 to finalize preset bounds and validation status.
 
 ## Task 19 (`B2`) handoff expectations
 

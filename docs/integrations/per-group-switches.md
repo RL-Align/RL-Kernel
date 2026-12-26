@@ -31,7 +31,7 @@ configure_integration_environment(plan)
 - `relaxed` requires a nonempty proper subset. Pass explicit
   `groups_override` to `from_mode()`, use `from_groups()`, or choose a
   registered preset (`dense-no-g5` for G1–G4, or the provisional Task 14 preset
-  `relaxed-dense-v0` for G1/G3/G4). Neither preset declares finalized Task 14
+  `relaxed-dense-v0` for G1/G3/G4). Neither preset declares finalized
   error bounds yet. Both presets and custom subsets report `validated=False`
   in the plan, ablation harness and worker environment. Relaxed selections
   are ineligible for a bitwise-consistency claim.
