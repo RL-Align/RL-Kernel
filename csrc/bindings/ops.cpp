@@ -357,6 +357,14 @@ std::vector<torch::Tensor> k31_ep_token_ownership_map(
     torch::Tensor topk_ids,
     int64_t num_experts,
     int64_t ep_world);
+// Kimi-K3.1 Miles weight-sync audit (RFC #924 item 41)
+torch::Tensor k31_miles_adapter_shard_audit(
+    torch::Tensor cur_shard,
+    c10::optional<torch::Tensor> prev_shard,
+    int64_t salt);
+torch::Tensor k31_miles_base_weight_freeze_guard(
+    torch::Tensor base_weight,
+    int64_t salt);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -1231,6 +1239,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "k31_ep_token_ownership_map",
         &k31_ep_token_ownership_map,
         "Kimi-K3.1 EP 896-expert token ownership map, counts & routing digest CUDA");
+#if !defined(USE_ROCM)
+    // Kimi-K3.1 Miles weight-sync audit (RFC #924 item 41)
+    m.def(
+        "k31_miles_adapter_shard_audit",
+        &k31_miles_adapter_shard_audit,
+        "Kimi-K3.1 single-pass fused adapter shard digest + delta + non-finite audit CUDA",
+        py::arg("cur_shard"),
+        py::arg("prev_shard") = py::none(),
+        py::arg("salt") = 0);
+    m.def(
+        "k31_miles_base_weight_freeze_guard",
+        &k31_miles_base_weight_freeze_guard,
+        "Kimi-K3.1 frozen MXFP4/BF16 base weight digest + non-finite guard CUDA",
+        py::arg("base_weight"),
+        py::arg("salt") = 0);
 #endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(

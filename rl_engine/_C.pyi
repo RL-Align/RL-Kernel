@@ -822,3 +822,12 @@ def k31_ep_token_ownership_map(
     num_experts: int,
     ep_world: int,
 ) -> list[torch.Tensor]: ...
+def k31_miles_adapter_shard_audit(
+    cur_shard: torch.Tensor,
+    prev_shard: torch.Tensor | None = None,
+    salt: int = 0,
+) -> torch.Tensor: ...
+def k31_miles_base_weight_freeze_guard(
+    base_weight: torch.Tensor,
+    salt: int = 0,
+) -> torch.Tensor: ...
