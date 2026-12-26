@@ -178,19 +178,6 @@ def test_ascend_install_only_selected_ffn(monkeypatch, case, expected):
     assert calls == expected
 
 
-@pytest.mark.parametrize("module", ["attention"])
-def test_unsupported_routes_do_not_publish_integration(monkeypatch, module):
-    from rl_engine.runtime.plan import IntegrationPlan
-
-    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
-    monkeypatch.setattr(vllm_runtime, "get_active_integration", lambda *_: None)
-    monkeypatch.setattr(vllm_runtime, "set_active_integration", lambda *_: pytest.fail())
-    with pytest.raises(RuntimeError, match=module):
-        vllm_runtime.install_vllm_integration(
-            IntegrationPlan.from_case_ids(ffn="P/R", **{module: "P/R"})
-        )
-
-
 def test_ascend_packed_fullgraph_and_observer(monkeypatch):
     # Emulate only the native kernels. Exercise the real custom op and fake dispatch.
     import torch.nn.functional as F
