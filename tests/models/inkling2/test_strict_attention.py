@@ -388,6 +388,24 @@ def test_decode_row_tile_is_only_for_decode_batches():
     assert tile(1, 513) == 64  # above DECODE_MAX_TOKENS
 
 
+@pytest.mark.parametrize("block_m", [4, 16, 64])
+def test_block_grid_covers_every_block(block_m):
+    """The launch grid holds every block, and one program per sequence for one query each."""
+    from rl_engine.backends.shared.triton.attention import inkling2_attention as kern
+
+    gen = torch.Generator().manual_seed(61)
+    for lens in ([1], [1] * 16, [0, 2, 0, 5], [70, 1, 0, 33], [64], [2] * 9):
+        q_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+        for _ in range(8):
+            starts = torch.randint(0, 200, (len(lens),), generator=gen).int().cuda()
+            blk_seq, cu_blk, grid = kern._block_table(starts, q_lens, sum(lens), block_m)
+            assert int(cu_blk[-1]) <= grid <= sum(lens) and blk_seq.numel() == grid
+            assert torch.equal(
+                torch.bincount(blk_seq.long(), minlength=len(lens) + 1)[: len(lens)],
+                (cu_blk[1:] - cu_blk[:-1]).long(),
+            )
+
+
 def test_cuda_graph_capture_and_replay():
     """Paged decode (packed / unpacked), chunked prefill and training forward + backward are
     capturable in a CUDA graph (no host sync) and replay bitwise like eager calls."""

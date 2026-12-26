@@ -1386,7 +1386,8 @@ def _block_table(
 
     A sequence whose queries cover positions [p0, p0 + n) owns the aligned blocks
     p0 // BLOCK_M .. (p0 + n - 1) // BLOCK_M.  The grid uses the upper bound
-    rows // BLOCK_M + 2 * seqs; surplus programs see seq == num_seqs and exit.
+    rows // BLOCK_M + 2 * seqs, or rows if that is less (every block holds a query row);
+    surplus programs see seq == num_seqs and exit.
     """
     num_seqs = q_lens.numel()
     first = torch.div(q_starts, block_m, rounding_mode="floor")
@@ -1394,7 +1395,7 @@ def _block_table(
     counts = torch.where(q_lens > 0, last - first + 1, torch.zeros_like(q_lens))
     cu_blk = torch.zeros(num_seqs + 1, dtype=torch.int32, device=q_lens.device)
     cu_blk[1:] = torch.cumsum(counts, 0)
-    grid = n_query_rows // block_m + 2 * num_seqs
+    grid = min(n_query_rows // block_m + 2 * num_seqs, n_query_rows)
     ids = torch.arange(grid, dtype=torch.int32, device=q_lens.device)
     blk_seq = torch.searchsorted(cu_blk[1:], ids, right=True).to(torch.int32)
     return blk_seq, cu_blk, grid
