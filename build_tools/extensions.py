@@ -261,6 +261,10 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/activation/situ_glu.cu")
             # DSv4 indexer stable top-k (uses CUB block radix sort).
             cuda_sources.append("csrc/cuda/topk/stable_topk.cu")
+            # First-divergence locator for top-k index tensors (CUB block radix sort).
+            cuda_sources.append("csrc/cuda/topk/topk_divergence.cu")
+            # Chunked strict top-k merge (streaming selection over very long rows).
+            cuda_sources.append("csrc/cuda/topk/stable_topk_merge.cu")
             # DSv4 indexer query RoPE + FP8 quant (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/indexer/indexer_q_rope_fp8.cu")
             # DSv4 KV compressor (indexer entries).
@@ -292,6 +296,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/lora/k31_unmerged_lora.cu")
             # Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07).
             cuda_sources.append("csrc/cuda/utils/k31_fixture_synth.cu")
+            # Kimi-K3.1 strict KDA recurrence (kda-recurrent-cuda-v1).
+            cuda_sources.append("csrc/cuda/linear_attn/kda_recurrent.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
