@@ -147,7 +147,8 @@ def sample_engine(
 ) -> dict[str, torch.Tensor]:
     """The loop of the engine, in which RLinf's step takes the place of the Euler step."""
     observation, noise = make_observation(rows), make_noise(rows, step)
-    chains, velocities, log_probs = [noise[0]], [], []
+    velocities: list[torch.Tensor] = []
+    chains, log_probs = [noise[0]], []
 
     def flow_step(sample: torch.Tensor, velocity: torch.Tensor, dt: float) -> torch.Tensor:
         index = len(velocities)
