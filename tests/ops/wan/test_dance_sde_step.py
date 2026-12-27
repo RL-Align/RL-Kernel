@@ -42,11 +42,11 @@ def _check_fp64(actual, expected, op_class="elementwise", *, gradient=False):
 
 
 def test_cfg_before_mean_and_per_sample_logp(device):
-    # Odd row width exercises the padding in the per-sample reduction.
-    x = torch.linspace(-1, 1, 2 * 105, device=device).reshape(2, 3, 1, 5, 7)
+    # A plain CPU sum can change reduction order between a wide row and a batch.
+    x = torch.linspace(-1, 1, 2 * 37_440, device=device).reshape(2, 3, 2, 60, 104)
     pos = torch.full_like(x, 0.1, dtype=torch.bfloat16)
     neg = torch.full_like(pos, 0.3)
-    noise = torch.stack((x[0].square(), x[1] + 1))
+    noise = torch.stack((x[0].square(), x[1]))
     sigma = torch.tensor([1.0, 0.375], device=device)
     next_sigma = torch.tensor([0.8125, 0.0], device=device)
     options = dict(noise_level=1.2, cfg_scale=5.0)
