@@ -173,6 +173,10 @@ def test_attention_check_reads_the_kernel_and_its_dtype():
     found = common.check_attention(trace(), 8)
     assert found == {"backend": "flash", "query_dtype": BF16, "calls": 8, "compiled_regions": 0}
     assert common.check_attention(trace(regions=4), 8, regions=4)["compiled_regions"] == 4
+    # Inductor names a kernel after the operators around it, here the user of the attention output.
+    fused = "triton_red_fused__scaled_dot_product_flash_attention__to_copy_mean_4"
+    events = trace(regions=4) + [event(fused, device=CUDA)]
+    assert common.check_attention(events, 8, regions=4)["calls"] == 8
     efficient = "aten::_scaled_dot_product_efficient_attention"
     fp32 = trace(name=efficient, dtype="float")
     assert common.check_attention(fp32, 8, backend="efficient", dtype="float")["calls"] == 8
@@ -192,6 +196,7 @@ def test_attention_check_reads_the_kernel_and_its_dtype():
         trace(7) + [event("aten::_scaled_dot_product_attention_math", BF16)],
         trace(8) + [event("aten::_scaled_dot_product_attention_math", BF16)],
         trace() + [event("void flash::flash_fwd_kernel<...>", device=CUDA)],
+        trace() + [event("flash_attn_triton_kernel", device=CUDA)],
         trace(regions=4),
     ],
 )

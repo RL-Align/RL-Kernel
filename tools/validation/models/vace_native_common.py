@@ -150,12 +150,13 @@ def check_attention(
     )
     if used != {(f"aten::_scaled_dot_product_{backend}_attention", dtype): calls}:
         raise RuntimeError(f"expected {calls} {backend} calls in {dtype}, got {dict(used)}")
+    # A kernel of Inductor (``triton_``) can carry the name of an attention call next to it.
     foreign = {
         event.name
         for event in events
         if event.device_type == torch.autograd.DeviceType.CUDA
         and re.search("flash|mha|attn|attention", event.name, re.I)
-        and not re.search("pytorch_flash|PyTorchMemEffAttention", event.name)
+        and not re.search("pytorch_flash|PyTorchMemEffAttention|^triton_", event.name)
     }
     if foreign:
         raise RuntimeError(f"attention outside PyTorch SDPA: {sorted(foreign)}")

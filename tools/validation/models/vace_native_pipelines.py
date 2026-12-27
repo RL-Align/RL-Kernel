@@ -193,6 +193,7 @@ def load_omni_arm(args, fixture):
         diffusion_attention_config=parse_attention_config(attention_backend="TORCH_SDPA"),
         enforce_eager=args.arm == "omni",
     )
+    config.enrich_config()
     worker = DiffusionWorker(local_rank=0, rank=0, od_config=config, set_proc_title=False)
     pipeline = worker.model_runner.pipeline
     pre_process = get_diffusion_pre_process_func(config)
