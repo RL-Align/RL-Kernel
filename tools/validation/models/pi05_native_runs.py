@@ -502,6 +502,18 @@ def repeat_gradients(model: rl.Pi0RL, chains: torch.Tensor) -> dict[str, float]:
     }
 
 
+def measure_calls(run: Callable[[], object]) -> list[float]:
+    """Milliseconds of the timed calls, after the warm-up calls."""
+    elapsed = []
+    for _ in range(WARMUP_CALLS + TIMED_CALLS):
+        torch.cuda.synchronize()
+        start = perf_counter()
+        run()
+        torch.cuda.synchronize()
+        elapsed.append(1000 * (perf_counter() - start))
+    return elapsed[WARMUP_CALLS:]
+
+
 def time_arms(models: Mapping[str, Any], chains: torch.Tensor) -> dict[str, dict[str, float]]:
     """Alternating rounds: a prediction of three steps, a training step and the optimizer step."""
     elapsed, memory = defaultdict(list), defaultdict(float)
@@ -510,13 +522,7 @@ def time_arms(models: Mapping[str, Any], chains: torch.Tensor) -> dict[str, dict
         torch.compiler.reset()
         torch.cuda.reset_peak_memory_stats()
         baseline = torch.cuda.memory_allocated()
-        for index in range(WARMUP_CALLS + TIMED_CALLS):
-            torch.cuda.synchronize()
-            start = perf_counter()
-            run()
-            torch.cuda.synchronize()
-            if index >= WARMUP_CALLS:
-                elapsed[name].append(1000 * (perf_counter() - start))
+        elapsed[name] += measure_calls(run)
         peak = (torch.cuda.max_memory_allocated() - baseline) / 2**30
         memory[name] = max(memory[name], peak)
 
