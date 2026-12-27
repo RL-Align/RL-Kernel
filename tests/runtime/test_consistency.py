@@ -12,6 +12,7 @@ import pytest
 from rl_engine.runtime.consistency import (
     CONSISTENCY_ENV,
     CONSISTENCY_GROUPS,
+    OFFICIAL_PRESETS,
     ConsistencyMode,
     ConsistencyPreset,
     ConsistencySelection,
@@ -608,3 +609,16 @@ def test_worker_rejects_malformed_payload(clean_env):
 
     with pytest.raises(RuntimeError, match=f"invalid {CONSISTENCY_ENV}"):
         consistency_selection_from_environment()
+
+
+def test_official_presets_stay_empty_and_group_presets_fail_closed_on_3_unit_api():
+    assert dict(OFFICIAL_PRESETS) == {}
+
+    for preset in ("relaxed-dense-v0", "dense-no-g5"):
+        pattern = rf"G1-G5 group preset.*IntegrationPlan\.from_mode\('relaxed', preset='{preset}'\)"
+        with pytest.raises(ValueError, match=pattern):
+            resolve_consistency("relaxed", preset=preset)
+
+    # Unknown presets still report the standard error without leaking group presets.
+    with pytest.raises(ValueError, match="unknown consistency preset 'missing'; available: none"):
+        resolve_consistency("relaxed", preset="missing")
