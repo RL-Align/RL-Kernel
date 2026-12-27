@@ -77,11 +77,9 @@ def test_mismatch_order(record):
     changes = [(Mismatch(name, None, 1), (name, 1)) for name in INPUTS]
     changes += [(Mismatch("timesteps", step), ("timesteps", step)) for step in range(4)]
     for step in range(3):
-        changes += [
-            (Mismatch("velocity", step, 1), ("velocity", 1, step)),
-            (Mismatch("step_noise", step, 1), ("step_noise", 1, step)),
-            (Mismatch("chains", step, 1), ("chains", 1, step + 1)),
-        ]
+        for name in ("velocity", "step_noise"):
+            changes.append((Mismatch(name, step, 1), (name, 1, step)))
+        changes.append((Mismatch("chains", step, 1), ("chains", 1, step + 1)))
     changes += [(Mismatch("prev_logprobs", None, i), ("prev_logprobs", i)) for i in range(2)]
     changed = record
     for mismatch, (name, *index) in reversed(changes):
