@@ -589,6 +589,13 @@ at::Tensor prefix_shared_attention(
 // DSv4 per-token-group FP8 activation quantization (csrc/cuda/quant/fp8_group_quant.cu)
 std::vector<torch::Tensor> fp8_group_quant_forward(torch::Tensor x, bool scale_ue8m0);
 std::vector<torch::Tensor> fp8_group_quant_tokens_forward(torch::Tensor x, bool scale_ue8m0);
+// Strict attention-residual mix (csrc/cuda/norm/attn_res.cu)
+void attn_res_fwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor sw, double eps,
+                       torch::Tensor out, torch::Tensor stats);
+void attn_res_bwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor sw,
+                       torch::Tensor dout, torch::Tensor stats, torch::Tensor d_prefix,
+                       torch::Tensor d_block, std::optional<torch::Tensor> dsw_rows);
+torch::Tensor attn_res_reduce_rows_cuda(torch::Tensor rows);
 // DSv4 indexer query RoPE + FP8 quant (csrc/cuda/indexer/indexer_q_rope_fp8.cu)
 std::vector<torch::Tensor> indexer_q_rope_fp8_forward(torch::Tensor q, torch::Tensor positions,
                                                       torch::Tensor cos_sin_cache,
@@ -690,6 +697,13 @@ std::vector<torch::Tensor> dsv41_mhc_collapse_backward(torch::Tensor dy, torch::
                                                        torch::Tensor pre,
                                                        std::optional<torch::Tensor> norm_weight,
                                                        double norm_eps, bool bf16_out);
+// Kimi-K3.1 vision soft-token injection (csrc/cuda/multimodal/k31_vision_merge.cu)
+torch::Tensor k31_vision_merge_forward(torch::Tensor text_rows,
+                                       torch::Tensor vision_feats,
+                                       torch::Tensor src_map);
+std::vector<torch::Tensor> k31_vision_merge_backward(torch::Tensor grad_out,
+                                                     torch::Tensor inv_text,
+                                                     torch::Tensor inv_feat);
 // DSv4.1 Engram gate (csrc/cuda/engram/dsv41_engram.cu)
 std::vector<torch::Tensor> dsv41_engram_gate(torch::Tensor x, torch::Tensor kv, torch::Tensor qw,
                                              torch::Tensor kw, std::optional<torch::Tensor> mask,
@@ -747,6 +761,10 @@ void k31_moe_combine(torch::Tensor rows, torch::Tensor inv, torch::Tensor out);
 void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
                              torch::Tensor row_ends, torch::Tensor indices, int64_t top_k,
                              int64_t threads);
+// First-divergence locator for top-k index tensors (csrc/cuda/topk/topk_divergence.cu)
+void topk_divergence_out(torch::Tensor a, torch::Tensor b, torch::Tensor first_rank,
+                         torch::Tensor a_only, torch::Tensor b_only, torch::Tensor summary,
+                         int64_t key_bits);
 // DSv4 shared-expert clamped SwiGLU (csrc/cuda/activation/silu_and_mul_clamp.cu)
 std::vector<torch::Tensor> silu_and_mul_clamp_quant_forward(torch::Tensor z, double limit,
                                                             bool scale_ue8m0, bool write_h);
@@ -775,6 +793,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Per-token 1x128 FP8 E4M3 quantization with DeepGEMM-layout FP32 scales");
     m.def("fp8_group_quant_tokens_forward", &fp8_group_quant_tokens_forward,
           "Token-direction 128-group FP8 quantization of x.T for wgrad");
+    m.def("attn_res_fwd", &attn_res_fwd_cuda, "Strict AttnRes mix forward (attn-res-cuda-v1)",
+          py::arg("prefix"), py::arg("block"), py::arg("sw"), py::arg("eps"), py::arg("out"),
+          py::arg("stats"));
+    m.def("attn_res_bwd", &attn_res_bwd_cuda, "Strict AttnRes mix backward (attn-res-cuda-v1)",
+          py::arg("prefix"), py::arg("block"), py::arg("sw"), py::arg("dout"), py::arg("stats"),
+          py::arg("d_prefix"), py::arg("d_block"), py::arg("dsw_rows"));
+    m.def("attn_res_reduce_rows", &attn_res_reduce_rows_cuda,
+          "Left fold of FP32 rows over tokens (bit-identical to reduce_rows_fp32)");
     m.def("indexer_q_rope_fp8_forward", &indexer_q_rope_fp8_forward,
           "DSv4 indexer Q: RoPE + per-(token, head) FP8 quant, vLLM CuTe-DSL numerics");
     m.def("compress_indexer_fp8", &compress_indexer_fp8_cuda,
@@ -820,6 +846,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4.1 mHC delayed pre backward (frozen params) -> (d_residual, d_pre_in)");
     m.def("dsv41_mhc_collapse_backward", &dsv41_mhc_collapse_backward,
           "DSv4.1 mHC collapse backward -> (d_residual, d_pre)");
+    m.def("k31_vision_merge_forward", &k31_vision_merge_forward,
+          "Kimi-K3.1 deterministic vision soft-token injection forward (gather by int32 map)");
+    m.def("k31_vision_merge_backward", &k31_vision_merge_backward,
+          "Kimi-K3.1 vision soft-token injection backward (text / feature grad split)");
     m.def("dsv41_engram_gate", &dsv41_engram_gate,
           "DSv4.1 Engram gate (dsv41-engram-v1): streams + wkv rows -> (out, gate)");
     m.def("dsv41_engram_gate_backward", &dsv41_engram_gate_backward,
@@ -883,6 +913,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 indexer top-k: (score, local index) descending, vLLM ds4_bi order",
           py::arg("logits"), py::arg("row_starts"), py::arg("row_ends"),
           py::arg("indices"), py::arg("top_k"), py::arg("threads") = 0);
+    m.def("topk_divergence_out", &topk_divergence_out,
+          "First differing rank and set-difference counts of two top-k index tensors",
+          py::arg("a"), py::arg("b"), py::arg("first_rank"), py::arg("a_only"),
+          py::arg("b_only"), py::arg("summary"), py::arg("key_bits") = 32);
     m.def("silu_and_mul_clamp_quant_forward", &silu_and_mul_clamp_quant_forward,
           "vLLM silu_and_mul_with_clamp fused with per-token-group FP8 quantization");
     m.def("silu_and_mul_clamp_backward", &silu_and_mul_clamp_backward_cuda,
