@@ -122,7 +122,7 @@ def make_observation(rows: range) -> Observation:
 
 
 def make_generator(step: int, start: int) -> torch.Generator:
-    """The noise of the rollout batch that begins at sample ``start``."""
+    """The generator for the rollout batch that begins at sample ``start``."""
     return torch.Generator("cuda").manual_seed(SAMPLES * step + start)
 
 
@@ -140,11 +140,10 @@ def sample_rlinf(model: rl.Pi0RL, rows: range, step: int) -> dict[str, torch.Ten
     velocities: list[torch.Tensor] = []
     hook = model.action_out_proj.register_forward_hook(lambda *args: velocities.append(args[-1]))
     generator = make_generator(step, rows.start)
-    with patch.object(rl.random, "randint", lambda low, high: step):
+    with hook, patch.object(rl.random, "randint", lambda low, high: step):
         result = model._predict_train(
             make_observation(rows), noise=None, rng=generator, compute_values=True
         )[1]
-    hook.remove()
     return {
         "chains": result["forward_inputs"]["chains"],
         "log_probs": result["prev_logprobs"],
@@ -208,8 +207,8 @@ def score(model: rl.Pi0RL, rows: range, step: int, chains: torch.Tensor) -> dict
         **{f"obs_image__{name}": x for name, x in observation.images.items()},
         **{f"obs_image_mask__{name}": x for name, x in observation.image_masks.items()},
     }
-    result = model.default_forward(inputs)
-    hook.remove()
+    with hook:
+        result = model.default_forward(inputs)
     return {
         "log_probs": result["logprobs"],
         "values": result["values"],
@@ -276,16 +275,16 @@ def tap_rlinf(model: rl.Pi0RL, tap: Tap) -> Iterator[None]:
     value_layers = (f"value_head.mlp.{index}" for index in range(len(model.value_head.mlp)))
     outputs |= {name: name for name in value_layers}
     inputs = {
-        "img.encoder.norm": "vision_residual",
+        "img.encoder.layers.0": "patch_embedding",
         "llm.layers.0.pre_attention_norms.0": "prefix_input",
         "llm.layers.0.pre_attention_norms.1": "expert_input",
         "value_head": "value_pooling",
     }
     for index in range(len(model.img.encoder.layers)):
         layer = f"img.encoder.layers.{index}"
-        inputs[layer] = "vision_residual" if index else "patch_embedding"
         inputs[f"{layer}.norm2"] = "vision_residual"
         outputs |= {
+            layer: "vision_residual",
             f"{layer}.norm1": "vision_norm",
             f"{layer}.dropout1": "vision_o_proj",
             f"{layer}.norm2": "vision_norm",
@@ -597,7 +596,7 @@ def make_train_step(
 
 
 def repeat_gradients(model: rl.Pi0RL, train_step: Callable[[], None]) -> dict[str, float]:
-    """The gradients that differ between two equal training steps."""
+    """How many gradients differ between two equal training steps, and the largest error."""
     gradients = []
     for _ in range(2):
         train_step()
