@@ -61,6 +61,9 @@ def _has_ext(*symbols: str) -> bool:
     return all(hasattr(_C, s) for s in symbols)
 
 
+_REAL_TP = cs._tp
+
+
 def _ctx(mode: str, impls: dict | None = None, capture: str | None = None, device="cpu"):
     ledger = DispatchLedger(SEAMS, torch.device(device))
     return SeamContext(mode, dict(IMPLS if impls is None else impls), ledger,
@@ -84,13 +87,15 @@ def _no_active_model(monkeypatch):
 
 # ------------------------------------------------------------------ contract coverage
 def test_every_contract_group_has_a_rollout_seam():
-    # the ARITH v4 groups have no rollout seam yet and are refused, see the next test
-    assert set(renv.SEAM_OF_GROUP) == set(contract.OP_GROUPS) - set(contract.FULL_GROUPS)
+    assert set(renv.SEAM_OF_GROUP) == set(contract.OP_GROUPS)
     assert set(renv.SEAM_OF_GROUP.values()) <= set(SEAMS)
     bound = renv.bound_seams(contract.backend_names({}))
     default = contract.ARITH_BACKENDS[contract.DEFAULT_ARITH]
     want = {g: default[g] for g in contract.OP_GROUPS if default[g] != "native"}
     assert bound == {**want, "router_top16": "cuda"}
+    # ARITH v4 binds every group, the full-chain ones included
+    v4 = renv.bound_seams(contract.backend_names({contract.ARITH: "v4"}))
+    assert set(contract.FULL_GROUPS) <= set(v4)
     assert bound["kda_conv"] == bound["kda_norm"] == "cuda"
     # ARITH v1 leaves the KDA conv and gated norm native: their seams are not installed
     v1 = renv.bound_seams(contract.backend_names({contract.ARITH: "v1"}))
@@ -111,7 +116,7 @@ def test_a_strict_group_without_a_rollout_seam_is_refused(monkeypatch):
 
 def test_pending_seams_name_their_owner_rows():
     for name in ("dense_projections", "routed_experts_mxfp4", "gated_mla_projections",
-                 "dsa_indexer_scores", "dsa_sparse_attention", "lm_head"):  # fmt: skip
+                 "dsa_indexer_scores", "dsa_sparse_attention", "lm_head_projection"):  # fmt: skip
         assert name in PENDING_SEAMS and "row" in PENDING_SEAMS[name]
     assert not {"attn_res", "rmsnorm", "dsa_topk", "logp"} & set(PENDING_SEAMS)
 
@@ -121,7 +126,8 @@ def test_model_requires_extension_symbols_per_seam():
     from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict import model
 
     for seam in SEAMS:
-        assert model.REQUIRED_SYMBOLS[seam]
+        # the TP reductions are NCCL and PyTorch, without a kernel of their own
+        assert model.REQUIRED_SYMBOLS[seam] or seam == "tp_reduce"
     assert "canonical" in model.EXTENSION_BACKENDS
 
 
@@ -135,7 +141,7 @@ def test_contract_record_complete_once_every_group_ran():
     snap = {"forwards": 3, "seams": {s: dict(row) for s in SEAMS}}
     rec = contract_record(snap, contract.backend_names({}), "strict", rank=0)
     assert rec["complete"] and rec["fallback_free"]
-    assert all(rec["ops"][op]["visits"] == 3 for op in renv.SEAM_OF_GROUP)
+    assert all(rec["ops"][op]["visits"] == 3 for op in contract.OP_GROUPS)
     assert rec["ops"]["rmsnorm"]["profile"] == "canonical-rms-norm"
     assert rec["ops"]["logp"]["profile"] == "cuda-vocab-parallel-logp-ws2"
     # only SGLang call sites outside the contract are left unbound
@@ -372,6 +378,29 @@ def test_selected_logp_is_the_trainers_ws2_op():
     assert torch.equal(got, _ws2_reference(z, ids, _tiles()))
     torch.testing.assert_close(got, torch.log_softmax(z, -1).gather(1, ids[:, None])[:, 0])
     assert cs.selected_logp(z[:0], ids[:0], "reference").shape == (0,)
+
+
+def test_logp_merges_over_the_attention_tp_group(monkeypatch):
+    """DP attention: each DP group samples its own rows, so the WS2 merge group is the
+    attention-TP group, not the full TP group (row 53, rollout TP32 with attention DP 4)."""
+    import sys
+
+    def coord(rank, world, tag):
+        return SimpleNamespace(rank_in_group=rank, world_size=world, device_group=tag)
+
+    ps = SimpleNamespace(get_tp_group=lambda: coord(16, 32, "tp"),
+                         get_attn_tp_group=lambda: coord(0, 8, "attn_tp"))  # fmt: skip
+    dist = SimpleNamespace(parallel_state=ps)
+    monkeypatch.setitem(
+        sys.modules, "sglang", SimpleNamespace(srt=SimpleNamespace(distributed=dist))
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt", sys.modules["sglang"].srt)
+    monkeypatch.setitem(sys.modules, "sglang.srt.distributed", dist)
+    monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", ps)
+    assert _REAL_TP() == (0, 8, "attn_tp")
+    # an SGLang without the attention-TP getter: the TP group
+    del ps.get_attn_tp_group
+    assert _REAL_TP() == (16, 32, "tp")
 
 
 def test_selected_logp_refuses_uneven_vocab_shards(monkeypatch):

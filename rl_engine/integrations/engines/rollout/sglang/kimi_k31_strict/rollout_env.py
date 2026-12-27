@@ -47,6 +47,11 @@ SEAM_OF_GROUP = {
     "logp": "logp",
     "kda_conv": "kda_conv",
     "kda_norm": "kda_norm",
+    "gemm": "gemm",
+    "tp_reduce": "tp_reduce",
+    "mla": "mla",
+    "moe": "moe",
+    "lm_head": "lm_head",
 }
 #: Bound in strict mode but outside the contract's operator groups (no trainer
 #: counterpart under ``ARITH=v1``): one CUDA implementation, no override.

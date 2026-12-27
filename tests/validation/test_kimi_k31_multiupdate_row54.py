@@ -246,3 +246,69 @@ def test_evidence_controls_detected_as_lag(tmp_path, control):
         assert [lagged[k]["version_lag"] for k in (2, 3)] == [0, 0]
         assert [lagged[k]["adapter_lag"] for k in (2, 3)] == [1, 1]
         assert not lagged[2]["same_policy"] and lagged[2]["mismatched_tokens"] == 10
+
+
+# -------------------------------------------------------------- rollout acks under rollout EP
+
+
+def _ep_acks(tmp_path, monkeypatch, *, corrupt_rank: int | None = None) -> list[dict]:
+    """Two EP ranks of SGLang's updater: each keeps its rows of the per-expert stack."""
+    import torch
+
+    stack = torch.arange(24, dtype=torch.float32).view(4, 2, 3)
+    shared = torch.ones(2, 3)
+    out = []
+    for rank in range(2):
+
+        class SchedulerWeightUpdaterManager:
+            tp_rank = rank
+
+            def __init__(self):
+                self._lora_stash = {}
+
+            def _local_rows_of_routed_expert_stack(self, key, tensor):
+                return slice(self.tp_rank * 2, self.tp_rank * 2 + 2) if tensor.dim() == 3 else None
+
+            def stash(self, name, tensor):
+                rows = self._local_rows_of_routed_expert_stack(name, tensor)
+                kept = tensor if rows is None else tensor[rows].clone()
+                self._lora_stash.setdefault("lora", {})[name] = kept
+
+            def _apply_lora_stash(self, expected):
+                self._lora_stash = {}
+                return True, "Success"
+
+        d = tmp_path / str(rank)
+        monkeypatch.setenv("RL_KERNEL_KIMI_K31_MULTIUPDATE_DIR", str(d))
+        monkeypatch.setattr(obs, "_ROLLOUT", None)
+        module = type("M", (), {})
+        module.SchedulerWeightUpdaterManager = SchedulerWeightUpdaterManager
+        obs._hook_sglang_updater(module)
+        m = SchedulerWeightUpdaterManager()
+        m.stash("experts.w1.lora_B", stack)
+        m.stash("o_proj.lora_A", shared)
+        if rank == corrupt_rank:
+            m._lora_stash["lora"]["experts.w1.lora_B"][0, 0, 0] += 1
+        assert m._apply_lora_stash(None) == (True, "Success")
+        (f,) = d.glob("rollout-acks-*.jsonl")
+        (ack,) = [json.loads(x) for x in f.read_text().splitlines()]
+        out.append(ack)
+    sent = {
+        "experts.w1.lora_B": obs.sha256_tensor(stack),
+        "o_proj.lora_A": obs.sha256_tensor(shared),
+    }
+    return [obs.policy_digest(sent), *out]
+
+
+def test_ep_ranks_ack_the_adapter_the_trainer_sent(tmp_path, monkeypatch):
+    sent, a, b = _ep_acks(tmp_path, monkeypatch)
+    assert a["adapter_policy_digest"] == b["adapter_policy_digest"] == {"lora": sent}
+    assert a["ep_rows"] == {"experts.w1.lora_B": [0, 2]}
+    assert b["ep_rows"] == {"experts.w1.lora_B": [2, 4]}
+
+
+def test_ep_rank_holding_other_rows_does_not_ack(tmp_path, monkeypatch):
+    sent, a, b = _ep_acks(tmp_path, monkeypatch, corrupt_rank=1)
+    assert a["adapter_policy_digest"] == {"lora": sent}
+    assert b["adapter_policy_digest"] != {"lora": sent}
+    assert b["ep_rows"] == {}

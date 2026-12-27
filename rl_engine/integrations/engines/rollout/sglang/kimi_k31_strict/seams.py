@@ -58,6 +58,11 @@ SEAMS = (
     "logp",
     "kda_conv",
     "kda_norm",
+    "gemm",
+    "tp_reduce",
+    "mla",
+    "moe",
+    "lm_head",
 )
 
 #: SGLang call sites that still run SGLang's own kernels under the strict binding, with
@@ -73,10 +78,20 @@ PENDING_SEAMS: dict[str, str] = {
         "scores is bound (dsa_topk)"
     ),
     "dsa_sparse_attention": "strict sparse MLA attention (rows 15 / 17 / 19)",
-    "lm_head": (
+    "lm_head_projection": (
         "the vocab-parallel lm_head GEMM (row 26); the selected-token logprob over its "
         "logits is bound (logp)"
     ),
+}
+
+#: the ARITH v4 contract group whose seam binds each pending call site (``full_seams``)
+PENDING_GROUP: dict[str, str] = {
+    "dense_projections": "gemm",
+    "routed_experts_mxfp4": "moe",
+    "gated_mla_projections": "mla",
+    "dsa_indexer_scores": "mla",
+    "dsa_sparse_attention": "mla",
+    "lm_head_projection": "lm_head",
 }
 
 
@@ -605,6 +620,7 @@ def install_kda_seam(ctx: SeamContext) -> int:
 
 
 __all__ = [
+    "PENDING_GROUP",
     "PENDING_SEAMS",
     "SEAMS",
     "SeamContext",
