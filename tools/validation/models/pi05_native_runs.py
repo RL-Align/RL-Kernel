@@ -318,14 +318,14 @@ def tap_rlinf(model: rl.Pi0RL, tap: Tap) -> Iterator[None]:
         return joined.unflatten(2, (x.shape[1], x.shape[3])).transpose(1, 2)
 
     def tap_attention(
-        query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, **kwargs: Any
+        query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *args: Any, **kwargs: Any
     ) -> torch.Tensor:
         if query.shape[1] != model.img.num_heads:
-            return attend(query, key, value, **kwargs)
+            return attend(query, key, value, *args, **kwargs)
         query = tap_heads("vision_q_proj", query)
         key = tap_heads("vision_k_proj", key)
         value = tap_heads("vision_v_proj", value)
-        return tap_heads("vision_attention", attend(query, key, value, **kwargs))
+        return tap_heads("vision_attention", attend(query, key, value, *args, **kwargs))
 
     def tap_gelu(gate: torch.Tensor, value: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         tower = tower_name(gate.shape[1])
