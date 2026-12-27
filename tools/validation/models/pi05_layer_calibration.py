@@ -76,13 +76,11 @@ def record_input(model: rl.Pi0RL, index: int, algorithm: DictConfig, rollouts: T
             outputs.append(output[0][expert_index])
 
     outputs: list[torch.Tensor] = []
-    hooks = (
+    with (
         model.img.encoder.layers[VISION_LAYER].register_forward_pre_hook(on_vision),
         model.llm.layers[LANGUAGE_LAYER].register_forward_hook(on_language),
-    )
-    loss = score_loss(model, rows, step, algorithm, rollouts, "rlinf")
-    for hook in hooks:
-        hook.remove()
+    ):
+        loss = score_loss(model, rows, step, algorithm, rollouts, "rlinf")
     recorded["expert.grad"] = torch.autograd.grad(loss, outputs)[0]
     return {name: x.detach().cpu().contiguous() for name, x in recorded.items()}
 
@@ -98,8 +96,8 @@ def run_block(model: rl.Pi0RL, tower: str, inputs: Tensors) -> Tensors:
     hidden = given["hidden"].to(dtype)
     if tower == "vision":
         with torch.no_grad():
-            output = model.img.encoder.layers[VISION_LAYER](hidden)
-        return {"vision_output": output}
+            model.img.encoder.layers[VISION_LAYER](hidden)
+        return {}
     layer, call = model.llm.layers[LANGUAGE_LAYER], (given["positions"], given["mask"])
     if tower == "prefix":
         with torch.no_grad():
