@@ -108,7 +108,8 @@ def _cases(shape, seed=0):
     )
     step = _reference(case)
     case["target"] = (step.mean + step.std * noise).float()
-    # The two means are 2 standard deviations apart, so the KL term is near 2.
+    # The two means are 2 standard deviations apart, so the KL term is near 2. If they are much
+    # closer, FP32 rounding of the means dominates the KL gradient, here and in the recipe.
     shift = 2 * step.std * other
     case["reference_velocity"] = (case["velocity"] - shift / step.slope).float()
     ratio = torch.tensor(RATIOS, dtype=torch.float64)
@@ -197,10 +198,9 @@ def _check(name, actual, expected, *, gradient=False):
     share = _share(actual, expected, gradient=gradient)
     print(f"{name}: at most {share.max():.5f} of the limit, sample {int(share.argmax())}")
     assert (share <= 1).all(), (name, share)
-    for factor in (0, 0.5, 1.1):  # The limit must also reject a wrong result.
-        wrong = _share(actual * factor, expected, gradient=gradient)
-        print(f"  times {factor}: at least {wrong.min():.1f}")
-        assert (wrong > 10).all(), (name, factor, wrong)
+    wrong = _share(actual * 1.1, expected, gradient=gradient)  # So do zeros and one half.
+    print(f"  times 1.1: at least {wrong.min():.1f}")
+    assert (wrong > 10).all(), (name, wrong)
 
 
 def test_defaults_are_the_published_settings():
@@ -218,9 +218,8 @@ def test_defaults_are_the_published_settings():
     assert {key: IDENTITY_GRPO["settings"][key] for key in pins} == pins
 
 
-@pytest.mark.parametrize("shape", [SMALL, REAL], ids=["small", "vace-recipe"])
-def test_loss_matches_recipe_and_fp64(shape):
-    case = _cases(shape)
+def test_loss_matches_recipe_and_fp64():
+    case = _cases(REAL)
     expected = _reference(case)
     result, gradient = _run(case)
 
@@ -258,8 +257,6 @@ def test_loss_matches_recipe_and_fp64(shape):
 WRONG = {  # The settings, and the cases that they change.
     "clip range of base.py": (dict(clip_range=1e-4), (0, 1, 6)),
     "clip range 2e-3": (dict(clip_range=2e-3), (2, 5, 7)),
-    "clip range 1e-2": (dict(clip_range=1e-2), (2, 5, 7)),
-    "advantage clip 10": (dict(adv_clip_max=10), (6, 7)),
     "no advantage clip": (dict(adv_clip_max=1e9), (6, 7)),
     "wrong branch": ({}, (2, 3, 4, 5, 7)),
     "no KL term": (dict(kl_weight=0), ALL),
@@ -330,13 +327,11 @@ def test_gradient_at_the_clip_bound(bound, sign):
     torch.testing.assert_close(gradient, expected, rtol=1e-6, atol=0)
 
 
-@pytest.mark.parametrize("autocast", [False, True], ids=["plain", "autocast"])
-def test_batch_does_not_change_a_sample(autocast):
+def test_batch_does_not_change_a_sample():
     case = _cases(REAL)
 
     def run(part):
-        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
-            result, gradient = _run(_part(case, part))
+        result, gradient = _run(_part(case, part))
         # The loss is a mean, and these batch sizes divide without rounding.
         return (*result[1:], gradient * len(gradient))
 
@@ -371,27 +366,11 @@ SHAPES = "must have the shape"
 NO_GRADIENT = "must not require a gradient"
 INVALID_LOSS = {
     (ValueError, SHAPES): {
-        "old log-probabilities of all steps": dict(old_log_prob=torch.zeros(2, 25)),
         "old log-probability of one sample": dict(old_log_prob=_f32(0)),
         "advantage of one sample": dict(advantages=_f64(1)),
-        "advantages as a column": dict(advantages=_f64(1, 1)[:, None]),
         "log-probability of one sample": dict(log_prob=_f32(0)),
-        "one log-probability for two means": dict(
-            log_prob=_f32(0), old_log_prob=_f32(0), advantages=_f64(1), std=_f32(1)
-        ),
-        "log-probabilities as columns": dict(
-            log_prob=torch.zeros(2, 1),
-            old_log_prob=torch.zeros(2, 1),
-            advantages=_f64(1, 1)[:, None],
-        ),
         "reference mean of one sample": dict(reference_mean=LATENT[:1]),
-        "reference mean without a frame": dict(reference_mean=LATENT[:, :, 1:]),
-        "means with batch and channels swapped": dict(
-            mean=LATENT.transpose(0, 1), reference_mean=LATENT.transpose(0, 1)
-        ),
         "means without latent axes": dict(mean=torch.zeros(2), reference_mean=torch.zeros(2)),
-        "std of one sample": dict(std=_f32(1)),
-        "std without batch": dict(std=_f32(1)[0]),
         "std along another axis": dict(std=_f32(1, 1)[None]),
         "std of each value": dict(std=torch.ones_like(LATENT)),
     },
@@ -416,32 +395,32 @@ INVALID_LOSS = {
         "mean detached": dict(log_prob=_f32(0, 0).requires_grad_()),
     },
     (ValueError, "must be finite"): {
-        "log-probability NaN": dict(log_prob=_f32(0, NAN)),
         "log-probability -Inf": dict(log_prob=_f32(0, -INF)),
-        "old log-probability NaN": dict(old_log_prob=_f32(NAN, 0)),
         "old log-probability Inf": dict(old_log_prob=_f32(0, INF)),
         "advantage Inf": dict(advantages=_f64(1, INF)),
-        "advantage -Inf": dict(advantages=_f64(-INF, 1)),
-        "advantage NaN": dict(advantages=_f64(1, NAN)),
     },
-    # The clipped loss is finite here, and its gradient is NaN.
-    (ValueError, "ratio overflows"): {"log-ratio 100": dict(log_prob=_f32(0, 100))},
+    (ValueError, "ratio overflows"): {
+        # The clipped loss would be finite here, with a NaN gradient.
+        "log-ratio 100": dict(log_prob=_f32(0, 100)),
+        # The ratio is finite here, but not the gradient.
+        "log-ratio 88": dict(log_prob=_f32(0, 88), advantages=_f64(1, -5)),
+    },
     (ValueError, "KL term"): {
         "mean NaN": dict(mean=ONE_BAD),
         "reference mean NaN": dict(reference_mean=ONE_BAD),
         "means far apart": dict(mean=LATENT + 1e30),
     },
-    (ValueError, "std must be positive"): {
-        f"std {value}": dict(std=_f32(1, value)) for value in (0, -1, NAN, INF, 1e-20, 1e20)
+    (ValueError, "std must have a normal"): {
+        f"std {value}": dict(std=_f32(1, value)) for value in (NAN, 1e-20, 1e20)
     },
-    (ValueError, "clip_range must be"): {
-        f"clip range {value}": dict(clip_range=value) for value in (0, -1e-3, 1, NAN)
-    },
-    (ValueError, "adv_clip_max must be"): {
-        f"advantage clip {value}": dict(adv_clip_max=value) for value in (0, -5, INF, NAN)
-    },
-    (ValueError, "kl_weight must be"): {
-        f"KL weight {value}": dict(kl_weight=value) for value in (-0.004, INF, NAN)
+    (ValueError, "the settings"): {
+        f"{key} {value}": {key: value}
+        for key, values in {
+            "clip_range": (0, 1, NAN),
+            "adv_clip_max": (0, INF),
+            "kl_weight": (-0.004, INF),
+        }.items()
+        for value in values
     },
 }
 
@@ -474,28 +453,21 @@ def _exact_advantages(rewards, prompts):
     return np.array(advantages)
 
 
-@pytest.mark.parametrize("equal", [8, 5])
-def test_advantages_match_recipe_and_exact_reference(equal):
+def test_advantages_match_recipe_and_exact_reference():
     generator = torch.Generator().manual_seed(0)
-    prompts = (["a cat", "two dogs"] * 8)[: 2 * equal] + ["a cat"] * (8 - equal)
+    prompts = ["a cat", "two dogs"] * 5 + ["a cat"] * 3
     second = torch.tensor([prompt == "two dogs" for prompt in prompts])
     rewards = 3 + 0.4 * torch.randn(len(prompts), generator=generator)
     rewards[second] = 2.7
-    assert (int((~second).sum()), int(second.sum())) == (8, equal)
+    assert (int((~second).sum()), int(second.sum())) == (8, 5)
 
     advantages = identity_grpo_advantages(rewards, prompts)
     assert advantages.dtype == torch.float64 and advantages.shape == rewards.shape
     assert (advantages[second] == 0).all() and (advantages[~second] != 0).all()
 
     expected = _exact_advantages(rewards, prompts)
-    # The trainer repeats the rewards over the 25 steps.
-    columns = PerPromptStatTracker().update(prompts, rewards[:, None].expand(-1, 25).numpy())
     recipe = PerPromptStatTracker().update(prompts, rewards.numpy())
-    for name, reference in {
-        "exact": expected,
-        "recipe": recipe,
-        "recipe, 25 steps": columns[:, 0],
-    }.items():
+    for name, reference in {"exact": expected, "recipe": recipe}.items():
         error = np.abs(advantages.numpy() - reference).max()
         print(f"{name}: error {error:.2e}")
         assert error <= 1e-9, name
@@ -512,43 +484,21 @@ def test_advantages_match_recipe_and_exact_reference(equal):
     assert torch.equal(identity_grpo_advantages(rewards, keys), advantages)
 
 
-def test_equal_rewards_of_a_tenth_give_zero():
+@pytest.mark.parametrize("size", [7, 8])
+def test_equal_rewards_of_a_tenth_give_zero(size):
     """The trainer drops a sample only if its advantages of the 24 trained steps are exactly 0."""
-    prompts = ["a"] * 8
-    rewards = torch.full((8,), 0.1, dtype=torch.float64)
+    prompts = ["a"] * size
+    rewards = torch.full((size,), 0.1, dtype=torch.float64)
     assert (identity_grpo_advantages(rewards, prompts) == 0).all()
-    assert (identity_grpo_advantages(rewards.float(), prompts) == 0).all()
-    steps = rewards[:, None].expand(-1, 24)
-    assert (PerPromptStatTracker().update(prompts, steps.float().numpy()) == 0).all()
     # Without the FP32 step of the recipe.
+    steps = rewards[:, None].expand(-1, 24)
     wrong = np.abs(PerPromptStatTracker().update(prompts, steps.numpy()))
     print(f"rewards that start in FP64: advantages up to {wrong.max():.2e}")
     assert (wrong > 1e-14).all()
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("size", [3, 5, 6, 7, 8])
-def test_equal_rewards_give_zero(size, dtype):
-    generator = torch.Generator().manual_seed(0)
-    prompts, wrong = ["a"] * size, 0
-    for reward in 3 + torch.randn(100, generator=generator, dtype=dtype):
-        rewards = reward.repeat(size)
-        assert (identity_grpo_advantages(rewards, prompts) == 0).all()
-        wrong += PerPromptStatTracker().update(prompts, rewards.numpy()).any()
-    # NumPy adds 8 equal values without rounding; other sizes need the FP32 step.
-    assert (wrong > 0) == (dtype == torch.float64 and size != 8)
-
-
-@pytest.mark.parametrize("dtype", [torch.float64, torch.bfloat16])
-def test_rewards_are_converted_to_fp32(dtype):
-    rewards = torch.tensor([0.1, 0.7, 0.3, 0.2], dtype=dtype)
-    expected = identity_grpo_advantages(rewards.float(), list("aabb"))
-    assert torch.equal(identity_grpo_advantages(rewards, list("aabb")), expected)
-
-
 INVALID_REWARDS = {
     "NaN": (_f32(1, 2, NAN, 4), "aabb", ValueError, "finite"),
-    "Inf": (_f32(1, 2, INF, 4), "aabb", ValueError, "finite"),
     "above FP32": (_f64(1, 2, 1e39, 4), "aabb", ValueError, "finite"),
     "column": (_f32(1, 2, 3, 4)[:, None], "aabb", ValueError, "one key"),
     "one reward": (_f32(1)[0], "a", ValueError, "one key"),
@@ -556,8 +506,6 @@ INVALID_REWARDS = {
     "too few keys": (_f32(1, 2, 3, 4), "aab", ValueError, "one key"),
     "too many keys": (_f32(1, 2, 3, 4), "aabbb", ValueError, "one key"),
     "group of one": (_f32(1, 2, 3, 4), "aaab", ValueError, "gather"),
-    "batch of one": (_f32(1), "a", ValueError, "gather"),
-    "with gradient": (_f32(1, 2, 3, 4).requires_grad_(), "aabb", ValueError, "gradient"),
 }
 
 

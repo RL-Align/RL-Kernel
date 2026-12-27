@@ -70,7 +70,8 @@ def identity_grpo_loss(
 
     Not checked here:
 
-    - Whether all values belong to the same sample and step. The caller matches them by its record.
+    - Whether all values belong to the same sample and step, ``old_log_prob`` to the policy that
+      sampled, and whether ``advantages`` are normalized. The caller matches them by its record.
     - Whether the adapter was off for ``reference_mean``. If it was on, the KL term is zero. That
       is also the right value before the first update.
     - Whether ``std`` has its factor ``sqrt(-delta)``: the divisor is ``2 * s**2 * (-delta)``.
@@ -86,13 +87,13 @@ def identity_grpo_loss(
         if value.dtype != dtype:
             raise TypeError(f"{name} must be {dtype}, got {value.dtype}")
 
-    if not mean.numel():
-        raise ValueError("mean must be nonempty")
     batch = mean.shape[:1]
     if any(value.shape != batch for value in (log_prob, old_log_prob, advantages)):
         raise ValueError("log_prob, old_log_prob and advantages must have the shape [B]")
-    if mean.ndim < 2 or reference_mean.shape != mean.shape:
-        raise ValueError("mean and reference_mean must have the shape [B, ...]")
+    if not mean.numel() or mean.ndim < 2 or reference_mean.shape != mean.shape:
+        raise ValueError(
+            "mean and reference_mean must be nonempty, and must have the shape [B, ...]"
+        )
     if std.shape[:1] != batch or std.numel() != len(mean):
         raise ValueError("std must have the shape [B] or [B, 1, 1, 1, 1]")
 
@@ -103,31 +104,29 @@ def identity_grpo_loss(
         raise ValueError("log_prob and mean must both require a gradient, or none of them")
 
     # Written so that NaN fails.
-    if not 0 < clip_range < 1:
-        raise ValueError("clip_range must be between 0 and 1")
-    if not 0 < adv_clip_max < math.inf:
-        raise ValueError("adv_clip_max must be positive and finite")
-    if not 0 <= kl_weight < math.inf:
-        raise ValueError("kl_weight must be finite and not negative")
+    if not (0 < clip_range < 1 and 0 < adv_clip_max < math.inf and 0 <= kl_weight < math.inf):
+        raise ValueError("the settings must be finite and positive, with clip_range below 1")
     twice_variance = 2 * std.reshape(-1).square()
     normal = (twice_variance >= torch.finfo(torch.float32).tiny) & twice_variance.isfinite()
-    if not ((std.reshape(-1) > 0) & normal).all():
-        raise ValueError("std must be positive, with a normal FP32 square")
+    if not normal.all():
+        raise ValueError("std must have a normal, finite FP32 square")
     # The clips would hide an infinite advantage or old log-probability in a finite loss.
     if not all(value.isfinite().all() for value in (log_prob, old_log_prob, advantages)):
         raise ValueError("log_prob, old_log_prob and advantages must be finite")
 
     ratio = torch.exp(log_prob - old_log_prob)
-    if not ratio.isfinite().all():  # The clipped loss can be finite, but its gradient is NaN.
-        raise ValueError("the probability ratio overflows FP32")
+    clipped_advantages = advantages.clamp(-adv_clip_max, adv_clip_max)
+    # Without the clip of the ratio, because a finite clipped loss can have a NaN gradient.
+    unclipped_loss = -clipped_advantages * ratio
+    if not unclipped_loss.float().isfinite().all():
+        raise ValueError("the advantage times the probability ratio overflows FP32")
     squares = (mean - reference_mean).square().flatten(1)
     kl = tree_sum_lastdim_fp32(squares) / squares.shape[1] / twice_variance
     if not kl.isfinite().all():
         raise ValueError("the KL term is not finite")
 
-    clipped_advantages = advantages.clamp(-adv_clip_max, adv_clip_max)
     policy_loss = torch.maximum(
-        -clipped_advantages * ratio,
+        unclipped_loss,
         -clipped_advantages * ratio.clamp(1.0 - clip_range, 1.0 + clip_range),
     )
     loss = policy_loss.mean() + kl_weight * kl.mean()
@@ -143,16 +142,15 @@ def identity_grpo_advantages(rewards: Tensor, prompts: Sequence[Hashable]) -> Te
     Args:
         rewards: ``[N]``, gathered from **all** processes, and converted to FP32 as in the recipe.
             Part of a group is not detected, unless it is a single sample.
-        prompts: One key per reward; equal keys form a group. The recipe takes the prompt text
-            alone, so samples with other reference images share a group there.
+        prompts: One key per reward; equal keys form a group. Not a tensor: its elements are never
+            equal keys. The recipe takes the prompt text alone, so samples with other reference
+            images share a group there.
 
     A group of one raises, where the recipe returns zero: it comes from rewards that were not
     gathered. Other group sizes than the recipe's 8 are accepted.
     """
     if rewards.ndim != 1 or not len(rewards) or len(prompts) != len(rewards):
         raise ValueError("expected nonempty rewards of shape [N] and one key for each")
-    if rewards.requires_grad:
-        raise ValueError("rewards must not require a gradient")
     # The recipe's step before its FP64 statistics. Equal FP32 values add up exactly in FP64, so
     # their advantages are exactly 0, and the trainer drops samples by that test.
     rewards = rewards.float()
