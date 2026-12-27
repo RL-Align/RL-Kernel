@@ -53,7 +53,7 @@ class StrictHead:
         vocab: int,
         *,
         sample: Callable[..., Any] | None = None,
-        sampled_logprob: Callable[[Any, torch.Tensor], torch.Tensor] | None = None,
+        sampled_logprob: Callable[..., Any] | None = None,
     ):
         if (sample is None) != (sampled_logprob is None):
             raise ValueError("a one-pass head has both sample and sampled_logprob")
@@ -73,6 +73,8 @@ class StrictHead:
     def replayed_logprob(self, hidden: torch.Tensor, sample: Any, ids: torch.Tensor, flag, bit: int):
         """One-pass head, replayed decode graph: the same logprob, and per row ``flag`` with ``bit``
         added where the id is outside the vocabulary. One kernel, no host read."""
+        if self.sampled_logprob is None:
+            raise RuntimeError("strict Muse Glimmer: the head has no one-pass projection")
         self._check_sample(hidden, sample)
         return self.sampled_logprob(sample, ids, flag=flag, flag_bit=bit)
 

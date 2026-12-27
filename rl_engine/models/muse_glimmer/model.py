@@ -44,7 +44,7 @@ from rl_engine.backends.cuda.gemm import seg8_sm100 as seg8_sm100_backend
 from rl_engine.backends.extension import sm100_build
 from rl_engine.contracts.operators.gated_attention import HEAD_DIM, MAX_CONTEXT
 from rl_engine.integrations.common.weights import WeightManifestValidationError
-from rl_engine.models.muse_glimmer import gen2
+from rl_engine.models.muse_glimmer import gen2, gen2_lora
 from rl_engine.models.muse_glimmer import overlay as _overlay_res_f1
 from rl_engine.models.muse_glimmer.loader import (
     LAYER_CUT,
@@ -52,9 +52,13 @@ from rl_engine.models.muse_glimmer.loader import (
     layer_cut_note,
     open_weight_source,
 )
-from rl_engine.models.muse_glimmer import gen2_lora
-from rl_engine.models.muse_glimmer.lora import LoraFactors, MuseLayerLora, MuseLora, lora_delta
-from rl_engine.models.muse_glimmer.lora import lora_profile
+from rl_engine.models.muse_glimmer.lora import (
+    LoraFactors,
+    MuseLayerLora,
+    MuseLora,
+    lora_delta,
+    lora_profile,
+)
 from rl_engine.models.muse_glimmer.paged import MuseLayerKV, MuseStepKV, MuseStepLayout
 from rl_engine.models.muse_glimmer.weight_sync import (
     muse_glimmer_shard_specs,
@@ -510,9 +514,7 @@ class MuseKernels:
             sin=sin,
             gen2=ops,
             fused_boundary=backend == "cuda"
-            and boundary_kernel_matches(
-                cos.device, config.hidden, config.rms_eps, config.post_eps
-            ),
+            and boundary_kernel_matches(cos.device, config.hidden, config.rms_eps, config.post_eps),
         )
 
 
@@ -844,8 +846,9 @@ def forward_paged(
 
 
 def _weights_at_rest(kernels: MuseKernels) -> AbstractContextManager[None]:
-    """A paged step writes no weight and no adapter, and its first kernel (the token embedding) starts
-    after everything before it, such as a weight update: SM100 GEMMs may read weights early."""
+    """A paged step writes no weight and no adapter, and its first kernel (the token embedding)
+    starts after everything before it, such as a weight update: SM100 GEMMs may read weights early.
+    """
     if kernels.backend == "cuda" and sm100_build():
         return seg8_sm100_backend.constant_weights()
     return nullcontext()

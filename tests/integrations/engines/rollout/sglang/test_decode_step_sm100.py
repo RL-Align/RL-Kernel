@@ -54,8 +54,14 @@ def _graph(req_to_token, monkeypatch, *, check_slots=True, types=(SLIDING, FULL)
         pk.SGLangPagedKV, "_paged", staticmethod(lambda b, heads: SimpleNamespace(shape=(PAGES,)))
     )
     return pk.StrictDecodeGraph(
-        max_bs=max_bs, layer_types=types, layer_ids=range(len(types)), kv_heads_local=2,
-        rope_rows=TOKENS, check_slots=check_slots, pool=_Pool(), req_to_token=req_to_token,
+        max_bs=max_bs,
+        layer_types=types,
+        layer_ids=range(len(types)),
+        kv_heads_local=2,
+        rope_rows=TOKENS,
+        check_slots=check_slots,
+        pool=_Pool(),
+        req_to_token=req_to_token,
     )
 
 
@@ -65,10 +71,15 @@ def _fill(graph, req_to_token, bs, seed=0):
     ends[0] = TOKENS if seed % 2 else 1
     req = torch.randperm(REQUESTS, generator=g)[:bs]
     slots = req_to_token.cpu()[req, ends - 1].long()
-    graph.fill(SimpleNamespace(
-        forward_mode=SimpleNamespace(name="DECODE"), batch_size=bs, seq_lens_cpu=ends,
-        out_cache_loc=slots.cuda(), req_pool_indices=req.cuda(),
-    ))
+    graph.fill(
+        SimpleNamespace(
+            forward_mode=SimpleNamespace(name="DECODE"),
+            batch_size=bs,
+            seq_lens_cpu=ends,
+            out_cache_loc=slots.cuda(),
+            req_pool_indices=req.cuda(),
+        )
+    )
 
 
 def _both(graph, bs):
@@ -123,12 +134,16 @@ def test_every_flag_equals_torch(req_to_token, monkeypatch):
             req_to_token[row, 0] = value  # the first page: always in the full table
             flag = _assert_same(graph, 24)
             assert flag & pk.FLAG_PAGE_FULL
-            assert bool(flag & pk.FLAG_PAGE_SLIDING) == (end <= 2048 + 511 and int(graph.meta[2, 4]) == 0)
+            assert bool(flag & pk.FLAG_PAGE_SLIDING) == (
+                end <= 2048 + 511 and int(graph.meta[2, 4]) == 0
+            )
         finally:
             req_to_token[row, 0] = saved
 
 
-@pytest.mark.parametrize("field,value", [("req", REQUESTS), ("req", -1), ("end", TOKENS + 1), ("end", 0)])
+@pytest.mark.parametrize(
+    "field,value", [("req", REQUESTS), ("req", -1), ("end", TOKENS + 1), ("end", 0)]
+)
 def test_rows_outside_the_request_table_are_flagged(req_to_token, monkeypatch, field, value):
     graph = _graph(req_to_token, monkeypatch, check_slots=False)
     _fill(graph, req_to_token, 5)
@@ -140,23 +155,44 @@ def test_rows_outside_the_request_table_are_flagged(req_to_token, monkeypatch, f
 
 
 def _prefill(req_to_token, monkeypatch, types, prefix, q, **kw):
-    monkeypatch.setattr(pk.SGLangPagedKV, "_paged", staticmethod(lambda b, _: SimpleNamespace(shape=(PAGES,))))
+    monkeypatch.setattr(
+        pk.SGLangPagedKV, "_paged", staticmethod(lambda b, _: SimpleNamespace(shape=(PAGES,)))
+    )
     req = torch.randperm(REQUESTS)[: len(q)]
     rows = [req_to_token[r, p : p + n].long() for r, p, n in zip(req.tolist(), prefix, q)]
     batch = SimpleNamespace(
-        forward_mode=SimpleNamespace(name="EXTEND"), batch_size=len(q), extend_seq_lens_cpu=q,
-        extend_prefix_lens_cpu=prefix, req_pool_indices=req.cuda(), out_cache_loc=torch.cat(rows),
+        forward_mode=SimpleNamespace(name="EXTEND"),
+        batch_size=len(q),
+        extend_seq_lens_cpu=q,
+        extend_prefix_lens_cpu=prefix,
+        req_pool_indices=req.cuda(),
+        out_cache_loc=torch.cat(rows),
     )
-    kv = pk.SGLangPagedKV(batch, layer_types=types, layer_ids=range(len(types)), kv_heads_local=2,
-                          pool=_Pool(), req_to_token=req_to_token, defer_checks=True, **kw)
+    kv = pk.SGLangPagedKV(
+        batch,
+        layer_types=types,
+        layer_ids=range(len(types)),
+        kv_heads_local=2,
+        pool=_Pool(),
+        req_to_token=req_to_token,
+        defer_checks=True,
+        **kw,
+    )
     return kv, req
 
 
 @pytest.mark.parametrize("types", [(SLIDING, SLIDING, FULL), (FULL,), (SLIDING,)])
 def test_deferred_checks_leave_the_same_metadata(req_to_token, monkeypatch, types):
-    for prefix, q in (([0], [1]), ([0, 0], [512, 7]), ([2047, 3000, 5], [1, 600, 300]), ([4000], [104])):
+    for prefix, q in (
+        ([0], [1]),
+        ([0, 0], [512, 7]),
+        ([2047, 3000, 5], [1, 600, 300]),
+        ([4000], [104]),
+    ):
         kv, _ = _prefill(req_to_token, monkeypatch, types, prefix, q)
-        with kv.step_kv.open(kv.layout, backend="cuda") as want:  # reads the same checks on the host
+        with kv.step_kv.open(
+            kv.layout, backend="cuda"
+        ) as want:  # reads the same checks on the host
             assert int(kv.flag) == 0 and len(kv.layer_kv) == len(want) == len(types)
             for a, b in zip(kv.layer_kv, want):
                 assert a.k_cache is b.k_cache and a.write_slots is b.write_slots
@@ -188,7 +224,9 @@ def test_slots_are_read_once_per_scope(monkeypatch):
     caches = [torch.zeros(4, 16, 2, 128, dtype=torch.bfloat16, device="cuda") for _ in range(2)]
     reads = []
     sort = torch.Tensor.sort
-    monkeypatch.setattr(torch.Tensor, "sort", lambda t, *a, **kw: reads.append(1) or sort(t, *a, **kw))
+    monkeypatch.setattr(
+        torch.Tensor, "sort", lambda t, *a, **kw: reads.append(1) or sort(t, *a, **kw)
+    )
 
     def write(s):
         ga.write_kv_cache(k, k, *caches, s, backend="cuda")
@@ -202,7 +240,14 @@ def test_slots_are_read_once_per_scope(monkeypatch):
         with pytest.raises(ValueError, match="duplicate"):
             write(torch.tensor([5, 5, 1, 2], device="cuda"))
         with pytest.raises(ValueError, match="outside"):  # fewer pages than were checked
-            ga.write_kv_cache(k, k, caches[0][:1], caches[1][:1], torch.tensor([5, 2, 1, 16], device="cuda"), backend="cuda")
+            ga.write_kv_cache(
+                k,
+                k,
+                caches[0][:1],
+                caches[1][:1],
+                torch.tensor([5, 2, 1, 16], device="cuda"),
+                backend="cuda",
+            )
     reads.clear()
     write(slots)
     assert len(reads) == 1 and caches[0].view(-1, 2, 128)[[2, 5, 9]].eq(1).all()

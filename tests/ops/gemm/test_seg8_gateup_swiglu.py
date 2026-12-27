@@ -19,6 +19,7 @@ from tests.helpers.strict_build import strict_major
 
 needs_seg8 = pytest.mark.skipif(not strict_major(), reason="needs SM90 or SM100 and its seg8 build")
 needs_sm90 = pytest.mark.skipif(strict_major() != 9, reason="an SM90 schedule; needs that build")
+needs_sm100 = pytest.mark.skipif(strict_major() != 10, reason="an SM100 schedule; needs that build")
 
 
 # --------------------------------------------------------------------------------------------
@@ -674,6 +675,69 @@ def test_decode_forward_matches_the_composition_and_replays_in_a_graph(tp):
             graph.replay()
             torch.cuda.synchronize()
             assert torch.equal(_bits(out), _bits(s_ref[100:100 + m]))
+
+
+def _kernels(fn) -> str:
+    """The names of the CUDA kernels that ``fn`` launches."""
+
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    return " ".join(e.name for e in prof.events())
+
+
+@needs_sm100
+@pytest.mark.parametrize("k", (512, 1024))
+@pytest.mark.parametrize("groups", (1, 2, 3, 16, 17))
+def test_column_schedule_gives_the_bytes_of_the_runs(groups, k):
+    """9 to 64 rows whose columns divide evenly over the SMs: every CTA folds its own trees. The
+    bytes are those of the simulated reference and of the run schedule, with and without the promise
+    of constant weights, for finite, wide, signed-zero and special inputs, and in a replayed graph.
+    """
+
+    from rl_engine.backends.cuda.gemm import seg8_sm100
+    from rl_engine.backends.extension import _C
+    from rl_engine.reference.gemm.seg8_fp32 import seg8_reference_linear
+
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    ns = 8 * groups * sms // 64 * 64  # 8 * groups columns per CTA; the last CTA may own fewer
+    w = _rand((2 * ns, k), seed=groups + k, scale=k**-0.5)
+
+    def column(x, constant=False):
+        if not constant:
+            return seg8_sm100.gateup_swiglu_forward(x, w, train=False)[0]
+        with seg8_sm100.constant_weights():
+            return seg8_sm100.gateup_swiglu_forward(x, w, train=False)[0]
+
+    base = _rand((64, k), seed=groups + k + 1)
+    wide = base * torch.exp2(torch.arange(64, device="cuda") % 41 - 20).to(base.dtype)[:, None]
+    zeros = torch.where(base > 0, base, torch.zeros_like(base) * base.sign())
+    special = base.clone()
+    special[3, 5], special[20, 7], special[41, 9] = float("inf"), float("nan"), -float("inf")
+    with torch.no_grad():
+        assert "seg8_sm100_column_kernel" in _kernels(lambda: column(base))
+        for m in (1, 8, 65):
+            assert "seg8_sm100_column_kernel" not in _kernels(
+                lambda: column(_rand((m, k), seed=m)))  # noqa: B023
+        for x in (base, wide, zeros, special):
+            for m in (9, 16, 17, 33, 48, 63, 64):
+                part = x[:m].contiguous()
+                ref = _C.swiglu_packed_forward(seg8_reference_linear(part, w))
+                runs = seg8_sm100.gateup_swiglu_forward(part, w, train=False, schedule=1)[0]
+                assert torch.equal(_bits(runs), _bits(ref))
+                assert torch.equal(_bits(column(part)), _bits(ref))
+                assert torch.equal(_bits(column(part, constant=True)), _bits(ref))
+        static_x = base.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = column(static_x, constant=True)
+        for x in (wide, base):
+            static_x.copy_(x)
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(_bits(out), _bits(column(x)))
 
 
 @needs_sm90

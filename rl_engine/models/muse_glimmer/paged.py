@@ -62,8 +62,8 @@ KINDS = (SLIDING_ATTENTION, FULL_ATTENTION)
 
 
 def to_device(host: Sequence[Tensor], device: torch.device | str) -> list[Tensor]:
-    """CPU tensors on ``device``. One pinned, non-blocking copy carries them all to a GPU: a pageable
-    copy synchronizes the stream, and every copy costs a launch."""
+    """CPU tensors on ``device``. One pinned, non-blocking copy carries them all to a GPU: a
+    pageable copy synchronizes the stream, and every copy costs a launch."""
     if torch.device(device).type != "cuda":
         return [t.to(device) for t in host]
     spans, end = [], 0
@@ -258,7 +258,7 @@ class MuseStepKV:
                 steps = [stack.enter_context(paged_attention_step(**r)) for r in requests]
             yield self.layers(dict(zip(members, steps)))
 
-    def layers(self, steps: Mapping[Hashable, Any]) -> list[MuseLayerKV]:
+    def layers(self, steps: Mapping[Any, Any]) -> list[MuseLayerKV]:
         """Every layer's :class:`MuseLayerKV`, given each group's metadata handle."""
         layer_kv: list[MuseLayerKV | None] = [None] * len(self.layer_types)
         for group, layers in self._groups().items():

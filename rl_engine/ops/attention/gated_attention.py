@@ -311,7 +311,9 @@ def _start_paged_metadata(
         offsets = host[: batch + 1]
         kv = host[batch + 1 : 2 * batch + 1]
         width = block_table.shape[1] * PAGE_SIZE
-        _check_paged_lengths(offsets, kv, max_seqlen_q, width, origins if kv_origin is not None else None)
+        _check_paged_lengths(
+            offsets, kv, max_seqlen_q, width, origins if kv_origin is not None else None
+        )
         if outside:
             raise ValueError("block_table references a page outside the cache")
         if not cu_seqlens_q.is_cuda:
@@ -335,8 +337,8 @@ def _start_paged_metadata(
 def _check_paged_lengths(
     offsets: list[int], kv: list[int], max_seqlen_q: int, width: int, origins: list[int] | None
 ) -> None:
-    """The host values of one page layout: ``kv`` keys per row, counted from ``origins`` if given, in
-    block-table rows of ``width`` keys."""
+    """The host values of one page layout: ``kv`` keys per row, counted from ``origins`` if given,
+    in block-table rows of ``width`` keys."""
     # Each layer checks the final offset against its own query tensor.
     q_lens = _check_lengths(offsets, None, max_seqlen_q)
     for q_len, kv_len in zip(q_lens, kv, strict=True):
@@ -368,11 +370,11 @@ def device_checked_step(
     num_pages: int,
     origins: list[int] | None = None,
 ) -> _PagedStep:
-    """``metadata`` of a step whose caller knows the lengths on the host and keeps the page check as a
-    device error flag, read before the step's results are used (the SGLang rollout; see
-    :func:`graph_safe_slots` for the write slots). ``lengths`` int32 ``[B]`` holds ``host_lengths``, the
-    keys per row from its origin. ``block_table`` must not name a page outside the cache: the kernels
-    would read there before anyone looks at the flag."""
+    """``metadata`` of a step whose caller knows the lengths on the host and keeps the page check as
+    a device error flag, read before the step's results are used (the SGLang rollout; see
+    :func:`graph_safe_slots` for the write slots). ``lengths`` int32 ``[B]`` holds
+    ``host_lengths``, the keys per row from its origin. ``block_table`` must not name a page outside
+    the cache: the kernels would read there before anyone looks at the flag."""
     _check_device(cu_seqlens_q)
     width = block_table.shape[1] * PAGE_SIZE
     _check_paged_lengths(offsets, host_lengths, max_seqlen_q, width, origins)
@@ -446,9 +448,9 @@ def paged_attention_steps(
     requests: Sequence[Mapping[str, Any]], slots: Sequence[tuple[Tensor, int]] = ()
 ) -> Iterator[list[_PagedStep]]:
     """:func:`paged_attention_step` for each of ``requests`` (its keyword arguments, on one GPU),
-    plus the check of each ``(slots, capacity)``, with a single host read for all of them. Inside the
-    scope ``write_kv_cache`` accepts that storage for caches of at least ``capacity`` slots without
-    another host read: the caller must not write to ``slots``."""
+    plus the check of each ``(slots, capacity)``, with a single host read for all of them. Inside
+    the scope ``write_kv_cache`` accepts that storage for caches of at least ``capacity`` slots
+    without another host read: the caller must not write to ``slots``."""
     unchecked = [] if _GRAPH_SAFE["depth"] else [s for s in _merge_slots(slots) if s[0].numel()]
     parts = [_slot_errors(*s) for s in unchecked]
     judges = []

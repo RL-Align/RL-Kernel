@@ -200,6 +200,22 @@ struct Launch {
     }
   }
 
+  // Whole trees of a split w on evenly spread output columns (seg8_sm100_column_kernel), if they fit.
+  bool columns(const torch::Tensor &w) {
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    const int64_t width = (p.n_live + int64_t(8) * sms - 1) / (int64_t(8) * sms) * 8;
+    // Very few rows store so few partial sums that the runs are faster.
+    if (p.M <= 8 || p.M > kBoxN || p.a_mn || p.b_mn || p.lora || p.fold != Fold::kTree || segments != 8 ||
+        p.n_live % 8 != 0 || p.n_half != p.n_live || 2 * p.n_live != p.N || width > kColWidth ||
+        width * sms * 32 > int64_t(p.n_live) * 33)  // one SM has over 3% more than the mean
+      return false;
+    p.cnt = segments;
+    p.width = static_cast<int>(width);
+    p.stride = static_cast<int>((p.n_live + width - 1) / width);
+    operand(&maps.b, w, "w", p.width);
+    return true;
+  }
+
   // `items` in runs of `chunk` (0: one run per SM), and the trees that the run boundaries cut.
   void stream_schedule(int64_t items, int rows, int64_t chunk, bool lane_epilogue) {
     // Few rows: single segments, dealt round robin, balance best. Otherwise runs of whole subtrees cut
@@ -315,6 +331,32 @@ template <class Epi> static void launch_stream(const Launch &l, const Epi &epi) 
     cfg.dynamicSmemBytes = 0;
     C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, seg8_sm100_fold_kernel<Epi>, epi, l.cuts, l.p));
   }
+}
+
+// After Launch::columns().
+template <class Epi> static void launch_columns(const Launch &l, const Epi &epi) {
+  auto kernel = seg8_sm100_column_kernel<Epi>;
+  static bool configured[64] = {};
+  if (l.dev >= 64 || !configured[l.dev]) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        kSmemLimit));
+    if (l.dev < 64) configured[l.dev] = true;
+  }
+  Params p = l.p;
+  const int stage = kHalfBytes + 2 * p.width * kBK * 2;
+  p.stages = std::min(kStrStages, (kSmemLimit - kColFixed) / stage);  // one CTA per SM, as above
+  p.early = constant_weights();
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(static_cast<unsigned>(p.stride), 1, 1);
+  cfg.blockDim = dim3(32 * kStrWarps, 1, 1);
+  cfg.dynamicSmemBytes = kColFixed + p.stages * stage;
+  cfg.stream = at::cuda::getCurrentCUDAStream();
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, l.maps, epi, p));
 }
 
 template <class Epi> static void run(const Launch &l, const Epi &epi) {

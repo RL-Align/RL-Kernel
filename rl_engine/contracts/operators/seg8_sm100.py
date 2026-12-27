@@ -30,7 +30,7 @@ SOURCES = (
     "csrc/cuda/gemm/seg8_gateup_swiglu_sm100.cu",
     "csrc/cuda/logprob/softcap_linear_logp_sm100.cu",
 )
-SOURCE_ID = "6a700ed77bc7fc2d6a3ce66981a9bb543293e051"
+SOURCE_ID = "8e0292a01970fff69038829585f96eecd9153dd0"
 
 INSTRUCTION = "tcgen05.mma.kind::f16"
 # On SM100 this gives the bits of INSTRUCTION; the simulated reference runs it.

@@ -254,9 +254,9 @@ def softcap_sampled_logp(
     """FP32 selected log-probabilities ``[N]`` of the sampled ids: the bits of the forward on the
     hidden rows of ``sample``, which stays valid.
 
-    With ``flag`` (int32 ``[1]``, a step's device error bits) nothing is read back: the second result
-    is int32 ``[N]``, ``flag`` plus ``flag_bit`` in the rows whose id is outside the vocabulary, and
-    the caller must check it."""
+    With ``flag`` (int32 ``[1]``, a step's device error bits) nothing is read back: the second
+    result is int32 ``[N]``, ``flag`` plus ``flag_bit`` in the rows whose id is outside the
+    vocabulary, and the caller must check it."""
     if target_ids.shape != sample.z.shape[:1]:
         raise ValueError(f"{tuple(target_ids.shape)} ids for {sample.z.size(0)} sampled rows")
     try:

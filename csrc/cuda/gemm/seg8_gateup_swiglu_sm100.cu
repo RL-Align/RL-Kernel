@@ -34,6 +34,11 @@ __device__ __forceinline__ float f5_silu_f32(float x) {
 template <bool TRAIN> struct SwigluEpi : EpiBase {
   OutMap s, gu;
 
+  // F5 of the two FP32 roots of one output column, before the last rounding.
+  __device__ __forceinline__ static float pair(float g, float u) {
+    return f5_silu_f32(__bfloat162float(__float2bfloat16_rn(g))) *
+           __bfloat162float(__float2bfloat16_rn(u));
+  }
   __device__ __forceinline__ void run(const Item &it) const {
     uint32_t x[64];  // BF16 gate columns [0, 64), up columns [64, 128), two per register
 #pragma unroll
@@ -56,9 +61,7 @@ template <bool TRAIN> struct SwigluEpi : EpiBase {
   __device__ __forceinline__ void fold(const Unit &u) const {
     float y[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
-      y[i] = f5_silu_f32(__bfloat162float(__float2bfloat16_rn(u.x[i]))) *
-             __bfloat162float(__float2bfloat16_rn(u.x[4 + i]));
+    for (int i = 0; i < 4; ++i) y[i] = pair(u.x[i], u.x[4 + i]);
     u.put<false>(y, s, u.col(0));
     if constexpr (TRAIN) {
       u.put<false>(u.x, gu, u.col(0));
@@ -81,8 +84,12 @@ std::vector<torch::Tensor> seg8_gateup_swiglu_sm100(torch::Tensor x, torch::Tens
   auto gu = torch::empty({train ? M : 0, 2 * ns}, x.options());
   if (M == 0) return {s, gu};
   l.split();
-  l.schedule(per_cta, cta_group);
   const OutMap sm = out_map(s.data_ptr(), M, ns, false);
+  if (!train && per_cta == 0 && cta_group == 0 && l.columns(w_gu)) {
+    launch_columns(l, SwigluEpi<false>{{}, sm, sm});
+    return {s, gu};
+  }
+  l.schedule(per_cta, cta_group);
   if (train) run(l, SwigluEpi<true>{{}, sm, out_map(gu.data_ptr(), M, 2 * ns, false)});
   else run(l, SwigluEpi<false>{{}, sm, sm});
   return {s, gu};

@@ -67,7 +67,15 @@ uses it, so it needs run-to-run determinism only.
   CTAs for 256 rows. Tensor memory holds two FP32 accumulators, which consecutive segments use in turn.
 * Up to 128 rows (decode): W is cut into (128 columns, segment) items and every SM streams its share
   of them, storing FP32 roots of aligned subtrees in a workspace. A second kernel folds them and runs
-  the epilogue on all SMs.
+  the epilogue on all SMs. Up to 64 rows the MMA is 64 rows high instead of 128: a decode step runs at
+  the power limit of the GPU, so products of rows that do not exist cost time.
+* gate / up with 9 to 64 rows, when the output columns divide evenly over the SMs in multiples of 8:
+  every SM computes its own columns of both halves and folds their trees itself. No partial sum goes
+  through global memory; the sum of the first segments waits in tensor memory. Other shapes, LoRA and
+  training use the schedules above.
+* A decode step runs under a promise that no kernel in flight writes a weight (`constant_weights()`):
+  the kernels above then load their first boxes of W before the previous kernel is done. Without the
+  promise they wait.
 * The launch picks between the two with a cost model of B200; `per_cta` and `cta_group` force one.
 * MMAs, commits and TMA loads are issued by a whole warp and predicated by one `elect.sync`. Issued
   under `if (lane == 0)`, the compiler wraps each of them in a loop of 70 to 100 cycles.
@@ -90,5 +98,6 @@ uses it, so it needs run-to-run determinism only.
 `tests/ops/gemm/test_seg8_*.py`, `tests/ops/logprob/test_softcap_linear_logp.py` and
 `tests/models/muse_glimmer/` run on an SM100 build as on SM90: equality with the simulated reference,
 batch, chunk and decode invariance, run-to-run determinism, FP64 accuracy, and CUDA-graph replay equal
-to eager. `tests/ops/logprob/test_softcap_sample_sm100.py` compares the sampled step with the one-shot
+to eager. `test_column_schedule_gives_the_bytes_of_the_runs` checks the gate / up decode schedule
+against the simulated reference and the runs. `tests/ops/logprob/test_softcap_sample_sm100.py` compares the sampled step with the one-shot
 forward at every kind of target position.

@@ -175,6 +175,10 @@ template <int CG> __device__ __forceinline__ uint32_t make_idesc(bool a_mn, bool
   return (1u << 4) | (1u << 7) | (1u << 10) | (a_mn ? 1u << 15 : 0u) | (b_mn ? 1u << 16 : 0u) |
          (static_cast<uint32_t>(n >> 3) << 17) | (static_cast<uint32_t>((CG * kBM) >> 4) << 24);
 }
+// The same MMA with M = 64 (one CTA).
+__device__ __forceinline__ uint32_t idesc_m64(uint32_t idesc) {
+  return (idesc & ~(31u << 24)) | static_cast<uint32_t>(kBoxN >> 4) << 24;
+}
 // Shared-memory descriptor (version 1) of an operand held as consecutive 64 x 64 SWIZZLE_128B
 // boxes. K-major: 128-byte rows = k, 8-row atoms 1 KB apart (a box continues the previous one).
 // MN-major: 128-byte rows = 64 MN elements, 8-k atoms 1 KB apart, next 64 MN elements 8 KB apart.
@@ -191,6 +195,20 @@ __device__ __forceinline__ uint32_t desc_step(bool mn) { return mn ? 128u : 2u; 
 
 // tcgen05.ld: C consecutive FP32 columns of this lane's row into v[0..C) (asynchronous until
 // tc_wait_ld). `addr` carries the warp's row base in its upper half.
+__device__ __forceinline__ void tmem_ld8(uint32_t addr, float *v) {
+  asm volatile("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+               : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]), "=f"(v[4]), "=f"(v[5]), "=f"(v[6]), "=f"(v[7])
+               : "r"(addr)
+               : "memory");
+}
+__device__ __forceinline__ void tmem_st8(uint32_t addr, const float *v) {
+  asm volatile("tcgen05.st.sync.aligned.32x32b.x8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" ::"r"(addr),
+               "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7])
+               : "memory");
+}
+__device__ __forceinline__ void tc_wait_st() {
+  asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+}
 __device__ __forceinline__ void tmem_ld16(uint32_t addr, float *v) {
   asm volatile("tcgen05.ld.sync.aligned.32x32b.x16.b32 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, [%16];"
                : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]), "=f"(v[4]), "=f"(v[5]), "=f"(v[6]), "=f"(v[7]), "=f"(v[8]), "=f"(v[9]), "=f"(v[10]), "=f"(v[11]), "=f"(v[12]), "=f"(v[13]), "=f"(v[14]), "=f"(v[15])
@@ -274,7 +292,8 @@ struct Params {
   // stream: FP32 subtree sums of the trees inside a run [trees, 3, rows, kLaneN] (segments 0-3, 4-7,
   // LoRA term) and of the trees cut by a run boundary [slots, 9, rows, kLaneN] (first segment, LoRA).
   float *whole, *part;
-  int stages;           // stream: of the shared-memory ring
+  int stages;           // stream, columns: of the shared-memory ring
+  int width;            // seg8_sm100_column_kernel: output columns of one CTA in each half of N
   bool early;           // stream: the first boxes of B load before the previous kernel is done
   float *spill;         // [CTAs, kSpillFloats] (cnt == 8)
   const float *carry;   // kChain: [M, ld_carry] FP32 start value of the chain, or null
@@ -316,12 +335,13 @@ struct Item {
   uint32_t box;         // staging box of this half
   bool elected;         // one thread per half
   uint32_t extra;       // Epi::kSmem bytes shared by all lanes (Epi::setup)
+  int warp_row;         // first tile row of this warp
 
   __device__ __forceinline__ int col(int j) const {
     return tn * p.n_step + half * p.n_mid + j * p.n_half;
   }
   __device__ __forceinline__ bool row_ok() const { return m0 + row < p.M; }
-  __device__ __forceinline__ bool warp_ok() const { return m0 + (row & ~31) < p.M; }
+  __device__ __forceinline__ bool warp_ok() const { return m0 + warp_row < p.M; }
   __device__ __forceinline__ void sync() const { seg8::named_bar_sync(1 + half, 32 * kEpiWarps / 2); }
 
   // The staging box (128 rows x 128 bytes, SWIZZLE_128B) is free once the previous store read it.
@@ -686,7 +706,8 @@ __global__ void __launch_bounds__(kThreads, 1)
 
     for (int w = first_work; w < p.total_work; w += p.stride) {
       const Tile wk = decode_tile(p, w);
-      const Item it{p, v, (wk.tm * CG + rank) * kBM, row, lane, wk.tn, half, box, elected, extra};
+      const Item it{p, v, (wk.tm * CG + rank) * kBM, row, lane, wk.tn, half, box, elected, extra,
+                    row & ~31};
       const bool live = wk.tn * p.n_step + half * p.n_mid < p.n_live;
       if (p.fold == Fold::kChain) {
         int seg = 0;
@@ -761,6 +782,7 @@ constexpr int kStrSlots = kTmemCols / kLaneN;  // 4 accumulators of 128 columns
 constexpr int kStrStages = 9;                  // at most, of 24 KB (one A box) or 32 KB
 constexpr int kStrParts = 9;
 constexpr int kStrRows = 128;
+constexpr int kNoRow = 1 << 20;                // tile row of a lane that holds none
 constexpr int kStrFixed = 1024 + 8 * (2 * kStrStages + 2 * kStrSlots) + 16;
 
 // Run r = items [run_begin(r), run_begin(r + 1)); tree t = items [t * cnt, +cnt). chunk > 0: runs of
@@ -802,7 +824,11 @@ __global__ void __launch_bounds__(32 * kStrWarps, 1)
   const uint32_t scratch = bar0 + 8u * (2 * kStrStages + 2 * kStrSlots);  // TMEM base
   const uint32_t extra = scratch + 16;
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-  const int rows = p.a_boxes * kBoxN, epi_warps = rows / 32;  // output rows of one tile
+  // Up to 64 rows: an MMA 64 rows high, which leaves rows [16 w, +16) in lanes [0, 16) of warp w.
+  const bool low = p.a_boxes == 1 && !p.a_mn;
+  const int rows = p.a_boxes * kBoxN, warp_rows = low ? 16 : 32;  // output rows of one tile, one warp
+  const int epi_warps = rows / warp_rows, warp_row = warp * warp_rows;
+  const int row = lane < warp_rows ? warp_row + lane : kNoRow;
   grid_launch_dependents();
   if (tid == 0) {
     for (int s = 0; s < kStrStages; ++s) {
@@ -905,7 +931,7 @@ __global__ void __launch_bounds__(32 * kStrWarps, 1)
       Ring r{0, 0};
       int step = 0;
       auto chain = [&](int k_tiles, bool a_mn, bool b_mn) {
-        const uint32_t id = make_idesc<1>(a_mn, b_mn, p.mma_n);
+        const uint32_t full = make_idesc<1>(a_mn, b_mn, p.mma_n), id = low ? idesc_m64(full) : full;
         const int slot = step % kStrSlots;
         if (step >= kStrSlots) mbar_wait(slot_free(slot), (step / kStrSlots - 1) & 1);
         for (int j = 0; j < k_tiles; ++j) {
@@ -955,20 +981,20 @@ __global__ void __launch_bounds__(32 * kStrWarps, 1)
         tc_before_sync();
         free_step(step++);
         const int m0 = t / halves * rows;
-        if (m0 + warp * 32 < p.M)
-          epi.run(Item{p, v, m0, tid, lane, t % halves / 2, t % halves % 2, 0, false, extra});
+        if (m0 + warp_row < p.M)
+          epi.run(Item{p, v, m0, row, lane, t % halves / 2, t % halves % 2, 0, false, extra, warp_row});
       }
     } else {
       for (int run = blockIdx.x; run < runs; run += p.stride)
       for (int w0 = run_begin(p, run), w1 = run_begin(p, run + 1), t = w0 / p.cnt; t * p.cnt < w1; ++t) {
         const int a = max(w0 - t * p.cnt, 0), b = min(w1 - t * p.cnt, p.cnt);
-        const bool whole = b - a == p.cnt, row_ok = t / halves * rows + tid < p.M;
+        const bool whole = b - a == p.cnt, row_ok = t / halves * rows + row < p.M;
         const int slot = whole ? t : p.chunk > 0 ? t : run_owner(p, t * p.cnt);
         float *const to = whole ? p.whole : p.part;
         for (int z = a; z < b + (p.lora && b == p.cnt);) {
           const int n = z == p.cnt ? 1 : run_node(p.cnt, z, b);
           const int at = z == p.cnt ? 8 : z, index = whole ? slot * 3 + at / 4 : slot * kStrParts + at;
-          float *const dst = to + (static_cast<int64_t>(index) * min(rows, p.M) + tid) * kLaneN;
+          float *const dst = to + (static_cast<int64_t>(index) * min(rows, p.M) + row) * kLaneN;
 #pragma unroll
           for (int i = 0; i < kStrSlots; ++i)
             if (i < n) wait_step(step + i);
@@ -998,6 +1024,170 @@ __global__ void __launch_bounds__(32 * kStrWarps, 1)
           z += n;
         }
       }
+    }
+  }
+  __syncthreads();
+  if (warp == 6) tmem_free<1>(tm0, kTmemCols);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 9 to 64 rows of a split w, when its output columns divide evenly over the SMs in multiples of 8:
+// CTA c computes columns [c * width, +width) of both halves of N and folds their trees itself. No
+// partial sum goes through global memory, which costs the runs above a sixth of their time and power.
+// The MMA is 64 rows high. It leaves rows [16 w, +16) in lanes [0, 16) of warp w, or in lanes [16, 32)
+// if D starts at lane 16 (PTX ISA, tcgen05 data-path layout F): half h of N goes to lanes 16 h.
+// ---------------------------------------------------------------------------------------------
+constexpr int kColWidth = 136;                 // columns of an accumulator, at most
+constexpr int kColGroups = kColWidth / 8;
+constexpr int kColSpill = 2 * kColWidth;       // tensor-memory column of the first half tree
+constexpr int kColFixed = 1024 + 8 * (2 * kStrStages + 4) + 16;
+static_assert(3 * kColWidth <= kTmemCols);
+
+template <class Epi>
+__global__ void __launch_bounds__(32 * kStrWarps, 1)
+    seg8_sm100_column_kernel(const __grid_constant__ Maps maps, const __grid_constant__ Epi epi,
+                             const Params p) {
+  using namespace seg8;
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  const uint32_t base = (smem_u32(smem_raw) + 1023u) & ~1023u;
+  const int kSt = p.stages, tiles = p.cnt * p.seg_tiles;
+  const uint32_t b_bytes = p.width * kBK * 2, stage_bytes = kHalfBytes + 2 * b_bytes;
+  const uint32_t bar0 = base + kSt * stage_bytes;
+  auto full_bar = [&](int s) { return bar0 + 8u * s; };
+  auto empty_bar = [&](int s) { return bar0 + 8u * (kStrStages + s); };
+  auto slot_full = [&](int s) { return bar0 + 8u * (2 * kStrStages + s); };
+  auto slot_free = [&](int s) { return bar0 + 8u * (2 * kStrStages + 2 + s); };
+  const uint32_t scratch = bar0 + 8u * (2 * kStrStages + 4);  // TMEM base
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, n0 = blockIdx.x * p.width;
+  grid_launch_dependents();
+  if (tid == 0) {
+    for (int s = 0; s < 2 * kStrStages + 2; ++s) mbar_init(bar0 + 8u * s, 1);
+    for (int s = 0; s < 2; ++s) mbar_init(slot_free(s), 4);
+    fence_barrier_init();
+  }
+  if (warp == 6) tmem_alloc<1>(scratch, kTmemCols);
+  __syncthreads();
+  const uint32_t tm0 = ld_shared_b32(scratch);
+
+  if (warp == 4 || warp == 5) {  // even / odd stages
+    const int me = warp - 4;
+    const uint32_t one = elect_one();
+    if (one) prefetch_tmap(&maps.a), prefetch_tmap(&maps.b);
+    auto load_b = [&](int s, int j) {
+      const uint32_t sb = base + s * stage_bytes + kHalfBytes, bar = full_bar(s);
+      if (one) mbar_arrive_expect_tx(bar, p.a_bytes + 2 * b_bytes);  // before the first byte
+      tma_box<1>(sb, &maps.b, j * kBK, n0, false, bar, one);
+      tma_box<1>(sb + b_bytes, &maps.b, j * kBK, n0 + p.n_half, false, bar, one);
+    };
+    if (p.early)  // no kernel in flight writes B (constant_weights)
+      for (int j = me; j < min(kSt, tiles); j += 2) load_b(j, j);
+    grid_wait();
+    for (int j = me; j < tiles; j += 2) {
+      const int s = j % kSt, round = j / kSt;
+      if (round > 0) mbar_wait(empty_bar(s), (round - 1) & 1);
+      if (round > 0 || !p.early) load_b(s, j);
+      tma_box<1>(base + s * stage_bytes, &maps.a, j * kBK, 0, false, full_bar(s), one);
+    }
+  } else if (warp == 6) {
+    const uint32_t one = elect_one();
+    const uint32_t id = idesc_m64(make_idesc<1>(false, false, p.width));
+    for (int z = 0, j = 0; z < p.cnt; ++z) {
+      const int slot = z % 2;
+      if (z >= 2) mbar_wait(slot_free(slot), (z / 2 - 1) & 1);
+      for (int t = 0; t < p.seg_tiles; ++t, ++j) {
+        const int s = j % kSt;
+        mbar_wait(full_bar(s), (j / kSt) & 1);
+        tc_after_sync();
+        const uint32_t sa = base + s * stage_bytes, sb = sa + kHalfBytes;
+        const uint64_t da = make_desc(sa, false), db[2] = {make_desc(sb, false), make_desc(sb + b_bytes, false)};
+#pragma unroll
+        for (int kk = 0; kk < kBK / kInstrK; ++kk)
+#pragma unroll
+          for (int h = 0; h < 2; ++h)
+            umma<1>((tm0 + slot * kColWidth) | (16u * h) << 16, da + kk * desc_step(false),
+                    db[h] + kk * desc_step(false), id, t > 0 || kk > 0, one);
+        umma_commit<1>(empty_bar(s), one);
+      }
+      umma_commit<1>(slot_full(slot), one);
+    }
+  } else {
+    grid_wait();
+    const uint32_t tm = tm0 | static_cast<uint32_t>(warp * 32) << 16;
+    const int half = lane / 16, row = warp * 16 + lane % 16;
+    auto ready = [&](int z) {
+      mbar_wait(slot_full(z % 2), (z / 2) & 1);
+      tc_after_sync();
+    };
+    auto release = [&](int z) {
+      tc_before_sync();
+      if (lane == 0) mbar_arrive(slot_free(z % 2));
+    };
+    float v[kColWidth];
+    // v = or += the accumulator at column `at`.
+    auto add = [&](uint32_t at, bool first) {
+      for (int c = 0; c < kColWidth - 8; c += 32) {
+        float x[32];
+        tmem_ld32(tm + at + c, x);
+        tc_wait_ld();
+#pragma unroll
+        for (int i = 0; i < 32; ++i) v[c + i] = first ? x[i] : __fadd_rn(v[c + i], x[i]);
+      }
+      float x[8];
+      tmem_ld8(tm + at + kColWidth - 8, x);
+      tc_wait_ld();
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        v[kColWidth - 8 + i] = first ? x[i] : __fadd_rn(v[kColWidth - 8 + i], x[i]);
+    };
+    auto spill = [&]() {
+#pragma unroll
+      for (int c = 0; c < kColWidth; c += 8) tmem_st8(tm + kColSpill + c, v + c);
+      tc_wait_st();
+    };
+    // v = s0 + s1 of the segments z, z + 1, each read as soon as it is done: the MMA never waits.
+    auto two = [&](int z) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        ready(z + i);
+        add(i * kColWidth, i == 0);
+        release(z + i);
+      }
+    };
+    two(0);
+    spill();
+    two(2);
+    add(kColSpill, false);
+    spill();
+    two(4);
+    ready(6);  // no segment follows these two
+    ready(7);
+#pragma unroll
+    for (int c = 0; c < kColWidth; c += 8) {
+      float x[8], y[8];
+      tmem_ld8(tm + c, x);
+      tmem_ld8(tm + kColWidth + c, y);
+      tc_wait_ld();
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[c + i] = __fadd_rn(v[c + i], __fadd_rn(x[i], y[i]));
+    }
+    add(kColSpill, false);
+    // Lanes l and l + 16 hold the two halves of one row: each takes every other group of 8 columns.
+#pragma unroll
+    for (int g = 0; g < kColGroups; g += 2) {
+      const int g1 = min(g + 1, kColGroups - 1), mine = half == 0 ? g : g1, n = n0 + 8 * mine;
+      float y[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float a = v[8 * g + i], b = v[8 * g1 + i];
+        const float got = __shfl_xor_sync(0xffffffffu, half == 0 ? b : a, 16);
+        y[i] = half == 0 ? Epi::pair(a, got) : Epi::pair(got, b);
+      }
+      if (row < p.M && n < p.n_live && 8 * mine < p.width && (half == 0 || g1 > g))
+        st_global_v4_f32(reinterpret_cast<float *>(epi.s.ptr + row * epi.s.pitch + 2 * n),
+                         make_float4(__uint_as_float(pack_bf16x2(y[0], y[1])),
+                                     __uint_as_float(pack_bf16x2(y[2], y[3])),
+                                     __uint_as_float(pack_bf16x2(y[4], y[5])),
+                                     __uint_as_float(pack_bf16x2(y[6], y[7]))));
     }
   }
   __syncthreads();

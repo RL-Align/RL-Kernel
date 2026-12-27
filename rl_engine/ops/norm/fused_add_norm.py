@@ -89,9 +89,7 @@ def weightless_norm(x: Tensor, *, eps: float) -> Tensor:
     return (xf * (shape_invariant_meansq(xf) + float(eps)).pow(-0.5).unsqueeze(-1)).to(x.dtype)
 
 
-def embed_norms(
-    table: Tensor, ids: Tensor, weight: Tensor, *, eps: float
-) -> tuple[Tensor, Tensor]:
+def embed_norms(table: Tensor, ids: Tensor, weight: Tensor, *, eps: float) -> tuple[Tensor, Tensor]:
     """``residual = weightless_norm(table[ids])`` and ``centered_norm(residual, weight)`` in one
     SM100 kernel. An id outside the table gives a NaN row."""
     from rl_engine.backends.extension import _C
@@ -101,13 +99,20 @@ def embed_norms(
 
 
 def last_norms(
-    hidden: Tensor, residual: Tensor, post_weight: Tensor, weight: Tensor, *, post_eps: float, eps: float
+    hidden: Tensor,
+    residual: Tensor,
+    post_weight: Tensor,
+    weight: Tensor,
+    *,
+    post_eps: float,
+    eps: float,
 ) -> Tensor:
-    """``final_norm(post_norm_residual(hidden, residual, post_weight), weight)`` in one SM100 kernel."""
+    """``final_norm(post_norm_residual(hidden, residual, post_weight), weight)`` in one kernel."""
     from rl_engine.backends.extension import _C
 
     hidden, residual = hidden.contiguous(), residual.contiguous()
-    return _C.muse_boundary_norms_sm100(hidden, None, residual, post_weight, weight, post_eps, eps)[0]
+    out = _C.muse_boundary_norms_sm100(hidden, None, residual, post_weight, weight, post_eps, eps)
+    return out[0]
 
 
 @cache
@@ -130,7 +135,7 @@ def boundary_kernel_matches(device: torch.device, width: int, eps: float, post_e
         return torch.stack([shape_invariant_meansq(x.float()) for x in xs], dim=1)
 
     w1, w2 = rows(2).mul(1e-3).unbind()
-    pairs = []
+    pairs: list[tuple[Tensor, Tensor]] = []
     for n in (1, 511):
         x, residual = rows(n), rows(n)
         ids = torch.randperm(n, generator=rng, device=device)

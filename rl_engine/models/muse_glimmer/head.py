@@ -88,7 +88,8 @@ class MuseHead:
 
     def sampled_logprob(self, sample: SoftcapSample, target_ids: Tensor, **flags: Any) -> Any:
         """``selected_logprob`` of the rows ``sample`` was made from, bit for bit. ``flags``
-        (``flag``, ``flag_bit``): report bad ids on the device instead (``softcap_sampled_logp``)."""
+        (``flag``, ``flag_bit``): report bad ids on the device instead (``softcap_sampled_logp``).
+        """
         from rl_engine.backends.cuda.logprob.softcap_linear_logp import softcap_sampled_logp
 
         return softcap_sampled_logp(sample, target_ids, **flags)
