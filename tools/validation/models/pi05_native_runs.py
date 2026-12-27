@@ -266,10 +266,6 @@ def tower_name(tokens: int) -> str:
 
 @contextmanager
 def tap_rlinf(model: rl.Pi0RL, tap: Tap) -> Iterator[None]:
-    """The vision attention is one kernel, so it runs on PyTorch's path for training instead.
-
-    Both paths have equal bits for one image, not for more.
-    """
     outputs = {
         "img.stem": "patch_projection",
         "img.encoder.norm": "vision_norm",
@@ -281,13 +277,14 @@ def tap_rlinf(model: rl.Pi0RL, tap: Tap) -> Iterator[None]:
     outputs |= {name: name for name in value_layers}
     inputs = {
         "img.encoder.norm": "vision_residual",
-        "llm.layers.0.pre_attention_norms.0": "prefix_residual",
-        "llm.layers.0.pre_attention_norms.1": "expert_residual",
+        "llm.layers.0.pre_attention_norms.0": "prefix_input",
+        "llm.layers.0.pre_attention_norms.1": "expert_input",
         "value_head": "value_pooling",
     }
     for index in range(len(model.img.encoder.layers)):
         layer = f"img.encoder.layers.{index}"
-        inputs |= {layer: "vision_residual", f"{layer}.norm2": "vision_residual"}
+        inputs[layer] = "vision_residual" if index else "patch_embedding"
+        inputs[f"{layer}.norm2"] = "vision_residual"
         outputs |= {
             f"{layer}.norm1": "vision_norm",
             f"{layer}.dropout1": "vision_o_proj",
@@ -354,7 +351,6 @@ def tap_rlinf(model: rl.Pi0RL, tap: Tap) -> Iterator[None]:
             rlinf_model, "posemb_sincos", partial(tap_features, tap, rlinf_model.posemb_sincos)
         ),
         patch.object(torch.nn.functional, "scaled_dot_product_attention", tap_attention),
-        patch.object(torch.backends.mha, "_is_fastpath_enabled", False),
     ):
         yield
 
@@ -372,7 +368,8 @@ def tap_engine(model: engine_model.Pi05ForActionPrediction, tap: Tap) -> Iterato
     inputs = {f"{vision}.post_layernorm": "vision_residual", f"{prefix}.norm": "prefix_residual"}
     for index in range(len(model.get_submodule(f"{vision}.encoder.layers"))):
         layer = f"{vision}.encoder.layers.{index}"
-        inputs |= {layer: "vision_residual", f"{layer}.layer_norm2": "vision_residual"}
+        inputs[layer] = "vision_residual" if index else "patch_embedding"
+        inputs[f"{layer}.layer_norm2"] = "vision_residual"
         outputs |= {
             f"{layer}.layer_norm1": "vision_norm",
             f"{layer}.self_attn.out_proj": "vision_o_proj",
@@ -395,10 +392,10 @@ def tap_engine(model: engine_model.Pi05ForActionPrediction, tap: Tap) -> Iterato
             inputs[f"{layer}.mlp.down_proj"] = f"{tower}_gated_gelu"
             for name in ("gate_proj", "up_proj", "down_proj"):
                 outputs[f"{layer}.mlp.{name}"] = f"{tower}_{name}"
-            if tower == "prefix" or not index:
-                inputs[f"{layer}.input_layernorm"] = f"{tower}_residual"
             if tower == "prefix":
+                inputs[f"{layer}.input_layernorm"] = "prefix_residual"
                 inputs[f"{layer}.post_attention_layernorm"] = "prefix_residual"
+        inputs[f"{path}.layers.0.input_layernorm"] = f"{tower}_input"
         for norm in norms:
             outputs[norm] = f"{tower}_norm"
             if tower == "expert":
@@ -444,7 +441,7 @@ def relative_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
 def compare_operators(models: Mapping[str, Any], step: int) -> dict[str, dict[str, list]]:
     """Every operator of the other arms on the inputs that it has in RLinf, for one prediction.
 
-    ``only_rounding`` counts the outputs that are equal once they have the dtype of RLinf's. An
+    ``only_rounding`` counts the different outputs that are equal in the dtype of RLinf's. An
     operator of the denoising loop has one entry for each step.
     """
     recorded: dict[str, list[torch.Tensor]] = defaultdict(list)
@@ -488,7 +485,9 @@ def compare_operators(models: Mapping[str, Any], step: int) -> dict[str, dict[st
                 result[operator].append(entry)
         return result
 
-    run_tapped("rlinf", store)
+    # Without PyTorch's fused vision attention, which has the same bits for one image.
+    with patch.object(torch.backends.mha, "_is_fastpath_enabled", False):
+        run_tapped("rlinf", store)
     return {name: measure_operator_errors(name) for name in ARMS if name != "rlinf"}
 
 
