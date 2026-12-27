@@ -34,10 +34,15 @@ from rl_engine.integrations.orchestrators.areal.install import (
     assert_installation_ready,
     install_from_config,
 )
+from rl_engine.runtime.groups import OperatorGroup
 
 _MISSING = object()
 
+#: mbridge extra arguments ``configure`` may set, restored when startup fails.
+_MANAGED_BRIDGE_ARGS = ("sequence_parallel", "apply_rope_fusion")
+
 _LOGP_HOOK_ID = "rl_engine.integrations.orchestrators.areal.backend:ChunkedLMHeadAdapter"
+_LM_HEAD_BACKEND_ID = "rlkernel.det_gemm.lm_head.v1"
 
 
 def _chunked_output_type() -> type[Any]:
@@ -103,8 +108,13 @@ class ArealLogpRequest:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
+def _group_plan(integration: Any) -> Any:
+    """The integration's group plan, or None when it routes by module."""
+    return getattr(getattr(integration, "plan", None), "group_plan", None)
+
+
 def _native_unavailable(*_args: Any, **_kwargs: Any) -> Any:
-    raise RuntimeError("strict AReaL LM-head logp route has no native fallback")
+    raise RuntimeError("RL-Kernel AReaL LM-head logp route has no native fallback")
 
 
 def _unwrap_model(model: Any) -> Any:
@@ -239,41 +249,78 @@ def _positive_int(value: Any, name: str) -> int:
     return value
 
 
-def _configure_strict_engine(engine: Any, tf_config: Any) -> Any:
+def set_rope_fusion(engine: Any, tf_config: Any, enabled: bool) -> Any:
+    """Build the model with or without Transformer Engine's fused RoPE.
+
+    mbridge rebuilds its config from the extra arguments, so the choice goes there
+    too; otherwise the model would be built from a config that never saw it.
+    """
+    bridge = getattr(engine, "bridge", None)
+    set_extra_args = getattr(bridge, "set_extra_args", None)
+    if callable(set_extra_args):
+        set_extra_args(apply_rope_fusion=enabled)
+        tf_config = getattr(bridge, "config", tf_config)
+    if bool(getattr(tf_config, "apply_rope_fusion", False)) != enabled:
+        tf_config.apply_rope_fusion = enabled
+    if hasattr(engine, "tf_config"):
+        engine.tf_config = tf_config
+    return tf_config
+
+
+def _configure_engine(engine: Any, tf_config: Any, config: ArealConfig) -> Any:
+    """Refuse what the enabled groups cannot run on, and set what they need.
+
+    Strict enables every group, so it has every requirement. Relaxed has the ones of
+    its groups: G4 replaces the LM head; G2 to G5 replace modules whose sequence
+    parallel path they do not implement; G1 replaces the unfused RoPE.
+    """
+    who = f"{config.mode} RL-Kernel AReaL backend"
     engine_cfg = getattr(engine, "config", None)
     mcore_cfg = _resolve_mcore_config(engine, engine_cfg)
     parallel_strategy = _resolve_parallel_strategy(engine, engine_cfg)
 
     if bool(getattr(engine_cfg, "is_critic", False)):
-        raise RuntimeError("strict RL-Kernel AReaL backend does not support critic models")
+        raise RuntimeError(f"{who} does not support critic models")
     if bool(getattr(engine, "enable_tree_training", False)) or bool(
         getattr(engine_cfg, "enable_tree_training", False)
     ):
-        raise RuntimeError("strict RL-Kernel AReaL backend does not support tree training")
-    if not bool(getattr(mcore_cfg, "enable_chunked_logits", False)):
-        raise RuntimeError("strict RL-Kernel AReaL backend requires enable_chunked_logits=True")
-
-    raw_chunk_size = getattr(mcore_cfg, "lm_head_loss_chunk_size", 0)
-    if isinstance(raw_chunk_size, bool) or int(raw_chunk_size or 0) <= 0:
-        raise RuntimeError("strict RL-Kernel AReaL backend requires lm_head_loss_chunk_size > 0")
-    if bool(getattr(mcore_cfg, "entropy_requires_grad", False)):
-        raise RuntimeError(
-            "strict RL-Kernel AReaL backend does not support entropy_requires_grad=True"
-        )
+        raise RuntimeError(f"{who} does not support tree training")
+    if config.replaces_lm_head:
+        if not bool(getattr(mcore_cfg, "enable_chunked_logits", False)):
+            raise RuntimeError(f"{who} requires enable_chunked_logits=True")
+        raw_chunk_size = getattr(mcore_cfg, "lm_head_loss_chunk_size", 0)
+        if isinstance(raw_chunk_size, bool) or int(raw_chunk_size or 0) <= 0:
+            raise RuntimeError(f"{who} requires lm_head_loss_chunk_size > 0")
+        if bool(getattr(mcore_cfg, "entropy_requires_grad", False)):
+            raise RuntimeError(f"{who} does not support entropy_requires_grad=True")
+        if bool(getattr(mcore_cfg, "enable_fp32_lm_head", False)):
+            raise RuntimeError(f"{who} requires BF16 LM head (enable_fp32_lm_head=False)")
     if bool(getattr(mcore_cfg, "enable_mtp", False)) or bool(
         getattr(mcore_cfg, "enable_mtp_training", False)
     ):
-        raise RuntimeError("strict RL-Kernel AReaL backend does not support MTP")
-    if bool(getattr(mcore_cfg, "enable_fp32_lm_head", False)):
-        raise RuntimeError(
-            "strict RL-Kernel AReaL backend requires BF16 LM head (enable_fp32_lm_head=False)"
-        )
+        raise RuntimeError(f"{who} does not support MTP")
     if _resolve_pp_size(parallel_strategy, tf_config) > 1:
-        raise RuntimeError(
-            "strict RL-Kernel AReaL backend does not support pipeline parallelism (PP > 1)"
-        )
+        raise RuntimeError(f"{who} does not support pipeline parallelism (PP > 1)")
 
-    tp_size = _resolve_tp_size(parallel_strategy, tf_config)
+    effective_tf = tf_config
+    if any(
+        config.group_enabled(group)
+        for group in (OperatorGroup.G2, OperatorGroup.G3, OperatorGroup.G4, OperatorGroup.G5)
+    ):
+        effective_tf = _disable_sequence_parallel(
+            engine, tf_config, mcore_cfg, _resolve_tp_size(parallel_strategy, tf_config), who
+        )
+    if config.native_rope_fusion:
+        effective_tf = set_rope_fusion(engine, effective_tf, True)
+    elif config.plan.uses_group_routing and config.group_enabled(OperatorGroup.G1):
+        if bool(getattr(effective_tf, "apply_rope_fusion", False)):
+            effective_tf = set_rope_fusion(engine, effective_tf, False)
+    return effective_tf
+
+
+def _disable_sequence_parallel(
+    engine: Any, tf_config: Any, mcore_cfg: Any, tp_size: int, who: str
+) -> Any:
     bridge_cls = getattr(engine, "bridge_cls", None)
     if bridge_cls is None:
         bridge_cls = getattr(mcore_cfg, "bridge_type", None)
@@ -281,9 +328,7 @@ def _configure_strict_engine(engine: Any, tf_config: Any) -> Any:
         bridge_cls = "mbridge"
 
     if bridge_cls == "megatron-bridge" and tp_size > 1:
-        raise RuntimeError(
-            "strict RL-Kernel AReaL backend does not support megatron-bridge with TP > 1"
-        )
+        raise RuntimeError(f"{who} does not support megatron-bridge with TP > 1")
     effective_tf = tf_config
     if bridge_cls == "mbridge":
         bridge = getattr(engine, "bridge", None)
@@ -293,7 +338,7 @@ def _configure_strict_engine(engine: Any, tf_config: Any) -> Any:
             effective_tf = getattr(bridge, "config", tf_config)
 
     if bool(getattr(effective_tf, "sequence_parallel", False)):
-        raise RuntimeError("strict RL-Kernel AReaL backend does not support sequence_parallel=True")
+        raise RuntimeError(f"{who} does not support sequence_parallel=True")
     if hasattr(engine, "tf_config"):
         engine.tf_config = effective_tf
     return effective_tf
@@ -341,6 +386,7 @@ class _ChunkedLogpSettings:
     tp_world: int
     partition: _ArealVocabPartition
     token_layout: _ArealTokenLayout
+    deterministic_collectives: bool = True
 
 
 def _project_chunk(
@@ -352,7 +398,9 @@ def _project_chunk(
     *,
     with_entropy: bool,
 ) -> tuple[torch.Tensor, ArealLogpRequest]:
-    raw_logits = strict_tp_lm_head_logits(hidden, weight, bias, settings.tp_group)
+    # G4 without G5 keeps the native TP reduction of the hidden gradient.
+    collectives = {} if settings.deterministic_collectives else {"deterministic_collectives": False}
+    raw_logits = strict_tp_lm_head_logits(hidden, weight, bias, settings.tp_group, **collectives)
     temperature = settings.temperature
     logits = (
         raw_logits if temperature == 1.0 else (raw_logits.float() / temperature).to(torch.bfloat16)
@@ -400,6 +448,7 @@ class _ChunkedStrictLogpFn(torch.autograd.Function):
         logprobs, entropy, *telemetry = outputs
         ctx.save_for_backward(hidden, weight, bias, labels)
         ctx.settings = settings
+        ctx.grouped = _group_plan(integration) is not None
         ctx.mark_non_differentiable(entropy, *telemetry)
         ctx.set_materialize_grads(False)
 
@@ -416,6 +465,8 @@ class _ChunkedStrictLogpFn(torch.autograd.Function):
                 settings,
                 with_entropy=True,
             )
+            if ctx.grouped:
+                integration.record_group_execution(OperatorGroup.G4, "lm_head", _LM_HEAD_BACKEND_ID)
             result = integration.execute("logp", _native_unavailable, request)
             if not isinstance(result.entropy, torch.Tensor):
                 raise RuntimeError("strict AReaL logp operator did not return entropy")
@@ -607,7 +658,11 @@ class ChunkedLMHeadAdapter:
         if invalid.any().item():
             raise ValueError(f"labels must be -100 or in [0, {real_vocab_size})")
 
+        group_plan = _group_plan(self._integration)
         settings = _ChunkedLogpSettings(
+            deterministic_collectives=(
+                group_plan is None or OperatorGroup.G5 in group_plan.enabled_groups
+            ),
             chunk_size=chunk_len_limit,
             temperature=temp_value,
             tp_group=tp_group,
@@ -644,7 +699,7 @@ class AReaLNumericsBackend:
         self._weight_shape: tuple[int, ...] | None = None
         self._prepared_install: Any = None
         self._startup_state: list[tuple[Any, dict[str, Any]]] = []
-        self._startup_bridge_args: tuple[dict[str, Any], Any] | None = None
+        self._startup_bridge_args: tuple[dict[str, Any], dict[str, Any]] | None = None
 
     def configure(self, engine: Any, tf_config: Any) -> Any:
         if self._prepared_install is not None:
@@ -655,13 +710,13 @@ class AReaLNumericsBackend:
         self._integration = None
 
         try:
-            if self._config.mode == "strict":
+            if self._config.installs_kernels:
                 bridge = getattr(engine, "bridge", None)
                 extra_args = getattr(bridge, "extra_args", None)
                 if isinstance(extra_args, dict):
                     self._startup_bridge_args = (
                         extra_args,
-                        extra_args.get("sequence_parallel", _MISSING),
+                        {name: extra_args.get(name, _MISSING) for name in _MANAGED_BRIDGE_ARGS},
                     )
                 objects = (bridge, tf_config, getattr(bridge, "config", None))
                 seen: set[int] = set()
@@ -673,7 +728,7 @@ class AReaLNumericsBackend:
                 engine_had_tf = hasattr(engine, "tf_config")
                 engine_tf = getattr(engine, "tf_config", None)
                 try:
-                    tf_config = _configure_strict_engine(engine, tf_config)
+                    tf_config = _configure_engine(engine, tf_config, self._config)
                 finally:
                     self._startup_state = [
                         (
@@ -693,14 +748,14 @@ class AReaLNumericsBackend:
             if not self._config.enabled:
                 return tf_config
 
-            if self._config.provider_strict:
+            if self._config.installs_kernels:
                 self._prepared_install = prepare_megatron_install()
             with self._startup_phase():
                 self._integration = install_from_config(
                     self._config,
                     args=tf_config,
                     patch_logp_output_layer=False,
-                    assert_logp_hook=not self._config.provider_strict,
+                    assert_logp_hook=not self._config.installs_kernels,
                 )
         except BaseException:
             self._abort_startup()
@@ -719,11 +774,12 @@ class AReaLNumericsBackend:
                 prepared.abort()
         finally:
             if self._startup_bridge_args is not None:
-                extra_args, sequence_parallel = self._startup_bridge_args
-                if sequence_parallel is _MISSING:
-                    extra_args.pop("sequence_parallel", None)
-                else:
-                    extra_args["sequence_parallel"] = sequence_parallel
+                extra_args, originals = self._startup_bridge_args
+                for name, value in originals.items():
+                    if value is _MISSING:
+                        extra_args.pop(name, None)
+                    else:
+                        extra_args[name] = value
                 self._startup_bridge_args = None
             for obj, state in reversed(self._startup_state):
                 for key, value in state.items():
@@ -748,7 +804,7 @@ class AReaLNumericsBackend:
             raise
 
     def _on_model_built(self, engine: Any, models: Sequence[Any]) -> None:
-        if self._config.mode != "strict":
+        if not self._config.replaces_lm_head:
             self._built_checked = True
             return None
 
@@ -795,7 +851,7 @@ class AReaLNumericsBackend:
         self, engine: Any, default_fn: Callable[..., Any], transaction: Any
     ) -> ChunkedLMHeadAdapter | None:
         del default_fn
-        if self._config.mode != "strict":
+        if not self._config.replaces_lm_head:
             return None
         if self._integration is None:
             raise RuntimeError(
@@ -856,6 +912,8 @@ class AReaLNumericsBackend:
             self._integration.record_installed_hook(
                 "logp", _LOGP_HOOK_ID, on_rollback=transaction.on_rollback
             )
+        # The adapter projects the LM head itself instead of patching Megatron's.
+        self._integration.record_group_hook(OperatorGroup.G4, "lm_head", _LOGP_HOOK_ID)
         assert_installation_ready(self._config, self._integration)
 
         effective_real = real_vocab_size if real_vocab_size is not None else padded_vocab_size

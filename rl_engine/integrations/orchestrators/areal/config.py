@@ -13,27 +13,40 @@ consistency machinery of :mod:`rl_engine.runtime.consistency`: strict enables
 every operator group the model defines, while observe keeps every group native
 and exports its own mode (``RL_KERNEL_MODE=observe``) so the policy layer
 treats the run as diagnostics-enabled (``report_only=True``) instead of off.
-``relaxed`` exists in the consistency module but needs a preset or per-group
-overrides, which this adapter's mapping does not expose yet, so it is rejected
-rather than approximated.
+
+``relaxed`` switches the operator groups G1-G5 of :mod:`rl_engine.runtime.groups`
+one by one, the same way on both sides. It needs a named group preset or an
+explicit group list, and resolves to a group plan; the other modes keep the
+module plan (attention, ffn, logp) of the consistency selection. The
+``strict-groups`` variant runs strict through the same group plan, which also
+aligns RoPE on CUDA.
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
 
 from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
 from rl_engine.runtime.consistency import ConsistencyMode, ConsistencySelection, resolve_consistency
+from rl_engine.runtime.groups import OperatorGroup
 from rl_engine.runtime.plan import IntegrationPlan
+from rl_engine.runtime.policy import RLKernelMode
 
 NUMERICS_BACKEND_NAME = "rl_kernel"
 
 MODE_FIELD = "rl_kernel_areal_mode"
 VARIANT_FIELD = "rl_kernel_areal_variant"
-VARIANTS = ("default", "strict-no-attention")
+VARIANTS = ("default", "strict-no-attention", "strict-groups")
 MODE_ENV = "RL_KERNEL_AREAL_MODE"
+#: What a relaxed run enables: a preset of ``rl_engine.runtime.groups`` by name, or a
+#: comma-separated list of groups. Exactly one of them, and only for relaxed.
+PRESET_FIELD = "rl_kernel_areal_preset"
+GROUPS_FIELD = "rl_kernel_areal_groups"
+#: Relaxed with G1 native: let Megatron use Transformer Engine's fused RoPE.
+NATIVE_ROPE_FUSION_FIELD = "rl_kernel_areal_native_rope_fusion"
 READBACK_FIELD = "rl_kernel_readback_dir"
 READBACK_ENV = "RL_KERNEL_READBACK_DIR"
 
@@ -51,10 +64,17 @@ REAL_VOCAB_ENV = "RL_KERNEL_VLLM_REAL_VOCAB_SIZE"
 PADDED_VOCAB_ENV = "RL_KERNEL_VLLM_PADDED_VOCAB_SIZE"
 
 #: The modes this adapter exposes: ``off`` installs nothing, ``observe``
-#: installs pass-through hooks that change no arithmetic, and ``strict``
-#: installs every operator group the model defines.
+#: installs pass-through hooks that change no arithmetic, ``strict`` installs
+#: every operator group the model defines, and ``relaxed`` installs the groups
+#: of a preset or group list and keeps the others native.
 MODES = tuple(
-    mode.value for mode in (ConsistencyMode.OFF, ConsistencyMode.OBSERVE, ConsistencyMode.STRICT)
+    mode.value
+    for mode in (
+        ConsistencyMode.OFF,
+        ConsistencyMode.OBSERVE,
+        ConsistencyMode.STRICT,
+        ConsistencyMode.RELAXED,
+    )
 )
 
 
@@ -62,11 +82,6 @@ def _resolve_mode(value: Any, *, source: str) -> str:
     text = str(value).strip().lower()
     if text in MODES:
         return text
-    if text == "relaxed":
-        raise ValueError(
-            f"{source}: relaxed mode needs a preset or per-group overrides, which this "
-            "adapter does not expose yet; only off, observe and strict exist today"
-        )
     raise ValueError(f"{source} must be one of {', '.join(MODES)}; got {text!r}")
 
 
@@ -85,6 +100,16 @@ def _resolve_readback_dir(value: Any) -> str | None:
     if not os.path.isabs(text):
         raise ValueError(f"{READBACK_FIELD} must be an absolute path, got {text!r}")
     return text
+
+
+def _resolve_groups(value: Any) -> tuple[str, ...] | None:
+    """Group names in canonical order, from ``"G1,G3"`` or a sequence of names."""
+    if value is None:
+        return None
+    if not isinstance(value, (str, Iterable)):
+        raise ValueError(f"{GROUPS_FIELD} must be a list of groups, got {value!r}")
+    names = value.split(",") if isinstance(value, str) else list(value)
+    return tuple(sorted({OperatorGroup.parse(name).value for name in names}))
 
 
 def _resolve_positive_int(value: Any, *, source: str) -> int | None:
@@ -152,6 +177,9 @@ class ArealConfig:
     canonical_vocab_size: int | None = None
     real_vocab_size: int | None = None
     variant: str = "default"
+    preset: str | None = None
+    groups: tuple[str, ...] | None = None
+    native_rope_fusion: bool = False
 
     def __post_init__(self) -> None:
         """Resolve the selection once so ``mode`` and ``selection`` cannot disagree."""
@@ -159,6 +187,14 @@ class ArealConfig:
             raise ValueError(f"{VARIANT_FIELD} must be one of {', '.join(VARIANTS)}")
         if self.variant != "default" and self.mode != "strict":
             raise ValueError(f"{self.variant} requires mode=strict")
+        if self.mode == ConsistencyMode.RELAXED.value:
+            self._check_relaxed()
+            return
+        if self.preset is not None or self.groups is not None or self.native_rope_fusion:
+            raise ValueError(
+                f"{PRESET_FIELD}, {GROUPS_FIELD} and {NATIVE_ROPE_FUSION_FIELD} "
+                "require mode=relaxed"
+            )
         resolved = self.selection if self.selection is not None else resolve_consistency(self.mode)
         if resolved.mode.value != self.mode:
             raise ValueError(
@@ -171,6 +207,24 @@ class ArealConfig:
             # a readback directory into RL_KERNEL_READBACK_DIR.
             object.__setattr__(self, "readback_dir", None)
 
+    def _check_relaxed(self) -> None:
+        if (self.preset is None) == (self.groups is None):
+            raise ValueError(
+                f"{MODE_FIELD}=relaxed needs exactly one of {PRESET_FIELD} and {GROUPS_FIELD}"
+            )
+        if self.selection is not None:
+            # The module selection (attention, ffn, logp) cannot name G1-G5.
+            raise ValueError(f"{MODE_FIELD}=relaxed is selected by group, not by module")
+        object.__setattr__(self, "groups", _resolve_groups(self.groups))
+        # Unknown presets, empty or complete selections and G5 without G2 fail here.
+        plan = self.plan
+        if self.native_rope_fusion and plan.group_enabled(OperatorGroup.G1):
+            raise ValueError(f"{NATIVE_ROPE_FUSION_FIELD} needs G1 native: the aligned RoPE is G1")
+
+    @property
+    def _relaxed(self) -> bool:
+        return self.mode == ConsistencyMode.RELAXED.value
+
     @property
     def _consistency(self) -> ConsistencySelection:
         """The resolved selection; ``__post_init__`` guarantees it is set."""
@@ -180,6 +234,12 @@ class ArealConfig:
     @property
     def plan(self) -> IntegrationPlan:
         """The integration plan the selected consistency mode resolves to."""
+        if self._relaxed:
+            return IntegrationPlan.from_mode(
+                RLKernelMode.RELAXED, preset=self.preset, groups_override=self.groups
+            )
+        if self.variant == "strict-groups":
+            return IntegrationPlan.from_mode(RLKernelMode.STRICT)
         base = self._consistency.integration_plan()
         if self.variant == "strict-no-attention":
             cases = {module: case.case_id for module, case in base.cases.items()}
@@ -190,7 +250,41 @@ class ArealConfig:
     @property
     def enabled(self) -> bool:
         """Whether this configuration installs anything (``off`` does not)."""
-        return self._consistency.mode is not ConsistencyMode.OFF
+        return self.mode != ConsistencyMode.OFF.value
+
+    @property
+    def installs_kernels(self) -> bool:
+        """Whether any group runs RL-Kernel (``off`` and ``observe`` run none)."""
+        return self._relaxed or self.provider_strict
+
+    def group_enabled(self, group: OperatorGroup) -> bool:
+        """Whether ``group`` runs RL-Kernel; a module plan maps G2, G3 and G4 to its cases."""
+        plan = self.plan
+        if plan.uses_group_routing:
+            return plan.group_enabled(group)
+        if not self.provider_strict:
+            return False
+        module = {
+            OperatorGroup.G2: "ffn",
+            OperatorGroup.G3: "attention",
+            OperatorGroup.G4: "logp",
+        }.get(group)
+        return module is None or plan.cases[module].case_id == "R/R"
+
+    @property
+    def replaces_lm_head(self) -> bool:
+        """Whether the training LM head and selected logp are RL-Kernel's (G4)."""
+        return self.group_enabled(OperatorGroup.G4)
+
+    @property
+    def deterministic_collectives(self) -> bool:
+        """Whether TP reductions use RL-Kernel's fixed tree (G5)."""
+        return self.group_enabled(OperatorGroup.G5)
+
+    @property
+    def requires_canonical_layout(self) -> bool:
+        """Whether both sides must share one reduction tree and one padded vocabulary."""
+        return self.provider_strict or self.replaces_lm_head or self.deterministic_collectives
 
     @property
     def policy_mode(self) -> str:
@@ -202,12 +296,18 @@ class ArealConfig:
         ``off`` exports ``off`` so the policy layer never falls back to its
         absent-variable ``strict`` default.
         """
+        if self._relaxed:
+            return RLKernelMode.RELAXED.value
         return self._consistency.runtime_mode.value
 
     @property
     def consistency_environment(self) -> str | None:
-        """The ``RL_KERNEL_CONSISTENCY`` payload of the selection."""
-        if self.variant != "default":
+        """The ``RL_KERNEL_CONSISTENCY`` payload of the selection.
+
+        A group plan travels as ``RL_KERNEL_GROUPS*`` instead: the payload names
+        modules and would contradict it.
+        """
+        if self.variant != "default" or self._relaxed:
             return None
         return self._consistency.to_environment_value()
 
@@ -221,7 +321,7 @@ class ArealConfig:
         never consults ``RL_KERNEL_MODE``, so a stale ``VIME_RL_KERNEL_STRICT``
         from an earlier strict export must not survive into a non-strict run.
         """
-        return self._consistency.fail_on_fallback
+        return not self._relaxed and self._consistency.fail_on_fallback
 
     def to_numerics_options(self) -> dict[str, Any]:
         """The mapping ``from_mapping`` reads back to this configuration.
@@ -234,6 +334,9 @@ class ArealConfig:
         if self.variant != "default":
             options[VARIANT_FIELD] = self.variant
         for field, value in (
+            (PRESET_FIELD, self.preset),
+            (GROUPS_FIELD, None if self.groups is None else ",".join(self.groups)),
+            (NATIVE_ROPE_FUSION_FIELD, self.native_rope_fusion or None),
             (READBACK_FIELD, self.readback_dir),
             (CANONICAL_TP_FIELD, self.canonical_tp),
             (CANONICAL_VOCAB_FIELD, self.canonical_vocab_size),
@@ -280,16 +383,35 @@ class ArealConfig:
                 f"execution evidence written under {READBACK_FIELD}; set an absolute "
                 "directory or use mode=off"
             )
+        if mode == "relaxed" and readback_dir is None:
+            raise ValueError(
+                f"{MODE_FIELD}=relaxed records which groups ran and which fell back; set "
+                f"{READBACK_FIELD} to an absolute directory"
+            )
 
-        # The canonical layout is a strict concept: observe and off install no
-        # strict kernel, so a stale shell value must not travel with them. ``strict``
-        # reads both channels -- the launcher's JSON field first, the environment for
-        # a hand-started worker -- and the two are one value by construction (the
-        # launcher derives it once and writes it to both).
+        selected: dict[str, Any] = {}
+        for name, field in (("preset", PRESET_FIELD), ("groups", GROUPS_FIELD)):
+            value = None if mapping is None else mapping.get(field)
+            if value is not None:
+                selected[name] = value
+        fusion = None if mapping is None else mapping.get(NATIVE_ROPE_FUSION_FIELD)
+        if fusion is not None:
+            if not isinstance(fusion, bool):
+                raise ValueError(f"{NATIVE_ROPE_FUSION_FIELD} must be a boolean, got {fusion!r}")
+            selected["native_rope_fusion"] = fusion
+        # Resolve the groups before reading the layout they decide.
+        layout = cls(mode=mode, variant=variant, **selected).requires_canonical_layout
+
+        # The canonical layout belongs to the kernels that reduce (strict, or relaxed
+        # with G4 or G5): the other configurations install none of them, so a stale
+        # shell value must not travel with them. This reads both channels -- the
+        # launcher's JSON field first, the environment for a hand-started worker --
+        # and the two are one value by construction (the launcher derives it once and
+        # writes it to both).
         canonical_tp: int | None = None
         canonical_vocab_size: int | None = None
         real_vocab_size: int | None = None
-        if mode == "strict":
+        if layout:
             canonical_tp, canonical_vocab_size, real_vocab_size = (
                 _resolve_positive_int(_field_or_environment(mapping, field, variable), source=field)
                 for field, variable in (
@@ -307,17 +429,21 @@ class ArealConfig:
             canonical_tp=canonical_tp,
             canonical_vocab_size=canonical_vocab_size,
             real_vocab_size=real_vocab_size,
+            **selected,
         )
 
 
 __all__ = [
     "CANONICAL_TP_FIELD",
     "CANONICAL_VOCAB_FIELD",
+    "GROUPS_FIELD",
     "MODE_ENV",
     "MODE_FIELD",
     "MODES",
+    "NATIVE_ROPE_FUSION_FIELD",
     "NUMERICS_BACKEND_NAME",
     "PADDED_VOCAB_ENV",
+    "PRESET_FIELD",
     "READBACK_ENV",
     "READBACK_FIELD",
     "REAL_VOCAB_ENV",
