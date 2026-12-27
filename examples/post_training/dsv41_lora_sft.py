@@ -222,8 +222,14 @@ def keep_samples(samples: list[dict], max_len: int) -> list[dict]:
 
     A one-token sequence has no target at all, and ``Dsv41Batch.from_lens([1], [1], ...)``
     marks it as decode, which the attention backward rejects (it needs full prefill).
+    A prompt-only row (or an empty response) has a loss mask with no supervised position,
+    so it carries no next-token target either and must not count as a usable sample.
     """
-    return [s for s in samples if 2 <= s["ids"].numel() <= max_len]
+    return [
+        s
+        for s in samples
+        if 2 <= s["ids"].numel() <= max_len and bool(target_mask(s["mask"]).any())
+    ]
 
 
 def check_batch_plan(n_samples: int, global_batch: int, world: int) -> int:

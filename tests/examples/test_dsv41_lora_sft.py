@@ -83,8 +83,19 @@ def test_synthetic_rows_are_deterministic_and_supervisable():
 
 
 def test_keep_samples_drops_sequences_without_a_target():
-    samples = [{"ids": torch.zeros(n, dtype=torch.long)} for n in (1, 2, 5, 9)]
-    assert [int(s["ids"].numel()) for s in keep_samples(samples, 8)] == [2, 5]
+    def row(n, mask_positions):
+        mask = torch.zeros(n, dtype=torch.bool)
+        for i in mask_positions:
+            mask[i] = True
+        return {"ids": torch.zeros(n, dtype=torch.long), "mask": mask}
+
+    samples = [
+        row(1, [0]),  # one token: no target at all
+        row(2, [1]),  # supervised next-token target -> kept
+        row(5, []),  # prompt-only: the mask is all False -> dropped
+        row(9, [8]),  # over max_len -> dropped
+    ]
+    assert [int(s["ids"].numel()) for s in keep_samples(samples, 8)] == [2]
 
 
 def test_check_batch_plan_rejects_configurations_that_do_not_train():
