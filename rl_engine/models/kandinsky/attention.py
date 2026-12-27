@@ -204,18 +204,24 @@ class KandinskyAttention(nn.Module):
 
 
 def self_attention_residual(
-    x: Tensor, params: ModulationParams, attention: KandinskyAttention, table: Tensor
+    x: Tensor,
+    params: ModulationParams,
+    attention: KandinskyAttention,
+    table: Tensor,
+    *,
+    mask: Tensor | None = None,
 ) -> Tensor:
     """Normalize and modulate ``x``, and add the gated self-attention to it, as a new tensor.
 
     ``params`` is ``modulation.video.self_attention`` or ``modulation.audio.self_attention`` of
-    row 12, and ``table`` the rotary table of the same stream. All inputs are checked before the
-    attention runs.
+    row 12, and ``table`` the rotary table of the same stream. ``mask`` is the key mask of the
+    attention, for padded text. All inputs are checked before the attention runs.
     """
     _require(isinstance(table, Tensor), f"table must be a tensor, got {_describe(table)}")
     hidden = modulated_norm(x, params)
     _require_per_sample(params.gate, "gate", x)
-    return apply_gate_sum(x, attention(hidden, query_rope=table, key_rope=table), params.gate)
+    out = attention(hidden, query_rope=table, key_rope=table, mask=mask)
+    return apply_gate_sum(x, out, params.gate)
 
 
 @contextmanager
