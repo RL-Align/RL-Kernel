@@ -17,7 +17,7 @@ python -m tools.validation.models.pi05_native_runs ROOT RLINF FOLDER
 ```
 
 The complete
-[record](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/blob/78d99ab41256460f0abd060e8473d200a8559f89/native_runs.json)
+[record](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/blob/c8c56413957655c4848f8883fd954b5b27aebdd5/native_runs.json)
 has every operator for each denoising step.
 
 ## Native runs
@@ -45,7 +45,8 @@ The mean gap is the mean absolute difference over all action values, the joint g
 of the 35 differences of one chunk. A joint gap of 1.31 changes the importance ratio by a factor of
 3.7. The rollouts also differ from each other: with the same noise, the velocities of the other arms
 are 0.5 to 3.4 % away from those of RLinf, and still the log-probabilities that the rollouts store
-agree within 4e-6, because at a given step they depend only on its noise.
+agree within 4e-6. At a given step and noise scale only the noise determines them, up to the
+rounding of the sampled state.
 
 **Repeat.** Second runs of all rollouts and of all scoring forwards differ by 0. The 198 gradients
 of a second training step have equal bits in both RLinf arms.
@@ -63,18 +64,15 @@ the only ones with that head.
 | `patch_embedding` | 0 | 1.9e-3 | 1.9e-3 |
 | `vision_norm` | 0 | 1.7e-3 r | 1.7e-3 r |
 | `vision_q_proj` | 0 | 1.8e-3 | 1.8e-3 |
-| `vision_k_proj` | 0 | 1.7e-3 | 1.7e-3 |
-| `vision_v_proj` | 0 | 1.7e-3 | 1.7e-3 |
+| `vision_k_proj`, `vision_v_proj`, `vision_o_proj`, `vision_fc1` | 0 | 1.7e-3 | 1.7e-3 |
 | `vision_attention` | 9.2e-4 | 1.8e-3 | 1.8e-3 |
-| `vision_o_proj` | 0 | 1.7e-3 | 1.7e-3 |
 | `vision_residual` | 0 | 2.1e-3 r | 2.1e-3 r |
-| `vision_fc1` | 0 | 1.7e-3 | 1.7e-3 |
 | `vision_gelu` | 0 | 1.8e-3 r | 1.8e-3 r |
 | `vision_fc2` | 2.8e-3 | 2.4e-3 | 2.4e-3 |
 | `projector` | 0 | 1.5e-3 | 1.5e-3 |
 | `text_embedding` | 0 | 1.7e-3 r | 5.9e-4 |
 | `prefix_norm` | 1.4e-5 | 3.5e-3 | 3.6e-3 |
-| `prefix_q_proj` | 0 | 1.7e-3 | 0 |
+| `prefix_q_proj`, `prefix_gate_proj`, `prefix_up_proj` | 0 | 1.7e-3 | 0 |
 | `prefix_k_proj` | 2.7e-3 | 2.3e-3 | 0 |
 | `prefix_v_proj` | 2.9e-3 | 2.4e-3 | 0 |
 | `prefix_query` | 1.1e-4 | 1.7e-3 | 1.8e-1 |
@@ -82,15 +80,13 @@ the only ones with that head.
 | `prefix_attention` | 3.9e-3 | 3.3e-3 | 3.3e-3 |
 | `prefix_o_proj` | 0 | 1.8e-3 | 0 |
 | `prefix_residual` | 0 | 2.6e-3 r | 0 |
-| `prefix_gate_proj` | 0 | 1.7e-3 | 0 |
-| `prefix_up_proj` | 0 | 1.7e-3 | 0 |
 | `prefix_gated_gelu` | 0 | 1.7e-3 r | 2.7e-3 |
 | `prefix_down_proj` | 3.7e-3 | 3.0e-3 | 5.3e-3 |
 | `expert_input` | 0 | 1.7e-3 r | 0 |
 | `expert_modulation` | 1.6e-7 | 4.4e-4 | 4.4e-4 |
 | `expert_norm` | 5.0e-5 | 1.8e-3 r | 0 |
 | `expert_gate` | 0 | 2.1e-3 r | 0 |
-| `expert_q_proj` | 0 | 1.7e-3 | 0 |
+| `expert_q_proj`, `expert_gate_proj`, `expert_up_proj` | 0 | 1.7e-3 | 0 |
 | `expert_k_proj` | 2.3e-3 | 2.1e-3 | 0 |
 | `expert_v_proj` | 2.4e-3 | 2.1e-3 | 0 |
 | `expert_query` | 2.0e-4 | 1.7e-3 | 1.9e-1 |
@@ -98,8 +94,6 @@ the only ones with that head.
 | `expert_attention` | 3.2e-3 | 2.7e-3 | 5.8e-3 |
 | `expert_o_proj` | 0 | 1.8e-3 | 0 |
 | `expert_residual` | 0 | 1.9e-3 r | 3.2e-3 |
-| `expert_gate_proj` | 0 | 1.7e-3 | 0 |
-| `expert_up_proj` | 0 | 1.7e-3 | 0 |
 | `expert_gated_gelu` | 0 | 1.7e-3 r | 3.1e-3 |
 | `expert_down_proj` | 2.3e-3 | 2.1e-3 | 3.0e-3 |
 | `action_in_proj` | 3.0e-4 | 3.0e-4 | 3.0e-4 |
@@ -113,9 +107,10 @@ the only ones with that head.
 | `value_head.mlp.4` | 1.6e-7 |  |  |
 | `value_head.mlp.6` | 1.9e-7 |  |  |
 
-The rotated query and key of the BF16 engine are 15 to 26 % off, because `apply_pi_inference_dtype`
-rounds the rotary frequencies to BF16 too, the layout of LeRobot and OpenPI. RLinf keeps them in
-FP32 unless `pytorch_numerics` is set, which the recipe does not do.
+The rotated query and key of the BF16 engine are 15 to 26 % off at the worst layer, because
+`apply_pi_inference_dtype` rounds the rotary frequencies to BF16 too, as do LeRobot and the PyTorch
+model of OpenPI. RLinf keeps them in FP32 unless `pytorch_numerics` is set, which the recipe does
+not do.
 
 ## Timing protocol
 
@@ -123,9 +118,10 @@ One GPU, no other process on it. RLinf compiles its gated GELU and gated residua
 `batch_invariant_ops` its rotation too. Everything else is eager. RLinf allows TF32 matrix products,
 the engine does not. Each arm has 5 warm-up and 20 timed calls in each of three alternating rounds.
 A prediction is one call for 1 or 64 samples, with the prefix and all three denoising steps, step 1
-as the stochastic one. A training step is forward and backward of one micro-batch of 128, prefix
-included, with gradients cleared before the timer starts. Report medians, and compare arms only by
-the ratio of medians within one job. Peak memory includes the weights.
+as the stochastic one. RLinf draws its noise inside the timer, the engine reuses noise from the
+warm-up. A training step is forward and backward of one micro-batch of 128, prefix included, with
+gradients cleared before the timer starts. Report medians, and compare arms only by the ratio of
+medians within one job. Peak memory includes the weights.
 
 | Arm | Prediction, 1 sample | Prediction, 64 samples | Training step | Optimizer step |
 | --- | ---: | ---: | ---: | ---: |
