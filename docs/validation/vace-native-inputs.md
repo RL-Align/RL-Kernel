@@ -30,10 +30,16 @@ Its result is the result of *the recipe's code on 2.14.0*.
 | `diffusers_fp32` | Diffusers 0.43.0 | the same BF16 values, widened | memory-efficient | limits |
 | `diffusers_autocast` | Diffusers 0.43.0 | FP32, BF16 autocast | flash | comparison with the recipe |
 | `recipe` | the recipe's code | FP32, BF16 autocast | flash | comparison |
+| `omni` | vLLM-Omni `6039984e` | all parameters in BF16 | flash | comparison |
 
-Each arm runs without and with the adapter (`_adapter`). PyTorch chooses the kernels; the tool
+Each arm except `omni` runs without and with the adapter (`_adapter`). PyTorch chooses the kernels; the tool
 records them and stops if they are not those of the table. TF32 is off in the two arms for the
 limits.
+
+`omni` is the transformer of the engine's own eager worker with `TORCH_SDPA`, called directly with
+the tensors of `diffusers_bf16`. The tool stops if its weights are not the released ones rounded to
+BF16. Its differences to both arms for the limits are in `report` of `metrics.json`,
+next to a control: the engine's velocity for the timestep of another step. They set no limit.
 
 - **Hints** — Taken before the hint scale. The digests of all hints are stored at every step.
 - **Gradients** — The loss is minus the recipe's log-probability through CFG, for the positive
@@ -57,6 +63,7 @@ $RECIPE_PYTHON $tool record $recipe --encoded $OUT/encoded.json --out $OUT/set
 $ENGINE_PYTHON $tool capture $recipe --set $OUT/set
 $ENGINE_PYTHON $tool diffusers --model $MODEL --set $OUT/set --out $OUT/runs/1 --store
 $RECIPE_PYTHON $tool recipe $recipe --set $OUT/set --out $OUT/runs/recipe-1 --store
+$ENGINE_PYTHON $tool omni --model $MODEL --set $OUT/set --out $OUT/runs/omni-1 --store
 for i in 2 3 4; do
     $ENGINE_PYTHON $tool diffusers --model $MODEL --set $OUT/set --out $OUT/runs/$i
 done

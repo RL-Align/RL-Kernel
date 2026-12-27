@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from rl_engine.models.wan.fixtures import require_fixture
 from rl_engine.validation.models import vace_native_inputs as contract
@@ -617,6 +618,120 @@ def test_result_is_not_replaced(tmp_path):
         recorder.write_result(tmp_path, layout, "recipe", 0.0, runs={})
 
 
+def omni_checkpoint(tmp_path):
+    """Released weights by their names, the parameters of the engine that hold them, the folder."""
+    names = ("scale_shift_table", "blocks.0.scale_shift_table", "blocks.0.ffn.net.0.proj.weight")
+    names += ("blocks.0.ffn.net.2.weight", "vace_blocks.0.attn2.to_out.0.bias")
+    names += tuple(f"blocks.0.attn1.to_{k}.weight" for k in "qkv")
+    released = {name: random(2, 4, seed=i) for i, name in enumerate(names)}
+    (tmp_path / "transformer").mkdir()
+    save_file(released, tmp_path / "transformer/model.safetensors")
+    ours = ("output_scale_shift_prepare.scale_shift_table", "blocks.0.scale_shift_table")
+    ours += ("blocks.0.ffn.net_0.proj.weight", "blocks.0.ffn.net_2.weight")
+    ours += ("vace_blocks.0.attn2.to_out.bias",)
+    engine = {k: released[name].bfloat16() for k, name in zip(ours, names)}
+    fused = torch.cat([released[name] for name in names[-3:]])
+    return released, engine | {"blocks.0.attn1.to_qkv.weight": fused.bfloat16()}, tmp_path
+
+
+def test_omni_weights(tmp_path):
+    released, engine, folder = omni_checkpoint(tmp_path)
+    model = SimpleNamespace(named_parameters=engine.items)
+    assert recorder.omni_weights(model, folder) == contract.weights_record(
+        {name: value.bfloat16() for name, value in released.items()}
+    )
+
+
+@pytest.mark.parametrize("fault", ["roles", "value", "missing", "dtype"])
+def test_wrong_omni_weights(fault, tmp_path):
+    released, engine, folder = omni_checkpoint(tmp_path)
+    name = "blocks.0.attn1.to_qkv.weight"
+    if fault == "roles":
+        engine[name] = engine[name].roll(2, 0)
+    elif fault == "value":
+        engine[name][0, 0] *= 2
+    elif fault == "missing":
+        del engine["blocks.0.ffn.net_2.weight"]
+    else:
+        engine = {k: v.float() for k, v in engine.items()}
+    with pytest.raises(ValueError, match="other weights"):
+        recorder.omni_weights(SimpleNamespace(named_parameters=engine.items), folder)
+
+
+@pytest.mark.parametrize("branch", ["negative", "positive"])
+def test_omni_inputs(branch):
+    trajectory = make_trajectory()
+    trajectory.hint_scales = torch.tensor([1.0, 0.5, 0.25])
+    inputs = recorder.omni_inputs(trajectory, 1, branch, "cpu")
+    expected = recorder.arm_inputs(trajectory, "diffusers_bf16", 1, branch, "cpu")
+    assert inputs.pop("vace_context_scale") == [1.0, 0.5, 0.25]
+    assert torch.equal(inputs.pop("vace_context"), expected.pop("control_hidden_states"))
+    del expected["control_hidden_states_scale"]
+    assert inputs.pop("return_dict") is expected.pop("return_dict") is False
+    assert inputs.keys() == expected.keys()
+    for name, value in inputs.items():
+        assert value.dtype == expected[name].dtype and torch.equal(value, expected[name])
+
+
+class FakeOmni(FakeArm):
+    def __call__(self, trajectory, step, branch, timestep=None):
+        velocity, hints = super().__call__(trajectory, step, branch)
+        change = 1 if timestep is None else timestep
+        return velocity * change, [hint * change for hint in hints]
+
+
+@pytest.mark.parametrize("fixture", ["vace-noref", "vace-long"])
+def test_measured_omni(fixture, tmp_path):
+    layout, trajectory = contract.CaseLayout(fixture), None
+    for name, error in (("diffusers_bf16", 0.0), ("diffusers_fp32", 1.0)):
+        collector, arm = recorder.Collector(), FakeArm(name, error)
+        for step in layout.steps:
+            for branch in contract.BRANCHES:
+                collector.add(branch, *arm(trajectory, step, branch))
+        hints = dict(zip(layout.hint_names, arm(None, layout.hint_step, "positive")[1]))
+        for folder, tensors in (("velocity", collector.tensors()), ("hints", hints)):
+            (tmp_path / folder).mkdir(exist_ok=True)
+            save_file(tensors, tmp_path / folder / f"{name}.safetensors")
+    tensors, report = recorder.measure_omni(layout, trajectory, FakeOmni("omni", 0.5), tmp_path)
+    places = {f"step-{s:02d}/{b}" for s in layout.steps for b in contract.BRANCHES}
+    assert report["differences"].keys() == report["controls"].keys() == places
+    for found in report["differences"].values():
+        assert found["diffusers_bf16"] == pytest.approx([0.5, 0.5])
+        assert found["diffusers_fp32"] == pytest.approx([0.25, 0.25])
+        assert found["same_hints"] is False
+    for arm, error in (("diffusers_bf16", 0.5), ("diffusers_fp32", 0.25)):
+        found = report["hint_differences"][arm]
+        assert found.keys() == set(layout.hint_names)
+        assert all(value == pytest.approx([error, error]) for value in found.values())
+    # The control of a step takes the timestep of the next one, and the last step the one before.
+    timesteps = layout.fixture["sampler"]["timesteps"]
+    others = [*timesteps[1:], timesteps[-2]]
+    for step in layout.steps:
+        found = report["controls"][f"step-{step:02d}/negative"]["other_timestep"]
+        assert found == pytest.approx([1.5 * others[step] - 1] * 2)
+    assert torch.equal(tensors["negative"][0], FakeArm("x", 0.5)(None, 0, "negative")[0][0])
+    same = recorder.measure_omni(layout, trajectory, FakeOmni("omni", 0.0), tmp_path)[1]
+    assert all(found["same_hints"] is True for found in same["differences"].values())
+
+
+@pytest.mark.parametrize("tf32", [False, True])
+def test_omni_run_record(tf32, monkeypatch):
+    backend = SimpleNamespace(matmul=SimpleNamespace(allow_tf32=tf32))
+    monkeypatch.setattr(torch.backends, "cuda", backend)
+    run = recorder.run_record(
+        "omni",
+        "c",
+        kernels={"forward": {"backend": "flash", "query_dtype": "c10::BFloat16", "calls": 90},
+                 "backward": None},
+        identity={"versions": {"torch": "1", "diffusers": "2"}, "gpu": "A B", "sm": [12, 0]},
+        sources={"vllm_omni": {}},
+        adapter_sha256="none",
+        **contract.weights_record({"x": torch.ones(1, dtype=torch.bfloat16)}),
+    )  # fmt: skip
+    contract.check_run("omni", run, "c")
+    assert run["program"] == "vllm-omni" and run["flags"]["matmul_allow_tf32"] is tf32
+
+
 def process_result(process, stored, arms):
     return {
         "process_id": process,
@@ -647,6 +762,12 @@ def test_merged_results():
         recorder.merge_results([*results, results[0]], {}, "condition")
     with pytest.raises(ValueError, match="must have stored"):
         recorder.merge_results([results[0], results[2]], {}, "condition")
+    omni = [("omni", process_result(x, True, ("omni",))) for x in "de"]
+    metrics, with_omni = recorder.merge_results([*results, omni[0]], {}, "condition")
+    assert with_omni == runs | {"omni": "omni of d"}
+    assert metrics["processes"].keys() == set("ab")
+    with pytest.raises(ValueError, match="must have stored"):
+        recorder.merge_results([*results, *omni], {}, "condition")
     results[0][1]["stored"] = True
     with pytest.raises(ValueError, match="must have stored"):
         recorder.merge_results(results, {}, "condition")

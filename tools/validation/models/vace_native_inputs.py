@@ -4,9 +4,9 @@
 """Record the inputs and references of Wan VACE from unmodified programs (RFC #1353, row 03(b)).
 
 Each command is one process. With the recipe's packages: ``encode``, ``record``, ``recipe``. With
-those of the engine: ``capture`` and ``diffusers``. Order: ``encode``, ``record``, ``capture``, then
-``diffusers`` and ``recipe`` as often as needed; only one run of each has ``--store``. ``finish``
-needs no GPU.
+those of the engine: ``capture``, ``diffusers`` and ``omni``. Order: ``encode``, ``record``,
+``capture``, then ``diffusers`` and ``recipe`` as often as needed; only one run of each has
+``--store``. ``omni`` needs the stored results of ``diffusers``. ``finish`` needs no GPU.
 ``rl_engine/validation/models/vace_native_inputs.py`` defines the files.
 """
 
@@ -275,17 +275,20 @@ def run_record(arm: str, condition: str, **fields: Any) -> dict[str, Any]:
     versions = "-".join(f"{name}{found['versions'][name]}" for name in ("torch", "diffusers"))
     card = found["gpu"].lower().replace(" ", "-")
     limits = arm.removesuffix("/blocks") in contract.LIMIT_ARMS
+    # The engine keeps its own setting; ``Arm.settings`` makes that of the others.
+    tf32 = torch.backends.cuda.matmul.allow_tf32 if arm == "omni" else not limits
+    program = arm if arm == "omni" else "diffusers" if arm.startswith("diffusers") else "recipe"
     return {
         "run_id": uuid4().hex,
         "process_id": PROCESS_ID,
         "started_at": STARTED_AT,
         "source": "pipeline" if arm == "record" else "direct",
         "profile_id": f"cuda-sm{'%d%d' % tuple(found['sm'])}-{card}-{versions}-{backend}",
-        "program": contract.PROGRAMS["diffusers" if arm.startswith("diffusers") else "recipe"],
-        "autocast": "none" if limits else "bfloat16",
+        "program": contract.PROGRAMS[program],
+        "autocast": "none" if limits or arm == "omni" else "bfloat16",
         "condition_sha256": condition,
         "flags": {
-            "matmul_allow_tf32": not limits,
+            "matmul_allow_tf32": tf32,
             "cudnn_allow_tf32": torch.backends.cudnn.allow_tf32,
             "cudnn_benchmark": torch.backends.cudnn.benchmark,
             "cudnn_deterministic": torch.backends.cudnn.deterministic,
@@ -1126,6 +1129,138 @@ def recipe(args: argparse.Namespace) -> None:
         )
 
 
+def omni_weights(transformer: Any, model: Path) -> dict[str, str]:
+    """The record of the engine's weights. Refused: other weights than the checkpoint in BF16."""
+    weights = {}
+    for name, value in transformer.named_parameters():
+        name = name.replace("output_scale_shift_prepare.", "").replace(".ffn.net_", ".ffn.net.")
+        name = name.replace(".to_out.", ".to_out.0.")
+        fused = ".attn1.to_qkv." in name  # Three weights of the checkpoint in one.
+        parts = (
+            zip(("to_q", "to_k", "to_v"), value.chunk(3), strict=True) if fused else [("", value)]
+        )
+        weights |= {name.replace("to_qkv", role): part.detach().cpu() for role, part in parts}
+    released: dict[str, Tensor] = {}
+    for path in (model / "transformer").glob("*.safetensors"):
+        released |= load_file(path)
+    expected = contract.weights_record({k: v.bfloat16() for k, v in released.items()})
+    found = contract.weights_record(weights)
+    if found != expected:
+        raise ValueError(f"the engine has other weights: {found}, expected {expected}")
+    return found
+
+
+def omni_inputs(trajectory: Any, step: int, branch: str, device: str = "cuda") -> dict[str, Any]:
+    """The tensors of the BF16 arm of Diffusers by the engine's names, and scales as numbers."""
+    inputs = arm_inputs(trajectory, "diffusers_bf16", step, branch, device)
+    del inputs["control_hidden_states_scale"]
+    inputs["vace_context"] = inputs.pop("control_hidden_states")
+    return inputs | {"vace_context_scale": trajectory.hint_scales.tolist()}
+
+
+def load_omni(model: Path) -> tuple[Any, Callable, dict[str, Any]]:
+    """The transformer in the engine's own eager worker, the context of its calls, the sources."""
+    from vllm_omni.diffusion.data import OmniDiffusionConfig, parse_attention_config
+    from vllm_omni.diffusion.forward_context import set_forward_context
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+
+    sources = {name: common.check_source(name) for name in ("vllm_omni", "diffusers==0.43.0")}
+    config = OmniDiffusionConfig(
+        model=str(model),
+        model_class_name="WanVACEPipeline",
+        # The engine's own default on this card is a cuDNN backend.
+        diffusion_attention_config=parse_attention_config(attention_backend="TORCH_SDPA"),
+        enforce_eager=True,
+    )
+    config.enrich_config()
+    worker = DiffusionWorker(local_rank=0, rank=0, od_config=config, set_proc_title=False)
+
+    def context() -> Any:  # As the worker enters it for a request.
+        return set_forward_context(vllm_config=worker.vllm_config, omni_diffusion_config=config)
+
+    return worker.model_runner.pipeline.transformer, context, sources
+
+
+def omni(args: argparse.Namespace) -> None:
+    """Call the transformer of vLLM-Omni in BF16 on the recorded inputs, against Diffusers."""
+    transformer, context, sources = load_omni(args.model)
+    shared = {
+        "sources": sources,
+        "identity": environment(packages=(*PACKAGES, "vllm", "vllm-omni"), sources=()),
+        "adapter_sha256": "none",
+        **omni_weights(transformer, args.model),
+    }
+    for fixture in args.fixtures:
+        started, layout = perf_counter(), contract.CaseLayout(fixture)
+        torch.cuda.reset_peak_memory_stats()
+        case = args.set / layout.case_id
+        trajectory = contract.read_trajectory(case, layout)
+        condition = contract.condition_sha256(trajectory.condition_latents)
+
+        def call(
+            trajectory: Any, step: int, branch: str, timestep: int | None = None
+        ) -> tuple[Tensor, list[Tensor]]:
+            inputs = omni_inputs(trajectory, step, branch)
+            if timestep is not None:
+                inputs["timestep"] = torch.full_like(inputs["timestep"], timestep)
+            with context(), observed_hints(transformer) as hints:
+                return transformer(**inputs)[0], hints
+
+        with profiled_call(transformer) as events:
+            call(trajectory, 0, "positive")
+        kernels = {"forward": common.check_attention(events, CALLS), "backward": None}
+        tensors, report = measure_omni(layout, trajectory, call, case)
+        runs = {"omni": run_record("omni", condition, kernels=kernels, **shared)}
+        contract.check_run("omni", runs["omni"], condition)
+        if args.store:
+            contract.write_tensors(case, "velocity/omni.safetensors", tensors, condition, layout)
+        write_result(args.out, layout, "omni", started, stored=args.store, runs=runs, report=report)
+
+
+def measure_omni(
+    layout: contract.CaseLayout, trajectory: Any, call: Callable, case: Path
+) -> tuple[dict[str, Tensor], dict[str, Any]]:
+    """The engine's velocities and hints, and their differences to the stored ones of Diffusers.
+
+    The control is a wrong result for each position: the velocity for the timestep of another step.
+    """
+    names = "diffusers_bf16", "diffusers_fp32"
+    velocity, hints = (
+        {name: load_file(case / folder / f"{name}.safetensors") for name in names}
+        for folder in ("velocity", "hints")
+    )
+    collected, timesteps = Collector(), layout.fixture["sampler"]["timesteps"]
+    differences, controls, hint_differences = {}, {}, {}
+    for step in layout.steps:
+        # The fixture has the timesteps of the whole table, also if only one step is recorded.
+        other = timesteps[step + 1 if step + 1 < len(timesteps) else step - 1]
+        for index, branch in enumerate(contract.BRANCHES):
+            position = f"step-{step:02d}/{branch}"
+            ours, own_hints = call(trajectory, step, branch)
+            collected.add(branch, ours, own_hints)
+            stored = {
+                name: velocity[name][branch][step : step + 1].to(ours.device) for name in names
+            }
+            differences[position] = {k: measure_errors(ours, v) for k, v in stored.items()}
+            digests = velocity[names[0]]["hint_digests"][step, index]
+            differences[position]["same_hints"] = torch.equal(
+                collected.digests[branch][-1], digests
+            )
+            wrong = call(trajectory, step, branch, timestep=other)[0]
+            controls[position] = {"other_timestep": measure_errors(wrong, stored[names[0]])}
+            if (step, branch) == (layout.hint_step, "positive"):
+                named = dict(zip(layout.hint_names, own_hints, strict=True))
+                hint_differences = {
+                    name: pair_errors(named, {k: v.to(ours.device) for k, v in hints[name].items()})
+                    for name in names
+                }
+    return collected.tensors(), {
+        "differences": differences,
+        "hint_differences": hint_differences,
+        "controls": controls,
+    }
+
+
 def _same_hints(trajectory: Any, digests: Tensor) -> bool:
     order = [trajectory.cfg_branches.index(name) for name in contract.BRANCHES]
     return torch.equal(trajectory.hint_digests[0][:, order], digests)
@@ -1190,7 +1325,7 @@ def finish(args: argparse.Namespace) -> None:
         case = args.set / layout.case_id
         results = [
             (command, json.loads(path.read_text()))
-            for command in ("diffusers", "recipe")
+            for command in ("diffusers", "recipe", "omni")
             for path in sorted(args.runs.glob(f"*/{layout.case_id}.{command}.json"))
         ]
         recorded = json.loads((args.set / f"{layout.case_id}.record.json").read_text())
@@ -1214,7 +1349,7 @@ def finish(args: argparse.Namespace) -> None:
 def merge_results(
     results: Iterable[tuple[str, Mapping[str, Any]]], report: Mapping[str, Any], condition: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The metrics of all processes, and the run records of the two that stored their tensors."""
+    """The metrics of all processes, and the run records of those that stored their tensors."""
     processes, reports, runs, stored = {}, {}, {}, []
     for command, result in results:
         process = result["process_id"]
@@ -1235,7 +1370,7 @@ def merge_results(
         if result["stored"]:
             stored.append(command)
             runs |= result["runs"]
-    if sorted(stored) != ["diffusers", "recipe"]:
+    if sorted(stored) not in (["diffusers", "recipe"], ["diffusers", "omni", "recipe"]):
         raise ValueError(f"one process of each command must have stored its tensors, not {stored}")
     metrics = {
         "schema": contract.METRICS_SCHEMA,
@@ -1269,15 +1404,15 @@ def program_differences(case: Path, layout: contract.CaseLayout) -> dict[str, An
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for function in (encode, record, capture, diffusers, recipe, finish):
+    for function in (encode, record, capture, diffusers, recipe, omni, finish):
         name = function.__name__
         command = commands.add_parser(name, help=(function.__doc__ or "").splitlines()[0])
         command.set_defaults(function=function)
         if name != "finish":
             command.add_argument("--model", type=Path, required=True)
-        if name not in ("diffusers", "finish"):
+        if name not in ("diffusers", "omni", "finish"):
             command.add_argument("--recipe", type=Path, required=True)
-        if name in ("capture", "diffusers", "recipe", "finish"):
+        if name in ("capture", "diffusers", "recipe", "omni", "finish"):
             command.add_argument("--set", type=Path, required=True, help="the output of record")
         if name == "finish":
             command.add_argument("--runs", type=Path, required=True, help="the parent of all --out")
@@ -1285,9 +1420,9 @@ def main() -> None:
             command.add_argument("--out", type=Path, required=True)
         if name == "record":
             command.add_argument("--encoded", type=Path, required=True)
-        if name in ("record", "diffusers", "recipe", "finish"):
+        if name in ("record", "diffusers", "recipe", "omni", "finish"):
             command.add_argument("--fixtures", nargs="+", choices=FIXTURES, default=FIXTURES)
-        if name in ("diffusers", "recipe"):
+        if name in ("diffusers", "recipe", "omni"):
             command.add_argument("--store", action="store_true", help="add the tensors to the set")
     args = parser.parse_args()
     if args.command == "capture":
