@@ -23,6 +23,9 @@ steps, with ``x_0`` the arm's chunk:
 * ``pull``: ``|v - v_teacher|^2`` against a hidden adapter on the same inputs, a stand-in for a
   critic with a target that does not depend on the noise.
 
+One update run is one draw: a single chunk with a large gradient in its first steps can steer it
+through Adam's moments. ``--orders`` repeats it from several sessions with other training noise.
+
 ``train`` runs one arm (one process, one or more GPUs) and stores its gradients and adapter
 privately; ``compare`` sets the arms against ``bf16`` and writes public numbers only.
 
@@ -49,6 +52,7 @@ import pathlib  # noqa: E402
 import time  # noqa: E402
 from collections.abc import Iterable, Iterator, Mapping, Sequence  # noqa: E402
 from dataclasses import dataclass, replace  # noqa: E402
+from itertools import product  # noqa: E402
 from typing import Any  # noqa: E402
 
 import torch  # noqa: E402
@@ -359,7 +363,7 @@ def train(a: argparse.Namespace) -> int:
                     k: {n: t.cpu() for n, t in g.items()} for k, g in grads.items()
                 }
             say(f"{loss}: gradients at the start adapter")
-        for loss in a.losses if a.steps else ():
+        for loss, order in product(a.losses if a.steps else (), range(a.orders)):
             student = provider(3, True)
             assert student.adapter is not None
             params = student.adapter.parameters()
@@ -368,7 +372,8 @@ def train(a: argparse.Namespace) -> int:
             opt = torch.optim.Adam(masters, lr=a.lr)
             curve = []
             for k in range(a.steps):
-                values, grads = gradients(student, cases[k % len(cases)], loss, f"update{k}")
+                c = cases[(k + order * len(cases) // a.orders) % len(cases)]
+                values, grads = gradients(student, c, loss, f"update{order}.{k}")
                 mean = mean_gradient(grads)
                 for n, m in zip(names, masters, strict=True):
                     m.grad = mean.get(n)
@@ -379,11 +384,11 @@ def train(a: argparse.Namespace) -> int:
                         p.copy_(m)
                 curve.append(sum(values.values()) / len(values))
                 if k + 1 in {*a.save_steps, a.steps}:
-                    store["adapter"][f"{loss}/{k + 1}"] = {
+                    store["adapter"][f"{loss}/{order}/{k + 1}"] = {
                         n: m.cpu().clone() for n, m in zip(names, masters, strict=True)
                     }
-            record["updates"][loss] = curve
-            say(f"{loss}: {a.steps} updates")
+            record["updates"][f"{loss}/{order}"] = curve
+            say(f"{loss}: {a.steps} updates, order {order}")
     assert student.adapter is not None
     torch.save(store, out / "private" / f"{a.arm}{a.tag}.pt")
     record |= {
@@ -397,6 +402,7 @@ def train(a: argparse.Namespace) -> int:
         "rank": a.rank,
         "lr": a.lr,
         "steps": a.steps,
+        "orders": a.orders,
         "base_untouched": base == base_checksums(fx),
         "adapter_targets": len(student.adapter.tensors),
         "profile": student.profile.name,
@@ -544,6 +550,7 @@ def main() -> int:
     p.add_argument("--check-chunk", type=int, default=2, help="chunk of the engine cross-check")
     p.add_argument("--losses", nargs="+", choices=LOSSES, default=list(LOSSES))
     p.add_argument("--steps", type=int, default=0, help="Adam updates after the gradient part")
+    p.add_argument("--orders", type=int, default=3, help="update runs, each from another session")
     p.add_argument("--save-steps", type=int, nargs="*", default=[1])
     p.add_argument("--rank", type=int, default=16)
     p.add_argument("--lr", type=float, default=5e-5)

@@ -354,7 +354,7 @@ def main() -> int:
     return 0 if checks.passed else 1
 
 
-SAME_SETTINGS = ("chunks", "cases", "rank", "lr", "steps", "layers", "adapter_targets", "profile")
+SAME_SETTINGS = "chunks cases rank lr steps orders layers adapter_targets profile".split()
 
 
 def check_training(checks: Checks, model: str, t: Mapping[str, Any]) -> None:

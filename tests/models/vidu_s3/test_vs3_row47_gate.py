@@ -158,6 +158,7 @@ def test_spread_and_released_calibration(tmp_path):
 
 def training():
     run = {"chunks": [1], "cases": ["a:42"], "rank": 4, "lr": 1e-4, "steps": 1, "layers": 2}
+    run["orders"] = 1
     run |= {"layers_total": 2, "adapter_targets": 8, "profile": "strict_bf16"}
     run |= {"base_untouched": True, "losses": {"flow/a/42": {"1": 0.5}}, "updates": {"flow": [0.5]}}
     return {"runs": {"bf16": run, "quant": copy.deepcopy(run)}, "repeat_bitwise": True}
