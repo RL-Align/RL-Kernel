@@ -127,3 +127,11 @@ def test_loose_bounds_and_single_runs_are_refused():
         g.parse_args(base)
     args, cli = g.parse_args([*base, "--", "avatar", "--variant", "mini"])
     assert args.repeat == 2 and cli == ["avatar", "--variant", "mini"]
+
+
+def test_the_row_probe_names_the_side_whose_rows_depend_on_the_batch():
+    torch = pytest.importorskip("torch")
+    from benchmarks.vidu_s3.row55_gemm_rows_probe import sweep
+
+    out = sweep(lambda t: t + (len(t) < 4), lambda t: t, torch.zeros(8, 2), (1, 4, 8))
+    assert out == {"native_equals_strict": [4, 8], "native_changed": [1], "strict_changed": []}
