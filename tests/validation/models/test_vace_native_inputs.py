@@ -999,11 +999,204 @@ def test_pins_name_the_manifest_and_the_revision(recorded, tmp_path):
         native.load_native_inputs(root, "vace-recipe", pins=pins)
     with pytest.raises(ValueError, match="full commit"):
         native.make_pins(root, repo_id="a/b", revision="main", path=folder)
+    with pytest.raises(ValueError, match="relative to the dataset"):
+        native.make_pins(root, repo_id="a/b", revision=revision, path=f"/{folder}")
 
 
 def test_the_committed_pins_do_not_accept_a_local_set(recorded):
     with pytest.raises(ValueError, match="not published|another manifest"):
         native.load_native_inputs(recorded[0], "vace-noref")
+
+
+def test_unknown_files_and_names_are_refused(cases, tmp_path):
+    case, layout = cases[1], cases[1].layout
+    tensor = {"x": torch.ones(1)}
+    for file, message in (
+        ("velocity/other.safetensors", "unknown file"),
+        (native.TRAJECTORY, "write_trajectory writes"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            native.write_tensors(tmp_path, file, tensor, "c" * 64, layout)
+    with pytest.raises(ValueError, match="has no file"):
+        case.velocity("omni", 0, "positive")
+    with pytest.raises(ValueError, match="has no tensor"):
+        cases[0].block(0, "blocks.15")
+    block = cases[0].block(0, "blocks.14")
+    for tensors in ({}, block | {"blocks.13.input.temb": torch.ones(1)}):
+        with pytest.raises(ValueError, match="are not inputs of blocks.14"):
+            native.block_inputs("blocks.14", tensors, None)
+    assert set(native.block_inputs("blocks.14", block, None)) == {"block", "adapter", *block}
+
+
+def test_exact_bf16_refuses_a_lossy_cast():
+    exact = {"a": torch.tensor([1.0, 1.0078125])}  # 1 + 2**-7 is the next BF16 value after 1
+    assert torch.equal(native.exact_bf16(exact)["a"].float(), exact["a"])
+    with pytest.raises(ValueError, match="b has values that BF16 cannot hold"):
+        native.exact_bf16(exact | {"b": torch.tensor([1.00390625])})
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda runs: runs["record"].update(run_id="record-2"), "record: another run_id"),
+        (
+            lambda runs: [
+                x.update(adapter_sha256="e" * 64)
+                for x in runs.values()
+                if x["adapter_sha256"] != "none"
+            ],
+            "another adapter in",
+        ),
+        (
+            lambda runs: [x.update(process_id="host-9") for x in runs.values()],
+            "no process in the metrics",
+        ),
+        (
+            lambda runs: runs["diffusers_fp32"].update(run_id="another run"),
+            "diffusers_fp32: the metrics have another run record",
+        ),
+    ],
+)
+def test_the_runs_belong_to_the_stored_files(recorded, tmp_path, change, message):
+    case, arguments = copy_case(recorded, tmp_path)
+    change(arguments["runs"])
+    with pytest.raises(ValueError, match=message):
+        native.write_manifest(case, **arguments)
+    assert not (case / native.MANIFEST).exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("schema", "v0", "another manifest schema"),
+        ("fixture_sha256", "e" * 64, "not a case of vace-noref"),
+        ("fixture_id", "vace-recipe", "not a case of vace-noref"),
+        ("condition_sha256", "e" * 64, "the manifest has another condition"),
+    ],
+)
+def test_the_manifest_of_another_case_is_refused(recorded, tmp_path, name, value, message):
+    shutil.copytree(recorded[0] / "noref-seed42", tmp_path / "noref-seed42")
+    edit(tmp_path / "noref-seed42/manifest.json", lambda x: x.update({name: value}))
+    with pytest.raises(ValueError, match=message):
+        open_case(tmp_path, "vace-noref")
+
+
+def test_every_file_is_checked(recorded, tmp_path):
+    """Also those without tensors, and a file that does not belong to the case."""
+    root = tmp_path / "set"
+    shutil.copytree(recorded[0] / "noref-seed42", root / "noref-seed42")
+    case = open_case(root, "vace-noref")
+    case.verify()
+    (case.case / "notes.txt").write_text("x")
+    with pytest.raises(ValueError, match="missing or unexpected files: \\['notes.txt'\\]"):
+        case.verify()
+    (case.case / "notes.txt").unlink()
+    config = case.case / native.ADAPTER_CONFIG
+    raw = config.read_bytes()
+    config.write_bytes(raw + b" ")
+    with pytest.raises(ValueError, match="adapter_config.json was changed"):
+        case.verify()
+    config.write_bytes(raw)
+    edit(case.case / native.METRICS, lambda x: x["report"].update(log_prob=1.0))
+    with pytest.raises(ValueError, match="metrics.json was changed"):
+        case.metrics()
+
+
+def with_changes(case, change):
+    """The case with other metrics and manifest, as if they had been recorded that way."""
+    metrics, manifest = case.metrics(), copy.deepcopy(case.manifest)
+    change(metrics, manifest)
+    return SimpleNamespace(**vars(case) | {"manifest": manifest}, metrics=lambda: metrics)
+
+
+def in_runs(change, keys=lambda key: True):
+    def apply(metrics, manifest):
+        for process in metrics["processes"].values():
+            for key, run in process["runs"].items():
+                if keys(key):
+                    change(run)
+
+    return apply
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (
+            in_runs(
+                lambda run: run.update(
+                    run_id=run["run_id"].replace("noref-seed42", "recipe-seed42")
+                )
+            ),
+            "the same run is in two cases",
+        ),
+        (
+            in_runs(lambda run: run["identity"].update(gpu="another card")),
+            "identity differs between the cases",
+        ),
+        (
+            in_runs(lambda run: run.update(weights_sha256="b" * 64)),
+            "weights_sha256 differs between the cases",
+        ),
+        (lambda metrics, manifest: manifest.update(adapter_sha256="e" * 64), "different adapters"),
+        (
+            in_runs(
+                lambda run: run["kernels"]["forward"].update(backend="efficient"),
+                lambda key: key == "diffusers_fp32",
+            ),
+            "fp32/forward kernel differs",
+        ),
+    ],
+)
+def test_the_cases_of_the_limits_belong_together(cases, change, message):
+    native.build_limits([cases[0], with_changes(cases[1], lambda *_: None), cases[2]])
+    with pytest.raises(ValueError, match=message):
+        native.build_limits([cases[0], with_changes(cases[1], change), cases[2]])
+
+
+def test_limits_of_another_schema_are_refused(limits, tmp_path):
+    (tmp_path / "limits.json").write_text(json.dumps(limits | {"schema": "v0"}))
+    with pytest.raises(ValueError, match="another limits schema"):
+        native.load_limits(tmp_path / "limits.json")
+
+
+def test_the_precision_of_the_tensors_is_checked(cases, limits):
+    """The references need their own dtype. A result may be widened to FP32, but not be FP64."""
+    bf16, fp32 = references(cases[0], 4)
+    result = replace(bf16, run=own_run(bf16))
+
+    def cast(value, dtype):
+        return replace(value, tensors={k: v.to(dtype) for k, v in value.tensors.items()})
+
+    widened = cast(result, torch.float32)
+    assert native.compare_velocity(widened, bf16, fp32, limits).verdict == "pass"
+    for wrong in (
+        (cast(result, torch.float64), bf16, fp32),
+        (result, cast(bf16, torch.float32), fp32),
+        (result, bf16, cast(fp32, torch.bfloat16)),
+    ):
+        with pytest.raises(ValueError, match="velocity is torch"):
+            native.compare_velocity(*wrong, limits)
+
+
+def test_the_run_records_name_the_condition_of_the_inputs(cases, limits):
+    """All records of a second condition that the limits cover, with the inputs of the first."""
+    bf16, fp32 = references(cases[0], 4)
+    other = cases[2].manifest["condition_sha256"]
+    results = [
+        replace(x, run=own_run(x, run_id=str(n)) | {"condition_sha256": other})
+        for n, x in enumerate((bf16, bf16, fp32))
+    ]
+    with pytest.raises(ValueError, match="name another condition than the inputs"):
+        native.compare_velocity(*results, limits)
+
+
+def test_a_result_with_nan_fails(cases, limits):
+    bf16, fp32 = references(cases[0], 4)
+    tensor = bf16.tensors["velocity"].clone()
+    tensor[0, 0, 0, 0, 0] = torch.nan
+    result = replace(bf16, tensors={"velocity": tensor}, run=own_run(bf16))
+    assert native.compare_velocity(result, bf16, fp32, limits).verdict == "fail"
 
 
 @pytest.fixture(scope="module")
