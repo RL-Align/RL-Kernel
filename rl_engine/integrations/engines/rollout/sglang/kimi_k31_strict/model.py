@@ -61,9 +61,15 @@ REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
     "logp": ("deterministic_logp_tile_stats",),
     "kda_conv": ("k31_kda_short_conv_fwd", "k31_kda_short_conv_decode"),
     "kda_norm": ("rmsnorm_gated_forward",),
-    "gemm": ("det_gemm_fwd_rhs_transposed",),
-    "tp_reduce": (),
-    "mla": ("det_gemm_fwd_rhs_transposed", "stable_topk_per_row_out", "rmsnorm_forward"),
+    "gemm": ("det_gemm_fwd_rhs_transposed", "k31_fixed_tree"),
+    "tp_reduce": ("k31_fixed_tree",),
+    "mla": (
+        "det_gemm_fwd_rhs_transposed",
+        "k31_indexer_scores",
+        "k31_sparse_attn_tree_fwd",
+        "stable_topk_per_row_out",
+        "rmsnorm_forward",
+    ),
     "moe": (
         "det_gemm_fwd_rhs_transposed",
         "k31_mxfp4_dequant_indexed",
@@ -85,10 +91,12 @@ def check_extension(seams: dict[str, str]) -> dict[str, Any]:
         raise RuntimeError(f"strict Kimi-K3.1 needs rl_engine._C: {ext.get('error')}")
     from rl_engine import _C
 
+    unused = {"det_gemm_fwd_rhs_transposed"} if contract.gemm_impl() == "quack" else set()
     missing = []
     for seam, backend in seams.items():
         if backend in EXTENSION_BACKENDS:
-            missing += [s for s in REQUIRED_SYMBOLS[seam] if not hasattr(_C, s)]
+            needed = set(REQUIRED_SYMBOLS[seam]) - unused
+            missing += sorted(s for s in needed if not hasattr(_C, s))
     if missing:
         raise RuntimeError(f"rl_engine._C ({ext['path']}) lacks {missing}; rebuild it")
     return ext
@@ -221,13 +229,21 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         name = getattr(forward_batch.forward_mode, "name", "")
         if "VERIFY" in name or "DRAFT" in name:
             raise RuntimeError(f"strict Kimi-K3.1 serves no speculative decoding ({name})")
+        from .decode_graph import GRAPH
+
+        GRAPH.begin_forward()
+        if not GRAPH.active:
+            GRAPH.check()  # flags of the decode steps replayed since
         ctx.begin_forward(forward_batch)
         # the seams' bumps are tallied on the host and added once at the end (and the
         # add is captured with a CUDA graph)
         ctx.ledger.begin_forward()
         ctx.ledger.bump_forward()
         try:
-            return super().forward(input_ids, positions, forward_batch, *args, **kwargs)
+            out = super().forward(input_ids, positions, forward_batch, *args, **kwargs)
+            if GRAPH.active:
+                GRAPH.publish_flags()
+            return out
         finally:
             ctx.ledger.end_forward()
             ctx.forward_batch = None
@@ -242,6 +258,7 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         provenance ride along in the same line.
         """
         from . import full_seams, provenance
+        from .decode_graph import GRAPH
         from .dispatch import ledger_verdict
         from .readback import contract_record
         from .seams import PENDING_GROUP, PENDING_SEAMS, SEAMS
@@ -249,6 +266,11 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         ctx = self.rlk_ctx
         assert ctx is not None and self._rlk_readback_dir
         snap = ctx.ledger.snapshot()
+        GRAPH.check(sync=True)
+        # eager forwards count on the host, replayed decode steps on the device
+        layout = dict(full_seams.LAYOUT)
+        for name, n in GRAPH.layout().items():
+            layout[name] += n
         header = provenance.rank_record(self, _NativeKimiK31, ctx.mode)
         tp = header.get("tp") or {}
         rank = int(tp.get("rank", 0)) if "rank" in tp else 0
@@ -257,7 +279,12 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
             "forward_mode": forward_batch.forward_mode.name,
             "tokens": int(forward_batch.input_ids.shape[0]),
             "weight_version": ctx.weight_version,
-            "v4_layout": dict(full_seams.LAYOUT),
+            "v4_layout": layout,
+            "decode_graph": {
+                "batch_sizes": sorted(GRAPH.sites),
+                "replays": GRAPH.replays,
+                "width": GRAPH.width,
+            },
             "gemm_kernel": full_seams.sm.gemm_kernel(),
             "seam_backends": dict(ctx.impls),
             "bound_seams": list(self.rlk_seams),

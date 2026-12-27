@@ -25,6 +25,8 @@ select different arithmetic:
     norm's weight gradient reduced by the fixed-shape tile tree
     (:data:`ARITH_PARAMS` ``kda_norm_dw_tile_rows``) instead of the ascending-row left fold;
     every forward is the same as under ``v2``.
+    ``v4`` binds every remaining group (full strict); ``v5`` is ``v4`` with another BF16 GEMM
+    (:data:`ARITH_GEMM`). Results of the two are not comparable bit for bit.
 ``RL_KERNEL_KIMI_K31_<OP>_BACKEND`` (``SITU_GLU``, ``ATTN_RES``, ``KDA``, ``DSA_TOPK``,
 ``RMSNORM``, ``LOGP``, ``KDA_CONV``, ``KDA_NORM``)
     Diagnostics only: override one operator group of the contract, ``native`` unbinds
@@ -132,7 +134,14 @@ ARITH_BACKENDS: dict[str, dict[str, str]] = {
     "v2": dict(_V3),
     "v3": dict(_V3),
     "v4": {**_V3, **{op: "cuda" for op in FULL_GROUPS}},
+    "v5": {**_V3, **{op: "cuda" for op in FULL_GROUPS}},
 }
+
+#: BF16 GEMM behind the ``gemm`` / ``mla`` / ``moe`` / ``lm_head`` groups. ``det``: the det_gemm
+#: midpoint K-tree of ``v4``. ``quack``: the quack CuTe DSL GEMM with a fixed K split, which is
+#: batch-invariant too but has other bits, hence its own contract ``v5``; every other operator
+#: of ``v5`` is the ``v4`` one.
+ARITH_GEMM: dict[str, str] = {"v1": "det", "v2": "det", "v3": "det", "v4": "det", "v5": "quack"}
 
 #: Fixed numeric parameters of each contract that both sides must share.
 #: ``logp_num_vocab_tiles`` is part of the WS2 logprob identity (it fixes the tile order).
@@ -145,6 +154,7 @@ ARITH_PARAMS: dict[str, dict[str, int]] = {
     "v2": {"logp_num_vocab_tiles": 64, "kda_norm_dw_tile_rows": 0},
     "v3": {"logp_num_vocab_tiles": 64, "kda_norm_dw_tile_rows": 256},
     "v4": {"logp_num_vocab_tiles": 64, "kda_norm_dw_tile_rows": 256},
+    "v5": {"logp_num_vocab_tiles": 64, "kda_norm_dw_tile_rows": 256},
 }
 
 #: Profile of the CUDA gated output norm per ``kda_norm_dw_tile_rows``.
@@ -189,16 +199,26 @@ PROFILES: dict[tuple[str, str], str] = {
     ("lm_head", "cuda"): "k31-det-gemm-midpoint-ktree-v1",
 }
 
+#: Profile ids of the groups whose GEMM is quack (:data:`ARITH_GEMM`), instead of :data:`PROFILES`.
+QUACK_PROFILES: dict[str, str] = {
+    "gemm": "k31-quack-gemm-fixed-ksplit-v1+row-k-slices8-tree-bf16",
+    "mla": "k31-mla-nonabsorbed-gated-quack-v1+indexer-fp8-tree+sparse-attn-tree-fp32-v1",
+    "moe": "k31-moe-mxfp4-lut-quack-gemm-slot-combine-v1",
+    "lm_head": "k31-quack-gemm-fixed-ksplit-v1",
+}
+
 
 def profile_id(group: str, backend: str, arith_version: str) -> str | None:
     """Profile id of ``group`` on ``backend`` under contract ``arith_version``; the one lookup
-    the trainer and the rollout both record. Only ``kda_norm`` on ``cuda`` depends on the
-    version (its dweight reduction, :data:`KDA_NORM_CUDA_PROFILES`); every other id is
-    :data:`PROFILES` ``[(group, backend)]``."""
+    the trainer and the rollout both record. Two things depend on the version, both on ``cuda``:
+    the dweight reduction of ``kda_norm`` (:data:`KDA_NORM_CUDA_PROFILES`) and the GEMM of the
+    :data:`QUACK_PROFILES` groups; every other id is :data:`PROFILES` ``[(group, backend)]``."""
     if arith_version not in ARITH_PARAMS:
         raise ValueError(f"unknown ARITH {arith_version!r}; expected one of {tuple(ARITH_PARAMS)}")
     if (group, backend) == ("kda_norm", "cuda"):
         return KDA_NORM_CUDA_PROFILES[ARITH_PARAMS[arith_version]["kda_norm_dw_tile_rows"]]
+    if backend == "cuda" and ARITH_GEMM[arith_version] == "quack" and group in QUACK_PROFILES:
+        return QUACK_PROFILES[group]
     return PROFILES.get((group, backend))
 
 
@@ -254,6 +274,11 @@ def arith(env: Mapping[str, str] | None = None) -> str:
     if value not in ARITH_BACKENDS:
         raise ValueError(f"{ARITH}={value!r}; expected one of {tuple(ARITH_BACKENDS)}")
     return value
+
+
+def gemm_impl(env: Mapping[str, str] | None = None) -> str:
+    """``det`` or ``quack``: the BF16 GEMM of this process's contract (:data:`ARITH_GEMM`)."""
+    return ARITH_GEMM[arith(env)]
 
 
 def backend_names(env: Mapping[str, str] | None = None) -> dict[str, object]:
@@ -316,6 +341,7 @@ __all__ = [
     "ALLOWED_BACKENDS",
     "ARITH",
     "ARITH_BACKENDS",
+    "ARITH_GEMM",
     "ARITH_PARAMS",
     "BOOTSTRAP_DIR",
     "DEFAULT_ARITH",

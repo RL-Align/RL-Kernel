@@ -158,3 +158,15 @@ def test_attributes_the_layout_paths_read():
     src = inspect.getsource(moe.FusedMoE.__init__)
     for name in ("num_experts", "moe_ep_size", "moe_ep_rank", "moe_tp_size"):
         assert f"self.{name} = " in src, name
+
+
+def test_graph_memory_saver_api_the_scratch_region_uses():
+    """The scratch must be released with the graph memory of the full decode backend."""
+    from sglang.srt.constants import GPU_MEMORY_ALL_TYPES, GPU_MEMORY_TYPE_CUDA_GRAPH
+    from sglang.srt.model_executor.runner_backend import full_cuda_graph_backend as full
+    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+    source = inspect.getsource(full.FullCudaGraphBackend)
+    assert "self._memory_saver_adapter" in source and "tag=GPU_MEMORY_TYPE_CUDA_GRAPH" in source
+    assert GPU_MEMORY_TYPE_CUDA_GRAPH in GPU_MEMORY_ALL_TYPES
+    assert "enable_cpu_backup" in inspect.signature(TorchMemorySaverAdapter.region).parameters

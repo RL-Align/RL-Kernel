@@ -75,7 +75,7 @@ def _active(op: str) -> bool:
     b = _binding()
     active = b.state().k31_active and b.state().backend(op) != "native"
     if active:
-        sm.require_tile_gemm()
+        sm.require_gemm()
     return active
 
 
@@ -94,7 +94,7 @@ def _visit(op: str, entry: str, *, native: bool = False) -> None:
 def sm_profile(op: str) -> str:
     from rl_engine.integrations.common import kimi_k31_strict_env as env
 
-    return env.profile_id(op, "cuda", "v4") or op
+    return env.profile_id(op, "cuda", env.arith()) or op
 
 
 # ------------------------------------------------------------------ gemm + tp_reduce: TE linears
@@ -106,6 +106,14 @@ def _tp_group(module: Any) -> Any:
         if group is not None:
             return group
     return None
+
+
+def _k_sharded(weight: Any) -> bool:
+    """Megatron's mark of a row-parallel weight; it is set at TP 1 too."""
+    return (
+        bool(getattr(weight, "tensor_model_parallel", False))
+        and getattr(weight, "partition_dim", -1) == 1
+    )
 
 
 def _strict_te_linear_forward(native: Callable[..., Any]) -> Callable[..., Any]:
@@ -137,7 +145,9 @@ def _strict_te_linear_forward(native: Callable[..., Any]) -> Callable[..., Any]:
                 )
             else:
                 x = copy_to_tensor_model_parallel_region(x, group=group)
-        y = sm.strict_linear(x, weight)
+        if mode != "row" and _k_sharded(weight) and sm.gemm_impl() == "quack":
+            raise RuntimeError(f"strict Kimi-K3.1: K-sharded TELinear in parallel_mode {mode!r}")
+        y = sm.strict_linear(x, weight, slices=sm.row_slices(tp) if mode == "row" else 1)
         if mode == "row" and tp > 1:
             if _active("tp_reduce"):
                 y = sm.tp_reduce_scatter(y, group) if sp else sm.tp_all_reduce(y, group)
@@ -185,6 +195,16 @@ def _hook_te(module: Any) -> None:
 # ------------------------------------------------------------------ gemm: torch F.linear
 
 
+def _f_linear_slices(weight: torch.Tensor) -> int:
+    """Canonical K slices of an ``F.linear`` weight. Miles runs two row-parallel GEMMs this way, the
+    KDA ``out_proj`` and the ``A`` of a row-parallel adapter, and marks both weights."""
+    if sm.gemm_impl() != "quack" or not _k_sharded(weight):
+        return 1
+    from megatron.core import parallel_state
+
+    return sm.row_slices(int(parallel_state.get_tensor_model_parallel_world_size()))
+
+
 def _strict_f_linear(input: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None):
     if (
         input.is_cuda
@@ -194,7 +214,7 @@ def _strict_f_linear(input: torch.Tensor, weight: torch.Tensor, bias: torch.Tens
         and _active("gemm")
     ):
         _visit("gemm", "F.linear")
-        return sm.strict_linear(input, weight, bias)
+        return sm.strict_linear(input, weight, bias, _f_linear_slices(weight))
     return _F_LINEAR_NATIVE(input, weight, bias)
 
 
@@ -366,11 +386,57 @@ def _expert_weights(experts: Any, i: int) -> tuple[torch.Tensor, torch.Tensor, t
     return w13[:half], w13[half:], w2
 
 
-def _expert_lora(experts: Any, i: int) -> sm.ExpertLoRA | None:
-    """Local expert ``i``'s routed-expert LoRA from Miles' grouped adapters
-    (``lora_fc1_adapter``: shared ``w1_A / w3_A``, per-expert ``w1_B / w3_B``;
-    ``lora_fc2_adapter``: per-expert ``w2_A``, shared ``w2_B``), or ``None`` without adapters.
-    The strict block replaces the grouped linears' forwards, so it applies them itself."""
+#: experts whose BF16 weights exist at once in :func:`_grouped_experts` (66 MB each)
+EXPERT_CHUNK = 32
+
+
+def _stacked_weights(linear: Any, experts: list[int]) -> torch.Tensor:
+    """BF16 ``[G, rows, cols]`` of the listed local experts of a grouped linear."""
+    raw = torch.stack([getattr(linear, f"weight{i}").detach() for i in experts])
+    if raw.dtype != torch.uint8:
+        return raw.to(torch.bfloat16)
+    cols = raw.shape[2] * 32 // 17
+    half = cols // 2
+    index = torch.arange(len(experts), device=raw.device)
+    return sm.dequant_mxfp4_experts(raw[..., :half], raw[..., half:], index, cols)
+
+
+def _grouped_experts(
+    experts: Any, x: torch.Tensor, ids: torch.Tensor, lo: int, hi: int, out: torch.Tensor
+) -> None:
+    """The per-expert loop of ``make_moe_forward`` in a few grouped calls per layer: fills
+    ``out [t, k, latent]`` for the experts ``[lo, hi)`` with the same bits."""
+    active, tok, slot, counts = sm.expert_groups(ids, lo, hi)
+    if not counts:
+        return
+    names = active.tolist()
+    chunks = [counts[a : a + EXPERT_CHUNK] for a in range(0, len(counts), EXPERT_CHUNK)]
+    sizes = [sum(c) for c in chunks]
+    rows = sm._TakeRowsFn.apply(x, tok, slot, ids.shape[1])
+    done = 0
+    for size, xc, tc, sc in zip(chunks, rows.split(sizes), tok.split(sizes), slot.split(sizes)):
+        mine = names[done : done + len(size)]
+        group = torch.repeat_interleave(
+            torch.arange(len(size), dtype=torch.int32, device=x.device),
+            torch.tensor(size, device=x.device),
+            output_size=xc.shape[0],
+        )
+        o = sm.expert_mlp_grouped(
+            xc, group, size,
+            functools.partial(_stacked_weights, experts.linear_fc1, mine),
+            functools.partial(_stacked_weights, experts.linear_fc2, mine),
+            sm.SITU_BETA, sm.SITU_LINEAR_BETA,
+            _expert_lora(experts, active[done : done + len(size)]),
+        )  # fmt: skip
+        out.index_put_((tc, sc), o)
+        done += len(size)
+
+
+def _expert_lora(experts: Any, i: int | torch.Tensor) -> sm.ExpertLoRA | None:
+    """Local expert ``i``'s (or, for a tensor of experts, their stacked) routed-expert LoRA from
+    Miles' grouped adapters (``lora_fc1_adapter``: shared ``w1_A / w3_A``, per-expert ``w1_B /
+    w3_B``; ``lora_fc2_adapter``: per-expert ``w2_A``, shared ``w2_B``), or ``None`` without
+    adapters. The strict block replaces the grouped linears' forwards, so it applies them itself."""
     fc1 = getattr(experts, "lora_fc1_adapter", None)
     fc2 = getattr(experts, "lora_fc2_adapter", None)
     if fc1 is None and fc2 is None:
@@ -468,7 +534,11 @@ def make_moe_forward(native: Callable[..., Any]) -> Callable[..., Any]:
             x_all, ids_all = x_lat, ids
         out_local = x_all.new_zeros((ids_all.shape[0], ids_all.shape[1], x_all.shape[1]))
         experts = self.experts
-        for e, tok, slot in sm.expert_plan(ids_all, lo, hi):
+        # det_gemm's grouped kernel needs whole row tiles per expert: v4 keeps the loop
+        grouped = sm.gemm_impl() == "quack"
+        if grouped:
+            _grouped_experts(experts, x_all, ids_all, lo, hi, out_local)
+        for e, tok, slot in [] if grouped else sm.expert_plan(ids_all, lo, hi):
             w1, w3, w2 = _expert_weights(experts, e - lo)
             tok_d, slot_d = tok.to(x_all.device), slot.to(x_all.device)
             o = sm.expert_mlp(

@@ -77,7 +77,9 @@ def test_arith_v3_is_v2_with_the_tile_tree_norm_dweight():
     assert env.profile_id("kda_norm", "cuda", "v1") == "rmsnorm-gated-sigmoid-cuda-v1"
     for version in env.ARITH_BACKENDS:
         for key, profile in env.PROFILES.items():
-            if key != ("kda_norm", "cuda"):
+            if version == "v5" and key[1] == "cuda" and key[0] in env.QUACK_PROFILES:
+                assert env.profile_id(*key, version) == env.QUACK_PROFILES[key[0]] != profile
+            elif key != ("kda_norm", "cuda"):
                 assert env.profile_id(*key, version) == profile
     with pytest.raises(ValueError, match="unknown ARITH"):
         env.profile_id("kda", "cuda", "v9")
