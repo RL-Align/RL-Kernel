@@ -30,6 +30,7 @@ differ.
 import math
 from typing import Optional, Union
 
+import numpy as np
 import torch
 
 
@@ -129,3 +130,69 @@ def sde_step_with_logprob(
     if return_dt_and_std_dev_t:
         return prev_sample, log_prob, prev_sample_mean, std_dev_t, torch.sqrt(-1 * dt)
     return prev_sample, log_prob, prev_sample_mean, std_dev_t * torch.sqrt(-1 * dt)
+
+
+# From train_wan2_1_vace.py, the statements of the training loop from the clipped advantages to
+# the loss. ``dt_ref`` is the last result of the step with ``return_dt_and_std_dev_t=True``.
+# Edits: a function around the statements, without the print of the ratio.
+def grpo_loss(
+    config, sample, j, log_prob, prev_sample_mean, prev_sample_mean_ref, std_dev_t, dt_ref
+):
+    # grpo logic
+    advantages = torch.clamp(
+        sample["advantages"][:, j],
+        -config.train.adv_clip_max,
+        config.train.adv_clip_max,
+    )
+    ratio = torch.exp(log_prob - sample["log_probs"][:, j])
+    unclipped_loss = -advantages * ratio
+    clipped_loss = -advantages * torch.clamp(
+        ratio,
+        1.0 - config.train.clip_range,
+        1.0 + config.train.clip_range,
+    )
+    policy_loss = torch.mean(torch.maximum(unclipped_loss, clipped_loss))
+
+    if config.train.beta > 0:
+        kl_loss = ((prev_sample_mean - prev_sample_mean_ref) ** 2).mean(
+            dim=(1, 2, 3), keepdim=True
+        ) / (2 * (std_dev_t * dt_ref) ** 2)
+        kl_loss = torch.mean(kl_loss)
+        loss = policy_loss + config.train.beta * kl_loss
+    else:
+        loss = policy_loss
+    return loss
+
+
+# From flow_grpo/stat_tracking.py.
+# Edit: without the methods that this file does not need, ``get_stats`` and ``clear``.
+class PerPromptStatTracker:
+    def __init__(self, global_std=False):
+        self.global_std = global_std
+        self.stats = {}
+        self.history_prompts = set()
+
+    # exp reward is for rwr
+    def update(self, prompts, rewards, exp=False):
+        prompts = np.array(prompts)
+        rewards = np.array(rewards, dtype=np.float64)
+        unique = np.unique(prompts)
+        advantages = np.empty_like(rewards) * 0.0
+        for prompt in unique:
+            prompt_rewards = rewards[prompts == prompt]
+            if prompt not in self.stats:
+                self.stats[prompt] = []
+            self.stats[prompt].extend(prompt_rewards)
+            self.history_prompts.add(hash(prompt))  # Add hash of prompt to history_prompts
+        for prompt in unique:
+            self.stats[prompt] = np.stack(self.stats[prompt])
+            prompt_rewards = rewards[
+                prompts == prompt
+            ]  # Fix: Recalculate prompt_rewards for each prompt
+            mean = np.mean(self.stats[prompt], axis=0, keepdims=True)
+            if self.global_std:
+                std = np.std(rewards, axis=0, keepdims=True) + 1e-4  # Use global std of all rewards
+            else:
+                std = np.std(self.stats[prompt], axis=0, keepdims=True) + 1e-4
+            advantages[prompts == prompt] = (prompt_rewards - mean) / std
+        return advantages
