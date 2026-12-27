@@ -1,208 +1,215 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Record of a synthetic rollout with three chunks and two blocks (RFC #1354 row 02)."""
+"""Record of a synthetic rollout with three chunks, four steps and two blocks (RFC #1354 row 02)."""
 
 import hashlib
-import json
-import re
 from dataclasses import replace
+from itertools import product
 
+import numpy as np
 import pytest
 import torch
-from safetensors import safe_open
-from safetensors.torch import save_file
 
-from rl_engine.models.wan.stream_record import (
-    CacheEntry,
-    Chunk,
-    Step,
-    digest,
-    first_divergence,
-    load_chunk,
-    save_chunk,
-)
+from rl_engine.models.wan.stream_record import CacheEntry, StreamChunk, compare_streams, digest
+from rl_engine.models.wan.trajectory import TrajectoryMismatch
 
-ENTRY = [
-    *("frames[0]", "frames[1]", "frames[2]", "positions[0]", "positions[1]", "positions[2]"),
-    *("rotated", "adapter_version", "keys", "values"),
-]
-STEP = [
-    *("adapter_version", "timestep", "sigmas", "latents", "blocks[0]", "blocks[1]"),
-    *("velocity", "clean_estimate", "noise", "log_prob"),
-]
-# Every value of a chunk in the order in which the model reaches it.
-PLACES = [
-    *("index", "start_frame", "prompt_id", "noise"),
-    *(f"history[{block}].{name}" for block in (0, 1) for name in ENTRY),
-    *(f"steps[{idx}].{name}" for idx in range(4) for name in STEP),
-    *("steps[4].adapter_version", "steps[4].timestep", "steps[4].latents"),
-    *(f"steps[4].blocks[{block}].{name}" for block in (0, 1) for name in ENTRY),
-]
+pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
 def rollout():
     rng = torch.Generator().manual_seed(1354)
-    sigmas = torch.tensor([1.0, 0.9375, 0.8333333, 0.625, 0.0])
-    log_probs = torch.randn(1, 3, generator=rng)
+    sigmas = torch.tensor([1.0, 0.9375, 0.8333333, 0.625, 0.0]).expand(2, -1)
+    timesteps = 1000 * sigmas[:, :-1]
+    adapter_version = np.str_("lora-1")  # a string that ``load`` rejects
 
-    def make_latents():
-        return torch.randn(1, 2, 3, 4, 4, generator=rng).transpose(1, 2)
-
-    def make_entry(rotated, frames):
-        keys, values = torch.randn(2, 1, 4 * len(frames), 2, 8, generator=rng).bfloat16()
+    def make_entries(rotated, frames):
         positions = frames if rotated else tuple(range(len(frames)))
-        return CacheEntry(frames, positions, rotated, "lora-1", keys, values)
-
-    def make_step(idx):
-        return Step(
-            adapter_version="lora-1",
-            timestep=torch.full((1, 3), 1000 * sigmas[idx]),
-            sigmas=sigmas[idx : idx + 2],
-            latents=make_latents(),
-            blocks=(torch.randn(1, 12, 16, generator=rng), digest(torch.full((1, 12, 16), idx))),
-            velocity=make_latents(),
-            clean_estimate=make_latents(),
-            noise=make_latents() if idx < 3 else None,
-            log_prob=log_probs[:, idx] if idx < 3 else None,
+        pairs = torch.randn(2, 2, 2, 4 * len(frames), 2, 8, generator=rng).bfloat16()
+        return tuple(
+            CacheEntry(frames, positions, rotated, adapter_version, *pair) for pair in pairs
         )
 
-    chunks = []
-    for index, (rotated, kept) in enumerate([(True, ()), (True, (0, 1, 2)), (False, (0, 4, 5))]):
+    def make_chunk(index, rotated, kept):
         frames = tuple(range(3 * index, 3 * index + 3))
-        last = Step(
-            adapter_version="lora-1",
-            timestep=torch.zeros(1, 3),
-            latents=make_latents(),
-            blocks=(make_entry(rotated, frames), make_entry(rotated, frames)),
+        latents = torch.randn(2, 5, 2, 3, 4, 4, generator=rng)
+        return StreamChunk(
+            profile_id="sf-short",
+            adapter_version=adapter_version,
+            cfg_branches=("positive",),
+            cfg_scale=1.0,
+            prompt_embeds=torch.randn(2, 3, 4, generator=rng).bfloat16(),
+            negative_prompt_embeds=None,
+            all_latents=latents,
+            all_timesteps=timesteps,
+            model_timesteps=timesteps,
+            sigma=sigmas[:, :-1],
+            sigma_next=sigmas[:, 1:],
+            velocity=torch.randn_like(latents[:, 1:]).bfloat16(),
+            noise=torch.randn_like(latents[:, 2:]),
+            all_log_probs=torch.randn(2, 3, generator=rng),
+            index=index,
+            start_frame=frames[0],
+            prompt_id=np.str_(f"prompt-{index}"),
+            step_versions=(adapter_version,) * 4,
+            history=make_entries(rotated, kept) if kept else (),
+            block_outputs=torch.randn(2, 4, 2, 12, 16, generator=rng).bfloat16(),
+            clean_estimates=torch.randn_like(latents[:, 1:]),
+            clean_pass=make_entries(rotated, frames),
         )
-        history = (make_entry(rotated, kept), make_entry(rotated, kept)) if kept else ()
-        steps = (*map(make_step, range(4)), last)
-        chunks.append(Chunk(index, frames[0], f"p{index}", make_latents(), history, steps))
-    return chunks
+
+    return [
+        make_chunk(0, True, ()),
+        make_chunk(1, True, (0, 1, 2)),
+        make_chunk(2, False, (0, 4, 5)),
+    ]
 
 
-def make_variant(node, place, change):
-    """The same record with ``change`` applied at one place, such as ``steps[0].noise``."""
-    part = re.search(r"\w+", place)
-    if not part:
-        return change(node)
-    rest = place[part.end() :]
-    if isinstance(node, tuple):
-        idx = int(part[0])
-        return (*node[:idx], make_variant(node[idx], rest, change), *node[idx + 1 :])
-    return replace(node, **{part[0]: make_variant(getattr(node, part[0]), rest, change)})
+def make_variant(chunk, name, block, **changes):
+    """The entries of a chunk with changes to that of one block."""
+    entries = [*getattr(chunk, name)]
+    entries[block] = entries[block]._replace(**changes)
+    return tuple(entries)
 
 
-def chunk_text(chunk):
-    """Every value of a chunk as text, a kept tensor with its dtype."""
-    return json.dumps(
-        chunk,
-        default=lambda node: (
-            [str(node.dtype), node.tolist()] if isinstance(node, torch.Tensor) else vars(node)
-        ),
-    )
+def test_first_mismatch(rollout):
+    """From the last place to the first, change one more. The comparison has to stop there."""
+    changed = replace(rollout[1])
+    actual = [rollout[0], changed, rollout[2]]
+
+    def check(field, step=None, tensor=None):
+        if tensor is not None:
+            tensor[1].view(-1)[-1] += 1
+        place = (1, TrajectoryMismatch(field, step, int(tensor is not None)))
+        assert compare_streams(rollout, actual) == compare_streams(actual, rollout) == place
+
+    def check_entries(name):
+        for block in (1, 0):
+            entry = getattr(changed, name)[block]
+            check(f"{name}[{block}].values", None, entry.values)
+            check(f"{name}[{block}].keys", None, entry.keys)
+            object.__setattr__(changed, name, make_variant(changed, name, block, frames=(9, 9, 9)))
+            check(f"{name}[{block}]")
+
+    check_entries("clean_pass")
+    for step in (3, 2, 1, 0):
+        if step < 3:
+            check("all_log_probs", step, changed.all_log_probs[:, step])
+        check("all_latents", step, changed.all_latents[:, step + 1])
+        for name in (*["noise"] * (step < 3), "clean_estimates", "velocity"):
+            check(name, step, getattr(changed, name)[:, step])
+        for block in (1, 0):
+            check(f"block_outputs[{block}]", step, changed.block_outputs[:, step, block])
+        for name in ("sigma_next", "sigma", "model_timesteps", "all_timesteps"):
+            check(name, step, getattr(changed, name)[:, step])
+    check("all_latents", None, changed.all_latents[:, 0])
+    check_entries("history")
 
 
-def test_digest():
-    table = torch.tensor([[1.0, -0.0, 3.0]])
-    for tensor in (table, table[:, 1]):
-        sha256 = hashlib.sha256(tensor.numpy().tobytes()).hexdigest()
-        assert digest(tensor) == f"torch.float32{list(tensor.shape)} {sha256}"
-
-
-def test_round_trip(rollout, tmp_path):
-    """Three chunks with tensors, and one with only their digests, which compares as equal."""
-    dropped = rollout[1]
-    for place in PLACES:
-        dropped = make_variant(
-            dropped, place, lambda node: digest(node) if isinstance(node, torch.Tensor) else node
-        )
-    assert first_divergence(rollout, [rollout[0], dropped, rollout[2]]) is None
-    for idx, chunk in enumerate([*rollout, dropped]):
-        path = tmp_path / f"{idx}.safetensors"
-        save_chunk(chunk, path)
-        loaded = load_chunk(path)
-        assert chunk_text(loaded) == chunk_text(chunk)
-        assert first_divergence([chunk], [loaded]) is None
-
-
-def test_first_divergence(rollout):
-    """From the last value to the first, change one more. The comparison has to stop there."""
-
-    def change(value):
-        if isinstance(value, torch.Tensor):
-            value = value.clone(memory_format=torch.contiguous_format)
-            value.view(-1)[-1] += 1
-            return value
-        return value + 1 if isinstance(value, int) else "changed"
-
-    assert first_divergence(rollout, rollout) is None
-    chunk = rollout[1]
-    for place in reversed(PLACES):
-        chunk = make_variant(chunk, place, change)
-        assert first_divergence(rollout, [rollout[0], chunk, rollout[2]]) == f"chunk[1].{place}"
-        assert first_divergence([rollout[1]], [chunk]) == f"chunk[1].{place}"
-
-
-def test_missing_parts(rollout):
-    chunk = rollout[1]
-    skipped = replace(chunk, steps=chunk.steps[:-1])
-    sparse = make_variant(chunk, "steps[0].blocks", lambda _: ())
-    silent = make_variant(chunk, "steps[1].noise", lambda _: None)
-    for other, place in (
-        ([rollout[0]], "chunk[1]"),
-        ([rollout[0], skipped], "chunk[1].steps[4]"),
-        ([rollout[0], sparse], "chunk[1].steps[0].blocks[0]"),
-        ([rollout[0], silent], "chunk[1].steps[1].noise"),
+def test_first_changed_identity(rollout):
+    chunk = rollout[2]
+    for changes, field, sample in (
+        ({"start_frame": 0}, "start_frame", None),
+        ({"prompt_id": "prompt-1"}, "prompt_id", None),
+        ({"step_versions": ("none",) * 4, "clean_pass": ()}, "step_versions", None),
+        ({"history": chunk.history[:1]}, "history[1]", None),
+        ({"history": make_variant(chunk, "history", 1, positions=(0, 1, 3))}, "history[1]", 0),
+        ({"history": make_variant(chunk, "history", 1, rotated=True)}, "history[1]", 0),
+        ({"clean_pass": ()}, "clean_pass[0]", None),
     ):
-        assert first_divergence(rollout[:2], other) == place
-        assert first_divergence(other, rollout[:2]) == place
+        changed = [*rollout[:2], replace(chunk, **changes)]
+        place = (2, TrajectoryMismatch(field, None, sample))
+        assert compare_streams(rollout, changed) == compare_streams(changed, rollout) == place
+    missing = (2, TrajectoryMismatch("index"))
+    assert compare_streams(rollout, rollout[:2]) == compare_streams(rollout[:2], rollout) == missing
+    assert compare_streams(rollout, [*rollout[:2], replace(chunk, index=3)]) == missing
 
 
 def test_swapped_noise(rollout):
-    first, second = (rollout[1].steps[idx].noise for idx in (0, 1))
-    swapped = make_variant(rollout[1], "steps[0].noise", lambda _: second)
-    swapped = make_variant(swapped, "steps[1].noise", lambda _: first)
-    assert first_divergence(rollout, [rollout[0], swapped, rollout[2]]) == "chunk[1].steps[0].noise"
-    initial = [replace(rollout[idx], noise=rollout[1 - idx].noise) for idx in (0, 1)]
-    assert first_divergence(rollout, [*initial, rollout[2]]) == "chunk[0].noise"
+    chunk = rollout[1]
+    swapped = replace(chunk, noise=chunk.noise[:, [0, 2, 1]])
+    assert compare_streams([chunk], [swapped]) == (1, TrajectoryMismatch("noise", 1, 0))
+    swapped = [replace(x) for x in rollout[:2]]
+    for actual, expected in zip(swapped, rollout[1::-1]):
+        actual.all_latents[:, 0] = expected.all_latents[:, 0]
+    assert compare_streams(rollout[:2], swapped) == (0, TrajectoryMismatch("all_latents", None, 0))
 
 
-def test_changed_file(rollout, tmp_path):
-    path = tmp_path / "chunk.safetensors"
-    save_chunk(rollout[1], path)
-    with safe_open(path, framework="pt") as file:
-        tensors, metadata = {name: file.get_tensor(name) for name in file.keys()}, file.metadata()
-    for name, tensor in tensors.items():
-        for changed in (tensor + 1, tensor.unsqueeze(0)):
-            save_file({**tensors, name: changed}, path, metadata=metadata)
-            with pytest.raises(ValueError, match="holds"):
-                load_chunk(path)
-    record = metadata["chunk"].replace('"start_frame": 3', '"start_frame": 6')
-    save_file(tensors, path, metadata={**metadata, "chunk": record})
-    with pytest.raises(ValueError, match="record in .* has changed"):
-        load_chunk(path)
+def test_digest():
+    """The digest of a sample does not depend on the others, but on dtype and shape."""
+    tensor = torch.tensor([[1.0, -0.0, 3.0], [1.0, 0.0, 3.0]])
+    for columns in (slice(None), slice(None, None, 2), 1):
+        rows = tensor[:, columns]
+        for row, actual in zip(rows, digest(rows), strict=True):
+            header = f"torch.float32{list(row.shape)}".encode()
+            assert bytes(actual) == hashlib.sha256(header + row.numpy().tobytes()).digest()
 
 
-def test_adapter_version(rollout, tmp_path):
-    path = tmp_path / "chunk.safetensors"
-    # The KL forwards of TempAct run without the adapter on history built with it, and write no K/V.
-    forwards = tuple(replace(step, adapter_version=None) for step in rollout[1].steps[:4])
-    reference = replace(rollout[1], steps=forwards)
-    save_chunk(reference, path)
-    assert chunk_text(load_chunk(path)) == chunk_text(reference)
-    for chunk, nodes, version in (
-        (rollout[0], ["steps[1]"], "lora-0"),
-        (rollout[0], ["steps[4].blocks[1]"], "lora-0"),
-        (rollout[0], ["steps[4].blocks[0]", "steps[4].blocks[1]"], "lora-0"),
-        (rollout[1], ["history[0]", "history[1]"], "lora-0"),
-        (rollout[1], ["steps[4]"], None),
-        (reference, ["history[1]"], "lora-0"),
+def test_round_trip(rollout, tmp_path):
+    """Each chunk is stored on its own, chunk 2 with digests, which equal the tensors."""
+
+    def make_digests(entries):
+        return tuple(x._replace(keys=digest(x.keys), values=digest(x.values)) for x in entries)
+
+    chunk = rollout[2]
+    hashed = replace(
+        chunk,
+        history=make_digests(chunk.history),
+        block_outputs=digest(chunk.block_outputs.flatten(0, 2)).view(2, 4, 2, 32),
+        clean_pass=make_digests(chunk.clean_pass),
+    )
+    loaded = []
+    for saved in (*rollout[:2], hashed):
+        saved.save(tmp_path / "chunk.pt")
+        loaded.append(StreamChunk.load(tmp_path / "chunk.pt"))
+    assert compare_streams(rollout, loaded) is None
+    actual, expected = loaded[1], rollout[1]
+    assert actual.prompt_id == "prompt-1"
+    assert torch.equal(actual.block_outputs, expected.block_outputs)
+    pairs = zip(actual.history + actual.clean_pass, expected.history + expected.clean_pass)
+    assert all(torch.equal(x, y) for pair in pairs for x, y in zip(pair[0][4:], pair[1][4:]))
+
+
+def test_shared_buffer(rollout):
+    """K/V are copied without the rest of the cache. Only whole buffers can be handed over."""
+    cache = torch.randn(2, 8, 2, 8, requires_grad=True)
+    views = cache[:, :4], cache[:, 4:6]
+    buffers = [x.clone() for x in views]
+    pairs = views, (buffers[0], views[1]), (views[0], buffers[1]), buffers
+    for pair, take_ownership in product(pairs, (False, True)):
+        entry = rollout[0].clean_pass[0]._replace(keys=pair[0], values=pair[1])
+        chunk = replace(
+            rollout[0], history=(entry,), clean_pass=(entry,), take_ownership=take_ownership
+        )
+        assert (chunk.velocity.data_ptr() == rollout[0].velocity.data_ptr()) == take_ownership
+        for recorded in chunk.history + chunk.clean_pass:
+            for tensor, source, buffer in zip(recorded[4:], pair, buffers):
+                assert torch.equal(tensor, source) and not tensor.requires_grad
+                is_shared = tensor.data_ptr() == source.data_ptr()
+                assert is_shared == (take_ownership and source is buffer)
+                assert tensor.untyped_storage().nbytes() == tensor.nbytes
+
+
+def test_adapter_version(rollout):
+    chunk = rollout[1]
+    # The KL forward of TempAct runs without the adapter on history built with it, if there is any.
+    replace(rollout[0], step_versions=("none",) * 4, clean_pass=())
+    reference = replace(chunk, step_versions=("none",) * 4, clean_pass=())
+    for base, changes in (
+        (chunk, {"step_versions": ("old",) * 4}),
+        (chunk, {"step_versions": ("none",) * 4}),
+        (chunk, {"step_versions": ("lora-1",) * 3}),
+        (chunk, {"step_versions": ("lora-1",) * 3 + ("none",)}),
+        (chunk, {"history": make_variant(chunk, "history", 1, adapter_version="old")}),
+        (chunk, {"clean_pass": make_variant(chunk, "clean_pass", 1, adapter_version="old")}),
+        (reference, {"adapter_version": "lora-2"}),
+        (reference, {"step_versions": ("lora-1",) + ("none",) * 3}),
+        (reference, {"history": make_variant(chunk, "history", 0, adapter_version="none")}),
     ):
-        for node in nodes:
-            chunk = make_variant(chunk, f"{node}.adapter_version", lambda _: version)
-        save_chunk(chunk, path)
-        with pytest.raises(ValueError, match=f"chunk {chunk.index} mixes .*'{version}'"):
-            load_chunk(path)
+        with pytest.raises(ValueError, match="mixes adapters") as error:
+            replace(base, **changes)
+    assert str(error.value) == (
+        "chunk 1 of lora-1 mixes adapters: steps ('none', 'none', 'none', 'none'), "
+        "cache ['lora-1', 'none']"
+    )
