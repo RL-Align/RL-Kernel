@@ -73,7 +73,8 @@ def test_other_schema(record, tmp_path):
 
 
 def test_mismatch_order(record):
-    """One bit is found in every tensor but ``denoise_inds``, and the earliest is named."""
+    """One bit is found in every tensor but ``denoise_inds``, and the earliest is named, also if a
+    record has its cameras in another order."""
     changes = [(Mismatch(name, None, 1), (name, 1)) for name in INPUTS]
     changes += [(Mismatch("timesteps", step), ("timesteps", step)) for step in range(4)]
     for step in range(3):
@@ -81,7 +82,7 @@ def test_mismatch_order(record):
             changes.append((Mismatch(name, step, 1), (name, 1, step)))
         changes.append((Mismatch("chains", step, 1), ("chains", 1, step + 1)))
     changes += [(Mismatch("prev_logprobs", None, i), ("prev_logprobs", i)) for i in range(2)]
-    changed = record
+    changed = replace(record, image=dict(reversed(record.image.items())))
     for mismatch, (name, *index) in reversed(changes):
         found = first_mismatch(record, make_change(record, name, *index))
         assert (found.field, found.step, found.sample) == mismatch
@@ -190,8 +191,5 @@ def test_image_slots(record):
         replace(record, image=images)
     assert str(error.value) == f"image_mask: {list(SLOTS)}, expected {list(SLOTS[:2])}"
     masks = {slot: record.image_mask[slot] for slot in SLOTS[:2]}
-    changed = make_change(make_change(record, INPUTS[0], 1), INPUTS[1], 1)
-    turned = replace(record, image=dict(reversed(record.image.items())))
-    assert first_mismatch(turned, changed) == Mismatch(INPUTS[0], None, 1)
     fewer = replace(record, image=images, image_mask=masks)
     assert first_mismatch(record, fewer) == Mismatch("image")
