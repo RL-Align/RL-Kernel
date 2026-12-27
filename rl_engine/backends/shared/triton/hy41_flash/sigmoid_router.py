@@ -83,10 +83,10 @@ if _TRITON_AVAILABLE:
         BLOCK_E: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
-        pid_t = tl.program_id(0)
-        pid_e = tl.program_id(1)
-        ot = (pid_t * BLOCK_T + tl.arange(0, BLOCK_T)).to(tl.int64)
-        oe = (pid_e * BLOCK_E + tl.arange(0, BLOCK_E)).to(tl.int64)
+        pid_t = tl.program_id(0).to(tl.int64)
+        pid_e = tl.program_id(1).to(tl.int64)
+        ot = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        oe = pid_e * BLOCK_E + tl.arange(0, BLOCK_E)
         oh = tl.arange(0, BLOCK_H).to(tl.int64)
         t_mask = ot < T
         e_mask = oe < E
@@ -252,10 +252,10 @@ if _TRITON_AVAILABLE:
         OUT_BF16: tl.constexpr,
     ):
         t = tl.program_id(0).to(tl.int64)
-        pid_h = tl.program_id(1)
+        pid_h = tl.program_id(1).to(tl.int64)
         if t >= T:
             return
-        oh = (pid_h * BLOCK_H + tl.arange(0, BLOCK_H)).to(tl.int64)
+        oh = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
         h_mask = oh < H
         acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
         for slot in range(TOP_K):
@@ -288,10 +288,10 @@ if _TRITON_AVAILABLE:
         BLOCK_H: tl.constexpr,
         BLOCK_T: tl.constexpr,
     ):
-        pid_e = tl.program_id(0)
-        pid_h = tl.program_id(1)
-        oe = (pid_e * BLOCK_E + tl.arange(0, BLOCK_E)).to(tl.int64)
-        oh = (pid_h * BLOCK_H + tl.arange(0, BLOCK_H)).to(tl.int64)
+        pid_e = tl.program_id(0).to(tl.int64)
+        pid_h = tl.program_id(1).to(tl.int64)
+        oe = pid_e * BLOCK_E + tl.arange(0, BLOCK_E)
+        oh = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
         ot = tl.arange(0, BLOCK_T).to(tl.int64)
         e_mask = oe < E
         h_mask = oh < H
