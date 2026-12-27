@@ -265,3 +265,36 @@ def test_hy41_sigmoid_gate_mul_fwd_bwd_vs_fp64():
     torch.testing.assert_close(y.double(), y_ref, atol=2e-2, rtol=1e-2)
     torch.testing.assert_close(x_req.grad.double(), x_ref.grad, atol=3e-2, rtol=2e-2)
     torch.testing.assert_close(g_req.grad.double(), g_ref.grad, atol=3e-2, rtol=2e-2)
+
+
+@_requires_cuda_triton()
+def test_hy41_long_context_grid_and_int64_offset_regression():
+    """Verify S > 65,535 gridDim.x placement and (when >=24 GiB free) numel > 2^31 int64 offsets."""
+    from rl_engine.backends.shared.triton.hy41_flash.gated_mla import (
+        interleaved_mrope_triton,
+        sigmoid_gate_mul_backward_triton,
+        sigmoid_gate_mul_forward_triton,
+    )
+
+    # S = 70,000 > 65,535 (CUDA gridDim.y cap) must succeed without invalid-config launch failure.
+    s_long = 70000
+    pos = torch.arange(s_long, device="cuda", dtype=torch.int64).view(1, 1, s_long)
+    pos_3d = pos.expand(3, 1, s_long).contiguous()
+    cos_l, sin_l = compute_interleaved_mrope_cos_sin(pos_3d, rope_theta=1e4)
+    x_long = torch.randn(1, 2, s_long, 64, device="cuda", dtype=torch.bfloat16)
+    y_long = interleaved_mrope_triton(x_long, cos_l, sin_l)
+    assert y_long.shape == x_long.shape and bool(torch.isfinite(y_long).all())
+
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes >= 24 * 1024**3:
+        n_big = (1 << 31) + 4096
+        xb = torch.full((n_big,), 1.5, device="cuda", dtype=torch.bfloat16)
+        gb = torch.zeros((n_big,), device="cuda", dtype=torch.bfloat16)
+        ob = sigmoid_gate_mul_forward_triton(xb, gb)
+        assert float(ob[0].item()) == 0.75 and float(ob[1 << 31].item()) == 0.75
+        assert float(ob[-1].item()) == 0.75
+        # Verify backward beyond 2^31 (dx only to keep peak VRAM ~17 GiB).
+        dx_b, _ = sigmoid_gate_mul_backward_triton(xb, gb, ob, need_x=True, need_g=False)
+        assert float(dx_b[-1].item()) == 0.375
+        del xb, gb, ob, dx_b
+        torch.cuda.empty_cache()

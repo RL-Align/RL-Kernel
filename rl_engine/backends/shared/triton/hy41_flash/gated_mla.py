@@ -83,8 +83,8 @@ if _TRITON_AVAILABLE:
         INVERSE: tl.constexpr,
         OUT_BF16: tl.constexpr,
     ):
-        bh = tl.program_id(0).to(tl.int64)
-        s = tl.program_id(1).to(tl.int64)
+        s = tl.program_id(0).to(tl.int64)
+        bh = tl.program_id(1).to(tl.int64)
         b = bh // H
         h = bh - b * H
         if b >= B or s >= S:
@@ -153,24 +153,24 @@ if _TRITON_AVAILABLE:
         BLOCK_N: tl.constexpr,
         OUT_BF16: tl.constexpr,
     ):
-        bh = tl.program_id(0).to(tl.int64)
-        pid_m = tl.program_id(1)
+        pid_m = tl.program_id(0).to(tl.int64)
+        bh = tl.program_id(1).to(tl.int64)
         b = bh // H
         h = bh - b * H
         if b >= B:
             return
 
-        om = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        q_row0 = pid_m * BLOCK_M
+        om_local = tl.arange(0, BLOCK_M)
+        om = q_row0 + om_local
         m_mask = om < S_Q
         q_pos = om + q_offset
-        d_qk = tl.arange(0, D_QK).to(tl.int64)
-        d_v = tl.arange(0, D_V).to(tl.int64)
+        d_qk = tl.arange(0, D_QK)
+        d_v = tl.arange(0, D_V)
 
         q = tl.load(
-            q_ptr
-            + b * stride_qb
-            + h * stride_qh
-            + om[:, None] * stride_qs
+            (q_ptr + b * stride_qb + h * stride_qh + q_row0 * stride_qs)
+            + om_local[:, None] * stride_qs
             + d_qk[None, :] * stride_qd,
             mask=m_mask[:, None],
             other=0.0,
@@ -183,39 +183,29 @@ if _TRITON_AVAILABLE:
         l_i = tl.full((BLOCK_M,), 1.0, dtype=tl.float32)
         acc = tl.zeros((BLOCK_M, D_V), dtype=tl.float32)
 
-        q_max = pid_m * BLOCK_M + BLOCK_M - 1 + q_offset
-        k_end = tl.minimum(S_K, q_max + 1)
+        q_max = q_row0 + BLOCK_M - 1 + q_offset
+        k_end = tl.minimum(S_K.to(tl.int64), q_max + 1)
         if WINDOW_SIZE > 0:
-            q_min = pid_m * BLOCK_M + q_offset
-            k_start = tl.maximum(0, q_min - (WINDOW_SIZE - 1))
+            q_min = q_row0 + q_offset
+            k_start = tl.maximum(tl.full((), 0, tl.int64), q_min - (WINDOW_SIZE - 1))
             k_start = (k_start // BLOCK_N) * BLOCK_N
         else:
-            k_start = 0
+            k_start = tl.full((), 0, tl.int64)
 
-        on_base = tl.arange(0, BLOCK_N).to(tl.int64)
+        on_local = tl.arange(0, BLOCK_N)
+        k_tile_offs = on_local[:, None] * stride_ks + d_qk[None, :] * stride_kd
+        v_tile_offs = on_local[:, None] * stride_vs + d_v[None, :] * stride_vd
+        k_base = k_ptr + b * stride_kb + h * stride_kh + k_start * stride_ks
+        v_base = v_ptr + b * stride_vb + h * stride_vh + k_start * stride_vs
+        k_step = tl.full((), BLOCK_N, tl.int64) * stride_ks
+        v_step = tl.full((), BLOCK_N, tl.int64) * stride_vs
         neg_inf = float("-inf")
 
         for k0 in range(k_start, k_end, BLOCK_N):
-            on = k0 + on_base
+            on = k0 + on_local
             n_mask = on < S_K
-            k = tl.load(
-                k_ptr
-                + b * stride_kb
-                + h * stride_kh
-                + on[:, None] * stride_ks
-                + d_qk[None, :] * stride_kd,
-                mask=n_mask[:, None],
-                other=0.0,
-            )
-            v = tl.load(
-                v_ptr
-                + b * stride_vb
-                + h * stride_vh
-                + on[:, None] * stride_vs
-                + d_v[None, :] * stride_vd,
-                mask=n_mask[:, None],
-                other=0.0,
-            )
+            k = tl.load(k_base + k_tile_offs, mask=n_mask[:, None], other=0.0)
+            v = tl.load(v_base + v_tile_offs, mask=n_mask[:, None], other=0.0)
             qk = tl.dot(q, tl.trans(k), input_precision="ieee") * scale
             valid = m_mask[:, None] & n_mask[None, :] & (on[None, :] <= q_pos[:, None])
             if WINDOW_SIZE > 0:
@@ -229,21 +219,21 @@ if _TRITON_AVAILABLE:
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee")
             m_i = m_new
+            k_base = k_base + k_step
+            v_base = v_base + v_step
 
         out = acc / l_i[:, None]
         lse = m_i + libdevice.log(l_i)
         out_store = out.to(tl.bfloat16) if OUT_BF16 else out
         tl.store(
-            out_ptr
-            + b * stride_ob
-            + h * stride_oh
-            + om[:, None] * stride_os
+            (out_ptr + b * stride_ob + h * stride_oh + q_row0 * stride_os)
+            + om_local[:, None] * stride_os
             + d_v[None, :] * stride_od,
             out_store,
             mask=m_mask[:, None],
         )
         tl.store(
-            lse_ptr + b * stride_lb + h * stride_lh + om * stride_ls,
+            (lse_ptr + b * stride_lb + h * stride_lh + q_row0 * stride_ls) + om_local * stride_ls,
             lse,
             mask=m_mask,
         )
@@ -272,8 +262,8 @@ if _TRITON_AVAILABLE:
         stride_ls,
         D_V: tl.constexpr,
     ):
-        bh = tl.program_id(0).to(tl.int64)
-        s = tl.program_id(1).to(tl.int64)
+        s = tl.program_id(0).to(tl.int64)
+        bh = tl.program_id(1).to(tl.int64)
         b = bh // H
         h = bh - b * H
         if b >= B or s >= S_Q:
@@ -356,94 +346,83 @@ if _TRITON_AVAILABLE:
         BLOCK_N: tl.constexpr,
         OUT_BF16: tl.constexpr,
     ):
-        bh = tl.program_id(0).to(tl.int64)
-        pid_m = tl.program_id(1)
+        pid_m = tl.program_id(0).to(tl.int64)
+        bh = tl.program_id(1).to(tl.int64)
         b = bh // H
         h = bh - b * H
         if b >= B:
             return
-        om = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        q_row0 = pid_m * BLOCK_M
+        om_local = tl.arange(0, BLOCK_M)
+        om = q_row0 + om_local
         m_mask = om < S_Q
         q_pos = om + q_offset
-        d_qk = tl.arange(0, D_QK).to(tl.int64)
-        d_v = tl.arange(0, D_V).to(tl.int64)
+        d_qk = tl.arange(0, D_QK)
+        d_v = tl.arange(0, D_V)
 
         q = tl.load(
-            q_ptr
-            + b * stride_qb
-            + h * stride_qh
-            + om[:, None] * stride_qs
+            (q_ptr + b * stride_qb + h * stride_qh + q_row0 * stride_qs)
+            + om_local[:, None] * stride_qs
             + d_qk[None, :] * stride_qd,
             mask=m_mask[:, None],
             other=0.0,
         )
         do = tl.load(
-            do_ptr
-            + b * stride_dob
-            + h * stride_doh
-            + om[:, None] * stride_dos
+            (do_ptr + b * stride_dob + h * stride_doh + q_row0 * stride_dos)
+            + om_local[:, None] * stride_dos
             + d_v[None, :] * stride_dod,
             mask=m_mask[:, None],
             other=0.0,
-        ).to(tl.float32)
+        )
         lse = tl.load(
-            lse_ptr + b * stride_lb + h * stride_lh + om * stride_ls,
+            (lse_ptr + b * stride_lb + h * stride_lh + q_row0 * stride_ls) + om_local * stride_ls,
             mask=m_mask,
             other=0.0,
         ).to(tl.float32)
         delta = tl.load(
-            delta_ptr + (b * H + h) * S_Q + om,
+            (delta_ptr + bh * S_Q + q_row0) + om_local,
             mask=m_mask,
             other=0.0,
         ).to(tl.float32)
 
         dq = tl.zeros((BLOCK_M, D_QK), dtype=tl.float32)
-        q_max = pid_m * BLOCK_M + BLOCK_M - 1 + q_offset
-        k_end = tl.minimum(S_K, q_max + 1)
+        q_max = q_row0 + BLOCK_M - 1 + q_offset
+        k_end = tl.minimum(S_K.to(tl.int64), q_max + 1)
         if WINDOW_SIZE > 0:
-            q_min = pid_m * BLOCK_M + q_offset
-            k_start = tl.maximum(0, q_min - (WINDOW_SIZE - 1))
+            q_min = q_row0 + q_offset
+            k_start = tl.maximum(tl.full((), 0, tl.int64), q_min - (WINDOW_SIZE - 1))
             k_start = (k_start // BLOCK_N) * BLOCK_N
         else:
-            k_start = 0
+            k_start = tl.full((), 0, tl.int64)
 
-        on_base = tl.arange(0, BLOCK_N).to(tl.int64)
+        on_local = tl.arange(0, BLOCK_N)
+        k_tile_offs = on_local[:, None] * stride_ks + d_qk[None, :] * stride_kd
+        v_tile_offs = on_local[:, None] * stride_vs + d_v[None, :] * stride_vd
+        k_base = k_ptr + b * stride_kb + h * stride_kh + k_start * stride_ks
+        v_base = v_ptr + b * stride_vb + h * stride_vh + k_start * stride_vs
+        k_step = tl.full((), BLOCK_N, tl.int64) * stride_ks
+        v_step = tl.full((), BLOCK_N, tl.int64) * stride_vs
+
         for k0 in range(k_start, k_end, BLOCK_N):
-            on = k0 + on_base
+            on = k0 + on_local
             n_mask = on < S_K
-            k = tl.load(
-                k_ptr
-                + b * stride_kb
-                + h * stride_kh
-                + on[:, None] * stride_ks
-                + d_qk[None, :] * stride_kd,
-                mask=n_mask[:, None],
-                other=0.0,
-            )
-            v = tl.load(
-                v_ptr
-                + b * stride_vb
-                + h * stride_vh
-                + on[:, None] * stride_vs
-                + d_v[None, :] * stride_vd,
-                mask=n_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
+            k = tl.load(k_base + k_tile_offs, mask=n_mask[:, None], other=0.0)
             qk = tl.dot(q, tl.trans(k), input_precision="ieee") * scale
             valid = m_mask[:, None] & n_mask[None, :] & (on[None, :] <= q_pos[:, None])
             if WINDOW_SIZE > 0:
                 valid = valid & (on[None, :] >= (q_pos[:, None] - (WINDOW_SIZE - 1)))
             p = tl.where(valid, libdevice.exp(qk - lse[:, None]), 0.0)
+            v = tl.load(v_base + v_tile_offs, mask=n_mask[:, None], other=0.0)
             dp = tl.dot(do, tl.trans(v), input_precision="ieee")
             ds = p * (dp - delta[:, None]) * scale
             dq = dq + tl.dot(ds, k.to(tl.float32), input_precision="ieee")
+            k_base = k_base + k_step
+            v_base = v_base + v_step
 
         dq_out = dq.to(tl.bfloat16) if OUT_BF16 else dq
         tl.store(
-            dq_ptr
-            + b * stride_dqb
-            + h * stride_dqh
-            + om[:, None] * stride_dqs
+            (dq_ptr + b * stride_dqb + h * stride_dqh + q_row0 * stride_dqs)
+            + om_local[:, None] * stride_dqs
             + d_qk[None, :] * stride_dqd,
             dq_out,
             mask=m_mask[:, None],
@@ -499,108 +478,92 @@ if _TRITON_AVAILABLE:
         BLOCK_N: tl.constexpr,
         OUT_BF16: tl.constexpr,
     ):
-        bh = tl.program_id(0).to(tl.int64)
-        pid_n = tl.program_id(1)
+        pid_n = tl.program_id(0).to(tl.int64)
+        bh = tl.program_id(1).to(tl.int64)
         b = bh // H
         h = bh - b * H
         if b >= B:
             return
-        on = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+        k_row0 = pid_n * BLOCK_N
+        on_local = tl.arange(0, BLOCK_N)
+        on = k_row0 + on_local
         n_mask = on < S_K
-        d_qk = tl.arange(0, D_QK).to(tl.int64)
-        d_v = tl.arange(0, D_V).to(tl.int64)
+        d_qk = tl.arange(0, D_QK)
+        d_v = tl.arange(0, D_V)
 
         k = tl.load(
-            k_ptr
-            + b * stride_kb
-            + h * stride_kh
-            + on[:, None] * stride_ks
+            (k_ptr + b * stride_kb + h * stride_kh + k_row0 * stride_ks)
+            + on_local[:, None] * stride_ks
             + d_qk[None, :] * stride_kd,
             mask=n_mask[:, None],
             other=0.0,
         )
         v = tl.load(
-            v_ptr
-            + b * stride_vb
-            + h * stride_vh
-            + on[:, None] * stride_vs
+            (v_ptr + b * stride_vb + h * stride_vh + k_row0 * stride_vs)
+            + on_local[:, None] * stride_vs
             + d_v[None, :] * stride_vd,
             mask=n_mask[:, None],
             other=0.0,
-        ).to(tl.float32)
+        )
 
         dk = tl.zeros((BLOCK_N, D_QK), dtype=tl.float32)
         dv = tl.zeros((BLOCK_N, D_V), dtype=tl.float32)
 
-        k_min = pid_n * BLOCK_N
+        k_min = k_row0
         k_max = k_min + BLOCK_N - 1
-        q_start = tl.maximum(0, k_min - q_offset)
+        q_start = tl.maximum(tl.full((), 0, tl.int64), k_min - q_offset)
         q_start = (q_start // BLOCK_M) * BLOCK_M
         if WINDOW_SIZE > 0:
-            q_end = tl.minimum(S_Q, k_max + WINDOW_SIZE - q_offset)
+            q_end = tl.minimum(S_Q.to(tl.int64), k_max + WINDOW_SIZE - q_offset)
         else:
-            q_end = S_Q
+            q_end = S_Q.to(tl.int64)
 
-        om_base = tl.arange(0, BLOCK_M).to(tl.int64)
+        om_local = tl.arange(0, BLOCK_M)
+        q_tile_offs = om_local[:, None] * stride_qs + d_qk[None, :] * stride_qd
+        do_tile_offs = om_local[:, None] * stride_dos + d_v[None, :] * stride_dod
+        q_base = q_ptr + b * stride_qb + h * stride_qh + q_start * stride_qs
+        do_base = do_ptr + b * stride_dob + h * stride_doh + q_start * stride_dos
+        lse_base = lse_ptr + b * stride_lb + h * stride_lh + q_start * stride_ls
+        delta_base = delta_ptr + bh * S_Q + q_start
+        q_step = tl.full((), BLOCK_M, tl.int64) * stride_qs
+        do_step = tl.full((), BLOCK_M, tl.int64) * stride_dos
+        lse_step = tl.full((), BLOCK_M, tl.int64) * stride_ls
+
         for m0 in range(q_start, q_end, BLOCK_M):
-            om = m0 + om_base
+            om = m0 + om_local
             m_mask = om < S_Q
             q_pos = om + q_offset
-            q = tl.load(
-                q_ptr
-                + b * stride_qb
-                + h * stride_qh
-                + om[:, None] * stride_qs
-                + d_qk[None, :] * stride_qd,
-                mask=m_mask[:, None],
-                other=0.0,
-            )
-            do = tl.load(
-                do_ptr
-                + b * stride_dob
-                + h * stride_doh
-                + om[:, None] * stride_dos
-                + d_v[None, :] * stride_dod,
-                mask=m_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            lse = tl.load(
-                lse_ptr + b * stride_lb + h * stride_lh + om * stride_ls,
-                mask=m_mask,
-                other=0.0,
-            ).to(tl.float32)
-            delta = tl.load(
-                delta_ptr + (b * H + h) * S_Q + om,
-                mask=m_mask,
-                other=0.0,
-            ).to(tl.float32)
+            q = tl.load(q_base + q_tile_offs, mask=m_mask[:, None], other=0.0)
+            do = tl.load(do_base + do_tile_offs, mask=m_mask[:, None], other=0.0)
+            lse = tl.load(lse_base + om_local * stride_ls, mask=m_mask, other=0.0).to(tl.float32)
+            delta = tl.load(delta_base + om_local, mask=m_mask, other=0.0).to(tl.float32)
 
             qk = tl.dot(q, tl.trans(k), input_precision="ieee") * scale
             valid = m_mask[:, None] & n_mask[None, :] & (on[None, :] <= q_pos[:, None])
             if WINDOW_SIZE > 0:
                 valid = valid & (on[None, :] >= (q_pos[:, None] - (WINDOW_SIZE - 1)))
             p = tl.where(valid, libdevice.exp(qk - lse[:, None]), 0.0)
-            dv = dv + tl.dot(tl.trans(p), do, input_precision="ieee")
             dp = tl.dot(do, tl.trans(v), input_precision="ieee")
+            dv = dv + tl.dot(tl.trans(p), do.to(tl.float32), input_precision="ieee")
             ds = p * (dp - delta[:, None]) * scale
             dk = dk + tl.dot(tl.trans(ds), q.to(tl.float32), input_precision="ieee")
+            q_base = q_base + q_step
+            do_base = do_base + do_step
+            lse_base = lse_base + lse_step
+            delta_base = delta_base + BLOCK_M
 
         dk_out = dk.to(tl.bfloat16) if OUT_BF16 else dk
         dv_out = dv.to(tl.bfloat16) if OUT_BF16 else dv
         tl.store(
-            dk_ptr
-            + b * stride_dkb
-            + h * stride_dkh
-            + on[:, None] * stride_dks
+            (dk_ptr + b * stride_dkb + h * stride_dkh + k_row0 * stride_dks)
+            + on_local[:, None] * stride_dks
             + d_qk[None, :] * stride_dkd,
             dk_out,
             mask=n_mask[:, None],
         )
         tl.store(
-            dv_ptr
-            + b * stride_dvb
-            + h * stride_dvh
-            + on[:, None] * stride_dvs
+            (dv_ptr + b * stride_dvb + h * stride_dvh + k_row0 * stride_dvs)
+            + on_local[:, None] * stride_dvs
             + d_v[None, :] * stride_dvd,
             dv_out,
             mask=n_mask[:, None],
@@ -615,7 +578,7 @@ if _TRITON_AVAILABLE:
         OUT_BF16: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        offs = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < numel
         xv = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         gv = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
@@ -639,7 +602,7 @@ if _TRITON_AVAILABLE:
         OUT_BF16: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        offs = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < numel
         xv = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         gv = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
@@ -678,7 +641,7 @@ def interleaved_mrope_triton(
     if b_size == 0 or h_size == 0 or s_len == 0:
         return out
     block_half = triton.next_power_of_2(half_d)
-    grid = (b_size * h_size, s_len)
+    grid = (s_len, b_size * h_size)
     with torch.cuda.device(xc.device):
         _hy41_interleaved_mrope_kernel[grid](
             xc,
@@ -731,8 +694,8 @@ def sink_attention_forward_triton(
     lse = torch.empty((b_size, h_size, s_q), device=q.device, dtype=torch.float32)
     if b_size == 0 or h_size == 0 or s_q == 0:
         return out, lse
-    block_m, block_n = 32, 32
-    grid = (b_size * h_size, triton.cdiv(s_q, block_m))
+    block_m, block_n = 16, 16
+    grid = (triton.cdiv(s_q, block_m), b_size * h_size)
     with torch.cuda.device(q.device):
         _hy41_sink_attn_fwd_kernel[grid](
             qc,
@@ -811,7 +774,7 @@ def sink_attention_backward_triton(
     dsink_tok = torch.empty((b_size * h_size, s_q), device=q.device, dtype=torch.float32)
     if b_size > 0 and h_size > 0 and s_q > 0:
         with torch.cuda.device(q.device):
-            _hy41_sink_attn_bwd_prep_kernel[(b_size * h_size, s_q)](
+            _hy41_sink_attn_bwd_prep_kernel[(s_q, b_size * h_size)](
                 oc,
                 doc,
                 lsec,
@@ -852,7 +815,7 @@ def sink_attention_backward_triton(
         dq = torch.empty_like(qc)
         if b_size > 0 and h_size > 0 and s_q > 0:
             with torch.cuda.device(q.device):
-                _hy41_sink_attn_bwd_dq_kernel[(b_size * h_size, triton.cdiv(s_q, block_m))](
+                _hy41_sink_attn_bwd_dq_kernel[(triton.cdiv(s_q, block_m), b_size * h_size)](
                     qc,
                     kc,
                     vc,
@@ -909,7 +872,7 @@ def sink_attention_backward_triton(
                 dv.zero_()
             else:
                 with torch.cuda.device(q.device):
-                    _hy41_sink_attn_bwd_dkv_kernel[(b_size * h_size, triton.cdiv(s_k, block_n))](
+                    _hy41_sink_attn_bwd_dkv_kernel[(triton.cdiv(s_k, block_n), b_size * h_size)](
                         qc,
                         kc,
                         vc,
