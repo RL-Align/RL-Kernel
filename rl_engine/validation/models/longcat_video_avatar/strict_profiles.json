@@ -21,6 +21,11 @@
         "flash_attn::_flash_attn_backward[deterministic]": ["bfloat16+float32"],
         "flash_attn::_flash_attn_varlen_forward": ["bfloat16"],
         "flash_attn::_flash_attn_varlen_backward[deterministic]": ["bfloat16+float32"]
+      },
+      "text_encoder": {
+        "aten::_softmax": ["float32"],
+        "aten::bmm": ["bfloat16"],
+        "aten::mm": ["bfloat16"]
       }
     },
     "memory": [

@@ -25,6 +25,14 @@ from rl_engine.models.longcat_video_avatar.text_conditioning import (
     TextConditioner,
     clean_prompt,
 )
+from rl_engine.validation.models.longcat_video_avatar.strict_profile import (
+    _LISTED,
+    StrictProfileError,
+    check_strict_run,
+    load_profiles,
+    record_run,
+    strict_environment,
+)
 
 pytest.importorskip("ftfy")
 
@@ -350,6 +358,38 @@ def test_changed_file_is_refused(small, name):
     path.write_bytes(data)
     with pytest.raises(ValueError, match=f"{name}: SHA-256"):
         TextConditioner(small)
+
+
+# --- The strict profile (row 08) ---
+
+
+def test_routes_are_those_of_the_component(small, device):
+    """Every entry has the kernels of the encoder, and no others."""
+    conditioner = TextConditioner(small).to(device)
+    for profile_id, profile in load_profiles().items():
+        with record_run(profile_id, "text_encoder") as run:
+            conditioner(["w1 w2"])
+        listed = {k: v for k, v in run.record.dtypes.items() if _LISTED.match(k)}
+        assert listed == profile["components"]["text_encoder"]
+        counts = [run.record.routes[k] for k in ("aten::mm", "aten::bmm", "aten::_softmax")]
+        assert counts == [2 * 7, 2 * 2, 2 * 1]  # q, k, v, o and three of the MLP per block
+
+
+def test_strict_record(small, profile_id):
+    conditioner = TextConditioner(small).cuda()
+    ids, mask = (x.cuda() for x in padded([4, 5, 1]))
+
+    def check(call):
+        with strict_environment(profile_id), record_run(profile_id, "text_encoder") as run:
+            call()
+        check_strict_run(run.record, profile_id, "text_encoder", required={})
+
+    check(lambda: conditioner(["w1 w2"]))
+    with torch.autocast("cuda", dtype=BF16), pytest.raises(StrictProfileError, match="autocast"):
+        check(lambda: conditioner.encoder(ids, mask))
+    conditioner.encoder.block[1].layer[1].DenseReluDense.wo.float()
+    with pytest.raises(StrictProfileError, match="aten::mm"):
+        check(lambda: conditioner.encoder(ids, mask))
 
 
 # --- The released files ---
