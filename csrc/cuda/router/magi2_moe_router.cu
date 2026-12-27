@@ -221,7 +221,7 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_topk_kernel(
   const float* x = logits + row * experts;
   const float* b = bias + head * experts;
   const int warp = threadIdx.x >> 5;
-  extern __shared__ unsigned char shared_raw[];
+  extern __shared__ __align__(16) unsigned char shared_raw[];
   constexpr int kHeadWords = kWarpsPerBlock * 32 * (kTopK + 1);
 
   if constexpr (kPerLane <= 8) {
@@ -395,28 +395,36 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_backward_kernel(
   const int64_t token = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / 32;
   if (token >= seq_len) return;
   const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
   const int64_t row = static_cast<int64_t>(blockIdx.y) * seq_len + token;
   const int64_t base = row * kTopK;
   const float* x = logits + row * experts;
   float* out = d_logits + row * experts;
-  if ((experts & 3) == 0) {
-    const float4 zero4 = make_float4(0.f, 0.f, 0.f, 0.f);
-    float4* out4 = reinterpret_cast<float4*>(out);
-    const int n4 = experts >> 2;
-    for (int i = lane; i < n4; i += 32) out4[i] = zero4;
-  } else {
-    for (int e = lane; e < experts; e += 32) out[e] = 0.f;
-  }
-  __syncwarp();
 
   int id = 0;
-  float s = 0.f;
+  float xv = 0.f;
   float d = 0.f;
   if (lane < kTopK) {
     id = ids[base + lane];
-    s = magi2_sigmoid(x[id]);
+    xv = x[id];
     d = d_weights[base + lane];
   }
+
+  // Stage the row in shared memory so d_logits is written once, contiguously,
+  // instead of zeroing the global row and then scattering six selected values.
+  extern __shared__ __align__(16) unsigned char shared_raw[];
+  float* srow = reinterpret_cast<float*>(shared_raw) + warp * experts;
+  const bool vec = (experts & 3) == 0;
+  if (vec) {
+    const float4 zero4 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4* srow4 = reinterpret_cast<float4*>(srow);
+    const int n4 = experts >> 2;
+    for (int i = lane; i < n4; i += 32) srow4[i] = zero4;
+  } else {
+    for (int e = lane; e < experts; e += 32) srow[e] = 0.f;
+  }
+
+  float s = lane < kTopK ? magi2_sigmoid(xv) : 0.f;
   const float s0 = __shfl_sync(0xffffffffu, s, 0);
   const float s1 = __shfl_sync(0xffffffffu, s, 1);
   const float s2 = __shfl_sync(0xffffffffu, s, 2);
@@ -448,8 +456,17 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_backward_kernel(
   }
   const float ds = __fmul_rn(s, __fsub_rn(1.f, s));
   const float dz = __fmul_rn(dv, ds);
-  if (lane < kTopK) {
-    out[id] = dz;
+
+  __syncwarp();
+  if (lane < kTopK) srow[id] = dz;
+  __syncwarp();
+  if (vec) {
+    const float4* srow4 = reinterpret_cast<const float4*>(srow);
+    float4* out4 = reinterpret_cast<float4*>(out);
+    const int n4 = experts >> 2;
+    for (int i = lane; i < n4; i += 32) out4[i] = srow4[i];
+  } else {
+    for (int e = lane; e < experts; e += 32) out[e] = srow[e];
   }
 }
 
@@ -755,7 +772,9 @@ void magi2_moe_router_backward_logits(torch::Tensor logits, torch::Tensor ids,
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const dim3 grid(static_cast<unsigned>((seq_len + kWarpsPerBlock - 1) / kWarpsPerBlock),
                   static_cast<unsigned>(heads));
-  router_backward_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+  const size_t shared_bytes =
+      static_cast<size_t>(kWarpsPerBlock) * static_cast<size_t>(experts) * sizeof(float);
+  router_backward_kernel<<<grid, kWarpsPerBlock * 32, shared_bytes, stream>>>(
       logits.data_ptr<float>(), ids.data_ptr<int32_t>(), d_weights.data_ptr<float>(), seq_len,
       static_cast<int>(experts), static_cast<float>(route_scale), static_cast<float>(norm_eps),
       route_norm, d_logits.data_ptr<float>());
