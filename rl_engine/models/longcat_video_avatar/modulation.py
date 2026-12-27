@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Per-frame AdaLN modulation and residual gates of LongCat-Video-Avatar 1.6.
+"""Norms, per-frame AdaLN modulation and residual gates of LongCat-Video-Avatar 1.6.
 
 Ported from LongCat-Video at 58eb336edc5c: ``modulate_fp32`` and ``LayerNorm_FP32`` in
 ``modules/blocks.py``, and the AdaLN values and gates of ``LongCatAvatarSingleStreamBlock``.
@@ -10,19 +10,20 @@ run in FP32. The AdaLN values stay FP32; ``modulate`` and ``gated_residual`` rou
 to the dtype of the state. An outer autocast around the forward changes nothing; the backward must
 run outside of it, as PyTorch asks.
 
-With a state in FP32, both functions return the value before that rounding. That value, the AdaLN
-values and their gradients are tested at the FP32 WS1 tier, with two random samples of four frames
-at width 128 and a state RMS near 1: *reduction* for the AdaLN values, the modulation and the
-gradient of the gate, *elementwise* for the rest of the gated sum.
+With a state in FP32, both functions and ``FP32LayerNorm`` return the value before that rounding.
+That value, the AdaLN values and their gradients are tested at the FP32 WS1 tier, with two random
+samples of four frames at width 128 and a state RMS near 1: *reduction* for the AdaLN values, the
+norm, the modulation and the gradient of the gate, *elementwise* for the rest of the gated sum.
 
 The AdaLN values have equal bits only between calls with the same batch size and frames, as in the
 pinned code. Their bits can also depend on the memory layout of the embedding, such as a transposed
 view.
 
 Not checked here: NaN and Inf, TF32, which must be off, and what has the right shape, namely values
-of another sublayer or timestep, shift and scale exchanged, and tokens that are not in frame order.
-Take ``frames`` from the latent grid: taken from an embedding of one frame, it hides the missing
-frames. The transformer block that calls these functions has to be compared with the pinned one.
+of another sublayer or timestep, the weights of the other learned norm, shift and scale exchanged,
+and tokens that are not in frame order. Take ``frames`` from the latent grid: taken from an
+embedding of one frame, it hides the missing frames. The transformer block that calls these
+functions has to be compared with the pinned one.
 """
 
 import torch
@@ -36,12 +37,25 @@ class FP32Linear(nn.Linear):
     """A linear that widens its BF16 or FP32 input and parameters in the call, with FP32 output."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        for name, z in (("input", x), ("weight", self.weight), ("bias", self.bias)):
-            if z is not None and z.dtype not in _DTYPES:
-                raise ValueError(f"expected a BF16 or FP32 {name}, got {z.dtype}")
+        _check_dtypes(input=x, weight=self.weight, bias=self.bias)
         with torch.autocast(x.device.type, enabled=False):
             bias = None if self.bias is None else self.bias.float()
             return F.linear(x.float(), self.weight.float(), bias)
+
+
+class FP32LayerNorm(nn.LayerNorm):
+    """The learned norm of the state in front of the text and the audio attention.
+
+    It widens its BF16 or FP32 input and parameters and rounds once, to the dtype of the input.
+    """
+
+    def __init__(self, width: int) -> None:
+        super().__init__(width, eps=1e-6)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        _check_dtypes(input=x, weight=self.weight, bias=self.bias)
+        weight, bias = self.weight.float(), self.bias.float()
+        return F.layer_norm(x.float(), self.normalized_shape, weight, bias, self.eps).to(x.dtype)
 
 
 class AdaLNModulation(nn.Sequential):
@@ -90,6 +104,12 @@ def gated_residual(
 
 def _layer_norm(x: torch.Tensor) -> torch.Tensor:
     return F.layer_norm(x, x.shape[-1:], eps=1e-6)
+
+
+def _check_dtypes(**tensors: torch.Tensor | None) -> None:
+    for name, z in tensors.items():
+        if z is not None and z.dtype not in _DTYPES:
+            raise ValueError(f"expected a BF16 or FP32 {name}, got {z.dtype}")
 
 
 def _check(x: torch.Tensor, frames: int, **values: torch.Tensor) -> None:

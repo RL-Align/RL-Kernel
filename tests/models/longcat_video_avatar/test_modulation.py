@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Per-frame modulation and residual gates against FP64, with each wrong cast order and frame.
+"""The learned norm, per-frame modulation and residual gates against FP64.
+
+Each wrong cast order and frame must fail.
 
 The BF16 tier does not see a changed cast order. So the FP32 value before the output cast is
 graded, and the BF16 output must equal that value rounded once.
@@ -15,6 +17,7 @@ import torch.nn.functional as F
 from rl_engine.models.longcat_video_avatar import modulation
 from rl_engine.models.longcat_video_avatar.modulation import (
     AdaLNModulation,
+    FP32LayerNorm,
     FP32Linear,
     gated_residual,
     modulate,
@@ -178,6 +181,53 @@ def test_fp32_linear_widens_a_bf16_input(device, bias):
     check_rounded_once(run(call, inputs, cotangent), actual, [FP32] + [BF16] * len(inputs))
 
 
+@pytest.mark.parametrize("rms", [1.0, 2.0**-10])
+def test_fp32_layer_norm(device, rms):
+    """The learned norm in front of the text and the audio attention.
+
+    At an RMS of 2^-10 the variance is about ``eps``, so a wrong ``eps`` is seen.
+    """
+    layer = FP32LayerNorm(WIDTH)
+    assert [(n, z.shape) for n, z in layer.named_parameters()] == [
+        ("weight", (WIDTH,)),
+        ("bias", (WIDTH,)),
+    ]
+    x, weight = draw(15, *STATE, rms=rms, dtype=BF16), 1 + draw(16, WIDTH, rms=0.2)
+    inputs = [z.to(device, BF16) for z in (x, weight, draw(17, WIDTH, rms=0.1))]
+    cotangent = draw(18, *STATE, dtype=BF16).to(device)
+
+    def call(x, weight, bias):
+        return torch.func.functional_call(layer, {"weight": weight, "bias": bias}, (x,))
+
+    def affine_norm(x, weight, bias, eps=1e-6):
+        x = x - x.mean(-1, keepdim=True)
+        return x / (x.square().mean(-1, keepdim=True) + eps).sqrt() * weight + bias
+
+    actual = run(call, [z.float() for z in inputs], cotangent)
+    expected = reference(affine_norm, inputs, cotangent)
+    check_tiers(actual, expected, ["reduction"] * 4)
+    check_rounded_once(run(call, inputs, cotangent), actual, [BF16] * 4)
+    # The state decides the dtype of the output, not the parameters.
+    assert torch.equal(call(inputs[0].float(), *inputs[1:]), actual[0])
+    with torch.autocast(device.type, dtype=BF16):
+        assert torch.equal(call(*inputs), actual[0].to(BF16))
+
+    x, weight, bias = (z.float() for z in inputs)
+    one, zero = torch.ones_like(weight), torch.zeros_like(bias)
+    wrong = {
+        "no weight": call(x, one, bias),
+        "no bias": call(x, weight, zero),
+        "rounded norm": rounded(call(x, one, zero)) * weight + bias,
+        "rounded product": rounded(call(x, weight, zero)) + bias,
+    }
+    if rms < 1:
+        for eps in (0, 1e-8, 1e-5):
+            wide = (z.to(FP64) for z in inputs)
+            wrong[f"eps {eps}"] = affine_norm(*wide, eps).to(FP32)
+    for name, value in wrong.items():
+        assert ratio(value, expected[0]) > 1, name
+
+
 def test_modulate_cast_order(device, monkeypatch):
     x = draw(10, *STATE, dtype=BF16).to(device)
     shift, scale = draw(11, *VALUES, rms=0.5).to(device), draw(12, *VALUES, rms=0.3).to(device)
@@ -332,6 +382,11 @@ def test_wrong_inputs_are_refused():
         for name, parameter in layer[1].state_dict().items():
             wrong = {name: parameter.to(dtype)}
             refused(f"FP32 {name}", torch.func.functional_call, layer[1], wrong, (t,))
+        norm = FP32LayerNorm(WIDTH)
+        refused("FP32 input", norm, x.to(dtype))
+        for name, parameter in norm.state_dict().items():
+            wrong = {name: parameter.to(dtype)}
+            refused(f"FP32 {name}", torch.func.functional_call, norm, wrong, (x,))
 
     def modulated(x, value, frames):
         modulate(x, value, value, frames=frames)
