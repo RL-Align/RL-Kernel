@@ -162,7 +162,10 @@ def kernels(shift=0.0, moe=False):
         attention=attention,
         linear=lambda x, w, b: F.linear(x, w, b) + shift,
         swiglu_mlp=lambda x, a, b: F.linear(
-            (lambda g, u: (F.silu(g.float()) * u.float()).to(x.dtype))(*F.linear(x, a).chunk(2, -1)), b
+            (lambda g, u: (F.silu(g.float()) * u.float()).to(x.dtype))(
+                *F.linear(x, a).chunk(2, -1)
+            ),
+            b,
         ),  # fmt: skip
         gelu_mlp=lambda x, a, b: F.linear(F.gelu(F.linear(x, a)), b),
         norm=norm,
@@ -330,7 +333,8 @@ def test_merging_takes_the_worst_rank_and_the_steady_calls():
             d.add(torch.ones(2) * (1 + scale * i), torch.ones(2))
         rep = arm.report()
         rep["operator_ms"] = [
-            {"role": "backbone", "index": i, "norm": scale * (100 if i < 2 else i)} for i in range(4)
+            {"role": "backbone", "index": i, "norm": scale * (100 if i < 2 else i)}
+            for i in range(4)
         ]
         return rep
 

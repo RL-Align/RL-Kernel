@@ -87,7 +87,7 @@ class Distance:
         self.calls += 1
         if not out.numel():
             return
-        a, b = out.float(), ref.float()
+        a, b = out.detach().float(), ref.detach().float()
         diff = a - b
         norm = float(b.norm())
         rel = float(diff.norm()) / norm if norm > 0 else float(diff.abs().max())
@@ -424,7 +424,7 @@ def install(model: nn.Module, engine: Any, arm: Arm, kernels: StrictKernels | No
         (engine.dense, engine.dense_backbone) if dense_like else (engine.moe, engine.moe_backbone)
     )
     patched: list[str] = []
-    gather = blocks.gather_sequence if not dense_like else None
+    gather: Any = None if dense_like else blocks.gather_sequence
 
     claimed: list[str] = []
     for name, m in model.named_modules():
@@ -483,9 +483,7 @@ def install(model: nn.Module, engine: Any, arm: Arm, kernels: StrictKernels | No
     # The strict tables come back in the engine's own tuple type.
     phases = backbone.__dict__.get("RotaryPhases") or blocks.RotaryPhases
     swap(blocks, "apply_rotary", "rope", lambda x, p, **kw: k.rotate(x, p, **kw))
-    swap(
-        backbone, "video_rotary", "rope_table", lambda *a, **kw: phases(*k.video_rotary(*a, **kw))
-    )
+    swap(backbone, "video_rotary", "rope_table", lambda *a, **kw: phases(*k.video_rotary(*a, **kw)))
     swap(
         backbone,
         "temporal_rotary",
