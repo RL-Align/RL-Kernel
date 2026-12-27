@@ -8,26 +8,30 @@ Contract ``wan-lora-linear-v1``:
 - ``scale`` is strictly applied **once** in FP32 after ``(x A^T) B^T`` (never
   folded into a BF16 factor on one side; differs from vLLM-Omni's load-time
   fold into ``B`` so rows 18/19 bind one explicit contract).
-- Factor & gradient rounding points:
-  - When ``lora_a``/``lora_b`` are FP32 (optimizer state), ``d_a`` and ``d_b``
-    are computed via IEEE FP32 ``triton_ieee_gemm`` and returned unrounded in
-    FP32; when BF16 factors are passed, PyTorch autograd requires gradients in
-    the parameter dtype, so ``d_a``/``d_b`` are cast once to BF16 at return.
-  - All FP32 ``triton_ieee_gemm`` calls widen operands before launch for
-    SM100 TF32 safety (PR #1334).
-  - For ``wan_lora_ffn_up_gelu``, the LoRA term is added to the FP32 base
-    projection **before** tanh-GELU and cast once to ``out_dtype`` (no premature
-    BF16 round between base projection and LoRA add).
+- Explicit rounding points (shared by rows 18/19):
+  1. **LoRA factor rounding (Wan RFC §3, point 2):** when FP32 ``lora_a`` /
+     ``lora_b`` are passed, they are rounded once to BF16 inside the operator
+     and the rounded BF16 factors are used for both forward and backward, while
+     ``d_a`` and ``d_b`` are returned unrounded in the caller's parameter dtype
+     (FP32 when FP32 factors are passed, BF16 when BF16 factors are passed).
+  2. **``gemm="fast"`` intermediate rounding (default):**
+     - Forward: ``z_bf16 = round_bf16(x @ A_bf16^T)``, then
+       ``delta_fp32 = z_bf16 @ B_bf16^T`` via Row 07's ``wan_token_linear.gemm``.
+     - Backward (BF16 ``d_pre``): ``dz_fp32 = scale * (d_pre @ B_bf16)``,
+       ``d_b = scale * (d_pre^T @ z_bf16)``,
+       ``dz_bf16 = round_bf16(dz_fp32)``, then
+       ``d_a = dz_bf16^T @ x`` and ``lora_dx = dz_bf16 @ A_bf16`` via Row 07's
+       ``wan_token_linear.gemm`` (accumulating ``base_dx + lora_dx`` in FP32).
+     - ``gemm="ieee"`` skips the ``z`` and ``dz`` BF16 intermediate rounds and
+       uses strict IEEE FP32 ``triton_ieee_gemm`` for all LoRA products (still
+       using the rounded ``A_bf16`` / ``B_bf16`` factors so FP32 and BF16
+       factor inputs produce bitwise-identical outputs).
+- For ``wan_lora_ffn_up_gelu``, the LoRA term is added to the FP32 base
+  projection **before** Row 08's exact ``_gelu_tanh_f32`` and cast once to
+  ``out_dtype``, so zero ``B`` is bitwise identical to ``wan_ffn_up_gelu``;
+  backward reuses Row 08's ``gelu_tanh_backward`` directly.
 - Base GEMM + optional bias uses Row 07's ``wan_token_linear.gemm`` (``quack``
   on SM90/SM100 or fixed-order Triton).
-- ``fused_base_plus_lora`` computes ``base_fp32 + scale * (z @ B^T)`` (and
-  optional exact FP32 tanh-GELU) in registers with a single output cast,
-  eliminating the ``(M, N)`` FP32 intermediate HBM round-trip.
-- ``gemm="fast"`` (default, mirroring ``test-h3/parallel_lora.py``): BF16
-  products (``x @ A^T``, ``dy @ B``, and ``wan_lora_ffn_up_gelu``'s ``dX``/``dW``
-  with ``d_pre`` cast once to BF16) run ``quack`` SM90/SM100 Tensor Cores while
-  ``z @ B^T``, ``dz @ A``, ``dA``, ``dB`` stay IEEE FP32. ``gemm="ieee"`` runs
-  all LoRA products and FP32-``d_pre`` GEMMs in strict IEEE FP32.
 - Frozen base weights skip ``dW`` and ``db`` computation in backward.
 """
 
@@ -38,6 +42,7 @@ from collections.abc import Sequence
 import torch
 
 from rl_engine.backends.cuda.gemm import wan_token_linear as wtl
+from rl_engine.backends.shared.triton.gemm import wan_ffn_up_gelu as wffn_triton
 from rl_engine.backends.shared.triton.gemm import wan_lora_epilogue as epilogue
 from rl_engine.backends.shared.triton.gemm import wan_token_linear as wtl_triton
 from rl_engine.ops.autograd.backward_runtime import record_backward
@@ -52,25 +57,75 @@ def _check_gemm(gemm: str) -> None:
         raise ValueError(f"unknown LoRA gemm mode {gemm!r}; expected one of {GEMM_MODES}")
 
 
-def _bf16_or_ieee_gemm(
-    a: torch.Tensor,
-    b: torch.Tensor,
+def _round_factor_bf16(factor: torch.Tensor) -> torch.Tensor:
+    return factor.detach().to(torch.bfloat16).contiguous()
+
+
+def _lora_delta_fwd(
+    x_2d: torch.Tensor,
+    a_bf16: torch.Tensor,
+    b_bf16: torch.Tensor,
     gemm: str,
-    *,
-    out_dtype: torch.dtype = torch.float32,
-    a_t: bool = False,
-    b_t: bool = False,
-) -> torch.Tensor:
-    if gemm == "fast" and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16:
-        return wtl.gemm(a, b, out_dtype=out_dtype, a_t=a_t, b_t=b_t)
-    return wtl_triton.triton_ieee_gemm(a, b, out_dtype=out_dtype, a_t=a_t, b_t=b_t)
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``(z, delta_fp32)`` from BF16-rounded LoRA factors."""
+    if gemm == "fast":
+        z_bf16 = wtl.gemm(x_2d, a_bf16, out_dtype=torch.bfloat16, b_t=True)
+        delta_fp32 = wtl.gemm(z_bf16, b_bf16, out_dtype=torch.float32, b_t=True)
+        return z_bf16, delta_fp32
+    z_fp32 = wtl_triton.triton_ieee_gemm(x_2d, a_bf16, out_dtype=torch.float32, b_t=True)
+    delta_fp32 = wtl_triton.triton_ieee_gemm(z_fp32, b_bf16, out_dtype=torch.float32, b_t=True)
+    return z_fp32, delta_fp32
+
+
+def _lora_factor_and_dx_bwd(
+    x_2d: torch.Tensor,
+    a_bf16: torch.Tensor,
+    b_bf16: torch.Tensor,
+    z: torch.Tensor,
+    d_pre: torch.Tensor,
+    scale: float,
+    gemm: str,
+    need_x: bool,
+    need_a: bool,
+    need_b: bool,
+    a_dtype: torch.dtype,
+    b_dtype: torch.dtype,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    use_fast = gemm == "fast" and d_pre.dtype == torch.bfloat16 and z.dtype == torch.bfloat16
+    if use_fast:
+        dz_fp32 = (
+            scale * wtl.gemm(d_pre, b_bf16, out_dtype=torch.float32) if (need_x or need_a) else None
+        )
+        d_b = (
+            (scale * wtl.gemm(d_pre, z, out_dtype=torch.float32, a_t=True)).to(b_dtype)
+            if need_b
+            else None
+        )
+        dz_bf16 = dz_fp32.to(torch.bfloat16) if dz_fp32 is not None else None
+        d_a = (
+            wtl.gemm(dz_bf16, x_2d, out_dtype=torch.float32, a_t=True).to(a_dtype)
+            if need_a
+            else None
+        )
+        lora_dx = wtl.gemm(dz_bf16, a_bf16, out_dtype=torch.float32) if need_x else None
+        return lora_dx, d_a, d_b
+
+    dz_fp32 = (
+        scale * wtl_triton.triton_ieee_gemm(d_pre, b_bf16, out_dtype=torch.float32)
+        if (need_x or need_a)
+        else None
+    )
+    d_b = (scale * wtl_triton.triton_ieee_gemm(d_pre, z, a_t=True)).to(b_dtype) if need_b else None
+    d_a = wtl_triton.triton_ieee_gemm(dz_fp32, x_2d, a_t=True).to(a_dtype) if need_a else None
+    lora_dx = wtl_triton.triton_ieee_gemm(dz_fp32, a_bf16) if need_x else None
+    return lora_dx, d_a, d_b
 
 
 def _compute_lora_bwd_common(
     x_2d: torch.Tensor,
     w: torch.Tensor,
-    a: torch.Tensor,
-    b: torch.Tensor,
+    a_bf16: torch.Tensor,
+    b_bf16: torch.Tensor,
     z: torch.Tensor,
     bias: torch.Tensor | None,
     d_pre: torch.Tensor,
@@ -81,6 +136,8 @@ def _compute_lora_bwd_common(
     need_a: bool,
     need_b: bool,
     need_bias: bool,
+    a_dtype: torch.dtype,
+    b_dtype: torch.dtype,
     x_dtype: torch.dtype,
     x_shape: tuple[int, ...],
 ) -> tuple[
@@ -90,13 +147,20 @@ def _compute_lora_bwd_common(
     torch.Tensor | None,
     torch.Tensor | None,
 ]:
-    dz = (
-        scale * _bf16_or_ieee_gemm(d_pre, b, gemm, out_dtype=torch.float32)
-        if (need_x or need_a)
-        else None
+    lora_dx, d_a, d_b = _lora_factor_and_dx_bwd(
+        x_2d,
+        a_bf16,
+        b_bf16,
+        z,
+        d_pre,
+        scale,
+        gemm,
+        need_x,
+        need_a,
+        need_b,
+        a_dtype,
+        b_dtype,
     )
-    d_b = (scale * wtl_triton.triton_ieee_gemm(d_pre, z, a_t=True)).to(b.dtype) if need_b else None
-    d_a = wtl_triton.triton_ieee_gemm(dz, x_2d, a_t=True).to(a.dtype) if need_a else None
 
     d_x = None
     if need_x:
@@ -104,7 +168,6 @@ def _compute_lora_bwd_common(
             base_dx = wtl.gemm(d_pre, w, out_dtype=torch.float32)
         else:
             base_dx = wtl_triton.triton_ieee_gemm(d_pre, w)
-        lora_dx = wtl_triton.triton_ieee_gemm(dz, a)
         d_x = (base_dx + lora_dx).to(x_dtype).view(x_shape)
 
     d_w = None
@@ -126,37 +189,38 @@ class _WanLoraLinearFn(torch.autograd.Function):
         x_shape = tuple(x.shape)
         x_2d = x.detach().reshape(-1, x_shape[-1]).contiguous()
         w_c = weight.detach().contiguous()
-        a_c = lora_a.detach().contiguous()
-        b_c = lora_b.detach().contiguous()
+        a_bf16 = _round_factor_bf16(lora_a)
+        b_bf16 = _round_factor_bf16(lora_b)
         bias_c = bias.detach().contiguous() if bias is not None else None
 
         base_fp32 = wtl.gemm(x_2d, w_c, bias=bias_c, out_dtype=torch.float32, b_t=True)
-        z = _bf16_or_ieee_gemm(x_2d, a_c, gemm, out_dtype=torch.float32, b_t=True)
-        b_t_fp32 = b_c.float().t().contiguous()
-        y_2d, _ = epilogue.fused_base_plus_lora(
-            base_fp32, z, b_t_fp32, scale, out_dtype=out_dtype, apply_gelu=False, emit_pre=False
+        z, delta_fp32 = _lora_delta_fwd(x_2d, a_bf16, b_bf16, gemm)
+        y_2d, _ = epilogue.fused_add_scale_gelu(
+            base_fp32, delta_fp32, scale, out_dtype=out_dtype, apply_gelu=False, emit_pre=False
         )
         y = y_2d.view(*x_shape[:-1], w_c.shape[0])
 
-        ctx.save_for_backward(x_2d, w_c, a_c, b_c, z, bias_c if bias_c is not None else x_2d)
+        ctx.save_for_backward(x_2d, w_c, a_bf16, b_bf16, z, bias_c if bias_c is not None else x_2d)
         ctx.has_bias = bias_c is not None
         ctx.scale = scale
         ctx.gemm = gemm
+        ctx.a_dtype = lora_a.dtype
+        ctx.b_dtype = lora_b.dtype
         ctx.x_dtype = x.dtype
         ctx.x_shape = x_shape
         return y
 
     @staticmethod
     def backward(ctx, grad_y):
-        x_2d, w_c, a_c, b_c, z, bias_saved = ctx.saved_tensors
+        x_2d, w_c, a_bf16, b_bf16, z, bias_saved = ctx.saved_tensors
         bias_c = bias_saved if ctx.has_bias else None
         dy_2d = grad_y.detach().reshape(-1, w_c.shape[0]).contiguous()
         need_x, need_w, need_a, need_b, need_bias = ctx.needs_input_grad[:5]
         d_x, d_w, d_a, d_b, d_bias = _compute_lora_bwd_common(
             x_2d,
             w_c,
-            a_c,
-            b_c,
+            a_bf16,
+            b_bf16,
             z,
             bias_c,
             dy_2d,
@@ -167,6 +231,8 @@ class _WanLoraLinearFn(torch.autograd.Function):
             need_a,
             need_b,
             need_bias,
+            ctx.a_dtype,
+            ctx.b_dtype,
             ctx.x_dtype,
             ctx.x_shape,
         )
@@ -188,8 +254,10 @@ class _WanLoraQkvFn(torch.autograd.Function):
         x_2d = x.detach().reshape(-1, x_shape[-1]).contiguous()
         w_c = w_qkv.detach().contiguous()
         bias_c = bias_qkv.detach().contiguous() if bias_qkv is not None else None
-        as_c = tuple(t.detach().contiguous() for t in (a_q, a_k, a_v))
-        bs_c = tuple(t.detach().contiguous() for t in (b_q, b_k, b_v))
+        a_raw = (a_q, a_k, a_v)
+        b_raw = (b_q, b_k, b_v)
+        as_bf16 = tuple(_round_factor_bf16(t) for t in a_raw)
+        bs_bf16 = tuple(_round_factor_bf16(t) for t in b_raw)
 
         base_fp32 = wtl.gemm(x_2d, w_c, bias=bias_c, out_dtype=torch.float32, b_t=True)
         h_q, h_k, h_v = splits
@@ -200,21 +268,24 @@ class _WanLoraQkvFn(torch.autograd.Function):
         )
         zs = []
         outs = []
-        for b_sl, a_i, b_i, s_i in zip(base_slices, as_c, bs_c, scales, strict=True):
-            z_i = _bf16_or_ieee_gemm(x_2d, a_i, gemm, out_dtype=torch.float32, b_t=True)
-            b_t_i = b_i.float().t().contiguous()
-            out_i, _ = epilogue.fused_base_plus_lora(
-                b_sl, z_i, b_t_i, s_i, out_dtype=out_dtype, apply_gelu=False, emit_pre=False
+        for b_sl, a_i, b_i, s_i in zip(base_slices, as_bf16, bs_bf16, scales, strict=True):
+            z_i, delta_i = _lora_delta_fwd(x_2d, a_i, b_i, gemm)
+            out_i, _ = epilogue.fused_add_scale_gelu(
+                b_sl, delta_i, s_i, out_dtype=out_dtype, apply_gelu=False, emit_pre=False
             )
             zs.append(z_i)
             outs.append(out_i)
         y = torch.cat(outs, dim=-1).view(*x_shape[:-1], h_q + h_k + h_v)
 
-        ctx.save_for_backward(x_2d, w_c, bias_c if bias_c is not None else x_2d, *as_c, *bs_c, *zs)
+        ctx.save_for_backward(
+            x_2d, w_c, bias_c if bias_c is not None else x_2d, *as_bf16, *bs_bf16, *zs
+        )
         ctx.has_bias = bias_c is not None
         ctx.splits = splits
         ctx.scales = scales
         ctx.gemm = gemm
+        ctx.a_dtypes = tuple(t.dtype for t in a_raw)
+        ctx.b_dtypes = tuple(t.dtype for t in b_raw)
         ctx.x_dtype = x.dtype
         ctx.x_shape = x_shape
         return y
@@ -224,8 +295,8 @@ class _WanLoraQkvFn(torch.autograd.Function):
         saved = ctx.saved_tensors
         x_2d, w_c, bias_saved = saved[:3]
         bias_c = bias_saved if ctx.has_bias else None
-        as_c = saved[3:6]
-        bs_c = saved[6:9]
+        as_bf16 = saved[3:6]
+        bs_bf16 = saved[6:9]
         zs = saved[9:12]
         h_q, h_k, h_v = ctx.splits
         total_n = h_q + h_k + h_v
@@ -242,20 +313,24 @@ class _WanLoraQkvFn(torch.autograd.Function):
         d_as = [None, None, None]
         d_bs = [None, None, None]
         lora_dx = None
-        for idx, (dy_i, a_i, b_i, z_i, s_i, need_a_i, need_b_i) in enumerate(
-            zip(dy_slices, as_c, bs_c, zs, ctx.scales, need_as, need_bs, strict=True)
-        ):
-            dz_i = (
-                s_i * _bf16_or_ieee_gemm(dy_i, b_i, ctx.gemm, out_dtype=torch.float32)
-                if (need_x or need_a_i)
-                else None
+        for idx, (dy_i, a_i, b_i, z_i, s_i, need_a_i, need_b_i, adt, bdt) in enumerate(
+            zip(
+                dy_slices,
+                as_bf16,
+                bs_bf16,
+                zs,
+                ctx.scales,
+                need_as,
+                need_bs,
+                ctx.a_dtypes,
+                ctx.b_dtypes,
+                strict=True,
             )
-            if need_b_i:
-                d_bs[idx] = (s_i * wtl_triton.triton_ieee_gemm(dy_i, z_i, a_t=True)).to(b_i.dtype)
-            if need_a_i:
-                d_as[idx] = wtl_triton.triton_ieee_gemm(dz_i, x_2d, a_t=True).to(a_i.dtype)
+        ):
+            dx_i, d_as[idx], d_bs[idx] = _lora_factor_and_dx_bwd(
+                x_2d, a_i, b_i, z_i, dy_i, s_i, ctx.gemm, need_x, need_a_i, need_b_i, adt, bdt
+            )
             if need_x:
-                dx_i = wtl_triton.triton_ieee_gemm(dz_i, a_i)
                 lora_dx = dx_i if lora_dx is None else lora_dx + dx_i
 
         d_x = None
@@ -311,24 +386,23 @@ class _WanLoraFFNUpGeluFn(torch.autograd.Function):
         x_shape = tuple(x.shape)
         x_2d = x.detach().reshape(-1, x_shape[-1]).contiguous()
         w_c = weight.detach().contiguous()
-        a_c = lora_a.detach().contiguous()
-        b_c = lora_b.detach().contiguous()
+        a_bf16 = _round_factor_bf16(lora_a)
+        b_bf16 = _round_factor_bf16(lora_b)
         bias_c = bias.detach().contiguous() if bias is not None else None
         need_pre = any(ctx.needs_input_grad[:5])
 
         base_fp32 = wtl.gemm(x_2d, w_c, bias=bias_c, out_dtype=torch.float32, b_t=True)
-        z = _bf16_or_ieee_gemm(x_2d, a_c, gemm, out_dtype=torch.float32, b_t=True)
-        b_t_fp32 = b_c.float().t().contiguous()
-        y_2d, pre = epilogue.fused_base_plus_lora(
-            base_fp32, z, b_t_fp32, scale, out_dtype=out_dtype, apply_gelu=True, emit_pre=need_pre
+        z, delta_fp32 = _lora_delta_fwd(x_2d, a_bf16, b_bf16, gemm)
+        y_2d, pre = epilogue.fused_add_scale_gelu(
+            base_fp32, delta_fp32, scale, out_dtype=out_dtype, apply_gelu=True, emit_pre=need_pre
         )
         y = y_2d.view(*x_shape[:-1], w_c.shape[0])
 
         ctx.save_for_backward(
             x_2d,
             w_c,
-            a_c,
-            b_c,
+            a_bf16,
+            b_bf16,
             z,
             pre if pre is not None else x_2d,
             bias_c if bias_c is not None else x_2d,
@@ -336,13 +410,15 @@ class _WanLoraFFNUpGeluFn(torch.autograd.Function):
         ctx.has_bias = bias_c is not None
         ctx.scale = scale
         ctx.gemm = gemm
+        ctx.a_dtype = lora_a.dtype
+        ctx.b_dtype = lora_b.dtype
         ctx.x_dtype = x.dtype
         ctx.x_shape = x_shape
         return y
 
     @staticmethod
     def backward(ctx, grad_y):
-        x_2d, w_c, a_c, b_c, z, pre, bias_saved = ctx.saved_tensors
+        x_2d, w_c, a_bf16, b_bf16, z, pre, bias_saved = ctx.saved_tensors
         bias_c = bias_saved if ctx.has_bias else None
         dy_2d = grad_y.detach().reshape(-1, w_c.shape[0]).contiguous()
         # In fast mode, cast d_pre to BF16 once so dX/dW hit SM90 quack Tensor Cores
@@ -352,13 +428,14 @@ class _WanLoraFFNUpGeluFn(torch.autograd.Function):
             if (ctx.gemm == "fast" and dy_2d.dtype == torch.bfloat16)
             else torch.float32
         )
-        d_pre = epilogue.fused_gelu_tanh_bwd(pre, dy_2d, out_dtype=dpre_dtype)
+        # Reuse Row 08's exact tanh-GELU backward kernel.
+        d_pre = wffn_triton.gelu_tanh_backward(dy_2d, pre, out_dtype=dpre_dtype)
         need_x, need_w, need_a, need_b, need_bias = ctx.needs_input_grad[:5]
         d_x, d_w, d_a, d_b, d_bias = _compute_lora_bwd_common(
             x_2d,
             w_c,
-            a_c,
-            b_c,
+            a_bf16,
+            b_bf16,
             z,
             bias_c,
             d_pre,
@@ -369,6 +446,8 @@ class _WanLoraFFNUpGeluFn(torch.autograd.Function):
             need_a,
             need_b,
             need_bias,
+            ctx.a_dtype,
+            ctx.b_dtype,
             ctx.x_dtype,
             ctx.x_shape,
         )
@@ -477,7 +556,7 @@ def wan_lora_ffn_up_gelu(
     out_dtype: torch.dtype | None = None,
     gemm: str = "fast",
 ) -> torch.Tensor:
-    """Compute unmerged LoRA linear + exact FP32 tanh-approximate GELU with one cast."""
+    """Compute unmerged LoRA linear + Row 08 exact FP32 tanh-GELU with one cast."""
     _check_gemm(gemm)
     _, _, _, _, resolved_out = validate_wan_lora_linear(
         x, weight, lora_a, lora_b, scale, bias, out_dtype=out_dtype
