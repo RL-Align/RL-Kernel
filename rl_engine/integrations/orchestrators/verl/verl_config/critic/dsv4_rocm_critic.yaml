@@ -1,0 +1,6 @@
+# GRPO does not construct a critic. No DSV4 value-head backend is registered.
+defaults:
+  - dp_critic
+  - _self_
+
+enable: false

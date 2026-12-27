@@ -4,6 +4,21 @@ Release notes and engineering writeups for RL-Kernel.
 
 <div class="grid cards" markdown>
 
+-   **[RL-Kernel x verl-omni: Zero Mismatch RL on MiniMax-H3](2026-12-23-rl-kernel-verl-omni-h3-zero-mismatch.md)**
+
+    ---
+
+    100 FlowGRPO steps on the MiniMax-H3 video and audio model, on H100 and
+    B200, with bitwise-equal rollout and training velocities. With a narrated
+    video.
+
+-   **[RL-Kernel x verl x AMD: Zero Mismatch RL on DeepSeek-V4-Flash](2026-12-18-rl-kernel-verl-amd-dsv4-zero-mismatch.md)**
+
+    ---
+
+    Zero raw FP32 mismatches on the full 43-layer DeepSeek-V4-Flash across
+    three two-node ROCm layouts with different rollout TP and actor EP.
+
 -   **[RL-Kernel x verl: Zero Mismatch RL on DeepSeek-V4.1-Flash](2026-12-02-rl-kernel-verl-dsv41-zero-mismatch.md)**
 
     ---

@@ -344,6 +344,7 @@ profile rather than relaxing a tolerance.
 | `p5-sm90-fused-mlp-v1` | routed experts, forward | itself across batches (deterministic, BI; not oracle-equal) |
 | `p5-sm90-bwd-bf16-v1` | routed experts, dX | FP32 autograd within tolerance |
 | `dsv4-lora-v1` | every adapter | its golden; zero adapters = base bytes |
+| `dsv4-lora-v2` | dense LoRA forward, opt-in (`RLK_LORA_FUSED_EPILOGUE=1`, SM12x) | deterministic and row/batch-invariant; fused R-order accumulation with separate FP32 multiply/add, not byte-equal to `dsv4-lora-v1` |
 | (vLLM's) | `fp8_group_quant`, indexer query, stable top-k, compressors | vLLM's kernels, byte for byte |
 
 ## 7. Training (LoRA)
@@ -368,6 +369,14 @@ computes `u1 = BF16(x A1^T)` and sends it with the MXFP8 row, so EP > 1 gives th
 bytes; the routed adapter is one global adapter whose gradients are summed over the EP
 group. Cost against the same MoE block without adapters: forward 1.02-1.17x, forward +
 backward 1.05-1.21x (E 256, rank 32).
+
+`dsv4-lora-v2` is the opt-in fused dense forward profile (`RLK_LORA_FUSED_EPILOGUE=1`, SM12x):
+it computes `y = BF16(FP32(y_base) + scale * (h @ B^T))` in one deterministic Triton epilogue
+(FP32-`ieee` R-order accumulation, explicit `mul.rn` then `add.rn` with no FMA contraction), so no
+`[T, out]` FP32 delta tensor is materialized. It is row/batch-invariant and run-to-run deterministic,
+but its accumulation order differs in low bits from `dsv4-lora-v1`; rollout, training and reference
+consumers must enable the same profile together. The default stays `dsv4-lora-v1`, and SM90 keeps
+DeepGEMM byte-for-byte. The active profile is logged once at the first `lora_apply` call.
 
 ### 7.2 Backward per module
 
