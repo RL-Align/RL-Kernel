@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -80,7 +81,12 @@ def kimi_k31_dsa_topk_contract(text_config: dict) -> DSATopKContract:
 
     ``index_topk_freq`` must be 1: index sharing across layers is not modelled.
     """
-    cfg = text_config["dsa_config"]
-    if int(cfg.get("index_topk_freq", 1)) != 1:
+    if not isinstance(text_config, Mapping):
+        raise ValueError("text_config must be a mapping")
+    cfg = text_config.get("dsa_config")
+    if not isinstance(cfg, Mapping) or "index_topk" not in cfg:
+        raise ValueError("dsa_config must be a mapping containing index_topk")
+    freq = cfg.get("index_topk_freq", 1)
+    if isinstance(freq, bool) or not isinstance(freq, int) or freq != 1:
         raise ValueError("Kimi K3.1 DSA requires index_topk_freq == 1")
-    return DSATopKContract(top_k=int(cfg["index_topk"]))
+    return DSATopKContract(top_k=cfg["index_topk"])
