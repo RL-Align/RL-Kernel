@@ -15,6 +15,7 @@ from rl_engine.ops.sampling.flow_sde_step import flow_sde_step, get_timesteps
 from rl_engine.validation.common.batch_invariance import bits_equal
 
 pytestmark = pytest.mark.unit
+CONTRACT = load_contract()
 NOISE_LEVEL = 0.5
 STEPS = [(num_steps, index) for num_steps in (3, 4, 5, 10) for index in range(num_steps)]
 DEVICES = [
@@ -44,9 +45,7 @@ def reference(x_t, v_t, timesteps, index, noise_level=NOISE_LEVEL):
 
 
 def assert_tier(actual, expected, tier, scale=1.0):
-    limit = resolve_tolerance(
-        load_contract(), judgment="forward_accuracy", op_class=tier, dtype="float32"
-    )
+    limit = resolve_tolerance(CONTRACT, judgment="forward_accuracy", op_class=tier, dtype="float32")
     assert actual.dtype == torch.float32
     torch.testing.assert_close(
         actual.double(), expected, rtol=limit.rtol * scale, atol=limit.atol * scale
@@ -126,22 +125,27 @@ def test_timesteps():
         assert_tier(get_timesteps(num_steps, "cpu"), expected, "elementwise")
 
 
-@pytest.mark.skipif("RLINF" not in os.environ, reason="RLINF is not set")
+@pytest.fixture(scope="module")
+def rlinf_sampler():
+    if "RLINF" not in os.environ:
+        pytest.skip("RLINF is not set")
+    path = Path(os.environ["RLINF"], "rlinf/models/embodiment/openpi/sampling/rl_sampler.py")
+    return runpy.run_path(str(path))
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("num_steps, index", STEPS)
-def test_rlinf(num_steps, index, device):
+def test_rlinf(num_steps, index, device, rlinf_sampler):
     """Every bit of RLinf's step, log-probability and gradient, for both kinds of step."""
-    path = Path(os.environ["RLINF"], "rlinf/models/embodiment/openpi/sampling/rl_sampler.py")
-    sampler = runpy.run_path(str(path))
     x_t, v_t, noise, timesteps, indices = make_inputs(num_steps, index, device)
     v_t.requires_grad_()
-    assert timesteps.tolist() == sampler["get_timesteps"](num_steps, device).tolist()
+    assert timesteps.tolist() == rlinf_sampler["get_timesteps"](num_steps, device).tolist()
     for method, noise_level in (("flow_sde", NOISE_LEVEL), ("flow_ode", 0)):
-        mean, std = sampler["sample_mean_var"](
+        mean, std = rlinf_sampler["sample_mean_var"](
             x_t, v_t, indices, noise_method=method, noise_level=NOISE_LEVEL, num_steps=num_steps
         )
         x_next = (mean + noise * std).detach()
-        log_prob = sampler["gaussian_logprob"](x_next, mean, std)
+        log_prob = rlinf_sampler["gaussian_logprob"](x_next, mean, std)
         step = flow_sde_step(x_t, v_t, timesteps, indices, noise_level=noise_level, x_next=x_next)
         sampled = flow_sde_step(x_t, v_t, timesteps, indices, noise_level=noise_level, noise=noise)
         pairs = [(sampled.x_next, x_next), (step.mean, mean), (step.log_prob, log_prob)]
