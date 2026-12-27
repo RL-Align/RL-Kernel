@@ -126,7 +126,7 @@ def make_noise(rows: range, step: int) -> torch.Tensor:
 
 def sample_rlinf(model: rl.Pi0RL, rows: range, step: int) -> dict[str, torch.Tensor]:
     """The rollout of RLinf with ``step`` as the stochastic one."""
-    velocities = []
+    velocities: list[torch.Tensor] = []
     hook = model.action_out_proj.register_forward_hook(lambda *args: velocities.append(args[-1]))
     generator = make_generator(step, rows.start)
     with patch.object(rl.random, "randint", lambda low, high: step):
@@ -187,7 +187,7 @@ def sample_engine(
 def score(model: rl.Pi0RL, rows: range, step: int, chains: torch.Tensor) -> dict[str, torch.Tensor]:
     """The training forward of RLinf on a recorded chain."""
     observation, chains = make_observation(rows), chains[rows.start : rows.stop].cuda()
-    velocities = []
+    velocities: list[torch.Tensor] = []
     hook = model.action_out_proj.register_forward_hook(lambda *args: velocities.append(args[-1]))
     inputs = {
         "chains": chains,
@@ -230,11 +230,11 @@ def tap_modules(
 
     with ExitStack() as hooks:
         for path, name in outputs.items():
-            register = model.get_submodule(path).register_forward_hook
-            hooks.enter_context(register(make_output_hook(name)))
+            module = model.get_submodule(path)
+            hooks.enter_context(module.register_forward_hook(make_output_hook(name)))
         for path, name in inputs.items():
-            register = model.get_submodule(path).register_forward_pre_hook
-            hooks.enter_context(register(make_input_hook(name)))
+            module = model.get_submodule(path)
+            hooks.enter_context(module.register_forward_pre_hook(make_input_hook(name)))
         yield
 
 
@@ -516,7 +516,8 @@ def measure_calls(run: Callable[[], object]) -> list[float]:
 
 def time_arms(models: Mapping[str, Any], chains: torch.Tensor) -> dict[str, dict[str, float]]:
     """Alternating rounds: a prediction of three steps, a training step and the optimizer step."""
-    elapsed, memory = defaultdict(list), defaultdict(float)
+    elapsed: dict[str, list[float]] = defaultdict(list)
+    memory: dict[str, float] = defaultdict(float)
 
     def measure(name: str, run: Callable[[], object]) -> None:
         torch.compiler.reset()
@@ -547,7 +548,7 @@ def time_arms(models: Mapping[str, Any], chains: torch.Tensor) -> dict[str, dict
     }
 
 
-def environment() -> dict[str, str]:
+def environment() -> dict[str, str | None]:
     query = ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader", "-i", "0"]
     device = describe(torch.device("cuda"))
     return {
