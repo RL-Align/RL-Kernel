@@ -84,17 +84,29 @@ def _no_active_model(monkeypatch):
 
 # ------------------------------------------------------------------ contract coverage
 def test_every_contract_group_has_a_rollout_seam():
-    assert set(renv.SEAM_OF_GROUP) == set(contract.OP_GROUPS)
+    # the ARITH v4 groups have no rollout seam yet and are refused, see the next test
+    assert set(renv.SEAM_OF_GROUP) == set(contract.OP_GROUPS) - set(contract.FULL_GROUPS)
     assert set(renv.SEAM_OF_GROUP.values()) <= set(SEAMS)
     bound = renv.bound_seams(contract.backend_names({}))
     default = contract.ARITH_BACKENDS[contract.DEFAULT_ARITH]
-    assert bound == {**{g: default[g] for g in contract.OP_GROUPS}, "router_top16": "cuda"}
+    want = {g: default[g] for g in contract.OP_GROUPS if default[g] != "native"}
+    assert bound == {**want, "router_top16": "cuda"}
     assert bound["kda_conv"] == bound["kda_norm"] == "cuda"
     # ARITH v1 leaves the KDA conv and gated norm native: their seams are not installed
     v1 = renv.bound_seams(contract.backend_names({contract.ARITH: "v1"}))
     assert "kda_conv" not in v1 and "kda_norm" not in v1 and v1["logp"] == "cuda"
     names = contract.backend_names({contract.backend_env_var("logp"): "native"})
     assert "logp" not in renv.bound_seams(names)
+
+
+def test_a_strict_group_without_a_rollout_seam_is_refused(monkeypatch):
+    backends = contract.backend_names({contract.ARITH: "v4"})
+    for group in contract.FULL_GROUPS:
+        monkeypatch.delitem(renv.SEAM_OF_GROUP, group, raising=False)
+    with pytest.raises(ValueError, match="no SGLang seam.*gemm.*lm_head"):
+        renv.bound_seams(backends)
+    native = {**backends, **{g: "native" for g in contract.FULL_GROUPS}}
+    assert not set(contract.FULL_GROUPS) & set(renv.bound_seams(native))
 
 
 def test_pending_seams_name_their_owner_rows():
@@ -123,7 +135,7 @@ def test_contract_record_complete_once_every_group_ran():
     snap = {"forwards": 3, "seams": {s: dict(row) for s in SEAMS}}
     rec = contract_record(snap, contract.backend_names({}), "strict", rank=0)
     assert rec["complete"] and rec["fallback_free"]
-    assert all(rec["ops"][op]["visits"] == 3 for op in contract.OP_GROUPS)
+    assert all(rec["ops"][op]["visits"] == 3 for op in renv.SEAM_OF_GROUP)
     assert rec["ops"]["rmsnorm"]["profile"] == "canonical-rms-norm"
     assert rec["ops"]["logp"]["profile"] == "cuda-vocab-parallel-logp-ws2"
     # only SGLang call sites outside the contract are left unbound

@@ -32,7 +32,7 @@ from typing import Any
 
 from rl_engine.integrations.common import kimi_k31_strict_env as env_contract
 
-from . import strict_ops
+from . import strict_full, strict_ops
 from .readback import Readback, trainer_unbound
 
 logger = logging.getLogger(__name__)
@@ -71,6 +71,7 @@ TARGETS = (
     MILES_FUSED_LOGP,
     MILES_ROW_LOGP,
     TE_RMSNORM,
+    *strict_full.TARGETS,
 )
 
 #: Every Miles trainer function that computes the selected-token logprob, by module.
@@ -267,6 +268,7 @@ def _hook_k31_model(module: Any) -> None:
         return get_dsa_topk_fn
 
     _rebind(module, "get_dsa_topk_fn", make)
+    strict_full.hook_k31_model(module)
 
 
 def _hook_math_utils(module: Any) -> None:
@@ -449,6 +451,7 @@ HOOKS: dict[str, Callable[[Any], None]] = {
     MILES_FUSED_LOGP: _hook_unbound_logp,
     MILES_ROW_LOGP: _hook_unbound_logp,
     TE_RMSNORM: _hook_te_rmsnorm,
+    **strict_full.HOOKS,
 }
 
 

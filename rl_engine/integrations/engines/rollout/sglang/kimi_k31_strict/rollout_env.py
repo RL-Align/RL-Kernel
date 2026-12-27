@@ -74,8 +74,16 @@ def bound_seams(backends: Mapping[str, object]) -> dict[str, str]:
     """``{seam: backend}`` to install for ``contract.backend_names()``.
 
     A contract group whose backend is ``native`` (a diagnostic override) is left
-    unbound; the router has no override and is always bound.
+    unbound; the router has no override and is always bound. A group that asks for a
+    strict backend and has no seam here is refused: running it native would give the
+    rollout other bits than the trainer.
     """
+    missing = [g for g, b in backends.items() if g in contract.OP_GROUPS
+               and b != "native" and g not in SEAM_OF_GROUP]  # fmt: skip
+    if missing:
+        raise ValueError(
+            f"{contract.ARITH}={backends.get('arith')}: no SGLang seam for the groups {missing}"
+        )
     seams = {
         seam: str(backends[group])
         for group, seam in SEAM_OF_GROUP.items()
