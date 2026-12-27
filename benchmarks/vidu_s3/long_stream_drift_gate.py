@@ -165,6 +165,7 @@ def summarize(res: L.SweepResult) -> dict:
         "first_differing_chunk": res.first_differing_chunk,
         "max_abs": res.max_abs,
         "max_rel_l2": res.max_rel_l2,
+        "max_latent_rel_l2": max(r["latent_rel_l2"] or 0.0 for r in res.per_chunk),
         "windows": len(res.windows),
         "windows_passed": sum(w["pass"] for w in res.windows),
         "chunks_compared": len(res.per_chunk),
@@ -240,7 +241,10 @@ def controls(g: Gate, s: Session, ro: S.RolloutResult) -> None:
 
         res = s.timed(name, run)
         s.digests[name] = res.replay_digest
-        s.out["controls"][name] = summarize(res)
+        at = max(res.first_differing_chunk or 0, s.first)
+        s.out["controls"][name] = summarize(res) | {
+            "layer_drift": {"chunk": at, "rel_l2": L.layer_drift(res.last, at)}
+        }
         ok = res.first_differing_chunk is not None and res.max_abs > 0
         info = brief(res)
         if name == "cache_window_one_chunk_short":

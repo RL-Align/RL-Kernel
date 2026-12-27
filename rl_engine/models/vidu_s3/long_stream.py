@@ -131,9 +131,11 @@ def chunk_drift(
     another ledger that keeps them. All entries of a chunk (hidden states, velocities,
     latents, committed KV) are pooled: ``max_abs`` is their largest absolute difference,
     ``rel_l2`` is ``||diff|| / ||reference||`` over the pooled entries, ``entries_differing``
-    counts entries whose bytes differ. ``prefix_kv_below`` additionally appends one row
-    (``stream == "prefix_kv"``) per earlier chunk that pools only its committed-KV entries (the
-    replay's recomputed prefix; chunk -1 is the prefilled condition KV of an Editing session).
+    counts entries whose bytes differ, and ``latent_rel_l2`` is the relative drift of the chunk's
+    final latent alone (``None`` without one, as for the clean head). ``prefix_kv_below``
+    additionally appends one row (``stream == "prefix_kv"``) per earlier chunk that pools only its
+    committed-KV entries (the replay's recomputed prefix; chunk -1 is the prefilled condition KV
+    of an Editing session).
     """
     cand = {e.key: e for e in candidate.entries}
     by_chunk: dict[int, list[Entry]] = {}
@@ -159,6 +161,10 @@ def _pool(
     num = max_abs = 0.0
     differing = 0
     first: str | None = None
+    final = min(
+        (e for e in entries if e.key.name == "latent"), key=lambda e: e.key.step, default=None
+    )
+    latent = None if final is None else 0.0
     for e in entries:
         c = cand.get(e.key)
         if c is not None and (c.dtype, c.shape, c.digest) == (e.dtype, e.shape, e.digest):
@@ -176,19 +182,41 @@ def _pool(
         first = first or e.key.label()
         num += total
         max_abs = max(max_abs, largest)
-    rel = 0.0
-    if num > 0.0:
-        den = sum(_norm2(reference, e) for e in entries)
-        rel = math.sqrt(num / den) if den else math.inf
+        if e is final:
+            latent = _relative(total, _norm2(reference, e))
+    rel = _relative(num, sum(_norm2(reference, e) for e in entries)) if num > 0.0 else 0.0
     return {
         "chunk": chunk,
         "entries": len(entries),
         "entries_differing": differing,
         "max_abs": max_abs,
         "rel_l2": rel,
+        "latent_rel_l2": latent,
         "first_differing_entry": first,
         "bitwise_equal": differing == 0,
     }
+
+
+def _relative(num: float, den: float) -> float:
+    if num == 0.0:
+        return 0.0
+    return math.sqrt(num / den) if den else math.inf
+
+
+def layer_drift(candidate: DriftLedger, chunk: int) -> list[float]:
+    """Relative L2 of the video hidden states after each block, first evaluation of ``chunk``."""
+    ref = candidate.reference
+    hidden = [
+        e
+        for e in ref.entries
+        if e.key.chunk == chunk and (e.key.stream, e.key.name) == ("video", "hidden")
+    ]
+    step = max(e.key.step for e in hidden)
+    return [
+        _relative(candidate.diffs.get(e.key, (0.0, 0.0))[0], _norm2(ref, e))
+        for e in hidden
+        if e.key.step == step
+    ]
 
 
 def _norm2(reference: Ledger, entry: Entry) -> float:
@@ -226,6 +254,7 @@ class SweepResult:
     max_abs: float
     max_rel_l2: float
     replay_digest: str  # over every replay ledger, in window order
+    last: DriftLedger  # the last window's ledger (digests and differences, no tensors)
 
     @property
     def equal(self) -> bool:
@@ -242,9 +271,11 @@ def sweep_with(
     prefix_worst: dict[int, dict] = {}
     wins: list[dict] = []
     h = hashlib.sha256()
+    if not windows:
+        raise ValueError("a sweep needs at least one window")
     for window in windows:
         a, b = window
-        ledger = DriftLedger(ro.ledger)
+        ledger = last = DriftLedger(ro.ledger)
         run(window, ledger)
         for r in chunk_drift(ro.ledger, ledger, range(a, b + 1), prefix_kv_below=a):
             if r.get("stream") != "prefix_kv":
@@ -276,6 +307,7 @@ def sweep_with(
         max((r["max_abs"] for r in rows), default=0.0),
         max((r["rel_l2"] for r in rows), default=0.0),
         h.hexdigest(),
+        last,
     )
 
 

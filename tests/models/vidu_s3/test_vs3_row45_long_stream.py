@@ -302,6 +302,9 @@ def test_drift_ledger_measures_what_a_kept_ledger_measures():
     rows = L.chunk_drift(host, lean, range(3, 9), prefix_kv_below=3)
     assert rows == L.chunk_drift(kept.ledger, full.ledger, range(3, 9), prefix_kv_below=3)
     assert any(r["max_abs"] > 0 for r in rows) and not lean._tensors
+    assert all(r["latent_rel_l2"] > 0 for r in rows if r.get("stream") != "prefix_kv")
+    layers = L.layer_drift(lean, 3)
+    assert len(layers) == cfg.num_layers and min(layers) > 0
     # chunk -1 is the prefilled condition KV; it is part of the compared prefix
     assert [r["chunk"] for r in rows if r.get("stream") == "prefix_kv"] == [-1, 0, 1, 2]
 
