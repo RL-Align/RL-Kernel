@@ -183,6 +183,15 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
         "rl_engine.kernels.ops.pytorch.activation.final_logit_softcap.NativeFinalLogitSoftcapOp"
     )
 
+    TRITON_SOFTCAPPED_SELECTED_LOGPROB = (
+        "rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob."
+        "TritonSoftcappedSelectedLogprobOp"
+    )
+    PYTORCH_NATIVE_SOFTCAPPED_SELECTED_LOGPROB = (
+        "rl_engine.reference.logprob.softcapped_selected_logprob."
+        "NativeSoftcappedSelectedLogprobOp"
+    )
+
     # WS1 pure-PyTorch ground-truth attention reference (hand-written fp32 softmax).
     # Distinct from PYTORCH_ATTN above, which is the production SDPA fallback.
     PYTORCH_NATIVE_ATTENTION = (
@@ -620,6 +629,10 @@ class KernelRegistry:
                     OpBackend.TRITON_SWIGLU,
                     OpBackend.PYTORCH_NATIVE_SWIGLU,
                 ],
+                "softcapped_selected_logprob": [
+                    OpBackend.TRITON_SOFTCAPPED_SELECTED_LOGPROB,
+                    OpBackend.PYTORCH_NATIVE_SOFTCAPPED_SELECTED_LOGPROB,
+                ],
                 "final_logit_softcap": [
                     OpBackend.TRITON_FINAL_LOGIT_SOFTCAP,
                     OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP,
@@ -675,6 +688,10 @@ class KernelRegistry:
                 ],
                 "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
+                "softcapped_selected_logprob": [
+                    OpBackend.TRITON_SOFTCAPPED_SELECTED_LOGPROB,
+                    OpBackend.PYTORCH_NATIVE_SOFTCAPPED_SELECTED_LOGPROB,
+                ],
                 "final_logit_softcap": [
                     OpBackend.TRITON_FINAL_LOGIT_SOFTCAP,
                     OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP,
@@ -728,6 +745,9 @@ class KernelRegistry:
                 "scaled_token_embedding": [OpBackend.PYTORCH_NATIVE_SCALED_TOKEN_EMBEDDING],
                 "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
+                "softcapped_selected_logprob": [
+                    OpBackend.PYTORCH_NATIVE_SOFTCAPPED_SELECTED_LOGPROB
+                ],
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
             },
             "cpu": {
@@ -755,6 +775,9 @@ class KernelRegistry:
                 "scaled_token_embedding": [OpBackend.PYTORCH_NATIVE_SCALED_TOKEN_EMBEDDING],
                 "silu": [OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.PYTORCH_NATIVE_SWIGLU],
+                "softcapped_selected_logprob": [
+                    OpBackend.PYTORCH_NATIVE_SOFTCAPPED_SELECTED_LOGPROB
+                ],
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
             },
             # Ascend NPU: op types without an entry fall back to their CPU
