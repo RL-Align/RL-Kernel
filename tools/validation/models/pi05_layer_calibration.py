@@ -40,7 +40,7 @@ from tools.validation.models.pi05_native_runs import (
 VISION_LAYER, LANGUAGE_LAYER = 13, 9
 TOWERS = "vision", "prefix", "expert"
 INPUTS = 6
-# With one row the FP32 layers of RLinf do not use TF32, which they do in training.
+# With one sample the modulation layers have one row and skip TF32, which they use in training.
 INPUT_ROWS = 2
 Tensors = dict[str, torch.Tensor]
 
