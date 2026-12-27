@@ -1,0 +1,191 @@
+{
+  "schema": "qwen3_dense.v0_v1.v1",
+  "config": {
+    "pair_id": "qwen3-8b-dense-ascend-910b-tp1-cp1",
+    "roles": {
+      "native": "qwen3-8b-dense-tp1-cp1-native.json",
+      "rl_kernel": "qwen3-8b-dense-tp1-cp1-rlkernel.json"
+    },
+    "prompt": [
+      9707,
+      11,
+      358,
+      1091
+    ],
+    "tokens": 2,
+    "seed": 67,
+    "learning_rate": 0.1,
+    "role": "rl_kernel",
+    "checkpoint": "/workspace/Qwen3_8b",
+    "sampling": "greedy, raw FP32 logprobs",
+    "mask": "all valid, causal",
+    "positions": "zero-based contiguous",
+    "trainable": "model.norm.weight",
+    "optimizer": "SGD",
+    "cache": "full prefix per request, prefix caching disabled"
+  },
+  "phases": {
+    "v0": {
+      "workers": [
+        {
+          "version": "v0",
+          "weight": "4f4f6cc0467f0cf8516b154f3ec0748ed03d82ae24d435dfe678075e9a8e2070",
+          "device": "npu:0",
+          "backend": "Qwen3ForCausalLM"
+        }
+      ],
+      "prefix_cache_reset": false,
+      "inflight_at_boundary": 0,
+      "rows": [
+        {
+          "request_id": "0",
+          "prefix": [
+            9707,
+            11,
+            358,
+            1091
+          ],
+          "target": 7891,
+          "logp": -0.3091943562030792
+        },
+        {
+          "request_id": "1",
+          "prefix": [
+            9707,
+            11,
+            358,
+            1091,
+            7891
+          ],
+          "target": 283,
+          "logp": -0.0036194310523569584
+        }
+      ],
+      "verified_head_calls": 2,
+      "actor": {
+        "phase": "v0",
+        "weight": "4f4f6cc0467f0cf8516b154f3ec0748ed03d82ae24d435dfe678075e9a8e2070",
+        "logprobs": [
+          -0.3091943562030792,
+          -0.0036194310523569584
+        ],
+        "software": {
+          "megatron-core": "0.18.0",
+          "verl": "0.6.0",
+          "transformers": "4.57.3"
+        },
+        "loss": 0.1564068936277181,
+        "gradient_norm": 0.17168746888637543,
+        "updated_weight": "2eb04d7f591edf426462aa807ce619678418577db29842dc51fd53c7a724021a",
+        "changed_elements": 2,
+        "total_elements": 4096
+      },
+      "valid_tokens": 2,
+      "bit_mismatches": 0,
+      "max_abs_diff": 0.0,
+      "first_difference": null
+    },
+    "v1": {
+      "workers": [
+        {
+          "version": "v1",
+          "weight": "2eb04d7f591edf426462aa807ce619678418577db29842dc51fd53c7a724021a",
+          "device": "npu:0",
+          "backend": "Qwen3ForCausalLM"
+        }
+      ],
+      "prefix_cache_reset": true,
+      "inflight_at_boundary": 0,
+      "rows": [
+        {
+          "request_id": "2",
+          "prefix": [
+            9707,
+            11,
+            358,
+            1091
+          ],
+          "target": 7891,
+          "logp": -0.3084458112716675
+        },
+        {
+          "request_id": "3",
+          "prefix": [
+            9707,
+            11,
+            358,
+            1091,
+            7891
+          ],
+          "target": 283,
+          "logp": -0.00361420470289886
+        }
+      ],
+      "verified_head_calls": 4,
+      "actor": {
+        "phase": "v1",
+        "weight": "2eb04d7f591edf426462aa807ce619678418577db29842dc51fd53c7a724021a",
+        "logprobs": [
+          -0.3084458112716675,
+          -0.00361420470289886
+        ],
+        "software": {
+          "megatron-core": "0.18.0",
+          "verl": "0.6.0",
+          "transformers": "4.57.3"
+        }
+      },
+      "valid_tokens": 2,
+      "bit_mismatches": 0,
+      "max_abs_diff": 0.0,
+      "first_difference": null
+    }
+  },
+  "passed": true,
+  "source_sha256": {
+    "dense_consistency.py": "1d3e50f5e91a8aeef5cf38b44cb499678437a6ed33d2325cbbce601a45bf89c6",
+    "dense_actor.py": "cc0e97d25ff9ef93e5f99ab6a9a2f168fb019d5edfb29f8f1f899d2ae71465bc",
+    "dense_operators.py": "0ec93e0a43c7537646a435e95ae7b2dd1a957dd8542a43d69754c085da46ee7c",
+    "qwen3-8b-consistency.json": "6e615722d3c8c1adbd531ac2e2dc405e9ed93c298a90973955409ba6f93e2c23",
+    "qwen3-8b-dense-tp1-cp1-native.json": "356921349eba76e0370cec12d6070262f2e9303d88c3cb9fba3e6ecba24fd176",
+    "qwen3-8b-dense-tp1-cp1-rlkernel.json": "eb19ce218878b01300a279c3b9f8fe8e8a02742c71dd3d7fb44e01e3941ebc38"
+  },
+  "command": [
+    "python",
+    "-m",
+    "rl_engine.integrations.orchestrators.verl.dense_consistency",
+    "--checkpoint",
+    "/workspace/Qwen3_8b",
+    "--role",
+    "rl_kernel",
+    "--actor-path",
+    "trainlib",
+    "--output",
+    "rl_kernel3.json"
+  ],
+  "topology": {
+    "nodes": 1,
+    "tp": 1,
+    "cp": 1,
+    "pp": 1,
+    "workers": 1
+  },
+  "untested": [
+    "cached decode",
+    "multi-worker",
+    "full-parameter update",
+    "PPO"
+  ],
+  "model": "Qwen/Qwen3-8B",
+  "snapshot": "fc664a19c52c82b6f5ddb33d4fe2723181daeb93a344b16fee6369963e5a13a5",
+  "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "chip": "Ascend910_9382",
+  "cann": "9.2.1",
+  "software": {
+    "torch": "2.10.0+cpu",
+    "torch_npu": "2.10.0.post7",
+    "vllm": "0.30.0+empty",
+    "vllm-ascend": "0.30.0"
+  },
+  "bit_mismatches": 0
+}
