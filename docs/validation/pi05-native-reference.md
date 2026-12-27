@@ -59,11 +59,11 @@ rounding of the sampled state.
 of a second training step have equal bits in both RLinf arms.
 
 **Operators.** Each operator also ran on the inputs that it has in RLinf, for one sample and all
-layers. The table has the largest relative L2 error over the three steps, in the wider dtype of both
-outputs. 0 means equal bits, and `r` equal bits once rounded to the dtype of RLinf's output.
-Rounding to BF16 alone gives about 1.7e-3. The input of the prefix and the SiLU of the time network
-are equal everywhere, and so are the pooling before the value head and its ReLUs in the RLinf arms,
-the only ones with that head.
+layers. The table has the largest relative L2 error over the three steps, computed in FP64. 0 means
+equal bits in the wider dtype of both outputs, and `r` equal bits once rounded to the dtype of
+RLinf's output. Rounding to BF16 alone gives about 1.7e-3. The input of the prefix and the SiLU of
+the time network are equal everywhere, and so are the pooling before the value head and its ReLUs in
+the RLinf arms, the only ones with that head.
 
 | Operator | RLinf, invariant | vLLM-Omni, FP32 | vLLM-Omni, BF16 |
 | --- | ---: | ---: | ---: |
