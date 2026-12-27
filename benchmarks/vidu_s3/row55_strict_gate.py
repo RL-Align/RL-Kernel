@@ -77,10 +77,9 @@ def latency(arms: dict[str, list[dict[str, Any]]], role: str) -> dict[str, Any]:
             "p90": sorted(s)[min(len(s) - 1, int(0.9 * len(s)))],
             "p50_second_half": median(late),
             "p50_per_repeat": [median(series([r], role)) for r in reports],
-            # median over the repeats, chunk by chunk
-            "per_chunk_seconds": [
-                median(c) for c in zip(*(series([r], role) for r in reports), strict=True)
-            ],
+            # a first run also compiles kernels for shapes it meets mid-stream
+            "max_per_repeat": [max(series([r], role)) for r in reports],
+            "per_chunk_seconds": series(reports[-1:], role),
         }
     return rows
 

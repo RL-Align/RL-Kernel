@@ -4,7 +4,7 @@
 
 usage: python benchmarks/vidu_s3/plot_row55_strict.py <strict_report.json> ... --out <dir>
 
-* ``latency.png``: backbone seconds per chunk (slowest rank), native and strict BF16;
+* ``latency.png``: backbone time per chunk (slowest rank) in the last, warm run of each BF16 arm;
 * ``operators.png``: milliseconds per chunk and operator family from the profile runs.
 """
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from statistics import median
 from typing import Any
 
 import matplotlib
@@ -44,15 +45,15 @@ def latency(reports: list[dict[str, Any]], out: str) -> None:
         rows = rep["latency_steady_seconds"]["backbone"]
         for name, color in (("native", NATIVE), ("strict", STRICT)):
             ys = [1e3 * s for s in rows[name]["per_chunk_seconds"]]
-            label = f"{name}: median {1e3 * rows[name]['p50']:.0f} ms"
+            label = f"{name}: median {median(ys):.0f} ms"
             ax.plot(range(rep["warmup_calls"], rep["warmup_calls"] + len(ys)), ys, color=color,
                     linewidth=2, label=label)  # fmt: skip
         ax.set_ylim(bottom=0)
         ax.set_title(title(rep), loc="left", fontsize=10, color=TEXT)
-        ax.set_xlabel("chunk", fontsize=9, color=TEXT)
+        ax.set_xlabel("chunk (warm run)", fontsize=9, color=TEXT)
         ax.legend(loc="lower right", fontsize=8, frameon=False, labelcolor=TEXT)
         _style(ax, "y")
-    axes[0][0].set_ylabel("backbone ms per chunk (lower is better)", fontsize=9, color=TEXT)
+    axes[0][0].set_ylabel("backbone ms per chunk\n(lower is better)", fontsize=9, color=TEXT)
     fig.tight_layout()
     fig.savefig(out, dpi=150)
     plt.close(fig)
