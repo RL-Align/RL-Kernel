@@ -119,6 +119,12 @@ def linear_logp_logits_bf16_to_dlogits(
 ) -> torch.Tensor: ...
 def embedding_sm90_forward(token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor: ...
 def embedding_sm90_forward_fp32(token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor: ...
+def k31_vision_merge_forward(
+    text_rows: torch.Tensor, vision_feats: torch.Tensor, src_map: torch.Tensor
+) -> torch.Tensor: ...
+def k31_vision_merge_backward(
+    grad_out: torch.Tensor, inv_text: torch.Tensor, inv_feat: torch.Tensor
+) -> list[torch.Tensor]: ...
 def lm_head_sm90_forward(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -871,12 +877,34 @@ def stable_topk_per_row_out(
     top_k: int,
     threads: int = 0,
 ) -> None: ...
+def topk_divergence_out(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    first_rank: torch.Tensor,
+    a_only: torch.Tensor,
+    b_only: torch.Tensor,
+    summary: torch.Tensor,
+    key_bits: int = 32,
+) -> None: ...
 def silu_and_mul_clamp_quant_forward(
     z: torch.Tensor, limit: float, scale_ue8m0: bool, write_h: bool
 ) -> list[torch.Tensor]: ...
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_mxfp4_dequant_bf16(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor: ...
+def k31_mxfp4_dequant_fp32(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor: ...
+def k31_mxfp4_epilogue(
+    acc: torch.Tensor,
+    row_scale: torch.Tensor | None = None,
+    col_scale: torch.Tensor | None = None,
+    delta: torch.Tensor | None = None,
+    lora_scale: float = 1.0,
+    out_scale_vec: torch.Tensor | None = None,
+    out_scale: float = 1.0,
+    requant: bool = False,
+    out_nonfinite_flag: torch.Tensor | None = None,
+) -> torch.Tensor | list[torch.Tensor]: ...
 def k31_lora_epilogue_add(
     y_base: torch.Tensor, delta: torch.Tensor, scale: float
 ) -> torch.Tensor: ...

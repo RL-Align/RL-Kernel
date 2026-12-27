@@ -306,3 +306,39 @@ def test_wide_rows_hit_split_bucket_path_and_match_golden(kind, width):
     starts = torch.tensor([0, 1, 5], dtype=torch.int32).cuda()
     cuda, gold = _both(s, starts, ends)
     assert torch.equal(cuda, gold)
+
+
+def test_auto_threads_device_zero(monkeypatch):
+    from rl_engine.ops.attention import dsa_topk
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(dsa_topk, "_sm_count", lambda index: 8 if index == 0 else 1)
+    assert dsa_topk._auto_threads(torch.empty(4, 32, device="cuda:0")) == 512
+
+
+def test_quick_decode_benchmark_preallocated_topk(monkeypatch):
+    from benchmarks import benchmark_kimi_k31_dsa_topk as bench
+
+    original = torch.topk
+    checked = []
+
+    def check_out(x, k, *, dim, out):
+        result = original(x, k, dim=dim, out=out)
+        expected = original(x, k, dim=dim)
+        assert result.values.data_ptr() == out[0].data_ptr()
+        assert result.indices.data_ptr() == out[1].data_ptr()
+        assert torch.equal(result.values, expected.values)
+        assert torch.equal(result.indices, expected.indices)
+        assert torch.equal(x.gather(dim, result.indices), result.values)
+        checked.append(x.shape[0])
+        return result
+
+    def once(fn):
+        fn()
+        return 1.0
+
+    monkeypatch.setattr(bench, "bench_ms", once)
+    monkeypatch.setattr(torch, "topk", check_out)
+    report = bench.run_perf(quick=True)
+    assert all(row["torch.topk"] == 1.0 for row in report["decode"].values())
+    assert checked == [1, 8]

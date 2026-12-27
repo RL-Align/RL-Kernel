@@ -161,3 +161,41 @@ def test_fail_closed_validation():
         packed_causal_ranges(torch.tensor([0, 4]), query_start=2, query_end=9)
     with pytest.raises(ValueError, match="int32"):
         to_global_indices(torch.zeros(1, 2, dtype=torch.int64), _i32(0))
+
+
+@pytest.mark.parametrize("value", [True, 1.5, "2048", None])
+def test_reject_coerced_topk(value):
+    with pytest.raises(ValueError, match="top_k must be an integer"):
+        kimi_k31_dsa_topk_contract({"dsa_config": {"index_topk": value}})
+
+
+@pytest.mark.parametrize("value", [True, 1.0, "1", None])
+def test_reject_coerced_frequency(value):
+    with pytest.raises(ValueError, match="index_topk_freq"):
+        kimi_k31_dsa_topk_contract({"dsa_config": {"index_topk": 2048, "index_topk_freq": value}})
+
+
+@pytest.mark.parametrize("cfg", [None, {}, {"dsa_config": None}, {"dsa_config": {}}])
+def test_missing_config(cfg):
+    with pytest.raises(ValueError, match="config"):
+        kimi_k31_dsa_topk_contract(cfg)
+
+
+def test_default_frequency():
+    assert kimi_k31_dsa_topk_contract({"dsa_config": {"index_topk": 2048}}).top_k == 2048
+
+
+def test_roofline_counts_actual_topk_work():
+    from benchmarks.benchmark_kimi_k31_dsa_topk import roofline_points
+
+    points = roofline_points({
+        "decode": {"N=1 W=8192": {"torch.topk": 1.0, "stable_topk": 1.0}},
+        "prefill": {"T=5120": {"torch.topk (2048-query chunks)": 1.0, "stable_topk": 1.0}},
+    })
+    decode, strict_decode, prefill, strict_prefill = points
+    assert decode.bytes == 8192 * 4 + 2048 * 12
+    assert strict_decode.bytes == 8192 * 4 + 8 + 2048 * 4
+    assert prefill.flops == 2048 * 4096 + 1024 * 5120
+    assert prefill.bytes == prefill.flops * 4 + 3072 * 2048 * 12
+    assert strict_prefill.flops == 5120 * 5121 // 2
+    assert strict_prefill.bytes == strict_prefill.flops * 4 + 5120 * (8 + 2048 * 4)

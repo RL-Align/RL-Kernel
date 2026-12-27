@@ -134,7 +134,7 @@ class _SituGLU(torch.autograd.Function):
         saved = ctx.saved_tensors
         x = saved[0]
         w = saved[1] if ctx.has_w else None
-        dout = dout.to(x.dtype).contiguous()
+        dout = dout.to(x.dtype).resolve_neg().contiguous()
         dx, dw = _backward(x, w, dout, ctx.beta, ctx.linear_beta, ctx.impl)
         if dw is not None:
             dw = dw.reshape(saved[1].shape)
