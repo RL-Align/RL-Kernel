@@ -5,28 +5,33 @@
 
 One case holds one fixture. ``tools/validation/models/vace_native_inputs.py`` makes it. Files::
 
-    <case>/manifest.json                 every tensor, file and run
+    <case>/manifest.json                 every tensor, file and run, see :func:`write_manifest`
     <case>/trajectory.safetensors        the fields of VaceTrajectory
     <case>/adapter/adapter_model.safetensors, adapter_config.json    PEFT format
     <case>/velocity/<arm>.safetensors    velocities, and the digests of all hints
     <case>/hints/<arm>.safetensors       all hints of one step, positive branch
     <case>/blocks/<step>-inputs.safetensors, <step>-<arm>.safetensors
                                          one control block and the main block that takes its hint
-    <case>/metrics.json                  the errors of every process, see ``native_limits``
+    <case>/metrics.json                  the errors of every process, see :func:`check_metrics`
 
 :class:`CaseLayout` lists the tensors of each file. An arm is a program and a precision, with the
 suffix ``_adapter`` if the fixed adapter is on. The limits come from ``diffusers_bf16`` against
 ``diffusers_fp32``, which has the same BF16 weight values.
+
+A later row opens a case with :func:`load_native_inputs`, computes a :class:`NativeResult` from its
+tensors, and compares it with :func:`compare_velocity`, :func:`compare_hints` or
+:func:`compare_gradients` and the limits of :func:`load_limits`.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, fields
 from functools import cached_property
-from pathlib import Path
+from math import isclose, isfinite
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import torch
@@ -41,8 +46,18 @@ from rl_engine.models.wan.checkpoint_identity import (
 )
 from rl_engine.models.wan.condition_record import VaceTrajectory, tensor_digest
 from rl_engine.models.wan.fixtures import IDENTITY_GRPO, fixture_fingerprint, require_fixture
+from rl_engine.validation.common.native_limits import (
+    Errors,
+    Grade,
+    grade,
+    limits_from_errors,
+    measure_errors,
+    pair_errors,
+)
 
 SCHEMA = "wan-vace-native-inputs.v1"
+METRICS_SCHEMA, LIMITS_SCHEMA = "wan-vace-native-metrics.v1", "wan-vace-native-limits.v1"
+PINS = Path(__file__).with_suffix(".json")
 CHECKPOINTS = {name: "wan2.1-vace-1.3b" for name in ("vace-recipe", "vace-noref", "vace-long")}
 BRANCHES = ("negative", "positive")
 PROGRAMS = {"diffusers": "diffusers==0.43.0", "recipe": "identity-grpo", "omni": "vllm-omni"}
@@ -57,6 +72,7 @@ ADAPTER_PREFIX = "base_model.model."
 MANIFEST = "manifest.json"
 _LORA_MODULES = tuple(f"attn{i}.{m}" for i in (1, 2) for m in ("to_q", "to_k", "to_v", "to_out.0"))
 _ENCODING = ("run_id", "prompt_sha256", "negative_prompt_sha256", "reference_image_sha256")
+_NOTES = ".cache/huggingface/download"
 _QUERY = {torch.bfloat16: "c10::BFloat16", torch.float32: "float"}
 _RUN_FIELDS = {
     "run_id", "process_id", "source", "profile_id", "program", "sources", "identity", "flags",
@@ -250,6 +266,22 @@ class CaseLayout:
                 }
         return files
 
+    @cached_property
+    def errors(self) -> dict[str, dict[str, set[str]]]:
+        """The names of the errors that each process measures, by adapter and position.
+
+        Velocities at every step and branch, hints at one step, each block replay twice.
+        """
+        result = {}
+        for kind, arm in (("base", LIMIT_ARMS[0]), ("adapter", LIMIT_ARMS[2])):
+            names = {f"step-{i:02d}/{b}": {"velocity"} for i in self.steps for b in BRANCHES}
+            names[f"step-{self.hint_step:02d}/positive"] |= set(self.hint_names)
+            for i in self.block_steps:
+                block = self.files[f"blocks/{i:02d}-{arm}.safetensors"].keys()
+                names |= {f"step-{i:02d}/pass-{n}": set(block) for n in (1, 2)}
+            result[kind] = names
+        return result
+
     def runs(self) -> set[str]:
         """Keys of the run records that a case needs; optional arms come on top."""
         blocks = {f"{arm}/blocks" for arm in LIMIT_ARMS} if self.block_steps else set()
@@ -363,9 +395,12 @@ def _save(path: Path, tensors: dict[str, Tensor], header: dict[str, str]) -> Non
     save_file(tensors, path, metadata=header)
 
 
-def _read(path: Path) -> tuple[dict[str, Tensor], dict[str, str]]:
+def _read(
+    path: Path, names: Collection[str] | None = None
+) -> tuple[dict[str, Tensor], dict[str, str]]:
     with safe_open(path, framework="pt", device="cpu") as file:
-        return {name: file.get_tensor(name) for name in file.keys()}, file.metadata() or {}
+        keys = file.keys() if names is None else sorted(names)
+        return {name: file.get_tensor(name) for name in keys}, file.metadata() or {}
 
 
 def _json(value: Any) -> bytes:
@@ -394,8 +429,7 @@ def check_runs(runs: Mapping[str, Mapping[str, Any]], layout: CaseLayout, condit
 
 def check_run(key: str, run: Mapping[str, Any], condition: str) -> None:
     """Refuse one run record that does not fit the arm ``key`` (:func:`check_runs`)."""
-    missing = sorted(_RUN_FIELDS - run.keys())
-    _require(not missing, f"{key}: missing fields: {missing}")
+    _check_provenance(key, run, backward=key.endswith("/blocks"))
     arm, program = key.removesuffix("/blocks"), key.split("_")[0].split("/")[0]
     adapter = arm == "record" or arm.endswith("_adapter")
     weights = torch.bfloat16 if arm.startswith(("diffusers_bf16", "omni")) else torch.float32
@@ -411,21 +445,104 @@ def check_run(key: str, run: Mapping[str, Any], condition: str) -> None:
     ):
         found = run[name]
         _require(found == expected, f"{key}: {name} is {found!r}, expected {expected!r}")
-    for name in ("run_id", "process_id", "profile_id", "weights_sha256"):
-        _require(_known(run[name]), f"{key}: {name} is unknown")
     _require(_known(run["adapter_sha256"]) == adapter, f"{key}: wrong adapter_sha256")
+    for name, kernel in run["kernels"].items():
+        found = kernel["query_dtype"] if kernel else query
+        _require(found == query, f"{key}: the {name} query is {found}, expected {query}")
+
+
+def _check_provenance(key: str, run: Mapping[str, Any], *, backward: bool) -> None:
+    missing = sorted(_RUN_FIELDS - run.keys())
+    _require(not missing, f"{key}: missing fields: {missing}")
+    for name in ("run_id", "process_id", "profile_id", "weights_sha256", "condition_sha256"):
+        _require(_known(run[name]), f"{key}: {name} is unknown")
     for name in ("sources", "identity", "flags"):
         _require(bool(run[name]), f"{key}: {name} is empty")
+    _require(_known(run["identity"].get("gpu")), f"{key}: the card is unknown")
     kernels = run["kernels"]
     _require(kernels.keys() == {"forward", "backward"}, f"{key}: kernels need both directions")
-    backward = kernels["backward"] is not None
-    _require(backward == key.endswith("/blocks"), f"{key}: wrong backward kernel")
+    _require((kernels["backward"] is not None) == backward, f"{key}: wrong backward kernel")
     for name, kernel in kernels.items():
-        if kernel is None and name == "backward":
-            continue
-        _require(_known(kernel["backend"]) and kernel["calls"] > 0, f"{key}: unknown {name} kernel")
-        found = kernel["query_dtype"]
-        _require(found == query, f"{key}: the {name} query is {found}, expected {query}")
+        if name == "forward" or backward:
+            known = _known(kernel["backend"]) and kernel["calls"] > 0
+            _require(known, f"{key}: unknown {name} kernel")
+
+
+def check_metrics(metrics: Mapping[str, Any], layout: CaseLayout, condition: str) -> None:
+    """Refuse ``metrics.json`` if it cannot give limits.
+
+    Format: ``{"schema", "condition_sha256", "processes", "report"}``. Each process has ``runs``,
+    the records of the limit arms, and ``errors``, as ``{"base" | "adapter": {position: {name:
+    [relative L2, largest / RMS]}}}`` of BF16 against FP32 (:meth:`CaseLayout.errors`). At least
+    two processes, no run twice, one identity, the same weights. ``report`` is free.
+    """
+    _require(metrics.get("schema") == METRICS_SCHEMA, "metrics: another schema")
+    _require(metrics.get("condition_sha256") == condition, "metrics: another condition")
+    processes = metrics["processes"]
+    _require(len(processes) >= 2, "metrics: a repeat needs two processes")
+    expected = {key for key in layout.runs() if key.removesuffix("/blocks") in LIMIT_ARMS}
+    seen: list[Mapping[str, Any]] = []
+    for process, result in processes.items():
+        _require(result["runs"].keys() == expected, f"metrics: {process} needs {sorted(expected)}")
+        for key, run in result["runs"].items():
+            check_run(key, run, condition)
+            _require(run["process_id"] == process, f"metrics: {key} is not of process {process}")
+            seen.append(run)
+        for kind, positions in layout.errors.items():
+            found = result["errors"].get(kind, {})
+            wrong = sorted(found.keys() ^ positions.keys())
+            _require(not wrong, f"metrics: missing or unexpected positions in {kind}: {wrong}")
+            for position, names in positions.items():
+                errors = found[position]
+                same = errors.keys() == names
+                _require(same, f"metrics: missing or unexpected tensors in {kind} {position}")
+                for name, pair in errors.items():
+                    valid = len(pair) == 2 and all(isfinite(x) and x >= 0 for x in pair)
+                    _require(valid, f"metrics: {kind} {position} {name} is not a valid error")
+    ids = [run["run_id"] for run in seen]
+    _require(len(set(ids)) == len(ids), "metrics: the same run is not a repeat")
+    for name in ("identity", "weights_sha256"):
+        same = all(run[name] == seen[0][name] for run in seen)
+        _require(same, f"metrics: {name} differs between the runs")
+
+
+def _stored_errors(case: Path, layout: CaseLayout) -> dict[str, dict[str, Errors]]:
+    """The errors of the stored tensors. They hold the first of the two gradient passes."""
+    result: dict[str, dict[str, Errors]] = {}
+    for kind, suffix in (("base", ""), ("adapter", "_adapter")):
+
+        def read(folder: str, suffix: str = suffix) -> list[dict[str, Tensor]]:
+            names = (f"{folder}diffusers_{x}{suffix}.safetensors" for x in ("bf16", "fp32"))
+            return [_read(case / name)[0] for name in names]
+
+        errors: dict[str, Errors] = {}
+        native, fp32 = read("velocity/")
+        for step in layout.steps:
+            for branch in BRANCHES:
+                pair = measure_errors(native[branch][step], fp32[branch][step])
+                errors[f"step-{step:02d}/{branch}"] = {"velocity": pair}
+        errors[f"step-{layout.hint_step:02d}/positive"] |= pair_errors(*read("hints/"))
+        for step in layout.block_steps:
+            errors[f"step-{step:02d}/pass-1"] = pair_errors(*read(f"blocks/{step:02d}-"))
+        result[kind] = errors
+    return result
+
+
+def _check_stored(case: Path, layout: CaseLayout, manifest: Mapping[str, Any]) -> None:
+    """The stored limit arms must be those of one process of ``metrics.json``."""
+    metrics = json.loads((case / METRICS).read_bytes())
+    check_metrics(metrics, layout, manifest["condition_sha256"])
+    process = manifest["runs"][LIMIT_ARMS[0]]["process_id"]
+    _require(process in metrics["processes"], "the stored tensors are of no process in the metrics")
+    recorded = metrics["processes"][process]
+    for key, run in recorded["runs"].items():
+        _require(run == manifest["runs"][key], f"{key}: the metrics have another run record")
+    for kind, positions in _stored_errors(case, layout).items():
+        for position, errors in positions.items():
+            for name, pair in errors.items():
+                found = recorded["errors"][kind][position][name]
+                same = all(isclose(a, b, rel_tol=1e-9) for a, b in zip(found, pair, strict=True))
+                _require(same, f"{kind} {position} {name}: the metrics do not fit the tensors")
 
 
 def write_manifest(
@@ -438,7 +555,8 @@ def write_manifest(
     """Check a finished case, write its ``manifest.json``, and return the SHA-256 of that file.
 
     Refused: a missing or unexpected file, tensor or run, a file of another condition, and an
-    existing manifest. ``encoding`` holds the ``run_id`` of the one encoding, the SHA-256 of both
+    existing manifest; also metrics that :func:`check_metrics` refuses or that the tensors do not
+    give. ``encoding`` holds the ``run_id`` of the one encoding, the SHA-256 of both
     prompts (UTF-8) and of each reference image file, in the order of the fixture.
     """
     _require(not (case / MANIFEST).exists(), f"{case / MANIFEST} exists")
@@ -476,8 +594,9 @@ def write_manifest(
         "encoding": dict(encoding),
         "files": files,
         "tensors": tensors,
-        "runs": {key: dict(run) for key, run in runs.items()},
+        "runs": json.loads(_json(runs)),
     }
+    _check_stored(case, layout, manifest)
     (case / MANIFEST).write_bytes(_json(manifest))
     return file_sha256(case / MANIFEST)
 
@@ -499,3 +618,431 @@ def check_encoding(encoding: Mapping[str, Any], layout: CaseLayout) -> None:
 def _describe(tensor: Tensor) -> dict[str, Any]:
     dtype = str(tensor.dtype).removeprefix("torch.")
     return {"dtype": dtype, "shape": list(tensor.shape), "sha256": tensor_sha256(tensor)}
+
+
+@dataclass(frozen=True)
+class NativeResult:
+    """Tensors with a digest of all inputs that gave them, and the record of the run.
+
+    Later rows build ``inputs`` from the tensors that they passed to the model, with
+    :func:`velocity_inputs` or :func:`block_inputs`, and never copy it from a reference.
+    """
+
+    kind: str  # "velocity", "hints" or "gradients"
+    tensors: Mapping[str, Tensor]
+    inputs: Mapping[str, Any]
+    run: Mapping[str, Any]
+
+
+_CALL_INPUTS = frozenset(
+    ("latents", "timestep", "prompt_embeds", "condition_latents", "hint_scales", "adapter")
+)
+
+
+def velocity_inputs(
+    *,
+    latents: Tensor,
+    timestep: Tensor | float,
+    prompt_embeds: Tensor,
+    condition_latents: Tensor,
+    hint_scales: Tensor | Sequence[float],
+    adapter: Mapping[str, Tensor] | None,
+) -> dict[str, Any]:
+    """Digest the inputs of one transformer call, with a batch of 1.
+
+    Pass the tensors in the recorded dtype, before the model casts them. ``prompt_embeds`` tells
+    the CFG branch, ``latents`` and ``timestep`` the step.
+    """
+    _require(latents.dtype == torch.float32 and len(latents) == 1, "latents must be FP32, batch 1")
+    exact = not isinstance(timestep, Tensor) or timestep.dtype in (
+        torch.int64,
+        torch.float32,
+        torch.float64,
+    )
+    _require(exact, "the timestep must be exact, so no BF16 or FP16")
+    scales = hint_scales.tolist() if isinstance(hint_scales, Tensor) else hint_scales
+    return {
+        "latents": tensor_sha256(latents),
+        "timestep": float(timestep),
+        "prompt_embeds": tensor_sha256(prompt_embeds),
+        "condition_latents": condition_sha256(condition_latents),
+        "hint_scales": [float(scale) for scale in scales],
+        "adapter": adapter_sha256(adapter),
+    }
+
+
+def block_inputs(
+    block: str, tensors: Mapping[str, Tensor], adapter: Mapping[str, Tensor] | None
+) -> dict[str, Any]:
+    """Digest the inputs and output gradients of one block, by the names of the input file."""
+    digests = {name: tensor_sha256(value) for name, value in tensors.items()}
+    wrong = [name for name in digests if not name.startswith(f"{block}.")]
+    _require(bool(digests) and not wrong, f"{wrong} are not inputs of {block}")
+    return {"block": block, **digests, "adapter": adapter_sha256(adapter)}
+
+
+@dataclass(frozen=True)
+class NativeInputs:
+    """One recorded case. Every tensor is compared with the manifest when it is read."""
+
+    case: Path
+    layout: CaseLayout
+    manifest: Mapping[str, Any]
+    trajectory: VaceTrajectory
+
+    def tensors(self, file: str, prefix: str = "") -> dict[str, Tensor]:
+        """The tensors of one file whose names start with ``prefix``."""
+        entries = self.manifest["tensors"].get(file)
+        _require(entries is not None, f"{self.layout.case_id} has no file {file!r}")
+        names = {name for name in entries if name.startswith(prefix)}
+        _require(bool(names), f"{file} has no tensor {prefix!r}")
+        tensors, _ = _read(self.case / file, names)
+        for name in sorted(names):
+            _require(_describe(tensors[name]) == entries[name], f"{file}: {name} was changed")
+        return tensors
+
+    @cached_property
+    def adapter(self) -> dict[str, Tensor]:
+        """The LoRA factors by PEFT name. The folder ``adapter`` of the case has the PEFT format."""
+        return self.tensors(ADAPTER)
+
+    def _adapter(self, arm: str) -> dict[str, Tensor] | None:
+        return self.adapter if arm.endswith("_adapter") else None
+
+    def step(self, step: int, branch: str) -> dict[str, Any]:
+        """The arguments of :func:`velocity_inputs` at one step, without the adapter."""
+        _require(branch in BRANCHES, f"unknown branch {branch!r}")
+        _require(step in self.layout.steps, f"{self.layout.fixture_id} has no step {step}")
+        record = self.trajectory
+        text = record.prompt_embeds if branch == "positive" else record.negative_prompt_embeds
+        return {
+            "latents": record.all_latents[:, step],
+            "timestep": record.all_timesteps[0, step].item(),
+            "prompt_embeds": text,
+            "condition_latents": record.condition_latents,
+            "hint_scales": record.hint_scales,
+        }
+
+    def velocity(self, arm: str, step: int, branch: str) -> NativeResult:
+        """The velocity of one arm, step and branch, before CFG."""
+        inputs = velocity_inputs(**self.step(step, branch), adapter=self._adapter(arm))
+        stored = self.tensors(f"velocity/{arm}.safetensors", branch)[branch]
+        run = self.manifest["runs"][arm]
+        return NativeResult("velocity", {"velocity": stored[step : step + 1]}, inputs, run)
+
+    def hints(self, arm: str) -> NativeResult:
+        """All hints at ``layout.hint_step``, positive branch, before the hint scale."""
+        step = self.step(self.layout.hint_step, "positive")
+        inputs = velocity_inputs(**step, adapter=self._adapter(arm))
+        stored = self.tensors(f"hints/{arm}.safetensors")
+        return NativeResult("hints", stored, inputs, self.manifest["runs"][arm])
+
+    def block(self, step: int, block: str) -> dict[str, Tensor]:
+        """The inputs of one block and the gradient that reaches each output."""
+        return self.tensors(f"blocks/{step:02d}-inputs.safetensors", f"{block}.")
+
+    def gradients(self, arm: str, step: int, block: str) -> NativeResult:
+        """Outputs, input gradients and weight gradients of one block."""
+        inputs = block_inputs(block, self.block(step, block), self._adapter(arm))
+        stored = self.tensors(f"blocks/{step:02d}-{arm}.safetensors", f"{block}.")
+        return NativeResult("gradients", stored, inputs, self.manifest["runs"][f"{arm}/blocks"])
+
+    def metrics(self) -> dict[str, Any]:
+        """The checked content of ``metrics.json``."""
+        raw = (self.case / METRICS).read_bytes()
+        same = hashlib.sha256(raw).hexdigest() == self.manifest["files"][METRICS]["sha256"]
+        _require(same, f"{METRICS} was changed")
+        metrics = json.loads(raw)
+        check_metrics(metrics, self.layout, self.manifest["condition_sha256"])
+        return metrics
+
+    def verify(self) -> None:
+        """Read the whole case: SHA-256 of all files, digests of all tensors, and the metrics."""
+        found = {x.relative_to(self.case).as_posix() for x in self.case.rglob("*") if x.is_file()}
+        wrong = sorted(found ^ (self.manifest["files"].keys() | {MANIFEST}))
+        _require(not wrong, f"missing or unexpected files: {wrong}")
+        for name, entry in self.manifest["files"].items():
+            same = file_sha256(self.case / name) == entry["sha256"]
+            _require(same, f"{name} was changed")
+        for file in self.manifest["tensors"]:
+            self.tensors(file)
+        _check_stored(self.case, self.layout, self.manifest)
+
+
+def load_native_inputs(
+    root: str | Path, fixture_id: str, *, pins: str | Path = PINS, unpublished: bool = False
+) -> NativeInputs:
+    """Open the case of ``fixture_id`` in the folder ``root`` of the set.
+
+    The manifest must have the pinned SHA-256. A revision that the notes of ``hf download
+    --local-dir`` or the snapshot folder of the cache name must be the pinned one.
+    ``unpublished=True`` opens a new local set without pins, and refuses a downloaded one.
+    Tensors are checked when they are read; :meth:`NativeInputs.verify` reads everything.
+    """
+    layout = CaseLayout(fixture_id)
+    case = Path(root) / layout.case_id
+    raw = (case / MANIFEST).read_bytes()
+    revisions = _revisions(case)
+    if unpublished:
+        _require(not revisions, f"{case} was downloaded, so it needs the pins")
+    else:
+        pinned = json.loads(Path(pins).read_bytes())
+        dataset, entry = pinned["dataset"], pinned["cases"].get(layout.case_id)
+        _require(entry is not None, f"{layout.case_id} is not published")
+        _require(hashlib.sha256(raw).hexdigest() == entry["manifest_sha256"], "another manifest")
+        wrong = sorted(revisions - {dataset["revision"]})
+        _require(not wrong, f"revision {wrong}, pinned {dataset['revision']}")
+    manifest = json.loads(raw)
+    _require(manifest.get("schema") == SCHEMA, "another manifest schema")
+    same = manifest["fixture_sha256"] == fixture_fingerprint(layout.fixture)
+    _require(same and manifest["fixture_id"] == fixture_id, f"not a case of {fixture_id}")
+    trajectory = read_trajectory(case, layout)
+    result = NativeInputs(case, layout, manifest, trajectory)
+    result.tensors(TRAJECTORY)
+    condition = condition_sha256(trajectory.condition_latents)
+    _require(manifest["condition_sha256"] == condition, "the manifest has another condition")
+    check_runs(manifest["runs"], layout, condition)
+    check_encoding(manifest["encoding"], layout)
+    return result
+
+
+def _revisions(case: Path) -> set[str]:
+    """The dataset revisions of a download: from the hub notes, or from the cache snapshot."""
+    case = case.absolute()
+    for parent in case.parents:
+        if parent.parent.name == "snapshots" and (parent.parent.parent / "blobs").is_dir():
+            return {parent.name}
+        notes = parent / _NOTES / case.relative_to(parent)
+        if notes.is_dir():
+            files = [x.relative_to(case) for x in case.rglob("*") if x.is_file()]
+            found = [notes / f"{file.as_posix()}.metadata" for file in files]
+            return {x.read_text().split()[0] for x in found if x.exists()}
+    return set()
+
+
+def make_pins(root: str | Path, *, repo_id: str, revision: str, path: str) -> bytes:
+    """The content of the pins file for all cases in ``root``, once they are published."""
+    _require(len(revision) == 40, "the revision must be a full commit")
+    _require(not PurePosixPath(path).is_absolute(), "the path must be relative to the dataset")
+    cases = [CaseLayout(fixture_id).case_id for fixture_id in CHECKPOINTS]
+    digests = {x: {"manifest_sha256": file_sha256(Path(root) / x / MANIFEST)} for x in cases}
+    dataset = {"repo_id": repo_id, "revision": revision, "path": path}
+    return _json({"schema": SCHEMA, "dataset": dataset, "cases": digests})
+
+
+def build_limits(cases: Sequence[NativeInputs]) -> dict[str, Any]:
+    """The limits of #1352 section 3 from the metrics of the cases of all fixtures.
+
+    One limit for each tensor name, over all steps, branches, passes, processes and fixtures:
+    twice the largest error of ``diffusers_bf16`` against ``diffusers_fp32``. ``None`` if twice the
+    relative L2 error is 1 or more. ``spread`` is the largest change of an error between processes
+    or passes on one input.
+    """
+    ids = sorted(case.layout.fixture_id for case in cases)
+    _require(ids == sorted(CHECKPOINTS), f"the limits need one case of each fixture, got {ids}")
+    metrics = {case.layout.case_id: case.metrics() for case in cases}
+    runs = [
+        (key, run)
+        for value in metrics.values()
+        for process in value["processes"].values()
+        for key, run in process["runs"].items()
+    ]
+    ids = [run["run_id"] for _, run in runs]
+    _require(len(set(ids)) == len(ids), "the same run is in two cases")
+    first = runs[0][1]
+    for name in ("identity", "weights_sha256"):
+        same = all(run[name] == first[name] for _, run in runs)
+        _require(same, f"{name} differs between the cases")
+    adapters = {case.manifest["adapter_sha256"] for case in cases}
+    _require(len(adapters) == 1, "the cases have different adapters")
+    result: dict[str, Any] = {
+        "schema": LIMITS_SCHEMA,
+        "checkpoint_id": CHECKPOINTS[cases[0].layout.fixture_id],
+        "identity": first["identity"],
+        "weights_sha256": first["weights_sha256"],
+        "adapter_sha256": adapters.pop(),
+        "kernels": _kernels(runs),
+        "cases": {
+            case.layout.case_id: {
+                "condition_sha256": case.manifest["condition_sha256"],
+                "metrics_sha256": case.manifest["files"][METRICS]["sha256"],
+                "processes": len(metrics[case.layout.case_id]["processes"]),
+            }
+            for case in cases
+        },
+    }
+    for kind in ("base", "adapter"):
+        # Values of one input, over the processes and passes, by tensor name and input.
+        errors: dict[str, dict[str, list[Sequence[float]]]] = {}
+        for case_id, value in metrics.items():
+            for process in value["processes"].values():
+                for position, names in process["errors"][kind].items():
+                    place = f"{case_id}/{position.split('/pass-')[0]}"
+                    for name, pair in names.items():
+                        errors.setdefault(name, {}).setdefault(place, []).append(pair)
+        result[kind] = {name: _limit(name, places) for name, places in sorted(errors.items())}
+    return result
+
+
+def _limit(name: str, places: Mapping[str, list[Sequence[float]]]) -> dict[str, Any]:
+    pairs = [pair for values in places.values() for pair in values]
+    limits, _ = limits_from_errors({name: pair} for pair in pairs)
+    columns = [{k: [pair[i] for pair in v] for k, v in places.items()} for i in (0, 1)]
+    return {
+        "largest": [max(max(v) for v in column.values()) for column in columns],
+        "at": [max(column, key=lambda k: max(column[k])) for column in columns],
+        "spread": [max(max(v) - min(v) for v in column.values()) for column in columns],
+        "inputs": len(places),
+        "limit": list(limits[name]) if limits else None,
+    }
+
+
+def _kernels(runs: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str, str]:
+    """One attention backend for each precision and direction."""
+    result: dict[str, str] = {}
+    for key, run in runs:
+        for name, kernel in run["kernels"].items():
+            if kernel is not None:
+                place = f"{key.split('_')[1].split('/')[0]}/{name}"
+                same = result.setdefault(place, kernel["backend"]) == kernel["backend"]
+                _require(same, f"the {place} kernel differs between the runs")
+    return result
+
+
+def load_limits(path: str | Path) -> dict[str, Any]:
+    """Read a limits file, and refuse a limit that is not twice its largest error."""
+    limits = json.loads(Path(path).read_bytes())
+    _require(limits.get("schema") == LIMITS_SCHEMA, "another limits schema")
+    for kind in ("base", "adapter"):
+        for name, entry in limits[kind].items():
+            expected, _ = limits_from_errors([{name: entry["largest"]}])
+            limit = entry["limit"]
+            same = (limit is None) == (not expected) and (
+                limit is None or tuple(limit) == expected[name]
+            )
+            _require(same, f"{kind} {name}: {limit} is not twice the largest error")
+    return limits
+
+
+def check_limits(limits: Mapping[str, Any], cases: Sequence[NativeInputs]) -> None:
+    """Refuse limits that the metrics of the recorded cases do not give."""
+    expected = json.loads(_json(build_limits(cases)))
+    wrong = sorted(k for k in expected.keys() | limits.keys() if expected.get(k) != limits.get(k))
+    _require(not wrong, f"the recorded metrics give other limits: {wrong}")
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """``fail`` if one tensor fails, else ``no limit`` if one has none, else ``pass``."""
+
+    grades: Mapping[str, Grade]
+
+    @property
+    def verdict(self) -> str:
+        found = {grade.verdict for grade in self.grades.values()}
+        return next(x for x in ("fail", "no limit", "pass") if x in found)
+
+
+def compare_velocity(
+    actual: NativeResult, native: NativeResult, fp32: NativeResult, limits: Mapping[str, Any]
+) -> Comparison:
+    """Compare the velocity of one step and one CFG branch with Diffusers.
+
+    ``native`` and ``fp32`` are the results of ``diffusers_bf16`` and ``diffusers_fp32``. The rule
+    is that of :func:`rl_engine.validation.common.native_limits.grade`. A ``ValueError`` means that
+    the results may not be compared: other inputs or weights, a missing digest, inputs that a
+    pipeline made, a run that is used twice, an unknown kernel, or limits of another card. The
+    result must come from BF16 weights and BF16 attention, because the limits belong to BF16.
+
+    On ``vace-noref`` the two halves of the condition content, to keep and to change, can be
+    nearly equal, so a pass there does not show that they are in the right order.
+    """
+    return _compare("velocity", actual, native, fp32, limits)
+
+
+def compare_hints(
+    actual: NativeResult, native: NativeResult, fp32: NativeResult, limits: Mapping[str, Any]
+) -> Comparison:
+    """Compare all hints of one step by :func:`compare_velocity`'s rules."""
+    return _compare("hints", actual, native, fp32, limits)
+
+
+def compare_gradients(
+    actual: NativeResult, native: NativeResult, fp32: NativeResult, limits: Mapping[str, Any]
+) -> Comparison:
+    """Compare outputs and gradients of one block by :func:`compare_velocity`'s rules.
+
+    The kernel of the backward must be known too.
+    """
+    return _compare("gradients", actual, native, fp32, limits)
+
+
+def _compare(
+    kind: str,
+    actual: NativeResult,
+    native: NativeResult,
+    fp32: NativeResult,
+    limits: Mapping[str, Any],
+) -> Comparison:
+    results = {"actual": actual, "native": native, "fp32": fp32}
+    names = {"block", "adapter"} if kind == "gradients" else _CALL_INPUTS
+    missing = sorted(names - native.inputs.keys())
+    _require(not missing, f"native has no digest of {missing}")
+    adapter = native.inputs.get("adapter", "none")
+    base = "none" if adapter == "none" else limits["adapter_sha256"]
+    conditions = {case["condition_sha256"] for case in limits["cases"].values()}
+    for name, result in results.items():
+        _require(result.kind == kind, f"{name} has {result.kind}, not {kind}")
+        other = sorted(
+            key
+            for key in result.inputs.keys() | native.inputs.keys()
+            if result.inputs.get(key) != native.inputs.get(key)
+        )
+        _require(not other, f"{name} has other inputs: {other}")
+        run = result.run
+        _check_provenance(name, run, backward=kind == "gradients")
+        weights = torch.float32 if name == "fp32" else torch.bfloat16
+        for key, expected in (
+            ("source", "direct"),
+            ("condition_sha256", native.run["condition_sha256"]),
+            ("weights_sha256", limits["weights_sha256"]),
+            ("adapter_sha256", adapter),
+            ("weight_dtype", str(weights)),
+            ("weight_values", "bf16"),
+            ("autocast", "none"),
+        ):
+            found = run[key]
+            _require(found == expected, f"{name}: {key} is {found!r}, expected {expected!r}")
+        for direction, kernel in run["kernels"].items():
+            if kernel is not None:
+                same = kernel["query_dtype"] == _QUERY[weights]
+                _require(same, f"{name}: the {direction} query is {kernel['query_dtype']}")
+                if name != "actual":
+                    place = f"{'fp32' if name == 'fp32' else 'bf16'}/{direction}"
+                    same = kernel["backend"] == limits["kernels"][place]
+                    _require(same, f"{name}: the limits belong to another {direction} kernel")
+        for key in ("gpu", "sm") if name == "actual" else limits["identity"]:
+            same = run["identity"].get(key) == limits["identity"].get(key)
+            _require(same, f"{name}: the limits belong to another {key}")
+        for key, value in result.tensors.items():
+            allowed = (torch.bfloat16, torch.float32) if name == "actual" else (weights,)
+            _require(value.dtype in allowed, f"{name}: {key} is {value.dtype}")
+        same = result.tensors.keys() == native.tensors.keys()
+        _require(same and bool(result.tensors), f"{name} has other tensors")
+    _require(adapter == base, "the limits belong to another adapter")
+    condition = native.run["condition_sha256"]
+    _require(condition in conditions, "the limits do not cover this condition")
+    if kind != "gradients":
+        same = native.inputs.get("condition_latents") == condition
+        _require(same, "the run records name another condition than the inputs")
+    ids = {result.run["run_id"] for result in results.values()}
+    _require(len(ids) == 3, "the same run is used twice")
+    entries = limits["base" if adapter == "none" else "adapter"]
+    missing = sorted(native.tensors.keys() - entries.keys())
+    _require(not missing, f"the limits do not have {missing}")
+    return Comparison(
+        {
+            name: grade(actual.tensors[name], value, fp32.tensors[name], entries[name]["limit"])
+            for name, value in native.tensors.items()
+        }
+    )

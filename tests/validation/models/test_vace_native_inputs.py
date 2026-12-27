@@ -6,11 +6,14 @@
 import copy
 import hashlib
 import json
-from dataclasses import fields
+import shutil
+from dataclasses import fields, replace
+from types import SimpleNamespace
 
 import pytest
 import torch
-from safetensors.torch import load_file
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
 
 from rl_engine.models.wan import load_checkpoint_profile, require_fixture
 from rl_engine.models.wan.condition_record import VaceTrajectory, sample_digest, tensor_digest
@@ -100,7 +103,9 @@ def make_trajectory(fixture_id, **changes):
 def make_tensors(layout, file):
     """Random values. A BF16 result is the FP32 result rounded, as a precise program would give."""
     result = {}
-    for number, (name, (shape, dtype)) in enumerate(sorted(layout.files[file].items())):
+    folder, name = file.split("/")
+    first = 1000 * int(name[:2]) if folder == "blocks" else 0  # other values at each step
+    for number, (name, (shape, dtype)) in enumerate(sorted(layout.files[file].items()), first):
         if dtype == torch.uint8:
             value = tensor_digest(normal(number, len(torch.empty(shape[:-1]).flatten()), 5))
             result[name] = value.reshape(shape)
@@ -121,7 +126,7 @@ def make_run(key, layout, condition, adapter, number=1):
     dtype = "float" if fp32 else "c10::BFloat16"
     kernel = {"backend": "flash", "query_dtype": dtype, "calls": 90, "compiled_regions": 0}
     return {
-        "run_id": "record-1" if arm == "record" else f"{key}-{number}",
+        "run_id": "record-1" if arm == "record" else f"{layout.case_id}-{key}-{number}",
         "process_id": f"host-{number}",
         "source": "pipeline" if arm == "record" else "direct",
         "profile_id": "cuda-sm120-torch2.14.0-flash",
@@ -134,7 +139,10 @@ def make_run(key, layout, condition, adapter, number=1):
         "weights_sha256": ("a" if limits or half else "b") * 64,
         "adapter_sha256": adapter if arm == "record" or arm.endswith("_adapter") else "none",
         "autocast": "none" if limits or half else "bfloat16",
-        "kernels": {"forward": kernel, "backward": kernel if key.endswith("/blocks") else None},
+        "kernels": {
+            "forward": kernel,
+            "backward": dict(kernel) if key.endswith("/blocks") else None,
+        },
         "condition_sha256": condition,
     }
 
@@ -148,6 +156,63 @@ def make_encoding(fixture_id):
     return {"run_id": "encode-1", "reference_image_sha256": fixture["reference_images"], **prompts}
 
 
+def expected_error(native_result, fp32):
+    """The two measures of #1352 section 3, written out."""
+    native_result, fp32 = native_result.double(), fp32.double()
+    difference = native_result - fp32
+    rms = fp32.square().mean().sqrt()
+    return [
+        float((difference.square().sum() / fp32.square().sum()).sqrt()),
+        float(difference.abs().max() / rms),
+    ]
+
+
+def make_errors(layout, read):
+    """The errors of one process, from the files that ``read`` returns."""
+    result = {}
+    for kind, suffix in (("base", ""), ("adapter", "_adapter")):
+        bf16, fp32 = (f"diffusers_{x}{suffix}.safetensors" for x in ("bf16", "fp32"))
+
+        def pairs(folder, bf16=bf16, fp32=fp32):
+            a, b = read(folder + bf16), read(folder + fp32)
+            return {name: (a[name], b[name]) for name in a}
+
+        velocity, errors = pairs("velocity/"), {}
+        for step in range(layout.fixture["sampler"]["run_steps"]):
+            for branch in ("negative", "positive"):
+                a, b = velocity[branch]
+                errors[f"step-{step:02d}/{branch}"] = {"velocity": expected_error(a[step], b[step])}
+        hints = {name: expected_error(*pair) for name, pair in pairs("hints/").items()}
+        errors[f"step-{layout.hint_step:02d}/positive"] |= hints
+        for step in layout.block_steps:
+            block = {k: expected_error(*pair) for k, pair in pairs(f"blocks/{step:02d}-").items()}
+            errors |= {f"step-{step:02d}/pass-{n}": block for n in (1, 2)}
+        result[kind] = errors
+    return result
+
+
+def make_metrics(layout, condition, adapter, errors, processes=2):
+    keys = [key for key in layout.runs() if key.removesuffix("/blocks") in native.LIMIT_ARMS]
+    return {
+        "schema": "wan-vace-native-metrics.v1",
+        "condition_sha256": condition,
+        "processes": {
+            f"host-{n}": {
+                "runs": {key: make_run(key, layout, condition, adapter, n) for key in keys},
+                "errors": copy.deepcopy(errors),
+            }
+            for n in range(1, processes + 1)
+        },
+        "report": {"log_prob": 0.0},
+    }
+
+
+def write_metrics(case, layout, condition, adapter, processes=2):
+    errors = make_errors(layout, lambda file: load_file(case / file))
+    metrics = make_metrics(layout, condition, adapter, errors, processes)
+    (case / native.METRICS).write_text(json.dumps(metrics))
+
+
 def fill_case(case, fixture_id):
     """Everything but the manifest. Returns the arguments of ``write_manifest``."""
     layout = native.CaseLayout(fixture_id)
@@ -156,8 +221,8 @@ def fill_case(case, fixture_id):
     for file in layout.files.keys() - optional - {native.TRAJECTORY}:
         native.write_tensors(case, file, make_tensors(layout, file), condition, layout)
     (case / native.ADAPTER_CONFIG).write_text("{}")
-    (case / native.METRICS).write_text("{}")
     adapter = native.adapter_sha256(load_file(case / native.ADAPTER))
+    write_metrics(case, layout, condition, adapter)
     runs = {key: make_run(key, layout, condition, adapter) for key in layout.runs()}
     return {"layout": layout, "runs": runs, "encoding": make_encoding(fixture_id)}
 
@@ -231,3 +296,710 @@ def test_weights_record_tells_fp32_values_from_widened_ones():
     assert [x["weight_dtype"] for x in (a, b)] == ["torch.bfloat16", "torch.float32"]
     with pytest.raises(ValueError, match="dtypes"):
         native.weights_record(wide | {"b": half["b"]})
+
+
+def open_case(root, fixture_id="vace-recipe"):
+    return native.load_native_inputs(root, fixture_id, unpublished=True)
+
+
+@pytest.fixture(scope="module")
+def cases(recorded):
+    return [open_case(recorded[0], name) for name in FIXTURES]
+
+
+@pytest.fixture(scope="module")
+def limits(cases, tmp_path_factory):
+    path = tmp_path_factory.mktemp("limits") / "limits.json"
+    path.write_text(json.dumps(native.build_limits(cases)))
+    return native.load_limits(path)
+
+
+def copy_case(recorded, tmp_path, fixture_id="vace-noref"):
+    """A writable copy of a case without its manifest, and the arguments to write one."""
+    name = native.CaseLayout(fixture_id).case_id
+    case = tmp_path / name
+    shutil.copytree(recorded[0] / name, case)
+    (case / native.MANIFEST).unlink()
+    return case, copy.deepcopy(recorded[1][fixture_id])
+
+
+def edit(path, change):
+    """Change the content of a JSON file in place."""
+    value = json.loads(path.read_bytes())
+    change(value)
+    path.write_text(json.dumps(value))
+
+
+def rewrite(path, **changes):
+    """Change tensors of a file and keep its header."""
+    with safe_open(path, "pt") as file:
+        header = file.metadata()
+    save_file(load_file(path) | changes, path, metadata=header)
+
+
+def put(record, path, value):
+    """Set one entry of nested dicts, or remove it with ``DELETE``."""
+    for key in path[:-1]:
+        record = record[key]
+    if value is DELETE:
+        del record[path[-1]]
+    else:
+        record[path[-1]] = value
+
+
+DELETE = object()
+
+
+@pytest.mark.parametrize("fixture_id", FIXTURES)
+def test_recorded_files_load(recorded, fixture_id):
+    case = open_case(recorded[0], fixture_id)
+    case.verify()
+    steps = {"vace-recipe": 25, "vace-noref": 1, "vace-long": 10}[fixture_id]
+    velocity = case.tensors("velocity/diffusers_bf16.safetensors")["positive"]
+    assert len(velocity) == case.trajectory.all_timesteps.shape[1] == steps
+    last = case.velocity("diffusers_bf16", steps - 1, "positive")
+    assert torch.equal(last.tensors["velocity"], velocity[-1:])
+    for step, branch in ((steps, "positive"), (-1, "positive"), (0, "both")):
+        with pytest.raises(ValueError, match="no step|unknown branch"):
+            case.velocity("diffusers_bf16", step, branch)
+
+
+def test_a_changed_tensor_with_the_old_digest_is_refused(recorded, tmp_path):
+    root = tmp_path / "set"
+    shutil.copytree(recorded[0] / "noref-seed42", root / "noref-seed42")
+    path = root / "noref-seed42/hints/diffusers_bf16.safetensors"
+    rewrite(path, **{"hint.3": load_file(path)["hint.3"] * 2})
+    case = open_case(root, "vace-noref")
+    assert case.hints("diffusers_fp32").tensors
+    with pytest.raises(ValueError, match="hint.3 was changed"):
+        case.hints("diffusers_bf16")
+    with pytest.raises(ValueError, match="was changed"):
+        case.verify()
+
+
+def test_the_trajectory_of_another_fixture_is_refused(tmp_path):
+    layout = native.CaseLayout("vace-recipe")
+    for changes in (
+        {"cfg_scale": 5.0},
+        {"hint_scales": torch.full((15,), 0.5)},
+        {"hint_digests": None},
+        {"mean_digests": None},
+        {
+            "checkpoint_id": "wan2.1-vace-14b",
+            "control_blocks": tuple(range(0, 40, 5)),
+            "hint_scales": torch.ones(8),
+            "hint_digests": None,
+        },
+    ):
+        with pytest.raises(ValueError, match="does not belong|missing"):
+            native.write_trajectory(tmp_path, make_trajectory("vace-recipe", **changes), layout)
+    for other in ("vace-noref", "vace-long"):
+        with pytest.raises(ValueError, match="does not belong to vace-recipe"):
+            native.write_trajectory(tmp_path, make_trajectory(other), layout)
+    table = make_trajectory("vace-long").sigma_table
+    record = make_trajectory("vace-noref")
+    shifted = {"sigma_table": table, "sigma": table[None, :1], "sigma_next": table[None, 1:2]}
+    with pytest.raises(ValueError, match="sigma"):
+        native.write_trajectory(
+            tmp_path, replace(record, **shifted), native.CaseLayout("vace-noref")
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_field_of_the_trajectory_cannot_be_dropped(recorded, tmp_path):
+    case, arguments = copy_case(recorded, tmp_path)
+    layout, path = arguments["layout"], case / native.TRAJECTORY
+    good = path.read_bytes()
+    tensors = load_file(path)
+    with safe_open(path, "pt") as file:
+        header = file.metadata()
+    settings = json.loads(header["settings"])
+    del settings["encoder_version"]
+    save_file(tensors, path, metadata=header | {"settings": json.dumps(settings)})
+    with pytest.raises(ValueError, match="encoder_version"):
+        native.read_trajectory(case, layout)
+    path.write_bytes(good)
+    save_file(tensors, path, metadata=header | {"condition_sha256": "0" * 64})
+    with pytest.raises(ValueError, match="another condition"):
+        native.read_trajectory(case, layout)
+    save_file(
+        tensors | {"prompt_embeds": tensors["negative_prompt_embeds"].clone()},
+        path,
+        metadata=header,
+    )
+    with pytest.raises(ValueError, match="sample_digests"):
+        native.read_trajectory(case, layout)
+
+
+@pytest.mark.parametrize(
+    ("file", "name", "change", "message"),
+    [
+        (
+            "adapter/adapter_model.safetensors",
+            "base_model.model.vace_blocks.0.attn1.to_q.lora_B.weight",
+            torch.zeros_like,
+            "factor is zero",
+        ),
+        (
+            "adapter/adapter_model.safetensors",
+            "base_model.model.vace_blocks.0.attn1.to_q.lora_B.weight",
+            None,
+            "missing",
+        ),
+        (
+            "adapter/adapter_model.safetensors",
+            "base_model.model.blocks.0.attn1.to_q.lora_A.weight",
+            torch.Tensor.float,
+            "expected",
+        ),
+        (
+            "blocks/09-diffusers_bf16.safetensors",
+            "vace_blocks.7.weight_grad.attn2.to_v.bias",
+            None,
+            "missing",
+        ),
+        (
+            "blocks/09-diffusers_fp32.safetensors",
+            "blocks.14.input_grad.temb",
+            torch.Tensor.bfloat16,
+            "expected",
+        ),
+        (
+            "blocks/09-diffusers_fp32.safetensors",
+            "blocks.14.input_grad.temb",
+            lambda x: x[:, :1],
+            "expected",
+        ),
+        (
+            "blocks/09-diffusers_fp32.safetensors",
+            "blocks.14.input_grad.temb",
+            lambda x: x * torch.nan,
+            "finite",
+        ),
+        (
+            "blocks/09-inputs.safetensors",
+            "vace_blocks.7.output_grad.hint",
+            lambda x: x + 1,
+            "take the hint",
+        ),
+        ("velocity/diffusers_fp32.safetensors", "negative", torch.Tensor.bfloat16, "expected"),
+        ("hints/diffusers_bf16.safetensors", "hint.14", None, "missing"),
+    ],
+)
+def test_block_capture_is_complete(tmp_path, file, name, change, message):
+    """Each file takes only the full set of finite tensors. The hint must reach the main block."""
+    layout = native.CaseLayout("vace-recipe")
+    tensors = make_tensors(layout, file)
+    value = tensors.pop(name)
+    if change is not None:
+        tensors[name] = change(value)
+    with pytest.raises(ValueError, match=message):
+        native.write_tensors(tmp_path, file, tensors, "c" * 64, layout)
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_block_has_all_its_weights():
+    """The names of Diffusers for one block: 8 projections with bias, 4 norms, the MLP, norm2."""
+    files = native.CaseLayout("vace-recipe").files
+    assert [int(x[7:9]) for x in sorted(files) if x.endswith("-inputs.safetensors")] == [
+        0,
+        5,
+        9,
+        14,
+        18,
+        23,
+    ]
+    names = files["blocks/00-diffusers_bf16.safetensors"]
+    counts = {
+        b: sum(x.startswith(f"{b}.weight_grad.") for x in names)
+        for b in ("vace_blocks.7", "blocks.14")
+    }
+    assert counts == {"vace_blocks.7": 27 + 2, "blocks.14": 27}  # the control block has proj_out
+    lora = [x for x in files["blocks/00-diffusers_bf16_adapter.safetensors"] if "weight_grad" in x]
+    assert len(lora) == 2 * 8 * 2 and all("lora_" in x for x in lora)
+
+
+def test_existing_files_are_kept(recorded, tmp_path):
+    case, arguments = copy_case(recorded, tmp_path)
+    layout, file = arguments["layout"], "hints/diffusers_bf16.safetensors"
+    with pytest.raises(ValueError, match="exists"):
+        native.write_tensors(case, file, make_tensors(layout, file), "c" * 64, layout)
+    native.write_manifest(case, **arguments)
+    with pytest.raises(ValueError, match="exists"):
+        native.write_manifest(case, **arguments)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda case: (case / "notes.txt").write_text("x"), "notes.txt"),
+        (
+            lambda case: (case / "hints/diffusers_fp32.safetensors").unlink(),
+            "missing or unexpected",
+        ),
+        (lambda case: (case / "adapter/adapter_config.json").unlink(), "missing or unexpected"),
+        (
+            lambda case: rewrite(
+                case / "hints/diffusers_bf16.safetensors",
+                **{"hint.2": normal(0, 1, TOKENS, WIDTH, dtype=torch.bfloat16)},
+            ),
+            "do not fit the tensors",
+        ),
+    ],
+)
+def test_an_incomplete_case_gets_no_manifest(recorded, tmp_path, change, message):
+    case, arguments = copy_case(recorded, tmp_path)
+    change(case)
+    with pytest.raises(ValueError, match=message):
+        native.write_manifest(case, **arguments)
+    assert not (case / native.MANIFEST).exists()
+
+
+def test_one_condition_per_fixture(recorded, tmp_path):
+    """A second encoding of the same fixture cannot supply a file or a run."""
+    case, arguments = copy_case(recorded, tmp_path)
+    layout, file = arguments["layout"], "hints/diffusers_bf16.safetensors"
+    runs = copy.deepcopy(arguments["runs"])
+    runs["recipe_adapter"]["condition_sha256"] = "d" * 64
+    with pytest.raises(ValueError, match="recipe_adapter: condition_sha256"):
+        native.write_manifest(case, **arguments | {"runs": runs})
+    good = (case / file).read_bytes()
+    (case / file).unlink()
+    native.write_tensors(case, file, make_tensors(layout, file), "d" * 64, layout)
+    with pytest.raises(ValueError, match="another condition"):
+        native.write_manifest(case, **arguments)
+    (case / file).write_bytes(good)
+    for name, value in (
+        ("run_id", "unknown"),
+        ("prompt_sha256", arguments["encoding"]["negative_prompt_sha256"]),
+        ("reference_image_sha256", ["e" * 64]),
+        ("source_video", "a.mp4"),
+    ):
+        with pytest.raises(ValueError, match="encoding"):
+            wrong = arguments["encoding"] | {name: value}
+            native.write_manifest(case, **arguments | {"encoding": wrong})
+    native.write_manifest(case, **arguments)
+
+
+def test_the_order_of_the_reference_images_is_checked():
+    layout, encoding = native.CaseLayout("vace-recipe"), make_encoding("vace-recipe")
+    native.check_encoding(encoding, layout)
+    encoding["reference_image_sha256"] = encoding["reference_image_sha256"][::-1]
+    with pytest.raises(ValueError, match="reference_image_sha256"):
+        native.check_encoding(encoding, layout)
+
+
+def refuse_run(key, path, value, message):
+    layout = native.CaseLayout("vace-recipe")
+    runs = {x: make_run(x, layout, "c" * 64, "f" * 64) for x in layout.runs()}
+    native.check_runs(copy.deepcopy(runs), layout, "c" * 64)
+    runs = copy.deepcopy(runs)
+    put(runs, (key, *path), value)
+    with pytest.raises(ValueError, match=message):
+        native.check_runs(runs, layout, "c" * 64)
+
+
+def test_fp32_arm_uses_bf16_values():
+    """FP32 values of the file, or another BF16 checkpoint, in the arm that gives the limits."""
+    refuse_run("diffusers_fp32", ["weight_values"], "fp32", "weight_values")
+    refuse_run("diffusers_fp32", ["weights_sha256"], "b" * 64, "weights_sha256 differs")
+    refuse_run("diffusers_fp32", ["weight_dtype"], "torch.bfloat16", "weight_dtype")
+    refuse_run("diffusers_fp32", ["kernels", "forward", "query_dtype"], "c10::BFloat16", "query")
+
+
+def test_autocast_arm_needs_fp32_weights():
+    for arm in ("diffusers_autocast_adapter", "recipe_adapter", "record"):
+        refuse_run(arm, ["weight_dtype"], "torch.bfloat16", "weight_dtype")
+        refuse_run(arm, ["weight_values"], "bf16", "weight_values")
+        refuse_run(arm, ["autocast"], "none", "autocast")
+        refuse_run(arm, ["kernels", "forward", "query_dtype"], "float", "query")
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        (["run_id"], DELETE, "missing fields"),
+        (["run_id"], "unknown", "run_id is unknown"),
+        (["run_id"], "recipe-seed42-diffusers_bf16-1", "same run_id"),
+        (["profile_id"], "", "profile_id is unknown"),
+        (["source"], "pipeline", "source"),
+        (["program"], "identity-grpo", "program"),
+        (["sources"], {}, "sources is empty"),
+        (["identity"], {"gpu": "unknown"}, "card is unknown"),
+        (["identity", "driver"], "2", "identity differs"),
+        (["adapter_sha256"], "none", "adapter_sha256"),
+        (["kernels", "forward", "backend"], "auto", "unknown forward kernel"),
+        (["kernels", "forward", "calls"], 0, "unknown forward kernel"),
+        (["kernels", "backward"], None, "wrong backward kernel"),
+        (["kernels", "backward", "backend"], "unknown", "unknown backward kernel"),
+        (["kernels", "backward", "query_dtype"], "float", "the backward query"),
+        (["kernels", "backward"], DELETE, "both directions"),
+    ],
+)
+def test_run_records_are_complete(path, value, message):
+    refuse_run("diffusers_bf16_adapter/blocks", path, value, message)
+
+
+def test_missing_and_unknown_arms_are_refused():
+    layout = native.CaseLayout("vace-noref")
+    runs = {x: make_run(x, layout, "c" * 64, "f" * 64) for x in layout.runs()}
+    extra = {"omni": make_run("omni", layout, "c" * 64, "f" * 64)}
+    native.check_runs(runs | extra, layout, "c" * 64)
+    for wrong in (
+        {k: v for k, v in runs.items() if k != "recipe_adapter"},
+        runs | {"diffusers_bf16/blocks": runs["diffusers_bf16"]},
+        runs | {"sglang": runs["diffusers_bf16"]},
+    ):
+        with pytest.raises(ValueError, match="missing or unexpected runs"):
+            native.check_runs(wrong, layout, "c" * 64)
+
+
+def test_same_run_is_not_a_repeat(cases, limits):
+    """Neither in the metrics nor in a comparison."""
+    case = cases[1]
+    metrics = case.metrics()
+    first, second = metrics["processes"].values()
+    second["runs"]["diffusers_bf16"]["run_id"] = first["runs"]["diffusers_bf16"]["run_id"]
+    with pytest.raises(ValueError, match="same run is not a repeat"):
+        native.check_metrics(metrics, case.layout, case.manifest["condition_sha256"])
+    metrics = case.metrics()
+    del metrics["processes"]["host-2"]
+    with pytest.raises(ValueError, match="two processes"):
+        native.check_metrics(metrics, case.layout, case.manifest["condition_sha256"])
+    bf16, fp32 = references(case)
+    with pytest.raises(ValueError, match="same run is used twice"):
+        native.compare_velocity(bf16, bf16, fp32, limits)
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        (["schema"], "v0", "schema"),
+        (["condition_sha256"], "d" * 64, "another condition"),
+        (["processes", "host-2", "runs", "diffusers_fp32"], DELETE, "needs"),
+        (
+            ["processes", "host-2", "runs", "diffusers_fp32", "process_id"],
+            "host-1",
+            "not of process",
+        ),
+        (["processes", "host-2", "runs", "diffusers_fp32", "weights_sha256"], "b" * 64, "differs"),
+        (["processes", "host-2", "runs", "diffusers_fp32", "identity", "gpu"], "other", "differs"),
+        (["processes", "host-2", "errors", "adapter"], DELETE, "positions in adapter"),
+        (["processes", "host-2", "errors", "base", "step-05/pass-2"], DELETE, "step-05/pass-2"),
+        (["processes", "host-2", "errors", "base", "step-24/negative"], DELETE, "step-24/negative"),
+        (
+            ["processes", "host-2", "errors", "base", "step-14/positive", "hint.9"],
+            DELETE,
+            "tensors in base",
+        ),
+        (
+            ["processes", "host-2", "errors", "base", "step-03/positive", "velocity"],
+            [0.1],
+            "valid error",
+        ),
+        (
+            ["processes", "host-2", "errors", "base", "step-03/positive", "velocity"],
+            [float("nan"), 1],
+            "valid error",
+        ),
+        (
+            ["processes", "host-2", "errors", "base", "step-03/positive", "velocity"],
+            [-0.1, 1],
+            "valid error",
+        ),
+    ],
+)
+def test_incomplete_metrics_are_refused(cases, path, value, message):
+    case = cases[0]
+    metrics = case.metrics()
+    put(metrics, path, value)
+    with pytest.raises(ValueError, match=message):
+        native.check_metrics(metrics, case.layout, case.manifest["condition_sha256"])
+
+
+def test_limits_match_report(cases, limits, tmp_path):
+    """The limits are twice the largest error over all inputs, and no hand can change one."""
+    values = [
+        case.metrics()["processes"][process]["errors"]["adapter"][position]["velocity"]
+        for case in cases
+        for process in ("host-1", "host-2")
+        for position in case.layout.errors["adapter"]
+        if "pass" not in position
+    ]
+    largest = [max(x[i] for x in values) for i in (0, 1)]
+    entry = limits["adapter"]["velocity"]
+    assert entry["largest"] == largest and entry["limit"] == [2 * x for x in largest]
+    assert entry["inputs"] == 2 * (25 + 1 + 10) and entry["spread"] == [0, 0]
+    assert limits["base"]["blocks.14.input_grad.temb"]["inputs"] == 6
+    native.check_limits(limits, cases)
+
+    path = tmp_path / "limits.json"
+    for field, value in (("limit", [0.9, 9.0]), ("largest", [1e-9, 1e-9]), ("limit", None)):
+        wrong = copy.deepcopy(limits)
+        wrong["base"]["velocity"][field] = value
+        path.write_text(json.dumps(wrong))
+        with pytest.raises(ValueError, match="not twice the largest error"):
+            native.load_limits(path)
+    # Both numbers changed together: only the recorded metrics can tell.
+    wrong["base"]["velocity"] |= {"largest": [0.25, 1.0], "limit": [0.5, 2.0]}
+    path.write_text(json.dumps(wrong))
+    with pytest.raises(ValueError, match="give other limits"):
+        native.check_limits(native.load_limits(path), cases)
+    with pytest.raises(ValueError, match="one case of each fixture"):
+        native.build_limits(cases[:2])
+
+
+def test_limits_take_the_largest_process_and_mark_invalid_ones(cases):
+    """The largest error of the second process counts, and 0.5 gives no limit."""
+    changed = []
+    for case in cases:
+        metrics = case.metrics()
+        errors = metrics["processes"]["host-2"]["errors"]
+        if case is cases[2]:
+            errors["base"]["step-07/negative"]["velocity"] = [0.25, 3.0]
+            errors["base"]["step-05/positive"]["hint.4"] = [0.5, 0.5]
+        changed.append(SimpleNamespace(**vars(case), metrics=lambda metrics=metrics: metrics))
+    limits = native.build_limits(changed)
+    entry = limits["base"]["velocity"]
+    assert entry["limit"] == [0.5, 6.0] and entry["at"] == ["long-seed135301/step-07/negative"] * 2
+    assert entry["spread"][0] > 0.2
+    assert (
+        limits["base"]["hint.4"]["limit"] is None and limits["base"]["hint.4"]["largest"][0] == 0.5
+    )
+    assert limits["adapter"]["velocity"]["largest"][0] < 0.01
+
+
+def references(case, step=0, branch="positive", adapter=""):
+    return [case.velocity(f"diffusers_{x}{adapter}", step, branch) for x in ("bf16", "fp32")]
+
+
+def own_run(result, **changes):
+    """The record of a later row: other code on the same card, a run of its own."""
+    run = copy.deepcopy(dict(result.run))
+    return run | {"run_id": "row-06", "process_id": "row-06", "program": "rl-kernel"} | changes
+
+
+def test_later_row_reads(recorded, limits):
+    """A later row uses only the public loader and gets a verdict for each kind of tensor."""
+    root, _ = recorded
+    for fixture_id, step, adapter in (("vace-recipe", 7, "_adapter"), ("vace-long", 9, "")):
+        case = open_case(root, fixture_id)
+        factors = case.adapter if adapter else None
+        inputs = case.step(step, "negative")
+        bf16, fp32 = references(case, step, "negative", adapter)
+        result = native.NativeResult(
+            "velocity",
+            {"velocity": bf16.tensors["velocity"] * 1.001},
+            native.velocity_inputs(**inputs, adapter=factors),
+            own_run(bf16),
+        )
+        assert native.compare_velocity(result, bf16, fp32, limits).verdict == "pass"
+        wrong = replace(result, tensors={"velocity": bf16.tensors["velocity"] * 1.1})
+        assert native.compare_velocity(wrong, bf16, fp32, limits).verdict == "fail"
+        zero = replace(result, tensors={"velocity": bf16.tensors["velocity"] * 0})
+        assert native.compare_velocity(zero, bf16, fp32, limits).verdict == "fail"
+
+    case = open_case(root)
+    bf16, fp32 = (case.gradients(f"diffusers_{x}", 9, "vace_blocks.7") for x in ("bf16", "fp32"))
+    tensors = case.block(9, "vace_blocks.7")
+    inputs = native.block_inputs("vace_blocks.7", tensors, None)
+    result = native.NativeResult("gradients", dict(bf16.tensors), inputs, own_run(bf16))
+    found = native.compare_gradients(result, bf16, fp32, limits)
+    assert found.verdict == "pass" and len(found.grades) == 2 + 3 + 29
+    # One gradient that is over its limit is enough.
+    name = "vace_blocks.7.weight_grad.attn2.to_v.bias"
+    wrong = replace(result, tensors=dict(bf16.tensors) | {name: -bf16.tensors[name]})
+    found = native.compare_gradients(wrong, bf16, fp32, limits)
+    assert found.verdict == "fail"
+    assert [k for k, v in found.grades.items() if v.verdict != "pass"] == [name]
+    # Without a valid limit there is a difference but no pass.
+    open_limit = copy.deepcopy(limits)
+    open_limit["base"][name] |= {"largest": [0.6, 1.0], "limit": None}
+    assert native.compare_gradients(result, bf16, fp32, open_limit).verdict == "no limit"
+    assert native.compare_gradients(wrong, bf16, fp32, open_limit).verdict == "no limit"
+
+
+def test_swapped_hints_exceed_limit(cases, limits):
+    for case in cases:
+        bf16, fp32 = (case.hints(f"diffusers_{x}_adapter") for x in ("bf16", "fp32"))
+        result = replace(bf16, run=own_run(bf16))
+        assert native.compare_hints(result, bf16, fp32, limits).verdict == "pass"
+        swapped = dict(bf16.tensors)
+        swapped["hint.3"], swapped["hint.4"] = swapped["hint.4"], swapped["hint.3"]
+        found = native.compare_hints(replace(result, tensors=swapped), bf16, fp32, limits)
+        assert found.verdict == "fail"
+        assert [k for k, v in found.grades.items() if v.verdict == "fail"] == ["hint.3", "hint.4"]
+        with pytest.raises(ValueError, match="other tensors"):
+            del swapped["hint.3"]
+            native.compare_hints(replace(result, tensors=swapped), bf16, fp32, limits)
+
+
+def test_pipeline_velocity_is_rejected(cases, limits):
+    bf16, fp32 = references(cases[1])
+    result = replace(bf16, run=own_run(bf16, source="pipeline"))
+    with pytest.raises(ValueError, match="actual: source is 'pipeline'"):
+        native.compare_velocity(result, bf16, fp32, limits)
+
+
+def changed(tensor):
+    """One changed value. BF16 has values that a small step does not change."""
+    tensor = tensor.clone()
+    tensor.view(-1)[-1] = -tensor.view(-1)[-1] - 1
+    return tensor
+
+
+@pytest.mark.parametrize(
+    ("name", "change"),
+    [
+        ("condition_latents", changed),
+        ("latents", changed),
+        ("prompt_embeds", changed),
+        ("prompt_embeds", torch.Tensor.float),
+        ("timestep", lambda x: x + 1),
+        ("hint_scales", lambda x: x * 0.5),
+        ("hint_scales", lambda x: x[:-1]),
+        ("adapter", None),
+    ],
+)
+def test_different_condition_is_rejected(cases, limits, name, change):
+    case = cases[0]
+    bf16, fp32 = references(case, 4)
+    arguments = case.step(4, "positive") | {"adapter": None}
+    same = native.velocity_inputs(**arguments)
+    result = replace(bf16, inputs=same, run=own_run(bf16))
+    assert native.compare_velocity(result, bf16, fp32, limits).verdict == "pass"
+    arguments[name] = case.adapter if name == "adapter" else change(arguments[name])
+    other = native.velocity_inputs(**arguments)
+    missing = {k: v for k, v in same.items() if k != name}
+    for inputs in (other, missing):
+        with pytest.raises(ValueError, match=f"actual has other inputs: \\['{name}'\\]"):
+            native.compare_velocity(replace(result, inputs=inputs), bf16, fp32, limits)
+    results = [replace(x, inputs=missing) for x in (result, bf16, fp32)]
+    with pytest.raises(ValueError, match="native has no digest"):
+        native.compare_velocity(*results, limits)
+
+
+def test_another_step_or_branch_is_rejected(cases, limits):
+    case = cases[0]
+    bf16, fp32 = references(case, 4)
+    for step, branch in ((5, "positive"), (4, "negative")):
+        other, other_fp32 = references(case, step, branch)
+        other = replace(other, run=own_run(other))
+        with pytest.raises(ValueError, match="actual has other inputs"):
+            native.compare_velocity(other, bf16, fp32, limits)
+        with pytest.raises(ValueError, match="fp32 has other inputs"):
+            native.compare_velocity(replace(bf16, run=own_run(bf16)), bf16, other_fp32, limits)
+    bf16, fp32 = (case.gradients(f"diffusers_{x}", 9, "blocks.14") for x in ("bf16", "fp32"))
+    other = case.gradients("diffusers_bf16", 14, "blocks.14")
+    with pytest.raises(ValueError, match="actual has other inputs"):
+        native.compare_gradients(replace(other, run=own_run(other)), bf16, fp32, limits)
+
+
+def test_inexact_inputs_are_refused(cases):
+    arguments = cases[0].step(4, "positive") | {"adapter": None}
+    for name, dtype in (("latents", torch.bfloat16), ("condition_latents", torch.float32)):
+        with pytest.raises(ValueError, match=name):
+            native.velocity_inputs(**arguments | {name: arguments[name].to(dtype)})
+    with pytest.raises(ValueError, match="timestep must be exact"):
+        timestep = torch.tensor([arguments["timestep"]]).bfloat16()
+        native.velocity_inputs(**arguments | {"timestep": timestep})
+    timestep = torch.tensor([arguments["timestep"]])
+    assert native.velocity_inputs(**arguments | {"timestep": timestep}) == native.velocity_inputs(
+        **arguments
+    )
+
+
+@pytest.mark.parametrize(
+    ("which", "path", "value", "message"),
+    [
+        ("actual", ["condition_sha256"], DELETE, "missing fields"),
+        ("actual", ["condition_sha256"], "d" * 64, "condition_sha256"),
+        ("actual", ["weights_sha256"], "b" * 64, "weights_sha256"),
+        ("actual", ["adapter_sha256"], "f" * 64, "adapter_sha256"),
+        ("actual", ["weight_dtype"], "torch.float32", "weight_dtype"),
+        ("actual", ["autocast"], "bfloat16", "autocast"),
+        ("actual", ["kernels", "forward", "backend"], "auto", "unknown forward kernel"),
+        ("actual", ["kernels", "forward", "query_dtype"], "float", "forward query"),
+        ("actual", ["identity", "gpu"], "another card", "another gpu"),
+        ("actual", ["identity", "sm"], [9, 0], "another sm"),
+        ("native", ["kernels", "forward", "backend"], "efficient", "another forward kernel"),
+        ("native", ["identity", "driver"], "2", "another driver"),
+        ("native", ["weight_dtype"], "torch.float32", "weight_dtype"),
+        ("fp32", ["weight_values"], "fp32", "weight_values"),
+        ("fp32", ["weight_dtype"], "torch.bfloat16", "weight_dtype"),
+        ("fp32", ["source"], "pipeline", "source"),
+    ],
+)
+def test_results_that_may_not_be_compared(cases, limits, which, path, value, message):
+    bf16, fp32 = references(cases[0], 4)
+    results = {"actual": replace(bf16, run=own_run(bf16)), "native": bf16, "fp32": fp32}
+    native.compare_velocity(*results.values(), limits)
+    run = copy.deepcopy(dict(results[which].run))
+    put(run, path, value)
+    results[which] = replace(results[which], run=run)
+    with pytest.raises(ValueError, match=message):
+        native.compare_velocity(*results.values(), limits)
+
+
+def test_references_and_limits_must_fit(cases, limits):
+    case = cases[0]
+    bf16, fp32 = references(case, 4)
+    result = replace(bf16, run=own_run(bf16))
+    with pytest.raises(ValueError, match="native: weight_dtype"):
+        native.compare_velocity(result, fp32, bf16, limits)
+    with pytest.raises(ValueError, match="not hints"):
+        native.compare_hints(result, bf16, fp32, limits)
+    for change, message in (
+        (lambda x: x["cases"].pop("recipe-seed42"), "do not cover this condition"),
+        (lambda x: x["base"].pop("velocity"), "do not have"),
+    ):
+        wrong = copy.deepcopy(limits)
+        change(wrong)
+        with pytest.raises(ValueError, match=message):
+            native.compare_velocity(result, bf16, fp32, wrong)
+    bf16, fp32 = references(case, 4, adapter="_adapter")
+    result = replace(bf16, run=own_run(bf16))
+    with pytest.raises(ValueError, match="another adapter"):
+        native.compare_velocity(result, bf16, fp32, limits | {"adapter_sha256": "e" * 64})
+
+
+def test_pins_name_the_manifest_and_the_revision(recorded, tmp_path):
+    """A download names its revision; a changed manifest or another revision is refused."""
+    revision, folder = "1" * 40, "issue-1353/row03"
+    root = tmp_path / "download" / folder
+    shutil.copytree(recorded[0], root)
+    pins = tmp_path / "pins.json"
+    pins.write_bytes(native.make_pins(root, repo_id="a/b", revision=revision, path=folder))
+    native.load_native_inputs(root, "vace-noref", pins=pins)
+
+    notes = tmp_path / "download/.cache/huggingface/download" / folder / "noref-seed42"
+    notes.mkdir(parents=True)
+    (notes / "manifest.json.metadata").write_text(f"{revision}\netag\n0\n")
+    native.load_native_inputs(root, "vace-noref", pins=pins).verify()
+    with pytest.raises(ValueError, match="was downloaded"):
+        native.load_native_inputs(root, "vace-noref", unpublished=True)
+    (notes / "manifest.json.metadata").write_text(f"{'2' * 40}\netag\n0\n")
+    with pytest.raises(ValueError, match="revision"):
+        native.load_native_inputs(root, "vace-noref", pins=pins)
+
+    cache = tmp_path / "datasets--a--b"
+    (cache / "blobs").mkdir(parents=True)
+    for name, accepted in ((revision, True), ("2" * 40, False)):
+        shutil.copytree(recorded[0], cache / "snapshots" / name / folder)
+        arguments = (cache / "snapshots" / name / folder, "vace-noref")
+        if accepted:
+            native.load_native_inputs(*arguments, pins=pins)
+        else:
+            with pytest.raises(ValueError, match="revision"):
+                native.load_native_inputs(*arguments, pins=pins)
+
+    edit(root / "recipe-seed42/manifest.json", lambda x: x["encoding"].update(run_id="other"))
+    with pytest.raises(ValueError, match="another manifest"):
+        native.load_native_inputs(root, "vace-recipe", pins=pins)
+    with pytest.raises(ValueError, match="full commit"):
+        native.make_pins(root, repo_id="a/b", revision="main", path=folder)
+
+
+def test_the_committed_pins_do_not_accept_a_local_set(recorded):
+    with pytest.raises(ValueError, match="not published|another manifest"):
+        native.load_native_inputs(recorded[0], "vace-noref")

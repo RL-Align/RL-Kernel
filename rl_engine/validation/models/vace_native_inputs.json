@@ -1,0 +1,9 @@
+{
+ "cases": {},
+ "dataset": {
+  "path": "issue-1353/row03-vace_native_reference",
+  "repo_id": "barry0916/RL-Kernel-fixtures",
+  "revision": "not published"
+ },
+ "schema": "wan-vace-native-inputs.v1"
+}
