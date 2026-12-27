@@ -17,6 +17,7 @@ from safetensors.torch import load_file, save_file
 
 from rl_engine.models.wan import load_checkpoint_profile, require_fixture
 from rl_engine.models.wan.condition_record import VaceTrajectory, sample_digest, tensor_digest
+from rl_engine.validation.common.native_limits import grade, limits_from_errors, pair_errors
 from rl_engine.validation.models import vace_native_inputs as native
 
 FIXTURES = ("vace-recipe", "vace-noref", "vace-long")
@@ -1003,3 +1004,121 @@ def test_pins_name_the_manifest_and_the_revision(recorded, tmp_path):
 def test_the_committed_pins_do_not_accept_a_local_set(recorded):
     with pytest.raises(ValueError, match="not published|another manifest"):
         native.load_native_inputs(recorded[0], "vace-noref")
+
+
+@pytest.fixture(scope="module")
+def tiny(cases):
+    """Results of a random Diffusers model on two recorded steps, and the limits they give."""
+    diffusers = pytest.importorskip("diffusers")
+    case = cases[0]
+    torch.manual_seed(0)
+    model = diffusers.WanVACETransformer3DModel(
+        num_attention_heads=1,
+        attention_head_dim=WIDTH,
+        ffn_dim=8,
+        text_dim=case.trajectory.prompt_embeds.shape[-1],
+        num_layers=30,
+        vace_layers=list(case.trajectory.control_blocks),
+        vace_in_channels=96,
+    )
+    for block in model.vace_blocks:  # these start at zero, so no hint would reach the main chain
+        torch.nn.init.normal_(block.proj_out.weight, std=0.5)
+    fp32 = {k: v.bfloat16().float() for k, v in model.state_dict().items()}
+    models = {"bf16": copy.deepcopy(model).bfloat16(), "fp32": model}
+    model.load_state_dict(fp32)
+
+    def call(name, step, branch="positive", scales=1.0, order=range(15), **changes):
+        inputs = case.step(step, branch) | changes
+        dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[name]
+        model, hints = models[name], []
+
+        def hook(module, args, output):
+            hints.append(output[0])
+            return output
+
+        hooks = [x.register_forward_hook(hook) for x in model.vace_blocks]
+        model.zero_grad()
+        scale = torch.as_tensor(scales, dtype=dtype).expand(15)
+        velocity = model(
+            hidden_states=inputs["latents"].bfloat16().to(dtype),
+            timestep=torch.tensor([inputs["timestep"]]),
+            encoder_hidden_states=inputs["prompt_embeds"].to(dtype),
+            control_hidden_states=inputs["condition_latents"].to(dtype),
+            control_hidden_states_scale=scale,
+            return_dict=False,
+        )[0]
+        velocity.backward(normal(1, *velocity.shape, dtype=torch.bfloat16).to(dtype))
+        for x in hooks:
+            x.remove()
+        gradients = {k: v.grad.clone() for k, v in model.blocks[14].named_parameters()}
+        found = {f"hint.{i}": hints[k].detach() for i, k in enumerate(order)}
+        return {"velocity": {"velocity": velocity.detach()}, "hints": found, "grad": gradients}
+
+    places = [(step, branch) for step in (3, 4) for branch in ("negative", "positive")]
+    results = {(x, *place): call(x, *place) for x in models for place in places}
+    errors = [
+        pair_errors(
+            {k: v for kind in results[("bf16", *place)].values() for k, v in kind.items()},
+            {k: v for kind in results[("fp32", *place)].values() for k, v in kind.items()},
+        )
+        for place in places
+    ]
+    return SimpleNamespace(case=case, call=call, results=results, errors=errors)
+
+
+def test_wrong_operators_exceed_the_limits(tiny, limits):
+    """Mistakes of a later row in a real model, against the limits of the same model."""
+    case, step = tiny.case, 3
+    valid, invalid = limits_from_errors(tiny.errors)
+    entries = {k: {"limit": valid.get(k)} for k in tiny.errors[0]}
+    limits = limits | {"base": limits["base"] | entries}
+
+    def compare(kind, result):
+        loaded = [
+            case.velocity(f"diffusers_{x}", step, "positive")
+            if kind == "velocity"
+            else case.hints(f"diffusers_{x}")
+            for x in ("bf16", "fp32")
+        ]
+        bf16, fp32 = (
+            replace(x, tensors=tiny.results[name, step, "positive"][kind])
+            for x, name in zip(loaded, ("bf16", "fp32"), strict=True)
+        )
+        actual = replace(bf16, tensors=result[kind], run=own_run(bf16))
+        function = {"velocity": native.compare_velocity, "hints": native.compare_hints}[kind]
+        return function(actual, bf16, fp32, limits)
+
+    right = tiny.call("bf16", step)
+    assert compare("velocity", right).verdict == compare("hints", right).verdict == "pass"
+    recorded = case.step(step, "positive")
+    other = case.step(4, "positive")
+    order = [*range(16, 32), *range(16), *range(32, 96)]
+    wrong = {
+        "half the hint scale": {"scales": 0.5},
+        "no hints": {"scales": 0.0},
+        "one hint less": {"scales": [1.0] * 14 + [0.0]},
+        "timestep of the next step": {"timestep": other["timestep"]},
+        "latents of the next step": {"latents": other["latents"]},
+        "negative text": {"prompt_embeds": case.step(step, "negative")["prompt_embeds"]},
+        "condition halves swapped": {"condition_latents": recorded["condition_latents"][:, order]},
+    }
+    found = {}
+    for name, changes in wrong.items():
+        found[name] = compare("velocity", tiny.call("bf16", step, **changes)).grades["velocity"]
+    assert {k for k, v in found.items() if v.verdict != "fail"} == set()
+
+    swapped = compare("hints", tiny.call("bf16", step, order=[0, 1, 2, 4, 3, *range(5, 15)]))
+    assert {k for k, v in swapped.grades.items() if v.verdict == "fail"} == {"hint.3", "hint.4"}
+
+    native_result, fp32 = (tiny.results[x, step, "positive"]["grad"] for x in ("bf16", "fp32"))
+    grades = {
+        name: {
+            k: grade(v, native_result[k], fp32[k], valid.get(k)).verdict for k, v in value.items()
+        }
+        for name, value in (
+            ("same", right["grad"]),
+            ("next step", tiny.results["bf16", 4, "positive"]["grad"]),
+        )
+    }
+    assert "fail" not in grades["same"].values() and "pass" in grades["same"].values()
+    assert "pass" not in grades["next step"].values() and "fail" in grades["next step"].values()
