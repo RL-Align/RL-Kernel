@@ -47,7 +47,7 @@ import json  # noqa: E402
 import math  # noqa: E402
 import pathlib  # noqa: E402
 import time  # noqa: E402
-from collections.abc import Iterable, Mapping, Sequence  # noqa: E402
+from collections.abc import Iterable, Iterator, Mapping, Sequence  # noqa: E402
 from dataclasses import dataclass, replace  # noqa: E402
 from typing import Any  # noqa: E402
 
@@ -62,7 +62,6 @@ from rl_engine.validation.models.vidu_s3_trajectory import Ledger  # noqa: E402
 SCHEMA = "vidu_s3.row47_training.v1"
 ARMS = ("bf16", "strict", "quant", "seed", "noise")
 LOSSES = ("flow", "pull")
-SEED_SHIFT = 1  # the ``seed`` arm reads the case with the next seed
 
 
 class NoLedger(Ledger):
@@ -114,11 +113,20 @@ def commit_step(chunk: int, editing: bool, sink_frames: int, chunk_frames: int) 
     return 0 if chunk <= (sink_frames - 1) // chunk_frames else 1
 
 
+def other_seed(root: pathlib.Path, name: str, seed: int) -> int:
+    """The next seed the case was rolled out with, the first one after the last."""
+    seeds = sorted(int(p.name.rsplit("-s", 1)[1]) for p in (root / "private").glob(f"{name}-s*"))
+    if seed not in seeds or len(seeds) < 2:
+        raise ValueError(f"{name}: no rollout with a seed other than {seed}")
+    return seeds[(seeds.index(seed) + 1) % len(seeds)]
+
+
 def load_session(
     root: pathlib.Path, cfg: Any, name: str, seed: int, arm: str, device: Any = "cuda:0"
 ) -> Session:
     source = "bf16" if arm in ("seed", "noise") else arm
-    where = root / "private" / f"{name}-s{seed + (SEED_SHIFT if arm == 'seed' else 0)}"
+    chosen = other_seed(root, name, seed) if arm == "seed" else seed
+    where = root / "private" / f"{name}-s{chosen}"
     conditions = torch.load(where / "conditions.pt", map_location=device, weights_only=True)
     latents = torch.load(where / "latents.pt", weights_only=True)[f"{source}.free"]
     ranks = [torch.load(p, weights_only=True)[source] for p in sorted(where.glob("commits-rank*"))]
@@ -169,19 +177,17 @@ def evaluate(s: Any, x: Tensor, chunk: int, step: int) -> Tensor:
 
 def velocities_at(
     s: Any, session: Session, name: str, chunk: int, steps: Sequence[int]
-) -> list[tuple[Tensor, Tensor]]:
-    """``(v, eps - x0)`` at the training points of one chunk."""
+) -> Iterator[tuple[Tensor, Tensor]]:
+    """``(v, eps - x0)`` at the training points of one chunk, one evaluation at a time."""
     x0 = session.x0[chunk].to(s.fx.device)
     s.cache.before_chunk()
     s._new_history()
     s.prepare_streams(chunk)
-    out = []
     for step in steps:
         t = float(s.timesteps[step])
         eps = training_noise(name, chunk, step, x0.shape).to(x0.device)
-        out.append((evaluate(s, (1 - t) * x0 + t * eps, chunk, step), eps - x0))
+        yield evaluate(s, (1 - t) * x0 + t * eps, chunk, step), eps - x0
     s._new_history()
-    return out
 
 
 def walk(
@@ -222,23 +228,22 @@ def chunk_gradients(
     grads: dict[int, dict[str, Tensor]] = {}
     steps = range(len(provider.fx.cfg.numerics.timesteps) - 1, 0, -1)
     for s, chunk in walk(provider, session, chunks):
+        total: dict[str, Tensor] = {}
+        values[chunk] = 0.0
         with torch.enable_grad():
-            pairs = velocities_at(s, session, name, chunk, steps)
-            if loss == "pull":
-                assert targets is not None
-                terms = [
-                    (v - t).square().mean() for (v, _), t in zip(pairs, targets[chunk], strict=True)
-                ]
-            else:
-                terms = [(v - u).square().mean() for v, u in pairs]
-            value = torch.stack(terms).mean()
-        value.backward()
-        values[chunk] = float(value.detach())
-        grads[chunk] = {
-            n: p.grad.float() for n, p in zip(names, params, strict=True) if p.grad is not None
-        }
-        for p in params:
-            p.grad = None
+            for i, (v, own) in enumerate(velocities_at(s, session, name, chunk, steps)):
+                goal = own if loss == "flow" else targets[chunk][i]  # type: ignore[index]
+                term = (v - goal).square().mean() / len(steps)
+                # one evaluation's graph at a time; the per-chunk streams are shared by all
+                term.backward(retain_graph=i + 1 < len(steps))
+                values[chunk] += float(term.detach())
+                for n, p in zip(names, params, strict=True):
+                    if p.grad is not None:
+                        g = p.grad.float()
+                        total[n] = total[n] + g if n in total else g
+                        p.grad = None
+                del v, term
+        grads[chunk] = total
     return values, grads
 
 

@@ -109,6 +109,15 @@ def test_gradients_depend_on_the_chunks_only_through_the_session(tmp_path, varia
         assert all(p.grad is None for p in student.parameters())
 
 
+def test_the_other_seed_cycles_through_the_seeds_of_its_case(tmp_path):
+    for d in ("a-s42", "a-s43", "a-s44", "a-384-s42", "b-s42"):
+        (tmp_path / "private" / d).mkdir(parents=True)
+    assert [T.other_seed(tmp_path, "a", s) for s in (42, 43, 44)] == [43, 44, 42]
+    for name, seed in (("b", 42), ("a", 45)):
+        with pytest.raises(ValueError, match="no rollout"):
+            T.other_seed(tmp_path, name, seed)
+
+
 def test_rank_slices_are_checked():
     whole = torch.arange(12.0).reshape(6, 2)
     assert torch.equal(T.merge_ranks(list(whole.chunk(3)), 6), whole)
