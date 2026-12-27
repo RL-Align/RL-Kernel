@@ -143,7 +143,7 @@ def start(tmp_path, monkeypatch):
     (tmp_path / "sources").mkdir()
     output = tmp_path / "out"
 
-    def run(seed, **changes):
+    def run(seed, free=0, **changes):
         case = {**CASE, **changes}
         for name in ("image", "waveform"):
             path = tmp_path / f"sources/{name}"
@@ -152,7 +152,7 @@ def start(tmp_path, monkeypatch):
             case[name] = {"path": f"sources/{name}", "sha256": digest}
         (tmp_path / "case.json").write_text(json.dumps(case))
         where = ["--weights", tmp_path, "--case", tmp_path / "case.json", "--output", output]
-        args = ["--stage", "official", "--seed", seed, "--min-free-gib", 0, *where]
+        args = ["--stage", "official", "--seed", seed, "--min-free-gib", free, *where]
         runner.main([str(x) for x in args])
 
     return run, output
@@ -170,6 +170,17 @@ def test_gpu_stage_needs_the_cublas_setting(start, monkeypatch, value):
     with refused("start Python with CUBLAS_WORKSPACE_CONFIG=:4096:8"):
         run(17)
     assert not output.exists()
+
+
+def test_weights_and_disk_space_are_checked_before_loading(start):
+    run, output = start
+    with refused("expected --weights"):
+        case = ["--case", "case.json", "--output", str(output)]
+        runner.main(["--stage", "official", "--seed", "17", *case])
+    with refused("GiB free, expected 1000000000.0"):
+        run(17, free=1e9)
+    with pytest.raises(RuntimeError, match="loading starts"):
+        run(42, free=1e9)  # the space is for seed 17
 
 
 @pytest.mark.parametrize("sealed", [False, True])
@@ -192,6 +203,10 @@ def test_other_version_stops_before_loading(start, sealed):
     for seed in (42, 17):  # a refused case leaves nothing behind
         with pytest.raises(RuntimeError, match="loading starts"):
             run(seed)
+    for name in ("waveform", "image"):  # the image is checked first
+        (output / "work/sources" / name).write_text("edited")
+        with refused(f"{name}: SHA-256 mismatch"):
+            run(17)
 
 
 def test_active_adapter_reads_the_network(build_dit):
@@ -253,6 +268,7 @@ def test_fp32_run_needs_rounded_values(build_dit):
     runner.require_rounded({"timestep": times.to(BF16).float(), "num_cond_latents": 1})
     with refused("timestep was not rounded"):
         runner.require_rounded({"timestep": times})
+    assert runner.make_output_gradient(0, (1, 2, 4)).dtype == BF16
     weights["dit.blocks.1.attn.qkv.weight"].data[0, 0] += 1e-4
     with refused("blocks.1.attn.qkv.weight was not rounded"):
         runner.require_rounded(weights)
@@ -310,6 +326,8 @@ def test_a_shared_file_is_not_overwritten(tmp_path):
     with refused(f"another run uses .*/{first}.safetensors"):
         work._store({first: (torch.ones(1, 2, 3), "BSD")})
     assert torch.equal(work.tensor(second), torch.zeros(1, 2, 3))
+    with refused("ai2v-seed17 belongs to another case"):
+        runner.WorkCase(tmp_path, replace(case, prompt="bye"))
 
 
 # --- CUDA ----------------------------------------------------------------------------------------
@@ -730,6 +748,7 @@ def test_held_out_seed_in_the_strict_environment(made, dit, entries, profile_id)
         ("none", None),
         ("inputs in BF16", "got .'bfloat16'. inside the FP32 run"),
         ("PyTorch attention", "needs fp32_attention"),
+        ("inputs not rounded", "hidden_states was not rounded"),
         ("adapters not rounded", "lora_up.weight was not rounded"),
         ("adapters at step 0", "step 4 with dmd: not the call of the official run"),
     ],
@@ -739,6 +758,13 @@ def test_wrong_fp32_run(made, dit, tmp_path, mistake, message):
     select, move, scope = dit.set_lora_mix_step, runner._move, nullcontext()
     if mistake == "inputs in BF16":
         scope = patch.object(runner, "_move", lambda inputs, device, dtype: move(inputs, device))
+    elif mistake == "inputs not rounded":
+
+        def shifted(inputs, *to):
+            wide = move(inputs, *to)
+            return {**wide, "hidden_states": wide["hidden_states"] + 1e-4}
+
+        scope = patch.object(runner, "_move", shifted)
     elif mistake == "PyTorch attention":
 
         def attention(q, k, v, **unused):
@@ -770,7 +796,13 @@ def test_second_run_with_other_inputs(made, tmp_path, capsys):
         count.append(None)
         return result + 0.25 if len(count) == 3 else None
 
+    recorded = work.dit_inputs
     with pipe.dit.register_forward_hook(disturb):
+        with patch.object(work, "dit_inputs", lambda step: recorded(min(step, 6))):
+            with refused("the recorded inputs do not give their digest"):
+                runner.run_official(lambda: (pipe, profile), work, "repeat")
+        assert "repeat/model/7" not in work.runs
+        count.clear()
         runner.run_official(lambda: (pipe, profile), work, "repeat")
     assert "in ['steps'], DiT inputs at steps [3, 4, 5, 6, 7]" in capsys.readouterr().out
     assert fixtures.expected_runs(work.case) <= work.runs.keys()

@@ -393,6 +393,8 @@ def test_manifest_is_complete(dataset):
     first = next(iter(manifest.runs.values()))
     with refused("runs: 1 unexpected"):
         replace(manifest, runs={**manifest.runs, "official/model/8": first})
+    with refused("unsupported manifest schema"):
+        fixtures.CaseManifest.from_json(manifest.to_json().replace(fixtures.SCHEMA, "v2"))
     with refused("tensors: 1 unexpected"):
         replace(manifest, tensors={**manifest.tensors, "x": manifest.tensors["noise"]})
     # Every field of the file, of a run, of its record and of a stored tensor.
@@ -448,7 +450,9 @@ def test_runs_must_agree(dataset):
 
     model, block, wide = "repeat/model/3", "repeat/blocks.0/4", "fp32/model/4"
     other(model, "have the same record", record=runs["official/model/3"].record)
-    other(block, "have the same record", {"run_id": runs["official/blocks.0/4"].record.run_id})
+    again = {"run_id": runs["official/blocks.0/4"].record.run_id}
+    again["memory"] = {**runs[block].record.memory, "peak_reserved_gib": 3.0}  # another digest
+    other(block, "have the same record", again)
     for key, other_phase in ((model, "opsd"), (wide, "dmd"), (block, "none")):
         other(key, f"adapter '{other_phase}', but step", adapter=other_phase)
         other(key, "other inputs than another run", input_sha256="e" * 64)
@@ -704,7 +708,8 @@ def test_files_are_checked_when_they_are_read(tmp_path):
     save_file({"other": value}, tmp_path / "wrong")
     broken((tmp_path / "wrong").read_bytes(), "expected one tensor")
 
-    for hidden in (".gitattributes", ".cache/huggingface/.gitignore"):  # added by the hub
+    cache = ".cache/huggingface"
+    for hidden in (".gitattributes", f"{cache}/.gitignore", f"{cache}/CACHEDIR.TAG"):  # by the hub
         (root / hidden).parent.mkdir(parents=True, exist_ok=True)
         (root / hidden).write_text("x")
     notes = tmp_path / "download/.cache/huggingface/download"  # not in the pinned folder
@@ -736,6 +741,33 @@ def test_files_are_checked_when_they_are_read(tmp_path):
     (root / "sources/image").write_bytes(b"another")
     with refused("SHA-256 mismatch"):
         case.source("image")
+
+
+def test_work_folder_of_a_held_out_seed(dataset, tmp_path):
+    """It keeps only what is published, and all calls have the same settings."""
+    case = fixtures.load_case(dataset[0], "ai2v-seed42", pins=dataset[1])
+    work = runner.WorkCase(tmp_path, case.case)
+
+    def add(step, model=None, block=None):
+        names = ("prediction", "model"), ("block.output", "blocks.0")
+        outputs = {x: random(x, step, shape=SHAPES.get(x[0], (1, 2, 4))) for x in names}
+        inputs = {
+            "model": {**case.dit_inputs(step), **(model or {})},
+            "blocks.0": {**case.block_inputs("blocks.0", 3), **(block or {})},
+        }
+        key = f"official/model/{step}"
+        work.add_call(key, case.runs[key], outputs, inputs)
+
+    add(3)
+    add(5)
+    kept = {f"inputs/{role}/blocks.0/3" for role in ("x", "text", "timestep", "audio")}
+    kept.add("official/block.output/blocks.0/3")
+    assert {name for name in work.tensors if "blocks.0" in name} == kept
+    assert {"official/prediction/model/5", "inputs/timestep/model/5"} <= work.tensors.keys()
+    for wrong in ({"model": {"num_cond_latents": 2}}, {"block": {"y_seqlen": [2]}}):
+        with refused("official/model/4: .* differs from"):
+            add(4, **wrong)
+    assert len(work.runs) == len(list(tmp_path.glob("*/calls/*"))) == 2
 
 
 def test_noise_belongs_to_the_latents(tmp_path):
@@ -967,6 +999,11 @@ def test_seal_refuses_measurements_of_other_runs(dataset, tmp_path):
         runner.seal(case, *where, entries)
     fixtures.verify_dataset(where[0], pins=where[1])
     assert json.loads(where[1].read_text())["cases"] == json.loads(pins.read_text())["cases"]
+    work = shutil.copytree(root, tmp_path / "work")
+    for name in ("waveform", "image"):  # the image is checked first
+        (work / "sources" / name).write_text("edited")
+        with refused(f"{name}: SHA-256 mismatch"):
+            runner.seal(replace(case, root=work), *where, entries)
 
 
 @pytest.mark.parametrize(
