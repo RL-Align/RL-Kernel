@@ -14,7 +14,14 @@ The runs used vLLM-Omni `99214dfcfe1a280762f4753ac4cfaa8d80b43e79`, vLLM 0.36.0 
 
 ```bash
 python -m tools.validation.models.pi05_native_runs ROOT RLINF FOLDER
+python -m tools.validation.models.pi05_layer_calibration record ROOT RLINF FOLDER
+python -m tools.validation.models.pi05_layer_calibration run ROOT RLINF FOLDER
+python -m tools.validation.models.pi05_layer_calibration time ROOT RLINF FOLDER
 ```
+
+On another GPU model, take `*-inputs.safetensors` from
+[the dataset](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/tree/REVISION) and
+repeat only `run`. It writes `limits.json` for that GPU.
 
 The complete
 [record](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/blob/REVISION/native_runs.json)
@@ -132,3 +139,26 @@ memory includes the weights.
 | RLinf, invariant | 170 ms, 1.60 ×, 6.6 GiB | 2,605 ms, 1.06 ×, 15.1 GiB | 5,267 ms, 1.06 ×, 30.1 GiB | 13 ms, 9.8 GiB |
 | vLLM-Omni, FP32 | 214 ms, 2.02 ×, 13.8 GiB | 10,532 ms, 4.30 ×, 30.3 GiB |  |  |
 | vLLM-Omni, BF16 | 105 ms, 0.99 ×, 7.9 GiB | 3,886 ms, 1.59 ×, 16.6 GiB |  |  |
+
+The calibration times one layer of each tower alone, for one input of two samples: 0.22 ms for vision
+and 3.1 ms for the prefix, forward only, and 5.2 to 8.3 ms for the expert, forward and backward. The
+time of the expert changes between processes, so time a strict layer in the same process as the native
+one.
+
+## Limits
+
+The [limits](pi05-limits-l40s.json) are 2 × the largest difference between RLinf in its own precision
+and the same code in FP32, over six recorded inputs of vision layer 13 and of layer 9 of the prefix and
+the expert. The inputs hold all ten cases, and each step twice as the stochastic one. Each entry has the
+relative L2 limit, then the limit for the largest error over the RMS of the reference.
+
+| Tensors | Relative L2 limits |
+| --- | ---: |
+| 46 boundaries of the three layers | 5.7e-5 to 0.0114 |
+| 14 gradients of the expert | 0.0050 to 0.0186 |
+| Velocity | 0.0159 |
+| Value | 0.0138 |
+
+FP32 runs with the rounded weight values of RLinf's loader and without TF32. The layers start from the
+same recorded inputs in both runs, and the gradients from that of RLinf's loss at the output of the
+expert, the only tower that the recipe trains. None of the limits is invalid.
