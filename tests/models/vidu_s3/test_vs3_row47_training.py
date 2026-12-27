@@ -81,6 +81,7 @@ def test_a_session_read_back_replays_the_rollout(tmp_path, variant):
             assert mine.commit_step == want.commit_step
             assert torch.equal(mine.committed_latent, want.committed_latent)
         assert T.engine_distance(make_provider(fx), session, 2) == 0.0
+        assert T.engine_distance(make_provider(fx), T.shifted(session), 2) > 0.0
 
 
 @pytest.mark.parametrize("variant", VARIANTS)

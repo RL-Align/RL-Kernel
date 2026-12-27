@@ -48,7 +48,7 @@ import math  # noqa: E402
 import pathlib  # noqa: E402
 import time  # noqa: E402
 from collections.abc import Iterable, Mapping, Sequence  # noqa: E402
-from dataclasses import dataclass  # noqa: E402
+from dataclasses import dataclass, replace  # noqa: E402
 from typing import Any  # noqa: E402
 
 import torch  # noqa: E402
@@ -276,6 +276,16 @@ def engine_distance(provider: ReplayProvider, session: Session, chunk: int) -> f
     return float((latent.float() - ref).norm() / ref.norm())
 
 
+def shifted(session: Session) -> Session:
+    """``session`` with the per-chunk condition of the chunk before: audio, or source frame."""
+    inp = session.inputs
+    if isinstance(inp, S.EditingInputs):
+        wrong: Any = replace(inp, source=(inp.source[-1], *inp.source[:-1]))
+    else:
+        wrong = replace(inp, audio=(*inp.audio[:2], *inp.audio[1:-1]))
+    return Session(wrong, session.trace, session.x0)
+
+
 # ---------------------------------------------------------------------------------------- train
 
 
@@ -332,7 +342,9 @@ def train(a: argparse.Namespace) -> int:
 
         if a.arm in ("bf16", "strict", "quant"):
             record["engine_rel_l2"] = engine_distance(student, sessions[cases[0]], a.check_chunk)
-            say(f"engine check: {record['engine_rel_l2']}")
+            wrong = shifted(sessions[cases[0]])
+            record["engine_rel_l2_shifted"] = engine_distance(student, wrong, a.check_chunk)
+            say(f"engine: {record['engine_rel_l2']}, shifted {record['engine_rel_l2_shifted']}")
         for loss in a.losses:
             for c in cases:
                 key = f"{loss}/{c[0]}/{c[1]}"
