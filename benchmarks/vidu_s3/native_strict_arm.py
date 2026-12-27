@@ -209,14 +209,14 @@ class Audit(TorchDispatchMode):
 
     ALLOWED = frozenset(
         """_to_copy _local_scalar_dense _reshape_alias _unsafe_view add add_ alias allgather_
-        allgather_into_tensor_coalesced_ _allgather_base_ alltoall_ alltoall_base_ arange as_strided
-        barrier broadcast_ cat clone contiguous copy_ detach detach_ div div_ embedding empty empty_like
-        empty_strided equal eq expand fill_ flatten full full_like index index_select is_pinned
-        isfinite item lift_fresh lt movedim mul mul_ narrow neg new_empty new_zeros numpy_T ones
-        permute pin_memory randn random_ repeat reshape resize_ select slice split split_with_sizes
-        squeeze stack sub sub_ t tensor_split to transpose unbind unflatten unsqueeze view
-        wait zero_ zeros zeros_like _pin_memory _resize_output_ record_stream gt ge le where
-        masked_select nonzero""".split()
+        allgather_into_tensor_coalesced_ _allgather_base_ alltoall_ alltoall_base_ arange
+        as_strided barrier broadcast_ cat clone contiguous copy_ detach detach_ div div_
+        embedding empty empty_like empty_strided equal eq expand fill_ flatten full full_like
+        index index_select is_pinned isfinite item lift_fresh lt movedim mul mul_ narrow neg
+        new_empty new_zeros numpy_T ones permute pin_memory randn random_ repeat reshape resize_
+        select slice split split_with_sizes squeeze stack sub sub_ t tensor_split to transpose
+        unbind unflatten unsqueeze view wait zero_ zeros zeros_like _pin_memory _resize_output_
+        record_stream gt ge le where masked_select nonzero""".split()
     )
 
     def __init__(self, arm: Arm) -> None:
