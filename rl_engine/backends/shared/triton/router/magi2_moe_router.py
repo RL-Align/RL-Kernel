@@ -40,9 +40,8 @@ _MAX_BLOCK_E = 4096
 
 @triton.jit
 def _magi2_sigmoid_fixed(x):
-    e = libdevice.exp(-tl.abs(x))
-    num = tl.where(x >= 0.0, 1.0, e)
-    return tl.div_rn(num, 1.0 + e)
+    e = libdevice.exp(-x)
+    return tl.div_rn(1.0, 1.0 + e)
 
 
 @triton.jit
@@ -105,7 +104,7 @@ def _route_topk_kernel(
     s3 = tl.sum(tl.where(k == 3, selected_scores, 0.0), axis=0)
     s4 = tl.sum(tl.where(k == 4, selected_scores, 0.0), axis=0)
     s5 = tl.sum(tl.where(k == 5, selected_scores, 0.0), axis=0)
-    total = ((((s0 + s1) + s2) + s3) + s4) + s5
+    total = ((s0 + s4) + s2) + ((s1 + s5) + s3)
     denom = tl.where(total >= norm_eps, total, norm_eps)
     if route_norm:
         probs = tl.div_rn(selected_scores, denom)
@@ -151,7 +150,7 @@ def _route_backward_logits_kernel(
     s3 = tl.sum(tl.where(k == 3, scores, 0.0), axis=0)
     s4 = tl.sum(tl.where(k == 4, scores, 0.0), axis=0)
     s5 = tl.sum(tl.where(k == 5, scores, 0.0), axis=0)
-    total = ((((s0 + s1) + s2) + s3) + s4) + s5
+    total = ((s0 + s4) + s2) + ((s1 + s5) + s3)
     denom = tl.where(total >= norm_eps, total, norm_eps)
 
     if route_norm:
@@ -163,7 +162,7 @@ def _route_backward_logits_kernel(
         p3 = tl.sum(tl.where(k == 3, prod, 0.0), axis=0)
         p4 = tl.sum(tl.where(k == 4, prod, 0.0), axis=0)
         p5 = tl.sum(tl.where(k == 5, prod, 0.0), axis=0)
-        dot = ((((p0 + p1) + p2) + p3) + p4) + p5
+        dot = ((p0 + p4) + p2) + ((p1 + p5) + p3)
         dv = tl.where(
             total >= norm_eps,
             tl.div_rn(d_out - dot, denom),

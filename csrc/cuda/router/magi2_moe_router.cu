@@ -34,11 +34,9 @@ constexpr int kTopK = 6;
 constexpr int kWarpsPerBlock = 4;
 
 __device__ __forceinline__ float magi2_sigmoid(float x) {
-  // Single expf for both branches: for x < 0, -|x| == x; for x >= 0, it is -x.
-  // Equal to the golden's two-branch form bitwise (same expf input and __fdiv_rn).
-  const float e = expf(-fabsf(x));
-  const float num = x >= 0.f ? 1.f : e;
-  return __fdiv_rn(num, __fadd_rn(1.f, e));
+  // PyTorch CUDA sigmoid uses 1 / (1 + exp(-x)) for all x.
+  const float e = expf(-x);
+  return __fdiv_rn(1.f, __fadd_rn(1.f, e));
 }
 
 __device__ __forceinline__ float normalize_key(float score, float b) {
@@ -120,7 +118,8 @@ __device__ __forceinline__ void write_route_outputs(int lane, int my_id, float s
   const float s4 = __shfl_sync(0xffffffffu, s, 4);
   const float s5 = __shfl_sync(0xffffffffu, s, 5);
   const float total =
-      __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(s0, s1), s2), s3), s4), s5);
+      __fadd_rn(__fadd_rn(__fadd_rn(s0, s4), s2),
+                __fadd_rn(__fadd_rn(s1, s5), s3));
   const float denom = route_norm ? (total >= norm_eps ? total : norm_eps) : 1.f;
   if (lane < kTopK) {
     const float p = route_norm ? __fdiv_rn(s, denom) : s;
@@ -418,20 +417,28 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_backward_kernel(
     s = magi2_sigmoid(x[id]);
     d = d_weights[base + lane];
   }
-  float total = __shfl_sync(0xffffffffu, s, 0);
-#pragma unroll
-  for (int k = 1; k < kTopK; ++k) {
-    total = __fadd_rn(total, __shfl_sync(0xffffffffu, s, k));
-  }
+  const float s0 = __shfl_sync(0xffffffffu, s, 0);
+  const float s1 = __shfl_sync(0xffffffffu, s, 1);
+  const float s2 = __shfl_sync(0xffffffffu, s, 2);
+  const float s3 = __shfl_sync(0xffffffffu, s, 3);
+  const float s4 = __shfl_sync(0xffffffffu, s, 4);
+  const float s5 = __shfl_sync(0xffffffffu, s, 5);
+  const float total =
+      __fadd_rn(__fadd_rn(__fadd_rn(s0, s4), s2),
+                __fadd_rn(__fadd_rn(s1, s5), s3));
   const float denom = route_norm ? (total >= norm_eps ? total : norm_eps) : 1.f;
   const float d_out = __fmul_rn(d, route_scale);
   const float p = route_norm ? __fdiv_rn(s, denom) : s;
   const float prod = __fmul_rn(d_out, p);
-  float dot = __shfl_sync(0xffffffffu, prod, 0);
-#pragma unroll
-  for (int k = 1; k < kTopK; ++k) {
-    dot = __fadd_rn(dot, __shfl_sync(0xffffffffu, prod, k));
-  }
+  const float p0 = __shfl_sync(0xffffffffu, prod, 0);
+  const float p1 = __shfl_sync(0xffffffffu, prod, 1);
+  const float p2 = __shfl_sync(0xffffffffu, prod, 2);
+  const float p3 = __shfl_sync(0xffffffffu, prod, 3);
+  const float p4 = __shfl_sync(0xffffffffu, prod, 4);
+  const float p5 = __shfl_sync(0xffffffffu, prod, 5);
+  const float dot =
+      __fadd_rn(__fadd_rn(__fadd_rn(p0, p4), p2),
+                __fadd_rn(__fadd_rn(p1, p5), p3));
   float dv;
   if (route_norm) {
     dv = total >= norm_eps ? __fdiv_rn(__fsub_rn(d_out, dot), denom)

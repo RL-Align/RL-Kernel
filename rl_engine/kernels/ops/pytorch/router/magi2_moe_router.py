@@ -44,28 +44,21 @@ DEFAULT_NORM_EPS = 1e-12
 
 
 def sigmoid_fixed(x: Tensor) -> Tensor:
-    """FP32 sigmoid in the fixed form used by the CUDA kernels.
+    """FP32 sigmoid in PyTorch's ``1 / (1 + exp(-x))`` form.
 
-    Matches PyTorch's CUDA sigmoid branch: ``1 / (1 + exp(-x))`` for ``x >= 0``
-    and ``exp(x) / (1 + exp(x))`` otherwise. Both branches are evaluated by
-    ``torch.where`` on tensors, so non-finite values must stay out of the
-    contract (RFC #1114 numeric rule 6 fails non-finite evidence).
+    Matches ``torch.sigmoid`` bit for bit on CUDA for both positive and negative
+    inputs. Non-finite values must stay out of the contract (RFC #1114 numeric
+    rule 6 fails non-finite evidence).
     """
     if x.dtype != torch.float32:
         raise TypeError(f"sigmoid_fixed expects float32, got {x.dtype}")
     one = torch.ones_like(x)
-    e_neg = torch.exp(-x)
-    pos = one / (one + e_neg)
-    e = torch.exp(x)
-    neg = e / (one + e)
-    return torch.where(x >= 0.0, pos, neg)
+    return one / (one + torch.exp(-x))
 
 
 def _sum_slots(v: Tensor) -> Tensor:
-    acc = v[..., 0]
-    for k in range(1, v.shape[-1]):
-        acc = acc + v[..., k]
-    return acc
+    # Matches PyTorch's CUDA F.normalize reduction order for the six slots.
+    return ((v[..., 0] + v[..., 4]) + v[..., 2]) + ((v[..., 1] + v[..., 5]) + v[..., 3])
 
 
 def _validate_logits_bias(

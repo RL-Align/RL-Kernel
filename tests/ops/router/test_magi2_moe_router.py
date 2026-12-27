@@ -112,20 +112,26 @@ def _reference_backward(
     norm_eps: float = DEFAULT_NORM_EPS,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Independent reference computed by autograd with the fixed serial sum order."""
+    """Independent reference computed by autograd with the fixed PyTorch sum order."""
     x = logits.to(dtype).detach().requires_grad_(True)
     scores = sigmoid_fixed(x) if dtype == torch.float32 else torch.sigmoid(x)
     selected = scores.gather(-1, ids.long())
     if route_norm:
-        total = selected[..., 0]
-        for k in range(1, TOP_K):
-            total = total + selected[..., k]
+        total = ((selected[..., 0] + selected[..., 4]) + selected[..., 2]) + (
+            (selected[..., 1] + selected[..., 5]) + selected[..., 3]
+        )
         probs = selected / torch.clamp_min(total, norm_eps).unsqueeze(-1)
     else:
         probs = selected
     out = probs * route_scale
     (out * d_weights.to(dtype)).sum().backward()
     return x.grad
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA sigmoid parity test")
+def test_cuda_sigmoid_fixed_matches_torch_sigmoid_bitwise() -> None:
+    x = torch.linspace(-20.0, 20.0, 4_000_000, device="cuda", dtype=torch.float32)
+    assert _same_bits(sigmoid_fixed(x), torch.sigmoid(x))
 
 
 def test_route_nonties_matches_pinned_official_and_scales_by_4_9() -> None:
@@ -202,9 +208,9 @@ def test_bias_changes_selection_not_unbiased_weight_formula() -> None:
     # Weights are recomputed from the unbiased sigmoid scores at the new ids.
     scores = sigmoid_fixed(logits)
     selected = scores.gather(-1, ids_bad.long())
-    total = selected[..., 0]
-    for k in range(1, TOP_K):
-        total = total + selected[..., k]
+    total = ((selected[..., 0] + selected[..., 4]) + selected[..., 2]) + (
+        (selected[..., 1] + selected[..., 5]) + selected[..., 3]
+    )
     expected = selected / torch.clamp_min(total, DEFAULT_NORM_EPS).unsqueeze(-1)
     expected = expected * DEFAULT_ROUTE_SCALE
     torch.testing.assert_close(w_bad, expected, rtol=1e-6, atol=1e-7)
@@ -225,9 +231,9 @@ def test_norm_eps_clamp_and_scale_are_finite() -> None:
     tiny_weights, _ = route_topk(tiny_logits, bias)
     scores = sigmoid_fixed(tiny_logits)
     selected = scores[..., :TOP_K]
-    total = selected[..., 0]
-    for k in range(1, TOP_K):
-        total = total + selected[..., k]
+    total = ((selected[..., 0] + selected[..., 4]) + selected[..., 2]) + (
+        (selected[..., 1] + selected[..., 5]) + selected[..., 3]
+    )
     assert float(total) < DEFAULT_NORM_EPS
     expected = selected / DEFAULT_NORM_EPS * DEFAULT_ROUTE_SCALE
     torch.testing.assert_close(tiny_weights, expected, rtol=1e-6, atol=0.0)
