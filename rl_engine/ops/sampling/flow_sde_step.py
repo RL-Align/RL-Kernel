@@ -21,9 +21,9 @@ class FlowStep(NamedTuple):
     log_prob: torch.Tensor
 
 
-def make_timesteps(num_steps: int, device: torch.device | str) -> torch.Tensor:
-    """The FP32 times from 1 to 1 / N in N equal steps, then 0."""
-    times = torch.linspace(1, 1 / num_steps, num_steps, device=device)
+def get_timesteps(num_steps: int, device: torch.device | str) -> torch.Tensor:
+    """The N + 1 times 1, (N - 1) / N to 1 / N, and 0 in FP32."""
+    times = torch.linspace(1, 1 / num_steps, num_steps, dtype=torch.float32, device=device)
     return torch.cat([times, times.new_zeros(1)])
 
 
