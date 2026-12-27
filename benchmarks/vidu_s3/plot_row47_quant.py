@@ -7,7 +7,8 @@ usage: python benchmarks/vidu_s3/plot_row47_quant.py <report.json> --out <dir>
 * ``drift.png``: free-running distance from the BF16 rollout, chunk by chunk;
 * ``one_chunk.png``: the error of one chunk when every arm starts from the BF16 history;
 * ``layers.png``: the error one block adds when it gets the BF16 rollout's input;
-* ``training.png``: gradients of one LoRA adapter on chunks from each rollout.
+* ``training.png``: gradients and updates of one LoRA adapter on chunks from each rollout,
+  for the regression on own chunks (the other loss is in the report).
 
 Lines are medians over cases and seeds, bands their range.
 """
@@ -18,6 +19,7 @@ import argparse
 import json
 import math
 import os
+from statistics import median
 from typing import Any
 
 import matplotlib
@@ -81,16 +83,13 @@ def lines(models: list[dict[str, Any]], mode: str, out: str) -> None:
         table = rep["chunk_nmse"]["512"]
         if mode == "free":
             _band(ax, rep["other_seed_nmse"]["512"], first, CONTEXT, "BF16, another seed", ls="--")
-        elif "released_calibration" in rep:
-            released = rep["released_calibration"]["chunks"]
-            _band(ax, released, first, CONTEXT, "released calibration (other cases)", ls="--")
         _band(ax, table[f"quant.{mode}"], first, QUANT, f"{rep['backend'].upper()} rollout")
         _band(ax, table[f"strict.{mode}"], first, STRICT, "BF16, strict kernels (floor)")
         counts = {int(c): v["n"] for c, v in table[f"quant.{mode}"].items()}
         fewer = [c for c in sorted(counts) if counts[c] < counts[first]]
         if fewer and mode == "free":
             ax.axvline(fewer[0] - 0.5, color="#c2c2c2", linewidth=0.8, linestyle=":")
-            ax.text(fewer[0], 0.01, "longest input only", fontsize=7, color=SOFT,
+            ax.text(fewer[0], 0.01, "fewer sessions", fontsize=7, color=SOFT,
                     transform=ax.get_xaxis_transform())  # fmt: skip
         ax.set_ylim(bottom=0)
         _style(ax, _name(rep), "chunk", "relative L2 from the BF16 rollout")
@@ -122,24 +121,35 @@ ROWS = (
 )
 
 
-def training(reports: dict[str, Any], out: str) -> None:
-    cells = [(m, loss) for m in reports for loss in ("flow", "pull")]
-    fig, axes = _panels(len(cells), 2.3)
-    for ax, (model, loss) in zip(axes, cells, strict=True):
+def training(reports: dict[str, Any], loss: str, out: str) -> None:
+    models = [m for m in MODELS if m in reports]
+    fig, axes = plt.subplots(len(models), 2, figsize=(10.8, 2.2 * len(models)), squeeze=False)
+    for (left, right), model in zip(axes, models, strict=True):
         arms = reports[model]["arms"]
+        steps = max(int(k.split("/")[2]) for k in arms["quant"]["update"])
         for y, (arm, _, color) in enumerate(ROWS):
-            values = [r["rel_l2"] for r in arms[arm]["gradient"] if r["loss"] == loss]
-            ax.scatter(values, [y] * len(values), s=26, color=color, alpha=0.55, linewidth=0)
-            mean = arms[arm]["batch_gradient"][loss]["rel_l2"]
-            ax.scatter([mean], [y], s=70, marker="D", color=color, edgecolor="white", linewidth=1.5)
-            ax.annotate(f"{mean:.2f}", (mean, y), xytext=(0, 8), textcoords="offset points",
-                        fontsize=8, color=TEXT, ha="center")  # fmt: skip
-        ax.set_yticks(range(len(ROWS)), [label for _, label, _ in ROWS])
-        ax.set_ylim(len(ROWS) - 0.5, -0.7)
-        ax.set_xlim(left=0)
-        kind = "regression on own chunks" if loss == "flow" else "pull to a teacher"
-        _style(ax, f"{model}: {kind}", "relative L2 of the LoRA gradient (diamond: mean gradient)",
-               "", "x")  # fmt: skip
+            rows = [r["cosine"] for r in arms[arm]["gradient"] if r["loss"] == loss]
+            runs = [
+                v["cosine"]
+                for k, v in arms[arm]["update"].items()
+                if k.startswith(f"{loss}/") and k.endswith(f"/{steps}")
+            ]
+            for ax, values in ((left, rows), (right, runs)):
+                ax.scatter(values, [y] * len(values), s=26, color=color, alpha=0.45, linewidth=0)
+                mid = median(values)
+                ax.scatter([mid], [y], s=70, marker="D", color=color, edgecolor="white", lw=1.5)
+                ax.annotate(f"{mid:.2f}", (mid, y), xytext=(0, 8), textcoords="offset points",
+                            fontsize=8, color=TEXT, ha="center")  # fmt: skip
+        for ax in (left, right):
+            ax.set_ylim(len(ROWS) - 0.5, -0.8)
+            ax.set_xlim(-1.05, 1.08)
+        left.set_yticks(range(len(ROWS)), [label for _, label, _ in ROWS])
+        right.set_yticks(range(len(ROWS)), [""] * len(ROWS))
+        _style(left, f"{model}: LoRA gradient, one dot per chunk", "", "", "x")
+        _style(right, f"LoRA update after {steps} steps, one dot per run", "", "", "x")
+    for ax in axes[-1]:
+        ax.set_xlabel("cosine with training on the BF16 rollout (diamond: median)", fontsize=9,
+                      color=SOFT)  # fmt: skip
     fig.tight_layout()
     fig.savefig(out, dpi=150)
     plt.close(fig)
@@ -160,7 +170,7 @@ def main() -> int:
     lines(models, "chunk", os.path.join(a.out, "one_chunk.png"))
     layers(models, os.path.join(a.out, "layers.png"))
     if rep["training"]:
-        training(rep["training"], os.path.join(a.out, "training.png"))
+        training(rep["training"], "flow", os.path.join(a.out, "training.png"))
     return 0
 
 
