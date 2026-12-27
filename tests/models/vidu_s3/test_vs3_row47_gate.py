@@ -144,7 +144,7 @@ def test_report_tables(tmp_path):
     assert rep["step_nmse"]["quant.free"][2]["median"] == 0.25
     assert rep["layer_nmse"]["quant.layer"][0]["max"] == 0.5
     assert rep["sessions"][0]["quant.chunk"] == pytest.approx(0.08)
-    assert rep["other_seed_nmse"][0] == {"median": 4 / 9, "min": 4 / 9, "max": 4 / 9, "n": 1}
+    assert rep["other_seed_nmse"]["512"][0] == {"median": 4 / 9, "min": 4 / 9, "max": 4 / 9, "n": 1}
 
 
 def test_spread_and_released_calibration(tmp_path):

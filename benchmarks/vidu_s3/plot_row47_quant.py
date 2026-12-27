@@ -57,16 +57,17 @@ def _name(rep: dict[str, Any]) -> str:
     return f"{rep['model']} ({rep['backend'].upper()})"
 
 
-def _series(table: dict[str, Any], first: int) -> tuple[list[int], list[list[float]]]:
-    """Chunks (or blocks) and the relative L2 median, minimum and maximum."""
-    xs = [x for x in sorted(map(int, table)) if x >= first]
-    return xs, [[math.sqrt(table[str(x)][k]) for x in xs] for k in ("median", "min", "max")]
-
-
 def _band(ax: Any, table: dict[str, Any], first: int, color: str, label: str, **kw: Any) -> None:
-    xs, (mid, low, high) = _series(table, first)
-    ax.fill_between(xs, low, high, color=color, alpha=0.16, linewidth=0)
-    ax.plot(xs, mid, color=color, linewidth=2, label=label, **kw)
+    """Relative L2, drawn anew wherever the number of sessions behind it changes."""
+    xs = [x for x in sorted(map(int, table)) if x >= first]
+    for n in sorted({table[str(x)]["n"] for x in xs}, reverse=True):
+        part = [x for x in xs if table[str(x)]["n"] == n]
+        mid, low, high = (
+            [math.sqrt(table[str(x)][k]) for x in part] for k in ("median", "min", "max")
+        )
+        ax.fill_between(part, low, high, color=color, alpha=0.16, linewidth=0)
+        ax.plot(part, mid, color=color, linewidth=2, label=label, **kw)
+        label = "_nolegend_"
 
 
 def _legend(ax: Any, **kw: Any) -> None:
@@ -79,7 +80,7 @@ def lines(models: list[dict[str, Any]], mode: str, out: str) -> None:
         first = 1 if rep["model"].startswith("avatar") else 0
         table = rep["chunk_nmse"]["512"]
         if mode == "free":
-            _band(ax, rep["other_seed_nmse"], first, CONTEXT, "BF16, another seed", ls="--")
+            _band(ax, rep["other_seed_nmse"]["512"], first, CONTEXT, "BF16, another seed", ls="--")
         elif "released_calibration" in rep:
             released = rep["released_calibration"]["chunks"]
             _band(ax, released, first, CONTEXT, "released calibration (other cases)", ls="--")
@@ -89,7 +90,7 @@ def lines(models: list[dict[str, Any]], mode: str, out: str) -> None:
         fewer = [c for c in sorted(counts) if counts[c] < counts[first]]
         if fewer and mode == "free":
             ax.axvline(fewer[0] - 0.5, color="#c2c2c2", linewidth=0.8, linestyle=":")
-            ax.text(fewer[0], 0.01, "fewer sessions", fontsize=7, color=SOFT,
+            ax.text(fewer[0], 0.01, "longest input only", fontsize=7, color=SOFT,
                     transform=ax.get_xaxis_transform())  # fmt: skip
         ax.set_ylim(bottom=0)
         _style(ax, _name(rep), "chunk", "relative L2 from the BF16 rollout")
@@ -105,7 +106,7 @@ def layers(models: list[dict[str, Any]], out: str) -> None:
         table = rep["layer_nmse"]
         _band(ax, table["quant.layer"], 0, QUANT, f"{rep['backend'].upper()}")
         _band(ax, table["strict.layer"], 0, STRICT, "BF16, strict kernels (floor)")
-        ax.set_yscale("log")
+        ax.set_ylim(bottom=0)
         _style(ax, _name(rep), "block", "relative L2 of its video output")
         _legend(ax, loc="best")
     fig.tight_layout()

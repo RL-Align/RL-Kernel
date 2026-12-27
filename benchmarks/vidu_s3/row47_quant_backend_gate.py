@@ -244,13 +244,14 @@ def by_session(rows: Iterable[Row], first_body: int) -> list[dict[str, Any]]:
     ]
 
 
-def other_seed_table(private: pathlib.Path) -> dict[int, dict[str, float]]:
+def other_seed_table(private: pathlib.Path, names: Iterable[str]) -> dict[int, dict[str, float]]:
     """NMSE between BF16 rollouts of one case under two noise seeds, per chunk."""
     import torch
 
-    cases: dict[str, list[pathlib.Path]] = defaultdict(list)
+    found: dict[str, list[pathlib.Path]] = defaultdict(list)
     for p in sorted(private.glob("*/latents.pt")):
-        cases[p.parent.name.rsplit("-s", 1)[0]].append(p)
+        found[p.parent.name.rsplit("-s", 1)[0]].append(p)
+    cases = {name: found[name] for name in names if name in found}
     by: dict[int, list[float]] = defaultdict(list)
     for paths in cases.values():
         runs = [torch.load(p, weights_only=True)["bf16.free"] for p in paths]
@@ -293,7 +294,10 @@ def report_run(ranks: list[dict[str, Any]], root: pathlib.Path) -> dict[str, Any
         "step_nmse": step_table(main, first_body),
         "layer_nmse": layer_table(main, first_body),
         "sessions": by_session(first["rows"], first_body),
-        "other_seed_nmse": other_seed_table(root / "private"),
+        "other_seed_nmse": {
+            res: other_seed_table(root / "private", [n for n, r in resolution.items() if r == res])
+            for res in groups
+        },
         "chunk_seconds_with_taps": {k: spread(v)["median"] for k, v in seconds.items()},
         "peak_memory_gib": max(r["peak_memory_gib"] for r in ranks),
         "cpu_threads": first["cpu_threads"],
