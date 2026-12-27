@@ -270,3 +270,125 @@ def test_non_divisible_dimensions_and_expert_reordering_bitwise_invariance() -> 
         assert torch.equal(_bits(wg_b.grad[b_idx]), _bits(wga.grad[orig_e]))
         assert torch.equal(_bits(wu_b.grad[b_idx]), _bits(wua.grad[orig_e]))
         assert torch.equal(_bits(wd_b.grad[b_idx]), _bits(wda.grad[orig_e]))
+
+
+def test_live_row03_official_layer2_routed_experts_fwd_and_bwd() -> None:
+    """Compare layer-2 routed experts against published Row 03 (rev 1b863543) fixtures."""
+    import json
+    import os
+    from pathlib import Path
+
+    fixtures_env = os.environ.get("MAGI2_ROW03_FIXTURES_DIR")
+    if not fixtures_env:
+        pytest.skip("set MAGI2_ROW03_FIXTURES_DIR to run live row 03 official check")
+    _require_cuda()
+
+    root = Path(fixtures_env)
+    needed = (
+        root / "manifest.json",
+        root / "weights/layer_0_2_and_adapters.pt",
+        root / "raw/released_bf16/run1/seed17/rank_0000/taps/layers.2.mlp.moe_mlp/call_0000.pt",
+        root
+        / "raw/released_bf16/run1/seed17/rank_0000/taps/layers.2.mlp.moe_mlp._route/call_0000.pt",
+    )
+    if not all(p.is_file() for p in needed):
+        pytest.skip("required row 03 layer-2 MoE fixture files missing")
+
+    manifest = json.loads(needed[0].read_text(encoding="utf-8"))
+    lim = manifest["limits"]["layers.2.mlp.moe_mlp.output"]
+    w = torch.load(needed[1], map_location="cpu", weights_only=True)["tensors"]
+    moe_tap = torch.load(needed[2], map_location="cpu", weights_only=True)["tensors"]
+    rt_tap = torch.load(needed[3], map_location="cpu", weights_only=True)["tensors"]
+
+    w_gate = w["block.layers.2.mlp.moe_mlp.W_gate"]
+    w_up = w["block.layers.2.mlp.moe_mlp.W_up"]
+    w_down = w["block.layers.2.mlp.moe_mlp.W_down"]
+    x_all = moe_tap["input.0"]
+    y_ref_all = moe_tap["output"]
+    ew_all = rt_tap["return.0"]
+    ei_all = rt_tap["return.1"]
+
+    t_sub = 512
+    x_sub = x_all[:t_sub].view(t_sub, 12, MAGI2_EXPERT_HIDDEN).cuda()
+    y_sub = torch.empty((t_sub, 12, MAGI2_EXPERT_HIDDEN), device="cuda", dtype=torch.float32)
+    for h in range(12):
+        e_off = h * 256
+        ids_h = ei_all[h, :t_sub].cuda()
+        wts_h = ew_all[h, :t_sub].cuda()
+        flat_tok = torch.arange(t_sub, device="cuda").unsqueeze(1).expand(-1, 6).reshape(-1)
+        order = torch.argsort(ids_h.reshape(-1), stable=True)
+        sorted_eid = ids_h.reshape(-1)[order]
+        sorted_tok = flat_tok[order]
+        sorted_w = wts_h.reshape(-1)[order]
+        counts = torch.bincount(sorted_eid, minlength=256)
+        offs = torch.zeros(257, device="cuda", dtype=torch.int64)
+        offs[1:] = torch.cumsum(counts, dim=0)
+        x_in = x_sub[:, h, :].index_select(0, sorted_tok)
+        y_e = re_ops.magi2_routed_expert_swiglu7(
+            x_in,
+            offs,
+            w_gate[e_off : e_off + 256].cuda(),
+            w_up[e_off : e_off + 256].cuda(),
+            w_down[e_off : e_off + 256].cuda(),
+            out_dtype=torch.float32,
+        )
+        out_h = torch.zeros((t_sub, MAGI2_EXPERT_HIDDEN), device="cuda", dtype=torch.float32)
+        out_h.index_add_(0, sorted_tok, y_e * sorted_w.unsqueeze(-1))
+        y_sub[:, h, :] = out_h
+
+    ref_sub = y_ref_all[:t_sub].cuda().float()
+    diff = y_sub.reshape(t_sub, 3072) - ref_sub
+    rms = ref_sub.pow(2).mean().sqrt().item()
+    rel_l2 = (diff.norm() / ref_sub.norm()).item()
+    max_over_rms = diff.abs().max().item() / rms
+    print(
+        f"[row03 layer2.moe_mlp T={t_sub} vs bf16] rel_l2={rel_l2:.6f} max/rms={max_over_rms:.4f}"
+    )
+    assert rel_l2 <= lim["rel_l2_limit"]
+    assert max_over_rms <= lim["max_abs_over_ref_rms_limit"]
+
+    # Backward + 2-run determinism on head 0's real routed rows (T=256) and layer-2 weights.
+    t_bwd = 256
+    ids_0 = ei_all[0, :t_bwd].cuda()
+    flat_tok0 = torch.arange(t_bwd, device="cuda").unsqueeze(1).expand(-1, 6).reshape(-1)
+    order0 = torch.argsort(ids_0.reshape(-1), stable=True)
+    sorted_eid0 = ids_0.reshape(-1)[order0]
+    sorted_tok0 = flat_tok0[order0]
+    counts0 = torch.bincount(sorted_eid0, minlength=256)
+    offs0 = torch.zeros(257, device="cuda", dtype=torch.int64)
+    offs0[1:] = torch.cumsum(counts0, dim=0)
+    x0 = x_sub[:t_bwd, 0, :].index_select(0, sorted_tok0).detach().contiguous()
+    wg0 = w_gate[:256].cuda().detach().contiguous()
+    wu0 = w_up[:256].cuda().detach().contiguous()
+    wd0 = w_down[:256].cuda().detach().contiguous()
+    dy0 = torch.randn(
+        x0.shape,
+        generator=torch.Generator(device="cuda").manual_seed(1398),
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    xr0, wgr0, wur0, wdr0 = [t.clone().requires_grad_(True) for t in (x0, wg0, wu0, wd0)]
+    routed_expert_swiglu7_reference_fp32(xr0, offs0, wgr0, wur0, wdr0).backward(dy0.float())
+
+    grads = []
+    for _ in range(2):
+        xg = x0.clone().requires_grad_(True)
+        wgg = wg0.clone().requires_grad_(True)
+        wug = wu0.clone().requires_grad_(True)
+        wdg = wd0.clone().requires_grad_(True)
+        re_ops.magi2_routed_expert_swiglu7(xg, offs0, wgg, wug, wdg).backward(dy0)
+        grads.append((xg.grad, wgg.grad, wug.grad, wdg.grad))
+    for name, g, r in zip(
+        ("dx", "dw_gate", "dw_up", "dw_down"),
+        grads[0],
+        (xr0.grad, wgr0.grad, wur0.grad, wdr0.grad),
+        strict=True,
+    ):
+        d = g.float() - r.float()
+        rms = _rms(r)
+        rel_l2 = (d.norm() / r.float().norm()).item()
+        max_over_rms = d.abs().max().item() / rms
+        print(f"[row03 layer2.moe bwd {name}] rel_l2={rel_l2:.6f} max/rms={max_over_rms:.4f}")
+        assert rel_l2 <= 0.01
+    for g0, g1 in zip(grads[0], grads[1], strict=True):
+        assert torch.equal(_bits(g0), _bits(g1))
