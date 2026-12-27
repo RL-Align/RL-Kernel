@@ -40,6 +40,7 @@ branch, the table rows and the projection parameters.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import NamedTuple
 
 import torch
@@ -104,6 +105,37 @@ def _silu_grad_fp32(x: Tensor) -> Tensor:
     return sig * (1 + x * (1 - sig))
 
 
+def projection_backward(
+    d_pre: Tensor, temb: Tensor, weight: Tensor, *, fp32_silu: bool, needs: Sequence[bool]
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
+    """``(d_temb, d_weight, d_bias)`` of ``Linear(SiLU(temb))``, one step per row of ``d_pre``."""
+    need_temb, need_w, need_b = needs
+    dev = weight.device
+    steps = d_pre.shape[0]
+    d_w = d_b = d_temb = None
+    if need_w:
+        # The activation the forward GEMM consumed, recomputed with the same CPU ops.
+        e_cpu = temb.detach().to("cpu", torch.bfloat16)
+        with torch.no_grad(), torch.autocast("cpu", enabled=False):
+            act = _silu(e_cpu, fp32_silu).to(dev, torch.float32)
+        d_w = d_pre[0][:, None] * act[0][None, :]
+        for s in range(1, steps):
+            d_w = d_w + d_pre[s][:, None] * act[s][None, :]
+        d_w = d_w.to(weight.dtype)
+    if need_b:
+        d_b = d_pre[0].clone()
+        for s in range(1, steps):
+            d_b = d_b + d_pre[s]
+        d_b = d_b.to(weight.dtype)
+    if need_temb:
+        w32 = weight.detach()
+        rows = [_fp32_gemm(d_pre[s : s + 1].contiguous(), w32) for s in range(steps)]
+        d_act = torch.cat(rows)
+        e32 = temb.detach().to(dev, torch.float32)
+        d_temb = (d_act * _silu_grad_fp32(e32)).to(temb.dtype).to(temb.device)
+    return d_temb, d_w, d_b
+
+
 class _StepTableFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, temb, weight, bias, fp32_silu, out_dtype):
@@ -125,7 +157,6 @@ class _StepTableFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         temb, weight, table = ctx.saved_tensors
-        need_temb, need_w, need_b = ctx.needs_input_grad[:3]
         dev = weight.device
         g = grad.to(dev, torch.float32)
         t = table.to(dev, torch.float32)
@@ -138,30 +169,9 @@ class _StepTableFn(torch.autograd.Function):
             ),
             dim=1,
         ).flatten(1)
-        steps = d_pre.shape[0]
-        act = None
-        if need_w or need_temb:
-            # The activation the forward GEMM consumed, recomputed with the same CPU ops.
-            e_cpu = temb.detach().to("cpu", torch.bfloat16)
-            with torch.no_grad(), torch.autocast("cpu", enabled=False):
-                act = _silu(e_cpu, ctx.fp32_silu).to(dev, torch.float32)
-        d_w = d_b = d_temb = None
-        if need_w:
-            d_w = d_pre[0][:, None] * act[0][None, :]
-            for s in range(1, steps):
-                d_w = d_w + d_pre[s][:, None] * act[s][None, :]
-            d_w = d_w.to(weight.dtype)
-        if need_b:
-            d_b = d_pre[0].clone()
-            for s in range(1, steps):
-                d_b = d_b + d_pre[s]
-            d_b = d_b.to(weight.dtype)
-        if need_temb:
-            w32 = weight.detach()
-            rows = [_fp32_gemm(d_pre[s : s + 1].contiguous(), w32) for s in range(steps)]
-            d_act = torch.cat(rows)
-            e32 = temb.detach().to(dev, torch.float32)
-            d_temb = (d_act * _silu_grad_fp32(e32)).to(temb.dtype).to(temb.device)
+        d_temb, d_w, d_b = projection_backward(
+            d_pre, temb, weight, fp32_silu=ctx.fp32_silu, needs=ctx.needs_input_grad[:3]
+        )
         record_backward(
             "vidu_s3_adaln_step_table",
             kernel_id="rl_engine.backends.shared.triton.gemm.det_gemm._det_gemm_fp32_kernel",

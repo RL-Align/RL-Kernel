@@ -57,6 +57,10 @@ class Kernels:
     swiglu_mlp: Callable[[Tensor, Tensor, Tensor], Tensor] | None = None
     moe: Callable[..., tuple[Tensor, ops.Routing]] | None = None  # signature of ``ops.moe``
     positions: Callable[..., Any] | None = None  # signature of ``avatar_positions``
+    # Whole token embed (cfg, x, weight, bias, norm weight) and velocity head (cfg, x, scale
+    # table [S, H], step, weight, bias). ``None`` composes them from ``linear`` and ``norm``.
+    embed: Callable[..., Tensor] | None = None
+    velocity_head: Callable[..., Tensor] | None = None
 
 
 GOLDEN = Kernels()
@@ -718,9 +722,43 @@ def patch_embed(
     *,
     kernels: Kernels = GOLDEN,
 ) -> Tensor:
-    """``Linear(+bias)`` then affine RMSNorm (variant cast order)."""
-    x = _linear(kernels, tokens, w[f"{prefix}.0.weight"], w[f"{prefix}.0.bias"])
-    return _norm(kernels, cfg, x, w[f"{prefix}.1.weight"])
+    """``Linear(+bias)`` then affine RMSNorm (variant cast order).
+
+    ``prefix="patch_embed"`` embeds the 48-channel video, reference and source tokens,
+    ``prefix="a_embed"`` the :func:`audio_tokens`.
+    """
+    weight, bias = w[f"{prefix}.0.weight"], w[f"{prefix}.0.bias"]
+    norm_weight = w[f"{prefix}.1.weight"]
+    if kernels.embed is not None:
+        return kernels.embed(cfg, tokens, weight, bias, norm_weight)
+    return _norm(kernels, cfg, _linear(kernels, tokens, weight, bias), norm_weight)
+
+
+def patchify(latent: Tensor) -> Tensor:
+    """``[1, C, F, h, w]`` latent -> ``[F * h * w, C]`` tokens, frame-major, then rows.
+
+    The released backbones patchify nothing themselves (the VAE's 2x2 patches are already in
+    the 48 channels): one latent cell is one token and only the axes move.
+    """
+    if latent.ndim != 5 or latent.shape[0] != 1:
+        raise ValueError(f"latent must be [1, C, F, h, w], got {tuple(latent.shape)}")
+    return latent[0].permute(1, 2, 3, 0).flatten(0, 2)
+
+
+def unpatchify(tokens: Tensor, grid: tuple[int, int, int]) -> Tensor:
+    """Inverse of :func:`patchify`: ``[F * h * w, C]`` tokens -> ``[1, C, F, h, w]``."""
+    if tokens.ndim != 2 or tokens.shape[0] != math.prod(grid):
+        raise ValueError(f"tokens {tuple(tokens.shape)} do not fill the grid {tuple(grid)}")
+    return tokens.reshape(*grid, tokens.shape[1]).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
+
+
+def audio_tokens(dac: Tensor, speech: Tensor) -> Tensor:
+    """``[1, 64, A]`` DAC and ``[1, 768, A]`` speech features -> ``[A, 832]`` tokens, DAC first."""
+    if dac.ndim != 3 or speech.ndim != 3 or dac.shape[0] != 1 or speech.shape[0] != 1:
+        raise ValueError("audio features must be [1, C, A]")
+    if dac.shape[2] != speech.shape[2]:
+        raise ValueError(f"DAC and speech lengths differ: {dac.shape[2]} vs {speech.shape[2]}")
+    return torch.cat((dac[0].T, speech[0].T), dim=-1)
 
 
 def final_layer(
@@ -733,6 +771,9 @@ def final_layer(
     kernels: Kernels = GOLDEN,
 ) -> Tensor:
     """``linear(norm(x) * (1 + adaLN)[step])`` -> 48-channel velocity (bf16)."""
+    if kernels.velocity_head is not None:
+        weight, bias = w["final_layer.linear.weight"], w["final_layer.linear.bias"]
+        return kernels.velocity_head(cfg, x, scale_table, step, weight, bias)
     return _linear(
         kernels,
         _norm(kernels, cfg, x) * scale_table[step],

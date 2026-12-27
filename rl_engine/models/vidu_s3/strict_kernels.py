@@ -6,8 +6,9 @@ The streaming driver runs the eager golden block with the operators in ``Kernels
 replaced. :func:`strict_kernels` fills all of them:
 
 ======================  ====================================================
-QKV, projections,       ``dense_mlp.strict_linear`` (row 17/20 GEMM)
-patch embed, final
+QKV, projections        ``dense_mlp.strict_linear`` (row 17/20 GEMM)
+patch / audio embed,    ``embed_head`` (row 24)
+velocity head
 sandwich / affine norm  ``sandwich_norm.rms_norm`` (row 16)
 Q/K norm + RoPE         ``qk_norm_rope`` (row 09), byte-equal to the golden
 phase tables            ``avatar_phase_tables`` (row 10), byte-equal to the golden
@@ -47,6 +48,27 @@ def _norm(cfg: ViduS3Config, x: Tensor, weight: Tensor | None) -> Tensor:
     return sn.rms_norm(x, order="pro") * weight
 
 
+def _embed(cfg: ViduS3Config, x: Tensor, weight: Tensor, bias: Tensor, norm_weight: Tensor):
+    from rl_engine.backends.cuda.vidu_s3 import embed_head
+    from rl_engine.backends.cuda.vidu_s3.sandwich_norm import order_for
+
+    order = order_for(cfg.numerics.rmsnorm_weight_in_fp32)
+    return embed_head.embed(x, weight, bias, norm_weight, order=order)
+
+
+def _velocity_head(
+    cfg: ViduS3Config, x: Tensor, table: Tensor, step: int, weight: Tensor, bias: Tensor
+) -> Tensor:
+    from rl_engine.backends.cuda.vidu_s3 import embed_head
+
+    return embed_head.velocity_head(x, table, step, weight, bias)
+
+
+def with_embed_head(k: Kernels) -> Kernels:
+    """``k`` with the strict embeds and velocity head; they take all four backbones."""
+    return replace(k, embed=_embed, velocity_head=_velocity_head)
+
+
 def _qk_norm_rope(
     cfg: ViduS3Config, x: Tensor, norm: Tensor | None, phases: RotaryPhases, identity: Tensor | None
 ) -> Tensor:
@@ -84,7 +106,7 @@ def strict_kernels(
     from rl_engine.backends.cuda.vidu_s3 import dense_mlp as dm
     from rl_engine.backends.cuda.vidu_s3.rope_tables import avatar_phase_tables
 
-    return Kernels(
+    kernels = Kernels(
         joint_attention=JointAttention.for_numerics(
             cfg.numerics, backend="fa4", self_replay=replay, placement=placement
         ),
@@ -96,6 +118,7 @@ def strict_kernels(
         moe=_moe,
         positions=avatar_phase_tables,
     )
+    return with_embed_head(kernels)
 
 
 def packed_kernels(k: Kernels, before: int, after: int) -> Kernels:
@@ -105,7 +128,8 @@ def packed_kernels(k: Kernels, before: int, after: int) -> Kernels:
     is varied by :class:`~.joint_attention.BatchPlacement` instead. A weight gradient sums
     over the rows, and its chunking follows their number, so it may change in the last bits.
     """
-    if None in (k.linear, k.norm, k.qk_norm_rope, k.gelu_mlp, k.swiglu_mlp, k.moe):
+    hooks = (k.linear, k.norm, k.qk_norm_rope, k.gelu_mlp, k.swiglu_mlp, k.moe)
+    if None in (*hooks, k.embed, k.velocity_head):
         raise ValueError("packed_kernels needs a set with every row-wise hook filled")
 
     linear: Any = k.linear
@@ -114,6 +138,8 @@ def packed_kernels(k: Kernels, before: int, after: int) -> Kernels:
     gelu_mlp: Any = k.gelu_mlp
     swiglu_mlp: Any = k.swiglu_mlp
     inner_moe: Any = k.moe
+    embed: Any = k.embed
+    velocity_head: Any = k.velocity_head
 
     def pad(x: Tensor) -> Tensor:
         g = torch.Generator(device=x.device).manual_seed(0)
@@ -146,4 +172,6 @@ def packed_kernels(k: Kernels, before: int, after: int) -> Kernels:
         gelu_mlp=lambda x, a, b: cut(gelu_mlp(pad(x), a, b)),
         swiglu_mlp=lambda x, a, b: cut(swiglu_mlp(pad(x), a, b)),
         moe=moe,
+        embed=lambda cfg, x, *rest: cut(embed(cfg, pad(x), *rest)),
+        velocity_head=lambda cfg, x, *rest: cut(velocity_head(cfg, pad(x), *rest)),
     )

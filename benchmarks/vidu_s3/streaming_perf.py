@@ -107,28 +107,38 @@ def fixture(variant: str) -> S.AvatarFixture:
 def explicit(k: B.Kernels, cfg) -> B.Kernels:
     """The same set with every hook filled, so each one can be timed."""
 
-    def norm(c, x, weight):
+    def eager_norm(c, x, weight):
         fp32 = c.numerics.rmsnorm_weight_in_fp32
         return ops.rms_norm(x, weight, eps=c.rms_norm_eps, weight_in_fp32=fp32)
 
     def qk(c, x, weight, phases, identity):
-        x = x if weight is None else (k.norm or norm)(c, x, weight)
+        x = x if weight is None else norm(c, x, weight)
         x = k.rotary(x, phases)
         return x if identity is None else x + identity
 
     def attend(q, segments):
         return k.attention(q, *concat_segments(segments))
 
+    linear, norm = k.linear or F.linear, k.norm or eager_norm
+
+    def embed(c, x, weight, bias, norm_weight):
+        return norm(c, linear(x, weight, bias), norm_weight)
+
+    def head(c, x, table, step, weight, bias):
+        return linear(norm(c, x, None) * table[step], weight, bias)
+
     return dataclasses.replace(
         k,
         joint_attention=k.joint_attention or attend,
-        linear=k.linear or F.linear,
-        norm=k.norm or norm,
+        linear=linear,
+        norm=norm,
         qk_norm_rope=k.qk_norm_rope or qk,
         gelu_mlp=k.gelu_mlp or ops.gelu_mlp,
         swiglu_mlp=k.swiglu_mlp or ops.swiglu_mlp,
         moe=k.moe or ops.moe,
         positions=k.positions or B.avatar_positions,
+        embed=k.embed or embed,
+        velocity_head=k.velocity_head or head,
     )
 
 
@@ -208,6 +218,8 @@ class OperatorTimer:
         "swiglu_mlp",
         "moe",
         "positions",
+        "embed",
+        "velocity_head",
     )
 
     def __init__(self) -> None:
@@ -352,6 +364,7 @@ def main() -> int:
             chunks=first + a.chunks,
             grid=tuple(a.grid),
             seed=1,
+            audio_features=True,
             head_audio=8,
             body_audio=25,
             caption_tokens=77,

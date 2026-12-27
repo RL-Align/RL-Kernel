@@ -14,8 +14,9 @@ What is real and what is not: the weights are the released ones. The conditionin
 states, reference latents, speech features, noise) are seeded random tensors of the right shapes, so
 this gate says nothing about the text, audio and VAE front ends (rows 30-32) or about image quality.
 
-The training view of the fixture clones only the three gradient-probe weights per block
-(``GRAD_NAMES``); the other tensors are shared, so the 38 GB of weights fit once on one 80 GB card.
+The training view of the fixture clones only the gradient-probe weights (``GRAD_NAMES`` per block,
+patch embed and velocity head); the other tensors are shared, so the 38 GB of weights fit once on
+one 80 GB card.
 
 Usage: ``python benchmarks/vidu_s3/row53_full_mini_gate.py --weights <root> --out report.json``
 where ``<root>`` holds ``avatar-mini/backbone/bf16/`` (``--layers N`` loads only the first N blocks,
@@ -52,7 +53,7 @@ WINDOWS = [(1, 2), (3, 5), (6, 9)]
 class LeanFixture(S.AvatarFixture):
     """Fixture whose training view clones only the gradient-probe weights (the rest is shared)."""
 
-    def trainable(self) -> S.AvatarFixture:
+    def trainable(self, *, embed_head: bool = False) -> S.AvatarFixture:
         blocks = tuple(
             {
                 k: (
@@ -68,7 +69,7 @@ class LeanFixture(S.AvatarFixture):
             self.cfg,
             self.layer_ids,
             blocks,
-            self.globals,
+            S.trainable_globals(self.globals) if embed_head else self.globals,
             self.tables,
             self.final_scale,
             self.device,
@@ -86,7 +87,7 @@ def mini_fixture(root: pathlib.Path, device: str, layers: int | None = None) -> 
     globals_ = {
         k: v
         for k, v in load_globals(ckpt, device=device).items()
-        if k.split(".")[0] in ("patch_embed", "final_layer", "timestep_embed")
+        if k.split(".")[0] in ("patch_embed", "a_embed", "final_layer", "timestep_embed")
     }
     fx = S.build_fixture(cfg, blocks, globals_, layer_ids=ids, device=device)
     return LeanFixture(
@@ -101,6 +102,7 @@ def main() -> None:
     ap.add_argument("--arms", default="golden,strict")
     ap.add_argument("--layers", type=int, default=None, help="smoke: first N blocks only")
     ap.add_argument("--chunks", type=int, default=9)
+    ap.add_argument("--audio-features", action="store_true", help="run the audio embed (row 24)")
     args = ap.parse_args()
     if args.chunks < 9:  # WINDOWS and the prompt / reference changes reach body chunk 9
         ap.error(f"--chunks must be at least 9, got {args.chunks}")
@@ -125,6 +127,7 @@ def main() -> None:
         "layers_total": fx.cfg.num_layers,
         "full_model": full,
         "weights": "released avatar-mini bf16; conditioning inputs are seeded random tensors",
+        "audio_features": args.audio_features,
         "load_seconds": load_seconds,
         "runs": [],
     }
@@ -138,6 +141,7 @@ def main() -> None:
                 seed=11,
                 prompt_changes=(4,),
                 reference_changes=(7,),
+                audio_features=args.audio_features,
                 device=dev,
             )
         }

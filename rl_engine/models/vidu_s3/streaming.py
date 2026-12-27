@@ -80,6 +80,16 @@ from rl_engine.validation.models.vidu_s3_trajectory import EntryKey, Ledger, gat
 BF = torch.bfloat16
 Weights = Mapping[str, Tensor]
 
+# Embed and head weights a replay's loss reaches. The audio embed feeds the loss only through
+# KV segments that Self-Replay detaches, so it has no gradient there.
+GLOBAL_GRAD_NAMES = (
+    "patch_embed.0.weight",
+    "patch_embed.0.bias",
+    "patch_embed.1.weight",
+    "final_layer.linear.weight",
+    "final_layer.linear.bias",
+)
+
 
 # ----------------------------------------------------------------------------- fixtures
 
@@ -116,6 +126,9 @@ def strict_moe_geometry(cfg: ViduS3Config) -> ViduS3Config:
 
 def global_weight_shapes(cfg: ViduS3Config) -> dict[str, tuple[int, ...]]:
     h, c = cfg.hidden_size, cfg.video_channels
+    a = cfg.dac_channels + cfg.speech_channels
+    # The audio embed comes last: the draws of the others do not move.
+    audio = {"a_embed.0.weight": (h, a), "a_embed.0.bias": (h,), "a_embed.1.weight": (h,)}
     return {
         "patch_embed.0.weight": (h, c),
         "patch_embed.0.bias": (h,),
@@ -128,6 +141,7 @@ def global_weight_shapes(cfg: ViduS3Config) -> dict[str, tuple[int, ...]]:
         "timestep_embed.linear1.bias": (h,),
         "timestep_embed.linear2.weight": (h, h),
         "timestep_embed.linear2.bias": (h,),
+        **(audio if a else {}),
     }
 
 
@@ -138,7 +152,7 @@ def random_global_weights(
     g = torch.Generator(device="cpu").manual_seed(seed * 1000 + 999)
     out = {}
     for name, shape in global_weight_shapes(cfg).items():
-        if name == "patch_embed.1.weight":
+        if name.endswith("embed.1.weight"):
             t = 1 + 0.02 * torch.randn(shape, generator=g)
         elif name.endswith("bias"):
             t = 0.02 * torch.randn(shape, generator=g)
@@ -148,6 +162,14 @@ def random_global_weights(
             t = torch.randn(shape, generator=g) / math.sqrt(shape[-1])
         out[name] = t.to(BF).to(device)
     return out
+
+
+def trainable_globals(globals_: Mapping[str, Tensor]) -> dict[str, Tensor]:
+    """``globals_`` with fresh leaves for the embed and velocity-head weights."""
+    return {
+        k: t.detach().clone().requires_grad_(True) if k in GLOBAL_GRAD_NAMES else t
+        for k, t in globals_.items()
+    }
 
 
 @dataclass
@@ -164,10 +186,11 @@ class AvatarFixture:
     def is_pro(self) -> bool:
         return self.cfg.is_pro
 
-    def trainable(self) -> AvatarFixture:
+    def trainable(self, *, embed_head: bool = False) -> AvatarFixture:
         """Copy whose float block weights require grad (the replay's training view).
 
         AdaLN weights stay frozen: the forward reads ``tables``, precomputed from them.
+        ``embed_head`` also trains the patch embed and the velocity head.
         """
         blocks = tuple(
             {
@@ -184,7 +207,7 @@ class AvatarFixture:
             self.cfg,
             self.layer_ids,
             blocks,
-            self.globals,
+            trainable_globals(self.globals) if embed_head else self.globals,
             self.tables,
             self.final_scale,
             self.device,
@@ -248,11 +271,13 @@ class AvatarInputs:
 
     grid: tuple[int, int]
     head: Tensor  # [h*w, C] fp32 clean head latent
-    audio: tuple[Tensor, ...]  # per chunk [A_c, hidden] bf16 audio hidden states
+    audio: tuple[Tensor, ...]  # per chunk [A_c, hidden] bf16 audio hidden states, or features
     prompts: tuple[Tensor | None, ...]  # per chunk caption hidden, None = keep the last
     references: tuple[References | None, ...]  # per chunk references object
     seed: int
     cache_references: bool = True
+    # ``audio`` holds [A_c, dac + speech] features and the session runs the audio embed.
+    audio_features: bool = False
 
     @property
     def num_chunks(self) -> int:
@@ -280,6 +305,7 @@ def random_inputs(
     reference_changes: Sequence[int] = (),
     with_references: bool = True,
     cache_references: bool = True,
+    audio_features: bool = False,
     device: torch.device | str = "cpu",
 ) -> AvatarInputs:
     """``chunks`` body chunks after the head; prompts / references may change at given chunks."""
@@ -289,8 +315,10 @@ def random_inputs(
     h, c = cfg.hidden_size, cfg.video_channels
     tokens = grid[0] * grid[1]
 
-    def hidden(n: int) -> Tensor:
-        return torch.randn(n, h, generator=g).to(BF).to(device)
+    audio_width = cfg.dac_channels + cfg.speech_channels if audio_features else h
+
+    def hidden(n: int, width: int = h) -> Tensor:
+        return torch.randn(n, width, generator=g).to(BF).to(device)
 
     def refs() -> References:
         grids = ((1, grid[0], grid[1]), (1, 1, 2))
@@ -298,7 +326,9 @@ def random_inputs(
         return References(lat, grids)
 
     head = torch.randn(tokens, c, generator=g).to(device)
-    audio = tuple(hidden(head_audio if i == 0 else body_audio) for i in range(chunks + 1))
+    audio = tuple(
+        hidden(head_audio if i == 0 else body_audio, audio_width) for i in range(chunks + 1)
+    )
     prompts: list[Tensor | None] = [None] * (chunks + 1)
     prompts[0] = hidden(caption_tokens)
     for i in prompt_changes:
@@ -311,7 +341,14 @@ def random_inputs(
                 current = refs()
             references[i] = current
     return AvatarInputs(
-        grid, head, audio, tuple(prompts), tuple(references), seed, cache_references
+        grid,
+        head,
+        audio,
+        tuple(prompts),
+        tuple(references),
+        seed,
+        cache_references,
+        audio_features,
     )
 
 
@@ -413,6 +450,14 @@ class _Session:
         lat = torch.cat([x.to(self.fx.device) for x in refs.latents]).to(BF)
         return patch_embed(self.fx.cfg, self.fx.globals, lat, kernels=self.kernels)
 
+    def _audio(self, chunk: int) -> Tensor:
+        """The chunk's audio hidden states, embedded here when the inputs are features."""
+        audio = self.inputs.audio[chunk]
+        if not self.inputs.audio_features:
+            return audio
+        tokens = audio.to(self.fx.device, BF)
+        return patch_embed(self.fx.cfg, self.fx.globals, tokens, "a_embed", kernels=self.kernels)
+
     # .................................................................. Pro
     def pro_forward(self, video: Tensor, chunk: int, step: int) -> tuple[Tensor, list]:
         """One Pro evaluation; returns (fp32 velocity, per-layer current KV)."""
@@ -433,7 +478,7 @@ class _Session:
         compute_refs = computed_refs is not None
         refs = self._ref_tokens(computed_refs) if computed_refs is not None else x[:0]
         caption: Tensor | None = prompt if caption_kv is None else None
-        audio = inputs.audio[chunk]
+        audio = self._audio(chunk)
         # References are computed in the first evaluation of a chunk or in every one, so its
         # tables serve the later evaluations too.
         pos = self._pos
@@ -497,7 +542,7 @@ class _Session:
         """``prepare_conditions``: caption/audio/reference streams once per chunk at t=0."""
         fx, cfg, inputs = self.fx, self.fx.cfg, self.inputs
         _, caption = inputs.prompt_at(chunk)
-        audio = inputs.audio[chunk]
+        audio = self._audio(chunk)
         refs_obj = inputs.references[chunk]
         refs = self._ref_tokens(refs_obj) if refs_obj is not None else None
         pos = (self.kernels.positions or avatar_positions)(
@@ -754,6 +799,14 @@ def grad_digests(fx: AvatarFixture, names: Sequence[str]) -> dict[str, str | Non
             t = w.get(n)
             out[f"{i}.{n}"] = None if t is None or t.grad is None else tensor_digest(t.grad)
     return out
+
+
+def embed_head_grad_digests(fx: AvatarFixture) -> dict[str, str | None]:
+    """Gradient digests of :data:`GLOBAL_GRAD_NAMES`; ``None`` where no gradient arrived."""
+    from rl_engine.validation.models.vidu_s3_trajectory import tensor_digest
+
+    grads = {n: fx.globals[n].grad for n in GLOBAL_GRAD_NAMES}
+    return {n: None if g is None else tensor_digest(g) for n, g in grads.items()}
 
 
 def probe_loss(velocities: Sequence[Tensor], seed: int = 0) -> Tensor:
