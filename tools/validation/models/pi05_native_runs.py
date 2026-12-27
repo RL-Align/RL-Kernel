@@ -468,7 +468,8 @@ def compare_operators(models: Mapping[str, Any], step: int) -> dict[str, dict[st
             same = expected.to(actual.dtype)
             different = not bits_equal(actual, same)
             only_rounding = different and bits_equal(actual.to(expected.dtype), expected)
-            errors[operator].append((different, only_rounding, relative_l2(actual, expected)))
+            error = relative_l2(actual, expected) if different else 0.0
+            errors[operator].append((different, only_rounding, error))
             return same
 
         run_tapped(name, compare)
@@ -539,9 +540,13 @@ def compare_arm(
         scored = [repeat(partial(score_rows, step), TRAIN_BATCH) for step in STEPS]
     for step, (rollout, rollout_repeat), (scores, scoring_repeat) in zip(STEPS, sampled, scored):
         rollouts.update({f"{name}.{step}.{key}": x for key, x in rollout.items()})
-        own = rollout["log_probs"] - rollouts[f"rlinf.{step}.log_probs"]
+        reference = {key: rollouts[f"rlinf.{step}.{key}"] for key in ("log_probs", "velocity")}
+        difference = rollout["log_probs"] - reference["log_probs"]
         result[f"step_{step}"] = gaps(rollout, scores) | {
-            "own_logprob_difference_max": own.abs().max().item(),
+            "against_rlinf": {
+                "logprob_difference_max": difference.abs().max().item(),
+                "velocity_relative_l2": relative_l2(rollout["velocity"], reference["velocity"]),
+            },
             "rollout_repeat_difference_max": rollout_repeat,
             "scoring_repeat_difference_max": scoring_repeat,
         }
@@ -587,7 +592,6 @@ def make_train_step(
     record = {key: rollouts[key].cuda() for key in keys}
 
     def train_step() -> None:
-        model.zero_grad()
         score_loss(model, range(TRAIN_BATCH), 1, algorithm, record, name).backward()
 
     return train_step
@@ -599,7 +603,7 @@ def repeat_gradients(model: rl.Pi0RL, train_step: Callable[[], None]) -> dict[st
     for _ in range(2):
         train_step()
         gradients.append([x.grad.cpu() for x in model.parameters() if x.grad is not None])
-    model.zero_grad()
+        model.zero_grad()
     changed = [pair for pair in zip(*gradients) if not bits_equal(*pair)]
     return {
         "tensors": len(gradients[0]),
@@ -618,10 +622,15 @@ def make_optimizer(model: rl.Pi0RL) -> torch.optim.Optimizer:
     return torch.optim.AdamW(groups, lr=0.0, betas=(0.9, 0.95), weight_decay=0.01, fused=True)
 
 
-def measure_calls(run: Callable[[], object]) -> list[float]:
-    """Milliseconds of the timed calls, after the warm-up calls."""
+def measure_calls(
+    run: Callable[[], object], prepare: Callable[[], object] = lambda: None
+) -> list[float]:
+    """Milliseconds of ``run`` after the warm-up calls, which the peak memory leaves out too."""
     elapsed = []
-    for _ in range(WARMUP_CALLS + TIMED_CALLS):
+    for call in range(WARMUP_CALLS + TIMED_CALLS):
+        prepare()
+        if call == WARMUP_CALLS:
+            torch.cuda.reset_peak_memory_stats()
         torch.cuda.synchronize()
         start = perf_counter()
         run()
@@ -640,10 +649,9 @@ def time_arms(
     elapsed: dict[str, list[float]] = defaultdict(list)
     memory: dict[str, float] = defaultdict(float)
 
-    def measure(name: str, run: Callable[[], object]) -> None:
+    def measure(name: str, *calls: Callable[[], object]) -> None:
         torch.compiler.reset()
-        torch.cuda.reset_peak_memory_stats()
-        elapsed[name] += measure_calls(run)
+        elapsed[name] += measure_calls(*calls)
         memory[name] = max(memory[name], torch.cuda.max_memory_allocated() / 2**30)
 
     for _ in range(ROUNDS):
@@ -656,7 +664,7 @@ def time_arms(
                         measure(f"{name}.prediction_{size}", run)
                 if name in train_steps:
                     optimizer = make_optimizer(model)
-                    measure(f"{name}.train", train_steps[name])
+                    measure(f"{name}.train", train_steps[name], model.zero_grad)
                     measure(f"{name}.optimizer", optimizer.step)
                     model.zero_grad()
                     del optimizer
