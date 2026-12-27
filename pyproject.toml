@@ -41,6 +41,7 @@ dsv4 = [
 ]
 drift-viewer = ["Pillow>=10", "PySide6>=6.6"]
 dev = ["pytest", "black", "isort", "ruff", "mypy", "pre-commit"]
+wan-test = ["pytest", "diffusers==0.43.0"]
 
 [tool.setuptools.packages.find]
 where = ["."]
