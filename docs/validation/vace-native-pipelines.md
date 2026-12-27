@@ -6,7 +6,8 @@ unmodified on the fixture `vace-recipe` (1.3B, 33 frames at 240 x 416, two refer
 transformer receives. Each program encodes and samples on its own, so their velocities have
 different inputs. Row 03(b) compares velocities on fixed inputs.
 
-The [results](#results) come from three rounds in one job.
+The [results](#results) come from one job of three rounds. The card was ours alone within a round;
+other programs could use it between rounds.
 
 **All programs run with PyTorch 2.14.0.** The recipe pins 2.6.0, which has no kernels for SM120.
 Its result is the result of *the recipe's code on 2.14.0*.
@@ -17,6 +18,10 @@ Its result is the result of *the recipe's code on 2.14.0*.
 | `diffusers` | `WanVACEPipeline` of Diffusers 0.43.0, loaded as in its example | BF16, with the modules that Diffusers keeps in FP32 | FP32 |
 | `omni` | `Wan22VACEPipeline` of vLLM-Omni `6039984e`, eager | BF16 | BF16, the engine's default |
 | `omni-compiled` | The same with the engine's regional `torch.compile`, from an empty cache in each process | BF16 | BF16 |
+
+The code of the programs is not changed. One option of the engine is: its attention backend is set
+to PyTorch SDPA, as the RFC asks, because its default on this card is a cuDNN backend. Only the
+recipe turns TF32 on for matrix products, as its training script does.
 
 The programs also differ in inputs that the report does not compare:
 
@@ -40,8 +45,12 @@ Hugging Face Hub. Both have PyTorch 2.14.0.
 [row 01](../../rl_engine/models/wan/checkpoint.json), and `IDENTITY_GRPO` a clean checkout. The
 tool stops if a source file, a weight file or an environment variable is not as declared.
 
-The card must be free, and the runs must follow each other: another process on the card changes the
-times, and the tool does not look for one.
+The engine must be a checkout of that commit, or be installed from it with
+`SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0+6039984e`: the tool checks this version.
+
+The card must be free, and the runs of a round must follow each other: another process on the card
+changes the times, and the tool does not look for one. It does not look for debug variables such as
+`CUDA_LAUNCH_BLOCKING` either.
 
 ```bash
 unset NVIDIA_TF32_OVERRIDE TORCH_CUDNN_SDPA_DEPRIORITIZED DIFFUSION_ATTENTION_BACKEND \
@@ -65,13 +74,16 @@ done
 Each run writes a JSON file and the condition that the transformer received. `report` checks all
 twelve runs together. It refuses the job if
 
-- a run is missing, repeated or out of order, or starts before the timed steps of the previous run
-  can have ended;
+- a run is missing or out of order, or starts before the timed steps of the previous run can have
+  ended;
 - the PyTorch version, the sources, the weight dtypes or the attention calls of a run are not the
   expected ones;
 - a condition has another shape, a value that is not finite, or another digest than its run;
 - the inputs or the machine differ between runs, or the settings of an arm changed between rounds.
   A setting with the same wrong value in all rounds is not found; the report shows the settings.
+
+A repeated run replaces the files of the first one, and `report` cannot see that. Start each job
+with an empty folder and do not repeat single runs.
 
 ## Measurement protocol
 
@@ -116,11 +128,9 @@ The first pair of `omni-compiled`, with the compilation, took 13.3, 12.3 and 12.
 
 **Round 0 was disturbed in two arms.** Of the 20 timed pairs, 9 in `diffusers` (268 to 398 ms) and
 11 in `omni` (193 to 413 ms) took more than 5 % longer than the median of round 1. No timed pair
-did in rounds 1 and 2. The card was partly idle in these steps: samples of its utilization, taken
-every two seconds, fell to 63 % and 43 %, against at least 96 % in rounds 1 and 2. No other process
-held memory on the card then. This points to late launches by the host, but the cause was not
-isolated, and the load average does not explain it: it was higher in round 2. The ratios of round 0
-all contain this effect, so use rounds 1 and 2 to compare the arms.
+did in rounds 1 and 2. The cause was not isolated, and the load average does not explain it: it was
+higher in round 2. The ratios of round 0 all contain this effect, so use rounds 1 and 2 to compare
+the arms.
 
 ### Condition against the recipe
 
@@ -133,7 +143,9 @@ all contain this effect, so use rounds 1 and 2 to compare the arms.
 | | Content to change | 0.0391 | 0.00722 | 173,368 of 274,560 |
 | | Mask | 0 | 0 | 0 of 1,098,240 |
 
-Each arm produced the same condition in all three rounds, and both `omni` arms the same one.
+Each arm produced the same condition in all three rounds, and both `omni` arms the same one. In one
+separate run, Diffusers with its VAE in BF16 gave the condition of the `omni` arms bit for bit, so
+the difference comes from the dtype of the VAE.
 
 ## Not covered
 
