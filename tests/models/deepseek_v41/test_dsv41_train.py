@@ -200,8 +200,12 @@ def test_cpu_offload_recompute_same_bytes_same_gradients_less_memory(model):
         torch.cuda.synchronize()
         before = torch.cuda.memory_allocated()
         out = model.forward_train(
-            ids, batch, caches, engram_windows=windows,
-            recompute=recompute, recompute_offload=offload,
+            ids,
+            batch,
+            caches,
+            engram_windows=windows,
+            recompute=recompute,
+            recompute_offload=offload,
         )
         torch.cuda.synchronize()
         held = torch.cuda.memory_allocated() - before
@@ -236,7 +240,8 @@ def test_recompute_offload_argument_validation(model):
     ids = torch.randint(0, 1024, (T,), generator=torch.Generator().manual_seed(6)).cuda()
     batch = Dsv41Batch.from_lens([T], [T], 128)
     with pytest.raises(ValueError, match="recompute_offload"):
-        model.forward_train(ids, batch, model.new_caches(1, seed=1), recompute=True,
-                            recompute_offload="host")
+        model.forward_train(
+            ids, batch, model.new_caches(1, seed=1), recompute=True, recompute_offload="host"
+        )
     with pytest.raises(ValueError, match="requires recompute=True"):
         model.forward_train(ids, batch, model.new_caches(1, seed=1), recompute_offload="cpu")

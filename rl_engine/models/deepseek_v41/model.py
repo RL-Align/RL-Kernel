@@ -272,7 +272,9 @@ class Dsv41Model:
             )
         if recompute_offload == "cpu" and not recompute:
             raise ValueError('recompute_offload="cpu" requires recompute=True')
-        recompute_layer = _OffloadedRecomputedLayer if recompute_offload == "cpu" else _RecomputedLayer
+        recompute_layer = (
+            _OffloadedRecomputedLayer if recompute_offload == "cpu" else _RecomputedLayer
+        )
 
         input_ids = input_ids.long()
         hashes = self.engram_hashes(engram_windows)
