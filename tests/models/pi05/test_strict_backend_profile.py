@@ -73,10 +73,8 @@ def make_changed_readbacks(profile, operator, requested=None, actual=None, fallb
     """A strict run in which the first call of one operator differs."""
     readbacks = list(make_readbacks(profile))
     index = next(i for i, readback in enumerate(readbacks) if readback.operator == operator)
-    state = readbacks[index].actual
-    readbacks[index] = OperatorReadback(
-        operator, replace(state, **requested or {}), replace(state, **actual or {}), fallback
-    )
+    state = replace(readbacks[index].requested, **requested or {})
+    readbacks[index] = OperatorReadback(operator, state, replace(state, **actual or {}), fallback)
     return readbacks
 
 
@@ -125,7 +123,7 @@ def test_actual_state(profile, name, value):
 def test_requested_state(profile, name, value):
     """A run cannot approve its own request, also if that is what ran."""
     cached = replace(profile, prefix_cache=(True,))
-    readbacks = make_changed_readbacks(profile, "token_linear", {name: value}, {name: value})
+    readbacks = make_changed_readbacks(profile, "token_linear", {name: value})
     with pytest.raises(ValueError, match=f"^token_linear.{name}: .* requested, approved "):
         check_run(cached, readbacks)
 
@@ -136,21 +134,18 @@ def test_missing_readback(profile):
         check_run(profile, readbacks)
 
 
-WRONG_SHAPE = {"shape": (2048, 4097)}
-
-
 @pytest.mark.parametrize("side", [0, 1], ids=["expected", "actual"])
 @pytest.mark.parametrize(
     "change, message",
     [
         (("rope", {}, {"kernel": None}), "rope.kernel: None ran, '[a-z]+.rope' requested"),
         (
-            ("token_linear", WRONG_SHAPE, WRONG_SHAPE),
+            ("token_linear", {"shape": OTHER_STATES["shape"]}),
             r"token_linear.shape: \(2048, 4097\) requested, approved .*",
         ),
         (("rope", {}, {}, True), "rope: [a-z]+.rope reports a fallback"),
         (
-            ("token_linear", *[{"dtype": "float32"}] * 2),
+            ("token_linear", {"dtype": "float32"}),
             "token_linear.dtype: 'float32' requested, approved {'bfloat16'}",
         ),
         (
