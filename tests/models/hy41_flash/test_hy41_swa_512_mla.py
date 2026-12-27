@@ -281,3 +281,26 @@ def test_hy41_swa_512_64h_backward_vs_fp64_and_evicted_key_zero_grad():
         for bad in (torch.zeros_like(got), -got):
             with pytest.raises(AssertionError):
                 torch.testing.assert_close(bad, ref, atol=lim[0], rtol=lim[1])
+
+
+@_requires_cuda_triton()
+def test_hy41_swa_sigmoid_gate_int64_offset_beyond_int32_max():
+    """Verify SWA sigmoid gate fwd/bwd beyond 2^31 elements (skipped on <24 GiB free VRAM)."""
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 24 * 1024**3:
+        pytest.skip("requires >= 24 GiB free VRAM for >2^31-element regression test")
+    from rl_engine.backends.shared.triton.hy41_flash.swa_mla import (
+        swa_sigmoid_gate_backward_triton,
+        swa_sigmoid_gate_forward_triton,
+    )
+
+    n_big = (1 << 31) + 4096
+    xb = torch.full((n_big,), 1.5, device="cuda", dtype=torch.bfloat16)
+    gb = torch.zeros((n_big,), device="cuda", dtype=torch.bfloat16)
+    ob = swa_sigmoid_gate_forward_triton(xb, gb)
+    assert float(ob[0].item()) == 0.75 and float(ob[1 << 31].item()) == 0.75
+    assert float(ob[-1].item()) == 0.75
+    dx_b, _ = swa_sigmoid_gate_backward_triton(xb, gb, ob, need_x=True, need_g=False)
+    assert float(dx_b[-1].item()) == 0.375
+    del xb, gb, ob, dx_b
+    torch.cuda.empty_cache()

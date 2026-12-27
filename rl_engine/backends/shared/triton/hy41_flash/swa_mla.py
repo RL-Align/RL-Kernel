@@ -103,8 +103,8 @@ if _TRITON_AVAILABLE:
         k_base = tl.load(k_seq_starts_ptr + r).to(tl.int64)
         k_len = tl.load(k_seq_lens_ptr + r).to(tl.int64)
 
-        d_qk = tl.arange(0, D_QK).to(tl.int64)
-        d_v = tl.arange(0, D_V).to(tl.int64)
+        d_qk = tl.arange(0, D_QK)
+        d_v = tl.arange(0, D_V)
         q_vec = tl.load(q_ptr + q_idx * stride_qt + h * stride_qh + d_qk * stride_qd).to(tl.float32)
 
         # Initialize online softmax with FP32 learnable_sink_param in denominator ONLY.
@@ -117,6 +117,8 @@ if _TRITON_AVAILABLE:
         k_hi = tl.minimum(q_pos, k_len - 1)
         k0_start = (k_lo // BLOCK_N) * BLOCK_N
         on_base = tl.arange(0, BLOCK_N).to(tl.int64)
+        k_head_ptr = k_ptr + h * stride_kh
+        v_head_ptr = v_ptr + h * stride_vh
         neg_inf = float("-inf")
 
         for k0 in range(k0_start, k_hi + 1, BLOCK_N):
@@ -128,16 +130,10 @@ if _TRITON_AVAILABLE:
                 phys_k = k_base + on
 
             k_blk = tl.load(
-                k_ptr + phys_k[:, None] * stride_kt + h * stride_kh + d_qk[None, :] * stride_kd,
+                k_head_ptr + phys_k[:, None] * stride_kt + d_qk[None, :] * stride_kd,
                 mask=valid[:, None],
                 other=0.0,
             ).to(tl.float32)
-            v_blk = tl.load(
-                v_ptr + phys_k[:, None] * stride_vt + h * stride_vh + d_v[None, :] * stride_vd,
-                mask=valid[:, None],
-                other=0.0,
-            ).to(tl.float32)
-
             qk = tl.sum(q_vec[None, :] * k_blk, axis=1) * scale
             qk = tl.where(valid, qk, neg_inf)
 
@@ -146,6 +142,11 @@ if _TRITON_AVAILABLE:
             alpha = libdevice.exp(m_i - m_new)
             p = tl.where(valid, libdevice.exp(qk - m_new), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=0)
+            v_blk = tl.load(
+                v_head_ptr + phys_k[:, None] * stride_vt + d_v[None, :] * stride_vd,
+                mask=valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
             acc = acc * alpha + tl.sum(p[:, None] * v_blk, axis=0)
             m_i = m_new
 
@@ -253,8 +254,8 @@ if _TRITON_AVAILABLE:
         k_base = tl.load(k_seq_starts_ptr + r).to(tl.int64)
         k_len = tl.load(k_seq_lens_ptr + r).to(tl.int64)
 
-        d_qk = tl.arange(0, D_QK).to(tl.int64)
-        d_v = tl.arange(0, D_V).to(tl.int64)
+        d_qk = tl.arange(0, D_QK)
+        d_v = tl.arange(0, D_V)
         q_vec = tl.load(q_ptr + q_idx * stride_qt + h * stride_qh + d_qk * stride_qd).to(tl.float32)
         do_vec = tl.load(do_ptr + q_idx * stride_dot + h * stride_doh + d_v * stride_dod).to(
             tl.float32
@@ -267,23 +268,25 @@ if _TRITON_AVAILABLE:
         k_hi = tl.minimum(q_pos, k_len - 1)
         k0_start = (k_lo // BLOCK_N) * BLOCK_N
         on_base = tl.arange(0, BLOCK_N).to(tl.int64)
+        k_head_ptr = k_ptr + h * stride_kh
+        v_head_ptr = v_ptr + h * stride_vh
 
         for k0 in range(k0_start, k_hi + 1, BLOCK_N):
             on = k0 + on_base
             valid = (on >= k_lo) & (on <= k_hi)
             phys_k = k_base + on
             k_blk = tl.load(
-                k_ptr + phys_k[:, None] * stride_kt + h * stride_kh + d_qk[None, :] * stride_kd,
-                mask=valid[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            v_blk = tl.load(
-                v_ptr + phys_k[:, None] * stride_vt + h * stride_vh + d_v[None, :] * stride_vd,
+                k_head_ptr + phys_k[:, None] * stride_kt + d_qk[None, :] * stride_kd,
                 mask=valid[:, None],
                 other=0.0,
             ).to(tl.float32)
             qk = tl.sum(q_vec[None, :] * k_blk, axis=1) * scale
             p = tl.where(valid, libdevice.exp(qk - lse), 0.0)
+            v_blk = tl.load(
+                v_head_ptr + phys_k[:, None] * stride_vt + d_v[None, :] * stride_vd,
+                mask=valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
             dp = tl.sum(do_vec[None, :] * v_blk, axis=1)
             ds = p * (dp - delta) * scale
             dq = dq + tl.sum(ds[:, None] * k_blk, axis=0)
@@ -399,7 +402,7 @@ if _TRITON_AVAILABLE:
         OUT_BF16: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        offs = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < numel
         xv = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         gv = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
@@ -422,7 +425,7 @@ if _TRITON_AVAILABLE:
         OUT_BF16: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        offs = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < numel
         xv = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         gv = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
