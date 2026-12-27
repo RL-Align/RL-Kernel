@@ -495,6 +495,7 @@ def get_extensions():
                         "csrc/cuda/gemm/seg8_gemm_sm100.cu",
                         "csrc/cuda/gemm/seg8_qkvg_f2_sm100.cu",
                         "csrc/cuda/gemm/seg8_gateup_swiglu_sm100.cu",
+                        "csrc/cuda/attention/muse_step_sm100.cu",
                         "csrc/cuda/logprob/softcap_linear_logp_sm100.cu",
                         # Architecture-independent parts of the softcap LM head: the partials' merge
                         # (with the mma.sync reference forward) and the pointwise dz / VJP.

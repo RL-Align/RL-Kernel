@@ -67,9 +67,19 @@ class StrictHead:
         """The reported logprob of the sampled ids, from the step's projection if the head is one-pass."""
         if self.sampled_logprob is None:
             return self.selected_logprob(hidden, ids)
+        self._check_sample(hidden, sample)
+        return self.sampled_logprob(sample, ids)
+
+    def replayed_logprob(self, hidden: torch.Tensor, sample: Any, ids: torch.Tensor, flag, bit: int):
+        """One-pass head, replayed decode graph: the same logprob, and per row ``flag`` with ``bit``
+        added where the id is outside the vocabulary. One kernel, no host read."""
+        self._check_sample(hidden, sample)
+        return self.sampled_logprob(sample, ids, flag=flag, flag_bit=bit)
+
+    @staticmethod
+    def _check_sample(hidden: torch.Tensor, sample: Any) -> None:
         if sample is None or sample.z.shape[0] != hidden.shape[0]:
             raise RuntimeError("strict Muse Glimmer: no one-pass projection for this sampled step")
-        return self.sampled_logprob(sample, ids)
 
 
 def _strict_processor_cls():
@@ -234,7 +244,10 @@ def install_sampler_hook() -> None:
             raise RuntimeError("strict Muse Glimmer returns no top / token-id logprobs")
         sample = getattr(logits_output, SAMPLE_ATTR, None)
         _maybe_dump(hidden, logits_output.next_token_logits)
-        ids = native_forward(self, logits_output, sampling_info, return_logprob,
+        # a one-pass head (SM100) replaces the native logprob below, so the native sampler does not
+        # compute it; it never enters the choice of the ids
+        native_logprob = return_logprob and head.sampled_logprob is None
+        ids = native_forward(self, logits_output, sampling_info, native_logprob,
                              top_logprobs_nums, token_ids_logprobs, positions, **kwargs)
         if ids.shape[0] != hidden.shape[0]:
             raise RuntimeError(f"sampled {ids.shape[0]} ids for {hidden.shape[0]} strict rows")
@@ -243,6 +256,11 @@ def install_sampler_hook() -> None:
         if graphs.replay_pending():
             # a replayed strict decode graph (plan item 25): no host read here; the sampled ids are
             # range-checked on the device and every flag is read at SGLang's post-sampling sync
+            if return_logprob and head.sampled_logprob is not None:
+                with graphs.replay_flags(logits_output) as step:
+                    lp, step.flags = head.replayed_logprob(hidden, sample, ids, step.flag, graphs.FLAG_TARGET)
+                logits_output.next_token_logprobs = _checked_logprob(lp, int(hidden.shape[0]), "output")
+                return ids
             ids64 = ids.to(torch.int64)
             if return_logprob:
                 with graphs.device_target_ids():

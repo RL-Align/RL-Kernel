@@ -285,17 +285,35 @@ def device_target_ids():
         setter(False)
 
 
-def snapshot_flags(logits_output: Any, ids: torch.Tensor, vocab: int) -> None:
-    """After sampling a replayed step: fold the sampled-id range check into the device flags and attach
-    a snapshot to the step's output; SGLang's result processing reads it after its own copy-done
-    sync (``process_batch_result_decode`` hook), before any output of the step is emitted."""
+class _StepFlags:
+    def __init__(self, flag: torch.Tensor):
+        self.flag = flag  # the replay's device error bits, overwritten by the next replay
+        self.flags: torch.Tensor | None = None  # the step's own copy, sampled-id check included
+
+
+@contextmanager
+def replay_flags(logits_output: Any):
+    """After sampling a replayed step: the caller sets ``.flags``, a copy of ``.flag`` (one value or
+    one per row) with the sampled-id range check added. It goes with the step's output; SGLang's
+    result processing reads it after its own copy-done sync (``process_batch_result_decode`` hook),
+    before any output of the step is emitted."""
     STATE["pending_flags"] = False
     graph = getattr(STATE["model"], "rlk_graph", None)
     if graph is None:
         raise RuntimeError("strict decode graph flags pending without a graph state")
-    bad = ((ids < 0) | (ids >= vocab)).any().to(torch.int32).view(1) * FLAG_TARGET
-    setattr(logits_output, FLAGS_ATTR, graph.flag.bitwise_or(bad))
+    step = _StepFlags(graph.flag)
+    yield step
+    if step.flags is None:
+        raise RuntimeError("strict decode graph: a replayed step's device flags were dropped")
+    setattr(logits_output, FLAGS_ATTR, step.flags)
     STATE["flag_snapshots"] = STATE.get("flag_snapshots", 0) + 1
+
+
+def snapshot_flags(logits_output: Any, ids: torch.Tensor, vocab: int) -> None:
+    """:func:`replay_flags` with the range check of ``ids`` alone."""
+    with replay_flags(logits_output) as step:
+        bad = ((ids < 0) | (ids >= vocab)).any().to(torch.int32).view(1) * FLAG_TARGET
+        step.flags = step.flag.bitwise_or(bad)
 
 
 def check_flags(logits_output: Any) -> None:
@@ -304,7 +322,9 @@ def check_flags(logits_output: Any) -> None:
     if snap is None:
         return
     setattr(logits_output, FLAGS_ATTR, None)
-    code = int(snap.item())
+    code = 0
+    for value in snap.tolist():
+        code |= value
     STATE["flag_checks"] = STATE.get("flag_checks", 0) + 1
     if code:
         graph = getattr(STATE["model"], "rlk_graph", None)

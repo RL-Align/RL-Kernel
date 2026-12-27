@@ -95,6 +95,22 @@ def test_one_pass_is_the_one_shot_forward(rows, vocab, dim, scale, mult):
     assert _same(cuda_softcap.softcap_sampled_logp(sample, ids), _one_shot(h, w, ids, mult))
 
 
+def test_device_status_reports_ids_outside_the_vocabulary():
+    h, w = _bf16(6, 6656, seed=1), _bf16(FULL, 6656, seed=2, scale=0.02)
+    sample = _sample(h, w, MULTS[0])
+    ids = torch.tensor([0, FULL, 7, -1, FULL - 1, 2**40], device="cuda")
+    good = ids.clamp(0, FULL - 1)
+    for value in (0, 5):
+        flag = torch.tensor([value], dtype=torch.int32, device="cuda")
+        logp, status = cuda_softcap.softcap_sampled_logp(sample, ids, flag, 32)
+        assert status.tolist() == [value, value | 32, value, value | 32, value, value | 32]
+        assert int(flag) == value
+        rows = [0, 2, 4]
+        assert _same(logp[rows], _one_shot(h, w, good, MULTS[0])[rows])
+    with pytest.raises(ValueError, match="out of range"):
+        cuda_softcap.softcap_sampled_logp(sample, ids)
+
+
 def test_leading_rows_of_a_padded_batch():
     h, w = _bf16(64, 6656, seed=1), _bf16(FULL, 6656, seed=2, scale=0.02)
     h[41:] = 0

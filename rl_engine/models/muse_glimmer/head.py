@@ -17,7 +17,7 @@ is then the reported one; two projections of different reduction order can diffe
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from torch import Tensor
 
@@ -86,11 +86,12 @@ class MuseHead:
             buffers=buffers,
         )
 
-    def sampled_logprob(self, sample: SoftcapSample, target_ids: Tensor) -> Tensor:
-        """``selected_logprob`` of the rows ``sample`` was made from, bit for bit."""
+    def sampled_logprob(self, sample: SoftcapSample, target_ids: Tensor, **flags: Any) -> Any:
+        """``selected_logprob`` of the rows ``sample`` was made from, bit for bit. ``flags``
+        (``flag``, ``flag_bit``): report bad ids on the device instead (``softcap_sampled_logp``)."""
         from rl_engine.backends.cuda.logprob.softcap_linear_logp import softcap_sampled_logp
 
-        return softcap_sampled_logp(sample, target_ids)
+        return softcap_sampled_logp(sample, target_ids, **flags)
 
     def logits(self, hidden: Tensor) -> Tensor:
         """FP32 soft-capped logits ``[T, vocab]`` for sampling (TP1)."""

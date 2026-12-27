@@ -24,8 +24,8 @@ so a sequence holds at most ``2047 + 511 + q_len`` local keys.
 
 Nothing here imports an engine. Allocation, tables, slots and metadata validation are host work
 done while a step is prepared or opened. The layer loop is still not free of host reads:
-``write_kv_cache`` checks its slots on every layer and the Triton F2 checks positions on every
-sliding layer, so a step can be neither graph-captured nor padded yet.
+``write_kv_cache`` checks its slots on every layer (SM100 builds: once per step) and the Triton F2
+checks positions on every sliding layer, so a step can be neither graph-captured nor padded yet.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from rl_engine.backends.extension import sm100_build
 from rl_engine.contracts.operators.gated_attention import (
     CHUNK_KV,
     HEAD_DIM,
@@ -46,7 +47,7 @@ from rl_engine.contracts.operators.gated_attention import (
     PAGE_SIZE,
 )
 from rl_engine.models.muse_glimmer.workload import FULL_ATTENTION, SLIDING_ATTENTION
-from rl_engine.ops.attention.gated_attention import paged_attention_step
+from rl_engine.ops.attention.gated_attention import checked_slots, paged_attention_step
 
 __all__ = [
     "MuseKVPool",
@@ -202,11 +203,18 @@ class MuseStepKV:
 
     @contextmanager
     def open(self, layout: MuseStepLayout, *, backend: str) -> Iterator[list[MuseLayerKV]]:
-        """Validate each group's metadata once and yield every layer's :class:`MuseLayerKV`."""
+        """Validate each group's metadata once and yield every layer's :class:`MuseLayerKV`.
+
+        SM100 builds check the write slots here too, once per group; elsewhere ``write_kv_cache``
+        checks them on every layer."""
         members = self._groups()
         handles: dict[Hashable, Any] = {}
         with ExitStack() as stack:
             for group, layers in members.items():
+                if backend == "cuda" and sm100_build():
+                    slots = self.slots[group]
+                    capacity = min(self.k_caches[i].shape[0] for i in layers) * PAGE_SIZE
+                    stack.enter_context(checked_slots(slots, capacity))
                 handles[group] = stack.enter_context(
                     paged_attention_step(
                         cu_seqlens_q=layout.cu_seqlens,

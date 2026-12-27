@@ -766,10 +766,28 @@ def graph_safe_slots():
         _GRAPH_SAFE["depth"] -= 1
 
 
+_CHECKED_SLOTS: list[tuple[int, int, int]] = []  # (address, count, capacity) of the open scopes
+
+
+@contextmanager
+def checked_slots(slots: Tensor, capacity: int):
+    """Check the slots of one step now, once for every layer: inside the scope ``write_kv_cache``
+    accepts this storage for caches of at least ``capacity`` slots without another host read. The
+    caller must not write to ``slots`` inside the scope."""
+    _check_slots(slots, capacity)
+    _CHECKED_SLOTS.append((slots.data_ptr(), slots.numel(), capacity))
+    try:
+        yield
+    finally:
+        _CHECKED_SLOTS.pop()
+
+
 def _check_slots(slots: Tensor, capacity: int) -> None:
     if slots.numel() == 0:
         return
     if _GRAPH_SAFE["depth"]:
+        return
+    if any((slots.data_ptr(), slots.numel()) == s[:2] and s[2] <= capacity for s in _CHECKED_SLOTS):
         return
     # Check both predicates before the first write, with a single host transfer.
     ordered = slots.sort().values if slots.numel() > 1 else slots
@@ -1036,6 +1054,7 @@ def global_gated_attention(
 __all__ = [
     "CONTRACT_ID",
     "GatedAttentionForward",
+    "checked_slots",
     "global_gated_attention",
     "global_gated_attention_forward",
     "global_gated_attention_paged",

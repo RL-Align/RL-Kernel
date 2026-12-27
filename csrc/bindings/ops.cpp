@@ -162,7 +162,20 @@ std::vector<torch::Tensor> softcap_sample_sm100(torch::Tensor hidden, torch::Ten
                                                 torch::optional<torch::Tensor> z_out,
                                                 torch::optional<torch::Tensor> partials_out);
 std::vector<torch::Tensor> softcap_sampled_logp_sm100(torch::Tensor z, torch::Tensor partials,
-                                                      torch::Tensor target);
+                                                      torch::Tensor target,
+                                                      torch::optional<torch::Tensor> flag,
+                                                      int64_t flag_bit);
+std::vector<torch::Tensor> muse_decode_tables_sm100(torch::Tensor meta, torch::Tensor slots,
+                                                    torch::Tensor req, torch::Tensor req_to_token,
+                                                    torch::Tensor flag, int64_t capacity,
+                                                    int64_t full_pages, int64_t sliding_pages,
+                                                    int64_t max_len, bool check_slots);
+std::vector<torch::Tensor> muse_boundary_norms_sm100(torch::Tensor x,
+                                                     torch::optional<torch::Tensor> ids,
+                                                     torch::optional<torch::Tensor> residual,
+                                                     torch::optional<torch::Tensor> w1,
+                                                     torch::Tensor w2, double eps1, double eps2,
+                                                     bool with_stats);
 torch::Tensor softcap_projection_sm100(torch::Tensor hidden, torch::Tensor w_tile, torch::Tensor out);
 torch::Tensor softcap_dh_sm100(torch::Tensor dx, torch::Tensor w_tile, torch::Tensor gh_f32,
                                torch::Tensor out_bf16, bool first, bool last);
@@ -1284,8 +1297,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("hidden"), py::arg("weight"), py::arg("output_multiplier"), py::arg("softcap"),
           py::arg("z_out") = py::none(), py::arg("partials_out") = py::none());
     m.def("softcap_sampled_logp_sm100", &softcap_sampled_logp_sm100,
-          "Second half: (logp, lse) of the sampled ids, the bits of softcap_linear_logp_sm100",
-          py::arg("z"), py::arg("partials"), py::arg("target"));
+          "Second half: (logp, lse) of the sampled ids, the bits of softcap_linear_logp_sm100; with "
+          "flag also (flag | flag_bit of a row whose id is outside the vocabulary)",
+          py::arg("z"), py::arg("partials"), py::arg("target"), py::arg("flag") = py::none(),
+          py::arg("flag_bit") = 0);
+    m.def("muse_decode_tables_sm100", &muse_decode_tables_sm100,
+          "Strict decode graph step: (seq_lens, sliding_lens, sliding_origins, full table, sliding "
+          "table) int32; error bits are OR-ed into flag",
+          py::arg("meta"), py::arg("slots"), py::arg("req"), py::arg("req_to_token"),
+          py::arg("flag"), py::arg("capacity"), py::arg("full_pages"), py::arg("sliding_pages"),
+          py::arg("max_len"), py::arg("check_slots"));
+    m.def("muse_boundary_norms_sm100", &muse_boundary_norms_sm100,
+          "The norms outside F1 in one kernel, PyTorch's bytes: ids -> (embedding norm, first input "
+          "norm); residual, w1 -> (final norm of residual + post-norm); with_stats appends the FP32 "
+          "means of squares [M, 2]",
+          py::arg("x"), py::arg("ids"), py::arg("residual"), py::arg("w1"), py::arg("w2"),
+          py::arg("eps1"), py::arg("eps2"), py::arg("with_stats") = false);
     m.def("softcap_projection_sm100", &softcap_projection_sm100,
           "Muse softcap LM-head BF16 projection of one vocabulary slice (the forward's chain), SM100",
           py::arg("hidden"), py::arg("w_tile"), py::arg("out"));

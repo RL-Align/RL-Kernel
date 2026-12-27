@@ -196,41 +196,94 @@ template <Save kSave> struct SoftcapEpi {
   }
 };
 
-// Partials of a sampled step for its targets: a target changes its own canonical tile only (the
-// max includes the target), so the other tiles are copied and that one is folded again from the
-// saved softcap z, in the order of the forward. One CTA per row: kCopyThreads copy while the next
-// thread folds. An id < 0 changes nothing.
-constexpr int kCopyThreads = 256;
-__global__ void __launch_bounds__(kCopyThreads + 32)
-    sampled_partials_kernel(const uint16_t *z, int64_t ld_z, const float *in, int64_t in_tile,
-                            int64_t in_part, const int *target, float *out, int N, int V,
-                            int tiles) {
-  const int tid = threadIdx.x, row = blockIdx.x;
-  const int tgt = target[row], own = tgt < 0 ? -1 : tgt / kCanon;
-  if (tid < kCopyThreads) {
+// (logp, lse) of a sampled step for its targets, one CTA per row. A target changes its own canonical
+// tile only (the max includes the target): that tile is folded again from the saved softcap z in the
+// order of the forward, then all tiles merge like softcap_packed_merge_kernel (max, target-excluded
+// sum in ascending tile order). A row whose id is outside [0, V) gets a value of no meaning and the
+// error bit in `status`.
+constexpr int64_t kMaxStepSmem = 200 * 1024;
+constexpr int kStepWarps = 8;  // the last one folds the target's tile, the others stage the rest
+__global__ void __launch_bounds__(32 * kStepWarps)
+    sampled_logp_kernel(const uint16_t *z, int64_t ld_z, const float *in, int64_t in_tile,
+                        int64_t in_part, const void *target, bool wide, int V, int tiles,
+                        float *logp, float *lse, const int *flag, int bit, int *status) {
+  extern __shared__ __align__(8) float smem[];
+  float *const tile_max = smem, *const term = smem + tiles;
+  __shared__ float target_s;
+  const int tid = threadIdx.x, lane = tid % 32, row = blockIdx.x;
+  constexpr int kCopy = 32 * (kStepWarps - 1);
+  const int64_t id = wide ? static_cast<const int64_t *>(target)[row]
+                          : static_cast<int64_t>(static_cast<const int *>(target)[row]);
+  const bool known = id >= 0 && id < V;
+  const int tgt = known ? static_cast<int>(id) : -1, own = known ? tgt / kCanon : -1;
+  if (tid < kCopy) {
 #pragma unroll 4
-    for (int t = tid; t < tiles; t += kCopyThreads) {
+    for (int t = tid; t < tiles; t += kCopy) {
+      const float m = in[t * in_tile + row], s = in[t * in_tile + in_part + row];
       if (t == own) continue;
-#pragma unroll
-      for (int c = 0; c < 3; ++c)
-        out[(static_cast<int64_t>(t) * 3 + c) * N + row] = in[t * in_tile + c * in_part + row];
+      tile_max[t] = m;
+      term[t] = s;
     }
+  } else if (known) {
+    // fold_sub with one column pair per lane: its tree adds column i + s to i for s = 32, 16, .., 1.
+    const int base = own * kCanon;
+    float t_max = -CUDART_INF_F, t_sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kCanon; s += kSub) {
+      if (base + s >= V) continue;
+      float v[2], m = -CUDART_INF_F;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int col = base + s + 32 * i + lane;
+        v[i] = col < V ? lo_f(z[row * ld_z + col]) : -CUDART_INF_F;
+        m = fmaxf(m, v[i]);
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+      const float new_max = fmaxf(t_max, m);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int col = base + s + 32 * i + lane;
+        if (col == tgt) target_s = v[i];
+        v[i] = col != tgt && col < V ? expf(__fsub_rn(v[i], new_max)) : 0.0f;
+      }
+      float sum = __fadd_rn(v[0], v[1]);
+#pragma unroll
+      for (int off = 16; off > 0; off /= 2)
+        sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, off));
+      sum = new_max != -CUDART_INF_F ? sum : 0.0f;
+      t_sum = __fadd_rn(__fmul_rn(t_sum, expf(__fsub_rn(t_max, new_max))), sum);
+      t_max = new_max;
+    }
+    if (lane == 0) {
+      tile_max[own] = t_max;
+      term[own] = t_sum;
+    }
+  }
+  __syncthreads();
+  float row_max = -CUDART_INF_F;
+#pragma unroll 8
+  for (int t = lane; t < tiles; t += 32) row_max = fmaxf(row_max, tile_max[t]);
+#pragma unroll
+  for (int off = 16; off > 0; off /= 2)
+    row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, off));
+  const bool live = row_max != -CUDART_INF_F;
+  if (live)
+    for (int t = tid; t < tiles; t += 32 * kStepWarps)
+      term[t] = __fmul_rn(term[t], expf(__fsub_rn(tile_max[t], row_max)));
+  __syncthreads();
+  if (tid != 0) return;
+  if (status != nullptr) status[row] = *flag | (known ? 0 : bit);
+  if (!live) {
+    logp[row] = lse[row] = row_max;
     return;
   }
-  if (tid != kCopyThreads || own < 0) return;
-  float v[kCanon];
-  const int base = own * kCanon;
-#pragma unroll
-  for (int i = 0; i < kCanon; ++i)
-    v[i] = base + i < V ? lo_f(z[row * ld_z + base + i]) : -CUDART_INF_F;
-  Partials t{-CUDART_INF_F, 0.0f, 0.0f};
-#pragma unroll
-  for (int s = 0; s < kCanon; s += kSub)
-    if (base + s < V) fold_sub<false>(v + s, base + s, tgt, V, t);
-  float *const at = out + static_cast<int64_t>(own) * 3 * N + row;
-  at[0] = t.max;
-  at[N] = t.sum;
-  at[2 * static_cast<int64_t>(N)] = t.target;
+  float other = 0.0f;
+#pragma unroll 16
+  for (int t = 0; t < tiles; ++t) other = __fadd_rn(other, term[t]);
+  const float score = known ? __fadd_rn(0.0f, target_s) : 0.0f;
+  logp[row] = other == 0.0f ? 0.0f : -log1pf(__fmul_rn(other, expf(__fsub_rn(row_max, score))));
+  lse[row] = __fadd_rn(row_max, logf(__fadd_rn(other, expf(__fsub_rn(score, row_max)))));
 }
 
 // Counts (all must be 0) over every non-NaN BF16 x: [0] / cap, [1] tanh, [2] the chain of finite x
@@ -297,19 +350,28 @@ struct Out {
 
 std::atomic<bool> g_device_targets{false};
 
-// target [N] as contiguous int32. Eager calls check the range on the host; under CUDA-graph capture
-// or softcap_sm100_set_device_targets an id outside [min_id, V) becomes -2 (softcap_target_ids.cuh).
-torch::Tensor narrow_targets(const torch::Tensor &target, int64_t N, int64_t min_id, int64_t V,
-                             const torch::Device &device) {
+// Range check of target [N] in [min_id, V). Eager calls read it back and throw; under CUDA-graph
+// capture, softcap_sm100_set_device_targets or `on_device` it returns false: the kernels check.
+bool check_targets(const torch::Tensor &target, int64_t N, int64_t min_id, int64_t V,
+                   const torch::Device &device, bool on_device = false) {
   TORCH_CHECK(target.dim() == 1 && target.numel() == N && target.device() == device &&
                   (target.scalar_type() == at::kInt || target.scalar_type() == at::kLong),
               "target must hold one int32 / int64 id per token on the hidden device");
-  if (N == 0 || softcap_stream_is_capturing() || g_device_targets.load())
-    return softcap_narrow_target_ids_on_device(target, min_id, V);
+  if (N == 0 || on_device || softcap_stream_is_capturing() || g_device_targets.load())
+    return false;
   const int64_t lo = N == 1 ? target.item<int64_t>() : target.min().item<int64_t>();
   const int64_t hi = N == 1 ? lo : target.max().item<int64_t>();
   TORCH_CHECK(lo >= min_id && hi < V, "target_ids out of range: expected [", min_id, ", ", V - 1,
               "], got [", lo, ", ", hi, "]");
+  return true;
+}
+
+// target [N] as contiguous int32; unchecked ids outside [min_id, V) become -2
+// (softcap_target_ids.cuh).
+torch::Tensor narrow_targets(const torch::Tensor &target, int64_t N, int64_t min_id, int64_t V,
+                             const torch::Device &device) {
+  if (!check_targets(target, N, min_id, V, device))
+    return softcap_narrow_target_ids_on_device(target, min_id, V);
   return target.to(at::kInt).contiguous();
 }
 
@@ -430,9 +492,12 @@ std::vector<torch::Tensor> softcap_sample_sm100(torch::Tensor hidden, torch::Ten
 }
 
 // Second half: (logp, lse) of target [N] from the first N rows of softcap_sample_sm100's z and
-// partials, which it leaves unchanged.
+// partials, which it leaves unchanged. With flag (int32 [1]) the ids are not read back: the third
+// result, status int32 [N], is flag, plus flag_bit where the id is outside [0, V).
 std::vector<torch::Tensor> softcap_sampled_logp_sm100(torch::Tensor z, torch::Tensor partials,
-                                                      torch::Tensor target) {
+                                                      torch::Tensor target,
+                                                      torch::optional<torch::Tensor> flag,
+                                                      int64_t flag_bit) {
   TORCH_CHECK(z.is_cuda() && z.dim() == 2 && z.scalar_type() == at::kBFloat16 && z.size(1) > 0 &&
                   z.stride(1) == 1,
               "z must be a row-major BF16 [N, V] CUDA tensor");
@@ -442,18 +507,36 @@ std::vector<torch::Tensor> softcap_sampled_logp_sm100(torch::Tensor z, torch::Te
                   partials.sizes() == at::IntArrayRef({tiles, 3, N}) &&
                   (N == 0 || partials.stride(2) == 1),
               "partials must be the FP32 [tiles, 3, N] tensor of softcap_sample_sm100");
-  TORCH_CHECK(N <= INT_MAX - 256, "too many rows");
-  const auto ids = narrow_targets(target, N, 0, V, z.device());
-  const auto own = torch::empty({tiles, 3, N}, partials.options());
+  TORCH_CHECK(!flag.has_value() || (flag->device() == z.device() && flag->numel() == 1 &&
+                                    flag->scalar_type() == at::kInt),
+              "flag must be one int32 on the device of z");
+  const int64_t smem = 2 * tiles * static_cast<int64_t>(sizeof(float));
+  TORCH_CHECK(N <= INT_MAX - 256 && smem <= kMaxStepSmem, "too many rows or vocabulary tiles");
+  check_targets(target, N, 0, V, z.device(), /*on_device=*/flag.has_value());
+  const auto ids = target.contiguous();
+  const auto logp = torch::empty({N}, partials.options()), lse = torch::empty_like(logp);
+  torch::Tensor status;
+  if (flag.has_value()) status = torch::empty({N}, flag->options());
   if (N > 0) {
-    sampled_partials_kernel<<<static_cast<unsigned>(N), kCopyThreads + 32, 0,
-                              at::cuda::getCurrentCUDAStream()>>>(
+    static std::atomic<uint64_t> configured{0};
+    const int dev = z.get_device();
+    if (dev >= 64 || !(configured.load() >> dev & 1)) {
+      C10_CUDA_CHECK(cudaFuncSetAttribute(sampled_logp_kernel,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                          static_cast<int>(kMaxStepSmem)));
+      if (dev < 64) configured.fetch_or(uint64_t(1) << dev);
+    }
+    sampled_logp_kernel<<<static_cast<unsigned>(N), 32 * kStepWarps, static_cast<size_t>(smem),
+                          at::cuda::getCurrentCUDAStream()>>>(
         static_cast<const uint16_t *>(z.data_ptr()), z.stride(0), partials.data_ptr<float>(),
-        partials.stride(0), partials.stride(1), ids.data_ptr<int>(), own.data_ptr<float>(),
-        static_cast<int>(N), static_cast<int>(V), static_cast<int>(tiles));
+        partials.stride(0), partials.stride(1), ids.data_ptr(), ids.scalar_type() == at::kLong,
+        static_cast<int>(V), static_cast<int>(tiles), logp.data_ptr<float>(),
+        lse.data_ptr<float>(), flag.has_value() ? flag->data_ptr<int>() : nullptr,
+        static_cast<int>(flag_bit), status.defined() ? status.data_ptr<int>() : nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
-  return merge_softcap_linear_logp_sm90(own.select(1, 0), own.select(1, 1), own.select(1, 2));
+  if (status.defined()) return {logp, lse, status};
+  return {logp, lse};
 }
 
 // out [N, Vt] = the BF16 projection hidden @ w_tile^T, the words save_projection caches.

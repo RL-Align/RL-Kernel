@@ -24,7 +24,14 @@ from dataclasses import dataclass
 import torch
 
 from rl_engine.backends.cuda.logprob.softcap_linear_logp import SoftcapSampleBuffers
-from rl_engine.contracts.operators.gated_attention import CHUNK_KV, HEAD_DIM, LOCAL_WINDOW, PAGE_SIZE
+from rl_engine.backends.extension import _C, sm100_build
+from rl_engine.contracts.operators.gated_attention import (
+    CHUNK_KV,
+    HEAD_DIM,
+    LOCAL_WINDOW,
+    MAX_CONTEXT,
+    PAGE_SIZE,
+)
 from rl_engine.models.muse_glimmer.paged import MuseStepKV, MuseStepLayout
 from rl_engine.models.muse_glimmer.workload import FULL_ATTENTION, SLIDING_ATTENTION
 
@@ -181,12 +188,14 @@ FLAG_SLOT_DUPLICATE = 2
 FLAG_PAGE_FULL = 4
 FLAG_PAGE_SLIDING = 8
 FLAG_SLOT_MISMATCH = 16
+FLAG_ROW_RANGE = 64  # (32: graphs.FLAG_TARGET)
 _FLAG_NAMES = {
     FLAG_SLOT_RANGE: "write slot outside the cache",
     FLAG_SLOT_DUPLICATE: "duplicate write slots",
     FLAG_PAGE_FULL: "full-attention page outside the cache",
     FLAG_PAGE_SLIDING: "sliding page outside the cache",
     FLAG_SLOT_MISMATCH: "out_cache_loc disagrees with req_to_token",
+    FLAG_ROW_RANGE: "request index or length outside req_to_token",
 }
 SLIDING_TABLE_PAGES = -(-(LOCAL_WINDOW - 1 + CHUNK_KV - 1 + 1) // PAGE_SIZE)  # 160: a decode row's rebased keys
 
@@ -282,8 +291,6 @@ class StrictDecodeGraph:
             raise RuntimeError("strict decode graph needs the scheduler's CPU seq_lens")
         ends = lens[:raw].to(torch.int64)
         lo, hi = int(ends.min()), int(ends.max())
-        from rl_engine.contracts.operators.gated_attention import MAX_CONTEXT
-
         if lo < 1:
             raise RuntimeError("strict decode graph: a decode row has no token")
         if hi > MAX_CONTEXT or hi > self.full_pages * PAGE_SIZE:
@@ -309,26 +316,9 @@ class StrictDecodeGraph:
         return raw
 
     # ------------------------------------------------------------------ device side, captured
-    def capture_step(self, bs: int):
-        """The step's layout and per-layer KV for a ``bs``-row graph, built on the device only."""
-        from rl_engine.ops.attention.gated_attention import _PagedInputs, _PagedStep
-        from rl_engine.contracts.operators.gated_attention import MAX_CONTEXT
-
-        from rl_engine.models.muse_glimmer.paged import MuseLayerKV
-
-        if not 1 <= bs <= self.max_bs:
-            raise RuntimeError(f"strict decode graph capture bs {bs} outside 1..{self.max_bs}")
-        positions = self.meta[0, :bs]
-        ends = self.meta[1, :bs]
-        seq32 = ends.to(torch.int32)
-        cu = self.cu[: bs + 1]
-        slots = self.slots[:bs]
-        req = self.req[:bs]
-        layout = MuseStepLayout(
-            cu_seqlens=cu, positions=positions, seq_lens=seq32, max_seqlen=1,
-            q_lens=(1,) * bs, starts=(0,) * bs,
-        )
-        flag = self.flag
+    def _tables(self, slots, req, positions, ends) -> dict:
+        """Per kind (block table, key count, key origin or ``None``), int32; sets the error flags."""
+        flag, bs = self.flag, int(slots.shape[0])
         bad = (slots >= self.capacity) | (slots < -1)
         flag.bitwise_or_(bad.any().to(torch.int32).view(1) * FLAG_SLOT_RANGE)
         if bs > 1:
@@ -339,7 +329,7 @@ class StrictDecodeGraph:
             written = self.req_to_token[req, positions].to(torch.int64)
             mismatch = (written != slots) & (slots >= 0)
             flag.bitwise_or_(mismatch.any().to(torch.int32).view(1) * FLAG_SLOT_MISMATCH)
-        handles = {}
+        out = {FULL_ATTENTION: (None, ends.to(torch.int32), None)}
         for kind in self.kinds:
             local = kind == SLIDING_ATTENTION
             origin = self.meta[2, :bs] if local else torch.zeros_like(ends)
@@ -351,16 +341,51 @@ class StrictDecodeGraph:
             bit = FLAG_PAGE_SLIDING if local else FLAG_PAGE_FULL
             flag.bitwise_or_(outside.any().to(torch.int32).view(1) * bit)
             table = pages.to(torch.int32)
-            width = int(table.shape[1]) * PAGE_SIZE
             if local:
                 lengths = (ends - origin).clamp(-1, MAX_CONTEXT + 1).to(torch.int32)
+                out[kind] = (table, lengths, origin.to(torch.int32))
             else:
-                lengths = seq32
+                out[kind] = (table, out[kind][1], None)
+        return out
+
+    def _tables_sm100(self, slots, req, positions, ends) -> dict:
+        """:meth:`_tables` as one kernel. It also flags a request row or length outside
+        ``req_to_token``, where PyTorch's indexing would stop the device."""
+        pages = {kind: int(self.cols[kind].shape[0]) if kind in self.kinds else 0 for kind in self.cols}
+        seq, lengths, origin, full, sliding = _C.muse_decode_tables_sm100(
+            self.meta, slots, req, self.req_to_token, self.flag, self.capacity,
+            pages[FULL_ATTENTION], pages[SLIDING_ATTENTION], MAX_CONTEXT, self.check_slots,
+        )
+        return {FULL_ATTENTION: (full, seq, None), SLIDING_ATTENTION: (sliding, lengths, origin)}
+
+    def capture_step(self, bs: int):
+        """The step's layout and per-layer KV for a ``bs``-row graph, built on the device only."""
+        from rl_engine.ops.attention.gated_attention import _PagedInputs, _PagedStep
+        from rl_engine.models.muse_glimmer.paged import MuseLayerKV
+
+        if not 1 <= bs <= self.max_bs:
+            raise RuntimeError(f"strict decode graph capture bs {bs} outside 1..{self.max_bs}")
+        positions = self.meta[0, :bs]
+        ends = self.meta[1, :bs]
+        cu = self.cu[: bs + 1]
+        slots = self.slots[:bs]
+        req = self.req[:bs]
+        tables = (self._tables_sm100 if sm100_build() else self._tables)(slots, req, positions, ends)
+        seq32 = tables[FULL_ATTENTION][1]
+        layout = MuseStepLayout(
+            cu_seqlens=cu, positions=positions, seq_lens=seq32, max_seqlen=1,
+            q_lens=(1,) * bs, starts=(0,) * bs,
+        )
+        handles = {}
+        for kind in self.kinds:
+            local = kind == SLIDING_ATTENTION
+            table, lengths, origin = tables[kind]
+            width = int(table.shape[1]) * PAGE_SIZE
             inputs = _PagedInputs(
                 cu, table, lengths, 1, list(range(bs + 1)), [width] * bs, width,
                 self.num_pages, "cuda", local,
             )
-            handles[kind] = (_PagedStep(inputs), table, origin.to(torch.int32) if local else None)
+            handles[kind] = (_PagedStep(inputs), table, origin)
         layer_kv = []
         for i, kind in enumerate(self.layer_types):
             step, table, origin = handles[kind]
