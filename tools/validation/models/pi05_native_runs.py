@@ -390,10 +390,6 @@ def relative_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
     return ((actual - reference).norm() / reference.norm()).item()
 
 
-def bits_differ(actual: torch.Tensor, expected: torch.Tensor) -> bool:
-    return not bits_equal(actual, expected)
-
-
 def compare_operators(models: Mapping[str, Any], name: str, step: int) -> dict[str, dict]:
     """Every operator of this arm on the inputs that it has in RLinf, for one prediction.
 
@@ -410,7 +406,7 @@ def compare_operators(models: Mapping[str, Any], name: str, step: int) -> dict[s
         """Returns the recorded value, so that the next operator starts from it."""
         expected = values[operator].popleft().cuda()
         rounded = actual.to(expected.dtype)
-        errors[operator].append((bits_differ(rounded, expected), relative_l2(rounded, expected)))
+        errors[operator].append((not bits_equal(rounded, expected), relative_l2(rounded, expected)))
         return expected.to(actual.dtype)
 
     for arm, tap in (("rlinf", store), (name, compare)):
@@ -445,7 +441,7 @@ def compare_runs(
     log_ratio = trainer["log_probs"] - rollout["log_probs"]
     pairs = zip(rollout["velocity"], trainer["velocity"])
     result = {
-        "different_velocities": sum(bits_differ(*pair) for pair in pairs),
+        "different_velocities": sum(not bits_equal(*pair) for pair in pairs),
         "velocity_relative_l2": relative_l2(rollout["velocity"], trainer["velocity"]),
         "logprob_gap": log_ratio.abs().mean().item(),
         "joint_logprob_gap_max": log_ratio.sum((1, 2)).abs().max().item(),
@@ -495,7 +491,7 @@ def repeat_gradients(model: rl.Pi0RL, chains: torch.Tensor) -> dict[str, float]:
         train_step(model, chains)
         gradients.append([x.grad.cpu() for x in model.parameters() if x.grad is not None])
     model.zero_grad()
-    changed = [pair for pair in zip(*gradients) if bits_differ(*pair)]
+    changed = [pair for pair in zip(*gradients) if not bits_equal(*pair)]
     return {
         "tensors": len(gradients[0]),
         "different": len(changed),
