@@ -26,6 +26,7 @@
       "width": 1152,
       "depth": 27,
       "mlp_dim": 4304,
+      "num_heads": 16,
       "patch_size": 14,
       "num_patches": 256
     },

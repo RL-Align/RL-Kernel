@@ -158,7 +158,7 @@ def verify_snapshot(root: Path) -> None:
             raise ValueError(f"{path}: SHA-256 {sha256}, pinned {pin['sha256']}")
 
 
-def convert_weights(weights: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def rlinf_weights(weights: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """The weights as RLinf's loader leaves them: FP32 inside the towers passes through BF16."""
     return {
         name: x.bfloat16().to(x.dtype) if name.startswith(TOWERS) else x
@@ -175,13 +175,13 @@ def make_value_head() -> dict[str, torch.Tensor]:
     generator = torch.Generator().manual_seed(RELEASE["value_head"]["seed"])
     widths = RELEASE["value_head"]["widths"]
     weights = {}
-    for index, (width, out_width) in enumerate(zip(widths, widths[1:])):
-        std = 0.02 if out_width == 1 else (2 / out_width) ** 0.5
-        weight = torch.empty(out_width, width, dtype=torch.float64)
+    for index, (width, output_width) in enumerate(zip(widths, widths[1:])):
+        std = 0.02 if output_width == 1 else (2 / output_width) ** 0.5
+        weight = torch.empty(output_width, width, dtype=torch.float64)
         # RLinf has a ReLU after every layer but the last.
         name = f"value_head.mlp.{2 * index}"
         weights[f"{name}.weight"] = weight.normal_(0, std, generator=generator).float()
-        weights[f"{name}.bias"] = torch.zeros(out_width)
+        weights[f"{name}.bias"] = torch.zeros(output_width, dtype=torch.float32)
     return weights
 
 
