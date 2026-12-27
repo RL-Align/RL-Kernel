@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -28,7 +29,7 @@ from rl_engine.models.pi05.checkpoint_identity import (
 
 pytestmark = pytest.mark.unit
 DTYPES = {"F32": torch.float32, "BF16": torch.bfloat16}
-SMALL = {
+SMALL: dict[str, Any] = {
     "vision": {"width": 2, "depth": 2, "mlp_dim": 3, "patch_size": 4, "num_patches": 5},
     "prefix": {
         "width": 6,
