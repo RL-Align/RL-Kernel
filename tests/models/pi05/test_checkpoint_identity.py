@@ -68,8 +68,8 @@ def test_release_pins():
 
 
 def test_tensor_pins():
-    """The digest is that of the header of the pinned file with the names that the converter of
-    RLinf and ``resolve_parameter_name`` of vLLM-Omni give for it."""
+    """The digest is that of the names, shapes and dtypes in the header of the pinned file, with the
+    names that the converter of RLinf and ``resolve_parameter_name`` of vLLM-Omni give for it."""
     pins = tensor_pins(RELEASE["config"])
     assert json_digest(pins) == "73b4169c646f10d983c5d4d04087095c8a3f750d5fb03c2628c21de0d4bd5e50"
     assert len({pin.omni_name for pin in pins.values()}) == len(pins)
