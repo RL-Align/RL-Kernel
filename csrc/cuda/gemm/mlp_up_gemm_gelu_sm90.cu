@@ -84,7 +84,7 @@
 
 using nv_bf16 = __nv_bfloat16;
 
-namespace sm90 {
+namespace mlp_up_sm90 {
 
 using nv_bf16 = __nv_bfloat16;
 
@@ -652,7 +652,7 @@ void check_sm90_contiguous(const torch::Tensor& a, const torch::Tensor& b) {
                 "mlp_up_gemm_gelu_sm90: operands must be contiguous");
 }
 
-}  // namespace sm90
+}  // namespace mlp_up_sm90
 
 std::vector<torch::Tensor> mlp_up_gemm_gelu_cuda_forward_sm90(
     torch::Tensor x, torch::Tensor weight, std::optional<torch::Tensor> bias, bool emit_pre) {
@@ -674,13 +674,13 @@ std::vector<torch::Tensor> mlp_up_gemm_gelu_cuda_forward_sm90(
     if (out.numel() == 0) {
         return {out, pre};
     }
-    TORCH_CHECK(sm90::sm90_device_ok(),
+    TORCH_CHECK(mlp_up_sm90::sm90_device_ok(),
                 "mlp_up_gemm_gelu_sm90 requires a compute capability 9.0 (Hopper) device");
-    sm90::ensure_cuda_context(x.device());
+    mlp_up_sm90::ensure_cuda_context(x.device());
     const auto* a = reinterpret_cast<const nv_bf16*>(x.data_ptr<at::BFloat16>());
     const auto* b = reinterpret_cast<const nv_bf16*>(weight.data_ptr<at::BFloat16>());
-    sm90::check_sm90_contiguous(x, weight);
-    sm90::check_sm90_operands(a, b, K, N);
+    mlp_up_sm90::check_sm90_contiguous(x, weight);
+    mlp_up_sm90::check_sm90_operands(a, b, K, N);
     const float* bias_ptr = nullptr;
     torch::Tensor bias_f;
     if (bias.has_value()) {
@@ -697,21 +697,21 @@ std::vector<torch::Tensor> mlp_up_gemm_gelu_cuda_forward_sm90(
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     if (bias_ptr != nullptr) {
         if (emit_pre) {
-            sm90::launch_wgmma<false, false, true, true, true, sm90::GeoFwd>(a, b, bias_ptr, o,
+            mlp_up_sm90::launch_wgmma<false, false, true, true, true, mlp_up_sm90::GeoFwd>(a, b, bias_ptr, o,
                                                                             pre_ptr, M, Nn, Kk,
                                                                             stream);
         } else {
-            sm90::launch_wgmma<false, false, true, true, false, sm90::GeoFwd>(a, b, bias_ptr, o,
+            mlp_up_sm90::launch_wgmma<false, false, true, true, false, mlp_up_sm90::GeoFwd>(a, b, bias_ptr, o,
                                                                              pre_ptr, M, Nn, Kk,
                                                                              stream);
         }
     } else {
         if (emit_pre) {
-            sm90::launch_wgmma<false, false, false, true, true, sm90::GeoFwd>(a, b, bias_ptr, o,
+            mlp_up_sm90::launch_wgmma<false, false, false, true, true, mlp_up_sm90::GeoFwd>(a, b, bias_ptr, o,
                                                                              pre_ptr, M, Nn, Kk,
                                                                              stream);
         } else {
-            sm90::launch_wgmma<false, false, false, true, false, sm90::GeoFwd>(a, b, bias_ptr, o,
+            mlp_up_sm90::launch_wgmma<false, false, false, true, false, mlp_up_sm90::GeoFwd>(a, b, bias_ptr, o,
                                                                               pre_ptr, M, Nn, Kk,
                                                                               stream);
         }
@@ -733,15 +733,15 @@ torch::Tensor mlp_up_gemm_gelu_cuda_dx_sm90(torch::Tensor g, torch::Tensor weigh
     if (out.numel() == 0) {
         return out;
     }
-    TORCH_CHECK(sm90::sm90_device_ok(),
+    TORCH_CHECK(mlp_up_sm90::sm90_device_ok(),
                 "mlp_up_gemm_gelu_sm90 requires a compute capability 9.0 (Hopper) device");
-    sm90::ensure_cuda_context(g.device());
+    mlp_up_sm90::ensure_cuda_context(g.device());
     // dx is A = g [S, Ng] K-major over the reduction Ng, B = w [Ng, Kw] MN-major.
     const auto* a = reinterpret_cast<const nv_bf16*>(g.data_ptr<at::BFloat16>());
     const auto* b = reinterpret_cast<const nv_bf16*>(weight.data_ptr<at::BFloat16>());
-    sm90::check_sm90_contiguous(g, weight);
-    sm90::check_sm90_operands(a, b, Ng, Kw);
-    sm90::launch_wgmma<false, true, false>(a, b, nullptr,
+    mlp_up_sm90::check_sm90_contiguous(g, weight);
+    mlp_up_sm90::check_sm90_operands(a, b, Ng, Kw);
+    mlp_up_sm90::launch_wgmma<false, true, false>(a, b, nullptr,
                                            reinterpret_cast<nv_bf16*>(out.data_ptr<at::BFloat16>()),
                                            nullptr, static_cast<int>(S), static_cast<int>(Kw),
                                            static_cast<int>(Ng), at::cuda::getCurrentCUDAStream());
@@ -768,15 +768,15 @@ torch::Tensor mlp_up_gemm_gelu_cuda_dw_sm90(torch::Tensor g, torch::Tensor x) {
         out.zero_();
         return out;
     }
-    TORCH_CHECK(sm90::sm90_device_ok(),
+    TORCH_CHECK(mlp_up_sm90::sm90_device_ok(),
                 "mlp_up_gemm_gelu_sm90 requires a compute capability 9.0 (Hopper) device");
-    sm90::ensure_cuda_context(g.device());
+    mlp_up_sm90::ensure_cuda_context(g.device());
     // dW is A = g [S, Ng] MN-major, B = x [S, Kx] MN-major, reduction S.
     const auto* a = reinterpret_cast<const nv_bf16*>(g.data_ptr<at::BFloat16>());
     const auto* b = reinterpret_cast<const nv_bf16*>(x.data_ptr<at::BFloat16>());
-    sm90::check_sm90_contiguous(g, x);
-    sm90::check_sm90_operands(a, b, Kx, Ng);
-    sm90::launch_wgmma<true, true, false>(a, b, nullptr,
+    mlp_up_sm90::check_sm90_contiguous(g, x);
+    mlp_up_sm90::check_sm90_operands(a, b, Kx, Ng);
+    mlp_up_sm90::launch_wgmma<true, true, false>(a, b, nullptr,
                                           reinterpret_cast<nv_bf16*>(out.data_ptr<at::BFloat16>()),
                                           nullptr, static_cast<int>(Ng), static_cast<int>(Kx),
                                           static_cast<int>(S), at::cuda::getCurrentCUDAStream());
