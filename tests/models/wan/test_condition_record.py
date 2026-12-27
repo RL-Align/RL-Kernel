@@ -214,6 +214,7 @@ def test_load_rejects_another_file(record, tmp_path):
     with pytest.raises(ValueError, match="schema"):
         WanTrajectory.load(path)
     payload = torch.load(path, weights_only=True)
+    assert payload["schema"] == "wan-vace-trajectory-v1"
     names = {item.name for item in fields(WanTrajectory)}
     wan = WanTrajectory(**{name: v for name, v in payload.items() if name in names})
     wan.save(path)
@@ -453,6 +454,7 @@ def rounded(record):
         (lambda r: {"all_timesteps": r.all_timesteps.float()}, "all_timesteps"),
         (lambda r: {"model_timesteps": r.all_timesteps}, "model_timesteps"),
         (lambda r: {"sigma": edit(r.sigma, (1, 2), 0.97)}, "sigma_table"),
+        (lambda r: {"sigma": torch.nextafter(r.sigma, torch.zeros(()))}, "sigma_table"),
         (lambda r: {"sigma_next": r.sigma}, "sigma_table"),
         (lambda r: {"sigma_next": edit(r.sigma_next, (1, 0), 0.98)}, "sigma_table"),
         (lambda r: {"sigma": r.sigma.double()}, "sigma must be FP32"),
@@ -652,7 +654,7 @@ def test_missing_evidence_is_a_mismatch(record):
 
 
 def test_other_dtype_is_a_mismatch(record):
-    """0.7 in BF16 and the same value stored as FP32 act differently in the product."""
+    """The dtype is part of the record, even if the values are equal."""
     changed = replace(record, hint_scales=record.hint_scales.float())
     assert compare_trajectories(record, changed) == TrajectoryMismatch("hint_scales")
 

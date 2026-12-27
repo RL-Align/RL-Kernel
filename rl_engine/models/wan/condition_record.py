@@ -114,9 +114,10 @@ class VaceTrajectory(WanTrajectory):
 
     - ``run_id`` names the run that made the record. It is stored, not compared.
     - ``control_blocks`` are the main blocks that take a hint, ``vace_layers`` of the checkpoint.
-      ``hint_scales`` ``[L]`` has one scale for each, in the dtype in which it is multiplied: BF16
-      or FP32. Multiply by a 0-dim value from ``unbind()`` or an index: a slice ``[:1]`` of an FP32
-      tensor promotes a BF16 hint to FP32.
+      ``hint_scales`` ``[L]`` has one scale for each, BF16 or FP32: 0.7 is another number in BF16.
+      Multiply by the Python numbers of ``hint_scales.tolist()``, which keep the stored value and
+      the dtype of the hint. A 0-dim FP32 tensor on the GPU is rounded to the BF16 of the hint
+      first, and a slice ``[:1]`` of an FP32 tensor promotes the hint to FP32.
     - ``condition_latents`` is BF16 ``[B, 96, F, H, W]``: 16 channels of kept content, 16 of content
       to change, 64 of mask. The first ``reference_frames`` latent frames are reference images.
       ``condition_kind`` is ``"default"`` without them and ``"reference_images"`` with them.
