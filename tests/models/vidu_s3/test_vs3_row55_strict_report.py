@@ -96,7 +96,7 @@ def test_operator_split_puts_the_largest_slowdown_first():
         run_report("strict", 0.13, operator_ms={"norm": 35.0, "mlp": 45.0}),
     )
     rows = build(prof=prof)["operator_split_ms"]
-    # 150 and 195 ms per call: 100 and 115 ms are left outside the call sites
+    # mean 150 and 195 ms per call: 100 and 115 ms are left outside the call sites
     assert [r["family"] for r in rows] == ["norm", "outside the call sites", "mlp"]
     assert [r["delta_ms"] for r in rows] == pytest.approx([25.0, 15.0, 5.0])
     assert sum(r["strict_ms"] for r in rows) == pytest.approx(195.0)

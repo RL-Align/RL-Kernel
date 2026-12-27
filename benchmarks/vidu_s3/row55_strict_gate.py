@@ -33,7 +33,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from statistics import median
+from statistics import mean, median
 from typing import Any
 
 HERE = Path(__file__).resolve()
@@ -92,7 +92,7 @@ def operator_split(native: dict[str, Any], strict: dict[str, Any]) -> list[dict[
         {"family": f, "native_ms": n.get(f, 0.0), "strict_ms": s.get(f, 0.0)}
         for f in sorted(set(n) | set(s))
     ]
-    totals = [1e3 * median(series([r], "backbone")) for r in (native, strict)]
+    totals = [1e3 * mean(series([r], "backbone")) for r in (native, strict)]
     rows.append(
         {
             "family": "outside the call sites",
@@ -158,6 +158,7 @@ def build_report(
         bound=max_rel_l2,
     )
 
+    arms_bf16 = ("native", "strict")
     arms = {"released": released, "native": native, "strict": strict}
     lat = {role: latency(arms, role) for role in ("backbone", "refiner", "decode")}
     base, ours = lat["backbone"]["native"], lat["backbone"]["strict"]
@@ -194,6 +195,11 @@ def build_report(
         "latency_steady_seconds": lat,
         "performance": performance,
         "operator_split_ms": operator_split(*profile) if profile else None,
+        "profile_run_p50": (
+            dict(zip(arms_bf16, (median(series([r], "backbone")) for r in profile)))
+            if profile
+            else None
+        ),
         "first_ledger_divergence": first_divergence,
         "not_covered": [
             "reward curves (reward models stay outside RL-Kernel, row 43)",

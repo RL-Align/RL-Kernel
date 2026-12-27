@@ -342,4 +342,18 @@ def test_merging_takes_the_worst_rank_and_the_steady_calls():
     merged = sa.merge_distances(ranks)
     assert merged["families"]["norm"]["max_abs"] == pytest.approx(0.6)
     assert merged["families"]["norm"]["calls"] == 8 and len(merged["per_engine_call"]) == 4
-    assert sa.merge_operator_ms(ranks, warmup=2)["norm"] == pytest.approx(0.5)
+    # mean of 0.1 * (2, 3) and 0.2 * (2, 3): the warm-up calls are left out
+    assert sa.merge_operator_ms(ranks, warmup=2)["norm"] == pytest.approx(0.375)
+
+
+def test_shadow_sees_a_single_bit():
+    arm = sa.Arm(mode="shadow")
+
+    def off_by_one_bit(v):
+        out = v.clone()
+        out.view(torch.int16)[3, 7] += 1
+        return out
+
+    arm.site("linear", lambda v: v, off_by_one_bit)(x())
+    row = arm.report()["distances"][0]
+    assert row["max_abs"] > 0 and row["min_equal_fraction"] == 1 - 1 / x().numel()

@@ -562,17 +562,16 @@ def merge_distances(ranks: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def merge_operator_ms(ranks: list[dict[str, Any]], warmup: int) -> dict[str, float]:
-    """Median over the steady backbone calls of the slowest rank's time per family."""
-    import statistics
+    """Mean over ranks and steady backbone calls, so the families add up to the chunk time.
 
-    per_call: dict[int, dict[str, float]] = {}
-    for r in ranks:
-        for row in r["operator_ms"]:
-            if row["role"] != "backbone" or row["index"] < warmup:
-                continue
-            slot = per_call.setdefault(row["index"], {})
-            for family, value in row.items():
-                if family not in ("role", "index"):
-                    slot[family] = max(slot.get(family, 0.0), value)
-    names = sorted({f for slot in per_call.values() for f in slot})
-    return {f: statistics.median([s.get(f, 0.0) for s in per_call.values()]) for f in names}
+    (Taking the slowest rank per family does not: a rank that is late in one family makes the
+    others wait in ``comm``, and both would be counted.)
+    """
+    rows = [
+        row
+        for r in ranks
+        for row in r["operator_ms"]
+        if row["role"] == "backbone" and row["index"] >= warmup
+    ]
+    names = sorted({f for row in rows for f in row} - {"role", "index"})
+    return {f: sum(row.get(f, 0.0) for row in rows) / len(rows) for f in names}
