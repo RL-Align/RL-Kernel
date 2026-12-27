@@ -17,7 +17,7 @@ from collections.abc import Iterable
 from importlib import import_module
 from importlib.metadata import distribution
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import torch
@@ -47,6 +47,13 @@ def check_environment() -> dict[str, None]:
 
 def _sha256(path: Path):
     return hashlib.sha256(path.read_bytes())
+
+
+def source_records(name: str) -> list[dict[str, Any]]:
+    """What ``check_source`` returns for the pinned program: as a checkout or as a package."""
+    pin = SOURCES[name]
+    kinds = [kind for kind in ("revision", "version") if kind in pin]
+    return [{kind: pin[kind], "clean": True, "files": pin["files"]} for kind in kinds]
 
 
 def check_source(name: str, root: Path | None = None) -> dict[str, Any]:
@@ -88,6 +95,20 @@ def check_source(name: str, root: Path | None = None) -> dict[str, Any]:
     return {kind: found, "clean": True, "files": pin["files"]}
 
 
+def import_checked(root: Path, names: Iterable[str]) -> list[ModuleType]:
+    """Import modules of a checkout, and leave it clean for the check of the next process."""
+    before, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    sys.path.insert(0, str(root))
+    try:
+        modules = [import_module(name) for name in names]
+    finally:
+        sys.dont_write_bytecode = before
+    for module in modules:
+        if not Path(module.__file__ or "").resolve().is_relative_to(root.resolve()):
+            raise ValueError(f"{module.__file__} is not in the checked source {root}")
+    return modules
+
+
 def load_recipe(root: Path, model: Path) -> SimpleNamespace:
     """Build the pipeline as ``train_wan2_1_vace.py`` does before it adds LoRA.
 
@@ -95,15 +116,11 @@ def load_recipe(root: Path, model: Path) -> SimpleNamespace:
     which opens autocast around each call and returns FP32.
     """
     sources = {"identity-grpo": check_source("identity-grpo", root)}
-    sources["diffusers"] = check_source("diffusers==0.35.0")
-    sys.path.insert(0, str(root))
-    sampler, text = (
-        import_module(f"flow_grpo.diffusers_patch.{module}")
-        for module in ("wan_vace_pipeline_with_logprob", "wan_prompt_embedding")
+    sources["diffusers==0.35.0"] = check_source("diffusers==0.35.0")
+    patch = "flow_grpo.diffusers_patch"
+    sampler, text = import_checked(
+        root, [f"{patch}.wan_vace_pipeline_with_logprob", f"{patch}.wan_prompt_embedding"]
     )
-    for module in (sampler, text):
-        if not Path(module.__file__ or "").resolve().is_relative_to(root.resolve()):
-            raise ValueError(f"{module.__file__} is not in the checked source {root}")
 
     from accelerate import Accelerator
     from diffusers import WanVACEPipeline

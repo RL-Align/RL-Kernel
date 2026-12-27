@@ -3,10 +3,12 @@
 
 import base64
 import copy
+import functools
 import hashlib
 import importlib
 import json
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -94,15 +96,17 @@ def make_job():
     return runs, conditions
 
 
+def run_git(root, *command):
+    identity = ("-c", "user.name=t", "-c", "user.email=t@t")
+    return subprocess.check_output(["git", "-C", str(root), *identity, *command], text=True)
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def test_modified_checkout_is_refused(tmp_path, monkeypatch):
-    def git(*command):
-        identity = ("-c", "user.name=t", "-c", "user.email=t@t")
-        return subprocess.check_output(["git", "-C", str(tmp_path), *identity, *command], text=True)
-
+    git = functools.partial(run_git, tmp_path)
     source = tmp_path / "pipeline.py"
     source.write_text("a = 1\n")
     git("init", "-q")
@@ -116,7 +120,7 @@ def test_modified_checkout_is_refused(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="changed files"):
         common.check_source("program", tmp_path)
     git("commit", "-qam", "change")
-    with pytest.raises(ValueError, match="pinned"):
+    with pytest.raises(ValueError, match=f"revision [0-9a-f]{{40}}, pinned {pin['revision']}"):
         common.check_source("program", tmp_path)
     pin["revision"] = git("rev-parse", "HEAD").strip()
     with pytest.raises(ValueError, match="pipeline.py differs"):
@@ -125,6 +129,41 @@ def test_modified_checkout_is_refused(tmp_path, monkeypatch):
     common.check_source("program", tmp_path)
     (tmp_path / "shadow.py").touch()
     with pytest.raises(ValueError, match="changed files"):
+        common.check_source("program", tmp_path)
+
+
+def test_import_leaves_the_checkout_clean(tmp_path, monkeypatch):
+    """Two runs use one checkout: the first import must not make the second check fail."""
+    git = functools.partial(run_git, tmp_path)
+    package = tmp_path / "vacecheckout"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "sampler.py").write_text("a = 1\n")
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "pin")
+    pin = {"revision": git("rev-parse", "HEAD").strip(), "files": {}}
+    monkeypatch.setitem(common.SOURCES, "program", pin)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+
+    common.check_source("program", tmp_path)
+    (sampler,) = common.import_checked(tmp_path, ["vacecheckout.sampler"])
+    assert sampler.a == 1 and sys.dont_write_bytecode is False
+    common.check_source("program", tmp_path)
+    with pytest.raises(ModuleNotFoundError):
+        common.import_checked(tmp_path, ["vacecheckout.missing"])
+    assert sys.dont_write_bytecode is False
+    with pytest.raises(ValueError, match="not in the checked source"):
+        common.import_checked(tmp_path, ["json"])
+
+    # A plain import does write there, and that stays refused.
+    for name in ("vacecheckout.sampler", "vacecheckout"):
+        del sys.modules[name]
+    importlib.import_module("vacecheckout.sampler")
+    with pytest.raises(ValueError, match="changed files.*__pycache__"):
         common.check_source("program", tmp_path)
 
 
