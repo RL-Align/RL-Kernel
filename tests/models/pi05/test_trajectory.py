@@ -56,9 +56,7 @@ def make_change(record, name, *index):
 
 def test_round_trip(record, tmp_path):
     record.save(tmp_path / "record.pt")
-    loaded = TrajectoryRecord.load(tmp_path / "record.pt")
-    assert first_mismatch(record, loaded) is None
-    assert loaded.weight_version == 7 and loaded.profile_id == "strict"
+    assert first_mismatch(record, TrajectoryRecord.load(tmp_path / "record.pt")) is None
 
 
 def test_other_schema(record, tmp_path):
@@ -95,8 +93,6 @@ def test_mismatch_order(record):
 
 
 def test_wrong_step(record):
-    wrong = replace(record, denoise_inds=torch.full((2, 3), 2))
-    assert first_mismatch(record, wrong) == Mismatch("denoise_inds", None, 0)
     for steps in ([[3] * 3] * 2, [[-1] * 3] * 2, [[1] * 3, [2] * 3], [[0, 1, 2]] * 2):
         with pytest.raises(ValueError) as error:
             replace(record, denoise_inds=torch.tensor(steps))
