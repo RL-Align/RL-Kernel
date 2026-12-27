@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Devices and attention stand-ins of the LongCat-Video-Avatar 1.6 model tests."""
+"""Devices, attention stand-ins and shared setup of the LongCat-Video-Avatar 1.6 model tests."""
 
 import contextlib
 import functools
@@ -22,6 +22,17 @@ from rl_engine.validation.models.longcat_video_avatar.strict_profile import (
     StrictProfileError,
     current_profile_id,
 )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _discard_first_cos_and_sin():
+    """On the CPU, the first vector-math call of a process with several threads can be partly wrong.
+
+    It was seen for ``cos`` (off by 1.5e-4) with PyTorch 2.7.1 and 2.13 and for ``sqrt`` with 2.7.1,
+    and only in some processes, so a test cannot prove that this call is needed.
+    """
+    x = torch.ones(1 << 20)
+    x.cos(), x.sin()
 
 
 @pytest.fixture
