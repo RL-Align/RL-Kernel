@@ -155,13 +155,13 @@ def training(reports: dict[str, Any], loss: str, out: str) -> None:
     plt.close(fig)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("report")
     ap.add_argument("--out", required=True)
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     with open(a.report, encoding="utf-8") as f:
         rep = json.load(f)
     models = [rep["models"][m] for m in MODELS if m in rep["models"]]

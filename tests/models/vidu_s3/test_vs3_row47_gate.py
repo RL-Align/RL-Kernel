@@ -187,3 +187,29 @@ def test_training_gates(name, breakage):
     G.check_training(checks, "avatar-mini", t)
     got = {c["name"].split(".")[1] for c in checks.rows if not c["pass"]}
     assert got == ({name} if name else set())
+
+
+def test_charts_are_drawn_from_a_report(tmp_path):
+    pytest.importorskip("matplotlib")
+    from benchmarks.vidu_s3 import plot_row47_quant as plot
+
+    private = tmp_path / "private"
+    for seed in (42, 43):
+        (private / f"a-s{seed}").mkdir(parents=True)
+        latents = {"bf16.free": [torch.full((2,), float(seed))] * CHUNKS}
+        torch.save(latents, private / f"a-s{seed}" / "latents.pt")
+    arm = {
+        "gradient": [{"loss": "flow", "cosine": c} for c in (0.5, 0.9)],
+        "update": {f"flow/{o}/{k}": {"cosine": 0.8} for o in (0, 1) for k in (1, 9)},
+    }
+    report = {
+        "models": {"avatar-mini": G.report_run(ranks(), tmp_path)},
+        "training": {
+            "avatar-mini": {"arms": dict.fromkeys(("strict", "quant", "seed", "noise"), arm)}
+        },
+    }
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(report))
+    assert plot.main([str(path), "--out", str(tmp_path / "charts")]) == 0
+    names = {p.name for p in (tmp_path / "charts").iterdir()}
+    assert names == {"drift.png", "one_chunk.png", "layers.png", "training.png"}
