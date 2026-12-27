@@ -617,6 +617,97 @@ def _ref_linear_base64(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return _bf16_ste(x @ weight.t())
 
 
+def _anchor_stage_reference(
+    candidate_stage: torch.Tensor, reference_stage: torch.Tensor
+) -> torch.Tensor:
+    """Return a reference tensor whose forward value is the candidate stage output.
+
+    The candidate stage is stored in BF16; cast it to the reference dtype for the
+    forward value.  ``reference_stage - reference_stage.detach()`` is zero in the
+    forward and has identity backward, so the reference's own autograd/analytic
+    gradient still flows through this replacement unchanged.
+    """
+    candidate_value = candidate_stage.detach().to(torch.bfloat16).to(reference_stage.dtype)
+    return candidate_value + (reference_stage - reference_stage.detach())
+
+
+def _assert_stage_forward_accuracy(
+    stage: str,
+    candidate: torch.Tensor,
+    reference: torch.Tensor,
+    *,
+    context: str,
+    op_class: str,
+) -> dict[str, Any]:
+    report = _accuracy(
+        candidate.detach().cpu(),
+        reference.detach().cpu(),
+        judgment="forward_accuracy",
+        op_class=op_class,
+    )
+    if not report["passed"]:
+        cand = candidate.detach().to(torch.float64).cpu()
+        ref = reference.detach().to(torch.float64).cpu()
+        detail = (
+            f"context={context!r} stage={stage!r} judgment='forward_accuracy' "
+            f"op_class={op_class!r} max_abs={report['max_abs']!r} "
+            f"max_rel={report['max_rel']!r} atol={report['atol']!r} "
+            f"rtol={report['rtol']!r}"
+        )
+        if tuple(cand.shape) == tuple(ref.shape) and cand.numel() > 0:
+            diff = (cand - ref).abs()
+            flat_index = int(diff.reshape(-1).argmax().item())
+            coord: list[int] = []
+            remaining = flat_index
+            for size in reversed(cand.shape):
+                coord.append(remaining % int(size))
+                remaining //= int(size)
+            coord_tuple = tuple(reversed(coord))
+            cand_value = float(cand.reshape(-1)[flat_index].item())
+            ref_value = float(ref.reshape(-1)[flat_index].item())
+            abs_error = float(diff.reshape(-1)[flat_index].item())
+            threshold = float(report["atol"]) + float(report["rtol"]) * abs(ref_value)
+            detail += (
+                f" worst_index={coord_tuple} candidate={cand_value!r} "
+                f"reference={ref_value!r} abs_error={abs_error!r} "
+                f"threshold={threshold!r}"
+            )
+        else:
+            detail += (
+                f" candidate_shape={tuple(candidate.shape)} "
+                f"reference_shape={tuple(reference.shape)}"
+            )
+        raise AssertionError(f"{detail}")
+
+    return report
+
+
+def _apply_stage_anchor(
+    stage: str,
+    candidate_stages: dict[str, torch.Tensor] | None,
+    reference_stage: torch.Tensor,
+    *,
+    op_class: str,
+    context: str,
+    stage_reports: dict[str, dict[str, Any]] | None,
+) -> torch.Tensor:
+    if candidate_stages is None:
+        return reference_stage
+    if stage not in candidate_stages:
+        raise AssertionError(f"{context}: missing candidate stage {stage!r} for anchoring")
+    candidate = candidate_stages[stage]
+    report = _assert_stage_forward_accuracy(
+        stage,
+        candidate,
+        reference_stage,
+        context=context,
+        op_class=op_class,
+    )
+    if stage_reports is not None:
+        stage_reports[stage] = report
+    return _anchor_stage_reference(candidate, reference_stage)
+
+
 def _lora_params(
     out_features: int,
     in_features: int,
@@ -2676,10 +2767,21 @@ def _run_dense_chain(
         down = _staged_lora(mid, params["down_base"], params["down_a"], params["down_b"])
         out = glm54_residual_add(hidden_bias, down, spec=spec)
         x2 = glm54_rms_norm(out, w_out_leaf, spec=spec)
+        stages = {
+            "hidden_bias": hidden_bias.detach(),
+            "x": x.detach(),
+            "gate": gate.detach(),
+            "up": up.detach(),
+            "mid": mid.detach(),
+            "down": down.detach(),
+            "residual": out.detach(),
+            "x2": x2.detach(),
+        }
         x2.backward(dy)
         grads = {key: params[key].grad for key in params}
         return {
             "out": x2.detach(),
+            "stages": stages,
             "embedding": embedding_leaf,
             "w_in": w_in_leaf,
             "w_out": w_out_leaf,
@@ -2719,6 +2821,16 @@ def _run_dense_chain(
             spec=spec,
             parameter_id="layer0.post_attention_layernorm",
         )
+        stages = {
+            "hidden_bias": hidden_bias.detach(),
+            "x": x.detach(),
+            "gate": gate.detach(),
+            "up": up.detach(),
+            "mid": mid.detach(),
+            "down": down.detach(),
+            "residual": out.detach(),
+            "x2": x2.detach(),
+        }
         x2.backward(dy)
         session.validate_complete()
     grads = {
@@ -2729,6 +2841,7 @@ def _run_dense_chain(
     }
     return {
         "out": x2.detach(),
+        "stages": stages,
         "embedding": embedding_leaf,
         "w_in": w_in_leaf,
         "w_out": w_out_leaf,
@@ -2752,7 +2865,18 @@ def _ref_dense_chain(
     ref_dtype: torch.dtype = torch.float64,
     device: torch.device | str = "cpu",
     frozen: bool = False,
+    anchor_stages: dict[str, torch.Tensor] | None = None,
+    stage_context: str = "",
+    stage_reports: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    context = stage_context or "reference chain"
+    if anchor_stages is not None:
+        expected = {"hidden_bias", "x", "gate", "up", "mid", "down", "residual", "x2"}
+        if set(anchor_stages) != expected:
+            raise AssertionError(
+                f"{context}: dense anchor stages must be {sorted(expected)}, "
+                f"got {sorted(anchor_stages)}"
+            )
     dev = torch.device(device)
     ids = torch.arange(3, 3 + T, dtype=torch.long, device=dev)
     embedding_bf16 = _rand_bf16((vocab_size, hidden), seed=seed, device=dev)
@@ -2819,13 +2943,77 @@ def _ref_dense_chain(
     )
     dy = _rand_bf16((T, hidden), seed=seed + 12, device=dev).to(ref_dtype)
 
+    hidden_bias = _apply_stage_anchor(
+        "hidden_bias",
+        anchor_stages,
+        hidden_bias,
+        op_class="elementwise",
+        context=context,
+        stage_reports=stage_reports,
+    )
     x = _ref_norm64(hidden_bias, w_in, GLM54_RMS_NORM_EPS)
+    x = _apply_stage_anchor(
+        "x",
+        anchor_stages,
+        x,
+        op_class="reduction",
+        context=context,
+        stage_reports=stage_reports,
+    )
     gate = _ref_lora64(x, gate_base, gate_a, gate_b)
+    gate = _apply_stage_anchor(
+        "gate",
+        anchor_stages,
+        gate,
+        op_class="elementwise",
+        context=context,
+        stage_reports=stage_reports,
+    )
     up = _ref_lora64(x, up_base, up_a, up_b)
+    up = _apply_stage_anchor(
+        "up",
+        anchor_stages,
+        up,
+        op_class="elementwise",
+        context=context,
+        stage_reports=stage_reports,
+    )
     mid = _ref_swiglu64(gate, up)
+    mid = _apply_stage_anchor(
+        "mid",
+        anchor_stages,
+        mid,
+        op_class="elementwise",
+        context=context,
+        stage_reports=stage_reports,
+    )
     down = _ref_lora64(mid, down_base, down_a, down_b)
+    down = _apply_stage_anchor(
+        "down",
+        anchor_stages,
+        down,
+        op_class="elementwise",
+        context=context,
+        stage_reports=stage_reports,
+    )
     out = _ref_residual64(hidden_bias, down)
+    out = _apply_stage_anchor(
+        "residual",
+        anchor_stages,
+        out,
+        op_class="elementwise",
+        context=context,
+        stage_reports=stage_reports,
+    )
     x2 = _ref_norm64(out, w_out, GLM54_RMS_NORM_EPS)
+    x2 = _apply_stage_anchor(
+        "x2",
+        anchor_stages,
+        x2,
+        op_class="reduction",
+        context=context,
+        stage_reports=stage_reports,
+    )
     if frozen:
         leaves = [gate_a, gate_b, up_a, up_b, down_a, down_b]
         names = ["gate_a", "gate_b", "up_a", "up_b", "down_a", "down_b"]
@@ -2929,6 +3117,99 @@ def test_lora_dense_shared_chain_gradients(mode: str, intermediate: int) -> None
             _assert_raw_equal(result["params"][key], result["frozen_after"][key])
 
 
+# Negative controls for the stage-anchored reference: anchoring replaces the
+# reference's forward value at each stage only after asserting that the
+# candidate's BF16 stage output is within the existing forward_accuracy
+# tolerance, and it keeps the reference graph's own backward unchanged.
+@pytest.mark.parametrize("defect", ["missing_lora_scale", "rstd_5pct"])
+def test_anchored_stage_assertions_catch_forward_defects(defect: str) -> None:
+    T, hidden, intermediate = 8, 64, 32
+    result = _run_dense_chain("unfrozen", intermediate, T=T, hidden=hidden, seed=300)
+    wrong_stages = dict(result["stages"])
+    if defect == "missing_lora_scale":
+        # Defect: candidate gate LoRA forward drops alpha / rank (scale=1
+        # instead of GLM54_LORA_ALPHA / rank = 2).  The stage assertion at
+        # 'gate' must catch it before the wrong value can be anchored.
+        x = result["stages"]["x"]
+        params = result["params"]
+        y_base = (x.float() @ params["gate_base"].float().t()).to(torch.bfloat16)
+        h = (x.float() @ params["gate_a"].float().t()).to(torch.bfloat16)
+        delta = h.float() @ params["gate_b"].float().t()
+        wrong_stages["gate"] = (y_base.float() + delta).to(torch.bfloat16)
+        expected_stage = "gate"
+        expected_op_class = "elementwise"
+    else:
+        # Defect: candidate pre-norm RMSNorm forward has a 5% rstd error.
+        # The stage assertion at 'x' (reduction tolerance) must catch it.
+        x_f = result["stages"]["hidden_bias"].float()
+        rstd = torch.rsqrt(x_f.square().mean(dim=-1, keepdim=True) + GLM54_RMS_NORM_EPS) * 1.05
+        wrong_stages["x"] = ((x_f * rstd) * result["w_in"].detach().float()).to(torch.bfloat16)
+        expected_stage = "x"
+        expected_op_class = "reduction"
+
+    with pytest.raises(AssertionError) as excinfo:
+        _ref_dense_chain(
+            intermediate,
+            T=T,
+            hidden=hidden,
+            seed=300,
+            ref_dtype=torch.float32,
+            anchor_stages=wrong_stages,
+            stage_context=f"negative-{defect}",
+            stage_reports={},
+        )
+    message = str(excinfo.value)
+    assert f"context='negative-{defect}'" in message
+    assert f"stage='{expected_stage}'" in message
+    assert f"op_class='{expected_op_class}'" in message
+    assert "judgment='forward_accuracy'" in message
+    assert "candidate=" in message and "reference=" in message
+    assert "atol=" in message and "rtol=" in message
+
+
+def test_anchored_reference_backward_catches_db_5pct_error() -> None:
+    T, hidden, intermediate = 8, 64, 32
+    result = _run_dense_chain("unfrozen", intermediate, T=T, hidden=hidden, seed=300)
+    stage_reports: dict[str, dict[str, Any]] = {}
+    ref_grads, _ = _ref_dense_chain(
+        intermediate,
+        T=T,
+        hidden=hidden,
+        seed=300,
+        ref_dtype=torch.float32,
+        anchor_stages=result["stages"],
+        stage_context="negative-db-5pct",
+        stage_reports=stage_reports,
+    )
+    assert set(stage_reports) == set(result["stages"])
+    # Anchoring keeps the reference's backward; the unaffected candidate
+    # gradient matches it within the existing reduction tolerance.
+    _assert_accuracy(
+        result["grads"]["gate_b"],
+        ref_grads["gate_b"],
+        judgment="gradient_accuracy",
+        op_class="reduction",
+    )
+    # Defect: inject a 5% dB error into the candidate gate_b gradient.
+    buggy_gate_b = (result["grads"]["gate_b"].float() * 1.05).to(torch.bfloat16)
+    buggy_report = _accuracy(
+        buggy_gate_b,
+        ref_grads["gate_b"],
+        judgment="gradient_accuracy",
+        op_class="reduction",
+    )
+    assert not buggy_report["passed"]
+    assert buggy_report["atol"] == 0.1
+    assert buggy_report["rtol"] == 0.02
+    with pytest.raises(AssertionError, match="'passed': False"):
+        _assert_accuracy(
+            buggy_gate_b,
+            ref_grads["gate_b"],
+            judgment="gradient_accuracy",
+            op_class="reduction",
+        )
+
+
 def _run_attention_chain(
     mode: str,
     *,
@@ -2989,9 +3270,19 @@ def _run_attention_chain(
         attn = _staged_lora(q_up, params["o_base"], params["o_a"], params["o_b"])
         out = glm54_residual_add(hidden_bias, attn, spec=spec)
         x2 = glm54_rms_norm(out, w_out_leaf, spec=spec)
+        stages = {
+            "hidden_bias": hidden_bias.detach(),
+            "x": x.detach(),
+            "q": q.detach(),
+            "q_up": q_up.detach(),
+            "attn": attn.detach(),
+            "residual": out.detach(),
+            "x2": x2.detach(),
+        }
         x2.backward(dy)
         return {
             "out": x2.detach(),
+            "stages": stages,
             "embedding": embedding_leaf,
             "w_in": w_in_leaf,
             "w_out": w_out_leaf,
@@ -3029,10 +3320,20 @@ def _run_attention_chain(
             spec=spec,
             parameter_id="layer0.post_attention_layernorm",
         )
+        stages = {
+            "hidden_bias": hidden_bias.detach(),
+            "x": x.detach(),
+            "q": q.detach(),
+            "q_up": q_up.detach(),
+            "attn": attn.detach(),
+            "residual": out.detach(),
+            "x2": x2.detach(),
+        }
         x2.backward(dy)
         session.validate_complete()
     return {
         "out": x2.detach(),
+        "stages": stages,
         "embedding": embedding_leaf,
         "w_in": w_in_leaf,
         "w_out": w_out_leaf,
@@ -3061,7 +3362,18 @@ def _ref_attention_chain(
     ref_dtype: torch.dtype = torch.float64,
     device: torch.device | str = "cpu",
     frozen: bool = False,
+    anchor_stages: dict[str, torch.Tensor] | None = None,
+    stage_context: str = "",
+    stage_reports: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    context = stage_context or "reference chain"
+    if anchor_stages is not None:
+        expected = {"hidden_bias", "x", "q", "q_up", "attn", "residual", "x2"}
+        if set(anchor_stages) != expected:
+            raise AssertionError(
+                f"{context}: attention anchor stages must be {sorted(expected)}, "
+                f"got {sorted(anchor_stages)}"
+            )
     dev = torch.device(device)
     ids = torch.arange(2, 2 + T, dtype=torch.long, device=dev)
     embedding_bf16 = _rand_bf16((vocab_size, hidden), seed=seed, device=dev)
@@ -3118,12 +3430,68 @@ def _ref_attention_chain(
     )
     dy = _rand_bf16((T, hidden), seed=seed + 10, device=dev).to(ref_dtype)
 
+    hidden_bias = _apply_stage_anchor(
+        "hidden_bias",
+        anchor_stages,
+        hidden_bias,
+        op_class="elementwise",
+        context=context,
+        stage_reports=stage_reports,
+    )
     x = _ref_norm64(hidden_bias, w_in, GLM54_RMS_NORM_EPS)
+    x = _apply_stage_anchor(
+        "x",
+        anchor_stages,
+        x,
+        op_class="reduction",
+        context=context,
+        stage_reports=stage_reports,
+    )
     q = _ref_lora64(x, qa_base, qa_a, qa_b)
+    q = _apply_stage_anchor(
+        "q",
+        anchor_stages,
+        q,
+        op_class="elementwise",
+        context=context,
+        stage_reports=stage_reports,
+    )
     q_up_out = _ref_linear_base64(q, q_up)
+    q_up_out = _apply_stage_anchor(
+        "q_up",
+        anchor_stages,
+        q_up_out,
+        op_class="elementwise",
+        context=context,
+        stage_reports=stage_reports,
+    )
     attn = _ref_lora64(q_up_out, o_base, o_a, o_b)
+    attn = _apply_stage_anchor(
+        "attn",
+        anchor_stages,
+        attn,
+        op_class="elementwise",
+        context=context,
+        stage_reports=stage_reports,
+    )
     out = _ref_residual64(hidden_bias, attn)
+    out = _apply_stage_anchor(
+        "residual",
+        anchor_stages,
+        out,
+        op_class="elementwise",
+        context=context,
+        stage_reports=stage_reports,
+    )
     x2 = _ref_norm64(out, w_out, GLM54_RMS_NORM_EPS)
+    x2 = _apply_stage_anchor(
+        "x2",
+        anchor_stages,
+        x2,
+        op_class="reduction",
+        context=context,
+        stage_reports=stage_reports,
+    )
     if frozen:
         leaves = [qa_a, qa_b, o_a, o_b]
         names = ["qa_a", "qa_b", "o_a", "o_b"]
@@ -3606,6 +3974,7 @@ _REAL_SHAPE_ATTENTION_SEEDS = (800, 1200, 1700, 2400)
 @requires_sm90_embedding
 def test_cuda_lora_dense_shared_chain_real_shape(mode: str, intermediate: int, seed: int) -> None:
     T = 32
+    dense_context = f"test_cuda_lora_dense_shared_chain_real_shape[{intermediate}-{seed}-{mode}]"
     with _tf32_disabled():
         result = _run_dense_chain(
             mode,
@@ -3632,6 +4001,7 @@ def test_cuda_lora_dense_shared_chain_real_shape(mode: str, intermediate: int, s
                 "down_a",
                 "down_b",
             )
+            stage_reports: dict[str, dict[str, Any]] = {}
             ref_grads, ref_out = _ref_dense_chain(
                 intermediate,
                 T=T,
@@ -3641,7 +4011,11 @@ def test_cuda_lora_dense_shared_chain_real_shape(mode: str, intermediate: int, s
                 ref_dtype=torch.float32,
                 device="cuda",
                 frozen=True,
+                anchor_stages=result["stages"],
+                stage_context=dense_context,
+                stage_reports=stage_reports,
             )
+            assert set(stage_reports) == set(result["stages"])
             for key in trainable_keys:
                 grad = result["grads"][key]
                 assert grad is not None and torch.isfinite(grad).all()
@@ -3670,6 +4044,7 @@ def test_cuda_lora_dense_shared_chain_real_shape(mode: str, intermediate: int, s
                 "down_a",
                 "down_b",
             )
+            stage_reports: dict[str, dict[str, Any]] = {}
             ref_grads, ref_out = _ref_dense_chain(
                 intermediate,
                 T=T,
@@ -3679,7 +4054,11 @@ def test_cuda_lora_dense_shared_chain_real_shape(mode: str, intermediate: int, s
                 ref_dtype=torch.float32,
                 device="cuda",
                 frozen=False,
+                anchor_stages=result["stages"],
+                stage_context=dense_context,
+                stage_reports=stage_reports,
             )
+            assert set(stage_reports) == set(result["stages"])
             for key in trainable_keys:
                 grad = result["grads"][key]
                 assert grad is not None and torch.isfinite(grad).all()
@@ -3727,6 +4106,7 @@ def test_cuda_lora_dense_shared_chain_real_shape(mode: str, intermediate: int, s
 @requires_sm90_embedding
 def test_cuda_lora_attention_q_a_proj_chain_real_shape(mode: str, seed: int) -> None:
     T = 32
+    attention_context = f"test_cuda_lora_attention_q_a_proj_chain_real_shape[{seed}-{mode}]"
     with _tf32_disabled():
         result = _run_attention_chain(
             mode,
@@ -3747,6 +4127,7 @@ def test_cuda_lora_attention_q_a_proj_chain_real_shape(mode: str, seed: int) -> 
                 assert result["params"][key].grad is None
                 _assert_raw_equal(result["params"][key], result["frozen_after"][key])
             trainable_keys = ("qa_a", "qa_b", "o_a", "o_b")
+            stage_reports: dict[str, dict[str, Any]] = {}
             ref_grads, ref_out = _ref_attention_chain(
                 T=T,
                 hidden=GLM54_HIDDEN_SIZE,
@@ -3757,7 +4138,11 @@ def test_cuda_lora_attention_q_a_proj_chain_real_shape(mode: str, seed: int) -> 
                 ref_dtype=torch.float32,
                 device="cuda",
                 frozen=True,
+                anchor_stages=result["stages"],
+                stage_context=attention_context,
+                stage_reports=stage_reports,
             )
+            assert set(stage_reports) == set(result["stages"])
             for key in trainable_keys:
                 grad = result["grads"][key]
                 assert grad is not None and torch.isfinite(grad).all()
@@ -3776,6 +4161,7 @@ def test_cuda_lora_attention_q_a_proj_chain_real_shape(mode: str, seed: int) -> 
             )
         else:
             trainable_keys = ("embedding", "w_in", "w_out", "qa_a", "qa_b", "o_a", "o_b")
+            stage_reports: dict[str, dict[str, Any]] = {}
             ref_grads, ref_out = _ref_attention_chain(
                 T=T,
                 hidden=GLM54_HIDDEN_SIZE,
@@ -3786,7 +4172,11 @@ def test_cuda_lora_attention_q_a_proj_chain_real_shape(mode: str, seed: int) -> 
                 ref_dtype=torch.float32,
                 device="cuda",
                 frozen=False,
+                anchor_stages=result["stages"],
+                stage_context=attention_context,
+                stage_reports=stage_reports,
             )
+            assert set(stage_reports) == set(result["stages"])
             for key in trainable_keys:
                 grad = result["grads"][key]
                 assert grad is not None and torch.isfinite(grad).all()

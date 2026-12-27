@@ -52,6 +52,23 @@ the implementation's chunk-32 order. Composite-chain `embedding` gradient
 assertions use the `reduction` class because they pass through LoRA GEMMs;
 standalone embedding tests stay `elementwise`.
 
+For the real-shape dense/attention chains, the reference additionally uses
+**stage anchoring**: candidate BF16 outputs are recorded at every forward stage
+(`hidden_bias`, both RMSNorms, each LoRA/linear output, SwiGLU, residual and
+final `x2`). Each reference stage is computed with its own plain FP32/FP64
+reductions and the candidate stage must pass the existing `forward_accuracy`
+tolerance (`reduction` for RMSNorm stages, `elementwise` for the other chain
+stages; no threshold or seed changes) before the reference forward value is
+replaced by the candidate BF16 value through an identity-backward STE
+`candidate.to(ref_dtype) + (ref - ref.detach())`. The gradient therefore stays
+the reference's own, and the per-edge `_bf16_ste` and Option A `dh` semantics are
+unchanged. The per-stage assertion runs before anchoring, so a real forward
+defect cannot be masked. Negative tests cover a missing LoRA scale (caught at
+`gate`), a 5% rstd error (caught at `x`), and a 5% `dB` error (caught at the
+`gate_b` gradient assertion). This keeps the local 1-ULP RMSNorm `rstd`
+difference at its own stage instead of amplifying it through downstream BF16
+storage boundaries. H20 rerun of the anchored tests is pending after this change.
+
 `attn_fn`/`mlp_fn` returning FP32, wrong shape/device, or non-contiguous output are
 rejected (`TypeError`/`ValueError`), so an implicit FP32 residual stream cannot form.
 
