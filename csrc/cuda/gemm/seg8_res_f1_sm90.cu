@@ -52,6 +52,9 @@
 
 #if defined(SEG8_RES_F1_KERNEL)
 #include "seg8_gemm_sm90.cuh"
+#if defined(RL_KERNEL_ENABLE_SM100)
+#include "../stream_launch_sm100.cuh"
+#endif
 
 namespace {
 
@@ -189,6 +192,10 @@ __global__ void __launch_bounds__(kThreads, P == 0 ? 2 : 1)
     bulk_g2s(dst + kPlanes * plane_bytes, residual + row * H, res_bytes, bar);
   };
 
+#if defined(RL_KERNEL_ENABLE_SM100)
+  rlk_sm100::launch_dependents();
+  rlk_sm100::wait_previous();
+#endif
   if (t == 0) {
     for (int s = 0; s < stages; ++s) seg8::mbar_init(bar_base + 8u * s, 1);
     seg8::fence_barrier_init();
@@ -306,6 +313,18 @@ void launch_persist(const Planes &src, const torch::Tensor &residual, const torc
     c.smem = smem;
   }
   const int grid = static_cast<int>(std::min<int64_t>(M, static_cast<int64_t>(c.per_sm) * c.sms));
+#if defined(RL_KERNEL_ENABLE_SM100)
+  // Few rows (decode): no more stages than rows of a CTA, so that the next GEMM fits next to it.
+  const int used = std::min(stages, (M + grid - 1) / grid);
+  rlk_sm100::stream_launch(
+      kernel, dim3(grid), kThreads, used * stage_bytes + kFixedSmem, src,
+      reinterpret_cast<const bf16 *>(residual.data_ptr()),
+      reinterpret_cast<const WeightT *>(post_w.data_ptr()),
+      reinterpret_cast<const WeightT *>(pre_w.data_ptr()),
+      reinterpret_cast<bf16 *>(res_out.data_ptr()), reinterpret_cast<bf16 *>(pre_out.data_ptr()),
+      M, H, used, post_eps, pre_eps);
+  return;
+#endif
   kernel<<<grid, kThreads, smem, stream>>>(
       src, reinterpret_cast<const bf16 *>(residual.data_ptr()),
       reinterpret_cast<const WeightT *>(post_w.data_ptr()),

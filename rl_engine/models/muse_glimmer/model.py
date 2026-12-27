@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, cast
@@ -40,6 +40,8 @@ import torch
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
+from rl_engine.backends.cuda.gemm import seg8_sm100 as seg8_sm100_backend
+from rl_engine.backends.extension import sm100_build
 from rl_engine.contracts.operators.gated_attention import HEAD_DIM, MAX_CONTEXT
 from rl_engine.integrations.common.weights import WeightManifestValidationError
 from rl_engine.models.muse_glimmer import gen2
@@ -830,14 +832,23 @@ def forward_paged(
     if isinstance(kv, MuseStepKV):
         if tuple(kv.layer_types) != weights.config.layer_types:
             raise ValueError("KV caches do not match the loaded layers")
-        with kv.open(layout, backend=kernels.backend) as layer_kv:
+        with kv.open(layout, backend=kernels.backend) as layer_kv, _weights_at_rest(kernels):
             return _paged_layers(weights, input_ids, layout, layer_kv, kernels, lora)
     layer_kv = list(kv)
     if len(layer_kv) != len(weights.layers):
         raise ValueError("need one MuseLayerKV per loaded layer")
     if any(not isinstance(kv_i, MuseLayerKV) or kv_i.metadata is None for kv_i in layer_kv):
         raise ValueError("each MuseLayerKV needs its open paged_attention_step metadata")
-    return _paged_layers(weights, input_ids, layout, layer_kv, kernels, lora)
+    with _weights_at_rest(kernels):
+        return _paged_layers(weights, input_ids, layout, layer_kv, kernels, lora)
+
+
+def _weights_at_rest(kernels: MuseKernels) -> AbstractContextManager[None]:
+    """A paged step writes no weight and no adapter, and its first kernel (the token embedding) starts
+    after everything before it, such as a weight update: SM100 GEMMs may read weights early."""
+    if kernels.backend == "cuda" and sm100_build():
+        return seg8_sm100_backend.constant_weights()
+    return nullcontext()
 
 
 def _paged_layers(

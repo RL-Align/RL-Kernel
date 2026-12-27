@@ -16,12 +16,28 @@ host.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 import torch
 
 from rl_engine.backends.extension import _C
 from rl_engine.contracts.operators import seg8_gemm as structure
 from rl_engine.contracts.operators import seg8_lora as lora_structure
 from rl_engine.contracts.operators import seg8_sm100 as contract
+
+
+@contextmanager
+def constant_weights() -> Iterator[None]:
+    """The caller promises that no weight or adapter operand is written while the kernels launched
+    inside run, and that an ordinary (not programmatically dependent) kernel starts the scope: a
+    decode GEMM then reads its first weight tiles before the previous kernel is done. Same bytes."""
+
+    saved = _C.seg8_sm100_constant_weights(True)
+    try:
+        yield
+    finally:
+        _C.seg8_sm100_constant_weights(saved)
 
 
 def _schedule(schedule: int | str, segments: int) -> int:

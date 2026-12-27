@@ -277,8 +277,13 @@ class _StrictMuse:
         # a base batch on a LoRA server runs with the adapters off (L1 ``lora=None``)
         lora_kw = {} if adapter_id is not None or not self.rlk_lora_enabled else {"lora": None}
         cfg = self.rlk_config
+        # a step that samples nothing has no place to read the flags: it checks on the host
+        defer = graphs.defer_checks() and not forward_batch.is_prefill_only
+        if defer:
+            graphs.require_flags_read()
         kv = SGLangPagedKV(
             forward_batch,
+            defer_checks=defer,
             layer_types=cfg.layer_types,
             layer_ids=muse_kv.layer_ids(cfg.num_layers),
             kv_heads_local=muse_kv.kv_heads_local(cfg.kv_heads, self.rlk_tp.world),
@@ -287,9 +292,15 @@ class _StrictMuse:
         if env.check_slots() and not torch.equal(positions.to(torch.int64), kv.layout.positions):
             raise RuntimeError("SGLang positions disagree with the strict layout")
         from rl_engine.integrations.common import muse_strict
+        from rl_engine.ops.attention.gated_attention import graph_safe_slots
 
         layers_before = muse_strict.layer_calls()
-        hidden = l1.forward_paged(input_ids, kv.layout, kv.step_kv, **lora_kw)
+        if defer:
+            with graph_safe_slots():
+                hidden = l1.forward_paged(input_ids, kv.layout, kv.layer_kv, **lora_kw)
+            graphs.STATE["step_flag"] = kv.flag
+        else:
+            hidden = l1.forward_paged(input_ids, kv.layout, kv.step_kv, **lora_kw)
         layers_ran = muse_strict.layer_calls() - layers_before
         trip_now = muse_strict.fixed_leaf_calls()
         fixed_leaf = trip_now - self.rlk_trip_seen  # since the last record: this forward + the last sampling

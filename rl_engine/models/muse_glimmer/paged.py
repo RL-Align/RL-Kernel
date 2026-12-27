@@ -33,8 +33,10 @@ from __future__ import annotations
 from collections.abc import Hashable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from itertools import accumulate
 from typing import Any
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -47,7 +49,7 @@ from rl_engine.contracts.operators.gated_attention import (
     PAGE_SIZE,
 )
 from rl_engine.models.muse_glimmer.workload import FULL_ATTENTION, SLIDING_ATTENTION
-from rl_engine.ops.attention.gated_attention import checked_slots, paged_attention_step
+from rl_engine.ops.attention.gated_attention import paged_attention_step, paged_attention_steps
 
 __all__ = [
     "MuseKVPool",
@@ -57,6 +59,23 @@ __all__ = [
 ]
 
 KINDS = (SLIDING_ATTENTION, FULL_ATTENTION)
+
+
+def to_device(host: Sequence[Tensor], device: torch.device | str) -> list[Tensor]:
+    """CPU tensors on ``device``. One pinned, non-blocking copy carries them all to a GPU: a pageable
+    copy synchronizes the stream, and every copy costs a launch."""
+    if torch.device(device).type != "cuda":
+        return [t.to(device) for t in host]
+    spans, end = [], 0
+    for t in host:
+        size = t.numel() * t.element_size()
+        spans.append(slice(end, end + size))
+        end += -(-size // 8) * 8
+    pinned = torch.empty(end, dtype=torch.uint8, pin_memory=True)
+    for t, span in zip(host, spans):
+        pinned[span].view(t.dtype).copy_(t.reshape(-1))
+    moved = pinned.to(device, non_blocking=True)
+    return [moved[span].view(t.dtype).view(t.shape) for t, span in zip(host, spans)]
 
 
 @dataclass(frozen=True)
@@ -102,14 +121,22 @@ class MuseStepLayout:
         ends = [s + n for s, n in zip(first, lens)]
         if max(ends) > MAX_CONTEXT:
             raise ValueError(f"positions exceed the certified context {MAX_CONTEXT}")
-        offsets = [0]
-        for n in lens:
-            offsets.append(offsets[-1] + n)
-        positions = torch.cat([torch.arange(s, e, dtype=torch.int64) for s, e in zip(first, ends)])
+        offsets = list(accumulate(lens, initial=0))
+        # NumPy: torch's repeat_interleave wakes the intra-op threads for two sequences already
+        shift = np.repeat([s - o for s, o in zip(first, offsets)], lens)
+        positions = torch.from_numpy(np.arange(offsets[-1], dtype=np.int64) + shift)
+        cu_seqlens, positions, seq_lens = to_device(
+            (
+                torch.tensor(offsets, dtype=torch.int32),
+                positions,
+                torch.tensor(ends, dtype=torch.int32),
+            ),
+            device,
+        )
         return cls(
-            cu_seqlens=torch.tensor(offsets, dtype=torch.int32, device=device),
-            positions=positions.to(device),
-            seq_lens=torch.tensor(ends, dtype=torch.int32, device=device),
+            cu_seqlens=cu_seqlens,
+            positions=positions,
+            seq_lens=seq_lens,
             max_seqlen=max(lens),
             q_lens=lens,
             starts=first,
@@ -205,39 +232,46 @@ class MuseStepKV:
     def open(self, layout: MuseStepLayout, *, backend: str) -> Iterator[list[MuseLayerKV]]:
         """Validate each group's metadata once and yield every layer's :class:`MuseLayerKV`.
 
-        SM100 builds check the write slots here too, once per group; elsewhere ``write_kv_cache``
-        checks them on every layer."""
+        SM100 builds check the write slots here too, and read the results of all groups at once;
+        elsewhere ``write_kv_cache`` checks them on every layer."""
         members = self._groups()
-        handles: dict[Hashable, Any] = {}
+        requests = [
+            dict(
+                cu_seqlens_q=layout.cu_seqlens,
+                block_table=self.tables[group],
+                seq_lens=layout.seq_lens,
+                max_seqlen_q=layout.max_seqlen,
+                num_pages=int(self.k_caches[layers[0]].shape[0]),
+                backend=backend,
+                kv_origin=self.kv_origin.get(group),
+            )
+            for group, layers in members.items()
+        ]
         with ExitStack() as stack:
-            for group, layers in members.items():
-                if backend == "cuda" and sm100_build():
-                    slots = self.slots[group]
-                    capacity = min(self.k_caches[i].shape[0] for i in layers) * PAGE_SIZE
-                    stack.enter_context(checked_slots(slots, capacity))
-                handles[group] = stack.enter_context(
-                    paged_attention_step(
-                        cu_seqlens_q=layout.cu_seqlens,
-                        block_table=self.tables[group],
-                        seq_lens=layout.seq_lens,
-                        max_seqlen_q=layout.max_seqlen,
-                        num_pages=int(self.k_caches[layers[0]].shape[0]),
-                        backend=backend,
-                        kv_origin=self.kv_origin.get(group),
-                    )
+            if backend == "cuda" and sm100_build():
+                slots = [
+                    (self.slots[group], request["num_pages"] * PAGE_SIZE)
+                    for group, request in zip(members, requests)
+                ]
+                steps = stack.enter_context(paged_attention_steps(requests, slots))
+            else:
+                steps = [stack.enter_context(paged_attention_step(**r)) for r in requests]
+            yield self.layers(dict(zip(members, steps)))
+
+    def layers(self, steps: Mapping[Hashable, Any]) -> list[MuseLayerKV]:
+        """Every layer's :class:`MuseLayerKV`, given each group's metadata handle."""
+        layer_kv: list[MuseLayerKV | None] = [None] * len(self.layer_types)
+        for group, layers in self._groups().items():
+            for i in layers:
+                layer_kv[i] = MuseLayerKV(
+                    k_cache=self.k_caches[i],
+                    v_cache=self.v_caches[i],
+                    block_table=self.tables[group],
+                    write_slots=self.slots[group],
+                    kv_origin=self.kv_origin.get(group),
+                    metadata=steps[group],
                 )
-            layer_kv: list[MuseLayerKV | None] = [None] * len(self.layer_types)
-            for group, layers in members.items():
-                for i in layers:
-                    layer_kv[i] = MuseLayerKV(
-                        k_cache=self.k_caches[i],
-                        v_cache=self.v_caches[i],
-                        block_table=self.tables[group],
-                        write_slots=self.slots[group],
-                        kv_origin=self.kv_origin.get(group),
-                        metadata=handles[group],
-                    )
-            yield [kv for kv in layer_kv if kv is not None]
+        return [kv for kv in layer_kv if kv is not None]
 
 
 @dataclass

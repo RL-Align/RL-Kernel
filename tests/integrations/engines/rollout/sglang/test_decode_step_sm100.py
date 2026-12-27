@@ -139,6 +139,49 @@ def test_rows_outside_the_request_table_are_flagged(req_to_token, monkeypatch, f
     assert "req_to_token" in graph.describe(pk.FLAG_ROW_RANGE)
 
 
+def _prefill(req_to_token, monkeypatch, types, prefix, q, **kw):
+    monkeypatch.setattr(pk.SGLangPagedKV, "_paged", staticmethod(lambda b, _: SimpleNamespace(shape=(PAGES,))))
+    req = torch.randperm(REQUESTS)[: len(q)]
+    rows = [req_to_token[r, p : p + n].long() for r, p, n in zip(req.tolist(), prefix, q)]
+    batch = SimpleNamespace(
+        forward_mode=SimpleNamespace(name="EXTEND"), batch_size=len(q), extend_seq_lens_cpu=q,
+        extend_prefix_lens_cpu=prefix, req_pool_indices=req.cuda(), out_cache_loc=torch.cat(rows),
+    )
+    kv = pk.SGLangPagedKV(batch, layer_types=types, layer_ids=range(len(types)), kv_heads_local=2,
+                          pool=_Pool(), req_to_token=req_to_token, defer_checks=True, **kw)
+    return kv, req
+
+
+@pytest.mark.parametrize("types", [(SLIDING, SLIDING, FULL), (FULL,), (SLIDING,)])
+def test_deferred_checks_leave_the_same_metadata(req_to_token, monkeypatch, types):
+    for prefix, q in (([0], [1]), ([0, 0], [512, 7]), ([2047, 3000, 5], [1, 600, 300]), ([4000], [104])):
+        kv, _ = _prefill(req_to_token, monkeypatch, types, prefix, q)
+        with kv.step_kv.open(kv.layout, backend="cuda") as want:  # reads the same checks on the host
+            assert int(kv.flag) == 0 and len(kv.layer_kv) == len(want) == len(types)
+            for a, b in zip(kv.layer_kv, want):
+                assert a.k_cache is b.k_cache and a.write_slots is b.write_slots
+                assert a.block_table is b.block_table and a.kv_origin is b.kv_origin
+                for x, y in zip(a.metadata._inputs, b.metadata._inputs, strict=True):
+                    if isinstance(x, torch.Tensor):
+                        assert x.dtype == y.dtype and x.device == y.device and torch.equal(x, y)
+                    else:
+                        assert x == y
+
+
+def test_deferred_page_errors_are_flagged_and_clamped(req_to_token, monkeypatch):
+    kept = req_to_token.clone()
+    try:
+        for value, page in ((-1, 0), (PAGES * 16, PAGES - 1)):
+            req_to_token[:, 0] = value  # the first page of every request
+            kv, _ = _prefill(req_to_token, monkeypatch, (SLIDING, FULL), [3000, 16], [4, 4])
+            assert int(kv.flag) == pk.FLAG_PAGE_FULL | pk.FLAG_PAGE_SLIDING
+            tables = {kv_i.kv_origin is None: kv_i.metadata._inputs.table for kv_i in kv.layer_kv}
+            assert tables[True][:, 0].tolist() == [page, page] and int(tables[False][1, 0]) == page
+            assert all(0 <= int(t.min()) and int(t.max()) < PAGES for t in tables.values())
+    finally:
+        req_to_token.copy_(kept)
+
+
 def test_slots_are_read_once_per_scope(monkeypatch):
     slots = torch.tensor([5, 2, -1, 9], device="cuda")
     k = torch.ones(4, 2, 128, dtype=torch.bfloat16, device="cuda")
@@ -150,7 +193,7 @@ def test_slots_are_read_once_per_scope(monkeypatch):
     def write(s):
         ga.write_kv_cache(k, k, *caches, s, backend="cuda")
 
-    with ga.checked_slots(slots, 64):
+    with ga.paged_attention_steps([], [(slots, 64)]):
         write(slots)
         write(slots)
         assert len(reads) == 1
@@ -164,5 +207,5 @@ def test_slots_are_read_once_per_scope(monkeypatch):
     write(slots)
     assert len(reads) == 1 and caches[0].view(-1, 2, 128)[[2, 5, 9]].eq(1).all()
     with pytest.raises(ValueError, match="duplicate"):
-        with ga.checked_slots(torch.tensor([3, 3], device="cuda"), 64):
+        with ga.paged_attention_steps([], [(torch.tensor([3, 3], device="cuda"), 64)]):
             raise AssertionError("not reached")

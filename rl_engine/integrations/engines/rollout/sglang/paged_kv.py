@@ -32,10 +32,28 @@ from rl_engine.contracts.operators.gated_attention import (
     MAX_CONTEXT,
     PAGE_SIZE,
 )
-from rl_engine.models.muse_glimmer.paged import MuseStepKV, MuseStepLayout
+from rl_engine.models.muse_glimmer.paged import MuseStepKV, MuseStepLayout, to_device
 from rl_engine.models.muse_glimmer.workload import FULL_ATTENTION, SLIDING_ATTENTION
+from rl_engine.ops.attention.gated_attention import device_checked_step
 
 from .guards import forward_mode_name
+
+# device error bits of a step (graphs.check_flags reads them before the step's outputs are used)
+FLAG_SLOT_RANGE = 1
+FLAG_SLOT_DUPLICATE = 2
+FLAG_PAGE_FULL = 4
+FLAG_PAGE_SLIDING = 8
+FLAG_SLOT_MISMATCH = 16
+FLAG_ROW_RANGE = 64  # (32: graphs.FLAG_TARGET)
+_FLAG_NAMES = {
+    FLAG_SLOT_RANGE: "write slot outside the cache",
+    FLAG_SLOT_DUPLICATE: "duplicate write slots",
+    FLAG_PAGE_FULL: "full-attention page outside the cache",
+    FLAG_PAGE_SLIDING: "sliding page outside the cache",
+    FLAG_SLOT_MISMATCH: "out_cache_loc disagrees with req_to_token",
+    FLAG_ROW_RANGE: "request index or length outside req_to_token",
+}
+_PAGE_FLAGS = {FULL_ATTENTION: FLAG_PAGE_FULL, SLIDING_ATTENTION: FLAG_PAGE_SLIDING}
 
 
 @dataclass(frozen=True)
@@ -76,7 +94,12 @@ def requests_of(forward_batch) -> tuple[str, tuple[Request, ...]]:
 
 
 class SGLangPagedKV:
-    """One forward's L1 layout and paged KV over SGLang's storage."""
+    """One forward's L1 layout and paged KV over SGLang's storage.
+
+    ``defer_checks``: the page and slot checks go into ``flag`` (int32 ``[1]``, the ``FLAG_*`` bits), to be
+    read before any output of the step is used, and ``layer_kv`` holds the layers' KV. The forward then has
+    no host read, so SGLang can launch it while the previous one still runs. Pages outside the cache are
+    clamped, so no kernel reads there; the KV write skips such slots itself."""
 
     def __init__(
         self,
@@ -86,6 +109,7 @@ class SGLangPagedKV:
         layer_ids: Sequence[int],
         kv_heads_local: int,
         check_slots: bool = False,
+        defer_checks: bool = False,
         pool=None,
         req_to_token: torch.Tensor | None = None,
     ):
@@ -107,12 +131,6 @@ class SGLangPagedKV:
             [r.row_end - r.row_start for r in self.requests],
             starts=[r.prefix_len for r in self.requests],
         )
-        # host-built, then pinned + non_blocking: a pageable H2D copy (``torch.tensor(.., device=cuda)``)
-        # synchronizes the stream every forward and serializes SGLang's CPU scheduling with the GPU
-        self.layout = dataclasses.replace(
-            host, cu_seqlens=_h2d(host.cu_seqlens, device), positions=_h2d(host.positions, device),
-            seq_lens=_h2d(host.seq_lens, device),
-        )
         n = len(self.requests)
         req_index = forward_batch.req_pool_indices[:n].to(torch.int64)
         ends = [r.seq_len for r in self.requests]
@@ -121,9 +139,22 @@ class SGLangPagedKV:
             SLIDING_ATTENTION: [sliding_origin(r.prefix_len) for r in self.requests],
             FULL_ATTENTION: [0] * n,
         }
-        tables = {}
-        for kind in kinds:
-            tables[kind] = self._table(req_to_token, req_index, origins[kind], ends, device)
+        # host-built, then one pinned + non_blocking copy: a pageable one would synchronize the stream
+        # every forward and serialize SGLang's CPU scheduling with the GPU
+        bits = [FLAG_SLOT_RANGE, FLAG_SLOT_DUPLICATE, *(_PAGE_FLAGS[kind] for kind in kinds)]
+        cu, positions, seq_lens, sliding, lengths, bits, *firsts = to_device(
+            (host.cu_seqlens, host.positions, host.seq_lens,
+             torch.tensor(origins[SLIDING_ATTENTION], dtype=torch.int32),
+             torch.tensor([[e - o for e, o in zip(ends, origins[kind])] for kind in kinds], dtype=torch.int32),
+             torch.tensor(bits, dtype=torch.int32),
+             *(self._page_starts(origins[kind], ends) for kind in kinds)),
+            device,
+        )
+        self.layout = dataclasses.replace(host, cu_seqlens=cu, positions=positions, seq_lens=seq_lens)
+        tables = {
+            kind: (req_to_token[req_index[:, None], first] // PAGE_SIZE).to(torch.int32)
+            for kind, first in zip(kinds, firsts, strict=True)
+        }
         slots = forward_batch.out_cache_loc.to(torch.int64)
         if slots.shape[0] != self.num_rows:
             raise RuntimeError(f"out_cache_loc has {slots.shape[0]} slots for {self.num_rows} rows")
@@ -139,12 +170,32 @@ class SGLangPagedKV:
             v_caches=v_caches,
             tables=tables,
             slots={kind: slots for kind in kinds},
-            kv_origin=(
-                {SLIDING_ATTENTION: _h2d(torch.tensor(origins[SLIDING_ATTENTION], dtype=torch.int32), device)}
-                if SLIDING_ATTENTION in kinds
-                else {}
-            ),
+            kv_origin={SLIDING_ATTENTION: sliding} if SLIDING_ATTENTION in kinds else {},
         )
+        self.flag = self.layer_kv = None
+        if defer_checks:
+            pages = int(k_caches[0].shape[0])
+            self.flag = self._flag_errors(slots, [tables[kind] for kind in kinds], pages, bits)
+            steps = {
+                kind: device_checked_step(
+                    cu_seqlens_q=cu, block_table=tables[kind].clamp_(0, pages - 1), lengths=lengths[i],
+                    offsets=[0, *(r.row_end for r in self.requests)],
+                    host_lengths=[e - o for e, o in zip(ends, origins[kind])],
+                    max_seqlen_q=host.max_seqlen, num_pages=pages,
+                    origins=origins[kind] if kind == SLIDING_ATTENTION else None,
+                )
+                for i, kind in enumerate(kinds)
+            }
+            self.layer_kv = self.step_kv.layers(steps)
+
+    @staticmethod
+    def _flag_errors(slots, tables, pages: int, bits: torch.Tensor) -> torch.Tensor:
+        """int32 ``[1]``: the sum of ``bits`` (slot range, duplicate slots, each table's page range) of the
+        checks that fail. Every row of a scheduled forward is written, so a negative slot is an error."""
+        ordered = slots.sort().values
+        errors = [(ordered[0] < 0) | (ordered[-1] >= pages * PAGE_SIZE), (ordered[1:] == ordered[:-1]).any()]
+        errors += [((t < 0) | (t >= pages)).any() for t in tables]
+        return (torch.stack(errors) * bits).sum(dtype=torch.int32).view(1)
 
     @staticmethod
     def _paged(buf: torch.Tensor, heads: int) -> torch.Tensor:
@@ -155,15 +206,13 @@ class SGLangPagedKV:
         return buf.view(-1, PAGE_SIZE, heads, HEAD_DIM)
 
     @staticmethod
-    def _table(req_to_token, req_index, origin, ends, device) -> torch.Tensor:
+    def _page_starts(origin: list[int], ends: list[int]) -> torch.Tensor:
+        """Host int64 ``[requests, pages]``: the first position of every page from the row's origin (a
+        page boundary); a shorter row repeats its last page."""
         width = max(-(-(e - o) // PAGE_SIZE) for e, o in zip(ends, origin))
-        o = _h2d(torch.tensor(origin, dtype=torch.int64), device)
-        e = _h2d(torch.tensor(ends, dtype=torch.int64), device)
-        pos = o[:, None] + torch.arange(width, device=device, dtype=torch.int64)[None, :] * PAGE_SIZE
-        valid = pos < e[:, None]
-        safe = torch.where(valid, pos, (e[:, None] - 1) // PAGE_SIZE * PAGE_SIZE)
-        slots = req_to_token[req_index[:, None], safe].to(torch.int64)
-        return (slots // PAGE_SIZE).to(torch.int32)
+        last = [(e - 1) // PAGE_SIZE * PAGE_SIZE for e in ends]
+        starts = torch.tensor(origin)[:, None] + torch.arange(width) * PAGE_SIZE
+        return torch.minimum(starts, torch.tensor(last)[:, None])
 
     def _check_slots(self, req_to_token, req_index, tables, origins, slots, kinds) -> None:
         """Debug (host sync): SGLang's own slots == the table-derived ones for every row."""
@@ -183,20 +232,6 @@ class SGLangPagedKV:
 
 
 # ------------------------------------------------------------------------- strict decode graphs (item 25)
-FLAG_SLOT_RANGE = 1
-FLAG_SLOT_DUPLICATE = 2
-FLAG_PAGE_FULL = 4
-FLAG_PAGE_SLIDING = 8
-FLAG_SLOT_MISMATCH = 16
-FLAG_ROW_RANGE = 64  # (32: graphs.FLAG_TARGET)
-_FLAG_NAMES = {
-    FLAG_SLOT_RANGE: "write slot outside the cache",
-    FLAG_SLOT_DUPLICATE: "duplicate write slots",
-    FLAG_PAGE_FULL: "full-attention page outside the cache",
-    FLAG_PAGE_SLIDING: "sliding page outside the cache",
-    FLAG_SLOT_MISMATCH: "out_cache_loc disagrees with req_to_token",
-    FLAG_ROW_RANGE: "request index or length outside req_to_token",
-}
 SLIDING_TABLE_PAGES = -(-(LOCAL_WINDOW - 1 + CHUNK_KV - 1 + 1) // PAGE_SIZE)  # 160: a decode row's rebased keys
 
 

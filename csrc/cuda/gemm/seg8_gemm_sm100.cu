@@ -84,6 +84,11 @@ torch::Tensor seg8_gemm_sm100(torch::Tensor a, torch::Tensor w, int64_t segments
   return out;
 }
 
+// Sets the promise of seg8s::constant_weights for this thread; returns the previous value.
+bool seg8_sm100_constant_weights(bool on) {
+  return std::exchange(constant_weights(), on);
+}
+
 // bf16(root + fl32(scale * l)): root as in seg8_gemm_sm100 (A K-major), l = R(pad64(la_i),
 // pad64(lb), 1) with la [M, slices * r] and output columns [i Ns, (i + 1) Ns) of slice i. lb is
 // [N, r], or stored [r, N] (lb_mn: A of the adapter, in dX).

@@ -142,6 +142,7 @@ torch::Tensor lm_head_sm90_forward_fp32(torch::Tensor hidden,
 torch::Tensor seg8_gemm_sm100(torch::Tensor a, torch::Tensor w, int64_t segments, bool out_fp32,
                               bool a_mn, bool b_mn, double scale, bool plus_zero, int64_t k_total,
                               int64_t per_cta, int64_t cta_group);
+bool seg8_sm100_constant_weights(bool on);
 torch::Tensor seg8_lora_sm100(torch::Tensor a, torch::Tensor w, int64_t segments, bool b_mn,
                               torch::Tensor la, torch::Tensor lb, bool lb_mn, int64_t slices,
                               double scale, int64_t per_cta, int64_t cta_group);
@@ -1260,6 +1261,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("a_mn") = false, py::arg("b_mn") = false, py::arg("scale") = 1.0,
           py::arg("plus_zero") = false, py::arg("k_total") = 0, py::arg("per_cta") = 0,
           py::arg("cta_group") = 0);
+    m.def("seg8_sm100_constant_weights", &seg8_sm100_constant_weights,
+          "Promise (this thread): no kernel in flight writes a weight operand. Returns the old value",
+          py::arg("on"));
     m.def("seg8_lora_sm100", &seg8_lora_sm100,
           "seg8_lora_fp32_sm100.v1: bf16(root + fl32(scale * l)), the LoRA term at the FP32 root",
           py::arg("a"), py::arg("w"), py::arg("segments"), py::arg("b_mn"), py::arg("la"),

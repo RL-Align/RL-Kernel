@@ -273,6 +273,28 @@ def test_weight_views_zero_copy_and_digest():
     assert rep["checked"] == 3 and not rep["mismatched"]
 
 
+@pytest.mark.parametrize("change", ["wrap", "add", "replace", "remove", "storage", "none"])
+def test_weight_views_notice_every_registration_change(change):
+    m = _Toy()
+    m.act = torch.nn.Identity()
+    views = SGLangWeightViews(m, None)
+    names = [n for n, _ in m.named_parameters()]
+    if change == "wrap":  # SGLang's LoRA manager: the same parameter under another name
+        wrapper = torch.nn.Module()
+        wrapper.base_layer, m.qkv = m.qkv, wrapper
+    elif change == "add":
+        m.act.extra = torch.nn.Parameter(torch.zeros(1))
+    elif change == "replace":
+        m.qkv.weight = torch.nn.Parameter(m.qkv.weight.data)
+    elif change == "remove":
+        del m.o.base_layer.weight
+    elif change == "storage":
+        m.qkv.weight.data = m.qkv.weight.data.clone()
+    if change not in ("replace", "storage", "none"):
+        assert [n for n, _ in m.named_parameters()] != names
+    assert views.current() is (change == "none")
+
+
 def test_verify_lm_head_padding_nonzero():
     m = torch.nn.Module()
     m.lm_head = torch.nn.Linear(4, 8, bias=False).to(torch.bfloat16)
@@ -349,6 +371,24 @@ def test_paged_kv_tables_origin_and_slots():
                                check_slots=True, pool=pool, req_to_token=r2t)
 
 
+def test_deferred_checks_flag_every_error():
+    ok = torch.tensor([[3, 1], [0, 0]], dtype=torch.int32), torch.tensor([[2], [3]], dtype=torch.int32)
+    bits = torch.tensor([paged_kv.FLAG_SLOT_RANGE, paged_kv.FLAG_SLOT_DUPLICATE,
+                         paged_kv.FLAG_PAGE_SLIDING, paged_kv.FLAG_PAGE_FULL], dtype=torch.int32)
+
+    def flag(slots, tables=ok):
+        out = paged_kv.SGLangPagedKV._flag_errors(torch.tensor(slots), tables, 4, bits)
+        assert out.dtype == torch.int32 and out.shape == (1,)
+        return int(out)
+
+    assert flag([63, 0, 17]) == flag([5]) == 0
+    assert flag([64, 0]) == flag([3, -1]) == paged_kv.FLAG_SLOT_RANGE
+    assert flag([9, 2, 9]) == paged_kv.FLAG_SLOT_DUPLICATE
+    for value in (-1, 4):
+        assert flag([1], (ok[0], torch.full_like(ok[1], value))) == paged_kv.FLAG_PAGE_FULL
+        assert flag([1, 1], (torch.full_like(ok[0], value), ok[1])) == 2 | paged_kv.FLAG_PAGE_SLIDING
+
+
 def test_paged_kv_refuses_page_size():
     fb, r2t = _batch([0], [5], [[1]])
     pool = _Pool(1, 64, 2)
@@ -377,6 +417,57 @@ def test_strict_head_reads_the_step_projection():
             one_pass.output_logprob(hidden, bad, ids)
     with pytest.raises(ValueError, match="both"):
         StrictHead(refuse, refuse, 16, sample=refuse)
+
+
+def test_replayed_logprob_carries_the_step_flags(monkeypatch):
+    from rl_engine.integrations.engines.rollout.sglang import graphs
+    from rl_engine.integrations.engines.rollout.sglang.logprob import StrictHead
+
+    def sampled(sample, ids, *, flag, flag_bit):
+        bad = (ids < 0) | (ids >= 16)
+        return sample.z[:, 0], flag.expand(ids.shape[0]) | (bad.int() * flag_bit)
+
+    head = StrictHead(None, None, 16, sample=lambda h: None, sampled_logprob=sampled)
+    hidden, sample = torch.zeros(3, 4), SimpleNamespace(z=torch.arange(3.0)[:, None])
+    flag = torch.zeros(1, dtype=torch.int32)
+    graph = SimpleNamespace(flag=flag, describe=lambda code: f"graph {code & ~graphs.FLAG_TARGET}")
+    monkeypatch.setitem(graphs.STATE, "model", SimpleNamespace(rlk_graph=graph))
+    monkeypatch.setitem(graphs.STATE, "step_flag", None)
+    for name in ("flag_snapshots", "flag_checks"):
+        monkeypatch.setitem(graphs.STATE, name, 0)
+
+    def step(ids):
+        graphs.require_flags_read()
+        graphs.STATE["step_flag"] = flag
+        with pytest.raises(RuntimeError, match="never read"):
+            graphs.require_flags_read()
+        out = SimpleNamespace()
+        with graphs.replay_flags(out) as s:
+            lp, s.flags = head.replayed_logprob(hidden, sample, torch.tensor(ids), s.flag, graphs.FLAG_TARGET)
+        assert lp.tolist() == [0.0, 1.0, 2.0] and not graphs.flags_pending()
+        return out
+
+    graphs.check_flags(step([0, 15, 3]))
+    out = step([0, 16, 3])
+    flag.fill_(4)  # the next replay's bits: not this step's
+    with pytest.raises(RuntimeError, match="0x20.*sampled id outside the vocabulary"):
+        graphs.check_flags(out)
+    with pytest.raises(RuntimeError, match="0x4: graph 4"):
+        graphs.check_flags(step([0, 1, 2]))
+    assert graphs.STATE["flag_snapshots"] == graphs.STATE["flag_checks"] == 3
+    with pytest.raises(RuntimeError, match="no device flags pending"):
+        with graphs.replay_flags(SimpleNamespace()):
+            pass
+    graphs.STATE["step_flag"] = flag
+    with pytest.raises(RuntimeError, match="were dropped"):
+        with graphs.replay_flags(SimpleNamespace()):
+            pass
+    monkeypatch.setitem(graphs.STATE, "flag_snapshots", 6)
+    with pytest.raises(RuntimeError, match="3 steps' device flags were never read"):
+        graphs.require_flags_read()
+    for missing in (None, SimpleNamespace(z=torch.zeros(2, 1))):
+        with pytest.raises(RuntimeError, match="no one-pass projection"):
+            head.replayed_logprob(hidden, missing, torch.zeros(3), flag, 32)
 
 
 def test_sample_buffers_only_inside_the_capture_window(monkeypatch):

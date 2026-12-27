@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 #include "seg8_sm100.cuh"
 
@@ -42,6 +43,13 @@ inline OutMap out_map(void *ptr, int64_t rows, int64_t cols, bool f32, int64_t p
   OutMap m{{}, static_cast<uint8_t *>(ptr), pitch * esz, cols * esz};
   encode_map(&m.map, ptr, rows, cols, pitch, f32 ? 32 : 64, kBM, f32, CU_TENSOR_MAP_L2_PROMOTION_NONE);
   return m;
+}
+
+// True while the caller of this thread promises that no kernel in flight writes a w (or LoRA B)
+// operand: a dependent stream kernel then reads its first boxes of w before the previous kernel ends.
+inline bool &constant_weights() {
+  static thread_local bool on = false;
+  return on;
 }
 
 struct Launch {
@@ -278,7 +286,7 @@ template <class Epi> static void launch_stream(const Launch &l, const Epi &epi) 
   static bool configured[64] = {};
   if (l.dev >= 64 || !configured[l.dev]) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        kStrSmem + StreamEpi::kSmem));
+                                        kSmemLimit));
     if (l.dev < 64) configured[l.dev] = true;
   }
   cudaLaunchAttribute attr[1];
@@ -287,14 +295,20 @@ template <class Epi> static void launch_stream(const Launch &l, const Epi &epi) 
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(static_cast<unsigned>(l.p.stride), 1, 1);
   cfg.blockDim = dim3(32 * kStrWarps, 1, 1);
-  cfg.dynamicSmemBytes = kStrSmem + StreamEpi::kSmem;
+  // As many stages as one SM has shared memory for: its CTAs, and those of the next stream kernel,
+  // run one at a time, so that none waits for TMEM while it holds back another.
+  Params p = l.p;
+  const int stage = (p.a_boxes + 2) * kHalfBytes;
+  p.stages = std::min(kStrStages, (kSmemLimit - kStrFixed - StreamEpi::kSmem) / stage);
+  p.early = constant_weights();
+  cfg.dynamicSmemBytes = kStrFixed + StreamEpi::kSmem + p.stages * stage;
   cfg.stream = at::cuda::getCurrentCUDAStream();
   cfg.attrs = attr;
   cfg.numAttrs = 1;
   if constexpr (Epi::kLane) {
-    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, l.maps, epi, l.p));
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, l.maps, epi, p));
   } else {
-    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, l.maps, StreamEpi{}, l.p));
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, l.maps, StreamEpi{}, p));
     const int64_t lanes = int64_t(l.p.total_work / l.p.cnt) * std::min(l.p.a_boxes * kBoxN, l.p.M);
     cfg.gridDim = dim3(static_cast<unsigned>((lanes + l.p.fold_lanes - 1) / l.p.fold_lanes), 1, 1);
     cfg.blockDim = dim3(kFoldThreads, 1, 1);

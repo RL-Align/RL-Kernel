@@ -274,6 +274,8 @@ struct Params {
   // stream: FP32 subtree sums of the trees inside a run [trees, 3, rows, kLaneN] (segments 0-3, 4-7,
   // LoRA term) and of the trees cut by a run boundary [slots, 9, rows, kLaneN] (first segment, LoRA).
   float *whole, *part;
+  int stages;           // stream: of the shared-memory ring
+  bool early;           // stream: the first boxes of B load before the previous kernel is done
   float *spill;         // [CTAs, kSpillFloats] (cnt == 8)
   const float *carry;   // kChain: [M, ld_carry] FP32 start value of the chain, or null
   int64_t ld_carry;
@@ -756,11 +758,10 @@ __global__ void __launch_bounds__(kThreads, 1)
 // ---------------------------------------------------------------------------------------------
 constexpr int kStrWarps = 7;
 constexpr int kStrSlots = kTmemCols / kLaneN;  // 4 accumulators of 128 columns
-constexpr int kStrStages = 8;                  // of 24 KB (one A box), or 6 of 32 KB
+constexpr int kStrStages = 9;                  // at most, of 24 KB (one A box) or 32 KB
 constexpr int kStrParts = 9;
 constexpr int kStrRows = 128;
-static_assert(kStrStages * 3 * kHalfBytes == kStageArea && 6 * 4 * kHalfBytes == kStageArea);
-constexpr int kStrSmem = 1024 + kStageArea + 8 * (2 * kStrStages + 2 * kStrSlots) + 16;
+constexpr int kStrFixed = 1024 + 8 * (2 * kStrStages + 2 * kStrSlots) + 16;
 
 // Run r = items [run_begin(r), run_begin(r + 1)); tree t = items [t * cnt, +cnt). chunk > 0: runs of
 // `chunk` items, CTA c takes runs c, c + grid, ...; chunk == 0: one run per CTA, of even length.
@@ -791,9 +792,9 @@ __global__ void __launch_bounds__(32 * kStrWarps, 1)
   using namespace seg8;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   const uint32_t base = (smem_u32(smem_raw) + 1023u) & ~1023u;
-  const uint32_t bar0 = base + kStageArea;
-  const int kSt = p.a_boxes == 1 ? kStrStages : 6;
+  const int kSt = p.stages;
   const uint32_t stage_bytes = (p.a_boxes + 2) * kHalfBytes, b_off = p.a_boxes * kHalfBytes;
+  const uint32_t bar0 = base + kSt * stage_bytes;
   auto full_bar = [&](int s) { return bar0 + 8u * s; };
   auto empty_bar = [&](int s) { return bar0 + 8u * (kStrStages + s); };
   auto slot_full = [&](int s) { return bar0 + 8u * (2 * kStrStages + s); };
@@ -818,7 +819,8 @@ __global__ void __launch_bounds__(32 * kStrWarps, 1)
   if (warp == 6) tmem_alloc<1>(scratch, kTmemCols);
   __syncthreads();
   const uint32_t tm0 = ld_shared_b32(scratch);
-  grid_wait();
+  // Warps 4-5 may load the first round of B before they wait (below); warp 6 only follows them.
+  if (warp < 4 || !p.early) grid_wait();
 
   const int runs = p.chunk > 0 ? (p.total_work + p.chunk - 1) / p.chunk : p.stride;
   const int halves = (p.n_live + p.n_mid - 1) / p.n_mid;
@@ -839,41 +841,63 @@ __global__ void __launch_bounds__(32 * kStrWarps, 1)
       const int me = warp - 4;  // even / odd stages
       const uint32_t one = elect_one();
       if (one) prefetch_tmap(&maps.a), prefetch_tmap(&maps.b);
-      Ring r{me, 0};
-      int turn = 0;
-      bool first_round = true;
       const int bytes = p.a_boxes * p.a_bytes + p.b_boxes * kHalfBytes;
-      auto load = [&](const CUtensorMap *a, const CUtensorMap *b, bool a_mn, bool b_mn, int m0, int n,
-                      int k) {
-        if (!first_round) mbar_wait(empty_bar(r.s), r.phase ^ 1);
-        const uint32_t sa = base + r.s * stage_bytes, bar = full_bar(r.s);
-        if (one) mbar_arrive_expect_tx(bar, bytes);
-        tma_box<1>(sa, a, k, m0, a_mn, bar, one);
-        if (p.a_boxes == 2) tma_box<1>(sa + kHalfBytes, a, k, m0 + kBoxN, a_mn, bar, one);
-        tma_box<1>(sa + b_off, b, k, n, b_mn, bar, one);
-        if (p.b_boxes == 2) tma_box<1>(sa + b_off + kHalfBytes, b, k, n + p.n_half, b_mn, bar, one);
-        r.next(2, kSt);
-        if (r.s == me) first_round = false;
-      };
-      for (int run = blockIdx.x; run < runs; run += p.stride) {
-        const int w1 = run_begin(p, run + 1);
-        int w = run_begin(p, run), t = w / p.cnt, z = w % p.cnt;
-        for (; w < w1; ++w) {
-          const int m0 = t / halves * rows, n = tree_col(p, t % halves), k0 = z * p.seg_tiles * kBK;
-          for (int j = turn ^ me; j < p.seg_tiles; j += 2)
-            load(&maps.a, &maps.b, p.a_mn, p.b_mn, m0, n, k0 + j * kBK);
-          turn = (turn + p.seg_tiles) & 1;
-          if (++z == p.cnt) {
-            if (p.lora) {
-              if (turn == me)
-                load(&maps.la[min(n / p.lora_ns, 1)], &maps.lb, false, p.lb_mn, m0, n, 0);
-              turn ^= 1;
+      // Calls f(A map, B map, A MN-major, B MN-major, row, column, k) for the stages of this warp in
+      // order until it returns false.
+      auto stages = [&](auto &&f) {
+        int turn = 0;
+        for (int run = blockIdx.x; run < runs; run += p.stride) {
+          const int w1 = run_begin(p, run + 1);
+          int w = run_begin(p, run), t = w / p.cnt, z = w % p.cnt;
+          for (; w < w1; ++w) {
+            const int m0 = t / halves * rows, n = tree_col(p, t % halves), k0 = z * p.seg_tiles * kBK;
+            for (int j = turn ^ me; j < p.seg_tiles; j += 2) {
+              if (!f(&maps.a, &maps.b, p.a_mn, p.b_mn, m0, n, k0 + j * kBK)) return;
             }
-            z = 0;
-            ++t;
+            turn = (turn + p.seg_tiles) & 1;
+            if (++z == p.cnt) {
+              if (p.lora) {
+                if (turn == me &&
+                    !f(&maps.la[min(n / p.lora_ns, 1)], &maps.lb, false, p.lb_mn, m0, n, 0))
+                  return;
+                turn ^= 1;
+              }
+              z = 0;
+              ++t;
+            }
           }
         }
+      };
+      auto load_a = [&](int s, const CUtensorMap *a, bool a_mn, int m0, int k) {
+        const uint32_t sa = base + s * stage_bytes, bar = full_bar(s);
+        tma_box<1>(sa, a, k, m0, a_mn, bar, one);
+        if (p.a_boxes == 2) tma_box<1>(sa + kHalfBytes, a, k, m0 + kBoxN, a_mn, bar, one);
+      };
+      auto load_b = [&](int s, const CUtensorMap *b, bool b_mn, int n, int k) {
+        const uint32_t sb = base + s * stage_bytes + b_off, bar = full_bar(s);
+        if (one) mbar_arrive_expect_tx(bar, bytes);  // of the whole stage, before its first byte
+        tma_box<1>(sb, b, k, n, b_mn, bar, one);
+        if (p.b_boxes == 2) tma_box<1>(sb + kHalfBytes, b, k, n + p.n_half, b_mn, bar, one);
+      };
+      if (p.early) {  // no kernel in flight writes B (constant_weights)
+        int s = me;  // sequence number = stage in the first round
+        stages([&](const CUtensorMap *, const CUtensorMap *b, bool, bool b_mn, int, int n, int k) {
+          load_b(s, b, b_mn, n, k);
+          s += 2;
+          return s < kSt;
+        });
+        grid_wait();
       }
+      Ring r{me, 0};
+      int seq = me;
+      stages([&](const CUtensorMap *a, const CUtensorMap *b, bool a_mn, bool b_mn, int m0, int n, int k) {
+        if (seq >= kSt) mbar_wait(empty_bar(r.s), r.phase ^ 1);
+        if (seq >= kSt || !p.early) load_b(r.s, b, b_mn, n, k);
+        load_a(r.s, a, a_mn, m0, k);
+        r.next(2, kSt);
+        seq += 2;
+        return true;
+      });
     }
   } else if (warp == 6) {
     {

@@ -253,9 +253,10 @@ def install_sampler_hook() -> None:
             raise RuntimeError(f"sampled {ids.shape[0]} ids for {hidden.shape[0]} strict rows")
         from . import graphs
 
-        if graphs.replay_pending():
-            # a replayed strict decode graph (plan item 25): no host read here; the sampled ids are
-            # range-checked on the device and every flag is read at SGLang's post-sampling sync
+        if graphs.flags_pending():
+            # a replayed strict decode graph (plan item 25), or an eager step with deferred checks: no
+            # host read here; the sampled ids are range-checked on the device and every flag is read at
+            # SGLang's post-sampling sync
             if return_logprob and head.sampled_logprob is not None:
                 with graphs.replay_flags(logits_output) as step:
                     lp, step.flags = head.replayed_logprob(hidden, sample, ids, step.flag, graphs.FLAG_TARGET)

@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "../stream_launch_sm100.cuh"
+
 namespace {
 
 // ---------------------------------------------------------------------------------- decode tables
@@ -47,6 +49,8 @@ struct DecodeStep {
 
 // One CTA per row.
 __global__ void __launch_bounds__(kTableThreads) decode_tables_kernel(const DecodeStep s) {
+  rlk_sm100::launch_dependents();
+  rlk_sm100::wait_previous();
   const int r = blockIdx.x, tid = threadIdx.x;
   const int64_t end = s.end[r], origin = s.origin[r], slot = s.slot[r], req = s.req[r];
   const bool row_ok = req >= 0 && req < s.req_rows && end >= 1 && end <= s.req_cols && origin >= 0;
@@ -132,18 +136,38 @@ __device__ __forceinline__ float row_meansq(const Norms &p, const float *v, floa
   return __fmul_rn(__shfl_sync(0xffffffffu, sum, 0), p.inv_h);
 }
 
+// The BF16 value at p, or +0 where `on` is false. Without a branch, so that the loads of a loop are
+// all in flight at once.
+__device__ __forceinline__ unsigned short load_if(const __nv_bfloat16 *p, bool on) {
+  unsigned short v;
+  asm volatile(
+      "{\n.reg .pred q;\nsetp.ne.b32 q, %2, 0;\nmov.b16 %0, 0;\n@q ld.global.b16 %0, [%1];\n}\n"
+      : "=&h"(v) : "l"(p), "r"(static_cast<int>(on)));
+  return v;
+}
+__device__ __forceinline__ float widen(unsigned short v) {
+  return __bfloat162float(__ushort_as_bfloat16(v));
+}
+
 // One CTA per run of rows.
 __global__ void __launch_bounds__(kNormThreads) boundary_norms_kernel(const Norms p) {
+  rlk_sm100::launch_dependents();
+  rlk_sm100::wait_previous();
   __shared__ float part1[kMaxChunks], part2[kMaxChunks];
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  auto column = [&](int j) { return (warp + kNormWarps * j) * 32 + lane; };
+  auto exists = [&](int j) { return warp + kNormWarps * j < p.chunks; };
   float g1[kMaxPerWarp], g2[kMaxPerWarp], v[kMaxPerWarp];
+  unsigned short b1[kMaxPerWarp], b2[kMaxPerWarp];
 #pragma unroll
   for (int j = 0; j < kMaxPerWarp; ++j) {
-    const int c = warp + kNormWarps * j, col = c * 32 + lane;
-    v[j] = g1[j] = g2[j] = 0.0f;
-    if (c >= p.chunks) continue;
-    if (p.w1 != nullptr) g1[j] = __fadd_rn(1.0f, __bfloat162float(p.w1[col]));
-    g2[j] = __bfloat162float(p.w2[col]);
+    b1[j] = load_if(p.w1 + column(j), exists(j) && p.w1 != nullptr);
+    b2[j] = load_if(p.w2 + column(j), exists(j));
+  }
+#pragma unroll
+  for (int j = 0; j < kMaxPerWarp; ++j) {
+    g1[j] = __fadd_rn(1.0f, widen(b1[j]));
+    g2[j] = widen(b2[j]);
     if (!p.plain_gain2) g2[j] = __fadd_rn(1.0f, g2[j]);
   }
   for (int row = blockIdx.x; row < p.M; row += gridDim.x) {
@@ -158,9 +182,11 @@ __global__ void __launch_bounds__(kNormThreads) boundary_norms_kernel(const Norm
     const int64_t at = static_cast<int64_t>(row) * p.H;
 #pragma unroll
     for (int j = 0; j < kMaxPerWarp; ++j) {
-      const int c = warp + kNormWarps * j;
-      if (c < p.chunks) v[j] = known ? __bfloat162float(x[c * 32 + lane]) : __uint_as_float(0x7fc00000u);
+      b1[j] = load_if(x + column(j), exists(j) && known);
+      b2[j] = load_if(p.residual + at + column(j), exists(j) && p.residual != nullptr);
     }
+#pragma unroll
+    for (int j = 0; j < kMaxPerWarp; ++j) v[j] = known ? widen(b1[j]) : __uint_as_float(0x7fc00000u);
     const float ms1 = row_meansq(p, v, part1), r1 = rsqrtf(__fadd_rn(ms1, p.eps1));
 #pragma unroll
     for (int j = 0; j < kMaxPerWarp; ++j) {
@@ -169,7 +195,7 @@ __global__ void __launch_bounds__(kNormThreads) boundary_norms_kernel(const Norm
       float y = __fmul_rn(v[j], r1);
       if (p.w1 != nullptr) y = __fmul_rn(y, g1[j]);
       y = bf(y);
-      if (p.residual != nullptr) y = bf(__fadd_rn(__bfloat162float(p.residual[at + col]), y));
+      if (p.residual != nullptr) y = bf(__fadd_rn(widen(b2[j]), y));
       if (p.res_out != nullptr) p.res_out[at + col] = __float2bfloat16_rn(y);
       v[j] = y;
     }
@@ -235,9 +261,8 @@ std::vector<torch::Tensor> muse_decode_tables_sm100(torch::Tensor meta, torch::T
                sliding.data_ptr<int>(), l, l + rows, l + 2 * rows, flag.data_ptr<int>(),
                static_cast<int>(rows), static_cast<int>(full_pages),
                static_cast<int>(sliding_pages), static_cast<int>(max_len), check_slots};
-  decode_tables_kernel<<<static_cast<unsigned>(rows), kTableThreads, 0,
-                         at::cuda::getCurrentCUDAStream()>>>(s);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  rlk_sm100::stream_launch(decode_tables_kernel, dim3(static_cast<unsigned>(rows)), kTableThreads, 0,
+                           s);
   return {lens[0], lens[1], lens[2], full, sliding};
 }
 
@@ -302,9 +327,15 @@ std::vector<torch::Tensor> muse_boundary_norms_sm100(torch::Tensor x,
     p.inv_h = 1.0f / static_cast<float>(H);
     p.eps1 = static_cast<float>(eps1);
     p.eps2 = static_cast<float>(eps2);
-    boundary_norms_kernel<<<static_cast<unsigned>(std::min<int64_t>(M, 4 * int64_t(sms))),
-                            kNormThreads, 0, at::cuda::getCurrentCUDAStream()>>>(p);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    const auto grid = static_cast<unsigned>(std::min<int64_t>(M, 4 * int64_t(sms)));
+    if (p.ids == nullptr) {
+      rlk_sm100::stream_launch(boundary_norms_kernel, dim3(grid), kNormThreads, 0, p);
+    } else {
+      // The first kernel of a step starts after everything before it (such as a weight update): the
+      // kernels that follow may read weights early (seg8s::constant_weights).
+      boundary_norms_kernel<<<grid, kNormThreads, 0, at::cuda::getCurrentCUDAStream()>>>(p);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
   }
   std::vector<torch::Tensor> result;
   if (res.defined()) result.push_back(res);

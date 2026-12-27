@@ -15,6 +15,8 @@ covers the raw offset norms and the zero padding rows of ``lm_head``.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from itertools import chain
+from operator import eq, is_
 from typing import Any
 
 import torch
@@ -35,7 +37,10 @@ class SGLangWeightViews:
         self.model = model
         self.slice_of = slice_of
         self.params = dict(model.named_parameters())
-        self.signature = self.storage_signature()
+        self._modules = tuple(model.modules())
+        self._children = [dict(m._modules) for m in self._modules]
+        self._names, self._objects = self._registered_params()
+        self._storages = self._param_storages()
         self.handed: dict[str, torch.Tensor] = {}
         self.digests: dict[str, int] = {}
 
@@ -65,16 +70,29 @@ class SGLangWeightViews:
 
     def storage_signature(self) -> tuple:
         return tuple(
-            (name, p.data.data_ptr(), tuple(p.data.shape), p.data.dtype)
-            for name, p in self.params.items()
+            (name, p.data_ptr(), tuple(p.shape), p.dtype) for name, p in self.params.items()
         )
 
+    def _registered_params(self) -> tuple[list[str], list[Any]]:
+        tables = [m._parameters for m in self._modules]
+        return list(chain.from_iterable(tables)), list(
+            chain.from_iterable(t.values() for t in tables)
+        )
+
+    def _param_storages(self) -> tuple[list[int], list[torch.Size], list[torch.dtype]]:
+        params = self.params.values()
+        return [p.data_ptr() for p in params], [p.shape for p in params], [p.dtype for p in params]
+
     def current(self) -> bool:
-        """True while every parameter object and storage is the one these views read."""
-        now = dict(self.model.named_parameters())
-        if now.keys() != self.params.keys() or any(now[k] is not v for k, v in self.params.items()):
+        """True while every parameter object and storage is the one these views read. Every forward
+        asks, so this compares what ``named_parameters`` walks (the submodules and parameters each
+        module registers, by identity) without building its names."""
+        if not all(map(eq, [m._modules for m in self._modules], self._children)):
             return False
-        return self.storage_signature() == self.signature
+        names, objects = self._registered_params()
+        if names != self._names or not all(map(is_, objects, self._objects)):
+            return False
+        return self._param_storages() == self._storages
 
     def mark_updated(self) -> None:
         """Bump the version counter of every view handed out (in-place loads keep storage but
