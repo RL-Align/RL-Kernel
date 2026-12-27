@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+import os
+from pathlib import Path
+
+import pytest
+import torch
+
+from rl_engine.models.longcat_video_avatar.image_latent_conditioning import (
+    ImageLatentConditioner,
+    frame_timesteps,
+)
+from rl_engine.models.longcat_video_avatar.schedule_phase_plan import SchedulePhasePlan
+from rl_engine.models.longcat_video_avatar.video_latent_layout import VideoLatentLayout
+
+
+def test_frame_timesteps():
+    t = SchedulePhasePlan().timesteps
+    layout = VideoLatentLayout()
+    steps = frame_timesteps(t, layout)
+    assert steps.dtype == torch.bfloat16 and steps.shape == (8, 24)
+    assert not steps[:, 0].any()
+    assert torch.equal(steps[:, 1:], t.bfloat16()[:, None].expand(8, 23))
+    assert torch.equal(frame_timesteps(t[2], layout), steps[2:3])
+    with pytest.raises(ValueError, match="timestep"):
+        frame_timesteps(t.view(2, 4), layout)
+
+
+@torch.random.fork_rng()
+@torch.no_grad()
+def test_image_conditioning():
+    root = os.getenv("LONGCAT_VIDEO_ROOT")
+    if not root or not torch.cuda.is_available():
+        pytest.skip("requires LONGCAT_VIDEO_ROOT and CUDA")
+    from longcat_video.pipeline_longcat_video_avatar import (
+        AutoencoderKLWan,
+        LongCatVideoAvatarPipeline,
+    )
+    from PIL import Image
+
+    native = ImageLatentConditioner(Path(root)).cuda()
+    vae = (
+        AutoencoderKLWan.from_pretrained(Path(root) / "vae", torch_dtype=torch.bfloat16)
+        .eval()
+        .cuda()
+    )
+    pipe = LongCatVideoAvatarPipeline(None, None, vae, None, None, model_type="avatar-v1.5")
+    layout = VideoLatentLayout()
+    torch.manual_seed(17)
+    image = Image.fromarray(torch.randint(256, (534, 897, 3), dtype=torch.uint8).numpy())
+    height, width = pipe.get_condition_shape(image, "480p", scale_factor_spatial=16)
+    assert (height, width) == (layout.height, layout.width)
+    pixels = pipe.video_processor.preprocess(image, height=height, width=width, resize_mode="crop")
+    noise = torch.randn(1, *layout.latent_shape, device="cuda")
+    expected = pipe.prepare_latents(
+        image=pixels.cuda().bfloat16(),
+        num_cond_frames=1,
+        dtype=torch.float32,
+        device="cuda",
+        latents=noise.clone(),
+    )
+    original = noise.clone()
+    actual = native(image, noise, layout)
+    assert actual.shape == (1, 16, 24, 60, 104) and actual.dtype == torch.float32
+    assert torch.equal(actual, expected)
+    assert torch.equal(noise, original)
+    assert torch.equal(actual, native(image, noise, layout))
+    with pytest.raises(ValueError, match="bucket"):
+        native(image.transpose(Image.Transpose.TRANSPOSE), noise, layout)
+    with pytest.raises(ValueError, match="layout"):
+        native(image, noise.transpose(-1, -2), layout)
+    with pytest.raises(ValueError, match="FP32"):
+        native(image, noise.bfloat16(), layout)
