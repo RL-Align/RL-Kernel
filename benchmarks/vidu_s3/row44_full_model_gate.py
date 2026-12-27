@@ -16,7 +16,10 @@ Avatar a prompt and a reference change. For ``--steps`` updates it checks:
   velocities all change;
 * a replay under the updated adapter does **not** match the rollout of the previous version, so
   the parity check does see a missed sync;
-* the loss is finite and lower at the end; the base weights keep their bytes and get no gradient;
+* the loss is finite and falls: the mean of the last (up to) five steps is below the mean of the
+  first five. Single steps are noisy, because a change of one BF16 step in the adapter already
+  moves a few-step trajectory (at a learning rate of 2e-6 the loss still jumps by about 20%);
+* the base weights keep their bytes and get no gradient;
 * with ``--reference`` (a report of an earlier process), the common steps have the same losses and
   the same adapter bytes.
 
@@ -135,6 +138,12 @@ def base_checksums(fx: S.AvatarFixture) -> list[int]:
     ]
 
 
+def loss_ends(losses: Sequence[float]) -> tuple[float, float]:
+    """Mean loss of the first and of the last ``min(5, n // 2)`` steps."""
+    k = max(1, min(5, len(losses) // 2))
+    return sum(losses[:k]) / k, sum(losses[-k:]) / k
+
+
 def compare_prefix(history: Sequence[dict], reference: Sequence[dict]) -> dict:
     """Losses and adapter digests of the steps two processes have in common."""
     n = min(len(history), len(reference))
@@ -158,9 +167,9 @@ def run(
     """``steps`` updates with every per-step check; returns the per-step history."""
     tag = f"{fx.cfg.variant}.{len(fx.layer_ids)}L.n{steps}"
     spec = LoRASpec(rank, 2.0 * rank, kinds=DENSE)
-    loss_fn = distillation_loss(
-        teacher_velocities(fx, inputs, window, spec, arm=arm, linear_fn=linear_fn)
-    )
+    targets = teacher_velocities(fx, inputs, window, spec, arm=arm, linear_fn=linear_fn)
+    target_power = float(torch.stack([t.square().mean() for t in targets]).mean())
+    loss_fn = distillation_loss(targets)
     base = base_checksums(fx)
     loop = UpdateLoop(
         fx,
@@ -224,12 +233,13 @@ def run(
     )
     g.flag(f"{tag}.missed_sync_is_visible", not stale["pass"], first_drift=stale["first_drift"])
     losses = [h["loss"] for h in history]
+    first, last = loss_ends(losses)
     g.flag(
-        f"{tag}.loss_finite_and_lower",
-        all(math.isfinite(x) for x in losses) and losses[-1] < losses[0],
-        first=losses[0],
-        last=losses[-1],
-        lowest=min(losses),
+        f"{tag}.loss_finite_and_falls",
+        all(math.isfinite(x) for x in losses) and last < first,
+        first_mean=first,
+        last_mean=last,
+        target_power=target_power,
     )
     g.flag(
         f"{tag}.base_weights_untouched",
@@ -246,7 +256,7 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--rank", type=int, default=16)
-    ap.add_argument("--lr", type=float, default=5e-4)
+    ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--window", type=int, nargs=2, default=None, help="default: the last one")
     ap.add_argument("--layers", type=int, default=None, help="smoke: first N blocks only")
     ap.add_argument("--gpus", type=int, default=None, help="cards for the Pro blocks")

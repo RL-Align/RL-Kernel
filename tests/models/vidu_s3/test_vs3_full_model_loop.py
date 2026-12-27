@@ -38,7 +38,12 @@ def test_a_zero_learning_rate_fails_the_effect_checks():
     g = Gate("t")
     R.run(g, fx, inputs, windows[0], steps=3, rank=4, lr=0.0, arm="golden", linear_fn=fake_lora)
     bad = {c["name"].rsplit(".", 1)[1] for c in g.checks if not c["pass"]}
-    assert bad == {"every_update_effective", "missed_sync_is_visible", "loss_finite_and_lower"}
+    assert bad == {"every_update_effective", "missed_sync_is_visible", "loss_finite_and_falls"}
+
+
+def test_loss_ends_average_up_to_five_steps():
+    assert R.loss_ends([4.0, 1.0, 3.0]) == (4.0, 3.0)
+    assert R.loss_ends([float(x) for x in range(20)]) == (2.0, 17.0)
 
 
 def test_prefix_comparison():
