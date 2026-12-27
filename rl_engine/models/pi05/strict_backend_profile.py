@@ -24,10 +24,10 @@ OPERATORS: dict[str, tuple[str, set[tuple[int, ...]]]] = {
         | {(1024, 2048), (1024, 256), (1024, 2560), (2048, 1024), (1024, 4096), (4096, 1024)},
     ),
     "time_features": ("float32", {(1024,)}),
-    # Time MLP, action projections, modulation layer and value head.
+    # Patch projection, time MLP, action projections, modulation layer and value head.
     "fp32_linear": (
         "float32",
-        {(1024, 1024), (32, 1024), (1024, 32), (1024, 3072)}
+        {(588, 1152), (1024, 1024), (32, 1024), (1024, 32), (1024, 3072)}
         | {(2048, 1024), (1024, 512), (512, 256), (256, 1)},
     ),
     # With the position table.

@@ -27,7 +27,7 @@ CALLS = [
     ("token_linear", "bfloat16", (2048, 16384), (16384, 2048), (1024, 2048), (1024, 256)),
     ("token_linear", "bfloat16", (1024, 2560), (2048, 1024), (1024, 4096), (4096, 1024)),
     ("time_features", "float32", (1024,)),
-    ("fp32_linear", "float32", (1024, 1024), (32, 1024), (1024, 32), (1024, 3072)),
+    ("fp32_linear", "float32", (588, 1152), (1024, 1024), (32, 1024), (1024, 32), (1024, 3072)),
     ("fp32_linear", "float32", (2048, 1024), (1024, 512), (512, 256), (256, 1)),
     ("patch_embed", "float32", (588, 1152)),
     ("layer_norm", "bfloat16", (1152,)),
@@ -131,12 +131,9 @@ def test_requested_state(profile, name, value):
 
 
 def test_missing_readback(profile):
-    """Every operator is needed, unless the caller names the operators."""
-    operators = OPERATORS.keys() - {"rms_norm"}
-    readbacks = [readback for readback in make_readbacks(profile) if readback.operator in operators]
+    readbacks = [x for x in make_readbacks(profile) if x.operator != "rms_norm"]
     with pytest.raises(ValueError, match=r"^no readback of \['rms_norm'\]\Z"):
-        check_run(profile, readbacks=readbacks)
-    check_run(profile, readbacks, operators=operators)
+        check_run(profile, readbacks)
 
 
 WRONG_SHAPE = {"shape": (2048, 4097)}
@@ -186,7 +183,7 @@ def test_other_platform(profile, record, monkeypatch, side):  # noqa: F811
 
 
 def test_comparison(profile, record):  # noqa: F811
-    """The engine stores the prefix and has no value head, the trainer recomputes the prefix."""
+    """The engine stores the prefix and skips ``value_pool``, the trainer recomputes the prefix."""
     operators = OPERATORS.keys() - {"value_pool"}
     stored = [x for x in make_readbacks(profile) if x.operator in operators]
     strict = replace(record, profile_id=profile.profile_id)
