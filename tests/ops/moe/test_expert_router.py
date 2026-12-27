@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -73,6 +74,25 @@ def _check_choices(actual, logits, bias, ids):
     return near.sum().item(), changed.sum().item()
 
 
+def _input_gradients(result, x, grad):
+    # Observe the actual backward GEMM. Recomputing dz @ w here would miss
+    # a premature BF16 cast of dz inside the frozen gate.
+    from rl_engine.backends.cuda.moe import expert_router as backend
+
+    gemm = backend._triton_gemm_fp32
+    dx_fp32 = None
+
+    def capture_dx(grad_logits, weight):
+        nonlocal dx_fp32
+        dx_fp32 = gemm(grad_logits, weight)
+        return dx_fp32
+
+    with patch.object(backend, "_triton_gemm_fp32", capture_dx):
+        dx, dz = torch.autograd.grad(result.weights, (x, result.logits), grad)
+    assert dx_fp32 is not None and dx_fp32.dtype == torch.float32
+    return dx, dz, dx_fp32
+
+
 @cuda
 @pytest.mark.ws1
 @pytest.mark.parametrize("biased", [False, True])
@@ -99,9 +119,11 @@ def test_rlinf_and_input_gradient(fp32_matmul, biased, tokens):
     reference = fixed / (fixed.sum(1, keepdim=True) + 1e-20) * 4
     _close(result.weights_fp32, reference)
     _close(result.weights, reference)
-    dx, dz = torch.autograd.grad(result.weights, (x, result.logits), grad)
+    dx, dz, dx_fp32 = _input_gradients(result, x, grad)
     expected, ref_dz = torch.autograd.grad(reference, (ref_x, logits), grad.float())
     _close(dz, ref_dz, "gradient_accuracy")
+    _close(dx_fp32, expected, "gradient_accuracy")
+    _bits(dx, dx_fp32.bfloat16())
     _close(dx, expected, "gradient_accuracy")
     assert torch.isfinite(dx).all() and dx.count_nonzero() and w.grad is bias.grad is None
     native_sum = selected / (selected.sum(1, keepdim=True) + 1e-20) * 4
@@ -131,6 +153,7 @@ def test_rlinf_and_input_gradient(fp32_matmul, biased, tokens):
                 weights=weights.numel(),
                 changed_bf16=(result.weights != weights.bfloat16()).sum().item(),
                 changed_fp32=(result.weights_fp32 != weights).sum().item(),
+                max_dx_fp32=(dx_fp32 - expected).abs().max().item(),
                 max_dx=(dx - expected).abs().max().item(),
                 dx_rms=expected.square().mean().sqrt().item(),
             )
