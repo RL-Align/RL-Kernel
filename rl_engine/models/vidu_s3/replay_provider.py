@@ -194,6 +194,8 @@ class ReplayProvider:
         for key in adapter.tensors:
             if by_key[key].requires_grad:
                 raise ProviderError(f"{key}: the base weight must be frozen under an adapter")
+            if any(t.device != by_key[key].device for t in adapter.tensors[key]):
+                raise ProviderError(f"{key}: the adapter is not on the device of its base weight")
         self._by_key = by_key
 
     @property

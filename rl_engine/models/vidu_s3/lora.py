@@ -151,9 +151,17 @@ def init_adapter(
     *,
     seed: int,
     device: torch.device | str = "cpu",
+    layer_devices: Sequence[torch.device | str] | None = None,
     b_zero: bool = True,
 ) -> Adapter:
-    """``A`` uniform in ``±1/sqrt(K)``, ``B`` zero (``b_zero=False``: small random B, for tests)."""
+    """``A`` uniform in ``±1/sqrt(K)``, ``B`` zero (``b_zero=False``: small random B, for tests).
+
+    ``layer_devices`` (one per entry of ``layers``) puts each pair on the card of its block, for a
+    fixture whose blocks are spread over several cards; the values do not depend on it.
+    """
+    if layer_devices is not None and len(layer_devices) != len(layers):
+        raise AdapterError(f"{len(layer_devices)} layer devices for {len(layers)} layers")
+    where = dict(zip(layers, layer_devices)) if layer_devices is not None else {}
     g = torch.Generator(device="cpu").manual_seed(seed)
     tensors: dict[str, tuple[Tensor, Tensor]] = {}
     for key, t in lora_targets(cfg, layers, spec.kinds).items():
@@ -162,8 +170,8 @@ def init_adapter(
         a = (torch.rand(a_shape, generator=g) * 2 - 1) * bound
         b = torch.zeros(b_shape) if b_zero else torch.randn(b_shape, generator=g) * bound
         tensors[key] = (
-            a.to(spec.dtype).to(device).requires_grad_(True),
-            b.to(spec.dtype).to(device).requires_grad_(True),
+            a.to(spec.dtype).to(where.get(t.layer, device)).requires_grad_(True),
+            b.to(spec.dtype).to(where.get(t.layer, device)).requires_grad_(True),
         )
     return Adapter(spec, tensors, 0, tuple(layers))
 
