@@ -35,31 +35,94 @@ from tools.validation.models import vace_native_common as common
 FIXTURE, CHECKPOINT = "vace-recipe", "wan2.1-vace-1.3b"
 ARMS = ("recipe", "diffusers", "omni", "omni-compiled")
 WARMUP, REPEATS, ROUNDS = 5, 20, 3
-RUN_FIELDS = {
-    *("schema_version", "run_id", "job", "arm", "round", "started_at", "command"),
-    *("inputs", "sources", "environment", "settings", "attention", "pair_ms", "memory"),
-    *("condition_sha256", "load_average"),
+TORCH = "2.14.0"
+ARM_SOURCES = {
+    "recipe": {"identity-grpo", "diffusers==0.35.0"},
+    "diffusers": {"diffusers==0.43.0"},
+    "omni": {"vllm_omni", "diffusers==0.43.0"},
+    "omni-compiled": {"vllm_omni", "diffusers==0.43.0"},
 }
-INPUT_FIELDS = {
-    *("fixture", "fixture_sha256", "reference_image_sha256", "initial_latents_sha256"),
-    *("checkpoint", "checkpoint_revision", "runner_sha256"),
+# Parameters by dtype. Diffusers keeps 140 in FP32. The engine fuses q, k and v.
+ARM_DTYPES = {
+    "recipe": {"torch.float32": 1264},
+    "diffusers": {"torch.bfloat16": 1124, "torch.float32": 140},
+    "omni": {"torch.bfloat16": 1084},
+    "omni-compiled": {"torch.bfloat16": 1084},
 }
-MEMORY_FIELDS = {
+# Self and cross attention of 30 main and 15 control blocks, in two CFG branches.
+CALLS = 2 * (30 + 15) * 2
+# Channels of the condition: content to keep, content to change, mask.
+PARTS = {"kept": slice(0, 16), "changed": slice(16, 32), "mask": slice(32, 96)}
+
+# The fields of each level. A name without a mapping holds a value that is not empty.
+CHECKED_APART = object()
+MACHINE_FIELDS = dict.fromkeys(("gpu", "gpu_count", "sm", "driver", "cuda"))
+VERSION_FIELDS = dict.fromkeys(("torch", "diffusers", "transformers", "accelerate"))
+INPUT_FIELDS = dict.fromkeys(
+    (
+        *("fixture", "fixture_sha256", "reference_image_sha256", "initial_latents_sha256"),
+        *("checkpoint", "checkpoint_revision", "runner_sha256"),
+    )
+)
+MEMORY_FIELDS = dict.fromkeys(
     f"{phase}_peak_{kind}_bytes"
     for phase in ("encode", "denoise")
     for kind in ("allocated", "reserved")
+)
+# ``check_program`` compares the sources and the parameters with the tables above.
+PROGRAM_FIELDS = {
+    "sources": CHECKED_APART,
+    "settings": {
+        **dict.fromkeys(
+            (
+                *("unset_variables", "matmul_allow_tf32", "cudnn_allow_tf32", "vae_dtype"),
+                *("text_encoder_dtype", "condition_dtype", "hint_scale_dtype", "hint_scale"),
+                *("timestep_dtype", "timesteps"),
+            )
+        ),
+        "transformer_dtypes": CHECKED_APART,
+        "modules_on_card_bytes": dict.fromkeys(("transformer", "text_encoder", "vae")),
+    },
+    "attention": dict.fromkeys(("backend", "query_dtype", "calls", "compiled_regions")),
 }
+RUN_FIELDS = {
+    **dict.fromkeys(("schema_version", "run_id", "job", "arm", "round", "started_at", "command")),
+    **dict.fromkeys(("pair_ms", "condition_sha256", "load_average")),
+    **PROGRAM_FIELDS,
+    "inputs": INPUT_FIELDS,
+    "environment": {**MACHINE_FIELDS, "versions": VERSION_FIELDS, "revisions": {}},
+    "memory": MEMORY_FIELDS,
+}
+DIFFERENCE_FIELDS = dict.fromkeys(("max_abs", "relative_l2", "unequal_values", "values"))
 REPORT_FIELDS = {
-    *("schema_version", "verdict", "profile_id", "machine", "torch", "job", "inputs", "arms"),
-    *("timing", "condition_difference", "condition_repeat"),
+    **dict.fromkeys(("schema_version", "profile_id", "torch", "job")),
+    "verdict": dict.fromkeys(("valid", "runs")),
+    "machine": MACHINE_FIELDS,
+    "inputs": INPUT_FIELDS,
+    "arms": dict.fromkeys(
+        ARMS,
+        {
+            **PROGRAM_FIELDS,
+            **dict.fromkeys(("commands", "run_ids")),
+            "versions": VERSION_FIELDS,
+            "memory": MEMORY_FIELDS,
+        },
+    ),
+    "timing": {
+        **dict.fromkeys(("step", "warmup", "repeats", "rounds", "order")),
+        **dict.fromkeys(("median_ms", "round_median_ms"), dict.fromkeys(ARMS)),
+        **dict.fromkeys(("ratio_to_diffusers_by_round", "pair_ms"), dict.fromkeys(ARMS)),
+        "load_average": dict.fromkeys(ARMS),
+    },
+    "condition_difference": dict.fromkeys(
+        (f"{arm}_vs_recipe" for arm in ARMS[1:]),
+        # Both reference images of the fixture have a latent frame.
+        dict.fromkeys(
+            (*PARTS, "kept_reference_frame_0", "kept_reference_frame_1"), DIFFERENCE_FIELDS
+        ),
+    ),
+    "condition_repeat": dict.fromkeys(ARMS, dict.fromkeys(("sha256", "max_abs"))),
 }
-ARM_FIELDS = {"sources", "settings", "attention", "versions", "commands", "run_ids", "memory"}
-TIMING_FIELDS = {
-    *("step", "warmup", "repeats", "rounds", "order", "median_ms", "round_median_ms"),
-    *("ratio_to_diffusers_by_round", "pair_ms", "load_average"),
-}
-# Channels of the condition: content to keep, content to change, mask.
-PARTS = {"kept": slice(0, 16), "changed": slice(16, 32), "mask": slice(32, 96)}
 
 
 class Meter:
@@ -151,7 +214,7 @@ def load_recipe_arm(args, fixture):
 def load_diffusers_arm(args, fixture):
     from diffusers import AutoencoderKLWan, WanVACEPipeline
 
-    sources = {"diffusers": common.check_source("diffusers==0.43.0")}
+    sources = {"diffusers==0.43.0": common.check_source("diffusers==0.43.0")}
     # As in the example of the pipeline: the VAE in FP32, the rest in BF16.
     vae = AutoencoderKLWan.from_pretrained(
         str(args.model), subfolder="vae", torch_dtype=torch.float32
@@ -293,6 +356,7 @@ def run(args, cache: Path) -> None:
         raise RuntimeError("the compiled run did not use its own cache")
 
     received = meter.received
+    check_condition(args.arm, received[condition], fixture)
     scale = received[f"{condition}_scale"]
     record = {
         "schema_version": "vace-native-pipelines-v1",
@@ -316,9 +380,10 @@ def run(args, cache: Path) -> None:
             "runner_sha256": runner_sha256(),
         },
         "sources": sources,
-        "environment": environment(
-            packages=("torch", "diffusers", "transformers", "accelerate"), sources=()
-        ),
+        "environment": {
+            **environment(packages=tuple(VERSION_FIELDS), sources=()),
+            "gpu_count": torch.cuda.device_count(),
+        },
         "settings": {
             "unset_variables": list(unset),
             "matmul_allow_tf32": torch.backends.cuda.matmul.allow_tf32,
@@ -347,23 +412,61 @@ def run(args, cache: Path) -> None:
     print(args.arm, args.round, median(meter.pair_ms[WARMUP:]), meter.memory, flush=True)
 
 
-def _fields(label: str, value: Any, expected: set[str]) -> None:
-    if not isinstance(value, Mapping) or set(value) != expected:
+def check_fields(label: str, value: Any, expected: Any) -> None:
+    """Refuse a missing, an unknown or an empty field, at each level that ``expected`` names."""
+    if expected is CHECKED_APART:
+        if not isinstance(value, Mapping) or not value:
+            raise ValueError(f"{label}: expected fields, got {value!r}")
+    elif isinstance(expected, Mapping):
         found = set(value) if isinstance(value, Mapping) else set()
-        raise ValueError(f"{label}: fields differ: {sorted(found ^ expected)}")
+        if not isinstance(value, Mapping) or found != set(expected):
+            raise ValueError(f"{label}: fields differ: {sorted(found ^ set(expected))}")
+        for name, fields in expected.items():
+            check_fields(f"{label} {name}", value[name], fields)
+    elif isinstance(value, Mapping):
+        raise ValueError(f"{label}: expected a value, got the fields {sorted(value)}")
+    elif value is None or value in ("", [], ()):
+        raise ValueError(f"{label}: empty")
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            check_fields(label, item, None)
+
+
+def check_program(label: str, arm: str, found: Mapping[str, Any], torch_version: str) -> None:
+    """Refuse an arm that did not run the pinned program with the declared weights and kernels."""
+    if torch_version != TORCH:
+        raise ValueError(f"{label}: torch {torch_version}, expected {TORCH}")
+    sources = found["sources"]
+    if set(sources) != ARM_SOURCES[arm] or any(
+        sources[name] not in common.source_records(name) for name in sources
+    ):
+        raise ValueError(f"{label}: the sources are not the pinned ones: {sources}")
+    dtypes = found["settings"]["transformer_dtypes"]
+    if dtypes != ARM_DTYPES[arm]:
+        raise ValueError(f"{label}: the weights are {dtypes}, not {ARM_DTYPES[arm]}")
+    attention = found["attention"]
+    kernel = tuple(attention[name] for name in ("backend", "query_dtype", "calls"))
+    if kernel != ("flash", "c10::BFloat16", CALLS):
+        raise ValueError(f"{label}: unexpected attention {attention}")
+    regions = CALLS // 2 if arm == "omni-compiled" else 0
+    if attention["compiled_regions"] != regions:
+        raise ValueError(
+            f"{label}: expected {regions} compiled regions, got {attention['compiled_regions']}"
+        )
+
+
+def check_condition(label: str, value: torch.Tensor, fixture: Mapping[str, Any]) -> None:
+    shape = (1, 96, *(fixture["latent"][k] for k in ("frames", "height", "width")))
+    if value.shape != shape:
+        raise ValueError(f"{label}: condition of shape {tuple(value.shape)}, expected {shape}")
+    if not value.isfinite().all():
+        raise ValueError(f"{label}: the condition has a value that is not finite")
 
 
 def check_run(record: Mapping[str, Any]) -> None:
-    """Refuse a run that is incomplete or did not use the declared attention."""
+    """Refuse a run that is incomplete or did not use the declared program and attention."""
     label = f"{record.get('arm')} round {record.get('round')}"
-    _fields(label, record, RUN_FIELDS)
-    _fields(f"{label} inputs", record["inputs"], INPUT_FIELDS)
-    _fields(f"{label} memory", record["memory"], MEMORY_FIELDS)
-    for name in ("run_id", "job", "command", "started_at", "sources", "condition_sha256"):
-        if not record[name]:
-            raise ValueError(f"{label}: empty {name}")
-    if not all(record["inputs"].values()):
-        raise ValueError(f"{label}: empty input digest")
+    check_fields(label, record, RUN_FIELDS)
     if record["arm"] not in ARMS:
         raise ValueError(f"unknown arm {record['arm']!r}")
     pairs = record["pair_ms"]
@@ -373,16 +476,7 @@ def check_run(record: Mapping[str, Any]) -> None:
         raise ValueError(f"{label}: expected the load average before and after the steps")
     if not all(type(value) is int and value > 0 for value in record["memory"].values()):
         raise ValueError(f"{label}: memory must be positive")
-    attention = record["attention"]
-    if (attention["backend"], attention["query_dtype"]) != ("flash", "c10::BFloat16"):
-        raise ValueError(f"{label}: unexpected attention {attention}")
-    # A digest of the results does not show the dtype that the weights were loaded in.
-    dtypes = record["settings"]["transformer_dtypes"]
-    want = "torch.float32" if record["arm"] == "recipe" else "torch.bfloat16"
-    if max(dtypes, key=dtypes.get) != want:
-        raise ValueError(f"{label}: the weights are {dtypes}, not {want}")
-    if (record["arm"] == "omni-compiled") != bool(attention["compiled_regions"]):
-        raise ValueError(f"{label}: {attention['compiled_regions']} compiled regions")
+    check_program(label, record["arm"], record, record["environment"]["versions"]["torch"])
 
 
 def check_job(runs: Sequence[Mapping[str, Any]]) -> None:
@@ -390,11 +484,17 @@ def check_job(runs: Sequence[Mapping[str, Any]]) -> None:
     for record in runs:
         check_run(record)
     expected = [(r, arm) for r in range(ROUNDS) for arm in ARMS[r:] + ARMS[:r]]
-    order = [(r["round"], r["arm"]) for r in sorted(runs, key=lambda r: r["started_at"])]
+    ordered = sorted(runs, key=lambda r: r["started_at"])
+    order = [(r["round"], r["arm"]) for r in ordered]
     if order != expected:
         raise ValueError(f"expected the runs {expected} in this order, got {order}")
     if len({record["run_id"] for record in runs}) != len(runs):
         raise ValueError("one process is counted twice")
+    # A run lasts at least as long as its timed steps.
+    starts = [datetime.fromisoformat(record["started_at"]) for record in ordered]
+    for record, start, following in zip(ordered, starts, starts[1:]):
+        if (following - start).total_seconds() * 1000 < sum(record["pair_ms"]):
+            raise ValueError(f"{record['arm']} round {record['round']}: runs overlap in time")
     fixture = require_fixture(FIXTURE, CHECKPOINT)
     for name, value in (
         ("fixture_sha256", fixture_fingerprint(fixture)),
@@ -406,7 +506,7 @@ def check_job(runs: Sequence[Mapping[str, Any]]) -> None:
 
     def shared(record):
         found = record["environment"]
-        machine = {k: found[k] for k in ("gpu", "sm", "driver", "cuda")}
+        machine = {k: found[k] for k in MACHINE_FIELDS}
         return record["job"], record["inputs"], machine, found["versions"]["torch"]
 
     if any(shared(record) != shared(runs[0]) for record in runs):
@@ -458,19 +558,21 @@ def build_report(
     by_arm = {
         arm: sorted((r for r in runs if r["arm"] == arm), key=lambda r: r["round"]) for arm in ARMS
     }
-    for record in runs:
-        found = tensor_sha256(conditions[record["arm"], record["round"]])
-        if found != record["condition_sha256"]:
-            raise ValueError(f"{record['arm']} round {record['round']}: condition digest differs")
-    medians = {arm: [median(r["pair_ms"][WARMUP:]) for r in found] for arm, found in by_arm.items()}
     fixture = require_fixture(FIXTURE, CHECKPOINT)
+    for record in runs:
+        label = f"{record['arm']} round {record['round']}"
+        value = conditions[record["arm"], record["round"]]
+        check_condition(label, value, fixture)
+        if tensor_sha256(value) != record["condition_sha256"]:
+            raise ValueError(f"{label}: condition digest differs")
+    medians = {arm: [median(r["pair_ms"][WARMUP:]) for r in found] for arm, found in by_arm.items()}
     references = len(fixture["reference_images"])
     first = runs[0]
-    machine = {k: first["environment"][k] for k in ("gpu", "sm", "driver", "cuda")}
+    machine = {k: first["environment"][k] for k in MACHINE_FIELDS}
     torch_version = first["environment"]["versions"]["torch"]
     return {
         "schema_version": "vace-native-pipelines-report-v1",
-        "verdict": {"valid": True, "runs": len(runs), "checked_by": ["check_job", "check_report"]},
+        "verdict": {"valid": True, "runs": len(runs)},
         "profile_id": f"cuda-sm{''.join(map(str, machine['sm']))}-torch{torch_version}",
         "machine": machine,
         "torch": torch_version,
@@ -526,23 +628,17 @@ def build_report(
 
 
 def check_report(report: Mapping[str, Any]) -> None:
-    """Refuse a report with a missing or an unknown field at the levels that hold results.
+    """Refuse a report with a missing, an unknown or an empty field at any level.
 
     Row 03(a) gives time, memory and the condition. The arms encode and sample on their own, so
     a velocity, a hint or a log-probability from them cannot be compared and has no field here.
     """
-    _fields("report", report, REPORT_FIELDS)
-    _fields("inputs", report["inputs"], INPUT_FIELDS)
-    _fields("arms", report["arms"], set(ARMS))
+    check_fields("report", report, REPORT_FIELDS)
     for arm, found in report["arms"].items():
-        _fields(arm, found, ARM_FIELDS)
-        _fields(f"{arm} memory", found["memory"], MEMORY_FIELDS)
-        if len(found["commands"]) != ROUNDS or not all(found["commands"]):
+        check_program(arm, arm, found, found["versions"]["torch"])
+        if len(found["commands"]) != ROUNDS:
             raise ValueError(f"{arm}: missing command")
-    _fields("timing", report["timing"], TIMING_FIELDS)
-    _fields("condition", report["condition_difference"], {f"{a}_vs_recipe" for a in ARMS[1:]})
-    _fields("condition repeat", report["condition_repeat"], set(ARMS))
-    if report["verdict"].get("valid") is not True:
+    if report["verdict"]["valid"] is not True:
         raise ValueError("no verdict")
 
 

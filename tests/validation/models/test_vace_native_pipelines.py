@@ -36,9 +36,54 @@ def trace(calls=8, name=FLASH, dtype=BF16, regions=0):
     return [public, event(name, dtype), kernel] * calls + [region] * regions
 
 
-def condition(seed=0):
-    values = torch.randn(1, 96, 11, 4, 4, generator=torch.Generator().manual_seed(seed))
-    return values.bfloat16()
+def condition(seed=0, height=4, width=4):
+    generator = torch.Generator().manual_seed(seed)
+    return torch.randn(1, 96, 11, height, width, generator=generator).bfloat16()
+
+
+# The two conditions of a synthetic job. Tests change a clone.
+job_condition = functools.lru_cache(functools.partial(condition, height=30, width=52))
+
+
+def raw_sha256(value):
+    return hashlib.sha256(value.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+
+
+def set_condition(runs, conditions, arm, r, value):
+    """Another condition with its true digest, as a run would store it."""
+    conditions[arm, r] = value
+    next(x for x in runs if (x["arm"], x["round"]) == (arm, r))["condition_sha256"] = raw_sha256(
+        value
+    )
+
+
+# Names in the checkpoint, and those that ``_keep_in_fp32_modules`` of Diffusers 0.43.0 selects.
+# The engine fuses q, k and v of the self-attention: 4 parameters fewer in each of 45 blocks.
+DTYPES = {
+    "recipe": {"torch.float32": 1264},
+    "diffusers": {"torch.bfloat16": 1124, "torch.float32": 140},
+    "omni": {"torch.bfloat16": 1084},
+    "omni-compiled": {"torch.bfloat16": 1084},
+}
+PROGRAMS = {
+    "recipe": {"identity-grpo": "revision", "diffusers==0.35.0": "version"},
+    "diffusers": {"diffusers==0.43.0": "version"},
+    "omni": {"vllm_omni": "version", "diffusers==0.43.0": "version"},
+    "omni-compiled": {"vllm_omni": "revision", "diffusers==0.43.0": "version"},
+}
+
+
+def sources_of(arm):
+    pins = common.SOURCES
+    return {
+        name: {kind: pins[name][kind], "clean": True, "files": pins[name]["files"]}
+        for name, kind in PROGRAMS[arm].items()
+    }
+
+
+@functools.lru_cache
+def job_digest(value):
+    return raw_sha256(value)
 
 
 def make_job():
@@ -47,9 +92,9 @@ def make_job():
     for r in range(3):
         for i in range(4):
             arm = native.ARMS[(i + r) % 4]
-            value = condition(0 if arm == "recipe" else 1)
+            value = job_condition(0 if arm == "recipe" else 1)
             conditions[arm, r] = value
-            compiled = 4 if arm == "omni-compiled" else 0
+            compiled = 90 if arm == "omni-compiled" else 0
             runs.append(
                 {
                     "schema_version": "vace-native-pipelines-v1",
@@ -68,29 +113,43 @@ def make_job():
                         "checkpoint_revision": "b" * 40,
                         "runner_sha256": native.runner_sha256(),
                     },
-                    "sources": {arm: {"clean": True}},
+                    "sources": sources_of(arm),
                     "environment": {
                         "gpu": "card",
+                        "gpu_count": 1,
                         "sm": [12, 0],
                         "driver": "1",
                         "cuda": "13.0",
-                        "versions": {"torch": "2.14.0", "diffusers": arm},
+                        "versions": {
+                            "torch": "2.14.0",
+                            "diffusers": arm,
+                            "transformers": "1",
+                            "accelerate": "1",
+                        },
+                        "revisions": {},
                     },
                     "settings": {
-                        "transformer_dtypes": {
-                            "torch.float32" if arm == "recipe" else "torch.bfloat16": 9
-                        }
+                        "unset_variables": list(common.UNSET_VARIABLES),
+                        "matmul_allow_tf32": arm == "recipe",
+                        "cudnn_allow_tf32": True,
+                        "transformer_dtypes": dict(DTYPES[arm]),
+                        "vae_dtype": "torch.float32",
+                        "text_encoder_dtype": "torch.bfloat16",
+                        "modules_on_card_bytes": {"transformer": 3, "text_encoder": 2, "vae": 1},
+                        "condition_dtype": "torch.bfloat16",
+                        "hint_scale_dtype": "float",
+                        "hint_scale": 1.0,
+                        "timestep_dtype": "torch.int64",
+                        "timesteps": list(range(25, 0, -1)),
                     },
                     "attention": common.check_attention(
-                        trace(regions=compiled), 8, regions=compiled
+                        trace(180, regions=compiled), 180, regions=compiled
                     ),
                     # With the warm-up: the median of all 25 is 13, of the last 20 it is 15.5.
                     "pair_ms": [float(t + (r if arm == "omni" else 0)) for t in range(1, 26)],
                     "load_average": [1.0, 2.0 + r],
                     "memory": dict.fromkeys(native.MEMORY_FIELDS, 1024 + r),
-                    "condition_sha256": hashlib.sha256(
-                        value.view(torch.uint8).numpy().tobytes()
-                    ).hexdigest(),
+                    "condition_sha256": job_digest(value),
                 }
             )
     return runs, conditions
@@ -271,11 +330,11 @@ def test_report_joins_a_complete_job(tmp_path):
     assert report["condition_difference"]["omni_vs_recipe"]["kept"]["max_abs"] > 0
 
 
-def refused(match, change, conditions=None):
-    runs, stored = make_job()
+def refused(match, change):
+    runs, conditions = make_job()
     change(runs)
     with pytest.raises(ValueError, match=match):
-        native.build_report(runs, conditions or stored)
+        native.build_report(runs, conditions)
 
 
 def test_the_pipelines_get_the_fixture_images():
@@ -312,20 +371,16 @@ def test_arms_must_share_images():
         (("inputs", "checkpoint_revision"), "c" * 40, "inputs"),
         (("inputs", "fixture_sha256"), "c" * 64, "fixture_sha256"),
         (("inputs", "runner_sha256"), "c" * 64, "runner_sha256"),
-        (("inputs", "initial_latents_sha256"), "", "empty input"),
+        (("inputs", "initial_latents_sha256"), "", "initial_latents_sha256: empty"),
         (("environment", "gpu"), "another card", "machine"),
         (("environment", "versions", "torch"), "2.13.0", "torch"),
         (("environment", "versions", "diffusers"), "0.1", "environment changed"),
-        (("settings", "matmul_allow_tf32"), True, "settings changed"),
-        (("sources", "recipe"), {"clean": False}, "sources changed"),
+        (("settings", "matmul_allow_tf32"), False, "settings changed"),
+        (("environment", "gpu_count"), 2, "machine"),
         (("job",), "another job", "job"),
         (("command",), "", "command"),
         (("run_id",), "omni-1", "counted twice"),
         (("condition_sha256",), "c" * 64, "condition digest"),
-        (("attention", "backend"), "cudnn", "attention"),
-        (("attention", "query_dtype"), "float", "attention"),
-        (("attention", "compiled_regions"), 4, "compiled regions"),
-        (("settings", "transformer_dtypes"), {"torch.bfloat16": 9}, "weights"),
         (("pair_ms",), [1.0] * 24, "step times"),
         (("pair_ms",), [1.0] * 24 + [float("nan")], "step times"),
         (("pair_ms",), [1.0] * 24 + [0.0], "step times"),
@@ -342,6 +397,107 @@ def test_one_changed_run_is_refused(path, value, match):
         target[path[-1]] = value
 
     refused(match, change)
+
+
+def test_an_engine_checkout_must_be_the_same_in_all_rounds():
+    installed = sources_of("omni")
+    refused("sources changed", lambda runs: runs[3].update(sources=copy.deepcopy(installed)))
+
+
+@pytest.mark.parametrize(
+    "arm, path, value, match",
+    [
+        ("omni", ("sources",), {"x": {"clean": False}}, "sources"),
+        ("omni", ("sources",), {}, "sources"),
+        ("omni", ("sources", "vllm_omni", "clean"), False, "sources"),
+        ("omni", ("sources", "vllm_omni", "version"), "0.0.0", "sources"),
+        ("omni", ("sources", "vllm_omni", "velocity"), 0.0, "sources"),
+        ("recipe", ("sources", "identity-grpo", "files"), {}, "sources"),
+        ("diffusers", ("sources",), sources_of("recipe"), "sources"),
+        ("omni", ("attention", "backend"), "cudnn", "unexpected attention"),
+        ("omni", ("attention", "query_dtype"), "float", "unexpected attention"),
+        ("omni", ("attention", "calls"), 1, "unexpected attention"),
+        ("omni", ("attention", "calls"), 90, "unexpected attention"),
+        ("omni", ("attention", "compiled_regions"), 90, "0 compiled regions, got 90"),
+        ("omni-compiled", ("attention", "compiled_regions"), 0, "90 compiled regions, got 0"),
+        ("omni-compiled", ("attention", "compiled_regions"), 45, "90 compiled regions, got 45"),
+        ("recipe", ("settings", "transformer_dtypes"), DTYPES["omni"], "weights"),
+        ("diffusers", ("settings", "transformer_dtypes"), {"torch.bfloat16": 1264}, "weights"),
+        (
+            "omni",
+            ("settings", "transformer_dtypes"),
+            {"torch.bfloat16": 1083, "torch.float32": 1},
+            "weights",
+        ),
+        ("omni", ("environment", "versions", "torch"), "2.13.0", "torch 2.13.0"),
+    ],
+)
+def test_a_wrong_program_is_refused_in_all_rounds(arm, path, value, match):
+    """The same wrong value in each round of an arm: nothing changes between rounds."""
+
+    def change(target):
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = copy.deepcopy(value)
+
+    def all_rounds(runs):
+        for run in runs:
+            if run["arm"] == arm:
+                run["sources"] = copy.deepcopy(run["sources"])
+                change(run)
+
+    refused(f"{arm} round 0.*{match}", all_rounds)
+
+    if path[0] != "environment":
+        report = native.build_report(*make_job())
+        report["arms"][arm] = copy.deepcopy(report["arms"][arm])
+        change(report["arms"][arm])
+        with pytest.raises(ValueError, match=match):
+            native.check_report(report)
+
+
+def test_runs_that_overlap_are_refused():
+    def start(seconds, runs):
+        for i, run in enumerate(runs):
+            run["started_at"] = f"2026-12-27T14:00:{i * seconds:09.6f}+00:00"
+
+    # The steps of a run take 0.325 s, those of the last omni run 0.375 s.
+    runs, conditions = make_job()
+    start(0.4, runs)
+    native.build_report(runs, conditions)
+    refused("overlap", lambda runs: start(0.3, runs))
+    refused("overlap", lambda runs: start(0.001, runs))
+
+
+@pytest.mark.parametrize("r", range(3))
+@pytest.mark.parametrize("arm", ["recipe", "omni"])
+def test_every_condition_is_checked(arm, r):
+    good = job_condition(1)
+    broken = []
+    for value in (float("nan"), float("inf")):
+        broken.append(good.clone())
+        broken[-1][0, 95, 10, 29, 51] = value
+    for value, match in (
+        *((value, "not finite") for value in broken),
+        (good[:, :, :1], "shape"),
+        (good[:, :95], "shape"),
+        (good[0], "shape"),
+    ):
+        runs, conditions = make_job()
+        set_condition(runs, conditions, arm, r, value)
+        with pytest.raises(ValueError, match=f"{arm} round {r}: .*{match}"):
+            native.build_report(runs, conditions)
+
+
+def test_the_condition_of_round_0_is_compared():
+    runs, conditions = make_job()
+    expected = native.condition_difference(job_condition(0), job_condition(1), 2)
+    for r in (1, 2):
+        set_condition(runs, conditions, "omni", r, job_condition(0).clone())
+        set_condition(runs, conditions, "recipe", r, job_condition(1).clone())
+    found = native.build_report(runs, conditions)["condition_difference"]
+    assert found["omni_vs_recipe"] == found["diffusers_vs_recipe"] == expected
+    assert expected["mask"]["max_abs"] > 0
 
 
 def test_timing_needs_all_rounds():
@@ -371,18 +527,56 @@ def test_every_input_is_named(field):
     refused(field, lambda runs: runs[0]["inputs"].pop(field))
 
 
+def levels(value, place=()):
+    """The place of every mapping in a report."""
+    if isinstance(value, dict):
+        yield place
+        for key, item in value.items():
+            yield from levels(item, (*place, key))
+
+
+def at(value, place):
+    for key in place:
+        value = value[key]
+    return value
+
+
 def test_report_has_no_velocity(tmp_path):
     refused("velocity", lambda runs: runs[0].update(velocity=[0.0]))
+    for place in ("settings", "attention", "environment", "memory"):
+        refused("velocity", lambda runs: runs[0][place].update(velocity={"max_abs": 0.0}))
     clean = native.build_report(*make_job())
-    for place in ((), ("arms", "omni"), ("timing",), ("condition_difference",), ("inputs",)):
+    places = list(levels(clean))
+    assert ("condition_difference", "omni_vs_recipe", "kept") in places and len(places) > 60
+    for place in places:
+        for name in ("velocity", "hint", "log_prob"):
+            report = copy.deepcopy(clean)
+            at(report, place)[name] = {"max_abs": 0.0}
+            with pytest.raises(ValueError, match=f"{name}|sources|weights"):
+                native.write_report(report, tmp_path / "report.json")
+    # A result can also hide in a list or in place of a number.
+    for place in (("timing", "pair_ms", "omni"), ("arms", "omni", "run_ids")):
         report = copy.deepcopy(clean)
-        target = report
-        for key in place:
-            target = target[key]
-        target["velocity"] = {"max_abs": 0.0}
+        at(report, place)[0] = {"velocity": 0.0}
         with pytest.raises(ValueError, match="velocity"):
             native.write_report(report, tmp_path / "report.json")
     assert not (tmp_path / "report.json").exists()
+
+
+def test_no_level_of_the_report_may_be_incomplete():
+    clean = native.build_report(*make_job())
+    native.check_report(clean)
+    for place in levels(clean):
+        for name in at(clean, place):
+            report = copy.deepcopy(clean)
+            del at(report, place)[name]
+            with pytest.raises(ValueError):
+                native.check_report(report)
+            for empty in (None, "", [], {}):
+                report = copy.deepcopy(clean)
+                at(report, place)[name] = empty
+                with pytest.raises(ValueError):
+                    native.check_report(report)
 
 
 @pytest.mark.parametrize("field", sorted(native.REPORT_FIELDS))
@@ -409,11 +603,7 @@ def test_repeat_shows_a_condition_that_changed():
     changed = conditions["omni", 2].clone()
     changed[0, 0, 0, 0, 0] = 4.0
     expected = abs(4.0 - conditions["omni", 0][0, 0, 0, 0, 0].item())
-    conditions["omni", 2] = changed
-    raw = changed.view(torch.uint8).numpy().tobytes()
-    for run in runs:
-        if (run["arm"], run["round"]) == ("omni", 2):
-            run["condition_sha256"] = hashlib.sha256(raw).hexdigest()
+    set_condition(runs, conditions, "omni", 2, changed)
     repeat = native.build_report(runs, conditions)["condition_repeat"]
     assert repeat["omni"]["max_abs"] == expected and len(set(repeat["omni"]["sha256"])) == 2
     assert repeat["recipe"]["max_abs"] == 0
@@ -448,6 +638,16 @@ def test_condition_difference_parts():
     # Both sides get one cast to BF16, so an FP32 value that rounds to the reference is equal.
     rounded = native.condition_difference(reference, reference * (1 + 2**-12), 2)
     assert rounded["kept"]["max_abs"] == 0
+
+
+@pytest.mark.parametrize(
+    "channel, part", [(15, "kept"), (16, "changed"), (31, "changed"), (32, "mask"), (95, "mask")]
+)
+def test_each_channel_belongs_to_one_part(channel, part):
+    actual = condition().clone()
+    actual[0, channel, 5] += 8.0
+    found = native.condition_difference(condition(), actual, 2)
+    assert [name for name, value in found.items() if value["unequal_values"]] == [part]
 
 
 def test_condition_difference_refuses_what_it_cannot_compare():
