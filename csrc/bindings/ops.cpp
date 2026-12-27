@@ -689,6 +689,20 @@ void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Te
 void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
                              torch::Tensor row_ends, torch::Tensor indices, int64_t top_k,
                              int64_t threads);
+// Vidu S3 W4A8 dense / grouped GEMM (csrc/cuda/moe/vidu_w4a8_gemm.cu)
+int64_t vidu_w4a8_tile_rows();
+void vidu_w4a8_quantize(torch::Tensor x, std::optional<torch::Tensor> row_index,
+                        std::optional<torch::Tensor> expert_ids, torch::Tensor inv_smooth,
+                        torch::Tensor q, torch::Tensor row_scale);
+void vidu_w4a8_lora_down(torch::Tensor x, std::optional<torch::Tensor> row_index,
+                         std::optional<torch::Tensor> expert_ids, torch::Tensor a,
+                         torch::Tensor z);
+void vidu_w4a8_gemm(torch::Tensor q, torch::Tensor row_scale, torch::Tensor weight,
+                    torch::Tensor group_scale, torch::Tensor channel_scale, torch::Tensor y,
+                    std::optional<torch::Tensor> block_expert,
+                    std::optional<torch::Tensor> block_start,
+                    std::optional<torch::Tensor> expert_offsets, std::optional<torch::Tensor> z,
+                    std::optional<torch::Tensor> lora_b, double lora_scale);
 // DSv4 shared-expert clamped SwiGLU (csrc/cuda/activation/silu_and_mul_clamp.cu)
 std::vector<torch::Tensor> silu_and_mul_clamp_quant_forward(torch::Tensor z, double limit,
                                                             bool scale_ue8m0, bool write_h);
@@ -797,6 +811,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 indexer top-k: (score, local index) descending, vLLM ds4_bi order",
           py::arg("logits"), py::arg("row_starts"), py::arg("row_ends"),
           py::arg("indices"), py::arg("top_k"), py::arg("threads") = 0);
+    m.def("vidu_w4a8_tile_rows", &vidu_w4a8_tile_rows, "Rows per W4A8 GEMM tile");
+    m.def("vidu_w4a8_quantize", &vidu_w4a8_quantize,
+          "Vidu S3 W4A8: smoothed rows -> int8 rows and one fp32 scale per row",
+          py::arg("x"), py::arg("row_index"), py::arg("expert_ids"), py::arg("inv_smooth"),
+          py::arg("q"), py::arg("row_scale"));
+    m.def("vidu_w4a8_lora_down", &vidu_w4a8_lora_down,
+          "Vidu S3 W4A8: fp32 z = x A^T in a pinned order",
+          py::arg("x"), py::arg("row_index"), py::arg("expert_ids"), py::arg("a"), py::arg("z"));
+    m.def("vidu_w4a8_gemm", &vidu_w4a8_gemm,
+          "Vidu S3 W4A8 dense / grouped GEMM: s32 over all K, fp32 epilogue, optional LoRA",
+          py::arg("q"), py::arg("row_scale"), py::arg("weight"), py::arg("group_scale"),
+          py::arg("channel_scale"), py::arg("y"), py::arg("block_expert"),
+          py::arg("block_start"), py::arg("expert_offsets"), py::arg("z"), py::arg("lora_b"),
+          py::arg("lora_scale"));
     m.def("silu_and_mul_clamp_quant_forward", &silu_and_mul_clamp_quant_forward,
           "vLLM silu_and_mul_with_clamp fused with per-token-group FP8 quantization");
     m.def("silu_and_mul_clamp_backward", &silu_and_mul_clamp_backward_cuda,
