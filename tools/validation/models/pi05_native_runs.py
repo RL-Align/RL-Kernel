@@ -327,6 +327,16 @@ def tap_rlinf(model: rl.Pi0RL, tap: Tap) -> Iterator[None]:
         value = tap_heads("vision_v_proj", value)
         return tap_heads("vision_attention", attend(query, key, value, **kwargs))
 
+    def tap_gelu(gate: torch.Tensor, value: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        tower = tower_name(gate.shape[1])
+        gate, value = tap(f"{tower}_gate_proj", gate), tap(f"{tower}_up_proj", value)
+        return tap(f"{tower}_gated_gelu", gated_gelu(gate, value, **kwargs))
+
+    def tap_residual(x: Any, y: Any, gate: Any, **kwargs: Any) -> Any:
+        if x is None:
+            return None
+        return tap(f"{tower_name(x.shape[1])}_residual", gated_residual(x, y, gate, **kwargs))
+
     with (
         tap_modules(model, outputs, inputs, tap),
         patch.object(gemma, "_apply_rope", wrap_rope(gemma._apply_rope)),
