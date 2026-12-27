@@ -330,6 +330,16 @@ def k31_sparse_attn_tree_fwd(
     k_extra: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 def k31_fixed_tree(parts: list[torch.Tensor]) -> torch.Tensor: ...
+def k31_lora_add_rows(
+    base: torch.Tensor, deltas: list[torch.Tensor], scale: torch.Tensor, mask: torch.Tensor
+) -> None: ...
+def k31_combine_slots(
+    slots: torch.Tensor,
+    w: torch.Tensor,
+    delta: torch.Tensor | None = None,
+    scale: torch.Tensor | None = None,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor: ...
 def k31_indexer_scores(
     q8: torch.Tensor,
     w: torch.Tensor,

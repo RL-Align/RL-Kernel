@@ -57,6 +57,8 @@ logger = logging.getLogger(__name__)
 
 V4_SEAMS = ("gemm", "tp_reduce", "mla", "moe", "lm_head")
 _PATCHED = "_rlk_v4_native"
+#: on a partial whose sum every rank already has: ``(process group, the sum)``
+_REDUCED = "_rlk_reduced"
 
 _CTX: Any = None
 
@@ -218,6 +220,11 @@ def _install_tp_reduce() -> int:
                 if _on("tp_reduce") and input_.is_cuda and input_.dtype == torch.bfloat16:
                     _refuse_foreign_capture("tp_reduce")
                     _bump("tp_reduce")
+                    done = getattr(input_, _REDUCED, None)
+                    if done is not None and done[0] is coord.device_group:
+                        delattr(input_, _REDUCED)
+                        input_.copy_(done[1])
+                        return input_
                     out = sm.tp_tree_all_reduce(input_.contiguous(), coord.device_group)
                     # callers use the return value or rely on in-place: serve both
                     input_.copy_(out.view_as(input_))
@@ -315,6 +322,15 @@ def _put(out: torch.Tensor, rows: torch.Tensor, new: torch.Tensor) -> None:
         out[rows] = new
 
 
+def _add_lora(out: torch.Tensor, base: torch.Tensor, rows: torch.Tensor, d: torch.Tensor,
+              scale: Any) -> None:  # fmt: skip
+    """``out[rows] = lora_add(base[rows], d, scale)``; ``out`` still equals ``base`` there."""
+    if rows.dtype == torch.bool:
+        sm.lora_add_rows(out, [d], scale, rows)
+    else:
+        out[rows] = sm.lora_add(base[rows], d, scale)
+
+
 def _read_dense_lora_rows(bi: Any, t: int, device: torch.device, r: int):
     if getattr(bi, "permutation", None) is not None:
         raise RuntimeError("strict v4 LoRA: permuted LoRA batches are not supported")
@@ -386,11 +402,15 @@ def strict_forward_with_base(backend: Any, layer: Any, x: torch.Tensor, base_fn:
             if world > 1:
                 down = sm.tp_tree_all_reduce(down, coord.device_group)
             d = sm.strict_linear(down, b[bounds[0] : bounds[1]])
-            _put(out, idx, sm.lora_add(_take(full, idx), d, scale))
-        if reduce or world == 1 or coord.rank_in_group == 0:
+            _add_lora(out, full, idx, d, scale)
+        if reduce or world == 1:
             return out
-        # the caller still reduces this output: the other ranks contribute exact zeros
-        return torch.zeros_like(out)
+        # The caller still reduces this output: the other ranks contribute exact zeros. Every rank
+        # already has the sum, so it goes along and the patched all_reduce takes it. An op in
+        # between drops the attribute, and the reduction then runs.
+        part = out if coord.rank_in_group == 0 else torch.zeros_like(out)
+        setattr(part, _REDUCED, (coord.device_group, out.view_as(out)))
+        return part
     out = base.clone()
     if is_row and rows:
         coord = _row_host_group(host)
@@ -414,7 +434,7 @@ def strict_forward_with_base(backend: Any, layer: Any, x: torch.Tensor, base_fn:
         for i in range(len(bounds) - 1):
             lo, hi = bounds[i], bounds[i + 1]
             d = sm.lora_delta(xs, a[i * r : (i + 1) * r], b[lo:hi])
-            _put(out[:, lo:hi], idx, sm.lora_add(_take(base[:, lo:hi], idx), d, scale))
+            _add_lora(out[:, lo:hi], base[:, lo:hi], idx, d, scale)
     if reduce and is_row:
         coord = _row_host_group(host)
         if coord is not None:
@@ -883,6 +903,7 @@ def _moe_experts_forward(moe: Any, experts: Any, native: Callable[..., Any]):
             out = reduce(out, group.device_group)
             if inner is not None:
                 inner = reduce(inner, group.device_group)
+        joined = None
         if inner is not None:
             if experts.down_lora_b_weights.shape[1] != 1:
                 raise RuntimeError("strict v4 moe: per-expert down LoRA B needs shared-outer LoRAs")
@@ -890,8 +911,12 @@ def _moe_experts_forward(moe: Any, experts: Any, native: Callable[..., Any]):
             for slot, scale, rows in adapters:
                 b2 = decode_graph.pick(experts.down_lora_b_weights, slot)[0] / scale
                 d = sm.strict_linear(_take(inner, rows).reshape(-1, r_max), b2)
-                _put(out, rows, sm.lora_add(_take(out, rows), d.view(-1, k, d.shape[-1]), scale))
-        comb = sm.combine_slots(out, w)
+                d = d.view(-1, k, d.shape[-1])
+                if rows.dtype == torch.bool:  # a graph's one adapter: added while combining
+                    joined = (d, scale, rows)
+                else:
+                    out[rows] = sm.lora_add(out[rows], d, scale)
+        comb = sm.combine_slots(out, w, joined)
         _bump("moe")
         return comb
 

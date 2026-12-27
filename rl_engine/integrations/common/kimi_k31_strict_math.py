@@ -607,6 +607,26 @@ def _gather_rank_ordered(t: Tensor, group: Any) -> Tensor:
 
 #: bound on the gathered bytes per call; rows are independent so chunking changes no bit
 TP_REDUCE_CHUNK_BYTES = 256 * 1024 * 1024
+#: From these sizes on :func:`tp_tree_all_reduce` exchanges blocks instead of gathering every rank.
+#: B200: 117 MB gathered over 32 ranks 0.88 -> 0.63 ms, 235 MB over 8 ranks 0.46 -> 0.20 ms;
+#: 29 MB over 8 ranks gained nothing.
+TP_EXCHANGE_MIN_BYTES = 64 * 1024 * 1024
+TP_EXCHANGE_MIN_WORLD = 8
+
+
+def _exchange_tree(flat: Tensor, group: Any, world: int) -> Tensor:
+    """The fixed tree over the ranks of 1-D ``flat``, ``numel`` divisible by ``world``: rank ``b``
+    receives everyone's block ``b``, adds it up in rank order, and the results are gathered.
+    Elementwise, so the bits are those of gathering everything, for ``2 / world`` of the traffic."""
+    # bytes: every backend can move them, whatever it knows about BF16
+    got = torch.empty_like(flat)
+    dist.all_to_all_single(got.view(torch.uint8), flat.view(torch.uint8), group=group)
+    mine = fixed_tree(got.view(world, -1).unbind(0)).contiguous()
+    out = torch.empty_like(flat)
+    dist.all_gather_into_tensor(  # type: ignore[attr-defined]
+        out.view(torch.uint8), mine.view(torch.uint8), group=group
+    )
+    return out
 
 
 @traced("tp_reduce")
@@ -616,6 +636,12 @@ def tp_tree_all_reduce(partial: Tensor, group: Any) -> Tensor:
         return partial
     world = dist.get_world_size(group)
     flat = partial.reshape(-1, partial.shape[-1]) if partial.dim() > 1 else partial.view(1, -1)
+    if (
+        world >= TP_EXCHANGE_MIN_WORLD
+        and flat.numel() % world == 0
+        and flat.numel() * flat.element_size() * world >= TP_EXCHANGE_MIN_BYTES
+    ):
+        return _exchange_tree(flat.contiguous().view(-1), group, world).view(partial.shape)
     rows = flat.shape[0]
     row_bytes = max(1, flat.shape[1] * flat.element_size() * world)
     step = max(1, TP_REDUCE_CHUNK_BYTES // row_bytes)
@@ -1316,6 +1342,21 @@ def lora_add(base: Tensor, delta: Tensor, scale: float | Tensor) -> Tensor:
     return torch.add(base, delta.to(base.dtype), alpha=float(scale))
 
 
+def lora_add_rows(
+    base: Tensor, deltas: Sequence[Tensor], scale: float | Tensor, mask: Tensor
+) -> None:
+    """:func:`lora_add` in place on the rows of ``base [R, C]`` where ``mask [R]`` is set; the
+    columns of ``deltas`` side by side are the delta's (forward only, one kernel on a GPU). As for
+    :func:`lora_add`, a tensor ``scale`` is a power of two."""
+    if base.is_cuda and isinstance(scale, Tensor):
+        from rl_engine.backends.extension import _C
+
+        _C.k31_lora_add_rows(base, [d.to(base.dtype) for d in deltas], scale.float(), mask)
+        return
+    delta = deltas[0] if len(deltas) == 1 else torch.cat(list(deltas), dim=-1)
+    base.copy_(torch.where(mask[:, None], lora_add(base, delta, scale), base))
+
+
 def lora_delta(x: Tensor, a: Tensor, b: Tensor, slices: int = 1) -> Tensor:
     """Unscaled ``B (A x)``: two strict GEMMs, the down projection rounded to BF16 between them.
     ``slices``: of ``A``'s K."""
@@ -1487,8 +1528,24 @@ def expert_mlp_grouped(
     return out
 
 
-def combine_slots(out: Tensor, w: Tensor) -> Tensor:
-    """``sum_s w[:, s] * out[:, s]`` in router slot order, FP32, one rounding (#1040 combine)."""
+def combine_slots(
+    out: Tensor, w: Tensor, lora: tuple[Tensor, Tensor, Tensor] | None = None
+) -> Tensor:
+    """``sum_s w[:, s] * out[:, s]`` in router slot order, FP32, one rounding (#1040 combine).
+
+    ``lora``: ``(delta, scale, mask [T])``; the rows in ``mask`` first take :func:`lora_add` of
+    their ``delta [T, k, C]`` (``scale`` is a 0-d tensor holding a power of two). One kernel on a
+    GPU unless a gradient is needed."""
+    grad = torch.is_grad_enabled() and (out.requires_grad or w.requires_grad)
+    if out.is_cuda and out.dtype == torch.bfloat16 and not grad:
+        from rl_engine.backends.extension import _C
+
+        if lora is None:
+            return _C.k31_combine_slots(out, w.float())
+        return _C.k31_combine_slots(out, w.float(), lora[0], lora[1].float(), lora[2])
+    if lora is not None:
+        delta, scale, mask = lora
+        out = torch.where(mask[:, None, None], lora_add(out, delta, scale), out)
     acc = out[:, 0].float() * w[:, 0:1].float()
     for s in range(1, out.shape[1]):
         acc = acc + out[:, s].float() * w[:, s : s + 1].float()

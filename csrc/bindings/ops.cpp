@@ -907,6 +907,13 @@ torch::Tensor k31_sparse_attn_tree_fwd_cuda(torch::Tensor q, torch::Tensor k, to
                                             std::optional<torch::Tensor> k_extra);
 // Kimi-K3.1 BF16 rank-ordered balanced tree (csrc/cuda/utils/k31_fixed_tree.cu)
 torch::Tensor k31_fixed_tree_cuda(std::vector<torch::Tensor> parts);
+// Kimi-K3.1 strict LoRA add and slot combine (csrc/cuda/lora/k31_lora_combine.cu)
+void k31_lora_add_rows_cuda(torch::Tensor base, std::vector<torch::Tensor> deltas,
+                            torch::Tensor scale, torch::Tensor mask);
+torch::Tensor k31_combine_slots_cuda(torch::Tensor slots, torch::Tensor w,
+                                     std::optional<torch::Tensor> delta,
+                                     std::optional<torch::Tensor> scale,
+                                     std::optional<torch::Tensor> mask);
 // Kimi-K3.1 strict DSA indexer scores (csrc/cuda/attention/k31_indexer_scores.cu)
 torch::Tensor k31_indexer_scores_cuda(torch::Tensor q8, torch::Tensor w, torch::Tensor k8,
                                       torch::Tensor k_scale, torch::Tensor starts,
@@ -1325,6 +1332,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("k_extra") = std::nullopt);
     m.def("k31_fixed_tree", &k31_fixed_tree_cuda,
           "Kimi-K3.1 rank-ordered balanced tree over 2 / 4 / 8 / 16 / 32 BF16 tensors, BF16 at every node");
+    m.def("k31_lora_add_rows", &k31_lora_add_rows_cuda,
+          "Kimi-K3.1 strict LoRA add in place on the rows of a mask, FP32 with one BF16 rounding",
+          py::arg("base"), py::arg("deltas"), py::arg("scale"), py::arg("mask"));
+    m.def("k31_combine_slots", &k31_combine_slots_cuda,
+          "Kimi-K3.1 weighted sum of the routed-expert slots in router order, optional LoRA add",
+          py::arg("slots"), py::arg("w"), py::arg("delta") = std::nullopt,
+          py::arg("scale") = std::nullopt, py::arg("mask") = std::nullopt);
     m.def("k31_indexer_scores", &k31_indexer_scores_cuda,
           "Kimi-K3.1 strict DSA indexer scores (k31-indexer-fp8-payload-tree-fp32-v1), FP32 [T,S]");
 #endif

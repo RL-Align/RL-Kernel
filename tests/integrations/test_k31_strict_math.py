@@ -533,6 +533,72 @@ def test_combine_slots_is_sequential_fp32_with_one_rounding():
     assert torch.equal(_bits(sm.combine_slots(out, w)), _bits(acc.to(torch.bfloat16)))
 
 
+def _lora_rows(rows: int, cols: int, k: int = 1):
+    """Values over 16 binades with zeros of both signs and subnormals, a mask, and slot weights."""
+    g = torch.Generator().manual_seed(rows + cols)
+
+    def bf(s):
+        mag = torch.exp2(torch.randint(-8, 9, (rows, k, cols), generator=g).float())
+        x = (torch.randn(rows, k, cols, generator=g) * mag * s).to(torch.bfloat16)
+        special = torch.tensor([0, -0x8000, 1, -0x7FFF, 0x7F, 0x80], dtype=torch.int16)
+        n = min(cols, 6)
+        x[::2, :, :n] = special[:n].view(torch.bfloat16)
+        return x
+
+    return bf(1.0), bf(0.3), torch.rand(rows, generator=g) < 0.6, torch.rand(rows, k, generator=g)
+
+
+def test_combine_slots_adds_the_adapter_first():
+    out, delta, mask, w = _lora_rows(7, 40, 16)
+    joined = out.clone()
+    joined[mask] = sm.lora_add(out[mask], delta[mask], 2.0)
+    got = sm.combine_slots(out, w, (delta, torch.tensor(2.0), mask))
+    assert torch.equal(_bits(got), _bits(sm.combine_slots(joined, w)))
+    assert not torch.equal(_bits(got), _bits(sm.combine_slots(out, w)))
+    rows = out.flatten(1).clone()
+    parts = delta.flatten(1).split([100, 540], dim=1)
+    sm.lora_add_rows(rows, parts, torch.tensor(2.0), mask)
+    assert torch.equal(_bits(rows), _bits(joined.flatten(1)))
+
+
+@gpu
+@pytest.mark.parametrize("cols", [1, 5, 2048, 3584, 7169])
+@pytest.mark.parametrize("scale", [1.0, 0.5, 4.0])
+def test_lora_and_combine_kernels_have_the_reference_bits(cols, scale):
+    out, delta, mask, w = _lora_rows(37, cols, 16)
+    s = torch.tensor(scale)
+    want = sm.combine_slots(out, w)
+    want_lora = sm.combine_slots(out, w, (delta, s, mask))
+    o, d, m, wc, sc = _cuda(out, delta, mask, w, s)
+    assert torch.equal(_bits(sm.combine_slots(o, wc)).cpu(), _bits(want))
+    assert torch.equal(_bits(sm.combine_slots(o, wc, (d, sc, m))).cpu(), _bits(want_lora))
+    assert torch.equal(_bits(o).cpu(), _bits(out))  # only read
+    # in place, in a wider buffer whose other columns stay, with the delta in one or two pieces
+    base, dl = out[:, 0], delta[:, 0]
+    want_rows = base.clone()
+    sm.lora_add_rows(want_rows, [dl], s, mask)
+    for sizes in ([cols], [cols // 3, cols - cols // 3]):
+        wide = torch.full((37, cols + 3), 7.0, dtype=torch.bfloat16, device="cuda")
+        wide[:, 1 : cols + 1] = o[:, 0]
+        sm.lora_add_rows(wide[:, 1 : cols + 1], d[:, 0].split(sizes, dim=1), sc, m)
+        assert torch.equal(_bits(wide[:, 1 : cols + 1]).cpu(), _bits(want_rows))
+        assert (wide[:, 0] == 7).all() and (wide[:, cols + 1 :] == 7).all()
+
+
+@gpu
+def test_lora_and_combine_kernels_refuse_wrong_inputs():
+    from rl_engine import _C
+
+    out, delta, mask, w = _cuda(*_lora_rows(4, 8, 2))
+    s = torch.tensor(1.0, device="cuda")
+    with pytest.raises(RuntimeError, match="columns"):
+        _C.k31_lora_add_rows(out[:, 0].contiguous(), [delta[:, 0, :4]], s, mask)
+    with pytest.raises(RuntimeError, match="mask"):
+        _C.k31_lora_add_rows(out[:, 0].contiguous(), [delta[:, 0]], s, mask[:2])
+    with pytest.raises(RuntimeError, match="come together"):
+        _C.k31_combine_slots(out, w, delta)
+
+
 def test_expert_plan_orders_rows_by_expert_then_token_slot():
     ids = torch.tensor([[3, 1], [1, 3], [5, 1]])
     plan = sm.expert_plan(ids, 0, 4)

@@ -61,7 +61,7 @@ REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
     "logp": ("deterministic_logp_tile_stats",),
     "kda_conv": ("k31_kda_short_conv_fwd", "k31_kda_short_conv_decode"),
     "kda_norm": ("rmsnorm_gated_forward",),
-    "gemm": ("det_gemm_fwd_rhs_transposed", "k31_fixed_tree"),
+    "gemm": ("det_gemm_fwd_rhs_transposed", "k31_fixed_tree", "k31_lora_add_rows"),
     "tp_reduce": ("k31_fixed_tree",),
     "mla": (
         "det_gemm_fwd_rhs_transposed",
@@ -73,6 +73,8 @@ REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
     "moe": (
         "det_gemm_fwd_rhs_transposed",
         "k31_mxfp4_dequant_indexed",
+        "k31_lora_add_rows",
+        "k31_combine_slots",
         "situ_glu_fwd",
         "rmsnorm_forward",
     ),

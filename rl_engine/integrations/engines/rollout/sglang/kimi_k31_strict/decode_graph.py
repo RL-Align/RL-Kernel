@@ -312,19 +312,19 @@ def experts_partials(
     starts = starts.cumsum(0)  # starts[g] = rows of the slots before g
     GRAPH.count("expert_pairs", live.sum())
 
-    rows_x = x.index_select(0, tok)
     r_max, inner, joint = 0, None, None
     if adapter is not None:
         a13 = experts.gate_up_lora_a_weights
         if a13.shape[1] != 1:
             raise RuntimeError("strict v5 moe: per-expert gate/up LoRA A needs shared-outer LoRAs")
-        joint = sm.strict_linear(x, pick(a13, adapter.slot)[0]).index_select(0, tok)
+        joint = sm.strict_linear(x, pick(a13, adapter.slot)[0])
         if getattr(experts, "down_lora_a_weights", None) is not None:
             r_max = experts.down_lora_a_weights.shape[2]
             inner = x.new_zeros((p + 1, r_max))  # the last row takes what is dropped
     out = x.new_zeros((p + 1, w2.shape[1]))
 
     e_row = torch.where(live, key % n_local, 0)
+    one = torch.ones((), dtype=torch.float32, device=dev)  # SGLang's B holds the scale
 
     def adapter_rows(x_rows, buf, which, has, slices=1):
         """``x_rows @ buf[slot, expert]^T`` for the rows in ``has``;
@@ -348,23 +348,21 @@ def experts_partials(
         c1 = min(c0 + step, n_slots)
         mine = at < starts[c1] - starts[c0]
         src = torch.where(mine, at + starts[c0], 0)
-        dst = torch.where(mine, at + starts[c0], p)
+        src_tok = tok[src]
+        dst = torch.where(mine, order[src], p)  # its (token, slot); p takes what is dropped
         rg = torch.where(mine, gid[src] - c0, c1 - c0).to(torch.int32)
         e = torch.cat([g_expert[c0:c1], g_expert.new_full((1,), -1)])
-        gu = sm.det_grouped_linear(rows_x.index_select(0, src), dense(w13, s13, e, latent), rg)
+        gu = sm.det_grouped_linear(x.index_select(0, src_tok), dense(w13, s13, e, latent), rg)
         has = mine & lora_row[src]
         if adapter is not None:
             assert joint is not None
             r = joint.shape[1] // 2
-            jc = joint.index_select(0, src)
+            jc = joint.index_select(0, src_tok)
             b = experts.gate_up_lora_b_weights
             half = b.shape[2] // 2
-            d = torch.cat(
-                [adapter_rows(jc[:, :r], b[:, :, :half], e_row[src], has),
-                 adapter_rows(jc[:, r:], b[:, :, half:], e_row[src], has)],
-                dim=-1,
-            )  # fmt: skip
-            gu = torch.where(has[:, None], sm.lora_add(gu, d, 1.0), gu)
+            d = [adapter_rows(jc[:, :r], b[:, :, :half], e_row[src], has),
+                 adapter_rows(jc[:, r:], b[:, :, half:], e_row[src], has)]  # fmt: skip
+            sm.lora_add_rows(gu, d, one, has)
         act = sm.situ(gu, sm.SITU_BETA, sm.SITU_LINEAR_BETA)
         y = sm.det_grouped_linear(act, dense(w2, s2, e, inter), rg, slices)
         out.index_copy_(0, dst, y)
@@ -372,10 +370,7 @@ def experts_partials(
             ip = adapter_rows(act, experts.down_lora_a_weights, e_row[src], has, slices)
             inner.index_copy_(0, dst, torch.where(has[:, None], ip, torch.zeros_like(ip)))
 
-    def back(rows: torch.Tensor) -> torch.Tensor:
-        return torch.empty_like(rows[:p]).index_copy_(0, order, rows[:p]).view(t, k, -1)
-
-    return back(out), None if inner is None else back(inner), r_max
+    return out[:p].view(t, k, -1), None if inner is None else inner[:p].view(t, k, -1), r_max
 
 
 def _bf16(t: torch.Tensor) -> torch.Tensor:
