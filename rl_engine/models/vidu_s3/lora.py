@@ -236,14 +236,14 @@ class _LoRALinearFn(torch.autograd.Function):
         x, w, a, b, z = ctx.saved_tensors
         need_x, _, need_a, need_b = ctx.needs_input_grad[:4]
         dy = dy.contiguous()
-        if ctx.gemm == "tc" and dy.dtype != torch.bfloat16:
+        if ctx.gemm in ("tc", "tma") and dy.dtype != torch.bfloat16:
             dy = dy.to(torch.bfloat16)
         low, d_a, d_b = dm._lora_backward(
             dy, x, z, dm.LoRA(a, b, ctx.scale), ctx.gemm, need_a, need_b, need_x
         )
         dx = None
         if need_x:
-            dx = (dm.mm(dy, w, ctx.gemm) + low).to(x.dtype)
+            dx = (dm._dx(dy, w, ctx.gemm, lora=True) + low).to(x.dtype)
         return dx, None, d_a, d_b, None, None
 
 

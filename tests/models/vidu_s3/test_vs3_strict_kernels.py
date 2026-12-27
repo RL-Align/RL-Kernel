@@ -143,9 +143,38 @@ def test_full_strict_set_stays_close_to_the_golden(variant):
     assert math.isfinite(_rel(strict, golden)) and _rel(strict, golden) < 5e-2
 
 
-def test_strict_kernels_refuse_editing():
-    from rl_engine.models.vidu_s3.config import preset
+@pytest.mark.skipif(not fa4_available(), reason="needs FA4 on CUDA")
+@needs_sm90
+@pytest.mark.parametrize("variant", ["editing-pro", "editing-mini"])
+def test_full_strict_editing_streaming_equals_replay(variant):
     from rl_engine.models.vidu_s3.strict_kernels import strict_kernels
 
-    with pytest.raises(ValueError, match="Avatar"):
-        strict_kernels(preset("editing-mini"))
+    cfg = _config(variant)
+    fx = S.random_fixture(cfg, seed=1, device="cuda")
+    inputs = S.random_editing_inputs(
+        cfg, chunks=10, grid=(3, 4), seed=2, references=2, device="cuda"
+    )
+    ro = S.rollout(fx, inputs, kernels=strict_kernels(cfg), keep=True)
+    golden = S.rollout(fx, inputs).latents[0]
+    assert ro.evicted and _rel(ro.latents[0], golden) < 5e-2
+    rp = S.replay(
+        fx.trainable(), inputs, ro.trace, (6, 9), kernels=strict_kernels(cfg, replay=True)
+    )
+    report = S.parity_report(ro.ledger, rp.ledger, (6, 9))
+    assert report["pass"], report["first_drift"]
+
+
+@pytest.mark.skipif(not fa4_available(), reason="needs FA4 on CUDA")
+@needs_sm90
+@pytest.mark.parametrize("variant", ["avatar-pro", "avatar-mini", "editing-pro", "editing-mini"])
+def test_adapter_updates_keep_parity_under_the_full_strict_set(variant):
+    from benchmarks.vidu_s3 import row44_full_model_gate as R
+    from benchmarks.vidu_s3._gate import Gate
+    from benchmarks.vidu_s3.row53_full_mini_gate import session_for
+
+    fx = S.random_fixture(_config(variant), seed=1, device="cuda")
+    _, inputs, windows = session_for(fx.cfg, None, "cuda", grid=(3, 4))
+    g = Gate("t")
+    with S.deterministic_algorithms():
+        R.run(g, fx, inputs, windows[-1], steps=3, rank=4, lr=2e-3, arm="full")
+    assert all(c["pass"] for c in g.checks), [c for c in g.checks if not c["pass"]]

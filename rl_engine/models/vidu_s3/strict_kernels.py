@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Every strict Vidu S3 Avatar kernel in one :class:`Kernels` set (RFC #1015).
+"""Every strict Vidu S3 kernel in one :class:`Kernels` set (RFC #1015).
 
 The streaming driver runs the eager golden block with the operators in ``Kernels``
 replaced. :func:`strict_kernels` fills all of them:
@@ -78,23 +78,26 @@ def _moe(
 def strict_kernels(
     cfg: ViduS3Config, *, replay: bool = False, placement: BatchPlacement | None = None
 ) -> Kernels:
-    """The full strict set for an Avatar backbone; ``replay`` detaches the frozen segments."""
-    if not cfg.is_avatar:
-        raise ValueError("strict_kernels covers the Avatar backbones")
+    """The full strict set of a backbone; ``replay`` detaches the frozen segments.
+
+    Editing takes its phase tables from the reference (elementwise functions of the position),
+    because the ``positions`` hook only has the Avatar signature.
+    """
     from rl_engine.backends.cuda.vidu_s3 import dense_mlp as dm
-    from rl_engine.backends.cuda.vidu_s3.rope_tables import avatar_phase_tables
+    from rl_engine.backends.cuda.vidu_s3.rope_tables import apply_rotary, avatar_phase_tables
 
     return Kernels(
         joint_attention=JointAttention.for_numerics(
             cfg.numerics, backend="fa4", self_replay=replay, placement=placement
         ),
+        rotary=apply_rotary,
         linear=dm.strict_linear,
         norm=_norm,
         qk_norm_rope=_qk_norm_rope,
         gelu_mlp=partial(dm.gelu_mlp, gemm="tma"),
         swiglu_mlp=partial(dm.swiglu_mlp, gemm="tma"),
         moe=_moe,
-        positions=avatar_phase_tables,
+        positions=avatar_phase_tables if cfg.is_avatar else None,
     )
 
 

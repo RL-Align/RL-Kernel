@@ -28,7 +28,10 @@ runs ``backward`` on a scalar the caller supplies. DMD, perceptual and reward te
 Binding works through ``torch.nn.functional.linear``: the golden blocks call it at every dense
 site, so a context manager that maps the identity of each frozen target weight to its adapter
 pair covers them without touching the block code. The context is process-wide and not
-thread-safe; the provider holds it only around a rollout or replay call.
+thread-safe; the provider holds it only around a rollout or replay call. A kernel set that brings
+its own ``linear`` / ``gelu_mlp`` / ``swiglu_mlp`` never reaches ``F.linear``, so those hooks are
+wrapped instead: an adapted target goes to the same unmerged arithmetic, an MLP hook receives the
+pairs as ``lora1`` / ``lora2``.
 
 Nothing here reads or stores weights.
 """
@@ -37,7 +40,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -104,12 +107,23 @@ class _Binding:
         self._orig = F.linear
 
     def __call__(self, x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
-        route = self.routes.get(id(weight))
+        return self._linear(self._orig, x, weight, bias)
+
+    def _linear(self, base: Callable[..., Tensor], x: Tensor, weight: Tensor, bias: Any) -> Tensor:
+        route = self._route(x, weight)
         if route is None:
-            return self._orig(x, weight, bias)
+            return base(x, weight, bias)
         key, a, b = route
         if bias is not None:
             raise ProviderError(f"{key}: a LoRA target is called with a bias")
+        return self.fn(x, weight, a, b, self.scale)
+
+    def _route(self, x: Tensor, weight: Tensor) -> tuple[str, Tensor, Tensor] | None:
+        """The adapter pair of ``weight``, counted as one adapter call."""
+        route = self.routes.get(id(weight))
+        if route is None:
+            return None
+        key = route[0]
         if x.dtype != weight.dtype:
             raise ProviderError(f"{key}: input dtype {x.dtype} != weight dtype {weight.dtype}")
         self.hits[key] = self.hits.get(key, 0) + 1
@@ -117,7 +131,33 @@ class _Binding:
             self.grad_calls += 1
         else:
             self.nograd_calls += 1
-        return self.fn(x, weight, a, b, self.scale)
+        return route
+
+    def bind(self, kernels: Kernels) -> Kernels:
+        """``kernels`` with the adapter inside the dense hooks it brings (others unchanged)."""
+
+        def mlp(hook: Callable[..., Tensor]) -> Callable[..., Tensor]:
+            def call(x: Tensor, fc1: Tensor, fc2: Tensor) -> Tensor:
+                from rl_engine.backends.cuda.vidu_s3.dense_mlp import LoRA
+
+                pairs = {}
+                for name, weight in (("lora1", fc1), ("lora2", fc2)):
+                    route = self._route(x, weight)
+                    if route is not None:
+                        pairs[name] = LoRA(route[1], route[2], self.scale)
+                return hook(x, fc1, fc2, **pairs)
+
+            return call
+
+        def linear(hook: Callable[..., Tensor]) -> Callable[..., Tensor]:
+            return lambda x, weight, bias=None: self._linear(hook, x, weight, bias)
+
+        return replace(
+            kernels,
+            linear=None if kernels.linear is None else linear(kernels.linear),
+            gelu_mlp=None if kernels.gelu_mlp is None else mlp(kernels.gelu_mlp),
+            swiglu_mlp=None if kernels.swiglu_mlp is None else mlp(kernels.swiglu_mlp),
+        )
 
 
 @contextlib.contextmanager
@@ -216,13 +256,13 @@ class ReplayProvider:
         return _Binding(routes, self.adapter.spec.scale, self._fn)
 
     @contextlib.contextmanager
-    def _bound(self) -> Iterator[_Binding | None]:
+    def _bound(self) -> Iterator[tuple[_Binding | None, Kernels]]:
         binding = self._binding()
         if binding is None:
-            yield None
+            yield None, self.kernels
             return
         with _patched_linear(binding):
-            yield binding
+            yield binding, binding.bind(self.kernels)
 
     def _require_all_hit(self, binding: _Binding | None) -> dict[str, int]:
         if binding is None:
@@ -238,8 +278,8 @@ class ReplayProvider:
     # ------------------------------------------------------------------------ rollout / replay
     def rollout(self, *, label: str = "rollout", keep: bool = False) -> S.RolloutResult:
         """No-grad generation under the current adapter version; ``trace`` feeds :meth:`forward`."""
-        with self._bound() as binding:
-            result = S.rollout(self.fx, self.inputs, kernels=self.kernels, label=label, keep=keep)
+        with self._bound() as (binding, kernels):
+            result = S.rollout(self.fx, self.inputs, kernels=kernels, label=label, keep=keep)
         self._require_all_hit(binding)
         self._trace_version = None if self.adapter is None else self.adapter.version
         return result
@@ -257,13 +297,13 @@ class ReplayProvider:
         """Replay body chunks ``[a, b]`` with a detached prefix; velocities carry autograd."""
         if trace_version is None:
             trace_version = self._trace_version
-        with self._bound() as binding:
+        with self._bound() as (binding, kernels):
             rp = S.replay(
                 self.fx,
                 self.inputs,
                 trace,
                 window,
-                kernels=self.kernels,
+                kernels=kernels,
                 label=label,
                 keep=keep,
                 grad=grad,

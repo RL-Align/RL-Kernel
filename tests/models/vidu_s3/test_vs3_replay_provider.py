@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from rl_engine.models.vidu_s3 import streaming as S
 from rl_engine.models.vidu_s3.lora import LoRASpec, init_adapter
@@ -168,3 +169,41 @@ def test_without_an_adapter_the_base_weights_train_like_row_14():
     out = p.forward(p.rollout().trace, (1, 2))
     grads = p.backward(S.probe_loss(out.velocities()))
     assert grads and any(g is not None and bool((g != 0).any()) for g in grads.values())
+
+
+@pytest.mark.parametrize("variant", ["avatar-mini", "avatar-pro"])
+def test_a_kernel_set_with_its_own_dense_hooks_still_runs_the_adapter(variant):
+    """Strict sets bring ``linear`` / MLP hooks that never call ``F.linear``."""
+    from rl_engine.reference.vidu_s3.block import GOLDEN, Kernels
+
+    base_linear, plain_calls = F.linear, []
+
+    def dense(x, w, lora):
+        plain_calls.append(lora is None)
+        return base_linear(x, w) if lora is None else fake_lora(x, w, lora.a, lora.b, lora.scale)
+
+    def mlp(act):
+        def call(x, fc1, fc2, lora1=None, lora2=None):
+            return dense(act(dense(x, fc1, lora1)), fc2, lora2)
+
+        return call
+
+    def swiglu(h):
+        gate, up = h.chunk(2, -1)
+        return (F.silu(gate.float()) * up.float()).to(h.dtype)
+
+    hooks = Kernels(linear=base_linear, gelu_mlp=mlp(F.gelu), swiglu_mlp=mlp(swiglu))
+    cfg = S.tiny_config(variant)
+    fx = S.random_fixture(cfg, seed=1)
+    inputs = S.random_inputs(cfg, chunks=3, seed=2)
+    adapter = init_adapter(cfg, fx.layer_ids, LoRASpec(4, 8.0, kinds=DENSE), seed=0, b_zero=False)
+    out = []
+    for kernels in (GOLDEN, hooks):
+        p = ReplayProvider(
+            fx, inputs, component=variant, adapter=adapter, kernels=kernels, linear_fn=fake_lora
+        )
+        ro = p.rollout()
+        win = p.forward(ro.trace, (1, 2))
+        out.append((ro.latents[-1], win.targets_hit, win.grad_calls, win.nograd_calls))
+    assert torch.equal(out[0][0], out[1][0]) and out[0][1:] == out[1][1:]
+    assert plain_calls and not any(plain_calls)  # every MLP weight here is an adapter target

@@ -6,7 +6,8 @@
 same :class:`~rl_engine.models.vidu_s3.update_loop.UpdateLoop` on **all** blocks of a released BF16
 backbone (``--variant avatar-mini | editing-mini | avatar-pro | editing-pro``), with an adapter on
 every dense LoRA target (QKV, output projections, dense MLPs) and the strict attention (FA4,
-Self-Replay in the trainer). The session is the row 53 / 54 one: ten chunks, eviction, and for
+Self-Replay in the trainer); ``--arm full`` puts every other operator on its strict kernel too
+(``strict_kernels``, the adapter on the same TMA GEMM as the base weight). The session is the row 53 / 54 one: ten chunks, eviction, and for
 Avatar a prompt and a reference change. For ``--steps`` updates it checks:
 
 * before every update the grad replay of the window equals the rollout bitwise;
@@ -51,6 +52,7 @@ import math  # noqa: E402
 import pathlib  # noqa: E402
 import time  # noqa: E402
 from collections.abc import Sequence  # noqa: E402
+from functools import partial  # noqa: E402
 
 import torch  # noqa: E402
 from torch import Tensor  # noqa: E402
@@ -60,7 +62,7 @@ from benchmarks.vidu_s3.row53_full_mini_gate import mini_fixture, session_for  #
 from benchmarks.vidu_s3.row54_full_pro_gate import pro_fixture  # noqa: E402
 from benchmarks.vidu_s3.streaming_replay_gate import kernels_for  # noqa: E402
 from rl_engine.models.vidu_s3 import streaming as S  # noqa: E402
-from rl_engine.models.vidu_s3.lora import Adapter, LoRASpec, init_adapter  # noqa: E402
+from rl_engine.models.vidu_s3.lora import Adapter, LoRASpec, init_adapter, lora_linear  # noqa: E402
 from rl_engine.models.vidu_s3.replay_provider import (  # noqa: E402
     LinearFn,
     ReplayProvider,
@@ -69,7 +71,7 @@ from rl_engine.models.vidu_s3.replay_provider import (  # noqa: E402
 from rl_engine.models.vidu_s3.update_loop import LossFn, UpdateLoop  # noqa: E402
 
 VARIANTS = ("avatar-mini", "editing-mini", "avatar-pro", "editing-pro")
-ATTENTION = {"strict": ("fa4",), "golden": ("eager",)}
+ATTENTION = {"strict": ("fa4",), "full": ("fa4",), "golden": ("eager",)}
 DENSE = ("qkv", "proj", "mlp_fc1", "mlp_fc2")
 
 
@@ -81,6 +83,11 @@ def load_fixture(
     t0 = time.time()
     fx = mini_fixture(root, "cuda:0", layers, variant)  # type: ignore[arg-type]
     return fx, round(time.time() - t0, 1)
+
+
+def full_linear_fn(arm: str) -> LinearFn | None:
+    """The adapter GEMM of an arm: the full strict set uses the TMA kernel of its base GEMM."""
+    return partial(lora_linear, gemm="tma") if arm == "full" else None
 
 
 def placed_adapter(fx: S.AvatarFixture, spec: LoRASpec, *, seed: int, b_zero: bool) -> Adapter:
@@ -167,6 +174,7 @@ def run(
     """``steps`` updates with every per-step check; returns the per-step history."""
     tag = f"{fx.cfg.variant}.{len(fx.layer_ids)}L.n{steps}"
     spec = LoRASpec(rank, 2.0 * rank, kinds=DENSE)
+    linear_fn = linear_fn or full_linear_fn(arm)
     targets = teacher_velocities(fx, inputs, window, spec, arm=arm, linear_fn=linear_fn)
     target_power = float(torch.stack([t.square().mean() for t in targets]).mean())
     loss_fn = distillation_loss(targets)
@@ -254,6 +262,7 @@ def main() -> int:
     ap.add_argument("--variant", choices=VARIANTS, required=True)
     ap.add_argument("--weights", required=True, help="root holding <variant>/backbone/bf16/")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--arm", choices=("strict", "full"), default="strict")
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--lr", type=float, default=5e-5)
@@ -275,7 +284,7 @@ def main() -> int:
     with S.deterministic_algorithms(), torch.autograd.set_multithreading_enabled(False):
         _, inputs, windows = session_for(fx.cfg, None, "cuda:0")
         window = windows[-1] if a.window is None else (a.window[0], a.window[1])
-        history = run(g, fx, inputs, window, steps=a.steps, rank=a.rank, lr=a.lr)
+        history = run(g, fx, inputs, window, steps=a.steps, rank=a.rank, lr=a.lr, arm=a.arm)
     if a.reference:
         ref = json.loads(pathlib.Path(a.reference).read_text(encoding="utf-8"))["history"]
         same = compare_prefix(history, ref)
@@ -292,6 +301,7 @@ def main() -> int:
     rep = json.loads(path.read_text(encoding="utf-8"))
     rep |= {
         "variant": a.variant,
+        "arm": a.arm,
         "window": list(window),
         "rank": a.rank,
         "lr": a.lr,
