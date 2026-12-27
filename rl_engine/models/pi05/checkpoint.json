@@ -1,0 +1,59 @@
+{
+  "repository": "RLinf/RLinf-Pi05-LIBERO-SFT",
+  "revision": "45ccfcc4e28634f1576ebf78cab0fbe2fd82432d",
+  "license": "apache-2.0",
+  "base_model_license": "https://github.com/Physical-Intelligence/openpi/blob/215abfb217db/LICENSE_GEMMA.txt",
+  "files": {
+    ".gitattributes": {
+      "size": 1519,
+      "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361"
+    },
+    "README.md": {
+      "size": 3844,
+      "sha256": "f3f60778ef6a63ba9c053c99fbc2a51c7a643b8c5de07bf956e967efae210539"
+    },
+    "model.safetensors": {
+      "size": 7473091464,
+      "sha256": "4616e4c1966a5fb063b442ea5d69857f45e873222d839b794634d87d252ab9e7"
+    },
+    "physical-intelligence/libero/norm_stats.json": {
+      "size": 4507,
+      "sha256": "dae37d79a22108af83df9189c6710a3ec8e077d65b28e34bdf1da724e5ae30f1"
+    }
+  },
+  "config": {
+    "vision": {
+      "width": 1152,
+      "depth": 27,
+      "mlp_dim": 4304,
+      "patch_size": 14,
+      "num_patches": 256
+    },
+    "prefix": {
+      "width": 2048,
+      "depth": 18,
+      "mlp_dim": 16384,
+      "num_heads": 8,
+      "num_kv_heads": 1,
+      "head_dim": 256
+    },
+    "expert": {
+      "width": 1024,
+      "depth": 18,
+      "mlp_dim": 4096,
+      "num_heads": 8,
+      "num_kv_heads": 1,
+      "head_dim": 256
+    },
+    "vocab_size": 257152,
+    "action_dim": 32
+  },
+  "unused_heads": [
+    "paligemma_with_expert.gemma_expert.lm_head.weight"
+  ],
+  "value_head": {
+    "seed": 42,
+    "widths": [2048, 1024, 512, 256, 1]
+  },
+  "weights_sha256": "df8fb07dae3bac15221294c1188bceb9a2f5050c658af81b500b229c9af16741"
+}
