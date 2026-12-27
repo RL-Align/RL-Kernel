@@ -120,6 +120,15 @@ def run_block(model: rl.Pi0RL, tower: str, inputs: Tensors) -> Tensors:
     return {f"expert.grad.{name}": grad for name, grad in zip(leaves, grads)}
 
 
+def attention_parts(attention: torch.nn.MultiheadAttention, x: torch.Tensor) -> Tensors:
+    """What PyTorch's fused kernel computes before the output projection, with equal bits."""
+    linear, attend = torch.nn.functional.linear, torch.nn.functional.scaled_dot_product_attention
+    query, key, value = linear(x, attention.in_proj_weight, attention.in_proj_bias).chunk(3, -1)
+    parts = {"vision_q_proj.0": query, "vision_k_proj.0": key, "vision_v_proj.0": value}
+    heads = [y.unflatten(2, (attention.num_heads, -1)).transpose(1, 2) for y in parts.values()]
+    return parts | {"vision_attention.0": attend(*heads).transpose(1, 2).flatten(2)}
+
+
 def run_input(model: rl.Pi0RL, inputs: Tensors) -> Tensors:
     """Every boundary in the order of the calls, the gradients, the velocity and the value."""
     found: Tensors = {}
@@ -130,16 +139,13 @@ def run_input(model: rl.Pi0RL, inputs: Tensors) -> Tensors:
         calls[operator] += 1
         return value
 
-    with tap_rlinf(model, store):
-        run_block(model, "vision", inputs)
-        # Again with the kernel that RLinf uses. It has no boundary before the output projection,
-        # so Q, K, V and the attention stay from the first call.
-        calls.clear()
-        with patch.object(torch.backends.mha, "_is_fastpath_enabled", True):
-            for tower in TOWERS:
-                found |= run_block(model, tower, inputs)
+    with tap_rlinf(model, store), patch.object(torch.backends.mha, "_is_fastpath_enabled", True):
+        for tower in TOWERS:
+            found |= run_block(model, tower, inputs)
     rows, step = input_rows(int(inputs["index"])), int(inputs["step"])
     with torch.no_grad():
+        attention = model.img.encoder.layers[VISION_LAYER].attn
+        found |= attention_parts(attention, found["vision_norm.0"].cuda())
         scores = score(model, rows, step, inputs["chains"])
     found |= {name: scores[name] for name in ("velocity", "values")}
     return {name: x.cpu().contiguous() for name, x in found.items()}
@@ -174,7 +180,9 @@ def run_inputs(model: rl.Pi0RL, args: argparse.Namespace) -> None:
     disable_tf32("cuda")
     fp32 = run_precision("fp32")
     limits, invalid = calibrate((load_file(x), load_file(y)) for x, y in zip(native, fp32))
-    report: dict[str, Any] = {**environment(), "invalid": invalid, "limits": limits}
+    # As strings, because JSON has no infinity.
+    report: dict[str, Any] = {**environment(), "limits": limits}
+    report["invalid"] = {name: [str(x) for x in errors] for name, errors in invalid.items()}
     (folder / "limits.json").write_text(json.dumps(report, indent=1) + "\n")
     digests = {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
