@@ -498,6 +498,24 @@ def _validate_model_identity(identity: Mapping[str, Any]) -> None:
     if not identity.get("exit_forbids_architecture_shrink", False):
         raise MuseGlimmerWorkloadError("exit_forbids_architecture_shrink must be true")
     _validate_weight_snapshot(identity["weight_snapshot"])
+    _validate_equivalent_sources(identity.get("equivalent_sources", []), identity["revision"])
+
+
+def _validate_equivalent_sources(sources: Any, revision: str) -> None:
+    """Other hubs' commits recorded as holding the same files as the pinned revision."""
+    if not isinstance(sources, list):
+        raise MuseGlimmerWorkloadError("equivalent_sources must be a list")
+    for source in sources:
+        if not isinstance(source, Mapping) or not source.get("hub") or not source.get("model_id"):
+            raise MuseGlimmerWorkloadError("equivalent_sources entries need hub and model_id")
+        if not _is_sha(source.get("revision"), 40):
+            raise MuseGlimmerWorkloadError(
+                "equivalent_sources revision must be a lowercase 40-hex commit"
+            )
+        if source.get("same_files_as_revision") != revision:
+            raise MuseGlimmerWorkloadError(
+                "equivalent_sources must name the pinned revision whose files they match"
+            )
 
 
 def validate_text_config(

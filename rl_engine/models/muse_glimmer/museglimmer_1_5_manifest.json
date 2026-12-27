@@ -5,6 +5,15 @@
     "model_id": "meta-models/Muse-Glimmer-1.5-30B",
     "hf_repo": "meta-models/Muse-Glimmer-1.5-30B",
     "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+    "equivalent_sources": [
+      {
+        "hub": "modelscope",
+        "model_id": "meta-models/Muse-Glimmer-1.5-30B",
+        "revision": "756e0962972550775cf5180e2cc2fe643945ec7e",
+        "same_files_as_revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        "checked": "every file of the HF revision except .gitattributes has the same SHA-256 and size on ModelScope, including the 12 shards, index, config, tokenizer, chat template and generation config; ModelScope adds its own configuration.json"
+      }
+    ],
     "architecture": "MuseGlimmerForConditionalGeneration",
     "model_type": "muse_glimmer",
     "density": "dense",
@@ -418,5 +427,5 @@
     },
     "kv_heads_per_canonical_rank": "replicated"
   },
-  "fixture_identity_sha256": "2a515c2b74ff2fe6a23f890b6c9fe393fb48488f9e1e0649be436a3e9ac070e6"
+  "fixture_identity_sha256": "f7834c45542b5e9a7dc99a1304da4a141010f20359fd603ac92dee1a8b01b245"
 }

@@ -463,6 +463,44 @@ def test_v15_manifest_pins_revision_config_and_shards():
     assert vision["video_compression_ratio"] == 4
 
 
+def test_v15_records_the_modelscope_revision_as_equivalent():
+    (source,) = w.load_manifest(variant="1.5").model_identity["equivalent_sources"]
+    assert (source["hub"], source["model_id"]) == ("modelscope", "meta-models/Muse-Glimmer-1.5-30B")
+    assert source["revision"] == "756e0962972550775cf5180e2cc2fe643945ec7e"
+    assert source["same_files_as_revision"] == _V15_REVISION
+    assert "equivalent_sources" not in w.load_manifest().model_identity
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "match"),
+    [
+        ("revision", "756e0962", "40-hex"),
+        ("same_files_as_revision", "a4e59da52a7bc87ae7251dd5545c0dd437c44b68", "pinned revision"),
+        ("hub", "", "hub and model_id"),
+    ],
+)
+def test_equivalent_source_tamper_rejected(key, value, match):
+    raw = copy.deepcopy(w.load_manifest(variant="1.5").raw)
+    raw["model_identity"]["equivalent_sources"][0][key] = value
+    with pytest.raises(w.MuseGlimmerWorkloadError, match=match):
+        w.validate_manifest(_resealed(raw))
+
+
+# SHA-256 of the sorted "name<TAB>dtype<TAB>shape" records of the 627 text tensors in the
+# safetensors headers of 1.0 at a4e59da5 and of 1.5 at 4bc2b405. Both give this value; only the
+# shard each tensor sits in differs (2 shards for 1.0, 12 for 1.5).
+_PUBLISHED_TEXT_TENSORS_SHA256 = "38ed31412d162c736d3d07a1cf0c6dba85341f37e14b19112056fa539f74d3d7"
+
+
+@pytest.mark.parametrize("name", sorted(w.VARIANTS))
+def test_text_weight_schema_matches_the_published_headers(name):
+    m = w.load_manifest(variant=name)
+    dtype = m.model_identity["weight_snapshot"]["text_tensor_dtype"]
+    schema = w.text_weight_schema(m.text_config)
+    records = "\n".join(f"{k}\t{dtype}\t{','.join(map(str, schema[k]))}" for k in sorted(schema))
+    assert hashlib.sha256(records.encode()).hexdigest() == _PUBLISHED_TEXT_TENSORS_SHA256
+
+
 @pytest.mark.parametrize(("src", "dst"), [("1.0", "1.5"), ("1.5", "1.0")])
 def test_config_of_the_other_variant_rejected(src, dst):
     m = w.load_manifest(variant=dst)
