@@ -2,9 +2,11 @@
 
 [RFC #1353, row 03(a)](https://github.com/RL-Align/RL-Kernel/issues/1353) runs three VACE programs
 unmodified on the fixture `vace-recipe` (1.3B, 33 frames at 240 x 416, two reference images,
-4,290 tokens, 25 steps). It gives their step time, memory and the difference between their
-conditions, and nothing else: each program encodes and samples on its own, so their velocities
-have different inputs. Row 03(b) compares velocities on fixed inputs.
+4,290 tokens, 25 steps). It compares their step time, their memory and the condition that the
+transformer receives. Each program encodes and samples on its own, so their velocities have
+different inputs. Row 03(b) compares velocities on fixed inputs.
+
+**There are no results on this page yet.** They come from the final run, three rounds in one job.
 
 **All programs run with PyTorch 2.14.0.** The recipe pins 2.6.0, which has no kernels for SM120.
 Its result is the result of *the recipe's code on 2.14.0*.
@@ -15,6 +17,15 @@ Its result is the result of *the recipe's code on 2.14.0*.
 | `diffusers` | `WanVACEPipeline` of Diffusers 0.43.0, loaded as in its example | BF16, with the modules that Diffusers keeps in FP32 | FP32 |
 | `omni` | `Wan22VACEPipeline` of vLLM-Omni `6039984e`, eager | BF16 | BF16, the engine's default |
 | `omni-compiled` | The same with the engine's regional `torch.compile`, from an empty cache in each process | BF16 | BF16 |
+
+The programs also differ in inputs that the report does not compare:
+
+- **Timesteps** — Diffusers 0.43.0 computes another table: 999, 986, 971, ..., 208, 113. The other
+  arms use 999, 985, 971, ..., 206, 111. Each run records its table in `settings`.
+- **Text features** — Relative L2 against `recipe`, measured once: 0.073 for the prompt in all
+  other arms; for the negative prompt 0.411 in `diffusers` and 0.028 in the `omni` arms. In
+  `diffusers`, `ftfy` changes the characters of the negative prompt and so its tokens. The other
+  differences occur with equal tokens, and their cause is not isolated.
 
 ## Run on one CUDA GPU
 
@@ -28,6 +39,9 @@ Hugging Face Hub. Both have PyTorch 2.14.0.
 `MODEL` is a complete snapshot of `Wan-AI/Wan2.1-VACE-1.3B-diffusers` at the revision of
 [row 01](../../rl_engine/models/wan/checkpoint.json), and `IDENTITY_GRPO` a clean checkout. The
 tool stops if a source file, a weight file or an environment variable is not as declared.
+
+The card must be free, and the runs must follow each other: another process on the card changes the
+times, and the tool does not look for one.
 
 ```bash
 unset NVIDIA_TF32_OVERRIDE TORCH_CUDNN_SDPA_DEPRIORITIZED DIFFUSION_ATTENTION_BACKEND \
@@ -49,8 +63,15 @@ done
 ```
 
 Each run writes a JSON file and the condition that the transformer received. `report` checks all
-twelve runs together and refuses the job if one is missing, repeated, out of order, or made with
-other inputs, sources, settings, machine or attention kernels.
+twelve runs together. It refuses the job if
+
+- a run is missing, repeated or out of order, or starts before the timed steps of the previous run
+  can have ended;
+- the PyTorch version, the sources, the weight dtypes or the attention calls of a run are not the
+  expected ones;
+- a condition has another shape, a value that is not finite, or another digest than its run;
+- the inputs or the machine differ between runs, or the settings of an arm changed between rounds.
+  A setting with the same wrong value in all rounds is not found; the report shows the settings.
 
 ## Measurement protocol
 
