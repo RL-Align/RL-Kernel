@@ -43,12 +43,10 @@ def flow_sde_step(
     ``noise_level`` 0 gives the deterministic step, whose log-probability is 0. The
     log-probability always comes from the next state, never from the noise.
     """
+    time, time_next = (timesteps[i][:, None, None] for i in (index, index + 1))
     # At t = 1 the noise scale would divide by zero, and the second time takes its place there.
-    guarded = torch.where(timesteps == 1, timesteps[1], timesteps)
-    sigmas = noise_level * torch.sqrt(timesteps / (1 - guarded))
-    time, time_next, sigma = (
-        x[:, None, None] for x in (timesteps[index], timesteps[index + 1], sigmas[index])
-    )
+    guarded = torch.where(time == 1, timesteps[1], time)
+    sigma = noise_level * torch.sqrt(time / (1 - guarded))
     delta = time - time_next
     x0_weight = 1 - (time - delta)
     x1_weight = (time - delta) - sigma * sigma * delta / (2 * time)
