@@ -8,6 +8,7 @@ import hashlib
 import json
 import shutil
 from dataclasses import fields, replace
+from functools import lru_cache
 from types import SimpleNamespace
 
 import pytest
@@ -119,22 +120,56 @@ def make_tensors(layout, file):
     return result
 
 
+@lru_cache
+def block_input_digests(fixture_id):
+    layout, result = native.CaseLayout(fixture_id), {}
+    for step in layout.block_steps:
+        tensors = make_tensors(layout, f"blocks/{step:02d}-inputs.safetensors")
+        result[f"step-{step:02d}"] = {k: native.tensor_sha256(v) for k, v in tensors.items()}
+    return result
+
+
+def make_block_inputs(layout):
+    """The digests of the captured block inputs, by step and tensor name."""
+    return copy.deepcopy(block_input_digests(layout.fixture_id))
+
+
 def make_run(key, layout, condition, adapter, number=1):
+    if key == "capture":  # BF16 without adapter, a process of its own, all captured calls
+        run = make_run("diffusers_bf16", layout, condition, adapter, number)
+        kernel = run["kernels"]["forward"]
+        run |= {"run_id": f"{layout.case_id}-capture", "process_id": "host-capture"}
+        run["block_inputs"] = make_block_inputs(layout)
+        run["kernels"] = {
+            f"step-{step:02d}": {
+                "forward": {"negative": dict(kernel), "positive": dict(kernel)},
+                "backward": dict(kernel),
+            }
+            for step in layout.block_steps
+        }
+        return run
     arm = key.removesuffix("/blocks")
     fp32 = arm.startswith("diffusers_fp32")
     limits, half = arm in native.LIMIT_ARMS, arm.startswith(("diffusers_bf16", "omni"))
     program = "recipe" if arm == "record" else arm.split("_")[0]
     dtype = "float" if fp32 else "c10::BFloat16"
-    kernel = {"backend": "flash", "query_dtype": dtype, "calls": 90, "compiled_regions": 0}
-    return {
+    backend = "efficient" if fp32 else "flash"
+    kernel = {"backend": backend, "query_dtype": dtype, "calls": 90, "compiled_regions": 0}
+    recipe = program == "recipe"  # an environment of its own, with an older Diffusers
+    source = "identity-grpo" if recipe else "diffusers==0.43.0"
+    versions = {"torch": "2.14.0", "diffusers": "0.35.0" if recipe else "0.43.0"}
+    versions |= {"vllm-omni": "0.24.0"} if arm == "omni" else {}
+    identity = {"gpu": "a card", "sm": [12, 0], "driver": "1", "cuda": "13.0"}
+    inputs = {"block_inputs": make_block_inputs(layout)} if key.endswith("/blocks") else {}
+    return inputs | {
         "run_id": "record-1" if arm == "record" else f"{layout.case_id}-{key}-{number}",
         "process_id": f"host-{number}",
         "source": "pipeline" if arm == "record" else "direct",
         "profile_id": "cuda-sm120-torch2.14.0-flash",
         "program": native.PROGRAMS[program],
-        "sources": {"version": "0.43.0", "clean": True, "files": {}},
-        "identity": {"gpu": "a card", "sm": [12, 0], "driver": "1", "cuda": "13.0"},
-        "flags": {"deterministic": True},
+        "sources": {source: {"version": "1", "clean": True, "files": {}}},
+        "identity": identity | {"versions": versions},
+        "flags": {"matmul_allow_tf32": not limits, "cudnn_allow_tf32": not limits},
         "weight_dtype": "torch.bfloat16" if half else "torch.float32",
         "weight_values": "bf16" if limits or half else "fp32",
         "weights_sha256": ("a" if limits or half else "b") * 64,
@@ -185,6 +220,10 @@ def make_errors(layout, read):
                 errors[f"step-{step:02d}/{branch}"] = {"velocity": expected_error(a[step], b[step])}
         hints = {name: expected_error(*pair) for name, pair in pairs("hints/").items()}
         errors[f"step-{layout.hint_step:02d}/positive"] |= hints
+        for position, names in layout.errors[kind].items():  # hints that no file holds
+            if "/pass-" not in position:
+                absent = names - errors[position].keys()
+                errors[position] |= {name: [0.001, 0.01] for name in absent}
         for step in layout.block_steps:
             block = {k: expected_error(*pair) for k, pair in pairs(f"blocks/{step:02d}-").items()}
             errors |= {f"step-{step:02d}/pass-{n}": block for n in (1, 2)}
@@ -590,9 +629,9 @@ def test_the_order_of_the_reference_images_is_checked():
         native.check_encoding(encoding, layout)
 
 
-def refuse_run(key, path, value, message):
+def refuse_run(key, path, value, message, extra=()):
     layout = native.CaseLayout("vace-recipe")
-    runs = {x: make_run(x, layout, "c" * 64, "f" * 64) for x in layout.runs()}
+    runs = {x: make_run(x, layout, "c" * 64, "f" * 64) for x in {*layout.runs(), *extra}}
     native.check_runs(copy.deepcopy(runs), layout, "c" * 64)
     runs = copy.deepcopy(runs)
     put(runs, (key, *path), value)
@@ -641,6 +680,112 @@ def test_run_records_are_complete(path, value, message):
     refuse_run("diffusers_bf16_adapter/blocks", path, value, message)
 
 
+TF32 = ("matmul_allow_tf32", "cudnn_allow_tf32")
+
+
+@pytest.mark.parametrize("flag", TF32)
+@pytest.mark.parametrize("key", ["diffusers_bf16", "diffusers_fp32_adapter/blocks", "capture"])
+def test_a_limit_arm_with_tf32_is_refused(key, flag):
+    """FP32 multiplications with 10 bits are no FP32 reference. A missing flag is not off."""
+    for value in (True, None, DELETE):
+        refuse_run(key, ["flags", flag], value, f"{key}: {flag} is not off")
+
+
+@pytest.mark.parametrize("key", ["record", "recipe_adapter", "diffusers_autocast_adapter", "omni"])
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        (["identity", "gpu"], "another card", "identity|gpu"),
+        (["identity", "driver"], "2", "identity|driver"),
+        (["identity", "versions", "torch"], "2.13.0", "identity|torch version"),
+        (["identity", "cuda"], "12.0", "identity|cuda"),
+        (["kernels", "forward", "backend"], "math", "backend"),
+    ],
+)
+def test_all_arms_ran_like_the_limit_arms(key, path, value, message):
+    refuse_run(key, path, value, f"({message}) differs", extra=("omni",))
+
+
+@pytest.mark.parametrize("key", ["record", "recipe_adapter", "diffusers_fp32", "omni", "capture"])
+def test_the_sources_are_clean_and_the_same(key):
+    layout = native.CaseLayout("vace-recipe")
+    source = next(iter(make_run(key, layout, "c" * 64, "f" * 64)["sources"]))
+    for value in (False, None, DELETE):
+        refuse_run(key, ["sources", source, "clean"], value, "is not clean", extra=("omni",))
+    refuse_run(key, ["sources", source, "version"], "2", "differs", extra=("omni",))
+
+
+def test_fp32_weights_are_those_of_the_record():
+    """And never the digest of the BF16 weights, in all of them or in one."""
+    for key in ("record", "recipe_adapter", "diffusers_autocast_adapter"):
+        for digest in ("9" * 64, "a" * 64):
+            refuse_run(key, ["weights_sha256"], digest, "weights_sha256")
+    layout = native.CaseLayout("vace-noref")
+    runs = {x: make_run(x, layout, "c" * 64, "f" * 64) for x in layout.runs()}
+    for run in runs.values():
+        run["weights_sha256"] = "a" * 64
+    with pytest.raises(ValueError, match="the FP32 weights have the digest of the BF16 weights"):
+        native.check_runs(runs, layout, "c" * 64)
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        (["run_id"], DELETE, "missing fields"),
+        (["run_id"], "recipe-seed42-diffusers_bf16-1", "same run_id"),
+        (["weights_sha256"], "b" * 64, "weights_sha256 differs"),
+        (["weight_dtype"], "torch.float32", "weight_dtype"),
+        (["adapter_sha256"], "f" * 64, "adapter_sha256"),
+        (["autocast"], "bfloat16", "autocast"),
+        (["program"], "identity-grpo", "program"),
+        (["identity", "gpu"], "another card", "identity differs"),
+        (["kernels"], DELETE, "missing fields"),
+        (["kernels"], {}, "kernels"),
+        (["kernels", "step-09"], DELETE, "kernels"),
+        (["kernels", "step-09", "forward"], DELETE, "kernels"),
+        (["kernels", "step-09", "forward", "negative"], DELETE, "kernels"),
+        (["kernels", "step-09", "backward"], DELETE, "kernels"),
+        (["kernels", "step-09", "forward", "negative"], None, "forward kernel"),
+        (["kernels", "step-09", "forward", "negative", "calls"], 0, "forward kernel"),
+        (["kernels", "step-09", "forward", "negative", "backend"], "math", "backend differs"),
+        (["kernels", "step-09", "backward"], None, "wrong backward kernel"),
+        (["kernels", "step-09", "backward", "backend"], "math", "backend differs"),
+        (["kernels", "step-09", "backward", "query_dtype"], "float", "backward query"),
+        (["block_inputs"], DELETE, "block_inputs"),
+        (["block_inputs", "step-09"], DELETE, "block_inputs"),
+    ],
+)
+def test_the_capture_is_a_run_with_all_its_kernels(path, value, message):
+    refuse_run("capture", path, value, message)
+
+
+def test_only_a_case_with_blocks_has_a_capture():
+    with_capture = [x for x in FIXTURES if "capture" in native.CaseLayout(x).runs()]
+    assert with_capture == ["vace-recipe"]
+
+
+@pytest.mark.parametrize("key", ["diffusers_fp32/blocks", "diffusers_bf16_adapter/blocks"])
+def test_all_replays_take_the_captured_inputs(key):
+    """The FP32 arm too: its digests are those of the BF16 values that it widened."""
+    name = "blocks.14.input.encoder_hidden_states"
+    refuse_run(key, ["block_inputs", "step-05", name], "9" * 64, "block_inputs differs")
+    refuse_run(key, ["block_inputs", "step-05"], DELETE, "block_inputs needs")
+    refuse_run(key, ["block_inputs"], DELETE, "block_inputs")
+
+
+def test_replay_digests_undo_the_widening():
+    name = "blocks.14.input.temb"
+    table = {"blocks.14.input.rotary_emb.0": normal(1, 1, 4, 1, 2)}
+    half = {name: normal(0, 1, 6, 4, dtype=torch.bfloat16)}
+    digests = native.replay_digests(half | table)
+    wide = {name: half[name].float()}
+    assert native.replay_digests(wide | table) == digests
+    assert digests == {k: native.tensor_sha256(v) for k, v in (half | table).items()}
+    assert native.replay_digests({name: wide[name] * 4} | table) != digests
+    with pytest.raises(ValueError, match="BF16 cannot hold"):
+        native.replay_digests({name: wide[name] * (1 + 2**-12)} | table)
+
+
 def test_missing_and_unknown_arms_are_refused():
     layout = native.CaseLayout("vace-noref")
     runs = {x: make_run(x, layout, "c" * 64, "f" * 64) for x in layout.runs()}
@@ -685,6 +830,18 @@ def test_same_run_is_not_a_repeat(cases, limits):
         ),
         (["processes", "host-2", "runs", "diffusers_fp32", "weights_sha256"], "b" * 64, "differs"),
         (["processes", "host-2", "runs", "diffusers_fp32", "identity", "gpu"], "other", "differs"),
+        (["processes", "host-2", "runs", "diffusers_fp32", "flags", TF32[1]], True, "not off"),
+        (
+            ["processes", "host-2", "runs", "diffusers_bf16", "kernels", "forward", "backend"],
+            "math",
+            "backend differs",
+        ),
+        (
+            ["processes", "host-2", "runs", "diffusers_fp32/blocks", "block_inputs", "step-05"],
+            {},
+            "block_inputs differs",
+        ),
+        (["processes", "host-2", "errors", "base", "step-03/negative", "hint.9"], DELETE, "base"),
         (["processes", "host-2", "errors", "adapter"], DELETE, "positions in adapter"),
         (["processes", "host-2", "errors", "base", "step-05/pass-2"], DELETE, "step-05/pass-2"),
         (["processes", "host-2", "errors", "base", "step-24/negative"], DELETE, "step-24/negative"),
@@ -768,6 +925,25 @@ def test_limits_take_the_largest_process_and_mark_invalid_ones(cases):
         limits["base"]["hint.4"]["limit"] is None and limits["base"]["hint.4"]["largest"][0] == 0.5
     )
     assert limits["adapter"]["velocity"]["largest"][0] < 0.01
+
+
+def test_limits_cover_the_hints_of_every_step(cases):
+    """The files hold the hints of one step and branch, the limits come from all."""
+    hints = {f"hint.{i}" for i in range(15)}
+    for case, steps in zip(cases, (25, 1, 10), strict=True):
+        for kind in ("base", "adapter"):
+            found = case.layout.errors[kind]
+            for step in range(steps):
+                for branch in ("negative", "positive"):
+                    assert found[f"step-{step:02d}/{branch}"] == {"velocity"} | hints
+
+    def larger(metrics, _):
+        metrics["processes"]["host-2"]["errors"]["base"]["step-03/negative"]["hint.9"] = [0.2, 3.0]
+
+    entry = native.build_limits([with_changes(cases[0], larger), *cases[1:]])["base"]["hint.9"]
+    assert entry["limit"] == [0.4, 6.0]
+    assert entry["at"] == ["recipe-seed42/step-03/negative"] * 2
+    assert entry["inputs"] == 2 * (25 + 1 + 10)
 
 
 def references(case, step=0, branch="positive", adapter=""):
@@ -929,6 +1105,9 @@ def test_inexact_inputs_are_refused(cases):
         ("fp32", ["weight_values"], "fp32", "weight_values"),
         ("fp32", ["weight_dtype"], "torch.bfloat16", "weight_dtype"),
         ("fp32", ["source"], "pipeline", "source"),
+        ("native", ["flags", TF32[0]], True, "native: matmul_allow_tf32 is not off"),
+        ("fp32", ["flags", TF32[0]], True, "fp32: matmul_allow_tf32 is not off"),
+        ("fp32", ["flags", TF32[1]], DELETE, "fp32: cudnn_allow_tf32 is not off"),
     ],
 )
 def test_results_that_may_not_be_compared(cases, limits, which, path, value, message):
@@ -1055,6 +1234,10 @@ def test_exact_bf16_refuses_a_lossy_cast():
             lambda runs: runs["diffusers_fp32"].update(run_id="another run"),
             "diffusers_fp32: the metrics have another run record",
         ),
+        (
+            lambda runs: runs["record"]["identity"].update(gpu="another card"),
+            "(gpu|identity) differs",
+        ),
     ],
 )
 def test_the_runs_belong_to_the_stored_files(recorded, tmp_path, change, message):
@@ -1063,6 +1246,15 @@ def test_the_runs_belong_to_the_stored_files(recorded, tmp_path, change, message
     with pytest.raises(ValueError, match=message):
         native.write_manifest(case, **arguments)
     assert not (case / native.MANIFEST).exists()
+
+
+def test_changed_block_inputs_get_no_manifest(recorded, tmp_path):
+    """The replays recorded what they took, so a file that was changed later does not fit."""
+    case, arguments = copy_case(recorded, tmp_path, "vace-recipe")
+    path, name = case / "blocks/05-inputs.safetensors", "blocks.14.input.encoder_hidden_states"
+    rewrite(path, **{name: load_file(path)[name] * 5})
+    with pytest.raises(ValueError, match="step 05 has other inputs than the replays"):
+        native.write_manifest(case, **arguments)
 
 
 @pytest.mark.parametrize(
@@ -1141,8 +1333,8 @@ def in_runs(change, keys=lambda key: True):
         (lambda metrics, manifest: manifest.update(adapter_sha256="e" * 64), "different adapters"),
         (
             in_runs(
-                lambda run: run["kernels"]["forward"].update(backend="efficient"),
-                lambda key: key == "diffusers_fp32",
+                lambda run: run["kernels"]["forward"].update(backend="math"),
+                lambda key: "fp32" in key,
             ),
             "fp32/forward kernel differs",
         ),

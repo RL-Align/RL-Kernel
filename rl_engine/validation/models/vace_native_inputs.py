@@ -74,6 +74,7 @@ _LORA_MODULES = tuple(f"attn{i}.{m}" for i in (1, 2) for m in ("to_q", "to_k", "
 _ENCODING = ("run_id", "prompt_sha256", "negative_prompt_sha256", "reference_image_sha256")
 _NOTES = ".cache/huggingface/download"
 _QUERY = {torch.bfloat16: "c10::BFloat16", torch.float32: "float"}
+_TF32 = ("matmul_allow_tf32", "cudnn_allow_tf32")
 _RUN_FIELDS = {
     "run_id", "process_id", "source", "profile_id", "program", "sources", "identity", "flags",
     "weight_dtype", "weight_values", "weights_sha256", "adapter_sha256", "autocast", "kernels",
@@ -130,6 +131,17 @@ def weights_record(weights: Mapping[str, Tensor]) -> dict[str, str]:
 def adapter_sha256(adapter: Mapping[str, Tensor] | None) -> str:
     """Digest of the LoRA factors as BF16 values, by their PEFT names; ``"none"`` without one."""
     return "none" if adapter is None else weights_digest(exact_bf16(adapter))
+
+
+def replay_digests(tensors: Mapping[str, Tensor]) -> dict[str, str]:
+    """The digests of the inputs of a block replay at one step, for ``block_inputs`` of its run.
+
+    ``tensors`` are those that the blocks got, by the names of ``blocks/<step>-inputs``. All but
+    the rotary tables are digested as BF16 values, so that inputs widened to FP32 give the digests
+    of the file. A value that BF16 cannot hold is refused.
+    """
+    half = exact_bf16({k: v for k, v in tensors.items() if ".rotary_emb." not in k})
+    return {name: tensor_sha256(value) for name, value in {**tensors, **half}.items()}
 
 
 def file_sha256(path: Path) -> str:
@@ -270,12 +282,13 @@ class CaseLayout:
     def errors(self) -> dict[str, dict[str, set[str]]]:
         """The names of the errors that each process measures, by adapter and position.
 
-        Velocities at every step and branch, hints at one step, each block replay twice.
+        Velocity and hints at every step and branch, each block replay twice. The files hold only
+        the hints of ``hint_step``, positive branch, so only those hint errors can be recomputed.
         """
         result = {}
         for kind, arm in (("base", LIMIT_ARMS[0]), ("adapter", LIMIT_ARMS[2])):
-            names = {f"step-{i:02d}/{b}": {"velocity"} for i in self.steps for b in BRANCHES}
-            names[f"step-{self.hint_step:02d}/positive"] |= set(self.hint_names)
+            call = {"velocity", *self.hint_names}
+            names = {f"step-{i:02d}/{b}": set(call) for i in self.steps for b in BRANCHES}
             for i in self.block_steps:
                 block = self.files[f"blocks/{i:02d}-{arm}.safetensors"].keys()
                 names |= {f"step-{i:02d}/pass-{n}": set(block) for n in (1, 2)}
@@ -284,7 +297,7 @@ class CaseLayout:
 
     def runs(self) -> set[str]:
         """Keys of the run records that a case needs; optional arms come on top."""
-        blocks = {f"{arm}/blocks" for arm in LIMIT_ARMS} if self.block_steps else set()
+        blocks = {"capture", *(f"{x}/blocks" for x in LIMIT_ARMS)} if self.block_steps else set()
         return {"record", *REQUIRED_ARMS} | blocks
 
 
@@ -411,47 +424,88 @@ def check_runs(runs: Mapping[str, Mapping[str, Any]], layout: CaseLayout, condit
     """Refuse run records that cannot belong to the arms of one case.
 
     Each record needs the fields of ``_RUN_FIELDS``. ``sources`` is what ``check_source`` returned
-    and ``identity`` what ``environment`` returned. ``kernels`` holds ``forward`` and ``backward``
-    with backend, query dtype and number of calls; ``backward`` is ``None`` in a run without one.
+    by program and ``identity`` what ``environment`` returned. ``flags`` are read from torch while
+    the arm runs. ``kernels`` holds ``forward`` and ``backward`` with backend, query dtype and
+    number of calls; ``backward`` is ``None`` in a run without one.
+
+    ``capture`` is the process that recorded the block inputs. Its ``kernels`` are ``{"step-05":
+    {"forward": {branch: kernel}, "backward": kernel}, ...}``, and the backward is that of the
+    positive branch. It and the ``/blocks`` runs also have ``block_inputs``, the result of
+    :func:`replay_digests` by step. :func:`_check_alike` compares the runs with each other.
     """
     allowed = layout.runs() | set(OPTIONAL_ARMS)
     wrong = sorted((layout.runs() - runs.keys()) | (runs.keys() - allowed))
     _require(not wrong, f"missing or unexpected runs: {wrong}")
+    steps = {f"step-{step:02d}" for step in layout.block_steps}
     for key, run in runs.items():
         check_run(key, run, condition)
+        for name in ("block_inputs", *(["kernels"] if key == "capture" else [])):
+            same = run.get(name, {}).keys() == (steps if _has_blocks(key) else set())
+            _require(same, f"{key}: {name} needs {sorted(steps)}")
     ids = [run["run_id"] for run in runs.values()]
     _require(len(set(ids)) == len(ids), "two runs have the same run_id")
-    limits = [run for key, run in runs.items() if key.removesuffix("/blocks") in LIMIT_ARMS]
-    for name in ("weights_sha256", "identity"):
-        same = all(run[name] == limits[0][name] for run in limits)
-        _require(same, f"{name} differs between the arms for the limits")
+    order = sorted(runs, key=lambda key: key.removesuffix("/blocks") not in LIMIT_ARMS)
+    _check_alike([(key, runs[key]) for key in order])
+
+
+def _has_blocks(key: str) -> bool:
+    return key == "capture" or key.endswith("/blocks")
 
 
 def check_run(key: str, run: Mapping[str, Any], condition: str) -> None:
     """Refuse one run record that does not fit the arm ``key`` (:func:`check_runs`)."""
-    _check_provenance(key, run, backward=key.endswith("/blocks"))
+    _check_record(key, run)
     arm, program = key.removesuffix("/blocks"), key.split("_")[0].split("/")[0]
+    program = {"record": "recipe", "capture": "diffusers"}.get(program, program)
     adapter = arm == "record" or arm.endswith("_adapter")
-    weights = torch.bfloat16 if arm.startswith(("diffusers_bf16", "omni")) else torch.float32
-    exact = weights == torch.bfloat16 or arm in LIMIT_ARMS
-    query = _QUERY[torch.float32 if arm.startswith("diffusers_fp32") else torch.bfloat16]
+    half = arm.startswith(("diffusers_bf16", "omni", "capture"))
+    exact = half or arm in LIMIT_ARMS
     for name, expected in (
         ("condition_sha256", condition),
-        ("program", PROGRAMS["recipe" if arm == "record" else program]),
+        ("program", PROGRAMS[program]),
         ("source", "pipeline" if arm == "record" else "direct"),
-        ("weight_dtype", str(weights)),
+        ("weight_dtype", str(torch.bfloat16 if half else torch.float32)),
         ("weight_values", "bf16" if exact else "fp32"),
         ("autocast", "none" if exact else "bfloat16"),
     ):
         found = run[name]
         _require(found == expected, f"{key}: {name} is {found!r}, expected {expected!r}")
     _require(_known(run["adapter_sha256"]) == adapter, f"{key}: wrong adapter_sha256")
-    for name, kernel in run["kernels"].items():
-        found = kernel["query_dtype"] if kernel else query
-        _require(found == query, f"{key}: the {name} query is {found}, expected {query}")
+    if arm in LIMIT_ARMS or key == "capture":
+        _check_tf32(key, run)
+    if _has_blocks(key):
+        _require(bool(run.get("block_inputs")), f"{key}: block_inputs is missing")
+    query = _QUERY[torch.float32 if arm.startswith("diffusers_fp32") else torch.bfloat16]
+    for place, kernels, backward in _kernels_by_call(key, run):
+        _check_kernels(place, kernels, backward=backward)
+        for name, kernel in kernels.items():
+            found = kernel["query_dtype"] if kernel else query
+            _require(found == query, f"{place}: the {name} query is {found}, expected {query}")
 
 
-def _check_provenance(key: str, run: Mapping[str, Any], *, backward: bool) -> None:
+def _kernels_by_call(
+    key: str, run: Mapping[str, Any]
+) -> list[tuple[str, Mapping[str, Mapping[str, Any] | None], bool]]:
+    """Name, kernels by direction, and whether a backward ran, for each call of a run."""
+    kernels = run["kernels"]
+    if key != "capture":
+        return [(key, kernels, key.endswith("/blocks"))]
+    _require(bool(kernels), f"{key}: kernels are empty")
+    result = []
+    for step, calls in kernels.items():
+        same = calls.keys() == {"forward", "backward"} and calls["forward"].keys() == set(BRANCHES)
+        _require(same, f"{key}: kernels of {step} need both directions and both forward branches")
+        for branch in BRANCHES:
+            back = branch == "positive"
+            call = {
+                "forward": calls["forward"][branch],
+                "backward": calls["backward"] if back else None,
+            }
+            result.append((f"{key} {step}/{branch}", call, back))
+    return result
+
+
+def _check_record(key: str, run: Mapping[str, Any]) -> None:
     missing = sorted(_RUN_FIELDS - run.keys())
     _require(not missing, f"{key}: missing fields: {missing}")
     for name in ("run_id", "process_id", "profile_id", "weights_sha256", "condition_sha256"):
@@ -459,13 +513,64 @@ def _check_provenance(key: str, run: Mapping[str, Any], *, backward: bool) -> No
     for name in ("sources", "identity", "flags"):
         _require(bool(run[name]), f"{key}: {name} is empty")
     _require(_known(run["identity"].get("gpu")), f"{key}: the card is unknown")
-    kernels = run["kernels"]
+
+
+def _check_kernels(key: str, kernels: Mapping[str, Any], *, backward: bool) -> None:
     _require(kernels.keys() == {"forward", "backward"}, f"{key}: kernels need both directions")
     _require((kernels["backward"] is not None) == backward, f"{key}: wrong backward kernel")
     for name, kernel in kernels.items():
         if name == "forward" or backward:
-            known = _known(kernel["backend"]) and kernel["calls"] > 0
+            known = bool(kernel) and _known(kernel["backend"]) and kernel["calls"] > 0
             _require(known, f"{key}: unknown {name} kernel")
+
+
+def _check_tf32(key: str, run: Mapping[str, Any]) -> None:
+    for name in _TF32:
+        _require(run["flags"].get(name) is False, f"{key}: {name} is not off")
+
+
+def _facts(key: str, run: Mapping[str, Any]) -> list[tuple[str, str, Any]]:
+    """What a run shares with others: a name, the group of runs that share it, and the value."""
+    identity = run["identity"]
+    result = [("identity", run["program"], identity)]
+    result += [(name, "all", identity.get(name)) for name in ("gpu", "sm", "driver")]
+    if run["program"] != PROGRAMS["recipe"]:  # the recipe has an environment of its own
+        result.append(("cuda", "all", identity.get("cuda")))
+        result += [(f"{k} version", "all", v) for k, v in identity.get("versions", {}).items()]
+    result += [("source", name, entry) for name, entry in run["sources"].items()]
+    result.append(("weights_sha256", run["weight_values"], run["weights_sha256"]))
+    if _known(run["adapter_sha256"]):
+        result.append(("adapter_sha256", "all", run["adapter_sha256"]))
+    if _has_blocks(key):
+        result.append(("block_inputs", "all", run["block_inputs"]))
+    for _, kernels, _ in _kernels_by_call(key, run):
+        for direction, kernel in kernels.items():
+            if kernel is not None:
+                group = f"{direction} {kernel['query_dtype']}"
+                result.append((f"{direction} backend", group, kernel["backend"]))
+    return result
+
+
+def _check_alike(runs: Sequence[tuple[str, Mapping[str, Any]]], prefix: str = "") -> None:
+    """Refuse runs that differ from the runs before them, so give the limit arms first.
+
+    All runs share card and driver, and those of one program the whole ``identity``. The engine
+    has the CUDA and package versions of Diffusers, and may have more packages. A source is clean
+    and the same in all runs that name it. All runs have one adapter and one set of block inputs,
+    one weights digest for each ``weight_values``, and one attention backend for each query dtype
+    and direction. FP32 weights with the digest of the BF16 weights are refused.
+    """
+    seen: dict[tuple[str, str], tuple[str, Any]] = {}
+    for key, run in runs:
+        for name, source in run["sources"].items():
+            clean = isinstance(source, Mapping) and source.get("clean") is True
+            _require(clean, f"{prefix}{key}: the source of {name} is not clean")
+        for name, group, value in _facts(key, run):
+            other, expected = seen.setdefault((name, group), (key, value))
+            _require(value == expected, f"{prefix}{name} differs between {other} and {key}")
+    bf16, fp32 = (seen.get(("weights_sha256", values)) for values in ("bf16", "fp32"))
+    same = bool(bf16 and fp32) and bf16[1] == fp32[1]
+    _require(not same, f"{prefix}the FP32 weights have the digest of the BF16 weights")
 
 
 def check_metrics(metrics: Mapping[str, Any], layout: CaseLayout, condition: str) -> None:
@@ -474,20 +579,20 @@ def check_metrics(metrics: Mapping[str, Any], layout: CaseLayout, condition: str
     Format: ``{"schema", "condition_sha256", "processes", "report"}``. Each process has ``runs``,
     the records of the limit arms, and ``errors``, as ``{"base" | "adapter": {position: {name:
     [relative L2, largest / RMS]}}}`` of BF16 against FP32 (:meth:`CaseLayout.errors`). At least
-    two processes, no run twice, one identity, the same weights. ``report`` is free.
+    two processes, no run twice, and :func:`_check_alike` for all runs. ``report`` is free.
     """
     _require(metrics.get("schema") == METRICS_SCHEMA, "metrics: another schema")
     _require(metrics.get("condition_sha256") == condition, "metrics: another condition")
     processes = metrics["processes"]
     _require(len(processes) >= 2, "metrics: a repeat needs two processes")
     expected = {key for key in layout.runs() if key.removesuffix("/blocks") in LIMIT_ARMS}
-    seen: list[Mapping[str, Any]] = []
+    seen: list[tuple[str, Mapping[str, Any]]] = []
     for process, result in processes.items():
         _require(result["runs"].keys() == expected, f"metrics: {process} needs {sorted(expected)}")
         for key, run in result["runs"].items():
             check_run(key, run, condition)
             _require(run["process_id"] == process, f"metrics: {key} is not of process {process}")
-            seen.append(run)
+            seen.append((f"{process} {key}", run))
         for kind, positions in layout.errors.items():
             found = result["errors"].get(kind, {})
             wrong = sorted(found.keys() ^ positions.keys())
@@ -499,11 +604,9 @@ def check_metrics(metrics: Mapping[str, Any], layout: CaseLayout, condition: str
                 for name, pair in errors.items():
                     valid = len(pair) == 2 and all(isfinite(x) and x >= 0 for x in pair)
                     _require(valid, f"metrics: {kind} {position} {name} is not a valid error")
-    ids = [run["run_id"] for run in seen]
+    ids = [run["run_id"] for _, run in seen]
     _require(len(set(ids)) == len(ids), "metrics: the same run is not a repeat")
-    for name in ("identity", "weights_sha256"):
-        same = all(run[name] == seen[0][name] for run in seen)
-        _require(same, f"metrics: {name} differs between the runs")
+    _check_alike(seen, "metrics: ")
 
 
 def _stored_errors(case: Path, layout: CaseLayout) -> dict[str, dict[str, Errors]]:
@@ -529,7 +632,16 @@ def _stored_errors(case: Path, layout: CaseLayout) -> dict[str, dict[str, Errors
 
 
 def _check_stored(case: Path, layout: CaseLayout, manifest: Mapping[str, Any]) -> None:
-    """The stored limit arms must be those of one process of ``metrics.json``."""
+    """The stored limit arms must be those of one process of ``metrics.json``.
+
+    That process must have the errors that the stored tensors give, and the replays must have
+    taken the stored block inputs.
+    """
+    for step in layout.block_steps:
+        stored = manifest["tensors"][f"blocks/{step:02d}-inputs.safetensors"]
+        taken = manifest["runs"]["capture"]["block_inputs"][f"step-{step:02d}"]
+        same = taken == {name: entry["sha256"] for name, entry in stored.items()}
+        _require(same, f"step {step:02d} has other inputs than the replays")
     metrics = json.loads((case / METRICS).read_bytes())
     check_metrics(metrics, layout, manifest["condition_sha256"])
     process = manifest["runs"][LIMIT_ARMS[0]]["process_id"]
@@ -555,9 +667,14 @@ def write_manifest(
     """Check a finished case, write its ``manifest.json``, and return the SHA-256 of that file.
 
     Refused: a missing or unexpected file, tensor or run, a file of another condition, and an
-    existing manifest; also metrics that :func:`check_metrics` refuses or that the tensors do not
-    give. ``encoding`` holds the ``run_id`` of the one encoding, the SHA-256 of both
-    prompts (UTF-8) and of each reference image file, in the order of the fixture.
+    existing manifest; runs that do not fit each other (:func:`check_runs`); block inputs that are
+    not those of the replays; metrics that :func:`check_metrics` refuses or that the tensors do
+    not give. The tensors can confirm the hint errors only at ``hint_step``, positive branch.
+
+    ``encoding`` holds the ``run_id`` of the process that read the images and the prompts, the
+    SHA-256 of both prompts (UTF-8), and the SHA-256 of the decoded pixels of each reference image,
+    in the order of the fixture. ``record`` encodes the same inputs again and makes the stored
+    condition; the tool requires equal bits in both.
     """
     _require(not (case / MANIFEST).exists(), f"{case / MANIFEST} exists")
     trajectory = read_trajectory(case, layout)
@@ -1000,7 +1117,10 @@ def _compare(
         )
         _require(not other, f"{name} has other inputs: {other}")
         run = result.run
-        _check_provenance(name, run, backward=kind == "gradients")
+        _check_record(name, run)
+        _check_kernels(name, run["kernels"], backward=kind == "gradients")
+        if name != "actual":
+            _check_tf32(name, run)
         weights = torch.float32 if name == "fp32" else torch.bfloat16
         for key, expected in (
             ("source", "direct"),
