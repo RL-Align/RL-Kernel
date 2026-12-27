@@ -314,3 +314,113 @@ def test_quack_vs_triton_bitwise_equality(monkeypatch: pytest.MonkeyPatch) -> No
 
     assert torch.equal(_bits(yq.detach()), _bits(yt.detach()))
     assert torch.equal(_bits(xq.grad), _bits(xt.grad))
+
+
+def test_live_row03_official_layer0_dense_mlp_fwd_and_bwd() -> None:
+    """Compare layer-0 modal dense MLP against published Row 03 (rev 1b863543) fixtures."""
+    import json
+    import os
+    from pathlib import Path
+
+    fixtures_env = os.environ.get("MAGI2_ROW03_FIXTURES_DIR")
+    if not fixtures_env:
+        pytest.skip("set MAGI2_ROW03_FIXTURES_DIR to run live row 03 official check")
+    _require_cuda()
+
+    root = Path(fixtures_env)
+    needed = (
+        root / "manifest.json",
+        root / "weights/layer_0_2_and_adapters.pt",
+        root / "requests/seed17.pt",
+        root / "raw/released_bf16/run1/seed17/rank_0000/taps/layers.0.mlp/call_0000.pt",
+        root / "raw/fp32/run1/seed17/rank_0000/taps/layers.0.mlp/call_0000.pt",
+    )
+    if not all(p.is_file() for p in needed):
+        pytest.skip("required row 03 layer-0 MLP fixture files missing")
+
+    manifest = json.loads(needed[0].read_text(encoding="utf-8"))
+    lim = manifest["limits"]["layers.0.mlp.output"]
+    w = torch.load(needed[1], map_location="cpu", weights_only=True)["tensors"]
+    req = torch.load(needed[2], map_location="cpu", weights_only=True)["tensors"]
+    l0_b = torch.load(needed[3], map_location="cpu", weights_only=True)["tensors"]
+    l0_f = torch.load(needed[4], map_location="cpu", weights_only=True)["tensors"]
+
+    mod_raw = req["modality_mapping"].long()
+    mod_perm = mod_raw[torch.argsort(mod_raw, stable=True)].cuda()
+    nw0 = w["block.layers.0.mlp.pre_norm.weight"].view(NUM_MODALITIES, HIDDEN_SIZE).cuda()
+    up0 = (
+        w["block.layers.0.mlp.up_gate_proj.weight"]
+        .view(NUM_MODALITIES, UP_GATE_SIZE, HIDDEN_SIZE)
+        .cuda()
+    )
+    dn0 = (
+        w["block.layers.0.mlp.down_proj.weight"]
+        .view(NUM_MODALITIES, HIDDEN_SIZE, INTERMEDIATE_SIZE)
+        .cuda()
+    )
+
+    x_full = l0_b["input.0"].cuda()
+    ref_b = l0_b["output"].cuda().float()
+    ref_f = l0_f["output"].cuda().float()
+    y_full = mds.magi2_modal_dense_mlp(x_full, mod_perm, nw0, up0, dn0).float()
+
+    for label, ref in (("released_bf16", ref_b), ("fp32", ref_f)):
+        diff = y_full - ref
+        rms = ref.pow(2).mean().sqrt().item()
+        rel_l2 = (diff.norm() / ref.norm()).item()
+        max_over_rms = diff.abs().max().item() / rms
+        print(f"[row03 layer0.mlp vs {label}] rel_l2={rel_l2:.6f} max/rms={max_over_rms:.4f}")
+        assert rel_l2 <= lim["rel_l2_limit"]
+        assert max_over_rms <= lim["max_abs_over_ref_rms_limit"]
+
+    # Backward check on a real mixed-modality slice (128 video + 128 audio + 128 text).
+    sel = torch.cat(
+        [(mod_perm == m).nonzero(as_tuple=False).flatten()[:128] for m in range(NUM_MODALITIES)]
+    )
+    x_s = x_full.index_select(0, sel).detach().clone()
+    mod_s = mod_perm.index_select(0, sel)
+    dy_s = (
+        torch.randn(
+            x_s.shape,
+            generator=torch.Generator(device="cuda").manual_seed(1390),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        * 0.1
+    )
+
+    xr = x_s.float().clone().requires_grad_(True)
+    nwr = nw0.detach().clone().requires_grad_(True)
+    upr = up0.detach().float().clone().requires_grad_(True)
+    dnr = dn0.detach().float().clone().requires_grad_(True)
+    y_ref = torch.zeros((x_s.shape[0], HIDDEN_SIZE), device="cuda", dtype=torch.float32)
+    for m in range(NUM_MODALITIES):
+        idx = (mod_s == m).nonzero(as_tuple=False).flatten()
+        xm = xr.index_select(0, idx)
+        rstd = torch.rsqrt(xm.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        xn = xm * rstd * (nwr[m] + 1.0)
+        y_ref = y_ref.index_copy(
+            0, idx, F.linear(swiglu7_reference_fp32(F.linear(xn, upr[m], None)), dnr[m], None)
+        )
+    y_ref.backward(dy_s.float())
+
+    xg = x_s.detach().clone().requires_grad_(True)
+    nwg = nw0.detach().clone().requires_grad_(True)
+    upg = up0.detach().clone().requires_grad_(True)
+    dng = dn0.detach().clone().requires_grad_(True)
+    mds.magi2_modal_dense_mlp(xg, mod_s, nwg, upg, dng).backward(dy_s)
+
+    for name, got_g, ref_g in (
+        ("dx", xg.grad.float(), xr.grad),
+        ("pre_norm", nwg.grad, nwr.grad),
+        ("up_gate_proj", upg.grad.float(), upr.grad),
+        ("down_proj", dng.grad.float(), dnr.grad),
+    ):
+        d = got_g - ref_g
+        rms = _rms(ref_g)
+        assert rms > 0.0
+        rel_l2 = (d.norm() / ref_g.norm()).item()
+        max_over_rms = d.abs().max().item() / rms
+        print(f"[row03 layer0.mlp bwd {name}] rel_l2={rel_l2:.6f} max/rms={max_over_rms:.4f}")
+        assert rel_l2 <= 0.01
+        assert max_over_rms <= 2.0
