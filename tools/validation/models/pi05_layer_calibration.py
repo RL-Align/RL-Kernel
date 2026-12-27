@@ -52,7 +52,7 @@ def input_rows(index: int) -> range:
 
 
 def record_input(model: rl.Pi0RL, index: int, algorithm: DictConfig, rollouts: Tensors) -> Tensors:
-    """What the three layers get, and the gradient of the loss at the output of the expert."""
+    """What the three layers get, and the gradient of the loss at the output of the expert layer."""
     rows, step = input_rows(index), STEPS[index % len(STEPS)]
     recorded = {
         "index": torch.tensor(index),
@@ -86,7 +86,7 @@ def record_input(model: rl.Pi0RL, index: int, algorithm: DictConfig, rollouts: T
 
 
 def run_block(model: rl.Pi0RL, tower: str, inputs: Tensors) -> Tensors:
-    """The layer in the precision of the model, and all gradients of the expert.
+    """The layer in the precision of the model, and all gradients of the expert layer.
 
     Of the three towers the recipe trains only the expert.
     """

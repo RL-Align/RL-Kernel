@@ -20,7 +20,7 @@ python -m tools.validation.models.pi05_layer_calibration time ROOT RLINF FOLDER
 ```
 
 On another GPU model, take `*-inputs.safetensors` from [the
-dataset](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/tree/78d99ab41256460f0abd060e8473d200a8559f89)
+dataset](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/tree/c8c56413957655c4848f8883fd954b5b27aebdd5)
 and repeat only `run`. It writes `limits.json` for that GPU.
 
 The complete
@@ -153,12 +153,12 @@ reference.
 | Tensors | Relative L2 limits |
 | --- | ---: |
 | 46 boundaries of the three layers | 5.7e-5 to 0.0114 |
-| 14 gradients of the expert | 0.0050 to 0.0186 |
+| 14 gradients of the expert layer | 0.0050 to 0.0186 |
 | Velocity | 0.0159 |
 | Value | 0.0138 |
 
 FP32 runs with the rounded weight values of RLinf's loader and without TF32. The layers start from
 the same recorded inputs in both runs, and the gradients from that of RLinf's loss at the output of
-the expert, the only tower that the recipe trains. None of the limits is invalid. A layer or
-velocity above its limit still passes if, in both measures, its largest distance to the FP32 run is
-at most 1.1 times that of RLinf.
+the expert layer, the expert being the only tower that the recipe trains. None of the limits is
+invalid. A layer or velocity above its limit still passes if, in both measures, its largest distance
+to the FP32 run is at most 1.1 times that of RLinf.
