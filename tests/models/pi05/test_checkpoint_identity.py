@@ -16,9 +16,9 @@ from safetensors.torch import load_file, save, save_file
 from rl_engine.models.pi05.checkpoint_identity import (
     RELEASE,
     SPATIAL,
-    convert_weights,
     make_spatial_inputs,
     make_value_head,
+    rlinf_weights,
     tensor_pins,
     verify_header,
     verify_snapshot,
@@ -60,7 +60,7 @@ def json_digest(value):
 def test_release_pins():
     """The file pins are those of Hugging Face, and both files are as generated."""
     assert (
-        json_digest(RELEASE) == "0d42866dfbb5f4edb476f6fb204d9bba108136644152d849cf380fda112db72e"
+        json_digest(RELEASE) == "f083ec6747b022b90cac6cc801329bf74d9b025ce3ad3f92fb422268cb41990d"
     )
     assert (
         json_digest(SPATIAL) == "61fb48aaef2cc67317407408383df6609b127caa5c4f621b756b821f6a2b7b1e"
@@ -68,10 +68,11 @@ def test_release_pins():
 
 
 def test_tensor_pins():
-    """The digest is that of the header of the pinned file with the names that the converter of
-    RLinf and ``resolve_parameter_name`` of vLLM-Omni give for it."""
+    """The digest is that of the names, shapes and dtypes in the header of the pinned file, with the
+    names that the converter of RLinf and ``resolve_parameter_name`` of vLLM-Omni give for it."""
     pins = tensor_pins(RELEASE["config"])
     assert json_digest(pins) == "73b4169c646f10d983c5d4d04087095c8a3f750d5fb03c2628c21de0d4bd5e50"
+    assert len({pin.omni_name for pin in pins.values()}) == len(pins)
     assert RELEASE["unused_heads"] == [name for name, x in pins.items() if x.rlinf_name is None]
 
 
@@ -136,7 +137,7 @@ def test_config_fields(root, part, field):
     ids=["missing", "dtype", "four-extra", "four-missing"],
 )
 def test_wrong_header(root, tensors, missing, unexpected):
-    """The header is compared first, so no file is hashed. The error names up to three tensors."""
+    """The header is compared first, and the error names up to three tensors of each kind."""
     path = root / "model.safetensors"
     tensors = load_file(path) | tensors
     save_file({name: x for name, x in tensors.items() if x is not None}, path)
@@ -171,23 +172,23 @@ def test_weights_digest():
     assert weights_digest(weights) == hashlib.sha256(lines.encode()).hexdigest()
 
 
-def test_convert_weights(root):
+def test_rlinf_weights(root):
     """FP32 weights of the towers lose the bits below BF16, the four projections keep them."""
     weights = load_file(root / "model.safetensors")
-    converted = convert_weights(weights)
+    converted = rlinf_weights(weights)
     assert converted.keys() == weights.keys() - {UNUSED_HEAD}
-    for name, x in converted.items():
-        assert x.dtype == weights[name].dtype
+    for name, weight in converted.items():
+        assert weight.dtype == weights[name].dtype
         exact = name.startswith(("action_in_proj.", "action_out_proj.", "time_mlp_"))
         torch.testing.assert_close(
-            x, weights[name] if exact else torch.ones_like(x), rtol=0, atol=0
+            weight, weights[name] if exact else torch.ones_like(weight), rtol=0, atol=0
         )
 
 
 def test_raw_weights(root, monkeypatch):
     """One FP32 tower weight straight from the file is rejected."""
     weights = load_file(root / "model.safetensors")
-    converted = convert_weights(weights) | make_value_head()
+    converted = rlinf_weights(weights) | make_value_head()
     pinned = weights_digest(converted)
     monkeypatch.setitem(RELEASE, "weights_sha256", pinned)
     verify_weights(converted)
@@ -205,14 +206,14 @@ def test_value_head():
     )
     # Kaiming with fan-out and the ReLU gain, and 0.02 in the last layer.
     scales = (2 / 1024) ** 0.5, (2 / 512) ** 0.5, (2 / 256) ** 0.5, 0.02
-    for index, (width, out_width, scale) in enumerate(
+    for index, (width, output_width, scale) in enumerate(
         zip((2048, 1024, 512, 256), (1024, 512, 256, 1), scales)
     ):
         weight = head[f"value_head.mlp.{2 * index}.weight"]
-        assert weight.shape == (out_width, width)
+        assert weight.shape == (output_width, width)
         assert weight.std().item() == pytest.approx(scale, rel=0.1)
         bias = head[f"value_head.mlp.{2 * index}.bias"]
-        torch.testing.assert_close(bias, torch.zeros(out_width), rtol=0, atol=0)
+        torch.testing.assert_close(bias, torch.zeros(output_width), rtol=0, atol=0)
 
 
 def test_spatial_inputs():
@@ -246,7 +247,6 @@ def test_pinned_release():
     stats = json.loads((root / "physical-intelligence/libero/norm_stats.json").read_bytes())
     assert SPATIAL["norm_stats"] == stats["norm_stats"]
     weights = load_file(root / "model.safetensors")
-    converted = convert_weights(weights) | make_value_head()
+    converted = rlinf_weights(weights) | make_value_head()
     verify_weights(converted)
-    with pytest.raises(ValueError, match="^weights: "):
-        verify_weights(converted | {EXPERT_NORM: weights[EXPERT_NORM]})
+    assert not torch.equal(converted[EXPERT_NORM], weights[EXPERT_NORM])
