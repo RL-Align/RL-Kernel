@@ -121,27 +121,60 @@ def test_shifted_chain(record):
         replace(record, chains=torch.stack([record.chains[0], record.chains[1].roll(1, 0)]))
 
 
-@pytest.mark.parametrize("name", [*LAYOUTS, "image", "image_mask"])
+def test_signed_zero(record):
+    values = torch.zeros(2, 1)
+    zero, negative = (replace(record, prev_values=x) for x in (values, -values))
+    assert find_mismatch(zero, negative) == Mismatch("prev_values", None, 0)
+
+
+@pytest.mark.parametrize("name", [*LAYOUTS, *INPUTS[:6]])
 def test_layouts(record, name):
     """Every axis of every field is checked, and its dtype."""
-    value = getattr(record, name)
-    x = value[SLOTS[1]] if name.startswith("image") else value
-    wrong = [x.half() if x.is_floating_point() else x.float(), x[None]]
-    wrong += [torch.cat([x, x], axis) for axis in range(x.dim())]
-    for y in wrong:
-        updates = {name: value | {SLOTS[1]: y} if name.startswith("image") else y}
-        free = [("prev_logprobs", (2, 10, 7)), ("prev_logprobs", (2, 5, 14))]
-        if (name, y.shape) in free:
+    field, _, slot = name.partition(".")
+    value = getattr(record, field)
+    tensor = value[slot] if slot else value
+    wrong = [tensor.half() if tensor.is_floating_point() else tensor.float(), tensor[..., None]]
+    wrong += [torch.cat([tensor, tensor], axis) for axis in range(tensor.dim())]
+    for changed in wrong:
+        updates = {field: value | {slot: changed} if slot else changed}
+        if changed.shape in ((2, 10, 7), (2, 5, 14)):
+            # No other field has the number of actions and dimensions of the log-probability.
             assert find_mismatch(record, replace(record, **updates)) == Mismatch(name)
         else:
             with pytest.raises(ValueError, match=r"^[a-z_0-9.]+: torch\.\w+\[.*\], expected "):
                 replace(record, **updates)
 
 
+def test_time_count(record):
+    """Three steps have four times."""
+    chains = torch.cat([record.chains, record.chains[:, :1]], 1)
+    with pytest.raises(ValueError) as error:
+        replace(record, chains=chains, timesteps=torch.zeros(5))
+    assert str(error.value) == (
+        "step_noise: torch.float32[2, 3, 10, 32], expected torch.float32 BNHD"
+    )
+
+
+def test_image_sizes(record):
+    """The size of the images is free, and three channels are not."""
+    larger = replace(record, image={slot: x.repeat(1, 2, 2, 1) for slot, x in record.image.items()})
+    assert find_mismatch(record, larger) == Mismatch("image.base_0_rgb")
+    with pytest.raises(ValueError) as error:
+        replace(record, image={slot: x[..., :1] for slot, x in record.image.items()})
+    assert str(error.value) == (
+        "image.base_0_rgb: torch.uint8[2, 4, 6, 1], expected torch.uint8 BYX3"
+    )
+    masks = record.image_mask | {SLOTS[0]: torch.ones(3, dtype=torch.bool)}
+    with pytest.raises(ValueError) as error:
+        replace(record, image_mask=masks)
+    assert str(error.value) == "image_mask.base_0_rgb: torch.bool[3], expected torch.bool B"
+
+
 def test_image_slots(record):
     images = {slot: record.image[slot] for slot in SLOTS[:2]}
-    with pytest.raises(ValueError, match="^image_mask: "):
+    with pytest.raises(ValueError) as error:
         replace(record, image=images)
+    assert str(error.value) == f"image_mask: {list(SLOTS)}, expected {list(SLOTS[:2])}"
     masks = {slot: record.image_mask[slot] for slot in SLOTS[:2]}
     fewer = replace(record, image=images, image_mask=masks)
     assert find_mismatch(record, fewer) == Mismatch("image")

@@ -71,7 +71,7 @@ class TrajectoryRecord:
         for slot, image in self.image.items():
             check(f"image.{slot}", image, torch.uint8, "BYX3")
             check(f"image_mask.{slot}", self.image_mask[slot], torch.bool, "B")
-        index = int(self.denoise_inds[0, 0])
+        index = self.denoise_inds[0, 0]
         if not 0 <= index < sizes["N"] or (self.denoise_inds != index).any():
             raise ValueError(f"denoise_inds: {self.denoise_inds.tolist()}, expected one step")
         if (sample := find_sample(self.chains[:, 0], self.noise)) is not None:
@@ -82,7 +82,7 @@ class TrajectoryRecord:
 
     @classmethod
     def load(cls, path: Path) -> "TrajectoryRecord":
-        fields = torch.load(path, map_location="cpu", weights_only=True)
+        fields = torch.load(path, weights_only=True)
         if (schema := fields.pop("schema")) != SCHEMA:
             raise ValueError(f"schema: {schema}, expected {SCHEMA}")
         return cls(**fields)
@@ -98,9 +98,7 @@ class Mismatch(NamedTuple):
 
 def find_sample(expected: torch.Tensor, actual: torch.Tensor) -> int | None:
     """First index of the leading axis at which two tensors of one shape differ in any bit."""
-    left, right = (
-        x.contiguous()[..., None].view(torch.uint8).flatten(1) for x in (expected, actual)
-    )
+    left, right = (x[..., None].view(torch.uint8).flatten(1) for x in (expected, actual))
     changed = (left != right).any(1).nonzero()
     return int(changed[0]) if len(changed) else None
 
