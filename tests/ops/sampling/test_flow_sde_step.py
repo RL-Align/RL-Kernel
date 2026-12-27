@@ -27,16 +27,16 @@ DEVICES = [
 
 
 def make_inputs(num_steps, index, device):
-    """State, velocity, noise, times and index for four samples."""
+    """State, velocity, noise, times and indices for four samples."""
     generator = torch.Generator().manual_seed(100 * num_steps + index)
     x_t, v_t, noise = torch.randn(3, 4, 10, 32, generator=generator).to(device)
     return x_t, v_t, noise, get_timesteps(num_steps, device), torch.full((4,), index, device=device)
 
 
-def reference(x_t, v_t, timesteps, index, noise_level=NOISE_LEVEL):
+def reference(x_t, v_t, timesteps, indices, noise_level=NOISE_LEVEL):
     """Mean and standard deviation in FP64, from the formula."""
     x_t, v_t, timesteps = (x.double() for x in (x_t, v_t, timesteps))
-    time, time_next = (timesteps[i][:, None, None] for i in (index, index + 1))
+    time, time_next = (timesteps[i][:, None, None] for i in (indices, indices + 1))
     sigma = noise_level * (time / (1 - torch.where(time == 1, timesteps[1], time))).sqrt()
     clean, noisy = x_t - time * v_t, x_t + (1 - time) * v_t
     x1_weight = time_next - sigma**2 * (time - time_next) / (2 * time)

@@ -31,7 +31,7 @@ def flow_sde_step(
     x_t: torch.Tensor,
     v_t: torch.Tensor,
     timesteps: torch.Tensor,
-    index: torch.Tensor,
+    indices: torch.Tensor,
     *,
     noise_level: float,
     noise: torch.Tensor | None = None,
@@ -39,11 +39,11 @@ def flow_sde_step(
 ) -> FlowStep:
     """One denoising step, in FP32, for the sampler with ``noise`` or the scorer with ``x_next``.
 
-    ``x_t`` and ``v_t`` have the shape [B, H, D], and ``index`` is the step of each sample.
+    ``x_t`` and ``v_t`` have the shape [B, H, D], and ``indices`` the step of each sample.
     ``noise_level`` 0 gives the deterministic step, whose log-probability is 0. The
     log-probability always comes from the next state, never from the noise.
     """
-    time, time_next = (timesteps[i][:, None, None] for i in (index, index + 1))
+    time, time_next = (timesteps[i][:, None, None] for i in (indices, indices + 1))
     # At t = 1 the noise scale would divide by zero, and the second time takes its place there.
     guarded = torch.where(time == 1, timesteps[1], time)
     sigma = noise_level * torch.sqrt(time / (1 - guarded))
