@@ -2,5 +2,6 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 from .stable_topk import StableTopkCudaOp, stable_topk_per_row_cuda
+from .topk_divergence import topk_divergence_cuda
 
-__all__ = ["StableTopkCudaOp", "stable_topk_per_row_cuda"]
+__all__ = ["StableTopkCudaOp", "stable_topk_per_row_cuda", "topk_divergence_cuda"]
