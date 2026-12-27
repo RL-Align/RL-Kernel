@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+from dataclasses import replace
+
+import pytest
+import torch
+
+from rl_engine.models.pi05.trajectory import LAYOUTS, Mismatch, TrajectoryRecord, find_mismatch
+
+pytestmark = pytest.mark.unit
+SLOTS = "base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"
+INPUTS = [f"{field}.{slot}" for field in ("image", "image_mask") for slot in SLOTS]
+INPUTS += ["tokenized_prompt", "tokenized_prompt_mask", "prev_values", "denoise_inds", "noise"]
+
+
+@pytest.fixture
+def record():
+    """The sizes of ``pi05-spatial`` with small images: two samples and three steps."""
+    generator = torch.Generator().manual_seed(0)
+    chains = torch.randn(2, 4, 10, 32, generator=generator)
+    valid = torch.ones(2, dtype=torch.bool)
+    return TrajectoryRecord(
+        weight_version=7,
+        profile_id="strict",
+        image={
+            slot: torch.full((2, 4, 6, 3), i, dtype=torch.uint8) for i, slot in enumerate(SLOTS)
+        },
+        image_mask=dict(zip(SLOTS, (valid, valid, ~valid))),
+        tokenized_prompt=torch.arange(400).view(2, 200),
+        tokenized_prompt_mask=torch.arange(400).view(2, 200) % 200 < 20,
+        noise=chains[:, 0],
+        timesteps=torch.tensor([1, 2 / 3, 1 / 3, 0]),
+        step_noise=torch.randn(2, 3, 10, 32, generator=generator),
+        velocity=torch.randn(2, 3, 10, 32, generator=generator),
+        chains=chains,
+        denoise_inds=torch.full((2, 3), 1),
+        prev_logprobs=torch.randn(2, 5, 7, generator=generator),
+        prev_values=torch.randn(2, 1, generator=generator),
+    )
+
+
+def change(record, name, *index):
+    """A copy with the lowest bit of one element flipped."""
+    field, _, slot = name.partition(".")
+    value = getattr(record, field)
+    tensor = (value[slot] if slot else value).clone()
+    bits = tensor[..., None].view(torch.uint8)
+    bits[(*index, *(0,) * (bits.dim() - len(index)))] ^= 1
+    updates = {field: value | {slot: tensor} if slot else tensor}
+    if name == "noise":
+        updates["chains"] = torch.cat([tensor[:, None], record.chains[:, 1:]], 1)
+    return replace(record, **updates)
+
+
+def test_round_trip(record, tmp_path):
+    record.save(tmp_path / "record.pt")
+    loaded = TrajectoryRecord.load(tmp_path / "record.pt")
+    assert find_mismatch(record, loaded) is None
+    assert loaded.weight_version == 7 and loaded.profile_id == "strict"
+
+
+def test_other_schema(record, tmp_path):
+    path = tmp_path / "record.pt"
+    record.save(path)
+    torch.save(torch.load(path, weights_only=True) | {"schema": "flow-policy-trajectory-v0"}, path)
+    with pytest.raises(ValueError) as error:
+        TrajectoryRecord.load(path)
+    assert str(error.value) == (
+        "schema: flow-policy-trajectory-v0, expected flow-policy-trajectory-v1"
+    )
+
+
+def test_mismatch_order(record):
+    """One bit in any field is found, and the field that a prediction produces first is named."""
+    changes = [(Mismatch(name, None, 1), (name, 1)) for name in INPUTS if name != "denoise_inds"]
+    changes += [(Mismatch("timesteps", step), ("timesteps", step)) for step in range(4)]
+    for step in range(3):
+        changes += [
+            (Mismatch("velocity", step, 1), ("velocity", 1, step)),
+            (Mismatch("step_noise", step, 1), ("step_noise", 1, step)),
+            (Mismatch("chains", step, 1), ("chains", 1, step + 1)),
+        ]
+    changes.append((Mismatch("prev_logprobs", None, 1), ("prev_logprobs", 1)))
+    changed = record
+    for mismatch, (name, *index) in reversed(changes):
+        assert find_mismatch(record, change(record, name, *index)) == mismatch
+        changed = change(changed, name, *index)
+        assert find_mismatch(record, changed) == mismatch
+    for updates in ({"profile_id": "native"}, {"weight_version": 6}):
+        changed = replace(changed, **updates)
+        assert find_mismatch(record, changed) == Mismatch(*updates)
+
+
+def test_first_sample(record):
+    both = change(change(record, "velocity", 1, 2), "velocity", 0, 2)
+    assert find_mismatch(record, both) == Mismatch("velocity", 2, 0)
+
+
+def test_wrong_step(record):
+    wrong = replace(record, denoise_inds=torch.full((2, 3), 2))
+    assert find_mismatch(record, wrong) == Mismatch("denoise_inds", None, 0)
+    for inds in ([[3] * 3] * 2, [[-1] * 3] * 2, [[1] * 3, [2] * 3], [[0, 1, 2]] * 2):
+        with pytest.raises(ValueError) as error:
+            replace(record, denoise_inds=torch.tensor(inds))
+        assert str(error.value) == f"denoise_inds: {inds}, expected one step"
+
+
+def test_rounded_chain(record):
+    """A chain in BF16 is refused, and one that passed through BF16 differs."""
+    rounded = record.chains.bfloat16()
+    with pytest.raises(ValueError) as error:
+        replace(record, chains=rounded)
+    assert str(error.value) == ("chains: torch.bfloat16[2, 4, 10, 32], expected torch.float32 BTHD")
+    chains = torch.cat([record.chains[:, :1], rounded[:, 1:].float()], 1)
+    assert find_mismatch(record, replace(record, chains=chains)) == Mismatch("chains", 0, 0)
+
+
+def test_shifted_chain(record):
+    with pytest.raises(ValueError, match="^chains: sample 1 does not start from noise$"):
+        replace(record, chains=torch.stack([record.chains[0], record.chains[1].roll(1, 0)]))
+
+
+@pytest.mark.parametrize("name", [*LAYOUTS, "image", "image_mask"])
+def test_layouts(record, name):
+    """Every axis of every field is checked, and its dtype."""
+    value = getattr(record, name)
+    x = value[SLOTS[1]] if name.startswith("image") else value
+    wrong = [x.half() if x.is_floating_point() else x.float(), x[None]]
+    wrong += [torch.cat([x, x], axis) for axis in range(x.dim())]
+    for y in wrong:
+        updates = {name: value | {SLOTS[1]: y} if name.startswith("image") else y}
+        free = [("prev_logprobs", (2, 10, 7)), ("prev_logprobs", (2, 5, 14))]
+        if (name, y.shape) in free:
+            assert find_mismatch(record, replace(record, **updates)) == Mismatch(name)
+        else:
+            with pytest.raises(ValueError, match=r"^[a-z_0-9.]+: torch\.\w+\[.*\], expected "):
+                replace(record, **updates)
+
+
+def test_image_slots(record):
+    images = {slot: record.image[slot] for slot in SLOTS[:2]}
+    with pytest.raises(ValueError, match="^image_mask: "):
+        replace(record, image=images)
+    masks = {slot: record.image_mask[slot] for slot in SLOTS[:2]}
+    fewer = replace(record, image=images, image_mask=masks)
+    assert find_mismatch(record, fewer) == Mismatch("image")
