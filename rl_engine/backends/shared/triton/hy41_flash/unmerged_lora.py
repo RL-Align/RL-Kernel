@@ -57,10 +57,10 @@ if _TRITON_AVAILABLE:
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
-        om = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-        on = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_n = tl.program_id(1).to(tl.int64)
+        om = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        on = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         ok = tl.arange(0, BLOCK_K).to(tl.int64)
         m_mask = om < M
         n_mask = on < N
@@ -98,7 +98,7 @@ if _TRITON_AVAILABLE:
         OUT_BF16: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        offs = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < numel
         base_v = tl.load(base_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         delta_v = tl.load(delta_ptr + offs, mask=mask, other=0.0).to(tl.float32)

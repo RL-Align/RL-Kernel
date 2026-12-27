@@ -348,3 +348,21 @@ def test_hy41_unmerged_lora_batch_invariance_checkpointing_and_negative_controls
     assert y_empty.shape == (0, n_out)
     y_empty.sum().backward()
     assert x_empty.grad.shape == (0, n_in)
+
+
+@_requires_cuda_triton()
+def test_hy41_lora_epilogue_add_int64_offset_beyond_int32_max():
+    """Verify LoRA epilogue add beyond 2^31 elements (skipped on <24 GiB free VRAM)."""
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 24 * 1024**3:
+        pytest.skip("requires >= 24 GiB free VRAM for >2^31-element regression test")
+    from rl_engine.backends.shared.triton.hy41_flash.unmerged_lora import lora_epilogue_add
+
+    n_big = (1 << 31) + 4096
+    base = torch.full((n_big,), 1.0, device="cuda", dtype=torch.bfloat16)
+    delta = torch.full((n_big,), 0.25, device="cuda", dtype=torch.float32)
+    out = lora_epilogue_add(base, delta, scale=2.0, out_dtype=torch.bfloat16)
+    assert float(out[0].item()) == 1.5 and float(out[1 << 31].item()) == 1.5
+    assert float(out[-1].item()) == 1.5
+    del base, delta, out
+    torch.cuda.empty_cache()
