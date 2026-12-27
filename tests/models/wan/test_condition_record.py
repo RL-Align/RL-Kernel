@@ -7,9 +7,11 @@ from dataclasses import fields, replace
 import pytest
 import torch
 
-from rl_engine.models.wan import require_fixture
+from rl_engine.models.wan import load_checkpoint_profile, require_fixture
+from rl_engine.models.wan.checkpoint_identity import expected_transformer_schema
 from rl_engine.models.wan.condition_record import (
     VaceTrajectory,
+    check_vace_profile,
     sample_digest,
     tensor_digest,
 )
@@ -670,3 +672,50 @@ def test_a_wan_record_is_never_equal(record):
     wan = WanTrajectory(**{name: getattr(record, name) for name in names})
     assert compare_trajectories(wan, record) is not None
     assert compare_trajectories(record, wan) is not None
+
+
+# Profile
+
+
+def sites(checkpoint=SMALL):
+    """The modules with weights, by the names in the released files."""
+    schema = expected_transformer_schema(load_checkpoint_profile(checkpoint)["config"])
+    return {name.removesuffix(".weight") for name in schema if name.endswith(".weight")}
+
+
+@pytest.mark.parametrize("checkpoint", [SMALL, LARGE])
+def test_profile_scope(checkpoint):
+    expected = {"condition_latents": "recorded", "control_branch": "strict"}
+    assert check_vace_profile(dict.fromkeys(sites(checkpoint)), checkpoint) == expected
+
+
+def test_profile_without_a_control_site():
+    control = sorted(name for name in sites() if name.startswith("vace_"))
+    assert len(control) == 15 * 16 + 2
+    for name in control:
+        with pytest.raises(ValueError, match=f"{name}'"):
+            check_vace_profile(sites() - {name}, SMALL)
+
+
+@pytest.mark.parametrize(
+    "names, message",
+    [
+        (sites() | {"vae.encoder.conv_in"}, "recorded"),
+        (sites() | {"pipeline.vae"}, "recorded"),
+        (sites(LARGE), "missing"),
+        (sites() | {"vace_blocks.15.attn1.to_q"}, "vace_blocks.15"),
+        (sites() | {"blocks.7.new"}, "vace_blocks.0.new"),
+        ({name for name in sites() if name.startswith("vace_")}, "main block"),
+        ({f"transformer.{name}" for name in sites()}, "main block"),
+        (set(), "main block"),
+    ],
+    ids="VAE,VAE of a pipeline,14B,block 15,new site,no main block,other prefix,empty".split(","),
+)
+def test_wrong_profile(names, message):
+    with pytest.raises(ValueError, match=message):
+        check_vace_profile(names, SMALL)
+
+
+def test_profile_of_a_model_without_control_branch():
+    with pytest.raises(ValueError, match="no control branch"):
+        check_vace_profile(sites("wan2.1-t2v-1.3b"), "wan2.1-t2v-1.3b")

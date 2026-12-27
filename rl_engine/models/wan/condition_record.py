@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator
+import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -397,3 +398,33 @@ class VaceTrajectory(WanTrajectory):
 def _setting(value: object) -> Tensor:
     # One digest [1, 32], because the comparison reads tensors of equal shape.
     return tensor_digest(torch.tensor([list(repr(value).encode())], dtype=torch.uint8))
+
+
+def check_vace_profile(site_names: Iterable[str], checkpoint_id: str) -> dict[str, str]:
+    """Check that a strict profile covers the control branch and leaves the VAE out.
+
+    ``site_names`` are the module paths that a strict profile lists, such as the keys of its
+    operators. The main blocks define what a block consists of: each control block must list every
+    site that any main block lists, and its projections. A VAE site is rejected, because the latents
+    of the condition are recorded and no VAE may run.
+
+    **Rows 06, 08, 09, 10 and 16 call this before their run**; no other function does. It sees names
+    only. A site that is missing from all blocks (06, and row 15 of RFC #1352) or from a main block
+    (row 15 of RFC #1352), what really ran (the readback of the profile) and a VAE outside the
+    profile (08) are not visible. Row 05 names the site of the hint addition and adds it here.
+    """
+    config = _vace_config(load_checkpoint_profile(checkpoint_id))
+    names = set(site_names)
+    vae = sorted(name for name in names if "vae" in name.split("."))
+    _require(not vae, f"the condition is recorded, so no VAE site may be listed: {vae}")
+    kinds = {found[1] for name in names if (found := re.fullmatch(r"blocks\.\d+\.(.+)", name))}
+    _require(bool(kinds), "the profile lists no main block")
+
+    blocks = range(len(config["vace_layers"]))
+    expected = {f"vace_blocks.{i}.{kind}" for i in blocks for kind in kinds | {"proj_out"}}
+    expected |= {"vace_patch_embedding", "vace_blocks.0.proj_in"}
+    missing = sorted(expected - names)
+    _require(not missing, f"missing control branch sites: {missing}")
+    extra = sorted(name for name in names - expected if name.startswith("vace_"))
+    _require(not extra, f"unexpected control branch sites: {extra}")
+    return {"condition_latents": "recorded", "control_branch": "strict"}
