@@ -13,7 +13,7 @@ import subprocess
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
-from functools import partial
+from functools import lru_cache, partial
 from importlib.metadata import version
 from pathlib import Path
 from statistics import median
@@ -27,7 +27,9 @@ import torch
 import vllm_omni.diffusion.models.pi.common.backbone as engine_prefix
 import vllm_omni.diffusion.models.pi.common.flow_matching as engine_flow
 import vllm_omni.diffusion.models.pi.pi05.modeling_pi05 as engine_model
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
+from rlinf.algorithms.registry import policy_loss
+from rlinf.algorithms.utils import build_policy_loss_kwargs
 from rlinf.models.embodiment.openpi.modules import gemma
 from rlinf.models.embodiment.openpi.modules.model import Observation
 from rlinf.models.embodiment.openpi.sampling import rl_sampler
@@ -50,16 +52,16 @@ STEPS = range(SPATIAL["num_steps"])
 SAMPLES, ROLLOUT_BATCH, TRAIN_BATCH = 128, 64, 128
 PREDICTION_BATCHES = 1, ROLLOUT_BATCH
 WARMUP_CALLS, TIMED_CALLS, ROUNDS = 5, 20, 3
+RECIPE = "examples/embodiment/config"
 PROJECTIONS = ("time_mlp_in", "time_mlp_out", "action_in_proj", "action_out_proj")
 Tap = Callable[[str, torch.Tensor], torch.Tensor]
 
 
 def load_rlinf(root: Path, source: Path, invariant: bool) -> rl.Pi0RL:
     """The model of the recipe with its own loader, and the value head of row 01."""
-    configs = source / "examples/embodiment/config"
     config = OmegaConf.merge(
-        OmegaConf.load(configs / "model/pi0_5.yaml"),
-        OmegaConf.load(configs / "libero_spatial_ppo_openpi_pi05.yaml").actor.model,
+        OmegaConf.load(source / RECIPE / "model/pi0_5.yaml"),
+        OmegaConf.load(source / RECIPE / "libero_spatial_ppo_openpi_pi05.yaml").actor.model,
         {"model_path": str(root)},
         {"openpi": {"batch_invariant_ops": invariant, "action_horizon": SPATIAL["action_horizon"]}},
     )
@@ -69,6 +71,13 @@ def load_rlinf(root: Path, source: Path, invariant: bool) -> rl.Pi0RL:
     model.decode_actions = lambda actions, *args, **kwargs: actions
     model.load_state_dict(make_value_head(), strict=False)
     return model
+
+
+def load_algorithm(source: Path) -> DictConfig:
+    return OmegaConf.merge(
+        OmegaConf.load(source / RECIPE / "algorithm/ppo.yaml"),
+        OmegaConf.load(source / RECIPE / "libero_spatial_ppo_openpi_pi05.yaml").algorithm,
+    )
 
 
 def load_engine(root: Path, dtype: torch.dtype) -> engine_model.Pi05ForActionPrediction:
@@ -82,7 +91,7 @@ def load_engine(root: Path, dtype: torch.dtype) -> engine_model.Pi05ForActionPre
 
 
 @contextmanager
-def on_gpu(model: torch.nn.Module) -> Iterator[None]:
+def stage_model(model: torch.nn.Module) -> Iterator[None]:
     """One model at a time is on the GPU, with fresh compiled functions.
 
     RLinf's compiled rotation falls back to eager after eight kinds of inputs, with other bits.
@@ -96,8 +105,9 @@ def on_gpu(model: torch.nn.Module) -> Iterator[None]:
         torch.cuda.empty_cache()
 
 
+@lru_cache(maxsize=1)
 def make_observation(rows: range) -> Observation:
-    """These samples of a batch that repeats the ten cases."""
+    """These samples of a batch that repeats the ten cases. The timed calls reuse them."""
     cases = torch.tensor(rows) % len(SPATIAL["cases"])
 
     def take(value: Any) -> Any:
@@ -115,6 +125,7 @@ def make_generator(step: int, start: int) -> torch.Generator:
     return torch.Generator("cuda").manual_seed(SAMPLES * step + start)
 
 
+@lru_cache(maxsize=1)
 def make_noise(rows: range, step: int) -> torch.Tensor:
     """The initial noise and the noise of each step, as RLinf draws them for these samples."""
     offset = rows.start % ROLLOUT_BATCH
@@ -147,11 +158,11 @@ def sample_engine(
 ) -> dict[str, torch.Tensor]:
     """The loop of the engine, in which RLinf's step takes the place of the Euler step."""
     observation, noise = make_observation(rows), make_noise(rows, step)
-    velocities: list[torch.Tensor] = []
-    chains, log_probs = [noise[0]], []
+    chains = [noise[0]]
+    result: dict[str, torch.Tensor] = {}
 
-    def flow_step(sample: torch.Tensor, velocity: torch.Tensor, dt: float) -> torch.Tensor:
-        index = len(velocities)
+    def advance(sample: torch.Tensor, velocity: torch.Tensor, dt: float) -> torch.Tensor:
+        index = len(chains) - 1
         mean, std = rl_sampler.sample_mean_var(
             sample,
             velocity,
@@ -161,13 +172,15 @@ def sample_engine(
             num_steps=len(STEPS),
         )
         chains.append(mean + noise[index + 1] * std)
-        velocities.append(velocity)
-        log_probs.append(rl_sampler.gaussian_logprob(chains[-1], mean, std))
+        if index == step:
+            log_probs = rl_sampler.gaussian_logprob(chains[-1], mean, std)
+            executed = log_probs[:, : SPATIAL["action_chunk"], : SPATIAL["action_env_dim"]]
+            result.update(log_probs=executed, velocity=velocity)
         return chains[-1]
 
     # RLinf allows TF32 when it builds a model, the engine does not.
     torch.set_float32_matmul_precision("highest")
-    with patch.object(engine_flow, "euler_step", flow_step):
+    with patch.object(engine_flow, "euler_step", advance):
         model.sample_actions(
             [x.permute(0, 3, 1, 2) for x in observation.images.values()],
             list(observation.image_masks.values()),
@@ -177,17 +190,12 @@ def sample_engine(
             num_steps=len(STEPS),
         )
     torch.set_float32_matmul_precision("high")
-    executed = log_probs[step][:, : SPATIAL["action_chunk"], : SPATIAL["action_env_dim"]]
-    return {
-        "chains": torch.stack(chains, 1),
-        "log_probs": executed,
-        "velocity": velocities[step],
-    }
+    return result | {"chains": torch.stack(chains, 1)}
 
 
 def score(model: rl.Pi0RL, rows: range, step: int, chains: torch.Tensor) -> dict[str, torch.Tensor]:
-    """The training forward of RLinf on a recorded chain."""
-    observation, chains = make_observation(rows), chains[rows.start : rows.stop].cuda()
+    """The training forward of RLinf on the recorded chains of these samples."""
+    observation = make_observation(rows)
     velocities: list[torch.Tensor] = []
     hook = model.action_out_proj.register_forward_hook(lambda *args: velocities.append(args[-1]))
     inputs = {
@@ -217,7 +225,8 @@ def tap_modules(
     def make_output_hook(name: str) -> Callable:
         def hook(module: torch.nn.Module, args: tuple, output: Any) -> Any:
             if isinstance(output, tuple):
-                return tap(name, output[0]), *output[1:]
+                value, gate = output
+                return tap(name, value), None if gate is None else tap("expert_gate", gate)
             return tap(name, output)
 
         return hook
@@ -239,26 +248,42 @@ def tap_modules(
         yield
 
 
+def tap_features(
+    tap: Tap, features: Callable, time: torch.Tensor, *args: Any, **kwargs: Any
+) -> Any:
+    return tap("time_features", features(tap("time", time), *args, **kwargs))
+
+
 def tower_name(tokens: int) -> str:
     return "expert" if tokens == SPATIAL["action_horizon"] else "prefix"
 
 
 @contextmanager
 def tap_rlinf(model: rl.Pi0RL, tap: Tap) -> Iterator[None]:
+    """The vision attention is one kernel, so it runs on PyTorch's path for training instead.
+
+    Both paths have equal bits for one image, not for more.
+    """
     outputs = {
         "img.stem": "patch_projection",
         "img.encoder.norm": "vision_norm",
         "img.head": "projector",
         "llm.embedder": "text_embedding",
         **{name: name for name in PROJECTIONS},
+        **{f"value_head.mlp.{index}": "value_head" for index in range(len(model.value_head.mlp))},
     }
-    inputs = {"img.encoder.norm": "vision_residual"}
+    inputs = {
+        "img.encoder.norm": "vision_residual",
+        "llm.layers.0.pre_attention_norms.0": "prefix_residual",
+        "llm.layers.0.pre_attention_norms.1": "expert_residual",
+        "value_head": "value_pooling",
+    }
     for index in range(len(model.img.encoder.layers)):
         layer = f"img.encoder.layers.{index}"
         inputs |= {layer: "vision_residual", f"{layer}.norm2": "vision_residual"}
         outputs |= {
             f"{layer}.norm1": "vision_norm",
-            f"{layer}.dropout1": "vision_attention",
+            f"{layer}.dropout1": "vision_o_proj",
             f"{layer}.norm2": "vision_norm",
             f"{layer}.mlp.fc1": "vision_fc1",
             f"{layer}.mlp.dropout": "vision_gelu",
@@ -268,37 +293,39 @@ def tap_rlinf(model: rl.Pi0RL, tap: Tap) -> Iterator[None]:
     for index in range(len(model.llm.layers)):
         layer = f"llm.layers.{index}"
         norms += [f"{layer}.pre_attention_norms", f"{layer}.pre_ffw_norms"]
-        for expert, tower in enumerate(("prefix", "expert")):
+        for expert_index, tower in enumerate(("prefix", "expert")):
             for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
-                outputs[f"{layer}.attn.{name}.{expert}"] = f"{tower}_{name}"
-            inputs[f"{layer}.attn.o_proj.{expert}"] = f"{tower}_attention"
-            outputs[f"{layer}.mlps.{expert}"] = f"{tower}_down_proj"
+                outputs[f"{layer}.attn.{name}.{expert_index}"] = f"{tower}_{name}"
+            inputs[f"{layer}.attn.o_proj.{expert_index}"] = f"{tower}_attention"
+            outputs[f"{layer}.mlps.{expert_index}"] = f"{tower}_down_proj"
     for norm in norms:
         outputs |= {f"{norm}.0": "prefix_norm", f"{norm}.1": "expert_norm"}
         outputs[f"{norm}.1.ada_modulation"] = "expert_modulation"
 
     def wrap_rope(rotate: Callable) -> Callable:
-        def rotated(x: torch.Tensor, *, positions: torch.Tensor) -> torch.Tensor:
+        def tap_rope(x: torch.Tensor, *, positions: torch.Tensor) -> torch.Tensor:
             part = "query" if x.shape[2] > 1 else "key"
             return tap(f"{tower_name(x.shape[1])}_{part}", rotate(x, positions=positions))
 
-        return rotated
+        return tap_rope
 
     gated_gelu, gated_residual = gemma.gelu_glu, gemma._gated_residual
-    time_features = rlinf_model.posemb_sincos
+    attend = torch.nn.functional.scaled_dot_product_attention
 
-    def tap_gelu(gate: torch.Tensor, value: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        tower = tower_name(gate.shape[1])
-        gate, value = tap(f"{tower}_gate_proj", gate), tap(f"{tower}_up_proj", value)
-        return tap(f"{tower}_gated_gelu", gated_gelu(gate, value, **kwargs))
+    def tap_heads(name: str, x: torch.Tensor) -> torch.Tensor:
+        # The engine has the heads joined.
+        joined = tap(name, x.transpose(1, 2).flatten(2))
+        return joined.unflatten(2, (x.shape[1], x.shape[3])).transpose(1, 2)
 
-    def tap_residual(x: Any, y: Any, gate: Any, **kwargs: Any) -> Any:
-        if x is None:
-            return None
-        return tap(f"{tower_name(x.shape[1])}_residual", gated_residual(x, y, gate, **kwargs))
-
-    def tap_features(time: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-        return tap("time_features", time_features(tap("time", time), *args, **kwargs))
+    def tap_attention(
+        query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor:
+        if query.shape[1] != model.img.num_heads:
+            return attend(query, key, value, **kwargs)
+        query = tap_heads("vision_q_proj", query)
+        key = tap_heads("vision_k_proj", key)
+        value = tap_heads("vision_v_proj", value)
+        return tap_heads("vision_attention", attend(query, key, value, **kwargs))
 
     with (
         tap_modules(model, outputs, inputs, tap),
@@ -306,7 +333,11 @@ def tap_rlinf(model: rl.Pi0RL, tap: Tap) -> Iterator[None]:
         patch.object(gemma, "_apply_rope_eager", wrap_rope(gemma._apply_rope_eager)),
         patch.object(gemma, "gelu_glu", tap_gelu),
         patch.object(gemma, "_gated_residual", tap_residual),
-        patch.object(rlinf_model, "posemb_sincos", tap_features),
+        patch.object(
+            rlinf_model, "posemb_sincos", partial(tap_features, tap, rlinf_model.posemb_sincos)
+        ),
+        patch.object(torch.nn.functional, "scaled_dot_product_attention", tap_attention),
+        patch.object(torch.backends.mha, "_is_fastpath_enabled", False),
     ):
         yield
 
@@ -327,12 +358,14 @@ def tap_engine(model: engine_model.Pi05ForActionPrediction, tap: Tap) -> Iterato
         inputs |= {layer: "vision_residual", f"{layer}.layer_norm2": "vision_residual"}
         outputs |= {
             f"{layer}.layer_norm1": "vision_norm",
-            f"{layer}.self_attn": "vision_attention",
+            f"{layer}.self_attn.out_proj": "vision_o_proj",
             f"{layer}.layer_norm2": "vision_norm",
             f"{layer}.mlp.fc1": "vision_fc1",
             f"{layer}.mlp.activation_fn": "vision_gelu",
             f"{layer}.mlp.fc2": "vision_fc2",
+            **{f"{layer}.self_attn.{x}_proj": f"vision_{x}_proj" for x in "qkv"},
         }
+        inputs[f"{layer}.self_attn.out_proj"] = "vision_attention"
     for tower, path in (("prefix", prefix), ("expert", f"{root}.gemma_expert.model")):
         norms = [f"{path}.norm"]
         for index in range(len(model.get_submodule(f"{path}.layers"))):
@@ -345,10 +378,10 @@ def tap_engine(model: engine_model.Pi05ForActionPrediction, tap: Tap) -> Iterato
             inputs[f"{layer}.mlp.down_proj"] = f"{tower}_gated_gelu"
             for name in ("gate_proj", "up_proj", "down_proj"):
                 outputs[f"{layer}.mlp.{name}"] = f"{tower}_{name}"
+            if tower == "prefix" or not index:
+                inputs[f"{layer}.input_layernorm"] = f"{tower}_residual"
             if tower == "prefix":
                 inputs[f"{layer}.post_attention_layernorm"] = "prefix_residual"
-                if index:
-                    inputs[f"{layer}.input_layernorm"] = "prefix_residual"
         for norm in norms:
             outputs[norm] = f"{tower}_norm"
             if tower == "expert":
@@ -365,9 +398,6 @@ def tap_engine(model: engine_model.Pi05ForActionPrediction, tap: Tap) -> Iterato
         rotated = tap(f"{tower}_query", query), tap(f"{tower}_key", key)
         return tuple(x.transpose(1, 2) for x in rotated)
 
-    def tap_features(time: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-        return tap("time_features", time_features(tap("time", time), *args, **kwargs))
-
     with (
         tap_modules(model, outputs, inputs, tap),
         patch.object(engine_prefix, "apply_rotary_pos_emb", tap_rope),
@@ -380,7 +410,11 @@ def tap_engine(model: engine_model.Pi05ForActionPrediction, tap: Tap) -> Iterato
             "embed_language_tokens",
             lambda *x: tap("text_embedding", embed_text(*x)),
         ),
-        patch.object(engine_flow, "create_sinusoidal_pos_embedding", tap_features),
+        patch.object(
+            engine_flow,
+            "create_sinusoidal_pos_embedding",
+            partial(tap_features, tap, time_features),
+        ),
     ):
         yield
 
@@ -390,64 +424,78 @@ def relative_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
     return ((actual - reference).norm() / reference.norm()).item()
 
 
-def compare_operators(models: Mapping[str, Any], name: str, step: int) -> dict[str, dict]:
-    """Every operator of this arm on the inputs that it has in RLinf, for one prediction.
+def compare_operators(models: Mapping[str, Any], step: int) -> dict[str, dict[str, list]]:
+    """Every operator of the other arms on the inputs that it has in RLinf, for one prediction.
 
-    Its output is rounded to the dtype of RLinf's before both are compared.
+    Its output is rounded to the dtype of RLinf's before both are compared. An operator of the
+    denoising loop has one entry for each step.
     """
-    values: dict[str, deque] = defaultdict(deque)
-    errors: dict[str, list] = defaultdict(list)
+    recorded: dict[str, list[torch.Tensor]] = defaultdict(list)
 
     def store(operator: str, value: torch.Tensor) -> torch.Tensor:
-        values[operator].append(value.cpu())
+        recorded[operator].append(value.cpu())
         return value
 
-    def compare(operator: str, actual: torch.Tensor) -> torch.Tensor:
-        """Returns the recorded value, so that the next operator starts from it."""
-        expected = values[operator].popleft().cuda()
-        rounded = actual.to(expected.dtype)
-        errors[operator].append((not bits_equal(rounded, expected), relative_l2(rounded, expected)))
-        return expected.to(actual.dtype)
+    def run_tapped(name: str, tap: Tap) -> None:
+        sample, taps = ARMS[name][:2]
+        with stage_model(models[name]), taps(models[name], tap):
+            sample(models[name], range(1), step)
 
-    for arm, tap in (("rlinf", store), (name, compare)):
-        sample, taps = ARMS[arm][:2]
-        with on_gpu(models[arm]), taps(models[arm], tap):
-            sample(models[arm], range(1), step)
-    if left := [operator for operator, queue in values.items() if queue]:
-        raise RuntimeError(f"{name} did not run {left}")
-    return {
-        operator: {
-            "calls": len(found),
-            "different": sum(differs for differs, _ in found),
-            "relative_l2": max(error for _, error in found),
-        }
-        for operator, found in errors.items()
-    }
+    def operator_errors(name: str) -> dict[str, list]:
+        values = {operator: deque(found) for operator, found in recorded.items()}
+        errors: dict[str, list] = defaultdict(list)
+
+        def compare(operator: str, actual: torch.Tensor) -> torch.Tensor:
+            """Returns the recorded value, so that the next operator starts from it."""
+            expected = values[operator].popleft().cuda()
+            rounded = actual.to(expected.dtype)
+            equal = bits_equal(rounded, expected)
+            errors[operator].append((not equal, relative_l2(rounded, expected)))
+            return expected.to(actual.dtype)
+
+        run_tapped(name, compare)
+        # The engine has no value head.
+        if left := [x for x, queue in values.items() if queue and not x.startswith("value")]:
+            raise RuntimeError(f"{name} did not run {left}")
+        result = {}
+        for operator, found in errors.items():
+            looped = operator.startswith(("expert", "time", "action"))
+            size = len(found) // (len(STEPS) if looped else 1)
+            result[operator] = [
+                {
+                    "calls": size,
+                    "different": sum(differs for differs, _ in found[start : start + size]),
+                    "relative_l2": max(error for _, error in found[start : start + size]),
+                }
+                for start in range(0, len(found), size)
+            ]
+        return result
+
+    run_tapped("rlinf", store)
+    return {name: operator_errors(name) for name in ARMS if name != "rlinf"}
 
 
 def run_batches(
-    run: Callable[..., dict[str, torch.Tensor]], size: int, *args: Any
+    run: Callable[[range], dict[str, torch.Tensor]], size: int
 ) -> dict[str, torch.Tensor]:
     """``run`` on all samples in batches of this size."""
     batches = [range(start, start + size) for start in range(0, SAMPLES, size)]
-    parts = [{name: x.cpu() for name, x in run(rows, *args).items()} for rows in batches]
+    parts = [{name: x.cpu() for name, x in run(rows).items()} for rows in batches]
     return {name: torch.cat([part[name] for part in parts]) for name in parts[0]}
 
 
-def compare_runs(
-    rollout: dict[str, torch.Tensor], trainer: dict[str, torch.Tensor]
-) -> dict[str, float]:
+def gaps(rollout: dict[str, torch.Tensor], scores: dict[str, torch.Tensor]) -> dict[str, float]:
     """Both gap metrics of RLinf, and the differences of velocity and value."""
-    log_ratio = trainer["log_probs"] - rollout["log_probs"]
-    pairs = zip(rollout["velocity"], trainer["velocity"])
+    log_ratio = scores["log_probs"] - rollout["log_probs"]
+    pairs = zip(rollout["velocity"], scores["velocity"])
     result = {
         "different_velocities": sum(not bits_equal(*pair) for pair in pairs),
-        "velocity_relative_l2": relative_l2(rollout["velocity"], trainer["velocity"]),
+        "velocity_relative_l2": relative_l2(rollout["velocity"], scores["velocity"]),
         "logprob_gap": log_ratio.abs().mean().item(),
         "joint_logprob_gap_max": log_ratio.sum((1, 2)).abs().max().item(),
     }
     if "values" in rollout:
-        value_gap = rollout["values"] - trainer["values"]
+        value_gap = rollout["values"] - scores["values"]
         result["value_gap_max"] = value_gap.abs().max().item()
     return result
 
@@ -456,39 +504,73 @@ def compare_arm(
     models: Mapping[str, Any], name: str, rollouts: dict[str, torch.Tensor]
 ) -> dict[str, dict]:
     """One arm for each choice of the stochastic step. Adds its record to ``rollouts``."""
-    model, sample, trainer = models[name], ARMS[name][0], ARMS[name][2]
+    model, sample, scorer = models[name], ARMS[name][0], models[ARMS[name][2]]
     size = 1 if sample is sample_engine else ROLLOUT_BATCH
     result = {}
+
+    def repeat(run: Callable, size: int) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
+        """The first of two equal runs, and the largest difference of each tensor."""
+        first, second = (run_batches(run, size) for _ in range(2))
+        return first, {key: (x - second[key]).abs().max().item() for key, x in first.items()}
+
     for step in STEPS:
-        with on_gpu(model):
-            rollout, repeated = (run_batches(partial(sample, model), size, step) for _ in range(2))
-        with on_gpu(models[trainer]):
-            scores, again = (
-                run_batches(partial(score, models[trainer]), TRAIN_BATCH, step, rollout["chains"])
-                for _ in range(2)
-            )
+        with stage_model(model):
+            rollout, rollout_repeat = repeat(partial(sample, model, step=step), size)
+
+        def score_rows(rows: range) -> dict[str, torch.Tensor]:
+            return score(scorer, rows, step, rollout["chains"][rows.start : rows.stop].cuda())
+
+        with stage_model(scorer):
+            scores, scoring_repeat = repeat(score_rows, TRAIN_BATCH)
         rollouts.update({f"{name}.{step}.{key}": x for key, x in rollout.items()})
         own = rollout["log_probs"] - rollouts[f"rlinf.{step}.log_probs"]
-        result[f"step_{step}"] = compare_runs(rollout, scores) | {
+        result[f"step_{step}"] = gaps(rollout, scores) | {
             "own_logprob_difference_max": own.abs().max().item(),
-            "rollout_repeats": all(bits_equal(rollout[key], repeated[key]) for key in rollout),
-            "scoring_repeats": all(bits_equal(scores[key], again[key]) for key in scores),
+            "rollout_repeat_difference_max": rollout_repeat,
+            "scoring_repeat_difference_max": scoring_repeat,
         }
     return result
 
 
-def train_step(model: rl.Pi0RL, chains: torch.Tensor) -> None:
-    """Forward and backward of one micro-batch at step 1."""
-    scores = score(model, range(TRAIN_BATCH), 1, chains)
-    (scores["log_probs"].mean() + scores["values"].mean()).backward()
+def make_train_step(
+    model: rl.Pi0RL, algorithm: DictConfig, rollouts: Mapping[str, torch.Tensor], name: str
+) -> Callable[[], None]:
+    """Forward and backward of one micro-batch at step 1, with RLinf's loss.
+
+    The advantages are 1 and -1 in turn.
+    """
+    record = {
+        key: rollouts[f"{name}.1.{key}"][:TRAIN_BATCH].cuda()
+        for key in ("chains", "log_probs", "values")
+    }
+    advantages = 1.0 - 2.0 * (torch.arange(TRAIN_BATCH, device="cuda") % 2)
+    settings = ("reward_type", "logprob_type", "value_clip", "huber_delta")
+
+    def train_step() -> None:
+        model.zero_grad()
+        scores = score(model, range(TRAIN_BATCH), 1, record["chains"])
+        inputs = build_policy_loss_kwargs(
+            task_type="embodied",
+            algorithm_cfg=algorithm,
+            logprobs=scores["log_probs"],
+            old_logprobs=record["log_probs"],
+            advantages=advantages,
+            loss_mask=None,
+            values=scores["values"],
+            prev_values=record["values"],
+            returns=record["values"] + advantages,
+            **{key: algorithm[key] for key in settings},
+        )
+        policy_loss(**inputs)[0].backward()
+
+    return train_step
 
 
-def repeat_gradients(model: rl.Pi0RL, chains: torch.Tensor) -> dict[str, float]:
+def repeat_gradients(model: rl.Pi0RL, train_step: Callable[[], None]) -> dict[str, float]:
     """The gradients that differ between two equal training steps."""
     gradients = []
     for _ in range(2):
-        model.zero_grad()
-        train_step(model, chains)
+        train_step()
         gradients.append([x.grad.cpu() for x in model.parameters() if x.grad is not None])
     model.zero_grad()
     changed = [pair for pair in zip(*gradients) if not bits_equal(*pair)]
@@ -497,6 +579,16 @@ def repeat_gradients(model: rl.Pi0RL, chains: torch.Tensor) -> dict[str, float]:
         "different": len(changed),
         "relative_l2": max((relative_l2(y, x) for x, y in changed), default=0.0),
     }
+
+
+def make_optimizer(model: rl.Pi0RL) -> torch.optim.Optimizer:
+    """The one of the recipe. The learning rate is zero, so that the weights stay."""
+    trained = [(name, x) for name, x in model.named_parameters() if x.requires_grad]
+    groups = [
+        {"params": [x for name, x in trained if name.startswith("value_head") == critic]}
+        for critic in (False, True)
+    ]
+    return torch.optim.AdamW(groups, lr=0.0, betas=(0.9, 0.95), weight_decay=0.01, fused=True)
 
 
 def measure_calls(run: Callable[[], object]) -> list[float]:
@@ -511,7 +603,9 @@ def measure_calls(run: Callable[[], object]) -> list[float]:
     return elapsed[WARMUP_CALLS:]
 
 
-def time_arms(models: Mapping[str, Any], chains: torch.Tensor) -> dict[str, dict[str, float]]:
+def time_arms(
+    models: Mapping[str, Any], train_steps: Mapping[str, Callable[[], None]]
+) -> dict[str, dict[str, float]]:
     """Alternating rounds: a prediction of three steps, a training step and the optimizer step."""
     elapsed: dict[str, list[float]] = defaultdict(list)
     memory: dict[str, float] = defaultdict(float)
@@ -525,17 +619,16 @@ def time_arms(models: Mapping[str, Any], chains: torch.Tensor) -> dict[str, dict
         memory[name] = max(memory[name], peak)
 
     for _ in range(ROUNDS):
-        for name, (sample, taps, trainer) in ARMS.items():
+        for name, (sample, *_) in ARMS.items():
             model = models[name]
-            with on_gpu(model):
+            with stage_model(model):
                 with torch.no_grad():
                     for size in PREDICTION_BATCHES:
                         run = partial(sample, model, range(size), 1)
                         measure(f"{name}.prediction_{size}", run)
-                if trainer == name:
-                    trained = [x for x in model.parameters() if x.requires_grad]
-                    optimizer = torch.optim.AdamW(trained, lr=0.0, weight_decay=0.0)
-                    measure(f"{name}.train", partial(train_step, model, chains))
+                if name in train_steps:
+                    optimizer = make_optimizer(model)
+                    measure(f"{name}.train", train_steps[name])
                     measure(f"{name}.optimizer", optimizer.step)
                     model.zero_grad()
                     del optimizer
@@ -585,15 +678,18 @@ def main() -> None:
     rollouts: dict[str, torch.Tensor] = {}
     with torch.no_grad():
         report["arms"] = {name: compare_arm(models, name, rollouts) for name in ARMS}
-        others = [name for name in ARMS if name != "rlinf"]
-        report["operators"] = {name: compare_operators(models, name, 1) for name in others}
+        report["operators"] = compare_operators(models, 1)
     save_file(rollouts, args.folder / "rollouts.safetensors")
-    chains = rollouts["rlinf.1.chains"]
+    algorithm = load_algorithm(args.rlinf)
+    train_steps = {
+        name: make_train_step(models[name], algorithm, rollouts, name)
+        for name in ("rlinf", "rlinf_invariant")
+    }
     report["gradient_repeat"] = {}
-    for name in ("rlinf", "rlinf_invariant"):
-        with on_gpu(models[name]):
-            report["gradient_repeat"][name] = repeat_gradients(models[name], chains)
-    report["timing"] = time_arms(models, chains)
+    for name, train_step in train_steps.items():
+        with stage_model(models[name]):
+            report["gradient_repeat"][name] = repeat_gradients(models[name], train_step)
+    report["timing"] = time_arms(models, train_steps)
     (args.folder / "native_runs.json").write_text(json.dumps(report, indent=1) + "\n")
 
 
