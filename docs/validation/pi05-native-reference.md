@@ -17,7 +17,7 @@ python -m tools.validation.models.pi05_native_runs ROOT RLINF FOLDER
 ```
 
 The complete
-[record](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/blob/REVISION/native_runs.json)
+[record](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/blob/d8f96783c57862cc20bc48020925e74822ab968f/native_runs.json)
 has every operator for each denoising step.
 
 ## Native runs
