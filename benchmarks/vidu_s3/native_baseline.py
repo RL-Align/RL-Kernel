@@ -35,6 +35,7 @@ worker, ``torch``. ``compare`` and the summary code are pure Python.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import math
@@ -194,6 +195,24 @@ def merge_consistency(ranks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [merged[k] for k in sorted(merged)]
 
 
+def summarize_strict(ranks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Call counts, distances, operator times and the audit of the row 55 strict arm."""
+    mod = _load_file("_vs3_strict_arm", HERE.parent / "native_strict_arm.py")
+    audits = [r["audit"] for r in ranks if r.get("audit")]
+    return {
+        "mode": ranks[0]["mode"],
+        "calls_per_rank": [r["calls"] for r in ranks],
+        "kernels": ranks[0]["kernels"],
+        "distances": mod.merge_distances(ranks),
+        "operator_ms": mod.merge_operator_ms(ranks, WARMUP_CALLS),
+        "audit": {
+            "ranks": len(audits),
+            "outside_sites": audits[0]["outside_sites"] if audits else {},
+            "not_allowed": sorted({n for a in audits for n in a["not_allowed"]}),
+        },
+    }
+
+
 def summarize_run(run: Path) -> dict[str, Any]:
     """Public report of one finished run directory (no digests, no paths)."""
     ranks = [json.loads((run / f"chunk_log-rank{r}.json").read_text()) for r in range(WORLD)]
@@ -235,6 +254,8 @@ def summarize_run(run: Path) -> dict[str, Any]:
         }
     arm = ranks[0].get("arm", {"name": "native", "shadow": False, "patched": [], "attention": None})
     out["arm"] = {"name": arm["name"], "shadow": arm["shadow"], "patched": arm["patched"]}
+    if arm.get("strict"):
+        out["arm"]["strict"] = summarize_strict([r["arm"]["strict"] for r in ranks])
     if arm.get("attention"):
         out["arm"]["attention_calls_per_rank"] = [
             r["arm"]["attention"]["calls"] for r in ranks if r.get("arm", {}).get("attention")
@@ -293,6 +314,68 @@ def _load_ledger_module():
     )
 
 
+class _Strict:
+    """The row 55 strict arm of one rank (or, with ``native``, the same call sites timed)."""
+
+    def __init__(self, arm: str, shadow: bool, profile: bool) -> None:
+        import site
+        from types import SimpleNamespace
+
+        from engine.transformer.models import dense_backbone, moe_backbone
+        from engine.transformer.modules import dense, layers, moe
+
+        self.mod = _load_file("_vs3_strict_arm", HERE.parent / "native_strict_arm.py")
+        self.engine = SimpleNamespace(
+            dense=dense,
+            moe=moe,
+            layers=layers,
+            dense_backbone=dense_backbone,
+            moe_backbone=moe_backbone,
+        )
+        self.is_strict = arm == "strict"
+        if self.is_strict:
+            # FA4 needs packages the engine's environment lacks. addsitedir appends, so
+            # nothing the engine already has is shadowed.
+            if overlay := os.environ.get("VS3_OVERLAY"):
+                site.addsitedir(overlay)
+            sys.path.append(str(REPO))
+        mode = "shadow" if shadow else ("strict" if self.is_strict else "native")
+        self.arm = self.mod.Arm(mode=mode, timed=profile)
+        self.audit = self.mod.Audit(self.arm) if shadow else None
+        self.eager_editing = shadow or profile
+
+    def install(self, model) -> list[str]:
+        moe = any(isinstance(m, self.engine.moe.MoE) for m in model.modules())
+        kernels = self.mod.rl_engine_kernels(moe=moe) if self.is_strict else None
+        if self.eager_editing:
+            self.mod.disable_editing_graph(self.engine.dense_backbone)
+            self.mod.disable_editing_graph(self.engine.moe_backbone)
+        return self.mod.install(model, self.engine, self.arm, kernels)
+
+    def audited(self, role: str):
+        on = self.audit is not None and role == "backbone"
+        return self.audit if on else contextlib.nullcontext()
+
+    def report(self) -> dict[str, Any]:
+        kernels = None
+        if self.is_strict:
+            from rl_engine.backends.cuda.vidu_s3 import dense_mlp
+            from rl_engine.models.vidu_s3.joint_attention import readback
+
+            kernels = {"attention": readback(), **dense_mlp.contract("tma")}
+        return {
+            **self.arm.report(),
+            "kernels": kernels,
+            "audit": None if self.audit is None else self.audit.report(),
+        }
+
+
+def _strict_setup(arm: str, shadow: bool, profile: bool) -> _Strict | None:
+    if arm == "strict" or (arm == "native" and profile):
+        return _Strict(arm, shadow, profile)
+    return None
+
+
 def worker(vt_args: list[str]) -> None:
     import torch
     import torch.distributed as dist
@@ -324,8 +407,9 @@ def worker(vt_args: list[str]) -> None:
         torch.backends.cuda.matmul.allow_tf32 = False  # the arm states fp32 score and softmax math
         arm_stats = arm_mod.ArmStats()
         arm_patched = arm_mod.install([_dense, _moe], ops_mod.attention, arm_stats, shadow=shadow)
-    elif arm != "native":
+    elif arm not in ("native", "strict"):
         raise SystemExit(f"unknown arm {arm!r}")
+    strict = _strict_setup(arm, shadow, os.environ.get("VS3_PROFILE") == "1")
 
     def sync() -> None:
         torch.cuda.synchronize()
@@ -346,9 +430,12 @@ def worker(vt_args: list[str]) -> None:
             counters[self._role] = i + 1
             if arm_stats is not None:
                 arm_stats.current = (self._role, i)
+            if strict is not None:
+                strict.arm.current = (self._role, i)
             sync()
             t0 = time.perf_counter()
-            out = self._m.infer(request)
+            with strict.audited(self._role) if strict is not None else contextlib.nullcontext():
+                out = self._m.infer(request)
             sync()
             dt = time.perf_counter() - t0
             calls.append({"role": self._role, "index": i, "seconds": dt})
@@ -361,7 +448,10 @@ def worker(vt_args: list[str]) -> None:
     orig_build = vt.build_vidu_s3_model
 
     def build(options, task):
-        return Timed(orig_build(options, task=task), options.get("role", "backbone"))
+        model, role = orig_build(options, task=task), options.get("role", "backbone")
+        if strict is not None and role == "backbone":
+            arm_patched.extend(strict.install(model))
+        return Timed(model, role)
 
     vt.build_vidu_s3_model = build
 
@@ -425,6 +515,7 @@ def worker(vt_args: list[str]) -> None:
                         "shadow": shadow,
                         "patched": arm_patched,
                         "attention": None if arm_stats is None else arm_stats.report(),
+                        "strict": None if strict is None else strict.report(),
                     },
                     "env": {
                         "torch": torch.__version__,
@@ -432,11 +523,11 @@ def worker(vt_args: list[str]) -> None:
                         "gpu": torch.cuda.get_device_name(),
                         "capability": list(cap),
                         "tf32_matmul": bool(torch.backends.cuda.matmul.allow_tf32),
-                        "attention_path": (
-                            attention_path(cap)
-                            if arm == "native"
-                            else "rl_engine golden attention (fp32 math, non-causal)"
-                        ),
+                        "attention_path": {
+                            "native": attention_path(cap),
+                            "rlkernel": "rl_engine golden attention (fp32 math, non-causal)",
+                            "strict": "rl_engine strict FlashAttention-4 (BF16, non-causal)",
+                        }[arm],
                         **{
                             n: ver(n)
                             for n in (
@@ -531,6 +622,8 @@ def run(args: argparse.Namespace, cli_args: list[str]) -> int:
         ]
         # Re-run the released CLI parser for every repeat so its argument handling is the real one.
         cmd = _spawn_command(upstream, cli)
+        if args.backbone_gemm_backend:
+            cmd += ["--backbone-gemm-backend", args.backbone_gemm_backend]
         env = dict(
             os.environ,
             VS3_UPSTREAM=str(upstream),
@@ -539,6 +632,8 @@ def run(args: argparse.Namespace, cli_args: list[str]) -> int:
             VS3_LABEL=f"{args.arm}-rep{rep}",
             VS3_ARM=args.arm,
             VS3_SHADOW="1" if args.shadow else "0",
+            VS3_PROFILE="1" if args.profile else "0",
+            VS3_OVERLAY=str(Path(args.overlay).resolve()) if args.overlay else "",
             PYTHONPATH=str(upstream),
         )
         meta = {
@@ -549,6 +644,8 @@ def run(args: argparse.Namespace, cli_args: list[str]) -> int:
                 "seed": spawned_seed(cmd),
                 "arm": args.arm,
                 "shadow": args.shadow,
+                "profile": args.profile,
+                "backbone_gemm_backend": args.backbone_gemm_backend or "released default",
                 "repeat_index": rep,
                 "repeat": args.repeat,
                 "upstream_code_revision": rev,
@@ -681,15 +778,28 @@ def main() -> int:
     p.add_argument("--repeat", type=int, default=1)
     p.add_argument(
         "--arm",
-        choices=("native", "rlkernel"),
+        choices=("native", "rlkernel", "strict"),
         default="native",
-        help="rlkernel: RL-Kernel golden attention at the engine's attention call sites (row 55)",
+        help="rlkernel: RL-Kernel golden attention at the engine's attention call sites; "
+        "strict: the full strict kernel set in the BF16 backbone (row 55)",
     )
     p.add_argument(
         "--shadow",
         action="store_true",
-        help="rlkernel arm only: also run the native kernel and record the distance",
+        help="rlkernel and strict arms: also run the native kernel and record the distance",
     )
+    p.add_argument(
+        "--profile",
+        action="store_true",
+        help="native and strict arms: CUDA-event time per operator family (adds overhead)",
+    )
+    p.add_argument(
+        "--backbone-gemm-backend",
+        choices=("bf16",),
+        help="the backbone export under --model-root is BF16 (the released CLI has no such "
+        "flag; its worker does)",
+    )
+    p.add_argument("--overlay", help="site directory with the packages FA4 needs (strict arm)")
     p = sub.add_parser("compare")
     p.add_argument("run_a")
     p.add_argument("run_b")
@@ -714,8 +824,12 @@ def main() -> int:
         Path(args.out).write_text(json.dumps(report, indent=1) + "\n")
         print(json.dumps({"bitwise_equal": report["bitwise_equal"]}))
         return 0 if report["bitwise_equal"] else 1
-    if args.shadow and args.arm != "rlkernel":
-        parser.error("--shadow needs --arm rlkernel")
+    if args.shadow and args.arm == "native":
+        parser.error("--shadow needs --arm rlkernel or strict")
+    if args.profile and args.arm == "rlkernel":
+        parser.error("--profile needs --arm native or strict")
+    if args.arm == "strict" and args.backbone_gemm_backend != "bf16":
+        parser.error("--arm strict needs --backbone-gemm-backend bf16")
     return run(args, rest)
 
 
