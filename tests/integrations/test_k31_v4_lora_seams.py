@@ -68,6 +68,15 @@ class _Exchange:
         self.barrier.wait()
         return out.view(partial.shape)
 
+    def sum_in_place(self, x: torch.Tensor, group=None) -> None:
+        """``dist.all_reduce`` over the threads."""
+        rank = self.local.rank
+        self.slots[rank] = x.clone()
+        self.barrier.wait()
+        total = sum(self.slots[1:], self.slots[0])  # type: ignore[arg-type]
+        self.barrier.wait()
+        x.copy_(total)
+
     def coord(self):
         return types.SimpleNamespace(world_size=self.world, rank_in_group=self.local.rank,
                                      device_group="tp")  # fmt: skip

@@ -359,6 +359,19 @@ def test_fixed_tree_kernel_has_the_reference_bits(count):
         turned = [p.mT.contiguous().mT if p.dim() > 1 else p for p in x]
         assert torch.equal(_bits(sm.fixed_tree(turned)), _bits(want))
     assert sm.fixed_tree([p[:0] for p in x]).shape == (0, 2, 7)
+    # zeros of both signs, subnormals, the smallest normals and the largest finite value: alone,
+    # with a zero, and with each other
+    pos = [0, 1, 2, 3, 0x3F, 0x40, 0x7E, 0x7F, 0x80, 0x81, 0x7F7F]
+    vals = torch.tensor(pos + [p - 0x8000 for p in pos], dtype=torch.int16).view(torch.bfloat16)
+    n = len(vals)
+    x = torch.zeros(count, n, n, dtype=torch.bfloat16)
+    x[0], x[count // 2] = vals[:, None], vals[None]
+    want = _bits(sm.fixed_tree_reference(list(x)))
+    got = _bits(sm.fixed_tree(list(x.cuda().unbind(0)))).cpu()
+    bad = [
+        (hex(pos[i % 11]), i >= 11, hex(pos[j % 11]), j >= 11) for i, j in (got != want).nonzero()
+    ]
+    assert not bad, bad[:8]
 
 
 @gpu

@@ -631,6 +631,27 @@ def tp_tree_all_reduce(partial: Tensor, group: Any) -> Tensor:
     return out.view(partial.shape)
 
 
+@traced("tp_reduce")
+def one_owner_all_reduce(partial: Tensor, group: Any) -> Tensor:
+    """:func:`tp_tree_all_reduce` for BF16 values that at most one rank holds and every other rank
+    has as zero (forward only): the same bits without gathering ``world`` copies.
+
+    With one non-zero part the fixed tree only copies it (``x + 0`` is exact) and turns ``-0`` into
+    ``+0``. Here the sign of zero is cleared first and the raw bits are summed as integers, so all
+    other ranks add 0 and no floating-point rule of the collective (rounding, subnormals) matters.
+    """
+    if group is None or dist.get_world_size(group) == 1:
+        return partial
+    if partial.dtype != torch.bfloat16 or partial.numel() % 2:
+        raise ValueError(
+            f"one_owner_all_reduce: an even number of BF16 values, got {partial.numel()} of "
+            f"{partial.dtype}"
+        )
+    out = partial.reshape(-1) + 0.0  # a new tensor; -0 + 0 = +0
+    dist.all_reduce(out.view(torch.int32), group=group)  # NCCL has no 16-bit integers
+    return out.view(partial.shape)
+
+
 class _TreeAllReduceFn(torch.autograd.Function):
     """All-reduce forward (fixed tree); backward is the identity, as for Megatron's all-reduce."""
 
@@ -1549,6 +1570,7 @@ def expert_plan(ids: Tensor, lo: int, hi: int) -> list[tuple[int, Tensor, Tensor
 
 
 __all__ = [
+    "one_owner_all_reduce",
     "quack_linear",
     "require_gemm",
     "row_slices",

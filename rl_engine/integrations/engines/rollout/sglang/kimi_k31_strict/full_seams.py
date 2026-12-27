@@ -25,7 +25,8 @@ same shared math (:mod:`rl_engine.integrations.common.kimi_k31_strict_math`):
 ``moe``
     ``mlp.experts.forward`` of the latent-MoE layers: the raw MXFP4 bytes (kept before the
     Marlin repack), exact LUT dequant, det-GEMM experts on this rank's intermediate shard,
-    per-slot fixed-tree TP reduction, FP32 slot-order combine. Routed-expert LoRA runs inside
+    per-slot reduction (fixed tree over K slices; a plain sum under expert parallel, where one
+    rank holds the whole expert), FP32 slot-order combine. Routed-expert LoRA runs inside
     (gate/up delta before SiTU; the down adapter's ``A act`` tree-reduced with the base partial,
     then ``B`` and one add), from SGLang's shared-outer buffers with the pre-scale undone
     (exact for a power-of-two ``alpha / r``; refused otherwise). The kept bytes are
@@ -868,10 +869,20 @@ def _moe_experts_forward(moe: Any, experts: Any, native: Callable[..., Any]):
         else:
             out, inner, r_max = _experts_partials(x, ids, raw, experts, adapters, slices)
         if group.world_size > 1:
-            # per-slot K-slice partials -> the full-K expert outputs (subtree-aligned)
-            out = sm.tp_tree_all_reduce(out, group.device_group)
+            if ep > 1:
+                # whole experts: a (token, slot) is non-zero on its expert's rank only. The tree
+                # would gather world x [T, 16, latent] here, 0.9 GB per layer at TP32 and T = 256
+                if ep != group.world_size:
+                    raise RuntimeError(
+                        f"strict moe: {ep} EP ranks in a TP group of {group.world_size}"
+                    )
+                reduce = sm.one_owner_all_reduce
+            else:
+                # per-slot K-slice partials -> the full-K expert outputs (subtree-aligned)
+                reduce = sm.tp_tree_all_reduce
+            out = reduce(out, group.device_group)
             if inner is not None:
-                inner = sm.tp_tree_all_reduce(inner, group.device_group)
+                inner = reduce(inner, group.device_group)
         if inner is not None:
             if experts.down_lora_b_weights.shape[1] != 1:
                 raise RuntimeError("strict v4 moe: per-expert down LoRA B needs shared-outer LoRAs")

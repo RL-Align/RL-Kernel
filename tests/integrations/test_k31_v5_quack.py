@@ -653,8 +653,11 @@ def test_grouped_experts_equal_per_expert(full_seams, monkeypatch, slices):  # n
 
 def test_expert_parallel_rollout_equals_the_trainer(env, monkeypatch):  # noqa: F811
     """EP2: each rank keeps whole experts, so its K holds all 8 slices although the TP group that
-    sums the ranks has 2 members."""
+    sums the ranks has 2 members, and the ranks are summed without gathering them."""
     ex, fs = env
+    monkeypatch.setattr(sm, "tp_tree_all_reduce", lambda *a: pytest.fail("gathers every rank"))
+    monkeypatch.setattr(sm.dist, "get_world_size", lambda group=None: ex.world)
+    monkeypatch.setattr(sm.dist, "all_reduce", ex.sum_in_place)
     monkeypatch.setattr(lora_seams, "IR", lora_seams.INTER)  # whole intermediates
     case = fc1, fc2, lora, x, ids, w, has_lora = lora_seams._moe_case()
     half = lora_seams.E // 2
@@ -675,6 +678,13 @@ def test_expert_parallel_rollout_equals_the_trainer(env, monkeypatch):  # noqa: 
     want = lora_seams._trainer_comb(*case)
     for got in ex.run(rank_fn):
         assert torch.equal(_bits(got), _bits(want))
+
+    monkeypatch.setattr(ex, "coord", None)
+    sys.modules["sglang.srt.distributed"].get_tp_group = lambda: types.SimpleNamespace(
+        world_size=4, device_group="tp"
+    )
+    with pytest.raises(RuntimeError, match="2 EP ranks in a TP group of 4"):
+        rank_fn(0)
 
 
 @pytest.mark.parametrize("world", [None, 1, 2, 8])
