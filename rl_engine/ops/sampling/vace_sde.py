@@ -62,11 +62,10 @@ def _step_coefficients(
     sigma_max, sigma_min = _fp32_scalar(sigma_max).item(), _fp32_scalar(sigma_min).item()
     sigma, sigma_next = _host_sigma(sigma, batch), _host_sigma(sigma_next, batch)
 
-    # Written so that NaN fails. Python floats are exact, FP32 comparisons would round the ends.
-    start, end = sigma.double(), sigma_next.double()
-    valid = (sigma_min >= 0) & (sigma_max < 1) & (end >= sigma_min) & (end < start) & (start <= 1)
+    # Written so that NaN fails.
+    valid = (0 <= sigma_min) & (sigma_max < 1) & (sigma_min <= sigma_next) & (sigma_next < sigma)
     # Only the first step starts above the second entry of the table, and it ends there.
-    valid &= (start <= sigma_max) | (end == sigma_max)
+    valid &= (sigma <= sigma_max) | ((sigma <= 1) & (sigma_next == sigma_max))
     if not valid.all():
         raise ValueError(
             "expected one step of a decreasing sigma table: sigma_min <= sigma_next < sigma <= 1, "
