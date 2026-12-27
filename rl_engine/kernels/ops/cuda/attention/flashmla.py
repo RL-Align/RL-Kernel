@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Pinned FlashMLA dependency and its fail-closed capability check (DSv4, SM90)."""
+"""Pinned FlashMLA dependency and its fail-closed capability check (SM90 / SM100)."""
 
 from __future__ import annotations
 
@@ -61,28 +61,35 @@ def _allow_unpinned() -> bool:
 
 
 @lru_cache(maxsize=None)
-def _require(device_index: int) -> tuple[ModuleType, FlashMlaCapability]:
+def _require(
+    device_index: int, supported_majors: tuple[int, ...] = (9,)
+) -> tuple[ModuleType, FlashMlaCapability]:
     if torch.version.hip is not None or not torch.cuda.is_available():
         raise FlashMlaUnavailable("FlashMLA requires NVIDIA CUDA")
     capability = torch.cuda.get_device_capability(device_index)
-    if capability[0] != 9:
+    if capability[0] not in supported_majors:
+        allowed = "/".join(f"SM{m}0" for m in supported_majors)
         raise FlashMlaUnavailable(
-            f"the DSv4 FlashMLA contract is validated on SM90 only, got SM{capability[0]}"
+            f"this FlashMLA contract is validated on {allowed} only, got SM{capability[0]}"
             f"{capability[1]}"
         )
     try:
         version = importlib.metadata.version("flash_mla")
     except importlib.metadata.PackageNotFoundError as exc:
+        sm_hint = (
+            "without FLASH_MLA_DISABLE_SM100=1 (CUDA >= 12.9)"
+            if capability[0] == 10
+            else "with FLASH_MLA_DISABLE_SM100=1"
+        )
         raise FlashMlaUnavailable(
             f"flash_mla is not installed; build {FLASHMLA_REPO}@{FLASHMLA_COMMIT} "
-            f"(or {FLASHMLA_SM90_EQUIVALENT} on torch < 2.10) "
-            "with FLASH_MLA_DISABLE_SM100=1"
+            f"(or {FLASHMLA_SM90_EQUIVALENT} on torch < 2.10) {sm_hint}"
         ) from exc
     pinned = version in FLASHMLA_VERSIONS
     if not pinned and not _allow_unpinned():
         raise FlashMlaUnavailable(
-            f"flash_mla {version} is installed, but DSv4 is validated against {FLASHMLA_VERSIONS}; "
-            f"set {ALLOW_UNPINNED_ENV}=1 only for development"
+            f"flash_mla {version} is installed, but this contract is validated against "
+            f"{FLASHMLA_VERSIONS}; set {ALLOW_UNPINNED_ENV}=1 only for development"
         )
     try:
         module = _import_interface()
@@ -96,6 +103,8 @@ def _require(device_index: int) -> tuple[ModuleType, FlashMlaCapability]:
 
 def require_flashmla(
     device: torch.device | int | None = None,
+    *,
+    supported_majors: tuple[int, ...] = (9,),
 ) -> tuple[ModuleType, FlashMlaCapability]:
     """Return ``(flash_mla interface, capability)`` or raise :class:`FlashMlaUnavailable`."""
     if device is None:
@@ -104,12 +113,17 @@ def require_flashmla(
         index = device
     else:
         index = device.index if device.index is not None else torch.cuda.current_device()
-    return _require(index)
+    majors = tuple(sorted(set(int(m) for m in supported_majors)))
+    return _require(index, majors)
 
 
-def flashmla_available(device: torch.device | int | None = None) -> bool:
+def flashmla_available(
+    device: torch.device | int | None = None,
+    *,
+    supported_majors: tuple[int, ...] = (9,),
+) -> bool:
     try:
-        require_flashmla(device)
+        require_flashmla(device, supported_majors=supported_majors)
     except FlashMlaUnavailable:
         return False
     return True

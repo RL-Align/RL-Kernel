@@ -1,0 +1,149 @@
+{
+  "gpu": {
+    "name": "NVIDIA B200",
+    "bf16_tflops": 2250.0,
+    "hbm_gbps": 8000.0
+  },
+  "profile": "kimi-k31-dsa-fwd-flashmla-sm100-v1",
+  "flashmla_version": "1.0.0+b70aff3",
+  "ablation": [
+    {
+      "seq_len": 2500,
+      "num_heads": 96,
+      "top_k": 2048,
+      "packed_vs_zero_copy_paged": {
+        "out": {
+          "bit_diffs": 0,
+          "mismatch_rate": 0.0,
+          "max_abs": 0.0
+        },
+        "lse": {
+          "bit_diffs": 0,
+          "mismatch_rate": 0.0,
+          "max_abs": 0.0
+        }
+      },
+      "packed_vs_explicit_gather_tail128": {
+        "out": {
+          "bit_diffs": 0,
+          "mismatch_rate": 0.0,
+          "max_abs": 0.0
+        },
+        "lse": {
+          "bit_diffs": 0,
+          "mismatch_rate": 0.0,
+          "max_abs": 0.0
+        }
+      },
+      "strict_vs_uncanonicalized_rank_order": {
+        "out": {
+          "bit_diffs": 48263262,
+          "mismatch_rate": 0.392767431640625,
+          "max_abs": 0.00048828125
+        },
+        "lse": {
+          "bit_diffs": 129553,
+          "mismatch_rate": 0.5398041666666666,
+          "max_abs": 1.9073486328125e-06
+        }
+      },
+      "strict_vs_fp32_ref_tail64": {
+        "out_max_abs": 0.0001220703125,
+        "out_mean_abs": 4.795945187652251e-06,
+        "lse_max_abs": 1.9073486328125e-06
+      }
+    },
+    {
+      "seq_len": 4096,
+      "num_heads": 96,
+      "top_k": 2048,
+      "packed_vs_zero_copy_paged": {
+        "out": {
+          "bit_diffs": 0,
+          "mismatch_rate": 0.0,
+          "max_abs": 0.0
+        },
+        "lse": {
+          "bit_diffs": 0,
+          "mismatch_rate": 0.0,
+          "max_abs": 0.0
+        }
+      },
+      "packed_vs_explicit_gather_tail128": {
+        "out": {
+          "bit_diffs": 0,
+          "mismatch_rate": 0.0,
+          "max_abs": 0.0
+        },
+        "lse": {
+          "bit_diffs": 0,
+          "mismatch_rate": 0.0,
+          "max_abs": 0.0
+        }
+      },
+      "strict_vs_uncanonicalized_rank_order": {
+        "out": {
+          "bit_diffs": 82364748,
+          "mismatch_rate": 0.4091101288795471,
+          "max_abs": 0.00048828125
+        },
+        "lse": {
+          "bit_diffs": 225240,
+          "mismatch_rate": 0.57281494140625,
+          "max_abs": 1.9073486328125e-06
+        }
+      },
+      "strict_vs_fp32_ref_tail64": {
+        "out_max_abs": 0.0001220703125,
+        "out_mean_abs": 4.796691882802406e-06,
+        "lse_max_abs": 1.9073486328125e-06
+      }
+    },
+    {
+      "seq_len": 8192,
+      "num_heads": 96,
+      "top_k": 2048,
+      "packed_vs_zero_copy_paged": {
+        "out": {
+          "bit_diffs": 0,
+          "mismatch_rate": 0.0,
+          "max_abs": 0.0
+        },
+        "lse": {
+          "bit_diffs": 0,
+          "mismatch_rate": 0.0,
+          "max_abs": 0.0
+        }
+      },
+      "packed_vs_explicit_gather_tail128": {
+        "out": {
+          "bit_diffs": 0,
+          "mismatch_rate": 0.0,
+          "max_abs": 0.0
+        },
+        "lse": {
+          "bit_diffs": 0,
+          "mismatch_rate": 0.0,
+          "max_abs": 0.0
+        }
+      },
+      "strict_vs_uncanonicalized_rank_order": {
+        "out": {
+          "bit_diffs": 174038080,
+          "mismatch_rate": 0.43222824732462567,
+          "max_abs": 0.00048828125
+        },
+        "lse": {
+          "bit_diffs": 468553,
+          "mismatch_rate": 0.5957959493001302,
+          "max_abs": 2.384185791015625e-06
+        }
+      },
+      "strict_vs_fp32_ref_tail64": {
+        "out_max_abs": 0.0001220703125,
+        "out_mean_abs": 4.794518190465169e-06,
+        "lse_max_abs": 1.430511474609375e-06
+      }
+    }
+  ]
+}
