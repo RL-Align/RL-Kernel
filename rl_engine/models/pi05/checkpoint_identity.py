@@ -109,7 +109,7 @@ def tensor_pins(config: Mapping[str, Any]) -> dict[str, TensorPin]:
                     shape,
                 )
         for name, rlinf_name in norms.items():
-            if sizes is prefix:
+            if tower == 0:
                 tensors[f"{source}{name}.weight"] = (f"{rlinf_name}.0.scale", "F32", (width,))
             else:
                 # Scale, shift and gate from the time features.
