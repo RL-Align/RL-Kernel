@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include <cuda_bf16.h>
+#include <variant>
 
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
@@ -728,6 +729,13 @@ std::vector<torch::Tensor> dsv41_mhc_collapse_backward(torch::Tensor dy, torch::
                                                        torch::Tensor pre,
                                                        std::optional<torch::Tensor> norm_weight,
                                                        double norm_eps, bool bf16_out);
+// Kimi-K3.1 vision soft-token injection (csrc/cuda/multimodal/k31_vision_merge.cu)
+torch::Tensor k31_vision_merge_forward(torch::Tensor text_rows,
+                                       torch::Tensor vision_feats,
+                                       torch::Tensor src_map);
+std::vector<torch::Tensor> k31_vision_merge_backward(torch::Tensor grad_out,
+                                                     torch::Tensor inv_text,
+                                                     torch::Tensor inv_feat);
 // DSv4.1 Engram gate (csrc/cuda/engram/dsv41_engram.cu)
 std::vector<torch::Tensor> dsv41_engram_gate(torch::Tensor x, torch::Tensor kv, torch::Tensor qw,
                                              torch::Tensor kw, std::optional<torch::Tensor> mask,
@@ -753,6 +761,14 @@ void k31_router_backward_dx(torch::Tensor logits, torch::Tensor ids, torch::Tens
 // P5-1 MXFP8 activation quantization (csrc/cuda/moe/mxfp8_act_quant.cu)
 std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool check_finite);
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
+// Kimi K3.1 MXFP4 weight dequantization and reproducible epilogue.
+torch::Tensor k31_mxfp4_dequant_bf16(const torch::Tensor& packed, const torch::Tensor& scales);
+torch::Tensor k31_mxfp4_dequant_fp32(const torch::Tensor& packed, const torch::Tensor& scales);
+std::variant<torch::Tensor, std::vector<torch::Tensor>> k31_mxfp4_epilogue(
+    const torch::Tensor& acc, const std::optional<torch::Tensor>& row_scale,
+    const std::optional<torch::Tensor>& col_scale, const std::optional<torch::Tensor>& delta,
+    float lora_scale, const std::optional<torch::Tensor>& out_scale_vec, float out_scale,
+    bool requant, const std::optional<torch::Tensor>& out_nonfinite_flag);
 // Kimi-K3.1 strict KDA recurrence, kda-recurrent-cuda-v1 (csrc/cuda/linear_attn/kda_recurrent.cu)
 void kda_recurrent_fwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
                             torch::Tensor beta, torch::Tensor A_log, torch::Tensor dt_bias,
@@ -795,6 +811,10 @@ void k31_moe_combine(torch::Tensor rows, torch::Tensor inv, torch::Tensor out);
 void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
                              torch::Tensor row_ends, torch::Tensor indices, int64_t top_k,
                              int64_t threads);
+// First-divergence locator for top-k index tensors (csrc/cuda/topk/topk_divergence.cu)
+void topk_divergence_out(torch::Tensor a, torch::Tensor b, torch::Tensor first_rank,
+                         torch::Tensor a_only, torch::Tensor b_only, torch::Tensor summary,
+                         int64_t key_bits);
 // DSv4 shared-expert clamped SwiGLU (csrc/cuda/activation/silu_and_mul_clamp.cu)
 std::vector<torch::Tensor> silu_and_mul_clamp_quant_forward(torch::Tensor z, double limit,
                                                             bool scale_ue8m0, bool write_h);
@@ -886,6 +906,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4.1 mHC delayed pre backward (frozen params) -> (d_residual, d_pre_in)");
     m.def("dsv41_mhc_collapse_backward", &dsv41_mhc_collapse_backward,
           "DSv4.1 mHC collapse backward -> (d_residual, d_pre)");
+    m.def("k31_vision_merge_forward", &k31_vision_merge_forward,
+          "Kimi-K3.1 deterministic vision soft-token injection forward (gather by int32 map)");
+    m.def("k31_vision_merge_backward", &k31_vision_merge_backward,
+          "Kimi-K3.1 vision soft-token injection backward (text / feature grad split)");
     m.def("dsv41_engram_gate", &dsv41_engram_gate,
           "DSv4.1 Engram gate (dsv41-engram-v1): streams + wkv rows -> (out, gate)");
     m.def("dsv41_engram_gate_backward", &dsv41_engram_gate_backward,
@@ -912,6 +936,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("check_finite") = true);
     m.def("mxfp8_act_quant_ste_backward", &mxfp8_act_quant_ste_backward_cuda,
           "Straight-through estimator backward for mxfp8_act_quant (dX = dY)");
+    m.def("k31_mxfp4_dequant_bf16", &k31_mxfp4_dequant_bf16,
+          py::arg("packed"), py::arg("scales"));
+    m.def("k31_mxfp4_dequant_fp32", &k31_mxfp4_dequant_fp32,
+          py::arg("packed"), py::arg("scales"));
+    m.def("k31_mxfp4_epilogue", &k31_mxfp4_epilogue,
+          py::arg("acc"), py::arg("row_scale") = py::none(), py::arg("col_scale") = py::none(),
+          py::arg("delta") = py::none(), py::arg("lora_scale") = 1.0f,
+          py::arg("out_scale_vec") = py::none(), py::arg("out_scale") = 1.0f,
+          py::arg("requant") = false, py::arg("out_nonfinite_flag") = py::none());
     m.def("kda_recurrent_fwd", &kda_recurrent_fwd_cuda,
           "Strict KDA recurrent forward (kda-recurrent-cuda-v1)");
     m.def("kda_recurrent_bwd", &kda_recurrent_bwd_cuda,
@@ -944,6 +977,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 indexer top-k: (score, local index) descending, vLLM ds4_bi order",
           py::arg("logits"), py::arg("row_starts"), py::arg("row_ends"),
           py::arg("indices"), py::arg("top_k"), py::arg("threads") = 0);
+    m.def("topk_divergence_out", &topk_divergence_out,
+          "First differing rank and set-difference counts of two top-k index tensors",
+          py::arg("a"), py::arg("b"), py::arg("first_rank"), py::arg("a_only"),
+          py::arg("b_only"), py::arg("summary"), py::arg("key_bits") = 32);
     m.def("silu_and_mul_clamp_quant_forward", &silu_and_mul_clamp_quant_forward,
           "vLLM silu_and_mul_with_clamp fused with per-token-group FP8 quantization");
     m.def("silu_and_mul_clamp_backward", &silu_and_mul_clamp_backward_cuda,
