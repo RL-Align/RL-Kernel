@@ -160,9 +160,9 @@ def _call(text, dtype, hidden_states, audio, timestep, positions, ids):
 def _pinned_pipeline(channels, case, device, vae):
     """The pinned pipeline with random reduced parts, or with ``vae`` as its video VAE."""
     pytest.importorskip("transformers")
-    pytest.importorskip("diffusers.pipelines.kandinsky6.pipeline_kandinsky6_ti2va")
-    import diffusers
-
+    diffusers = pytest.importorskip("diffusers")
+    if not diffusers.utils.is_torch_available():
+        pytest.skip("the pinned Diffusers needs PyTorch 2.6 or newer")
     torch.manual_seed(0)
     vae = vae or diffusers.AutoencoderKLHunyuanVideo(
         latent_channels=channels, block_out_channels=(8,) * 4, layers_per_block=1, norm_num_groups=2
@@ -657,6 +657,7 @@ TWO_FRAMES = SimpleNamespace(latent_dist=SimpleNamespace(mean=torch.zeros(1, 4, 
         ({"video_shape": (1, 5, 4, 6, 8)}, "needs a VAE"),
         ({"generator": None}, "one torch.Generator"),
         ({"generator": [torch.Generator()]}, "one torch.Generator"),
+        ({"generator": None, "vae": None, "pixels": None}, "one torch.Generator"),
         ({"dtype": torch.int64}, "floating-point"),
         ({"dtype": "bf16"}, "floating-point"),
         ({"vae": None}, "together"),
@@ -670,7 +671,8 @@ TWO_FRAMES = SimpleNamespace(latent_dist=SimpleNamespace(mean=torch.zeros(1, 4, 
     ],
 )
 def test_wrong_draws_leave_the_generator_unchanged(change, message):
-    assert _draw().clean.shape == (1, 4, 6, 4)
+    right = _draw().clean
+    assert right.shape == (1, 4, 6, 4) and not right.requires_grad
     generator = torch.Generator().manual_seed(3)
     before = generator.get_state()
     with pytest.raises(ImageTailError, match=message):
@@ -690,12 +692,14 @@ def test_wrong_tensors_are_rejected():
     nan[0, 0, 0, 0] = math.nan
     wrong = {
         "encode: one color": lambda: encode(vae, torch.zeros(1, 1, 32, 48), **options),
-        "encode: odd latent grid": lambda: encode(vae, torch.zeros(1, 3, 40, 48), **options),
+        "encode: odd latent height": lambda: encode(vae, torch.zeros(1, 3, 40, 48), **options),
+        "encode: odd latent width": lambda: encode(vae, torch.zeros(1, 3, 32, 40), **options),
         "tail: rank": lambda: ImageTail(clean[0], 5),
         "tail: no samples": lambda: ImageTail(clean[:0], 5),
         "tail: dtype": lambda: ImageTail(clean.long(), 5),
         "tail: NaN": lambda: ImageTail(nan, 5),
-        "tail: odd grid": lambda: ImageTail(clean[:, :3], 5),
+        "tail: odd height": lambda: ImageTail(clean[:, :3], 5),
+        "tail: odd width": lambda: ImageTail(clean[:, :, :5], 5),
         "tail: no frames": lambda: ImageTail(clean, 0),
         "append: twice": lambda: tail.append(latents),
         "append: dtype": lambda: tail.append(video.double()),
@@ -716,6 +720,7 @@ def test_wrong_tensors_are_rejected():
         "types: 2": lambda: add(tokens, ids * 2, weight),
         "types: -1": lambda: add(tokens, -ids, weight),
         "types: weight dtype": lambda: add(tokens.to(BF16), ids, weight),
+        "types: weight rank": lambda: add(tokens, ids, weight[0]),
         "types: weight width": lambda: add(tokens, ids, weight[:, :1]),
         "types: weight device": lambda: add(tokens, ids, weight.to("meta")),
     }
