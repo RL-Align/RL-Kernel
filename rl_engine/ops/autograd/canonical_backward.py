@@ -29,6 +29,10 @@ class CanonicalBackwardSession:
     uses: dict[str, list[_Use]] = field(default_factory=dict)
     received: dict[str, int] = field(default_factory=dict)
     backward_started: bool = False
+    # Last forward whose backward communicates on each collective in this graph.
+    collective_tails: dict[object, torch.Tensor] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def register(self, parameter_id: str, keys: torch.Tensor) -> int:
         if self.backward_started:
@@ -132,6 +136,7 @@ def canonical_backward_session() -> Iterator[CanonicalBackwardSession]:
     try:
         yield session
     finally:
+        session.collective_tails.clear()
         _ACTIVE.reset(token)
 
 

@@ -49,6 +49,8 @@ PY
   tests/ops/attention/test_triton_batch_invariant_attention.py \
   tests/ops/gemm/test_mlp_up_gemm_gelu.py \
   tests/ops/gemm/test_mlp_up_gemm_gelu_triton.py \
+  tests/ops/gemm/test_mlp_down_gemm.py \
+  tests/ops/gemm/test_mlp_down_gemm_triton.py \
   tests/validation/operators/test_four_judgment_matrix.py \
   tests/validation/operators/test_ws1_candidate_evidence.py \
   tests/validation/operators/test_op_checks.py \

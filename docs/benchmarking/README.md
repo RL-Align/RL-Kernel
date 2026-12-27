@@ -16,6 +16,7 @@ python benchmarks/operators/loss/benchmark_grpo_op.py
 python benchmarks/operators/packing/benchmark_pack.py --smoke
 python benchmarks/backends/rocm/benchmark_rocm_ffn.py --help
 python benchmarks/operators/gemm/benchmark_mlp_up_gemm_gelu.py --help
+python benchmarks/operators/gemm/benchmark_mlp_down_gemm.py --help
 python tools/benchmarking/run_perf.py
 ```
 

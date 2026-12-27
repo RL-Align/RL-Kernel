@@ -51,6 +51,7 @@ def test_all_ws1_single_ops_are_registered():
         "linear_logp",
         "prefix_shared_attention",
         "mlp_up_gemm_gelu",
+        "mlp_down_gemm",
     } <= names
 
 
@@ -70,6 +71,8 @@ def test_all_ws1_single_ops_are_registered():
         ),
         ("mlp_up_gemm_gelu", "cuda"),
         ("mlp_up_gemm_gelu", "triton"),
+        ("mlp_down_gemm", "cuda"),
+        ("mlp_down_gemm", "triton"),
     ],
 )
 def test_check_operator_runs_ported_ops(op, candidate):
