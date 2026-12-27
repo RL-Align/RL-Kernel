@@ -1,0 +1,597 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Unmodified RLinf and vLLM-Omni on ``pi05-spatial``, RFC #1538 row 04 (a).
+
+Run it on one free GPU: ``python -m tools.validation.models.pi05_native_runs ROOT RLINF FOLDER``.
+"""
+
+import argparse
+import json
+import platform
+import subprocess
+from collections import defaultdict, deque
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
+from functools import partial
+from importlib.metadata import version
+from pathlib import Path
+from statistics import median
+from time import perf_counter
+from typing import Any
+from unittest.mock import patch
+
+import rlinf.models.embodiment.openpi as rlinf
+import rlinf.models.embodiment.openpi.pi0 as rlinf_model
+import torch
+import vllm_omni.diffusion.models.pi.common.backbone as engine_prefix
+import vllm_omni.diffusion.models.pi.common.flow_matching as engine_flow
+import vllm_omni.diffusion.models.pi.pi05.modeling_pi05 as engine_model
+from omegaconf import OmegaConf
+from rlinf.models.embodiment.openpi.modules import gemma
+from rlinf.models.embodiment.openpi.modules.model import Observation
+from rlinf.models.embodiment.openpi.sampling import rl_sampler
+from rlinf.models.embodiment.openpi.tasks import rl
+from safetensors.torch import load_file, save_file
+from vllm_omni.diffusion.models.pi.common.inference_dtype import apply_pi_inference_dtype
+from vllm_omni.diffusion.models.pi.pi05.config import Pi05Config
+
+from rl_engine.models.pi05.checkpoint_identity import (
+    SPATIAL,
+    make_spatial_inputs,
+    make_value_head,
+    verify_snapshot,
+)
+from rl_engine.validation.common.batch_invariance import bits_equal
+from rl_engine.validation.operators.accelerator import describe
+
+PACKAGES = ("torch", "vllm", "vllm-omni", "transformers", "triton")
+STEPS = range(SPATIAL["num_steps"])
+SAMPLES, ROLLOUT_BATCH, TRAIN_BATCH = 128, 64, 128
+PREDICTION_BATCHES = 1, ROLLOUT_BATCH
+WARMUP_CALLS, TIMED_CALLS, ROUNDS = 5, 20, 3
+PROJECTIONS = ("time_mlp_in", "time_mlp_out", "action_in_proj", "action_out_proj")
+Tap = Callable[[str, torch.Tensor], torch.Tensor]
+
+
+def load_rlinf(root: Path, source: Path, invariant: bool) -> rl.Pi0RL:
+    """The model of the recipe with its own loader, and the value head of row 01."""
+    configs = source / "examples/embodiment/config"
+    config = OmegaConf.merge(
+        OmegaConf.load(configs / "model/pi0_5.yaml"),
+        OmegaConf.load(configs / "libero_spatial_ppo_openpi_pi05.yaml").actor.model,
+        {"model_path": str(root)},
+        {"openpi": {"batch_invariant_ops": invariant, "action_horizon": SPATIAL["action_horizon"]}},
+    )
+    # The inputs are ready for the model, so the tokenizer and the statistics are not needed.
+    with patch.object(rlinf, "_install_transforms"):
+        model = rlinf.get_model(config).eval()
+    model.decode_actions = lambda actions, *args, **kwargs: actions
+    model.load_state_dict(make_value_head(), strict=False)
+    return model
+
+
+def load_engine(root: Path, dtype: torch.dtype) -> engine_model.Pi05ForActionPrediction:
+    """The class of the engine, loaded as its pipeline does, which needs a ``config.json``."""
+    horizon = SPATIAL["action_horizon"]
+    config = Pi05Config.from_model_config({"chunk_size": horizon, "n_action_steps": horizon})
+    model = engine_model.Pi05ForActionPrediction(config)
+    apply_pi_inference_dtype(model, dtype)
+    model.load_weights(load_file(root / "model.safetensors").items())
+    return model.eval()
+
+
+@contextmanager
+def on_gpu(model: torch.nn.Module) -> Iterator[None]:
+    """One model at a time is on the GPU, with fresh compiled functions.
+
+    RLinf's compiled rotation falls back to eager after eight kinds of inputs, with other bits.
+    """
+    torch.compiler.reset()
+    model.cuda()
+    try:
+        yield
+    finally:
+        model.cpu()
+        torch.cuda.empty_cache()
+
+
+def make_observation(rows: range) -> Observation:
+    """These samples of a batch that repeats the ten cases."""
+    cases = torch.tensor(rows) % len(SPATIAL["cases"])
+
+    def take(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {name: take(x) for name, x in value.items()}
+        return value[cases].cuda()
+
+    # The recipe leaves the state out of the prompt.
+    state = torch.zeros(len(rows), 32, device="cuda")
+    return Observation.from_dict(take(make_spatial_inputs()) | {"state": state})
+
+
+def make_generator(step: int, start: int) -> torch.Generator:
+    """The noise of the rollout batch that begins at sample ``start``."""
+    return torch.Generator("cuda").manual_seed(SAMPLES * step + start)
+
+
+def make_noise(rows: range, step: int) -> torch.Tensor:
+    """The initial noise and the noise of each step, as RLinf draws them for these samples."""
+    offset = rows.start % ROLLOUT_BATCH
+    generator = make_generator(step, rows.start - offset)
+    shape = ROLLOUT_BATCH, SPATIAL["action_horizon"], 32
+    draws = [torch.randn(shape, generator=generator, device="cuda") for _ in range(len(STEPS) + 1)]
+    return torch.stack(draws)[:, offset : offset + len(rows)]
+
+
+def sample_rlinf(model: rl.Pi0RL, rows: range, step: int) -> dict[str, torch.Tensor]:
+    """The rollout of RLinf with ``step`` as the stochastic one."""
+    velocities = []
+    hook = model.action_out_proj.register_forward_hook(lambda *args: velocities.append(args[-1]))
+    generator = make_generator(step, rows.start)
+    with patch.object(rl.random, "randint", lambda low, high: step):
+        result = model._predict_train(
+            make_observation(rows), noise=None, rng=generator, compute_values=True
+        )[1]
+    hook.remove()
+    return {
+        "chains": result["forward_inputs"]["chains"],
+        "log_probs": result["prev_logprobs"],
+        "values": result["prev_values"][:, 0],
+        "velocity": velocities[step],
+    }
+
+
+def sample_engine(
+    model: engine_model.Pi05ForActionPrediction, rows: range, step: int
+) -> dict[str, torch.Tensor]:
+    """The loop of the engine, in which RLinf's step takes the place of the Euler step."""
+    observation, noise = make_observation(rows), make_noise(rows, step)
+    chains, velocities, log_probs = [noise[0]], [], []
+
+    def flow_step(sample: torch.Tensor, velocity: torch.Tensor, dt: float) -> torch.Tensor:
+        index = len(velocities)
+        mean, std = rl_sampler.sample_mean_var(
+            sample,
+            velocity,
+            torch.full((len(sample),), index, device=sample.device),
+            noise_method="flow_sde" if index == step else "flow_ode",
+            noise_level=SPATIAL["noise_level"],
+            num_steps=len(STEPS),
+        )
+        chains.append(mean + noise[index + 1] * std)
+        velocities.append(velocity)
+        log_probs.append(rl_sampler.gaussian_logprob(chains[-1], mean, std))
+        return chains[-1]
+
+    # RLinf allows TF32 when it builds a model, the engine does not.
+    torch.set_float32_matmul_precision("highest")
+    with patch.object(engine_flow, "euler_step", flow_step):
+        model.sample_actions(
+            [x.permute(0, 3, 1, 2) for x in observation.images.values()],
+            list(observation.image_masks.values()),
+            observation.tokenized_prompt,
+            observation.tokenized_prompt_mask,
+            noise=noise[0],
+            num_steps=len(STEPS),
+        )
+    torch.set_float32_matmul_precision("high")
+    executed = log_probs[step][:, : SPATIAL["action_chunk"], : SPATIAL["action_env_dim"]]
+    return {
+        "chains": torch.stack(chains, 1),
+        "log_probs": executed,
+        "velocity": velocities[step],
+    }
+
+
+def score(model: rl.Pi0RL, rows: range, step: int, chains: torch.Tensor) -> dict[str, torch.Tensor]:
+    """The training forward of RLinf on a recorded chain."""
+    observation, chains = make_observation(rows), chains[rows.start : rows.stop].cuda()
+    velocities = []
+    hook = model.action_out_proj.register_forward_hook(lambda *args: velocities.append(args[-1]))
+    inputs = {
+        "chains": chains,
+        "denoise_inds": torch.full((len(chains), len(STEPS)), step, device="cuda"),
+        "obs_state": observation.state,
+        "tokenized_prompt": observation.tokenized_prompt,
+        "tokenized_prompt_mask": observation.tokenized_prompt_mask,
+        **{f"obs_image__{name}": x for name, x in observation.images.items()},
+        **{f"obs_image_mask__{name}": x for name, x in observation.image_masks.items()},
+    }
+    result = model.default_forward(inputs)
+    hook.remove()
+    return {
+        "log_probs": result["logprobs"],
+        "values": result["values"],
+        "velocity": velocities[0],
+    }
+
+
+@contextmanager
+def tap_modules(
+    model: torch.nn.Module, outputs: dict[str, str], inputs: dict[str, str], tap: Tap
+) -> Iterator[None]:
+    """Pass the output or the first input of the modules at these paths through ``tap``."""
+
+    def make_output_hook(name: str) -> Callable:
+        def hook(module: torch.nn.Module, args: tuple, output: Any) -> Any:
+            if isinstance(output, tuple):
+                return tap(name, output[0]), *output[1:]
+            return tap(name, output)
+
+        return hook
+
+    def make_input_hook(name: str) -> Callable:
+        def hook(module: torch.nn.Module, args: tuple) -> None:
+            # In place, because the residual stream goes on with the same tensor.
+            args[0].copy_(tap(name, args[0]))
+
+        return hook
+
+    with ExitStack() as hooks:
+        for path, name in outputs.items():
+            register = model.get_submodule(path).register_forward_hook
+            hooks.enter_context(register(make_output_hook(name)))
+        for path, name in inputs.items():
+            register = model.get_submodule(path).register_forward_pre_hook
+            hooks.enter_context(register(make_input_hook(name)))
+        yield
+
+
+def tower_name(tokens: int) -> str:
+    return "expert" if tokens == SPATIAL["action_horizon"] else "prefix"
+
+
+@contextmanager
+def tap_rlinf(model: rl.Pi0RL, tap: Tap) -> Iterator[None]:
+    outputs = {
+        "img.stem": "patch_projection",
+        "img.encoder.norm": "vision_norm",
+        "img.head": "projector",
+        "llm.embedder": "text_embedding",
+        **{name: name for name in PROJECTIONS},
+    }
+    inputs = {"img.encoder.norm": "vision_residual"}
+    for index in range(len(model.img.encoder.layers)):
+        layer = f"img.encoder.layers.{index}"
+        inputs |= {layer: "vision_residual", f"{layer}.norm2": "vision_residual"}
+        outputs |= {
+            f"{layer}.norm1": "vision_norm",
+            f"{layer}.dropout1": "vision_attention",
+            f"{layer}.norm2": "vision_norm",
+            f"{layer}.mlp.fc1": "vision_fc1",
+            f"{layer}.mlp.dropout": "vision_gelu",
+            f"{layer}.mlp.fc2": "vision_fc2",
+        }
+    norms = ["llm.final_norms"]
+    for index in range(len(model.llm.layers)):
+        layer = f"llm.layers.{index}"
+        norms += [f"{layer}.pre_attention_norms", f"{layer}.pre_ffw_norms"]
+        for expert, tower in enumerate(("prefix", "expert")):
+            for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                outputs[f"{layer}.attn.{name}.{expert}"] = f"{tower}_{name}"
+            inputs[f"{layer}.attn.o_proj.{expert}"] = f"{tower}_attention"
+            outputs[f"{layer}.mlps.{expert}"] = f"{tower}_down_proj"
+    for norm in norms:
+        outputs |= {f"{norm}.0": "prefix_norm", f"{norm}.1": "expert_norm"}
+        outputs[f"{norm}.1.ada_modulation"] = "expert_modulation"
+
+    def wrap_rope(rotate: Callable) -> Callable:
+        def rotated(x: torch.Tensor, *, positions: torch.Tensor) -> torch.Tensor:
+            part = "query" if x.shape[2] > 1 else "key"
+            return tap(f"{tower_name(x.shape[1])}_{part}", rotate(x, positions=positions))
+
+        return rotated
+
+    gated_gelu, gated_residual = gemma.gelu_glu, gemma._gated_residual
+    time_features = rlinf_model.posemb_sincos
+
+    def tap_gelu(gate: torch.Tensor, value: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        tower = tower_name(gate.shape[1])
+        gate, value = tap(f"{tower}_gate_proj", gate), tap(f"{tower}_up_proj", value)
+        return tap(f"{tower}_gated_gelu", gated_gelu(gate, value, **kwargs))
+
+    def tap_residual(x: Any, y: Any, gate: Any, **kwargs: Any) -> Any:
+        if x is None:
+            return None
+        return tap(f"{tower_name(x.shape[1])}_residual", gated_residual(x, y, gate, **kwargs))
+
+    def tap_features(time: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        return tap("time_features", time_features(tap("time", time), *args, **kwargs))
+
+    with (
+        tap_modules(model, outputs, inputs, tap),
+        patch.object(gemma, "_apply_rope", wrap_rope(gemma._apply_rope)),
+        patch.object(gemma, "_apply_rope_eager", wrap_rope(gemma._apply_rope_eager)),
+        patch.object(gemma, "gelu_glu", tap_gelu),
+        patch.object(gemma, "_gated_residual", tap_residual),
+        patch.object(rlinf_model, "posemb_sincos", tap_features),
+    ):
+        yield
+
+
+@contextmanager
+def tap_engine(model: engine_model.Pi05ForActionPrediction, tap: Tap) -> Iterator[None]:
+    root = "paligemma_with_expert"
+    vision, prefix = (f"{root}.paligemma.model.{x}" for x in ("vision_tower", "language_model"))
+    outputs = {
+        f"{vision}.embeddings.patch_embedding": "patch_projection",
+        f"{vision}.post_layernorm": "vision_norm",
+        f"{root}.paligemma.model.multi_modal_projector": "projector",
+        **{name: name for name in PROJECTIONS},
+    }
+    inputs = {f"{vision}.post_layernorm": "vision_residual", f"{prefix}.norm": "prefix_residual"}
+    for index in range(len(model.get_submodule(f"{vision}.encoder.layers"))):
+        layer = f"{vision}.encoder.layers.{index}"
+        inputs |= {layer: "vision_residual", f"{layer}.layer_norm2": "vision_residual"}
+        outputs |= {
+            f"{layer}.layer_norm1": "vision_norm",
+            f"{layer}.self_attn": "vision_attention",
+            f"{layer}.layer_norm2": "vision_norm",
+            f"{layer}.mlp.fc1": "vision_fc1",
+            f"{layer}.mlp.activation_fn": "vision_gelu",
+            f"{layer}.mlp.fc2": "vision_fc2",
+        }
+    for tower, path in (("prefix", prefix), ("expert", f"{root}.gemma_expert.model")):
+        norms = [f"{path}.norm"]
+        for index in range(len(model.get_submodule(f"{path}.layers"))):
+            layer = f"{path}.layers.{index}"
+            norms += [f"{layer}.input_layernorm", f"{layer}.post_attention_layernorm"]
+            for name in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"):
+                outputs[f"{layer}.{name}"] = f"{tower}_{name.removeprefix('self_attn.')}"
+            inputs[f"{layer}.self_attn.o_proj"] = f"{tower}_attention"
+            outputs[f"{layer}.self_attn.o_proj"] = f"{tower}_o_proj"
+            inputs[f"{layer}.mlp.down_proj"] = f"{tower}_gated_gelu"
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                outputs[f"{layer}.mlp.{name}"] = f"{tower}_{name}"
+            if tower == "prefix":
+                inputs[f"{layer}.post_attention_layernorm"] = "prefix_residual"
+                if index:
+                    inputs[f"{layer}.input_layernorm"] = "prefix_residual"
+        for norm in norms:
+            outputs[norm] = f"{tower}_norm"
+            if tower == "expert":
+                outputs[f"{norm}.dense"] = "expert_modulation"
+
+    rotate, gated_residual = engine_model.apply_rotary_pos_emb, engine_model._gated_residual
+    embed_text = engine_prefix.embed_language_tokens
+    time_features = engine_flow.create_sinusoidal_pos_embedding
+
+    def tap_rope(*args: torch.Tensor, **kwargs: Any) -> tuple[torch.Tensor, ...]:
+        # RLinf has the heads after the tokens.
+        query, key = (x.transpose(1, 2) for x in rotate(*args, **kwargs))
+        tower = tower_name(query.shape[1])
+        rotated = tap(f"{tower}_query", query), tap(f"{tower}_key", key)
+        return tuple(x.transpose(1, 2) for x in rotated)
+
+    def tap_features(time: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        return tap("time_features", time_features(tap("time", time), *args, **kwargs))
+
+    with (
+        tap_modules(model, outputs, inputs, tap),
+        patch.object(engine_prefix, "apply_rotary_pos_emb", tap_rope),
+        patch.object(engine_model, "apply_rotary_pos_emb", tap_rope),
+        patch.object(
+            engine_model, "_gated_residual", lambda *x: tap("expert_residual", gated_residual(*x))
+        ),
+        patch.object(
+            engine_prefix,
+            "embed_language_tokens",
+            lambda *x: tap("text_embedding", embed_text(*x)),
+        ),
+        patch.object(engine_flow, "create_sinusoidal_pos_embedding", tap_features),
+    ):
+        yield
+
+
+def relative_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
+    reference = reference.double()
+    return ((actual - reference).norm() / reference.norm()).item()
+
+
+def bits_differ(actual: torch.Tensor, expected: torch.Tensor) -> bool:
+    return not bits_equal(actual, expected)
+
+
+def compare_operators(models: Mapping[str, Any], name: str, step: int) -> dict[str, dict]:
+    """Every operator of this arm on the inputs that it has in RLinf, for one prediction.
+
+    Its output is rounded to the dtype of RLinf's before both are compared.
+    """
+    values: dict[str, deque] = defaultdict(deque)
+    errors: dict[str, list] = defaultdict(list)
+
+    def store(operator: str, value: torch.Tensor) -> torch.Tensor:
+        values[operator].append(value.cpu())
+        return value
+
+    def compare(operator: str, actual: torch.Tensor) -> torch.Tensor:
+        """Returns the recorded value, so that the next operator starts from it."""
+        expected = values[operator].popleft().cuda()
+        rounded = actual.to(expected.dtype)
+        errors[operator].append((bits_differ(rounded, expected), relative_l2(rounded, expected)))
+        return expected.to(actual.dtype)
+
+    for arm, tap in (("rlinf", store), (name, compare)):
+        sample, taps = ARMS[arm][:2]
+        with on_gpu(models[arm]), taps(models[arm], tap):
+            sample(models[arm], range(1), step)
+    if left := [operator for operator, queue in values.items() if queue]:
+        raise RuntimeError(f"{name} did not run {left}")
+    return {
+        operator: {
+            "calls": len(found),
+            "different": sum(differs for differs, _ in found),
+            "relative_l2": max(error for _, error in found),
+        }
+        for operator, found in errors.items()
+    }
+
+
+def run_batches(
+    run: Callable[..., dict[str, torch.Tensor]], size: int, *args: Any
+) -> dict[str, torch.Tensor]:
+    """``run`` on all samples in batches of this size."""
+    batches = [range(start, start + size) for start in range(0, SAMPLES, size)]
+    parts = [{name: x.cpu() for name, x in run(rows, *args).items()} for rows in batches]
+    return {name: torch.cat([part[name] for part in parts]) for name in parts[0]}
+
+
+def compare_runs(
+    rollout: dict[str, torch.Tensor], trainer: dict[str, torch.Tensor]
+) -> dict[str, float]:
+    """Both gap metrics of RLinf, and the differences of velocity and value."""
+    log_ratio = trainer["log_probs"] - rollout["log_probs"]
+    pairs = zip(rollout["velocity"], trainer["velocity"])
+    result = {
+        "different_velocities": sum(bits_differ(*pair) for pair in pairs),
+        "velocity_relative_l2": relative_l2(rollout["velocity"], trainer["velocity"]),
+        "logprob_gap": log_ratio.abs().mean().item(),
+        "joint_logprob_gap_max": log_ratio.sum((1, 2)).abs().max().item(),
+    }
+    if "values" in rollout:
+        value_gap = rollout["values"] - trainer["values"]
+        result["value_gap_max"] = value_gap.abs().max().item()
+    return result
+
+
+def compare_arm(
+    models: Mapping[str, Any], name: str, rollouts: dict[str, torch.Tensor]
+) -> dict[str, dict]:
+    """One arm for each choice of the stochastic step. Adds its record to ``rollouts``."""
+    model, sample, trainer = models[name], ARMS[name][0], ARMS[name][2]
+    size = 1 if sample is sample_engine else ROLLOUT_BATCH
+    result = {}
+    for step in STEPS:
+        with on_gpu(model):
+            rollout, repeated = (run_batches(partial(sample, model), size, step) for _ in range(2))
+        with on_gpu(models[trainer]):
+            scores, again = (
+                run_batches(partial(score, models[trainer]), TRAIN_BATCH, step, rollout["chains"])
+                for _ in range(2)
+            )
+        rollouts.update({f"{name}.{step}.{key}": x for key, x in rollout.items()})
+        own = rollout["log_probs"] - rollouts[f"rlinf.{step}.log_probs"]
+        result[f"step_{step}"] = compare_runs(rollout, scores) | {
+            "own_logprob_difference_max": own.abs().max().item(),
+            "rollout_repeats": all(bits_equal(rollout[key], repeated[key]) for key in rollout),
+            "scoring_repeats": all(bits_equal(scores[key], again[key]) for key in scores),
+        }
+    return result
+
+
+def train_step(model: rl.Pi0RL, chains: torch.Tensor) -> None:
+    """Forward and backward of one micro-batch at step 1."""
+    scores = score(model, range(TRAIN_BATCH), 1, chains)
+    (scores["log_probs"].mean() + scores["values"].mean()).backward()
+
+
+def repeat_gradients(model: rl.Pi0RL, chains: torch.Tensor) -> dict[str, float]:
+    """The gradients that differ between two equal training steps."""
+    gradients = []
+    for _ in range(2):
+        model.zero_grad()
+        train_step(model, chains)
+        gradients.append([x.grad.cpu() for x in model.parameters() if x.grad is not None])
+    model.zero_grad()
+    changed = [pair for pair in zip(*gradients) if bits_differ(*pair)]
+    return {
+        "tensors": len(gradients[0]),
+        "different": len(changed),
+        "relative_l2": max((relative_l2(y, x) for x, y in changed), default=0.0),
+    }
+
+
+def time_arms(models: Mapping[str, Any], chains: torch.Tensor) -> dict[str, dict[str, float]]:
+    """Alternating rounds: a prediction of three steps, a training step and the optimizer step."""
+    elapsed, memory = defaultdict(list), defaultdict(float)
+
+    def measure(name: str, run: Callable[[], object]) -> None:
+        torch.compiler.reset()
+        torch.cuda.reset_peak_memory_stats()
+        baseline = torch.cuda.memory_allocated()
+        for index in range(WARMUP_CALLS + TIMED_CALLS):
+            torch.cuda.synchronize()
+            start = perf_counter()
+            run()
+            torch.cuda.synchronize()
+            if index >= WARMUP_CALLS:
+                elapsed[name].append(1000 * (perf_counter() - start))
+        peak = (torch.cuda.max_memory_allocated() - baseline) / 2**30
+        memory[name] = max(memory[name], peak)
+
+    for _ in range(ROUNDS):
+        for name, (sample, taps, trainer) in ARMS.items():
+            model = models[name]
+            with on_gpu(model):
+                with torch.no_grad():
+                    for size in PREDICTION_BATCHES:
+                        run = partial(sample, model, range(size), 1)
+                        measure(f"{name}.prediction_{size}", run)
+                if trainer == name:
+                    trained = [x for x in model.parameters() if x.requires_grad]
+                    optimizer = torch.optim.AdamW(trained, lr=0.0, weight_decay=0.0)
+                    measure(f"{name}.train", partial(train_step, model, chains))
+                    measure(f"{name}.optimizer", optimizer.step)
+                    model.zero_grad()
+                    del optimizer
+    return {
+        name: {"median_ms": median(times), "peak_gib_above_start": memory[name]}
+        for name, times in elapsed.items()
+    }
+
+
+def environment() -> dict[str, str]:
+    query = ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader", "-i", "0"]
+    device = describe(torch.device("cuda"))
+    return {
+        "gpu": device.name,
+        "architecture": device.arch_key,
+        "driver": subprocess.check_output(query, text=True).strip(),
+        "cuda": torch.version.cuda,
+        "python": platform.python_version(),
+        **{name: version(name) for name in PACKAGES},
+    }
+
+
+# Rollout, taps and the arm whose model scores the rollout.
+ARMS: dict[str, tuple[Callable, Callable, str]] = {
+    "rlinf": (sample_rlinf, tap_rlinf, "rlinf"),
+    "rlinf_invariant": (sample_rlinf, tap_rlinf, "rlinf_invariant"),
+    "engine_fp32": (sample_engine, tap_engine, "rlinf"),
+    "engine_bf16": (sample_engine, tap_engine, "rlinf"),
+}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path, help="snapshot of the pinned checkpoint")
+    parser.add_argument("rlinf", type=Path, help="checkout of RLinf 926e01daf04e")
+    parser.add_argument("folder", type=Path, help="new directory for the results")
+    args = parser.parse_args()
+    verify_snapshot(args.root)
+    args.folder.mkdir(parents=True)
+    models = {
+        "rlinf": load_rlinf(args.root, args.rlinf, invariant=False),
+        "rlinf_invariant": load_rlinf(args.root, args.rlinf, invariant=True),
+        "engine_fp32": load_engine(args.root, torch.float32),
+        "engine_bf16": load_engine(args.root, torch.bfloat16),
+    }
+    report: dict[str, Any] = {"environment": environment()}
+    rollouts: dict[str, torch.Tensor] = {}
+    with torch.no_grad():
+        report["arms"] = {name: compare_arm(models, name, rollouts) for name in ARMS}
+        others = [name for name in ARMS if name != "rlinf"]
+        report["operators"] = {name: compare_operators(models, name, 1) for name in others}
+    save_file(rollouts, args.folder / "rollouts.safetensors")
+    chains = rollouts["rlinf.1.chains"]
+    report["gradient_repeat"] = {}
+    for name in ("rlinf", "rlinf_invariant"):
+        with on_gpu(models[name]):
+            report["gradient_repeat"][name] = repeat_gradients(models[name], chains)
+    report["timing"] = time_arms(models, chains)
+    (args.folder / "native_runs.json").write_text(json.dumps(report, indent=1) + "\n")
+
+
+if __name__ == "__main__":
+    main()
