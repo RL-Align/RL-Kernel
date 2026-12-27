@@ -24,7 +24,7 @@ if not torch.cuda.is_available():
     pytest.skip("CUDA is required", allow_module_level=True)
 
 EPS = 1e-5
-KS = [1, 2, 4, 7, 8]  # 8 = ceil(93 / 12) block starts, the maximum for Kimi-K3.1
+KS = [1, 2, 3, 4, 7, 8]  # 8 = ceil(93 / 12) block starts, the maximum for Kimi-K3.1
 DTYPES = [torch.bfloat16, torch.float32]
 HS = [7168, 96, 37]  # K3.1 hidden; VEC=8 small; VEC=1 (H % 8 != 0)
 
@@ -103,7 +103,9 @@ def test_backward_vs_fp64(k, dtype, H):
     _, ref_grads = _ref(*args)
     # BF16 gradients are rounded to BF16 (rel ~ 2**-9); FP32 ones are accurate to ~1e-6.
     tol = 8e-3 if dtype == torch.bfloat16 else 3e-5
-    for name, g, r in zip(("d_prefix", "d_block", "d_norm", "d_proj"), grads, ref_grads):
+    for name, g, r in zip(
+        ("d_prefix", "d_block", "d_norm", "d_proj"), grads, ref_grads, strict=True
+    ):
         assert g.dtype == (dtype if name in ("d_prefix", "d_block") else torch.float32)
         if name in ("d_prefix", "d_block"):
             limit = tol
@@ -121,7 +123,7 @@ def test_backward_bf16_weights_and_k31_shape():
     attn_res_mix(*leaves, contract=c).backward(args[4])
     _, ref_grads = _ref(*args)
     assert leaves[2].grad.dtype == torch.bfloat16 and leaves[3].grad.dtype == torch.bfloat16
-    for g, r in zip((t.grad for t in leaves), ref_grads):
+    for g, r in zip((t.grad for t in leaves), ref_grads, strict=True):
         assert _rel(g, r) < 1.5e-2
 
 
@@ -161,7 +163,7 @@ def test_param_grad_run_to_run_determinism(dtype):
     _, ref = _run(*args, 7168)
     for _ in range(4):
         _, again = _run(*args, 7168)
-        for a, b in zip(ref, again):
+        for a, b in zip(ref, again, strict=True):
             assert _same(a, b)
 
 
@@ -198,7 +200,7 @@ def test_misaligned_storage_gives_same_bits(dtype, H):
     sh = [shifted(a) for a in args]
     o2, g2 = _run(*sh, H)
     assert _same(o2, out)
-    for a, b in zip(grads, g2):
+    for a, b in zip(grads, g2, strict=True):
         assert _same(a, b)
 
 
@@ -280,7 +282,7 @@ def test_boundary_chain_fp32_forward_backward_vs_fp64(L):
     assert sched[12].entries_in == 1 and sched[12].entries_out == 2  # the crossed boundary
     assert _rel(out, ref) < 1e-4
     assert _rel(xs.grad, x64.grad) < 1e-3
-    for a, b in zip(p.leaves(), pr.leaves()):
+    for a, b in zip(p.leaves(), pr.leaves(), strict=True):
         if b.grad is None:  # layer-0 attention-side mix never runs
             assert a.grad is None
         else:
@@ -300,7 +302,7 @@ def test_boundary_chain_is_run_to_run_bitwise():
     a = _chain(torch.float32, L, H, T, seed=9)[0]
     b = _chain(torch.float32, L, H, T, seed=9)[0]
     assert _same(a[0], b[0]) and _same(a[1].grad, b[1].grad)
-    for wa, wb in zip(a[2].leaves(), b[2].leaves()):
+    for wa, wb in zip(a[2].leaves(), b[2].leaves(), strict=True):
         assert (wa.grad is None) == (wb.grad is None)
         if wa.grad is not None:
             assert _same(wa.grad, wb.grad)
@@ -359,7 +361,12 @@ def test_fast_and_generic_variants_agree_bitwise(k, H, dtype):
         view.copy_(t)
         return view
 
-    o2, g2 = _run(*[shifted(a) for a in args], H)
+    # _run clones its inputs, restoring alignment and defeating this control.
+    leaves = [shifted(a).requires_grad_(True) for a in args[:-1]]
+    assert leaves[0].data_ptr() % 16 != 0
+    o2 = attn_res_mix(*leaves, contract=_contract(H))
+    o2.backward(shifted(args[-1]))
+    g2 = [a.grad for a in leaves]
     assert _same(o2, out)
-    for a, b in zip(grads, g2):
+    for a, b in zip(grads, g2, strict=True):
         assert _same(a, b)
