@@ -114,10 +114,12 @@ def commit_step(chunk: int, editing: bool, sink_frames: int, chunk_frames: int) 
     return 0 if chunk <= (sink_frames - 1) // chunk_frames else 1
 
 
-def load_session(root: pathlib.Path, cfg: Any, name: str, seed: int, arm: str) -> Session:
+def load_session(
+    root: pathlib.Path, cfg: Any, name: str, seed: int, arm: str, device: Any = "cuda:0"
+) -> Session:
     source = "bf16" if arm in ("seed", "noise") else arm
     where = root / "private" / f"{name}-s{seed + (SEED_SHIFT if arm == 'seed' else 0)}"
-    conditions = torch.load(where / "conditions.pt", map_location="cuda:0", weights_only=True)
+    conditions = torch.load(where / "conditions.pt", map_location=device, weights_only=True)
     latents = torch.load(where / "latents.pt", weights_only=True)[f"{source}.free"]
     ranks = [torch.load(p, weights_only=True)[source] for p in sorted(where.glob("commits-rank*"))]
     x0 = [as_tokens(t).float() for t in latents]
@@ -126,7 +128,7 @@ def load_session(root: pathlib.Path, cfg: Any, name: str, seed: int, arm: str) -
     for c in range(len(x0)):
         step = commit_step(c, editing, numerics.sink_frames, numerics.chunk_frames)
         committed = merge_ranks([r[c] for r in ranks], len(x0[c]))
-        trace.append(S.ChunkTrace(c, step, committed.to("cuda:0")))
+        trace.append(S.ChunkTrace(c, step, committed.to(device)))
     inputs: S.AvatarInputs | S.EditingInputs
     if editing:
         refs = S.References(conditions["references"], conditions["reference_grids"])

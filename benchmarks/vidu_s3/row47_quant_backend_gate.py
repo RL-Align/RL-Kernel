@@ -97,12 +97,12 @@ def check_sequence(ranks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         [i, *key(x)]
         for i, r in enumerate(ranks)
         for x in r["rows"]
-        if x["arm"] != "bf16" and x["first_input_equal"] is not True
+        if x["arm"] != "bf16" and x.get("first_input_equal") is not True
     ]
     steps = [
         list(key(x))
         for x in ranks[0]["rows"]
-        if x["arm"] != "bf16" and not x["evaluations"] == len(x["steps"]) == len(x["sums"])
+        if x["arm"] != "bf16" and not x.get("evaluations") == len(x["steps"]) == len(x["sums"])
     ]
     return {
         "ranks_with_other_rows": sorted({*missing, *doubled}),
@@ -115,12 +115,11 @@ def check_calls(ranks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Quantized calls per arm and rank, and every place that breaks the rule."""
     labels = QUANT_CALLS[ranks[0]["backend"]]
     every = {x for group in QUANT_CALLS.values() for x in group}
-    bad, per_chunk = [], set()
+    bad = []
     for i, r in enumerate(ranks):
         for x in r["rows"]:
             if x["arm"] == "quant":
                 counts = tuple(x["calls"].get(n, 0) for n in labels)
-                per_chunk.add((x["chunk"] == 0, x["mode"], counts))
                 ok = all(counts) and not any(x["calls"].get(n) for n in every - set(labels))
                 ok &= x["calls"] == ranks[0]["_calls"][key(x)]
             else:
