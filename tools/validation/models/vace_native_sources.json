@@ -1,0 +1,37 @@
+{
+  "identity-grpo": {
+    "files": {
+      "flow_grpo/diffusers_patch/wan_prompt_embedding.py": "83ed2398d8a2fd7e65ce798140d892037a813d9ca5b7541f66867d84b1c6310a"
+    }
+  },
+  "diffusers==0.35.0": {
+    "version": "0.35.0",
+    "files": {
+      "diffusers/pipelines/wan/pipeline_wan_vace.py": "cc88bb991d1ac337cff7620f3fdfef2520d5cb1a227c4124bb8893d58db33b83",
+      "diffusers/models/transformers/transformer_wan_vace.py": "28848b38ba1819194fbacc8b3891338d875c905c459bf69dbfb6fb260ea3a983",
+      "diffusers/models/transformers/transformer_wan.py": "6377bf8f60946747dc7bdcab90beeb6260dd01ace282e964a9e60464463531e7",
+      "diffusers/models/autoencoders/autoencoder_kl_wan.py": "2b4ab9e71a221ecc538d196b8dd3bf312972cc2affee5cc3ae1c09b24ffec571",
+      "diffusers/schedulers/scheduling_unipc_multistep.py": "f0d335d3f3fcb56a54bd71c02401586c3b5c1afb9973463dcb80c1c77950ad24"
+    }
+  },
+  "diffusers==0.43.0": {
+    "version": "0.43.0",
+    "files": {
+      "diffusers/pipelines/wan/pipeline_wan_vace.py": "47f04850214872de3001d6aa4990cc24b784590761471d89836f0ccd69ec3c05",
+      "diffusers/models/transformers/transformer_wan_vace.py": "5819f17abe326ed0857fa983b153aae273befbc0d22e8c70cd78da801ba2e3e9",
+      "diffusers/models/transformers/transformer_wan.py": "4f2fe84590a7a959f62e11292d5dab38307e2ecc3e7154a7b1f1b124b004cf2a",
+      "diffusers/models/autoencoders/autoencoder_kl_wan.py": "c769a689d47deed33b07bc19727185b238f31a978aec5f8301abcc3236222fb7",
+      "diffusers/schedulers/scheduling_unipc_multistep.py": "5bfe1dcf55ebea6dbbf624d3af676b2529b81fbcaf493150d562ec9e1aba3872"
+    }
+  },
+  "vllm_omni": {
+    "revision": "6039984e397d3b4b28afd4538fa0207594e3ecba",
+    "version": "0.0.0+6039984e",
+    "files": {
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_vace.py": "667418ebb1d417720a4c2e301bae0a3c387c5f250160202235ee5ef424258eae",
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py": "1f7097741598dbec8cf74440befc9a281e1fc9580e0ed74aa4dfb1cf9e345827",
+      "vllm_omni/diffusion/models/wan2_2/wan2_2_vace_transformer.py": "bad3ee2f077e7956bc1f0c85d75336bca2d34569a5467b260f2ac8c98b112b79",
+      "vllm_omni/diffusion/models/wan2_2/wan2_2_transformer.py": "40bee093e1290e90f589a4dc7857d26b34236863b603fde032868f89e5efcfae"
+    }
+  }
+}
