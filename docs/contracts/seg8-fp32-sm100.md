@@ -49,6 +49,15 @@ memory or pipelining, and folds the partials in PyTorch.
 **LM head.** Reduction contract `lm-head-softcap-logprob-bf16-target-excluded-v3`, one segment per
 product; dW folds one accumulation per 256 token rows in ascending order.
 
+**Sampled step.** The engine needs the logits before it knows the target. `softcap_sample_sm100` runs
+the one projection of the step and returns its softcapped values (FP32 to sample from, BF16 to keep)
+and the partials of every canonical 128-column tile without a target. A target changes only its own
+tile, so `softcap_sampled_logp_sm100` folds that tile again from the kept values, in the order of the
+forward, and merges. The result has the bits of `softcap_linear_logp_sm100` for the same row and id,
+and the sampled distribution is the reported one. The trainer keeps the one-shot forward. This is
+path `lmhead_logp.sample` of the overlay switch; without it the logits take a second, 8-segment
+projection, whose bits can differ from the reported one.
+
 **Input gradient (dX) of the trainer.** It stays on cuBLASLt without split-K, as on SM90. No forward
 uses it, so it needs run-to-run determinism only.
 
@@ -81,4 +90,5 @@ uses it, so it needs run-to-run determinism only.
 `tests/ops/gemm/test_seg8_*.py`, `tests/ops/logprob/test_softcap_linear_logp.py` and
 `tests/models/muse_glimmer/` run on an SM100 build as on SM90: equality with the simulated reference,
 batch, chunk and decode invariance, run-to-run determinism, FP64 accuracy, and CUDA-graph replay equal
-to eager.
+to eager. `tests/ops/logprob/test_softcap_sample_sm100.py` compares the sampled step with the one-shot
+forward at every kind of target position.

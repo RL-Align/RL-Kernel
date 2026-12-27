@@ -8,6 +8,11 @@ at TP > 1 it is ``vocab_parallel_softcap_logp`` over the deterministic TP collec
 ``logits`` is for sampling only: the strict [G] projection followed by the BF16 eager softcap
 chain, returned as FP32. A sampled token's reported log-probability must come from
 ``selected_logprob``, never from these logits.
+
+With ``one_pass`` (SM100 builds, TP1) the logits come from the projection of ``selected_logprob``
+itself: ``sample`` runs it once per step and ``sampled_logprob`` returns the bits
+``selected_logprob`` gives for the sampled ids, without a second GEMM. The sampled distribution
+is then the reported one; two projections of different reduction order can differ by a rounding.
 """
 
 from __future__ import annotations
@@ -20,6 +25,10 @@ from rl_engine.ops.gemm.det_gemm import fixed_leaf_linear
 from rl_engine.ops.logprob.softcap_linear_logp import softcap_linear_logp, softcap_logits
 
 if TYPE_CHECKING:
+    from rl_engine.backends.cuda.logprob.softcap_linear_logp import (
+        SoftcapSample,
+        SoftcapSampleBuffers,
+    )
     from rl_engine.models.muse_glimmer.model import MuseWeights
 
 __all__ = ["MuseHead"]
@@ -54,10 +63,41 @@ class MuseHead:
             hidden, self.weight, target_ids, collective=self.tp.collective, backend=self.backend
         )
 
+    @property
+    def one_pass(self) -> bool:
+        """Whether a sampled step runs one projection (``sample`` / ``sampled_logprob``)."""
+        if self.tp.world != 1 or self.backend != "cuda":
+            return False
+        from rl_engine.backends.cuda.logprob.softcap_linear_logp import softcap_sample_active
+
+        return softcap_sample_active()
+
+    def sample(
+        self, hidden: Tensor, *, buffers: SoftcapSampleBuffers | None = None
+    ) -> SoftcapSample:
+        """The step's projection: ``.logits`` to sample from, the rest for ``sampled_logprob``."""
+        from rl_engine.backends.cuda.logprob.softcap_linear_logp import softcap_sample
+
+        return softcap_sample(
+            hidden,
+            self.weight,
+            cap=self.config.softcap,
+            multiplier=self.config.output_multiplier,
+            buffers=buffers,
+        )
+
+    def sampled_logprob(self, sample: SoftcapSample, target_ids: Tensor) -> Tensor:
+        """``selected_logprob`` of the rows ``sample`` was made from, bit for bit."""
+        from rl_engine.backends.cuda.logprob.softcap_linear_logp import softcap_sampled_logp
+
+        return softcap_sampled_logp(sample, target_ids)
+
     def logits(self, hidden: Tensor) -> Tensor:
         """FP32 soft-capped logits ``[T, vocab]`` for sampling (TP1)."""
         if self.tp.world != 1:
             raise NotImplementedError("sampling logits are gathered by the engine at TP > 1")
+        if self.one_pass:
+            return self.sample(hidden).logits
         if "seg8" in self.ops:
             from rl_engine.models.muse_glimmer.gen2 import seg8_dense_linear
 

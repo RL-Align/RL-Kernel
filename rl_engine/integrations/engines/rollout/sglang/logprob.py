@@ -21,7 +21,9 @@ Ported from [I] origin/test-Inkling ae646522b
 
 Returned logprobs: ``output_token_logprobs`` = ``MuseHead.selected_logprob(final hidden of the
 sampled row, sampled id)``; ``input_token_logprobs`` = the same function over the prompt rows
-SGLang selected. Both are temperature-1 FP32, the values the trainer recomputes.
+SGLang selected. Both are temperature-1 FP32, the values the trainer recomputes. A one-pass head
+(``MuseHead.one_pass``) samples from the projection those logprobs come from and keeps it
+(:data:`SAMPLE_ATTR`), so the hook reads the output logprob without a second LM-head GEMM.
 """
 
 from __future__ import annotations
@@ -35,21 +37,39 @@ from . import guards
 
 _STRICT: dict[str, Any] = {}
 HIDDEN_ATTR = "rlk_hidden"
+SAMPLE_ATTR = "rlk_sample"  # the one-pass head's SoftcapSample of the step
 
 
 class StrictHead:
     """``logits(h)``: FP32 ``[T, vocab]`` sampling logits; ``selected_logprob(h, ids)``: the
-    reported FP32 logprob. Both are L1 ``MuseHead`` methods of the bound model."""
+    reported FP32 logprob. ``sample(h, buffers=)`` and ``sampled_logprob(sample, ids)`` replace the
+    pair for sampled rows when the head is one-pass (else ``None``). All are L1 ``MuseHead``
+    methods of the bound model."""
 
     def __init__(
         self,
         logits: Callable[[torch.Tensor], torch.Tensor],
         selected_logprob: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
         vocab: int,
+        *,
+        sample: Callable[..., Any] | None = None,
+        sampled_logprob: Callable[[Any, torch.Tensor], torch.Tensor] | None = None,
     ):
+        if (sample is None) != (sampled_logprob is None):
+            raise ValueError("a one-pass head has both sample and sampled_logprob")
         self.logits = logits
         self.selected_logprob = selected_logprob
         self.vocab = vocab
+        self.sample = sample
+        self.sampled_logprob = sampled_logprob
+
+    def output_logprob(self, hidden: torch.Tensor, sample: Any, ids: torch.Tensor) -> torch.Tensor:
+        """The reported logprob of the sampled ids, from the step's projection if the head is one-pass."""
+        if self.sampled_logprob is None:
+            return self.selected_logprob(hidden, ids)
+        if sample is None or sample.z.shape[0] != hidden.shape[0]:
+            raise RuntimeError("strict Muse Glimmer: no one-pass projection for this sampled step")
+        return self.sampled_logprob(sample, ids)
 
 
 def _strict_processor_cls():
@@ -97,7 +117,12 @@ def _strict_processor_cls():
             )
             sample_hidden = pruned if sample_idx is None else pruned[sample_idx]
             head = self.rlk_head
-            logits = head.logits(sample_hidden)
+            sample = None
+            if head.sample is not None:
+                from . import graphs
+
+                sample = head.sample(sample_hidden, buffers=graphs.sample_buffers())
+            logits = head.logits(sample_hidden) if sample is None else sample.logits
             if logits.dtype != torch.float32 or tuple(logits.shape) != (sample_hidden.shape[0], self.vocab_size):
                 raise RuntimeError(f"strict sampling logits {logits.dtype} {tuple(logits.shape)}")
             out = LogitsProcessorOutput(next_token_logits=logits)
@@ -110,6 +135,7 @@ def _strict_processor_cls():
                     int(targets.shape[0]), "input",
                 )
             setattr(out, HIDDEN_ATTR, sample_hidden.contiguous())
+            setattr(out, SAMPLE_ATTR, sample)
             return out
 
     return StrictLogitsProcessor
@@ -206,6 +232,7 @@ def install_sampler_hook() -> None:
             raise RuntimeError("strict Muse Glimmer: logprob_logits (watermark) is refused")
         if any(int(n or 0) for n in (top_logprobs_nums or [])) or any(token_ids_logprobs or []):
             raise RuntimeError("strict Muse Glimmer returns no top / token-id logprobs")
+        sample = getattr(logits_output, SAMPLE_ATTR, None)
         _maybe_dump(hidden, logits_output.next_token_logits)
         ids = native_forward(self, logits_output, sampling_info, return_logprob,
                              top_logprobs_nums, token_ids_logprobs, positions, **kwargs)
@@ -219,13 +246,13 @@ def install_sampler_hook() -> None:
             ids64 = ids.to(torch.int64)
             if return_logprob:
                 with graphs.device_target_ids():
-                    lp = head.selected_logprob(hidden, ids64)
+                    lp = head.output_logprob(hidden, sample, ids64)
                 logits_output.next_token_logprobs = _checked_logprob(lp, int(hidden.shape[0]), "output")
             graphs.snapshot_flags(logits_output, ids64, head.vocab)
             return ids
         if return_logprob:
             logits_output.next_token_logprobs = _checked_logprob(
-                head.selected_logprob(hidden, ids.to(torch.int64)), int(hidden.shape[0]), "output"
+                head.output_logprob(hidden, sample, ids.to(torch.int64)), int(hidden.shape[0]), "output"
             )
         return ids
 

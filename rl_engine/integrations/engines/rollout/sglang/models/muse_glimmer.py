@@ -198,7 +198,12 @@ class _StrictMuse:
         if same_base is not None and views.base_sha256() != same_base:
             raise RuntimeError("SGLang parameters were re-wrapped AND their bytes changed outside a load")
         self.rlk_contract = env.contract_id(l1, lora=self.rlk_lora_enabled)
-        head = logprob.StrictHead(l1.head.logits, l1.selected_logprob, cfg.vocab)
+        one_pass = l1.head.one_pass
+        head = logprob.StrictHead(
+            l1.head.logits, l1.selected_logprob, cfg.vocab,
+            sample=l1.head.sample if one_pass else None,
+            sampled_logprob=l1.head.sampled_logprob if one_pass else None,
+        )
         if self.rlk_builds == 1:
             logprob.swap_logits_processor(self.logits_processor, head)
             t_bind.append(("contract_head", time.perf_counter()))
@@ -319,11 +324,11 @@ class _StrictMuse:
 
     # ------------------------------------------------------------------ strict decode graphs (item 25)
     def _rlk_graph_begin_capture(self, runner) -> None:
-        from .. import graphs
+        from .. import graphs, logprob
         from ..muse_glimmer import kv as muse_kv
         from ..paged_kv import StrictDecodeGraph
 
-        cfg = self.rlk_config
+        cfg, head = self.rlk_config, logprob.strict_head()
         max_bs = int(runner.max_bs)
         if self.rlk_graph is None or self.rlk_graph.max_bs < max_bs:
             self.rlk_graph = StrictDecodeGraph(
@@ -334,6 +339,7 @@ class _StrictMuse:
                 rope_rows=int(self.rlk_l1.kernels.cos.shape[0]),
                 check_slots=env.check_slots(),
                 pool=runner.model_runner.token_to_kv_pool,
+                sample_vocab=cfg.vocab if head is not None and head.sample is not None else None,
                 req_to_token=runner.model_runner.req_to_token_pool.req_to_token,
             )
         self.rlk_graph.reset_for_capture()

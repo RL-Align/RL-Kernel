@@ -91,12 +91,11 @@ struct Partials {
   float max, sum, target;
 };
 
-// One 64-column subtile starting at vocabulary column col0: z -> max, target score,
-// target-excluded shifted exponentials, half-pairing tree, fold into the canonical tile.
+// The softcap of one 64-column subtile starting at vocabulary column col0, -inf past the vocabulary.
 // kFast: 64 real columns and finite projections (the warp agreed).
 template <bool kFast>
-__device__ __forceinline__ void subtile(float *z, int col0, int tgt, int V, float multiplier,
-                                        float cap, uint32_t table, Partials &t) {
+__device__ __forceinline__ void softcap_sub(float *z, int col0, int V, float multiplier, float cap,
+                                            uint32_t table) {
 #pragma unroll
   for (int i = 0; i < kSub; i += 2) {
     if constexpr (kFast) {
@@ -110,6 +109,12 @@ __device__ __forceinline__ void subtile(float *z, int col0, int tgt, int V, floa
         z[j] = col0 + j < V ? softcap_chain(z[j], multiplier, cap) : -CUDART_INF_F;
     }
   }
+}
+
+// z = softcap_sub -> max, target score, target-excluded shifted exponentials, half-pairing tree,
+// fold into the canonical tile.
+template <bool kFast>
+__device__ __forceinline__ void fold_sub(float *z, int col0, int tgt, int V, Partials &t) {
   float m = z[0];
 #pragma unroll
   for (int i = 1; i < kSub; ++i) m = fmaxf(m, z[i]);
@@ -130,11 +135,16 @@ __device__ __forceinline__ void subtile(float *z, int col0, int tgt, int V, floa
   t.max = new_max;
 }
 
-template <bool kSaveProj> struct SoftcapEpi {
+// What the forward stores besides the partials: nothing, the BF16 projection, or (kSample) its
+// softcap twice, BF16 and FP32.
+enum class Save { kNone, kProjection, kSample };
+
+template <Save kSave> struct SoftcapEpi {
   static constexpr int kSmem = (kTanhBytes + 15) / 16 * 16;
   static constexpr bool kLane = true;
-  OutMap proj;
-  const int *target;
+  OutMap saved;        // BF16 projection, or BF16 softcap
+  OutMap logits;       // FP32 softcap
+  const int *target;   // null (kSample): no target, nothing is excluded
   float *part_max, *part_sum, *part_zt;  // [canonical tiles, tokens], row pitch part_ld
   int64_t part_ld;
   float multiplier, cap;
@@ -151,19 +161,30 @@ template <bool kSaveProj> struct SoftcapEpi {
       v[i] = __fadd_rn(v[i], 0.0f);  // the chain starts from +0
       special |= !(fabsf(v[i]) < kFastAccBound);
     }
-    if constexpr (kSaveProj) it.template put_all<false>(&proj);
-    if (!it.warp_ok()) return;
-    const bool ok = it.row_ok();
-    const int tgt = ok ? target[row] : -1;
-    const bool exact = __any_sync(0xffffffffu, special);
+    if constexpr (kSave == Save::kProjection) it.template put_all<false>(&saved);
+    if (kSave != Save::kSample && !it.warp_ok()) return;
+    const bool ok = it.row_ok(), exact = __any_sync(0xffffffffu, special);
+    auto softcap = [&](int s) {
+      if (!exact && base + s + kSub <= V)
+        softcap_sub<true>(v + s, base + s, V, multiplier, cap, it.extra);
+      else
+        softcap_sub<false>(v + s, base + s, V, multiplier, cap, it.extra);
+    };
+    if constexpr (kSave == Save::kSample) {
+#pragma unroll
+      for (int s = 0; s < kCanon; s += kSub) softcap(s);
+      it.template put_all<true>(&logits);
+      it.template put_all<false>(&saved);
+      if (!it.warp_ok()) return;
+    }
+    const int tgt = kSave != Save::kSample && ok ? target[row] : -1;
     Partials t{-CUDART_INF_F, 0.0f, 0.0f};
 #pragma unroll
     for (int s = 0; s < kCanon; s += kSub) {
       if (base + s >= V) continue;
-      if (!exact && base + s + kSub <= V)
-        subtile<true>(v + s, base + s, tgt, V, multiplier, cap, it.extra, t);
-      else
-        subtile<false>(v + s, base + s, tgt, V, multiplier, cap, it.extra, t);
+      if constexpr (kSave != Save::kSample) softcap(s);
+      if (!exact && base + s + kSub <= V) fold_sub<true>(v + s, base + s, tgt, V, t);
+      else fold_sub<false>(v + s, base + s, tgt, V, t);
     }
     if (ok) {
       const int64_t at = static_cast<int64_t>(base / kCanon) * part_ld + row;
@@ -173,6 +194,43 @@ template <bool kSaveProj> struct SoftcapEpi {
     }
   }
 };
+
+// Partials of a sampled step for its targets: a target changes its own canonical tile only (the
+// max includes the target), so the other tiles are copied and that one is folded again from the
+// saved softcap z, in the order of the forward. One CTA per row: kCopyThreads copy while the next
+// thread folds. An id < 0 changes nothing.
+constexpr int kCopyThreads = 256;
+__global__ void __launch_bounds__(kCopyThreads + 32)
+    sampled_partials_kernel(const uint16_t *z, int64_t ld_z, const float *in, int64_t in_tile,
+                            int64_t in_part, const int *target, float *out, int N, int V,
+                            int tiles) {
+  const int tid = threadIdx.x, row = blockIdx.x;
+  const int tgt = target[row], own = tgt < 0 ? -1 : tgt / kCanon;
+  if (tid < kCopyThreads) {
+#pragma unroll 4
+    for (int t = tid; t < tiles; t += kCopyThreads) {
+      if (t == own) continue;
+#pragma unroll
+      for (int c = 0; c < 3; ++c)
+        out[(static_cast<int64_t>(t) * 3 + c) * N + row] = in[t * in_tile + c * in_part + row];
+    }
+    return;
+  }
+  if (tid != kCopyThreads || own < 0) return;
+  float v[kCanon];
+  const int base = own * kCanon;
+#pragma unroll
+  for (int i = 0; i < kCanon; ++i)
+    v[i] = base + i < V ? lo_f(z[row * ld_z + base + i]) : -CUDART_INF_F;
+  Partials t{-CUDART_INF_F, 0.0f, 0.0f};
+#pragma unroll
+  for (int s = 0; s < kCanon; s += kSub)
+    if (base + s < V) fold_sub<false>(v + s, base + s, tgt, V, t);
+  float *const at = out + static_cast<int64_t>(own) * 3 * N + row;
+  at[0] = t.max;
+  at[N] = t.sum;
+  at[2 * static_cast<int64_t>(N)] = t.target;
+}
 
 // Counts (all must be 0) over every non-NaN BF16 x: [0] / cap, [1] tanh, [2] the chain of finite x
 // paired with -x for each multiplier, fast versus the contract expressions.
@@ -238,6 +296,41 @@ struct Out {
 
 std::atomic<bool> g_device_targets{false};
 
+// target [N] as contiguous int32. Eager calls check the range on the host; under CUDA-graph capture
+// or softcap_sm100_set_device_targets an id outside [min_id, V) becomes -2 (softcap_target_ids.cuh).
+torch::Tensor narrow_targets(const torch::Tensor &target, int64_t N, int64_t min_id, int64_t V,
+                             const torch::Device &device) {
+  TORCH_CHECK(target.dim() == 1 && target.numel() == N && target.device() == device &&
+                  (target.scalar_type() == at::kInt || target.scalar_type() == at::kLong),
+              "target must hold one int32 / int64 id per token on the hidden device");
+  if (N == 0 || softcap_stream_is_capturing() || g_device_targets.load())
+    return softcap_narrow_target_ids_on_device(target, min_id, V);
+  const int64_t lo = N == 1 ? target.item<int64_t>() : target.min().item<int64_t>();
+  const int64_t hi = N == 1 ? lo : target.max().item<int64_t>();
+  TORCH_CHECK(lo >= min_id && hi < V, "target_ids out of range: expected [", min_id, ", ", V - 1,
+              "], got [", lo, ", ", hi, "]");
+  return target.to(at::kInt).contiguous();
+}
+
+void check_forward_operands(const torch::Tensor &hidden, const torch::Tensor &weight) {
+  TORCH_CHECK(hidden.is_cuda() && hidden.dim() == 2 && weight.dim() == 2,
+              "hidden and weight must be 2-D CUDA tensors");
+  const int64_t D = hidden.size(1);
+  TORCH_CHECK(D > 0 && weight.size(0) > 0 && D % 8 == 0,
+              "D must be a positive multiple of 8 and V positive");
+}
+
+// The single-segment GEMM hidden @ weight^T with a SoftcapEpi whose outputs the caller set.
+template <Save kSave>
+void run_forward(const torch::Tensor &hidden, const torch::Tensor &weight, SoftcapEpi<kSave> epi,
+                 double output_multiplier, double softcap) {
+  Launch l("softcap_linear_logp_sm100", hidden, weight, 1, false, false, pad64(hidden.size(1)));
+  l.schedule(0, 0, /*lane_epilogue=*/true);
+  epi.multiplier = static_cast<float>(output_multiplier);
+  epi.cap = static_cast<float>(softcap);
+  run(l, epi);
+}
+
 }  // namespace
 
 // See softcap_wgmma_set_device_targets (SM90): the caller range-checks replayed ids itself.
@@ -255,14 +348,10 @@ std::vector<torch::Tensor> softcap_linear_logp_sm100_forward(
   check_softcap(output_multiplier, softcap);
   TORCH_CHECK(!bias.has_value(), "the SM100 softcap LM-head kernel is bias-free");
   TORCH_CHECK(!save_projection || partials_only, "projection cache requires shard partials");
-  TORCH_CHECK(hidden.is_cuda() && hidden.dim() == 2 && weight.dim() == 2,
-              "hidden and weight must be 2-D CUDA tensors");
+  check_forward_operands(hidden, weight);
   const c10::cuda::CUDAGuard guard(hidden.device());
-  const int64_t N = hidden.size(0), D = hidden.size(1), V = weight.size(0);
-  TORCH_CHECK(D > 0 && V > 0 && D % 8 == 0, "D must be a positive multiple of 8 and V positive");
-  TORCH_CHECK(target.dim() == 1 && target.numel() == N && target.device() == hidden.device() &&
-                  (target.scalar_type() == at::kInt || target.scalar_type() == at::kLong),
-              "target must hold one int32 / int64 id per token on the hidden device");
+  const int64_t N = hidden.size(0), V = weight.size(0);
+  const auto ids = narrow_targets(target, N, partials_only ? -1 : 0, V, hidden.device());
   const auto f32 = hidden.options().dtype(at::kFloat);
   const int64_t tiles = (V + kCanon - 1) / kCanon;
   torch::Tensor part_max, part_sum, part_zt;
@@ -279,42 +368,91 @@ std::vector<torch::Tensor> softcap_linear_logp_sm100_forward(
   torch::Tensor projection;
   if (save_projection) projection = torch::empty({N, V}, hidden.options());
   if (N > 0) {
-    const int min_id = partials_only ? -1 : 0;
-    torch::Tensor ids;
-    if (!softcap_stream_is_capturing() && !g_device_targets.load()) {
-      const int64_t lo = N == 1 ? target.item<int64_t>() : target.min().item<int64_t>();
-      const int64_t hi = N == 1 ? lo : target.max().item<int64_t>();
-      TORCH_CHECK(lo >= min_id && hi < V, "target_ids out of range: expected [", min_id, ", ",
-                  V - 1, "], got [", lo, ", ", hi, "]");
-      ids = target.to(at::kInt).contiguous();
-    } else {
-      ids = softcap_narrow_target_ids_on_device(target, min_id, V);
-    }
-    Launch l("softcap_linear_logp_sm100", hidden, weight, 1, false, false, pad64(D));
-    l.schedule(0, 0, /*lane_epilogue=*/true);
     auto forward = [&](auto epi) {
       epi.target = ids.data_ptr<int>();
       epi.part_max = part_max.data_ptr<float>();
       epi.part_sum = part_sum.data_ptr<float>();
       epi.part_zt = part_zt.data_ptr<float>();
       epi.part_ld = partials_only ? N : 3 * N;
-      epi.multiplier = static_cast<float>(output_multiplier);
-      epi.cap = static_cast<float>(softcap);
-      run(l, epi);
+      run_forward(hidden, weight, epi, output_multiplier, softcap);
     };
     if (save_projection) {
       Out out(projection, N, V, at::kBFloat16, "projection");
-      SoftcapEpi<true> epi{};
-      epi.proj = out.map;
+      SoftcapEpi<Save::kProjection> epi{};
+      epi.saved = out.map;
       forward(epi);
       out.finish();
     } else {
-      forward(SoftcapEpi<false>{});
+      forward(SoftcapEpi<Save::kNone>{});
     }
   }
   if (save_projection) return {part_max, part_sum, part_zt, projection};
   if (partials_only) return {part_max, part_sum, part_zt};
   return merge_softcap_linear_logp_sm90(part_max, part_sum, part_zt);
+}
+
+// First half of a sampled step: the forward before its targets are known. Returns
+//   logits   FP32 [N, V], the softcapped projection, for the sampler (which may overwrite it);
+//   z        BF16 [N, V], the same values;
+//   partials FP32 [tiles, 3, N], (max, sum, 0) of every canonical tile with no target.
+// softcap_sampled_logp_sm100(z, partials, ids) then gives the bits of
+// softcap_linear_logp_sm100(hidden, weight, ids) without another product. z and partials are written
+// to `z_out` / `partials_out` when given (static buffers of a CUDA graph).
+std::vector<torch::Tensor> softcap_sample_sm100(torch::Tensor hidden, torch::Tensor weight,
+                                                double output_multiplier, double softcap,
+                                                torch::optional<torch::Tensor> z_out,
+                                                torch::optional<torch::Tensor> partials_out) {
+  check_softcap(output_multiplier, softcap);
+  check_forward_operands(hidden, weight);
+  const c10::cuda::CUDAGuard guard(hidden.device());
+  const int64_t N = hidden.size(0), V = weight.size(0), tiles = (V + kCanon - 1) / kCanon;
+  const auto f32 = hidden.options().dtype(at::kFloat);
+  const auto logits = torch::empty({N, V}, f32);
+  const auto z = z_out.has_value() ? *z_out : torch::empty({N, V}, hidden.options());
+  const auto partials = partials_out.has_value() ? *partials_out : torch::empty({tiles, 3, N}, f32);
+  TORCH_CHECK(partials.device() == hidden.device() && partials.scalar_type() == at::kFloat &&
+                  partials.sizes() == at::IntArrayRef({tiles, 3, N}) && partials.is_contiguous(),
+              "partials_out must be a contiguous FP32 [tiles, 3, N] tensor on the hidden device");
+  Out out(z, N, V, at::kBFloat16, "z_out"), out32(logits, N, V, at::kFloat, "logits");
+  if (N == 0) return {logits, z, partials};
+  SoftcapEpi<Save::kSample> epi{};
+  epi.saved = out.map;
+  epi.logits = out32.map;
+  epi.part_max = partials.data_ptr<float>();
+  epi.part_sum = epi.part_max + N;
+  epi.part_zt = epi.part_sum + N;
+  epi.part_ld = 3 * N;
+  run_forward(hidden, weight, epi, output_multiplier, softcap);
+  out.finish();
+  out32.finish();
+  return {logits, z, partials};
+}
+
+// Second half: (logp, lse) of target [N] from the first N rows of softcap_sample_sm100's z and
+// partials, which it leaves unchanged.
+std::vector<torch::Tensor> softcap_sampled_logp_sm100(torch::Tensor z, torch::Tensor partials,
+                                                      torch::Tensor target) {
+  TORCH_CHECK(z.is_cuda() && z.dim() == 2 && z.scalar_type() == at::kBFloat16 && z.size(1) > 0 &&
+                  z.stride(1) == 1,
+              "z must be a row-major BF16 [N, V] CUDA tensor");
+  const c10::cuda::CUDAGuard guard(z.device());
+  const int64_t N = z.size(0), V = z.size(1), tiles = (V + kCanon - 1) / kCanon;
+  TORCH_CHECK(partials.device() == z.device() && partials.scalar_type() == at::kFloat &&
+                  partials.sizes() == at::IntArrayRef({tiles, 3, N}) &&
+                  (N == 0 || partials.stride(2) == 1),
+              "partials must be the FP32 [tiles, 3, N] tensor of softcap_sample_sm100");
+  TORCH_CHECK(N <= INT_MAX - 256, "too many rows");
+  const auto ids = narrow_targets(target, N, 0, V, z.device());
+  const auto own = torch::empty({tiles, 3, N}, partials.options());
+  if (N > 0) {
+    sampled_partials_kernel<<<static_cast<unsigned>(N), kCopyThreads + 32, 0,
+                              at::cuda::getCurrentCUDAStream()>>>(
+        static_cast<const uint16_t *>(z.data_ptr()), z.stride(0), partials.data_ptr<float>(),
+        partials.stride(0), partials.stride(1), ids.data_ptr<int>(), own.data_ptr<float>(),
+        static_cast<int>(N), static_cast<int>(V), static_cast<int>(tiles));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  return merge_softcap_linear_logp_sm90(own.select(1, 0), own.select(1, 1), own.select(1, 2));
 }
 
 // out [N, Vt] = the BF16 projection hidden @ w_tile^T, the words save_projection caches.

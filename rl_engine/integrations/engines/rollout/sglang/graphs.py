@@ -55,6 +55,7 @@ STATE: dict[str, Any] = {
     "eager_refusals": {},
     "pending_flags": False,
     "last_hidden": None,
+    "last_sample": None,  # the one-pass head's projection of the replayed step
     "runner": None,
     "recaptures": 0,
 }
@@ -140,6 +141,12 @@ def capturing() -> bool:
     return bool(STATE["capturing"])
 
 
+def sample_buffers() -> Any:
+    """Static storage for the one-pass head's outputs inside the capture window, else ``None``."""
+    graph = getattr(STATE["model"], "rlk_graph", None) if capturing() else None
+    return None if graph is None else graph.sample_buffers
+
+
 def refuse_capture() -> None:
     """An eager strict forward must not run inside a capture (only the strict decode graph path may)."""
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
@@ -204,25 +211,27 @@ def install_hooks() -> None:
         if unread > 2 or STATE["pending_flags"]:
             raise RuntimeError(f"strict decode graphs: {unread} replayed steps' device flags were never read")
         model._rlk_graph_pre_replay(forward_batch)
-        STATE["last_hidden"] = None
+        STATE["last_hidden"] = STATE["last_sample"] = None
         out = native_execute(self, forward_batch, pp_proxy_tensors)
-        hidden = STATE["last_hidden"]
-        STATE["last_hidden"] = None
+        hidden, sample = STATE["last_hidden"], STATE["last_sample"]
+        STATE["last_hidden"] = STATE["last_sample"] = None
         if hidden is None:
             raise RuntimeError("strict decode graph replay returned no strict hidden")
         raw = int(forward_batch.batch_size)
-        from .logprob import HIDDEN_ATTR
+        from .logprob import HIDDEN_ATTR, SAMPLE_ATTR
 
         setattr(out, HIDDEN_ATTR, hidden[:raw])
+        setattr(out, SAMPLE_ATTR, None if sample is None else sample.rows(raw))
         STATE["replays"] += 1
         STATE["pending_flags"] = True
         return out
 
     def _process_output_after_replay(self, output, forward_batch):
-        from .logprob import HIDDEN_ATTR
+        from .logprob import HIDDEN_ATTR, SAMPLE_ATTR
 
         if _strict_model(self) is not None:
             STATE["last_hidden"] = getattr(output, HIDDEN_ATTR, None)
+            STATE["last_sample"] = getattr(output, SAMPLE_ATTR, None)
         return native_after(self, output, forward_batch)
 
     from sglang.srt.managers.scheduler_components.batch_result_processor import (

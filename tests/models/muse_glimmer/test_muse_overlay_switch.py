@@ -257,3 +257,48 @@ def test_backward_kernel_id_and_log(fake_c, monkeypatch, capsys):
     assert overlay.LMHEAD_LOGP.kernel_id() in overlay.kernel_ids()
     monkeypatch.setenv(overlay.OVERLAY_OPS_ENV, "lmhead_logp.forward")
     assert overlay.kernel_ids() == (overlay.LMHEAD_LOGP.kernel_id(("forward",)),)
+
+
+# One-pass head: lmhead_logp.sample exists on SM100 builds only.
+def _head(world=1, backend="cuda"):
+    from rl_engine.models.muse_glimmer.head import MuseHead
+
+    config = SimpleNamespace(softcap=20.0, output_multiplier=0.5)
+    weights = SimpleNamespace(lm_head=None, config=config, tp=SimpleNamespace(world=world))
+    return MuseHead(weights, backend=backend, ops=frozenset({"seg8"}))
+
+
+@pytest.mark.parametrize(
+    "env,ops,sm100",
+    [
+        (None, None, False),
+        ("1", None, True),
+        ("1", "lmhead_logp", True),
+        ("1", "lmhead_logp.sample,lmhead_logp.forward", True),
+        ("1", "lmhead_logp.forward,lmhead_logp.backward", False),
+        ("1", "gated_attn", False),
+    ],
+)
+def test_one_pass_head_route(monkeypatch, env, ops, sm100):
+    if env is not None:
+        monkeypatch.setenv(overlay.OVERLAY_ENV, env)
+    if ops is not None:
+        monkeypatch.setenv(overlay.OVERLAY_OPS_ENV, ops)
+    if not SM100:
+        assert "sample" not in overlay.LMHEAD_LOGP.paths
+        if ops is not None and "sample" in ops:
+            with pytest.raises(ValueError, match="known entries"):
+                overlay.active_ops()
+        else:
+            assert not _head().one_pass
+        return
+    assert _head().one_pass is sm100
+    assert not _head(world=2).one_pass and not _head(backend="triton").one_pass
+
+
+@pytest.mark.skipif(not SM100, reason="SM90 builds have no one-pass kernels")
+def test_one_pass_head_missing_kernels_fail_closed(monkeypatch):
+    monkeypatch.setattr(cuda_softcap, "_C", SimpleNamespace(**{OVL: object()}))
+    monkeypatch.setenv(overlay.OVERLAY_ENV, "1")
+    with pytest.raises(RuntimeError, match="softcap_sampled_logp_sm100"):
+        cuda_softcap.softcap_sample(_hidden(), _hidden(8), cap=20.0, multiplier=1.0)

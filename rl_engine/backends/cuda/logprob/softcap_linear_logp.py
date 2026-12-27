@@ -8,15 +8,17 @@ Backward recomputes projections using the shared Triton GEMM; with the Muse over
 (``RL_KERNEL_MUSE_OVERLAY`` selecting ``lmhead_logp``) a bias-free SM90 call runs the
 bounded-scratch CUDA backward instead (same bytes, see ``softcap_backward_sm90``).
 
-A ``KERNEL_ALIGN_SM100=1`` build has the overlay's SM100 forward and backward only: a call the overlay
-does not select or cover raises.
+A ``KERNEL_ALIGN_SM100=1`` build has the overlay's SM100 forward and backward only: a call the
+overlay does not select or cover raises. It also has the forward of a sampled step in two halves
+(:func:`softcap_sample`, :func:`softcap_sampled_logp`): one projection gives the sampling logits
+and, once the ids are sampled, the bits of the forward for them.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import os
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -38,8 +40,8 @@ def _cuda_available() -> bool:
 def _refuse_sm100(what: str) -> RuntimeError:
     return RuntimeError(
         f"softcap LM-head {what}: an SM100 build runs only the overlay kernels "
-        "(RL_KERNEL_MUSE_OVERLAY=1 selecting lmhead_logp; bias-free BF16, hidden size a multiple of "
-        "32, cap 20, contiguous 16-byte-aligned operands); refusing any other path"
+        "(RL_KERNEL_MUSE_OVERLAY=1 selecting lmhead_logp; bias-free BF16, hidden size a multiple "
+        "of 32, cap 20, contiguous 16-byte-aligned operands); refusing any other path"
     )
 
 
@@ -180,6 +182,82 @@ def _forward_with_inputs(
     return logp, lse, hidden_2d, weight_c, target_1d, bias_t
 
 
+class SoftcapSample(NamedTuple):
+    """One projection of ``N`` sampled rows (:func:`softcap_sample`)."""
+
+    logits: torch.Tensor  # FP32 [N, V] softcapped logits; the sampler may overwrite them
+    z: torch.Tensor  # BF16 [N, V], the same values
+    partials: torch.Tensor  # FP32 [tiles, 3, N]: (max, sum, 0) per canonical tile, no target
+
+    def rows(self, n: int) -> "SoftcapSample":
+        """The first ``n`` rows (views)."""
+        return SoftcapSample(self.logits[:n], self.z[:n], self.partials[:, :, :n])
+
+
+class SoftcapSampleBuffers:
+    """Static ``z`` / ``partials`` storage of up to ``rows`` rows, shared by the CUDA graphs of all
+    batch sizes (one of them runs at a time)."""
+
+    def __init__(self, rows: int, vocab: int, device):
+        self.tiles = -(-vocab // CANONICAL_VOCAB_TILE)
+        self.z = torch.empty((rows, vocab), dtype=torch.bfloat16, device=device)
+        self.partials = torch.empty(self.tiles * 3 * rows, dtype=torch.float32, device=device)
+
+    def views(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        flat = self.partials[: self.tiles * 3 * rows]
+        return self.z[:rows], flat.view(self.tiles, 3, rows)
+
+
+def softcap_sample_active() -> bool:
+    """Whether sampled steps run on one projection: an SM100 build whose overlay selects
+    ``lmhead_logp.sample``. SM90 builds have no such path."""
+    from rl_engine.ops import muse_overlay
+
+    return sm100_build() and muse_overlay.active("lmhead_logp", "sample")
+
+
+def softcap_sample(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    cap: float,
+    multiplier: float,
+    buffers: Optional[SoftcapSampleBuffers] = None,
+) -> SoftcapSample:
+    """The LM head of a step whose targets are not sampled yet: BF16 ``hidden [N, D]``. No autograd,
+    CUDA-graph capturable (``buffers`` then holds the outputs that outlive the graph's step)."""
+    from rl_engine.ops import muse_overlay
+
+    if not (softcap_sample_active() and hidden.size(-1) % 32 == 0 and float(cap) == 20.0):
+        raise _refuse_sm100("sampled step")
+    muse_overlay.require("lmhead_logp", _C)
+    _reject_fast_math()
+    if hidden.dim() != 2 or hidden.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise TypeError("softcap_sample requires bfloat16 hidden [N, D] and weight [V, D]")
+    hidden = hidden.detach().contiguous()
+    if hidden.data_ptr() % 16:
+        hidden = hidden.clone()
+    out = (None, None) if buffers is None else buffers.views(hidden.size(0))
+    logits, z, partials = _C.softcap_sample_sm100(
+        hidden, weight.detach(), float(multiplier), float(cap), *out
+    )
+    muse_overlay.note_ran("lmhead_logp", "sample")
+    return SoftcapSample(logits, z, partials)
+
+
+def softcap_sampled_logp(sample: SoftcapSample, target_ids: torch.Tensor) -> torch.Tensor:
+    """FP32 selected log-probabilities ``[N]`` of the sampled ids: the bits of the forward on the
+    hidden rows of ``sample``, which stays valid."""
+    if target_ids.shape != sample.z.shape[:1]:
+        raise ValueError(f"{tuple(target_ids.shape)} ids for {sample.z.size(0)} sampled rows")
+    try:
+        return _C.softcap_sampled_logp_sm100(sample.z, sample.partials, target_ids)[0]
+    except RuntimeError as exc:
+        if not str(exc).startswith("target_ids out of range:"):
+            raise
+        raise ValueError(str(exc).splitlines()[0]) from exc
+
+
 class _CudaSoftcapLinearLogpFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, weight, bias, target_ids, cap, multiplier):
@@ -302,7 +380,12 @@ __all__ = [
     "CANONICAL_VOCAB_TILE",
     "CONTRACT_VERSION",
     "CudaSoftcapLinearLogpOp",
+    "SoftcapSample",
+    "SoftcapSampleBuffers",
     "cuda_softcap_linear_logp_forward",
     "softcap_backward_route",
     "softcap_forward_kernel",
+    "softcap_sample",
+    "softcap_sample_active",
+    "softcap_sampled_logp",
 ]

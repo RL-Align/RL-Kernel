@@ -297,7 +297,8 @@ Nothing falls back silently. Each of the following stops the run, or makes the v
   and resume cannot run at the pin. The radix-cache on/off case stays disabled until RL-kernel allows radix.
 - **Colocated topology is refused** (no memory-saver safeguards). The 8x run is disaggregated.
 - **Item 24 (sample from the reported projection) is deferred to L1.** The sampler logits come from a second projection
-  of the same head. The mismatch gate cannot see that off-policy gap.
+  of the same head. The mismatch gate cannot see that off-policy gap. SM100 builds have no such gap: they sample from
+  the projection the reported logprob comes from ([contract](../../../contracts/seg8-fp32-sm100.md)).
 - **Item-27 weight checksum (FIX_REVIEW M-2)** is fixed: a position-aware digest over base and LoRA, one Triton
   launch per layer. The engine i == engine j probe (item 23) is not built (release notes).
 - **Trainer forward+backward** is 1.13-1.29x native at L16 (was 2.4x before the bwdperf work). The strict SGLang

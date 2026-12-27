@@ -18,7 +18,9 @@ Ops and paths (:data:`OPS`):
   forwards without autograd (rollout, scoring); autograd forwards keep the reference kernel.
 * ``lmhead_logp``: ``forward`` = the softcap LM-head selected log-probability forward (TP1 and
   the vocabulary-parallel partials); ``backward`` = the TP1 op's bounded-scratch backward
-  (bias-free SM90 BF16; the vocabulary-parallel TP > 1 backward stays the reference).
+  (bias-free SM90 BF16; the vocabulary-parallel TP > 1 backward stays the reference). SM100
+  builds add ``sample``: one projection per sampled step (TP1), from which the engine samples and
+  then reads the selected log-probability; without it the sampling logits take their own GEMM.
 
 Where an op's scope ends (another backend, dtype, width, bias ...) the call runs the reference
 kernel. An op that is switched on but whose kernels are missing from ``rl_engine._C`` (or whose
@@ -171,8 +173,11 @@ if sm100_build():
     LMHEAD_LOGP = replace(
         LMHEAD_LOGP,
         commit=seg8_sm100.SOURCE_ID,
+        paths=("backward", "forward", "sample"),
         entry_points=(
             "softcap_linear_logp_sm100",
+            "softcap_sample_sm100",
+            "softcap_sampled_logp_sm100",
             "softcap_projection_sm100",
             "softcap_z_bf16",
             "softcap_dz_vjp_bf16",
@@ -188,6 +193,7 @@ if sm100_build():
                 "softcap_dh_sm100",
                 "softcap_dw_sm100",
             ),
+            "sample": ("softcap_sample_sm100", "softcap_sampled_logp_sm100"),
         },
     )
 

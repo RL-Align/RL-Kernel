@@ -359,6 +359,37 @@ def test_paged_kv_refuses_page_size():
 
 
 # ------------------------------------------------------------------------------------ recorder
+def test_strict_head_reads_the_step_projection():
+    from rl_engine.integrations.engines.rollout.sglang.logprob import StrictHead
+
+    def refuse(*_):
+        raise AssertionError("second LM-head GEMM")
+
+    hidden, ids = torch.zeros(3, 8), torch.arange(3)
+    two_pass = StrictHead(refuse, lambda h, i: ("selected", h.shape[0]), 16)
+    assert two_pass.sample is None and two_pass.output_logprob(hidden, None, ids) == ("selected", 3)
+    one_pass = StrictHead(refuse, refuse, 16, sample=refuse, sampled_logprob=lambda s, i: (s, i))
+    kept = SimpleNamespace(z=torch.zeros(3, 16))
+    assert one_pass.output_logprob(hidden, kept, ids) == (kept, ids)
+    # a step without its projection, or with another step's rows, never falls back to a GEMM
+    for bad in (None, SimpleNamespace(z=torch.zeros(4, 16))):
+        with pytest.raises(RuntimeError, match="no one-pass projection"):
+            one_pass.output_logprob(hidden, bad, ids)
+    with pytest.raises(ValueError, match="both"):
+        StrictHead(refuse, refuse, 16, sample=refuse)
+
+
+def test_sample_buffers_only_inside_the_capture_window(monkeypatch):
+    from rl_engine.integrations.engines.rollout.sglang import graphs
+
+    model = SimpleNamespace(rlk_graph=SimpleNamespace(sample_buffers="buffers"))
+    monkeypatch.setitem(graphs.STATE, "model", model)
+    monkeypatch.setitem(graphs.STATE, "capturing", False)
+    assert graphs.sample_buffers() is None
+    monkeypatch.setitem(graphs.STATE, "capturing", True)
+    assert graphs.sample_buffers() == "buffers"
+
+
 def test_recorder_lines(tmp_path, monkeypatch):
     monkeypatch.setenv(env.READBACK_DIR, str(tmp_path))
     recorder.write_line({"kind": "lora_install", "x": 1})

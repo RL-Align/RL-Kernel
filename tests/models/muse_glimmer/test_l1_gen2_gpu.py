@@ -17,6 +17,7 @@ import os
 import pytest
 import torch
 
+from rl_engine.backends.extension import sm100_build
 from rl_engine.integrations.common.logprob_gate import check_forward_evidence, compare_logprobs
 from rl_engine.models.muse_glimmer import gen2
 from rl_engine.models.muse_glimmer import model as model_mod
@@ -133,6 +134,12 @@ def test_projection_is_the_seg8_kernel(model):
     h = torch.randn(7, DIMS["hidden"], device="cuda").to(torch.bfloat16)
     logits = model.head.logits(h)
     assert logits.dtype == torch.float32 and logits.shape == (7, VOCAB)
+    assert model.head.one_pass == sm100_build()
+    if model.head.one_pass:  # the engine samples from the projection of the reported logprob
+        sample, picked = model.head.sample(h), logits.argmax(-1)
+        assert _same(sample.logits, logits)
+        lp = model.head.sampled_logprob(sample, picked)
+        assert _same(lp, model.selected_logprob(h, picked))
 
 
 def test_dx_backward_is_deterministic_and_fp64_accurate(model):

@@ -157,6 +157,12 @@ std::vector<torch::Tensor> softcap_linear_logp_sm100_forward(
     torch::optional<torch::Tensor> bias, double output_multiplier, double softcap,
     bool partials_only, bool save_projection);
 void softcap_sm100_set_device_targets(bool on);
+std::vector<torch::Tensor> softcap_sample_sm100(torch::Tensor hidden, torch::Tensor weight,
+                                                double output_multiplier, double softcap,
+                                                torch::optional<torch::Tensor> z_out,
+                                                torch::optional<torch::Tensor> partials_out);
+std::vector<torch::Tensor> softcap_sampled_logp_sm100(torch::Tensor z, torch::Tensor partials,
+                                                      torch::Tensor target);
 torch::Tensor softcap_projection_sm100(torch::Tensor hidden, torch::Tensor w_tile, torch::Tensor out);
 torch::Tensor softcap_dh_sm100(torch::Tensor dx, torch::Tensor w_tile, torch::Tensor gh_f32,
                                torch::Tensor out_bf16, bool first, bool last);
@@ -1272,6 +1278,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("softcap_sm100_set_device_targets", &softcap_sm100_set_device_targets,
           "Strict decode graphs: narrow the LM-head target ids on the device (caller-checked)",
           py::arg("on"));
+    m.def("softcap_sample_sm100", &softcap_sample_sm100,
+          "First half of a sampled step, SM100: (FP32 softcapped logits, the same in BF16, "
+          "target-free canonical partials)",
+          py::arg("hidden"), py::arg("weight"), py::arg("output_multiplier"), py::arg("softcap"),
+          py::arg("z_out") = py::none(), py::arg("partials_out") = py::none());
+    m.def("softcap_sampled_logp_sm100", &softcap_sampled_logp_sm100,
+          "Second half: (logp, lse) of the sampled ids, the bits of softcap_linear_logp_sm100",
+          py::arg("z"), py::arg("partials"), py::arg("target"));
     m.def("softcap_projection_sm100", &softcap_projection_sm100,
           "Muse softcap LM-head BF16 projection of one vocabulary slice (the forward's chain), SM100",
           py::arg("hidden"), py::arg("w_tile"), py::arg("out"));

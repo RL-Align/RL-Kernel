@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 import torch
 
+from rl_engine.backends.cuda.logprob.softcap_linear_logp import SoftcapSampleBuffers
 from rl_engine.contracts.operators.gated_attention import CHUNK_KV, HEAD_DIM, LOCAL_WINDOW, PAGE_SIZE
 from rl_engine.models.muse_glimmer.paged import MuseStepKV, MuseStepLayout
 from rl_engine.models.muse_glimmer.workload import FULL_ATTENTION, SLIDING_ATTENTION
@@ -199,7 +200,9 @@ class StrictDecodeGraph:
     rows ``0``), ``flag`` int32 ``[1]`` device error bits. The captured geometry comes from upper
     bounds: the full table is ``req_to_token``'s width, the sliding table 160 pages (2047 + 511 + 1
     keys); the split kernels then launch the upper-bound chunk count and the chunks past a row's
-    device ``kv_len`` exit (bits unchanged).
+    device ``kv_len`` exit (bits unchanged). ``sample_buffers`` (with ``sample_vocab``) holds what the
+    sampler hook reads of a one-pass LM head after a replay, one set for every captured batch size: in
+    the graphs' memory pool each size would keep its own.
     """
 
     def __init__(
@@ -213,6 +216,7 @@ class StrictDecodeGraph:
         check_slots: bool,
         pool=None,
         req_to_token: torch.Tensor | None = None,
+        sample_vocab: int | None = None,
     ):
         if pool is None or req_to_token is None:
             from sglang.srt.model_executor.forward_context import (
@@ -250,6 +254,7 @@ class StrictDecodeGraph:
             FULL_ATTENTION: torch.arange(self.full_pages, dtype=torch.int64, device=dev) * PAGE_SIZE,
             SLIDING_ATTENTION: torch.arange(SLIDING_TABLE_PAGES, dtype=torch.int64, device=dev) * PAGE_SIZE,
         }
+        self.sample_buffers = None if sample_vocab is None else SoftcapSampleBuffers(m, sample_vocab, dev)
 
     @staticmethod
     def describe(code: int) -> str:
