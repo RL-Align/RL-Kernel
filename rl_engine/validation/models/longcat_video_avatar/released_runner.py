@@ -14,6 +14,8 @@ Each stage is one process, writes its files and skips what is complete::
     python $M --stage verify                         # CPU. All three seeds
     python $M --stage verify --dataset <folder>      # no --output: against the repository
 
+``<folder>`` is the pinned folder inside a download of the dataset, not the download itself.
+
 ``--weights`` holds ``LongCat-Video-Avatar-1.6`` and ``LongCat-Video``. ``case.json`` has the fields
 of ``FixtureCase`` without the seed, and its sources are relative to its folder. ``propose`` writes
 ``<output>/thresholds.json``, and ``seal`` writes ``<output>/released_fixtures.json``. The GPU

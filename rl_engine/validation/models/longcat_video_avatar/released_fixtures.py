@@ -2,7 +2,8 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Official runs of LongCat-Video-Avatar 1.6 with the released weights (RFC #1210 row 41).
 
-``released_fixtures.json`` pins a public dataset. ``released_runner`` makes it. A row uses it so::
+``released_fixtures.json`` pins one folder of a public dataset, and ``released_runner`` makes it.
+A row uses it so, with ``root = download / "<path in the pins>"``::
 
     case = load_case(root, "ai2v-seed42")           # refuses another prompt, seed or component
     inputs = case.dit_inputs(3)                     # CPU tensors and settings, as the DiT got them
@@ -516,6 +517,10 @@ def load_pins(path: Path = PINS) -> dict[str, Any]:
     names = {"schema", "dataset", "cases", "files"}
     fits = isinstance(pins, dict) and pins.keys() == names and pins["schema"] == SCHEMA
     _require(fits, f"{path.name}: unsupported structure")
+    where = pins["dataset"]
+    fits = isinstance(where, dict) and where.keys() == {"repo_id", "revision", "path"}
+    _require(fits, f"{path.name}: unsupported structure of the dataset")
+    _check_path(where["path"])
     known = [f"ai2v-seed{seed}" for seed in ROLES]
     for case_id, pin in pins["cases"].items():
         _require(case_id in known, f"unexpected case {case_id!r}, expected one of {known}")
@@ -527,7 +532,7 @@ def load_pins(path: Path = PINS) -> dict[str, Any]:
 
 
 def load_case(root: Path, case_id: str, *, pins: Path = PINS) -> ReleasedCase:
-    """Load one case from a copy of the dataset, and refuse one that differs from its pin.
+    """Load one case from a copy of the pinned folder, and refuse one that differs from its pin.
 
     No tensor is read here, so files that were not downloaded are found only when they are used.
     """
@@ -582,19 +587,24 @@ def verify_dataset(root: Path, *, pins: Path = PINS) -> list[ReleasedCase]:
     """Check a complete copy: the three cases, the list of files, every file and every tensor.
 
     The cases differ only in the seed, and come from one checkpoint, code and scheduler.
-    A download by ``hf download --local-dir`` also shows its revision. For another copy only the
-    content is checked.
+    ``root`` is the pinned folder. In a download by ``hf download --local-dir`` the revision of each
+    file is checked too. For a copy at another path only the content is checked.
     """
     pinned = load_pins(pins)
+    revision, folder = pinned["dataset"]["revision"], PurePosixPath(pinned["dataset"]["path"])
+    full, depth = Path(root).resolve(), len(folder.parts)
+    downloaded = full.parts[-depth:] == folder.parts
     ids = {f"ai2v-seed{seed}" for seed in ROLES}
     _require(pinned["cases"].keys() == ids, f"expected the cases {sorted(ids)}")
     found, listed = set(_dataset_files(root)), pinned["files"].keys()
     _require(found == listed, f"missing or not in the list: {sorted(found ^ listed)[:3]}")
     for name, digest in pinned["files"].items():
         _require(_file_sha256(root / name) == digest, f"{name}: SHA-256 mismatch")
-        note = root / ".cache/huggingface/download" / f"{name}.metadata"
-        revision = note.read_text().split()[0] if note.exists() else pinned["dataset"]["revision"]
-        _require(revision == pinned["dataset"]["revision"], f"{name} is of revision {revision}")
+        if downloaded:  # the notes of the hub are at the root of the download
+            notes = full.parents[depth - 1] / ".cache/huggingface/download"
+            note = notes / folder / f"{name}.metadata"
+            other = note.read_text().split()[0] if note.exists() else revision
+            _require(other == revision, f"{name} is of revision {other}")
     cases = [load_case(root, f"ai2v-seed{seed}", pins=pins) for seed in ROLES]
     for case in cases:
         case.case.check_version(cases[0].case)

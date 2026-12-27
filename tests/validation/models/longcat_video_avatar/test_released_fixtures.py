@@ -184,9 +184,12 @@ def make_case(root, seed=17, tag="", profile=None, case=None, scale=None, **chan
     return manifest
 
 
+FOLDER = "issue-1210/row41"
+
+
 def pin(root):
     path = root.parent / "released_fixtures.json"
-    dataset = {"repo_id": "someone/fixtures", "revision": "a" * 40}
+    dataset = {"repo_id": "someone/fixtures", "revision": "a" * 40, "path": FOLDER}
     path.write_text(json.dumps(fixtures.build_pins(root, dataset)))
     return path
 
@@ -626,6 +629,13 @@ def test_three_cases_are_pinned(dataset, tmp_path):
         fixtures.load_pins(write({"ai2v-seed17": missing}))
     with refused("unsupported structure"):
         fixtures.load_pins(write(good["cases"], schema="v2"))
+    where = good["dataset"]
+    for wrong in (None, {k: where[k] for k in ("repo_id", "revision")}, {**where, "tag": "v1"}):
+        with refused("unsupported structure of the dataset"):
+            fixtures.load_pins(write(good["cases"], dataset=wrong))
+    for path_in_dataset in (None, "", "/row41", "../row41"):
+        with refused("inside the dataset"):
+            fixtures.load_pins(write(good["cases"], dataset={**where, "path": path_in_dataset}))
 
 
 def test_reader_returns_what_was_recorded(dataset):
@@ -667,7 +677,7 @@ def test_reader_returns_what_was_recorded(dataset):
 
 
 def test_files_are_checked_when_they_are_read(tmp_path):
-    root = tmp_path / "dataset"
+    root = tmp_path / "download" / FOLDER
     for seed in (17, 42, 1337):
         make_case(root, seed)
     pins = pin(root)
@@ -697,13 +707,19 @@ def test_files_are_checked_when_they_are_read(tmp_path):
     for hidden in (".gitattributes", ".cache/huggingface/.gitignore"):  # added by the hub
         (root / hidden).parent.mkdir(parents=True, exist_ok=True)
         (root / hidden).write_text("x")
-    note = root / ".cache/huggingface/download" / f"{case.tensors[name].file}.metadata"
+    notes = tmp_path / "download/.cache/huggingface/download"  # not in the pinned folder
+    note = notes / FOLDER / f"{case.tensors[name].file}.metadata"
     note.parent.mkdir(parents=True)
     note.write_text("a" * 40 + "\netag\n1.0\n")
     fixtures.verify_dataset(root, pins=pins)
     note.write_text("b" * 40 + "\netag\n1.0\n")
     with refused("is of revision bbbb"):
         fixtures.verify_dataset(root, pins=pins)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(root)
+        with refused("is of revision bbbb"):
+            fixtures.verify_dataset(type(root)("."), pins=pins)
+    fixtures.verify_dataset(shutil.copytree(root, tmp_path / "download/another/copy"), pins=pins)
     note.unlink()
     (root / "extra.txt").write_text("x")
     with refused("not in the list: .'extra.txt'"):
