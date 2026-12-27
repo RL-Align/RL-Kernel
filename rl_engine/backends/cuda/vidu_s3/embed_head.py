@@ -19,7 +19,7 @@ GEMM of :func:`.dense_mlp.strict_linear` (64-wide K steps, fp32 accumulator, no 
 The statistics add in the order of the Pro norm (:func:`.sandwich_norm.pro_norm`), so a Pro
 output is bitwise the chain ``strict_linear`` + norm it replaces. ``F.rms_norm``, the Mini
 norm, adds a 4096-wide row in another order that PyTorch does not specify; Mini uses the Pro
-order here, and a few BF16 outputs in ten million differ from that chain by one ulp.
+order here, and about three BF16 outputs in a million differ from that chain.
 
 The chain takes three to five launches for a few microseconds of work each; here the embed is
 two and the head is one. A row's bytes depend on that row only.
