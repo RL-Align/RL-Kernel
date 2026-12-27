@@ -3006,6 +3006,7 @@ def _ref_dense_chain(
         stage_reports=stage_reports,
     )
     x2 = _ref_norm64(out, w_out, GLM54_RMS_NORM_EPS)
+    x2_reference = x2
     x2 = _apply_stage_anchor(
         "x2",
         anchor_stages,
@@ -3041,7 +3042,10 @@ def _ref_dense_chain(
             "down_b",
         ]
     grads = torch.autograd.grad(x2, leaves, dy)
-    return dict(zip(names, grads, strict=True)), x2.detach()
+    # Return the unanchored reference final stage so the existing final
+    # forward_accuracy assertion remains a real candidate-vs-reference check;
+    # anchoring x2 only feeds the identity-backward graph above.
+    return dict(zip(names, grads, strict=True)), x2_reference.detach()
 
 
 @pytest.mark.parametrize("mode", ["frozen", "unfrozen"])
@@ -3484,6 +3488,7 @@ def _ref_attention_chain(
         stage_reports=stage_reports,
     )
     x2 = _ref_norm64(out, w_out, GLM54_RMS_NORM_EPS)
+    x2_reference = x2
     x2 = _apply_stage_anchor(
         "x2",
         anchor_stages,
@@ -3499,7 +3504,8 @@ def _ref_attention_chain(
         leaves = [embedding, w_in, w_out, qa_a, qa_b, o_a, o_b]
         names = ["embedding", "w_in", "w_out", "qa_a", "qa_b", "o_a", "o_b"]
     grads = torch.autograd.grad(x2, leaves, dy)
-    return dict(zip(names, grads, strict=True)), x2.detach()
+    # Same as the dense chain: keep the existing final assertion meaningful.
+    return dict(zip(names, grads, strict=True)), x2_reference.detach()
 
 
 @pytest.mark.parametrize("mode", ["frozen", "unfrozen"])
