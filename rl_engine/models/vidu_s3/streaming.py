@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import contextlib
 import math
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -410,6 +410,7 @@ class ReplayResult:
     ledger: Ledger
     velocities: list[Tensor] = field(default_factory=list)  # window velocities (with grad)
     condition_stats: dict[str, int] = field(default_factory=dict)
+    trace: list[ChunkTrace] = field(default_factory=list)  # window chunks as this replay ran them
 
 
 # ----------------------------------------------------------------------------- shared engine
@@ -940,17 +941,27 @@ def rollout(
     label: str = "rollout",
     keep: bool = False,
     record_layers: bool = True,
+    ledger: Ledger | None = None,
+    before_chunk: Callable[[int], None] | None = None,
 ) -> RolloutResult:
-    """No-grad streaming generation of the head plus ``inputs.num_chunks - 1`` body chunks."""
-    ledger = Ledger(label, keep=keep)
+    """No-grad streaming generation of the head plus ``inputs.num_chunks - 1`` body chunks.
+
+    ``ledger`` replaces the default one (a long stream keeps its copies on the host);
+    ``before_chunk(chunk)`` runs before every chunk, the head included.
+    """
+    ledger = Ledger(label, keep=keep) if ledger is None else ledger
     with torch.no_grad():
         s = fx.session_type(fx, inputs, kernels, ledger, record_layers=record_layers)
         latents: list[Tensor] = []
         trace: list[ChunkTrace] = []
         if not s.editing:  # Editing has no clean head: every frame is a denoised chunk
+            if before_chunk is not None:
+                before_chunk(0)
             latent, tr = s.run_head()
             latents, trace = [latent], [tr]
         for chunk in range(0 if s.editing else 1, inputs.num_chunks):
+            if before_chunk is not None:
+                before_chunk(chunk)
             noise = s.draw_noise(chunk)
             latent, tr = s.evaluate_chunk(chunk, noise)
             latents.append(latent)
@@ -970,13 +981,14 @@ def replay(
     keep: bool = False,
     grad: bool = True,
     record_layers: bool = True,
+    ledger: Ledger | None = None,
 ) -> ReplayResult:
     """Training-side replay of body chunks ``[a, b]`` (``1 <= a <= b``; Editing from 0)."""
     a, b = window
     first = 0 if isinstance(inputs, EditingInputs) else 1
     if not first <= a <= b < inputs.num_chunks:
         raise ValueError(f"window {window} outside body chunks {first}..{inputs.num_chunks - 1}")
-    ledger = Ledger(label, keep=keep)
+    ledger = Ledger(label, keep=keep) if ledger is None else ledger
     s = fx.session_type(
         fx, inputs, kernels, ledger, record_layers=record_layers, detach_commits=True
     )
@@ -990,7 +1002,8 @@ def replay(
     with ctx:
         for chunk in range(a, b + 1):
             noise = s.draw_noise(chunk)
-            s.evaluate_chunk(chunk, noise, result.velocities)
+            _, tr = s.evaluate_chunk(chunk, noise, result.velocities)
+            result.trace.append(tr)
     result.condition_stats = s.condition_stats()
     return result
 

@@ -24,6 +24,12 @@ runs ``backward`` on a scalar the caller supplies. DMD, perceptual and reward te
   hit by a forward (a target no call site reaches is an error, not a silent skip); a LoRA target
   called with a bias, a different dtype or a requires-grad base weight raises; per-expert targets
   are refused here (row 20's grouped GEMM carries them).
+* **One adapter version per stream.** The KV cache and the condition caches hold tensors computed
+  under the adapter that was live when their chunk ran, and the sink chunks are never evicted, so a
+  sync in the middle of a stream would mix two versions until the stream ends. :meth:`rollout`
+  checks the live version around every chunk and raises. To go on after an update, start a new
+  stream, or rebuild the KV under the new adapter from the committed latents, which is what
+  :meth:`forward` does from any chunk.
 
 Binding works through ``torch.nn.functional.linear``: the golden blocks call it at every dense
 site, so a context manager that maps the identity of each frozen target weight to its adapter
@@ -84,6 +90,7 @@ class WindowOutput:
     nograd_calls: int  # adapter calls with autograd off (prefix rebuild)
     targets_hit: dict[str, int] = field(default_factory=dict)
     condition_stats: dict[str, int] = field(default_factory=dict)
+    trace: list[S.ChunkTrace] = field(default_factory=list)  # window chunks as replayed
 
     @property
     def on_policy(self) -> bool:
@@ -157,7 +164,10 @@ class ReplayProvider:
         attention: Sequence[str] = ("eager",),
         gemm: str = "tc",
         linear_fn: LinearFn | None = None,
+        version_source: Callable[[], int] | None = None,
     ):
+        """``version_source`` reports the version the adapter tensors hold now, for tensors that
+        someone else overwrites (rollout buffers); the default is ``adapter.version``."""
         sel = P.select_profile(component, profile)
         if not sel.profile.strict:
             raise ProviderError(f"{sel.profile.name}: replay training requires {P.STRICT}")
@@ -170,6 +180,8 @@ class ReplayProvider:
         self._fn = linear_fn or _default_linear(gemm)
         self._by_key: dict[str, Tensor] = {}
         self._trace_version: int | None = None
+        self._version_source = version_source
+        self.chunk_versions: list[int | None] = []  # of the last rollout, see _stamp
         if adapter is not None:
             self._check_adapter(adapter)
         else:
@@ -200,8 +212,26 @@ class ReplayProvider:
 
     @property
     def trace_version(self) -> int | None:
-        """Adapter version of the last :meth:`rollout` (``None`` before one ran)."""
+        """Adapter version of the last :meth:`rollout` (``None`` before one ran, or if mixed)."""
         return self._trace_version
+
+    @property
+    def adapter_version(self) -> int | None:
+        """The version the adapter tensors hold right now."""
+        if self.adapter is None:
+            return None
+        return self.adapter.version if self._version_source is None else self._version_source()
+
+    def _stamp(self, where: str, allow_mixed: bool) -> None:
+        """Note the live version; refuse one that differs from the start of the stream."""
+        now = self.adapter_version
+        self.chunk_versions.append(now)
+        if now != self.chunk_versions[0] and not allow_mixed:
+            raise ProviderError(
+                f"adapter version changed from {self.chunk_versions[0]} to {now} {where}: the "
+                "cached KV belongs to the old version; start a new stream, or rebuild the KV from "
+                "the committed latents"
+            )
 
     def parameters(self) -> list[Tensor]:
         """Trainable leaves: the adapter's tensors, or the base weights without an adapter."""
@@ -236,12 +266,43 @@ class ReplayProvider:
         return dict(binding.hits)
 
     # ------------------------------------------------------------------------ rollout / replay
-    def rollout(self, *, label: str = "rollout", keep: bool = False) -> S.RolloutResult:
-        """No-grad generation under the current adapter version; ``trace`` feeds :meth:`forward`."""
+    def rollout(
+        self,
+        *,
+        label: str = "rollout",
+        keep: bool = False,
+        ledger: S.Ledger | None = None,
+        before_chunk: Callable[[int], None] | None = None,
+        allow_mixed: bool = False,
+    ) -> S.RolloutResult:
+        """No-grad generation under the current adapter version; ``trace`` feeds :meth:`forward`.
+
+        An adapter version that changes during the stream raises. ``allow_mixed`` lets it pass for
+        a test of the parity check; such a trace has no version, so no replay of it is on-policy.
+        """
+        self._trace_version = None
+        self.chunk_versions = []
+        self._stamp("at the start of the stream", allow_mixed)
+
+        def on_chunk(chunk: int) -> None:
+            if before_chunk is not None:
+                before_chunk(chunk)
+            self._stamp(f"before chunk {chunk}", allow_mixed)
+
         with self._bound() as binding:
-            result = S.rollout(self.fx, self.inputs, kernels=self.kernels, label=label, keep=keep)
+            result = S.rollout(
+                self.fx,
+                self.inputs,
+                kernels=self.kernels,
+                label=label,
+                keep=keep,
+                ledger=ledger,
+                before_chunk=on_chunk,
+            )
+        self._stamp("during the last chunk", allow_mixed)
         self._require_all_hit(binding)
-        self._trace_version = None if self.adapter is None else self.adapter.version
+        if len(set(self.chunk_versions)) == 1:
+            self._trace_version = self.chunk_versions[0]
         return result
 
     def forward(
@@ -253,6 +314,7 @@ class ReplayProvider:
         keep: bool = False,
         grad: bool = True,
         trace_version: int | None = None,
+        ledger: S.Ledger | None = None,
     ) -> WindowOutput:
         """Replay body chunks ``[a, b]`` with a detached prefix; velocities carry autograd."""
         if trace_version is None:
@@ -267,6 +329,7 @@ class ReplayProvider:
                 label=label,
                 keep=keep,
                 grad=grad,
+                ledger=ledger,
             )
         hits = self._require_all_hit(binding)
         grad_calls = binding.grad_calls if binding else 0
@@ -286,12 +349,13 @@ class ReplayProvider:
             (a, b),
             records,
             rp.ledger,
-            None if self.adapter is None else self.adapter.version,
+            self.adapter_version,
             trace_version,
             grad_calls,
             nograd_calls,
             hits,
             getattr(rp, "condition_stats", {}),
+            rp.trace,
         )
 
     def backward(self, loss: Tensor) -> dict[str, Tensor | None]:
