@@ -42,7 +42,7 @@ def record():
 
 
 def make_change(record, name, *index):
-    """A copy with the lowest bit of one element flipped."""
+    """A copy with the lowest bit of the indexed elements flipped."""
     field, _, slot = name.partition(".")
     value = getattr(record, field)
     tensor = (value[slot] if slot else value).clone()
@@ -73,9 +73,10 @@ def test_other_schema(record, tmp_path):
 
 
 def test_mismatch_order(record):
-    """One bit is found in every tensor but ``denoise_inds``, and the earliest is named, also if a
-    record has its cameras in another order."""
+    """A changed bit is found in every tensor, and the earliest is named, also if a record has its
+    cameras in another order."""
     changes = [(Mismatch(name, None, 1), (name, 1)) for name in INPUTS]
+    changes.append((Mismatch("denoise_inds", None, 0), ("denoise_inds", slice(None), slice(None))))
     changes += [(Mismatch("timesteps", step), ("timesteps", step)) for step in range(4)]
     for step in range(3):
         for name in ("velocity", "step_noise"):
@@ -94,14 +95,8 @@ def test_mismatch_order(record):
 
 
 def test_wrong_step(record):
-    for step in (0, 2):
-        wrong = replace(record, denoise_inds=torch.full((2, 3), step))
-        assert first_mismatch(record, wrong) == Mismatch("denoise_inds", None, 0)
-    for name, mismatch in (
-        ("prev_values", ("prev_values", None, 1)),
-        ("timesteps", ("denoise_inds", None, 0)),
-    ):
-        assert first_mismatch(record, make_change(wrong, name, 1)) == mismatch
+    wrong = replace(record, denoise_inds=torch.full((2, 3), 2))
+    assert first_mismatch(record, wrong) == Mismatch("denoise_inds", None, 0)
     for steps in ([[3] * 3] * 2, [[-1] * 3] * 2, [[1] * 3, [2] * 3], [[0, 1, 2]] * 2):
         with pytest.raises(ValueError) as error:
             replace(record, denoise_inds=torch.tensor(steps))
