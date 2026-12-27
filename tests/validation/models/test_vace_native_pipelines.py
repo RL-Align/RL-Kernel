@@ -82,7 +82,7 @@ def make_job():
                     "attention": common.check_attention(
                         trace(regions=compiled), 8, regions=compiled
                     ),
-                    # The warm-up is part of the list: the median of all 25 is 13, of the last 20 15.5.
+                    # With the warm-up: the median of all 25 is 13, of the last 20 it is 15.5.
                     "pair_ms": [float(t + (r if arm == "omni" else 0)) for t in range(1, 26)],
                     "load_average": [1.0, 2.0 + r],
                     "memory": dict.fromkeys(native.MEMORY_FIELDS, 1024 + r),
@@ -211,6 +211,7 @@ def test_report_joins_a_complete_job(tmp_path):
     native.write_report(native.build_report(runs, conditions), tmp_path / "report.json")
     report = json.loads((tmp_path / "report.json").read_text())
     timing = report["timing"]
+    assert timing["order"][1] == ["diffusers", "omni", "omni-compiled", "recipe"]
     assert timing["median_ms"] == {
         "recipe": 15.5,
         "diffusers": 15.5,

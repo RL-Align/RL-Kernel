@@ -388,7 +388,7 @@ def check_job(runs: Sequence[Mapping[str, Any]]) -> None:
     """Refuse runs that cannot be compared: other inputs or machine, missing or repeated runs."""
     for record in runs:
         check_run(record)
-    expected = [(r, ARMS[(i + r) % len(ARMS)]) for r in range(ROUNDS) for i in range(len(ARMS))]
+    expected = [(r, arm) for r in range(ROUNDS) for arm in ARMS[r:] + ARMS[:r]]
     order = [(r["round"], r["arm"]) for r in sorted(runs, key=lambda r: r["started_at"])]
     if order != expected:
         raise ValueError(f"expected the runs {expected} in this order, got {order}")
@@ -490,7 +490,7 @@ def build_report(
             "warmup": WARMUP,
             "repeats": REPEATS,
             "rounds": ROUNDS,
-            "order": [[ARMS[(i + r) % len(ARMS)] for i in range(len(ARMS))] for r in range(ROUNDS)],
+            "order": [list(ARMS[r:] + ARMS[:r]) for r in range(ROUNDS)],
             "median_ms": {
                 arm: median(t for r in found for t in r["pair_ms"][WARMUP:])
                 for arm, found in by_arm.items()
@@ -500,7 +500,7 @@ def build_report(
                 arm: [a / b for a, b in zip(medians[arm], medians["diffusers"])] for arm in ARMS
             },
             "pair_ms": {arm: [r["pair_ms"] for r in found] for arm, found in by_arm.items()},
-            # One-minute load of the host before and after the steps. A busy host slows the launches.
+            # One-minute load of the host around the steps. A busy host slows the launches.
             "load_average": {
                 arm: [r["load_average"] for r in found] for arm, found in by_arm.items()
             },
