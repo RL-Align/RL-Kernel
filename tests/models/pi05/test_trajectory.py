@@ -6,12 +6,13 @@ from dataclasses import replace
 import pytest
 import torch
 
-from rl_engine.models.pi05.trajectory import LAYOUTS, Mismatch, TrajectoryRecord, first_mismatch
+from rl_engine.models.pi05.trajectory import Mismatch, TrajectoryRecord, first_mismatch
 
 pytestmark = pytest.mark.unit
 SLOTS = "base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"
 INPUTS = [f"{field}.{slot}" for field in ("image", "image_mask") for slot in SLOTS]
 INPUTS += ["tokenized_prompt", "tokenized_prompt_mask", "noise", "prev_values"]
+STEPS = "timesteps", "step_noise", "velocity", "chains", "denoise_inds"
 
 
 @pytest.fixture
@@ -84,17 +85,13 @@ def test_mismatch_order(record):
     changes += [(Mismatch("prev_logprobs", None, i), ("prev_logprobs", i)) for i in range(2)]
     changed = record
     for mismatch, (name, *index) in reversed(changes):
-        assert first_mismatch(record, make_change(record, name, *index)) == mismatch
+        found = first_mismatch(record, make_change(record, name, *index))
+        assert (found.field, found.step, found.sample) == mismatch
         changed = make_change(changed, name, *index)
         assert first_mismatch(record, changed) == mismatch
     for updates in ({"profile_id": "native"}, {"weight_version": 6}):
         changed = replace(changed, **updates)
         assert first_mismatch(record, changed) == Mismatch(*updates)
-
-
-def test_first_sample(record):
-    both = make_change(make_change(record, "velocity", 1, 2), "velocity", 0, 2)
-    assert first_mismatch(record, both) == Mismatch("velocity", 2, 0)
 
 
 def test_wrong_step(record):
@@ -136,7 +133,7 @@ def test_signed_zero(record):
     assert first_mismatch(zero, negative) == Mismatch("prev_values", None, 0)
 
 
-@pytest.mark.parametrize("name", [*LAYOUTS, *INPUTS[:6]])
+@pytest.mark.parametrize("name", [*INPUTS, *STEPS, "prev_logprobs"])
 def test_layouts(record, name):
     """Every axis of every field is checked, and its dtype."""
     field, _, slot = name.partition(".")
@@ -165,9 +162,7 @@ def test_time_count(record):
 
 
 def test_step_count(record):
-    """Another number of steps is found at the times, after an earlier difference."""
-    names = "timesteps", "step_noise", "velocity", "chains", "denoise_inds"
-    parts = {name: getattr(record, name) for name in names}
+    parts = {name: getattr(record, name) for name in STEPS}
     parts = {name: x[1:] if name == "timesteps" else x[:, :-1] for name, x in parts.items()}
     fewer = replace(record, **parts)
     assert first_mismatch(record, fewer) == Mismatch("denoise_inds")

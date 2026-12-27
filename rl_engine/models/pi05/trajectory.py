@@ -106,8 +106,8 @@ def ordered_tensors(record: TrajectoryRecord) -> Iterator[tuple[str, int | None,
     """Name, step and tensor, in the order in which RLinf computes them."""
     for field in ("image", "image_mask"):
         # The order of RLinf's cameras is alphabetical.
-        for slot, x in sorted(getattr(record, field).items()):
-            yield f"{field}.{slot}", None, x
+        for slot, tensor in sorted(getattr(record, field).items()):
+            yield f"{field}.{slot}", None, tensor
     for name in (
         "tokenized_prompt",
         "tokenized_prompt_mask",
