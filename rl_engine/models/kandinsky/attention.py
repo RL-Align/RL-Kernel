@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Kandinsky 6.0 Lite attention and the video self-attention sublayer (RFC #1209 row 14).
+"""Kandinsky 6.0 Lite attention, with the self-attention and text attention sublayers.
 
-Reference: Diffusers at ``ef7ba9b21e62e9d6febe970c1c2f59be0c8f3098``, ``Kandinsky6Attention`` and
-the start of ``Kandinsky6FusedTransformerDecoderBlock.forward``. The operators keep its order,
+Rows 14 (attention, video self-attention) and 16 (text attention) of RFC #1209. Reference: Diffusers
+at ``ef7ba9b21e62e9d6febe970c1c2f59be0c8f3098``, ``Kandinsky6Attention`` and the start of
+``Kandinsky6FusedTransformerDecoderBlock.forward``. The operators keep its order,
 dtypes and memory layout, because all three can change bits.
 
 WS1 tiers: *reduction* for each linear and norm, *elementwise* for the rotation, *attention* for
@@ -13,7 +14,11 @@ the attention. Correct code can miss some of them, with the bits of the referenc
 - With the approved kernels, the Q and K gradients of the attention. With the released weights they
   missed for independent random tokens too, and the V gradient once in 126 runs. The V gradient can
   also miss if the tokens share a vector, such as an AdaLN shift, or if 218 queries attend to 32,400
-  keys. The math kernel of PyTorch 2.13.0 met the tier on the same inputs.
+  keys. The math kernel of PyTorch 2.13.0 met the tier on the same inputs. With norm weights of 1
+  and a padding mask, all three met it for random tokens and prompts of 300 and 30 tokens, each
+  graded on its own keys. For prompts of 2 to 5 tokens the Q gradient missed there too, at 51,840
+  queries with up to 1.71 times the allowed error, and in single runs with up to 100 keys. Graded
+  over all keys of a batch, K and V missed, mostly because padded rows of zeros lower the RMS.
 - The weight gradient of a linear, on the GPU, when the tokens of a sample share a large vector, as
   video tokens of the released model can do, and their gradients add up to about zero: the rounding
   errors of the large terms remain.
@@ -25,14 +30,15 @@ In FP32:
 - The gradient of the rotation against exact angles, seen at 218 audio and at 30,780 video tokens,
   because the table is FP32. Against the table's own angles it met the tier.
 
-Not checked: autocast; NaN and Inf; whether the values belong to this stream and sublayer.
+Not checked: autocast; NaN and Inf, also in padded text rows, where they can make the output NaN;
+whether the values belong to this stream and sublayer.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -218,6 +224,47 @@ def self_attention_residual(
     return apply_gate_sum(x, attention(hidden, query_rope=table, key_rope=table), params.gate)
 
 
+class TextAttentionOutput(NamedTuple):
+    """The new state of a stream, and the modulated state that its text attention received."""
+
+    state: Tensor
+    query_input: Tensor
+
+
+def text_attention_residual(
+    x: Tensor,
+    params: ModulationParams,
+    attention: KandinskyAttention,
+    text: Tensor,
+    *,
+    mask: Tensor | None,
+) -> TextAttentionOutput:
+    """Normalize and modulate ``x``, and add the gated attention to ``text`` to it, without RoPE.
+
+    ``params`` is ``modulation.video.cross_attention`` or ``modulation.audio.cross_attention`` of
+    row 12, and ``attention`` the ``cross_attention`` of the same block and stream. ``text`` is
+    ``[B, Tk, C]``, the text states of the same stream. ``mask`` is bool ``[B, Tk]``, True for the
+    tokens of the prompt, and the same for both streams. It has no default: pass None only if no
+    prompt of the batch is padded, as the pinned pipeline does.
+
+    The exchange of row 17 takes the keys and values of the other stream from ``query_input``, not
+    from the new state. Gradients flow through both outputs.
+
+    The bits of a full prompt can depend on its batch, so compare them only for the same batch. On
+    CUDA in BF16, a shorter prompt beside it brings a mask, and so the memory-efficient kernel
+    instead of flash. The number of samples alone can change bits too, also of the linears.
+
+    All inputs are checked before the attention runs. Not checked: None for a padded prompt, an
+    inverted or shifted mask that leaves a key, another attention of the same width, and whether
+    ``text`` belongs to this prompt and step.
+    """
+    _require(isinstance(text, Tensor), f"text must be a tensor, got {_describe(text)}")
+    hidden = modulated_norm(x, params)
+    _require_per_sample(params.gate, "gate", x)
+    out = attention(hidden, text, mask=mask)
+    return TextAttentionOutput(apply_gate_sum(x, out, params.gate), hidden)
+
+
 @contextmanager
 def record_attention_kernels() -> Iterator[list[str]]:
     """Record which kernels PyTorch's ``scaled_dot_product_attention`` runs in the block.
@@ -258,6 +305,8 @@ __all__ = [
     "QK_NORM_EPS",
     "AttentionInputError",
     "KandinskyAttention",
+    "TextAttentionOutput",
     "record_attention_kernels",
     "self_attention_residual",
+    "text_attention_residual",
 ]
