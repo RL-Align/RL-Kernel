@@ -65,7 +65,7 @@ from .test_k31_v4_moe_grouped import (  # noqa: F401
     test_expert_parallel_ranks_sum_to_the_unsplit_experts,
 )
 
-CACHED = (sm.group_row_tile, sm.gemm_kernel, sm.require_gemm)
+CACHED = (sm.group_row_tile, sm.gemm_kernel, sm.require_gemm, sm.mlp_row_slices)
 
 
 def fake_quack(x, w, split, cu_seqlens_m=None):
@@ -129,6 +129,26 @@ def test_v5_is_v4_with_another_gemm():
     assert differ == {"gemm", "mla", "moe", "lm_head"}
 
 
+def test_mlp_row_slices_are_part_of_the_contract():
+    v5 = {contract.ARITH: "v5"}
+    assert contract.mlp_row_slices(v5) == contract.mlp_row_slices({}) == sm.CANONICAL_TP
+    default = contract.profile_id("gemm", "cuda", "v5", v5)
+    assert default == contract.QUACK_PROFILES["gemm"]
+    env32 = {**v5, contract.MLP_ROW_SLICES: "32"}
+    assert contract.mlp_row_slices(env32) == 32
+    assert contract.profile_id("gemm", "cuda", "v5", env32) == default + "+mlp-row-k-slices32"
+    for op in ("mla", "moe", "lm_head", "tp_reduce"):
+        want = contract.profile_id(op, "cuda", "v5", v5)
+        assert contract.profile_id(op, "cuda", "v5", env32) == want
+    for bad in ("4", "12", "64", "x"):
+        with pytest.raises(ValueError, match="expected one of"):
+            contract.mlp_row_slices({**v5, contract.MLP_ROW_SLICES: bad})
+    for arith in ("v3", "v4"):
+        with pytest.raises(ValueError, match="needs .*v5"):
+            contract.mlp_row_slices({contract.ARITH: arith, contract.MLP_ROW_SLICES: "32"})
+        assert contract.mlp_row_slices({contract.ARITH: arith, contract.MLP_ROW_SLICES: "8"}) == 8
+
+
 def test_the_launcher_runs_v5_eagerly():
     import importlib.util
     from pathlib import Path
@@ -166,6 +186,25 @@ def test_row_parallel_gemm_does_not_depend_on_the_tp_size():
         sm.k_slices(16)
     with pytest.raises(ValueError, match="equal slices"):
         sm.quack_linear(x[:, :36], w[:, :36], 8)
+
+
+@pytest.mark.parametrize("total", [16, 32])
+def test_mlp_rows_do_not_depend_on_the_tp_size_up_to_their_slices(monkeypatch, total):
+    monkeypatch.setattr(sm, "mlp_row_slices", lambda: total)
+    g = torch.Generator().manual_seed(11)
+    x, w = _wide(g, 9, 512), _wide(g, 12, 512)
+    want = _tp_result(x, w, total, slices=1)
+    tp = 1
+    while tp <= total:
+        got = _tp_result(x, w, tp, slices=sm.row_slices(tp, mlp=True))
+        assert torch.equal(_bits(got), _bits(want)), tp
+        tp *= 2
+    assert not torch.equal(_bits(_tp_result(x, w, 8)), _bits(want))  # 8 slices: other bits
+    assert sm.row_slices(4) == 2  # attention rows and experts keep 8
+    with pytest.raises(ValueError, match="MLP_ROW_SLICES"):
+        sm.row_slices(16)
+    with pytest.raises(ValueError, match="does not divide"):
+        sm.row_slices(64, mlp=True)
 
 
 def test_rows_columns_and_padding_do_not_change_an_element():
@@ -422,7 +461,117 @@ def test_trainer_row_linears_give_the_tp8_bits(monkeypatch, tp):
     assert strict_full._f_linear_slices(column) == strict_full._f_linear_slices(w) == 1
 
 
-def _rollout_row(env, mode, case, sabotage=False):  # noqa: F811 - the fixture's value
+def _mlp_row_ranks(strict_full, weight_of, x, tp, marked=True):
+    """Every rank's partial of a TE row linear; ``marked``: the ``linear_fc2`` of a hooked MLP."""
+    forward = strict_full._strict_te_linear_forward(lambda *a: pytest.fail("native"))
+    k = K // tp
+    out = []
+    for r in range(tp):
+        ks = slice(r * k, (r + 1) * k)
+        fc2 = types.SimpleNamespace(
+            weight=_row_weight(weight_of(ks)), parallel_mode="row",
+            tp_group=types.SimpleNamespace(size=lambda: tp),
+        )  # fmt: skip
+
+        class MLP:
+            def __init__(self):
+                self.linear_fc2 = fc2
+
+        class SharedExpertMLP(MLP):  # the class Megatron derives for the shared experts
+            pass
+
+        if marked:
+            module = types.SimpleNamespace(MLP=MLP)
+            strict_full._hook_mlp(module)
+            strict_full._hook_mlp(module)  # idempotent
+        SharedExpertMLP()
+        out.append((fc2, forward(fc2, x[:, ks])[0]))
+    return out
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_trainer_mlp_rows_give_the_tp32_bits(monkeypatch, tp):
+    """``linear_fc2`` and the ``A`` of its adapter; other row linears keep the 8 slices."""
+    strict_full = _trainer_modules(monkeypatch, tp)
+    monkeypatch.setattr(sm, "mlp_row_slices", lambda: 32)
+    visits: list[str] = []
+    monkeypatch.setattr(strict_full, "_visit", lambda op, entry, **k: visits.append((op, entry)))
+    x, w, a, _ = _row_case(9)
+    ranks = _mlp_row_ranks(strict_full, lambda ks: w[:, ks], x, tp)
+    want = _tp_result(x, w, 32, slices=1)
+    assert torch.equal(_bits(sm.fixed_tree([y for _, y in ranks])), _bits(want))
+    assert {entry for op, entry in visits if op == "gemm"} == {"TELinear.row.mlp"}
+    plain = _mlp_row_ranks(strict_full, lambda ks: w[:, ks], x, tp, marked=False)
+    eight = _tp_result(x, w, 8)
+    assert torch.equal(_bits(sm.fixed_tree([y for _, y in plain])), _bits(eight))
+
+    # Miles' classes: every row adapter inherits bind_host, the KDA one has its own order
+    class NativeLoRAAdapter:
+        def __init__(self, a):
+            self.param_prefix, self.down_A = "down", a
+
+        def bind_host(self, host):
+            self.host = host
+
+    class LoRALinear(NativeLoRAAdapter):
+        pass
+
+    class LoRAUnreducedRowLinear(LoRALinear):
+        pass
+
+    module = types.SimpleNamespace(
+        LoRALinear=LoRALinear, LoRAUnreducedRowLinear=LoRAUnreducedRowLinear
+    )
+    strict_full._hook_miles_lora(module)
+    strict_full._hook_miles_lora(module)  # idempotent
+    assert LoRAUnreducedRowLinear.bind_host is not LoRALinear.bind_host  # both hooks are there
+    k = K // tp
+    for hosts, total in ((ranks, 32), (plain, 8)):
+        parts = []
+        for r, (host, _) in enumerate(hosts):
+            ks = slice(r * k, (r + 1) * k)
+            weight = _row_weight(a[:, ks])
+            LoRALinear(weight).bind_host(host)
+            slices = strict_full._f_linear_slices(weight)
+            assert slices == total // tp
+            parts.append(sm.strict_linear(x[:, ks], weight, slices=slices))
+        assert torch.equal(_bits(sm.fixed_tree(parts)), _bits(_tp_result(x, a, total, slices=1)))
+    with pytest.raises(RuntimeError, match="not marked as sharded"):
+        LoRALinear(torch.nn.Parameter(a)).bind_host(ranks[0][0])
+
+
+def test_rollout_marks_the_mlp_rows(monkeypatch):
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict import full_seams as fs
+
+    class Block(torch.nn.Module):
+        def __init__(self, name, wrapped=False):
+            super().__init__()
+            host = torch.nn.Module()
+            host.input_is_parallel = True
+            host.tp_group = types.SimpleNamespace(world_size=8, device_group="g")
+            row = types.SimpleNamespace(base_layer=host) if wrapped else host
+            object.__setattr__(self, name, row)
+            object.__setattr__(self, "host", host)
+
+    classes = {n: type(n, (Block,), {}) for n in
+               ("KimiK3DeltaAttention", "KimiK3MLAAttention", "KimiK3MLP")}  # fmt: skip
+    for name in ("sglang", "sglang.srt", "sglang.srt.models", "sglang.srt.models.kimi_k3"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    vars(sys.modules["sglang.srt.models.kimi_k3"]).update(classes)
+    monkeypatch.setattr(sm, "mlp_row_slices", lambda: 32)
+    model = torch.nn.Module()
+    model.kda = classes["KimiK3DeltaAttention"]("o_proj")
+    model.mla = classes["KimiK3MLAAttention"]("o_proj")
+    model.mlp = classes["KimiK3MLP"]("down_proj")
+    model.lora = classes["KimiK3MLP"]("down_proj", wrapped=True)
+    assert fs.mark_row_lora_modes(model) == 4
+    slices = {name: fs._row_slices(block.host) for name, block in model.named_children()}
+    assert slices == {"kda": 1, "mla": 1, "mlp": 4, "lora": 4}
+    model.mlp.host.tp_group.world_size = 32
+    assert fs._row_slices(model.mlp.host) == 1
+
+
+def _rollout_row(env, mode, case, sabotage=False, mlp=False):  # noqa: F811 - the fixture's value
     """A row host at rollout TP2, base GEMM through the patched ``quant_method.apply`` rule."""
     ex, fs = env
     x, wt, a, b = case
@@ -432,8 +581,9 @@ def _rollout_row(env, mode, case, sabotage=False):  # noqa: F811 - the fixture's
         ks = slice(rank * k, (rank + 1) * k)
         xr, wr = x[:, ks].contiguous(), wt[:, ks].contiguous()
         host = types.SimpleNamespace(
-            input_is_parallel=True, _rlk_row_mode=mode, tp_group=ex.coord(), weight=wr
-        )
+            input_is_parallel=True, _rlk_row_mode=mode, tp_group=ex.coord(), weight=wr,
+            _rlk_mlp_row=mlp,
+        )  # fmt: skip
         slices = 1 if sabotage else fs._row_slices(host)
         out = fs.strict_forward_with_base(
             _dense_backend(), types.SimpleNamespace(base_layer=host), xr,
@@ -468,6 +618,20 @@ def test_row_adapters_rollout_tp2_equals_trainer_tp8(env):  # noqa: F811
         for got in _rollout_row(env, mode, case):
             assert torch.equal(_bits(got), _bits(want)), mode
         assert not torch.equal(_bits(_rollout_row(env, mode, case, True)[0]), _bits(want)), mode
+
+
+def test_mlp_row_adapter_rollout_tp2_equals_tp32(env, monkeypatch):  # noqa: F811
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict import full_seams as fs
+
+    monkeypatch.setattr(sm, "mlp_row_slices", lambda: 32)
+    case = x, wt, a, b = _row_case(10)
+    want = _tp_result(x, wt, 32, slices=1)
+    down = _tp_result(x[ROWS], a, 32, slices=1)
+    want[ROWS] = torch.add(want[ROWS], sm.strict_linear(down, b), alpha=SCALE)
+    for got in _rollout_row(env, fs.ROW_REDUCE_FIRST, case, mlp=True):
+        assert torch.equal(_bits(got), _bits(want))
+    # sabotage: a rollout that treats the MLP row like an attention row
+    assert not torch.equal(_bits(_rollout_row(env, fs.ROW_REDUCE_FIRST, case)[0]), _bits(want))
 
 
 @pytest.mark.parametrize("slices", [1, 4])
@@ -583,6 +747,21 @@ def test_quack_row_parallel_does_not_depend_on_the_tp_size(n, k):
     for tp in (1, 2, 4):
         assert torch.equal(_bits(_tp_result(x, w, tp)), _bits(want))
     assert not torch.equal(_bits(_tp_result(x, w, 1, slices=1)), _bits(want))
+
+
+@pytest.mark.parametrize("n,k", [(7168, 33792), (7168, 6144), (32, 33792)])
+def test_quack_mlp_rows_do_not_depend_on_the_tp_size(monkeypatch, n, k):
+    """The released model's dense MLP and shared experts, and an adapter's ``A``, at 32 slices."""
+    g = _gpu()
+    monkeypatch.setattr(sm, "mlp_row_slices", lambda: 32)
+    x, w = _wide(g, 40, k, device="cuda"), _wide(g, n, k, device="cuda")
+    want = _tp_result(x, w, 32, slices=1)
+    for tp in (1, 2, 4, 8, 16):
+        got = _tp_result(x, w, tp, slices=sm.row_slices(tp, mlp=True))
+        assert torch.equal(_bits(got), _bits(want)), tp
+    assert not torch.equal(_bits(_tp_result(x, w, 8)), _bits(want))
+    ref = x.double() @ w.double().t()
+    assert (want.double() - ref).abs().max() < 0.1 * ref.square().mean().sqrt()
 
 
 @pytest.mark.parametrize(

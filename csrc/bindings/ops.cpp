@@ -1324,7 +1324,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("q"), py::arg("k"), py::arg("v"), py::arg("idx"), py::arg("scale"),
           py::arg("k_extra") = std::nullopt);
     m.def("k31_fixed_tree", &k31_fixed_tree_cuda,
-          "Kimi-K3.1 rank-ordered balanced tree over 2 / 4 / 8 BF16 tensors, BF16 at every node");
+          "Kimi-K3.1 rank-ordered balanced tree over 2 / 4 / 8 / 16 / 32 BF16 tensors, BF16 at every node");
     m.def("k31_indexer_scores", &k31_indexer_scores_cuda,
           "Kimi-K3.1 strict DSA indexer scores (k31-indexer-fp8-payload-tree-fp32-v1), FP32 [T,S]");
 #endif

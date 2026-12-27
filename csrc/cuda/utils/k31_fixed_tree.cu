@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 RL-Kernel Contributors
 //
-// Kimi-K3.1 rank-ordered balanced tree over 2, 4 or 8 BF16 tensors: the bits of
+// Kimi-K3.1 rank-ordered balanced tree over 2, 4, 8, 16 or 32 BF16 tensors: the bits of
 // ``fixed_tree_reference`` in rl_engine/integrations/common/kimi_k31_strict_math.py.
 //
 //   level = [bf16(fp32(level[i]) + fp32(level[i + 1])) for i = 0, 2, ...]   until one is left
@@ -24,7 +24,7 @@ namespace {
 
 constexpr int kThreads = 256;
 constexpr int kPerThread = 16;  // elements a thread adds up in one CTA
-constexpr int kMaxParts = 8;
+constexpr int kMaxParts = 32;
 
 struct Parts {
   const __nv_bfloat16* p[kMaxParts];
@@ -55,8 +55,8 @@ k31_fixed_tree_kernel(Parts in, __nv_bfloat16* __restrict__ out, int64_t n) {
 
 torch::Tensor k31_fixed_tree_cuda(std::vector<torch::Tensor> parts) {
   const size_t count = parts.size();
-  TORCH_CHECK(count == 2 || count == 4 || count == 8, "k31_fixed_tree: 2, 4 or 8 parts, got ",
-              count);
+  TORCH_CHECK(count == 2 || count == 4 || count == 8 || count == 16 || count == 32,
+              "k31_fixed_tree: 2, 4, 8, 16 or 32 parts, got ", count);
   Parts in{};
   for (size_t k = 0; k < count; ++k) {
     TORCH_CHECK(parts[k].is_cuda() && parts[k].device() == parts[0].device() &&
@@ -72,9 +72,11 @@ torch::Tensor k31_fixed_tree_cuda(std::vector<torch::Tensor> parts) {
   const int64_t per_cta = static_cast<int64_t>(kThreads) * kPerThread;
   const int64_t ctas = (n + per_cta - 1) / per_cta;
   TORCH_CHECK(ctas <= INT32_MAX, "k31_fixed_tree: launch grid is too large");
-  const auto kernel = count == 2   ? k31_fixed_tree_kernel<2>
-                      : count == 4 ? k31_fixed_tree_kernel<4>
-                                   : k31_fixed_tree_kernel<8>;
+  const auto kernel = count == 2    ? k31_fixed_tree_kernel<2>
+                      : count == 4  ? k31_fixed_tree_kernel<4>
+                      : count == 8  ? k31_fixed_tree_kernel<8>
+                      : count == 16 ? k31_fixed_tree_kernel<16>
+                                    : k31_fixed_tree_kernel<32>;
   kernel<<<static_cast<unsigned int>(ctas), kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
       in, reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), n);
   C10_CUDA_KERNEL_LAUNCH_CHECK();

@@ -242,8 +242,17 @@ def summarize(records: list[Mapping[str, Any]]) -> dict[str, Any]:
     for record in records:
         for op, info in record["ops"].items():
             slot = ops.setdefault(
-                op, {"requested": info["requested"], "actual": set(), "visits": 0, "entries": {}}
+                op,
+                {
+                    "requested": info["requested"],
+                    "actual": set(),
+                    "profiles": set(),
+                    "visits": 0,
+                    "entries": {},
+                },
             )
+            if info.get("profile") is not None:
+                slot["profiles"].add(info["profile"])
             slot["actual"].update(info["actual"])
             slot["visits"] += int(info["visits"])
             for entry, counts in info.get("entries", {}).items():
@@ -255,7 +264,10 @@ def summarize(records: list[Mapping[str, Any]]) -> dict[str, Any]:
         "sides": sorted({str(r["side"]) for r in records}),
         "modes": sorted({str(r["mode"]) for r in records}),
         "arith": sorted({str(r["arith"]) for r in records}),
-        "ops": {op: {**v, "actual": sorted(v["actual"])} for op, v in ops.items()},
+        "ops": {
+            op: {**v, "actual": sorted(v["actual"]), "profiles": sorted(v["profiles"])}
+            for op, v in ops.items()
+        },
         "unbound": sorted({u for r in records for u in r.get("unbound", ())}),
         "overrides": sorted({o for r in records for o in r.get("overrides", ())}),
         "fallbacks": [f for r in records for f in r.get("fallbacks", ())],

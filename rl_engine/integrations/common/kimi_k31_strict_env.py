@@ -27,6 +27,12 @@ select different arithmetic:
     every forward is the same as under ``v2``.
     ``v4`` binds every remaining group (full strict); ``v5`` is ``v4`` with another BF16 GEMM
     (:data:`ARITH_GEMM`). Results of the two are not comparable bit for bit.
+``RL_KERNEL_KIMI_K31_MLP_ROW_SLICES``
+    ``v5`` only: canonical K slices of the ``down_proj`` of a dense MLP and of the shared experts,
+    8 (default), 16 or 32 (:func:`mlp_row_slices`). These are the only row-parallel GEMMs that
+    SGLang shards over its whole TP group, and a TP size must divide the slices, so a rollout at
+    TP 32 needs 32. It is part of the contract: another value gives other bits, both sides must
+    use the same one, and it is in the ``gemm`` profile id.
 ``RL_KERNEL_KIMI_K31_<OP>_BACKEND`` (``SITU_GLU``, ``ATTN_RES``, ``KDA``, ``DSA_TOPK``,
 ``RMSNORM``, ``LOGP``, ``KDA_CONV``, ``KDA_NORM``)
     Diagnostics only: override one operator group of the contract, ``native`` unbinds
@@ -71,6 +77,7 @@ PREFIX = "RL_KERNEL_KIMI_K31_"
 STRICT = PREFIX + "STRICT"
 MODE = PREFIX + "MODE"
 ARITH = PREFIX + "ARITH"
+MLP_ROW_SLICES = PREFIX + "MLP_ROW_SLICES"
 READBACK_DIR = PREFIX + "READBACK_DIR"
 TRAIN_MODE = PREFIX + "TRAIN_MODE"
 MULTIUPDATE_DIR = PREFIX + "MULTIUPDATE_DIR"
@@ -143,6 +150,9 @@ ARITH_BACKENDS: dict[str, dict[str, str]] = {
 #: of ``v5`` is the ``v4`` one.
 ARITH_GEMM: dict[str, str] = {"v1": "det", "v2": "det", "v3": "det", "v4": "det", "v5": "quack"}
 
+#: Values of :data:`MLP_ROW_SLICES`; the first is the default.
+MLP_ROW_SLICE_CHOICES = (8, 16, 32)
+
 #: Fixed numeric parameters of each contract that both sides must share.
 #: ``logp_num_vocab_tiles`` is part of the WS2 logprob identity (it fixes the tile order).
 #: ``kda_norm_dw_tile_rows`` fixes the gated output norm's dweight reduction: ``0`` is the
@@ -208,16 +218,22 @@ QUACK_PROFILES: dict[str, str] = {
 }
 
 
-def profile_id(group: str, backend: str, arith_version: str) -> str | None:
+def profile_id(
+    group: str, backend: str, arith_version: str, env: Mapping[str, str] | None = None
+) -> str | None:
     """Profile id of ``group`` on ``backend`` under contract ``arith_version``; the one lookup
     the trainer and the rollout both record. Two things depend on the version, both on ``cuda``:
     the dweight reduction of ``kda_norm`` (:data:`KDA_NORM_CUDA_PROFILES`) and the GEMM of the
-    :data:`QUACK_PROFILES` groups; every other id is :data:`PROFILES` ``[(group, backend)]``."""
+    :data:`QUACK_PROFILES` groups; every other id is :data:`PROFILES` ``[(group, backend)]``.
+    ``gemm`` also names a :func:`mlp_row_slices` that is not the default."""
     if arith_version not in ARITH_PARAMS:
         raise ValueError(f"unknown ARITH {arith_version!r}; expected one of {tuple(ARITH_PARAMS)}")
     if (group, backend) == ("kda_norm", "cuda"):
         return KDA_NORM_CUDA_PROFILES[ARITH_PARAMS[arith_version]["kda_norm_dw_tile_rows"]]
     if backend == "cuda" and ARITH_GEMM[arith_version] == "quack" and group in QUACK_PROFILES:
+        slices = mlp_row_slices({**_env(env), ARITH: arith_version})
+        if group == "gemm" and slices != MLP_ROW_SLICE_CHOICES[0]:
+            return f"{QUACK_PROFILES[group]}+mlp-row-k-slices{slices}"
         return QUACK_PROFILES[group]
     return PROFILES.get((group, backend))
 
@@ -279,6 +295,18 @@ def arith(env: Mapping[str, str] | None = None) -> str:
 def gemm_impl(env: Mapping[str, str] | None = None) -> str:
     """``det`` or ``quack``: the BF16 GEMM of this process's contract (:data:`ARITH_GEMM`)."""
     return ARITH_GEMM[arith(env)]
+
+
+def mlp_row_slices(env: Mapping[str, str] | None = None) -> int:
+    """Canonical K slices of an MLP ``down_proj`` in this process (:data:`MLP_ROW_SLICES`)."""
+    env = _env(env)
+    default = MLP_ROW_SLICE_CHOICES[0]
+    value = env.get(MLP_ROW_SLICES) or str(default)
+    if value not in map(str, MLP_ROW_SLICE_CHOICES):
+        raise ValueError(f"{MLP_ROW_SLICES}={value!r}; expected one of {MLP_ROW_SLICE_CHOICES}")
+    if int(value) != default and gemm_impl(env) != "quack":
+        raise ValueError(f"{MLP_ROW_SLICES}={value} needs {ARITH}=v5; {arith(env)} has no K slices")
+    return int(value)
 
 
 def backend_names(env: Mapping[str, str] | None = None) -> dict[str, object]:
@@ -347,6 +375,8 @@ __all__ = [
     "DEFAULT_ARITH",
     "FULL_GROUPS",
     "KDA_NORM_CUDA_PROFILES",
+    "MLP_ROW_SLICES",
+    "MLP_ROW_SLICE_CHOICES",
     "MODE",
     "MODES",
     "MULTIUPDATE_CONTROL",
@@ -365,6 +395,7 @@ __all__ = [
     "arith",
     "backend_env_var",
     "backend_names",
+    "mlp_row_slices",
     "mode",
     "readback_dir",
     "recorded",

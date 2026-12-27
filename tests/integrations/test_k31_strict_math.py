@@ -346,7 +346,7 @@ def test_sparse_attention_kernel_fails_visibly_on_bad_ids():
 
 
 @gpu
-@pytest.mark.parametrize("count", [2, 4, 8])
+@pytest.mark.parametrize("count", [2, 4, 8, 16, 32])
 def test_fixed_tree_kernel_has_the_reference_bits(count):
     """Over 24 binades (roundings, cancellations), odd sizes, and strided parts."""
     g = torch.Generator().manual_seed(27)

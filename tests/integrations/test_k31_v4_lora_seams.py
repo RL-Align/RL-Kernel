@@ -428,7 +428,13 @@ def test_trainer_hook_replaces_the_per_rank_order(env, monkeypatch, tp):
         def bind_host(self, host):
             self.host = host
 
-    module = types.SimpleNamespace(LoRAUnreducedRowLinear=LoRAUnreducedRowLinear)
+    class LoRALinear:
+        def bind_host(self, host):
+            pytest.fail("the KDA adapter has its own bind_host here")
+
+    module = types.SimpleNamespace(
+        LoRALinear=LoRALinear, LoRAUnreducedRowLinear=LoRAUnreducedRowLinear
+    )
     strict_full._hook_miles_lora(module)
     strict_full._hook_miles_lora(module)  # idempotent
 

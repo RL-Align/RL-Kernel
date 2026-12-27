@@ -31,10 +31,10 @@ function runs and counts a ``native`` visit, so a run shows which seams it reach
 LoRA: the dense adapters (Miles' native LoRA: ``F.linear`` down / up, ``torch.add(alpha=s)``)
 already run on the strict ``gemm`` / ``tp_reduce`` seams, except the KDA ``out_proj`` adapter,
 which joins its host before the TP reduce and is added per canonical K slice instead of per rank
-(:func:`_hook_miles_lora`: same bits at every TP size); the routed-expert adapters are applied
-inside the strict MoE block (:func:`_expert_lora`) in the same order. The SGLang seams follow
-each layer's order (``full_seams``). Known limits: single-adapter only, no LoRA dropout, CP > 1 is
-refused by the MLA block, and backward passes are autograd-correct but not strict.
+(:func:`_hook_unreduced_row_adapter`: same bits at every TP size); the routed-expert adapters are
+applied inside the strict MoE block (:func:`_expert_lora`) in the same order. The SGLang seams
+follow each layer's order (``full_seams``). Known limits: single-adapter only, no LoRA dropout,
+CP > 1 is refused by the MLA block, and backward passes are autograd-correct but not strict.
 """
 
 from __future__ import annotations
@@ -51,13 +51,23 @@ logger = logging.getLogger(__name__)
 
 TE_EXT = "megatron.core.extensions.transformer_engine"
 MEGATRON_MAPPINGS = "megatron.core.tensor_parallel.mappings"
+MEGATRON_MLP = "megatron.core.transformer.mlp"
 MEGATRON_MOE_LAYER = "megatron.core.transformer.moe.moe_layer"
 MEGATRON_LM_HEAD = "megatron.core.transformer.linear_cross_entropy"
 MILES_LORA_LINEAR = "miles.backends.megatron_utils.lora.native.modules.linear"
 
-TARGETS = (TE_EXT, MEGATRON_MAPPINGS, MEGATRON_MOE_LAYER, MEGATRON_LM_HEAD, MILES_LORA_LINEAR)
+TARGETS = (
+    TE_EXT,
+    MEGATRON_MAPPINGS,
+    MEGATRON_MLP,
+    MEGATRON_MOE_LAYER,
+    MEGATRON_LM_HEAD,
+    MILES_LORA_LINEAR,
+)
 
 _PATCHED = "_rlk_k31_native"
+#: on the ``linear_fc2`` of a Megatron ``MLP`` and on the ``A`` of its adapter
+_MLP_ROW = "_rlk_mlp_row"
 _F_LINEAR_NATIVE = torch.nn.functional.linear
 
 
@@ -147,7 +157,8 @@ def _strict_te_linear_forward(native: Callable[..., Any]) -> Callable[..., Any]:
                 x = copy_to_tensor_model_parallel_region(x, group=group)
         if mode != "row" and _k_sharded(weight) and sm.gemm_impl() == "quack":
             raise RuntimeError(f"strict Kimi-K3.1: K-sharded TELinear in parallel_mode {mode!r}")
-        y = sm.strict_linear(x, weight, slices=sm.row_slices(tp) if mode == "row" else 1)
+        mlp_row = mode == "row" and getattr(self, _MLP_ROW, False)
+        y = sm.strict_linear(x, weight, slices=sm.row_slices(tp, mlp_row) if mode == "row" else 1)
         if mode == "row" and tp > 1:
             if _active("tp_reduce"):
                 y = sm.tp_reduce_scatter(y, group) if sp else sm.tp_all_reduce(y, group)
@@ -161,7 +172,7 @@ def _strict_te_linear_forward(native: Callable[..., Any]) -> Callable[..., Any]:
                 _visit("tp_reduce", "TELinear.row", native=True)
         bias = getattr(self, "bias", None)
         use_bias = bool(getattr(self, "use_bias", False)) and bias is not None and bias.numel()
-        _visit("gemm", f"TELinear.{mode or 'duplicated'}")
+        _visit("gemm", f"TELinear.{mode or 'duplicated'}{'.mlp' if mlp_row else ''}")
         if getattr(self, "te_return_bias", False):
             return y, (bias if use_bias else None)
         if use_bias:
@@ -202,7 +213,8 @@ def _f_linear_slices(weight: torch.Tensor) -> int:
         return 1
     from megatron.core import parallel_state
 
-    return sm.row_slices(int(parallel_state.get_tensor_model_parallel_world_size()))
+    tp = int(parallel_state.get_tensor_model_parallel_world_size())
+    return sm.row_slices(tp, getattr(weight, _MLP_ROW, False))
 
 
 def _strict_f_linear(input: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None):
@@ -213,7 +225,7 @@ def _strict_f_linear(input: torch.Tensor, weight: torch.Tensor, bias: torch.Tens
         and weight.dim() == 2
         and _active("gemm")
     ):
-        _visit("gemm", "F.linear")
+        _visit("gemm", "F.linear.mlp_row_A" if getattr(weight, _MLP_ROW, False) else "F.linear")
         return sm.strict_linear(input, weight, bias, _f_linear_slices(weight))
     return _F_LINEAR_NATIVE(input, weight, bias)
 
@@ -619,16 +631,60 @@ def _hook_lm_head(module: Any) -> None:
     cls.forward = forward
 
 
-# ------------------------------------------------------------------ gemm: KDA out_proj LoRA
+# ------------------------------------------------------------------ gemm: MLP rows, row LoRA
+
+
+def _hook_mlp(module: Any) -> None:
+    """Mark the ``linear_fc2`` of every ``MLP`` (dense MLP, shared experts): its K slices are
+    :func:`strict_math.mlp_row_slices`. The routed experts are grouped linears, not an ``MLP``."""
+    cls = module.MLP
+    native = cls.__init__
+    if hasattr(native, _PATCHED):
+        return
+
+    @functools.wraps(native)
+    def __init__(self, *args, **kwargs):
+        native(self, *args, **kwargs)
+        setattr(self.linear_fc2, _MLP_ROW, True)
+
+    setattr(__init__, _PATCHED, native)
+    cls.__init__ = __init__
+
+
+def _hook_mlp_row_adapter(module: Any) -> None:
+    """The ``A`` of an MLP row's adapter runs through ``F.linear``, which sees the weight only: mark
+    the weight when Miles binds the adapter to its host."""
+    cls = module.LoRALinear
+    native = cls.bind_host
+    if hasattr(vars(cls).get("bind_host"), _PATCHED):
+        return
+
+    @functools.wraps(native)
+    def bind_host(self, host):
+        native(self, host)
+        if getattr(host, _MLP_ROW, False):
+            a = getattr(self, f"{self.param_prefix}_A")
+            if not _k_sharded(a):
+                raise RuntimeError("strict Kimi-K3.1 LoRA: an MLP row's A is not marked as sharded")
+            setattr(a, _MLP_ROW, True)
+
+    setattr(bind_host, _PATCHED, native)
+    cls.bind_host = bind_host
 
 
 def _hook_miles_lora(module: Any) -> None:
+    _hook_mlp_row_adapter(module)
+    _hook_unreduced_row_adapter(module)
+
+
+def _hook_unreduced_row_adapter(module: Any) -> None:
     """``LoRAUnreducedRowLinear`` (KDA ``out_proj``) rounds ``base + delta`` once per TP rank, so
     its bits follow the TP size. Miles calls ``bind_host`` right after it made the adapter part of
     the host's forward: wrap that forward with the TP-independent order."""
     cls = module.LoRAUnreducedRowLinear
     native_bind = cls.bind_host
-    if hasattr(native_bind, _PATCHED):
+    # its own method only: an inherited, already hooked LoRALinear.bind_host is not this hook
+    if hasattr(vars(cls).get("bind_host"), _PATCHED):
         return
 
     @functools.wraps(native_bind)
@@ -671,6 +727,7 @@ def _hook_miles_lora(module: Any) -> None:
 HOOKS: dict[str, Callable[[Any], None]] = {
     TE_EXT: _hook_te,
     MEGATRON_MAPPINGS: _hook_mappings,
+    MEGATRON_MLP: _hook_mlp,
     MEGATRON_MOE_LAYER: _hook_moe_layer,
     MEGATRON_LM_HEAD: _hook_lm_head,
     MILES_LORA_LINEAR: _hook_miles_lora,

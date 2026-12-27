@@ -124,7 +124,8 @@ def _row_slices(layer: Any) -> int:
     if sm.gemm_impl() != "quack" or not hasattr(layer, "input_is_parallel"):
         return 1
     group = _row_host_group(layer)
-    return sm.row_slices(1 if group is None else group.world_size)
+    world = 1 if group is None else group.world_size
+    return sm.row_slices(world, mlp=getattr(layer, "_rlk_mlp_row", False))
 
 
 def _install_gemm() -> None:
@@ -251,6 +252,7 @@ ROW_PER_RANK = "per_rank"
 
 
 def mark_row_lora_modes(model: torch.nn.Module) -> int:
+    """Mark every row host with its adapter order, and the MLP ones for :func:`_row_slices`."""
     from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention, KimiK3MLAAttention, KimiK3MLP
 
     n = 0
@@ -264,7 +266,9 @@ def mark_row_lora_modes(model: torch.nn.Module) -> int:
         else:
             continue
         if target is not None:
-            getattr(target, "base_layer", target)._rlk_row_mode = mode
+            host = getattr(target, "base_layer", target)
+            host._rlk_row_mode = mode
+            host._rlk_mlp_row = isinstance(module, KimiK3MLP)
             n += 1
     return n
 

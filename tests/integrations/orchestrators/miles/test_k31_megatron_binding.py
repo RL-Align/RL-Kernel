@@ -664,7 +664,7 @@ def test_readback_gate(tmp_path):
 def test_readback_files_round_trip(tmp_path):
     rb = _rb(tmp_path)
     for op in env.OP_GROUPS:
-        rb.visit(op, env.ARITH_BACKENDS[env.DEFAULT_ARITH][op])
+        rb.visit(op, env.ARITH_BACKENDS[env.DEFAULT_ARITH][op], f"{op}-id")
     path = rb.flush()
     assert path is not None and path.name.startswith("trainer-r")
     other = readback.Readback(
@@ -675,6 +675,7 @@ def test_readback_files_round_trip(tmp_path):
     assert {r["side"] for r in records} == {"trainer", "rollout"}
     summary = readback.summarize(readback.load(tmp_path, side="trainer"))
     assert summary["processes"] == 1 and summary["fallback_free"]
+    assert summary["ops"]["gemm"]["profiles"] == ["gemm-id"]
     assert not readback.summarize(records)["fallback_free"]
     json.dumps(summary)
 

@@ -58,7 +58,7 @@ K_TREE_LEAF = 32
 DET_GEMM_TMA_MAX_K = K_TREE_LEAF * (1 << 10)
 #: output columns per tile of the same kernel (its scalar fallback has other bits)
 DET_GEMM_COL_TILE = 64
-#: finest TP the canonical K chunking supports
+#: finest TP the canonical K chunking supports (MLP rows under quack: :func:`mlp_row_slices`)
 CANONICAL_TP = 8
 FP8_MAX = 448.0
 #: K3.1 SiTU-GLU constants (``activation_situ_beta`` / ``activation_situ_linear_beta``)
@@ -116,8 +116,10 @@ def tree_sum(x: Tensor, dim: int) -> Tensor:
 
 
 def fixed_tree(parts: Sequence[Tensor]) -> Tensor:
-    """:func:`fixed_tree_reference`, in one CUDA kernel for 2, 4 or 8 BF16 parts on a GPU."""
-    if len(parts) in (2, 4, 8) and all(p.is_cuda and p.dtype == torch.bfloat16 for p in parts):
+    """:func:`fixed_tree_reference`, in one CUDA kernel for 2 to 32 BF16 parts on a GPU."""
+    if len(parts) in (2, 4, 8, 16, 32) and all(
+        p.is_cuda and p.dtype == torch.bfloat16 for p in parts
+    ):
         from rl_engine.backends.extension import _C
 
         return _C.k31_fixed_tree(list(parts))
@@ -148,18 +150,33 @@ def gemm_impl() -> str:
     return env.gemm_impl()
 
 
-def k_slices(world: int) -> int:
-    """Canonical K slices one rank holds of a GEMM whose K is sharded over ``world`` ranks (1: this
-    rank has the whole K)."""
-    if world < 1 or CANONICAL_TP % world:
-        raise ValueError(f"TP {world} does not divide the canonical {CANONICAL_TP} K slices")
-    return CANONICAL_TP // world
+@functools.lru_cache(maxsize=None)
+def mlp_row_slices() -> int:
+    """Canonical K slices of an MLP ``down_proj`` (dense MLP, shared experts) under quack: the only
+    row-parallel GEMMs SGLang shards over its whole TP group, which may be larger than 8."""
+    from rl_engine.integrations.common import kimi_k31_strict_env as env
+
+    return env.mlp_row_slices()
 
 
-def row_slices(world: int) -> int:
+def k_slices(world: int, total: int = CANONICAL_TP) -> int:
+    """Canonical K slices, of ``total``, one rank holds of a GEMM whose K is sharded over ``world``
+    ranks (1: this rank has the whole K)."""
+    if world < 1 or total % world:
+        raise ValueError(
+            f"TP {world} does not divide the canonical {total} K slices"
+            " (for an MLP down_proj, see RL_KERNEL_KIMI_K31_MLP_ROW_SLICES)"
+        )
+    return total // world
+
+
+def row_slices(world: int, mlp: bool = False) -> int:
     """``slices`` of a row-parallel GEMM over ``world`` ranks for the functions below: its canonical
-    K slices under quack (:func:`quack_linear`), 1 under det_gemm, whose K shards are subtrees."""
-    return k_slices(world) if gemm_impl() == "quack" else 1
+    K slices under quack (:func:`quack_linear`), 1 under det_gemm, whose K shards are subtrees.
+    ``mlp``: the GEMM is an MLP ``down_proj`` or its adapter's ``A`` (:func:`mlp_row_slices`)."""
+    if gemm_impl() != "quack":
+        return 1
+    return k_slices(world, mlp_row_slices() if mlp else CANONICAL_TP)
 
 
 def canonical_k_chunks(k: int) -> int:
@@ -281,9 +298,10 @@ def quack_linear(x: Tensor, w: Tensor, slices: int = 1) -> Tensor:
     Each element depends only on its row of ``x``, its row of ``w`` and K: not on which rows or
     columns share the call. Unlike the det_gemm K-tree, a K shard is *not* a subtree of the full
     GEMM, so TP independence is part of the call: a row-parallel GEMM is defined as
-    :data:`CANONICAL_TP` equal K slices, each rounded to BF16, added with :func:`fixed_tree`. A
-    rank holding ``slices`` of them returns their subtree and the TP reduction continues it, so
-    TP 1 / 2 / 4 / 8 give the same bits and TP 8 is one plain call per rank. ``slices=1`` is a
+    :data:`CANONICAL_TP` equal K slices (an MLP ``down_proj``: :func:`mlp_row_slices`), each
+    rounded to BF16, added with :func:`fixed_tree`. A rank holding ``slices`` of them returns their
+    subtree and the TP reduction continues it, so every TP size that divides the slices gives the
+    same bits, and a TP equal to them is one plain call per rank. ``slices=1`` is a
     GEMM with the whole K on the rank (replicated or column-parallel), or one slice."""
     n = w.shape[0]
     if x.shape[0] == 0:
@@ -1534,6 +1552,7 @@ __all__ = [
     "quack_linear",
     "require_gemm",
     "row_slices",
+    "mlp_row_slices",
     "require_tile_gemm",
     "GEMM_PROFILE",
     "INDEXER_PROFILE",
