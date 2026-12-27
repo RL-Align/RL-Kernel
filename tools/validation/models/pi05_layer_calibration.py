@@ -127,7 +127,7 @@ def attention_parts(attention: torch.nn.MultiheadAttention, x: torch.Tensor) -> 
 
 
 def run_input(model: rl.Pi0RL, inputs: Tensors) -> Tensors:
-    """Every boundary in the order of the calls, the gradients, the velocity and the value."""
+    """Every boundary, the gradients, the velocity and the value."""
     found: Tensors = {}
     calls: Counter = Counter()
 
