@@ -1,0 +1,318 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Vidu S3 training replay provider (RFC #1015 row 41, ``training_replay_provider``).
+
+The training-side forward for windowed replay, bound to the strict profile and the LoRA adapter
+contract. It owns **no loss**: it returns the window velocities (with autograd history) together
+with what a trainer needs to build any loss on them (chunk, step, ``t``, ``next_t``), and it
+runs ``backward`` on a scalar the caller supplies. DMD, perceptual and reward terms stay outside.
+
+* **Strict only.** The provider refuses a performance profile, an attention backend, GEMM, MoE or
+  collective outside the ``strict_bf16`` allow-list (:mod:`rl_engine.models.vidu_s3.profile`) and
+  a quantized or mislabelled checkpoint, before any forward runs.
+* **Detached prefix.** A window ``[a, b]`` rebuilds the KV of chunks ``< a`` from the trace's
+  committed latents under ``no_grad`` and commits every chunk with a detached KV
+  (:func:`rl_engine.models.vidu_s3.streaming.replay`), so gradients reach the adapter only
+  through the window's own forwards. The output counts the adapter calls made with and without
+  autograd (``grad_calls`` / ``nograd_calls``): the first depends on the window length only, never
+  on how long the prefix is.
+* **One arithmetic for both sides.** Rollout and replay both run the same eager blocks; when an
+  adapter is bound, every dense target runs the contract arithmetic
+  ``y = bf16(x W^T + s ((x A^T) B^T))`` (:func:`rl_engine.models.vidu_s3.lora.lora_linear`), the
+  base weights stay frozen, and the adapter ``A`` / ``B`` tensors are the only trainable leaves.
+* **Fail closed.** The adapter is validated against the checkpoint key set; every target must be
+  hit by a forward (a target no call site reaches is an error, not a silent skip); a LoRA target
+  called with a bias, a different dtype or a requires-grad base weight raises; per-expert targets
+  are refused here (row 20's grouped GEMM carries them).
+
+Binding works through ``torch.nn.functional.linear``: the golden blocks call it at every dense
+site, so a context manager that maps the identity of each frozen target weight to its adapter
+pair covers them without touching the block code. The context is process-wide and not
+thread-safe; the provider holds it only around a rollout or replay call.
+
+Nothing here reads or stores weights.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+from rl_engine.models.vidu_s3 import profile as P
+from rl_engine.models.vidu_s3 import streaming as S
+from rl_engine.models.vidu_s3.lora import (
+    Adapter,
+    AdapterError,
+    lora_linear,
+    lora_targets,
+    validate_adapter,
+)
+from rl_engine.reference.vidu_s3.block import GOLDEN, Kernels
+
+LinearFn = Callable[[Tensor, Tensor, Tensor, Tensor, float], Tensor]
+
+
+class ProviderError(ValueError):
+    """The provider was asked for something outside the strict replay contract."""
+
+
+@dataclass(frozen=True)
+class StepRecord:
+    """One window evaluation: what a trainer needs to attach a loss to ``velocity``."""
+
+    chunk: int
+    step: int
+    t: float
+    next_t: float
+    velocity: Tensor  # keeps its autograd history back to the adapter
+
+
+@dataclass
+class WindowOutput:
+    window: tuple[int, int]
+    records: list[StepRecord]
+    ledger: Any  # streaming ledger of the replay (kept only with keep=True)
+    adapter_version: int | None
+    trace_version: int | None  # adapter version the rollout trace was generated under
+    grad_calls: int  # adapter calls with autograd on (the window's forwards)
+    nograd_calls: int  # adapter calls with autograd off (prefix rebuild)
+    targets_hit: dict[str, int] = field(default_factory=dict)
+    condition_stats: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def on_policy(self) -> bool:
+        """The replay runs the adapter version that produced the trace (parity is expected)."""
+        return self.adapter_version == self.trace_version
+
+    def velocities(self) -> list[Tensor]:
+        return [r.velocity for r in self.records]
+
+
+class _Binding:
+    """``F.linear`` replacement that routes frozen target weights through the adapter."""
+
+    def __init__(self, routes: dict[int, tuple[str, Tensor, Tensor]], scale: float, fn: LinearFn):
+        self.routes, self.scale, self.fn = routes, scale, fn
+        self.hits: dict[str, int] = {}
+        self.grad_calls = self.nograd_calls = 0
+        self._orig = F.linear
+
+    def __call__(self, x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
+        route = self.routes.get(id(weight))
+        if route is None:
+            return self._orig(x, weight, bias)
+        key, a, b = route
+        if bias is not None:
+            raise ProviderError(f"{key}: a LoRA target is called with a bias")
+        if x.dtype != weight.dtype:
+            raise ProviderError(f"{key}: input dtype {x.dtype} != weight dtype {weight.dtype}")
+        self.hits[key] = self.hits.get(key, 0) + 1
+        if torch.is_grad_enabled():
+            self.grad_calls += 1
+        else:
+            self.nograd_calls += 1
+        return self.fn(x, weight, a, b, self.scale)
+
+
+@contextlib.contextmanager
+def _patched_linear(binding: _Binding) -> Iterator[None]:
+    prev = F.linear
+    F.linear = binding  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        F.linear = prev  # type: ignore[assignment]
+
+
+def _default_linear(gemm: str) -> LinearFn:
+    def fn(x: Tensor, w: Tensor, a: Tensor, b: Tensor, scale: float) -> Tensor:
+        return lora_linear(x, w, a, b, scale, gemm)  # type: ignore[arg-type]
+
+    return fn
+
+
+class ReplayProvider:
+    """Rollout plus windowed training replay of one fixture under the strict profile.
+
+    ``adapter=None`` replays the base weights (``fx`` is then made trainable the old way, for
+    the row 14 parity gates); with an adapter the base is frozen and ``parameters()`` returns the
+    adapter's ``A`` / ``B`` tensors.
+    """
+
+    def __init__(
+        self,
+        fx: S.AvatarFixture,
+        inputs: Any,
+        *,
+        component: str,
+        profile: str | None = None,
+        adapter: Adapter | None = None,
+        kernels: Kernels = GOLDEN,
+        attention: Sequence[str] = ("eager",),
+        gemm: str = "tc",
+        linear_fn: LinearFn | None = None,
+    ):
+        sel = P.select_profile(component, profile)
+        if not sel.profile.strict:
+            raise ProviderError(f"{sel.profile.name}: replay training requires {P.STRICT}")
+        P.require(sel.profile, attention=attention)  # checkpoint/gemm/moe/collectives default bf16
+        if fx.cfg.variant != component:
+            raise ProviderError(f"fixture is {fx.cfg.variant!r}, component is {component!r}")
+        self.fx, self.inputs, self.kernels = fx, inputs, kernels
+        self.component, self.profile = component, sel.profile
+        self.adapter = adapter
+        self._fn = linear_fn or _default_linear(gemm)
+        self._by_key: dict[str, Tensor] = {}
+        self._trace_version: int | None = None
+        if adapter is not None:
+            self._check_adapter(adapter)
+        else:
+            self.fx = fx.trainable()
+
+    # ------------------------------------------------------------------------ adapter
+    def _check_adapter(self, adapter: Adapter) -> None:
+        try:
+            validate_adapter(self.fx.cfg, adapter)
+        except AdapterError as e:
+            raise ProviderError(f"adapter rejected: {e}") from e
+        want = lora_targets(self.fx.cfg, adapter.layers, adapter.spec.kinds)
+        if any(t.experts for t in want.values()):
+            raise ProviderError("per-expert LoRA is carried by the grouped GEMM (row 20), not here")
+        by_key: dict[str, Tensor] = {}
+        for pos, layer in enumerate(self.fx.layer_ids):
+            for name, w in self.fx.blocks[pos].items():
+                by_key[f"vidu_blocks.{layer}.{name}"] = w
+        missing = sorted(set(adapter.tensors) - set(by_key))
+        if missing:
+            raise ProviderError(f"fixture has no weight for adapter targets {missing[:3]}")
+        for key in adapter.tensors:
+            if by_key[key].requires_grad:
+                raise ProviderError(f"{key}: the base weight must be frozen under an adapter")
+        self._by_key = by_key
+
+    @property
+    def trace_version(self) -> int | None:
+        """Adapter version of the last :meth:`rollout` (``None`` before one ran)."""
+        return self._trace_version
+
+    def parameters(self) -> list[Tensor]:
+        """Trainable leaves: the adapter's tensors, or the base weights without an adapter."""
+        if self.adapter is not None:
+            return self.adapter.parameters()
+        return [t for w in self.fx.blocks for t in w.values() if t.requires_grad]
+
+    def _binding(self) -> _Binding | None:
+        if self.adapter is None:
+            return None
+        routes = {id(self._by_key[k]): (k, a, b) for k, (a, b) in self.adapter.tensors.items()}
+        return _Binding(routes, self.adapter.spec.scale, self._fn)
+
+    @contextlib.contextmanager
+    def _bound(self) -> Iterator[_Binding | None]:
+        binding = self._binding()
+        if binding is None:
+            yield None
+            return
+        with _patched_linear(binding):
+            yield binding
+
+    def _require_all_hit(self, binding: _Binding | None) -> dict[str, int]:
+        if binding is None:
+            return {}
+        unhit = sorted(set(self.adapter.tensors) - set(binding.hits))  # type: ignore[union-attr]
+        if unhit:
+            raise ProviderError(
+                f"{len(unhit)} adapter target(s) never ran, e.g. {unhit[:3]}: "
+                "a call site bypasses the binding"
+            )
+        return dict(binding.hits)
+
+    # ------------------------------------------------------------------------ rollout / replay
+    def rollout(self, *, label: str = "rollout", keep: bool = False) -> S.RolloutResult:
+        """No-grad generation under the current adapter version; ``trace`` feeds :meth:`forward`."""
+        with self._bound() as binding:
+            result = S.rollout(self.fx, self.inputs, kernels=self.kernels, label=label, keep=keep)
+        self._require_all_hit(binding)
+        self._trace_version = None if self.adapter is None else self.adapter.version
+        return result
+
+    def forward(
+        self,
+        trace: Sequence[S.ChunkTrace],
+        window: tuple[int, int],
+        *,
+        label: str = "replay",
+        keep: bool = False,
+        grad: bool = True,
+        trace_version: int | None = None,
+    ) -> WindowOutput:
+        """Replay body chunks ``[a, b]`` with a detached prefix; velocities carry autograd."""
+        if trace_version is None:
+            trace_version = self._trace_version
+        with self._bound() as binding:
+            rp = S.replay(
+                self.fx,
+                self.inputs,
+                trace,
+                window,
+                kernels=self.kernels,
+                label=label,
+                keep=keep,
+                grad=grad,
+            )
+        hits = self._require_all_hit(binding)
+        grad_calls = binding.grad_calls if binding else 0
+        nograd_calls = binding.nograd_calls if binding else 0
+        a, b = window
+        ts = self.fx.cfg.numerics.timesteps
+        order = [(c, s) for c in range(a, b + 1) for s in range(len(ts) - 1, 0, -1)]
+        if len(order) != len(rp.velocities):
+            raise ProviderError(
+                f"{len(rp.velocities)} velocities for {len(order)} window evaluations"
+            )
+        records = [
+            StepRecord(c, s, float(ts[s]), float(ts[s - 1]), v)
+            for (c, s), v in zip(order, rp.velocities)
+        ]
+        return WindowOutput(
+            (a, b),
+            records,
+            rp.ledger,
+            None if self.adapter is None else self.adapter.version,
+            trace_version,
+            grad_calls,
+            nograd_calls,
+            hits,
+            getattr(rp, "condition_stats", {}),
+        )
+
+    def backward(self, loss: Tensor) -> dict[str, Tensor | None]:
+        """Backpropagate a caller-supplied scalar; returns the gradient of every trainable leaf."""
+        if loss.ndim != 0 or not loss.requires_grad:
+            raise ProviderError("loss must be a scalar tensor with autograd history")
+        if not torch.isfinite(loss.detach()):
+            raise ProviderError("loss is not finite")
+        loss.backward()
+        params = self.parameters()
+        names = (
+            [f"{k}.{n}" for k in self.adapter.tensors for n in ("A", "B")]
+            if self.adapter is not None
+            else [str(i) for i in range(len(params))]
+        )
+        return dict(zip(names, (p.grad for p in params)))
+
+
+def unreached(grads: dict[str, Tensor | None]) -> list[str]:
+    """Adapter tensors the loss does not reach (no gradient at all).
+
+    A target that ran but has no path to the loss is not an error: the last block's audio
+    outputs never feed the video velocity, and on Pro the caption stream is a condition cached
+    before the window. Callers should know the set, so it is listed instead of zero-filled.
+    """
+    return sorted(k for k, g in grads.items() if g is None)
