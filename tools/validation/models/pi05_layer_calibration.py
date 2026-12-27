@@ -15,7 +15,6 @@ from functools import partial
 from pathlib import Path
 from statistics import median
 from typing import Any
-from unittest.mock import patch
 
 import torch
 from omegaconf import DictConfig
@@ -139,7 +138,7 @@ def run_input(model: rl.Pi0RL, inputs: Tensors) -> Tensors:
         calls[operator] += 1
         return value
 
-    with tap_rlinf(model, store), patch.object(torch.backends.mha, "_is_fastpath_enabled", True):
+    with tap_rlinf(model, store):
         for tower in TOWERS:
             found |= run_block(model, tower, inputs)
     rows, step = input_rows(int(inputs["index"])), int(inputs["step"])
