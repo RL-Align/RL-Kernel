@@ -10,7 +10,7 @@ torch 2.14.0.
 `ROOT` is the snapshot of row 01, `RLINF` a checkout of [RLinf](https://github.com/RLinf/RLinf)
 `926e01daf04e814e632f98371f7f79a9f84811e2` that is also on `PYTHONPATH`, `FOLDER` a new directory.
 The runs used vLLM-Omni `99214dfcfe1a280762f4753ac4cfaa8d80b43e79`, vLLM 0.36.0 and transformers
-5.25.1. The run takes 52 minutes and a card of its own.
+5.25.1. The first command takes 52 minutes and a card of its own, the other three 4 minutes.
 
 ```bash
 python -m tools.validation.models.pi05_native_runs ROOT RLINF FOLDER
@@ -19,9 +19,9 @@ python -m tools.validation.models.pi05_layer_calibration run ROOT RLINF FOLDER
 python -m tools.validation.models.pi05_layer_calibration time ROOT RLINF FOLDER
 ```
 
-On another GPU model, take `*-inputs.safetensors` from
-[the dataset](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/tree/d8f96783c57862cc20bc48020925e74822ab968f) and
-repeat only `run`. It writes `limits.json` for that GPU.
+On another GPU model, take `*-inputs.safetensors` from [the
+dataset](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/tree/78d99ab41256460f0abd060e8473d200a8559f89)
+and repeat only `run`. It writes `limits.json` for that GPU.
 
 The complete
 [record](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/blob/78d99ab41256460f0abd060e8473d200a8559f89/native_runs.json)
@@ -141,17 +141,18 @@ the ratio of medians within one job. Peak memory includes the weights.
 | vLLM-Omni, FP32 | 214 ms, 2.02 ×, 13.8 GiB | 10,532 ms, 4.30 ×, 30.3 GiB |  |  |
 | vLLM-Omni, BF16 | 105 ms, 0.99 ×, 7.9 GiB | 3,886 ms, 1.59 ×, 16.6 GiB |  |  |
 
-The calibration times one layer of each tower alone, for one input of two samples: 0.22 ms for vision
-and 3.1 ms for the prefix, forward only, and 5.2 to 8.3 ms for the expert, forward and backward. The
-time of the expert changes between processes, so time a strict layer in the same process as the native
-one.
+The calibration times one layer of each tower alone, for one input of two samples: 0.22 ms for
+vision and 3.1 ms for the prefix, forward only, and 5.2 to 8.3 ms for the expert, forward and
+backward. The time of the expert changes between processes, so time a strict layer in the same
+process as the native one.
 
 ## Limits
 
-The [limits](pi05-limits-l40s.json) are 2 × the largest difference between RLinf in its own precision
-and the same code in FP32, over six recorded inputs of vision layer 13 and of layer 9 of the prefix and
-the expert. The inputs hold all ten cases, and each step twice as the stochastic one. Each entry has the
-relative L2 limit, then the limit for the largest error over the RMS of the reference.
+The [limits](pi05-limits-l40s.json) are 2 × the largest difference between RLinf in its own
+precision and the same code in FP32, over six recorded inputs of vision layer 13 and of layer 9 of
+the prefix and the expert. The inputs hold all ten cases, and each step twice as the stochastic one.
+Each entry has the relative L2 limit, then the limit for the largest error over the RMS of the
+reference.
 
 | Tensors | Relative L2 limits |
 | --- | ---: |
@@ -160,6 +161,8 @@ relative L2 limit, then the limit for the largest error over the RMS of the refe
 | Velocity | 0.0159 |
 | Value | 0.0138 |
 
-FP32 runs with the rounded weight values of RLinf's loader and without TF32. The layers start from the
-same recorded inputs in both runs, and the gradients from that of RLinf's loss at the output of the
-expert, the only tower that the recipe trains. None of the limits is invalid.
+FP32 runs with the rounded weight values of RLinf's loader and without TF32. The layers start from
+the same recorded inputs in both runs, and the gradients from that of RLinf's loss at the output of
+the expert, the only tower that the recipe trains. None of the limits is invalid. A layer or
+velocity above its limit still passes if, in both measures, its largest distance to the FP32 run is
+at most 1.1 times that of RLinf.
