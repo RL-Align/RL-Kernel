@@ -362,3 +362,155 @@ def test_large_batch_bitwise_invariance_across_splitk_chunk_boundary(large_m: in
 
         assert torch.equal(_bits(ys.detach()), _bits(yb[:n_probe].detach()))
         assert torch.equal(_bits(xs.grad), _bits(xb.grad[:n_probe]))
+
+
+def test_live_row03_official_pre_and_post_adapters_fwd_and_bwd() -> None:
+    """Compare FP32 pre/post adapters against published Row 03 (rev 1b863543) fixtures."""
+    import json
+    import os
+    from pathlib import Path
+
+    fixtures_env = os.environ.get("MAGI2_ROW03_FIXTURES_DIR")
+    if not fixtures_env:
+        pytest.skip("set MAGI2_ROW03_FIXTURES_DIR to run live row 03 official check")
+    _require_cuda()
+
+    root = Path(fixtures_env)
+    needed = (
+        root / "manifest.json",
+        root / "weights/layer_0_2_and_adapters.pt",
+        root / "requests/seed17.pt",
+        root / "raw/released_bf16/run1/seed17/rank_0000/taps/pre_adapter/call_0000.pt",
+        root / "raw/released_bf16/run1/seed17/rank_0000/taps/post_adapter/call_0000.pt",
+        root / "grads/released_bf16/seed17/positive.pt",
+        root / "grads/output_grads/pre_adapter/shape_be5779883164a1d1.pt",
+        root / "grads/output_grads/post_adapter/shape_b9a4ec1d238abec1.pt",
+    )
+    if not all(p.is_file() for p in needed):
+        pytest.skip("required row 03 adapter fixture files missing")
+
+    manifest = json.loads(needed[0].read_text(encoding="utf-8"))
+    req_meta = next(r for r in manifest["requests"] if int(r["seed"]) == 17)
+    post_lim = manifest["limits"]["post_adapter.output"]
+    w = torch.load(needed[1], map_location="cpu", weights_only=True)["tensors"]
+    req = torch.load(needed[2], map_location="cpu", weights_only=True)["tensors"]
+    pre_tap = torch.load(needed[3], map_location="cpu", weights_only=True)["tensors"]
+    post_tap = torch.load(needed[4], map_location="cpu", weights_only=True)["tensors"]
+    gp = torch.load(needed[5], map_location="cpu", weights_only=True)["tensors"]
+    og_pre = torch.load(needed[6], map_location="cpu", weights_only=True)["tensors"][
+        "pre_adapter.output_grad"
+    ]
+    og_post = torch.load(needed[7], map_location="cpu", weights_only=True)["tensors"][
+        "post_adapter.output_grad"
+    ]
+
+    pos_len = int(req["cu_seqlens"][1].item())
+    mod_pos = req["modality_mapping"][:pos_len].long().cuda()
+    ts_val = float(req_meta["timestep"]) / 1000.0
+    ts_pos = torch.where(mod_pos == MODALITY_TEXT, 0.0, ts_val)
+
+    # Verify the 64-ch sinusoidal embedding matches Row 03 time_token_sequence.
+    # (999.0/1000.0 * 1000.0 differs by ~6e-5 in sin(999.0) due to FP32 arg reduction.)
+    emb_pos = sinusoidal_embedding_1d_fp32(TIME_CHANNEL_DIM, ts_pos)
+    torch.testing.assert_close(emb_pos, req["time_token_sequence"][:pos_len].cuda(), **WS1_RED_FP32)
+
+    # --- PreAdapter (positive branch) ---
+    x_pre = pre_tap["input.0"][:pos_len].cuda().detach()
+    y_pre_ref = pre_tap["output.0"][:pos_len].cuda()
+    vw = w["pre_adapter.video_embedder.weight"].cuda().detach().clone().requires_grad_(True)
+    vb = w["pre_adapter.video_embedder.bias"].cuda().detach().clone().requires_grad_(True)
+    aw = w["pre_adapter.audio_embedder.weight"].cuda().detach().clone().requires_grad_(True)
+    ab = w["pre_adapter.audio_embedder.bias"].cuda().detach().clone().requires_grad_(True)
+    tw = w["pre_adapter.text_embedder.weight"].cuda().detach().clone().requires_grad_(True)
+    tb = w["pre_adapter.text_embedder.bias"].cuda().detach().clone().requires_grad_(True)
+
+    # Raw hook mode (overwrite_time_channels=False) matches forward AND all 6 grads.
+    y_pre_raw = adapters.magi2_pre_adapter(
+        x_pre,
+        mod_pos,
+        ts_pos,
+        vw,
+        vb,
+        aw,
+        ab,
+        tw,
+        tb,
+        overwrite_time_channels=False,
+    )
+    diff_pre = y_pre_raw - y_pre_ref
+    rel_pre = (diff_pre.norm() / y_pre_ref.norm()).item()
+    max_pre = diff_pre.abs().max().item() / y_pre_ref.pow(2).mean().sqrt().item()
+    print(f"[row03 pre_adapter raw fwd] rel_l2={rel_pre:.6e} max/rms={max_pre:.6e}")
+    torch.testing.assert_close(y_pre_raw.detach(), y_pre_ref, **WS1_RED_FP32)
+
+    y_pre_raw.backward(og_pre.cuda())
+    for name, got_g in (
+        ("pre_adapter.video_embedder.weight.grad", vw.grad),
+        ("pre_adapter.video_embedder.bias.grad", vb.grad),
+        ("pre_adapter.audio_embedder.weight.grad", aw.grad),
+        ("pre_adapter.audio_embedder.bias.grad", ab.grad),
+        ("pre_adapter.text_embedder.weight.grad", tw.grad),
+        ("pre_adapter.text_embedder.bias.grad", tb.grad),
+    ):
+        ref_g = gp[name].cuda()
+        d = got_g - ref_g
+        r_rms = ref_g.pow(2).mean().sqrt().item()
+        rl2 = (d.norm() / ref_g.norm()).item()
+        m_r = d.abs().max().item() / r_rms
+        print(f"[row03 {name}] rel_l2={rl2:.6e} max/rms={m_r:.6e}")
+        assert rl2 <= 1.0e-4
+        assert m_r <= 1.0e-3
+
+    # Default overwrite mode matches time_token_sequence on [:64] and tap on [64:].
+    y_pre_ow = adapters.magi2_pre_adapter(
+        x_pre,
+        mod_pos,
+        ts_pos,
+        vw.detach(),
+        vb.detach(),
+        aw.detach(),
+        ab.detach(),
+        tw.detach(),
+        tb.detach(),
+        overwrite_time_channels=True,
+    )
+    torch.testing.assert_close(
+        y_pre_ow[:, :TIME_CHANNEL_DIM],
+        req["time_token_sequence"][:pos_len].cuda(),
+        **WS1_RED_FP32,
+    )
+    torch.testing.assert_close(
+        y_pre_ow[:, TIME_CHANNEL_DIM:], y_pre_ref[:, TIME_CHANNEL_DIM:], **WS1_RED_FP32
+    )
+
+    # --- PostAdapter (positive branch) ---
+    x_post = post_tap["input.0"][:pos_len].float().cuda()
+    y_post_ref = post_tap["output"][:pos_len].cuda()
+    vnw = w["post_adapter.final_norm_video.weight"].cuda().detach().clone().requires_grad_(True)
+    vow = w["post_adapter.final_linear_video.weight"].cuda().detach().clone().requires_grad_(True)
+    anw = w["post_adapter.final_norm_audio.weight"].cuda().detach().clone().requires_grad_(True)
+    aow = w["post_adapter.final_linear_audio.weight"].cuda().detach().clone().requires_grad_(True)
+    y_post = adapters.magi2_post_adapter(x_post, mod_pos, vnw, vow, anw, aow)
+    diff_post = y_post.detach() - y_post_ref
+    rel_post = (diff_post.norm() / y_post_ref.norm()).item()
+    max_post = diff_post.abs().max().item() / y_post_ref.pow(2).mean().sqrt().item()
+    print(f"[row03 post_adapter fwd] rel_l2={rel_post:.6e} max/rms={max_post:.6e}")
+    assert rel_post <= post_lim["rel_l2_limit"]
+    assert max_post <= post_lim["max_abs_over_ref_rms_limit"]
+    torch.testing.assert_close(y_post.detach(), y_post_ref, **WS1_RED_FP32)
+
+    y_post.backward(og_post.cuda())
+    for name, got_g in (
+        ("post_adapter.final_norm_video.weight.grad", vnw.grad),
+        ("post_adapter.final_linear_video.weight.grad", vow.grad),
+        ("post_adapter.final_norm_audio.weight.grad", anw.grad),
+        ("post_adapter.final_linear_audio.weight.grad", aow.grad),
+    ):
+        ref_g = gp[name].cuda()
+        d = got_g - ref_g
+        r_rms = ref_g.pow(2).mean().sqrt().item()
+        rl2 = (d.norm() / ref_g.norm()).item()
+        m_r = d.abs().max().item() / r_rms
+        print(f"[row03 {name}] rel_l2={rl2:.6e} max/rms={m_r:.6e}")
+        assert rl2 <= 1.0e-4
+        assert m_r <= 5.0e-3

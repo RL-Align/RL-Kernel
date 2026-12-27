@@ -196,8 +196,9 @@ def magi2_pre_adapter_reference_fp32(
     *,
     time_channel_dim: int = TIME_CHANNEL_DIM,
     check_text_zero_timestep: bool = True,
+    overwrite_time_channels: bool = True,
 ) -> torch.Tensor:
-    """Pure FP32 (no-TF32) reference matching SandAI ``PreAdapter`` + timestep overwrite."""
+    """Pure FP32 (no-TF32) reference matching SandAI ``PreAdapter`` (+ optional time overwrite)."""
     t_len, adapter_dim, video_c, audio_c, text_c = validate_pre_adapter_inputs(
         x,
         modality_ids,
@@ -225,6 +226,8 @@ def magi2_pre_adapter_reference_fp32(
             if idx.numel() > 0:
                 proj = F.linear(x.index_select(0, idx)[:, :c_in], w, b)
                 out = out.index_copy(0, idx, proj)
+        if not overwrite_time_channels:
+            return out
         time_emb = sinusoidal_embedding_1d_fp32(time_channel_dim, timesteps)
         return torch.cat([time_emb, out[:, time_channel_dim:]], dim=-1)
     finally:

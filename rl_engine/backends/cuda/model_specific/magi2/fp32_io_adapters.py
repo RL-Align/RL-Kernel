@@ -9,9 +9,13 @@ Contract ``magi2-fp32-io-adapters-v1``:
   projections use fixed-order deterministic split-K reduction), deterministic
   2-stage parameter reductions).
 - ``magi2_pre_adapter`` projects video (48), text (5120), and audio (64) to
-  ``4 * 3072 = 12288`` mHC streams with bias, then overwrites the first 64
-  channels of every row with ``sinusoidal_embedding_1d(64, timestep)``
-  (text/reference-image rows require timestep ``0.0``).
+  ``4 * 3072 = 12288`` mHC streams with bias, then (when
+  ``overwrite_time_channels=True``, default) overwrites the first 64 channels
+  of every row with ``sinusoidal_embedding_1d(64, timestep)``
+  (text/reference-image rows require timestep ``0.0``). The row 03
+  ``pre_adapter`` hook captures the projection before the 64-channel overwrite,
+  so pass ``overwrite_time_channels=False`` when comparing directly against that
+  hook and its parameter gradients.
 - ``magi2_post_adapter`` applies FP32 ``MultiModalityRMSNorm`` (``weight + 1``)
   and no-bias FP32 linear projections for video (``-> 48``) and audio (``-> 64``).
 """
@@ -109,8 +113,9 @@ def magi2_pre_adapter(
     *,
     time_channel_dim: int = TIME_CHANNEL_DIM,
     check_text_zero_timestep: bool = True,
+    overwrite_time_channels: bool = True,
 ) -> torch.Tensor:
-    """Run strict FP32 MAGI-2 PreAdapter + first-``time_channel_dim`` timestep overwrite."""
+    """Run strict FP32 MAGI-2 PreAdapter (+ optional first-``time_channel_dim`` overwrite)."""
     t_len, adapter_dim, video_c, audio_c, text_c = validate_pre_adapter_inputs(
         x,
         modality_ids,
@@ -165,6 +170,8 @@ def magi2_pre_adapter(
                 off += cnt
             out_sorted = torch.cat(chunks, dim=0)
             out = torch.empty_like(out_sorted).index_copy(0, order, out_sorted)
+    if not overwrite_time_channels:
+        return out
     time_emb = sinusoidal_embedding_1d_fp32(time_channel_dim, timesteps)
     return torch.cat([time_emb, out[:, time_channel_dim:]], dim=-1)
 
