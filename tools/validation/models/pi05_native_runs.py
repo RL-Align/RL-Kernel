@@ -475,7 +475,7 @@ def compare_operators(models: Mapping[str, Any], step: int) -> dict[str, dict[st
         # The engine has no value head.
         if left := [x for x, queue in values.items() if queue and not x.startswith("value")]:
             raise RuntimeError(f"{name} did not run {left}")
-        result = {}
+        result: dict[str, list] = {}
         for operator, found in errors.items():
             looped = operator.startswith(("expert", "time", "action"))
             size = len(found) // (len(STEPS) if looped else 1)
