@@ -50,7 +50,7 @@ class ChunkKVCache:
         page_table: Tensor,
         *,
         frame_tokens: int,
-        adapter_version: str | None,
+        adapter_version: str,
     ) -> None:
         self.rule = rule
         self.storage = storage
@@ -58,7 +58,7 @@ class ChunkKVCache:
         self.frame_tokens = frame_tokens
         self.reset(adapter_version)
 
-    def reset(self, adapter_version: str | None) -> None:
+    def reset(self, adapter_version: str) -> None:
         """Forget all K/V, for a new stream or a new adapter."""
         self.adapter_version = adapter_version
         self._clean_frames = [0] * len(self.storage)

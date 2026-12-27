@@ -40,8 +40,8 @@ def kv_of(stream, block, frames):
     return stream[:, block, :, frames].flatten(2, 3).unbind()
 
 
-def digests(pair):
-    return [*map(digest, pair)]
+def digests(tensors):
+    return [digest(x).tolist() for x in tensors]
 
 
 def page_contents(cache, block, frames):
@@ -93,9 +93,9 @@ def test_rotated_storage(stream, device):
     rotated, unrotated = (cache.read(0, 12) for cache in caches)
     assert (rotated.rotated, unrotated.rotated) == (True, False)
     assert rotated.positions == unrotated.positions == tuple(range(12))
-    assert digest(rotated.keys) != digest(unrotated.keys)
-    assert digest(rotated.keys) == digest(rotation(unrotated.keys, 0))
-    assert digest(rotated.values) == digest(unrotated.values)
+    assert digests([rotated.keys]) != digests([unrotated.keys])
+    expected = rotation(unrotated.keys, 0), unrotated.values
+    assert digests([rotated.keys, rotated.values]) == digests(expected)
 
 
 @pytest.mark.parametrize("rule", [SELF_FORCING, TEMPACT])
@@ -126,7 +126,7 @@ def test_sealed_history(stream, device):
     assert entry.adapter_version == "lora-1"
     assert digests((entry.keys, entry.values)) == digests(chunk)
     assert not entry.keys.requires_grad and not entry.values.requires_grad
-    for adapter_version in ("lora-1", "lora-2", None):
+    for adapter_version in ("lora-1", "lora-2"):
         cache.reset(adapter_version)
         with pytest.raises(ValueError, match="had no timestep-0 pass"):
             cache.read(0, 3)
