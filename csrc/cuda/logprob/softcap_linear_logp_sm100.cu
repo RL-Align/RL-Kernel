@@ -163,7 +163,8 @@ template <Save kSave> struct SoftcapEpi {
     }
     if constexpr (kSave == Save::kProjection) it.template put_all<false>(&saved);
     if (kSave != Save::kSample && !it.warp_ok()) return;
-    const bool ok = it.row_ok(), exact = __any_sync(0xffffffffu, special);
+    // Rows past M are products of leftover shared memory: they must not pick the exact chain.
+    const bool ok = it.row_ok(), exact = __any_sync(0xffffffffu, ok && special);
     auto softcap = [&](int s) {
       if (!exact && base + s + kSub <= V)
         softcap_sub<true>(v + s, base + s, V, multiplier, cap, it.extra);

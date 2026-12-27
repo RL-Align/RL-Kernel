@@ -134,6 +134,20 @@ def test_non_finite_rows_match_and_stay_in_their_row():
     assert torch.equal(got.nan_to_num(7.0, 8.0, -8.0), ref.nan_to_num(7.0, 8.0, -8.0))
 
 
+def test_leftover_shared_memory_does_not_matter():
+    """Short batches leave tile rows unloaded: a previous NaN batch must not change a bit."""
+    h, w = _bf16(100, 6656, seed=7), _bf16(148 * 256, 6656, seed=8, scale=0.02)
+    nan = torch.full((64, 6656), float("nan"), device="cuda", dtype=torch.bfloat16)
+    ids = torch.randint(0, w.size(0), (100,), device="cuda")
+    for n in (1, 2, 9, 31, 33, 40, 65, 100):
+        got = []
+        for before in (h[:64], nan):
+            _sample(before, w, MULTS[0])
+            sample = _sample(h[:n], w, MULTS[0])
+            got.append((*sample, cuda_softcap.softcap_sampled_logp(sample, ids[:n])))
+        assert all(_same(a, b) for a, b in zip(*got, strict=True))
+
+
 def test_target_range_is_checked():
     sample = _sample(_bf16(3, 64), _bf16(500, 64), 1.0)
     for bad in (-1, 500, 2**32):
