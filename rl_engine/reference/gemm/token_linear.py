@@ -4,7 +4,6 @@
 """Token-linear reference adapted from @daii-0818's Wan operator (#1364)."""
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor
 
 
@@ -24,11 +23,10 @@ def validate_token_linear(x: Tensor, weight: Tensor, bias: Tensor | None) -> Non
             raise TypeError("bias must be bfloat16 or float32")
 
 
-@torch.autocast("cuda", enabled=False)
-def _cuda_mm(a: Tensor, b: Tensor) -> Tensor:
+def _fp32_mm(a: Tensor, b: Tensor) -> Tensor:
     """Scope IEEE math to each GEMM, including those run later by autograd."""
     matmul = torch.backends.cuda.matmul
-    if hasattr(matmul, "fp32_precision"):
+    if a.is_cuda and hasattr(matmul, "fp32_precision"):
         previous = matmul.fp32_precision
         try:
             matmul.fp32_precision = "ieee"
@@ -36,7 +34,7 @@ def _cuda_mm(a: Tensor, b: Tensor) -> Tensor:
         finally:
             matmul.fp32_precision = previous
 
-    # PyTorch < 2.9 exposes the full mode through the matmul precision API.
+    # CPU and older CUDA builds use the global matmul precision setting.
     mode = torch.get_float32_matmul_precision()
     try:
         torch.set_float32_matmul_precision("highest")
@@ -49,12 +47,13 @@ class _ReferenceProjection(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight):
         ctx.save_for_backward(x, weight)
-        return _cuda_mm(x, weight.t())
+        return _fp32_mm(x, weight.t())
 
     @staticmethod
     def backward(ctx, dy):
         x, weight = ctx.saved_tensors
-        return _cuda_mm(dy, weight), _cuda_mm(dy.flatten(0, -2).t(), x.flatten(0, -2))
+        with torch.autocast(dy.device.type, enabled=False):
+            return _fp32_mm(dy, weight), _fp32_mm(dy.flatten(0, -2).t(), x.flatten(0, -2))
 
 
 def token_linear_reference_fp32(x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
@@ -62,7 +61,7 @@ def token_linear_reference_fp32(x: Tensor, weight: Tensor, bias: Tensor | None =
     validate_token_linear(x, weight, bias)
     with torch.autocast(x.device.type, enabled=False):
         x, weight = x.float(), weight.float()
-        y = _ReferenceProjection.apply(x, weight) if x.is_cuda else F.linear(x, weight)
+        y = _ReferenceProjection.apply(x, weight)
         return y if bias is None else y + bias.float()
 
 
