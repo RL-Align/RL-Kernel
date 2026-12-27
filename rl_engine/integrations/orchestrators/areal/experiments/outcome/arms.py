@@ -9,7 +9,10 @@ says which launcher arm and numerics each one needs:
 
 - ``launcher_arm``: the prototype launcher's arm (``native`` or ``rlkernel``);
 - ``numerics``: native, strict or relaxed (the protocol's ``consistency_mode``);
-- ``native_fused_kernels``: the native arm's Megatron fused RoPE (strict replaces RoPE);
+- ``native_fused_kernels``: groups left native keep their fused kernels. This is Megatron's
+  fused RoPE, so it only acts where RoPE is native (strict, and relaxed with G1, replace it);
+- ``preset`` / ``groups``: what a relaxed arm enables. ``run_arm`` fills in the protocol's
+  preset; a group list is a deviation, for smoke runs;
 - ``requires``: what must exist before a launcher can run the arm.
 """
 
@@ -31,6 +34,8 @@ class Arm:
     numerics: str  # native | strict | relaxed
     native_fused_kernels: bool
     requires: tuple[str, ...] = ()
+    preset: str | None = None
+    groups: tuple[str, ...] | None = None
 
     @property
     def is_native(self) -> bool:
@@ -43,6 +48,8 @@ class Arm:
             "numerics": self.numerics,
             "native_fused_kernels": self.native_fused_kernels,
             "requires": list(self.requires),
+            "preset": self.preset,
+            "groups": None if self.groups is None else list(self.groups),
         }
 
 
@@ -54,14 +61,14 @@ ARMS: dict[str, Arm] = {
         "rlkernel",
         "strict",
         native_fused_kernels=False,
-        requires=("strict launcher (prototype rlkernel arm, later the task 4 adapter)",),
+        requires=("strict launcher (prototype rlkernel arm, or the adapter)",),
     ),
     B2: Arm(
         B2,
         "rlkernel",
         "relaxed",
-        native_fused_kernels=False,
-        requires=("per-group switches (task 2)", "relaxed preset relaxed-dense-v0 (task 14)"),
+        native_fused_kernels=True,
+        requires=("the adapter launcher", "relaxed preset relaxed-dense-v0 (task 14)"),
     ),
 }
 CONSISTENCY_MODE = {"native": "off", "strict": "strict", "relaxed": "relaxed"}

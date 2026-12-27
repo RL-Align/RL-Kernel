@@ -14,7 +14,9 @@ functions (`experiments/protocol.py`: `arm_overrides`, `target_from_b0`,
 | `train_dapo.py` | AReaL entry point: `RLVRWorkflow`, plain-text prompts (no chat template), the pinned grader as reward |
 | `protocol_view.py` | typed read access to the protocol |
 | `arms.py`, `spec.py`, `configs/.../baseline_v0.yaml` | arm → launcher mapping; run spec; layout and engine settings shared by all arms |
-| `launcher.py`, `run_arm.py` | one run of (arm, phase, seed): AReaL config = prototype launcher + the protocol's `arm_overrides`, validated by AReaL's parser; revisions pinned; deviations (smoke, calibration) recorded |
+| `launcher.py`, `run_arm.py` | one run of (arm, phase, seed): AReaL config = launcher + the protocol's `arm_overrides`, validated by AReaL's parser; revisions pinned; deviations (smoke, calibration) recorded |
+| `adapter_launcher.py`, `run_trainer.py`, `native_backend.py` | every arm through the AReaL adapter's numerics-backend hook (`--launcher adapter`); the trainer wrapper that writes `stats.jsonl`; the native arms' fused RoPE |
+| `relaxed.py` | B2: `preset_selection.json` (preset identity, groups) before the run, `preset_evidence.json` (did every worker run them) after it |
 | `revisions.py` | AReaL / RL-Kernel / engines / model-config hashes per run, and a pins check |
 | `eval_heldout.py` | offline evaluation of the HF checkpoints with one native vLLM engine, outside the training clock |
 | `capture.py` | `run_record.json`: per-update stats, clocks, generated tokens, realized staleness, evaluations, status (failed, short and cancelled runs too) |
@@ -25,10 +27,16 @@ functions (`experiments/protocol.py`: `arm_overrides`, `target_from_b0`,
 | `pilot_a_report.py` | pilot-a report: B0 vs B1 curves, time-to-target, step-time breakdown, realized staleness, consistency, task 13's `same_version_ratio_abs_dev` / `stale_ratio_abs_dev` side by side (never subtracted), the partial pilot-decision row |
 | `pilot_summary.py`, `summary_figures.py` | pilot summary (task 19): B0, B1 (pilot a) and B2 (pilot b) of one seed joined into one comparison; the #872 summary table, the protocol's pilot decision and what to confirm next; per-arm matched controls, same-version consistency, B2 preset identity and adherence, step-time breakdown; a draft summary comment and charts |
 
-`run_arm` needs the prototype launcher (`launch`, `run_trainer`, `worker` under
-`rl_engine/integrations/orchestrators/areal/`, hihaluemen/RL-Kernel#1) on the import path
-until the task 4 adapter replaces it; without it the run stops with that message. B2 is
-refused until a launcher implements relaxed presets.
+Two launchers run the arms, with the same AReaL config keys:
+
+- `--launcher prototype` (default) needs the AReaL prototype (`launch`, `run_trainer`, `worker`
+  under `rl_engine/integrations/orchestrators/areal/`, hihaluemen/RL-Kernel#1), which ran
+  pilot a. A tree with the adapter at that path stops with that message.
+- `--launcher adapter` uses the adapter of this tree and runs B0, B0+, B1 and B2. It needs an
+  AReaL with the numerics-backend hook, `areal.megatron_numerics_backends`. B1 runs the
+  adapter's `strict-groups` variant, because the default strict variant leaves RoPE unaligned
+  on CUDA. An arm sets only the process settings its groups need, so native groups keep the
+  native ones.
 
 ## Run one arm
 
@@ -97,6 +105,8 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_a
   (`--first-rows`) fails only on a fallback, the check of a complete run requires them.
   Published results carry no `launch/readback/`; `--readback-summary consistency.json`
   re-checks with the summary recorded where the run ran.
+  With the adapter launcher the RoPE evidence is in the framework readback
+  (`groups.G1.subpaths.rope`) instead of a marker file.
 - **Decision row**: B1's row only, marked provisional; the decision table needs pilot b's B2
   (task 19).
 - **Ratio decomposition (task 13)**: `same_version_ratio_abs_dev` and `stale_ratio_abs_dev`
@@ -114,6 +124,26 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_a
   (`log_rollout_train_consistency_stats`); runs launched through RL-Kernel worker entrypoints
   (`install_from_config`, across `off`, `observe` and `strict`) attach the compatibility
   fallback automatically.
+
+## Pilot b (task 19)
+
+```bash
+python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_a \
+    --arm B2 --run-id pilot_b-B2-s1 --out "$RUNS" --reference "$RUNS/pilot_a-B0-s1" \
+    -- --launcher adapter --model "$QWEN3_8B_BASE" --data "$DATA" --areal-root "$AREAL"
+```
+
+- **Preset**: the protocol's `arms.B2.preset`, looked up in `rl_engine/runtime/groups.py`. The
+  launch stops when it is not registered or has no version and hash.
+- **Matched controls** against pilot a's B0, with the exemptions of `pilot_summary.B2_EXPECTED`
+  (phase, RL-Kernel revision and code, launcher) listed as `b2_expected_differences`.
+- **AReaL**: `$AREAL` is a git checkout of `pilot_summary.B2_AREAL`, pilot a's AReaL 2.1.1 plus
+  RL-Align/AReaL PRs 1-3 (hook, vLLM extra arguments, consistency statistics). The exemption is
+  for that commit only; another commit, a dirty tree or no recorded commit is a mismatch.
+- **Evidence**: `as_preset` needs every group of the preset, and every path of it, to have run on
+  both sides in every worker without a fallback. Relaxed is not held to the zero-mismatch gate.
+- **Smoke run**: `run_arm --arm B2 --phase pilot_b --launcher adapter --groups G1,G3,G4 --steps 2`.
+  A group list is a recorded deviation, so `pilot_a.py` does not launch it as pilot b.
 
 ## Pilot summary (task 19)
 
@@ -144,7 +174,7 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_s
 - **B2's exemptions** are exact keys (`B2_ARM_KEYS`, `B2_AMENDED_KEYS`): its phase and consistency
   selection, and the RL-Kernel revision, launcher, code and built `_C` that relaxed needs. The
   latter are a matched control in the protocol, so the decision text states them as a protocol
-  amendment. `code.software.capture` (it defines the clocks), the protocol, graders, evaluation,
+  amendment, and so is AReaL's revision, exempted for one pinned commit (`B2_AREAL`). `code.software.capture` (it defines the clocks), the protocol, graders, evaluation,
   data preparation and a clean tree stay matched.
 - **`--frozen-targets-from`** scores a later seed on pilot a's targets. The file must be a summary
   of the pilot seed under the same targets rule, with targets from its own completed B0. The
