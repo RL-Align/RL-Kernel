@@ -1268,9 +1268,11 @@ def test_wrong_operators_exceed_the_limits(tiny, limits):
 
     def compare(kind, result):
         loaded = [
-            case.velocity(f"diffusers_{x}", step, "positive")
-            if kind == "velocity"
-            else case.hints(f"diffusers_{x}")
+            (
+                case.velocity(f"diffusers_{x}", step, "positive")
+                if kind == "velocity"
+                else case.hints(f"diffusers_{x}")
+            )
             for x in ("bf16", "fp32")
         ]
         bf16, fp32 = (
