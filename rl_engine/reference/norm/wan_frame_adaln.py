@@ -172,18 +172,17 @@ def wan_frame_timestep_condition_reference_fp32(
     tp_w: torch.Tensor,
     tp_b: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pure FP32 (no-TF32) per-frame Wan timestep conditioning reference."""
+    """Per-frame Wan timestep conditioning reference matching merged row 04's cast contract."""
+    from rl_engine.reference.wan.timestep_condition import wan_timestep_condition_reference_fp64
+
     b, f = validate_frame_timesteps(timesteps)
-    prev_matmul = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    try:
-        sinus = wan_frame_sinusoid_fp32(timesteps)
-        h1 = F.silu(F.linear(sinus, w1.float(), b1.float()))
-        temb = F.linear(h1, w2.float(), b2.float())
-        tp = F.linear(F.silu(temb), tp_w.float(), tp_b.float()).view(b, f, 6, temb.shape[-1])
-        return temb, tp
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+    temb_flat, tp_flat = wan_timestep_condition_reference_fp64(
+        timesteps.reshape(-1), w1, b1, w2, b2, tp_w, tp_b
+    )
+    return (
+        temb_flat.view(b, f, -1).float(),
+        tp_flat.view(b, f, 6, temb_flat.shape[-1]).float(),
+    )
 
 
 def wan_frame_adaln_modulate_reference_fp32(

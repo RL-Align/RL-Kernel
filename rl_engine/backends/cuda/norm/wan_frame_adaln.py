@@ -3,27 +3,26 @@
 """Strict Streaming Wan per-frame timestep modulation on CUDA (RFC #1354 row 04).
 
 Contract ``wan-frame-timestep-modulation-v1``:
-- Accepts one timestep per latent frame ``(B, F)`` through the Wan ``[0, 1000]``
-  sinusoidal embedding + deterministic FP32-accumulated MLP, then applies
-  per-frame AdaLN, gated residual (strict FP32 gate), and Diffusers final norm.
+- Accepts one timestep per latent frame ``(B, F)`` through the merged Wan
+  ``WanTimestepConditionCudaOp`` (sinusoidal embedding -> cast to ``w1.dtype``
+  -> MLP -> SiLU -> ``time_proj``, matching Diffusers / Self-Forcing and
+  preserving full autograd), then applies per-frame AdaLN, gated residual
+  (strict FP32 gate), and Diffusers final norm.
 - Per-frame reductions use fixed ``CHUNK_P = 256`` trees per ``(batch, frame)``,
   guaranteeing bitwise equality for a frame evaluated alone (``F=1``) vs inside
-  a multi-frame chunk (``F=3``).
+  a multi-frame chunk (``F=3``), and align block warp count with row 11 so
+  ``F=1`` outputs match ``wan_adaln_modulate`` / ``wan_final_adaln_norm``
+  bitwise.
 - Covers ``timestep = 0.0`` for the clean cache-commit pass.
 """
 
 from __future__ import annotations
 
-import math
-
 import torch
-import torch.nn.functional as F
 
 from rl_engine.backends.shared.triton.norm import wan_frame_adaln as wfa_triton
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.reference.norm.wan_frame_adaln import (
-    WAN_FREQ_DIM,
-    WAN_MAX_PERIOD,
     validate_frame_adaln,
     validate_frame_final_adaln,
     validate_frame_gated_residual,
@@ -31,6 +30,16 @@ from rl_engine.reference.norm.wan_frame_adaln import (
 )
 
 CONTRACT = "wan-frame-timestep-modulation-v1"
+_TIMESTEP_CONDITION_OP = None
+
+
+def _get_timestep_condition_op():
+    global _TIMESTEP_CONDITION_OP
+    if _TIMESTEP_CONDITION_OP is None:
+        from rl_engine.backends.cuda.wan.timestep_condition import WanTimestepConditionCudaOp
+
+        _TIMESTEP_CONDITION_OP = WanTimestepConditionCudaOp()
+    return _TIMESTEP_CONDITION_OP
 
 
 def _ascending_sum_fp32(t: torch.Tensor, dim: int) -> torch.Tensor:
@@ -39,45 +48,6 @@ def _ascending_sum_fp32(t: torch.Tensor, dim: int) -> torch.Tensor:
     for i in range(1, size):
         acc = acc + t.select(dim, i).float()
     return acc
-
-
-def _det_frame_linear_fp32(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor,
-    *,
-    apply_silu_in: bool = False,
-) -> torch.Tensor:
-    """Single-launch deterministic IEEE FP32 linear (``F=1`` vs ``F=3`` bitwise identical)."""
-    if x.is_cuda:
-        return wfa_triton.frame_ieee_linear(
-            x, weight, bias, apply_silu_in=apply_silu_in, out_dtype=torch.float32
-        )
-    prev = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    try:
-        inp = F.silu(x.float()) if apply_silu_in else x.float()
-        return F.linear(inp, weight.float(), bias.float())
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = prev
-
-
-def _sinusoid_fp32_unchecked(
-    timesteps: torch.Tensor,
-    *,
-    freq_dim: int = WAN_FREQ_DIM,
-    max_period: float = WAN_MAX_PERIOD,
-) -> torch.Tensor:
-    """Same FP32 sinusoidal embedding as ``wan_frame_sinusoid_fp32`` without re-validating."""
-    half = freq_dim // 2
-    exponent = (
-        -math.log(max_period)
-        * torch.arange(0, half, dtype=torch.float32, device=timesteps.device)
-        / float(half)
-    )
-    freqs = torch.exp(exponent)
-    args = timesteps.unsqueeze(-1) * freqs
-    return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
 
 
 def wan_frame_timestep_condition(
@@ -91,16 +61,30 @@ def wan_frame_timestep_condition(
     *,
     out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute per-frame ``(temb, time_proj)`` with strict FP32 arithmetic."""
+    """Compute per-frame ``(temb, time_proj)`` via the merged row 04 CUDA op."""
     b, f = validate_frame_timesteps(timesteps)
+    if not timesteps.is_cuda:
+        raise ValueError("wan_frame_timestep_condition requires CUDA tensors")
     resolved_out = w1.dtype if out_dtype is None else out_dtype
     if resolved_out not in (torch.bfloat16, torch.float32):
         raise TypeError(f"out_dtype must be bfloat16 or float32, got {resolved_out}")
-    sinus = _sinusoid_fp32_unchecked(timesteps)
-    h1 = _det_frame_linear_fp32(sinus, w1, b1)
-    temb_f32 = _det_frame_linear_fp32(h1, w2, b2, apply_silu_in=True)
-    tp_f32 = _det_frame_linear_fp32(temb_f32, tp_w, tp_b, apply_silu_in=True)
-    return temb_f32.to(resolved_out), tp_f32.view(b, f, 6, temb_f32.shape[-1]).to(resolved_out)
+    temb_flat, tp_flat = _get_timestep_condition_op()(
+        timesteps.reshape(-1),
+        w1,
+        b1,
+        w2,
+        b2,
+        tp_w,
+        tp_b,
+        out_fp32=(resolved_out == torch.float32),
+    )
+    temb = temb_flat.view(b, f, -1)
+    tp = tp_flat.view(b, f, 6, temb.shape[-1])
+    if temb.dtype != resolved_out:
+        temb = temb.to(resolved_out)
+    if tp.dtype != resolved_out:
+        tp = tp.to(resolved_out)
+    return temb, tp
 
 
 class _WanFrameAdaLNFn(torch.autograd.Function):
