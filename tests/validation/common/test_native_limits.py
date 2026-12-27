@@ -125,6 +125,23 @@ def test_grade_of_a_zero_reference():
     assert grade(ZEROS, REFERENCE, REFERENCE, (0.99, 9)).verdict == "fail"
 
 
+def test_grade_refuses_a_zero_fp32_reference_of_a_nonzero_result():
+    """Every error to it is infinite, so each wrong result would be as close as the native one."""
+    for actual in (REFERENCE, -REFERENCE, ZEROS):
+        for limit in ((0.1, 0.1), None):
+            with pytest.raises(ValueError, match="the FP32 reference is all zero"):
+                grade(actual, REFERENCE, ZEROS, limit)
+    with pytest.raises(ValueError, match="^x: .* is not a valid error"):
+        calibrate([({"x": REFERENCE}, {"x": ZEROS})])
+
+
+@pytest.mark.parametrize("pair", [(inf, 0.1), (0.1, inf), (-0.1, 0.1), (0.1, -0.1), (-inf, 0.1)])
+def test_errors_that_no_measurement_gives_are_refused(pair):
+    for runs in ([{"x": pair}], [{"x": (0.1, 0.1)}, {"x": pair}]):
+        with pytest.raises(ValueError, match="^x: .* is not a valid error"):
+            limits_from_errors(runs)
+
+
 @pytest.mark.parametrize("bad", [nan, inf])
 def test_grade_of_values_that_are_not_finite(bad):
     wrong = torch.tensor([1.0, -1, 1, bad])

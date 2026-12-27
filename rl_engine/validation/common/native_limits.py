@@ -8,7 +8,7 @@
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from math import isnan
+from math import isfinite, isnan
 
 import torch
 
@@ -40,6 +40,7 @@ def limits_from_errors(runs: Iterable[Mapping[str, Iterable[float]]]) -> tuple[E
     """Limits, twice the largest errors of the native precision against FP32 over all inputs.
 
     A relative L2 limit of 1 is not valid. The second result has the errors of these tensors.
+    An error that is negative or infinite, as against an all-zero FP32 tensor, is refused.
     """
     largest: Errors = {}
     for errors in runs:
@@ -48,6 +49,8 @@ def limits_from_errors(runs: Iterable[Mapping[str, Iterable[float]]]) -> tuple[E
         for name, (relative, maximum) in errors.items():
             if isnan(relative) or isnan(maximum):
                 raise ValueError(f"{name}: the error is not a number")
+            if not all(isfinite(x) and x >= 0 for x in (relative, maximum)):
+                raise ValueError(f"{name}: {(relative, maximum)} is not a valid error")
             seen = largest.get(name, (0, 0))
             largest[name] = max(seen[0], relative), max(seen[1], maximum)
     if not largest:
@@ -86,11 +89,14 @@ def grade(
     It passes with both errors to the native result within ``limit``, or with both errors to FP32
     no larger than those of the native result. Without a limit the errors are only reported.
     A result that is not finite, or not zero where the native one is all zero, always fails.
+    An all-zero FP32 result with a nonzero native one has no finite error and is refused.
     """
     if limit is not None and not (0 <= limit[0] < 1 and 0 <= limit[1]):
         raise ValueError(f"{limit} is not a valid limit")
     if not (native.isfinite().all() and fp32.isfinite().all()):
         raise ValueError("a reference must be finite")
+    if native.any() and not fp32.any():
+        raise ValueError("the FP32 reference is all zero, and the native result is not")
     to_native, to_fp32 = measure_errors(actual, native), measure_errors(actual, fp32)
     native_to_fp32 = measure_errors(native, fp32)
     closer, verdict = False, "no limit"

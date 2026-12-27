@@ -287,6 +287,43 @@ def test_layout_has_the_names_of_the_plan():
         native.CaseLayout("t2v")
 
 
+def test_a_larger_checkpoint_needs_only_a_fixture(cases, tmp_path, monkeypatch):
+    """Sizes of VACE 14B: 40 blocks, and 8 hints that go into every fifth block."""
+    small = native.require_fixture
+
+    def fixture(name, checkpoint_id):
+        if name != "vace-large":
+            return small(name, checkpoint_id)
+        return small("vace-noref", "wan2.1-vace-1.3b") | {"checkpoint_id": checkpoint_id}
+
+    monkeypatch.setattr(native, "require_fixture", fixture)
+    for table, value in (("CHECKPOINTS", "wan2.1-vace-14b"), ("HINT_STEPS", 0)):
+        monkeypatch.setitem(getattr(native, table), "vace-large", value)
+    monkeypatch.setitem(native.BLOCK_STEPS, "vace-large", (0,))
+    layout = native.CaseLayout("vace-large")
+    assert layout.blocks == ("vace_blocks.4", "blocks.20")
+    assert layout.hint_names == [f"hint.{i}" for i in range(8)]
+    assert len(layout.adapter_tensors()) == 2 * (40 + 8) * 8
+    names = layout.files["blocks/00-diffusers_bf16.safetensors"]
+    assert {x.split(".weight_grad")[0] for x in names if "weight_grad" in x} == {*layout.blocks}
+
+    errors = {
+        kind: {k: {name: [0.01, 0.1] for name in names} for k, names in positions.items()}
+        for kind, positions in layout.errors.items()
+    }
+    raw = json.dumps(make_metrics(layout, "c" * 64, "f" * 64, errors)).encode()
+    (tmp_path / native.METRICS).write_bytes(raw)
+    files = {native.METRICS: {"sha256": hashlib.sha256(raw).hexdigest()}}
+    manifest = {"condition_sha256": "c" * 64, "adapter_sha256": "f" * 64, "files": files}
+    case = native.NativeInputs(tmp_path, layout, manifest, None)
+    limits = native.build_limits([case])
+    assert limits["checkpoint_id"] == "wan2.1-vace-14b"
+    assert limits["base"].keys() == {"velocity", *layout.hint_names, *names}
+    for wrong in ([case, case], [case, *cases], [*cases, case]):
+        with pytest.raises(ValueError, match="one case of each fixture"):
+            native.build_limits(wrong)
+
+
 def test_adapter_covers_both_chains():
     names = native.CaseLayout("vace-recipe").adapter_tensors()
     assert len(names) == 2 * (30 + 15) * 8
@@ -1105,6 +1142,10 @@ def test_inexact_inputs_are_refused(cases):
         ("fp32", ["weight_values"], "fp32", "weight_values"),
         ("fp32", ["weight_dtype"], "torch.bfloat16", "weight_dtype"),
         ("fp32", ["source"], "pipeline", "source"),
+        ("native", ["program"], "rl-kernel", "native: program"),
+        ("native", ["program"], "vllm-omni", "native: program"),
+        ("fp32", ["program"], "rl-kernel", "fp32: program"),
+        ("fp32", ["program"], "vllm-omni", "fp32: program"),
         ("native", ["flags", TF32[0]], True, "native: matmul_allow_tf32 is not off"),
         ("fp32", ["flags", TF32[0]], True, "fp32: matmul_allow_tf32 is not off"),
         ("fp32", ["flags", TF32[1]], DELETE, "fp32: cudnn_allow_tf32 is not off"),
@@ -1119,6 +1160,32 @@ def test_results_that_may_not_be_compared(cases, limits, which, path, value, mes
     results[which] = replace(results[which], run=run)
     with pytest.raises(ValueError, match=message):
         native.compare_velocity(*results.values(), limits)
+
+
+def test_a_wrong_result_is_not_its_own_reference(cases, limits):
+    """The run record of the result, with other ids, does not make it a Diffusers reference."""
+    bf16, fp32 = references(cases[0], 4)
+    tensors = {name: value * 1.3 for name, value in bf16.tensors.items()}
+    wrong = replace(bf16, tensors=tensors, run=own_run(bf16) | {"program": "rl-kernel"})
+    assert native.compare_velocity(wrong, bf16, fp32, limits).verdict == "fail"
+    copied = replace(wrong, run=dict(wrong.run) | {"run_id": "own-2"})
+    with pytest.raises(ValueError, match="native: program is 'rl-kernel'"):
+        native.compare_velocity(wrong, copied, fp32, limits)
+    wide = replace(fp32, tensors={name: value.float() for name, value in tensors.items()})
+    wide = replace(wide, run=dict(fp32.run) | {"program": "rl-kernel"})
+    with pytest.raises(ValueError, match="fp32: program is 'rl-kernel'"):
+        native.compare_velocity(wrong, bf16, wide, limits)
+
+
+def test_the_engine_is_a_result_and_no_reference(cases, limits):
+    bf16, fp32 = references(cases[0], 4)
+    run = make_run("omni", cases[0].layout, bf16.run["condition_sha256"], "f" * 64)
+    run["flags"] = dict(bf16.run["flags"])
+    omni = replace(bf16, run=run)
+    assert native.compare_velocity(omni, bf16, fp32, limits).verdict == "pass"
+    actual = replace(bf16, run=own_run(bf16))
+    with pytest.raises(ValueError, match="native: program is 'vllm-omni'"):
+        native.compare_velocity(actual, omni, fp32, limits)
 
 
 def test_references_and_limits_must_fit(cases, limits):
@@ -1263,6 +1330,8 @@ def test_changed_block_inputs_get_no_manifest(recorded, tmp_path):
         ("schema", "v0", "another manifest schema"),
         ("fixture_sha256", "e" * 64, "not a case of vace-noref"),
         ("fixture_id", "vace-recipe", "not a case of vace-noref"),
+        ("checkpoint_id", "wan2.1-vace-14b", "not a case of vace-noref"),
+        ("checkpoint_id", None, "not a case of vace-noref"),
         ("condition_sha256", "e" * 64, "the manifest has another condition"),
     ],
 )
@@ -1271,6 +1340,32 @@ def test_the_manifest_of_another_case_is_refused(recorded, tmp_path, name, value
     edit(tmp_path / "noref-seed42/manifest.json", lambda x: x.update({name: value}))
     with pytest.raises(ValueError, match=message):
         open_case(tmp_path, "vace-noref")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda x: x.update(adapter_sha256="e" * 64), "another \\['adapter_sha256'\\]"),
+        (
+            lambda x: [
+                run.update(adapter_sha256="e" * 64)
+                for run in [x, *x["runs"].values()]
+                if run["adapter_sha256"] != "none"
+            ],
+            "another adapter in",
+        ),
+        (lambda x: x["runs"]["record"].update(run_id="other"), "record: another run_id"),
+        (lambda x: x["tensors"].pop("velocity/recipe_adapter.safetensors"), "another .'tensors'"),
+        (lambda x: x.update(note="x"), "another .'note'"),
+    ],
+)
+def test_verify_makes_the_manifest_again(recorded, tmp_path, change, message):
+    """A set without pins has no other protection against an edited manifest."""
+    shutil.copytree(recorded[0] / "noref-seed42", tmp_path / "noref-seed42")
+    edit(tmp_path / "noref-seed42/manifest.json", change)
+    case = open_case(tmp_path, "vace-noref")
+    with pytest.raises(ValueError, match=message):
+        case.verify()
 
 
 def test_every_file_is_checked(recorded, tmp_path):
@@ -1376,7 +1471,7 @@ def test_the_run_records_name_the_condition_of_the_inputs(cases, limits):
     bf16, fp32 = references(cases[0], 4)
     other = cases[2].manifest["condition_sha256"]
     results = [
-        replace(x, run=own_run(x, run_id=str(n)) | {"condition_sha256": other})
+        replace(x, run=dict(x.run) | {"run_id": str(n), "condition_sha256": other})
         for n, x in enumerate((bf16, bf16, fp32))
     ]
     with pytest.raises(ValueError, match="name another condition than the inputs"):

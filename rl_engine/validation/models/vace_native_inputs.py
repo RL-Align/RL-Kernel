@@ -16,7 +16,8 @@ One case holds one fixture. ``tools/validation/models/vace_native_inputs.py`` ma
 
 :class:`CaseLayout` lists the tensors of each file. An arm is a program and a precision, with the
 suffix ``_adapter`` if the fixed adapter is on. The limits come from ``diffusers_bf16`` against
-``diffusers_fp32``, which has the same BF16 weight values.
+``diffusers_fp32``, which has the same BF16 weight values. The other arms, such as ``omni``, are
+stored to compare with. They set no limit and are no reference.
 
 A later row opens a case with :func:`load_native_inputs`, computes a :class:`NativeResult` from its
 tensors, and compares it with :func:`compare_velocity`, :func:`compare_hints` or
@@ -154,7 +155,11 @@ def file_sha256(path: Path) -> str:
 
 @dataclass(frozen=True)
 class CaseLayout:
-    """What the case of a fixture must hold. All sizes come from the fixture and the checkpoint."""
+    """What the case of a fixture must hold. All sizes come from the fixture and the checkpoint.
+
+    A new fixture, also of another checkpoint, needs an entry in ``CHECKPOINTS``, ``HINT_STEPS``
+    and ``BLOCK_STEPS``. Each checkpoint has its own limits (:func:`build_limits`).
+    """
 
     fixture_id: str
 
@@ -677,6 +682,27 @@ def write_manifest(
     condition; the tool requires equal bits in both.
     """
     _require(not (case / MANIFEST).exists(), f"{case / MANIFEST} exists")
+    manifest = _make_manifest(case, layout, runs, encoding)
+    _check_stored(case, layout, manifest)
+    (case / MANIFEST).write_bytes(_json(manifest))
+    return file_sha256(case / MANIFEST)
+
+
+def _case_identity(layout: CaseLayout) -> dict[str, str]:
+    return {
+        "fixture_id": layout.fixture_id,
+        "fixture_sha256": fixture_fingerprint(layout.fixture),
+        "checkpoint_id": CHECKPOINTS[layout.fixture_id],
+    }
+
+
+def _make_manifest(
+    case: Path,
+    layout: CaseLayout,
+    runs: Mapping[str, Mapping[str, Any]],
+    encoding: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The manifest of the files in ``case``, with all checks but :func:`_check_stored`."""
     trajectory = read_trajectory(case, layout)
     condition = condition_sha256(trajectory.condition_latents)
     check_runs(runs, layout, condition)
@@ -684,7 +710,7 @@ def write_manifest(
     check_encoding(encoding, layout)
     absent = {f"velocity/{arm}.safetensors" for arm in OPTIONAL_ARMS if arm not in runs}
     expected = layout.files.keys() - absent
-    found = {x.relative_to(case).as_posix() for x in case.rglob("*") if x.is_file()}
+    found = {x.relative_to(case).as_posix() for x in case.rglob("*") if x.is_file()} - {MANIFEST}
     wrong = sorted(found ^ (expected | {ADAPTER_CONFIG, METRICS}))
     _require(not wrong, f"missing or unexpected files: {wrong}")
     tensors = {}
@@ -701,11 +727,9 @@ def write_manifest(
         name: {"bytes": (case / name).stat().st_size, "sha256": file_sha256(case / name)}
         for name in sorted(found)
     }
-    manifest = {
+    return {
         "schema": SCHEMA,
-        "fixture_id": layout.fixture_id,
-        "fixture_sha256": fixture_fingerprint(layout.fixture),
-        "checkpoint_id": CHECKPOINTS[layout.fixture_id],
+        **_case_identity(layout),
         "condition_sha256": condition,
         "adapter_sha256": digest,
         "encoding": dict(encoding),
@@ -713,9 +737,6 @@ def write_manifest(
         "tensors": tensors,
         "runs": json.loads(_json(runs)),
     }
-    _check_stored(case, layout, manifest)
-    (case / MANIFEST).write_bytes(_json(manifest))
-    return file_sha256(case / MANIFEST)
 
 
 def check_encoding(encoding: Mapping[str, Any], layout: CaseLayout) -> None:
@@ -769,6 +790,10 @@ def velocity_inputs(
 
     Pass the tensors in the recorded dtype, before the model casts them. ``prompt_embeds`` tells
     the CFG branch, ``latents`` and ``timestep`` the step.
+
+    The digest is that of the recorded FP32 latents, but both limit arms got them rounded to BF16
+    (``latents.bfloat16()``, in the FP32 arm widened again). A result to compare must be computed
+    from the same rounded values, and this digest does not show whether it was.
     """
     _require(latents.dtype == torch.float32 and len(latents) == 1, "latents must be FP32, batch 1")
     exact = not isinstance(timestep, Tensor) or timestep.dtype in (
@@ -874,15 +899,23 @@ class NativeInputs:
         return metrics
 
     def verify(self) -> None:
-        """Read the whole case: SHA-256 of all files, digests of all tensors, and the metrics."""
+        """Read the whole case, with every check of :func:`write_manifest`.
+
+        The files must give this manifest again. A program that edits files, runs and metrics
+        together can still pass; only the pins refuse that.
+        """
         found = {x.relative_to(self.case).as_posix() for x in self.case.rglob("*") if x.is_file()}
         wrong = sorted(found ^ (self.manifest["files"].keys() | {MANIFEST}))
         _require(not wrong, f"missing or unexpected files: {wrong}")
         for name, entry in self.manifest["files"].items():
             same = file_sha256(self.case / name) == entry["sha256"]
             _require(same, f"{name} was changed")
-        for file in self.manifest["tensors"]:
-            self.tensors(file)
+        expected = _make_manifest(
+            self.case, self.layout, self.manifest["runs"], self.manifest["encoding"]
+        )
+        names = expected.keys() | self.manifest.keys()
+        wrong = sorted(k for k in names if expected.get(k) != self.manifest.get(k))
+        _require(not wrong, f"the files give another {wrong}")
         _check_stored(self.case, self.layout, self.manifest)
 
 
@@ -911,8 +944,8 @@ def load_native_inputs(
         _require(not wrong, f"revision {wrong}, pinned {dataset['revision']}")
     manifest = json.loads(raw)
     _require(manifest.get("schema") == SCHEMA, "another manifest schema")
-    same = manifest["fixture_sha256"] == fixture_fingerprint(layout.fixture)
-    _require(same and manifest["fixture_id"] == fixture_id, f"not a case of {fixture_id}")
+    for name, value in _case_identity(layout).items():
+        _require(manifest.get(name) == value, f"not a case of {fixture_id}: another {name}")
     trajectory = read_trajectory(case, layout)
     result = NativeInputs(case, layout, manifest, trajectory)
     result.tensors(TRAJECTORY)
@@ -948,7 +981,7 @@ def make_pins(root: str | Path, *, repo_id: str, revision: str, path: str) -> by
 
 
 def build_limits(cases: Sequence[NativeInputs]) -> dict[str, Any]:
-    """The limits of #1352 section 3 from the metrics of the cases of all fixtures.
+    """The limits of #1352 section 3 from the metrics of all fixtures of one checkpoint.
 
     One limit for each tensor name, over all steps, branches, passes, processes and fixtures:
     twice the largest error of ``diffusers_bf16`` against ``diffusers_fp32``. ``None`` if twice the
@@ -956,7 +989,9 @@ def build_limits(cases: Sequence[NativeInputs]) -> dict[str, Any]:
     or passes on one input.
     """
     ids = sorted(case.layout.fixture_id for case in cases)
-    _require(ids == sorted(CHECKPOINTS), f"the limits need one case of each fixture, got {ids}")
+    checkpoint_id = CHECKPOINTS[ids[0]] if ids else None
+    same = bool(ids) and ids == sorted(k for k, v in CHECKPOINTS.items() if v == checkpoint_id)
+    _require(same, f"the limits need one case of each fixture of one checkpoint, got {ids}")
     metrics = {case.layout.case_id: case.metrics() for case in cases}
     runs = [
         (key, run)
@@ -974,7 +1009,7 @@ def build_limits(cases: Sequence[NativeInputs]) -> dict[str, Any]:
     _require(len(adapters) == 1, "the cases have different adapters")
     result: dict[str, Any] = {
         "schema": LIMITS_SCHEMA,
-        "checkpoint_id": CHECKPOINTS[cases[0].layout.fixture_id],
+        "checkpoint_id": checkpoint_id,
         "identity": first["identity"],
         "weights_sha256": first["weights_sha256"],
         "adapter_sha256": adapters.pop(),
@@ -1027,7 +1062,11 @@ def _kernels(runs: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str, str]:
 
 
 def load_limits(path: str | Path) -> dict[str, Any]:
-    """Read a limits file, and refuse a limit that is not twice its largest error."""
+    """Read a limits file, and refuse a limit that is not twice its largest error.
+
+    That is a check of the file alone: it accepts ``largest`` and ``limit`` edited together. The
+    full check is :func:`check_limits`, which needs the recorded cases.
+    """
     limits = json.loads(Path(path).read_bytes())
     _require(limits.get("schema") == LIMITS_SCHEMA, "another limits schema")
     for kind in ("base", "adapter"):
@@ -1068,8 +1107,13 @@ def compare_velocity(
     ``native`` and ``fp32`` are the results of ``diffusers_bf16`` and ``diffusers_fp32``. The rule
     is that of :func:`rl_engine.validation.common.native_limits.grade`. A ``ValueError`` means that
     the results may not be compared: other inputs or weights, a missing digest, inputs that a
-    pipeline made, a run that is used twice, an unknown kernel, or limits of another card. The
-    result must come from BF16 weights and BF16 attention, because the limits belong to BF16.
+    pipeline made, a run that is used twice, an unknown kernel, a reference of another program or
+    with TF32, or limits of another card. The result must come from BF16 weights and BF16
+    attention, because the limits belong to BF16.
+
+    Not checked for ``actual``: driver, CUDA and package versions, ``flags`` such as TF32, which
+    attention backend it used, and whether it ran in the process of a reference. Its ``run`` is
+    what the caller declares. Read these fields before a difference is blamed on the code.
 
     On ``vace-noref`` the two halves of the condition content, to keep and to change, can be
     nearly equal, so a pass there does not show that they are in the right order.
@@ -1123,6 +1167,7 @@ def _compare(
             _check_tf32(name, run)
         weights = torch.float32 if name == "fp32" else torch.bfloat16
         for key, expected in (
+            ("program", run["program"] if name == "actual" else PROGRAMS["diffusers"]),
             ("source", "direct"),
             ("condition_sha256", native.run["condition_sha256"]),
             ("weights_sha256", limits["weights_sha256"]),
