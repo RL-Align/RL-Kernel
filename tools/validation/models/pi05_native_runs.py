@@ -82,7 +82,7 @@ def load_algorithm(source: Path) -> DictConfig:
 
 
 def load_engine(root: Path, dtype: torch.dtype) -> engine_model.Pi05ForActionPrediction:
-    """The class of the engine, loaded as its pipeline does, which needs a ``config.json``."""
+    """The class of the engine in the precision of its pipeline, which needs a ``config.json``."""
     horizon = SPATIAL["action_horizon"]
     config = Pi05Config.from_model_config({"chunk_size": horizon, "n_action_steps": horizon})
     model = engine_model.Pi05ForActionPrediction(config)
@@ -178,7 +178,7 @@ def sample_engine(
             result.update(log_probs=executed, velocity=velocity)
         return chains[-1]
 
-    # RLinf allows TF32 when it builds a model, the engine does not.
+    # RLinf allows TF32 matrix products when it builds a model, the engine does not.
     torch.set_float32_matmul_precision("highest")
     with patch.object(engine_flow, "euler_step", advance):
         model.sample_actions(
@@ -364,7 +364,7 @@ def tap_engine(model: engine_model.Pi05ForActionPrediction, tap: Tap) -> Iterato
         f"{root}.paligemma.model.multi_modal_projector": "projector",
         **{name: name for name in PROJECTIONS},
     }
-    inputs = {f"{vision}.post_layernorm": "vision_residual", f"{prefix}.norm": "prefix_residual"}
+    inputs = {f"{vision}.post_layernorm": "vision_residual"}
     for index in range(len(model.get_submodule(f"{vision}.encoder.layers"))):
         layer = f"{vision}.encoder.layers.{index}"
         inputs[layer] = "vision_residual" if index else "patch_embedding"
@@ -384,21 +384,19 @@ def tap_engine(model: engine_model.Pi05ForActionPrediction, tap: Tap) -> Iterato
         for index in range(len(model.get_submodule(f"{path}.layers"))):
             layer = f"{path}.layers.{index}"
             norms += [f"{layer}.input_layernorm", f"{layer}.post_attention_layernorm"]
-            for name in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"):
-                outputs[f"{layer}.{name}"] = f"{tower}_{name.removeprefix('self_attn.')}"
+            for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                outputs[f"{layer}.self_attn.{name}"] = f"{tower}_{name}"
             inputs[f"{layer}.self_attn.o_proj"] = f"{tower}_attention"
-            outputs[f"{layer}.self_attn.o_proj"] = f"{tower}_o_proj"
             inputs[f"{layer}.mlp.down_proj"] = f"{tower}_gated_gelu"
             for name in ("gate_proj", "up_proj", "down_proj"):
                 outputs[f"{layer}.mlp.{name}"] = f"{tower}_{name}"
-            if tower == "prefix":
-                inputs[f"{layer}.input_layernorm"] = "prefix_residual"
-                inputs[f"{layer}.post_attention_layernorm"] = "prefix_residual"
-        inputs[f"{path}.layers.0.input_layernorm"] = f"{tower}_input"
         for norm in norms:
             outputs[norm] = f"{tower}_norm"
             if tower == "expert":
                 outputs[f"{norm}.dense"] = "expert_modulation"
+            else:
+                inputs[norm] = "prefix_residual"
+        inputs[f"{path}.layers.0.input_layernorm"] = f"{tower}_input"
 
     rotate, gated_residual = engine_model.apply_rotary_pos_emb, engine_model._gated_residual
     embed_text = engine_prefix.embed_language_tokens
