@@ -55,6 +55,14 @@ print(mxfp4_dequant_provenance())
 Checkpoint dictionaries and Item 07 fixtures can be stacked into an owned handle
 directly with `stack_k31_expert_mxfp4_weights(source, projection="w13", layer=1)`.
 
+### Indexed experts
+
+`_C.k31_mxfp4_dequant_indexed(packed, scales, index, out=None)` dequantizes the experts
+`index` of a `[E, R, C/2]` stack to BF16 `[G, R, C]` with the same elementwise decode,
+without a gathered copy of the packed bytes. A negative index leaves its block unwritten.
+It backs the strict Kimi-K3.1 experts and also runs on SM100; the operators above stay
+SM90 only.
+
 ### Repeated calls and synchronization
 
 For training and rollout, validate packed weights once during checkpoint load.

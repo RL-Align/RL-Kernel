@@ -44,6 +44,13 @@ __device__ __forceinline__ float decode_nibble(unsigned nibble, float scale) {
   return __fmul_rn(__uint_as_float(bits | sign), scale);
 }
 
+// Two elements, low nibble first, as packed BF16.
+__device__ __forceinline__ uint32_t decode_pair(uint32_t byte, float scale) {
+  const __nv_bfloat162_raw pair =
+      __floats2bfloat162_rn(decode_nibble(byte, scale), decode_nibble(byte >> 4, scale));
+  return static_cast<uint32_t>(pair.x) | (static_cast<uint32_t>(pair.y) << 16);
+}
+
 template <bool BF16, bool Aligned>
 __global__ void dequant_kernel(
     const uint8_t* packed, const uint8_t* scales, void* out, int64_t groups) {
@@ -70,12 +77,7 @@ __global__ void dequant_kernel(
     if constexpr (BF16) {
       uint32_t pairs[4];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float lo = decode_nibble(word >> (i * 8), scale);
-        const float hi = decode_nibble(word >> (i * 8 + 4), scale);
-        const __nv_bfloat162_raw pair = __floats2bfloat162_rn(lo, hi);
-        pairs[i] = static_cast<uint32_t>(pair.x) | (static_cast<uint32_t>(pair.y) << 16);
-      }
+      for (int i = 0; i < 4; ++i) pairs[i] = decode_pair(word >> (i * 8), scale);
       reinterpret_cast<uint4*>(out)[offset / 8] =
           make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
     } else {
@@ -88,6 +90,54 @@ __global__ void dequant_kernel(
             decode_nibble(word >> (i * 16 + 8), scale),
             decode_nibble(word >> (i * 16 + 12), scale));
       }
+    }
+  }
+}
+
+constexpr int kIndexedRuns = 8;  // runs of kThreads blocks per CTA
+
+// out[g, r] = dequant of row r of expert index[g], read in place: no gathered copy of the packed
+// bytes. Each thread writes one 32-element block per run. A negative index leaves its output
+// unwritten (an empty group of a fixed-size CUDA graph batch); most groups of such a batch are
+// empty, so a CTA covers several runs and ends at once if all of them lie in one empty group.
+template <bool Aligned>
+__global__ void dequant_indexed_kernel(
+    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
+    const int64_t* __restrict__ index, uint4* __restrict__ out, int64_t total, int rows,
+    int blocks, int64_t packed_expert, int64_t packed_row, int64_t scale_expert,
+    int64_t scale_row) {
+  constexpr int64_t per_cta = static_cast<int64_t>(kIndexedRuns) * kThreads;
+  const int64_t first = static_cast<int64_t>(blockIdx.x) * per_cta;
+  const int64_t per_group = static_cast<int64_t>(rows) * blocks;
+  const int64_t group = first / per_group;
+  if (index[group] < 0 && min(first + per_cta, total) <= (group + 1) * per_group) return;
+  int64_t id = first + threadIdx.x;
+  for (int run = 0; run < kIndexedRuns && id < total; ++run, id += kThreads) {
+    const int64_t out_row = id / blocks;
+    const int64_t expert = index[out_row / rows];
+    if (expert < 0) continue;
+    const int block = static_cast<int>(id % blocks);
+    const int64_t row = out_row % rows;
+    const uint8_t* bytes =
+        packed + expert * packed_expert + row * packed_row + block * kPackedBlock;
+    const float scale = decode_scale(scales[expert * scale_expert + row * scale_row + block]);
+    uint32_t words[4];
+    if constexpr (Aligned) {
+      const uint4 chunk = *reinterpret_cast<const uint4*>(bytes);
+      words[0] = chunk.x, words[1] = chunk.y, words[2] = chunk.z, words[3] = chunk.w;
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        words[i] = bytes[4 * i] | (static_cast<uint32_t>(bytes[4 * i + 1]) << 8) |
+                   (static_cast<uint32_t>(bytes[4 * i + 2]) << 16) |
+                   (static_cast<uint32_t>(bytes[4 * i + 3]) << 24);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      out[id * 4 + i] = make_uint4(
+          decode_pair(words[i], scale), decode_pair(words[i] >> 8, scale),
+          decode_pair(words[i] >> 16, scale), decode_pair(words[i] >> 24, scale));
     }
   }
 }
@@ -218,6 +268,53 @@ at::Tensor k31_mxfp4_dequant_bf16(const at::Tensor& packed, const at::Tensor& sc
 
 at::Tensor k31_mxfp4_dequant_fp32(const at::Tensor& packed, const at::Tensor& scales) {
   return dequant<false>(packed, scales);
+}
+
+// packed uint8 [E,R,C/2], scales uint8 [E,R,C/32] (last dims contiguous, other strides free), index
+// int64 [G] (negative: skip) -> BF16 [G,R,C], written into dst if given. The same elementwise
+// decode as k31_mxfp4_dequant_bf16, so stacking or reordering experts changes no bit.
+at::Tensor k31_mxfp4_dequant_indexed(
+    at::Tensor packed, at::Tensor scales, at::Tensor index, std::optional<at::Tensor> dst) {
+  TORCH_CHECK(packed.is_cuda() && packed.scalar_type() == at::kByte && packed.dim() == 3,
+              "packed must be CUDA uint8 [E,R,C/2]");
+  TORCH_CHECK(scales.device() == packed.device() && scales.scalar_type() == at::kByte &&
+                  scales.dim() == 3,
+              "scales must be uint8 [E,R,C/32] on the same device");
+  TORCH_CHECK(index.device() == packed.device() && index.scalar_type() == at::kLong &&
+                  index.dim() == 1,
+              "index must be int64 [G] on the same device");
+  const int64_t rows = packed.size(1), blocks = scales.size(2), groups = index.size(0);
+  TORCH_CHECK(scales.size(0) == packed.size(0) && scales.size(1) == rows &&
+                  packed.size(2) == blocks * kPackedBlock,
+              "packed and scales must describe the same experts, rows and block-32 K");
+  if (packed.size(2) > 1 && packed.stride(2) != 1) packed = packed.contiguous();
+  if (blocks > 1 && scales.stride(2) != 1) scales = scales.contiguous();
+  index = index.contiguous();
+  const std::vector<int64_t> shape{groups, rows, blocks * kBlock};
+  if (dst) {
+    TORCH_CHECK(dst->device() == packed.device() && dst->scalar_type() == at::kBFloat16 &&
+                    dst->sizes() == at::IntArrayRef(shape) && dst->is_contiguous(),
+                "out must be contiguous BF16 [G,R,C] on the same device");
+  }
+  const c10::cuda::CUDAGuard guard(packed.device());
+  auto out = dst ? *dst : at::empty(shape, packed.options().dtype(at::kBFloat16));
+  const int64_t total = groups * rows * blocks;
+  if (total == 0) return out;
+  TORCH_CHECK(packed.size(0) > 0, "no experts to index");
+  const int64_t per_cta = static_cast<int64_t>(kIndexedRuns) * kThreads;
+  const int64_t ctas = (total + per_cta - 1) / per_cta;
+  TORCH_CHECK(ctas <= std::numeric_limits<int>::max(), "launch grid is too large");
+  const auto* bytes = packed.const_data_ptr<uint8_t>();
+  const bool aligned = reinterpret_cast<uintptr_t>(bytes) % 16 == 0 &&
+                       packed.stride(0) % 16 == 0 && packed.stride(1) % 16 == 0;
+  const auto kernel = aligned ? dequant_indexed_kernel<true> : dequant_indexed_kernel<false>;
+  kernel<<<static_cast<int>(ctas), kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
+      bytes, scales.const_data_ptr<uint8_t>(), index.const_data_ptr<int64_t>(),
+      reinterpret_cast<uint4*>(out.mutable_data_ptr()), total, static_cast<int>(rows),
+      static_cast<int>(blocks), packed.stride(0), packed.stride(1), scales.stride(0),
+      scales.stride(1));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
 }
 
 std::variant<at::Tensor, std::vector<at::Tensor>> k31_mxfp4_epilogue(

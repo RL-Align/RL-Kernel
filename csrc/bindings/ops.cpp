@@ -262,6 +262,10 @@ void deterministic_collective_rocm_ipc_all_gather_input(
 bool det_gemm_sm90_compiled();
 torch::Tensor det_gemm_fwd(torch::Tensor a, torch::Tensor b);
 torch::Tensor det_gemm_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt);
+torch::Tensor det_gemm_grouped_rhs_transposed(torch::Tensor a, torch::Tensor bt,
+                                              torch::Tensor row_group);
+int64_t det_gemm_group_row_tile();
+torch::Tensor det_gemm_naive_rhs_transposed(torch::Tensor a, torch::Tensor bt);
 torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_db(torch::Tensor a, torch::Tensor dc);
 torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc);
@@ -1009,6 +1013,8 @@ torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
 // Kimi K3.1 MXFP4 weight dequantization and reproducible epilogue.
 torch::Tensor k31_mxfp4_dequant_bf16(const torch::Tensor& packed, const torch::Tensor& scales);
 torch::Tensor k31_mxfp4_dequant_fp32(const torch::Tensor& packed, const torch::Tensor& scales);
+torch::Tensor k31_mxfp4_dequant_indexed(torch::Tensor packed, torch::Tensor scales,
+                                        torch::Tensor index, std::optional<torch::Tensor> dst);
 std::variant<torch::Tensor, std::vector<torch::Tensor>> k31_mxfp4_epilogue(
     const torch::Tensor& acc, const std::optional<torch::Tensor>& row_scale,
     const std::optional<torch::Tensor>& col_scale, const std::optional<torch::Tensor>& delta,
@@ -1224,6 +1230,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("packed"), py::arg("scales"));
     m.def("k31_mxfp4_dequant_fp32", &k31_mxfp4_dequant_fp32,
           py::arg("packed"), py::arg("scales"));
+    m.def("k31_mxfp4_dequant_indexed", &k31_mxfp4_dequant_indexed,
+          "BF16 [G,R,C] of the experts index[G] (negative: left unwritten), into out if given",
+          py::arg("packed"), py::arg("scales"), py::arg("index"), py::arg("out") = std::nullopt);
     m.def("k31_mxfp4_epilogue", &k31_mxfp4_epilogue,
           py::arg("acc"), py::arg("row_scale") = py::none(), py::arg("col_scale") = py::none(),
           py::arg("delta") = py::none(), py::arg("lora_scale") = 1.0f,
@@ -1516,6 +1525,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "det_gemm_fwd_rhs_transposed",
         &det_gemm_fwd_rhs_transposed,
         "Batch-invariant deterministic GEMM with physical Bt[N,K] (C=A@Bt^T)");
+    m.def(
+        "det_gemm_grouped_rhs_transposed",
+        &det_gemm_grouped_rhs_transposed,
+        "Grouped batch-invariant deterministic GEMM: row r uses Bt[row_group[r]] (BF16)");
+    m.def("det_gemm_group_row_tile", &det_gemm_group_row_tile,
+          "Rows per group tile the grouped GEMM needs on this device (1: no padding)");
+    m.def("det_gemm_naive_rhs_transposed", &det_gemm_naive_rhs_transposed,
+          "Scalar reference of det_gemm_fwd_rhs_transposed (tests)");
     m.def("det_gemm_da", &det_gemm_da, "Batch-invariant deterministic GEMM backward dA (dC@B^T)");
     m.def("det_gemm_db", &det_gemm_db, "Batch-invariant deterministic GEMM backward dB (A^T@dC)");
     m.def(
