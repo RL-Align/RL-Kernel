@@ -22,13 +22,14 @@ from tests.models.pi05.test_trajectory import record  # noqa: F401
 pytestmark = pytest.mark.unit
 
 CALLS = [
-    ("token_linear", "bfloat16", (1152, 1152), (1152, 3456), (1152, 4304), (4304, 1152)),
-    ("token_linear", "bfloat16", (1152, 2048), (2048, 2048), (2048, 256), (2048, 2560)),
-    ("token_linear", "bfloat16", (2048, 16384), (16384, 2048), (1024, 2048), (1024, 256)),
-    ("token_linear", "bfloat16", (1024, 2560), (2048, 1024), (1024, 4096), (4096, 1024)),
+    ("token_linear", "bfloat16")
+    + ((1152, 1152), (1152, 3456), (1152, 4304), (4304, 1152), (1152, 2048), (2048, 2048))
+    + ((2048, 256), (2048, 2560), (2048, 16384), (16384, 2048), (1024, 2048), (1024, 256))
+    + ((1024, 2560), (2048, 1024), (1024, 4096), (4096, 1024)),
     ("time_features", "float32", (1024,)),
-    ("fp32_linear", "float32", (588, 1152), (1024, 1024), (32, 1024), (1024, 32), (1024, 3072)),
-    ("fp32_linear", "float32", (2048, 1024), (1024, 512), (512, 256), (256, 1)),
+    ("fp32_linear", "float32")
+    + ((588, 1152), (1024, 1024), (32, 1024), (1024, 32), (1024, 3072))
+    + ((2048, 1024), (1024, 512), (512, 256), (256, 1)),
     ("patch_embed", "float32", (588, 1152)),
     ("layer_norm", "bfloat16", (1152,)),
     ("gelu", "bfloat16", (4304,)),
@@ -89,10 +90,7 @@ def test_strict_run(profile, prefix_cache):
 
 
 def test_approved_shapes():
-    approved = {operator: (dtype, set()) for operator, dtype, *_ in CALLS}
-    for operator, _, *shapes in CALLS:
-        approved[operator][1].update(shapes)
-    assert OPERATORS == approved
+    assert OPERATORS == {operator: (dtype, set(shapes)) for operator, dtype, *shapes in CALLS}
 
 
 # Half of an approved name is not approved either.
