@@ -46,12 +46,21 @@ class DistillFactors:
     rank = 128
     alpha = 64
 
-    def delta(self, x: torch.Tensor) -> torch.Tensor:
-        """Return the unmerged delta at unit multiplier."""
+    def to(self, device: torch.device | str) -> "DistillFactors":
+        """Move all projection weights once before denoising."""
+        return DistillFactors(
+            self.down.to(device=device), tuple(w.to(device=device) for w in self.up)
+        )
+
+    def delta(self, x: torch.Tensor, *, multiplier: float = 1.0) -> torch.Tensor:
+        """Apply the phase multiplier before the released alpha scale."""
         hidden = F.linear(x.to(self.down.dtype), self.down).chunk(len(self.up), dim=-1)
         parts = [F.linear(h, w) for h, w in zip(hidden, self.up, strict=True)]
         out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
-        return out.to(x.dtype) * (self.alpha / self.rank)
+        out = out.to(x.dtype)
+        if multiplier != 1.0:
+            out = out * multiplier
+        return out * (self.alpha / self.rank)
 
 
 def _read_target(state, name, weight, splits):
