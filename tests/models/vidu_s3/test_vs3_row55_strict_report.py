@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from benchmarks.vidu_s3 import row55_strict_gate as g
@@ -98,6 +100,22 @@ def test_operator_split_puts_the_largest_slowdown_first():
     assert [r["family"] for r in rows] == ["norm", "outside the call sites", "mlp"]
     assert [r["delta_ms"] for r in rows] == pytest.approx([25.0, 15.0, 5.0])
     assert sum(r["strict_ms"] for r in rows) == pytest.approx(195.0)
+
+
+def test_charts_are_drawn_from_the_report(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    from benchmarks.vidu_s3 import plot_row55_strict as plot
+
+    prof = (
+        run_report("native", 0.1, operator_ms={"norm": 10.0}),
+        run_report("strict", 0.13, operator_ms={"norm": 35.0}),
+    )
+    path = tmp_path / "strict_report.json"
+    path.write_text(json.dumps(build(prof=prof)))
+    out = tmp_path / "charts"
+    monkeypatch.setattr("sys.argv", ["plot", str(path), "--out", str(out)])
+    assert plot.main() == 0
+    assert {p.name for p in out.iterdir()} == {"latency.png", "operators.png"}
 
 
 def test_loose_bounds_and_single_runs_are_refused():

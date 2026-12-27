@@ -77,6 +77,10 @@ def latency(arms: dict[str, list[dict[str, Any]]], role: str) -> dict[str, Any]:
             "p90": sorted(s)[min(len(s) - 1, int(0.9 * len(s)))],
             "p50_second_half": median(late),
             "p50_per_repeat": [median(series([r], role)) for r in reports],
+            # median over the repeats, chunk by chunk
+            "per_chunk_seconds": [
+                median(c) for c in zip(*(series([r], role) for r in reports), strict=True)
+            ],
         }
     return rows
 
@@ -186,6 +190,7 @@ def build_report(
         "distance_per_family": families,
         "distance_per_engine_call": shd["distances"]["per_engine_call"],
         "audit": audit,
+        "warmup_calls": WARMUP_CALLS,
         "latency_steady_seconds": lat,
         "performance": performance,
         "operator_split_ms": operator_split(*profile) if profile else None,
