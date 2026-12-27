@@ -1203,7 +1203,11 @@ def finish(args: argparse.Namespace) -> None:
         with (case / contract.METRICS).open("x") as file:
             file.write(json.dumps(metrics, indent=1, sort_keys=True) + "\n")
         runs |= recorded["runs"]
-        digest = contract.write_manifest(case, layout, runs=runs, encoding=recorded["encoding"])
+        try:
+            digest = contract.write_manifest(case, layout, runs=runs, encoding=recorded["encoding"])
+        except BaseException:
+            (case / contract.METRICS).unlink()  # Else the next try stops at this file.
+            raise
         print(layout.case_id, digest, flush=True)
 
 

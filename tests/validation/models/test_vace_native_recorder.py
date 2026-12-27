@@ -2,6 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import hashlib
+import json
 import math
 from types import SimpleNamespace
 
@@ -649,3 +650,30 @@ def test_merged_results():
     results[0][1]["stored"] = True
     with pytest.raises(ValueError, match="must have stored"):
         recorder.merge_results(results, {}, "condition")
+
+
+def test_refused_finish_can_run_again(tmp_path, monkeypatch):
+    layout = contract.CaseLayout("vace-noref")
+    (tmp_path / layout.case_id).mkdir()
+    recorded = {"runs": {"record": {"condition_sha256": "c"}}, "encoding": {}}
+    (tmp_path / f"{layout.case_id}.record.json").write_text(json.dumps(recorded))
+    monkeypatch.setattr(recorder, "program_differences", lambda *_: {})
+    monkeypatch.setattr(recorder, "merge_results", lambda *_: ({"processes": {}}, {}))
+    metrics = tmp_path / layout.case_id / contract.METRICS
+    args = SimpleNamespace(set=tmp_path, runs=tmp_path, fixtures=["vace-noref"])
+
+    def refuse(*_, **__):
+        assert metrics.exists()
+        raise ValueError("refused")
+
+    monkeypatch.setattr(contract, "write_manifest", refuse)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="refused"):
+            recorder.finish(args)
+        assert not metrics.exists()
+    monkeypatch.setattr(contract, "write_manifest", lambda *_, **__: "digest")
+    recorder.finish(args)
+    assert metrics.exists()
+    with pytest.raises(FileExistsError):
+        recorder.finish(args)
+    assert metrics.exists()
