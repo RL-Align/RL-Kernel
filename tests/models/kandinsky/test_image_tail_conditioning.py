@@ -579,6 +579,8 @@ def _pinned_token_types(tokens, ids, weight, grid):
 def test_token_types_meet_their_tier(grid, centred, dtype, device):
     """The value and the token gradient: elementwise. The weight gradient of each type: reduction,
     only printed if the mean of the output gradient is removed. The bits are always the pinned ones.
+    The reference is in FP64, because on the CPU its weight gradient in FP32 is less exact than the
+    graded one, and changes from run to run.
     """
     batch, frames, width = 1 if grid[0] == 32 else 2, grid[0], 256
     tokens = _normal((batch, math.prod(grid), width), 60, device, dtype)
@@ -603,7 +605,7 @@ def test_token_types_meet_their_tier(grid, centred, dtype, device):
     actual = run(image_tail.add_token_types, tokens, weight)
     pinned = run(lambda *args: _pinned_token_types(*args, grid), tokens, weight)
     assert all(_same_bits(x, y) for x, y in zip(actual, pinned, strict=True))
-    expected = run(reference, tokens.float(), weight.float())
+    expected = run(reference, tokens.double(), weight.double())
     tiers = [("elementwise", "forward_accuracy"), ("elementwise", "gradient_accuracy")]
     tiers += [("reduction", "gradient_accuracy")] * 2
 
