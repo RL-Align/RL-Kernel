@@ -139,3 +139,11 @@ def test_grade_refuses_a_broadcast():
     for tensors in ((NATIVE[:1], NATIVE, REFERENCE), (NATIVE, NATIVE, REFERENCE[:1])):
         with pytest.raises(ValueError, match="^shape"):
             grade(*tensors, LIMIT)
+
+
+def test_bit_equal_needs_the_same_dtype():
+    """The same values in another dtype have no error, but are other bits."""
+    native = torch.tensor([1.0, -0.5, 2.0], dtype=torch.bfloat16)
+    assert grade(native, native, native.float(), (0.1, 0.1)).bit_equal
+    widened = grade(native.float(), native, native.float(), (0.1, 0.1))
+    assert widened.verdict == "pass" and widened.to_native == (0, 0) and not widened.bit_equal
