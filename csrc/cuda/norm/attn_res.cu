@@ -695,8 +695,8 @@ unsigned persistent_grid(K kern, size_t smem, int64_t tokens) {
 
 template <int E, typename F>
 bool dispatch_g(int G, F&& f) {
-  if (G == 1) { f(IC<E>{}, IC<1>{}); return true; }
-  if (G == 2) { f(IC<E>{}, IC<2>{}); return true; }
+  if (G == 1) { return f(IC<E>{}, IC<1>{}); }
+  if (G == 2) { return f(IC<E>{}, IC<2>{}); }
   return false;
 }
 
@@ -715,6 +715,14 @@ bool dispatch_eg(int E, int G, F&& f) {
     default: return false;
   }
 }
+
+constexpr bool fits_shared_memory(size_t dynamic_bytes, size_t static_bytes, size_t limit) {
+  return dynamic_bytes + static_bytes <= limit;
+}
+
+// E=4, G=2, FP32: staging dout adds 32 KiB to the backward request.
+static_assert(fits_shared_memory(128 * 1024, 1024, 129 * 1024));
+static_assert(!fits_shared_memory(160 * 1024, 1024, 160 * 1024));
 
 // Whether the register-staged kernels apply: BF16/FP32, 16-byte aligned, H % 8 == 0 and the
 // per-thread register budget (E * G * 16-byte words per group) is within kFastRegBudget.
@@ -756,12 +764,19 @@ void attn_res_fwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor 
         auto kern = rl_attnres::attn_res_fwd_fast<T, kE, kG>;
         const size_t smem = static_cast<size_t>(kE) * kG * (8 * sizeof(T) / 16) *
                             rl_attnres::kThreads * sizeof(uint4);
+        // The opt-in limit includes the kernel's static reduction buffers.
+        cudaFuncAttributes attr{};
+        C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, kern));
+        if (!fits_shared_memory(smem, attr.sharedSizeBytes,
+                                at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin))
+          return false;
         C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             static_cast<int>(smem)));
         kern<<<persistent_grid(kern, smem, s.tokens), rl_attnres::kThreads, smem, stream>>>(
                 static_cast<const T*>(prefix.data_ptr()), static_cast<const T*>(block.data_ptr()),
                 sw.data_ptr<float>(), static_cast<T*>(out.data_ptr()), stats.data_ptr<float>(),
                 s.tokens, s.H, static_cast<float>(eps));
+        return true;
       });
     };
     done = prefix.scalar_type() == torch::kBFloat16 ? launch(__nv_bfloat16{}) : launch(float{});
@@ -820,6 +835,12 @@ void attn_res_bwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor 
         auto kern = rl_attnres::attn_res_bwd_fast<T, kE, kG>;
         const size_t smem = static_cast<size_t>(kE + 1) * kG * (8 * sizeof(T) / 16) *
                             rl_attnres::kThreads * sizeof(uint4);
+        // The opt-in limit includes the kernel's static reduction buffers.
+        cudaFuncAttributes attr{};
+        C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, kern));
+        if (!fits_shared_memory(smem, attr.sharedSizeBytes,
+                                at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin))
+          return false;
         C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             static_cast<int>(smem)));
         kern<<<persistent_grid(kern, smem, s.tokens), rl_attnres::kThreads, smem, stream>>>(
@@ -827,6 +848,7 @@ void attn_res_bwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor 
                 sw.data_ptr<float>(), static_cast<const T*>(dout.data_ptr()),
                 stats.data_ptr<float>(), static_cast<T*>(d_prefix.data_ptr()),
                 static_cast<T*>(d_block.data_ptr()), dswp, s.tokens, s.H);
+        return true;
       });
     };
     done = prefix.scalar_type() == torch::kBFloat16 ? launch(__nv_bfloat16{}) : launch(float{});
