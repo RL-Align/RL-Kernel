@@ -169,3 +169,12 @@ def test_mean_gradient():
     a, b = {"x": torch.ones(2)}, {"x": torch.full((2,), 3.0)}
     assert torch.equal(T.mean_gradient({1: a, 2: b})["x"], torch.full((2,), 2.0))
     assert torch.equal(a["x"], torch.ones(2))
+
+
+def test_pooled_gradients_average_before_they_compare():
+    e = [{"x": torch.tensor([1.0, 0.0])}, {"x": torch.tensor([0.0, 1.0])}]
+    sums = {("flow", "a", 1): [e[0], e[1], 1], ("flow", "b", 1): [e[1], e[0], 1]}
+    by_case = T.pooled(sums, lambda loss, name, seed: f"{loss}/{name}")
+    assert [by_case[k]["cosine"] for k in ("flow/a", "flow/b")] == [0.0, 0.0]
+    whole = T.pooled(sums, lambda loss, name, seed: loss)["flow"]
+    assert whole["cosine"] == pytest.approx(1.0) and whole["norm_ratio"] == pytest.approx(1.0)

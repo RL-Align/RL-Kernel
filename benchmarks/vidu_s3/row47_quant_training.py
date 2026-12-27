@@ -50,7 +50,7 @@ import json  # noqa: E402
 import math  # noqa: E402
 import pathlib  # noqa: E402
 import time  # noqa: E402
-from collections.abc import Iterable, Iterator, Mapping, Sequence  # noqa: E402
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence  # noqa: E402
 from dataclasses import dataclass, replace  # noqa: E402
 from itertools import product  # noqa: E402
 from typing import Any  # noqa: E402
@@ -463,6 +463,26 @@ def update_product(x: Mapping[str, Tensor], ref: Mapping[str, Tensor]) -> dict[s
     return _summary(dot, xx, rr)
 
 
+def add(total: Mapping[str, Tensor], g: Mapping[str, Tensor]) -> dict[str, Tensor]:
+    return {**total, **{n: total[n] + t if n in total else t for n, t in g.items()}}
+
+
+def pooled(
+    sums: Mapping[tuple[str, str, int], Sequence[Any]], group: Callable[[str, str, int], str]
+) -> dict[str, dict[str, float]]:
+    """The two arms' mean gradients over every chunk of a group of sessions, compared."""
+    totals: dict[str, list[Any]] = {}
+    for k, (x, r, n) in sums.items():
+        old = totals.get(group(*k), [{}, {}, 0])
+        totals[group(*k)] = [add(old[0], x), add(old[1], r), old[2] + n]
+    return {
+        k: cosine_and_ratio(
+            {name: t / n for name, t in x.items()}, {name: t / n for name, t in r.items()}
+        )
+        for k, (x, r, n) in totals.items()
+    }
+
+
 def layer_of(name: str) -> int:
     return int(name.split(".")[1])
 
@@ -487,7 +507,7 @@ def compare(a: argparse.Namespace) -> int:
             continue
         mine = load(arm)
         rows, layers = [], []
-        batch: dict[str, dict[str, list[Any]]] = {}
+        sums: dict[tuple[str, str, int], list[Any]] = {}  # per session: summed gradients, count
         for key, chunks in ref["grads"].items():
             loss, name, seed = key.split("/")
             for chunk, g in chunks.items():
@@ -499,18 +519,14 @@ def compare(a: argparse.Namespace) -> int:
                     pick = {n for n in r if layer_of(n) == layer}
                     part = cosine_and_ratio({n: x[n] for n in pick}, {n: r[n] for n in pick})
                     layers.append(row | {"layer": layer, **part})
-                per = batch.setdefault(loss, {"x": [], "r": []})
-                per["x"].append(x)
-                per["r"].append(r)
+                old = sums.get((loss, name, int(seed)), [{}, {}, 0])
+                sums[loss, name, int(seed)] = [add(old[0], x), add(old[1], r), old[2] + 1]
         report["arms"][arm] = {
             "gradient": rows,
             "gradient_by_layer": layers,
-            "batch_gradient": {
-                loss: cosine_and_ratio(
-                    mean_gradient(dict(enumerate(b["x"]))), mean_gradient(dict(enumerate(b["r"])))
-                )
-                for loss, b in batch.items()
-            },
+            "batch_gradient": pooled(sums, lambda loss, name, seed: loss),
+            "batch_gradient_by_case": pooled(sums, lambda loss, name, seed: f"{loss}/{name}"),
+            "batch_gradient_by_seed": pooled(sums, lambda loss, name, seed: f"{loss}/{seed}"),
             "update": {
                 key: update_product(gpu(mine["adapter"][key]), gpu(ad))
                 for key, ad in ref["adapter"].items()
