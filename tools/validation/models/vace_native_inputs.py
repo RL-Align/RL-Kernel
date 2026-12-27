@@ -19,10 +19,12 @@ import inspect
 import json
 import math
 import os
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
+from itertools import pairwise, permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -269,32 +271,44 @@ def input_digests(condition: Tensor, text: Mapping[str, Tensor]) -> dict[str, st
     return {name: contract.tensor_sha256(value) for name, value in values.items()}
 
 
+def set_tf32(allowed: bool) -> None:
+    """TF32 for matmul and for cuDNN; torch has one switch for each."""
+    torch.backends.cuda.matmul.allow_tf32 = allowed
+    torch.backends.cudnn.allow_tf32 = allowed
+
+
+def read_flags() -> dict[str, Any]:
+    """The settings that can change bits, as torch reports them now."""
+    return {
+        "matmul_allow_tf32": torch.backends.cuda.matmul.allow_tf32,
+        "cudnn_allow_tf32": torch.backends.cudnn.allow_tf32,
+        "cudnn_benchmark": torch.backends.cudnn.benchmark,
+        "cudnn_deterministic": torch.backends.cudnn.deterministic,
+        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+        "cuda_launch_blocking": os.environ.get("CUDA_LAUNCH_BLOCKING"),
+    }
+
+
 def run_record(arm: str, condition: str, **fields: Any) -> dict[str, Any]:
     """The record of one run as ``check_run`` wants it, with what only the caller knows."""
-    found, backend = fields["identity"], fields["kernels"]["forward"]["backend"]
+    found, kernels = fields["identity"], fields["kernels"]
+    # ``capture`` has kernels by step, all with the same backend.
+    kernel = next(iter(kernels.values()))["backward"] if arm == "capture" else kernels["forward"]
     versions = "-".join(f"{name}{found['versions'][name]}" for name in ("torch", "diffusers"))
     card = found["gpu"].lower().replace(" ", "-")
-    limits = arm.removesuffix("/blocks") in contract.LIMIT_ARMS
-    # The engine keeps its own setting; ``Arm.settings`` makes that of the others.
-    tf32 = torch.backends.cuda.matmul.allow_tf32 if arm == "omni" else not limits
-    program = arm if arm == "omni" else "diffusers" if arm.startswith("diffusers") else "recipe"
+    plain = arm.removesuffix("/blocks") in (*contract.LIMIT_ARMS, "capture", "omni")
+    direct = arm.startswith("diffusers") or arm == "capture"
+    program = arm if arm == "omni" else "diffusers" if direct else "recipe"
     return {
         "run_id": uuid4().hex,
         "process_id": PROCESS_ID,
         "started_at": STARTED_AT,
         "source": "pipeline" if arm == "record" else "direct",
-        "profile_id": f"cuda-sm{'%d%d' % tuple(found['sm'])}-{card}-{versions}-{backend}",
+        "profile_id": f"cuda-sm{'%d%d' % tuple(found['sm'])}-{card}-{versions}-{kernel['backend']}",
         "program": contract.PROGRAMS[program],
-        "autocast": "none" if limits or arm == "omni" else "bfloat16",
+        "autocast": "none" if plain else "bfloat16",
         "condition_sha256": condition,
-        "flags": {
-            "matmul_allow_tf32": tf32,
-            "cudnn_allow_tf32": torch.backends.cudnn.allow_tf32,
-            "cudnn_benchmark": torch.backends.cudnn.benchmark,
-            "cudnn_deterministic": torch.backends.cudnn.deterministic,
-            "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
-            "cuda_launch_blocking": os.environ.get("CUDA_LAUNCH_BLOCKING"),
-        },
+        "flags": read_flags(),
         "memory": {"peak_reserved_bytes": torch.cuda.max_memory_reserved()},
         **fields,
     }
@@ -339,7 +353,11 @@ def check_backward(events: Iterable[Any], calls: int, backend: str, dtype: str) 
 
 
 def check_fp32_attention(device: str = "cuda", tokens: int = 1536) -> float:
-    """Largest relative L2 error of FP32 attention and its gradients against FP64; at most 1e-5."""
+    """Largest relative L2 error of FP32 attention and its gradients against FP64; at most 1e-5.
+
+    Turns TF32 off, as in the limit arms.
+    """
+    set_tf32(False)
     generator = torch.Generator().manual_seed(0)
     *inputs, gradient = torch.randn(4, 1, 12, tokens, 128, generator=generator)
 
@@ -463,23 +481,60 @@ def observed_hints(
             handle.remove()
 
 
+@contextmanager
+def checked_adapter(model: torch.nn.Module, on: bool) -> Iterator[None]:
+    """Refuse calls of ``model`` in which an adapter layer did not use its factors, or did if off.
+
+    Counts the calls that arrive at the factors. A block without any call of a layer is refused.
+    """
+    from peft.tuners.lora import LoraLayer
+
+    calls: Counter = Counter()
+
+    def count(key: Any) -> Callable:
+        return lambda *_: calls.update([key])
+
+    layers = {name: x for name, x in model.named_modules() if isinstance(x, LoraLayer)}
+    hooks = [x.register_forward_hook(count(name)) for name, x in layers.items()]
+    for name, layer in layers.items():
+        hooks += [x.register_forward_hook(count((name, "B"))) for x in layer.lora_B.values()]
+    try:
+        yield
+    finally:
+        for hook in hooks:
+            hook.remove()
+    wrong = [name for name in layers if calls[name, "B"] != (calls[name] if on else 0)]
+    if wrong or not any(calls[name] for name in layers):
+        state = "on" if on else "off"
+        raise RuntimeError(f"the adapter was not {state} in {len(wrong)} of {len(layers)} layers")
+
+
 class Arm:
     """One program and precision, called directly with the recorded tensors."""
 
-    def __init__(self, name: str, transformer: Any, adapter: Any):
+    def __init__(self, name: str, transformer: Any, adapter: Any, device: str = "cuda"):
         self.name, self.transformer, self.adapter = name, transformer, adapter
+        self.device, self.adapted = device, name.endswith("_adapter")
+        self.flags: dict[str, Any] = {}
+
+    def check_adapter(self) -> Any:
+        return checked_adapter(self.transformer, self.adapted)
 
     @contextmanager
     def settings(self) -> Iterator[None]:
-        """Adapter on or off. TF32 and autocast as in the recipe, but not in the limit arms."""
-        limits = self.name in contract.LIMIT_ARMS
-        torch.backends.cuda.matmul.allow_tf32 = not limits
+        """Adapter on or off. TF32 and autocast as in the recipe, but not in the limit arms.
+
+        ``flags`` keeps what torch reported at the end.
+        """
+        set_tf32(self.name not in contract.LIMIT_ARMS)
         autocast = self.name.startswith("diffusers_autocast")  # The recipe's model has its own.
         with (
-            nullcontext() if self.name.endswith("_adapter") else self.adapter.disable_adapter(),
+            nullcontext() if self.adapted else self.adapter.disable_adapter(),
             torch.autocast("cuda", torch.bfloat16) if autocast else nullcontext(),
+            self.check_adapter(),
         ):
             yield
+            self.flags = read_flags()
 
     def __call__(
         self,
@@ -490,7 +545,7 @@ class Arm:
         **changes: Any,
     ) -> tuple[Tensor, list[Tensor]]:
         """Velocity, and hints before the scale."""
-        inputs = arm_inputs(trajectory, self.name, step, branch) | changes
+        inputs = arm_inputs(trajectory, self.name, step, branch, self.device) | changes
         with self.settings(), observed_hints(self.transformer, replacements) as hints:
             velocity = self.transformer(**inputs)[0]
         return velocity if self.name in contract.LIMIT_ARMS else velocity.float(), hints
@@ -515,10 +570,11 @@ def _outputs(block: str, output: Any) -> dict[str, Tensor]:
 
 def capture_blocks(
     transformer: Any, blocks: Sequence[str], loss: Callable[[], Tensor]
-) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
+) -> tuple[dict[str, Tensor], dict[str, Tensor], list[Any]]:
     """Inputs of the blocks and the gradient that reaches each output, from one backward.
 
-    ``loss`` calls the model once with gradients. Returns these, and the outputs. The gradient of an
+    ``loss`` calls the model once with gradients. Returns these, the outputs, and the profiler
+    events of the backward. The gradient of an
     output is the part from outside the block: a control block computes its hint from its other
     output, and that path belongs to the block. A control block after the first does not use the
     hidden states of the main chain, so they are left out.
@@ -557,7 +613,9 @@ def capture_blocks(
         for value in weights:
             value.requires_grad_(True)
         with torch.enable_grad():
-            gradients = torch.autograd.grad(loss(), list(outputs.values()))
+            value = loss()
+            with torch.profiler.profile(record_shapes=True) as profiler:
+                gradients = torch.autograd.grad(value, list(outputs.values()))
     finally:
         for value in weights:
             value.requires_grad_(False)
@@ -565,7 +623,25 @@ def capture_blocks(
             handle.remove()
     for name, value in zip(outputs, gradients, strict=True):
         captured[name.replace(".output.", ".output_grad.")] = value
-    return captured, {name: value.detach() for name, value in outputs.items()}
+    detached = {name: value.detach() for name, value in outputs.items()}
+    return captured, detached, list(profiler.events())
+
+
+def captured_loss(
+    transformer: Any, trajectory: Any, step: int, sde_step: Callable
+) -> tuple[Tensor, dict[str, Any]]:
+    """The recipe's loss on the BF16 model, with gradients through the positive branch only.
+
+    Returns also the attention kernel of each branch.
+    """
+    velocity, kernels = {}, {}
+    device = str(next(transformer.parameters()).device)
+    for branch in contract.BRANCHES:
+        inputs = arm_inputs(trajectory, "diffusers_bf16", step, branch, device)
+        with torch.set_grad_enabled(branch == "positive"), profiled_call(transformer) as events:
+            velocity[branch] = transformer(**inputs)[0]
+        kernels[branch] = common.check_attention(events, CALLS)
+    return -recipe_log_prob(sde_step, trajectory, step, velocity).mean(), kernels
 
 
 def replay_blocks(
@@ -575,12 +651,14 @@ def replay_blocks(
     dtype: torch.dtype,
     *,
     adapter: bool,
-) -> dict[str, Tensor]:
+) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
     """Run each block alone on captured inputs: outputs, and gradients of inputs and weights.
 
     With the adapter only its factors count as weights. The rotary tables keep their precision.
+    Returns also the tensors that the blocks got, by their captured names.
     """
     result: dict[str, Tensor] = {}
+    used: dict[str, Tensor] = {}
     for block in blocks:
         module, prefix = transformer.get_submodule(block), f"{block}.input."
         inputs = {k.removeprefix(prefix): v for k, v in captured.items() if k.startswith(prefix)}
@@ -597,21 +675,23 @@ def replay_blocks(
                 value.requires_grad_(True)
             with torch.enable_grad():
                 outputs = _outputs(block, module(**inputs, **unused, rotary_emb=rotary))
-                reaching = [
-                    captured[name.replace(".output.", ".output_grad.")].to(value.dtype)
-                    for name, value in outputs.items()
-                ]
+                names = {k: k.replace(".output.", ".output_grad.") for k in outputs}
+                reaching = {name: captured[name].to(outputs[k].dtype) for k, name in names.items()}
                 gradients = torch.autograd.grad(
-                    list(outputs.values()), [*inputs.values(), *weights.values()], reaching
+                    list(outputs.values()),
+                    [*inputs.values(), *weights.values()],
+                    list(reaching.values()),
                 )
         finally:
             for value in weights.values():
                 value.requires_grad_(False)
-        names = [f"{block}.input_grad.{name}" for name in inputs]
-        names += [f"{block}.weight_grad.{name}" for name in weights]
+        gradient_names = [f"{block}.input_grad.{name}" for name in inputs]
+        gradient_names += [f"{block}.weight_grad.{name}" for name in weights]
         result |= {name: value.detach() for name, value in outputs.items()}
-        result |= dict(zip(names, gradients, strict=True))
-    return result
+        result |= dict(zip(gradient_names, gradients, strict=True))
+        used |= {f"{prefix}{name}": value.detach() for name, value in inputs.items()} | reaching
+        used |= {f"{prefix}rotary_emb.{i}": table for i, table in enumerate(rotary)}
+    return result, used
 
 
 def check_digests(expected: Mapping[str, str], result: Mapping[str, Tensor]) -> None:
@@ -683,6 +763,7 @@ def record(args: argparse.Namespace) -> None:
         with (
             profiled_call(pipeline.transformer) as events,
             Observer(pipeline.transformer, text, hint_step=-1, steps=steps) as seen,
+            checked_adapter(pipeline.transformer, True),
         ):
             latents, log_probs, condition = sample_recipe(recipe, fixture, text, number)
         rollout = SimpleNamespace(
@@ -826,42 +907,44 @@ def capture(args: argparse.Namespace) -> None:
         args.recipe / SAMPLER, "sde_step_with_logprob", {"torch": torch, "math": math}
     )
     (transformer,), sources = load_diffusers(args.model, [torch.bfloat16])
+    weights = contract.weights_record(dict(transformer.named_parameters()))
     transformer.cuda().enable_gradient_checkpointing()
-    torch.backends.cuda.matmul.allow_tf32 = False
-    digests, kernel = {}, None
+    set_tf32(False)
+    digests, kernels, block_inputs = {}, {}, {}
     # The backward runs the main blocks after the replayed one, and the control blocks after it.
     control, main = (int(name.split(".")[1]) for name in layout.blocks)
     calls = 2 * (len(transformer.blocks) - main - 1 + len(transformer.vace_blocks) - control - 1)
     for step in layout.block_steps:
+        forward: dict[str, Any] = {}
 
-        def loss(step: int = step) -> Tensor:
-            inputs = {
-                b: arm_inputs(trajectory, "diffusers_bf16", step, b) for b in contract.BRANCHES
-            }
-            with torch.no_grad():
-                negative = transformer(**inputs["negative"])[0]
-            velocity = {"negative": negative, "positive": transformer(**inputs["positive"])[0]}
-            return -recipe_log_prob(sde_step, trajectory, step, velocity).mean()
+        def loss(step: int = step, forward: dict[str, Any] = forward) -> Tensor:
+            value, found = captured_loss(transformer, trajectory, step, sde_step)
+            forward.update(found)
+            return value
 
-        with torch.profiler.profile(record_shapes=True) if kernel is None else nullcontext() as p:
-            captured, outputs = capture_blocks(transformer, layout.blocks, loss)
-        kernel = kernel or check_backward(p.events(), calls, *KERNELS[torch.bfloat16])
+        captured, outputs, events = capture_blocks(transformer, layout.blocks, loss)
+        kernels[f"step-{step:02d}"] = {
+            "forward": forward,
+            "backward": check_backward(events, calls, *KERNELS[torch.bfloat16]),
+        }
+        block_inputs[f"step-{step:02d}"] = contract.replay_digests(captured)
         contract.write_tensors(
             case, f"blocks/{step:02d}-inputs.safetensors", captured, condition, layout
         )
         digests[step] = {
             name: contract.tensor_sha256(value.cpu()) for name, value in outputs.items()
         }
-    write_result(
-        args.set,
-        layout,
+    run = run_record(
         "capture",
-        started,
-        sources={"identity-grpo": recipe, **sources},
+        condition,
+        kernels=kernels,
+        block_inputs=block_inputs,
+        adapter_sha256="none",
         identity=environment(packages=PACKAGES, sources=()),
-        backward=kernel,
-        outputs=digests,
+        sources={"identity-grpo": recipe, **sources},
+        **weights,
     )
+    write_result(args.set, layout, "capture", started, runs={"capture": run}, outputs=digests)
 
 
 class Collector:
@@ -911,16 +994,25 @@ def diffusers(args: argparse.Namespace) -> None:
         for kind, suffix in (("base", ""), ("adapter", "_adapter")):
             native, fp32, autocast = (arms[f"diffusers_{p}{suffix}"] for p in precisions)
             digest = adapter if suffix else "none"
-            for arm in (native, fp32, autocast):
-                runs[arm.name] = run_record(
-                    arm.name,
+
+            def add_run(
+                arm: Arm, kernels: Any, key: str, digest: str = digest, **fields: Any
+            ) -> None:
+                runs[key] = run_record(
+                    key,
                     condition,
-                    kernels={"forward": arm.forward_kernel(trajectory), "backward": None},
+                    kernels=kernels,
+                    flags=arm.flags,
                     adapter_sha256=digest,
                     identity=identity,
                     sources=sources,
                     **weights[arm.name.removesuffix("_adapter")],
+                    **fields,
                 )
+
+            for arm in (native, fp32, autocast):
+                kernels = {"forward": arm.forward_kernel(trajectory), "backward": None}
+                add_run(arm, kernels, arm.name)
             measured = measure_steps(
                 layout, trajectory, (native, fp32, autocast), case if args.store else None
             )
@@ -929,16 +1021,13 @@ def diffusers(args: argparse.Namespace) -> None:
             if layout.block_steps:
                 measured = measure_blocks(args.set, layout, condition, (native, fp32), args.store)
                 errors[kind] |= measured.pop("errors")
-                kernels = measured.pop("kernels")
+                kernels, block_inputs = measured.pop("kernels"), measured.pop("block_inputs")
                 for arm in (native, fp32):
-                    runs[f"{arm.name}/blocks"] = run_record(
+                    add_run(
+                        arm,
+                        kernels[arm.name],
                         f"{arm.name}/blocks",
-                        condition,
-                        kernels=kernels[arm.name],
-                        adapter_sha256=digest,
-                        identity=identity,
-                        sources=sources,
-                        **weights[arm.name.removesuffix("_adapter")],
+                        block_inputs=block_inputs[arm.name],
                     )
                 report[kind] |= measured
         for key, run in runs.items():
@@ -958,36 +1047,40 @@ def diffusers(args: argparse.Namespace) -> None:
 def measure_steps(
     layout: contract.CaseLayout, trajectory: Any, arms: Sequence[Arm], case: Path | None
 ) -> dict[str, Any]:
-    """Velocity and hints of the first arm against the second at every step and branch.
+    """Velocity and hints of BF16 against FP32 (``errors``) and autocast, at every position.
 
-    The controls are three wrong results that limits must refuse. ``case`` stores the tensors.
+    The controls are wrong results for the limits: a hint scale of 0.9, two hints exchanged, the
+    other CFG branch, and each hint tensor in the place of the one before it.
+    ``case`` stores the tensors.
     """
-    native, fp32, _ = arms
+    native, fp32, autocast = arms
     condition = contract.condition_sha256(trajectory.condition_latents)
     collected = {arm.name: Collector() for arm in arms}
     errors: dict[str, Any] = {}
-    all_hints: dict[str, Any] = {}
+    others: dict[str, Any] = {}
     controls: dict[str, Any] = {}
     for step in layout.steps:
+        natives: dict[str, dict[str, Tensor]] = {}
         for branch in contract.BRANCHES:
             position = f"step-{step:02d}/{branch}"
-            results = {arm.name: arm(trajectory, step, branch) for arm in arms}
-            for name, (velocity, hints) in results.items():
-                collected[name].add(branch, velocity, hints)
-            (velocity, hints), (reference, exact) = results[native.name], results[fp32.name]
-            errors[position] = {"velocity": measure_errors(velocity, reference)}
-            named, named_exact = (
-                dict(zip(layout.hint_names, x, strict=True)) for x in (hints, exact)
-            )
-            all_hints[position] = pair_errors(named, named_exact)
-            if branch == "negative":
-                continue
-            if step == layout.hint_step:
-                errors[position] |= all_hints[position]
-                for arm, values in ((native, named), (fp32, named_exact)):
-                    if case:
-                        file = f"hints/{arm.name}.safetensors"
-                        contract.write_tensors(case, file, values, condition, layout)
+            named = {}
+            for arm in arms:
+                velocity, hints = arm(trajectory, step, branch)
+                collected[arm.name].add(branch, velocity, hints)
+                named[arm.name] = {
+                    "velocity": velocity,
+                    **dict(zip(layout.hint_names, hints, strict=True)),
+                }
+            errors[position] = pair_errors(named[native.name], named[fp32.name])
+            others[position] = pair_errors(named[native.name], named[autocast.name])
+            if case and (step, branch) == (layout.hint_step, "positive"):
+                for arm in (native, fp32):
+                    values = {name: named[arm.name][name] for name in layout.hint_names}
+                    file = f"hints/{arm.name}.safetensors"
+                    contract.write_tensors(case, file, values, condition, layout)
+            natives[branch] = ours = named[native.name]
+            velocity = ours["velocity"]
+            hints = [ours[name] for name in layout.hint_names]
             middle = len(hints) // 2
             swapped = {middle: hints[middle + 1], middle + 1: hints[middle]}
             scale = 0.9 * trajectory.hint_scales.to(velocity.device, torch.bfloat16)
@@ -998,37 +1091,48 @@ def measure_steps(
                 )[0],
             }
             controls[position] = {k: measure_errors(v, velocity) for k, v in changed.items()}
-            controls[position]["swapped_hint_tensors"] = measure_errors(
-                hints[middle + 1], hints[middle]
+            controls[position]["swapped_hint_tensors"] = {
+                f"{name}/{after}": measure_errors(ours[after], ours[name])
+                for name, after in pairwise(layout.hint_names)
+            }
+        for branch, other in zip(contract.BRANCHES, reversed(contract.BRANCHES), strict=True):
+            controls[f"step-{step:02d}/{branch}"]["other_branch"] = pair_errors(
+                natives[other], natives[branch]
             )
     for arm in arms if case else ():
         file = f"velocity/{arm.name}.safetensors"
         contract.write_tensors(case, file, collected[arm.name].tensors(), condition, layout)
-    return {"errors": errors, "hint_errors": all_hints, "controls": controls}
+    return {"errors": errors, "autocast": others, "controls": controls}
 
 
 def measure_blocks(
     root: Path, layout: contract.CaseLayout, condition: str, arms: Sequence[Arm], store: bool
 ) -> dict[str, Any]:
-    """Outputs and gradients of the captured blocks in both arms, each pass twice."""
+    """Outputs and gradients of the captured blocks in both arms, each pass twice.
+
+    The control ``other_step`` is the result of each other step in the place of the right one.
+    """
     case, recorded = root / layout.case_id, json.loads(_capture_file(root, layout).read_text())
     adapter = arms[0].name.endswith("_adapter")
     kernels: dict[str, Any] = {}
-    errors, repeats, neighbours, previous = {}, {}, {}, None
+    errors, repeats, natives = {}, {}, {}
+    block_inputs: dict[str, dict[str, Any]] = {arm.name: {} for arm in arms}
     for step in layout.block_steps:
         captured = load_file(case / f"blocks/{step:02d}-inputs.safetensors", device="cuda")
         passes: list[dict[str, dict[str, Tensor]]] = []
         for number in (1, 2):
             results = {}
             for arm in arms:
-                dtype, profiled = contract.arm_dtype(arm.name), arm.name not in kernels
-                profiler = torch.profiler.profile(record_shapes=True)
-                with arm.settings(), profiler if profiled else nullcontext():
-                    results[arm.name] = replay_blocks(
+                dtype = contract.arm_dtype(arm.name)
+                with arm.settings(), torch.profiler.profile(record_shapes=True) as profiler:
+                    results[arm.name], used = replay_blocks(
                         arm.transformer, layout.blocks, captured, dtype, adapter=adapter
                     )
-                if profiled:
-                    kernels[arm.name] = replay_kernels(profiler.events(), dtype)
+                digests = contract.replay_digests(used)
+                if block_inputs[arm.name].setdefault(f"step-{step:02d}", digests) != digests:
+                    raise RuntimeError(f"{arm.name} got other inputs in pass {number}")
+                # Refuses every other kernel, so all replays of an arm have this one.
+                kernels[arm.name] = replay_kernels(profiler.events(), dtype)
             native, fp32 = (results[arm.name] for arm in arms)
             errors[f"step-{step:02d}/pass-{number}"] = pair_errors(native, fp32)
             passes.append(results)
@@ -1039,14 +1143,19 @@ def measure_blocks(
         repeats[f"step-{step:02d}"] = {
             name: pair_errors(second[name], first[name]) for name in first
         }
-        if previous is not None:
-            neighbours[f"step-{step:02d}"] = pair_errors(previous, native)
-        previous = native
+        natives[f"step-{step:02d}"] = native
         for name, values in first.items() if store else ():
             contract.write_tensors(
                 case, f"blocks/{step:02d}-{name}.safetensors", values, condition, layout
             )
-    return {"errors": errors, "kernels": kernels, "repeats": repeats, "neighbour_step": neighbours}
+    others = {f"{a}/{b}": pair_errors(natives[b], natives[a]) for a, b in permutations(natives, 2)}
+    return {
+        "errors": errors,
+        "kernels": kernels,
+        "block_inputs": block_inputs,
+        "repeats": repeats,
+        "other_step": others,
+    }
 
 
 def _capture_file(root: Path, layout: contract.CaseLayout) -> Path:
@@ -1088,10 +1197,12 @@ def recipe(args: argparse.Namespace) -> None:
         runs, report = {}, {}
         for name in ("recipe", "recipe_adapter"):
             arm, collected = Arm(name, transformer, peft), Collector()
+            kernels = {"forward": arm.forward_kernel(trajectory), "backward": None}
             runs[name] = run_record(
                 name,
                 condition,
-                kernels={"forward": arm.forward_kernel(trajectory), "backward": None},
+                kernels=kernels,
+                flags=arm.flags,
                 adapter_sha256=(
                     contract.adapter_sha256(load_file(case / contract.ADAPTER))
                     if arm.name.endswith("_adapter")
@@ -1296,7 +1407,7 @@ def trainer_log_probs(
     result = []
     try:
         for step in steps:
-            with torch.enable_grad():
+            with torch.enable_grad(), checked_adapter(transformer, True):
                 values = compute(
                     transformer,
                     pipeline,
@@ -1329,15 +1440,20 @@ def finish(args: argparse.Namespace) -> None:
             for path in sorted(args.runs.glob(f"*/{layout.case_id}.{command}.json"))
         ]
         recorded = json.loads((args.set / f"{layout.case_id}.record.json").read_text())
-        capture = _capture_file(args.set, layout)
-        report = {"program_differences": program_differences(case, layout)}
-        if capture.exists():
-            report["capture"] = json.loads(capture.read_text())
+        differences = program_differences(case, layout)
+        check_reports(results, differences)
+        log_probs = contract.read_trajectory(case, layout).all_log_probs[0].tolist()
+        for command, result in results:
+            if command == "recipe":
+                check_log_probs(log_probs, result["report"])
+        report = {"program_differences": differences}
         condition = recorded["runs"]["record"]["condition_sha256"]
         metrics, runs = merge_results(results, report, condition)
         with (case / contract.METRICS).open("x") as file:
             file.write(json.dumps(metrics, indent=1, sort_keys=True) + "\n")
         runs |= recorded["runs"]
+        if layout.block_steps:
+            runs |= json.loads(_capture_file(args.set, layout).read_text())["runs"]
         try:
             digest = contract.write_manifest(case, layout, runs=runs, encoding=recorded["encoding"])
         except BaseException:
@@ -1382,23 +1498,68 @@ def merge_results(
 
 
 def program_differences(case: Path, layout: contract.CaseLayout) -> dict[str, Any]:
-    """The recipe's stored results against Diffusers 0.43.0 under the same autocast."""
-    result = {}
-    for suffix in ("", "_adapter"):
-        ours, other = (
-            load_file(case / f"velocity/{name}{suffix}.safetensors")
-            for name in ("recipe", "diffusers_autocast")
-        )
-        same = (ours["hint_digests"] == other["hint_digests"]).flatten(2).all(-1)
-        result["adapter" if suffix else "base"] = {
-            f"step-{step:02d}/{branch}": {
-                "velocity": measure_errors(ours[branch][step], other[branch][step]),
-                "same_hints": bool(same[step, index]),
-            }
-            for step in layout.steps
-            for index, branch in enumerate(contract.BRANCHES)
+    """Differences between stored velocities that no limit uses, as ``<result>/<reference>``."""
+    result: dict[str, Any] = {}
+    for kind, suffix in (("base", ""), ("adapter", "_adapter")):
+        pairs = [("recipe", "diffusers_autocast"), ("diffusers_bf16", "diffusers_autocast")]
+        if not suffix and (case / "velocity/omni.safetensors").exists():
+            pairs += [("omni", "diffusers_bf16"), ("omni", "diffusers_fp32")]
+        stored = {
+            name: load_file(case / f"velocity/{name}{suffix}.safetensors")
+            for name in {name for pair in pairs for name in pair}
         }
+        result[kind] = {}
+        for pair in pairs:
+            ours, other = (stored[name] for name in pair)
+            same = (ours["hint_digests"] == other["hint_digests"]).flatten(2).all(-1)
+            result[kind]["/".join(pair)] = {
+                f"step-{step:02d}/{branch}": {
+                    "velocity": measure_errors(
+                        ours[branch][step : step + 1], other[branch][step : step + 1]
+                    ),
+                    "same_hints": bool(same[step, index]),
+                }
+                for step in layout.steps
+                for index, branch in enumerate(contract.BRANCHES)
+            }
     return result
+
+
+def check_reports(
+    results: Iterable[tuple[str, Mapping[str, Any]]], differences: Mapping[str, Any]
+) -> None:
+    """Refuse velocity numbers of a storing process that its stored tensors do not give.
+
+    ``differences`` comes from ``program_differences``. Relative tolerance 1e-9.
+    """
+    for command, result in results:
+        report, reported = result["report"], {}
+        if not result["stored"] or command == "recipe":
+            continue
+        if command == "diffusers":
+            for kind in ("base", "adapter"):
+                reported[kind, "diffusers_bf16/diffusers_autocast"] = {
+                    k: v["velocity"] for k, v in report[kind]["autocast"].items()
+                }
+        else:
+            for name in ("diffusers_bf16", "diffusers_fp32"):
+                values = {k: v[name] for k, v in report["differences"].items()}
+                reported["base", f"omni/{name}"] = values
+        for (kind, pair), values in reported.items():
+            exact = {k: v["velocity"] for k, v in differences[kind][pair].items()}
+            if values.keys() != exact.keys() or not all(
+                math.isclose(x, y, rel_tol=1e-9)
+                for k in exact
+                for x, y in zip(values[k], exact[k], strict=True)
+            ):
+                raise ValueError(f"the stored tensors do not give the reported {kind} {pair}")
+
+
+def check_log_probs(recorded: Sequence[float], report: Mapping[str, Any]) -> None:
+    """The recipe's sampler and trainer must repeat the recorded log-probabilities exactly."""
+    for name in ("sampler_log_prob", "trainer_log_prob"):
+        if report["recipe_adapter"][name] != list(recorded):
+            raise ValueError(f"{name} is not the recorded log-probability")
 
 
 def main() -> None:
