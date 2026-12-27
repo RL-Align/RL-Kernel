@@ -716,6 +716,7 @@ def test_wrong_tensors_are_rejected():
         "types: tokens of another length": lambda: add(tokens[:, :-1], ids, weight),
         "types: samples": lambda: add(tokens, ids.repeat(2, 1), weight),
         "types: none": lambda: add(tokens, None, weight),
+        "types: one dimension": lambda: add(tokens, ids[0], weight),
         "types: int32": lambda: add(tokens, ids.int(), weight),
         "types: 2": lambda: add(tokens, ids * 2, weight),
         "types: -1": lambda: add(tokens, -ids, weight),
