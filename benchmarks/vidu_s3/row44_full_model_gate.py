@@ -7,8 +7,9 @@ same :class:`~rl_engine.models.vidu_s3.update_loop.UpdateLoop` on **all** blocks
 backbone (``--variant avatar-mini | editing-mini | avatar-pro | editing-pro``), with an adapter on
 every dense LoRA target (QKV, output projections, dense MLPs) and the strict attention (FA4,
 Self-Replay in the trainer); ``--arm full`` puts every other operator on its strict kernel too
-(``strict_kernels``, the adapter on the same TMA GEMM as the base weight). The session is the row 53 / 54 one: ten chunks, eviction, and for
-Avatar a prompt and a reference change. For ``--steps`` updates it checks:
+(``strict_kernels``, the adapter on the same TMA GEMM as the base weight). The session is the row
+53 / 54 one: ten chunks, eviction, and for Avatar a prompt and a reference change. For ``--steps``
+updates it checks:
 
 * before every update the grad replay of the window equals the rollout bitwise;
 * after every sync a replay under the trainer's adapter equals a fresh rollout from the synced
