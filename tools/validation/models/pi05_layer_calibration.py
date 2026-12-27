@@ -15,8 +15,10 @@ from functools import partial
 from pathlib import Path
 from statistics import median
 from typing import Any
+from unittest.mock import patch
 
 import torch
+from omegaconf import DictConfig
 from rlinf.models.embodiment.openpi.tasks import rl
 from safetensors.torch import load_file, save_file
 
@@ -27,9 +29,11 @@ from tools.validation.models.pi05_native_runs import (
     ROUNDS,
     STEPS,
     environment,
+    load_algorithm,
     load_rlinf,
     measure_calls,
     score,
+    score_loss,
     stage_model,
     tap_rlinf,
 )
@@ -48,9 +52,14 @@ def input_rows(index: int) -> range:
     return range(start, start + INPUT_ROWS)
 
 
-def record_input(model: rl.Pi0RL, index: int, step: int, chains: torch.Tensor) -> Tensors:
+def record_input(model: rl.Pi0RL, index: int, algorithm: DictConfig, rollouts: Tensors) -> Tensors:
     """What the three layers get, and the gradient of the loss at the output of the expert."""
-    recorded = {"index": torch.tensor(index), "step": torch.tensor(step), "chains": chains}
+    rows, step = input_rows(index), STEPS[index % len(STEPS)]
+    recorded = {
+        "index": torch.tensor(index),
+        "step": torch.tensor(step),
+        "chains": rollouts[f"rlinf.{step}.chains"][rows.start : rows.stop],
+    }
 
     def on_vision(module: torch.nn.Module, args: tuple) -> None:
         # The first camera, because the last one is masked.
@@ -72,10 +81,10 @@ def record_input(model: rl.Pi0RL, index: int, step: int, chains: torch.Tensor) -
         model.img.encoder.layers[VISION_LAYER].register_forward_pre_hook(on_vision),
         model.llm.layers[LANGUAGE_LAYER].register_forward_hook(on_language),
     )
-    log_probs = score(model, input_rows(index), step, chains)["log_probs"]
+    loss = score_loss(model, rows, step, algorithm, rollouts, "rlinf")
     for hook in hooks:
         hook.remove()
-    recorded["expert.grad"] = torch.autograd.grad(log_probs.mean(), outputs)[0]
+    recorded["expert.grad"] = torch.autograd.grad(loss, outputs)[0]
     return {name: x.detach().cpu().contiguous() for name, x in recorded.items()}
 
 
@@ -122,10 +131,13 @@ def run_input(model: rl.Pi0RL, inputs: Tensors) -> Tensors:
         return value
 
     with tap_rlinf(model, store):
-        for tower in TOWERS:
-            found |= run_block(model, tower, inputs)
-    # Without the taps RLinf has another kernel for the vision attention.
-    found |= run_block(model, "vision", inputs)
+        run_block(model, "vision", inputs)
+        # Again with the kernel that RLinf uses. It has no boundary before the output projection,
+        # so Q, K, V and the attention stay from the first call.
+        calls.clear()
+        with patch.object(torch.backends.mha, "_is_fastpath_enabled", True):
+            for tower in TOWERS:
+                found |= run_block(model, tower, inputs)
     rows, step = input_rows(int(inputs["index"])), int(inputs["step"])
     with torch.no_grad():
         scores = score(model, rows, step, inputs["chains"])
@@ -133,20 +145,19 @@ def run_input(model: rl.Pi0RL, inputs: Tensors) -> Tensors:
     return {name: x.cpu().contiguous() for name, x in found.items()}
 
 
-def record_inputs(model: rl.Pi0RL, folder: Path) -> None:
+def record_inputs(model: rl.Pi0RL, args: argparse.Namespace) -> None:
     """Samples with different images and instructions, and each step twice."""
-    rollouts = load_file(folder / "rollouts.safetensors")
+    rollouts = load_file(args.folder / "rollouts.safetensors")
+    algorithm = load_algorithm(args.rlinf)
     with stage_model(model):
         for index in range(INPUTS):
-            step = STEPS[index % len(STEPS)]
-            rows = input_rows(index)
-            chains = rollouts[f"rlinf.{step}.chains"][rows.start : rows.stop].cuda()
-            inputs = record_input(model, index, step, chains)
-            save_file(inputs, folder / f"{index}-inputs.safetensors")
+            inputs = record_input(model, index, algorithm, rollouts)
+            save_file(inputs, args.folder / f"{index}-inputs.safetensors")
 
 
-def run_inputs(model: rl.Pi0RL, folder: Path) -> None:
+def run_inputs(model: rl.Pi0RL, args: argparse.Namespace) -> None:
     """The same weight values in both precisions. FP32 runs without TF32."""
+    folder = args.folder
     paths = [folder / f"{index}-inputs.safetensors" for index in range(INPUTS)]
 
     def run_precision(name: str) -> list[Path]:
@@ -172,9 +183,9 @@ def run_inputs(model: rl.Pi0RL, folder: Path) -> None:
     (folder / "digests.json").write_text(json.dumps(digests, indent=1) + "\n")
 
 
-def time_blocks(model: rl.Pi0RL, folder: Path) -> None:
+def time_blocks(model: rl.Pi0RL, args: argparse.Namespace) -> None:
     """The forward of each layer for one input, and the backward of the expert."""
-    inputs = load_file(folder / "0-inputs.safetensors", device="cuda")
+    inputs = load_file(args.folder / "0-inputs.safetensors", device="cuda")
     with stage_model(model):
         elapsed = {
             tower: [
@@ -196,7 +207,7 @@ def main() -> None:
     parser.add_argument("folder", type=Path, help="directory of the recorded files")
     args = parser.parse_args()
     verify_snapshot(args.root)
-    commands[args.command](load_rlinf(args.root, args.rlinf, invariant=False), args.folder)
+    commands[args.command](load_rlinf(args.root, args.rlinf, invariant=False), args)
 
 
 if __name__ == "__main__":

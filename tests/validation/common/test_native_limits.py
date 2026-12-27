@@ -44,15 +44,16 @@ def test_invalid_threshold():
     assert calibrate(runs) == ({"y": (0, 0)}, {"x": (0.5, 0.5), "z": (0.5, 0.5)})
 
 
-def test_nan_error():
-    runs = [({"x": REFERENCE * torch.nan}, {"x": REFERENCE})]
+@pytest.mark.parametrize("reference", [REFERENCE, ZEROS])
+def test_nan_error(reference):
+    runs = [({"x": REFERENCE * torch.nan}, {"x": reference})]
     with pytest.raises(ValueError, match=r"^x: the error is not a number\Z"):
         calibrate(runs)
 
 
 @pytest.mark.parametrize("names", [("x", "y", "x", "x"), ("x", "x", "y", "y")])
 def test_other_tensors(names):
-    """In BF16 and FP32 of one input, and between two inputs."""
+    """Within a pair, and between two pairs."""
     first, second, third, fourth = ({name: REFERENCE} for name in names)
     with pytest.raises(ValueError, match="^the recorded runs have different tensors\\Z"):
         calibrate([(first, second), (third, fourth)])

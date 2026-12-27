@@ -19,10 +19,8 @@ def measure_errors(actual: torch.Tensor, reference: torch.Tensor) -> tuple[float
     reference = reference.double()
     difference = actual - reference
     norm = reference.norm()
-    if not norm:
-        # Only another zero tensor matches.
-        error = float("inf") if difference.any() else 0.0
-        return error, error
+    if not norm and not difference.any():
+        return 0.0, 0.0
     rms = norm / reference.numel() ** 0.5
     return (difference.norm() / norm).item(), (difference.abs().max() / rms).item()
 
