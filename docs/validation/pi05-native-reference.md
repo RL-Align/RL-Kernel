@@ -20,7 +20,7 @@ python -m tools.validation.models.pi05_layer_calibration time ROOT RLINF FOLDER
 ```
 
 On another GPU model, take `*-inputs.safetensors` from
-[the dataset](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/tree/REVISION) and
+[the dataset](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/tree/d8f96783c57862cc20bc48020925e74822ab968f) and
 repeat only `run`. It writes `limits.json` for that GPU.
 
 The complete
