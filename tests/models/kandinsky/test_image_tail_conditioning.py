@@ -560,7 +560,7 @@ def test_token_types_meet_their_tier(grid, centred, dtype, device):
     """The value and the token gradient: elementwise. The weight gradient of each type: reduction,
     only printed if the mean of the output gradient is removed. The bits are always the pinned ones.
     The reference is in FP64, because on the CPU its weight gradient in FP32 is less exact than the
-    graded one, and changes from run to run.
+    graded FP32 one, and changes from run to run.
     """
     batch, frames, width = 1 if grid[0] == 32 else 2, grid[0], 256
     tokens = _normal((batch, math.prod(grid), width), 60, device, dtype)
@@ -643,6 +643,7 @@ class TwoFrameVAE(StubVAE):
         ({"pixels": torch.zeros(3, 32, 48)}, "needs a VAE"),
         ({"pixels": torch.zeros(1, 3, 32, 48, dtype=torch.uint8)}, "floating-point"),
         ({"pixels": torch.full((1, 3, 32, 48), 1.01)}, "finite and lie"),
+        ({"pixels": torch.full((1, 3, 32, 48), -1.01)}, "finite and lie"),
         ({"pixels": torch.full((1, 3, 32, 48), math.nan)}, "finite and lie"),
         ({"vae": TwoFrameVAE(FP32, "cpu")}, "one latent frame"),
     ],

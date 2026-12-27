@@ -14,6 +14,8 @@ same without ``ImageTail``, and ``None`` for the token types and the positions.
 The caller supplies the video VAE; Diffusers is not imported here. No function writes to its input,
 unlike the pinned loop, so a record of the latents needs no copy.
 
+Not checked: autocast, which changes the values of the VAE.
+
 Not ported: several videos per prompt, a list of generators, runs without audio, and the resize and
 crop of the image, for which the pinned pipeline has its ``video_processor``.
 """
@@ -130,10 +132,12 @@ def draw_initial_latents(
     """Draw the image posterior, then the video noise, then the audio noise from one generator.
 
     ``video_shape`` is ``[B, T, h, w, C]`` without the tail, ``audio_shape`` ``[B, L, C]``. T2AV has
-    neither ``vae`` nor ``pixels``. Another order gives latents that look right, so this function
-    owns it. All checks run before the first draw, so a call that they reject leaves the generator
-    as it was. Of its device only the type is compared, not the index. Whether it was fresh is for
-    the caller to check: row 24 compares ``noise_rng_state``.
+    neither ``vae`` nor ``pixels``. For Lite, ``audio_shape`` is
+    ``KANDINSKY_LITE_AUDIO_CHANNEL_LAST_SHAPE``; the channel-first ``KANDINSKY_LITE_AUDIO_SHAPE`` is
+    not seen here and gives other noise. Another order gives latents that look right, so this
+    function owns it. All checks run before the first draw, so a call that they reject leaves the
+    generator as it was. Of its device only the type is compared, not the index. Whether it was
+    fresh is for the caller to check: row 24 compares ``noise_rng_state``.
     """
     batch, _, height, width, channels = _validate_shape_dims(
         video_shape, rank=5, name="video_shape"
