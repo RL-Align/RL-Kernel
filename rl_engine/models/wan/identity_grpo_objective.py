@@ -147,7 +147,7 @@ def identity_grpo_advantages(rewards: Tensor, prompts: Sequence[Hashable]) -> Te
             images share a group there.
 
     A group of one raises, where the recipe returns zero: it comes from rewards that were not
-    gathered. Other group sizes than the recipe's 8 are accepted.
+    gathered, or from keys that are never equal. Other group sizes than the recipe's 8 are accepted.
     """
     if rewards.ndim != 1 or not len(rewards) or len(prompts) != len(rewards):
         raise ValueError("expected nonempty rewards of shape [N] and one key for each")
@@ -161,7 +161,7 @@ def identity_grpo_advantages(rewards: Tensor, prompts: Sequence[Hashable]) -> Te
     for index, prompt in enumerate(prompts):
         groups.setdefault(prompt, []).append(index)
     if min(map(len, groups.values())) < 2:
-        raise ValueError("a prompt group has one sample; gather the rewards of all processes first")
+        raise ValueError("a prompt group has one sample: rewards not gathered, or keys never equal")
 
     values = rewards.cpu().double().numpy()
     advantages = np.empty_like(values)

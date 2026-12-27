@@ -109,7 +109,8 @@ def _cases(shape, seed=0):
     step = _reference(case)
     case["target"] = (step.mean + step.std * noise).float()
     # The two means are 2 standard deviations apart, so the KL term is near 2. If they are much
-    # closer, FP32 rounding of the means dominates the KL gradient, here and in the recipe.
+    # closer, the FP32 rounding of the means can take the KL gradient over its limit, here and in
+    # the recipe.
     shift = 2 * step.std * other
     case["reference_velocity"] = (case["velocity"] - shift / step.slope).float()
     ratio = torch.tensor(RATIOS, dtype=torch.float64)
@@ -188,7 +189,7 @@ def _share(actual, expected, *, gradient=False):
     )
     assert (limit.atol, limit.rtol) == (1e-4, 1e-4)
     actual, expected = (value.double().reshape(len(expected), -1) for value in (actual, expected))
-    if gradient:  # One scale for the batch would hide the samples with small gradients.
+    if gradient:  # One scale for the batch would check small gradients less.
         rms = expected.square().mean(1, keepdim=True).sqrt()
         actual, expected = actual / rms, expected / rms
     return ((actual - expected).abs() / (limit.atol + limit.rtol * expected.abs())).amax(1)
@@ -486,7 +487,7 @@ def test_advantages_match_recipe_and_exact_reference():
 
 @pytest.mark.parametrize("size", [7, 8])
 def test_equal_rewards_of_a_tenth_give_zero(size):
-    """The trainer drops a sample only if its advantages of the 24 trained steps are exactly 0."""
+    """The trainer drops a sample only if its advantages of all steps are exactly 0."""
     prompts = ["a"] * size
     rewards = torch.full((size,), 0.1, dtype=torch.float64)
     assert (identity_grpo_advantages(rewards, prompts) == 0).all()
