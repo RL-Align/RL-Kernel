@@ -31,11 +31,18 @@ class VaceSDEResult(NamedTuple):
     std_dev_t: Tensor  # [B, 1, 1, 1, 1], without gradient
 
 
+def _fp32_scalar(value: float) -> Tensor:
+    scalar = torch.tensor(value, dtype=torch.float32)
+    if scalar.item() != value and not math.isnan(value):
+        raise ValueError("a sigma given as a float must be an FP32 value of the table")
+    return scalar
+
+
 def _host_sigma(sigma: float | Tensor, batch: int) -> Tensor:
-    if not isinstance(sigma, Tensor):
-        sigma = torch.tensor(sigma, dtype=torch.float32)
-    if sigma.dtype != torch.float32:
-        raise TypeError("sigma tensors must be FP32")
+    if isinstance(sigma, float):
+        sigma = _fp32_scalar(sigma)
+    if not isinstance(sigma, Tensor) or sigma.dtype != torch.float32:
+        raise TypeError("sigma and sigma_next must be Python floats or FP32 tensors")
     if sigma.ndim > 1 or sigma.numel() not in (1, batch):
         raise ValueError("sigma and sigma_next need one entry, or one for each sample")
     return sigma.cpu().reshape(-1).expand(batch)
@@ -50,9 +57,9 @@ def _step_coefficients(
     batch: int,
 ) -> Tensor:
     """Check one step per sample and return its coefficients, FP32 ``[6, B]`` on the host."""
-    ends = (sigma_max, sigma_min)
-    if not all(isinstance(value, float) for value in ends):
+    if not isinstance(sigma_max, float) or not isinstance(sigma_min, float):
         raise TypeError("sigma_max and sigma_min must be Python floats")
+    sigma_max, sigma_min = _fp32_scalar(sigma_max).item(), _fp32_scalar(sigma_min).item()
     sigma, sigma_next = _host_sigma(sigma, batch), _host_sigma(sigma_next, batch)
 
     # Written so that NaN fails. Python floats are exact, FP32 comparisons would round the ends.
@@ -65,8 +72,6 @@ def _step_coefficients(
             "expected one step of a decreasing sigma table: sigma_min <= sigma_next < sigma <= 1, "
             "with sigma_max its second entry and sigma_min its last"
         )
-    if any(torch.tensor(v, dtype=torch.float32).item() != v for v in ends):
-        raise ValueError("sigma_max and sigma_min must each be an FP32 value of the table")
 
     # The order of the operations is the recipe's: another one changes the bits of the mean.
     delta = sigma_next - sigma
@@ -120,6 +125,8 @@ def vace_sde_step(
     - Whether the four sigmas are the right entries of one table. Values that fit together pass:
       ``sigmas[0]`` as ``sigma_max`` passes at every step if it is below 1. A caller with a record
       takes both ends from the record's table, not from its steps, which can be a part of it.
+    - Whether ``prev_sample`` is the latent that left this step. Another latent, such as the one
+      that entered it, gives a finite but wrong log-probability.
     - Reference frames that are missing in all tensors. Compare the frame count with the record.
     - NaN and Inf in the latents, which go into the result, and the scale and dtype of CFG.
 

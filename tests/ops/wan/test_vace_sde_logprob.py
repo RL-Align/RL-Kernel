@@ -5,6 +5,7 @@
 
 import math
 
+import numpy as np
 import pytest
 import torch
 
@@ -61,29 +62,20 @@ def _reference(x, v, target, sigma, sigma_next, *, sigma_max, sigma_min, root=Tr
 
 
 def _share(actual, expected, op_class, *, gradient=False):
-    """Largest error of each sample as a share of its limit; ``op_class`` may name one tier each."""
+    """Largest error of each sample as a share of its limit."""
     assert actual.shape == expected.shape and torch.isfinite(expected).all()
     count = len(expected)
-    classes = [op_class] * count if isinstance(op_class, str) else op_class
-    limits = [
-        resolve_tolerance(
-            load_contract(),
-            judgment="gradient_accuracy" if gradient else "forward_accuracy",
-            op_class=name,
-            dtype=actual.dtype,
-        )
-        for name in classes
-    ]
-    atol, rtol = (
-        torch.tensor([getattr(x, key) for x in limits], dtype=torch.float64, device=actual.device)
-        for key in ("atol", "rtol")
+    tier = resolve_tolerance(
+        load_contract(),
+        judgment="gradient_accuracy" if gradient else "forward_accuracy",
+        op_class=op_class,
+        dtype=actual.dtype,
     )
     actual, expected = actual.double().reshape(count, -1), expected.double().reshape(count, -1)
     if gradient:  # The tiers have a fixed part, so scale each reference gradient to RMS 1.
         rms = expected.square().mean(1, keepdim=True).sqrt()
         actual, expected = actual / rms, expected / rms
-    limit = atol[:, None] + rtol[:, None] * expected.abs()
-    return ((actual - expected).abs() / limit).amax(1)
+    return ((actual - expected).abs() / (tier.atol + tier.rtol * expected.abs())).amax(1)
 
 
 def _check(name, actual, expected, op_class, *, gradient=False):
@@ -92,18 +84,6 @@ def _check(name, actual, expected, op_class, *, gradient=False):
     assert (share <= 1).all(), (name, share)
     for factor in (0, 0.5, 1.1):  # The limit must also reject a wrong result.
         assert (_share(actual * factor, expected, op_class, gradient=gradient) > 1).all()
-
-
-def _gradient_tiers(name, table):
-    """The last step of ``vace-recipe`` misses *elementwise*, with the recipe's own bits.
-
-    Its standard deviation is 0.0365, so the FP32 rounding of the mean weighs most there. It takes
-    the tier that section 3 of the RFC gives to the same gradient in row 20.
-    """
-    tiers = ["elementwise"] * (len(table) - 1)
-    if name == "vace-recipe":
-        tiers[24] = "reduction"
-    return tiers
 
 
 @pytest.mark.parametrize("name", [*STORED, "nonzero-end"])
@@ -126,8 +106,10 @@ def test_matches_fp64(name, device):
     _check("std", result.std_dev_t, std, "elementwise")
     _check("next latent", result.prev_sample, mean + std * noise.double(), "elementwise")
     _check("log-probability", result.log_prob, logp, "logprob")
+    # The gradient's error grows as the noise gets small. For latents of the real size, the last
+    # step of vace-recipe (std 0.0365) can miss this tier, and so can the recipe with equal bits.
     for key, grad, grad64 in zip("xv", grads, grads64, strict=True):
-        _check(f"gradient of {key}", grad, grad64, _gradient_tiers(name, table), gradient=True)
+        _check(f"gradient of {key}", grad, grad64, "elementwise", gradient=True)
 
     # The noise coefficient without the root, and a table with equal steps.
     _, other_std, other_logp = _reference(x, v, result.prev_sample, *pair, **ends, root=False)
@@ -191,7 +173,7 @@ def test_has_the_recipes_bits(name, dtype, device):
         elif device == "cpu":
             assert other == 0, key
         elif key.startswith("gradient"):
-            _check(key, actual, expected, _gradient_tiers(name, table), gradient=True)
+            _check(key, actual, expected, "elementwise", gradient=True)
         else:
             _check(key, actual, expected, "elementwise")
 
@@ -199,8 +181,8 @@ def test_has_the_recipes_bits(name, dtype, device):
 def test_log_of_std_is_rounded_once(device):
     """At the mean, a log-probability of one value is ``-log(std) - log(sqrt(2 * pi))``.
 
-    An FP32 ``log`` misses the last bit on a few of these steps, and card and host miss it on
-    different ones.
+    An FP32 ``log`` misses the last bit on some of these steps, on other ones on a GPU than on the
+    host.
     """
     sigma = torch.linspace(0.05, 0.95, 1 << 17)
     zeros = torch.zeros(len(sigma), 1, 1, 1, 1, device=device)
@@ -299,7 +281,7 @@ def test_replay_scores_the_sampled_action(device):
     each = [table[t].expand(3) for t in (7, 8)]
     expected = vace_sde_step(x, v, *each, noise=noise, **ends)
     shared = [[t[0].item() for t in each], [t[0] for t in each], [t[:1] for t in each]]
-    shared.append((each[0].to(device), each[1][0].item()))
+    shared.append((each[0].to(device), np.float64(each[1][0].item())))
     for sigmas in shared:
         result = vace_sde_step(x, v, *sigmas, prev_sample=expected.prev_sample, **ends)
         for actual, wanted in zip(result, expected, strict=True):
@@ -335,7 +317,11 @@ INVALID = {
     "sigma_min in FP64": (dict(sigma_min=0.1), ValueError, "FP32 value"),
     "one-step table": (dict(sigma_next=0.0, sigma_max=0.0), ValueError, "variance"),
     "subnormal variance": (dict(sigma=2.0**-43, sigma_next=0.0), ValueError, "variance"),
+    "sigma in FP64": (dict(sigma=0.7), ValueError, "FP32 value"),
+    "sigma_next in FP64": (dict(sigma_next=0.6), ValueError, "FP32 value"),
     "integer timesteps": (dict(sigma=torch.tensor([1, 1])), TypeError, "sigma"),
+    "integer timestep": (dict(sigma=1), TypeError, "sigma"),
+    "sigma array": (dict(sigma=np.array([0.75, 0.75])), TypeError, "sigma"),
     "sigma_next FP64": (dict(sigma_next=_sigmas(0.625).double()), TypeError, "sigma"),
     "sigma_max tensor": (dict(sigma_max=torch.tensor(0.875)), TypeError, "Python floats"),
     "sigma_min tensor": (dict(sigma_min=torch.tensor(0.0)), TypeError, "Python floats"),
