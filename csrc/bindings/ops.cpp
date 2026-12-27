@@ -685,6 +685,10 @@ std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts
 // DSv4 MoE combine / backward fan-in (csrc/cuda/moe/moe_slot_sum.cu)
 void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Tensor> shared,
                   std::optional<torch::Tensor> residual, torch::Tensor out);
+// Vidu S3 group-wise W8A8 linear (csrc/cuda/quant/int8_w8a8_linear.cu)
+std::vector<torch::Tensor> int8_w8a8_quantize(torch::Tensor x, int64_t group_size);
+void int8_w8a8_matmul(torch::Tensor q, torch::Tensor scales, torch::Tensor weight,
+                      torch::Tensor weight_scale, torch::Tensor out, int64_t tile_rows);
 // DSv4 indexer stable per-row top-k (csrc/cuda/topk/stable_topk.cu)
 void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
                              torch::Tensor row_ends, torch::Tensor indices, int64_t top_k,
@@ -793,6 +797,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 MoE combine / dX fan-in: slot-ordered FP32 sum + shared + residual",
           py::arg("rows"), py::arg("inv"), py::arg("shared"), py::arg("residual"),
           py::arg("out"));
+    m.def("int8_w8a8_quantize", &int8_w8a8_quantize,
+          "Vidu S3 INT8 linear: per-row, per-group activation quantization -> (int8 rows, scales)",
+          py::arg("x"), py::arg("group_size"));
+    m.def("int8_w8a8_matmul", &int8_w8a8_matmul,
+          "Vidu S3 INT8 linear: INT32 dot per K group, FP32 fma over groups in order",
+          py::arg("q"), py::arg("scales"), py::arg("weight"), py::arg("weight_scale"),
+          py::arg("out"), py::arg("tile_rows") = 0);
     m.def("stable_topk_per_row_out", &stable_topk_per_row_out,
           "DSv4 indexer top-k: (score, local index) descending, vLLM ds4_bi order",
           py::arg("logits"), py::arg("row_starts"), py::arg("row_ends"),
