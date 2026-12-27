@@ -43,7 +43,15 @@ def run_report(arm="native", sec=0.30, quant="bf16", **strict):
     return r
 
 
-def build(strict_sec=0.32, bound=0.05, repeats=(True, True), native=None, shadow=None, prof=None):
+def build(
+    strict_sec=0.32,
+    bound=0.05,
+    repeats=(True, True),
+    native=None,
+    shadow=None,
+    prof=None,
+    same=True,
+):
     strict = run_report("strict", strict_sec, operator_ms={})
     return g.build_report(
         [native or run_report()] * 2,
@@ -53,6 +61,7 @@ def build(strict_sec=0.32, bound=0.05, repeats=(True, True), native=None, shadow
         [run_report(sec=0.2, quant="int8")],
         dict(zip(("native", "strict"), repeats, strict=True)),
         None,
+        {"strict = strict-shadow": same},
         bound,
     )
 
@@ -79,6 +88,7 @@ def test_missing_the_latency_bar_is_reported_and_does_not_fail_the_gate():
 def test_each_check_fails_for_its_own_reason():
     assert failing(build(repeats=(True, False))) == {"strict_repeats_bitwise"}
     assert failing(build(native=run_report(quant="int8"))) == {"both_arms_loaded_bf16"}
+    assert failing(build(same=False)) == {"timed_runs_equal_the_instrumented_runs"}
     hole = {"ranks": 4, "outside_sites": {}, "not_allowed": ["mm"]}
     assert failing(build(shadow=run_report("strict", audit=hole))) == {
         "nothing_numeric_outside_the_call_sites"
@@ -88,6 +98,20 @@ def test_each_check_fails_for_its_own_reason():
     assert failing(build(shadow=run_report("strict", distances=partial))) == {
         "distance_to_native_within_bound"
     }
+
+
+def test_ledgers_must_match_on_every_rank_and_hold_entries(tmp_path):
+    def run(name, *digests):
+        for k, d in enumerate(digests):
+            p = tmp_path / name / "private" / f"ledger-rank{k}.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps({"label": name, "entries": [{"digest": d}] if d else []}))
+        return tmp_path / name
+
+    a = run("a", "x", "y")
+    assert g.same_ledger(a, run("b", "x", "y"), 2)
+    assert not g.same_ledger(a, run("c", "x", "z"), 2)
+    assert not g.same_ledger(run("d", "", ""), run("e", "", ""), 2)
 
 
 def test_operator_split_puts_the_largest_slowdown_first():

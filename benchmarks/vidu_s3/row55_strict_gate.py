@@ -14,11 +14,12 @@ Both arms load the same BF16 backbone export, so the only difference is the kern
   overhead, so these runs only split the time);
 * ``released``: with ``--released-model-root``, the engine as published (quantized backbone).
 
-Gated: both BF16 arms repeat bitwise; every rank ran strict kernels; both arms loaded BF16 and
-made the same engine calls; the audit found nothing outside the call sites; all values finite;
-every family stays within ``--max-rel-l2`` of its native operator. The 10 % latency bar is
-reported as ``performance.met`` and does not decide ``pass``. Reward curves are not produced:
-reward models stay outside RL-Kernel (row 43).
+Gated: both BF16 arms repeat bitwise; the timed runs give the bytes of the instrumented ones
+(an editing chunk is a CUDA graph when timed and eager when instrumented); every rank ran strict
+kernels; both arms loaded BF16 and made the same engine calls; the audit found nothing outside
+the call sites; all values finite; every family stays within ``--max-rel-l2`` of its native
+operator. The 10 % latency bar is reported as ``performance.met`` and does not decide ``pass``.
+Reward curves are not produced: reward models stay outside RL-Kernel (row 43).
 
 Usage (stdlib only)::
 
@@ -43,6 +44,7 @@ import row55_e2e_gate as e2e  # noqa: E402
 
 LATENCY_BAR = 1.10
 WARMUP_CALLS = 2
+FILL_CALLS = 5  # steady calls 2 to 6: the KV cache is still growing in every released variant
 BF16 = ["--backbone-gemm-backend", "bf16"]
 
 
@@ -65,6 +67,18 @@ def full_cache(reports: list[dict[str, Any]], role: str) -> list[float]:
     return out
 
 
+def same_ledger(a: Path, b: Path, ranks: int) -> bool:
+    """Whether two runs recorded the same entries (every chunk, every rank)."""
+    for k in range(ranks):
+        x, y = (
+            json.loads((d / "private" / f"ledger-rank{k}.json").read_text())["entries"]
+            for d in (a, b)
+        )
+        if not x or x != y:
+            return False
+    return True
+
+
 def latency(arms: dict[str, list[dict[str, Any]]], role: str) -> dict[str, Any]:
     rows: dict[str, Any] = {}
     for name, reports in arms.items():
@@ -76,6 +90,8 @@ def latency(arms: dict[str, list[dict[str, Any]]], role: str) -> dict[str, Any]:
             "p50": median(s),
             "p90": sorted(s)[min(len(s) - 1, int(0.9 * len(s)))],
             "p50_second_half": median(late),
+            # the last run is warm: it compiles nothing
+            "p50_filling_cache": median(series(reports[-1:], role)[:FILL_CALLS]),
             "p50_per_repeat": [median(series([r], role)) for r in reports],
             # a first run also compiles kernels for shapes it meets mid-stream
             "max_per_repeat": [max(series([r], role)) for r in reports],
@@ -116,6 +132,7 @@ def build_report(
     released: list[dict[str, Any]],
     repeats: dict[str, bool],
     first_divergence: dict[str, Any] | None,
+    instrumented: dict[str, bool],
     max_rel_l2: float,
     bound_reason: str | None = None,
 ) -> dict[str, Any]:
@@ -128,6 +145,11 @@ def build_report(
     arm, shd = s["arm"]["strict"], shadow["arm"]["strict"]
     flag("native_repeats_bitwise", repeats["native"])
     flag("strict_repeats_bitwise", repeats["strict"])
+    flag(
+        "timed_runs_equal_the_instrumented_runs",
+        bool(instrumented) and all(instrumented.values()),
+        pairs=instrumented,
+    )
     calls = arm["calls_per_rank"]
     needed = {"attention", "linear", "mlp", "norm", "qk_norm", "rope", "rope_table"}
     flag(
@@ -168,6 +190,7 @@ def build_report(
         "ratio_p50": ratio,
         "ratio_p50_second_half": ours["p50_second_half"] / base["p50_second_half"],
         "met": ratio <= LATENCY_BAR,
+        "ratio_p50_filling_cache": ours["p50_filling_cache"] / base["p50_filling_cache"],
         "video_seconds_per_second": {k: video / v["p50"] for k, v in lat["backbone"].items()},
     }
     if released:
@@ -245,10 +268,8 @@ def main() -> int:
     if args.released_model_root:
         root = argparse.Namespace(**{**vars(args), "model_root": args.released_model_root})
         released = [e2e.load(e2e.run_recorder(root, "released", [], cli, 1), 0)]
-    prof = (
-        e2e.load(e2e.run_recorder(args, "native-profile", [*BF16, "--profile"], cli, 1), 0),
-        e2e.load(e2e.run_recorder(args, "strict-profile", [*strict, "--profile"], cli, 1), 0),
-    )
+    nat_prof = e2e.run_recorder(args, "native-profile", [*BF16, "--profile"], cli, 1)
+    stc_prof = e2e.run_recorder(args, "strict-profile", [*strict, "--profile"], cli, 1)
     shd = e2e.run_recorder(args, "strict-shadow", [*strict, "--shadow"], cli, 1)
     repeats = {
         k: json.loads((d / "repeat_compare.json").read_text())["bitwise_equal"]
@@ -268,10 +289,14 @@ def main() -> int:
         [e2e.load(nat, i) for i in range(args.repeat)],
         [e2e.load(stc, i) for i in range(args.repeat)],
         e2e.load(shd, 0),
-        prof,
+        (e2e.load(nat_prof, 0), e2e.load(stc_prof, 0)),
         released,
         repeats,
         first,
+        {
+            f"{a.name} = {b.name}": same_ledger(a / "rep0", b / "rep0", 4)
+            for a, b in ((nat, nat_prof), (stc, stc_prof), (stc, shd))
+        },
         args.max_rel_l2,
         args.max_rel_l2_reason,
     )
