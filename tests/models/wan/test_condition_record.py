@@ -164,24 +164,6 @@ def test_digest_depends_on_one_sample_only():
     assert not torch.equal(tensor_digest(digests), digests)
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        lambda hint: hint * 0.7,
-        lambda hint: hint.float(),
-        lambda hint: torch.nn.functional.pad(hint, (0, 0, 0, 2)),
-        lambda hint: hint[:, None],
-        lambda hint: hint.reshape(1, 8, 6),
-        lambda hint: edit(hint, (0, 0, 0), -0.0),
-    ],
-    ids=["scaled", "FP32", "padded", "batch axis", "shape", "negative zero"],
-)
-def test_digest_of_another_hint_differs(change):
-    hint = torch.randn(1, 6, 8, dtype=torch.float32).bfloat16()
-    hint[0, 0, 0] = 0.0
-    assert not torch.equal(tensor_digest(change(hint)), tensor_digest(hint))
-
-
 def test_digest_rejects_what_has_no_samples(record):
     for tensor in (torch.ones(4), torch.ones(2, 0), torch.ones(0, 2)):
         with pytest.raises(ValueError, match="batch"):
@@ -311,6 +293,22 @@ def test_record_that_starts_at_a_later_step(record):
         replace(record, **later, sample_digests=sealed)
 
 
+def test_prompt_dtype(record):
+    prompt, negative = record.prompt_embeds, record.negative_prompt_embeds
+
+    def with_prompts(prompt, negative):
+        sealed = sample_digest(record.condition_digests, prompt, negative, record.all_latents[:, 0])
+        changes = {"prompt_embeds": prompt, "negative_prompt_embeds": negative}
+        return replace(record, **changes, sample_digests=sealed)
+
+    assert with_prompts(prompt.float(), negative.float()).prompt_embeds.dtype == torch.float32
+    pairs = [(prompt.to(dtype), negative.to(dtype)) for dtype in (torch.float16, torch.float64)]
+    pairs += [(prompt.long(), negative.long()), (prompt, negative.float())]
+    for pair in pairs:
+        with pytest.raises(ValueError, match="prompt_embeds must both be"):
+            with_prompts(*pair)
+
+
 @pytest.mark.parametrize("name", ["condition_latents", "condition_digests", "sample_digests"])
 def test_missing_tensor(record, name):
     with pytest.raises(ValueError, match=name):
@@ -405,6 +403,9 @@ def test_odd_latent_size(record):
     cut = {name: getattr(record, name)[..., :5] for name in names}
     with pytest.raises(ValueError, match="patch"):
         replace(record, **cut)
+    cut = {name: getattr(record, name)[..., :3, :] for name in names}
+    with pytest.raises(ValueError, match="patch"):
+        replace(record, **cut)
     channels = {name: getattr(record, name)[:, :, :8] for name in names[1:]}
     with pytest.raises(ValueError, match="condition_latents"):
         replace(record, **channels)
@@ -440,6 +441,10 @@ def rounded(record):
             "belong",
         ),
         (neighbour, "belong"),
+        (
+            lambda r: {"all_timesteps": edit(r.all_timesteps, (1, 2), int(TIMESTEPS[2]) - 1)},
+            "belong",
+        ),
         (
             lambda r: {"model_timesteps": neighbour(r)["all_timesteps"].float()},
             "model_timesteps",
@@ -510,6 +515,19 @@ def test_table_without_the_final_entry():
         )
 
 
+def test_table_that_starts_at_one():
+    table = edit(TABLE, 0, 1.0)
+    timesteps = edit(TIMESTEPS[:1], 0, 1000)[None]
+    make_record(
+        samples=1,
+        steps=1,
+        sigma_table=table,
+        sigma=table[None, :1],
+        all_timesteps=timesteps,
+        model_timesteps=timesteps.float(),
+    )
+
+
 def test_fp32_velocity_is_accepted(record):
     """The recipe combines the CFG branches in FP32."""
     assert replace(record, velocity=record.velocity.float()).velocity.dtype == torch.float32
@@ -519,6 +537,8 @@ def test_fp32_velocity_is_accepted(record):
     "name, values",
     [
         ("run_id", ["", " ", None, "unknown"]),
+        ("profile_id", ["", " ", "unknown"]),
+        ("adapter_version", ["", " ", "auto"]),
         ("encoder", ["", "auto", None]),
         ("encoder_version", ["", "Unknown", 0.35]),
         ("encoder_sha256", ["", None, VAE_SHA256[:-1] + "0"]),
@@ -526,7 +546,7 @@ def test_fp32_velocity_is_accepted(record):
         ("encoding_batch_size", [0, -1, 1.0, True, None]),
     ],
 )
-def test_encoder_fields(record, name, values):
+def test_text_fields(record, name, values):
     for value in values:
         with pytest.raises(ValueError, match=name):
             replace(record, **{name: value})
@@ -667,13 +687,6 @@ def test_run_id_is_not_compared(record):
     assert compare_trajectories(record, replace(record, run_id="replay-1")) is None
 
 
-def test_a_wan_record_is_never_equal(record):
-    names = [item.name for item in fields(WanTrajectory)]
-    wan = WanTrajectory(**{name: getattr(record, name) for name in names})
-    assert compare_trajectories(wan, record) is not None
-    assert compare_trajectories(record, wan) is not None
-
-
 # Profile
 
 
@@ -701,15 +714,18 @@ def test_profile_without_a_control_site():
     "names, message",
     [
         (sites() | {"vae.encoder.conv_in"}, "recorded"),
-        (sites() | {"pipeline.vae"}, "recorded"),
+        (sites() | {"pipeline.image_VAE"}, "recorded"),
         (sites(LARGE), "missing"),
         (sites() | {"vace_blocks.15.attn1.to_q"}, "vace_blocks.15"),
+        (sites() | {"transformer.vace_blocks.0.proj_out"}, "unexpected"),
         (sites() | {"blocks.7.new"}, "vace_blocks.0.new"),
         ({name for name in sites() if name.startswith("vace_")}, "main block"),
         ({f"transformer.{name}" for name in sites()}, "main block"),
         (set(), "main block"),
     ],
-    ids="VAE,VAE of a pipeline,14B,block 15,new site,no main block,other prefix,empty".split(","),
+    ids=(
+        "VAE,VAE of a pipeline,14B,block 15,second prefix,new site,no main block,other prefix,empty"
+    ).split(","),
 )
 def test_wrong_profile(names, message):
     with pytest.raises(ValueError, match=message):

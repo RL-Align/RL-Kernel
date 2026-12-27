@@ -53,8 +53,8 @@ def tensor_digest(tensor: Tensor) -> Tensor:
     ``"bfloat16|(4290, 1536)|contiguous|"``, and the bytes of the sample in row-major order. The
     shape is that of one sample, without the batch axis. UINT8 input is hashed like any other.
 
-    Every digest of a :class:`VaceTrajectory` is made by this function. It cannot know what it is
-    given, so each caller follows these rules:
+    Every digest stored in a :class:`VaceTrajectory` is made by this function. It cannot know what
+    it is given, so each caller follows these rules:
 
     - **Condition:** ``condition_latents``, BF16, one sample ``[96, F, H, W]``.
     - **Hint:** what the output projection of the control block returns, *before* the scale, in the
@@ -109,7 +109,8 @@ class VaceTrajectory(WanTrajectory):
 
     Tensors of the base class keep their shapes, with S = T: every step is stochastic.
     ``all_timesteps`` are the INT64 values of the scheduler, ``model_timesteps`` the same values in
-    FP32. The SDE tensors are FP32; ``velocity``, after CFG, is BF16 or FP32.
+    FP32. The SDE tensors are FP32; ``velocity``, after CFG, is BF16 or FP32. So are the prompt
+    embeddings, both in the same dtype.
 
     - ``run_id`` names the run that made the record. It is stored, not compared.
     - ``control_blocks`` are the main blocks that take a hint, ``vace_layers`` of the checkpoint.
@@ -121,8 +122,8 @@ class VaceTrajectory(WanTrajectory):
       ``condition_kind`` is ``"default"`` without them and ``"reference_images"`` with them.
     - ``condition_digests`` and ``sample_digests``, ``[B, 32]``, come from :func:`tensor_digest` and
       :func:`sample_digest`. **Seal once, where the condition is encoded and the initial latent is
-      drawn, then carry both** through every shuffle and slice. Digests computed again after a wrong
-      shuffle agree with it.
+      drawn, then carry both** through every shuffle and slice of the batch. Digests computed again
+      after a wrong shuffle agree with it.
     - ``encoder_sha256`` is the VAE weight file. ``encoding_batch_size`` is that of the VAE call.
     - ``sigma_table`` is the scheduler's whole table ``[N+1]``, also if fewer steps were run.
     - ``log_prob_frames`` are the latent frames in the log-probability: all of them for
@@ -138,24 +139,25 @@ class VaceTrajectory(WanTrajectory):
     - Content that was encoded wrongly, reference images in another order, or a source video under a
       mask of ones (03). Kept and changed content in swapped order if there is no reference frame;
       for the default condition both have the same values (03).
-    - What the encoder fields say, except that the VAE file is the pinned one (03).
+    - What the encoder fields say. ``encoder_sha256`` must have the pinned value, but no file is
+      read: the caller hashes the file that it loaded (03).
     - Text in ``profile_id`` and ``adapter_version`` that does not describe the run
-      (08, 09, 10, 16).
+      (08, 09, 10, 16), and any finite ``cfg_scale`` (09).
     - Scales, blocks and weights that the model did not use (05, 06, 09, 10).
     - Another table with valid values, one without its first entries, and timesteps rounded in
       another way (03 and 08 compare with the fixture).
     - Log-probabilities, noise, velocities and latents that do not follow from each other (08).
-    - Digests of a hint or mean of another sample, step or block, or hashed against the rules
-      (08, 09, 10, 13). Only shape, dtype and an unfilled digest of zeros are checked.
+    - Digests of a hint or mean of another sample, step, CFG branch or block, or hashed against the
+      rules (08, 09, 10, 13). Only shape, dtype and an unfilled digest of zeros are checked.
     - Two records with the same ``run_id`` (08, 09, 10, 16), or both without hints or means
       (08, 09, 10).
 
     A file is checked like new arguments. The digests cover only what they name: a changed velocity
     or scale in a file is not found.
 
-    :func:`compare_trajectories` reports a difference in a setting of the whole batch for sample 0,
-    or without a sample if shape or dtype differ. A hint is named by branch and control block, such
-    as ``hint_digests.positive.vace_blocks.3``.
+    :func:`compare_trajectories` reports a difference in a setting that this class adds for sample
+    0, or without a sample if shape or dtype differ; settings of the base class have no sample. A
+    hint is named by branch and control block, such as ``hint_digests.positive.vace_blocks.3``.
     """
 
     run_id: str
@@ -187,7 +189,7 @@ class VaceTrajectory(WanTrajectory):
         self._check_evidence()
 
     def _check_text(self) -> str:
-        names = "run_id checkpoint_id condition_kind noise_formula"
+        names = "run_id profile_id adapter_version checkpoint_id condition_kind noise_formula"
         encoder = "encoder encoder_version encoder_sha256 encoder_dtype"
         for name in f"{names} {encoder}".split():
             text = getattr(self, name)
@@ -259,6 +261,13 @@ class VaceTrajectory(WanTrajectory):
             "content to change must be zero in the reference frames and in no other frame",
         )
 
+        prompts = {
+            x.dtype for x in (self.prompt_embeds, self.negative_prompt_embeds) if x is not None
+        }
+        _require(
+            prompts in ({torch.bfloat16}, {torch.float32}),
+            "prompt_embeds and negative_prompt_embeds must both be BF16 or both FP32",
+        )
         digests = tensor_digest(latents)
         self._check_digests("condition_digests", (batch,))
         _require(
@@ -310,7 +319,7 @@ class VaceTrajectory(WanTrajectory):
 
         timesteps = self.all_timesteps.cpu()
         _require(timesteps.dtype == torch.int64, "all_timesteps must be INT64")
-        # Exact in FP64, where BF16 or FP32 would hide a rounded timestep.
+        # Compared in FP64: in BF16 a rounded timestep would look equal.
         exact = timesteps.double()
         _require(
             bool(((exact - 1000 * sigma.double()).abs() < 1).all()),
@@ -405,17 +414,18 @@ def check_vace_profile(site_names: Iterable[str], checkpoint_id: str) -> dict[st
 
     ``site_names`` are the module paths that a strict profile lists, such as the keys of its
     operators. The main blocks define what a block consists of: each control block must list every
-    site that any main block lists, and its projections. A VAE site is rejected, because the latents
-    of the condition are recorded and no VAE may run.
+    site that any main block lists, and its projections. A path with ``vae`` in it, in any case, is
+    rejected, because the latents of the condition are recorded and no VAE may run.
 
     **Rows 06, 08, 09, 10 and 16 call this before their run**; no other function does. It sees names
     only. A site that is missing from all blocks (06, and row 15 of RFC #1352) or from a main block
-    (row 15 of RFC #1352), what really ran (the readback of the profile) and a VAE outside the
-    profile (08) are not visible. Row 05 names the site of the hint addition and adds it here.
+    (row 15 of RFC #1352), what really ran (the readback of the profile) and a VAE with another name
+    or outside the profile (08) are not visible. Row 05 names the site of the hint addition and adds
+    it here.
     """
     config = _vace_config(load_checkpoint_profile(checkpoint_id))
     names = set(site_names)
-    vae = sorted(name for name in names if "vae" in name.split("."))
+    vae = sorted(name for name in names if "vae" in name.lower())
     _require(not vae, f"the condition is recorded, so no VAE site may be listed: {vae}")
     kinds = {found[1] for name in names if (found := re.fullmatch(r"blocks\.\d+\.(.+)", name))}
     _require(bool(kinds), "the profile lists no main block")
@@ -425,6 +435,6 @@ def check_vace_profile(site_names: Iterable[str], checkpoint_id: str) -> dict[st
     expected |= {"vace_patch_embedding", "vace_blocks.0.proj_in"}
     missing = sorted(expected - names)
     _require(not missing, f"missing control branch sites: {missing}")
-    extra = sorted(name for name in names - expected if name.startswith("vace_"))
+    extra = sorted(name for name in names - expected if re.search(r"(^|\.)vace_", name))
     _require(not extra, f"unexpected control branch sites: {extra}")
     return {"condition_latents": "recorded", "control_branch": "strict"}
