@@ -7,6 +7,7 @@
 ``prev_values`` as in its ``_predict_train``.
 """
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -54,18 +55,16 @@ class TrajectoryRecord:
     prev_values: torch.Tensor
 
     def __post_init__(self) -> None:
-        sizes = {"1": 1, "3": 3}
+        sizes = {"1": 1, "3": 3, "N": len(self.timesteps) - 1}
 
         def check(name: str, x: torch.Tensor, dtype: torch.dtype, layout: str) -> None:
             fits = x.dtype == dtype and x.dim() == len(layout)
-            # The first tensor with an axis sets its size.
+            # The first tensor with an axis sets its size, if it has none yet.
             if not fits or any(sizes.setdefault(axis, n) != n for axis, n in zip(layout, x.shape)):
                 raise ValueError(f"{name}: {x.dtype}{list(x.shape)}, expected {dtype} {layout}")
 
         for name, (dtype, layout) in LAYOUTS.items():
             check(name, getattr(self, name), dtype, layout)
-            if name == "chains":
-                sizes["N"] = sizes["T"] - 1
         if self.image.keys() != self.image_mask.keys():
             raise ValueError(f"image_mask: {list(self.image_mask)}, expected {list(self.image)}")
         for slot, image in self.image.items():
@@ -74,7 +73,7 @@ class TrajectoryRecord:
         index = self.denoise_inds[0, 0]
         if not 0 <= index < sizes["N"] or (self.denoise_inds != index).any():
             raise ValueError(f"denoise_inds: {self.denoise_inds.tolist()}, expected one step")
-        if (sample := find_sample(self.chains[:, 0], self.noise)) is not None:
+        if (sample := changed_sample(self.chains[:, 0], self.noise)) is not None:
             raise ValueError(f"chains: sample {sample} does not start from noise")
 
     def save(self, path: Path) -> None:
@@ -96,46 +95,44 @@ class Mismatch(NamedTuple):
     sample: int | None = None
 
 
-def find_sample(expected: torch.Tensor, actual: torch.Tensor) -> int | None:
+def changed_sample(expected: torch.Tensor, actual: torch.Tensor) -> int | None:
     """First index of the leading axis at which two tensors of one shape differ in any bit."""
     left, right = (x[..., None].view(torch.uint8).flatten(1) for x in (expected, actual))
     changed = (left != right).any(1).nonzero()
     return int(changed[0]) if len(changed) else None
 
 
-def find_mismatch(expected: TrajectoryRecord, actual: TrajectoryRecord) -> Mismatch | None:
-    """Compare every bit, in the order in which a prediction produces the fields."""
+def ordered_tensors(record: TrajectoryRecord) -> Iterator[tuple[str, int | None, torch.Tensor]]:
+    """Name, step and tensor, in the order in which RLinf computes them."""
+    for field in ("image", "image_mask"):
+        # The order of RLinf's cameras is alphabetical.
+        for slot, x in sorted(getattr(record, field).items()):
+            yield f"{field}.{slot}", None, x
+    for name in (
+        "tokenized_prompt",
+        "tokenized_prompt_mask",
+        "noise",
+        "prev_values",
+        "denoise_inds",
+        "timesteps",
+    ):
+        yield name, None, getattr(record, name)
+    for step in range(record.velocity.shape[1]):
+        for name, index in (("velocity", step), ("step_noise", step), ("chains", step + 1)):
+            yield name, step, getattr(record, name)[:, index]
+    yield "prev_logprobs", None, record.prev_logprobs
+
+
+def first_mismatch(expected: TrajectoryRecord, actual: TrajectoryRecord) -> Mismatch | None:
+    """The first field with another shape or with a different bit."""
     for field in ("weight_version", "profile_id"):
         if getattr(expected, field) != getattr(actual, field):
             return Mismatch(field)
     if expected.image.keys() != actual.image.keys():
         return Mismatch("image")
-    pairs = {name: (getattr(expected, name), getattr(actual, name)) for name in LAYOUTS}
-    inputs = {
-        f"{field}.{slot}": (x, getattr(actual, field)[slot])
-        for field in ("image", "image_mask")
-        for slot, x in getattr(expected, field).items()
-    }
-    for name, (left, right) in (inputs | pairs).items():
+    for (name, step, left), (*_, right) in zip(ordered_tensors(expected), ordered_tensors(actual)):
         if left.shape != right.shape:
             return Mismatch(name)
-    for name in (
-        "tokenized_prompt",
-        "tokenized_prompt_mask",
-        "prev_values",
-        "denoise_inds",
-        "noise",
-    ):
-        inputs[name] = pairs[name]
-    for name, (left, right) in inputs.items():
-        if (sample := find_sample(left, right)) is not None:
-            return Mismatch(name, None, sample)
-    if (step := find_sample(*pairs["timesteps"])) is not None:
-        return Mismatch("timesteps", step)
-    for step in range(expected.velocity.shape[1]):
-        for name, index in (("velocity", step), ("step_noise", step), ("chains", step + 1)):
-            if (sample := find_sample(*(x[:, index] for x in pairs[name]))) is not None:
-                return Mismatch(name, step, sample)
-    if (sample := find_sample(*pairs["prev_logprobs"])) is not None:
-        return Mismatch("prev_logprobs", None, sample)
+        if (index := changed_sample(left, right)) is not None:
+            return Mismatch(name, index) if name == "timesteps" else Mismatch(name, step, index)
     return None
