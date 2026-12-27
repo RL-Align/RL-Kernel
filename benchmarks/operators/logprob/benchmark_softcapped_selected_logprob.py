@@ -11,9 +11,8 @@ import platform
 import statistics
 import subprocess
 import sys
-import time
 from datetime import datetime, timezone
-from functools import partial
+from itertools import product
 from pathlib import Path
 
 import torch
@@ -25,7 +24,10 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks.common.profiler import GPUTargetInfo, PerformanceProfiler  # noqa: E402
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance  # noqa: E402
 from rl_engine.contracts.operators.ordered_reduction import DEFAULT_ORDERING  # noqa: E402
-from rl_engine.contracts.operators.softcapped_selected_logprob import REDUCTION_CONFIG  # noqa: E402
+from rl_engine.contracts.operators.softcapped_selected_logprob import (  # noqa: E402
+    TILE_SIZE,
+    validate_inputs,
+)
 from rl_engine.reference.logprob.softcapped_selected_logprob import (  # noqa: E402
     NativeSoftcappedSelectedLogprobOp,
 )
@@ -33,6 +35,17 @@ from rl_engine.reference.logprob.softcapped_selected_logprob import (  # noqa: E
 DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}
 MODES = ("forward", "backward", "forward_backward")
 DEFAULT_SHAPES = ("1x1025", "1x262144", "16x262144", "128x262144", "1024x262144")
+WIDE_ROWS = (1, 16, 128, 512, 1024, 1025, 2048, 4096, 8192, 16384, 32768, 65536)
+# Bound temporary FP32 tensors in data generation and validation to 1 GiB each.
+CHECK_ELEMENTS = 1 << 28
+
+
+def _original_logprob(logits, token_ids, *, softcap):
+    """Keep the original eager log_softmax and autograd for timing and FP32 comparisons."""
+    validate_inputs(logits, token_ids, softcap)
+    divisor = torch.tensor(softcap, device=logits.device, dtype=torch.float32)
+    scores = softcap * torch.tanh(logits.to(torch.float32) / divisor)
+    return torch.log_softmax(scores, dim=-1).gather(1, token_ids[:, None]).squeeze(1)
 
 
 def _positive_int(value: str) -> int:
@@ -86,7 +99,37 @@ def _make_workload(op, logits, token_ids, upstream, mode, *, softcap: float):
     raise ValueError(f"unknown mode: {mode}")
 
 
-def _check_accuracy(
+def _validation_rows(shape):
+    """Keep the entire vocabulary together even when a single row exceeds the budget."""
+    return min(shape[0], max(1, CHECK_ELEMENTS // shape[1]))
+
+
+def _make_logits(shape, dtype, device, generator):
+    """Generate FP32 samples in row batches, then round to the requested storage dtype."""
+    logits = torch.empty(shape, dtype=dtype, device=device)
+    for batch in logits.split(_validation_rows(shape)):
+        samples = torch.randn(batch.shape, device=device, dtype=torch.float32, generator=generator)
+        batch.copy_(samples.mul_(30.0))
+        del samples
+    return logits
+
+
+def _check_accuracy(reference_op, candidate, logits, token_ids, upstream, **options):
+    """Check every row without retaining full-size gradients for multiple implementations."""
+    rows = _validation_rows(logits.shape)
+    errors = {}
+    for start in range(0, logits.shape[0], rows):
+        batch = slice(start, start + rows)
+        current = _check_batch(
+            reference_op, candidate, logits[batch], token_ids[batch], upstream[batch], **options
+        )
+        for label, result in current.items():
+            if label not in errors or result["max_abs_error"] > errors[label]["max_abs_error"]:
+                errors[label] = result
+    return errors
+
+
+def _check_batch(
     reference_op,
     candidate,
     logits,
@@ -97,71 +140,61 @@ def _check_accuracy(
     strategy_candidates=(),
     check_saved_statistics=False,
 ):
-    """Check against Native FP32, preserving input quantization and reference gradients.
-
-    Timing still uses the public Native Op at the original input dtype. Only
-    the untimed accuracy reference promotes inputs and upstreams to FP32.
-    Also require identical output/gradient bytes across all supplied strategies.
-    """
+    """Check FP32 accuracy and compare any additional schedules bit for bit."""
 
     def evaluate(op, values, *, capture_statistics=False):
         leaf = values.detach().requires_grad_(True)
         with torch.autocast(device_type=logits.device.type, enabled=False):
             output = op(leaf, token_ids, softcap=softcap)
-            saved = ()
+            results = {"output": output.detach()}
             if capture_statistics:
-                _, _, row_max, log_sum_exp_shifted = output.grad_fn.saved_tensors
-                saved = (row_max.detach(), log_sum_exp_shifted.detach())
-            gradient = torch.autograd.grad(output, leaf, grad_outputs=upstream.float())[0]
-        return output.detach(), gradient, saved
+                _, _, row_max, log_sum = output.grad_fn.saved_tensors
+                results.update(row_max=row_max.detach(), log_sum_exp_shifted=log_sum.detach())
+            results["gradient"] = torch.autograd.grad(output, leaf, upstream.float())[0]
+        return results
 
-    expected = evaluate(reference_op, logits.float())
-    actual = evaluate(candidate, logits, capture_statistics=check_saved_statistics)
-    errors = {}
-    for label, judgment, shape, dtype, reference, result in zip(
-        ("output", "gradient"),
-        ("forward_accuracy", "gradient_accuracy"),
-        (logits.shape[:1], logits.shape),
-        (torch.float32, logits.dtype),
-        expected[:2],
-        actual[:2],
-        strict=True,
-    ):
-        assert result.shape == shape and result.dtype == dtype
-        tolerance = resolve_tolerance(
-            load_contract(), judgment=judgment, op_class="logprob", dtype=dtype
-        )
-        torch.testing.assert_close(
-            result.float(), reference, atol=tolerance.atol, rtol=tolerance.rtol
-        )
-        errors[label] = {
-            "max_abs_error": (result.float() - reference.float()).abs().max().item(),
-            "atol": tolerance.atol,
-            "rtol": tolerance.rtol,
-        }
-    for context in (torch.no_grad(), torch.inference_mode()):
-        with context:
-            inferred = candidate(logits, token_ids, softcap=softcap)
-        _assert_same_bits(inferred, actual[0], "training/inference output")
-    for name, op in strategy_candidates:
-        other = evaluate(op, logits, capture_statistics=check_saved_statistics)
-        for label, result, gold in zip(("output", "gradient"), other[:2], actual[:2], strict=True):
-            _assert_same_bits(result, gold, f"{name} {label}")
-        if check_saved_statistics:
-            for label, result, gold in zip(
-                ("row_max", "log_sum_exp_shifted"), other[2], actual[2], strict=True
-            ):
-                _assert_same_bits(result, gold, f"{name} {label}")
+    def check_inference(op, expected, name):
         for context in (torch.no_grad(), torch.inference_mode()):
             with context:
                 inferred = op(logits, token_ids, softcap=softcap)
-            _assert_same_bits(inferred, other[0], f"{name} training/inference output")
+            _assert_same_bits(inferred, expected, f"{name} training/inference output")
+
+    # Promote only the reference so its gradient stays FP32 on the same quantized inputs.
+    expected = evaluate(reference_op, logits.float())
+    actual = evaluate(candidate, logits, capture_statistics=check_saved_statistics)
+    errors = {}
+    contract = load_contract()
+    for label, judgment, dtype, shape in (
+        ("output", "forward_accuracy", torch.float32, logits.shape[:1]),
+        ("gradient", "gradient_accuracy", logits.dtype, logits.shape),
+    ):
+        result, reference = actual[label], expected[label]
+        if result.shape != shape or result.dtype != dtype:
+            raise AssertionError(
+                f"{label}: expected {shape} {dtype}, got {result.shape} {result.dtype}"
+            )
+        tolerance = resolve_tolerance(contract, judgment=judgment, op_class="logprob", dtype=dtype)
+        result = result.float()
+        torch.testing.assert_close(result, reference, atol=tolerance.atol, rtol=tolerance.rtol)
+        errors[label] = {
+            "max_abs_error": (result - reference).abs().max().item(),
+            "atol": tolerance.atol,
+            "rtol": tolerance.rtol,
+        }
+
+    check_inference(candidate, actual["output"], "candidate")
+    for name, op in strategy_candidates:
+        other = evaluate(op, logits, capture_statistics=check_saved_statistics)
+        for label, gold in actual.items():
+            _assert_same_bits(other[label], gold, f"{name} {label}")
+        check_inference(op, other["output"], name)
     return errors
 
 
 def _assert_same_bits(actual, expected, label):
     """Compare all bytes without rounding; singleton strided views need a copy."""
-    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    if actual.shape != expected.shape or actual.dtype != expected.dtype:
+        raise AssertionError(f"Shape or dtype mismatch: {label}")
     actual = actual.detach().clone(memory_format=torch.contiguous_format).view(torch.uint8)
     expected = expected.detach().clone(memory_format=torch.contiguous_format).view(torch.uint8)
     if not torch.equal(actual, expected):
@@ -169,22 +202,23 @@ def _assert_same_bits(actual, expected, label):
 
 
 def _case_plan(args):
-    providers = ["native", "triton"]
+    providers = ["original", "native", "triton"]
     compare = args.compare_strategies and any(mode != "backward" for mode in args.modes)
     if compare:
         providers.extend(("row", "parallel"))
-    per_case = sum(2 if mode == "backward" else len(providers) for mode in args.modes)
+    cases = len(args.dtypes) * len(args.shapes)
+    per_case = sum(3 if mode == "backward" else len(providers) for mode in args.modes)
     return {
         "softcap": args.softcap,
         "dtypes": args.dtypes,
         "shapes": [list(shape) for shape in args.shapes],
         "modes": args.modes,
-        "case_count": len(args.dtypes) * len(args.shapes),
-        "measurement_count": len(args.dtypes) * len(args.shapes) * len(args.modes),
+        "case_count": cases,
+        "measurement_count": cases * len(args.modes),
         "compare_forward_strategies": compare,
         "forward_timing_rounds": args.rounds if compare else 1,
         "comparison_providers": providers,
-        "provider_measurement_count": len(args.dtypes) * len(args.shapes) * per_case,
+        "provider_measurement_count": cases * per_case,
     }
 
 
@@ -204,39 +238,40 @@ def _measure(profiler, fn):
     return {"median_ms": median_ms, "std_ms": std_ms, "peak_extra_mib": peak / 1024**2}
 
 
-def _measure_strategy_comparison(
-    profiler,
-    providers,
-    logits,
-    ids,
-    upstream,
-    *,
-    softcap,
-    mode="forward",
-    rounds=4,
-):
-    """Rotate Native, automatic dispatch and the two pinned forward schedules.
-
-    Four rounds put each provider in every timing position once. Graph
-    preparation stays outside timing. The backward-only workload is shared.
-    """
+def _measure_providers(profiler, providers, logits, ids, upstream, *, softcap, mode, rounds=None):
+    """Measure once by default. For schedule comparisons, rotate the providers each round."""
     samples = {name: [] for name, _ in providers}
-    for round_index in range(rounds):
-        start = round_index * len(providers) // rounds
-        for position, (name, op) in enumerate(providers[start:] + providers[:start]):
-            fn = _make_workload(op, logits, ids, upstream, mode, softcap=softcap)
-            sample = _measure(profiler, fn)
-            del fn
-            samples[name].append(dict(sample, round=round_index, position=position))
     measurements = {}
+    count = rounds or 1
+    for index in range(count):
+        start = index * len(providers) // count
+        for position, (name, op) in enumerate(providers[start:] + providers[:start]):
+            if name in measurements:
+                continue
+            try:
+                # The retained graph lives only for this call, including on OOM.
+                sample = _measure(
+                    profiler, _make_workload(op, logits, ids, upstream, mode, softcap=softcap)
+                )
+            except torch.cuda.OutOfMemoryError:
+                measurements[name] = {"status": "oom"}
+                continue
+            if rounds is not None:
+                sample.update(round=index, position=position)
+            samples[name].append(sample)
     for name, round_samples in samples.items():
+        if name in measurements:
+            continue
+        if rounds is None:
+            measurements[name] = round_samples[0]
+            continue
         deviations = [sample["std_ms"] for sample in round_samples if sample["std_ms"] is not None]
+        times = [sample["median_ms"] for sample in round_samples]
         measurements[name] = {
-            "median_ms": statistics.median(sample["median_ms"] for sample in round_samples),
+            "median_ms": statistics.median(times),
             "std_ms": max(deviations) if deviations else None,
             "peak_extra_mib": max(sample["peak_extra_mib"] for sample in round_samples),
-            "round_spread_ratio": max(sample["median_ms"] for sample in round_samples)
-            / min(sample["median_ms"] for sample in round_samples),
+            "round_spread_ratio": max(times) / min(times),
             "rounds": round_samples,
         }
     return measurements
@@ -288,10 +323,9 @@ def _environment(device, args, triton_version, block_v, target: GPUTargetInfo):
         ),
         "operator": "softcapped_selected_logprob",
         "softcap": args.softcap,
-        "baseline": (
-            "eager NativeSoftcappedSelectedLogprobOp; "
-            "FP32 device-tensor division; FP32 log_softmax"
-        ),
+        "baseline": "Original PyTorch with FP32 device-tensor division and FP32 log_softmax",
+        "speedup_baseline": "original",
+        "native": "NativeSoftcappedSelectedLogprobOp with ordered sums and explicit backward",
         "candidate": "TritonSoftcappedSelectedLogprobOp with automatic forward selection",
         "triton_arithmetic": "FP32 whole-row maximum shift; ordered tile sums",
         "cache_policy": "reused contiguous inputs, no explicit eviction",
@@ -301,7 +335,20 @@ def _environment(device, args, triton_version, block_v, target: GPUTargetInfo):
     }
 
 
+def _ratio(numerator, denominator):
+    if "median_ms" not in numerator or "median_ms" not in denominator:
+        return None
+    return numerator["median_ms"] / denominator["median_ms"]
+
+
+def _speedup(value, digits=2):
+    return "N/A" if value is None else f"{value:.{digits}f}x"
+
+
 def _markdown(report):
+    def metric(provider, field="median_ms", digits=6):
+        return "OOM" if provider.get("status") == "oom" else f"{provider[field]:.{digits}f}"
+
     env = report["environment"]
     lines = [
         "# Softcapped selected logprob benchmark",
@@ -313,40 +360,26 @@ def _markdown(report):
         f"Softcap: {env['softcap']}. "
         f"Warmup: {env['warmup']}; measured repetitions: {env['repeat']}; seed: {env['seed']}.",
         "",
-        "Eager NativeSoftcappedSelectedLogprobOp vs TritonSoftcappedSelectedLogprobOp "
-        "with automatic strategy selection; no torch.compile or CUDA Graph capture.",
-        "The native Op is both the accuracy reference and the timed baseline. It uses "
-        "FP32 log_softmax and an FP32 device-tensor divisor; "
-        "its creation and transfer are included in forward "
-        "and forward+backward timing. Backward reuses the divisor saved in the prebuilt graph.",
-        "Untimed accuracy checks promote the same quantized inputs to FP32 and keep "
-        "Native reference gradients in FP32. Timing uses the original input dtype. "
-        "Independent FP64 mathematical checks are available through the optional "
-        "tools.validation.operators.check_softcapped_math diagnostic.",
-        "Contiguous inputs are reused without explicit cache eviction. Median accelerator-event "
-        "latency includes allocation and autograd dispatch. Input generation, "
-        "accuracy checks and JIT compilation are outside timing. "
-        "Small cases can be dominated by host dispatch gaps.",
-        "Forward uses no_grad. Backward reuses a prebuilt graph; forward+backward builds a "
-        "fresh graph per call. Extra peak allocation excludes inputs and prebuilt graphs.",
-        "Speedup = eager PyTorch / Triton; values below 1 mean Triton was slower. Every "
-        "reported case passed output and random-upstream gradient checks before timing. "
-        "AUTO outputs also match training/inference bitwise; output and gradient bytes "
-        "match all retained forward strategies. Triton uses an FP32 whole-row maximum "
-        "shift and saves both the maximum and log of the shifted sum for backward. "
-        "JSON also contains sample standard deviations and error bounds.",
+        "Original uses FP32 log_softmax and autograd. Native uses the same ordered sums and "
+        "explicit backward as Triton. Both PyTorch paths use an FP32 device-tensor divisor.",
+        "Triton uses automatic strategy selection with no torch.compile or CUDA Graph capture.",
+        "Speedup = Original / Triton. Median event times exclude setup, accuracy checks and JIT. "
+        "Extra peak memory excludes inputs and retained graphs. See JSON for errors and variation.",
+        "Accuracy checks cover all rows in batches. Timings use full inputs. "
+        "OOM marks insufficient memory for a provider. N/A means a ratio is unavailable.",
         "",
-        "| Input | Shape | Triton strategy | Mode | Native ms | Triton ms | Speedup | "
-        "Native extra MiB | Triton extra MiB |",
-        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Input | Shape | Triton strategy | Mode | Original ms | Native ms | Triton ms | "
+        "Speedup | Original extra MiB | Native extra MiB | Triton extra MiB |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in report["results"]:
-        native, triton = row["native"], row["triton"]
+        original, native, triton = row["original"], row["native"], row["triton"]
         lines.append(
             f"| {row['dtype']} | {'x'.join(map(str, row['shape']))} | "
-            f"{row['triton_strategy']} | {row['mode']} | {native['median_ms']:.6f} | "
-            f"{triton['median_ms']:.6f} | {row['speedup']:.2f}x | "
-            f"{native['peak_extra_mib']:.2f} | {triton['peak_extra_mib']:.2f} |"
+            f"{row['triton_strategy']} | {row['mode']} | {metric(original)} | "
+            f"{metric(native)} | {metric(triton)} | {_speedup(row['speedup'])} | "
+            f"{metric(original, 'peak_extra_mib', 2)} | "
+            f"{metric(native, 'peak_extra_mib', 2)} | {metric(triton, 'peak_extra_mib', 2)} |"
         )
     comparisons = [row for row in report["results"] if "strategy_comparison" in row]
     if comparisons:
@@ -355,42 +388,20 @@ def _markdown(report):
                 "",
                 "## Forward schedule tuning",
                 "",
-                "Forward and forward+backward rotate PyTorch, AUTO, ROW and PARALLEL. "
-                "The two pinned schedules use the same validation and autograd as AUTO. "
-                "Backward-only timing compares PyTorch and AUTO because both schedules "
-                "share a backward kernel. The table reports medians of round medians. "
-                "JSON retains every round and the largest within-round standard deviation. "
-                "AUTO / best explicit divides public call latency by the faster pinned "
-                "latency. Repeat noisy cases before changing a threshold.",
+                "Medians across rotated rounds. Both schedules share the backward kernel.",
                 "",
-                "| Input | Shape | Mode | Provider | ms | PyTorch / provider | Round max/min |",
-                "| --- | --- | --- | --- | ---: | ---: | ---: |",
+                "| Input | Shape | Mode | AUTO | ROW ms | PARALLEL ms | Best | AUTO / best |",
+                "| --- | --- | --- | --- | ---: | ---: | --- | ---: |",
             ]
         )
         for row in comparisons:
             comparison = row["strategy_comparison"]
-            for name, measurement in comparison["providers"].items():
-                lines.append(
-                    f"| {row['dtype']} | {'x'.join(map(str, row['shape']))} | {row['mode']} | "
-                    f"{name} | {measurement['median_ms']:.6f} | "
-                    f"{row['native']['median_ms'] / measurement['median_ms']:.2f}x | "
-                    f"{measurement['round_spread_ratio']:.3f}x |"
-                )
-        lines.extend(
-            [
-                "",
-                "Best observed candidates are timing observations, not accepted policy rules.",
-                "",
-                "| Input | Shape | Mode | AUTO choice | Best explicit | AUTO / best explicit |",
-                "| --- | --- | --- | --- | --- | ---: |",
-            ]
-        )
-        for row in comparisons:
-            comparison = row["strategy_comparison"]
+            pinned = comparison["providers"]
             lines.append(
                 f"| {row['dtype']} | {'x'.join(map(str, row['shape']))} | {row['mode']} | "
-                f"{row['triton_strategy']} | {comparison['best_explicit']} | "
-                f"{comparison['auto_over_best_explicit']:.3f}x |"
+                f"{row['triton_strategy']} | {metric(pinned['row'])} | "
+                f"{metric(pinned['parallel'])} | {comparison['best_explicit'] or 'N/A'} | "
+                f"{_speedup(comparison['auto_over_best_explicit'], 3)} |"
             )
     return "\n".join(lines) + "\n"
 
@@ -400,8 +411,16 @@ def build_arg_parser():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--softcap", type=_positive_float, required=True)
     parser.add_argument("--dtypes", nargs="+", choices=DTYPES, default=list(DTYPES))
-    parser.add_argument(
+    shapes = parser.add_mutually_exclusive_group()
+    shapes.add_argument(
         "--shapes", nargs="+", type=_shape, default=list(map(_shape, DEFAULT_SHAPES))
+    )
+    shapes.add_argument(
+        "--wide",
+        dest="shapes",
+        action="store_const",
+        const=[(1, 1025), *((rows, 262144) for rows in WIDE_ROWS)],
+        help="Include the tail probe and Gemma inputs up to 65,536 rows (64 GiB FP32 logits)",
     )
     parser.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES))
     parser.add_argument("--warmup", type=_positive_int, default=10)
@@ -410,9 +429,9 @@ def build_arg_parser():
     parser.add_argument(
         "--compare-strategies",
         action="store_true",
-        help="Time ROW and PARALLEL alongside Native and AUTO in forward and forward+backward",
+        help="Time ROW and PARALLEL alongside Original, Native and AUTO in forward modes",
     )
-    parser.add_argument("--rounds", type=_positive_int, default=4, help="Rotated comparison rounds")
+    parser.add_argument("--rounds", type=_positive_int, default=5, help="Rotated comparison rounds")
     parser.add_argument(
         "--list-cases", action="store_true", help="Print the plan without a GPU run"
     )
@@ -432,19 +451,18 @@ def run_benchmark(args):
     import triton
 
     from rl_engine.backends.shared.triton.logprob import softcapped_selected_logprob as core
+    from rl_engine.validation.common.softcapped_selected_logprob import FixedScheduleLogprob
 
     with torch.cuda.device(device):
         profiler = PerformanceProfiler(device=device, warmup=args.warmup, repeat=args.repeat)
         native = NativeSoftcappedSelectedLogprobOp()
         candidate = core.TritonSoftcappedSelectedLogprobOp()
         schedules = [
-            ("row", partial(core._forward, parallel=False)),
-            ("parallel", partial(core._forward, parallel=True)),
+            ("row", FixedScheduleLogprob(parallel=False)),
+            ("parallel", FixedScheduleLogprob(parallel=True)),
         ]
-        baselines = [("native", native), ("triton", candidate)]
-        env = _environment(
-            device, args, triton.__version__, REDUCTION_CONFIG.tile_size, profiler.gpu_info
-        )
+        baselines = [("original", _original_logprob), ("native", native), ("triton", candidate)]
+        env = _environment(device, args, triton.__version__, TILE_SIZE, profiler.gpu_info)
         report = {
             "environment": env,
             "case_plan": _case_plan(args),
@@ -452,106 +470,85 @@ def run_benchmark(args):
             "results": [],
         }
         _write_report(report, args.output_dir)
-        case_number = 0
-        started = time.perf_counter()
-        for dtype_name in args.dtypes:
-            for shape in args.shapes:
-                case_started = time.perf_counter()
-                case_number += 1
-                print(
-                    f"Case {case_number}/{report['case_plan']['case_count']}: "
-                    f"checking {dtype_name} {shape}, softcap={args.softcap}...",
-                    flush=True,
-                )
-                generator = torch.Generator(device=device).manual_seed(args.seed)
-                logits = (30.0 * torch.randn(shape, device=device, generator=generator)).to(
-                    DTYPES[dtype_name]
-                )
-                ids = torch.randint(shape[1], (shape[0],), device=device, generator=generator)
-                upstream = torch.randn(
-                    shape[0], device=device, generator=generator, dtype=torch.float32
-                )
-                accuracy = _check_accuracy(
-                    native,
-                    candidate,
+        cases = product(args.dtypes, args.shapes)
+        for index, (dtype_name, shape) in enumerate(cases, 1):
+            print(
+                f"Case {index}/{report['case_plan']['case_count']}: {dtype_name} {shape}",
+                flush=True,
+            )
+            generator = torch.Generator(device=device).manual_seed(args.seed)
+            logits = _make_logits(shape, DTYPES[dtype_name], device, generator)
+            ids = torch.randint(shape[1], (shape[0],), device=device, generator=generator)
+            upstream = torch.randn(
+                shape[0], device=device, generator=generator, dtype=torch.float32
+            )
+            native_accuracy = _check_accuracy(
+                _original_logprob, native, logits, ids, upstream, softcap=args.softcap
+            )
+            accuracy = _check_accuracy(
+                _original_logprob,
+                candidate,
+                logits,
+                ids,
+                upstream,
+                softcap=args.softcap,
+                strategy_candidates=schedules,
+                check_saved_statistics=True,
+            )
+            # Descriptive metadata only: the timed Op still selects its strategy itself.
+            strategy = "parallel" if core._use_parallel(*shape) else "row"
+            for mode in args.modes:
+                compare = args.compare_strategies and mode != "backward"
+                measurements = _measure_providers(
+                    profiler,
+                    baselines + schedules if compare else baselines,
                     logits,
                     ids,
                     upstream,
                     softcap=args.softcap,
-                    strategy_candidates=schedules,
-                    check_saved_statistics=True,
+                    mode=mode,
+                    rounds=args.rounds if compare else None,
                 )
-                # Descriptive metadata only: the timed Op still selects its strategy itself.
-                strategy = "parallel" if core._use_parallel(*shape) else "row"
-                for mode in args.modes:
-                    compare = args.compare_strategies and mode != "backward"
-                    measurements = {}
-                    if compare:
-                        providers = baselines + schedules
-                        print(
-                            f"  {mode}: {len(providers)} providers, {args.rounds} rounds",
-                            flush=True,
-                        )
-                        measurements = _measure_strategy_comparison(
-                            profiler,
-                            providers,
-                            logits,
-                            ids,
-                            upstream,
-                            softcap=args.softcap,
-                            mode=mode,
-                            rounds=args.rounds,
-                        )
-                    else:
-                        for name, op in baselines:
-                            fn = _make_workload(
-                                op, logits, ids, upstream, mode, softcap=args.softcap
-                            )
-                            measurements[name] = _measure(profiler, fn)
-                            del fn  # Free the retained graph before the next backend.
-                    row = {
-                        "dtype": dtype_name,
-                        "shape": list(shape),
-                        "mode": mode,
-                        "triton_strategy": strategy,
-                        "accuracy": accuracy,
-                        "train_inference_bitwise": True,
-                        "strategy_bitwise": [name for name, _ in schedules],
-                        "saved_statistics_bitwise": True,
-                        "native": measurements["native"],
-                        "triton": measurements["triton"],
-                        "speedup": measurements["native"]["median_ms"]
-                        / measurements["triton"]["median_ms"],
-                    }
-                    if compare:
-                        pinned = {name: measurements[name] for name, _ in schedules}
+                row = {
+                    "dtype": dtype_name,
+                    "shape": list(shape),
+                    "mode": mode,
+                    "triton_strategy": strategy,
+                    "accuracy": accuracy,
+                    "native_accuracy": native_accuracy,
+                    "validation_batch_rows": _validation_rows(shape),
+                    "train_inference_bitwise": True,
+                    "strategy_bitwise": [name for name, _ in schedules],
+                    "saved_statistics_bitwise": True,
+                    "original": measurements["original"],
+                    "native": measurements["native"],
+                    "triton": measurements["triton"],
+                    "speedup": _ratio(measurements["original"], measurements["triton"]),
+                }
+                if compare:
+                    pinned = {name: measurements[name] for name, _ in schedules}
+                    best = None
+                    if all("median_ms" in sample for sample in pinned.values()):
                         best = min(pinned, key=lambda name: pinned[name]["median_ms"])
-                        row["strategy_comparison"] = {
-                            "providers": pinned,
-                            "best_explicit": best,
-                            "auto_over_best_explicit": measurements["triton"]["median_ms"]
-                            / pinned[best]["median_ms"],
-                        }
-                    report["results"].append(row)
-                    # Retain completed cases on interruption; disk I/O is outside timing.
-                    _write_report(report, args.output_dir)
-                    print(
-                        f"{dtype_name} {shape} {mode} ({strategy}): {row['speedup']:.2f}x",
-                        flush=True,
-                    )
-                    if "strategy_comparison" in row:
-                        comparison = row["strategy_comparison"]
-                        print(
-                            f"  best observed: {comparison['best_explicit']}; "
-                            f"AUTO/best={comparison['auto_over_best_explicit']:.3f}x",
-                            flush=True,
-                        )
-                del logits, ids, upstream
+                    row["strategy_comparison"] = {
+                        "providers": pinned,
+                        "best_explicit": best,
+                        "auto_over_best_explicit": (
+                            _ratio(measurements["triton"], pinned[best]) if best else None
+                        ),
+                    }
+                report["results"].append(row)
+                # Retain completed cases on interruption; disk I/O is outside timing.
+                _write_report(report, args.output_dir)
+                oom = [
+                    name for name, sample in measurements.items() if sample.get("status") == "oom"
+                ]
+                note = f" (OOM: {', '.join(oom)})" if oom else ""
                 print(
-                    f"Case finished in {time.perf_counter() - case_started:.1f}s; "
-                    f"elapsed {(time.perf_counter() - started) / 60:.1f} min",
+                    f"{dtype_name} {shape} {mode} ({strategy}): {_speedup(row['speedup'])}{note}",
                     flush=True,
                 )
+            del logits, ids, upstream
         report["complete"] = True
         _write_report(report, args.output_dir)
     return report

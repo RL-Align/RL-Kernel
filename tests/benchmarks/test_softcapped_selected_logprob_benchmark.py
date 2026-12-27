@@ -57,6 +57,28 @@ def test_workload_timing_and_random_upstream(mode, softcap):
     assert logits.grad is None and not logits.requires_grad
 
 
+def test_eager_baseline_does_not_use_the_ordered_reduction(monkeypatch):
+    """Preserve an independent comparison for both ordered implementations."""
+
+    from rl_engine.reference.logprob import softcapped_selected_logprob as reference
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("eager accuracy reference called the fixed-order reference")
+
+    monkeypatch.setattr(reference.ordered, "sum", forbidden)
+    monkeypatch.setattr(reference, "ordered_exp_sum", forbidden)
+    monkeypatch.setattr(reference, "ordered_forward", forbidden)
+    logits = torch.tensor([[1.5, -2.0, 0.5]], requires_grad=True)
+    ids = torch.tensor([2])
+    actual = benchmark._original_logprob(logits, ids, softcap=30.0)
+    divisor = torch.tensor(30.0)
+    expected = torch.log_softmax(30.0 * torch.tanh(logits / divisor), dim=-1)[:, 2]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual_grad = torch.autograd.grad(actual.sum(), logits)[0]
+    expected_grad = torch.autograd.grad(expected.sum(), logits)[0]
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+
 def test_benchmark_rejects_cpu():
     args = build_arg_parser().parse_args(["--device", "cpu", "--softcap", "30"])
     with pytest.raises(RuntimeError, match="requires an NVIDIA CUDA or AMD ROCm GPU"):
@@ -152,31 +174,88 @@ def test_forward_comparison_rotates_providers_and_keeps_round_samples(monkeypatc
 
     monkeypatch.setattr(benchmark, "_make_workload", workload)
     monkeypatch.setattr(benchmark, "_measure", measure)
-    providers = [(name, name) for name in ("native", "triton", "row", "parallel")]
-    result = benchmark._measure_strategy_comparison(None, providers, None, None, None, softcap=20.0)
-    assert order == [
-        "native",
-        "triton",
-        "row",
-        "parallel",
-        "triton",
-        "row",
-        "parallel",
-        "native",
-        "row",
-        "parallel",
-        "native",
-        "triton",
-        "parallel",
-        "native",
-        "triton",
-        "row",
-    ]
-    assert received_caps == [20.0] * 16
-    assert result["native"]["median_ms"] == 9.5
+    names = ["original", "native", "triton", "row", "parallel"]
+    providers = [(name, name) for name in names]
+    result = benchmark._measure_providers(
+        None, providers, None, None, None, softcap=20.0, mode="forward", rounds=5
+    )
+    for i in range(5):
+        assert order[5 * i : 5 * (i + 1)] == names[i:] + names[:i]
+    assert received_caps == [20.0] * 25
+    # Native is timed at positions 2, 6, 15, 19 and 23 across the five rounds.
+    assert result["native"]["median_ms"] == 15.0
     for measurement in result.values():
-        assert len(measurement["rounds"]) == 4
+        assert len(measurement["rounds"]) == 5
         assert measurement["std_ms"] == deviation
+
+    order.clear()
+    single = benchmark._measure_providers(
+        None, providers[:3], None, None, None, softcap=20.0, mode="forward"
+    )
+    assert order == ["original", "native", "triton"]
+    assert single["triton"] == {"median_ms": 3.0, "std_ms": deviation, "peak_extra_mib": 2.0}
+
+
+def test_wide_plan_spans_the_dispatch_boundary_and_large_inputs():
+    plan = benchmark._case_plan(build_arg_parser().parse_args(["--softcap", "30", "--wide"]))
+    rows = [1, 16, 128, 512, 1024, 1025, 2048, 4096, 8192, 16384, 32768, 65536]
+    assert plan["shapes"] == [[1, 1025]] + [[n, 262144] for n in rows]
+    assert plan["case_count"] == 39
+    assert plan["measurement_count"] == 117
+    assert plan["provider_measurement_count"] == 351
+
+
+def test_validation_covers_every_row_and_keeps_the_worst_error(monkeypatch):
+    seen = []
+
+    def check(reference, op, logits, ids, upstream, **options):
+        seen.append(ids.tolist())
+        assert torch.equal(logits[:, 0], ids) and torch.equal(ids, upstream)
+        return {"output": {"max_abs_error": (2, 3, 1)[len(seen) - 1]}}
+
+    monkeypatch.setattr(benchmark, "CHECK_ELEMENTS", 6)
+    monkeypatch.setattr(benchmark, "_check_batch", check)
+    rows = torch.arange(5)
+    errors = _check_accuracy(None, None, rows[:, None].expand(5, 3), rows, rows, softcap=30)
+    assert seen == [[0, 1], [2, 3], [4]]
+    assert errors["output"]["max_abs_error"] == 3
+
+
+@pytest.mark.parametrize("rounds", (None, 2))
+def test_provider_oom_does_not_hide_other_measurements_or_errors(monkeypatch, rounds):
+    def workload(op, *args, **kwargs):
+        if op == "setup":
+            raise torch.cuda.OutOfMemoryError
+        return op
+
+    def measure(profiler, op):
+        if op == "timing":
+            raise torch.cuda.OutOfMemoryError
+        if op == "wrong":
+            raise RuntimeError("kernel error")
+        return {"median_ms": 1.0, "std_ms": None, "peak_extra_mib": 2.0}
+
+    def run(*names):
+        return benchmark._measure_providers(
+            None,
+            [(name, name) for name in names],
+            None,
+            None,
+            None,
+            softcap=30,
+            mode="backward",
+            rounds=rounds,
+        )
+
+    monkeypatch.setattr(benchmark, "_make_workload", workload)
+    monkeypatch.setattr(benchmark, "_measure", measure)
+    result = run("setup", "timing", "triton")
+    assert result["setup"] == result["timing"] == {"status": "oom"}
+    assert result["triton"]["median_ms"] == 1.0
+    assert benchmark._ratio(result["setup"], result["triton"]) is None
+    assert benchmark._ratio(result["triton"], result["timing"]) is None
+    with pytest.raises(RuntimeError, match="kernel error"):
+        run("wrong")
 
 
 def test_benchmark_entry_point_runs_outside_checkout(tmp_path):
@@ -256,26 +335,11 @@ def test_benchmark_requires_explicit_softcap():
 
 def test_list_cases_needs_no_gpu_or_report_files(monkeypatch, capsys, tmp_path):
     output_dir = tmp_path / "reports"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "benchmark",
-            "--list-cases",
-            "--compare-strategies",
-            "--softcap",
-            "50",
-            "--dtypes",
-            "bf16",
-            "--shapes",
-            "1x1025",
-            "16x262144",
-            "--modes",
-            "forward",
-            "--output-dir",
-            str(output_dir),
-        ],
-    )
+    argv = (
+        "benchmark --list-cases --compare-strategies --softcap 50 --dtypes bf16 "
+        "--shapes 1x1025 16x262144 --modes forward --output-dir"
+    ).split()
+    monkeypatch.setattr(sys, "argv", [*argv, str(output_dir)])
 
     def unexpected_gpu_run(args):
         pytest.fail("--list-cases must not enter the GPU benchmark")
@@ -288,9 +352,9 @@ def test_list_cases_needs_no_gpu_or_report_files(monkeypatch, capsys, tmp_path):
     assert plan["case_count"] == plan["measurement_count"] == 2
     assert plan["modes"] == ["forward"]
     assert plan["compare_forward_strategies"]
-    assert plan["forward_timing_rounds"] == 4
-    assert plan["comparison_providers"] == ["native", "triton", "row", "parallel"]
-    assert plan["provider_measurement_count"] == 8
+    assert plan["forward_timing_rounds"] == 5
+    assert plan["comparison_providers"] == ["original", "native", "triton", "row", "parallel"]
+    assert plan["provider_measurement_count"] == 10
     assert not output_dir.exists()
 
 
@@ -322,7 +386,8 @@ def test_report_preserves_incomplete_status_and_slowdowns(tmp_path, compare_stra
                 "shape": [1, 1025],
                 "mode": "forward",
                 "triton_strategy": "row",
-                "native": dict(measurement, median_ms=1.0),
+                "original": dict(measurement, median_ms=1.0),
+                "native": dict(measurement, median_ms=3.0),
                 "triton": measurement,
                 "speedup": 0.5,
             }
@@ -343,44 +408,31 @@ def test_report_preserves_incomplete_status_and_slowdowns(tmp_path, compare_stra
     assert "Softcap: 50.0" in markdown
     assert "automatic strategy selection" in markdown
     assert "no torch.compile or CUDA Graph capture" in markdown
-    assert (
-        "Eager NativeSoftcappedSelectedLogprobOp vs TritonSoftcappedSelectedLogprobOp" in markdown
-    )
+    assert "Original ms | Native ms | Triton ms" in markdown
+    assert "Speedup = Original / Triton" in markdown
     assert "FP32 device-tensor divisor" in markdown
     assert "FP32 log_softmax" in markdown
-    assert "creation and transfer are included in forward and forward+backward timing" in markdown
-    assert "Backward reuses the divisor saved in the prebuilt graph" in markdown
+    assert "ordered sums and explicit backward" in markdown
     if compare_strategies:
         assert "Forward schedule tuning" in markdown
         assert "2.000x" in markdown
     else:
         assert "Forward schedule tuning" not in markdown
+    report["results"][0].update(original={"status": "oom"}, speedup=None)
+    benchmark._write_report(report, tmp_path)
+    assert "| OOM | 3.000000 | 2.000000 | N/A |" in (tmp_path / "report.md").read_text()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="A CUDA or ROCm GPU is required")
 @pytest.mark.parametrize("dtype", ("fp16", "bf16", "fp32"))
 @pytest.mark.parametrize("softcap", (30.0, 50.0))
 def test_public_auto_benchmark_gpu_smoke(tmp_path, dtype, softcap):
-    args = build_arg_parser().parse_args(
-        [
-            "--softcap",
-            str(softcap),
-            "--dtypes",
-            dtype,
-            "--shapes",
-            "3x1025",
-            "--warmup",
-            "1",
-            "--repeat",
-            "2",
-            "--output-dir",
-            str(tmp_path),
-        ]
-    )
+    options = f"--softcap {softcap} --dtypes {dtype} --shapes 3x1025 --warmup 1 --repeat 2".split()
+    args = build_arg_parser().parse_args([*options, "--output-dir", str(tmp_path)])
     report = run_benchmark(args)
     assert report["environment"]["softcap"] == softcap
     assert report["environment"]["baseline"] == (
-        "eager NativeSoftcappedSelectedLogprobOp; FP32 device-tensor division; FP32 log_softmax"
+        "Original PyTorch with FP32 device-tensor division and FP32 log_softmax"
     )
     assert report["case_plan"]["softcap"] == softcap
     assert report["complete"]
@@ -391,7 +443,9 @@ def test_public_auto_benchmark_gpu_smoke(tmp_path, dtype, softcap):
         assert row["triton_strategy"] == "row"
         assert row["train_inference_bitwise"]
         assert set(row["strategy_bitwise"]) == {"row", "parallel"}
-        assert row["speedup"] > 0
+        assert row["speedup"] == row["original"]["median_ms"] / row["triton"]["median_ms"]
+        assert row["original"]["std_ms"] is not None
+        assert set(row["native_accuracy"]) == {"output", "gradient"}
         assert row["native"]["std_ms"] is not None
         assert row["triton"]["std_ms"] is not None
         assert set(row["accuracy"]) == {"output", "gradient"}
@@ -400,23 +454,10 @@ def test_public_auto_benchmark_gpu_smoke(tmp_path, dtype, softcap):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="A CUDA or ROCm GPU is required")
 @pytest.mark.parametrize("dtype", ("fp16", "bf16", "fp32"))
 def test_forward_strategy_comparison_gpu_smoke(tmp_path, dtype):
-    args = build_arg_parser().parse_args(
-        [
-            "--compare-strategies",
-            "--softcap",
-            "20",
-            "--dtypes",
-            dtype,
-            "--shapes",
-            "2x31745",
-            "--warmup",
-            "1",
-            "--repeat",
-            "1",
-            "--output-dir",
-            str(tmp_path),
-        ]
-    )
+    options = (
+        f"--compare-strategies --softcap 20 --dtypes {dtype} --shapes 2x48129 --warmup 1 --repeat 1"
+    ).split()
+    args = build_arg_parser().parse_args([*options, "--output-dir", str(tmp_path)])
     report = run_benchmark(args)
     assert report["complete"] and len(report["results"]) == 3
     for row in report["results"]:
@@ -430,36 +471,27 @@ def test_forward_strategy_comparison_gpu_smoke(tmp_path, dtype):
         assert set(comparison["providers"]) == names
         assert row["saved_statistics_bitwise"]
         for name in names:
-            assert len(comparison["providers"][name]["rounds"]) == 4
+            assert len(comparison["providers"][name]["rounds"]) == 5
             assert comparison["providers"][name]["std_ms"] is None
-        assert len(row["triton"]["rounds"]) == len(row["native"]["rounds"]) == 4
+        for name in ("original", "native", "triton"):
+            assert len(row[name]["rounds"]) == 5
     assert json.loads((tmp_path / "results.json").read_text()) == report
 
 
 def test_comparison_times_the_shared_backward_only_once():
     args = build_arg_parser().parse_args(
-        [
-            "--softcap",
-            "30",
-            "--compare-strategies",
-            "--dtypes",
-            "bf16",
-            "--shapes",
-            "2x1025",
-            "--rounds",
-            "7",
-        ]
+        "--softcap 30 --compare-strategies --dtypes bf16 --shapes 2x1025 --rounds 7".split()
     )
     plan = benchmark._case_plan(args)
-    assert plan["comparison_providers"] == ["native", "triton", "row", "parallel"]
+    assert plan["comparison_providers"] == ["original", "native", "triton", "row", "parallel"]
     assert plan["measurement_count"] == 3
-    assert plan["provider_measurement_count"] == 4 + 2 + 4
+    assert plan["provider_measurement_count"] == 5 + 3 + 5
     assert plan["forward_timing_rounds"] == 7
 
     args.modes = ["backward"]
     plan = benchmark._case_plan(args)
-    assert plan["comparison_providers"] == ["native", "triton"]
-    assert plan["provider_measurement_count"] == 2
+    assert plan["comparison_providers"] == ["original", "native", "triton"]
+    assert plan["provider_measurement_count"] == 3
 
 
 @pytest.mark.parametrize("statistic_delta", (0.0, 1.0))

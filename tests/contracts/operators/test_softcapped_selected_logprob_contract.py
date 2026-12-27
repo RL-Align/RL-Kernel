@@ -7,67 +7,51 @@ import pytest
 import torch
 
 from rl_engine.contracts.operators.softcapped_selected_logprob import (
-    REDUCTION_CONFIG,
     SUPPORTED_DTYPES,
-    TRITON_SUPPORTED_DEVICES,
-    SoftcappedLogprobReductionConfig,
+    TILE_SIZE,
+    validate_inputs,
+    validate_softcap,
 )
 from rl_engine.reference.logprob import softcapped_selected_logprob as reference
 
 
 def test_shared_defaults_preserve_the_operator_interface():
-    """Keep the public API, tile width while adopting the shared tree."""
+    """Keep softcap explicit and the reference tile width in sync with Triton."""
     assert SUPPORTED_DTYPES == (torch.float16, torch.bfloat16, torch.float32)
-    assert TRITON_SUPPORTED_DEVICES == ("cuda", "hip", "xpu", "musa")
-    assert REDUCTION_CONFIG.tile_size == 1024
-    assert reference.SUPPORTED_DTYPES is SUPPORTED_DTYPES
-    assert reference.REDUCTION_CONFIG is REDUCTION_CONFIG
-    assert (
-        inspect.signature(reference.NativeSoftcappedSelectedLogprobOp.forward)
-        .parameters["softcap"]
-        .default
-        is inspect.Parameter.empty
-    )
-    assert (
-        inspect.signature(reference.softcapped_selected_logprob).parameters["softcap"].default
-        is inspect.Parameter.empty
-    )
+    assert TILE_SIZE == 1024
+    assert reference.validate_inputs is validate_inputs
+    assert reference.TILE_SIZE == TILE_SIZE
+    for fn in (
+        reference.NativeSoftcappedSelectedLogprobOp.forward,
+        reference.softcapped_selected_logprob,
+    ):
+        assert inspect.signature(fn).parameters["softcap"].default is inspect.Parameter.empty
     for ordered_function in (reference.ordered_exp_sum, reference.ordered_forward):
-        assert (
-            inspect.signature(ordered_function).parameters["tile_size"].default
-            == REDUCTION_CONFIG.tile_size
-        )
+        assert inspect.signature(ordered_function).parameters["tile_size"].default == TILE_SIZE
 
 
 @pytest.mark.parametrize("tile_size", (0, -1, 3, 24, 1023))
-def test_reduction_config_rejects_invalid_width_at_construction(tile_size):
-    """Bad configurations fail before importing a backend or launching any GPU work."""
+def test_ordered_reference_rejects_invalid_width(tile_size):
     with pytest.raises(ValueError, match="tile_size must be a positive power of two"):
-        SoftcappedLogprobReductionConfig(tile_size=tile_size)
+        reference.ordered_exp_sum(torch.ones(1, 1), tile_size=tile_size)
 
 
 @pytest.mark.parametrize("tile_size", tuple(1 << exponent for exponent in range(14)))
-def test_reduction_config_accepts_all_qualified_reference_widths(tile_size):
-    """Small power-of-two widths are valid tiles."""
-    config = SoftcappedLogprobReductionConfig(tile_size=tile_size)
-    assert config.tile_size == tile_size
+def test_ordered_reference_accepts_power_of_two_widths(tile_size):
+    partials, total = reference.ordered_exp_sum(torch.ones(1, tile_size + 1), tile_size=tile_size)
+    assert partials.tolist() == [[tile_size, 1]]
+    assert total.item() == tile_size + 1
 
 
-def test_native_reference_does_not_use_the_ordered_reduction(monkeypatch):
-    """Shared metadata must not turn the accuracy baseline into the ordered oracle."""
+@pytest.mark.parametrize("softcap", (0.0, -1.0, float("nan"), float("inf"), 1e-50, 100.0))
+def test_softcap_rejects_unsafe_values(softcap):
+    with pytest.raises(ValueError, match="softcap"):
+        validate_softcap(softcap, 1)
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError("native accuracy reference called the fixed-order reference")
 
-    monkeypatch.setattr(reference.ordered, "sum", forbidden)
-    monkeypatch.setattr(reference, "ordered_exp_sum", forbidden)
-    monkeypatch.setattr(reference, "ordered_forward", forbidden)
-    logits = torch.tensor([[1.5, -2.0, 0.5]], requires_grad=True)
-    ids = torch.tensor([2])
-    actual = reference.NativeSoftcappedSelectedLogprobOp()(logits, ids, softcap=30.0)
-    divisor = torch.tensor(30.0)
-    expected = torch.log_softmax(30.0 * torch.tanh(logits / divisor), dim=-1)[:, 2]
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    actual_grad = torch.autograd.grad(actual.sum(), logits)[0]
-    expected_grad = torch.autograd.grad(expected.sum(), logits)[0]
-    torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+def test_softcap_range_depends_on_vocabulary():
+    for cap in (1.0, 17.3, 20.0, 30.0, 50.0):
+        validate_softcap(cap, 262144)
+    validate_softcap(80.0, 1)
+    with pytest.raises(ValueError, match="V=32768.*FP32 exp/sum range"):
+        validate_softcap(80.0, 32768)

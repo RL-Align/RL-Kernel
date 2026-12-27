@@ -15,7 +15,7 @@ from tests.helpers.softcapped_checks import (
     DTYPES,
     SOFTCAPS,
     assert_bitwise,
-    evaluate_triton_with_statistics,
+    evaluate_with_statistics,
     triton_backward,
     triton_forward,
     triton_op,
@@ -161,14 +161,9 @@ def test_triton_padding_and_strided_layout_invariance(dtype, schedule):
     "vocab",
     (1, 1023, 1024, 1025, 2048, 2049, 3073, 4096, 4097, 5121, 6145, 7169, 262144),
 )
-@pytest.mark.parametrize("merge_unroll", (1, 3, 4))
-def test_triton_forward_variants_match_bitwise(dtype, vocab, merge_unroll):
+def test_triton_forward_variants_match_bitwise(dtype, vocab):
     if not torch.cuda.is_available():
         pytest.skip("A CUDA or ROCm GPU is required")
-    from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import (
-        _launch_softcapped_selected_logprob_bwd,
-        _launch_softcapped_selected_logprob_fwd,
-    )
 
     generator = torch.Generator().manual_seed(426)
     logits = (torch.randn((5, vocab), generator=generator) * 30).to(device="cuda", dtype=dtype)
@@ -178,21 +173,13 @@ def test_triton_forward_variants_match_bitwise(dtype, vocab, merge_unroll):
     logits[3, vocab - 1] = 3000.0
     ids = torch.tensor([0, vocab - 1, vocab // 2, vocab - 1, 0], device="cuda")
     upstream = torch.tensor([1.0, -2.0, 0.0, -0.75, 0.25], device="cuda")
-    expected = _launch_softcapped_selected_logprob_fwd(logits, ids, softcap=30.0, parallel=False)
-    actual = _launch_softcapped_selected_logprob_fwd(
-        logits, ids, softcap=30.0, parallel=True, merge_unroll=merge_unroll
-    )
 
-    assert_bitwise(actual.selected_logprob, expected.selected_logprob)
-    assert_bitwise(actual.row_max, expected.row_max)
-    assert_bitwise(actual.log_sum_exp_shifted, expected.log_sum_exp_shifted)
-    grad_expected = _launch_softcapped_selected_logprob_bwd(
-        logits, ids, upstream, expected.row_max, expected.log_sum_exp_shifted, softcap=30.0
-    )
-    grad_actual = _launch_softcapped_selected_logprob_bwd(
-        logits, ids, upstream, actual.row_max, actual.log_sum_exp_shifted, softcap=30.0
-    )
-    assert_bitwise(grad_actual, grad_expected)
+    def evaluate(schedule):
+        op = partial(triton_op(schedule), softcap=30.0)
+        return evaluate_with_statistics(op, logits, ids, upstream)
+
+    for row, parallel in zip(evaluate("row"), evaluate("parallel"), strict=True):
+        assert_bitwise(row, parallel)
 
 
 @pytest.mark.softcap_consistency
@@ -217,7 +204,7 @@ def test_triton_auto_matches_explicit_row_and_inference(dtype, shape, softcap):
     ids = torch.arange(shape[0], device="cuda", dtype=torch.int64) * 1025 % shape[1]
     upstream = torch.randn(shape[0], generator=generator).to(device="cuda")
     op = partial(triton_op(), softcap=softcap)
-    reference = evaluate_triton_with_statistics(
+    reference = evaluate_with_statistics(
         partial(
             triton_op("row"),
             softcap=softcap,
@@ -226,7 +213,7 @@ def test_triton_auto_matches_explicit_row_and_inference(dtype, shape, softcap):
         ids,
         upstream,
     )
-    actual = evaluate_triton_with_statistics(op, logits, ids, upstream)
+    actual = evaluate_with_statistics(op, logits, ids, upstream)
     for result, expected in zip(actual, reference, strict=True):
         assert_bitwise(result, expected)
     with torch.no_grad():
@@ -250,7 +237,7 @@ def test_all_strategies_preserve_output_statistics_and_all_gradients(dtype, soft
     expected = None
     for schedule in ("row", "parallel", "auto"):
         op = partial(triton_op(schedule), softcap=softcap)
-        actual = evaluate_triton_with_statistics(op, logits, ids, upstream)
+        actual = evaluate_with_statistics(op, logits, ids, upstream)
         if expected is None:
             expected = actual
         else:
@@ -275,15 +262,15 @@ def test_triton_auto_batch_split_switches_strategy_without_changing_bits(dtype, 
     ids = torch.tensor([0, 1023, 262143, 1024], device="cuda")
     upstream = torch.tensor([0.25, -2.0, 0.0, 1.5], device="cuda")
     op = partial(triton_op(), softcap=30.0)
-    together = evaluate_triton_with_statistics(op, logits, ids, upstream)
+    together = evaluate_with_statistics(op, logits, ids, upstream)
     halves = [
-        evaluate_triton_with_statistics(op, logits[i : i + 2], ids[i : i + 2], upstream[i : i + 2])
+        evaluate_with_statistics(op, logits[i : i + 2], ids[i : i + 2], upstream[i : i + 2])
         for i in (0, 2)
     ]
     for expected, *parts in zip(together, *halves, strict=True):
         assert_bitwise(torch.cat(parts), expected)
     permutation = torch.tensor([3, 1, 0, 2], device="cuda")
-    reordered = evaluate_triton_with_statistics(
+    reordered = evaluate_with_statistics(
         op, logits[permutation], ids[permutation], upstream[permutation]
     )
     for result, expected in zip(reordered, together, strict=True):
@@ -292,21 +279,21 @@ def test_triton_auto_batch_split_switches_strategy_without_changing_bits(dtype, 
     view = storage[:, ::2]
     view.copy_(logits)
     for result, expected in zip(
-        evaluate_triton_with_statistics(op, view, ids, upstream), together, strict=True
+        evaluate_with_statistics(op, view, ids, upstream), together, strict=True
     ):
         assert_bitwise(result, expected)
 
 
 @pytest.mark.softcap_consistency
 @pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("vocab", (31745, 32768, 32769))
+@pytest.mark.parametrize("vocab", (39937, 40960, 40961))
 def test_triton_production_range_boundary_preserves_output_statistics_and_gradients(dtype, vocab):
     if not torch.cuda.is_available():
         pytest.skip("A CUDA or ROCm GPU is required")
     from rl_engine.backends.shared.triton.logprob.softcapped_selected_logprob import _use_parallel
 
     max_rows = 4096
-    # Allocate on the GPU directly: inputs use at most about 513 MiB here.
+    # Allocate on the GPU directly: inputs use at most about 641 MiB here.
     # Compare each chunk in place rather than concatenating full-sized gradients.
     generator = torch.Generator(device="cuda").manual_seed(431)
     n_rows = max_rows + 1
@@ -317,7 +304,7 @@ def test_triton_production_range_boundary_preserves_output_statistics_and_gradie
     upstream = torch.randn(n_rows, generator=generator, device="cuda")
     assert _use_parallel(max_rows, vocab)
     assert not _use_parallel(n_rows, vocab)
-    reference = evaluate_triton_with_statistics(
+    reference = evaluate_with_statistics(
         partial(
             triton_op("row"),
             softcap=30.0,
@@ -327,14 +314,14 @@ def test_triton_production_range_boundary_preserves_output_statistics_and_gradie
         upstream,
     )
     auto = partial(triton_op(), softcap=30.0)
-    together = evaluate_triton_with_statistics(auto, logits, ids, upstream)
+    together = evaluate_with_statistics(auto, logits, ids, upstream)
     for result, expected in zip(together, reference, strict=True):
         assert_bitwise(result, expected)
     del together, result, expected
     # The whole batch selects ROW; both chunks select PARALLEL. Output, saved
     # statistics and gradients must keep the same bytes across this real policy switch.
     for start, stop in ((0, max_rows), (max_rows, n_rows)):
-        actual = evaluate_triton_with_statistics(
+        actual = evaluate_with_statistics(
             auto, logits[start:stop], ids[start:stop], upstream[start:stop]
         )
         for result, expected in zip(actual, reference, strict=True):

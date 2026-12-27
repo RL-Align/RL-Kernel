@@ -31,35 +31,24 @@ $$
 | Backward input | Upstream gradient | `[M]` | FP16 / BF16 / FP32; computed in FP32 |
 | Backward output | Logits gradient | `[M, V]` | Same dtype as logits |
 
-All intermediate arithmetic and reductions use FP32. Triton saves `row_max`
-and `log_sum_exp_shifted`, each FP32 `[M]`, for backward. Inputs and saved
-statistics are not modified. Noncontiguous inputs/upstreams are accepted and
-copied to contiguous storage. Autograd supports first-order gradients.
+Both public implementations check input metadata once. Callers supply valid
+token IDs and a `softcap` for each call. Omitting the cap raises `TypeError`.
 There is no ignore-index or token-masking argument.
 
-Public forward validates inputs once and always calls the custom autograd
-Function; PyTorch determines whether backward state needs to be retained.
-The shared launcher prepares contiguous inputs once and returns those same
-tensors for autograd to save. Backward uses the saved state without repeating
-forward validation; it still accepts strided upstreams and tensors restored by
-saved-tensor hooks. Every call owns its output and temporary storage; buffers
-are not cached across graphs.
+Both implementations use FP32 arithmetic. For first-order backward they save
+the contiguous inputs, the cap and two FP32 vectors of length `M` (`row_max` and
+`log_sum_exp_shifted`). Calls own their output and scratch space. Strided
+inputs, upstream gradients and tensors from saved-tensor hooks are supported.
 
-`softcap` belongs to each forward call, not the Op's configuration. Autograd
-saves that call's value, so another call cannot change an outstanding graph.
-Both public Op interfaces and internal functions require an explicit cap.
-Omitting `softcap` raises `TypeError`; callers choose the value for their model.
-
-Both implementations retain the same accepted cap/vocabulary domain:
+The shared validator checks these bounds in log space without reading GPU data.
 
 - `c` is finite and at least `torch.finfo(torch.float32).tiny`.
 - `exp(-c) >= 2 * float32.tiny`.
 - `V * exp(c) <= float32.max / 2`.
 
-Validation evaluates these bounds in log space using scalar/shape metadata.
-For example, `30` and `50` are accepted at `V=262144`; `100` is not. These
-conservative bounds preserve the original interface. Maximum shifting does
-not require all of them; extending the domain is a separate API change.
+For example, `V=262144` accepts caps `30` and `50` and rejects `100`.
+These conservative bounds preserve the original input domain after introducing
+the maximum shift.
 
 ```python
 from rl_engine.runtime.registry import kernel_registry
@@ -98,46 +87,32 @@ explain why a tiny probability can still produce a significant gradient.
 
 ## Reference and Triton arithmetic
 
-Both PyTorch references live in
-`rl_engine/reference/logprob/softcapped_selected_logprob.py`, with separate entry points:
+The PyTorch module `NativeSoftcappedSelectedLogprobOp` and the functional
+entry point `softcapped_selected_logprob` use the same custom autograd function.
+Its forward calls `ordered_forward` and returns only the selected logprob.
+Its backward calls `ordered_backward` with the inputs, upstream gradient,
+row statistics and cap. The two functions can also run directly.
 
-| Entry point | Purpose |
-| --- | --- |
-| `NativeSoftcappedSelectedLogprobOp(nn.Module)` | Independent accuracy and performance baseline, with native autograd |
-| `ordered_forward` / `ordered_backward` | Explicit arithmetic-path checks and inspectable intermediate stages; no public Op or autograd graph |
+```python
+from rl_engine.reference.logprob.softcapped_selected_logprob import ordered_backward, ordered_forward
 
-The independent numerical reference uses native PyTorch and autograd:
+output, row_max, log_sum = ordered_forward(logits, token_ids, softcap=30.0)
+grad_logits = ordered_backward(logits, token_ids, upstream, row_max, log_sum, 30.0)
+```
 
-1. Convert logits to FP32 and divide by an FP32 tensor containing `softcap` on
-   the input device. This avoids the CUDA Python-scalar division path's rounded
-   reciprocal multiplication.
-2. Compute `softcap * torch.tanh(scaled_logits)` in FP32.
-3. Apply `torch.log_softmax(..., dim=-1)` and gather one token per row.
-
-Triton uses `tl.div_rn` and `libdevice.tanh` for softcap, and `libdevice.exp` for
-both forward exponentials and backward probabilities. Forward first finds the
-maximum FP32 logit, then applies softcap once to obtain the whole-row score
-maximum `m`. For a positive cap, `max(softcap(x)) = softcap(max(x))` mathematically.
-This removes per-element division/tanh from the maximum pass; the second pass
-still loads logits and computes each shifted exponential:
+Both backends first find the maximum raw logit. A positive cap makes the transform
+monotone, so applying it just once to this maximum gives the row maximum `m`.
+The second pass evaluates the shifted exponentials.
 
 ```python
 sum_exp_shifted = sum(exp(scores - m))
 selected_logprob = (selected_score - m) - log(sum_exp_shifted)
 ```
 
-The maximum is shared by all tiles in that row. The final two FP32 subtractions
-remain separate; the kernel does not reconstruct and round an unshifted
-`m + log(sum_exp_shifted)`. Maximum shifting controls the exponentials but does
-not remove floating-point rounding error. Both forward log-sum paths explicitly
-use `libdevice.log`.
-
-`ROW` scans raw logits for the maximum. `PARALLEL` writes raw
-tile maxima, merges them, and applies the same scalar softcap arithmetic once
-per row. All paths still save the **softcapped** maximum for backward and
-canonicalize zero to positive zero. Regression tests compare this maximum
-against the original per-element-softcap maximum, including tails, ties,
-saturation and signed zeros; numerical qualification is still backend-specific.
+Both schedules canonicalize zero maxima to positive zero and keep the two
+subtractions separate. Forming `m + log(sum_exp_shifted)` would introduce
+another rounding point. Tests compare the maximum with the per-element
+softcap calculation across tails, ties, saturation and signed zeros.
 
 ### Elementary functions and rounding
 
@@ -145,15 +120,15 @@ The numerical-path audit checks Triton 3.7.1 and PyTorch 2.13.0 CUDA sources.
 The explicit library choices do not make transcendental functions exact, nor
 do they promise identical library results on different GPU backends.
 
-| Operation | Triton path | Independent PyTorch path |
+| Operation | Triton | Native PyTorch |
 | --- | --- | --- |
 | Division by the cap | `tl.div_rn`, with FP32 operands | `torch.div` with a device FP32 tensor divisor; avoids Python-scalar reciprocal multiplication |
 | Softcap nonlinearity | `libdevice.tanh` | Native `torch.tanh` |
-| Exponentials, including backward probabilities | `libdevice.exp` | Native exponentials within `log_softmax` and its autograd backward |
-| Logarithm of the shifted sum | `libdevice.log` | Native logarithm within `log_softmax` |
-| Summation | Declared tile tree and ascending tile fold | Native `log_softmax` reduction; ordered PyTorch is a separate path reference |
-| Multiply/add rounding | `enable_fp_fusion=False` preserves separate rounding points | Eager operations and native kernel/autograd arithmetic; not a bitwise oracle for Triton |
-| Dtype conversion | FP32 inputs/intermediates/statistics; gradient cast at final store | FP32 reference input, output and autograd gradient for accuracy checks |
+| Exponentials, including backward probabilities | `libdevice.exp` | `torch.exp` |
+| Logarithm of the shifted sum | `libdevice.log` | `torch.log` |
+| Summation | `ordered.sum` within each tile, then add totals in order | Same tile width, tree and order |
+| Multiply/add rounding | `enable_fp_fusion=False` preserves separate rounding points | Separate eager FP32 operations |
+| Gradient | Cast at the final store | Cast to the logits dtype after the explicit derivative |
 
 NVIDIA bindings select `__nv_expf`, `__nv_logf`, and `__nv_tanhf`; AMD bindings
 select their OCML counterparts. These are standard device-library functions,
@@ -177,29 +152,15 @@ The CUDA path requires a compiler exposing `enable_reflect_ftz` (verified in
 3.7.1). Older versions such as 3.0/3.4 lack this control; the launcher raises a
 clear upgrade error rather than relying on an unsupported flag being honored.
 
-The native reference remains independent. Its tensor divisor avoids the
-[scalar-division optimization](https://github.com/pytorch/pytorch/blob/v2.13.0/aten/src/ATen/native/cuda/BinaryDivTrueKernel.cu),
-but [native log-softmax](https://github.com/pytorch/pytorch/blob/v2.13.0/aten/src/ATen/native/cuda/SoftMax.cu)
-still has its own reduction and rounding. Autograd also retains multiplication
-and division by the cap, whereas the analytic Triton derivative cancels them.
+The device divisor avoids the CUDA
+[scalar-division optimization](https://github.com/pytorch/pytorch/blob/v2.13.0/aten/src/ATen/native/cuda/BinaryDivTrueKernel.cu).
+The original eager [log-softmax](https://github.com/pytorch/pytorch/blob/v2.13.0/aten/src/ATen/native/cuda/SoftMax.cu)
+uses a different reduction. Its autograd path also multiplies and divides by
+the cap. The analytic derivative cancels those factors in both ordered implementations.
 FP32 rounding, tanh saturation and eventual underflow remain possible. The
 operator contains no matrix multiplication, so TF32 settings do not control
 this arithmetic. GPU accuracy, cross-strategy consistency and performance must
 be rechecked after changing library functions or compiler options.
-
-Shared input and arithmetic configuration lives in
-`rl_engine/contracts/operators/softcapped_selected_logprob.py`:
-
-- `SUPPORTED_DTYPES` supplies both public implementations; the cap is always
-  supplied by the caller, not by shared configuration.
-- `TRITON_SUPPORTED_DEVICES` records device types accepted by Triton; the
-  PyTorch references remain usable on CPU.
-- `REDUCTION_CONFIG.tile_size` sets the positive power-of-two vocabulary
-  tile width shared by every forward schedule and the ordered PyTorch reference.
-
-The contract contains no kernels or tensor computation. The native PyTorch
-`log_softmax`/autograd reference remains independent of the ordered reduction;
-the accuracy tests do not reuse the fixed-order helper.
 
 ### Vocabulary reduction
 
@@ -219,29 +180,33 @@ any positive number of tiles.
 
 The ordered PyTorch reference pads the exponentials to the same tile boundary,
 reshapes to `[M, n_tiles, tile_size]` and uses `ordered.sum` on the last axis.
-It exposes both the tile totals and their left-to-right sum. Tests use FP32
-half-ULP inputs to check the two orders independently. The native PyTorch Op
-uses `log_softmax` and autograd for independent accuracy checks.
+Tests inspect tile totals through `ordered_exp_sum` and use FP32 half-ULP
+inputs to check the inner tree and outer fold independently. Backward recomputes
+the softcapped scores from logits. It retains no vocabulary-sized intermediates
+from forward.
 
 Both schedules must produce identical bits at the same tile width. Changing
-`REDUCTION_CONFIG.tile_size` changes FP32 pairings and the number of tiles,
+`TILE_SIZE` changes FP32 pairings and the number of tiles,
 so a new width needs its own accuracy and performance checks.
 
 ## Automatic forward selection
 
-The public Op chooses a schedule from the input shape `[M, V]`. All supported
-dtypes and devices follow the same rule. With the default width of 1024,
-`V=31744` fills 31 tiles and `V=31745` starts the 32nd tile.
+The Triton Op chooses a schedule from the input shape `[M, V]`. All supported
+dtypes and devices follow the same rule. With 1,024 elements per tile,
+`V=39936` fills 39 tiles and `V=39937` starts the 40th.
 
 | Schedule | When it runs | Execution | Extra scratch |
 | --- | --- | --- | --- |
-| `PARALLEL` | 1–4096 rows and at least 32 tiles per row | Compute tile maxima, merge maxima, compute shifted tile sums, then merge sums | One FP32 buffer of shape `[M, ceil(V / tile_size)]` |
-| `ROW` | Other nonempty batches | One program per row scans for the maximum and then accumulates shifted tile sums | None |
+| `PARALLEL` | 1–4,096 rows and at least 40 tiles per row | Four kernels with two warps per program compute tile maxima, merge maxima, compute shifted tile sums, then merge sums | One FP32 buffer of shape `[M, ceil(V / tile_size)]` |
+| `ROW` | Other nonempty batches | One program scans a row for its maximum and accumulates shifted tile sums. It uses two warps above 4,096 rows and four otherwise. | None |
 
-An empty batch returns an empty FP32 output without a kernel launch. The
-thresholds come from earlier H100 measurements at softcap 30. Use the
-[benchmark](#benchmark-and-performance-evidence) to check the crossover on a
-target workload before retuning them.
+An empty batch returns an empty FP32 output without a kernel launch.
+With few rows and a wide vocabulary, distributing tiles across programs can
+offset the cost of three extra launches. Larger batches already expose
+parallelism across rows. On H200 at `V=262144`, using two warps per row
+reduced forward time for large batches. The selection rule
+uses the same thresholds across GPUs. The [benchmark](#benchmark-and-performance-evidence)
+can check the crossover on another device without changing the public API.
 
 Parallel kernels launch on the input GPU's same current stream. Dependent
 stages execute in order without host synchronization. Strategy changes preserve
@@ -271,14 +236,12 @@ layers, so an accuracy failure cannot suppress a consistency check.
 | `tests/backends/shared/triton/logprob/test_softcapped_selected_logprob_config.py` | Dispatch boundaries, input validation, saved state and compiler flags |
 | Runtime, validation-harness and benchmark tests | Registry binding, shared validation integration, timing boundaries and report generation |
 
-The fixed-order functions in `rl_engine/reference/logprob/softcapped_selected_logprob.py`
-provide a pure PyTorch specification
-of the fixed addition tree and rounding points. Its backward is explicit.
-It is separate from the independent Native FP32/autograd accuracy reference and
-is never the benchmark baseline. Elementary functions can differ between
-PyTorch and Triton: small test-only GPU probes isolate the log/backward-exp
-boundaries for arithmetic-conformance checks. Independent accuracy checks run
-the complete public operation without these probes.
+Small GPU probes isolate differences in `log` and backward `exp` between
+PyTorch and Triton. GPU accuracy tests keep the independent FP32
+`torch.log_softmax` and autograd baseline. CPU accuracy tests use
+`selected_shifted_score - torch.logsumexp(shifted_scores, dim=-1)` and
+autograd. CPU `log_softmax` can exceed the FP32 absolute tolerance on wide
+rows. Both checks run independently of the ordered reduction and GPU probes.
 
 FP32 output accuracy uses `atol=1e-5, rtol=0`. Gradient accuracy uses the
 output dtype's contract row: FP32 `1e-5`, FP16 `5e-3`, BF16 `5e-2`, with zero
@@ -333,9 +296,9 @@ bitwise schedule consistency.
 
 ## Benchmark and performance evidence
 
-The benchmark compares public `NativeSoftcappedSelectedLogprobOp` with automatic
-`TritonSoftcappedSelectedLogprobOp` on the same CUDA/ROCm GPU. It maintains no
-second PyTorch baseline and imports no other operator's private helpers.
+The benchmark compares Original (eager `torch.log_softmax` with autograd),
+Native (ordered PyTorch) and Triton (automatic selection) on the same GPU.
+Both ordered implementations are checked against Original in FP32 before timing.
 
 ```bash
 python benchmarks/operators/logprob/benchmark_softcapped_selected_logprob.py --softcap 30 --list-cases
@@ -345,57 +308,66 @@ python benchmarks/operators/logprob/benchmark_softcapped_selected_logprob.py \
 python benchmarks/operators/logprob/benchmark_softcapped_selected_logprob.py \
   --softcap 30 \
   --output-dir reports/softcapped-selected-logprob
+python benchmarks/operators/logprob/benchmark_softcapped_selected_logprob.py \
+  --softcap 30 --wide \
+  --output-dir reports/softcapped-selected-logprob-wide
 ```
 
-`--softcap` is required. The other defaults cover five shapes, three dtypes and
-forward/backward/forward+backward:
-15 inputs and 45 comparisons. `--softcap`, `--shapes`, `--dtypes` and `--modes`
-can extend coverage. Accuracy and raw-bit strategy/training-inference checks
-run before timing, even when only forward is timed. A failed gate stops the
-case; FP64 diagnosis is separate.
+`--softcap` is required. The default suite covers five shapes, three dtypes
+and three modes (forward, backward and forward+backward). Use `--wide` on
+a large GPU to run the tail case `[1, 1025]` and 12 inputs at `V=262144`,
+with 1, 16, 128, 512, 1,024, 1,025, 2,048, 4,096, 8,192, 16,384, 32,768 and
+65,536 rows. This gives 39 shape/dtype pairs and 117 comparisons. Row counts
+describe tokens scored in one call. They do not set a model context limit.
+
+At 65,536 rows the FP32 input and its gradient alone occupy 128 GiB. Use
+`--shapes` instead of `--wide` if the inputs and validation buffers cannot fit.
+Before timing, the benchmark checks accuracy and bitwise consistency across
+schedules and training/inference on every row, even for forward-only runs.
+Validation uses batches of whole rows (up to 1,024 at `V=262144`) and reports
+the worst error across batches. An accuracy failure stops the run. FP64
+diagnostics run separately.
+
+Timing always uses the complete input. If a provider runs out of memory
+preparing or measuring a mode, the report records `OOM` for that provider
+and continues with the others. Ratios with a missing time are unavailable.
 
 Timing uses `PerformanceProfiler` accelerator events, 10 warmups and 50 repeats
 by default. No `torch.compile`, CUDA Graph capture or explicit cache eviction
 is used. The benchmark reuses its inputs and times allocation and dispatch
-inside the public wrapper. Compilation, input preparation and correctness
-checks run outside timing. Native divisor creation is included in forward.
+inside each call. Compilation, input preparation and correctness checks run
+outside timing. Both PyTorch paths include divisor creation in forward.
 Forward uses `no_grad`; backward reuses a retained graph; forward+backward builds
 a fresh graph per call. Extra peak allocation excludes inputs/prebuilt graphs.
 Small cases can be dominated by host dispatch gaps.
 
-Use `--compare-strategies` to time four providers for forward and for combined
-forward and backward. Native and AUTO use the public Ops. ROW and PARALLEL
-each pin one schedule and share validation and autograd with AUTO.
-The default four rounds rotate each provider through every timing position once. Backward-only
-compares Native with AUTO because the two schedules share one backward kernel.
+Use `--compare-strategies` to add ROW and PARALLEL in forward and combined
+forward/backward modes. The default five rounds rotate each provider through
+every timing position once. Backward-only compares Original, Native and AUTO
+because both Triton schedules share one backward kernel.
 
-Reports retain the timing position, standard deviation and peak allocation
-for each round. They also show the median of round medians, the ratio of
-slowest to fastest rounds and AUTO latency divided by the faster pinned
-schedule. Repeat noisy cases before changing a threshold.
+JSON retains latency, peak allocation, timing position and standard deviation
+per round. The summary compares AUTO with the faster pinned schedule using
+the median of round medians. Repeat noisy cases before retuning a threshold.
 
-Every candidate must match AUTO's output, saved maximum, saved shifted log-sum,
-and gradient bytes. Training/no_grad/inference_mode outputs are also compared
-for each candidate. AUTO is checked against independent Native FP32/autograd;
-byte equality then transfers those same accuracy bounds to the other candidates.
-Only passing cases reach timing. The plan counts input and mode combinations
-in `measurement_count` and individual providers in `provider_measurement_count`.
+`measurement_count` counts input and mode combinations.
+`provider_measurement_count` counts individual providers for each combination.
 The following command checks both dispatch boundaries.
 
 ```bash
 python benchmarks/operators/logprob/benchmark_softcapped_selected_logprob.py \
-  --softcap 30 --compare-strategies \
-  --modes forward --rounds 4 --warmup 10 --repeat 50 \
-  --shapes 16x31744 16x31745 16x32768 4096x32768 4097x32768 \
-    16x65537 1024x202048 4096x202048 4097x202048 16x2097153 \
+  --softcap 30 --dtypes bf16 --compare-strategies \
+  --modes forward --rounds 5 --warmup 10 --repeat 50 \
+  --shapes 16x32768 16x39936 16x39937 128x65536 512x262144 \
+    1024x262144 1025x262144 4096x39937 4097x39937 4096x262144 4097x262144 \
   --output-dir reports/softcapped-selected-logprob-ranges
 ```
 
-JSON/Markdown reports include environment, source commit/dirty status, arithmetic
-configuration, cap, chosen strategy, median latency,
-standard deviation, speedup, extra allocation and accuracy errors. Reports are
-saved after each completed case and remain `complete: false` on interruption.
-Speedup is Native latency divided by Triton latency. Default reports go to
+Markdown summarizes latency, speedup, extra peak memory and schedule choices.
+JSON also retains environment details, source revision, round statistics and
+accuracy errors. Each completed case updates both reports. An interrupted run
+keeps `complete: false`.
+Speedup is Original latency divided by Triton latency. Default reports go to
 `reports/softcapped-selected-logprob/`; attach results to the PR rather than
 committing generated output.
 

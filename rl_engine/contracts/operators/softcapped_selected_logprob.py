@@ -1,49 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Shared input and arithmetic configuration for softcapped selected logprob.
+"""Input checks and fixed reduction width shared by PyTorch and Triton."""
 
-This module describes and validates configuration: no validation of input
-tensors, reference computation, Triton imports or dispatch policy. The native
-PyTorch reference shares the input contract but keeps its independent log_softmax reduction.
-The fixed-order PyTorch reference and Triton use the same reduction config.
-"""
-
-from dataclasses import dataclass
+import math
 
 import torch
 
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 """Logits and upstream storage dtypes; arithmetic and forward output are FP32."""
 
-TRITON_SUPPORTED_DEVICES = ("cuda", "hip", "xpu", "musa")
-"""Device types accepted by the Triton implementation; ROCm also uses 'cuda'.
-
-This does not restrict the PyTorch references, which can also run on CPU.
-Acceptance does not imply that each backend has passed numerical or performance
-qualification; those checks must run on the corresponding hardware.
-"""
+TILE_SIZE = 1024
+"""Vocabulary tile width. Both schedules and the FP32 reference use the same sum tree."""
 
 
-@dataclass(frozen=True)
-class SoftcappedLogprobReductionConfig:
-    """Arithmetic shared by all schedules and the fixed-order reference.
+def validate_softcap(softcap: float, vocab_size: int) -> None:
+    """Keep the original FP32 exp/sum bounds for a positive vocabulary width."""
+    limits = torch.finfo(torch.float32)
+    if not math.isfinite(softcap) or softcap < limits.tiny:
+        raise ValueError("softcap must be finite, positive and at least float32.tiny.")
+    max_softcap = min(
+        -math.log(2.0 * limits.tiny), math.log(limits.max / 2.0) - math.log(vocab_size)
+    )
+    if softcap > max_softcap:
+        raise ValueError(
+            f"softcap={softcap} with V={vocab_size} exceeds the FP32 exp/sum range "
+            f"(maximum {max_softcap:.6g})."
+        )
 
-    All schedules use the shared ordered sum within each tile and add tile
-    totals in vocabulary order. Changing the width changes the FP32 pairings.
-    """
 
-    tile_size: int = 1024
-
-    def __post_init__(self) -> None:
-        """Require a positive power-of-two tile for the shared reduction."""
-        if self.tile_size <= 0 or self.tile_size & (self.tile_size - 1):
-            raise ValueError("tile_size must be a positive power of two")
-
-
-REDUCTION_CONFIG = SoftcappedLogprobReductionConfig()
-"""Vocabulary tile width shared by the reference and both forward schedules.
-
-Tile totals are accumulated in ascending vocabulary order, starting from FP32
-positive zero. Construction checks the configured width. Kernels and the
-PyTorch fixed-order helper also check the actual supplied vector width.
-"""
+def validate_inputs(logits: torch.Tensor, token_ids: torch.Tensor, softcap: float) -> None:
+    """Validate tensors and the FP32 row-sum bound for their vocabulary width."""
+    if logits.ndim != 2 or logits.shape[1] == 0:
+        raise ValueError("logits must have shape [M, V] with V > 0.")
+    validate_softcap(softcap, logits.shape[1])
+    if logits.dtype not in SUPPORTED_DTYPES:
+        raise TypeError(f"logits must have dtype {SUPPORTED_DTYPES}, got {logits.dtype}.")
+    if token_ids.shape != logits.shape[:1]:
+        raise ValueError("token_ids must have shape [M], matching the logits rows.")
+    if token_ids.dtype != torch.int64 or token_ids.device != logits.device:
+        raise TypeError("token_ids must have dtype int64 and be on the logits device.")

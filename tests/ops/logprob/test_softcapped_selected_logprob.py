@@ -21,7 +21,7 @@ from tests.helpers.softcapped_checks import (
     assert_backward,
     assert_bitwise,
     assert_fp32_accuracy,
-    evaluate_triton_with_statistics,
+    evaluate_with_statistics,
     fp32_backward_reference,
     fp32_reference,
     native_backward,
@@ -47,7 +47,7 @@ def forward_impl(request):
 
 
 def _assert_forward(op, logits, token_ids, *, softcap=30.0, accuracy=True):
-    """Check the interface; only accuracy items consult independent Native FP32."""
+    """Check the interface and compare accuracy with independent eager FP32."""
     before = logits.clone()
     token_ids_before = token_ids.clone()
     actual = op(logits, token_ids, softcap=softcap)
@@ -80,6 +80,24 @@ def test_forward_against_native_fp32(forward_impl, dtype, shape):
 
 @pytest.mark.softcap_accuracy
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_cpu_fp32_reference_on_wide_rows(dtype):
+    """Qualify the independent CPU logsumexp calculation against the FP64 definition."""
+    generator = torch.Generator().manual_seed(415)
+    logits = (torch.randn((2, 262144), generator=generator) * 30.0).to(dtype)
+    ids = torch.tensor([0, 262143])
+    upstream = torch.tensor([0.5, -2.0])
+    leaf = logits.double().requires_grad_(True)
+    scores = 30.0 * torch.tanh(leaf / 30.0)
+    expected = torch.log_softmax(scores, dim=-1).gather(1, ids[:, None]).squeeze(1)
+    expected_grad = torch.autograd.grad(expected, leaf, upstream.double())[0]
+    output = fp32_reference(logits, ids)
+    gradient = fp32_backward_reference(logits, ids, upstream)
+    torch.testing.assert_close(output.double(), expected.detach(), rtol=0, atol=1e-5)
+    torch.testing.assert_close(gradient.double(), expected_grad, rtol=0, atol=1e-5)
+
+
+@pytest.mark.softcap_accuracy
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_uniform_and_saturated_rows(forward_impl, dtype):
     op, device = forward_impl
     logits = torch.zeros((5, 1025), device=device, dtype=dtype)
@@ -95,6 +113,25 @@ def test_uniform_and_saturated_rows(forward_impl, dtype):
     expected_uniform = torch.full((3,), -math.log(1025), device=device)
     assert_fp32_accuracy(actual[:3], expected_uniform, "forward_accuracy")
     assert torch.isfinite(actual).all()
+
+
+@pytest.mark.softcap_accuracy
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="A CUDA or ROCm GPU is required")
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("vocab", (1025, 32769, 48129))
+def test_triton_matches_ordered_pytorch_forward_and_backward(dtype, vocab):
+    """Compare both public Ops and their saved statistics on either side of AUTO's switch."""
+    generator = torch.Generator().manual_seed(463)
+    logits = (torch.randn((3, vocab), generator=generator) * 30).to("cuda", dtype)
+    ids = torch.tensor([0, vocab // 2, vocab - 1], device="cuda")
+    upstream = torch.tensor([0.25, -2.0, 1.5], device="cuda")
+    native = partial(NativeSoftcappedSelectedLogprobOp(), softcap=30.0)
+    triton = partial(triton_op(), softcap=30.0)
+    expected = evaluate_with_statistics(native, logits.float(), ids, upstream)
+    actual = evaluate_with_statistics(triton, logits, ids, upstream)
+    for result, reference in zip(actual[:3], expected[:3], strict=True):
+        assert_fp32_accuracy(result, reference, "forward_accuracy")
+    assert_fp32_accuracy(actual[3], expected[3], "gradient_accuracy")
 
 
 @pytest.mark.softcap_accuracy
@@ -163,8 +200,7 @@ def test_configurable_softcap_accuracy_and_inference(operator_impl, softcap, dty
         repeated_gradient = backward_from_saved_graph(logits, ids, upstream)
         assert_bitwise(repeated_gradient, expected_gradient)
 
-    # Only Triton promises batch invariance; native reductions may change bits.
-    if check == "consistency" and device == "cuda" and shape[0] > 0:
+    if check == "consistency" and shape[0] > 0:
         for row in range(shape[0]):
             single = logits[row : row + 1].detach().requires_grad_(True)
             single_output = op(single, ids[row : row + 1])
@@ -273,7 +309,7 @@ def test_configurable_softcap_saturation(forward_impl, softcap, dtype):
 @pytest.mark.parametrize("softcap", SOFTCAPS)
 @pytest.mark.parametrize("vocab", (1025, 202048))
 def test_native_gpu_reference_accuracy_and_inference(dtype, softcap, vocab, check):
-    """Check native GPU autograd and inference; FP64 qualification is separate."""
+    """Check ordered PyTorch autograd and inference on the GPU."""
     generator = torch.Generator().manual_seed(463)
     logits = (torch.randn((3, vocab), generator=generator) * softcap).to(device="cuda", dtype=dtype)
     logits[1, vocab // 2] = 39.5
@@ -477,7 +513,7 @@ def test_operator_requires_explicit_softcap(operator_impl, entry_point):
 @pytest.mark.softcap_accuracy
 @pytest.mark.parametrize("softcap", (0.0, -1.0, float("nan"), float("inf"), 1e-50, 100.0))
 def test_operator_rejects_unsafe_softcap(operator_impl, softcap):
-    """Public Ops reject unsafe caps before dispatching to a private launcher."""
+    """Reject unsafe caps before scheduling any GPU work."""
     op, device = operator_impl
     logits = torch.zeros((1, 7), device=device)
     ids = torch.tensor([0], device=device)
@@ -489,52 +525,13 @@ def test_operator_rejects_unsafe_softcap(operator_impl, softcap):
 @pytest.mark.parametrize(
     "logits_shape,logits_dtype,ids_shape,ids_dtype,error,message",
     [
-        pytest.param(
-            (7,),
-            torch.float32,
-            (1,),
-            torch.int64,
-            ValueError,
-            "shape",
-            id="logits-rank",
-        ),
-        pytest.param(
-            (1, 0),
-            torch.float32,
-            (1,),
-            torch.int64,
-            ValueError,
-            "V > 0",
-            id="empty-vocabulary",
-        ),
-        pytest.param(
-            (1, 7),
-            torch.int64,
-            (1,),
-            torch.int64,
-            TypeError,
-            "logits.*dtype",
-            id="logits-dtype",
-        ),
-        pytest.param(
-            (1, 7),
-            torch.float32,
-            (2,),
-            torch.int64,
-            ValueError,
-            "token_ids.*shape",
-            id="ids-shape",
-        ),
-        pytest.param(
-            (1, 7),
-            torch.float32,
-            (1,),
-            torch.float32,
-            TypeError,
-            "int64",
-            id="ids-dtype",
-        ),
+        ((7,), torch.float32, (1,), torch.int64, ValueError, "shape"),
+        ((1, 0), torch.float32, (1,), torch.int64, ValueError, "V > 0"),
+        ((1, 7), torch.int64, (1,), torch.int64, TypeError, "logits.*dtype"),
+        ((1, 7), torch.float32, (2,), torch.int64, ValueError, "token_ids.*shape"),
+        ((1, 7), torch.float32, (1,), torch.float32, TypeError, "int64"),
     ],
+    ids=("logits-rank", "empty-vocabulary", "logits-dtype", "ids-shape", "ids-dtype"),
 )
 def test_operator_rejects_invalid_input_metadata(
     operator_impl, logits_shape, logits_dtype, ids_shape, ids_dtype, error, message
@@ -571,14 +568,14 @@ def test_configurable_softcap_auto_switch(softcap, dtype, value, monkeypatch):
     """
     from rl_engine.backends.shared.triton.logprob import softcapped_selected_logprob as core
 
-    # Exercise the schedule switch with 17 rows instead of allocating 4097 rows per cap.
+    # Lower the boundary to exercise a schedule switch with just 17 rows per cap.
     monkeypatch.setattr(core, "_use_parallel", lambda rows, vocab: rows <= 16)
     generator = torch.Generator().manual_seed(438)
     logits = (torch.randn((17, 32767), generator=generator) * softcap).to("cuda", dtype)
     ids = torch.arange(17, device="cuda") * 1025
     upstream = torch.randn(17, generator=generator).cuda()
     op = partial(core.TritonSoftcappedSelectedLogprobOp(), softcap=softcap)
-    whole = evaluate_triton_with_statistics(op, logits, ids, upstream)
+    whole = evaluate_with_statistics(op, logits, ids, upstream)
     output, _, _, gradient = whole
     if value == "output":
         assert_fp32_accuracy(output, fp32_reference(logits, ids, softcap), "forward_accuracy")
@@ -590,9 +587,7 @@ def test_configurable_softcap_auto_switch(softcap, dtype, value, monkeypatch):
         )
     else:
         parts = [
-            evaluate_triton_with_statistics(
-                op, logits[start:stop], ids[start:stop], upstream[start:stop]
-            )
+            evaluate_with_statistics(op, logits[start:stop], ids[start:stop], upstream[start:stop])
             for start, stop in ((0, 16), (16, 17))
         ]
         # Compare output, row maximum, shifted log-sum and every gradient value.
@@ -646,17 +641,12 @@ def test_backward_noncontiguous_inputs(backward_impl, dtype):
 
 
 @pytest.fixture(params=("pytorch", "triton_row", "triton_parallel", "triton_auto"))
-def operator_impl(request, monkeypatch):
+def operator_impl(request):
     if request.param == "pytorch":
         return NativeSoftcappedSelectedLogprobOp(), "cpu"
     if not torch.cuda.is_available():
         pytest.skip("A CUDA or ROCm GPU is required")
-    from rl_engine.backends.shared.triton.logprob import softcapped_selected_logprob as core
-
-    if request.param != "triton_auto":
-        parallel = request.param == "triton_parallel"
-        monkeypatch.setattr(core, "_use_parallel", lambda rows, vocab: parallel)
-    return core.TritonSoftcappedSelectedLogprobOp(), "cuda"
+    return triton_op(request.param.removeprefix("triton_")), "cuda"
 
 
 @pytest.mark.parametrize("check", INDEPENDENT_CHECKS)
@@ -738,7 +728,7 @@ def test_triton_saved_shifted_statistics_and_repeated_backward(dtype, shape, sch
         return torch.autograd.grad(output, x, grad_outputs=upstream, retain_graph=True)[0]
 
     # Different upstream gradients must reuse, rather than overwrite, the same
-    # forward statistics. Compare both backward calls with Native FP32 autograd.
+    # forward statistics. Compare both backward calls with eager FP32 autograd.
     for _ in range(2):
         upstream = torch.randn(shape[0], generator=generator).to(device="cuda")
         assert_backward(
@@ -763,7 +753,7 @@ def test_triton_saved_shifted_statistics_and_repeated_backward(dtype, shape, sch
 def test_shifted_maxima_tails_and_signed_zero_preserve_all_strategy_bits(dtype, softcap, check):
     """Exercise negative maxima, tied maxima, signed zeros and a maximum in a tail.
 
-    Validate outputs and all input gradients against Native FP32, then require
+    Validate outputs and all input gradients against eager FP32, then require
     exact agreement of outputs, both saved statistics and gradients across
     both schedules and automatic dispatch. Uniform rows also have a known logprob.
     """
@@ -789,7 +779,7 @@ def test_shifted_maxima_tails_and_signed_zero_preserve_all_strategy_bits(dtype, 
     reference = None
     for schedule in ("row", "parallel", "auto"):
         op = partial(triton_op(schedule), softcap=softcap)
-        actual = evaluate_triton_with_statistics(op, logits, ids, upstream)
+        actual = evaluate_with_statistics(op, logits, ids, upstream)
         output, row_max, log_sum, gradient = actual
         if check == "accuracy":
             assert_fp32_accuracy(output, expected_output, "forward_accuracy")
@@ -832,8 +822,11 @@ def test_native_division_matches_rounded_fp64_operands(device, softcap, monkeypa
         return tanh(value)
 
     monkeypatch.setattr(torch, "tanh", observe_quotient)
-    NativeSoftcappedSelectedLogprobOp()(logits, ids, softcap=softcap)
+    output = NativeSoftcappedSelectedLogprobOp()(logits.requires_grad_(), ids, softcap=softcap)
+    torch.autograd.grad(output.sum(), logits)
     divisor_fp32 = torch.tensor(softcap, dtype=torch.float32)
     expected = (logits.cpu().double() / divisor_fp32.double()).float()
-    assert len(quotients) == 1
-    assert torch.equal(quotients[0].view(torch.int32), expected.view(torch.int32))
+    maximum, scores, recomputed = quotients
+    assert_bitwise(maximum, expected.amax(dim=-1), "maximum quotient")
+    assert_bitwise(scores, expected, "score quotients")
+    assert_bitwise(recomputed, expected, "backward quotients")

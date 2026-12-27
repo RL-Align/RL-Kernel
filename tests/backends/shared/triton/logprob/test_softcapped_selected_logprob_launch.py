@@ -7,7 +7,7 @@ import math
 import pytest
 import torch
 
-from rl_engine.contracts.operators.softcapped_selected_logprob import REDUCTION_CONFIG
+from rl_engine.contracts.operators.softcapped_selected_logprob import TILE_SIZE
 from tests.helpers.softcapped_checks import (
     DTYPES,
     INDEPENDENT_CHECKS,
@@ -85,8 +85,7 @@ def test_triton_noncurrent_device_forward_backward(dtype, vocab, schedule, softc
 @pytest.mark.softcap_accuracy
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("vocab", (2048, 2049, 3073, 4097, 5121, 6145))
-@pytest.mark.parametrize("merge_unroll", (1, 3, 4))
-def test_triton_parallel_forward_scratch_and_output_bounds(dtype, vocab, merge_unroll):
+def test_triton_parallel_forward_scratch_and_output_bounds(dtype, vocab):
     if not torch.cuda.is_available():
         pytest.skip("A CUDA or ROCm GPU is required")
     import triton
@@ -101,7 +100,7 @@ def test_triton_parallel_forward_scratch_and_output_bounds(dtype, vocab, merge_u
     )
 
     n_rows = 4
-    n_tiles = triton.cdiv(vocab, REDUCTION_CONFIG.tile_size)
+    n_tiles = triton.cdiv(vocab, TILE_SIZE)
     generator = torch.Generator().manual_seed(427)
     logits = (torch.randn((n_rows, vocab), generator=generator) * 15).to(device="cuda", dtype=dtype)
     math_options = _math_launch_options(logits.device)
@@ -123,17 +122,17 @@ def test_triton_parallel_forward_scratch_and_output_bounds(dtype, vocab, merge_u
         scratch,
         vocab,
         n_tiles,
-        REDUCTION_CONFIG.tile_size,
-        num_warps=4,
+        TILE_SIZE,
+        num_warps=2,
         **math_options,
     )
     max_scratch_before = scratch.clone()
     for tile in range(n_tiles):
-        begin = tile * REDUCTION_CONFIG.tile_size
-        expected_tile_max = logits[:, begin : begin + REDUCTION_CONFIG.tile_size].float().amax(-1)
+        begin = tile * TILE_SIZE
+        expected_tile_max = logits[:, begin : begin + TILE_SIZE].float().amax(-1)
         assert_bitwise(scratch[:, tile], expected_tile_max, "raw-logit scratch maximum")
     _softcapped_selected_logprob_fwd_max_merge_kernel[(n_rows,)](
-        scratch, row_max, n_tiles, SOFTCAP=30.0, num_warps=4, **math_options
+        scratch, row_max, n_tiles, SOFTCAP=30.0, num_warps=2, **math_options
     )
     assert_bitwise(scratch, max_scratch_before)
     row_max_before = row_max.clone()
@@ -145,9 +144,9 @@ def test_triton_parallel_forward_scratch_and_output_bounds(dtype, vocab, merge_u
         scratch,
         vocab,
         n_tiles,
-        REDUCTION_CONFIG.tile_size,
+        TILE_SIZE,
         SOFTCAP=30.0,
-        num_warps=4,
+        num_warps=2,
         **math_options,
     )
     scratch_before = scratch.clone()
@@ -161,17 +160,18 @@ def test_triton_parallel_forward_scratch_and_output_bounds(dtype, vocab, merge_u
         vocab,
         n_tiles,
         SOFTCAP=30.0,
-        MERGE_UNROLL=merge_unroll,
-        num_warps=4,
+        num_warps=2,
         **math_options,
     )
-    expected = _launch_softcapped_selected_logprob_fwd(logits, ids, softcap=30.0, parallel=False)
+    expected, expected_max, expected_log_sum = _launch_softcapped_selected_logprob_fwd(
+        logits, ids, softcap=30.0, parallel=False
+    )
     assert torch.isfinite(scratch).all()
     assert_bitwise(scratch, scratch_before)
-    assert_bitwise(row_max, expected.row_max)
+    assert_bitwise(row_max, expected_max)
     assert_bitwise(row_max, row_max_before)
-    assert_bitwise(log_sum_exp_shifted, expected.log_sum_exp_shifted)
-    assert_bitwise(output[1:3], expected.selected_logprob[1:3])
+    assert_bitwise(log_sum_exp_shifted, expected_log_sum)
+    assert_bitwise(output[1:3], expected[1:3])
     assert torch.isnan(output[[0, 3]]).all()
     for storage in (scratch_storage, output_storage, max_storage, lse_storage):
         assert torch.equal(storage[[0, -1]], torch.full((2,), -123.0, device="cuda"))
@@ -197,27 +197,23 @@ def test_triton_backward_tile_coverage_and_output_bounds(dtype, vocab):
     # Selected tokens exercise both sides of a tile boundary and the last lane.
     ids = torch.tensor([0, 1023, 1024, vocab - 1], device="cuda")
     upstream = torch.tensor([0.25, -2.0, 1.5, -0.75], device="cuda")
-    storage = torch.full(
-        (n_rows * vocab + 2 * REDUCTION_CONFIG.tile_size,), -123.0, device="cuda", dtype=dtype
-    )
-    grad_logits = storage[REDUCTION_CONFIG.tile_size : -REDUCTION_CONFIG.tile_size].view(
-        n_rows, vocab
-    )
+    storage = torch.full((n_rows * vocab + 2 * TILE_SIZE,), -123.0, device="cuda", dtype=dtype)
+    grad_logits = storage[TILE_SIZE:-TILE_SIZE].view(n_rows, vocab)
     grad_logits.fill_(float("nan"))
 
     def backward_into_guarded_output(x, token_ids, grad_output):
-        result = _launch_softcapped_selected_logprob_fwd(x, token_ids, softcap=30.0, parallel=False)
-        _softcapped_selected_logprob_bwd_kernel[
-            (n_rows, triton.cdiv(vocab, REDUCTION_CONFIG.tile_size))
-        ](
+        _, row_max, log_sum = _launch_softcapped_selected_logprob_fwd(
+            x, token_ids, softcap=30.0, parallel=False
+        )
+        _softcapped_selected_logprob_bwd_kernel[(n_rows, triton.cdiv(vocab, TILE_SIZE))](
             x,
             token_ids,
             grad_output,
-            result.row_max,
-            result.log_sum_exp_shifted,
+            row_max,
+            log_sum,
             grad_logits,
             vocab,
-            BLOCK_V=REDUCTION_CONFIG.tile_size,
+            BLOCK_V=TILE_SIZE,
             SOFTCAP=30.0,
             num_warps=4,
             **_math_launch_options(x.device),
@@ -227,7 +223,7 @@ def test_triton_backward_tile_coverage_and_output_bounds(dtype, vocab):
     assert_backward(backward_into_guarded_output, logits, ids, upstream)
     # NaN initialization detects missing tiles; guards detect out-of-bounds stores.
     assert torch.isfinite(grad_logits).all()
-    for guard in (storage[: REDUCTION_CONFIG.tile_size], storage[-REDUCTION_CONFIG.tile_size :]):
+    for guard in (storage[:TILE_SIZE], storage[-TILE_SIZE:]):
         assert torch.equal(guard, torch.full_like(guard, -123.0))
 
 
@@ -297,7 +293,7 @@ def test_triton_row_offsets_across_int32_boundary(dtype):
         output = torch.full(
             shape, -123.0, device="cuda", dtype=dtype if backward else torch.float32
         )
-        grid = (start_row + 3, triton.cdiv(vocab, REDUCTION_CONFIG.tile_size) if backward else 1)
+        grid = (start_row + 3, triton.cdiv(vocab, TILE_SIZE) if backward else 1)
         run_last_rows[grid](
             x,
             ids,
@@ -308,7 +304,7 @@ def test_triton_row_offsets_across_int32_boundary(dtype):
             vocab,
             START_ROW=start_row,
             BACKWARD=backward,
-            BLOCK=REDUCTION_CONFIG.tile_size,
+            BLOCK=TILE_SIZE,
             num_warps=4,
             **_math_launch_options(x.device),
         )

@@ -2,12 +2,9 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Shared test inputs, independent FP32 checks and raw-bit comparisons.
 
-These helpers belong to this operator's tests. They do not reuse another
-operator's tests or validators. The ordered arithmetic reference is separate
-from Native FP32, which supplies the numerical-accuracy baseline.
+Use PyTorch reductions and automatic differentiation independently of either
+ordered implementation.
 """
-
-from functools import partial
 
 import pytest
 import torch
@@ -76,10 +73,12 @@ def native_backward(logits, token_ids, upstream, *, softcap=30.0):
 def triton_op(schedule="auto"):
     """Use the public Op or pin one internal schedule for bitwise comparisons."""
     from rl_engine.backends.shared.triton.logprob import softcapped_selected_logprob as core
+    from rl_engine.validation.common.softcapped_selected_logprob import FixedScheduleLogprob
 
     if schedule == "auto":
         return core.TritonSoftcappedSelectedLogprobOp()
-    return partial(core._forward, parallel={"row": False, "parallel": True}[schedule])
+    parallel = {"row": False, "parallel": True}[schedule]
+    return FixedScheduleLogprob(parallel=parallel)
 
 
 def triton_forward(logits, token_ids, *, parallel=False, softcap=30.0):
@@ -88,8 +87,10 @@ def triton_forward(logits, token_ids, *, parallel=False, softcap=30.0):
         _launch_softcapped_selected_logprob_fwd,
     )
 
-    result = _launch_softcapped_selected_logprob_fwd(logits, token_ids, softcap, parallel=parallel)
-    return result.selected_logprob
+    output, _, _ = _launch_softcapped_selected_logprob_fwd(
+        logits.contiguous(), token_ids.contiguous(), softcap, parallel=parallel
+    )
+    return output
 
 
 def triton_backward(logits, token_ids, upstream, *, parallel=False, softcap=30.0):
@@ -99,18 +100,32 @@ def triton_backward(logits, token_ids, upstream, *, parallel=False, softcap=30.0
         _launch_softcapped_selected_logprob_fwd,
     )
 
-    result = _launch_softcapped_selected_logprob_fwd(logits, token_ids, softcap, parallel=parallel)
+    _, row_max, log_sum = _launch_softcapped_selected_logprob_fwd(
+        logits.contiguous(), token_ids.contiguous(), softcap, parallel=parallel
+    )
     return _launch_softcapped_selected_logprob_bwd(
-        logits, token_ids, upstream, result.row_max, result.log_sum_exp_shifted, softcap
+        logits, token_ids, upstream, row_max, log_sum, softcap
     )
 
 
+def _fp32_logprob(logits, token_ids, softcap):
+    """Keep the GPU log_softmax comparison independent of the ordered tile reduction."""
+    divisor = torch.tensor(softcap, dtype=torch.float32, device=logits.device)
+    scores = softcap * torch.tanh(logits / divisor)
+    if logits.device.type != "cpu":
+        return torch.log_softmax(scores, dim=-1).gather(1, token_ids[:, None]).squeeze(1)
+
+    # CPU log_softmax can exceed the FP32 error budget on wide rows. Evaluate
+    # the same definition with logsumexp. The constant shift cancels in the VJP.
+    shifted = scores - scores.detach().amax(dim=-1, keepdim=True)
+    selected = shifted.gather(1, token_ids[:, None]).squeeze(1)
+    return selected - torch.logsumexp(shifted, dim=-1)
+
+
 def fp32_reference(logits, token_ids, softcap=30.0):
-    """Evaluate Native in FP32 on the same device and already-quantized inputs."""
+    """Use the same quantized inputs and keep the entire reference in FP32."""
     with torch.no_grad(), torch.autocast(device_type=logits.device.type, enabled=False):
-        return NativeSoftcappedSelectedLogprobOp()(
-            logits.detach().float(), token_ids, softcap=softcap
-        )
+        return _fp32_logprob(logits.detach().float(), token_ids, softcap)
 
 
 def fp32_backward_reference(logits, token_ids, upstream, *, softcap=30.0):
@@ -119,10 +134,12 @@ def fp32_backward_reference(logits, token_ids, upstream, *, softcap=30.0):
         torch.enable_grad(),
         torch.autocast(device_type=logits.device.type, enabled=False),
     ):
-        return native_backward(logits.float(), token_ids, upstream.float(), softcap=softcap)
+        leaf = logits.detach().float().requires_grad_(True)
+        output = _fp32_logprob(leaf, token_ids, softcap)
+        return torch.autograd.grad(output, leaf, grad_outputs=upstream.float())[0]
 
 
-def evaluate_triton_with_statistics(op, logits, token_ids, upstream):
+def evaluate_with_statistics(op, logits, token_ids, upstream):
     """Return public output, saved maximum/log-sum and autograd gradient for comparison."""
     leaf = logits.detach().requires_grad_(True)
     output = op(leaf, token_ids)
@@ -132,7 +149,7 @@ def evaluate_triton_with_statistics(op, logits, token_ids, upstream):
 
 
 def assert_backward(op, logits, token_ids, grad_selected_logprob, *, softcap=30.0, accuracy=True):
-    """Check gradient metadata/purity, optionally comparing with Native autograd."""
+    """Check gradient metadata and input preservation against eager autograd."""
     before = logits.clone()
     token_ids_before = token_ids.clone()
     grad_before = grad_selected_logprob.clone()

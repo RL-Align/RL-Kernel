@@ -18,7 +18,6 @@ target; they are neither skipped nor marked as expected failures.
 
 import math
 import sys
-from functools import partial
 from pathlib import Path
 
 import pytest
@@ -75,10 +74,12 @@ def math_impl(request):
     if request.param == "native_gpu":
         return NativeSoftcappedSelectedLogprobOp(), "cuda"
     from rl_engine.backends.shared.triton.logprob import softcapped_selected_logprob as core
+    from rl_engine.validation.common.softcapped_selected_logprob import FixedScheduleLogprob
 
     if request.param == "auto":
         return core.TritonSoftcappedSelectedLogprobOp(), "cuda"
-    return partial(core._forward, parallel=request.param == "parallel"), "cuda"
+    op = FixedScheduleLogprob(parallel=request.param == "parallel")
+    return op, "cuda"
 
 
 def _fp64_reference(logits, token_ids, upstream, *, softcap):
@@ -139,11 +140,11 @@ def test_ordered_pytorch_reference_against_independent_fp64(dtype, softcap):
     logits = (softcap * torch.randn((3, 1025), generator=generator)).to(dtype)
     ids = torch.tensor([0, 512, 1024])
     upstream = torch.tensor([0.5, -2.0, 0.0])
-    forward = ordered_forward(logits, ids, softcap=softcap)
-    gradient = ordered_backward(forward, ids, upstream, output_dtype=dtype)
+    output, row_max, log_sum = ordered_forward(logits, ids, softcap=softcap)
+    gradient = ordered_backward(logits, ids, upstream, row_max, log_sum, softcap)
     expected_output, expected_gradient = _fp64_reference(logits, ids, upstream, softcap=softcap)
     _assert_fp64_math_accuracy(gradient, expected_gradient, atol=_GRADIENT_MATH_ATOL[dtype])
-    _assert_fp64_math_accuracy(forward.output, expected_output, atol=_FORWARD_MATH_ATOL)
+    _assert_fp64_math_accuracy(output, expected_output, atol=_FORWARD_MATH_ATOL)
 
 
 @pytest.mark.parametrize("softcap", _SOFTCAPS)
