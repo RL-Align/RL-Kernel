@@ -146,9 +146,9 @@ def test_rlinf(num_steps, index, device, rlinf_sampler):
         )
         x_next = (mean + noise * std).detach()
         log_prob = rlinf_sampler["gaussian_logprob"](x_next, mean, std)
-        step = flow_sde_step(x_t, v_t, timesteps, indices, noise_level=noise_level, x_next=x_next)
-        sampled = flow_sde_step(x_t, v_t, timesteps, indices, noise_level=noise_level, noise=noise)
-        pairs = [(sampled.x_next, x_next), (step.mean, mean), (step.log_prob, log_prob)]
-        pairs.append((step.std, std[:, 0, 0]))
-        pairs.append([torch.autograd.grad(x.sum(), v_t)[0] for x in (step.log_prob, log_prob)])
+        score = flow_sde_step(x_t, v_t, timesteps, indices, noise_level=noise_level, x_next=x_next)
+        step = flow_sde_step(x_t, v_t, timesteps, indices, noise_level=noise_level, noise=noise)
+        pairs = [(step.x_next, x_next), (score.mean, mean), (score.log_prob, log_prob)]
+        pairs.append((score.std, std[:, 0, 0]))
+        pairs.append([torch.autograd.grad(x.sum(), v_t)[0] for x in (score.log_prob, log_prob)])
         assert all(bits_equal(actual, expected) for actual, expected in pairs)
