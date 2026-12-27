@@ -27,6 +27,7 @@ from rl_engine.models.magi2.packed_layout import (
     unpack_segments,
     unpermute_tokens,
     validate_official_fixture_request,
+    validate_zero_padding,
 )
 
 
@@ -60,19 +61,28 @@ def test_unequal_cfg_segments_round_trip_and_padding_isolation(device: str) -> N
     )
     coords_pos = torch.randn((11, 9), generator=gen, dtype=torch.float32).to(device)
     coords_neg = torch.randn((19, 9), generator=gen, dtype=torch.float32).to(device)
+    time_pos = torch.arange(11, device=device, dtype=torch.int64) + 1
+    time_neg = torch.arange(19, device=device, dtype=torch.int64) + 101
 
     # Without padding.
     batch = pack_segments(
         [seg_pos, seg_neg],
         modality_mappings=[mm_pos, mm_neg],
         coords_mappings=[coords_pos, coords_neg],
+        time_token_sequences=[time_pos, time_neg],
     )
     assert batch.layout.num_segments == 2
-    assert batch.layout.segment_names == ("positive", "negative")
+    assert batch.layout.segment_names == ("segment_0", "segment_1")
+    assert batch.layout.cu_seqlens.dtype == torch.int32
+    assert batch.layout.modality_mapping.dtype == torch.int32
     assert batch.layout.total_valid_tokens == 30
     assert batch.layout.pad_tokens == 0
     assert batch.layout.permutation.modality_counts == (12, 5, 13)
     assert batch.layout.permutation.modality_offsets == (0, 12, 17, 30)
+    assert batch.coords_mapping is not None
+    assert _bit_equal(batch.coords_mapping, torch.cat([coords_pos, coords_neg], dim=0))
+    assert batch.time_token_sequence is not None
+    assert _bit_equal(batch.time_token_sequence, torch.cat([time_pos, time_neg], dim=0))
 
     got_pos, got_neg = unpack_segments(batch.tokens, batch.layout)
     assert _bit_equal(got_pos, seg_pos)
@@ -97,18 +107,42 @@ def test_unequal_cfg_segments_round_trip_and_padding_isolation(device: str) -> N
         [seg_pos, seg_neg],
         modality_mappings=[mm_pos, mm_neg],
         pad_to=40,
+        segment_names=("positive", "negative"),
         coords_mappings=[coords_pos, coords_neg],
+        time_token_sequences=[time_pos, time_neg],
     )
+    assert padded.layout.segment_names == ("positive", "negative")
     assert padded.layout.pad_tokens == 10
     assert padded.tokens.shape[0] == 40
     assert torch.count_nonzero(padded.tokens[30:]).item() == 0
+    assert padded.coords_mapping is not None
+    assert _bit_equal(padded.coords_mapping[:30], torch.cat([coords_pos, coords_neg], dim=0))
+    assert torch.count_nonzero(padded.coords_mapping[30:]).item() == 0
+    assert padded.time_token_sequence is not None
+    assert _bit_equal(padded.time_token_sequence[:30], torch.cat([time_pos, time_neg], dim=0))
+    assert torch.count_nonzero(padded.time_token_sequence[30:]).item() == 0
     p_pos, p_neg = unpack_segments(padded.tokens, padded.layout)
     assert _bit_equal(p_pos, seg_pos)
     assert _bit_equal(p_neg, seg_neg)
     assert padded.layout.valid_mask[:30].all().item()
     assert not padded.layout.valid_mask[30:].any().item()
 
-    # Row 04 evidence records serialize cleanly with finite digests.
+    # Nonzero and NaN padding rows are rejected by default.
+    bad_ones = padded.tokens.clone()
+    bad_ones[35] = 1.0
+    with pytest.raises(PackedLayoutError, match="padding"):
+        validate_zero_padding(bad_ones, padded.layout)
+    with pytest.raises(PackedLayoutError, match="padding"):
+        unpack_segments(bad_ones, padded.layout)
+    ok_pos, ok_neg = unpack_segments(bad_ones, padded.layout, check_padding=False)
+    assert _bit_equal(ok_pos, seg_pos) and _bit_equal(ok_neg, seg_neg)
+
+    bad_nan = padded.tokens.float().clone()
+    bad_nan[32, 0] = float("nan")
+    with pytest.raises(PackedLayoutError, match="padding"):
+        unpack_segments(bad_nan, padded.layout)
+
+    # Row 04 evidence records serialize cleanly with int32 official dtypes.
     records = layout_evidence_records(padded.layout)
     assert set(records) == {
         "packed_layout.cu_seqlens",
@@ -117,7 +151,9 @@ def test_unequal_cfg_segments_round_trip_and_padding_isolation(device: str) -> N
         "packed_layout.inv_permute_mapping",
     }
     assert records["packed_layout.cu_seqlens"].shape == (3,)
+    assert records["packed_layout.cu_seqlens"].dtype == "int32"
     assert records["packed_layout.modality_mapping"].shape == (30,)
+    assert records["packed_layout.modality_mapping"].dtype == "int32"
 
 
 def test_moving_sample_preserves_canonical_output_bitwise() -> None:
@@ -189,12 +225,28 @@ def test_negative_cases_reject_inconsistent_offsets_tags_padding_and_inverse() -
             pad_modality_id=3,
         )
 
+    # Offset ending before modality_mapping length is rejected when total_tokens is omitted,
+    # and allowed only when total_tokens is passed explicitly.
+    with pytest.raises(PackedLayoutError, match="total_tokens is omitted"):
+        build_packed_layout(torch.tensor([0, 2], dtype=torch.int32), mm_ok)
+    padded_ok = build_packed_layout(torch.tensor([0, 2], dtype=torch.int32), mm_ok, total_tokens=3)
+    assert padded_ok.total_valid_tokens == 2 and padded_ok.pad_tokens == 1
+
     # Non-bijective inverse mapping.
     with pytest.raises(PackedLayoutError, match="inverse"):
         build_packed_layout(
             cu_ok,
             mm_ok,
             inv_permute_mapping=torch.tensor([0, 0, 2], dtype=torch.int64),
+        )
+
+    # Valid bijective inverse for a *different* row ordering must still be rejected.
+    mm_unsorted = torch.tensor([Modality.TEXT, Modality.VIDEO, Modality.AUDIO], dtype=torch.int32)
+    with pytest.raises(PackedLayoutError, match="not the inverse of permute_mapping"):
+        build_packed_layout(
+            cu_ok,
+            mm_unsorted,
+            inv_permute_mapping=torch.tensor([0, 1, 2], dtype=torch.int64),
         )
 
     # Too-small pad_to and mismatched segment modality lengths.
@@ -272,6 +324,87 @@ def test_matches_captured_row03_official_t2va_layout_seed17_and_seed42() -> None
     assert torch.equal(perm_check.inv_permute_mapping, layout17.permutation.inv_permute_mapping)
 
 
+def test_validate_official_fixture_request_rejects_corrupt_digests_and_gather() -> None:
+    from dataclasses import replace
+
+    from rl_engine.models.magi2.evidence import TensorRecord
+    from rl_engine.models.magi2.official_fixtures import TensorRef
+
+    layout = build_official_t2va_layout(
+        video_tokens=2, audio_tokens=1, text_tokens_by_branch=(1, 2)
+    )
+    records = layout_evidence_records(layout)
+
+    def _ref(name: str, tensor: torch.Tensor, rec: TensorRecord | None = None) -> TensorRef:
+        record = (
+            replace(rec, key=name)
+            if rec is not None
+            else TensorRecord.from_tensor(tensor, key=name, modality="shared")
+        )
+        return TensorRef(name=name, artifact="requests/seed99.pt", subtensor=name, record=record)
+
+    sealed = {
+        "positive_text": _ref("positive_text", torch.zeros((1, 1, 1), dtype=torch.bfloat16)),
+        "negative_text": _ref("negative_text", torch.zeros((1, 2, 1), dtype=torch.bfloat16)),
+        "video_noise": _ref("video_noise", torch.zeros((1, 1, 1, 1, 2), dtype=torch.bfloat16)),
+        "audio_noise": _ref("audio_noise", torch.zeros((1, 1, 1), dtype=torch.bfloat16)),
+        "token_sequence": _ref("token_sequence", torch.zeros((9, 1), dtype=torch.bfloat16)),
+        "coords_mapping": _ref("coords_mapping", torch.zeros((9, 9), dtype=torch.float32)),
+        "time_token_sequence": _ref("time_token_sequence", torch.zeros((9,), dtype=torch.int64)),
+        "cu_seqlens": _ref("cu_seqlens", layout.cu_seqlens, records["packed_layout.cu_seqlens"]),
+        "modality_mapping": _ref(
+            "modality_mapping", layout.modality_mapping, records["packed_layout.modality_mapping"]
+        ),
+    }
+    good_req = FixtureRequest(
+        seed=99,
+        role="calibration",
+        prompt="p",
+        negative_prompt="n",
+        timestep=0.5,
+        packed_metadata={
+            "branches": ["positive", "negative"],
+            "video_latent_shape": [1, 1, 1, 1, 2],
+            "audio_latent_shape": [1, 1, 1],
+        },
+        sealed_tensors=sealed,
+    )
+    good_gather = {
+        "positive": branch_permuted_positions(layout, 0),
+        "negative": branch_permuted_positions(layout, 1),
+    }
+    validate_official_fixture_request(
+        good_req,
+        modality_mapping=layout.modality_mapping,
+        cu_seqlens=layout.cu_seqlens,
+        gather_indices=good_gather,
+    )
+
+    # Corrupted gather index must fail.
+    bad_gather = {"positive": good_gather["positive"].clone(), "negative": good_gather["negative"]}
+    bad_gather["positive"][0] = bad_gather["positive"][0] + 1
+    with pytest.raises(PackedLayoutError, match="gather indices"):
+        validate_official_fixture_request(good_req, gather_indices=bad_gather)
+
+    # Corrupted cu_seqlens must fail.
+    bad_cu = torch.tensor([0, 3, 9], dtype=torch.int32)
+    with pytest.raises(PackedLayoutError, match="cu_seqlens"):
+        validate_official_fixture_request(
+            good_req, modality_mapping=layout.modality_mapping, cu_seqlens=bad_cu
+        )
+
+    # Mismatched manifest SHA-256 digest must fail even with matching shapes.
+    bad_sealed = dict(sealed)
+    bad_sealed["modality_mapping"] = _ref(
+        "modality_mapping",
+        layout.modality_mapping,
+        replace(records["packed_layout.modality_mapping"], sha256="0" * 64),
+    )
+    bad_req = replace(good_req, sealed_tensors=bad_sealed)
+    with pytest.raises(PackedLayoutError, match="SHA-256 mismatch"):
+        validate_official_fixture_request(bad_req)
+
+
 def test_live_row03_official_manifest_and_gather_indices() -> None:
     fixtures_env = os.environ.get("MAGI2_ROW03_FIXTURES_DIR")
     if not fixtures_env:
@@ -279,35 +412,38 @@ def test_live_row03_official_manifest_and_gather_indices() -> None:
 
     root = Path(fixtures_env)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    req17_dict = next(r for r in manifest["requests"] if int(r["seed"]) == 17)
-    req17 = FixtureRequest.from_dict(req17_dict)
+    requests = manifest["requests"]
+    assert len(requests) >= 1
 
-    gather = {
-        "positive": torch.load(
-            root / "requests/seed17/positive_gather_indices.pt",
-            map_location="cpu",
-            weights_only=True,
-        )["tensors"]["indices"],
-        "negative": torch.load(
-            root / "requests/seed17/negative_gather_indices.pt",
-            map_location="cpu",
-            weights_only=True,
-        )["tensors"]["indices"],
-    }
+    for req_dict in requests:
+        req = FixtureRequest.from_dict(req_dict)
+        seed = int(req.seed)
+        pos_path = root / f"requests/seed{seed}/positive_gather_indices.pt"
+        neg_path = root / f"requests/seed{seed}/negative_gather_indices.pt"
+        gather = None
+        if pos_path.is_file() and neg_path.is_file():
+            gather = {
+                "positive": torch.load(pos_path, map_location="cpu", weights_only=True)["tensors"][
+                    "indices"
+                ],
+                "negative": torch.load(neg_path, map_location="cpu", weights_only=True)["tensors"][
+                    "indices"
+                ],
+            }
 
-    raw_mm = None
-    raw_cu = None
-    req_pt = root / "requests/seed17.pt"
-    if req_pt.is_file():
-        sealed = torch.load(req_pt, map_location="cpu", weights_only=True)["tensors"]
-        raw_mm = sealed["modality_mapping"]
-        raw_cu = sealed["cu_seqlens"]
+        req_pt = root / f"requests/seed{seed}.pt"
+        raw_mm = None
+        raw_cu = None
+        if req_pt.is_file():
+            sealed = torch.load(req_pt, map_location="cpu", weights_only=True)["tensors"]
+            raw_mm = sealed["modality_mapping"]
+            raw_cu = sealed["cu_seqlens"]
 
-    layout = validate_official_fixture_request(
-        req17,
-        modality_mapping=raw_mm,
-        cu_seqlens=raw_cu,
-        gather_indices=gather,
-    )
-    assert layout.cu_seqlens.tolist() == [0, 57613, 115636]
-    assert layout.permutation.modality_counts == (114688, 500, 448)
+        layout = validate_official_fixture_request(
+            req,
+            modality_mapping=raw_mm,
+            cu_seqlens=raw_cu,
+            gather_indices=gather,
+        )
+        assert layout.cu_seqlens.dtype == torch.int32
+        assert layout.modality_mapping.dtype == torch.int32

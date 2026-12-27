@@ -83,7 +83,11 @@ def _validate_cu_seqlens(cu_seqlens: torch.Tensor) -> tuple[torch.Tensor, int]:
             vals[idx] >= vals[idx - 1],
             f"cu_seqlens must be non-decreasing at index {idx}: {vals[idx - 1]} -> {vals[idx]}",
         )
-    return cu.contiguous(), int(vals[-1])
+    _require(
+        vals[-1] <= torch.iinfo(torch.int32).max,
+        f"cu_seqlens[-1]={vals[-1]} exceeds int32 range",
+    )
+    return cu.to(torch.int32).contiguous(), int(vals[-1])
 
 
 def _validate_modality_tags(
@@ -121,7 +125,7 @@ def _validate_modality_tags(
                 bool((pad_mm == pad_modality_id).all().item()),
                 f"modality_mapping padding entries must equal pad_modality_id={pad_modality_id}",
             )
-    return valid_mm.contiguous()
+    return valid_mm.to(torch.int32).contiguous()
 
 
 def _validate_permutation_pair(
@@ -346,7 +350,12 @@ def build_packed_layout(
     num_segments = int(cu.numel()) - 1
 
     if total_tokens is None:
-        resolved_total = max(valid_tokens, int(modality_mapping.numel()))
+        _require(
+            int(modality_mapping.numel()) == valid_tokens,
+            f"cu_seqlens[-1] ({valid_tokens}) must equal modality_mapping length "
+            f"({int(modality_mapping.numel())}) when total_tokens is omitted",
+        )
+        resolved_total = valid_tokens
     else:
         _require(
             isinstance(total_tokens, int) and not isinstance(total_tokens, bool),
@@ -372,10 +381,7 @@ def build_packed_layout(
     cu = cu.to(device)
 
     if segment_names is None:
-        if num_segments == len(CFG_BRANCHES):
-            names = CFG_BRANCHES
-        else:
-            names = tuple(f"segment_{i}" for i in range(num_segments))
+        names = tuple(f"segment_{i}" for i in range(num_segments))
     else:
         names = tuple(segment_names)
         _require(
@@ -544,8 +550,8 @@ def pack_segments(
         )
         total_tokens = pad_to
 
-    cu = torch.tensor(cu_list, device=device, dtype=torch.int64)
-    mm_cat = torch.cat([m.to(device=device, dtype=torch.int64) for m in modality_mappings], dim=0)
+    cu = torch.tensor(cu_list, device=device, dtype=torch.int32)
+    mm_cat = torch.cat([m.to(device=device, dtype=torch.int32) for m in modality_mappings], dim=0)
     layout = build_packed_layout(cu, mm_cat, total_tokens=total_tokens, segment_names=segment_names)
 
     packed = torch.zeros((total_tokens, *tail_shape), device=device, dtype=dtype)
@@ -574,7 +580,28 @@ def pack_segments(
     )
 
 
-def unpack_segments(packed: torch.Tensor, layout: PackedLayoutContract) -> tuple[torch.Tensor, ...]:
+def validate_zero_padding(packed: torch.Tensor, layout: PackedLayoutContract) -> None:
+    """Reject nonzero or NaN values inside the right-padding tail of *packed*."""
+    _require(
+        isinstance(packed, torch.Tensor) and packed.ndim >= 1, "packed must be a >= 1-D tensor"
+    )
+    if packed.shape[0] <= layout.total_valid_tokens:
+        return
+    pad = packed[layout.total_valid_tokens :]
+    if pad.numel() == 0:
+        return
+    _require(
+        bool((pad == 0).all().item()),
+        "packed padding rows must be strictly zero (found nonzero or NaN entries)",
+    )
+
+
+def unpack_segments(
+    packed: torch.Tensor,
+    layout: PackedLayoutContract,
+    *,
+    check_padding: bool = True,
+) -> tuple[torch.Tensor, ...]:
     """Split a packed tensor back into its canonical per-segment tensors (excluding padding)."""
     _require(
         isinstance(packed, torch.Tensor) and packed.ndim >= 1, "packed must be a >= 1-D tensor"
@@ -584,6 +611,8 @@ def unpack_segments(packed: torch.Tensor, layout: PackedLayoutContract) -> tuple
         f"packed leading dim {packed.shape[0]} inconsistent with layout "
         f"(valid={layout.total_valid_tokens}, total={layout.total_tokens})",
     )
+    if check_padding:
+        validate_zero_padding(packed, layout)
     return tuple(packed[seg.start : seg.end].contiguous() for seg in layout.segments)
 
 
@@ -642,7 +671,8 @@ def build_official_t2va_layout(
         cu_vals.append(cu_vals[-1] + video_tokens + audio_tokens + txt_len)
     cu = torch.tensor(cu_vals, device=device, dtype=torch.int32)
     mm = torch.cat(mm_parts, dim=0)
-    return build_packed_layout(cu, mm)
+    names = CFG_BRANCHES if len(text_tokens_by_branch) == len(CFG_BRANCHES) else None
+    return build_packed_layout(cu, mm, segment_names=names)
 
 
 def validate_official_fixture_request(
@@ -713,6 +743,21 @@ def validate_official_fixture_request(
             f"{expected_layout.permutation.modality_counts}",
         )
 
+    records = layout_evidence_records(layout)
+    expected_cu_sha = request.sealed_tensors["cu_seqlens"].record.sha256
+    got_cu_sha = records["packed_layout.cu_seqlens"].sha256
+    _require(
+        got_cu_sha == expected_cu_sha,
+        f"seed {request.seed} cu_seqlens SHA-256 mismatch: {got_cu_sha} != {expected_cu_sha}",
+    )
+    expected_mm_sha = request.sealed_tensors["modality_mapping"].record.sha256
+    got_mm_sha = records["packed_layout.modality_mapping"].sha256
+    _require(
+        got_mm_sha == expected_mm_sha,
+        f"seed {request.seed} modality_mapping SHA-256 mismatch: "
+        f"{got_mm_sha} != {expected_mm_sha}",
+    )
+
     if gather_indices is not None:
         for branch_idx, branch_name in enumerate(CFG_BRANCHES):
             _require(
@@ -753,4 +798,5 @@ __all__ = [
     "permute_tokens",
     "unpack_segments",
     "validate_official_fixture_request",
+    "validate_zero_padding",
 ]
