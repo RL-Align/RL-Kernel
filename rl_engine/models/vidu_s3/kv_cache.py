@@ -119,6 +119,8 @@ class BlockCausalKVCache:
 
     def commit_step(self, chunk: int) -> int:
         """Timestep index of the evaluation whose KV is committed for ``chunk``."""
+        if self.layout == "editing":
+            return 1  # every frame, the first included, is denoised: last evaluation commits
         if chunk == 0 or self.is_clean_sink(chunk):
             return 0
         return 1  # the last evaluation: input t = timesteps[1]
@@ -237,6 +239,10 @@ class ConditionCache:
     caption: list[tuple[Tensor, Tensor]] | None = None
     references: Any = None
     reference: list[tuple[Tensor, Tensor]] | None = None
+    # Row 27 evidence: how often the reference KV was reused, rebuilt, or dropped.
+    reference_hits: int = 0
+    reference_stores: int = 0
+    reference_drops: int = 0
 
     def caption_kv(self, prompt_key: Any) -> list[tuple[Tensor, Tensor]] | None:
         """Cached caption KV for ``prompt_key``; a different prompt invalidates the cache."""
@@ -251,9 +257,13 @@ class ConditionCache:
     def reference_kv(self, references: Any, cache: bool) -> list[tuple[Tensor, Tensor]] | None:
         """Reused only for the very same references object while caching is requested."""
         if cache and self.reference is not None and references is self.references:
+            self.reference_hits += 1
             return self.reference
+        if self.reference is not None:
+            self.reference_drops += 1  # a reference update (or caching off) invalidates
         self.references, self.reference = None, None
         return None
 
     def store_references(self, references: Any, kv: Sequence[tuple[Tensor, Tensor]]) -> None:
         self.references, self.reference = references, list(kv)
+        self.reference_stores += 1

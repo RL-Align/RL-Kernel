@@ -198,6 +198,41 @@ def route_from_logits(logits: Tensor, expert_bias: Tensor, top_k: int) -> Routin
     return Routing(weights / slot_sum(weights), indices, logits, margin)
 
 
+class _ExpertGemms(torch.autograd.Function):
+    """One expert: ``bf16(gelu(bf16(rows.f32 @ fc1.f32)).f32 @ fc2.f32)``.
+
+    The arithmetic is exactly the eager ``.float()`` / ``matmul`` / ``.to`` chain, forward
+    and backward. The difference is what autograd keeps: the eager chain saves an fp32 copy
+    of both expert weights per call (24 GB for a 256-expert Pro block, per chunk and step),
+    this function keeps the bf16 weights (the parameters themselves, no copy) and the bf16
+    pre-activation, and repeats the fp32 casts in backward.
+    """
+
+    @staticmethod
+    def forward(ctx, rows: Tensor, w1: Tensor, w2: Tensor) -> Tensor:  # type: ignore[override]
+        dtype = rows.dtype
+        pre = torch.matmul(rows.float(), w1.float()).to(dtype)
+        hidden = F.gelu(pre)
+        out = torch.matmul(hidden.float(), w2.float()).to(dtype)
+        ctx.save_for_backward(rows, pre, w1, w2)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor):  # type: ignore[override]
+        rows, pre, w1, w2 = ctx.saved_tensors
+        dtype = rows.dtype
+        need_rows, need_w1, need_w2 = ctx.needs_input_grad
+        w1f, w2f = w1.float(), w2.float()
+        grad_m2 = grad_out.float()
+        grad_hidden = grad_m2.mm(w2f.t()).to(dtype)
+        grad_pre = torch.ops.aten.gelu_backward(grad_hidden, pre)
+        grad_m1 = grad_pre.float()
+        grad_rows = grad_m1.mm(w1f.t()).to(dtype) if need_rows else None
+        grad_w1 = rows.float().t().mm(grad_m1).to(w1.dtype) if need_w1 else None
+        grad_w2 = F.gelu(pre).float().t().mm(grad_m2).to(w2.dtype) if need_w2 else None
+        return grad_rows, grad_w1, grad_w2
+
+
 def route_replay(logits: Tensor, indices: Tensor) -> Routing:
     """R3 replay arm: keep the recorded expert ids, recompute the weights from ``logits``."""
     weights = logits.sigmoid().gather(-1, indices)
@@ -262,8 +297,7 @@ def expert_mlp(
     for expert in torch.unique(flat).tolist():
         sel = (flat == expert).nonzero(as_tuple=True)[0]
         if lora is None:
-            h = F.gelu(_lora_gemm(rows[sel], fc1[expert], None, None, 1.0))
-            result[sel] = _lora_gemm(h, fc2[expert], None, None, 1.0)
+            result[sel] = _ExpertGemms.apply(rows[sel], fc1[expert], fc2[expert])
             continue
         h = F.gelu(_lora_gemm(rows[sel], fc1[expert], lora.a1[expert], lora.b1[expert], lora.scale))
         result[sel] = _lora_gemm(h, fc2[expert], lora.a2[expert], lora.b2[expert], lora.scale)

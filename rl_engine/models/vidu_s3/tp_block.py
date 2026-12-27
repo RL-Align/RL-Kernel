@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Strict TP/EP Vidu S3 Pro Avatar block (RFC #1015 rows 34-36).
+"""Strict TP/EP Vidu S3 Pro blocks, Avatar and Editing (RFC #1015 rows 34-36, 54).
 
 The same function runs at TP 1, 2, 4 and 8 and returns the same bits. The
 layout follows the released ``MoEBlock.avatar`` under TP:
@@ -15,6 +15,10 @@ layout follows the released ``MoEBlock.avatar`` under TP:
 * MoE: gathered tokens, column-parallel router ``proj``, row-parallel router
   ``gate`` with a canonical FP32 all-reduce (row 35), experts sliced along the
   expert hidden axis (released layout) or owned whole by EP ranks (row 36).
+
+Editing follows ``MoEBlock.editing`` / ``prefill_editing``: the target and source frames
+are split by token, the prefill streams (references, caption) stay whole on every rank,
+``c_proj`` and the block-0 video FFN are replicated, and the KV cache holds local heads.
 
 Where the released code sums with NCCL, this block uses the canonical 8-unit
 tree from :mod:`.parallel`. Elementwise steps (AdaLN products, RoPE, GELU,
@@ -46,8 +50,17 @@ from rl_engine.models.vidu_s3 import parallel as par
 from rl_engine.models.vidu_s3.config import ViduS3Config
 from rl_engine.models.vidu_s3.parallel import TPGroup
 from rl_engine.reference.vidu_s3 import ops
-from rl_engine.reference.vidu_s3.block import AvatarPositions
-from rl_engine.reference.vidu_s3.rope import apply_rotary
+from rl_engine.reference.vidu_s3.block import (
+    AvatarPositions,
+    EditingConditions,
+    EditingPositions,
+    EditingReferencePositions,
+    ProEditingOutput,
+    ProEditingPrefill,
+    ProEditingSource,
+    editing_history_segments,
+)
+from rl_engine.reference.vidu_s3.rope import RotaryPhases, apply_rotary
 
 Weights = Mapping[str, Tensor]
 
@@ -82,9 +95,14 @@ def shard_block_weights(
     row-parallel weights the matching input columns; both are contiguous
     blocks of :data:`~.parallel.UNITS`-aligned units, the layout the released
     TP4 export stores. With ``ep`` the router stays whole and the rank keeps
-    the full hidden of its owned experts only.
+    the full hidden of its owned experts only. Editing replicates ``c_proj`` and the
+    dense video FFN of block 0, as the released modules do.
     """
-    del layer
+    replicated: tuple[str, ...] = ("x_proj.weight",)
+    if not cfg.is_avatar:
+        replicated += ("c_proj.weight",)
+        if not cfg.is_moe_layer(layer):
+            replicated += ("x_mlp.linear_fc1.weight", "x_mlp.linear_fc2.weight")
     hd = cfg.hidden_size
     heads = par.head_slice(cfg.num_attention_heads, tp)
     d = cfg.head_dim
@@ -110,10 +128,10 @@ def shard_block_weights(
             out[name] = value[ep.owned(cfg.num_experts)].contiguous()
         elif name.endswith("_qkv.weight"):
             out[name] = t(value[qkv_rows])
+        elif name.endswith(replicated):
+            out[name] = t(value)
         elif name.endswith(("a_proj.weight", "c_proj.weight")):
             out[name] = t(value[:, k_heads])
-        elif name.endswith("x_proj.weight"):
-            out[name] = t(value)
         elif name == "x_mlp.router.proj.weight":
             out[name] = t(value[cols(hd)])
         elif name == "x_mlp.router.gate.weight":
@@ -501,3 +519,169 @@ def pro_avatar_block_tp(
         new_reference_kv,
         ref_routing,
     )
+
+
+# ----------------------------------------------------------------------------- Editing block
+
+
+def _roped(
+    cfg: ViduS3Config, x: Tensor, weight: Tensor, grid: RotaryPhases, segment: RotaryPhases | None
+) -> Tensor:
+    """QK norm, fused grid rotation, then the optional BF16 segment rotation."""
+    y = apply_rotary(_norm(cfg, x, weight), grid, fused=True)
+    return y if segment is None else apply_rotary(y, segment, low_precision=True)
+
+
+def _editing_ffn(
+    cfg: ViduS3Config,
+    w: Weights,
+    layer: int,
+    x_local: Tensor,
+    total: int,
+    tp: TPGroup,
+    ep: EPGroup | None,
+) -> tuple[Tensor, ops.Routing | None]:
+    """Video FFN on this rank's tokens: replicated dense in block 0, MoE after it."""
+    if not cfg.is_moe_layer(layer):
+        fc1, fc2 = w["x_mlp.linear_fc1.weight"], w["x_mlp.linear_fc2.weight"]
+        return dense_ffn(x_local, fc1, fc2, x_local.shape[0], par.SINGLE), None
+    if ep is None:
+        return moe_tp(cfg, w, x_local, total, tp)
+    return moe_ep(cfg, w, x_local, ep)
+
+
+def _routes(tag: str, routing: ops.Routing | None) -> dict[str, ops.Routing]:
+    return {} if routing is None else {tag: routing}
+
+
+def pro_editing_prefill_tp(
+    cfg: ViduS3Config,
+    w: Weights,
+    layer: int,
+    tables: Mapping[str, Tensor],
+    refs: Tensor,
+    caption: Tensor,
+    pos: EditingReferencePositions,
+    tp: TPGroup,
+    *,
+    ep: EPGroup | None = None,
+) -> ProEditingPrefill:
+    """Strict ``prefill_editing``: whole streams in and out on every rank, local-head KV out.
+
+    Attention runs over all heads on every rank (the released layout). The FFNs run on this
+    rank's token slice and are gathered, which gives the released all-reduce's result
+    because the canonical sum does not depend on the token layout.
+    """
+    if cfg.variant != "editing-pro":
+        raise ValueError("pro_editing_prefill_tp needs an Editing-Pro config")
+    p = "self_attention."
+    rs, rg, rms, rmg = tables["x"][0].unbind(0)
+    cs, cg, cms, cmg = tables["c"].unbind(0)
+
+    def all_heads(x: Tensor, weight: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        q, k, v = _qkv(cfg, x, weight)
+        whole = par.gather_heads(torch.stack((q, k, v), dim=2), tp)
+        q, k, v = (t.contiguous() for t in whole.unbind(2))
+        return q, k, v
+
+    rq, rk, rv = all_heads(_norm(cfg, refs) * rs, w[p + "x_qkv.weight"])
+    rq = _roped(cfg, rq, w[p + "q_layernorm.weight"], pos.refs, pos.segment)
+    rk = _roped(cfg, rk, w[p + "k_layernorm.weight"], pos.refs, pos.segment)
+    cq, ck, cv = all_heads(_norm(cfg, caption) * cs, w[p + "c_qkv.weight"])
+    cq = _norm(cfg, cq, w[p + "c_q_layernorm.weight"])
+    ck = _norm(cfg, ck, w[p + "c_k_layernorm.weight"])
+    band = par.head_slice(cfg.num_attention_heads, tp)
+    rkv, ckv = ((k[:, band].contiguous(), v[:, band].contiguous()) for k, v in ((rk, rv), (ck, cv)))
+    conditions = EditingConditions(rkv, ckv)
+    if layer == cfg.num_layers - 1:
+        return ProEditingPrefill(refs, caption, conditions, {})
+    rx = strict_attention(rq, torch.cat((rk, ck)), torch.cat((rv, cv))).flatten(1)
+    cx = strict_attention(cq, ck, cv).flatten(1)
+    refs = refs + _norm(cfg, par.col_linear(rx, w[p + "x_proj.weight"])) * rg
+    n = refs.shape[0]
+    ffn, routing = _editing_ffn(
+        cfg, w, layer, par.split_sequence(_norm(cfg, refs) * rms, tp), n, tp, ep
+    )
+    refs = refs + _norm(cfg, par.gather_sequence(ffn, n, tp)) * rmg
+    caption = caption + _norm(cfg, par.col_linear(cx, w[p + "c_proj.weight"])) * cg
+    n = caption.shape[0]
+    ffn = dense_ffn(
+        par.split_sequence(_norm(cfg, caption) * cms, tp),
+        w["c_mlp.linear_fc1.weight"],
+        w["c_mlp.linear_fc2.weight"],
+        n,
+        tp,
+    )
+    caption = caption + _norm(cfg, par.gather_sequence(ffn, n, tp)) * cmg
+    return ProEditingPrefill(refs, caption, conditions, _routes("refs", routing))
+
+
+def _editing_out(q: Tensor, k: Tensor, v: Tensor, w: Weights, tp: TPGroup) -> Tensor:
+    out = par.heads_to_sequence(strict_attention(q, k, v), tp).flatten(1)
+    return par.col_linear(out, w["self_attention.x_proj.weight"])
+
+
+def pro_editing_source_tp(
+    cfg: ViduS3Config,
+    w: Weights,
+    layer: int,
+    tables: Mapping[str, Tensor],
+    source: Tensor,
+    pos: EditingPositions,
+    tp: TPGroup,
+    *,
+    ep: EPGroup | None = None,
+) -> ProEditingSource:
+    """Strict source stream of one frame on this rank's tokens; K/V hold local heads."""
+    if cfg.variant != "editing-pro":
+        raise ValueError("pro_editing_source_tp needs an Editing-Pro config")
+    p = "self_attention."
+    total = pos.video.cos.shape[0]
+    ns, ng, nms, nmg = tables["x"][0].unbind(0)
+    full = par.gather_sequence(_norm(cfg, source) * ns, total, tp)
+    q, k, v = _qkv(cfg, full, w[p + "x_qkv.weight"])
+    q = _roped(cfg, q, w[p + "q_layernorm.weight"], pos.video, pos.source_segment)
+    k = _roped(cfg, k, w[p + "k_layernorm.weight"], pos.video, pos.source_segment)
+    routing = None
+    if layer < cfg.num_layers - 1:
+        source = source + _norm(cfg, _editing_out(q, k, v, w, tp)) * ng
+        ffn, routing = _editing_ffn(cfg, w, layer, _norm(cfg, source) * nms, total, tp, ep)
+        source = source + _norm(cfg, ffn) * nmg
+    return ProEditingSource(source, (k, v), _routes("source", routing))
+
+
+def pro_editing_block_tp(
+    cfg: ViduS3Config,
+    w: Weights,
+    layer: int,
+    tables: Mapping[str, Tensor],
+    target: Tensor,
+    step: int,
+    source_kv: tuple[Tensor, Tensor],
+    conditions: EditingConditions,
+    history: tuple[Sequence[Tensor], Sequence[Tensor]],
+    pos: EditingPositions,
+    tp: TPGroup,
+    *,
+    cache_sink: bool,
+    ep: EPGroup | None = None,
+) -> ProEditingOutput:
+    """Strict ``pro_editing_block`` on this rank's tokens; every K/V holds local heads."""
+    if cfg.variant != "editing-pro":
+        raise ValueError("pro_editing_block_tp needs an Editing-Pro config")
+    p = "self_attention."
+    total = pos.video.cos.shape[0]
+    xs, xg, xms, xmg = tables["x"][step].unbind(0)
+    full = par.gather_sequence(_norm(cfg, target) * xs, total, tp)
+    q, k, v = _qkv(cfg, full, w[p + "x_qkv.weight"])
+    q = _roped(cfg, q, w[p + "q_layernorm.weight"], pos.video, None)
+    normed_k = _norm(cfg, k, w[p + "k_layernorm.weight"])
+    k = apply_rotary(normed_k, pos.video, fused=True)
+    _, keys, values = editing_history_segments(history, pos.sink_chunks)
+    keys += [k, source_kv[0], conditions.reference[0], conditions.caption[0]]
+    values += [v, source_kv[1], conditions.reference[1], conditions.caption[1]]
+    target = target + _norm(cfg, _editing_out(q, torch.cat(keys), torch.cat(values), w, tp)) * xg
+    ffn, routing = _editing_ffn(cfg, w, layer, _norm(cfg, target) * xms, total, tp, ep)
+    target = target + _norm(cfg, ffn) * xmg
+    current = (k, v) if cache_sink else (normed_k, v)
+    return ProEditingOutput(target, current, _routes("target", routing))
