@@ -94,7 +94,7 @@ class Distance:
         self.max_abs = max(self.max_abs, float(diff.abs().max()))
         self.max_rel_l2 = max(self.max_rel_l2, rel)
         self.sum_rel_l2 += rel
-        self.min_equal = min(self.min_equal, float((out == ref).float().mean()))
+        self.min_equal = min(self.min_equal, int((out == ref).sum()) / out.numel())
 
     def report(self) -> dict[str, Any]:
         return {
@@ -210,13 +210,13 @@ class Audit(TorchDispatchMode):
     ALLOWED = frozenset(
         """_to_copy _local_scalar_dense _reshape_alias _unsafe_view add add_ alias allgather_
         allgather_into_tensor_coalesced_ _allgather_base_ alltoall_ alltoall_base_ arange
-        as_strided barrier broadcast_ cat clone contiguous copy_ detach div div_ embedding empty
-        empty_like empty_strided equal eq expand fill_ flatten full full_like index index_select
-        is_pinned isfinite item lift_fresh lt movedim mul mul_ narrow neg new_empty new_zeros
-        ones permute pin_memory randn random_ repeat reshape resize_ select slice split
-        split_with_sizes squeeze stack sub sub_ t tensor_split to transpose unbind unflatten
-        unsqueeze view wait zero_ zeros zeros_like _pin_memory _resize_output_ record_stream gt
-        ge le where masked_select nonzero""".split()
+        as_strided barrier broadcast_ cat clone contiguous copy_ detach detach_ div div_
+        embedding empty empty_like empty_strided equal eq expand fill_ flatten full full_like
+        index index_select is_pinned isfinite item lift_fresh lt movedim mul mul_ narrow neg
+        new_empty new_zeros numpy_T ones permute pin_memory randn random_ repeat reshape resize_
+        select slice split split_with_sizes squeeze stack sub sub_ t tensor_split to transpose
+        unbind unflatten unsqueeze view wait zero_ zeros zeros_like _pin_memory _resize_output_
+        record_stream gt ge le where masked_select nonzero""".split()
     )
 
     def __init__(self, arm: Arm) -> None:
@@ -562,17 +562,16 @@ def merge_distances(ranks: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def merge_operator_ms(ranks: list[dict[str, Any]], warmup: int) -> dict[str, float]:
-    """Median over the steady backbone calls of the slowest rank's time per family."""
-    import statistics
+    """Mean over ranks and steady backbone calls, so the families add up to the chunk time.
 
-    per_call: dict[int, dict[str, float]] = {}
-    for r in ranks:
-        for row in r["operator_ms"]:
-            if row["role"] != "backbone" or row["index"] < warmup:
-                continue
-            slot = per_call.setdefault(row["index"], {})
-            for family, value in row.items():
-                if family not in ("role", "index"):
-                    slot[family] = max(slot.get(family, 0.0), value)
-    names = sorted({f for slot in per_call.values() for f in slot})
-    return {f: statistics.median([s.get(f, 0.0) for s in per_call.values()]) for f in names}
+    (Taking the slowest rank per family does not: a rank that is late in one family makes the
+    others wait in ``comm``, and both would be counted.)
+    """
+    rows = [
+        row
+        for r in ranks
+        for row in r["operator_ms"]
+        if row["role"] == "backbone" and row["index"] >= warmup
+    ]
+    names = sorted({f for row in rows for f in row} - {"role", "index"})
+    return {f: sum(row.get(f, 0.0) for row in rows) / len(rows) for f in names}

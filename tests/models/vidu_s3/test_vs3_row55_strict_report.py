@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from benchmarks.vidu_s3 import row55_strict_gate as g
@@ -41,7 +43,15 @@ def run_report(arm="native", sec=0.30, quant="bf16", **strict):
     return r
 
 
-def build(strict_sec=0.32, bound=0.05, repeats=(True, True), native=None, shadow=None, prof=None):
+def build(
+    strict_sec=0.32,
+    bound=0.05,
+    repeats=(True, True),
+    native=None,
+    shadow=None,
+    prof=None,
+    same=True,
+):
     strict = run_report("strict", strict_sec, operator_ms={})
     return g.build_report(
         [native or run_report()] * 2,
@@ -51,6 +61,7 @@ def build(strict_sec=0.32, bound=0.05, repeats=(True, True), native=None, shadow
         [run_report(sec=0.2, quant="int8")],
         dict(zip(("native", "strict"), repeats, strict=True)),
         None,
+        {"strict = strict-shadow": same},
         bound,
     )
 
@@ -77,6 +88,7 @@ def test_missing_the_latency_bar_is_reported_and_does_not_fail_the_gate():
 def test_each_check_fails_for_its_own_reason():
     assert failing(build(repeats=(True, False))) == {"strict_repeats_bitwise"}
     assert failing(build(native=run_report(quant="int8"))) == {"both_arms_loaded_bf16"}
+    assert failing(build(same=False)) == {"timed_runs_equal_the_instrumented_runs"}
     hole = {"ranks": 4, "outside_sites": {}, "not_allowed": ["mm"]}
     assert failing(build(shadow=run_report("strict", audit=hole))) == {
         "nothing_numeric_outside_the_call_sites"
@@ -88,16 +100,46 @@ def test_each_check_fails_for_its_own_reason():
     }
 
 
+def test_ledgers_must_match_on_every_rank_and_hold_entries(tmp_path):
+    def run(name, *digests):
+        for k, d in enumerate(digests):
+            p = tmp_path / name / "private" / f"ledger-rank{k}.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps({"label": name, "entries": [{"digest": d}] if d else []}))
+        return tmp_path / name
+
+    a = run("a", "x", "y")
+    assert g.same_ledger(a, run("b", "x", "y"), 2)
+    assert not g.same_ledger(a, run("c", "x", "z"), 2)
+    assert not g.same_ledger(run("d", "", ""), run("e", "", ""), 2)
+
+
 def test_operator_split_puts_the_largest_slowdown_first():
     prof = (
         run_report("native", 0.1, operator_ms={"norm": 10.0, "mlp": 40.0}),
         run_report("strict", 0.13, operator_ms={"norm": 35.0, "mlp": 45.0}),
     )
     rows = build(prof=prof)["operator_split_ms"]
-    # 150 and 195 ms per call: 100 and 115 ms are left outside the call sites
+    # mean 150 and 195 ms per call: 100 and 115 ms are left outside the call sites
     assert [r["family"] for r in rows] == ["norm", "outside the call sites", "mlp"]
     assert [r["delta_ms"] for r in rows] == pytest.approx([25.0, 15.0, 5.0])
     assert sum(r["strict_ms"] for r in rows) == pytest.approx(195.0)
+
+
+def test_charts_are_drawn_from_the_report(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    from benchmarks.vidu_s3 import plot_row55_strict as plot
+
+    prof = (
+        run_report("native", 0.1, operator_ms={"norm": 10.0}),
+        run_report("strict", 0.13, operator_ms={"norm": 35.0}),
+    )
+    path = tmp_path / "strict_report.json"
+    path.write_text(json.dumps(build(prof=prof)))
+    out = tmp_path / "charts"
+    monkeypatch.setattr("sys.argv", ["plot", str(path), "--out", str(out)])
+    assert plot.main() == 0
+    assert {p.name for p in out.iterdir()} == {"latency.png", "operators.png"}
 
 
 def test_loose_bounds_and_single_runs_are_refused():
@@ -109,3 +151,11 @@ def test_loose_bounds_and_single_runs_are_refused():
         g.parse_args(base)
     args, cli = g.parse_args([*base, "--", "avatar", "--variant", "mini"])
     assert args.repeat == 2 and cli == ["avatar", "--variant", "mini"]
+
+
+def test_the_row_probe_names_the_side_whose_rows_depend_on_the_batch():
+    torch = pytest.importorskip("torch")
+    from benchmarks.vidu_s3.row55_gemm_rows_probe import sweep
+
+    out = sweep(lambda t: t + (len(t) < 4), lambda t: t, torch.zeros(8, 2), (1, 4, 8))
+    assert out == {"native_equals_strict": [4, 8], "native_changed": [1], "strict_changed": []}
