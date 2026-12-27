@@ -42,7 +42,7 @@ def record():
 
 
 def make_change(record, name, *index):
-    """A copy with the lowest bit of one element flipped."""
+    """A copy with the lowest bit of the indexed elements flipped."""
     field, _, slot = name.partition(".")
     value = getattr(record, field)
     tensor = (value[slot] if slot else value).clone()
@@ -73,15 +73,17 @@ def test_other_schema(record, tmp_path):
 
 
 def test_mismatch_order(record):
-    """One bit is found in every tensor but ``denoise_inds``, and the earliest is named."""
+    """A changed bit is found in every tensor, and the earliest is named, also if a record has its
+    cameras in another order."""
     changes = [(Mismatch(name, None, 1), (name, 1)) for name in INPUTS]
+    changes.append((Mismatch("denoise_inds", None, 0), ("denoise_inds", slice(None), slice(None))))
     changes += [(Mismatch("timesteps", step), ("timesteps", step)) for step in range(4)]
     for step in range(3):
         for name in ("velocity", "step_noise"):
             changes.append((Mismatch(name, step, 1), (name, 1, step)))
         changes.append((Mismatch("chains", step, 1), ("chains", 1, step + 1)))
     changes += [(Mismatch("prev_logprobs", None, i), ("prev_logprobs", i)) for i in range(2)]
-    changed = record
+    changed = replace(record, image=dict(reversed(record.image.items())))
     for mismatch, (name, *index) in reversed(changes):
         found = first_mismatch(record, make_change(record, name, *index))
         assert (found.field, found.step, found.sample) == mismatch
@@ -93,14 +95,8 @@ def test_mismatch_order(record):
 
 
 def test_wrong_step(record):
-    for step in (0, 2):
-        wrong = replace(record, denoise_inds=torch.full((2, 3), step))
-        assert first_mismatch(record, wrong) == Mismatch("denoise_inds", None, 0)
-    for name, mismatch in (
-        ("prev_values", ("prev_values", None, 1)),
-        ("timesteps", ("denoise_inds", None, 0)),
-    ):
-        assert first_mismatch(record, make_change(wrong, name, 1)) == mismatch
+    wrong = replace(record, denoise_inds=torch.full((2, 3), 2))
+    assert first_mismatch(record, wrong) == Mismatch("denoise_inds", None, 0)
     for steps in ([[3] * 3] * 2, [[-1] * 3] * 2, [[1] * 3, [2] * 3], [[0, 1, 2]] * 2):
         with pytest.raises(ValueError) as error:
             replace(record, denoise_inds=torch.tensor(steps))
@@ -190,8 +186,5 @@ def test_image_slots(record):
         replace(record, image=images)
     assert str(error.value) == f"image_mask: {list(SLOTS)}, expected {list(SLOTS[:2])}"
     masks = {slot: record.image_mask[slot] for slot in SLOTS[:2]}
-    changed = make_change(make_change(record, INPUTS[0], 1), INPUTS[1], 1)
-    turned = replace(record, image=dict(reversed(record.image.items())))
-    assert first_mismatch(turned, changed) == Mismatch(INPUTS[0], None, 1)
     fewer = replace(record, image=images, image_mask=masks)
     assert first_mismatch(record, fewer) == Mismatch("image")
