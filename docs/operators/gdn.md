@@ -172,28 +172,23 @@ one chain. Kernels: `backends/shared/triton/linear_attn/gated_delta_rule_backwar
   and an unused slot return the incoming gradient bit for bit. Chained calls
   (decode steps, temporal chunks, CP segments) therefore differentiate through
   the handoff like one long call.
-- **Checkpoint replay:** the forward is the unmodified canonical kernel, so a
-  training forward and an inference forward are the same compiled code (the
-  outputs are bit-identical). The backward starts with one state-only pass that
-  saves the FP32 state entering every `checkpoint_interval`-th token of each
-  sequence (default 32), then replays one chunk at a time from those anchors
-  with the forward's expression sequence and launch configuration (one warp,
-  32-row V tiles) and reverses through it with the state gradient in registers.
-  At the Qwen3.6 geometry (K = V = 128) the saved and replayed states are
-  bit-identical to the forward's, so the gradients do not depend on the
-  interval (asserted bitwise for 1 to 1000) or on where a call is split. For
-  other widths (tested: K = 48, V = 40) the compiler may choose another
-  reduction layout for these kernels, which moves a state by about one ulp
-  (about 1e-9 absolute in the tests); those geometries agree to FP32
-  round-off, not bit for bit. Nothing but the inputs is held between forward
-  and backward; checkpoint memory scales as `1/interval`. The state-only pass is
-  a separate kernel, not a `SAVE_CKPT` branch of the forward. During development
-  (2026-12-13, BF16 state, before #919's layout fixes) a checkpoint store inside
-  the forward kernel changed the forward's bits; that has not been re-tested
-  since. Saving during the forward would also hold the checkpoints (128 MiB per
-  layer for 2048 tokens at the Qwen3.6 geometry, interval 32) from each layer's
-  forward until its backward, and would give the training forward its own
-  compiled kernel.
+- **Checkpoint replay:** nothing but the inputs is held between forward and
+  backward. The backward first saves the state entering every
+  `checkpoint_interval`-th token of each sequence (default 32). It then takes a
+  group of these chunks, computes the state entering each of their tokens, and
+  walks the group in reverse with the state gradient in registers. Checkpoint
+  memory scales as `1/interval`.
+- **Where the states come from:** the forward's own compiled kernel, launched on
+  token ranges (`ForwardStates`). Its sequence lengths are run-time values, so a
+  range of one token runs the same machine code as a whole prompt, and the
+  states are the forward's bit for bit. The gradients therefore do not depend on
+  the interval. The tests assert this for K = V = 128 and for K = 48, V = 40,
+  with FP32 and BF16 state.
+- **Why not a second kernel with the same statements:** an earlier version had
+  one, and its bits depended on the compiler. Triton 3.8.0 sums a thread's
+  products in pairs; it fused one multiply-add per pair in the forward but not in
+  the replay, so the states differed in the last bit. Under Triton 3.7.1, at
+  K = V = 128, the two agreed for FP32 state but not always for BF16 state.
 - **Rounding:** a BF16 state bank rounds after every token in the forward; the
   backward treats that rounding (and the output cast) as the identity.
 - **No atomics:** every output element has one writer. Sums over V tiles and
@@ -201,18 +196,17 @@ one chain. Kernels: `backends/shared/triton/linear_attn/gated_delta_rule_backwar
   fixed-order loops in a second kernel; the L2-norm backward runs after that
   sum. `dA_log` and `dt_bias` are sums over all tokens of the call, taken by
   one program per head in token order.
-- **What is independent of packing:** at the Qwen3.6 geometry the input and
-  state gradients of a sequence are bitwise the same alone, packed with others,
-  and across split calls with state handoff. `dA_log`/`dt_bias` sum over the
+- **What is independent of packing:** the input and state gradients of a sequence
+  are bitwise the same alone and packed with others. With an FP32 state bank they
+  are also the same across split calls with state handoff; with a BF16 bank the
+  state gradient is rounded at each handoff. `dA_log`/`dt_bias` sum over the
   whole call, so splitting a call re-associates them (equal to FP32 round-off,
   not bit for bit).
 - **Cost:** during the backward, about `2 * (V/32) * T * HV * K * 4` bytes of
-  Q/K partials, plus the checkpoints and the replay strips (`min(checkpoint_interval,
-  longest sequence)` states per program, held for as many sequences at a time as
-  fit in 2 GiB; larger batches run in groups of sequences that reuse the buffer
-  and give the same bits). The state-only pass costs about 0.75 of a forward
-  (B200, 2048 tokens: 3.3 ms against 4.4 ms). It is a correctness baseline: the
-  backward walks every token of a sequence serially, like the forward.
+  Q/K partials, one state per chunk, and up to 2 GiB of states inside the chunks
+  (at least one chunk). Larger batches run in groups of chunks that reuse this
+  buffer and give the same bits. It is a correctness baseline: the backward walks
+  every token of a sequence serially, like the forward.
 
 Reference: a per-token FP64 PyTorch recurrence differentiated by autograd
 (`rl_engine/reference/linear_attn/fp64_autograd.py`, no shared code with the
@@ -220,7 +214,8 @@ kernels), and the Task 20 CPU reference's autograd.
 
 Results (B200, development; the unit tests, plus
 `benchmarks/operators/linear_attn/gdn_backward_check.py` for the real-weights and cost
-rows; torch 2.13, Triton 3.7.1; Hopper results reported separately):
+rows; torch 2.13 with Triton 3.7.1, and torch 2.14 with Triton 3.8.0; Hopper
+results reported separately):
 
 - **Accuracy vs FP64 autograd** (Qwen3.6 geometry, 232 tokens in 4 sequences,
   FP32): relative error (max abs error / max abs value) of `dmixed_qkv`, `da`,
@@ -230,14 +225,26 @@ rows; torch 2.13, Triton 3.7.1; Hopper results reported separately):
 - **Real weights** (Qwen3.6-35B-A3B layers 0 and 1, FP32 chain in_proj -> conv
   -> gates -> recurrence, 128 tokens in 3 sequences, both state banks):
   gradients of the hidden states, `in_proj_{qkv,a,b}`, conv weight, `A_log`,
-  `dt_bias` and both initial states agree with FP64 to at most 1.8e-6.
-- **Bitwise** (Qwen3.6 geometry): 5 repeated runs; checkpoint interval 1, 7, 32,
-  64 and 4096; a sequence packed with others versus alone; a 232-token sequence
-  split in three calls versus one (input and state gradients; `dA_log` and
-  `dt_bias` differ by at most 9e-8 relative because their token sum is
-  re-associated).
-- **Cost:** 2048 tokens in one sequence: forward 4.6 ms, forward + backward
-  28 ms, 0.8 GiB peak; 16384 tokens: 36 ms and 224 ms, 5.4 GiB (interval 32).
+  `dt_bias` and both initial states agree with FP64 to at most 1.9e-6.
+- **Bitwise** (K = V = 128 and K = 48, V = 40; FP32 and BF16 state): the
+  checkpoint interval, and a sequence packed with others versus alone. With FP32
+  state, a sequence split into several calls versus one gives the same input and
+  state gradients; `dA_log` and `dt_bias` differ by at most 9e-8 relative because
+  their token sum is re-associated.
+- **Cost** (interval 32, Triton 3.7.1), forward / forward + backward / peak:
+
+  | Sequences x tokens | Forward | Forward + backward | Peak |
+  |---|---|---|---|
+  | 1 x 2048 | 4.5 ms | 28.6 ms | 2.8 GiB |
+  | 4 x 512 | 1.3 ms | 10.6 ms | 2.9 GiB |
+  | 1 x 16384 | 35.3 ms | 222 ms | 7.4 GiB |
+  | 4 x 4096 | 9.0 ms | 77.3 ms | 7.5 GiB |
+
+  Compared with the earlier replay inside the backward kernel, taking the states
+  from the forward's kernel needs up to 2 GiB more. Forward + backward takes 0 to
+  7 % more time for one sequence, 18 % to 25 % for four, and 37 % to 42 % for 16
+  to 128 short ones. An interval of 128 is slower than 32 for several sequences
+  (4 x 4096: 105 ms).
 
 Not covered by Task 25's operator row: the gated RMSNorm and projection GEMM
 backward (Task 10 / the GEMM tasks), a chunked-scan backward matched to Task

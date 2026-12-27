@@ -99,21 +99,6 @@ def _fp64_oracle_grads(contract, args, weights):
     return torch.autograd.grad(loss, leaves), out, bank
 
 
-def _agree(x, y, geom, label):
-    """Bitwise at the Qwen3.6 geometry; FP32 round-off elsewhere.
-
-    The replay kernel recomputes states with the forward's expression sequence. At
-    K = V = 128 the compiler gives both kernels the same reduction layout, so the
-    states, and everything derived from them, are bit-identical. For other widths
-    (here K = 48 padded to 64) it may pick another layout, which moves the last bit
-    of a state by about one ulp.
-    """
-    if geom == QWEN3_6:
-        assert torch.equal(_bits(x), _bits(y)), label
-    else:
-        assert _rel(x, y) < 1e-6, (label, _rel(x, y))
-
-
 def _rel(got, ref):
     got, ref = got.detach().cpu().double(), ref.detach().cpu().double()
     return float((got - ref).abs().max() / ref.abs().max().clamp_min(1e-30))
@@ -175,16 +160,17 @@ def test_bf16_state_is_straight_through():
         assert _rel(g.float(), r) < 0.15, (name, _rel(g.float(), r))
 
 
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("geom", [QWEN3_6, SMALL])
-def test_checkpoint_interval_does_not_change_a_bit(geom):
-    contract, args, weights = _case([23, 1, 40], geom=geom)
+def test_checkpoint_interval_does_not_change_a_bit(geom, state_dtype):
+    contract, args, weights = _case([23, 1, 40], geom=geom, state_dtype=state_dtype)
     base, out0, bank0 = _kernel_grads(contract, args, weights, 32)
     for interval in (1, 3, 8, 64, 1000):
         got, out, bank = _kernel_grads(contract, args, weights, interval)
         assert torch.equal(_bits(out), _bits(out0))
         assert torch.equal(_bits(bank), _bits(bank0))
         for name, g, r in zip(NAMES, got, base, strict=True):
-            _agree(g, r, geom, (interval, name))
+            assert torch.equal(_bits(g), _bits(r)), (interval, name)
 
 
 def test_training_forward_is_the_inference_forward():
@@ -199,57 +185,31 @@ def test_training_forward_is_the_inference_forward():
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_checkpoint_pass_reproduces_the_forward_states(state_dtype):
-    """Every saved anchor equals the final state of the forward run on that prefix."""
-    # imported here: the module imports Triton, which CPU-only CI runners do not have
-    from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule_backward import (
-        launch_state_checkpoints,
-    )
+@pytest.mark.parametrize("geom", [QWEN3_6, SMALL])
+def test_backward_states_are_the_forward_states(monkeypatch, geom, state_dtype):
+    """Every state the backward reads equals the forward's final state on that prefix."""
+    from rl_engine.backends.shared.triton.linear_attn import gated_delta_rule_backward as bwd
 
-    contract, args, _ = _case([21, 6], state_dtype=state_dtype)
-    qkv, a, b, A_log, dt_bias, state, slots, cu = args
-    interval = 4
-    cu_dev = torch.tensor(cu.tolist(), dtype=torch.int64, device=DEV)
-    ckpt, starts, final = launch_state_checkpoints(
-        qkv,
-        a,
-        b,
-        A_log,
-        dt_bias,
-        state,
-        slots,
-        cu_dev,
-        tuple(cu.tolist()),
-        num_k_heads=contract.num_k_heads,
-        use_qk_l2norm=True,
-        interval=interval,
+    lengths, banks = [21, 1, 6], []
+    contract, args, weights = _case(lengths, geom=geom, state_dtype=state_dtype)
+    make = bwd.ForwardStates.bank
+    monkeypatch.setattr(
+        bwd.ForwardStates, "bank", lambda self, n: banks.append(make(self, n)) or banks[-1]
     )
-    with torch.no_grad():
-        _, bank = gated_delta_rule_recurrent(*args, contract=contract)
-    assert torch.equal(_bits(final), _bits(bank))
+    _kernel_grads(contract, args, weights, 4)
+    qkv, a, b, A_log, dt_bias, state, slots, cu = args
+    pre = banks[-1]
+    assert pre.shape[0] == sum(lengths) + 1
     for seq, (lo, hi) in enumerate(zip(cu.tolist(), cu.tolist()[1:], strict=False)):
-        for j in range(-(-(hi - lo) // interval)):
-            n = j * interval
-            slot = int(slots[seq])
-            if n == 0:
-                expect = state[slot]
-            else:
-                sl = slice(lo, lo + n)
-                with torch.no_grad():
-                    _, prefix = gated_delta_rule_recurrent(
-                        qkv[sl],
-                        a[sl],
-                        b[sl],
-                        A_log,
-                        dt_bias,
-                        state,
-                        slots[seq : seq + 1],
-                        torch.tensor([0, n]),
-                        contract=contract,
-                    )
-                expect = prefix[slot]
-            got = ckpt[int(starts[seq]) + j]
-            assert torch.equal(_bits(got), _bits(expect.float())), (seq, j)
+        slot = int(slots[seq])
+        assert torch.equal(_bits(pre[lo]), _bits(state[slot]))
+        for t in range(lo + 1, hi):
+            with torch.no_grad():
+                _, prefix = gated_delta_rule_recurrent(
+                    qkv[lo:t], a[lo:t], b[lo:t], A_log, dt_bias, state, slots[seq : seq + 1],
+                    torch.tensor([0, t - lo]), contract=contract,
+                )  # fmt: skip
+            assert torch.equal(_bits(pre[t]), _bits(prefix[slot])), (seq, t)
 
 
 def test_run_to_run_bit_equality():
@@ -261,9 +221,11 @@ def test_run_to_run_bit_equality():
             assert torch.equal(_bits(g), _bits(r)), name
 
 
-def test_sequence_gradients_do_not_depend_on_packing():
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("geom", [QWEN3_6, SMALL])
+def test_sequence_gradients_do_not_depend_on_packing(geom, state_dtype):
     """A sequence's input and state gradients are the same alone or packed with others."""
-    contract, args, weights = _case([14, 9, 21])
+    contract, args, weights = _case([14, 9, 21], geom=geom, state_dtype=state_dtype)
     packed, _, _ = _kernel_grads(contract, args, weights, 4)
     qkv, a, b, A_log, dt_bias, state, slots, cu = args
     w_out, w_state = weights
@@ -313,7 +275,7 @@ def test_split_calls_with_state_handoff_reproduce_the_unsplit_gradients(splits, 
     assert torch.equal(_bits(out), _bits(out_whole))
     assert torch.equal(_bits(bank.detach()), _bits(bank_whole))
     for name, i in (("dqkv", 0), ("da", 1), ("db", 2), ("dstate", 5)):
-        _agree(split[i], whole[i], geom, (splits, name))
+        assert torch.equal(_bits(split[i]), _bits(whole[i])), name
     # Parameter gradients sum over tokens in a different association: FP32 round-off only.
     for i in (3, 4):
         assert _rel(split[i], whole[i]) < 1e-5
@@ -576,7 +538,7 @@ def test_a_loss_on_one_output_is_enough():
         only = [w if i == used else torch.zeros_like(w) for i, w in enumerate(weights)]
         both, _, _ = _kernel_grads(contract, args, only)
         for name, g, w in zip(NAMES, one, both, strict=True):
-            _agree(g, w, SMALL, name)
+            assert torch.equal(_bits(g), _bits(w)), name
 
     a, b = (args[i].clone().requires_grad_(True) for i in (1, 2))
     gate, beta = gdn_gates(a, b, args[3], args[4])
@@ -664,14 +626,13 @@ def test_layout_of_the_incoming_gradients_does_not_change_a_bit():
 def test_replay_scratch_is_bounded_and_the_grouping_does_not_change_a_bit(monkeypatch):
     from rl_engine.backends.shared.triton.linear_attn import gated_delta_rule_backward as bwd
 
-    # 2,048 sequences of 32+ tokens at the Qwen3.6 geometry: 128 GiB if held at once.
-    group = bwd.replay_sequences_per_launch(2048, 32, 4, 32, 32, 128)
-    assert 1 <= group < 2048
-    assert group * 4 * 32 * 32 * 32 * 128 * 4 <= bwd.REPLAY_BUDGET_BYTES
+    state = 32 * 128 * 128 * 4  # Qwen3.6, FP32
+    assert bwd.replay_chunks_per_launch(32, state) * 32 * state <= bwd.REPLAY_BUDGET_BYTES
+    assert bwd.replay_chunks_per_launch(1 << 20, state) == 1
 
     contract, args, weights = _case([40, 3, 17, 1, 33])
     want, _, _ = _kernel_grads(contract, args, weights, 8)
-    for budget in (1, 2 << 20):  # one sequence per launch, then two or three
+    for budget in (1, 70 << 20):  # one chunk of 8 tokens at a time, then four
         monkeypatch.setattr(bwd, "REPLAY_BUDGET_BYTES", budget)
         got, _, _ = _kernel_grads(contract, args, weights, 8)
         for name, g, w in zip(NAMES, got, want, strict=True):

@@ -23,11 +23,10 @@ state after token ``t``) held in registers::
     dk   -= sum_V(du * hd)         dhd   = dh - outer(du, k)
     dg    = sum_VK(dhd * hd)       dh    = dhd * exp(g)         (gradient of the previous state)
 
-Checkpoint replay (design, bitwise guarantees and memory: ``docs/operators/gdn.md``):
-``_state_checkpoint_kernel`` saves the state entering every ``checkpoint_interval``-th
-token, and the backward replays one chunk at a time from those anchors through
-``_replay_token``, the forward's update statements, keeping the chunk's pre-token states in
-a per-program scratch strip. A BF16 state bank rounds after every token in the forward; the
+Checkpoint replay (design, bitwise guarantees and memory: ``docs/operators/gdn.md``): the
+backward needs the state entering every token. :class:`ForwardStates` gets them from the
+forward's own compiled kernel, first one per ``checkpoint_interval`` tokens, then all states of
+as many chunks as fit the budget. A BF16 state bank rounds after every token in the forward; the
 backward treats that rounding as the identity (straight-through), as the contract requires.
 
 Reduction schedule (all fixed by constexprs, never by the batch):
@@ -49,14 +48,15 @@ sequences are packed or where the call is split. The parameter gradients
 call re-associates them (equal to FP32 round-off, not bit for bit).
 
 Scratch memory (during the backward only): ``2 * (V/32) * T * HV * K * 4`` bytes of Q/K
-partials, plus one FP32 state per ``C`` tokens per ``(sequence, head)``, plus the replay
-strips: ``C`` states per program, for as many sequences at a time as fit in
-``REPLAY_BUDGET_BYTES`` (the programs of a sequence never read another's strip, so the
-sequences are launched in groups that reuse one buffer; the bits do not depend on the
-grouping). Between forward and backward only the inputs are held.
+partials, one state per chunk, one FP32 state gradient per sequence, and at most
+``REPLAY_BUDGET_BYTES`` of states inside the chunks (or one chunk, if that is larger). Larger
+batches run in groups of chunks, from the ends of the sequences to their starts; the bits do not
+depend on the grouping. Between forward and backward only the inputs are held.
 """
 
 from __future__ import annotations
+
+from itertools import accumulate
 
 import torch
 import triton
@@ -66,6 +66,8 @@ from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule import (
     BLOCK_V,
     NUM_STAGES,
     NUM_WARPS,
+    launch_gated_delta_rule_recurrent,
+    run_recurrent_kernel,
 )
 from rl_engine.backends.shared.triton.linear_attn.gdn_gates import (
     L2NORM_EPS,
@@ -75,29 +77,120 @@ from rl_engine.backends.shared.triton.linear_attn.gdn_gates import (
 )
 
 GATE_BLOCK_T = 128
-#: Upper bound on the replay strips; more sequences than fit are launched in groups.
+#: Upper bound on the states held at once; more chunks than fit run in groups.
 REPLAY_BUDGET_BYTES = 2 << 30
-#: Longer than any sequence, and small enough for the kernels' integer arithmetic.
-_MAX_INTERVAL = 2**30
 #: ``n**3`` overflows FP32 near ``n = 7e12``; above this the norm is never cubed.
 _CUBE_SAFE_NORM = 1e12
 
 
-def replay_sequences_per_launch(
-    sequences: int, hv: int, n_v: int, strip_len: int, block_v: int, block_k: int
-) -> int:
-    """Sequences whose replay strips (``n_v * hv`` programs each) fit the budget; at least 1."""
-    per_sequence = n_v * hv * strip_len * block_v * block_k * 4
-    return max(1, min(sequences, REPLAY_BUDGET_BYTES // max(1, per_sequence)))
+def replay_chunks_per_launch(interval: int, bytes_per_state: int) -> int:
+    """Chunks of ``interval`` tokens whose states fit the budget; at least 1."""
+    return max(1, REPLAY_BUDGET_BYTES // max(1, bytes_per_state * interval))
 
 
-def checkpoint_layout(boundaries: tuple[int, ...], interval: int) -> tuple[list[int], int]:
-    """Per-sequence offsets (in checkpoints) and the total checkpoint count."""
-    starts, total = [], 0
-    for lo, hi in zip(boundaries, boundaries[1:], strict=False):
-        starts.append(total)
-        total += -(-(hi - lo) // interval)
-    return starts, total
+def chunk_layout(boundaries: tuple[int, ...], interval: int) -> list[tuple[int, int, int]]:
+    """``(sequence, first token, end)`` of every chunk, in packed token order."""
+    return [
+        (seq, t, min(t + interval, hi))
+        for seq, (lo, hi) in enumerate(zip(boundaries, boundaries[1:], strict=False))
+        for t in range(lo, hi, interval)
+    ]
+
+
+class ForwardStates:
+    """The states inside a sequence, produced by the forward's own compiled kernel.
+
+    A second kernel with the same statements is not enough: the compiler may fuse a
+    multiply-add in one kernel and not in the other, which moves the last bit. Here the
+    canonical kernel itself runs on token ranges. Its lengths are run-time values, so this is
+    the code the forward ran, and the states are the forward's for every Triton version,
+    dtype and geometry.
+    """
+
+    def __init__(self, mixed_qkv, a, b, A_log, dt_bias, indices, state, **launch):
+        self.tokens, self.A_log, self.dt_bias = (mixed_qkv, a, b), A_log, dt_bias
+        self.index_dtype, self.state, self.launch = indices.dtype, state, launch
+
+    def bank(self, states: int) -> torch.Tensor:
+        """Room for ``states`` states and the one after the last."""
+        return torch.empty(
+            (states + 1, *self.state.shape[1:]), device=self.state.device, dtype=self.state.dtype
+        )
+
+    def advance(self, bank: torch.Tensor, rounds: list[list[tuple[int, int, int]]]) -> None:
+        """Run each round's ``(slot, lo, hi)`` at once: ``bank[slot + 1]`` = ``bank[slot]`` after
+        tokens ``[lo, hi)``.
+
+        The kernel wants its sequences packed, so the tokens are gathered in launch order first.
+        """
+        rounds = [r for r in rounds if r]
+        if not rounds:
+            return
+        device = bank.device
+        rows: list[int] = []
+        cus: list[int] = []
+        slots: list[int] = []
+        launches: list[tuple[int, int, int]] = []
+        for spans in rounds:
+            launches.append((len(cus), len(slots), len(spans)))
+            cus.append(len(rows))
+            for slot, lo, hi in spans:
+                rows.extend(range(lo, hi))
+                cus.append(len(rows))
+                slots.append(slot)
+            # Triton specializes on pointer alignment: every launch starts at 16 bytes.
+            cus.extend([0] * (-len(cus) % 4))
+            slots.extend([0] * (-len(slots) % 4))
+        gather = torch.tensor(rows).to(device)
+        cu_seqlens = torch.tensor(cus, dtype=torch.int64).to(device)
+        indices = torch.tensor(slots, dtype=self.index_dtype).to(device)
+        qkv, a, b = (t.index_select(0, gather) for t in self.tokens)
+        _, hv, v_dim, _ = self.state.shape
+        out = torch.empty((len(rows), hv, v_dim), device=device, dtype=qkv.dtype)  # not used
+        target = bank[1:]
+        aligned = target.data_ptr() % 16 == 0
+        if not aligned:
+            target = torch.empty_like(bank)
+        for cu, first, n in launches:
+            slot = indices[first : first + n]
+            run_recurrent_kernel(
+                qkv,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                bank,
+                target,
+                out,
+                cu_seqlens[cu : cu + n + 1],
+                slot,
+                **self.launch,
+            )
+            if not aligned:
+                bank[slot.long() + 1] = target[slot.long()]
+
+
+def launch_state_checkpoints(
+    states: ForwardStates,
+    indices: torch.Tensor,
+    boundaries: tuple[int, ...],
+    interval: int,
+) -> torch.Tensor:
+    """The state entering each chunk of :func:`chunk_layout`, in that order."""
+    chunks = chunk_layout(boundaries, interval)
+    ckpt = states.bank(len(chunks))
+    first = [i for i, (seq, lo, _) in enumerate(chunks) if lo == boundaries[seq]]
+    sequences = torch.tensor([chunks[i][0] for i in first], device=ckpt.device)
+    ckpt[torch.tensor(first, device=ckpt.device)] = states.state[indices[sequences].long()]
+    # Round ``c`` runs chunk ``c`` of every sequence that has a chunk after it.
+    rounds: list[list[tuple[int, int, int]]] = []
+    for i, (seq, lo, hi) in enumerate(chunks[:-1]):
+        if chunks[i + 1][0] == seq:
+            c = (lo - boundaries[seq]) // interval
+            rounds.extend([] for _ in range(c + 1 - len(rounds)))
+            rounds[c].append((i, lo, hi))
+    states.advance(ckpt, rounds)
+    return ckpt
 
 
 @triton.jit
@@ -112,196 +205,6 @@ def _l2norm_vjp(grad, val, n, CUBE_SAFE_NORM: tl.constexpr):
 
 
 @triton.jit
-def _replay_token(
-    b_h,
-    mixed_qkv,
-    a,
-    b,
-    t,
-    i_hv,
-    A_log_val,
-    dt_bias_val,
-    k_off,
-    v_off,
-    mask_k,
-    mask_v,
-    stride_qkv_tok,
-    stride_a_tok,
-    stride_b_tok,
-    USE_QK_L2NORM: tl.constexpr,
-    ROUND_STATE: tl.constexpr,
-    ROUND_DTYPE: tl.constexpr,
-    SOFTPLUS_THRESHOLD: tl.constexpr,
-    EPS: tl.constexpr,
-):
-    """The state after token ``t``: the forward kernel's update statements, in its order.
-
-    The checkpoint pass and the backward's chunk replay both call this, so the two cannot
-    drift apart. Both are checked bitwise against the forward kernel's states at the Qwen3.6
-    geometry (K = V = 128); other widths may differ by about one ulp (``docs/operators/gdn.md``).
-    """
-    row = mixed_qkv + t * stride_qkv_tok
-    b_k = tl.load(row + k_off, mask=mask_k, other=0).to(tl.float32)
-    b_v = tl.load(row + v_off, mask=mask_v, other=0).to(tl.float32)
-    if USE_QK_L2NORM:
-        b_k = gdn_l2_normalize(b_k, EPS)
-    a_val = tl.load(a + t * stride_a_tok + i_hv).to(tl.float32)
-    b_val = tl.load(b + t * stride_b_tok + i_hv).to(tl.float32)
-    g_val, beta_val = gdn_gate_values(a_val, b_val, A_log_val, dt_bias_val, SOFTPLUS_THRESHOLD)
-    b_h *= tl.exp(g_val)
-    b_v -= tl.sum(b_h * b_k[None, :], 1)
-    b_v *= beta_val
-    b_h += b_v[:, None] * b_k[None, :]
-    if ROUND_STATE:
-        b_h = b_h.to(ROUND_DTYPE).to(tl.float32)
-    return b_h
-
-
-@triton.jit
-def _state_checkpoint_kernel(
-    mixed_qkv,
-    a,
-    b,
-    A_log,
-    dt_bias,
-    state_in,
-    final,
-    ckpt,
-    cu_seqlens,
-    indices,
-    ckpt_start,
-    stride_qkv_tok,
-    stride_a_tok,
-    stride_b_tok,
-    stride_state_block,
-    H: tl.constexpr,
-    HV: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    BK: tl.constexpr,
-    BV: tl.constexpr,
-    C: tl.constexpr,
-    USE_QK_L2NORM: tl.constexpr,
-    ROUND_STATE: tl.constexpr,
-    ROUND_DTYPE: tl.constexpr,
-    SOFTPLUS_THRESHOLD: tl.constexpr,
-    EPS: tl.constexpr,
-):
-    """Save the state entering every ``C``-th token (see ``docs/operators/gdn.md``)."""
-    # (sequence, head) on grid x: CUDA caps y at 65,535 (2,048 sequences x 32 heads).
-    i_nh, i_v = tl.program_id(0), tl.program_id(1)
-    i_n, i_hv = i_nh // HV, i_nh % HV
-    o_k = tl.arange(0, BK)
-    o_v = i_v * BV + tl.arange(0, BV)
-    mask_k = o_k < K
-    mask_v = o_v < V
-    mask_h = mask_v[:, None] & mask_k[None, :]
-    bos = tl.load(cu_seqlens + i_n).to(tl.int64)
-    eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-    slot = tl.load(indices + i_n).to(tl.int64)
-    cp0 = tl.load(ckpt_start + i_n).to(tl.int64)
-    tile = slot * stride_state_block + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-    b_h = tl.load(state_in + tile, mask=mask_h, other=0).to(tl.float32)
-    A_log_val = tl.load(A_log + i_hv).to(tl.float32)
-    dt_bias_val = tl.load(dt_bias + i_hv).to(tl.float32)
-    i_h = i_hv // (HV // H)
-    k_off = H * K + i_h * K + o_k
-    v_off = 2 * H * K + i_hv * V + o_v
-    for t in range(bos, eos):
-        if (t - bos) % C == 0:
-            loc = ((cp0 + (t - bos) // C) * HV + i_hv) * V * K
-            tl.store(ckpt + loc + o_v[:, None] * K + o_k[None, :], b_h, mask=mask_h)
-        b_h = _replay_token(
-            b_h,
-            mixed_qkv,
-            a,
-            b,
-            t,
-            i_hv,
-            A_log_val,
-            dt_bias_val,
-            k_off,
-            v_off,
-            mask_k,
-            mask_v,
-            stride_qkv_tok,
-            stride_a_tok,
-            stride_b_tok,
-            USE_QK_L2NORM,
-            ROUND_STATE,
-            ROUND_DTYPE,
-            SOFTPLUS_THRESHOLD,
-            EPS,
-        )
-    tl.store(final + tile, b_h.to(final.dtype.element_ty), mask=mask_h)
-
-
-def launch_state_checkpoints(
-    mixed_qkv: torch.Tensor,
-    a: torch.Tensor,
-    b: torch.Tensor,
-    A_log: torch.Tensor,
-    dt_bias: torch.Tensor,
-    state: torch.Tensor,
-    indices: torch.Tensor,
-    cu_seqlens_device: torch.Tensor,
-    boundaries: tuple[int, ...],
-    *,
-    num_k_heads: int,
-    use_qk_l2norm: bool,
-    interval: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``(ckpt [N, HV, V, K] FP32, ckpt_start [B], final state bank)``.
-
-    ``ckpt[ckpt_start[seq] + j]`` is sequence ``seq``'s state entering its token
-    ``j * interval``. The returned bank equals the forward's new bank.
-    """
-    interval = min(interval, _MAX_INTERVAL)
-    starts, total = checkpoint_layout(boundaries, interval)
-    _, hv, v_dim, k_dim = state.shape
-    device = state.device
-    ckpt = torch.empty((total, hv, v_dim, k_dim), device=device, dtype=torch.float32)
-    ckpt_start = torch.tensor(starts, dtype=torch.int64).to(device)
-    state = state.contiguous()
-    final = state.clone()
-    sequences = indices.shape[0]
-    if sequences and hv and total:
-        block_v = min(triton.next_power_of_2(v_dim), BLOCK_V)
-        _state_checkpoint_kernel[(sequences * hv, triton.cdiv(v_dim, block_v))](
-            mixed_qkv,
-            a,
-            b,
-            A_log,
-            dt_bias,
-            state,
-            final,
-            ckpt,
-            cu_seqlens_device,
-            indices,
-            ckpt_start,
-            mixed_qkv.stride(0),
-            a.stride(0),
-            b.stride(0),
-            state.stride(0),
-            H=num_k_heads,
-            HV=hv,
-            K=k_dim,
-            V=v_dim,
-            BK=triton.next_power_of_2(k_dim),
-            BV=block_v,
-            C=interval,
-            USE_QK_L2NORM=bool(use_qk_l2norm),
-            ROUND_STATE=state.dtype != torch.float32,
-            ROUND_DTYPE=_TL_DTYPES[state.dtype],
-            SOFTPLUS_THRESHOLD=SOFTPLUS_THRESHOLD,
-            EPS=L2NORM_EPS,
-            num_warps=NUM_WARPS,
-            num_stages=NUM_STAGES,
-        )
-    return ckpt, ckpt_start, final
-
-
-@triton.jit
 def _gated_delta_rule_backward_kernel(
     mixed_qkv,
     a,
@@ -309,25 +212,19 @@ def _gated_delta_rule_backward_kernel(
     A_log,
     dt_bias,
     dout,
-    dstate_new,
-    ckpt,
-    replay,
-    cu_seqlens,
-    indices,
-    ckpt_start,
+    dh_bank,
+    pre,
+    windows,
     dqkv,
     dq_part,
     dk_part,
     dg_part,
     dbeta_part,
-    dstate_in,
     scale,
-    seq0,
     tokens,
     stride_qkv_tok,
     stride_a_tok,
     stride_b_tok,
-    stride_state_block,
     stride_dqkv_tok,
     H: tl.constexpr,
     HV: tl.constexpr,
@@ -335,20 +232,14 @@ def _gated_delta_rule_backward_kernel(
     V: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NV: tl.constexpr,
-    C: tl.constexpr,
-    SL: tl.constexpr,
     USE_QK_L2NORM: tl.constexpr,
-    ROUND_STATE: tl.constexpr,
-    ROUND_DTYPE: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     EPS: tl.constexpr,
 ):
     # (sequence, head) on grid x: CUDA caps y at 65,535 (2,048 sequences x 32 heads).
     i_nh, i_v = tl.program_id(0), tl.program_id(1)
-    i_n, i_hv = seq0 + i_nh // HV, i_nh % HV  # ``seq0``: first sequence of this launch
+    i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
-    prog = i_nh * NV + i_v  # the strip index is local to the launch
 
     o_k = tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -356,12 +247,13 @@ def _gated_delta_rule_backward_kernel(
     mask_v = o_v < V
     mask_h = mask_v[:, None] & mask_k[None, :]
 
-    bos = tl.load(cu_seqlens + i_n).to(tl.int64)
-    eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-    slot = tl.load(indices + i_n).to(tl.int64)
-    cp0 = tl.load(ckpt_start + i_n).to(tl.int64)
-    tile = slot * stride_state_block + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-    strip = replay + prog.to(tl.int64) * SL * BV * BK
+    # This launch's part of the sequence: its tokens [lo, hi) and where ``pre`` holds state lo.
+    seq = tl.load(windows + 4 * i_n)
+    lo = tl.load(windows + 4 * i_n + 1)
+    hi = tl.load(windows + 4 * i_n + 2)
+    slot = tl.load(windows + 4 * i_n + 3)
+    tile = i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+    p_dh = dh_bank + seq * HV * V * K + tile
 
     A_log_val = tl.load(A_log + i_hv).to(tl.float32)
     dt_bias_val = tl.load(dt_bias + i_hv).to(tl.float32)
@@ -369,91 +261,50 @@ def _gated_delta_rule_backward_kernel(
     k_off = H * K + i_h * K + o_k
     v_off = 2 * H * K + i_hv * V + o_v
 
-    dh = tl.load(dstate_new + tile, mask=mask_h, other=0).to(tl.float32)
-    length = eos - bos
-    n_chunks = (length + C - 1) // C
-    for ci in range(0, n_chunks):
-        c = n_chunks - 1 - ci
-        t0 = bos + c * C
-        n = tl.minimum(length - c * C, C)
+    dh = tl.load(p_dh, mask=mask_h, other=0)
+    for j in range(0, hi - lo):
+        t = hi - 1 - j
+        h_prev = tl.load(pre + (slot + t - lo) * HV * V * K + tile, mask=mask_h, other=0)
+        h_prev = h_prev.to(tl.float32)
+        row = mixed_qkv + t * stride_qkv_tok
+        b_q = tl.load(row + q_off, mask=mask_k, other=0).to(tl.float32)
+        b_k = tl.load(row + k_off, mask=mask_k, other=0).to(tl.float32)
+        b_v = tl.load(row + v_off, mask=mask_v, other=0).to(tl.float32)
+        if USE_QK_L2NORM:
+            b_q = gdn_l2_normalize(b_q, EPS)
+            b_k = gdn_l2_normalize(b_k, EPS)
+        b_q = b_q * scale
+        a_val = tl.load(a + t * stride_a_tok + i_hv).to(tl.float32)
+        b_val = tl.load(b + t * stride_b_tok + i_hv).to(tl.float32)
+        g_val, beta_val = gdn_gate_values(a_val, b_val, A_log_val, dt_bias_val, SOFTPLUS_THRESHOLD)
+        decay = tl.exp(g_val)
+        hd = h_prev * decay
+        u = b_v - tl.sum(hd * b_k[None, :], 1)
+        w = u * beta_val
+        h_new = hd + w[:, None] * b_k[None, :]
 
-        # Replay the chunk forward from its checkpoint, keeping each pre-token state.
-        loc = ((cp0 + c) * HV + i_hv) * V * K + o_v[:, None] * K + o_k[None, :]
-        b_h = tl.load(ckpt + loc, mask=mask_h, other=0)
-        for j in range(0, n):
-            t = t0 + j
-            tl.store(strip + (j * BV + tl.arange(0, BV))[:, None] * BK + o_k[None, :], b_h)
-            b_h = _replay_token(
-                b_h,
-                mixed_qkv,
-                a,
-                b,
-                t,
-                i_hv,
-                A_log_val,
-                dt_bias_val,
-                k_off,
-                v_off,
-                mask_k,
-                mask_v,
-                stride_qkv_tok,
-                stride_a_tok,
-                stride_b_tok,
-                USE_QK_L2NORM,
-                ROUND_STATE,
-                ROUND_DTYPE,
-                SOFTPLUS_THRESHOLD,
-                EPS,
-            )
-        tl.debug_barrier()
+        do = tl.load(dout + (t * HV + i_hv) * V + o_v, mask=mask_v, other=0).to(tl.float32)
+        dh += do[:, None] * b_q[None, :]
+        dq_s = tl.sum(do[:, None] * h_new, 0)
+        dw = tl.sum(dh * b_k[None, :], 1)
+        dk = tl.sum(w[:, None] * dh, 0)
+        du = dw * beta_val
+        dbeta = tl.sum(dw * u, 0)
+        dk -= tl.sum(du[:, None] * hd, 0)
+        dhd = dh - du[:, None] * b_k[None, :]
+        dg = tl.sum(tl.sum(dhd * hd, 1), 0)
+        dh = dhd * decay
 
-        # Reverse through the chunk.
-        for jj in range(0, n):
-            j = n - 1 - jj
-            t = t0 + j
-            h_prev = tl.load(strip + (j * BV + tl.arange(0, BV))[:, None] * BK + o_k[None, :])
-            row = mixed_qkv + t * stride_qkv_tok
-            b_q = tl.load(row + q_off, mask=mask_k, other=0).to(tl.float32)
-            b_k = tl.load(row + k_off, mask=mask_k, other=0).to(tl.float32)
-            b_v = tl.load(row + v_off, mask=mask_v, other=0).to(tl.float32)
-            if USE_QK_L2NORM:
-                b_q = gdn_l2_normalize(b_q, EPS)
-                b_k = gdn_l2_normalize(b_k, EPS)
-            b_q = b_q * scale
-            a_val = tl.load(a + t * stride_a_tok + i_hv).to(tl.float32)
-            b_val = tl.load(b + t * stride_b_tok + i_hv).to(tl.float32)
-            g_val, beta_val = gdn_gate_values(
-                a_val, b_val, A_log_val, dt_bias_val, SOFTPLUS_THRESHOLD
-            )
-            decay = tl.exp(g_val)
-            hd = h_prev * decay
-            u = b_v - tl.sum(hd * b_k[None, :], 1)
-            w = u * beta_val
-            h_new = hd + w[:, None] * b_k[None, :]
+        part = ((i_v * tokens + t) * HV + i_hv) * K + o_k
+        tl.store(dq_part + part, dq_s, mask=mask_k)
+        tl.store(dk_part + part, dk, mask=mask_k)
+        gate = (i_v * tokens + t) * HV + i_hv
+        tl.store(dg_part + gate, dg)
+        tl.store(dbeta_part + gate, dbeta)
+        p_dv = dqkv + t * stride_dqkv_tok + v_off
+        tl.store(p_dv, du.to(p_dv.dtype.element_ty), mask=mask_v)
 
-            do = tl.load(dout + (t * HV + i_hv) * V + o_v, mask=mask_v, other=0).to(tl.float32)
-            dh += do[:, None] * b_q[None, :]
-            dq_s = tl.sum(do[:, None] * h_new, 0)
-            dw = tl.sum(dh * b_k[None, :], 1)
-            dk = tl.sum(w[:, None] * dh, 0)
-            du = dw * beta_val
-            dbeta = tl.sum(dw * u, 0)
-            dk -= tl.sum(du[:, None] * hd, 0)
-            dhd = dh - du[:, None] * b_k[None, :]
-            dg = tl.sum(tl.sum(dhd * hd, 1), 0)
-            dh = dhd * decay
-
-            part = ((i_v * tokens + t) * HV + i_hv) * K + o_k
-            tl.store(dq_part + part, dq_s, mask=mask_k)
-            tl.store(dk_part + part, dk, mask=mask_k)
-            gate = (i_v * tokens + t) * HV + i_hv
-            tl.store(dg_part + gate, dg)
-            tl.store(dbeta_part + gate, dbeta)
-            p_dv = dqkv + t * stride_dqkv_tok + v_off
-            tl.store(p_dv, du.to(p_dv.dtype.element_ty), mask=mask_v)
-        tl.debug_barrier()
-
-    tl.store(dstate_in + tile, dh.to(dstate_in.dtype.element_ty), mask=mask_h)
+    tl.store(p_dh, dh, mask=mask_h)
 
 
 @triton.jit
@@ -674,17 +525,14 @@ def launch_gated_delta_rule_backward(
     dt_bias: torch.Tensor,
     dout: torch.Tensor,
     dstate_new: torch.Tensor,
-    ckpt: torch.Tensor,
-    ckpt_start: torch.Tensor,
+    states: ForwardStates,
     indices: torch.Tensor,
-    cu_seqlens_device: torch.Tensor,
+    boundaries: tuple[int, ...],
     *,
-    state_dtype: torch.dtype,
     num_k_heads: int,
     scale: float,
     use_qk_l2norm: bool,
     checkpoint_interval: int,
-    max_seq_len: int,
 ) -> tuple[torch.Tensor, ...]:
     """``(dmixed_qkv, da, db, dA_log, ddt_bias, dstate_bank)`` on validated inputs.
 
@@ -692,13 +540,12 @@ def launch_gated_delta_rule_backward(
     ``indices`` are replaced by the gradient of each sequence's initial state,
     every other slot passes through (the forward copied them unchanged).
     """
-    checkpoint_interval = min(checkpoint_interval, _MAX_INTERVAL)
     tokens, width = mixed_qkv.shape
     hv, v_dim, k_dim = dstate_new.shape[1:]
     sequences = indices.shape[0]
     device = mixed_qkv.device
     dqkv = torch.zeros((tokens, width), device=device, dtype=mixed_qkv.dtype)
-    dstate = dstate_new.to(state_dtype, copy=True).contiguous()
+    dstate = dstate_new.to(states.state.dtype, copy=True).contiguous()
     block_k = triton.next_power_of_2(k_dim)
     block_v = min(triton.next_power_of_2(v_dim), BLOCK_V)
     n_v = triton.cdiv(v_dim, block_v)
@@ -707,41 +554,60 @@ def launch_gated_delta_rule_backward(
     if sequences and hv and tokens:
         dq_part = torch.empty((n_v, tokens, hv, k_dim), device=device, dtype=torch.float32)
         dk_part = torch.empty_like(dq_part)
-        strip_len = max(1, min(checkpoint_interval, max_seq_len))
-        group = replay_sequences_per_launch(sequences, hv, n_v, strip_len, block_v, block_k)
-        replay = torch.empty(
-            (n_v * group * hv, strip_len, block_v, block_k),
-            device=device,
-            dtype=torch.float32,
-        )
-        dstate_c = dstate_new.contiguous()
-        for seq0 in range(0, sequences, group):
-            _gated_delta_rule_backward_kernel[(min(group, sequences - seq0) * hv, n_v)](
+        longest = max(hi - lo for lo, hi in zip(boundaries, boundaries[1:], strict=False))
+        interval = min(checkpoint_interval, longest)
+        chunks = chunk_layout(boundaries, interval)
+        ckpt = launch_state_checkpoints(states, indices, boundaries, interval)
+        # The state gradient walks from group to group in FP32.
+        dh_bank = dstate_new.index_select(0, indices.long()).float().contiguous()
+        bytes_per_state = hv * v_dim * k_dim * dstate.element_size()
+        per_group = replay_chunks_per_launch(interval, bytes_per_state)
+        pre = states.bank(min(tokens, per_group * interval))
+        # Last chunks of all sequences first, then the ones before them, and so on.
+        ends = {seq: i for i, (seq, _, _) in enumerate(chunks)}
+        order = sorted(range(len(chunks)), key=lambda i: (ends[chunks[i][0]] - i, i))
+        for begin in range(0, len(chunks), per_group):
+            picked = sorted(order[begin : begin + per_group])
+            group = [chunks[i] for i in picked]
+            # ``pre`` holds the group's tokens in order; ``slots[c]`` is where chunk c starts.
+            slots = [0, *accumulate(hi - lo for _, lo, hi in group)][:-1]
+            pre[torch.tensor(slots, device=device)] = ckpt[torch.tensor(picked, device=device)]
+            rounds = [
+                [
+                    (slot + j, lo + j, lo + j + 1)
+                    for slot, (_, lo, hi) in zip(slots, group, strict=True)
+                    if lo + j + 1 < hi
+                ]
+                for j in range(interval - 1)
+            ]
+            states.advance(pre, rounds)
+            # Neighbouring chunks of a sequence join into one window: sequence, lo, hi, slot.
+            windows: list[list[int]] = []
+            for slot, (seq, lo, hi) in zip(slots, group, strict=True):
+                if windows and windows[-1][0] == seq:
+                    windows[-1][2] = hi
+                else:
+                    windows.append([seq, lo, hi, slot])
+            _gated_delta_rule_backward_kernel[(len(windows) * hv, n_v)](
                 mixed_qkv,
                 a,
                 b,
                 A_log,
                 dt_bias,
                 dout,
-                dstate_c,
-                ckpt,
-                replay,
-                cu_seqlens_device,
-                indices,
-                ckpt_start,
+                dh_bank,
+                pre,
+                torch.tensor(windows, dtype=torch.int64).to(device),
                 dqkv,
                 dq_part,
                 dk_part,
                 dg_part,
                 dbeta_part,
-                dstate,
                 float(scale),
-                seq0,
                 tokens,
                 mixed_qkv.stride(0),
                 a.stride(0),
                 b.stride(0),
-                dstate.stride(0),
                 dqkv.stride(0),
                 H=num_k_heads,
                 HV=hv,
@@ -749,17 +615,14 @@ def launch_gated_delta_rule_backward(
                 V=v_dim,
                 BK=block_k,
                 BV=block_v,
-                NV=n_v,
-                C=checkpoint_interval,
-                SL=strip_len,
                 USE_QK_L2NORM=bool(use_qk_l2norm),
-                ROUND_STATE=state_dtype != torch.float32,
-                ROUND_DTYPE=_TL_DTYPES[state_dtype],
                 SOFTPLUS_THRESHOLD=SOFTPLUS_THRESHOLD,
                 EPS=L2NORM_EPS,
                 num_warps=NUM_WARPS,
                 num_stages=NUM_STAGES,
             )
+        ran = torch.tensor(sorted(ends), device=device)  # the sequences that have tokens
+        dstate[indices.long()[ran]] = dh_bank[ran].to(dstate.dtype)
         _qk_reduce_kernel[(tokens, num_k_heads)](
             mixed_qkv,
             dq_part,
@@ -781,13 +644,6 @@ def launch_gated_delta_rule_backward(
         )
     da, db, dA_log, ddt_bias = gates_backward(a, b, A_log, dt_bias, dg_part, dbeta_part, parts=n_v)
     return dqkv, da, db, dA_log, ddt_bias, dstate
-
-
-_TL_DTYPES = {
-    torch.float32: tl.float32,
-    torch.bfloat16: tl.bfloat16,
-    torch.float16: tl.float16,
-}
 
 
 class GatedDeltaRuleFunction(torch.autograd.Function):
@@ -815,10 +671,6 @@ class GatedDeltaRuleFunction(torch.autograd.Function):
         use_qk_l2norm,
         checkpoint_interval,
     ):
-        from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule import (
-            launch_gated_delta_rule_recurrent,
-        )
-
         out, new_state = launch_gated_delta_rule_recurrent(
             mixed_qkv,
             a,
@@ -832,30 +684,25 @@ class GatedDeltaRuleFunction(torch.autograd.Function):
             scale=scale,
             use_qk_l2norm=use_qk_l2norm,
         )
-        ctx.save_for_backward(mixed_qkv, a, b, A_log, dt_bias, state, indices, cu_seqlens_device)
-        longest = max(
-            (hi - lo for lo, hi in zip(boundaries, boundaries[1:], strict=False)), default=0
-        )
-        ctx.cfg = (boundaries, num_k_heads, scale, use_qk_l2norm, checkpoint_interval, longest)
+        ctx.save_for_backward(mixed_qkv, a, b, A_log, dt_bias, state, indices)
+        ctx.cfg = (boundaries, num_k_heads, scale, use_qk_l2norm, checkpoint_interval)
         return out, new_state
 
     @staticmethod
     def backward(ctx, dout, dstate_new):
-        mixed_qkv, a, b, A_log, dt_bias, state, indices, cu = ctx.saved_tensors
-        boundaries, num_k_heads, scale, use_qk_l2norm, interval, longest = ctx.cfg
-        ckpt, ckpt_start, _ = launch_state_checkpoints(
+        mixed_qkv, a, b, A_log, dt_bias, state, indices = ctx.saved_tensors
+        boundaries, num_k_heads, scale, use_qk_l2norm, interval = ctx.cfg
+        states = ForwardStates(
             mixed_qkv,
             a,
             b,
             A_log,
             dt_bias,
-            state,
             indices,
-            cu,
-            boundaries,
+            state,
             num_k_heads=num_k_heads,
+            scale=scale,
             use_qk_l2norm=use_qk_l2norm,
-            interval=interval,
         )
         dqkv, da, db, dA_log, ddt_bias, dstate = launch_gated_delta_rule_backward(
             mixed_qkv,
@@ -865,16 +712,13 @@ class GatedDeltaRuleFunction(torch.autograd.Function):
             dt_bias,
             dout.contiguous(),
             dstate_new,
-            ckpt,
-            ckpt_start,
+            states,
             indices,
-            cu,
-            state_dtype=state.dtype,
+            boundaries,
             num_k_heads=num_k_heads,
             scale=scale,
             use_qk_l2norm=use_qk_l2norm,
             checkpoint_interval=interval,
-            max_seq_len=longest,
         )
         return (dqkv, da, db, dA_log, ddt_bias, dstate) + (None,) * 7
 

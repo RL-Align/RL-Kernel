@@ -78,7 +78,7 @@ def _dense_aligned(t: torch.Tensor) -> torch.Tensor:
     enough: it keeps the padded stride of a tensor with one row.
     """
     t = t.contiguous()
-    if t.numel() and (t.data_ptr() % 16 or t.stride(0) != t[0].numel()):
+    if t.numel() and (t.data_ptr() % 16 or t.stride(0) != t.numel() // t.shape[0]):
         t = t.clone(memory_format=torch.contiguous_format)
     return t
 
@@ -200,17 +200,14 @@ def gated_delta_rule_recurrent(
         launch_gated_delta_rule_recurrent,
     )
 
-    def last_dim_contiguous(t):
-        return t if t.numel() == 0 or t.stride(-1) == 1 else t.contiguous()
-
     args = (
         _dense_aligned(mixed_qkv),
-        last_dim_contiguous(a),
-        last_dim_contiguous(b),
+        _dense_aligned(a),
+        _dense_aligned(b),
         A_log32.contiguous(),
         dt_bias32.contiguous(),
         _dense_aligned(state),
-        indices.contiguous(),  # the kernel reads slot i at ``indices + i``
+        _dense_aligned(indices),  # the kernel reads slot i at ``indices + i``
         torch.tensor(boundaries, dtype=torch.int64).to(mixed_qkv.device),
     )
     if not _needs_grad(mixed_qkv, a, b, A_log, dt_bias, state):

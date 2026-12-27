@@ -138,6 +138,60 @@ def _gated_delta_rule_recurrent_kernel(
     tl.store(state_out + tile, b_h.to(state_out.dtype.element_ty), mask=mask_h)
 
 
+def run_recurrent_kernel(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state_in: torch.Tensor,
+    state_out: torch.Tensor,
+    out: torch.Tensor,
+    cu_seqlens_device: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    num_k_heads: int,
+    scale: float,
+    use_qk_l2norm: bool,
+    round_beta: bool = False,
+) -> None:
+    """The one launch of the canonical kernel. Same dtypes and geometry: same compiled code."""
+    _, hv, v_dim, k_dim = state_in.shape
+    block_v = min(triton.next_power_of_2(v_dim), BLOCK_V)
+    # sequences * HV can pass 65,535, CUDA's limit on every grid axis but x.
+    grid = (indices.shape[0] * hv, triton.cdiv(v_dim, block_v))
+    _gated_delta_rule_recurrent_kernel[grid](
+        mixed_qkv,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        state_in,
+        state_out,
+        out,
+        cu_seqlens_device,
+        indices,
+        float(scale),
+        mixed_qkv.stride(0),
+        a.stride(0),
+        b.stride(0),
+        state_in.stride(0),
+        H=num_k_heads,
+        HV=hv,
+        K=k_dim,
+        V=v_dim,
+        BK=triton.next_power_of_2(k_dim),
+        BV=block_v,
+        USE_QK_L2NORM=bool(use_qk_l2norm),
+        ROUND_STATE=state_in.dtype != torch.float32,
+        ROUND_BETA=bool(round_beta),
+        SOFTPLUS_THRESHOLD=SOFTPLUS_THRESHOLD,
+        EPS=L2NORM_EPS,
+        num_warps=NUM_WARPS,
+        num_stages=NUM_STAGES,
+    )
+
+
 def launch_gated_delta_rule_recurrent(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -159,45 +213,25 @@ def launch_gated_delta_rule_recurrent(
     by ``indices`` hold each sequence's final state; other slots are unchanged.
     """
     tokens = mixed_qkv.shape[0]
-    _, hv, v_dim, k_dim = state.shape
-    sequences = indices.shape[0]
+    _, hv, v_dim, _ = state.shape
     out = torch.empty((tokens, hv, v_dim), device=mixed_qkv.device, dtype=mixed_qkv.dtype)
     state = state.contiguous()
     new_state = state.clone()
-    if sequences == 0 or hv == 0:
-        return out, new_state
-    block_k = triton.next_power_of_2(k_dim)
-    block_v = min(triton.next_power_of_2(v_dim), BLOCK_V)
-    # sequences * HV can pass 65,535, CUDA's limit on every grid axis but x.
-    grid = (sequences * hv, triton.cdiv(v_dim, block_v))
-    _gated_delta_rule_recurrent_kernel[grid](
-        mixed_qkv,
-        a,
-        b,
-        A_log,
-        dt_bias,
-        state,
-        new_state,
-        out,
-        cu_seqlens_device,
-        indices,
-        float(scale),
-        mixed_qkv.stride(0),
-        a.stride(0),
-        b.stride(0),
-        state.stride(0),
-        H=num_k_heads,
-        HV=hv,
-        K=k_dim,
-        V=v_dim,
-        BK=block_k,
-        BV=block_v,
-        USE_QK_L2NORM=bool(use_qk_l2norm),
-        ROUND_STATE=state.dtype != torch.float32,
-        ROUND_BETA=bool(round_beta),
-        SOFTPLUS_THRESHOLD=SOFTPLUS_THRESHOLD,
-        EPS=L2NORM_EPS,
-        num_warps=NUM_WARPS,
-        num_stages=NUM_STAGES,
-    )
+    if indices.shape[0] and hv:
+        run_recurrent_kernel(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state,
+            new_state,
+            out,
+            cu_seqlens_device,
+            indices,
+            num_k_heads=num_k_heads,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm,
+            round_beta=round_beta,
+        )
     return out, new_state
