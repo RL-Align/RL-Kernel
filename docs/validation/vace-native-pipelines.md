@@ -6,7 +6,7 @@ unmodified on the fixture `vace-recipe` (1.3B, 33 frames at 240 x 416, two refer
 transformer receives. Each program encodes and samples on its own, so their velocities have
 different inputs. Row 03(b) compares velocities on fixed inputs.
 
-**There are no results on this page yet.** They come from the final run, three rounds in one job.
+The [results](#results) come from three rounds in one job.
 
 **All programs run with PyTorch 2.14.0.** The recipe pins 2.6.0, which has no kernels for SM120.
 Its result is the result of *the recipe's code on 2.14.0*.
@@ -82,7 +82,7 @@ twelve runs together. It refuses the job if
   are warm-up. The first compiled step contains the compilation and is in `pair_ms`.
 - **Order** — One process per arm and round, in an order that rotates over three rounds. Compare
   arms by their ratio within a round, not by times of different jobs. The report holds the load of
-  the host around each run, because a busy host slows the launches.
+  the host around each run, because a busy host can delay the launches.
 - **Memory** — Peak allocated and reserved bytes, separately for encoding (text and VAE) and for
   denoising. All modules stay on the card in every arm, as in the recipe's training script, so the
   denoising peak contains the text encoder and the VAE. `modules_on_card_bytes` gives their sizes.
@@ -94,6 +94,46 @@ twelve runs together. It refuses the job if
 - **Condition** — Taken at the input of the transformer and compared after one cast to BF16, by
   part (content to keep, content to change, mask) and by latent reference frame. The last
   reference image is latent frame 0.
+
+## Results
+
+The [report](vace-native-pipelines-rtxpro6000.json) holds all twelve runs of one job, with PyTorch
+2.14.0 and CUDA 13.0 on one NVIDIA RTX PRO 6000 Blackwell Server Edition, driver 580.105.08. No
+run was left out or repeated.
+
+### Time and memory
+
+Times are medians of one CFG pair in ms: 60 timed pairs in the second column, 20 in each round.
+
+| Arm | Median | Rounds 0 / 1 / 2 | Ratio to `diffusers`, rounds 0 / 1 / 2 | Denoising peak, allocated / reserved (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| `recipe` on 2.14.0 | 263.8 | 263.8 / 263.8 / 263.6 | 1.105 / 1.134 / 1.134 | 19.64 / 21.76 |
+| `diffusers` | 232.7 | 238.7 / 232.7 / 232.5 | 1 / 1 / 1 | 15.59 / 17.53 |
+| `omni` | 174.1 | 196.1 / 174.2 / 174.0 | 0.821 / 0.749 / 0.749 | 15.34 / 16.43 |
+| `omni-compiled` | 166.0 | 166.0 / 165.9 / 166.0 | 0.695 / 0.713 / 0.714 | 15.33 / 16.43 |
+
+The first pair of `omni-compiled`, with the compilation, took 13.3, 12.3 and 12.9 s.
+
+**Round 0 was disturbed in two arms.** Of the 20 timed pairs, 9 in `diffusers` (268 to 398 ms) and
+11 in `omni` (193 to 413 ms) took more than 5 % longer than the median of round 1. No timed pair
+did in rounds 1 and 2. The card was partly idle in these steps: samples of its utilization, taken
+every two seconds, fell to 63 % and 43 %, against at least 96 % in rounds 1 and 2. No other process
+held memory on the card then. This points to late launches by the host, but the cause was not
+isolated, and the load average does not explain it: it was higher in round 2. The ratios of round 0
+all contain this effect, so use rounds 1 and 2 to compare the arms.
+
+### Condition against the recipe
+
+| Arm | Part | Maximum absolute | Relative L2 | Unequal values |
+| --- | --- | ---: | ---: | ---: |
+| `diffusers` | All parts | 0 | 0 | 0 of 1,647,360 |
+| `omni`, `omni-compiled` | Content to keep | 0.0391 | 0.00705 | 205,476 of 274,560 |
+| | Its latent reference frame 0 | 0.0234 | 0.00487 | 15,983 of 24,960 |
+| | Its latent reference frame 1 | 0.0313 | 0.00503 | 16,125 of 24,960 |
+| | Content to change | 0.0391 | 0.00722 | 173,368 of 274,560 |
+| | Mask | 0 | 0 | 0 of 1,098,240 |
+
+Each arm produced the same condition in all three rounds, and both `omni` arms the same one.
 
 ## Not covered
 
