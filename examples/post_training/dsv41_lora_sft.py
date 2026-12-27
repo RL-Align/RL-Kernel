@@ -123,16 +123,29 @@ def make_synthetic_rows(n: int, seed: int = 0) -> list[dict]:
         for t in range(turns):
             length = int(torch.randint(8, 64, (1,), generator=g))
             words = torch.randint(0, 1000, (length,), generator=g).tolist()
-            msgs.append({"role": "user" if t % 2 == 0 else "assistant",
-                         "content": " ".join(f"w{w}" for w in words)})
+            msgs.append(
+                {
+                    "role": "user" if t % 2 == 0 else "assistant",
+                    "content": " ".join(f"w{w}" for w in words),
+                }
+            )
         if msgs[-1]["role"] != "assistant":
             msgs.append({"role": "assistant", "content": "w1 w2 w3"})
         rows.append({"messages": msgs})
     return rows
 
 
-def save_adapter(out_dir, model, *, rank, alpha, target_modules, base_model_name,
-                 peft_prefix: str = "", optimizer=None) -> None:
+def save_adapter(
+    out_dir,
+    model,
+    *,
+    rank,
+    alpha,
+    target_modules,
+    base_model_name,
+    peft_prefix: str = "",
+    optimizer=None,
+) -> None:
     """Write ``adapter_model.safetensors`` + ``adapter_config.json`` (+ optimizer state)."""
     from safetensors.torch import save_file
 
@@ -146,15 +159,26 @@ def save_adapter(out_dir, model, *, rank, alpha, target_modules, base_model_name
         sd[f"{peft_prefix}{name}.lora_B.weight"] = ad.b.detach().cpu().contiguous()
     save_file(sd, os.path.join(out_dir, "adapter_model.safetensors"))
     json.dump(
-        {"peft_type": "LORA", "task_type": "CAUSAL_LM", "r": rank, "lora_alpha": alpha,
-         "target_modules": list(target_modules), "lora_dropout": 0.0, "bias": "none",
-         "fan_in_fan_out": False, "base_model_name_or_path": base_model_name},
-        open(os.path.join(out_dir, "adapter_config.json"), "w"), indent=2,
+        {
+            "peft_type": "LORA",
+            "task_type": "CAUSAL_LM",
+            "r": rank,
+            "lora_alpha": alpha,
+            "target_modules": list(target_modules),
+            "lora_dropout": 0.0,
+            "bias": "none",
+            "fan_in_fan_out": False,
+            "base_model_name_or_path": base_model_name,
+        },
+        open(os.path.join(out_dir, "adapter_config.json"), "w"),
+        indent=2,
     )
     if optimizer is not None:
         torch.save(optimizer.state_dict(), os.path.join(out_dir, "optimizer.pt"))
-    print(f"saved {len(sd)} tensors, {sum(v.numel() for v in sd.values())} params -> {out_dir}",
-          flush=True)
+    print(
+        f"saved {len(sd)} tensors, {sum(v.numel() for v in sd.values())} params -> {out_dir}",
+        flush=True,
+    )
 
 
 def load_adapter(model, out_dir: str, peft_prefix: str = "") -> int:
@@ -182,8 +206,9 @@ def _forward(model, ids, batch, caches, windows, recompute: str):
         return model.forward_train(ids, batch, caches, **kwargs)
     if recompute == "cpu":
         try:
-            return model.forward_train(ids, batch, caches, recompute=True,
-                                       recompute_offload="cpu", **kwargs)
+            return model.forward_train(
+                ids, batch, caches, recompute=True, recompute_offload="cpu", **kwargs
+            )
         except TypeError as exc:  # upstream without the host-offload option
             raise SystemExit(
                 "--recompute cpu needs the host-offloaded recompute "
@@ -224,6 +249,7 @@ def check_batch_plan(n_samples: int, global_batch: int, world: int) -> int:
 
 def train(args) -> None:
     from tokenizers import Tokenizer
+
     from rl_engine.models.deepseek_v4.model import attach_lora
     from rl_engine.models.deepseek_v41.attention import Dsv41Batch
     from rl_engine.models.deepseek_v41.config import Dsv41Config
@@ -236,31 +262,55 @@ def train(args) -> None:
     torch.manual_seed(args.seed)
 
     tokenizer_json = args.tokenizer or os.path.join(args.model, "tokenizer.json")
-    rows = make_synthetic_rows(args.synthetic, args.seed) if args.synthetic else [
-        json.loads(line) for line in open(args.data) if line.strip()
-    ]
-    samples = build_samples(rows, Tokenizer.from_file(tokenizer_json),
-                            render=load_renderer(args.renderer), bos=args.bos,
-                            supervise_roles=tuple(args.supervise_roles.split(",")))
+    rows = (
+        make_synthetic_rows(args.synthetic, args.seed)
+        if args.synthetic
+        else [json.loads(line) for line in open(args.data) if line.strip()]
+    )
+    samples = build_samples(
+        rows,
+        Tokenizer.from_file(tokenizer_json),
+        render=load_renderer(args.renderer),
+        bos=args.bos,
+        supervise_roles=tuple(args.supervise_roles.split(",")),
+    )
     kept = keep_samples(samples, args.max_len)
     if r == 0:
-        print(f"rows {len(samples)} (kept {len(kept)} within max_len {args.max_len}), "
-              f"supervised tokens {sum(int(target_mask(s['mask']).sum()) for s in kept)}",
-              flush=True)
+        print(
+            f"rows {len(samples)} (kept {len(kept)} within max_len {args.max_len}), "
+            f"supervised tokens {sum(int(target_mask(s['mask']).sum()) for s in kept)}",
+            flush=True,
+        )
     steps_per_epoch = check_batch_plan(len(kept), args.global_batch, world)
 
     cfg = Dsv41Config.from_pretrained(args.model)
     token_map, _ = build_compressed_token_map(tokenizer_json)
     t0 = time.time()
-    model = load_model(args.model, cfg, max_model_len=args.max_len, num_layers=args.num_layers,
-                       ep_group=dist.group.WORLD, token_map=token_map,
-                       engram_table_device=args.engram_table_device)
-    params = attach_lora(model, rank=args.rank, alpha=args.alpha, attention=True, moe=False,
-                         shared_expert=False, seed=args.seed)
+    model = load_model(
+        args.model,
+        cfg,
+        max_model_len=args.max_len,
+        num_layers=args.num_layers,
+        ep_group=dist.group.WORLD,
+        token_map=token_map,
+        engram_table_device=args.engram_table_device,
+    )
+    params = attach_lora(
+        model,
+        rank=args.rank,
+        alpha=args.alpha,
+        attention=True,
+        moe=False,
+        shared_expert=False,
+        seed=args.seed,
+    )
     if r == 0:
         nparam = sum(p.numel() for p in params) / 1e6
-        print(f"loaded in {time.time() - t0:.1f}s, lora params {nparam:.2f}M, "
-              f"weights {torch.cuda.memory_allocated() / 2**30:.2f} GiB", flush=True)
+        print(
+            f"loaded in {time.time() - t0:.1f}s, lora params {nparam:.2f}M, "
+            f"weights {torch.cuda.memory_allocated() / 2**30:.2f} GiB",
+            flush=True,
+        )
 
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95), eps=1e-8)
     per_step = args.global_batch // world
@@ -280,9 +330,14 @@ def train(args) -> None:
         for s in range(steps_per_epoch):
             if step >= total_steps:
                 break
-            batch_rows = order[s * args.global_batch:(s + 1) * args.global_batch]
-            lr = args.lr * (step + 1) / warm if step < warm else \
-                args.lr * 0.5 * (1 + math.cos(math.pi * (step - warm) / max(1, total_steps - warm)))
+            batch_rows = order[s * args.global_batch : (s + 1) * args.global_batch]
+            lr = (
+                args.lr * (step + 1) / warm
+                if step < warm
+                else args.lr
+                * 0.5
+                * (1 + math.cos(math.pi * (step - warm) / max(1, total_steps - warm)))
+            )
             for group in opt.param_groups:
                 group["lr"] = lr
             opt.zero_grad(set_to_none=True)
@@ -297,8 +352,9 @@ def train(args) -> None:
                 lens = [ids.numel()]
                 batch = Dsv41Batch.from_lens(lens, lens, cfg.sliding_window, device="cuda")
                 caches = model.new_caches(1, lens[0])
-                win = ngram_windows([ids], [torch.arange(lens[0], device="cuda")],
-                                    cfg.engram_max_ngram_size)
+                win = ngram_windows(
+                    [ids], [torch.arange(lens[0], device="cuda")], cfg.engram_max_ngram_size
+                )
                 hidden = _forward(model, ids, batch, caches, win, args.recompute)
                 logp = model.selected_logprob(hidden, torch.roll(ids, -1), 1.0)[0]
                 n_local = masked_nll(logp, mask)
@@ -313,16 +369,25 @@ def train(args) -> None:
             opt.step()
             step += 1
             if r == 0:
-                print(f"step {step}/{total_steps} loss {(num / den).item():.4f} lr {lr:.2e} "
-                      f"tok {den.item():.0f} {time.time() - tm0:.1f}s "
-                      f"peak {torch.cuda.max_memory_allocated() / 2**30:.1f}GiB "
-                      f"elapsed {(time.time() - tstart) / 60:.1f}m", flush=True)
+                print(
+                    f"step {step}/{total_steps} loss {(num / den).item():.4f} lr {lr:.2e} "
+                    f"tok {den.item():.0f} {time.time() - tm0:.1f}s "
+                    f"peak {torch.cuda.max_memory_allocated() / 2**30:.1f}GiB "
+                    f"elapsed {(time.time() - tstart) / 60:.1f}m",
+                    flush=True,
+                )
 
     if r == 0:
-        save_adapter(args.out, model, rank=args.rank, alpha=args.alpha,
-                     target_modules=["wq_a", "wkv", "wq_b", "wo_b"],
-                     base_model_name=args.model, peft_prefix=args.peft_prefix,
-                     optimizer=opt if args.save_optimizer else None)
+        save_adapter(
+            args.out,
+            model,
+            rank=args.rank,
+            alpha=args.alpha,
+            target_modules=["wq_a", "wkv", "wq_b", "wo_b"],
+            base_model_name=args.model,
+            peft_prefix=args.peft_prefix,
+            optimizer=opt if args.save_optimizer else None,
+        )
     dist.destroy_process_group()
 
 
