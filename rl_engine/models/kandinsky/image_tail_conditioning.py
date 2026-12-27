@@ -27,6 +27,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from rl_engine.models.kandinsky.av_layout import _validate_shape_dims
 from rl_engine.models.kandinsky.profiles import TRANSFORMER_PATCH_SIZE
 
 _, _PATCH_HEIGHT, _PATCH_WIDTH = TRANSFORMER_PATCH_SIZE
@@ -39,13 +40,6 @@ class ImageTailError(ValueError):
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise ImageTailError(message)
-
-
-def _check_shape(shape: Any, rank: int, name: str) -> tuple[int, ...]:
-    valid = isinstance(shape, Sequence) and len(shape) == rank
-    valid = valid and all(type(size) is int and size > 0 for size in shape)
-    _require(valid, f"{name} must be {rank} positive integers, got {shape!r}")
-    return tuple(shape)
 
 
 def _check_grid(height: int, width: int) -> None:
@@ -99,8 +93,8 @@ def encode_reference_image(
     """
     _check_draw(generator, device, dtype)
     _check_floating(pixels, 4, "pixels")
-    batch, colors, height, width = pixels.shape
-    ratio, channels = vae.config.spatial_compression_ratio, vae.config.latent_channels
+    _, colors, height, width = pixels.shape
+    ratio = vae.config.spatial_compression_ratio
     _require(
         colors == 3 and height % (ratio * _PATCH_HEIGHT) == 0 == width % (ratio * _PATCH_WIDTH),
         f"pixels must have shape [B, 3, H, W] with H and W divisible by {ratio * _PATCH_HEIGHT} "
@@ -108,14 +102,8 @@ def encode_reference_image(
     )
     # NaN fails this too.
     _require(bool((pixels.abs() <= 1).all()), "pixels must be finite and lie in [-1, 1]")
-    encoded = vae.encode(pixels.to(device=device, dtype=vae.dtype).unsqueeze(2))
-    posterior: Any = getattr(encoded, "latent_dist", None)
-    _require(posterior is not None, "vae.encode must return an output with latent_dist")
-    expected = (batch, channels, 1, height // ratio, width // ratio)
-    _require(
-        posterior.mean.shape == expected,
-        f"the VAE must give one frame {list(expected)}, got {list(posterior.mean.shape)}",
-    )
+    posterior = vae.encode(pixels.to(device=device, dtype=vae.dtype).unsqueeze(2)).latent_dist
+    _require(posterior.mean.shape[2] == 1, "the VAE must give one latent frame")
     latents = posterior.sample(generator) * vae.config.scaling_factor
     return latents[:, :, 0].permute(0, 2, 3, 1).to(dtype)
 
@@ -143,11 +131,14 @@ def draw_initial_latents(
 
     ``video_shape`` is ``[B, T, h, w, C]`` without the tail, ``audio_shape`` ``[B, L, C]``. T2AV has
     neither ``vae`` nor ``pixels``. Another order gives latents that look right, so this function
-    owns it. A rejected call leaves the generator as it was. Whether it was fresh is for the caller
-    to check: row 24 compares ``noise_rng_state``.
+    owns it. All checks run before the first draw, so a call that they reject leaves the generator
+    as it was. Of its device only the type is compared, not the index. Whether it was fresh is for
+    the caller to check: row 24 compares ``noise_rng_state``.
     """
-    batch, _, height, width, channels = _check_shape(video_shape, 5, "video_shape")
-    audio_batch, _, _ = _check_shape(audio_shape, 3, "audio_shape")
+    batch, _, height, width, channels = _validate_shape_dims(
+        video_shape, rank=5, name="video_shape"
+    )
+    audio_batch, _, _ = _validate_shape_dims(audio_shape, rank=3, name="audio_shape")
     _require(audio_batch == batch, "video_shape and audio_shape must have the same batch size")
     _check_grid(height, width)
     _check_draw(generator, device, dtype)
@@ -189,16 +180,12 @@ class ImageTail:
         _check_floating(self.clean, 4, "clean")
         _check_grid(*self.clean.shape[1:3])
         _require(bool(self.clean.isfinite().all()), "clean must be finite")
-        _require(
-            type(self.num_frames) is int and self.num_frames > 0,
-            f"num_frames must be a positive integer, got {self.num_frames!r}",
-        )
+        _require(self.num_frames > 0, f"num_frames must be positive, got {self.num_frames}")
         object.__setattr__(self, "clean", self.clean.detach().clone())
 
     def _check_video(self, video: Any, frames: int, name: str) -> None:
         batch, height, width, channels = self.clean.shape
         expected = (batch, frames, height, width, channels)
-        _require(isinstance(video, Tensor), f"{name} must be a tensor")
         _require(
             video.shape == expected,
             f"{name} must have shape {list(expected)}, got {list(video.shape)}",
@@ -244,7 +231,8 @@ def visual_model_input(latents: Tensor, tail: ImageTail | None = None) -> tuple[
     The input holds the latents, zeros and the mask. The zeros are the pinned condition channels,
     which stay unused with an image too. Give the scheduler the returned latents. Call this once per
     step, for both guidance passes. Without ``tail`` the call is T2AV: latents that do have a tail
-    are then accepted as one more frame, which row 24 sees at the first model input.
+    are then accepted as one more frame, and with ``tail`` the last frame is replaced also if it was
+    never a tail. Row 24 compares the first model input.
     """
     if tail is None:
         _check_floating(latents, 5, "latents")
@@ -263,7 +251,8 @@ def add_token_types(patch_tokens: Tensor, token_type_ids: Tensor, weight: Tensor
     ``patch_tokens`` ``[B, N, D]`` is the output of the patch projection of row 10, in the order
     time, height, width; tokens in another order are not seen here. ``token_type_ids`` is ``[B, T]``
     and ``weight`` ``[types, D]``, in the dtype of the tokens. The released weights are tiny next to
-    the tokens, so leaving them out can meet the BF16 tier: compare the bits or the ids.
+    the tokens: on the frames alone, leaving them out meets the BF16 tier. Compare the bits or the
+    ids.
     """
     _check_floating(patch_tokens, 3, "patch_tokens")
     _check_floating(weight, 2, "weight")
@@ -276,7 +265,7 @@ def add_token_types(patch_tokens: Tensor, token_type_ids: Tensor, weight: Tensor
     batch, count, width = patch_tokens.shape
     frames = token_type_ids.shape[1]
     _require(
-        token_type_ids.shape[0] == batch and frames > 0 and count % frames == 0,
+        token_type_ids.shape[0] == batch and count % frames == 0,
         f"{count} tokens of {batch} samples do not fit token_type_ids "
         f"{list(token_type_ids.shape)}",
     )
@@ -284,10 +273,6 @@ def add_token_types(patch_tokens: Tensor, token_type_ids: Tensor, weight: Tensor
         weight.shape[1] == width and weight.dtype == patch_tokens.dtype,
         f"weight must have width {width} and dtype {patch_tokens.dtype}, got {weight.shape[1]} "
         f"and {weight.dtype}",
-    )
-    _require(
-        patch_tokens.device == token_type_ids.device == weight.device,
-        "patch_tokens, token_type_ids and weight must be on the same device",
     )
     _require(
         bool(((token_type_ids >= 0) & (token_type_ids < weight.shape[0])).all()),

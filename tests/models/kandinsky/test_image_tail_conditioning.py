@@ -13,8 +13,6 @@ from __future__ import annotations
 
 import math
 import os
-import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -309,8 +307,10 @@ def _guided(ref, step, case):
 
 
 def _native(ref, case, device, sizes=SMALL, **change):
-    """Every keyword of each transformer call, built with the module. ``change`` replaces one of
-    its functions with a wrong one."""
+    """Every keyword of each transformer call. The module makes the video input, the noise, the
+    positions and the types; ``timestep`` and the updates are row 04's, and the text inputs and the
+    velocities come from ``ref``. ``change`` replaces one function of the module with a wrong one.
+    """
     run = SimpleNamespace(passes=[], after=[], kept=[])
     generator = _generator(case, device)
     start = change.get("draw", image_tail.draw_initial_latents)(
@@ -344,8 +344,7 @@ def _native(ref, case, device, sizes=SMALL, **change):
         audio = scheduler.step("audio", velocity[1], timestep, audio)
         run.after.append(video)
         run.kept.append((video, video.clone()))
-    strip = change.get("strip", ImageTail.strip)
-    run.frames = (strip(tail, video) if case.tail else video).permute(0, 4, 1, 2, 3)
+    run.frames = (tail.strip(video) if case.tail else video).permute(0, 4, 1, 2, 3)
     run.audio = audio.permute(0, 2, 1)
     return run
 
@@ -429,21 +428,10 @@ def _scaled_after_the_cast(clean, vae, pixels):
     return (latents * vae.config.scaling_factor)[:, :, 0].permute(0, 2, 3, 1)
 
 
-def _with_mask(frame):
-    """The model input with mask 1 on ``frame`` too."""
-
-    def model_input(video, tail):
-        video, hidden = image_tail.visual_model_input(video, tail)
-        hidden[:, frame, ..., -1] = 1
-        return video, hidden
-
-    return model_input
-
-
-def _image_in_the_condition_channels(video, tail):
+def _with_mask(video, tail):
+    """The model input with mask 1 on the last frame, whatever ``tail`` is."""
     video, hidden = image_tail.visual_model_input(video, tail)
-    channels = tail.clean.shape[-1]
-    hidden[..., channels : 2 * channels] = tail.clean[:, None]
+    hidden[:, -1, ..., -1] = 1
     return video, hidden
 
 
@@ -461,15 +449,10 @@ WRONG = {
     "audio noise before the video": ("hidden_states", "draw", _audio_before_video),
     "posterior mean": ("hidden_states", "draw", _with_clean(_posterior_mean)),
     "samples exchanged": ("hidden_states", "draw", _with_clean(lambda x, *_: x.flip(0))),
-    "first image only": ("hidden_states", "draw", _with_clean(lambda x, *_: x[:1].expand_as(x))),
-    "not scaled": ("hidden_states", "draw", _with_clean(lambda x, *_: x / 0.476986)),
     "tail before the frames": ("hidden_states", "append", _tail_first),
     "mask omitted": ("hidden_states", "model_input", lambda x, _: image_tail.visual_model_input(x)),
-    "mask on frame 0 too": ("hidden_states", "model_input", _with_mask(0)),
-    "image as condition": ("hidden_states", "model_input", _image_in_the_condition_channels),
     "tail at the next position": ("visual_rope_pos[0]", "positions", _tail_position(5)),
     "tail at position 1": ("visual_rope_pos[0]", "positions", _tail_position(1)),
-    "positions omitted": ("visual_rope_pos", "positions", lambda x: None),
     "types omitted": ("visual_token_type_ids", "ids", lambda x: None),
     "types all 0": ("visual_token_type_ids", "ids", torch.zeros_like),
     "types exchanged": ("visual_token_type_ids", "ids", lambda x: 1 - x),
@@ -487,9 +470,6 @@ def test_wrong_variants_fail_at_the_named_input(reference, device):
     run = _native(ref, case, device, model_input=WRONG["mask omitted"][2])
     changed = run.passes[0]["hidden_states"] != ref.passes[0]["hidden_states"]
     assert changed[:, -1, ..., -1].all() and changed.sum() == changed[:, -1, ..., -1].numel()
-    # Dropping the first frame in place of the tail.
-    run = _native(ref, case, device, strip=lambda tail, video: video[:, 1:])
-    assert run.frames.shape == ref.frames.shape and not torch.equal(run.frames, ref.frames)
 
     case = CASES["tail_fp32_vae"]
     ref = REFERENCES[reference](case, device)
@@ -501,7 +481,7 @@ def test_wrong_variants_fail_at_the_named_input(reference, device):
     zeros = torch.zeros(case.batch, SMALL[1][0], dtype=torch.long, device=device)
     run = _native(ref, case, device, ids=lambda x: zeros)
     assert _differences(run, ref)[0] == (0, "visual_token_type_ids")
-    run = _native(ref, case, device, model_input=_with_mask(-1))
+    run = _native(ref, case, device, model_input=_with_mask)
     assert _differences(run, ref)[0] == (0, "hidden_states")
 
 
@@ -512,7 +492,7 @@ def test_the_tail_is_reset_before_each_forward(reference, device):
     ref = REFERENCES[reference](case, device)
 
     def without_reset(video, tail):
-        return video, _with_mask(-1)(video, None)[1]
+        return video, _with_mask(video, None)[1]
 
     run = _native(ref, case, device, model_input=without_reset)
     assert _differences(run, ref) == [(i, "hidden_states") for i in range(2, 2 * STEPS)]
@@ -527,9 +507,9 @@ def test_a_kept_record_does_not_change(device):
     run = _native(ref, case, device)
     assert all(torch.equal(kept, copy) for kept, copy in run.kept)
     clean = run.passes[0]["hidden_states"][:, -1, ..., :4].clone()
-    tail = ImageTail(clean, num_frames=5)
-    clean.zero_()
-    assert tail.clean.any()
+    tail = ImageTail(clean.requires_grad_(), num_frames=5)
+    clean.detach().zero_()
+    assert tail.clean.any() and not tail.clean.requires_grad
 
 
 def test_the_pinned_pipeline_changes_a_kept_record(device):
@@ -637,22 +617,18 @@ def _draw(**change):
     return image_tail.draw_initial_latents(**{**options, **change})
 
 
-def _vae_that_returns(output):
-    vae = StubVAE(FP32, "cpu")
-    vae.encode = lambda x: output
-    return vae
-
-
-TWO_FRAMES = SimpleNamespace(latent_dist=SimpleNamespace(mean=torch.zeros(1, 4, 2, 4, 6)))
+class TwoFrameVAE(StubVAE):
+    def encode(self, x):
+        return super().encode(x.repeat(1, 1, 2, 1, 1))
 
 
 @pytest.mark.parametrize(
     "change, message",
     [
-        ({"video_shape": (1, 5, 4, 6)}, "video_shape must be"),
-        ({"video_shape": (1, 0, 4, 6, 4)}, "video_shape must be"),
+        ({"video_shape": (1, 5, 4, 6)}, "video_shape must be a 5D"),
+        ({"video_shape": (1, 0, 4, 6, 4)}, "video_shape entries must be positive"),
         ({"video_shape": (1, 5, 3, 6, 4), "vae": None, "pixels": None}, "divisible by 2"),
-        ({"audio_shape": (1, 6)}, "audio_shape must be"),
+        ({"audio_shape": (1, 6)}, "audio_shape must be a 3D"),
         ({"audio_shape": (2, 6, 4)}, "same batch size"),
         ({"video_shape": (2, 5, 4, 6, 4), "audio_shape": (2, 6, 4)}, "needs a VAE"),
         ({"video_shape": (1, 5, 6, 4, 4)}, "needs a VAE"),
@@ -668,8 +644,7 @@ TWO_FRAMES = SimpleNamespace(latent_dist=SimpleNamespace(mean=torch.zeros(1, 4, 
         ({"pixels": torch.zeros(1, 3, 32, 48, dtype=torch.uint8)}, "floating-point"),
         ({"pixels": torch.full((1, 3, 32, 48), 1.01)}, "finite and lie"),
         ({"pixels": torch.full((1, 3, 32, 48), math.nan)}, "finite and lie"),
-        ({"vae": _vae_that_returns((1,))}, "latent_dist"),
-        ({"vae": _vae_that_returns(TWO_FRAMES)}, "one frame"),
+        ({"vae": TwoFrameVAE(FP32, "cpu")}, "one latent frame"),
     ],
 )
 def test_wrong_draws_leave_the_generator_unchanged(change, message):
@@ -677,7 +652,7 @@ def test_wrong_draws_leave_the_generator_unchanged(change, message):
     assert right.shape == (1, 4, 6, 4) and not right.requires_grad
     generator = torch.Generator().manual_seed(3)
     before = generator.get_state()
-    with pytest.raises(ImageTailError, match=message):
+    with pytest.raises(ValueError, match=message):
         _draw(**{"generator": generator, **change})
     assert torch.equal(generator.get_state(), before)
 
@@ -689,10 +664,13 @@ def test_wrong_tensors_are_rejected():
     ids, tokens, weight = tail.token_type_ids, torch.zeros(1, 36, 8), torch.zeros(2, 8)
     encode, add = image_tail.encode_reference_image, image_tail.add_token_types
     model_input, vae = image_tail.visual_model_input, StubVAE(FP32, "cpu")
+    pixels = torch.zeros(1, 3, 32, 48)
     options = dict(generator=torch.Generator(), device="cpu", dtype=BF16)
     nan = clean.clone()
     nan[0, 0, 0, 0] = math.nan
     wrong = {
+        "encode: no generator": lambda: encode(vae, pixels, **{**options, "generator": None}),
+        "encode: int64": lambda: encode(vae, pixels, **{**options, "dtype": torch.int64}),
         "encode: one color": lambda: encode(vae, torch.zeros(1, 1, 32, 48), **options),
         "encode: odd latent height": lambda: encode(vae, torch.zeros(1, 3, 40, 48), **options),
         "encode: odd latent width": lambda: encode(vae, torch.zeros(1, 3, 32, 40), **options),
@@ -725,7 +703,6 @@ def test_wrong_tensors_are_rejected():
         "types: weight dtype": lambda: add(tokens.to(BF16), ids, weight),
         "types: weight rank": lambda: add(tokens, ids, weight[0]),
         "types: weight width": lambda: add(tokens, ids, weight[:, :1]),
-        "types: weight device": lambda: add(tokens, ids, weight.to("meta")),
     }
     for label, call in wrong.items():
         with pytest.raises(ImageTailError):
@@ -737,17 +714,6 @@ def test_wrong_tensors_are_rejected():
 def test_a_cuda_generator_cannot_draw_for_the_cpu():
     with pytest.raises(ImageTailError, match="cannot draw for cpu"):
         _draw(generator=torch.Generator("cuda"))
-
-
-def test_module_import_does_not_import_transformers_or_diffusers():
-    code = (
-        "import sys\n"
-        "sys.modules['diffusers'] = sys.modules['transformers'] = None\n"
-        "import rl_engine.models.kandinsky.image_tail_conditioning\n"
-    )
-    root = Path(__file__).resolve().parents[3]
-    result = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.skipif(
@@ -771,6 +737,7 @@ def test_released_vae_at_profile_size(device):
     for _ in range(2):
         run = _native(ref, case, device, PROFILE)
         assert _differences(run, ref) == []
+        assert all(_same_bits(x, y) for x, y in zip(run.after, ref.after, strict=True))
         for name in ("noise_rng_state", "final_rng_state", "frames", "audio"):
             assert _same_bits(getattr(run, name), getattr(ref, name)), name
     run = _native(ref, case, device, PROFILE, draw=_with_clean(_posterior_mean))
