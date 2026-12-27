@@ -115,12 +115,28 @@ def test_config_fields(root, part, field):
             [("time_mlp_in.bias", ("F32", (3,)))],
             [("time_mlp_in.bias", ("BF16", (3,)))],
         ),
-        ({"state_proj.bias": torch.zeros(3)}, [], [("state_proj.bias", ("F32", (3,)))]),
+        (
+            {f"state_proj.{i}": torch.zeros(3) for i in range(4)},
+            [],
+            [(f"state_proj.{i}", ("F32", (3,))) for i in range(3)],
+        ),
+        (
+            {
+                f"time_mlp_{name}": None
+                for name in ("in.bias", "in.weight", "out.bias", "out.weight")
+            },
+            [
+                ("time_mlp_in.bias", ("F32", (3,))),
+                ("time_mlp_in.weight", ("F32", (3, 3))),
+                ("time_mlp_out.bias", ("F32", (3,))),
+            ],
+            [],
+        ),
     ],
-    ids=["missing", "dtype", "extra"],
+    ids=["missing", "dtype", "four-extra", "four-missing"],
 )
 def test_wrong_header(root, tensors, missing, unexpected):
-    """The header is compared first, so no file is hashed."""
+    """The header is compared first, so no file is hashed. The error names up to three tensors."""
     path = root / "model.safetensors"
     tensors = load_file(path) | tensors
     save_file({name: x for name, x in tensors.items() if x is not None}, path)
@@ -206,7 +222,10 @@ def test_spatial_inputs():
     for slot, valid in zip(slots, (True, True, False)):
         assert inputs["image"][slot].shape == (10, 224, 224, 3)
         assert inputs["image_mask"][slot].tolist() == [valid] * 10
+        assert inputs["image_mask"][slot].dtype == torch.bool
     assert not inputs["image"]["right_wrist_0_rgb"].any()
+    assert inputs["tokenized_prompt"].dtype == torch.int64
+    assert inputs["tokenized_prompt_mask"].dtype == torch.bool
     assert (
         weights_digest(inputs["image"])
         == "0864b1f0af6ab44e8c05f7f140732962b97bca243c8f5af662f4e317c8f4f94b"
