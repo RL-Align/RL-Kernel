@@ -24,25 +24,23 @@ On another GPU model, take `*-inputs.safetensors` from
 repeat only `run`. It writes `limits.json` for that GPU.
 
 The complete
-[record](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/blob/d8f96783c57862cc20bc48020925e74822ab968f/native_runs.json)
+[record](https://huggingface.co/datasets/abinzzz/pi05-libero-native-reference/blob/78d99ab41256460f0abd060e8473d200a8559f89/native_runs.json)
 has every operator for each denoising step.
 
 ## Native runs
 
 128 samples from the ten cases, three denoising steps, each of them once as the stochastic one. As
-in the recipe, RLinf samples 64 rows at once and trains on 128. The engine takes one request at a
-time. It cannot open this checkpoint, takes no token IDs and has no stochastic step, so the tool
-builds its model class directly and applies RLinf's step to its velocities. RLinf then scores each
-chain with its training forward, the invariant arm with `batch_invariant_ops` on both sides.
+in the recipe, RLinf samples 64 rows at once and trains on 128. The engine samples one request at a
+time here. It cannot open this checkpoint, takes no token IDs and has no stochastic step, so the
+tool builds its model class directly and applies RLinf's step to its velocities. RLinf then scores
+each chain with its training forward, the invariant arm with `batch_invariant_ops` on both sides.
 
 | Rollout | Stochastic step | Samples with another velocity | Velocity, relative L2 | Mean log-probability gap | Largest joint gap | Largest value gap |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | RLinf | 0 | 128 | 0.27 % | 0.0015 | 0.08 | 0.0036 |
 | RLinf | 1 | 128 | 0.31 % | 0.0023 | 0.11 | 0.0036 |
 | RLinf | 2 | 128 | 0.32 % | 0.0046 | 0.26 | 0.0036 |
-| RLinf, invariant | 0 | 0 | 0 | 0 | 0 | 0 |
-| RLinf, invariant | 1 | 0 | 0 | 0 | 0 | 0 |
-| RLinf, invariant | 2 | 0 | 0 | 0 | 0 | 0 |
+| RLinf, invariant | 0, 1, 2 | 0 | 0 | 0 | 0 | 0 |
 | vLLM-Omni, FP32 | 0 | 128 | 0.62 % | 0.0042 | 0.17 |  |
 | vLLM-Omni, FP32 | 1 | 128 | 0.75 % | 0.0065 | 0.27 |  |
 | vLLM-Omni, FP32 | 2 | 128 | 0.74 % | 0.0109 | 1.03 |  |
@@ -50,20 +48,21 @@ chain with its training forward, the invariant arm with `batch_invariant_ops` on
 | vLLM-Omni, BF16 | 1 | 128 | 0.89 % | 0.0059 | 0.41 |  |
 | vLLM-Omni, BF16 | 2 | 128 | 0.96 % | 0.0106 | 1.31 |  |
 
-The mean gap is over all action values, the joint gap sums the 35 values of one chunk. A joint gap
-of 1.31 changes the importance ratio by a factor of 3.7. The rollouts also differ from each other:
-with the same noise, the velocities of the other arms are 0.5 to 3.4 % away from those of RLinf, and
-still the log-probabilities that the rollouts store agree within 4e-6, because they depend only on
-the noise.
+The mean gap is the mean absolute difference over all action values, the joint gap the absolute sum
+of the 35 differences of one chunk. A joint gap of 1.31 changes the importance ratio by a factor of
+3.7. The rollouts also differ from each other: with the same noise, the velocities of the other arms
+are 0.5 to 3.4 % away from those of RLinf, and still the log-probabilities that the rollouts store
+agree within 4e-6, because at a given step they depend only on its noise.
 
-**Repeat.** Second runs of all rollouts and of all scoring forwards have equal bits. So have the 198
-gradients of a second training step, in both RLinf arms.
+**Repeat.** Second runs of all rollouts and of all scoring forwards differ by 0. The 198 gradients
+of a second training step have equal bits in both RLinf arms.
 
 **Operators.** Each operator also ran on the inputs that it has in RLinf, for one sample and all
 layers. The table has the largest relative L2 error over the three steps, in the wider dtype of both
-outputs. 0 means equal bits, and `r` that only the dtype of the output differs. Rounding to BF16
-alone gives about 1.7e-3. The input of the prefix, the SiLU of the time network, the pooling before
-the value head and its ReLUs are equal everywhere.
+outputs. 0 means equal bits, and `r` equal bits once rounded to the dtype of RLinf's output.
+Rounding to BF16 alone gives about 1.7e-3. The input of the prefix and the SiLU of the time network
+are equal everywhere, and so are the pooling before the value head and its ReLUs in the RLinf arms,
+the only ones with that head.
 
 | Operator | RLinf, invariant | vLLM-Omni, FP32 | vLLM-Omni, BF16 |
 | --- | ---: | ---: | ---: |
@@ -122,16 +121,18 @@ the value head and its ReLUs are equal everywhere.
 | `value_head.mlp.6` | 1.9e-7 |  |  |
 
 The rotated query and key of the BF16 engine are 15 to 26 % off, because `apply_pi_inference_dtype`
-rounds the rotary frequencies to BF16 too. RLinf keeps them in FP32.
+rounds the rotary frequencies to BF16 too, the layout of LeRobot and OpenPI. RLinf keeps them in
+FP32 unless `pytorch_numerics` is set, which the recipe does not do.
 
 ## Timing protocol
 
-One GPU, no other process on it. RLinf compiles its rotation, everything else is eager. RLinf allows
-TF32 matrix products, the engine does not. Each arm has 5 warm-up and 20 timed calls in each of
-three alternating rounds. A prediction is the prefix and all three denoising steps. A training step
-is forward and backward of one micro-batch of 128, prefix included, with gradients cleared before
-the timer starts. Report medians, and compare arms only by the ratio of medians within one job. Peak
-memory includes the weights.
+One GPU, no other process on it. RLinf compiles its gated GELU and gated residuals, and without
+`batch_invariant_ops` its rotation too. Everything else is eager. RLinf allows TF32 matrix products,
+the engine does not. Each arm has 5 warm-up and 20 timed calls in each of three alternating rounds.
+A prediction is one call for 1 or 64 samples, with the prefix and all three denoising steps, step 1
+as the stochastic one. A training step is forward and backward of one micro-batch of 128, prefix
+included, with gradients cleared before the timer starts. Report medians, and compare arms only by
+the ratio of medians within one job. Peak memory includes the weights.
 
 | Arm | Prediction, 1 sample | Prediction, 64 samples | Training step | Optimizer step |
 | --- | ---: | ---: | ---: | ---: |
