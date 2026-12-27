@@ -119,6 +119,12 @@ def linear_logp_logits_bf16_to_dlogits(
 ) -> torch.Tensor: ...
 def embedding_sm90_forward(token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor: ...
 def embedding_sm90_forward_fp32(token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor: ...
+def k31_vision_merge_forward(
+    text_rows: torch.Tensor, vision_feats: torch.Tensor, src_map: torch.Tensor
+) -> torch.Tensor: ...
+def k31_vision_merge_backward(
+    grad_out: torch.Tensor, inv_text: torch.Tensor, inv_feat: torch.Tensor
+) -> list[torch.Tensor]: ...
 def lm_head_sm90_forward(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -890,6 +896,15 @@ def stable_topk_per_row_out(
     indices: torch.Tensor,
     top_k: int,
     threads: int = 0,
+) -> None: ...
+def topk_divergence_out(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    first_rank: torch.Tensor,
+    a_only: torch.Tensor,
+    b_only: torch.Tensor,
+    summary: torch.Tensor,
+    key_bits: int = 32,
 ) -> None: ...
 def silu_and_mul_clamp_quant_forward(
     z: torch.Tensor, limit: float, scale_ue8m0: bool, write_h: bool
