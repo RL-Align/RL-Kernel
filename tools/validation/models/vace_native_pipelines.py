@@ -38,7 +38,7 @@ WARMUP, REPEATS, ROUNDS = 5, 20, 3
 RUN_FIELDS = {
     *("schema_version", "run_id", "job", "arm", "round", "started_at", "command"),
     *("inputs", "sources", "environment", "settings", "attention", "pair_ms", "memory"),
-    "condition_sha256",
+    *("condition_sha256", "load_average"),
 }
 INPUT_FIELDS = {
     *("fixture", "fixture_sha256", "reference_image_sha256", "initial_latents_sha256"),
@@ -56,7 +56,7 @@ REPORT_FIELDS = {
 ARM_FIELDS = {"sources", "settings", "attention", "versions", "commands", "run_ids", "memory"}
 TIMING_FIELDS = {
     *("step", "warmup", "repeats", "rounds", "order", "median_ms", "round_median_ms"),
-    *("ratio_to_diffusers_by_round", "pair_ms"),
+    *("ratio_to_diffusers_by_round", "pair_ms", "load_average"),
 }
 # Channels of the condition: content to keep, content to change, mask.
 PARTS = {"kept": slice(0, 16), "changed": slice(16, 32), "mask": slice(32, 96)}
@@ -272,9 +272,11 @@ def run(args, cache: Path) -> None:
     }
     torch.manual_seed(fixture["seeds"]["rollout"])
     with torch.no_grad():
+        load = [os.getloadavg()[0]]
         meter = Meter(transformer, condition)
         output = sample(fixture["sampler"]["num_inference_steps"], images, latents.cuda())
         timesteps = meter.close()
+        load.append(os.getloadavg()[0])
         if output.shape != latents.shape or not output.isfinite().all():
             raise RuntimeError("the pipeline did not return finite latents of the fixture's shape")
         # The same inputs again, so that the profiler does not touch the timed steps.
@@ -332,6 +334,7 @@ def run(args, cache: Path) -> None:
         },
         "attention": attention,
         "pair_ms": meter.pair_ms,
+        "load_average": load,
         "memory": meter.memory,
         "condition_sha256": tensor_sha256(received[condition]),
     }
@@ -365,11 +368,18 @@ def check_run(record: Mapping[str, Any]) -> None:
     pairs = record["pair_ms"]
     if len(pairs) != WARMUP + REPEATS or not all(math.isfinite(t) and t > 0 for t in pairs):
         raise ValueError(f"{label}: expected {WARMUP + REPEATS} positive step times")
+    if len(record["load_average"]) != 2:
+        raise ValueError(f"{label}: expected the load average before and after the steps")
     if not all(type(value) is int and value > 0 for value in record["memory"].values()):
         raise ValueError(f"{label}: memory must be positive")
     attention = record["attention"]
     if (attention["backend"], attention["query_dtype"]) != ("flash", "c10::BFloat16"):
         raise ValueError(f"{label}: unexpected attention {attention}")
+    # A digest of the results does not show the dtype that the weights were loaded in.
+    dtypes = record["settings"]["transformer_dtypes"]
+    want = "torch.float32" if record["arm"] == "recipe" else "torch.bfloat16"
+    if max(dtypes, key=dtypes.get) != want:
+        raise ValueError(f"{label}: the weights are {dtypes}, not {want}")
     if (record["arm"] == "omni-compiled") != bool(attention["compiled_regions"]):
         raise ValueError(f"{label}: {attention['compiled_regions']} compiled regions")
 
@@ -490,6 +500,10 @@ def build_report(
                 arm: [a / b for a, b in zip(medians[arm], medians["diffusers"])] for arm in ARMS
             },
             "pair_ms": {arm: [r["pair_ms"] for r in found] for arm, found in by_arm.items()},
+            # One-minute load of the host before and after the steps. A busy host slows the launches.
+            "load_average": {
+                arm: [r["load_average"] for r in found] for arm, found in by_arm.items()
+            },
         },
         "condition_difference": {
             f"{arm}_vs_recipe": condition_difference(
