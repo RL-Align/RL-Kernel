@@ -144,6 +144,7 @@ class Tap:
         self.sums: list[list[Any]] = []  # per evaluation: [velocity, block 0, ...] of (d2, r2)
         self.evaluation = -1
         self.last_input: Any = None  # of any arm: the latent whose KV a chunk commits
+        self.first_input_equal: bool | None = None  # noise (or clean head) bitwise the reference's
 
     def start(self, mode: str, *, force_step: bool = False, force_layer: bool = False) -> None:
         self.mode, self.force_step, self.force_layer = mode, force_step, force_layer
@@ -172,6 +173,10 @@ class Tap:
             raise RuntimeError(
                 f"evaluation {self.evaluation} is step {step}, not {self.steps[self.evaluation]}"
             )
+        if self.evaluation == 0:
+            import torch
+
+            self.first_input_equal = torch.equal(video, self.inputs[0])
         self.sums.append([None])
         return self.inputs[self.evaluation].clone() if self.force_step else video
 
@@ -439,6 +444,8 @@ def run_case(
         }
         if arm != "bf16":
             row["steps"] = list(tap.steps)
+            row["evaluations"] = tap.evaluation + 1
+            row["first_input_equal"] = tap.first_input_equal
             row["sums"] = reduce(tap.stop())  # [evaluation][velocity, block 0, ...][d2, r2]
         rows.append(row)
         latents.setdefault(f"{arm}.{mode}", []).append(out.cpu())
@@ -614,7 +621,9 @@ def worker(argv: list[str]) -> None:
 
 
 def _calls_only(row: dict[str, Any]) -> dict[str, Any]:
-    return {k: row[k] for k in ("case", "seed", "arm", "mode", "chunk", "calls", "finite")}
+    """The rows of ranks other than 0: what every rank must confirm for itself."""
+    keys = ("case", "seed", "arm", "mode", "chunk", "calls", "finite", "first_input_equal")
+    return {k: row[k] for k in keys if k in row}
 
 
 def _session(case: dict[str, Any], task: str) -> list[Any]:
