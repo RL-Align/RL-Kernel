@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import InitVar, dataclass, field, fields
 from types import MappingProxyType
@@ -54,16 +54,16 @@ class WanEnvironment(JsonRecord):
 
 @dataclass(frozen=True)
 class WanKernel(JsonRecord):
-    """One call site's exact launch shape and named parallel degrees (TP, SP, CFG)."""
+    """Pin the feature dimensions of one row and the parallel degrees (TP, SP, CFG)."""
 
     kernel_id: str
-    shape: tuple[int, ...]
+    feature_shape: tuple[int, ...]
     dtype: str
     topology: Mapping[str, int]
     compiled: bool
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "shape", tuple(self.shape or ()))
+        object.__setattr__(self, "feature_shape", tuple(self.feature_shape or ()))
         object.__setattr__(self, "dtype", normalize_dtype(self.dtype))
         object.__setattr__(self, "topology", freeze_json(self.topology))
 
@@ -71,8 +71,8 @@ class WanKernel(JsonRecord):
         kernel = _identity(f"{name}: kernel ID", self.kernel_id)
         if kernel.lower().rpartition(".")[-1] == "unidentified":
             raise ValueError(f"{name}: unresolved kernel ID")
-        if not self.shape or any(type(d) is not int or d <= 0 for d in self.shape):
-            raise ValueError(f"{name}: unknown shape {self.shape}")
+        if not self.feature_shape or any(type(d) is not int or d <= 0 for d in self.feature_shape):
+            raise ValueError(f"{name}: unknown feature shape {self.feature_shape}")
         if self.dtype not in ("bfloat16", "float32"):
             raise ValueError(f"{name}: unsupported dtype {self.dtype}")
         if not self.topology or any(type(n) is not int or n <= 0 for n in self.topology.values()):
@@ -88,8 +88,8 @@ class WanKernelReadback(WanKernel):
     fallback: bool
 
 
-# Drain one completed execution, including repeated launches at the same site.
-Launches = Iterator[tuple[str, WanKernelReadback]]
+# Each launch reports (site, kernel, rows). Batching and CFG packing can change rows.
+Launches = Iterator[tuple[str, WanKernelReadback, int]]
 RunProvider = Callable[[], tuple[WanEnvironment, Launches]]
 
 
@@ -124,12 +124,13 @@ class WanBackendProfile(WanEnvironment):
 
 @dataclass(frozen=True)
 class WanBackendReadback(JsonRecord):
-    """Validate every launch and keep just one verified record per site and its count."""
+    """Validate every launch and retain per-site row counts outside the profile ID."""
 
     requested: WanBackendProfile
     provider: InitVar[RunProvider]
     actual: WanBackendProfile = field(init=False)
     call_counts: Mapping[str, int] = field(init=False)
+    row_counts: Mapping[str, tuple[int, ...]] = field(init=False)
     profile_id: str = field(init=False)
 
     def __post_init__(self, provider: RunProvider) -> None:
@@ -144,9 +145,9 @@ class WanBackendReadback(JsonRecord):
 
         expected = self.requested.operators
         observed = {}
-        counts: Counter[str] = Counter()
+        row_counts: dict[str, list[int]] = defaultdict(list)
         kernel_fields = fields(WanKernel)
-        for name, launch in launches:
+        for name, launch, rows in launches:
             request = expected.get(name)
             if request is None:
                 raise ValueError(f"{name}: unexpected Wan operator")
@@ -156,6 +157,8 @@ class WanBackendReadback(JsonRecord):
                 raise ValueError(f"{name}: missing runtime kernel readback")
             if launch.fallback is not False:
                 raise ValueError(f"{name}: strict execution forbids fallback")
+            if type(rows) is not int or rows <= 0:
+                raise ValueError(f"{name}: invalid row count {rows!r}")
             launch.validate(name)
             for item in kernel_fields:
                 key = item.name
@@ -163,12 +166,22 @@ class WanBackendReadback(JsonRecord):
                 if got != wanted:
                     raise ValueError(f"{name}: {key} mismatch, requested {wanted!r}, got {got!r}")
             observed[name] = launch
-            counts[name] += 1
+            row_counts[name].append(rows)
 
         missing = expected.keys() - observed.keys()
         if missing:
             raise ValueError(f"missing runtime kernel readback for {sorted(missing)}")
+
+        # Keep provider diagnostics in the readback, outside the stable profile ID.
         actual = WanBackendProfile(**runtime, operators=observed)
+        identity_fields = fields(WanKernelReadback)
+        kernels = {
+            name: {item.name: getattr(launch, item.name) for item in identity_fields}
+            for name, launch in observed.items()
+        }
+        digest = canonical_fingerprint({**runtime, "operators": kernels})
+        call_counts = {name: len(counts) for name, counts in row_counts.items()}
         object.__setattr__(self, "actual", actual)
-        object.__setattr__(self, "call_counts", MappingProxyType(counts))
-        object.__setattr__(self, "profile_id", f"wan-strict-v1:{canonical_fingerprint(actual)}")
+        object.__setattr__(self, "call_counts", MappingProxyType(call_counts))
+        object.__setattr__(self, "row_counts", freeze_json(row_counts))
+        object.__setattr__(self, "profile_id", f"wan-strict-v1:{digest}")
