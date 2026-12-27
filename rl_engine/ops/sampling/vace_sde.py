@@ -117,8 +117,9 @@ def vace_sde_step(
 
     Not checked here:
 
-    - ``sigmas[0]`` as ``sigma_max`` passes at every step if it is below 1. A caller with a record
-      takes both values from the record's table, not from its steps, which can be a part of it.
+    - Whether the four sigmas are the right entries of one table. Values that fit together pass:
+      ``sigmas[0]`` as ``sigma_max`` passes at every step if it is below 1. A caller with a record
+      takes both ends from the record's table, not from its steps, which can be a part of it.
     - Reference frames that are missing in all tensors. Compare the frame count with the record.
     - NaN and Inf in the latents, which go into the result, and the scale and dtype of CFG.
 

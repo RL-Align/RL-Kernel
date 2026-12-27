@@ -3,6 +3,8 @@
 
 """CPU and CUDA checks for the Identity-GRPO step of Wan VACE (RFC #1353 row 07)."""
 
+import math
+
 import pytest
 import torch
 
@@ -192,6 +194,22 @@ def test_has_the_recipes_bits(name, dtype, device):
             _check(key, actual, expected, _gradient_tiers(name, table), gradient=True)
         else:
             _check(key, actual, expected, "elementwise")
+
+
+def test_log_of_std_is_rounded_once(device):
+    """At the mean, a log-probability of one value is ``-log(std) - log(sqrt(2 * pi))``.
+
+    An FP32 ``log`` misses the last bit on a few of these steps, and card and host miss it on
+    different ones.
+    """
+    sigma = torch.linspace(0.05, 0.95, 1 << 17)
+    zeros = torch.zeros(len(sigma), 1, 1, 1, 1, device=device)
+    result = vace_sde_step(
+        zeros, zeros, sigma, sigma - 0.04, prev_sample=zeros, sigma_max=0.96875, sigma_min=0.0
+    )
+    log_std = torch.tensor([math.log(std) for std in result.std_dev_t.flatten().tolist()])
+    constant = torch.tensor(math.log(2 * math.pi) / 2, dtype=torch.float32)
+    assert torch.equal(result.log_prob.cpu(), -log_std.float() - constant)
 
 
 def test_reference_frames_count(device):
