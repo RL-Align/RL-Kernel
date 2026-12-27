@@ -4,6 +4,7 @@
 
 import json
 import math
+from collections import Counter
 from dataclasses import replace
 
 import pytest
@@ -12,6 +13,7 @@ import torch
 from rl_engine.contracts.numerical import load_contract
 from rl_engine.validation.models.longcat_video_avatar import fixture_comparators
 from rl_engine.validation.models.longcat_video_avatar import threshold_registry as registry
+from rl_engine.validation.models.longcat_video_avatar.strict_profile import load_profiles
 from rl_engine.validation.models.longcat_video_avatar.threshold_registry import (
     RunCheck,
     RunTensor,
@@ -236,10 +238,19 @@ def test_schema_round_trip_and_known_profiles(tmp_path):
         load_registry([PROFILE], path)
 
 
-def test_shipped_registry_is_empty(tmp_path):
-    """Row 41 adds the first limits."""
-    assert load_registry([]) == ()
-    save([], tmp_path / "thresholds.json")
+def test_proposed_file_loads(tmp_path):
+    """The limits of row 41: five blocks with ten tensors each, and three of the whole model."""
+    entries = load_registry(load_profiles())
+    blocks = Counter(entry.block for entry in entries)
+    assert blocks == {
+        **{f"blocks.{i}": 10 for i in (0, 12, 24, 36, 47)},
+        **dict.fromkeys(("model", "x_embedder", "t_embedder"), 1),
+    }
+    for entry in entries:
+        assert entry.approval_url is None  # so ``grade`` refuses it
+        assert len(set(entry.inputs)) == 8  # one for each step
+        assert entry.calibration_case_id == "ai2v-seed17"
+    save(entries, tmp_path / "thresholds.json")
     assert registry.THRESHOLDS_PATH.read_text() == (tmp_path / "thresholds.json").read_text()
 
 
