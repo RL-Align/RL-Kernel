@@ -42,7 +42,6 @@ if TYPE_CHECKING:  # Pillow is not a base dependency; only the keyframe path imp
     from PIL import Image
 
 WORKFLOW = "fl2va"
-ANCHORS = ("first", "last")
 # Zero, first, last, first-and-last: the four keyframe signatures the released model supports.
 ANCHOR_SETS: tuple[tuple[str, ...], ...] = ((), ("first",), ("last",), ("first", "last"))
 
