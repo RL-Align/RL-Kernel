@@ -84,30 +84,71 @@ No command replaces an existing output. `finish` computes the velocity differenc
 again from the stored tensors, and stops if they differ. It also stops if the recipe's sampler or
 trainer step does not repeat the recorded log-probabilities exactly.
 
+## Results
+
+One RTX PRO 6000 Blackwell Server Edition, driver 580.105.08, PyTorch 2.14.0, batch 1. Differences
+are relative L2, the largest over all recorded steps and both CFG branches. Two values are without
+and with the adapter.
+
+| Largest difference | `noref` | `recipe` | `long` |
+| --- | --- | --- | --- |
+| Velocity, BF16 against FP32 (sets the limit) | 0.0127 / 0.0125 | 0.0292 / 0.0291 | 0.0477 / 0.0467 |
+| Hints, BF16 against FP32 (sets the limits) | 0.0295 / 0.0313 | 0.0342 / 0.0363 | 0.0482 / 0.0492 |
+| Velocity, BF16 weights against BF16 autocast | 0.0068 / 0.0066 | 0.0276 / 0.0276 | 0.0107 / 0.0115 |
+| Velocity, recipe against Diffusers in autocast | 0 / 0 | 0 / 0 | 0 / 0 |
+| Velocity, `omni` against `diffusers_bf16` | 0.0089 | 0.0307 | 0.0183 |
+| Velocity, `omni` against `diffusers_fp32` | 0.0138 | 0.0285 | 0.0572 |
+
+- **Repeats** — Four processes of `diffusers` gave equal velocity and hint errors at every step. The
+  errors of the two blocks differ between processes, in relative L2 by at most 1.8e-4 without and
+  1.6e-3 with the adapter.
+- **vLLM-Omni** — It does not repeat the bits of Diffusers: velocity and hints differ at every step.
+  The cause is not found. The control, the timestep of another step, differs from `diffusers_bf16`
+  at least 3.4 times as much as the engine does at the same step and branch.
+
 ## Limits and what they refuse
 
-A limit is twice the largest difference between `diffusers_bf16` and `diffusers_fp32`, one for each
-tensor name over all recorded steps, branches and fixtures, separate with and without the adapter.
-The errors of these wrong results are in `controls` and `other_step` in `report` of `metrics.json`:
+[`vace-native-limits.json`](vace-native-limits.json) has the limits. A limit is twice the largest
+difference between `diffusers_bf16` and `diffusers_fp32`, one for each tensor name over all recorded
+steps, branches, fixtures and processes, separate with and without the adapter. Each tensor has a
+limit for the relative L2 and one for the largest error over the RMS of the reference.
 
-- At every step and in both CFG branches: scale 0.9, the exchange of the two middle hints in the main
-  chain, each of the 14 pairs of neighbouring hint tensors, and the other CFG branch.
-- For every ordered pair of the six captured steps: the outputs and gradients of the other step.
+| Limits, relative L2 | Without adapter | With adapter |
+| --- | --- | --- |
+| Velocity | 0.0954 | 0.0934 |
+| Hints | 0.0246 to 0.0965 | 0.0248 to 0.0984 |
+| Block outputs | 0.0062 to 0.0093 | 0.0063 to 0.0095 |
+| Block input gradients | 0.0084 to 0.0172 | 0.0090 to 0.0161 |
+| Block weight gradients | 0.0036 to 0.0550 | 0.0090 to 0.0413 |
 
-The missing adapter can be computed from the stored tensors of the arms with and without it.
+**All three fixtures set the limits, and none is held out.** The limits belong to this card, driver
+and these versions.
 
-| Wrong result | Refused by |
-| --- | --- |
-| Hint tensors of two neighbouring control blocks swapped | the hint limits |
-| Gradients of another captured step | the gradient limits |
-| Adapter left out | the hint limits and the limits of `vace_blocks.7` and `blocks.14` |
-| Another hint scale than the recorded one, as declared input | the comparison of `hint_scales` |
-| Velocity of the other CFG branch | the velocity limit at a few steps only |
-| Hint scale 0.9 inside the operator | **not by these limits** |
-| The two middle hints swapped where the main chain adds them | **not by these limits** |
+The next table counts how often a wrong result is refused. The errors are in `controls` and
+`other_step` in `report` of `metrics.json`. Those of the missing adapter come from the stored
+tensors of the arms with and without it. The 72 places are 36 steps in two CFG branches.
 
-The velocity limit is wide: at most steps it refuses neither the last three nor a missing adapter.
-So a comparison must include hints and blocks, not velocity alone.
+| Wrong result | Compared | Refused, without adapter | With adapter |
+| --- | --- | ---: | ---: |
+| Hint tensors of two neighbouring control blocks swapped | hints | 1008 of 1008 | 1008 of 1008 |
+| Another captured step, 30 ordered pairs | all block tensors | 1950 of 1950 | 1230 of 1230 |
+| The other CFG branch | velocity | 10 of 72 | 10 of 72 |
+| The other CFG branch | at least one hint | 55 of 72 | 60 of 72 |
+| Adapter left out | velocity | | 1 of 72 |
+| Adapter left out, one step of each fixture | hint tensors | | 22 of 45 |
+| Adapter left out, six steps | block outputs and input gradients | | 54 of 54 |
+| Hint scale 0.9 inside the operator | velocity | **1 of 72** | **1 of 72** |
+| Two middle hints swapped where the main chain adds them | velocity | **2 of 72** | **2 of 72** |
 
-The last two also pass the other limits. The hints are recorded before the scale, and the block
-replays do not contain the scaled addition. Row 05 of the RFC tests that addition.
+**The velocity limit is wide**, because step 0 of `long` sets it. A comparison must include hints
+and blocks, not velocity alone.
+
+The hints and blocks do not show the last two rows either: the hints are recorded before the scale,
+and the block replays do not contain the scaled addition. Row 05 of the RFC tests that addition.
+Another scale as *declared input* is refused by the comparison of `hint_scales`.
+
+**One element can fail a block tensor.** If the largest element moves by one BF16 step, the error
+over RMS alone is above its limit for 14 of 636 block tensors and steps. The relative L2 stays
+within its limit in all of them. This was computed by changing one element on purpose. The
+comparison makes no exception. To recognise the case, check that only the error over RMS fails, and
+that one element is about one BF16 step off.
