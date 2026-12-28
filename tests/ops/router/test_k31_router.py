@@ -555,3 +555,39 @@ def test_rowwise_det_gemm_option_still_works(pipeline):
     a = fwd(h, w, b, contract, gemm="rowwise")
     c = fwd(h[:1], w, b, contract, gemm="rowwise")
     assert _same(a[2][:1], c[2])
+
+
+@pytest.mark.parametrize("arg", [1, 3, 4])
+def test_topk_rejects_foreign_buffers(arg):
+    import rl_engine._C as ext
+
+    args = [torch.zeros(1, E, device="cuda"), torch.zeros(E, device="cuda"), SCALE,
+            torch.empty(1, K, device="cuda"), torch.empty(1, K, dtype=torch.int32, device="cuda")]
+    args[arg] = args[arg].cpu()
+    with pytest.raises(RuntimeError, match="logits device"):
+        ext.k31_router_topk(*args)
+
+
+@pytest.mark.parametrize("arg", [1, 2, 3, 5])
+def test_backward_rejects_foreign_buffers(arg):
+    import rl_engine._C as ext
+
+    args = [torch.zeros(1, E, device="cuda"), torch.zeros(1, K, dtype=torch.int32, device="cuda"),
+            torch.ones(1, K, device="cuda"), torch.zeros(E, 128, device="cuda"), SCALE,
+            torch.empty(1, 128, device="cuda")]
+    args[arg] = args[arg].cpu()
+    with pytest.raises(RuntimeError, match="logits device"):
+        ext.k31_router_backward_dx(*args)
+
+
+def test_fp16_hidden_gradient():
+    from rl_engine.ops.router.k31_router import k31_router
+
+    hidden = torch.randn(1, H, device="cuda", dtype=torch.float16, requires_grad=True)
+    gate = torch.randn(E, H, device="cuda") * 0.01
+    bias = torch.zeros(E, device="cuda")
+    grad = []
+    for x in (hidden, hidden.detach().float().requires_grad_()):
+        weights, _ = k31_router(x, gate, bias, K31RouterContract())
+        grad.append(torch.autograd.grad(weights[0, 0], x)[0])
+    assert torch.equal(grad[0], grad[1].half())
