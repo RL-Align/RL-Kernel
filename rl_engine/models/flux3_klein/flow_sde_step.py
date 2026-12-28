@@ -38,7 +38,6 @@ def flow_sde_step(
     The sigmas have the shape [B], and ``sigma_max`` is the second one of the schedule. The
     log-probability always comes from the next latent, never from the noise.
     """
-    model_output, sample = model_output.float(), sample.float()
     view = (-1, *[1] * (sample.ndim - 1))
     sigma, next_sigma, sigma_max = (x.view(view) for x in (sigmas, next_sigmas, sigma_max))
     dt = next_sigma - sigma
