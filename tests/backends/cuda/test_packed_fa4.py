@@ -9,7 +9,7 @@ from rl_engine.backends.cuda.attention.flash_attn import (
     StrictFlashAttentionUnavailable,
     packed_kernel_id,
 )
-from tests.backends.cuda.packed_checks import check_accuracy, check_packed
+from tests.backends.cuda.packed_checks import check_accuracy, check_packed, require_packed_core
 
 
 @pytest.mark.parametrize(
@@ -33,11 +33,11 @@ def test_bad_layout(qs, ks, causal):
         core.forward_packed_with_lse(x, x, x, q_lengths=qs, kv_lengths=ks, causal=causal)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.cuda_only
 @pytest.mark.parametrize("causal,hk", [(True, 4), (False, 2)])
 def test_packed(causal, hk):
     torch.manual_seed(12)
-    core = StrictFlashAttention4Core()
+    core = require_packed_core(gqa=hk != 4)
     qs = (271, 303)
     ks = qs if causal else (280, 340)
     q, k, v, dy = [
@@ -71,9 +71,9 @@ def test_packed(causal, hk):
         assert torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.cuda_only
 def test_offset_cache_across_rollout_and_training():
-    core = StrictFlashAttention4Core()
+    core = require_packed_core()
     x = torch.randn(90, 4, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
 
     def run(ns):
@@ -97,9 +97,9 @@ def test_offset_cache_across_rollout_and_training():
     assert len(core._packed_offsets) == 3
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.cuda_only
 def test_single_unmasked_requires_varlen(monkeypatch):
-    core = StrictFlashAttention4Core()
+    core = require_packed_core()
     monkeypatch.setattr(core, "_paged_op", None)
     monkeypatch.setattr(core, "_op", lambda *a, **kw: pytest.fail("unexpected plain fallback"))
     q = torch.empty(320, 4, 128, dtype=torch.bfloat16, device="cuda")
@@ -108,7 +108,7 @@ def test_single_unmasked_requires_varlen(monkeypatch):
         core.forward_packed_with_lse(q, k, k, q_lengths=(320,), kv_lengths=(512,), causal=False)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.cuda_only
 @pytest.mark.parametrize(
     "heads,kv_heads,qs,ks,causal",
     [
@@ -120,7 +120,7 @@ def test_single_unmasked_requires_varlen(monkeypatch):
 )
 def test_three_sequences_and_controls(heads, kv_heads, qs, ks, causal, monkeypatch):
     torch.manual_seed(1475)
-    core = StrictFlashAttention4Core()
+    core = require_packed_core(gqa=heads != kv_heads)
     plain, packed = core._op, core._paged_op
     gqa = heads != kv_heads
 
@@ -225,9 +225,9 @@ def test_reject_auto_backward_fold(monkeypatch):
         StrictFlashAttention4Core._packed_backward_fold("test_packed_api")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.cuda_only
 def test_prefix_gradients_and_stored_keys():
-    core = StrictFlashAttention4Core()
+    core = require_packed_core(gqa=True)
 
     def call(batch):
         q, k, v, pk, pv = zip(*batch, strict=True)
@@ -241,3 +241,12 @@ def test_prefix_gradients_and_stored_keys():
         ).out
 
     check_packed(call, heads=4, kv_heads=2, lengths=(287, 351), prefix=(17, 61))
+
+
+def test_missing_cute_provider_skips_gpu_cases(monkeypatch):
+    from tests.backends.cuda import packed_checks
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(packed_checks, "find_spec", lambda module: None)
+    with pytest.raises(pytest.skip.Exception, match="CuTe provider"):
+        require_packed_core()

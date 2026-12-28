@@ -1,9 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+from importlib.util import find_spec
+
+import pytest
 import torch
 
+from rl_engine.backends.cuda.attention.flash_attn import (
+    _FA4_API_SOURCES,
+    StrictFlashAttention4Core,
+    StrictFlashAttentionUnavailable,
+)
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+
+
+def require_packed_core(*, gqa=False):
+    """Skip missing optional providers, but surface broken installations and kernel errors."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    for module in _FA4_API_SOURCES:
+        try:
+            if find_spec(module) is not None:
+                break
+        except ModuleNotFoundError as exc:
+            if not module.startswith(f"{exc.name}."):
+                raise
+    else:
+        pytest.skip("requires a FlashAttention CuTe provider")
+    core = StrictFlashAttention4Core()
+    if gqa:
+        try:
+            core._packed_backward_fold(core.api_source)
+        except StrictFlashAttentionUnavailable as exc:
+            pytest.skip(str(exc))
+    return core
 
 
 def check_accuracy(actual, reference):
