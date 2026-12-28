@@ -1911,9 +1911,12 @@ constructed/parsed. `from_dict`/fingerprint canonicalization runs before validat
   `validate_kv_recipe_id` syntax/valid-fixture parity-tested against QW4-05 `Endpoint`,
   local deny-token checks stricter). Imports no `qwen4.py`
   and no `rl_engine.integrations`; Qwen4 module imports it one-way.
-- `rl_engine/runtime/provenance/qwen4.py`: Qwen4 constants/geometry/layer IDs/catalogs,
-  model identity, cache observations, runtime record/verdict/issue codes, Qwen4 operator
-  adapters and `OperatorReadbackRecord(key, entry)`; re-exports primitive types.
+- `rl_engine/runtime/provenance/qwen4.py`: compatibility facade re-exporting the split
+  Qwen4 provenance modules (`qwen4_common.py`, `qwen4_schema.py`, `qwen4_evidence.py`,
+  `qwen4_topology.py`, `qwen4_split.py`, `qwen4_aux.py`, `qwen4_validate.py`,
+  `qwen4_adapters.py`, `qwen4_aggregate.py`) and primitive readback types. The facade keeps
+  the legacy `qwen4.*` import surface and monkeypatch-compatible mutable globals while the
+  sibling modules have acyclic one-way dependencies.
 - No edits to QW4-05 or shared attention-binding files; only new provenance modules (plus
   tests/design doc). No `attention_parity.py` module is shipped in v1.
 
@@ -2209,13 +2212,14 @@ No native `.cu`. Topology probe via torch.cuda/torch.version.hip + live torch.di
 QW4-05 `AXES` imported read-only; local recipe validator syntax/valid-fixture parity-tested
 against `Endpoint` (deny tokens stricter).
 Adapters reuse existing provenance/contracts; runtime modules import no
-`rl_engine.integrations`; ops imports lazy. Module dependency is one-way: `qwen4.py` imports
-`readback.py` primitives/helpers; `readback.py` imports neither `qwen4.py` nor
-`rl_engine.integrations`; no `attention_parity.py`/diagnostic attention adapter is shipped.
+`rl_engine.integrations`; ops imports lazy. Module dependency is one-way: the `qwen4_*`
+sibling modules import `readback.py` primitives/helpers and `qwen4.py` is a thin facade
+re-exporting them; `readback.py` imports neither `qwen4*.py` nor `rl_engine.integrations`;
+no `attention_parity.py`/diagnostic attention adapter is shipped.
 
 ## 6. Test strategy
 
-CPU-only (`tests/runtime/test_qwen4_provenance.py`, `tests/runtime/test_provenance_readback.py`):
+CPU-only (`tests/runtime/provenance`, `tests/runtime/test_provenance_readback.py`):
 1. Geometry/schedule/PLE `ple_layer_index=0` constants; QW4-05 AXES/recipe; ATen
    `ple.hash` provider identity (`aten.ple_hash.cuda`/`rocm`, kernel/schedule, production
    flags) and rejection of `pytorch*`/`torch*` or unregistered `aten.*` roles.
@@ -2540,12 +2544,12 @@ aggregation assertions are covered by GEMM entries.
 
 Commands:
 ```bash
-python3 -m pytest tests/runtime/test_qwen4_provenance.py tests/runtime/test_provenance_readback.py -q
+python3 -m pytest tests/runtime/provenance tests/runtime/test_provenance_readback.py -q
 python3 -m pytest tests/runtime -q
 python3 -m pytest tests/contracts/test_qwen4_precision_profiles.py tests/contracts/operators/test_attention_contract.py -q
 python3 -m pytest tests/models/qwen4/test_arch_fingerprint.py tests/models/qwen4/test_ple_ngram_hash.py -q
 python3 -m pytest tests/ops/quant/test_nvfp4_kv_quant.py tests/ops/attention/test_attention_cross_config_binding.py -q
-python3 -m ruff check rl_engine/runtime/provenance/readback.py rl_engine/runtime/provenance/qwen4.py tests/runtime/test_qwen4_provenance.py tests/runtime/test_provenance_readback.py
+python3 -m ruff check rl_engine/runtime/provenance/readback.py rl_engine/runtime/provenance/qwen4*.py tests/runtime/provenance tests/runtime/test_provenance_readback.py
 python3 ci/run.py layout -q
 mkdocs build --strict -f mkdocs.yaml  # if docs tooling installed
 ```
