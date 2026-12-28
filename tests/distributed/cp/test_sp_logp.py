@@ -468,8 +468,10 @@ class TestSPLogpOpNCCL2:
         summed_w_grad = torch.tensor(results[0]["w_grad"], dtype=torch.float32) + torch.tensor(
             results[1]["w_grad"], dtype=torch.float32
         )
+        # Cross-shard parameter-gradient summation changes the fp32 reduction order, so this
+        # contract is a tolerance check rather than a raw-bit comparison.
         assert torch.allclose(
-            summed_w_grad, w_ref.grad.detach().reshape(-1).cpu(), atol=1e-5, rtol=1e-5
+            summed_w_grad, w_ref.grad.detach().reshape(-1).cpu(), atol=1e-6, rtol=1e-6
         )
 
 
