@@ -391,6 +391,12 @@ def test_fingerprint_pins_release_identity() -> None:
 
 # --- loading in a process that imported SGLang ------------------------------------------------
 
+# transformers 5.13 keeps no RoPE parameters in the vision config: there is nothing to restore.
+needs_vision_rope = pytest.mark.skipif(
+    getattr(transformers.Qwen3VLVisionConfig, "default_rope_type", "default") == "default",
+    reason="needs a transformers with RoPE parameters in the Qwen3-VL vision config",
+)
+
 
 @pytest.fixture(params=["simulated", "sglang"])
 def sglang_rope_patch(request: Any, monkeypatch: Any) -> None:
@@ -414,6 +420,7 @@ def sglang_rope_patch(request: Any, monkeypatch: Any) -> None:
         assert rope.get("rope_type") != "axial"
 
 
+@needs_vision_rope
 def test_loader_restores_vision_rope_under_sglang_patch(
     sglang_rope_patch: None, tmp_path: Path
 ) -> None:
@@ -435,6 +442,7 @@ def test_loader_restores_vision_rope_under_sglang_patch(
     )
 
 
+@needs_vision_rope
 def test_restore_vision_rope_changes_nothing_without_the_patch(monkeypatch: Any) -> None:
     # Drop a patch installed by an earlier SGLang import in this process, if any.
     if "standardize_rope_params" in vars(transformers.PretrainedConfig):

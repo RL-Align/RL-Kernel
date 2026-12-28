@@ -211,19 +211,10 @@ def test_backward_perf_cases_prepare_fresh_cpu_graphs_before_events(
         op = forward
         build = h3_report._final_perf
     else:
-        randn = torch.randn
-        cpu_generators = {}
+        randn, cpu_generator = torch.randn, torch.Generator
 
         def cpu_randn(*args, **kwargs):
-            kwargs["device"] = "cpu"
-            # A seeded CUDA generator cannot draw a CPU tensor: continue the same seed on
-            # one CPU generator per CUDA generator.
-            gen = kwargs.get("generator")
-            if gen is not None and gen.device.type != "cpu":
-                if id(gen) not in cpu_generators:
-                    cpu_generators[id(gen)] = torch.Generator().manual_seed(gen.initial_seed())
-                kwargs["generator"] = cpu_generators[id(gen)]
-            return randn(*args, **kwargs)
+            return randn(*args, **(kwargs | {"device": "cpu"}))
 
         provider = h3_report.provider_adaln_row_gather
 
@@ -242,6 +233,7 @@ def test_backward_perf_cases_prepare_fresh_cpu_graphs_before_events(
             return track_backward(outputs) if chunks[0].requires_grad else outputs
 
         monkeypatch.setattr(torch, "randn", cpu_randn)
+        monkeypatch.setattr(torch, "Generator", lambda device: cpu_generator())
         monkeypatch.setattr(h3_report, "GATHER_SEQ_LENS", (2, 3))
         monkeypatch.setattr(
             h3_report,

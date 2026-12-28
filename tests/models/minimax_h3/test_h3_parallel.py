@@ -286,6 +286,7 @@ class TestFusedFP32:
             par.unit_sum([])
 
 
+@needs_gpu
 class TestPackedIO:
     @pytest.mark.parametrize("length", [1, 5, 261])
     def test_scatter_then_gather_is_identity_single_rank(self, length):

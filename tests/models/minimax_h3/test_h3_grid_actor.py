@@ -198,11 +198,11 @@ class TestSequenceParallelChoice:
             return contextlib.nullcontext()
 
         monkeypatch.setattr(ga.pm, "parallel_model_execution", execution)
-        actor = ga.H3GridActor(_model(), _grid(), sp="auto", strict_boundaries=False)
+        ops = SimpleNamespace(backends=dict)
+        actor = ga.H3GridActor(_model(), _grid(), sp="auto", strict_boundaries=False, ops=ops)
         with actor._execution():
             pass
         assert seen == {"sp": "auto"}
-        ops = SimpleNamespace(backends=dict)
         assert pm.grid_readback(actor.grid, sp=actor.sp, ops=ops)["sp"] == "auto"
 
     @pytest.mark.parametrize("sp", ["on", 1, None])

@@ -5,8 +5,13 @@
 Everything around the actor is real: verl-omni's H3 adapter, scheduler and FlowGRPO loss, and verl's
 micro-batching.
 """
+# flake8: noqa: E402
 
 from __future__ import annotations
+
+import pytest
+
+pytest.importorskip("verl_omni", reason="needs verl-omni (scripts/h3_verl_omni/setup.sh)")
 
 import io
 import os
@@ -15,7 +20,6 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 import torch
 import verl_omni
 from hydra import compose, initialize_config_dir
