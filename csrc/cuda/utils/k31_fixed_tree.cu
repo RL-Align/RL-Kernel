@@ -6,14 +6,17 @@
 //
 //   level = [bf16(fp32(level[i]) + fp32(level[i + 1])) for i = 0, 2, ...]   until one is left
 //
-// Every node rounds to BF16. Elementwise: a value depends on its own P inputs only.
+// Every node rounds to BF16. Elementwise: a value depends on its own P inputs only. With ``live``
+// (one int32 on the device) only the rows before it are added up, the rest is left unwritten.
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <cuda_bf16.h>
 #include <torch/extension.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #if defined(__USE_FAST_MATH__)
@@ -32,7 +35,9 @@ struct Parts {
 
 template <int P>
 __global__ void __launch_bounds__(kThreads)
-k31_fixed_tree_kernel(Parts in, __nv_bfloat16* __restrict__ out, int64_t n) {
+k31_fixed_tree_kernel(Parts in, __nv_bfloat16* __restrict__ out, int64_t n, int64_t cols,
+                      const int32_t* live) {
+  if (live != nullptr) n = min(n, static_cast<int64_t>(*live) * cols);
   const int64_t first = static_cast<int64_t>(blockIdx.x) * kThreads * kPerThread + threadIdx.x;
   for (int j = 0; j < kPerThread; ++j) {
     const int64_t i = first + static_cast<int64_t>(j) * kThreads;
@@ -53,7 +58,8 @@ k31_fixed_tree_kernel(Parts in, __nv_bfloat16* __restrict__ out, int64_t n) {
 
 }  // namespace
 
-torch::Tensor k31_fixed_tree_cuda(std::vector<torch::Tensor> parts) {
+torch::Tensor k31_fixed_tree_cuda(std::vector<torch::Tensor> parts,
+                                  std::optional<torch::Tensor> live) {
   const size_t count = parts.size();
   TORCH_CHECK(count == 2 || count == 4 || count == 8 || count == 16 || count == 32,
               "k31_fixed_tree: 2, 4, 8, 16 or 32 parts, got ", count);
@@ -66,6 +72,9 @@ torch::Tensor k31_fixed_tree_cuda(std::vector<torch::Tensor> parts) {
     parts[k] = parts[k].contiguous();
     in.p[k] = reinterpret_cast<const __nv_bfloat16*>(parts[k].data_ptr<at::BFloat16>());
   }
+  TORCH_CHECK(!live.has_value() || (live->device() == parts[0].device() && live->numel() == 1 &&
+                                    live->scalar_type() == torch::kInt32 && parts[0].dim() > 0),
+              "k31_fixed_tree: live must be one int32 on the device of the parts");
   auto out = torch::empty(parts[0].sizes(), parts[0].options());
   const int64_t n = out.numel();
   if (n == 0) return out;
@@ -78,7 +87,8 @@ torch::Tensor k31_fixed_tree_cuda(std::vector<torch::Tensor> parts) {
                       : count == 16 ? k31_fixed_tree_kernel<16>
                                     : k31_fixed_tree_kernel<32>;
   kernel<<<static_cast<unsigned int>(ctas), kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
-      in, reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), n);
+      in, reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), n, n / out.size(0),
+      live.has_value() ? live->data_ptr<int32_t>() : nullptr);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

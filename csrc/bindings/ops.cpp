@@ -906,7 +906,15 @@ torch::Tensor k31_sparse_attn_tree_fwd_cuda(torch::Tensor q, torch::Tensor k, to
                                             torch::Tensor idx, double scale,
                                             std::optional<torch::Tensor> k_extra);
 // Kimi-K3.1 BF16 rank-ordered balanced tree (csrc/cuda/utils/k31_fixed_tree.cu)
-torch::Tensor k31_fixed_tree_cuda(std::vector<torch::Tensor> parts);
+torch::Tensor k31_fixed_tree_cuda(std::vector<torch::Tensor> parts,
+                                  std::optional<torch::Tensor> live);
+// Kimi-K3.1 routed experts: the rows one rank computes (csrc/cuda/moe/k31_expert_rows.cu)
+std::vector<torch::Tensor> k31_expert_plan_cuda(torch::Tensor ids, int64_t experts,
+                                                std::optional<torch::Tensor> mask);
+torch::Tensor k31_gather_rows_cuda(torch::Tensor src, torch::Tensor perm, int64_t k,
+                                   torch::Tensor live);
+torch::Tensor k31_scatter_rows_cuda(std::vector<torch::Tensor> parts, torch::Tensor inv,
+                                    torch::Tensor has, bool positive);
 // Kimi-K3.1 strict LoRA add and slot combine (csrc/cuda/lora/k31_lora_combine.cu)
 void k31_lora_add_rows_cuda(torch::Tensor base, std::vector<torch::Tensor> deltas,
                             torch::Tensor scale, torch::Tensor mask);
@@ -1096,7 +1104,7 @@ std::vector<torch::Tensor> silu_and_mul_clamp_quant_forward(torch::Tensor z, dou
 torch::Tensor silu_and_mul_clamp_backward_cuda(torch::Tensor dh, torch::Tensor z, double limit);
 // Strict SiTU-GLU activation (csrc/cuda/activation/situ_glu.cu)
 void situ_glu_fwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, double beta,
-                       double linear_beta, torch::Tensor out);
+                       double linear_beta, torch::Tensor out, std::optional<torch::Tensor> live);
 void situ_glu_bwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, torch::Tensor dout,
                        double beta, double linear_beta, torch::Tensor dx,
                        std::optional<torch::Tensor> dw);
@@ -1312,7 +1320,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("k31_dsa_cache_gather", &k31_dsa_cache_gather_cuda,
           "Kimi-K3.1 bit-exact DSA paged latent KV + FP8 index cache gather (CUDA)");
     m.def("situ_glu_fwd", &situ_glu_fwd_cuda, "Strict SiTU-GLU forward (situ-glu-cuda-v1)",
-          py::arg("x"), py::arg("w"), py::arg("beta"), py::arg("linear_beta"), py::arg("out"));
+          py::arg("x"), py::arg("w"), py::arg("beta"), py::arg("linear_beta"), py::arg("out"),
+          py::arg("live") = std::nullopt);
     m.def("situ_glu_bwd", &situ_glu_bwd_cuda, "Strict SiTU-GLU backward (situ-glu-cuda-v1)",
           py::arg("x"), py::arg("w"), py::arg("dout"), py::arg("beta"), py::arg("linear_beta"),
           py::arg("dx"), py::arg("dw"));
@@ -1331,7 +1340,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("q"), py::arg("k"), py::arg("v"), py::arg("idx"), py::arg("scale"),
           py::arg("k_extra") = std::nullopt);
     m.def("k31_fixed_tree", &k31_fixed_tree_cuda,
-          "Kimi-K3.1 rank-ordered balanced tree over 2 / 4 / 8 / 16 / 32 BF16 tensors, BF16 at every node");
+          "Kimi-K3.1 rank-ordered balanced tree over 2 / 4 / 8 / 16 / 32 BF16 tensors, BF16 at every node",
+          py::arg("parts"), py::arg("live") = std::nullopt);
+    m.def("k31_expert_plan", &k31_expert_plan_cuda,
+          "Kimi-K3.1 (token, slot) pairs of one rank's experts, sorted: (perm, inv, offsets, index, has)",
+          py::arg("ids"), py::arg("experts"), py::arg("mask") = std::nullopt);
+    m.def("k31_gather_rows", &k31_gather_rows_cuda,
+          "Kimi-K3.1 token rows of the pairs of a k31_expert_plan, up to its device row count",
+          py::arg("src"), py::arg("perm"), py::arg("k"), py::arg("live"));
+    m.def("k31_scatter_rows", &k31_scatter_rows_cuda,
+          "Kimi-K3.1 rows of a k31_expert_plan back to (token, slot) order, +0 where it has none",
+          py::arg("parts"), py::arg("inv"), py::arg("has"), py::arg("positive") = false);
     m.def("k31_lora_add_rows", &k31_lora_add_rows_cuda,
           "Kimi-K3.1 strict LoRA add in place on the rows of a mask, FP32 with one BF16 rounding",
           py::arg("base"), py::arg("deltas"), py::arg("scale"), py::arg("mask"));

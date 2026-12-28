@@ -35,10 +35,11 @@ of the same weights, and LoRA updates are synced to the rollout, so only the for
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 import os
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, NamedTuple, Optional, Sequence
 
 import torch
 import torch.distributed as dist
@@ -115,14 +116,16 @@ def tree_sum(x: Tensor, dim: int) -> Tensor:
     return x.squeeze(dim)
 
 
-def fixed_tree(parts: Sequence[Tensor]) -> Tensor:
-    """:func:`fixed_tree_reference`, in one CUDA kernel for 2 to 32 BF16 parts on a GPU."""
+def fixed_tree(parts: Sequence[Tensor], live: Optional[Tensor] = None) -> Tensor:
+    """:func:`fixed_tree_reference`, in one CUDA kernel for 2 to 32 BF16 parts on a GPU. With
+    ``live`` (one int32 on the device) the rows from there on are not needed and may stay
+    unwritten."""
     if len(parts) in (2, 4, 8, 16, 32) and all(
         p.is_cuda and p.dtype == torch.bfloat16 for p in parts
     ):
         from rl_engine.backends.extension import _C
 
-        return _C.k31_fixed_tree(list(parts))
+        return _C.k31_fixed_tree(list(parts), live)
     return fixed_tree_reference(parts)
 
 
@@ -243,6 +246,7 @@ def det_tree_linear(x: Tensor, w: Tensor) -> Tensor:
 QUACK_K_SPLIT = {7168: 4}
 #: quack takes only output widths that are a multiple of this
 QUACK_COL_MULTIPLE = 8
+QUACK_ALIGN = 16  # bytes: the address of the group offsets, which quack checks
 
 
 def quack_split(k: int) -> int:
@@ -329,16 +333,22 @@ def _group_offsets(row_group: Tensor, groups: int) -> Tensor:
 
 def _quack_grouped(x: Tensor, w: Tensor, row_group: Tensor, slices: int) -> Tensor:
     """:func:`det_grouped_linear` on quack: one call over ragged groups (empty ones allowed).
-    ``row_group`` is ascending. No host sync. The K slices go to quack as strided views, as in
-    :func:`quack_linear`: a copy per slice would move all of ``w`` once more, which cost more than
-    the GEMMs."""
-    n = w.shape[1]
+    ``row_group`` is ascending. No host sync."""
     if x.shape[0] == 0:
-        return x.new_empty((0, n))
+        return x.new_empty((0, w.shape[1]))
+    return _quack_ragged(x, w, _group_offsets(row_group, w.shape[0]), slices, None)
+
+
+def _quack_ragged(x: Tensor, w: Tensor, cu: Tensor, slices: int, live: Optional[Tensor]) -> Tensor:
+    """Rows ``cu[g] : cu[g + 1]`` of ``x`` times ``w[g]``. The K slices go to quack as strided
+    views, as in :func:`quack_linear`: a copy per slice would move all of ``w`` once more, which
+    cost more than the GEMMs."""
+    n = w.shape[1]
     x, w, width = _quack_operands(x, w, slices)
     if quack_split(width) != 1:
         raise ValueError(f"grouped quack GEMM: K={width} is split, which a grouped call cannot do")
-    cu = _group_offsets(row_group, w.shape[0])
+    if cu.data_ptr() % QUACK_ALIGN:  # a view: one pass over some of the groups
+        cu = cu.clone()
     parts = [
         _quack_gemm(
             x[:, i * width : (i + 1) * width],
@@ -348,7 +358,7 @@ def _quack_grouped(x: Tensor, w: Tensor, row_group: Tensor, slices: int) -> Tens
         )
         for i in range(slices)
     ]
-    y = fixed_tree(parts)
+    y = fixed_tree(parts, live)
     return y if y.shape[1] == n else y[:, :n].contiguous()
 
 
@@ -477,6 +487,21 @@ def det_grouped_linear(x: Tensor, w: Tensor, row_group: Tensor, slices: int = 1)
         x.contiguous(), w.contiguous(), row_group.to(torch.int32)
     )
     return y if w.shape[1] == n else y[:, :n].contiguous()
+
+
+@traced("grouped_gemm")
+def ragged_linear(x: Tensor, w: Tensor, offsets: Tensor, slices: int = 1) -> Tensor:
+    """:func:`det_grouped_linear` for ``v5`` with the groups given as int32 ``offsets [G + 1]``:
+    rows ``offsets[g] : offsets[g + 1]`` of ``x`` times ``w[g]``. Rows outside of every group are
+    neither read nor written, so a CUDA graph with room for all rows only pays for the ones it
+    has."""
+    if gemm_impl() != "quack":
+        raise RuntimeError("ragged_linear is an ARITH v5 (quack) path")
+    if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16:
+        raise TypeError(f"ragged_linear takes BF16, got {x.dtype} x {w.dtype}")
+    if offsets.dtype != torch.int32 or offsets.shape != (w.shape[0] + 1,):
+        raise ValueError(f"ragged_linear: {w.shape[0]} groups need as many int32 offsets plus one")
+    return _quack_ragged(x, w, offsets, slices, offsets[-1:])
 
 
 def _grouped_input_grad(dy: Tensor, w: Tensor, row_group: Tensor) -> Tensor:
@@ -658,13 +683,14 @@ def tp_tree_all_reduce(partial: Tensor, group: Any) -> Tensor:
 
 
 @traced("tp_reduce")
-def one_owner_all_reduce(partial: Tensor, group: Any) -> Tensor:
+def one_owner_all_reduce(partial: Tensor, group: Any, positive: bool = False) -> Tensor:
     """:func:`tp_tree_all_reduce` for BF16 values that at most one rank holds and every other rank
     has as zero (forward only): the same bits without gathering ``world`` copies.
 
     With one non-zero part the fixed tree only copies it (``x + 0`` is exact) and turns ``-0`` into
     ``+0``. Here the sign of zero is cleared first and the raw bits are summed as integers, so all
     other ranks add 0 and no floating-point rule of the collective (rounding, subnormals) matters.
+    ``positive``: ``partial`` has no ``-0`` (:func:`scatter_rows`) and may be overwritten.
     """
     if group is None or dist.get_world_size(group) == 1:
         return partial
@@ -673,9 +699,96 @@ def one_owner_all_reduce(partial: Tensor, group: Any) -> Tensor:
             f"one_owner_all_reduce: an even number of BF16 values, got {partial.numel()} of "
             f"{partial.dtype}"
         )
-    out = partial.reshape(-1) + 0.0  # a new tensor; -0 + 0 = +0
+    out = partial.reshape(-1)
+    if not positive:
+        out = out + 0.0  # a new tensor; -0 + 0 = +0
     dist.all_reduce(out.view(torch.int32), group=group)  # NCCL has no 16-bit integers
     return out.view(partial.shape)
+
+
+@dataclasses.dataclass(frozen=True)
+class DPRows:
+    """How rows gathered over attention DP lie on the TP ranks: ``groups`` DP groups of ``size``
+    consecutive ranks, each with the same number of rows, ordered by group.
+
+    A rank only needs its own group's rows of a reduction. It completes one block of them, block
+    ``rank`` of ``size * groups``, and the ranks of its group then exchange their blocks. The
+    reduction runs in two hops: over the ranks of a DP group, then over the DP groups. Both are
+    subtrees of the fixed tree over all ranks (powers of two, consecutive ranks), so the bits are
+    those of :func:`tp_tree_all_reduce`."""
+
+    dp: Any  #: process group of this rank's DP group
+    across: Any  #: process group of the ranks with this rank's index in every DP group
+    size: int
+    groups: int
+    index: int  #: in the DP group
+    group: int  #: of the DP groups
+
+    def fits(self, rows: int) -> bool:
+        return rows > 0 and rows % (self.size * self.groups) == 0
+
+    def block(self, rows: int) -> slice:
+        """The rows this rank completes."""
+        n = rows // (self.size * self.groups)
+        at = (self.group * self.size + self.index) * n
+        return slice(at, at + n)
+
+    def by_index(self, x: Tensor) -> Tensor:
+        """Rows ``x [T, ...]`` in the order the first hop sends them: ``[size, groups, T / (size *
+        groups), ...]``."""
+        n = x.shape[0] // (self.size * self.groups)
+        return x.view(self.groups, self.size, n, *x.shape[1:]).transpose(0, 1).contiguous()
+
+
+def _owner_hop(x: Tensor, group: Any) -> Tensor:
+    """Block ``rank`` of ``x [world, ...]`` summed over the ranks as integers."""
+    if x.shape[0] == 1:
+        return x[0]
+    out = torch.empty_like(x[0])
+    dist.reduce_scatter_tensor(  # type: ignore[attr-defined]
+        out.view(-1).view(torch.int32), x.view(-1).view(torch.int32), group=group
+    )
+    return out
+
+
+def _tree_hop(x: Tensor, group: Any) -> Tensor:
+    """Block ``rank`` of ``x [world, ...]``, the fixed tree over the ranks."""
+    if x.shape[0] == 1:
+        return x[0]
+    got = torch.empty_like(x)
+    dist.all_to_all_single(got.view(torch.uint8), x.view(torch.uint8), group=group)
+    return fixed_tree(got.unbind(0)).contiguous()
+
+
+@traced("tp_reduce")
+def one_owner_own_block(ordered: Tensor, rows: DPRows) -> Tensor:
+    """:func:`one_owner_all_reduce` (``positive``) for the rows ``rows.block(T)`` only. ``ordered``:
+    the partial in the order of :meth:`DPRows.by_index`, without ``-0``."""
+    if ordered.dtype != torch.bfloat16 or ordered[0, 0].numel() % 2:
+        raise ValueError("one_owner_own_block: blocks with an even number of BF16 values")
+    return _owner_hop(_owner_hop(ordered, rows.dp), rows.across)
+
+
+@traced("tp_reduce")
+def tp_tree_own_block(partial: Tensor, rows: DPRows) -> Tensor:
+    """:func:`tp_tree_all_reduce` for the rows ``rows.block(T)`` of ``partial [T, C]`` only."""
+    return _tree_hop(_tree_hop(rows.by_index(partial), rows.dp), rows.across)
+
+
+@traced("tp_reduce")
+def gather_own_group(mine: Tensor, rows: DPRows) -> Tensor:
+    """``[T, ...]`` with the rows of this rank's DP group from its ranks' blocks ``mine``. The rows
+    of the other groups are not known here: they are NaN, so that a use of one cannot go unseen."""
+    n = mine.shape[0] * rows.size
+    out = mine.new_full((n * rows.groups, *mine.shape[1:]), float("nan"))
+    part = out[rows.group * n : (rows.group + 1) * n]
+    if rows.size == 1:
+        part.copy_(mine)
+    else:
+        dist.all_gather_into_tensor(  # type: ignore[attr-defined]
+            part.view(torch.uint8), mine.contiguous().view(torch.uint8), group=rows.dp
+        )
+    return out
 
 
 class _TreeAllReduceFn(torch.autograd.Function):
@@ -1325,8 +1438,16 @@ def dequant_mxfp4_reference(packed: Tensor, scale: Tensor, cols: int) -> Tensor:
 
 
 @traced("situ")
-def situ(gate_up: Tensor, beta: float, linear_beta: float) -> Tensor:
-    """The #931 SiTU-GLU kernel (``situ_glu`` seam, both sides) on ``[.., 2 * I]``."""
+def situ(gate_up: Tensor, beta: float, linear_beta: float, live: Optional[Tensor] = None) -> Tensor:
+    """The #931 SiTU-GLU kernel (``situ_glu`` seam, both sides) on ``[.., 2 * I]``. ``live`` as for
+    :func:`fixed_tree` (GPU, forward only)."""
+    if live is not None:
+        from rl_engine.backends.extension import _C
+
+        rows, inter = gate_up.shape[0], gate_up.shape[1] // 2
+        out = gate_up.new_empty((rows, inter))
+        _C.situ_glu_fwd(gate_up.contiguous(), None, beta, linear_beta, out, live)
+        return out
     from rl_engine.ops.activation.situ_glu import situ_glu
 
     return situ_glu(gate_up.contiguous(), beta=beta, linear_beta=linear_beta, impl="cuda")
@@ -1526,6 +1647,76 @@ def expert_mlp_grouped(
         delta = strict_linear(grouped(act, lora.a2, whole), lora.b2)
         out = lora_add(out, delta, lora.scale)
     return out
+
+
+class ExpertRows(NamedTuple):
+    """The (token, slot) pairs one rank computes, by expert (:func:`expert_rows`)."""
+
+    perm: Tensor  #: int64 [P], row -> pair
+    inv: Tensor  #: int32 [P], pair -> row, -1 for a pair of another rank
+    offsets: Tensor  #: int32 [E + 1], first row of every expert; the last one is the row count
+    index: Tensor  #: int64 [E], the expert, or -1 if no pair chose it
+    has: Tensor  #: bool [P], the row's token has the adapter
+
+
+def expert_rows(ids: Tensor, experts: int, mask: Optional[Tensor] = None) -> ExpertRows:
+    """The pairs of ``ids [T, k]`` whose expert is in ``[0, experts)``, stably sorted by expert, in
+    tensors whose shapes depend on ``ids.shape`` only (``P = T * k``; a CUDA graph records this).
+    ``mask [T]``: tokens with an adapter. Rows past ``offsets[-1]`` have ``perm`` 0 and no adapter.
+    """
+    ids = ids.long().contiguous()
+    if ids.is_cuda:
+        from rl_engine.backends.extension import _C
+
+        return ExpertRows(*_C.k31_expert_plan(ids, experts, mask))
+    flat, k = ids.reshape(-1), ids.shape[1]
+    at = torch.arange(flat.numel(), device=ids.device)
+    valid = (flat >= 0) & (flat < experts)
+    key = torch.where(valid, flat, experts)
+    order = torch.argsort(key, stable=True)
+    count = torch.zeros(experts + 2, dtype=torch.long, device=ids.device)
+    offsets = count.scatter_add(0, key + 1, torch.ones_like(key)).cumsum(0)[: experts + 1]
+    on = at < offsets[-1]
+    perm = torch.where(on, order, 0)
+    inv = torch.where(valid, torch.zeros_like(at).scatter(0, order, at), -1)
+    each = torch.arange(experts, device=ids.device)
+    index = torch.where(offsets[1:] > offsets[:-1], each, -1)
+    has = on if mask is None else on & mask[torch.div(perm, k, rounding_mode="floor")]
+    return ExpertRows(perm, inv.to(torch.int32), offsets.to(torch.int32), index, has)
+
+
+def gather_rows(src: Tensor, plan: ExpertRows, k: int) -> Tensor:
+    """``out[row] = src[perm[row] // k]`` for the plan's rows. The others stay unwritten; off the
+    GPU they are NaN, so that a use of one shows."""
+    live = plan.offsets[-1:]
+    if src.is_cuda:
+        from rl_engine.backends.extension import _C
+
+        return _C.k31_gather_rows(src.contiguous(), plan.perm, k, live)
+    on = torch.arange(plan.perm.shape[0], device=src.device) < live
+    out = src.index_select(0, torch.div(plan.perm, k, rounding_mode="floor"))
+    return torch.where(on[:, None], out, torch.full_like(out, float("nan")))
+
+
+def scatter_rows(
+    parts: Sequence[Tensor], inv: Tensor, has: Tensor, positive: bool = False
+) -> Tensor:
+    """``[P, sum of the widths]``: the row of every pair, ``parts`` side by side, and +0 for a pair
+    without one. The second part counts only where ``has[row]``. ``positive``: ``-0`` becomes
+    ``+0``, as :func:`one_owner_all_reduce` needs it. A fixed tree over K shards must see the
+    sign."""
+    if inv.is_cuda:
+        from rl_engine.backends.extension import _C
+
+        return _C.k31_scatter_rows(list(parts), inv, has, positive)
+    row = inv.long().clamp(min=0)
+    on = [inv >= 0, (inv >= 0) & has[row]]
+    out = [
+        torch.where(m[:, None], p.index_select(0, row), torch.zeros_like(p))
+        for p, m in zip(parts, on)
+    ]
+    y = torch.cat(out, dim=1)
+    return y + 0.0 if positive else y
 
 
 def combine_slots(

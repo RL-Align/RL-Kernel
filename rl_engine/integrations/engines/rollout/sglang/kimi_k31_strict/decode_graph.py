@@ -83,6 +83,8 @@ class DecodeGraph:
         self.sites: dict[int, list[int]] = {}
         self._site: list[int] = [0, 0, 0]
         self.lora_rank: Optional[int] = None
+        #: the attention-DP layout of gathered rows, if the TP group has more than one DP group
+        self.dp_rows: Optional[sm.DPRows] = None
         self._flags: Optional[torch.Tensor] = None
         self._host: Optional[torch.Tensor] = None
         self._counts: Optional[torch.Tensor] = None
@@ -130,6 +132,12 @@ class DecodeGraph:
             with self.scratch_region():
                 self._scratch = torch.empty(n, dtype=torch.bfloat16, device=device)
         return self._scratch[:n].view(shape)
+
+    def own_rows(self, rows: int) -> Optional[sm.DPRows]:
+        """The layout of ``rows`` gathered rows when only this rank's DP group's are needed after an
+        FFN. In a graph every DP group runs the same batch size, so all have as many rows."""
+        own = self.dp_rows if self.active else None
+        return own if own is not None and own.fits(rows) else None
 
     # ---------------------------------------------------------------- in the graph
     def flag(self, name: str, bad: torch.Tensor) -> None:
@@ -272,105 +280,97 @@ def experts_partials(
     experts: Any,
     adapter: Optional[Adapter],
     slices: int = 1,
-) -> tuple[torch.Tensor, Optional[torch.Tensor], int]:
+    positive: bool = False,
+    own: Optional[sm.DPRows] = None,
+) -> tuple[torch.Tensor, int]:
     """:func:`.full_seams._experts_partials` with shapes that do not depend on the routing.
 
-    The ``T * k`` pairs are sorted by (adapter, expert); every distinct key gets the next of ``G``
-    group slots (``G`` = the most there can be) and the rest stay empty (expert ``-1``: the dequant
-    kernel skips it). A pass takes a fixed range of slots; its rows sit at a data-dependent offset,
-    so they are gathered to the front, and the remaining rows go to one extra group whose output is
-    dropped. Rows never mix in a grouped GEMM, so each pair has the bits of the eager path.
+    Returns ``[T, k, latent + r]`` and ``r``: the slot outputs and, behind them, the down adapter's
+    ``A`` output (``r`` = 0 without one), +0 for a pair whose expert is on another rank.
+    ``positive`` as for :func:`sm.scatter_rows`. ``own``: in the order of
+    :meth:`sm.DPRows.by_index`, ``[size, groups, rows, k, latent + r]``.
+
+    The rank's own pairs are the first rows of tensors with room for all ``T * k``, sorted by expert
+    (:func:`sm.expert_rows`). Their number is data, about ``T * k / EP``; every GEMM and kernel
+    stops at it, so the other rows cost nothing. Rows never mix in a grouped GEMM: each pair has the
+    bits of the eager path.
 
     The adapter GEMMs read SGLang's buffers in place: their groups are the buffers' own
-    ``(slot, expert)`` rows, and rows without an adapter (all behind the adapter's) go to the last
-    one, whose output is dropped. SGLang keeps ``B`` times the scale; the scale is a power of two
-    (``check_lora``), so ``(s B) a`` has the bits of ``s (B a)`` and nothing is divided."""
+    ``(slot, expert)`` entries. Rows without an adapter run through them too and are dropped after.
+    SGLang keeps ``B`` times the scale; the scale is a power of two (``check_lora``), so
+    ``(s B) a`` has the bits of ``s (B a)`` and nothing is divided."""
     w13, s13, w2, s2 = raw
     t, k = ids.shape
-    p, n_local, latent, inter = t * k, w13.shape[0], x.shape[1], w2.shape[2] * 2
+    n_local, latent, inter = w13.shape[0], x.shape[1], w2.shape[2] * 2
     dev = x.device
-    at = torch.arange(p, device=dev)
-    e_pair = ids.reshape(-1)
-    valid = (e_pair >= 0) & (e_pair < n_local)
-    if adapter is None:
-        lora_pair = torch.zeros_like(valid)
-    else:
-        lora_pair = adapter.mask[:, None].expand(t, k).reshape(-1)
-    none = 2 * n_local
-    key = torch.where(valid, e_pair + torch.where(lora_pair, 0, n_local), none)
-    order = torch.argsort(key * p + at)  # by group, then (token, slot)
-    key, lora_row, tok = key[order], lora_pair[order], torch.div(order, k, rounding_mode="floor")
-    live = key < none
-    n_slots = min(p, n_local if adapter is None else none)
-    fresh = torch.ones_like(live)
-    fresh[1:] = key[1:] != key[:-1]
-    gid = torch.where(live, fresh.long().cumsum(0) - 1, n_slots)
-    g_expert = torch.full((n_slots + 1,), -1, dtype=torch.long, device=dev)
-    g_expert.scatter_(0, gid, torch.where(live, key % n_local, -1))
-    starts = torch.zeros(n_slots + 2, dtype=torch.long, device=dev)
-    starts.scatter_add_(0, gid + 1, torch.ones_like(gid))
-    starts = starts.cumsum(0)  # starts[g] = rows of the slots before g
-    GRAPH.count("expert_pairs", live.sum())
+    plan = sm.expert_rows(ids, n_local, None if adapter is None else adapter.mask)
+    live = plan.offsets[-1:]
+    GRAPH.count("expert_pairs", live[0])
+    rows = sm.gather_rows(x, plan, k)
+    one = torch.ones((), dtype=torch.float32, device=dev)  # SGLang's B holds the scale
 
-    r_max, inner, joint = 0, None, None
+    r_max, joint, down_a = 0, None, None
     if adapter is not None:
         a13 = experts.gate_up_lora_a_weights
         if a13.shape[1] != 1:
             raise RuntimeError("strict v5 moe: per-expert gate/up LoRA A needs shared-outer LoRAs")
-        joint = sm.strict_linear(x, pick(a13, adapter.slot)[0])
-        if getattr(experts, "down_lora_a_weights", None) is not None:
-            r_max = experts.down_lora_a_weights.shape[2]
-            inner = x.new_zeros((p + 1, r_max))  # the last row takes what is dropped
-    out = x.new_zeros((p + 1, w2.shape[1]))
+        joint = sm.gather_rows(sm.strict_linear(x, pick(a13, adapter.slot)[0]), plan, k)
+        down_a = getattr(experts, "down_lora_a_weights", None)
+        r_max = 0 if down_a is None else down_a.shape[2]
 
-    e_row = torch.where(live, key % n_local, 0)
-    one = torch.ones((), dtype=torch.float32, device=dev)  # SGLang's B holds the scale
+    offsets_of: dict[tuple[int, int], torch.Tensor] = {}
 
-    def adapter_rows(x_rows, buf, which, has, slices=1):
-        """``x_rows @ buf[slot, expert]^T`` for the rows in ``has``;
-        ``buf [slots, E or 1, N, K]``."""
+    def adapter_rows(x_rows, buf, slices=1):
+        """``x_rows @ buf[slot, expert]^T``; ``buf [slots, E or 1, N, K]``."""
         assert adapter is not None
         slots, per_slot = buf.shape[:2]
-        row = adapter.slot[0] * per_slot + (which if per_slot > 1 else 0)
-        rg = torch.where(has, row, slots * per_slot - 1).to(torch.int32)
-        return sm.det_grouped_linear(x_rows, _bf16(buf).flatten(0, 1), rg, slices)
+        if per_slot not in (1, n_local):
+            raise RuntimeError(f"strict v5 moe: LoRA buffer for {per_slot} of {n_local} experts")
+        if (slots, per_slot) not in offsets_of:
+            entry = torch.arange(slots * per_slot + 1, device=dev) - adapter.slot[0] * per_slot
+            offsets_of[slots, per_slot] = (
+                plan.offsets.index_select(0, entry.clamp(0, n_local))
+                if per_slot == n_local
+                else torch.where(entry > 0, live, 0).to(torch.int32)
+            )
+        groups = _bf16(buf).flatten(0, 1)
+        return sm.ragged_linear(x_rows, groups, offsets_of[slots, per_slot], slices)
 
-    # gate/up is used up before down is dequantized into the same memory, so the larger one counts;
-    # one more for the group of dropped rows
+    # gate/up is used up before down is dequantized into the same memory, so the larger one counts
     per_expert = 2 * max(w13.shape[1] * latent, w2.shape[1] * inter)
-    step = max(1, min(n_slots, expert_bytes() // per_expert - 1))
+    step = max(1, min(n_local, expert_bytes() // per_expert))
 
     def dense(packed, scale, e, cols):
         shape = (e.shape[0], packed.shape[1], cols)
         return sm.dequant_mxfp4_experts(packed, scale, e, cols, GRAPH.scratch(shape, dev))
 
-    for c0 in range(0, n_slots, step):
-        c1 = min(c0 + step, n_slots)
-        mine = at < starts[c1] - starts[c0]
-        src = torch.where(mine, at + starts[c0], 0)
-        src_tok = tok[src]
-        dst = torch.where(mine, order[src], p)  # its (token, slot); p takes what is dropped
-        rg = torch.where(mine, gid[src] - c0, c1 - c0).to(torch.int32)
-        e = torch.cat([g_expert[c0:c1], g_expert.new_full((1,), -1)])
-        gu = sm.det_grouped_linear(x.index_select(0, src_tok), dense(w13, s13, e, latent), rg)
-        has = mine & lora_row[src]
+    parts: list[torch.Tensor] = []
+    for c0 in range(0, n_local, step):
+        c1 = min(c0 + step, n_local)
+        cu, e = plan.offsets[c0 : c1 + 1], plan.index[c0:c1]
+        gu = sm.ragged_linear(rows, dense(w13, s13, e, latent), cu)
         if adapter is not None:
             assert joint is not None
             r = joint.shape[1] // 2
-            jc = joint.index_select(0, src_tok)
             b = experts.gate_up_lora_b_weights
             half = b.shape[2] // 2
-            d = [adapter_rows(jc[:, :r], b[:, :, :half], e_row[src], has),
-                 adapter_rows(jc[:, r:], b[:, :, half:], e_row[src], has)]  # fmt: skip
-            sm.lora_add_rows(gu, d, one, has)
-        act = sm.situ(gu, sm.SITU_BETA, sm.SITU_LINEAR_BETA)
-        y = sm.det_grouped_linear(act, dense(w2, s2, e, inter), rg, slices)
-        out.index_copy_(0, dst, y)
-        if inner is not None:
-            ip = adapter_rows(act, experts.down_lora_a_weights, e_row[src], has, slices)
-            inner.index_copy_(0, dst, torch.where(has[:, None], ip, torch.zeros_like(ip)))
-
-    return out[:p].view(t, k, -1), None if inner is None else inner[:p].view(t, k, -1), r_max
+            d = [adapter_rows(joint[:, :r], b[:, :, :half]),
+                 adapter_rows(joint[:, r:], b[:, :, half:])]  # fmt: skip
+            sm.lora_add_rows(gu, d, one, plan.has)
+        act = sm.situ(gu, sm.SITU_BETA, sm.SITU_LINEAR_BETA, live)
+        new = [sm.ragged_linear(act, dense(w2, s2, e, inter), cu, slices)]
+        if down_a is not None:
+            new.append(adapter_rows(act, down_a, slices))
+        if parts:  # the rows of this pass only: the others hold nothing here
+            at = torch.arange(t * k, device=dev)
+            mine = ((at >= cu[0]) & (at < cu[-1]))[:, None]
+            new = [torch.where(mine, a, b) for a, b in zip(new, parts)]
+        parts = new
+    inv = plan.inv.view(t, k)
+    if own is not None:
+        inv = own.by_index(inv)
+    out = sm.scatter_rows(parts, inv.reshape(-1), plan.has, positive)
+    return out.view(*inv.shape, -1), r_max
 
 
 def _bf16(t: torch.Tensor) -> torch.Tensor:

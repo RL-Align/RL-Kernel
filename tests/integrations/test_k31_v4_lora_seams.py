@@ -46,7 +46,7 @@ def _tree_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return node(0, k // LEAF)
 
 
-def _situ(gu: torch.Tensor, beta: float, linear_beta: float) -> torch.Tensor:
+def _situ(gu: torch.Tensor, beta: float, linear_beta: float, live=None) -> torch.Tensor:
     g, u = gu.float().chunk(2, dim=-1)
     return (g * torch.sigmoid(beta * g) * (u + 1.0 / linear_beta)).to(torch.bfloat16)
 

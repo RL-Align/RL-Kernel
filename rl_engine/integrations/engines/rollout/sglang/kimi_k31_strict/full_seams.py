@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import torch
 
@@ -82,6 +82,7 @@ LAYOUT = {
     "ep_rank": 0,
     "ep_size": 1,
     "row_lora_tp": 0,
+    "dp_own_rows": 0,  # DP groups whose rows the MoE reductions tell apart (decode graphs)
 }
 
 
@@ -239,6 +240,33 @@ def _install_tp_reduce() -> int:
     return len(coords)
 
 
+def _dp_rows(tp: Any, attn: Any) -> Optional[sm.DPRows]:
+    """The layout of rows gathered over attention DP, or ``None`` if the TP group is one DP group or
+    not made of attention-TP groups in rank order."""
+    size = 1 if attn is None else attn.world_size
+    if tp is None or tp.world_size == size or tp.world_size % size:
+        return None
+    ranks, groups = list(tp.ranks), tp.world_size // size
+    group, index = divmod(tp.rank_in_group, size)
+    if size > 1 and list(attn.ranks) != ranks[group * size : (group + 1) * size]:
+        return None
+    if size == 1:
+        dp, across = None, tp.device_group
+    else:
+        # one more communicator: every rank makes its own, and NCCL connects it in the warm-up
+        dp = attn.device_group
+        across = torch.distributed.new_group(ranks[index::size], use_local_synchronization=True)
+    return sm.DPRows(dp, across, size, groups, index, group)
+
+
+def _install_dp_rows() -> int:
+    from sglang.srt.distributed import parallel_state as ps
+
+    if GRAPH.dp_rows is None:
+        GRAPH.dp_rows = _dp_rows(ps.get_tp_group(), ps.get_attn_tp_group())
+    return 0 if GRAPH.dp_rows is None else GRAPH.dp_rows.groups
+
+
 def _check_ar_fusion_off() -> None:
     try:
         from sglang.srt.layers.communication import k3_ar_fusion
@@ -264,6 +292,7 @@ def mark_row_lora_modes(model: torch.nn.Module) -> int:
     from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention, KimiK3MLAAttention, KimiK3MLP
 
     n = 0
+    shared = {id(getattr(module, "shared_experts", None)) for module in model.modules()}
     for module in model.modules():
         if isinstance(module, KimiK3MLAAttention):
             target, mode = getattr(module, "o_proj", None), ROW_REDUCE_FIRST
@@ -277,6 +306,8 @@ def mark_row_lora_modes(model: torch.nn.Module) -> int:
             host = getattr(target, "base_layer", target)
             host._rlk_row_mode = mode
             host._rlk_mlp_row = isinstance(module, KimiK3MLP)
+            # SGLang adds it to the routed experts' rows, then keeps those of this DP group
+            host._rlk_own_rows = id(module) in shared
             n += 1
     return n
 
@@ -375,6 +406,30 @@ def _row_host_group(host: Any) -> Any:
     return group
 
 
+def _reduced_part(out: torch.Tensor, coord: Any) -> torch.Tensor:
+    """The reduced ``out`` for a caller who still reduces it: the other ranks contribute exact
+    zeros. Every rank already has the sum, so it goes along and the patched all_reduce takes it. An
+    op in between drops the attribute, and the reduction then runs."""
+    part = out if coord.rank_in_group == 0 else torch.zeros_like(out)
+    setattr(part, _REDUCED, (coord.device_group, out.view_as(out)))
+    return part
+
+
+def _own_row_output(base: torch.Tensor, downs: list, ups: list, bounds: list[int],
+                    own: sm.DPRows) -> torch.Tensor:  # fmt: skip
+    """:data:`ROW_REDUCE_FIRST` in a decode graph for the rows of this rank's DP group (the others
+    are NaN): one reduction for ``base`` and the adapters' ``A x``, ``B`` on this rank's rows
+    only."""
+    t = base.shape[0]
+    done = sm.tp_tree_own_block(torch.cat([base, *downs], dim=1), own)
+    out, at = done[:, : base.shape[1]].contiguous(), base.shape[1]
+    for down, (b, scale, mask) in zip(downs, ups):
+        d = sm.strict_linear(done[:, at : at + down.shape[1]], b[bounds[0] : bounds[1]])
+        at += down.shape[1]
+        sm.lora_add_rows(out, [d], scale, mask[own.block(t)])
+    return sm.gather_own_group(out, own)
+
+
 @sm.traced("dense_lora")
 def strict_forward_with_base(backend: Any, layer: Any, x: torch.Tensor, base_fn: Callable[[], Any],
                              lora_a: torch.Tensor, lora_b: torch.Tensor, offsets: Any,
@@ -394,6 +449,15 @@ def strict_forward_with_base(backend: Any, layer: Any, x: torch.Tensor, base_fn:
     if is_row and mode == ROW_REDUCE_FIRST:
         coord = _row_host_group(host)
         world = 1 if coord is None else coord.world_size
+        own = GRAPH.own_rows(x.shape[0]) if getattr(host, "_rlk_own_rows", False) else None
+        if own is not None and world == own.size * own.groups:
+            down_b = [(decode_graph.pick(lora_b, s), scale, idx) for s, scale, idx in rows]
+            downs = [
+                sm.strict_linear(x, decode_graph.pick(lora_a, s)[:r], slices=_row_slices(host))
+                for s, _, _ in rows
+            ]
+            out = _own_row_output(base, downs, down_b, bounds, own)
+            return out if reduce else _reduced_part(out, coord)
         full = base if world == 1 else sm.tp_tree_all_reduce(base.contiguous(), coord.device_group)
         out = full.clone()
         for slot, scale, idx in rows:
@@ -405,12 +469,7 @@ def strict_forward_with_base(backend: Any, layer: Any, x: torch.Tensor, base_fn:
             _add_lora(out, full, idx, d, scale)
         if reduce or world == 1:
             return out
-        # The caller still reduces this output: the other ranks contribute exact zeros. Every rank
-        # already has the sum, so it goes along and the patched all_reduce takes it. An op in
-        # between drops the attribute, and the reduction then runs.
-        part = out if coord.rank_in_group == 0 else torch.zeros_like(out)
-        setattr(part, _REDUCED, (coord.device_group, out.view_as(out)))
-        return part
+        return _reduced_part(out, coord)
     out = base.clone()
     if is_row and rows:
         coord = _row_host_group(host)
@@ -883,12 +942,22 @@ def _moe_experts_forward(moe: Any, experts: Any, native: Callable[..., Any]):
         # expert parallel keeps each expert whole; otherwise its K is sharded over TP
         ep = int(getattr(getattr(experts, "base_layer", experts), "moe_ep_size", 1))
         slices = sm.row_slices(1 if ep > 1 else group.world_size)
+        own = GRAPH.own_rows(t) if ep > 1 and ep == group.world_size else None
         if GRAPH.active:
             ad = decode_graph.Adapter(*adapters[0]) if adapters else None
-            out, inner, r_max = decode_graph.experts_partials(x, ids, raw, experts, ad, slices)
+            both, r_max = decode_graph.experts_partials(
+                x, ids, raw, experts, ad, slices, ep > 1, own
+            )
+            out, inner = both, None  # one reduction for the two, taken apart below
         else:
             out, inner, r_max = _experts_partials(x, ids, raw, experts, adapters, slices)
-        if group.world_size > 1:
+        if own is not None:
+            # SGLang keeps this DP group's rows only: complete this rank's share of them
+            LAYOUT["dp_own_rows"] = own.groups
+            out = sm.one_owner_own_block(out, own)
+            w = w[own.block(t)]
+            adapters = [(slot, scale, mask[own.block(t)]) for slot, scale, mask in adapters]
+        elif group.world_size > 1:
             if ep > 1:
                 # whole experts: a (token, slot) is non-zero on its expert's rank only. The tree
                 # would gather world x [T, 16, latent] here, 0.9 GB per layer at TP32 and T = 256
@@ -896,13 +965,18 @@ def _moe_experts_forward(moe: Any, experts: Any, native: Callable[..., Any]):
                     raise RuntimeError(
                         f"strict moe: {ep} EP ranks in a TP group of {group.world_size}"
                     )
-                reduce = sm.one_owner_all_reduce
+                reduce: Callable[..., Any] = functools.partial(
+                    sm.one_owner_all_reduce, positive=GRAPH.active
+                )
             else:
                 # per-slot K-slice partials -> the full-K expert outputs (subtree-aligned)
                 reduce = sm.tp_tree_all_reduce
             out = reduce(out, group.device_group)
             if inner is not None:
                 inner = reduce(inner, group.device_group)
+        if GRAPH.active and r_max:
+            latent = out.shape[-1] - r_max
+            out, inner = out[..., :latent].contiguous(), out[..., latent:]
         joined = None
         if inner is not None:
             if experts.down_lora_b_weights.shape[1] != 1:
@@ -918,7 +992,7 @@ def _moe_experts_forward(moe: Any, experts: Any, native: Callable[..., Any]):
                     out[rows] = sm.lora_add(out[rows], d, scale)
         comb = sm.combine_slots(out, w, joined)
         _bump("moe")
-        return comb
+        return comb if own is None else sm.gather_own_group(comb, own)
 
     return forward
 
@@ -1334,6 +1408,7 @@ def install_model_seams(model: torch.nn.Module, ctx: Any, seams: tuple[str, ...]
     counts: dict[str, int] = {}
     if "tp_reduce" in seams:
         counts["tp_reduce"] = _install_tp_reduce()
+        _install_dp_rows()
     if "gemm" in seams:
         mark_row_lora_modes(model)
     if "mla" in seams:
