@@ -22,7 +22,16 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_gemm_fp32
+from rl_engine.backends.shared.triton.hy41_flash.fp32_head_logp import (
+    _MAX_PARTIAL_BYTES,
+    KERNEL_CANONICAL_DH_SUM_ID,
+    KERNEL_FP32_LM_HEAD_ID,
+    KERNEL_TILED_DH_ID,
+    canonical_tile_sum_dh_triton,
+    hy41_fp32_lm_head_gemm_triton,
+    merge_global_tile_stats_triton,
+    tiled_fp32_dh_partials_triton,
+)
 from rl_engine.backends.shared.triton.logprob.vocab_parallel_logp import (
     triton_vocab_logp_backward,
     triton_vocab_tile_stats,
@@ -98,7 +107,7 @@ class _Hy41FP32LMHeadFn(torch.autograd.Function):
         with torch.amp.autocast(device_type=device_type, enabled=False):
             h_2d = hidden.reshape(-1, hidden.shape[-1]).float().contiguous()
             w_c = weight.float().contiguous()
-            logits_2d = _triton_gemm_fp32(h_2d, w_c.t().contiguous())
+            logits_2d = hy41_fp32_lm_head_gemm_triton(h_2d, w_c.t())
         ctx.save_for_backward(h_2d, w_c)
         ctx.orig_shape = hidden.shape[:-1] + (w_c.shape[0],)
         ctx.hidden_dtype = hidden.dtype
@@ -114,17 +123,17 @@ class _Hy41FP32LMHeadFn(torch.autograd.Function):
             dh = None
             if ctx.needs_input_grad[0]:
                 dh = (
-                    _triton_gemm_fp32(g_2d, w_c)
+                    hy41_fp32_lm_head_gemm_triton(g_2d, w_c)
                     .reshape(ctx.orig_shape[:-1] + (w_c.shape[1],))
                     .to(ctx.hidden_dtype)
                 )
             dw = None
             if ctx.needs_input_grad[1]:
-                dw = _triton_gemm_fp32(g_2d.t().contiguous(), h_2d).to(ctx.weight_dtype)
+                dw = hy41_fp32_lm_head_gemm_triton(g_2d.t(), h_2d).to(ctx.weight_dtype)
         record_backward(
             "hy41_fp32_lm_head",
-            kernel_id="rl_engine.backends.shared.triton.gemm.det_gemm._triton_gemm_fp32",
-            impl="triton_hy41_fp32_lm_head",
+            kernel_id=KERNEL_FP32_LM_HEAD_ID,
+            impl="triton_hy41_fp32_lm_head_ieee",
             family="triton",
         )
         return dh, dw
@@ -181,19 +190,7 @@ class HYV4FlashFP32LMHead(nn.Module):
 
 def _merge_global_tile_stats_fp32(all_max: Tensor, all_sum: Tensor) -> Tensor:
     """Merge ``[rows, num_vocab_tiles]`` stats in canonical ascending tile order."""
-    num_tiles = all_max.shape[1]
-    row_max = all_max[:, 0]
-    for t in range(1, num_tiles):
-        row_max = torch.maximum(row_max, all_max[:, t])
-    acc = torch.zeros_like(row_max)
-    zero = torch.zeros_like(row_max)
-    for t in range(num_tiles):
-        tm = all_max[:, t]
-        ts = all_sum[:, t]
-        valid = tm != float("-inf")
-        scaled = torch.where(valid, ts * torch.exp(torch.where(valid, tm - row_max, zero)), zero)
-        acc = acc + scaled
-    return row_max + torch.log(acc)
+    return merge_global_tile_stats_triton(all_max, all_sum)
 
 
 class _Hy41VocabParallelSelectedLogpFn(torch.autograd.Function):
@@ -407,7 +404,7 @@ class _Hy41TiledFP32HeadLogpFn(torch.autograd.Function):
             offset = 0
             for w_shard in weight_shards:
                 w_f = w_shard.float().contiguous()
-                shard_logits = _triton_gemm_fp32(normed_f, w_f.t().contiguous())
+                shard_logits = hy41_fp32_lm_head_gemm_triton(normed_f, w_f.t())
                 logit_shards.append(shard_logits)
                 local_v = w_f.shape[0]
                 t_max, t_sum = triton_vocab_tile_stats(
@@ -471,14 +468,10 @@ class _Hy41TiledFP32HeadLogpFn(torch.autograd.Function):
             )
 
             need_dh = ctx.needs_input_grad[0]
-            dh_acc = (
-                torch.zeros((rows, hidden_dim), device=device, dtype=torch.float32)
-                if need_dh
-                else None
-            )
+            dh_partials_by_shard: list[Tensor] = []
             dw_grads: list[Tensor | None] = []
+            g_logits_by_shard: list[Tensor] = []
             for idx in range(tp_world):
-                w_f = weight_shards[idx].float().contiguous()
                 g_logits = triton_vocab_logp_backward(
                     logit_shards[idx],
                     lse,
@@ -489,36 +482,51 @@ class _Hy41TiledFP32HeadLogpFn(torch.autograd.Function):
                     ctx.real_vocab_size,
                     has_lse_grad,
                 )
-                if need_dh:
-                    tile_v = w_f.shape[0] // local_tiles
-                    for t in range(local_tiles):
-                        start = t * tile_v
-                        stop = start + tile_v
-                        dh_tile = _triton_gemm_fp32(
-                            g_logits[:, start:stop].contiguous(),
-                            w_f[start:stop].contiguous(),
-                        )
-                        dh_acc = dh_acc + dh_tile
+                g_logits_by_shard.append(g_logits)
                 if ctx.needs_input_grad[5 + idx]:
                     dw_grads.append(
-                        _triton_gemm_fp32(g_logits.t().contiguous(), normed_f).to(
+                        hy41_fp32_lm_head_gemm_triton(g_logits.t(), normed_f).to(
                             weight_shards[idx].dtype
                         )
                     )
                 else:
                     dw_grads.append(None)
 
+            dh_out = None
+            if need_dh:
+                total_tiles = tp_world * local_tiles
+                bytes_per_row = total_tiles * hidden_dim * 4
+                if rows * bytes_per_row <= _MAX_PARTIAL_BYTES:
+                    for idx in range(tp_world):
+                        w_f = weight_shards[idx].float().contiguous()
+                        dh_partials_by_shard.append(
+                            tiled_fp32_dh_partials_triton(g_logits_by_shard[idx], w_f, local_tiles)
+                        )
+                    dh_acc = canonical_tile_sum_dh_triton(dh_partials_by_shard)
+                else:
+                    chunk_rows = max(1, _MAX_PARTIAL_BYTES // bytes_per_row)
+                    dh_acc = torch.empty((rows, hidden_dim), device=device, dtype=torch.float32)
+                    for r0 in range(0, rows, chunk_rows):
+                        r1 = min(rows, r0 + chunk_rows)
+                        chunk_parts = [
+                            tiled_fp32_dh_partials_triton(
+                                g_logits_by_shard[idx][r0:r1],
+                                weight_shards[idx].float().contiguous(),
+                                local_tiles,
+                            )
+                            for idx in range(tp_world)
+                        ]
+                        dh_acc[r0:r1] = canonical_tile_sum_dh_triton(chunk_parts)
+                dh_out = dh_acc.to(ctx.normed_dtype)
+
         record_backward(
             "hy41_tiled_fp32_head_selected_logp",
             kernel_id=(
-                "rl_engine.backends.shared.triton.gemm.det_gemm._triton_gemm_fp32"
-                "+rl_engine.backends.shared.triton.logprob.vocab_parallel_logp"
-                "._vocab_logp_backward_kernel"
+                f"{KERNEL_TILED_DH_ID}+{KERNEL_CANONICAL_DH_SUM_ID}+{KERNEL_FP32_LM_HEAD_ID}"
             ),
-            impl="triton_hy41_tiled_fp32_head_selected_logp",
+            impl="triton_hy41_tiled_fp32_head_selected_logp_sota",
             family="triton",
         )
-        dh_out = dh_acc.to(ctx.normed_dtype) if dh_acc is not None else None
         return (dh_out, None, None, None, None, *dw_grads)
 
 
