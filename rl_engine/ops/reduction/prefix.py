@@ -20,9 +20,9 @@ def prefix_mean(prefix_out: Tensor, prefix_mask: Tensor) -> Tensor:
     """
     tokens = prefix_out.shape[1]
     padding = (1 << (tokens - 1).bit_length()) - tokens  # to a power of two for the ordered sum
-    valid, order = prefix_mask.sort(dim=1, descending=True, stable=True)
+    invalid, order = (~prefix_mask).sort(dim=1, stable=True)
     # Adding -0.0 changes no bit, while 0.0 would turn a sum of -0.0 into 0.0.
-    terms = prefix_out.take_along_dim(order[..., None], 1).masked_fill(~valid[..., None], -0.0)
+    terms = prefix_out.take_along_dim(order[..., None], 1).masked_fill(invalid[..., None], -0.0)
     total = ordered.sum(F.pad(terms, (0, 0, 0, padding), value=-0.0).double(), axis=1)
     # A cast from FP64 to BF16 rounds twice, to FP32 first.
     significand, exponent = torch.frexp(total)
