@@ -16,6 +16,11 @@ a reduced fixture cannot meet those pins by construction. This wrapper does not 
    sampling, ``W4A16``, ``score_centering``, at least two steps, strict backend provenance with zero
    fallbacks and independent logp, two run IDs, one RL-Kernel revision, every match key equal.
 
+Device identity: #992 also requires ``topology.gpu_actual`` and a ``gpu_nodes`` inventory of four
+nodes with eight named devices. Both are replaced by placeholders in the copies, because a one-node
+or H100 cell cannot meet them. If a manifest records them, they must be identical in both arms;
+``device_identity`` in the report says ``matched`` or ``not recorded``.
+
 Strict provenance: when #992 rejects *only* the strict arm's provenance (strict mode, zero
 fallbacks, train / rollout backend IDs, independent logp), the CLI writes a
 ``kimi-k31.comparison-conditions-only.v1`` record instead of a comparison check: every other #992
@@ -71,6 +76,18 @@ SCOPE_TOPOLOGY = {
     "actor": {"tp": 4, "pp": 4, "cp": 2, "ep": 8},
     "rollout": {"tp": 32, "ep": 32, "attention_dp": 4},
 }
+# placeholders for #992's inventory check; never copied into a report
+IDENTITY_TOPOLOGY = {
+    "gpu_actual": "H200",
+    "gpu_nodes": [
+        {
+            "node_id": f"placeholder-{n}",
+            "devices": [{"uuid": f"placeholder-{n}-{d}", "name": "H200"} for d in range(8)],
+        }
+        for n in range(4)
+    ],
+}
+IDENTITY_FIELDS = ("topology.gpu_actual", "topology.gpu_nodes")
 SCOPE_FIELDS = (
     "model_revision",
     "topology.gpu",
@@ -101,7 +118,19 @@ def _scope_value(dotted: str) -> Any:
         return upstream.MODEL_REV
     if dotted == "algorithm":
         return PINNED_ALGORITHM
-    return copy.deepcopy(_get({"topology": SCOPE_TOPOLOGY}, dotted))
+    return copy.deepcopy(_get({"topology": {**SCOPE_TOPOLOGY, **IDENTITY_TOPOLOGY}}, dotted))
+
+
+def device_identity(native: dict[str, Any], strict: dict[str, Any]) -> str:
+    """``matched`` or ``not recorded``; raises when the arms ran on different devices."""
+    recorded = []
+    for dotted in IDENTITY_FIELDS:
+        key = dotted.split(".")[1]
+        a, b = (run["match"]["topology"].get(key) for run in (native, strict))
+        if json.dumps(a, sort_keys=True) != json.dumps(b, sort_keys=True):
+            raise ValueError(f"Unmatched scope field between arms: {dotted}")
+        recorded.append(bool(a))
+    return "matched" if all(recorded) else "not recorded"
 
 
 CONDITIONS_ONLY = "kimi-k31.comparison-conditions-only.v1"
@@ -187,15 +216,17 @@ def compare(
         if json.dumps(a, sort_keys=True) != json.dumps(b, sort_keys=True):
             raise ValueError(f"Unmatched scope field between arms: {dotted}")
         substituted[dotted] = a
+    identity = device_identity(native, strict)
     native_s, strict_s = copy.deepcopy(native), copy.deepcopy(strict)
     for run in (native_s, strict_s):
-        for dotted in fields:
+        for dotted in fields + IDENTITY_FIELDS:
             _set(run["match"], dotted, _scope_value(dotted))
     report = upstream.compare(native_s, strict_s)  # raises on any non-substituted condition
     report["match"] = copy.deepcopy(native["match"])
     report["checker_mode"] = modes(native)[1 if substitute_loss else 0]
     report["substituted_fields"] = list(fields)
     report["substituted_values"] = substituted
+    report["device_identity"] = identity
     report["upstream_checker"] = upstream_result
     report["acceptance"] = (
         upstream.compare.__module__ + f": conditions only, {native['match']['topology']['gpu']} "

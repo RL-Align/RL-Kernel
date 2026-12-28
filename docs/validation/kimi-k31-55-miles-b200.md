@@ -26,7 +26,8 @@ B200 and the reduced fixtures.
    comparison.json` runs #992's `compare` unchanged, in two modes. First it checks the manifests as
    written. That check is always rejected, because #992 is scoped to 32xH200 and the full
    checkpoint. Second, it runs with only the scope-pinned fields (`model_revision`, GPU type, node
-   count, layouts) replaced in copies, after checking that both arms carry identical values. If
+   count, layouts, device inventory) replaced in copies, after checking that both arms carry
+   identical values; `device_identity` says whether the manifests recorded their devices. If
    #992 then rejects only the strict arm's backend provenance, the record is
    `kimi-k31.comparison-conditions-only.v1` (exit 2). That record contains every other #992 check
    (all passed), the failed provenance checks and the observed provenance.
