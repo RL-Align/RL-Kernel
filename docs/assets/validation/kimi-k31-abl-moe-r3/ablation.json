@@ -1,0 +1,2170 @@
+{
+ "tokens": 8192,
+ "config": {
+  "ffn": 256,
+  "vocab": 32768,
+  "seed": 0,
+  "ep_size": 8,
+  "logit_std": 1.5,
+  "head_logit_std": 3.0
+ },
+ "rows": {
+  "A0": {
+   "desc": "strict router + strict experts, R3 off: train vs decode",
+   "cases": {
+    "decode1": {
+     "tokens": 512,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 512,
+      "dx_max_abs": 0.0,
+      "dx_mismatch_frac": 0.0
+     },
+     "first_divergent_boundary": "none",
+     "first_divergent_token": -1,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 0,
+       "first_token": -1
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": true
+    },
+    "decode8": {
+     "tokens": 2048,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 1024,
+      "dx_max_abs": 0.0,
+      "dx_mismatch_frac": 0.0
+     },
+     "first_divergent_boundary": "none",
+     "first_divergent_token": -1,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 0,
+       "first_token": -1
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": true
+    },
+    "decode64": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 1024,
+      "dx_max_abs": 0.0,
+      "dx_mismatch_frac": 0.0
+     },
+     "first_divergent_boundary": "none",
+     "first_divergent_token": -1,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 0,
+       "first_token": -1
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": true
+    }
+   }
+  },
+  "A1": {
+   "desc": "native router (cuBLAS + topk unsorted), R3 off: train vs decode",
+   "cases": {
+    "decode1": {
+     "tokens": 512,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 1.4901161193847656e-08,
+      "max_gate_weight_diff_same_set": 1.4901161193847656e-08,
+      "logit_token_mismatch_frac": 1.0,
+      "max_logit_diff": 5.602836608886719e-06
+     },
+     "drift": {
+      "out_max_abs": 0.015625,
+      "out_mismatch_frac": 0.0007452283753082156,
+      "out_token_mismatch_frac": 0.00390625,
+      "logp_max_abs": 0.019033432006835938,
+      "logp_mismatch_frac": 0.00390625,
+      "logp_max_abs_same_set": 0.019033432006835938,
+      "logp_mismatch_frac_same_set": 0.00390625,
+      "dx_tokens": 512,
+      "dx_max_abs": 0.0006282515823841095,
+      "dx_mismatch_frac": 0.23421533405780792
+     },
+     "first_divergent_boundary": "router_logits",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 512,
+       "first_token": 0
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 494,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 2,
+       "first_token": 262
+      },
+      "combine": {
+       "tokens": 2,
+       "first_token": 262
+      },
+      "logp": {
+       "tokens": 2,
+       "first_token": 262
+      },
+      "dx": {
+       "tokens": 512,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.0662563876273623e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    },
+    "decode8": {
+     "tokens": 2048,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 1.862645149230957e-08,
+      "max_gate_weight_diff_same_set": 1.862645149230957e-08,
+      "logit_token_mismatch_frac": 1.0,
+      "max_logit_diff": 6.198883056640625e-06
+     },
+     "drift": {
+      "out_max_abs": 0.015625,
+      "out_mismatch_frac": 0.00023569380573462695,
+      "out_token_mismatch_frac": 0.0029296875,
+      "logp_max_abs": 0.019033432006835938,
+      "logp_mismatch_frac": 0.0029296875,
+      "logp_max_abs_same_set": 0.019033432006835938,
+      "logp_mismatch_frac_same_set": 0.0029296875,
+      "dx_tokens": 1024,
+      "dx_max_abs": 0.0005196928977966309,
+      "dx_mismatch_frac": 0.23209477961063385
+     },
+     "first_divergent_boundary": "router_logits",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 2048,
+       "first_token": 0
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 2006,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 6,
+       "first_token": 366
+      },
+      "combine": {
+       "tokens": 6,
+       "first_token": 366
+      },
+      "logp": {
+       "tokens": 6,
+       "first_token": 366
+      },
+      "dx": {
+       "tokens": 1024,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 8.798046469138399e-08,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    },
+    "decode64": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 2.2351741790771484e-08,
+      "max_gate_weight_diff_same_set": 2.2351741790771484e-08,
+      "logit_token_mismatch_frac": 1.0,
+      "max_logit_diff": 8.106231689453125e-06
+     },
+     "drift": {
+      "out_max_abs": 0.015625,
+      "out_mismatch_frac": 0.00013215202488936484,
+      "out_token_mismatch_frac": 0.0023193359375,
+      "logp_max_abs": 0.019033432006835938,
+      "logp_mismatch_frac": 0.0023193359375,
+      "logp_max_abs_same_set": 0.019033432006835938,
+      "logp_mismatch_frac_same_set": 0.0023193359375,
+      "dx_tokens": 1024,
+      "dx_max_abs": 0.0006282515823841095,
+      "dx_mismatch_frac": 0.24295808374881744
+     },
+     "first_divergent_boundary": "router_logits",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 8058,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 19,
+       "first_token": 262
+      },
+      "combine": {
+       "tokens": 19,
+       "first_token": 262
+      },
+      "logp": {
+       "tokens": 19,
+       "first_token": 262
+      },
+      "dx": {
+       "tokens": 1024,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 5.80088542756485e-08,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    }
+   }
+  },
+  "A2": {
+   "desc": "native router, R3 on: train replays decode ids",
+   "cases": {
+    "decode1": {
+     "tokens": 512,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 1.4901161193847656e-08,
+      "max_gate_weight_diff_same_set": 1.4901161193847656e-08,
+      "logit_token_mismatch_frac": 1.0,
+      "max_logit_diff": 5.602836608886719e-06
+     },
+     "drift": {
+      "out_max_abs": 0.015625,
+      "out_mismatch_frac": 0.0007452283753082156,
+      "out_token_mismatch_frac": 0.00390625,
+      "logp_max_abs": 0.019033432006835938,
+      "logp_mismatch_frac": 0.00390625,
+      "logp_max_abs_same_set": 0.019033432006835938,
+      "logp_mismatch_frac_same_set": 0.00390625,
+      "dx_tokens": 512,
+      "dx_max_abs": 0.0006282515823841095,
+      "dx_mismatch_frac": 0.23421533405780792
+     },
+     "first_divergent_boundary": "router_logits",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 512,
+       "first_token": 0
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 494,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 2,
+       "first_token": 262
+      },
+      "combine": {
+       "tokens": 2,
+       "first_token": 262
+      },
+      "logp": {
+       "tokens": 2,
+       "first_token": 262
+      },
+      "dx": {
+       "tokens": 512,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.0662563876273623e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    },
+    "decode8": {
+     "tokens": 2048,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 1.862645149230957e-08,
+      "max_gate_weight_diff_same_set": 1.862645149230957e-08,
+      "logit_token_mismatch_frac": 1.0,
+      "max_logit_diff": 6.198883056640625e-06
+     },
+     "drift": {
+      "out_max_abs": 0.015625,
+      "out_mismatch_frac": 0.00023569380573462695,
+      "out_token_mismatch_frac": 0.0029296875,
+      "logp_max_abs": 0.019033432006835938,
+      "logp_mismatch_frac": 0.0029296875,
+      "logp_max_abs_same_set": 0.019033432006835938,
+      "logp_mismatch_frac_same_set": 0.0029296875,
+      "dx_tokens": 1024,
+      "dx_max_abs": 0.0005196928977966309,
+      "dx_mismatch_frac": 0.23209477961063385
+     },
+     "first_divergent_boundary": "router_logits",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 2048,
+       "first_token": 0
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 2006,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 6,
+       "first_token": 366
+      },
+      "combine": {
+       "tokens": 6,
+       "first_token": 366
+      },
+      "logp": {
+       "tokens": 6,
+       "first_token": 366
+      },
+      "dx": {
+       "tokens": 1024,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 8.798046469138399e-08,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    },
+    "decode64": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 2.2351741790771484e-08,
+      "max_gate_weight_diff_same_set": 2.2351741790771484e-08,
+      "logit_token_mismatch_frac": 1.0,
+      "max_logit_diff": 8.106231689453125e-06
+     },
+     "drift": {
+      "out_max_abs": 0.015625,
+      "out_mismatch_frac": 0.00013215202488936484,
+      "out_token_mismatch_frac": 0.0023193359375,
+      "logp_max_abs": 0.019033432006835938,
+      "logp_mismatch_frac": 0.0023193359375,
+      "logp_max_abs_same_set": 0.019033432006835938,
+      "logp_mismatch_frac_same_set": 0.0023193359375,
+      "dx_tokens": 1024,
+      "dx_max_abs": 0.0006282515823841095,
+      "dx_mismatch_frac": 0.24295808374881744
+     },
+     "first_divergent_boundary": "router_logits",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 8058,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 19,
+       "first_token": 262
+      },
+      "combine": {
+       "tokens": 19,
+       "first_token": 262
+      },
+      "logp": {
+       "tokens": 19,
+       "first_token": 262
+      },
+      "dx": {
+       "tokens": 1024,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 5.80088542756485e-08,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    }
+   }
+  },
+  "A3": {
+   "desc": "strict router, R3 on vs off (train, replayed vs recomputed)",
+   "cases": {
+    "decode1": {
+     "tokens": 512,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 512,
+      "dx_max_abs": 0.0,
+      "dx_mismatch_frac": 0.0
+     },
+     "first_divergent_boundary": "none",
+     "first_divergent_token": -1,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 0,
+       "first_token": -1
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": true
+    },
+    "decode8": {
+     "tokens": 2048,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 2048,
+      "dx_max_abs": 0.0,
+      "dx_mismatch_frac": 0.0
+     },
+     "first_divergent_boundary": "none",
+     "first_divergent_token": -1,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 0,
+       "first_token": -1
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": true
+    },
+    "decode64": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 8192,
+      "dx_max_abs": 0.0,
+      "dx_mismatch_frac": 0.0
+     },
+     "first_divergent_boundary": "none",
+     "first_divergent_token": -1,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 0,
+       "first_token": -1
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": true
+    }
+   }
+  },
+  "A4": {
+   "desc": "combine order: slot vs expert-id / EP-rank",
+   "cases": {
+    "expert_id": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 8192,
+      "dx_max_abs": 2.9802322387695312e-08,
+      "dx_mismatch_frac": 0.20694883167743683
+     },
+     "first_divergent_boundary": "dx",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 8192,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    },
+    "ep_rank": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 8192,
+      "dx_max_abs": 5.960464477539063e-08,
+      "dx_mismatch_frac": 0.43927016854286194
+     },
+     "first_divergent_boundary": "dx",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 8192,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    },
+    "ep_rank_bf16": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.03125,
+      "out_mismatch_frac": 0.3056333065032959,
+      "out_token_mismatch_frac": 1.0,
+      "logp_max_abs": 0.03719902038574219,
+      "logp_mismatch_frac": 1.0,
+      "logp_max_abs_same_set": 0.03719902038574219,
+      "logp_mismatch_frac_same_set": 1.0,
+      "dx_tokens": 8192,
+      "dx_max_abs": 0.002776801586151123,
+      "dx_mismatch_frac": 0.9999897480010986
+     },
+     "first_divergent_boundary": "combine",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "logp": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "dx": {
+       "tokens": 8192,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    }
+   }
+  },
+  "A5": {
+   "desc": "MXFP8 act quant on vs BF16 (reference experts)",
+   "cases": {
+    "quant": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.359375,
+      "out_mismatch_frac": 0.9684122800827026,
+      "out_token_mismatch_frac": 1.0,
+      "logp_max_abs": 1.0849847793579102,
+      "logp_mismatch_frac": 1.0,
+      "logp_max_abs_same_set": 1.0849847793579102,
+      "logp_mismatch_frac_same_set": 1.0,
+      "dx_tokens": 8192,
+      "dx_max_abs": 0.03895490989089012,
+      "dx_mismatch_frac": 0.9999992251396179
+     },
+     "first_divergent_boundary": "expert_out",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "combine": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "logp": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "dx": {
+       "tokens": 8192,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    }
+   }
+  },
+  "A6": {
+   "desc": "slot order: rank-sorted vs native unsorted, same set",
+   "cases": {
+    "unsorted": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 1.0,
+      "order_diff_same_set_frac": 1.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 8192,
+      "dx_max_abs": 2.9802322387695312e-08,
+      "dx_mismatch_frac": 0.1920965164899826
+     },
+     "first_divergent_boundary": "router_ids_order",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "gate_weights": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 8192,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    }
+   }
+  },
+  "C0": {
+   "desc": "batch invariance: strict train vs other batch sizes",
+   "cases": {
+    "batch7": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 8192,
+      "dx_max_abs": 0.0,
+      "dx_mismatch_frac": 0.0
+     },
+     "first_divergent_boundary": "none",
+     "first_divergent_token": -1,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 0,
+       "first_token": -1
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": true
+    },
+    "batch1000": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 8192,
+      "dx_max_abs": 0.0,
+      "dx_mismatch_frac": 0.0
+     },
+     "first_divergent_boundary": "none",
+     "first_divergent_token": -1,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 0,
+       "first_token": -1
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": true
+    },
+    "batch4096": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 8192,
+      "dx_max_abs": 0.0,
+      "dx_mismatch_frac": 0.0
+     },
+     "first_divergent_boundary": "none",
+     "first_divergent_token": -1,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 0,
+       "first_token": -1
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": true
+    }
+   }
+  },
+  "C1": {
+   "desc": "token reorder inside the batch",
+   "cases": {
+    "permuted": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 8192,
+      "dx_max_abs": 0.0,
+      "dx_mismatch_frac": 0.0
+     },
+     "first_divergent_boundary": "none",
+     "first_divergent_token": -1,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 0,
+       "first_token": -1
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": true
+    }
+   }
+  },
+  "C2": {
+   "desc": "run to run",
+   "cases": {
+    "repeat": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 0.0,
+      "max_gate_weight_diff_same_set": 0.0,
+      "logit_token_mismatch_frac": 0.0,
+      "max_logit_diff": 0.0
+     },
+     "drift": {
+      "out_max_abs": 0.0,
+      "out_mismatch_frac": 0.0,
+      "out_token_mismatch_frac": 0.0,
+      "logp_max_abs": 0.0,
+      "logp_mismatch_frac": 0.0,
+      "logp_max_abs_same_set": 0.0,
+      "logp_mismatch_frac_same_set": 0.0,
+      "dx_tokens": 8192,
+      "dx_max_abs": 0.0,
+      "dx_mismatch_frac": 0.0
+     },
+     "first_divergent_boundary": "none",
+     "first_divergent_token": -1,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "expert_out": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "combine": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "logp": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "dx": {
+       "tokens": 0,
+       "first_token": -1
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 1.046217843470032e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": true
+    }
+   }
+  },
+  "A1s": {
+   "desc": "native router (cuBLAS + topk unsorted), R3 off: train vs decode [dense keys: gate logit std 0.25]",
+   "cases": {
+    "decode1": {
+     "tokens": 512,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 2.9802322387695312e-08,
+      "max_gate_weight_diff_same_set": 2.9802322387695312e-08,
+      "logit_token_mismatch_frac": 1.0,
+      "max_logit_diff": 1.0132789611816406e-06
+     },
+     "drift": {
+      "out_max_abs": 0.015625,
+      "out_mismatch_frac": 0.0003931863175239414,
+      "out_token_mismatch_frac": 0.00390625,
+      "logp_max_abs": 0.0038814544677734375,
+      "logp_mismatch_frac": 0.00390625,
+      "logp_max_abs_same_set": 0.0038814544677734375,
+      "logp_mismatch_frac_same_set": 0.00390625,
+      "dx_tokens": 512,
+      "dx_max_abs": 0.0005933158099651337,
+      "dx_mismatch_frac": 0.12899290025234222
+     },
+     "first_divergent_boundary": "router_logits",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 512,
+       "first_token": 0
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 512,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 2,
+       "first_token": 63
+      },
+      "combine": {
+       "tokens": 2,
+       "first_token": 63
+      },
+      "logp": {
+       "tokens": 2,
+       "first_token": 63
+      },
+      "dx": {
+       "tokens": 512,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 4.574007616664488e-06,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    },
+    "decode8": {
+     "tokens": 2048,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 2.9802322387695312e-08,
+      "max_gate_weight_diff_same_set": 2.9802322387695312e-08,
+      "logit_token_mismatch_frac": 1.0,
+      "max_logit_diff": 1.0728836059570312e-06
+     },
+     "drift": {
+      "out_max_abs": 0.015625,
+      "out_mismatch_frac": 0.00010865075455512851,
+      "out_token_mismatch_frac": 0.00146484375,
+      "logp_max_abs": 0.003475189208984375,
+      "logp_mismatch_frac": 0.00146484375,
+      "logp_max_abs_same_set": 0.003475189208984375,
+      "logp_mismatch_frac_same_set": 0.00146484375,
+      "dx_tokens": 1024,
+      "dx_max_abs": 0.00038355495780706406,
+      "dx_mismatch_frac": 0.13170093297958374
+     },
+     "first_divergent_boundary": "router_logits",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 2048,
+       "first_token": 0
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 2048,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 3,
+       "first_token": 687
+      },
+      "combine": {
+       "tokens": 3,
+       "first_token": 687
+      },
+      "logp": {
+       "tokens": 3,
+       "first_token": 687
+      },
+      "dx": {
+       "tokens": 1024,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 7.214157151658185e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    },
+    "decode64": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0001220703125,
+      "order_diff_frac": 0.000244140625,
+      "order_diff_same_set_frac": 0.0001220703125,
+      "max_gate_weight_diff": 0.06145639345049858,
+      "max_gate_weight_diff_same_set": 2.9802322387695312e-08,
+      "logit_token_mismatch_frac": 1.0,
+      "max_logit_diff": 1.2516975402832031e-06
+     },
+     "drift": {
+      "out_max_abs": 0.158203125,
+      "out_mismatch_frac": 0.00029480457305908203,
+      "out_token_mismatch_frac": 0.003662109375,
+      "logp_max_abs": 0.15372657775878906,
+      "logp_mismatch_frac": 0.003662109375,
+      "logp_max_abs_same_set": 0.008579254150390625,
+      "logp_mismatch_frac_same_set": 0.0035404711961746216,
+      "dx_tokens": 1024,
+      "dx_max_abs": 0.0005933158099651337,
+      "dx_mismatch_frac": 0.1463199406862259
+     },
+     "first_divergent_boundary": "router_logits",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "router_ids_set": {
+       "tokens": 1,
+       "first_token": 5420
+      },
+      "router_ids_order": {
+       "tokens": 2,
+       "first_token": 5420
+      },
+      "gate_weights": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 30,
+       "first_token": 63
+      },
+      "combine": {
+       "tokens": 30,
+       "first_token": 63
+      },
+      "logp": {
+       "tokens": 30,
+       "first_token": 63
+      },
+      "dx": {
+       "tokens": 1024,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 3.208435905843743e-08,
+      "flipped_tokens": 1,
+      "flipped_min": 3.208435905843743e-08,
+      "flipped_median": 3.208435905843743e-08,
+      "flipped_max": 3.208435905843743e-08
+     },
+     "bitwise_zero": false
+    }
+   }
+  },
+  "A2s": {
+   "desc": "native router, R3 on: train replays decode ids [dense keys: gate logit std 0.25]",
+   "cases": {
+    "decode1": {
+     "tokens": 512,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 2.9802322387695312e-08,
+      "max_gate_weight_diff_same_set": 2.9802322387695312e-08,
+      "logit_token_mismatch_frac": 1.0,
+      "max_logit_diff": 1.0132789611816406e-06
+     },
+     "drift": {
+      "out_max_abs": 0.015625,
+      "out_mismatch_frac": 0.0003931863175239414,
+      "out_token_mismatch_frac": 0.00390625,
+      "logp_max_abs": 0.0038814544677734375,
+      "logp_mismatch_frac": 0.00390625,
+      "logp_max_abs_same_set": 0.0038814544677734375,
+      "logp_mismatch_frac_same_set": 0.00390625,
+      "dx_tokens": 512,
+      "dx_max_abs": 0.0005933158099651337,
+      "dx_mismatch_frac": 0.12899290025234222
+     },
+     "first_divergent_boundary": "router_logits",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 512,
+       "first_token": 0
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 512,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 2,
+       "first_token": 63
+      },
+      "combine": {
+       "tokens": 2,
+       "first_token": 63
+      },
+      "logp": {
+       "tokens": 2,
+       "first_token": 63
+      },
+      "dx": {
+       "tokens": 512,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 4.574007616664488e-06,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    },
+    "decode8": {
+     "tokens": 2048,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 2.9802322387695312e-08,
+      "max_gate_weight_diff_same_set": 2.9802322387695312e-08,
+      "logit_token_mismatch_frac": 1.0,
+      "max_logit_diff": 1.0728836059570312e-06
+     },
+     "drift": {
+      "out_max_abs": 0.015625,
+      "out_mismatch_frac": 0.00010865075455512851,
+      "out_token_mismatch_frac": 0.00146484375,
+      "logp_max_abs": 0.003475189208984375,
+      "logp_mismatch_frac": 0.00146484375,
+      "logp_max_abs_same_set": 0.003475189208984375,
+      "logp_mismatch_frac_same_set": 0.00146484375,
+      "dx_tokens": 1024,
+      "dx_max_abs": 0.00038355495780706406,
+      "dx_mismatch_frac": 0.13170093297958374
+     },
+     "first_divergent_boundary": "router_logits",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 2048,
+       "first_token": 0
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 2048,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 3,
+       "first_token": 687
+      },
+      "combine": {
+       "tokens": 3,
+       "first_token": 687
+      },
+      "logp": {
+       "tokens": 3,
+       "first_token": 687
+      },
+      "dx": {
+       "tokens": 1024,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 7.214157151658185e-07,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    },
+    "decode64": {
+     "tokens": 8192,
+     "routing": {
+      "set_diff_frac": 0.0,
+      "order_diff_frac": 0.0,
+      "order_diff_same_set_frac": 0.0,
+      "max_gate_weight_diff": 2.9802322387695312e-08,
+      "max_gate_weight_diff_same_set": 2.9802322387695312e-08,
+      "logit_token_mismatch_frac": 1.0,
+      "max_logit_diff": 1.2516975402832031e-06
+     },
+     "drift": {
+      "out_max_abs": 0.015625,
+      "out_mismatch_frac": 0.0001768555084709078,
+      "out_token_mismatch_frac": 0.0035400390625,
+      "logp_max_abs": 0.008579254150390625,
+      "logp_mismatch_frac": 0.0035400390625,
+      "logp_max_abs_same_set": 0.008579254150390625,
+      "logp_mismatch_frac_same_set": 0.0035400390625,
+      "dx_tokens": 1024,
+      "dx_max_abs": 0.0005933158099651337,
+      "dx_mismatch_frac": 0.1463199406862259
+     },
+     "first_divergent_boundary": "router_logits",
+     "first_divergent_token": 0,
+     "boundaries": {
+      "router_logits": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "router_ids_set": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "router_ids_order": {
+       "tokens": 0,
+       "first_token": -1
+      },
+      "gate_weights": {
+       "tokens": 8192,
+       "first_token": 0
+      },
+      "expert_out": {
+       "tokens": 29,
+       "first_token": 63
+      },
+      "combine": {
+       "tokens": 29,
+       "first_token": 63
+      },
+      "logp": {
+       "tokens": 29,
+       "first_token": 63
+      },
+      "dx": {
+       "tokens": 1024,
+       "first_token": 0
+      }
+     },
+     "cutoff_gap": {
+      "all_min": 3.208435905843743e-08,
+      "flipped_tokens": 0,
+      "flipped_min": null,
+      "flipped_median": null,
+      "flipped_max": null
+     },
+     "bitwise_zero": false
+    }
+   }
+  }
+ },
+ "gap_hist": {
+  "bins": [
+   -9.0,
+   -8.75,
+   -8.5,
+   -8.25,
+   -8.0,
+   -7.75,
+   -7.5,
+   -7.25,
+   -7.0,
+   -6.75,
+   -6.5,
+   -6.25,
+   -6.0,
+   -5.75,
+   -5.5,
+   -5.25,
+   -5.0,
+   -4.75,
+   -4.5,
+   -4.25,
+   -4.0,
+   -3.75,
+   -3.5,
+   -3.25,
+   -3.0,
+   -2.75,
+   -2.5,
+   -2.25,
+   -2.0,
+   -1.75,
+   -1.5,
+   -1.25,
+   -1.0,
+   -0.75,
+   -0.5,
+   -0.25,
+   0.0
+  ],
+  "all": [
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   1,
+   0,
+   0,
+   2,
+   2,
+   6,
+   8,
+   18,
+   21,
+   45,
+   73,
+   134,
+   228,
+   352,
+   652,
+   981,
+   1397,
+   1672,
+   1560,
+   844,
+   186,
+   10,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "flipped": [
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "all_s": [
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   2,
+   0,
+   0,
+   0,
+   1,
+   1,
+   4,
+   4,
+   15,
+   25,
+   48,
+   77,
+   128,
+   226,
+   381,
+   645,
+   1012,
+   1391,
+   1711,
+   1511,
+   842,
+   161,
+   7,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "flipped_s": [
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   1,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0
+  ]
+ }
+}
