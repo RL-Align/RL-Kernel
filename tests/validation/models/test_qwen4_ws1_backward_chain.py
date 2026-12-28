@@ -481,3 +481,44 @@ def test_cuda_bf16_against_cpu_golden(tmp_path):
     assert report.passed, report.first_mismatch
     assert check(golden, candidate, scratch_dir=tmp_path).passed
     assert check(candidate, candidate, exact=True, scratch_dir=tmp_path).passed
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_large_streamed_leaf_at_nonpage_offset(tmp_path, monkeypatch, dtype):
+    from rl_engine.validation.models import _qwen4_gradient_stream as stream
+
+    monkeypatch.setattr(stream, "BLOCK_SIZE", 16)
+    with (tmp_path / "scratch").open("w+b") as file:
+        store = stream.ReferenceGradients(file)
+        file.write(bytes(65548))
+        x = torch.arange(63).view(7, 9).T.to(dtype)
+        store.write("leaf", x)
+        store.write("tail", torch.ones(2))
+        mapped = store.read("leaf")
+        assert torch.equal(mapped, x)
+        mapped.zero_()
+        del mapped
+        assert torch.equal(store.read("leaf"), x)
+        assert torch.equal(store.read("tail"), torch.ones(2))
+        file.truncate(65549)
+        with pytest.raises(OSError, match="incomplete gradient read"):
+            store.read("leaf")
+
+
+def test_ste_signed_zero_drift():
+    class FlipZero(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return roundtrip(x)
+
+        @staticmethod
+        def backward(ctx, grad):
+            assert (grad == 0).any() and torch.count_nonzero(grad)
+            return torch.where(grad == 0, -grad, grad)
+
+    golden, candidate = models()
+    golden.layers[3].attention.quantize_v = FlipZero.apply
+    seed = SEED.clone()
+    seed[-1] = 0
+    with pytest.raises(ValueError, match="layers.3.qsa.v_in: identity STE"):
+        check(golden, candidate, seed=seed)

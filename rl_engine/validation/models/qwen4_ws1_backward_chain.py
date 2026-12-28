@@ -39,6 +39,7 @@ from rl_engine.validation.operators.forward_invariance import (
 class BackwardReport:
     comparisons: tuple[TensorComparisonDetail, ...]
     violations: dict[str, int]
+    unused_parameters: tuple[str, ...] = ()
 
     @property
     def first_mismatch(self) -> str | None:
@@ -155,6 +156,7 @@ def _capture(
     seed: Tensor,
     boundaries: tuple[str, ...],
     frozen_ple: tuple[str, ...],
+    expected_unused: frozenset[str],
     sink: GradientSink | None = None,
 ) -> tuple[dict[str, Tensor], torch.dtype, int]:
     params = {name: p for name, p in model.named_parameters() if p.requires_grad}
@@ -188,7 +190,13 @@ def _capture(
                 raise ValueError(f"{name}: non-finite activation")
         if (targets < 0).any() or (targets >= logits.size(1)).any():
             raise ValueError("target outside the vocabulary")
-        logp = logits.float().log_softmax(-1).gather(1, targets.to(device)[:, None]).squeeze(1)
+        logp = (
+            logits[: targets.numel()]
+            .float()
+            .log_softmax(-1)
+            .gather(1, targets.to(device)[:, None])
+            .squeeze(1)
+        )
         if not torch.isfinite(logp).all():
             raise ValueError("non-finite selected logprob")
 
@@ -199,7 +207,9 @@ def _capture(
                 logp, tuple(inputs.values()), seed.to(device), allow_unused=True
             )
         else:
-            captured = streamed_backward(logp, seed.to(device), inputs, params, sink)
+            captured = streamed_backward(
+                logp, seed.to(device), inputs, params, sink, expected_unused
+            )
             grads = tuple(captured.get(name) for name in inputs)
 
     weights = dict(model.named_parameters()) | dict(model.named_buffers())
@@ -216,6 +226,10 @@ def _capture(
 
     result = {"selected_logp": logp.detach().cpu()}
     for name, grad in zip(inputs, grads, strict=True):
+        if name in expected_unused:
+            if grad is not None:
+                raise ValueError(f"{name}: unexpected gradient")
+            continue
         if grad is None:
             raise ValueError(f"{name}: missing gradient")
         if not torch.isfinite(grad).all():
@@ -230,7 +244,7 @@ def _capture(
             _check_roundtrip(name, trace[name], trace[out])
             if not torch.count_nonzero(result[out]):
                 raise ValueError(f"{name}: unexercised QSA STE")
-            if not torch.equal(result[name], result[out].to(result[name].dtype)):
+            if not torch.equal(_bits(result[name]), _bits(result[out].to(result[name].dtype))):
                 raise ValueError(f"{name}: identity STE gradient mismatch")
     return result, logits.dtype, logits.size(1)
 
@@ -245,30 +259,43 @@ def check_backward_chain(
     num_layers: int,
     frozen_ple: tuple[str, ...],
     exact: bool = False,
+    unused_parameters: tuple[str, ...] = (),
     scratch_dir: str | Path | None = None,
 ) -> BackwardReport:
     """Compare all trainable gradients and Qwen4 boundaries on a fixed request.
 
+    Pass targets=tokens[1:] with T-1 cotangents for next-token scoring.
     Use an FP32 upcast of the candidate weights for WS1 accuracy. For same-dtype
     replay use exact=True, which compares the native bits including signed zero.
     The adapters own position IDs, fixed expert routes and QSA block selections.
     Use a request that exercises rounding and a nonzero VJP on both K and V.
     With scratch_dir, stream parameter gradients to a private temporary file.
+    Explicitly declared unused leaves must be trainable but disconnected on
+    both sides. Even a materialized zero gradient violates that declaration.
     Exact replay accepts the same unmodified model for both passes.
     """
     boundaries = backward_boundaries(num_layers)
-    if tokens.ndim != 1 or not tokens.numel() or tokens.shape != targets.shape:
+    if tokens.ndim != 1 or not tokens.numel() or not targets.numel():
+        raise ValueError("expected matching nonempty token and target vectors")
+    if tokens.shape != targets.shape and (
+        targets.shape != tokens[1:].shape or not torch.equal(targets.to(tokens.device), tokens[1:])
+    ):
         raise ValueError("expected matching nonempty token and target vectors")
     if tokens.dtype != torch.long or targets.dtype != torch.long:
         raise ValueError("token and target IDs must be int64")
-    if seed.shape != tokens.shape or seed.dtype != torch.float32 or not torch.isfinite(seed).all():
-        raise ValueError("expected one finite FP32 cotangent per token")
+    if seed.shape != targets.shape or seed.dtype != torch.float32 or not torch.isfinite(seed).all():
+        raise ValueError("expected one finite FP32 cotangent per target")
     if not torch.count_nonzero(seed):
         raise ValueError("zero cotangent cannot exercise backward")
     _check_weights(golden, candidate, frozen_ple, exact)
     # Autograd callback order must not determine the first reported failure.
     order = ["selected_logp", *boundaries]
-    order.extend(f"param.{n}" for n, p in golden.named_parameters() if p.requires_grad)
+    trainable = [n for n, p in golden.named_parameters() if p.requires_grad]
+    unused = frozenset(unused_parameters)
+    if len(unused) != len(unused_parameters) or not unused.issubset(trainable):
+        raise ValueError("expected unique trainable names for unused parameters")
+    expected_unused = frozenset(f"param.{n}" for n in unused)
+    order.extend(f"param.{n}" for n in trainable if n not in unused)
     contract = load_contract()
     details = {}
     violations = {}
@@ -281,7 +308,11 @@ def check_backward_chain(
     with ExitStack() as stack:
         save = consume = None
         if scratch_dir is not None:
-            required = sum(p.nbytes for p in golden.parameters() if p.requires_grad)
+            required = sum(
+                p.nbytes
+                for n, p in golden.named_parameters()
+                if p.requires_grad and n not in unused
+            )
             if shutil.disk_usage(scratch_dir).free < required:
                 raise OSError(f"insufficient space for {required} bytes of reference gradients")
             store = ReferenceGradients(stack.enter_context(TemporaryFile(dir=scratch_dir)))
@@ -296,7 +327,7 @@ def check_backward_chain(
             for backend in (torch.backends.cuda.matmul, torch.backends.cudnn):
                 stack.callback(setattr, backend, "allow_tf32", backend.allow_tf32)
             disable_tf32("cuda")
-        args = (tokens, targets, seed, boundaries, frozen_ple)
+        args = (tokens, targets, seed, boundaries, frozen_ple, expected_unused)
         ref, ref_dtype, ref_vocab = _capture(golden, *args, sink=save)
         if exact and save is None and golden is candidate:
             # A CPU gradient hook can return the same mutable buffer on both passes.
@@ -309,7 +340,9 @@ def check_backward_chain(
 
     for name, expected in ref.items():
         compare(name, expected, got[name], dtype if name == "selected_logp" else None)
-    return BackwardReport(tuple(details[n] for n in order), {n: violations[n] for n in order})
+    return BackwardReport(
+        tuple(details[n] for n in order), {n: violations[n] for n in order}, tuple(sorted(unused))
+    )
 
 
 def _compare_gradient(name, expected, value, contract, exact, logits_dtype):

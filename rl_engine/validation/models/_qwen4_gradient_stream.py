@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import mmap
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from functools import partial
@@ -55,6 +56,20 @@ class ReferenceGradients:
 
     def read(self, name: str) -> Tensor:
         offset, shape, dtype = self.index[name]
+        # A full LM head or expert projection can exceed a GiB. Let the OS
+        # page the reference in as the comparator visits its logical blocks.
+        count = shape.numel()
+        if count > BLOCK_SIZE and offset % dtype.itemsize == 0:
+            self.file.flush()
+            start = offset - offset % mmap.ALLOCATIONGRANULARITY
+            size = offset - start + count * dtype.itemsize
+            if self.file.seek(0, 2) < start + size:
+                raise OSError(f"{name}: incomplete gradient read")
+            mapping = mmap.mmap(self.file.fileno(), size, access=mmap.ACCESS_COPY, offset=start)
+            # frombuffer keeps the mapping alive for the lifetime of the tensor.
+            return torch.frombuffer(mapping, dtype=dtype, count=count, offset=offset - start).view(
+                shape
+            )
         self.file.seek(offset)
         result = torch.empty(shape, dtype=dtype, device="cpu")
         if self.file.readinto(self._bytes(result)) != result.nbytes:
@@ -68,6 +83,7 @@ def streamed_backward(
     trace: dict[str, Tensor],
     params: dict[str, nn.Parameter],
     sink: GradientSink,
+    expected_unused: frozenset[str] = frozenset(),
 ) -> dict[str, Tensor]:
     """Export each final leaf gradient synchronously and restore the caller's gradients."""
     captured = {}
@@ -79,6 +95,8 @@ def streamed_backward(
         captured[name] = grad.detach().to("cpu", copy=True)
 
     def export(name, param):
+        if name in expected_unused:
+            raise ValueError(f"{name}: unexpected gradient")
         if name in seen:
             raise ValueError(f"{name}: multiple parameter gradients")
         seen.add(name)
@@ -101,6 +119,6 @@ def streamed_backward(
             stack.callback(hook.remove)
         torch.autograd.backward(logp, seed, inputs=tuple(params.values()))
     for name in params:
-        if f"param.{name}" not in seen:
+        if f"param.{name}" not in seen and f"param.{name}" not in expected_unused:
             raise ValueError(f"param.{name}: missing gradient")
     return captured
