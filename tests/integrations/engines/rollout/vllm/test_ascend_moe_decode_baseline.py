@@ -1565,7 +1565,7 @@ def test_plan_aware_verification_allows_ffn_r_with_production_attention_and_logp
     assert "operator_routing" in report.to_dict()
 
 
-def test_build_vllm_llm_kwargs_maps_graph_mode_and_forbids_speculation_or_pd():
+def test_build_vllm_llm_kwargs_enforces_eager_and_forbids_speculation_pd_or_megamoe():
     from rl_engine.integrations.engines.rollout import vllm as vllm_pkg
 
     cfg_eager = OrdinaryMoEDecodeConfig(
@@ -1584,8 +1584,8 @@ def test_build_vllm_llm_kwargs_maps_graph_mode_and_forbids_speculation_or_pd():
         block_size=16,
         graph_mode="acl_graph_static_pad",
     )
-    kw_graph = vllm_pkg.build_vllm_llm_kwargs(cfg_graph)
-    assert kw_graph["enforce_eager"] is False
+    with pytest.raises(ValueError, match="enforce_eager=True"):
+        vllm_pkg.build_vllm_llm_kwargs(cfg_graph)
 
     for bad_key in (
         "speculative_config",
@@ -1596,8 +1596,35 @@ def test_build_vllm_llm_kwargs_maps_graph_mode_and_forbids_speculation_or_pd():
         with pytest.raises(ValueError, match="forbids vLLM option"):
             vllm_pkg.build_vllm_llm_kwargs(cfg_eager, extra_kwargs={bad_key: {"enabled": True}})
 
-    with pytest.raises(ValueError, match="enforce_eager conflicts"):
+    with pytest.raises(ValueError, match="enforce_eager=False"):
         vllm_pkg.build_vllm_llm_kwargs(cfg_eager, extra_kwargs={"enforce_eager": False})
+
+    with pytest.raises(ValueError, match="cudagraph_mode"):
+        vllm_pkg.build_vllm_llm_kwargs(
+            cfg_eager,
+            extra_kwargs={"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"}},
+        )
+
+    # NONE cudagraph_mode is allowed alongside enforce_eager=True.
+    kw_none_graph = vllm_pkg.build_vllm_llm_kwargs(
+        cfg_eager, extra_kwargs={"compilation_config": {"cudagraph_mode": "NONE"}}
+    )
+    assert kw_none_graph["enforce_eager"] is True
+
+    with pytest.raises(ValueError, match="enable_fused_mc2"):
+        vllm_pkg.build_vllm_llm_kwargs(cfg_eager, extra_kwargs={"enable_fused_mc2": True})
+
+    with pytest.raises(ValueError, match="additional_config.enable_fused_mc2"):
+        vllm_pkg.build_vllm_llm_kwargs(
+            cfg_eager,
+            extra_kwargs={"additional_config": {"enable_fused_mc2": True}},
+        )
+
+    with pytest.raises(ValueError, match="additional_config.megamoe"):
+        vllm_pkg.build_vllm_llm_kwargs(
+            cfg_eager,
+            extra_kwargs={"additional_config": {"megamoe": True}},
+        )
 
 
 @pytest.mark.parametrize("increment", [0, 3])
@@ -1685,3 +1712,639 @@ def test_benchmark_cli_executes_repeats_and_persists_baseline_json(tmp_path):
     assert payload["repeat_comparison"]["passed"] is True
     assert payload["metadata"]["model_path"] == "/tmp/fake-qwen36-4l"
     assert payload["metadata"]["llm_kwargs"]["enforce_eager"] is True
+    assert payload["config"]["allow_unbound_linear_attention"] is False
+    assert payload["metadata"]["allow_unbound_linear_attention"] is False
+
+
+def test_hybrid_gdn_guard_fail_closed_default_and_explicit_opt_in(monkeypatch):
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+
+    class _MiniMoe:
+        def __init__(self) -> None:
+            self.top_k = 2
+            self.renormalize = True
+            self.scoring_func = "softmax"
+            self.gate = SimpleNamespace(weight=torch.ones(4, 8, dtype=torch.bfloat16) * 0.1)
+            self.experts = SimpleNamespace(
+                w13_weight=torch.ones(4, 12, 8, dtype=torch.bfloat16) * 0.1,
+                w2_weight=torch.ones(4, 8, 6, dtype=torch.bfloat16) * 0.1,
+            )
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            raise AssertionError("native MoE forward must not run on FFN=R")
+
+    class _HybridQwen35ConditionalGen:
+        def __init__(self, moe_block: _MiniMoe) -> None:
+            qkv = SimpleNamespace()
+            o_proj = SimpleNamespace()
+            lm_head = SimpleNamespace()
+            setattr(qkv, STRICT_PROJECTION_MARKER, "qkv")
+            setattr(o_proj, STRICT_PROJECTION_MARKER, "o_proj")
+            setattr(lm_head, STRICT_PROJECTION_MARKER, "lm_head")
+            layers = [
+                SimpleNamespace(layer_type="linear_attention", linear_attn=SimpleNamespace()),
+                SimpleNamespace(layer_type="linear_attention", linear_attn=SimpleNamespace()),
+                SimpleNamespace(layer_type="linear_attention", linear_attn=SimpleNamespace()),
+                SimpleNamespace(
+                    layer_type="full_attention",
+                    self_attn=SimpleNamespace(qkv_proj=qkv, o_proj=o_proj),
+                    mlp=moe_block,
+                ),
+            ]
+            self.language_model = SimpleNamespace(
+                model=SimpleNamespace(layers=layers),
+                lm_head=lm_head,
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    # 1. PR #916 install_qwen_moe_hybrid_gdn_guard rejects hybrid model by default.
+    restore_fail_closed = vllm_moe.install_qwen_moe_hybrid_gdn_guard(
+        model_classes=(),
+        causal_lm_classes=(_HybridQwen35ConditionalGen,),
+        allow_unbound_linear_attention=False,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="unbound linear_attention_layers"):
+            _HybridQwen35ConditionalGen(_MiniMoe())
+    finally:
+        restore_fail_closed()
+
+    # 2. Explicit opt-in allows construction and forward.
+    restore_opt_in = vllm_moe.install_qwen_moe_hybrid_gdn_guard(
+        model_classes=(),
+        causal_lm_classes=(_HybridQwen35ConditionalGen,),
+        allow_unbound_linear_attention=True,
+    )
+    try:
+        hybrid_model = _HybridQwen35ConditionalGen(_MiniMoe())
+        assert hybrid_model.forward(torch.ones(1)).shape == (1,)
+    finally:
+        restore_opt_in()
+
+    # 3. Baseline runner fails closed by default even under P/P attention + P/R FFN.
+    plan_ffn_only = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+    integration = VllmIntegration(plan_ffn_only, rl_kernel_operators={})
+    moe_op = VllmAscendMoEOperator(gemm_factory=_FakeDetGemm, swiglu_factory=_FakeSwiGLU)
+    patch_qwen_moe_ffn(integration, moe_classes=(_MiniMoe,), moe_operator=moe_op)
+    moe_block = _MiniMoe()
+    hybrid_model = _HybridQwen35ConditionalGen(moe_block)
+
+    def _step(phase: str, step_idx: int, step_inputs):
+        seq_len = len(step_inputs[0]) if phase == "prefill" else 3
+        _ = moe_block.forward(torch.ones(len(step_inputs[0]), 8, dtype=torch.bfloat16))
+        kv = PagedKVStepState(
+            phase=phase,
+            block_tables=torch.tensor([[0]], dtype=torch.int32),
+            actual_seq_lens=(seq_len,),
+            query_lens=(len(step_inputs[0]),),
+            cache_positions=(seq_len - 1,),
+            block_size=4,
+            num_blocks=2,
+            request_ids=("req-0",),
+        )
+        return DecodeStepOutput((5 + step_idx,), (-0.25,), kv)
+
+    cfg_default = OrdinaryMoEDecodeConfig(
+        model_id="Qwen3.6-35B-A3B-4L", max_new_tokens=2, block_size=4
+    )
+    assert cfg_default.allow_unbound_linear_attention is False
+    with pytest.raises(RuntimeError, match="unbound linear-attention"):
+        run_ordinary_moe_decode_baseline(
+            cfg_default, [(1, 2)], _step, integration=integration, model=hybrid_model
+        )
+
+    # 4. Explicit opt-in succeeds and records unbound layers + opt-in state.
+    cfg_opt_in = OrdinaryMoEDecodeConfig(
+        model_id="Qwen3.6-35B-A3B-4L",
+        max_new_tokens=2,
+        block_size=4,
+        allow_unbound_linear_attention=True,
+    )
+    report = run_ordinary_moe_decode_baseline(
+        cfg_opt_in, [(1, 2)], _step, integration=integration, model=hybrid_model
+    )
+    assert report.hook_summary["unbound_linear_attention_layers"] == (0, 1, 2)
+    assert report.hook_summary["allow_unbound_linear_attention"] is True
+    assert report.to_dict()["config"]["allow_unbound_linear_attention"] is True
+
+    # 5. Policy mismatch between installed integration and config fails closed.
+    integration._allow_unbound_linear_attention = False
+    with pytest.raises(RuntimeError, match="does not match requested"):
+        run_ordinary_moe_decode_baseline(
+            cfg_opt_in, [(1, 2)], _step, integration=integration, model=hybrid_model
+        )
+
+
+def test_plan_aware_hooks_comma_qk_dedup_and_ffn_dispatcher_routing(monkeypatch):
+    from rl_engine.integrations.engines.rollout.vllm.moe_decode_baseline import (
+        _parse_installed_hook_entries,
+        _verify_integration_and_projections,
+    )
+
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+
+    # Comma-containing QK hook entries must stay intact and deduplicated.
+    raw = (
+        "Qwen3Attention.attn.impl.forward_impl,"
+        "vllm.model_executor.models.qwen3_5.Qwen3_5MoeAttention.attn.impl.forward_impl,"
+        "Qwen3Attention.q_norm,k_norm,rotary_emb,"
+        "vllm.model_executor.models.qwen3_5.Qwen3_5MoeAttention.q_norm,k_norm,rotary_emb,"
+        "vllm.model_executor.models.qwen3_5.Qwen3_5MoeAttention.q_norm,k_norm,rotary_emb,"
+        "vllm.model_executor.models.qwen3_5.Qwen3_5MoeModel.ascend_block_norm"
+    )
+    assert _parse_installed_hook_entries(raw) == (
+        "Qwen3Attention.attn.impl.forward_impl",
+        "vllm.model_executor.models.qwen3_5.Qwen3_5MoeAttention.attn.impl.forward_impl",
+        "Qwen3Attention.q_norm,k_norm,rotary_emb",
+        "vllm.model_executor.models.qwen3_5.Qwen3_5MoeAttention.q_norm,k_norm,rotary_emb",
+        "vllm.model_executor.models.qwen3_5.Qwen3_5MoeModel.ascend_block_norm",
+    )
+
+    class _FakeDenseFFN:
+        backend_id = "rlkernel.ascend.dense_ffn"
+        provenance = {"runtime_platform": "npu", "fallback": False}
+
+        def __call__(self, module, hidden_states):
+            del module
+            return hidden_states
+
+    class _FakeMoEBlock:
+        def __init__(self) -> None:
+            self.top_k = 2
+            self.renormalize = True
+            self.scoring_func = "softmax"
+            self.gate = SimpleNamespace(weight=torch.ones(4, 8, dtype=torch.bfloat16) * 0.1)
+            self.experts = SimpleNamespace(
+                w13_weight=torch.ones(4, 12, 8, dtype=torch.bfloat16) * 0.1,
+                w2_weight=torch.ones(4, 8, 6, dtype=torch.bfloat16) * 0.1,
+            )
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            raise AssertionError("native MoE forward must not run")
+
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/R")
+    integration = VllmIntegration(plan, rl_kernel_operators={})
+    dense_op = _FakeDenseFFN()
+    integration.install_operator("ffn", dense_op)
+    moe_op = VllmAscendMoEOperator(gemm_factory=_FakeDetGemm, swiglu_factory=_FakeSwiGLU)
+    patch_qwen_moe_ffn(integration, moe_classes=(_FakeMoEBlock,), moe_operator=moe_op)
+
+    dispatcher = integration._rl_kernel_operators["ffn"]
+    assert dispatcher.matches_operator(dense_op)
+    assert dispatcher.matches_operator(moe_op)
+    assert dispatcher.matches_operator(dispatcher)
+
+    # record_execution accepts both dense and MoE sub-operators via matches_operator.
+    integration.record_execution("ffn", dense_op)
+    moe_block = _FakeMoEBlock()
+    _ = moe_block.forward(torch.ones(2, 8, dtype=torch.bfloat16))
+    integration.record_execution("ffn", moe_op)
+
+    class _AttnOp:
+        backend_id = "rlkernel.ascend.deterministic_attention"
+        provenance = {"runtime_platform": "npu", "fallback": False}
+
+        def __call__(self, *args):
+            return args
+
+    class _LogpOp:
+        backend_id = "rlkernel.ascend.linear_logp"
+        provenance = {
+            "runtime_platform": "npu",
+            "fallback": False,
+            "strict_entrypoint": "ascend_fused_logp_from_local_logits_tp1",
+            "execution": {"logprobs_mode": "processed_logprobs"},
+        }
+
+        def __call__(self, *args):
+            return args
+
+    attn_op = _AttnOp()
+    logp_op = _LogpOp()
+    integration.install_operator("attention", attn_op)
+    integration.install_operator("logp", logp_op)
+    integration.record_execution("attention", attn_op)
+    integration.record_execution("logp", logp_op)
+    integration.record_installed_hook("attention", raw)
+    integration.record_installed_hook(
+        "logp",
+        "vllm.model_executor.models.qwen3_5.Qwen3_5MoeForConditionalGeneration.compute_logits,"
+        "vllm.v1.sample.sampler.Sampler.forward",
+    )
+
+    qkv = SimpleNamespace()
+    o_proj = SimpleNamespace()
+    lm_head = SimpleNamespace()
+    setattr(qkv, STRICT_PROJECTION_MARKER, "qkv")
+    setattr(o_proj, STRICT_PROJECTION_MARKER, "o_proj")
+    setattr(lm_head, STRICT_PROJECTION_MARKER, "lm_head")
+    attn_layer = SimpleNamespace(
+        qkv_proj=qkv,
+        o_proj=o_proj,
+        _rl_kernel_ascend_attention_bound=True,
+        _rl_kernel_ascend_qk_bound=True,
+    )
+    backbone = SimpleNamespace(
+        layers=[SimpleNamespace(layer_type="full_attention", self_attn=attn_layer, mlp=moe_block)],
+        _rl_kernel_ascend_block_norm_bound=True,
+        _rl_kernel_moe_layer_binding={"full_attention_layers": (0,), "linear_attention_layers": ()},
+    )
+    model = SimpleNamespace(language_model=SimpleNamespace(model=backbone, lm_head=lm_head))
+
+    hooks, _, routing = _verify_integration_and_projections(
+        integration=integration, model=model, projection_counter=None
+    )
+    assert hooks["bound_ascend_attention_layers"] == 1
+    assert hooks["bound_ascend_qk_layers"] == 1
+    assert hooks["bound_ascend_block_norm_models"] == 1
+    assert hooks["moe_layer_binding"] == {
+        "full_attention_layers": [0],
+        "linear_attention_layers": [],
+    }
+    assert (
+        "vllm.model_executor.models.qwen3_5.Qwen3_5MoeAttention.q_norm,k_norm,rotary_emb"
+        in routing["attention"]["installed_hooks"]
+    )
+    assert routing["ffn"]["actual"] == vllm_moe.ASCEND_MOE_BACKEND_ID
+    assert routing["ffn"]["call_count"] == 3
+    assert routing["ffn"]["weight_layout"] == "vllm_fused_moe"
+    assert routing["logp"]["strict_entrypoint"] == "ascend_fused_logp_from_local_logits_tp1"
+    assert routing["logp"]["logprobs_mode"] == "processed_logprobs"
+
+
+def test_ascend_logp_sampling_guard_eager_plan_guard_and_cli_flags():
+    from benchmarks.e2e import ascend_moe_decode_baseline as bench_cli
+    from rl_engine.integrations.engines.rollout.vllm import validate_ascend_decode_plan_config
+
+    plan_logp_r = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/R")
+    plan_ffn_r = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+    plan_all_p = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="P/P")
+
+    # #1375 Ascend LogP rejects top_p < 1.0 and top_k > 0.
+    cfg_top_p = OrdinaryMoEDecodeConfig(model_id="qwen36", max_new_tokens=2, top_p=0.9)
+    with pytest.raises(ValueError, match="top_p"):
+        validate_ascend_decode_plan_config(cfg_top_p, plan_logp_r)
+
+    cfg_top_k = OrdinaryMoEDecodeConfig(model_id="qwen36", max_new_tokens=2, top_k=50)
+    with pytest.raises(ValueError, match="top_k"):
+        validate_ascend_decode_plan_config(cfg_top_k, plan_logp_r)
+
+    # Full-vocab sampling (top_p=1.0, top_k=-1) passes with greedy or non-zero temperature.
+    cfg_ok = OrdinaryMoEDecodeConfig(
+        model_id="qwen36", max_new_tokens=2, temperature=0.7, top_p=1.0, top_k=-1
+    )
+    validate_ascend_decode_plan_config(cfg_ok, plan_logp_r)
+    validate_ascend_decode_plan_config(cfg_top_p, plan_all_p)
+
+    # RL-Kernel FFN/Attention requires graph_mode="eager".
+    cfg_graph = OrdinaryMoEDecodeConfig(
+        model_id="qwen36", max_new_tokens=2, graph_mode="acl_graph_static_pad"
+    )
+    with pytest.raises(ValueError, match="enforce_eager=True"):
+        validate_ascend_decode_plan_config(cfg_graph, plan_ffn_r)
+
+    # CLI enforces eager graph mode and exposes --allow-unbound-linear-attention.
+    parser = bench_cli.build_arg_parser()
+    parsed_default = parser.parse_args(["--model-path", "/m", "--prompt-token-ids", "1,2"])
+    assert parsed_default.graph_mode == "eager"
+    assert parsed_default.allow_unbound_linear_attention is False
+
+    parsed_opt_in = parser.parse_args(
+        ["--model-path", "/m", "--prompt-token-ids", "1,2", "--allow-unbound-linear-attention"]
+    )
+    assert parsed_opt_in.allow_unbound_linear_attention is True
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "--model-path",
+                "/m",
+                "--prompt-token-ids",
+                "1,2",
+                "--graph-mode",
+                "acl_graph_static_pad",
+            ]
+        )
+
+
+def test_benchmark_ascend_unhooked_pp_routes_and_uninstall_cleanup(monkeypatch):
+    from benchmarks.e2e import ascend_moe_decode_baseline as cli
+    from rl_engine.integrations.common import state
+    from rl_engine.integrations.engines.rollout.vllm.moe import ASCEND_MOE_BACKEND_ID
+
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+    ffn_count = 4  # Warmup calls before benchmark.
+    uninstall_calls: list[str] = []
+    seen_allow_flags: list[bool] = []
+
+    class _FakeAscendIntegration:
+        framework = "vllm"
+
+        def __init__(self, *, allow_unbound: bool) -> None:
+            self.plan = plan
+            self._allow_unbound_linear_attention = allow_unbound
+
+        def readback(self):
+            # Matches PR #916 (77d1fe47e) on Ascend: P/P attention & logp have NO hooks
+            # and NO entries in readback()["operators"]; only R-routed ffn records calls.
+            return {
+                "installed_hooks": {"ffn": "vllm.model_executor.models.qwen3_5.MoE.forward"},
+                "operators": {
+                    "ffn": {
+                        "backend_id": ASCEND_MOE_BACKEND_ID,
+                        "call_count": ffn_count,
+                        "provenance": {"fallback": False, "execution": {}},
+                    }
+                },
+            }
+
+        def uninstall(self) -> None:
+            uninstall_calls.append("uninstalled")
+            state.clear_active_integration("vllm")
+
+    def _installer(target_plan, *, allow_unbound_linear_attention: bool = False):
+        assert target_plan == plan
+        seen_allow_flags.append(allow_unbound_linear_attention)
+        inst = _FakeAscendIntegration(allow_unbound=allow_unbound_linear_attention)
+        state.set_active_integration("vllm", inst)
+        return inst
+
+    class _LLM(_FakePersistentVllmLLM):
+        def __init__(self, worker, *, fail_on_generate: bool = False) -> None:
+            super().__init__(worker)
+            self._fail = fail_on_generate
+
+        def apply_model(self, fn):
+            return [fn(SimpleNamespace())]
+
+        def generate(self, *args, **kwargs):
+            nonlocal ffn_count
+            if self._fail:
+                raise RuntimeError("boom during generate")
+            ffn_count += 6
+            return super().generate(*args, **kwargs)
+
+    state.clear_active_integration("vllm")
+    cfg = OrdinaryMoEDecodeConfig(
+        model_id="Qwen3.6-35B-A3B-4L",
+        max_new_tokens=3,
+        block_size=4,
+        allow_unbound_linear_attention=True,
+    )
+    report, repeat_cmp, _ = cli.execute_decode_baseline_benchmark(
+        model_path="/tmp/fake",
+        config=cfg,
+        plan=plan,
+        prompt_token_ids=[(1, 4, 7)],
+        repeats=2,
+        llm_factory=lambda _: _LLM(_FakeVllmV1Worker(block_size=4)),
+        env_configurator=None,
+        integration_installer=_installer,
+        sampling_params_factory=_make_dict_params,
+    )
+    assert seen_allow_flags == [True]
+    assert uninstall_calls == ["uninstalled"]
+    assert state.get_active_integration("vllm") is None
+    assert repeat_cmp is not None and repeat_cmp["passed"] is True
+    assert report.operator_routing["ffn"]["call_count"] == 6
+    assert report.operator_routing["attention"] == {
+        "requested": "production",
+        "actual": None,
+        "call_count": 0,
+        "installed_hooks": [],
+    }
+    assert report.operator_routing["logp"] == {
+        "requested": "production",
+        "actual": None,
+        "call_count": 0,
+        "installed_hooks": [],
+    }
+
+    # Uninstall must also execute when generation raises, without masking the original error.
+    uninstall_calls.clear()
+    with pytest.raises(RuntimeError, match="boom during generate"):
+        cli.execute_decode_baseline_benchmark(
+            model_path="/tmp/fake",
+            config=cfg,
+            plan=plan,
+            prompt_token_ids=[(1, 4, 7)],
+            repeats=1,
+            llm_factory=lambda _: _LLM(_FakeVllmV1Worker(block_size=4), fail_on_generate=True),
+            env_configurator=None,
+            integration_installer=_installer,
+            sampling_params_factory=_make_dict_params,
+        )
+    assert uninstall_calls == ["uninstalled"]
+    assert state.get_active_integration("vllm") is None
+
+    # Pre-existing active integration owned by caller must NOT be uninstalled.
+    uninstall_calls.clear()
+    preexisting = _FakeAscendIntegration(allow_unbound=True)
+    state.set_active_integration("vllm", preexisting)
+    try:
+        cli.execute_decode_baseline_benchmark(
+            model_path="/tmp/fake",
+            config=cfg,
+            plan=plan,
+            prompt_token_ids=[(1, 4, 7)],
+            repeats=1,
+            llm_factory=lambda _: _LLM(_FakeVllmV1Worker(block_size=4)),
+            env_configurator=None,
+            integration_installer=lambda _p, *, allow_unbound_linear_attention=False: preexisting,
+            sampling_params_factory=_make_dict_params,
+        )
+        assert uninstall_calls == []
+        assert state.get_active_integration("vllm") is preexisting
+    finally:
+        state.clear_active_integration("vllm")
+
+    # 1-arg installer stub must fail closed when allow_unbound_linear_attention=True.
+    with pytest.raises(TypeError, match="allow_unbound_linear_attention"):
+        cli.execute_decode_baseline_benchmark(
+            model_path="/tmp/fake",
+            config=cfg,
+            plan=plan,
+            prompt_token_ids=[(1, 4, 7)],
+            repeats=1,
+            llm_factory=lambda _: _LLM(_FakeVllmV1Worker(block_size=4)),
+            env_configurator=None,
+            integration_installer=lambda _p: object(),
+            sampling_params_factory=_make_dict_params,
+        )
+
+
+def test_qwen36_vllm_ascend_019_head_dim_256_mrope_gemma_norm_and_nd_loading(monkeypatch):
+    import sys
+    import types
+
+    import numpy as np
+
+    # 1. gather_paged_kv_exact handles Qwen3.6 head_dim=256 in token-major and BNSD layouts.
+    hkv, head_dim, block_size = 2, 256, 4
+    k_ref = torch.randn(5, hkv, head_dim, dtype=torch.bfloat16)
+    v_ref = torch.randn(5, hkv, head_dim, dtype=torch.bfloat16)
+    k_tm = torch.full((4, block_size, hkv, head_dim), float("nan"), dtype=torch.bfloat16)
+    v_tm = torch.full((4, block_size, hkv, head_dim), float("nan"), dtype=torch.bfloat16)
+    k_tm[2, 0:4] = k_ref[0:4]
+    v_tm[2, 0:4] = v_ref[0:4]
+    k_tm[0, 0:1] = k_ref[4:5]
+    v_tm[0, 0:1] = v_ref[4:5]
+    k_out, v_out = gather_paged_kv_exact(
+        k_tm, v_tm, torch.tensor([2, 0], dtype=torch.int32), actual_seq_len=5, use_bnsd=False
+    )
+    assert k_out.shape == (hkv, 5, head_dim)
+    assert torch.equal(k_out, k_ref.permute(1, 0, 2))
+    k_b, v_b = gather_paged_kv_exact(
+        k_tm.permute(0, 2, 1, 3).contiguous(),
+        v_tm.permute(0, 2, 1, 3).contiguous(),
+        torch.tensor([2, 0], dtype=torch.int32),
+        actual_seq_len=5,
+        use_bnsd=True,
+    )
+    assert torch.equal(k_b, k_out) and torch.equal(v_b, v_out)
+
+    # 2. Worker accepts 2-D [3, T] MRoPE host positions when all 3 text axes match,
+    #    and rejects divergent MRoPE axes.
+    class _MRoPEWorker(_FakeVllmV1Worker):
+        def __init__(self, *, diverge: bool = False) -> None:
+            super().__init__(block_size=2, num_blocks=16)
+            self._diverge = diverge
+
+        def execute_model(self, scheduler_output):
+            res = super().execute_model(scheduler_output)
+            pos_1d = self.model_runner.positions_cpu.numpy()
+            pos_3d = np.stack([pos_1d, pos_1d, pos_1d + (1 if self._diverge else 0)], axis=0)
+            self.model_runner.positions = SimpleNamespace(np=pos_3d)
+            return res
+
+    cfg = OrdinaryMoEDecodeConfig(model_id="Qwen3.6-35B-A3B", max_new_tokens=3, block_size=2)
+    rep_mrope = run_vllm_ordinary_moe_decode_baseline(
+        _FakePersistentVllmLLM(_MRoPEWorker(diverge=False)),
+        cfg,
+        [(1, 4, 7)],
+        sampling_params_factory=_make_dict_params,
+    )
+    assert [s.cache_positions for s in rep_mrope.steps] == [(2,), (3,), (4,)]
+    with pytest.raises(RuntimeError, match="identical MRoPE position axes"):
+        run_vllm_ordinary_moe_decode_baseline(
+            _FakePersistentVllmLLM(_MRoPEWorker(diverge=True)),
+            cfg,
+            [(1, 4, 7)],
+            sampling_params_factory=_make_dict_params,
+        )
+
+    # 3. Qwen3.6 head_dim=256 / 64-dim partial MRoPE + Gemma 1+w RMSNorm bind cleanly.
+    rope_calls: list[dict[str, object]] = []
+
+    def _fake_rope_op(rows, pos, *, theta, layout, rotary_dim, cos=None, sin=None):
+        rope_calls.append(
+            {
+                "shape": tuple(rows.shape),
+                "theta": theta,
+                "layout": layout,
+                "rotary_dim": rotary_dim,
+                "cos_shape": None if cos is None else tuple(cos.shape),
+                "pos_is_none": pos is None,
+            }
+        )
+        return rows
+
+    q_norm = SimpleNamespace(
+        weight=torch.zeros(256, dtype=torch.bfloat16),
+        variance_epsilon=1e-6,
+        zero_centered_gamma=True,
+    )
+    k_norm = SimpleNamespace(
+        weight=torch.zeros(256, dtype=torch.bfloat16),
+        variance_epsilon=1e-6,
+        zero_centered_gamma=True,
+    )
+    rotary = SimpleNamespace(
+        head_size=256,
+        rotary_dim=64,
+        is_neox_style=True,
+        base=10_000_000.0,
+        mrope_section=(11, 11, 10),
+        mrope_interleaved=True,
+    )
+    attn_layer = SimpleNamespace(q_norm=q_norm, k_norm=k_norm, rotary_emb=rotary)
+    vllm_moe.bind_moe_rollout_qk(
+        attn_layer,
+        norm_op=lambda x, w, eps: x,
+        rope_op=_fake_rope_op,
+    )
+    q_in = torch.ones(2, 2 * 256, dtype=torch.bfloat16)
+    k_in = torch.ones(2, 2 * 256, dtype=torch.bfloat16)
+    # With Gemma 1+w and weight=0, unit input normalizes to ~1.0 (not 0.0).
+    q_normed = attn_layer.q_norm.forward(q_in.view(2, 2, 256))
+    assert torch.allclose(q_normed.float(), torch.ones_like(q_normed.float()), atol=1e-2)
+    mrope_pos = torch.tensor([[0, 1], [0, 1], [0, 1]], dtype=torch.int64)
+    q_rot, k_rot = attn_layer.rotary_emb.forward(mrope_pos, q_in, k_in)
+    assert q_rot.shape == q_in.shape and k_rot.shape == k_in.shape
+    assert rope_calls[0]["rotary_dim"] == 64
+    assert rope_calls[0]["cos_shape"] == (2, 32)
+    assert rope_calls[0]["pos_is_none"] is True
+
+    # 4. vllm-ascend 0.19+ routed_experts.AscendUnquantizedFusedMoEMethod discovery,
+    #    FRACTAL_NZ -> ND conversion, and megamoe *_weight_list fail-closed rejection.
+    class AscendUnquantizedFusedMoEMethod:
+        def process_weights_after_loading(self, layer):
+            layer.w13_weight._is_fractal_nz = True
+            layer.w2_weight._is_fractal_nz = True
+
+    AscendUnquantizedFusedMoEMethod.__module__ = "vllm_ascend.ops.fused_moe.routed_experts"
+
+    fake_pkg_root = types.ModuleType("vllm_ascend")
+    fake_pkg_root.__path__ = []
+    fake_ops = types.ModuleType("vllm_ascend.ops")
+    fake_ops.__path__ = []
+    fake_fused = types.ModuleType("vllm_ascend.ops.fused_moe")
+    fake_fused.__path__ = []
+    fake_routed = types.ModuleType("vllm_ascend.ops.fused_moe.routed_experts")
+    fake_routed.AscendUnquantizedFusedMoEMethod = AscendUnquantizedFusedMoEMethod
+    fake_torch_npu = types.ModuleType("torch_npu")
+    fake_torch_npu._rl_kernel_test_hook = True
+    fake_torch_npu.get_npu_format = lambda t: 29 if getattr(t, "_is_fractal_nz", False) else 2
+
+    def _cast_nd(tensor, fmt):
+        assert fmt == 2
+        out = tensor.clone()
+        return out
+
+    fake_torch_npu.npu_format_cast = _cast_nd
+    monkeypatch.setitem(sys.modules, "vllm_ascend", fake_pkg_root)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops", fake_ops)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.fused_moe", fake_fused)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.fused_moe.routed_experts", fake_routed)
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+
+    discovered = vllm_moe.discover_qwen_moe_quant_method_classes()
+    assert AscendUnquantizedFusedMoEMethod in discovered
+    patched = vllm_moe.patch_qwen_moe_weight_loading()
+    assert any(
+        "vllm_ascend.ops.fused_moe.routed_experts.AscendUnquantizedFusedMoEMethod" in entry
+        for entry in patched
+    )
+
+    method = AscendUnquantizedFusedMoEMethod()
+    layer = SimpleNamespace(
+        w13_weight=torch.nn.Parameter(torch.randn(2, 8, 4, dtype=torch.bfloat16)),
+        w2_weight=torch.nn.Parameter(torch.randn(2, 4, 4, dtype=torch.bfloat16)),
+    )
+    method.process_weights_after_loading(layer)
+    assert not getattr(layer.w13_weight, "_is_fractal_nz", False)
+    assert not getattr(layer.w2_weight, "_is_fractal_nz", False)
+
+    # Megamoe *_weight_list without w13_weight/w2_weight must fail closed.
+    class _MegaMoeMethod:
+        def process_weights_after_loading(self, target_layer):
+            target_layer.w13_weight_list = [torch.randn(8, 4, dtype=torch.bfloat16)]
+            target_layer.w2_weight_list = [torch.randn(4, 4, dtype=torch.bfloat16)]
+
+    vllm_moe.patch_qwen_moe_weight_loading(quant_method_classes=(_MegaMoeMethod,))
+    with pytest.raises(RuntimeError, match="megamoe"):
+        _MegaMoeMethod().process_weights_after_loading(SimpleNamespace())

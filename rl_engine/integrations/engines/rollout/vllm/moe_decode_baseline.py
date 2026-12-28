@@ -33,12 +33,15 @@ from typing import Any
 
 import torch
 
-from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
+from rl_engine.integrations.engines.rollout.vllm.adapter import (
+    VllmIntegration,
+    run_best_effort_cleanup,
+)
 from rl_engine.integrations.engines.rollout.vllm.moe import (
     STRICT_PROJECTION_MARKER,
     assert_qwen_moe_rollout_hooks_active,
 )
-from rl_engine.runtime.plan import Implementation
+from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
 BASELINE_SCHEMA_VERSION = "ascend-ordinary-moe-decode-baseline-v1"
 _SUPPORTED_GRAPH_MODES = frozenset({"eager", "acl_graph_static_pad"})
@@ -60,6 +63,7 @@ class OrdinaryMoEDecodeConfig:
     graph_mode: str = "eager"
     speculative_decoding: bool = False
     pd_disaggregation: bool = False
+    allow_unbound_linear_attention: bool = False
 
     def __post_init__(self) -> None:
         if not self.model_id or not self.model_id.strip():
@@ -81,6 +85,11 @@ class OrdinaryMoEDecodeConfig:
         if self.pd_disaggregation:
             raise ValueError(
                 "ordinary MoE decode baseline must keep pd_disaggregation=False"
+            )
+        if not isinstance(self.allow_unbound_linear_attention, bool):
+            raise TypeError(
+                "allow_unbound_linear_attention must be a bool, "
+                f"got {type(self.allow_unbound_linear_attention).__name__}"
             )
         if self.tp_world_size != 1 or self.ep_world_size != 1:
             raise RuntimeError(
@@ -107,6 +116,7 @@ class OrdinaryMoEDecodeConfig:
             "graph_mode": self.graph_mode,
             "speculative_decoding": self.speculative_decoding,
             "pd_disaggregation": self.pd_disaggregation,
+            "allow_unbound_linear_attention": self.allow_unbound_linear_attention,
         }
 
 
@@ -677,25 +687,36 @@ def _model_has_in_process_npu_tensors(model: Any | None) -> bool:
 
     if model is None:
         return False
-    for attr_name in ("parameters", "buffers"):
-        accessor = getattr(model, attr_name, None)
-        if callable(accessor):
+    seen: set[int] = set()
+    stack: list[Any] = [model]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        for attr_name in ("parameters", "buffers"):
+            accessor = getattr(cur, attr_name, None)
+            if callable(accessor):
+                try:
+                    for tensor in accessor():
+                        if _is_npu_tensor_like(tensor):
+                            return True
+                except Exception:
+                    pass
+        modules_fn = getattr(cur, "modules", None)
+        if callable(modules_fn):
             try:
-                for tensor in accessor():
-                    if _is_npu_tensor_like(tensor):
-                        return True
+                for mod in modules_fn():
+                    for field_name in ("weight", "bias", "w13_weight", "w2_weight"):
+                        candidate = getattr(mod, field_name, None)
+                        if _is_npu_tensor_like(candidate):
+                            return True
             except Exception:
                 pass
-    modules_fn = getattr(model, "modules", None)
-    if callable(modules_fn):
-        try:
-            for mod in modules_fn():
-                for field_name in ("weight", "bias", "w13_weight", "w2_weight"):
-                    candidate = getattr(mod, field_name, None)
-                    if _is_npu_tensor_like(candidate):
-                        return True
-        except Exception:
-            pass
+        for child_name in ("language_model", "model", "lm_head"):
+            child = getattr(cur, child_name, None)
+            if child is not None and id(child) not in seen:
+                stack.append(child)
     return False
 
 
@@ -793,11 +814,119 @@ def _worker_npu_device_hooks() -> tuple[
     )
 
 
+def validate_ascend_decode_plan_config(
+    config: OrdinaryMoEDecodeConfig,
+    plan: IntegrationPlan,
+) -> None:
+    """Fail closed on config/plan pairs rejected by PR #916 and Ascend LogP (#1375)."""
+
+    ffn_r = plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
+    attn_r = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+    logp_r = plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL
+    if (ffn_r or attn_r) and config.graph_mode != "eager":
+        raise ValueError(
+            "deterministic Ascend MoE rollout requires graph_mode='eager' "
+            f"(enforce_eager=True), got graph_mode={config.graph_mode!r}"
+        )
+    if logp_r and (config.top_p != 1.0 or config.top_k > 0):
+        raise ValueError(
+            "strict Ascend rollout LogP does not support top_p != 1.0 or top_k > 0 "
+            f"(got top_p={config.top_p}, top_k={config.top_k}); "
+            "disable sampling filters (top_p=1.0, top_k=-1) for full-vocabulary scoring"
+        )
+
+
+def _parse_installed_hook_entries(raw_hooks: str | None) -> tuple[str, ...]:
+    """Split comma-joined hook readback while keeping ``*.q_norm,k_norm,rotary_emb`` intact."""
+
+    if not raw_hooks:
+        return ()
+    tokens = [part.strip() for part in str(raw_hooks).split(",") if part.strip()]
+    entries: list[str] = []
+    seen: set[str] = set()
+    idx = 0
+    while idx < len(tokens):
+        if (
+            tokens[idx].endswith(".q_norm")
+            and idx + 2 < len(tokens)
+            and tokens[idx + 1] == "k_norm"
+            and tokens[idx + 2] == "rotary_emb"
+        ):
+            entry = f"{tokens[idx]},k_norm,rotary_emb"
+            idx += 3
+        else:
+            entry = tokens[idx]
+            idx += 1
+        if entry not in seen:
+            seen.add(entry)
+            entries.append(entry)
+    return tuple(entries)
+
+
+def _collect_instance_local_hook_counts(model: Any) -> dict[str, Any]:
+    """Inspect PR #916 instance-local MoE attention/QK/block-norm binding markers."""
+
+    visited: list[Any] = []
+    seen: set[int] = set()
+    if hasattr(model, "modules") and callable(model.modules):
+        for sub in model.modules():
+            if sub is not None and id(sub) not in seen:
+                seen.add(id(sub))
+                visited.append(sub)
+    stack: list[Any] = [model]
+    while stack:
+        cur = stack.pop()
+        if cur is None:
+            continue
+        if id(cur) not in seen:
+            seen.add(id(cur))
+            visited.append(cur)
+        for attr in ("language_model", "model", "lm_head", "self_attn"):
+            child = getattr(cur, attr, None)
+            if child is not None and id(child) not in seen:
+                stack.append(child)
+        layers = getattr(cur, "layers", None)
+        if isinstance(layers, (list, tuple)):
+            for layer in layers:
+                if layer is not None and id(layer) not in seen:
+                    stack.append(layer)
+
+    attn_bound = 0
+    qk_bound = 0
+    block_norm_bound = 0
+    layer_binding: dict[str, list[int]] | None = None
+    for sub in visited:
+        if bool(getattr(sub, "_rl_kernel_ascend_attention_bound", False)):
+            attn_bound += 1
+        if bool(getattr(sub, "_rl_kernel_ascend_qk_bound", False)):
+            qk_bound += 1
+        if bool(getattr(sub, "_rl_kernel_ascend_block_norm_bound", False)):
+            block_norm_bound += 1
+        raw_binding = getattr(sub, "_rl_kernel_moe_layer_binding", None)
+        if layer_binding is None and isinstance(raw_binding, Mapping):
+            layer_binding = {
+                str(k): [int(v) for v in vals]
+                for k, vals in raw_binding.items()
+                if isinstance(vals, Sequence)
+            }
+    summary: dict[str, Any] = {}
+    if attn_bound:
+        summary["bound_ascend_attention_layers"] = attn_bound
+    if qk_bound:
+        summary["bound_ascend_qk_layers"] = qk_bound
+    if block_norm_bound:
+        summary["bound_ascend_block_norm_models"] = block_norm_bound
+    if layer_binding is not None:
+        summary["moe_layer_binding"] = layer_binding
+    return summary
+
+
 def _verify_integration_and_projections(
     *,
     integration: VllmIntegration | None,
     model: Any | None,
     projection_counter: ProjectionExecutionCounter | None,
+    allow_unbound_linear_attention: bool = False,
 ) -> tuple[dict[str, Any], dict[str, int], dict[str, dict[str, Any]]]:
     """Verify hooks and projection counts according to the active IntegrationPlan."""
 
@@ -807,6 +936,13 @@ def _verify_integration_and_projections(
     require_lm_head = True
 
     if integration is not None:
+        installed_allow = getattr(integration, "_allow_unbound_linear_attention", None)
+        if installed_allow is not None and bool(installed_allow) != allow_unbound_linear_attention:
+            raise RuntimeError(
+                "active vLLM integration allow_unbound_linear_attention="
+                f"{bool(installed_allow)} does not match requested "
+                f"allow_unbound_linear_attention={allow_unbound_linear_attention}"
+            )
         plan = integration.plan
         require_moe_ffn = plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
         require_attn_proj = (
@@ -819,36 +955,80 @@ def _verify_integration_and_projections(
             require_moe_ffn=require_moe_ffn,
             require_attention_projections=require_attn_proj,
             require_lm_head=require_lm_head,
+            allow_unbound_linear_attention=allow_unbound_linear_attention,
         )
+        unbound_linear = hook_summary.get("unbound_linear_attention_layers")
+        if unbound_linear and not allow_unbound_linear_attention:
+            raise RuntimeError(
+                f"hybrid model has {len(unbound_linear)} unbound linear-attention (GDN) "
+                f"layers {tuple(unbound_linear)}; strict GDN guard is fail-closed across "
+                "all Ascend rollout plans (pass allow_unbound_linear_attention=True only "
+                "for selective full-attention/MoE diagnostics)"
+            )
+        hook_summary["allow_unbound_linear_attention"] = allow_unbound_linear_attention
+        if model is not None:
+            hook_summary.update(_collect_instance_local_hook_counts(model))
+
         readback = integration.readback()
         operators_rb = readback.get("operators", {})
+        installed_hooks_rb = readback.get("installed_hooks", {})
+        parsed_hooks_map: dict[str, list[str]] = {}
         for mod in ("ffn", "attention", "logp"):
             req_impl = plan.implementation_for(mod, "rollout").value
+            mod_hooks = list(_parse_installed_hook_entries(installed_hooks_rb.get(mod)))
+            if mod_hooks:
+                parsed_hooks_map[mod] = mod_hooks
             entry = operators_rb.get(mod)
             if isinstance(entry, Mapping):
                 prov = entry.get("provenance", {})
                 exec_prov = prov.get("execution", {}) if isinstance(prov, Mapping) else {}
+                fallback_flag = bool(
+                    (isinstance(prov, Mapping) and prov.get("fallback", False))
+                    or (isinstance(exec_prov, Mapping) and exec_prov.get("fallback", False))
+                )
                 row: dict[str, Any] = {
                     "requested": req_impl,
                     "actual": entry.get("backend_id"),
                     "call_count": int(entry.get("call_count", 0)),
+                    "installed_hooks": mod_hooks,
                 }
+                if "execution_mode" in entry:
+                    row["execution_mode"] = entry["execution_mode"]
+                if isinstance(prov, Mapping) and (
+                    "fallback" in prov
+                    or (isinstance(exec_prov, Mapping) and "fallback" in exec_prov)
+                ):
+                    row["fallback"] = fallback_flag
+                if req_impl == "rl_kernel" and fallback_flag:
+                    raise RuntimeError(
+                        f"RL-Kernel route for {mod} reported fallback=True: {row}"
+                    )
                 if mod == "ffn" and isinstance(exec_prov, Mapping):
                     for key in (
                         "router_backend",
                         "router_runtime_value_checks",
                         "router_cross_platform_exact_declared",
                         "combine_order",
+                        "weight_layout",
+                        "has_shared_expert",
                     ):
                         if key in exec_prov:
                             row[key] = exec_prov[key]
+                if mod == "logp":
+                    if isinstance(prov, Mapping) and "strict_entrypoint" in prov:
+                        row["strict_entrypoint"] = prov["strict_entrypoint"]
+                    if isinstance(exec_prov, Mapping) and "logprobs_mode" in exec_prov:
+                        row["logprobs_mode"] = exec_prov["logprobs_mode"]
                 operator_routing[mod] = row
             else:
                 operator_routing[mod] = {
                     "requested": req_impl,
                     "actual": None,
                     "call_count": 0,
+                    "installed_hooks": mod_hooks,
                 }
+        if parsed_hooks_map:
+            hook_summary["installed_hooks"] = parsed_hooks_map
 
     projection_counts: dict[str, int] = {}
     if projection_counter is not None:
@@ -881,6 +1061,8 @@ def run_ordinary_moe_decode_baseline(
 
     if not prompt_token_ids:
         raise ValueError("prompt_token_ids must contain at least one request")
+    if integration is not None:
+        validate_ascend_decode_plan_config(config, integration.plan)
     batch_size = len(prompt_token_ids)
     prompts = tuple(tuple(int(tok) for tok in seq) for seq in prompt_token_ids)
     for req_idx, seq in enumerate(prompts):
@@ -985,6 +1167,7 @@ def run_ordinary_moe_decode_baseline(
         integration=integration,
         model=model,
         projection_counter=projection_counter,
+        allow_unbound_linear_attention=config.allow_unbound_linear_attention,
     )
 
     peak_mem, mem_source, device_verified = active_probe()
@@ -1627,13 +1810,29 @@ def _capture_worker_kv_step(
         phase = "mixed"
 
     # 4. Ascend builds the physical slot mapping from runner.positions.np.
-    # With M-RoPE the ordinary device positions buffer can still contain zeros.
+    # With M-RoPE the ordinary device positions buffer can still contain zeros;
+    # if a 2-D [3, T] MRoPE host buffer is supplied, all 3 text axes must agree.
     total_tokens = sum(query_lens)
     host_positions = getattr(getattr(model_runner, "positions", None), "np", None)
     if host_positions is not None:
-        if host_positions.ndim != 1 or len(host_positions) < total_tokens:
+        if host_positions.ndim == 1 and len(host_positions) >= total_tokens:
+            positions_raw = _as_int_list(host_positions[:total_tokens])
+        elif (
+            host_positions.ndim == 2
+            and host_positions.shape[0] == 3
+            and host_positions.shape[1] >= total_tokens
+        ):
+            axis0 = _as_int_list(host_positions[0, :total_tokens])
+            axis1 = _as_int_list(host_positions[1, :total_tokens])
+            axis2 = _as_int_list(host_positions[2, :total_tokens])
+            if axis0 != axis1 or axis0 != axis2:
+                raise RuntimeError(
+                    "ordinary text-only decode baseline requires identical MRoPE "
+                    "position axes across [3, T]"
+                )
+            positions_raw = axis0
+        else:
             raise RuntimeError(f"invalid KV positions buffer shape: {host_positions.shape}")
-        positions_raw = _as_int_list(host_positions[:total_tokens])
     else:
         positions_raw = (
             _extract_attr_int_list(attn_metadata, "positions_cpu", "positions")
@@ -1701,7 +1900,9 @@ def _capture_worker_kv_step(
     tables = getattr(getattr(input_batch, "block_table", None), "block_tables", ())
     if selected_group.group_id < len(tables):
         table = tables[selected_group.group_id]
-        split = int(getattr(table, "blocks_per_phys_block", getattr(table, "blocks_per_kv_block", 1)))
+        split = int(
+            getattr(table, "blocks_per_phys_block", getattr(table, "blocks_per_kv_block", 1))
+        )
         if split > 1:
             if block_size % split or bt_tensor.size(1) < max_needed_pages * split:
                 raise RuntimeError(f"incompatible split KV table: {block_size=}, {split=}, "
@@ -1796,85 +1997,91 @@ class _WorkerDecodeTraceSession:
 
         # Only hook metadata builders belonging to the selected full-attention KV cache group
         # so hybrid GDN/Mamba builders running earlier in the same step cannot shadow it.
-        for builder in selected_group.builders:
-            orig_build = builder.build
+        try:
+            for builder in selected_group.builders:
+                orig_build = builder.build
+                session = self
+
+                @wraps(orig_build)
+                def _wrapped_build(
+                    *b_args: Any,
+                    _orig: Any = orig_build,
+                    _session: _WorkerDecodeTraceSession = session,
+                    **b_kwargs: Any,
+                ) -> Any:
+                    metadata = _orig(*b_args, **b_kwargs)
+                    if _session._in_step and _session._current_attn_metadata is None:
+                        _session._current_attn_metadata = metadata
+                        if "common_attn_metadata" in b_kwargs:
+                            _session._current_common_attn_metadata = b_kwargs[
+                                "common_attn_metadata"
+                            ]
+                        elif len(b_args) >= 2:
+                            _session._current_common_attn_metadata = b_args[1]
+                    return metadata
+
+                builder.build = _wrapped_build
+                self._patched_builders.append((builder, orig_build))
+
+            self._orig_execute_model = execute_model
             session = self
 
-            @wraps(orig_build)
-            def _wrapped_build(
-                *b_args: Any,
-                _orig: Any = orig_build,
+            @wraps(execute_model)
+            def _wrapped_execute_model(
+                *args: Any,
+                _orig: Any = execute_model,
                 _session: _WorkerDecodeTraceSession = session,
-                **b_kwargs: Any,
+                **kwargs: Any,
             ) -> Any:
-                metadata = _orig(*b_args, **b_kwargs)
-                if _session._in_step and _session._current_attn_metadata is None:
-                    _session._current_attn_metadata = metadata
-                    if "common_attn_metadata" in b_kwargs:
-                        _session._current_common_attn_metadata = b_kwargs["common_attn_metadata"]
-                    elif len(b_args) >= 2:
-                        _session._current_common_attn_metadata = b_args[1]
-                return metadata
+                scheduler_output = kwargs.get("scheduler_output")
+                if scheduler_output is None and args:
+                    scheduler_output = args[0]
 
-            builder.build = _wrapped_build
-            self._patched_builders.append((builder, orig_build))
+                total_sched = getattr(scheduler_output, "total_num_scheduled_tokens", None)
+                pre_scheduled = _extract_num_scheduled_tokens(scheduler_output)
+                if (
+                    scheduler_output is None
+                    or (total_sched is not None and int(total_sched) == 0)
+                    or (pre_scheduled is not None and sum(pre_scheduled.values()) == 0)
+                ):
+                    return _orig(*args, **kwargs)
 
-        self._orig_execute_model = execute_model
-        session = self
-
-        @wraps(execute_model)
-        def _wrapped_execute_model(
-            *args: Any,
-            _orig: Any = execute_model,
-            _session: _WorkerDecodeTraceSession = session,
-            **kwargs: Any,
-        ) -> Any:
-            scheduler_output = kwargs.get("scheduler_output")
-            if scheduler_output is None and args:
-                scheduler_output = args[0]
-
-            total_sched = getattr(scheduler_output, "total_num_scheduled_tokens", None)
-            pre_scheduled = _extract_num_scheduled_tokens(scheduler_output)
-            if (
-                scheduler_output is None
-                or (total_sched is not None and int(total_sched) == 0)
-                or (pre_scheduled is not None and sum(pre_scheduled.values()) == 0)
-            ):
-                return _orig(*args, **kwargs)
-
-            pre_prev = _extract_prev_computed_tokens(scheduler_output)
-            _session._current_attn_metadata = None
-            _session._current_common_attn_metadata = None
-            _session._in_step = True
-            try:
-                if _session._sync_fn is not None:
-                    _session._sync_fn()
-                t0 = time.perf_counter()
-                result = _orig(*args, **kwargs)
-                if _session._sync_fn is not None:
-                    _session._sync_fn()
-                step_time_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
-                assert _session.selected_group is not None
-                step_payload = _capture_worker_kv_step(
-                    _session.worker,
-                    scheduler_output,
-                    pre_scheduled_tokens=pre_scheduled,
-                    pre_prev_computed=pre_prev,
-                    captured_attn_metadata=_session._current_attn_metadata,
-                    captured_common_attn_metadata=_session._current_common_attn_metadata,
-                    selected_group=_session.selected_group,
-                    step_time_ms=step_time_ms,
-                    timing_synchronized=_session._sync_fn is not None,
-                )
-                if step_payload is not None:
-                    _session.steps.append(step_payload)
-                return result
-            finally:
-                _session._in_step = False
+                pre_prev = _extract_prev_computed_tokens(scheduler_output)
                 _session._current_attn_metadata = None
                 _session._current_common_attn_metadata = None
+                _session._in_step = True
+                try:
+                    if _session._sync_fn is not None:
+                        _session._sync_fn()
+                    t0 = time.perf_counter()
+                    result = _orig(*args, **kwargs)
+                    if _session._sync_fn is not None:
+                        _session._sync_fn()
+                    step_time_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+                    assert _session.selected_group is not None
+                    step_payload = _capture_worker_kv_step(
+                        _session.worker,
+                        scheduler_output,
+                        pre_scheduled_tokens=pre_scheduled,
+                        pre_prev_computed=pre_prev,
+                        captured_attn_metadata=_session._current_attn_metadata,
+                        captured_common_attn_metadata=_session._current_common_attn_metadata,
+                        selected_group=_session.selected_group,
+                        step_time_ms=step_time_ms,
+                        timing_synchronized=_session._sync_fn is not None,
+                    )
+                    if step_payload is not None:
+                        _session.steps.append(step_payload)
+                    return result
+                finally:
+                    _session._in_step = False
+                    _session._current_attn_metadata = None
+                    _session._current_common_attn_metadata = None
 
-        self.worker.execute_model = _wrapped_execute_model
+            self.worker.execute_model = _wrapped_execute_model
+        except BaseException:
+            self.uninstall()
+            raise
 
     def pop_steps(self) -> list[dict[str, Any]]:
         chunk = list(self.steps[self._pop_cursor :])
@@ -1904,12 +2111,15 @@ class _WorkerDecodeTraceSession:
         }
 
     def uninstall(self) -> None:
-        if self._orig_execute_model is not None:
-            self.worker.execute_model = self._orig_execute_model
-            self._orig_execute_model = None
-        for builder, orig_build in reversed(self._patched_builders):
-            builder.build = orig_build
+        callbacks: list[Callable[[], None]] = []
+        for builder, orig_build in self._patched_builders:
+            callbacks.append(lambda _b=builder, _o=orig_build: setattr(_b, "build", _o))
         self._patched_builders.clear()
+        if self._orig_execute_model is not None:
+            orig_exec = self._orig_execute_model
+            self._orig_execute_model = None
+            callbacks.append(lambda _w=self.worker, _o=orig_exec: setattr(_w, "execute_model", _o))
+        run_best_effort_cleanup(callbacks, label="worker decode trace uninstall")
 
 
 def _worker_start_decode_baseline_trace(
@@ -2170,9 +2380,15 @@ class _EngineRequestIdMapper:
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        for obj, attr_name, orig in reversed(self._restores):
-            setattr(obj, attr_name, orig)
+        restores = list(self._restores)
         self._restores.clear()
+        run_best_effort_cleanup(
+            [
+                lambda _obj=obj, _attr=attr_name, _orig=orig: setattr(_obj, _attr, _orig)
+                for obj, attr_name, orig in restores
+            ],
+            label="engine request-id mapper restore",
+        )
 
 
 def _resolve_worker_request_ids(
@@ -2668,6 +2884,8 @@ def run_vllm_ordinary_moe_decode_baseline(
 
     if not prompt_token_ids:
         raise ValueError("prompt_token_ids must contain at least one request")
+    if integration is not None:
+        validate_ascend_decode_plan_config(config, integration.plan)
     prompts = tuple(tuple(int(tok) for tok in seq) for seq in prompt_token_ids)
     for req_idx, seq in enumerate(prompts):
         if not seq:
@@ -2799,6 +3017,7 @@ def run_vllm_ordinary_moe_decode_baseline(
         integration=integration,
         model=model,
         projection_counter=projection_counter,
+        allow_unbound_linear_attention=config.allow_unbound_linear_attention,
     )
 
     worker_mem = _deserialize_worker_memory(worker_result.get("memory"))
@@ -2865,6 +3084,45 @@ def run_vllm_ordinary_moe_decode_baseline(
     )
 
 
+def _validate_extra_compilation_and_additional_config(
+    extra_kwargs: Mapping[str, Any],
+) -> None:
+    """Reject graph-capture or megamoe/FUSED_MC2 overrides prohibited by PR #916."""
+
+    comp_cfg = extra_kwargs.get("compilation_config")
+    if comp_cfg is not None:
+        mode = (
+            comp_cfg.get("cudagraph_mode")
+            if isinstance(comp_cfg, Mapping)
+            else getattr(comp_cfg, "cudagraph_mode", None)
+        )
+        mode_name = getattr(mode, "name", mode)
+        if mode_name not in (None, "", "NONE", "none", 0):
+            raise ValueError(
+                "deterministic Ascend MoE rollout requires enforce_eager=True "
+                f"and no graph capture (got cudagraph_mode={mode_name!r})"
+            )
+
+    if extra_kwargs.get("enable_fused_mc2"):
+        raise ValueError(
+            "ordinary MoE decode baseline forbids enable_fused_mc2=True "
+            "(vllm-ascend megamoe unbound *_weight_list is unsupported by PR #916)"
+        )
+    add_cfg = extra_kwargs.get("additional_config")
+    if add_cfg is not None:
+        for flag in ("enable_fused_mc2", "enable_megamoe", "megamoe"):
+            val = (
+                add_cfg.get(flag)
+                if isinstance(add_cfg, Mapping)
+                else getattr(add_cfg, flag, None)
+            )
+            if val:
+                raise ValueError(
+                    f"ordinary MoE decode baseline forbids additional_config.{flag} "
+                    "(vllm-ascend megamoe unbound *_weight_list is unsupported by PR #916)"
+                )
+
+
 def build_vllm_llm_kwargs(
     config: OrdinaryMoEDecodeConfig,
     *,
@@ -2875,14 +3133,19 @@ def build_vllm_llm_kwargs(
     trust_remote_code: bool = True,
     extra_kwargs: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build vLLM ``LLM(...)`` kwargs honoring Task 47 baseline guards.
+    """Build vLLM ``LLM(...)`` kwargs honoring Task 47 and PR #916 guards.
 
-    Maps ``graph_mode="eager"`` to ``enforce_eager=True`` and
-    ``graph_mode="acl_graph_static_pad"`` to ``enforce_eager=False``, wires
-    ``VllmAscendDecodeBaselineWorkerExtension``, and rejects speculative or
-    P/D overrides in ``extra_kwargs``.
+    Enforces ``enforce_eager=True`` (matching PR #916's fail-closed ACL/NPUGraph
+    capture guard), wires ``VllmAscendDecodeBaselineWorkerExtension``, and
+    rejects speculative, P/D, EP, graph-capture, and megamoe/FUSED_MC2 overrides.
     """
 
+    if config.graph_mode != "eager":
+        raise ValueError(
+            "deterministic Ascend MoE rollout requires graph_mode='eager' "
+            f"(enforce_eager=True), got graph_mode={config.graph_mode!r}; "
+            "ACL/NPUGraph capture is unsupported by PR #916"
+        )
     if not math.isfinite(gpu_memory_utilization) or not (0.0 < gpu_memory_utilization <= 1.0):
         raise ValueError(
             f"gpu_memory_utilization must be in (0, 1], got {gpu_memory_utilization}"
@@ -2899,7 +3162,7 @@ def build_vllm_llm_kwargs(
         "dtype": dtype,
         "tensor_parallel_size": config.tp_world_size,
         "block_size": config.block_size,
-        "enforce_eager": config.graph_mode == "eager",
+        "enforce_eager": True,
         "gpu_memory_utilization": gpu_memory_utilization,
         "trust_remote_code": trust_remote_code,
         "worker_extension_cls": worker_ext_qualname,
@@ -2925,10 +3188,12 @@ def build_vllm_llm_kwargs(
                     "extra_kwargs tensor_parallel_size conflicts with OrdinaryMoEDecodeConfig"
                 )
         if "enforce_eager" in extra_kwargs:
-            if bool(extra_kwargs["enforce_eager"]) != (config.graph_mode == "eager"):
+            if not bool(extra_kwargs["enforce_eager"]):
                 raise ValueError(
-                    "extra_kwargs enforce_eager conflicts with config.graph_mode"
+                    "extra_kwargs enforce_eager=False conflicts with PR #916 fail-closed "
+                    "eager-only MoE rollout contract"
                 )
+        _validate_extra_compilation_and_additional_config(extra_kwargs)
         kwargs.update(extra_kwargs)
     return kwargs
 
@@ -2973,6 +3238,7 @@ __all__ = [
     "gather_paged_kv_exact",
     "run_ordinary_moe_decode_baseline",
     "run_vllm_ordinary_moe_decode_baseline",
+    "validate_ascend_decode_plan_config",
     "validate_paged_kv_step",
     "verify_decode_against_dense_reference",
     "write_baseline_report_json",
