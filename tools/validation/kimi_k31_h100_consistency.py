@@ -82,7 +82,10 @@ def run(root):
         record = {"step": step, "policy_digest": policy}
         for source, capture in captures.items():
             name = f"step-{step}-{source}.jsonl"
-            (root / name).write_text("".join(json.dumps(row) + "\n" for row in capture))
+            (root / name).write_text(
+                "".join(json.dumps(row) + "\n" for row in capture),
+                encoding="utf-8",
+            )
             if source != "native":
                 record[f"{source}_file"] = name
         if step < 3:
@@ -101,7 +104,9 @@ def run(root):
             )
         rollouts.append(record)
     manifest = dict(schema="kimi-k31.multiupdate.v1", run_id="h100-projection", rollouts=rollouts)
-    (root / "steps.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    (root / "steps.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
     report = {
         "scope": "projection-only CUDA SGD and local tensor copy; no model or RL loop",
         "gpu": gpu,
@@ -177,13 +182,13 @@ def main():
     args = parser.parse_args()
     result = args.out / "summary.json"
     if args.plot_only:
-        report = json.loads(result.read_text())
+        report = json.loads(result.read_text(encoding="utf-8"))
     else:
         if result.exists():
             parser.error("Use a fresh output directory")
         args.out.mkdir(parents=True, exist_ok=True)
         report = run(args.out)
-        with result.open("x") as stream:
+        with result.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2)
             stream.write("\n")
     plot(report, args.out / "h100.png")

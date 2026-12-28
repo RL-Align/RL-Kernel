@@ -20,10 +20,19 @@ from typing import Dict, List, Optional, Sequence
 import torch
 
 from rl_engine.moe.mx_format import MXTensor, mx_dequantize
-from rl_engine.validation.k31_chain.config import DIMS, EMBED_ROWS, LM_HEAD, PREFIX
+from rl_engine.validation.k31_chain.config import (
+    DIMS,
+    EMBED_ROWS,
+    EXPERT_SUBSET_SIZE,
+    LM_HEAD,
+    PREFIX,
+)
 
 DEFAULT_CACHE_DIR = "/root/autodl-tmp/work/k31_text4l"
 ENV_CACHE_DIR = "K31_TEXT4L_CACHE"
+#: item 28: layers 0..12; common / embed / layers 0-3 are symlinks into the 4-layer cache
+DEFAULT_CACHE_DIR_13L = "/root/autodl-tmp/work/k31_text13l"
+ENV_CACHE_DIR_13L = "K31_TEXT13L_CACHE"
 
 
 class CacheMissingError(RuntimeError):
@@ -32,6 +41,15 @@ class CacheMissingError(RuntimeError):
 
 def cache_dir() -> str:
     return os.environ.get(ENV_CACHE_DIR, DEFAULT_CACHE_DIR)
+
+
+def cache_dir_13l() -> str:
+    return os.environ.get(ENV_CACHE_DIR_13L, DEFAULT_CACHE_DIR_13L)
+
+
+#: GPU memory (bytes) the eager (pre-dequantised) expert weights of a 13-layer chain need; the
+#: ``auto`` expert mode falls back to just-in-time dequantisation below this much free memory.
+EAGER_EXPERT_BYTES_PER_EXPERT = 3 * 3072 * 3584 * 2
 
 
 def cache_available(
@@ -154,13 +172,40 @@ class LayerWeights:
     expert_ids: List[int] = field(default_factory=list)
     experts: Dict[int, Dict[str, torch.Tensor]] = field(default_factory=dict)
     expert_mask: Optional[torch.Tensor] = None  # bool [896], True = allowed
+    #: just-in-time mode: packed (weight_packed, weight_scale) per expert and projection; the BF16
+    #: weights are dequantised on use by :meth:`expert` (the same bytes as the eager path)
+    packed: Dict[int, Dict[str, tuple]] = field(default_factory=dict)
 
     def __getitem__(self, key: str) -> torch.Tensor:
         return self.t[key]
 
+    def expert(self, e: int) -> Dict[str, torch.Tensor]:
+        """BF16 weights ``{w1, w3, w2}`` of expert ``e`` (eager: stored; jit: dequantised now)."""
+        if e in self.experts:
+            return self.experts[e]
+        return {w: _dequant_expert_weight(*self.packed[e][w]) for w in ("w1", "w3", "w2")}
+
+
+_EXPERT_SHAPES = (
+    ("w1", (DIMS.moe_inter, DIMS.routed_hidden)),
+    ("w3", (DIMS.moe_inter, DIMS.routed_hidden)),
+    ("w2", (DIMS.routed_hidden, DIMS.moe_inter)),
+)
+
+
+def _dequant_expert_weight(packed: torch.Tensor, scale: torch.Tensor, shape) -> torch.Tensor:
+    dq = mx_dequantize(MXTensor(packed, scale, "e2m1", shape))
+    return dq.to(torch.bfloat16).contiguous()  # exact: E2M1 x 2^k
+
 
 class ChainWeights:
-    """Real-tensor weights for a K-layer chain plus embedding window and LM head."""
+    """Real-tensor weights for a K-layer chain plus embedding window and LM head.
+
+    ``experts``: ``"eager"`` dequantises every kept routed expert to BF16 at load (about 2.1 GB per
+    MoE layer); ``"jit"`` keeps the packed MXFP4 and dequantises an expert when a layer call needs
+    it (the bytes are identical, only the lifetime differs); ``"auto"`` picks eager when the free
+    GPU memory covers the whole chain with a margin, else jit.
+    """
 
     def __init__(
         self,
@@ -168,10 +213,18 @@ class ChainWeights:
         device: str = "cuda",
         layers: int = 4,
         experts_layers: Optional[Sequence[int]] = None,
+        experts: str = "eager",
     ):
+        if experts not in ("eager", "jit", "auto"):
+            raise ValueError(f"experts must be eager, jit or auto, got {experts!r}")
         self.path = path or cache_dir()
         self.device = device
         self.num_layers = layers
+        if experts == "auto":
+            need = layers * EXPERT_SUBSET_SIZE * EAGER_EXPERT_BYTES_PER_EXPERT + (28 << 30)
+            free = torch.cuda.mem_get_info(torch.device(device))[0] if device != "cpu" else 0
+            experts = "eager" if free > need else "jit"
+        self.experts_mode = experts
         ok, why = cache_available(self.path, layers, require_experts=experts_layers is None)
         if not ok:
             raise CacheMissingError(why)
@@ -233,16 +286,14 @@ class ChainWeights:
             q = f"{p}block_sparse_moe.experts."
             for e in ids:
                 ew = {}
-                for w, shape in (
-                    ("w1", (DIMS.moe_inter, DIMS.routed_hidden)),
-                    ("w3", (DIMS.moe_inter, DIMS.routed_hidden)),
-                    ("w2", (DIMS.routed_hidden, DIMS.moe_inter)),
-                ):
+                for w, shape in _EXPERT_SHAPES:
                     packed = self._get(efile, f"{q}{e}.{w}.weight_packed")
                     scale = self._get(efile, f"{q}{e}.{w}.weight_scale")
-                    dq = mx_dequantize(MXTensor(packed, scale, "e2m1", shape))
-                    ew[w] = dq.to(torch.bfloat16).contiguous()  # exact: E2M1 x 2^k
-                lw.experts[e] = ew
+                    ew[w] = (packed, scale, shape)
+                if self.experts_mode == "jit":
+                    lw.packed[e] = ew
+                else:
+                    lw.experts[e] = {w: _dequant_expert_weight(*ew[w]) for w in ew}
         return lw
 
     def embed(self, ids: torch.Tensor) -> torch.Tensor:

@@ -79,6 +79,7 @@ def test_full_update_chain(tmp_path, failure):
     with pytest.raises(ValueError, match=failure):
         check_run(tmp_path, manifest, 3)
 
+
 @pytest.mark.parametrize("missing", ["sample_id", "position", "token_id", "logp_bits"])
 def test_missing_token_fields_rejected(missing):
     t = token("trainer")
@@ -110,3 +111,46 @@ def test_cli_emits_failure_report_for_invalid_evidence(tmp_path, monkeypatch):
     evidence = json.loads(output.read_text())
     assert evidence["pass"] is False
     assert evidence["error"]
+
+
+def test_missing_after_digest_writes_failure_report(tmp_path, monkeypatch):
+    from tools.validation.kimi_k31_multiupdate import main
+
+    steps = []
+    for index in range(4):
+        digest = f"{index:064x}"
+        record = {"step": index, "policy_digest": digest}
+        for source in ("trainer", "rollout"):
+            name = f"{index}-{source}.jsonl"
+            (tmp_path / name).write_text(
+                json.dumps(token(source, policy_digest=digest)) + "\n",
+                encoding="utf-8",
+            )
+            record[f"{source}_file"] = name
+        if index < 3:
+            nxt = f"{index + 1:064x}"
+            record["update"] = {
+                "grad_norm": 1.0,
+                "before_digest": digest,
+                "after_digest": nxt,
+                "rollout_ack_digest": nxt,
+                "base_before_digest": D,
+                "base_after_digest": D,
+            }
+        steps.append(record)
+    steps[0]["update"].pop("after_digest")
+    source = tmp_path / "steps.json"
+    output = tmp_path / "failed-report.json"
+    source.write_text(
+        json.dumps({"schema": "kimi-k31.multiupdate.v1",
+                    "run_id": "missing-digest", "rollouts": steps}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "sys.argv", ["validator", "--manifest", str(source),
+                     "--updates", "3", "--out", str(output)],
+    )
+    assert main() == 1
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["pass"] is False
+    assert "SHA-256" in report["error"]

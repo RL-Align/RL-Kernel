@@ -36,7 +36,11 @@ def float_from_bits(bits):
 
 
 def identity(row, digest, source):
-    if not isinstance(row, dict) or row.get("source") != source or row.get("policy_digest") != digest:
+    if (
+        not isinstance(row, dict)
+        or row.get("source") != source
+        or row.get("policy_digest") != digest
+    ):
         raise ValueError("Unexpected source or stale policy")
     backend = row.get("backend_id")
     if row.get("fallback") is not False or not isinstance(backend, str) or not backend.strip():
@@ -134,7 +138,7 @@ def check_run(root, manifest, minimum_updates):
                 or grad <= 0
             ):
                 raise ValueError("Non-effective or nonfinite gradient")
-            expected = require_sha(update["after_digest"])
+            expected = require_sha(update.get("after_digest"))
             if update.get("before_digest") != policy or expected == policy:
                 raise ValueError("Optimizer update did not change policy")
             if update.get("rollout_ack_digest") != expected:

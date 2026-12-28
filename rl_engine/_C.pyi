@@ -661,6 +661,9 @@ def dsv4_q_norm_rope_kv_insert(
 def dsv4_inv_rope_fp8(
     o: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor, groups: int
 ) -> list[torch.Tensor]: ...
+def k31_attn_res_history_commit(
+    hist: torch.Tensor | None, prefix: torch.Tensor, out: torch.Tensor
+) -> None: ...
 def dsv4_ds_mla_gather(
     cache: torch.Tensor, block_size: int, slots: torch.Tensor, out: torch.Tensor
 ) -> None: ...
@@ -863,6 +866,15 @@ def dsv41_engram_gate_backward(
     clamp: float,
     bf16_out: bool,
 ) -> torch.Tensor: ...
+def k31_mm_rl_grpo_loss(
+    logp: torch.Tensor,
+    old_logp: torch.Tensor,
+    labels: torch.Tensor,
+    cu: torch.Tensor,
+    adv: torch.Tensor,
+    clip_lo: float,
+    clip_hi: float,
+) -> list[torch.Tensor]: ...
 def dsv4_router_topk(
     logits: torch.Tensor,
     bias: torch.Tensor | None,
@@ -1085,4 +1097,22 @@ def k31_dsa_sparse_bwd(
     dy: torch.Tensor,
     scale: float,
     gate: torch.Tensor | None = None,
+) -> list[torch.Tensor]: ...
+def k31_lora_pack_expert_slice(
+    lora_a: torch.Tensor,
+    lora_b: torch.Tensor,
+    expert_ids: torch.Tensor,
+    seed: int,
+) -> list[torch.Tensor]: ...
+def k31_lora_unpack_verify_expert_slice(
+    packed_in: torch.Tensor,
+    expected_digests: torch.Tensor,
+    expert_ids: torch.Tensor,
+    dst_a: torch.Tensor,
+    dst_b: torch.Tensor,
+    seed: int,
+) -> list[torch.Tensor]: ...
+def k31_lora_delta_diff_stats(
+    train_out: torch.Tensor,
+    rollout_out: torch.Tensor,
 ) -> list[torch.Tensor]: ...
