@@ -1,0 +1,509 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Tests for Hy4.1-flash I1 Megatron-Lite model protocol (RFC #1408 row 23, native part)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import socket
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+
+from rl_engine.integrations.hy41_flash.mlite_checkpoint import (
+    canonicalize_release_key,
+    export_hf_weights,
+    load_hf_weights,
+    map_checkpoint_to_native,
+)
+from rl_engine.integrations.hy41_flash.mlite_config import (
+    HY41_MLITE_IMPL,
+    HY41_MLITE_MODEL_NAME,
+    Hy41FlashConfig,
+    Hy41ModelProtocolError,
+)
+from rl_engine.integrations.hy41_flash.mlite_model import Hy41FlashModel, Hy41ProviderSlots
+from rl_engine.integrations.hy41_flash.mlite_registry import (
+    is_hy41_mlite_registered,
+    register_hy41_mlite_model,
+    resolve_hy41_runtime_key,
+    unregister_hy41_mlite_model,
+)
+
+_PRIMES = (101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179)
+
+
+def _mlite_available() -> bool:
+    try:
+        import megatron.lite  # noqa: F401
+        import safetensors  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _make_reduced_text_config(*, layout: str = "F4") -> dict[str, Any]:
+    """Build F4 (SSWW) or F12 (SSWWWSWWWSWW) shrunk fixture text_config."""
+    if layout == "F4":
+        layer_types = ["deepseek_sparse_attention"] * 2 + ["sliding_attention"] * 2
+        engram_ids = [2]
+        n_experts, top_k = 8, 4
+    elif layout == "F12":
+        layer_types = (
+            ["deepseek_sparse_attention"] * 2
+            + ["sliding_attention"] * 3
+            + ["deepseek_sparse_attention"]
+            + ["sliding_attention"] * 3
+            + ["deepseek_sparse_attention"]
+            + ["sliding_attention"] * 2
+        )
+        engram_ids = [2, 12]
+        n_experts, top_k = 16, 4
+    else:
+        raise ValueError(layout)
+
+    num_layers = len(layer_types)
+    return {
+        "model_type": "hy_v4_flash",
+        "vocab_size": 512,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "moe_intermediate_size": 64,
+        "routed_expert_hidden_size": 64,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "swa_num_attention_heads": 4,
+        "q_lora_rank": 64,
+        "kv_lora_rank": 64,
+        "qk_nope_head_dim": 32,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 64,
+        "swa_qk_nope_head_dim": 32,
+        "swa_qk_rope_head_dim": 64,
+        "swa_v_head_dim": 64,
+        "layer_types": layer_types,
+        "mlp_layer_types": ["dense"] + ["sparse"] * (num_layers - 1),
+        "first_k_dense_replace": 1,
+        "n_routed_experts": n_experts,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": top_k,
+        "routed_scaling_factor": 3.998,
+        "norm_topk_prob": True,
+        "swiglu_limit": 10.0,
+        "sliding_window": 512,
+        "index_topk": 2048,
+        "index_head_dim": 32,
+        "index_n_heads": 4,
+        "compressed_indexer_compress_ratio": 4,
+        "compressed_indexer_group_topk": 512,
+        "enable_ihc": True,
+        "hc_mult": 4,
+        "hc_magnitude": 2.0,
+        "hc_eps": 1e-6,
+        "gated_mla": True,
+        "learnable_sink": True,
+        "sandwich_norm": True,
+        "enable_lm_head_fp32": True,
+        "engram_layer_ids": engram_ids,
+        "engram_max_ngram_size": 3,
+        "engram_n_embed_per_ngram": 32,
+        "engram_n_head_per_ngram": 8,
+        "engram_layer_head_vocab_sizes": {
+            str(lid): [list(_PRIMES[:8]), list(_PRIMES[8:])] for lid in engram_ids
+        },
+        "engram_pad_id": 0,
+        "engram_seed": 0,
+        "engram_lookup_table_size": 512,
+        "max_position_embeddings": 4096,
+        "rms_norm_eps": 1e-5,
+        "tie_word_embeddings": False,
+        "rope_parameters": {
+            "deepseek_sparse_attention": {
+                "rope_type": "default",
+                "rope_theta": 10_000_000,
+                "mrope_section": [12, 10, 10],
+                "mrope_interleaved": True,
+            },
+            "sliding_attention": {
+                "rope_type": "default",
+                "rope_theta": 10_000,
+                "mrope_section": [12, 10, 10],
+                "mrope_interleaved": True,
+            },
+        },
+    }
+
+
+def _make_vl_config(*, layout: str = "F4") -> dict[str, Any]:
+    return {
+        "model_type": "hy_v4_flash",
+        "architectures": ["HYV4FlashForConditionalGeneration"],
+        "text_config": _make_reduced_text_config(layout=layout),
+        "vision_config": {"model_type": "hy_v4_flash", "hidden_size": 64},
+        "tie_word_embeddings": False,
+        "rl_kernel_fixture": f"RL-Kernel {layout} reduced fixture (not release weights)",
+    }
+
+
+def _deterministic_state_dict(model: Hy41FlashModel, seed: int = 23) -> dict[str, torch.Tensor]:
+    out: dict[str, torch.Tensor] = {}
+    for name, tensor in model.state_dict().items():
+        if tensor.dtype == torch.int32:
+            out[name] = torch.arange(tensor.numel(), dtype=torch.int32).reshape_as(tensor)
+            continue
+        h = hashlib.sha256(f"{seed}:{name}".encode()).digest()
+        gen = torch.Generator().manual_seed(int.from_bytes(h[:8], "little") >> 1)
+        scale = 0.05 if tensor.ndim >= 2 else 0.1
+        if name.endswith("weight") and "norm" in name:
+            val = torch.ones(tensor.shape, dtype=torch.float32)
+        elif name.endswith("hc_scale") or name.endswith("hc_head_scale"):
+            val = torch.ones(tensor.shape, dtype=torch.float32)
+        else:
+            val = torch.randn(tensor.shape, generator=gen, dtype=torch.float32) * scale
+        out[name] = val.to(tensor.dtype).contiguous()
+    return out
+
+
+def _write_reduced_checkpoint(
+    root: Path, *, layout: str = "F4", vl: bool = True
+) -> Hy41FlashConfig:
+    from safetensors.torch import save_file
+
+    raw_cfg = _make_vl_config(layout=layout) if vl else _make_reduced_text_config(layout=layout)
+    cfg = Hy41FlashConfig.from_hf_dict(raw_cfg)
+    model = Hy41FlashModel(cfg)
+    weights = _deterministic_state_dict(model, seed=23 if layout == "F4" else 123)
+    # Include non-text ViT & DFly2.1 release keys to prove explicit skip-logging.
+    weights["vision_tower.patch_embed.weight"] = torch.zeros(4, 4, dtype=torch.bfloat16)
+    weights["dfly_layers.0.self_attn.q_proj.weight"] = torch.zeros(4, 4, dtype=torch.bfloat16)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "config.json").write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
+    save_file(weights, str(root / "model.safetensors"), metadata={"format": "pt"})
+    return cfg
+
+
+def test_hy41_config_parsing_f4_f12_release_and_negative_controls_cpu():
+    """Parse flat & VL configs (F4/F12/42L) and fail closed on invalid/DS configs."""
+    cfg_flat = Hy41FlashConfig.from_hf_dict(_make_reduced_text_config(layout="F4"))
+    cfg_vl = Hy41FlashConfig.from_hf_dict(_make_vl_config(layout="F4"))
+    assert not cfg_flat.is_vl_wrapper and cfg_vl.is_vl_wrapper
+    assert cfg_flat.config_fingerprint() == cfg_vl.config_fingerprint()
+    assert cfg_vl.engram_layer_ids == (2,)
+    assert cfg_vl.engram_zero_based_indices == (1,)
+    assert [s.attention_type for s in cfg_vl.layer_specs] == [
+        "indexed_attention",
+        "indexed_attention",
+        "sliding_attention",
+        "sliding_attention",
+    ]
+    assert [s.num_attention_heads for s in cfg_vl.layer_specs] == [2, 2, 4, 4]
+    assert [s.rope_theta for s in cfg_vl.layer_specs] == [1e7, 1e7, 1e4, 1e4]
+
+    cfg_f12 = Hy41FlashConfig.from_hf_dict(_make_vl_config(layout="F12"))
+    assert cfg_f12.num_hidden_layers == 12
+    assert sum(1 for s in cfg_f12.layer_specs if s.is_sparse) == 4
+    assert sum(1 for s in cfg_f12.layer_specs if s.is_swa) == 8
+    assert cfg_f12.engram_zero_based_indices == (1, 11)
+
+    # Negative controls: DSv4 model_type, double-decremented Engram ID, swapped rope_theta,
+    # disabled FP32 LM head, mixed provider slots.
+    bad_ds = dict(_make_reduced_text_config(), model_type="deepseek_v4")
+    with pytest.raises(Hy41ModelProtocolError, match="deepseek_v4"):
+        Hy41FlashConfig.from_hf_dict(bad_ds)
+
+    bad_engram = dict(_make_reduced_text_config(), engram_layer_ids=[0])
+    with pytest.raises(Hy41ModelProtocolError, match="1-based"):
+        Hy41FlashConfig.from_hf_dict(bad_engram)
+
+    bad_rope = _make_reduced_text_config()
+    bad_rope["rope_parameters"]["deepseek_sparse_attention"]["rope_theta"] = 10_000
+    bad_rope["rope_parameters"]["sliding_attention"]["rope_theta"] = 10_000_000
+    with pytest.raises(Hy41ModelProtocolError, match="Swapped"):
+        Hy41FlashConfig.from_hf_dict(bad_rope)
+
+    bad_head = dict(_make_reduced_text_config(), enable_lm_head_fp32=False)
+    with pytest.raises(Hy41ModelProtocolError, match="enable_lm_head_fp32"):
+        Hy41FlashConfig.from_hf_dict(bad_head)
+
+    with pytest.raises(Hy41ModelProtocolError, match="Mixed provider mode"):
+        Hy41ProviderSlots(mode="eager", attention_fn=lambda *a: None)
+
+
+def test_hy41_checkpoint_map_slice_transpose_and_negative_controls_cpu():
+    """Verify reversible checkpoint round-trip, unpacked experts, TF #50903 remap & guards."""
+    cfg = Hy41FlashConfig.from_hf_dict(_make_vl_config(layout="F4"))
+    model = Hy41FlashModel(cfg)
+    raw = _deterministic_state_dict(model, seed=42)
+    raw["vision_tower.patch_embed.weight"] = torch.zeros(4, 4)
+    raw["dfly_layers.0.proj.weight"] = torch.zeros(4, 4)
+
+    # 1. Canonical release load -> export round-trip is bit-identical.
+    report = load_hf_weights(model, raw, cfg)
+    assert "vision_tower.patch_embed.weight" in report.skipped_keys
+    assert "dfly_layers.0.proj.weight" in report.skipped_keys
+    exported = dict(export_hf_weights([model], cfg, cpu=True))
+    for k, v in exported.items():
+        assert torch.equal(v, raw[k]), f"round-trip mismatch on {k}"
+
+    # 2. Unpacked per-expert export -> reload packs back identically!
+    unpacked = dict(export_hf_weights([model], cfg, unpack_experts=True, cpu=True))
+    assert "model.layers.1.mlp.experts.0.gate_proj.weight" in unpacked
+    model_reloaded = Hy41FlashModel(cfg)
+    rep_unpack = load_hf_weights(model_reloaded, unpacked, cfg)
+    assert len(rep_unpack.packed_expert_groups) > 0
+    for k, v in model.state_dict().items():
+        assert torch.equal(model_reloaded.state_dict()[k], v)
+
+    # 3. Transposed expert tensor with explicit opt-in transposes back identically.
+    transposed = dict(exported)
+    gu_key = "model.layers.1.mlp.experts.gate_up_proj"
+    transposed[gu_key] = exported[gu_key].transpose(1, 2).contiguous()
+    mapped_t, rep_t = map_checkpoint_to_native(
+        transposed, model.state_dict(), cfg, allow_transposed_experts=True
+    )
+    assert gu_key in rep_t.transposed_keys
+    assert torch.equal(mapped_t[gu_key], exported[gu_key])
+
+    # 4. Transformers #50903 alias remapping (VL prefix + pre/post_expert_proj + gate_proj + hc).
+    assert (
+        canonicalize_release_key("model.language_model.layers.1.mlp.pre_expert_proj.weight")
+        == "model.layers.1.mlp.routed_expert_down_proj.weight"
+    )
+    assert (
+        canonicalize_release_key("model.layers.0.self_attn.gate_proj.weight")
+        == "model.layers.0.self_attn.linear_gate.weight"
+    )
+    assert (
+        canonicalize_release_key("model.layers.0.attn_hc.fn")
+        == "model.layers.0.hc_attn_layer.hc_pre.hc_fn"
+    )
+
+    # 5. Negative controls: DSv4 fallback key, unknown key, missing slice, duplicate slice.
+    with pytest.raises(Hy41ModelProtocolError, match="DeepSeek-V4"):
+        canonicalize_release_key("layers.0.attn_norm.weight")
+
+    bad_unknown = dict(exported, **{"model.layers.0.self_attn.bogus.weight": torch.zeros(2)})
+    with pytest.raises(Hy41ModelProtocolError, match="Unknown Hy4.1-flash"):
+        map_checkpoint_to_native(bad_unknown, model.state_dict(), cfg)
+
+    bad_missing = {
+        k: v for k, v in exported.items() if k != "model.layers.0.self_attn.o_proj.weight"
+    }
+    with pytest.raises(Hy41ModelProtocolError, match="Missing"):
+        map_checkpoint_to_native(bad_missing, model.state_dict(), cfg)
+
+    bad_incomplete_exp = {
+        k: v for k, v in unpacked.items() if k != "model.layers.1.mlp.experts.0.gate_proj.weight"
+    }
+    with pytest.raises(Hy41ModelProtocolError, match="Incomplete expert slices"):
+        map_checkpoint_to_native(bad_incomplete_exp, model.state_dict(), cfg)
+
+    bad_dup = dict(unpacked)
+    bad_dup[gu_key] = exported[gu_key]
+    with pytest.raises(Hy41ModelProtocolError, match="Duplicate expert representation"):
+        map_checkpoint_to_native(bad_dup, model.state_dict(), cfg)
+
+
+def test_hy41_unmerged_lora_zero_b_identity_and_base_export_isolation_cpu():
+    """Zero-B unmerged LoRA matches base bit-identically and never pollutes base HF export."""
+    cfg = Hy41FlashConfig.from_hf_dict(_make_vl_config(layout="F4"))
+    base_model = Hy41FlashModel(cfg).float()
+    lora_model = Hy41FlashModel(cfg).float()
+    weights = _deterministic_state_dict(base_model, seed=77)
+    load_hf_weights(base_model, weights, cfg)
+    load_hf_weights(lora_model, weights, cfg)
+
+    targets = (
+        "model.layers.0.self_attn.q_a_proj",
+        "model.layers.0.self_attn.linear_gate",
+        "model.layers.1.mlp.routed_expert_down_proj",
+        "model.layers.1.mlp.experts.0.gate_proj",
+    )
+    lora_model.attach_unmerged_lora(targets, rank=4, alpha=8.0, dtype=torch.float32)
+    lora_model.freeze_base_and_engram()
+
+    toks = torch.tensor([[1, 7, 15, 23, 31, 42]], dtype=torch.int64)
+    base_model.eval()
+    lora_model.eval()
+    with torch.no_grad():
+        logits_base = base_model(toks)["logits"]
+        logits_zero_b = lora_model(toks)["logits"]
+        assert torch.equal(logits_base, logits_zero_b)
+
+        # Base HF export remains bit-identical and excludes LoRA / .base. wrappers.
+        exported_with_lora = dict(export_hf_weights([lora_model], cfg, cpu=True))
+        assert set(exported_with_lora.keys()) == set(weights.keys())
+        for k, v in exported_with_lora.items():
+            assert torch.equal(v, weights[k]), f"base export drifted on {k}"
+
+        # Nonzero LoRA B perturbs logits while keeping base parameters untouched.
+        lora_model._attached_lora_targets[targets[0]].lora_b.fill_(0.05)
+        logits_nonzero = lora_model(toks)["logits"]
+        assert float((logits_nonzero - logits_base).abs().max().item()) > 0.0
+
+        # Packed THD sequences stay isolated across sequence boundaries (incl. Engram n-grams).
+        s0 = torch.tensor([[7, 19, 31, 43, 10, 20]], dtype=torch.int64)
+        s1 = torch.tensor([[11, 23, 37, 53, 67, 12, 22]], dtype=torch.int64)
+        l0 = base_model(s0)["logits"][0]
+        l1 = base_model(s1)["logits"][0]
+        packed = torch.cat([s0, s1], dim=1)
+        lp = base_model(packed, seq_lens=torch.tensor([6, 7], dtype=torch.int64))["logits"][0]
+        assert float((l0 - lp[:6]).abs().max().item()) < 1e-5
+        assert float((l1 - lp[6:]).abs().max().item()) < 1e-5
+
+
+@pytest.mark.skipif(not _mlite_available(), reason="requires NVIDIA megatron.lite")
+def test_hy41_opt_in_mlite_registry_and_negative_controls():
+    """Verify opt-in registration leaves deepseek_v4 intact and rejects bad aliases/DS fallback."""
+    from megatron.lite.model import registry
+
+    unregister_hy41_mlite_model()
+    assert not is_hy41_mlite_registered()
+    assert "deepseek_v4" in registry.MODEL_PACKAGES
+    with pytest.raises(ValueError, match="No runtime"):
+        registry.resolve_runtime_model_name(HY41_MLITE_MODEL_NAME, HY41_MLITE_IMPL)
+
+    try:
+        register_hy41_mlite_model()
+        assert is_hy41_mlite_registered()
+        assert resolve_hy41_runtime_key(HY41_MLITE_MODEL_NAME, HY41_MLITE_IMPL) == "hy41_flash"
+        assert registry.resolve_model_type_from_hf({"model_type": "hy_v4_flash"}) == "hy41_flash"
+        # Existing DeepSeek-V4 entry stays completely untouched.
+        assert registry.resolve_runtime_model_name("deepseek_v4", "lite") == "deepseek_v4"
+
+        # Negative controls: unknown alias & DeepSeek fallback rejected fail-closed.
+        with pytest.raises(Hy41ModelProtocolError, match="DeepSeek fallback"):
+            resolve_hy41_runtime_key("deepseek_v4", "lite")
+        with pytest.raises(Hy41ModelProtocolError, match="Unsupported Hy4.1-flash"):
+            resolve_hy41_runtime_key("hy41_flash", "vllm")
+        with pytest.raises(Hy41ModelProtocolError, match="Unsupported Hy4.1-flash"):
+            resolve_hy41_runtime_key("hy4_unknown", "lite")
+    finally:
+        unregister_hy41_mlite_model()
+
+
+@pytest.mark.skipif(
+    not (_mlite_available() and torch.cuda.is_available()),
+    reason="requires NVIDIA megatron.lite and CUDA GPU",
+)
+@pytest.mark.parametrize("layout", ["F4", "F12"])
+def test_hy41_real_mlite_runtime_f4_f12_fwd_bwd_and_unmerged_lora(tmp_path: Path, layout: str):
+    """Run reduced F4/F12 Hy4.1-flash fwd+bwd in real MegatronLiteRuntime on GPU."""
+    import torch.distributed as dist
+    from megatron.lite.runtime import create_runtime
+    from megatron.lite.runtime.backends.mlite.config import MegatronLiteConfig
+    from megatron.lite.runtime.contracts import (
+        LossContext,
+        OptimizerConfig,
+        PackedBatch,
+        ParallelConfig,
+        RuntimeConfig,
+    )
+
+    ckpt_dir = tmp_path / f"hy41_{layout.lower()}"
+    _write_reduced_checkpoint(ckpt_dir, layout=layout, vl=True)
+
+    register_hy41_mlite_model()
+    started_pg = False
+    try:
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="nccl",
+                init_method=f"tcp://127.0.0.1:{_free_port()}",
+                world_size=1,
+                rank=0,
+            )
+            started_pg = True
+
+        lora_targets = (
+            "model.layers.0.self_attn.q_a_proj",
+            "model.layers.0.self_attn.linear_gate",
+            "model.layers.1.mlp.routed_expert_down_proj",
+            "model.layers.1.mlp.routed_expert_up_proj",
+            "model.layers.1.mlp.experts.0.gate_proj",
+        )
+        rt_cfg = MegatronLiteConfig(
+            model_name=HY41_MLITE_MODEL_NAME,
+            impl=HY41_MLITE_IMPL,
+            hf_path=str(ckpt_dir),
+            parallel=ParallelConfig(tp=1, ep=1, pp=1, cp=1),
+            optimizer=OptimizerConfig(lr=1e-2, weight_decay=0.0),
+            load_hf_weights=True,
+            impl_cfg={
+                "optimizer": "adamw",
+                "lora_targets": lora_targets,
+                "lora_rank": 4,
+                "lora_alpha": 8.0,
+                "freeze_base_and_engram": True,
+                "dtype": "bfloat16",
+            },
+        )
+        runtime = create_runtime(
+            RuntimeConfig(backend="mlite", hf_path=str(ckpt_dir), backend_cfg=rt_cfg)
+        )
+        handle = runtime.build_model()
+        model = handle._model
+        assert isinstance(model, Hy41FlashModel)
+
+        # Verify base & Engram are strictly frozen while only LoRA A/B require grad.
+        trainable = [n for n, p in model.named_parameters() if p.requires_grad]
+        assert len(trainable) == 2 * len(lora_targets)
+        assert all("lora_a" in n or "lora_b" in n for n in trainable)
+
+        # Snapshot base embedding & Engram weights before step.
+        base_embed_before = model.model.embed_tokens.weight.detach().clone()
+        engram_before = model.model.layers[1].engram_layer.value_proj.weight.detach().clone()
+        lora_b_before = model._attached_lora_targets[lora_targets[0]].lora_b.detach().clone()
+
+        # Run real MegatronLiteRuntime forward_backward on packed THD batch (2 sequences).
+        dev = torch.device("cuda:0")
+        toks = torch.randint(1, 500, (18,), device=dev, dtype=torch.int64)
+        mask = torch.ones((18,), device=dev, dtype=torch.float32)
+        mask[:3] = 0.0
+        batch = PackedBatch(
+            input_ids=toks,
+            labels=toks.clone(),
+            loss_mask=mask,
+            seq_lens=torch.tensor([10, 8], device=dev, dtype=torch.int64),
+        )
+        lctx = LossContext(temperature=1.0, calculate_entropy=True, return_log_probs=True)
+
+        def loss_fn(raw_out, runtime_batch, loss_context):
+            del runtime_batch, loss_context
+            loss = raw_out["loss"]
+            return loss, {"loss": float(loss.detach().item())}
+
+        with runtime.train_mode(handle):
+            runtime.zero_grad(handle)
+            res = runtime.forward_backward(handle, [(batch, lctx)], loss_fn=loss_fn)
+            assert torch.isfinite(torch.as_tensor(res.model_output.loss)).all()
+            runtime.optimizer_step(handle)
+
+        # Frozen base & Engram stay byte-identical; LoRA B moved from zero!
+        assert torch.equal(model.model.embed_tokens.weight.detach(), base_embed_before)
+        assert torch.equal(
+            model.model.layers[1].engram_layer.value_proj.weight.detach(), engram_before
+        )
+        lora_b_after = model._attached_lora_targets[lora_targets[0]].lora_b.detach()
+        assert float((lora_b_after - lora_b_before).abs().max().item()) > 0.0
+
+        # Exported unmerged LoRA tensors match PEFT canonical naming.
+        adapter_out = model.export_unmerged_lora_tensors(cpu=True)
+        assert len(adapter_out) == 2 * len(lora_targets)
+        assert f"base_model.model.{lora_targets[0]}.lora_B.weight" in adapter_out
+    finally:
+        unregister_hy41_mlite_model()
+        if started_pg and dist.is_initialized():
+            dist.destroy_process_group()
