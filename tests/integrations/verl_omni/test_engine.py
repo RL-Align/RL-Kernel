@@ -20,8 +20,13 @@ import torch
 import verl_omni
 from hydra import compose, initialize_config_dir
 from torch import nn
-from verl.utils import tensordict_utils as tu
-from verl.utils.config import omega_conf_to_dataclass
+
+try:
+    from verl.utils.misc.config import omega_conf_to_dataclass
+    from verl.utils.tensor import tensordict_utils as tu
+except ImportError:
+    from verl.utils import tensordict_utils as tu
+    from verl.utils.config import omega_conf_to_dataclass
 from verl.workers.config import FSDPOptimizerConfig
 from verl.workers.config.engine import FSDPEngineConfig
 from verl.workers.engine.base import EngineRegistry
@@ -253,7 +258,10 @@ def _train(engine, data):
 
 
 def test_the_recipes_config_selects_the_engine(monkeypatch):
-    from verl.utils.import_utils import import_external_libs
+    try:
+        from verl.utils.misc.import_utils import import_external_libs
+    except ImportError:
+        from verl.utils.import_utils import import_external_libs
 
     import_external_libs("rl_engine.integrations.verl_omni.engine.h3_engine")
     monkeypatch.setenv("VERL_ENGINE_DEVICE", "cuda")

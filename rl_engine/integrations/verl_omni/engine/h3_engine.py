@@ -41,8 +41,13 @@ import torch.distributed as dist
 from diffusers import MiniMaxH3Transformer3DModel
 from tensordict import TensorDict
 from torch.utils._pytree import tree_map_only
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_id, get_device_name
+
+try:  # verl since eb5e6920
+    from verl.utils.distributed.device import get_device_id, get_device_name
+    from verl.utils.tensor import tensordict_utils as tu
+except ImportError:
+    from verl.utils import tensordict_utils as tu
+    from verl.utils.device import get_device_id, get_device_name
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
 from verl.workers.engine.utils import prepare_micro_batches
 from verl_omni.pipelines.minimax_h3_flow_grpo.common import split_joint_latents
@@ -163,7 +168,10 @@ class RLKernelH3Engine(BaseEngine):
 
     def initialize(self):
         """Grid, weight-sharded frozen base, LoRA, ``H3GridActor``, AdamW and the transition."""
-        from verl.utils.torch_functional import get_constant_schedule_with_warmup
+        try:
+            from verl.utils.tensor.torch_functional import get_constant_schedule_with_warmup
+        except ImportError:
+            from verl.utils.torch_functional import get_constant_schedule_with_warmup
 
         from rl_engine.integrations.engines.train import h3_grid_actor as ga
         from rl_engine.validation.models import h3_lora, h3_sharded_load, h3_tp
