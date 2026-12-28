@@ -549,3 +549,57 @@ class TestAscendDetGemmFP32Accum:
         assert isinstance(DetGemmAscendOp(), DetGemmAscendOp)
         assert isinstance(DetGemmAscendFP32AccumOp(), DetGemmAscendFP32AccumOp)
         assert bf16_res.descriptor.backend_id != fp32_res.descriptor.backend_id
+
+
+@requires_ascend
+def test_det_gemm_dispatch_rejects_unknown_mode(monkeypatch):
+    # Also detects a stale extension that silently ignores the selector.
+    from rl_engine.backends.ascend.gemm.det_gemm import _C_npu
+
+    monkeypatch.setenv("RL_KERNEL_ASCEND_DETGEMM", "unknown")
+    with pytest.raises(RuntimeError, match="RL_KERNEL_ASCEND_DETGEMM"):
+        _C_npu.det_gemm_ascend_fwd(_rand(1, 32), _rand(32, 128))
+
+
+@requires_ascend
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (1, 32, 6272),  # 49 tiles, group 0 reuses slot 0 across tile boundaries
+        (1, 32, 3201),  # 26 tiles, one leaf per tile, last AIV has no valid columns
+        (17, 65, 1665),  # odd leaf count across a ring wrap, M and N tails
+        (33, 280, 193),  # token-length reduction and two partial column halves
+        (3, 33, 65537),  # physical KN pitch exceeds uint16
+    ],
+)
+def test_det_gemm_leaf_layout_and_ring_reuse(shape):
+    from rl_engine.backends.ascend.gemm.det_gemm import _C_npu
+
+    m, k, n = shape
+    # Small integer products are exact in FP32 for each leaf. This isolates
+    # fractal layout, slot reuse and node rounding from MMAD summation order.
+    rng = torch.Generator().manual_seed(2026)
+    a = torch.randint(-7, 8, (m, k), generator=rng).bfloat16()
+    b = torch.randint(-7, 8, (k, n), generator=rng).bfloat16()
+    expected = _k_tree_gemm(a, b)
+    x, w = a.to("npu"), b.to("npu")
+    plain = _C_npu.det_gemm_ascend_fwd(x, w)
+    assert torch.equal(plain.cpu(), expected)
+    assert torch.equal(_C_npu.det_gemm_ascend_fwd_rhs_transposed(x, w.t().contiguous()), plain)
+    assert torch.equal(_C_npu.det_gemm_ascend_fwd_fp32(x, w), plain.float())
+    dw = _C_npu.det_gemm_ascend_db_transposed(x.t().contiguous(), w)
+    assert dw.is_contiguous()
+    assert torch.equal(dw.cpu(), expected.t())
+
+
+@requires_ascend
+def test_det_gemm_decode_matches_prefill_tail_and_full_tile():
+    op = _get_op()
+    a, weight = _rand(33, 4096, seed=113), _rand(257, 4096, seed=114)
+    a[16] = a[0]
+    a[32] = a[0]
+    single = op.linear(a[:1], weight)
+    for _ in range(3):
+        full = op.linear(a, weight)
+        for row in (0, 16, 32):
+            assert torch.equal(full[row], single[0])
