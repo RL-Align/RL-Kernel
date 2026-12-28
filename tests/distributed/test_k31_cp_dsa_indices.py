@@ -138,3 +138,22 @@ def test_cp_kda_state_handoff_bit_exact_and_associative(cp_world, dv):
         g2_inits, g2_final = cp_kda_state_handoff(decay, delta, init, use_cuda_kernel=True)
         assert torch.equal(g2_inits.view(torch.int32), got_inits.view(torch.int32))
         assert torch.equal(g2_final.view(torch.int32), got_final.view(torch.int32))
+
+
+@requires_cuda
+def test_signed_zero_ties():
+    scores = torch.tensor([[0.0, -0.0]], device="cuda")
+    ids = torch.tensor([[1, 0]], device="cuda")
+    values, indices = cp_exact_topk_merge(scores, ids, 2, use_cuda_kernel=True)
+    assert indices.tolist() == [[0, 1]]
+    assert values.view(torch.int32).tolist() == [[0, 0]]
+
+
+@requires_cuda
+def test_large_generic_handoff():
+    decay = torch.ones(2, 8, 64, 128, device="cuda")
+    delta = torch.ones(2, 8, 64, 128, 3, device="cuda")
+    initial = torch.zeros_like(delta[0])
+    _, final = cp_kda_state_handoff(decay, delta, initial, use_cuda_kernel=True)
+    _, ref = cp_kda_state_handoff_ref(decay, delta, initial)
+    assert torch.equal(final, ref)

@@ -15,9 +15,16 @@ rollout batches using a separately copied adapter. It also records a native
 projection for each policy. This is a local tensor copy and projected-token
 loss, scoped to one operator.
 
-    python -m tools.validation.kimi_k31_h100_consistency reports/kimi-k31-h100/consistency-new
+    python -m tools.validation.kimi_k31_h100_consistency artifacts/kimi-k31-h100/consistency-new
 
 The [summary table](../../reports/kimi-k31-h100/consistency/summary-table.md),
 the [per-update table](../../reports/kimi-k31-h100/consistency/steps-table.md)
 and the [consistency figure](../../reports/kimi-k31-h100/consistency/h100.png)
 were recorded on an NVIDIA H100 80 GB. Raw token captures are not committed.
+
+
+This follow-up only hardens the token/update evidence validator and the
+single-device probe. It does **not** add a second checked-in copy of the
+H100 figure or raw captures. The existing summary tables and chart linked
+above were already integrated with #1062. Missing `after_digest` is rejected
+and written to the failure report rather than raising an uncaught KeyError.

@@ -618,8 +618,10 @@ __global__ void __launch_bounds__(32)
 
 namespace {
 
-void check_cuda(const torch::Tensor& t, const char* name) {
+void check_cuda(const torch::Tensor& t, const char* name, const torch::Device& device) {
   TORCH_CHECK(t.is_cuda(), "attn_res: ", name, " must be a CUDA tensor");
+  TORCH_CHECK(t.device() == device, "attn_res: ", name, " must be on ", device, ", got ",
+              t.device());
   TORCH_CHECK(t.is_contiguous(), "attn_res: ", name, " must be contiguous");
 }
 
@@ -629,9 +631,10 @@ struct Shape {
 
 Shape check_inputs(const torch::Tensor& prefix, const torch::Tensor& block,
                    const torch::Tensor& sw) {
-  check_cuda(prefix, "prefix_sum");
-  check_cuda(block, "block_residual");
-  check_cuda(sw, "score weight");
+  const torch::Device device = prefix.device();
+  check_cuda(prefix, "prefix_sum", device);
+  check_cuda(block, "block_residual", device);
+  check_cuda(sw, "score weight", device);
   const auto st = prefix.scalar_type();
   TORCH_CHECK(st == torch::kBFloat16 || st == torch::kFloat16 || st == torch::kFloat32,
               "attn_res: prefix_sum must be bf16/fp16/fp32");
@@ -745,8 +748,8 @@ void attn_res_fwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor 
   const at::cuda::CUDAGuard guard(prefix.device());
   const Shape s = check_inputs(prefix, block, sw);
   TORCH_CHECK(std::isfinite(eps) && eps >= 0.0, "attn_res: eps must be finite and >= 0");
-  check_cuda(out, "out");
-  check_cuda(stats, "stats");
+  check_cuda(out, "out", prefix.device());
+  check_cuda(stats, "stats", prefix.device());
   TORCH_CHECK(out.scalar_type() == prefix.scalar_type() && out.sizes() == prefix.sizes(),
               "attn_res: out must match prefix_sum");
   TORCH_CHECK(stats.scalar_type() == torch::kFloat32 && stats.numel() == 3 * s.tokens * (s.k + 1),
@@ -801,10 +804,10 @@ void attn_res_bwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor 
                        torch::Tensor d_block, std::optional<torch::Tensor> dsw_rows) {
   const at::cuda::CUDAGuard guard(prefix.device());
   const Shape s = check_inputs(prefix, block, sw);
-  check_cuda(dout, "dout");
-  check_cuda(stats, "stats");
-  check_cuda(d_prefix, "d_prefix");
-  check_cuda(d_block, "d_block");
+  check_cuda(dout, "dout", prefix.device());
+  check_cuda(stats, "stats", prefix.device());
+  check_cuda(d_prefix, "d_prefix", prefix.device());
+  check_cuda(d_block, "d_block", prefix.device());
   TORCH_CHECK(dout.scalar_type() == prefix.scalar_type() && dout.sizes() == prefix.sizes(),
               "attn_res: dout must match prefix_sum");
   TORCH_CHECK(stats.scalar_type() == torch::kFloat32 && stats.numel() == 3 * s.tokens * (s.k + 1),
@@ -815,7 +818,7 @@ void attn_res_bwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor 
               "attn_res: d_block must match block_residual");
   float* dswp = nullptr;
   if (dsw_rows.has_value()) {
-    check_cuda(*dsw_rows, "dsw_rows");
+    check_cuda(*dsw_rows, "dsw_rows", prefix.device());
     TORCH_CHECK(dsw_rows->scalar_type() == torch::kFloat32 && dsw_rows->dim() == 2 &&
                     dsw_rows->size(0) == s.tokens && dsw_rows->size(1) == s.H,
                 "attn_res: dsw_rows must be FP32 [T, H]");
@@ -871,7 +874,7 @@ void attn_res_bwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor 
 // reduce_rows_fp32); returns FP32 [H].
 torch::Tensor attn_res_reduce_rows_cuda(torch::Tensor rows) {
   const at::cuda::CUDAGuard guard(rows.device());
-  check_cuda(rows, "rows");
+  check_cuda(rows, "rows", rows.device());
   TORCH_CHECK(rows.scalar_type() == torch::kFloat32 && rows.dim() == 2,
               "attn_res: rows must be FP32 [T, H]");
   const int64_t T = rows.size(0), H = rows.size(1);
