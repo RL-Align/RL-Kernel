@@ -26,7 +26,7 @@ LoRA through the same patch, so both run the same refiner forward.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from types import MethodType
 
@@ -89,6 +89,27 @@ def shard_block_lora(lora: dict, tp: int, tp_rank: int) -> dict[str, dict[str, t
     """This TP rank's tensors of a full block LoRA (``A`` / ``B`` or ``B.hidden`` / ``B.gate``)."""
 
     return {t: pl.shard_lora(t, p["A"], p["B"], tp, tp_rank) for t, p in lora.items()}
+
+
+def lora_tensors(
+    blocks: Iterable[dict[str, dict[str, torch.Tensor]]], first: int = 0
+) -> Iterator[tuple[int, str, str, torch.Tensor]]:
+    """``(index, target, part, tensor)`` of every tensor of ``blocks`` (one ``{target: {part:
+    tensor}}`` per block, counted from ``first``), block by block in the order of its dicts: the
+    order of the digests and of the byte buffer a pipeline's export sends."""
+
+    for index, by_target in enumerate(blocks, first):
+        for target, parts in by_target.items():
+            for part, t in parts.items():
+                yield index, target, part, t
+
+
+def named_lora_tensors(
+    blocks: Iterable[dict[str, dict[str, torch.Tensor]]], first: int = 0, prefix: str = ""
+) -> dict[str, torch.Tensor]:
+    """``lora_tensors`` under their ``lora_digests`` names, ``<prefix><index>.<target>.<part>``."""
+
+    return {f"{prefix}{i}.{g}.{p}": t for i, g, p, t in lora_tensors(blocks, first)}
 
 
 def leaf_names(target: str) -> list[str]:

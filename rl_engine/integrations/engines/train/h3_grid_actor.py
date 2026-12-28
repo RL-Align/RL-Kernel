@@ -696,12 +696,7 @@ class H3GridActor:
         digests = self.digests()
         if cut is not None:  # the cut tensors' digests; the refiner's are the held ones
             digests = {k: v for k, v in digests.items() if k.startswith("refiner.")}
-            named = {
-                f"{index}.{target}.{part}": t
-                for index, by_target in enumerate(shards)
-                for target, parts in by_target.items()
-                for part, t in parts.items()
-            }
+            named = h3_lora.named_lora_tensors(shards)
             digests.update(zip(named, tensor_digests(list(named.values()))))
         tp, tp_rank = (self.grid.tp, self.grid.tp_rank) if cut is None else cut
         state: dict[str, Any] = {
@@ -732,15 +727,8 @@ class H3GridActor:
             )
         if "scale" in state and state["scale"] != self.scale:
             raise ValueError(f"the saved LoRA has scale {state['scale']}, this actor {self.scale}")
-        sources: dict[str, torch.Tensor] = {}
-        for index, parts_by_target in enumerate(state["shards"], state.get("first_block", 0)):
-            for target, parts in parts_by_target.items():
-                for part, t in parts.items():
-                    sources[f"{index}.{target}.{part}"] = t
-        for index, parts_by_target in enumerate(state.get("refiner", [])):
-            for target, parts in parts_by_target.items():
-                for part, t in parts.items():
-                    sources[f"refiner.{index}.{target}.{part}"] = t
+        sources = h3_lora.named_lora_tensors(state["shards"], state.get("first_block", 0))
+        sources.update(h3_lora.named_lora_tensors(state.get("refiner", []), prefix="refiner."))
         for name, p in zip(self.names, self._params):
             src = sources[name]
             if src.shape != p.shape or src.dtype != p.dtype:
@@ -833,12 +821,7 @@ class H3GridActor:
 
         assert self.pipeline is not None
         layout = self.pipeline
-        flat = [
-            (index, target, part, t)
-            for index, by_target in enumerate(state["shards"])
-            for target, parts in by_target.items()
-            for part, t in parts.items()
-        ]
+        flat = list(h3_lora.lora_tensors(state["shards"]))
         head = {k: v for k, v in state.items() if k not in ("shards", "refiner")}
         head["blocks"] = len(state["shards"])
         head["tensors"] = [(i, g, p, tuple(t.shape), t.dtype) for i, g, p, t in flat]
@@ -892,13 +875,11 @@ class H3GridActor:
                 )
             if s and "refiner" in state:
                 raise ValueError(f"stage {s} holds a refiner LoRA")
-            for index, by_target in enumerate(state["shards"], state["first_block"]):
-                for target, parts in by_target.items():
-                    for part, t in parts.items():
-                        name = f"{index}.{target}.{part}"
-                        digests[name] = tensor_digest(t)
-                        if digests[name] != state["digests"].get(name):
-                            raise ValueError(f"{name} arrived changed from stage {s}")
+            sent = h3_lora.named_lora_tensors(state["shards"], state["first_block"])
+            for name, t in sent.items():
+                digests[name] = tensor_digest(t)
+                if digests[name] != state["digests"].get(name):
+                    raise ValueError(f"{name} arrived changed from stage {s}")
             for name, value in state["digests"].items():
                 if name.startswith("refiner."):
                     digests[name] = value
