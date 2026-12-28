@@ -11,12 +11,16 @@ def run(root):
     import torch
     import triton
 
-    from rl_engine.backends.shared.triton.logprob.linear_logp import triton_deterministic_linear_logp
+    from rl_engine.backends.shared.triton.logprob.linear_logp import (
+        triton_deterministic_linear_logp,
+    )
     from rl_engine.reference.logprob.linear_logp import NativeLinearLogpOp
     from tools.validation.kimi_k31_multiupdate import check_run, compare_tokens
 
+    if torch.version.hip or torch.cuda.device_count() != 1:
+        raise RuntimeError("Expose exactly one H100 to this probe")
     gpu = torch.cuda.get_device_name()
-    if torch.version.hip or torch.cuda.device_count() != 1 or "H100" not in gpu:
+    if "H100" not in gpu:
         raise RuntimeError("Expose exactly one H100 to this probe")
     torch.manual_seed(924)
     tokens, hidden, vocab, rank = 16, 128, 4096, 8
@@ -35,9 +39,17 @@ def run(root):
     def rows(values, source, policy, backend):
         bits = values.detach().contiguous().view(torch.int32).tolist()
         return [
-            dict(source=source, sample_id="projection", position=i, token_id=token,
-                 policy_digest=policy, backend_id=backend, fallback=False,
-                 independent_recompute=source == "trainer", logp_bits=f"{bit & 0xffffffff:08x}")
+            dict(
+                source=source,
+                sample_id="projection",
+                position=i,
+                token_id=token,
+                policy_digest=policy,
+                backend_id=backend,
+                fallback=False,
+                independent_recompute=source == "trainer",
+                logp_bits=f"{bit & 0xffffffff:08x}",
+            )
             for i, (token, bit) in enumerate(zip(targets.tolist(), bits))
         ]
 
@@ -51,10 +63,15 @@ def run(root):
         train_rows = rows(train, "trainer", policy, backend)
         with torch.no_grad():
             rollout_weight = (base + rollout_adapter @ a).to(torch.bfloat16)
-            rollout = torch.cat([
-                triton_deterministic_linear_logp(x[part].bfloat16(), rollout_weight, targets[part])[0]
-                for part in order.split(5)
-            ])[order]
+            chunks = list(order.split(5))
+            rollout = torch.cat(
+                [
+                    triton_deterministic_linear_logp(
+                        x[part].bfloat16(), rollout_weight, targets[part]
+                    )[0]
+                    for part in chunks
+                ]
+            )[torch.argsort(order)]
             native = NativeLinearLogpOp()(x.bfloat16(), train_weight, targets)
         captures = {
             "trainer": train_rows,
@@ -75,8 +92,11 @@ def run(root):
             optimizer.step()
             rollout_adapter.copy_(adapter.detach())
             record["update"] = dict(
-                grad_norm=grad, before_digest=policy, after_digest=digest(adapter),
-                rollout_ack_digest=digest(rollout_adapter), base_before_digest=base_before,
+                grad_norm=grad,
+                before_digest=policy,
+                after_digest=digest(adapter),
+                rollout_ack_digest=digest(rollout_adapter),
+                base_before_digest=base_before,
                 base_after_digest=digest(base),
             )
         rollouts.append(record)
@@ -84,14 +104,22 @@ def run(root):
     (root / "steps.json").write_text(json.dumps(manifest, indent=2) + "\n")
     report = {
         "scope": "projection-only CUDA SGD and local tensor copy; no model or RL loop",
-        "gpu": gpu, "torch": torch.__version__, "cuda": torch.version.cuda,
-        "triton": triton.__version__, "seed": 924, "dtype": "bfloat16",
-        "base_revision": subprocess.check_output(
-            ["git", "merge-base", "HEAD", "origin/test-kimi-k31"], text=True
-        ).strip(),
-        "shape": [tokens, hidden, vocab], "rank": rank, "train_rows": tokens,
-        "rollout_rows_per_call": [5, 5, 5, 1],
-        "strict": check_run(root, manifest, 3), "native_vs_strict": cross_backend,
+        "gpu": gpu,
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "triton": triton.__version__,
+        "seed": 924,
+        "dtype": "bfloat16",
+        "base_revision": subprocess.run(
+            ["git", "merge-base", "HEAD", "origin/test-kimi-k31"],
+            text=True, capture_output=True, check=False,
+        ).stdout.strip() or None,
+        "shape": [tokens, hidden, vocab],
+        "rank": rank,
+        "train_rows": tokens,
+        "rollout_rows_per_call": [len(part) for part in chunks],
+        "strict": check_run(root, manifest, 3),
+        "native_vs_strict": cross_backend,
     }
     return report
 
@@ -106,14 +134,28 @@ def plot(report, path):
     strict = report["strict"]["rollouts"]
     native = report["native_vs_strict"]
     for ax, key, title in zip(
-        axes, ("mismatched_tokens", "mean_abs_diff", "max_abs_diff"),
-        ("Bitwise mismatched tokens", "Mean absolute log-prob difference",
-         "Max absolute log-prob difference"),
+        axes,
+        ("mismatched_tokens", "mean_abs_diff", "max_abs_diff"),
+        (
+            "Bitwise mismatched tokens",
+            "Mean absolute log-prob difference",
+            "Max absolute log-prob difference",
+        ),
     ):
-        ax.plot(range(len(strict)), [row[key] for row in strict], "o-", color="#16847c",
-                label="Strict vs strict")
-        ax.plot(range(len(native)), [row[key] for row in native], "s--", color="#526b80",
-                label="Native vs strict")
+        ax.plot(
+            range(len(strict)),
+            [row[key] for row in strict],
+            "o-",
+            color="#16847c",
+            label="Strict vs strict",
+        )
+        ax.plot(
+            range(len(native)),
+            [row[key] for row in native],
+            "s--",
+            color="#526b80",
+            label="Native vs strict",
+        )
         ax.set_title(title, loc="left", fontsize=10)
         ax.set_xticks(range(len(strict)))
         ax.set_xlabel("Projection step")

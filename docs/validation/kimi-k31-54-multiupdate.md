@@ -17,6 +17,14 @@ loss, scoped to one operator.
 
     python -m tools.validation.kimi_k31_h100_consistency reports/kimi-k31-h100/consistency-new
 
-[Raw captures and update digests](../../reports/kimi-k31-h100/consistency)
+The [summary table](../../reports/kimi-k31-h100/consistency/summary-table.md),
+the [per-update table](../../reports/kimi-k31-h100/consistency/steps-table.md)
 and the [consistency figure](../../reports/kimi-k31-h100/consistency/h100.png)
-were recorded on an NVIDIA H100 80 GB.
+were recorded on an NVIDIA H100 80 GB. Single-H100 raw captures are archived under reports/experiments/kimi-k31-h100/consistency. These are local projection probes, not full-model RL evidence.
+
+
+The CLI writes an explicit failed result for malformed evidence, instead of
+silently dropping the requested output report. The single-device probe records
+the actual batch partition sizes and uses the inverse permutation when
+reassembling token rows. The archived captures and chart are unchanged; only
+their repository location follows the contributor guide.

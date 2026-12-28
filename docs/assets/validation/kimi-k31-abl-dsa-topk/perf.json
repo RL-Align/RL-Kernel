@@ -1,0 +1,283 @@
+{
+ "logits": {
+  "Q=1 H=4096": {
+   "prefill (contiguous K)": 0.04303999990224838,
+   "decode (paged cache)": 0.009983999654650688
+  },
+  "Q=64 H=4096": {
+   "prefill (contiguous K)": 0.04335999861359596,
+   "decode (paged cache)": 0.018719999119639397
+  },
+  "Q=4096 H=4096": {
+   "prefill (contiguous K)": 0.526991993188858,
+   "decode (paged cache)": 0.5076639950275421
+  },
+  "Q=1 H=16384": {
+   "prefill (contiguous K)": 0.1531199961900711,
+   "decode (paged cache)": 0.010688000358641148
+  },
+  "Q=64 H=16384": {
+   "prefill (contiguous K)": 0.1542080044746399,
+   "decode (paged cache)": 0.04214400053024292
+  },
+  "Q=4096 H=16384": {
+   "prefill (contiguous K)": 2.0795199871063232,
+   "decode (paged cache)": 1.9597760438919067
+  },
+  "Q=1 H=65536": {
+   "prefill (contiguous K)": 0.5934880077838898,
+   "decode (paged cache)": 0.01375999953597784
+  },
+  "Q=64 H=65536": {
+   "prefill (contiguous K)": 0.5997120141983032,
+   "decode (paged cache)": 0.13433599472045898
+  },
+  "Q=4096 H=65536": {
+   "prefill (contiguous K)": 8.283952236175537,
+   "decode (paged cache)": 7.808544158935547
+  }
+ },
+ "topk": {
+  "Q=1 H=4096": {
+   "stable_topk": 0.023360000923275948,
+   "torch.topk": 0.04479999840259552
+  },
+  "Q=64 H=4096": {
+   "stable_topk": 0.024671999737620354,
+   "torch.topk": 0.05619199946522713
+  },
+  "Q=4096 H=4096": {
+   "stable_topk": 0.5621439814567566,
+   "torch.topk": 0.8875839710235596
+  },
+  "Q=1 H=16384": {
+   "stable_topk": 0.03721600025892258,
+   "torch.topk": 0.09036800265312195
+  },
+  "Q=64 H=16384": {
+   "stable_topk": 0.03891199827194214,
+   "torch.topk": 0.10680000111460686
+  },
+  "Q=4096 H=16384": {
+   "stable_topk": 0.9532480239868164,
+   "torch.topk": 2.0552639961242676
+  },
+  "Q=1 H=65536": {
+   "stable_topk": 0.07091200351715088,
+   "torch.topk": 0.08140800148248672
+  },
+  "Q=64 H=65536": {
+   "stable_topk": 0.07369600236415863,
+   "torch.topk": 0.1802240014076233
+  },
+  "Q=4096 H=65536": {
+   "stable_topk": 2.6410399675369263,
+   "torch.topk": 6.6638078689575195
+  }
+ },
+ "locator": {
+  "R=1024 identical": {
+   "CUDA kernel (32-bit keys)": 0.025760000571608543,
+   "CUDA kernel (max_key, 17 bits)": 0.025472000241279602,
+   "torch reference": 0.6521919965744019,
+   "byte_equal_to_torch": true
+  },
+  "R=1024 order-only (every row)": {
+   "CUDA kernel (32-bit keys)": 0.23180800676345825,
+   "CUDA kernel (max_key, 17 bits)": 0.03388800099492073,
+   "torch reference": 0.6530879735946655,
+   "byte_equal_to_torch": true
+  },
+  "R=1024 set differs (every row)": {
+   "CUDA kernel (32-bit keys)": 0.23164799809455872,
+   "CUDA kernel (max_key, 17 bits)": 0.03359999880194664,
+   "torch reference": 0.6544319987297058,
+   "byte_equal_to_torch": true
+  },
+  "R=8192 identical": {
+   "CUDA kernel (32-bit keys)": 0.07711999863386154,
+   "CUDA kernel (max_key, 17 bits)": 0.07516799867153168,
+   "torch reference": 4.185120105743408,
+   "byte_equal_to_torch": true
+  },
+  "R=8192 order-only (every row)": {
+   "CUDA kernel (32-bit keys)": 1.6035840511322021,
+   "CUDA kernel (max_key, 17 bits)": 0.12534399330615997,
+   "torch reference": 4.179264068603516,
+   "byte_equal_to_torch": true
+  },
+  "R=8192 set differs (every row)": {
+   "CUDA kernel (32-bit keys)": 1.6057920455932617,
+   "CUDA kernel (max_key, 17 bits)": 0.1260800063610077,
+   "torch reference": 4.178336143493652,
+   "byte_equal_to_torch": true
+  },
+  "R=32768 identical": {
+   "CUDA kernel (32-bit keys)": 0.2205439954996109,
+   "CUDA kernel (max_key, 17 bits)": 0.20716799795627594,
+   "torch reference": 15.9551362991333,
+   "byte_equal_to_torch": true
+  },
+  "R=32768 order-only (every row)": {
+   "CUDA kernel (32-bit keys)": 6.310496091842651,
+   "CUDA kernel (max_key, 17 bits)": 0.43004798889160156,
+   "torch reference": 15.958367824554443,
+   "byte_equal_to_torch": true
+  },
+  "R=32768 set differs (every row)": {
+   "CUDA kernel (32-bit keys)": 6.305039882659912,
+   "CUDA kernel (max_key, 17 bits)": 0.432096004486084,
+   "torch reference": 15.958751678466797,
+   "byte_equal_to_torch": true
+  }
+ },
+ "roofline": {
+  "measured_copy_bw": 3352342268375.652,
+  "rows": [
+   {
+    "label": "indexer logits prefill Q=64 H=16K",
+    "flop_per_byte": 1296.1384425216315,
+    "gflop_per_s": 55703.55845835907,
+    "gb_per_s": 42.97654990464448,
+    "bound": "compute",
+    "pct_of_roof": 18.818769749445632,
+    "pct_of_measured_roof": 18.818769749445632
+   },
+   {
+    "label": "indexer logits decode Q=64 H=16K",
+    "flop_per_byte": 1296.1384425216315,
+    "gflop_per_s": 203823.4264408711,
+    "gb_per_s": 157.25436400476903,
+    "bound": "compute",
+    "pct_of_roof": 68.85926568948348,
+    "pct_of_measured_roof": 68.85926568948348
+   },
+   {
+    "label": "indexer logits prefill Q=4096 H=16K",
+    "flop_per_byte": 1909.5397222854542,
+    "gflop_per_s": 264366.6890901067,
+    "gb_per_s": 138.44524206791385,
+    "bound": "compute",
+    "pct_of_roof": 89.31307063854955,
+    "pct_of_measured_roof": 89.31307063854955
+   },
+   {
+    "label": "indexer logits decode Q=4096 H=16K",
+    "flop_per_byte": 1909.5397222854542,
+    "gflop_per_s": 280519.7132608292,
+    "gb_per_s": 146.90436129031454,
+    "bound": "compute",
+    "pct_of_roof": 94.77017339892879,
+    "pct_of_measured_roof": 94.77017339892879
+   },
+   {
+    "label": "indexer logits prefill Q=4096 H=64K",
+    "flop_per_byte": 1999.6681764004768,
+    "gflop_per_s": 265455.8105669651,
+    "gb_per_s": 132.74993006329757,
+    "bound": "compute",
+    "pct_of_roof": 89.68101708343414,
+    "pct_of_measured_roof": 89.68101708343414
+   },
+   {
+    "label": "indexer logits decode Q=4096 H=64K",
+    "flop_per_byte": 1999.6681764004768,
+    "gflop_per_s": 281617.5731087584,
+    "gb_per_s": 140.8321522702267,
+    "bound": "compute",
+    "pct_of_roof": 95.14107199620217,
+    "pct_of_measured_roof": 95.14107199620217
+   },
+   {
+    "label": "stable_topk Q=64 H=16K",
+    "flop_per_byte": 0.2221981121840078,
+    "gflop_per_s": 26.947369617768654,
+    "gb_per_s": 121.27632117528012,
+    "bound": "memory",
+    "pct_of_roof": 3.0319080293820027,
+    "pct_of_measured_roof": 3.61765928017975
+   },
+   {
+    "label": "torch.topk Q=64 H=16K",
+    "flop_per_byte": 0.2221981121840078,
+    "gflop_per_s": 9.818127238358128,
+    "gb_per_s": 44.18636658005218,
+    "bound": "memory",
+    "pct_of_roof": 1.1046591645013044,
+    "pct_of_measured_roof": 1.318074439978418
+   },
+   {
+    "label": "stable_topk Q=4096 H=16K",
+    "flop_per_byte": 0.2221981121840078,
+    "gflop_per_s": 70.40021307290759,
+    "gb_per_s": 316.83533393212366,
+    "bound": "memory",
+    "pct_of_roof": 7.920883348303092,
+    "pct_of_measured_roof": 9.451163054589992
+   },
+   {
+    "label": "torch.topk Q=4096 H=16K",
+    "flop_per_byte": 0.2221981121840078,
+    "gflop_per_s": 32.65218683660646,
+    "gb_per_s": 146.95078421533287,
+    "bound": "memory",
+    "pct_of_roof": 3.673769605383322,
+    "pct_of_measured_roof": 4.3835256799878195
+   },
+   {
+    "label": "stable_topk Q=1 H=64K",
+    "flop_per_byte": 0.24241706862367945,
+    "gflop_per_s": 0.924187679793159,
+    "gb_per_s": 3.812386995025662,
+    "bound": "memory",
+    "pct_of_roof": 0.09530967487564156,
+    "pct_of_measured_roof": 0.11372308343899865
+   },
+   {
+    "label": "torch.topk Q=1 H=64K",
+    "flop_per_byte": 0.24241706862367945,
+    "gflop_per_s": 0.8050314318807928,
+    "gb_per_s": 3.3208529269467326,
+    "bound": "memory",
+    "pct_of_roof": 0.08302132317366832,
+    "pct_of_measured_roof": 0.09906067641941058
+   },
+   {
+    "label": "locator CUDA (17-bit keys) R=32768 identical",
+    "flop_per_byte": 0.1249085105519344,
+    "gflop_per_s": 323.9345104554408,
+    "gb_per_s": 2593.374214647732,
+    "bound": "memory",
+    "pct_of_roof": 64.8343553661933,
+    "pct_of_measured_roof": 77.36006669463164
+   },
+   {
+    "label": "locator torch R=32768 identical",
+    "flop_per_byte": 0.1249085105519344,
+    "gflop_per_s": 4.206097819649803,
+    "gb_per_s": 33.6734286644223,
+    "bound": "memory",
+    "pct_of_roof": 0.8418357166105576,
+    "pct_of_measured_roof": 1.0044746618530234
+   },
+   {
+    "label": "locator CUDA (17-bit keys) R=32768 set differs (every row)",
+    "flop_per_byte": 0.1249085105519344,
+    "gflop_per_s": 155.310077629198,
+    "gb_per_s": 1243.3906780485008,
+    "bound": "memory",
+    "pct_of_roof": 31.084766951212515,
+    "pct_of_measured_roof": 37.09020674225412
+   },
+   {
+    "label": "locator torch R=32768 set differs (every row)",
+    "flop_per_byte": 0.1249085105519344,
+    "gflop_per_s": 4.205144948182271,
+    "gb_per_s": 33.66580010922361,
+    "bound": "memory",
+    "pct_of_roof": 0.8416450027305903,
+    "pct_of_measured_roof": 1.0042471028931088
+   }
+  ]
+ }
+}
