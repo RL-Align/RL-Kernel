@@ -689,6 +689,21 @@ std::vector<torch::Tensor> k31_lora_unpack_verify_expert_slice(
 std::vector<torch::Tensor> k31_lora_delta_diff_stats(
     torch::Tensor train_out,
     torch::Tensor rollout_out);
+// Kimi-K3.1 CP2/CP4 DSA global index mapping & KDA handoff (RFC #924 item 34)
+std::vector<torch::Tensor> k31_cp_zigzag_index_map(
+    torch::Tensor cu_seqlens,
+    int64_t cp_world,
+    int64_t cp_rank);
+std::vector<torch::Tensor> k31_cp_exact_topk_merge(
+    torch::Tensor cand_scores,
+    torch::Tensor cand_global_ids,
+    int64_t top_k,
+    c10::optional<torch::Tensor> valid_min_id,
+    c10::optional<torch::Tensor> valid_max_id);
+std::vector<torch::Tensor> k31_cp_kda_state_handoff(
+    torch::Tensor chunk_decay,
+    torch::Tensor chunk_state,
+    c10::optional<torch::Tensor> init_state);
 #endif
 
 // Deterministic standard-softmax attention (issue #147)
@@ -1697,6 +1712,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "k31_lora_delta_diff_stats",
         &k31_lora_delta_diff_stats,
         "Vectorized per-row bitwise mismatch, max_abs_diff, and sum_abs_diff CUDA kernel");
+    // Kimi-K3.1 CP2/CP4 DSA global index mapping & KDA handoff (RFC #924 item 34)
+    m.def(
+        "k31_cp_zigzag_index_map",
+        &k31_cp_zigzag_index_map,
+        "Kimi-K3.1 CP zigzag/global-packed varlen index mapping CUDA");
+    m.def(
+        "k31_cp_exact_topk_merge",
+        &k31_cp_exact_topk_merge,
+        "Kimi-K3.1 zero-atomic cross-CP exact top-2048 DSA merge CUDA",
+        py::arg("cand_scores"),
+        py::arg("cand_global_ids"),
+        py::arg("top_k"),
+        py::arg("valid_min_id") = py::none(),
+        py::arg("valid_max_id") = py::none());
+    m.def(
+        "k31_cp_kda_state_handoff",
+        &k31_cp_kda_state_handoff,
+        "Kimi-K3.1 deterministic CP KDA recurrent state partition handoff CUDA",
+        py::arg("chunk_decay"),
+        py::arg("chunk_state"),
+        py::arg("init_state") = py::none());
 #endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
