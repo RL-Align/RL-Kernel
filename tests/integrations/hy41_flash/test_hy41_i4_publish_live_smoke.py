@@ -1,0 +1,529 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Tests for Hy4.1-flash I4 publish, live sync smoke & RL_KERNEL_MODE audit (RFC #1408 row 26)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import socket
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+
+from rl_engine.integrations.hy41_flash.adapter_publish import (
+    AdapterPublishCoordinator,
+    PublishBarrierError,
+    RankAck,
+    compute_adapter_digest,
+    make_adapter_cache_salt,
+)
+from rl_engine.integrations.hy41_flash.live_sync_smoke import (
+    Hy41LiveSmokeError,
+    RolloutSampleRecord,
+    WorkerLedgerEntry,
+    build_three_view_drift_report,
+    pack_fp32_logprobs,
+    run_hy41_live_sync_smoke,
+    verify_rollout_source,
+)
+from rl_engine.integrations.hy41_flash.mode_audit import (
+    Hy41ModeAuditor,
+    ModePropagationError,
+    RLKernelMode,
+    StrictModeFallbackError,
+    propagate_rl_kernel_mode,
+    verify_cross_component_mode_propagation,
+)
+
+_PRIMES = (101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179)
+
+
+def _full_stack_available() -> bool:
+    try:
+        import megatron.lite  # noqa: F401
+        import safetensors  # noqa: F401
+        import verl  # noqa: F401
+        import verl_mlite.engine.mlite_engine  # noqa: F401
+
+        from rl_engine.integrations.hy41_flash import (  # noqa: F401
+            grpo_step_runner,
+            lora_freeze_and_export,
+            mlite_registry,
+            verl_mlite_actor,
+        )
+
+        return True
+    except Exception:
+        return False
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _write_fake_peft_adapter(
+    root: Path,
+    *,
+    version: int,
+    payload_bytes: bytes,
+    base_digest: str = "base-digest-abc",
+    modules_to_save: list[str] | None = None,
+) -> str:
+    root.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "peft_type": "LORA",
+        "r": 4,
+        "lora_alpha": 8.0,
+        "modules_to_save": modules_to_save,
+        "target_modules": ["model.layers.0.self_attn.q_a_proj"],
+        "hy41_unmerged": True,
+        "hy41_adapter_version": version,
+    }
+    (root / "adapter_config.json").write_text(json.dumps(cfg, sort_keys=True), encoding="utf-8")
+    (root / "adapter_model.safetensors").write_bytes(payload_bytes)
+    digest = compute_adapter_digest(root)
+    manifest = {
+        "schema_version": "hy41-adapter-manifest-v1",
+        "adapter_version": version,
+        "adapter_digest": digest,
+        "base_model_digest": base_digest,
+        "config_fingerprint": "fp-test",
+        "lora_rank": 4,
+        "lora_alpha": 8.0,
+        "unmerged": True,
+        "targets": ["model.layers.0.self_attn.q_a_proj"],
+        "tensor_shapes": {},
+        "tensor_digests": {},
+        "global_step": version,
+    }
+    (root / "adapter_manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True), encoding="utf-8"
+    )
+    return digest
+
+
+def test_hy41_i4_publish_ack_barrier_replay_and_stale_cache_negative_controls_cpu(tmp_path: Path):
+    """Verify multi-rank ACK barrier, missing ACK block, replay rejection, and stale cache guard."""
+    base_digest = "base-sha256-0001"
+    v0_dir = tmp_path / "v0"
+    v1_dir = tmp_path / "v1"
+    v0_digest = _write_fake_peft_adapter(
+        v0_dir, version=0, payload_bytes=b"weights-v0", base_digest=base_digest
+    )
+    v1_digest = _write_fake_peft_adapter(
+        v1_dir, version=1, payload_bytes=b"weights-v1", base_digest=base_digest
+    )
+
+    coord = AdapterPublishCoordinator(expected_ranks=[0, 1], base_model_digest=base_digest)
+
+    # Sampling before any publish is blocked.
+    with pytest.raises(PublishBarrierError, match="no adapter version"):
+        coord.assert_ready_for_sampling()
+
+    # Publish v0 -> only rank 0 ACKs -> sampling MUST stay blocked on missing rank 1 ACK!
+    art0 = coord.publish_version(v0_dir, adapter_version=0, step=0)
+    assert art0.adapter_digest == v0_digest
+    assert (
+        coord.acknowledge_rank(
+            RankAck(
+                0, 0, v0_digest, base_digest, cache_invalidated=True, cache_salt=art0.cache_salt
+            )
+        )
+        is None
+    )
+    with pytest.raises(PublishBarrierError, match=r"awaiting ACK from rank\(s\) \(1,\)"):
+        coord.assert_ready_for_sampling(expected_version=0)
+
+    # Wrong digest ACK from rank 1 is rejected fail-closed.
+    with pytest.raises(PublishBarrierError, match="digest mismatch"):
+        coord.acknowledge_rank(
+            RankAck(
+                1,
+                0,
+                "deadbeef" * 8,
+                base_digest,
+                cache_invalidated=True,
+                cache_salt=art0.cache_salt,
+            )
+        )
+
+    # Valid rank 1 ACK commits v0 barrier -> sampling allowed!
+    receipt0 = coord.acknowledge_rank(
+        RankAck(1, 0, v0_digest, base_digest, cache_invalidated=True, cache_salt=art0.cache_salt)
+    )
+    assert receipt0 is not None and receipt0.barrier_complete
+    coord.assert_ready_for_sampling(expected_version=0, cache_salt=art0.cache_salt)
+
+    # Negative control: replaying v0 version or v0 digest as v1 is rejected.
+    with pytest.raises(PublishBarrierError, match="Version replay refused"):
+        coord.publish_version(v0_dir, adapter_version=0, step=1)
+    v1_replay_dir = tmp_path / "v1_replay"
+    _write_fake_peft_adapter(
+        v1_replay_dir, version=1, payload_bytes=b"weights-v0", base_digest=base_digest
+    )
+    # Write identical config+bytes digest to trigger digest replay guard.
+    (v1_replay_dir / "adapter_config.json").write_text(
+        (v0_dir / "adapter_config.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    m_rep = json.loads((v1_replay_dir / "adapter_manifest.json").read_text(encoding="utf-8"))
+    m_rep["adapter_digest"] = v0_digest
+    (v1_replay_dir / "adapter_manifest.json").write_text(json.dumps(m_rep), encoding="utf-8")
+    with pytest.raises(PublishBarrierError, match="Digest replay refused"):
+        coord.publish_version(v1_replay_dir, adapter_version=1, step=1)
+
+    # Negative control: merged weights (modules_to_save) rejected fail-closed.
+    bad_merged_dir = tmp_path / "v1_merged"
+    _write_fake_peft_adapter(
+        bad_merged_dir,
+        version=1,
+        payload_bytes=b"weights-bad",
+        base_digest=base_digest,
+        modules_to_save=["lm_head"],
+    )
+    with pytest.raises(PublishBarrierError, match="modules_to_save"):
+        coord.publish_version(bad_merged_dir, adapter_version=1, step=1)
+
+    # Publish v1 -> ACK without cache invalidation rejected!
+    art1 = coord.publish_version(v1_dir, adapter_version=1, step=1)
+    assert art1.adapter_digest == v1_digest
+    with pytest.raises(PublishBarrierError, match="did not invalidate prefix cache"):
+        coord.acknowledge_rank(
+            RankAck(
+                0, 1, v1_digest, base_digest, cache_invalidated=False, cache_salt=art1.cache_salt
+            )
+        )
+
+    coord.acknowledge_rank(
+        RankAck(0, 1, v1_digest, base_digest, cache_invalidated=True, cache_salt=art1.cache_salt)
+    )
+    receipt1 = coord.acknowledge_rank(
+        RankAck(1, 1, v1_digest, base_digest, cache_invalidated=True, cache_salt=art1.cache_salt)
+    )
+    assert receipt1 is not None and v0_digest in receipt1.invalidated_digests
+
+    # Unsalted in-place cache collision test: registering v1 at shared path without reset fails.
+    shared_path = str(tmp_path / "shared_slot")
+    coord.assert_ready_for_sampling(
+        expected_version=1, cache_salt=None, adapter_path_override=shared_path
+    )
+    v2_dir = tmp_path / "v2"
+    v2_digest = _write_fake_peft_adapter(
+        v2_dir, version=2, payload_bytes=b"weights-v2", base_digest=base_digest
+    )
+    # Manually test guard without reset: prefix_cache_guard refuses unsalted reuse on same path!
+    with pytest.raises(Exception, match="prefix-cache|Stale prefix cache"):
+        coord.prefix_cache_guard.check("hy41_lora", shared_path, v2_digest, cache_salt=None)
+    # Salted key with v2 digest succeeds cleanly.
+    coord.prefix_cache_guard.check(
+        "hy41_lora", shared_path, v2_digest, cache_salt=make_adapter_cache_salt(v2_digest)
+    )
+
+
+def test_hy41_i4_three_view_anti_echo_and_rl_kernel_mode_audit_cpu():
+    """Verify actor score echo rejection and RL_KERNEL_MODE Off/Audit/Strict/Auto semantics."""
+    # 1. Three-view drift & anti-echo verification.
+    lp_vals = [-1.25, -0.5, -2.0]
+    lp_bytes = pack_fp32_logprobs(lp_vals)
+    ledger = {
+        "req-0": WorkerLedgerEntry("cap-roll-0", (10, 20, 30), lp_bytes, 0, "dig-v0"),
+    }
+    good_rec = RolloutSampleRecord(
+        "req-0", (1, 2), (10, 20, 30), lp_bytes, 0, "dig-v0", "cap-roll-0"
+    )
+    verify_rollout_source(good_rec, ledger)
+
+    old_lp = torch.tensor([[-1.25, -0.5, -2.0]])
+    actor_lp = torch.tensor([[-1.24, -0.5, -2.01]])
+    mask = torch.tensor([[1.0, 1.0, 1.0]])
+    rep = build_three_view_drift_report(
+        adapter_version=0,
+        adapter_digest="dig-v0",
+        rollout_records=[good_rec],
+        rollout_ledger=ledger,
+        old_policy_log_probs=old_lp,
+        grad_actor_log_probs=actor_lp,
+        response_mask=mask,
+        old_policy_capture_id="old-0",
+        grad_actor_capture_id="grad-0",
+    )
+    assert rep.rollout_vs_old_policy.exact_bit_matches == 3
+    assert rep.rollout_vs_grad_actor.max_abs_diff == pytest.approx(0.01, abs=1e-5)
+
+    # Negative control: actor score echo (forged bytes or forged capture_id) rejected!
+    echo_bytes_rec = RolloutSampleRecord(
+        "req-0",
+        (1, 2),
+        (10, 20, 30),
+        pack_fp32_logprobs([-1.24, -0.5, -2.01]),
+        0,
+        "dig-v0",
+        "cap-roll-0",
+    )
+    with pytest.raises(Hy41LiveSmokeError, match="actor score echo rejected"):
+        verify_rollout_source(echo_bytes_rec, ledger)
+
+    echo_cap_rec = RolloutSampleRecord(
+        "req-0", (1, 2), (10, 20, 30), lp_bytes, 0, "dig-v0", "old-0"
+    )
+    with pytest.raises(Hy41LiveSmokeError, match="capture_id mismatch"):
+        verify_rollout_source(echo_cap_rec, ledger)
+
+    # 2. RL_KERNEL_MODE Off / Audit / Strict / Auto propagation & forced-fallback audit.
+    _, actor_env = propagate_rl_kernel_mode(RLKernelMode.STRICT, env={})
+    _, rollout_env = propagate_rl_kernel_mode(RLKernelMode.STRICT, env={})
+    assert (
+        verify_cross_component_mode_propagation(actor_env, rollout_env).mode == RLKernelMode.STRICT
+    )
+
+    # Split-brain mode mismatch across actor/rollout fails closed.
+    _, mismatched_rollout = propagate_rl_kernel_mode(RLKernelMode.OFF, env={})
+    with pytest.raises(ModePropagationError, match="Split-brain"):
+        verify_cross_component_mode_propagation(actor_env, mismatched_rollout)
+
+    # Strict mode rejects forced fallback fail-closed.
+    strict_auditor = Hy41ModeAuditor(RLKernelMode.STRICT)
+    with pytest.raises(StrictModeFallbackError, match="RL_KERNEL_MODE=strict rejected fallback"):
+        strict_auditor.record_dispatch(
+            "actor",
+            "gated_mla",
+            requested_backend="rl_kernel_triton",
+            executed_backend="torch_eager",
+            is_fallback=True,
+            fallback_reason="forced fallback negative control",
+        )
+
+    # Audit mode records fallback without crashing (report_only=True).
+    audit_auditor = Hy41ModeAuditor(RLKernelMode.AUDIT)
+    audit_auditor.record_dispatch(
+        "rollout",
+        "gated_mla",
+        requested_backend="rl_kernel_triton",
+        executed_backend="torch_eager",
+        is_fallback=True,
+        fallback_reason="audit telemetry test",
+    )
+    assert audit_auditor.summary()["fallback_count"] == 1
+    assert audit_auditor.summary()["report_only"] is True
+
+    # Auto mode records P/P execution cleanly.
+    auto_auditor = Hy41ModeAuditor(RLKernelMode.AUTO)
+    auto_auditor.record_dispatch(
+        "actor",
+        "gated_mla",
+        requested_backend="auto",
+        executed_backend="native_eager",
+        is_fallback=False,
+    )
+    assert auto_auditor.summary()["case_id"] == "P/P"
+
+    # Off mode verifies 0-bit native parity and rejects unexpected RL-Kernel dispatch.
+    off_auditor = Hy41ModeAuditor(RLKernelMode.OFF)
+    baseline = torch.tensor([-1.0, -2.5, -0.25], dtype=torch.float32)
+    assert off_auditor.verify_off_mode_native_parity(baseline.clone(), baseline, atol=0.0) == 0.0
+    with pytest.raises(ModePropagationError, match="RL_KERNEL_MODE=off forbids"):
+        off_auditor.record_dispatch(
+            "actor",
+            "gated_mla",
+            requested_backend="rl_kernel_triton",
+            executed_backend="rl_kernel_triton",
+            used_rl_kernel=True,
+        )
+
+
+def _write_reduced_checkpoint(root: Path, *, layout: str = "F4") -> dict[str, Any]:
+    from safetensors.torch import save_file
+
+    from rl_engine.integrations.hy41_flash.mlite_config import Hy41FlashConfig
+    from rl_engine.integrations.hy41_flash.mlite_model import Hy41FlashModel
+
+    layer_types = (
+        ["deepseek_sparse_attention"] * 2 + ["sliding_attention"] * 2
+        if layout == "F4"
+        else ["deepseek_sparse_attention"] * 2
+        + ["sliding_attention"] * 3
+        + ["deepseek_sparse_attention"]
+        + ["sliding_attention"] * 3
+        + ["deepseek_sparse_attention"]
+        + ["sliding_attention"] * 2
+    )
+    engram_ids = [2] if layout == "F4" else [2, 12]
+    n_experts = 8 if layout == "F4" else 16
+    num_layers = len(layer_types)
+    text_cfg = {
+        "model_type": "hy_v4_flash",
+        "vocab_size": 512,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "moe_intermediate_size": 64,
+        "routed_expert_hidden_size": 64,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "swa_num_attention_heads": 4,
+        "q_lora_rank": 64,
+        "kv_lora_rank": 64,
+        "qk_nope_head_dim": 32,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 64,
+        "swa_qk_nope_head_dim": 32,
+        "swa_qk_rope_head_dim": 64,
+        "swa_v_head_dim": 64,
+        "layer_types": layer_types,
+        "mlp_layer_types": ["dense"] + ["sparse"] * (num_layers - 1),
+        "first_k_dense_replace": 1,
+        "n_routed_experts": n_experts,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 4,
+        "routed_scaling_factor": 3.998,
+        "norm_topk_prob": True,
+        "swiglu_limit": 10.0,
+        "sliding_window": 512,
+        "index_topk": 2048,
+        "index_head_dim": 32,
+        "index_n_heads": 4,
+        "compressed_indexer_compress_ratio": 4,
+        "compressed_indexer_group_topk": 512,
+        "enable_ihc": True,
+        "hc_mult": 4,
+        "hc_magnitude": 2.0,
+        "hc_eps": 1e-6,
+        "gated_mla": True,
+        "learnable_sink": True,
+        "sandwich_norm": True,
+        "enable_lm_head_fp32": True,
+        "engram_layer_ids": engram_ids,
+        "engram_max_ngram_size": 3,
+        "engram_n_embed_per_ngram": 32,
+        "engram_n_head_per_ngram": 8,
+        "engram_layer_head_vocab_sizes": {
+            str(lid): [list(_PRIMES[:8]), list(_PRIMES[8:])] for lid in engram_ids
+        },
+        "engram_pad_id": 0,
+        "engram_seed": 0,
+        "engram_lookup_table_size": 512,
+        "max_position_embeddings": 4096,
+        "rms_norm_eps": 1e-5,
+        "tie_word_embeddings": False,
+        "rope_parameters": {
+            "deepseek_sparse_attention": {
+                "rope_type": "default",
+                "rope_theta": 10_000_000,
+                "mrope_section": [12, 10, 10],
+                "mrope_interleaved": True,
+            },
+            "sliding_attention": {
+                "rope_type": "default",
+                "rope_theta": 10_000,
+                "mrope_section": [12, 10, 10],
+                "mrope_interleaved": True,
+            },
+        },
+    }
+    raw_cfg = {
+        "model_type": "hy_v4_flash",
+        "architectures": ["HYV4FlashForConditionalGeneration"],
+        "text_config": text_cfg,
+        "vision_config": {"model_type": "hy_v4_flash", "hidden_size": 64},
+        "tie_word_embeddings": False,
+    }
+    cfg = Hy41FlashConfig.from_hf_dict(raw_cfg)
+    model = Hy41FlashModel(cfg)
+    weights: dict[str, torch.Tensor] = {}
+    for name, tensor in model.state_dict().items():
+        if tensor.dtype == torch.int32:
+            weights[name] = torch.arange(tensor.numel(), dtype=torch.int32).reshape_as(tensor)
+            continue
+        h = hashlib.sha256(f"i4:{layout}:{name}".encode()).digest()
+        gen = torch.Generator().manual_seed(int.from_bytes(h[:8], "little") >> 1)
+        if name.endswith("weight") and "norm" in name:
+            val = torch.ones(tensor.shape, dtype=torch.float32)
+        elif name.endswith("hc_scale") or name.endswith("hc_head_scale"):
+            val = torch.ones(tensor.shape, dtype=torch.float32)
+        else:
+            val = torch.randn(tensor.shape, generator=gen, dtype=torch.float32) * 0.05
+        weights[name] = val.to(tensor.dtype).contiguous()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "config.json").write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
+    save_file(weights, str(root / "model.safetensors"), metadata={"format": "pt"})
+    return raw_cfg
+
+
+@pytest.mark.skipif(
+    not (_full_stack_available() and torch.cuda.is_available()),
+    reason="requires I1 (row 23), I2 (row 24), real verl + megatron.lite, and CUDA GPU",
+)
+@pytest.mark.parametrize("layout", ["F4", "F12"])
+def test_hy41_i4_live_sync_smoke_v0_to_v1_three_view_drift_gpu(tmp_path: Path, layout: str):
+    """Run full v0 -> GRPO step -> publish v1 + 2-rank ACK -> fresh v1 rollout on GPU."""
+    import torch.distributed as dist
+
+    from rl_engine.integrations.hy41_flash.lora_freeze_and_export import (
+        build_expert_layer_lora_targets,
+    )
+    from rl_engine.integrations.hy41_flash.mlite_registry import unregister_hy41_mlite_model
+
+    ckpt_dir = tmp_path / f"ckpt_{layout.lower()}"
+    raw_cfg = _write_reduced_checkpoint(ckpt_dir, layout=layout)
+    n_experts = int(raw_cfg["text_config"]["n_routed_experts"])
+
+    started_pg = False
+    try:
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="nccl",
+                init_method=f"tcp://127.0.0.1:{_free_port()}",
+                world_size=1,
+                rank=0,
+            )
+            started_pg = True
+
+        lora_targets = (
+            "model.layers.0.self_attn.q_a_proj",
+            "model.layers.0.self_attn.linear_gate",
+            "model.layers.1.mlp.routed_expert_down_proj",
+            "model.layers.1.mlp.routed_expert_up_proj",
+        ) + build_expert_layer_lora_targets(1, n_routed_experts=n_experts)
+
+        report = run_hy41_live_sync_smoke(
+            hf_model_path=ckpt_dir,
+            work_dir=tmp_path / f"run_{layout.lower()}",
+            lora_targets=lora_targets,
+            prompts=[[7, 19, 31, 43], [11, 23, 37, 53, 67]],
+            rewards=[1.0, 0.0],
+            n_routed_experts=n_experts,
+            layout=layout,
+            lora_rank=4,
+            lora_alpha=8.0,
+            lr=2e-2,
+            max_new_tokens=5,
+            num_rollout_ranks=2,
+            dtype="bfloat16",
+            mode=RLKernelMode.OFF,
+        )
+        assert report.v0_adapter_digest != report.v1_adapter_digest
+        assert report.v0_ack_ranks == (0, 1)
+        assert report.v1_ack_ranks == (0, 1)
+        assert report.v0_adapter_digest in report.v1_invalidated_digests
+        assert report.lora_max_abs_delta > 0.0
+        assert report.v0_vs_v1_rollout_logprob_shift > 0.0
+        # Native BF16 (RL_KERNEL_MODE=off) exhibits finite batch-shape GEMM drift between
+        # per-sequence decode rollout and packed-THD actor, while old-policy == grad-actor.
+        assert report.v0_drift.rollout_vs_old_policy.max_abs_diff < 5e-2
+        assert report.v0_drift.old_policy_vs_grad_actor.max_abs_diff < 1e-4
+        assert report.v1_drift.rollout_vs_old_policy.max_abs_diff < 5e-2
+        assert report.v1_drift.old_policy_vs_grad_actor.max_abs_diff < 1e-4
+        assert report.mode_audit["mode"] == "off"
+        assert report.mode_audit["fallback_count"] == 0
+        # JSON serializable drift report check.
+        serialized = json.dumps(report.to_dict(), indent=2)
+        assert '"v0_drift"' in serialized and '"v1_drift"' in serialized
+    finally:
+        unregister_hy41_mlite_model()
+        if started_pg and dist.is_initialized():
+            dist.destroy_process_group()

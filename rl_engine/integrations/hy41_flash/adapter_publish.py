@@ -1,0 +1,441 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Versioned adapter-only publish, SHA-256 digest verification, and ACK barrier (RFC #1408 row 26).
+
+Coordinates ``v0 -> v1 -> ...`` unmerged PEFT LoRA publication between the ``verl`` +
+``mlite_actor`` trainer (row 24) and rollout workers (row 25 / PR #1470):
+1. Computes the exact same SHA-256 ``adapter_digest`` and ``cache_salt`` as PR #1470's
+   ``prefix_cache.py`` so publish metadata and vLLM prefix-cache invalidation stay aligned.
+2. Blocks sampling fail-closed until EVERY expected rollout rank has loaded the version,
+   invalidated stale prefix-cache pages, and returned a digest-verified :class:`RankAck`.
+3. Refuses version replays, duplicate/stale digests published as a new version, merged
+   weights (``modules_to_save``), base-model digest drift, and unsalted stale cache reuse.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+CONTRACT = "hy41-i4-adapter-publish-v1"
+
+
+class PublishBarrierError(RuntimeError):
+    """Fail-closed error on missing ACK, digest mismatch, replay, or stale prefix cache."""
+
+
+def compute_adapter_digest(adapter_dir: str | Path) -> str:
+    """SHA-256 over ``adapter_config.json`` + ``adapter_model.safetensors``.
+
+    Matches ``rl_engine.integrations.hy41_flash.prefix_cache.adapter_digest`` (PR #1470)
+    byte-for-byte.
+    """
+    try:
+        from rl_engine.integrations.hy41_flash.prefix_cache import adapter_digest
+
+        return str(adapter_digest(adapter_dir))
+    except ImportError:
+        pass
+
+    root = Path(adapter_dir)
+    config = json.loads((root / "adapter_config.json").read_text(encoding="utf-8"))
+    digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode("utf-8"))
+    with open(root / "adapter_model.safetensors", "rb") as f:
+        while chunk := f.read(1 << 22):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def make_adapter_cache_salt(digest: str) -> str:
+    """Return the canonical ``rlk-hy41:<digest>`` prefix-cache salt (PR #1470 parity)."""
+    try:
+        from rl_engine.integrations.hy41_flash.prefix_cache import adapter_salt
+
+        return str(adapter_salt(digest))
+    except ImportError:
+        return f"rlk-hy41:{digest}"
+
+
+class _FallbackPrefixCacheGuard:
+    """Standalone equivalent of PR #1470's ``PrefixCacheGuard`` when row 25 is absent."""
+
+    def __init__(self, on_invalidate: Callable[[Any], None] | None = None) -> None:
+        self.on_invalidate = on_invalidate
+        self._writers: dict[tuple[str, str, str | None], str] = {}
+
+    def check(self, name: str, path: str, digest: str, cache_salt: str | None = None) -> None:
+        key = (name, path, cache_salt)
+        writer = self._writers.setdefault(key, digest)
+        if writer != digest:
+            raise PublishBarrierError(
+                f"Stale prefix cache for adapter {name!r} at {path}: "
+                f"cached writer {writer[:12]} != active {digest[:12]} "
+                "without reset_prefix_cache or updated cache_salt."
+            )
+
+    def invalidated(self, reason: str) -> tuple[str, ...]:
+        digests = tuple(sorted(set(self._writers.values())))
+        self._writers.clear()
+        if self.on_invalidate is not None:
+            self.on_invalidate({"reason": reason, "digests": digests})
+        return digests
+
+
+def _default_prefix_cache_guard() -> Any:
+    try:
+        from rl_engine.integrations.hy41_flash.prefix_cache import PrefixCacheGuard
+
+        return PrefixCacheGuard()
+    except ImportError:
+        return _FallbackPrefixCacheGuard()
+
+
+@dataclass(frozen=True)
+class PublishedAdapterArtifact:
+    """Immutable descriptor of a versioned adapter-only publish payload."""
+
+    adapter_version: int
+    adapter_name: str
+    adapter_dir: str
+    adapter_digest: str
+    base_model_digest: str
+    cache_salt: str
+    targets: tuple[str, ...]
+    unmerged: bool = True
+    published_at_step: int = 0
+
+
+@dataclass(frozen=True)
+class RankAck:
+    """Per-rank acknowledgment confirming adapter load, digest parity, and cache reset."""
+
+    rank: int
+    adapter_version: int
+    adapter_digest: str
+    base_model_digest: str
+    cache_invalidated: bool
+    cache_salt: str
+    unmerged: bool = True
+
+
+@dataclass(frozen=True)
+class PublishReceipt:
+    """Committed barrier receipt after every expected rollout rank has ACKed."""
+
+    artifact: PublishedAdapterArtifact
+    acks: tuple[RankAck, ...]
+    invalidated_digests: tuple[str, ...]
+    barrier_complete: bool
+
+
+class AdapterPublishCoordinator:
+    """Monotonic versioned adapter-only publisher with strict per-rank ACK barrier."""
+
+    def __init__(
+        self,
+        *,
+        expected_ranks: Sequence[int],
+        base_model_digest: str,
+        prefix_cache_guard: Any = None,
+    ) -> None:
+        ranks = tuple(sorted(int(r) for r in expected_ranks))
+        if not ranks or len(set(ranks)) != len(ranks):
+            raise PublishBarrierError(
+                f"expected_ranks must be a non-empty unique sequence, got {expected_ranks!r}"
+            )
+        if not str(base_model_digest):
+            raise PublishBarrierError("base_model_digest must be non-empty.")
+
+        self.expected_ranks: tuple[int, ...] = ranks
+        self.base_model_digest = str(base_model_digest)
+        self.prefix_cache_guard = (
+            prefix_cache_guard if prefix_cache_guard is not None else _default_prefix_cache_guard()
+        )
+
+        self._pending: PublishedAdapterArtifact | None = None
+        self._pending_acks: dict[int, RankAck] = {}
+        self._committed: PublishReceipt | None = None
+        self._history: list[PublishReceipt] = []
+        self._seen_digests: dict[str, int] = {}
+
+    @property
+    def active_receipt(self) -> PublishReceipt | None:
+        return self._committed
+
+    @property
+    def pending_artifact(self) -> PublishedAdapterArtifact | None:
+        return self._pending
+
+    @property
+    def history(self) -> tuple[PublishReceipt, ...]:
+        return tuple(self._history)
+
+    def missing_ack_ranks(self) -> tuple[int, ...]:
+        if self._pending is None:
+            return ()
+        return tuple(r for r in self.expected_ranks if r not in self._pending_acks)
+
+    def _validate_adapter_dir(
+        self,
+        adapter_dir: str | Path,
+        *,
+        adapter_version: int,
+    ) -> tuple[str, tuple[str, ...]]:
+        root = Path(adapter_dir)
+        cfg_path = root / "adapter_config.json"
+        weights_path = root / "adapter_model.safetensors"
+        if not cfg_path.is_file() or not weights_path.is_file():
+            raise PublishBarrierError(
+                f"Adapter directory {str(root)!r} must contain adapter_config.json "
+                "and adapter_model.safetensors."
+            )
+        peft_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if peft_cfg.get("peft_type") != "LORA":
+            raise PublishBarrierError(
+                f"Expected PEFT LORA adapter, got peft_type={peft_cfg.get('peft_type')!r}."
+            )
+        if peft_cfg.get("modules_to_save"):
+            raise PublishBarrierError(
+                "Adapter-only publish refuses modules_to_save / merged full weights."
+            )
+        if peft_cfg.get("hy41_unmerged") is False:
+            raise PublishBarrierError("Adapter-only publish requires unmerged LoRA weights.")
+
+        digest = compute_adapter_digest(root)
+        manifest_path = root / "adapter_manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not bool(manifest.get("unmerged", False)):
+                raise PublishBarrierError("Adapter manifest has unmerged=False; refusing publish.")
+            if manifest.get("adapter_digest") != digest:
+                raise PublishBarrierError(
+                    f"Adapter manifest digest mismatch: manifest={manifest.get('adapter_digest')} "
+                    f"vs computed={digest}."
+                )
+            if int(manifest.get("adapter_version", -1)) != int(adapter_version):
+                raise PublishBarrierError(
+                    f"Adapter manifest version {manifest.get('adapter_version')} != "
+                    f"requested publish version {adapter_version}."
+                )
+            m_base = str(manifest.get("base_model_digest", ""))
+            if m_base and m_base != self.base_model_digest:
+                raise PublishBarrierError(
+                    f"Base model digest mismatch: adapter built on {m_base[:12]} "
+                    f"vs rollout base {self.base_model_digest[:12]}."
+                )
+            targets = tuple(str(t) for t in manifest.get("targets", ()))
+        else:
+            targets = tuple(str(t) for t in peft_cfg.get("target_modules", ()))
+
+        if not targets:
+            raise PublishBarrierError("Refusing publish of adapter with empty target_modules.")
+        return digest, targets
+
+    def publish_version(
+        self,
+        adapter_dir: str | Path,
+        *,
+        adapter_version: int,
+        adapter_name: str = "hy41_lora",
+        step: int = 0,
+        allow_unchanged_digest: bool = False,
+    ) -> PublishedAdapterArtifact:
+        """Stage a new adapter version; sampling stays blocked until every rank ACKs."""
+        if self._pending is not None:
+            raise PublishBarrierError(
+                f"Cannot publish v{adapter_version}: previous publish "
+                f"v{self._pending.adapter_version} is still awaiting ACKs from ranks "
+                f"{self.missing_ack_ranks()}."
+            )
+        ver = int(adapter_version)
+        if ver < 0:
+            raise PublishBarrierError(f"adapter_version must be >= 0, got {ver}.")
+        if self._committed is not None and ver <= self._committed.artifact.adapter_version:
+            raise PublishBarrierError(
+                f"Version replay refused: requested v{ver} <= committed "
+                f"v{self._committed.artifact.adapter_version}."
+            )
+
+        digest, targets = self._validate_adapter_dir(adapter_dir, adapter_version=ver)
+        if not allow_unchanged_digest and digest in self._seen_digests:
+            prev_ver = self._seen_digests[digest]
+            raise PublishBarrierError(
+                f"Digest replay refused: v{ver} carries identical adapter digest "
+                f"{digest[:12]} already published at v{prev_ver}."
+            )
+
+        artifact = PublishedAdapterArtifact(
+            adapter_version=ver,
+            adapter_name=str(adapter_name),
+            adapter_dir=str(Path(adapter_dir).resolve()),
+            adapter_digest=digest,
+            base_model_digest=self.base_model_digest,
+            cache_salt=make_adapter_cache_salt(digest),
+            targets=targets,
+            unmerged=True,
+            published_at_step=int(step),
+        )
+        self._pending = artifact
+        self._pending_acks = {}
+        return artifact
+
+    def acknowledge_rank(self, ack: RankAck) -> PublishReceipt | None:
+        """Record a rank's ACK; commits barrier and returns receipt once all ranks ACK."""
+        if self._pending is None:
+            raise PublishBarrierError(
+                f"Unexpected ACK from rank {ack.rank} for v{ack.adapter_version}: "
+                "no publish is currently pending."
+            )
+        art = self._pending
+        if ack.rank not in self.expected_ranks:
+            raise PublishBarrierError(
+                f"Unexpected rank {ack.rank}; expected ranks {self.expected_ranks}."
+            )
+        if ack.rank in self._pending_acks:
+            raise PublishBarrierError(
+                f"Duplicate ACK from rank {ack.rank} for v{art.adapter_version}."
+            )
+        if not ack.unmerged:
+            raise PublishBarrierError(
+                f"Rank {ack.rank} reported merged weights (unmerged=False); refusing ACK."
+            )
+        if ack.adapter_version != art.adapter_version:
+            raise PublishBarrierError(
+                f"Rank {ack.rank} ACK version mismatch: got v{ack.adapter_version}, "
+                f"expected v{art.adapter_version}."
+            )
+        if ack.adapter_digest != art.adapter_digest:
+            raise PublishBarrierError(
+                f"Rank {ack.rank} ACK digest mismatch: got {ack.adapter_digest[:12]}, "
+                f"expected {art.adapter_digest[:12]}."
+            )
+        if ack.base_model_digest != self.base_model_digest:
+            raise PublishBarrierError(
+                f"Rank {ack.rank} base_model_digest mismatch: "
+                f"{ack.base_model_digest[:12]} != {self.base_model_digest[:12]}."
+            )
+        if ack.cache_salt != art.cache_salt:
+            raise PublishBarrierError(
+                f"Rank {ack.rank} cache_salt mismatch: {ack.cache_salt!r} != {art.cache_salt!r}."
+            )
+        # Transitioning from an earlier committed version requires explicit cache invalidation.
+        if self._committed is not None and not ack.cache_invalidated:
+            raise PublishBarrierError(
+                f"Rank {ack.rank} ACK for v{art.adapter_version} did not invalidate "
+                f"prefix cache from v{self._committed.artifact.adapter_version}."
+            )
+
+        self._pending_acks[ack.rank] = ack
+        if len(self._pending_acks) < len(self.expected_ranks):
+            return None
+
+        # All ranks ACKed: commit barrier and invalidate driver-side prefix-cache guard.
+        invalidated_digests: tuple[str, ...] = ()
+        if self._committed is not None:
+            prev_ver = self._committed.artifact.adapter_version
+            invalidated_digests = self.reset_prefix_cache(
+                f"adapter_publish:v{prev_ver}->v{art.adapter_version}"
+            )
+
+        receipt = PublishReceipt(
+            artifact=art,
+            acks=tuple(self._pending_acks[r] for r in self.expected_ranks),
+            invalidated_digests=invalidated_digests,
+            barrier_complete=True,
+        )
+        self._committed = receipt
+        self._history.append(receipt)
+        self._seen_digests[art.adapter_digest] = art.adapter_version
+        self._pending = None
+        self._pending_acks = {}
+        return receipt
+
+    def reset_prefix_cache(self, reason: str) -> tuple[str, ...]:
+        """Notify the prefix-cache guard that rollout cache pages were dropped."""
+        event = self.prefix_cache_guard.invalidated(reason)
+        if hasattr(event, "digests"):
+            return tuple(event.digests)
+        return tuple(event)
+
+    def assert_ready_for_sampling(
+        self,
+        *,
+        expected_version: int | None = None,
+        cache_salt: str | None = None,
+        adapter_path_override: str | None = None,
+    ) -> PublishReceipt:
+        """Fail-closed sampling gate: blocks if any ACK is missing or cache key is stale."""
+        if self._pending is not None:
+            raise PublishBarrierError(
+                f"Sampling blocked: publish v{self._pending.adapter_version} is awaiting "
+                f"ACK from rank(s) {self.missing_ack_ranks()}."
+            )
+        if self._committed is None or not self._committed.barrier_complete:
+            raise PublishBarrierError("Sampling blocked: no adapter version has been committed.")
+
+        art = self._committed.artifact
+        if expected_version is not None and int(expected_version) != art.adapter_version:
+            raise PublishBarrierError(
+                f"Sampling blocked: caller requested v{expected_version}, "
+                f"but committed version is v{art.adapter_version}."
+            )
+        effective_path = adapter_path_override or art.adapter_dir
+        try:
+            self.prefix_cache_guard.check(
+                art.adapter_name,
+                effective_path,
+                art.adapter_digest,
+                cache_salt=cache_salt,
+            )
+        except PublishBarrierError:
+            raise
+        except Exception as exc:
+            # Wraps PR #1470's StalePrefixCacheError into PublishBarrierError cleanly.
+            raise PublishBarrierError(str(exc)) from exc
+        return self._committed
+
+    def publish_and_apply_to_workers(
+        self,
+        workers: Iterable[Any],
+        adapter_dir: str | Path,
+        *,
+        adapter_version: int,
+        adapter_name: str = "hy41_lora",
+        step: int = 0,
+        allow_unchanged_digest: bool = False,
+    ) -> PublishReceipt:
+        """Publish to all rollout workers, collect ACKs, and verify complete barrier."""
+        artifact = self.publish_version(
+            adapter_dir,
+            adapter_version=adapter_version,
+            adapter_name=adapter_name,
+            step=step,
+            allow_unchanged_digest=allow_unchanged_digest,
+        )
+        receipt: PublishReceipt | None = None
+        for worker in workers:
+            ack = worker.apply_adapter_and_invalidate(artifact)
+            receipt = self.acknowledge_rank(ack)
+        if receipt is None:
+            raise PublishBarrierError(
+                f"Publish barrier incomplete for v{adapter_version}: missing ACK from "
+                f"rank(s) {self.missing_ack_ranks()}."
+            )
+        return receipt
+
+
+__all__ = [
+    "CONTRACT",
+    "AdapterPublishCoordinator",
+    "PublishBarrierError",
+    "PublishReceipt",
+    "PublishedAdapterArtifact",
+    "RankAck",
+    "compute_adapter_digest",
+    "make_adapter_cache_salt",
+]
