@@ -60,14 +60,14 @@ def test_missing_extension_and_wrong_hardware_fail_closed(monkeypatch):
         down._require_native(torch.device("cuda"))
 
 
-def test_fp32_backend_missing_triton_and_wrong_hardware_fail_closed(monkeypatch):
+def test_fp32_backend_missing_triton_and_wrong_hardware_fail_closed(monkeypatch, set_matmul_flag):
     from rl_engine.backends.shared.triton.gemm import det_gemm
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 0))
     with pytest.raises(RuntimeError, match="SM90"):
         down._require_backend(torch.device("cuda"))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    set_matmul_flag("allow_tf32", False)
     monkeypatch.setattr(det_gemm, "_TRITON_AVAILABLE", False)
     with pytest.raises(RuntimeError, match="fallback is forbidden"):
         down._require_backend(torch.device("cuda"))
@@ -344,8 +344,8 @@ requires_sm90 = pytest.mark.skipif(
 @pytest.mark.cuda_only
 @requires_sm90
 @pytest.mark.parametrize("rows", [1, 33, 129, 4097])
-def test_full_h3_accuracy_and_four_judgments_on_gpu(rows, monkeypatch):
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+def test_full_h3_accuracy_and_four_judgments_on_gpu(rows, set_matmul_flag):
+    set_matmul_flag("allow_tf32", False)
     generator = torch.Generator(device="cuda").manual_seed(420)
     x = torch.randn(rows, 14336, device="cuda", generator=generator).bfloat16()
     w = (torch.randn(5376, 14336, device="cuda", generator=generator) / 14336**0.5).bfloat16()

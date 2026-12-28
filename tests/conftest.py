@@ -46,6 +46,26 @@ def _is_rocm() -> bool:
     return torch.version.hip is not None
 
 
+@pytest.fixture
+def set_matmul_flag():
+    """Set a ``torch.backends.cuda.matmul`` flag for one test.
+
+    The flags live behind ``__getattr__``, so ``monkeypatch`` cannot restore them (pytest 9.2).
+    """
+    import torch
+
+    matmul = torch.backends.cuda.matmul
+    before = {}
+
+    def set_flag(name, value):
+        before.setdefault(name, getattr(matmul, name))
+        setattr(matmul, name, value)
+
+    yield set_flag
+    for name, value in before.items():
+        setattr(matmul, name, value)
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",

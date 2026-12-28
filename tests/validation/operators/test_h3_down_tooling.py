@@ -313,7 +313,7 @@ def test_plot_pipeline_with_explicitly_synthetic_test_data(tmp_path):
 @pytest.mark.parametrize("activation_kind", ["synthetic", "captured"])
 @pytest.mark.parametrize("probe_status", [None, "passed_probe", "failed_probe", "error"])
 def test_fixture_label_cannot_clear_capture_qualification(
-    tmp_path, monkeypatch, activation_kind, probe_status
+    tmp_path, monkeypatch, set_matmul_flag, activation_kind, probe_status
 ):
     import torch
 
@@ -357,8 +357,8 @@ def test_fixture_label_cannot_clear_capture_qualification(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch, "set_float32_matmul_precision", lambda value: None)
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction", False)
+    set_matmul_flag("allow_tf32", False)
+    set_matmul_flag("allow_bf16_reduced_precision_reduction", False)
     monkeypatch.setattr(
         torch,
         "load",
