@@ -862,6 +862,9 @@ class VllmHy41RolloutWorker:
         """Load versioned unmerged PEFT LoRA into vLLM, reset prefix cache, emit per-rank ACKs."""
         from vllm.lora.request import LoRARequest
 
+        if self.llm is None:
+            raise PublishBarrierError("vLLM rollout worker has been shut down.")
+
         computed_digest = compute_adapter_digest(artifact.adapter_dir)
         if computed_digest != artifact.adapter_digest:
             raise PublishBarrierError(
@@ -875,8 +878,23 @@ class VllmHy41RolloutWorker:
             lora_path=artifact.adapter_dir,
         )
         # Triggers PR #1470 Hy41WorkerLoRAManager check_adapter + GPU slot read-back.
-        self.llm.llm_engine.add_lora(lora_req)
-        self.llm.reset_prefix_cache()
+        added = self.llm.llm_engine.add_lora(lora_req)
+        if added is not True:
+            raise PublishBarrierError(
+                f"vLLM add_lora returned {added!r} for adapter {lora_req.lora_name!r} "
+                f"(v{artifact.adapter_version}, id={lora_req.lora_int_id}); "
+                "refusing to advance active version or emit ACK."
+            )
+        reset_ok = self.llm.reset_prefix_cache()
+        if reset_ok is not True:
+            remove_lora = getattr(self.llm.llm_engine, "remove_lora", None)
+            if callable(remove_lora):
+                remove_lora(lora_req.lora_int_id)
+            raise PublishBarrierError(
+                f"vLLM reset_prefix_cache returned {reset_ok!r} after loading "
+                f"{lora_req.lora_name!r} (v{artifact.adapter_version}); "
+                "refusing to advance active version or emit ACK."
+            )
         self.cache_invalidation_count += 1
         self._active_artifact = artifact
         self._active_lora_request = lora_req

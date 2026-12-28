@@ -24,6 +24,7 @@ from rl_engine.integrations.hy41_flash.adapter_publish import (
 from rl_engine.integrations.hy41_flash.live_sync_smoke import (
     Hy41LiveSmokeError,
     RolloutSampleRecord,
+    VllmHy41RolloutWorker,
     WorkerLedgerEntry,
     build_three_view_drift_report,
     pack_fp32_logprobs,
@@ -244,6 +245,116 @@ def test_hy41_i4_publish_ack_barrier_replay_and_stale_cache_negative_controls_cp
     coord.prefix_cache_guard.check(
         "hy41_lora", shared_path, v2_digest, cache_salt=make_adapter_cache_salt(v2_digest)
     )
+
+
+def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """vLLM add_lora()==False or reset_prefix_cache()==False must NOT advance state or emit ACK."""
+    import sys
+    import types
+
+    try:
+        from vllm.lora.request import LoRARequest  # noqa: F401
+    except ImportError:
+
+        class _FakeLoRARequest:
+            def __init__(self, lora_name: str, lora_int_id: int, lora_path: str) -> None:
+                self.lora_name = lora_name
+                self.lora_int_id = lora_int_id
+                self.lora_path = lora_path
+
+        fake_vllm = types.ModuleType("vllm")
+        fake_lora = types.ModuleType("vllm.lora")
+        fake_req_mod = types.ModuleType("vllm.lora.request")
+        fake_req_mod.LoRARequest = _FakeLoRARequest  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+        monkeypatch.setitem(sys.modules, "vllm.lora", fake_lora)
+        monkeypatch.setitem(sys.modules, "vllm.lora.request", fake_req_mod)
+
+    try:
+        from rl_engine.integrations.hy41_flash import rollout_logprobs
+
+        monkeypatch.setattr(rollout_logprobs, "enable", lambda llm: None)
+    except ImportError:
+        fake_rlp = types.ModuleType("rl_engine.integrations.hy41_flash.rollout_logprobs")
+        fake_rlp.enable = lambda llm: None  # type: ignore[attr-defined]
+        monkeypatch.setitem(
+            sys.modules, "rl_engine.integrations.hy41_flash.rollout_logprobs", fake_rlp
+        )
+
+    class _StubEngine:
+        def __init__(self) -> None:
+            self.add_result: bool = True
+            self.removed_ids: list[int] = []
+
+        def add_lora(self, req: Any) -> bool:
+            del req
+            return self.add_result
+
+        def remove_lora(self, lora_id: int) -> bool:
+            self.removed_ids.append(int(lora_id))
+            return True
+
+    class _StubLLM:
+        def __init__(self) -> None:
+            self.llm_engine = _StubEngine()
+            self.reset_result: bool = True
+            self.reset_calls = 0
+
+        def collective_rpc(self, method: str) -> list[tuple[str, int, int]]:
+            assert method == "rlk_model_layout"
+            return [("RlkHYV4FlashVLForConditionalGeneration", 0, 16)] * 2
+
+        def reset_prefix_cache(self) -> bool:
+            self.reset_calls += 1
+            return self.reset_result
+
+    base_digest = "base-sha256-vllm-bool-guard"
+    v0_dir = tmp_path / "v0"
+    v1_dir = tmp_path / "v1"
+    v2_dir = tmp_path / "v2"
+    _write_fake_peft_adapter(v0_dir, version=0, payload_bytes=b"v0-bytes", base_digest=base_digest)
+    _write_fake_peft_adapter(v1_dir, version=1, payload_bytes=b"v1-bytes", base_digest=base_digest)
+    _write_fake_peft_adapter(v2_dir, version=2, payload_bytes=b"v2-bytes", base_digest=base_digest)
+
+    stub_llm = _StubLLM()
+    worker = VllmHy41RolloutWorker(llm=stub_llm, base_model_digest=base_digest, owns_engine=False)
+    coord = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
+
+    # Commit v0 cleanly first.
+    rec0 = coord.publish_and_apply_to_workers([worker], v0_dir, adapter_version=0, step=0)
+    assert rec0.barrier_complete
+    assert worker._active_artifact is not None
+    assert worker._active_artifact.adapter_version == 0
+    assert worker.cache_invalidation_count == 1
+
+    # Case 1: add_lora returns False -> fails closed, does NOT reset cache or advance state.
+    stub_llm.llm_engine.add_result = False
+    stub_llm.reset_result = True
+    reset_before = stub_llm.reset_calls
+    with pytest.raises(PublishBarrierError, match="vLLM add_lora returned False"):
+        coord.publish_and_apply_to_workers([worker], v1_dir, adapter_version=1, step=1)
+    assert stub_llm.reset_calls == reset_before
+    assert worker._active_artifact.adapter_version == 0
+    assert worker.cache_invalidation_count == 1
+    with pytest.raises(PublishBarrierError, match="awaiting ACK"):
+        coord.assert_ready_for_sampling(expected_version=1)
+
+    # Case 2: add_lora returns True, reset_prefix_cache returns False -> rolls back & blocks ACK.
+    coord2 = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
+    stub_llm.llm_engine.add_result = True
+    stub_llm.reset_result = True
+    coord2.publish_and_apply_to_workers([worker], v0_dir, adapter_version=0, step=0)
+    inv_before = worker.cache_invalidation_count
+    stub_llm.reset_result = False
+    with pytest.raises(PublishBarrierError, match="vLLM reset_prefix_cache returned False"):
+        coord2.publish_and_apply_to_workers([worker], v2_dir, adapter_version=2, step=2)
+    assert stub_llm.llm_engine.removed_ids == [3]  # lora_int_id = version(2) + 1
+    assert worker._active_artifact.adapter_version == 0
+    assert worker.cache_invalidation_count == inv_before
+    with pytest.raises(PublishBarrierError, match="awaiting ACK"):
+        coord2.assert_ready_for_sampling(expected_version=2)
 
 
 def test_hy41_i4_three_view_anti_echo_and_rl_kernel_mode_audit_cpu():
