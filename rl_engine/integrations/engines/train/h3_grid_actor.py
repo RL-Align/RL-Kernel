@@ -79,6 +79,14 @@ def _world(group) -> tuple[int, int]:
     return 0, 1
 
 
+def _refuse_failed_export(errors: Iterable[str | None]) -> None:
+    """Raise if the LoRA export failed on any rank: ``errors`` is every rank's, in rank order."""
+
+    failed = [(rank, error) for rank, error in enumerate(errors) if error is not None]
+    if failed:
+        raise RuntimeError(f"the LoRA export failed on ranks {failed}")
+
+
 def _as_param(tensor: torch.Tensor, *, requires_grad: bool) -> nn.Parameter:
     """``tensor`` as a parameter over the same storage."""
 
@@ -603,14 +611,16 @@ class H3GridActor:
         outputs = [tuple(t.to(device) for t in merged[n][1]) for n in range(len(passes))]
         return losses, outputs
 
-    def _everyone(self, value: Any) -> list[Any]:
-        """``value`` of every rank of the group."""
+    def _everyone(self, value: Any, *, replicas: bool = False) -> list[Any]:
+        """``value`` of every rank of the group, or with ``replicas`` of every DP replica (the
+        whole world)."""
 
-        if self.world == 1:
-            return [value]
-        out: list[Any] = [None] * self.world
-        dist.all_gather_object(out, value, group=self.group)
-        return out
+        group, world = (None, dist.get_world_size()) if replicas else (self.group, self.world)
+        everyone: list[Any] = [value]
+        if world > 1:
+            everyone = [None] * world
+            dist.all_gather_object(everyone, value, group=group)
+        return everyone
 
     def finish_grads(self) -> None:
         """Before the clip: every rank takes global rank 0's refiner gradients (see module doc).
@@ -792,21 +802,18 @@ class H3GridActor:
         except Exception as exc:  # reported to every rank, then raised there
             error = f"{type(exc).__name__}: {exc}"
             digests_here = {}
-        mine = (tp_rank, digests_here, error)
-        everyone: list[Any] = [mine]
-        # with DP the agreement spans every replica: the whole world
-        group, world = (None, dist.get_world_size()) if self.dp > 1 else (self.group, self.world)
-        if world > 1:
-            everyone = [None] * world
-            dist.all_gather_object(everyone, mine, group=group)
-        failed = [(rank, err) for rank, (_, _, err) in enumerate(everyone) if err is not None]
-        if failed:
-            raise RuntimeError(f"the LoRA export failed on ranks {failed}")
+        everyone = self._everyone((tp_rank, digests_here, error), replicas=self.dp > 1)
+        _refuse_failed_export(err for _, _, err in everyone)
         _agree([(tp_rank, digests) for tp_rank, digests, _ in everyone])
+        return self._exported(path, digests_here)
+
+    def _exported(self, path: str, digests: dict[str, str]) -> dict[str, Any]:
+        """What ``export`` returns: this rank's file, the rollout's path pattern, the digests."""
+
         return {
             "path": path,
-            "rollout_source": os.path.join(folder, "rank{rank}.pt"),
-            "digests": digests_here,
+            "rollout_source": os.path.join(os.path.dirname(path), "rank{rank}.pt"),
+            "digests": digests,
             "scale": self.scale,
         }
 
@@ -928,29 +935,20 @@ class H3GridActor:
             error = f"{type(exc).__name__}: {exc}"
         digests = None if merged is None or error else merged["digests"]
         everyone = self._everyone((self.grid.tp_rank, self.grid.cp_rank, digests, error))
-        failed = [(rank, e) for rank, (*_, e) in enumerate(everyone) if e is not None]
-        if failed:
-            raise RuntimeError(f"the LoRA export failed on ranks {failed}")
+        _refuse_failed_export(e for *_, e in everyone)
         _agree([(t, d) for t, _, d, _ in everyone if d is not None])
         try:
             if merged is not None:
                 os.replace(path + ".tmp", path)
         except OSError as exc:
             error = f"{type(exc).__name__}: {exc}"
-        failed = [(rank, e) for rank, e in enumerate(self._everyone(error)) if e is not None]
-        if failed:
-            raise RuntimeError(f"the LoRA export failed on ranks {failed}")
+        _refuse_failed_export(self._everyone(error))
         mine = next(
             d
             for t, c, d, _ in everyone
             if d is not None and (t, c) == (self.grid.tp_rank, self.grid.cp_rank)
         )
-        return {
-            "path": path,
-            "rollout_source": os.path.join(folder, "rank{rank}.pt"),
-            "digests": mine,
-            "scale": self.scale,
-        }
+        return self._exported(path, mine)
 
     def checkpoint_state(self, optimizer: torch.optim.Optimizer | None = None) -> dict[str, Any]:
         """This rank's LoRA, optimizer and RNG state (the engine saves one file per rank)."""
