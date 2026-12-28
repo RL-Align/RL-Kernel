@@ -38,6 +38,9 @@ class _IdentityProjection:
         self.weight = torch.empty(0, dtype=dtype)
         self.linear_1 = self
 
+    def named_parameters(self):  # Diffusers 0.43 reads the dtype from here
+        return [("weight", self.weight)]
+
     def __call__(self, value):
         return value
 

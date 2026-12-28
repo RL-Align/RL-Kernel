@@ -15,6 +15,7 @@ from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.reference.conditioning.conditioning_noise_mix import NativeConditioningNoiseMixOp
 from rl_engine.runtime.registry import KernelRegistry, OpBackend
+from rl_engine.validation.models.h3_conditioning_noise import scale_noise_variant
 from rl_engine.validation.operators import run_operator_suite
 from rl_engine.validation.operators.operator_specs import make_candidate, make_operator_case
 
@@ -264,6 +265,8 @@ def test_forward_and_gradients_against_fp32_reference(dtype, shape, device):
 def test_forward_and_gradients_match_diffusers(
     diffusers_scheduler, dtype, shape, time_kind, device
 ):
+    if time_kind == "float" and scale_noise_variant(diffusers_scheduler) != "sample_dtype":
+        pytest.skip("this Diffusers computes 1 - t of a Python float in double precision")
     sample, noise, grad = [value.to(device) for value in _make_tensors(shape, dtype)]
     sample.requires_grad_()
     noise.requires_grad_()

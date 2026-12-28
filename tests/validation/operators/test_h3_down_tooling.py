@@ -259,6 +259,7 @@ def test_failed_run_renders_summary_without_inventing_charts(tmp_path):
 
 
 def test_plot_pipeline_with_explicitly_synthetic_test_data(tmp_path):
+    pytest.importorskip("matplotlib")
     checks = [
         {
             "judgment": "forward_accuracy" if name == "y" else "gradient_accuracy",

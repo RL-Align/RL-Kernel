@@ -15,13 +15,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from PIL import Image
 
 from rl_engine.models.minimax_h3 import fingerprint as fp
 from rl_engine.models.minimax_h3 import packed_layout as pl
 from rl_engine.models.minimax_h3 import ref2va
 from rl_engine.models.minimax_h3.trajectory import tensor_digest
 
+Image = pytest.importorskip("PIL.Image")
 REPO = Path(__file__).resolve().parents[3]
 PROMPT = "<Picture 1> rides <Video 1> while <Audio 1> plays"
 
