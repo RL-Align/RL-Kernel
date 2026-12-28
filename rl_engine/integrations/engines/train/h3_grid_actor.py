@@ -5,7 +5,7 @@
 ``final_distributed_h3_run``).
 
 ``H3GridActor`` turns the weight-sharded model of ``h3_sharded_load`` with the LoRA of
-``h3-parallel-lora-v1`` into something a training engine can step:
+``h3-parallel-lora-v2`` into something a training engine can step:
 
 * **Parameters.** Every LoRA shard a block holds becomes an ``nn.Parameter`` in place (the block
   keeps reading the same storage), in a fixed order: block, target (``parallel_lora.TARGETS``),

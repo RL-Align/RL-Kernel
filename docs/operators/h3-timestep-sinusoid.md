@@ -111,14 +111,12 @@ three checks: every row computed alone vs inside full batches of 64, 257 and 204
 "no" means that at least one row, sub-batch or gradient differed. [`timestep_sinusoid.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr483/reports/experiments/h3-prior-art-b200/timestep_sinusoid.json)
 was written from a clean tree at `0d3794de` (`7a82917` in the JSON, see the note before Tests).
 
-Libraries that do not import are skipped and recorded as unavailable in the report.
-
 ### Direct bitwise comparison
 
 Equal FP64 errors do not show equal bits, so the candidates are also compared byte for byte.
-Every candidate above runs on identical inputs:
-2^20 uniform timesteps, every 997th FP32 bit pattern in [0, 1], and a 100001-point grid. It
-compares each output with diffusers' path and with this kernel. The comparison also includes this
+Every candidate above ran on identical inputs:
+2^20 uniform timesteps, every 997th FP32 bit pattern in [0, 1], and a 100001-point grid. Each
+output was compared with diffusers' path and with this kernel. The comparison also included this
 kernel compiled with `--use_fast_math`, which the build refuses (see Known Limitations).
 
 ![timestep_sinusoid bitwise comparison](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr483/reports/experiments/h3-bitwise-reuse-b200/timestep_sinusoid.png)

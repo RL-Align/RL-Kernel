@@ -12,7 +12,7 @@ import math
 import torch
 
 # DeterministicCollective sends all-gathers whose output is at most this many bytes
-# through a single-block byte-copy kernel (csrc/cuda/distributed/
+# through a single-block byte-copy kernel (csrc/cuda/collectives/
 # deterministic_collective.cu, kSingleBlockFastPathMaxBytes) that costs about 4 us per
 # KiB; larger outputs take the multi-block path, which costs a flat 55-65 us for 2 and 4 ranks
 # (about 90 us for 8) at any output size. Padding a shard past the threshold therefore pays for

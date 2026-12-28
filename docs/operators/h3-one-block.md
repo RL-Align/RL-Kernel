@@ -45,7 +45,7 @@ forward = run_block_case(weights, layout="small", ops=ops)    # per node, first_
 backward = run_block_backward(weights, layout="small", ops=ops)
 ```
 
-The CLI writes the JSON evidence and the plot script renders it:
+The CLI writes the JSON evidence:
 
 ```bash
 python tools/weights/prepare_h3_weights.py --out <dir> --block   # shard 1 of 14, ~4.8 GB

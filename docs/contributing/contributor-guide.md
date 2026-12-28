@@ -53,7 +53,7 @@ The model directories currently have different implementation states:
 | Qwen3-8B Dense | rl_engine/models/qwen3/ | Existing specification and reference assembly migrated | spec.py, reference.py, and tests/models/qwen3/ |
 | DeepSeek V4 | rl_engine/models/deepseek_v4/ | Reserved package; adaptation is not implemented | Add the model specification and required operator mapping |
 | Gemma | rl_engine/models/gemma/ | Reserved package; adaptation is not implemented | Add the model specification and required operator mapping |
-| MiniMax H3 | rl_engine/models/minimax_h3/ | Reserved package; adaptation is not implemented | Add the model specification and required operator mapping |
+| MiniMax H3 | rl_engine/models/minimax_h3/ | Implemented; see the MiniMax-H3 pages under docs/operators/ | fingerprint.py, runtime.py, and tests/models/minimax_h3/ |
 
 An existing implementation is not a blanket certification of every model size,
 dtype, hardware platform, topology, or training framework. State those dimensions

@@ -123,14 +123,11 @@ three checks: every row computed alone vs inside full batches of 64, 257 and 204
 "no" means that at least one row, sub-batch or gradient differed. [`norm_modulate.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr487/reports/experiments/h3-prior-art-b200/norm_modulate.json)
 was written from a clean tree at `f6ad7a23` (`ee83dec` in the JSON, same rewrite).
 
-Libraries that do not import are skipped and recorded as unavailable in the report.
-
 ### Direct bitwise comparison
 
 Equal FP64 errors do not show equal bits, so the candidates are also compared byte for byte.
-Every candidate above runs on identical inputs
-(each global batch-invariant mode in its own process) and compares every output and leaf
-gradient with diffusers' path and with this kernel.
+Every candidate above ran on identical inputs (each global batch-invariant mode in its own
+process); every output and leaf gradient was compared with diffusers' path and with this kernel.
 
 ![norm_modulate bitwise comparison](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr487/reports/experiments/h3-bitwise-reuse-b200/norm_modulate.png)
 

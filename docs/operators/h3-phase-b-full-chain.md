@@ -17,7 +17,7 @@ Module: `rl_engine/models/minimax_h3/full_chain.py`. Runner:
 | --- | --- | --- |
 | `request` | the request spec, the prompt and the raw media, hashed | this row |
 | `media_preprocess` | canvas, keyframes / normalized references, VAE input pixels and waveforms | `fl2va_pipeline_contract`, `ref2va_pipeline_contract` |
-| `text_conditions` | `prompt_embeds` (layer-50 hidden state) and per-row modality tags | `qwen3vl_layer50_contract` (pinned features until it lands) |
+| `text_conditions` | `prompt_embeds` (layer-50 hidden state) and per-row modality tags | `qwen3vl_layer50_contract`, or pinned features |
 | `visual_vae_encode` | keyframe / reference latents: posterior sample, seed 42, FP16 rounding, normalization | `visual_vae_contract` |
 | `audio_vae_encode` | reference soundtrack rows: posterior mean, mono micro-batch, channel-major rows | `audio_vae_contract` |
 | `packed_layout` | the sealed packed-layout artifact and its five index tensors | pipeline contracts |
@@ -95,7 +95,7 @@ evidence is given only for retained tensors whose digests are the recorded ones.
   or media. Its provenance (`source: pinned-precomputed`, producer, file sha256) is recorded
   in the `text_conditions` stage. The runner's `pin-text` produces such files with Diffusers'
   own `MiniMaxH3FL2VATextEncoderStep` / `MiniMaxH3Ref2VATextEncoderStep` and the released
-  Qwen3-VL. When `qwen3vl_layer50_contract` lands, its encoder implements the same protocol.
+  Qwen3-VL. `Qwen3VLLayer50Conditioner` runs `qwen3vl_layer50_contract` behind the same protocol.
 - **Transformer.** `TransformerDenoiser(model, variant=..., mode=...)` wraps a
   `MiniMaxH3Transformer3DModel` (or anything with its signature and module names).
   - `variant` is the checkpoint partition the weights came from. A layout of the other

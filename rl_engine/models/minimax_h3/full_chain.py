@@ -32,8 +32,8 @@ packed_layout -> initial_rows -> schedule -> denoise -> unpack -> video_decode -
 * **Drift injection.** :class:`DriftInjection` perturbs one value by one ULP at a chosen
   stage, step, transformer module and row, so a test can prove the report localizes it.
 
-The text encoder sits behind :class:`TextConditioner`. Until the layer-50 contract lands,
-:class:`PinnedTextFeatures` replays features precomputed by the released conditioner,
+The text encoder sits behind :class:`TextConditioner`: :class:`Qwen3VLLayer50Conditioner`, or
+:class:`PinnedTextFeatures`, which replays features precomputed by the released conditioner,
 bound to the exact conditioner input (prompt and preprocessed media) they were computed
 from, and every artifact says so in its ``text_conditions`` provenance.
 
@@ -247,7 +247,7 @@ class TextConditions:
 
 
 class TextConditioner(Protocol):
-    """The text-encoder stage. ``qwen3vl_layer50_contract`` will provide the strict one."""
+    """The text-encoder stage: our layer-50 conditioner or pinned features."""
 
     def encode(self, request: TextRequest) -> TextConditions: ...
 
