@@ -835,6 +835,9 @@ void dsv4_ds_mla_gather(torch::Tensor cache, int64_t block_size, torch::Tensor s
                         torch::Tensor out);
 void dsv4_save_states(torch::Tensor kv, torch::Tensor score, torch::Tensor ape,
                       torch::Tensor positions, torch::Tensor state, torch::Tensor slots);
+// Kimi-K3.1 operator trace deterministic GPU row fingerprint (csrc/cuda/utils/k31_row_fingerprint.cu)
+torch::Tensor k31_row_fingerprint_cuda(torch::Tensor x);
+torch::Tensor k31_row_fingerprint_diff_cuda(torch::Tensor hash_a, torch::Tensor hash_b);
 // Kimi-K3.1 hybrid state cache (csrc/cuda/attention/k31_hybrid_cache.cu)
 void k31_kda_state_scatter_cuda(torch::Tensor src_recurrent, torch::Tensor src_conv,
                                 torch::Tensor pool_recurrent, torch::Tensor pool_conv,
