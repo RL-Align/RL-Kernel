@@ -300,8 +300,7 @@ Under CP, `dA` and `dB` sum over tokens from the rows of every CP rank, gathered
 `strict_lora_linear`; where a sum crosses units, the canonical run sums the 8 units and is as close
 to FP64 as `strict_lora_linear` (FP32 adapters: `dA` 3.7e-7 against 9.3e-7 for Q on the released
 block 0). `lora_counted` says which rank counts each LoRA tensor in a gradient norm (TP-replicated
-tensors on TP rank 0, CP rank 0 only), and `to_rollout_layout` gives upstream `map_lora_tensors`'s
-vLLM-Omni names and `fc1` order (`[gate, up]`, `A` shared).
+tensors on TP rank 0, CP rank 0 only).
 
 The full-model runner takes `--lora-rank R --lora-alpha A --lora-seed S [--lora-b-zero]`: every
 block gets a seeded LoRA (`h3_lora.make_block_lora`: `A ~ N(0, 1/R)`, `B` random or the recipe's
