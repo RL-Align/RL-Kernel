@@ -451,19 +451,6 @@ def plan_tiles(
     )
 
 
-def blend_weights(
-    extent: int, dtype: torch.dtype, device: torch.device | str | None = None
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Linear cross-fade weights of ``AutoencoderKLMiniMaxH3._blend``, in ``dtype``.
-
-    ``positions / extent`` divides a tensor by a Python scalar, which CUDA evaluates as a
-    multiply by the reciprocal; callers comparing devices must account for that.
-    """
-
-    positions = torch.arange(extent, device=device, dtype=dtype)
-    return 1 - positions / extent, positions / extent
-
-
 # --- pinned preprocessing -----------------------------------------------------------------
 
 
