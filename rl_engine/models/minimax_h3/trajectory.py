@@ -51,9 +51,10 @@ def tensor_digest(tensor: Any) -> str:
     import torch
 
     cpu = tensor.detach().contiguous().cpu()
-    header = f"{cpu.dtype}|{tuple(cpu.shape)}|".encode()
-    raw = cpu.reshape(-1).view(torch.uint8).numpy().tobytes() if cpu.numel() else b""
-    return hashlib.sha256(header + raw).hexdigest()
+    digest = hashlib.sha256(f"{cpu.dtype}|{tuple(cpu.shape)}|".encode())
+    if cpu.numel():
+        digest.update(cpu.reshape(-1).view(torch.uint8).numpy())  # hashed in place, not copied
+    return digest.hexdigest()
 
 
 def f32_hex(value: float) -> str:

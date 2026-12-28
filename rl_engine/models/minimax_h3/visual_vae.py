@@ -670,10 +670,8 @@ def output_digests(rows: Sequence[torch.Tensor]) -> tuple[str, list[str]]:
     """``tensor_digest`` of ``torch.cat(rows)`` and of every row, without copying the bytes.
 
     The values equal ``trajectory.tensor_digest``, i.e. SHA-256 over ``"{dtype}|{shape}|"``
-    and the raw bytes. That helper copies each tensor twice before hashing, which costs
-    hundreds of milliseconds on a decoded video. Here the rows are hashed in place, and with
-    a single row the whole-tensor digest is the row digest (same dtype, shape and bytes), so
-    every byte is hashed once.
+    and the raw bytes. The rows are hashed in place, and with a single row the whole-tensor
+    digest is the row digest (same dtype, shape and bytes), so every byte is hashed once.
     """
 
     if not rows:
