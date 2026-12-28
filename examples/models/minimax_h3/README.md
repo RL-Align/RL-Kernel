@@ -93,7 +93,7 @@ model paths are byte-identical to this checkout's. After all seeds finish, `gene
 runs the quality comparison. Each GPU job uses one B200 and about 512 GB of host
 memory.
 
-Status of the full-model qualification (evidence in `reports/experiments/h3-full-model-b200/`):
+Status of the full-model qualification (B200):
 numerical acceptance (50-block forward/backward under the provider-ensemble rule) has
 passed; three-seed candidate generation has run, and its quality comparison has **not**
 passed the bounds fixed before generation (seed 44 passes, seeds 42 and 43 do not). The

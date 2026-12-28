@@ -175,15 +175,24 @@ N=1000): launch and host-sync overhead may well exceed the arithmetic — the
 benchmark reports what is measured, it does not assume the device path wins.
 N=1000000 is a dedup stress case, not a typical workload.
 
-Measured on RTX 4090D (torch 2.5.1+cu121, Triton 3.1.0, 100 samples/case):
-at N=25/50/1000 the device path C is 2.5–3.2x slower than B (B/C median
-0.315–0.403, every case separated from dispersion). C wins only at the N=1e6
-dedup stress case: 51.98x at shift=12 (separated), while shift=3 is 7.9x and
-within dispersion, so it is not claimed. The N=1e6 CPU medians are noisy
-(B stdev ≈ 44 ms at shift=12), so the 51.98x ratio passes the dispersion
-check only by a small margin. See Known Limitations and the raw JSON, CUDA
-test results, source hashes, and reproduction commands in the
-[4090D evidence report](https://github.com/RL-Align/RL-Kernel/tree/test-h3/reports/experiments/h3-sigma-schedule).
+Median of 100 calls per case, after five warm-up calls (both with Triton 3.1.0):
+
+| Case | RTX 4090D, torch 2.5.1+cu121: B (ms) | C (ms) | B/C | H800 PCIe, torch 2.5.1+cu124: B (ms) | C (ms) | B/C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| N=25, shift=3 | 0.0416 | 0.1155 | 0.36x | 0.0551 | 0.0926 | 0.60x |
+| N=25, shift=12 | 0.0419 | 0.1329 | 0.32x | 0.0554 | 0.0913 | 0.61x |
+| N=50, shift=3 | 0.0452 | 0.1128 | 0.40x | 0.0556 | 0.0918 | 0.61x |
+| N=50, shift=12 | 0.0450 | 0.1135 | 0.40x | 0.0554 | 0.0887 | 0.62x |
+| N=1000, shift=3 | 0.0461 | 0.1148 | 0.40x | 0.0598 | 0.0907 | 0.66x |
+| N=1000, shift=12 | 0.0467 | 0.1160 | 0.40x | 0.0609 | 0.0892 | 0.68x |
+| N=1000000, shift=3 | 7.9186 | 1.0032 | 7.89x | 5.5054 | 1.3377 | 4.12x |
+| N=1000000, shift=12 | 48.3711 | 0.9306 | 51.98x | 5.8109 | 1.3374 | 4.34x |
+
+The two hosts have different CPUs, so their columns are not comparable with each
+other. On both, C is slower at every typical size (N=25/50/1000) and wins only at
+the N=1e6 dedup stress case. On the 4090D host the N=1e6 CPU medians are noisy
+(B stdev ≈ 44 ms at shift=12): the 7.89x at shift=3 is within dispersion and is
+not claimed. Path C was bitwise equal to path A in all eight cases on both hosts.
 
 These numbers are the basis for the default: the reference path (B) is the
 legacy `get_op` backend on CUDA because it is 2.5–3.2x faster at every typical
@@ -205,8 +214,8 @@ itself bit-identical to the executed upstream method on those inputs.
 
 ## Known Limitations
 
-- Validated on an x86_64 host with NVIDIA RTX 4090D only (driver 580, torch 2.5.1+cu121,
-  Triton 3.1.0); other GPUs/drivers/Triton versions are not validated. On
+- Validated on x86_64 hosts with an NVIDIA RTX 4090D and an H800 PCIe (driver 580,
+  torch 2.5.1, Triton 3.1.0); other GPUs/drivers/Triton versions are not validated. On
   Triton 3.0.0 the `tl.fdiv(..., ieee_rounding=True)` flag was measured NOT
   correctly rounded, which is why the linspace step uses libdevice `div_rn`
   and the shift transform uses inline PTX `div.rn.f32`.

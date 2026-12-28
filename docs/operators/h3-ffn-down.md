@@ -197,16 +197,11 @@ canonical autograd session or full dW invariance matrix. It remains prior art.
 
 ## Evidence and implementation inventory
 
-[Compact historical results](h3-ffn-down-results.json) retain the complete matrix
-summary, forward/dX/dW tolerances and worst errors, replay digests, representative
-timings, rejected native results and original bundle hashes. Full reports, samples,
-traces and raw originals are preserved privately. This is a selected derivative,
-not a lossless report or a new GPU run. The complete historical report derivatives
-are available with device UUIDs removed at the links below. These
-downloads preserve every case, check, trace and timing sample, including rejected
-native results. Raw private originals are unchanged. The historical
-JSON retains its original FP32-dot trace wording; the corrected BF16 MMA / FP32
-accumulation description above applies to that unchanged device computation.
+The complete historical reports are available with device UUIDs removed at the
+links below. These downloads preserve every case, check, trace and timing sample,
+including rejected native results. Raw private originals are unchanged. The
+historical JSON retains its original FP32-dot trace wording; the corrected BF16 MMA /
+FP32 accumulation description above applies to that unchanged device computation.
 
 | Historical report download | SHA256 |
 |---|---|
@@ -245,7 +240,7 @@ corrects the arithmetic description and changes wrapper preparation and gradient
 tracing, while preserving the device kernel, launch settings and canonical
 reduction arithmetic. The H100 results above remain historical and were not
 rerun for this fix; they do not measure the updated wrapper or establish its
-GPU acceptance. Original reports, summary bytes and evidence pins are unchanged.
+GPU acceptance. Original reports and evidence pins are unchanged.
 
 Local review-fix checks on 2026-10-26: **56 passed, 3 skipped** across
 `tests/ops/gemm/test_h3_ffn_down.py`, `tests/runtime/test_kernel_registry.py`

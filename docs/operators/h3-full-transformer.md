@@ -20,7 +20,7 @@ with the pinned checkpoint (`MiniMaxAI/MiniMax-H3@42ed227`, all 14 shards, sha25
   (video + audio, FP32 latents) run in two layouts - the request alone, and as row 1 of a
   batch of 2 - sealed with the trajectory artifact and compared with `drift_report`.
 
-## Result (H100, `reports/experiments/h3-full-transformer-h100/`)
+## Result (H100)
 
 The numbers below were measured before `proj_in`/`proj_out` were bound to the merged video
 projection rows (#562, #646); the "diagnostic" row used the `h3_projection` GEMM instead. A
@@ -51,12 +51,10 @@ those two modules to `video_input_projection_fp32` / `video_output_projection_fp
 - Parameter-gradient fingerprints are GPU-side position-weighted checksums, not SHA-256.
 - Sampler is the deterministic Euler ODE; the stochastic `cps` transition is a separate row.
 
-## Hopper evidence chart
+## Hopper evidence
 
-These outputs and figures are not part of this diff; they are on the fork's `pr_assets` branch (links in the PR description).
-Three seeds of the single-vs-batched Euler control (`reports/experiments/h3-full-transformer-h100/dual_trajectory_seed{11,22,33}[_diag].json`, plus the original
-`dual_trajectory.json`) and the strict-vs-provider comparison of the 33B forward/backward
-(`full_transformer.json`).
+Three seeds of the single-vs-batched Euler control and the strict-vs-provider comparison of the
+33B forward/backward.
 
 * provider: the two paths differ at every step (max abs 0.25-0.54 on step 0).
 * RL-Kernel strict: the first difference is 4.3e-6 to 4.8e-6 and comes from the video `proj_in`/`proj_out`, which were provider arithmetic in that run; the difference then grows through the sampler on some seeds.

@@ -86,8 +86,7 @@ used when `RL_KERNEL_H3_WEIGHTS` points at them.
 
 ## Performance (H100 SXM, torch 2.13, forward, provider = cuBLAS with TF32 off)
 
-Evidence: `reports/experiments/h3-projection-rows-h100/bench.json` from
-`tools/validation/models/h3_projection_bench.py` (forward only).
+Measured with `tools/validation/models/h3_projection_bench.py` (forward only).
 
 | Row | T = 64 | T = 1024 | T = 4096 |
 | --- | --- | --- | --- |
@@ -117,9 +116,7 @@ determinism; fused vs separate QKV forward and backward bitwise; registry dispat
 
 ## Hopper evidence (H100)
 
-These outputs and figures are not part of this diff; they are on the fork's `pr_assets` branch (links in the PR description).
-`reports/experiments/h3-projection-rows-h100/bench.json` (from `tools/validation/models/h3_projection_bench.py`) and the chart in the PR description record
-forward time and relative error vs an FP64 `F.linear`, per row and token count, for the RL-Kernel operator and the cuBLAS provider
+`tools/validation/models/h3_projection_bench.py` records forward time and relative error vs an FP64 `F.linear`, per row and token count, for the RL-Kernel operator and the cuBLAS provider
 (the Performance table above). The fixed-order kernels are 1.3x to 2.2x slower than cuBLAS on the BF16 rows and 2.2x to 4.3x on
 `audio_input_projection_fp32`; `audio_output_projection_fp32` (FP32, K=5376, ieee
 precision, 64x64x32 tile) is the slowest (3.5x to 12x) and is the first candidate for a per-row tile sweep. Strict mode forbids
