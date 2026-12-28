@@ -55,7 +55,7 @@ def test_reference(weights):
     prefix_out[0, 809] = 5
     prefix_out[0, 810:813] = torch.tensor([-6, 3, -3], device="cuda")[:, None] * 2**-18
     total = (prefix_out.double() * mask[..., None]).sum(1)
-    spacing = 2 ** (total.abs().log2().floor() - 7)
+    spacing = torch.exp2((total.abs().log2().floor() - 7).clamp_min(-133))
     total = (total / spacing).round() * spacing
     count = mask.sum(1, keepdim=True)
     mean = (total / count.bfloat16()).bfloat16()
@@ -86,12 +86,16 @@ def test_batch_size(weights):
 def test_padding(weights):
     """Other content in the masked tokens, and none at all."""
     prefix_out, mask = make_prefix(4, text_lengths=(45,))
+    prefix_out[..., 0] = -0.0
     g = torch.randn(4, device="cuda")
 
     def result(*prefix):
-        return run(lambda *w: value_head(*prefix, dict(zip(weights, w))), [*weights.values(), g])
+        inputs = [*weights.values(), g]
+        gradients = run(lambda *w: value_head(*prefix, dict(zip(weights, w))), inputs)
+        return [prefix_mean(*prefix).float(), *gradients]
 
     expected = result(prefix_out, mask)
+    assert expected[0][:, 0].signbit().all()
     assert all_bits_equal(
         result(prefix_out.masked_fill(~mask[..., None], torch.nan), mask), expected
     )

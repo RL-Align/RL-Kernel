@@ -8,6 +8,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from rl_engine.reference.reduction import ordered
+
 
 def prefix_mean(prefix_out: Tensor, prefix_mask: Tensor) -> Tensor:
     """BF16 mean ``[B, N]`` of the BF16 tokens ``[B, T, N]`` where the bool mask ``[B, T]`` is set.
@@ -15,11 +17,13 @@ def prefix_mean(prefix_out: Tensor, prefix_mask: Tensor) -> Tensor:
     The sum, the token count and the quotient each round to BF16. An FP32 sum can round to the other
     side of a midpoint, so the sum runs in FP64, over the same pairs of tokens for every batch size.
     """
-    total = prefix_out.masked_fill(~prefix_mask[..., None], 0).double()
-    while total.shape[1] > 1:
-        total = F.pad(total, (0, 0, 0, total.shape[1] % 2))
-        total = total[:, ::2] + total[:, 1::2]
+    tokens = prefix_out.shape[1]
+    padding = (1 << (tokens - 1).bit_length()) - tokens  # to a power of two for the ordered sum
+    valid = F.pad(prefix_mask, (0, padding))[..., None]
+    # Adding -0.0 changes no bit, while 0.0 would turn a sum of -0.0 into 0.0.
+    terms = F.pad(prefix_out, (0, 0, 0, padding)).masked_fill(~valid, -0.0)
+    total = ordered.sum(terms.double(), axis=1)
     # A cast from FP64 to BF16 rounds twice, to FP32 first.
-    significand, exponent = torch.frexp(total[:, 0])
+    significand, exponent = torch.frexp(total)
     total = torch.ldexp((significand * 256).round(), exponent - 8).bfloat16()
     return total / prefix_mask.sum(1, keepdim=True)
