@@ -1036,8 +1036,6 @@ def k31_fixture_synth_mxfp4(
     col_offset: int,
 ) -> list[torch.Tensor]: ...
 def k31_fixture_checksum_u64(input: torch.Tensor, seed: int) -> torch.Tensor: ...
-def k31_row_fingerprint(x: torch.Tensor) -> torch.Tensor: ...
-def k31_row_fingerprint_diff(hash_a: torch.Tensor, hash_b: torch.Tensor) -> torch.Tensor: ...
 def k31_det_fixed_order_reduce(
     partials: torch.Tensor,
     rank_order: torch.Tensor | None = None,
@@ -1054,13 +1052,3 @@ def k31_ep_token_ownership_map(
     num_experts: int,
     ep_world: int,
 ) -> list[torch.Tensor]: ...
-def k31_lora_epilogue_add(
-    y_base: torch.Tensor, delta: torch.Tensor, scale: float
-def k31_grouped_expert_lora_down(
-    x: torch.Tensor, lora_a: torch.Tensor, expert_ids: torch.Tensor
-def k31_grouped_expert_lora_up_add(
-    y_base: torch.Tensor,
-    h: torch.Tensor,
-    lora_b: torch.Tensor,
-    expert_ids: torch.Tensor,
-    scale: float,

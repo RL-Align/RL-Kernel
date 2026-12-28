@@ -1200,14 +1200,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Kimi-K3.1 bit-exact batch-invariant 64-bit per-row fingerprint (CUDA)");
     m.def("k31_row_fingerprint_diff", &k31_row_fingerprint_diff_cuda,
           "Kimi-K3.1 GPU row fingerprint diff: returns int64[2] = [mismatch_count, first_row]");
-    m.def("k31_kda_state_scatter", &k31_kda_state_scatter_cuda,
-          "Kimi-K3.1 bit-exact KDA recurrent+conv state scatter into slot pool (CUDA)");
-    m.def("k31_kda_state_gather", &k31_kda_state_gather_cuda,
-          "Kimi-K3.1 bit-exact KDA recurrent+conv state gather from slot pool (CUDA)");
-    m.def("k31_dsa_cache_scatter", &k31_dsa_cache_scatter_cuda,
-          "Kimi-K3.1 bit-exact DSA paged latent KV + FP8 index cache scatter (CUDA)");
-    m.def("k31_dsa_cache_gather", &k31_dsa_cache_gather_cuda,
-          "Kimi-K3.1 bit-exact DSA paged latent KV + FP8 index cache gather (CUDA)");
     m.def("k31_lora_epilogue_add", &k31_lora_epilogue_add_cuda,
           "Kimi-K3.1 fused unmerged LoRA epilogue: BF16(FP32(y_base) + scale * delta)");
     m.def("k31_grouped_expert_lora_down", &k31_grouped_expert_lora_down_cuda,
