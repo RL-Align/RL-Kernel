@@ -3509,3 +3509,325 @@ def test_guarded_undo_preserves_external_method_replacement_on_uninstall(monkeyp
     assert vllm_moe._MOE_GDN_GUARD_INIT_MARKER not in vars(TargetModel)
     assert vllm_moe._MOE_GDN_GUARD_FWD_MARKER not in vars(TargetModel)
     assert vllm_runtime.get_active_integration("vllm") is None
+
+
+def test_best_effort_undo_stack_and_mid_install_rollback_preserve_original_exception():
+    from rl_engine.integrations.engines.rollout.vllm.adapter import BestEffortUndoStack
+
+    # (a) BestEffortUndoStack.__exit__ MUST preserve exact original Exception
+    #     or BaseException (KeyboardInterrupt / SystemExit / ValueError) even
+    #     when a cleanup callback raises RuntimeError, while still running every
+    #     remaining cleanup callback and attaching structured error details.
+    for orig_exc in (
+        KeyboardInterrupt("ctrl-c in body"),
+        SystemExit(3),
+        ValueError("original body failure"),
+    ):
+        ran: list[str] = []
+        with pytest.raises(type(orig_exc)) as exc_info:
+            with BestEffortUndoStack(label="unit rollback") as undo:
+                undo.callback(ran.append, "early")
+
+                def boom_cleanup() -> None:
+                    ran.append("boom")
+                    raise RuntimeError("cleanup secondary failure")
+
+                undo.callback(boom_cleanup)
+                undo.callback(ran.append, "late")
+                raise orig_exc
+
+        assert exc_info.value is orig_exc
+        assert ran == ["late", "boom", "early"]
+        cleanup_errors = getattr(exc_info.value, "_rlk_cleanup_errors", ())
+        assert len(cleanup_errors) == 1
+        assert isinstance(cleanup_errors[0], RuntimeError)
+        assert "cleanup secondary failure" in str(cleanup_errors[0])
+        notes = getattr(exc_info.value, "__notes__", [])
+        assert any("cleanup secondary failure" in note for note in notes)
+
+    # (b) Mid-install rollback in moe.py when a restore callback fails MUST
+    #     still restore other patched classes and re-raise the exact original
+    #     install failure (including KeyboardInterrupt) with cleanup summary.
+    fail_second_restore = False
+
+    class SecondFailRestoreMeta(type):
+        def __setattr__(cls, name: str, value: object) -> None:
+            if fail_second_restore and name == "forward":
+                raise RuntimeError("second restore boom")
+            super().__setattr__(name, value)
+
+    class ThirdFailInstallMeta(type):
+        def __setattr__(cls, name: str, value: object) -> None:
+            nonlocal fail_second_restore
+            if name == "__init__":
+                # Arm SecondModel restore failure right as ThirdModel fails install.
+                fail_second_restore = True
+                raise KeyboardInterrupt("install interrupted on third")
+            super().__setattr__(name, value)
+
+    class FirstModel:
+        def __init__(self) -> None:
+            self.layers = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class SecondModel(metaclass=SecondFailRestoreMeta):
+        def __init__(self) -> None:
+            self.layers = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class ThirdModel(metaclass=ThirdFailInstallMeta):
+        def __init__(self) -> None:
+            self.layers = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    orig_first_init, orig_first_fwd = FirstModel.__init__, FirstModel.forward
+    orig_second_init = SecondModel.__init__
+    orig_third_init, orig_third_fwd = ThirdModel.__init__, ThirdModel.forward
+
+    with pytest.raises(KeyboardInterrupt, match="install interrupted on third") as ki_info:
+        vllm_moe.install_qwen_moe_hybrid_gdn_guard(
+            model_classes=(FirstModel, SecondModel, ThirdModel)
+        )
+    fail_second_restore = False
+
+    # Original KeyboardInterrupt preserved with secondary restore error attached!
+    cleanup_errors = getattr(ki_info.value, "_rlk_cleanup_errors", ())
+    assert len(cleanup_errors) == 1
+    assert isinstance(cleanup_errors[0], RuntimeError)
+    assert "second restore boom" in str(cleanup_errors[0])
+    assert any("second restore boom" in n for n in getattr(ki_info.value, "__notes__", []))
+    # FirstModel (and SecondModel.__init__ + ThirdModel) MUST be completely clean!
+    assert FirstModel.__init__ is orig_first_init
+    assert FirstModel.forward is orig_first_fwd
+    assert vllm_moe._MOE_GDN_GUARD_INIT_MARKER not in vars(FirstModel)
+    assert vllm_moe._MOE_GDN_GUARD_FWD_MARKER not in vars(FirstModel)
+    assert SecondModel.__init__ is orig_second_init
+    assert vllm_moe._MOE_GDN_GUARD_INIT_MARKER not in vars(SecondModel)
+    assert ThirdModel.__init__ is orig_third_init
+    assert ThirdModel.forward is orig_third_fwd
+    assert vllm_moe._MOE_GDN_GUARD_INIT_MARKER not in vars(ThirdModel)
+    assert vllm_moe._MOE_GDN_GUARD_FWD_MARKER not in vars(ThirdModel)
+
+
+def test_transactional_patch_order_rolls_back_cleanly_on_base_exception_at_every_step(
+    monkeypatch,
+):
+    from rl_engine.integrations.engines.rollout.vllm.adapter import BestEffortUndoStack
+
+    # Helper metaclass that records exact setattr order and can inject
+    # KeyboardInterrupt on any chosen attribute write.
+    def _make_fault_meta(state: dict[str, object]) -> type:
+        class FaultMeta(type):
+            def __setattr__(cls, name: str, value: object) -> None:
+                writes = state["writes"]
+                assert isinstance(writes, list)
+                writes.append((cls.__name__, name))
+                if state["fail_cls"] == cls.__name__ and state["fail_attr"] == name:
+                    raise KeyboardInterrupt(f"injected interrupt on {cls.__name__}.{name}")
+                super().__setattr__(name, value)
+
+        return FaultMeta
+
+    # 1. GDN guard: inject KeyboardInterrupt on (a) __init__ write, (b) marker
+    #    write (between wrapper and marker!), (c) forward marker write, and
+    #    (d) second class write. Every case must leave ZERO orphan markers or
+    #    wrappers, and retry must immediately succeed and enforce GDN!
+    for fail_cls, fail_attr in (
+        ("FirstGdn", "__init__"),
+        ("FirstGdn", vllm_moe._MOE_GDN_GUARD_INIT_MARKER),
+        ("FirstGdn", vllm_moe._MOE_GDN_GUARD_FWD_MARKER),
+        ("SecondGdn", "__init__"),
+    ):
+        state: dict[str, object] = {"writes": [], "fail_cls": fail_cls, "fail_attr": fail_attr}
+        FaultMeta = _make_fault_meta(state)
+
+        class FirstGdn(metaclass=FaultMeta):
+            def __init__(self, *, hybrid: bool = False) -> None:
+                self.layers = (
+                    [SimpleNamespace(layer_type="linear_attention", linear_attn=SimpleNamespace())]
+                    if hybrid
+                    else []
+                )
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x
+
+        class SecondGdn(metaclass=FaultMeta):
+            def __init__(self, *, hybrid: bool = False) -> None:
+                self.layers = (
+                    [SimpleNamespace(layer_type="linear_attention", linear_attn=SimpleNamespace())]
+                    if hybrid
+                    else []
+                )
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x
+
+        orig_1_init, orig_1_fwd = FirstGdn.__init__, FirstGdn.forward
+        orig_2_init, orig_2_fwd = SecondGdn.__init__, SecondGdn.forward
+
+        with pytest.raises(
+            KeyboardInterrupt, match=f"injected interrupt on {fail_cls}.{fail_attr}"
+        ):
+            vllm_moe.install_qwen_moe_hybrid_gdn_guard(model_classes=(FirstGdn, SecondGdn))
+
+        # Verify wrapper-before-marker ordering when marker write was reached.
+        writes = state["writes"]
+        assert isinstance(writes, list)
+        if fail_attr == vllm_moe._MOE_GDN_GUARD_INIT_MARKER:
+            assert writes.index(("FirstGdn", "__init__")) < writes.index(
+                ("FirstGdn", vllm_moe._MOE_GDN_GUARD_INIT_MARKER)
+            )
+        if fail_attr == vllm_moe._MOE_GDN_GUARD_FWD_MARKER:
+            assert writes.index(("FirstGdn", "forward")) < writes.index(
+                ("FirstGdn", vllm_moe._MOE_GDN_GUARD_FWD_MARKER)
+            )
+
+        # ZERO orphan wrapper or marker on either class!
+        assert FirstGdn.__init__ is orig_1_init
+        assert FirstGdn.forward is orig_1_fwd
+        assert SecondGdn.__init__ is orig_2_init
+        assert SecondGdn.forward is orig_2_fwd
+        for cls in (FirstGdn, SecondGdn):
+            assert vllm_moe._MOE_GDN_GUARD_INIT_MARKER not in vars(cls)
+            assert vllm_moe._MOE_GDN_GUARD_FWD_MARKER not in vars(cls)
+
+        # Retry immediately succeeds and enforces GDN on both classes!
+        state["fail_cls"] = None
+        state["fail_attr"] = None
+        restore = vllm_moe.install_qwen_moe_hybrid_gdn_guard(model_classes=(FirstGdn, SecondGdn))
+        try:
+            with pytest.raises(RuntimeError, match="unbound linear_attention_layers"):
+                FirstGdn(hybrid=True)
+            with pytest.raises(RuntimeError, match="unbound linear_attention_layers"):
+                SecondGdn(hybrid=True)
+        finally:
+            restore()
+        assert FirstGdn.__init__ is orig_1_init
+        assert SecondGdn.__init__ is orig_2_init
+
+    # 2. Block norm & QK & runtime _patch_class_attr / _patch_class_method:
+    #    inject KeyboardInterrupt on marker write (after wrapper write) and
+    #    verify zero orphan wrapper/marker and clean retry.
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/P")
+    integ = VllmIntegration(plan, rl_kernel_operators={})
+
+    # 2a. install_qwen_moe_ascend_block_norm interrupted on forward marker write.
+    bn_state: dict[str, object] = {
+        "writes": [],
+        "fail_cls": "BnModel",
+        "fail_attr": vllm_moe._MOE_MODEL_FWD_PATCH_MARKER,
+    }
+    BnMeta = _make_fault_meta(bn_state)
+
+    class BnModel(metaclass=BnMeta):
+        def __init__(self, *, hybrid: bool = False) -> None:
+            self.layers = (
+                [SimpleNamespace(layer_type="linear_attention", linear_attn=SimpleNamespace())]
+                if hybrid
+                else []
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    orig_bn_init, orig_bn_fwd = BnModel.__init__, BnModel.forward
+    with pytest.raises(KeyboardInterrupt, match="BnModel"):
+        vllm_moe.install_qwen_moe_ascend_block_norm(
+            integ, model_classes=(BnModel,), bind_fn=lambda inst: None
+        )
+    assert BnModel.__init__ is orig_bn_init
+    assert BnModel.forward is orig_bn_fwd
+    assert vllm_moe._MOE_MODEL_FWD_PATCH_MARKER not in vars(BnModel)
+    bn_state["fail_cls"] = None
+    restore_bn = vllm_moe.install_qwen_moe_ascend_block_norm(
+        integ, model_classes=(BnModel,), bind_fn=lambda inst: None
+    )
+    try:
+        with pytest.raises(RuntimeError, match="unbound linear_attention_layers"):
+            BnModel(hybrid=True)
+    finally:
+        restore_bn()
+    assert BnModel.__init__ is orig_bn_init
+    assert BnModel.forward is orig_bn_fwd
+
+    # 2b. install_qwen_moe_ascend_qk interrupted on marker write (after __init__ write).
+    qk_state: dict[str, object] = {
+        "writes": [],
+        "fail_cls": "QkAttn",
+        "fail_attr": vllm_moe._MOE_ASCEND_QK_PATCH_MARKER,
+    }
+    QkMeta = _make_fault_meta(qk_state)
+
+    class QkAttn(metaclass=QkMeta):
+        def __init__(self) -> None:
+            self.bound = False
+
+    orig_qk_init = QkAttn.__init__
+    with pytest.raises(KeyboardInterrupt, match="QkAttn"):
+        vllm_moe.install_qwen_moe_ascend_qk(
+            integ, attention_classes=(QkAttn,), bind_fn=lambda inst: setattr(inst, "bound", True)
+        )
+    assert QkAttn.__init__ is orig_qk_init
+    assert vllm_moe._MOE_ASCEND_QK_PATCH_MARKER not in vars(QkAttn)
+    qk_state["fail_cls"] = None
+    restore_qk = vllm_moe.install_qwen_moe_ascend_qk(
+        integ, attention_classes=(QkAttn,), bind_fn=lambda inst: setattr(inst, "bound", True)
+    )
+    try:
+        assert QkAttn().bound is True
+    finally:
+        restore_qk()
+    assert QkAttn.__init__ is orig_qk_init
+
+    # 2c. runtime._patch_class_method (and _patch_class_attr) interrupted on
+    #     marker write inside BestEffortUndoStack rolls back wrapper cleanly!
+    rt_state: dict[str, object] = {
+        "writes": [],
+        "fail_cls": "RtTarget",
+        "fail_attr": vllm_runtime._PATCH_MARKER,
+    }
+    RtMeta = _make_fault_meta(rt_state)
+
+    class RtTarget(metaclass=RtMeta):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    orig_rt_fwd = RtTarget.forward
+    with pytest.raises(KeyboardInterrupt, match="RtTarget"):
+        with BestEffortUndoStack(label="rt test") as undo:
+            tok = vllm_runtime._install_undo.set(undo)
+            try:
+                vllm_runtime._patch_class_method(
+                    RtTarget,
+                    "forward",
+                    lambda self, x: x + 1.0,
+                    vllm_runtime._PATCH_MARKER,
+                    orig_rt_fwd,
+                )
+            finally:
+                vllm_runtime._install_undo.reset(tok)
+    assert RtTarget.forward is orig_rt_fwd
+    assert vllm_runtime._PATCH_MARKER not in vars(RtTarget)
+    rt_state["fail_cls"] = None
+    with BestEffortUndoStack(label="rt retry") as undo:
+        tok = vllm_runtime._install_undo.set(undo)
+        try:
+            vllm_runtime._patch_class_method(
+                RtTarget,
+                "forward",
+                lambda self, x: x + 1.0,
+                vllm_runtime._PATCH_MARKER,
+                orig_rt_fwd,
+            )
+            assert torch.equal(RtTarget().forward(torch.zeros(2)), torch.ones(2))
+        finally:
+            vllm_runtime._install_undo.reset(tok)
+    assert RtTarget.forward is orig_rt_fwd
+    assert vllm_runtime._PATCH_MARKER not in vars(RtTarget)

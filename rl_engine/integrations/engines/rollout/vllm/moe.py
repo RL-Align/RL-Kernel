@@ -38,7 +38,7 @@ from rl_engine.integrations.common.operators import _require_ffn_accelerator, _w
 from rl_engine.integrations.engines.rollout.vllm.adapter import (
     BestEffortUndoStack,
     VllmIntegration,
-    run_best_effort_cleanup,
+    patch_class_attr_transactional,
 )
 from rl_engine.ops.rope.rope import build_rope_cos_sin, resolve_rotary_dim
 from rl_engine.reference.moe_numerical._tree import adjacent_tree
@@ -194,6 +194,20 @@ def _patch_moe_class_attr(cls: Any, name: str, value: Any) -> None:
     from . import runtime as vllm_runtime
 
     vllm_runtime._patch_class_attr(cls, name, value)
+
+
+def _patch_moe_class_method(
+    cls: Any,
+    attr: str,
+    wrapped: Any,
+    marker: str,
+    original: Any,
+) -> None:
+    """Delegate transactional wrapper-then-marker patching to runtime._patch_class_method."""
+
+    from . import runtime as vllm_runtime
+
+    vllm_runtime._patch_class_method(cls, attr, wrapped, marker, original)
 
 
 def _record_hook_entries(
@@ -424,8 +438,13 @@ def patch_qwen_moe_weight_loading(
                     invalidate_qwen_moe_weight_cache(layer)
 
         wrapped._rlk_moe_process_weights = True  # type: ignore[attr-defined]
-        _patch_moe_class_attr(cls, _MOE_PROCESS_WEIGHTS_PATCH_MARKER, previous)
-        _patch_moe_class_attr(cls, "process_weights_after_loading", wrapped)
+        _patch_moe_class_method(
+            cls,
+            "process_weights_after_loading",
+            wrapped,
+            _MOE_PROCESS_WEIGHTS_PATCH_MARKER,
+            previous,
+        )
         installed.append(f"{cls.__module__}.{cls.__name__}.process_weights_after_loading")
     return tuple(installed)
 
@@ -1599,8 +1618,9 @@ def patch_qwen_moe_ffn(
                             integration.register_uninstall(dyn_cleanup.close)
 
             wrapped_init._rlk_moe_ffn_init = True  # type: ignore[attr-defined]
-            _patch_moe_class_attr(cls, _MOE_INIT_PATCH_MARKER, original_init)
-            _patch_moe_class_attr(cls, "__init__", wrapped_init)
+            _patch_moe_class_method(
+                cls, "__init__", wrapped_init, _MOE_INIT_PATCH_MARKER, original_init
+            )
         if _MOE_PATCH_MARKER in vars(cls) or getattr(
             vars(cls).get("forward"), "_rlk_moe_ffn_forward", False
         ):
@@ -1628,8 +1648,7 @@ def patch_qwen_moe_ffn(
                 _IN_MOE_FFN_INSTANCE_ID.reset(token)
 
         wrapped._rlk_moe_ffn_forward = True  # type: ignore[attr-defined]
-        _patch_moe_class_attr(cls, _MOE_PATCH_MARKER, original)
-        _patch_moe_class_attr(cls, "forward", wrapped)
+        _patch_moe_class_method(cls, "forward", wrapped, _MOE_PATCH_MARKER, original)
         installed.append(f"{cls.__module__}.{cls.__name__}.forward")
 
     if installed:
@@ -1830,8 +1849,9 @@ def patch_qwen_moe_compute_logits(
             return logits
 
         wrapped._rlk_moe_compute_logits = True  # type: ignore[attr-defined]
-        _patch_moe_class_attr(cls, _MOE_LOGITS_PATCH_MARKER, original)
-        _patch_moe_class_attr(cls, "compute_logits", wrapped)
+        _patch_moe_class_method(
+            cls, "compute_logits", wrapped, _MOE_LOGITS_PATCH_MARKER, original
+        )
         installed.append(f"{cls.__module__}.{cls.__name__}.compute_logits")
 
     if installed:
@@ -1882,8 +1902,9 @@ def patch_qwen_moe_attention_projections(
                 setattr(o_proj, STRICT_PROJECTION_MARKER, "o_proj")
 
         wrapped_init._rlk_moe_attn_proj_init = True  # type: ignore[attr-defined]
-        _patch_moe_class_attr(cls, _MOE_ATTN_PATCH_MARKER, original_init)
-        _patch_moe_class_attr(cls, "__init__", wrapped_init)
+        _patch_moe_class_method(
+            cls, "__init__", wrapped_init, _MOE_ATTN_PATCH_MARKER, original_init
+        )
         installed.append(f"{cls.__module__}.{cls.__name__}.__init__")
     return tuple(installed)
 
@@ -2501,15 +2522,8 @@ def install_qwen_moe_ascend_attention(
             ascend_attention.AscendRolloutAttention(DeterministicAttentionAscendOp()),
         )
 
-    restorers: list[Callable[[], None]] = []
     hooks: list[str] = []
-
-    def restore() -> None:
-        pending = list(restorers)
-        restorers.clear()
-        run_best_effort_cleanup(pending, label="Qwen MoE Ascend attention restore")
-
-    try:
+    with BestEffortUndoStack(label="Qwen MoE Ascend attention restore") as undo:
         for cls in resolved:
             if _MOE_ASCEND_ATTN_PATCH_MARKER in vars(cls) or getattr(
                 vars(cls).get("__init__"), "_rlk_moe_ascend_attn_init", False
@@ -2539,33 +2553,17 @@ def install_qwen_moe_ascend_attention(
                 setattr(instance, _MOE_ASCEND_ATTN_BOUND_ATTR, True)
 
             wrapped_init._rlk_moe_ascend_attn_init = True  # type: ignore[attr-defined]
-            setattr(cls, _MOE_ASCEND_ATTN_PATCH_MARKER, original_init)
-            cls.__init__ = wrapped_init
-
-            def _make_attn_restore(
-                target_cls: type[Any],
-                wrapped_fn: Any,
-                orig_fn: Any,
-                was_owned: bool,
-            ) -> Callable[[], None]:
-                def _restore_attn() -> None:
-                    if vars(target_cls).get("__init__") is wrapped_fn:
-                        if was_owned:
-                            target_cls.__init__ = orig_fn
-                        else:
-                            delattr(target_cls, "__init__")
-                    if vars(target_cls).get(_MOE_ASCEND_ATTN_PATCH_MARKER) is orig_fn:
-                        delattr(target_cls, _MOE_ASCEND_ATTN_PATCH_MARKER)
-
-                return _restore_attn
-
-            restorers.append(_make_attn_restore(cls, wrapped_init, original_init, owned))
+            patch_class_attr_transactional(
+                undo,
+                cls,
+                "__init__",
+                wrapped_init,
+                marker=_MOE_ASCEND_ATTN_PATCH_MARKER,
+                marker_value=original_init,
+            )
             hooks.append(f"{cls.__module__}.{cls.__name__}.attn.impl.forward_impl")
         _record_hook_entries(integration, "attention", hooks)
-    except BaseException:
-        restore()
-        raise
-    return restore
+        return undo.pop_all().close
 
 
 def install_qwen_moe_ascend_qk(
@@ -2589,15 +2587,8 @@ def install_qwen_moe_ascend_qk(
     custom_bind = bind_fn is not None
     target_bind = bind_moe_rollout_qk if bind_fn is None else bind_fn
 
-    restorers: list[Callable[[], None]] = []
     hooks: list[str] = []
-
-    def restore() -> None:
-        pending = list(restorers)
-        restorers.clear()
-        run_best_effort_cleanup(pending, label="Qwen MoE Ascend QK restore")
-
-    try:
+    with BestEffortUndoStack(label="Qwen MoE Ascend QK restore") as undo:
         for cls in resolved:
             if _MOE_ASCEND_QK_PATCH_MARKER in vars(cls) or getattr(
                 vars(cls).get("__init__"), "_rlk_moe_ascend_qk_init", False
@@ -2635,33 +2626,17 @@ def install_qwen_moe_ascend_qk(
                     setattr(instance, _MOE_ASCEND_QK_BOUND_ATTR, True)
 
             wrapped_init._rlk_moe_ascend_qk_init = True  # type: ignore[attr-defined]
-            setattr(cls, _MOE_ASCEND_QK_PATCH_MARKER, original_init)
-            cls.__init__ = wrapped_init
-
-            def _make_qk_restore(
-                target_cls: type[Any],
-                wrapped_fn: Any,
-                orig_fn: Any,
-                was_owned: bool,
-            ) -> Callable[[], None]:
-                def _restore_qk() -> None:
-                    if vars(target_cls).get("__init__") is wrapped_fn:
-                        if was_owned:
-                            target_cls.__init__ = orig_fn
-                        else:
-                            delattr(target_cls, "__init__")
-                    if vars(target_cls).get(_MOE_ASCEND_QK_PATCH_MARKER) is orig_fn:
-                        delattr(target_cls, _MOE_ASCEND_QK_PATCH_MARKER)
-
-                return _restore_qk
-
-            restorers.append(_make_qk_restore(cls, wrapped_init, original_init, owned))
+            patch_class_attr_transactional(
+                undo,
+                cls,
+                "__init__",
+                wrapped_init,
+                marker=_MOE_ASCEND_QK_PATCH_MARKER,
+                marker_value=original_init,
+            )
             hooks.append(f"{cls.__module__}.{cls.__name__}.q_norm,k_norm,rotary_emb")
         _record_hook_entries(integration, "attention", hooks)
-    except BaseException:
-        restore()
-        raise
-    return restore
+        return undo.pop_all().close
 
 
 def install_qwen_moe_hybrid_gdn_guard(
@@ -2691,14 +2666,7 @@ def install_qwen_moe_hybrid_gdn_guard(
     if not resolved:
         return lambda: None
 
-    restorers: list[Callable[[], None]] = []
-
-    def restore() -> None:
-        pending = list(restorers)
-        restorers.clear()
-        run_best_effort_cleanup(pending, label="Qwen MoE hybrid GDN guard restore")
-
-    try:
+    with BestEffortUndoStack(label="Qwen MoE hybrid GDN guard restore") as undo:
         for cls in resolved:
             owned_init = "__init__" in vars(cls)
             original_init = cls.__init__
@@ -2729,28 +2697,13 @@ def install_qwen_moe_hybrid_gdn_guard(
                 wrapped_init._rlk_moe_gdn_guard_policy = (  # type: ignore[attr-defined]
                     allow_unbound_linear_attention
                 )
-                setattr(cls, _MOE_GDN_GUARD_INIT_MARKER, original_init)
-                cls.__init__ = wrapped_init
-
-                def _make_init_restore(
-                    target_cls: type[Any],
-                    wrapped_fn: Any,
-                    orig_fn: Any,
-                    was_owned: bool,
-                ) -> Callable[[], None]:
-                    def _restore_init() -> None:
-                        if vars(target_cls).get("__init__") is wrapped_fn:
-                            if was_owned:
-                                target_cls.__init__ = orig_fn
-                            else:
-                                delattr(target_cls, "__init__")
-                        if vars(target_cls).get(_MOE_GDN_GUARD_INIT_MARKER) is orig_fn:
-                            delattr(target_cls, _MOE_GDN_GUARD_INIT_MARKER)
-
-                    return _restore_init
-
-                restorers.append(
-                    _make_init_restore(cls, wrapped_init, original_init, owned_init)
+                patch_class_attr_transactional(
+                    undo,
+                    cls,
+                    "__init__",
+                    wrapped_init,
+                    marker=_MOE_GDN_GUARD_INIT_MARKER,
+                    marker_value=original_init,
                 )
 
             if hasattr(cls, "forward"):
@@ -2783,33 +2736,15 @@ def install_qwen_moe_hybrid_gdn_guard(
                     wrapped_fwd._rlk_moe_gdn_guard_policy = (  # type: ignore[attr-defined]
                         allow_unbound_linear_attention
                     )
-                    setattr(cls, _MOE_GDN_GUARD_FWD_MARKER, original_fwd)
-                    cls.forward = wrapped_fwd
-
-                    def _make_fwd_restore(
-                        target_cls: type[Any],
-                        wrapped_fn: Any,
-                        orig_fn: Any,
-                        was_owned: bool,
-                    ) -> Callable[[], None]:
-                        def _restore_fwd() -> None:
-                            if vars(target_cls).get("forward") is wrapped_fn:
-                                if was_owned:
-                                    target_cls.forward = orig_fn
-                                else:
-                                    delattr(target_cls, "forward")
-                            if vars(target_cls).get(_MOE_GDN_GUARD_FWD_MARKER) is orig_fn:
-                                delattr(target_cls, _MOE_GDN_GUARD_FWD_MARKER)
-
-                        return _restore_fwd
-
-                    restorers.append(
-                        _make_fwd_restore(cls, wrapped_fwd, original_fwd, owned_fwd)
+                    patch_class_attr_transactional(
+                        undo,
+                        cls,
+                        "forward",
+                        wrapped_fwd,
+                        marker=_MOE_GDN_GUARD_FWD_MARKER,
+                        marker_value=original_fwd,
                     )
-    except BaseException:
-        restore()
-        raise
-    return restore
+        return undo.pop_all().close
 
 
 def install_qwen_moe_ascend_block_norm(
@@ -2864,21 +2799,14 @@ def install_qwen_moe_ascend_block_norm(
         target_bind(instance)
         setattr(instance, _MOE_ASCEND_BLOCK_NORM_BOUND_ATTR, True)
 
-    restorers: list[Callable[[], None]] = []
     hooks: list[str] = []
-
-    def restore() -> None:
-        pending = list(restorers)
-        restorers.clear()
-        run_best_effort_cleanup(pending, label="Qwen MoE Ascend block norm restore")
-
-    try:
+    with BestEffortUndoStack(label="Qwen MoE Ascend block norm restore") as undo:
         for cls in resolved:
             if not (
                 "__init__" not in vars(cls)
                 and getattr(cls.__init__, "_rlk_moe_block_norm_bind", None) is guarded_bind
             ):
-                restorers.append(install(cls, guarded_bind))
+                undo.callback(install(cls, guarded_bind))
                 cls.__init__._rlk_moe_block_norm_bind = guarded_bind  # type: ignore[attr-defined]
             if hasattr(cls, "forward"):
                 owned_fwd = "forward" in vars(cls)
@@ -2910,35 +2838,17 @@ def install_qwen_moe_ascend_block_norm(
                     wrapped_fwd._rlk_moe_model_fwd_policy = (  # type: ignore[attr-defined]
                         allow_unbound_linear_attention
                     )
-                    setattr(cls, _MOE_MODEL_FWD_PATCH_MARKER, original_fwd)
-                    cls.forward = wrapped_fwd
-
-                    def _make_fwd_restore(
-                        target_cls: type[Any],
-                        wrapped_fn: Any,
-                        orig_fn: Any,
-                        was_owned: bool,
-                    ) -> Callable[[], None]:
-                        def _restore_fwd() -> None:
-                            if vars(target_cls).get("forward") is wrapped_fn:
-                                if was_owned:
-                                    target_cls.forward = orig_fn
-                                else:
-                                    delattr(target_cls, "forward")
-                            if vars(target_cls).get(_MOE_MODEL_FWD_PATCH_MARKER) is orig_fn:
-                                delattr(target_cls, _MOE_MODEL_FWD_PATCH_MARKER)
-
-                        return _restore_fwd
-
-                    restorers.append(
-                        _make_fwd_restore(cls, wrapped_fwd, original_fwd, owned_fwd)
+                    patch_class_attr_transactional(
+                        undo,
+                        cls,
+                        "forward",
+                        wrapped_fwd,
+                        marker=_MOE_MODEL_FWD_PATCH_MARKER,
+                        marker_value=original_fwd,
                     )
             hooks.append(f"{cls.__module__}.{cls.__name__}.ascend_block_norm")
         _record_hook_entries(integration, "attention", hooks)
-    except BaseException:
-        restore()
-        raise
-    return restore
+        return undo.pop_all().close
 
 
 def _iter_model_submodules(model: Any) -> list[Any]:
