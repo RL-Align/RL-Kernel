@@ -19,7 +19,7 @@ def require_sha(value):
 
 
 def read_jsonl(path):
-    with path.open() as stream:
+    with path.open(encoding="utf-8") as stream:
         for line in stream:
             if not line.strip():
                 raise ValueError(f"Blank JSONL line: {path}")
@@ -36,14 +36,18 @@ def float_from_bits(bits):
 
 
 def identity(row, digest, source):
-    if row.get("source") != source or row.get("policy_digest") != digest:
+    if (
+        not isinstance(row, dict)
+        or row.get("source") != source
+        or row.get("policy_digest") != digest
+    ):
         raise ValueError("Unexpected source or stale policy")
     backend = row.get("backend_id")
     if row.get("fallback") is not False or not isinstance(backend, str) or not backend.strip():
         raise ValueError("Missing strict backend or fallback detected")
     if source == "trainer" and row.get("independent_recompute") is not True:
         raise ValueError("Trainer must independently recompute logprob")
-    sample, pos, token = row["sample_id"], row["position"], row["token_id"]
+    sample, pos, token = row.get("sample_id"), row.get("position"), row.get("token_id")
     if not isinstance(sample, str) or not sample or type(pos) is not int or pos < 0:
         raise ValueError("Invalid token identity")
     if type(token) is not int or not 0 <= token < 163840:
@@ -64,9 +68,9 @@ def compare_tokens(train, rollout, digest):
         if previous is not None and key[:2] <= previous:
             raise ValueError("Rows must be unique and sorted by sample_id, position")
         previous = key[:2]
-        a, b = float_from_bits(t["logp_bits"]), float_from_bits(r["logp_bits"])
+        a, b = float_from_bits(t.get("logp_bits")), float_from_bits(r.get("logp_bits"))
         diff = abs(a - b)
-        if t["logp_bits"] != r["logp_bits"]:
+        if t.get("logp_bits") != r.get("logp_bits"):
             mismatch += 1
             if first is None:
                 first = list(key)
@@ -85,7 +89,7 @@ def compare_tokens(train, rollout, digest):
 
 
 def child(root, name):
-    if not isinstance(name, str) or Path(name).is_absolute():
+    if not isinstance(name, str) or not name or Path(name).is_absolute():
         raise ValueError("Evidence paths must be relative")
     p = (root / name).resolve()
     if root.resolve() not in p.parents or not p.is_file():
@@ -94,36 +98,39 @@ def child(root, name):
 
 
 def check_run(root, manifest, minimum_updates):
-    if manifest.get("schema") != "kimi-k31.multiupdate.v1":
+    if not isinstance(manifest, dict) or manifest.get("schema") != "kimi-k31.multiupdate.v1":
         raise ValueError("Unknown evidence schema")
     if not isinstance(manifest.get("run_id"), str) or not manifest["run_id"]:
         raise ValueError("Missing run identity")
-    steps = manifest["rollouts"]
-    if minimum_updates < 3 or len(steps) != minimum_updates + 1:
+    steps = manifest.get("rollouts")
+    if (type(minimum_updates) is not int or minimum_updates < 3
+            or not isinstance(steps, list) or len(steps) != minimum_updates + 1):
         raise ValueError("Need N effective updates and N+1 rollouts")
     summaries = []
     seen = set()
     expected = None
     frozen_base = None
     for index, step in enumerate(steps):
-        if type(step["step"]) is not int or step["step"] != index:
+        if not isinstance(step, dict) or type(step.get("step")) is not int or step["step"] != index:
             raise ValueError("Rollouts must be contiguous from zero")
-        policy = require_sha(step["policy_digest"])
+        policy = require_sha(step.get("policy_digest"))
         if expected is not None and policy != expected:
             raise ValueError("Post-update rollout uses stale policy")
         if policy in seen:
             raise ValueError("Policy digest repeated")
         seen.add(policy)
-        tpath = child(root, step["trainer_file"])
-        rpath = child(root, step["rollout_file"])
+        tpath = child(root, step.get("trainer_file"))
+        rpath = child(root, step.get("rollout_file"))
         if tpath.samefile(rpath):
             raise ValueError("Trainer and rollout captures must be independent files")
         summary = compare_tokens(read_jsonl(tpath), read_jsonl(rpath), policy)
         summary.update(step=index, policy_digest=policy)
         summaries.append(summary)
         if index < minimum_updates:
-            update = step["update"]
-            grad = update["grad_norm"]
+            update = step.get("update")
+            if not isinstance(update, dict):
+                raise ValueError("Missing optimizer update")
+            grad = update.get("grad_norm")
             if (
                 not isinstance(grad, (int, float))
                 or isinstance(grad, bool)
@@ -131,7 +138,7 @@ def check_run(root, manifest, minimum_updates):
                 or grad <= 0
             ):
                 raise ValueError("Non-effective or nonfinite gradient")
-            expected = require_sha(update["after_digest"])
+            expected = require_sha(update.get("after_digest"))
             if update.get("before_digest") != policy or expected == policy:
                 raise ValueError("Optimizer update did not change policy")
             if update.get("rollout_ack_digest") != expected:
@@ -163,8 +170,20 @@ def main():
     p.add_argument("--updates", type=int, choices=(3, 10, 100), required=True)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
-    report = check_run(args.manifest.parent, json.loads(args.manifest.read_text()), args.updates)
-    with args.out.open("x") as f:
+    try:
+        report = check_run(
+            args.manifest.parent,
+            json.loads(args.manifest.read_text(encoding="utf-8")),
+            args.updates,
+        )
+    except ValueError as exc:
+        report = {
+            "schema": "kimi-k31.multiupdate-report.v1",
+            "pass": False,
+            "error": str(exc),
+            "scope": "rejected evidence; no numerical acceptance claim",
+        }
+    with args.out.open("x", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
         f.write("\n")
     return 0 if report["pass"] else 1
