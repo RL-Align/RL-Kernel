@@ -284,6 +284,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/attention/k31_hybrid_cache.cu")
             # DSv4 manifold hyper-connections (dsv4-mhc-v1).
             cuda_sources.append("csrc/cuda/mhc/dsv4_mhc.cu")
+            # Kimi-K3.1 MoonViT vision glue: patchify, pos-emb, 2D RoPE, merge pool (item 58).
+            cuda_sources.append("csrc/cuda/multimodal/k31_moonvit.cu")
             # DSv4.1 Engram gate (dsv41-engram-v1).
             cuda_sources.append("csrc/cuda/engram/dsv41_engram.cu")
             # Kimi-K3.1 vision soft-token injection (deterministic row gather).
