@@ -251,18 +251,80 @@ def _patch_moe_class_method(
     vllm_runtime._patch_class_method(cls, attr, wrapped, marker, original)
 
 
+_UNSET_FORWARD_CONTEXT_MESSAGES: frozenset[str] = frozenset(
+    {
+        "forward context is not set",
+        (
+            "forward context is not set. "
+            "please use `set_forward_context` to set the forward context"
+        ),
+        (
+            "forward context is not set. "
+            "please use set_forward_context to set the forward context"
+        ),
+    }
+)
+
+
+def _is_unset_forward_context_assertion(exc: AssertionError) -> bool:
+    normalized = " ".join(str(exc).strip().rstrip(".").lower().split())
+    return normalized in _UNSET_FORWARD_CONTEXT_MESSAGES
+
+
+def _has_contiguous_tokens(parts: list[str], tokens: list[str]) -> bool:
+    n = len(tokens)
+    if n == 0 or n > len(parts):
+        return False
+    return any(parts[idx : idx + n] == tokens for idx in range(len(parts) - n + 1))
+
+
 def _record_hook_entries(
     integration: VllmIntegration,
     slot: str,
     hooks: Iterable[str],
+    *,
+    undo: BestEffortUndoStack | None = None,
 ) -> None:
-    existing_hook = integration.readback()["installed_hooks"].get(slot, "")
+    normalized = slot.strip().lower()
+    lock = getattr(integration, "_lock", None)
+    raw_hooks = getattr(integration, "_installed_hooks", None)
+    if lock is not None and isinstance(raw_hooks, dict):
+        with lock:
+            had_prev = normalized in raw_hooks
+            existing_hook = raw_hooks.get(normalized, "")
+    else:
+        existing_hook = integration.readback()["installed_hooks"].get(normalized, "")
+        had_prev = bool(existing_hook)
     parts = [p for p in existing_hook.split(",") if p]
+    changed = False
     for hook in hooks:
-        if hook not in parts:
-            parts.append(hook)
-    if parts:
-        integration.record_installed_hook(slot, ",".join(parts))
+        tokens = [p for p in hook.split(",") if p]
+        if not tokens or _has_contiguous_tokens(parts, tokens):
+            continue
+        parts.extend(tokens)
+        changed = True
+    if not changed or not parts:
+        return
+    new_hook = ",".join(parts)
+    if undo is not None and lock is not None and isinstance(raw_hooks, dict):
+
+        def _restore_hook(
+            _integration: VllmIntegration = integration,
+            _slot: str = normalized,
+            _installed: str = new_hook,
+            _had_prev: bool = had_prev,
+            _prev_val: str = existing_hook,
+        ) -> None:
+            with _integration._lock:
+                if _integration._installed_hooks.get(_slot) != _installed:
+                    return
+                if _had_prev:
+                    _integration._installed_hooks[_slot] = _prev_val
+                else:
+                    _integration._installed_hooks.pop(_slot, None)
+
+        undo.callback(_restore_hook)
+    integration.record_installed_hook(slot, new_hook)
 
 
 def _vllm_moe_parallel_world_sizes() -> tuple[int, int]:
@@ -1279,10 +1341,12 @@ def _is_graph_capturing(*, device_type: str | None = None) -> bool:
         from vllm.forward_context import is_forward_context_available
     except ImportError:
         is_forward_context_available = None
+    fwd_ctx_known_available = False
     if callable(is_forward_context_available):
         try:
             if not bool(is_forward_context_available()):
                 return False
+            fwd_ctx_known_available = True
         except Exception as exc:
             raise RuntimeError(
                 "failed to verify vllm forward-context availability; "
@@ -1291,7 +1355,7 @@ def _is_graph_capturing(*, device_type: str | None = None) -> bool:
     try:
         return bool(getattr(_EXTRA_CTX, "capturing", False))
     except AssertionError as exc:
-        if "forward context is not set" in str(exc).lower():
+        if not fwd_ctx_known_available and _is_unset_forward_context_assertion(exc):
             return False
         raise RuntimeError(
             "failed to verify vllm_ascend graph-capture state; "
@@ -1651,21 +1715,22 @@ def patch_qwen_moe_ffn(
         if strict_ffn:
             had_ffn = "ffn" in integration._rl_kernel_operators
             existing_ffn = integration._rl_kernel_operators.get("ffn")
-            operator = moe_operator if moe_operator is not None else VllmAscendMoEOperator()
             if isinstance(existing_ffn, _VllmAscendFFNDispatcher):
-                prev_moe_op = existing_ffn._moe_operator
+                if moe_operator is not None and moe_operator is not existing_ffn._moe_operator:
+                    prev_moe_op = existing_ffn._moe_operator
 
-                def _restore_dispatcher_moe(
-                    _disp: _VllmAscendFFNDispatcher = existing_ffn,
-                    _new_op: Any = operator,
-                    _prev_op: Any = prev_moe_op,
-                ) -> None:
-                    if _disp._moe_operator is _new_op:
-                        _disp._moe_operator = _prev_op
+                    def _restore_dispatcher_moe(
+                        _disp: _VllmAscendFFNDispatcher = existing_ffn,
+                        _new_op: Any = moe_operator,
+                        _prev_op: Any = prev_moe_op,
+                    ) -> None:
+                        if _disp._moe_operator is _new_op:
+                            _disp._moe_operator = _prev_op
 
-                tx.callback(_restore_dispatcher_moe)
-                existing_ffn._moe_operator = operator
+                    tx.callback(_restore_dispatcher_moe)
+                    existing_ffn._moe_operator = moe_operator
             else:
+                operator = moe_operator if moe_operator is not None else VllmAscendMoEOperator()
                 dispatcher = _VllmAscendFFNDispatcher(
                     dense_operator=existing_ffn,
                     moe_operator=operator,
@@ -1784,9 +1849,8 @@ def patch_qwen_moe_ffn(
                 marker_value=original,
             )
             installed.append(f"{cls.__module__}.{cls.__name__}.forward")
-
-    if installed:
-        _record_hook_entries(integration, "ffn", installed)
+        if installed:
+            _record_hook_entries(integration, "ffn", installed, undo=tx)
     return tuple(installed)
 
 
@@ -1998,9 +2062,8 @@ def patch_qwen_moe_compute_logits(
                 marker_value=original,
             )
             installed.append(f"{cls.__module__}.{cls.__name__}.compute_logits")
-
-    if installed:
-        _record_hook_entries(integration, "logp", installed)
+        if installed:
+            _record_hook_entries(integration, "logp", installed, undo=tx)
     return tuple(installed)
 
 
@@ -2663,18 +2726,25 @@ def install_qwen_moe_ascend_attention(
 
         gemm = ascend_attention._projection_gemm(DetGemmAscendOp)
 
-    if "attention" not in integration._rl_kernel_operators:
-        from rl_engine.backends.ascend.attention.deterministic_attn import (
-            DeterministicAttentionAscendOp,
-        )
-
-        integration.install_operator(
-            "attention",
-            ascend_attention.AscendRolloutAttention(DeterministicAttentionAscendOp()),
-        )
-
     hooks: list[str] = []
     with BestEffortUndoStack(label="Qwen MoE Ascend attention restore") as undo:
+        if "attention" not in integration._rl_kernel_operators:
+            from rl_engine.backends.ascend.attention.deterministic_attn import (
+                DeterministicAttentionAscendOp,
+            )
+
+            attn_op = ascend_attention.AscendRolloutAttention(DeterministicAttentionAscendOp())
+
+            def _restore_attn_operator(
+                _integration: VllmIntegration = integration,
+                _installed_op: Any = attn_op,
+            ) -> None:
+                with _integration._lock:
+                    if _integration._rl_kernel_operators.get("attention") is _installed_op:
+                        _integration._rl_kernel_operators.pop("attention", None)
+
+            undo.callback(_restore_attn_operator)
+            integration.install_operator("attention", attn_op)
         for cls in resolved:
             if _MOE_ASCEND_ATTN_PATCH_MARKER in vars(cls) or getattr(
                 vars(cls).get("__init__"), "_rlk_moe_ascend_attn_init", False
@@ -2713,7 +2783,7 @@ def install_qwen_moe_ascend_attention(
                 marker_value=original_init,
             )
             hooks.append(f"{cls.__module__}.{cls.__name__}.attn.impl.forward_impl")
-        _record_hook_entries(integration, "attention", hooks)
+        _record_hook_entries(integration, "attention", hooks, undo=undo)
         return undo.pop_all().close
 
 
@@ -2784,7 +2854,7 @@ def install_qwen_moe_ascend_qk(
                 marker_value=original_init,
             )
             hooks.append(f"{cls.__module__}.{cls.__name__}.q_norm,k_norm,rotary_emb")
-        _record_hook_entries(integration, "attention", hooks)
+        _record_hook_entries(integration, "attention", hooks, undo=undo)
         return undo.pop_all().close
 
 
@@ -3024,7 +3094,7 @@ def install_qwen_moe_ascend_block_norm(
                         marker_value=original_fwd,
                     )
             hooks.append(f"{cls.__module__}.{cls.__name__}.ascend_block_norm")
-        _record_hook_entries(integration, "attention", hooks)
+        _record_hook_entries(integration, "attention", hooks, undo=undo)
         return undo.pop_all().close
 
 

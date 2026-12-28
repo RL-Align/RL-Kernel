@@ -5026,3 +5026,376 @@ def test_discover_respects_stubbed_parent_package_and_idempotent_moe_install(
     r_attn1()
     assert dict(vars(_IdemAttn)) == attn_snap
     assert dict(vars(_IdemModel)) == model_snap
+
+
+def test_graph_capture_assertion_matching_is_exact_and_fails_closed_on_lookalikes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False
+    )
+    monkeypatch.setattr(torch._dynamo, "is_compiling", lambda: False)
+
+    module = _make_fused_moe_module(num_experts=4, top_k=2, hidden_size=8, intermediate_size=4)
+    op = VllmAscendMoEOperator(gemm_factory=_FakeDetGemm, swiglu_factory=_FakeSwiGLU)
+    hidden = (torch.randn(2, 8, generator=torch.Generator().manual_seed(91)) * 0.5).to(
+        dtype=torch.bfloat16
+    )
+
+    def _make_assert_proxy(message: str):
+        class _AssertProxy:
+            def __getattr__(self, name: str):
+                raise AssertionError(message)
+
+        return _AssertProxy()
+
+    # (a) Exact known unset-forward-context messages return False when
+    #     is_forward_context_available is absent.
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace())
+    for exact_msg in (
+        "Forward context is not set",
+        "Forward context is not set.",
+        "Forward context is not set. Please use `set_forward_context` to set the forward context.",
+        "Forward context is not set. Please use set_forward_context to set the forward context.",
+    ):
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm_ascend.ascend_forward_context",
+            SimpleNamespace(_EXTRA_CTX=_make_assert_proxy(exact_msg)),
+        )
+        assert vllm_moe._is_graph_capturing(device_type="npu") is False
+        assert op(module, hidden).shape == hidden.shape
+
+    # (b) When is_forward_context_available() == True, even the exact unset
+    #     message indicates a contradictory/corrupted state and MUST fail closed.
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.forward_context",
+        SimpleNamespace(is_forward_context_available=lambda: True),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_forward_context",
+        SimpleNamespace(_EXTRA_CTX=_make_assert_proxy("Forward context is not set")),
+    )
+    with pytest.raises(RuntimeError, match="enforce_eager=True"):
+        op(module, hidden)
+
+    # (c) Lookalike AssertionError("Forward context is not setup correctly")
+    #     MUST fail closed BOTH when is_forward_context_available returns True
+    #     AND when is_forward_context_available is missing.
+    lookalike = "Forward context is not setup correctly"
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_forward_context",
+        SimpleNamespace(_EXTRA_CTX=_make_assert_proxy(lookalike)),
+    )
+    for fwd_ctx_mod in (
+        SimpleNamespace(is_forward_context_available=lambda: True),
+        SimpleNamespace(),
+    ):
+        monkeypatch.setitem(sys.modules, "vllm.forward_context", fwd_ctx_mod)
+        with pytest.raises(RuntimeError, match="enforce_eager=True"):
+            vllm_moe._is_graph_capturing(device_type="npu")
+        with pytest.raises(RuntimeError, match="enforce_eager=True"):
+            op(module, hidden)
+
+
+def test_repeated_same_integration_install_records_zero_duplicate_hooks_and_clean_uninstall():
+    from rl_engine.integrations.engines.rollout.vllm.adapter import (
+        BestEffortUndoStack,
+        VllmIntegration,
+    )
+
+    class _SameAttn:
+        def __init__(self) -> None:
+            pass
+
+    class _SameModel:
+        def __init__(self) -> None:
+            self.layers = []
+
+        def forward(self, x):
+            return x
+
+    class _SameMoEBlock:
+        def __init__(self) -> None:
+            pass
+
+        def forward(self, x):
+            return x
+
+    class _SameCausalLM:
+        def compute_logits(self, h):
+            return h
+
+    snaps = {
+        cls: dict(vars(cls))
+        for cls in (_SameAttn, _SameModel, _SameMoEBlock, _SameCausalLM)
+    }
+
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/R")
+    integration = VllmIntegration(
+        plan, rl_kernel_operators={"attention": lambda *a, **k: None}
+    )
+    # Seed a Dense QK hook to ensure comma-containing QK hooks coexist without
+    # dropping tokens on first install OR duplicating on second install.
+    integration.record_installed_hook("attention", "Qwen3Attention.q_norm,k_norm,rotary_emb")
+
+    record_calls: list[tuple[str, str]] = []
+    orig_record = integration.record_installed_hook
+
+    def _spy_record(slot: str, hook_id: str) -> None:
+        record_calls.append((slot, hook_id))
+        orig_record(slot, hook_id)
+
+    integration.record_installed_hook = _spy_record  # type: ignore[method-assign]
+
+    with BestEffortUndoStack(label="same-integration uninstall") as undo:
+        tok = vllm_runtime._install_undo.set(undo)
+        try:
+            undo.callback(
+                vllm_moe.install_qwen_moe_ascend_attention(
+                    integration,
+                    attention_classes=(_SameAttn,),
+                    backend_cls=object,
+                    linear_classes=(object,),
+                    gemm=object(),
+                )
+            )
+            undo.callback(
+                vllm_moe.install_qwen_moe_ascend_qk(
+                    integration, attention_classes=(_SameAttn,), bind_fn=lambda _: None
+                )
+            )
+            undo.callback(
+                vllm_moe.install_qwen_moe_ascend_block_norm(
+                    integration, model_classes=(_SameModel,), bind_fn=lambda _: None
+                )
+            )
+            undo.callback(
+                vllm_moe.install_qwen_moe_hybrid_gdn_guard(
+                    model_classes=(_SameModel,), causal_lm_classes=(_SameCausalLM,)
+                )
+            )
+            vllm_moe.patch_qwen_moe_ffn(integration, moe_classes=(_SameMoEBlock,))
+            vllm_moe.patch_qwen_moe_compute_logits(
+                integration,
+                causal_lm_classes=(_SameCausalLM,),
+                get_pp_group_fn=lambda: SimpleNamespace(is_last_rank=True),
+                get_tp_group_fn=lambda: SimpleNamespace(world_size=1, device_group="tp0"),
+            )
+            hooks_after_first = dict(integration.readback()["installed_hooks"])
+            dispatcher_after_first = integration._rl_kernel_operators["ffn"]
+            moe_op_after_first = dispatcher_after_first._moe_operator
+            calls_after_first = len(record_calls)
+
+            # Second consecutive install against the EXACT same integration must
+            # be strictly idempotent: zero duplicate hooks, zero redundant
+            # record_installed_hook calls, and same dispatcher/MoE operator.
+            undo.callback(
+                vllm_moe.install_qwen_moe_ascend_attention(
+                    integration,
+                    attention_classes=(_SameAttn,),
+                    backend_cls=object,
+                    linear_classes=(object,),
+                    gemm=object(),
+                )
+            )
+            undo.callback(
+                vllm_moe.install_qwen_moe_ascend_qk(
+                    integration, attention_classes=(_SameAttn,), bind_fn=lambda _: None
+                )
+            )
+            undo.callback(
+                vllm_moe.install_qwen_moe_ascend_block_norm(
+                    integration, model_classes=(_SameModel,), bind_fn=lambda _: None
+                )
+            )
+            undo.callback(
+                vllm_moe.install_qwen_moe_hybrid_gdn_guard(
+                    model_classes=(_SameModel,), causal_lm_classes=(_SameCausalLM,)
+                )
+            )
+            vllm_moe.patch_qwen_moe_ffn(integration, moe_classes=(_SameMoEBlock,))
+            vllm_moe.patch_qwen_moe_compute_logits(
+                integration,
+                causal_lm_classes=(_SameCausalLM,),
+                get_pp_group_fn=lambda: SimpleNamespace(is_last_rank=True),
+                get_tp_group_fn=lambda: SimpleNamespace(world_size=1, device_group="tp0"),
+            )
+            assert integration.readback()["installed_hooks"] == hooks_after_first
+            assert len(record_calls) == calls_after_first
+            assert integration._rl_kernel_operators["ffn"] is dispatcher_after_first
+            assert dispatcher_after_first._moe_operator is moe_op_after_first
+
+            qk_entry = f"{_SameAttn.__module__}.{_SameAttn.__name__}.q_norm,k_norm,rotary_emb"
+            dense_qk = "Qwen3Attention.q_norm,k_norm,rotary_emb"
+            assert hooks_after_first["attention"].count(qk_entry) == 1
+            assert hooks_after_first["attention"].count(dense_qk) == 1
+        finally:
+            vllm_runtime._install_undo.reset(tok)
+        undo.transfer_to_registrar(integration.register_uninstall)
+
+    # Single uninstall() cleanly restores every class and hook/operator.
+    integration.uninstall()
+    for cls, before in snaps.items():
+        assert dict(vars(cls)) == before
+    assert integration.readback()["installed_hooks"] == {
+        "attention": "Qwen3Attention.q_norm,k_norm,rotary_emb"
+    }
+    assert "ffn" not in integration._rl_kernel_operators
+
+
+def test_direct_patch_qwen_moe_ffn_and_siblings_rollback_on_persist_readback_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
+
+    assert vllm_runtime._install_undo.get() is None
+
+    def _make_failing_integration(plan: IntegrationPlan, initial_ops: dict):
+        integration = VllmIntegration(plan, rl_kernel_operators=initial_ops)
+        fail_flag = {"fail": True}
+
+        def _persist() -> None:
+            if fail_flag["fail"]:
+                raise OSError("simulated readback disk full")
+
+        integration._persist_readback = _persist  # type: ignore[method-assign]
+        return integration, fail_flag
+
+    # (a) Direct patch_qwen_moe_ffn without outer undo stack rolls back
+    #     dispatcher, _rl_kernel_operators["ffn"], hooks, and class patches
+    #     when _persist_readback raises OSError, and retry succeeds cleanly.
+    class _DirectFfnBlock:
+        def __init__(self) -> None:
+            pass
+
+        def forward(self, x):
+            return x
+
+    ffn_snap = dict(vars(_DirectFfnBlock))
+    orig_dense = lambda mod, x: x  # noqa: E731
+    plan_ffn = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+    integ_ffn, ffn_fail = _make_failing_integration(plan_ffn, {"ffn": orig_dense})
+
+    with pytest.raises(OSError, match="simulated readback disk full"):
+        vllm_moe.patch_qwen_moe_ffn(integ_ffn, moe_classes=(_DirectFfnBlock,))
+    assert dict(vars(_DirectFfnBlock)) == ffn_snap
+    assert integ_ffn._rl_kernel_operators.get("ffn") is orig_dense
+    assert "ffn" not in integ_ffn.readback()["installed_hooks"]
+
+    # Retry succeeds once _persist_readback stops failing.
+    ffn_fail["fail"] = False
+    installed_ffn = vllm_moe.patch_qwen_moe_ffn(integ_ffn, moe_classes=(_DirectFfnBlock,))
+    assert len(installed_ffn) == 1
+    assert isinstance(integ_ffn._rl_kernel_operators["ffn"], vllm_moe._VllmAscendFFNDispatcher)
+    assert "ffn" in integ_ffn.readback()["installed_hooks"]
+
+    # (b) Direct patch_qwen_moe_compute_logits rolls back class & hook on OSError.
+    class _DirectCausalLM:
+        def compute_logits(self, h):
+            return h
+
+    lm_snap = dict(vars(_DirectCausalLM))
+    plan_logp = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="P/R")
+    integ_logp, logp_fail = _make_failing_integration(plan_logp, {})
+    pp_fn = lambda: SimpleNamespace(is_last_rank=True)  # noqa: E731
+    tp_fn = lambda: SimpleNamespace(world_size=1, device_group="tp0")  # noqa: E731
+
+    with pytest.raises(OSError, match="simulated readback disk full"):
+        vllm_moe.patch_qwen_moe_compute_logits(
+            integ_logp,
+            causal_lm_classes=(_DirectCausalLM,),
+            get_pp_group_fn=pp_fn,
+            get_tp_group_fn=tp_fn,
+        )
+    assert dict(vars(_DirectCausalLM)) == lm_snap
+    assert "logp" not in integ_logp.readback()["installed_hooks"]
+
+    logp_fail["fail"] = False
+    installed_logp = vllm_moe.patch_qwen_moe_compute_logits(
+        integ_logp,
+        causal_lm_classes=(_DirectCausalLM,),
+        get_pp_group_fn=pp_fn,
+        get_tp_group_fn=tp_fn,
+    )
+    assert len(installed_logp) == 1
+    assert "logp" in integ_logp.readback()["installed_hooks"]
+
+    # (c) Direct install_qwen_moe_ascend_attention / qk / block_norm roll back
+    #     operator, hooks, and class patches on _persist_readback OSError.
+    class _DirectAttn:
+        def __init__(self) -> None:
+            pass
+
+    class _DirectModel:
+        def __init__(self) -> None:
+            self.layers = []
+
+        def forward(self, x):
+            return x
+
+    attn_snap = dict(vars(_DirectAttn))
+    model_snap = dict(vars(_DirectModel))
+    monkeypatch.setattr(
+        "rl_engine.backends.ascend.attention.deterministic_attn.DeterministicAttentionAscendOp",
+        object,
+    )
+    plan_attn = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/P")
+    integ_attn, attn_fail = _make_failing_integration(plan_attn, {})
+
+    with pytest.raises(OSError, match="simulated readback disk full"):
+        vllm_moe.install_qwen_moe_ascend_attention(
+            integ_attn,
+            attention_classes=(_DirectAttn,),
+            backend_cls=object,
+            linear_classes=(object,),
+            gemm=object(),
+        )
+    assert dict(vars(_DirectAttn)) == attn_snap
+    assert "attention" not in integ_attn._rl_kernel_operators
+    assert "attention" not in integ_attn.readback()["installed_hooks"]
+
+    with pytest.raises(OSError, match="simulated readback disk full"):
+        vllm_moe.install_qwen_moe_ascend_qk(
+            integ_attn, attention_classes=(_DirectAttn,), bind_fn=lambda _: None
+        )
+    assert dict(vars(_DirectAttn)) == attn_snap
+    assert "attention" not in integ_attn.readback()["installed_hooks"]
+
+    with pytest.raises(OSError, match="simulated readback disk full"):
+        vllm_moe.install_qwen_moe_ascend_block_norm(
+            integ_attn, model_classes=(_DirectModel,), bind_fn=lambda _: None
+        )
+    assert dict(vars(_DirectModel)) == model_snap
+    assert "attention" not in integ_attn.readback()["installed_hooks"]
+
+    attn_fail["fail"] = False
+    r_a = vllm_moe.install_qwen_moe_ascend_attention(
+        integ_attn,
+        attention_classes=(_DirectAttn,),
+        backend_cls=object,
+        linear_classes=(object,),
+        gemm=object(),
+    )
+    r_q = vllm_moe.install_qwen_moe_ascend_qk(
+        integ_attn, attention_classes=(_DirectAttn,), bind_fn=lambda _: None
+    )
+    r_b = vllm_moe.install_qwen_moe_ascend_block_norm(
+        integ_attn, model_classes=(_DirectModel,), bind_fn=lambda _: None
+    )
+    try:
+        assert "attention" in integ_attn._rl_kernel_operators
+        assert "attention" in integ_attn.readback()["installed_hooks"]
+    finally:
+        r_b()
+        r_q()
+        r_a()
+    assert dict(vars(_DirectAttn)) == attn_snap
+    assert dict(vars(_DirectModel)) == model_snap
+    assert "attention" not in integ_attn._rl_kernel_operators
+    assert "attention" not in integ_attn.readback()["installed_hooks"]
