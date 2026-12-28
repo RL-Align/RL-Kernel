@@ -39,8 +39,10 @@ def test_integrity(tmp_path):
 
 
 def test_missing_files(tmp_path):
-    with pytest.raises(ValueError):
-        make_manifest(tmp_path, [], REV)
+    # Exercise the completeness gate, not the empty-input guard.
+    (tmp_path / "comparison.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing required CUDA evidence"):
+        make_manifest(tmp_path, ["comparison.json"], REV)
 
 
 def test_paths(tmp_path):
@@ -95,3 +97,36 @@ def test_probe_schema_cannot_claim_full_acceptance(tmp_path):
     manifest["schema"] = "kimi-k31.cuda-bundle.v1"
     with pytest.raises(ValueError, match="required CUDA evidence"):
         verify(tmp_path, manifest)
+
+@pytest.mark.parametrize("bad_manifest", [
+    [], None, "invalid", {"schema": []}, {"schema": "kimi-k31.cuda-bundle.v1"},
+    {"schema": "kimi-k31.cuda-bundle.v1", "rlk_revision": REV, "artifacts": []},
+    {"schema": "kimi-k31.cuda-bundle.v1", "rlk_revision": REV, "artifacts": {"x": None}},
+])
+def test_reject_malformed_manifest(tmp_path, bad_manifest):
+    with pytest.raises(ValueError, match="Invalid manifest"):
+        verify(tmp_path, bad_manifest)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("updates", "3"), ("updates", True), ("tokens", "10"), ("tokens", False),
+    ("mismatched_tokens", "0"), ("mismatched_tokens", False),
+])
+def test_reject_invalid_consistency_counts(tmp_path, field, value):
+    fixture(tmp_path)
+    path = tmp_path / "strict/consistency.json"
+    evidence = json.loads(path.read_text(encoding="utf-8"))
+    evidence[field] = value
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    with pytest.raises(ValueError, match="strict update evidence"):
+        make_manifest(tmp_path, list(REQUIRED), REV)
+
+
+def test_reject_missing_comparison_run_id(tmp_path):
+    fixture(tmp_path)
+    path = tmp_path / "comparison.json"
+    conditions = json.loads(path.read_text(encoding="utf-8"))
+    conditions.pop("native_run_id")
+    path.write_text(json.dumps(conditions), encoding="utf-8")
+    with pytest.raises(ValueError, match="native run ID"):
+        make_manifest(tmp_path, list(REQUIRED), REV)

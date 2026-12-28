@@ -13,6 +13,8 @@
 //      max-abs, max-ULP, and deterministic first-divergent (row, col) locator.
 
 #include <cuda.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
@@ -330,8 +332,8 @@ __global__ void k31_pack_unpack_reorder_vec128_tile_kernel(
     int64_t num_dst_rows,
     int64_t num_src_rows,
     int64_t row_vecs) {
-    const int64_t dst_row = blockIdx.y;
-    const int64_t vec_col = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t dst_row = blockIdx.x;
+    const int64_t vec_col = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
     if (dst_row >= num_dst_rows || vec_col >= row_vecs) {
         return;
     }
@@ -352,8 +354,8 @@ __global__ void k31_pack_unpack_reorder_scalar_kernel(
     int64_t num_dst_rows,
     int64_t num_src_rows,
     int64_t row_elems) {
-    const int64_t dst_row = blockIdx.y;
-    const int64_t col = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t dst_row = blockIdx.x;
+    const int64_t col = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
     if (dst_row >= num_dst_rows || col >= row_elems) {
         return;
     }
@@ -739,6 +741,7 @@ torch::Tensor k31_det_fixed_order_reduce(
     c10::optional<torch::Tensor> rank_order,
     int64_t schedule_mode) {
     TORCH_CHECK(partials.is_cuda(), "partials must be a CUDA tensor");
+    const c10::cuda::CUDAGuard guard(partials.device());
     TORCH_CHECK(partials.is_contiguous(), "partials must be contiguous");
     TORCH_CHECK(partials.dim() >= 2, "partials must have shape [R, ...]");
     TORCH_CHECK(
@@ -764,6 +767,10 @@ torch::Tensor k31_det_fixed_order_reduce(
         TORCH_CHECK(
             order_contig.dim() == 1 && order_contig.size(0) == r_count,
             "rank_order must have shape [R]");
+        TORCH_CHECK(order_contig.device() == partials.device(), "rank_order device mismatch");
+        auto ordered = std::get<0>(order_contig.sort());
+        TORCH_CHECK(ordered.equal(torch::arange(r_count, order_contig.options())),
+                    "rank_order must be a permutation");
         order_ptr = order_contig.data_ptr<int64_t>();
     }
 
@@ -786,18 +793,23 @@ torch::Tensor k31_det_fixed_order_reduce(
             switch (r_count) {
                 case 2:
                     dispatch_bf16_vec8_by_mode<2>(p_ptr, order_ptr, o_ptr, n_elems, schedule_mode, stream);
+                    C10_CUDA_KERNEL_LAUNCH_CHECK();
                     return out;
                 case 4:
                     dispatch_bf16_vec8_by_mode<4>(p_ptr, order_ptr, o_ptr, n_elems, schedule_mode, stream);
+                    C10_CUDA_KERNEL_LAUNCH_CHECK();
                     return out;
                 case 8:
                     dispatch_bf16_vec8_by_mode<8>(p_ptr, order_ptr, o_ptr, n_elems, schedule_mode, stream);
+                    C10_CUDA_KERNEL_LAUNCH_CHECK();
                     return out;
                 case 16:
                     dispatch_bf16_vec8_by_mode<16>(p_ptr, order_ptr, o_ptr, n_elems, schedule_mode, stream);
+                    C10_CUDA_KERNEL_LAUNCH_CHECK();
                     return out;
                 case 32:
                     dispatch_bf16_vec8_by_mode<32>(p_ptr, order_ptr, o_ptr, n_elems, schedule_mode, stream);
+                    C10_CUDA_KERNEL_LAUNCH_CHECK();
                     return out;
                 default:
                     break;
@@ -807,6 +819,7 @@ torch::Tensor k31_det_fixed_order_reduce(
         const int64_t blocks = (n_elems + kThreads - 1) / kThreads;
         k31_det_reduce_scalar_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
             p_ptr, order_ptr, o_ptr, r_count, n_elems, schedule_mode);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
         return out;
     } else {
         auto* p_ptr = partials.data_ptr<float>();
@@ -818,18 +831,23 @@ torch::Tensor k31_det_fixed_order_reduce(
             switch (r_count) {
                 case 2:
                     dispatch_f32_vec4_by_mode<2>(p_ptr, order_ptr, o_ptr, n_elems, schedule_mode, stream);
+                    C10_CUDA_KERNEL_LAUNCH_CHECK();
                     return out;
                 case 4:
                     dispatch_f32_vec4_by_mode<4>(p_ptr, order_ptr, o_ptr, n_elems, schedule_mode, stream);
+                    C10_CUDA_KERNEL_LAUNCH_CHECK();
                     return out;
                 case 8:
                     dispatch_f32_vec4_by_mode<8>(p_ptr, order_ptr, o_ptr, n_elems, schedule_mode, stream);
+                    C10_CUDA_KERNEL_LAUNCH_CHECK();
                     return out;
                 case 16:
                     dispatch_f32_vec4_by_mode<16>(p_ptr, order_ptr, o_ptr, n_elems, schedule_mode, stream);
+                    C10_CUDA_KERNEL_LAUNCH_CHECK();
                     return out;
                 case 32:
                     dispatch_f32_vec4_by_mode<32>(p_ptr, order_ptr, o_ptr, n_elems, schedule_mode, stream);
+                    C10_CUDA_KERNEL_LAUNCH_CHECK();
                     return out;
                 default:
                     break;
@@ -839,12 +857,15 @@ torch::Tensor k31_det_fixed_order_reduce(
         const int64_t blocks = (n_elems + kThreads - 1) / kThreads;
         k31_det_reduce_scalar_kernel<float><<<blocks, kThreads, 0, stream>>>(
             p_ptr, order_ptr, o_ptr, r_count, n_elems, schedule_mode);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
         return out;
     }
 }
 
 torch::Tensor k31_pack_unpack_reorder(torch::Tensor src, torch::Tensor row_map) {
     TORCH_CHECK(src.is_cuda() && row_map.is_cuda(), "src and row_map must be CUDA tensors");
+    const c10::cuda::CUDAGuard guard(src.device());
+    TORCH_CHECK(src.device() == row_map.device(), "row_map device mismatch");
     TORCH_CHECK(src.is_contiguous() && row_map.is_contiguous(), "inputs must be contiguous");
     TORCH_CHECK(src.dim() == 2, "src must be 2D [S, H]");
     TORCH_CHECK(row_map.dim() == 1 && row_map.scalar_type() == torch::kInt64, "row_map must be 1D int64");
@@ -872,8 +893,8 @@ torch::Tensor k31_pack_unpack_reorder(torch::Tensor src, torch::Tensor row_map) 
         constexpr int kVecThreads = 128;
         const int64_t row_vecs = row_bytes / 16;
         dim3 grid(
-            static_cast<unsigned int>((row_vecs + kVecThreads - 1) / kVecThreads),
-            static_cast<unsigned int>(num_dst_rows));
+            static_cast<unsigned int>(num_dst_rows),
+            static_cast<unsigned int>((row_vecs + kVecThreads - 1) / kVecThreads));
         k31_pack_unpack_reorder_vec128_tile_kernel<<<grid, kVecThreads, 0, stream>>>(
             reinterpret_cast<const uint4*>(src.data_ptr()),
             row_map.data_ptr<int64_t>(),
@@ -884,8 +905,8 @@ torch::Tensor k31_pack_unpack_reorder(torch::Tensor src, torch::Tensor row_map) 
     } else if (src.scalar_type() == torch::kBFloat16) {
         constexpr int kThreads = 256;
         dim3 grid(
-            static_cast<unsigned int>((row_elems + kThreads - 1) / kThreads),
-            static_cast<unsigned int>(num_dst_rows));
+            static_cast<unsigned int>(num_dst_rows),
+            static_cast<unsigned int>((row_elems + kThreads - 1) / kThreads));
         k31_pack_unpack_reorder_scalar_kernel<__nv_bfloat16><<<grid, kThreads, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(src.data_ptr<at::BFloat16>()),
             row_map.data_ptr<int64_t>(),
@@ -896,8 +917,8 @@ torch::Tensor k31_pack_unpack_reorder(torch::Tensor src, torch::Tensor row_map) 
     } else {
         constexpr int kThreads = 256;
         dim3 grid(
-            static_cast<unsigned int>((row_elems + kThreads - 1) / kThreads),
-            static_cast<unsigned int>(num_dst_rows));
+            static_cast<unsigned int>(num_dst_rows),
+            static_cast<unsigned int>((row_elems + kThreads - 1) / kThreads));
         k31_pack_unpack_reorder_scalar_kernel<float><<<grid, kThreads, 0, stream>>>(
             src.data_ptr<float>(),
             row_map.data_ptr<int64_t>(),
@@ -906,11 +927,14 @@ torch::Tensor k31_pack_unpack_reorder(torch::Tensor src, torch::Tensor row_map) 
             num_src_rows,
             row_elems);
     }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return dst;
 }
 
 std::vector<torch::Tensor> k31_parallel_schedule_diff(torch::Tensor a, torch::Tensor b) {
     TORCH_CHECK(a.is_cuda() && b.is_cuda(), "a and b must be CUDA tensors");
+    const c10::cuda::CUDAGuard guard(a.device());
+    TORCH_CHECK(a.device() == b.device(), "schedule device mismatch");
     TORCH_CHECK(a.is_contiguous() && b.is_contiguous(), "a and b must be contiguous");
     TORCH_CHECK(a.sizes() == b.sizes(), "a and b must have identical shapes");
     TORCH_CHECK(a.scalar_type() == b.scalar_type(), "a and b must have identical dtypes");
@@ -986,5 +1010,6 @@ std::vector<torch::Tensor> k31_parallel_schedule_diff(torch::Tensor a, torch::Te
         }
     }
 
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {stats, per_row};
 }
