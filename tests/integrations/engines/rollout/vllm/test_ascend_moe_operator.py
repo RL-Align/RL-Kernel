@@ -1432,6 +1432,11 @@ def test_moe_operator_fails_closed_under_graph_capture_and_matches_nonzero_basel
     )
     monkeypatch.setitem(
         sys.modules,
+        "vllm.forward_context",
+        SimpleNamespace(is_forward_context_available=lambda: True),
+    )
+    monkeypatch.setitem(
+        sys.modules,
         "vllm_ascend.ascend_forward_context",
         SimpleNamespace(_EXTRA_CTX=SimpleNamespace(capturing=True)),
     )
@@ -4675,3 +4680,349 @@ def test_transfer_to_keeps_local_rollback_active_when_outer_callback_fails():
         outer.close()
     nested_errs = getattr(exc_info.value, "_rlk_cleanup_errors", ())
     assert [type(e) for e in nested_errs] == [ValueError, KeyError]
+
+
+def test_graph_capture_probe_outside_vllm_forward_context_and_unexpected_error_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False
+    )
+    monkeypatch.setattr(torch._dynamo, "is_compiling", lambda: False)
+
+    module = _make_fused_moe_module(num_experts=4, top_k=2, hidden_size=8, intermediate_size=4)
+    op = VllmAscendMoEOperator(gemm_factory=_FakeDetGemm, swiglu_factory=_FakeSwiGLU)
+    hidden = (torch.randn(3, 8, generator=torch.Generator().manual_seed(77)) * 0.5).to(
+        dtype=torch.bfloat16
+    )
+
+    proxy_reads = {"count": 0}
+
+    class _NoCtxProxy:
+        def __getattr__(self, name: str):
+            proxy_reads["count"] += 1
+            raise AssertionError(
+                "Forward context is not set. Please use `set_forward_context` to set the "
+                "forward context."
+            )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_forward_context",
+        SimpleNamespace(_EXTRA_CTX=_NoCtxProxy()),
+    )
+
+    # (a) With is_forward_context_available() == False, _EXTRA_CTX is not even queried.
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.forward_context",
+        SimpleNamespace(is_forward_context_available=lambda: False),
+    )
+    out_a = op(module, hidden)
+    assert proxy_reads["count"] == 0
+    assert out_a.shape == hidden.shape
+
+    # (b) Without is_forward_context_available, AssertionError("Forward context is not set")
+    #     is treated as no active forward context (False) so MoE forward still succeeds.
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace())
+    out_b = op(module, hidden)
+    assert proxy_reads["count"] >= 1
+    assert torch.equal(out_b, out_a)
+
+    # (c) Unexpected RuntimeError or unrelated AssertionError from _EXTRA_CTX still fails closed.
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.forward_context",
+        SimpleNamespace(is_forward_context_available=lambda: True),
+    )
+
+    class _BrokenRuntimeProxy:
+        def __getattr__(self, name: str):
+            raise RuntimeError("broken forward-context proxy")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_forward_context",
+        SimpleNamespace(_EXTRA_CTX=_BrokenRuntimeProxy()),
+    )
+    with pytest.raises(RuntimeError, match="enforce_eager=True"):
+        op(module, hidden)
+
+    class _UnexpectedAssertProxy:
+        def __getattr__(self, name: str):
+            raise AssertionError("corrupted capture state")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_forward_context",
+        SimpleNamespace(_EXTRA_CTX=_UnexpectedAssertProxy()),
+    )
+    with pytest.raises(RuntimeError, match="enforce_eager=True"):
+        op(module, hidden)
+
+
+def test_ffn_dispatcher_record_execution_and_nullable_installer_undo(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
+    from rl_engine.integrations.engines.rollout.vllm.moe import _VllmAscendFFNDispatcher
+
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+
+    class _StubOp:
+        def __init__(self, backend_id: str) -> None:
+            self.backend_id = backend_id
+            self.provenance = {"backend_id": backend_id}
+
+        def __call__(self, *args, **kwargs):
+            return None
+
+    dense_op = _StubOp("rlkernel.ffn.ascend_dense")
+    moe_op = _StubOp("rlkernel.ffn.ascend_moe")
+    unrelated_op = _StubOp("rlkernel.ffn.unrelated")
+    dispatcher = _VllmAscendFFNDispatcher(dense_operator=dense_op, moe_operator=moe_op)
+
+    integration = VllmIntegration(plan, rl_kernel_operators={"ffn": dispatcher})
+    integration.record_execution("ffn", dense_op)
+    assert integration._readbacks["ffn"].backend_id == "rlkernel.ffn.ascend_dense"
+    integration.record_execution("ffn", moe_op)
+    assert integration._readbacks["ffn"].backend_id == "rlkernel.ffn.ascend_moe"
+    integration.record_execution("ffn", dispatcher)
+    with pytest.raises(RuntimeError, match="did not use the installed RL-Kernel operator"):
+        integration.record_execution("ffn", unrelated_op)
+
+    # (b) install_vllm_integration with a mocked installer returning None installs & uninstalls
+    #     cleanly without TypeError or leaked class patches.
+    clear_active_integration("vllm")
+
+    class _DummyMoEBlock:
+        def __init__(self) -> None:
+            pass
+
+        def forward(self, hidden_states):
+            return hidden_states
+
+    block_snap = dict(vars(_DummyMoEBlock))
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_block_classes", lambda: (_DummyMoEBlock,))
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_attention_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_model_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_causal_lm_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_quant_method_classes", lambda: ())
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.ascend_attention.install_ascend_attention",
+        lambda _integration: None,
+    )
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.ascend_qk.install_ascend_qk",
+        lambda _integration: None,
+    )
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.ascend_block_norm.install_ascend_block_norm",
+        lambda _integration: None,
+    )
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", lambda _integration: None)
+
+    plan_attn_ffn = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/P")
+    installed = vllm_runtime.install_vllm_integration(plan_attn_ffn)
+    try:
+        assert vllm_moe._MOE_PATCH_MARKER in vars(_DummyMoEBlock)
+    finally:
+        installed.uninstall()
+    assert dict(vars(_DummyMoEBlock)) == block_snap
+
+
+def test_vllm_ascend_019_routed_experts_discovery_and_megamoe_weight_list_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from rl_engine.integrations.engines.rollout.vllm.adapter import BestEffortUndoStack
+
+    class AscendUnquantizedFusedMoEMethod:
+        def process_weights_after_loading(self, layer):
+            layer.w13_weight_list = [w.clone() for w in layer.w13_weight.data.unbind(dim=0)]
+            layer.w2_weight_list = [w.clone() for w in layer.w2_weight.data.unbind(dim=0)]
+            del layer.w13_weight
+            del layer.w2_weight
+
+    fake_routed_mod = SimpleNamespace(
+        AscendUnquantizedFusedMoEMethod=AscendUnquantizedFusedMoEMethod
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.fused_moe.routed_experts", fake_routed_mod)
+
+    discovered = vllm_moe.discover_qwen_moe_quant_method_classes()
+    assert AscendUnquantizedFusedMoEMethod in discovered
+
+    with BestEffortUndoStack(label="megamoe loader test") as undo:
+        tok = vllm_runtime._install_undo.set(undo)
+        try:
+            patched = vllm_moe.patch_qwen_moe_weight_loading(
+                quant_method_classes=(AscendUnquantizedFusedMoEMethod,)
+            )
+            assert len(patched) == 1
+
+            layer = SimpleNamespace(
+                w13_weight=torch.nn.Parameter(torch.randn(4, 8, 6, dtype=torch.bfloat16)),
+                w2_weight=torch.nn.Parameter(torch.randn(4, 6, 4, dtype=torch.bfloat16)),
+            )
+            method = AscendUnquantizedFusedMoEMethod()
+            with pytest.raises(RuntimeError, match="w13_weight_list/w2_weight_list"):
+                method.process_weights_after_loading(layer)
+
+            # Weight extraction on an already-unbound megamoe block also fails closed clearly.
+            moe_block = SimpleNamespace(
+                gate=SimpleNamespace(weight=torch.randn(4, 6, dtype=torch.bfloat16)),
+                experts=layer,
+                top_k=2,
+                renormalize=True,
+            )
+            with pytest.raises(RuntimeError, match="enable_fused_mc2=False"):
+                vllm_moe.extract_qwen3_moe_weights(moe_block)
+        finally:
+            vllm_runtime._install_undo.reset(tok)
+
+
+def test_round9_nits_hostile_getattr_cleanup_and_ffn_dispatcher_tx_rollback():
+    from rl_engine.integrations.engines.rollout.vllm.adapter import (
+        BestEffortUndoStack,
+        VllmIntegration,
+        run_best_effort_cleanup,
+    )
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    # (a) Hostile cleanup exception whose __getattr__ raises SystemExit cannot
+    #     abort remaining cleanup callbacks or mask the original BaseException.
+    class HostileGetAttrError(Exception):
+        def __getattr__(self, name: str):
+            raise SystemExit(88)
+
+    ran: list[str] = []
+    orig_ki = KeyboardInterrupt("keep me intact")
+    with pytest.raises(KeyboardInterrupt) as exc_info:
+        with BestEffortUndoStack(label="hostile getattr") as undo:
+            undo.callback(lambda: ran.append("later_cleanup_still_ran"))
+
+            def raise_hostile_attr() -> None:
+                raise HostileGetAttrError("bad attr")
+
+            undo.callback(raise_hostile_attr)
+            raise orig_ki
+    assert exc_info.value is orig_ki
+    assert ran == ["later_cleanup_still_ran"]
+    assert [type(e) for e in getattr(orig_ki, "_rlk_cleanup_errors", ())] == [HostileGetAttrError]
+
+    ran_normal: list[str] = []
+    with pytest.raises(HostileGetAttrError):
+        run_best_effort_cleanup(
+            (
+                lambda: ran_normal.append("second"),
+                lambda: (_ for _ in ()).throw(HostileGetAttrError("solo")),
+            ),
+            label="normal hostile getattr",
+        )
+    assert ran_normal == ["second"]
+
+    # (b) patch_qwen_moe_ffn rolls back integration._rl_kernel_operators["ffn"]
+    #     when outer handoff registration fails (both with and without prior dense_op).
+    class _RollbackMoEBlock:
+        def __init__(self) -> None:
+            pass
+
+        def forward(self, hidden_states):
+            return hidden_states
+
+    class _FailingOuter:
+        def callback(self, fn, *args, **kwargs):
+            raise RuntimeError("outer handoff rejected")
+
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+    orig_dense = lambda mod, x: x  # noqa: E731
+    for initial_ops, expected_after in (({"ffn": orig_dense}, orig_dense), ({}, None)):
+        integration = VllmIntegration(plan, rl_kernel_operators=initial_ops)
+        snap = dict(vars(_RollbackMoEBlock))
+        tok = vllm_runtime._install_undo.set(_FailingOuter())
+        try:
+            with pytest.raises(RuntimeError, match="outer handoff rejected"):
+                vllm_moe.patch_qwen_moe_ffn(integration, moe_classes=(_RollbackMoEBlock,))
+        finally:
+            vllm_runtime._install_undo.reset(tok)
+        assert dict(vars(_RollbackMoEBlock)) == snap
+        if expected_after is None:
+            assert "ffn" not in integration._rl_kernel_operators
+        else:
+            assert integration._rl_kernel_operators.get("ffn") is expected_after
+
+
+def test_discover_respects_stubbed_parent_package_and_idempotent_moe_install(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
+
+    # (a) When a test replaces vllm.model_executor.models with a non-package stub
+    #     (no __path__), stale cached submodules in sys.modules are ignored.
+    class _StaleQwen3MoeAttn:
+        pass
+
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.models", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.models.qwen3_moe",
+        SimpleNamespace(Qwen3MoeAttention=_StaleQwen3MoeAttn),
+    )
+    assert _StaleQwen3MoeAttn not in vllm_moe.discover_qwen_moe_attention_classes()
+
+    # (b) Calling install_qwen_moe_ascend_attention / qk / block_norm twice without
+    #     uninstalling (as Dense Task 36 route tests do) is idempotent and cleanly
+    #     restored when the first restorer runs.
+    class _IdemAttn:
+        def __init__(self) -> None:
+            pass
+
+    class _IdemModel:
+        def __init__(self) -> None:
+            self.layers = []
+
+    attn_snap = dict(vars(_IdemAttn))
+    model_snap = dict(vars(_IdemModel))
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/P")
+    integ1 = VllmIntegration(plan, rl_kernel_operators={"attention": lambda *a, **k: None})
+    integ2 = VllmIntegration(plan, rl_kernel_operators={"attention": lambda *a, **k: None})
+
+    r_attn1 = vllm_moe.install_qwen_moe_ascend_attention(
+        integ1,
+        attention_classes=(_IdemAttn,),
+        backend_cls=object,
+        linear_classes=(object,),
+        gemm=object(),
+    )
+    r_attn2 = vllm_moe.install_qwen_moe_ascend_attention(
+        integ2,
+        attention_classes=(_IdemAttn,),
+        backend_cls=object,
+        linear_classes=(object,),
+        gemm=object(),
+    )
+    r_qk1 = vllm_moe.install_qwen_moe_ascend_qk(
+        integ1, attention_classes=(_IdemAttn,), bind_fn=lambda _: None
+    )
+    r_qk2 = vllm_moe.install_qwen_moe_ascend_qk(
+        integ2, attention_classes=(_IdemAttn,), bind_fn=lambda _: None
+    )
+    r_bn1 = vllm_moe.install_qwen_moe_ascend_block_norm(
+        integ1, model_classes=(_IdemModel,), bind_fn=lambda _: None
+    )
+    r_bn2 = vllm_moe.install_qwen_moe_ascend_block_norm(
+        integ2, model_classes=(_IdemModel,), bind_fn=lambda _: None
+    )
+    assert "_IdemAttn.attn.impl.forward_impl" in integ2.readback()["installed_hooks"]["attention"]
+    assert "_IdemAttn.q_norm,k_norm,rotary_emb" in integ2.readback()["installed_hooks"]["attention"]
+    assert "_IdemModel.ascend_block_norm" in integ2.readback()["installed_hooks"]["attention"]
+    r_bn2()
+    r_bn1()
+    r_qk2()
+    r_qk1()
+    r_attn2()
+    r_attn1()
+    assert dict(vars(_IdemAttn)) == attn_snap
+    assert dict(vars(_IdemModel)) == model_snap

@@ -33,8 +33,16 @@ def _collect_cleanup_errors(
         try:
             callback()
         except BaseException as exc:
-            nested = getattr(exc, "_rlk_cleanup_errors", ())
-            if getattr(exc, "_rlk_cleanup_summary", False) and nested:
+            try:
+                raw_nested = getattr(exc, "_rlk_cleanup_errors", ())
+                nested = tuple(raw_nested) if raw_nested else ()
+            except BaseException:
+                nested = ()
+            try:
+                is_summary = bool(getattr(exc, "_rlk_cleanup_summary", False))
+            except BaseException:
+                is_summary = False
+            if is_summary and nested:
                 errors.extend(nested)
             else:
                 errors.append(exc)
@@ -242,6 +250,18 @@ class VllmIntegration(FrameworkOperatorIntegration):
         if not callable(callback):
             raise TypeError("uninstall callback must be callable")
         self._uninstall_callbacks.append(callback)
+
+    def _matches_installed_operator(
+        self,
+        expected: Callable[..., Any] | None,
+        selected: Callable[..., Any],
+    ) -> bool:
+        if expected is None:
+            return False
+        if selected is expected:
+            return True
+        matcher = getattr(expected, "matches_operator", None)
+        return bool(callable(matcher) and matcher(selected))
 
     def uninstall(self) -> None:
         callbacks = self._uninstall_callbacks

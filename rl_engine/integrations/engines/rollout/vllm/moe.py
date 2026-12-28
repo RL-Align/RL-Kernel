@@ -36,6 +36,7 @@ from rl_engine.integrations.common.linear_logp import (
     publish_rollout_linear_logp_context,
 )
 from rl_engine.integrations.common.operators import _require_ffn_accelerator, _weight
+from rl_engine.integrations.common.state import get_active_integration
 from rl_engine.integrations.engines.rollout.vllm.adapter import (
     BestEffortUndoStack,
     VllmIntegration,
@@ -78,6 +79,7 @@ STRICT_PROJECTION_MARKER = "__rl_kernel_strict_attention_projection__"
 STRICT_LM_HEAD_TIED_MARKER = "_rl_kernel_lm_head_tied_weight"
 
 _MOE_QUANT_METHOD_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("vllm_ascend.ops.fused_moe.routed_experts", "AscendUnquantizedFusedMoEMethod"),
     ("vllm_ascend.ops.fused_moe.fused_moe", "AscendUnquantizedFusedMoEMethod"),
     ("vllm_ascend.ops.fused_moe", "AscendUnquantizedFusedMoEMethod"),
     ("vllm_ascend.quantization.methods.unquantized", "AscendUnquantizedFusedMoEMethod"),
@@ -145,10 +147,32 @@ class Qwen3MoeRolloutWeights:
     shared_expert_gate_weight: torch.Tensor | None = None
 
 
+def _parent_package_stubbed(module_name: str) -> bool:
+    """Return True when a parent package in sys.modules was replaced by a non-package stub."""
+
+    parts = module_name.split(".")
+    for idx in range(1, len(parts)):
+        parent_name = ".".join(parts[:idx])
+        if parent_name not in sys.modules:
+            continue
+        parent = sys.modules[parent_name]
+        if parent is None:
+            return True
+        if not hasattr(parent, "__path__"):
+            child_name = parts[idx]
+            child_full = ".".join(parts[: idx + 1])
+            cached_child = sys.modules.get(child_full)
+            if cached_child is None or getattr(parent, child_name, None) is not cached_child:
+                return True
+    return False
+
+
 def _discover_classes(candidates: Iterable[tuple[str, str]]) -> tuple[type[Any], ...]:
     resolved: list[type[Any]] = []
     seen: set[type[Any]] = set()
     for module_name, class_name in candidates:
+        if _parent_package_stubbed(module_name):
+            continue
         try:
             module = importlib.import_module(module_name)
         except ImportError:
@@ -338,11 +362,33 @@ def _require_nd_npu_format(tensor: torch.Tensor, name: str) -> None:
     )
 
 
+def _reject_megamoe_weight_lists(container: Any, *, context: str) -> None:
+    """Fail closed when vllm-ascend megamoe / FUSED_MC2 unbound weights into *_weight_list."""
+
+    has_w13 = isinstance(getattr(container, "w13_weight", None), torch.Tensor)
+    has_w2 = isinstance(getattr(container, "w2_weight", None), torch.Tensor)
+    if has_w13 and has_w2:
+        return
+    present_lists = [
+        attr
+        for attr in ("w13_weight_list", "w2_weight_list")
+        if getattr(container, attr, None) is not None
+    ]
+    if present_lists:
+        attrs = "/".join(present_lists)
+        raise RuntimeError(
+            f"strict Ascend MoE rollout ({context}) does not support vllm-ascend megamoe "
+            f"{attrs} unbound expert weights (w13_weight/w2_weight removed); "
+            "enable_fused_mc2=False / non-megamoe configuration is required"
+        )
+
+
 def _ensure_moe_layer_nd_after_loading(layer: Any, method: Any = None) -> None:
     """Convert any FRACTAL_NZ MoE weights back to verified ACL_FORMAT_ND right after load."""
 
     weight_attrs = ("w13_weight", "w2_weight", "gate_up_proj", "down_proj")
     try:
+        _reject_megamoe_weight_lists(layer, context="weight loading")
         for attr in weight_attrs:
             tensor = getattr(layer, attr, None)
             if not isinstance(tensor, torch.Tensor):
@@ -886,6 +932,7 @@ def _extract_qwen3_moe_weights_impl(module: Any) -> Qwen3MoeRolloutWeights:
             "strict Ascend MoE requires canonical ND expert weights; "
             "FRACTAL_NZ / enable_nz weights are unsupported"
         )
+    _reject_megamoe_weight_lists(experts, context="weight extraction")
 
     w13 = getattr(experts, "w13_weight", None)
     w2 = getattr(experts, "w2_weight", None)
@@ -1229,7 +1276,27 @@ def _is_graph_capturing(*, device_type: str | None = None) -> bool:
     except ImportError:
         return False
     try:
+        from vllm.forward_context import is_forward_context_available
+    except ImportError:
+        is_forward_context_available = None
+    if callable(is_forward_context_available):
+        try:
+            if not bool(is_forward_context_available()):
+                return False
+        except Exception as exc:
+            raise RuntimeError(
+                "failed to verify vllm forward-context availability; "
+                "deterministic Ascend MoE rollout requires enforce_eager=True"
+            ) from exc
+    try:
         return bool(getattr(_EXTRA_CTX, "capturing", False))
+    except AssertionError as exc:
+        if "forward context is not set" in str(exc).lower():
+            return False
+        raise RuntimeError(
+            "failed to verify vllm_ascend graph-capture state; "
+            "deterministic Ascend MoE rollout requires enforce_eager=True"
+        ) from exc
     except Exception as exc:
         raise RuntimeError(
             "failed to verify vllm_ascend graph-capture state; "
@@ -1540,6 +1607,13 @@ class _VllmAscendFFNDispatcher:
     def provenance(self) -> Mapping[str, Any]:
         return getattr(self._last_selected, "provenance", {})
 
+    def matches_operator(self, operator: Any) -> bool:
+        return (
+            operator is self
+            or (self._dense_operator is not None and operator is self._dense_operator)
+            or operator is self._moe_operator
+        )
+
     def bind_packed_inference(self, module: Any) -> tuple[int, int]:
         if self._dense_operator is None:
             raise RuntimeError("dense FFN operator is not installed for packed inference binding")
@@ -1571,21 +1645,48 @@ def patch_qwen_moe_ffn(
     if not resolved:
         return ()
 
-    if integration.plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL:
-        existing_ffn = integration._rl_kernel_operators.get("ffn")
-        operator = moe_operator if moe_operator is not None else VllmAscendMoEOperator()
-        if isinstance(existing_ffn, _VllmAscendFFNDispatcher):
-            existing_ffn._moe_operator = operator
-        else:
-            dispatcher = _VllmAscendFFNDispatcher(
-                dense_operator=existing_ffn,
-                moe_operator=operator,
-            )
-            integration.install_operator("ffn", dispatcher)
-
     strict_ffn = integration.plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
     installed: list[str] = []
     with _moe_patch_transaction("Qwen MoE FFN rollback") as tx:
+        if strict_ffn:
+            had_ffn = "ffn" in integration._rl_kernel_operators
+            existing_ffn = integration._rl_kernel_operators.get("ffn")
+            operator = moe_operator if moe_operator is not None else VllmAscendMoEOperator()
+            if isinstance(existing_ffn, _VllmAscendFFNDispatcher):
+                prev_moe_op = existing_ffn._moe_operator
+
+                def _restore_dispatcher_moe(
+                    _disp: _VllmAscendFFNDispatcher = existing_ffn,
+                    _new_op: Any = operator,
+                    _prev_op: Any = prev_moe_op,
+                ) -> None:
+                    if _disp._moe_operator is _new_op:
+                        _disp._moe_operator = _prev_op
+
+                tx.callback(_restore_dispatcher_moe)
+                existing_ffn._moe_operator = operator
+            else:
+                dispatcher = _VllmAscendFFNDispatcher(
+                    dense_operator=existing_ffn,
+                    moe_operator=operator,
+                )
+
+                def _restore_ffn_operator(
+                    _integration: VllmIntegration = integration,
+                    _installed_disp: _VllmAscendFFNDispatcher = dispatcher,
+                    _had_prev: bool = had_ffn,
+                    _prev_op: Any = existing_ffn,
+                ) -> None:
+                    with _integration._lock:
+                        if _integration._rl_kernel_operators.get("ffn") is not _installed_disp:
+                            return
+                        if _had_prev and _prev_op is not None:
+                            _integration._rl_kernel_operators["ffn"] = _prev_op
+                        else:
+                            _integration._rl_kernel_operators.pop("ffn", None)
+
+                tx.callback(_restore_ffn_operator)
+                integration.install_operator("ffn", dispatcher)
         for cls in resolved:
             init_already_owned = _MOE_INIT_PATCH_MARKER in vars(cls) or getattr(
                 vars(cls).get("__init__"), "_rlk_moe_ffn_init", False
@@ -2578,10 +2679,8 @@ def install_qwen_moe_ascend_attention(
             if _MOE_ASCEND_ATTN_PATCH_MARKER in vars(cls) or getattr(
                 vars(cls).get("__init__"), "_rlk_moe_ascend_attn_init", False
             ):
-                raise RuntimeError(
-                    "Qwen MoE Ascend attention already installed on "
-                    f"{cls.__module__}.{cls.__name__}"
-                )
+                hooks.append(f"{cls.__module__}.{cls.__name__}.attn.impl.forward_impl")
+                continue
             owned = "__init__" in vars(cls)
             original_init = cls.__init__
             if not owned and getattr(original_init, "_rlk_moe_ascend_attn_init", False):
@@ -2597,8 +2696,10 @@ def install_qwen_moe_ascend_attention(
                 **kwargs: Any,
             ) -> None:
                 _original_init(instance, *args, **kwargs)
+                active = get_active_integration("vllm")
+                target_integration = active if active is not None else integration
                 _bind_moe_attention_layer(
-                    instance, _backend_cls, _linear_classes, _gemm, integration
+                    instance, _backend_cls, _linear_classes, _gemm, target_integration
                 )
                 setattr(instance, _MOE_ASCEND_ATTN_BOUND_ATTR, True)
 
@@ -2643,10 +2744,8 @@ def install_qwen_moe_ascend_qk(
             if _MOE_ASCEND_QK_PATCH_MARKER in vars(cls) or getattr(
                 vars(cls).get("__init__"), "_rlk_moe_ascend_qk_init", False
             ):
-                raise RuntimeError(
-                    "Qwen MoE Ascend Q/K norm and RoPE already installed on "
-                    f"{cls.__module__}.{cls.__name__}"
-                )
+                hooks.append(f"{cls.__module__}.{cls.__name__}.q_norm,k_norm,rotary_emb")
+                continue
             owned = "__init__" in vars(cls)
             original_init = cls.__init__
             if not owned and getattr(original_init, "_rlk_moe_ascend_qk_init", False):
@@ -2852,10 +2951,18 @@ def install_qwen_moe_ascend_block_norm(
     hooks: list[str] = []
     with BestEffortUndoStack(label="Qwen MoE Ascend block norm restore") as undo:
         for cls in resolved:
-            if not (
+            owned_init_fn = vars(cls).get("__init__")
+            already_owned_same_policy = (
+                owned_init_fn is not None
+                and getattr(owned_init_fn, "_rlk_moe_block_norm_bind", None) is not None
+                and getattr(owned_init_fn, "_rlk_moe_block_norm_policy", None)
+                == allow_unbound_linear_attention
+            )
+            inherited_same_bind = (
                 "__init__" not in vars(cls)
                 and getattr(cls.__init__, "_rlk_moe_block_norm_bind", None) is guarded_bind
-            ):
+            )
+            if not already_owned_same_policy and not inherited_same_bind:
                 restore_init = install(cls, guarded_bind)
                 registered = False
                 try:
@@ -2863,6 +2970,9 @@ def install_qwen_moe_ascend_block_norm(
                     registered = True
                     cls.__init__._rlk_moe_block_norm_bind = (  # type: ignore[attr-defined]
                         guarded_bind
+                    )
+                    cls.__init__._rlk_moe_block_norm_policy = (  # type: ignore[attr-defined]
+                        allow_unbound_linear_attention
                     )
                 except BaseException as exc:
                     if not registered:

@@ -2191,33 +2191,34 @@ def install_vllm_integration(
         with BestEffortUndoStack(label="vLLM integration rollback") as undo:
             token = _install_undo.set(undo)
             try:
+                def _register_restore(restore_fn: Any) -> None:
+                    if callable(restore_fn):
+                        undo.callback(restore_fn)
+
                 undo.callback(invalidate_qwen_moe_weight_cache)
-                restore_moe_gdn_guard = install_qwen_moe_hybrid_gdn_guard(
-                    allow_unbound_linear_attention=allow_unbound_linear_attention
+                _register_restore(
+                    install_qwen_moe_hybrid_gdn_guard(
+                        allow_unbound_linear_attention=allow_unbound_linear_attention
+                    )
                 )
-                undo.callback(restore_moe_gdn_guard)
                 if attention_r:
                     from .ascend_attention import install_ascend_attention
                     from .ascend_qk import install_ascend_qk
 
-                    restore_attention = install_ascend_attention(integration)
-                    undo.callback(restore_attention)
-                    restore_moe_attention = install_qwen_moe_ascend_attention(integration)
-                    undo.callback(restore_moe_attention)
-                    restore_qk = install_ascend_qk(integration)
-                    undo.callback(restore_qk)
-                    restore_moe_qk = install_qwen_moe_ascend_qk(integration)
-                    undo.callback(restore_moe_qk)
+                    _register_restore(install_ascend_attention(integration))
+                    _register_restore(install_qwen_moe_ascend_attention(integration))
+                    _register_restore(install_ascend_qk(integration))
+                    _register_restore(install_qwen_moe_ascend_qk(integration))
                     if ffn_r:
                         from .ascend_block_norm import install_ascend_block_norm
 
-                        restore_block_norm = install_ascend_block_norm(integration)
-                        undo.callback(restore_block_norm)
-                        restore_moe_block_norm = install_qwen_moe_ascend_block_norm(
-                            integration,
-                            allow_unbound_linear_attention=allow_unbound_linear_attention,
+                        _register_restore(install_ascend_block_norm(integration))
+                        _register_restore(
+                            install_qwen_moe_ascend_block_norm(
+                                integration,
+                                allow_unbound_linear_attention=allow_unbound_linear_attention,
+                            )
                         )
-                        undo.callback(restore_moe_block_norm)
                 if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
                     from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
 
