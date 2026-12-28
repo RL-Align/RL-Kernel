@@ -22,11 +22,11 @@ Decode clamps to `[-1, 1]` and returns `[2, T * 800]`.
 
 ## Pinned preprocessing
 
-`prepare_stereo_waveform` mirrors Diffusers' `_normalize_audio_condition`: cast to FP32, truncate
-at the native rate to `int(max_duration * sample_rate)` samples, upmix mono by repeating the
-channel, resample once. Resampling (`torchaudio.transforms.Resample`) is outside the strict
-contract: non-32 kHz input is rejected unless `allow_resample=True`, which the caller records.
-Empty, non-finite, integer and more-than-stereo input fails.
+The Ref2VA front end prepares reference audio with `ref2va.normalize_audio_reference`, which mirrors
+Diffusers' `_normalize_audio_condition`: cast to FP32, truncate at the native rate to
+`int(max_duration * sample_rate)` samples, upmix mono by repeating the channel, resample once to
+32 kHz with `torchaudio.transforms.Resample`. It refuses only a wrong shape: integer, empty and
+non-finite audio must be caught by the caller.
 
 ## Module
 

@@ -135,55 +135,6 @@ def _check_latents(latents: torch.Tensor) -> None:
         raise TypeError(f"latents must be float32, got {latents.dtype}")
 
 
-# --- pinned preprocessing --------------------------------------------------------------------
-
-
-def prepare_stereo_waveform(
-    waveform: torch.Tensor,
-    sample_rate: int,
-    *,
-    max_duration: float | None = None,
-    allow_resample: bool = False,
-) -> torch.Tensor:
-    """Pinned reference-audio preprocessing: ``(C, samples)`` -> FP32 ``[2, samples]`` at 32 kHz.
-
-    Mirrors Diffusers' ``_normalize_audio_condition``: cast to FP32, truncate at the *native* rate
-    to ``int(max_duration * sample_rate)`` samples, upmix mono by repeating the channel, then
-    resample once. Resampling (``torchaudio.transforms.Resample``) is not part of the strict
-    contract; it runs only with ``allow_resample=True`` and the caller must record that.
-    """
-
-    waveform = torch.as_tensor(waveform)
-    if waveform.ndim != 2 or waveform.shape[0] not in (1, STEREO_CHANNELS):
-        raise ValueError(f"waveform must be (1 or 2, samples), got {tuple(waveform.shape)}")
-    if not waveform.is_floating_point():
-        raise TypeError(f"waveform must be floating point, got {waveform.dtype}")
-    waveform = waveform.to(torch.float32)
-    if max_duration is not None:
-        if not max_duration > 0:
-            raise ValueError(f"max_duration must be positive, got {max_duration}")
-        waveform = waveform[:, : int(max_duration * sample_rate)]
-    if waveform.shape[-1] == 0:
-        raise ValueError("waveform is empty after truncation")
-    if not bool(torch.isfinite(waveform).all()):
-        raise ValueError("waveform has non-finite samples")
-    if waveform.shape[0] != STEREO_CHANNELS:
-        waveform = waveform.expand(STEREO_CHANNELS, -1).contiguous()
-    if int(sample_rate) == SAMPLE_RATE:
-        return waveform
-    if not allow_resample:
-        raise ValueError(
-            f"strict audio preprocessing needs {SAMPLE_RATE} Hz input, got {sample_rate} Hz; "
-            "resample upstream or pass allow_resample=True and record it"
-        )
-    import torchaudio
-
-    # On the CPU, as Diffusers does, whatever the input device: same bytes, and the kernel is a
-    # CPU buffer.
-    resampled = torchaudio.transforms.Resample(int(sample_rate), SAMPLE_RATE)(waveform.cpu())
-    return resampled.to(waveform.device)
-
-
 # --- architecture (op-for-op port of diffusers f53d5520) --------------------------------------
 
 

@@ -222,6 +222,16 @@ def test_video_reference_resamples_whole_frames_then_rescales():
     assert same.shape == (12, 64, 128, 3)
 
 
+def test_audio_reference_shape_dtype_and_layout():
+    mono = torch.arange(10, dtype=torch.float64)[None]
+    out = ref2va.normalize_audio_reference(mono, 32000, max_duration=7 / 32000)
+    assert out.dtype == torch.float32 and out.is_contiguous()
+    assert out.tolist() == [list(range(7))] * 2
+    for bad in (torch.zeros(3, 10), torch.zeros(10)):
+        with pytest.raises(ValueError, match="mono/stereo"):
+            ref2va.normalize_audio_reference(bad, 32000, max_duration=1.0)
+
+
 def test_audio_reference_truncates_upmixes_and_resamples_once():
     pytest.importorskip("torchaudio")  # 48 kHz is resampled
     import torchaudio
