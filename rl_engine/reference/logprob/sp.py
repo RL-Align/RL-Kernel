@@ -23,10 +23,16 @@ class SPLogpOp:
     ``op`` is any fused logp backend exposing ``__call__(logits, token_ids)``
     (``FusedLogpGenericOp``, ``FusedLogpSM90Op``, ``FusedLogpAscendOp``,
     ``NativeLogpOp``, ``TritonLogpOp``, ...).  The wrapper computes selected
-    token log-probabilities for the local token shard only: with ``sp_group``
-    each rank owns the half-open sequence range
-    ``[start, end) = token_shard_bounds[rank]`` along ``seq_dim`` of ``logits``
-    and the matching positions of ``token_ids``.
+    token log-probabilities for the local token shard only, i.e. on the local
+    slice of ``logits`` / ``token_ids`` along ``seq_dim``.
+
+    When ``token_shard_bounds`` is provided, it must be a rank-indexed
+    contiguous half-open table and the local sequence length is validated
+    against ``[start, end) = token_shard_bounds[rank]`` (matching the #1253
+    ``sp_masked_mean`` convention).  ``token_shard_bounds`` may also be omitted
+    with a multi-rank ``sp_group``: the wrapper performs no cross-rank
+    communication, so there is then no local bounds check and the downstream
+    SP-aware reductions validate lengths through their rank-ordered gather.
 
     It is deliberately thin: no collective is launched, the backend, output
     dtype and numerical formula are unchanged, and no loss mask /
@@ -36,12 +42,10 @@ class SPLogpOp:
     (``sp_masked_mean`` / ``sp_masked_sum``), which gather shards in rank order
     and keep only the local shard connected to autograd.
 
-    Because the wrapper performs no cross-rank communication, multi-rank use
-    requires explicit ``token_shard_bounds`` so the local length can be checked
-    against the declared partition.  Cross-rank error propagation is the
-    caller's responsibility, following the #1253 convention (see
-    ``_propagate_sp_error``; ``NativeGRPOLossOp`` already does this).  With
-    ``sp_group=None`` the wrapper is a transparent passthrough.
+    Cross-rank error propagation is the caller's responsibility, following the
+    #1253 convention (see ``_propagate_sp_error``; ``NativeGRPOLossOp`` already
+    does this).  With ``sp_group=None`` the wrapper is a transparent
+    passthrough.
     """
 
     def __init__(
@@ -60,11 +64,6 @@ class SPLogpOp:
         world_size = _require_sp_group_world_size(sp_group)
         if sp_group is None and token_shard_bounds is not None:
             raise ValueError("token_shard_bounds requires a non-None sp_group")
-        if world_size > 1 and token_shard_bounds is None:
-            raise ValueError(
-                "token_shard_bounds is required when sp_world_size > 1; "
-                "the wrapper validates the local shard without communication"
-            )
 
         self._op = op
         self._sp_group = sp_group

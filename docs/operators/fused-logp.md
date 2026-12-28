@@ -132,9 +132,11 @@ logp = wrapper(local_logits, local_ids)  # [B, local_S, V], [B, local_S] -> [B, 
   collective and preserves the leading shape for
   `sp_masked_mean(..., token_shard_bounds=..., seq_dim=1)`, which gathers shards
   in rank order and keeps only the local shard connected to autograd.
-- Multi-rank use requires `token_shard_bounds` (rank-indexed contiguous
-  half-open ranges); the local sequence length is checked against the declared
-  range. `sp_group=None` is a transparent passthrough.
+- `token_shard_bounds` is optional (rank-indexed contiguous half-open ranges,
+  as in #1253): when provided, the local sequence length is checked against
+  the declared range; when omitted, the wrapper launches no collective and
+  leaves cross-rank shape validation to `sp_masked_mean`. `sp_group=None` is a
+  transparent passthrough.
 - Numerical contract (issue #110): for a given backend, local-shard results and
   their autograd gradients must match the corresponding rows of the single-GPU
   result bitwise. Parameters shared across SP ranks must be SUM-reduced by the

@@ -177,6 +177,9 @@ jobs:
       - name: Run WS2 Vocab-Parallel Logprob Tests (CPU-safe)
         run: python -m pytest tests/distributed/tp/test_vocab_parallel_logp.py -v
 
+      - name: Run WS2 Sequence-Parallel Logp Wrapper Tests (CPU-safe)
+        run: python -m pytest tests/distributed/cp/test_sp_logp.py -q
+
       - name: Run WS2 Wrapper Interface and FFN Tests (CPU-safe)
         run: |
           python -m pytest -q \

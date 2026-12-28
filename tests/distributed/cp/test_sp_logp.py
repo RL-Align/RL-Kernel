@@ -151,18 +151,18 @@ def _sp_worker(
         group = dist.new_group(ranks=list(range(world_size)))
 
         if fn_name == "forward_backward":
-            backend_name, bounds, dtype_name = case_args
+            backend_name, bounds, dtype_name, wrapper_bounds = case_args
             dtype = torch.float32 if dtype_name == "fp32" else torch.bfloat16
             data = _sp_logp_problem(device=device, dtype=dtype)
             start, end = bounds[rank]
             op = _construct_backend(backend_name)
-            wrapper = SPLogpOp(op, sp_group=group, token_shard_bounds=bounds, seq_dim=-2)
+            wrapper = SPLogpOp(op, sp_group=group, token_shard_bounds=wrapper_bounds, seq_dim=-2)
             local_logits = data["logits"][:, start:end].clone().requires_grad_(True)
             local_ids = data["ids"][:, start:end].clone()
             local_mask = data["mask"][:, start:end].clone()
             logp = wrapper(local_logits, local_ids)
             loss = sp_masked_mean(
-                logp, local_mask, sp_group=group, token_shard_bounds=bounds, seq_dim=1
+                logp, local_mask, sp_group=group, token_shard_bounds=wrapper_bounds, seq_dim=1
             )
             loss.backward()
             assert local_logits.grad is not None
@@ -184,8 +184,12 @@ def _sp_worker(
             raised = False
             error = ""
             try:
-                if mode == "missing_bounds":
-                    SPLogpOp(NativeLogpOp(), sp_group=group)
+                if mode == "non_contiguous_bounds":
+                    SPLogpOp(
+                        NativeLogpOp(),
+                        sp_group=group,
+                        token_shard_bounds=((0, 12), (13, 24)),
+                    )
                 elif mode == "length_mismatch":
                     bounds_arg = ((0, 12), (12, 25)) if rank == 1 else bounds
                     wrapper = SPLogpOp(
@@ -331,7 +335,8 @@ class TestSPLogpOpUnit:
         with pytest.raises(ValueError, match="token_shard_bounds requires a non-None sp_group"):
             SPLogpOp(NativeLogpOp(), token_shard_bounds=bounds)
 
-    def test_rejects_uninitialized_dist_group(self):
+    def test_rejects_uninitialized_dist_group(self, monkeypatch):
+        monkeypatch.setattr(dist, "is_available", lambda: False)
         with pytest.raises(RuntimeError, match="torch.distributed"):
             SPLogpOp(NativeLogpOp(), sp_group=object())
 
@@ -359,20 +364,26 @@ class TestSPLogpOpUnit:
 class TestSPLogpOpGloo:
     @pytest.mark.parametrize("dtype_name", ["fp32", "bf16"])
     @pytest.mark.parametrize(
-        "token_bounds",
+        ("token_bounds", "wrapper_bounds"),
         [
-            pytest.param(((0, 12), (12, 24)), id="even"),
-            pytest.param(((0, 7), (7, 24)), id="uneven"),
+            pytest.param(((0, 12), (12, 24)), ((0, 12), (12, 24)), id="even"),
+            pytest.param(((0, 7), (7, 24)), ((0, 7), (7, 24)), id="uneven"),
+            pytest.param(((0, 7), (7, 24)), None, id="uneven-inferred"),
         ],
     )
     def test_gloo_sp2_forward_backward_matches_single_process_bitwise(
-        self, token_bounds, dtype_name
+        self, token_bounds, wrapper_bounds, dtype_name
     ):
         dtype = torch.float32 if dtype_name == "fp32" else torch.bfloat16
         ref_logp, ref_loss, ref_grad = _single_process_reference(
             "native", torch.device("cpu"), dtype
         )
-        results = _run_ranks("gloo", 2, "forward_backward", ("native", token_bounds, dtype_name))
+        results = _run_ranks(
+            "gloo",
+            2,
+            "forward_backward",
+            ("native", token_bounds, dtype_name, wrapper_bounds),
+        )
         assert len(results) == 2
         for item in results:
             assert item["ok"], item.get("error")
@@ -385,7 +396,7 @@ class TestSPLogpOpGloo:
     @pytest.mark.parametrize(
         ("mode", "expected_substr"),
         [
-            ("missing_bounds", "token_shard_bounds is required when sp_world_size > 1"),
+            ("non_contiguous_bounds", "must be contiguous from 0"),
             ("length_mismatch", "does not match token_shard_bounds[1] length 13"),
             ("seq_dim_vocab", "indexes the vocabulary dimension"),
         ],
@@ -422,7 +433,10 @@ class TestSPLogpOpNCCL2:
         device = torch.device("cuda", 0)
         ref_logp, ref_loss, ref_grad = _single_process_reference(backend_name, device, dtype)
         results = _run_ranks(
-            "nccl", 2, "forward_backward", (backend_name, token_bounds, dtype_name)
+            "nccl",
+            2,
+            "forward_backward",
+            (backend_name, token_bounds, dtype_name, token_bounds),
         )
         assert len(results) == 2
         for item in results:
@@ -465,7 +479,7 @@ class TestSPLogpOpNCCL4:
         bounds = ((0, 6), (6, 12), (12, 18), (18, 24))
         device = torch.device("cuda", 0)
         ref_logp, ref_loss, ref_grad = _single_process_reference("native", device, torch.float32)
-        results = _run_ranks("nccl", 4, "forward_backward", ("native", bounds, "fp32"))
+        results = _run_ranks("nccl", 4, "forward_backward", ("native", bounds, "fp32", bounds))
         assert len(results) == 4
         for item in results:
             assert item["ok"], item.get("error")
