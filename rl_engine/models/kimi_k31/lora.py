@@ -80,7 +80,7 @@ def lora_epilogue_add(
 ) -> Tensor:
     """Fused unmerged LoRA epilogue: ``BF16(FP32(y_base) + scale * delta)``."""
     yb = y_base.contiguous()
-    dl = delta.contiguous()
+    dl = delta.float().contiguous()
     if yb.is_cuda:
         ext = _get_cuda_ext()
         if ext is not None:
@@ -261,12 +261,12 @@ def grouped_expert_lora_backward(
         dd_e = dd[idx]  # [Me, N]
         h_e = hf[idx]  # [Me, R]
         x_e = xf[idx]  # [Me, K]
-        # dB[e] = dd_e^T @ h_e  -> [N, R]
-        db[e_t] = torch.einsum("mn,mr->nr", dd_e, h_e)
+        # Reduce outer products in ascending routed row order, independent of GEMM tiling.
         # dh_e = dd_e @ B[e]    -> [Me, R]
         dh_e = dd_e @ bf[e_t]
-        # dA[e] = dh_e^T @ x_e  -> [R, K]
-        da[e_t] = torch.einsum("mr,mk->rk", dh_e, x_e)
+        for row in range(idx.numel()):
+            db[e_t].add_(torch.outer(dd_e[row], h_e[row]))
+            da[e_t].add_(torch.outer(dh_e[row], x_e[row]))
         # dx_e = dh_e @ A[e]    -> [Me, K]
         dx[idx] = dh_e @ af[e_t]
 
@@ -391,6 +391,8 @@ class K31LoraAdapter:
             raise ValueError(
                 f"Expected BF16 x[..., {self.in_features}], got {x.dtype} {tuple(x.shape)}"
             )
+        if y_base.shape != (*x.shape[:-1], self.out_features):
+            raise ValueError("y_base leading dimensions must match x and width must match B")
         lead_shape = x.shape[:-1]
         x2d = x.reshape(-1, self.in_features)
         y2d = y_base.reshape(-1, self.out_features)
@@ -512,6 +514,11 @@ class K31RoutedExpertLoraAdapter:
             raise ValueError(
                 f"Expected y_base[{x.shape[0]}, {self.out_features}], got {tuple(y_base.shape)}"
             )
+        if expert_ids.shape != (x.shape[0],) or expert_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("expert_ids must be integer IDs of shape [M]")
+        limit = K31_NUM_ROUTED_EXPERTS if self.shared_across_experts else self.num_experts
+        if ((expert_ids < 0) | (expert_ids >= limit)).any().item():
+            raise ValueError("expert_ids out of range")
         eids = (
             torch.zeros((x.shape[0],), dtype=torch.int32, device=x.device)
             if self.shared_across_experts
@@ -539,6 +546,10 @@ class K31LayerLoraBundle:
         """Export adapter-only tensors for train -> rollout weight sync (never base weights)."""
         prefix = f"layers.{self.layer_idx}"
         out: dict[str, Tensor] = {}
+        # Legacy A/B-only payloads have one externally configured alpha per layer.
+        groups = (self.attention, self.dense_mlp, self.shared_experts, self.routed_experts)
+        if len({adapter.alpha for group in groups for adapter in group.values()}) > 1:
+            raise ValueError("mixed alpha cannot be represented by a single layer sync alpha")
         for name, ad in self.attention.items():
             out[f"{prefix}.attn.{name}.lora_A"] = ad.a.detach().clone()
             out[f"{prefix}.attn.{name}.lora_B"] = ad.b.detach().clone()
@@ -548,9 +559,9 @@ class K31LayerLoraBundle:
         for name, ad in self.shared_experts.items():
             out[f"{prefix}.shared_mlp.{name}.lora_A"] = ad.a.detach().clone()
             out[f"{prefix}.shared_mlp.{name}.lora_B"] = ad.b.detach().clone()
-        for name, ad in self.routed_experts.items():
-            out[f"{prefix}.routed_moe.{name}.lora_A"] = ad.a.detach().clone()
-            out[f"{prefix}.routed_moe.{name}.lora_B"] = ad.b.detach().clone()
+        for name, routed_ad in self.routed_experts.items():
+            out[f"{prefix}.routed_moe.{name}.lora_A"] = routed_ad.a.detach().clone()
+            out[f"{prefix}.routed_moe.{name}.lora_B"] = routed_ad.b.detach().clone()
         return out
 
     @classmethod
@@ -624,8 +635,8 @@ class K31LayerLoraBundle:
         for d in (self.attention, self.dense_mlp, self.shared_experts):
             for ad in d.values():
                 params.extend((ad.a, ad.b))
-        for ad in self.routed_experts.values():
-            params.extend((ad.a, ad.b))
+        for routed_ad in self.routed_experts.values():
+            params.extend((routed_ad.a, routed_ad.b))
         return params
 
     def metadata(self) -> dict[str, Any]:

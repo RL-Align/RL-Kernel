@@ -43,6 +43,9 @@ def fused_logp_backward(
     token_ids: torch.Tensor,
     grad_output: torch.Tensor,
 ) -> torch.Tensor: ...
+def bitwise_row_diff(
+    a: torch.Tensor, b: torch.Tensor, float_inf_abs: int
+) -> list[torch.Tensor]: ...
 def fused_logp_sm90(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor: ...
 def batch_invariant_logp_sm90(
     logits: torch.Tensor,
@@ -906,6 +909,19 @@ def topk_divergence_out(
     summary: torch.Tensor,
     key_bits: int = 32,
 ) -> None: ...
+def stable_topk_merge_out(
+    cand_scores: torch.Tensor, cand_idx: torch.Tensor, out: torch.Tensor, top_k: int
+) -> None: ...
+def stable_topk_merge_step_out(
+    tile: torch.Tensor,
+    local: torch.Tensor,
+    lo: torch.Tensor,
+    shift: torch.Tensor,
+    acc: torch.Tensor,
+    out: torch.Tensor,
+    top_k: int,
+    first: bool,
+    finalize: bool,
 def silu_and_mul_clamp_quant_forward(
     z: torch.Tensor, limit: float, scale_ue8m0: bool, write_h: bool
 ) -> list[torch.Tensor]: ...
