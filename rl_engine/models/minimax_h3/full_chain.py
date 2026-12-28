@@ -1105,7 +1105,7 @@ def _fl2va_front(
         {"workflow": request.workflow, "variant": "FL2VA"},
     )
     prepared = prepare_fl2va(request)
-    pixels = _record_media(
+    media = _record_media(
         prepared,
         rec,
         {
@@ -1115,21 +1115,7 @@ def _fl2va_front(
         },
     )
     text = _text_stage(components.text, prepared.text_request, rec)
-    condition_latents: list[torch.Tensor] = []
-    vae_provenance: dict[str, Any] = _skip("no keyframes")
-    for i, (_, p) in enumerate(pixels):
-        if components.visual_vae is None:
-            raise ValueError("keyframes need a visual VAE contract")
-        out = components.visual_vae.encode(p)
-        condition_latents.append(
-            rec.apply("visual_vae_encode", f"condition_latents.{i}", out.tensor, 1)
-        )
-        vae_provenance = dict(out.record)
-    rec.record(
-        "visual_vae_encode",
-        [(f"condition_latents.{i}", z) for i, z in enumerate(condition_latents)],
-        vae_provenance,
-    )
+    condition_latents = _visual_vae_stage(components, [p for _, p in media], rec, "keyframes")
     rec.record("audio_vae_encode", [], _skip("FL2VA has no audio conditions"))
     layout = fl2va.build_fl2va_layout(
         text.text_token_tags,
@@ -1168,25 +1154,8 @@ def _ref2va_front(
         },
     )
     text = _text_stage(components.text, prepared.text_request, rec)
-
-    condition_latents: list[torch.Tensor] = []
-    visual_provenance: dict[str, Any] = _skip("no visual references")
-    for name, pixels in media:
-        if not name.endswith(".pixels"):
-            continue
-        if components.visual_vae is None:
-            raise ValueError("visual references need a visual VAE contract")
-        out = components.visual_vae.encode(pixels)
-        i = len(condition_latents)
-        condition_latents.append(
-            rec.apply("visual_vae_encode", f"condition_latents.{i}", out.tensor, 1)
-        )
-        visual_provenance = dict(out.record)
-    rec.record(
-        "visual_vae_encode",
-        [(f"condition_latents.{i}", z) for i, z in enumerate(condition_latents)],
-        visual_provenance,
-    )
+    pixels = [t for name, t in media if name.endswith(".pixels")]
+    condition_latents = _visual_vae_stage(components, pixels, rec, "visual references")
     audio_rows: list[torch.Tensor] = []
     audio_provenance: dict[str, Any] = _skip("no soundtracks")
     for name, wave in media:
@@ -1244,6 +1213,27 @@ def _text_stage(
         {"conditioner_input_sha256": request.input_sha256, **dict(text.provenance)},
     )
     return TextConditions(embeds, tags, text.provenance)
+
+
+def _visual_vae_stage(
+    components: ChainComponents, pixels: Sequence[torch.Tensor], rec: ChainRecorder, what: str
+) -> list[torch.Tensor]:
+    """Encode the visual conditions one by one, in packed order; ``what`` names them."""
+
+    latents: list[torch.Tensor] = []
+    provenance: dict[str, Any] = _skip(f"no {what}")
+    for i, p in enumerate(pixels):
+        if components.visual_vae is None:
+            raise ValueError(f"{what} need a visual VAE contract")
+        out = components.visual_vae.encode(p)
+        latents.append(rec.apply("visual_vae_encode", f"condition_latents.{i}", out.tensor, 1))
+        provenance = dict(out.record)
+    rec.record(
+        "visual_vae_encode",
+        [(f"condition_latents.{i}", z) for i, z in enumerate(latents)],
+        provenance,
+    )
+    return latents
 
 
 def _unpack_video(rows: torch.Tensor, geometry: Mapping[str, Any]) -> torch.Tensor:
