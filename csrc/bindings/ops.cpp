@@ -561,6 +561,15 @@ std::vector<torch::Tensor> nvfp4_kv_quantize_forward(torch::Tensor x);
 torch::Tensor nvfp4_kv_dequantize_forward(torch::Tensor packed, torch::Tensor scales,
                                           int64_t out_dtype_code);
 torch::Tensor nvfp4_kv_roundtrip_forward(torch::Tensor x, int64_t out_dtype_code);
+// Qwen4 strict QSA indexer (csrc/cuda/indexer/qsa_indexer_score.cu).
+at::Tensor qsa_score_packed(at::Tensor q, at::Tensor k, at::Tensor qcu, at::Tensor kcu,
+                            at::Tensor vis, int64_t width);
+at::Tensor qsa_score_paged(at::Tensor q, at::Tensor k_cache, at::Tensor pages, at::Tensor counts,
+                           at::Tensor seq, at::Tensor vis, int64_t width);
+std::vector<at::Tensor> qsa_compress_mean4(at::Tensor raw, at::Tensor cu, at::Tensor pos,
+                                           at::Tensor old, at::Tensor lens, at::Tensor old_pos,
+                                           at::Tensor bcu, int64_t blocks);
+at::Tensor qsa_decode_bytes(at::Tensor bits);
 // DSv4 indexer query RoPE + FP8 quant (csrc/cuda/indexer/indexer_q_rope_fp8.cu)
 std::vector<torch::Tensor> indexer_q_rope_fp8_forward(torch::Tensor q, torch::Tensor positions,
                                                       torch::Tensor cos_sin_cache,
@@ -732,6 +741,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Qwen4 QSA NVFP4 (E2M1 + per-16 E4M3FN) KV dequantization");
     m.def("nvfp4_kv_roundtrip_forward", &nvfp4_kv_roundtrip_forward,
           "Qwen4 QSA fused single-pass NVFP4 KV fake-quant round-trip");
+    m.def("qsa_score_packed", &qsa_score_packed);
+    m.def("qsa_score_paged", &qsa_score_paged);
+    m.def("qsa_compress_mean4", &qsa_compress_mean4);
+    m.def("_qsa_decode_bytes", &qsa_decode_bytes);
     m.def("indexer_q_rope_fp8_forward", &indexer_q_rope_fp8_forward,
           "DSv4 indexer Q: RoPE + per-(token, head) FP8 quant, vLLM CuTe-DSL numerics");
     m.def("compress_indexer_fp8", &compress_indexer_fp8_cuda,

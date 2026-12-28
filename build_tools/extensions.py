@@ -261,6 +261,9 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/topk/stable_topk.cu")
             # DSv4 indexer query RoPE + FP8 quant (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/indexer/indexer_q_rope_fp8.cu")
+            # QSA uses explicit __fmul_rn/__fadd_rn at every reduction node.
+            # --use_fast_math is never enabled for this extension.
+            cuda_sources.append("csrc/cuda/indexer/qsa_indexer_score.cu")
             # DSv4 KV compressor (indexer entries).
             cuda_sources.append("csrc/cuda/compressor/compress_fp8.cu")
             # DSv4 attention query / output side.
