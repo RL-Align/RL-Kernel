@@ -162,15 +162,14 @@ def _ulysses_target(collective, dummy, *, length, heads):
     shard = par.SeqShard(length, cp, rank)
     q, k, v, grad = _qkvg(1, length, heads, 7)
     ref = _run(q, k, v, grad)
-    mine = [par.scatter_packed(t, shard, dim=1).clone().requires_grad_(True) for t in (q, k, v)]
+    mine = [t.clone().requires_grad_(True) for t in par.coshard(shard, q, k, v, dim=1)]
     out = par.ulysses_attention(*mine, fa4.attention, shard, dist.group.WORLD)
-    out.backward(par.scatter_packed(grad, shard, dim=1))
+    out.backward(*par.coshard(shard, grad, dim=1))
     got = [out.detach()] + [t.grad for t in mine]
     result = {"rank": torch.tensor(rank)}
     for name, a, b in zip(("out", "dq", "dk", "dv"), got, ref, strict=True):
-        result[f"equal_{name}"] = torch.tensor(
-            int(torch.equal(a, par.scatter_packed(b, shard, dim=1)))
-        )
+        (want,) = par.coshard(shard, b, dim=1)
+        result[f"equal_{name}"] = torch.tensor(int(torch.equal(a, want)))
     return result
 
 

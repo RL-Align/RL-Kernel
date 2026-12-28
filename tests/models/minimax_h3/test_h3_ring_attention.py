@@ -69,7 +69,7 @@ def _ring_target(collective, dummy, *, length, heads, chunk_rows, mode):
         "dv": leaves[2].grad,
     }
 
-    mine = [par.scatter_packed(t, shard, dim=1).clone().requires_grad_(True) for t in (q, k, v)]
+    mine = [t.clone().requires_grad_(True) for t in par.coshard(shard, q, k, v, dim=1)]
     if mode == "ring":
         out = ring.ring_attention(*mine, shard, dist.group.WORLD, chunk_rows)
     else:  # Ulysses, for the layouts it can express
@@ -79,11 +79,11 @@ def _ring_target(collective, dummy, *, length, heads, chunk_rows, mode):
             shard,
             dist.group.WORLD,
         )
-    out.backward(par.scatter_packed(grad, shard, dim=1))
+    out.backward(*par.coshard(shard, grad, dim=1))
     got = {"out": out.detach(), "dq": mine[0].grad, "dk": mine[1].grad, "dv": mine[2].grad}
     result = {"rank": torch.tensor(rank), "rows": torch.tensor([shard.lo, shard.hi])}
     for name in got:
-        want = par.scatter_packed(expected[name], shard, dim=1)
+        (want,) = par.coshard(shard, expected[name], dim=1)
         result[f"equal_{name}"] = torch.tensor(int(torch.equal(got[name], want)))
     return result
 

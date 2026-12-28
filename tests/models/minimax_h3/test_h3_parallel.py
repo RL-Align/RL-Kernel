@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
+from rl_engine.backends.shared.triton.gemm import h3_projection as g
 from rl_engine.distributed.algorithms.hierarchical import tree_add
 from rl_engine.validation.distributed.h3_ws2 import run_world
 from rl_engine.validation.models import h3_tp
@@ -90,7 +91,7 @@ class TestCanonicalReduction:
         w = (torch.randn(5376, k, generator=gen) / k**0.5).bfloat16().cuda()
         full = par._units_partial(x, w, 1)
         parts = [
-            par._units_partial(par.shard_heads(x, tp, r, 1), par.shard_cols(w, tp, r), tp)
+            par._units_partial(par.shard_cols(x, tp, r), par.shard_cols(w, tp, r), tp)
             for r in range(tp)
         ]
         assert torch.equal(tree_add(parts), full)
@@ -130,7 +131,7 @@ class TestCanonicalReduction:
                 acc = None
                 for grad, w in zip(gs, weights):
                     width = grad.shape[1] // local
-                    piece = par.g.gemm(
+                    piece = g.gemm(
                         grad[:, j * width : (j + 1) * width],
                         w[j * width : (j + 1) * width],
                         out_dtype=torch.float32,
@@ -143,7 +144,7 @@ class TestCanonicalReduction:
         ranks = [
             unit_partials(
                 [par.shard_rows(w, tp, r) for w in ws],
-                [par.shard_heads(g_, tp, r, 1) for g_ in grads],
+                [par.shard_cols(g_, tp, r) for g_ in grads],
                 8 // tp,
             )
             for r in range(tp)
@@ -159,7 +160,7 @@ class TestCanonicalReduction:
         for tp in (2, 4, 8):
             for r in range(tp):
                 (part,) = par.column_parallel_linear(x, [par.shard_rows(w, tp, r)])
-                assert torch.equal(part, par.shard_heads(full, tp, r, 1))
+                assert torch.equal(part, par.shard_cols(full, tp, r))
 
 
 @needs_gpu
@@ -290,7 +291,7 @@ class TestPackedIO:
     def test_scatter_then_gather_is_identity_single_rank(self, length):
         t = torch.randn(length, 7).cuda()
         shard = par.SeqShard(length, 1, 0)
-        assert torch.equal(par.gather_packed(par.scatter_packed(t, shard), shard), t)
+        assert torch.equal(par.gather_packed(*par.coshard(shard, t), shard), t)
 
 
 # --- Multi-process grids --------------------------------------------------------------------
@@ -420,7 +421,7 @@ def _ulysses_target(collective, dummy, *, length):
         return op(t(q_), t(k_), t(v_), causal=False).transpose(1, 2).contiguous()
 
     shard = par.SeqShard(length, 2, rank)
-    local = [par.scatter_packed(t, shard, dim=1) for t in (q, k, v)]
+    local = par.coshard(shard, q, k, v, dim=1)
     out = par.ulysses_attention(*local, attend, shard, dist.group.WORLD)
     return {"out": out, "ref": attend(q, k, v)}
 
@@ -595,9 +596,6 @@ def test_compute_paths_refuse_a_sequence_shorter_than_cp_on_every_rank(rank):
     """``seq_len < cp`` is fine for data movement but not for the compute paths: every rank
     (also the one that holds a row) refuses before any GEMM or collective."""
 
-    shard = par.SeqShard(1, 2, rank)
-    with pytest.raises(ValueError, match="at least one row per rank"):
-        par.seq_sharded_linear(torch.ones(shard.hi - shard.lo, 4), torch.ones(3, 4), shard)
     grid = h3_tp.Grid(1, 2, 0, rank)
     with pytest.raises(ValueError, match="at least one row per rank"):
         h3_tp.run_tp_block({}, torch.ones(1, 1, 8), None, torch.zeros(1), (None, None), None, grid)

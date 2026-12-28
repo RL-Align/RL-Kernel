@@ -90,7 +90,7 @@ class _Lin(torch.nn.Module):
 @needs_gpu
 def test_vllm_adapter_patches_projections_and_restores():
     pytest.importorskip("triton")
-    from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
+    from rl_engine.backends.shared.triton.gemm import h3_projection as g
     from rl_engine.integrations.engines.rollout.vllm.h3_omni import install_h3_rollout
 
     torch.manual_seed(0)
@@ -106,7 +106,7 @@ def test_vllm_adapter_patches_projections_and_restores():
         qkv, bias = blk.attn.qkv_proj(x)
         assert bias is None and qkv.shape == (2, 17, 3 * 1024)
         q, k, v = (blk.attn.qkv_proj.weight[i * 1024 : (i + 1) * 1024] for i in range(3))
-        sep = [par.g.gemm(x.reshape(-1, 640), w, b_t=True) for w in (q, k, v)]
+        sep = [g.gemm(x.reshape(-1, 640), w, b_t=True) for w in (q, k, v)]
         assert torch.equal(qkv.reshape(-1, 3072), torch.cat(sep, dim=1))  # fused == separate
         y, _ = blk.attn.out_proj(torch.randn(2, 17, 1024).bfloat16().cuda())
         assert y.shape == (2, 17, 640)
