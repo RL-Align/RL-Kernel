@@ -755,16 +755,25 @@ def test_replay_with_adapter_has_only_its_factors(model, adapter):
 
 
 class FakeArm:
-    """Velocity and hints that name their step and branch, with a fixed error in all of them."""
+    """Velocity and hints that name their step and branch, with a fixed error in all of them.
+
+    The velocity grows with each of hints 7 and 8 that is replaced by the other, and follows the
+    mean of a given hint scale.
+    """
 
     def __init__(self, name, error):
         self.name, self.error = name, error
 
-    def __call__(self, trajectory, step, branch, replacements=None, **changes):
+    def __call__(
+        self, trajectory, step, branch, replacements=None, *, control_hidden_states_scale=None
+    ):
         base = 1.0 + step + 100 * (branch == "positive")
         hints = [torch.full((1, 2, 4), base + i) * (1 + self.error) for i in range(15)]
         velocity = torch.full((1, 16, 1, 2, 2), base) * (1 + self.error)
-        return velocity * (1 + len(replacements or {}) + 10 * len(changes)), hints
+        swapped = sum(torch.equal(h, hints[15 - i]) for i, h in (replacements or {}).items())
+        if control_hidden_states_scale is not None:
+            velocity = velocity * control_hidden_states_scale.float().mean()
+        return velocity * (1 + swapped), hints
 
 
 def test_measured_steps():
@@ -786,7 +795,8 @@ def test_measured_steps():
     for branch, base in (("negative", 4), ("positive", 104)):
         controls = result["controls"][f"step-03/{branch}"]
         assert controls["swapped_hints"] == pytest.approx([2, 2])
-        assert controls["hint_scale_0.9"] == pytest.approx([10, 10])
+        # 0.9 is 0.8984 in BF16.
+        assert controls["hint_scale_0.9"] == pytest.approx([0.1016, 0.1016], abs=1e-4)
         other = controls["other_branch"]
         assert other.keys() == names and other["velocity"] == pytest.approx([100 / base] * 2)
         for i in range(15):

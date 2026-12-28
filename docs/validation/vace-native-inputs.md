@@ -96,6 +96,7 @@ and with the adapter.
 | Velocity, BF16 against FP32 (sets the limit) | 0.0127 / 0.0125 | 0.0292 / 0.0291 | 0.0477 / 0.0467 |
 | Hints, BF16 against FP32 (sets the limits) | 0.0295 / 0.0313 | 0.0342 / 0.0363 | 0.0482 / 0.0492 |
 | Velocity, BF16 weights against BF16 autocast | 0.0068 / 0.0066 | 0.0276 / 0.0276 | 0.0107 / 0.0115 |
+| Hints, BF16 weights against BF16 autocast | 0.0250 / 0.0258 | 0.0293 / 0.0325 | 0.0223 / 0.0236 |
 | Velocity, recipe against Diffusers in autocast | 0 / 0 | 0 / 0 | 0 / 0 |
 | Velocity, `omni` against `diffusers_bf16` | 0.0089 | 0.0307 | 0.0183 |
 | Velocity, `omni` against `diffusers_fp32` | 0.0138 | 0.0285 | 0.0572 |
@@ -105,6 +106,8 @@ and with the adapter.
   1.7e-3 with the adapter, and in the largest error over RMS by at most 0.057 and 0.27. With one
   process instead of four, a limit for the error over RMS could be up to 21 % lower, and one for the
   relative L2 up to 0.5 % lower.
+- **Log-probability** — The recipe's sampler step and its trainer step, both with the adapter, give
+  exactly the recorded value at all 36 steps.
 - **vLLM-Omni** — It does not repeat the bits of Diffusers: velocity and hints differ at every step.
   The cause is not found. The control, the timestep of another step, differs from `diffusers_bf16`
   at least 3.4 times as much as the engine does at the same step and branch.
@@ -150,8 +153,18 @@ The hints and blocks do not show the last two rows either: the hints are recorde
 and the block replays do not contain the scaled addition. Row 05 of the RFC is to test that
 addition. Another scale as *declared input* is refused by the comparison of `hint_scales`.
 
-**One element can fail a block tensor.** If the largest element moves by one BF16 step, the error
-over RMS alone is above its limit for 14 of 636 block tensors and steps. The relative L2 stays
-within its limit in all of them. This was computed by changing one element on purpose. The
-comparison makes no exception. To recognise the case, check that only the error over RMS fails, and
-that one element is about one BF16 step off.
+**A correct result can fail the error over RMS of a block tensor.** The four processes of `diffusers`
+share one `capture`. After a second `capture` of `recipe` on the same card, one new process of
+`diffusers` was itself above these limits for 2 of 390 block tensors and steps without the adapter,
+and for 0 of 246 with it:
+
+| Tensor | Step | Error over RMS | Limit | Relative L2 | Limit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `blocks.14.weight_grad.attn1.to_q.bias` | 14 | 0.236 | 0.216 | 0.0098 | 0.0156 |
+| `vace_blocks.7.weight_grad.norm2.weight` | 18 | 0.673 | 0.510 | 0.0200 | 0.0240 |
+
+In both, one element of 1536 is above the limit. Moving only the largest element of each stored
+tensor by one BF16 step has the same effect for 14 of 636 block tensors and steps, and the relative
+L2 stays within its limit there too. The limits follow the rule of the RFC, and the comparison makes
+no exception. A row that meets this case reports it: only the error over RMS fails, in one element,
+and the relative L2 is within its limit.
