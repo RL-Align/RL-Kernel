@@ -115,10 +115,10 @@ def test_noise_score(device):
         arguments, noise = make_inputs(index, device)
         step = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, noise=noise)
         std = step.noise_std[:, None, None]
-        density = (
+        log_prob = (
             -((noise * std) ** 2) / (2 * std**2) - std.log() - math.log(math.sqrt(2 * math.pi))
         )
-        from_noise = torch.stack([x.mean() for x in density])
+        from_noise = torch.stack([x.mean() for x in log_prob])
         torch.testing.assert_close(step.log_prob, from_noise)
         equal.append(bits_equal(step.log_prob, from_noise))
     assert not all(equal)
@@ -126,7 +126,7 @@ def test_noise_score(device):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("index", STEPS)
-def test_ode_step(index, device):
+def test_euler(index, device):
     """``dt`` and its product round to BF16. A step in FP32 has other bits."""
     (velocity, sample, sigmas, next_sigmas, _), _ = make_inputs(index, device)
     sigma, next_sigma = sigmas[0], next_sigmas[0]
@@ -173,15 +173,12 @@ def test_miles(index, device, miles_score):
     actual, expected = (
         score(velocity, sample, **keywords) for score in (flow_sde_step, miles_score)
     )
-    pairs = [(actual.log_prob, expected.log_prob), (actual.prev_mean, expected.prev_mean)]
-    pairs.append((actual.noise_std, expected.noise_std.view(-1)))
-    pairs.append(
-        [
-            torch.autograd.grad(x.log_prob.sum(), velocity, retain_graph=True)[0]
-            for x in (actual, expected)
-        ]
+    assert bits_equal(actual.log_prob, expected.log_prob)
+    assert bits_equal(actual.prev_mean, expected.prev_mean)
+    assert bits_equal(actual.noise_std, expected.noise_std.view(-1))
+    assert bits_equal(
+        *(torch.autograd.grad(x.log_prob.sum(), velocity)[0] for x in (actual, expected))
     )
-    assert all(bits_equal(*pair) for pair in pairs)
 
 
 @pytest.fixture(scope="module")
@@ -204,7 +201,7 @@ def test_sglang(index, device, sglang_controller):
     """Every bit of SGLang's next latent, for both kinds of step."""
     arguments, _ = make_inputs(index, device)
     velocity, sample, *_ = arguments
-    schedule = make_schedule(device)
+    sigmas = make_schedule(device)
 
     def run(sde_type):
         controller = sglang_controller(
@@ -218,12 +215,12 @@ def test_sglang(index, device, sglang_controller):
             return_step_indices=None,
             shard_for_sp=lambda _, x: x,
             gather_for_sp=lambda _, x: x,
-            sigmas=schedule,
-            timesteps=1000 * schedule[:-1],
+            sigmas=sigmas,
+            timesteps=1000 * sigmas[:-1],
             latents_shape=sample.shape,
         )
         prev_sample = controller.flow_sde_sampling(
-            None, velocity, sample, schedule[index], schedule[index + 1], index
+            None, velocity, sample, sigmas[index], sigmas[index + 1], index
         )
         return prev_sample, controller
 
@@ -231,5 +228,5 @@ def test_sglang(index, device, sglang_controller):
     step = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, noise=controller.noise_buffer)
     assert bits_equal(step.prev_sample, prev_sample)
 
-    step = flow_ode_step(velocity, sample, schedule[index], schedule[index + 1])
+    step = flow_ode_step(velocity, sample, sigmas[index], sigmas[index + 1])
     assert bits_equal(step, run("ode")[0])

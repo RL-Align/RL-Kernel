@@ -3,8 +3,8 @@
 
 """The Flow-GRPO steps, RFC #1477 row 14.
 
-``flow_sde_step`` gives one sample the bits of Miles 300da2ae78bf and ``flow_ode_step`` those of
-SGLang 9ac3a64545c4, both Apache-2.0.
+``flow_sde_step`` gives one sample with a contiguous latent the bits of Miles 300da2ae78bf, and
+``flow_ode_step`` gives those of SGLang 9ac3a64545c4, both Apache-2.0.
 """
 
 import math
