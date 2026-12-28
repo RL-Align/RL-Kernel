@@ -664,3 +664,292 @@ def test_extract_actual_backend_scalar_aliases_are_order_independent():
             backend,
             "execution.operator",
         )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    (
+        {
+            "actual_backend": "rlkernel.cuda.good.v1",
+            "operator": "torch.reference",
+        },
+        {
+            "actual_backend": "rlkernel.cuda.good.v1",
+            "execution": {"operator": "torch.reference"},
+        },
+        {
+            "actual_backend": "rlkernel.cuda.good.v1",
+            "operator": "unknown",
+        },
+        {
+            "actual_backend": "rlkernel.cuda.good.v1",
+            "execution": {"operator": "unknown"},
+        },
+        {
+            "actual_backend": "rlkernel.cuda.good.v1",
+            "execution": {"operator": "   "},
+        },
+        {"operator": "a.v1", "operator.actual_backend": "b.v1"},
+        {"execution": {"operator": "a.v1", "operator.actual_backend": "b.v1"}},
+    ),
+)
+def test_review10_scalar_backend_reference_placeholder_and_slot_conflicts(payload):
+    with pytest.raises(ValueError):
+        rb.extract_actual_backend(payload, role="qsa.attention.decode")
+
+
+def test_review10_wrapper_scalar_provider_shapes_are_preserved():
+    vime_provider = {
+        "actual_backend": "rlkernel.qwen4.logp.v1",
+        "operator": "vime.backend",
+    }
+    assert rb.extract_actual_backend(vime_provider, role="logp") == (
+        "rlkernel.qwen4.logp.v1",
+        "actual_backend",
+    )
+    real_ffn = {
+        "interface": "vllm.qwen3.mlp.forward",
+        "operator": "rlkernel.ffn.qwen3.deterministic.v1",
+        "fallback": False,
+        "execution": {
+            "actual_backend": "rlkernel.cuda.det_gemm_swiglu",
+            "gemm_backend": "rlkernel.det_gemm.sm90.v1",
+        },
+    }
+    assert rb.extract_actual_backend(real_ffn, role="gemm") == (
+        "rlkernel.det_gemm.sm90.v1",
+        "execution.gemm_backend",
+    )
+    real_attention = {
+        "interface": "vllm.attention.forward",
+        "operator": "rlkernel.attention.deterministic.v1",
+        "fallback": False,
+        "execution": {
+            "operator": {"actual_backend": "rlkernel.cuda.attention.fa4_ag_rs.v1"},
+        },
+    }
+    assert rb.extract_actual_backend(real_attention, role="qsa.attention.decode") == (
+        "rlkernel.cuda.attention.fa4_ag_rs.v1",
+        "execution.operator.actual_backend",
+    )
+
+
+def test_review10_gemm_ordering_record_identity_and_wrapper_checks():
+    assert rb.extract_actual_backend(
+        {"execution": {"gemm_backend": "g.v1"}}, role="moe.router"
+    ) == ("g.v1", "execution.gemm_backend")
+    with pytest.raises(ValueError, match="gemm component backend"):
+        rb.extract_actual_backend({"actual_backend": "a.v1", "gemm_backend": "b.v1"}, role="gemm")
+    with pytest.raises(ValueError, match="scalar actual backend"):
+        rb.extract_actual_backend({"operator": "o.v1", "gemm_backend": "g.v1"}, role="gemm")
+    with pytest.raises(ValueError, match="conflicting actual backend identity"):
+        rb.extract_actual_backend(
+            {"semantic_instance": {"backend_id": "a.v1"}, "backend_id": "b.v1"},
+            role="gemm",
+        )
+    with pytest.raises(ValueError, match="conflicting actual backend identity"):
+        rb.extract_actual_backend(
+            {"backend_id": "a.v1", "readback": {"backend_id": "b.v1"}}, role="gemm"
+        )
+    assert rb.extract_actual_backend(
+        {
+            "semantic_instance": {"backend_id": "a.v1"},
+            "backend_id": "a.v1",
+            "readback": {"backend_id": "a.v1"},
+        },
+        role="gemm",
+    ) == ("a.v1", "semantic_instance.backend_id")
+    assert rb.extract_actual_backend({"actual_backend": "a.v1"}, role="gemm") == (
+        "a.v1",
+        "actual_backend",
+    )
+    with pytest.raises(ValueError):
+        rb.extract_actual_backend({"execution": {"actual_backend": "torch.reference"}}, role="gemm")
+
+
+@pytest.mark.parametrize(
+    "value",
+    ([""], ["   "], ["x", ""], [" ", "y"]),
+)
+def test_review10_reason_tuples_reject_blank_entries(value):
+    with pytest.raises(ValueError):
+        rb.normalize_reason_tuple(value, "reasons")
+    with pytest.raises(ValueError):
+        rb.SplitPolicyReadback(
+            split_kind="none",
+            requested_mode="disabled",
+            requested_split_size=None,
+            actual_mode="disabled",
+            actual_split_size=None,
+            splits=1,
+            boundaries=None,
+            total_units=None,
+            merge_order=None,
+            downcast_at=None,
+            source=None,
+            fallback=False,
+            fallback_reasons=tuple(value),
+        )
+    payload = {
+        "split_kind": "none",
+        "requested_mode": "disabled",
+        "requested_split_size": None,
+        "actual_mode": "disabled",
+        "actual_split_size": None,
+        "splits": 1,
+        "boundaries": None,
+        "total_units": None,
+        "merge_order": None,
+        "downcast_at": None,
+        "source": None,
+        "fallback": False,
+        "fallback_reasons": list(value),
+    }
+    with pytest.raises(ValueError):
+        rb.SplitPolicyReadback.from_dict(payload)
+
+
+def test_review10_reason_tuple_preserves_non_blank_text():
+    assert rb.normalize_reason_tuple([" b ", "a", "a"], "reasons") == (" b ", "a")
+    assert rb.is_false_like_text("N/A") is True
+    assert rb.is_false_like_text("not_applicable") is True
+    assert rb.is_false_like_text("enabled") is False
+
+
+@pytest.mark.parametrize("key", sorted(rb.FALLBACK_POLICY_KEYS))
+@pytest.mark.parametrize(
+    "value",
+    (
+        "false",
+        "0",
+        "no",
+        "off",
+        "none",
+        "null",
+        "n/a",
+        "disabled",
+        "true",
+        "error",
+        "forbid",
+        "[]",
+        "{}",
+        False,
+        True,
+        0,
+    ),
+)
+def test_review10_fallback_policy_keys_are_exempt(key, value):
+    assert rb.scan_fallback({key: value}) == (False, ())
+    assert rb.aux_fallback_violation(key, str(value)) is False
+
+
+def test_review10_fallback_policy_whitelist_recurses_into_children():
+    assert rb.scan_fallback({"fallback_policy": {"fallback": True}}) == (True, ())
+    assert rb.scan_fallback({"allow_fallback": {"fallback_used": "true"}}) == (True, ())
+    assert rb.scan_fallback({"fallback_policy": {"enabled": True}}) == (False, ())
+
+
+@pytest.mark.parametrize(
+    "key",
+    ("fallback", "fallback_used", "used_fallback", "fallback_occurred", "x_fallback"),
+)
+@pytest.mark.parametrize(
+    "value",
+    (
+        False,
+        0,
+        "false",
+        "0",
+        "no",
+        "off",
+        "none",
+        "null",
+        "nil",
+        "n/a",
+        "na",
+        "disabled",
+        "disable",
+        "unused",
+        "not_used",
+        "never",
+        "not_applicable",
+        "",
+        "[]",
+        "{}",
+        [],
+        {},
+    ),
+)
+def test_review10_fallback_occurrence_false_like_values(key, value):
+    assert rb.scan_fallback({key: value}) == (False, ())
+    assert rb.aux_fallback_violation(key, str(value)) is False
+
+
+@pytest.mark.parametrize(
+    "key",
+    ("fallback", "fallback_used", "used_fallback", "fallback_occurred", "x_fallback"),
+)
+@pytest.mark.parametrize("value", (True, 1, "true", "yes", "error", "enabled", ["x"], {"x": 1}))
+def test_review10_fallback_occurrence_truthy_values(key, value):
+    assert rb.scan_fallback({key: value})[0] is True
+    assert rb.aux_fallback_violation(key, str(value)) is True
+
+
+def test_review10_fallback_reason_semantics_and_sentinels():
+    assert rb.scan_fallback({"fallback": False, "fallback_reasons": ["x"]}) == (
+        True,
+        ("x",),
+    )
+    assert rb.scan_fallback({"fallback_reasons": []}) == (False, ())
+    assert rb.scan_fallback({"fallback_reasons": "none"}) == (False, ())
+    assert rb.scan_fallback({"fallback_reason": " disabled "}) == (False, ())
+    assert rb.scan_fallback({"fallback_reasons": [""]})[0] is True
+    assert rb.scan_fallback({"x": "fallback_used"})[0] is True
+    assert rb.scan_fallback({"allow_fallback": "fallback_used"}) == (False, ())
+    assert rb.aux_fallback_violation("x", "used_fallback") is True
+
+
+@pytest.mark.parametrize(
+    ("value", "platform", "expected"),
+    (
+        ("rlkernel.cuda.cublaslt.v1", "rocm", True),
+        ("cudnn_attention", "rocm", True),
+        ("cutlass_gemm", "rocm", True),
+        ("nvrtc_compile", "rocm", True),
+        ("nccl_allreduce", "rocm", True),
+        ("sm90", "rocm", True),
+        ("hopper_kernel", "rocm", True),
+        ("cublaslt", "cuda", False),
+        ("cutlass_gemm", "cuda", False),
+        ("hipblaslt", "cuda", True),
+        ("rocblas", "cuda", True),
+        ("rccl", "cuda", True),
+        ("aiter", "cuda", True),
+        ("rocm_mfma", "cuda", True),
+        ("gfx942", "cuda", True),
+        ("mi300", "cuda", True),
+        ("mi250", "cuda", True),
+        ("cdna", "cuda", True),
+        ("hip", "cuda", True),
+        ("hipblaslt", "rocm", False),
+        ("aiter.rocm.kernel", "rocm", False),
+        ("triton_kernel", "cuda", False),
+        ("triton_kernel", "rocm", False),
+        ("flashinfer_batch_prefill_paged_kv", "cuda", False),
+        ("flashinfer_batch_prefill_paged_kv", "rocm", False),
+        ("cuda_rocm", "cuda", True),
+        ("cuda_rocm", "rocm", True),
+        ("cuda", "tpu", True),
+    ),
+)
+def test_review10_platform_token_mismatch_closed_vendor_matrix(value, platform, expected):
+    assert rb.platform_token_mismatch(value, platform) is expected
+
+
+def test_review10_canonical_json_and_flatten_ensure_ascii_contract():
+    assert rb.canonical_json({"x": "é"}) == '{"x":"é"}'
+    assert rb.flatten_scalar_text("é") == '"\\u00e9"'
+    assert rb.flatten_provenance({"x": "é", "xs": ["é"]}, source="vime") == {
+        "vime.x": '"\\u00e9"',
+        "vime.xs": '["\\u00e9"]',
+    }

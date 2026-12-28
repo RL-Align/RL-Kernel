@@ -11996,3 +11996,333 @@ def test_review9_p1_raw_non_string_descriptor_values_conflict_pre_hash(
             for adapter in gemm_adapters({"execution": {"operator": raw_descriptor}}, caller_aux):
                 record = adapter()
                 _review7_assert_four_path_accept(fixture_prov, record.entry)
+
+
+def test_review10_aux_scalar_backend_reference_placeholder_and_slot_matrix(
+    fixture_catalog, fixture_prov
+):
+    base = fixture_prov.operators["gemm"]
+    for aux_key in (
+        "operator",
+        "execution.operator",
+        "megatron.operator",
+        "vime.execution.operator",
+        "registry.operator",
+        "vllm.execution.operator",
+        "operator_readback.provenance.operator",
+        "operator_readback.provenance.execution.operator",
+    ):
+        _review7_assert_four_path_reject(
+            fixture_prov,
+            base,
+            {aux_key: "torch.reference"},
+            q4.OPERATOR_REFERENCE_ONLY,
+        )
+        _review7_assert_four_path_reject(
+            fixture_prov,
+            base,
+            {aux_key: "unknown"},
+            q4.OPERATOR_PLACEHOLDER,
+        )
+        _review7_assert_four_path_reject(
+            fixture_prov,
+            base,
+            {aux_key: "   "},
+            q4.OPERATOR_POLICY_INVALID,
+        )
+
+    for aux_extra in (
+        {
+            "megatron.operator": "other.v1",
+            "megatron.operator.actual_backend": base.actual_backend,
+        },
+        {
+            "vime.execution.operator": "other.v1",
+            "vime.execution.operator.actual_backend": base.actual_backend,
+        },
+        {
+            "operator": "other.v1",
+            "operator.actual_backend": base.actual_backend,
+        },
+    ):
+        _review7_assert_four_path_reject(fixture_prov, base, aux_extra, q4.OPERATOR_POLICY_MISMATCH)
+
+    for aux_extra in (
+        {
+            "megatron.operator": base.actual_backend,
+            "megatron.operator.actual_backend": base.actual_backend,
+        },
+        {
+            "vime.execution.operator": base.actual_backend,
+            "vime.execution.operator.actual_backend": base.actual_backend,
+        },
+        {"vime.operator": "vime.backend"},
+    ):
+        entry = replace(base, auxiliary_evidence={**base.auxiliary_evidence, **aux_extra})
+        _review7_assert_four_path_accept(fixture_prov, entry)
+
+
+def test_review10_raw_scalar_bypass_rejected_across_adapters(fixture_catalog, fixture_prov):
+    base, base_payload, dispatch_kwargs, readback_kwargs, make_readback = _review5_gemm_bundle(
+        fixture_prov
+    )
+    for raw_extra in (
+        {"operator": "torch.reference"},
+        {"execution": {"operator": "torch.reference"}},
+        {"operator": "unknown"},
+        {"execution": {"operator": "unknown"}},
+        {"operator": "a.v1", "operator.actual_backend": base.actual_backend},
+    ):
+        payload = {**base_payload, **raw_extra}
+        with pytest.raises(ValueError):
+            q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+        readback_payload = {k: v for k, v in payload.items() if k != "requested_backend"}
+        with pytest.raises(ValueError):
+            q4.operator_backend_from_operator_readback(
+                make_readback(readback_payload), **readback_kwargs
+            )
+        with pytest.raises(ValueError):
+            rb.extract_actual_backend(payload, role="gemm")
+
+
+def test_review10_real_wrapper_and_provider_scalar_shapes_remain_strict_valid(
+    fixture_catalog, fixture_prov
+):
+    base, base_payload, dispatch_kwargs, _, _ = _review5_gemm_bundle(fixture_prov)
+    payload = {
+        **base_payload,
+        "interface": "vllm.qwen3.mlp.forward",
+        "operator": "rlkernel.ffn.qwen3.deterministic.v1",
+        "fallback": False,
+        "execution": {
+            "actual_backend": "rlkernel.cuda.det_gemm_swiglu",
+            "gemm_backend": base.actual_backend,
+            "runtime_platform": "cuda",
+        },
+    }
+    record = q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+    assert record.entry.actual_backend == base.actual_backend
+    assert record.entry.auxiliary_evidence["megatron.execution.actual_backend"] == (
+        "rlkernel.cuda.det_gemm_swiglu"
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", record.entry), allow_metadata_only=True
+    )
+    assert verdict.passed, verdict.issues
+
+
+def test_review10_blank_reason_rejections_all_entrypoints(
+    fixture_catalog, fixture_prov, monkeypatch
+):
+    base = fixture_prov.operators["gemm"]
+    for blank in ("", " ", "\t"):
+        with pytest.raises(ValueError):
+            replace(base, fallback_reasons=(blank,))
+        with pytest.raises(ValueError):
+            replace(base, prior_rejections=(blank,))
+        with pytest.raises(ValueError):
+            q4.Qwen4OperatorEntry.from_dict({**base.to_dict(), "fallback_reasons": [blank]})
+        with pytest.raises(ValueError):
+            q4.Qwen4OperatorEntry.from_dict({**base.to_dict(), "prior_rejections": [blank]})
+        with pytest.raises(ValueError):
+            replace(_disabled_split(), fallback_reasons=(blank,))
+        with pytest.raises(ValueError):
+            rb.SplitPolicyReadback.from_dict(
+                {**_disabled_split().to_dict(), "fallback_reasons": [blank]}
+            )
+    base, base_payload, dispatch_kwargs, readback_kwargs, make_readback = _review5_gemm_bundle(
+        fixture_prov
+    )
+    readback_payload = {k: v for k, v in base_payload.items() if k != "requested_backend"}
+    for blank in ("", " ", "\t"):
+        with pytest.raises(ValueError):
+            q4.operator_backend_from_dispatch_provenance(
+                {**base_payload, "fallback_reasons": [blank]}, **dispatch_kwargs
+            )
+        with pytest.raises(ValueError):
+            q4.operator_backend_from_operator_readback(
+                make_readback({**readback_payload, "prior_rejections": [blank]}),
+                **readback_kwargs,
+            )
+    from rl_engine.ops.gemm import det_gemm as gemm_mod
+
+    monkeypatch.setattr(gemm_mod, "det_gemm_backend_id", lambda: "rlkernel.det_gemm.sm90.v1")
+    monkeypatch.setattr(gemm_mod, "det_gemm_fallback_reason", lambda: None)
+    for blank in ("", " ", "\t"):
+        with pytest.raises(ValueError):
+            q4.operator_backend_from_gemm_backend(
+                role="gemm",
+                layer_scope="all_layers",
+                phase_scope="all",
+                platform="cuda",
+                kernel_id=base.kernel_id,
+                schedule_id=base.schedule_id,
+                accumulator_dtype="float32",
+                split_policy=_disabled_split(),
+                requested_backend="auto",
+                fallback=False,
+                fallback_reasons=(blank,),
+                production_ready=True,
+                reference_only=False,
+                gemm_sm90_probe=lambda: True,
+            )
+
+
+def test_review10_aux_fallback_policy_whitelist_and_false_like(fixture_catalog, fixture_prov):
+    base = fixture_prov.operators["gemm"]
+    policy_true = ("true", "1", "yes", "error", "strict", "forbid")
+    false_like = (
+        "false",
+        "0",
+        "no",
+        "off",
+        "none",
+        "null",
+        "nil",
+        "n/a",
+        "na",
+        "disabled",
+        "disable",
+        "unused",
+        "not_used",
+        "never",
+        "not_applicable",
+        "[]",
+        "{}",
+    )
+    for key in sorted(rb.FALLBACK_POLICY_KEYS):
+        for value in (*policy_true, *false_like):
+            entry = replace(base, auxiliary_evidence={**base.auxiliary_evidence, key: value})
+            verdict = q4.validate_qwen4_runtime_provenance(
+                _set_entry(fixture_prov, "gemm", entry), allow_metadata_only=True
+            )
+            assert q4.OPERATOR_FALLBACK not in _codes(verdict), (key, value, verdict.issues)
+            assert verdict.passed, (key, value, verdict.issues)
+    for key in (
+        "fallback",
+        "fallback_used",
+        "used_fallback",
+        "backend_fallback",
+        "fallback_occurred",
+    ):
+        for value in policy_true:
+            entry = replace(base, auxiliary_evidence={**base.auxiliary_evidence, key: value})
+            verdict = q4.validate_qwen4_runtime_provenance(
+                _set_entry(fixture_prov, "gemm", entry), allow_metadata_only=True
+            )
+            assert q4.OPERATOR_FALLBACK in _codes(verdict), (key, value, verdict.issues)
+        for value in false_like:
+            entry = replace(base, auxiliary_evidence={**base.auxiliary_evidence, key: value})
+            verdict = q4.validate_qwen4_runtime_provenance(
+                _set_entry(fixture_prov, "gemm", entry), allow_metadata_only=True
+            )
+            assert q4.OPERATOR_FALLBACK not in _codes(verdict), (key, value, verdict.issues)
+            assert verdict.passed, (key, value, verdict.issues)
+    sentinel_entry = replace(
+        base, auxiliary_evidence={**base.auxiliary_evidence, "x": "used_fallback"}
+    )
+    assert q4.OPERATOR_FALLBACK in _codes(
+        q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", sentinel_entry), allow_metadata_only=True
+        )
+    )
+
+    _, base_payload, dispatch_kwargs, _, _ = _review5_gemm_bundle(fixture_prov)
+    policy_payload = {
+        **base_payload,
+        "allow_fallback": True,
+        "fallback_policy": "error",
+        "no_fallback": "enabled",
+    }
+    record = q4.operator_backend_from_dispatch_provenance(policy_payload, **dispatch_kwargs)
+    assert record.entry.fallback is False
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", record.entry), allow_metadata_only=True
+    )
+    assert verdict.passed, verdict.issues
+    with pytest.raises(ValueError, match="fallback"):
+        q4.operator_backend_from_dispatch_provenance(
+            {**base_payload, "fallback_policy": {"fallback": True}}, **dispatch_kwargs
+        )
+
+
+def test_review10_route_target_closed_allowlist(fixture_catalog, fixture_prov):
+    base = fixture_prov.operators["gemm"]
+    metrics_entry = replace(
+        base, auxiliary_evidence={**base.auxiliary_evidence, "metrics.target": "rollout"}
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", metrics_entry), allow_metadata_only=True
+    )
+    assert verdict.passed, verdict.issues
+    for key in (
+        "semantic.target",
+        "dispatch.target",
+        "operator_readback.target",
+        "vime.provider.target",
+        "vime.linear_logp.target",
+        "megatron.provider.target",
+        "operator_readback.provenance.linear_logp.target",
+        "vime.execution.provider_target",
+        "semantic_instance.target",
+    ):
+        entry = replace(base, auxiliary_evidence={**base.auxiliary_evidence, key: "rollout"})
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", entry), allow_metadata_only=True
+        )
+        assert q4.OPERATOR_ROUTE_MISMATCH in _codes(verdict), (key, verdict.issues)
+
+
+def test_review10_typed_unresolved_backend_and_probe_exception_scope(
+    fixture_catalog, fixture_prov, monkeypatch
+):
+    assert issubclass(rb.ActualBackendUnresolvedError, ValueError)
+    with pytest.raises(rb.ActualBackendUnresolvedError):
+        rb.extract_actual_backend({}, role="gemm")
+    base, _, _, readback_kwargs, make_readback = _review5_gemm_bundle(fixture_prov)
+    minimal = {
+        "platform": "cuda",
+        "fallback": False,
+    }
+    record = q4.operator_backend_from_operator_readback(
+        make_readback({**minimal, "target": "training"}),
+        **readback_kwargs,
+    )
+    assert record.entry.actual_backend == base.actual_backend
+    assert record.entry.auxiliary_evidence["operator_readback.actual_backend_source"] == (
+        "readback.backend_id"
+    )
+    with pytest.raises(ValueError, match="conflicting scalar actual backend evidence"):
+        q4.operator_backend_from_operator_readback(
+            make_readback(
+                {
+                    **minimal,
+                    "target": "training",
+                    "operator": base.actual_backend,
+                    "Operator": "torch.reference",
+                }
+            ),
+            **readback_kwargs,
+        )
+
+    import sys
+    import types
+
+    import rl_engine.backends as backends_package
+
+    fake_module = types.ModuleType("rl_engine.backends.extension")
+
+    def runtime_boom():
+        raise RuntimeError("missing extension entrypoint")
+
+    def value_boom():
+        raise ValueError("unexpected probe failure")
+
+    fake_module._C = types.SimpleNamespace(det_gemm_sm90_compiled=runtime_boom)
+    fake_module._EXT_AVAILABLE = True
+    monkeypatch.setitem(sys.modules, "rl_engine.backends.extension", fake_module)
+    monkeypatch.setattr(backends_package, "extension", fake_module, raising=False)
+    assert q4._default_sm90_probe() is False
+    fake_module._C = types.SimpleNamespace(det_gemm_sm90_compiled=value_boom)
+    with pytest.raises(ValueError, match="unexpected probe failure"):
+        q4._default_sm90_probe()
