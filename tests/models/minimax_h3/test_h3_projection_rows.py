@@ -570,7 +570,7 @@ def test_cuda_dispatch_fails_closed_without_triton(monkeypatch):
 
 def test_reference_rows_take_the_cuda_signature_and_key_contract():
     """The CPU reference accepts ``logical_keys`` (validated like the CUDA rows) and gives
-    padding rows no parameter gradient; the reference Q/K/V has ``project``."""
+    padding rows no parameter gradient."""
 
     torch.manual_seed(0)
     op = ref.NativeH3AudioInputProjectionOp()
@@ -589,7 +589,6 @@ def test_reference_rows_take_the_cuda_signature_and_key_contract():
         op(x, w, b, logical_keys=torch.zeros(6, 2, dtype=torch.int64))
     qkv = ref.NativeH3QKVGemmOp()
     xb, wq = torch.randn(3, 5376).bfloat16(), (torch.randn(128, 5376) / 70).bfloat16()
-    assert torch.equal(qkv.project(xb, wq, logical_keys=keys[:3]), F.linear(xb, wq))
     assert torch.equal(qkv(xb, wq, wq, wq, logical_keys=keys[:3])[1], F.linear(xb, wq))
 
 

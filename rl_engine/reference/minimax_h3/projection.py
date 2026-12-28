@@ -222,12 +222,6 @@ class NativeH3QKVGemmOp:
             raise ValueError(f"h3_qkv_gemm: Q/K/V widths differ: {sorted(widths)}")
         return tuple(_linear(x, w, None, logical_keys) for w in (weight_q, weight_k, weight_v))
 
-    def project(self, x, weight, *, logical_keys=None) -> torch.Tensor:
-        """One of the three projections alone (same as the CUDA row's ``project``)."""
-
-        validate_h3_projection(QKV, x, weight, None)
-        return _linear(x, weight, None, logical_keys)
-
     def forward_fused(self, x, weight_qkv, *, logical_keys=None):
         """One ``(T, 3 * N)`` product of the concatenated ``[Q; K; V]`` weight (serving layout)."""
 
