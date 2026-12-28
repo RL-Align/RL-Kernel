@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib
+import math
 import os
 from enum import Enum, EnumMeta
 from typing import Any, Dict, Optional, Set, Type
@@ -226,6 +227,24 @@ _SINGLE_GPU_TP1 = {
 
 
 def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
+    # Exact [batch, tokens, vocab] shapes validated for contiguous reference LogP on CPU and CUDA.
+    logp_shapes = (
+        (1, 2, 17),
+        (2, 16, 257),
+        (3, 7, 1025),
+        (4, 128, 4096),
+        (1, 1, 151936),
+        (1, 4, 151936),
+        (4, 27, 151936),
+    )
+    logp_domain = {
+        "phases": ("train", "prefill", "decode"),
+        "layouts": ("contiguous",),
+        "shapes": logp_shapes,
+    }
+    # Conservative across the whole domain: FP32 input cast, saved log-softmax,
+    # gather backward and log-softmax backward, without assuming buffer reuse.
+    logp_workspace = 4 * torch.float32.itemsize * max(map(math.prod, logp_shapes))
     return (
         OperatorBackendDescriptor(
             semantic_op="moe_output_combine",
@@ -295,6 +314,9 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             },
             determinism_or_alignment_properties={
                 "algorithm": "pytorch.log_softmax_gather",
+                "numerical_contract_id": "contract.selected_logprob.strict.v1",
+                "validated_workloads": {"cpu": logp_domain, "cuda": logp_domain},
+                "workspace_bytes": logp_workspace,
                 "batch_invariant": True,
                 "deterministic": True,
                 "strict_observable": True,
@@ -519,6 +541,28 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             implementation_class_or_factory=None,
             fallback_policy=OperatorFallbackPolicy.RUNTIME_MANAGED,
             version_or_build_fingerprint="runtime-native-attention-unresolved-v1",
+        ),
+        OperatorBackendDescriptor(
+            semantic_op="ffn",
+            backend_id="rlkernel.ascend.ffn.qwen3.deterministic.v1",
+            supported_targets=frozenset({"rollout"}),
+            supported_devices=frozenset({"npu"}),
+            supported_dtypes=frozenset({"bfloat16"}),
+            supported_topologies={
+                "world_size": 1,
+                "tensor_parallel_size": 1,
+                "context_parallel_size": 1,
+            },
+            determinism_or_alignment_properties={
+                "algorithm": "qwen3_swiglu_fixed_reduction_gemm",
+                "batch_invariant": True,
+                "deterministic": True,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.DISTRIBUTED_CONTEXT,
+            implementation_class_or_factory="rl_engine.backends.ascend.ffn.ffn.Qwen3FFNOp",
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="Qwen3FFNOp-ascend-tp1-v1",
         ),
         OperatorBackendDescriptor(
             semantic_op="ffn",

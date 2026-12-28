@@ -294,18 +294,18 @@ def _mm_strict_fp32(a: Tensor, b: Tensor) -> Tensor:
 
 
 def _a_projection(x: Tensor, a: Tensor, *, rank: int | None = None) -> Tensor:
-    """``BF16(x A^T)``: DeepGEMM on SM90, batch-invariant deterministic GEMM elsewhere."""
+    """``BF16(x A^T)``: DeepGEMM on SM90, batch-invariant deterministic Triton GEMM elsewhere."""
     if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 9:
-        h = _gemm_nt(x, a)
+        out = _gemm_nt(x, a)
     elif x.is_cuda:
-        h = _det_gemm_fp32(x, a.t())
+        out = _det_gemm_fp32(x, a.t())
     else:
-        h = _mm_strict_fp32(x.float(), a.float().t())
+        out = _mm_strict_fp32(x.float(), a.float().t())
+    # Split projections need a compact hidden tensor. Trim before the BF16 cast
+    # so it packs the logical columns without a separate contiguous copy.
     if rank is not None:
-        # Expert parallel transports compact BF16 rows. Trim the still-FP32
-        # result before the original cast so padded columns don't affect its stride.
-        h = h[:, :rank]
-    return h.to(torch.bfloat16)
+        out = out[:, :rank]
+    return out.to(torch.bfloat16)
 
 
 def _delta_fp32(h: Tensor, b: Tensor) -> Tensor:
