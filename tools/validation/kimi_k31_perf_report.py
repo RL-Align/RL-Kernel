@@ -21,25 +21,32 @@ def summarize(rows, run_id, gpus, nodes, warmup):
         raise ValueError("Invalid allocation")
     if type(warmup) is not int or warmup < 0:
         raise ValueError("Invalid warmup count")
-    if len(rows) <= warmup:
+    if not isinstance(rows, list) or len(rows) <= warmup:
         raise ValueError("No measured steps after warmup")
     for step, row in enumerate(rows):
-        if type(row["step"]) is not int or row["step"] != step:
+        if not isinstance(row, dict) or type(row.get("step")) is not int:
             raise ValueError("Steps must be contiguous integers")
-        if row.get("schema") != "kimi-k31.perf-step.v1" or row["run_id"] != run_id:
+        if row["step"] != step:
+            raise ValueError("Steps must be contiguous integers")
+        if row.get("schema") != "kimi-k31.perf-step.v1" or row.get("run_id") != run_id:
             raise ValueError("Mixed or unknown run")
         if row.get("clock") != "synchronized_wall":
             raise ValueError("Require synchronized wall-clock measurement")
-        if positive(row["step_s"], "step time") < max(
-            positive(row[k], k, zero=True) for k in PHASES
+        if positive(row.get("step_s"), "step time") < max(
+            positive(row.get(key), key, zero=True) for key in PHASES
         ):
             raise ValueError("A phase exceeds the step duration")
         for key in ("generated_tokens", "optimized_tokens"):
-            if type(row[key]) is not int or row[key] <= 0:
+            if type(row.get(key)) is not int or row[key] <= 0:
                 raise ValueError(f"Invalid token count: {key}")
-        if len(row["peak_hbm_bytes_by_rank"]) != gpus or len(row["peak_host_bytes_by_node"]) != nodes:
+        hbm = row.get("peak_hbm_bytes_by_rank")
+        host = row.get("peak_host_bytes_by_node")
+        if (
+            not isinstance(hbm, list) or len(hbm) != gpus
+            or not isinstance(host, list) or len(host) != nodes
+        ):
             raise ValueError("Missing rank/node memory measurements")
-        for value in row["peak_hbm_bytes_by_rank"] + row["peak_host_bytes_by_node"]:
+        for value in hbm + host:
             if type(value) is not int or value <= 0:
                 raise ValueError("Memory measurements must be positive integer bytes")
     selected = rows[warmup:]
@@ -51,13 +58,16 @@ def summarize(rows, run_id, gpus, nodes, warmup):
         "optimized_tokens_per_e2e_s": sum(r["optimized_tokens"] for r in selected) / wall,
         "median_step_s": statistics.median(r["step_s"] for r in selected),
         "median_phases_s": {k: statistics.median(r[k] for r in selected) for k in PHASES},
-        "peak_hbm_gib_per_rank": max(max(r["peak_hbm_bytes_by_rank"]) for r in selected) / 2**30,
-        "peak_host_gib_per_node": max(max(r["peak_host_bytes_by_node"]) for r in selected) / 2**30,
+        "peak_hbm_gib_per_rank": max(
+            max(r["peak_hbm_bytes_by_rank"]) for r in selected
+        ) / 2**30,
+        "peak_host_gib_per_node": max(
+            max(r["peak_host_bytes_by_node"]) for r in selected
+        ) / 2**30,
     }
 
-
 def read_rows(path):
-    with path.open() as f:
+    with path.open(encoding="utf-8") as f:
         return [json.loads(line) for line in f]
 
 
@@ -98,14 +108,31 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--chart", type=Path)
     args = p.parse_args()
-    conditions = json.loads(args.conditions.read_text())
-    if (conditions.get("schema") != "kimi-k31.comparison-check.v1"
-            or conditions.get("conditions_match") is not True):
+    conditions = json.loads(args.conditions.read_text(encoding="utf-8"))
+    if (
+        not isinstance(conditions, dict)
+        or conditions.get("schema") != "kimi-k31.comparison-check.v1"
+        or conditions.get("conditions_match") is not True
+    ):
         raise ValueError("Require item 53 matched conditions")
-    topo = conditions["match"]["topology"]
-    nodes, gpus = topo["nodes"], topo["nodes"] * topo["gpus_per_node"]
+    match = conditions.get("match")
+    if not isinstance(match, dict) or not isinstance(match.get("topology"), dict):
+        raise ValueError("Missing comparison topology")
+    topo = match["topology"]
+    nodes = topo.get("nodes")
+    per_node = topo.get("gpus_per_node")
+    if (type(nodes) is not int or nodes <= 0
+            or type(per_node) is not int or per_node <= 0):
+        raise ValueError("Invalid node/GPU counts in comparison conditions")
+    steps = match.get("steps")
+    if type(steps) is not int or steps <= 0:
+        raise ValueError("Invalid step count in comparison conditions")
+    for arm in ("native", "strict"):
+        if not isinstance(conditions.get(f"{arm}_run_id"), str) or not conditions[f"{arm}_run_id"]:
+            raise ValueError(f"Missing {arm} run ID")
+    gpus = nodes * per_node
     native_rows, strict_rows = read_rows(args.native), read_rows(args.strict)
-    if len(native_rows) != len(strict_rows) or len(native_rows) != conditions["match"]["steps"]:
+    if len(native_rows) != len(strict_rows) or len(native_rows) != steps:
         raise ValueError("Runs must cover the same declared step window")
     native = summarize(native_rows, conditions["native_run_id"], gpus, nodes, args.warmup)
     strict = summarize(strict_rows, conditions["strict_run_id"], gpus, nodes, args.warmup)
@@ -114,7 +141,7 @@ def main():
         "strict_over_native_median_step": strict["median_step_s"] / native["median_step_s"],
         "scope": "measured window only; phase clocks may overlap; not billed GPU-hours",
     }
-    with args.out.open("x") as f:
+    with args.out.open("x", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
         f.write("\n")
     if args.chart:

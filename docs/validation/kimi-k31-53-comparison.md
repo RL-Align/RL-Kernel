@@ -10,8 +10,34 @@ Export separate JSON manifests from the resolved runtime configuration and raw l
 
 Pass means the reported conditions match, not zero mismatch or a speedup. Use task 54 for numerical/update evidence and task 55 for timing. Start with a short matched pilot, then 10/100 steps if both paths fit. The 32 H200 cell is the initial scope; additional layouts are separate comparison cells, not silently mixed.
 
-The [single-H100 probe](../../reports/kimi-k31-h100/comparison/h100-table.md)
-runs independent BF16 native and deterministic Triton selected-token
-projections at shape (7, 128, 4096). The manifest in the regression test
-is a schema fixture. The reported numerical difference comes from CUDA
-execution of both projections.
+## Real hardware and baseline identity
+
+The `gpu` field is the **H200 recipe name**, not a hardware assertion. Record
+`topology.gpu_actual` as H200 or B200 and `topology.gpu_nodes` as four entries
+of `node_id` and eight observed `devices` (`uuid` and `name`) per node.
+Both arms must use exactly the same identities, not just matching device families.
+
+The released Miles image used by #1111 reports Miles
+`921999cc037adad1eb8f7d10216e7aa8ae52e95b`; the earlier #4667
+recipe revision `e48b55133a96758c4c3de47a21c4aa14882faa47` is an
+explicit alternative, never silently substituted. Both arms must resolve to
+the same Miles source commit. Adapter bindings belong to RL-Kernel and must
+not patch Miles source; if a patched Miles source is required, record it as a
+different comparison cell rather than hiding a changed revision.
+
+The single-H100 projection probe is an independent numerical smoke test,
+not a Miles native-vs-strict performance or train/rollout parity result.
+
+Export both native/run.json and strict/run.json with `gpu_nodes` sorted by
+`node_id` and each node's `devices` sorted by `uuid`. The comparison
+rejects an unsorted manifest instead of silently changing its contents:
+merged #995 checks raw run[`match`] against comparison.json[`match`], so
+all three must remain exactly equal. Extra node or device metadata is
+preserved and compared, not discarded during canonicalization.
+
+Node and device identities must be stable and unique across the two runs.
+The raw inventory may be kept private, or GPU UUIDs may be consistently
+pseudonymized **before** writing both manifests. A blanket replacement
+of every UUID with `<gpu-uuid>`, as in #1111's public redacted collection,
+is **not sufficient** for a 32-device identity check. Only share safe
+identifiers and the resulting comparison verdict.

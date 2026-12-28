@@ -17,6 +17,8 @@ artifact and revision flags. The manifest uses a dedicated probe schema and
 the same `verify` command. Keep the raw results, command log, and any figures
 together so the recorded hashes can be checked.
 
-The single-H100 probe's raw inputs, logs and manifest are not committed to
-the PR; the committed data are the Markdown tables and figures under
-`reports/kimi-k31-h100/`.
+A standalone PR must not ship a manifest claiming sibling PR artifacts exist in
+its own tree. Once #991–#994 (or their successor branches) are integrated,
+generate a fresh probe manifest from the combined artifacts, using the **actual**
+source revision and hashes at that revision. Keep the verification log with
+that combined release/evidence bundle, not in this standalone tool PR.

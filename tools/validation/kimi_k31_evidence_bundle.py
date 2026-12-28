@@ -68,38 +68,52 @@ def make_manifest(root, paths, revision):
         raise ValueError("Missing required CUDA evidence files")
 
     def read(name):
-        return json.loads(evidence_path(root, name).read_text())
+        return json.loads(evidence_path(root, name).read_text(encoding="utf-8"))
 
     conditions = read("comparison.json")
     parity = read("strict/consistency.json")
     perf = read("performance.json")
-    if (conditions.get("schema") != "kimi-k31.comparison-check.v1"
+    if (not isinstance(conditions, dict)
+            or conditions.get("schema") != "kimi-k31.comparison-check.v1"
             or conditions.get("conditions_match") is not True):
         raise ValueError("Matched conditions report required")
-    if (parity.get("schema") != "kimi-k31.multiupdate-report.v1"
-            or parity.get("pass") is not True or parity.get("updates", 0) < 3
-            or parity.get("mismatched_tokens") != 0 or parity.get("tokens", 0) <= 0):
+    updates = parity.get("updates") if isinstance(parity, dict) else None
+    tokens = parity.get("tokens") if isinstance(parity, dict) else None
+    mismatches = parity.get("mismatched_tokens") if isinstance(parity, dict) else None
+    if (not isinstance(parity, dict)
+            or parity.get("schema") != "kimi-k31.multiupdate-report.v1"
+            or parity.get("pass") is not True
+            or type(updates) is not int or updates < 3
+            or type(tokens) is not int or tokens <= 0
+            or type(mismatches) is not int or mismatches != 0):
         raise ValueError("Passing nonempty strict update evidence required")
-    if perf.get("schema") != "kimi-k31.perf-report.v1":
+    if not isinstance(perf, dict) or perf.get("schema") != "kimi-k31.perf-report.v1":
         raise ValueError("Measured performance report required")
+    for arm in ("native", "strict"):
+        if not isinstance(conditions.get(f"{arm}_run_id"), str) or not conditions[f"{arm}_run_id"]:
+            raise ValueError(f"Missing {arm} run ID")
+        if (not isinstance(perf.get(arm), dict)
+                or not isinstance(perf[arm].get("run_id"), str)):
+            raise ValueError(f"Missing {arm} performance run ID")
     runs = {}
     for arm in ("native", "strict"):
         run = read(f"{arm}/run.json")
-        if run.get("schema") != "kimi-k31.comparison-run.v1" or run.get("rlk_revision") != revision:
+        if (not isinstance(run, dict) or run.get("schema") != "kimi-k31.comparison-run.v1"
+                or run.get("rlk_revision") != revision):
             raise ValueError(f"Wrong {arm} source revision")
         if run.get("state") != "observed" or run.get("arm") != arm:
             raise ValueError(f"Invalid {arm} run identity")
         run_id = run.get("run_id")
         if not isinstance(run_id, str) or not run_id.strip():
             raise ValueError(f"Missing {arm} run ID")
-        if not (run_id == conditions[f"{arm}_run_id"] == perf[arm]["run_id"]):
+        if not (run_id == conditions[f"{arm}_run_id"] == perf[arm].get("run_id")):
             raise ValueError(f"Mismatched {arm} run IDs")
         runs[arm] = run_id
         if not isinstance(run.get("match"), dict) or run["match"] != conditions.get("match"):
             raise ValueError(f"Mismatched {arm} conditions")
     if runs["native"] == runs["strict"]:
         raise ValueError("Two independent run IDs required")
-    if parity["run_id"] != runs["strict"]:
+    if parity.get("run_id") != runs["strict"]:
         raise ValueError("Consistency report belongs to another run")
     return {
         "schema": "kimi-k31.cuda-bundle.v1", "rlk_revision": revision,
@@ -110,10 +124,20 @@ def make_manifest(root, paths, revision):
 
 
 def verify(root, manifest):
-    builder = {
+    if (not isinstance(manifest, dict)
+            or not isinstance(manifest.get("schema"), str)
+            or not isinstance(manifest.get("artifacts"), dict)
+            or not manifest["artifacts"]
+            or not isinstance(manifest.get("rlk_revision"), str)):
+        raise ValueError("Invalid manifest structure")
+    if any(not isinstance(name, str) or not isinstance(value, dict)
+           for name, value in manifest["artifacts"].items()):
+        raise ValueError("Invalid manifest artifact entries")
+    builders = {
         "kimi-k31.cuda-bundle.v1": make_manifest,
         "kimi-k31.cuda-probe-bundle.v1": make_probe_manifest,
-    }.get(manifest.get("schema"))
+    }
+    builder = builders.get(manifest["schema"])
     if builder is None:
         raise ValueError("Unknown manifest schema")
     rebuilt = builder(root, list(manifest["artifacts"]), manifest["rlk_revision"])
@@ -139,11 +163,11 @@ def main():
                 raise ValueError("Manifest cannot hash itself")
         builder = make_manifest if args.action == "create" else make_probe_manifest
         result = builder(root, args.artifact, args.revision)
-        with args.manifest.open("x") as stream:
+        with args.manifest.open("x", encoding="utf-8") as stream:
             json.dump(result, stream, indent=2)
             stream.write("\n")
     else:
-        verify(root, json.loads(args.manifest.read_text()))
+        verify(root, json.loads(args.manifest.read_text(encoding="utf-8")))
         print("Evidence bundle verified")
 
 

@@ -19,6 +19,8 @@
 #include <cuda_runtime.h>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cstdint>
 #include <vector>
@@ -344,6 +346,10 @@ std::vector<torch::Tensor> k31_rank_slice_provenance_hash(
     TORCH_CHECK(tensor.is_cuda(), "tensor must be a CUDA tensor");
     TORCH_CHECK(tensor.is_contiguous(), "tensor must be contiguous");
 
+    const c10::cuda::CUDAGuard guard(tensor.device());
+    TORCH_CHECK(!tensor.is_floating_point() || tensor.scalar_type() == torch::kFloat32 ||
+                tensor.scalar_type() == torch::kFloat16 || tensor.scalar_type() == torch::kBFloat16,
+                "Unsupported floating dtype for non-finite audit");
     auto dev = tensor.device();
     auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(dev);
     auto out_digest = torch::empty({1}, opts_i64);
@@ -362,7 +368,9 @@ std::vector<torch::Tensor> k31_rank_slice_provenance_hash(
     }
 
     const bool ptr_aligned = (reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 16 == 0);
-    const int64_t n_vec = ptr_aligned ? (total_bytes / 16) : 0;
+    // A contiguous storage-offset view can still be misaligned. Repack before uint4 loads.
+    if (!ptr_aligned) tensor = tensor.clone();
+    const int64_t n_vec = total_bytes / 16;
 
     // Fixed deterministic grid size (depends ONLY on total_bytes, never GPU launch timing)
     constexpr int kThreads = 256;
@@ -401,10 +409,12 @@ std::vector<torch::Tensor> k31_rank_slice_provenance_hash(
             u4_ptr, u8_ptr, n_vec, total_bytes, u_salt, bh_ptr, bnf_ptr);
     }
 
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     int64_t* out_ptr = out_pair.data_ptr<int64_t>();
     k31_slice_hash_stage2_kernel<<<1, 256, 0, stream>>>(
         bh_ptr, bnf_ptr, num_blocks, total_bytes, u_salt,
         out_ptr, out_ptr + 1);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     return {out_pair.slice(0, 0, 1), out_pair.slice(0, 1, 2)};
 }
@@ -422,6 +432,7 @@ std::vector<torch::Tensor> k31_ep_token_ownership_map(
 
     const int64_t num_tokens = topk_ids.size(0);
     const int64_t top_k = topk_ids.size(1);
+    const c10::cuda::CUDAGuard guard(topk_ids.device());
     auto dev = topk_ids.device();
 
     auto out_owners = torch::empty_like(topk_ids);
@@ -456,6 +467,7 @@ std::vector<torch::Tensor> k31_ep_token_ownership_map(
         out_counts.data_ptr<int64_t>(),
         reinterpret_cast<unsigned long long*>(out_digests.data_ptr<int64_t>()),
         reinterpret_cast<unsigned long long*>(out_invalid.data_ptr<int64_t>()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     return {out_owners, out_local, out_counts, out_digests, out_invalid};
 }
