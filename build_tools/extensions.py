@@ -272,6 +272,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/indexer/dsa_indexer_scores.cu")
             # Strict Kimi-K3.1 attention-residual mix (RFC #924 item 24).
             cuda_sources.append("csrc/cuda/norm/attn_res.cu")
+            # Fused strict AttnRes output mix + RMSNorm (RFC #924 item 51).
+            cuda_sources.append("csrc/cuda/norm/attn_res_norm.cu")
             # DSv4 KV compressor (indexer entries).
             cuda_sources.append("csrc/cuda/compressor/compress_fp8.cu")
             # DSv4 attention query / output side.
@@ -288,6 +290,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/multimodal/k31_vision_merge.cu")
             # DSv4 selected-token log-probability (dsv4-logprob-v1).
             cuda_sources.append("csrc/cuda/logprob/dsv4_logprob.cu")
+            # Per-row bitwise diff for the regression harness (bitwise-row-diff-v1).
+            cuda_sources.append("csrc/cuda/utils/bitwise_row_diff.cu")
             # DSv4 MoE router (top-6 / hash routing and its dX backward).
             cuda_sources.append("csrc/cuda/router/dsv4_router.cu")
             # DSv4 MoE combine / backward fan-in (fixed slot order).

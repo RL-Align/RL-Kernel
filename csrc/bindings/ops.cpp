@@ -14,6 +14,8 @@ torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
 // The fused backward remains CUDA-only until it is validated on ROCm.
 torch::Tensor fused_logp_backward(torch::Tensor logits, torch::Tensor token_ids, torch::Tensor grad_output);
 std::vector<torch::Tensor> ordered_logp_merge(torch::Tensor lse, torch::Tensor target);
+// Per-row bitwise diff of two [R, N] word views (csrc/cuda/utils/bitwise_row_diff.cu)
+std::vector<torch::Tensor> bitwise_row_diff(torch::Tensor a, torch::Tensor b, int64_t float_inf_abs);
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_SM90)
@@ -750,6 +752,9 @@ void attn_res_bwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor 
                        torch::Tensor dout, torch::Tensor stats, torch::Tensor d_prefix,
                        torch::Tensor d_block, std::optional<torch::Tensor> dsw_rows);
 torch::Tensor attn_res_reduce_rows_cuda(torch::Tensor rows);
+// Fused strict AttnRes mix + RMSNorm forward (csrc/cuda/norm/attn_res_norm.cu)
+void attn_res_norm_fwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor sw,
+                            torch::Tensor nw, double eps_mix, double eps_norm, torch::Tensor y);
 // DSv4 indexer query RoPE + FP8 quant (csrc/cuda/indexer/indexer_q_rope_fp8.cu)
 std::vector<torch::Tensor> indexer_q_rope_fp8_forward(torch::Tensor q, torch::Tensor positions,
                                                       torch::Tensor cos_sin_cache,
@@ -1005,6 +1010,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fused_logp_backward", &fused_logp_backward,
           "Fused logp dlogits = grad * (one_hot - softmax), consistent with fused_logp");
     m.def("ordered_logp_merge", &ordered_logp_merge, "Rank-ordered FP32 logp merge");
+    m.def("bitwise_row_diff", &bitwise_row_diff,
+          "Per-row first-diff / count / max-ULP of two same-shape word views (bitwise-row-diff-v1)");
 #endif
 
 #if defined(KERNEL_ALIGN_WITH_CUDA)
@@ -1020,6 +1027,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("d_prefix"), py::arg("d_block"), py::arg("dsw_rows"));
     m.def("attn_res_reduce_rows", &attn_res_reduce_rows_cuda,
           "Left fold of FP32 rows over tokens (bit-identical to reduce_rows_fp32)");
+    m.def("attn_res_norm_fwd", &attn_res_norm_fwd_cuda,
+          "Fused strict AttnRes mix + RMSNorm forward (bit-identical to attn_res_fwd + rmsnorm)",
+          py::arg("prefix"), py::arg("block"), py::arg("sw"), py::arg("nw"), py::arg("eps_mix"),
+          py::arg("eps_norm"), py::arg("y"));
     m.def("indexer_q_rope_fp8_forward", &indexer_q_rope_fp8_forward,
           "DSv4 indexer Q: RoPE + per-(token, head) FP8 quant, vLLM CuTe-DSL numerics");
     m.def("dsa_indexer_layer_norm", &dsa_indexer_layer_norm_cuda,
