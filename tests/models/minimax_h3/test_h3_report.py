@@ -6,8 +6,6 @@ comparative timing balances backend order and preserves its raw evidence."""
 
 from __future__ import annotations
 
-import importlib.util
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -148,43 +146,6 @@ def test_configured_missing_weights_raise(small_cpu_report, monkeypatch, tmp_pat
     monkeypatch.setenv(WEIGHTS_ENV, str(tmp_path))
     with pytest.raises(FileNotFoundError, match="missing; run tools/weights/prepare_h3_weights.py"):
         accuracy(small_cpu_report)
-
-
-def test_plot_gather_without_chain(small_cpu_report, monkeypatch, tmp_path):
-    pytest.importorskip("matplotlib")
-    monkeypatch.delenv(WEIGHTS_ENV, raising=False)
-    script = (
-        Path(__file__).resolve().parents[3]
-        / "tools"
-        / "validation"
-        / "models"
-        / "plot_h3_evidence.py"
-    )
-    spec = importlib.util.spec_from_file_location("plot_h3_evidence_test", script)
-    plot = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(plot)
-    accuracy = h3_report._gather_accuracy(small_cpu_report)
-    report = {
-        "environment": {"gpu": "CPU fixture", "torch": torch.__version__, "cuda": "none"},
-        "rl_kernel_commit": "testcommit",
-        "model_revision": "pinned_revision",
-        "accuracy": accuracy,
-        "perf": [
-            {
-                "case": "S=160",
-                "candidate_us": 1,
-                "provider_us": 2,
-                "candidate_backward_us": 3,
-                "provider_backward_us": 4,
-            }
-        ],
-    }
-    figure = plot.plot_gather(report)
-    output = tmp_path / "figure.png"
-    figure.savefig(output)
-    assert output.stat().st_size > 0
-    assert figure.axes[1].texts[0].get_text() == accuracy["chain_backward_skipped"]
-    plot.plt.close(figure)
 
 
 def test_measure_interleaves_backends_and_records_samples(monkeypatch):

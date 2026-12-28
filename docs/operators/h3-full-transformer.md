@@ -6,25 +6,24 @@ RFC #420 rows `ws1_full_h3_transformer` and `ws1_dual_trajectory`, validated on 
 with the pinned checkpoint (`MiniMaxAI/MiniMax-H3@42ed227`, all 14 shards, sha256-verified,
 638 tensors, 33,122,992,896 parameters, one GPU, BF16).
 
-- `tools/validation/models/h3_full_transformer.py`: the full 33B forward and backward on a
+- **Full transformer:** the full 33B forward and backward on a
   packed input through the RL-Kernel block graph (50 real blocks) **and** the boundary rows
   (`video_input_projection_fp32`, `video_output_projection_fp32`, `audio_input_projection_fp32`,
   `audio_output_projection_fp32`, `text_context_projection`, `token_refiner_block`,
   `timestep_mlp_fp32` for `time_embedder`, `final_adaln_out` for `norm_out`); the report lists
-  every binding (`boundary_bindings`). `--provider-boundaries` keeps all of them on the
-  provider. `time_proj` has no parameters and stays provider arithmetic. Every row resolved
+  every binding (`boundary_bindings`). `time_proj` has no parameters and stays provider arithmetic. Every row resolved
   through the registry must be its CUDA op: if the registry gives anything else, such as the
   PyTorch reference that `time_embedder` and `norm_out` fall back to with an `_C` built without
   the H3 kernels, strict mode raises before binding anything.
-- `tools/validation/models/h3_dual_trajectory.py`: a 4-step flow-matching Euler sampler
+- **Dual trajectory:** a 4-step flow-matching Euler sampler
   (video + audio, FP32 latents) run in two layouts - the request alone, and as row 1 of a
   batch of 2 - sealed with the trajectory artifact and compared with `drift_report`.
 
 ## Result (H100)
 
 The numbers below were measured before `proj_in`/`proj_out` were bound to the merged video
-projection rows (#562, #646); the "diagnostic" row used the `h3_projection` GEMM instead. A
-rerun of both tools with the bound rows replaces them and has not been done yet.
+projection rows (#562, #646); the "diagnostic" row used the `h3_projection` GEMM instead. They
+have not been measured again with the bound rows.
 
 | Check | Provider | RL-Kernel |
 | --- | --- | --- |

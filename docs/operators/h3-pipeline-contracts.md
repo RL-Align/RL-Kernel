@@ -184,15 +184,6 @@ Tools that consume the artifact:
 - `verify_artifact` / `load_artifact` refuse an edited artifact.
 - `first_difference` names the first differing field of two artifacts.
 
-`tools/validation/models/h3_pipeline_contract_report.py --row fl2va|ref2va` repeats every case:
-
-- in-process;
-- on one thread;
-- in two fresh processes with other thread counts.
-
-It then requires identical artifacts and also records the Diffusers and SGLang comparisons,
-the identity table and the layout build time.
-
 ## Tests
 
 - `tests/models/minimax_h3/test_h3_packed_layout.py`:

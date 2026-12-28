@@ -5,7 +5,7 @@
 """Write one RFC #420 operator's evidence report (performance + accuracy) as JSON.
 
 Run it on a clean tree; the report records the commit and whether the tree
-was dirty. ``tools/validation/models/plot_h3_evidence.py`` turns the report into a figure.
+was dirty.
 
     export RL_KERNEL_H3_WEIGHTS=<dir written by tools/weights/prepare_h3_weights.py>
     python tools/validation/models/h3_evidence.py --op timestep_sinusoid_h3 \\

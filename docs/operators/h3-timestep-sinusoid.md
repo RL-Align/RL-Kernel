@@ -109,21 +109,16 @@ forward time (the prior-art candidates were benchmarked forward-only) on an othe
 three checks: every row computed alone vs inside full batches of 64, 257 and 2048 rows; the full
 8192-timestep batch vs sub-batches that together cover every row; and a dense batch-size sweep. A
 "no" means that at least one row, sub-batch or gradient differed. [`timestep_sinusoid.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr483/reports/experiments/h3-prior-art-b200/timestep_sinusoid.json)
-was written from a clean tree at `0d3794de` (`7a82917` in the JSON, see the note before Tests) by
-
-```bash
-python tools/validation/models/h3_prior_art.py --op timestep_sinusoid --out reports/experiments/h3-prior-art-b200/timestep_sinusoid.json
-python tools/validation/models/plot_h3_prior_art.py reports/experiments/h3-prior-art-b200/timestep_sinusoid.json
-```
+was written from a clean tree at `0d3794de` (`7a82917` in the JSON, see the note before Tests).
 
 Libraries that do not import are skipped and recorded as unavailable in the report.
 
 ### Direct bitwise comparison
 
 Equal FP64 errors do not show equal bits, so the candidates are also compared byte for byte.
-`tools/validation/models/h3_bitwise_reuse.py` runs every candidate above on identical inputs:
+Every candidate above runs on identical inputs:
 2^20 uniform timesteps, every 997th FP32 bit pattern in [0, 1], and a 100001-point grid. It
-compares each output with diffusers' path and with this kernel. `--fast-math-variant` adds this
+compares each output with diffusers' path and with this kernel. The comparison also includes this
 kernel compiled with `--use_fast_math`, which the build excludes (see Known Limitations).
 
 ![timestep_sinusoid bitwise comparison](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr483/reports/experiments/h3-bitwise-reuse-b200/timestep_sinusoid.png)
@@ -131,15 +126,7 @@ kernel compiled with `--use_fast_math`, which the build excludes (see Known Limi
 SGLang's `timestep_embedding`, diffusers' path and this kernel are bitwise identical on all
 2.22M timesteps (567.6M outputs). The fast-math build differs in 53.7–82.7% of outputs.
 [`timestep_sinusoid.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr483/reports/experiments/h3-bitwise-reuse-b200/timestep_sinusoid.json)
-was written from a clean tree at `be6a94ae` (`0eb5ddd5` in the JSON, see the note before Tests) by
-
-```bash
-python tools/validation/models/h3_bitwise_reuse.py --op timestep_sinusoid --fast-math-variant \
-    --out reports/experiments/h3-bitwise-reuse-b200/timestep_sinusoid.json
-python tools/validation/models/plot_h3_bitwise_reuse.py \
-    reports/experiments/h3-bitwise-reuse-b200/timestep_sinusoid.json \
-    --out reports/experiments/h3-bitwise-reuse-b200/timestep_sinusoid.png
-```
+was written from a clean tree at `be6a94ae` (`0eb5ddd5` in the JSON, see the note before Tests).
 
 The JSON files record the commits as they were before the branch history was rewritten on 2026-10-23
 (`7a82917`, `0eb5ddd5`); `0d3794de` and `be6a94ae` are the same commits in the current history.
@@ -154,7 +141,6 @@ python tools/validation/operators/check_operator.py --op timestep_sinusoid_h3 --
     --dtype fp32 --batch 7 --check-grad
 python tools/validation/models/h3_evidence.py --op timestep_sinusoid_h3 \
     --out reports/experiments/h3-timestep-sinusoid-b200/report.json
-python tools/validation/models/plot_h3_evidence.py reports/experiments/h3-timestep-sinusoid-b200/report.json
 ```
 
 ## Known Limitations

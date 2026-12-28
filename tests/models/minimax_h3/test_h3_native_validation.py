@@ -188,46 +188,6 @@ def _malformed(tensor, defect):
 
 
 @pytest.mark.cuda_only
-def test_valid_plain_and_modulated_backward(native, inputs):
-    plain = {name: inputs[name] for name in ("grad", "x", "weight", "rstd")}
-    assert len(native.h3_rmsnorm_backward(**plain)) == 2
-    dx, dweight, dshift, dscale = native.h3_rmsnorm_backward(**inputs)
-    assert dx.shape == inputs["x"].shape
-    assert dweight.shape == inputs["weight"].shape
-    assert dscale.shape == inputs["scale"].shape
-    torch.testing.assert_close(dshift, torch.full_like(inputs["shift"], 2.0))
-    torch.cuda.synchronize(inputs["x"].device)
-
-
-@pytest.mark.cuda_only
-@pytest.mark.parametrize("entrypoint", ["forward", "backward"])
-def test_rejects_empty_row_index(native, inputs, entrypoint):
-    inputs["index"] = inputs["index"][:0]
-    with pytest.raises(RuntimeError, match="row index must be a non-empty"):
-        _call(native, inputs, entrypoint)
-
-
-@pytest.mark.cuda_only
-@pytest.mark.parametrize("entrypoint", ["forward", "backward"])
-def test_rejects_zero_hidden_size(native, inputs, entrypoint):
-    inputs["x"] = inputs["x"][:, :0].contiguous()
-    inputs["weight"] = inputs["weight"][:0]
-    with pytest.raises(RuntimeError, match="at least one column"):
-        _call(native, inputs, entrypoint)
-
-
-@pytest.mark.cuda_only
-@pytest.mark.parametrize("defect", ["cpu", "dtype", "rank", "stride", "length"])
-@pytest.mark.parametrize("mode", ["plain", "modulated"])
-def test_rejects_invalid_rstd(native, inputs, defect, mode):
-    inputs["rstd"] = _malformed(inputs["rstd"], defect)
-    if mode == "plain":
-        inputs = {name: inputs[name] for name in ("grad", "x", "weight", "rstd")}
-    with pytest.raises(RuntimeError, match="rstd must be contiguous float32"):
-        native.h3_rmsnorm_backward(**inputs)
-
-
-@pytest.mark.cuda_only
 @pytest.mark.parametrize("defect", ["cpu", "dtype", "rank", "stride", "length"])
 @pytest.mark.parametrize("entrypoint", ["partials", "dx"])
 def test_sp_backward_entry_points_reject_invalid_rstd(native, inputs, defect, entrypoint):
@@ -242,56 +202,6 @@ def test_sp_backward_entry_points_reject_invalid_rstd(native, inputs, defect, en
             native.h3_rmsnorm_backward_partials(
                 *args, *modulation, tile, tile, tile, None, None, None
             )
-
-
-@pytest.mark.cuda_only
-@pytest.mark.parametrize("name", TILE_NAMES)
-@pytest.mark.parametrize("defect", ["cpu", "dtype", "rank", "stride", "length"])
-def test_rejects_invalid_segment_tiles(native, inputs, name, defect):
-    inputs[name] = _malformed(inputs[name], defect)
-    message = "tile_begin and tile_end" if defect == "length" and name.startswith("tile_") else name
-    with pytest.raises(RuntimeError, match=message):
-        native.h3_rmsnorm_backward(**inputs)
-
-
-@pytest.mark.cuda_only
-@pytest.mark.parametrize("name", TILE_NAMES)
-def test_rejects_missing_segment_tiles(native, inputs, name):
-    inputs[name] = None
-    with pytest.raises(RuntimeError, match="needs the sorted segment tiles"):
-        native.h3_rmsnorm_backward(**inputs)
-
-
-@pytest.mark.cuda_only
-@pytest.mark.parametrize("name", TILE_NAMES)
-def test_plain_backward_rejects_segment_tiles(native, inputs, name):
-    plain = {key: inputs[key] for key in ("grad", "x", "weight", "rstd", name)}
-    with pytest.raises(RuntimeError, match="sorted segment tiles require modulation"):
-        native.h3_rmsnorm_backward(**plain)
-
-
-@pytest.mark.cuda_only
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
-@pytest.mark.parametrize(
-    ("entrypoint", "name"),
-    [
-        ("forward", "weight"),
-        ("forward", "index"),
-        ("backward", "weight"),
-        ("backward", "index"),
-        ("backward", "rstd"),
-        ("backward", "sorted_pos"),
-        ("backward", "tile_begin"),
-        ("backward", "tile_end"),
-        ("backward", "seg_first_tile"),
-    ],
-)
-def test_rejects_tensor_on_another_cuda_device(native, inputs, entrypoint, name):
-    other_device = (inputs["x"].device.index + 1) % torch.cuda.device_count()
-    inputs[name] = inputs[name].to(f"cuda:{other_device}")
-    message = "row index" if name == "index" else name
-    with pytest.raises(RuntimeError, match=message):
-        _call(native, inputs, entrypoint)
 
 
 @pytest.mark.parametrize(

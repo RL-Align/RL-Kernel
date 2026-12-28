@@ -90,7 +90,7 @@ included) takes 113 µs at 4097 rows against 170 µs for one forward of this row
 ### Direct bitwise comparison
 
 Equal errors do not show equal bits, so every candidate is compared byte for byte with the provider
-and with this kernel, on identical inputs (`tools/validation/models/h3_bitwise_reuse.py`). Differing
+and with this kernel, on identical inputs. Differing
 elements against diffusers at S = 1 / 257 / 925 / 4097:
 
 | Candidate | output | `dx` | `dw` (128 entries) |
@@ -105,14 +105,6 @@ elements against diffusers at S = 1 / 257 / 925 / 4097:
 The output has 7168, 1842176, 6630400 and 29367296 elements at the four sizes. This row's forward is
 bitwise the provider's at every size measured (1, 257, 925 and 4097). Its gradients are bitwise the
 provider's at S = 1 (7168 elements) only.
-
-```bash
-python tools/validation/models/h3_prior_art.py --op qk_norm --out qk_norm.json
-python tools/validation/models/h3_bitwise_reuse.py --op qk_norm --out qk_norm_bitwise.json
-```
-
-The reports were written from a clean tree; they are not part of this diff (links in the PR
-description).
 
 ## Tests
 

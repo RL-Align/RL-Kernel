@@ -136,33 +136,21 @@ forward + backward time on an otherwise idle B200. Batch invariance is bitwise a
 three checks: every row computed alone vs inside full batches of 64, 257 and 2048 rows; the full
 4096-timestep batch vs sub-batches that together cover every row; and a dense batch-size sweep. A
 "no" means that at least one row, sub-batch or gradient differed. [`timestep_mlp.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr484/reports/experiments/h3-prior-art-b200/timestep_mlp.json)
-was written from a clean tree at `ffd958a` by
-
-```bash
-python tools/validation/models/h3_prior_art.py --op timestep_mlp --out reports/experiments/h3-prior-art-b200/timestep_mlp.json --megatron-src <Megatron-LM checkout>
-python tools/validation/models/plot_h3_prior_art.py reports/experiments/h3-prior-art-b200/timestep_mlp.json
-```
+was written from a clean tree at `ffd958a`.
 
 Libraries that do not import are skipped and recorded as unavailable in the report.
 
 ### Direct bitwise comparison
 
 Equal FP64 errors do not show equal bits, so the candidates are also compared byte for byte.
-`tools/validation/models/h3_bitwise_reuse.py` runs every candidate above on identical inputs
+Every candidate above runs on identical inputs
 (each global batch-invariant mode in its own process) and compares every output and leaf
 gradient with diffusers' path and with this kernel.
 
 ![timestep_mlp bitwise comparison](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr484/reports/experiments/h3-bitwise-reuse-b200/timestep_mlp.png)
 
 No candidate reproduces this kernel's bits at any T (90.6-100% of the FP32 outputs differ). None is a bitwise drop-in for diffusers at H3's T = 1-4 either: vLLM's settings and Megatron te_native match diffusers at T = 1, 64 and 2048 but not at T = 4; SGLang/Megatron Triton with ieee match only from T = 64; the TF32 Triton modes never match.
-[`timestep_mlp.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr484/reports/experiments/h3-bitwise-reuse-b200/timestep_mlp.json) was written from a clean tree at `73939f2d` by
-
-```bash
-python tools/validation/models/h3_bitwise_reuse.py --op timestep_mlp --megatron-src <Megatron-LM source tree> \
-    --out reports/experiments/h3-bitwise-reuse-b200/timestep_mlp.json
-python tools/validation/models/plot_h3_bitwise_reuse.py reports/experiments/h3-bitwise-reuse-b200/timestep_mlp.json \
-    --out reports/experiments/h3-bitwise-reuse-b200/timestep_mlp.png
-```
+[`timestep_mlp.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr484/reports/experiments/h3-bitwise-reuse-b200/timestep_mlp.json) was written from a clean tree at `73939f2d`.
 
 ## Tests
 
@@ -174,7 +162,6 @@ python tools/validation/operators/check_operator.py --op timestep_mlp_fp32 --can
     --dtype fp32 --batch 3 --check-grad
 python tools/validation/models/h3_evidence.py --op timestep_mlp_fp32 \
     --out reports/experiments/h3-timestep-mlp-b200/report.json
-python tools/validation/models/plot_h3_evidence.py reports/experiments/h3-timestep-mlp-b200/report.json
 ```
 
 ## Known Limitations

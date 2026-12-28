@@ -395,8 +395,7 @@ the binding passed to the model).
 
 `tests/models/minimax_h3/test_h3_parallel.py`: 70 tests on 4 H100 (sharding, canonical folding for
 TP 2/4/8, accuracy against FP64, row independence, Ulysses ragged, ten block grids with backward,
-hierarchical collective). `tools/validation/models/h3_parallel_run.py` runs a grid under `srun` on
-any node count and compares against the single-GPU block.
+hierarchical collective).
 
 | Grid | GPUs / nodes | Collective | Forward | dX | dW shards |
 | --- | --- | --- | --- | --- | --- |
