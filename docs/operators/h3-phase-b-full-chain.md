@@ -156,7 +156,7 @@ PYTHONPATH=.:<diffusers-f53d552>/src python tools/validation/models/h3_full_chai
     --audio-vae-dir <ckpt>/FL2VA/audio_vae --text-source pinned --text fl2va-text.safetensors \
     --layers 4 --label B --out fl2va-B.json --report fl2va-B-report.json
 python tools/validation/models/h3_full_chain.py compare fl2va-A.json fl2va-B.json --report cmp.json
-python tools/validation/models/h3_full_chain.py toy --report toy.json   # CPU injection matrix
+python -m pytest tests/models/minimax_h3/test_h3_full_chain.py -k 'repeat or injection'  # CPU
 ```
 
 `--mode strict` runs the RL-Kernel graph, which needs Hopper. `--offload` keeps idle models
