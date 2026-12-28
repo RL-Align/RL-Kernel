@@ -13,9 +13,9 @@ from rl_engine.backends.cuda.model_specific.minimax_h3.det_linear import (
     CONTRACT,
     det_linear_available,
     det_linear_backward_input,
-    det_linear_backward_weight,
     det_linear_device_supported,
     det_linear_forward,
+    det_linear_param_grads,
     silu_backward_fp32,
 )
 from rl_engine.ops.autograd.backward_runtime import record_backward
@@ -61,13 +61,8 @@ class _H3AdaLNProjectionCuda(torch.autograd.Function):
         temb, act, weight = ctx.saved_tensors
         need_temb, need_weight, need_bias = ctx.needs_input_grad
         grad_table = grad_table.float().contiguous()
-        d_temb = dw = db = None
-        if need_weight or need_bias:
-            # The bias fold is skipped when only the weight needs a gradient.
-            dw, *rest = det_linear_backward_weight(
-                grad_table, act, weight.dtype, with_bias=need_bias
-            )
-            db = rest[0] if need_bias else None
+        dw, db = det_linear_param_grads(grad_table, act, weight.dtype, need_weight, need_bias)
+        d_temb = None
         if need_temb:
             # The cast's VJP is the identity; the SiLU VJP runs in FP32.
             d_act = det_linear_backward_input(grad_table, weight, torch.float32)
@@ -78,7 +73,7 @@ class _H3AdaLNProjectionCuda(torch.autograd.Function):
             impl=BACKWARD_IMPL,
             family="cuda",
         )
-        return d_temb, dw if need_weight else None, db if need_bias else None
+        return d_temb, dw, db
 
 
 class H3AdaLNProjectionCudaOp:

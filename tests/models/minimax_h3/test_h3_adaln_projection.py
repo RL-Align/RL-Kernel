@@ -309,7 +309,7 @@ class TestCudaSynthetic:
     def test_frozen_inputs_get_no_gradient_and_do_not_change_the_others(self, frozen, monkeypatch):
         """Only a bias that needs a gradient is folded; the other gradients stay bitwise equal."""
 
-        from rl_engine.backends.cuda.model_specific.minimax_h3 import adaln_projection
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import det_linear
 
         op = _cuda_op()
         weight, bias = _synthetic(64, 2688, seed=11)
@@ -326,13 +326,13 @@ class TestCudaSynthetic:
 
         full = run(())
         calls = []
-        real = adaln_projection.det_linear_backward_weight
+        real = det_linear.det_linear_backward_weight
 
         def recording(*args, **kwargs):
             calls.append(kwargs.get("with_bias", True))
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(adaln_projection, "det_linear_backward_weight", recording)
+        monkeypatch.setattr(det_linear, "det_linear_backward_weight", recording)
         part = run(frozen)
         for name, a, b in zip(names, full, part, strict=True):
             if name in frozen:

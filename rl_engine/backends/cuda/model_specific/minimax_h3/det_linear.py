@@ -138,6 +138,18 @@ def det_linear_backward_weight(
     )
 
 
+def det_linear_param_grads(grad, x, w_dtype: torch.dtype, need_weight: bool, need_bias: bool):
+    """``(dweight, dbias)`` by ``det_linear_backward_weight``, ``None`` for one not needed.
+
+    The bias fold is skipped when only the weight needs a gradient; neither: no kernel runs.
+    """
+
+    if not (need_weight or need_bias):
+        return None, None
+    dw, *db = det_linear_backward_weight(grad, x, w_dtype, with_bias=need_bias)
+    return dw if need_weight else None, db[0] if need_bias else None
+
+
 def silu_backward_fp32(grad: torch.Tensor, pre_activation: torch.Tensor) -> torch.Tensor:
     """Elementwise SiLU VJP in FP32: g * s * (1 + z * (1 - s)), s = sigmoid(z)."""
 
