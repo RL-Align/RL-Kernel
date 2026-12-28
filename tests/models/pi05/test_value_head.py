@@ -12,7 +12,8 @@ import torch
 import torch.nn.functional as F
 
 from rl_engine.models.pi05.checkpoint_identity import make_value_head
-from rl_engine.models.pi05.value_head import prefix_mean, value_head
+from rl_engine.models.pi05.value_head import value_head
+from rl_engine.ops.reduction.prefix_mean import prefix_mean
 from rl_engine.validation.common.batch_invariance import bits_equal
 from tests.ops.gemm.test_fp32_linear import set_precision  # noqa: F401
 from tests.ops.gemm.test_fp32_linear import all_bits_equal, errors, needs_gpu, reject_all, run
@@ -28,7 +29,7 @@ def weights():
 
 
 def make_prefix(samples, text_lengths=(45, 1, 88, 200), seed=0):
-    """BF16 tokens, each sample around its own mean, and the mask. The first has 557 valid."""
+    """BF16 tokens, each sample around its own mean, and the mask. A text of 45 makes 557 valid."""
     generator = torch.Generator("cuda").manual_seed(seed)
     shape = (samples, CAMERAS + SLOT + TEXT, 2048)
     noise = torch.randn(shape, generator=generator, device="cuda")
@@ -40,7 +41,7 @@ def make_prefix(samples, text_lengths=(45, 1, 88, 200), seed=0):
 
 
 def reference_mean(prefix_out, mask, count=None):
-    """FP64 with the three BF16 roundings of RLinf."""
+    """FP64 with the BF16 roundings of RLinf, of which a given ``count`` skips its own."""
     total = (prefix_out.double() * mask[..., None]).sum(1).bfloat16().double()
     count = mask.sum(1, keepdim=True).bfloat16() if count is None else count
     return (total / count).bfloat16()
@@ -52,30 +53,25 @@ def mlp(x, *weights):
     return F.linear(x, *weights[6:])[:, 0]
 
 
-def scaled(tensors, expected):
-    """Bring the reference to an RMS near 1. A power of two changes no error."""
-    scales = [2.0 ** -e.square().mean().sqrt().log2().round().item() for e in expected]
-    return [t * s for t, s in zip(tensors, scales, strict=True)]
-
-
 def test_reference(weights):
     """The mean bit for bit, the values and all weight gradients under the WS1 FP32 limits."""
     prefix_out, mask = make_prefix(16)
+    prefix_out = prefix_out / 2  # The values then have an RMS near 1.
     mean = reference_mean(prefix_out, mask)
     assert bits_equal(prefix_mean(prefix_out, mask), mean)
 
-    g = torch.randn(16, device="cuda")
+    g = torch.randn(16, generator=torch.Generator("cuda").manual_seed(0), device="cuda")
     inputs = [*weights.values(), g]
     exact = [t.double() for t in inputs]
     expected = run(lambda *w: mlp(mean.double(), *w), exact)
     actual = run(lambda *w: value_head(prefix_out, mask, dict(zip(weights, w))), inputs)
-    largest = errors(scaled(actual, expected), scaled(expected, expected))
+    largest = errors(actual, expected)
     print("value_head", *(f"{e:.4f}" for e in largest))
     assert all(e <= 1 for e in largest)
     for count in (mask.shape[1], mask.sum(1, keepdim=True)):
         wrong = reference_mean(prefix_out, mask, count)
         wrong = [t.float() for t in run(lambda *w: mlp(wrong.double(), *w), exact)]
-        assert reject_all(scaled(wrong, expected), scaled(expected, expected))
+        assert reject_all(wrong, expected)
 
 
 def test_batch_size(weights):
@@ -87,7 +83,7 @@ def test_batch_size(weights):
 
 
 def test_padding(weights):
-    """Other content in the masked tokens, and none at all, in one sample and in a batch."""
+    """Other content in the masked tokens, and none at all."""
     prefix_out, mask = make_prefix(4, text_lengths=(45,))
     g = torch.randn(4, device="cuda")
 
@@ -121,11 +117,12 @@ def test_rlinf(weights, set_precision):  # noqa: F811
     head = runpy.run_path(str(root / "modules/value_head.py"))["ValueHead"](
         2048, (1024, 512, 256), activation="relu", bias_last=True
     )
-    head.load_state_dict({name.removeprefix("value_head."): x for name, x in weights.items()})
+    native = {name.removeprefix("value_head."): x for name, x in weights.items()}
+    head.load_state_dict(native, assign=True)
     set_precision("highest")
     prefix = make_prefix(16)
     means = []
-    head.cuda().register_forward_pre_hook(lambda _, args: means.append(args[0]))
+    head.register_forward_pre_hook(lambda _, args: means.append(args[0]))
     expected = sampler["value_from_prefix"](head, *prefix)
     assert bits_equal(prefix_mean(*prefix).float(), means[0])
     assert errors([value_head(*prefix, weights)], [expected])[0] <= 1

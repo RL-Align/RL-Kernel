@@ -3,8 +3,7 @@
 
 """The value of pi0.5 from its prefix (RFC #1538 row 16).
 
-Formula and rounding points of ``value_from_prefix`` and ``ValueHead`` in RLinf 926e01da
-(Apache-2.0).
+Formula of ``value_from_prefix`` and ``ValueHead`` in RLinf 926e01da (Apache-2.0).
 """
 
 from collections.abc import Mapping
@@ -12,17 +11,7 @@ from collections.abc import Mapping
 from torch import Tensor
 
 from rl_engine.backends.cuda.gemm.fp32_linear import fp32_linear
-
-
-def prefix_mean(prefix_out: Tensor, prefix_mask: Tensor) -> Tensor:
-    """BF16 mean ``[B, N]`` of the BF16 tokens ``[B, T, N]`` where the bool mask ``[B, T]`` is set.
-
-    The sum runs in FP32 in the order of the tokens, so padding adds zeros and changes no bit.
-    The sum, the token count and the quotient each round to BF16.
-    """
-    tokens = prefix_out.masked_fill(~prefix_mask[..., None], 0).float()
-    total = fp32_linear(tokens.mT, tokens.new_ones(1, tokens.shape[1]))[..., 0]
-    return total.bfloat16() / prefix_mask.sum(1, keepdim=True)
+from rl_engine.ops.reduction.prefix_mean import prefix_mean
 
 
 def value_head(prefix_out: Tensor, prefix_mask: Tensor, weights: Mapping[str, Tensor]) -> Tensor:
