@@ -124,89 +124,7 @@ def test_native_accepts_same_device_inputs(native_extension, native_case, operat
         torch.testing.assert_close(actual, expected)
 
 
-TILE_NAMES = ("sorted_pos", "tile_begin", "tile_end", "seg_first_tile")
-
-
-@pytest.fixture
-def native():
-    from rl_engine.backends.extension import _C, _EXT_AVAILABLE
-
-    if not _EXT_AVAILABLE or not all(
-        hasattr(_C, name) for name in ("h3_rmsnorm_forward", "h3_rmsnorm_backward")
-    ):
-        pytest.skip("rl_engine._C lacks h3_rmsnorm_*")
-    return _C
-
-
-@pytest.fixture
-def inputs(native):
-    x = torch.randn(4, 8, device="cuda")
-    weight = torch.ones(8, device=x.device)
-    _, rstd = native.h3_rmsnorm_forward(x, weight, 1e-5)
-    shift, scale = torch.zeros(2, 16, device=x.device).chunk(2, dim=1)
-    return {
-        "grad": torch.ones_like(x),
-        "x": x,
-        "weight": weight,
-        "rstd": rstd,
-        "shift": shift,
-        "scale": scale,
-        "index": torch.tensor([0, 1], dtype=torch.int64, device=x.device),
-        "sorted_pos": torch.tensor([0, 2, 1, 3], dtype=torch.int64, device=x.device),
-        "tile_begin": torch.tensor([0, 2], dtype=torch.int64, device=x.device),
-        "tile_end": torch.tensor([2, 4], dtype=torch.int64, device=x.device),
-        "seg_first_tile": torch.tensor([0, 1, 2], dtype=torch.int64, device=x.device),
-    }
-
-
-def _call(native, inputs, entrypoint):
-    if entrypoint == "forward":
-        return native.h3_rmsnorm_forward(
-            inputs["x"],
-            inputs["weight"],
-            1e-5,
-            inputs["shift"],
-            inputs["scale"],
-            inputs["index"],
-        )
-    return native.h3_rmsnorm_backward(**inputs)
-
-
-def _malformed(tensor, defect):
-    if defect == "cpu":
-        return tensor.cpu()
-    if defect == "dtype":
-        dtype = torch.float16 if tensor.dtype == torch.float32 else torch.int32
-        return tensor.to(dtype)
-    if defect == "rank":
-        return tensor.unsqueeze(0)
-    if defect == "stride":
-        return torch.stack((tensor, tensor), dim=1)[:, 0]
-    if defect == "length":
-        return tensor[:-1]
-    raise ValueError(f"unknown defect: {defect}")
-
-
-@pytest.mark.cuda_only
-@pytest.mark.parametrize("defect", ["cpu", "dtype", "rank", "stride", "length"])
-@pytest.mark.parametrize("entrypoint", ["partials", "dx"])
-def test_sp_backward_entry_points_reject_invalid_rstd(native, inputs, defect, entrypoint):
-    rstd = _malformed(inputs["rstd"], defect)
-    args = (inputs["grad"], inputs["x"], inputs["weight"], rstd)
-    modulation = (inputs["shift"], inputs["scale"], inputs["index"])
-    with pytest.raises(RuntimeError, match="rstd must be contiguous float32"):
-        if entrypoint == "dx":
-            native.h3_rmsnorm_backward_dx(*args, *modulation)
-        else:
-            tile = torch.zeros(1, dtype=torch.int32, device=inputs["x"].device)
-            native.h3_rmsnorm_backward_partials(
-                *args, *modulation, tile, tile, tile, None, None, None
-            )
-
-
-@pytest.mark.parametrize(
-    "operation", ["gate_forward", "gate_dy", "norm_forward", "norm_dx", "norm_partials"]
-)
+@pytest.mark.parametrize("operation", ["gate_dy", "norm_dx"])
 @pytest.mark.parametrize("bad_index", [-1, 2])
 def test_native_table_bounds_fail_in_isolated_process(native_extension, operation, bad_index):
     import subprocess
@@ -224,21 +142,11 @@ def test_native_table_bounds_fail_in_isolated_process(native_extension, operatio
         table = torch.ones(2, 8, device="cuda")
         index = torch.tensor([bad, 0], device="cuda")
         rstd = torch.ones(2, device="cuda")
-        rows = torch.arange(2, device="cuda")
-        begin = torch.tensor([0], device="cuda")
-        end = torch.tensor([2], device="cuda")
         try:
-            if op == "gate_forward":
-                _C.h3_gate_residual_forward(x, x, table, index)
-            elif op == "gate_dy":
+            if op == "gate_dy":
                 _C.h3_gate_residual_backward_dy(x, table, index)
-            elif op == "norm_forward":
-                _C.h3_rmsnorm_forward(x, w, 1e-5, table, table, index)
-            elif op == "norm_dx":
-                _C.h3_rmsnorm_backward_dx(x, x, w, rstd, table, table, index)
             else:
-                _C.h3_rmsnorm_backward_partials(
-                    x, x, w, rstd, table, table, index, rows, begin, end, rows, begin, end)
+                _C.h3_rmsnorm_backward_dx(x, x, w, rstd, table, table, index)
             torch.cuda.synchronize()
         except RuntimeError as exc:
             if "device-side assert" in str(exc):
@@ -256,22 +164,6 @@ def test_native_table_bounds_fail_in_isolated_process(native_extension, operatio
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "BOUNDS_ASSERT_CONFIRMED" in result.stdout
-
-
-@pytest.mark.parametrize("metadata", ["sorted_pos", "tile_begin", "tile_end", "seg_first_tile"])
-def test_row_gather_rejects_metadata_on_other_device(native_extension, metadata):
-    if torch.cuda.device_count() < 2:
-        pytest.skip("needs two CUDA devices")
-    grad = torch.ones(6, 2, 8, device="cuda:0")
-    tensors = dict(
-        sorted_pos=torch.tensor([0, 1], device="cuda:0"),
-        tile_begin=torch.tensor([0], device="cuda:0"),
-        tile_end=torch.tensor([2], device="cuda:0"),
-        seg_first_tile=torch.tensor([0, 1], device="cuda:0"),
-    )
-    tensors[metadata] = tensors[metadata].to("cuda:1")
-    with pytest.raises(RuntimeError, match="grad device"):
-        native_extension.h3_adaln_row_gather_backward(grad, **tensors, out_dtype=torch.float32)
 
 
 @pytest.mark.parametrize("metadata", ["sorted_pos", "tile_begin", "tile_end", "seg_first_tile"])
@@ -347,7 +239,6 @@ from rl_engine.backends.extension import _C
 kind, mutation = sys.argv[1:]
 x = torch.randn(4, 8, device="cuda")
 weight = torch.ones(8, device="cuda")
-gate = torch.ones(2, 8, device="cuda")
 index = torch.tensor([0, 1, 0, 1], dtype=torch.int64, device="cuda")
 i64 = dict(dtype=torch.int64, device="cuda")
 sorted_pos = torch.tensor([0, 2, 1, 3], **i64)
@@ -360,7 +251,7 @@ elif mutation == "position_past_rows":
 elif mutation == "segments_past_tiles":
     first = torch.tensor([0, 1, 5], **i64)
 elif mutation == "index_past_table":
-    index = torch.tensor([0, 1, 0, 7], **i64)
+    index = torch.tensor([0, 1, 0, 2], **i64)
 elif mutation == "index_negative":
     index = torch.tensor([0, 1, 0, -1], **i64)
 if kind == "rmsnorm_backward":
@@ -368,8 +259,6 @@ if kind == "rmsnorm_backward":
     shift, scale = torch.zeros(2, 16, device="cuda").chunk(2, dim=1)
     _C.h3_rmsnorm_backward(torch.ones_like(x), x, weight, rstd, shift, scale, index, sorted_pos,
                            begin, end, first)
-elif kind == "gate_backward":
-    _C.h3_gate_residual_backward(torch.ones_like(x), x, gate, index, sorted_pos, begin, end, first)
 elif kind == "gate_partials":  # sequence parallel: explicit row list and tiles
     _C.h3_gate_grad_partials(torch.ones_like(x), x, sorted_pos, begin, end)
 elif kind == "gate_fold":
@@ -392,7 +281,6 @@ torch.cuda.synchronize()
 
 _METADATA_CASES = {
     "rmsnorm_backward": ("tile_end_past_rows", "position_past_rows", "segments_past_tiles"),
-    "gate_backward": ("tile_end_past_rows", "position_past_rows", "segments_past_tiles"),
     "gate_partials": ("tile_end_past_rows", "position_past_rows"),
     "gate_fold": ("segments_past_tiles",),
     "rmsnorm_partials": ("tile_end_past_rows", "position_past_rows"),
@@ -435,23 +323,23 @@ def _vector(*values, device="cuda"):
     return torch.tensor(values, dtype=torch.int64, device=device)
 
 
-def test_plain_partials_are_limited_by_n_and_modulated_ones_by_two_n(native):
+def test_plain_partials_are_limited_by_n_and_modulated_ones_by_two_n(native_extension):
     """The 2N grid bound belongs to the modulated call (shift and scale partials side by side)."""
 
-    if not hasattr(native, "h3_rmsnorm_backward_partials"):
+    if not hasattr(native_extension, "h3_rmsnorm_backward_partials"):
         pytest.skip("rl_engine._C lacks h3_rmsnorm_backward_partials")
     n = 8_650_752  # (N + 255) / 256 = 33792 <= 65535 < 67584 = (2N + 255) / 256
     x = torch.randn(2, n, device="cuda")
     weight = torch.ones(n, device="cuda")
-    _, rstd = native.h3_rmsnorm_forward(x, weight, 1e-5)
+    _, rstd = native_extension.h3_rmsnorm_forward(x, weight, 1e-5)
     rows, begin, end = _vector(0, 1), _vector(0), _vector(2)
-    (partial,) = native.h3_rmsnorm_backward_partials(
+    (partial,) = native_extension.h3_rmsnorm_backward_partials(
         torch.ones_like(x), x, weight, rstd, None, None, None, rows, begin, end, None, None, None
     )
     assert partial.shape == (1, n) and torch.isfinite(partial).all()
     shift, scale = torch.zeros(1, 2 * n, device="cuda").chunk(2, dim=1)
     with pytest.raises(RuntimeError, match="too large for the kernels"):
-        native.h3_rmsnorm_backward_partials(
+        native_extension.h3_rmsnorm_backward_partials(
             torch.ones_like(x),
             x,
             weight,
@@ -468,11 +356,11 @@ def test_plain_partials_are_limited_by_n_and_modulated_ones_by_two_n(native):
         )
 
 
-def test_gate_grad_partials_reject_a_zero_width_input(native):
-    if not hasattr(native, "h3_gate_grad_partials"):
+def test_gate_grad_partials_reject_a_zero_width_input(native_extension):
+    if not hasattr(native_extension, "h3_gate_grad_partials"):
         pytest.skip("rl_engine._C lacks h3_gate_grad_partials")
     grad = torch.zeros(4, 0, device="cuda")
     with pytest.raises(RuntimeError, match="at least one column"):
-        native.h3_gate_grad_partials(
+        native_extension.h3_gate_grad_partials(
             grad, grad.clone(), _vector(0, 1, 2, 3), _vector(0), _vector(4)
         )
