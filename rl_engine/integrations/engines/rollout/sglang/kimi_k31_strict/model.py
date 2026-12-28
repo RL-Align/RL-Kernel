@@ -95,7 +95,7 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         logger.info("RL-Kernel Kimi-K3.1 SGLang model package active, mode=%s", self.rlk_mode)
         if self.rlk_mode == "passthrough":
             return
-        from .dispatch import DispatchLedger, SeamCapture
+        from .dispatch import DispatchLedger, SeamCapture, register_buffers
         from .seams import SeamContext
 
         # one backend per operator group from the shared contract (ARITH + overrides)
@@ -107,6 +107,8 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         os.environ.setdefault("RL_KERNEL_REQUIRE_EXT", "1")
         device = torch.device("cuda", torch.cuda.current_device())
         ledger = DispatchLedger(self.rlk_seams, device)
+        # survives a weights release without host copy (see dispatch.py)
+        register_buffers(self, ledger)
         for seam, backend in backends.items():
             # noop_control claims the strict IDs too (see SeamContext.path)
             ledger.impl_ids[seam] = impl_id(seam, backend, str(self.rlk_backends["arith"]))
@@ -203,10 +205,14 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         if "VERIFY" in name or "DRAFT" in name:
             raise RuntimeError(f"strict Kimi-K3.1 serves no speculative decoding ({name})")
         ctx.begin_forward(forward_batch)
+        # the seams' bumps are tallied on the host and added once at the end (and the
+        # add is captured with a CUDA graph)
+        ctx.ledger.begin_forward()
         ctx.ledger.bump_forward()
         try:
             return super().forward(input_ids, positions, forward_batch, *args, **kwargs)
         finally:
+            ctx.ledger.end_forward()
             ctx.forward_batch = None
             if self._rlk_readback_dir and not torch.cuda.is_current_stream_capturing():
                 self._rlk_readback(forward_batch)
