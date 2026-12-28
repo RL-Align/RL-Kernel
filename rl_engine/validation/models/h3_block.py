@@ -200,7 +200,13 @@ class CandidateOps:
 
 
 def _w(ctx: dict[str, Any], name: str) -> torch.Tensor:
-    return ctx["weights"][f"{BLOCK}.{name}"]
+    return ctx["weights"][f"{ctx.get('prefix', BLOCK)}.{name}"]
+
+
+def _parameter_prefix(ctx: dict[str, Any]) -> str:
+    """The module a GEMM row's gradients belong to; a block's weights keep block 0's names."""
+
+    return ctx.get("parameter_prefix", ctx.get("prefix", BLOCK))
 
 
 def _heads(x: torch.Tensor) -> torch.Tensor:
@@ -339,7 +345,7 @@ def _linear_node(name: str, source: str, weight: str, row: str) -> Node:
         inputs=(source,),
         binding=Binding(row, "row", GEMM_ROW_OPS[row]),
         candidate=lambda ops, ctx, x: cand_gemm(
-            ops, row, x, _w(ctx, weight), f"{ctx.get('parameter_prefix', BLOCK)}.{weight}"
+            ops, row, x, _w(ctx, weight), f"{_parameter_prefix(ctx)}.{weight}"
         ),
         provider=lambda ctx, x: prov.provider_linear(x, _w(ctx, weight)),
         golden=lambda ctx, x: gold.golden_linear(x, _w(ctx, weight)),
@@ -624,15 +630,20 @@ def strict_fp32_matmul():
 # --- Graph execution ------------------------------------------------------------------------
 
 
-def run_graph(mode: str, ctx: dict[str, Any], ops: CandidateOps | None = None) -> dict[str, Any]:
-    """Every node's output for one mode ("candidate", "provider" or "golden")."""
+def run_graph(
+    mode: str, ctx: dict[str, Any], ops: CandidateOps | None = None, nodes: list[Node] | None = None
+) -> dict[str, Any]:
+    """Every node's output for one mode ("candidate", "provider" or "golden").
+
+    ``nodes`` defaults to the block's ``NODES`` (the refiner passes its own).
+    """
 
     ctx = evaluation_ctx(ctx)
-    values: dict[str, Any] = {"hidden": ctx["hidden"], "temb": ctx["temb"]}
+    values: dict[str, Any] = {name: ctx[name] for name in ("hidden", "temb") if name in ctx}
     # Diagnostic hybrids only: these candidate nodes run their provider replay instead.
     provider_nodes = ctx.get("provider_nodes", ())
     with strict_fp32_matmul():
-        for node in NODES:
+        for node in NODES if nodes is None else nodes:
             args = [values[name] for name in node.inputs]
             if mode == "candidate" and node.name in provider_nodes:
                 values[node.name] = node.provider(ctx, *args)
@@ -655,7 +666,10 @@ def _weights_device(weights: Mapping[str, torch.Tensor]) -> torch.device:
 
 
 def run_isolated(
-    ctx: dict[str, Any], ops: CandidateOps, provider: dict[str, Any]
+    ctx: dict[str, Any],
+    ops: CandidateOps,
+    provider: dict[str, Any],
+    nodes: list[Node] | None = None,
 ) -> dict[str, Any]:
     """Each candidate node fed the provider's inputs to that node (forward only).
 
@@ -669,7 +683,7 @@ def run_isolated(
     with torch.no_grad(), strict_fp32_matmul():
         return {
             node.name: node.candidate(ops, ctx, *[provider[name] for name in node.inputs])
-            for node in NODES
+            for node in (NODES if nodes is None else nodes)
         }
 
 
@@ -783,6 +797,81 @@ def _time_ms(fn: Callable[[], Any], repeats: int) -> float:
 
 # --- Forward report -------------------------------------------------------------------------
 
+FIRST_DRIFTS = ("first_drift", "first_isolated_drift", "first_repeat_drift", "first_batch_drift")
+FORWARD_RUNS = ("provider", "golden", "chained", "repeat", "batched", "isolated")
+
+
+def forward_runs(
+    ctx: dict[str, Any], ctx2: dict[str, Any], ops: CandidateOps, nodes: list[Node] | None = None
+) -> dict[str, dict[str, Any]]:
+    """The ``FORWARD_RUNS`` a report compares; ``ctx2`` is ``ctx`` with a second batch row."""
+
+    with torch.no_grad():
+        provider = run_graph("provider", ctx, nodes=nodes)
+        return {
+            "provider": provider,
+            "golden": run_graph("golden", ctx, nodes=nodes),
+            "chained": run_graph("candidate", ctx, ops, nodes),
+            "repeat": run_graph("candidate", ctx, ops, nodes),
+            "batched": run_graph("candidate", ctx2, ops, nodes),
+            "isolated": run_isolated(ctx, ops, provider, nodes),
+        }
+
+
+def node_entry(
+    node: Node, bound: Binding, runs: dict[str, dict[str, Any]]
+) -> tuple[dict[str, Any], dict[str, bool]]:
+    """``node``'s report entry and whether each ``FIRST_DRIFTS`` comparison was bitwise."""
+
+    provider, golden, chained, repeat, batched, isolated = (
+        runs[k][node.name] for k in FORWARD_RUNS
+    )
+    entry: dict[str, Any] = {
+        "node": node.name,
+        "rfc_row": bound.rfc_row,
+        "status": bound.status,
+        "backend": bound.backend,
+        "provider_bitwise_isolated_promised": node.provider_bitwise_isolated,
+        "repeat_bitwise_equal": bitwise(repeat, chained),
+        "batch_row_bitwise_equal": bitwise(_batch_row(batched, 0, 2), chained),
+        "chained_vs_provider": {
+            "bitwise_equal": bitwise(chained, provider),
+            "max_abs": max_abs(chained, provider),
+        },
+        "isolated_vs_provider": {
+            "bitwise_equal": bitwise(isolated, provider),
+            "max_abs": max_abs(isolated, provider),
+        },
+        "candidate_rel_err_vs_golden": rel_err(chained, golden),
+        "provider_rel_err_vs_golden": rel_err(provider, golden),
+        "candidate_sha256": digest(chained),
+    }
+    checks = (
+        entry["chained_vs_provider"]["bitwise_equal"],
+        entry["isolated_vs_provider"]["bitwise_equal"],
+        entry["repeat_bitwise_equal"],
+        entry["batch_row_bitwise_equal"],
+    )
+    return entry, dict(zip(FIRST_DRIFTS, checks, strict=True))
+
+
+def add_node_entry(report, firsts, entry, checks) -> None:
+    """Append ``entry`` and name it in ``firsts`` for every check that fails here first."""
+
+    for key, ok in checks.items():
+        if firsts[key] is None and not ok:
+            firsts[key] = entry["node"]
+    report["nodes"].append(entry)
+
+
+def output_errors(runs: dict[str, dict[str, Any]], output: str) -> dict[str, float]:
+    chained, provider, golden = (runs[k][output] for k in ("chained", "provider", "golden"))
+    return {
+        "candidate_rel_err_vs_golden": rel_err(chained, golden),
+        "provider_rel_err_vs_golden": rel_err(provider, golden),
+        "candidate_vs_provider_max_abs": max_abs(chained, provider),
+    }
+
 
 def run_block_case(
     weights: dict[str, torch.Tensor],
@@ -797,13 +886,10 @@ def run_block_case(
     ops = ops or CandidateOps(device=_weights_device(weights))
     ctx = make_block_context(weights, layout=layout, seed=seed, batch=1)
     ctx2 = make_block_context(weights, layout=layout, seed=seed, batch=2)
-    with torch.no_grad():
-        provider = run_graph("provider", ctx)
-        golden = run_graph("golden", ctx)
-        chained = run_graph("candidate", ctx, ops)
-        repeat = run_graph("candidate", ctx, ops)
-        batched = run_graph("candidate", ctx2, ops)
-        isolated = run_isolated(ctx, ops, provider)
+    runs = forward_runs(ctx, ctx2, ops)
+    provider, golden, chained, isolated = (
+        runs[k] for k in ("provider", "golden", "chained", "isolated")
+    )
 
     report: dict[str, Any] = {
         "layout": layout,
@@ -816,43 +902,13 @@ def run_block_case(
     }
     bound = bindings(ops)
     rope_reference = NativeH3MMRoPEOp()
-    firsts: dict[str, str | None] = {
-        "first_drift": None,
-        "first_isolated_drift": None,
-        "first_repeat_drift": None,
-        "first_batch_drift": None,
-        "first_rope_acceptance_failure": None,
-    }
+    firsts: dict[str, str | None] = dict.fromkeys((*FIRST_DRIFTS, "first_rope_acceptance_failure"))
     for node in NODES:
         name = node.name
-        row0 = _batch_row(batched[name], 0, 2)
-        entry: dict[str, Any] = {
-            "node": name,
-            "rfc_row": bound[name].rfc_row,
-            "status": bound[name].status,
-            "backend": bound[name].backend,
-            "provider_bitwise_isolated_promised": node.provider_bitwise_isolated,
-            "repeat_bitwise_equal": bitwise(repeat[name], chained[name]),
-            "batch_row_bitwise_equal": bitwise(row0, chained[name]),
-            "chained_vs_provider": {
-                "bitwise_equal": bitwise(chained[name], provider[name]),
-                "max_abs": max_abs(chained[name], provider[name]),
-                "first_differing_row": first_differing_row(chained[name], provider[name]),
-            },
-            "isolated_vs_provider": {
-                "bitwise_equal": bitwise(isolated[name], provider[name]),
-                "max_abs": max_abs(isolated[name], provider[name]),
-            },
-            "candidate_rel_err_vs_golden": rel_err(chained[name], golden[name]),
-            "provider_rel_err_vs_golden": rel_err(provider[name], golden[name]),
-            "candidate_sha256": digest(chained[name]),
-        }
-        checks = {
-            "first_drift": entry["chained_vs_provider"]["bitwise_equal"],
-            "first_isolated_drift": entry["isolated_vs_provider"]["bitwise_equal"],
-            "first_repeat_drift": entry["repeat_bitwise_equal"],
-            "first_batch_drift": entry["batch_row_bitwise_equal"],
-        }
+        entry, checks = node_entry(node, bound[name], runs)
+        entry["chained_vs_provider"]["first_differing_row"] = first_differing_row(
+            chained[name], provider[name]
+        )
         if name in ("rope_q", "rope_k"):
             # The provider input's dtype selects the coefficient and product rounding for H3.
             x = provider[node.inputs[0]]
@@ -872,16 +928,9 @@ def run_block_case(
                 "rtol": tolerance.rtol,
             }
             checks["first_rope_acceptance_failure"] = outside_count == 0
-        for key, ok in checks.items():
-            if firsts[key] is None and not ok:
-                firsts[key] = name
-        report["nodes"].append(entry)
+        add_node_entry(report, firsts, entry, checks)
     report.update(firsts)
-    report["output"] = {
-        "candidate_rel_err_vs_golden": rel_err(chained[OUTPUT], golden[OUTPUT]),
-        "provider_rel_err_vs_golden": rel_err(provider[OUTPUT], golden[OUTPUT]),
-        "candidate_vs_provider_max_abs": max_abs(chained[OUTPUT], provider[OUTPUT]),
-    }
+    report["output"] = output_errors(runs, OUTPUT)
     report["permutation_probe"] = permutation_probe(ctx, ops, chained[OUTPUT], seed)
     if timing_repeats:
         with torch.no_grad():
