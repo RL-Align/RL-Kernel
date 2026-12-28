@@ -23,7 +23,7 @@ def flow_sde_step(
     noise_level: float,
 ) -> tuple[Tensor, RecordedStep]:
     """The next latent, and its score as the trainer computes it. Not from the noise, whose score
-    has other bits."""
+    can have other bits."""
 
     def score(observed: Tensor) -> RecordedStep:
         return score_tensor_step(
