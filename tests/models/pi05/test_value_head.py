@@ -72,11 +72,14 @@ def test_reference(weights):
     for divisor in (mask.shape[1], count):
         wrong = (total / divisor).bfloat16()
         wrong = [t.float() for t in run(lambda *w: mlp(wrong.double(), *w), exact)]
-        assert reject_all(wrong, expected)
+        # A hidden bias sees the input only through the ReLUs, so its gradient can stay right.
+        assert reject_all([wrong[0], *wrong[1::2]], [expected[0], *expected[1::2]])
 
 
 def test_batch_size(weights):
     prefix_out, mask = make_prefix(32)
+    alone = prefix_mean(prefix_out[:1].cpu(), mask[:1].cpu())
+    assert bits_equal(alone, prefix_mean(prefix_out, mask)[:1].cpu())
     values = value_head(prefix_out, mask, weights)
     for size in (1, 2, 17):
         parts = zip(prefix_out.split(size), mask.split(size))

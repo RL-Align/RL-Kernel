@@ -27,4 +27,5 @@ def prefix_mean(prefix_out: Tensor, prefix_mask: Tensor) -> Tensor:
     # A cast from FP64 to BF16 rounds twice, to FP32 first.
     significand, exponent = torch.frexp(total)
     total = torch.ldexp((significand * 256).round(), exponent - 8).bfloat16()
-    return total / prefix_mask.sum(1, keepdim=True)
+    # A single sample on the CPU would divide by the exact count.
+    return total / prefix_mask.sum(1, keepdim=True).bfloat16()
