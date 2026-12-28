@@ -3,6 +3,7 @@
 
 """Row 11 tests. Set ``RLINF`` to a checkout of RLinf 926e01daf04e to run its norm as well."""
 
+import functools
 import importlib
 import os
 import sys
@@ -14,21 +15,32 @@ import torch
 
 from rl_engine.ops.norm.rms_norm import adarms, rms_norm
 from rl_engine.validation.common.batch_invariance import bits_equal
-from tests.ops.gemm.test_fp32_linear import all_bits_equal, errors, needs_gpu
+from tests.ops.gemm.test_fp32_linear import all_bits_equal, errors, needs_gpu, reversed_strides
 
 pytestmark = needs_gpu
 SAMPLES, TOKENS, WIDTH = 64, 10, 1024
 
 
-def make_inputs():
+def make_inputs(width=WIDTH):
     """BF16 tokens, FP32 modulation and the BF16 gradients of the output and of the gate."""
     generator = torch.Generator("cuda").manual_seed(0)
 
     def randn(*shape):
         return torch.randn(shape, generator=generator, device="cuda")
 
-    x, dy = randn(2, SAMPLES, TOKENS, WIDTH).bfloat16()
-    return x, 0.3 * randn(SAMPLES, 3 * WIDTH), dy, randn(SAMPLES, 1, WIDTH).bfloat16()
+    x, dy = randn(2, SAMPLES, TOKENS, width).bfloat16()
+    modulation = 0.3 * randn(SAMPLES, 3 * width)
+    x[0] *= 2**-10  # epsilon counts
+    # The error of one long FP32 sum exceeds the limits here, forward and backward.
+    x[1] = 0.75
+    x[1, ::2] = 193 / 256
+    x[1, :, 0] = 16
+    modulation[1, :width] = 0.4
+    modulation[1, width : 2 * width] = 0
+    modulation[1, width] = -24.75
+    dy[1, ::2], dy[1, 1::2] = 1, -1
+    dy[1, :2] *= x[1, :2]
+    return x, modulation, dy, randn(SAMPLES, 1, width).bfloat16()
 
 
 def run(function, x, modulation, dy, dgate):
@@ -39,48 +51,42 @@ def run(function, x, modulation, dy, dgate):
     return [*(t.detach() for t in outputs), *gradients]
 
 
-def reference(x, scale, shift=0):
-    return x * (x.square().mean(-1, keepdim=True) + 1e-6).rsqrt() * (1 + scale) + shift
+def reference(x, scale, shift=0, eps=1e-6):
+    return x * (x.square().mean(-1, keepdim=True) + eps).rsqrt() * (1 + scale) + shift
 
 
-def adaptive_reference(x, modulation):
+def adarms_reference(x, modulation, **eps):
     scale, shift, gate = modulation[:, None].chunk(3, dim=-1)
-    return reference(x, scale, shift), gate
+    return reference(x, scale, shift, **eps), gate
 
 
-def test_adaptive_reference():
+@pytest.mark.parametrize("eps", [{}, {"eps": 1e-3}])
+def test_reference(eps):
     """FP32 tokens show the result before its rounding. Then BF16 tokens round it once."""
     inputs = make_inputs()
-    expected = run(adaptive_reference, *(t.double() for t in inputs))
-    actual = run(adarms, *(t.float() for t in inputs))
+    expected = run(functools.partial(adarms_reference, **eps), *(t.double() for t in inputs))
+    function = functools.partial(adarms, **eps)
+    actual = run(function, *(t.float() for t in inputs))
     largest = errors(actual, expected)
     print("adarms", *(f"{e:.4f}" for e in largest))
     assert all(e <= 1 for e in largest)
     *rounded, dmodulation = actual
-    assert all_bits_equal(run(adarms, *inputs), [*(t.bfloat16() for t in rounded), dmodulation])
+    assert all_bits_equal(run(function, *inputs), [*(t.bfloat16() for t in rounded), dmodulation])
 
-
-def test_wrong_modulation():
-    x, modulation, *_ = make_inputs()
-    x = x.float()
-    expected = adaptive_reference(x.double(), modulation.double())[0]
+    x, modulation, *_ = inputs
     scale, shift, gate = modulation.chunk(3, dim=-1)
     swapped = torch.cat([shift, scale, gate], dim=-1)
     unshifted = torch.cat([scale - 1, shift, gate], dim=-1)
     for wrong in (swapped, unshifted, modulation.bfloat16().float()):
-        assert errors([adarms(x, wrong)[0]], [expected])[0] > 1
+        assert errors([function(x.float(), wrong)[0]], expected[:1])[0] > 1
 
 
-def transposed(t):
-    """The same values in another memory layout."""
-    return t.mT.contiguous().mT
-
-
-def test_batch_size():
-    inputs = make_inputs()
+@pytest.mark.parametrize("width", [WIDTH, 2560])
+def test_batch_size(width):
+    """Also at the width of the prefix in #1539, where PyTorch adds in more than one order."""
+    inputs = [t.float() for t in make_inputs(width)]
     expected = run(adarms, *inputs)
-    x, modulation, dy, dgate = inputs
-    assert all_bits_equal(run(adarms, transposed(x), modulation, transposed(dy), dgate), expected)
+    assert all_bits_equal(run(adarms, *map(reversed_strides, inputs)), expected)
     for size in (1, 7):
         parts = [run(adarms, *part) for part in zip(*(t.split(size) for t in inputs))]
         assert all_bits_equal([torch.cat(part) for part in zip(*parts)], expected)
@@ -88,7 +94,7 @@ def test_batch_size():
 
 def test_token_count():
     """More tokens change no token before them, and without a gradient change no gradient."""
-    x, modulation, dy, dgate = make_inputs()
+    x, modulation, dy, dgate = (t.float() for t in make_inputs())
     x, dy = (t.reshape(8, 80, WIDTH) for t in (x, dy))
     dy[:, 50:] = 0
     y, gate, dx, dmodulation = run(adarms, x, modulation[:8], dy, dgate[:8])
@@ -100,11 +106,12 @@ def test_stored_scale():
     """The other form: reference, one rounding, batch size, token count and memory layout."""
     generator = torch.Generator("cuda").manual_seed(1)
     x = torch.randn(4, 968, 2048, generator=generator, device="cuda").bfloat16()
+    x[0] *= 2**-10
     scale = 0.3 * torch.randn(2048, generator=generator, device="cuda")
     y = rms_norm(x.float(), scale)
     assert errors([y], [reference(x.double(), scale.double())])[0] <= 1
     assert errors([rms_norm(x.float(), scale - 1)], [y.double()])[0] > 1  # without the one
-    assert bits_equal(rms_norm(transposed(x), scale), y.bfloat16())
+    assert bits_equal(rms_norm(reversed_strides(x), scale), y.bfloat16())
     assert bits_equal(rms_norm(x[1:2, :557], scale), y[1:2, :557].bfloat16())
 
 

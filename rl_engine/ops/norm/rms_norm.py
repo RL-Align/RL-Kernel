@@ -15,14 +15,17 @@ from rl_engine.backends.cuda.gemm.fp32_linear import fp32_linear
 
 
 def rms_norm(x: Tensor, scale: Tensor, shift: Tensor | float = 0.0, eps: float = 1e-6) -> Tensor:
-    """``x / rms(x) * (1 + scale) + shift`` over the last dimension, in FP32 and rounded once to the
-    dtype of ``x``. ``scale`` and ``shift`` are FP32. If they are a broadcast, PyTorch adds their
-    gradients."""
+    """``x / sqrt(mean(x**2) + eps) * (1 + scale) + shift`` over the last dimension, a multiple of
+    32. It runs in FP32 and rounds once to the dtype of ``x``. ``scale`` and ``shift`` are FP32. If
+    they are a broadcast, PyTorch adds their gradients."""
     x_float = x.float()
-    ones = x_float.new_ones(1, x.shape[-1])
-    variance = fp32_linear(x_float.square(), ones) / x.shape[-1]
-    inverse_rms = fp32_linear(torch.rsqrt(variance + eps), ones.mT)
-    return (x_float * inverse_rms * (1.0 + scale) + shift).to(x.dtype)
+    # Groups of 32 and then their sums, because the error of one long FP32 sum exceeds the limits.
+    squares = x_float.square().unflatten(-1, (-1, 32))
+    ones, group_ones = x_float.new_ones(1, squares.shape[-2]), x_float.new_ones(1, 32)
+    variance = fp32_linear(fp32_linear(squares, group_ones)[..., 0], ones) / x.shape[-1]
+    rstd = fp32_linear(torch.rsqrt(variance + eps), ones.mT)
+    rstd = fp32_linear(rstd[..., None], group_ones.mT).flatten(-2)
+    return (x_float * rstd * (1.0 + scale) + shift).to(x.dtype)
 
 
 def adarms(x: Tensor, modulation: Tensor, eps: float = 1e-6) -> tuple[Tensor, Tensor]:
