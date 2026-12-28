@@ -379,21 +379,12 @@ def lora_digests(model) -> dict[str, str]:
     from rl_engine.integrations.engines.rollout.vllm.h3_omni_model import tensor_digests
     from rl_engine.validation.models import h3_parallel_model as pm
 
-    held: dict[str, torch.Tensor] = {}
-    for index, block in enumerate(model.transformer_blocks):
-        lora = getattr(block, pm.LORA_ATTR, None)
-        if lora is None:
-            continue
-        for target, parts in lora["tensors"].items():
-            for part, t in parts.items():
-                held[f"{index}.{target}.{part}"] = t
-    for index, block in enumerate(refiner_blocks(model)):
-        lora = block.__dict__.get(REFINER_ATTR)
-        if lora is None:
-            continue
-        for target, parts in lora["tensors"].items():
-            for part, t in parts.items():
-                held[f"refiner.{index}.{target}.{part}"] = t
+    def tensors(loras) -> list[dict[str, dict[str, torch.Tensor]]]:
+        return [{} if lora is None else lora["tensors"] for lora in loras]
+
+    blocks = tensors(getattr(b, pm.LORA_ATTR, None) for b in model.transformer_blocks)
+    refiner = tensors(b.__dict__.get(REFINER_ATTR) for b in refiner_blocks(model))
+    held = {**named_lora_tensors(blocks), **named_lora_tensors(refiner, prefix="refiner.")}
     return dict(zip(held, tensor_digests(list(held.values()))))
 
 
