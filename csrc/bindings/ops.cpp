@@ -674,6 +674,21 @@ std::vector<torch::Tensor> k31_dsa_sparse_bwd(
     torch::Tensor dy,
     double scale,
     c10::optional<torch::Tensor> gate_opt);
+std::vector<torch::Tensor> k31_lora_pack_expert_slice(
+    torch::Tensor lora_a,
+    torch::Tensor lora_b,
+    torch::Tensor expert_ids,
+    int64_t seed);
+std::vector<torch::Tensor> k31_lora_unpack_verify_expert_slice(
+    torch::Tensor packed_in,
+    torch::Tensor expected_digests,
+    torch::Tensor expert_ids,
+    torch::Tensor dst_a,
+    torch::Tensor dst_b,
+    int64_t seed);
+std::vector<torch::Tensor> k31_lora_delta_diff_stats(
+    torch::Tensor train_out,
+    torch::Tensor rollout_out);
 #endif
 
 // Deterministic standard-softmax attention (issue #147)
@@ -893,6 +908,9 @@ std::vector<torch::Tensor> dsv4_mhc_head(torch::Tensor res, torch::Tensor pmix, 
                                          double norm_eps);
 torch::Tensor dsv4_mhc_post(torch::Tensor x, torch::Tensor res, torch::Tensor post,
                             torch::Tensor comb);
+// Kimi-K3.1 AttnRes block-history commit (csrc/cuda/norm/k31_attn_res_history.cu)
+void k31_attn_res_history_commit_cuda(std::optional<torch::Tensor> hist, torch::Tensor prefix,
+                                      torch::Tensor out);
 std::vector<torch::Tensor> dsv4_mhc_post_backward(torch::Tensor dnew, torch::Tensor x,
                                                   torch::Tensor res, torch::Tensor post,
                                                   torch::Tensor comb, bool bf16_out);
@@ -1107,6 +1125,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 q-norm + RoPE (padded heads) and KV RoPE + fp8_ds_mla insert");
     m.def("dsv4_inv_rope_fp8", &dsv4_inv_rope_fp8,
           "DSv4 attention output: inverse RoPE + per-group FP8 A operands for wo_a");
+    m.def("k31_attn_res_history_commit", &k31_attn_res_history_commit_cuda,
+          "Kimi-K3.1 AttnRes block-history commit: [T,k,H] + prefix [T,H] -> [T,k+1,H] (CUDA)",
+          py::arg("hist"), py::arg("prefix"), py::arg("out"));
     m.def("dsv4_ds_mla_gather", &dsv4_ds_mla_gather,
           "DSv4: dequantize fp8_ds_mla cache entries by slot into BF16 rows");
     m.def("dsv4_save_states", &dsv4_save_states,
@@ -1663,6 +1684,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("dy"),
         py::arg("scale"),
         py::arg("gate") = py::none());
+    // Kimi-K3.1 streamed LoRA sync & ablation diff kernels (RFC #924 item 50)
+    m.def(
+        "k31_lora_pack_expert_slice",
+        &k31_lora_pack_expert_slice,
+        "Fused pack + deterministic 64-bit digest for streamed K3.1 expert LoRA slices");
+    m.def(
+        "k31_lora_unpack_verify_expert_slice",
+        &k31_lora_unpack_verify_expert_slice,
+        "Fail-closed digest verification + scatter for streamed K3.1 expert LoRA slices");
+    m.def(
+        "k31_lora_delta_diff_stats",
+        &k31_lora_delta_diff_stats,
+        "Vectorized per-row bitwise mismatch, max_abs_diff, and sum_abs_diff CUDA kernel");
 #endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
