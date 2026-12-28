@@ -19,7 +19,9 @@ and a self-contained GPU :class:`NativeHy41RolloutWorker` backed by an independe
 from __future__ import annotations
 
 import json
+import os
 import struct
+import sys
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -748,6 +750,494 @@ def run_hy41_live_sync_smoke(
     )
 
 
+def _ensure_vllm_plugin_path(plugin_root: Path) -> tuple[str, str]:
+    """Create a lightweight dist-info so vLLM loads ``register_vllm_plugin`` from checkout."""
+    repo_root = Path(__file__).resolve().parents[3]
+    dist_info = plugin_root / "rl_kernel_checkout-0.dist-info"
+    dist_info.mkdir(parents=True, exist_ok=True)
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: rl-kernel-checkout\nVersion: 0\n",
+        encoding="utf-8",
+    )
+    target = "rl_engine.integrations.engines.rollout.vllm.runtime:register_vllm_plugin"
+    (dist_info / "entry_points.txt").write_text(
+        f"[vllm.general_plugins]\nrl_kernel = {target}\n",
+        encoding="utf-8",
+    )
+    return str(repo_root), str(plugin_root)
+
+
+class VllmHy41RolloutWorker:
+    """Live vLLM rollout adapter wired directly to RFC #1408 row 25 (PR #1470).
+
+    Uses real ``vllm.LLM`` with ``RL_KERNEL_HY41_ROLLOUT=1``, ``Hy41WorkerLoRAManager``
+    (slot read-back verification), ``Hy41FlashWorkerExtension`` + ``rollout_logprobs``
+    (worker-side FP32 sampler ledger), and ``reset_prefix_cache()`` + ``cache_salt``.
+    """
+
+    def __init__(
+        self,
+        *,
+        llm: Any,
+        base_model_digest: str,
+        mode: str | RLKernelMode = RLKernelMode.OFF,
+        owns_engine: bool = True,
+    ) -> None:
+        from rl_engine.integrations.hy41_flash import rollout_logprobs
+
+        self.llm = llm
+        self.base_model_digest = str(base_model_digest)
+        self.policy, self.worker_env = propagate_rl_kernel_mode(mode)
+        self._owns_engine = bool(owns_engine)
+        layouts = list(self.llm.collective_rpc("rlk_model_layout"))
+        if not layouts:
+            raise Hy41LiveSmokeError("vLLM collective_rpc('rlk_model_layout') returned no ranks.")
+        self.model_classes = tuple(str(row[0]) for row in layouts)
+        self.ranks = tuple(range(len(layouts)))
+        self._active_artifact: PublishedAdapterArtifact | None = None
+        self._active_lora_request: Any = None
+        self.cache_invalidation_count = 0
+        rollout_logprobs.enable(self.llm)
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        *,
+        hf_model_path: str | Path,
+        base_model_digest: str,
+        plugin_work_dir: str | Path,
+        tensor_parallel_size: int = 1,
+        enable_expert_parallel: bool = False,
+        language_model_only: bool = True,
+        max_lora_rank: int = 8,
+        max_model_len: int = 1024,
+        gpu_memory_utilization: float = 0.25,
+        mode: str | RLKernelMode = RLKernelMode.OFF,
+    ) -> VllmHy41RolloutWorker:
+        """Start a real ``vllm.LLM`` engine with PR #1470's Hy4.1-flash rollout plugin."""
+        from rl_engine.integrations.hy41_flash import rollout_logprobs
+
+        repo_root, plugin_dir = _ensure_vllm_plugin_path(Path(plugin_work_dir) / "vllm_plugin")
+        os.environ["RL_KERNEL_HY41_ROLLOUT"] = "1"
+        os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+        prev_pp = os.environ.get("PYTHONPATH", "")
+        parts = [repo_root, plugin_dir] + ([prev_pp] if prev_pp else [])
+        os.environ["PYTHONPATH"] = os.pathsep.join(parts)
+        if plugin_dir not in sys.path:
+            sys.path.insert(0, plugin_dir)
+
+        from vllm import LLM
+
+        llm = LLM(
+            model=str(Path(hf_model_path).resolve()),
+            tensor_parallel_size=int(tensor_parallel_size),
+            enable_expert_parallel=bool(enable_expert_parallel),
+            skip_tokenizer_init=True,
+            language_model_only=bool(language_model_only),
+            dtype="bfloat16",
+            enable_lora=True,
+            max_lora_rank=int(max_lora_rank),
+            max_loras=2,
+            max_cpu_loras=4,
+            max_model_len=int(max_model_len),
+            max_num_seqs=8,
+            enable_prefix_caching=True,
+            gpu_memory_utilization=float(gpu_memory_utilization),
+            enforce_eager=True,
+            worker_extension_cls=rollout_logprobs.WORKER_EXTENSION,
+        )
+        return cls(
+            llm=llm,
+            base_model_digest=base_model_digest,
+            mode=mode,
+            owns_engine=True,
+        )
+
+    def shutdown(self) -> None:
+        if self._owns_engine and self.llm is not None:
+            self.llm.llm_engine.engine_core.shutdown()
+            self.llm = None
+
+    def apply_adapter_and_invalidate(self, artifact: PublishedAdapterArtifact) -> list[RankAck]:
+        """Load versioned unmerged PEFT LoRA into vLLM, reset prefix cache, emit per-rank ACKs."""
+        from vllm.lora.request import LoRARequest
+
+        computed_digest = compute_adapter_digest(artifact.adapter_dir)
+        if computed_digest != artifact.adapter_digest:
+            raise PublishBarrierError(
+                f"vLLM rollout digest verification failed on disk: "
+                f"{computed_digest[:12]} != {artifact.adapter_digest[:12]}."
+            )
+
+        lora_req = LoRARequest(
+            lora_name=f"{artifact.adapter_name}_v{artifact.adapter_version}",
+            lora_int_id=int(artifact.adapter_version) + 1,
+            lora_path=artifact.adapter_dir,
+        )
+        # Triggers PR #1470 Hy41WorkerLoRAManager check_adapter + GPU slot read-back.
+        self.llm.llm_engine.add_lora(lora_req)
+        self.llm.reset_prefix_cache()
+        self.cache_invalidation_count += 1
+        self._active_artifact = artifact
+        self._active_lora_request = lora_req
+
+        return [
+            RankAck(
+                rank=r,
+                adapter_version=artifact.adapter_version,
+                adapter_digest=computed_digest,
+                base_model_digest=self.base_model_digest,
+                cache_invalidated=True,
+                cache_salt=artifact.cache_salt,
+                unmerged=True,
+            )
+            for r in self.ranks
+        ]
+
+    def sample_batch(
+        self,
+        prompts: Sequence[Sequence[int]],
+        *,
+        max_new_tokens: int,
+        coordinator: AdapterPublishCoordinator,
+        expected_version: int,
+        temperature: float = 1.0,
+        seed: int = 7,
+        auditor: Hy41ModeAuditor | None = None,
+    ) -> tuple[list[list[int]], list[RolloutSampleRecord], dict[str, WorkerLedgerEntry]]:
+        """Sample responses from real vLLM after passing the ACK & prefix-cache barrier."""
+        from vllm import SamplingParams
+
+        from rl_engine.integrations.hy41_flash import rollout_logprobs
+
+        if self._active_artifact is None or self._active_lora_request is None:
+            raise PublishBarrierError("vLLM rollout worker has no active adapter loaded.")
+        receipt = coordinator.assert_ready_for_sampling(
+            expected_version=expected_version,
+            cache_salt=self._active_artifact.cache_salt,
+        )
+        art = receipt.artifact
+        if auditor is not None:
+            auditor.record_dispatch(
+                "rollout",
+                "vllm_hy41_flash_decode",
+                requested_backend="vllm_native",
+                executed_backend="vllm_native",
+                is_fallback=False,
+                used_rl_kernel=False,
+            )
+
+        vllm_prompts = [
+            {"prompt_token_ids": [int(t) for t in p], "cache_salt": art.cache_salt} for p in prompts
+        ]
+        params = SamplingParams(
+            max_tokens=int(max_new_tokens),
+            temperature=float(temperature),
+            seed=int(seed),
+            logprobs=0,
+            ignore_eos=True,
+        )
+        outputs = self.llm.generate(
+            vllm_prompts,
+            params,
+            lora_request=self._active_lora_request,
+            use_tqdm=False,
+        )
+        # Collect & verify against vLLM worker's sampler-side FP32 LogprobLedger (PR #1470).
+        raw_records = rollout_logprobs.collect(self.llm, outputs, drop=True)
+        responses: list[list[int]] = []
+        records: list[RolloutSampleRecord] = []
+        ledger_out: dict[str, WorkerLedgerEntry] = {}
+        for prompt, rec in zip(prompts, raw_records, strict=True):
+            tok_tuple = tuple(int(t) for t in rec.token_ids)
+            entry = WorkerLedgerEntry(
+                capture_id=rec.capture_id,
+                token_ids=tok_tuple,
+                logprobs_bytes=rec.logprobs,
+                adapter_version=art.adapter_version,
+                adapter_digest=art.adapter_digest,
+            )
+            ledger_out[rec.request_id] = entry
+            responses.append(list(tok_tuple))
+            records.append(
+                RolloutSampleRecord(
+                    request_id=rec.request_id,
+                    prompt_ids=tuple(int(t) for t in prompt),
+                    token_ids=tok_tuple,
+                    logprobs_bytes=rec.logprobs,
+                    adapter_version=art.adapter_version,
+                    adapter_digest=art.adapter_digest,
+                    capture_id=rec.capture_id,
+                )
+            )
+        return responses, records, ledger_out
+
+    def score_trajectories(
+        self,
+        prompts: Sequence[Sequence[int]],
+        responses: Sequence[Sequence[int]],
+        *,
+        coordinator: AdapterPublishCoordinator,
+        expected_version: int,
+    ) -> list[list[float]]:
+        """Score fixed responses under the active vLLM adapter via ``prompt_logprobs=0``."""
+        from vllm import SamplingParams
+
+        if self._active_artifact is None or self._active_lora_request is None:
+            raise PublishBarrierError("vLLM rollout worker has no active adapter loaded.")
+        receipt = coordinator.assert_ready_for_sampling(
+            expected_version=expected_version,
+            cache_salt=self._active_artifact.cache_salt,
+        )
+        art = receipt.artifact
+        params = SamplingParams(max_tokens=1, temperature=0.0, prompt_logprobs=0)
+        scored_rows: list[list[float]] = []
+        for prompt, resp in zip(prompts, responses, strict=True):
+            full_ids = [int(t) for t in prompt] + [int(t) for t in resp]
+            out = self.llm.generate(
+                {"prompt_token_ids": full_ids, "cache_salt": art.cache_salt},
+                params,
+                lora_request=self._active_lora_request,
+                use_tqdm=False,
+            )[0]
+            p_len = len(prompt)
+            resp_lps = [
+                float(step[tok].logprob)
+                for tok, step in zip(resp, out.prompt_logprobs[p_len:], strict=True)
+            ]
+            scored_rows.append(resp_lps)
+        return scored_rows
+
+
+def run_hy41_vllm_live_sync_smoke(
+    *,
+    hf_model_path: str | Path,
+    work_dir: str | Path,
+    lora_targets: Sequence[str],
+    prompts: Sequence[Sequence[int]],
+    rewards: Sequence[float],
+    n_routed_experts: int,
+    layout: str = "F4-vLLM",
+    lora_rank: int = 4,
+    lora_alpha: float = 8.0,
+    lr: float = 2e-2,
+    max_new_tokens: int = 5,
+    tensor_parallel_size: int = 1,
+    enable_expert_parallel: bool = False,
+    language_model_only: bool = True,
+    max_model_len: int = 1024,
+    gpu_memory_utilization: float = 0.25,
+    dtype: str = "bfloat16",
+    mode: str | RLKernelMode = RLKernelMode.OFF,
+) -> LiveSmokeReport:
+    """Execute full ``v0 -> GRPO step -> publish v1 -> fresh v1 rollout`` with REAL vLLM."""
+    from verl.workers.utils.padding import no_padding_2_padding
+
+    from rl_engine.integrations.hy41_flash.grpo_step_runner import (
+        GrpoLossConfig,
+        build_verl_grpo_batch,
+        run_hy41_grpo_step,
+    )
+    from rl_engine.integrations.hy41_flash.lora_freeze_and_export import (
+        compute_base_model_digest,
+        export_unmerged_lora_adapter,
+    )
+    from rl_engine.integrations.hy41_flash.verl_mlite_actor import (
+        Hy41VerlMliteActorConfig,
+        build_verl_mlite_actor_engine,
+    )
+
+    work_root = Path(work_dir)
+    work_root.mkdir(parents=True, exist_ok=True)
+    auditor = Hy41ModeAuditor(mode)
+    _, actor_env = propagate_rl_kernel_mode(auditor.mode)
+
+    actor_cfg = Hy41VerlMliteActorConfig(
+        hf_model_path=str(hf_model_path),
+        lora_targets=tuple(lora_targets),
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        lr=lr,
+        weight_decay=0.0,
+        clip_grad=1.0,
+        total_training_steps=4,
+        dtype=dtype,
+        n_routed_experts=n_routed_experts,
+    )
+    actor_engine = build_verl_mlite_actor_engine(actor_cfg, initialize=True)
+    base_digest = compute_base_model_digest(actor_engine.module)
+    cfg_fp = actor_engine.handle._extras["model_cfg"].config_fingerprint()
+
+    worker = VllmHy41RolloutWorker.from_checkpoint(
+        hf_model_path=hf_model_path,
+        base_model_digest=base_digest,
+        plugin_work_dir=work_root,
+        tensor_parallel_size=tensor_parallel_size,
+        enable_expert_parallel=enable_expert_parallel,
+        language_model_only=language_model_only,
+        max_lora_rank=max(8, int(lora_rank)),
+        max_model_len=max_model_len,
+        gpu_memory_utilization=gpu_memory_utilization,
+        mode=auditor.mode,
+    )
+    try:
+        verify_cross_component_mode_propagation(actor_env, worker.worker_env)
+        coordinator = AdapterPublishCoordinator(
+            expected_ranks=worker.ranks,
+            base_model_digest=base_digest,
+        )
+
+        # 1. Export & publish v0 unmerged adapter -> vLLM loads & verifies GPU LoRA slots -> ACK.
+        v0_dir = work_root / "adapter_v0"
+        v0_manifest = export_unmerged_lora_adapter(
+            actor_engine.module,
+            v0_dir,
+            adapter_version=0,
+            lora_rank=lora_rank,
+            lora_alpha=lora_alpha,
+            base_model_digest=base_digest,
+            config_fingerprint=cfg_fp,
+            global_step=0,
+            n_routed_experts=n_routed_experts,
+        )
+        v0_receipt = coordinator.publish_and_apply_to_workers(
+            [worker], v0_dir, adapter_version=0, step=0
+        )
+
+        # 2. Sample v0 rollouts from real vLLM & verify worker-side FP32 sampler ledger.
+        v0_responses, v0_records, v0_ledger = worker.sample_batch(
+            prompts,
+            max_new_tokens=max_new_tokens,
+            coordinator=coordinator,
+            expected_version=0,
+            temperature=1.0,
+            seed=7,
+            auditor=auditor,
+        )
+
+        # 3. Run real verl + MegatronLiteEngine GRPO step on vLLM's v0 rollouts -> export v1.
+        auditor.record_dispatch(
+            "actor",
+            "hy41_verl_mlite_grpo_step",
+            requested_backend="native_eager",
+            executed_backend="native_eager",
+            is_fallback=False,
+            used_rl_kernel=False,
+        )
+        batch_v0 = build_verl_grpo_batch(prompts, v0_responses, rewards, temperature=1.0)
+        v1_dir = work_root / "adapter_v1"
+        step_res = run_hy41_grpo_step(
+            actor_engine,
+            batch_v0,
+            step=1,
+            adapter_export_dir=v1_dir,
+            adapter_version=1,
+            base_model_digest=base_digest,
+            config_fingerprint=cfg_fp,
+            lora_rank=lora_rank,
+            lora_alpha=lora_alpha,
+            n_routed_experts=n_routed_experts,
+            loss_cfg=GrpoLossConfig(clip_ratio=0.2),
+            expected_lora_targets=lora_targets,
+        )
+        assert step_res.adapter_manifest is not None
+
+        v0_drift = build_three_view_drift_report(
+            adapter_version=0,
+            adapter_digest=v0_manifest.adapter_digest,
+            rollout_records=v0_records,
+            rollout_ledger=v0_ledger,
+            old_policy_log_probs=step_res.old_log_probs,
+            grad_actor_log_probs=step_res.actor_log_probs,
+            response_mask=step_res.response_mask,
+            old_policy_capture_id=step_res.old_policy_capture_id,
+            grad_actor_capture_id=step_res.grad_actor_capture_id,
+        )
+
+        # 4. Publish v1 adapter -> real vLLM loads v1, resets prefix cache, emits ACK barrier.
+        v1_receipt = coordinator.publish_and_apply_to_workers(
+            [worker], v1_dir, adapter_version=1, step=1
+        )
+
+        # 5. Fresh v1 rollout on real vLLM + measure v0->v1 logprob shift on v0 trajectories.
+        v1_responses, v1_records, v1_ledger = worker.sample_batch(
+            prompts,
+            max_new_tokens=max_new_tokens,
+            coordinator=coordinator,
+            expected_version=1,
+            temperature=1.0,
+            seed=11,
+            auditor=auditor,
+        )
+        v1_on_v0_lps = worker.score_trajectories(
+            prompts, v0_responses, coordinator=coordinator, expected_version=1
+        )
+        v0_lp_vec = torch.tensor([v for r in v0_records for v in r.values()], dtype=torch.float32)
+        v1_on_v0_vec = torch.tensor([v for row in v1_on_v0_lps for v in row], dtype=torch.float32)
+        v0_vs_v1_shift = float((v1_on_v0_vec - v0_lp_vec).abs().max().item())
+        if v0_vs_v1_shift <= 0.0:
+            raise Hy41LiveSmokeError(
+                "Real vLLM v1 rollout produced zero log-prob shift relative to v0."
+            )
+
+        # 6. Compute v1 actor old-policy & grad-actor views on vLLM's fresh v1 trajectories.
+        batch_v1 = build_verl_grpo_batch(prompts, v1_responses, rewards, temperature=1.0)
+        with actor_engine.eval_mode():
+            v1_old_out = actor_engine.forward_backward_batch(
+                batch_v1, loss_function=None, forward_only=True
+            )
+        v1_old_lp = (
+            no_padding_2_padding(v1_old_out["model_output"]["log_probs"], batch_v1).detach().float()
+        )
+        v1_grad_captured: list[torch.Tensor] = []
+
+        def _capture_grad_actor(
+            model_output: dict[str, torch.Tensor], data: Any, dp_group: Any = None
+        ):
+            del dp_group
+            lp = no_padding_2_padding(model_output["log_probs"], data)
+            v1_grad_captured.append(lp.detach().float().clone())
+            return (lp * 0.0).sum(), {}
+
+        with actor_engine.train_mode():
+            actor_engine.optimizer_zero_grad()
+            actor_engine.forward_backward_batch(
+                batch_v1, loss_function=_capture_grad_actor, forward_only=False
+            )
+            actor_engine.optimizer_zero_grad()
+
+        v1_drift = build_three_view_drift_report(
+            adapter_version=1,
+            adapter_digest=step_res.adapter_manifest.adapter_digest,
+            rollout_records=v1_records,
+            rollout_ledger=v1_ledger,
+            old_policy_log_probs=v1_old_lp,
+            grad_actor_log_probs=v1_grad_captured[0],
+            response_mask=batch_v1["padded_response_mask"],
+            old_policy_capture_id=f"old_policy:v1:{uuid.uuid4().hex[:10]}",
+            grad_actor_capture_id=f"grad_actor:v1:{uuid.uuid4().hex[:10]}",
+        )
+
+        return LiveSmokeReport(
+            contract=CONTRACT,
+            layout=layout,
+            v0_adapter_digest=v0_manifest.adapter_digest,
+            v1_adapter_digest=step_res.adapter_manifest.adapter_digest,
+            v0_ack_ranks=tuple(a.rank for a in v0_receipt.acks),
+            v1_ack_ranks=tuple(a.rank for a in v1_receipt.acks),
+            v1_invalidated_digests=v1_receipt.invalidated_digests,
+            grpo_loss=step_res.loss,
+            grpo_grad_norm=step_res.grad_norm,
+            lora_max_abs_delta=step_res.lora_max_abs_delta,
+            v0_drift=v0_drift,
+            v1_drift=v1_drift,
+            v0_vs_v1_rollout_logprob_shift=v0_vs_v1_shift,
+            mode_audit=auditor.summary(),
+        )
+    finally:
+        worker.shutdown()
+
+
 __all__ = [
     "CONTRACT",
     "Hy41LiveSmokeError",
@@ -756,10 +1246,12 @@ __all__ = [
     "NativeHy41RolloutWorker",
     "RolloutSampleRecord",
     "ThreeViewDriftReport",
+    "VllmHy41RolloutWorker",
     "WorkerLedgerEntry",
     "build_three_view_drift_report",
     "compute_pairwise_drift",
     "pack_fp32_logprobs",
     "run_hy41_live_sync_smoke",
+    "run_hy41_vllm_live_sync_smoke",
     "verify_rollout_source",
 ]

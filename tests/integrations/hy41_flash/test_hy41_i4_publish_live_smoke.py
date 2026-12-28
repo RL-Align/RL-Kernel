@@ -28,6 +28,7 @@ from rl_engine.integrations.hy41_flash.live_sync_smoke import (
     build_three_view_drift_report,
     pack_fp32_logprobs,
     run_hy41_live_sync_smoke,
+    run_hy41_vllm_live_sync_smoke,
     verify_rollout_source,
 )
 from rl_engine.integrations.hy41_flash.mode_audit import (
@@ -54,6 +55,26 @@ def _full_stack_available() -> bool:
             lora_freeze_and_export,
             mlite_registry,
             verl_mlite_actor,
+        )
+
+        return True
+    except Exception:
+        return False
+
+
+def _vllm_hy41_stack_available() -> bool:
+    if not _full_stack_available():
+        return False
+    try:
+        import vllm  # noqa: F401
+        import vllm.models.hy_v4_flash  # noqa: F401
+
+        from rl_engine.integrations.hy41_flash import (  # noqa: F401
+            prefix_cache,
+            rollout_logprobs,
+            vllm_lora,
+            vllm_model,
+            vllm_worker,
         )
 
         return True
@@ -523,6 +544,240 @@ def test_hy41_i4_live_sync_smoke_v0_to_v1_three_view_drift_gpu(tmp_path: Path, l
         # JSON serializable drift report check.
         serialized = json.dumps(report.to_dict(), indent=2)
         assert '"v0_drift"' in serialized and '"v1_drift"' in serialized
+    finally:
+        unregister_hy41_mlite_model()
+        if started_pg and dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _write_vllm_compatible_f4_vl_checkpoint(root: Path) -> dict[str, Any]:
+    """Write an F4 VL checkpoint with vLLM hy_v4_flash kernel-compatible head/KV dims."""
+    from safetensors.torch import save_file
+
+    from rl_engine.integrations.hy41_flash.mlite_config import Hy41FlashConfig
+    from rl_engine.integrations.hy41_flash.mlite_model import Hy41FlashModel
+
+    text_cfg = {
+        "model_type": "hy_v4_flash",
+        "dtype": "bfloat16",
+        "vocab_size": 4096,
+        "hidden_size": 512,
+        "intermediate_size": 1024,
+        "moe_intermediate_size": 256,
+        "routed_expert_hidden_size": 256,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "swa_num_attention_heads": 8,
+        "q_lora_rank": 256,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 192,
+        "qk_rope_head_dim": 64,
+        "qk_head_dim": 256,
+        "head_dim": 64,
+        "v_head_dim": 256,
+        "swa_qk_nope_head_dim": 192,
+        "swa_qk_rope_head_dim": 64,
+        "swa_qk_head_dim": 256,
+        "swa_v_head_dim": 256,
+        "layer_types": ["deepseek_sparse_attention"] * 2 + ["sliding_attention"] * 2,
+        "mlp_layer_types": ["dense"] + ["sparse"] * 3,
+        "first_k_dense_replace": 1,
+        "n_routed_experts": 32,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 4,
+        "n_group": 1,
+        "topk_group": 1,
+        "routed_scaling_factor": 3.998,
+        "norm_topk_prob": True,
+        "swiglu_limit": 10.0,
+        "sliding_window": 512,
+        "window_size": [511, 0],
+        "index_topk": 2048,
+        "index_head_dim": 128,
+        "index_n_heads": 16,
+        "use_compressed_indexer": True,
+        "compressed_indexer_compress_ratio": 4,
+        "compressed_indexer_num_attention_heads": 16,
+        "compressed_indexer_head_dim": 128,
+        "compressed_indexer_group_topk": 512,
+        "compressed_indexer_candidate_topk": 2048,
+        "compressed_indexer_key_pooling": "gated",
+        "compressed_indexer_reuse_fine_indexer": False,
+        "compressed_indexer_skip_fine_select": True,
+        "enable_ihc": True,
+        "hc_mult": 4,
+        "hc_magnitude": 2.0,
+        "hc_eps": 1e-6,
+        "gated_mla": True,
+        "gating_type": "elementwise",
+        "learnable_sink": True,
+        "sandwich_norm": True,
+        "enable_lm_head_fp32": True,
+        "engram_layer_ids": [2],
+        "engram_max_ngram_size": 3,
+        "engram_n_embed_per_ngram": 128,
+        "engram_n_head_per_ngram": 8,
+        "engram_layer_head_vocab_sizes": {"2": [list(_PRIMES[:8]), list(_PRIMES[8:])]},
+        "engram_pad_id": 4002,
+        "engram_seed": 0,
+        "engram_fp8_embedding": False,
+        "engram_lookup_table_size": 4096,
+        "num_nextn_predict_layers": 0,
+        "max_position_embeddings": 8192,
+        "rms_norm_eps": 1e-5,
+        "hidden_act": "silu",
+        "tie_word_embeddings": False,
+        "bos_token_id": 4000,
+        "pad_token_id": 4002,
+        "eos_token_id": 4025,
+        "rope_parameters": {
+            "deepseek_sparse_attention": {
+                "rope_type": "default",
+                "rope_theta": 10_000_000,
+                "mrope_section": [12, 10, 10],
+                "mrope_interleaved": True,
+            },
+            "sliding_attention": {
+                "rope_type": "default",
+                "rope_theta": 10_000,
+                "mrope_section": [12, 10, 10],
+                "mrope_interleaved": True,
+            },
+        },
+    }
+    raw_cfg = {
+        "model_type": "hy_v4_flash",
+        "dtype": "bfloat16",
+        "architectures": ["HYV4FlashForConditionalGeneration"],
+        "text_config": text_cfg,
+        "vision_config": {
+            "model_type": "hy_v4_flash",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_channels": 3,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "out_hidden_size": 512,
+            "text_hidden_size": 512,
+            "hidden_act": "gelu",
+            "rms_norm_eps": 1e-5,
+        },
+        "image_start_token_id": 4018,
+        "image_end_token_id": 4019,
+        "image_token_id": 4020,
+        "image_newline_token_id": 4021,
+        "video_start_token_id": 4022,
+        "video_end_token_id": 4023,
+        "video_token_id": 4024,
+        "tie_word_embeddings": False,
+    }
+    cfg = Hy41FlashConfig.from_hf_dict(raw_cfg)
+    model = Hy41FlashModel(cfg)
+    fp32_markers = (
+        "hc_attn_layer.",
+        "hc_mlp_layer.",
+        "hc_head.",
+        "learnable_sink_param",
+        "key_value_projection",
+        "key_gate_projection",
+        "intra_group_ape",
+        ".mlp.gate.",
+    )
+    weights: dict[str, torch.Tensor] = {}
+    for name, tensor in model.state_dict().items():
+        if tensor.dtype == torch.int32:
+            weights[name] = torch.arange(tensor.numel(), dtype=torch.int32).reshape_as(tensor)
+            continue
+        h = hashlib.sha256(f"i4-vllm:{name}".encode()).digest()
+        gen = torch.Generator().manual_seed(int.from_bytes(h[:8], "little") >> 1)
+        if name.endswith("weight") and "norm" in name:
+            val = torch.ones(tensor.shape, dtype=torch.float32)
+        elif name.endswith("hc_scale") or name.endswith("hc_head_scale"):
+            val = torch.ones(tensor.shape, dtype=torch.float32)
+        else:
+            scale = 0.02 if tensor.ndim >= 2 else 0.05
+            val = torch.randn(tensor.shape, generator=gen, dtype=torch.float32) * scale
+        target_dtype = torch.float32 if any(m in name for m in fp32_markers) else torch.bfloat16
+        weights[name] = val.to(target_dtype).contiguous()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "config.json").write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
+    save_file(weights, str(root / "model.safetensors"), metadata={"format": "pt"})
+    return raw_cfg
+
+
+@pytest.mark.skipif(
+    not (_vllm_hy41_stack_available() and torch.cuda.is_available()),
+    reason="requires real vLLM (hy_v4_flash), PR #1470 (row 25), I1/I2 (rows 23/24), and CUDA GPU",
+)
+def test_hy41_i4_real_vllm_verl_mlite_live_sync_smoke_gpu(tmp_path: Path):
+    """Run REAL vLLM + PR #1470 + verl + MegatronLiteEngine v0->GRPO->v1 live smoke on GPU."""
+    import torch.distributed as dist
+
+    from rl_engine.integrations.hy41_flash.lora_freeze_and_export import (
+        build_expert_layer_lora_targets,
+    )
+    from rl_engine.integrations.hy41_flash.mlite_registry import unregister_hy41_mlite_model
+
+    ckpt_dir = tmp_path / "ckpt_f4_vllm_vl"
+    raw_cfg = _write_vllm_compatible_f4_vl_checkpoint(ckpt_dir)
+    n_experts = int(raw_cfg["text_config"]["n_routed_experts"])
+
+    started_pg = False
+    try:
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="nccl",
+                init_method=f"tcp://127.0.0.1:{_free_port()}",
+                world_size=1,
+                rank=0,
+            )
+            started_pg = True
+
+        lora_targets = (
+            "model.layers.0.self_attn.q_a_proj",
+            "model.layers.0.self_attn.linear_gate",
+            "model.layers.1.mlp.routed_expert_down_proj",
+            "model.layers.1.mlp.routed_expert_up_proj",
+        ) + build_expert_layer_lora_targets(1, n_routed_experts=n_experts)
+
+        report = run_hy41_vllm_live_sync_smoke(
+            hf_model_path=ckpt_dir,
+            work_dir=tmp_path / "vllm_live_run",
+            lora_targets=lora_targets,
+            prompts=[[7, 19, 31, 43, 59], [11, 23, 37, 53, 67, 79]],
+            rewards=[1.0, 0.0],
+            n_routed_experts=n_experts,
+            layout="F4-vLLM-VL",
+            lora_rank=4,
+            lora_alpha=8.0,
+            lr=2e-2,
+            max_new_tokens=5,
+            tensor_parallel_size=1,
+            language_model_only=True,
+            max_model_len=1024,
+            gpu_memory_utilization=0.25,
+            dtype="bfloat16",
+            mode=RLKernelMode.OFF,
+        )
+        assert report.v0_adapter_digest != report.v1_adapter_digest
+        assert report.v0_ack_ranks == (0,)
+        assert report.v1_ack_ranks == (0,)
+        assert report.v0_adapter_digest in report.v1_invalidated_digests
+        assert report.lora_max_abs_delta > 0.0
+        assert report.v0_vs_v1_rollout_logprob_shift > 0.0
+        # Real native vLLM (BF16) vs native mLite (BF16) three-view drift report.
+        assert report.v0_drift.rollout_vs_old_policy.num_tokens == 10
+        assert report.v0_drift.rollout_vs_old_policy.max_abs_diff < 0.5
+        assert report.v0_drift.old_policy_vs_grad_actor.max_abs_diff < 1e-4
+        assert report.v1_drift.rollout_vs_old_policy.num_tokens == 10
+        assert report.v1_drift.rollout_vs_old_policy.max_abs_diff < 0.5
+        assert report.v1_drift.old_policy_vs_grad_actor.max_abs_diff < 1e-4
+        assert report.mode_audit["mode"] == "off"
+        assert report.mode_audit["fallback_count"] == 0
+        assert set(report.mode_audit["components_observed"]) == {"actor", "rollout"}
     finally:
         unregister_hy41_mlite_model()
         if started_pg and dist.is_initialized():

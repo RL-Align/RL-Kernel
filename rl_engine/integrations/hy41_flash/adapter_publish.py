@@ -419,8 +419,12 @@ class AdapterPublishCoordinator:
         )
         receipt: PublishReceipt | None = None
         for worker in workers:
-            ack = worker.apply_adapter_and_invalidate(artifact)
-            receipt = self.acknowledge_rank(ack)
+            acks = worker.apply_adapter_and_invalidate(artifact)
+            if isinstance(acks, RankAck):
+                receipt = self.acknowledge_rank(acks)
+            else:
+                for ack in acks:
+                    receipt = self.acknowledge_rank(ack)
         if receipt is None:
             raise PublishBarrierError(
                 f"Publish barrier incomplete for v{adapter_version}: missing ACK from "
