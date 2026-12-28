@@ -19,7 +19,11 @@ class _FanOut(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grads):
-        return reduce_rows_fp32(torch.stack(grads)).to(grads[0].dtype), None
+        if torch.is_grad_enabled():  # create_graph: the compiled reduction has no autograd
+            total = sum(grad.float() for grad in grads)  # from 0: the same left fold
+        else:
+            total = reduce_rows_fp32(torch.stack(grads))
+        return total.to(grads[0].dtype), None
 
 
 def fan_out(value: torch.Tensor, count: int) -> tuple[torch.Tensor, ...]:

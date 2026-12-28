@@ -10,6 +10,7 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+from rl_engine.ops.autograd import shared_fan_out
 from rl_engine.ops.autograd.shared_fan_out import fan_out
 
 BF16, FP32, FP64 = torch.bfloat16, torch.float32, torch.float64
@@ -96,6 +97,9 @@ def test_order(device, case):
             actual = gradient(ordered, grads, order, reentrant)
             assert actual.dtype == BF16
             assert torch.equal(actual, in_order.to(BF16)), (name, reentrant)
+    leaf = draw(3, *SHAPE).to(device).requires_grad_()
+    (graph,) = torch.autograd.grad(ordered(leaf), leaf, tuple(grads), create_graph=True)
+    assert torch.equal(graph, actual)
     assert ratio(actual, exact) <= 1
     print(f"{device} {case}: fan_out x {ratio(actual, exact):.3f} of the tier")
 
@@ -126,9 +130,12 @@ def test_left_fold(device, dtype):
         grads[1] = 2.0**-8
     grads = grads.to(device)
     value = draw(3, *SHAPE, dtype=dtype).to(device).requires_grad_()
-    (actual,) = torch.autograd.grad(fan_out(value, BLOCKS), value, tuple(grads))
-    assert actual.dtype == dtype
-    assert torch.equal(actual, fold(grads, range(BLOCKS)).to(dtype))
+    for create_graph in (False, True):
+        (actual,) = torch.autograd.grad(
+            ordered(value), value, tuple(grads), create_graph=create_graph
+        )
+        assert actual.dtype == dtype
+        assert torch.equal(actual, fold(grads, range(BLOCKS)).to(dtype)), create_graph
     wrong = {
         "backwards": fold(grads, range(BLOCKS)[::-1]),
         "sum": grads.float().sum(0),
@@ -136,6 +143,23 @@ def test_left_fold(device, dtype):
     }
     for name, value in wrong.items():
         assert not torch.equal(actual, value.to(dtype)), name
+
+
+def test_second_derivative(device, monkeypatch):
+    """Right although the compiled reduction, stood in for here, returns a sum without a graph."""
+    reduce = shared_fan_out.reduce_rows_fp32
+    monkeypatch.setattr(shared_fan_out, "reduce_rows_fp32", lambda rows: reduce(rows).detach())
+    value = draw(3, *SHAPE, dtype=FP32).to(device).requires_grad_()
+
+    def first(**kwargs):
+        # The last term keeps a graph alive, so that a missing one raises no error.
+        cubes = [(i + 1) * part.pow(3).sum() for i, part in enumerate(fan_out(value, 3))]
+        return torch.autograd.grad(sum(cubes) + value.pow(2).sum(), value, **kwargs)[0]
+
+    grad = first(create_graph=True)
+    assert torch.equal(grad, first())
+    (actual,) = torch.autograd.grad(grad.sum(), value)
+    torch.testing.assert_close(actual, 36 * value.detach() + 2)
 
 
 def test_values_and_partial_use(device):
