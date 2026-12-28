@@ -111,6 +111,38 @@ and LSE at TP=2. The report separately records an existing chunk-invariance fail
 in the WS2 PyTorch reference provider; same-batch training/rollout agreement does
 not establish invariance under a change of chunking.
 
+## Sequence-parallel (SP/CP) wrapper
+
+`SPLogpOp` (`rl_engine/reference/logprob/sp.py`) adapts any fused logp backend to
+long-sequence token sharding without changing its kernel, dtype or backend selection:
+
+```python
+from rl_engine.reference.logprob import SPLogpOp
+
+wrapper = SPLogpOp(
+    op,  # any fused logp backend instance
+    sp_group=cp_group,
+    token_shard_bounds=((0, s0), (s0, S)),  # half-open per-rank token ranges
+    seq_dim=-2,
+)
+logp = wrapper(local_logits, local_ids)  # [B, local_S, V], [B, local_S] -> [B, local_S]
+```
+
+- The wrapper returns the local shard only (`[..., local_S]`); it launches no
+  collective and preserves the leading shape for
+  `sp_masked_mean(..., token_shard_bounds=..., seq_dim=1)`, which gathers shards
+  in rank order and keeps only the local shard connected to autograd.
+- Multi-rank use requires `token_shard_bounds` (rank-indexed contiguous
+  half-open ranges); the local sequence length is checked against the declared
+  range. `sp_group=None` is a transparent passthrough.
+- Numerical contract (issue #110): for a given backend, local-shard results and
+  their autograd gradients must match the corresponding rows of the single-GPU
+  result bitwise. Parameters shared across SP ranks must be SUM-reduced by the
+  engine, matching the #1253 convention.
+- No loss-mask / `ignore_index` handling is added; padded rows remain the loss
+  side's responsibility. Cross-rank error propagation follows
+  `_propagate_sp_error` at the caller.
+
 ## Tests
 
 ```bash
@@ -118,6 +150,7 @@ python -m pytest tests/ops/logprob/test_logp.py -q
 python -m pytest tests/backends/cuda/test_fused_logp_chunked_backward.py -q
 python -m pytest tests/benchmarks/test_fused_logp_provider_evidence.py -q
 python -m pytest tests/ops/test_op_accuracy.py -q
+python -m pytest tests/distributed/cp/test_sp_logp.py -q
 ```
 
 `tests/ops/logprob/test_logp.py` covers the PyTorch reference contract, dtype behavior,
@@ -126,11 +159,16 @@ operator accuracy tests continue to validate native/CUDA fused API compatibility
 `tests/backends/cuda/test_fused_logp_chunked_backward.py` covers the fused backward,
 bounded fallback workspace, invalid targets, batch invariance, multi-GPU device/stream
 handling, `INT_MAX` loop arithmetic, and ROCm fallback dispatch.
+`tests/distributed/cp/test_sp_logp.py` covers `SPLogpOp` shard validation (CPU plus
+2-rank gloo) and, on GPU hosts with NCCL, SP=2/SP=4 forward + backward bitwise
+equivalence against the single-GPU result, the shared-weight gradient SUM contract,
+and the end-to-end `sp_masked_mean` loss.
 
 ## Implementation Files
 
 - `rl_engine/runtime/registry.py`
 - `rl_engine/reference/logprob/logp.py` — PyTorch native reference
+- `rl_engine/reference/logprob/sp.py` — SP/CP wrapper for fused logp backends (issue #110)
 - `rl_engine/backends/cuda/logprob/logp.py` — CUDA fused LogP (SM90 + generic)
 - `rl_engine/backends/ascend/logprob/logp.py` — Ascend deterministic op
 - `csrc/bindings/ops.cpp`
