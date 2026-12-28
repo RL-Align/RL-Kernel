@@ -194,14 +194,10 @@ class H3OmniWorkerExtension:
                     return
                 # a failed copy or save must not stop rank 0 between two requests' collectives
                 try:
-                    cpu = {
-                        k: (v.detach().cpu() if isinstance(v, torch.Tensor) else v)
-                        for k, v in inputs.items()
-                    }
                     torch.save(
                         {
                             "omni_kwargs": _to_cpu(kwargs),
-                            "inputs": cpu,
+                            "inputs": _to_cpu(inputs),
                             "video": outputs[0].detach().cpu(),
                             "audio": outputs[1].detach().cpu(),
                         },
