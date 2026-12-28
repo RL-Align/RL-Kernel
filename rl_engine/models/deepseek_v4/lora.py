@@ -49,7 +49,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import Tensor
@@ -156,28 +156,35 @@ def _padded(ad: LoraAdapter) -> tuple[Tensor, Tensor]:
     return _padded_a(ad), _padded_b(ad)
 
 
-def prepare_rollout_adapters(adapters) -> None:
-    """Replace only rollout-owned slots before capture, including the test adapter path."""
+def prepare_rollout_adapters(
+    adapters: list[tuple[dict, MoeLora | None]],
+) -> list[tuple[dict, MoeLora | None]]:
+    """Build rollout-owned containers without replacing the caller's adapter slots.
+
+    Aligned and already reserved adapters keep their storage. Only unaligned
+    adapters need new padded buffers before capture.
+    """
     join_a = _fused_epilogue_enabled()
+    prepared = []
     for attention, moe in adapters:
-        for name, ad in attention.items():
-            if ad is not None:
-                attention[name] = reserve_padded(ad)
+        slots = {
+            name: reserve_padded(ad) if ad is not None else None for name, ad in attention.items()
+        }
         # Keep disjoint 64-row padded views for the unfused reference and IPC updates.
         # Joining the output columns changes neither the K dimension nor its traversal.
-        a0, a1 = attention.get("wq_a"), attention.get("wkv")
+        a0, a1 = slots.get("wq_a"), slots.get("wkv")
         if (
             join_a
             and isinstance(a0, _RolloutAdapter)
             and isinstance(a1, _RolloutAdapter)
-            and a0 is not a1
+            # Never rebind storage that a caller may already have captured.
+            and a0 is not attention["wq_a"]
+            and a1 is not attention["wkv"]
             and a0.rank == a1.rank == 16
             and a0.in_features == a1.in_features
             and a0.a.is_cuda
             and a0.a.device == a1.a.device
             and torch.cuda.get_device_capability(a0.a.device) == (9, 0)
-            and not hasattr(a0, "joint_a")
-            and not hasattr(a1, "joint_a")
         ):
             joint = torch.cat((a0.storage[0], a1.storage[0]))
             for index, ad in enumerate((a0, a1)):
@@ -187,8 +194,9 @@ def prepare_rollout_adapters(adapters) -> None:
                 ad.joint_a = joint
                 ad.joint_index = index
         if moe is not None:
-            for name, ad in moe.adapters():
-                setattr(moe, name, reserve_padded(ad))
+            moe = replace(moe, **{name: reserve_padded(ad) for name, ad in moe.adapters()})
+        prepared.append((slots, moe))
+    return prepared
 
 
 def _gemm_nt(x: Tensor, w: Tensor) -> Tensor:

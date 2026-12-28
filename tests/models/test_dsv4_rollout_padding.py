@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
+import runpy
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
-from rl_engine.models.deepseek_v4.lora import LoraAdapter, _padded, reserve_padded
+from rl_engine.models.deepseek_v4.lora import LoraAdapter, MoeLora, _padded, reserve_padded
 
 
 @pytest.mark.parametrize("rank", [1, 16, 63, 64, 65])
@@ -71,10 +76,97 @@ def test_prepare_skips_empty_slots():
 
     ad = LoraAdapter.init(24, 27, 16, 32, device="cpu", seed=7, zero_b=False)
     slots = {"wq_a": None, "wkv": ad}
-    prepare_rollout_adapters([(slots, None)])
-    assert slots["wq_a"] is None
-    assert slots["wkv"] is not ad
-    assert torch.equal(slots["wkv"].b, ad.b)
+    reserved = reserve_padded(ad)
+    slots["wo_b"] = reserved
+    [(prepared, moe)] = prepare_rollout_adapters([(slots, None)])
+    assert moe is None and prepared["wq_a"] is None
+    assert prepared["wo_b"] is reserved
+    assert slots["wkv"] is ad and prepared["wkv"] is not ad
+    assert torch.equal(prepared["wkv"].b, ad.b)
+
+
+@pytest.fixture
+def rollout_model(monkeypatch):
+    # Load the real installer without importing vLLM or its FlashMLA extension on CPU.
+    vm = SimpleNamespace(
+        DeepseekV4DecoderLayer=object, DeepseekV4Model=object, DeepseekV4ForCausalLM=object
+    )
+    ds = SimpleNamespace(nvidia=SimpleNamespace(model=vm))
+    monkeypatch.setitem(
+        sys.modules, "vllm", SimpleNamespace(models=SimpleNamespace(deepseek_v4=ds))
+    )
+    monkeypatch.setitem(sys.modules, "vllm._flashmla_C", SimpleNamespace(rlk_alias=True))
+    monkeypatch.setitem(sys.modules, "vllm.models.deepseek_v4.nvidia.model", vm)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.models.deepseek_v4.quant_config",
+        SimpleNamespace(DeepseekV4FP8Config=object),
+    )
+    monkeypatch.setitem(sys.modules, "vllm.v1.sample.sampler", SimpleNamespace(Sampler=object))
+    model_cls = runpy.run_module("rl_engine.integrations.dsv4.vllm_model")["RlkDeepseekV4Model"]
+    model = model_cls.__new__(model_cls)
+    layer = SimpleNamespace(
+        attn=SimpleNamespace(fused_wqa_wkv=SimpleNamespace(), wq_b=SimpleNamespace()),
+        ffn=SimpleNamespace(moe=SimpleNamespace()),
+    )
+    model.rlk_layers = lambda: [layer]
+    model.hc_head_fn = SimpleNamespace(device=torch.device("cpu"))
+    return model, layer
+
+
+@pytest.mark.parametrize("cache", [None, "0", "1"])
+def test_rlk_set_lora(monkeypatch, rollout_model, cache):
+    model, layer = rollout_model
+    if cache is None:
+        monkeypatch.delenv("RL_KERNEL_DSV4_LORA_CACHE", raising=False)
+    else:
+        monkeypatch.setenv("RL_KERNEL_DSV4_LORA_CACHE", cache)
+    stream = Mock()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+
+    def make(seed, rank=16):
+        return LoraAdapter.init(24, 27, rank, 32, device="cpu", seed=seed, zero_b=False)
+
+    q, fc, aligned = make(1), make(2), make(3, 64)
+    attn = {"wq_a": q, "wkv": None}
+    moe = MoeLora(fc1=fc, shared_fc2=aligned)
+    model.rlk_set_lora([(attn, moe)])
+    [(installed, experts)] = model.rlk_lora
+    cached = cache == "1"
+    assert attn["wq_a"] is q and moe.fc1 is fc
+    assert (installed is not attn) == cached
+    assert (experts is not moe) == cached
+    assert experts.shared_fc2 is aligned and experts.fc2 is None
+    assert layer.ffn.moe.lora is experts
+    fused = layer.attn.fused_wqa_wkv.rlk_adapters
+    assert fused["wkv"] is None and fused["wq_a"] is installed["wq_a"]
+    assert stream.synchronize.call_count == int(cached)
+    slots = (installed["wq_a"], experts.fc1)
+    captured = [_padded(slot) for slot in slots]
+    for slot, source, (a, b) in zip(slots, (q, fc), captured, strict=True):
+        assert (slot is not source) == cached
+        assert torch.equal(slot.a, source.a) and torch.equal(slot.b, source.b)
+        if cached:
+            assert slot.a.data_ptr() == a.data_ptr() and slot.b.data_ptr() == b.data_ptr()
+            assert slot.b.stride() == b.stride()
+
+    model.rlk_lora_reserved = True
+    for step, seed in enumerate((4, 7, 1), 2):
+        new_q, new_fc, new_aligned = make(seed), make(seed + 1), make(seed + 2, 64)
+        model.rlk_set_lora(
+            [({"wq_a": new_q, "wkv": None}, MoeLora(fc1=new_fc, shared_fc2=new_aligned))]
+        )
+        assert stream.synchronize.call_count == step * int(cached)
+        assert fused["wq_a"] is slots[0] and layer.ffn.moe.lora.fc1 is slots[1]
+        assert experts.shared_fc2 is aligned and torch.equal(aligned.b, new_aligned.b)
+        for slot, new, buffers in zip(slots, (new_q, new_fc), captured, strict=True):
+            assert torch.equal(slot.a, new.a) and torch.equal(slot.b, new.b)
+            if cached:
+                for buf, current, expected in zip(
+                    buffers, _padded(slot), _padded(new), strict=True
+                ):
+                    assert buf.data_ptr() == current.data_ptr()
+                    assert torch.equal(buf, expected)
 
 
 def test_graph_replay_reads_updated_storage():

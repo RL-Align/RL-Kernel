@@ -91,14 +91,14 @@ def test_sm90_pair_shared_flag_and_single_launch(monkeypatch):
         pytest.skip("pinned DeepGEMM required")
     monkeypatch.delenv("RLK_LORA_FUSED_EPILOGUE", raising=False)
     slices = [("wq_a", 0, 128), ("wkv", 128, 192)]
-    adapters = {
+    source = {
         name: lora.LoraAdapter.init(512, hi - lo, 16, 7.5, seed=lo + 1, zero_b=False)
         for name, lo, hi in slices
     }
     x = torch.randn(8, 512, device="cuda", dtype=torch.bfloat16)
     base = torch.randn(8, 192, device="cuda", dtype=torch.bfloat16)
     base_before = base.clone()
-    lora.prepare_rollout_adapters([(adapters, None)])
+    [(adapters, _)] = lora.prepare_rollout_adapters([(source, None)])
     assert not hasattr(adapters["wq_a"], "joint_a")
     ref = torch.cat(
         [lora.lora_apply(base[:, lo:hi], x, adapters[name]) for name, lo, hi in slices], dim=1
@@ -107,7 +107,12 @@ def test_sm90_pair_shared_flag_and_single_launch(monkeypatch):
         lora.lora_apply(base, x, adapters, slices=slices).view(torch.uint8), ref.view(torch.uint8)
     )
     monkeypatch.setenv("RLK_LORA_FUSED_EPILOGUE", "1")
-    lora.prepare_rollout_adapters([(adapters, None)])
+    # Reusing reserved slots must preserve the addresses of already captured projections.
+    ptrs = [ad.a.data_ptr() for ad in adapters.values()]
+    [(reused, _)] = lora.prepare_rollout_adapters([(adapters, None)])
+    assert [ad.a.data_ptr() for ad in reused.values()] == ptrs
+    [(adapters, _)] = lora.prepare_rollout_adapters([(source, None)])
+    assert all(adapters[name] is not source[name] for name in source)
     count = []
     up = sm90.up
 

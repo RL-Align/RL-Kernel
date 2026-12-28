@@ -45,8 +45,7 @@ def test_rank16_replay(hopper, monkeypatch, m, pair):
             for name, lo, hi in slices
         }
 
-    ads = fresh(0)
-    lora.prepare_rollout_adapters([(ads, None)])
+    [(ads, _)] = lora.prepare_rollout_adapters([(fresh(0), None)])
     if pair:
         assert ads["wq_a"].joint_a is ads["wkv"].joint_a
 
