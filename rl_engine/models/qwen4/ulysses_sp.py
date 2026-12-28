@@ -339,6 +339,10 @@ def slice_gdn_conv_channels(
         raise UlyssesSPError("conv weight must be a dense tensor, not a nested tensor")
     if weight.ndim != 2 or tuple(weight.shape) != (slicing.channel_total, conv_width):
         raise UlyssesSPError("conv weight must have shape [C, W]")
+    if not isinstance(state, torch.Tensor) or state.dtype not in _STATE_DTYPES:
+        raise UlyssesSPError("conv state must be FP32/BF16 Tensor")
+    if _is_nested_tensor(state):
+        raise UlyssesSPError("conv state must be a dense tensor, not a nested tensor")
     tensors = [weight, state]
     if bias is not None:
         if not isinstance(bias, torch.Tensor) or bias.dtype not in _FLOAT_DTYPES:

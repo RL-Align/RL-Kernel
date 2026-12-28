@@ -1975,6 +1975,23 @@ def _gdn_explicit_expected_channel_slices(
 
 
 _GDN_CHANNEL_ORDER_CODES = {"q": 0, "k": 1, "v": 2}
+_GDN_STEP_CONTROL_CHECK_SUFFIXES = (
+    "ownership.input.q",
+    "ownership.input.k",
+    "ownership.input.v",
+    "ownership.input.z",
+    "ownership.input.a",
+    "ownership.input.b",
+    "ownership.q",
+    "ownership.k",
+    "ownership.v",
+    "ownership.z",
+    "ownership.a",
+    "ownership.b",
+    "no_exchange_output",
+    "no_exchange_state",
+    "exchange_roundtrip.output",
+)
 _GDN_PERSISTENT_OWNERSHIP_CHECK_SUFFIXES = (
     "A_log",
     "dt_bias",
@@ -2537,6 +2554,61 @@ def run_qwen4_gdn_sp_equivalence(
                 local_batched_states.append(state_b)
                 # persistent ownership only step1 already reported.
             restored = layouts[0].simulate_to_sequence_sharded(local_outputs)
+
+            def _rank_control_failed(rank: int, step_index: int) -> bool:
+                # Step controls (ownership/no-exchange/round-trip) plus persistent
+                # parameter ownership failures taint every step for that rank.
+                if any(
+                    checks.get(f"r{rank}.step{step_index}.control.{suffix}", {}).get("status")
+                    == "failed"
+                    for suffix in _GDN_STEP_CONTROL_CHECK_SUFFIXES
+                ):
+                    return True
+                return any(
+                    checks.get(f"r{rank}.step1.control.ownership.{name}", {}).get("status")
+                    == "failed"
+                    for name in _GDN_PERSISTENT_OWNERSHIP_CHECK_SUFFIXES
+                )
+
+            # build tensor_struct for diagnostic
+            def _tensor_struct(expected, observed, *, control_fail: bool):
+                raw = raw_mismatch_stats(expected, observed)
+                metrics = metric_fields(observed, expected)
+                within, budget = _within_dtype_budget_safe(observed, expected)
+                if control_fail:
+                    status = "control_failure"
+                elif not (raw["shape_match"] and raw["dtype_match"]) or (
+                    metrics["nonfinite_bitwise_equal"] is False
+                ):
+                    status = "unexpected_drift"
+                elif raw["bitwise_equal"]:
+                    status = "bitwise_equal"
+                elif within:
+                    status = "cpu_reference_dispatch_drift"
+                else:
+                    status = "unexpected_drift"
+                return {
+                    "status": status,
+                    "bitwise_equal": raw["bitwise_equal"],
+                    "expected_shape": raw["expected_shape"],
+                    "observed_shape": raw["observed_shape"],
+                    "expected_dtype": raw["expected_dtype"],
+                    "observed_dtype": raw["observed_dtype"],
+                    "shape_match": raw["shape_match"],
+                    "dtype_match": raw["dtype_match"],
+                    "mismatched_elements": raw["mismatched_elements"],
+                    "total_elements": raw["total_elements"],
+                    "first_flat_index": raw["first_flat_index"],
+                    "mismatched_nonfinite_elements": metrics["mismatched_nonfinite_elements"],
+                    "nonfinite_bitwise_equal": metrics["nonfinite_bitwise_equal"],
+                    "finite_pairs": metrics["finite_pairs"],
+                    "max_abs_diff": metrics["max_abs_diff"],
+                    "max_rel_diff": metrics["max_rel_diff"],
+                    "max_ulp_distance": metrics["max_ulp_distance"],
+                    "within_dtype_budget": within,
+                    "budget": budget,
+                }
+
             for r in range(sp_size):
                 start, end = bounds[r]
                 v_hs, v_he = _head_slice_range(hv, sp_size, r)
@@ -2555,78 +2627,19 @@ def run_qwen4_gdn_sp_equivalence(
                 obs_out = local_batched_outputs[r]
                 obs_state = local_batched_states[r]
 
-                # build tensor_struct for diagnostic
-                def _tensor_struct(expected, observed, exp_out_dtype=None):
-                    raw = raw_mismatch_stats(expected, observed)
-                    metrics = metric_fields(observed, expected)
-                    within, budget = _within_dtype_budget_safe(observed, expected)
-                    control_fail = any(
-                        checks.get(f"r{r}.step{step}.control.{c}", {}).get("status") == "failed"
-                        for c in (
-                            "ownership.input.q",
-                            "ownership.input.k",
-                            "ownership.input.v",
-                            "ownership.input.z",
-                            "ownership.input.a",
-                            "ownership.input.b",
-                            "ownership.q",
-                            "ownership.k",
-                            "ownership.v",
-                            "ownership.z",
-                            "ownership.a",
-                            "ownership.b",
-                            "no_exchange_output",
-                            "no_exchange_state",
-                            "exchange_roundtrip.output",
-                        )
-                    )
-                    if control_fail:
-                        status = "control_failure"
-                    elif not (raw["shape_match"] and raw["dtype_match"]) or (
-                        metrics["nonfinite_bitwise_equal"] is False
-                    ):
-                        status = "unexpected_drift"
-                    elif raw["bitwise_equal"]:
-                        status = "bitwise_equal"
-                    elif within:
-                        status = "cpu_reference_dispatch_drift"
-                    else:
-                        status = "unexpected_drift"
-                    return {
-                        "status": status,
-                        "bitwise_equal": raw["bitwise_equal"],
-                        "expected_shape": raw["expected_shape"],
-                        "observed_shape": raw["observed_shape"],
-                        "expected_dtype": raw["expected_dtype"],
-                        "observed_dtype": raw["observed_dtype"],
-                        "shape_match": raw["shape_match"],
-                        "dtype_match": raw["dtype_match"],
-                        "mismatched_elements": raw["mismatched_elements"],
-                        "total_elements": raw["total_elements"],
-                        "first_flat_index": raw["first_flat_index"],
-                        "mismatched_nonfinite_elements": metrics["mismatched_nonfinite_elements"],
-                        "nonfinite_bitwise_equal": metrics["nonfinite_bitwise_equal"],
-                        "finite_pairs": metrics["finite_pairs"],
-                        "max_abs_diff": metrics["max_abs_diff"],
-                        "max_rel_diff": metrics["max_rel_diff"],
-                        "max_ulp_distance": metrics["max_ulp_distance"],
-                        "within_dtype_budget": within,
-                        "budget": budget,
-                    }
-
-                out_struct = _tensor_struct(exp_batched_out, obs_out)
-                state_struct = _tensor_struct(exp_batched_state, obs_state)
-                proxy_local_out = _tensor_struct(local_outputs[r], obs_out)
-                proxy_local_state = _tensor_struct(local_states_new[r], obs_state)
-                proxy_sp1_out = _tensor_struct(sp1_out, sp1_batched_out)
-                proxy_sp1_state = _tensor_struct(sp1_state_new, sp1_batched_state_new)
-                # persistent ownership failures taint all steps
-                persistent_failed = any(
-                    checks.get(f"r{r}.step1.control.ownership.{name}", {}).get("status") == "failed"
-                    for name in _GDN_PERSISTENT_OWNERSHIP_CHECK_SUFFIXES
+                rank_control_fail = _rank_control_failed(r, step)
+                out_struct = _tensor_struct(
+                    exp_batched_out, obs_out, control_fail=rank_control_fail
                 )
-                if persistent_failed:
-                    out_struct["status"] = state_struct["status"] = "control_failure"
+                state_struct = _tensor_struct(
+                    exp_batched_state, obs_state, control_fail=rank_control_fail
+                )
+                proxy_local_out = _tensor_struct(
+                    local_outputs[r], obs_out, control_fail=rank_control_fail
+                )
+                proxy_local_state = _tensor_struct(
+                    local_states_new[r], obs_state, control_fail=rank_control_fail
+                )
                 statuses = [out_struct["status"], state_struct["status"]]
                 if "control_failure" in statuses:
                     rank_status = "control_failure"
@@ -2645,11 +2658,19 @@ def run_qwen4_gdn_sp_equivalence(
                         "state": proxy_local_state,
                     },
                 }
-                diagnostics[f"step{step}"]["proxy_fidelity_sp1"] = {
-                    "output": proxy_sp1_out,
-                    "state": proxy_sp1_state,
-                }
                 diagnostics[f"step{step}"].update(env_diag)
+            # Step-level proxy_fidelity_sp1 is rank-independent (SP1 per-head vs SP1
+            # batched), so aggregate control_fail over all ranks instead of keeping
+            # only the last rank's iteration.
+            any_rank_control_fail = any(_rank_control_failed(rank, step) for rank in range(sp_size))
+            diagnostics[f"step{step}"]["proxy_fidelity_sp1"] = {
+                "output": _tensor_struct(
+                    sp1_out, sp1_batched_out, control_fail=any_rank_control_fail
+                ),
+                "state": _tensor_struct(
+                    sp1_state_new, sp1_batched_state_new, control_fail=any_rank_control_fail
+                ),
+            }
             # aggregate status & carry states
             ranks_diag = diagnostics[f"step{step}"]["ranks"]
             rank_statuses = [entry["status"] for entry in ranks_diag.values()]
@@ -2804,7 +2825,6 @@ def load_qwen4_ws2_suite(path: str) -> dict[str, Any]:
                 "steps",
                 "norm_weight_per_head",
                 "channel_order",
-                "extra",
             },
         }
         if set(kwargs) - allowed[runner]:
@@ -2845,7 +2865,6 @@ def run_qwen4_ws2_suite(manifest: Mapping[str, Any]) -> dict[str, Any]:
     reports = {}
     for case in manifest["cases"]:
         kwargs = dict(case["kwargs"])
-        kwargs.pop("extra", None)
         reports[case["name"]] = runners[case["runner"]](**kwargs)
     return reports
 

@@ -291,7 +291,11 @@ def _validate_transport_snapshot(
         if (
             not isinstance(configured, str)
             or configured not in {"cpu"}
-            and not (configured.startswith("cuda:") and configured[5:].isdigit())
+            and not (
+                configured.startswith("cuda:")
+                and configured[5:].isascii()
+                and configured[5:].isdigit()
+            )
         ):
             errors.append("configured_device must be None, 'cpu', or 'cuda:<idx>'")
     current = snapshot["current_cuda_device"]
@@ -774,7 +778,11 @@ def _validate_record_fields(
         if configured_device is not None:
             if not isinstance(configured_device, str) or (
                 configured_device != "cpu"
-                and not (configured_device.startswith("cuda:") and configured_device[5:].isdigit())
+                and not (
+                    configured_device.startswith("cuda:")
+                    and configured_device[5:].isascii()
+                    and configured_device[5:].isdigit()
+                )
             ):
                 errors.append(f"rank {index}: transport configured_device invalid")
         current_cuda_device = transport["current_cuda_device"]
@@ -1167,6 +1175,8 @@ def _many_impl(
     if direction not in {"seq_to_head", "head_to_seq"}:
         raise UlyssesSPError("direction must be 'seq_to_head' or 'head_to_seq'")
     if topology.sp_size == 1:
+        if group is not None and transport is not None:
+            raise UlyssesSPError("group and transport must not both be supplied")
         _validate_many_inputs(observations, topology, op, general_errors, layout_meta)
         record, _ = _build_local_record(
             observations,
@@ -1310,7 +1320,6 @@ def ulysses_head_to_seq_sharded(
 
 def _validate_split_lists(
     per_rank_splits: Any,
-    other_splits: Any,
     size: int,
     *,
     what: str,
@@ -1329,12 +1338,6 @@ def _validate_split_lists(
                 raise UlyssesSPError(f"{what} entries must be nonnegative ints")
             vals.append(v)
         normalized.append(vals)
-    if other_splits is not None:
-        other = _validate_split_lists(other_splits, None, size, what="output_split_sizes")
-        for src in range(size):
-            for dst in range(size):
-                if normalized[src][dst] != other[dst][src]:
-                    raise UlyssesSPError("pairwise split compatibility failed")
     return normalized
 
 
@@ -1349,8 +1352,8 @@ def simulate_all_to_all_single(
     size = len(per_rank_inputs)
     if size == 0:
         raise UlyssesSPError("per_rank_inputs must be nonempty")
-    in_splits = _validate_split_lists(input_split_sizes, None, size, what="input_split_sizes")
-    out_splits = _validate_split_lists(output_split_sizes, None, size, what="output_split_sizes")
+    in_splits = _validate_split_lists(input_split_sizes, size, what="input_split_sizes")
+    out_splits = _validate_split_lists(output_split_sizes, size, what="output_split_sizes")
     for src in range(size):
         for dst in range(size):
             if in_splits[src][dst] != out_splits[dst][src]:

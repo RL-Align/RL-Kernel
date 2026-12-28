@@ -157,6 +157,9 @@ def test_transport_constructor_observe_and_argument_validation():
         TorchDistributedUlyssesTransport(device=True, dist_module=fake)
     with pytest.raises(UlyssesSPError):
         TorchDistributedUlyssesTransport(device="cuda:bad", dist_module=fake)
+    for bad_device in ("cuda:١", "cuda:²"):
+        with pytest.raises(UlyssesSPError):
+            TorchDistributedUlyssesTransport(device=bad_device, dist_module=fake)
     with pytest.raises(UlyssesSPError):
         TorchDistributedUlyssesTransport(device=-1, dist_module=fake)
     with pytest.raises(UlyssesSPUnavailable):
@@ -1087,6 +1090,7 @@ def test_gathered_record_contradictions_rejected_with_preflight_error():
         lambda recs: recs[1]["transport"].update(backend_supported=False),
         lambda recs: recs[1]["transport"].update(backend="GLOO"),
         lambda recs: recs[1]["transport"].update(backend_device_type="cuda"),
+        lambda recs: recs[1]["transport"].update(configured_device="cuda:١"),
         lambda recs: recs[1]["topology"].update(sp_size=1, shard_lengths=[4], total_tokens=4),
     ]
     for mutate in mutators:
@@ -1140,6 +1144,123 @@ def test_snapshot_validation_rejects_wrong_cuda_tensor_index():
         common_device=torch.device("cuda", 1),
     )
     assert any("device index" in e for e in errors), errors
+
+
+def test_snapshot_validation_rejects_non_ascii_cuda_device_index():
+    from rl_engine.distributed.algorithms.ulysses_sp import _validate_transport_snapshot
+
+    class T:
+        rank = 0
+        world_size = 2
+
+    topo = UlyssesSPTopology(2, 0, (2, 2))
+    snapshot = _snapshot(0, 2, backend="nccl")
+    snapshot["current_cuda_device"] = 0
+    snapshot["configured_device"] = "cuda:١"
+    errors: list[str] = []
+    _validate_transport_snapshot(
+        snapshot,
+        topo,
+        T(),
+        "cuda",
+        errors,
+        group_supplied=False,
+    )
+    assert any("configured_device" in e for e in errors), errors
+
+
+def test_observe_queries_cuda_device_only_for_cuda_backends(monkeypatch):
+    calls = {"is_available": 0, "current_device": 0}
+
+    def fake_is_available():
+        calls["is_available"] += 1
+        return True
+
+    def fake_current_device():
+        calls["current_device"] += 1
+        return 2
+
+    monkeypatch.setattr(torch.cuda, "is_available", fake_is_available)
+    monkeypatch.setattr(torch.cuda, "current_device", fake_current_device)
+
+    gloo = TorchDistributedUlyssesTransport(dist_module=FakeDist(backend="gloo")).observe()
+    assert gloo["backend_device_type"] == "cpu"
+    assert gloo["current_cuda_device"] is None
+    assert gloo["observe_error"] is None
+    assert calls == {"is_available": 0, "current_device": 0}
+
+    nccl = TorchDistributedUlyssesTransport(dist_module=FakeDist(backend="nccl")).observe()
+    assert nccl["backend_device_type"] == "cuda"
+    assert nccl["current_cuda_device"] == 2
+    assert nccl["observe_error"] is None
+    assert calls == {"is_available": 1, "current_device": 1}
+
+    unknown = TorchDistributedUlyssesTransport(dist_module=FakeDist(backend="mpi")).observe()
+    assert unknown["backend_device_type"] is None
+    assert unknown["current_cuda_device"] is None
+    assert calls == {"is_available": 1, "current_device": 1}
+
+
+def test_gloo_observe_does_not_initialize_cuda_before_fork(monkeypatch, tmp_path):
+    calls = {"is_available": 0, "current_device": 0}
+    parent_state = {"cuda_initialized": False}
+
+    def fake_is_available():
+        calls["is_available"] += 1
+        return True
+
+    def fake_current_device():
+        calls["current_device"] += 1
+        parent_state["cuda_initialized"] = True
+        return 0
+
+    monkeypatch.setattr(torch.cuda, "is_available", fake_is_available)
+    monkeypatch.setattr(torch.cuda, "current_device", fake_current_device)
+
+    obs = TorchDistributedUlyssesTransport(dist_module=FakeDist(backend="gloo")).observe()
+    assert obs["backend_device_type"] == "cpu"
+    assert obs["current_cuda_device"] is None
+    assert obs["observe_error"] is None
+    assert calls == {"is_available": 0, "current_device": 0}
+
+    # On a CUDA host the pre-fix observe() called torch.cuda.current_device() in
+    # the parent process, so fork-started Gloo workers failed with
+    # "Cannot re-initialize CUDA in forked subprocess". The guard mirrors that.
+    def worker(rank: int, port: int, result_dir: str) -> None:
+        if parent_state["cuda_initialized"]:
+            raise RuntimeError("Cannot re-initialize CUDA in forked subprocess")
+        dist.init_process_group(
+            backend="gloo",
+            init_method=f"tcp://127.0.0.1:{port}",
+            rank=rank,
+            world_size=2,
+            timeout=timedelta(seconds=30),
+        )
+        try:
+            transport = TorchDistributedUlyssesTransport()
+            snapshot = transport.observe()
+            assert snapshot["current_cuda_device"] is None
+            topo = UlyssesSPTopology(2, rank, (2, 2))
+            per_rank = [
+                torch.arange(length * 4 * 3, dtype=torch.float32).reshape(length, 4, 3) + r * 100
+                for r, length in enumerate((2, 2))
+            ]
+            x = per_rank[rank].clone().requires_grad_(True)
+            out = ulysses_seq_to_head_sharded(x, topo, transport=transport)
+            expected = simulate_seq_to_head_sharded(per_rank, topo, num_heads=4)[rank]
+            assert torch.equal(out.detach(), expected)
+            Path(result_dir, f"r{rank}.json").write_text(
+                json.dumps({"rank": rank, "current_cuda_device": snapshot["current_cuda_device"]})
+            )
+        finally:
+            dist.destroy_process_group()
+
+    port = _free_port()
+    _run_forked_workers(worker, [(rank, port, str(tmp_path)) for rank in range(2)], timeout=30.0)
+    assert calls == {"is_available": 0, "current_device": 0}
+    for rank in range(2):
+        data = json.loads(Path(tmp_path, f"r{rank}.json").read_text())
+        assert data["current_cuda_device"] is None
 
 
 def test_nested_tensors_rejected_by_algorithm_and_transport_helpers():

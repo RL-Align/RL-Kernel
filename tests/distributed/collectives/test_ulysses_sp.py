@@ -106,7 +106,7 @@ def test_simulation_validation_errors():
         simulate_all_to_all_single(
             [torch.zeros(2, 1), torch.zeros(2, 1)], [[1, 1], [1, 1]], [[1, 1]]
         )
-    with pytest.raises(UlyssesSPError):
+    with pytest.raises(UlyssesSPError, match="pairwise split compatibility failed"):
         simulate_all_to_all_single(
             [torch.zeros(2, 1), torch.zeros(2, 1)], [[1, 1], [1, 1]], [[2, 0], [1, 1]]
         )
@@ -119,9 +119,14 @@ def test_simulation_validation_errors():
 def test_p1_helpers_identity_and_input_validation():
     topo = UlyssesSPTopology.equal(1, 4)
     t = torch.arange(36, dtype=torch.float32).reshape(3, 4, 3).transpose(0, 1)  # strided
-    out = ulysses_seq_to_head_sharded(t, topo, group=object(), transport=object())
+    out = ulysses_seq_to_head_sharded(t, topo)
     assert out.is_contiguous()
     assert torch.equal(out, t)
+    # A lone group/transport object is ignored at P=1 without inspection.
+    assert torch.equal(ulysses_seq_to_head_sharded(t, topo, group=object()), t)
+    assert torch.equal(ulysses_seq_to_head_sharded(t, topo, transport=object()), t)
+    with pytest.raises(UlyssesSPError):
+        ulysses_seq_to_head_sharded(t, topo, group=object(), transport=object())
     out2 = ulysses_head_to_seq_sharded(out, topo)
     assert torch.equal(out2, out)
     obs = [UlyssesRoleObservation(name="r", tensor=torch.zeros(4))]

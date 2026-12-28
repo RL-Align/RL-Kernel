@@ -43,9 +43,9 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=. python3 -m pytest \
   tests/distributed/transports/test_ulysses_sp_nccl_zero_shard.py -q -rs
 ```
 
-Result: **110 passed, 3 skipped** in 139.23s (after independent review P1/P2 fixes,
-second re-review P1 fixes, and zero-context review round-1 fixes). Skipped items (all
-hardware-gated):
+Result: **116 passed, 3 skipped** in 101.40s (after independent review P1/P2 fixes,
+second re-review P1 fixes, zero-context review round-1 fixes, and PR review
+follow-up fixes). Skipped items (all hardware-gated):
 
 - `test_ulysses_sp_nccl.py`: requires 2 visible CUDA GPUs + NCCL (unrun locally)
 - `test_ulysses_sp_nccl_sp4.py`: requires 4 visible CUDA GPUs + NCCL (unrun locally)
@@ -53,7 +53,7 @@ hardware-gated):
   probe (unrun locally)
 
 The three hardware-gated modules also contain CPU fixture-validity tests, which
-pass locally (included in the 110 passed above) and validate the shared world-2/4
+pass locally (included in the 116 passed above) and validate the shared world-2/4
 exchange geometry/patterns without GPUs.
 
 Forced-AVX2 bounded harness subset:
@@ -64,7 +64,7 @@ python3 -m pytest tests/validation/distributed/test_qwen4_ulysses_sp.py -q -rs \
   -k "qsa_harness or gdn_harness_reports or gdn_oracle"
 ```
 
-Result: **4 passed, 18 deselected** in 13.08s.
+Result: **4 passed, 19 deselected** in 11.34s.
 
 Forced-AVX2 pinned fixture hash check:
 
@@ -74,7 +74,7 @@ python3 -m pytest tests/validation/distributed/test_qwen4_ulysses_sp.py -q -rs \
   -k "default_fixture_sha256"
 ```
 
-Result: **1 passed, 21 deselected** in 13.18s (same pinned hashes as AVX512).
+Result: **1 passed, 22 deselected** in 12.98s (same pinned hashes as AVX512).
 
 Repository layout check:
 
@@ -82,10 +82,12 @@ Repository layout check:
 PYTHONPATH=. python3 ci/run.py layout -q
 ```
 
-Result: **40 passed, 1 skipped** in 11.57s.
+Result: **40 passed, 1 skipped** in 11.23s.
 
 Pre-commit on all changed files: trailing-whitespace, end-of-file, large-file,
-black, isort and flake8 hooks **Passed** (check-yaml no files).
+black, isort and flake8 hooks **Passed** (check-yaml no files). `ruff check` on the
+changed Python files reports only pre-existing B007/B018/B905 findings; the PR
+follow-up removes prior B023 closure findings and introduces no new ruff findings.
 
 Not run: `mkdocs build --strict` (mkdocs not installed locally); all CUDA/ROCm
 hardware tests; ROCm qualification; GPU arithmetic invariance.
@@ -151,6 +153,36 @@ hardware tests; ROCm qualification; GPU arithmetic invariance.
   "in_process_simulation"`, `exchange_simulated_in_process_no_collective_ran` in
   `notes`); the real-Gloo tests above are the linked real-collective evidence.
 
+## PR review follow-up (maxiaosong1124 CHANGES_REQUESTED)
+
+All blocking/should-fix/nit items were addressed locally on CPU:
+
+- Blocking: `TorchDistributedUlyssesTransport.observe()` now queries
+  `torch.cuda.is_available()`/`current_device()` only when the backend device type is
+  CUDA; Gloo/CPU and unknown backends return `current_cuda_device=None` with zero CUDA
+  calls. Unit tests monkeypatch CUDA available and assert zero call counts for Gloo,
+  one call for NCCL, and a fork-started 2-rank Gloo worker test mirrors the
+  `Cannot re-initialize CUDA in forked subprocess` failure. Real CUDA-host fork
+  rerun remains pending target GPUs.
+- CUDA sidecar diagnostic: the success path now clears `error` to `None` and records
+  actual `output_bitwise_equal`/`lse_bitwise_equal` booleans; a CPU unit test covers
+  the update contract. Refreshing the SM89 sidecar's actual booleans requires a GPU
+  rerun (the previous run recorded `error: not_run`).
+- `slice_gdn_conv_channels` validates state Tensor/dtype/nested-ness before touching
+  `state.device`; non-tensor/nested/meta state tests added.
+- `proxy_fidelity_sp1` is computed once per step with control failure aggregated
+  across all ranks (including persistent ownership failures) instead of overwriting
+  per rank; a rank-0-only no-exchange fault-injection test verifies rank 1 does not
+  mask it.
+- Strict suite manifest: removed the silent `extra` pop and `extra` allowlist entry;
+  loader rejection and non-silent runner failure tests added.
+- `tensor_comparison.py` returns clean mismatch/`None` metrics/`False` tolerance for
+  cross-device inputs instead of raising `RuntimeError` (meta-vs-CPU unit test).
+- Nits: P=1 multi-role helper now rejects `group` and `transport` both supplied while
+  a lone object stays ignored; removed unused `_validate_split_lists(other_splits)`;
+  device index parsing in `transport` and snapshot/record validation requires ASCII
+  digits (`isascii() and isdigit()`), with unicode-digit rejection tests.
+
 ## Unrun hardware / known gaps
 
 - 2-rank and 4-rank NCCL modules and the supervised zero-shard probe are
@@ -161,9 +193,11 @@ hardware tests; ROCm qualification; GPU arithmetic invariance.
   these has target-GPU evidence yet. The zero-shard probe sidecar remains the release
   gate for any CUDA zero-token claim; `rccl` fails closed (unsupported).
 - CUDA QSA strict-reference head-slice check in the exchange module is
-  diagnostic-only (sidecar per-rank `ranks` entries with aggregate status); pass-gated
-  GPU arithmetic invariance and production-kernel SP1 equality are owned by
-  WS1/QW4-14..24 or an explicit maintainer waiver.
+  diagnostic-only (sidecar per-rank `ranks` entries with aggregate status and
+  `error: null` on completed runs); pass-gated GPU arithmetic invariance and
+  production-kernel SP1 equality are owned by WS1/QW4-14..24 or an explicit
+  maintainer waiver. The SM89 sidecar has not been re-run after the `error`/boolean
+  reporting fix because no GPU was used for this follow-up.
 - GDN conv/SiLU/gated-RMSNorm/QK-norm/gates and QSA sparse/indexer paths are
   unexercised dependencies; GDN harness is a pre-conv recurrence proxy and QSA is a
   dense causal stand-in.

@@ -36,10 +36,14 @@ def _as_uint8_rows(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def raw_bitwise_equal(expected: torch.Tensor, observed: torch.Tensor) -> bool:
-    """Exact shape, dtype and raw-byte equality (NaN payload/signed zero aware)."""
+    """Exact shape, dtype, device and raw-byte equality (NaN payload/signed zero aware)."""
     if not isinstance(expected, torch.Tensor) or not isinstance(observed, torch.Tensor):
         return False
-    if expected.shape != observed.shape or expected.dtype != observed.dtype:
+    if (
+        expected.shape != observed.shape
+        or expected.dtype != observed.dtype
+        or expected.device != observed.device
+    ):
         return False
     exp_rows = _as_uint8_rows(expected)
     obs_rows = _as_uint8_rows(observed)
@@ -47,11 +51,12 @@ def raw_bitwise_equal(expected: torch.Tensor, observed: torch.Tensor) -> bool:
 
 
 def raw_mismatch_stats(expected: torch.Tensor, observed: torch.Tensor) -> dict[str, Any]:
-    """Raw byte mismatch statistics; shape AND dtype must match for equality."""
+    """Raw byte mismatch statistics; shape, dtype AND device must match for equality."""
     if not isinstance(expected, torch.Tensor) or not isinstance(observed, torch.Tensor):
         raise TypeError("expected and observed must be torch.Tensor")
     shape_match = expected.shape == observed.shape
     dtype_match = expected.dtype == observed.dtype
+    device_match = expected.device == observed.device
     base = {
         "expected_shape": list(expected.shape),
         "observed_shape": list(observed.shape),
@@ -61,7 +66,7 @@ def raw_mismatch_stats(expected: torch.Tensor, observed: torch.Tensor) -> dict[s
         "dtype_match": dtype_match,
         "total_elements": int(expected.numel()),
     }
-    if not (shape_match and dtype_match):
+    if not (shape_match and dtype_match and device_match):
         return {
             "bitwise_equal": False,
             "mismatched_elements": None,
@@ -108,7 +113,10 @@ def _ulp_keys(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def metric_stats(observed: torch.Tensor, reference: torch.Tensor) -> dict[str, Any]:
-    """Return shape/dtype flags plus finite-pair and non-finite statistics."""
+    """Return shape/dtype flags plus finite-pair and non-finite statistics.
+
+    Shape, dtype, or device mismatches return the flags plus ``None`` metrics.
+    """
     if not isinstance(observed, torch.Tensor) or not isinstance(reference, torch.Tensor):
         raise TypeError("observed and reference must be torch.Tensor")
     shape_match = observed.shape == reference.shape
@@ -123,7 +131,7 @@ def metric_stats(observed: torch.Tensor, reference: torch.Tensor) -> dict[str, A
         "mismatched_nonfinite_elements": None,
         "nonfinite_bitwise_equal": None,
     }
-    if not (shape_match and dtype_match):
+    if not (shape_match and dtype_match) or observed.device != reference.device:
         return fields
     if observed.dtype not in _FLOAT_DTYPES:
         return fields
@@ -177,7 +185,7 @@ def metric_fields(observed: torch.Tensor, reference: torch.Tensor) -> dict[str, 
 def within_tolerance(
     observed: torch.Tensor, reference: torch.Tensor, *, atol: float, rtol: float
 ) -> bool:
-    """Exact shape/dtype, elementwise finite tolerance, non-finite bit gating."""
+    """Exact shape/dtype/device, elementwise finite tolerance, non-finite bit gating."""
     for name, value in (("atol", atol), ("rtol", rtol)):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{name} must be a nonnegative finite real number")
@@ -185,7 +193,11 @@ def within_tolerance(
             raise ValueError(f"{name} must be a nonnegative finite real number")
     if not isinstance(observed, torch.Tensor) or not isinstance(reference, torch.Tensor):
         raise TypeError("observed and reference must be torch.Tensor")
-    if observed.shape != reference.shape or observed.dtype != reference.dtype:
+    if (
+        observed.shape != reference.shape
+        or observed.dtype != reference.dtype
+        or observed.device != reference.device
+    ):
         return False
     if observed.dtype not in _FLOAT_DTYPES:
         return False

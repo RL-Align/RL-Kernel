@@ -53,6 +53,37 @@ def _free_port() -> int:
     return port
 
 
+def _qsa_diagnostic_success_update(*, out_equal: bool, lse_equal: bool, tokens: int):
+    """Success-path diagnostic fields; clears the initial not_run error marker."""
+    return {
+        "status": "passed" if (out_equal and lse_equal) else "failed",
+        "error": None,
+        "scope": "exchange_module_diagnostic_only",
+        "output_bitwise_equal": bool(out_equal),
+        "lse_bitwise_equal": bool(lse_equal),
+        "tokens": tokens,
+        "input_distinct": True,
+    }
+
+
+def test_nccl_diagnostic_success_update_clears_not_run_and_reports_booleans():
+    diagnostic: dict[str, object] = {
+        "rank": 0,
+        "status": "failed",
+        "error": "not_run",
+        "output_bitwise_equal": False,
+        "lse_bitwise_equal": False,
+    }
+    diagnostic.update(_qsa_diagnostic_success_update(out_equal=False, lse_equal=True, tokens=2))
+    assert diagnostic["error"] is None
+    assert diagnostic["status"] == "failed"
+    assert diagnostic["output_bitwise_equal"] is False
+    assert diagnostic["lse_bitwise_equal"] is True
+    diagnostic.update(_qsa_diagnostic_success_update(out_equal=True, lse_equal=True, tokens=2))
+    assert diagnostic["status"] == "passed"
+    assert diagnostic["error"] is None
+
+
 def test_nccl_2rank_fixture_geometry_and_patterns_cpu_valid():
     topo = UlyssesSPTopology(2, 0, (1, 3))
     for dtype in _DTYPES:
@@ -336,14 +367,7 @@ def _worker(rank: int, port: int, out_dir: str) -> None:
                 full_lse[:, q_start : q_start + 8].detach().cpu(), local_lse.detach().cpu()
             )
             diagnostic.update(
-                {
-                    "status": "passed" if (out_equal and lse_equal) else "failed",
-                    "scope": "exchange_module_diagnostic_only",
-                    "output_bitwise_equal": bool(out_equal),
-                    "lse_bitwise_equal": bool(lse_equal),
-                    "tokens": t,
-                    "input_distinct": True,
-                }
+                _qsa_diagnostic_success_update(out_equal=out_equal, lse_equal=lse_equal, tokens=t)
             )
         except Exception as exc:  # pragma: no cover - hardware path
             diagnostic["error"] = str(exc)

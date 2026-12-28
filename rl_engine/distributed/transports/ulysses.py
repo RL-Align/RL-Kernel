@@ -35,7 +35,7 @@ def _normalize_device(device: Any) -> tuple[str, int | None] | None:
             return "cuda", None
         if device.startswith("cuda:"):
             suffix = device[5:]
-            if suffix.isdigit():
+            if suffix.isascii() and suffix.isdigit():
                 return "cuda", int(suffix)
         raise UlyssesSPError(f"invalid device {device!r}")
     if isinstance(device, torch.device):
@@ -116,11 +116,14 @@ class TorchDistributedUlyssesTransport:
         supported = backend in {"gloo", "nccl"}
         device_type = {"gloo": "cpu", "nccl": "cuda", "rccl": "cuda"}.get(backend)
         current_cuda_device: int | None = None
-        try:
-            if torch.cuda.is_available():
-                current_cuda_device = int(torch.cuda.current_device())
-        except Exception as exc:
-            observe_error = observe_error or f"current_device failed: {type(exc).__name__}: {exc}"
+        if device_type == "cuda":
+            try:
+                if torch.cuda.is_available():
+                    current_cuda_device = int(torch.cuda.current_device())
+            except Exception as exc:
+                observe_error = (
+                    observe_error or f"current_device failed: {type(exc).__name__}: {exc}"
+                )
         configured_device, configured_error = self._configured_device_string()
         if configured_error and observe_error is None:
             observe_error = configured_error

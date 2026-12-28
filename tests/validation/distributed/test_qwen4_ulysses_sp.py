@@ -761,6 +761,42 @@ def test_gdn_multistep_state_mapping(gdn_sp2_steps2):
         assert report["status"] == "passed"
 
 
+def test_gdn_proxy_fidelity_sp1_aggregates_control_failure_across_ranks(monkeypatch):
+    # Prewarm the cached oracle so the wrapped reference only runs in the harness body.
+    v._gdn_oracle_self_check_cached.cache_clear()
+    v._gdn_oracle_self_check()
+    original = v.gdn_batched_reference
+    calls = {"count": 0}
+
+    def corrupt_rank0_no_exchange_output(*args, **kwargs):
+        out, state = original(*args, **kwargs)
+        calls["count"] += 1
+        # Call order per step: SP1 batched, r0 direct, r0 post-exchange, r1 direct,
+        # r1 post-exchange. Perturb only r0's post-exchange output.
+        if calls["count"] == 3:
+            out = out + 1.0
+        return out, state
+
+    monkeypatch.setattr(v, "gdn_batched_reference", corrupt_rank0_no_exchange_output)
+    report = v.run_qwen4_gdn_sp_equivalence(
+        sp_size=2,
+        sequence_lengths=(1, 1),
+        activation_dtype=torch.float32,
+        state_dtype=torch.float32,
+        seed=33,
+    )
+    assert calls["count"] == 5
+    assert report["checks"]["r0.step1.control.no_exchange_output"]["status"] == "failed"
+    assert report["checks"]["r1.step1.control.no_exchange_output"]["status"] == "passed"
+    step_diag = report["diagnostic"]["step1"]
+    assert step_diag["ranks"]["r0"]["status"] == "control_failure"
+    assert step_diag["ranks"]["r1"]["status"] != "control_failure"
+    # Step-level SP1 proxy fidelity must reflect any rank's control failure, not only
+    # the last rank's iteration that previously overwrote it.
+    assert step_diag["proxy_fidelity_sp1"]["output"]["status"] == "control_failure"
+    assert step_diag["proxy_fidelity_sp1"]["state"]["status"] == "control_failure"
+
+
 def test_gdn_validation_caps_and_errors():
     for kwargs in (
         {"sp_size": 3},
@@ -941,6 +977,7 @@ def test_suite_manifest_loader_consumer_and_invalid_manifests(tmp_path):
         lambda d: d["cases"][0].update(runner="unknown"),
         lambda d: d["cases"][0]["kwargs"].pop("sp_size"),
         lambda d: d["cases"][0]["kwargs"].update(unknown_kw=1),
+        lambda d: d["cases"][2]["kwargs"].update(extra=1),
         lambda d: d["cases"].append(dict(d["cases"][0])),
         lambda d: d["cases"][0]["kwargs"].update(document_lengths="22"),
         lambda d: d["cases"][0]["kwargs"].update(activation_dtype="float64"),
@@ -953,5 +990,17 @@ def test_suite_manifest_loader_consumer_and_invalid_manifests(tmp_path):
     for path in bad_cases:
         with pytest.raises(v.UlyssesSPError):
             v.load_qwen4_ws2_suite(str(path))
+    with pytest.raises(TypeError):
+        v.run_qwen4_ws2_suite(
+            {
+                "cases": [
+                    {
+                        "name": "gdn_extra",
+                        "runner": "run_qwen4_gdn_sp_equivalence",
+                        "kwargs": {"sp_size": 1, "sequence_lengths": [1, 1], "extra": 1},
+                    }
+                ]
+            }
+        )
     with pytest.raises(v.UlyssesSPError):
         v.load_qwen4_ws2_suite(str(tmp_path / "missing.json"))

@@ -59,6 +59,30 @@ def test_raw_bitwise_and_mismatch_stats_edge_cases():
     assert em["bitwise_equal"] and em["mismatched_elements"] == 0
 
 
+def test_device_mismatch_returns_clean_mismatch_without_error():
+    cpu = torch.zeros(2, dtype=torch.float32)
+    meta = torch.zeros(2, dtype=torch.float32, device="meta")
+    assert raw_bitwise_equal(cpu, meta) is False
+    assert raw_bitwise_equal(meta, cpu) is False
+    stats = raw_mismatch_stats(cpu, meta)
+    assert stats["shape_match"] is True and stats["dtype_match"] is True
+    assert stats["bitwise_equal"] is False
+    assert stats["mismatched_elements"] is None and stats["first_flat_index"] is None
+    assert stats["total_elements"] == 2
+    for metrics in (metric_stats(cpu, meta), metric_fields(meta, cpu)):
+        assert metrics["shape_match"] is True and metrics["dtype_match"] is True
+        assert metrics["max_abs_diff"] is None
+        assert metrics["max_rel_diff"] is None
+        assert metrics["max_ulp_distance"] is None
+        assert metrics["finite_pairs"] is None
+        assert metrics["mismatched_nonfinite_elements"] is None
+        assert metrics["nonfinite_bitwise_equal"] is None
+    assert within_tolerance(cpu, meta, atol=1.0, rtol=1.0) is False
+    assert within_tolerance(meta, cpu, atol=1.0, rtol=1.0) is False
+    passed, budget = within_dtype_budget(cpu, meta)
+    assert passed is False and budget == {"dtype": "float32", "atol": 1e-5, "rtol": 1e-4}
+
+
 def test_metric_stats_ulp_and_nonfinite():
     ref = torch.tensor([0.0, -0.0, float("inf"), float("nan"), 1.0], dtype=torch.float32)
     obs = torch.tensor([-0.0, 0.0, float("inf"), float("nan"), 1.0], dtype=torch.float32)

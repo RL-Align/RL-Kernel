@@ -515,7 +515,9 @@ PyTorch without injecting a fake `WORLD`.
   `configured_device` (normalized explicit `device` or `None`; accepted `None`, `"cpu"`,
   `torch.device("cpu")`, `"cuda"`, `torch.device("cuda")`, `"cuda:<idx>"`,
   `torch.device("cuda", idx)`, nonnegative int -> `cuda:<int>`; bools/other invalid),
-  `current_cuda_device` (int when CUDA available else `None`), `observe_error` (caught
+  `current_cuda_device` (int for CUDA backends `nccl`/`rccl` when CUDA is available
+  else `None`; never queried for Gloo/CPU or unknown backends so parent processes do
+  not initialize CUDA before fork-started Gloo workers), `observe_error` (caught
   exceptions from backend/get_device).
 - `preflight(record)` calls `all_gather_object`; runtime failure/timeout wraps as
   `UlyssesSPUnavailable`. `all_to_all_single` validates 1-D-or-higher contiguous input,
@@ -534,7 +536,8 @@ PyTorch without injecting a fake `WORLD`.
 - Device rules: `device_type` observation is the exact common device type of all role
   tensors; it must equal `backend_device_type`; NCCL/RCCL require CUDA tensors on the
   exact `current_cuda_device` (and equal to configured device when given); Gloo requires
-  CPU tensors (configured device must be CPU/None). Explicit configured mismatches are
+  CPU tensors (configured device must be CPU/None and `current_cuda_device` is `None`
+  because CUDA is never queried on the Gloo/CPU path). Explicit configured mismatches are
   recorded observation errors, not local raises. `device=None` therefore accepts CPU on
   Gloo and current CUDA on NCCL **only**; RCCL never reaches device rules because it
   fails closed as unsupported first.
@@ -604,8 +607,10 @@ empty/`None` and transport observations validated as below; `transport.rank ==
 record["transport"]["group_rank"] == record["sp_rank"]` and `transport.world_size ==
 group_world_size == topology.sp_size` are required (custom transports with inconsistent
 attributes fail validation). Passing both `group` and `transport` non-None is an
-observation error for `P>1` (both ignored at `P=1`), but the supplied `transport`
-performs the required preflight collective so all reachable ranks still synchronize;
+observation error for `P>1` and raises local `UlyssesSPError` at `P=1` (a lone
+supplied `group` or `transport` object is still ignored at `P=1` without inspection),
+but the supplied `transport` performs the required preflight collective so all
+reachable ranks still synchronize;
 if the supplied transport has missing/non-callable required methods or cannot perform
 preflight, `UlyssesSPUnavailable` is raised. Indexless CUDA `device`/`torch.device("cuda")` normalizes to the
 current CUDA index at observation time (`configured_device = cuda:<current_cuda_device>`);
@@ -615,9 +620,9 @@ Local validation: for `P>1`, errors are recorded in `validation_ok`/errors and n
 raised locally; at `P=1`, op/role/geometry/role-tensor-common-device-and-supported device type
 (`"cpu"`/`"cuda"`)/`general_errors` checks
 raise `UlyssesSPError` (including nonempty `general_errors`), while transport checks
-below and
-the `group`/`transport` conflict are **P>1 only** and are skipped at `P=1` without
-inspecting `group`, `transport`, or `torch.distributed`:
+below are **P>1 only** and are skipped at `P=1` without inspecting `group`, `transport`
+or `torch.distributed`; the exception is that supplying both `group` and `transport`
+non-None raises local `UlyssesSPError` at `P=1` too:
 - `op` nonempty str; `observations` must be a nonempty sequence of
   `UlyssesRoleObservation` instances (wrong element type/empty sequence is an
   observation error for `P>1` and `UlyssesSPError` at `P=1`); unique nonempty role names;
@@ -769,17 +774,18 @@ Generic helpers live in `rl_engine/validation/common/tensor_comparison.py`:
 pattern equality including NaN payloads and signed zeros; returns `bitwise_equal`,
 `expected_shape`, `observed_shape`, `expected_dtype`, `observed_dtype`, `shape_match`,
 `dtype_match`, `mismatched_elements`, `total_elements`, `first_flat_index`; exact shape
-AND dtype must match for equality — same-numel reshape or dtype reinterpretation is
-`failed`
+AND dtype AND device must match for equality — same-numel reshape, dtype
+reinterpretation, or a cross-device pair is `failed`
 (`bitwise_equal=false`, `mismatched_elements=None`, `first_flat_index=None`,
-`total_elements=expected_count`); for matching shape/dtype counts are exact element
+`total_elements=expected_count`) without raising PyTorch device-mismatch errors; for
+matching shape/dtype/device counts are exact element
 mismatch counts and `first_flat_index` is a 0-based flat element index in C order or
 `None`;
 empty equal tensors have `bitwise_equal=true`, but harness reports check status `empty`
 when expected count is 0), `metric_stats` (requires matching floating dtype in `{float32,float16,bfloat16}`;
 returns `shape_match`/`dtype_match` computed independently from the actual shapes/dtypes,
-and all metric/nonfinite fields `None` on any shape/dtype mismatch or non-floating/
-unsupported dtype; returns `{shape_match, dtype_match, max_abs_diff, max_rel_diff,
+and all metric/nonfinite fields `None` on any shape/dtype/device mismatch or
+non-floating/unsupported dtype; returns `{shape_match, dtype_match, max_abs_diff, max_rel_diff,
 max_ulp_distance, finite_pairs, mismatched_nonfinite_elements,
 nonfinite_bitwise_equal}` where ULP keys cover FP16/BF16/FP32 sign-magnitude bits;
 differences
@@ -796,8 +802,8 @@ non-finite element in either tensor has identical bits in both (vacuously true w
 non-finite elements), `mismatched_nonfinite_elements` counts violations; on shape/dtype
 mismatch `shape_match`/`dtype_match` report the individual mismatch and all
 metric/nonfinite fields are `None`),
-`within_tolerance(observed, reference, *, atol, rtol)` is true iff exact shape and dtype
-match with a floating dtype in `{float32,float16,bfloat16}` (non-floating inputs return
+`within_tolerance(observed, reference, *, atol, rtol)` is true iff exact shape, dtype,
+and device match with a floating dtype in `{float32,float16,bfloat16}` (non-floating inputs return
 false for tolerance comparisons; raw-bit comparison still uses raw bytes), every finite
 pair (cast to float64) satisfies elementwise `|observed - reference|
 <= atol + rtol*|reference|` (relative tolerance scales with each reference element, not
@@ -816,9 +822,12 @@ parameter); the following truth table is authoritative for `metric_stats` and
 | shape-only mismatch | false / true | all `None` | tolerance false; budget = expected/reference dtype table budget if expected dtype supported else `{dtype: <expected_name>, atol: None, rtol: None}` |
 | dtype-only mismatch | true / false | all `None` | tolerance false; budget = expected/reference dtype table budget if expected dtype supported else `{dtype: <expected_name>, atol: None, rtol: None}` |
 | both shape/dtype mismatch | false / false | all `None` | same false/budget rule as shape-only mismatch |
+| device-only mismatch (shape/dtype match) | true / true | all `None` | tolerance false; budget = expected/reference dtype table budget if expected dtype supported else `{dtype: <expected_name>, atol: None, rtol: None}` |
 | empty equal floating tensors | true / true | finite metrics `None`, `finite_pairs=0`, nonfinite fields computed | elementwise tolerance vacuously true, nonfinite gating still applies; budget table entry |
-Passing `within_dtype_budget` requires exact shape/dtype match and both tensor dtypes
-in the supported floating set; `budget.dtype` is always the expected/reference dtype.
+Passing `within_dtype_budget` requires exact shape/dtype match, same device, and both
+tensor dtypes in the supported floating set; a device-only mismatch returns false with
+the dtype budget instead of raising; `budget.dtype` is always the expected/reference
+dtype.
 Dtype budget table (shared by `within_dtype_budget`; oracle tolerances are explicit
 per-case overrides): `float32 {atol:1e-5, rtol:1e-4}`, `float16 {atol:1e-3,
 rtol:1e-2}`, `bfloat16 {atol:1e-3, rtol:1.6e-2}`. These are **harness-local
@@ -1443,7 +1452,8 @@ norm_weight_per_head=False, channel_order=("q", "k", "v")) -> dict`:
    per-rank** with rank-qualified entries `diagnostic["step<k>"]["ranks"]["r<r>"]`.
    Each rank entry has `output` and `state` structs plus `proxy_fidelity_sp_local`
    (local per-head vs local batched for that rank); top-level step diagnostic also has
-   `proxy_fidelity_sp1` (SP1 per-head vs SP1 batched, identical on all ranks),
+   `proxy_fidelity_sp1` (SP1 per-head vs SP1 batched, identical on all ranks;
+   computed once per step with control failure aggregated across all ranks),
    `cpu_capability`, `ambient_torch_num_threads`, `execution_torch_num_threads`.
    Per tensor struct fields: `{bitwise_equal, expected_shape, observed_shape,
    expected_dtype, observed_dtype, shape_match, dtype_match, mismatched_elements,
@@ -1451,8 +1461,9 @@ norm_weight_per_head=False, channel_order=("q", "k", "v")) -> dict`:
    nonfinite_bitwise_equal, finite_pairs, max_abs_diff, max_rel_diff, max_ulp_distance,
    within_dtype_budget, budget: {dtype, atol, rtol}}`. Proxy polarity: `proxy_fidelity_sp_local` reference =
    local per-head canonical, observed = local batched; `proxy_fidelity_sp1` reference =
-   SP1 per-head canonical, observed = SP1 batched; each rank's per-step `output`/`state`
-   diagnostic reference = SP1 batched slice, observed = local batched. A
+   SP1 per-head canonical, observed = SP1 batched with `control_failure` applied if any
+   rank has a step-control or persistent-ownership failure; each rank's per-step
+   `output`/`state` diagnostic reference = SP1 batched slice, observed = local batched. A
    shape/dtype mismatch is always `unexpected_drift` (metric fields `None`,
    `within_dtype_budget=false`, `budget` still reports the expected dtype budget).
    Control checks are every `control.*` suffix (`control.ownership.*`,
@@ -1536,7 +1547,8 @@ asserted in pytest tests; backward is not part of the harness report dict.
 | invalid role tensor/geometry/dtype/device (including nested tensors rejected via `is_nested` before any `.shape`/shape transform), wrapper shape, `expected_global_heads`; empty observations; `general_errors`/role `error` | `UlyssesSPError` | observation -> `UlyssesSPPreflightError` on every rank |
 | nested output gradient passed to public `Tensor.backward` | N/A | PyTorch autograd rejects nested gradients before entering the custom backward (strided nested: `RuntimeError: Internal error: NestedTensorImpl doesn't support sizes...`; jagged may fail earlier with a shape-mismatch `RuntimeError`); documented caller precondition, not synchronized preflight |
 | `TorchDistributedUlyssesTransport` invalid `device` syntax at construction | `UlyssesSPError` | `UlyssesSPError` |
-| transport backend/API/device/group/configured mismatch; `group`+`transport` both set; `observe_error`; malformed transport observation/attributes/inconsistent metadata | Ignored / N/A (`P=1` does not inspect transport or dist) | observation -> `UlyssesSPPreflightError` on every rank |
+| transport backend/API/device/group/configured mismatch; `observe_error`; malformed transport observation/attributes/inconsistent metadata | Ignored / N/A (`P=1` does not inspect transport or dist) | observation -> `UlyssesSPPreflightError` on every rank |
+| `group` and `transport` both supplied | local `UlyssesSPError` | observation -> `UlyssesSPPreflightError` on every rank |
 | simulation split/shape/type/CPU/nested-tensor errors | `UlyssesSPError` | `UlyssesSPError` |
 | public topology/layout/slicing helper invalid input (including `slice_*`, `slice_norm_weight`, `reorder_local_conv_channels`, nested tensors) | `UlyssesSPError` | `UlyssesSPError` |
 | dist unavailable/uninitialized, missing `all_gather_object`, cannot join group, supplied transport missing/non-callable `observe`/`preflight`/`all_to_all_single`, collective runtime failure/timeout | N/A (`P=1` ignores dist) | local `UlyssesSPUnavailable` |
@@ -1584,7 +1596,8 @@ Modules:
   `document_lengths`/`sequence_lengths`/`shard_lengths`/`channel_order` to
   tuples, validates runner in
   the two allowed names and kwargs types, and rejects unknown fields/kwargs/invalid
-  types with `UlyssesSPError`; required kwargs per runner (`sp_size` mandatory) and
+  types with `UlyssesSPError` (including any `extra` kwarg; the consumer passes kwargs
+  through without popping fields); required kwargs per runner (`sp_size` mandatory) and
   duplicate case names are rejected. Record schema/type rules are defined in §4.
   Consumer asserts schema + controls/self-checks pass;
   `status=="passed"` is asserted only when the recorded environment fingerprint (torch
@@ -1639,7 +1652,8 @@ Tests (CPU local; GPU-gated):
 
 - `tests/distributed/collectives/test_ulysses_sp.py` (`ws2`): topology invariants
   and methods (bool rejection, `equal` remainder/rank0, zero/uneven shards, P=1
-  strided/initialized-group/ignored args, no dist access), simulation oracle and
+  strided/lone ignored group-or-transport/group+transport conflict error, no dist
+  access), simulation oracle and
   hand-computed P=4 permutation oracle (distinct values per token/head/dim), send/receive
   pack helpers, inverse round-trip and pack-helper comparison against the independent
   simulation oracle (raw comparison helpers are tested in `test_tensor_comparison.py`).
@@ -1795,7 +1809,9 @@ Tests (CPU local; GPU-gated):
   `DeterministicCPAttentionReferenceOp(strict_bitwise=True)`, gathers every rank's
   record, and writes sidecar `qsa_cuda_reference_head_slice` with
   `status` aggregate over per-rank `ranks` entries (`output_bitwise_equal`/
-  `lse_bitwise_equal`) under `scope="exchange_module_diagnostic_only"`; a mismatch
+  `lse_bitwise_equal`) under `scope="exchange_module_diagnostic_only"`; successful
+  diagnostic completion records actual boolean values with `error: null`, while
+  `error` stores the exception text only for a raised diagnostic failure; a mismatch
   does not gate exchange/autograd tests (CUDA GEMM head-shape algorithm changes can
   affect arithmetic independently of exchange). Pass-gating reference-op arithmetic
   invariance remains a separate WS1-owned hardware-gated test or maintainer waiver;

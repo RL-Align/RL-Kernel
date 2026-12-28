@@ -125,6 +125,16 @@ def test_state_and_conv_slicing_helpers():
     assert torch.equal(ls_sd, ls2)
     with pytest.raises(UlyssesSPError):
         slice_gdn_conv_channels(w2, b2, st2.to(torch.float16), s2, conv_width=4)
+    for bad_state in (None, 1.0, [0.0] * 96, "state"):
+        with pytest.raises(UlyssesSPError):
+            slice_gdn_conv_channels(w2, b2, bad_state, s2, conv_width=4)  # type: ignore[arg-type]
+    nested_state = torch.nested.nested_tensor(
+        [torch.zeros(1, 16, 3), torch.zeros(1, 16, 3)], layout=torch.strided
+    )
+    with pytest.raises(UlyssesSPError):
+        slice_gdn_conv_channels(w2, b2, nested_state, s2, conv_width=4)
+    with pytest.raises(UlyssesSPError):
+        slice_gdn_conv_channels(w2, b2, st2.to(device="meta"), s2, conv_width=4)
     # Mixed allowed dtypes are accepted and preserved.
     lw_bf, lb_bf, ls_bf = slice_gdn_conv_channels(
         w2.to(torch.bfloat16), b2.to(torch.float16), st2.to(torch.bfloat16), s2, conv_width=4
