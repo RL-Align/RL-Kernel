@@ -25,6 +25,7 @@ from rl_engine.integrations.miles.k31_mode_switch import (  # noqa: E402
     MilesModeSwitchError,
     compare_independent_logprobs,
     compare_independent_logprobs_ref,
+    has_cuda_kernels,
     independent_selected_logp,
     miles_k31_mode_context,
 )
@@ -55,14 +56,19 @@ def _pytorch_selected_logp(logits: torch.Tensor, token_ids: torch.Tensor) -> tor
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required"
     gpu_name = torch.cuda.get_device_name(0)
+    if "H20" not in gpu_name.split() or not has_cuda_kernels():
+        raise RuntimeError("H20 and native CUDA audit kernels required")
     out_dir = Path("docs/assets/validation/kimi-k31-miles-mode-switch")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Consistency & Mode Policy Matrix
     torch.manual_seed(42)
-    logits = torch.randn((64, 20480), device="cuda", dtype=torch.bfloat16)
+    # Separate projections model independent trainer and rollout forwards on a fixed fixture.
+    hidden = torch.randn((64, 128), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((128, 20480), device="cuda", dtype=torch.bfloat16)
+    logits = hidden @ weight
     toks = torch.randint(0, 20480, (64,), device="cuda", dtype=torch.int64)
-    rollout_lp, _ = independent_selected_logp(logits, toks)
+    rollout_lp, _ = independent_selected_logp(hidden @ weight, toks)
 
     cases: list[tuple[str, int, str]] = []
 
@@ -81,6 +87,7 @@ def main() -> None:
     # (3) STRICT aligned independent recompute
     with miles_k31_mode_context("strict", "moonshotai/Kimi-K3.1-Pro") as sw:
         p = sw.audit_step_logprobs(trainer_logits=logits, token_ids=toks, rollout_logp=rollout_lp)
+        assert p.logp_audit is not None
         ok = p.strict_gate_passed and p.logp_audit["bitwise_mismatches"] == 0
         cases.append(("K3.1 STRICT\nAligned Logp", 0 if ok else 1, "PASS: 0-bit exact"))
 
@@ -95,7 +102,7 @@ def main() -> None:
         compare_independent_logprobs(rollout_lp, rollout_lp, require_independent_storage=True)
     except MilesModeSwitchError:
         alias_caught = True
-    cases.append(("Reused Logp\nAlias Gate", 1 if alias_caught else 0, "rejected_aliased_ptr"))
+    cases.append(("Reused Logp\nAlias Gate", 0 if alias_caught else 1, "rejected_aliased_ptr"))
 
     # (6) STRICT rejects drifted logp
     drifted = rollout_lp.clone()
@@ -106,7 +113,7 @@ def main() -> None:
             sw.audit_step_logprobs(trainer_logits=logits, token_ids=toks, rollout_logp=drifted)
         except MilesModeSwitchError:
             drift_caught = True
-    cases.append(("STRICT Drift\nGate (2e-3)", 1 if drift_caught else 0, "rejected_logp_drift"))
+    cases.append(("STRICT Drift\nGate (2e-3)", 0 if drift_caught else 1, "rejected_logp_drift"))
 
     # (7) STRICT rejects fallback
     fb_caught = False
@@ -115,10 +122,12 @@ def main() -> None:
             sw.record_fallback("dsa_attn", "eager_fallback")
         except MilesModeSwitchError:
             fb_caught = True
-    cases.append(("STRICT Mode\nFallback Gate", 1 if fb_caught else 0, "rejected_fallback"))
+    cases.append(("STRICT Mode\nFallback Gate", 0 if fb_caught else 1, "rejected_fallback"))
 
     print(f"=== Item 42 Miles Mode Switch Matrix on {gpu_name} ===")
-    for lbl, code, note in cases:
+    if any(code for _, code, _ in cases):
+        raise RuntimeError(f"mode gate failures: {[lbl for lbl, code, _ in cases if code]}")
+    for lbl, _, note in cases:
         print(f"  {lbl.replace(chr(10), ' '):26s} -> {note}")
 
     # 2. Performance & Roofline Benchmarks (Pure GPU kernel timing)
@@ -200,7 +209,7 @@ def main() -> None:
     ax.set_ylim(0, 1.38)
     ax.set_yticks([])
     for idx, (_, code, note) in enumerate(cases):
-        tag_txt = "0-BIT\nVERIFIED" if code == 0 else "FAIL-CLOSED\nCAUGHT"
+        tag_txt = "VERIFIED" if code == 0 else "FAILED"
         ax.text(
             idx,
             0.52,
@@ -226,8 +235,8 @@ def main() -> None:
         fontsize=11.5,
         fontweight="bold",
     )
-    for sp in ("top", "right", "left"):
-        ax.spines[sp].set_visible(False)
+    for spine in ("top", "right", "left"):
+        ax.spines[spine].set_visible(False)
     fig.tight_layout()
     fig.savefig(out_dir / "milesmode-parity.png", bbox_inches="tight")
     plt.close(fig)
@@ -244,7 +253,7 @@ def main() -> None:
     sps = [float(r["speedup"]) for r in perf_rows]
 
     h = 0.36
-    ax1.barh(y - h / 2, ba_us, h, label="PyTorch Reference (us)", color="#94A3B8")
+    ax1.barh(y - h / 2, ba_us, h, label="FP32 log_softmax / eager compare", color="#94A3B8")
     ax1.barh(y + h / 2, cu_us, h, label="K3.1 Single-Pass CUDA (us)", color="#2563EB")
     ax1.set_xscale("log")
     ax1.set_yticks(y)
@@ -252,7 +261,7 @@ def main() -> None:
     ax1.invert_yaxis()
     ax1.set_xlabel("Latency (us, log scale -- lower is better)")
     ax1.set_title("CUDA Kernel vs PyTorch Latency")
-    for idx, (c_val, sp) in enumerate(zip(cu_us, sps)):
+    for idx, (c_val, sp) in enumerate(zip(cu_us, sps, strict=True)):
         ax1.text(
             c_val * 1.15,
             idx + h / 2,
