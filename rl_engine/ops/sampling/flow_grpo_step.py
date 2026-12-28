@@ -1,75 +1,52 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""The Flow-GRPO steps, RFC #1477 row 14.
+"""The Flow-GRPO steps of the engine, RFC #1477 row 14.
 
-``flow_sde_step`` gives one sample with a contiguous latent the bits of Miles 300da2ae78bf, and
-``flow_ode_step`` gives those of SGLang 9ac3a64545c4, both Apache-2.0.
+Both have the bits of SGLang 9ac3a64545c4 (Apache-2.0). The trainer scores the recorded latent with
+``score_tensor_step``.
 """
 
-import math
-from typing import NamedTuple
+from torch import Tensor
 
-import torch
-
-
-class SdeStep(NamedTuple):
-    prev_sample: torch.Tensor
-    log_prob: torch.Tensor
-    prev_mean: torch.Tensor
-    noise_std: torch.Tensor
+from rl_engine.ops.sampling.sde_step import RecordedStep, score_tensor_step
 
 
 def flow_sde_step(
-    model_output: torch.Tensor,
-    sample: torch.Tensor,
-    sigmas: torch.Tensor,
-    next_sigmas: torch.Tensor,
-    sigma_max: torch.Tensor,
+    velocity: Tensor,
+    sample: Tensor,
+    noise: Tensor,
     *,
+    sigma: Tensor,
+    sigma_next: Tensor,
+    sigma_max: Tensor,
     noise_level: float,
-    noise: torch.Tensor | None = None,
-    prev_sample: torch.Tensor | None = None,
-) -> SdeStep:
-    """One FP32 step, for the engine with ``noise`` or the trainer with a recorded ``prev_sample``.
+) -> tuple[Tensor, RecordedStep]:
+    """The next latent, and its score as the trainer computes it. Not from the noise, whose score
+    has other bits."""
 
-    The sigmas have the shape [B], and ``sigma_max`` is the second one of the schedule. The
-    log-probability always comes from the next latent, never from the noise.
+    def score(observed: Tensor) -> RecordedStep:
+        return score_tensor_step(
+            sample,
+            velocity.float(),
+            observed,
+            sigma=sigma,
+            sigma_next=sigma_next,
+            sigma_max=sigma_max,
+            noise_level=noise_level,
+            sde_type="sde",
+        )
+
+    step = score(sample)  # Mean and noise scale do not depend on the observed latent.
+    next_sample = step.mean + noise * step.noise_scale.view(-1, *[1] * (sample.ndim - 1))
+    return next_sample, score(next_sample)
+
+
+def flow_ode_step(velocity: Tensor, sample: Tensor, sigma: Tensor, sigma_next: Tensor) -> Tensor:
+    """The next latent in FP32 without noise. All samples share the two scalar sigmas.
+
+    A scalar on the device of the BF16 ``velocity`` does not promote it, so ``dt`` and its product
+    round to BF16. A scalar on the CPU would stay in FP32.
     """
-    view = (-1, *[1] * (sample.ndim - 1))
-    sigma, next_sigma, sigma_max = (x.view(view) for x in (sigmas, next_sigmas, sigma_max))
-    dt = next_sigma - sigma
-    # At sigma = 1 the noise scale would divide by zero, and sigma_max takes its place there.
-    guarded = torch.where(torch.isclose(sigma, sigma.new_tensor(1.0)), sigma_max, sigma)
-    std_dev_t = torch.sqrt(sigma / (1 - guarded)) * noise_level
-    prev_mean = (
-        sample * (1 + std_dev_t**2 / (2 * sigma) * dt)
-        + model_output * (1 + std_dev_t**2 * (1 - sigma) / (2 * sigma)) * dt
-    )
-    noise_std = std_dev_t * torch.sqrt(-dt)
-    if not (noise_std > 0).all():
-        raise ValueError("a step without added noise has no log-probability")
-    if prev_sample is None:
-        assert noise is not None
-        prev_sample = prev_mean + noise * noise_std
-    log_prob = (
-        -((prev_sample.detach() - prev_mean) ** 2) / (2 * noise_std**2)
-        - torch.log(noise_std)
-        - math.log(math.sqrt(2 * math.pi))
-    )
-    # The bits of a mean depend on the memory layout and on the other samples of the call.
-    log_prob = torch.stack([x.mean() for x in log_prob.contiguous()])
-    return SdeStep(prev_sample, log_prob, prev_mean, noise_std.view(-1))
-
-
-def flow_ode_step(
-    model_output: torch.Tensor,
-    sample: torch.Tensor,
-    sigma: torch.Tensor,
-    next_sigma: torch.Tensor,
-) -> torch.Tensor:
-    """Next latent in FP32 without noise. All samples share the two scalar sigmas.
-
-    A scalar does not promote the BF16 ``model_output``. ``dt`` and its product round to BF16.
-    """
-    return sample + (next_sigma - sigma) * model_output
+    dt = (sigma_next - sigma).to(sample.device)
+    return sample + dt * velocity
