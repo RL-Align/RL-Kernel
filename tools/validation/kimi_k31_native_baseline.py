@@ -39,12 +39,16 @@ PINS = {
 }
 MILES_REV = PINS["image"]["miles"]
 GPU_SKUS = ("H200", "B200")
+NODES = 4
+GPUS_PER_NODE = 8
 # Switches that only record evidence: an adapter save after every update (the recipe saves every
 # 5 rollouts and after the last) and Miles' own rollout dump. Neither changes what is trained.
 OBSERVATION_ONLY = ("--save-interval", "--save-debug-rollout-data")
 MANIFEST_DIGEST = "28ba3c02780a72d305f4c9fa0c2290ac74b8a80832438f98481e23ddc2bc621b"
 SHARDS = 96
 SHA = re.compile(r"[0-9a-f]{40}")
+# Miles builds parts of its downstream command as shell text. Keep paths conservative
+# rather than assuming argv-list safety propagates into the upstream launcher.
 SAFE = re.compile(r"[A-Za-z0-9_./-]+")
 
 
@@ -116,7 +120,7 @@ def build_plan(args):
         "--num-rollout",
         str(args.steps),
         "--num-gpus-per-node",
-        "8",
+        str(GPUS_PER_NODE),
         "--megatron-path",
         str(checked_path(args.megatron_dir)),
         "--sglang-path",
@@ -153,8 +157,8 @@ def build_plan(args):
         "topology": {
             "gpu": RECIPE_HARDWARE,
             "gpu_actual": sku,
-            "nodes": 4,
-            "gpus_per_node": 8,
+            "nodes": NODES,
+            "gpus_per_node": GPUS_PER_NODE,
             "actor": {"tp": 4, "pp": 4, "cp": 2, "ep": 8},
             "rollout": {"tp": 32, "ep": 32, "attention_dp": 4},
         },
@@ -178,22 +182,26 @@ def build_plan(args):
     }
 
 
-def require_cluster_resources(nodes, cluster_resources):
+def require_cluster_resources(nodes, cluster_resources, available_resources=None):
+    """Validate both cluster shape and unreserved GPU capacity before a paid run."""
     gpu_counts = [
         node["Resources"]["GPU"]
         for node in nodes
         if node["Alive"] and node["Resources"].get("GPU", 0)
     ]
-    if gpu_counts != [8] * 4:
+    if sorted(gpu_counts) != [GPUS_PER_NODE] * NODES:
         raise ValueError("Full recipe requires four live 8-GPU nodes")
-    if cluster_resources.get("GPU") != 32:
-        raise ValueError("Expected exactly 32 GPUs")
+    expected = NODES * GPUS_PER_NODE
+    if cluster_resources.get("GPU") != expected:
+        raise ValueError(f"Expected exactly {expected} GPUs")
+    if available_resources is not None and available_resources.get("GPU", 0) < expected:
+        raise ValueError("Insufficient unreserved GPUs for the full recipe")
 
 
 def require_gpu_names(names, sku):
     """Every GPU the job sees must be the SKU the ledger states (``nvidia-smi`` names)."""
-    if len(names) != 32 or any(sku not in name for name in names):
-        raise ValueError(f"Expected 32 {sku} GPUs, got {sorted(set(names))} x{len(names)}")
+    if len(names) != NODES * GPUS_PER_NODE or any(sku not in name for name in names):
+        raise ValueError(f"Expected {NODES * GPUS_PER_NODE} {sku} GPUs, got {sorted(set(names))} x{len(names)}")
 
 
 def pinned_shard_sizes():
@@ -226,6 +234,9 @@ def check_checkpoint_report(report, checkpoint, sizes):
 
 
 def preflight(args, plan, output):
+    # Fail before hashing the 1.56 TB checkpoint or starting Ray.
+    if not args.confirm_cluster:
+        raise ValueError("Confirm GPU SKU, fabric, image and host capacity on all nodes")
     for path, expected in (
         (args.miles_dir, plan["miles_revision"]),
         (args.megatron_dir, args.megatron_revision),
@@ -270,11 +281,9 @@ def preflight(args, plan, output):
 
     ray.init(address="auto")
     try:
-        require_cluster_resources(ray.nodes(), ray.cluster_resources())
+        require_cluster_resources(ray.nodes(), ray.cluster_resources(), ray.available_resources())
     finally:
         ray.shutdown()
-    if not args.confirm_cluster:
-        raise ValueError("Confirm GPU SKU, fabric, image and host capacity on all nodes")
 
 
 def main():
@@ -320,9 +329,11 @@ def main():
     # the job may have written identity.json / gpu.txt already; a second launch is refused
     output.mkdir(parents=True, exist_ok=True)
     if (output / "plan.json").exists():
-        raise SystemExit(f"{output} already holds a run")
+        raise SystemExit(f"{output} already holds a run; use a new output path")
+    # Persist intent even if the source, checkpoint or GPU preflight fails.
+    (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     preflight(args, plan, output)
-    (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
+    (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith("RL_KERNEL_")}
     env.update(plan["env"])
     with (output / "native.log").open("w") as log:
