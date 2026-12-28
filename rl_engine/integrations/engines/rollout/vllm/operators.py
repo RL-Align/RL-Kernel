@@ -1205,6 +1205,7 @@ class VllmFFNOperator:
         )
         self._last_provenance: dict[str, Any] = {}
         self._packed_inference_binding: tuple[int, int, str] | None = None
+        self._npu_prepare_deferred: bool = False
         self._tp_coordinates: tuple[int, int, Any] | None = None
 
     @property
@@ -1225,14 +1226,24 @@ class VllmFFNOperator:
         ):
             raise RuntimeError("strict Ascend FFN requires bias-free projections")
 
+    @staticmethod
+    def _npu_resolution_tensor(weight: torch.Tensor) -> torch.Tensor:
+        npu = getattr(torch, "npu", None)
+        current_device = getattr(npu, "current_device", None)
+        if callable(current_device):
+            device = torch.device("npu", int(current_device()))
+        else:
+            device = torch.device("npu")
+        return torch.empty(0, dtype=weight.dtype, device=device)
+
     def bind_packed_inference(self, module: Any) -> tuple[int, int]:
         """Bind vLLM's TP group before torch.compile captures the model."""
 
         fused_gate_up = _weight(module.gate_up_proj, "gate_up_proj")
         down = _weight(module.down_proj, "down_proj")
-        # Bind may run while weights are still on CPU in unit tests; hard
-        # accelerator checks belong in ``__call__``.
-        if fused_gate_up.device.type == "npu":
+        # Bind may run while weights are still on CPU during model init or unit
+        # tests; detect NPU via process capability as well as tensor device.
+        if fused_gate_up.device.type == "npu" or _npu_available():
             self._validate_npu_projections(module)
             runtime_platform = "npu"
         elif torch.version.hip is not None:
@@ -1243,8 +1254,11 @@ class VllmFFNOperator:
         if runtime_platform == "npu" and tp_world != 1:
             raise RuntimeError(f"strict Ascend rollout FFN requires TP=1, got TP={tp_world}")
         self._tp_coordinates = (tp_world, tp_rank, tp_group)
+        resolution_tensor = fused_gate_up
+        if runtime_platform == "npu" and fused_gate_up.device.type != "npu":
+            resolution_tensor = self._npu_resolution_tensor(fused_gate_up)
         operator = self._handle.get(
-            fused_gate_up,
+            resolution_tensor,
             topology={
                 "world_size": tp_world,
                 "tensor_parallel_size": tp_world,
@@ -1254,6 +1268,21 @@ class VllmFFNOperator:
         prepare = getattr(operator, "prepare_packed_inference", None)
         if not callable(prepare):
             raise RuntimeError("strict FFN backend lacks packed inference preparation")
+        if runtime_platform == "npu" and (
+            fused_gate_up.device.type != "npu" or down.device.type != "npu"
+        ):
+            # Weights may still live on CPU during model init. Defer device-bound
+            # Ascend preparation until the first NPU forward (which still fails
+            # closed if weights were never moved to NPU).
+            collective_handle, bound_tp_world, backend_id = 0, tp_world, "none"
+            self._packed_inference_binding = (
+                collective_handle,
+                bound_tp_world,
+                backend_id,
+            )
+            self._npu_prepare_deferred = True
+            self._set_runtime_provenance(tp_world, backend_id, runtime_platform=runtime_platform)
+            return collective_handle, bound_tp_world
         collective_handle, bound_tp_world = prepare(
             fused_gate_up,
             down,
@@ -1272,6 +1301,7 @@ class VllmFFNOperator:
             bound_tp_world,
             backend_id,
         )
+        self._npu_prepare_deferred = False
         self._set_runtime_provenance(tp_world, backend_id, runtime_platform=runtime_platform)
         return collective_handle, bound_tp_world
 
@@ -1334,6 +1364,30 @@ class VllmFFNOperator:
                 "context_parallel_size": 1,
             },
         )
+        if runtime_platform == "npu" and self._npu_prepare_deferred:
+            if torch._dynamo.is_compiling():
+                raise RuntimeError(
+                    "strict Ascend rollout FFN weights must be prepared on NPU before "
+                    "torch.compile capture"
+                )
+            prepare = getattr(operator, "prepare_packed_inference", None)
+            if not callable(prepare):
+                raise RuntimeError("strict FFN backend lacks packed inference preparation")
+            collective_handle, bound_tp_world = prepare(
+                fused_gate_up,
+                down,
+                tp_group=tp_group,
+            )
+            backend_id = "none"
+            resolve_backend = getattr(operator, "packed_inference_backend_id", None)
+            if callable(resolve_backend) and collective_handle:
+                backend_id = str(resolve_backend(collective_handle))
+            self._packed_inference_binding = (
+                collective_handle,
+                bound_tp_world,
+                backend_id,
+            )
+            self._npu_prepare_deferred = False
         bound_backend = "unbound"
         if self._packed_inference_binding is not None:
             bound_backend = self._packed_inference_binding[2]

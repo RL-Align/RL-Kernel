@@ -148,6 +148,13 @@ class FrameworkOperatorIntegration:
         if first_call:
             self._persist_readback()
 
+    def _matches_installed_operator(
+        self,
+        expected: Callable[..., Any] | None,
+        selected: Callable[..., Any],
+    ) -> bool:
+        return expected is not None and selected is expected
+
     def record_execution(
         self,
         module: str,
@@ -160,8 +167,9 @@ class FrameworkOperatorIntegration:
 
         normalized = module.strip().lower()
         implementation = self.plan.implementation_for(normalized, self.target)
-        if implementation is Implementation.RL_KERNEL and (
-            selected is not self._rl_kernel_operators.get(normalized)
+        expected = self._rl_kernel_operators.get(normalized)
+        if implementation is Implementation.RL_KERNEL and not self._matches_installed_operator(
+            expected, selected
         ):
             raise RuntimeError(
                 f"{self.framework} {normalized} execution evidence did not use "
