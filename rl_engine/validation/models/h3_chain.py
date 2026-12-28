@@ -225,7 +225,7 @@ GRAD_LEAVES = (
     "transformer_blocks.0.adaln_proj.linear.weight",
     "transformer_blocks.0.adaln_proj.linear.bias",
 )
-BACKWARD_MODES = ("candidate", "candidate_fused", "provider")
+BACKWARD_MODES = ("candidate", "provider")
 
 
 def _flat(value: Any) -> list[torch.Tensor]:
@@ -352,9 +352,8 @@ def run_case(
 def chain_grads(mode: str, registry: KernelRegistry, ctx, upstream) -> list[torch.Tensor]:
     """Parameter gradients of the full chain for one execution mode.
 
-    ``candidate`` runs the four RL-Kernel ops separately, ``candidate_fused``
-    runs projection + gather as ``H3AdaLNModulationCudaOp``, ``provider`` the
-    diffusers path, ``golden`` the FP64 references.
+    ``candidate`` runs the four RL-Kernel ops, ``provider`` the diffusers
+    path, ``golden`` the FP64 references.
     """
 
     leaves = {
@@ -362,25 +361,14 @@ def chain_grads(mode: str, registry: KernelRegistry, ctx, upstream) -> list[torc
     }
     run_ctx = {**ctx, "weights": {**ctx["weights"], **leaves}, "history": {}}
     value = None
-    if mode == "candidate_fused":
-        from rl_engine.backends.cuda.model_specific.minimax_h3.adaln_modulation import (
-            H3AdaLNModulationCudaOp,
-        )
-
-        for stage in STAGES[:2]:
-            value = stage.candidate(registry.get_op(stage.op_type, device="cuda"), run_ctx, value)
-        value = H3AdaLNModulationCudaOp()(
-            value, *adaln_params(run_ctx), ctx["timestep_indices"], ctx["token_tags"]
-        )
-    else:
-        for stage in (s for s in STAGES if s.name in CONDITIONING_STAGES):
-            if mode == "provider":
-                value = stage.provider(run_ctx, value)
-            elif mode == "candidate":
-                op = registry.get_op(stage.op_type, device="cuda")
-                value = stage.candidate(op, run_ctx, value)
-            else:
-                value = stage.golden(golden_op(registry, stage.op_type), run_ctx, value)
+    for stage in (s for s in STAGES if s.name in CONDITIONING_STAGES):
+        if mode == "provider":
+            value = stage.provider(run_ctx, value)
+        elif mode == "candidate":
+            op = registry.get_op(stage.op_type, device="cuda")
+            value = stage.candidate(op, run_ctx, value)
+        else:
+            value = stage.golden(golden_op(registry, stage.op_type), run_ctx, value)
     if value is None:
         raise ValueError("conditioning chain produced no output")
     outputs = list(value)

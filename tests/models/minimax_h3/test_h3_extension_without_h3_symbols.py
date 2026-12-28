@@ -31,7 +31,6 @@ OPS = (
     ("timestep_mlp", "H3TimestepMLPCudaOp", ()),
     ("adaln_projection", "H3AdaLNProjectionCudaOp", ()),
     ("adaln_row_gather", "H3AdaLNRowGatherCudaOp", ()),
-    ("adaln_modulation", "H3AdaLNModulationCudaOp", ()),
     ("rmsnorm", "H3RMSNormCudaOp", ()),
     ("gate_residual", "H3GateResidualCudaOp", ()),
     ("final_adaln_out", "H3FinalAdaLNOutCudaOp", ()),
