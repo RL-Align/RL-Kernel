@@ -1,0 +1,130 @@
+{
+ "epilogue": {
+  "M=64 N=7168": {
+   "fused CUDA k31_mx_epilogue": 0.00902399979531765,
+   "fused CUDA, no re-quant": 0.00863999966531992,
+   "CUDA chain (lora_epilogue_add + mxfp8_act_quant)": 0.010495999827980995,
+   "torch golden (unfused)": 0.4674239903688431,
+   "byte_equal_to_torch_golden": true,
+   "byte_equal_to_cuda_chain": true
+  },
+  "M=512 N=7168": {
+   "fused CUDA k31_mx_epilogue": 0.02099199965596199,
+   "fused CUDA, no re-quant": 0.0191040001809597,
+   "CUDA chain (lora_epilogue_add + mxfp8_act_quant)": 0.024288000538945198,
+   "torch golden (unfused)": 0.5769599974155426,
+   "byte_equal_to_torch_golden": true,
+   "byte_equal_to_cuda_chain": true
+  },
+  "M=4096 N=4096": {
+   "fused CUDA k31_mx_epilogue": 0.06697600334882736,
+   "fused CUDA, no re-quant": 0.0570559985935688,
+   "CUDA chain (lora_epilogue_add + mxfp8_act_quant)": 0.07865600287914276,
+   "torch golden (unfused)": 1.299232006072998,
+   "byte_equal_to_torch_golden": true,
+   "byte_equal_to_cuda_chain": true
+  },
+  "M=4096 N=7168": {
+   "fused CUDA k31_mx_epilogue": 0.10972800105810165,
+   "fused CUDA, no re-quant": 0.09062399715185165,
+   "CUDA chain (lora_epilogue_add + mxfp8_act_quant)": 0.12703999876976013,
+   "torch golden (unfused)": 1.9972639679908752,
+   "byte_equal_to_torch_golden": true,
+   "byte_equal_to_cuda_chain": true
+  },
+  "M=16384 N=7168": {
+   "fused CUDA k31_mx_epilogue": 0.4169439971446991,
+   "fused CUDA, no re-quant": 0.32734400033950806,
+   "CUDA chain (lora_epilogue_add + mxfp8_act_quant)": 0.46803200244903564,
+   "torch golden (unfused)": 6.894783973693848,
+   "byte_equal_to_torch_golden": true,
+   "byte_equal_to_cuda_chain": true
+  }
+ },
+ "roofline": {
+  "measured_copy_bw": 3350894325146.223,
+  "rows": [
+   {
+    "label": "fused k31_mx_epilogue 4096x4096",
+    "flop_per_byte": 1.0878186968838528,
+    "gflop_per_s": 3005.9511158263954,
+    "gb_per_s": 2763.2831872049937,
+    "bound": "memory",
+    "pct_of_roof": 69.08207968012483,
+    "pct_of_measured_roof": 82.4640504616454
+   },
+   {
+    "label": "CUDA chain (2 kernels) 4096x4096",
+    "flop_per_byte": 1.0878186968838528,
+    "gflop_per_s": 2559.5833074475468,
+    "gb_per_s": 2352.950280023396,
+    "bound": "memory",
+    "pct_of_roof": 58.82375700058489,
+    "pct_of_measured_roof": 70.21857604896925
+   },
+   {
+    "label": "torch golden 4096x4096",
+    "flop_per_byte": 1.0878186968838528,
+    "gflop_per_s": 154.958153015735,
+    "gb_per_s": 142.44851045456892,
+    "bound": "memory",
+    "pct_of_roof": 3.5612127613642226,
+    "pct_of_measured_roof": 4.251059467485679
+   },
+   {
+    "label": "fused k31_mx_epilogue 4096x7168",
+    "flop_per_byte": 1.0878186968838528,
+    "gflop_per_s": 3210.86261120754,
+    "gb_per_s": 2951.6523483235983,
+    "bound": "memory",
+    "pct_of_roof": 73.79130870808994,
+    "pct_of_measured_roof": 88.08550977491049
+   },
+   {
+    "label": "CUDA chain (2 kernels) 4096x7168",
+    "flop_per_byte": 1.0878186968838528,
+    "gflop_per_s": 2773.3118656473457,
+    "gb_per_s": 2549.424709826857,
+    "bound": "memory",
+    "pct_of_roof": 63.73561774567141,
+    "pct_of_measured_roof": 76.08191910724034
+   },
+   {
+    "label": "torch golden 4096x7168",
+    "flop_per_byte": 1.0878186968838528,
+    "gflop_per_s": 176.40208888082722,
+    "gb_per_s": 162.16129524721876,
+    "bound": "memory",
+    "pct_of_roof": 4.054032381180469,
+    "pct_of_measured_roof": 4.839343754600274
+   },
+   {
+    "label": "fused k31_mx_epilogue 16384x7168",
+    "flop_per_byte": 1.0878186968838528,
+    "gflop_per_s": 3380.0370161245223,
+    "gb_per_s": 3107.169444510303,
+    "bound": "memory",
+    "pct_of_roof": 77.67923611275758,
+    "pct_of_measured_roof": 92.7265721629319
+   },
+   {
+    "label": "CUDA chain (2 kernels) 16384x7168",
+    "flop_per_byte": 1.0878186968838528,
+    "gflop_per_s": 3011.089277283893,
+    "gb_per_s": 2768.0065491698288,
+    "bound": "memory",
+    "pct_of_roof": 69.20016372924572,
+    "pct_of_measured_roof": 82.60500871059372
+   },
+   {
+    "label": "torch golden 16384x7168",
+    "flop_per_byte": 1.0878186968838528,
+    "gflop_per_s": 204.39888318139452,
+    "gb_per_s": 187.8979316745632,
+    "bound": "memory",
+    "pct_of_roof": 4.69744829186408,
+    "pct_of_measured_roof": 5.607396516939216
+   }
+  ]
+ }
+}
