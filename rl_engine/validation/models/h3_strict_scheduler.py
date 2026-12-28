@@ -44,8 +44,8 @@ def bind(
     """Route ``scheduler.set_timesteps`` / ``scheduler.step`` to the two rows; restore on exit.
 
     ``sigma_op(n, shift=..., device=...)`` returns an ``H3SigmaSchedule`` (``.sigmas``);
-    ``step_op(xt, v, sigma, sigma_next)`` returns ``(x_next, x0)`` in ``xt``'s dtype. The grid
-    is built on ``grid_device`` (the CUDA op's), then handed to the provider on the CPU.
+    ``step_op(xt, v, sigma, sigma_next)`` returns ``(x_next, x0)`` in ``xt``'s dtype. The op
+    returns the grid on ``grid_device``; it is then handed to the provider on the CPU.
     Yields ``{"grids": n, "row": n, "provider": n, "provider_steps": [...]}``.
     """
 

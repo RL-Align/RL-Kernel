@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import platform
 
 import pytest
 import torch
@@ -135,7 +136,7 @@ def test_rejects_num_inference_steps_below_two(num_inference_steps):
         _OP(num_inference_steps, shift=12.0)
 
 
-@pytest.mark.parametrize("shift", [0.0, -1.5])
+@pytest.mark.parametrize("shift", [0.0, -1.5, float("-inf")])
 def test_rejects_non_positive_shift(shift):
     with pytest.raises(ValueError, match="positive"):
         _OP(8, shift=shift)
@@ -149,6 +150,62 @@ def test_device_argument_preserves_bytes_and_dtype():
     assert _int32_bits(moved.timesteps) == _int32_bits(local.timesteps)
     assert moved.sigmas.dtype is torch.float32
     assert moved.sigmas.device.type == "cpu"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_cuda_outputs_preserve_the_fixture_bytes():
+    # The operator builds on CPU and moves the outputs. This also guards against a later
+    # "optimization" that builds the grid on the device, which would change its arithmetic.
+    fixture = json.loads(_FIXTURE_PATH.read_text(encoding="utf-8"))
+    for case in fixture["cases"]:
+        schedule = _OP(case["num_inference_steps"], shift=case["shift"], device="cuda")
+
+        assert schedule.sigmas.is_cuda and schedule.timesteps.is_cuda
+        assert torch.equal(
+            schedule.sigmas.cpu().view(torch.int32), _bits_to_int32(case["sigmas_bits"])
+        )
+        assert torch.equal(
+            schedule.timesteps.cpu().view(torch.int32), _bits_to_int32(case["timesteps_bits"])
+        )
+        assert schedule.num_model_evals == case["num_model_evals"]
+
+
+@pytest.mark.skipif(
+    platform.machine() not in ("x86_64", "AMD64"), reason="the NaN bits are those of x86 CPUs"
+)
+@pytest.mark.parametrize(
+    ("num_inference_steps", "shift", "bits"),
+    [
+        # rounds up to the smallest subnormal: +inf, then subnormals
+        (25, 1e-45, [0x7F800000, 24, 12, 8, 6, 5, 4, 3, 2, 0]),
+        (25, 1e-46, [0xFFC00000, 0]),  # underflows to +0.0: 0/+0 at element 0, then +0.0
+        (25, float("nan"), [0x7FC00000] * 25),  # propagates the quiet NaN, sign included
+        (25, -float("nan"), [0xFFC00000] * 25),
+        (8, float("inf"), [0xFFC00000] * 8),  # every element is an invalid operation
+        (8, 1e39, [0xFFC00000] * 8),  # overflows fp32 to +inf
+        (8, 3.5e38, [0xFFC00000] * 8),  # just above the fp32 maximum
+        (8, 1e30, [0x3F800000, 0]),  # collapses to [1.0, 0.0]
+        # 1e-10 - 1 rounds to -1.0 in fp32: +inf, then finite quotients
+        (
+            8,
+            1e-10,
+            [0x7F800000, 0x3024ED40, 0x2F897060, 0x2F1299FE, 0x2EA4ED41, 0x2E2FEBFF, 0x2D929A00, 0],
+        ),
+    ],
+)
+def test_extreme_shifts_keep_the_upstream_grid(num_inference_steps, shift, bits):
+    # Grids from executing the pinned upstream method on these inputs.
+    schedule = _OP(num_inference_steps, shift=shift)
+
+    assert [value & 0xFFFFFFFF for value in _int32_bits(schedule.sigmas)] == bits
+    assert _int32_bits(schedule.timesteps) == _int32_bits(1.0 - schedule.sigmas[:-1])
+    assert schedule.num_model_evals == len(bits) - 1
+
+
+@pytest.mark.parametrize(("num_inference_steps", "truncated_to"), [(2.9, 2), (3.1, 3)])
+def test_float_num_steps_truncate(num_inference_steps, truncated_to):
+    schedule = _OP(num_inference_steps, shift=12.0)
+    assert _int32_bits(schedule.sigmas) == _int32_bits(_OP(truncated_to, shift=12.0).sigmas)
 
 
 def test_builds_on_cpu_under_non_cpu_default_device():

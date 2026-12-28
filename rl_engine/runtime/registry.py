@@ -236,17 +236,10 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     CUDA_SM90_LM_HEAD = "rl_engine.kernels.ops.cuda.linear.lm_head.SM90LMHeadOp"
     CUDA_SM90_EMBEDDING = "rl_engine.kernels.ops.cuda.linear.embedding.SM90EmbeddingOp"
 
-    # MiniMax-H3 (RFC #420) scheduler grid. The PyTorch reference is the
-    # legacy ``get_op`` default on every platform; the Triton CUDA backend is
-    # opt-in only — select it through the semantic path with
-    # requested_backend="rlkernel.h3_sigma_schedule.triton", or construct
-    # H3SigmaScheduleCudaOp directly (default backend change per review,
-    # PR #566).
+    # MiniMax-H3 (RFC #420) scheduler grid. The PyTorch reference is the only
+    # implementation, on every platform.
     PYTORCH_H3_SIGMA_SCHEDULE = (
         "rl_engine.reference.minimax_h3.sigma_schedule.NativeH3SigmaScheduleOp"
-    )
-    CUDA_H3_SIGMA_SCHEDULE = (
-        "rl_engine.backends.cuda.model_specific.minimax_h3." "sigma_schedule.H3SigmaScheduleCudaOp"
     )
     # MiniMax-H3 (RFC #420) conditioning path
     PYTORCH_H3_TIMESTEP_SINUSOID = (
@@ -829,29 +822,6 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             fallback_policy=OperatorFallbackPolicy.ERROR,
             version_or_build_fingerprint="NativeH3SigmaScheduleOp-v1",
         ),
-        OperatorBackendDescriptor(
-            semantic_op="sigma_schedule_h3",
-            backend_id="rlkernel.h3_sigma_schedule.triton",
-            supported_targets=frozenset({"rollout", "training"}),
-            # NVIDIA-only backend (inline PTX div.rn.f32); HIP/ROCm stays
-            # on the reference — the kernels cannot run on AMD.
-            supported_devices=frozenset({"cuda"}),
-            supported_dtypes=frozenset({"float32"}),
-            supported_topologies={"*": "*"},
-            determinism_or_alignment_properties={
-                "algorithm": "device-side pinned law; ieee division, no FMA fusion",
-                "batch_invariant": True,
-                "deterministic": True,
-                "strict_observable": True,
-            },
-            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
-            implementation_class_or_factory=(
-                "rl_engine.backends.cuda.model_specific.minimax_h3."
-                "sigma_schedule.H3SigmaScheduleCudaOp"
-            ),
-            fallback_policy=OperatorFallbackPolicy.ERROR,
-            version_or_build_fingerprint="H3SigmaScheduleTritonOp-v1",
-        ),
     )
 
 
@@ -1124,11 +1094,6 @@ class KernelRegistry:
                     OpBackend.TRITON_ROPE,
                     OpBackend.PYTORCH_NATIVE_ROPE,
                 ],
-                # Reference only, like every other platform: the device-side
-                # Triton build is slower than CPU build + copy at typical H3
-                # sizes and nothing requires on-device construction. Triton is
-                # opt-in via the semantic path or direct construction (see
-                # docs/operators/h3-sigma-schedule.md).
                 "sigma_schedule_h3": [OpBackend.PYTORCH_H3_SIGMA_SCHEDULE],
                 "timestep_sinusoid_h3": [
                     OpBackend.CUDA_H3_TIMESTEP_SINUSOID,

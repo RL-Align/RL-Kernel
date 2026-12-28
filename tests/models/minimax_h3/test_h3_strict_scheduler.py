@@ -141,15 +141,12 @@ def test_extra_arguments_are_the_providers_and_are_counted():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_the_production_ops_bind_on_cuda_bitwise():
-    """The candidate arm's ops, ``H3SigmaScheduleCudaOp`` and ``H3OdeStepCUDAOp``, on CUDA."""
+    """The candidate arm's ops, ``NativeH3SigmaScheduleOp`` and ``H3OdeStepCUDAOp``, on CUDA."""
 
     from rl_engine.backends.cuda.flow.ode_step import H3OdeStepCUDAOp
-    from rl_engine.backends.cuda.model_specific.minimax_h3.sigma_schedule import (
-        H3SigmaScheduleCudaOp,
-    )
 
     try:
-        sigma_op, step_op = H3SigmaScheduleCudaOp(), H3OdeStepCUDAOp()
+        sigma_op, step_op = NativeH3SigmaScheduleOp(), H3OdeStepCUDAOp()
     except (ImportError, RuntimeError) as exc:
         pytest.skip(f"the CUDA ops are not available here: {exc}")
     gen = torch.Generator("cuda").manual_seed(0)
