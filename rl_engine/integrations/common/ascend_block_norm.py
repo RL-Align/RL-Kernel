@@ -169,7 +169,8 @@ def bind_training(block):
 def install(cls, bind):
     """Bind only after child modules exist. Do not change the global RMSNorm class."""
     owned = "__init__" in vars(cls)
-    if getattr(vars(cls).get("__init__"), "_rlk_block_norm", False):
+    prev_init = vars(cls).get("__init__")
+    if getattr(prev_init, "_rlk_block_norm", False):
         raise RuntimeError("Ascend block norm already installed")
     original = cls.__init__
 
@@ -179,13 +180,38 @@ def install(cls, bind):
         bind(instance)
 
     init._rlk_block_norm = True
-    cls.__init__ = init
 
     def restore():
         if vars(cls).get("__init__") is init:
             if owned:
-                cls.__init__ = original
+                cls.__init__ = prev_init
             else:
                 delattr(cls, "__init__")
+
+    try:
+        cls.__init__ = init
+    except BaseException as exc:
+        try:
+            restore()
+        except BaseException as cleanup_exc:
+            try:
+                existing = getattr(exc, "_rlk_cleanup_errors", ())
+                exc._rlk_cleanup_errors = (*existing, cleanup_exc)
+            except BaseException:
+                pass
+            try:
+                add_note = getattr(exc, "add_note", None)
+                if callable(add_note):
+                    try:
+                        detail = f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+                    except BaseException as fmt_exc:
+                        detail = (
+                            f"{type(cleanup_exc).__name__}: "
+                            f"<__str__ failed with {type(fmt_exc).__name__}>"
+                        )
+                    add_note(f"Ascend block norm install rollback failed: {detail}")
+            except BaseException:
+                pass
+        raise
 
     return restore

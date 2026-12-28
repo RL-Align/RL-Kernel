@@ -21,7 +21,8 @@ import importlib
 import math
 import sys
 import weakref
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ from rl_engine.integrations.common.operators import _require_ffn_accelerator, _w
 from rl_engine.integrations.engines.rollout.vllm.adapter import (
     BestEffortUndoStack,
     VllmIntegration,
+    _attach_cleanup_errors,
     patch_class_attr_transactional,
 )
 from rl_engine.ops.rope.rope import build_rope_cos_sin, resolve_rotary_dim
@@ -186,6 +188,21 @@ def discover_qwen_moe_quant_method_classes() -> tuple[type[Any], ...]:
     """Return installed vLLM-Ascend unquantized FusedMoE method classes."""
 
     return _discover_classes(_MOE_QUANT_METHOD_CANDIDATES)
+
+
+@contextmanager
+def _moe_patch_transaction(label: str) -> Iterator[BestEffortUndoStack]:
+    """Ensure multi-class/multi-method MoE patch helpers roll back atomically."""
+
+    from . import runtime as vllm_runtime
+
+    outer = vllm_runtime._install_undo.get()
+    with BestEffortUndoStack(label=label) as tx:
+        yield tx
+        if outer is not None:
+            tx.transfer_to(outer)
+        else:
+            tx.pop_all()
 
 
 def _patch_moe_class_attr(cls: Any, name: str, value: Any) -> None:
@@ -408,44 +425,46 @@ def patch_qwen_moe_weight_loading(
         return ()
 
     installed: list[str] = []
-    for cls in resolved:
-        if _MOE_PROCESS_WEIGHTS_PATCH_MARKER in vars(cls) or getattr(
-            vars(cls).get("process_weights_after_loading"), "_rlk_moe_process_weights", False
-        ):
-            continue
-        previous = getattr(cls, "process_weights_after_loading", None)
-        if not callable(previous):
-            continue
-        if "process_weights_after_loading" not in vars(cls) and getattr(
-            previous, "_rlk_moe_process_weights", False
-        ):
-            continue
+    with _moe_patch_transaction("Qwen MoE weight-loading rollback") as tx:
+        for cls in resolved:
+            if _MOE_PROCESS_WEIGHTS_PATCH_MARKER in vars(cls) or getattr(
+                vars(cls).get("process_weights_after_loading"), "_rlk_moe_process_weights", False
+            ):
+                continue
+            previous = getattr(cls, "process_weights_after_loading", None)
+            if not callable(previous):
+                continue
+            if "process_weights_after_loading" not in vars(cls) and getattr(
+                previous, "_rlk_moe_process_weights", False
+            ):
+                continue
 
-        def wrapped(
-            method: Any,
-            *args: Any,
-            _previous: Callable[..., Any] = previous,
-            **kwargs: Any,
-        ) -> Any:
-            layer = args[0] if args else kwargs.get("layer")
-            try:
-                result = _previous(method, *args, **kwargs)
-                if layer is not None:
-                    _ensure_moe_layer_nd_after_loading(layer, method)
-                return result
-            finally:
-                if layer is not None:
-                    invalidate_qwen_moe_weight_cache(layer)
+            def wrapped(
+                method: Any,
+                *args: Any,
+                _previous: Callable[..., Any] = previous,
+                **kwargs: Any,
+            ) -> Any:
+                layer = args[0] if args else kwargs.get("layer")
+                try:
+                    result = _previous(method, *args, **kwargs)
+                    if layer is not None:
+                        _ensure_moe_layer_nd_after_loading(layer, method)
+                    return result
+                finally:
+                    if layer is not None:
+                        invalidate_qwen_moe_weight_cache(layer)
 
-        wrapped._rlk_moe_process_weights = True  # type: ignore[attr-defined]
-        _patch_moe_class_method(
-            cls,
-            "process_weights_after_loading",
-            wrapped,
-            _MOE_PROCESS_WEIGHTS_PATCH_MARKER,
-            previous,
-        )
-        installed.append(f"{cls.__module__}.{cls.__name__}.process_weights_after_loading")
+            wrapped._rlk_moe_process_weights = True  # type: ignore[attr-defined]
+            patch_class_attr_transactional(
+                tx,
+                cls,
+                "process_weights_after_loading",
+                wrapped,
+                marker=_MOE_PROCESS_WEIGHTS_PATCH_MARKER,
+                marker_value=previous,
+            )
+            installed.append(f"{cls.__module__}.{cls.__name__}.process_weights_after_loading")
     return tuple(installed)
 
 
@@ -1566,90 +1585,103 @@ def patch_qwen_moe_ffn(
 
     strict_ffn = integration.plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
     installed: list[str] = []
-    for cls in resolved:
-        init_already_owned = _MOE_INIT_PATCH_MARKER in vars(cls) or getattr(
-            vars(cls).get("__init__"), "_rlk_moe_ffn_init", False
-        )
-        init_inherited_wrapped = "__init__" not in vars(cls) and getattr(
-            cls.__init__, "_rlk_moe_ffn_init", False
-        )
-        if strict_ffn and not init_already_owned and not init_inherited_wrapped:
-            original_init = cls.__init__
-
-            def wrapped_init(
-                instance: Any,
-                *args: Any,
-                _original_init: Any = original_init,
-                **kwargs: Any,
-            ) -> None:
-                _original_init(instance, *args, **kwargs)
-                _require_eager_vllm_config(instance)
-                experts = getattr(instance, "experts", None)
-                quant_method = getattr(experts, "quant_method", None)
-                qm_cls = type(quant_method) if quant_method is not None else None
-                if (
-                    qm_cls is not None
-                    and callable(getattr(qm_cls, "process_weights_after_loading", None))
-                    and _MOE_PROCESS_WEIGHTS_PATCH_MARKER not in vars(qm_cls)
-                    and not (
-                        "process_weights_after_loading" not in vars(qm_cls)
-                        and getattr(
-                            getattr(qm_cls, "process_weights_after_loading", None),
-                            "_rlk_moe_process_weights",
-                            False,
-                        )
-                    )
-                ):
-                    from . import runtime as vllm_runtime
-
-                    if vllm_runtime._install_undo.get() is not None:
-                        patch_qwen_moe_weight_loading(quant_method_classes=(qm_cls,))
-                    else:
-                        with BestEffortUndoStack(
-                            label="Qwen MoE dynamic weight-loader rollback"
-                        ) as dyn_undo:
-                            tok = vllm_runtime._install_undo.set(dyn_undo)
-                            try:
-                                patch_qwen_moe_weight_loading(quant_method_classes=(qm_cls,))
-                                dyn_cleanup = dyn_undo.pop_all()
-                            finally:
-                                vllm_runtime._install_undo.reset(tok)
-                        if hasattr(integration, "register_uninstall"):
-                            integration.register_uninstall(dyn_cleanup.close)
-
-            wrapped_init._rlk_moe_ffn_init = True  # type: ignore[attr-defined]
-            _patch_moe_class_method(
-                cls, "__init__", wrapped_init, _MOE_INIT_PATCH_MARKER, original_init
+    with _moe_patch_transaction("Qwen MoE FFN rollback") as tx:
+        for cls in resolved:
+            init_already_owned = _MOE_INIT_PATCH_MARKER in vars(cls) or getattr(
+                vars(cls).get("__init__"), "_rlk_moe_ffn_init", False
             )
-        if _MOE_PATCH_MARKER in vars(cls) or getattr(
-            vars(cls).get("forward"), "_rlk_moe_ffn_forward", False
-        ):
-            continue
-        original = cls.forward
-        if "forward" not in vars(cls) and getattr(original, "_rlk_moe_ffn_forward", False):
-            continue
+            init_inherited_wrapped = "__init__" not in vars(cls) and getattr(
+                cls.__init__, "_rlk_moe_ffn_init", False
+            )
+            if strict_ffn and not init_already_owned and not init_inherited_wrapped:
+                original_init = cls.__init__
 
-        def wrapped(
-            instance: Any,
-            hidden_states: Any,
-            *,
-            _original: Any = original,
-        ) -> Any:
-            if _IN_MOE_FFN_INSTANCE_ID.get() == id(instance):
-                return _original(instance, hidden_states)
+                def wrapped_init(
+                    instance: Any,
+                    *args: Any,
+                    _original_init: Any = original_init,
+                    **kwargs: Any,
+                ) -> None:
+                    _original_init(instance, *args, **kwargs)
+                    _require_eager_vllm_config(instance)
+                    experts = getattr(instance, "experts", None)
+                    quant_method = getattr(experts, "quant_method", None)
+                    qm_cls = type(quant_method) if quant_method is not None else None
+                    if (
+                        qm_cls is not None
+                        and callable(getattr(qm_cls, "process_weights_after_loading", None))
+                        and _MOE_PROCESS_WEIGHTS_PATCH_MARKER not in vars(qm_cls)
+                        and not (
+                            "process_weights_after_loading" not in vars(qm_cls)
+                            and getattr(
+                                getattr(qm_cls, "process_weights_after_loading", None),
+                                "_rlk_moe_process_weights",
+                                False,
+                            )
+                        )
+                    ):
+                        from . import runtime as vllm_runtime
 
-            def native(_module: Any, value: Any) -> Any:
-                return _original(instance, value)
+                        if vllm_runtime._install_undo.get() is not None:
+                            patch_qwen_moe_weight_loading(quant_method_classes=(qm_cls,))
+                        else:
+                            with BestEffortUndoStack(
+                                label="Qwen MoE dynamic weight-loader rollback"
+                            ) as dyn_undo:
+                                tok = vllm_runtime._install_undo.set(dyn_undo)
+                                try:
+                                    patch_qwen_moe_weight_loading(quant_method_classes=(qm_cls,))
+                                    dyn_cleanup = dyn_undo.pop_all()
+                                finally:
+                                    vllm_runtime._install_undo.reset(tok)
+                            if hasattr(integration, "register_uninstall"):
+                                integration.register_uninstall(dyn_cleanup.close)
 
-            token = _IN_MOE_FFN_INSTANCE_ID.set(id(instance))
-            try:
-                return integration.execute("ffn", native, instance, hidden_states)
-            finally:
-                _IN_MOE_FFN_INSTANCE_ID.reset(token)
+                wrapped_init._rlk_moe_ffn_init = True  # type: ignore[attr-defined]
+                patch_class_attr_transactional(
+                    tx,
+                    cls,
+                    "__init__",
+                    wrapped_init,
+                    marker=_MOE_INIT_PATCH_MARKER,
+                    marker_value=original_init,
+                )
+            if _MOE_PATCH_MARKER in vars(cls) or getattr(
+                vars(cls).get("forward"), "_rlk_moe_ffn_forward", False
+            ):
+                continue
+            original = cls.forward
+            if "forward" not in vars(cls) and getattr(original, "_rlk_moe_ffn_forward", False):
+                continue
 
-        wrapped._rlk_moe_ffn_forward = True  # type: ignore[attr-defined]
-        _patch_moe_class_method(cls, "forward", wrapped, _MOE_PATCH_MARKER, original)
-        installed.append(f"{cls.__module__}.{cls.__name__}.forward")
+            def wrapped(
+                instance: Any,
+                hidden_states: Any,
+                *,
+                _original: Any = original,
+            ) -> Any:
+                if _IN_MOE_FFN_INSTANCE_ID.get() == id(instance):
+                    return _original(instance, hidden_states)
+
+                def native(_module: Any, value: Any) -> Any:
+                    return _original(instance, value)
+
+                token = _IN_MOE_FFN_INSTANCE_ID.set(id(instance))
+                try:
+                    return integration.execute("ffn", native, instance, hidden_states)
+                finally:
+                    _IN_MOE_FFN_INSTANCE_ID.reset(token)
+
+            wrapped._rlk_moe_ffn_forward = True  # type: ignore[attr-defined]
+            patch_class_attr_transactional(
+                tx,
+                cls,
+                "forward",
+                wrapped,
+                marker=_MOE_PATCH_MARKER,
+                marker_value=original,
+            )
+            installed.append(f"{cls.__module__}.{cls.__name__}.forward")
 
     if installed:
         _record_hook_entries(integration, "ffn", installed)
@@ -1767,92 +1799,103 @@ def patch_qwen_moe_compute_logits(
             get_tp_group_fn = get_tp_group
 
     installed: list[str] = []
-    for cls in resolved:
-        if _MOE_LOGITS_PATCH_MARKER in vars(cls) or getattr(
-            vars(cls).get("compute_logits"), "_rlk_moe_compute_logits", False
-        ):
-            continue
-        original = cls.compute_logits
-        if "compute_logits" not in vars(cls) and getattr(
-            original, "_rlk_moe_compute_logits", False
-        ):
-            continue
+    with _moe_patch_transaction("Qwen MoE compute_logits rollback") as tx:
+        for cls in resolved:
+            if _MOE_LOGITS_PATCH_MARKER in vars(cls) or getattr(
+                vars(cls).get("compute_logits"), "_rlk_moe_compute_logits", False
+            ):
+                continue
+            original = cls.compute_logits
+            if "compute_logits" not in vars(cls) and getattr(
+                original, "_rlk_moe_compute_logits", False
+            ):
+                continue
 
-        def wrapped(
-            instance: Any,
-            hidden_states: Any,
-            *,
-            _original: Any = original,
-            _get_pp: Callable[[], Any] = get_pp_group_fn,
-            _get_tp: Callable[[], Any] = get_tp_group_fn,
-            _allow_unbound_linear: bool = allow_unbound_linear_attention,
-        ) -> Any:
-            if _IN_MOE_COMPUTE_LOGITS.get():
-                # Avoid double-wrapping when an outer wrapper (e.g.
-                # Qwen3_5MoeForConditionalGeneration) delegates to a patched
-                # inner language_model (Qwen3_5MoeForCausalLM).
-                return _original(instance, hidden_states)
+            def wrapped(
+                instance: Any,
+                hidden_states: Any,
+                *,
+                _original: Any = original,
+                _get_pp: Callable[[], Any] = get_pp_group_fn,
+                _get_tp: Callable[[], Any] = get_tp_group_fn,
+                _allow_unbound_linear: bool = allow_unbound_linear_attention,
+            ) -> Any:
+                if _IN_MOE_COMPUTE_LOGITS.get():
+                    # Avoid double-wrapping when an outer wrapper (e.g.
+                    # Qwen3_5MoeForConditionalGeneration) delegates to a patched
+                    # inner language_model (Qwen3_5MoeForCausalLM).
+                    return _original(instance, hidden_states)
 
-            _owner, lm_head, model = _resolve_lm_head_and_model(instance)
-            if lm_head is None:
-                raise RuntimeError("strict Ascend MoE rollout logp requires an LM-head")
-            _require_no_unbound_linear_attention(
-                instance, allow_unbound_linear_attention=_allow_unbound_linear
-            )
-            is_npu = isinstance(hidden_states, torch.Tensor) and hidden_states.device.type == "npu"
-            if is_npu:
-                clear_rollout_linear_logp_context()
-                # Reject aliases before marking a shared embedding as an LM-head.
-                embed_tokens = getattr(model, "embed_tokens", None)
-                head_weight = getattr(lm_head, "weight", None)
-                if (
-                    getattr(lm_head, STRICT_LM_HEAD_TIED_MARKER, False)
-                    or lm_head is embed_tokens
-                    or (
-                        head_weight is not None
-                        and head_weight is getattr(embed_tokens, "weight", None)
+                _owner, lm_head, model = _resolve_lm_head_and_model(instance)
+                if lm_head is None:
+                    raise RuntimeError("strict Ascend MoE rollout logp requires an LM-head")
+                _require_no_unbound_linear_attention(
+                    instance, allow_unbound_linear_attention=_allow_unbound_linear
+                )
+                is_npu = (
+                    isinstance(hidden_states, torch.Tensor)
+                    and hidden_states.device.type == "npu"
+                )
+                if is_npu:
+                    clear_rollout_linear_logp_context()
+                    # Reject aliases before marking a shared embedding as an LM-head.
+                    embed_tokens = getattr(model, "embed_tokens", None)
+                    head_weight = getattr(lm_head, "weight", None)
+                    if (
+                        getattr(lm_head, STRICT_LM_HEAD_TIED_MARKER, False)
+                        or lm_head is embed_tokens
+                        or (
+                            head_weight is not None
+                            and head_weight is getattr(embed_tokens, "weight", None)
+                        )
+                    ):
+                        raise RuntimeError("strict Ascend LogP does not support tied embeddings")
+                    if getattr(lm_head, "_rl_kernel_real_vocab_size", None) is None:
+                        raise RuntimeError("strict Ascend LogP requires an untied, padded LM-head")
+                    if _get_tp().world_size != 1 or getattr(lm_head, "tp_size", 1) != 1:
+                        raise RuntimeError("strict Ascend LM-head requires TP=1")
+                    # Detect quantized methods and head_dtype overrides bypassing apply.
+                    lm_head._rl_kernel_det_projection = False
+                setattr(lm_head, STRICT_PROJECTION_MARKER, "lm_head")
+                token = _IN_MOE_COMPUTE_LOGITS.set(True)
+                try:
+                    logits = _original(instance, hidden_states)
+                finally:
+                    _IN_MOE_COMPUTE_LOGITS.reset(token)
+                if not _get_pp().is_last_rank:
+                    return logits
+                if is_npu and not lm_head._rl_kernel_det_projection:
+                    raise RuntimeError("strict Ascend LM-head bypassed deterministic GEMM")
+                shard_indices = getattr(lm_head, "shard_indices", None)
+                weight = getattr(lm_head, "weight", None)
+                if shard_indices is None or not isinstance(weight, torch.Tensor):
+                    raise RuntimeError(
+                        "strict Ascend MoE rollout logp requires a real LM-head shard"
                     )
-                ):
-                    raise RuntimeError("strict Ascend LogP does not support tied embeddings")
-                if getattr(lm_head, "_rl_kernel_real_vocab_size", None) is None:
-                    raise RuntimeError("strict Ascend LogP requires an untied, padded LM-head")
-                if _get_tp().world_size != 1 or getattr(lm_head, "tp_size", 1) != 1:
-                    raise RuntimeError("strict Ascend LM-head requires TP=1")
-                # Detect quantized methods and head_dtype overrides bypassing apply.
-                lm_head._rl_kernel_det_projection = False
-            setattr(lm_head, STRICT_PROJECTION_MARKER, "lm_head")
-            token = _IN_MOE_COMPUTE_LOGITS.set(True)
-            try:
-                logits = _original(instance, hidden_states)
-            finally:
-                _IN_MOE_COMPUTE_LOGITS.reset(token)
-            if not _get_pp().is_last_rank:
+                tp = _get_tp()
+                publish_rollout_linear_logp_context(
+                    hidden_states,
+                    weight,
+                    getattr(lm_head, "bias", None),
+                    tp_group=tp.device_group,
+                    vocab_start_index=int(shard_indices.padded_org_vocab_start_index),
+                    global_vocab_size=int(lm_head.num_embeddings_padded),
+                    real_vocab_size=int(
+                        getattr(lm_head, "_rl_kernel_real_vocab_size", lm_head.org_vocab_size)
+                    ),
+                )
                 return logits
-            if is_npu and not lm_head._rl_kernel_det_projection:
-                raise RuntimeError("strict Ascend LM-head bypassed deterministic GEMM")
-            shard_indices = getattr(lm_head, "shard_indices", None)
-            weight = getattr(lm_head, "weight", None)
-            if shard_indices is None or not isinstance(weight, torch.Tensor):
-                raise RuntimeError("strict Ascend MoE rollout logp requires a real LM-head shard")
-            tp = _get_tp()
-            publish_rollout_linear_logp_context(
-                hidden_states,
-                weight,
-                getattr(lm_head, "bias", None),
-                tp_group=tp.device_group,
-                vocab_start_index=int(shard_indices.padded_org_vocab_start_index),
-                global_vocab_size=int(lm_head.num_embeddings_padded),
-                real_vocab_size=int(
-                    getattr(lm_head, "_rl_kernel_real_vocab_size", lm_head.org_vocab_size)
-                ),
-            )
-            return logits
 
-        wrapped._rlk_moe_compute_logits = True  # type: ignore[attr-defined]
-        _patch_moe_class_method(
-            cls, "compute_logits", wrapped, _MOE_LOGITS_PATCH_MARKER, original
-        )
-        installed.append(f"{cls.__module__}.{cls.__name__}.compute_logits")
+            wrapped._rlk_moe_compute_logits = True  # type: ignore[attr-defined]
+            patch_class_attr_transactional(
+                tx,
+                cls,
+                "compute_logits",
+                wrapped,
+                marker=_MOE_LOGITS_PATCH_MARKER,
+                marker_value=original,
+            )
+            installed.append(f"{cls.__module__}.{cls.__name__}.compute_logits")
 
     if installed:
         _record_hook_entries(integration, "logp", installed)
@@ -1876,36 +1919,42 @@ def patch_qwen_moe_attention_projections(
         return ()
 
     installed: list[str] = []
-    for cls in resolved:
-        if _MOE_ATTN_PATCH_MARKER in vars(cls) or getattr(
-            vars(cls).get("__init__"), "_rlk_moe_attn_proj_init", False
-        ):
-            continue
-        original_init = cls.__init__
-        if "__init__" not in vars(cls) and getattr(
-            original_init, "_rlk_moe_attn_proj_init", False
-        ):
-            continue
+    with _moe_patch_transaction("Qwen MoE attention projections rollback") as tx:
+        for cls in resolved:
+            if _MOE_ATTN_PATCH_MARKER in vars(cls) or getattr(
+                vars(cls).get("__init__"), "_rlk_moe_attn_proj_init", False
+            ):
+                continue
+            original_init = cls.__init__
+            if "__init__" not in vars(cls) and getattr(
+                original_init, "_rlk_moe_attn_proj_init", False
+            ):
+                continue
 
-        def wrapped_init(
-            instance: Any,
-            *args: Any,
-            _original_init: Any = original_init,
-            **kwargs: Any,
-        ) -> None:
-            _original_init(instance, *args, **kwargs)
-            qkv_proj = getattr(instance, "qkv_proj", None)
-            if qkv_proj is not None:
-                setattr(qkv_proj, STRICT_PROJECTION_MARKER, "qkv")
-            o_proj = getattr(instance, "o_proj", None)
-            if o_proj is not None:
-                setattr(o_proj, STRICT_PROJECTION_MARKER, "o_proj")
+            def wrapped_init(
+                instance: Any,
+                *args: Any,
+                _original_init: Any = original_init,
+                **kwargs: Any,
+            ) -> None:
+                _original_init(instance, *args, **kwargs)
+                qkv_proj = getattr(instance, "qkv_proj", None)
+                if qkv_proj is not None:
+                    setattr(qkv_proj, STRICT_PROJECTION_MARKER, "qkv")
+                o_proj = getattr(instance, "o_proj", None)
+                if o_proj is not None:
+                    setattr(o_proj, STRICT_PROJECTION_MARKER, "o_proj")
 
-        wrapped_init._rlk_moe_attn_proj_init = True  # type: ignore[attr-defined]
-        _patch_moe_class_method(
-            cls, "__init__", wrapped_init, _MOE_ATTN_PATCH_MARKER, original_init
-        )
-        installed.append(f"{cls.__module__}.{cls.__name__}.__init__")
+            wrapped_init._rlk_moe_attn_proj_init = True  # type: ignore[attr-defined]
+            patch_class_attr_transactional(
+                tx,
+                cls,
+                "__init__",
+                wrapped_init,
+                marker=_MOE_ATTN_PATCH_MARKER,
+                marker_value=original_init,
+            )
+            installed.append(f"{cls.__module__}.{cls.__name__}.__init__")
     return tuple(installed)
 
 
@@ -2806,8 +2855,25 @@ def install_qwen_moe_ascend_block_norm(
                 "__init__" not in vars(cls)
                 and getattr(cls.__init__, "_rlk_moe_block_norm_bind", None) is guarded_bind
             ):
-                undo.callback(install(cls, guarded_bind))
-                cls.__init__._rlk_moe_block_norm_bind = guarded_bind  # type: ignore[attr-defined]
+                restore_init = install(cls, guarded_bind)
+                registered = False
+                try:
+                    undo.callback(restore_init)
+                    registered = True
+                    cls.__init__._rlk_moe_block_norm_bind = (  # type: ignore[attr-defined]
+                        guarded_bind
+                    )
+                except BaseException as exc:
+                    if not registered:
+                        try:
+                            restore_init()
+                        except BaseException as cleanup_exc:
+                            _attach_cleanup_errors(
+                                exc,
+                                (cleanup_exc,),
+                                label="Qwen MoE Ascend block norm restore",
+                            )
+                    raise
             if hasattr(cls, "forward"):
                 owned_fwd = "forward" in vars(cls)
                 original_fwd = cls.forward

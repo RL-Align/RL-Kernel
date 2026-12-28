@@ -518,12 +518,31 @@ def _patch_qwen3_layer_alignment_diagnostics() -> None:
             )
         return key, value
 
-    Qwen3DecoderLayer.__init__ = init_wrapped
-    Qwen3DecoderLayer.forward = forward_wrapped
-    setattr(Qwen3DecoderLayer, _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER, original_forward)
-    Qwen3Attention.forward = attention_forward_wrapped
-    setattr(Qwen3Attention, _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER, original_attention_forward)
-    setattr(StrictRocmAttentionRuntime, "_gather_paged_row", staticmethod(gather_paged_row_wrapped))
+    with BestEffortUndoStack(label="vLLM layer alignment diagnostics rollback") as tx:
+        patch_class_attr_transactional(tx, Qwen3DecoderLayer, "__init__", init_wrapped)
+        patch_class_attr_transactional(
+            tx,
+            Qwen3DecoderLayer,
+            "forward",
+            forward_wrapped,
+            marker=_STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER,
+            marker_value=original_forward,
+        )
+        patch_class_attr_transactional(
+            tx,
+            Qwen3Attention,
+            "forward",
+            attention_forward_wrapped,
+            marker=_STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER,
+            marker_value=original_attention_forward,
+        )
+        patch_class_attr_transactional(
+            tx,
+            StrictRocmAttentionRuntime,
+            "_gather_paged_row",
+            staticmethod(gather_paged_row_wrapped),
+        )
+        tx.pop_all()
 
 
 def _o_proj_collective_backend() -> str | None:
@@ -1068,9 +1087,19 @@ def _patch_strict_rocm_rotary_embedding(rotary_cls: type[Any]) -> None:
         return apply(query), apply(key)
 
     strict_forward_cuda.__name__ = getattr(original, "__name__", "forward_cuda")
-    setattr(rotary_cls, "_rl_kernel_prepare_strict_rocm_tables", prepare_tables)
-    rotary_cls.forward_cuda = strict_forward_cuda
-    setattr(rotary_cls, _STRICT_ROCM_ROPE_PATCH_MARKER, original)
+    with BestEffortUndoStack(label="vLLM strict ROCm RoPE rollback") as tx:
+        patch_class_attr_transactional(
+            tx, rotary_cls, "_rl_kernel_prepare_strict_rocm_tables", prepare_tables
+        )
+        patch_class_attr_transactional(
+            tx,
+            rotary_cls,
+            "forward_cuda",
+            strict_forward_cuda,
+            marker=_STRICT_ROCM_ROPE_PATCH_MARKER,
+            marker_value=original,
+        )
+        tx.pop_all()
 
 
 def _configure_strict_ffn_compilation(vllm_config: Any | None = None) -> None:
@@ -1135,8 +1164,16 @@ def _patch_rocm_weight_cache_refresh() -> None:
         model = instance.model_runner.get_model()
         refresh_cached_weight_transposes(model.parameters())
 
-    Worker.finish_weight_update = finish_weight_update_wrapped
-    setattr(Worker, _STRICT_WEIGHT_CACHE_REFRESH_MARKER, original_finish)
+    with BestEffortUndoStack(label="vLLM ROCm weight cache refresh rollback") as tx:
+        patch_class_attr_transactional(
+            tx,
+            Worker,
+            "finish_weight_update",
+            finish_weight_update_wrapped,
+            marker=_STRICT_WEIGHT_CACHE_REFRESH_MARKER,
+            marker_value=original_finish,
+        )
+        tx.pop_all()
 
 
 def _canonical_row_weight(weight, start, width):
@@ -1583,8 +1620,16 @@ def _patch_qwen3_strict_model(
             output_bias = instance.bias if instance.skip_bias_add else None
             return output, output_bias
 
-        row_parallel_cls.forward = strict_row_parallel_forward
-        setattr(row_parallel_cls, _STRICT_ROW_PARALLEL_PATCH_MARKER, row_parallel_forward)
+        with BestEffortUndoStack(label="vLLM strict row-parallel rollback") as tx:
+            patch_class_attr_transactional(
+                tx,
+                row_parallel_cls,
+                "forward",
+                strict_row_parallel_forward,
+                marker=_STRICT_ROW_PARALLEL_PATCH_MARKER,
+                marker_value=row_parallel_forward,
+            )
+            tx.pop_all()
 
     if _STRICT_RMS_NORM_INIT_MARKER not in vars(rms_norm_cls):
         rms_norm_init = rms_norm_cls.__init__
@@ -1593,9 +1638,19 @@ def _patch_qwen3_strict_model(
             rms_norm_init(instance, *args, **kwargs)
             instance._forward_method = instance.forward_cuda
 
-        rms_norm_cls.forward_cuda = strict_rms_norm_forward_cuda
-        rms_norm_cls.__init__ = rms_norm_init_wrapped
-        setattr(rms_norm_cls, _STRICT_RMS_NORM_INIT_MARKER, rms_norm_init)
+        with BestEffortUndoStack(label="vLLM strict RMSNorm rollback") as tx:
+            patch_class_attr_transactional(
+                tx, rms_norm_cls, "forward_cuda", strict_rms_norm_forward_cuda
+            )
+            patch_class_attr_transactional(
+                tx,
+                rms_norm_cls,
+                "__init__",
+                rms_norm_init_wrapped,
+                marker=_STRICT_RMS_NORM_INIT_MARKER,
+                marker_value=rms_norm_init,
+            )
+            tx.pop_all()
 
     if rotary_cls is not None and _STRICT_ROTARY_INIT_MARKER not in vars(rotary_cls):
         rotary_init = rotary_cls.__init__
@@ -1608,8 +1663,16 @@ def _patch_qwen3_strict_model(
             if isinstance(cache, torch.Tensor) and cache.is_cuda and callable(prepare):
                 prepare(cache.device)
 
-        rotary_cls.__init__ = rotary_init_wrapped
-        setattr(rotary_cls, _STRICT_ROTARY_INIT_MARKER, rotary_init)
+        with BestEffortUndoStack(label="vLLM strict rotary rollback") as tx:
+            patch_class_attr_transactional(
+                tx,
+                rotary_cls,
+                "__init__",
+                rotary_init_wrapped,
+                marker=_STRICT_ROTARY_INIT_MARKER,
+                marker_value=rotary_init,
+            )
+            tx.pop_all()
 
     if _STRICT_MODEL_PATCH_MARKER in vars(attention_cls):
         return
@@ -1656,11 +1719,23 @@ def _patch_qwen3_strict_model(
             bind_attention_rms_norm(instance, "k_norm")
         bind_o_proj_collective(instance.o_proj)
 
-    linear_method_cls.apply = deterministic_linear_apply
-    attention_cls.__init__ = attention_init_wrapped
-    if torch.version.hip is not None and production_classes:
-        attention_cls.forward = strict_attention_forward
-    setattr(attention_cls, _STRICT_MODEL_PATCH_MARKER, attention_init)
+    with BestEffortUndoStack(label="vLLM strict attention model rollback") as tx:
+        patch_class_attr_transactional(
+            tx, linear_method_cls, "apply", deterministic_linear_apply
+        )
+        if torch.version.hip is not None and production_classes:
+            patch_class_attr_transactional(
+                tx, attention_cls, "forward", strict_attention_forward
+            )
+        patch_class_attr_transactional(
+            tx,
+            attention_cls,
+            "__init__",
+            attention_init_wrapped,
+            marker=_STRICT_MODEL_PATCH_MARKER,
+            marker_value=attention_init,
+        )
+        tx.pop_all()
 
 
 def _patch_rocm_top_p_scan(integration: VllmIntegration) -> None:
@@ -1868,8 +1943,16 @@ def _patch_tokens_api_top_logprobs() -> None:
             ]
         return result
 
-    ServingTokens._create_tokens_logprobs = wrapped
-    setattr(ServingTokens, _STRICT_TOKENS_LOGPROBS_PATCH_MARKER, original)
+    with BestEffortUndoStack(label="vLLM tokens logprobs rollback") as tx:
+        patch_class_attr_transactional(
+            tx,
+            ServingTokens,
+            "_create_tokens_logprobs",
+            wrapped,
+            marker=_STRICT_TOKENS_LOGPROBS_PATCH_MARKER,
+            marker_value=original,
+        )
+        tx.pop_all()
 
 
 def _register_attention_backend(integration: VllmIntegration) -> None:

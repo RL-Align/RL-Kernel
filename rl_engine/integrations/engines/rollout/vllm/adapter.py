@@ -12,24 +12,52 @@ from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
 from rl_engine.runtime.plan import IntegrationPlan
 
 
-def _collect_cleanup_errors(
-    callbacks: Iterable[Callable[[], None]],
-) -> tuple[BaseException | None, list[Exception]]:
-    base_exc: BaseException | None = None
-    errors: list[Exception] = []
-    for callback in reversed(tuple(callbacks)):
-        try:
-            callback()
-        except Exception as exc:
-            errors.append(exc)
-        except BaseException as exc:
-            if base_exc is None:
-                base_exc = exc
-    return base_exc, errors
+def _safe_format_exc(exc: BaseException) -> str:
+    type_name = type(exc).__name__
+    try:
+        detail = str(exc)
+    except BaseException as fmt_exc:
+        detail = f"<__str__ failed with {type(fmt_exc).__name__}>"
+    return f"{type_name}: {detail}"
 
 
 def _format_cleanup_errors(errors: Iterable[BaseException]) -> str:
-    return "; ".join(f"{type(err).__name__}: {err}" for err in errors)
+    return "; ".join(_safe_format_exc(err) for err in errors)
+
+
+def _collect_cleanup_errors(
+    callbacks: Iterable[Callable[[], None]],
+) -> list[BaseException]:
+    errors: list[BaseException] = []
+    for callback in reversed(tuple(callbacks)):
+        try:
+            callback()
+        except BaseException as exc:
+            errors.append(exc)
+    return errors
+
+
+def _attach_cleanup_errors(
+    target_exc: BaseException,
+    cleanup_errors: Iterable[BaseException],
+    *,
+    label: str,
+) -> None:
+    errs = tuple(cleanup_errors)
+    if not errs:
+        return
+    try:
+        existing = getattr(target_exc, "_rlk_cleanup_errors", ())
+        target_exc._rlk_cleanup_errors = (*existing, *errs)  # type: ignore[attr-defined]
+    except BaseException:
+        pass
+    try:
+        add_note = getattr(target_exc, "add_note", None)
+        if callable(add_note):
+            summary = _format_cleanup_errors(errs)
+            add_note(f"{label} also encountered {len(errs)} error(s): {summary}")
+    except BaseException:
+        pass
 
 
 def run_best_effort_cleanup(
@@ -42,18 +70,25 @@ def run_best_effort_cleanup(
     Every lightweight in-memory rollback step still executes even if an earlier
     callback raises an Exception or BaseException (e.g. KeyboardInterrupt).
     Re-raises the first non-Exception BaseException immediately without
-    downgrading it; otherwise re-raises a single Exception directly or wraps
-    multiple Exceptions in RuntimeError chained from the first.
+    downgrading it (attaching all remaining cleanup errors safely); otherwise
+    re-raises a single Exception directly or wraps multiple Exceptions in
+    RuntimeError chained from the first.
     """
 
-    base_exc, errors = _collect_cleanup_errors(callbacks)
-    if base_exc is not None:
-        raise base_exc
+    errors = _collect_cleanup_errors(callbacks)
+    if not errors:
+        return
+    for idx, err in enumerate(errors):
+        if not isinstance(err, Exception):
+            remaining = (*errors[:idx], *errors[idx + 1 :])
+            _attach_cleanup_errors(err, remaining, label=label)
+            raise err
     if len(errors) == 1:
         raise errors[0]
-    if len(errors) > 1:
-        details = _format_cleanup_errors(errors)
-        raise RuntimeError(f"{label} encountered {len(errors)} errors: {details}") from errors[0]
+    details = _format_cleanup_errors(errors)
+    summary_exc = RuntimeError(f"{label} encountered {len(errors)} errors: {details}")
+    _attach_cleanup_errors(summary_exc, errors, label=label)
+    raise summary_exc from errors[0]
 
 
 def restore_patched_class_attr(
@@ -84,10 +119,10 @@ def patch_class_attr_transactional(
 ) -> None:
     """Register guarded undo BEFORE writing ``attr`` first and ``marker`` last.
 
-    If a BaseException (e.g. KeyboardInterrupt) interrupts before, during, or
-    between the ``attr`` and ``marker`` writes, the already-registered undo
-    callbacks cleanly roll back whichever writes completed (0, 1, or both)
-    without ever leaving an orphan marker or clobbering external replacements.
+    Always runs inside a local BestEffortUndoStack so even when ``undo is None``
+    any BaseException interrupting before, during, or between the ``attr`` and
+    ``marker`` writes cleanly rolls back whichever writes completed (0, 1, or
+    both) without leaving an orphan marker or clobbering external replacements.
     """
 
     had_attr = attr in vars(cls)
@@ -96,16 +131,19 @@ def patch_class_attr_transactional(
         had_marker = marker in vars(cls)
         prev_marker = vars(cls).get(marker)
 
-    if undo is not None:
-        undo.callback(restore_patched_class_attr, cls, attr, value, prev_attr, had_attr)
+    with BestEffortUndoStack(label=f"patch {cls.__name__}.{attr} rollback") as tx:
+        tx.callback(restore_patched_class_attr, cls, attr, value, prev_attr, had_attr)
         if marker is not None:
-            undo.callback(
+            tx.callback(
                 restore_patched_class_attr, cls, marker, marker_value, prev_marker, had_marker
             )
-
-    setattr(cls, attr, value)
-    if marker is not None:
-        setattr(cls, marker, marker_value)
+        setattr(cls, attr, value)
+        if marker is not None:
+            setattr(cls, marker, marker_value)
+        if undo is not None:
+            tx.transfer_to(undo)
+        else:
+            tx.pop_all()
 
 
 class BestEffortUndoStack:
@@ -120,6 +158,12 @@ class BestEffortUndoStack:
     ) -> Callable[..., Any]:
         self._callbacks.append(lambda: func(*args, **kwargs))
         return func
+
+    def transfer_to(self, target: Any) -> None:
+        callbacks = self._callbacks
+        self._callbacks = []
+        for cb in callbacks:
+            target.callback(cb)
 
     def pop_all(self) -> BestEffortUndoStack:
         transferred = BestEffortUndoStack(label=self._label)
@@ -145,26 +189,9 @@ class BestEffortUndoStack:
             return False
         # The body already failed with exc_val (Exception or BaseException):
         # run every rollback callback best-effort, never replace exc_val, and
-        # attach any cleanup errors for inspection.
-        base_exc, errors = _collect_cleanup_errors(callbacks)
-        cleanup_errors: tuple[BaseException, ...] = (
-            (base_exc, *errors) if base_exc is not None else tuple(errors)
-        )
-        if cleanup_errors:
-            existing = getattr(exc_val, "_rlk_cleanup_errors", ())
-            try:
-                exc_val._rlk_cleanup_errors = (*existing, *cleanup_errors)
-            except (AttributeError, TypeError):
-                pass
-            add_note = getattr(exc_val, "add_note", None)
-            if callable(add_note):
-                try:
-                    add_note(
-                        f"{self._label} also encountered {len(cleanup_errors)} error(s): "
-                        f"{_format_cleanup_errors(cleanup_errors)}"
-                    )
-                except Exception:
-                    pass
+        # attach all cleanup errors safely for inspection.
+        cleanup_errors = _collect_cleanup_errors(callbacks)
+        _attach_cleanup_errors(exc_val, cleanup_errors, label=self._label)
         return False
 
 

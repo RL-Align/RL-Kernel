@@ -3831,3 +3831,638 @@ def test_transactional_patch_order_rolls_back_cleanly_on_base_exception_at_every
             vllm_runtime._install_undo.reset(tok)
     assert RtTarget.forward is orig_rt_fwd
     assert vllm_runtime._PATCH_MARKER not in vars(RtTarget)
+
+
+def test_safe_cleanup_error_formatting_and_full_base_exception_aggregation():
+    from rl_engine.integrations.engines.rollout.vllm.adapter import (
+        BestEffortUndoStack,
+        run_best_effort_cleanup,
+    )
+
+    class HostileStrError(Exception):
+        def __str__(self) -> str:
+            raise SystemExit(99)
+
+    # (a) BestEffortUndoStack.__exit__ with original KeyboardInterrupt while
+    #     cleanup raises SystemExit + KeyboardInterrupt + ValueError + hostile
+    #     __str__() raising SystemExit -> original KeyboardInterrupt re-raises
+    #     verbatim and ALL 4 cleanup errors are recorded safely without crash.
+    orig_ki = KeyboardInterrupt("original body interrupt")
+    with pytest.raises(KeyboardInterrupt) as exc_info:
+        with BestEffortUndoStack(label="hostile rollback") as undo:
+            # Registered FIFO -> executed LIFO: SystemExit, KeyboardInterrupt,
+            # ValueError, HostileStrError.
+            def raise_hostile() -> None:
+                raise HostileStrError()
+
+            def raise_val() -> None:
+                raise ValueError("cleanup val error")
+
+            def raise_ki2() -> None:
+                raise KeyboardInterrupt("secondary ki")
+
+            def raise_sysexit() -> None:
+                raise SystemExit(7)
+
+            undo.callback(raise_hostile)
+            undo.callback(raise_val)
+            undo.callback(raise_ki2)
+            undo.callback(raise_sysexit)
+            raise orig_ki
+
+    assert exc_info.value is orig_ki
+    cleanup_errors = getattr(orig_ki, "_rlk_cleanup_errors", ())
+    assert [type(err) for err in cleanup_errors] == [
+        SystemExit,
+        KeyboardInterrupt,
+        ValueError,
+        HostileStrError,
+    ]
+    notes = "\n".join(getattr(orig_ki, "__notes__", ()))
+    assert "SystemExit: 7" in notes
+    assert "KeyboardInterrupt: secondary ki" in notes
+    assert "ValueError: cleanup val error" in notes
+    assert "HostileStrError: <__str__ failed with SystemExit>" in notes
+
+    # (b) Normal close()/run_best_effort_cleanup raising ValueError +
+    #     SystemExit + KeyboardInterrupt + HostileStrError -> first
+    #     BaseException (SystemExit) re-raises AND all 3 remaining errors are
+    #     attached safely onto it!
+    with pytest.raises(SystemExit) as se_info:
+        with BestEffortUndoStack(label="normal close") as undo_normal:
+            undo_normal.callback(raise_hostile)
+            undo_normal.callback(raise_ki2)
+            undo_normal.callback(raise_sysexit)
+            undo_normal.callback(raise_val)
+
+    assert se_info.value.code == 7
+    remaining = getattr(se_info.value, "_rlk_cleanup_errors", ())
+    assert [type(err) for err in remaining] == [ValueError, KeyboardInterrupt, HostileStrError]
+    se_notes = "\n".join(getattr(se_info.value, "__notes__", ()))
+    assert "ValueError: cleanup val error" in se_notes
+    assert "KeyboardInterrupt: secondary ki" in se_notes
+    assert "HostileStrError: <__str__ failed with SystemExit>" in se_notes
+
+    # (c) Multiple Exception-only errors including HostileStrError -> raises
+    #     RuntimeError safely formatted and chained from errors[0].
+    with pytest.raises(
+        RuntimeError, match="HostileStrError: <__str__ failed with SystemExit>"
+    ) as rt:
+        run_best_effort_cleanup((raise_hostile, raise_val), label="multi exc")
+    assert isinstance(rt.value.__cause__, ValueError)
+    assert [type(err) for err in getattr(rt.value, "_rlk_cleanup_errors", ())] == [
+        ValueError,
+        HostileStrError,
+    ]
+
+
+def test_ascend_block_norm_install_and_moe_caller_transactional_on_hostile_setattr():
+    from rl_engine.integrations.common import ascend_block_norm as common_bn
+
+    # Hostile metaclass: ACTUALLY mutates cls.__dict__ FIRST, then raises KeyboardInterrupt!
+    def _make_mutate_then_interrupt_meta(armed: list[bool]) -> type:
+        class MutateThenInterruptMeta(type):
+            def __setattr__(cls, name: str, value: object) -> None:
+                super().__setattr__(name, value)
+                if armed[0] and name == "__init__":
+                    raise KeyboardInterrupt("hostile post-mutate interrupt on __init__")
+
+        return MutateThenInterruptMeta
+
+    # (a1) Direct ascend_block_norm.install on owned-__init__ class.
+    armed_owned = [True]
+    MetaOwned = _make_mutate_then_interrupt_meta(armed_owned)
+
+    class HostileOwned(metaclass=MetaOwned):
+        def __init__(self) -> None:
+            self.bound = False
+
+    orig_owned_init = HostileOwned.__init__
+    with pytest.raises(KeyboardInterrupt, match="hostile post-mutate interrupt"):
+        common_bn.install(HostileOwned, lambda inst: setattr(inst, "bound", True))
+
+    assert HostileOwned.__init__ is orig_owned_init
+    assert not getattr(HostileOwned.__init__, "_rlk_block_norm", False)
+
+    armed_owned[0] = False
+    restore_owned = common_bn.install(HostileOwned, lambda inst: setattr(inst, "bound", True))
+    try:
+        assert HostileOwned().bound is True
+    finally:
+        restore_owned()
+    assert HostileOwned.__init__ is orig_owned_init
+
+    # (a2) Direct ascend_block_norm.install on inherited-__init__ subclass.
+    armed_sub = [True]
+    MetaSub = _make_mutate_then_interrupt_meta(armed_sub)
+
+    class BaseForSub(metaclass=MetaSub):
+        def __init__(self) -> None:
+            self.bound = False
+
+    class HostileSub(BaseForSub):
+        pass
+
+    assert "__init__" not in vars(HostileSub)
+    with pytest.raises(KeyboardInterrupt, match="hostile post-mutate interrupt"):
+        common_bn.install(HostileSub, lambda inst: setattr(inst, "bound", True))
+
+    assert "__init__" not in vars(HostileSub)
+    assert not getattr(HostileSub.__init__, "_rlk_block_norm", False)
+
+    armed_sub[0] = False
+    restore_sub = common_bn.install(HostileSub, lambda inst: setattr(inst, "bound", True))
+    try:
+        assert HostileSub().bound is True
+    finally:
+        restore_sub()
+    assert "__init__" not in vars(HostileSub)
+
+    # (b) install_qwen_moe_ascend_block_norm with hostile __setattr__ on __init__.
+    armed_moe = [True]
+    MetaMoe = _make_mutate_then_interrupt_meta(armed_moe)
+
+    class HostileMoEModel(metaclass=MetaMoe):
+        def __init__(self) -> None:
+            self.layers = []
+            self.bound = False
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    orig_moe_init = HostileMoEModel.__init__
+    orig_moe_fwd = HostileMoEModel.forward
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/P")
+    integ = VllmIntegration(plan, rl_kernel_operators={})
+
+    with pytest.raises(KeyboardInterrupt, match="hostile post-mutate interrupt"):
+        vllm_moe.install_qwen_moe_ascend_block_norm(
+            integ,
+            model_classes=(HostileMoEModel,),
+            bind_fn=lambda inst: setattr(inst, "bound", True),
+        )
+
+    assert HostileMoEModel.__init__ is orig_moe_init
+    assert HostileMoEModel.forward is orig_moe_fwd
+    assert not getattr(HostileMoEModel.__init__, "_rlk_block_norm", False)
+    assert vllm_moe._MOE_MODEL_FWD_PATCH_MARKER not in vars(HostileMoEModel)
+
+    armed_moe[0] = False
+    restore_moe = vllm_moe.install_qwen_moe_ascend_block_norm(
+        integ,
+        model_classes=(HostileMoEModel,),
+        bind_fn=lambda inst: setattr(inst, "bound", True),
+    )
+    try:
+        assert HostileMoEModel().bound is True
+    finally:
+        restore_moe()
+    assert HostileMoEModel.__init__ is orig_moe_init
+    assert HostileMoEModel.forward is orig_moe_fwd
+
+
+def test_runtime_direct_patch_helpers_transactional_rollback_across_all_five_sites(monkeypatch):
+    def _make_fault_meta(state: dict[str, object]) -> type:
+        class FaultMeta(type):
+            def __setattr__(cls, name: str, value: object) -> None:
+                if state["fail_cls"] == cls.__name__ and state["fail_attr"] == name:
+                    raise KeyboardInterrupt(f"interrupt on {cls.__name__}.{name}")
+                super().__setattr__(name, value)
+
+        return FaultMeta
+
+    # 1. _patch_qwen3_layer_alignment_diagnostics: interrupt on Qwen3Attention marker
+    #    AFTER Qwen3DecoderLayer.__init__/forward/marker and Qwen3Attention.forward!
+    diag_state: dict[str, object] = {
+        "fail_cls": "FakeQwen3Attention",
+        "fail_attr": vllm_runtime._STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER,
+    }
+    DiagMeta = _make_fault_meta(diag_state)
+
+    class FakeQwen3DecoderLayer(metaclass=DiagMeta):
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def forward(self, *args, **kwargs):
+            return ("dec", args)
+
+    class FakeQwen3Attention(metaclass=DiagMeta):
+        def forward(self, *args, **kwargs):
+            return ("attn", args)
+
+    class FakeStrictRocmAttnRuntime(metaclass=DiagMeta):
+        @staticmethod
+        def _gather_paged_row(*args, **kwargs):
+            return ("gather", args)
+
+    orig_dec_init = FakeQwen3DecoderLayer.__init__
+    orig_dec_fwd = FakeQwen3DecoderLayer.forward
+    orig_attn_fwd = FakeQwen3Attention.forward
+    orig_gather = vars(FakeStrictRocmAttnRuntime)["_gather_paged_row"]
+
+    monkeypatch.setattr(vllm_runtime, "_alignment_diagnostics_enabled", lambda: True)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.models.qwen3",
+        SimpleNamespace(
+            Qwen3DecoderLayer=FakeQwen3DecoderLayer,
+            Qwen3Attention=FakeQwen3Attention,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "rl_engine.backends.rocm.attention.strict_runtime",
+        SimpleNamespace(StrictRocmAttentionRuntime=FakeStrictRocmAttnRuntime),
+    )
+
+    with pytest.raises(KeyboardInterrupt, match="FakeQwen3Attention"):
+        vllm_runtime._patch_qwen3_layer_alignment_diagnostics()
+    assert FakeQwen3DecoderLayer.__init__ is orig_dec_init
+    assert FakeQwen3DecoderLayer.forward is orig_dec_fwd
+    assert vllm_runtime._STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER not in vars(FakeQwen3DecoderLayer)
+    assert FakeQwen3Attention.forward is orig_attn_fwd
+    assert vllm_runtime._STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER not in vars(FakeQwen3Attention)
+    assert vars(FakeStrictRocmAttnRuntime)["_gather_paged_row"] is orig_gather
+
+    diag_state["fail_cls"] = None
+    vllm_runtime._patch_qwen3_layer_alignment_diagnostics()
+    assert vllm_runtime._STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER in vars(FakeQwen3DecoderLayer)
+    assert vllm_runtime._STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER in vars(FakeQwen3Attention)
+    # Second call must be an idempotent no-op (no double-wrapping).
+    patched_dec_fwd = FakeQwen3DecoderLayer.forward
+    vllm_runtime._patch_qwen3_layer_alignment_diagnostics()
+    assert FakeQwen3DecoderLayer.forward is patched_dec_fwd
+
+    # 2. _patch_strict_rocm_rotary_embedding: interrupt on marker write.
+    rope_state: dict[str, object] = {
+        "fail_cls": "FakeRocmRotary",
+        "fail_attr": vllm_runtime._STRICT_ROCM_ROPE_PATCH_MARKER,
+    }
+    RopeMeta = _make_fault_meta(rope_state)
+
+    class FakeRocmRotary(metaclass=RopeMeta):
+        def forward_cuda(self, positions, query, key=None):
+            return query, key
+
+    orig_rope_fwd = FakeRocmRotary.forward_cuda
+    monkeypatch.setattr(torch.version, "hip", "6.2.0")
+    monkeypatch.setitem(
+        sys.modules,
+        "rl_engine.backends.rocm.rope.rope",
+        SimpleNamespace(RocmDeterministicRoPEOp=lambda: SimpleNamespace()),
+    )
+
+    with pytest.raises(KeyboardInterrupt, match="FakeRocmRotary"):
+        vllm_runtime._patch_strict_rocm_rotary_embedding(FakeRocmRotary)
+    assert FakeRocmRotary.forward_cuda is orig_rope_fwd
+    assert "_rl_kernel_prepare_strict_rocm_tables" not in vars(FakeRocmRotary)
+    assert vllm_runtime._STRICT_ROCM_ROPE_PATCH_MARKER not in vars(FakeRocmRotary)
+
+    rope_state["fail_cls"] = None
+    vllm_runtime._patch_strict_rocm_rotary_embedding(FakeRocmRotary)
+    assert vllm_runtime._STRICT_ROCM_ROPE_PATCH_MARKER in vars(FakeRocmRotary)
+    patched_rope_fwd = FakeRocmRotary.forward_cuda
+    vllm_runtime._patch_strict_rocm_rotary_embedding(FakeRocmRotary)
+    assert FakeRocmRotary.forward_cuda is patched_rope_fwd
+
+    # 3. _patch_rocm_weight_cache_refresh: interrupt on marker write.
+    wk_state: dict[str, object] = {
+        "fail_cls": "FakeRocmWorker",
+        "fail_attr": vllm_runtime._STRICT_WEIGHT_CACHE_REFRESH_MARKER,
+    }
+    WkMeta = _make_fault_meta(wk_state)
+
+    class FakeRocmWorker(metaclass=WkMeta):
+        def finish_weight_update(self) -> None:
+            pass
+
+    orig_wk_finish = FakeRocmWorker.finish_weight_update
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.worker.gpu_worker",
+        SimpleNamespace(Worker=FakeRocmWorker),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "rl_engine.backends.rocm.gemm.det_gemm",
+        SimpleNamespace(refresh_cached_weight_transposes=lambda params: None),
+    )
+
+    with pytest.raises(KeyboardInterrupt, match="FakeRocmWorker"):
+        vllm_runtime._patch_rocm_weight_cache_refresh()
+    assert FakeRocmWorker.finish_weight_update is orig_wk_finish
+    assert vllm_runtime._STRICT_WEIGHT_CACHE_REFRESH_MARKER not in vars(FakeRocmWorker)
+
+    wk_state["fail_cls"] = None
+    vllm_runtime._patch_rocm_weight_cache_refresh()
+    assert vllm_runtime._STRICT_WEIGHT_CACHE_REFRESH_MARKER in vars(FakeRocmWorker)
+    patched_wk = FakeRocmWorker.finish_weight_update
+    vllm_runtime._patch_rocm_weight_cache_refresh()
+    assert FakeRocmWorker.finish_weight_update is patched_wk
+
+    # 4. _patch_qwen3_strict_model: interrupt on rms_norm_cls marker AND on
+    #    attention_cls marker (after linear_method_cls.apply & attention_cls.__init__).
+    sm_state: dict[str, object] = {
+        "fail_cls": "FakeRmsNorm",
+        "fail_attr": vllm_runtime._STRICT_RMS_NORM_INIT_MARKER,
+    }
+    SmMeta = _make_fault_meta(sm_state)
+
+    class FakeLinearMethod(metaclass=SmMeta):
+        def apply(self, layer, x, bias=None):
+            return x
+
+    class FakeRmsNorm(metaclass=SmMeta):
+        def __init__(self) -> None:
+            pass
+
+        def forward_native(self, x, residual=None):
+            return x
+
+        def forward_cuda(self, x, residual=None):
+            return x
+
+    class FakeStrictAttn(metaclass=SmMeta):
+        def __init__(self) -> None:
+            pass
+
+        def forward(self, positions, hidden_states):
+            return hidden_states
+
+    orig_lin_apply = FakeLinearMethod.apply
+    orig_rms_init = FakeRmsNorm.__init__
+    orig_rms_cuda = FakeRmsNorm.forward_cuda
+    orig_sa_init = FakeStrictAttn.__init__
+    orig_sa_fwd = FakeStrictAttn.forward
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    with pytest.raises(KeyboardInterrupt, match="FakeRmsNorm"):
+        vllm_runtime._patch_qwen3_strict_model(
+            linear_method_cls=FakeLinearMethod,
+            rms_norm_cls=FakeRmsNorm,
+            attention_cls=FakeStrictAttn,
+            det_gemm=lambda x, w: x,
+        )
+    assert FakeRmsNorm.__init__ is orig_rms_init
+    assert FakeRmsNorm.forward_cuda is orig_rms_cuda
+    assert vllm_runtime._STRICT_RMS_NORM_INIT_MARKER not in vars(FakeRmsNorm)
+    assert FakeLinearMethod.apply is orig_lin_apply
+    assert FakeStrictAttn.__init__ is orig_sa_init
+
+    # Now fail on attention_cls marker AFTER linear_method_cls.apply and attention_cls.__init__!
+    sm_state["fail_cls"] = "FakeStrictAttn"
+    sm_state["fail_attr"] = vllm_runtime._STRICT_MODEL_PATCH_MARKER
+    with pytest.raises(KeyboardInterrupt, match="FakeStrictAttn"):
+        vllm_runtime._patch_qwen3_strict_model(
+            linear_method_cls=FakeLinearMethod,
+            rms_norm_cls=FakeRmsNorm,
+            attention_cls=FakeStrictAttn,
+            det_gemm=lambda x, w: x,
+        )
+    assert FakeLinearMethod.apply is orig_lin_apply
+    assert FakeStrictAttn.__init__ is orig_sa_init
+    assert FakeStrictAttn.forward is orig_sa_fwd
+    assert vllm_runtime._STRICT_MODEL_PATCH_MARKER not in vars(FakeStrictAttn)
+
+    sm_state["fail_cls"] = None
+    vllm_runtime._patch_qwen3_strict_model(
+        linear_method_cls=FakeLinearMethod,
+        rms_norm_cls=FakeRmsNorm,
+        attention_cls=FakeStrictAttn,
+        det_gemm=lambda x, w: x,
+    )
+    assert vllm_runtime._STRICT_MODEL_PATCH_MARKER in vars(FakeStrictAttn)
+    patched_sa_init = FakeStrictAttn.__init__
+    vllm_runtime._patch_qwen3_strict_model(
+        linear_method_cls=FakeLinearMethod,
+        rms_norm_cls=FakeRmsNorm,
+        attention_cls=FakeStrictAttn,
+        det_gemm=lambda x, w: x,
+    )
+    assert FakeStrictAttn.__init__ is patched_sa_init
+
+    # 5. _patch_tokens_api_top_logprobs: interrupt on marker write.
+    tok_state: dict[str, object] = {
+        "fail_cls": "FakeServingTokens",
+        "fail_attr": vllm_runtime._STRICT_TOKENS_LOGPROBS_PATCH_MARKER,
+    }
+    TokMeta = _make_fault_meta(tok_state)
+
+    class FakeServingTokens(metaclass=TokMeta):
+        def _create_tokens_logprobs(self, *args, **kwargs):
+            return []
+
+    orig_tok_lp = FakeServingTokens._create_tokens_logprobs
+    for mod_name in (
+        "vllm",
+        "vllm.entrypoints",
+        "vllm.entrypoints.openai",
+        "vllm.entrypoints.openai.chat_completion",
+        "vllm.entrypoints.serve",
+        "vllm.entrypoints.serve.disagg",
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.entrypoints.openai.chat_completion.protocol",
+        SimpleNamespace(ChatCompletionLogProb=object),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.entrypoints.serve.disagg.serving",
+        SimpleNamespace(ServingTokens=FakeServingTokens),
+    )
+
+    with pytest.raises(KeyboardInterrupt, match="FakeServingTokens"):
+        vllm_runtime._patch_tokens_api_top_logprobs()
+    assert FakeServingTokens._create_tokens_logprobs is orig_tok_lp
+    assert vllm_runtime._STRICT_TOKENS_LOGPROBS_PATCH_MARKER not in vars(FakeServingTokens)
+
+    tok_state["fail_cls"] = None
+    vllm_runtime._patch_tokens_api_top_logprobs()
+    assert vllm_runtime._STRICT_TOKENS_LOGPROBS_PATCH_MARKER in vars(FakeServingTokens)
+    patched_tok_lp = FakeServingTokens._create_tokens_logprobs
+    vllm_runtime._patch_tokens_api_top_logprobs()
+    assert FakeServingTokens._create_tokens_logprobs is patched_tok_lp
+
+
+def test_standalone_moe_patch_helpers_always_transactional_with_install_undo_none():
+    assert vllm_runtime._install_undo.get() is None
+
+    def _make_fault_meta(state: dict[str, object]) -> type:
+        class FaultMeta(type):
+            def __setattr__(cls, name: str, value: object) -> None:
+                if state["fail_cls"] == cls.__name__ and state["fail_attr"] == name:
+                    raise KeyboardInterrupt(f"interrupt on {cls.__name__}.{name}")
+                super().__setattr__(name, value)
+
+        return FaultMeta
+
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/R")
+    integ = VllmIntegration(
+        plan,
+        rl_kernel_operators={
+            "attention": SimpleNamespace(
+                backend_id="rlkernel.ascend.deterministic_attention", provenance={}
+            )
+        },
+    )
+
+    # 1. patch_qwen_moe_weight_loading (multi-class, _install_undo=None):
+    #    interrupt on QM2 marker rolls back BOTH QM1 and QM2!
+    qm_state: dict[str, object] = {
+        "fail_cls": "StandaloneQM2",
+        "fail_attr": vllm_moe._MOE_PROCESS_WEIGHTS_PATCH_MARKER,
+    }
+    QmMeta = _make_fault_meta(qm_state)
+
+    class StandaloneQM1(metaclass=QmMeta):
+        def process_weights_after_loading(self, layer):
+            return layer
+
+    class StandaloneQM2(metaclass=QmMeta):
+        def process_weights_after_loading(self, layer):
+            return layer
+
+    orig_qm1 = StandaloneQM1.process_weights_after_loading
+    orig_qm2 = StandaloneQM2.process_weights_after_loading
+    with pytest.raises(KeyboardInterrupt, match="StandaloneQM2"):
+        vllm_moe.patch_qwen_moe_weight_loading(
+            quant_method_classes=(StandaloneQM1, StandaloneQM2)
+        )
+    assert StandaloneQM1.process_weights_after_loading is orig_qm1
+    assert StandaloneQM2.process_weights_after_loading is orig_qm2
+    assert vllm_moe._MOE_PROCESS_WEIGHTS_PATCH_MARKER not in vars(StandaloneQM1)
+    assert vllm_moe._MOE_PROCESS_WEIGHTS_PATCH_MARKER not in vars(StandaloneQM2)
+    qm_state["fail_cls"] = None
+    assert (
+        len(
+            vllm_moe.patch_qwen_moe_weight_loading(
+                quant_method_classes=(StandaloneQM1, StandaloneQM2)
+            )
+        )
+        == 2
+    )
+
+    # 2. patch_qwen_moe_ffn (_install_undo=None): interrupt on forward marker
+    #    AFTER __init__ + marker already succeeded -> rolls back BOTH!
+    ffn_state: dict[str, object] = {
+        "fail_cls": "StandaloneMoE",
+        "fail_attr": vllm_moe._MOE_PATCH_MARKER,
+    }
+    FfnMeta = _make_fault_meta(ffn_state)
+
+    class StandaloneMoE(metaclass=FfnMeta):
+        def __init__(self) -> None:
+            pass
+
+        def forward(self, hidden_states):
+            return hidden_states
+
+    orig_moe_init = StandaloneMoE.__init__
+    orig_moe_fwd = StandaloneMoE.forward
+    with pytest.raises(KeyboardInterrupt, match="StandaloneMoE"):
+        vllm_moe.patch_qwen_moe_ffn(integ, moe_classes=(StandaloneMoE,))
+    assert StandaloneMoE.__init__ is orig_moe_init
+    assert StandaloneMoE.forward is orig_moe_fwd
+    assert vllm_moe._MOE_INIT_PATCH_MARKER not in vars(StandaloneMoE)
+    assert vllm_moe._MOE_PATCH_MARKER not in vars(StandaloneMoE)
+    ffn_state["fail_cls"] = None
+    assert len(vllm_moe.patch_qwen_moe_ffn(integ, moe_classes=(StandaloneMoE,))) == 1
+
+    # 3. patch_qwen_moe_compute_logits (_install_undo=None): interrupt on marker.
+    lp_state: dict[str, object] = {
+        "fail_cls": "StandaloneLM",
+        "fail_attr": vllm_moe._MOE_LOGITS_PATCH_MARKER,
+    }
+    LpMeta = _make_fault_meta(lp_state)
+
+    class StandaloneLM(metaclass=LpMeta):
+        def compute_logits(self, hidden_states):
+            return hidden_states
+
+    orig_lm = StandaloneLM.compute_logits
+    dummy_group = lambda: SimpleNamespace(is_last_rank=True, world_size=1, device_group=None)
+    with pytest.raises(KeyboardInterrupt, match="StandaloneLM"):
+        vllm_moe.patch_qwen_moe_compute_logits(
+            integ,
+            causal_lm_classes=(StandaloneLM,),
+            get_pp_group_fn=dummy_group,
+            get_tp_group_fn=dummy_group,
+        )
+    assert StandaloneLM.compute_logits is orig_lm
+    assert vllm_moe._MOE_LOGITS_PATCH_MARKER not in vars(StandaloneLM)
+    lp_state["fail_cls"] = None
+    assert (
+        len(
+            vllm_moe.patch_qwen_moe_compute_logits(
+                integ,
+                causal_lm_classes=(StandaloneLM,),
+                get_pp_group_fn=dummy_group,
+                get_tp_group_fn=dummy_group,
+            )
+        )
+        == 1
+    )
+
+    # 4. patch_qwen_moe_attention_projections (_install_undo=None): interrupt on marker.
+    ap_state: dict[str, object] = {
+        "fail_cls": "StandaloneAttnProj",
+        "fail_attr": vllm_moe._MOE_ATTN_PATCH_MARKER,
+    }
+    ApMeta = _make_fault_meta(ap_state)
+
+    class StandaloneAttnProj(metaclass=ApMeta):
+        def __init__(self) -> None:
+            pass
+
+    orig_ap_init = StandaloneAttnProj.__init__
+    with pytest.raises(KeyboardInterrupt, match="StandaloneAttnProj"):
+        vllm_moe.patch_qwen_moe_attention_projections(attention_classes=(StandaloneAttnProj,))
+    assert StandaloneAttnProj.__init__ is orig_ap_init
+    assert vllm_moe._MOE_ATTN_PATCH_MARKER not in vars(StandaloneAttnProj)
+    ap_state["fail_cls"] = None
+    assert (
+        len(
+            vllm_moe.patch_qwen_moe_attention_projections(
+                attention_classes=(StandaloneAttnProj,)
+            )
+        )
+        == 1
+    )
+
+    # 5. install_qwen_moe_ascend_attention direct path: interrupt on marker.
+    aa_state: dict[str, object] = {
+        "fail_cls": "StandaloneAscendAttn",
+        "fail_attr": vllm_moe._MOE_ASCEND_ATTN_PATCH_MARKER,
+    }
+    AaMeta = _make_fault_meta(aa_state)
+
+    class StandaloneAscendAttn(metaclass=AaMeta):
+        def __init__(self) -> None:
+            pass
+
+    orig_aa_init = StandaloneAscendAttn.__init__
+    with pytest.raises(KeyboardInterrupt, match="StandaloneAscendAttn"):
+        vllm_moe.install_qwen_moe_ascend_attention(
+            integ,
+            attention_classes=(StandaloneAscendAttn,),
+            backend_cls=object,
+            linear_classes=(object,),
+            gemm=SimpleNamespace(linear=lambda x, w: x),
+        )
+    assert StandaloneAscendAttn.__init__ is orig_aa_init
+    assert vllm_moe._MOE_ASCEND_ATTN_PATCH_MARKER not in vars(StandaloneAscendAttn)
+    aa_state["fail_cls"] = None
+    restore_aa = vllm_moe.install_qwen_moe_ascend_attention(
+        integ,
+        attention_classes=(StandaloneAscendAttn,),
+        backend_cls=object,
+        linear_classes=(object,),
+        gemm=SimpleNamespace(linear=lambda x, w: x),
+    )
+    try:
+        assert vllm_moe._MOE_ASCEND_ATTN_PATCH_MARKER in vars(StandaloneAscendAttn)
+    finally:
+        restore_aa()
+    assert StandaloneAscendAttn.__init__ is orig_aa_init
