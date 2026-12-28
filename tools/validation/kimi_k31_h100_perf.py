@@ -20,8 +20,10 @@ def measure():
     from rl_engine.backends.shared.triton.logprob.linear_logp import TritonLinearLogpOp
     from rl_engine.reference.logprob.linear_logp import NativeLinearLogpOp
 
+    if torch.version.hip or torch.cuda.device_count() != 1:
+        raise RuntimeError("Expose exactly one H100 to this probe")
     gpu = torch.cuda.get_device_name()
-    if torch.version.hip or torch.cuda.device_count() != 1 or "H100" not in gpu:
+    if "H100" not in gpu:
         raise RuntimeError("Expose exactly one H100 to this probe")
     torch.manual_seed(924)
     rows = []
@@ -145,7 +147,8 @@ def plot(result, output):
     axes[0, 0].legend(frameon=False)
     axes[1, 1].set_xlabel("Hatched = allocated; full bar = reserved")
     fig.suptitle(
-        f'{result["gpu"]} | CUDA {result["cuda"]} | PyTorch {result["torch"]} | Triton {result["triton"]}\n'
+        f'{result["gpu"]} | CUDA {result["cuda"]} | PyTorch {result["torch"]} | '
+        f'Triton {result["triton"]}\n'
         'Selected-token projection forward | BF16 | batch 1 | shape = tokens × hidden × vocab'
     )
     fig.savefig(output, dpi=150)
@@ -159,10 +162,10 @@ def main():
     parser.add_argument("--plot-only", action="store_true")
     args = parser.parse_args()
     if args.plot_only:
-        result = json.loads(args.data.read_text())
+        result = json.loads(args.data.read_text(encoding="utf-8"))
     else:
         result = measure()
-        with args.data.open("x") as stream:
+        with args.data.open("x", encoding="utf-8") as stream:
             json.dump(result, stream, indent=2)
             stream.write("\n")
     plot(result, args.figure)

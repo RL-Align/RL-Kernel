@@ -1,9 +1,11 @@
 """CPU tests for timing and memory aggregation."""
 
+import json
+
 import pytest
 
-from tools.validation.kimi_k31_perf_report import summarize
 from tools.validation.kimi_k31_h100_perf import indexed_rows
+from tools.validation.kimi_k31_perf_report import main, summarize
 
 
 def row(step, seconds, tokens):
@@ -36,6 +38,7 @@ def test_invalid_record(change):
 def test_empty_measured_window():
     with pytest.raises(ValueError):
         summarize([row(0, 10, 100)], "n", 2, 1, 1)
+
 
 def test_plot_rows_are_keyed_by_backend_and_shape():
     def measure(name, shape):
@@ -73,3 +76,38 @@ def test_plot_rows_reject_invalid_latency():
     } for name in ("Native", "Triton")]
     with pytest.raises(ValueError, match="Invalid measured latency"):
         indexed_rows({"rows": rows})
+
+
+@pytest.mark.parametrize("missing", [
+    "step", "run_id", "step_s", "rollout_s", "generated_tokens",
+    "peak_hbm_bytes_by_rank", "peak_host_bytes_by_node",
+])
+def test_missing_step_field_rejected(missing):
+    data = row(0, 10, 100)
+    data.pop(missing)
+    with pytest.raises(ValueError):
+        summarize([data], "n", 2, 1, 0)
+
+
+@pytest.mark.parametrize("conditions", [
+    [], None, "invalid", {},
+    {"schema": "kimi-k31.comparison-check.v1", "conditions_match": True},
+    {"schema": "kimi-k31.comparison-check.v1", "conditions_match": True,
+     "match": {"topology": {"nodes": 4.0, "gpus_per_node": 8}, "steps": 2}},
+    {"schema": "kimi-k31.comparison-check.v1", "conditions_match": True,
+     "match": {"topology": {"nodes": 4, "gpus_per_node": 8}, "steps": 2}},
+])
+def test_main_rejects_malformed_conditions(tmp_path, monkeypatch, conditions):
+    conditions_file = tmp_path / "conditions.json"
+    conditions_file.write_text(json.dumps(conditions), encoding="utf-8")
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "perf-report", "--conditions", str(conditions_file),
+            "--native", str(tmp_path / "native.jsonl"),
+            "--strict", str(tmp_path / "strict.jsonl"),
+            "--out", str(tmp_path / "report.json"),
+        ],
+    )
+    with pytest.raises(ValueError):
+        main()
