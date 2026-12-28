@@ -93,6 +93,54 @@ class _DeterministicAttentionFn(Function):
         return dQ, dK, dV, None, None, None, None
 
 
+def _reorder_tokens(x: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+    return torch.take_along_dim(x, order[:, None, :, None], dim=2)
+
+
+class _QueryMaskedAttentionFn(Function):
+    """Attention over the keys that some query sees, packed to the front.
+
+    Softmax assigns keys to summation lanes by position, so packing makes the bits
+    independent of where the hidden keys are.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        scale: float,
+        attention_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden = ~attention_mask.any(dim=1)
+        order = hidden.to(torch.uint8).argsort(dim=1, stable=True)
+        packed_hidden = hidden.gather(1, order)[:, None, :, None]
+        k_packed = _reorder_tokens(k, order).masked_fill_(packed_hidden, 0)
+        v_packed = _reorder_tokens(v, order).masked_fill_(packed_hidden, 0)
+        mask_packed = torch.take_along_dim(attention_mask, order[:, None, :], dim=2)
+
+        out, lse, P = _C.deterministic_attention_forward(
+            q, k_packed, v_packed, False, float(scale), mask_packed
+        )
+
+        ctx.save_for_backward(q, k_packed, v_packed, P, order)
+        ctx.scale = scale
+        ctx.mark_non_differentiable(lse)
+        return out, lse
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor, grad_lse: torch.Tensor):
+        if torch.is_grad_enabled():
+            raise RuntimeError("deterministic attention has no second-order gradient")
+        q, k_packed, v_packed, P, order = ctx.saved_tensors
+        dQ, dK, dV = _C.deterministic_attention_backward(
+            grad_out, q, k_packed, v_packed, P, False, float(ctx.scale), None
+        )
+        original = order.argsort(dim=1)
+        return dQ, _reorder_tokens(dK, original), _reorder_tokens(dV, original), None, None
+
+
 class DeterministicAttentionOp:
     """Batch-invariant standard softmax attention on a CUDA or ROCm GPU.
 
@@ -126,8 +174,17 @@ class DeterministicAttentionOp:
         causal: bool = True,
         scale: Optional[float] = None,
         key_padding_mask: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        return self.forward(q, k, v, causal=causal, scale=scale, key_padding_mask=key_padding_mask)
+        return self.forward(
+            q,
+            k,
+            v,
+            causal=causal,
+            scale=scale,
+            key_padding_mask=key_padding_mask,
+            attention_mask=attention_mask,
+        )
 
     def forward(
         self,
@@ -138,10 +195,17 @@ class DeterministicAttentionOp:
         causal: bool = True,
         scale: Optional[float] = None,
         key_padding_mask: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Harness / registry main path: return out only. Differentiable."""
         out, _lse = self.forward_with_lse(
-            q, k, v, causal=causal, scale=scale, key_padding_mask=key_padding_mask
+            q,
+            k,
+            v,
+            causal=causal,
+            scale=scale,
+            key_padding_mask=key_padding_mask,
+            attention_mask=attention_mask,
         )
         return out
 
@@ -154,10 +218,21 @@ class DeterministicAttentionOp:
         causal: bool = True,
         scale: Optional[float] = None,
         key_padding_mask: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return (out, lse) with FP32 LSE for debug / handoff hooks."""
-        self._validate_inputs(q, k, v, key_padding_mask)
+        """Return (out, lse) with FP32 LSE for debug / handoff hooks.
+
+        ``attention_mask`` is ``[B, Sq, Skv]``, ``True`` where a query sees a key. It replaces
+        ``key_padding_mask``, needs ``causal=False`` and also accepts FP32 Q/K/V. The bits do not
+        depend on the number, position or content of keys that no query sees, except the sign of
+        a zero that comes from underflow. A query without any visible key gets zero output and
+        zero dQ; its LSE is -inf. Both rules need finite scores and finite backward steps.
+        """
+        self._validate_inputs(q, k, v, key_padding_mask, attention_mask)
         resolved_scale = scale if scale is not None else (1.0 / math.sqrt(q.shape[-1]))
+        if attention_mask is not None:
+            self._validate_attention_mask(q, k, causal, key_padding_mask, attention_mask)
+            return _QueryMaskedAttentionFn.apply(q, k, v, resolved_scale, attention_mask)
         out, lse = _DeterministicAttentionFn.apply(
             q, k, v, causal, resolved_scale, key_padding_mask, False
         )
@@ -186,6 +261,7 @@ class DeterministicAttentionOp:
         k: torch.Tensor,
         v: torch.Tensor,
         key_padding_mask: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor] = None,
     ) -> None:
         if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
             raise ValueError(
@@ -205,10 +281,14 @@ class DeterministicAttentionOp:
             raise ValueError(f"head dim D must be {_HEAD_DIM}, got {d}")
         if hq % hkv != 0:
             raise ValueError(f"Hq={hq} not divisible by Hkv={hkv} (GQA group)")
-        if q.dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError(f"only FP16/BF16 supported, got {q.dtype}")
+        fp32_allowed = attention_mask is not None and q.dtype == torch.float32
+        if q.dtype not in (torch.float16, torch.bfloat16) and not fp32_allowed:
+            raise ValueError(
+                "DeterministicAttentionOp: only FP16/BF16 supported, or FP32 with attention_mask "
+                f"on CUDA, got {q.dtype}"
+            )
         if k.dtype != q.dtype or v.dtype != q.dtype:
-            raise ValueError("q, k, v must share the same dtype")
+            raise ValueError("DeterministicAttentionOp: q, k, v must share the same dtype")
         if not (q.is_cuda and k.is_cuda and v.is_cuda):
             raise ValueError("q, k, v must be GPU tensors")
         if key_padding_mask is not None:
@@ -221,6 +301,36 @@ class DeterministicAttentionOp:
                 )
         if sq < 1 or skv < 1:
             raise ValueError(f"Sq and Skv must be positive, got Sq={sq}, Skv={skv}")
+
+    @staticmethod
+    def _validate_attention_mask(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        causal: bool,
+        key_padding_mask: Optional[torch.Tensor],
+        attention_mask: torch.Tensor,
+    ) -> None:
+        if _IS_ROCM:
+            raise NotImplementedError(
+                "DeterministicAttentionOp: attention_mask is not supported on ROCm"
+            )
+        if causal:
+            raise ValueError("DeterministicAttentionOp: attention_mask requires causal=False")
+        if key_padding_mask is not None:
+            raise ValueError(
+                "DeterministicAttentionOp: attention_mask and key_padding_mask are "
+                "mutually exclusive"
+            )
+        if attention_mask.dtype != torch.bool:
+            raise ValueError("DeterministicAttentionOp: attention_mask must be bool")
+        expected = (q.shape[0], q.shape[2], k.shape[2])
+        if attention_mask.shape != expected:
+            raise ValueError(
+                "DeterministicAttentionOp: attention_mask must be [B, Sq, Skv]="
+                f"{list(expected)}, got {tuple(attention_mask.shape)}"
+            )
+        if attention_mask.device != q.device:
+            raise ValueError("DeterministicAttentionOp: attention_mask must be on the q device")
 
 
 class RLKernelDeterministicAttentionCore:

@@ -16,6 +16,7 @@ Covers (per §7 and §8 of the implementation plan):
 - FP64 high-precision gradient comparison
 - Gradient batch invariance
 - Valid-only vs padded accuracy (not bitwise)
+- Query mask: FP64 comparison (FP32 and BF16), bits under padding (FP32), rejected inputs
 """
 
 import math
@@ -1093,3 +1094,256 @@ def test_rocm_aiter_decode_direct_output_matches_staged_raw_bytes(cached_length)
 def test_strict_core_rejects_split_k():
     with pytest.raises(ValueError, match="Split-KV"):
         RLKernelDeterministicAttentionCore(split_kv=SplitKVSpec.fixed(32))
+
+
+# =============================================================================
+# Query mask: FP32 inputs and a mask for each query
+# =============================================================================
+
+NATIVE_CUDA_ONLY = pytest.mark.skipif(IS_ROCM, reason="ROCm refuses attention_mask")
+VISIBLE_TOKENS = 230
+TOKEN_SLOTS = {
+    "end": (286, range(VISIBLE_TOKENS)),
+    "middle": (286, [*range(115), *range(171, 286)]),
+    "shorter-text": (274, [*range(115), *range(159, 274)]),
+}
+
+
+def _query_masked_inputs(seed, batch, dtype=torch.float32):
+    """51 queries over up to 230 tokens; query 0 sees only 100."""
+    generator = torch.Generator(device=DEVICE).manual_seed(seed)
+
+    def draw(heads, tokens):
+        shape = (batch, heads, tokens, D)
+        return torch.randn(shape, device=DEVICE, generator=generator).to(dtype)
+
+    q, grad_out = draw(32, 51), 3 * draw(32, 51)
+    k, v = draw(8, VISIBLE_TOKENS), 8 * draw(8, VISIBLE_TOKENS)
+    lengths = VISIBLE_TOKENS - 7 * torch.arange(batch, device=DEVICE)
+    visible = torch.arange(VISIBLE_TOKENS, device=DEVICE) < lengths[:, None]
+    mask = visible[:, None].repeat(1, 51, 1)
+    mask[:, 0, 100:] = False
+    return q, k, v, mask, grad_out
+
+
+def _store(k, v, mask, layout, hidden_value):
+    stored, slots = TOKEN_SLOTS[layout]
+    slots = torch.tensor(slots, device=DEVICE)
+    stored_mask = mask.new_zeros(*mask.shape[:2], stored).index_copy_(2, slots, mask)
+    hidden = ~stored_mask.any(dim=1)[:, None, :, None]
+    k, v = (
+        x.new_zeros(*x.shape[:2], stored, D)
+        .index_copy_(2, slots, x)
+        .masked_fill_(hidden, hidden_value)
+        for x in (k, v)
+    )
+    return k, v, stored_mask, slots
+
+
+def _attend(op, q, k, v, grad_out, **options):
+    q, k, v = (x.detach().clone().requires_grad_() for x in (q, k, v))
+    out, lse = op.forward_with_lse(q, k, v, causal=False, **options)
+    out.backward(grad_out)
+    return {"out": out.detach(), "lse": lse, "dq": q.grad, "dk": k.grad, "dv": v.grad}
+
+
+def _fp64_attend(q, k, v, grad_out, mask):
+    q, k, v = (x.detach().double().requires_grad_() for x in (q, k, v))
+    k_heads, v_heads = (x.repeat_interleave(4, dim=1) for x in (k, v))
+    scores = torch.einsum("bhqd,bhkd->bhqk", q, k_heads) / math.sqrt(D)
+    probs = scores.masked_fill(~mask[:, None], float("-inf")).softmax(dim=-1)
+    out = torch.einsum("bhqk,bhkd->bhqd", probs, v_heads)
+    out.backward(grad_out.double())
+    return {"out": out.detach(), "dq": q.grad, "dk": k.grad, "dv": v.grad}
+
+
+def _changed(actual, expected):
+    """Names of the results whose bytes differ."""
+    return {
+        name
+        for name, x in actual.items()
+        if x.dtype != expected[name].dtype
+        or not torch.equal(
+            x.contiguous().view(torch.uint8), expected[name].contiguous().view(torch.uint8)
+        )
+    }
+
+
+@NATIVE_CUDA_ONLY
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [(torch.float32, 1e-4, 1e-4), (torch.bfloat16, 5e-2, 2e-2)],
+    ids=["fp32", "bf16"],
+)
+def test_query_mask_matches_fp64(attention_op, dtype, atol, rtol, seed):
+    q, k, v, mask, grad_out = _query_masked_inputs(seed, 4, dtype)
+    stored_k, stored_v, stored_mask, slots = _store(k, v, mask, "middle", 3.0)
+
+    def stored_attend(gradient):
+        result = _attend(attention_op, q, stored_k, stored_v, gradient, attention_mask=stored_mask)
+        return result | {name: result[name][:, :, slots] for name in ("dk", "dv")}
+
+    actual = stored_attend(grad_out) | {"dv": stored_attend(4 * grad_out)["dv"]}
+
+    def outside_limit(k, v, mask):
+        expected = _fp64_attend(q, k, v, grad_out, mask)
+        expected["dv"] = 4 * expected["dv"]
+        return {
+            name
+            for name, x in expected.items()
+            if not torch.allclose(actual[name].double(), x, atol=atol, rtol=rtol)
+        }
+
+    assert {x.dtype for name, x in actual.items() if name != "lse"} == {dtype}
+    assert outside_limit(k, v, mask) == set()
+    assert outside_limit(k.roll(1, dims=1), v.roll(1, dims=1), mask) == {"out", "dq", "dk", "dv"}
+    assert outside_limit(k, v, mask[:, 1:2].expand_as(mask)) == {"out", "dq", "dk", "dv"}
+
+
+@NATIVE_CUDA_ONLY
+@pytest.mark.parametrize("hidden_value", [3.0, float("nan")])
+@pytest.mark.parametrize("layout", list(TOKEN_SLOTS))
+def test_query_mask_bits_do_not_depend_on_hidden_keys(attention_op, layout, hidden_value):
+    q, k, v, mask, grad_out = _query_masked_inputs(3, 2)
+    expected = _attend(attention_op, q, k, v, grad_out, attention_mask=mask)
+
+    stored_k, stored_v, stored_mask, slots = _store(k, v, mask, layout, hidden_value)
+    actual = _attend(attention_op, q, stored_k, stored_v, grad_out, attention_mask=stored_mask)
+    hidden = ~stored_mask.any(dim=1)[:, None, :, None]
+    for name in ("dk", "dv"):
+        assert not actual[name].masked_select(hidden).any()
+        actual[name] = actual[name][:, :, slots]
+    assert _changed(actual, expected) == set()
+
+    moved = _attend(
+        attention_op, q, k.roll(1, 2), v.roll(1, 2), grad_out, attention_mask=mask.roll(1, 2)
+    )
+    moved |= {name: moved[name].roll(-1, 2) for name in ("dk", "dv")}
+    assert _changed(moved, expected) == set(expected), "these inputs cannot show a key's position"
+
+
+@NATIVE_CUDA_ONLY
+def test_query_mask_bits_repeat_and_do_not_depend_on_the_batch(attention_op):
+    q, k, v, mask, grad_out = _query_masked_inputs(4, 16)
+    # Shortest sample first: its packing order would leave gaps in the others.
+    k, v, mask, _ = _store(k, v, mask.flip(0), "middle", 3.0)
+    # Move the end to the front, so that padding of different length comes before visible keys.
+    k, v, mask = (x.roll(60, 2) for x in (k, v, mask))
+    batched = _attend(attention_op, q, k, v, grad_out, attention_mask=mask)
+    for _ in range(4):
+        repeated = _attend(attention_op, q, k, v, grad_out, attention_mask=mask)
+        assert _changed(repeated, batched) == set()
+
+    for i in range(16):
+        one = slice(i, i + 1)
+        alone = _attend(
+            attention_op, q[one], k[one], v[one], grad_out[one], attention_mask=mask[one]
+        )
+        assert (
+            _changed(alone, {name: x[one] for name, x in batched.items()}) == set()
+        ), f"sample {i}"
+
+    q.view(torch.int32)[0, 0, 0, 0] ^= 1 << 12
+    assert "out" in _changed(_attend(attention_op, q, k, v, grad_out, attention_mask=mask), batched)
+
+
+@NATIVE_CUDA_ONLY
+def test_query_mask_gradients_add_query_heads_in_the_documented_order(attention_op):
+    q, k, v, mask, grad_out = _query_masked_inputs(5, 1)
+    expected = _attend(attention_op, q, k, v, grad_out, attention_mask=mask)
+    swapped = torch.arange(32, device=DEVICE).view(8, 4).flip(1).flatten()
+    actual = _attend(attention_op, q[:, swapped], k, v, grad_out[:, swapped], attention_mask=mask)
+    actual |= {name: actual[name][:, swapped] for name in ("out", "lse", "dq")}
+    assert _changed(actual, expected) == {"dk", "dv"}
+
+    # Two equal keys have probability 1/2 each. With this V and channel 0 of the output gradient,
+    # dS of key 0 is 1: its dK is the plain FP32 sum of Q, and twice its dV that of grad_out.
+    first_two = torch.arange(VISIBLE_TOKENS, device=DEVICE).expand_as(mask) < 2
+    v = torch.zeros_like(v)
+    v[:, :, 0, 0] = 1
+    grad_out[..., 0] = 4
+    result = _attend(
+        attention_op, q, torch.zeros_like(k), v, grad_out, attention_mask=first_two, scale=1.0
+    )
+
+    def ordered_sum(x):
+        total = x.new_zeros(8, D)
+        for head in range(4):
+            for query in range(51):
+                total += x[0].view(8, 4, 51, D)[:, head, query]
+        return total
+
+    key_0 = {"dk": result["dk"][0, :, 0], "dv": 2 * result["dv"][0, :, 0]}
+    assert _changed(key_0, {"dk": ordered_sum(q), "dv": ordered_sum(grad_out)}) == set()
+
+
+@NATIVE_CUDA_ONLY
+def test_all_true_query_mask_keeps_the_bits_of_unmasked_bf16(attention_op):
+    q, k, v, mask, grad_out = _query_masked_inputs(6, 2, torch.bfloat16)
+    all_true = torch.ones_like(mask)
+    unmasked = _attend(attention_op, q, k, v, grad_out, scale=0.05)
+    masked = _attend(attention_op, q, k, v, grad_out, scale=0.05, attention_mask=all_true)
+    assert _changed(masked, unmasked) == set()
+
+
+@NATIVE_CUDA_ONLY
+def test_query_without_a_visible_key_returns_zeros(attention_op):
+    q, k, v, mask, grad_out = _query_masked_inputs(7, 1)
+    mask[:, 1] = False
+    result = _attend(attention_op, q, k, v, grad_out, attention_mask=mask)
+    for name in ("out", "dq"):
+        empty_rows = (result[name] == 0).all(dim=-1).all(dim=1)[0]
+        assert empty_rows.nonzero().flatten().tolist() == [1]
+    assert result["lse"].isneginf().all(dim=1)[0].nonzero().flatten().tolist() == [1]
+
+
+NEEDS_MASK = "FP32 with attention_mask"
+REJECTED_WITH_QUERY_MASK = {
+    "fp32-without-mask": (lambda q, k, m: {"attention_mask": None}, NEEDS_MASK),
+    "fp32-padding-mask": (
+        lambda q, k, m: {"attention_mask": None, "key_padding_mask": m.any(1)},
+        NEEDS_MASK,
+    ),
+    "fp64": (lambda q, k, m: {"q": q.double(), "k": k.double(), "v": k.double()}, NEEDS_MASK),
+    "mixed-dtypes": (lambda q, k, m: {"k": k.bfloat16()}, "same dtype"),
+    "causal": (lambda q, k, m: {"causal": True}, "causal=False"),
+    "two-masks": (lambda q, k, m: {"key_padding_mask": m.any(1)}, "mutually exclusive"),
+    "float-mask": (lambda q, k, m: {"attention_mask": m.float()}, "must be bool"),
+    "padding-shape": (lambda q, k, m: {"attention_mask": m.any(1)}, "Sq, Skv"),
+    "one-query": (lambda q, k, m: {"attention_mask": m[:, :1]}, "Sq, Skv"),
+    "one-sample": (lambda q, k, m: {"attention_mask": m[:1]}, "Sq, Skv"),
+    "transposed": (lambda q, k, m: {"attention_mask": m.mT}, "Sq, Skv"),
+    "cpu-mask": (lambda q, k, m: {"attention_mask": m.cpu()}, "on the q device"),
+}
+
+
+@NATIVE_CUDA_ONLY
+@pytest.mark.parametrize("case", list(REJECTED_WITH_QUERY_MASK))
+def test_query_mask_rejects(attention_op, case):
+    change, message = REJECTED_WITH_QUERY_MASK[case]
+    q, k, v, mask, _ = _query_masked_inputs(8, 2)
+    arguments = {"q": q, "k": k, "v": v, "causal": False, "attention_mask": mask}
+    with pytest.raises(ValueError, match=f"DeterministicAttentionOp: .*{message}"):
+        attention_op(**arguments | change(q, k, mask))
+
+
+def test_rocm_refuses_the_query_mask(attention_op, monkeypatch):
+    monkeypatch.setattr("rl_engine.backends.cuda.attention.deterministic_attn._IS_ROCM", True)
+    q, k, v, mask, _ = _query_masked_inputs(9, 1, torch.bfloat16)
+    with pytest.raises(
+        NotImplementedError, match="DeterministicAttentionOp: .*not supported on ROCm"
+    ):
+        attention_op.forward(q, k, v, causal=False, attention_mask=mask)
+
+
+@NATIVE_CUDA_ONLY
+def test_query_mask_has_no_second_order_gradient(attention_op):
+    q, k, v, mask, _ = _query_masked_inputs(10, 1)
+    q.requires_grad_()
+    out, lse = attention_op.forward_with_lse(q, k, v, causal=False, attention_mask=mask)
+    assert not lse.requires_grad
+    (dq,) = torch.autograd.grad(out.sum(), q, retain_graph=True)
+    assert dq.any()
+    with pytest.raises(RuntimeError, match="no second-order gradient"):
+        torch.autograd.grad(out.sum(), q, create_graph=True)

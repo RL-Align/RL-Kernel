@@ -63,13 +63,13 @@ __global__ void qk_kernel(
 // ---------------------------------------------------------------------------
 // Masked Softmax + LSE Kernel
 // One CTA per (b, hq, q) row. Fixed 256 threads.
-// Applies causal + padding mask, computes max, sum-exp, writes P and LSE.
+// Applies causal + key mask, computes max, sum-exp, writes P and LSE.
 // ---------------------------------------------------------------------------
 __global__ void masked_softmax_lse_kernel(
     float* __restrict__ scores,       // [B, Hq, Sq, Skv] in-place -> P
     float* __restrict__ lse,          // [B, Hq, Sq]
-    const bool* __restrict__ pad_mask, // [B, Skv] or nullptr
-    int64_t B, int64_t Hq, int64_t Sq, int64_t Skv,
+    const bool* __restrict__ mask,    // [B, mask_sq, Skv] or nullptr; mask_sq is 1 or Sq
+    int64_t B, int64_t Hq, int64_t Sq, int64_t Skv, int64_t mask_sq,
     bool causal) {
 
   const int row_idx = blockIdx.x;  // flattened (b * Hq * Sq + hq * Sq + q)
@@ -78,6 +78,8 @@ __global__ void masked_softmax_lse_kernel(
   const int q = row_idx % Sq;
 
   float* row = scores + (int64_t)row_idx * Skv;
+  const bool* row_mask =
+      mask == nullptr ? nullptr : mask + ((int64_t)b * mask_sq + q % mask_sq) * Skv;
 
   // Causal boundary: key_index <= Skv - Sq + q
   const int64_t causal_limit = causal ? (Skv - Sq + q + 1) : Skv;
@@ -87,8 +89,8 @@ __global__ void masked_softmax_lse_kernel(
   float thread_max = -INFINITY;
   for (int k = threadIdx.x; k < Skv; k += kSoftmaxThreads) {
     bool valid = (k < causal_limit);
-    if (valid && pad_mask != nullptr) {
-      valid = pad_mask[(int64_t)b * Skv + k];
+    if (valid && row_mask != nullptr) {
+      valid = row_mask[k];
     }
     if (!valid) {
       row[k] = -INFINITY;
@@ -115,8 +117,8 @@ __global__ void masked_softmax_lse_kernel(
   float thread_sum = 0.0f;
   for (int k = threadIdx.x; k < Skv; k += kSoftmaxThreads) {
     bool valid = (k < causal_limit);
-    if (valid && pad_mask != nullptr) {
-      valid = pad_mask[(int64_t)b * Skv + k];
+    if (valid && row_mask != nullptr) {
+      valid = row_mask[k];
     }
     if (valid) {
       float val = expf(row[k] - row_max);
@@ -207,8 +209,9 @@ void check_deterministic_attention_inputs(
   TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4,
               "deterministic_attention: q/k/v must be 4-D [B, H, S, D]");
   TORCH_CHECK(
-      q.scalar_type() == at::kHalf || q.scalar_type() == at::kBFloat16,
-      "deterministic_attention: only FP16 and BF16 are supported, got ",
+      q.scalar_type() == at::kHalf || q.scalar_type() == at::kBFloat16 ||
+          q.scalar_type() == at::kFloat,
+      "deterministic_attention: only FP16, BF16 and FP32 are supported, got ",
       q.scalar_type());
   TORCH_CHECK(k.scalar_type() == q.scalar_type() && v.scalar_type() == q.scalar_type(),
               "deterministic_attention: q, k, v must share the same dtype");
@@ -245,8 +248,9 @@ void check_deterministic_attention_inputs(
                 "deterministic_attention: key_padding_mask must match q device");
     TORCH_CHECK(mask.scalar_type() == at::kBool,
                 "deterministic_attention: key_padding_mask must be bool");
-    TORCH_CHECK(mask.dim() == 2 && mask.size(0) == B && mask.size(1) == Skv,
-                "deterministic_attention: key_padding_mask must be [B, Skv]");
+    TORCH_CHECK((mask.dim() == 2 || (mask.dim() == 3 && mask.size(1) == Sq)) &&
+                    mask.size(0) == B && mask.size(-1) == Skv,
+                "deterministic_attention: key_padding_mask must be [B, Skv] or [B, Sq, Skv]");
   }
 }
 
@@ -314,15 +318,17 @@ std::vector<torch::Tensor> deterministic_attention_forward_impl(
     const int64_t num_rows = B * Hq * Sq;
     dim3 block(kSoftmaxThreads);
     dim3 grid(num_rows);
-    const bool* pad_mask_ptr = nullptr;
+    const bool* mask_ptr = nullptr;
+    int64_t mask_sq = 1;
     if (mask_contig.has_value()) {
-      pad_mask_ptr = mask_contig->data_ptr<bool>();
+      mask_ptr = mask_contig->data_ptr<bool>();
+      mask_sq = mask_contig->dim() == 3 ? Sq : 1;
     }
     masked_softmax_lse_kernel<<<grid, block, 0, stream>>>(
         scores.data_ptr<float>(),
         lse.data_ptr<float>(),
-        pad_mask_ptr,
-        B, Hq, Sq, Skv, causal);
+        mask_ptr,
+        B, Hq, Sq, Skv, mask_sq, causal);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 
