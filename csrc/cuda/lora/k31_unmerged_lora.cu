@@ -443,6 +443,7 @@ torch::Tensor k31_lora_epilogue_add_cuda(
     double scale) {
   check_cuda_contig(y_base, "y_base");
   check_cuda_contig(delta, "delta");
+  TORCH_CHECK(delta.device() == y_base.device(), "delta must be on y_base device");
   TORCH_CHECK(y_base.sizes() == delta.sizes(), "y_base and delta must have identical shapes");
   TORCH_CHECK(delta.scalar_type() == torch::kFloat32, "delta must be float32");
   TORCH_CHECK(y_base.scalar_type() == torch::kBFloat16 || y_base.scalar_type() == torch::kFloat32,
@@ -510,6 +511,8 @@ torch::Tensor k31_grouped_expert_lora_down_cuda(
   TORCH_CHECK(lora_a.size(2) == K, "lora_a.size(2) must equal x.size(1)");
   TORCH_CHECK(expert_ids.size(0) == M, "expert_ids length must equal x.size(0)");
 
+  TORCH_CHECK(x.device() == lora_a.device() && x.device() == expert_ids.device(),
+              "x, lora_a and expert_ids must share a device");
   c10::cuda::CUDAGuard guard(x.device());
   auto out_h = torch::empty({M, R}, x.options().dtype(torch::kBFloat16));
   if (M == 0 || R == 0) {
@@ -558,6 +561,8 @@ torch::Tensor k31_grouped_expert_lora_up_add_cuda(
   TORCH_CHECK(h.size(0) == M && expert_ids.size(0) == M, "M dimension mismatch");
   TORCH_CHECK(lora_b.size(1) == N && lora_b.size(2) == R, "lora_b shape must be [E, N, R]");
 
+  TORCH_CHECK(y_base.device() == h.device() && y_base.device() == lora_b.device() &&
+                  y_base.device() == expert_ids.device(), "LoRA inputs must share a device");
   c10::cuda::CUDAGuard guard(y_base.device());
   auto out_y = torch::empty({M, N}, y_base.options().dtype(torch::kBFloat16));
   if (M == 0 || N == 0) {
