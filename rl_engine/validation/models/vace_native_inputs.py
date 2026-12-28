@@ -14,10 +14,15 @@ One case holds one fixture. ``tools/validation/models/vace_native_inputs.py`` ma
                                          one control block and the main block that takes its hint
     <case>/metrics.json                  the errors of every process, see :func:`check_metrics`
 
-:class:`CaseLayout` lists the tensors of each file. An arm is a program and a precision, with the
-suffix ``_adapter`` if the fixed adapter is on. The limits come from ``diffusers_bf16`` against
-``diffusers_fp32``, which has the same BF16 weight values. The other arms, such as ``omni``, are
-stored to compare with. They set no limit and are no reference.
+:class:`CaseLayout` lists the tensors of each file. The branches of ``hint_digests`` in
+``velocity/<arm>.safetensors`` are in the order of ``BRANCHES``, negative then positive; those of
+``hint_digests`` in the trajectory are in the order of its ``cfg_branches``, which is positive then
+negative in the recorded cases.
+
+An arm is a program and a precision, with the suffix ``_adapter`` if the fixed adapter is on. The
+limits come from ``diffusers_bf16`` against ``diffusers_fp32``, which has the same BF16 weight
+values. The other arms, such as ``omni``, are stored to compare with. They set no limit and are no
+reference.
 
 A later row opens a case with :func:`load_native_inputs`, computes a :class:`NativeResult` from its
 tensors, and compares it with :func:`compare_velocity`, :func:`compare_hints` or
@@ -495,7 +500,6 @@ def _kernels_by_call(
     kernels = run["kernels"]
     if key != "capture":
         return [(key, kernels, key.endswith("/blocks"))]
-    _require(bool(kernels), f"{key}: kernels are empty")
     result = []
     for step, calls in kernels.items():
         same = calls.keys() == {"forward", "backward"} and calls["forward"].keys() == set(BRANCHES)

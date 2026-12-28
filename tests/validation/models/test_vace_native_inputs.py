@@ -9,6 +9,7 @@ import json
 import shutil
 from dataclasses import fields, replace
 from functools import lru_cache
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +25,7 @@ from rl_engine.validation.models import vace_native_inputs as native
 FIXTURES = ("vace-recipe", "vace-noref", "vace-long")
 VAE_SHA256 = "d6e524b3fffede1787a74e81b30976dce5400c4439ba64222168e607ed19e793"
 WIDTH, TOKENS = 12, 24
+COMMITTED_LIMITS = Path(__file__).parents[3] / "docs/validation/vace-native-limits.json"
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -777,7 +779,7 @@ def test_fp32_weights_are_those_of_the_record():
         (["program"], "identity-grpo", "program"),
         (["identity", "gpu"], "another card", "identity differs"),
         (["kernels"], DELETE, "missing fields"),
-        (["kernels"], {}, "kernels"),
+        (["kernels"], {}, "kernels needs .*step-00"),
         (["kernels", "step-09"], DELETE, "kernels"),
         (["kernels", "step-09", "forward"], DELETE, "kernels"),
         (["kernels", "step-09", "forward", "negative"], DELETE, "kernels"),
@@ -878,6 +880,11 @@ def test_same_run_is_not_a_repeat(cases, limits):
             {},
             "block_inputs differs",
         ),
+        (
+            ["processes", "host-2", "runs", "diffusers_fp32/blocks", "block_inputs"],
+            DELETE,
+            "block_inputs is missing",
+        ),
         (["processes", "host-2", "errors", "base", "step-03/negative", "hint.9"], DELETE, "base"),
         (["processes", "host-2", "errors", "adapter"], DELETE, "positions in adapter"),
         (["processes", "host-2", "errors", "base", "step-05/pass-2"], DELETE, "step-05/pass-2"),
@@ -942,6 +949,97 @@ def test_limits_match_report(cases, limits, tmp_path):
         native.check_limits(native.load_limits(path), cases)
     with pytest.raises(ValueError, match="one case of each fixture"):
         native.build_limits(cases[:2])
+
+
+@pytest.fixture(params=["synthetic", "committed"])
+def limits_file(request, tmp_path):
+    """A writable copy of a limits file, the committed one or one of the synthetic cases."""
+    path = tmp_path / "limits.json"
+    if request.param == "committed":
+        if not COMMITTED_LIMITS.exists():
+            pytest.skip(f"no {COMMITTED_LIMITS.name}, it comes with the recorded set")
+        path.write_bytes(COMMITTED_LIMITS.read_bytes())
+    else:
+        path.write_bytes(native._json(native.build_limits(request.getfixturevalue("cases"))))
+    return path
+
+
+def check_limits_file(path):
+    """What ``check_limits`` expects of the file, as far as the layout of the cases gives it."""
+    limits = native.load_limits(path)
+    assert path.read_bytes() == native._json(limits), "not the output of build_limits"
+    fields = {"schema", "checkpoint_id", "identity", "weights_sha256", "adapter_sha256", "kernels"}
+    assert limits.keys() == fields | {"cases", "base", "adapter"}
+    assert limits["checkpoint_id"] == "wan2.1-vace-1.3b"
+    backends = {"bf16": "flash", "fp32": "efficient"}
+    calls = {f"{x}/{way}": b for x, b in backends.items() for way in ("forward", "backward")}
+    assert limits["kernels"] == calls
+    layouts = {layout.case_id: layout for layout in map(native.CaseLayout, FIXTURES)}
+    assert limits["cases"].keys() == layouts.keys()
+    digests = [limits["weights_sha256"], limits["adapter_sha256"]]
+    for case in limits["cases"].values():
+        assert case.keys() == {"condition_sha256", "metrics_sha256", "processes"}
+        assert case["processes"] >= 2
+        digests += [case["condition_sha256"], case["metrics_sha256"]]
+    assert all(len(x) == 64 and int(x, 16) >= 0 for x in digests)
+    for kind in ("base", "adapter"):
+        places = {}  # the inputs with an error of this name; two passes are one input
+        for case_id, layout in layouts.items():
+            for position, names in layout.errors[kind].items():
+                for name in names:
+                    places.setdefault(name, set()).add(f"{case_id}/{position.split('/pass-')[0]}")
+        assert limits[kind].keys() == places.keys(), f"{kind}: other tensors"
+        for name, entry in limits[kind].items():
+            assert entry.keys() == {"largest", "at", "spread", "inputs", "limit"}
+            assert entry["inputs"] == len(places[name]) and {*entry["at"]} <= places[name], name
+            for i, largest in enumerate(entry["largest"]):
+                assert 0 <= entry["spread"][i] <= largest, name
+                valid = entry["largest"][0] < 0.5
+                assert entry["limit"][i] == 2 * largest if valid else entry["limit"] is None, name
+
+
+def test_the_limits_file_has_every_limit(limits_file):
+    check_limits_file(limits_file)
+
+
+@pytest.mark.parametrize("kind", ["base", "adapter"])
+@pytest.mark.parametrize("name", ["velocity", "hint.14", "blocks.14.input_grad.temb"])
+def test_a_limit_edited_by_hand_is_refused(limits_file, kind, name):
+    raw = limits_file.read_bytes()
+    relative, maximum = json.loads(raw)[kind][name]["limit"]
+    for field, value in (
+        ("limit", [relative * 1.01, maximum]),
+        ("limit", [relative, maximum * 1.01]),
+        ("limit", None),
+        ("largest", [relative / 2, maximum]),
+        ("largest", [0.5, maximum / 2]),
+    ):
+        limits_file.write_bytes(raw)
+        edit(limits_file, lambda limits: put(limits, [kind, name, field], value))
+        with pytest.raises(ValueError, match=f"{kind} {name}: .* is not twice the largest error"):
+            native.load_limits(limits_file)
+
+
+@pytest.mark.parametrize(
+    "path, value",
+    [
+        (["base", "hint.3"], DELETE),
+        (["adapter", "hint.15"], {"largest": [0.1, 0.1], "limit": [0.2, 0.2]}),
+        (["base", "velocity", "inputs"], 71),
+        (["base", "velocity", "at", 1], "recipe-seed42/step-25/positive"),
+        (["adapter", "velocity", "spread", 0], 1.0),
+        (["kernels", "fp32/forward"], "math"),
+        (["cases", "long-seed135301"], DELETE),
+        (["cases", "noref-seed42", "processes"], 1),
+        (["cases", "noref-seed42", "metrics_sha256"], "none"),
+    ],
+)
+def test_other_edits_of_the_limits_file_are_found(limits_file, path, value):
+    limits = json.loads(limits_file.read_bytes())
+    put(limits, path, value)
+    limits_file.write_bytes(native._json(limits))
+    with pytest.raises((AssertionError, ValueError)):
+        check_limits_file(limits_file)
 
 
 def test_limits_take_the_largest_process_and_mark_invalid_ones(cases):
@@ -1378,6 +1476,11 @@ def test_every_file_is_checked(recorded, tmp_path):
     with pytest.raises(ValueError, match="missing or unexpected files: \\['notes.txt'\\]"):
         case.verify()
     (case.case / "notes.txt").unlink()
+    file = case.case / "hints/diffusers_fp32.safetensors"
+    file.rename(root / file.name)
+    with pytest.raises(ValueError, match="missing or unexpected files: .*hints/diffusers_fp32"):
+        case.verify()
+    (root / file.name).rename(file)
     config = case.case / native.ADAPTER_CONFIG
     raw = config.read_bytes()
     config.write_bytes(raw + b" ")
