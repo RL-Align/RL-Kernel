@@ -77,7 +77,7 @@ def test_reference(index, device):
     mean, std = reference(velocity, sample, **options)
     assert_tier(step.mean, mean, "elementwise")
     assert_tier(step.noise_scale, std, "elementwise")
-    assert_tier(next_sample, mean + std * noise, "elementwise")
+    assert_tier(next_sample, mean + std * noise.double(), "elementwise")
     changed = next_sample + 0.5 * step.noise_scale[:, None, None]
     trainer, score = (
         score_tensor_step(sample, velocity.float(), x, sde_type="sde", **options)
@@ -122,14 +122,15 @@ def test_noise_score(device):
     assert not all(equal)
 
 
+@pytest.mark.parametrize("sigma_device", DEVICES)
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("index", STEPS)
-def test_euler(index, device):
-    """``dt`` and its product round to BF16, also from sigmas on the CPU. FP32 has other bits."""
+def test_euler(index, device, sigma_device):
+    """``dt`` and its product round to BF16 from sigmas on any device. FP32 has other bits."""
     velocity, sample, _, options = make_inputs(index, device)
-    sigma, sigma_next = options["sigma"].cpu(), options["sigma_next"].cpu()
+    sigma, sigma_next = (options[name].to(sigma_device) for name in ("sigma", "sigma_next"))
     step = flow_ode_step(velocity, sample, sigma, sigma_next)
-    change = (sigma_next - sigma).bfloat16().double() * velocity.double()
+    change = (sigma_next - sigma).to(device).bfloat16().double() * velocity.double()
     assert bits_equal(step, sample + change.bfloat16())
     assert not bits_equal(step, flow_ode_step(velocity.float(), sample, sigma, sigma_next))
 

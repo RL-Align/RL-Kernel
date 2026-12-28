@@ -3,8 +3,8 @@
 
 """The Flow-GRPO steps of the engine, RFC #1477 row 14.
 
-Both have the bits of SGLang 9ac3a64545c4 (Apache-2.0). The trainer scores the recorded latent with
-``score_tensor_step``.
+The next latents have the bits of SGLang 9ac3a64545c4 (Apache-2.0). The trainer scores the recorded
+latent with ``score_tensor_step``.
 """
 
 from torch import Tensor
