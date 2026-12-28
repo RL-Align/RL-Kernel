@@ -265,6 +265,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/topk/stable_topk.cu")
             # First-divergence locator for top-k index tensors (CUB block radix sort).
             cuda_sources.append("csrc/cuda/topk/topk_divergence.cu")
+            # Chunked strict top-k merge (streaming selection over very long rows).
+            cuda_sources.append("csrc/cuda/topk/stable_topk_merge.cu")
             # DSv4 indexer query RoPE + FP8 quant (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/indexer/indexer_q_rope_fp8.cu")
             cuda_sources.append("csrc/cuda/indexer/dsa_indexer_scores.cu")
