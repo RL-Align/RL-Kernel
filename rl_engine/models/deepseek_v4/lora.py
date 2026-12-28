@@ -48,7 +48,7 @@ shared-expert adapter is an ordinary data-parallel parameter.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import Tensor
@@ -152,15 +152,23 @@ def _padded(ad: LoraAdapter) -> tuple[Tensor, Tensor]:
     return _padded_a(ad), _padded_b(ad)
 
 
-def prepare_rollout_adapters(adapters) -> None:
-    """Replace only rollout-owned slots before capture, including the test adapter path."""
+def prepare_rollout_adapters(
+    adapters: list[tuple[dict, MoeLora | None]],
+) -> list[tuple[dict, MoeLora | None]]:
+    """Build rollout-owned containers without replacing the caller's adapter slots.
+
+    Aligned and already reserved adapters keep their storage. Only unaligned
+    adapters need new padded buffers before capture.
+    """
+    prepared = []
     for attention, moe in adapters:
-        for name, ad in attention.items():
-            if ad is not None:
-                attention[name] = reserve_padded(ad)
+        slots = {
+            name: reserve_padded(ad) if ad is not None else None for name, ad in attention.items()
+        }
         if moe is not None:
-            for name, ad in moe.adapters():
-                setattr(moe, name, reserve_padded(ad))
+            moe = replace(moe, **{name: reserve_padded(ad) for name, ad in moe.adapters()})
+        prepared.append((slots, moe))
+    return prepared
 
 
 def _gemm_nt(x: Tensor, w: Tensor) -> Tensor:

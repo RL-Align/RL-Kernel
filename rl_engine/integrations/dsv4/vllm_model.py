@@ -793,7 +793,7 @@ class RlkDeepseekV4Model(vm.DeepseekV4Model):
         if padded:
             from rl_engine.models.deepseek_v4.lora import prepare_rollout_adapters
 
-            prepare_rollout_adapters(adapters)
+            adapters = prepare_rollout_adapters(adapters)
             # First install and layout changes may also run on a separate stream.
             torch.cuda.current_stream(self.hc_head_fn.device).synchronize()
         self.rlk_padded_lora = padded
