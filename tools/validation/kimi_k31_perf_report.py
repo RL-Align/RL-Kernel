@@ -102,10 +102,24 @@ def main():
     if (conditions.get("schema") != "kimi-k31.comparison-check.v1"
             or conditions.get("conditions_match") is not True):
         raise ValueError("Require item 53 matched conditions")
-    topo = conditions["match"]["topology"]
-    nodes, gpus = topo["nodes"], topo["nodes"] * topo["gpus_per_node"]
+    match = conditions.get("match")
+    if not isinstance(match, dict) or not isinstance(match.get("topology"), dict):
+        raise ValueError("Missing comparison topology")
+    topo = match["topology"]
+    nodes = topo.get("nodes")
+    per_node = topo.get("gpus_per_node")
+    if (type(nodes) is not int or nodes <= 0
+            or type(per_node) is not int or per_node <= 0):
+        raise ValueError("Invalid node/GPU counts in comparison conditions")
+    steps = match.get("steps")
+    if type(steps) is not int or steps <= 0:
+        raise ValueError("Invalid step count in comparison conditions")
+    for arm in ("native", "strict"):
+        if not isinstance(conditions.get(f"{arm}_run_id"), str) or not conditions[f"{arm}_run_id"]:
+            raise ValueError(f"Missing {arm} run ID")
+    gpus = nodes * per_node
     native_rows, strict_rows = read_rows(args.native), read_rows(args.strict)
-    if len(native_rows) != len(strict_rows) or len(native_rows) != conditions["match"]["steps"]:
+    if len(native_rows) != len(strict_rows) or len(native_rows) != steps:
         raise ValueError("Runs must cover the same declared step window")
     native = summarize(native_rows, conditions["native_run_id"], gpus, nodes, args.warmup)
     strict = summarize(strict_rows, conditions["strict_run_id"], gpus, nodes, args.warmup)

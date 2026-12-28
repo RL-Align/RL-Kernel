@@ -3,6 +3,7 @@
 import pytest
 
 from tools.validation.kimi_k31_perf_report import summarize
+from tools.validation.kimi_k31_h100_perf import indexed_rows
 
 
 def row(step, seconds, tokens):
@@ -35,3 +36,40 @@ def test_invalid_record(change):
 def test_empty_measured_window():
     with pytest.raises(ValueError):
         summarize([row(0, 10, 100)], "n", 2, 1, 1)
+
+def test_plot_rows_are_keyed_by_backend_and_shape():
+    def measure(name, shape):
+        return {
+            "backend": name, "shape": list(shape), "latency_ms": [1.0, 2.0],
+            "peak_allocated_bytes": 1024, "peak_reserved_bytes": 2048,
+        }
+
+    left, right = (32, 1024, 32768), (128, 1024, 32768)
+    rows = [measure("Native", left), measure("Triton", left),
+            measure("Native", right), measure("Triton", right)]
+    shapes, indexed = indexed_rows({"rows": list(reversed(rows))})
+    assert shapes == [left, right]
+    assert indexed["Native", left]["backend"] == "Native"
+    assert indexed["Triton", right]["backend"] == "Triton"
+
+
+def test_plot_rows_reject_missing_or_duplicate_arm():
+    row = {
+        "backend": "Native", "shape": [32, 1024, 32768],
+        "latency_ms": [1.0], "peak_allocated_bytes": 1,
+        "peak_reserved_bytes": 2,
+    }
+    with pytest.raises(ValueError, match="Both Native"):
+        indexed_rows({"rows": [row]})
+    with pytest.raises(ValueError, match="Duplicate"):
+        indexed_rows({"rows": [row, dict(row)]})
+
+
+def test_plot_rows_reject_invalid_latency():
+    rows = [{
+        "backend": name, "shape": [32, 1024, 32768],
+        "latency_ms": [float("nan") if name == "Native" else 1.0],
+        "peak_allocated_bytes": 1, "peak_reserved_bytes": 2,
+    } for name in ("Native", "Triton")]
+    with pytest.raises(ValueError, match="Invalid measured latency"):
+        indexed_rows({"rows": rows})

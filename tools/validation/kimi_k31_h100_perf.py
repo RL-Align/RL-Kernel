@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import statistics
 import subprocess
 from pathlib import Path
@@ -60,13 +61,47 @@ def measure():
         "driver": subprocess.check_output(
             ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], text=True
         ).splitlines()[0],
-        "base_revision": subprocess.check_output(
-            ["git", "merge-base", "HEAD", "origin/test-kimi-k31"], text=True
-        ).strip(),
+        # Missing remote-tracking refs must not discard completed GPU measurements.
+        "base_revision": subprocess.run(
+            ["git", "merge-base", "HEAD", "origin/test-kimi-k31"],
+            text=True, capture_output=True, check=False,
+        ).stdout.strip() or None,
         "dtype": "bfloat16", "seed": 924, "warmup": WARMUP, "repeats": REPEATS,
         "clock": "synchronized CUDA events", "memory": "PyTorch allocator peak after cache reset",
         "rows": rows,
     }
+
+
+def indexed_rows(result):
+    """Index actual measurements by backend and shape, independent of JSON row order."""
+    if not isinstance(result, dict) or not isinstance(result.get("rows"), list):
+        raise ValueError("Missing measurement rows")
+    indexed = {}
+    for row in result["rows"]:
+        if not isinstance(row, dict) or row.get("backend") not in ("Native", "Triton"):
+            raise ValueError("Unknown measurement backend")
+        shape = row.get("shape")
+        if (not isinstance(shape, list) or len(shape) != 3
+                or any(type(x) is not int or x <= 0 for x in shape)):
+            raise ValueError("Invalid benchmark shape")
+        key = (row["backend"], tuple(shape))
+        if key in indexed:
+            raise ValueError("Duplicate backend/shape measurement")
+        times = row.get("latency_ms")
+        if (not isinstance(times, list) or not times
+                or any(type(ms) not in (int, float) or not math.isfinite(ms) or ms <= 0
+                       for ms in times)):
+            raise ValueError("Invalid measured latency samples")
+        for field in ("peak_allocated_bytes", "peak_reserved_bytes"):
+            value = row.get(field)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"Invalid {field}")
+        indexed[key] = row
+    shapes = sorted({shape for (_, shape) in indexed})
+    if not shapes or any((name, shape) not in indexed
+                         for shape in shapes for name in ("Native", "Triton")):
+        raise ValueError("Both Native and Triton measurements required for every shape")
+    return shapes, indexed
 
 
 def plot(result, output):
@@ -75,8 +110,8 @@ def plot(result, output):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    rows = result["rows"]
-    x = range(len(rows) // 2)
+    shapes, indexed = indexed_rows(result)
+    x = range(len(shapes))
     fig, axes = plt.subplots(2, 2, figsize=(11, 7), layout="constrained")
     for title, ax in zip(
         ("Median latency (ms)", "Throughput (k tokens/s)", "Speedup vs Native (×)",
@@ -86,20 +121,27 @@ def plot(result, output):
         ax.grid(axis="y", alpha=0.2)
         ax.set_axisbelow(True)
         ax.spines[["top", "right"]].set_visible(False)
-        ax.set_xticks(list(x), ["×".join(map(str, r["shape"])) for r in rows[::2]])
+        ax.set_xticks(list(x), ["×".join(map(str, shape)) for shape in shapes])
+    native_medians = {
+        shape: statistics.median(indexed["Native", shape]["latency_ms"])
+        for shape in shapes
+    }
     for i, (name, color) in enumerate((("Native", "#526b80"), ("Triton", "#16847c"))):
-        arm = rows[i::2]
+        arm = [indexed[name, shape] for shape in shapes]
         positions = [j + (i - 0.5) * 0.32 for j in x]
-        median = [statistics.median(r["latency_ms"]) for r in arm]
+        medians = [statistics.median(r["latency_ms"]) for r in arm]
         values = [
-            median, [r["shape"][0] / ms for r, ms in zip(arm, median)],
-            [statistics.median(r["latency_ms"]) / ms for r, ms in zip(rows[::2], median)],
+            medians,
+            [shape[0] / ms for shape, ms in zip(shapes, medians)],
+            [native_medians[shape] / ms for shape, ms in zip(shapes, medians)],
             [r["peak_reserved_bytes"] / 2**20 for r in arm],
         ]
         for ax, metric in zip(axes.flat, values):
             ax.bar(positions, metric, 0.32, color=color, label=name)
-        axes[1, 1].bar(positions, [r["peak_allocated_bytes"] / 2**20 for r in arm],
-                       0.32, color=color, hatch="///", edgecolor="white")
+        axes[1, 1].bar(
+            positions, [r["peak_allocated_bytes"] / 2**20 for r in arm],
+            0.32, color=color, hatch="///", edgecolor="white",
+        )
     axes[0, 0].legend(frameon=False)
     axes[1, 1].set_xlabel("Hatched = allocated; full bar = reserved")
     fig.suptitle(
