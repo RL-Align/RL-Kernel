@@ -248,12 +248,16 @@ def get_extensions():
             # CUDA IPC and the fixed-tree collective implementation are not
             # part of the ROCm extension.
             cuda_sources.append("csrc/cuda/collectives/deterministic_collective.cu")
+            cuda_sources.append("csrc/cuda/integration/k31_miles_mode_switch.cu")
+            cuda_sources.append("csrc/cuda/integration/k31_miles_weight_sync_audit.cu")
             cuda_sources.append("csrc/cuda/distributed/k31_distributed_ownership_trace.cu")
             cuda_sources.append("csrc/cuda/ablation/k31_parallel_batch_ablation.cu")
             cuda_sources.append("csrc/cuda/distributed/k31_cp_dsa_indices.cu")
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
+            # Kimi-K3.1 fused FP32 epilogue + MXFP8 re-quant (uses cuda_fp8.h).
+            cuda_sources.append("csrc/cuda/quant/k31_mx_epilogue.cu")
             # DSv4 FP8 activation quantization for DeepGEMM (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/quant/fp8_group_quant.cu")
             # DSv4 shared-expert clamped SwiGLU (fused with the FP8 quant above).
@@ -262,20 +266,37 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/activation/situ_glu.cu")
             # DSv4 indexer stable top-k (uses CUB block radix sort).
             cuda_sources.append("csrc/cuda/topk/stable_topk.cu")
+            # First-divergence locator for top-k index tensors (CUB block radix sort).
+            cuda_sources.append("csrc/cuda/topk/topk_divergence.cu")
+            # Chunked strict top-k merge (streaming selection over very long rows).
+            cuda_sources.append("csrc/cuda/topk/stable_topk_merge.cu")
             # DSv4 indexer query RoPE + FP8 quant (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/indexer/indexer_q_rope_fp8.cu")
+            cuda_sources.append("csrc/cuda/indexer/dsa_indexer_scores.cu")
+            # Strict Kimi-K3.1 attention-residual mix (RFC #924 item 24).
+            cuda_sources.append("csrc/cuda/norm/attn_res.cu")
+            # Fused strict AttnRes output mix + RMSNorm (RFC #924 item 51).
+            cuda_sources.append("csrc/cuda/norm/attn_res_norm.cu")
             # DSv4 KV compressor (indexer entries).
             cuda_sources.append("csrc/cuda/compressor/compress_fp8.cu")
             # DSv4 attention query / output side.
             cuda_sources.append("csrc/cuda/attention/dsv4_qo.cu")
             cuda_sources.append("csrc/cuda/attention/dsv4_cache.cu")
             cuda_sources.append("csrc/cuda/attention/dsv4_attn_bwd.cu")
+            # Kimi-K3.1 hybrid state cache (69 KDA + 24 Gated DSA, RFC #924 item 19).
+            cuda_sources.append("csrc/cuda/attention/k31_hybrid_cache.cu")
             # DSv4 manifold hyper-connections (dsv4-mhc-v1).
             cuda_sources.append("csrc/cuda/mhc/dsv4_mhc.cu")
+            # Kimi-K3.1 MoonViT vision glue: patchify, pos-emb, 2D RoPE, merge pool (item 58).
+            cuda_sources.append("csrc/cuda/multimodal/k31_moonvit.cu")
             # DSv4.1 Engram gate (dsv41-engram-v1).
             cuda_sources.append("csrc/cuda/engram/dsv41_engram.cu")
+            # Kimi-K3.1 vision soft-token injection (deterministic row gather).
+            cuda_sources.append("csrc/cuda/multimodal/k31_vision_merge.cu")
             # DSv4 selected-token log-probability (dsv4-logprob-v1).
             cuda_sources.append("csrc/cuda/logprob/dsv4_logprob.cu")
+            # Per-row bitwise diff for the regression harness (bitwise-row-diff-v1).
+            cuda_sources.append("csrc/cuda/utils/bitwise_row_diff.cu")
             # DSv4 MoE router (top-6 / hash routing and its dX backward).
             cuda_sources.append("csrc/cuda/router/dsv4_router.cu")
             # DSv4 MoE combine / backward fan-in (fixed slot order).
@@ -284,6 +305,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/k31_moe_combine.cu")
             # DSv4 MoE route plan (counting sort by expert).
             cuda_sources.append("csrc/cuda/moe/moe_route_plan.cu")
+            # Kimi-K3.1 KDA q/k/v short convolution (k31-kda-short-conv-v1, RFC #924 item 27).
+            cuda_sources.append("csrc/cuda/linear_attn/k31_kda_short_conv.cu")
             # P5 routed experts: standalone clamp-SwiGLU * p_s -> MXFP8 (LoRA path).
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
@@ -293,6 +316,12 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/lora/k31_unmerged_lora.cu")
             # Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07).
             cuda_sources.append("csrc/cuda/utils/k31_fixture_synth.cu")
+            # Kimi-K3.1 strict KDA recurrence (kda-recurrent-cuda-v1).
+            cuda_sources.append("csrc/cuda/linear_attn/kda_recurrent.cu")
+            # Kimi-K3.1 operator trace deterministic GPU row fingerprint (RFC #924 item 06).
+            cuda_sources.append("csrc/cuda/utils/k31_row_fingerprint.cu")
+            # Kimi-K3.1 zero-atomic deterministic DSA sparse backward (RFC #924 item 18).
+            cuda_sources.append("csrc/cuda/attention/k31_dsa_sparse_bwd.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
