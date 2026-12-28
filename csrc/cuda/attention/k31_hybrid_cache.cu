@@ -100,13 +100,13 @@ __global__ void __launch_bounds__(kKdaThreads) k31_kda_fused_scatter_kernel(
     int64_t max_slots,
     int64_t rec_bytes,
     int64_t conv_bytes) {
-  const int64_t item = static_cast<int64_t>(blockIdx.y);
+  const int64_t item = static_cast<int64_t>(blockIdx.x);
   const int64_t slot = slots[item];
   if (slot < 0 || slot >= max_slots) {
     return;
   }
-  const int64_t tid = static_cast<int64_t>(blockIdx.x) * kKdaThreads + threadIdx.x;
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * kKdaThreads;
+  const int64_t tid = static_cast<int64_t>(blockIdx.y) * kKdaThreads + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.y) * kKdaThreads;
 
   copy_slice_bytes(
       src_rec + item * rec_bytes,
@@ -132,10 +132,10 @@ __global__ void __launch_bounds__(kKdaThreads) k31_kda_fused_gather_kernel(
     int64_t max_slots,
     int64_t rec_bytes,
     int64_t conv_bytes) {
-  const int64_t item = static_cast<int64_t>(blockIdx.y);
+  const int64_t item = static_cast<int64_t>(blockIdx.x);
   const int64_t slot = slots[item];
-  const int64_t tid = static_cast<int64_t>(blockIdx.x) * kKdaThreads + threadIdx.x;
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * kKdaThreads;
+  const int64_t tid = static_cast<int64_t>(blockIdx.y) * kKdaThreads + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.y) * kKdaThreads;
 
   uint8_t* out_rec = dst_rec + item * rec_bytes;
   uint8_t* out_conv = dst_conv + item * conv_bytes;
@@ -161,13 +161,13 @@ __global__ void __launch_bounds__(kDsaThreads) k31_dsa_paged_scatter_kernel(
     int64_t kv_row_bytes,
     int64_t idx_k_row_bytes,
     int64_t idx_s_row_bytes) {
-  const int64_t tok = static_cast<int64_t>(blockIdx.y);
+  const int64_t tok = static_cast<int64_t>(blockIdx.x);
   const int64_t slot = slots[tok];
   if (slot < 0 || slot >= max_slots) {
     return;
   }
-  const int64_t tid = static_cast<int64_t>(blockIdx.x) * kDsaThreads + threadIdx.x;
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * kDsaThreads;
+  const int64_t tid = static_cast<int64_t>(blockIdx.y) * kDsaThreads + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.y) * kDsaThreads;
 
   const uint8_t* skv = src_kv + tok * kv_row_bytes;
   uint8_t* dkv = paged_kv + slot * kv_row_bytes;
@@ -228,10 +228,10 @@ __global__ void __launch_bounds__(kDsaThreads) k31_dsa_paged_gather_kernel(
     int64_t kv_row_bytes,
     int64_t idx_k_row_bytes,
     int64_t idx_s_row_bytes) {
-  const int64_t tok = static_cast<int64_t>(blockIdx.y);
+  const int64_t tok = static_cast<int64_t>(blockIdx.x);
   const int64_t slot = slots[tok];
-  const int64_t tid = static_cast<int64_t>(blockIdx.x) * kDsaThreads + threadIdx.x;
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * kDsaThreads;
+  const int64_t tid = static_cast<int64_t>(blockIdx.y) * kDsaThreads + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.y) * kDsaThreads;
 
   uint8_t* o_kv = dst_kv + tok * kv_row_bytes;
   uint8_t* o_ik = dst_idx_k + tok * idx_k_row_bytes;
@@ -311,6 +311,11 @@ void k31_kda_state_scatter_cuda(
   check_cuda_contiguous(pool_recurrent, "pool_recurrent");
   check_cuda_contiguous(pool_conv, "pool_conv");
   check_cuda_contiguous(slots, "slots");
+  TORCH_CHECK(src_conv.device() == src_recurrent.device() &&
+              pool_recurrent.device() == src_recurrent.device() &&
+              pool_conv.device() == src_recurrent.device() &&
+              slots.device() == src_recurrent.device(),
+              "cache tensors must share a device");
   TORCH_CHECK(slots.dim() == 1 && slots.scalar_type() == torch::kInt64,
               "slots must be 1D int64");
   TORCH_CHECK(src_recurrent.scalar_type() == pool_recurrent.scalar_type(),
@@ -321,6 +326,7 @@ void k31_kda_state_scatter_cuda(
   TORCH_CHECK(src_recurrent.size(0) == b && src_conv.size(0) == b,
               "batch size must match slots length");
   const int64_t max_slots = pool_recurrent.size(0);
+  TORCH_CHECK(max_slots > 0, "cache capacity must be positive");
   TORCH_CHECK(pool_conv.size(0) == max_slots, "pool slot capacities must match");
   if (b == 0) {
     return;
@@ -343,7 +349,7 @@ void k31_kda_state_scatter_cuda(
   auto stream = at::cuda::getCurrentCUDAStream();
   const unsigned int bx =
       choose_blocks_per_item(b, std::max(rec_item_bytes, conv_item_bytes), kKdaThreads);
-  const dim3 grid(bx, static_cast<unsigned int>(b), 1);
+  const dim3 grid(static_cast<unsigned int>(b), bx, 1);
   k31_kda_fused_scatter_kernel<<<grid, kKdaThreads, 0, stream>>>(
       reinterpret_cast<const uint8_t*>(src_recurrent.data_ptr()),
       reinterpret_cast<const uint8_t*>(src_conv.data_ptr()),
@@ -367,6 +373,11 @@ void k31_kda_state_gather_cuda(
   check_cuda_contiguous(slots, "slots");
   check_cuda_contiguous(out_recurrent, "out_recurrent");
   check_cuda_contiguous(out_conv, "out_conv");
+  TORCH_CHECK(pool_conv.device() == pool_recurrent.device() &&
+              slots.device() == pool_recurrent.device() &&
+              out_recurrent.device() == pool_recurrent.device() &&
+              out_conv.device() == pool_recurrent.device(),
+              "cache tensors must share a device");
   TORCH_CHECK(slots.dim() == 1 && slots.scalar_type() == torch::kInt64,
               "slots must be 1D int64");
   TORCH_CHECK(out_recurrent.scalar_type() == pool_recurrent.scalar_type(),
@@ -377,6 +388,7 @@ void k31_kda_state_gather_cuda(
   TORCH_CHECK(out_recurrent.size(0) == b && out_conv.size(0) == b,
               "output batch size must match slots length");
   const int64_t max_slots = pool_recurrent.size(0);
+  TORCH_CHECK(max_slots > 0, "cache capacity must be positive");
   TORCH_CHECK(pool_conv.size(0) == max_slots, "pool slot capacities must match");
   if (b == 0) {
     return;
@@ -399,7 +411,7 @@ void k31_kda_state_gather_cuda(
   auto stream = at::cuda::getCurrentCUDAStream();
   const unsigned int bx =
       choose_blocks_per_item(b, std::max(rec_item_bytes, conv_item_bytes), kKdaThreads);
-  const dim3 grid(bx, static_cast<unsigned int>(b), 1);
+  const dim3 grid(static_cast<unsigned int>(b), bx, 1);
   k31_kda_fused_gather_kernel<<<grid, kKdaThreads, 0, stream>>>(
       reinterpret_cast<const uint8_t*>(pool_recurrent.data_ptr()),
       reinterpret_cast<const uint8_t*>(pool_conv.data_ptr()),
@@ -427,6 +439,13 @@ void k31_dsa_cache_scatter_cuda(
   check_cuda_contiguous(paged_idx_k, "paged_idx_k");
   check_cuda_contiguous(paged_idx_s, "paged_idx_s");
   check_cuda_contiguous(slots, "slots");
+  TORCH_CHECK(src_idx_k.device() == src_kv.device() &&
+              src_idx_s.device() == src_kv.device() &&
+              paged_kv.device() == src_kv.device() &&
+              paged_idx_k.device() == src_kv.device() &&
+              paged_idx_s.device() == src_kv.device() &&
+              slots.device() == src_kv.device(),
+              "cache tensors must share a device");
   TORCH_CHECK(slots.dim() == 1 && slots.scalar_type() == torch::kInt64,
               "slots must be 1D int64");
   TORCH_CHECK(paged_kv.dim() == 3 && paged_idx_k.dim() == 4 && paged_idx_s.dim() == 3,
@@ -434,6 +453,7 @@ void k31_dsa_cache_scatter_cuda(
   const int64_t num_pages = paged_kv.size(0);
   const int64_t block_size = paged_kv.size(1);
   const int64_t max_slots = num_pages * block_size;
+  TORCH_CHECK(max_slots > 0, "cache capacity must be positive");
   TORCH_CHECK(paged_idx_k.size(0) == num_pages && paged_idx_k.size(1) == block_size &&
                   paged_idx_s.size(0) == num_pages && paged_idx_s.size(1) == block_size,
               "paged cache page/block geometry mismatch");
@@ -472,7 +492,7 @@ void k31_dsa_cache_scatter_cuda(
   auto stream = at::cuda::getCurrentCUDAStream();
   const int64_t max_row = std::max(kv_row_bytes, std::max(ik_row_bytes, is_row_bytes));
   const unsigned int bx = choose_blocks_per_item(num_tokens, max_row, kDsaThreads);
-  const dim3 grid(bx, static_cast<unsigned int>(num_tokens), 1);
+  const dim3 grid(static_cast<unsigned int>(num_tokens), bx, 1);
   k31_dsa_paged_scatter_kernel<<<grid, kDsaThreads, 0, stream>>>(
       reinterpret_cast<const uint8_t*>(src_kv.data_ptr()),
       reinterpret_cast<const uint8_t*>(src_idx_k.data_ptr()),
@@ -503,6 +523,13 @@ void k31_dsa_cache_gather_cuda(
   check_cuda_contiguous(out_kv, "out_kv");
   check_cuda_contiguous(out_idx_k, "out_idx_k");
   check_cuda_contiguous(out_idx_s, "out_idx_s");
+  TORCH_CHECK(paged_idx_k.device() == paged_kv.device() &&
+              paged_idx_s.device() == paged_kv.device() &&
+              slots.device() == paged_kv.device() &&
+              out_kv.device() == paged_kv.device() &&
+              out_idx_k.device() == paged_kv.device() &&
+              out_idx_s.device() == paged_kv.device(),
+              "cache tensors must share a device");
   TORCH_CHECK(slots.dim() == 1 && slots.scalar_type() == torch::kInt64,
               "slots must be 1D int64");
   TORCH_CHECK(paged_kv.dim() == 3 && paged_idx_k.dim() == 4 && paged_idx_s.dim() == 3,
@@ -510,6 +537,10 @@ void k31_dsa_cache_gather_cuda(
   const int64_t num_pages = paged_kv.size(0);
   const int64_t block_size = paged_kv.size(1);
   const int64_t max_slots = num_pages * block_size;
+  TORCH_CHECK(max_slots > 0, "cache capacity must be positive");
+  TORCH_CHECK(paged_idx_k.size(0) == num_pages && paged_idx_k.size(1) == block_size &&
+                  paged_idx_s.size(0) == num_pages && paged_idx_s.size(1) == block_size,
+              "paged cache page/block geometry mismatch");
   const int64_t num_tokens = slots.size(0);
   TORCH_CHECK(out_kv.size(0) == num_tokens && out_idx_k.size(0) == num_tokens &&
                   out_idx_s.size(0) == num_tokens,
@@ -545,7 +576,7 @@ void k31_dsa_cache_gather_cuda(
   auto stream = at::cuda::getCurrentCUDAStream();
   const int64_t max_row = std::max(kv_row_bytes, std::max(ik_row_bytes, is_row_bytes));
   const unsigned int bx = choose_blocks_per_item(num_tokens, max_row, kDsaThreads);
-  const dim3 grid(bx, static_cast<unsigned int>(num_tokens), 1);
+  const dim3 grid(static_cast<unsigned int>(num_tokens), bx, 1);
   k31_dsa_paged_gather_kernel<<<grid, kDsaThreads, 0, stream>>>(
       reinterpret_cast<const uint8_t*>(paged_kv.data_ptr()),
       reinterpret_cast<const uint8_t*>(paged_idx_k.data_ptr()),
