@@ -31,8 +31,9 @@ import hashlib
 import json
 import struct
 from dataclasses import asdict, dataclass
+from itertools import product
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from rl_engine.models.minimax_h3 import fingerprint as fp
 from rl_engine.models.minimax_h3.fingerprint import _sha
@@ -287,6 +288,29 @@ def input_mismatches(lhs: Mapping[str, Any], rhs: Mapping[str, Any]) -> list[str
     return problems
 
 
+def _drifts(
+    lhs: Mapping[str, Any],
+    rhs: Mapping[str, Any],
+    tensors_lhs: Path | None,
+    tensors_rhs: Path | None,
+    require_same_inputs: bool = True,
+) -> Iterator[dict[str, Any]]:
+    """Every (step, kind, modality) that differs, in order; both artifacts are checked first."""
+
+    verify(lhs)
+    verify(rhs)
+    if require_same_inputs and (problems := input_mismatches(lhs, rhs)):
+        raise ValueError("trajectories are not comparable: " + "; ".join(problems))
+    for a, b in zip(lhs["step_records"], rhs["step_records"]):
+        for kind, modality in product(KINDS, lhs["modalities"]):
+            if a[f"{kind}_sha256"][modality] != b[f"{kind}_sha256"][modality]:
+                drift = {"step": a["index"], "kind": kind, "modality": modality}
+                if tensors_lhs is not None and tensors_rhs is not None:
+                    key = tensor_key(a["index"], kind, modality)
+                    drift.update(_tensor_difference(tensors_lhs, tensors_rhs, key))
+                yield drift
+
+
 def first_drift(
     lhs: Mapping[str, Any],
     rhs: Mapping[str, Any],
@@ -302,25 +326,7 @@ def first_drift(
     they raise unless ``require_same_inputs=False``.
     """
 
-    verify(lhs)
-    verify(rhs)
-    if require_same_inputs:
-        problems = input_mismatches(lhs, rhs)
-        if problems:
-            raise ValueError("trajectories are not comparable: " + "; ".join(problems))
-    for a, b in zip(lhs["step_records"], rhs["step_records"]):
-        for kind in KINDS:
-            for modality in lhs["modalities"]:
-                if a[f"{kind}_sha256"][modality] != b[f"{kind}_sha256"][modality]:
-                    drift = {"step": a["index"], "kind": kind, "modality": modality}
-                    if tensors_lhs is not None and tensors_rhs is not None:
-                        drift.update(
-                            _tensor_difference(
-                                tensors_lhs, tensors_rhs, tensor_key(a["index"], kind, modality)
-                            )
-                        )
-                    return drift
-    return None
+    return next(_drifts(lhs, rhs, tensors_lhs, tensors_rhs, require_same_inputs), None)
 
 
 def _tensor_difference(path_a: Path, path_b: Path, key: str) -> dict[str, Any]:
@@ -331,9 +337,7 @@ def _tensor_difference(path_a: Path, path_b: Path, key: str) -> dict[str, Any]:
         a, b = fa.get_tensor(key), fb.get_tensor(key)
     if a.shape != b.shape or a.dtype != b.dtype:
         return {"shape_or_dtype_differs": True}
-    mismatch = a != b
-    nan_mismatch = torch.isnan(a) != torch.isnan(b)
-    differing = mismatch & ~(torch.isnan(a) & torch.isnan(b)) | nan_mismatch
+    differing = (a != b) & ~(torch.isnan(a) & torch.isnan(b))
     diff = (a.double() - b.double()).abs()
     diff = torch.where(torch.isfinite(diff), diff, torch.zeros_like(diff))
     return {
@@ -356,30 +360,11 @@ def drift_report(
     tensors differ; with tensor files each entry carries mismatch count and max abs diff.
     """
 
-    verify(lhs)
-    verify(rhs)
-    problems = input_mismatches(lhs, rhs)
-    if problems:
-        raise ValueError("trajectories are not comparable: " + "; ".join(problems))
-    entries: list[dict[str, Any]] = []
-    total = 0
-    for a, b in zip(lhs["step_records"], rhs["step_records"]):
-        for kind in KINDS:
-            for modality in lhs["modalities"]:
-                total += 1
-                if a[f"{kind}_sha256"][modality] != b[f"{kind}_sha256"][modality]:
-                    entry = {"step": a["index"], "kind": kind, "modality": modality}
-                    if tensors_lhs is not None and tensors_rhs is not None:
-                        entry.update(
-                            _tensor_difference(
-                                tensors_lhs, tensors_rhs, tensor_key(a["index"], kind, modality)
-                            )
-                        )
-                    entries.append(entry)
+    entries = list(_drifts(lhs, rhs, tensors_lhs, tensors_rhs))
     return {
         "labels": [lhs["label"], rhs["label"]],
         "steps": lhs["steps"],
-        "compared": total,
+        "compared": lhs["steps"] * len(KINDS) * len(lhs["modalities"]),
         "differing": len(entries),
         "bitwise_equal": not entries,
         "first_drift": entries[0] if entries else None,
