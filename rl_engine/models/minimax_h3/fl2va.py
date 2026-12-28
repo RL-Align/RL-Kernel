@@ -255,8 +255,6 @@ def fl2va_initial_rows(
     device: torch.device | str = "cpu",
     latent_channels: int = pl.VAE_LATENT_CHANNELS,
     audio_latent_channels: int = pl.AUDIO_LATENT_CHANNELS,
-    latents: torch.Tensor | None = None,
-    audio_latents: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Initial ``(video rows, audio rows)`` in ``video_indices`` / ``audio_indices`` order.
 
@@ -272,7 +270,6 @@ def fl2va_initial_rows(
             f"{len(condition_latents)} keyframe latents for anchors "
             f"{layout.geometry['keyframe_anchors']}"
         )
-    geometry = layout.geometry
     video_rows: list[torch.Tensor] = []
     if condition_latents:
         condition_rows = pl.pack_condition_rows(
@@ -285,16 +282,11 @@ def fl2va_initial_rows(
             )
         video_rows.append(condition_rows)
     target_video, audio_rows = pl.draw_generated_rows(
-        num_latent_frames=geometry["num_latent_frames"],
-        latent_height=geometry["latent_height"],
-        latent_width=geometry["latent_width"],
-        num_audio_latents=geometry["num_audio_latents"],
+        layout.geometry,
         generator=generator,
         device=device,
         latent_channels=latent_channels,
         audio_latent_channels=audio_latent_channels,
-        latents=latents,
-        audio_latents=audio_latents,
     )
     video_rows.append(target_video)
     return torch.cat(video_rows), audio_rows

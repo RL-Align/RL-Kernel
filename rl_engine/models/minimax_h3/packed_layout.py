@@ -626,41 +626,20 @@ def pack_condition_rows(
 
 
 def draw_generated_rows(
+    geometry: Mapping[str, Any],
     *,
-    num_latent_frames: int,
-    latent_height: int,
-    latent_width: int,
-    num_audio_latents: int,
     generator: torch.Generator | None,
     device: torch.device | str = "cpu",
     latent_channels: int = VAE_LATENT_CHANNELS,
     audio_latent_channels: int = AUDIO_LATENT_CHANNELS,
-    audio_channels: int = AUDIO_CHANNELS,
-    latents: torch.Tensor | None = None,
-    audio_latents: torch.Tensor | None = None,
-    patch_size: tuple[int, int, int] = PATCH_SIZE,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Target video noise (latent tensor, then patchified) then audio noise (row layout).
+    """Target video noise (latent tensor, then patchified) then audio noise (row layout), of a
+    layout's ``geometry``. Conditions are drawn *before* this."""
 
-    Conditions are drawn *before* this; passing ``latents`` / ``audio_latents`` skips a draw.
-    """
-
-    if latents is None:
-        latents = randn(
-            (1, latent_channels, num_latent_frames, latent_height, latent_width), generator, device
-        )
-    video_rows = patchify_video_latents(latents.to(device, torch.float32), patch_size)
-    if audio_latents is None:
-        audio_rows = randn(
-            (num_audio_latents * audio_channels, audio_latent_channels), generator, device
-        )
-    else:
-        audio_rows = (
-            audio_latents.to(device, torch.float32)
-            .permute(0, 2, 1)
-            .reshape(-1, audio_latent_channels)
-        )
-    return video_rows, audio_rows
+    size = (geometry["num_latent_frames"], geometry["latent_height"], geometry["latent_width"])
+    video_rows = patchify_video_latents(randn((1, latent_channels, *size), generator, device))
+    audio_shape = (geometry["num_audio_latents"] * AUDIO_CHANNELS, audio_latent_channels)
+    return video_rows, randn(audio_shape, generator, device)
 
 
 # --- pipeline identity (H16) --------------------------------------------------------------
