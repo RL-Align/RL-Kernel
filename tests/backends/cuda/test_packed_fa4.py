@@ -98,10 +98,12 @@ def test_offset_cache_across_rollout_and_training():
 
 
 @pytest.mark.cuda_only
-def test_single_unmasked_requires_varlen(monkeypatch):
-    core = require_packed_core()
-    monkeypatch.setattr(core, "_paged_op", None)
-    monkeypatch.setattr(core, "_op", lambda *a, **kw: pytest.fail("unexpected plain fallback"))
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA tensors")
+def test_single_unmasked_requires_varlen():
+    def plain(*args, softmax_scale, causal, num_splits, pack_gqa, deterministic, return_lse):
+        pytest.fail("unexpected plain fallback")
+
+    core = StrictFlashAttention4Core(_op=plain, _paged_op=None)
     q = torch.empty(320, 4, 128, dtype=torch.bfloat16, device="cuda")
     k = torch.empty(512, 4, 128, dtype=torch.bfloat16, device="cuda")
     with pytest.raises(StrictFlashAttentionUnavailable, match="varlen"):
