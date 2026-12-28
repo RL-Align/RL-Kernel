@@ -46,6 +46,7 @@ from rl_engine.ops.linear_attn.k31_short_conv import kda_short_conv as cuda_shor
 from rl_engine.ops.linear_attn.k31_short_conv import kda_short_conv_decode_
 from rl_engine.ops.linear_attn.kda import kda_decode_, kda_profile, kda_recurrent
 from rl_engine.ops.norm.attn_res import attn_res_mix
+from rl_engine.ops.norm.k31_attn_res_history import attn_res_history_commit
 from rl_engine.ops.router.k31_router import k31_gate_logits
 from rl_engine.validation.k31_chain.boundaries import (
     BoundaryMeta,
@@ -121,6 +122,7 @@ class StrictOps:
             "sparse": ("k31_chain.sparse_attention_ref", "sparse-attn-tree-fp32-v1"),
             "lmhead": ("fused_linear_logp_sm90", "cuda-det-gemm-linear-logp-sm90-contract-v2"),
             "torch": ("torch.elementwise", "torch-fp32-elementwise"),
+            "history": ("k31_attn_res_history.cuda", "k31-attn-res-history-v1"),
         }
         impl, prof = table[op]
         return BoundaryMeta(impl, prof)
@@ -132,9 +134,21 @@ class StrictOps:
     def rmsnorm(self, x: Tensor, w: Tensor, eps: float) -> Tensor:
         return strict_rmsnorm(x, w, eps)
 
-    def attn_res(self, prefix: Tensor, blocks: List[Tensor], nw: Tensor, pw: Tensor) -> Tensor:
-        block = torch.stack(blocks, dim=1).contiguous()
-        return attn_res_mix(prefix.contiguous(), block, nw, pw, contract=CT["attn_res"])
+    # --- AttnRes block history (item 28) ----------------------------------------------------
+    def commit_layer(self, li: int) -> bool:
+        """True when the prefix entering layer ``li`` is committed as a block summary."""
+        return li % DIMS.block == 0  # modeling_kimi_linear.py:995 (0-based layer index)
+
+    def commit(self, hist: Optional[Tensor], prefix: Tensor) -> Tensor:
+        """Append ``prefix`` to the stacked history ``[T, k, H]`` (fixed slot order)."""
+        return attn_res_history_commit(hist, prefix)
+
+    def gather(self, hist: Tensor) -> Tensor:
+        """The history exactly as the mix reads it (strict: commit order)."""
+        return hist
+
+    def attn_res(self, prefix: Tensor, hist: Tensor, nw: Tensor, pw: Tensor) -> Tensor:
+        return attn_res_mix(prefix.contiguous(), hist, nw, pw, contract=CT["attn_res"])
 
     def situ(self, gate_up: Tensor) -> Tensor:
         return situ_glu(
@@ -224,8 +238,12 @@ class HFOps(StrictOps):
         xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
         return w * xf.to(x.dtype)
 
-    def attn_res(self, prefix, blocks, nw, pw):  # modeling_kimi_linear.py:1075-1087
-        v = torch.cat((torch.stack(blocks, 1), prefix.unsqueeze(1)), dim=1)
+    def commit(self, hist, prefix):  # modeling_kimi_linear.py:996-997 (torch.cat)
+        p = prefix.unsqueeze(1)
+        return p.contiguous() if hist is None else torch.cat([hist, p], dim=1)
+
+    def attn_res(self, prefix, hist, nw, pw):  # modeling_kimi_linear.py:1075-1087
+        v = torch.cat((hist, prefix.unsqueeze(1)), dim=1)
         vf = v.float()
         k = vf * torch.rsqrt(vf.pow(2).mean(-1, keepdim=True) + DIMS.eps)
         sw = nw.float() * pw.float()
@@ -368,8 +386,8 @@ class A5Bf16AttnRes(StrictOps):
 
     name = "A5_bf16_attnres"
 
-    def attn_res(self, prefix, blocks, nw, pw):
-        v = torch.cat((torch.stack(blocks, 1), prefix.unsqueeze(1)), dim=1)
+    def attn_res(self, prefix, hist, nw, pw):
+        v = torch.cat((hist, prefix.unsqueeze(1)), dim=1)
         keys = v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + DIMS.eps)
         sw = nw * pw
         probs = (keys * sw).sum(-1).softmax(-1).unsqueeze(1)
@@ -462,10 +480,23 @@ class RunResult:
 class K31Chain:
     """K-layer chain; ``ops`` selects the operator contract (strict / ablation / reference)."""
 
-    def __init__(self, weights: ChainWeights, ops: Optional[StrictOps] = None):
+    def __init__(
+        self,
+        weights: ChainWeights,
+        ops: Optional[StrictOps] = None,
+        *,
+        trace_history: bool = False,
+        offload_store: Optional[bool] = None,
+    ):
+        """``trace_history`` adds the AttnRes block-history boundaries (item 28); ``offload_store``
+        keeps boundary tensors in host memory (default: chains deeper than four layers)."""
         self.w = weights
         self.ops = ops or StrictOps()
         self.num_layers = weights.num_layers
+        self.trace_history = bool(trace_history)
+        self.offload = self.num_layers > 4 if offload_store is None else bool(offload_store)
+        #: slots of the zero-padded history boundary: embedding + one per completed block + 1
+        self.max_blocks = self.num_layers // DIMS.block + 2
         self.schedule = layer_schedule(self.num_layers)
         self._stop: Optional[tuple] = None
         #: when a list, every op boundary appends ``((layer, group, name, op), cuda_event)``
@@ -491,19 +522,32 @@ class K31Chain:
             store.put(li, group, name, t, seg.pos, self.ops.meta(op))
 
     # ----------------------------------------------------------------------------- layer
-    def run_layer(self, li, prefix, blocks, seg: Seg, rt: Optional[Rollout], store, grad=False):
+    def _rec_history(self, store, seg, li, hist, op):
+        """The block history as the mix reads it, zero padded to ``max_blocks`` slots so every
+        run (strict or ablated, any number of committed blocks) fills one fixed-shape boundary."""
+        t = hist.reshape(hist.shape[0], -1)
+        pad = self.max_blocks * DIMS.hidden - t.shape[1]
+        self._rec(store, seg, li, "attnres", "history", F.pad(t, (0, pad)), op)
+
+    def run_layer(self, li, prefix, hist, seg: Seg, rt: Optional[Rollout], store, grad=False):
+        """One decoder layer. ``hist`` is the stacked block history ``[T, k, H]`` (or ``None``
+        before the first commit): ``block_residual`` of modeling_kimi_linear.py:973-1046."""
         lw, ops, D = self.w.layers[li], self.ops, DIMS
         rec = lambda g, n, t, op: self._rec(store, seg, li, g, n, t, op)  # noqa: E731
         h = prefix
-        if blocks:
+        if hist is not None:  # modeling_kimi_linear.py:987 (block_residual.shape[1] > 0)
             h = ops.attn_res(
-                prefix, blocks, lw["self_attention_res_norm.weight"],
+                prefix, ops.gather(hist), lw["self_attention_res_norm.weight"],
                 lw["self_attention_res_proj.weight"],
             )  # fmt: skip
             rec("attnres", "attn_mix", h, "attn_res")
-        if li % D.block == 0:  # modeling_kimi_linear.py:1003
-            blocks = blocks + [prefix]
+        if ops.commit_layer(li):  # modeling_kimi_linear.py:995-998
+            if self.trace_history:
+                rec("attnres", "block_commit", prefix, "history")
+            hist = ops.commit(hist, prefix)
             prefix = None
+        if self.trace_history and hist is not None:
+            self._rec_history(store, seg, li, ops.gather(hist), "history")
         x = ops.rmsnorm(h, lw["input_layernorm.weight"], D.eps)
         rec("norm", "input_norm", x, "rmsnorm")
         a = (
@@ -515,7 +559,7 @@ class K31Chain:
         prefix = a if prefix is None else prefix + a
         rec("attnres", "prefix_attn", prefix, "torch")
         m = ops.attn_res(
-            prefix, blocks, lw["mlp_res_norm.weight"], lw["mlp_res_proj.weight"]
+            prefix, ops.gather(hist), lw["mlp_res_norm.weight"], lw["mlp_res_proj.weight"]
         )  # fmt: skip
         rec("attnres", "mlp_mix", m, "attn_res")
         xn = ops.rmsnorm(m, lw["post_attention_layernorm.weight"], D.eps)
@@ -529,7 +573,7 @@ class K31Chain:
         )
         prefix = prefix + mo
         rec("attnres", "layer_out", prefix, "torch")
-        return prefix, blocks
+        return prefix, hist
 
     # ----------------------------------------------------------------------------- KDA
     def _kda_block(self, li, lw, x, seg, rt, store, grad):
@@ -735,7 +779,7 @@ class K31Chain:
             n = tok_h.numel()
             tok, slot = flat[0, off : off + n], flat[1, off : off + n]
             off += n
-            ew = lw.experts[e]
+            ew = lw.expert(e)  # jit mode: dequantised now, freed after this expert
             _, _, _, o = self._mlp(y_lat[tok], ew["w1"], ew["w3"], ew["w2"])
             out.index_put_((tok, slot), o)  # in place: no [T, 16, C] copy per expert
         rec("moe_mlp", "expert_out", out, "linear")
@@ -758,11 +802,11 @@ class K31Chain:
         return res
 
     # ----------------------------------------------------------------------------- head
-    def _head(self, prefix, blocks, targets, seg, store, grad=False):
+    def _head(self, prefix, hist, targets, seg, store, grad=False):
         from rl_engine.backends.cuda.logprob.linear_logp import sm90_deterministic_linear_logp
 
         ops = self.ops
-        mix = ops.attn_res(prefix, blocks, self.w.out_res_norm, self.w.out_res_proj)
+        mix = ops.attn_res(prefix, ops.gather(hist), self.w.out_res_norm, self.w.out_res_proj)
         self._rec(store, seg, -1, "attnres", "output_mix", mix, "attn_res")
         fin = ops.rmsnorm(mix, self.w.final_norm, DIMS.eps)
         self._rec(store, seg, -1, "norm", "final_norm", fin, "rmsnorm")
@@ -776,10 +820,10 @@ class K31Chain:
     def _forward(self, ids, targets, seg, rt, store, grad=False):
         emb = self.w.embed(ids)
         self._rec(store, seg, -1, "embedding", "embed", emb, "torch")
-        prefix, blocks = emb, []
+        prefix, hist = emb, None
         for li in range(self.num_layers):
-            prefix, blocks = self.run_layer(li, prefix, blocks, seg, rt, store, grad)
-        return self._head(prefix, blocks, targets, seg, store, grad)
+            prefix, hist = self.run_layer(li, prefix, hist, seg, rt, store, grad)
+        return self._head(prefix, hist, targets, seg, store, grad)
 
     # ----------------------------------------------------------------------------- train mode
     def run_train(
@@ -796,7 +840,11 @@ class K31Chain:
         tgt = torch.cat([fx.targets[r] for r in order])
         pos = torch.cat([torch.arange(fx.cu[r], fx.cu[r + 1], device=ids.device) for r in order])
         seg = Seg([fx.lengths[r] for r in order], pos, [0] * len(order), order)
-        store = BoundaryStore(fx.total, str(ids.device), "train") if record else None
+        store = (
+            BoundaryStore(fx.total, str(ids.device), "train", offload=self.offload)
+            if record
+            else None
+        )
         self._stop = stop_at
         torch.cuda.synchronize()
         t0 = time.time()
@@ -875,7 +923,9 @@ class K31Chain:
         reqs = list(range(fx.n)) if requests is None else list(requests)
         dev = self.w.device
         rt = self._new_rollout(fx, reqs, seed)
-        store = BoundaryStore(fx.total, str(dev), "rollout") if record else None
+        store = (
+            BoundaryStore(fx.total, str(dev), "rollout", offload=self.offload) if record else None
+        )
         logp_all = torch.zeros(fx.total, dtype=torch.float32, device=dev)
         n_pre = {r: max(1, fx.lengths[r] - decode_tokens) for r in reqs}
         torch.cuda.synchronize()
@@ -944,26 +994,26 @@ class K31Chain:
         tgt = torch.cat([fx.targets[r] for r in order])
         pos = torch.cat([torch.arange(fx.cu[r], fx.cu[r + 1], device=ids.device) for r in order])
         seg = Seg([fx.lengths[r] for r in order], pos, [0] * len(order), order)
-        store = BoundaryStore(fx.total, str(ids.device), "train")
+        store = BoundaryStore(fx.total, str(ids.device), "train", offload=self.offload)
         keep: dict = {}
         torch.cuda.synchronize()
         t0 = time.time()
         with torch.enable_grad():
             emb = self.w.embed(ids).detach().requires_grad_(True)
             self._rec(store, seg, -1, "embedding", "embed", emb, "torch")
-            prefix, blocks = emb, []
+            prefix, hist = emb, None
             for li in range(self.num_layers):
                 keep[li] = prefix
-                prefix, blocks = self.run_layer(li, prefix, blocks, seg, None, store, grad=True)
+                prefix, hist = self.run_layer(li, prefix, hist, seg, None, store, grad=True)
                 prefix.retain_grad()
             keep["final_prefix"] = prefix
-            logp, fin = self._head(prefix, blocks, tgt, seg, store, grad=True)
+            logp, fin = self._head(prefix, hist, tgt, seg, store, grad=True)
             fin.retain_grad()
             loss = logp.sum()
             loss.backward()
         torch.cuda.synchronize()
         secs = time.time() - t0
-        grads = BoundaryStore(fx.total, str(ids.device), "train_grad")
+        grads = BoundaryStore(fx.total, str(ids.device), "train_grad", offload=self.offload)
         meta = BoundaryMeta("autograd.strict_chain", "k31-chain-backward-v1")
         grads.put(-1, "grad", "d_embed", emb.grad, pos, meta)
         for li in range(self.num_layers):
