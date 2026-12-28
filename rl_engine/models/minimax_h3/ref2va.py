@@ -482,12 +482,9 @@ def build_ref2va_layout(
     if not blocks:
         raise ValueError("ref2va needs at least one reference block")
     text_token_tags = pl.check_text_token_tags(text_token_tags)
-    pl.check_canvas(height, width)
-    num_frames = pl.resolve_num_frames(num_frames)
-    num_latent_frames = pl.video_latent_num_frames(num_frames)
-    latent_height = height // pl.VAE_SPATIAL_COMPRESSION
-    latent_width = width // pl.VAE_SPATIAL_COMPRESSION
-    num_audio_latents = pl.audio_latent_num_frames(num_frames)
+    target = pl.target_geometry(height, width, num_frames)
+    num_latent_frames, num_audio_latents = target["num_latent_frames"], target["num_audio_latents"]
+    latent_height, latent_width = target["latent_height"], target["latent_width"]
     _, patch_h, patch_w = pl.PATCH_SIZE
     channels = pl.AUDIO_CHANNELS
 
@@ -566,13 +563,7 @@ def build_ref2va_layout(
         num_condition_video_rows=num_ref_video,
         num_condition_audio_rows=num_ref_audio,
         geometry={
-            "height": height,
-            "width": width,
-            "num_frames": num_frames,
-            "num_latent_frames": num_latent_frames,
-            "latent_height": latent_height,
-            "latent_width": latent_width,
-            "num_audio_latents": num_audio_latents,
+            **target,
             "reference_blocks": [b.to_dict() for b in blocks],
             "span_summation": span_summation,
         },

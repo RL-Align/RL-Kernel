@@ -206,6 +206,26 @@ def check_canvas(height: int, width: int, multiple: int = CANVAS_MULTIPLE) -> No
         raise ValueError(f"height and width must be multiples of {multiple}, got {height}x{width}")
 
 
+def target_geometry(height: int, width: int, num_frames: int) -> dict[str, int]:
+    """Checked canvas, aligned frame count and latent sizes of the generated video and audio.
+
+    Both pipelines derive the target the same way; these are the leading keys of the
+    ``geometry`` their layouts record.
+    """
+
+    check_canvas(height, width)
+    num_frames = resolve_num_frames(num_frames)
+    return {
+        "height": height,
+        "width": width,
+        "num_frames": num_frames,
+        "num_latent_frames": video_latent_num_frames(num_frames),
+        "latent_height": height // VAE_SPATIAL_COMPRESSION,
+        "latent_width": width // VAE_SPATIAL_COMPRESSION,
+        "num_audio_latents": audio_latent_num_frames(num_frames),
+    }
+
+
 # --- rotary grids -------------------------------------------------------------------------
 
 
