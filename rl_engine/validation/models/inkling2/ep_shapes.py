@@ -40,9 +40,16 @@ import torch
 import torch.distributed as dist
 
 from rl_engine.models.inkling2.strict.moe import slot_order_merge
-from rl_engine.models.inkling2.strict.topology import ep_slices
 
 GATE_CAP, UP_CAP = 4.0, 25.0
+
+
+def ep_slices(num_experts: int, ep: int) -> list[range]:
+    """Contiguous expert ranges per EP rank (TorchTitan's ``num_experts // ep`` local experts)."""
+    if ep < 1 or num_experts % ep:
+        raise ValueError(f"{num_experts} experts do not divide over EP={ep}")
+    per = num_experts // ep
+    return [range(r * per, (r + 1) * per) for r in range(ep)]
 
 
 @dataclass

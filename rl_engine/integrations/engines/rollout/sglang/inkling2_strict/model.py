@@ -134,34 +134,6 @@ def _checkpoint_config(config):
     return config.to_dict()
 
 
-def _check_engine_topology() -> None:
-    """Refuse TP/EP/PP > 1 and DP attention: the strict model reads the whole weights of one GPU."""
-    from rl_engine.models.inkling2.strict.topology import check_rollout
-
-    sizes: dict = {}
-    try:
-        from sglang.srt import distributed as sgl_dist
-
-        sizes["tp_size"] = sgl_dist.get_tensor_model_parallel_world_size()
-        for key, name in (
-            ("ep_size", "get_moe_expert_parallel_world_size"),
-            ("pp_size", "get_pipeline_model_parallel_world_size"),
-        ):
-            getter = getattr(sgl_dist, name, None)
-            sizes[key] = getter() if getter else None
-    except Exception as error:  # SGLang without these helpers: the sizes stay unreported
-        logger.warning("strict Inkling2: parallel sizes not readable (%s)", error)
-        return
-    try:
-        from sglang.srt.layers import dp_attention
-
-        sizes["dp_attention"] = bool(dp_attention.is_dp_attention_enabled())
-    except Exception:
-        sizes["dp_attention"] = False
-    check_rollout(**sizes)
-    logger.info("strict Inkling2 engine topology: %s", sizes)
-
-
 class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
     """Native SGLang model in ``passthrough`` mode; RL-Kernel strict forward in ``strict``."""
 
@@ -184,7 +156,6 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
                 raise RuntimeError(
                     "strict Inkling2 serves text only; start without --enable-multimodal"
                 )
-            _check_engine_topology()
             self.rlk_config = StrictInkling2Config.from_hf(_checkpoint_config(config))
             if self.rlk_config.num_visits != config.text_config.num_layer_visits:
                 raise RuntimeError("strict and SGLang visit schedules disagree")

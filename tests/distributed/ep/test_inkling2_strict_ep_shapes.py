@@ -83,13 +83,13 @@ def test_ep_dp_shapes_cpu_fake_backend(world, ep):
     assert sum(r["tokens"] for r in report["ranks"]) == 61
 
 
-def test_ep_must_divide_world_and_experts():
-    if dist.is_initialized():
-        pytest.skip("single process test")
-    from rl_engine.models.inkling2.strict.topology import StrictTopologyError
-
-    with pytest.raises(StrictTopologyError):
-        shapes.ep_slices(128, 3)
+def test_ep_slices_are_contiguous_and_cover():
+    for ep in (1, 2, 4, 8):
+        slices = shapes.ep_slices(128, ep)
+        assert [i for part in slices for i in part] == list(range(128))
+        assert all(len(part) == 128 // ep for part in slices)
+    with pytest.raises(ValueError, match="do not divide"):
+        shapes.ep_slices(128, 6)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA + Triton")
