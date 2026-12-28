@@ -336,7 +336,7 @@ def k31_expert_plan(
     ids: torch.Tensor, experts: int, mask: torch.Tensor | None = None
 ) -> list[torch.Tensor]: ...
 def k31_gather_rows(
-    src: torch.Tensor, perm: torch.Tensor, k: int, live: torch.Tensor
+    src: torch.Tensor, perm: torch.Tensor, k: int, live: torch.Tensor | None = None
 ) -> torch.Tensor: ...
 def k31_scatter_rows(
     parts: list[torch.Tensor], inv: torch.Tensor, has: torch.Tensor, positive: bool = False

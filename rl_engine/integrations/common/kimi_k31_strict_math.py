@@ -1104,6 +1104,17 @@ def sparse_attention_reference(
     return out
 
 
+def take_rows(src: Tensor, at: Tensor) -> Tensor:
+    """``src[at]`` for ``src [N, D]``. BF16 rows on a GPU are copied 16 bytes at a time;
+    PyTorch's index kernels move single elements."""
+    if src.is_cuda and src.dtype == torch.bfloat16 and src.shape[1] % 8 == 0:
+        if src.is_contiguous() and src.data_ptr() % 16 == 0:
+            from rl_engine.backends.extension import _C
+
+            return _C.k31_gather_rows(src, at, 1)
+    return src.index_select(0, at)
+
+
 #: query rows per call of :func:`sparse_attention_latent_rows`. The kernel runs one block per (row,
 #: head): 16 rows of a TP8 rank are 192 blocks, about one per SM, and the calls run one by one.
 #: 64 rows expand to about 0.8 GiB of K / V at 2048 keys.
@@ -1137,14 +1148,14 @@ def sparse_attention_latent_rows(
         ids = idx[i : i + chunk, :width]
         valid = ids >= 0
         c = ids.shape[0]
-        lat = latent[rows[i : i + chunk, None], ids.clamp(min=0).long()]  # [c, width, D]
-        gk, gv, *rest = expand(lat.reshape(c * width, -1))
+        at = rows[i : i + chunk, None] * latent.shape[1] + ids.clamp(min=0)
+        gk, gv, *rest = expand(take_rows(latent.flatten(0, 1), at.view(-1).long()))
         extra = rest[0] if rest else None
         if _tree_kernel(q, gk, gv):
             # slot j of row b is row b * width + j of the expanded tables
             own = torch.arange(c * width, device=ids.device, dtype=torch.int32).view(c, width)
-            at = torch.where(valid, own, -1)
-            o = sparse_attention(q[i : i + chunk], gk, gv, at, scale=scale, k_extra=extra)
+            slot = torch.where(valid, own, -1)
+            o = sparse_attention(q[i : i + chunk], gk, gv, slot, scale=scale, k_extra=extra)
         else:
             gk = gk if extra is None else _join_key(gk, extra)
             o = _chunk_attention(
@@ -1310,7 +1321,7 @@ def mla_expand_kv(
 ) -> tuple[Tensor, Tensor]:
     """Non-absorbed per-head ``K [S, h, 192]`` (nope from ``kv_b``, extra broadcast) and
     ``V [S, h, 128]``; row-wise, so cached rows and recomputed rows are the same bits."""
-    k_nope, v, extra = mla_expand_kv_parts(latent, kv_b, d)
+    k_nope, v, extra = mla_expand_kv_parts(latent, lambda c: kv_b(c.contiguous()), d)
     return _join_key(k_nope, extra), v.contiguous()
 
 
@@ -1320,9 +1331,9 @@ def mla_expand_kv_parts(
 ) -> tuple[Tensor, Tensor, Tensor]:
     """:func:`mla_expand_kv` without its copies: ``K_nope [S, h, 128]`` and ``V [S, h, 128]`` as
     views of one GEMM output, and the key dims all heads share, ``[S, 64]``, as a view of
-    ``latent``."""
+    ``latent``. ``kv_b`` gets a view too: quack reads it in place."""
     s = latent.shape[0]
-    kvb = kv_b(latent[:, : d.kv_lora].contiguous()).view(s, d.local_heads, d.qk_nope + d.v_head)
+    kvb = kv_b(latent[:, : d.kv_lora]).view(s, d.local_heads, d.qk_nope + d.v_head)
     return kvb[..., : d.qk_nope], kvb[..., d.qk_nope :], latent[:, d.kv_lora :]
 
 

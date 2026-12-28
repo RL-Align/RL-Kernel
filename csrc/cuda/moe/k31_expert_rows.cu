@@ -10,7 +10,8 @@
 //                       perm[row] = pair, inv[pair] = row or -1, offsets[e] = first row of expert e
 //                       (offsets[E] = live), index[e] = e or -1 if no pair chose e,
 //                       has[row] = mask[token of the row]. Rows from live on: perm 0, has false.
-//   k31_gather_rows   out[row] = src[perm[row] / k]           for row < live, the rest unwritten
+//   k31_gather_rows   out[row] = src[perm[row] / k]           for row < live, the rest unwritten;
+//                     without live every row. NaN for a row src does not have.
 //   k31_scatter_rows  out[pair] = the row's parts side by side, +0 for a pair without a row; the
 //                     second part counts only where has[row]. positive: -0 becomes +0, so that the
 //                     result can be added over ranks as integers.
@@ -93,17 +94,21 @@ k31_expert_rank_kernel(const int64_t* __restrict__ ids, const bool* __restrict__
 }
 
 __global__ void __launch_bounds__(kThreads)
-k31_gather_rows_kernel(const uint4* __restrict__ src, int64_t words, const int64_t* perm, int64_t k,
-                       const int32_t* live, uint4* __restrict__ out, int64_t segs) {
+k31_gather_rows_kernel(const uint4* __restrict__ src, int64_t rows, int64_t words,
+                       const int64_t* perm, int64_t k, const int32_t* live,
+                       uint4* __restrict__ out, int64_t segs) {
   const int64_t row = static_cast<int64_t>(blockIdx.x) / segs;
-  if (row >= *live) return;
-  const uint4* from = src + perm[row] / k * words;
+  if (live != nullptr && row >= *live) return;
+  const int64_t at = perm[row];
+  const bool in = at >= 0 && at / k < rows;
+  const uint4* from = src + (in ? at / k * words : 0);
+  const uint4 nan = make_uint4(0x7fc07fc0u, 0x7fc07fc0u, 0x7fc07fc0u, 0x7fc07fc0u);
   uint4* to = out + row * words;
   const int64_t first = (static_cast<int64_t>(blockIdx.x) - row * segs) * kThreads * kWords;
   for (int j = 0; j < kWords; ++j) {
     const int64_t c = first + static_cast<int64_t>(j) * kThreads + threadIdx.x;
     if (c >= words) return;
-    to[c] = from[c];
+    to[c] = in ? from[c] : nan;
   }
 }
 
@@ -194,11 +199,11 @@ std::vector<torch::Tensor> k31_expert_plan_cuda(torch::Tensor ids, int64_t exper
 }
 
 torch::Tensor k31_gather_rows_cuda(torch::Tensor src, torch::Tensor perm, int64_t k,
-                                   torch::Tensor live) {
+                                   std::optional<torch::Tensor> live) {
   constexpr const char* kName = "k31_gather_rows";
   check(kName, "src", src, src, torch::kBFloat16, 2, -1);
-  check(kName, "perm", perm, src, torch::kInt64, 1, src.size(0) * k);
-  check(kName, "live", live, src, torch::kInt32, 1, 1);
+  check(kName, "perm", perm, src, torch::kInt64, 1, -1);
+  if (live.has_value()) check(kName, "live", *live, src, torch::kInt32, 1, 1);
   const int64_t cols = src.size(1);
   TORCH_CHECK(k > 0 && cols > 0 && cols % kWordCols == 0 && aligned(src), kName,
               ": columns must be a multiple of ", kWordCols, ", src 16-byte aligned");
@@ -207,8 +212,8 @@ torch::Tensor k31_gather_rows_cuda(torch::Tensor src, torch::Tensor perm, int64_
   const int64_t segs = (cols + kCols - 1) / kCols;
   k31_gather_rows_kernel<<<grid(kName, perm.size(0), segs), kThreads, 0,
                            at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const uint4*>(src.data_ptr<at::BFloat16>()), cols / kWordCols,
-      perm.data_ptr<int64_t>(), k, live.data_ptr<int32_t>(),
+      reinterpret_cast<const uint4*>(src.data_ptr<at::BFloat16>()), src.size(0), cols / kWordCols,
+      perm.data_ptr<int64_t>(), k, live.has_value() ? live->data_ptr<int32_t>() : nullptr,
       reinterpret_cast<uint4*>(out.data_ptr<at::BFloat16>()), segs);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;

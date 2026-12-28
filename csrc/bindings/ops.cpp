@@ -912,7 +912,7 @@ torch::Tensor k31_fixed_tree_cuda(std::vector<torch::Tensor> parts,
 std::vector<torch::Tensor> k31_expert_plan_cuda(torch::Tensor ids, int64_t experts,
                                                 std::optional<torch::Tensor> mask);
 torch::Tensor k31_gather_rows_cuda(torch::Tensor src, torch::Tensor perm, int64_t k,
-                                   torch::Tensor live);
+                                   std::optional<torch::Tensor> live);
 torch::Tensor k31_scatter_rows_cuda(std::vector<torch::Tensor> parts, torch::Tensor inv,
                                     torch::Tensor has, bool positive);
 // Kimi-K3.1 strict LoRA add and slot combine (csrc/cuda/lora/k31_lora_combine.cu)
@@ -1346,8 +1346,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Kimi-K3.1 (token, slot) pairs of one rank's experts, sorted: (perm, inv, offsets, index, has)",
           py::arg("ids"), py::arg("experts"), py::arg("mask") = std::nullopt);
     m.def("k31_gather_rows", &k31_gather_rows_cuda,
-          "Kimi-K3.1 token rows of the pairs of a k31_expert_plan, up to its device row count",
-          py::arg("src"), py::arg("perm"), py::arg("k"), py::arg("live"));
+          "Kimi-K3.1 BF16 rows src[perm / k], up to a device row count if there is one",
+          py::arg("src"), py::arg("perm"), py::arg("k"), py::arg("live") = std::nullopt);
     m.def("k31_scatter_rows", &k31_scatter_rows_cuda,
           "Kimi-K3.1 rows of a k31_expert_plan back to (token, slot) order, +0 where it has none",
           py::arg("parts"), py::arg("inv"), py::arg("has"), py::arg("positive") = false);

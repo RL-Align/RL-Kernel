@@ -764,6 +764,22 @@ def test_expert_row_kernels_equal_the_references(t, k, experts, share):
     assert _same(some[:n], full[:n])
 
 
+@pytest.mark.parametrize("cols", [576, 72, 20])  # 20: not whole 16-byte words, PyTorch's kernel
+def test_take_rows_equals_indexing(cols):
+    device = _gpu()
+    g = torch.Generator().manual_seed(3)
+    src = _rand(g, 300, cols)
+    at = torch.randint(0, 300, (5000,), generator=g)
+    got = sm.take_rows(src.to(device), at.to(device))
+    assert _same(got.cpu(), src[at])
+    assert not _same(got.cpu(), src[(at + 1) % 300])
+    if cols % 8 == 0:  # a row the table does not have is NaN, not somebody's memory
+        from rl_engine.backends.extension import _C
+
+        bad = _C.k31_gather_rows(src.to(device), torch.tensor([2, 300, -1], device=device), 1)
+        assert _same(bad[0].cpu(), src[2]) and bad[1:].isnan().all()
+
+
 def test_rows_past_the_live_ones_are_not_written():
     """Only the rows a rank has cost time: the outputs land in memory full of sevens."""
     device = _gpu()
