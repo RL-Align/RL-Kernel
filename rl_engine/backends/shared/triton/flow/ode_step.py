@@ -152,19 +152,22 @@ def _launch(
     if n == 0:
         return
     grid = (triton.cdiv(n, _BLOCK),)
-    kernel[grid](
-        a,
-        b,
-        sigma,
-        sigma_next,
-        out_a,
-        out_b,
-        n,
-        a.shape[-1] if a.dim() >= 1 else 1,
-        ROW_SIGMA=sigma.dim() > 0,
-        BLOCK=_BLOCK,
-        enable_fp_fusion=False,
-    )
+    # Triton launches on the current device; the inputs may live on another one.
+    device_module = torch.get_device_module(a.device)
+    with device_module.device(a.device):
+        kernel[grid](
+            a,
+            b,
+            sigma,
+            sigma_next,
+            out_a,
+            out_b,
+            n,
+            a.shape[-1] if a.dim() >= 1 else 1,
+            ROW_SIGMA=sigma.dim() > 0,
+            BLOCK=_BLOCK,
+            enable_fp_fusion=False,
+        )
 
 
 class _H3OdeStepFunction(torch.autograd.Function):
@@ -216,6 +219,9 @@ class H3OdeStepTritonOp:
     def forward(self, xt: Tensor, v: Tensor, sigma: Any, sigma_next: Any) -> tuple[Tensor, Tensor]:
         """Return ``(x_next, x0)`` in the input dtype via the Triton kernels."""
         s, sn = self._prepare(xt, v, sigma, sigma_next)
+        if xt.dtype != v.dtype:
+            # Backward stores both gradients in xt's dtype, so it would round v's silently.
+            raise TypeError(f"xt and v must share a dtype, got {xt.dtype} and {v.dtype}.")
         return _H3OdeStepFunction.apply(xt.contiguous(), v.contiguous(), s, sn)
 
     def forward_fp32(

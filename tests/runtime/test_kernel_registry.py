@@ -205,7 +205,7 @@ def test_sm90_linear_ops_do_not_prioritize_cuda_on_non_hopper(monkeypatch):
 
 
 def test_h3_ode_step_semantic_catalog_covers_the_reference():
-    """The semantic catalog must expose the PyTorch reference, not only CUDA/Triton.
+    """The semantic catalog must expose the PyTorch reference, not only Triton.
 
     Without it a semantic request that names the reference, or that targets CPU,
     fails as "not registered" even though ``OP_SPECS`` lists a ``pytorch``
@@ -214,7 +214,6 @@ def test_h3_ode_step_semantic_catalog_covers_the_reference():
     registry = KernelRegistry()
     backend_ids = {item.backend_id for item in registry.semantic.backend_descriptors("h3_ode_step")}
     assert backend_ids == {
-        "rlkernel.cuda.h3_ode_step.euler_fp32.v1",
         "rlkernel.triton.h3_ode_step.euler_fp32.v1",
         "rlkernel.pytorch.h3_ode_step.euler_fp32.v1",
     }
@@ -228,6 +227,7 @@ def test_h3_ode_step_semantic_catalog_covers_the_reference():
         reference.implementation_reference == "rl_engine.reference.flow.ode_step.NativeH3OdeStepOp"
     )
     assert registry._priority_map["cpu"]["h3_ode_step"] == [OpBackend.PYTORCH_H3_ODE_STEP]
+    assert registry._priority_map["cuda"]["h3_ode_step"] == [OpBackend.TRITON_H3_ODE_STEP]
 
     session = registry.semantic.session()
     for target, topology in (

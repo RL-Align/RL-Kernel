@@ -22,20 +22,10 @@ except Exception:  # pragma: no cover - import guard
     H3OdeStepTritonOp = None  # type: ignore[assignment]
     _HAS_TRITON = False
 
-try:  # Native CUDA candidate needs the compiled _H3_C extension *and* its symbols.
-    from rl_engine.backends.cuda.flow import ode_step as _cuda_ode_step
-    from rl_engine.backends.cuda.flow.ode_step import H3OdeStepCUDAOp
-
-    # Importing the wrapper always succeeds; only ``_extension()`` proves that the
-    # strict H3 DSO was built with this install (and that we are on CUDA, not ROCm).
-    _cuda_ode_step._extension()
-    _HAS_CUDA_OP = True
-except Exception:  # pragma: no cover - import/extension guard
-    _cuda_ode_step = None  # type: ignore[assignment]
-    H3OdeStepCUDAOp = None  # type: ignore[assignment]
-    _HAS_CUDA_OP = False
-
 _CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA/HIP device")
+_NVIDIA = pytest.mark.skipif(
+    torch.version.hip is not None, reason="equality with the reference is measured on NVIDIA only"
+)
 
 # H3 video latent has 24 channels, audio latent has 32; both are non-power-of-two.
 _VIDEO_CHANNELS = 24
@@ -284,6 +274,13 @@ def test_fail_closed_on_shape_mismatch() -> None:
         NativeH3OdeStepOp().forward_fp32(xt, torch.randn(3, xt.shape[1]), sigma, sigma_next)
 
 
+def test_fail_closed_on_device_mismatch() -> None:
+    """``xt`` and ``v`` on different devices are rejected."""
+    xt, v, sigma, sigma_next = _inputs(rows=2)
+    with pytest.raises(ValueError, match="share a device"):
+        NativeH3OdeStepOp().forward_fp32(xt, v.to("meta"), sigma, sigma_next)
+
+
 def test_fail_closed_on_unsupported_dtype() -> None:
     """float64 is outside the contract and is rejected."""
     xt, v, sigma, sigma_next = _inputs(rows=2)
@@ -303,9 +300,9 @@ def test_fail_closed_on_bad_per_row_sigma_length() -> None:
 def test_fail_closed_on_mixed_sigma_layout() -> None:
     """A scalar/per-row mix is rejected instead of being broadcast per backend.
 
-    The Triton and CUDA kernels derive one ``ROW_SIGMA`` flag from ``sigma`` and
-    apply it to both operands, so the gold path must not accept a pair the
-    candidates cannot represent (previously an out-of-bounds read on CUDA/Triton).
+    The Triton kernels derive one ``ROW_SIGMA`` flag from ``sigma`` and apply it to
+    both operands, so the gold path must not accept a pair the candidate cannot
+    represent (previously an out-of-bounds read there).
     """
     xt, v, sigma, _ = _inputs(rows=4)
     op = NativeH3OdeStepOp()
@@ -335,8 +332,8 @@ def test_non_contiguous_input() -> None:
 def test_reference_does_not_expose_schedule_gradients() -> None:
     """``sigma`` / ``sigma_next`` are scheduler scalars, not differentiable inputs.
 
-    The contract exposes gradients only for ``xt`` and ``v``, and both GPU backends
-    honour that; the reference detaches the schedule tensors so the gradient
+    The contract exposes gradients only for ``xt`` and ``v``, and the GPU backend
+    honours that; the reference detaches the schedule tensors so the gradient
     behaviour cannot depend on which backend is selected.
     """
     xt, v, sigma, sigma_next = _inputs(rows=4)
@@ -389,7 +386,7 @@ def test_gold_gradients_match_closed_form() -> None:
 
 @_CUDA
 @pytest.mark.skipif(not _HAS_TRITON, reason="Triton candidate unavailable")
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 def test_triton_matches_gold(dtype: torch.dtype) -> None:
     """The Triton candidate matches the gold path within the contract."""
     from rl_engine.contracts.numerical import load_contract, resolve_tolerance
@@ -439,21 +436,21 @@ def test_triton_batch_position_invariance_bitwise() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Native CUDA path (the strict kernel).  These assert bit-exactness, not
-# tolerance: every arithmetic step in csrc/cuda/flow/ode_step.cu goes through an
-# explicitly-rounded intrinsic, so the device result reproduces the PyTorch
-# reference op for op.  If plain nvcc FMA contraction ever creeps in, these fail.
+# These assert bit-exactness, not tolerance: each arithmetic step of the Triton
+# kernels is one rounded FP32 operation, so the device result reproduces the
+# PyTorch reference op for op.  If FMA contraction ever creeps in, these fail.
 # --------------------------------------------------------------------------- #
 
 
 @_CUDA
-@pytest.mark.skipif(not _HAS_CUDA_OP, reason="native CUDA candidate unavailable")
-def test_cuda_fp32_is_bitwise_equal_to_gold() -> None:
-    """CUDA FP32 must equal the reference bit for bit."""
+@_NVIDIA
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton candidate unavailable")
+def test_triton_fp32_is_bitwise_equal_to_gold() -> None:
+    """Triton FP32 must equal the reference bit for bit."""
     xt, v, sigma, sigma_next = _inputs(rows=64, channels=_AUDIO_CHANNELS)
     device = torch.device("cuda")
     gold_next, gold_x0 = NativeH3OdeStepOp().forward_fp32(xt, v, sigma, sigma_next)
-    cand_next, cand_x0 = H3OdeStepCUDAOp().forward_fp32(
+    cand_next, cand_x0 = H3OdeStepTritonOp().forward_fp32(
         xt.to(device), v.to(device), sigma.to(device), sigma_next.to(device)
     )
     assert torch.equal(cand_next.cpu(), gold_next), (
@@ -465,52 +462,9 @@ def test_cuda_fp32_is_bitwise_equal_to_gold() -> None:
 
 
 @_CUDA
-@pytest.mark.skipif(not _HAS_CUDA_OP, reason="native CUDA candidate unavailable")
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-def test_cuda_matches_gold_within_contract(dtype: torch.dtype) -> None:
-    """CUDA fp16/bf16 stays within the shared tolerance."""
-    from rl_engine.contracts.numerical import load_contract, resolve_tolerance
-
-    xt, v, sigma, sigma_next = _inputs(rows=16, channels=_VIDEO_CHANNELS)
-    device = torch.device("cuda")
-    gold = NativeH3OdeStepOp().forward_fp32(xt, v, sigma, sigma_next)
-    cand = H3OdeStepCUDAOp().forward(
-        xt.to(device, dtype), v.to(device, dtype), sigma.to(device), sigma_next.to(device)
-    )
-    tol = resolve_tolerance(
-        load_contract(),
-        judgment="forward_accuracy",
-        op_class="elementwise",
-        dtype=dtype,
-    )
-    for got, want in zip(cand, gold, strict=True):
-        assert torch.allclose(
-            got.float().cpu(), want, atol=tol.atol, rtol=tol.rtol
-        ), f"max_abs={float((got.float().cpu() - want).abs().max())}"
-
-
-@_CUDA
-@pytest.mark.skipif(not _HAS_CUDA_OP, reason="native CUDA candidate unavailable")
-def test_cuda_batch_position_invariance_bitwise() -> None:
-    """CUDA output is bitwise invariant to batch position."""
-    xt, v, sigma, sigma_next = _inputs(rows=8)
-    device = torch.device("cuda")
-    op = H3OdeStepCUDAOp()
-    full, _ = op.forward_fp32(xt.to(device), v.to(device), sigma.to(device), sigma_next.to(device))
-    order = [5, 0, 1, 2, 3, 4, 6, 7]
-    perm = torch.tensor(order)
-    part, _ = op.forward_fp32(
-        xt[perm].to(device),
-        v[perm].to(device),
-        sigma[perm].to(device),
-        sigma_next[perm].to(device),
-    )
-    assert torch.equal(part[0], full[5])
-
-
-@_CUDA
-@pytest.mark.skipif(not _HAS_CUDA_OP, reason="native CUDA candidate unavailable")
-def test_cuda_gradients_match_gold() -> None:
+@_NVIDIA
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton candidate unavailable")
+def test_triton_gradients_match_gold() -> None:
     """Same upstream gradients for both arms, then bitwise compare.
 
     The upstream gradients must be generated once and reused: drawing fresh
@@ -518,7 +472,7 @@ def test_cuda_gradients_match_gold() -> None:
     """
     xt, v, sigma, sigma_next = _inputs(rows=8, channels=_VIDEO_CHANNELS)
     device = torch.device("cuda")
-    # Both arms are fp32 here, so the CUDA kernel reproduces the reference exactly.
+    # Both arms are fp32 here, so the Triton kernel reproduces the reference exactly.
     g_next = torch.randn(xt.shape, device=device)
     g_x0 = torch.randn(xt.shape, device=device)
 
@@ -531,7 +485,7 @@ def test_cuda_gradients_match_gold() -> None:
         return xn.detach(), x0.detach(), x.grad, vv.grad
 
     gold = run(NativeH3OdeStepOp().forward_fp32)
-    cand = run(H3OdeStepCUDAOp().forward)
+    cand = run(H3OdeStepTritonOp().forward)
     for name, got, want in zip(("x_next", "x0", "grad_xt", "grad_v"), cand, gold, strict=True):
         assert got.shape == want.shape, name
         got_cpu, want_cpu = got.float().cpu(), want.float().cpu()
@@ -541,13 +495,13 @@ def test_cuda_gradients_match_gold() -> None:
 
 
 @_CUDA
-@pytest.mark.skipif(not _HAS_CUDA_OP, reason="native CUDA candidate unavailable")
-def test_cuda_fail_closed_on_zero_sigma() -> None:
-    """The CUDA wrapper rejects ``sigma == 0`` before dispatch."""
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton candidate unavailable")
+def test_triton_fail_closed_on_zero_sigma() -> None:
+    """The Triton wrapper rejects ``sigma == 0`` before dispatch."""
     xt, v, _, _ = _inputs(rows=4)
     device = torch.device("cuda")
     with pytest.raises(ValueError, match="sigma > 0"):
-        H3OdeStepCUDAOp().forward(
+        H3OdeStepTritonOp().forward(
             xt.to(device),
             v.to(device),
             torch.zeros(4, 1, device=device),
@@ -555,13 +509,32 @@ def test_cuda_fail_closed_on_zero_sigma() -> None:
         )
 
 
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton candidate unavailable")
+@pytest.mark.parametrize(
+    ("xt_dtype", "v_dtype"),
+    [
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.bfloat16),
+        (torch.float16, torch.bfloat16),
+    ],
+)
+def test_triton_fail_closed_on_mixed_dtypes(monkeypatch, xt_dtype, v_dtype) -> None:
+    """``forward`` rejects an ``xt`` / ``v`` pair of different dtypes before any launch."""
+    from rl_engine.backends.shared.triton.flow import ode_step
+
+    monkeypatch.setattr(ode_step, "_GPU_TYPES", ("cpu",))  # the check itself needs no GPU
+    xt, v, sigma, sigma_next = _inputs(rows=4)
+    with pytest.raises(TypeError, match="share a dtype"):
+        H3OdeStepTritonOp().forward(xt.to(xt_dtype), v.to(v_dtype), sigma, sigma_next)
+
+
 @_CUDA
-@pytest.mark.skipif(not _HAS_CUDA_OP, reason="native CUDA candidate unavailable")
-def test_cuda_accepts_scalar_and_per_row_sigma() -> None:
-    """Both matching sigma layouts are accepted by the CUDA wrapper."""
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton candidate unavailable")
+def test_triton_accepts_scalar_and_per_row_sigma() -> None:
+    """Both matching sigma layouts are accepted by the Triton wrapper."""
     xt, v, sigma, sigma_next = _inputs(rows=6)
     device = torch.device("cuda")
-    op = H3OdeStepCUDAOp()
+    op = H3OdeStepTritonOp()
     scalar = op.forward_fp32(xt.to(device), v.to(device), 1.0, 0.5)
     assert scalar[0].shape == xt.shape
     per_row = op.forward_fp32(xt.to(device), v.to(device), sigma.to(device), sigma_next.to(device))
@@ -583,100 +556,26 @@ def test_triton_fail_closed_on_mixed_sigma_layout() -> None:
 
 
 @_CUDA
-@pytest.mark.skipif(not _HAS_CUDA_OP, reason="native CUDA candidate unavailable")
-def test_cuda_fail_closed_on_mixed_sigma_layout() -> None:
-    """The CUDA wrapper rejects a mixed sigma layout."""
-    xt, v, sigma, sigma_next = _inputs(rows=4)
-    device = torch.device("cuda")
-    op = H3OdeStepCUDAOp()
-    with pytest.raises(ValueError, match="same layout"):
-        op.forward(xt.to(device), v.to(device), 1.0, sigma_next.to(device))
-    with pytest.raises(ValueError, match="same layout"):
-        op.forward(xt.to(device), v.to(device), sigma.to(device), 0.0)
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton candidate unavailable")
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+def test_triton_launches_on_the_input_device(monkeypatch) -> None:
+    """With another GPU current, the kernel still runs on the inputs' GPU."""
+    from rl_engine.backends.shared.triton.flow import ode_step
 
+    launched_on = []
 
-@_CUDA
-@pytest.mark.skipif(not _HAS_CUDA_OP, reason="native CUDA candidate unavailable")
-def test_cuda_native_symbols_fail_closed_on_mixed_sigma_layout() -> None:
-    """``_H3_C.ode_step_*`` are exported pybind symbols, so they check as well."""
-    xt, v, sigma, sigma_next = _inputs(rows=4)
-    device = torch.device("cuda")
-    ext = _cuda_ode_step._extension()
-    xt_d, v_d = xt.to(device), v.to(device)
-    per_row, per_row_next = sigma.to(device), sigma_next.to(device)
-    scalar = torch.tensor(1.0, device=device)
-    grad = torch.zeros_like(xt_d)
-    with pytest.raises(RuntimeError, match="same layout"):
-        ext.ode_step_forward(xt_d, v_d, per_row, scalar)
-    with pytest.raises(RuntimeError, match="same layout"):
-        ext.ode_step_forward(xt_d, v_d, scalar, per_row_next)
-    with pytest.raises(RuntimeError, match="same layout"):
-        ext.ode_step_backward(grad, grad, xt_d, per_row, scalar)
+    def record(*args, **kwargs):
+        """Note which device is current when Triton picks its launch device."""
+        launched_on.append(torch.cuda.current_device())
 
-
-@_CUDA
-@pytest.mark.skipif(not _HAS_CUDA_OP, reason="native CUDA candidate unavailable")
-def test_cuda_native_symbols_reject_float64_and_mixed_grad_dtype() -> None:
-    """The raw symbols keep the wrapper contract: no float64, no mixed gradients."""
-    xt, v, sigma, sigma_next = _inputs(rows=4)
-    device = torch.device("cuda")
-    ext = _cuda_ode_step._extension()
-    with pytest.raises(RuntimeError, match="float64"):
-        ext.ode_step_forward(
-            xt.double().to(device),
-            v.double().to(device),
-            sigma.to(device),
-            sigma_next.to(device),
-        )
-    xt_d = xt.to(device)
-    grad = torch.zeros_like(xt_d)
-    with pytest.raises(RuntimeError, match="dtype"):
-        ext.ode_step_backward(grad.half(), grad, xt_d, sigma.to(device), sigma_next.to(device))
-
-
-@_CUDA
-@pytest.mark.skipif(not _HAS_CUDA_OP, reason="native CUDA candidate unavailable")
-def test_cuda_native_backward_validates_xt_itself() -> None:
-    """The raw backward symbol must reject float64 and non-contiguous ``xt``.
-
-    Matching-dtype float64 gradients would pass a gradients-only dtype guard
-    (``AT_DISPATCH_FLOATING_TYPES_AND2`` matches double), and ``empty_like(xt)``
-    keeps the strides of a non-contiguous ``xt`` while the kernel writes linearly.
-    """
-    xt, v, sigma, sigma_next = _inputs(rows=4)
-    device = torch.device("cuda")
-    ext = _cuda_ode_step._extension()
-    per_row, per_row_next = sigma.to(device), sigma_next.to(device)
-
-    xt64 = xt.double().to(device)
-    grad64 = torch.zeros_like(xt64)
-    with pytest.raises(RuntimeError, match="float64"):
-        ext.ode_step_backward(grad64, grad64, xt64, per_row, per_row_next)
-
-    xt_d = xt.to(device)
-    grad = torch.zeros_like(xt_d)
-    xt_non_contiguous = xt_d.t().contiguous().t()
-    assert not xt_non_contiguous.is_contiguous()
-    with pytest.raises(RuntimeError, match="contiguous"):
-        ext.ode_step_backward(grad, grad, xt_non_contiguous, per_row, per_row_next)
-
-
-@_CUDA
-@pytest.mark.skipif(not _HAS_CUDA_OP, reason="native CUDA candidate unavailable")
-def test_cuda_native_symbols_fail_closed_on_degenerate_sigma_values() -> None:
-    """A zero sigma or an increasing step must fail closed at the raw symbol too."""
-    xt, v, sigma, sigma_next = _inputs(rows=4)
-    device = torch.device("cuda")
-    ext = _cuda_ode_step._extension()
-    xt_d, v_d = xt.to(device), v.to(device)
-    per_row, per_row_next = sigma.to(device), sigma_next.to(device)
-    # Match the per-row layout: the layout guard runs before the value guard, so a
-    # 0-dim zero here would be rejected as a mixed pair and never reach the values.
-    zero = torch.zeros_like(per_row)
-    grad = torch.zeros_like(xt_d)
-    with pytest.raises(RuntimeError, match="Euler ratio"):
-        ext.ode_step_forward(xt_d, v_d, zero, per_row_next)
-    with pytest.raises(RuntimeError, match="Euler ratio"):
-        ext.ode_step_forward(xt_d, v_d, per_row, per_row * 2.0)
-    with pytest.raises(RuntimeError, match="Euler ratio"):
-        ext.ode_step_backward(grad, grad, xt_d, zero, per_row_next)
+    kernel = ode_step._ode_step_fwd_kernel
+    monkeypatch.setattr(kernel, "pre_run_hooks", [*kernel.pre_run_hooks, record])
+    inputs = [tensor.to("cuda:1") for tensor in _inputs(rows=8)]
+    op = H3OdeStepTritonOp()
+    with torch.cuda.device(1):
+        want = op.forward(*inputs)
+    with torch.cuda.device(0):
+        got = op.forward(*inputs)
+        assert torch.cuda.current_device() == 0
+    assert launched_on == [1, 1]
+    assert all(torch.equal(a, b) for a, b in zip(got, want, strict=True))

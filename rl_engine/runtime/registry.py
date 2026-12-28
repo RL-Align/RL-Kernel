@@ -78,7 +78,6 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     # Deterministic standard-softmax attention (issue #147); not FlashAttention.
     CUDA_H3_FULL_ATTENTION = "rl_engine.backends.cuda.attention.h3_full_attention.H3FullAttentionOp"
     # Deterministic rectified-flow Euler step (RFC #420 h3_ode_step).
-    CUDA_H3_ODE_STEP = "rl_engine.backends.cuda.flow.ode_step.H3OdeStepCUDAOp"
     PYTORCH_H3_ODE_STEP = "rl_engine.reference.flow.ode_step.NativeH3OdeStepOp"
     TRITON_H3_ODE_STEP = "rl_engine.backends.shared.triton.flow.ode_step.H3OdeStepTritonOp"
     CUDA_DETERMINISTIC_ATTENTION = (
@@ -534,35 +533,6 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
         ),
         OperatorBackendDescriptor(
             semantic_op="h3_ode_step",
-            backend_id="rlkernel.cuda.h3_ode_step.euler_fp32.v1",
-            supported_targets=frozenset({"rollout", "training"}),
-            supported_devices=frozenset({"cuda"}),
-            supported_dtypes=frozenset({"float32", "float16", "bfloat16"}),
-            supported_topologies={
-                "rollout": {
-                    "world_size": (1,),
-                    "tensor_parallel_size": (1,),
-                    "context_parallel_size": (1,),
-                },
-                "training": {"world_size": (1,), "sharding": ("unsharded",)},
-            },
-            determinism_or_alignment_properties={
-                "deterministic": True,
-                "batch_invariant": True,
-                "strict_observable": True,
-                "arithmetic_profile": "h3-cuda-strict-v1",
-                "accumulator_dtype": "float32",
-                "epilogue_cast": "storage_dtype",
-                "reduction": "none",
-                "sigma_layout": "per_packed_row",
-            },
-            lifecycle=OperatorLifecycle.REQUEST,
-            implementation_class_or_factory=OpBackend.CUDA_H3_ODE_STEP.value,
-            fallback_policy=OperatorFallbackPolicy.ERROR,
-            version_or_build_fingerprint=("h3-euler-fp32-v1; binary profile checked at invocation"),
-        ),
-        OperatorBackendDescriptor(
-            semantic_op="h3_ode_step",
             backend_id="rlkernel.triton.h3_ode_step.euler_fp32.v1",
             supported_targets=frozenset({"rollout", "training"}),
             supported_devices=frozenset({"cuda", "rocm"}),
@@ -595,7 +565,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             backend_id="rlkernel.pytorch.h3_ode_step.euler_fp32.v1",
             supported_targets=frozenset({"rollout", "training"}),
             # The reference is the CPU/NPU path only: the GPU profiles keep the
-            # strict CUDA/Triton candidates and deliberately declare no reference
+            # strict Triton candidate and deliberately declare no reference
             # fallback ("no silent fallback" in the operator page), so advertising
             # CPU-only here keeps the declared capability resolvable.
             supported_devices=frozenset({"cpu"}),
@@ -1060,7 +1030,7 @@ class KernelRegistry:
                 "pack": [OpBackend.PYTORCH_PACK],
                 "packed_index_copy": [OpBackend.CUDA_PACKED_INDEX_COPY],
                 "video_patch_pack_unpack": [OpBackend.PYTORCH_VIDEO_PATCH_PACK_UNPACK],
-                "h3_ode_step": [OpBackend.CUDA_H3_ODE_STEP, OpBackend.TRITON_H3_ODE_STEP],
+                "h3_ode_step": [OpBackend.TRITON_H3_ODE_STEP],
                 "det_gemm": [OpBackend.CUDA_DET_GEMM, OpBackend.TRITON_DET_GEMM],
                 "video_input_projection_fp32": [OpBackend.TRITON_VIDEO_INPUT_PROJECTION_FP32],
                 "video_output_projection_fp32": [OpBackend.TRITON_VIDEO_OUTPUT_PROJECTION_FP32],

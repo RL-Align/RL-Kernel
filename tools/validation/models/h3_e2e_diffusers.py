@@ -314,14 +314,14 @@ def build_pipeline(checkpoint: Path, offload_margin: str = "20GB"):
 
 
 def candidate_bindings(contract: dict[str, Any]):
-    from rl_engine.backends.cuda.flow.ode_step import H3OdeStepCUDAOp
+    from rl_engine.backends.shared.triton.flow.ode_step import H3OdeStepTritonOp
     from rl_engine.reference.minimax_h3.sigma_schedule import NativeH3SigmaScheduleOp
     from rl_engine.validation.models.h3_block import CandidateOps
     from rl_engine.validation.models.h3_full_model import QueryChunkAttention
 
     ops = CandidateOps()
     ops.attention = QueryChunkAttention(ops.attention, contract["attention_query_chunk"])
-    return ops, NativeH3SigmaScheduleOp(), H3OdeStepCUDAOp()
+    return ops, NativeH3SigmaScheduleOp(), H3OdeStepTritonOp()
 
 
 def media_digest(array: np.ndarray) -> str:
