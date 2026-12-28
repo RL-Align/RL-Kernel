@@ -956,8 +956,6 @@ def limits_file(request, tmp_path):
     """A writable copy of a limits file, the committed one or one of the synthetic cases."""
     path = tmp_path / "limits.json"
     if request.param == "committed":
-        if not COMMITTED_LIMITS.exists():
-            pytest.skip(f"no {COMMITTED_LIMITS.name}, it comes with the recorded set")
         path.write_bytes(COMMITTED_LIMITS.read_bytes())
     else:
         path.write_bytes(native._json(native.build_limits(request.getfixturevalue("cases"))))
@@ -1040,6 +1038,71 @@ def test_other_edits_of_the_limits_file_are_found(limits_file, path, value):
     limits_file.write_bytes(native._json(limits))
     with pytest.raises((AssertionError, ValueError)):
         check_limits_file(limits_file)
+
+
+# Largest BF16-FP32 errors (relative L2, max/RMS) of the recorded set and their inputs. A script
+# without rl_engine computed them from the stored tensors. Only for names whose errors are the same
+# in all processes and whose tensors the files hold for all inputs.
+STORED_ERRORS = {
+    ("base", "velocity"): (
+        (0.0476812, "long-seed135301/step-00/negative"),
+        (0.984938, "recipe-seed42/step-23/positive"),
+    ),
+    ("base", "blocks.14.output.hidden_states"): (
+        (0.00394522, "recipe-seed42/step-18"),
+        (0.982955, "recipe-seed42/step-05"),
+    ),
+    ("base", "vace_blocks.7.output.control_hidden_states"): (
+        (0.00308412, "recipe-seed42/step-23"),
+        (0.337383, "recipe-seed42/step-23"),
+    ),
+    ("base", "vace_blocks.7.output.hint"): (
+        (0.00466465, "recipe-seed42/step-23"),
+        (0.0657411, "recipe-seed42/step-23"),
+    ),
+    ("adapter", "velocity"): (
+        (0.0466731, "long-seed135301/step-00/negative"),
+        (1.04527, "recipe-seed42/step-24/negative"),
+    ),
+    ("adapter", "blocks.14.output.hidden_states"): (
+        (0.00400208, "recipe-seed42/step-18"),
+        (0.938259, "recipe-seed42/step-09"),
+    ),
+    ("adapter", "vace_blocks.7.output.control_hidden_states"): (
+        (0.00315739, "recipe-seed42/step-23"),
+        (0.347067, "recipe-seed42/step-00"),
+    ),
+    ("adapter", "vace_blocks.7.output.hint"): (
+        (0.00474906, "recipe-seed42/step-23"),
+        (0.0690744, "recipe-seed42/step-18"),
+    ),
+}
+
+
+def check_stored_errors(limits):
+    for (kind, name), expected in STORED_ERRORS.items():
+        entry = limits[kind][name]
+        for i, (error, place) in enumerate(expected):
+            assert entry["at"][i] == place, f"{kind} {name}"
+            assert entry["largest"][i] == pytest.approx(error, rel=1e-5), f"{kind} {name}"
+            assert entry["limit"][i] == pytest.approx(2 * error, rel=1e-5), f"{kind} {name}"
+
+
+def test_the_committed_limits_are_twice_the_errors_of_the_stored_tensors():
+    check_stored_errors(native.load_limits(COMMITTED_LIMITS))
+
+
+@pytest.mark.parametrize("kind, name", STORED_ERRORS)
+@pytest.mark.parametrize("measure", [0, 1])
+def test_a_limit_and_its_error_edited_together_are_found(tmp_path, kind, name, measure):
+    """``load_limits`` accepts such a file, because the limit still is twice the error."""
+    limits = json.loads(COMMITTED_LIMITS.read_bytes())
+    for field in ("largest", "limit"):
+        limits[kind][name][field][measure] *= 1.01
+    path = tmp_path / "limits.json"
+    path.write_bytes(native._json(limits))
+    with pytest.raises(AssertionError, match=f"{kind} {name}"):
+        check_stored_errors(native.load_limits(path))
 
 
 def test_limits_take_the_largest_process_and_mark_invalid_ones(cases):

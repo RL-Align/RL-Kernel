@@ -1,0 +1,2672 @@
+{
+ "adapter": {
+  "blocks.14.input_grad.encoder_hidden_states": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.00803747185169257,
+    0.6754954326964987
+   ],
+   "limit": [
+    0.01607494370338514,
+    1.3509908653929974
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.input_grad.hidden_states": {
+   "at": [
+    "recipe-seed42/step-09",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.004486912617094462,
+    0.5307236524091632
+   ],
+   "limit": [
+    0.008973825234188925,
+    1.0614473048183264
+   ],
+   "spread": [
+    8.053412801061616e-07,
+    8.97357074147731e-07
+   ]
+  },
+  "blocks.14.input_grad.temb": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-05"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.005930716512289936,
+    0.3896040573591129
+   ],
+   "limit": [
+    0.011861433024579872,
+    0.7792081147182258
+   ],
+   "spread": [
+    0.0016356128458592735,
+    0.2645956562905948
+   ]
+  },
+  "blocks.14.output.hidden_states": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-09"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.004002083004807619,
+    0.9382591270165418
+   ],
+   "limit": [
+    0.008004166009615237,
+    1.8765182540330836
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_k.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.01526914309110539,
+    0.10194064474653854
+   ],
+   "limit": [
+    0.03053828618221078,
+    0.20388128949307707
+   ],
+   "spread": [
+    2.7539694201017886e-05,
+    0.01694096388042092
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_k.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.013861067462555618,
+    0.570237295359844
+   ],
+   "limit": [
+    0.027722134925111237,
+    1.140474590719688
+   ],
+   "spread": [
+    1.1320559879547665e-05,
+    1.0125315740017182e-06
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_out.0.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.006670970670593034,
+    0.048669077800506645
+   ],
+   "limit": [
+    0.013341941341186069,
+    0.09733815560101329
+   ],
+   "spread": [
+    9.65936399510356e-07,
+    0.00025036787573585323
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_out.0.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.006637569130568712,
+    0.05036522494911839
+   ],
+   "limit": [
+    0.013275138261137425,
+    0.10073044989823678
+   ],
+   "spread": [
+    2.8521633405227675e-07,
+    9.270261760591092e-07
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_q.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0166372421646502,
+    0.1999332938306427
+   ],
+   "limit": [
+    0.0332744843293004,
+    0.3998665876612854
+   ],
+   "spread": [
+    1.3237434688413013e-05,
+    2.673812583314783e-06
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_q.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.014588729383318485,
+    0.7564082360782632
+   ],
+   "limit": [
+    0.02917745876663697,
+    1.5128164721565265
+   ],
+   "spread": [
+    1.659485372838658e-05,
+    5.559304890212502e-06
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_v.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.006151753721935388,
+    0.07886527505080604
+   ],
+   "limit": [
+    0.012303507443870775,
+    0.15773055010161208
+   ],
+   "spread": [
+    1.741735584230488e-05,
+    0.01073301116023763
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_v.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.006696957390846425,
+    0.05046639526123084
+   ],
+   "limit": [
+    0.01339391478169285,
+    0.10093279052246168
+   ],
+   "spread": [
+    1.9953631192164145e-06,
+    3.082511534913124e-08
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_k.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.011254168345343337,
+    0.07800222485444172
+   ],
+   "limit": [
+    0.022508336690686675,
+    0.15600444970888344
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_k.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.012477032576348857,
+    0.34780279043209544
+   ],
+   "limit": [
+    0.024954065152697713,
+    0.6956055808641909
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_out.0.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.00854169326632473,
+    0.10123872572107412
+   ],
+   "limit": [
+    0.01708338653264946,
+    0.20247745144214824
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_out.0.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.00818846253147506,
+    0.11356372445559199
+   ],
+   "limit": [
+    0.01637692506295012,
+    0.22712744891118397
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_q.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.020520784697349675,
+    1.2045630015114297
+   ],
+   "limit": [
+    0.04104156939469935,
+    2.4091260030228594
+   ],
+   "spread": [
+    9.801637317237433e-06,
+    1.5418487597784747e-08
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_q.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.020658307873958077,
+    0.45111755423187244
+   ],
+   "limit": [
+    0.041316615747916154,
+    0.9022351084637449
+   ],
+   "spread": [
+    3.8540297246907745e-07,
+    1.2518111547343835e-12
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_v.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.009546535556062299,
+    0.09709296373441047
+   ],
+   "limit": [
+    0.019093071112124597,
+    0.19418592746882093
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_v.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.00910322163294712,
+    0.13674767829714574
+   ],
+   "limit": [
+    0.01820644326589424,
+    0.27349535659429147
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.0": {
+   "at": [
+    "long-seed135301/step-08/positive",
+    "long-seed135301/step-09/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.012394146249221069,
+    0.4154447457740614
+   ],
+   "limit": [
+    0.024788292498442138,
+    0.8308894915481227
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.1": {
+   "at": [
+    "long-seed135301/step-02/negative",
+    "long-seed135301/step-09/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.013108100787343193,
+    0.8076917085209927
+   ],
+   "limit": [
+    0.026216201574686387,
+    1.6153834170419854
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.10": {
+   "at": [
+    "long-seed135301/step-07/negative",
+    "noref-seed42/step-00/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.03900587450132067,
+    0.8470754015860444
+   ],
+   "limit": [
+    0.07801174900264134,
+    1.6941508031720889
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.11": {
+   "at": [
+    "long-seed135301/step-07/negative",
+    "noref-seed42/step-00/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.044878676462241966,
+    0.5618329584159412
+   ],
+   "limit": [
+    0.08975735292448393,
+    1.1236659168318823
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.12": {
+   "at": [
+    "long-seed135301/step-01/negative",
+    "long-seed135301/step-01/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.037966531070272314,
+    0.7210554721238717
+   ],
+   "limit": [
+    0.07593306214054463,
+    1.4421109442477433
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.13": {
+   "at": [
+    "long-seed135301/step-01/positive",
+    "long-seed135301/step-02/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.030318397996081183,
+    0.3384377984291916
+   ],
+   "limit": [
+    0.060636795992162366,
+    0.6768755968583832
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.14": {
+   "at": [
+    "long-seed135301/step-01/negative",
+    "long-seed135301/step-00/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.04578033027289523,
+    1.3406803172234794
+   ],
+   "limit": [
+    0.09156066054579046,
+    2.6813606344469587
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.2": {
+   "at": [
+    "long-seed135301/step-07/positive",
+    "long-seed135301/step-09/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.01415121921949113,
+    0.31505166735944673
+   ],
+   "limit": [
+    0.02830243843898226,
+    0.6301033347188935
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.3": {
+   "at": [
+    "long-seed135301/step-07/negative",
+    "noref-seed42/step-00/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.015911538675209707,
+    0.6895880067569572
+   ],
+   "limit": [
+    0.031823077350419414,
+    1.3791760135139144
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.4": {
+   "at": [
+    "long-seed135301/step-07/positive",
+    "noref-seed42/step-00/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.026685063466122073,
+    0.6668826055180077
+   ],
+   "limit": [
+    0.05337012693224415,
+    1.3337652110360154
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.5": {
+   "at": [
+    "long-seed135301/step-07/positive",
+    "noref-seed42/step-00/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.0296189838712293,
+    0.5521227697173867
+   ],
+   "limit": [
+    0.0592379677424586,
+    1.1042455394347734
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.6": {
+   "at": [
+    "long-seed135301/step-07/negative",
+    "noref-seed42/step-00/negative"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.04405131656592899,
+    0.6271860757634249
+   ],
+   "limit": [
+    0.08810263313185798,
+    1.2543721515268498
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.7": {
+   "at": [
+    "long-seed135301/step-07/negative",
+    "noref-seed42/step-00/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.04921680604341332,
+    1.1135181007722674
+   ],
+   "limit": [
+    0.09843361208682665,
+    2.227036201544535
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.8": {
+   "at": [
+    "long-seed135301/step-07/positive",
+    "noref-seed42/step-00/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.04567016271713204,
+    0.9594249094701319
+   ],
+   "limit": [
+    0.09134032543426408,
+    1.9188498189402639
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.9": {
+   "at": [
+    "long-seed135301/step-07/negative",
+    "noref-seed42/step-00/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.04020620374123696,
+    0.8687002525664697
+   ],
+   "limit": [
+    0.08041240748247391,
+    1.7374005051329393
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.input_grad.control_hidden_states": {
+   "at": [
+    "recipe-seed42/step-00",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.005489962201031568,
+    0.27673317937909475
+   ],
+   "limit": [
+    0.010979924402063137,
+    0.5534663587581895
+   ],
+   "spread": [
+    7.018947013040164e-07,
+    6.046339102727671e-07
+   ]
+  },
+  "vace_blocks.7.input_grad.encoder_hidden_states": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0071358268674185125,
+    0.6586840140008954
+   ],
+   "limit": [
+    0.014271653734837025,
+    1.3173680280017908
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.input_grad.temb": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0047610913188284075,
+    0.1987836145207505
+   ],
+   "limit": [
+    0.009522182637656815,
+    0.397567229041501
+   ],
+   "spread": [
+    4.142011515118234e-06,
+    3.4923141545711855e-06
+   ]
+  },
+  "vace_blocks.7.output.control_hidden_states": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-00"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.00315738897400722,
+    0.34706730749834813
+   ],
+   "limit": [
+    0.00631477794801444,
+    0.6941346149966963
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.output.hint": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.004749061291791489,
+    0.06907444014513278
+   ],
+   "limit": [
+    0.009498122583582978,
+    0.13814888029026556
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_k.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.010665478392360896,
+    0.07277847815649534
+   ],
+   "limit": [
+    0.021330956784721793,
+    0.14555695631299068
+   ],
+   "spread": [
+    6.984166806428549e-05,
+    0.0017558050730462835
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_k.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.010084853837327705,
+    0.18462832954794217
+   ],
+   "limit": [
+    0.02016970767465541,
+    0.36925665909588434
+   ],
+   "spread": [
+    1.3343647961275643e-05,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_out.0.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0054168889911278585,
+    0.04140199514660919
+   ],
+   "limit": [
+    0.010833777982255717,
+    0.08280399029321837
+   ],
+   "spread": [
+    1.1193306261004024e-05,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_out.0.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.00451088478631758,
+    0.041490621036766526
+   ],
+   "limit": [
+    0.00902176957263516,
+    0.08298124207353305
+   ],
+   "spread": [
+    1.5002003582367113e-06,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_q.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-09"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.01258972019871934,
+    0.10730408663613063
+   ],
+   "limit": [
+    0.02517944039743868,
+    0.21460817327226125
+   ],
+   "spread": [
+    2.2122242030218203e-05,
+    0.005293213650468226
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_q.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.012466051684894551,
+    0.24736367956766928
+   ],
+   "limit": [
+    0.024932103369789103,
+    0.49472735913533855
+   ],
+   "spread": [
+    1.1253536801822742e-05,
+    0.000223413793918964
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_v.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.005242199387451737,
+    0.07783640006277054
+   ],
+   "limit": [
+    0.010484398774903474,
+    0.15567280012554108
+   ],
+   "spread": [
+    1.7242185077881618e-05,
+    0.004522920444126541
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_v.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.004770579970450808,
+    0.036295087467228294
+   ],
+   "limit": [
+    0.009541159940901616,
+    0.07259017493445659
+   ],
+   "spread": [
+    5.440910961303572e-06,
+    0.00029632902382933923
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_k.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.008694358208890854,
+    0.07398838622558004
+   ],
+   "limit": [
+    0.017388716417781707,
+    0.1479767724511601
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_k.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-05"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.00812323855205967,
+    0.14777474424057677
+   ],
+   "limit": [
+    0.01624647710411934,
+    0.29554948848115353
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_out.0.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-05",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.007568221898097511,
+    0.10416589809164173
+   ],
+   "limit": [
+    0.015136443796195023,
+    0.20833179618328346
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_out.0.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-05",
+    "recipe-seed42/step-05"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.007282541235154025,
+    0.15083863020732366
+   ],
+   "limit": [
+    0.01456508247030805,
+    0.3016772604146473
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_q.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.009372584755858155,
+    0.5764342057801561
+   ],
+   "limit": [
+    0.01874516951171631,
+    1.1528684115603123
+   ],
+   "spread": [
+    1.2567266311741543e-05,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_q.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.010005008619129927,
+    0.22132821887086712
+   ],
+   "limit": [
+    0.020010017238259854,
+    0.44265643774173424
+   ],
+   "spread": [
+    9.178473826983169e-07,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_v.lora_A.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.008601048766397846,
+    0.0689065261909058
+   ],
+   "limit": [
+    0.017202097532795693,
+    0.1378130523818116
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_v.lora_B.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0075770760481506765,
+    0.15766511010131054
+   ],
+   "limit": [
+    0.015154152096301353,
+    0.3153302202026211
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "velocity": {
+   "at": [
+    "long-seed135301/step-00/negative",
+    "recipe-seed42/step-24/negative"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.046673076538697865,
+    1.0452734846390692
+   ],
+   "limit": [
+    0.09334615307739573,
+    2.0905469692781384
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  }
+ },
+ "adapter_sha256": "d0907f28082881f3ed150ed1e04ee72318cafc6cfb8c62e1042d5e8aa15303cd",
+ "base": {
+  "blocks.14.input_grad.encoder_hidden_states": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.008616289762978225,
+    0.5857002620636653
+   ],
+   "limit": [
+    0.01723257952595645,
+    1.1714005241273306
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.input_grad.hidden_states": {
+   "at": [
+    "recipe-seed42/step-09",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.004189291860767169,
+    0.5458934604096244
+   ],
+   "limit": [
+    0.008378583721534338,
+    1.0917869208192488
+   ],
+   "spread": [
+    2.7260105451773486e-07,
+    8.429614764660087e-06
+   ]
+  },
+  "blocks.14.input_grad.temb": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.006145323786232417,
+    0.3064563237607015
+   ],
+   "limit": [
+    0.012290647572464834,
+    0.612912647521403
+   ],
+   "spread": [
+    0.00017298929440297088,
+    0.056811131417402905
+   ]
+  },
+  "blocks.14.output.hidden_states": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-05"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.003945217305226835,
+    0.9829548897179069
+   ],
+   "limit": [
+    0.00789043461045367,
+    1.9659097794358138
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn1.norm_k.weight": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.009946604240925049,
+    0.17349817086672076
+   ],
+   "limit": [
+    0.019893208481850097,
+    0.3469963417334415
+   ],
+   "spread": [
+    0.0001832844297348004,
+    1.352141085014802e-06
+   ]
+  },
+  "blocks.14.weight_grad.attn1.norm_q.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.01112311225335256,
+    0.27892381161804525
+   ],
+   "limit": [
+    0.02224622450670512,
+    0.5578476232360905
+   ],
+   "spread": [
+    8.62143013835772e-05,
+    4.737618781114339e-06
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_k.bias": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.01382754243846279,
+    0.18200211726546361
+   ],
+   "limit": [
+    0.02765508487692558,
+    0.36400423453092723
+   ],
+   "spread": [
+    7.089070131896351e-05,
+    0.0042312260640025995
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_k.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.011769593009947541,
+    0.5377932145469592
+   ],
+   "limit": [
+    0.023539186019895082,
+    1.0755864290939183
+   ],
+   "spread": [
+    2.2968564278788572e-06,
+    0.0013237707695546441
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_out.0.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0044569462623751605,
+    0.022811791121320254
+   ],
+   "limit": [
+    0.008913892524750321,
+    0.04562358224264051
+   ],
+   "spread": [
+    2.001751204763931e-07,
+    2.6664098012885162e-11
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_out.0.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.006146733736441311,
+    0.11487686528181248
+   ],
+   "limit": [
+    0.012293467472882623,
+    0.22975373056362497
+   ],
+   "spread": [
+    9.215170757373436e-08,
+    7.11979086798209e-12
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_q.bias": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.007815934199887492,
+    0.1079263376645745
+   ],
+   "limit": [
+    0.015631868399774984,
+    0.215852675329149
+   ],
+   "spread": [
+    2.0852342422445456e-05,
+    1.3113694038030532e-06
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_q.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.012020809295589517,
+    1.0653365387409848
+   ],
+   "limit": [
+    0.024041618591179034,
+    2.1306730774819695
+   ],
+   "spread": [
+    2.9091021937592554e-06,
+    6.840441453492829e-06
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_v.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0048328966068062204,
+    0.017718423490213433
+   ],
+   "limit": [
+    0.009665793213612441,
+    0.035436846980426866
+   ],
+   "spread": [
+    1.0960042029342643e-05,
+    2.2733576444770864e-07
+   ]
+  },
+  "blocks.14.weight_grad.attn1.to_v.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.00630296244641201,
+    0.10723278147956429
+   ],
+   "limit": [
+    0.01260592489282402,
+    0.21446556295912858
+   ],
+   "spread": [
+    5.051936777219004e-07,
+    6.879460779374291e-07
+   ]
+  },
+  "blocks.14.weight_grad.attn2.norm_k.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.011842085357307325,
+    0.1654368515976857
+   ],
+   "limit": [
+    0.02368417071461465,
+    0.3308737031953714
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn2.norm_q.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.011137268843973293,
+    0.123988309752003
+   ],
+   "limit": [
+    0.022274537687946586,
+    0.247976619504006
+   ],
+   "spread": [
+    1.7357380177260295e-09,
+    7.944656044145404e-11
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_k.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.011247905299782588,
+    0.09060794819613055
+   ],
+   "limit": [
+    0.022495810599565177,
+    0.1812158963922611
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_k.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-05"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.009995909794982211,
+    0.2701706818795049
+   ],
+   "limit": [
+    0.019991819589964422,
+    0.5403413637590098
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_out.0.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.002776820663926878,
+    0.028242306588633102
+   ],
+   "limit": [
+    0.005553641327853756,
+    0.056484613177266205
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_out.0.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.006836034037263965,
+    0.9198141576833508
+   ],
+   "limit": [
+    0.01367206807452793,
+    1.8396283153667017
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_q.bias": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.011622110598622804,
+    0.07441811225171974
+   ],
+   "limit": [
+    0.023244221197245608,
+    0.14883622450343947
+   ],
+   "spread": [
+    5.725598601919596e-08,
+    6.695079907137469e-11
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_q.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.010190815791790073,
+    1.8075475754796282
+   ],
+   "limit": [
+    0.020381631583580147,
+    3.6150951509592564
+   ],
+   "spread": [
+    1.1247201494972436e-07,
+    9.909555544806992e-06
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_v.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.004847591556201236,
+    0.02289921872546761
+   ],
+   "limit": [
+    0.009695183112402472,
+    0.04579843745093522
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.attn2.to_v.weight": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.007220866291532446,
+    0.17871767849648434
+   ],
+   "limit": [
+    0.014441732583064892,
+    0.3574353569929687
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.ffn.net.0.proj.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0032257033223619127,
+    0.028651309090511348
+   ],
+   "limit": [
+    0.006451406644723825,
+    0.057302618181022696
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.ffn.net.0.proj.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.005647326985007575,
+    0.8590542320586855
+   ],
+   "limit": [
+    0.01129465397001515,
+    1.718108464117371
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.ffn.net.2.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-05"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0019028097679919976,
+    0.013372248960449822
+   ],
+   "limit": [
+    0.003805619535983995,
+    0.026744497920899644
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.ffn.net.2.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-00"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.00503615065865725,
+    0.18778708165476113
+   ],
+   "limit": [
+    0.0100723013173145,
+    0.37557416330952226
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "blocks.14.weight_grad.norm2.bias": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.01312113590051217,
+    0.07957143172681788
+   ],
+   "limit": [
+    0.02624227180102434,
+    0.15914286345363576
+   ],
+   "spread": [
+    4.7815078372584995e-06,
+    3.613398992796668e-07
+   ]
+  },
+  "blocks.14.weight_grad.norm2.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.027518723104558683,
+    1.024266675932441
+   ],
+   "limit": [
+    0.055037446209117366,
+    2.048533351864882
+   ],
+   "spread": [
+    2.3349095491188507e-06,
+    2.6225741157626103e-06
+   ]
+  },
+  "blocks.14.weight_grad.scale_shift_table": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.006145323786232417,
+    0.3064563237607015
+   ],
+   "limit": [
+    0.012290647572464834,
+    0.612912647521403
+   ],
+   "spread": [
+    0.00017298929440297088,
+    0.056811131417402905
+   ]
+  },
+  "hint.0": {
+   "at": [
+    "long-seed135301/step-02/negative",
+    "long-seed135301/step-09/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.012274307808903179,
+    0.37529046284354334
+   ],
+   "limit": [
+    0.024548615617806357,
+    0.7505809256870867
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.1": {
+   "at": [
+    "long-seed135301/step-02/negative",
+    "long-seed135301/step-09/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.013046471886938603,
+    0.7878903649014034
+   ],
+   "limit": [
+    0.026092943773877206,
+    1.5757807298028068
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.10": {
+   "at": [
+    "long-seed135301/step-07/negative",
+    "noref-seed42/step-00/negative"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.03906473413936493,
+    0.8302492952583724
+   ],
+   "limit": [
+    0.07812946827872987,
+    1.6604985905167449
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.11": {
+   "at": [
+    "long-seed135301/step-07/negative",
+    "noref-seed42/step-00/negative"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.04404030909953661,
+    0.677708252166464
+   ],
+   "limit": [
+    0.08808061819907322,
+    1.355416504332928
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.12": {
+   "at": [
+    "long-seed135301/step-01/positive",
+    "noref-seed42/step-00/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.03707701389319152,
+    0.8116453496464267
+   ],
+   "limit": [
+    0.07415402778638304,
+    1.6232906992928533
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.13": {
+   "at": [
+    "long-seed135301/step-01/positive",
+    "long-seed135301/step-02/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.02851249692399971,
+    0.3503866018564526
+   ],
+   "limit": [
+    0.05702499384799942,
+    0.7007732037129052
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.14": {
+   "at": [
+    "long-seed135301/step-01/negative",
+    "long-seed135301/step-00/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.0417436375350899,
+    1.3677790851533906
+   ],
+   "limit": [
+    0.0834872750701798,
+    2.7355581703067813
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.2": {
+   "at": [
+    "long-seed135301/step-07/positive",
+    "long-seed135301/step-09/negative"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.014145652987647922,
+    0.28909424610213064
+   ],
+   "limit": [
+    0.028291305975295843,
+    0.5781884922042613
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.3": {
+   "at": [
+    "long-seed135301/step-01/positive",
+    "noref-seed42/step-00/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.015922395350383443,
+    0.6824869635952627
+   ],
+   "limit": [
+    0.03184479070076689,
+    1.3649739271905255
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.4": {
+   "at": [
+    "long-seed135301/step-07/positive",
+    "noref-seed42/step-00/negative"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.026719371971860764,
+    0.6622220710506538
+   ],
+   "limit": [
+    0.05343874394372153,
+    1.3244441421013076
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.5": {
+   "at": [
+    "long-seed135301/step-07/positive",
+    "noref-seed42/step-00/negative"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.02922039895681375,
+    0.7268863869060039
+   ],
+   "limit": [
+    0.0584407979136275,
+    1.4537727738120079
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.6": {
+   "at": [
+    "long-seed135301/step-07/negative",
+    "noref-seed42/step-00/negative"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.044408441058222795,
+    0.5608032611381378
+   ],
+   "limit": [
+    0.08881688211644559,
+    1.1216065222762757
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.7": {
+   "at": [
+    "long-seed135301/step-07/negative",
+    "noref-seed42/step-00/negative"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.0482346168251293,
+    1.2943244862741428
+   ],
+   "limit": [
+    0.0964692336502586,
+    2.5886489725482855
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.8": {
+   "at": [
+    "long-seed135301/step-07/positive",
+    "noref-seed42/step-00/negative"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.04479029600318185,
+    1.2426021109875864
+   ],
+   "limit": [
+    0.0895805920063637,
+    2.485204221975173
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "hint.9": {
+   "at": [
+    "long-seed135301/step-07/negative",
+    "noref-seed42/step-00/negative"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.04018992878796686,
+    0.9111111251520964
+   ],
+   "limit": [
+    0.08037985757593372,
+    1.8222222503041927
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.input_grad.control_hidden_states": {
+   "at": [
+    "recipe-seed42/step-00",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.005235576068659461,
+    0.31538907681567574
+   ],
+   "limit": [
+    0.010471152137318923,
+    0.6307781536313515
+   ],
+   "spread": [
+    4.0795680935831746e-07,
+    4.483025062285151e-11
+   ]
+  },
+  "vace_blocks.7.input_grad.encoder_hidden_states": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.006136159421192877,
+    0.5018522421254616
+   ],
+   "limit": [
+    0.012272318842385754,
+    1.0037044842509233
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.input_grad.temb": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.005965593405817633,
+    0.4031596384365454
+   ],
+   "limit": [
+    0.011931186811635266,
+    0.8063192768730908
+   ],
+   "spread": [
+    1.2563136470503892e-05,
+    1.1761096263551707e-08
+   ]
+  },
+  "vace_blocks.7.output.control_hidden_states": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0030841231480084764,
+    0.3373829449182977
+   ],
+   "limit": [
+    0.006168246296016953,
+    0.6747658898365954
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.output.hint": {
+   "at": [
+    "recipe-seed42/step-23",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0046646525291418614,
+    0.0657410518827913
+   ],
+   "limit": [
+    0.009329305058283723,
+    0.1314821037655826
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.norm_k.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.021288888853190992,
+    0.4027217798503808
+   ],
+   "limit": [
+    0.042577777706381985,
+    0.8054435597007616
+   ],
+   "spread": [
+    0.00018359285737640924,
+    1.8403890838403214e-05
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.norm_q.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.021275096685176555,
+    0.34062635130207647
+   ],
+   "limit": [
+    0.04255019337035311,
+    0.6812527026041529
+   ],
+   "spread": [
+    0.00016090536206895927,
+    0.00979453908141914
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_k.bias": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.02125110867238808,
+    0.20203792767739492
+   ],
+   "limit": [
+    0.04250221734477616,
+    0.40407585535478985
+   ],
+   "spread": [
+    6.683606850218723e-05,
+    0.0027848668721383515
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_k.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.009004561728987713,
+    0.35655505093627626
+   ],
+   "limit": [
+    0.018009123457975427,
+    0.7131101018725525
+   ],
+   "spread": [
+    1.8952377242236612e-05,
+    1.2945609096703947e-05
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_out.0.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.004261880936718384,
+    0.019912174406171688
+   ],
+   "limit": [
+    0.008523761873436769,
+    0.039824348812343376
+   ],
+   "spread": [
+    3.2118668069776833e-06,
+    4.604144843156632e-11
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_out.0.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0044039424474644285,
+    0.06905483467153296
+   ],
+   "limit": [
+    0.008807884894928857,
+    0.13810966934306593
+   ],
+   "spread": [
+    3.2757038624826873e-07,
+    3.570774939343213e-07
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_q.bias": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.014508446997734221,
+    0.1466337417611192
+   ],
+   "limit": [
+    0.029016893995468442,
+    0.2932674835222384
+   ],
+   "spread": [
+    4.0296706242655064e-05,
+    0.0024224872042681728
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_q.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.012331920623983314,
+    0.7426871162319507
+   ],
+   "limit": [
+    0.02466384124796663,
+    1.4853742324639014
+   ],
+   "spread": [
+    1.3751460860415149e-05,
+    1.7320711608315165e-05
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_v.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.004434072540104767,
+    0.01583537191280491
+   ],
+   "limit": [
+    0.008868145080209534,
+    0.03167074382560982
+   ],
+   "spread": [
+    1.672508806408032e-05,
+    3.8023128078566726e-07
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn1.to_v.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.004728977116139913,
+    0.10855994235089547
+   ],
+   "limit": [
+    0.009457954232279827,
+    0.21711988470179094
+   ],
+   "spread": [
+    7.318178495072103e-07,
+    1.4452673269965688e-06
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.norm_k.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-05"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0128423888385745,
+    0.14225579251235762
+   ],
+   "limit": [
+    0.025684777677149,
+    0.28451158502471524
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.norm_q.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.012747645030678718,
+    0.1408667453866222
+   ],
+   "limit": [
+    0.025495290061357437,
+    0.2817334907732444
+   ],
+   "spread": [
+    3.621645082267644e-08,
+    1.4067633169467797e-10
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_k.bias": {
+   "at": [
+    "recipe-seed42/step-05",
+    "recipe-seed42/step-05"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.009796914831705765,
+    0.07916077274771673
+   ],
+   "limit": [
+    0.01959382966341153,
+    0.15832154549543345
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_k.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.006849074942851336,
+    0.20730567227509533
+   ],
+   "limit": [
+    0.013698149885702672,
+    0.41461134455019066
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_out.0.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-09"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0035009716393034672,
+    0.021267578601513546
+   ],
+   "limit": [
+    0.0070019432786069345,
+    0.04253515720302709
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_out.0.weight": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-05"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.005991383818622267,
+    0.5225666558983548
+   ],
+   "limit": [
+    0.011982767637244533,
+    1.0451333117967097
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_q.bias": {
+   "at": [
+    "recipe-seed42/step-05",
+    "recipe-seed42/step-05"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.012195348347260118,
+    0.13316693343917216
+   ],
+   "limit": [
+    0.024390696694520236,
+    0.2663338668783443
+   ],
+   "spread": [
+    1.3017920312378972e-07,
+    5.189244143832816e-07
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_q.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.012397661374688873,
+    3.0694743177761117
+   ],
+   "limit": [
+    0.024795322749377745,
+    6.138948635552223
+   ],
+   "spread": [
+    7.277813065280012e-07,
+    2.8172593147246516e-09
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_v.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-14"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.004855660151840081,
+    0.023857713026208992
+   ],
+   "limit": [
+    0.009711320303680162,
+    0.047715426052417985
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.attn2.to_v.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.006262794600663172,
+    0.1920230463933213
+   ],
+   "limit": [
+    0.012525589201326345,
+    0.3840460927866426
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.ffn.net.0.proj.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0030495941998979086,
+    0.01921264551847661
+   ],
+   "limit": [
+    0.006099188399795817,
+    0.03842529103695322
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.ffn.net.0.proj.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.004185461020333146,
+    0.4233057582543291
+   ],
+   "limit": [
+    0.008370922040666293,
+    0.8466115165086582
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.ffn.net.2.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-09"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0024379565634064676,
+    0.01745431834461917
+   ],
+   "limit": [
+    0.004875913126812935,
+    0.03490863668923834
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.ffn.net.2.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.004056606798333478,
+    0.16988416090431893
+   ],
+   "limit": [
+    0.008113213596666956,
+    0.33976832180863786
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.norm2.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-05"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.014324133107623175,
+    0.08994101650445012
+   ],
+   "limit": [
+    0.02864826621524635,
+    0.17988203300890024
+   ],
+   "spread": [
+    6.950230740364674e-06,
+    4.5110011450549825e-07
+   ]
+  },
+  "vace_blocks.7.weight_grad.norm2.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.01197636023727508,
+    0.2548848372853203
+   ],
+   "limit": [
+    0.02395272047455016,
+    0.5097696745706406
+   ],
+   "spread": [
+    7.320814375103707e-06,
+    4.982412364740174e-06
+   ]
+  },
+  "vace_blocks.7.weight_grad.proj_out.bias": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-23"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0017797315466476981,
+    0.02160986999451751
+   ],
+   "limit": [
+    0.0035594630932953963,
+    0.04321973998903502
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.proj_out.weight": {
+   "at": [
+    "recipe-seed42/step-18",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.0036145858931746957,
+    1.1967106224397654
+   ],
+   "limit": [
+    0.007229171786349391,
+    2.393421244879531
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  },
+  "vace_blocks.7.weight_grad.scale_shift_table": {
+   "at": [
+    "recipe-seed42/step-14",
+    "recipe-seed42/step-18"
+   ],
+   "inputs": 6,
+   "largest": [
+    0.005965593405817633,
+    0.4031596384365454
+   ],
+   "limit": [
+    0.011931186811635266,
+    0.8063192768730908
+   ],
+   "spread": [
+    1.2563136470503892e-05,
+    1.1761096263551707e-08
+   ]
+  },
+  "velocity": {
+   "at": [
+    "long-seed135301/step-00/negative",
+    "recipe-seed42/step-23/positive"
+   ],
+   "inputs": 72,
+   "largest": [
+    0.047681162553404405,
+    0.9849380124948269
+   ],
+   "limit": [
+    0.09536232510680881,
+    1.9698760249896539
+   ],
+   "spread": [
+    0.0,
+    0.0
+   ]
+  }
+ },
+ "cases": {
+  "long-seed135301": {
+   "condition_sha256": "ea98cc6500fa128e9a0fce029519237317be6890b829b0316705688388b8fdc4",
+   "metrics_sha256": "ac7a4e23333eb574321ef3fd113d59ebbfe0d6daad9c441c91ced6adf5b8df84",
+   "processes": 4
+  },
+  "noref-seed42": {
+   "condition_sha256": "09f0b37594a4bc8e0787e614e5d1344aec7f5fd2bca86ba44adcfd71db77f81e",
+   "metrics_sha256": "26dd03ec9150035b93f4bb105c8f06540ae8ef027c64555e751c7885849890d3",
+   "processes": 4
+  },
+  "recipe-seed42": {
+   "condition_sha256": "a271836dd6c59dfb36d920153d493c5b4bf19965ba3dc0a269246e5b7df844dd",
+   "metrics_sha256": "eebeeba63605a855e9544868a1f6b8fa6abed1e2ae96c753b4ee1fa47f6c97a4",
+   "processes": 4
+  }
+ },
+ "checkpoint_id": "wan2.1-vace-1.3b",
+ "identity": {
+  "cuda": "13.0",
+  "driver": "580.105.08",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "revisions": {},
+  "sm": [
+   12,
+   0
+  ],
+  "versions": {
+   "accelerate": "1.16.0",
+   "diffusers": "0.43.0",
+   "peft": "0.22.0",
+   "torch": "2.14.0",
+   "transformers": "5.18.0"
+  }
+ },
+ "kernels": {
+  "bf16/backward": "flash",
+  "bf16/forward": "flash",
+  "fp32/backward": "efficient",
+  "fp32/forward": "efficient"
+ },
+ "schema": "wan-vace-native-limits.v1",
+ "weights_sha256": "71e98b3f1f407499f546104a47faf2fcfeb1a5115f47f7ca300786a625190677"
+}
