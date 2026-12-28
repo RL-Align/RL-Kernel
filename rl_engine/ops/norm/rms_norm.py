@@ -19,7 +19,7 @@ def rms_norm(x: Tensor, scale: Tensor, shift: Tensor | float = 0.0, eps: float =
     32. It runs in FP32 and rounds once to the dtype of ``x``. ``scale`` and ``shift`` are FP32. If
     they are a broadcast, PyTorch adds their gradients."""
     x_float = x.float()
-    # Groups of 32 and then their sums, because the error of one long FP32 sum exceeds the limits.
+    # Groups of 32 and then their sums. The error of one long FP32 sum can exceed the limits.
     squares = x_float.square().unflatten(-1, (-1, 32))
     ones, group_ones = x_float.new_ones(1, squares.shape[-2]), x_float.new_ones(1, 32)
     variance = fp32_linear(fp32_linear(squares, group_ones)[..., 0], ones) / x.shape[-1]
