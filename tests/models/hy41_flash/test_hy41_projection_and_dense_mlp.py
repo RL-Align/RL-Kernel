@@ -83,6 +83,21 @@ def test_ragged_tile_invariance_fp32_and_bf16(tokens: int) -> None:
     assert torch.equal(y_fp32.detach()[:1], ys_fp32)
 
 
+def test_full_batch_dense_gate_proj_bitwise_determinism() -> None:
+    g = torch.Generator(device="cuda").manual_seed(1024)
+    tokens = 1024
+    x = (torch.randn(tokens, 3072, generator=g, device="cuda") * 0.05).bfloat16()
+    w = (torch.randn(13824, 3072, generator=g, device="cuda") * 0.05).bfloat16()
+    perm = torch.randperm(tokens, generator=g, device="cuda")
+    inv_perm = torch.argsort(perm)
+
+    y_full = hy41_strict_linear(x, w)
+    y_one = hy41_strict_linear(x[:1], w)
+    y_perm = hy41_strict_linear(x[perm], w)
+    assert torch.equal(y_full[:1], y_one)
+    assert torch.equal(y_full, y_perm[inv_perm])
+
+
 @pytest.mark.parametrize("mlp_cls", [HYV4FlashDenseMLP, HYV4FlashSharedExpertMLP])
 def test_dense_and_shared_expert_mlp_end_to_end(mlp_cls) -> None:
     g = torch.Generator(device="cuda").manual_seed(818)

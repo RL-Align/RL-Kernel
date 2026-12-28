@@ -28,10 +28,11 @@ import torch.nn as nn
 from torch import Tensor
 
 from rl_engine.backends.shared.triton.activation.swiglu import TritonSwiGLUOp
-from rl_engine.backends.shared.triton.gemm.det_gemm import (
+from rl_engine.backends.shared.triton.hy41_flash.det_gemm import (
     _TRITON_AVAILABLE,
-    _triton_gemm_fp32,
-    _triton_tree_gemm,
+    BF16_KERNEL_ID,
+    FP32_KERNEL_ID,
+    hy41_det_gemm_triton,
 )
 from rl_engine.ops.autograd.backward_runtime import record_backward
 
@@ -86,9 +87,7 @@ HY41_PROJECTION_SPECS: tuple[ProjectionSpec, ...] = (
 
 
 def _strict_gemm(a: Tensor, b: Tensor) -> Tensor:
-    if a.dtype == torch.bfloat16:
-        return _triton_tree_gemm(a, b)
-    return _triton_gemm_fp32(a, b)
+    return hy41_det_gemm_triton(a, b)
 
 
 def _validate_strict_args(
@@ -154,7 +153,7 @@ class _Hy41StrictLinearFn(torch.autograd.Function):
     ) -> Tensor:
         x_2d = x.reshape(-1, x.shape[-1]).contiguous()
         w_c = weight.contiguous()
-        out_2d = _strict_gemm(x_2d, w_c.t().contiguous())
+        out_2d = _strict_gemm(x_2d, w_c.t())
         if logical_row_ids is not None:
             ctx.save_for_backward(x_2d, w_c, logical_row_ids.contiguous())
             ctx.has_row_ids = True
@@ -188,16 +187,19 @@ class _Hy41StrictLinearFn(torch.autograd.Function):
                 order = torch.argsort(row_ids, stable=True)
                 x_ord = x_2d.index_select(0, order).contiguous()
                 dy_ord = dy_2d.index_select(0, order).contiguous()
-                dw = _strict_gemm(dy_ord.t().contiguous(), x_ord)
+                dw = _strict_gemm(dy_ord.t(), x_ord)
             else:
-                dw = _strict_gemm(dy_2d.t().contiguous(), x_2d)
+                dw = _strict_gemm(dy_2d.t(), x_2d)
 
-        impl = (
-            "triton_det_gemm_tree_bf16" if x_2d.dtype == torch.bfloat16 else "triton_det_gemm_fp32"
-        )
+        if x_2d.dtype == torch.bfloat16:
+            kernel_id = BF16_KERNEL_ID
+            impl = "triton_hy41_bf16_tc_fp32_accum"
+        else:
+            kernel_id = FP32_KERNEL_ID
+            impl = "triton_hy41_fp32_ieee_det_gemm"
         record_backward(
             "hy41_strict_linear",
-            kernel_id="rl_engine.backends.shared.triton.gemm.det_gemm._triton_gemm",
+            kernel_id=kernel_id,
             impl=impl,
             family="triton",
         )
