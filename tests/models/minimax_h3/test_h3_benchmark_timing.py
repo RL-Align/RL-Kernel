@@ -90,26 +90,30 @@ def test_setup_is_outside_backward_events_and_memory_baseline(cuda_clock):
 @pytest.mark.parametrize("keys", [("candidate", "provider"), h3_report.TIMED_KEYS])
 def test_measure_interleaves_and_records_both_orders(cuda_clock, keys):
     calls = []
+    extra_ms = (100, 0, 8, 1, 3, 0)  # warmup, four samples (median 2, mean 3), memory call
     case = {"op": "test", "case": "tiny", "backend": "cpu", "bytes": 4096}
     for position, key in enumerate(keys, start=1):
 
-        def run(key=key, duration=position):
+        def run(key=key, position=position):
+            cuda_clock.time += position + extra_ms[calls.count(key)]
             calls.append(key)
-            cuda_clock.time += duration
 
         case[key] = run
 
-    row = h3_report.measure(case, warmup=2, iters=4)
+    row = h3_report.measure(case, warmup=1, iters=4)
     first, second = list(keys), list(reversed(keys))
-    assert calls == (first + second) * 3 + first  # warmup, samples, then memory calls
+    # warmup, samples (they start with ``first`` again), then memory calls
+    assert calls == first + (first + second) * 2 + first
     assert row["execution_order"] == {
         "policy": "alternating",
         "iteration_0": first,
         "iteration_1": second,
     }
+    assert row["timing_order"] == [first, second] * 2
     for position, key in enumerate(keys, start=1):
-        assert row[f"{key}_us"] == position * 1000.0
-        assert row[f"{key}_gbps"] == pytest.approx(4096 / (position * 1e-3) / 1e9)
+        assert row["timing_samples_us"][key] == [(position + x) * 1000.0 for x in extra_ms[1:5]]
+        assert row[f"{key}_us"] == (position + 2) * 1000.0
+        assert row[f"{key}_gbps"] == pytest.approx(4096 / ((position + 2) * 1e-3) / 1e9)
         assert row[f"{key}_peak_mib"] == 0.0
     assert not any(key.endswith("_setup") for key in row)
 
