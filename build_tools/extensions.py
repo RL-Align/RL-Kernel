@@ -312,6 +312,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
             cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
+            # Kimi-K3.1 streamed LoRA sync & ablation diff kernels (RFC #924 item 50).
+            cuda_sources.append("csrc/cuda/lora/k31_lora_sync.cu")
             cuda_sources.append("csrc/cuda/moe/k31_mxfp4_dequant.cu")
             # Kimi-K3.1 unmerged all-linear & grouped routed-expert LoRA (RFC #924 item 25).
             cuda_sources.append("csrc/cuda/lora/k31_unmerged_lora.cu")
