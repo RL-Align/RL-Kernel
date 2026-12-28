@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
-from rl_engine.models.flux3_klein.flow_sde_step import flow_ode_step, flow_sde_step
+from rl_engine.ops.sampling.flow_grpo_step import flow_ode_step, flow_sde_step
 from rl_engine.validation.common.batch_invariance import bits_equal
 
 pytestmark = pytest.mark.unit
@@ -54,7 +54,11 @@ def reference(model_output, sample, sigmas, next_sigmas, sigma_max):
         x.double()[:, None, None] for x in (sigmas, next_sigmas, sigma_max)
     )
     dt = next_sigma - sigma
-    variance = NOISE_LEVEL**2 * sigma / (1 - torch.where(sigma == 1, sigma_max, sigma))
+    variance = (
+        NOISE_LEVEL**2
+        * sigma
+        / (1 - torch.where(sigma.isclose(sigma.new_tensor(1)), sigma_max, sigma))
+    )
     drift = variance / (2 * sigma) * (sample + (1 - sigma) * velocity)
     return sample + dt * (velocity + drift), (variance * -dt).sqrt()
 
@@ -68,16 +72,19 @@ def assert_tier(actual, expected, tier):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("index", STEPS)
 def test_reference(index, device):
-    """Engine and trainer against FP64 under the FP32 tiers of the RFC, and with equal bits."""
+    """Both sides against FP64 under the FP32 tiers, and with equal bits and gradients."""
     arguments, noise = make_inputs(index, device)
+    velocity = arguments[0].requires_grad_()
     step = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, noise=noise)
     mean, std = reference(*arguments)
     assert_tier(step.prev_mean, mean, "elementwise")
     assert_tier(step.noise_std, std[:, 0, 0], "elementwise")
     assert_tier(step.prev_sample, mean + std * noise, "elementwise")
-    same = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, prev_sample=step.prev_sample)
+    recorded = step.prev_sample.detach()
+    same = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, prev_sample=recorded)
     assert all(map(bits_equal, step, same))
-    changed = step.prev_sample + 0.5 * step.noise_std[:, None, None]
+    assert bits_equal(*(torch.autograd.grad(x.log_prob.sum(), velocity)[0] for x in (step, same)))
+    changed = recorded + 0.5 * step.noise_std[:, None, None]
     score = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, prev_sample=changed)
     for actual in (step, score):
         log_prob = torch.distributions.Normal(mean, std).log_prob(actual.prev_sample)
@@ -86,10 +93,12 @@ def test_reference(index, device):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_batch_size(device):
-    """Samples at different steps give the bits that each gives alone."""
+    """Samples at different steps, in another memory layout, give the bits that each gives alone."""
     arguments, noise = make_inputs(0, device)
     sigmas = make_schedule(device)
-    arguments = *arguments[:2], sigmas[:4], sigmas[1:5], arguments[4]
+    velocity, sample, *_, sigma_max = arguments
+    sample = sample.transpose(0, 1).contiguous().transpose(0, 1)
+    arguments = velocity, sample, sigmas[:4], sigmas[1:5], sigma_max
     step = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, noise=noise)
     for row in torch.arange(4)[:, None]:
         alone = flow_sde_step(
@@ -105,8 +114,11 @@ def test_noise_score(device):
     for index in STEPS:
         arguments, noise = make_inputs(index, device)
         step = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, noise=noise)
-        constant = step.noise_std.log() + math.log(math.sqrt(2 * math.pi))
-        from_noise = -0.5 * (noise**2).mean((1, 2)) - constant
+        std = step.noise_std[:, None, None]
+        density = (
+            -((noise * std) ** 2) / (2 * std**2) - std.log() - math.log(math.sqrt(2 * math.pi))
+        )
+        from_noise = torch.stack([x.mean() for x in density])
         torch.testing.assert_close(step.log_prob, from_noise)
         equal.append(bits_equal(step.log_prob, from_noise))
     assert not all(equal)
@@ -116,8 +128,8 @@ def test_noise_score(device):
 @pytest.mark.parametrize("index", STEPS)
 def test_ode_step(index, device):
     """``dt`` and its product round to BF16. A step in FP32 has other bits."""
-    (velocity, sample, *_), _ = make_inputs(index, device)
-    sigma, next_sigma = make_schedule(device)[index : index + 2]
+    (velocity, sample, sigmas, next_sigmas, _), _ = make_inputs(index, device)
+    sigma, next_sigma = sigmas[0], next_sigmas[0]
     step = flow_ode_step(velocity, sample, sigma, next_sigma)
     change = (next_sigma - sigma).bfloat16().double() * velocity.double()
     assert bits_equal(step, sample + change.bfloat16())
@@ -134,7 +146,7 @@ def test_no_noise():
 
 
 @pytest.fixture(scope="module")
-def miles_step():
+def miles_score():
     if "MILES" not in os.environ:
         pytest.skip("MILES is not set")
     path = Path(os.environ["MILES"], "miles/backends/fsdp_utils/sde_step_backend.py")
@@ -143,33 +155,32 @@ def miles_step():
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("index", STEPS)
-def test_miles(index, device, miles_step):
-    """Every bit of Miles's step and of its velocity gradient, with one sample as in the recipe."""
+def test_miles(index, device, miles_score):
+    """Miles's score, mean, noise scale and gradient bit for bit, for one sample as it trains."""
     arguments, noise = make_inputs(index, device)
-    velocity, sample, sigmas, next_sigmas, sigma_max = (x[:1] for x in arguments)
+    *arguments, noise = (x[:1] for x in (*arguments, noise))
+    velocity, sample, sigmas, next_sigmas, sigma_max = arguments
     velocity.requires_grad_()
-    prev_sample = sample + noise[:1]
-    actual = flow_sde_step(
-        velocity,
-        sample,
-        sigmas,
-        next_sigmas,
-        sigma_max,
-        noise_level=NOISE_LEVEL,
-        prev_sample=prev_sample,
-    )
-    expected = miles_step(
-        velocity,
-        sample,
+    # Not detached, so that both have to do it.
+    prev_sample = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, noise=noise).prev_sample
+    keywords = dict(
         prev_sample=prev_sample,
         noise_level=NOISE_LEVEL,
         sigmas=sigmas,
         next_sigmas=next_sigmas,
         sigma_max=sigma_max,
     )
+    actual, expected = (
+        score(velocity, sample, **keywords) for score in (flow_sde_step, miles_score)
+    )
     pairs = [(actual.log_prob, expected.log_prob), (actual.prev_mean, expected.prev_mean)]
     pairs.append((actual.noise_std, expected.noise_std.view(-1)))
-    pairs.append([torch.autograd.grad(x.log_prob.sum(), velocity)[0] for x in (actual, expected)])
+    pairs.append(
+        [
+            torch.autograd.grad(x.log_prob.sum(), velocity, retain_graph=True)[0]
+            for x in (actual, expected)
+        ]
+    )
     assert all(bits_equal(*pair) for pair in pairs)
 
 
@@ -191,7 +202,8 @@ def sglang_controller():
 @pytest.mark.parametrize("index", STEPS)
 def test_sglang(index, device, sglang_controller):
     """Every bit of SGLang's next latent, for both kinds of step."""
-    (velocity, sample, sigmas, next_sigmas, sigma_max), _ = make_inputs(index, device)
+    arguments, _ = make_inputs(index, device)
+    velocity, sample, *_ = arguments
     schedule = make_schedule(device)
 
     def run(sde_type):
@@ -216,15 +228,7 @@ def test_sglang(index, device, sglang_controller):
         return prev_sample, controller
 
     prev_sample, controller = run("sde")
-    step = flow_sde_step(
-        velocity,
-        sample,
-        sigmas,
-        next_sigmas,
-        sigma_max,
-        noise_level=NOISE_LEVEL,
-        noise=controller.noise_buffer,
-    )
+    step = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, noise=controller.noise_buffer)
     assert bits_equal(step.prev_sample, prev_sample)
 
     step = flow_ode_step(velocity, sample, schedule[index], schedule[index + 1])

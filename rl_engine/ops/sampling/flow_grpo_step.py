@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""The Flow-GRPO steps of FLUX.3 Klein, RFC #1477 row 14.
+"""The Flow-GRPO steps, RFC #1477 row 14.
 
-``flow_sde_step`` has the operations of Miles 300da2ae78bf and ``flow_ode_step`` those of SGLang
-9ac3a64545c4, both Apache-2.0, in the same order, so one sample gets equal bits.
+``flow_sde_step`` gives one sample the bits of Miles 300da2ae78bf and ``flow_ode_step`` those of
+SGLang 9ac3a64545c4, both Apache-2.0.
 """
 
 import math
@@ -14,8 +14,6 @@ import torch
 
 
 class SdeStep(NamedTuple):
-    """Next latent and its mean, then log-probability and ``noise_std`` for each sample."""
-
     prev_sample: torch.Tensor
     log_prob: torch.Tensor
     prev_mean: torch.Tensor
@@ -55,12 +53,12 @@ def flow_sde_step(
         assert noise is not None
         prev_sample = prev_mean + noise * noise_std
     log_prob = (
-        -((prev_sample - prev_mean) ** 2) / (2 * noise_std**2)
+        -((prev_sample.detach() - prev_mean) ** 2) / (2 * noise_std**2)
         - torch.log(noise_std)
         - math.log(math.sqrt(2 * math.pi))
     )
-    # A mean over all samples at once can give a sample other bits than the sample has alone.
-    log_prob = torch.stack([x.mean() for x in log_prob])
+    # The bits of a mean depend on the memory layout and on the other samples of the call.
+    log_prob = torch.stack([x.mean() for x in log_prob.contiguous()])
     return SdeStep(prev_sample, log_prob, prev_mean, noise_std.view(-1))
 
 
