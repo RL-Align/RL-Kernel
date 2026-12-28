@@ -10,7 +10,7 @@
 #   sbatch -p <partition> --time=02:30:00 --output=<WORK>/jobs/exp-%j.out \
 #     --export=ALL,W=<W>,WORK=<WORK>,TAG=<new tag>,PROFILE=quick scripts/ink56_joint/gpu_tier.sbatch
 # One card: add --gres=gpu:1 --cpus-per-task=8 --mem=200G on the sbatch line (quick only; about 2 h of gates,
-# ask 4 h). Four cards: quick: about 1 h (ask 2.5 h); full: about 2 h (ask 4 h, adds SGLang S1-S3 and the WS2 preflight).
+# ask 4 h). Four cards: quick: about 0.5 h on B200 (ask 2.5 h); full: about 1.1 h on B200 (ask 4 h, adds SGLang S1-S3 and the WS2 preflight).
 # The job exits 0 only if every gate of the profile passed.
 set -u
 : "${W:?}" "${WORK:?}" "${TAG:?}"

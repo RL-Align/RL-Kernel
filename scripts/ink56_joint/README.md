@@ -51,13 +51,13 @@ slot (`GATES` in `joint_regression.py`, `python -m rl_engine.validation.models.i
 | 3 | SGLang S6, S7 | S1, S3, S2 |
 | whole node, after | | WS2 W0 |
 
-Time on one 1 x 4 node: about 1 h (`quick`, ask 2.5 h), about 2 h (`full`, ask 4 h), measured on B200 by the layers'
-own dry runs; H100 is slower for some stages.
+Time on one 1 x 4 B200 allocation: `full` took 1 h 06 min, of which SGLang S2 (eager v1) took 33 min; the `quick` gates
+of that run were done after 28 min. H100 is slower for some stages: ask 2.5 h for `quick` and 4 h for `full`.
 
 One card (`quick`): add `--gres=gpu:1 --cpus-per-task=8 --mem=200G --time=04:00:00` to the sbatch line. The same
 gates run one after another (about 2 h of gate time on the B200 sums) and are judged the same way. The driver takes
 `EXPECTED_CAP` (ablations A0) from the card; when it is not 9.0, `run.log` and `summary.log` say "this is not an H100
-result". The one-card mode has run on B200; the four-card layout, `full` and H100 have not been run.
+result". The one-card `quick` mode and the four-card `full` profile have run on B200; H100 has not been run.
 
 Prerequisites: the container image at `<WORK>/images/miles-inkling2-mini.sqsh`, the BF16 checkpoint at
 `<WORK>/models/Inkling-2-Mini-bf16`, `<W>` a clean worktree of the tree under test, the runbook folders under `$H`
