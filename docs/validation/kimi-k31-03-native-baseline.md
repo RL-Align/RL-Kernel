@@ -87,3 +87,13 @@ the trainer and rollout arguments are byte-identical to the H200 run. The plan r
 A zero launcher exit code alone accepts nothing. The recipe reuses the rollout logprob in the
 loss, so trainer/rollout parity is not measured here. It belongs to the controlled comparison
 (row 53), which takes this run as its native arm.
+
+
+## Preflight and safe retry behavior
+
+The launcher records the requested plan before checking source revisions, dataset,
+checkpoint and Ray cluster capacity. A failed preflight leaves that plan for
+troubleshooting. A new attempt must use a fresh output directory: the launcher
+will not overwrite an existing run identity. It validates *available* Ray GPUs,
+not only the cluster's total GPU count. Shell-bound paths remain deliberately
+restricted because Miles composes downstream shell arguments.
