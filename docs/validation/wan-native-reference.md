@@ -1,27 +1,116 @@
 # Wan native reference
 
-[RFC #1352, row 03(a)](https://github.com/RL-Align/RL-Kernel/issues/1352) measures
-log-probability drift between vLLM-Omni rollout and Diffusers training. Row 03(b) sets the limits.
+[RFC #1352](https://github.com/RL-Align/RL-Kernel/issues/1352) uses the native
+runs to measure rollout–training drift and a separate Diffusers calibration to
+set the limits for rows 14 and 15. The [H100 report](wan-native-reference-h100.json)
+includes source and input digests, per-operator errors and all 10 steps.
 
-## What is pinned
+## Row 03(a) · Native runs
 
-- [VeRL-Omni CUDA environment](https://github.com/verl-project/verl-omni/blob/c5e99261b882/docs/start/install.md)
-  at `c5e99261b882`, vLLM-Omni `6039984e397d`, vLLM 0.33.0 and Diffusers 0.43.0.
-  For source exports, set `VERL_OMNI_REVISION` and `VLLM_OMNI_REVISION` to the commit IDs.
-- Complete [row 01 snapshots](https://github.com/RL-Align/RL-Kernel/blob/c205a1084e5de0a8f6144b63c093f6bd10ed503c/rl_engine/models/wan/checkpoint.json), including VAE
-  files, in `wan2.1-t2v-1.3b/` and `wan2.2-ti2v-5b/` under `WAN_WEIGHTS_ROOT`.
+Each process ran 10 steps twice per mode with identical BF16 weights, UMT5
+features and RNG state (V1 step 1, prompt 0, rollout 0). vLLM-Omni kept
+fractional timesteps. The Diffusers trainer used integers. Both used Flash
+SDPA. Each rollout probe recorded 60 Flash Rotary calls and no fallback.
 
-## Run on one CUDA GPU
+Only cold run A was timed. Errors are maximum absolute log-probability differences
+over steps 0–8 for 1.3B and 3–4 for 5B. Eager and compiled compare each rollout
+with the trainer on that rollout’s actions. The fixed-action column compares
+both modes on identical eager transitions.
 
-Run from the repository root with the [MAGI-2 capture harness by daii-0818](https://github.com/RL-Align/RL-Kernel/pull/1309).
+| Fixture | Eager | Compiled | Fixed actions | Denoise (ms) | Train (ms) | Extra peak GiB (denoise / train) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `wan13-short` | 6.314e-4 | 1.016e-3 | 1.137e-3 | 201.55 | 1,940.72 | 0.251 / 2.829 |
+| `wan13-long` | 1.188e-3 | 1.542e-3 | 1.789e-3 | 1,478.29 | 7,981.51 | 0.866 / 9.867 |
+| `wan5-recipe` | 1.000e-4 | 1.712e-4 | 1.486e-4 | 106.43 | 944.29 | 0.128 / 10.561 |
+
+**Timing.** On one H100 (CUDA 13.0, PyTorch 2.14.0, Triton 3.8.0), alternate
+compiled denoising and eager training for three rounds of 5 warm-ups and 20
+synchronized steps per arm. Report median wall time for one CFG pair at the first
+scored step and peak memory above the warm baseline. Compare medians within a job.
+Training includes DanceGRPO backward (advantage +1), single-rank FSDP1 and gradient
+checkpointing. Train rank-16 LoRA with FP32 master factors on 1.3B and all weights
+on 5B. Exclude rewards, optimizer updates and adapter sync.
+
+### Compilation and replay
+
+A, B and C started with empty caches. A fourth process reused B’s cache and hit
+both FX graphs. Eager outputs matched throughout. The table shows SHA-256 prefixes
+of the compiled CFG velocity at step 0 and how often the warm velocity matched B.
+
+| Fixture | Cold A | Cold B | Cold C | Warm B | Matching steps |
+| --- | --- | --- | --- | --- | ---: |
+| `wan13-short` | `950519dd3e5a` | `dd6b52187850` | `f0e09aaae02e` | `2cc4908485b7` | 0/10 |
+| `wan13-long` | `d5d46cc250b5` | `d5d46cc250b5` | `d5d46cc250b5` | `d5d46cc250b5` | 10/10 |
+| `wan5-recipe` | `6eab39fc0fcb` | `1714d5410afe` | `e774ed265bc5` | `33fe5c31a4c9` | 0/10 |
+
+Three of 12 processes showed drift between compiled passes. The largest
+absolute velocity differences at step 0 were 0.203125 and 0.3125 for
+`wan13-short` (A, C) and 0.234375 for `wan5-recipe` (B).
+
+Separate step-0 controls reproduced all 12 hashes by setting Triton reduction
+sizes. Each pair below differed only in `R0_BLOCK` for one fused LayerNorm.
+The last column gives the fraction of CFG velocity elements that changed.
+
+| Fixture and comparison | LayerNorm | Blocks and CFG branches | `R0_BLOCK` | Max absolute velocity difference | Changed |
+| --- | --- | --- | --- | ---: | ---: |
+| `wan13-short`, cold B vs warm B | Pre-FFN | 1–29, both | 512 → 256 | 0.28125 | 73.79% |
+| `wan5-recipe`, cold B vs warm B | Pre-cross-attention | 0, positive | 1024 → 512 | 0.234375 | 64.54% |
+| `wan5-recipe`, independent first call vs repeat | Pre-FFN | 0, positive | 1024 → 512 | 0.25 | 65.23% |
+
+In the last pair, only 409 of 8,110,080 LayerNorm outputs changed. Pinning
+the same reductions in cold and warm processes gave identical step-0 velocities
+on all three fixtures. These settings reproduce the hashes. The original runs
+did not record the reduction size of every launch.
+
+## Row 03(b) · Calibration
+
+[Dataset][data] (261 data files, 129.85 GiB) · [Download and replay][guide] · [SHA256SUMS][sums]
 
 ```bash
-export VERL_OMNI=/path/to/verl-omni
-export WAN_WEIGHTS_ROOT=/path/to/wan
+export WAN_DATASET=oahihzoug/rl-kernel-wan-row03b-calibration
+export WAN_REVISION=f847a12851397047e7331116810e45ca4803f77d
+# SHA-256 of SHA256SUMS
+# f3cee6e0b7dc1c2f1ec7b17ba8a7d305939ac942403c0a32ad04ee0ab8268739
+```
+
+Eager Diffusers uses deterministic algorithms, Flash SDPA for BF16 and Efficient
+SDPA for FP32. Both runs share the BF16 weight values, inputs and upstream gradient.
+Each limit is twice the largest calibration error for one tensor and metric
+(relative L2 or maximum absolute error divided by FP32 RMS). Block 15 contributes
+29 forward tensors, 3 input gradients and 27 parameter gradients. Full-model
+checks cover positive, negative and CFG velocities, including LoRA on 1.3B.
+
+| Fixture | Calibration | Holdout | Regression | Limits | Checks passed | Block ms (forward / with backward) | Peak GiB with backward |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `wan13-short` | 6 | 1 | 0 | 130 | 130/130 | 4.96 / 17.78 | 1.57 |
+| `wan13-long` | 6 | 1 | 0 | 130 | 130/130 | 29.23 / 115.32 | 4.85 |
+| `wan5-recipe` | 16 | 4 | 1 | 124 | 620/620 | 2.73 / 9.52 | 1.21 |
+
+The 28 calibration samples set 384 limits. Holdouts and the regression sample
+account for all 880 checks. Two CPU processes reproduced the frozen files byte
+for byte. Block medians pool the timed BF16 calibration steps under the protocol
+above. Peaks are total PyTorch allocations.
+
+**Independent replay.** One fresh H100 process per fixture replayed 11 samples
+in total (4 calibration, 6 holdout, 1 regression). All 11 upstream gradients
+matched. At each precision, 364 forward tensors and 330 block gradients matched
+the release. We verified 508 tensors individually and 880 through 32 group
+digests. All 1,388 BF16–FP32 error measurements were unchanged and within the
+frozen limits. The closest was `grad.norm2.weight` on `wan13-short/p3-s4`
+at 87.90% of its normalized peak limit.
+
+## Reproduce
+
+Use the [pinned environment][guide] with VeRL-Omni `c5e99261b882` and vLLM-Omni
+`6039984e397d`. Set `WAN_WEIGHTS_ROOT` to the parent of both [row 01 snapshots][weights]
+and `VERL_OMNI` to the VeRL-Omni checkout. Run from the repository root with the
+[MAGI-2 capture harness](https://github.com/RL-Align/RL-Kernel/pull/1309).
+
+```bash
+set -eu
 helpers=$(mktemp -d)
 magi=830b0a162e891890bf921a68bd20dc8b60911262
-curl -fsSL -H 'Accept: application/vnd.github.raw+json' \
-    "https://api.github.com/repos/RL-Align/RL-Kernel/contents/rl_engine/models/magi2/reference_capture.py?ref=$magi" \
+curl -fsSL "https://raw.githubusercontent.com/RL-Align/RL-Kernel/$magi/rl_engine/models/magi2/reference_capture.py" \
     -o "$helpers/magi_reference_capture.py"
 export PYTHONPATH="$helpers:$VERL_OMNI/tools/consistency_checking:${PYTHONPATH:-}"
 for fixture in wan13-short wan13-long wan5-recipe; do
@@ -30,61 +119,16 @@ for fixture in wan13-short wan13-long wan5-recipe; do
 done
 ```
 
-Each fixture writes `inputs.safetensors`, `rope.safetensors` and `report.json`.
-Use separate output directories for cross-process runs. Verify source, weight and
-input digests before comparing per-step tensor digests.
+For cold runs, set `TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR` and
+`CUDA_CACHE_PATH` to fresh directories per fixture and process. Disable remote
+caches, use separate output directories and reuse B’s caches for the warm run.
+Check input and RoPE digests before comparing velocities.
 
-## Measurement protocol
+The [guide][guide] covers CPU verification, CUDA replay and single-block timing.
+`wan_calibration time` needs only the 120.35 MiB default subset and the pinned
+checkpoint.
 
-- **Inputs** — Run 10 steps twice per mode with identical BF16 weights, UMT5 features and RNG
-  state. Preserve the rollout timestep and the trainer's integer cast.
-- **Scoring** — Use V1 step 1, prompt 0, rollout 0 and noise level 1.2. Both sides score the
-  same actions only within the SDE window (`[0, 9)` on 1.3B, two consecutive steps in `[0, 5)`
-  on 5B). Capture 17 eager boundaries and verify SDPA and rotary dispatch outside timing.
-- **Timing** — Alternate compiled denoising and eager training for three rounds on one GPU.
-  Each arm runs 5 warm-ups and 20 synchronized steps per round. Report median wall time
-  for one CFG pair at the first SDE step and peak memory above the warm baseline.
-  Compare profiles within a job using ratios of medians.
-- **Training** — Use single-rank FSDP1, BF16 compute, gradient checkpointing and DanceGRPO
-  (advantage +1). Train rank-16 LoRA with FP32 masters on 1.3B and all weights on 5B.
-  Exclude rewards, optimizer updates and adapter sync.
-
-## Results
-
-The [H100 results](wan-native-reference-h100.json) show maximum absolute log-probability
-differences. Eager and Compiled compare each rollout with the trainer on that rollout’s
-sampled actions. The fixed-action column compares the two modes on identical eager
-transitions. Within-process repeat drift was zero.
-
-| Fixture | Eager | Compiled | Fixed actions | Denoise (ms) | Train (ms) | Extra peak GiB (denoise / train) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `wan13-short` | 6.314e-4 | 1.102e-3 | 1.130e-3 | 204.91 | 1,655.96 | 0.251 / 2.829 |
-| `wan13-long` | 1.188e-3 | 1.542e-3 | 1.789e-3 | 1,496.72 | 8,025.60 | 0.866 / 9.867 |
-| `wan5-recipe` | 1.000e-4 | 1.451e-4 | 1.391e-4 | 107.82 | 766.36 | 0.128 / 10.559 |
-
-## Cross-process reproducibility
-
-For each 1.3B fixture, three processes replayed step 0 on the same H100 with the
-same weights, inputs and seed. Eager outputs matched across processes. The table
-shows SHA-256 prefixes of the compiled CFG velocity. B and C started with empty
-compilation caches. D reused B’s cache.
-
-| Fixture | B (cold) | C (cold) | D (B’s cache) |
-| --- | --- | --- | --- |
-| `wan13-short` | `dd6b52187850` | `d7fc8e7ad2b2` | `dd6b52187850` |
-| `wan13-long` | `d5d46cc250b5` | `d5d46cc250b5` | `d5d46cc250b5` |
-
-On `wan13-short`, B and C first diverged at transformer block 0. Varying
-`R0_BLOCK` in two fused LayerNorm kernels reproduced both outputs. Velocity
-differences are relative to `(512, 512)`.
-
-| Pre-cross-attention | Pre-FFN | Matching probes | Max absolute velocity difference |
-| ---: | ---: | --- | ---: |
-| 512 | 512 | B, D | 0 |
-| 256 | 512 | C | 0.328125 |
-| 512 | 256 | — | 0.328125 |
-| 256 | 256 | — | 0.343750 |
-
-At `(256, 512)`, 0.00418% of the pre-cross-attention LayerNorm output elements
-in block 0 differed from baseline, as did 75.75% of the final CFG velocity
-elements. The separate timing run matched none of the four velocity digests.
+[data]: https://huggingface.co/datasets/oahihzoug/rl-kernel-wan-row03b-calibration/tree/f847a12851397047e7331116810e45ca4803f77d
+[guide]: https://huggingface.co/datasets/oahihzoug/rl-kernel-wan-row03b-calibration/blob/f847a12851397047e7331116810e45ca4803f77d/DOWNLOAD.md
+[sums]: https://huggingface.co/datasets/oahihzoug/rl-kernel-wan-row03b-calibration/blob/f847a12851397047e7331116810e45ca4803f77d/SHA256SUMS
+[weights]: https://github.com/RL-Align/RL-Kernel/blob/f9c48695e7fce2253f3efe9fc0fe9cb40aac9cbe/rl_engine/models/wan/checkpoint.json
