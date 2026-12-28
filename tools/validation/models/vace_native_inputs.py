@@ -914,7 +914,10 @@ def write_result(
 
 
 def load_diffusers(model: Path, dtypes: Sequence[torch.dtype | None]) -> tuple[list[Any], dict]:
-    """The transformer in FP32 with BF16 values (a dtype) or with the released values (``None``)."""
+    """The transformer with the released values in FP32 (``None``), or rounded to BF16 values.
+
+    Rounded values are held in the given dtype.
+    """
     from diffusers import WanVACETransformer3DModel
 
     source = {"diffusers==0.43.0": common.check_source("diffusers==0.43.0")}

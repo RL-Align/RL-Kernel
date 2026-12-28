@@ -1119,8 +1119,8 @@ def compare_velocity(
     attention backend it used, and whether it ran in the process of a reference. Its ``run`` is
     what the caller declares. Read these fields before a difference is blamed on the code.
 
-    On ``vace-noref`` the two halves of the condition content, to keep and to change, can be
-    nearly equal, so a pass there does not show that they are in the right order.
+    On ``vace-noref`` the two halves of the condition content, to keep and to change, are
+    equal, so a pass there does not show that they are in the right order.
     """
     return _compare("velocity", actual, native, fp32, limits)
 

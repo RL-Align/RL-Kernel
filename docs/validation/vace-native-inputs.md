@@ -18,8 +18,9 @@ Its result is the result of *the recipe's code on 2.14.0*.
 
 - **Trajectory** — The recipe's sampler (Identity-GRPO `c46b2c09`, Diffusers 0.35.0) makes it, with
   FP32 weights under BF16 autocast and with the adapter. `record` encodes the
-  condition with the FP32 VAE and stores it in BF16. `encode` did the same before in another process,
-  and `record` stops if its bits differ. The hashes of the reference images are those of their pixels.
+  condition with the FP32 VAE and stores it in BF16. `encode` encoded the same inputs before in
+  another process and wrote their digests, and `record` stops if its bits differ. The hashes of the
+  reference images are those of their pixels.
 - **Adapter** — Rank 32 and alpha 32 on `to_q`, `to_k`, `to_v` and `to_out.0` of both attentions, in
   all main and control blocks. The values are random with a fixed seed, and both factors are
   nonzero. It is no trained adapter.
@@ -80,9 +81,9 @@ done
 $ENGINE_PYTHON $tool finish --set $OUT/set --runs $OUT/runs
 ```
 
-No command replaces an existing output. `finish` computes the velocity differences in the reports
-again from the stored tensors, and stops if they differ. It also stops if the recipe's sampler or
-trainer step does not repeat the recorded log-probabilities exactly.
+No command replaces an existing output. For the runs that stored their tensors, `finish` computes the
+velocity differences between the arms again from those tensors, and stops if they differ. It also
+stops if the recipe's sampler or trainer step does not repeat the recorded log-probabilities exactly.
 
 ## Results
 
@@ -100,8 +101,8 @@ and with the adapter.
 | Velocity, `omni` against `diffusers_fp32` | 0.0138 | 0.0285 | 0.0572 |
 
 - **Repeats** — Four processes of `diffusers` gave equal velocity and hint errors at every step. The
-  errors of the two blocks differ between processes, in relative L2 by at most 1.8e-4 without and
-  1.6e-3 with the adapter, and in the largest error over RMS by at most 0.057 and 0.27. With one
+  errors of the two blocks differ between processes, in relative L2 by at most 1.9e-4 without and
+  1.7e-3 with the adapter, and in the largest error over RMS by at most 0.057 and 0.27. With one
   process instead of four, a limit for the error over RMS could be up to 21 % lower, and one for the
   relative L2 up to 0.5 % lower.
 - **vLLM-Omni** — It does not repeat the bits of Diffusers: velocity and hints differ at every step.
@@ -118,7 +119,7 @@ limit for the relative L2 and one for the largest error over the RMS of the refe
 | Limits, relative L2 | Without adapter | With adapter |
 | --- | --- | --- |
 | Velocity | 0.0954 | 0.0934 |
-| Hints | 0.0246 to 0.0965 | 0.0248 to 0.0984 |
+| Hints | 0.0245 to 0.0965 | 0.0248 to 0.0984 |
 | Block outputs | 0.0062 to 0.0093 | 0.0063 to 0.0095 |
 | Block input gradients | 0.0084 to 0.0172 | 0.0090 to 0.0161 |
 | Block weight gradients | 0.0036 to 0.0550 | 0.0090 to 0.0413 |
@@ -142,12 +143,12 @@ tensors of the arms with and without it. The 72 places are 36 steps in two CFG b
 | Hint scale 0.9 inside the operator | velocity | **1 of 72** | **1 of 72** |
 | Two middle hints swapped where the main chain adds them | velocity | **2 of 72** | **2 of 72** |
 
-**The velocity limit is wide**, because step 0 of `long` sets it. A comparison must include hints
-and blocks, not velocity alone.
+**The velocity limit is wide.** Step 0 of `long` sets the limit for the relative L2. A comparison
+must include hints and blocks, not velocity alone.
 
 The hints and blocks do not show the last two rows either: the hints are recorded before the scale,
-and the block replays do not contain the scaled addition. Row 05 of the RFC tests that addition.
-Another scale as *declared input* is refused by the comparison of `hint_scales`.
+and the block replays do not contain the scaled addition. Row 05 of the RFC is to test that
+addition. Another scale as *declared input* is refused by the comparison of `hint_scales`.
 
 **One element can fail a block tensor.** If the largest element moves by one BF16 step, the error
 over RMS alone is above its limit for 14 of 636 block tensors and steps. The relative L2 stays
