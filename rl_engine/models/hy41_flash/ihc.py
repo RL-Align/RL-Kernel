@@ -24,10 +24,15 @@ from torch import Tensor
 from rl_engine.backends.shared.triton.hy41_flash.ihc import (
     _TRITON_AVAILABLE,
     KERNEL_DFN_BWD_ID,
-    KERNEL_DOT_RMS_BWD_ID,
+    KERNEL_DHIDDEN_BWD_ID,
     KERNEL_WRITEBACK_BWD_ID,
-    ihc_rms_dot_bwd_triton,
+    KERNEL_WRITEBACK_DBRANCH_BWD_ID,
+    canonical_token_sum_triton,
+    ihc_branch_mix_fwd_triton,
+    ihc_bwd_dhidden_dfn_triton,
+    ihc_g_pre_bwd_triton,
     ihc_rms_dot_fwd_triton,
+    ihc_writeback_bwd_dbranch_triton,
     ihc_writeback_bwd_dpost_triton,
     ihc_writeback_fwd_triton,
 )
@@ -63,8 +68,10 @@ def _canonical_stream_sum_fp32(values: Tensor) -> Tensor:
     return acc
 
 
-def _canonical_token_sum_fp32(values: Tensor) -> Tensor:
+def _canonical_token_sum_fp32(values: Tensor, *, use_triton: bool = False) -> Tensor:
     """Sum along dim=0 in canonical ascending token order ``0, 1, ..., T-1``."""
+    if use_triton and values.is_cuda:
+        return canonical_token_sum_triton(values)
     if values.shape[0] == 0:
         return torch.zeros(values.shape[1:], device=values.device, dtype=torch.float32)
     acc = values[0].clone()
@@ -155,15 +162,16 @@ class _IHCPreMixFn(torch.autograd.Function):
             B, S, M_s, H = hidden_streams.shape
             T = B * S
             D = M_s * H
-            x_3d = hidden_streams.reshape(T, M_s, H).float()
-            flat = x_3d.reshape(T, D).contiguous()
+            x_3d = hidden_streams.reshape(T, M_s, H).contiguous()
             fn_f = fn.contiguous().float()
             base_f = base.contiguous().float()
             scale_f = scale.contiguous().float()
 
             if use_triton:
+                flat = x_3d.reshape(T, D)
                 dot, inv_rms = ihc_rms_dot_fwd_triton(flat, fn_f, rms_norm_eps)
             else:
+                flat = x_3d.float().reshape(T, D).contiguous()
                 inv_rms = torch.rsqrt(flat.square().mean(-1) + rms_norm_eps)
                 dot = flat @ fn_f.t()
 
@@ -177,12 +185,17 @@ class _IHCPreMixFn(torch.autograd.Function):
             pre = pre_sig + hc_eps
             post = hc_magnitude * post_sig + hc_eps
 
-            branch_in_f = _canonical_stream_sum_fp32(pre.unsqueeze(-1) * x_3d)
-            branch_in = branch_in_f.to(hidden_streams.dtype).reshape(B, S, H)
+            if use_triton:
+                branch_in = ihc_branch_mix_fwd_triton(pre, x_3d, hidden_streams.dtype).reshape(
+                    B, S, H
+                )
+            else:
+                branch_in_f = _canonical_stream_sum_fp32(pre.unsqueeze(-1) * x_3d.float())
+                branch_in = branch_in_f.to(hidden_streams.dtype).reshape(B, S, H)
             post_out = post.reshape(B, S, hc_mult)
 
         ctx.save_for_backward(
-            flat,
+            x_3d,
             fn_f,
             scale_f,
             dot,
@@ -192,7 +205,6 @@ class _IHCPreMixFn(torch.autograd.Function):
             pre_sig,
             post_sig,
             pre,
-            x_3d,
         )
         ctx.hc_mult = hc_mult
         ctx.hc_magnitude = hc_magnitude
@@ -204,7 +216,7 @@ class _IHCPreMixFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_post: Tensor, grad_branch_in: Tensor):
         (
-            flat,
+            x_3d,
             fn_f,
             scale_f,
             dot,
@@ -214,31 +226,33 @@ class _IHCPreMixFn(torch.autograd.Function):
             pre_sig,
             post_sig,
             pre,
-            x_3d,
         ) = ctx.saved_tensors
         B, S, M_s, H = ctx.orig_shape
         T = B * S
         D = M_s * H
         hc_mult = ctx.hc_mult
         hc_magnitude = ctx.hc_magnitude
-        device_type = flat.device.type
+        device_type = x_3d.device.type
 
         with torch.amp.autocast(device_type=device_type, enabled=False):
             g_post = (
                 grad_post.reshape(T, hc_mult).float()
                 if grad_post is not None
-                else torch.zeros((T, hc_mult), device=flat.device, dtype=torch.float32)
+                else torch.zeros((T, hc_mult), device=x_3d.device, dtype=torch.float32)
             )
             g_bi = (
                 grad_branch_in.reshape(T, H).float()
                 if grad_branch_in is not None
-                else torch.zeros((T, H), device=flat.device, dtype=torch.float32)
+                else torch.zeros((T, H), device=x_3d.device, dtype=torch.float32)
             )
 
-            # g_pre[t, s] = sum_h g_bi[t, h] * x_3d[t, s, h]
-            g_pre = torch.zeros((T, hc_mult), device=flat.device, dtype=torch.float32)
-            for s in range(hc_mult):
-                g_pre[:, s] = (g_bi * x_3d[:, s, :]).sum(dim=-1)
+            if ctx.use_triton:
+                g_pre = ihc_g_pre_bwd_triton(g_bi, x_3d)
+            else:
+                x_f = x_3d.float()
+                g_pre = torch.zeros((T, hc_mult), device=x_3d.device, dtype=torch.float32)
+                for s in range(hc_mult):
+                    g_pre[:, s] = (g_bi * x_f[:, s, :]).sum(dim=-1)
 
             pre_scale, post_scale = scale_f.unbind(0)
             d_pre_lin = g_pre * pre_sig * (1.0 - pre_sig)
@@ -248,15 +262,17 @@ class _IHCPreMixFn(torch.autograd.Function):
             g_post_logits = d_post_lin * post_scale
             g_mixes = torch.cat([g_pre_logits, g_post_logits], dim=-1)
 
-            g_pre_b = _canonical_token_sum_fp32(d_pre_lin)
-            g_post_b = _canonical_token_sum_fp32(d_post_lin)
+            g_pre_b = _canonical_token_sum_fp32(d_pre_lin, use_triton=ctx.use_triton)
+            g_post_b = _canonical_token_sum_fp32(d_post_lin, use_triton=ctx.use_triton)
             g_base = torch.cat([g_pre_b, g_post_b], dim=-1)
 
             g_pre_scale = _canonical_token_sum_fp32(
-                _canonical_stream_sum_fp32((d_pre_lin * pre_logits).unsqueeze(-1)).squeeze(-1)
+                _canonical_stream_sum_fp32((d_pre_lin * pre_logits).unsqueeze(-1)).squeeze(-1),
+                use_triton=ctx.use_triton,
             )
             g_post_scale = _canonical_token_sum_fp32(
-                _canonical_stream_sum_fp32((d_post_lin * post_logits).unsqueeze(-1)).squeeze(-1)
+                _canonical_stream_sum_fp32((d_post_lin * post_logits).unsqueeze(-1)).squeeze(-1),
+                use_triton=ctx.use_triton,
             )
             g_scale = torch.stack([g_pre_scale, g_post_scale], dim=0)
 
@@ -264,26 +280,29 @@ class _IHCPreMixFn(torch.autograd.Function):
             g_inv_rms = _canonical_stream_sum_fp32((g_mixes * dot).unsqueeze(-1)).squeeze(-1)
 
             if ctx.use_triton:
-                dflat, g_fn = ihc_rms_dot_bwd_triton(flat, fn_f, g_dot, inv_rms, g_inv_rms)
+                g_hidden_3d, g_fn = ihc_bwd_dhidden_dfn_triton(
+                    x_3d, fn_f, g_dot, inv_rms, g_inv_rms, pre, g_bi, ctx.orig_dtype
+                )
+                g_hidden = g_hidden_3d.reshape(B, S, M_s, H)
                 record_backward(
                     "hy41_ihc_premix",
-                    kernel_id=f"{KERNEL_DOT_RMS_BWD_ID}+{KERNEL_DFN_BWD_ID}",
+                    kernel_id=f"{KERNEL_DHIDDEN_BWD_ID}+{KERNEL_DFN_BWD_ID}",
                     impl="triton_hy41_ihc_premix_fp32",
                     family="triton",
                 )
             else:
+                flat = x_3d.float().reshape(T, D)
                 rms_coeff = -(g_inv_rms * (inv_rms**3)) / D
                 dflat = g_dot @ fn_f + rms_coeff.unsqueeze(-1) * flat
                 g_fn = g_dot.t() @ flat
+                g_hidden_f = dflat.reshape(T, M_s, H) + pre.unsqueeze(-1) * g_bi.unsqueeze(-2)
+                g_hidden = g_hidden_f.reshape(B, S, M_s, H).to(ctx.orig_dtype)
                 record_backward(
                     "hy41_ihc_premix",
                     kernel_id="rl_engine.models.hy41_flash.ihc.reference",
                     impl="pytorch_hy41_ihc_premix_fp32",
                     family="pytorch",
                 )
-
-            g_hidden_f = dflat.reshape(T, M_s, H) + pre.unsqueeze(-1) * g_bi.unsqueeze(-2)
-            g_hidden = g_hidden_f.reshape(B, S, M_s, H).to(ctx.orig_dtype)
 
         return (
             g_hidden if ctx.needs_input_grad[0] else None,
@@ -333,14 +352,19 @@ class _IHCWritebackFn(torch.autograd.Function):
             g_out_3d = grad_out.reshape(T, M_s, H).float().contiguous()
             if ctx.use_triton:
                 dpost_2d = ihc_writeback_bwd_dpost_triton(g_out_3d, branch_2d_f)
+                dbranch = ihc_writeback_bwd_dbranch_triton(
+                    g_out_3d, post_2d, ctx.branch_dtype
+                ).reshape(B, S, H)
                 record_backward(
                     "hy41_ihc_writeback",
-                    kernel_id=KERNEL_WRITEBACK_BWD_ID,
+                    kernel_id=f"{KERNEL_WRITEBACK_BWD_ID}+{KERNEL_WRITEBACK_DBRANCH_BWD_ID}",
                     impl="triton_hy41_ihc_writeback_fp32",
                     family="triton",
                 )
             else:
                 dpost_2d = (g_out_3d * branch_2d_f.unsqueeze(-2)).sum(dim=-1)
+                dbranch_f = _canonical_stream_sum_fp32(g_out_3d * post_2d.unsqueeze(-1))
+                dbranch = dbranch_f.reshape(B, S, H).to(ctx.branch_dtype)
                 record_backward(
                     "hy41_ihc_writeback",
                     kernel_id="rl_engine.models.hy41_flash.ihc.reference",
@@ -348,8 +372,6 @@ class _IHCWritebackFn(torch.autograd.Function):
                     family="pytorch",
                 )
             dpost = dpost_2d.reshape(B, S, M_s)
-            dbranch_f = _canonical_stream_sum_fp32(g_out_3d * post_2d.unsqueeze(-1))
-            dbranch = dbranch_f.reshape(B, S, H).to(ctx.branch_dtype)
             dres = g_out_3d.reshape(B, S, M_s, H).to(ctx.res_dtype)
         return (
             dpost if ctx.needs_input_grad[0] else None,
@@ -377,25 +399,29 @@ class _HyperHeadFn(torch.autograd.Function):
             B, S, M_s, H = x.shape
             T = B * S
             D = M_s * H
-            x_3d = x.reshape(T, M_s, H).float()
-            flat = x_3d.reshape(T, D).contiguous()
+            x_3d = x.reshape(T, M_s, H).contiguous()
             fn_f = hc_fn.contiguous().float()
             base_f = hc_base.contiguous().float()
             scale_f = hc_scale.contiguous().float()
 
             if use_triton:
+                flat = x_3d.reshape(T, D)
                 dot, inv_rms = ihc_rms_dot_fwd_triton(flat, fn_f, rms_norm_eps)
             else:
+                flat = x_3d.float().reshape(T, D).contiguous()
                 inv_rms = torch.rsqrt(flat.square().mean(-1) + rms_norm_eps)
                 dot = flat @ fn_f.t()
 
             mixes = dot * inv_rms.unsqueeze(-1)
             pre_sig = torch.sigmoid(mixes * scale_f + base_f)
             pre = pre_sig + hc_eps
-            out_f = _canonical_stream_sum_fp32(pre.unsqueeze(-1) * x_3d)
-            out = out_f.to(x.dtype).reshape(B, S, H)
+            if use_triton:
+                out = ihc_branch_mix_fwd_triton(pre, x_3d, x.dtype).reshape(B, S, H)
+            else:
+                out_f = _canonical_stream_sum_fp32(pre.unsqueeze(-1) * x_3d.float())
+                out = out_f.to(x.dtype).reshape(B, S, H)
 
-        ctx.save_for_backward(flat, fn_f, scale_f, dot, inv_rms, mixes, pre_sig, pre, x_3d)
+        ctx.save_for_backward(x_3d, fn_f, scale_f, dot, inv_rms, mixes, pre_sig, pre)
         ctx.hc_mult = hc_mult
         ctx.orig_shape = (B, S, M_s, H)
         ctx.orig_dtype = x.dtype
@@ -404,50 +430,58 @@ class _HyperHeadFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
-        flat, fn_f, scale_f, dot, inv_rms, mixes, pre_sig, pre, x_3d = ctx.saved_tensors
+        x_3d, fn_f, scale_f, dot, inv_rms, mixes, pre_sig, pre = ctx.saved_tensors
         B, S, M_s, H = ctx.orig_shape
         T = B * S
         D = M_s * H
         hc_mult = ctx.hc_mult
-        device_type = flat.device.type
+        device_type = x_3d.device.type
 
         with torch.amp.autocast(device_type=device_type, enabled=False):
             g_out = grad_out.reshape(T, H).float()
-            g_pre = torch.zeros((T, hc_mult), device=flat.device, dtype=torch.float32)
-            for s in range(hc_mult):
-                g_pre[:, s] = (g_out * x_3d[:, s, :]).sum(dim=-1)
+            if ctx.use_triton:
+                g_pre = ihc_g_pre_bwd_triton(g_out, x_3d)
+            else:
+                x_f = x_3d.float()
+                g_pre = torch.zeros((T, hc_mult), device=x_3d.device, dtype=torch.float32)
+                for s in range(hc_mult):
+                    g_pre[:, s] = (g_out * x_f[:, s, :]).sum(dim=-1)
 
             d_lin = g_pre * pre_sig * (1.0 - pre_sig)
             g_mixes = d_lin * scale_f
-            g_base = _canonical_token_sum_fp32(d_lin)
+            g_base = _canonical_token_sum_fp32(d_lin, use_triton=ctx.use_triton)
             g_scale = _canonical_token_sum_fp32(
-                _canonical_stream_sum_fp32((d_lin * mixes).unsqueeze(-1)).squeeze(-1)
+                _canonical_stream_sum_fp32((d_lin * mixes).unsqueeze(-1)).squeeze(-1),
+                use_triton=ctx.use_triton,
             ).reshape(1)
 
             g_dot = g_mixes * inv_rms.unsqueeze(-1)
             g_inv_rms = _canonical_stream_sum_fp32((g_mixes * dot).unsqueeze(-1)).squeeze(-1)
 
             if ctx.use_triton:
-                dflat, g_fn = ihc_rms_dot_bwd_triton(flat, fn_f, g_dot, inv_rms, g_inv_rms)
+                g_x_3d, g_fn = ihc_bwd_dhidden_dfn_triton(
+                    x_3d, fn_f, g_dot, inv_rms, g_inv_rms, pre, g_out, ctx.orig_dtype
+                )
+                g_x = g_x_3d.reshape(B, S, M_s, H)
                 record_backward(
                     "hy41_hyper_head",
-                    kernel_id=f"{KERNEL_DOT_RMS_BWD_ID}+{KERNEL_DFN_BWD_ID}",
+                    kernel_id=f"{KERNEL_DHIDDEN_BWD_ID}+{KERNEL_DFN_BWD_ID}",
                     impl="triton_hy41_hyper_head_fp32",
                     family="triton",
                 )
             else:
+                flat = x_3d.float().reshape(T, D)
                 rms_coeff = -(g_inv_rms * (inv_rms**3)) / D
                 dflat = g_dot @ fn_f + rms_coeff.unsqueeze(-1) * flat
                 g_fn = g_dot.t() @ flat
+                g_x_f = dflat.reshape(T, M_s, H) + pre.unsqueeze(-1) * g_out.unsqueeze(-2)
+                g_x = g_x_f.reshape(B, S, M_s, H).to(ctx.orig_dtype)
                 record_backward(
                     "hy41_hyper_head",
                     kernel_id="rl_engine.models.hy41_flash.ihc.reference",
                     impl="pytorch_hy41_hyper_head_fp32",
                     family="pytorch",
                 )
-
-            g_x_f = dflat.reshape(T, M_s, H) + pre.unsqueeze(-1) * g_out.unsqueeze(-2)
-            g_x = g_x_f.reshape(B, S, M_s, H).to(ctx.orig_dtype)
 
         return (
             g_x if ctx.needs_input_grad[0] else None,
