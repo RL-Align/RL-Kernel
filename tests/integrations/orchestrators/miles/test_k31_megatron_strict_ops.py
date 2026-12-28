@@ -572,6 +572,9 @@ def test_kda_gated_norm_v3_tile_tree_dweight(tmp_path, rows):
 
     again = run(norm3)
     assert all(torch.equal(a, b) for a, b in zip((y3, dx3, dg3, dw3), again))  # run to run
+    # the op's default is the default contract (v3): the same bits as the explicit tile tree
+    default = run(strict_ops.make_rms_norm_gated("cuda", rb3))
+    assert all(torch.equal(a, b) for a, b in zip((y3, dx3, dg3, dw3), default))
     # batch composition: the same packed rows from a [B, S, H] batch give the same bits
     xb, gb, dyb = (t.reshape(4, rows // 4, head) if rows % 4 == 0 else t for t in (x, g, dy))
     if rows % 4 == 0:
