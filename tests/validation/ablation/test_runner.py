@@ -1323,3 +1323,21 @@ def test_subprocess_scorer_requires_context_and_default_operator():
         scorer.score(batch, GroupSelection.from_groups(GROUP_IDS))
     ref = ReferenceTorchScorer(side=ScoreSide.ROLLOUT, model=TinyCausalLM())
     assert isinstance(ref.logp_operator, NativeLogpOp)
+
+
+@pytest.mark.parametrize("actual, observed", [({"logp": "native.logp"}, "native.logp"), ({}, None)])
+def test_comparison_provenance_reports_logp_backends_without_inventing_one(actual, observed):
+    from rl_engine.validation.ablation.runner import _comparison_provenance
+    from rl_engine.validation.cross_config.divergence import runtime_identity
+
+    selection = GroupSelection.from_units({unit: "native" for unit in UNIT_IDS})
+    provenance = _comparison_provenance(
+        RuntimeProvenance(
+            requested=selection.to_dict(), normalized={}, materialized={}, actual=actual
+        ),
+        selection,
+    )
+    identity = runtime_identity(provenance.to_dict(), model_version="m", checkpoint_id="c")
+
+    assert identity["requested_backend"] == selection.unit_case("logp")
+    assert identity["actual_backend"] == observed
