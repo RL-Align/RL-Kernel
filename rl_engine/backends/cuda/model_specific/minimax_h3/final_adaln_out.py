@@ -15,9 +15,9 @@ from rl_engine.backends.cuda.model_specific.minimax_h3.adaln_row_gather import (
 from rl_engine.backends.cuda.model_specific.minimax_h3.det_linear import (
     det_linear_available,
     det_linear_backward_input,
-    det_linear_backward_weight,
     det_linear_device_supported,
     det_linear_forward,
+    det_linear_param_grads,
     silu_backward_fp32,
 )
 from rl_engine.backends.cuda.model_specific.minimax_h3.rmsnorm import h3_rmsnorm_available
@@ -74,10 +74,8 @@ class _H3FinalAdaLNOutCuda(torch.autograd.Function):
         # The table gradient stays FP32 into the projection backward; the projection's weight,
         # bias and input folds run only for the inputs that need a gradient.
         d_table = torch.cat([d_shift, d_scale], dim=1)
-        d_temb = dw = db = None
-        if need_weight or need_bias:
-            dw, *rest = det_linear_backward_weight(d_table, act, weight.dtype, with_bias=need_bias)
-            db = rest[0] if need_bias else None
+        dw, db = det_linear_param_grads(d_table, act, weight.dtype, need_weight, need_bias)
+        d_temb = None
         if need_temb:
             d_temb = silu_backward_fp32(
                 det_linear_backward_input(d_table, weight, torch.float32), temb
@@ -89,8 +87,8 @@ class _H3FinalAdaLNOutCuda(torch.autograd.Function):
             dx.view(ctx.x_shape) if need_x else None,
             d_norm_weight if need_norm_weight else None,
             d_temb,
-            dw if need_weight else None,
-            db if need_bias else None,
+            dw,
+            db,
             None,
             None,
         )
