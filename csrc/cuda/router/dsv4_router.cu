@@ -353,6 +353,8 @@ void check_topk_args(const torch::Tensor& logits, const torch::Tensor& weights,
                   logits.stride(1) == 1,
               who, ": logits must be FP32 [T, E] with unit column stride");
   const int64_t rows = logits.size(0);
+  TORCH_CHECK(weights.device() == logits.device() && ids.device() == logits.device(),
+              who, ": weights and ids must be on the logits device");
   TORCH_CHECK(weights.scalar_type() == torch::kFloat32 && weights.is_contiguous() &&
                   weights.dim() == 2 && weights.size(0) == rows && weights.size(1) == top_k,
               who, ": weights must be contiguous FP32 [T, ", top_k, "]");
@@ -371,6 +373,9 @@ void check_backward_args(const torch::Tensor& logits, const torch::Tensor& ids,
   TORCH_CHECK(ids.scalar_type() == torch::kInt32 && ids.is_contiguous() && ids.dim() == 2 &&
                   ids.size(0) == rows && ids.size(1) == top_k,
               who, ": ids must be contiguous int32 [T, ", top_k, "]");
+  TORCH_CHECK(ids.device() == logits.device() && d_weights.device() == logits.device() &&
+                  gate_weight.device() == logits.device() && dx.device() == logits.device(),
+              who, ": backward tensors must be on the logits device");
   TORCH_CHECK(d_weights.scalar_type() == torch::kFloat32 && d_weights.is_contiguous() &&
                   d_weights.dim() == 2 && d_weights.size(0) == rows &&
                   d_weights.size(1) == top_k,
@@ -475,9 +480,9 @@ void k31_router_topk(torch::Tensor logits, torch::Tensor bias, double routed_sca
   check_topk_args(logits, weights, ids, kK, "k31_router_topk");
   const int64_t rows = logits.size(0);
   TORCH_CHECK(logits.size(1) == 896, "k31_router_topk: E must be 896");
-  TORCH_CHECK(bias.is_cuda() && bias.scalar_type() == torch::kFloat32 && bias.is_contiguous() &&
+  TORCH_CHECK(bias.device() == logits.device() && bias.scalar_type() == torch::kFloat32 && bias.is_contiguous() &&
                   bias.numel() == logits.size(1),
-              "k31_router_topk: bias must be a contiguous FP32 [896]");
+              "k31_router_topk: bias must be a contiguous FP32 [896] on the logits device");
   if (rows == 0) return;
   const c10::cuda::CUDAGuard guard(logits.device());
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();

@@ -31,10 +31,10 @@ constexpr int kUnroll = 4;  // 16-byte loads in flight per thread
 __global__ void __launch_bounds__(kThreads)
     commit_kernel(const uint4* __restrict__ hist, const uint4* __restrict__ prefix,
                   uint4* __restrict__ out, int64_t hist_units, int64_t prefix_units) {
-  const int64_t tok = blockIdx.y;
+  const int64_t tok = blockIdx.x;
   const int64_t row_units = hist_units + prefix_units;
-  const int64_t base = static_cast<int64_t>(blockIdx.x) * (kThreads * kUnroll) + threadIdx.x;
-  const uint4* h = hist + tok * hist_units;
+  const int64_t base = static_cast<int64_t>(blockIdx.y) * (kThreads * kUnroll) + threadIdx.x;
+  const uint4* h = hist_units ? hist + tok * hist_units : nullptr;
   const uint4* p = prefix + tok * prefix_units;
   uint4* o = out + tok * row_units;
   uint4 v[kUnroll];
@@ -64,25 +64,25 @@ void k31_attn_res_history_commit_cuda(std::optional<torch::Tensor> hist, torch::
   const uint4* hp = nullptr;
   if (hist.has_value()) {
     const torch::Tensor& hs = *hist;
-    TORCH_CHECK(hs.is_cuda() && hs.is_contiguous() && hs.dim() == 3 && hs.size(0) == T &&
+    TORCH_CHECK(hs.device() == prefix.device() && hs.is_contiguous() && hs.dim() == 3 && hs.size(0) == T &&
                     hs.size(2) == H && hs.scalar_type() == prefix.scalar_type(),
                 "k31_attn_res_history: hist must be contiguous [T, k, H] of the prefix dtype");
     k = hs.size(1);
     hp = reinterpret_cast<const uint4*>(hs.data_ptr());
   }
-  TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 3 && out.size(0) == T &&
+  TORCH_CHECK(out.device() == prefix.device() && out.is_contiguous() && out.dim() == 3 && out.size(0) == T &&
                   out.size(1) == k + 1 && out.size(2) == H &&
                   out.scalar_type() == prefix.scalar_type(),
               "k31_attn_res_history: out must be contiguous [T, k + 1, H] of the prefix dtype");
-  TORCH_CHECK(T <= 65535, "k31_attn_res_history: too many tokens for one grid dimension");
-  if (T == 0) return;
+  if (T == 0 || H == 0) return;
   const int64_t prefix_units = H * esz / 16;
   const int64_t hist_units = k * prefix_units;
   const int64_t row_units = hist_units + prefix_units;
   const c10::cuda::CUDAGuard guard(prefix.device());
   constexpr int64_t per_block = static_cast<int64_t>(kThreads) * kUnroll;
-  const dim3 grid(static_cast<unsigned>((row_units + per_block - 1) / per_block),
-                  static_cast<unsigned>(T));
+  const int64_t tiles = (row_units + per_block - 1) / per_block;
+  TORCH_CHECK(T <= 2147483647 && tiles <= 65535, "k31_attn_res_history: grid too large");
+  const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(tiles));
   commit_kernel<<<grid, kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
       hp, reinterpret_cast<const uint4*>(prefix.data_ptr()),
       reinterpret_cast<uint4*>(out.data_ptr()), hist_units, prefix_units);
