@@ -18,9 +18,13 @@ Implements issue #563 task 38 on top of PR #892's Ascend rollout hooks:
 from __future__ import annotations
 
 import importlib
+import math
+import sys
 import weakref
 from collections.abc import Callable, Iterable, Mapping
+from copy import copy
 from dataclasses import dataclass
+from types import MethodType
 from typing import Any
 
 import torch
@@ -31,11 +35,15 @@ from rl_engine.integrations.common.linear_logp import (
 )
 from rl_engine.integrations.common.operators import _require_ffn_accelerator, _weight
 from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
+from rl_engine.ops.rope.rope import build_rope_cos_sin, resolve_rotary_dim
 from rl_engine.reference.moe_numerical._tree import adjacent_tree
 from rl_engine.runtime.plan import Implementation
 
 ASCEND_MOE_BACKEND_ID = "rlkernel.ascend.qwen3_moe.deterministic.v1"
+_ACL_FORMAT_ND = 2
+_MOE_SUPPORTED_HEAD_DIMS = (128, 256)
 _MOE_PATCH_MARKER = "__rl_kernel_original_vllm_moe_forward__"
+_MOE_INIT_PATCH_MARKER = "__rl_kernel_original_vllm_moe_init__"
 _MOE_LOGITS_PATCH_MARKER = "__rl_kernel_original_vllm_moe_compute_logits__"
 _MOE_ATTN_PATCH_MARKER = "__rl_kernel_original_vllm_moe_attn_init__"
 _MOE_ASCEND_ATTN_PATCH_MARKER = "__rl_kernel_original_vllm_moe_ascend_attn_init__"
@@ -43,16 +51,21 @@ _MOE_ASCEND_QK_PATCH_MARKER = "__rl_kernel_original_vllm_moe_ascend_qk_init__"
 _MOE_ASCEND_ATTN_BOUND_ATTR = "_rl_kernel_ascend_attention_bound"
 _MOE_ASCEND_QK_BOUND_ATTR = "_rl_kernel_ascend_qk_bound"
 _MOE_ASCEND_BLOCK_NORM_BOUND_ATTR = "_rl_kernel_ascend_block_norm_bound"
+_MOE_LAYER_BINDING_ATTR = "_rl_kernel_moe_layer_binding"
+_MOE_GDN_BOUND_ATTR = "_rl_kernel_gdn_bound"
 _MOE_WEIGHT_CACHE_ATTR = "_rl_kernel_moe_weight_cache"
 # Shared with vllm/runtime.py so marked MoE attention and LM-head projections
 # always hit strict GEMM and share tied-weight guards.
 STRICT_PROJECTION_MARKER = "__rl_kernel_strict_attention_projection__"
 STRICT_LM_HEAD_TIED_MARKER = "_rl_kernel_lm_head_tied_weight"
 
-# Candidate vLLM model modules for Qwen3 / Qwen3.6 MoE variants.
+# Candidate vLLM model modules for Qwen3 / Qwen3.5 / Qwen3.6 MoE variants
+# (including real vLLM 0.18.0 qwen3_5.py class names).
 _MOE_BLOCK_CANDIDATES: tuple[tuple[str, str], ...] = (
     ("vllm.model_executor.models.qwen3_moe", "Qwen3MoeSparseMoeBlock"),
     ("vllm.model_executor.models.qwen3_next", "Qwen3NextSparseMoeBlock"),
+    ("vllm.model_executor.models.qwen3_5", "Qwen3_5SparseMoeBlock"),
+    ("vllm.model_executor.models.qwen3_5", "Qwen3_5MoeSparseMoeBlock"),
     ("vllm.model_executor.models.qwen3_5_moe", "Qwen3_5MoeSparseMoeBlock"),
     ("vllm.model_executor.models.qwen3_6_moe", "Qwen3_6MoeSparseMoeBlock"),
 )
@@ -60,13 +73,19 @@ _MOE_BLOCK_CANDIDATES: tuple[tuple[str, str], ...] = (
 _MOE_CAUSAL_LM_CANDIDATES: tuple[tuple[str, str], ...] = (
     ("vllm.model_executor.models.qwen3_moe", "Qwen3MoeForCausalLM"),
     ("vllm.model_executor.models.qwen3_next", "Qwen3NextForCausalLM"),
+    ("vllm.model_executor.models.qwen3_5", "Qwen3_5ForCausalLM"),
+    ("vllm.model_executor.models.qwen3_5", "Qwen3_5MoeForCausalLM"),
+    ("vllm.model_executor.models.qwen3_5", "Qwen3_5MoeForConditionalGeneration"),
     ("vllm.model_executor.models.qwen3_5_moe", "Qwen3_5MoeForCausalLM"),
+    ("vllm.model_executor.models.qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
     ("vllm.model_executor.models.qwen3_6_moe", "Qwen3_6MoeForCausalLM"),
 )
 
 _MOE_ATTENTION_CANDIDATES: tuple[tuple[str, str], ...] = (
     ("vllm.model_executor.models.qwen3_moe", "Qwen3MoeAttention"),
     ("vllm.model_executor.models.qwen3_next", "Qwen3NextAttention"),
+    ("vllm.model_executor.models.qwen3_5", "Qwen3_5Attention"),
+    ("vllm.model_executor.models.qwen3_5", "Qwen3_5MoeAttention"),
     ("vllm.model_executor.models.qwen3_5_moe", "Qwen3_5MoeAttention"),
     ("vllm.model_executor.models.qwen3_6_moe", "Qwen3_6MoeAttention"),
 )
@@ -74,6 +93,8 @@ _MOE_ATTENTION_CANDIDATES: tuple[tuple[str, str], ...] = (
 _MOE_MODEL_CANDIDATES: tuple[tuple[str, str], ...] = (
     ("vllm.model_executor.models.qwen3_moe", "Qwen3MoeModel"),
     ("vllm.model_executor.models.qwen3_next", "Qwen3NextModel"),
+    ("vllm.model_executor.models.qwen3_5", "Qwen3_5Model"),
+    ("vllm.model_executor.models.qwen3_5", "Qwen3_5MoeModel"),
     ("vllm.model_executor.models.qwen3_5_moe", "Qwen3_5MoeModel"),
     ("vllm.model_executor.models.qwen3_6_moe", "Qwen3_6MoeModel"),
 )
@@ -192,7 +213,65 @@ def _split_gate_up_2d(weight: torch.Tensor, name: str) -> tuple[torch.Tensor, to
     if weight.ndim != 2 or weight.size(0) % 2 != 0:
         raise ValueError(f"{name} must be 2-D [2*I, H], got {tuple(weight.shape)}")
     gate, up = weight.chunk(2, dim=0)
-    return gate.contiguous(), up.contiguous()
+    return gate, up
+
+
+def _get_npu_format(tensor: torch.Tensor) -> int | str | None:
+    """Return NPU tensor storage format when detectable, else None."""
+
+    if bool(getattr(tensor, "_is_fractal_nz", False)):
+        return "FRACTAL_NZ"
+    explicit = getattr(tensor, "_npu_format", None)
+    if explicit is not None:
+        return explicit
+    torch_npu = sys.modules.get("torch_npu")
+    if torch_npu is None and tensor.device.type == "npu":
+        try:
+            torch_npu = importlib.import_module("torch_npu")
+        except ImportError:
+            torch_npu = None
+    get_fmt = getattr(torch_npu, "get_npu_format", None)
+    if callable(get_fmt) and (tensor.device.type == "npu" or torch_npu is not None):
+        if tensor.device.type == "npu" or getattr(torch_npu, "_rl_kernel_test_hook", False):
+            return int(get_fmt(tensor))
+    return None
+
+
+def _require_nd_npu_format(tensor: torch.Tensor, name: str) -> None:
+    """Fail closed if a weight tensor is in ACL FRACTAL_NZ or any non-ND format."""
+
+    fmt = _get_npu_format(tensor)
+    if fmt is None:
+        return
+    if fmt in (_ACL_FORMAT_ND, "ND", "ACL_FORMAT_ND"):
+        return
+    raise RuntimeError(
+        f"strict Ascend MoE requires canonical ND weight format for {name}, "
+        f"got NPU format {fmt!r} (FRACTAL_NZ / non-ND weights are unsupported; "
+        "set skip_weight_nz_conversion=True before weight loading)"
+    )
+
+
+def _mark_moe_skip_weight_nz_conversion(module: Any) -> None:
+    """Request canonical ND weights on MoE modules so Ascend skips FRACTAL_NZ."""
+
+    targets: list[Any] = [module]
+    for attr in ("gate", "experts", "shared_expert", "shared_experts", "shared_expert_gate"):
+        sub = getattr(module, attr, None)
+        if sub is not None:
+            targets.append(sub)
+            quant = getattr(sub, "quant_method", None)
+            if quant is not None:
+                targets.append(quant)
+            for proj_attr in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
+                proj = getattr(sub, proj_attr, None)
+                if proj is not None:
+                    targets.append(proj)
+    for target in targets:
+        try:
+            setattr(target, "skip_weight_nz_conversion", True)
+        except (AttributeError, TypeError):
+            pass
 
 
 def _extract_shared_expert_raw_weights(
@@ -279,14 +358,19 @@ def _resolve_moe_config(module: Any, num_experts: int) -> tuple[int, bool, str]:
     return top_k_int, renormalize, scoring_name
 
 
-def _tensor_cache_signature(tensor: torch.Tensor) -> tuple[Any, ...] | None:
-    if tensor.is_inference():
-        # PyTorch inference tensors do not track _version, so in-place writes
-        # cannot be detected safely; bypass caching for them.
-        return None
+def _tensor_view_signature(tensor: torch.Tensor) -> tuple[Any, ...]:
+    """Identify raw tensor storage/geometry without relying on ``_version``.
+
+    All extracted weights are zero-copy views over the raw source tensors, so
+    in-place ``param.data.add_()`` / ``.copy_()`` under ``inference_mode()``
+    propagates through the views automatically, while storage reassignment
+    (``param.data = new_t``), attribute swaps, or shape/stride/dtype changes
+    invalidate the cached view descriptor via ``data_ptr`` + ``weakref``.
+    """
+
     return (
         int(tensor.data_ptr()),
-        int(tensor._version),
+        int(tensor.storage_offset()),
         tuple(tensor.shape),
         tuple(tensor.stride()),
         tensor.dtype,
@@ -297,23 +381,27 @@ def _tensor_cache_signature(tensor: torch.Tensor) -> tuple[Any, ...] | None:
 def _build_weight_cache_key(
     meta: tuple[Any, ...],
     raw_tensors: tuple[torch.Tensor, ...],
-) -> tuple[Any, ...] | None:
-    signatures: list[tuple[Any, ...]] = []
-    for tensor in raw_tensors:
-        sig = _tensor_cache_signature(tensor)
-        if sig is None:
-            return None
-        signatures.append(sig)
-    return (meta, tuple(signatures))
+) -> tuple[Any, ...]:
+    return (meta, tuple(_tensor_view_signature(tensor) for tensor in raw_tensors))
+
+
+def invalidate_qwen_moe_weight_cache(module: Any | None = None) -> None:
+    """Explicitly clear cached zero-copy MoE weight views on ``module``."""
+
+    if module is None:
+        return
+    if hasattr(module, _MOE_WEIGHT_CACHE_ATTR):
+        try:
+            delattr(module, _MOE_WEIGHT_CACHE_ATTR)
+        except (AttributeError, TypeError):
+            pass
 
 
 def _lookup_weight_cache(
     module: Any,
-    cache_key: tuple[Any, ...] | None,
+    cache_key: tuple[Any, ...],
     raw_tensors: tuple[torch.Tensor, ...],
 ) -> Qwen3MoeRolloutWeights | None:
-    if cache_key is None:
-        return None
     cached = getattr(module, _MOE_WEIGHT_CACHE_ATTR, None)
     if not isinstance(cached, tuple) or len(cached) != 3:
         return None
@@ -328,12 +416,10 @@ def _lookup_weight_cache(
 
 def _store_weight_cache(
     module: Any,
-    cache_key: tuple[Any, ...] | None,
+    cache_key: tuple[Any, ...],
     raw_tensors: tuple[torch.Tensor, ...],
     weights: Qwen3MoeRolloutWeights,
 ) -> None:
-    if cache_key is None:
-        return
     try:
         refs = tuple(weakref.ref(tensor) for tensor in raw_tensors)
         setattr(module, _MOE_WEIGHT_CACHE_ATTR, (cache_key, refs, weights))
@@ -341,13 +427,107 @@ def _store_weight_cache(
         pass
 
 
-def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
-    """Extract normalized router, routed-expert, and shared-expert weights.
+def _resolve_fused_moe_w13_w2_layout(
+    module: Any,
+    experts: Any,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    *,
+    num_experts: int,
+    hidden_size: int,
+) -> str:
+    """Disambiguate canonical ``[E, 2I, H]/[E, H, I]`` vs transposed ``[E, H, 2I]/[E, I, H]``."""
 
-    Caches normalized/transposed weight views per module keyed on raw tensor
-    identity (weakref), ``data_ptr()``, ``_version``, shape, stride, dtype,
-    device, and MoE config so repeated forwards avoid redundant transposes
-    while immediately invalidating on weight swaps or in-place updates.
+    if w13.ndim != 3 or w2.ndim != 3:
+        raise ValueError(
+            f"FusedMoE weights must be 3-D, got w13={tuple(w13.shape)} w2={tuple(w2.shape)}"
+        )
+    if int(w13.size(0)) != num_experts or int(w2.size(0)) != num_experts:
+        raise ValueError("FusedMoE expert count does not match router gate")
+
+    is_canonical = (
+        int(w13.size(2)) == hidden_size
+        and int(w13.size(1)) % 2 == 0
+        and int(w13.size(1)) > 0
+        and int(w2.size(1)) == hidden_size
+        and int(w2.size(2)) == int(w13.size(1)) // 2
+    )
+    is_transposed = (
+        int(w13.size(1)) == hidden_size
+        and int(w13.size(2)) % 2 == 0
+        and int(w13.size(2)) > 0
+        and int(w2.size(2)) == hidden_size
+        and int(w2.size(1)) == int(w13.size(2)) // 2
+    )
+
+    explicit_layout = getattr(
+        experts,
+        "_rl_kernel_w13_layout",
+        getattr(experts, "w13_weight_layout", None),
+    )
+    if explicit_layout is not None:
+        norm_layout = str(explicit_layout).strip().lower()
+        if norm_layout in {"canonical", "vllm_fused_moe", "e_2i_h"}:
+            if not is_canonical:
+                raise ValueError(
+                    f"explicit canonical layout mismatches w13={tuple(w13.shape)} "
+                    f"w2={tuple(w2.shape)} for hidden_size={hidden_size}"
+                )
+            is_transposed = False
+        elif norm_layout in {
+            "transposed",
+            "ascend_transposed",
+            "vllm_ascend_fused_moe_transposed",
+            "e_h_2i",
+        }:
+            if not is_transposed:
+                raise ValueError(
+                    f"explicit transposed layout mismatches w13={tuple(w13.shape)} "
+                    f"w2={tuple(w2.shape)} for hidden_size={hidden_size}"
+                )
+            is_canonical = False
+        else:
+            raise ValueError(f"unsupported explicit FusedMoE layout {explicit_layout!r}")
+
+    expected_inter = (
+        getattr(experts, "intermediate_size_per_partition", None)
+        or getattr(experts, "moe_intermediate_size", None)
+        or getattr(module, "moe_intermediate_size", None)
+        or getattr(module, "intermediate_size", None)
+    )
+    if expected_inter is not None:
+        inter_int = int(expected_inter)
+        if is_canonical and int(w2.size(2)) != inter_int:
+            is_canonical = False
+        if is_transposed and int(w2.size(1)) != inter_int:
+            is_transposed = False
+
+    if is_canonical and is_transposed:
+        raise ValueError(
+            f"ambiguous FusedMoE w13/w2 orientation: w13={tuple(w13.shape)} "
+            f"w2={tuple(w2.shape)} hidden_size={hidden_size}; specify "
+            "experts._rl_kernel_w13_layout explicitly"
+        )
+    if is_canonical:
+        return "vllm_fused_moe"
+    if is_transposed:
+        return "vllm_ascend_fused_moe_transposed"
+    raise ValueError(
+        f"FusedMoE hidden/intermediate dimensions do not match router gate "
+        f"(hidden_size={hidden_size}, w13={tuple(w13.shape)}, w2={tuple(w2.shape)})"
+    )
+
+
+def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
+    """Extract normalized zero-copy views for router, routed, and shared weights.
+
+    Supports canonical vLLM ``FusedMoE`` (``[E, 2I, H]``/``[E, H, I]``),
+    ``AscendUnquantizedFusedMoEMethod`` post-load transposed ``w13``/``w2``
+    (``[E, H, 2I]``/``[E, I, H]``), PR #716 HF transposed tensors, and
+    per-expert modules. All returned weight slices are zero-copy views backed
+    by the source tensors so in-place ``param.data`` updates under
+    ``torch.inference_mode()`` take effect immediately without upfront
+    all-expert transpositions.
     """
 
     gate_module = getattr(module, "gate", None)
@@ -358,12 +538,22 @@ def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
         raise ValueError(
             f"MoE router weight must be 2-D [E, H], got {tuple(raw_router_weight.shape)}"
         )
+    _require_nd_npu_format(raw_router_weight, "gate.weight")
     num_experts, hidden_size = int(raw_router_weight.size(0)), int(raw_router_weight.size(1))
     top_k, renormalize, scoring_func = _resolve_moe_config(module, num_experts)
 
     experts = getattr(module, "experts", None)
     if experts is None:
         raise RuntimeError("strict Ascend MoE block is missing experts container")
+    if (
+        bool(getattr(experts, "is_nz_format", False))
+        or bool(getattr(experts, "enable_nz", False))
+        or bool(getattr(getattr(experts, "quant_method", None), "use_nz", False))
+    ):
+        raise RuntimeError(
+            "strict Ascend MoE requires canonical ND expert weights; "
+            "FRACTAL_NZ / enable_nz weights are unsupported"
+        )
 
     w13 = getattr(experts, "w13_weight", None)
     w2 = getattr(experts, "w2_weight", None)
@@ -374,20 +564,22 @@ def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
     raw_tensors_list: list[torch.Tensor] = [raw_router_weight]
 
     if isinstance(w13, torch.Tensor) and isinstance(w2, torch.Tensor):
-        # vLLM FusedMoE layout: w13 [E, 2*I, H], w2 [E, H, I]
-        if w13.ndim != 3 or w2.ndim != 3:
-            raise ValueError(
-                f"FusedMoE weights must be 3-D, got w13={tuple(w13.shape)} w2={tuple(w2.shape)}"
-            )
-        if int(w13.size(0)) != num_experts or int(w2.size(0)) != num_experts:
-            raise ValueError("FusedMoE expert count does not match router gate")
-        if int(w13.size(2)) != hidden_size or int(w2.size(1)) != hidden_size:
-            raise ValueError("FusedMoE hidden dimension does not match router gate")
-        layout = "vllm_fused_moe"
+        _require_nd_npu_format(w13, "experts.w13_weight")
+        _require_nd_npu_format(w2, "experts.w2_weight")
+        layout = _resolve_fused_moe_w13_w2_layout(
+            module,
+            experts,
+            w13,
+            w2,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+        )
         raw_tensors_list.extend((w13, w2))
     elif isinstance(hf_gate_up, torch.Tensor) and isinstance(hf_down, torch.Tensor):
         # PR #716 / HF Qwen3.6 layout:
         # gate_up_proj [E, H, 2*I], down_proj [E, I, H]
+        _require_nd_npu_format(hf_gate_up, "experts.gate_up_proj")
+        _require_nd_npu_format(hf_down, "experts.down_proj")
         if hf_gate_up.ndim != 3 or hf_down.ndim != 3:
             raise ValueError(
                 "HF MoE weights must be 3-D, got "
@@ -411,12 +603,17 @@ def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
             if gate_up_mod is not None:
                 gu_w = _weight(gate_up_mod, f"experts[{idx}].gate_up_proj")
                 d_w = _weight(getattr(expert, "down_proj"), f"experts[{idx}].down_proj")
+                _require_nd_npu_format(gu_w, f"experts[{idx}].gate_up_proj")
+                _require_nd_npu_format(d_w, f"experts[{idx}].down_proj")
                 per_expert_raw.append(("fused", (gu_w,), d_w))
                 raw_tensors_list.extend((gu_w, d_w))
             else:
                 g_w = _weight(getattr(expert, "gate_proj"), f"experts[{idx}].gate_proj")
                 u_w = _weight(getattr(expert, "up_proj"), f"experts[{idx}].up_proj")
                 d_w = _weight(getattr(expert, "down_proj"), f"experts[{idx}].down_proj")
+                _require_nd_npu_format(g_w, f"experts[{idx}].gate_proj")
+                _require_nd_npu_format(u_w, f"experts[{idx}].up_proj")
+                _require_nd_npu_format(d_w, f"experts[{idx}].down_proj")
                 per_expert_raw.append(("split", (g_w, u_w), d_w))
                 raw_tensors_list.extend((g_w, u_w, d_w))
     else:
@@ -428,6 +625,12 @@ def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
     shared_kind, shared_gu_raw, shared_down_raw, shared_gate_raw = (
         _extract_shared_expert_raw_weights(module)
     )
+    for idx, t in enumerate(shared_gu_raw):
+        _require_nd_npu_format(t, f"shared_expert.gate_up[{idx}]")
+    if shared_down_raw is not None:
+        _require_nd_npu_format(shared_down_raw, "shared_expert.down_proj")
+    if shared_gate_raw is not None:
+        _require_nd_npu_format(shared_gate_raw, "shared_expert_gate")
     raw_tensors_list.extend(shared_gu_raw)
     if shared_down_raw is not None:
         raw_tensors_list.append(shared_down_raw)
@@ -449,7 +652,9 @@ def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
     if cached_weights is not None:
         return cached_weights
 
-    router_weight = raw_router_weight.contiguous()
+    # Build zero-copy views only; active expert slices are materialized lazily
+    # during execution so in-place param.data mutations always stay fresh and
+    # inactive experts incur zero memory/copy overhead.
     gate_list: list[torch.Tensor] = []
     up_list: list[torch.Tensor] = []
     down_list: list[torch.Tensor] = []
@@ -460,28 +665,32 @@ def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
             g_w, u_w = _split_gate_up_2d(w13[idx], f"experts.w13_weight[{idx}]")
             gate_list.append(g_w)
             up_list.append(u_w)
-            down_list.append(w2[idx].contiguous())
+            down_list.append(w2[idx])
+    elif layout == "vllm_ascend_fused_moe_transposed":
+        assert isinstance(w13, torch.Tensor) and isinstance(w2, torch.Tensor)
+        for idx in range(num_experts):
+            # Zero-copy transposed views: [H, 2*I].t() -> [2*I, H], [I, H].t() -> [H, I].
+            g_w, u_w = _split_gate_up_2d(w13[idx].t(), f"experts.w13_weight[{idx}]")
+            gate_list.append(g_w)
+            up_list.append(u_w)
+            down_list.append(w2[idx].t())
     elif layout == "qwen36_hf_transposed":
         assert isinstance(hf_gate_up, torch.Tensor) and isinstance(hf_down, torch.Tensor)
         for idx in range(num_experts):
-            # Transpose [H, 2*I] -> [2*I, H] and [I, H] -> [H, I] for linear().
-            g_w, u_w = _split_gate_up_2d(
-                hf_gate_up[idx].t().contiguous(),
-                f"experts.gate_up_proj[{idx}]",
-            )
+            g_w, u_w = _split_gate_up_2d(hf_gate_up[idx].t(), f"experts.gate_up_proj[{idx}]")
             gate_list.append(g_w)
             up_list.append(u_w)
-            down_list.append(hf_down[idx].t().contiguous())
+            down_list.append(hf_down[idx].t())
     else:
         for idx, (kind, gu_tensors, d_w) in enumerate(per_expert_raw):
             if kind == "fused":
                 g_w, u_w = _split_gate_up_2d(gu_tensors[0], f"experts[{idx}].gate_up_proj")
             else:
-                g_w = gu_tensors[0].contiguous()
-                u_w = gu_tensors[1].contiguous()
+                g_w = gu_tensors[0]
+                u_w = gu_tensors[1]
             gate_list.append(g_w)
             up_list.append(u_w)
-            down_list.append(d_w.contiguous())
+            down_list.append(d_w)
 
     shared_gate_w: torch.Tensor | None = None
     shared_up_w: torch.Tensor | None = None
@@ -491,19 +700,17 @@ def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
         shared_gate_w, shared_up_w = _split_gate_up_2d(
             shared_gu_raw[0], "shared_expert.gate_up_proj"
         )
-        assert shared_down_raw is not None
-        shared_down_w = shared_down_raw.contiguous()
+        shared_down_w = shared_down_raw
     elif shared_kind == "split":
-        shared_gate_w = shared_gu_raw[0].contiguous()
-        shared_up_w = shared_gu_raw[1].contiguous()
-        assert shared_down_raw is not None
-        shared_down_w = shared_down_raw.contiguous()
+        shared_gate_w = shared_gu_raw[0]
+        shared_up_w = shared_gu_raw[1]
+        shared_down_w = shared_down_raw
     if shared_gate_raw is not None:
-        shared_expert_gate_w = shared_gate_raw.contiguous()
+        shared_expert_gate_w = shared_gate_raw
 
     weights = Qwen3MoeRolloutWeights(
         layout=layout,
-        router_weight=router_weight,
+        router_weight=raw_router_weight,
         num_experts=num_experts,
         top_k=top_k,
         renormalize=renormalize,
@@ -643,29 +850,114 @@ def pairwise_combine_slots(weighted_slots: torch.Tensor) -> torch.Tensor:
     return adjacent_tree(weighted_slots.to(dtype=torch.float32))
 
 
-def _is_graph_capturing() -> bool:
-    """Return True when Dynamo compilation or ACL/CUDA stream graph capture is active."""
+def _should_probe_stream_capture(backend_name: str, backend: Any, device_type: str | None) -> bool:
+    if backend is None or not callable(getattr(backend, "is_current_stream_capturing", None)):
+        return False
+    if device_type == backend_name:
+        return True
+    is_available = getattr(backend, "is_available", None)
+    if callable(is_available):
+        try:
+            return bool(is_available())
+        except Exception as exc:
+            raise RuntimeError(
+                f"failed to query {backend_name}.is_available() while verifying "
+                "graph-capture state; deterministic Ascend MoE rollout requires "
+                "enforce_eager=True"
+            ) from exc
+    # A lightweight/mocked backend (e.g. torch.npu without is_available) exposing
+    # is_current_stream_capturing must be probed and fail closed on error.
+    return backend_name == "npu"
+
+
+def _is_graph_capturing(*, device_type: str | None = None) -> bool:
+    """Return True when Dynamo compilation or ACL/CUDA stream graph capture is active.
+
+    Never swallows errors from an active backend's stream-capture probe: if
+    stream-capture state cannot be verified, raises ``RuntimeError`` (fail closed).
+    """
 
     if torch._dynamo.is_compiling():
         return True
     for backend_name in ("npu", "cuda"):
         backend = getattr(torch, backend_name, None)
-        probe = getattr(backend, "is_current_stream_capturing", None)
-        if callable(probe):
-            try:
-                if bool(probe()):
-                    return True
-            except Exception:
-                pass
+        if not _should_probe_stream_capture(backend_name, backend, device_type):
+            continue
+        probe = getattr(backend, "is_current_stream_capturing")
+        try:
+            if bool(probe()):
+                return True
+        except Exception as exc:
+            raise RuntimeError(
+                f"failed to verify {backend_name} stream graph-capture state; "
+                "deterministic Ascend MoE rollout requires enforce_eager=True"
+            ) from exc
     try:
         from vllm_ascend.ascend_forward_context import _EXTRA_CTX
     except ImportError:
         return False
-    return bool(getattr(_EXTRA_CTX, "capturing", False))
+    try:
+        return bool(getattr(_EXTRA_CTX, "capturing", False))
+    except Exception as exc:
+        raise RuntimeError(
+            "failed to verify vllm_ascend graph-capture state; "
+            "deterministic Ascend MoE rollout requires enforce_eager=True"
+        ) from exc
 
 
-def _require_eager_moe_execution() -> None:
-    if _is_graph_capturing():
+def _check_vllm_config_enforce_eager(config: Any) -> None:
+    if config is None:
+        return
+    model_cfg = getattr(config, "model_config", None)
+    enforce_eager = getattr(model_cfg, "enforce_eager", None)
+    if enforce_eager is False:
+        raise RuntimeError(
+            "deterministic Ascend MoE rollout requires enforce_eager=True "
+            "(got enforce_eager=False)"
+        )
+    comp_cfg = getattr(config, "compilation_config", None)
+    if comp_cfg is not None:
+        mode = getattr(comp_cfg, "cudagraph_mode", None)
+        mode_name = getattr(mode, "name", mode)
+        if mode_name not in (None, "", "NONE", "none", 0):
+            raise RuntimeError(
+                "deterministic Ascend MoE rollout requires enforce_eager=True "
+                f"and no graph capture (got cudagraph_mode={mode_name!r})"
+            )
+
+
+def _require_eager_vllm_config(target: Any = None) -> None:
+    """Fail closed when any visible vLLM config disables ``enforce_eager``."""
+
+    candidates: list[Any] = []
+    if target is not None:
+        if hasattr(target, "model_config") or hasattr(target, "compilation_config"):
+            candidates.append(target)
+        cfg = getattr(target, "vllm_config", None)
+        if cfg is not None:
+            candidates.append(cfg)
+        experts = getattr(target, "experts", None)
+        exp_cfg = getattr(experts, "vllm_config", None)
+        if exp_cfg is not None:
+            candidates.append(exp_cfg)
+    vllm_cfg_mod = sys.modules.get("vllm.config")
+    get_curr = getattr(vllm_cfg_mod, "get_current_vllm_config", None)
+    if callable(get_curr):
+        try:
+            curr_cfg = get_curr()
+        except Exception:
+            curr_cfg = None
+        if curr_cfg is not None:
+            candidates.append(curr_cfg)
+    for cfg in candidates:
+        _check_vllm_config_enforce_eager(cfg)
+
+
+def _require_eager_moe_execution(
+    target: Any = None, *, device_type: str | None = None
+) -> None:
+    _require_eager_vllm_config(target)
+    if _is_graph_capturing(device_type=device_type):
         raise RuntimeError(
             "deterministic Ascend MoE rollout routing does not support graph capture; "
             "enforce_eager=True is required"
@@ -726,14 +1018,14 @@ class VllmAscendMoEOperator:
     ) -> torch.Tensor:
         """Batch-invariant TP=1/EP=1 MoE forward over DetGemm + SwiGLU."""
 
-        _require_eager_moe_execution()
+        _require_eager_moe_execution(device_type=hidden_2d.device.type)
         gemm = self._resolve_gemm()
         swiglu = self._resolve_swiglu()
         num_tokens, hidden_size = int(hidden_2d.size(0)), int(hidden_2d.size(1))
         if num_tokens == 0:
             return hidden_2d.clone()
 
-        router_logits = gemm.linear(hidden_2d, weights.router_weight)
+        router_logits = gemm.linear(hidden_2d, weights.router_weight.contiguous())
         router_fn = (
             self._router_backend
             if self._router_backend is not None
@@ -783,10 +1075,16 @@ class VllmAscendMoEOperator:
             slot_ids = slot_order[offset:next_offset]
             offset = next_offset
             expert_in = hidden_2d.index_select(0, token_ids).contiguous()
-            gate_out = gemm.linear(expert_in, weights.expert_gate_weights[expert_id])
-            up_out = gemm.linear(expert_in, weights.expert_up_weights[expert_id])
+            gate_out = gemm.linear(
+                expert_in, weights.expert_gate_weights[expert_id].contiguous()
+            )
+            up_out = gemm.linear(
+                expert_in, weights.expert_up_weights[expert_id].contiguous()
+            )
             activated = swiglu(gate_out, up_out)
-            expert_out = gemm.linear(activated, weights.expert_down_weights[expert_id])
+            expert_out = gemm.linear(
+                activated, weights.expert_down_weights[expert_id].contiguous()
+            )
             slot_outputs[token_ids, slot_ids] = expert_out.to(dtype=torch.float32)
 
         acc = pairwise_combine_slots(slot_outputs * topk_weights.unsqueeze(-1))
@@ -794,14 +1092,16 @@ class VllmAscendMoEOperator:
         if weights.shared_gate_weight is not None:
             assert weights.shared_up_weight is not None
             assert weights.shared_down_weight is not None
-            s_gate = gemm.linear(hidden_2d, weights.shared_gate_weight)
-            s_up = gemm.linear(hidden_2d, weights.shared_up_weight)
+            s_gate = gemm.linear(hidden_2d, weights.shared_gate_weight.contiguous())
+            s_up = gemm.linear(hidden_2d, weights.shared_up_weight.contiguous())
             s_act = swiglu(s_gate, s_up)
-            s_out = gemm.linear(s_act, weights.shared_down_weight).to(dtype=torch.float32)
+            s_out = gemm.linear(s_act, weights.shared_down_weight.contiguous()).to(
+                dtype=torch.float32
+            )
             if weights.shared_expert_gate_weight is not None:
-                gate_val = gemm.linear(hidden_2d, weights.shared_expert_gate_weight).to(
-                    dtype=torch.float32
-                )
+                gate_val = gemm.linear(
+                    hidden_2d, weights.shared_expert_gate_weight.contiguous()
+                ).to(dtype=torch.float32)
                 s_out = s_out * torch.sigmoid(gate_val)
             acc = acc + s_out
 
@@ -818,7 +1118,7 @@ class VllmAscendMoEOperator:
         }
 
     def __call__(self, module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
-        _require_eager_moe_execution()
+        _require_eager_moe_execution(module, device_type=hidden_states.device.type)
         platform = _require_ffn_accelerator(hidden_states)
         if platform != "npu":
             raise RuntimeError(f"VllmAscendMoEOperator requires NPU tensors, got {platform}")
@@ -951,8 +1251,24 @@ def patch_qwen_moe_ffn(
             )
             integration.install_operator("ffn", dispatcher)
 
+    strict_ffn = integration.plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
     installed: list[str] = []
     for cls in resolved:
+        if strict_ffn and not hasattr(cls, _MOE_INIT_PATCH_MARKER):
+            original_init = cls.__init__
+
+            def wrapped_init(
+                instance: Any,
+                *args: Any,
+                _original_init: Any = original_init,
+                **kwargs: Any,
+            ) -> None:
+                _original_init(instance, *args, **kwargs)
+                _require_eager_vllm_config(instance)
+                _mark_moe_skip_weight_nz_conversion(instance)
+
+            _patch_moe_class_attr(cls, _MOE_INIT_PATCH_MARKER, original_init)
+            _patch_moe_class_attr(cls, "__init__", wrapped_init)
         if hasattr(cls, _MOE_PATCH_MARKER):
             continue
         original = cls.forward
@@ -1124,6 +1440,435 @@ def patch_qwen_moe_attention_projections(
     return tuple(installed)
 
 
+def _is_unit_offset_rmsnorm(module: Any) -> bool:
+    """Return True for Gemma-style ``1 + weight`` RMSNorm (used by Qwen3.5/Qwen3.6)."""
+
+    if bool(getattr(module, "zero_centered_gamma", False)) or bool(
+        getattr(module, "add_unit_offset", False)
+    ):
+        return True
+    return "gemma" in type(module).__name__.lower()
+
+
+def _effective_rmsnorm_weight(weight: torch.Tensor, *, unit_offset: bool) -> torch.Tensor:
+    if not unit_offset:
+        return weight
+    return (weight.float() + 1.0).to(dtype=weight.dtype)
+
+
+def _validate_moe_attention_impl(impl: Any, backend_cls: type[Any]) -> None:
+    if type(impl) is not backend_cls or not callable(getattr(impl, "forward_impl", None)):
+        raise RuntimeError(
+            "strict Ascend MoE attention requires the dense AscendAttentionBackendImpl"
+        )
+    config = getattr(impl, "vllm_config", None)
+    if config is None:
+        raise RuntimeError("strict Ascend MoE attention requires vllm_config on impl")
+    if not getattr(getattr(config, "model_config", None), "enforce_eager", False):
+        raise RuntimeError(
+            "deterministic Ascend MoE rollout requires enforce_eager=True "
+            "(graph capture is unsupported for MoE attention)"
+        )
+    _check_vllm_config_enforce_eager(config)
+    if getattr(config, "kv_transfer_config", None) is not None:
+        raise RuntimeError("strict Ascend MoE attention does not support disaggregated KV transfer")
+    if getattr(config, "speculative_config", None) is not None:
+        raise RuntimeError("strict Ascend MoE attention does not support speculative decoding")
+    parallel = config.parallel_config
+    if any(
+        getattr(parallel, field, 1) != 1
+        for field in (
+            "tensor_parallel_size",
+            "prefill_context_parallel_size",
+            "decode_context_parallel_size",
+        )
+    ):
+        raise RuntimeError("strict Ascend MoE attention requires TP=1, PCP=1 and DCP=1")
+    head_size = getattr(impl, "head_size", None)
+    if head_size not in _MOE_SUPPORTED_HEAD_DIMS or getattr(
+        impl, "kv_cache_dtype", None
+    ) != torch.bfloat16:
+        raise RuntimeError(
+            "strict Ascend MoE attention requires BF16 KV and head_size in "
+            f"{_MOE_SUPPORTED_HEAD_DIMS}, got head_size={head_size!r}"
+        )
+    if any(
+        getattr(impl, field, None) is not None
+        for field in ("sliding_window", "alibi_slopes", "sinks", "kv_sharing_target_layer_name")
+    ):
+        raise RuntimeError("strict Ascend MoE attention requires standard dense causal GQA")
+
+
+def _moe_attention_projections(layer: Any) -> tuple[tuple[Any, str], ...]:
+    o_proj = getattr(layer, "o_proj", None)
+    if o_proj is None:
+        raise RuntimeError("strict Ascend MoE attention requires o_proj")
+    qkv_proj = getattr(layer, "qkv_proj", None)
+    if qkv_proj is not None:
+        return ((qkv_proj, "qkv"), (o_proj, "o_proj"))
+    q_proj = getattr(layer, "q_proj", None)
+    k_proj = getattr(layer, "k_proj", None)
+    v_proj = getattr(layer, "v_proj", None)
+    if q_proj is not None and k_proj is not None and v_proj is not None:
+        return ((q_proj, "qkv"), (k_proj, "qkv"), (v_proj, "qkv"), (o_proj, "o_proj"))
+    raise RuntimeError(
+        "strict Ascend MoE attention requires qkv_proj or q_proj/k_proj/v_proj"
+    )
+
+
+def _bind_moe_attention_layer(
+    layer: Any,
+    backend_cls: type[Any],
+    linear_classes: tuple[type[Any], ...],
+    gemm: Any,
+    integration: VllmIntegration,
+) -> None:
+    if hasattr(layer, "linear_attn") or getattr(layer, "attn", None) is None:
+        raise RuntimeError(
+            "strict Ascend MoE full-attention hook cannot bind a hybrid linear-attention "
+            "(GDN) layer"
+        )
+    impl = layer.attn.impl
+    _validate_moe_attention_impl(impl, backend_cls)
+    if getattr(layer, "dual_chunk_attention_config", None) is not None:
+        raise RuntimeError("dual chunk attention is unsupported")
+    projections = _moe_attention_projections(layer)
+    for projection, _marker in projections:
+        if (
+            type(projection.quant_method) not in linear_classes
+            or projection.weight.dtype != torch.bfloat16
+        ):
+            raise RuntimeError("strict Ascend projections require unquantized BF16 weights")
+        if projection.tp_size != 1 or getattr(projection, "skip_bias_add", False):
+            raise RuntimeError("strict Ascend projections require TP=1 and inline bias")
+
+    def project(module: Any, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        _require_eager_moe_execution(device_type=x.device.type)
+        rows = x.reshape(-1, x.shape[-1])
+        if rows.size(0) == 0:
+            y = rows.new_empty((0, module.weight.size(0)))
+        else:
+            y = gemm.linear(rows, module.weight)
+        if module.bias is not None:
+            y = y + module.bias
+        return y.reshape(*x.shape[:-1], module.weight.size(0)), None
+
+    def compute(instance: Any, *args: Any, **kwargs: Any) -> Any:
+        return integration.attention(backend_cls.forward_impl, instance, *args, **kwargs)
+
+    for projection, marker in projections:
+        projection.skip_weight_nz_conversion = True
+        projection.forward = MethodType(project, projection)
+        setattr(projection, STRICT_PROJECTION_MARKER, marker)
+    impl._rl_decode_graph = False
+    impl.forward_impl = MethodType(compute, impl)
+
+
+def _assemble_mrope_cos_sin(
+    positions: torch.Tensor,
+    *,
+    head_dim: int,
+    rotary_dim: int,
+    theta: float,
+    mrope_section: tuple[int, ...] | None,
+    mrope_interleaved: bool,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Assemble ``[T, rotary_dim // 2]`` FP32 cos/sin from ``[3, T]`` MRoPE positions."""
+
+    if positions.ndim != 2 or int(positions.size(0)) != 3:
+        raise RuntimeError(
+            "Ascend MoE MRoPE expects [T] or [3, T] integer positions, "
+            f"got {tuple(positions.shape)}"
+        )
+    half = rotary_dim // 2
+    cos_axes: list[torch.Tensor] = []
+    sin_axes: list[torch.Tensor] = []
+    for axis in range(3):
+        c, s = build_rope_cos_sin(
+            positions[axis],
+            head_dim,
+            theta=theta,
+            rotary_dim=rotary_dim,
+            device=device,
+        )
+        cos_axes.append(c)
+        sin_axes.append(s)
+
+    if mrope_section is None:
+        if torch.equal(positions[0], positions[1]) and torch.equal(positions[0], positions[2]):
+            return cos_axes[0], sin_axes[0]
+        raise RuntimeError(
+            "non-uniform [3, T] MRoPE positions require an explicit 3-tuple mrope_section"
+        )
+    if len(mrope_section) != 3 or sum(mrope_section) != half:
+        raise ValueError(
+            f"mrope_section {mrope_section!r} must have 3 entries summing to {half}"
+        )
+    if mrope_interleaved:
+        cos_out = cos_axes[0].clone()
+        sin_out = sin_axes[0].clone()
+        for dim, offset in enumerate((1, 2), start=1):
+            length = mrope_section[dim] * 3
+            idx = slice(offset, length, 3)
+            cos_out[:, idx] = cos_axes[dim][:, idx]
+            sin_out[:, idx] = sin_axes[dim][:, idx]
+        return cos_out.contiguous(), sin_out.contiguous()
+
+    s0, s1, _s2 = mrope_section
+    cos_out = torch.cat(
+        (cos_axes[0][:, :s0], cos_axes[1][:, s0 : s0 + s1], cos_axes[2][:, s0 + s1 :]),
+        dim=-1,
+    )
+    sin_out = torch.cat(
+        (sin_axes[0][:, :s0], sin_axes[1][:, s0 : s0 + s1], sin_axes[2][:, s0 + s1 :]),
+        dim=-1,
+    )
+    return cos_out.contiguous(), sin_out.contiguous()
+
+
+def bind_moe_rollout_qk(
+    layer: Any,
+    *,
+    norm_op: Any | None = None,
+    rope_op: Any | None = None,
+) -> None:
+    """Bind MoE Q/K RMSNorm (standard or Gemma ``1+w``) and RoPE / partial MRoPE.
+
+    Supports both Qwen3-MoE (``head_dim=128``, full RoPE, ``theta=1e6``) and
+    Qwen3.5/Qwen3.6-MoE (``head_dim=256``, ``rotary_dim=64`` partial MRoPE,
+    ``theta=1e7``, Gemma ``1+w`` RMSNorm).
+    """
+
+    if hasattr(layer, "linear_attn") or getattr(layer, "rotary_emb", None) is None:
+        raise RuntimeError(
+            "strict Ascend MoE QK/RoPE hook cannot bind a hybrid linear-attention (GDN) layer"
+        )
+    rotary = copy(layer.rotary_emb)
+    head_dim = int(getattr(rotary, "head_size"))
+    if head_dim not in _MOE_SUPPORTED_HEAD_DIMS:
+        raise RuntimeError(
+            f"Ascend MoE QK/RoPE requires head_size in {_MOE_SUPPORTED_HEAD_DIMS}, "
+            f"got {head_dim}"
+        )
+    raw_rotary_dim = getattr(rotary, "rotary_dim", None)
+    partial_factor = getattr(rotary, "partial_rotary_factor", None)
+    rotary_dim = resolve_rotary_dim(
+        head_dim,
+        rotary_dim=int(raw_rotary_dim) if raw_rotary_dim is not None else None,
+        partial_rotary_factor=float(partial_factor) if partial_factor is not None else None,
+    )
+    if not getattr(rotary, "is_neox_style", False):
+        raise RuntimeError("Ascend MoE RoPE requires GPT-NeoX rotate-half style")
+    theta = float(getattr(rotary, "base"))
+    if not math.isfinite(theta) or theta <= 0.0:
+        raise RuntimeError(f"Ascend MoE RoPE requires positive finite base, got {theta!r}")
+    if float(getattr(rotary, "scaling_factor", 1.0)) != 1.0:
+        raise RuntimeError("Ascend MoE RoPE requires unscaled scaling_factor=1.0")
+
+    raw_section = getattr(rotary, "mrope_section", None)
+    mrope_section = tuple(int(v) for v in raw_section) if raw_section is not None else None
+    mrope_interleaved = bool(getattr(rotary, "mrope_interleaved", False))
+
+    if norm_op is None or rope_op is None:
+        from rl_engine.integrations.common.ascend_qk import _ops
+
+        default_norm, default_rope = _ops()
+        if norm_op is None:
+            norm_op = default_norm
+        if rope_op is None:
+            rope_op = default_rope
+
+    norm_pair = (getattr(layer, "q_norm", None), getattr(layer, "k_norm", None))
+    bound_norms: list[tuple[Any, Any]] = []
+    for norm in norm_pair:
+        if norm is None or getattr(norm, "weight", None) is None:
+            raise RuntimeError("Ascend MoE QK requires both q_norm and k_norm weights")
+        if (
+            getattr(norm, "bias", None) is not None
+            or getattr(norm, "variance_size_override", None) is not None
+        ):
+            raise RuntimeError("unsupported Ascend MoE QK RMSNorm variant")
+        eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", None))
+        if eps is None or float(eps) <= 0.0:
+            raise RuntimeError("Ascend MoE QK RMSNorm requires a positive epsilon")
+        unit_offset = _is_unit_offset_rmsnorm(norm)
+        eps_val = float(eps)
+
+        def _norm_fwd(
+            module: Any,
+            x: torch.Tensor,
+            *,
+            _op: Any = norm_op,
+            _eps: float = eps_val,
+            _unit_offset: bool = unit_offset,
+            _head_dim: int = head_dim,
+        ) -> torch.Tensor:
+            weight = module.weight
+            if x.shape[-1] != _head_dim or weight.shape != (_head_dim,):
+                raise RuntimeError(f"Ascend MoE QK norm requires {_head_dim} channels per head")
+            if x.dtype != torch.bfloat16 or weight.dtype != x.dtype or weight.device != x.device:
+                raise RuntimeError("Ascend MoE QK norm requires colocated BF16 input and weight")
+            if not x.numel():
+                return x
+            eff_weight = _effective_rmsnorm_weight(weight, unit_offset=_unit_offset)
+            return _op(x, eff_weight, eps=_eps)
+
+        bound_norms.append((norm, MethodType(_norm_fwd, norm)))
+
+    def _rotary_fwd(
+        _module: Any,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if positions.dtype not in (torch.int32, torch.int64):
+            raise RuntimeError(
+                f"Ascend MoE RoPE expects int32/int64 positions, got {positions.dtype}"
+            )
+        if query.ndim != 2 or key.ndim != 2 or query.shape[0] != key.shape[0]:
+            raise RuntimeError("Ascend MoE RoPE expects flattened 2-D Q/K rows")
+        pos_i64 = positions.to(dtype=torch.int64)
+        cos_t: torch.Tensor | None = None
+        sin_t: torch.Tensor | None = None
+        if pos_i64.ndim == 2:
+            if int(pos_i64.size(1)) != int(query.size(0)):
+                raise RuntimeError("Ascend MoE MRoPE positions length must match token count")
+            cos_t, sin_t = _assemble_mrope_cos_sin(
+                pos_i64,
+                head_dim=head_dim,
+                rotary_dim=rotary_dim,
+                theta=theta,
+                mrope_section=mrope_section,
+                mrope_interleaved=mrope_interleaved,
+                device=query.device,
+            )
+        elif pos_i64.ndim != 1 or int(pos_i64.size(0)) != int(query.size(0)):
+            raise RuntimeError("Ascend MoE RoPE expects 1-D [T] or 2-D [3, T] positions")
+
+        def _apply(x: torch.Tensor) -> torch.Tensor:
+            if not x.numel():
+                return x
+            rows = x.unflatten(-1, (-1, head_dim))
+            if cos_t is not None and sin_t is not None:
+                out = rope_op(
+                    rows,
+                    None,
+                    theta=theta,
+                    layout="thd",
+                    rotary_dim=rotary_dim,
+                    cos=cos_t,
+                    sin=sin_t,
+                )
+            else:
+                out = rope_op(
+                    rows,
+                    pos_i64,
+                    theta=theta,
+                    layout="thd",
+                    rotary_dim=rotary_dim,
+                )
+            return out.flatten(1)
+
+        return _apply(query), _apply(key)
+
+    for norm, method in bound_norms:
+        norm.forward = method
+    rotary.forward = MethodType(_rotary_fwd, rotary)
+    layer.rotary_emb = rotary
+
+
+def _classify_moe_decoder_layer(layer: Any) -> str:
+    layer_type = getattr(layer, "layer_type", None)
+    if layer_type in ("linear_attention", "full_attention"):
+        return str(layer_type)
+    if getattr(layer, "linear_attn", None) is not None:
+        return "linear_attention"
+    return "full_attention"
+
+
+def _bind_moe_rmsnorm(module: Any, *, rms_op: Any) -> None:
+    if (
+        getattr(module, "weight", None) is None
+        or getattr(module, "bias", None) is not None
+        or getattr(module, "variance_size_override", None) is not None
+        or getattr(module, "return_layernorm_output", False)
+    ):
+        raise RuntimeError("Ascend MoE block requires a standalone bias-free RMSNorm")
+    eps = getattr(module, "variance_epsilon", getattr(module, "eps", None))
+    if eps is None or float(eps) <= 0.0:
+        raise RuntimeError("invalid RMSNorm epsilon")
+    eps_val = float(eps)
+    unit_offset = _is_unit_offset_rmsnorm(module)
+
+    def forward(
+        instance: Any, x: torch.Tensor, residual: torch.Tensor | None = None
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        weight = instance.weight
+        if (
+            x.ndim < 2
+            or x.dtype != torch.bfloat16
+            or weight.dtype != x.dtype
+            or weight.device != x.device
+            or weight.shape != (x.shape[-1],)
+        ):
+            raise RuntimeError("Ascend MoE block RMSNorm requires matching BF16 input and weight")
+        eff_weight = _effective_rmsnorm_weight(weight, unit_offset=unit_offset)
+        if residual is None:
+            if not x.numel():
+                return x.clone()
+            return rms_op(x, eff_weight, eps=eps_val)
+        if (
+            x.shape != residual.shape
+            or x.device != residual.device
+            or residual.dtype != torch.bfloat16
+        ):
+            raise RuntimeError("Ascend residual requires matching BF16 tensors")
+        updated = x + residual
+        if not updated.numel():
+            return updated.clone(), updated
+        return rms_op(updated, eff_weight, eps=eps_val), updated
+
+    module.forward = MethodType(forward, module)
+
+
+def bind_moe_rollout_block_norm(model: Any, *, rms_op: Any | None = None) -> None:
+    """Bind MoE decoder RMSNorms (standard or Gemma ``1+w``) and record hybrid layers.
+
+    Explicitly classifies hybrid ``full_attention`` vs ``linear_attention``
+    (GDN) layers on ``model._rl_kernel_moe_layer_binding`` without falsely
+    routing GDN layers through full-attention hooks.
+    """
+
+    if getattr(model, "start_layer", 0) != 0 or getattr(
+        model, "end_layer", len(model.layers)
+    ) != len(model.layers):
+        raise RuntimeError("Ascend MoE block norms require PP=1")
+    if rms_op is None:
+        from rl_engine.integrations.common.ascend_block_norm import _op
+
+        rms_op = _op()
+
+    full_layers: list[int] = []
+    linear_layers: list[int] = []
+    for idx, layer in enumerate(model.layers):
+        _bind_moe_rmsnorm(layer.input_layernorm, rms_op=rms_op)
+        _bind_moe_rmsnorm(layer.post_attention_layernorm, rms_op=rms_op)
+        if _classify_moe_decoder_layer(layer) == "linear_attention":
+            linear_layers.append(idx)
+        else:
+            full_layers.append(idx)
+    _bind_moe_rmsnorm(model.norm, rms_op=rms_op)
+    setattr(
+        model,
+        _MOE_LAYER_BINDING_ATTR,
+        {
+            "full_attention_layers": tuple(full_layers),
+            "linear_attention_layers": tuple(linear_layers),
+        },
+    )
+
+
 def install_qwen_moe_ascend_attention(
     integration: VllmIntegration,
     *,
@@ -1132,12 +1877,12 @@ def install_qwen_moe_ascend_attention(
     linear_classes: tuple[type[Any], ...] | None = None,
     gemm: Any | None = None,
 ) -> Callable[[], None]:
-    """Bind Qwen3 / Qwen3.6 MoE attention layers via Task 36 instance-local hooks.
+    """Bind Qwen3 / Qwen3.5 / Qwen3.6 MoE full-attention layers instance-locally.
 
-    Mirrors ``ascend_attention.install_ascend_attention`` for MoE attention
-    classes (binding ``qkv_proj.forward``, ``o_proj.forward``,
-    ``skip_weight_nz_conversion = True``, and ``attn.impl.forward_impl``) while
-    also marking ``STRICT_PROJECTION_MARKER`` for hook-activity checks.
+    Supports both ``head_size=128`` (Qwen3-MoE) and ``head_size=256``
+    (Qwen3.5/Qwen3.6-MoE), enforces ``enforce_eager=True``, sets
+    ``skip_weight_nz_conversion = True``, binds projections and
+    ``attn.impl.forward_impl``, and marks ``STRICT_PROJECTION_MARKER``.
     """
 
     resolved = tuple(
@@ -1210,16 +1955,10 @@ def install_qwen_moe_ascend_attention(
             ) -> None:
                 _original_init(instance, *args, **kwargs)
                 if not getattr(instance, _MOE_ASCEND_ATTN_BOUND_ATTR, False):
-                    ascend_attention._bind_layer(
+                    _bind_moe_attention_layer(
                         instance, _backend_cls, _linear_classes, _gemm, integration
                     )
                     setattr(instance, _MOE_ASCEND_ATTN_BOUND_ATTR, True)
-                qkv_proj = getattr(instance, "qkv_proj", None)
-                if qkv_proj is not None:
-                    setattr(qkv_proj, STRICT_PROJECTION_MARKER, "qkv")
-                o_proj = getattr(instance, "o_proj", None)
-                if o_proj is not None:
-                    setattr(o_proj, STRICT_PROJECTION_MARKER, "o_proj")
 
             setattr(cls, _MOE_ASCEND_ATTN_PATCH_MARKER, original_init)
             cls.__init__ = wrapped_init
@@ -1238,7 +1977,7 @@ def install_qwen_moe_ascend_qk(
     attention_classes: Iterable[type[Any]] | None = None,
     bind_fn: Callable[[Any], None] | None = None,
 ) -> Callable[[], None]:
-    """Bind Qwen3 / Qwen3.6 MoE Q/K RMSNorm and RoPE via Task 36 ``bind_rollout_qk``."""
+    """Bind Qwen3 / Qwen3.5 / Qwen3.6 MoE Q/K RMSNorm and RoPE / partial MRoPE."""
 
     resolved = tuple(
         dict.fromkeys(
@@ -1250,10 +1989,7 @@ def install_qwen_moe_ascend_qk(
     if not resolved:
         return lambda: None
 
-    if bind_fn is None:
-        from rl_engine.integrations.common.ascend_qk import bind_rollout_qk
-
-        bind_fn = bind_rollout_qk
+    target_bind = bind_moe_rollout_qk if bind_fn is None else bind_fn
 
     patched: list[tuple[type[Any], Any, Any, bool]] = []
     hooks: list[str] = []
@@ -1282,7 +2018,7 @@ def install_qwen_moe_ascend_qk(
                 instance: Any,
                 *args: Any,
                 _original_init: Any = original_init,
-                _bind_fn: Callable[[Any], None] = bind_fn,
+                _bind_fn: Callable[[Any], None] = target_bind,
                 **kwargs: Any,
             ) -> None:
                 _original_init(instance, *args, **kwargs)
@@ -1307,7 +2043,7 @@ def install_qwen_moe_ascend_block_norm(
     model_classes: Iterable[type[Any]] | None = None,
     bind_fn: Callable[[Any], None] | None = None,
 ) -> Callable[[], None]:
-    """Bind Qwen3 / Qwen3.6 MoE decoder RMSNorm and BF16 residuals via Task 36."""
+    """Bind Qwen3 / Qwen3.5 / Qwen3.6 MoE decoder RMSNorms and BF16 residuals."""
 
     resolved = tuple(
         dict.fromkeys(
@@ -1317,9 +2053,9 @@ def install_qwen_moe_ascend_block_norm(
     if not resolved:
         return lambda: None
 
-    from rl_engine.integrations.common.ascend_block_norm import bind_rollout, install
+    from rl_engine.integrations.common.ascend_block_norm import install
 
-    target_bind = bind_rollout if bind_fn is None else bind_fn
+    target_bind = bind_moe_rollout_block_norm if bind_fn is None else bind_fn
 
     def guarded_bind(instance: Any) -> None:
         if getattr(instance, _MOE_ASCEND_BLOCK_NORM_BOUND_ATTR, False):
@@ -1352,11 +2088,14 @@ def assert_qwen_moe_rollout_hooks_active(
     require_moe_ffn: bool = True,
     require_attention_projections: bool = True,
     require_lm_head: bool = True,
+    allow_unbound_linear_attention: bool = False,
 ) -> dict[str, Any]:
     """Verify that MoE block, attention projection, and LM-head hooks actually hit.
 
     Prevents silent fallback when a target vLLM-Ascend build renames Qwen3.6
-    model classes so dynamic discovery skips patching.
+    model classes so dynamic discovery skips patching. For hybrid models with
+    linear-attention (GDN) layers, fails closed when unbound GDN layers are
+    present unless ``allow_unbound_linear_attention=True`` is explicitly set.
     """
 
     readback = integration.readback()
@@ -1403,7 +2142,7 @@ def assert_qwen_moe_rollout_hooks_active(
             summary["attention_calls"] = int(attn_entry["call_count"])
 
     if model is not None:
-        modules = model.modules() if hasattr(model, "modules") else (model,)
+        modules = list(model.modules()) if hasattr(model, "modules") else [model]
         for sub in modules:
             marker = getattr(sub, STRICT_PROJECTION_MARKER, None)
             if marker == "qkv":
@@ -1412,6 +2151,30 @@ def assert_qwen_moe_rollout_hooks_active(
                 summary["marked_o_projections"] += 1
             elif marker == "lm_head":
                 summary["marked_lm_heads"] += 1
+
+        unbound_linear: list[int] = []
+        backbone = getattr(model, "model", model)
+        layers = getattr(backbone, "layers", None)
+        if layers is not None:
+            for idx, layer in enumerate(layers):
+                if _classify_moe_decoder_layer(layer) == "linear_attention":
+                    linear_mod = getattr(layer, "linear_attn", layer)
+                    if not getattr(linear_mod, _MOE_GDN_BOUND_ATTR, False):
+                        unbound_linear.append(idx)
+        elif hasattr(backbone, _MOE_LAYER_BINDING_ATTR):
+            binding = getattr(backbone, _MOE_LAYER_BINDING_ATTR)
+            unbound_linear.extend(binding.get("linear_attention_layers", ()))
+
+        if unbound_linear:
+            summary["unbound_linear_attention_layers"] = tuple(unbound_linear)
+            if require_attention_projections and not allow_unbound_linear_attention:
+                failures.append(
+                    f"model has {len(unbound_linear)} unbound hybrid linear-attention "
+                    f"(GDN) layers {tuple(unbound_linear)}; pass "
+                    "allow_unbound_linear_attention=True for selective full-attention/MoE "
+                    "validation"
+                )
+
         if require_attention_projections:
             if summary["marked_qkv_projections"] == 0:
                 failures.append("model has zero qkv_proj modules marked for strict GEMM")
@@ -1434,6 +2197,8 @@ __all__ = [
     "Qwen3MoeRolloutWeights",
     "VllmAscendMoEOperator",
     "assert_qwen_moe_rollout_hooks_active",
+    "bind_moe_rollout_block_norm",
+    "bind_moe_rollout_qk",
     "discover_qwen_moe_attention_classes",
     "discover_qwen_moe_block_classes",
     "discover_qwen_moe_causal_lm_classes",
@@ -1442,6 +2207,7 @@ __all__ = [
     "install_qwen_moe_ascend_attention",
     "install_qwen_moe_ascend_block_norm",
     "install_qwen_moe_ascend_qk",
+    "invalidate_qwen_moe_weight_cache",
     "pairwise_combine_slots",
     "patch_qwen_moe_attention_projections",
     "patch_qwen_moe_compute_logits",

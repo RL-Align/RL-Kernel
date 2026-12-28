@@ -26,10 +26,17 @@ from rl_engine.integrations.engines.rollout.vllm.moe import (
     STRICT_PROJECTION_MARKER,
     VllmAscendMoEOperator,
     assert_qwen_moe_rollout_hooks_active,
+    bind_moe_rollout_block_norm,
+    bind_moe_rollout_qk,
+    discover_qwen_moe_attention_classes,
+    discover_qwen_moe_block_classes,
+    discover_qwen_moe_causal_lm_classes,
+    discover_qwen_moe_model_classes,
     extract_qwen3_moe_weights,
     install_qwen_moe_ascend_attention,
     install_qwen_moe_ascend_block_norm,
     install_qwen_moe_ascend_qk,
+    invalidate_qwen_moe_weight_cache,
     pairwise_combine_slots,
     patch_qwen_moe_attention_projections,
     patch_qwen_moe_compute_logits,
@@ -532,17 +539,15 @@ def test_vllm_ffn_bind_packed_inference_detects_npu_when_weights_on_cpu(monkeypa
     from rl_engine.backends.ascend.ffn import ffn as ascend_ffn
     from rl_engine.integrations.engines.rollout.vllm import operators as vllm_operators
 
-    # Exercise the real VllmFFNOperator + SemanticOperatorHandle resolution path
-    # (not a fake handle) when the process is NPU but weights are still on CPU.
+    # Unmocked test against real ascend_ffn.Qwen3FFNOp: CPU weights at bind time
+    # must defer device-bound NPU preparation without hitting _validate_npu_tensor,
+    # while executing forward with unmoved CPU weights must still fail closed.
     module = SimpleNamespace(
         gate_up_proj=SimpleNamespace(weight=torch.ones(8, 4, dtype=torch.bfloat16)),
         down_proj=SimpleNamespace(weight=torch.ones(4, 4, dtype=torch.bfloat16)),
     )
     monkeypatch.setattr(vllm_operators, "_npu_available", lambda: True)
     monkeypatch.setattr(vllm_operators, "_vllm_tp_coordinates", lambda: (1, 0, None))
-    monkeypatch.setattr(ascend_ffn, "_validate_npu_tensor", lambda *_: None)
-    monkeypatch.setattr(ascend_ffn, "_gemm", object)
-    monkeypatch.setattr(ascend_ffn, "_swiglu", object)
     monkeypatch.setattr(
         vllm_operators.VllmFFNOperator,
         "_npu_resolution_tensor",
@@ -557,7 +562,17 @@ def test_vllm_ffn_bind_packed_inference_detects_npu_when_weights_on_cpu(monkeypa
     ffn_op = vllm_operators.VllmFFNOperator()
     assert ffn_op.backend_id == ascend_ffn.BACKEND_ID
     assert ffn_op.bind_packed_inference(module) == (0, 1)
+    assert ffn_op._npu_prepare_deferred is True
     assert ffn_op.provenance["execution"]["runtime_platform"] == "npu"
+
+    # Forward with weights STILL on CPU must fail closed inside real Qwen3FFNOp.
+    monkeypatch.setattr(vllm_operators, "_require_ffn_accelerator", lambda _: "npu")
+    fake_npu_hidden = SimpleNamespace(
+        device=SimpleNamespace(type="npu"),
+        dtype=torch.bfloat16,
+    )
+    with pytest.raises(RuntimeError, match="requires NPU fused_gate_up_weight, got cpu"):
+        ffn_op(module, fake_npu_hidden)
 
     monkeypatch.setattr(vllm_operators, "_vllm_tp_coordinates", lambda: (2, 0, object()))
     with pytest.raises(RuntimeError, match="strict Ascend rollout FFN requires TP=1"):
@@ -1326,55 +1341,57 @@ def test_weight_extraction_cache_hit_and_invalidation_on_inplace_and_swap(monkey
 
     monkeypatch.setattr(vllm_moe, "_split_gate_up_2d", counting_split)
 
-    # First call populates cache; second call is a cache hit with zero copies.
+    # First call builds zero-copy views (shared storage); second call hits cache.
     w1 = extract_qwen3_moe_weights(hf_mod)
     assert split_calls == 4
+    assert w1.expert_gate_weights[0].data_ptr() == hf_mod.experts.gate_up_proj.data_ptr()
     w2 = extract_qwen3_moe_weights(hf_mod)
     assert split_calls == 4
     assert w2 is w1
     assert w2.expert_gate_weights[0] is w1.expert_gate_weights[0]
 
-    # In-place mutation via .copy_() on a slice must invalidate cache immediately.
-    new_slice = torch.full_like(hf_mod.experts.gate_up_proj[0], 0.5)
-    hf_mod.experts.gate_up_proj[0].copy_(new_slice)
+    # Exact Codex Blocker-4 repro: raw.data.add_(1.0) inside torch.inference_mode()
+    # does NOT bump _version or data_ptr; zero-copy views + lazy materialization
+    # must reflect updated weights bit-for-bit on the very next forward!
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+    op = VllmAscendMoEOperator(gemm_factory=_FakeDetGemm, swiglu_factory=_FakeSwiGLU)
+    hidden = torch.ones(2, 8, dtype=torch.bfloat16) * 0.5
+    out_before = op(hf_mod, hidden)
+    assert torch.equal(out_before, _reference_moe_forward(hidden, hf_mod))
+
+    with torch.inference_mode():
+        hf_mod.experts.gate_up_proj.data.add_(1.0)
+        hf_mod.experts.down_proj.data.add_(0.5)
+        out_after = op(hf_mod, hidden)
+    ref_after = _reference_moe_forward(hidden, hf_mod)
+    assert torch.equal(out_after, ref_after)
+    assert not torch.equal(out_after, out_before)
+
+    # Storage reassignment via param.data = new_tensor must invalidate view cache.
+    with torch.inference_mode():
+        hf_mod.experts.down_proj.data = torch.full_like(hf_mod.experts.down_proj, -0.25)
     w3 = extract_qwen3_moe_weights(hf_mod)
     assert split_calls == 8
     assert w3 is not w1
-    assert torch.equal(w3.expert_gate_weights[0], torch.full_like(w1.expert_gate_weights[0], 0.5))
+    assert torch.equal(
+        w3.expert_down_weights[0], torch.full_like(w1.expert_down_weights[0], -0.25)
+    )
 
     # Attribute swap to a brand-new tensor must invalidate cache immediately.
-    hf_mod.experts.down_proj = torch.full_like(hf_mod.experts.down_proj, -0.25)
+    hf_mod.experts.down_proj = torch.full_like(hf_mod.experts.down_proj, 0.75)
     w4 = extract_qwen3_moe_weights(hf_mod)
     assert split_calls == 12
     assert w4 is not w3
     assert torch.equal(
-        w4.expert_down_weights[0], torch.full_like(w1.expert_down_weights[0], -0.25)
+        w4.expert_down_weights[0], torch.full_like(w1.expert_down_weights[0], 0.75)
     )
 
-    # Normal weights still hit the cache inside torch.inference_mode(), while
-    # inference tensors (no _version tracking) bypass caching safely.
-    with torch.inference_mode():
-        w5 = extract_qwen3_moe_weights(hf_mod)
-        assert w5 is w4
-        assert split_calls == 12
-
-        inf_mod = SimpleNamespace(
-            num_experts_per_tok=2,
-            norm_topk_prob=True,
-            gate=SimpleNamespace(weight=torch.ones(4, 8, dtype=torch.bfloat16)),
-            experts=SimpleNamespace(
-                gate_up_proj=torch.ones(4, 8, 12, dtype=torch.bfloat16),
-                down_proj=torch.ones(4, 6, 8, dtype=torch.bfloat16),
-            ),
-        )
-        w_inf1 = extract_qwen3_moe_weights(inf_mod)
-        inf_mod.experts.gate_up_proj.fill_(0.25)
-        w_inf2 = extract_qwen3_moe_weights(inf_mod)
-        assert w_inf2 is not w_inf1
-        assert torch.equal(
-            w_inf2.expert_gate_weights[0],
-            torch.full_like(w_inf1.expert_gate_weights[0], 0.25),
-        )
+    # Explicit invalidation clears cached view descriptor.
+    invalidate_qwen_moe_weight_cache(hf_mod)
+    w5 = extract_qwen3_moe_weights(hf_mod)
+    assert split_calls == 16
+    assert w5 is not w4
 
 
 def test_moe_operator_fails_closed_under_graph_capture_and_matches_nonzero_baseline(monkeypatch):
@@ -1457,3 +1474,381 @@ def test_moe_config_fails_closed_on_missing_renormalize_or_sigmoid_scoring():
     )
     with pytest.raises(RuntimeError, match="moe.softmax_fixed_tree.v1"):
         extract_qwen3_moe_weights(sigmoid_mod)
+
+
+def test_qwen36_moe_head256_partial_mrope_gemma_norm_qwen35_discovery_and_hybrid_gdn(
+    monkeypatch,
+):
+    from rl_engine.ops.rope.rope import apply_rope
+    from rl_engine.reference.norm.rms_norm import NativeRMSNormOp
+
+    # 1. Real vLLM 0.18.0 qwen3_5.py class discovery.
+    class Qwen3_5Model:
+        pass
+
+    class Qwen3_5MoeForCausalLM:
+        pass
+
+    class Qwen3_5Attention:
+        pass
+
+    class Qwen3_5SparseMoeBlock:
+        pass
+
+    fake_qwen35 = SimpleNamespace(
+        Qwen3_5Model=Qwen3_5Model,
+        Qwen3_5MoeForCausalLM=Qwen3_5MoeForCausalLM,
+        Qwen3_5Attention=Qwen3_5Attention,
+        Qwen3_5SparseMoeBlock=Qwen3_5SparseMoeBlock,
+    )
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.models.qwen3_5", fake_qwen35)
+    assert Qwen3_5Model in discover_qwen_moe_model_classes()
+    assert Qwen3_5MoeForCausalLM in discover_qwen_moe_causal_lm_classes()
+    assert Qwen3_5Attention in discover_qwen_moe_attention_classes()
+    assert Qwen3_5SparseMoeBlock in discover_qwen_moe_block_classes()
+
+    # 2. Unmocked Qwen3.6 full-attention binding: head_dim=256, rotary_dim=64,
+    # theta=1e7, mrope_section=(11, 11, 10), mrope_interleaved=True, Gemma 1+w norm.
+    class FakeLinearMethod:
+        pass
+
+    class FakeBackendImpl:
+        head_size = 256
+        kv_cache_dtype = torch.bfloat16
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=True),
+            parallel_config=SimpleNamespace(),
+            compilation_config=None,
+        )
+
+        def forward_impl(self, *args, **kwargs):
+            raise AssertionError("native attention must not run")
+
+    class FakeProjection(torch.nn.Linear):
+        tp_size = 1
+        quant_method = FakeLinearMethod()
+
+    class GemmaRMSNorm:
+        def __init__(self, dim: int) -> None:
+            self.weight = torch.full((dim,), 0.25, dtype=torch.bfloat16)
+            self.variance_epsilon = 1e-6
+            self.zero_centered_gamma = True
+
+    class Qwen36FullAttn:
+        def __init__(self) -> None:
+            self.qkv_proj = FakeProjection(16, 512, bias=False, dtype=torch.bfloat16)
+            self.o_proj = FakeProjection(256, 16, bias=False, dtype=torch.bfloat16)
+            self.attn = SimpleNamespace(impl=FakeBackendImpl())
+            self.q_norm = GemmaRMSNorm(256)
+            self.k_norm = GemmaRMSNorm(256)
+            self.rotary_emb = SimpleNamespace(
+                head_size=256,
+                rotary_dim=64,
+                partial_rotary_factor=0.25,
+                is_neox_style=True,
+                base=10_000_000.0,
+                scaling_factor=1.0,
+                mrope_section=(11, 11, 10),
+                mrope_interleaved=True,
+            )
+
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/R")
+    integration = VllmIntegration(
+        plan,
+        rl_kernel_operators={
+            "attention": SimpleNamespace(
+                backend_id="rlkernel.ascend.deterministic_attention",
+                provenance={"runtime_platform": "npu"},
+                __call__=lambda _impl, x: x,
+            )
+        },
+    )
+    restore_attn = install_qwen_moe_ascend_attention(
+        integration,
+        attention_classes=(Qwen36FullAttn,),
+        backend_cls=FakeBackendImpl,
+        linear_classes=(FakeLinearMethod,),
+        gemm=_FakeDetGemm(),
+    )
+    native_rms = NativeRMSNormOp()
+    restore_qk = install_qwen_moe_ascend_qk(
+        integration,
+        attention_classes=(Qwen36FullAttn,),
+        bind_fn=lambda inst: bind_moe_rollout_qk(inst, norm_op=native_rms, rope_op=apply_rope),
+    )
+
+    try:
+        full_attn = Qwen36FullAttn()
+        assert full_attn.qkv_proj.skip_weight_nz_conversion is True
+        assert getattr(full_attn.qkv_proj, STRICT_PROJECTION_MARKER) == "qkv"
+        assert getattr(full_attn.o_proj, STRICT_PROJECTION_MARKER) == "o_proj"
+
+        # Gemma 1+w QK norm: effective gamma is (1.0 + 0.25) = 1.25.
+        q_in = torch.randn(3, 2, 256, dtype=torch.bfloat16)
+        q_normed = full_attn.q_norm.forward(q_in)
+        expected_q = native_rms(q_in, torch.full((256,), 1.25, dtype=torch.bfloat16), eps=1e-6)
+        assert torch.equal(q_normed, expected_q)
+
+        # Partial MRoPE (rotary_dim=64, head_dim=256, theta=1e7, int64 positions):
+        # [:64] rotates and [64:] passes through bitwise unchanged.
+        q_flat = torch.randn(3, 2 * 256, dtype=torch.bfloat16)
+        k_flat = torch.randn(3, 256, dtype=torch.bfloat16)
+        pos_1d = torch.tensor([0, 5, 17], dtype=torch.int64)
+        q_rot1, k_rot1 = full_attn.rotary_emb.forward(pos_1d, q_flat, k_flat)
+        pos_3d = pos_1d.unsqueeze(0).expand(3, -1).contiguous()
+        q_rot3, k_rot3 = full_attn.rotary_emb.forward(pos_3d, q_flat, k_flat)
+        assert torch.equal(q_rot1, q_rot3)
+        assert torch.equal(k_rot1, k_rot3)
+        assert torch.equal(
+            q_rot1.unflatten(-1, (2, 256))[..., 64:],
+            q_flat.unflatten(-1, (2, 256))[..., 64:],
+        )
+        assert not torch.equal(
+            q_rot1.unflatten(-1, (2, 256))[1:, :, :64],
+            q_flat.unflatten(-1, (2, 256))[1:, :, :64],
+        )
+
+        # 3. Hybrid model: layer 0 is linear_attention (GDN), layer 1 is full_attention.
+        gdn_layer = SimpleNamespace(
+            layer_type="linear_attention",
+            linear_attn=SimpleNamespace(),
+            input_layernorm=GemmaRMSNorm(16),
+            post_attention_layernorm=GemmaRMSNorm(16),
+        )
+        full_layer = SimpleNamespace(
+            layer_type="full_attention",
+            self_attn=full_attn,
+            input_layernorm=GemmaRMSNorm(16),
+            post_attention_layernorm=GemmaRMSNorm(16),
+        )
+        lm_head = SimpleNamespace()
+        setattr(lm_head, STRICT_PROJECTION_MARKER, "lm_head")
+        hybrid_model = SimpleNamespace(
+            layers=[gdn_layer, full_layer],
+            norm=GemmaRMSNorm(16),
+            modules=lambda: [full_attn.qkv_proj, full_attn.o_proj, lm_head],
+        )
+        bind_moe_rollout_block_norm(hybrid_model, rms_op=native_rms)
+        assert getattr(hybrid_model, vllm_moe._MOE_LAYER_BINDING_ATTR) == {
+            "full_attention_layers": (1,),
+            "linear_attention_layers": (0,),
+        }
+        # Block norm supports Gemma 1+w + BF16 residual without mutating residual.
+        x_res = torch.ones(2, 16, dtype=torch.bfloat16) * 0.5
+        skip = torch.ones(2, 16, dtype=torch.bfloat16) * 0.25
+        normed, updated = hybrid_model.norm.forward(x_res, skip)
+        assert torch.equal(updated, x_res + skip)
+        assert torch.equal(
+            normed,
+            native_rms(updated, torch.full((16,), 1.25, dtype=torch.bfloat16), eps=1e-6),
+        )
+
+        # Full-attention binder must refuse a hybrid linear-attention (GDN) layer.
+        with pytest.raises(RuntimeError, match="linear-attention"):
+            vllm_moe._bind_moe_attention_layer(
+                gdn_layer, FakeBackendImpl, (FakeLinearMethod,), _FakeDetGemm(), integration
+            )
+
+        # Strict check must fail closed on unbound hybrid GDN layers unless opted in.
+        class _CallableOp:
+            def __init__(self, backend_id: str) -> None:
+                self.backend_id = backend_id
+                self.provenance = {"runtime_platform": "npu"}
+
+            def __call__(self, *args, **kwargs):
+                return args[0] if args else None
+
+        fake_moe_op = _CallableOp(ASCEND_MOE_BACKEND_ID)
+        fake_logp_op = _CallableOp("rlkernel.ascend.fused_logp")
+        integration.install_operator("ffn", fake_moe_op)
+        integration.install_operator("logp", fake_logp_op)
+        integration.record_installed_hook("logp", "Qwen3_5MoeForCausalLM.compute_logits")
+        integration.record_execution("attention", integration._rl_kernel_operators["attention"])
+        integration.record_execution("ffn", fake_moe_op)
+        integration.record_execution("logp", fake_logp_op)
+        with pytest.raises(RuntimeError, match="unbound hybrid linear-attention"):
+            assert_qwen_moe_rollout_hooks_active(integration, model=hybrid_model)
+        summary = assert_qwen_moe_rollout_hooks_active(
+            integration, model=hybrid_model, allow_unbound_linear_attention=True
+        )
+        assert summary["unbound_linear_attention_layers"] == (0,)
+    finally:
+        restore_qk()
+        restore_attn()
+
+
+def test_ascend_fused_moe_transposed_w13_w2_and_fractal_nz_rejection(monkeypatch):
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+
+    # Build canonical FusedMoE (including tricky 2*I == H case: H=8, I=4 -> 2*I=8)
+    # and exact AscendUnquantizedFusedMoEMethod.process_weights_after_loading
+    # transposed layout: w13 [E, H, 2*I], w2 [E, I, H].
+    canonical = _make_fused_moe_module(
+        num_experts=4,
+        top_k=2,
+        hidden_size=8,
+        intermediate_size=4,
+        with_shared_expert=False,
+        with_shared_gate=False,
+    )
+    ascend_post_load = SimpleNamespace(
+        top_k=2,
+        renormalize=True,
+        scoring_func="softmax",
+        gate=SimpleNamespace(weight=canonical.gate.weight.clone()),
+        experts=SimpleNamespace(
+            w13_weight=canonical.experts.w13_weight.transpose(1, 2).contiguous(),
+            w2_weight=canonical.experts.w2_weight.transpose(1, 2).contiguous(),
+        ),
+    )
+    weights = extract_qwen3_moe_weights(ascend_post_load)
+    assert weights.layout == "vllm_ascend_fused_moe_transposed"
+    op = VllmAscendMoEOperator(gemm_factory=_FakeDetGemm, swiglu_factory=_FakeSwiGLU)
+    hidden = torch.randn(3, 8, generator=torch.Generator().manual_seed(31)).to(torch.bfloat16)
+    assert torch.equal(op(ascend_post_load, hidden), op(canonical, hidden))
+
+    # patch_qwen_moe_ffn must set skip_weight_nz_conversion = True at __init__ time.
+    class FakeAscendMoeBlock:
+        def __init__(self) -> None:
+            self.gate = SimpleNamespace(weight=canonical.gate.weight.clone())
+            self.experts = SimpleNamespace(
+                quant_method=SimpleNamespace(),
+                w13_weight=canonical.experts.w13_weight.clone(),
+                w2_weight=canonical.experts.w2_weight.clone(),
+            )
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return hidden_states
+
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+    integration = VllmIntegration(plan, rl_kernel_operators={})
+    patch_qwen_moe_ffn(integration, moe_classes=(FakeAscendMoeBlock,), moe_operator=op)
+    blk = FakeAscendMoeBlock()
+    assert blk.experts.skip_weight_nz_conversion is True
+    assert blk.experts.quant_method.skip_weight_nz_conversion is True
+
+    # FRACTAL_NZ (format 29) reported by torch_npu.get_npu_format must fail closed.
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(
+            _rl_kernel_test_hook=True,
+            get_npu_format=lambda t: 29 if t is ascend_post_load.experts.w13_weight else 2,
+        ),
+    )
+    with pytest.raises(RuntimeError, match="canonical ND weight format"):
+        extract_qwen3_moe_weights(ascend_post_load)
+
+    # Explicit enable_nz flag on experts must also fail closed.
+    monkeypatch.delitem(sys.modules, "torch_npu", raising=False)
+    ascend_post_load.experts.enable_nz = True
+    with pytest.raises(RuntimeError, match="FRACTAL_NZ"):
+        extract_qwen3_moe_weights(ascend_post_load)
+
+
+def test_graph_capture_probe_error_and_enforce_eager_false_fail_closed(monkeypatch):
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+
+    module = _make_fused_moe_module(num_experts=4, top_k=2, hidden_size=8, intermediate_size=6)
+    op = VllmAscendMoEOperator(gemm_factory=_FakeDetGemm, swiglu_factory=_FakeSwiGLU)
+    hidden = torch.ones(2, 8, dtype=torch.bfloat16)
+
+    # Probe raising an exception must NEVER be swallowed as False (must fail closed).
+    def broken_probe():
+        raise RuntimeError("aclrtStreamIsCapturing failed")
+
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(is_current_stream_capturing=broken_probe),
+        raising=False,
+    )
+    with pytest.raises(RuntimeError, match="failed to verify npu stream graph-capture state"):
+        op(module, hidden)
+
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(is_current_stream_capturing=lambda: False),
+        raising=False,
+    )
+
+    # enforce_eager=False on module.vllm_config must fail closed immediately.
+    module.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        compilation_config=None,
+    )
+    with pytest.raises(RuntimeError, match="enforce_eager=True"):
+        op(module, hidden)
+
+    # Active cudagraph_mode on vllm.config.get_current_vllm_config must fail closed.
+    module.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=True),
+        compilation_config=SimpleNamespace(cudagraph_mode="FULL_DECODE_ONLY"),
+    )
+    with pytest.raises(RuntimeError, match="cudagraph_mode"):
+        op(module, hidden)
+
+    # _validate_moe_attention_impl must also reject enforce_eager=False.
+    class FakeBackendImpl:
+        head_size = 256
+        kv_cache_dtype = torch.bfloat16
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=False),
+            parallel_config=SimpleNamespace(),
+            compilation_config=SimpleNamespace(cudagraph_mode="FULL_DECODE_ONLY"),
+        )
+
+        def forward_impl(self):
+            pass
+
+    with pytest.raises(RuntimeError, match="enforce_eager=True"):
+        vllm_moe._validate_moe_attention_impl(FakeBackendImpl(), FakeBackendImpl)
+
+
+def test_inherited_model_init_rollback_leaves_no_local_init_attr(monkeypatch):
+    import rl_engine.backends.ascend.gemm.det_gemm as det_gemm
+    from rl_engine.integrations.engines.rollout.vllm import (
+        ascend_attention,
+        ascend_block_norm,
+        ascend_qk,
+    )
+
+    class BaseMoeModel:
+        def __init__(self) -> None:
+            pass
+
+    class SubMoeModel(BaseMoeModel):
+        pass
+
+    assert "__init__" not in vars(SubMoeModel)
+
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(vllm_runtime, "get_active_integration", lambda *_: None)
+    monkeypatch.setattr(ascend_attention, "install_ascend_attention", lambda *_: lambda: None)
+    monkeypatch.setattr(ascend_qk, "install_ascend_qk", lambda *_: lambda: None)
+    monkeypatch.setattr(ascend_block_norm, "install_ascend_block_norm", lambda *_: lambda: None)
+    monkeypatch.setattr(det_gemm, "DetGemmAscendOp", object)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_lm_head_padding", lambda: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_strict_lm_head_linear", lambda **_: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_compute_logits", lambda *_: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_sampler", lambda *_, **__: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", lambda *_: None)
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_attention_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_model_classes", lambda: (SubMoeModel,))
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_causal_lm_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_block_classes", lambda: ())
+
+    def fail_activate(_engine, _integration):
+        assert "__init__" in vars(SubMoeModel)
+        raise RuntimeError("abort install")
+
+    monkeypatch.setattr(vllm_runtime, "set_active_integration", fail_activate)
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/P")
+    with pytest.raises(RuntimeError, match="abort install"):
+        vllm_runtime.install_vllm_integration(plan)
+
+    assert "__init__" not in vars(SubMoeModel)
+    assert SubMoeModel.__init__ is BaseMoeModel.__init__
