@@ -1180,10 +1180,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Kimi-K3.1 batch-invariant grouped routed-expert LoRA down projection h = BF16(x @ A[e]^T)");
     m.def("k31_grouped_expert_lora_up_add", &k31_grouped_expert_lora_up_add_cuda,
           "Kimi-K3.1 batch-invariant grouped routed-expert LoRA up projection + residual epilogue");
-    m.def("k31_row_fingerprint", &k31_row_fingerprint_cuda,
-          "Kimi-K3.1 bit-exact batch-invariant 64-bit per-row fingerprint (CUDA)");
-    m.def("k31_row_fingerprint_diff", &k31_row_fingerprint_diff_cuda,
-          "Kimi-K3.1 GPU row fingerprint diff: returns int64[2] = [mismatch_count, first_row]");
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_SM90)
