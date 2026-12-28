@@ -12,6 +12,7 @@ from tools.validation import kimi_k31_comparison as upstream
 from tools.validation import kimi_k31_comparison_b200 as b200
 
 pytestmark = pytest.mark.unit
+MILES_REV = min(upstream.MILES_REVISIONS)
 
 
 def b200_pair():
@@ -19,7 +20,7 @@ def b200_pair():
         "schema": "kimi-k31.comparison-run.v1", "arm": "native", "run_id": "n",
         "state": "observed", "rlk_revision": "f" * 40,
         "match": {
-            "model_revision": "fixture:" + "a" * 64, "miles_revision": upstream.MILES_REV,
+            "model_revision": "fixture:" + "a" * 64, "miles_revision": MILES_REV,
             "megatron_revision": "b" * 40, "sglang_revision": "c" * 40,
             "image_digest": "sha256:" + "d" * 64, "dataset_sha256": "e" * 64,
             "topology": {
@@ -49,7 +50,7 @@ def test_upstream_rejects_b200_and_labelled_mode_accepts():
     pinned = copy.deepcopy(native), copy.deepcopy(strict)
     for run in pinned:
         run["match"]["model_revision"] = upstream.MODEL_REV
-    with pytest.raises(ValueError, match="32 H200"):
+    with pytest.raises(ValueError, match="H200 recipe layout"):
         upstream.compare(*pinned)
     report = b200.compare(native, strict)
     assert report["schema"] == "kimi-k31.comparison-check.v1" and report["conditions_match"] is True
@@ -62,6 +63,21 @@ def test_upstream_rejects_b200_and_labelled_mode_accepts():
     assert report["substituted_values"]["model_revision"].startswith("fixture:")
     # the inputs are not modified
     assert native["match"]["topology"]["gpu"] == "B200"
+
+
+def test_device_identity_is_compared_when_recorded_and_never_claimed_otherwise():
+    native, strict = b200_pair()
+    report = b200.compare(native, strict)
+    assert report["device_identity"] == "not recorded"
+    assert "placeholder" not in repr(report)
+    nodes = [{"node_id": "n0", "devices": [{"uuid": "u0", "name": "NVIDIA B200"}]}]
+    for run in (native, strict):
+        run["match"]["topology"].update(gpu_actual="B200", gpu_nodes=copy.deepcopy(nodes))
+    report = b200.compare(native, strict)
+    assert report["device_identity"] == "matched" and report["match"] == native["match"]
+    strict["match"]["topology"]["gpu_nodes"][0]["devices"][0]["uuid"] = "u1"
+    with pytest.raises(ValueError, match="Unmatched scope field"):
+        b200.compare(native, strict)
 
 
 @pytest.mark.parametrize(
