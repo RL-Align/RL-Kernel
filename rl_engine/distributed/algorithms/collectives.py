@@ -633,14 +633,18 @@ class DeterministicCollective:
         self,
         inputs: tuple[torch.Tensor, ...],
         *,
+        outs: tuple[torch.Tensor, ...] | None = None,
         validate_signature: bool = True,
     ) -> tuple[torch.Tensor, ...]:
         """Reduce-scatter several tensors through the single-tensor ABI."""
 
         if not inputs:
             raise ValueError("reduce_scatter_many requires at least one input")
+        if outs is not None and len(outs) != len(inputs):
+            raise ValueError("reduce_scatter_many outs must match the number of inputs")
         return tuple(
-            self.reduce_scatter(input, validate_signature=validate_signature) for input in inputs
+            self.reduce_scatter(input, out=out, validate_signature=validate_signature)
+            for input, out in zip(inputs, outs or (None,) * len(inputs), strict=True)
         )
 
     # ------------------------------------------------------------------ #
