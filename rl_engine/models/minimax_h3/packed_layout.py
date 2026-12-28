@@ -715,12 +715,6 @@ PIPELINES: dict[str, PipelineIdentity] = {
 }
 
 
-def pipeline_for_workflow(workflow: str) -> PipelineIdentity:
-    if workflow not in WORKFLOWS:
-        raise ValueError(f"unknown workflow {workflow!r}; expected one of {sorted(WORKFLOWS)}")
-    return PIPELINES[WORKFLOWS[workflow]]
-
-
 def _strip_prefix(files: Iterable[Mapping[str, Any]], prefix: str) -> list[dict[str, Any]]:
     out = []
     for f in files:
