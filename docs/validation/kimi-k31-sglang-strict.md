@@ -147,10 +147,15 @@ to those, for the rank that wrote it:
   wrapper, the expected calls per forward and the `strict` / `native` call counts.
   The counters are device tensors bumped atomically on the stream, so CUDA-graph
   replays count and two seams on concurrent streams (SGLang computes MLA's `q_a` /
-  `kv_a` norms on two streams under graph capture) lose no update;
+  `kv_a` norms on two streams under graph capture) lose no update. They are
+  registered on the model as non-persistent buffers, so they survive a weights
+  release / resume without host copy: SGLang restores only parameters and
+  `named_buffers()` (row 54's fix, ported in `57923ab32`; before it, every readback
+  after the first weight update read "never dispatched"). `resets` counts snapshots
+  that found the counters' memory replaced;
 * `ledger_verdict`: strict mode requires zero native calls and at least
   `expected_per_forward x forwards` strict calls per seam (a fused path that skips a
-  wrapper shows up as a short count);
+  wrapper shows up as a short count), and fails on any `resets` as lost counters;
 * `bound_seams`, `unbound_seams`, `pending_seams`.
 
 The ledger is self-reported. The decisive check is independent: the capture files
