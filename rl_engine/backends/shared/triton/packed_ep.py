@@ -35,7 +35,8 @@ def _transfer(
     BR: tl.constexpr,
 ):
     i = tl.program_id(0).to(tl.int64)
-    slot = tl.load(Slots + i)
+    # A slot can fit in int32 even when its byte offset exceeds 2 GiB.
+    slot = tl.load(Slots + i).to(tl.int64)
     base = Buffer + (slot // CAP) * STRIDE + HEADER + (slot % CAP) * (H + H // 32 + 4 + R)
     _copy_field(C + i * H, base, H, BH, PACK)
     _copy_field(S + i * (H // 32), base + H, H // 32, BH // 32, PACK)
@@ -48,6 +49,8 @@ def _transfer(
 def transfer(fields, slots, packet, capacity, header, *, pack, token=None):
     if not slots.numel():
         return
+    if capacity <= 0:
+        raise ValueError("nonempty packed EP transfer requires positive capacity")
     codes, scales, weights, *hidden = fields
     h = codes.shape[1]
     r = 2 * hidden[0].shape[1] if hidden else 0
@@ -59,24 +62,25 @@ def transfer(fields, slots, packet, capacity, header, *, pack, token=None):
         n = t.shape[0] if token is not None and t is hidden[0] else slots.numel()
         if not t.is_contiguous() or t.nbytes != n * size or t.device != packet.device:
             raise ValueError("invalid packed EP field layout")
-    _transfer[(slots.numel(),)](
-        codes,
-        scales,
-        weights.view(torch.uint8),
-        hidden[0].view(torch.uint8) if hidden else codes,
-        token if token is not None else slots,
-        slots,
-        packet,
-        capacity,
-        packet.shape[1],
-        header,
-        h,
-        r,
-        pack,
-        token is not None,
-        triton.next_power_of_2(h),
-        triton.next_power_of_2(max(1, r)),
-    )
+    with torch.cuda.device(packet.device):
+        _transfer[(slots.numel(),)](
+            codes,
+            scales,
+            weights.view(torch.uint8),
+            hidden[0].view(torch.uint8) if hidden else codes,
+            token if token is not None else slots,
+            slots,
+            packet,
+            capacity,
+            packet.shape[1],
+            header,
+            h,
+            r,
+            pack,
+            token is not None,
+            triton.next_power_of_2(h),
+            triton.next_power_of_2(max(1, r)),
+        )
 
 
 @triton.jit
@@ -119,16 +123,23 @@ def _decode_permutation(Counts, Offsets, Perm, STRIDE: tl.constexpr, CAP: tl.con
 
 
 def decode_slots(offsets, rows, capacity):
+    if rows and capacity <= 0:
+        raise ValueError("nonempty packed EP decode requires positive capacity")
     slots = offsets.new_empty(rows, dtype=torch.int64)
     if rows:
-        _decode_slots[(rows,)](offsets, slots, 32, capacity, num_warps=1)
+        with torch.cuda.device(offsets.device):
+            _decode_slots[(rows,)](offsets, slots, 32, capacity, num_warps=1)
     return slots
 
 
 def decode_permutation(counts, capacity):
+    if capacity == 0:
+        # An empty grid has no program 0 to initialize the expert offsets.
+        return counts.new_zeros(33), counts.new_empty(0, dtype=torch.int64)
     offsets = counts.new_empty(33)
     perm = counts.new_empty(8 * capacity, dtype=torch.int64)
-    _decode_permutation[(perm.numel(),)](
-        counts, offsets, perm, counts.stride(0), capacity, num_warps=1
-    )
+    with torch.cuda.device(counts.device):
+        _decode_permutation[(perm.numel(),)](
+            counts, offsets, perm, counts.stride(0), capacity, num_warps=1
+        )
     return offsets, perm

@@ -145,6 +145,89 @@ def test_decode_metadata(capacity):
         assert perm.tolist() == sorted(range(8 * capacity), key=arrivals.__getitem__)
 
 
+@pytest.fixture
+def cpu_packed_ep(monkeypatch):
+    """Load the Python kernel bodies privately without requiring a Triton installation."""
+    import importlib.util
+    import sys
+    from types import SimpleNamespace
+
+    spec = importlib.util.find_spec("rl_engine.backends.shared.triton.packed_ep")
+    module = importlib.util.module_from_spec(spec)
+    tl = SimpleNamespace(constexpr=int, int64=torch.int64)
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "triton", SimpleNamespace(jit=lambda fn: fn, language=tl))
+        patch.setitem(sys.modules, "triton.language", tl)
+        spec.loader.exec_module(module)
+    return module
+
+
+def test_zero_capacity(cpu_packed_ep):
+    # No kernel can launch here, including on a rank with no rows to send.
+    ep = cpu_packed_ep
+    counts = torch.zeros(8, 32, dtype=torch.int32)
+    offsets, perm = ep.decode_permutation(counts, 0)
+    assert offsets.dtype == counts.dtype and offsets.tolist() == [0] * 33
+    assert perm.dtype == torch.int64 and perm.shape == (0,)
+    slots = ep.decode_slots(counts.new_zeros(257), 0, 0)
+    assert slots.dtype == torch.int64 and slots.shape == (0,)
+    packet = torch.zeros(8, 128, dtype=torch.uint8)
+    fields = (packet.new_empty(1, 32), packet.new_empty(1, 1), torch.ones(1))
+    ep.transfer(tuple(t[:0] for t in fields), slots, packet, 0, 128, pack=True)
+    with pytest.raises(ValueError, match="capacity"):
+        ep.decode_slots(counts.new_zeros(257), 1, 0)
+    with pytest.raises(ValueError, match="capacity"):
+        ep.transfer(fields, torch.tensor([0]), packet, 0, 128, pack=True)
+
+
+def test_int32_slot_wide_packet_offset(cpu_packed_ep):
+    # Evaluate one program's address arithmetic with torch scalars instead of allocating GiBs.
+    ep = cpu_packed_ep
+    capacity = 1 << 20
+    stride = 128 + capacity * (1024 + 32 + 4)
+    ep.tl.program_id = lambda axis: torch.tensor(0)
+    ep.tl.load = lambda ptr: torch.tensor(3 * capacity + 1, dtype=torch.int32)
+    addresses = []
+    ep._copy_field = lambda src, dst, *args: addresses.append(dst.item())
+    ep._transfer(0, 0, 0, 0, 0, 0, 0, capacity, stride, 128, 1024, 0, True, False, 1024, 1)
+    base = 3 * stride + 128 + 1060
+    assert addresses == [base, base + 1024, base + 1056]
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two CUDA devices required")
+def test_noncurrent_device():
+    pytest.importorskip("triton")
+    from rl_engine.backends.shared.triton.packed_ep import (
+        decode_permutation,
+        decode_slots,
+        transfer,
+    )
+
+    with torch.cuda.device(0):
+        counts = torch.zeros(8, 32, dtype=torch.int32, device="cuda:1")
+        counts[0, 0] = counts[7, 31] = 1
+        offsets = torch.nn.functional.pad(counts.flatten().cumsum(0, dtype=torch.int32), (1, 0))
+        slots = decode_slots(offsets, 2, 1)
+        assert torch.cuda.current_device() == 0 and slots.tolist() == [0, 7]
+        ends, perm = decode_permutation(counts, 1)
+        assert torch.cuda.current_device() == 0 and ends.tolist() == [0] + [1] * 31 + [2]
+        assert perm.tolist() == [0, 7, 1, 2, 3, 4, 5, 6]
+
+        packet = torch.zeros(8, 176, dtype=torch.uint8, device=counts.device)
+        fields = (
+            torch.arange(64, dtype=torch.uint8, device=counts.device).view(2, 32),
+            packet.new_tensor([[1], [2]]),
+            torch.tensor([0.25, 0.75], dtype=torch.float32, device=counts.device),
+        )
+        transfer(fields, slots.int(), packet, 1, 128, pack=True)
+        assert torch.cuda.current_device() == 0
+        out = tuple(torch.empty_like(t) for t in fields)
+        transfer(out, slots, packet, 1, 128, pack=False)
+        assert torch.cuda.current_device() == 0
+        for actual, expected in zip(out, fields, strict=True):
+            assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize("rank", [None, 16, 32])
 def test_packed_layout_locked(rank):
     from types import SimpleNamespace as Obj
