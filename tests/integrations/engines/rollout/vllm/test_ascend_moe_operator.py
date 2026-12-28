@@ -466,6 +466,7 @@ def test_npu_route_tokens_batch_vs_single_raw_byte_invariance():
 
 
 def test_vllm_ffn_bind_packed_inference_detects_npu_when_weights_on_cpu(monkeypatch):
+    from rl_engine.backends.ascend.ffn import ffn as ascend_ffn
     from rl_engine.integrations.engines.rollout.vllm import operators as vllm_operators
 
     # Exercise the real VllmFFNOperator + SemanticOperatorHandle resolution path
@@ -476,6 +477,9 @@ def test_vllm_ffn_bind_packed_inference_detects_npu_when_weights_on_cpu(monkeypa
     )
     monkeypatch.setattr(vllm_operators, "_npu_available", lambda: True)
     monkeypatch.setattr(vllm_operators, "_vllm_tp_coordinates", lambda: (1, 0, None))
+    monkeypatch.setattr(ascend_ffn, "_validate_npu_tensor", lambda *_: None)
+    monkeypatch.setattr(ascend_ffn, "_gemm", object)
+    monkeypatch.setattr(ascend_ffn, "_swiglu", object)
     monkeypatch.setattr(
         vllm_operators.VllmFFNOperator,
         "_npu_resolution_tensor",
@@ -488,6 +492,7 @@ def test_vllm_ffn_bind_packed_inference_detects_npu_when_weights_on_cpu(monkeypa
     )
 
     ffn_op = vllm_operators.VllmFFNOperator()
+    assert ffn_op.backend_id == ascend_ffn.BACKEND_ID
     assert ffn_op.bind_packed_inference(module) == (0, 1)
     assert ffn_op.provenance["execution"]["runtime_platform"] == "npu"
 
@@ -877,31 +882,49 @@ def test_assert_qwen_moe_rollout_hooks_active_catches_missing_hooks(monkeypatch)
 
 
 def test_install_vllm_integration_npu_wires_moe_hooks(monkeypatch):
+    import rl_engine.backends.ascend.gemm.det_gemm as det_gemm
+    from rl_engine.integrations.engines.rollout.vllm import (
+        ascend_attention,
+        ascend_block_norm,
+        ascend_qk,
+    )
+
     called = []
 
-    monkeypatch.setattr(vllm_runtime, "_rollout_platform", lambda: "npu")
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
     monkeypatch.setattr(vllm_runtime, "get_active_integration", lambda *_: None)
     monkeypatch.setattr(vllm_runtime, "set_active_integration", lambda *_: None)
-    monkeypatch.setattr(vllm_runtime, "_patch_qwen3_strict_model", lambda: None)
+    monkeypatch.setattr(ascend_attention, "install_ascend_attention", lambda *_: lambda: None)
+    monkeypatch.setattr(ascend_qk, "install_ascend_qk", lambda *_: lambda: None)
+    monkeypatch.setattr(ascend_block_norm, "install_ascend_block_norm", lambda *_: lambda: None)
+    monkeypatch.setattr(det_gemm, "DetGemmAscendOp", object)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_lm_head_padding", lambda: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_strict_lm_head_linear", lambda **_: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_compute_logits", lambda *_: None)
     monkeypatch.setattr(
         vllm_runtime,
         "patch_qwen_moe_attention_projections",
         lambda: called.append("moe_attn"),
     )
-    monkeypatch.setattr(vllm_runtime, "_register_attention_backend", lambda *_: None)
     monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", lambda *_: None)
     monkeypatch.setattr(
         vllm_runtime,
         "patch_qwen_moe_ffn",
         lambda integration: called.append(("moe_ffn", type(integration).__name__)),
     )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "patch_qwen_moe_compute_logits",
+        lambda integration: called.append(("moe_logits", type(integration).__name__)),
+    )
     monkeypatch.setattr(vllm_runtime, "_patch_sampler", lambda *_, **__: None)
 
-    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/P")
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/R")
     clear_active_integration("vllm")
     try:
         vllm_runtime.install_vllm_integration(plan)
         assert "moe_attn" in called
         assert ("moe_ffn", "VllmIntegration") in called
+        assert ("moe_logits", "VllmIntegration") in called
     finally:
         clear_active_integration("vllm")
