@@ -281,7 +281,10 @@ def make_context(weights, *, num_timesteps: int, seq_len: int, seed: int) -> dic
 def golden_op(registry: KernelRegistry, op_type: str):
     """Return the PyTorch reference at the end of the operator's CPU priority list."""
 
-    return registry._get_or_create_backend(registry._priority_map["cpu"][op_type][-1])
+    golden = registry._get_or_create_backend(registry._priority_map["cpu"][op_type][-1])
+    if golden is None:
+        raise RuntimeError("required H3 golden backend is unavailable")
+    return golden
 
 
 def run_case(

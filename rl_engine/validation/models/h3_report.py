@@ -11,11 +11,13 @@ op against the provider path and its golden. Each RFC #420 row registers both.
 from __future__ import annotations
 
 import statistics
+from functools import partial
 from typing import Any, Callable
 
 import torch
 
 from rl_engine.runtime.registry import KernelRegistry
+from rl_engine.validation.models import h3_chain
 from rl_engine.validation.models.h3_cases import h3_packed_layout, h3_timesteps
 from rl_engine.validation.models.h3_provider import (
     provider_adaln_modulation,
@@ -162,11 +164,7 @@ def _sinusoid_accuracy(registry: KernelRegistry) -> dict[str, Any]:
     """Compare sinusoid outputs to provider and FP64 golden across timestep counts."""
 
     op = registry.get_op("timestep_sinusoid_h3", device="cuda")
-    golden = registry._get_or_create_backend(
-        registry._priority_map["cpu"]["timestep_sinusoid_h3"][-1]
-    )
-    if golden is None:
-        raise RuntimeError("required H3 golden backend is unavailable")
+    golden = h3_chain.golden_op(registry, "timestep_sinusoid_h3")
     rows = []
     for num in (1, 2, 3, 7, 64, 1000, 4097):
         t = h3_timesteps(num, seed=num)
@@ -237,9 +235,7 @@ def _mlp_accuracy(registry: KernelRegistry, draws: int = 200) -> dict[str, Any]:
     """Measure per-draw MLP error against FP64 and test single-row/batched equality."""
 
     op = registry.get_op("timestep_mlp_fp32", device="cuda")
-    golden = registry._get_or_create_backend(registry._priority_map["cpu"]["timestep_mlp_fp32"][-1])
-    if golden is None:
-        raise RuntimeError("required H3 golden backend is unavailable")
+    golden = h3_chain.golden_op(registry, "timestep_mlp_fp32")
     sinusoid = registry.get_op("timestep_sinusoid_h3", device="cuda")
     params = h3_params(MLP_NAMES, MLP_SHAPES)
     cuda_err, provider_err = [], []
@@ -312,11 +308,7 @@ def _projection_accuracy(registry: KernelRegistry, draws: int = 20) -> dict[str,
     """Report per-draw BF16 equality to FP64 goldens and single-row/batch invariance."""
 
     op = registry.get_op("adaln_projection_3mod", device="cuda")
-    golden = registry._get_or_create_backend(
-        registry._priority_map["cpu"]["adaln_projection_3mod"][-1]
-    )
-    if golden is None:
-        raise RuntimeError("required H3 golden backend is unavailable")
+    golden = h3_chain.golden_op(registry, "adaln_projection_3mod")
     weight, bias = _adaln_params()
     cuda_frac, provider_frac, early_frac = [], [], []
     for seed in range(draws):
@@ -401,12 +393,8 @@ def _gather_perf(registry: KernelRegistry) -> list[dict[str, Any]]:
 
 
 def _gather_accuracy(registry: KernelRegistry) -> dict[str, Any]:
-    from rl_engine.validation.models.h3_chain import run_backward_case
-
     op = registry.get_op("adaln_row_gather", device="cuda")
-    golden = registry._get_or_create_backend(registry._priority_map["cpu"]["adaln_row_gather"][-1])
-    if golden is None:
-        raise RuntimeError("required H3 golden backend is unavailable")
+    golden = h3_chain.golden_op(registry, "adaln_row_gather")
     # Seeded so the op-backward fractions below are reproducible from this commit.
     gen = torch.Generator(device="cuda").manual_seed(0)
     rows = torch.randn(9, 6 * 5376, device="cuda", generator=gen).bfloat16()
@@ -454,10 +442,70 @@ def _gather_accuracy(registry: KernelRegistry) -> dict[str, Any]:
     else:
         weights = load_h3_conditioning_weights("cuda")
         result["chain_backward"] = [
-            run_backward_case(registry, weights, num_timesteps=t, seq_len=s)
+            h3_chain.run_backward_case(registry, weights, num_timesteps=t, seq_len=s)
             for t, s in ((1, 257), (3, 257), (1, 4097), (3, 4097), (4, 32768))
         ]
     return result
+
+
+def _perf_case(op, name, seq, num_bytes, tensors, candidate, provider, *, view=tuple):
+    """Timing case over ``view(tensors)``: both forwards, and both backwards alone, each on a graph
+    that the untimed setup builds from fresh leaves of ``tensors``."""
+
+    inputs = view(tensors)
+    grad = torch.randn_like(tensors[0])
+
+    def graph(fn):
+        return fn(*view([t.detach().requires_grad_(True) for t in tensors]))
+
+    def backward(output):
+        output.backward(grad)
+
+    return {
+        "op": name,
+        "case": f"S={seq}",
+        "backend": type(op).__name__,
+        "bytes": num_bytes,
+        "candidate": partial(candidate, *inputs),
+        "provider": partial(provider, *inputs),
+        "candidate_backward": backward,
+        "provider_backward": backward,
+        "candidate_backward_setup": partial(graph, candidate),
+        "provider_backward_setup": partial(graph, provider),
+    }
+
+
+def _backward_accuracy(tensors, keys, golden, **ops) -> dict[str, Any]:
+    """Repeat equality and error against FP64 ``golden`` of each op's gradients.
+
+    ``tensors`` are the leaves, named by ``keys`` in the report; the seeded cotangent has the
+    shape and dtype of the first one, as every output here does.
+    """
+
+    grad = torch.randn(
+        tensors[0].shape, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7)
+    ).to(tensors[0].dtype)
+
+    def grads(fn, dtype=None):
+        cast = [t if dtype is None else t.to(dtype) for t in tensors]
+        leaves = [t.detach().clone().requires_grad_(True) for t in cast]
+        fn(*leaves).backward(grad if dtype is None else grad.to(dtype))
+        return [leaf.grad for leaf in leaves]
+
+    ref = grads(golden, torch.float64)
+    backward = {}
+    for name, fn in ops.items():
+        first, second = grads(fn), grads(fn)
+        backward[name] = {
+            "repeat_bitwise_equal": all(
+                torch.equal(a, b) for a, b in zip(first, second, strict=True)
+            ),
+            "rel_error": {
+                key: float((g.double() - r).abs().max() / r.abs().max())
+                for key, g, r in zip(keys, first, ref, strict=True)
+            },
+        }
+    return backward
 
 
 # --------------------------------------------------------------------------- #
@@ -481,39 +529,17 @@ def _norm_perf(registry: KernelRegistry) -> list[dict[str, Any]]:
     op = registry.get_op("h3_rmsnorm", device="cuda")
     cases = []
     for seq in NORM_SEQ_LENS:
-        x, weight, shift, scale, index = _norm_inputs(seq)
-        grad = torch.randn_like(x)
-
-        def prepare_backward(fn, x=x, weight=weight, shift=shift, scale=scale):
-            leaves = [t.detach().requires_grad_(True) for t in (x, weight, shift, scale)]
-            return fn(*leaves)
-
-        def backward(output, grad=grad):
-            output.backward(grad)
-
+        *tensors, index = _norm_inputs(seq)
         cases.append(
-            {
-                "op": "h3_rmsnorm",
-                "case": f"S={seq}",
-                "backend": type(op).__name__,
-                "bytes": 2 * seq * 5376 * 2,  # read x, write y
-                "candidate": lambda x=x, w=weight, sh=shift, sc=scale, i=index: (
-                    op.forward_modulated(x, w, sh, sc, i, check_range=False)
-                ),
-                "provider": lambda x=x, w=weight, sh=shift, sc=scale, i=index: (
-                    provider_norm_modulate(x, w, sh, sc, i)
-                ),
-                "candidate_backward": backward,
-                "provider_backward": backward,
-                "candidate_backward_setup": lambda b=prepare_backward, i=index: b(
-                    lambda x_, w_, sh_, sc_: op.forward_modulated(
-                        x_, w_, sh_, sc_, i, check_range=False
-                    )
-                ),
-                "provider_backward_setup": lambda b=prepare_backward, i=index: b(
-                    lambda x_, w_, sh_, sc_: provider_norm_modulate(x_, w_, sh_, sc_, i)
-                ),
-            }
+            _perf_case(
+                op,
+                "h3_rmsnorm",
+                seq,
+                2 * seq * 5376 * 2,  # read x, write y
+                tensors,
+                lambda *t, i=index: op.forward_modulated(*t, i, check_range=False),
+                lambda x, w, sh, sc, i=index: provider_norm_modulate(x, w, sh, sc, i),
+            )
         )
     return cases
 
@@ -551,37 +577,18 @@ def _norm_accuracy(registry: KernelRegistry) -> dict[str, Any]:
         )
     )
 
-    # Backward against FP64, for the CUDA op and the diffusers expression.
-    grad = torch.randn(
-        x.shape, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7)
-    ).to(x.dtype)
-
-    def grads(fn, dtype=None):
-        tensors = [t if dtype is None else t.to(dtype) for t in (x, weight, shift, scale)]
-        leaves = [t.detach().clone().requires_grad_(True) for t in tensors]
-        fn(*leaves).backward(grad if dtype is None else grad.to(dtype))
-        return [leaf.grad for leaf in leaves]
-
     def golden(x_, w_, sh_, sc_):
         n = x_ * torch.rsqrt(x_.square().mean(-1, keepdim=True) + 1e-5) * w_
         return n * (1 + sc_.index_select(0, index)) + sh_.index_select(0, index)
 
-    ref = grads(golden, torch.float64)
-    backward = {}
-    for name, fn in (
-        ("cuda", lambda *t: op.forward_modulated(*t, index)),
-        ("provider", lambda *t: provider_norm_modulate(t[0], t[1], t[2], t[3], index)),
-    ):
-        first, second = grads(fn), grads(fn)
-        backward[name] = {
-            "repeat_bitwise_equal": all(
-                torch.equal(a, b) for a, b in zip(first, second, strict=True)
-            ),
-            "rel_error": {
-                key: float((g.double() - r).abs().max() / r.abs().max())
-                for key, g, r in zip(("dx", "dweight", "dshift", "dscale"), first, ref, strict=True)
-            },
-        }
+    # Backward against FP64, for the CUDA op and the diffusers expression.
+    backward = _backward_accuracy(
+        (x, weight, shift, scale),
+        ("dx", "dweight", "dshift", "dscale"),
+        golden,
+        cuda=lambda *t: op.forward_modulated(*t, index),
+        provider=lambda x, w, sh, sc: provider_norm_modulate(x, w, sh, sc, index),
+    )
     return {
         "weight_source": weight_source,
         "plain_bitwise_vs_nn_rmsnorm": plain,
@@ -614,38 +621,17 @@ def _gate_perf(registry: KernelRegistry) -> list[dict[str, Any]]:
     cases = []
     for seq in NORM_SEQ_LENS:
         table, residual, y, index = _gate_inputs(seq)
-        gate = _gate_view(table)
-        grad = torch.randn_like(residual)
-
-        def prepare_backward(fn, residual=residual, y=y, table=table, grad=grad):
-            leaves = [t.detach().requires_grad_(True) for t in (residual, y, table)]
-            return fn(leaves[0], leaves[1], _gate_view(leaves[2])), grad
-
-        def backward(state):
-            output, grad = state
-            output.backward(grad)
-
         cases.append(
-            {
-                "op": "adaln_gate_residual",
-                "case": f"S={seq}",
-                "backend": type(op).__name__,
-                "bytes": 3 * seq * 5376 * 2,  # read residual and y, write out
-                "candidate": lambda r=residual, y=y, g=gate, i=index: op.forward(
-                    r, y, g, i, check_range=False
-                ),
-                "provider": lambda r=residual, y=y, g=gate, i=index: provider_gate_residual(
-                    r, g, i, y
-                ),
-                "candidate_backward": backward,
-                "provider_backward": backward,
-                "candidate_backward_setup": lambda b=prepare_backward, i=index: b(
-                    lambda r, y_, g: op.forward(r, y_, g, i, check_range=False)
-                ),
-                "provider_backward_setup": lambda b=prepare_backward, i=index: b(
-                    lambda r, y_, g: provider_gate_residual(r, g, i, y_)
-                ),
-            }
+            _perf_case(
+                op,
+                "adaln_gate_residual",
+                seq,
+                3 * seq * 5376 * 2,  # read residual and y, write out
+                (residual, y, table),
+                lambda r, y, g, i=index: op.forward(r, y, g, i, check_range=False),
+                lambda r, y, g, i=index: provider_gate_residual(r, g, i, y),
+                view=lambda t: (t[0], t[1], _gate_view(t[2])),
+            )
         )
     return cases
 
@@ -668,36 +654,17 @@ def _gate_accuracy(registry: KernelRegistry) -> dict[str, Any]:
             op(residual, y, _gate_view(table), index)[0, 10:60],
         )
     )
-    grad = torch.randn(
-        residual.shape, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7)
-    ).to(residual.dtype)
 
-    def grads(fn, dtype=None):
-        tensors = [t if dtype is None else t.to(dtype) for t in (residual, y, table)]
-        leaves = [t.detach().clone().requires_grad_(True) for t in tensors]
-        fn(leaves[0], leaves[1], _gate_view(leaves[2])).backward(
-            grad if dtype is None else grad.to(dtype)
-        )
-        return [leaf.grad for leaf in leaves]
+    def provider(r, y_, t):
+        return provider_gate_residual(r, _gate_view(t), index, y_)
 
-    ref = grads(lambda r, y_, g: provider_gate_residual(r, g, index, y_), torch.float64)
-    backward = {}
-    for name, fn in (
-        ("cuda", lambda r, y_, g: op(r, y_, g, index)),
-        ("provider", lambda r, y_, g: provider_gate_residual(r, g, index, y_)),
-    ):
-        first, second = grads(fn), grads(fn)
-        backward[name] = {
-            "repeat_bitwise_equal": all(
-                torch.equal(a, b) for a, b in zip(first, second, strict=True)
-            ),
-            "rel_error": {
-                key: float((g.double() - r).abs().max() / r.abs().max())
-                for key, g, r in zip(
-                    ("d_residual", "d_sublayer", "d_gate"), first, ref, strict=True
-                )
-            },
-        }
+    backward = _backward_accuracy(
+        (residual, y, table),
+        ("d_residual", "d_sublayer", "d_gate"),
+        provider,
+        cuda=lambda r, y_, t: op(r, y_, _gate_view(t), index),
+        provider=provider,
+    )
     return {
         "forward_bitwise_vs_diffusers": forward_bitwise,
         "rows_batch_invariant": invariant,
@@ -725,48 +692,25 @@ def _final_perf(registry: KernelRegistry) -> list[dict[str, Any]]:
     op = registry.get_op("final_adaln_out", device="cuda")
     cases = []
     for seq in NORM_SEQ_LENS:
-        x, nw, temb, w, b, ti = _final_inputs(seq)
-        grad = torch.randn_like(x)
-
-        def prepare_backward(fn, tensors=(x, nw, temb, w, b), grad=grad):
-            leaves = [t.detach().requires_grad_(True) for t in tensors]
-            return fn(*leaves), grad
-
-        def backward(state):
-            output, grad = state
-            output.backward(grad)
-
+        *tensors, ti = _final_inputs(seq)
         cases.append(
-            {
-                "op": "final_adaln_out",
-                "case": f"S={seq}",
-                "backend": type(op).__name__,
+            _perf_case(
+                op,
+                "final_adaln_out",
+                seq,
                 # read x + norm_out.linear, write out
-                "bytes": 2 * seq * 5376 * 2 + w.numel() * 2,
-                "candidate": lambda t=(x, nw, temb, w, b), i=ti: op(*t, i),
-                "provider": lambda t=(x, nw, temb, w, b), i=ti: provider_final_adaln_out(
-                    t[0], t[1], t[2], t[3], t[4], i
-                ),
-                "candidate_backward": backward,
-                "provider_backward": backward,
-                "candidate_backward_setup": lambda bw=prepare_backward, i=ti: bw(
-                    lambda *t: op(*t, i)
-                ),
-                "provider_backward_setup": lambda bw=prepare_backward, i=ti: bw(
-                    lambda *t: provider_final_adaln_out(t[0], t[1], t[2], t[3], t[4], i)
-                ),
-            }
+                2 * seq * 5376 * 2 + tensors[3].numel() * 2,
+                tensors,
+                lambda *t, i=ti: op(*t, i),
+                lambda x, nw, t, w, b, i=ti: provider_final_adaln_out(x, nw, t, w, b, i),
+            )
         )
     return cases
 
 
 def _final_accuracy(registry: KernelRegistry) -> dict[str, Any]:
     op = registry.get_op("final_adaln_out", device="cuda")
-    golden_op = registry._get_or_create_backend(
-        registry._priority_map["cpu"]["final_adaln_out"][-1]
-    )
-    if golden_op is None:
-        raise RuntimeError("required H3 golden backend is unavailable")
+    golden_op = h3_chain.golden_op(registry, "final_adaln_out")
     x, nw, temb, w, b, ti = _final_inputs(4097, seed=1)
     ours = op(x, nw, temb, w, b, ti)
     theirs = provider_final_adaln_out(x, nw, temb, w, b, ti)
@@ -774,15 +718,6 @@ def _final_accuracy(registry: KernelRegistry) -> dict[str, Any]:
     invariant = bool(
         torch.equal(op(x[:, 100:160], nw, temb, w, b, ti[100:160])[0], ours[0, 100:160])
     )
-    grad = torch.randn(
-        x.shape, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7)
-    ).to(x.dtype)
-
-    def grads(fn, dtype=None):
-        tensors = [t if dtype is None else t.to(dtype) for t in (x, nw, temb, w, b)]
-        leaves = [t.detach().clone().requires_grad_(True) for t in tensors]
-        fn(*leaves).backward(grad if dtype is None else grad.to(dtype))
-        return [leaf.grad for leaf in leaves]
 
     def golden_backward(x_, nw_, t_, w_, b_):
         # Keep the declared BF16 boundaries with FP64 leaves and identity VJPs.
@@ -796,20 +731,13 @@ def _final_accuracy(registry: KernelRegistry) -> dict[str, Any]:
         n = x_ * torch.rsqrt(x_.square().mean(-1, keepdim=True) + 1e-5) * nw_
         return n * (1.0 + scale.index_select(0, ti)) + shift.index_select(0, ti)
 
-    ref = grads(golden_backward, torch.float64)
-    backward = {}
-    for name, fn in (
-        ("cuda", lambda *t: op(*t, ti)),
-        ("provider", lambda *t: provider_final_adaln_out(t[0], t[1], t[2], t[3], t[4], ti)),
-    ):
-        first, second = grads(fn), grads(fn)
-        backward[name] = {
-            "repeat_bitwise_equal": all(torch.equal(a, c) for a, c in zip(first, second)),
-            "rel_error": {
-                key: float((g.double() - r).abs().max() / r.abs().max())
-                for key, g, r in zip(("dx", "d_norm_w", "d_temb", "dW", "db"), first, ref)
-            },
-        }
+    backward = _backward_accuracy(
+        (x, nw, temb, w, b),
+        ("dx", "d_norm_w", "d_temb", "dW", "db"),
+        golden_backward,
+        cuda=lambda *t: op(*t, ti),
+        provider=lambda x, nw, t, w, b: provider_final_adaln_out(x, nw, t, w, b, ti),
+    )
     return {
         "equal_to_diffusers_fraction": float((ours == theirs).float().mean()),
         "max_abs_vs_golden": float((ours.float() - golden).abs().max()),
