@@ -105,7 +105,9 @@ def _cu_device(cu_seqlens: torch.Tensor, T: int, device) -> tuple[torch.Tensor, 
     if cu_seqlens.dtype not in (torch.int32, torch.int64):
         raise ValueError("cu_seqlens must be int32 or int64")
     bounds = cu_seqlens.tolist()
-    if bounds[0] != 0 or bounds[-1] != T or any(b < a for a, b in zip(bounds, bounds[1:])):
+    if bounds[0] != 0 or bounds[-1] != T or any(
+        b < a for a, b in zip(bounds, bounds[1:], strict=False)
+    ):
         raise ValueError(f"cu_seqlens must be non-decreasing, start at 0 and end at T={T}")
     if cu_seqlens.device == device and cu_seqlens.dtype == torch.int32:
         return cu_seqlens.contiguous(), len(bounds) - 1
@@ -174,6 +176,10 @@ def kda_short_conv_fused(
         raise ValueError("q/k/v conv weights must be [C_i, K] with one common K")
     if len({w.dtype for w in weights}) != 1:
         raise ValueError("q/k/v conv weights must share one dtype")
+    if any(w.device != x.device for w in weights):
+        raise ValueError("q/k/v conv weights must be on the input device")
+    if any(w.shape[0] == 0 or w.shape[0] % 8 for w in weights):
+        raise ValueError("each q/k/v channel count must be a positive multiple of 8")
     if sum(w.shape[0] for w in weights) != x.shape[-1]:
         raise ValueError("x channel count must equal Cq + Ck + Cv")
     return kda_short_conv(x, torch.cat(list(weights), dim=0), cu_seqlens, initial_state)
