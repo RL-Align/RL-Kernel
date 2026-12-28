@@ -22,6 +22,7 @@ import math
 import sys
 import weakref
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
@@ -52,6 +53,8 @@ _MOE_ATTN_PATCH_MARKER = "__rl_kernel_original_vllm_moe_attn_init__"
 _MOE_ASCEND_ATTN_PATCH_MARKER = "__rl_kernel_original_vllm_moe_ascend_attn_init__"
 _MOE_ASCEND_QK_PATCH_MARKER = "__rl_kernel_original_vllm_moe_ascend_qk_init__"
 _MOE_MODEL_FWD_PATCH_MARKER = "__rl_kernel_original_vllm_moe_model_forward__"
+_MOE_GDN_GUARD_INIT_MARKER = "__rl_kernel_original_vllm_moe_gdn_guard_init__"
+_MOE_GDN_GUARD_FWD_MARKER = "__rl_kernel_original_vllm_moe_gdn_guard_forward__"
 _MOE_ASCEND_ATTN_BOUND_ATTR = "_rl_kernel_ascend_attention_bound"
 _MOE_ASCEND_QK_BOUND_ATTR = "_rl_kernel_ascend_qk_bound"
 _MOE_ASCEND_BLOCK_NORM_BOUND_ATTR = "_rl_kernel_ascend_block_norm_bound"
@@ -302,60 +305,64 @@ def _ensure_moe_layer_nd_after_loading(layer: Any, method: Any = None) -> None:
     """Convert any FRACTAL_NZ MoE weights back to verified ACL_FORMAT_ND right after load."""
 
     weight_attrs = ("w13_weight", "w2_weight", "gate_up_proj", "down_proj")
-    for attr in weight_attrs:
-        tensor = getattr(layer, attr, None)
-        if not isinstance(tensor, torch.Tensor):
-            continue
-        fmt = _query_npu_format(tensor, f"layer.{attr}")
-        if fmt is not None and not _is_verified_nd_format(fmt):
-            torch_npu = _resolve_torch_npu(tensor)
-            format_cast = getattr(torch_npu, "npu_format_cast", None)
-            if not callable(format_cast):
-                raise RuntimeError(
-                    f"strict Ascend MoE cannot convert {attr} from non-ND format {fmt!r} "
-                    "to ACL_FORMAT_ND: torch_npu.npu_format_cast is unavailable"
-                )
-            is_param = isinstance(tensor, torch.nn.Parameter)
-            raw_data = tensor.data if is_param else tensor
-            try:
-                casted = format_cast(raw_data, _ACL_FORMAT_ND)
-            except Exception as exc:
-                raise RuntimeError(
-                    f"strict Ascend MoE failed to cast {attr} from format {fmt!r} to "
-                    f"ACL_FORMAT_ND: {exc}"
-                ) from exc
-            if not isinstance(casted, torch.Tensor):
-                raise RuntimeError(
-                    f"torch_npu.npu_format_cast returned non-tensor {type(casted).__name__} "
-                    f"for {attr}"
-                )
-            nd_tensor = casted.contiguous()
-            for stale_attr in ("_is_fractal_nz", "_npu_format"):
-                if hasattr(nd_tensor, stale_attr):
+    try:
+        for attr in weight_attrs:
+            tensor = getattr(layer, attr, None)
+            if not isinstance(tensor, torch.Tensor):
+                continue
+            fmt = _query_npu_format(tensor, f"layer.{attr}")
+            if fmt is not None and not _is_verified_nd_format(fmt):
+                torch_npu = _resolve_torch_npu(tensor)
+                format_cast = getattr(torch_npu, "npu_format_cast", None)
+                if not callable(format_cast):
+                    raise RuntimeError(
+                        f"strict Ascend MoE cannot convert {attr} from non-ND format {fmt!r} "
+                        "to ACL_FORMAT_ND: torch_npu.npu_format_cast is unavailable"
+                    )
+                is_param = isinstance(tensor, torch.nn.Parameter)
+                raw_data = tensor.data if is_param else tensor
+                try:
+                    casted = format_cast(raw_data, _ACL_FORMAT_ND)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"strict Ascend MoE failed to cast {attr} from format {fmt!r} to "
+                        f"ACL_FORMAT_ND: {exc}"
+                    ) from exc
+                if not isinstance(casted, torch.Tensor):
+                    raise RuntimeError(
+                        f"torch_npu.npu_format_cast returned non-tensor {type(casted).__name__} "
+                        f"for {attr}"
+                    )
+                nd_tensor = casted.contiguous()
+                for stale_attr in ("_is_fractal_nz", "_npu_format"):
+                    if hasattr(nd_tensor, stale_attr):
+                        try:
+                            delattr(nd_tensor, stale_attr)
+                        except (AttributeError, TypeError):
+                            pass
+                if is_param:
+                    updated: torch.Tensor = torch.nn.Parameter(
+                        nd_tensor, requires_grad=tensor.requires_grad
+                    )
+                else:
+                    updated = nd_tensor
+                setattr(layer, attr, updated)
+                tensor = updated
+            _require_nd_npu_format(tensor, f"layer.{attr}")
+
+        for target in (layer, method):
+            if target is None:
+                continue
+            for flag in ("is_nz_format", "enable_nz", "use_nz"):
+                if bool(getattr(target, flag, False)):
                     try:
-                        delattr(nd_tensor, stale_attr)
+                        setattr(target, flag, False)
                     except (AttributeError, TypeError):
                         pass
-            if is_param:
-                updated: torch.Tensor = torch.nn.Parameter(
-                    nd_tensor, requires_grad=tensor.requires_grad
-                )
-            else:
-                updated = nd_tensor
-            setattr(layer, attr, updated)
-            tensor = updated
-        _require_nd_npu_format(tensor, f"layer.{attr}")
-
-    for target in (layer, method):
-        if target is None:
-            continue
-        for flag in ("is_nz_format", "enable_nz", "use_nz"):
-            if bool(getattr(target, flag, False)):
-                try:
-                    setattr(target, flag, False)
-                except (AttributeError, TypeError):
-                    pass
-    invalidate_qwen_moe_weight_cache(layer)
+    finally:
+        # Always evict both inner experts layer and any outer MoE block caches
+        # immediately so stale outer-block entries never survive weight loading.
+        invalidate_qwen_moe_weight_cache(layer)
 
 
 def patch_qwen_moe_weight_loading(
@@ -516,16 +523,86 @@ def _build_weight_cache_key(
     return (meta, tuple(_tensor_view_signature(tensor) for tensor in raw_tensors))
 
 
-def invalidate_qwen_moe_weight_cache(module: Any | None = None) -> None:
-    """Explicitly clear cached zero-copy MoE weight views on ``module``."""
+_MOE_OUTER_REFS: dict[int, Any] = {}
+_MOE_OUTER_TO_EXPERTS: dict[int, int] = {}
+_MOE_EXPERTS_TO_OUTERS: dict[int, set[int]] = {}
+_MOE_EXPERTS_REFS: dict[int, Any] = {}
 
-    if module is None:
-        return
-    if hasattr(module, _MOE_WEIGHT_CACHE_ATTR):
+
+def _clear_cache_attr(obj: Any) -> None:
+    if obj is not None and hasattr(obj, _MOE_WEIGHT_CACHE_ATTR):
         try:
-            delattr(module, _MOE_WEIGHT_CACHE_ATTR)
+            delattr(obj, _MOE_WEIGHT_CACHE_ATTR)
         except (AttributeError, TypeError):
             pass
+
+
+def _evict_outer_cache_id(outer_id: int) -> None:
+    ref = _MOE_OUTER_REFS.pop(outer_id, None)
+    outer_obj = ref() if isinstance(ref, weakref.ReferenceType) else ref
+    _clear_cache_attr(outer_obj)
+    experts_id = _MOE_OUTER_TO_EXPERTS.pop(outer_id, None)
+    if experts_id is not None:
+        linked_outers = _MOE_EXPERTS_TO_OUTERS.get(experts_id)
+        if linked_outers is not None:
+            linked_outers.discard(outer_id)
+            if not linked_outers:
+                _MOE_EXPERTS_TO_OUTERS.pop(experts_id, None)
+                _MOE_EXPERTS_REFS.pop(experts_id, None)
+
+
+def _evict_experts_cache_id(experts_id: int) -> None:
+    outer_ids = tuple(_MOE_EXPERTS_TO_OUTERS.pop(experts_id, ()))
+    exp_ref = _MOE_EXPERTS_REFS.pop(experts_id, None)
+    exp_obj = exp_ref() if isinstance(exp_ref, weakref.ReferenceType) else exp_ref
+    _clear_cache_attr(exp_obj)
+    for outer_id in outer_ids:
+        _evict_outer_cache_id(outer_id)
+
+
+def _make_cache_ref(obj: Any, on_gc: Callable[[int], None]) -> Any:
+    obj_id = id(obj)
+    try:
+        return weakref.ref(obj, lambda _ref, _id=obj_id: on_gc(_id))
+    except TypeError:
+        return obj
+
+
+def invalidate_qwen_moe_weight_cache(module: Any | None = None) -> None:
+    """Clear cached zero-copy MoE weight views across outer-block and inner-experts links.
+
+    - ``module is None``: clears ALL cached outer MoE blocks and reverse links.
+    - ``module`` is an inner ``experts`` layer: immediately evicts every outer
+      MoE block referencing ``module`` as well as ``module`` itself.
+    - ``module`` is an outer MoE block: immediately evicts ``module`` and its
+      linked ``experts`` entry.
+    """
+
+    if module is None:
+        for outer_id in list(_MOE_OUTER_REFS.keys()):
+            _evict_outer_cache_id(outer_id)
+        for experts_id in list(_MOE_EXPERTS_REFS.keys()):
+            _evict_experts_cache_id(experts_id)
+        _MOE_OUTER_REFS.clear()
+        _MOE_OUTER_TO_EXPERTS.clear()
+        _MOE_EXPERTS_TO_OUTERS.clear()
+        _MOE_EXPERTS_REFS.clear()
+        return
+
+    _clear_cache_attr(module)
+    target_id = id(module)
+    if target_id in _MOE_EXPERTS_TO_OUTERS or target_id in _MOE_EXPERTS_REFS:
+        _evict_experts_cache_id(target_id)
+    if target_id in _MOE_OUTER_REFS or target_id in _MOE_OUTER_TO_EXPERTS:
+        linked_experts_id = _MOE_OUTER_TO_EXPERTS.get(target_id)
+        _evict_outer_cache_id(target_id)
+        if linked_experts_id is not None:
+            exp_ref = _MOE_EXPERTS_REFS.get(linked_experts_id)
+            exp_obj = exp_ref() if isinstance(exp_ref, weakref.ReferenceType) else exp_ref
+            _clear_cache_attr(exp_obj)
+    inner_experts = getattr(module, "experts", None)
+    if inner_experts is not None:
+        _clear_cache_attr(inner_experts)
 
 
 def _lookup_weight_cache(
@@ -534,28 +611,43 @@ def _lookup_weight_cache(
     raw_tensors: tuple[torch.Tensor, ...],
 ) -> Qwen3MoeRolloutWeights | None:
     cached = getattr(module, _MOE_WEIGHT_CACHE_ATTR, None)
+    if cached is None:
+        return None
     if not isinstance(cached, tuple) or len(cached) != 3:
+        invalidate_qwen_moe_weight_cache(module)
         return None
     cached_key, cached_refs, cached_weights = cached
     if cached_key != cache_key or len(cached_refs) != len(raw_tensors):
+        invalidate_qwen_moe_weight_cache(module)
         return None
     for ref, tensor in zip(cached_refs, raw_tensors, strict=True):
         if ref() is not tensor:
+            invalidate_qwen_moe_weight_cache(module)
             return None
     return cached_weights
 
 
 def _store_weight_cache(
     module: Any,
+    experts: Any,
     cache_key: tuple[Any, ...],
     raw_tensors: tuple[torch.Tensor, ...],
     weights: Qwen3MoeRolloutWeights,
 ) -> None:
+    outer_id = id(module)
+    _evict_outer_cache_id(outer_id)
     try:
         refs = tuple(weakref.ref(tensor) for tensor in raw_tensors)
         setattr(module, _MOE_WEIGHT_CACHE_ATTR, (cache_key, refs, weights))
     except (AttributeError, TypeError):
-        pass
+        return
+    _MOE_OUTER_REFS[outer_id] = _make_cache_ref(module, _evict_outer_cache_id)
+    if experts is not None:
+        experts_id = id(experts)
+        _MOE_OUTER_TO_EXPERTS[outer_id] = experts_id
+        _MOE_EXPERTS_TO_OUTERS.setdefault(experts_id, set()).add(outer_id)
+        if experts_id not in _MOE_EXPERTS_REFS:
+            _MOE_EXPERTS_REFS[experts_id] = _make_cache_ref(experts, _evict_experts_cache_id)
 
 
 def _resolve_fused_moe_w13_w2_layout(
@@ -660,6 +752,17 @@ def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
     ``torch.inference_mode()`` take effect immediately without upfront
     all-expert transpositions.
     """
+
+    try:
+        return _extract_qwen3_moe_weights_impl(module)
+    except Exception:
+        # Never leave a stale outer-block cache entry behind if validation or
+        # extraction fails (e.g., bad weight shape or FRACTAL_NZ mutation).
+        invalidate_qwen_moe_weight_cache(module)
+        raise
+
+
+def _extract_qwen3_moe_weights_impl(module: Any) -> Qwen3MoeRolloutWeights:
 
     gate_module = getattr(module, "gate", None)
     if gate_module is None:
@@ -854,7 +957,7 @@ def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
         shared_down_weight=shared_down_w,
         shared_expert_gate_weight=shared_expert_gate_w,
     )
-    _store_weight_cache(module, cache_key, raw_tensors, weights)
+    _store_weight_cache(module, experts, cache_key, raw_tensors, weights)
     return weights
 
 
@@ -1398,12 +1501,31 @@ def patch_qwen_moe_ffn(
                 _require_eager_vllm_config(instance)
                 experts = getattr(instance, "experts", None)
                 quant_method = getattr(experts, "quant_method", None)
-                if quant_method is not None and callable(
-                    getattr(type(quant_method), "process_weights_after_loading", None)
-                ):
-                    patch_qwen_moe_weight_loading(
-                        quant_method_classes=(type(quant_method),)
+                if (
+                    quant_method is not None
+                    and callable(
+                        getattr(type(quant_method), "process_weights_after_loading", None)
                     )
+                    and not hasattr(type(quant_method), _MOE_PROCESS_WEIGHTS_PATCH_MARKER)
+                ):
+                    from . import runtime as vllm_runtime
+
+                    if vllm_runtime._install_undo.get() is not None:
+                        patch_qwen_moe_weight_loading(
+                            quant_method_classes=(type(quant_method),)
+                        )
+                    else:
+                        with ExitStack() as dyn_undo:
+                            tok = vllm_runtime._install_undo.set(dyn_undo)
+                            try:
+                                patch_qwen_moe_weight_loading(
+                                    quant_method_classes=(type(quant_method),)
+                                )
+                                dyn_cleanup = dyn_undo.pop_all()
+                            finally:
+                                vllm_runtime._install_undo.reset(tok)
+                        if hasattr(integration, "register_uninstall"):
+                            integration.register_uninstall(dyn_cleanup.close)
 
             _patch_moe_class_attr(cls, _MOE_INIT_PATCH_MARKER, original_init)
             _patch_moe_class_attr(cls, "__init__", wrapped_init)
@@ -2358,6 +2480,124 @@ def install_qwen_moe_ascend_qk(
     return restore
 
 
+def install_qwen_moe_hybrid_gdn_guard(
+    *,
+    model_classes: Iterable[type[Any]] | None = None,
+    causal_lm_classes: Iterable[type[Any]] | None = None,
+    allow_unbound_linear_attention: bool = False,
+) -> Callable[[], None]:
+    """Enforce hybrid-GDN fail-closed rejection across all runtime integration plans.
+
+    Wraps ``__init__`` and ``forward`` on discovered Qwen MoE backbone models
+    and CausalLM/ConditionalGeneration wrappers so hybrid GDN models with
+    unbound ``linear_attention_layers`` are rejected at both construction and
+    forward under every Ascend rollout plan unless
+    ``allow_unbound_linear_attention=True`` is explicitly opted in.
+    """
+
+    resolved_models = (
+        discover_qwen_moe_model_classes() if model_classes is None else tuple(model_classes)
+    )
+    resolved_lms = (
+        discover_qwen_moe_causal_lm_classes()
+        if causal_lm_classes is None
+        else tuple(causal_lm_classes)
+    )
+    resolved = tuple(dict.fromkeys((*resolved_models, *resolved_lms)))
+    if not resolved:
+        return lambda: None
+
+    restorers: list[Callable[[], None]] = []
+
+    def restore() -> None:
+        for fn in reversed(restorers):
+            fn()
+
+    try:
+        for cls in resolved:
+            if not hasattr(cls, _MOE_GDN_GUARD_INIT_MARKER):
+                owned_init = "__init__" in vars(cls)
+                original_init = cls.__init__
+
+                def wrapped_init(
+                    instance: Any,
+                    *args: Any,
+                    _original_init: Any = original_init,
+                    _allow_unbound: bool = allow_unbound_linear_attention,
+                    **kwargs: Any,
+                ) -> None:
+                    _original_init(instance, *args, **kwargs)
+                    _require_no_unbound_linear_attention(
+                        instance, allow_unbound_linear_attention=_allow_unbound
+                    )
+
+                setattr(cls, _MOE_GDN_GUARD_INIT_MARKER, original_init)
+                cls.__init__ = wrapped_init
+
+                def _make_init_restore(
+                    target_cls: type[Any],
+                    wrapped_fn: Any,
+                    orig_fn: Any,
+                    was_owned: bool,
+                ) -> Callable[[], None]:
+                    def _restore_init() -> None:
+                        if getattr(target_cls, "__init__", None) is wrapped_fn:
+                            if was_owned:
+                                target_cls.__init__ = orig_fn
+                            else:
+                                delattr(target_cls, "__init__")
+                            if hasattr(target_cls, _MOE_GDN_GUARD_INIT_MARKER):
+                                delattr(target_cls, _MOE_GDN_GUARD_INIT_MARKER)
+
+                    return _restore_init
+
+                restorers.append(
+                    _make_init_restore(cls, wrapped_init, original_init, owned_init)
+                )
+
+            if hasattr(cls, "forward") and not hasattr(cls, _MOE_GDN_GUARD_FWD_MARKER):
+                owned_fwd = "forward" in vars(cls)
+                original_fwd = cls.forward
+
+                def wrapped_fwd(
+                    instance: Any,
+                    *args: Any,
+                    _original_fwd: Any = original_fwd,
+                    _allow_unbound: bool = allow_unbound_linear_attention,
+                    **kwargs: Any,
+                ) -> Any:
+                    _require_no_unbound_linear_attention(
+                        instance, allow_unbound_linear_attention=_allow_unbound
+                    )
+                    return _original_fwd(instance, *args, **kwargs)
+
+                setattr(cls, _MOE_GDN_GUARD_FWD_MARKER, original_fwd)
+                cls.forward = wrapped_fwd
+
+                def _make_fwd_restore(
+                    target_cls: type[Any],
+                    wrapped_fn: Any,
+                    orig_fn: Any,
+                    was_owned: bool,
+                ) -> Callable[[], None]:
+                    def _restore_fwd() -> None:
+                        if getattr(target_cls, "forward", None) is wrapped_fn:
+                            if was_owned:
+                                target_cls.forward = orig_fn
+                            else:
+                                delattr(target_cls, "forward")
+                            if hasattr(target_cls, _MOE_GDN_GUARD_FWD_MARKER):
+                                delattr(target_cls, _MOE_GDN_GUARD_FWD_MARKER)
+
+                    return _restore_fwd
+
+                restorers.append(_make_fwd_restore(cls, wrapped_fwd, original_fwd, owned_fwd))
+    except Exception:
+        restore()
+        raise
+    return restore
+
+
 def install_qwen_moe_ascend_block_norm(
     integration: VllmIntegration,
     *,
@@ -2591,6 +2831,7 @@ __all__ = [
     "install_qwen_moe_ascend_attention",
     "install_qwen_moe_ascend_block_norm",
     "install_qwen_moe_ascend_qk",
+    "install_qwen_moe_hybrid_gdn_guard",
     "invalidate_qwen_moe_weight_cache",
     "pairwise_combine_slots",
     "patch_qwen_moe_attention_projections",

@@ -25,6 +25,18 @@ class VllmIntegration(FrameworkOperatorIntegration):
             plan=plan,
             rl_kernel_operators=rl_kernel_operators,
         )
+        self._uninstall_callbacks: list[Callable[[], None]] = []
+
+    def register_uninstall(self, callback: Callable[[], None]) -> None:
+        if not callable(callback):
+            raise TypeError("uninstall callback must be callable")
+        self._uninstall_callbacks.append(callback)
+
+    def uninstall(self) -> None:
+        callbacks = self._uninstall_callbacks
+        self._uninstall_callbacks = []
+        for callback in reversed(callbacks):
+            callback()
 
     def attention(self, native: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return self.execute("attention", native, *args, **kwargs)

@@ -982,6 +982,14 @@ def test_install_vllm_integration_npu_wires_moe_hooks(monkeypatch):
     monkeypatch.setattr(vllm_runtime, "_patch_qwen_compute_logits", lambda *_: None)
     monkeypatch.setattr(
         vllm_runtime,
+        "install_qwen_moe_hybrid_gdn_guard",
+        lambda **kw: (
+            called.append(("moe_gdn_guard", kw.get("allow_unbound_linear_attention"))),
+            lambda: None,
+        )[1],
+    )
+    monkeypatch.setattr(
+        vllm_runtime,
         "install_qwen_moe_ascend_attention",
         lambda integration: (called.append(("moe_attn", type(integration).__name__)), lambda: None)[
             1
@@ -997,12 +1005,17 @@ def test_install_vllm_integration_npu_wires_moe_hooks(monkeypatch):
     monkeypatch.setattr(
         vllm_runtime,
         "install_qwen_moe_ascend_block_norm",
-        lambda integration: (
+        lambda integration, **kw: (
             called.append(("moe_block_norm", type(integration).__name__)),
             lambda: None,
         )[1],
     )
     monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", lambda *_: None)
+    monkeypatch.setattr(
+        vllm_runtime,
+        "patch_qwen_moe_weight_loading",
+        lambda: called.append("moe_weight_loading"),
+    )
     monkeypatch.setattr(
         vllm_runtime,
         "patch_qwen_moe_ffn",
@@ -1011,7 +1024,7 @@ def test_install_vllm_integration_npu_wires_moe_hooks(monkeypatch):
     monkeypatch.setattr(
         vllm_runtime,
         "patch_qwen_moe_compute_logits",
-        lambda integration: called.append(("moe_logits", type(integration).__name__)),
+        lambda integration, **kw: called.append(("moe_logits", type(integration).__name__)),
     )
     monkeypatch.setattr(vllm_runtime, "_patch_sampler", lambda *_, **__: None)
 
@@ -1019,9 +1032,11 @@ def test_install_vllm_integration_npu_wires_moe_hooks(monkeypatch):
     clear_active_integration("vllm")
     try:
         vllm_runtime.install_vllm_integration(plan)
+        assert ("moe_gdn_guard", False) in called
         assert ("moe_attn", "VllmIntegration") in called
         assert ("moe_qk", "VllmIntegration") in called
         assert ("moe_block_norm", "VllmIntegration") in called
+        assert "moe_weight_loading" in called
         assert ("moe_ffn", "VllmIntegration") in called
         assert ("moe_logits", "VllmIntegration") in called
     finally:
@@ -2343,6 +2358,8 @@ def test_production_install_and_forward_fail_closed_on_hybrid_gdn_unless_opted_i
 
     assert HybridQwen35Model.__init__ is orig_init
     assert HybridQwen35Model.forward is orig_fwd
+
+
     assert not hasattr(HybridQwen35Model, vllm_moe._MOE_MODEL_FWD_PATCH_MARKER)
 
     # Explicit opt-in allow_unbound_linear_attention=True allows selective binding & forward.
@@ -2367,3 +2384,243 @@ def test_production_install_and_forward_fail_closed_on_hybrid_gdn_unless_opted_i
 
     assert HybridQwen35Model.__init__ is orig_init
     assert HybridQwen35Model.forward is orig_fwd
+
+
+@pytest.mark.parametrize(
+    "plan_kwargs",
+    [
+        {"attention": "P/R", "ffn": "P/P", "logp": "P/P"},
+        {"attention": "R/P", "ffn": "P/P", "logp": "P/P"},
+        {"attention": "P/P", "ffn": "P/P", "logp": "P/P"},
+    ],
+)
+def test_runtime_install_vllm_integration_hybrid_gdn_enforced_across_all_plans(
+    monkeypatch, plan_kwargs
+):
+    from rl_engine.integrations.engines.rollout.vllm import (
+        ascend_attention,
+        ascend_qk,
+    )
+
+    class BaseHybridModel:
+        def __init__(self, *, hybrid: bool = True) -> None:
+            self.layers = [
+                SimpleNamespace(
+                    layer_type="linear_attention" if hybrid else "full_attention",
+                    linear_attn=SimpleNamespace() if hybrid else None,
+                    self_attn=None if hybrid else SimpleNamespace(),
+                ),
+                SimpleNamespace(
+                    layer_type="full_attention",
+                    self_attn=SimpleNamespace(),
+                ),
+            ]
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class SubHybridQwen35Model(BaseHybridModel):
+        pass
+
+    assert "__init__" not in vars(SubHybridQwen35Model)
+    assert "forward" not in vars(SubHybridQwen35Model)
+
+    preexisting_hybrid = SubHybridQwen35Model(hybrid=True)
+    pure_full_attn = SubHybridQwen35Model(hybrid=False)
+
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(ascend_attention, "install_ascend_attention", lambda *_: lambda: None)
+    monkeypatch.setattr(ascend_qk, "install_ascend_qk", lambda *_: lambda: None)
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_attention_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_block_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_causal_lm_classes", lambda: ())
+    monkeypatch.setattr(
+        vllm_moe, "discover_qwen_moe_model_classes", lambda: (SubHybridQwen35Model,)
+    )
+
+    plan = IntegrationPlan.from_case_ids(**plan_kwargs)
+    clear_active_integration("vllm")
+
+    # 1. Production default (allow_unbound_linear_attention=False) via runtime.py:
+    #    MUST reject hybrid GDN at construction AND forward, allow pure full-attn,
+    #    and uninstall() must restore inherited __init__ and forward cleanly!
+    integration = vllm_runtime.install_vllm_integration(plan)
+    try:
+        with pytest.raises(RuntimeError, match="unbound linear_attention_layers \\(0,\\)"):
+            SubHybridQwen35Model(hybrid=True)
+        with pytest.raises(RuntimeError, match="unbound linear_attention_layers \\(0,\\)"):
+            preexisting_hybrid.forward(torch.ones(2, 8, dtype=torch.bfloat16))
+
+        # Pure full-attention MoE model passes cleanly under every plan.
+        pure_new = SubHybridQwen35Model(hybrid=False)
+        x = torch.ones(2, 8, dtype=torch.bfloat16)
+        assert torch.equal(pure_new.forward(x), x)
+        assert torch.equal(pure_full_attn.forward(x), x)
+    finally:
+        integration.uninstall()
+
+    assert "__init__" not in vars(SubHybridQwen35Model)
+    assert "forward" not in vars(SubHybridQwen35Model)
+    assert not hasattr(SubHybridQwen35Model, vllm_moe._MOE_GDN_GUARD_INIT_MARKER)
+    assert not hasattr(SubHybridQwen35Model, vllm_moe._MOE_GDN_GUARD_FWD_MARKER)
+    assert vllm_runtime.get_active_integration("vllm") is None
+
+    # 2. Explicit opt-in allow_unbound_linear_attention=True via runtime.py permits
+    #    construction + forward() cleanly and uninstall() restores everything.
+    optin_integration = vllm_runtime.install_vllm_integration(
+        plan, allow_unbound_linear_attention=True
+    )
+    try:
+        inst = SubHybridQwen35Model(hybrid=True)
+        x = torch.ones(2, 8, dtype=torch.bfloat16)
+        assert torch.equal(inst.forward(x), x)
+        assert torch.equal(preexisting_hybrid.forward(x), x)
+    finally:
+        optin_integration.uninstall()
+
+    assert "__init__" not in vars(SubHybridQwen35Model)
+    assert "forward" not in vars(SubHybridQwen35Model)
+    assert vllm_runtime.get_active_integration("vllm") is None
+
+
+def test_outer_moe_block_weight_cache_invalidation_across_experts_errors_and_uninstall(
+    monkeypatch,
+):
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+    invalidate_qwen_moe_weight_cache(None)
+
+    format_by_ptr: dict[int, int] = {}
+
+    def fake_npu_format_cast(tensor: torch.Tensor, fmt: int) -> torch.Tensor:
+        out = tensor.clone().contiguous()
+        format_by_ptr[int(out.data_ptr())] = int(fmt)
+        return out
+
+    def fake_get_npu_format(tensor: torch.Tensor) -> int:
+        return format_by_ptr.get(int(tensor.data_ptr()), 2)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(
+            _rl_kernel_test_hook=True,
+            npu_format_cast=fake_npu_format_cast,
+            get_npu_format=fake_get_npu_format,
+        ),
+    )
+
+    class FakeExperts:
+        def __init__(self, w13: torch.Tensor, w2: torch.Tensor, quant_method: object) -> None:
+            self.w13_weight = torch.nn.Parameter(w13.clone(), requires_grad=False)
+            self.w2_weight = torch.nn.Parameter(w2.clone(), requires_grad=False)
+            self.quant_method = quant_method
+
+    class FakeOuterMoeBlock:
+        def __init__(self, canonical: SimpleNamespace, quant_method: object) -> None:
+            self.top_k = canonical.top_k
+            self.renormalize = canonical.renormalize
+            self.scoring_func = canonical.scoring_func
+            self.gate = SimpleNamespace(weight=canonical.gate.weight.clone())
+            self.experts = FakeExperts(
+                canonical.experts.w13_weight, canonical.experts.w2_weight, quant_method
+            )
+
+    class FakeQuantMethod:
+        def process_weights_after_loading(self, layer):
+            w13_t = layer.w13_weight.data.transpose(1, 2).contiguous()
+            w2_t = layer.w2_weight.data.transpose(1, 2).contiguous()
+            layer.w13_weight = torch.nn.Parameter(
+                fake_npu_format_cast(w13_t, 29), requires_grad=False
+            )
+            layer.w2_weight = torch.nn.Parameter(
+                fake_npu_format_cast(w2_t, 29), requires_grad=False
+            )
+            layer.is_nz_format = True
+
+    canonical = _make_fused_moe_module(
+        num_experts=4,
+        top_k=2,
+        hidden_size=8,
+        intermediate_size=6,
+        with_shared_expert=False,
+        with_shared_gate=False,
+    )
+    op = VllmAscendMoEOperator(gemm_factory=_FakeDetGemm, swiglu_factory=_FakeSwiGLU)
+    hidden = torch.randn(2, 8, generator=torch.Generator().manual_seed(77)).to(torch.bfloat16)
+
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", lambda *_: None)
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_model_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_causal_lm_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_block_classes", lambda: ())
+    monkeypatch.setattr(
+        vllm_moe, "discover_qwen_moe_quant_method_classes", lambda: (FakeQuantMethod,)
+    )
+
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+    clear_active_integration("vllm")
+    integration = vllm_runtime.install_vllm_integration(plan)
+    try:
+        method = FakeQuantMethod()
+        outer_block = FakeOuterMoeBlock(canonical, method)
+
+        # (a) Populate outer MoE block cache via forward, then call
+        #     process_weights_after_loading(experts) -> MUST immediately evict
+        #     the outer MoE block entry BEFORE any next lookup!
+        op(outer_block, hidden)
+        assert hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        assert id(outer_block) in vllm_moe._MOE_OUTER_REFS
+        assert id(outer_block.experts) in vllm_moe._MOE_EXPERTS_TO_OUTERS
+
+        method.process_weights_after_loading(outer_block.experts)
+        assert not hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        assert id(outer_block) not in vllm_moe._MOE_OUTER_REFS
+        assert id(outer_block.experts) not in vllm_moe._MOE_EXPERTS_TO_OUTERS
+
+        # (b) Re-populate outer block cache, then invalidate via inner experts ->
+        #     MUST immediately evict outer MoE block entry!
+        op(outer_block, hidden)
+        assert hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        invalidate_qwen_moe_weight_cache(outer_block.experts)
+        assert not hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        assert id(outer_block) not in vllm_moe._MOE_OUTER_REFS
+        assert id(outer_block.experts) not in vllm_moe._MOE_EXPERTS_TO_OUTERS
+
+        # (c) Re-populate, then replace experts weight with invalid shape AND
+        #     FRACTAL_NZ -> lookup MUST raise AND evict prior outer-block cache!
+        extract_qwen3_moe_weights(outer_block)
+        assert hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        saved_w13 = outer_block.experts.w13_weight
+        outer_block.experts.w13_weight = torch.ones(4, 3, 3, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="do not match router gate"):
+            extract_qwen3_moe_weights(outer_block)
+        assert not hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        assert id(outer_block) not in vllm_moe._MOE_OUTER_REFS
+
+        # Same check for FRACTAL_NZ mutation on experts weight.
+        outer_block.experts.w13_weight = saved_w13
+        extract_qwen3_moe_weights(outer_block)
+        assert hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        format_by_ptr[int(saved_w13.data_ptr())] = 29
+        with pytest.raises(RuntimeError, match="canonical ND weight format"):
+            extract_qwen3_moe_weights(outer_block)
+        assert not hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        assert id(outer_block) not in vllm_moe._MOE_OUTER_REFS
+        format_by_ptr[int(saved_w13.data_ptr())] = 2
+
+        # (d) Re-populate before uninstall() -> uninstall() MUST clear outer
+        #     block cache AND empty the entire reverse-link registry!
+        extract_qwen3_moe_weights(outer_block)
+        assert hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        assert len(vllm_moe._MOE_OUTER_REFS) == 1
+        assert len(vllm_moe._MOE_EXPERTS_TO_OUTERS) == 1
+    finally:
+        integration.uninstall()
+
+    assert not hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+    assert len(vllm_moe._MOE_OUTER_REFS) == 0
+    assert len(vllm_moe._MOE_OUTER_TO_EXPERTS) == 0
+    assert len(vllm_moe._MOE_EXPERTS_TO_OUTERS) == 0
+    assert len(vllm_moe._MOE_EXPERTS_REFS) == 0
+    assert not hasattr(FakeQuantMethod, vllm_moe._MOE_PROCESS_WEIGHTS_PATCH_MARKER)

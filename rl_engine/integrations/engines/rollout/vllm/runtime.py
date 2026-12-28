@@ -30,13 +30,19 @@ from rl_engine.integrations.common.linear_logp import (
     publish_rollout_linear_logp_context,
 )
 from rl_engine.integrations.common.operators import _npu_available, _strict_attention_projection_op
-from rl_engine.integrations.common.state import get_active_integration, set_active_integration
+from rl_engine.integrations.common.state import (
+    clear_active_integration,
+    get_active_integration,
+    set_active_integration,
+)
 from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
 from rl_engine.integrations.engines.rollout.vllm.moe import (
     STRICT_PROJECTION_MARKER as _STRICT_PROJECTION_MARKER,
     install_qwen_moe_ascend_attention,
     install_qwen_moe_ascend_block_norm,
     install_qwen_moe_ascend_qk,
+    install_qwen_moe_hybrid_gdn_guard,
+    invalidate_qwen_moe_weight_cache,
     patch_qwen_moe_compute_logits,
     patch_qwen_moe_ffn,
     patch_qwen_moe_weight_loading,
@@ -2042,8 +2048,12 @@ def _register_attention_backend(integration: VllmIntegration) -> None:
     integration.record_installed_hook("attention", f"{__name__}.RlKernelAttentionBackend")
 
 
-def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
-    """Install vLLM paged Attention, Qwen dense FFN and sampler Logp routes."""
+def install_vllm_integration(
+    plan: IntegrationPlan,
+    *,
+    allow_unbound_linear_attention: bool = False,
+) -> VllmIntegration:
+    """Install vLLM paged Attention, Qwen dense/MoE FFN and sampler Logp routes."""
 
     existing = get_active_integration("vllm")
     if existing is not None:
@@ -2051,14 +2061,28 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
             raise RuntimeError("active vLLM integration has an unexpected type")
         if existing.plan != plan:
             raise RuntimeError("vLLM integration is already installed with another plan")
+        if (
+            getattr(existing, "_allow_unbound_linear_attention", False)
+            != allow_unbound_linear_attention
+        ):
+            raise RuntimeError(
+                "vLLM integration is already installed with another "
+                "allow_unbound_linear_attention setting"
+            )
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
+    integration._allow_unbound_linear_attention = allow_unbound_linear_attention
     if _npu_available():
         attention_r = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
         ffn_r = plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
         with ExitStack() as undo:
             token = _install_undo.set(undo)
             try:
+                undo.callback(invalidate_qwen_moe_weight_cache)
+                restore_moe_gdn_guard = install_qwen_moe_hybrid_gdn_guard(
+                    allow_unbound_linear_attention=allow_unbound_linear_attention
+                )
+                undo.callback(restore_moe_gdn_guard)
                 if attention_r:
                     from .ascend_attention import install_ascend_attention
                     from .ascend_qk import install_ascend_qk
@@ -2076,7 +2100,10 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
 
                         restore_block_norm = install_ascend_block_norm(integration)
                         undo.callback(restore_block_norm)
-                        restore_moe_block_norm = install_qwen_moe_ascend_block_norm(integration)
+                        restore_moe_block_norm = install_qwen_moe_ascend_block_norm(
+                            integration,
+                            allow_unbound_linear_attention=allow_unbound_linear_attention,
+                        )
                         undo.callback(restore_moe_block_norm)
                 if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
                     from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
@@ -2086,13 +2113,24 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                     _patch_strict_lm_head_linear(det_gemm=gemm)
                     _patch_qwen_compute_logits(integration)
                     _patch_sampler(integration, strict_linear_logp=True)
-                    patch_qwen_moe_compute_logits(integration)
+                    patch_qwen_moe_compute_logits(
+                        integration,
+                        allow_unbound_linear_attention=allow_unbound_linear_attention,
+                    )
                 if ffn_r:
                     _patch_qwen_ffn(integration)
                     patch_qwen_moe_weight_loading()
                     patch_qwen_moe_ffn(integration)
                 set_active_integration("vllm", integration)
-                undo.pop_all()
+                cleanup = undo.pop_all()
+                integration.register_uninstall(cleanup.close)
+                integration.register_uninstall(
+                    lambda: (
+                        clear_active_integration("vllm")
+                        if get_active_integration("vllm") is integration
+                        else None
+                    )
+                )
             finally:
                 _install_undo.reset(token)
         return integration
