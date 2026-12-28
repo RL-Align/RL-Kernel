@@ -108,6 +108,22 @@ def test_expected_cluster_resources():
     require_cluster_resources([resources(0), *[resources(8)] * 4], {"GPU": 32})
 
 
+def test_reject_reserved_ray_gpu_capacity():
+    from tools.validation.kimi_k31_native_baseline import require_cluster_resources
+
+    nodes = [resources(8)] * 4
+    with pytest.raises(ValueError, match="unreserved"):
+        require_cluster_resources(nodes, {"GPU": 32}, {"GPU": 24})
+    require_cluster_resources(nodes, {"GPU": 32}, {"GPU": 32})
+
+
+def test_preflight_confirmation_before_external_checks(tmp_path):
+    from tools.validation.kimi_k31_native_baseline import preflight
+
+    with pytest.raises(ValueError, match="Confirm GPU"):
+        preflight(args(confirm_cluster=False), {}, tmp_path)
+
+
 def test_gpu_names():
     require_gpu_names(["NVIDIA B200"] * 32, "B200")
     with pytest.raises(ValueError):
