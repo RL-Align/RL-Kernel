@@ -63,7 +63,7 @@ import torch
 from rl_engine.models.minimax_h3 import fingerprint as fp
 from rl_engine.models.minimax_h3 import packed_layout as pl
 from rl_engine.models.minimax_h3 import trajectory as tj
-from rl_engine.models.minimax_h3.trajectory import tensor_digest
+from rl_engine.models.minimax_h3.trajectory import _file_sha256, _sha, tensor_digest
 
 SCHEMA_VERSION = "rlkernel.h3.full_chain.v1"
 CONTRACT = "h3-phase-b-full-chain-v1"
@@ -94,12 +94,6 @@ TEXT_SOURCE_QWEN3VL = "qwen3vl_layer50_contract"
 TEXT_SOURCES = (TEXT_SOURCE_PINNED, TEXT_SOURCE_QWEN3VL)
 _PINNED_METADATA_KEY = "rlkernel.h3.text_features"
 _TAG_NAMES = {pl.VIDEO_TAG: "video", pl.TEXT_TAG: "text", pl.AUDIO_TAG: "audio"}
-
-
-def _sha(payload: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
 
 
 def text_sha256(text: str) -> str:
@@ -291,14 +285,6 @@ def save_pinned_text_features(
         metadata={_PINNED_METADATA_KEY: json.dumps(meta, sort_keys=True)},
     )
     return _file_sha256(Path(path))
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 24), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 class PinnedTextFeatures:

@@ -37,7 +37,6 @@ inside :func:`load_release_text_encoder`.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass, field
@@ -47,7 +46,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 import torch
 
-from rl_engine.models.minimax_h3.trajectory import tensor_digest
+from rl_engine.models.minimax_h3.trajectory import _file_sha256, tensor_digest
 
 CONTRACT_ID = "h3-qwen3vl-layer50-v1"
 FINGERPRINT_PATH = Path(__file__).with_name("qwen3vl_text_fingerprint.json")
@@ -102,14 +101,6 @@ def vision_token_ids() -> dict[str, int]:
     return {name: special[name] for name in (VISION_START, VISION_END, IMAGE_PAD, VIDEO_PAD)}
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 24), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def verify_release_files(
     root: str | Path,
     *,
@@ -135,7 +126,7 @@ def verify_release_files(
         size = path.stat().st_size
         if size != int(meta["size_bytes"]):
             raise ValueError(f"{rel}: size {size} != pinned {meta['size_bytes']}")
-        got = _sha256_file(path)
+        got = _file_sha256(path)
         if got != meta["sha256"]:
             raise ValueError(f"{rel}: sha256 {got} != pinned {meta['sha256']}")
         checked[rel] = got

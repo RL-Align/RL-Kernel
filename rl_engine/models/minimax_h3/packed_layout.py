@@ -47,7 +47,6 @@ contract in ``docs/contracts/h3-packed-layout.md`` for the supported v1 domain.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -61,7 +60,7 @@ import numpy as np
 import torch
 
 from rl_engine.models.minimax_h3 import fingerprint as fp
-from rl_engine.models.minimax_h3.trajectory import tensor_digest
+from rl_engine.models.minimax_h3.trajectory import _file_sha256, _sha, tensor_digest
 from rl_engine.reference.minimax_h3.adaln_row_gather import h3_adaln_indices
 
 SCHEMA_VERSION = "rlkernel.h3.packed_layout.v1"
@@ -778,14 +777,6 @@ def _blob_sha256(path: Path) -> str | None:
     return None
 
 
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 24), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def identify_transformer_dir(directory: str | Path, *, full_hash: bool = False) -> str:
     """Which released variant a local transformer directory holds (``"FL2VA"`` / ``"Ref2VA"``).
 
@@ -903,12 +894,6 @@ def check_pipeline_identity(
 
 
 # --- sealed artifact (H-C7) ---------------------------------------------------------------
-
-
-def _sha(payload: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
 
 
 def _jsonable(value: Any) -> Any:

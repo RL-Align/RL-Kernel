@@ -29,13 +29,13 @@ arithmetic.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections import Counter
 from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from rl_engine.models.minimax_h3 import fingerprint as fp
+from rl_engine.models.minimax_h3.trajectory import _sha
 
 # v2: ``OperatorCall.fallback`` defaults to ``None`` (not observed). A v1 trace may carry the
 # old default ``fallback: false`` for calls that never reported one: v1 is refused, not reread.
@@ -331,10 +331,7 @@ def first_difference(lhs: OperatorTrace, rhs: OperatorTrace) -> dict[str, Any] |
 
 
 def _digest(body: Mapping[str, Any]) -> str:
-    payload = {key: value for key, value in body.items() if key != "trace_sha256"}
-    return hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    return _sha({key: value for key, value in body.items() if key != "trace_sha256"})
 
 
 # --- Bridges --------------------------------------------------------------------------------

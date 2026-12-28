@@ -51,7 +51,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 import torch
 
-from rl_engine.models.minimax_h3.trajectory import tensor_digest
+from rl_engine.models.minimax_h3.trajectory import _file_sha256, tensor_digest
 
 CONTRACT_ID = "h3-visual-vae-f16t4d24-v1"
 FINGERPRINT_PATH = Path(__file__).with_name("visual_vae_fingerprint.json")
@@ -115,14 +115,6 @@ def release_latent_stats() -> tuple[torch.Tensor, torch.Tensor]:
     return mean, std
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 24), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def load_release_vae(
     vae_cls: Any,
     root: str | Path,
@@ -148,7 +140,7 @@ def load_release_vae(
         path = root / Path(entry["path"]).name
         if path.stat().st_size != entry["size"]:
             raise ValueError(f"{path.name}: size differs from the pinned checkpoint")
-        if verify_sha256 and _sha256_file(path) != entry["sha256"]:
+        if verify_sha256 and _file_sha256(path) != entry["sha256"]:
             raise ValueError(f"{path.name}: sha256 differs from the pinned checkpoint")
     vae = vae_cls.from_config(config)
     expected = set(vae.state_dict())

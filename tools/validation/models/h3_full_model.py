@@ -8,7 +8,6 @@ FP32 reference and BF16 provider runs never instantiate candidate operators.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import subprocess
@@ -26,14 +25,7 @@ from rl_engine.validation.models.h3_full_model import (
     full_model_execution,
     provider_variant_context,
 )
-
-
-def digest(path):
-    h = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024**2), b""):
-            h.update(block)
-    return h.hexdigest()
+from rl_engine.validation.models.h3_weights import sha256_file as digest
 
 
 def verify_checkpoint(root, manifest, *, all_files=False):

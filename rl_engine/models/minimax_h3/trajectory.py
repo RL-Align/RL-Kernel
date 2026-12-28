@@ -68,9 +68,22 @@ def f32_from_hex(text: str) -> float:
 
 
 def _sha(payload: Any) -> str:
+    """sha256 of canonical JSON (sorted keys, no spaces, ASCII escapes).
+
+    The seal of the H3 artifacts and traces: stored fixtures depend on these exact bytes.
+    """
+
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 24), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 # --- recording ----------------------------------------------------------------------------

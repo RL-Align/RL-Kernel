@@ -165,10 +165,6 @@ def _same_tensor_inputs(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return keys_a == keys_b and all(_same_bytes(a[k], b[k]) for k in keys_a)
 
 
-def _file_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def _load_capture(path: Path) -> tuple[dict[str, Any], str]:
     """A capture and the sha256 of the bytes it was loaded from (one read: no file swap between
     the two)."""
