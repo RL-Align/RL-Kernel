@@ -398,22 +398,32 @@ def _chain_target(collective, dummy, *, tp, cp, sp, cp_mode, depth, through=Fals
 
 @needs_gpu
 @pytest.mark.parametrize(
-    ("tp", "cp", "sp", "mode"),
+    ("tp", "cp", "sp", "mode", "through"),
     [
-        pytest.param(2, 1, False, "ring", marks=gpus(2)),
-        pytest.param(2, 1, True, "ring", marks=gpus(2)),
-        pytest.param(1, 3, False, "ring", marks=gpus(3)),
-        pytest.param(2, 2, False, "ring", marks=gpus(4)),
-        pytest.param(2, 2, True, "ring", marks=gpus(4)),
-        pytest.param(2, 2, True, "ulysses", marks=gpus(4)),
-        pytest.param(4, 2, True, "ring", marks=gpus(8)),
+        pytest.param(2, 1, False, "ring", False, marks=gpus(2)),
+        pytest.param(2, 1, True, "ring", False, marks=gpus(2)),
+        pytest.param(1, 3, False, "ring", False, marks=gpus(3)),
+        pytest.param(2, 2, False, "ring", False, marks=gpus(4)),
+        pytest.param(2, 2, True, "ring", False, marks=gpus(4)),
+        pytest.param(2, 2, True, "ulysses", False, marks=gpus(4)),
+        pytest.param(4, 2, True, "ring", False, marks=gpus(8)),
+        pytest.param(2, 1, False, "ring", True, marks=gpus(2)),
+        pytest.param(2, 1, True, "ring", True, marks=gpus(2)),
+        pytest.param(1, 3, False, "ring", True, marks=gpus(3)),
+        pytest.param(2, 2, False, "ulysses", True, marks=gpus(4)),
+        pytest.param(2, 2, True, "ulysses", True, marks=gpus(4)),
+        pytest.param(4, 2, True, "ring", True, marks=gpus(8)),
     ],
 )
-def test_chained_blocks_equal_the_canonical_chain_bitwise(tp, cp, sp, mode, h3_block_weights_cuda):
+def test_chained_blocks_equal_the_canonical_chain_bitwise(
+    tp, cp, sp, mode, through, h3_block_weights_cuda
+):
     """Chained blocks on a grid equal the canonical chain bitwise, weight gradients included.
 
-    ``h3_block_weights_cuda`` skips the case before any worker starts when the pinned block
-    weights are missing; each worker loads its own copy.
+    ``through``: the grid slices once before the first block and gathers once after the last;
+    the canonical chain slices and gathers around every block. ``h3_block_weights_cuda`` skips
+    the case before any worker starts when the pinned block weights are missing; each worker
+    loads its own copy.
     """
     del h3_block_weights_cuda
     pytest.importorskip("triton")
@@ -432,48 +442,7 @@ def test_chained_blocks_equal_the_canonical_chain_bitwise(tp, cp, sp, mode, h3_b
         sp=sp,
         cp_mode=mode,
         depth=3,
-    )
-    for r in ranks:
-        bad = [k for k, v in r.items() if k != "rank" and int(v) != 1]
-        assert not bad, f"rank {int(r['rank'])}: {bad}"
-
-
-@needs_gpu
-@pytest.mark.parametrize(
-    ("tp", "cp", "sp", "mode"),
-    [
-        pytest.param(2, 1, False, "ring", marks=gpus(2)),
-        pytest.param(2, 1, True, "ring", marks=gpus(2)),
-        pytest.param(1, 3, False, "ring", marks=gpus(3)),
-        pytest.param(2, 2, False, "ulysses", marks=gpus(4)),
-        pytest.param(2, 2, True, "ulysses", marks=gpus(4)),
-        pytest.param(4, 2, True, "ring", marks=gpus(8)),
-    ],
-)
-def test_rows_kept_between_blocks_equal_the_canonical_chain_bitwise(
-    tp, cp, sp, mode, h3_block_weights_cuda
-):
-    """One slice before the first block and one gather after the last give the bytes of the
-    canonical chain, which slices and gathers around every block: output, input gradient and
-    weight-shard gradients."""
-    del h3_block_weights_cuda
-    pytest.importorskip("triton")
-    from rl_engine.backends.cuda.attention import h3_full_attention as fa
-
-    try:
-        fa._extension()
-    except RuntimeError as exc:
-        pytest.skip(str(exc))
-    ranks = _world(
-        tp * cp,
-        _chain_target,
-        {"dummy": torch.zeros(1)},
-        tp=tp,
-        cp=cp,
-        sp=sp,
-        cp_mode=mode,
-        depth=3,
-        through=True,
+        through=through,
     )
     for r in ranks:
         bad = [k for k, v in r.items() if k != "rank" and int(v) != 1]

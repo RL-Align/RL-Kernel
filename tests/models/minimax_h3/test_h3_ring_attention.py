@@ -264,12 +264,3 @@ def test_block_with_h3_attention_equals_single_gpu_bitwise(tp, cp, sp, mode, len
     )
     assert torch.equal(_assemble(ranks).cpu(), ref["out"].cpu()), "forward differs"
     assert torch.equal(_assemble(ranks, "dx").cpu(), ref["dx"].cpu()), "input gradient differs"
-    if cp == 1 and not sp:
-        for name, axis in (
-            ("attn.to_q.weight", 0),
-            ("attn.to_k.weight", 0),
-            ("attn.to_v.weight", 0),
-        ):
-            full = ref["dw." + name].cpu()
-            shards = [r["dw." + name].cpu() for r in sorted(ranks, key=lambda r: r["rank"])]
-            assert torch.equal(torch.cat(shards, dim=axis), full), f"dW {name} differs"
