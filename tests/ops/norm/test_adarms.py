@@ -33,7 +33,7 @@ def make_inputs(width=WIDTH):
     x[0] *= 2**-10  # epsilon counts
     dy[0] *= 2**-10
     # Long FP32 sums exceed the limits here: over the width, also in groups of 32, and over tokens.
-    x[1:3], dy[1:3] = 0, 1
+    x[1], dy[1:3] = 0, 1
     x[1, ::2, :32] = x[1, ::2, ::32] = x[1, 1::2, -62:] = 1 / 128
     dy[1].masked_fill_(x[1] != 0, -1 / 128)
     x[2] = 0.5
@@ -99,10 +99,15 @@ def test_batch_size(width):
 def test_token_count():
     """More tokens change no token before them, and without a gradient change no gradient."""
     x, modulation, dy, dgate = (t.float() for t in make_inputs())
-    x, dy = (t.reshape(8, 80, WIDTH) for t in (x, dy))
+    x, dy = (t.reshape(10, 64, WIDTH) for t in (x, dy))
+    x[0], dy[0], modulation[0] = (
+        -1,
+        0,
+        0,
+    )  # The scale gradient adds -0.0, and 0.0 in the padding of 50.
     dy[:, 50:] = 0
-    y, gate, dx, dmodulation = run(adarms, x, modulation[:8], dy, dgate[:8])
-    actual = run(adarms, x[:, :50], modulation[:8], dy[:, :50], dgate[:8])
+    y, gate, dx, dmodulation = run(adarms, x, modulation[:10], dy, dgate[:10])
+    actual = run(adarms, x[:, :50], modulation[:10], dy[:, :50], dgate[:10])
     assert all_bits_equal(actual, [y[:, :50], gate, dx[:, :50], dmodulation])
 
 
