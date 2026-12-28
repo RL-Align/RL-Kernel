@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+import os
 from importlib.util import find_spec
 
 import pytest
@@ -32,6 +33,8 @@ def require_packed_core(*, gqa=False):
         try:
             core._packed_backward_fold(core.api_source)
         except StrictFlashAttentionUnavailable as exc:
+            if os.environ.get("RL_KERNEL_REQUIRE_PACKED_GQA") == "1":
+                raise
             pytest.skip(str(exc))
     return core
 

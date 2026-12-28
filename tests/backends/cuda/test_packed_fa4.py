@@ -250,3 +250,23 @@ def test_missing_cute_provider_skips_gpu_cases(monkeypatch):
     monkeypatch.setattr(packed_checks, "find_spec", lambda module: None)
     with pytest.raises(pytest.skip.Exception, match="CuTe provider"):
         require_packed_core()
+
+
+def test_packed_gqa_qualification_requires_backward_pin(monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.backends.cuda import packed_checks
+
+    def missing_pin(source):
+        raise StrictFlashAttentionUnavailable("missing backward pin")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(packed_checks, "find_spec", lambda module: object())
+    core = SimpleNamespace(api_source="test", _packed_backward_fold=missing_pin)
+    monkeypatch.setattr(packed_checks, "StrictFlashAttention4Core", lambda: core)
+    monkeypatch.delenv("RL_KERNEL_REQUIRE_PACKED_GQA", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="missing backward pin"):
+        require_packed_core(gqa=True)
+    monkeypatch.setenv("RL_KERNEL_REQUIRE_PACKED_GQA", "1")
+    with pytest.raises(StrictFlashAttentionUnavailable, match="missing backward pin"):
+        require_packed_core(gqa=True)
