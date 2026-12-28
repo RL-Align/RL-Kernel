@@ -10,7 +10,6 @@ import os
 import pathlib
 import re
 import sys
-from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MethodType
@@ -35,7 +34,10 @@ from rl_engine.integrations.common.state import (
     get_active_integration,
     set_active_integration,
 )
-from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
+from rl_engine.integrations.engines.rollout.vllm.adapter import (
+    BestEffortUndoStack,
+    VllmIntegration,
+)
 from rl_engine.integrations.engines.rollout.vllm.moe import (
     STRICT_PROJECTION_MARKER as _STRICT_PROJECTION_MARKER,
     install_qwen_moe_ascend_attention,
@@ -358,7 +360,7 @@ def _patch_qwen3_layer_alignment_diagnostics() -> None:
 
     from rl_engine.backends.rocm.attention.strict_runtime import StrictRocmAttentionRuntime
 
-    if hasattr(Qwen3DecoderLayer, _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER):
+    if _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER in vars(Qwen3DecoderLayer):
         return
     original_init = Qwen3DecoderLayer.__init__
     original_forward = Qwen3DecoderLayer.forward
@@ -598,20 +600,32 @@ def configure_vllm_environment(plan: IntegrationPlan, *, readback_dir: str | Non
             )
 
 
-_install_undo: ContextVar[ExitStack | None] = ContextVar("vllm_install_undo", default=None)
+_install_undo: ContextVar[Any | None] = ContextVar("vllm_install_undo", default=None)
+
+
+def _restore_patched_class_attr(
+    cls: Any,
+    name: str,
+    installed_value: Any,
+    previous: Any,
+    owned: bool,
+) -> None:
+    if name not in vars(cls) or vars(cls).get(name) is not installed_value:
+        return
+    if owned:
+        setattr(cls, name, previous)
+    else:
+        delattr(cls, name)
 
 
 def _patch_class_attr(cls: Any, name: str, value: Any) -> None:
-    """Undo only class attributes written by the current Ascend installation on failure."""
+    """Undo only class attributes still holding the value installed here."""
     stack = _install_undo.get()
     previous = vars(cls).get(name)
     owned = name in vars(cls)
     setattr(cls, name, value)
     if stack is not None:
-        if owned:
-            stack.callback(setattr, cls, name, previous)
-        else:
-            stack.callback(delattr, cls, name)
+        stack.callback(_restore_patched_class_attr, cls, name, value, previous, owned)
 
 
 def _resolve_lm_head_classes() -> tuple[type[Any], ...]:
@@ -967,7 +981,7 @@ def _patch_strict_lm_head_linear(
 def _patch_strict_rocm_rotary_embedding(rotary_cls: type[Any]) -> None:
     """Bind vLLM Qwen3 RotaryEmbedding to the shared ROCm RoPE kernel."""
 
-    if torch.version.hip is None or hasattr(rotary_cls, _STRICT_ROCM_ROPE_PATCH_MARKER):
+    if torch.version.hip is None or _STRICT_ROCM_ROPE_PATCH_MARKER in vars(rotary_cls):
         return
     from rl_engine.backends.rocm.rope.rope import RocmDeterministicRoPEOp
 
@@ -1113,7 +1127,7 @@ def _patch_rocm_weight_cache_refresh() -> None:
 
     from rl_engine.backends.rocm.gemm.det_gemm import refresh_cached_weight_transposes
 
-    if hasattr(Worker, _STRICT_WEIGHT_CACHE_REFRESH_MARKER):
+    if _STRICT_WEIGHT_CACHE_REFRESH_MARKER in vars(Worker):
         return
     original_finish = Worker.finish_weight_update
 
@@ -1519,8 +1533,9 @@ def _patch_qwen3_strict_model(
                 canonical_tp == int(module.tp_size),
             )
 
-    if row_parallel_cls is not None and not hasattr(
-        row_parallel_cls, _STRICT_ROW_PARALLEL_PATCH_MARKER
+    if (
+        row_parallel_cls is not None
+        and _STRICT_ROW_PARALLEL_PATCH_MARKER not in vars(row_parallel_cls)
     ):
         row_parallel_forward = row_parallel_cls.forward
 
@@ -1572,7 +1587,7 @@ def _patch_qwen3_strict_model(
         setattr(row_parallel_cls, _STRICT_ROW_PARALLEL_PATCH_MARKER, row_parallel_forward)
         row_parallel_cls.forward = strict_row_parallel_forward
 
-    if not hasattr(rms_norm_cls, _STRICT_RMS_NORM_INIT_MARKER):
+    if _STRICT_RMS_NORM_INIT_MARKER not in vars(rms_norm_cls):
         rms_norm_init = rms_norm_cls.__init__
 
         def rms_norm_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
@@ -1583,7 +1598,7 @@ def _patch_qwen3_strict_model(
         rms_norm_cls.__init__ = rms_norm_init_wrapped
         rms_norm_cls.forward_cuda = strict_rms_norm_forward_cuda
 
-    if rotary_cls is not None and not hasattr(rotary_cls, _STRICT_ROTARY_INIT_MARKER):
+    if rotary_cls is not None and _STRICT_ROTARY_INIT_MARKER not in vars(rotary_cls):
         rotary_init = rotary_cls.__init__
 
         def rotary_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
@@ -1597,7 +1612,7 @@ def _patch_qwen3_strict_model(
         setattr(rotary_cls, _STRICT_ROTARY_INIT_MARKER, rotary_init)
         rotary_cls.__init__ = rotary_init_wrapped
 
-    if hasattr(attention_cls, _STRICT_MODEL_PATCH_MARKER):
+    if _STRICT_MODEL_PATCH_MARKER in vars(attention_cls):
         return
 
     def strict_attention_forward(instance, positions, hidden_states):
@@ -1741,9 +1756,15 @@ def _patch_worker_sampler(integration: VllmIntegration, *, strict_linear_logp: b
     except ImportError:
         return
 
-    if hasattr(Sampler, _PATCH_MARKER):
+    if _PATCH_MARKER in vars(Sampler) or getattr(
+        vars(Sampler).get("__call__"), "_rlk_worker_sampler_call", False
+    ):
         raise RuntimeError("vLLM GPU worker Sampler is already RL-Kernel patched")
     original = Sampler.__call__
+    if "__call__" not in vars(Sampler) and getattr(
+        original, "_rlk_worker_sampler_call", False
+    ):
+        raise RuntimeError("vLLM GPU worker Sampler is already RL-Kernel patched")
     operator = VllmLogpOperator(
         original,
         worker_sampler=True,
@@ -1765,8 +1786,9 @@ def _patch_worker_sampler(integration: VllmIntegration, *, strict_linear_logp: b
             native_ffn_evidence_recorded = _record_native_ffn_graph_completion(integration)
         return result
 
-    setattr(Sampler, _PATCH_MARKER, original)
-    setattr(Sampler, "__call__", wrapped)
+    wrapped._rlk_worker_sampler_call = True  # type: ignore[attr-defined]
+    _patch_class_attr(Sampler, _PATCH_MARKER, original)
+    _patch_class_attr(Sampler, "__call__", wrapped)
     integration.record_installed_hook("logp", "vllm.v1.worker.gpu.sample.sampler.Sampler.__call__")
 
 
@@ -1817,7 +1839,7 @@ def _patch_tokens_api_top_logprobs() -> None:
         # rebuilding every returned entry here duplicates CPU work.
         return
 
-    if hasattr(ServingTokens, _STRICT_TOKENS_LOGPROBS_PATCH_MARKER):
+    if _STRICT_TOKENS_LOGPROBS_PATCH_MARKER in vars(ServingTokens):
         return
     original = ServingTokens._create_tokens_logprobs
 
@@ -2080,7 +2102,7 @@ def install_vllm_integration(
     if _npu_available():
         attention_r = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
         ffn_r = plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
-        with ExitStack() as undo:
+        with BestEffortUndoStack(label="vLLM integration rollback") as undo:
             token = _install_undo.set(undo)
             try:
                 undo.callback(invalidate_qwen_moe_weight_cache)

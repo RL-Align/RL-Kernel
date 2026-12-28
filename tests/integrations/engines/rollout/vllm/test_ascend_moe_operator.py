@@ -3151,3 +3151,361 @@ def test_own_class_patching_hierarchy_gdn_guard_and_sibling_patches(monkeypatch)
     assert BaseMoE.forward is orig_base_moe
     assert SubMoE.forward is orig_sub_moe
     assert SubMoEWithSuper.forward is orig_sub_super_moe
+
+
+def test_per_class_restore_isolation_and_base_exception_cleanup(monkeypatch):
+    # (a) Per-class GDN restore isolation: if SecondModel restoration raises
+    #     RuntimeError, FirstModel.__init__ and FirstModel.forward MUST still
+    #     be restored cleanly!
+    fail_second_restore = False
+
+    class FailingRestoreMeta(type):
+        def __setattr__(cls, name: str, value: object) -> None:
+            if fail_second_restore and name == "forward":
+                raise RuntimeError("second class forward restore failed")
+            super().__setattr__(name, value)
+
+    class FirstModel:
+        def __init__(self) -> None:
+            self.layers = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class SecondModel(metaclass=FailingRestoreMeta):
+        def __init__(self) -> None:
+            self.layers = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    orig_first_init, orig_first_fwd = FirstModel.__init__, FirstModel.forward
+    orig_second_init = SecondModel.__init__
+
+    restore = vllm_moe.install_qwen_moe_hybrid_gdn_guard(
+        model_classes=(FirstModel, SecondModel)
+    )
+    assert FirstModel.__init__ is not orig_first_init
+    assert FirstModel.forward is not orig_first_fwd
+
+    fail_second_restore = True
+    with pytest.raises(RuntimeError, match="second class forward restore failed"):
+        restore()
+    fail_second_restore = False
+
+    # FirstModel MUST be completely restored even though SecondModel.forward failed!
+    assert FirstModel.__init__ is orig_first_init
+    assert FirstModel.forward is orig_first_fwd
+    assert vllm_moe._MOE_GDN_GUARD_INIT_MARKER not in vars(FirstModel)
+    assert vllm_moe._MOE_GDN_GUARD_FWD_MARKER not in vars(FirstModel)
+    # SecondModel.__init__ (independent restorer) MUST also have been restored!
+    assert SecondModel.__init__ is orig_second_init
+    assert vllm_moe._MOE_GDN_GUARD_INIT_MARKER not in vars(SecondModel)
+
+    # (b) BaseException (KeyboardInterrupt) during VllmIntegration.uninstall():
+    #     all remaining rollback callbacks MUST still run AND KeyboardInterrupt
+    #     MUST be re-raised directly (never swallowed or downgraded).
+    invalidate_qwen_moe_weight_cache(None)
+
+    class GuardModel:
+        def __init__(self) -> None:
+            self.layers = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    orig_guard_init, orig_guard_fwd = GuardModel.__init__, GuardModel.forward
+    canonical = _make_fused_moe_module(
+        num_experts=4,
+        top_k=2,
+        hidden_size=8,
+        intermediate_size=6,
+        with_shared_expert=False,
+        with_shared_gate=False,
+    )
+
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_model_classes", lambda: (GuardModel,))
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_causal_lm_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_block_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_attention_classes", lambda: ())
+
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="P/P")
+    clear_active_integration("vllm")
+    integration = vllm_runtime.install_vllm_integration(plan)
+    extract_qwen3_moe_weights(canonical)
+    assert hasattr(canonical, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+
+    def secondary_error() -> None:
+        raise ValueError("secondary exception during uninstall")
+
+    def keyboard_interrupt() -> None:
+        raise KeyboardInterrupt("user interrupt during uninstall")
+
+    integration.register_uninstall(secondary_error)
+    integration.register_uninstall(keyboard_interrupt)
+
+    with pytest.raises(KeyboardInterrupt, match="user interrupt during uninstall"):
+        integration.uninstall()
+
+    assert vllm_runtime.get_active_integration("vllm") is None
+    assert GuardModel.__init__ is orig_guard_init
+    assert GuardModel.forward is orig_guard_fwd
+    assert vllm_moe._MOE_GDN_GUARD_INIT_MARKER not in vars(GuardModel)
+    assert vllm_moe._MOE_GDN_GUARD_FWD_MARKER not in vars(GuardModel)
+    assert not hasattr(canonical, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+    assert len(vllm_moe._MOE_OUTER_REFS) == 0
+    assert len(vllm_moe._MOE_EXPERTS_TO_OUTERS) == 0
+    # Repeated uninstall() is a clean no-op.
+    integration.uninstall()
+
+
+def test_subclass_appending_layers_after_super_init_incremental_binding(monkeypatch):
+    from rl_engine.integrations.common import ascend_block_norm as common_bn
+
+    monkeypatch.setattr(
+        common_bn,
+        "_op",
+        lambda: lambda x, w, *, eps: torch.nn.functional.rms_norm(
+            x.float(), (x.shape[-1],), w.float(), eps
+        ).to(x.dtype),
+    )
+
+    class GemmaRMSNorm(torch.nn.Module):
+        def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.full((hidden_size,), 0.0030059814453125, dtype=torch.bfloat16)
+            )
+            self.variance_epsilon = eps
+            self.zero_centered_gamma = True
+
+        def forward(
+            self, x: torch.Tensor, residual: torch.Tensor | None = None
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            # Unbound sentinel: returns zeros so bound deterministic FP32 norm is obvious.
+            if residual is None:
+                return torch.zeros_like(x)
+            return torch.zeros_like(x), x + residual
+
+    def _make_full_layer() -> SimpleNamespace:
+        return SimpleNamespace(
+            layer_type="full_attention",
+            linear_attn=None,
+            self_attn=SimpleNamespace(),
+            input_layernorm=GemmaRMSNorm(8, eps=1e-6),
+            post_attention_layernorm=GemmaRMSNorm(8, eps=1e-6),
+        )
+
+    def _make_gdn_layer() -> SimpleNamespace:
+        return SimpleNamespace(
+            layer_type="linear_attention",
+            linear_attn=SimpleNamespace(),
+            self_attn=None,
+            input_layernorm=GemmaRMSNorm(8, eps=1e-6),
+            post_attention_layernorm=GemmaRMSNorm(8, eps=1e-6),
+        )
+
+    layer0_fwd_after_parent: list[object] = []
+
+    class ParentModel:
+        def __init__(self) -> None:
+            self.layers = [_make_full_layer()]
+            self.norm = GemmaRMSNorm(8, eps=1e-6)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class ChildModel(ParentModel):
+        def __init__(self, *, append_gdn: bool = False, replace_norm: bool = False) -> None:
+            super().__init__()
+            layer0_fwd_after_parent.append(self.layers[0].input_layernorm.forward)
+            if append_gdn:
+                self.layers.append(_make_gdn_layer())
+            else:
+                self.layers.append(_make_full_layer())
+            if replace_norm:
+                self.norm = GemmaRMSNorm(8, eps=1e-6)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return super().forward(x)
+
+    orig_parent_init, orig_parent_fwd = ParentModel.__init__, ParentModel.forward
+    orig_child_init, orig_child_fwd = ChildModel.__init__, ChildModel.forward
+
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/P")
+    integ = VllmIntegration(plan, rl_kernel_operators={})
+    restore = vllm_moe.install_qwen_moe_ascend_block_norm(
+        integ, model_classes=(ParentModel, ChildModel)
+    )
+    try:
+        model = ChildModel(append_gdn=False, replace_norm=True)
+        # Layer 0 must NOT be double-wrapped (exact same bound method object).
+        assert len(layer0_fwd_after_parent) == 1
+        assert model.layers[0].input_layernorm.forward == layer0_fwd_after_parent[0]
+        assert getattr(model.layers[0].input_layernorm.forward, "_rlk_moe_rmsnorm_bound", False)
+        # Newly appended layer 1 AND replaced model.norm MUST be bound!
+        assert getattr(model.layers[1].input_layernorm.forward, "_rlk_moe_rmsnorm_bound", False)
+        assert getattr(
+            model.layers[1].post_attention_layernorm.forward, "_rlk_moe_rmsnorm_bound", False
+        )
+        assert getattr(model.norm.forward, "_rlk_moe_rmsnorm_bound", False)
+        assert getattr(model, vllm_moe._MOE_LAYER_BINDING_ATTR) == {
+            "full_attention_layers": (0, 1),
+            "linear_attention_layers": (),
+        }
+
+        # Verify exact 0-ULP FP32 Gemma 1+w RMSNorm parity on layer 0, layer 1, and norm.
+        x = torch.full((2, 8), 0.6328125, dtype=torch.bfloat16)
+        w = model.layers[1].input_layernorm.weight
+        x_f = x.float()
+        rstd = torch.rsqrt((x_f * x_f).mean(dim=-1, keepdim=True) + 1e-6)
+        expected = ((x_f * rstd) * (1.0 + w.float())).to(torch.bfloat16)
+
+        assert torch.equal(model.layers[0].input_layernorm(x), expected)
+        assert torch.equal(model.layers[1].input_layernorm(x), expected)
+        assert torch.equal(model.layers[1].post_attention_layernorm(x), expected)
+        assert torch.equal(model.norm(x), expected)
+
+        # Appending a GDN layer after super().__init__() MUST still fail closed!
+        with pytest.raises(RuntimeError, match="unbound linear_attention_layers \\(1,\\)"):
+            ChildModel(append_gdn=True)
+    finally:
+        restore()
+
+    assert ParentModel.__init__ is orig_parent_init
+    assert ParentModel.forward is orig_parent_fwd
+    assert ChildModel.__init__ is orig_child_init
+    assert ChildModel.forward is orig_child_fwd
+
+
+def test_worker_sampler_own_class_patching_and_subclass_override_restore(monkeypatch):
+    from rl_engine.integrations.engines.rollout.vllm.adapter import BestEffortUndoStack
+
+    class BaseWorkerSampler:
+        def __call__(self, logits, metadata):
+            return ("base", logits)
+
+    class SubWorkerSampler(BaseWorkerSampler):
+        def __call__(self, logits, metadata):
+            return ("sub", logits)
+
+    class SubInheritedWorkerSampler(BaseWorkerSampler):
+        pass
+
+    orig_base_call = BaseWorkerSampler.__call__
+    orig_sub_call = SubWorkerSampler.__call__
+
+    fake_sampler_mod = SimpleNamespace(Sampler=BaseWorkerSampler)
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "vllm.v1", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.sample", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.sample.sampler", fake_sampler_mod)
+    monkeypatch.setattr(vllm_runtime, "_record_native_ffn_graph_completion", lambda *_: True)
+
+    plan_p = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="P/P")
+    integ_base = VllmIntegration(plan_p, rl_kernel_operators={})
+    integ_sub = VllmIntegration(plan_p, rl_kernel_operators={})
+
+    with BestEffortUndoStack(label="worker sampler test") as undo:
+        tok = vllm_runtime._install_undo.set(undo)
+        try:
+            vllm_runtime._patch_worker_sampler(integ_base, strict_linear_logp=False)
+            assert vllm_runtime._PATCH_MARKER in vars(BaseWorkerSampler)
+
+            # Overriding subclass must NOT be falsely rejected due to inherited marker.
+            fake_sampler_mod.Sampler = SubWorkerSampler
+            vllm_runtime._patch_worker_sampler(integ_sub, strict_linear_logp=False)
+            assert vllm_runtime._PATCH_MARKER in vars(SubWorkerSampler)
+
+            x = torch.zeros(2, 4)
+            assert BaseWorkerSampler()(x, None) == ("base", x)
+            assert SubWorkerSampler()(x, None) == ("sub", x)
+            assert integ_base.readback()["operators"]["logp"]["call_count"] == 1
+            assert integ_sub.readback()["operators"]["logp"]["call_count"] == 1
+
+            # Re-patching SubWorkerSampler itself or an inheriting subclass without override
+            # MUST still fail closed as already patched.
+            with pytest.raises(RuntimeError, match="already RL-Kernel patched"):
+                vllm_runtime._patch_worker_sampler(integ_sub, strict_linear_logp=False)
+            fake_sampler_mod.Sampler = SubInheritedWorkerSampler
+            with pytest.raises(RuntimeError, match="already RL-Kernel patched"):
+                vllm_runtime._patch_worker_sampler(integ_sub, strict_linear_logp=False)
+        finally:
+            vllm_runtime._install_undo.reset(tok)
+
+    assert BaseWorkerSampler.__call__ is orig_base_call
+    assert SubWorkerSampler.__call__ is orig_sub_call
+    assert vllm_runtime._PATCH_MARKER not in vars(BaseWorkerSampler)
+    assert vllm_runtime._PATCH_MARKER not in vars(SubWorkerSampler)
+    assert "__call__" not in vars(SubInheritedWorkerSampler)
+
+
+def test_guarded_undo_preserves_external_method_replacement_on_uninstall(monkeypatch):
+    class TargetMoEBlock:
+        def __init__(self) -> None:
+            pass
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 1.0
+
+    class TargetQuantMethod:
+        def process_weights_after_loading(self, layer):
+            return layer
+
+    class TargetModel:
+        def __init__(self) -> None:
+            self.layers = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 2.0
+
+    orig_moe_fwd = TargetMoEBlock.forward
+    orig_qm_loader = TargetQuantMethod.process_weights_after_loading
+    orig_model_init = TargetModel.__init__
+    orig_model_fwd = TargetModel.forward
+
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", lambda *_: None)
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_attention_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_causal_lm_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_block_classes", lambda: (TargetMoEBlock,))
+    monkeypatch.setattr(
+        vllm_moe, "discover_qwen_moe_quant_method_classes", lambda: (TargetQuantMethod,)
+    )
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_model_classes", lambda: (TargetModel,))
+
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+    clear_active_integration("vllm")
+    integration = vllm_runtime.install_vllm_integration(plan)
+
+    assert TargetMoEBlock.forward is not orig_moe_fwd
+    assert TargetQuantMethod.process_weights_after_loading is not orig_qm_loader
+    assert TargetModel.__init__ is not orig_model_init
+    assert TargetModel.forward is not orig_model_fwd
+
+    # External code replaces TargetMoEBlock.forward and TargetModel.forward after install.
+    def external_moe_forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + 99.0
+
+    def external_model_forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + 88.0
+
+    TargetMoEBlock.forward = external_moe_forward
+    TargetModel.forward = external_model_forward
+
+    integration.uninstall()
+
+    # External replacements MUST be preserved untouched (never clobbered back to original).
+    assert TargetMoEBlock.forward is external_moe_forward
+    assert TargetModel.forward is external_model_forward
+    # Non-replaced patches and active integration MUST still be cleanly restored!
+    assert TargetQuantMethod.process_weights_after_loading is orig_qm_loader
+    assert TargetModel.__init__ is orig_model_init
+    assert vllm_moe._MOE_PATCH_MARKER not in vars(TargetMoEBlock)
+    assert vllm_moe._MOE_PROCESS_WEIGHTS_PATCH_MARKER not in vars(TargetQuantMethod)
+    assert vllm_moe._MOE_GDN_GUARD_INIT_MARKER not in vars(TargetModel)
+    assert vllm_moe._MOE_GDN_GUARD_FWD_MARKER not in vars(TargetModel)
+    assert vllm_runtime.get_active_integration("vllm") is None
