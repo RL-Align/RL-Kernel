@@ -78,7 +78,8 @@ tile setup.
 ![adaln_gate_residual on B200: latency and backward accuracy](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr493/reports/experiments/h3-adaln-gate-residual-b200/figure.png)
 
 The data is in [`report.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr493/reports/experiments/h3-adaln-gate-residual-b200/report.json),
-written by `tools/validation/models/h3_evidence.py` from a clean tree at commit `bde1d8d`. It also records
+written by `tools/validation/models/h3_evidence.py` from a clean tree at commit `a9ed1267`
+(`bde1d8d` in the JSON, from before the branch history was rewritten on 2026-10-23). It also records
 forward bitwise equality with diffusers in bf16, fp16 and fp32, and row invariance.
 
 ## Existing implementations (RFC #420 reuse rule)
@@ -122,6 +123,7 @@ python tools/validation/models/h3_evidence.py --op adaln_gate_residual \
 
 ## Known Limitations
 
-- Until the attention and FFN rows land, the end-to-end chain feeds a seeded stand-in for the
-  sublayer output. The op itself is exercised on random and pinned-table inputs.
+- The end-to-end chain feeds a seeded stand-in for the attention and FFN output; the
+  [one-block replay](h3-one-block.md) runs the real operators. The op itself is exercised on
+  random and pinned-table inputs.
 - There is no ROCm kernel. ROCm dispatches the PyTorch reference.

@@ -33,20 +33,20 @@ have not been measured again with the bound rows.
 | Dual trajectory single vs batched (4 steps, 16 tensors) | **16 / 16 differ**, first at step 0 (max abs 0.36) | 8 / 16 differ (max abs 2.9e-6) |
 | Same, with `proj_in`/`proj_out` on the fixed-order GEMM (diagnostic) | - | **0 / 16 differ, final latents equal** |
 
-Reading: the candidate stays inside the spread of independent provider kernel choices
-(`provider_variants_vs_provider`). The residual strict drift is entirely the provider's
-video `proj_in`/`proj_out` (cuBLAS FP32, row-count dependent); binding them to the same
-fixed-order GEMM makes the full 33B sampler bitwise layout-invariant. The harness now binds
-those two modules to `video_input_projection_fp32` / `video_output_projection_fp32`.
+Reading: the candidate stays inside the spread of independent provider kernel choices. The
+residual strict drift is entirely the provider's video `proj_in`/`proj_out` (cuBLAS FP32,
+row-count dependent); binding them to the same fixed-order GEMM makes the full 33B sampler
+bitwise layout-invariant. The harness now binds those two modules to
+`video_input_projection_fp32` / `video_output_projection_fp32`.
 
 ## Limits
 
 - No FP32 full-model golden (132 GB of weights); agreement is against the provider and its
   kernel-choice spread. Per-block FP32 golden evidence is in the one-block and refiner rows.
-- SwiGLU is still an `interim` binding, and RoPE is `reference` (see the operator trace). The
-  O/gate_up/down GEMM rows (#535, #554) are bound on SM90 only and are `interim` elsewhere;
-  attention is `H3FullAttentionOp` (#553) when its extension is present. Each trace reports the
-  binding that ran. `time_proj` uses the provider in this harness.
+- SwiGLU is still an `interim` binding (see the operator trace). The O/gate_up/down GEMM rows
+  (#535, #554) are bound on SM90 only and are `interim` elsewhere; attention is
+  `H3FullAttentionOp` (#553) when its extension is present. Each trace reports the binding that
+  ran. `time_proj` uses the provider in this harness.
 - Parameter-gradient fingerprints are GPU-side position-weighted checksums, not SHA-256.
 - Sampler is the deterministic Euler ODE; the stochastic `cps` transition is a separate row.
 

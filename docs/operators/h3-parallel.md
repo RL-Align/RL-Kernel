@@ -418,10 +418,10 @@ video / audio velocity, the three input gradients, every block output and output
 The negative control (`--inject 17:5:3` on TP4 x CP2) is reported at block 17, row 5, and every
 check that sees it fails.
 
-Mean time per rank of one forward call (ms), from the `h3-ws2-parallel-h100/*.json` reports: TP2
-33.1, TP4 32.6, TP8 32.4, TP4xCP2 31.5, TP4xCP2+SP 33.3 (tiny 264-row case, launch-bound; not a
-scaling claim). Each call also rebuilds the block context, the operators and the weight shards, so
-this is the time of a whole `block_case(..., backward=False)` call, not of the kernels alone.
+Mean time per rank of one forward call (ms): TP2 33.1, TP4 32.6, TP8 32.4, TP4xCP2 31.5, TP4xCP2+SP
+33.3 (tiny 264-row case, launch-bound; not a scaling claim). Each call also rebuilds the block
+context, the operators and the weight shards, so this is the time of a whole `block_case(...,
+backward=False)` call, not of the kernels alone.
 
 ## Limits
 

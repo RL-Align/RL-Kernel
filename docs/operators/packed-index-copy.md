@@ -125,7 +125,7 @@ These are operator measurements and do not establish full H3 performance.
 ### Reported SM90 results
 
 [@KJLdefeated's H200 retest on 2026-11-09](https://github.com/RL-Align/RL-Kernel/pull/545#issuecomment-6731261186)
-used commit `71776fb1cf7fed7322074271b40013d3827d9123` on SM90, with driver
+used commit `71776fb1cf7fed7322074271b40013d3827d9123` (`08a539b7` in this repository) on SM90, with driver
 550.127.08, PyTorch 2.9.0+cu128, nvcc 12.4.99, GCC 12.5.0 and Python 3.12.12.
 The retest exited successfully, and optimized CUDA was faster than eager PyTorch
 in all 48 benchmark cases across the four shapes and dtype profiles above.

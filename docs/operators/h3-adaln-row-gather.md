@@ -163,7 +163,8 @@ forward + backward time on an otherwise idle B200. Batch invariance is bitwise a
 three checks: every row computed alone vs inside full batches of 64, 257 and 2048 rows; the full
 131072-row batch vs sub-batches that together cover every row; and a dense batch-size sweep. A
 "no" means that at least one row, sub-batch or gradient differed. [`adaln_row_gather.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr486/reports/experiments/h3-prior-art-b200/adaln_row_gather.json)
-was written from a clean tree at `6c900ae`.
+was written from a clean tree at `604c134c` (`6c900ae` in the JSON, from before the branch history
+was rewritten on 2026-10-23).
 
 ### Direct bitwise comparison
 

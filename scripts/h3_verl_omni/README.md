@@ -216,7 +216,7 @@ Notes on the table:
 - Stock P/P on the same day was 46.7 s.
 - Every layout gives the same training bytes. `h3_grid_train_step.py` (G5) checks every layout against the
   one-GPU reference, rank by rank, and `docs/operators/h3-parallel.md` lists that evidence.
-- The TP4 x CP2 row is from this recipe's own run on 2 x 4 B200 at this branch's head (`run.sh rr` with
+- The TP4 x CP2 row is from this recipe's own run on 2 x 4 B200 on 2026-12-10 (#1090; `run.sh rr` with
   `ACTOR_CP=2 ACTOR_DP=1`; peak 80,086 MiB). It keeps every gate at 0; its actor update takes 47.4 s of the
   82.7 s step (TP4 x DP2: about 18 s), so prefer a layout without CP when one fits.
 - Across nodes NCCL needs InfiniBand: without `libibverbs` it falls back to TCP sockets. That hardly changes
