@@ -20,11 +20,10 @@ export H3_VENV=${H3_VENV:-$H3_E2E_ROOT/venv}
 HERE_ENV=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 export RLK_ROOT=${RLK_ROOT:-$(cd "$HERE_ENV/../.." && pwd)}
 
-# --- verl-omni: the fork commit that carries the rl_kernel_h3 engine and the G6 launchers
-#     (examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_rl_kernel_{rr,pp}.sh).
-#     Every published H3 number (H100 and B200, R/R and stock) ran on this commit. ---
-export VERL_OMNI_REPO=${VERL_OMNI_REPO:-https://github.com/fusheng-ji/verl-omni.git}
-export VERL_OMNI_COMMIT=${VERL_OMNI_COMMIT:-d87ba139312c5cb509fcdd05cc91086f2b92433f}
+# --- verl-omni: upstream, unmodified, at the commit the plug-in (rl_engine/integrations/verl_omni) is
+#     tested with. ---
+export VERL_OMNI_REPO=${VERL_OMNI_REPO:-https://github.com/verl-project/verl-omni.git}
+export VERL_OMNI_COMMIT=${VERL_OMNI_COMMIT:-a634f4d8501b729e03c82302901ce3cf90cfd049}
 export VERL_OMNI_DIR=${VERL_OMNI_DIR:-$SRC_DIR/verl-omni}
 if [[ -n ${H3_IN_CONTAINER:-} && -x /opt/h3-venv/bin/python ]]; then
   export H3_VENV=/opt/h3-venv VERL_OMNI_DIR=/opt/verl-omni

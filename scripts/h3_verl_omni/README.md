@@ -9,6 +9,8 @@ text-to-audio-video (T2VA) in verl-omni, on 8 GPUs, in two arms on the same work
 - **Stock verl-omni (P/P).** Upstream FSDP2 + Ulysses SP2 actor and stock vLLM-Omni rollout, which are separate
   code paths. The train-vs-rollout gap is upstream's `rollout_corr/logprob_abs_diff_*`, and it is never 0.
 
+verl-omni is upstream's, unmodified: RL-Kernel is a plug-in (`rl_engine/integrations/verl_omni`, section 6).
+
 It answers three questions:
 
 1. Does the gate hold on your hardware (every step 0)?
@@ -40,7 +42,8 @@ Layout:
 - actor TP4 x DP2 (one TP4 grid per node);
 - rollout 2 x TP4 (one engine per node), colocated with the actor.
 
-Code: RL-Kernel at the head of #1064, verl-omni at `d87ba13`. Times are medians of steps 2-8, in seconds.
+Code: RL-Kernel at the head of #1064, with the integration still in a verl-omni fork (`d87ba13`, based on the
+commit this recipe now pins). Times are medians of steps 2-8, in seconds.
 
 | GPUs | arm | step | gen | old_log_prob | update_actor | update_weights | peak MiB / GPU | gate |
 |---|---|---:|---:|---:|---:|---:|---:|---|
@@ -125,7 +128,7 @@ What is pinned, and where (`env.sh`, `h3-env.lock.txt`):
 
 | piece | pin |
 |---|---|
-| verl-omni | `fusheng-ji/verl-omni@d87ba139` (the `rl_kernel_h3` actor engine and the G6 launchers) |
+| verl-omni | `verl-project/verl-omni@a634f4d8`, unmodified |
 | Python packages | `h3-env.lock.txt`: the frozen env of every published run, installed with `--no-deps` |
 | reward code | ImageBind `53680b02`, pytorchvideo `6cdc9293` (git, `--no-deps`) |
 | MiniMax-H3 | `MiniMaxAI/MiniMax-H3@42ed227e`, `FL2VA/` (rollout pipeline) + `transformer/` (actor config) |
@@ -152,7 +155,7 @@ and `run.sh` then stops at the idle-GPU check (exit 96).
    about 1 min.
 3. Checks that `rl_engine` and `verl_omni` are imported from the two checkouts.
 4. With two nodes, starts Ray, with a token on shared storage.
-5. Runs the pinned launcher and summarizes the run.
+5. Runs verl-omni's own H3 T2VA script with the overrides of the arm, and summarizes the run.
 
 The output is in `$H3_E2E_ROOT/runs/<variant>-<layout>-<tag>/`:
 
@@ -264,6 +267,26 @@ Notes on the table:
 
 The full JSON is in `summary.json`. Compare it with the reference table, same GPU type.
 
+## 6. How RL-Kernel plugs in
+
+`run.sh` runs verl-omni's `run_minimax_h3_t2va_lora_v1.sh` for both arms. For R/R it adds the plug-in:
+
+| override | what it does |
+|---|---|
+| `hydra.searchpath`, `+rl_kernel=h3_t2va_lora` | selects the actor engine, the rollout pipeline and the vLLM-Omni worker (`hydra_config/rl_kernel/`) |
+| `actor.strategy=rl_kernel_h3` | the engine's name; verl-omni's script sets `fsdp2` |
+| `model.attn_backend=native`, `rollout.rollout_attn_backend=TORCH_SDPA` | the parts of the model outside RL-Kernel's grid |
+
+The LoRA goes through verl-omni's own colocated sync, which pairs each actor rank with the rollout worker on its
+GPU: the engine sends that worker its shard. Checkpoints hold one
+file per rank (LoRA shard, optimizer, RNG) and resume on the same layout; they are not PEFT adapters.
+
+The gate wants `actor/rlk_{velocity,mean}_mismatch`, `actor/rlk_train_{velocity,mean}_mismatch` and
+`rollout_corr/logprob_abs_diff_max` at 0 on every step, with `actor/rlk_digests_compared` above 0.
+
+The plug-in's CPU tests run in the recipe's environment (`pip install pytest` first):
+`PYTHONPATH=$VERL_OMNI_DIR:$PWD pytest tests/integrations/verl_omni`.
+
 ## Not covered
 
 - **Speed on other GPUs.** The gate is bitwise on H100 and B200. Other GPUs have not been run.
@@ -280,6 +303,7 @@ The full JSON is in `summary.json`. Compare it with the reference table, same GP
 | `setup.sh` | `system` (image builds), `env`, `data`, `all`, `check` |
 | `h3-env.lock.txt` | the exact Python package set |
 | `run.sh` | one run: `gate`, `rr`, `stock`, `awake` |
+| `../../rl_engine/integrations/verl_omni/` | the plug-in |
 | `slurm/h3.sbatch` | Slurm template, one `run.sh` task per node |
 | `summarize.py` | run directory to gates, medians and peaks |
 | `make_prompts.py`, `prompts/` | the G6 prompts |
