@@ -1,0 +1,1048 @@
+{
+  "device": "NVIDIA H20",
+  "tokens": 1024,
+  "k": 8,
+  "hidden": 7168,
+  "vocab": 163840,
+  "boundaries": [
+    "out",
+    "x",
+    "logits",
+    "logp"
+  ],
+  "rows": {
+    "A0": {
+      "tensors": {
+        "out": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "x": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logits": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logp": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_prefix": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_block": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_norm_weight": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        }
+      },
+      "first_divergent_token": {
+        "out": null,
+        "x": null,
+        "logits": null,
+        "logp": null
+      },
+      "first_divergent_boundary": null,
+      "bitwise": true,
+      "grad_first_divergent_token": {
+        "d_prefix": null,
+        "d_block": null
+      },
+      "row": "A0",
+      "axis": null,
+      "label": "all strict",
+      "expect": "bitwise",
+      "passed": true
+    },
+    "A1": {
+      "tensors": {
+        "out": {
+          "max_abs": 0.015625,
+          "mismatch": 0.00022629329136439731
+        },
+        "x": {
+          "max_abs": 0.015625,
+          "mismatch": 0.00023337772914341516
+        },
+        "logits": {
+          "max_abs": 0.005333423614501953,
+          "mismatch": 0.07705762982368469
+        },
+        "logp": {
+          "max_abs": 0.0014162063598632812,
+          "mismatch": 0.0732421875
+        },
+        "d_prefix": {
+          "max_abs": 0.03125,
+          "mismatch": 0.10253388541085379
+        },
+        "d_block": {
+          "max_abs": 0.03125,
+          "mismatch": 0.10489400795527866
+        },
+        "d_norm_weight": {
+          "max_abs": 0.0078125,
+          "mismatch": 0.039202008928571425
+        }
+      },
+      "first_divergent_token": {
+        "out": 2,
+        "x": 2,
+        "logits": 2,
+        "logp": 2
+      },
+      "first_divergent_boundary": "out",
+      "bitwise": false,
+      "grad_first_divergent_token": {
+        "d_prefix": 0,
+        "d_block": 0
+      },
+      "row": "A1",
+      "axis": "attnres_impl",
+      "label": "AttnRes native (NeMo eager) on the train side",
+      "expect": "drift",
+      "passed": true
+    },
+    "A1t": {
+      "tensors": {
+        "out": {
+          "max_abs": 0.015625,
+          "mismatch": 0.00022629329136439731
+        },
+        "x": {
+          "max_abs": 0.015625,
+          "mismatch": 0.00022901807512555803
+        },
+        "logits": {
+          "max_abs": 0.005903482437133789,
+          "mismatch": 0.06885800361633301
+        },
+        "logp": {
+          "max_abs": 0.0012788772583007812,
+          "mismatch": 0.064453125
+        },
+        "d_prefix": {
+          "max_abs": 0.03125,
+          "mismatch": 0.09226444789341517
+        },
+        "d_block": {
+          "max_abs": 0.03125,
+          "mismatch": 0.09442969730922153
+        },
+        "d_norm_weight": {
+          "max_abs": 0.0078125,
+          "mismatch": 0.032924107142857144
+        }
+      },
+      "first_divergent_token": {
+        "out": 2,
+        "x": 2,
+        "logits": 2,
+        "logp": 2
+      },
+      "first_divergent_boundary": "out",
+      "bitwise": false,
+      "grad_first_divergent_token": {
+        "d_prefix": 0,
+        "d_block": 0
+      },
+      "row": "A1t",
+      "axis": "attnres_impl",
+      "label": "AttnRes native (NeMo Triton) on the train side",
+      "expect": "drift",
+      "passed": true
+    },
+    "A2": {
+      "tensors": {
+        "out": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "x": {
+          "max_abs": 0.0078125,
+          "mismatch": 4.495893205915179e-06
+        },
+        "logits": {
+          "max_abs": 0.0010796785354614258,
+          "mismatch": 0.014625728130340576
+        },
+        "logp": {
+          "max_abs": 0.0003719329833984375,
+          "mismatch": 0.0146484375
+        },
+        "d_prefix": {
+          "max_abs": 0.0078125,
+          "mismatch": 0.0019989013671875
+        },
+        "d_block": {
+          "max_abs": 0.0078125,
+          "mismatch": 0.0011066198348999023
+        },
+        "d_norm_weight": {
+          "max_abs": 0.0078125,
+          "mismatch": 0.004324776785714285
+        }
+      },
+      "first_divergent_token": {
+        "out": null,
+        "x": 11,
+        "logits": 11,
+        "logp": 11
+      },
+      "first_divergent_boundary": "x",
+      "bitwise": false,
+      "grad_first_divergent_token": {
+        "d_prefix": 20,
+        "d_block": 11
+      },
+      "row": "A2",
+      "axis": "norm_impl",
+      "label": "RMSNorm native (torch) on the train side",
+      "expect": "drift",
+      "passed": true
+    },
+    "A3": {
+      "tensors": {
+        "out": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "x": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logits": {
+          "max_abs": 0.031228065490722656,
+          "mismatch": 0.9999473452568055
+        },
+        "logp": {
+          "max_abs": 0.014902114868164062,
+          "mismatch": 1.0
+        },
+        "d_prefix": {
+          "max_abs": 0.0625,
+          "mismatch": 0.2510444096156529
+        },
+        "d_block": {
+          "max_abs": 0.0625,
+          "mismatch": 0.24609529972076416
+        },
+        "d_norm_weight": {
+          "max_abs": 0.015625,
+          "mismatch": 0.6805245535714285
+        }
+      },
+      "first_divergent_token": {
+        "out": null,
+        "x": null,
+        "logits": 0,
+        "logp": 0
+      },
+      "first_divergent_boundary": "logits",
+      "bitwise": false,
+      "grad_first_divergent_token": {
+        "d_prefix": 0,
+        "d_block": 0
+      },
+      "row": "A3",
+      "axis": "lm_head_gemm",
+      "label": "LM-head cuBLAS on the train side, deterministic on rollout",
+      "expect": "drift",
+      "passed": true
+    },
+    "A4": {
+      "tensors": {
+        "out": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "x": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logits": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logp": {
+          "max_abs": 1.9073486328125e-06,
+          "mismatch": 0.3583984375
+        },
+        "d_prefix": {
+          "max_abs": 0.0078125,
+          "mismatch": 0.006261144365583147
+        },
+        "d_block": {
+          "max_abs": 0.015625,
+          "mismatch": 0.005928703716823033
+        },
+        "d_norm_weight": {
+          "max_abs": 0.00390625,
+          "mismatch": 0.006696428571428571
+        }
+      },
+      "first_divergent_token": {
+        "out": null,
+        "x": null,
+        "logits": null,
+        "logp": 1
+      },
+      "first_divergent_boundary": "logp",
+      "bitwise": false,
+      "grad_first_divergent_token": {
+        "d_prefix": 4,
+        "d_block": 3
+      },
+      "row": "A4",
+      "axis": "logp_impl",
+      "label": "native log_softmax on the train side, strict logp on rollout",
+      "expect": "drift",
+      "passed": true
+    },
+    "A5a": {
+      "tensors": {
+        "x": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logits": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logp": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_prefix": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_block": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_norm_weight": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        }
+      },
+      "first_divergent_token": {
+        "x": null,
+        "logits": null,
+        "logp": null
+      },
+      "first_divergent_boundary": null,
+      "bitwise": true,
+      "grad_first_divergent_token": {
+        "d_prefix": null,
+        "d_block": null
+      },
+      "row": "A5a",
+      "axis": "fusion_boundary",
+      "label": "fused AttnRes+norm kernel (rollout) vs unfused strict (train)",
+      "expect": "bitwise",
+      "passed": true
+    },
+    "A5b": {
+      "tensors": {
+        "out": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "x": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logp": {
+          "max_abs": 8.392333984375e-05,
+          "mismatch": 0.99609375
+        },
+        "d_prefix": {
+          "max_abs": 0.0625,
+          "mismatch": 0.2559990201677595
+        },
+        "d_block": {
+          "max_abs": 0.0625,
+          "mismatch": 0.25261672905513216
+        },
+        "d_norm_weight": {
+          "max_abs": 0.015625,
+          "mismatch": 0.7028459821428571
+        }
+      },
+      "first_divergent_token": {
+        "out": null,
+        "x": null,
+        "logp": 0
+      },
+      "first_divergent_boundary": "logp",
+      "bitwise": false,
+      "grad_first_divergent_token": {
+        "d_prefix": 0,
+        "d_block": 0
+      },
+      "row": "A5b",
+      "axis": "fusion_boundary",
+      "label": "fused linear_logp (rollout) vs lm_head-then-logp (train), both strict",
+      "expect": "report",
+      "passed": true
+    },
+    "A5c": {
+      "tensors": {
+        "x": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logp": {
+          "max_abs": 8.392333984375e-05,
+          "mismatch": 0.99609375
+        },
+        "d_prefix": {
+          "max_abs": 0.0625,
+          "mismatch": 0.2559990201677595
+        },
+        "d_block": {
+          "max_abs": 0.0625,
+          "mismatch": 0.25261672905513216
+        },
+        "d_norm_weight": {
+          "max_abs": 0.015625,
+          "mismatch": 0.7028459821428571
+        }
+      },
+      "first_divergent_token": {
+        "x": null,
+        "logp": 0
+      },
+      "first_divergent_boundary": "logp",
+      "bitwise": false,
+      "grad_first_divergent_token": {
+        "d_prefix": 0,
+        "d_block": 0
+      },
+      "row": "A5c",
+      "axis": "fusion_boundary",
+      "label": "both fused (rollout) vs fully unfused strict (train)",
+      "expect": "report",
+      "passed": true
+    },
+    "C0": {
+      "tensors": {
+        "out": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "x": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logits": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logp": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_prefix": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_block": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        }
+      },
+      "variants": {
+        "rollout_1": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        },
+        "rollout_7": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        },
+        "rollout_64": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        },
+        "rollout_256": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        },
+        "rollout_1-7-64": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        },
+        "train_first1": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_prefix": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_block": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null,
+            "d_prefix": null,
+            "d_block": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        },
+        "train_first7": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_prefix": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_block": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null,
+            "d_prefix": null,
+            "d_block": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        },
+        "train_first64": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_prefix": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_block": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null,
+            "d_prefix": null,
+            "d_block": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        },
+        "train_first512": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_prefix": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_block": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null,
+            "d_prefix": null,
+            "d_block": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        }
+      },
+      "first_divergent_token": {},
+      "first_divergent_boundary": null,
+      "bitwise": true,
+      "row": "C0",
+      "axis": null,
+      "label": "batch invariance (strict, chunks 1/7/64 vs one batch)",
+      "expect": "bitwise",
+      "passed": true
+    },
+    "C1": {
+      "tensors": {
+        "out": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "x": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logits": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logp": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_prefix": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_block": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        }
+      },
+      "variants": {
+        "permuted": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_prefix": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_block": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null,
+            "d_prefix": null,
+            "d_block": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        },
+        "shifted+37": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_prefix": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_block": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null,
+            "d_prefix": null,
+            "d_block": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        }
+      },
+      "first_divergent_token": {},
+      "first_divergent_boundary": null,
+      "bitwise": true,
+      "row": "C1",
+      "axis": null,
+      "label": "token-position / packing invariance (strict)",
+      "expect": "bitwise",
+      "passed": true
+    },
+    "C2": {
+      "tensors": {
+        "out": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "x": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logits": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "logp": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_prefix": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_block": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_norm_weight": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        }
+      },
+      "variants": {
+        "run2": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_prefix": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_block": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_norm_weight": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null,
+            "d_prefix": null,
+            "d_block": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        },
+        "run3": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_prefix": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_block": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_norm_weight": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null,
+            "d_prefix": null,
+            "d_block": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        },
+        "run4": {
+          "tensors": {
+            "out": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "x": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logits": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "logp": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_prefix": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_block": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            },
+            "d_norm_weight": {
+              "max_abs": 0.0,
+              "mismatch": 0.0
+            }
+          },
+          "first_divergent_token": {
+            "out": null,
+            "x": null,
+            "logits": null,
+            "logp": null,
+            "d_prefix": null,
+            "d_block": null
+          },
+          "first_divergent_boundary": null,
+          "bitwise": true
+        }
+      },
+      "first_divergent_token": {},
+      "first_divergent_boundary": null,
+      "bitwise": true,
+      "row": "C2",
+      "axis": null,
+      "label": "run-to-run (strict, fwd+bwd)",
+      "expect": "bitwise",
+      "passed": true
+    }
+  }
+}
