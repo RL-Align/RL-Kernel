@@ -524,46 +524,18 @@ def block_target(
     *,
     tp: int,
     cp: int,
-    sp: bool = False,
-    seq_len: int = 0,
-    backward: bool = False,
-    local_size: int = -1,
-    layout: str = "tiny",
-    seed: int = 0,
     attention: str = "interim",
     cp_mode: str = "ulysses",
-    lora_rank: int = 0,
-    lora_seed: int = 0,
-    lora_b_zero: bool = False,
     lora_gemm: str = "ieee",
-    temb_grad: bool = False,
+    **case,
 ):
-    """``run_world`` target: this rank's rows of the parallel block (and gradients) for one case."""
+    """``run_world`` target: this rank's rows of the parallel block for one ``block_case``."""
 
     del collective  # the grid builds its own TP/CP groups
     from rl_engine.validation.models.h3_weights import load_h3_block_weights
 
-    grid = make_grid(
-        tp,
-        cp,
-        local_size=local_size if local_size > 0 else None,
-        attention=attention,
-        cp_mode=cp_mode,
-        lora_gemm=lora_gemm,
-    )
-    return block_case(
-        load_h3_block_weights("cuda"),
-        grid,
-        sp=sp,
-        seq_len=seq_len,
-        backward=backward,
-        layout=layout,
-        seed=seed,
-        lora_rank=lora_rank,
-        lora_seed=lora_seed,
-        lora_b_zero=lora_b_zero,
-        temb_grad=temb_grad,
-    )
+    grid = make_grid(tp, cp, attention=attention, cp_mode=cp_mode, lora_gemm=lora_gemm)
+    return block_case(load_h3_block_weights("cuda"), grid, **case)
 
 
 def block_case(
