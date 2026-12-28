@@ -99,9 +99,9 @@ def kernel_stage(args) -> dict:
     for name, window in (("full", None), ("local", 1023)):
         outs: dict[str, tuple] = {}
 
-        def paged(label, page, shuffle, qq=q, rr=rel, c=cu, s=q0):
+        def paged(label, page, shuffle, qq=q, rr=rel, c=cu, s=q0, *, window=window, outs=outs):
             kp, vp, table = pool_for(page, shuffle)
-            (o, l), t = timed(
+            (o, lse), t = timed(
                 lambda: K.inkling2_attention_paged(
                     qq,
                     kp,
@@ -116,15 +116,15 @@ def kernel_stage(args) -> dict:
                     out_dtype=torch.bfloat16,
                 )
             )
-            outs[label] = (o, l, t)
+            outs[label] = (o, lse, t)
             kp = vp = None  # free the permuted pool before the next case
             torch.cuda.empty_cache()
 
         paged("paged128", 128, False)
         paged("paged128_shuffled", 128, True)
         paged("paged64_shuffled", 64, True)
-        (o, l), t = timed(
-            lambda: K.inkling2_attention_chunk(
+        (o, lse), t = timed(
+            lambda window=window: K.inkling2_attention_chunk(
                 q,
                 k,
                 v,
@@ -137,7 +137,7 @@ def kernel_stage(args) -> dict:
                 out_dtype=torch.bfloat16,
             )
         )
-        outs["chunk_contiguous"] = (o, l, t)
+        outs["chunk_contiguous"] = (o, lse, t)
         # decode: the last query alone (heads packed per KV head), same cache
         paged(
             "decode_last",
@@ -150,13 +150,13 @@ def kernel_stage(args) -> dict:
         )
         ref_o, ref_l, _ = outs["paged128"]
         rows = {}
-        for label, (o, l, t) in outs.items():
+        for label, (o, lse, t) in outs.items():
             ro, rl = (ref_o[-1:], ref_l[-1:]) if label == "decode_last" else (ref_o, ref_l)
             rows[label] = {
                 "out": compare(o, ro),
-                "lse": compare(l, rl),
+                "lse": compare(lse, rl),
                 "seconds": round(t, 4),
-                "finite": bool(torch.isfinite(o.float()).all() and torch.isfinite(l).all()),
+                "finite": bool(torch.isfinite(o.float()).all() and torch.isfinite(lse).all()),
             }
         report["cases"][name] = rows
     report["peak_gib"] = gib(torch.cuda.max_memory_allocated())
@@ -216,7 +216,7 @@ def model_stage(args) -> dict:
                     lps[i].append(lp)
             for p in range(n - decode_tail, n):
                 (out), dt = timed(
-                    lambda: model.decode_step(
+                    lambda p=p: model.decode_step(
                         states,
                         torch.stack([d[p] for d in docs]),
                         targets=torch.stack([t[p] for t in tg]),
@@ -297,7 +297,7 @@ def model_stage(args) -> dict:
         try:
             with torch.no_grad():
                 out, dt = timed(
-                    lambda: model.forward_full(
+                    lambda length=length: model.forward_full(
                         doc_all[:length],
                         torch.arange(length, device="cuda"),
                         targets=targets_all[:length],
