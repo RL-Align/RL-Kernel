@@ -97,6 +97,7 @@ def _ns(**kw):
         model=Path("/ckpt/K"), data_dir=Path("/d"), out=Path("/o"), run_id="r", num_nodes=4,
         gpus_per_node=8, hardware="B200", tp=None, ep=None, rollout_tp=None, num_rollout=2,
         rollout_batch_size=None, n_samples=None, max_response_len=None, seed=1234, extra_args="",
+        fixed_response_len=False,
     )  # fmt: skip
     base.update(kw)
     return argparse.Namespace(**base)
@@ -170,3 +171,18 @@ def test_fixture_defaults_are_unchanged(monkeypatch):
     assert (seen["rollout_batch_size"], seen["n_samples_per_prompt"]) == (8, 8)
     assert seen["rollout_max_response_len"] == 3072 and seen["rollout_max_concurrency"] == 64
     assert seen["reward_model"] == "deterministic_random"
+
+
+def test_fixed_length_flag_names_the_generate_function():
+    from rl_engine.integrations.orchestrators.miles.kimi_k31_megatron import fixed_length
+
+    assert arm.fixed_length_args(False) == ""
+    assert shlex.split(arm.fixed_length_args(True)) == [
+        "--custom-generate-function-path", fixed_length.PATH,
+    ]  # fmt: skip
+
+
+def test_full_checkpoint_cell_takes_the_fixed_response_length(monkeypatch):
+    _fake_recipe(monkeypatch)
+    args = arm._full_checkpoint_args(_ns(fixed_response_len=True), 896)
+    assert arm.FIXED_LENGTH_GENERATE in shlex.split(args.extra_args)

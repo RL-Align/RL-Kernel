@@ -159,6 +159,7 @@ def test_rollout_tokens_count_flattened_groups(perf_dir):
     (row,) = _records(perf_dir)
     assert row["kind"] == "tokens" and row["rollout_id"] == 2
     assert (row["samples"], row["generated_tokens"], row["optimized_tokens"]) == (3, 15, 14)
+    assert len(row["response_lengths"]) == 3 and sum(row["response_lengths"]) == 15
     assert row["rollout_time"] == 1.5
 
 

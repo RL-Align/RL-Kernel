@@ -16,7 +16,7 @@ appends JSON lines to ``<dir>/perf-<host>-p<pid>.jsonl``:
   rollout weight update, awaited by the driver), with its ``rollout_id`` (``None`` for the
   initial sync before step 0);
 * ``tokens``: per training rollout, from ``miles.ray.rollout.metrics.log_rollout_data``: the
-  number of samples, generated tokens (``response_length``) and optimised tokens
+  number of samples, each response's length, generated tokens (their sum) and optimised tokens
   (``effective_response_length``, the loss-mask sum).
 
 Everything is wall-clock and process-local; :mod:`tools.validation.kimi_k31_perf_steps` turns the
@@ -152,11 +152,13 @@ def wrap_update_weights(placement_module: Any) -> None:
     placement_module.update_weights = update_weights
 
 
-def _token_counts(samples: Any) -> dict[str, int]:
+def _token_counts(samples: Any) -> dict[str, Any]:
     flat = list(_flatten(samples))
+    lengths = [int(s.response_length) for s in flat]
     return {
         "samples": len(flat),
-        "generated_tokens": int(sum(int(s.response_length) for s in flat)),
+        "response_lengths": lengths,
+        "generated_tokens": sum(lengths),
         "optimized_tokens": int(sum(int(s.effective_response_length) for s in flat)),
     }
 

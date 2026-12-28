@@ -26,7 +26,9 @@ in both arms and recorded in ``launch.json``:
   advantage; Miles' own K3.1 4-layer CI makes the same substitution);
 * small batch (``--rollout-batch-size`` prompts x ``--n-samples``) and ``--num-rollout`` steps;
 * ``--sglang-disable-radix-cache`` (the strict SGLang KDA seam does not write radix snapshots);
-* fixed ``--seed`` / ``--rollout-seed``; no checkpoint saving.
+* fixed ``--seed`` / ``--rollout-seed``; no checkpoint saving;
+* with ``--fixed-response-len`` (timing runs, same in every arm): every response has exactly
+  ``--max-response-len`` tokens (``ignore_eos``), so the arms do equal work.
 
 The arm is chosen *only* by the environment the caller exports (``RL_KERNEL_KIMI_K31_STRICT=1``
 for strict); ``RL_KERNEL_KIMI_K31_PERF_DIR`` turns the row-55 probe on in both arms.
@@ -50,6 +52,10 @@ from typing import Any
 
 LAYERS = (4, 13, 93)
 FULL_LAYERS = 93  # the released checkpoint: row 53's full-model cell
+# rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.fixed_length.PATH (a test compares)
+FIXED_LENGTH_GENERATE = (
+    "rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.fixed_length.generate"
+)
 DROPPED_FROM_RECIPE = (
     "--use-rollout-logprobs",
     "--ci-test",
@@ -67,8 +73,8 @@ def drop_flags(train_args: str, flags: tuple[str, ...] = DROPPED_FROM_RECIPE) ->
 
 
 # --loss policy: the recipe's score-centering switches -> Miles' GRPO policy loss (row 54's
-# ``--loss policy``). Its logprob goes through ``math_utils.compute_log_probs`` (item 39's ``logp``
-# seam); score-centering's ``selected_log_probs_and_entropy`` is not bound by item 39.
+# ``--loss policy``). Its logprob goes through ``math_utils.compute_log_probs``; the recipe's goes
+# through score centering's ``selected_log_probs_and_entropy``. Item 39 binds both to ``logp``.
 LOSS_SWAP = {"--loss-type": "policy_loss"}
 LOSS_DROPPED = ("--rollout-top-logprobs-num", "--score-centering-is")
 
@@ -95,6 +101,10 @@ def swap_loss(train_args: str) -> str:
     if missing:
         raise ValueError(f"recipe has no {sorted(missing)}")
     return " ".join(shlex.quote(t) for t in out)
+
+
+def fixed_length_args(enabled: bool) -> str:
+    return f"--custom-generate-function-path {FIXED_LENGTH_GENERATE} " if enabled else ""
 
 
 def _plain(value: Any) -> Any:
@@ -140,6 +150,11 @@ def main() -> None:
     p.add_argument("--rollout-batch-size", type=int, default=None, help="fixture 8; full: recipe")
     p.add_argument("--n-samples", type=int, default=None, help="fixture 8; full: recipe")
     p.add_argument("--max-response-len", type=int, default=None, help="3072 (recipe)")
+    p.add_argument(
+        "--fixed-response-len",
+        action="store_true",
+        help="ignore EOS: every response has exactly --max-response-len tokens",
+    )
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument(
         "--extra-args",
@@ -231,6 +246,7 @@ def _extra(a: argparse.Namespace, experts: int) -> str:
         f"--seed {a.seed} --rollout-seed {a.seed} --sglang-disable-radix-cache "
         "--use-miles-router "
         f"{'--num-experts ' + str(experts) + ' ' if experts != 896 else ''}"
+        f"{fixed_length_args(a.fixed_response_len)}"
         f"{a.extra_args}"
     )
 
@@ -323,6 +339,7 @@ def _write_launch(a: argparse.Namespace, args: Any, captured: dict[str, Any]) ->
         "hardware": a.hardware,
         "arm_extra_args": a.extra_args,
         "layout_deviation": _layout_deviation(a, args),
+        "fixed_response_len": args.rollout_max_response_len if a.fixed_response_len else None,
         "script_args": {f.name: _plain(getattr(args, f.name)) for f in dataclasses.fields(args)},
         "derived": {
             "tensor_parallel_size": args.tensor_parallel_size,

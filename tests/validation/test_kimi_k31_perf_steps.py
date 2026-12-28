@@ -157,3 +157,29 @@ def test_host_peak_is_node_wide_and_ignores_the_cgroup_counter():
     rows, _ = steps.build_rows(_probe(), mem, "r", 3)
     # step 0 window is [t1 of the initial sync, 7.0 + 0.5]; host_used grows with t
     assert all(r["peak_host_bytes_by_node"][0] < 200 * GIB for r in rows)
+
+
+def test_response_lengths_and_hbm_by_role_follow_the_peak_sample():
+    probe = _probe()
+    for row in probe:
+        if row["kind"] == "tokens":
+            row["response_lengths"] = [90, 110, 100, 100]
+    mem = _mem()
+    for sample in mem["a"]:
+        used = sample["gpu_used_bytes"]
+        # GPU 0 grows by 1 GiB per second and passes GPU 1 (60 GiB) after t = 10
+        sample["gpu_processes"] = [
+            [[10, 30 * GIB], [77, used[0] - 31 * GIB]],
+            [[11, 20 * GIB], [78, 30 * GIB], [5, 2 * GIB]],
+        ]
+    titles = {("a", 77): "sglang::scheduler_TP0", ("a", 78): "sglang::scheduler_TP1"}
+    rows, _ = steps.build_rows(probe, mem, "r", 3, titles=titles)
+    assert (rows[0]["response_length_min"], rows[0]["response_length_max"]) == (90, 110)
+    first, last = rows[0]["hbm_by_role"]["rollout"], rows[2]["hbm_by_role"]["step"]
+    assert first == {
+        "used": 60 * GIB, "trainer": 20 * GIB, "sglang": 30 * GIB, "other": 2 * GIB,
+        "unattributed": 8 * GIB,
+    }  # fmt: skip
+    assert last["trainer"] == 30 * GIB and last["other"] == 0 and last["unattributed"] == GIB
+    assert last["used"] == max(rows[2]["peak_hbm_bytes_by_rank"])
+    assert "hbm_by_role" not in steps.build_rows(_probe(), _mem(), "r", 3)[0][0]
