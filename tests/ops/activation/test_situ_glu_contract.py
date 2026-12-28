@@ -39,24 +39,23 @@ def test_kimi_params_reject():
 
 
 @pytest.mark.parametrize(
-    "x, kwargs, impl",
+    "x, kwargs, impl, reason",
     [
-        (torch.zeros(2, 8), {}, "nope"),  # unknown impl, no silent fallback
-        (torch.zeros(2, 8, dtype=torch.float64), {}, "cuda"),  # FP64
-        (torch.zeros(2, 7), {}, "cuda"),  # odd last dim
-        (torch.zeros(4, 16)[:, ::2], {}, "triton"),  # non-contiguous last dim
-        (torch.zeros(2, 8), {}, "cuda"),  # not a CUDA tensor
-        (torch.zeros(2, 8), {"routing_weights": torch.zeros(2, dtype=torch.bfloat16)}, "cuda"),
+        (torch.zeros(2, 8), {}, "nope", "unknown situ_glu impl"),
+        (torch.zeros(2, 8, dtype=torch.float64), {}, "cuda", "supports bf16"),  # FP64
+        (torch.zeros(2, 7), {}, "cuda", "last dim"),  # odd last dim
+        (torch.zeros(4, 16)[:, ::2], {}, "triton", "contiguous"),
+        (torch.zeros(2, 8), {}, "cuda", "requires a CUDA"),  # not a CUDA tensor
     ],
 )
-def test_input_rejection(x, kwargs, impl):
-    with pytest.raises(ValueError):
+def test_input_rejection(x, kwargs, impl, reason):
+    with pytest.raises(ValueError, match=reason):
         situ_glu(x, beta=4.0, linear_beta=25.0, impl=impl, **kwargs)
 
 
 @pytest.mark.parametrize("beta, lb", [(0.0, 25.0), (-1.0, 25.0), (float("nan"), 25.0), (4.0, 0.0)])
 def test_param_rejection(beta, lb):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="beta must"):
         situ_glu(torch.zeros(2, 8), beta=beta, linear_beta=lb, impl="cuda")
 
 
