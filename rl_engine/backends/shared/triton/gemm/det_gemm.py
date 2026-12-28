@@ -12,6 +12,9 @@ does not match the scalar reference at every BF16 rounding boundary.
 
 Autotuning and split-K are intentionally disabled.  FP32-output calls preserve
 the earlier fixed-order, no-split-K contract and do not use BF16 tree nodes.
+Two FP32 paths are explicit choices of their callers: fixed 128-term chunks of K
+(``_triton_chunked_gemm_fp32``) and the canonical tree with FP32 nodes
+(``_triton_tree_gemm(..., output_dtype=torch.float32)``, CUDA only).
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from rl_engine.utils.logger import logger
 
 # Pinned. NOT autotuned (autotune picks per-shape configs -> breaks invariance).
 _BLOCK_M, _BLOCK_N, _BLOCK_K = 64, 64, 32
+_FP32_CHUNK_K = 128
 # Keep the intermediate tree workspace bounded.  A VLLM warmup can present a
 # very large flattened token dimension; allocating ``node_count * M * N`` in
 # one shot would otherwise create a multi-terabyte virtual tensor on ROCm.
@@ -282,7 +286,8 @@ def _device_tree_plan(k_size: int, device: torch.device) -> _DeviceTreePlan:
         # preceding level. Ragged midpoint trees (e.g. K=131) mix leaf and
         # internal children; keep the existing level-by-level GPU reduction.
         balanced_tree = len(host.leaf_nodes) == 1 << len(host.reduction_levels)
-        if _device_arch(device_index) == "gfx942" and balanced_tree:
+        # CUDA uses the pairs for one-row FP32 trees only.
+        if balanced_tree and (_device_arch(device_index) == "gfx942" or torch.version.hip is None):
 
             def build_fused_pairs(start_level: int):
                 result = []
@@ -375,6 +380,7 @@ if _TRITON_AVAILABLE:
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
         N_FASTEST: tl.constexpr,
+        LEAF_LOOP_BOUND: tl.constexpr = _BLOCK_K,
     ):
         if N_FASTEST:
             pid_n = tl.program_id(0)
@@ -398,7 +404,8 @@ if _TRITON_AVAILABLE:
         # Keep the leaf's ascending scalar FMA order identical to the native
         # gfx942 correctness kernel.  A tl.dot/MFMA leaf is topology-stable but
         # differs from the scalar reference at rare BF16 rounding boundaries.
-        for offset in tl.static_range(0, BLOCK_K):
+        # LEAF_LOOP_BOUND trims the masked tail when no leaf is BLOCK_K long.
+        for offset in tl.static_range(0, LEAF_LOOP_BOUND):
             k_offset = leaf_start + offset
             active = offset < leaf_length
             a = tl.load(
@@ -446,6 +453,7 @@ if _TRITON_AVAILABLE:
         BLOCK_K: tl.constexpr,
         N_FASTEST: tl.constexpr,
         WRITE_OUTPUT: tl.constexpr,
+        LEAF_LOOP_BOUND: tl.constexpr = _BLOCK_K,
     ):
         if N_FASTEST:
             pid_n = tl.program_id(0)
@@ -464,7 +472,7 @@ if _TRITON_AVAILABLE:
         upper_length = tl.load(upper_lengths_ptr + pair).to(tl.int64)
 
         lower_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for offset in tl.static_range(0, BLOCK_K):
+        for offset in tl.static_range(0, LEAF_LOOP_BOUND):
             k_offset = lower_start + offset
             active = offset < lower_length
             a = tl.load(
@@ -482,7 +490,7 @@ if _TRITON_AVAILABLE:
         lower = lower_acc.to(workspace_ptr.dtype.element_ty)
 
         upper_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for offset in tl.static_range(0, BLOCK_K):
+        for offset in tl.static_range(0, LEAF_LOOP_BOUND):
             k_offset = upper_start + offset
             active = offset < upper_length
             a = tl.load(
@@ -690,10 +698,43 @@ if _TRITON_AVAILABLE:
         )
 
     @triton.jit
+    def _canonical_key_order_kernel(
+        keys_ptr,
+        flags_ptr,
+        ROWS,
+        stride_row,
+        stride_col,
+        COLUMNS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Write one flag per block for strictly ordered keys without padding."""
+
+        rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        first = tl.load(keys_ptr + rows * stride_row, mask=rows < ROWS, other=-1)
+        greater = tl.full((BLOCK,), False, tl.int1)
+        equal = tl.full((BLOCK,), True, tl.int1)
+        for column in tl.static_range(COLUMNS):
+            current = tl.load(
+                keys_ptr + rows * stride_row + column * stride_col,
+                mask=rows < ROWS,
+                other=0,
+            )
+            previous = tl.load(
+                keys_ptr + (rows - 1) * stride_row + column * stride_col,
+                mask=(rows > 0) & (rows < ROWS),
+                other=0,
+            )
+            greater = greater | (equal & (current > previous))
+            equal = equal & (current == previous)
+        valid = (rows >= ROWS) | ((first >= 0) & ((rows == 0) | greater))
+        tl.store(flags_ptr + tl.program_id(0), tl.min(valid.to(tl.int32), axis=0))
+
+    @triton.jit
     def _det_gemm_fp32_kernel(
         a_ptr,
         b_ptr,
         c_ptr,
+        bias_ptr,
         M,
         N,
         K,
@@ -707,39 +748,215 @@ if _TRITON_AVAILABLE:
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
         PROMOTE_INPUTS: tl.constexpr,
+        HAS_BIAS: tl.constexpr = False,
+        CHUNK_K: tl.constexpr = 0,
+        EVEN_K: tl.constexpr = False,
+        EVEN_N: tl.constexpr = False,
     ):
         # One program = one output tile, walks the whole K in fixed order.
         # No split-K -> K-accumulation order independent of M -> batch-invariant.
+        # CHUNK_K > 0: one program = one tile of one fixed-width K chunk, summed as two
+        # halves; the output is [chunk, M, N]. HAS_BIAS adds a column bias before the store.
+        # EVEN_K / EVEN_N drop the load masks; the caller proves the tiles divide K / N.
         pid_m, pid_n = tl.program_id(0), tl.program_id(1)
         # int64 indices: in i32, offs_m * stride_am wraps once M * stride_am passes
         # 2**31 (e.g. the lm_head input gradient, stride 129280, at M > 16611).
         # Only addresses change, not the values or their order.
         offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
         offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
-        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+        chunk = tl.program_id(2) if CHUNK_K else 0
+        offs_k = (chunk * CHUNK_K + tl.arange(0, BLOCK_K)).to(tl.int64)
         a_ptrs = a_ptr + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
         b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for k in range(0, tl.cdiv(K, BLOCK_K)):
+        second_half = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k in range(0, tl.cdiv(CHUNK_K if CHUNK_K else K, BLOCK_K)):
             k_rem = K - k * BLOCK_K
-            a_mask = (offs_m[:, None] < M) & (offs_k[None, :] < k_rem)
+            a_mask = offs_m[:, None] < M
+            b_mask = tl.full((BLOCK_K, BLOCK_N), True, tl.int1)
+            if not EVEN_K:
+                a_mask = a_mask & (offs_k[None, :] < k_rem)
+                b_mask = b_mask & (offs_k[:, None] < k_rem)
+            if not EVEN_N:
+                b_mask = b_mask & (offs_n[None, :] < N)
             a = tl.load(a_ptrs, mask=a_mask, other=0.0)
-            b_mask = (offs_k[:, None] < k_rem) & (offs_n[None, :] < N)
             b = tl.load(b_ptrs, mask=b_mask, other=0.0)
             if PROMOTE_INPUTS:
                 a = a.to(tl.float32)
                 b = b.to(tl.float32)
-            acc += tl.dot(a, b, allow_tf32=False)
+            # Outside the branch, so that a chunk adds each tile's own sum to its half. Without
+            # chunks the compiler accumulates into ``acc`` directly.
+            dot = tl.dot(a, b, allow_tf32=False)
+            if CHUNK_K != 0 and k >= tl.cdiv(CHUNK_K, 2 * BLOCK_K):
+                second_half += dot
+            else:
+                acc += dot
             a_ptrs += BLOCK_K * stride_ak
             b_ptrs += BLOCK_K * stride_bk
+        if CHUNK_K:
+            acc += second_half
+        if HAS_BIAS:
+            bias = tl.load(bias_ptr + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
+            acc = acc + bias[None, :]
         c = acc.to(c_ptr.dtype.element_ty)
-        c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+        c_ptrs = (
+            c_ptr
+            + tl.cast(chunk, tl.int64) * M * N
+            + offs_m[:, None] * stride_cm
+            + offs_n[None, :] * stride_cn
+        )
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         tl.store(c_ptrs, c, mask=mask)
 
+    @triton.jit
+    def _det_gemm_fp32_chunk_merge_kernel(
+        partial_ptr,
+        output_ptr,
+        ELEMENTS,
+        CHUNKS: tl.constexpr,
+        PADDED_CHUNKS: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Sum [chunk, element] partials with a fixed padded reduction width."""
 
-def _triton_gemm_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        offsets = tl.program_id(0) * BLOCK_C + tl.arange(0, BLOCK_C)
+        chunks = tl.arange(0, PADDED_CHUNKS)
+        values = tl.load(
+            partial_ptr + chunks[:, None] * ELEMENTS + offsets[None, :],
+            mask=(chunks[:, None] < CHUNKS) & (offsets[None, :] < ELEMENTS),
+            other=0.0,
+        )
+        # Pinned padded width and launch configuration define this FP32 tree.
+        total = tl.sum(values, axis=0)
+        tl.store(output_ptr + offsets, total, mask=offsets < ELEMENTS)
+
+
+def _triton_keys_are_canonical(keys: torch.Tensor) -> bool:
+    """Check live key order and synchronize the block flags to a Python bool."""
+
+    if keys.shape[0] == 0:
+        return True
+    blocks = triton.cdiv(keys.shape[0], 256)
+    flags = torch.empty((blocks,), device=keys.device, dtype=torch.int32)
+    _canonical_key_order_kernel[(blocks,)](
+        keys,
+        flags,
+        keys.shape[0],
+        *keys.stride(),
+        COLUMNS=keys.shape[1],
+        BLOCK=256,
+        num_warps=4,
+    )
+    return bool(torch.all(flags))
+
+
+def _fp32_operand_pair(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Give the FP32 GEMM kernel one operand dtype: a mixed pair is promoted to FP32 first.
+
+    The kernel promotes its operands to FP32 and asks for an IEEE dot. On sm_100, Triton
+    3.7.1 lowers that dot to the TF32 tensor-core MMA (``tcgen05.mma kind::tf32``) when a
+    BF16 load feeds it. Two BF16 operands keep exact products there and only the additions
+    run in another order than under 3.8.0, but an FP32 operand is rounded to TF32. Two FP32
+    operands keep the FP32 FMA chain under both versions, so a mixed pair is promoted on the
+    host. BF16 to FP32 is exact, so the product is the one the kernel declares. A same-dtype
+    pair is passed through unchanged.
+    """
+
+    if a.dtype == b.dtype:
+        return a, b
+    return a.float(), b.float()
+
+
+def _triton_chunked_gemm_fp32(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    tile: tuple[int, int, int] = (_BLOCK_M, _BLOCK_N, 4),
+) -> torch.Tensor:
+    """Compute an FP32 matrix product with fixed 128-term K chunks.
+
+    Merge the partials in one grid. Split independent output rows when needed
+    to keep the partial-result workspace within its element budget.
+    """
+
+    a, b = _fp32_operand_pair(a, b)
+    m_size, k_size = a.shape
+    n_size = b.shape[1]
+    chunks = triton.cdiv(k_size, _FP32_CHUNK_K)
+    padded_chunks = triton.next_power_of_2(chunks)
+    merge_block_c = 64
+    if padded_chunks * merge_block_c > tl.TRITON_MAX_TENSOR_NUMEL:
+        max_k = (tl.TRITON_MAX_TENSOR_NUMEL // merge_block_c) * _FP32_CHUNK_K
+        raise ValueError(f"FP32 chunk GEMM supports K <= {max_k}; got K={k_size}")
+    rows_per_chunk = _MAX_TREE_WORKSPACE_ELEMENTS // (chunks * n_size)
+    if rows_per_chunk < 1:
+        raise RuntimeError("FP32 chunk GEMM exceeds the workspace budget for one row")
+    if m_size > rows_per_chunk:
+        return torch.cat(
+            [
+                _triton_chunked_gemm_fp32(
+                    a[start : start + rows_per_chunk],
+                    b,
+                    tile=tile,
+                )
+                for start in range(0, m_size, rows_per_chunk)
+            ],
+            dim=0,
+        )
+    partial = torch.empty((chunks, m_size, n_size), device=a.device, dtype=torch.float32)
+    output = torch.empty((m_size, n_size), device=a.device, dtype=torch.float32)
+    block_m, block_n, num_warps = tile
+    grid = (triton.cdiv(m_size, block_m), triton.cdiv(n_size, block_n), chunks)
+    _det_gemm_fp32_kernel[grid](
+        a,
+        b,
+        partial,
+        None,
+        m_size,
+        n_size,
+        k_size,
+        *a.stride(),
+        *b.stride(),
+        n_size,
+        1,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=_BLOCK_K,
+        PROMOTE_INPUTS=True,
+        HAS_BIAS=False,
+        CHUNK_K=_FP32_CHUNK_K,
+        enable_fp_fusion=False,
+        num_warps=num_warps,
+    )
+    _det_gemm_fp32_chunk_merge_kernel[(triton.cdiv(m_size * n_size, merge_block_c),)](
+        partial,
+        output,
+        m_size * n_size,
+        CHUNKS=chunks,
+        PADDED_CHUNKS=padded_chunks,
+        BLOCK_C=merge_block_c,
+        enable_fp_fusion=False,
+        num_warps=4,
+    )
+    return output
+
+
+def _triton_gemm_fp32(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    aligned_tiles: bool = False,
+) -> torch.Tensor:
+    """Full-K FP32 GEMM with an optional column bias.
+
+    ``aligned_tiles`` allows the K / N load masks to be dropped where the tiles divide them.
+    """
+
+    a, b = _fp32_operand_pair(a, b)
     a, b = a.contiguous(), b.contiguous()
+    # The kernel reads the bias with a unit stride.
+    bias = bias.contiguous() if bias is not None else None
     M, K = a.shape
     _, N = b.shape
     c = torch.empty((M, N), device=a.device, dtype=torch.float32)
@@ -748,6 +965,7 @@ def _triton_gemm_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         a,
         b,
         c,
+        bias,
         M,
         N,
         K,
@@ -761,6 +979,9 @@ def _triton_gemm_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         BLOCK_N=_BLOCK_N,
         BLOCK_K=_BLOCK_K,
         PROMOTE_INPUTS=True,
+        HAS_BIAS=bias is not None,
+        EVEN_K=aligned_tiles and K % _BLOCK_K == 0,
+        EVEN_N=aligned_tiles and N % _BLOCK_N == 0,
     )
     return c
 
@@ -790,6 +1011,7 @@ def _triton_tree_gemm(
     inference_schedule: bool = False,
     fused: bool | None = None,
     fused_dot: bool | None = None,
+    output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
     if not _TRITON_AVAILABLE:
         raise RuntimeError("Triton is unavailable")
@@ -797,8 +1019,14 @@ def _triton_tree_gemm(
         raise ValueError("Triton deterministic GEMM expects two 2-D tensors")
     if a.size(1) != b.size(0):
         raise ValueError(f"Triton deterministic GEMM K mismatch: {a.size(1)} and {b.size(0)}")
-    if a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16:
-        raise TypeError("Triton tree GEMM requires BF16 inputs")
+    if output_dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError("Triton tree GEMM output must be BF16 or FP32")
+    # FP32 nodes: the same tree and operand order on FP32 inputs, without BF16 rounding.
+    fp32_tree = output_dtype == torch.float32
+    if a.dtype != output_dtype or b.dtype != output_dtype:
+        raise TypeError(f"Triton tree GEMM requires {'FP32' if fp32_tree else 'BF16'} inputs")
+    if fp32_tree and torch.version.hip is not None:
+        raise RuntimeError("FP32 tree GEMM is qualified on CUDA only")
     if not a.is_cuda or not b.is_cuda or a.device != b.device:
         raise RuntimeError("Triton tree GEMM inputs must share one CUDA/ROCm device")
 
@@ -810,7 +1038,13 @@ def _triton_tree_gemm(
     b = b.contiguous()
     m_size, k_size = a.shape
     n_size = b.size(1)
-    if fused is not False and not transpose_output and out is None and not preserve_a_strides:
+    if (
+        fused is not False
+        and not fp32_tree
+        and not transpose_output
+        and out is None
+        and not preserve_a_strides
+    ):
         from rl_engine.backends.shared.triton.gemm.det_gemm_fused import fused_tree_gemm
 
         fused_result = fused_tree_gemm(a, b, use_dot=fused_dot)
@@ -819,6 +1053,24 @@ def _triton_tree_gemm(
     plan = _device_tree_plan(k_size, a.device)
     workspace_elements = plan.host.node_count * m_size * n_size
     if workspace_elements > _MAX_TREE_WORKSPACE_ELEMENTS and out is None:
+        if fp32_tree and plan.host.node_count * n_size > _MAX_TREE_WORKSPACE_ELEMENTS:
+            # One row is already too large (a bias gradient has a single row): split the
+            # independent output columns instead; the K tree does not change.
+            columns_per_chunk = _MAX_TREE_WORKSPACE_ELEMENTS // plan.host.node_count
+            if columns_per_chunk < 1:
+                raise RuntimeError("FP32 tree plan exceeds the workspace budget for one element")
+            chunks = [
+                _triton_tree_gemm(
+                    a,
+                    b[:, start : start + columns_per_chunk],
+                    transpose_output=transpose_output,
+                    preserve_a_strides=preserve_a_strides,
+                    inference_schedule=inference_schedule,
+                    output_dtype=output_dtype,
+                )
+                for start in range(0, n_size, columns_per_chunk)
+            ]
+            return torch.cat(chunks, dim=0 if transpose_output else 1)
         rows_per_chunk = max(
             1,
             _MAX_TREE_WORKSPACE_ELEMENTS // (plan.host.node_count * n_size),
@@ -834,20 +1086,21 @@ def _triton_tree_gemm(
                 inference_schedule=inference_schedule,
                 fused=fused,
                 fused_dot=fused_dot,
+                output_dtype=output_dtype,
             )
             chunks.append(chunk)
         return torch.cat(chunks, dim=1 if transpose_output else 0)
     result_shape = (n_size, m_size) if transpose_output else (m_size, n_size)
     if out is None:
-        result = torch.empty(result_shape, dtype=torch.bfloat16, device=a.device)
+        result = torch.empty(result_shape, dtype=output_dtype, device=a.device)
     else:
         if tuple(out.shape) != result_shape:
             raise ValueError(
                 f"Triton tree GEMM output must have shape {result_shape}, "
                 f"got {tuple(out.shape)}"
             )
-        if out.dtype != torch.bfloat16:
-            raise TypeError(f"Triton tree GEMM output must be BF16, got {out.dtype}")
+        if out.dtype != output_dtype:
+            raise TypeError(f"Triton tree GEMM output must be {output_dtype}, got {out.dtype}")
         if out.device != a.device:
             raise RuntimeError(f"Triton tree GEMM output must be on {a.device}, got {out.device}")
         if not out.is_contiguous():
@@ -857,7 +1110,7 @@ def _triton_tree_gemm(
         result = out
     workspace = torch.empty(
         (plan.host.node_count, m_size, n_size),
-        dtype=torch.bfloat16,
+        dtype=output_dtype,
         device=a.device,
     )
     device_index = a.device.index if a.device.index is not None else torch.cuda.current_device()
@@ -871,6 +1124,8 @@ def _triton_tree_gemm(
         transpose_output=transpose_output,
         preserve_a_strides=preserve_a_strides,
     )
+    if fp32_tree and m_size == 1:  # a bias gradient: one output row
+        leaf_config = _TreeLeafConfig(1, 128, 4, True)
     if (
         _ROCM_TUNE_DECODE_LEAF
         and is_gfx942
@@ -886,13 +1141,21 @@ def _triton_tree_gemm(
         if leaf_config.n_fastest
         else (len(plan.host.leaf_nodes), tiles_m, tiles_n)
     )
-    direct_root_output = not transpose_output and is_gfx942
+    direct_root_output = not transpose_output and (is_gfx942 or fp32_tree)
     fuse_leaf_reduction = (
-        _ROCM_FUSE_LEAF_REDUCTION
-        and direct_root_output
-        and use_inference_schedule
-        and k_size >= 1536
+        direct_root_output
         and plan.rocm_leaf_reduction is not None
+        and (
+            m_size == 1
+            if fp32_tree
+            else _ROCM_FUSE_LEAF_REDUCTION and use_inference_schedule and k_size >= 1536
+        )
+    )
+    # FP32 leaves keep separate multiplies and adds, and skip the masked tail.
+    leaf_options = (
+        {"enable_fp_fusion": False, "LEAF_LOOP_BOUND": max(plan.host.leaf_lengths)}
+        if fp32_tree
+        else {}
     )
     if fuse_leaf_reduction:
         assert plan.rocm_leaf_reduction is not None
@@ -920,6 +1183,7 @@ def _triton_tree_gemm(
             N_FASTEST=leaf_config.n_fastest,
             WRITE_OUTPUT=len(plan.host.reduction_levels) == 1,
             num_warps=leaf_config.num_warps,
+            **leaf_options,
         )
     else:
         _det_gemm_kernel[leaf_grid](
@@ -941,6 +1205,7 @@ def _triton_tree_gemm(
             BLOCK_K=_BLOCK_K,
             N_FASTEST=leaf_config.n_fastest,
             num_warps=leaf_config.num_warps,
+            **leaf_options,
         )
     reduction_block = 256
     if fuse_leaf_reduction:
@@ -971,7 +1236,8 @@ def _triton_tree_gemm(
                 BLOCK=reduction_block,
             )
     elif (
-        direct_root_output
+        is_gfx942
+        and direct_root_output
         and use_inference_schedule
         and len(plan.host.leaf_nodes) == 1 << len(plan.host.reduction_levels)
     ):
@@ -1015,8 +1281,8 @@ def _triton_tree_gemm(
                 raise RuntimeError("the final deterministic GEMM tree level must contain one root")
             if write_final_output:
                 grid = (triton.cdiv(m_size * n_size, reduction_block),)
-                # direct_root_output is true only for gfx942; CUDA retains its
-                # established reduction and root-copy path.
+                # Only gfx942 and the FP32 tree write the root directly; BF16 on CUDA
+                # retains its established reduction and root-copy path.
                 _det_gemm_tree_reduce_to_output_rocm_kernel[grid](
                     workspace,
                     result,
