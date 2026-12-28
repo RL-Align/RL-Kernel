@@ -10,7 +10,6 @@ not qualification of the reference/interim bindings as final RFC kernels.
 
 from __future__ import annotations
 
-import sys
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from types import MethodType
@@ -21,6 +20,19 @@ from rl_engine.validation.models import h3_block
 
 MODEL_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
 PROVIDER_REVISION = "f53d552036a0d1bd5570782a39cd40cfabf112bc"
+
+
+BOUNDARIES = (
+    "proj_in",
+    "audio_proj_in",
+    "context_embedder",
+    "time_proj",
+    "time_embedder",
+    "token_refiner",
+    "norm_out",
+    "proj_out",
+    "audio_proj_out",
+)
 
 
 def validate_full_structure(model):
@@ -43,18 +55,7 @@ def validate_full_structure(model):
         if not params or any(id(p) in owned for p in params):
             raise ValueError(f"block {i} has missing or shared parameters")
         owned.update(id(p) for p in params)
-    required = (
-        "proj_in",
-        "audio_proj_in",
-        "context_embedder",
-        "time_proj",
-        "time_embedder",
-        "token_refiner",
-        "norm_out",
-        "proj_out",
-        "audio_proj_out",
-    )
-    if any(not hasattr(model, name) for name in required):
+    if any(not hasattr(model, name) for name in BOUNDARIES):
         raise ValueError("full-model boundary components are missing")
     refiners = model.token_refiner.refiner_blocks
     if len(refiners) != 2 or len({id(b) for b in refiners}) != 2:
@@ -64,7 +65,6 @@ def validate_full_structure(model):
         if not params or any(id(p) in owned for p in params):
             raise ValueError("refiner parameters are missing or shared")
         owned.update(id(p) for p in params)
-    return required
 
 
 class FullModelTrace:
@@ -113,21 +113,7 @@ class FullModelTrace:
             value.register_hook(record)
 
     def validate(self, *, backward=False):
-        required = (
-            [f"block.{i}" for i in range(50)]
-            + ["refiner.0", "refiner.1"]
-            + [
-                "proj_in",
-                "audio_proj_in",
-                "context_embedder",
-                "time_proj",
-                "token_refiner",
-                "time_embedder",
-                "norm_out",
-                "proj_out",
-                "audio_proj_out",
-            ]
-        )
+        required = [f"block.{i}" for i in range(50)] + ["refiner.0", "refiner.1"] + list(BOUNDARIES)
         missing = [name for name in required if not self.calls[name]]
         if backward:
             # ``time_proj`` has no parameters and its input carries no gradient: forward only.
@@ -272,26 +258,7 @@ def _flat_keys(x: torch.Tensor) -> torch.Tensor:
     return h3_block._row_keys(x)
 
 
-@contextmanager
-def _canonical_session(needed: bool):
-    """The canonical backward session the keyed rows need, unless the caller already opened one.
-
-    One session holds one forward and one backward of the keyed rows: a second forward of a
-    trainable ``proj_in`` / ``proj_out`` registers the same logical rows again (refused as
-    duplicate keys), and a forward after backward started is refused by the session. Run each
-    step in its own context. If the body raises, the error propagates as it is; the session is
-    validated only when the body completed.
-    """
-
-    from rl_engine.ops.autograd.canonical_backward import active_session, canonical_backward_session
-
-    if not needed or active_session() is not None:
-        yield
-        return
-    with canonical_backward_session() as session:
-        yield
-        if session.backward_started:
-            session.validate_complete()
+_canonical_session = h3_block.canonical_session  # the H3-Image step opens it from here
 
 
 @contextmanager
@@ -499,8 +466,7 @@ def full_model_execution(
     unknown = set(provider_nodes) - {n.name for n in h3_block.NODES}
     if unknown:
         raise ValueError(f"unknown block nodes: {sorted(unknown)}")
-    boundaries = validate_full_structure(model)
-    originals, handles = [], []
+    validate_full_structure(model)
     trace.candidate = candidate
     trace.provider_nodes = tuple(sorted(provider_nodes))
     if strict_boundaries and not candidate:
@@ -519,33 +485,16 @@ def full_model_execution(
         if hasattr(ops, "backends"):
             trace.actual_backends = require_candidate_cuda(ops)
         trace.ops = ops
-    # the block / refiner GEMM rows reduce weight gradients in a canonical session (as the keyed
-    # boundaries do); one session per context, so run each step in its own context
-    gemm_context = _canonical_session(True) if candidate and h3_block.binds_gemm_rows(ops) else None
-    boundary_context = (
-        _strict_boundaries(model, trace, ops, frozenset(native_boundaries))
-        if strict_boundaries
-        else None
-    )
-    pack_context = _packed_rows(model, trace) if candidate else None
-    exc_info: tuple = (None, None, None)
-    boundary_entered = False  # exit the boundary context only if its ``__enter__`` returned
-    gemm_entered = False
-    pack_entered = False
-    try:
-        if gemm_context is not None:
-            gemm_context.__enter__()
-            gemm_entered = True
-        if pack_context is not None:
-            pack_context.__enter__()
-            pack_entered = True
-        if boundary_context is not None:
-            boundary_context.__enter__()
-            boundary_entered = True
+    with ExitStack() as stack:  # closed in reverse order; each context sees the body's error
+        if candidate:
+            # the block / refiner GEMM rows reduce weight gradients in a canonical session (as the
+            # keyed boundaries do); one session per context, so run each step in its own context
+            stack.enter_context(h3_block.gemm_session(ops))
+            stack.enter_context(_packed_rows(model, trace))
+        if strict_boundaries:
+            stack.enter_context(_strict_boundaries(model, trace, ops, frozenset(native_boundaries)))
         for i, block in enumerate(model.transformer_blocks):
             if candidate:
-                original = block.forward
-                originals.append((block, original))
 
                 def forward(
                     self,
@@ -575,47 +524,18 @@ def full_model_execution(
                     )
                     return h3_block.run_graph("candidate", ctx, ops)[h3_block.OUTPUT]
 
+                stack.callback(setattr, block, "forward", block.forward)
                 block.forward = MethodType(forward, block)
-
-            def hook(module, args, output, name=f"block.{i}"):
-                trace.observe(name, output)
-
-            handles.append(block.register_forward_hook(hook))
-        for i, block in enumerate(model.token_refiner.refiner_blocks):
-
-            def hook(module, args, output, name=f"refiner.{i}"):
-                trace.observe(name, output)
-
-            handles.append(block.register_forward_hook(hook))
-        for name in boundaries:
+        observed = {f"block.{i}": b for i, b in enumerate(model.transformer_blocks)}
+        observed |= {f"refiner.{i}": b for i, b in enumerate(model.token_refiner.refiner_blocks)}
+        observed |= {name: getattr(model, name) for name in BOUNDARIES}
+        for name, module in observed.items():
 
             def hook(module, args, output, name=name):
                 trace.observe(name, output)
 
-            handles.append(getattr(model, name).register_forward_hook(hook))
+            stack.callback(module.register_forward_hook(hook).remove)
         yield trace
-    except BaseException:
-        # the boundary context must see the error: it skips its end-of-step checks then, so
-        # the caller gets this error and not a follow-on one
-        exc_info = sys.exc_info()
-        raise
-    finally:
-        for handle in handles:
-            handle.remove()
-        for block, original in originals:
-            block.forward = original
-        # nested, so an error raised while one context exits still closes the ones after it
-        # (the pack binding, then the GEMM session)
-        try:
-            if boundary_context is not None and boundary_entered:
-                boundary_context.__exit__(*exc_info)
-        finally:
-            try:
-                if pack_context is not None and pack_entered:
-                    pack_context.__exit__(*exc_info)
-            finally:
-                if gemm_context is not None and gemm_entered:
-                    gemm_context.__exit__(*exc_info)
 
 
 # --- Numerics shared with the generation runner --------------------------------------------------

@@ -269,23 +269,31 @@ def binds_gemm_rows(ops: Any) -> bool:
 
 
 @contextmanager
-def gemm_session(ops: Any):
-    """The canonical backward session the GEMM rows' weight gradients need.
+def canonical_session(needed: bool):
+    """The canonical backward session the keyed rows need, unless the caller already opened one.
 
-    Opened only when ``ops`` binds the rows and no session is active. One session holds one
-    forward and one backward (the rows refuse a logical row registered twice); it is validated
-    when the body completed and its backward started.
+    One session holds one forward and one backward of the keyed rows: a second forward of a
+    trainable weight registers the same logical rows again (refused as duplicate keys), and a
+    forward after backward started is refused by the session. Run each step in its own context.
+    If the body raises, the error propagates as it is; the session is validated only when the
+    body completed and its backward started.
     """
 
     from rl_engine.ops.autograd.canonical_backward import active_session, canonical_backward_session
 
-    if not binds_gemm_rows(ops) or active_session() is not None:
+    if not needed or active_session() is not None:
         yield
         return
     with canonical_backward_session() as session:
         yield
         if session.backward_started:
             session.validate_complete()
+
+
+def gemm_session(ops: Any):
+    """The canonical session for the GEMM rows' weight gradients, when ``ops`` binds the rows."""
+
+    return canonical_session(binds_gemm_rows(ops))
 
 
 def bindings(ops: Any, nodes=None) -> dict[str, Binding]:
