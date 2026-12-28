@@ -12,7 +12,8 @@ def pair():
         "schema": "kimi-k31.comparison-run.v1", "arm": "native", "run_id": "n",
         "state": "observed", "rlk_revision": "f" * 40,
         "match": {
-            "model_revision": MODEL_REV, "miles_revision": "921999cc037adad1eb8f7d10216e7aa8ae52e95b",
+            "model_revision": MODEL_REV,
+            "miles_revision": "921999cc037adad1eb8f7d10216e7aa8ae52e95b",
             "megatron_revision": "b" * 40, "sglang_revision": "c" * 40,
             "image_digest": "sha256:" + "d" * 64, "dataset_sha256": "e" * 64,
             "topology": {
@@ -132,16 +133,46 @@ def test_accept_pinned_recipe_revision():
     native["match"]["miles_revision"] = strict["match"]["miles_revision"] = revision
     assert compare(native, strict)["conditions_match"]
 
+
+@pytest.mark.parametrize(
+    "key,value", [("nodes", 4.0), ("gpus_per_node", 8.0), ("nodes", True)]
+)
+def test_topology_requires_integer_counts(key, value):
+    native, strict = pair()
+    native["match"]["topology"][key] = value
+    strict["match"]["topology"][key] = value
+    with pytest.raises(ValueError, match="four eight-GPU nodes"):
+        compare(native, strict)
+
+
+def test_inventory_order_is_not_semantically_significant():
+    native, strict = pair()
+    strict["match"]["topology"]["gpu_nodes"].reverse()
+    strict["match"]["topology"]["gpu_nodes"][0]["devices"].reverse()
+    assert compare(native, strict)["conditions_match"]
+
+
+def test_reject_blank_gpu_identifiers():
+    native, strict = pair()
+    strict["match"]["topology"]["gpu_nodes"][0]["devices"][0]["uuid"] = "  "
+    with pytest.raises(ValueError, match="GPU identity"):
+        compare(native, strict)
+
+
 def test_observe_separate_cuda_projection_paths():
     torch = pytest.importorskip("torch")
     if not torch.version.cuda or not torch.cuda.is_available():
         pytest.skip("requires NVIDIA CUDA")
-    from rl_engine.backends.shared.triton.logprob.linear_logp import triton_deterministic_linear_logp
+    from rl_engine.backends.shared.triton.logprob.linear_logp import (
+        triton_deterministic_linear_logp,
+    )
     from rl_engine.reference.logprob.linear_logp import NativeLinearLogpOp
 
     generator = torch.Generator(device="cuda").manual_seed(924)
     hidden = torch.randn(7, 128, device="cuda", dtype=torch.bfloat16, generator=generator)
-    weight = torch.randn(4096, 128, device="cuda", dtype=torch.bfloat16, generator=generator) / 128**0.5
+    weight = torch.randn(
+        4096, 128, device="cuda", dtype=torch.bfloat16, generator=generator
+    ) / 128**0.5
     ids = torch.arange(7, device="cuda")
     native_op = NativeLinearLogpOp()
     native = native_op(hidden.float(), weight.float(), ids)

@@ -20,11 +20,18 @@ MATCH_KEYS = (
 
 
 def validate_run(run, arm):
-    if not isinstance(run, dict) or run.get("schema") != "kimi-k31.comparison-run.v1" or run.get("arm") != arm:
+    if (
+        not isinstance(run, dict)
+        or run.get("schema") != "kimi-k31.comparison-run.v1"
+        or run.get("arm") != arm
+    ):
         raise ValueError(f"Expected {arm} comparison manifest")
     if not isinstance(run.get("run_id"), str) or not run["run_id"]:
         raise ValueError("Missing run identity")
-    if not isinstance(run.get("rlk_revision"), str) or not re.fullmatch(r"[0-9a-f]{40}", run["rlk_revision"]):
+    if (
+        not isinstance(run.get("rlk_revision"), str)
+        or not re.fullmatch(r"[0-9a-f]{40}", run["rlk_revision"])
+    ):
         raise ValueError("Missing RL-Kernel revision")
     if run.get("state") != "observed":
         raise ValueError("Use resolved observed run conditions, not requested plans")
@@ -39,7 +46,10 @@ def validate_run(run, arm):
             raise ValueError(f"Missing match field: {key}")
     if match["model_revision"] != MODEL_REV:
         raise ValueError("Wrong model revision")
-    if not isinstance(match["miles_revision"], str) or match["miles_revision"] not in MILES_REVISIONS:
+    if (
+        not isinstance(match["miles_revision"], str)
+        or match["miles_revision"] not in MILES_REVISIONS
+    ):
         raise ValueError("Wrong Miles baseline revision")
     for key in ("megatron_revision", "sglang_revision"):
         if not isinstance(match[key], str) or not re.fullmatch(r"[0-9a-f]{40}", match[key]):
@@ -52,7 +62,13 @@ def validate_run(run, arm):
         if not isinstance(match[key], dict) or not match[key]:
             raise ValueError(f"Missing resolved {key}")
     topology = match["topology"]
-    if (topology.get("gpu"), topology.get("nodes"), topology.get("gpus_per_node")) != ("H200", 4, 8):
+    if (
+        topology.get("gpu") != "H200"
+        or type(topology.get("nodes")) is not int
+        or type(topology.get("gpus_per_node")) is not int
+        or topology["nodes"] != 4
+        or topology["gpus_per_node"] != 8
+    ):
         raise ValueError("This recipe requires four eight-GPU nodes (H200 recipe layout)")
     actual = topology.get("gpu_actual")
     if actual not in ("H200", "B200"):
@@ -62,7 +78,11 @@ def validate_run(run, arm):
         raise ValueError("Require four observed node inventories")
     seen_nodes, seen_devices = set(), set()
     for node in inventory:
-        if not isinstance(node, dict) or not isinstance(node.get("node_id"), str) or not node["node_id"]:
+        if (
+            not isinstance(node, dict)
+            or not isinstance(node.get("node_id"), str)
+            or not node["node_id"].strip()
+        ):
             raise ValueError("Missing node identity")
         if node["node_id"] in seen_nodes:
             raise ValueError("Duplicate node identity")
@@ -71,9 +91,13 @@ def validate_run(run, arm):
         if not isinstance(devices, list) or len(devices) != 8:
             raise ValueError("Require eight observed devices per node")
         for device in devices:
-            if (not isinstance(device, dict) or not isinstance(device.get("uuid"), str)
-                    or not device["uuid"] or not isinstance(device.get("name"), str)
-                    or actual not in device["name"]):
+            if (
+                not isinstance(device, dict)
+                or not isinstance(device.get("uuid"), str)
+                or not device["uuid"].strip()
+                or not isinstance(device.get("name"), str)
+                or actual not in device["name"]
+            ):
                 raise ValueError("Missing or mismatched actual GPU identity")
             if device["uuid"] in seen_devices:
                 raise ValueError("Duplicate GPU identity")
@@ -99,7 +123,11 @@ def validate_run(run, arm):
             raise ValueError("Strict path not demonstrated")
         for key in ("train_backend_ids", "rollout_backend_ids"):
             ids = provenance.get(key)
-            if not isinstance(ids, list) or not ids or any(not isinstance(x, str) or not x for x in ids):
+            if (
+                not isinstance(ids, list)
+                or not ids
+                or any(not isinstance(x, str) or not x.strip() for x in ids)
+            ):
                 raise ValueError(f"Missing {key}")
         if provenance.get("independent_logp") is not True:
             raise ValueError("Independent trainer recomputation required")
@@ -108,15 +136,36 @@ def validate_run(run, arm):
     return match
 
 
+def _canonical_match(match):
+    """Orderless GPU inventory, preserving node-to-device associations."""
+    normalized = dict(match)
+    topology = dict(match["topology"])
+    topology["gpu_nodes"] = sorted(
+        [
+            {
+                "node_id": node["node_id"],
+                "devices": sorted(node["devices"], key=lambda device: device["uuid"]),
+            }
+            for node in topology["gpu_nodes"]
+        ],
+        key=lambda node: node["node_id"],
+    )
+    normalized["topology"] = topology
+    return normalized
+
+
 def compare(native, strict):
-    a = validate_run(native, "native")
-    b = validate_run(strict, "strict")
+    a = _canonical_match(validate_run(native, "native"))
+    b = _canonical_match(validate_run(strict, "strict"))
     if native["run_id"] == strict["run_id"]:
         raise ValueError("Two independent run IDs required")
     if native["rlk_revision"] != strict["rlk_revision"]:
         raise ValueError("RL-Kernel revisions differ")
-    different = sorted(k for k in set(a) | set(b)
-                       if json.dumps(a.get(k), sort_keys=True) != json.dumps(b.get(k), sort_keys=True))
+    different = sorted(
+        key for key in set(a) | set(b)
+        if json.dumps(a.get(key), sort_keys=True)
+        != json.dumps(b.get(key), sort_keys=True)
+    )
     if different:
         raise ValueError("Unmatched conditions: " + ", ".join(different))
     return {
@@ -133,7 +182,10 @@ def main():
     p.add_argument("--strict", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
-    report = compare(json.loads(args.native.read_text(encoding="utf-8")), json.loads(args.strict.read_text(encoding="utf-8")))
+    report = compare(
+        json.loads(args.native.read_text(encoding="utf-8")),
+        json.loads(args.strict.read_text(encoding="utf-8")),
+    )
     with args.out.open("x", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
         f.write("\n")

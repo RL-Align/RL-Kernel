@@ -10,12 +10,6 @@ Export separate JSON manifests from the resolved runtime configuration and raw l
 
 Pass means the reported conditions match, not zero mismatch or a speedup. Use task 54 for numerical/update evidence and task 55 for timing. Start with a short matched pilot, then 10/100 steps if both paths fit. The 32 H200 cell is the initial scope; additional layouts are separate comparison cells, not silently mixed.
 
-The [single-H100 probe](../../reports/kimi-k31-h100/comparison/h100.log)
-runs independent BF16 native and deterministic Triton selected-token
-projections at shape (7, 128, 4096). The manifest in the regression test
-is a schema fixture. The reported numerical difference comes from CUDA
-execution of both projections.
-
 ## Real hardware and baseline identity
 
 The `gpu` field is the **H200 recipe name**, not a hardware assertion. Record
@@ -33,3 +27,12 @@ different comparison cell rather than hiding a changed revision.
 
 The single-H100 projection probe is an independent numerical smoke test,
 not a Miles native-vs-strict performance or train/rollout parity result.
+
+GPU inventory ordering is not significant. Node IDs and device IDs must be
+stable and unique between the two runs; devices are compared within their
+node, independently of their order in a JSON list. The raw inventory used for
+comparison may be retained privately, or GPU UUIDs may be consistently
+pseudonymized **before** writing both manifests. A blanket replacement of all
+UUIDs with `<gpu-uuid>` (as the redacted #1111 public collection does) is
+**not sufficient** for matching 32 distinct devices. Publish only safe
+identifiers and the validation verdict.
