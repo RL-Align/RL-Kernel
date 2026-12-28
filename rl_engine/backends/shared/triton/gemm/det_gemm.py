@@ -729,7 +729,8 @@ if _TRITON_AVAILABLE:
             if PROMOTE_INPUTS:
                 a = a.to(tl.float32)
                 b = b.to(tl.float32)
-            acc += tl.dot(a, b, allow_tf32=False)
+            # Unlike allow_tf32=False, this also holds when TRITON_F32_DEFAULT is set.
+            acc += tl.dot(a, b, input_precision="ieee")
             a_ptrs += BLOCK_K * stride_ak
             b_ptrs += BLOCK_K * stride_bk
         c = acc.to(c_ptr.dtype.element_ty)
