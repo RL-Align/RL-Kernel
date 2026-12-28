@@ -33,7 +33,13 @@ def _collect_cleanup_errors(
         try:
             callback()
         except BaseException as exc:
-            errors.append(exc)
+            nested = getattr(exc, "_rlk_cleanup_errors", ())
+            if getattr(exc, "_rlk_cleanup_summary", False) and nested:
+                errors.extend(nested)
+            else:
+                errors.append(exc)
+                if nested:
+                    errors.extend(nested)
     return errors
 
 
@@ -43,11 +49,19 @@ def _attach_cleanup_errors(
     *,
     label: str,
 ) -> None:
-    errs = tuple(cleanup_errors)
+    try:
+        existing = tuple(getattr(target_exc, "_rlk_cleanup_errors", ()))
+    except BaseException:
+        existing = ()
+    seen_ids = {id(target_exc), *(id(err) for err in existing)}
+    errs: list[BaseException] = []
+    for err in cleanup_errors:
+        if id(err) not in seen_ids:
+            seen_ids.add(id(err))
+            errs.append(err)
     if not errs:
         return
     try:
-        existing = getattr(target_exc, "_rlk_cleanup_errors", ())
         target_exc._rlk_cleanup_errors = (*existing, *errs)  # type: ignore[attr-defined]
     except BaseException:
         pass
@@ -87,6 +101,7 @@ def run_best_effort_cleanup(
         raise errors[0]
     details = _format_cleanup_errors(errors)
     summary_exc = RuntimeError(f"{label} encountered {len(errors)} errors: {details}")
+    summary_exc._rlk_cleanup_summary = True  # type: ignore[attr-defined]
     _attach_cleanup_errors(summary_exc, errors, label=label)
     raise summary_exc from errors[0]
 
@@ -159,11 +174,24 @@ class BestEffortUndoStack:
         self._callbacks.append(lambda: func(*args, **kwargs))
         return func
 
-    def transfer_to(self, target: Any) -> None:
-        callbacks = self._callbacks
+    def transfer_to_registrar(self, register: Callable[[Callable[[], None]], Any]) -> None:
+        """Atomically hand off callbacks to ``register`` without clearing before success.
+
+        Shares the underlying callback list until ``register(transferred.close)``
+        returns. If ``register`` raises, ``self`` still owns the list and rolls
+        everything back in ``__exit__`` (draining the shared list in-place so a
+        hostile registrar that registered before raising becomes a no-op).
+        """
+
+        if not self._callbacks:
+            return
+        transferred = BestEffortUndoStack(label=self._label)
+        transferred._callbacks = self._callbacks
+        register(transferred.close)
         self._callbacks = []
-        for cb in callbacks:
-            target.callback(cb)
+
+    def transfer_to(self, target: Any) -> None:
+        self.transfer_to_registrar(target.callback)
 
     def pop_all(self) -> BestEffortUndoStack:
         transferred = BestEffortUndoStack(label=self._label)
@@ -172,16 +200,16 @@ class BestEffortUndoStack:
         return transferred
 
     def close(self) -> None:
-        callbacks = self._callbacks
-        self._callbacks = []
+        callbacks = list(self._callbacks)
+        self._callbacks.clear()
         run_best_effort_cleanup(callbacks, label=self._label)
 
     def __enter__(self) -> BestEffortUndoStack:
         return self
 
     def __exit__(self, _exc_type: Any, exc_val: Any, _exc_tb: Any) -> bool:
-        callbacks = self._callbacks
-        self._callbacks = []
+        callbacks = list(self._callbacks)
+        self._callbacks.clear()
         if not callbacks:
             return False
         if exc_val is None:

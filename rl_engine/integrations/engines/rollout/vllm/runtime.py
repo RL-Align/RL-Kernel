@@ -996,7 +996,11 @@ def _patch_strict_lm_head_linear(
     )
 
 
-def _patch_strict_rocm_rotary_embedding(rotary_cls: type[Any]) -> None:
+def _patch_strict_rocm_rotary_embedding(
+    rotary_cls: type[Any],
+    *,
+    undo: Any | None = None,
+) -> None:
     """Bind vLLM Qwen3 RotaryEmbedding to the shared ROCm RoPE kernel."""
 
     if torch.version.hip is None or _STRICT_ROCM_ROPE_PATCH_MARKER in vars(rotary_cls):
@@ -1099,7 +1103,10 @@ def _patch_strict_rocm_rotary_embedding(rotary_cls: type[Any]) -> None:
             marker=_STRICT_ROCM_ROPE_PATCH_MARKER,
             marker_value=original,
         )
-        tx.pop_all()
+        if undo is not None:
+            tx.transfer_to(undo)
+        else:
+            tx.pop_all()
 
 
 def _configure_strict_ffn_compilation(vllm_config: Any | None = None) -> None:
@@ -1300,8 +1307,6 @@ def _patch_qwen3_strict_model(
     assert rms_norm_cls is not None
     assert linear_method_cls is not None
     assert attention_cls is not None
-    if rotary_cls is not None:
-        _patch_strict_rocm_rotary_embedding(rotary_cls)
     if det_gemm is None:
         det_gemm = _strict_attention_projection_op()
     rocm_linear_all_reduce = None
@@ -1569,58 +1574,61 @@ def _patch_qwen3_strict_model(
                 canonical_tp == int(module.tp_size),
             )
 
-    if (
-        row_parallel_cls is not None
-        and _STRICT_ROW_PARALLEL_PATCH_MARKER not in vars(row_parallel_cls)
-    ):
-        row_parallel_forward = row_parallel_cls.forward
+    with BestEffortUndoStack(label="vLLM strict model rollback") as tx:
+        if rotary_cls is not None:
+            _patch_strict_rocm_rotary_embedding(rotary_cls, undo=tx)
 
-        def strict_row_parallel_forward(instance: Any, input_: torch.Tensor) -> Any:
-            collective = getattr(instance, _STRICT_O_PROJ_COLLECTIVE_MARKER, None)
-            if collective is None:
-                return row_parallel_forward(instance, input_)
+        if (
+            row_parallel_cls is not None
+            and _STRICT_ROW_PARALLEL_PATCH_MARKER not in vars(row_parallel_cls)
+        ):
+            row_parallel_forward = row_parallel_cls.forward
 
-            if instance.input_is_parallel:
-                input_parallel = input_
-            else:
-                from vllm.distributed import split_tensor_along_last_dim
+            def strict_row_parallel_forward(instance: Any, input_: torch.Tensor) -> Any:
+                collective = getattr(instance, _STRICT_O_PROJ_COLLECTIVE_MARKER, None)
+                if collective is None:
+                    return row_parallel_forward(instance, input_)
 
-                input_parallel = split_tensor_along_last_dim(
-                    input_, num_partitions=instance.tp_size
-                )[instance.tp_rank].contiguous()
-
-            assert instance.quant_method is not None
-            bias_ = None if (instance.tp_rank > 0 or instance.skip_bias_add) else instance.bias
-            output_parallel = instance.quant_method.apply(instance, input_parallel, bias_)
-
-            if instance.reduce_results and instance.tp_size > 1:
-                if bool(getattr(instance, _STRICT_O_PROJ_FUSED_ALL_REDUCE_MARKER, False)):
-                    output = output_parallel
-                elif rocm_reduce_from_slot is not None:
-                    output = rocm_reduce_from_slot(
-                        output_parallel,
-                        int(getattr(instance, _STRICT_O_PROJ_COMPILED_COLLECTIVE_SLOT)),
-                    )
-                elif bool(getattr(instance, _STRICT_DIRECT_STAGING_MARKER, False)):
-                    output = deterministic_all_reduce_staged(
-                        output_parallel,
-                        collective_handle=int(collective._handle),
-                    )
+                if instance.input_is_parallel:
+                    input_parallel = input_
                 else:
-                    deterministic_all_reduce_inplace(
-                        output_parallel,
-                        collective_handle=int(collective._handle),
-                    )
+                    from vllm.distributed import split_tensor_along_last_dim
+
+                    input_parallel = split_tensor_along_last_dim(
+                        input_, num_partitions=instance.tp_size
+                    )[instance.tp_rank].contiguous()
+
+                assert instance.quant_method is not None
+                bias_ = None if (instance.tp_rank > 0 or instance.skip_bias_add) else instance.bias
+                output_parallel = instance.quant_method.apply(instance, input_parallel, bias_)
+
+                if instance.reduce_results and instance.tp_size > 1:
+                    if bool(getattr(instance, _STRICT_O_PROJ_FUSED_ALL_REDUCE_MARKER, False)):
+                        output = output_parallel
+                    elif rocm_reduce_from_slot is not None:
+                        output = rocm_reduce_from_slot(
+                            output_parallel,
+                            int(getattr(instance, _STRICT_O_PROJ_COMPILED_COLLECTIVE_SLOT)),
+                        )
+                    elif bool(getattr(instance, _STRICT_DIRECT_STAGING_MARKER, False)):
+                        output = deterministic_all_reduce_staged(
+                            output_parallel,
+                            collective_handle=int(collective._handle),
+                        )
+                    else:
+                        deterministic_all_reduce_inplace(
+                            output_parallel,
+                            collective_handle=int(collective._handle),
+                        )
+                        output = output_parallel
+                else:
                     output = output_parallel
-            else:
-                output = output_parallel
 
-            if not instance.return_bias:
-                return output
-            output_bias = instance.bias if instance.skip_bias_add else None
-            return output, output_bias
+                if not instance.return_bias:
+                    return output
+                output_bias = instance.bias if instance.skip_bias_add else None
+                return output, output_bias
 
-        with BestEffortUndoStack(label="vLLM strict row-parallel rollback") as tx:
             patch_class_attr_transactional(
                 tx,
                 row_parallel_cls,
@@ -1629,16 +1637,14 @@ def _patch_qwen3_strict_model(
                 marker=_STRICT_ROW_PARALLEL_PATCH_MARKER,
                 marker_value=row_parallel_forward,
             )
-            tx.pop_all()
 
-    if _STRICT_RMS_NORM_INIT_MARKER not in vars(rms_norm_cls):
-        rms_norm_init = rms_norm_cls.__init__
+        if _STRICT_RMS_NORM_INIT_MARKER not in vars(rms_norm_cls):
+            rms_norm_init = rms_norm_cls.__init__
 
-        def rms_norm_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
-            rms_norm_init(instance, *args, **kwargs)
-            instance._forward_method = instance.forward_cuda
+            def rms_norm_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
+                rms_norm_init(instance, *args, **kwargs)
+                instance._forward_method = instance.forward_cuda
 
-        with BestEffortUndoStack(label="vLLM strict RMSNorm rollback") as tx:
             patch_class_attr_transactional(
                 tx, rms_norm_cls, "forward_cuda", strict_rms_norm_forward_cuda
             )
@@ -1650,20 +1656,18 @@ def _patch_qwen3_strict_model(
                 marker=_STRICT_RMS_NORM_INIT_MARKER,
                 marker_value=rms_norm_init,
             )
-            tx.pop_all()
 
-    if rotary_cls is not None and _STRICT_ROTARY_INIT_MARKER not in vars(rotary_cls):
-        rotary_init = rotary_cls.__init__
+        if rotary_cls is not None and _STRICT_ROTARY_INIT_MARKER not in vars(rotary_cls):
+            rotary_init = rotary_cls.__init__
 
-        def rotary_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
-            rotary_init(instance, *args, **kwargs)
-            instance._forward_method = instance.forward_cuda
-            cache = getattr(instance, "cos_sin_cache", None)
-            prepare = getattr(instance, "_rl_kernel_prepare_strict_rocm_tables", None)
-            if isinstance(cache, torch.Tensor) and cache.is_cuda and callable(prepare):
-                prepare(cache.device)
+            def rotary_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
+                rotary_init(instance, *args, **kwargs)
+                instance._forward_method = instance.forward_cuda
+                cache = getattr(instance, "cos_sin_cache", None)
+                prepare = getattr(instance, "_rl_kernel_prepare_strict_rocm_tables", None)
+                if isinstance(cache, torch.Tensor) and cache.is_cuda and callable(prepare):
+                    prepare(cache.device)
 
-        with BestEffortUndoStack(label="vLLM strict rotary rollback") as tx:
             patch_class_attr_transactional(
                 tx,
                 rotary_cls,
@@ -1672,69 +1676,71 @@ def _patch_qwen3_strict_model(
                 marker=_STRICT_ROTARY_INIT_MARKER,
                 marker_value=rotary_init,
             )
-            tx.pop_all()
 
-    if _STRICT_MODEL_PATCH_MARKER in vars(attention_cls):
-        return
+        if _STRICT_MODEL_PATCH_MARKER not in vars(attention_cls):
 
-    def strict_attention_forward(instance, positions, hidden_states):
-        from rl_engine.backends.rocm.rope.qk_norm_rope import strict_qk_norm_rope
+            def strict_attention_forward(instance, positions, hidden_states):
+                from rl_engine.backends.rocm.rope.qk_norm_rope import strict_qk_norm_rope
 
-        rotary = instance.rotary_emb
-        cosine = getattr(rotary, "_rl_kernel_rope_cos_fp32", None)
-        sine = getattr(rotary, "_rl_kernel_rope_sin_fp32", None)
-        if (
-            instance.head_dim != 128
-            or cosine is None
-            or sine is None
-            or instance.q_norm.variance_size_override is not None
-            or instance.k_norm.variance_size_override is not None
-            or not instance.q_norm.has_weight
-            or not instance.k_norm.has_weight
-        ):
-            return attention_forward(instance, positions, hidden_states)
-        qkv, _ = instance.qkv_proj(hidden_states)
-        q, k, v = qkv.split([instance.q_size, instance.kv_size, instance.kv_size], dim=-1)
-        query, key = strict_qk_norm_rope(
-            q.view(-1, instance.num_heads, instance.head_dim),
-            k.view(-1, instance.num_kv_heads, instance.head_dim),
-            instance.q_norm.weight,
-            instance.k_norm.weight,
-            positions,
-            cosine,
-            sine,
-            instance.q_norm.variance_epsilon,
-            instance.k_norm.variance_epsilon,
-        )
-        output, _ = instance.o_proj(instance.attn(query.reshape(q.shape), key.reshape(k.shape), v))
-        return output
+                rotary = instance.rotary_emb
+                cosine = getattr(rotary, "_rl_kernel_rope_cos_fp32", None)
+                sine = getattr(rotary, "_rl_kernel_rope_sin_fp32", None)
+                if (
+                    instance.head_dim != 128
+                    or cosine is None
+                    or sine is None
+                    or instance.q_norm.variance_size_override is not None
+                    or instance.k_norm.variance_size_override is not None
+                    or not instance.q_norm.has_weight
+                    or not instance.k_norm.has_weight
+                ):
+                    return attention_forward(instance, positions, hidden_states)
+                qkv, _ = instance.qkv_proj(hidden_states)
+                q, k, v = qkv.split(
+                    [instance.q_size, instance.kv_size, instance.kv_size], dim=-1
+                )
+                query, key = strict_qk_norm_rope(
+                    q.view(-1, instance.num_heads, instance.head_dim),
+                    k.view(-1, instance.num_kv_heads, instance.head_dim),
+                    instance.q_norm.weight,
+                    instance.k_norm.weight,
+                    positions,
+                    cosine,
+                    sine,
+                    instance.q_norm.variance_epsilon,
+                    instance.k_norm.variance_epsilon,
+                )
+                output, _ = instance.o_proj(
+                    instance.attn(query.reshape(q.shape), key.reshape(k.shape), v)
+                )
+                return output
 
-    def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
-        require_rocm_graph_runtime()
-        attention_init(instance, *args, **kwargs)
-        setattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, "qkv")
-        setattr(instance.o_proj, _STRICT_PROJECTION_MARKER, "o_proj")
-        if torch.version.hip is not None and production_classes:
-            bind_attention_rms_norm(instance, "q_norm")
-            bind_attention_rms_norm(instance, "k_norm")
-        bind_o_proj_collective(instance.o_proj)
+            def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
+                require_rocm_graph_runtime()
+                attention_init(instance, *args, **kwargs)
+                setattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, "qkv")
+                setattr(instance.o_proj, _STRICT_PROJECTION_MARKER, "o_proj")
+                if torch.version.hip is not None and production_classes:
+                    bind_attention_rms_norm(instance, "q_norm")
+                    bind_attention_rms_norm(instance, "k_norm")
+                bind_o_proj_collective(instance.o_proj)
 
-    with BestEffortUndoStack(label="vLLM strict attention model rollback") as tx:
-        patch_class_attr_transactional(
-            tx, linear_method_cls, "apply", deterministic_linear_apply
-        )
-        if torch.version.hip is not None and production_classes:
             patch_class_attr_transactional(
-                tx, attention_cls, "forward", strict_attention_forward
+                tx, linear_method_cls, "apply", deterministic_linear_apply
             )
-        patch_class_attr_transactional(
-            tx,
-            attention_cls,
-            "__init__",
-            attention_init_wrapped,
-            marker=_STRICT_MODEL_PATCH_MARKER,
-            marker_value=attention_init,
-        )
+            if torch.version.hip is not None and production_classes:
+                patch_class_attr_transactional(
+                    tx, attention_cls, "forward", strict_attention_forward
+                )
+            patch_class_attr_transactional(
+                tx,
+                attention_cls,
+                "__init__",
+                attention_init_wrapped,
+                marker=_STRICT_MODEL_PATCH_MARKER,
+                marker_value=attention_init,
+            )
+
         tx.pop_all()
 
 
@@ -2228,16 +2234,15 @@ def install_vllm_integration(
                     _patch_qwen_ffn(integration)
                     patch_qwen_moe_weight_loading()
                     patch_qwen_moe_ffn(integration)
-                set_active_integration("vllm", integration)
-                cleanup = undo.pop_all()
-                integration.register_uninstall(cleanup.close)
-                integration.register_uninstall(
+                undo.callback(
                     lambda: (
                         clear_active_integration("vllm")
                         if get_active_integration("vllm") is integration
                         else None
                     )
                 )
+                set_active_integration("vllm", integration)
+                undo.transfer_to_registrar(integration.register_uninstall)
             finally:
                 _install_undo.reset(token)
         return integration

@@ -4466,3 +4466,212 @@ def test_standalone_moe_patch_helpers_always_transactional_with_install_undo_non
     finally:
         restore_aa()
     assert StandaloneAscendAttn.__init__ is orig_aa_init
+
+
+def test_patch_qwen3_strict_model_single_outer_transaction_rolls_back_all_classes(monkeypatch):
+    for mutate_before_raise in (False, True):
+        state: dict[str, object] = {
+            "fail_cls": "StrictAttnAll",
+            "fail_attr": vllm_runtime._STRICT_MODEL_PATCH_MARKER,
+        }
+
+        class FaultMeta(type):
+            def __setattr__(cls, name: str, value: object) -> None:
+                if state["fail_cls"] == cls.__name__ and state["fail_attr"] == name:
+                    if mutate_before_raise:
+                        super().__setattr__(name, value)
+                    raise KeyboardInterrupt(f"interrupt on {cls.__name__}.{name}")
+                super().__setattr__(name, value)
+
+        class RowParallelAll(metaclass=FaultMeta):
+            def forward(self, input_):
+                return input_
+
+        class RmsNormAll(metaclass=FaultMeta):
+            def __init__(self) -> None:
+                pass
+
+            def forward_native(self, x, residual=None):
+                return x
+
+            def forward_cuda(self, x, residual=None):
+                return x
+
+        class RotaryAll(metaclass=FaultMeta):
+            def __init__(self) -> None:
+                pass
+
+            def forward_cuda(self, positions, query, key=None):
+                return query, key
+
+        class LinearMethodAll(metaclass=FaultMeta):
+            def apply(self, layer, x, bias=None):
+                return x
+
+        class StrictAttnAll(metaclass=FaultMeta):
+            def __init__(self) -> None:
+                pass
+
+            def forward(self, positions, hidden_states):
+                return hidden_states
+
+        all_classes = (RowParallelAll, RmsNormAll, RotaryAll, LinearMethodAll, StrictAttnAll)
+        snapshots = {cls.__name__: dict(vars(cls)) for cls in all_classes}
+
+        monkeypatch.setattr(torch.version, "hip", "6.2.0")
+        monkeypatch.setitem(
+            sys.modules,
+            "rl_engine.backends.rocm.rope.rope",
+            SimpleNamespace(RocmDeterministicRoPEOp=lambda: SimpleNamespace()),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "rl_engine.backends.rocm.gemm.det_gemm",
+            SimpleNamespace(
+                det_gemm_linear_all_reduce_inference=lambda *a, **kw: None,
+                register_det_gemm_all_reduce_staging=lambda *a, **kw: 0,
+                row_parallel_reduce_from_slot=lambda *a, **kw: None,
+            ),
+        )
+
+        # Interrupt on the final attention_cls marker write AFTER RowParallel,
+        # RMSNorm, Rotary (both ROCm forward_cuda and __init__), LinearMethod,
+        # and Attention.__init__ have already been written!
+        with pytest.raises(KeyboardInterrupt, match="StrictAttnAll"):
+            vllm_runtime._patch_qwen3_strict_model(
+                row_parallel_cls=RowParallelAll,
+                rms_norm_cls=RmsNormAll,
+                rotary_cls=RotaryAll,
+                linear_method_cls=LinearMethodAll,
+                attention_cls=StrictAttnAll,
+                det_gemm=lambda x, w: x,
+            )
+
+        # EVERY SINGLE CLASS must match its exact pre-install vars(cls)!
+        for cls in all_classes:
+            assert dict(vars(cls)) == snapshots[cls.__name__]
+
+        # Retry without fault: all 5 classes install cleanly and stay idempotent.
+        state["fail_cls"] = None
+        vllm_runtime._patch_qwen3_strict_model(
+            row_parallel_cls=RowParallelAll,
+            rms_norm_cls=RmsNormAll,
+            rotary_cls=RotaryAll,
+            linear_method_cls=LinearMethodAll,
+            attention_cls=StrictAttnAll,
+            det_gemm=lambda x, w: x,
+        )
+        assert vllm_runtime._STRICT_ROW_PARALLEL_PATCH_MARKER in vars(RowParallelAll)
+        assert vllm_runtime._STRICT_RMS_NORM_INIT_MARKER in vars(RmsNormAll)
+        assert vllm_runtime._STRICT_ROCM_ROPE_PATCH_MARKER in vars(RotaryAll)
+        assert vllm_runtime._STRICT_ROTARY_INIT_MARKER in vars(RotaryAll)
+        assert vllm_runtime._STRICT_MODEL_PATCH_MARKER in vars(StrictAttnAll)
+
+        patched_methods = (
+            RowParallelAll.forward,
+            RmsNormAll.__init__,
+            RmsNormAll.forward_cuda,
+            RotaryAll.__init__,
+            RotaryAll.forward_cuda,
+            LinearMethodAll.apply,
+            StrictAttnAll.__init__,
+        )
+        vllm_runtime._patch_qwen3_strict_model(
+            row_parallel_cls=RowParallelAll,
+            rms_norm_cls=RmsNormAll,
+            rotary_cls=RotaryAll,
+            linear_method_cls=LinearMethodAll,
+            attention_cls=StrictAttnAll,
+            det_gemm=lambda x, w: x,
+        )
+        assert (
+            RowParallelAll.forward,
+            RmsNormAll.__init__,
+            RmsNormAll.forward_cuda,
+            RotaryAll.__init__,
+            RotaryAll.forward_cuda,
+            LinearMethodAll.apply,
+            StrictAttnAll.__init__,
+        ) == patched_methods
+
+
+def test_transfer_to_keeps_local_rollback_active_when_outer_callback_fails():
+    from rl_engine.integrations.engines.rollout.vllm.adapter import BestEffortUndoStack
+
+    # (a) Inject RuntimeError and KeyboardInterrupt (both before and after
+    #     recording the callback) from outer.callback(...) during
+    #     patch_qwen_moe_weight_loading(_install_undo=outer) / _moe_patch_transaction.
+    for exc_factory, record_before_raise in (
+        (lambda: RuntimeError("outer callback rejected"), False),
+        (lambda: KeyboardInterrupt("outer callback interrupted"), False),
+        (lambda: KeyboardInterrupt("hostile outer recorded then interrupted"), True),
+    ):
+
+        class HandoffQM:
+            def process_weights_after_loading(self, layer):
+                return layer
+
+        snapshot = dict(vars(HandoffQM))
+        recorded_by_hostile: list[object] = []
+
+        class FailingOuter:
+            def callback(self, fn, *args, **kwargs):
+                if record_before_raise:
+                    recorded_by_hostile.append(lambda: fn(*args, **kwargs))
+                raise exc_factory()
+
+        outer_fail = FailingOuter()
+        tok = vllm_runtime._install_undo.set(outer_fail)
+        try:
+            with pytest.raises((RuntimeError, KeyboardInterrupt)):
+                vllm_moe.patch_qwen_moe_weight_loading(quant_method_classes=(HandoffQM,))
+        finally:
+            vllm_runtime._install_undo.reset(tok)
+
+        # Wrapper AND marker MUST be completely rolled back (exact pre-install vars)!
+        assert dict(vars(HandoffQM)) == snapshot
+
+        # Even if hostile outer recorded transferred.close before raising,
+        # running it later is a clean idempotent no-op.
+        for cb in recorded_by_hostile:
+            assert callable(cb)
+            cb()
+        assert dict(vars(HandoffQM)) == snapshot
+
+        # Retrying with a working outer stack MUST install cleanly (not skipped!)
+        # and uninstall cleanly on close.
+        with BestEffortUndoStack(label="working outer") as outer_ok:
+            tok2 = vllm_runtime._install_undo.set(outer_ok)
+            try:
+                installed = vllm_moe.patch_qwen_moe_weight_loading(
+                    quant_method_classes=(HandoffQM,)
+                )
+                assert len(installed) == 1
+                assert vllm_moe._MOE_PROCESS_WEIGHTS_PATCH_MARKER in vars(HandoffQM)
+            finally:
+                vllm_runtime._install_undo.reset(tok2)
+        assert dict(vars(HandoffQM)) == snapshot
+
+    # (b) Nested transferred.close() raising multiple errors (including
+    #     BaseException) flattens all cleanup errors cleanly without loss or dupes.
+    outer = BestEffortUndoStack(label="outer cleanup")
+    inner = BestEffortUndoStack(label="inner cleanup")
+
+    def outer_fail_cb() -> None:
+        raise KeyError("outer_err")
+
+    def inner_val_cb() -> None:
+        raise ValueError("inner_val")
+
+    def inner_ki_cb() -> None:
+        raise KeyboardInterrupt("inner_ki")
+
+    outer.callback(outer_fail_cb)
+    inner.callback(inner_val_cb)
+    inner.callback(inner_ki_cb)
+    inner.transfer_to(outer)
+
+    with pytest.raises(KeyboardInterrupt, match="inner_ki") as exc_info:
+        outer.close()
+    nested_errs = getattr(exc_info.value, "_rlk_cleanup_errors", ())
+    assert [type(e) for e in nested_errs] == [ValueError, KeyError]

@@ -1631,11 +1631,12 @@ def patch_qwen_moe_ffn(
                                 tok = vllm_runtime._install_undo.set(dyn_undo)
                                 try:
                                     patch_qwen_moe_weight_loading(quant_method_classes=(qm_cls,))
-                                    dyn_cleanup = dyn_undo.pop_all()
                                 finally:
                                     vllm_runtime._install_undo.reset(tok)
-                            if hasattr(integration, "register_uninstall"):
-                                integration.register_uninstall(dyn_cleanup.close)
+                                if hasattr(integration, "register_uninstall"):
+                                    dyn_undo.transfer_to_registrar(integration.register_uninstall)
+                                else:
+                                    dyn_undo.pop_all()
 
                 wrapped_init._rlk_moe_ffn_init = True  # type: ignore[attr-defined]
                 patch_class_attr_transactional(
