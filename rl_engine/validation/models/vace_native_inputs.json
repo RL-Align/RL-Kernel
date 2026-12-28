@@ -1,9 +1,19 @@
 {
- "cases": {},
+ "cases": {
+  "long-seed135301": {
+   "manifest_sha256": "1864ea54a9e74fd976032345ccc6effd2f6b98ccaf39b6163b64d834d5fbc6ef"
+  },
+  "noref-seed42": {
+   "manifest_sha256": "f7147b0f532603d0250e44dc90f9ecbc6dd130a6ed3660ba09116190261447f9"
+  },
+  "recipe-seed42": {
+   "manifest_sha256": "c103c79db3fb737c4f5ab2d0b092ea7723c06a98a99162d4cc278b8e3913a66a"
+  }
+ },
  "dataset": {
   "path": "issue-1353/row03-vace_native_reference",
   "repo_id": "barry0916/RL-Kernel-fixtures",
-  "revision": "not published"
+  "revision": "f2a2ac57e9f30d6a07dbc42f7fdca5661bf0379e"
  },
  "schema": "wan-vace-native-inputs.v1"
 }

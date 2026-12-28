@@ -59,6 +59,26 @@ next to a control: the engine's velocity for the timestep of another step. They 
   `repeats` in `report` has the difference of the two passes for each tensor.
 - **Output of `blocks.14`** — Stored before the hint is added.
 
+## Use the recorded set
+
+The set (20.5 GB) is in
+[`barry0916/RL-Kernel-fixtures`](https://huggingface.co/datasets/barry0916/RL-Kernel-fixtures) on
+Hugging Face. `rl_engine/validation/models/vace_native_inputs.json` pins its revision, its folder and
+the SHA-256 of each manifest, and the manifest has the SHA-256 of the other files.
+
+```bash
+hf download barry0916/RL-Kernel-fixtures --repo-type dataset --local-dir fixtures \
+  --revision f2a2ac57e9f30d6a07dbc42f7fdca5661bf0379e \
+  --include "issue-1353/row03-vace_native_reference/*"
+```
+
+```python
+from rl_engine.validation.models.vace_native_inputs import load_native_inputs
+
+case = load_native_inputs("fixtures/issue-1353/row03-vace_native_reference", "vace-noref")
+case.verify()  # reads every file of the case
+```
+
 ## Record again
 
 `RECIPE_PYTHON` and `ENGINE_PYTHON` are the environments of [row 03(a)](vace-native-pipelines.md),
