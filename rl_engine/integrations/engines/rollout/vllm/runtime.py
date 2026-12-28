@@ -795,9 +795,13 @@ def _patch_qwen_compute_logits(integration: VllmIntegration) -> None:
     classes = tuple(dict.fromkeys((Qwen3ForCausalLM, Qwen2ForCausalLM)))
     installed: list[str] = []
     for cls in classes:
-        if hasattr(cls, _PATCH_MARKER):
+        if _PATCH_MARKER in vars(cls):
             continue
         original = cls.compute_logits  # type: ignore[attr-defined]
+        if "compute_logits" not in vars(cls) and getattr(
+            original, "_rlk_qwen_compute_logits", False
+        ):
+            continue
 
         def wrapped(
             instance: Any,
@@ -863,6 +867,7 @@ def _patch_qwen_compute_logits(integration: VllmIntegration) -> None:
             )
             return logits
 
+        wrapped._rlk_qwen_compute_logits = True  # type: ignore[attr-defined]
         _patch_class_attr(cls, _PATCH_MARKER, original)
         _patch_class_attr(cls, "compute_logits", wrapped)
         installed.append(f"{cls.__module__}.{cls.__name__}.compute_logits")
@@ -882,7 +887,7 @@ def _patch_strict_lm_head_linear(
         from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
         linear_method_cls = UnquantizedEmbeddingMethod
-    if hasattr(linear_method_cls, _STRICT_LM_HEAD_LINEAR_PATCH_MARKER):
+    if _STRICT_LM_HEAD_LINEAR_PATCH_MARKER in vars(linear_method_cls):
         return
     previous_apply = linear_method_cls.apply
     if det_gemm is None:
@@ -894,7 +899,7 @@ def _patch_strict_lm_head_linear(
 
         prepare_weight = prepare_det_gemm_linear_weight
 
-    if not hasattr(linear_method_cls, _STRICT_LM_HEAD_PROCESS_PATCH_MARKER):
+    if _STRICT_LM_HEAD_PROCESS_PATCH_MARKER not in vars(linear_method_cls):
         previous_process_weights = linear_method_cls.process_weights_after_loading
 
         def process_weights_after_loading(
@@ -1138,7 +1143,7 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
     if integration.plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL:
         operator = VllmFFNOperator()
         integration.install_operator("ffn", operator)
-    if hasattr(Qwen2MLP, _PATCH_MARKER):
+    if _PATCH_MARKER in vars(Qwen2MLP):
         raise RuntimeError("vLLM Qwen2MLP is already RL-Kernel patched")
     original = Qwen2MLP.forward
 
@@ -1157,7 +1162,7 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
 
             register_observer = cuda_ffn.register_packed_inference_observer
 
-        if hasattr(Qwen2MLP, _STRICT_FFN_INIT_MARKER):
+        if _STRICT_FFN_INIT_MARKER in vars(Qwen2MLP):
             raise RuntimeError("vLLM Qwen2MLP init is already RL-Kernel patched")
         original_init = Qwen2MLP.__init__
         compiled_evidence_armed = False
@@ -1682,7 +1687,7 @@ def _patch_rocm_top_p_scan(integration: VllmIntegration) -> None:
 def _patch_sampler(integration: VllmIntegration, *, strict_linear_logp: bool) -> None:
     from vllm.v1.sample.sampler import Sampler
 
-    if hasattr(Sampler, _PATCH_MARKER):
+    if _PATCH_MARKER in vars(Sampler):
         raise RuntimeError("vLLM Sampler is already RL-Kernel patched")
     original = Sampler.forward
     if strict_linear_logp:

@@ -169,9 +169,9 @@ def bind_training(block):
 def install(cls, bind):
     """Bind only after child modules exist. Do not change the global RMSNorm class."""
     owned = "__init__" in vars(cls)
-    original = cls.__init__
-    if getattr(original, "_rlk_block_norm", False):
+    if getattr(vars(cls).get("__init__"), "_rlk_block_norm", False):
         raise RuntimeError("Ascend block norm already installed")
+    original = cls.__init__
 
     @wraps(original)
     def init(instance, *args, **kwargs):
@@ -182,7 +182,7 @@ def install(cls, bind):
     cls.__init__ = init
 
     def restore():
-        if cls.__init__ is init:
+        if vars(cls).get("__init__") is init:
             if owned:
                 cls.__init__ = original
             else:

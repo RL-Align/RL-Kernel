@@ -2624,3 +2624,530 @@ def test_outer_moe_block_weight_cache_invalidation_across_experts_errors_and_uni
     assert len(vllm_moe._MOE_EXPERTS_TO_OUTERS) == 0
     assert len(vllm_moe._MOE_EXPERTS_REFS) == 0
     assert not hasattr(FakeQuantMethod, vllm_moe._MOE_PROCESS_WEIGHTS_PATCH_MARKER)
+
+
+def test_process_weights_after_loading_failure_still_invalidates_outer_cache_and_registries(
+    monkeypatch,
+):
+    invalidate_qwen_moe_weight_cache(None)
+
+    class FailingQuantMethod:
+        def process_weights_after_loading(self, layer):
+            raise RuntimeError("boom inside native process_weights_after_loading")
+
+    class FakeExperts:
+        def __init__(self, w13: torch.Tensor, w2: torch.Tensor, quant_method: object) -> None:
+            self.w13_weight = torch.nn.Parameter(w13.clone(), requires_grad=False)
+            self.w2_weight = torch.nn.Parameter(w2.clone(), requires_grad=False)
+            self.quant_method = quant_method
+
+    class FakeOuterMoeBlock:
+        def __init__(self, canonical: SimpleNamespace, quant_method: object) -> None:
+            self.top_k = canonical.top_k
+            self.renormalize = canonical.renormalize
+            self.scoring_func = canonical.scoring_func
+            self.gate = SimpleNamespace(weight=canonical.gate.weight.clone())
+            self.experts = FakeExperts(
+                canonical.experts.w13_weight, canonical.experts.w2_weight, quant_method
+            )
+
+    canonical = _make_fused_moe_module(
+        num_experts=4,
+        top_k=2,
+        hidden_size=8,
+        intermediate_size=6,
+        with_shared_expert=False,
+        with_shared_gate=False,
+    )
+    orig_loader = FailingQuantMethod.process_weights_after_loading
+
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", lambda *_: None)
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_model_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_causal_lm_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_block_classes", lambda: ())
+    monkeypatch.setattr(
+        vllm_moe, "discover_qwen_moe_quant_method_classes", lambda: (FailingQuantMethod,)
+    )
+
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+    clear_active_integration("vllm")
+    integration = vllm_runtime.install_vllm_integration(plan)
+    try:
+        method = FailingQuantMethod()
+        outer_block = FakeOuterMoeBlock(canonical, method)
+
+        # Positional call raising RuntimeError must still evict outer cache & registries.
+        extract_qwen3_moe_weights(outer_block)
+        assert hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        assert len(vllm_moe._MOE_OUTER_REFS) == 1
+        assert len(vllm_moe._MOE_EXPERTS_TO_OUTERS) == 1
+
+        with pytest.raises(RuntimeError, match="boom inside native process_weights_after_loading"):
+            method.process_weights_after_loading(outer_block.experts)
+
+        assert not hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        assert len(vllm_moe._MOE_OUTER_REFS) == 0
+        assert len(vllm_moe._MOE_OUTER_TO_EXPERTS) == 0
+        assert len(vllm_moe._MOE_EXPERTS_TO_OUTERS) == 0
+        assert len(vllm_moe._MOE_EXPERTS_REFS) == 0
+
+        # Keyword layer= call raising RuntimeError must also evict outer cache & registries.
+        extract_qwen3_moe_weights(outer_block)
+        assert hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        with pytest.raises(RuntimeError, match="boom inside native process_weights_after_loading"):
+            method.process_weights_after_loading(layer=outer_block.experts)
+
+        assert not hasattr(outer_block, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+        assert len(vllm_moe._MOE_OUTER_REFS) == 0
+        assert len(vllm_moe._MOE_OUTER_TO_EXPERTS) == 0
+        assert len(vllm_moe._MOE_EXPERTS_TO_OUTERS) == 0
+        assert len(vllm_moe._MOE_EXPERTS_REFS) == 0
+    finally:
+        integration.uninstall()
+
+    assert FailingQuantMethod.process_weights_after_loading is orig_loader
+    assert vllm_moe._MOE_PROCESS_WEIGHTS_PATCH_MARKER not in vars(FailingQuantMethod)
+
+
+def test_outer_experts_object_swap_with_same_tensors_resyncs_and_evicts_cache():
+    invalidate_qwen_moe_weight_cache(None)
+
+    class FakeExperts:
+        def __init__(self, w13: torch.Tensor, w2: torch.Tensor) -> None:
+            self.w13_weight = w13
+            self.w2_weight = w2
+
+    class FakeOuterMoeBlock:
+        def __init__(self, canonical: SimpleNamespace, experts: FakeExperts) -> None:
+            self.top_k = canonical.top_k
+            self.renormalize = canonical.renormalize
+            self.scoring_func = canonical.scoring_func
+            self.gate = SimpleNamespace(weight=canonical.gate.weight.clone())
+            self.experts = experts
+
+    canonical = _make_fused_moe_module(
+        num_experts=4,
+        top_k=2,
+        hidden_size=8,
+        intermediate_size=6,
+        with_shared_expert=False,
+        with_shared_gate=False,
+    )
+    shared_w13 = canonical.experts.w13_weight.clone()
+    shared_w2 = canonical.experts.w2_weight.clone()
+
+    # Ordering (i): populate -> swap outer.experts (same tensors) -> lookup ->
+    # verify old_experts removed & new_experts registered -> invalidate(new_experts).
+    old_experts = FakeExperts(shared_w13, shared_w2)
+    new_experts = FakeExperts(shared_w13, shared_w2)
+    outer = FakeOuterMoeBlock(canonical, old_experts)
+
+    extract_qwen3_moe_weights(outer)
+    assert id(old_experts) in vllm_moe._MOE_EXPERTS_TO_OUTERS
+    assert id(old_experts) in vllm_moe._MOE_EXPERTS_REFS
+    assert vllm_moe._MOE_OUTER_TO_EXPERTS[id(outer)] == id(old_experts)
+
+    outer.experts = new_experts
+    extract_qwen3_moe_weights(outer)
+    assert id(old_experts) not in vllm_moe._MOE_EXPERTS_TO_OUTERS
+    assert id(old_experts) not in vllm_moe._MOE_EXPERTS_REFS
+    assert vllm_moe._MOE_OUTER_TO_EXPERTS[id(outer)] == id(new_experts)
+    assert id(outer) in vllm_moe._MOE_EXPERTS_TO_OUTERS[id(new_experts)]
+    assert id(new_experts) in vllm_moe._MOE_EXPERTS_REFS
+
+    invalidate_qwen_moe_weight_cache(new_experts)
+    assert not hasattr(outer, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+    assert len(vllm_moe._MOE_OUTER_REFS) == 0
+    assert len(vllm_moe._MOE_OUTER_TO_EXPERTS) == 0
+    assert len(vllm_moe._MOE_EXPERTS_TO_OUTERS) == 0
+    assert len(vllm_moe._MOE_EXPERTS_REFS) == 0
+
+    # Ordering (ii): populate -> swap outer.experts (same tensors) -> WITHOUT
+    # any intervening lookup call invalidate(new_experts) -> outer cache &
+    # old_experts registry entries MUST be immediately cleared!
+    old_experts_2 = FakeExperts(shared_w13, shared_w2)
+    new_experts_2 = FakeExperts(shared_w13, shared_w2)
+    outer_2 = FakeOuterMoeBlock(canonical, old_experts_2)
+
+    extract_qwen3_moe_weights(outer_2)
+    assert hasattr(outer_2, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+    assert id(old_experts_2) in vllm_moe._MOE_EXPERTS_TO_OUTERS
+
+    outer_2.experts = new_experts_2
+    invalidate_qwen_moe_weight_cache(new_experts_2)
+    assert not hasattr(outer_2, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+    assert id(old_experts_2) not in vllm_moe._MOE_EXPERTS_TO_OUTERS
+    assert id(old_experts_2) not in vllm_moe._MOE_EXPERTS_REFS
+    assert len(vllm_moe._MOE_OUTER_REFS) == 0
+    assert len(vllm_moe._MOE_OUTER_TO_EXPERTS) == 0
+    assert len(vllm_moe._MOE_EXPERTS_TO_OUTERS) == 0
+    assert len(vllm_moe._MOE_EXPERTS_REFS) == 0
+
+
+def test_vllm_integration_uninstall_best_effort_full_cleanup_on_callback_errors(monkeypatch):
+    invalidate_qwen_moe_weight_cache(None)
+
+    class HybridModel:
+        def __init__(self, *, hybrid: bool = True) -> None:
+            self.layers = [
+                SimpleNamespace(
+                    layer_type="linear_attention" if hybrid else "full_attention",
+                    linear_attn=SimpleNamespace() if hybrid else None,
+                    self_attn=None if hybrid else SimpleNamespace(),
+                )
+            ]
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    orig_init = HybridModel.__init__
+    orig_fwd = HybridModel.forward
+    canonical = _make_fused_moe_module(
+        num_experts=4,
+        top_k=2,
+        hidden_size=8,
+        intermediate_size=6,
+        with_shared_expert=False,
+        with_shared_gate=False,
+    )
+
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_model_classes", lambda: (HybridModel,))
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_causal_lm_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_block_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_attention_classes", lambda: ())
+
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="P/P")
+    clear_active_integration("vllm")
+
+    # Case 1: Single failing callback registered last (executes first in LIFO).
+    # Must re-raise that exact error AND still restore GDN guard, clear active
+    # integration, and clear MoE weight cache!
+    integration = vllm_runtime.install_vllm_integration(plan)
+    extract_qwen3_moe_weights(canonical)
+    assert hasattr(canonical, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+    assert vllm_runtime.get_active_integration("vllm") is integration
+
+    def boom_single() -> None:
+        raise ValueError("single uninstall failure")
+
+    integration.register_uninstall(boom_single)
+
+    with pytest.raises(ValueError, match="single uninstall failure"):
+        integration.uninstall()
+
+    assert HybridModel.__init__ is orig_init
+    assert HybridModel.forward is orig_fwd
+    assert vllm_moe._MOE_GDN_GUARD_INIT_MARKER not in vars(HybridModel)
+    assert vllm_moe._MOE_GDN_GUARD_FWD_MARKER not in vars(HybridModel)
+    assert vllm_runtime.get_active_integration("vllm") is None
+    assert not hasattr(canonical, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+    assert len(vllm_moe._MOE_OUTER_REFS) == 0
+    # Repeated uninstall() is a clean idempotent no-op.
+    integration.uninstall()
+
+    # Case 2: Multiple failing callbacks must still execute every callback and
+    # raise a RuntimeError summarizing all failures chained from the first.
+    integration_multi = vllm_runtime.install_vllm_integration(plan)
+    ran_cleanup = False
+
+    def ok_cleanup() -> None:
+        nonlocal ran_cleanup
+        ran_cleanup = True
+
+    def boom_second() -> None:
+        raise KeyError("second failure")
+
+    def boom_first() -> None:
+        raise ValueError("first failure")
+
+    integration_multi.register_uninstall(ok_cleanup)
+    integration_multi.register_uninstall(boom_second)
+    integration_multi.register_uninstall(boom_first)
+
+    with pytest.raises(RuntimeError, match="encountered 2 errors") as exc_info:
+        integration_multi.uninstall()
+
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert "first failure" in str(exc_info.value)
+    assert "second failure" in str(exc_info.value)
+    assert ran_cleanup is True
+    assert HybridModel.__init__ is orig_init
+    assert HybridModel.forward is orig_fwd
+    assert vllm_runtime.get_active_integration("vllm") is None
+    integration_multi.uninstall()
+
+
+def test_own_class_patching_hierarchy_gdn_guard_and_sibling_patches(monkeypatch):
+    from rl_engine.integrations.engines.rollout.vllm import (
+        ascend_attention,
+        ascend_block_norm,
+        ascend_qk,
+    )
+
+    call_log: list[str] = []
+
+    def _make_layers(hybrid: bool) -> list[SimpleNamespace]:
+        if hybrid:
+            return [
+                SimpleNamespace(
+                    layer_type="linear_attention",
+                    linear_attn=SimpleNamespace(),
+                    self_attn=None,
+                    input_layernorm=torch.nn.RMSNorm(8, eps=1e-6, dtype=torch.bfloat16),
+                    post_attention_layernorm=torch.nn.RMSNorm(8, eps=1e-6, dtype=torch.bfloat16),
+                ),
+            ]
+        return [
+            SimpleNamespace(
+                layer_type="full_attention",
+                linear_attn=None,
+                self_attn=SimpleNamespace(),
+                input_layernorm=torch.nn.RMSNorm(8, eps=1e-6, dtype=torch.bfloat16),
+                post_attention_layernorm=torch.nn.RMSNorm(8, eps=1e-6, dtype=torch.bfloat16),
+            ),
+        ]
+
+    class ParentModel:
+        def __init__(self, *, hybrid: bool = True) -> None:
+            call_log.append("Parent.__init__")
+            self.layers = _make_layers(hybrid)
+            self.norm = torch.nn.RMSNorm(8, eps=1e-6, dtype=torch.bfloat16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            call_log.append("Parent.forward")
+            return x + 1.0
+
+    class ChildNoSuper(ParentModel):
+        def __init__(self, *, hybrid: bool = True) -> None:
+            call_log.append("ChildNoSuper.__init__")
+            self.layers = _make_layers(hybrid)
+            self.norm = torch.nn.RMSNorm(8, eps=1e-6, dtype=torch.bfloat16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            call_log.append("ChildNoSuper.forward")
+            return x + 2.0
+
+    class ChildWithSuper(ParentModel):
+        def __init__(self, *, hybrid: bool = True, add_gdn_after_super: bool = False) -> None:
+            super().__init__(hybrid=hybrid and not add_gdn_after_super)
+            call_log.append("ChildWithSuper.__init__")
+            if add_gdn_after_super:
+                self.layers.append(_make_layers(True)[0])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            call_log.append("ChildWithSuper.forward")
+            return super().forward(x) + 3.0
+
+    class ChildInherited(ParentModel):
+        pass
+
+    orig_parent_init, orig_parent_fwd = ParentModel.__init__, ParentModel.forward
+    orig_nosuper_init, orig_nosuper_fwd = ChildNoSuper.__init__, ChildNoSuper.forward
+    orig_super_init, orig_super_fwd = ChildWithSuper.__init__, ChildWithSuper.forward
+    assert "__init__" not in vars(ChildInherited)
+    assert "forward" not in vars(ChildInherited)
+
+    # Pre-existing hybrid instances to verify forward() rejection independently.
+    pre_parent = ParentModel(hybrid=True)
+    pre_nosuper = ChildNoSuper(hybrid=True)
+    pre_super = ChildWithSuper(hybrid=True)
+    pre_inherited = ChildInherited(hybrid=True)
+
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(ascend_attention, "install_ascend_attention", lambda *_: lambda: None)
+    monkeypatch.setattr(ascend_qk, "install_ascend_qk", lambda *_: lambda: None)
+    monkeypatch.setattr(ascend_block_norm, "install_ascend_block_norm", lambda *_: lambda: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", lambda *_: None)
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_attention_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_block_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_causal_lm_classes", lambda: ())
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_quant_method_classes", lambda: ())
+    monkeypatch.setattr(
+        vllm_moe,
+        "discover_qwen_moe_model_classes",
+        lambda: (ParentModel, ChildNoSuper, ChildWithSuper, ChildInherited),
+    )
+
+    from rl_engine.integrations.common import ascend_block_norm as common_bn
+
+    monkeypatch.setattr(
+        common_bn,
+        "_op",
+        lambda: lambda x, w, *, eps: torch.nn.functional.rms_norm(
+            x.float(), (x.shape[-1],), w.float(), eps
+        ).to(x.dtype),
+    )
+
+    for plan_kwargs in (
+        {"attention": "P/P", "ffn": "P/P", "logp": "P/P"},
+        {"attention": "P/R", "ffn": "P/R", "logp": "P/P"},
+    ):
+        clear_active_integration("vllm")
+        integration = vllm_runtime.install_vllm_integration(
+            IntegrationPlan.from_case_ids(**plan_kwargs)
+        )
+        try:
+            # All 4 classes MUST reject hybrid GDN at construction and forward.
+            for cls in (ParentModel, ChildNoSuper, ChildWithSuper, ChildInherited):
+                with pytest.raises(RuntimeError, match="unbound linear_attention_layers"):
+                    cls(hybrid=True)
+            # ChildWithSuper adding GDN layer AFTER super().__init__() MUST also fail!
+            with pytest.raises(RuntimeError, match="unbound linear_attention_layers"):
+                ChildWithSuper(hybrid=True, add_gdn_after_super=True)
+            x = torch.zeros(2, 8, dtype=torch.bfloat16)
+            for inst in (pre_parent, pre_nosuper, pre_super, pre_inherited):
+                with pytest.raises(RuntimeError, match="unbound linear_attention_layers"):
+                    inst.forward(x)
+
+            # Non-GDN models execute cleanly with exact single execution (no double super()).
+            call_log.clear()
+            p_ok = ParentModel(hybrid=False)
+            assert torch.equal(p_ok.forward(x), x + 1.0)
+            assert call_log == ["Parent.__init__", "Parent.forward"]
+
+            call_log.clear()
+            ns_ok = ChildNoSuper(hybrid=False)
+            assert torch.equal(ns_ok.forward(x), x + 2.0)
+            assert call_log == ["ChildNoSuper.__init__", "ChildNoSuper.forward"]
+
+            call_log.clear()
+            ws_ok = ChildWithSuper(hybrid=False)
+            assert torch.equal(ws_ok.forward(x), x + 4.0)
+            assert call_log == [
+                "Parent.__init__",
+                "ChildWithSuper.__init__",
+                "ChildWithSuper.forward",
+                "Parent.forward",
+            ]
+
+            call_log.clear()
+            inh_ok = ChildInherited(hybrid=False)
+            assert torch.equal(inh_ok.forward(x), x + 1.0)
+            assert call_log == ["Parent.__init__", "Parent.forward"]
+        finally:
+            integration.uninstall()
+
+        # Verify completely clean restoration across all 4 classes.
+        assert ParentModel.__init__ is orig_parent_init
+        assert ParentModel.forward is orig_parent_fwd
+        assert ChildNoSuper.__init__ is orig_nosuper_init
+        assert ChildNoSuper.forward is orig_nosuper_fwd
+        assert ChildWithSuper.__init__ is orig_super_init
+        assert ChildWithSuper.forward is orig_super_fwd
+        assert "__init__" not in vars(ChildInherited)
+        assert "forward" not in vars(ChildInherited)
+        for cls in (ParentModel, ChildNoSuper, ChildWithSuper, ChildInherited):
+            assert vllm_moe._MOE_GDN_GUARD_INIT_MARKER not in vars(cls)
+            assert vllm_moe._MOE_GDN_GUARD_FWD_MARKER not in vars(cls)
+            assert vllm_moe._MOE_MODEL_FWD_PATCH_MARKER not in vars(cls)
+
+    # Sibling class-patching audit: verify subclass overriding method without super()
+    # is NOT bypassed in patch_qwen_moe_weight_loading, patch_qwen_moe_ffn,
+    # patch_qwen_moe_compute_logits, and install_qwen_moe_ascend_qk.
+    class BaseQM:
+        def process_weights_after_loading(self, layer):
+            layer.loaded_by = "base"
+
+    class SubQM(BaseQM):
+        def process_weights_after_loading(self, layer):
+            layer.loaded_by = "sub"
+
+    class BaseMoE:
+        def forward(self, hidden_states):
+            return hidden_states + 1.0
+
+    class SubMoE(BaseMoE):
+        def forward(self, hidden_states):
+            return hidden_states + 2.0
+
+    class SubMoEWithSuper(BaseMoE):
+        def forward(self, hidden_states):
+            return super().forward(hidden_states) + 3.0
+
+    orig_base_qm = BaseQM.process_weights_after_loading
+    orig_sub_qm = SubQM.process_weights_after_loading
+    orig_base_moe = BaseMoE.forward
+    orig_sub_moe = SubMoE.forward
+    orig_sub_super_moe = SubMoEWithSuper.forward
+
+    from contextlib import ExitStack
+
+    plan_p = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="P/P")
+    integ_sib = VllmIntegration(plan_p, rl_kernel_operators={})
+    with ExitStack() as undo:
+        tok = vllm_runtime._install_undo.set(undo)
+        try:
+            patched_qm = vllm_moe.patch_qwen_moe_weight_loading(
+                quant_method_classes=(BaseQM, SubQM)
+            )
+            assert len(patched_qm) == 2
+
+            # Verify SubQM's process_weights_after_loading also invalidates cache!
+            invalidate_qwen_moe_weight_cache(None)
+            c_mod = _make_fused_moe_module(
+                num_experts=4,
+                top_k=2,
+                hidden_size=8,
+                intermediate_size=6,
+                with_shared_expert=False,
+                with_shared_gate=False,
+            )
+            extract_qwen3_moe_weights(c_mod)
+            assert hasattr(c_mod, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+            SubQM().process_weights_after_loading(c_mod.experts)
+            assert c_mod.experts.loaded_by == "sub"
+            assert not hasattr(c_mod, vllm_moe._MOE_WEIGHT_CACHE_ATTR)
+
+            patched_moe = vllm_moe.patch_qwen_moe_ffn(
+                integ_sib, moe_classes=(BaseMoE, SubMoE, SubMoEWithSuper)
+            )
+            assert len(patched_moe) == 3
+            x_in = torch.zeros(2, 4, dtype=torch.bfloat16)
+            assert torch.equal(SubMoE().forward(x_in), x_in + 2.0)
+            assert integ_sib.readback()["operators"]["ffn"]["call_count"] == 1
+            # SubMoEWithSuper calls super().forward -> must count ONCE, not twice!
+            assert torch.equal(SubMoEWithSuper().forward(x_in), x_in + 4.0)
+            assert integ_sib.readback()["operators"]["ffn"]["call_count"] == 2
+
+            # Verify install_qwen_moe_ascend_qk handles Parent + Subclass without
+            # false "already installed" or silent bypass.
+            bound_qk: list[str] = []
+
+            class BaseAttn:
+                def __init__(self) -> None:
+                    self.tag = "base"
+
+            class SubAttnNoSuper(BaseAttn):
+                def __init__(self) -> None:
+                    self.tag = "sub"
+
+            class SubAttnInherited(BaseAttn):
+                pass
+
+            orig_base_attn = BaseAttn.__init__
+            orig_sub_attn = SubAttnNoSuper.__init__
+            restore_qk = vllm_moe.install_qwen_moe_ascend_qk(
+                integ_sib,
+                attention_classes=(BaseAttn, SubAttnNoSuper, SubAttnInherited),
+                bind_fn=lambda inst: bound_qk.append(inst.tag),
+            )
+            try:
+                BaseAttn()
+                SubAttnNoSuper()
+                SubAttnInherited()
+                assert bound_qk == ["base", "sub", "base"]
+            finally:
+                restore_qk()
+            assert BaseAttn.__init__ is orig_base_attn
+            assert SubAttnNoSuper.__init__ is orig_sub_attn
+            assert "__init__" not in vars(SubAttnInherited)
+        finally:
+            vllm_runtime._install_undo.reset(tok)
+
+    assert BaseQM.process_weights_after_loading is orig_base_qm
+    assert SubQM.process_weights_after_loading is orig_sub_qm
+    assert BaseMoE.forward is orig_base_moe
+    assert SubMoE.forward is orig_sub_moe
+    assert SubMoEWithSuper.forward is orig_sub_super_moe

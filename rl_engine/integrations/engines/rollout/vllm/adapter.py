@@ -35,8 +35,19 @@ class VllmIntegration(FrameworkOperatorIntegration):
     def uninstall(self) -> None:
         callbacks = self._uninstall_callbacks
         self._uninstall_callbacks = []
+        errors: list[Exception] = []
         for callback in reversed(callbacks):
-            callback()
+            try:
+                callback()
+            except Exception as exc:
+                errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if len(errors) > 1:
+            details = "; ".join(f"{type(err).__name__}: {err}" for err in errors)
+            raise RuntimeError(
+                f"vLLM integration uninstall encountered {len(errors)} errors: {details}"
+            ) from errors[0]
 
     def attention(self, native: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return self.execute("attention", native, *args, **kwargs)
