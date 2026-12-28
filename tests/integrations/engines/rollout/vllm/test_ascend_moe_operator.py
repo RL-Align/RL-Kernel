@@ -22,10 +22,14 @@ from rl_engine.integrations.engines.rollout.vllm import runtime as vllm_runtime
 from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
 from rl_engine.integrations.engines.rollout.vllm.moe import (
     ASCEND_MOE_BACKEND_ID,
+    STRICT_LM_HEAD_TIED_MARKER,
     STRICT_PROJECTION_MARKER,
     VllmAscendMoEOperator,
     assert_qwen_moe_rollout_hooks_active,
     extract_qwen3_moe_weights,
+    install_qwen_moe_ascend_attention,
+    install_qwen_moe_ascend_block_norm,
+    install_qwen_moe_ascend_qk,
     pairwise_combine_slots,
     patch_qwen_moe_attention_projections,
     patch_qwen_moe_compute_logits,
@@ -219,15 +223,12 @@ def test_route_tokens_deterministic_breaks_ties_by_lower_expert_id():
     )
     assert underflow_indices.tolist() == [[0, 2]]
 
-    # Sigmoid underflow boundary: [-1000, -1001] with top_k=1, renormalize=True
-    # must select expert 0 with weight 1.0 (not 0/0 NaN).
+    # Sigmoid scoring is outside the Task 31 softmax contract and must fail closed.
     sig_logits = torch.tensor([[-1000.0, -1001.0]], dtype=torch.float32)
-    sig_weights, sig_indices = route_tokens_deterministic(
-        sig_logits, top_k=1, renormalize=True, scoring_func="sigmoid"
-    )
-    assert sig_indices.tolist() == [[0]]
-    assert torch.isfinite(sig_weights).all()
-    assert torch.allclose(sig_weights, torch.tensor([[1.0]], dtype=torch.float32))
+    with pytest.raises(RuntimeError, match="moe.softmax_fixed_tree.v1"):
+        route_tokens_deterministic(
+            sig_logits, top_k=1, renormalize=True, scoring_func="sigmoid"
+        )
 
 
 def test_fixed_pairwise_router_sum_and_batch_invariance():
@@ -240,13 +241,13 @@ def test_fixed_pairwise_router_sum_and_batch_invariance():
 
     gen = torch.Generator().manual_seed(99)
     logits = torch.randn(7, 9, generator=gen, dtype=torch.float32)
-    for scoring in ("softmax", "sigmoid"):
+    for renorm in (True, False):
         batch_w, batch_idx = route_tokens_deterministic(
-            logits, top_k=3, renormalize=True, scoring_func=scoring
+            logits, top_k=3, renormalize=renorm, scoring_func="softmax"
         )
         for row in range(logits.size(0)):
             single_w, single_idx = route_tokens_deterministic(
-                logits[row : row + 1], top_k=3, renormalize=True, scoring_func=scoring
+                logits[row : row + 1], top_k=3, renormalize=renorm, scoring_func="softmax"
             )
             assert torch.equal(batch_idx[row : row + 1], single_idx)
             assert torch.equal(
@@ -433,16 +434,78 @@ def test_moe_backend_bypass_reports_delegated_router_provenance(monkeypatch):
 def test_route_tokens_deterministic_matches_independent_cpu_oracle():
     gen = torch.Generator().manual_seed(2026)
     logits = torch.randn(6, 8, generator=gen, dtype=torch.float32)
-    for scoring in ("softmax", "sigmoid"):
+    for renorm in (True, False):
+        w_got, idx_got = route_tokens_deterministic(
+            logits, top_k=3, renormalize=renorm, scoring_func="softmax"
+        )
+        w_ref, idx_ref = _independent_cpu_route_reference(
+            logits, top_k=3, renormalize=renorm, scoring_func="softmax"
+        )
+        assert torch.equal(idx_got, idx_ref)
+        assert torch.allclose(w_got, w_ref, atol=1e-6, rtol=1e-6)
+
+
+def test_route_and_combine_zero_bit_parity_with_task31_fixed_tree_references():
+    from rl_engine.contracts.operators.moe_numerical import (
+        MoECombineInputs,
+        MoENumericalContract,
+    )
+    from rl_engine.reference.moe_numerical.combine import combine_fixed_tree
+    from rl_engine.reference.moe_numerical.routing import route_fixed_tree
+
+    gen = torch.Generator().manual_seed(202612)
+    for num_experts, top_k in ((4, 2), (7, 3), (8, 4), (9, 5)):
+        logits = torch.randn(5, num_experts, generator=gen, dtype=torch.bfloat16)
         for renorm in (True, False):
-            w_got, idx_got = route_tokens_deterministic(
-                logits, top_k=3, renormalize=renorm, scoring_func=scoring
+            contract = MoENumericalContract(
+                num_experts=num_experts,
+                top_k=top_k,
+                hidden_size=6,
+                input_dtype="bfloat16",
+                output_dtype="bfloat16",
+                normalize_selected_weights=renorm,
+                shared_expert_mode="separate",
             )
-            w_ref, idx_ref = _independent_cpu_route_reference(
-                logits, top_k=3, renormalize=renorm, scoring_func=scoring
+            ref_route = route_fixed_tree(contract, logits)
+            got_w, got_ids = route_tokens_deterministic(
+                logits, top_k=top_k, renormalize=renorm, scoring_func="softmax"
             )
-            assert torch.equal(idx_got, idx_ref)
-            assert torch.allclose(w_got, w_ref, atol=1e-6, rtol=1e-6)
+            assert torch.equal(got_ids, ref_route.expert_ids)
+            assert torch.equal(
+                got_w.view(torch.int32),
+                ref_route.weights.view(torch.int32),
+            )
+
+            # Build per-slot BF16 expert outputs and verify exact 0-bit combine parity.
+            num_tokens = logits.size(0)
+            slot_outputs = (torch.randn(num_tokens, top_k, 6, generator=gen) * 0.5).to(
+                dtype=torch.bfloat16
+            )
+            shared_out = (torch.randn(num_tokens, 6, generator=gen) * 0.25).to(
+                dtype=torch.bfloat16
+            )
+            token_indices = torch.arange(num_tokens, dtype=torch.int64).repeat_interleave(top_k)
+            slot_indices = torch.arange(top_k, dtype=torch.int64).repeat(num_tokens)
+            expert_indices = got_ids.reshape(-1)
+            combine_in = MoECombineInputs(
+                num_tokens=num_tokens,
+                expert_outputs=slot_outputs.reshape(num_tokens * top_k, 6),
+                token_indices=token_indices,
+                slot_indices=slot_indices,
+                expert_indices=expert_indices,
+                routing_expert_ids=got_ids,
+                routing_weights=got_w,
+                mapping_run_id="run-parity",
+                shared_output=shared_out,
+            )
+            ref_out = combine_fixed_tree(
+                contract, combine_in, expected_mapping_run_id="run-parity"
+            )
+            got_combined = (
+                pairwise_combine_slots(slot_outputs.to(torch.float32) * got_w.unsqueeze(-1))
+                + shared_out.to(torch.float32)
+            ).to(dtype=torch.bfloat16)
+            assert torch.equal(got_combined.view(torch.int16), ref_out.view(torch.int16))
 
 
 @pytest.mark.skipif(
@@ -903,8 +966,25 @@ def test_install_vllm_integration_npu_wires_moe_hooks(monkeypatch):
     monkeypatch.setattr(vllm_runtime, "_patch_qwen_compute_logits", lambda *_: None)
     monkeypatch.setattr(
         vllm_runtime,
-        "patch_qwen_moe_attention_projections",
-        lambda: called.append("moe_attn"),
+        "install_qwen_moe_ascend_attention",
+        lambda integration: (called.append(("moe_attn", type(integration).__name__)), lambda: None)[
+            1
+        ],
+    )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "install_qwen_moe_ascend_qk",
+        lambda integration: (called.append(("moe_qk", type(integration).__name__)), lambda: None)[
+            1
+        ],
+    )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "install_qwen_moe_ascend_block_norm",
+        lambda integration: (
+            called.append(("moe_block_norm", type(integration).__name__)),
+            lambda: None,
+        )[1],
     )
     monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", lambda *_: None)
     monkeypatch.setattr(
@@ -923,8 +1003,457 @@ def test_install_vllm_integration_npu_wires_moe_hooks(monkeypatch):
     clear_active_integration("vllm")
     try:
         vllm_runtime.install_vllm_integration(plan)
-        assert "moe_attn" in called
+        assert ("moe_attn", "VllmIntegration") in called
+        assert ("moe_qk", "VllmIntegration") in called
+        assert ("moe_block_norm", "VllmIntegration") in called
         assert ("moe_ffn", "VllmIntegration") in called
         assert ("moe_logits", "VllmIntegration") in called
     finally:
         clear_active_integration("vllm")
+
+
+def test_install_qwen_moe_ascend_attention_qk_and_block_norm_instance_binding(monkeypatch):
+    class FakeLinearMethod:
+        pass
+
+    class FakeBackendImpl:
+        head_size = 128
+        kv_cache_dtype = torch.bfloat16
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=True),
+            parallel_config=SimpleNamespace(),
+            compilation_config=None,
+        )
+
+        def forward_impl(self, *args, **kwargs):
+            raise AssertionError("native attention forward_impl must not run")
+
+    class FakeProjection(torch.nn.Linear):
+        tp_size = 1
+        quant_method = FakeLinearMethod()
+
+    gemm_calls = []
+
+    class RecordingGemm:
+        def linear(self, x, w):
+            gemm_calls.append((tuple(x.shape), tuple(w.shape)))
+            return (x.float() @ w.float().t()).to(dtype=x.dtype)
+
+    attn_calls = []
+
+    class FakeAttnOp:
+        backend_id = "rlkernel.ascend.deterministic_attention"
+        provenance = {"runtime_platform": "npu", "fallback": False}
+
+        def __call__(self, impl, *args, **kwargs):
+            attn_calls.append(impl)
+            return args[0]
+
+    class FakeMoeAttention:
+        def __init__(self) -> None:
+            self.qkv_proj = FakeProjection(8, 24, bias=False, dtype=torch.bfloat16)
+            self.o_proj = FakeProjection(8, 8, bias=False, dtype=torch.bfloat16)
+            self.attn = SimpleNamespace(impl=FakeBackendImpl())
+            self.q_norm = SimpleNamespace(weight=torch.ones(128, dtype=torch.bfloat16))
+            self.k_norm = SimpleNamespace(weight=torch.ones(128, dtype=torch.bfloat16))
+            self.rotary_emb = SimpleNamespace()
+
+    class FakeMoeModel:
+        def __init__(self) -> None:
+            self.layers = [SimpleNamespace(input_layernorm=object(), post_attention_layernorm=None)]
+            self.norm = object()
+
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/P")
+    integration = VllmIntegration(plan, rl_kernel_operators={"attention": FakeAttnOp()})
+    qk_bound = []
+    block_bound = []
+
+    orig_attn_init = FakeMoeAttention.__init__
+    orig_model_init = FakeMoeModel.__init__
+
+    restore_attn = install_qwen_moe_ascend_attention(
+        integration,
+        attention_classes=(FakeMoeAttention,),
+        backend_cls=FakeBackendImpl,
+        linear_classes=(FakeLinearMethod,),
+        gemm=RecordingGemm(),
+    )
+    restore_qk = install_qwen_moe_ascend_qk(
+        integration,
+        attention_classes=(FakeMoeAttention,),
+        bind_fn=lambda inst: qk_bound.append(inst),
+    )
+    restore_block = install_qwen_moe_ascend_block_norm(
+        integration,
+        model_classes=(FakeMoeModel,),
+        bind_fn=lambda inst: block_bound.append(inst),
+    )
+
+    try:
+        layer = FakeMoeAttention()
+        assert layer.qkv_proj.skip_weight_nz_conversion is True
+        assert layer.o_proj.skip_weight_nz_conversion is True
+        assert getattr(layer.qkv_proj, STRICT_PROJECTION_MARKER) == "qkv"
+        assert getattr(layer.o_proj, STRICT_PROJECTION_MARKER) == "o_proj"
+        assert qk_bound == [layer]
+
+        x = torch.ones(2, 8, dtype=torch.bfloat16)
+        qkv, _ = layer.qkv_proj(x)
+        out, _ = layer.o_proj(qkv[:, :8])
+        assert qkv.shape == (2, 24)
+        assert out.shape == (2, 8)
+        assert gemm_calls == [((2, 8), (24, 8)), ((2, 8), (8, 8))]
+
+        attn_out = layer.attn.impl.forward_impl(x)
+        assert torch.equal(attn_out, x)
+        assert attn_calls == [layer.attn.impl]
+
+        model = FakeMoeModel()
+        assert block_bound == [model]
+
+        hooks = integration.readback()["installed_hooks"]["attention"]
+        assert "FakeMoeAttention.attn.impl.forward_impl" in hooks
+        assert "FakeMoeAttention.q_norm,k_norm,rotary_emb" in hooks
+        assert "FakeMoeModel.ascend_block_norm" in hooks
+    finally:
+        restore_block()
+        restore_qk()
+        restore_attn()
+
+    assert FakeMoeAttention.__init__ is orig_attn_init
+    assert FakeMoeModel.__init__ is orig_model_init
+    assert not hasattr(FakeMoeAttention, vllm_moe._MOE_ASCEND_ATTN_PATCH_MARKER)
+    assert not hasattr(FakeMoeAttention, vllm_moe._MOE_ASCEND_QK_PATCH_MARKER)
+
+
+def test_patch_qwen_moe_compute_logits_enforces_npu_logp_guards(monkeypatch):
+    class FakeMoeCausalLM:
+        def __init__(self, *, bypass: bool = False) -> None:
+            self.bypass = bypass
+            self.lm_head = SimpleNamespace(
+                weight=torch.ones(8, 4, dtype=torch.bfloat16),
+                bias=None,
+                tp_size=1,
+                shard_indices=SimpleNamespace(padded_org_vocab_start_index=0),
+                num_embeddings_padded=8,
+                org_vocab_size=6,
+                _rl_kernel_real_vocab_size=6,
+            )
+            self.model = SimpleNamespace(
+                embed_tokens=SimpleNamespace(weight=torch.ones(8, 4, dtype=torch.bfloat16))
+            )
+
+        def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            if not self.bypass:
+                self.lm_head._rl_kernel_det_projection = True
+            return hidden_states @ self.lm_head.weight.t()
+
+    tp = SimpleNamespace(world_size=1, device_group="tp0")
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="P/R")
+    integration = VllmIntegration(plan, rl_kernel_operators={})
+    patch_qwen_moe_compute_logits(
+        integration,
+        causal_lm_classes=(FakeMoeCausalLM,),
+        get_pp_group_fn=lambda: SimpleNamespace(is_last_rank=True),
+        get_tp_group_fn=lambda: tp,
+    )
+
+    hidden = torch.ones(2, 4, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        torch.Tensor, "device", property(lambda _self: SimpleNamespace(type="npu"))
+    )
+
+    # Rejects tied embeddings (flag, module alias, weight alias) before marking lm_head.
+    for tie_mode in ("flag", "module", "weight"):
+        m = FakeMoeCausalLM()
+        if tie_mode == "flag":
+            setattr(m.lm_head, STRICT_LM_HEAD_TIED_MARKER, True)
+        elif tie_mode == "module":
+            m.model.embed_tokens = m.lm_head
+        else:
+            m.model.embed_tokens.weight = m.lm_head.weight
+        with pytest.raises(RuntimeError, match="tied embeddings"):
+            m.compute_logits(hidden)
+        assert not hasattr(m.lm_head, STRICT_PROJECTION_MARKER)
+
+    # Rejects unpadded LM-head missing _rl_kernel_real_vocab_size.
+    m_unpadded = FakeMoeCausalLM()
+    delattr(m_unpadded.lm_head, "_rl_kernel_real_vocab_size")
+    with pytest.raises(RuntimeError, match="untied, padded LM-head"):
+        m_unpadded.compute_logits(hidden)
+
+    # Rejects TP > 1.
+    tp.world_size = 2
+    with pytest.raises(RuntimeError, match="TP=1"):
+        FakeMoeCausalLM().compute_logits(hidden)
+    tp.world_size = 1
+
+    # Rejects bypassed deterministic GEMM.
+    with pytest.raises(RuntimeError, match="bypassed deterministic GEMM"):
+        FakeMoeCausalLM(bypass=True).compute_logits(hidden)
+
+    # Happy path publishes context with real/global vocab sizes.
+    m_ok = FakeMoeCausalLM()
+    logits = m_ok.compute_logits(hidden)
+    assert logits.shape == (2, 8)
+    ctx = take_rollout_linear_logp_context()
+    assert ctx is not None
+    assert (ctx.real_vocab_size, ctx.global_vocab_size) == (6, 8)
+
+
+def test_install_vllm_integration_rolls_back_all_moe_hooks_on_failure(monkeypatch):
+    import rl_engine.backends.ascend.gemm.det_gemm as det_gemm
+    from rl_engine.integrations.engines.rollout.vllm import (
+        ascend_attention,
+        ascend_block_norm,
+        ascend_qk,
+    )
+
+    class BaseAttn:
+        def __init__(self) -> None:
+            pass
+
+    class FakeMoeAttn(BaseAttn):
+        pass
+
+    class FakeMoeModel:
+        def __init__(self) -> None:
+            pass
+
+    class FakeMoeCausalLM:
+        def compute_logits(self, hidden_states):
+            return hidden_states
+
+    class FakeMoeBlock:
+        def forward(self, hidden_states):
+            return hidden_states
+
+    orig_model_init = FakeMoeModel.__init__
+    orig_compute_logits = FakeMoeCausalLM.compute_logits
+    orig_block_forward = FakeMoeBlock.forward
+
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(vllm_runtime, "get_active_integration", lambda *_: None)
+    monkeypatch.setattr(vllm_runtime, "set_active_integration", lambda *_: None)
+    monkeypatch.setattr(ascend_attention, "install_ascend_attention", lambda *_: lambda: None)
+    monkeypatch.setattr(ascend_qk, "install_ascend_qk", lambda *_: lambda: None)
+    monkeypatch.setattr(ascend_block_norm, "install_ascend_block_norm", lambda *_: lambda: None)
+    monkeypatch.setattr(det_gemm, "DetGemmAscendOp", object)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_lm_head_padding", lambda: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_strict_lm_head_linear", lambda **_: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_compute_logits", lambda *_: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_sampler", lambda *_, **__: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen_ffn", lambda *_: None)
+    monkeypatch.setattr(
+        vllm_moe, "discover_qwen_moe_attention_classes", lambda: (FakeMoeAttn,)
+    )
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_model_classes", lambda: (FakeMoeModel,))
+    monkeypatch.setattr(
+        vllm_moe, "discover_qwen_moe_causal_lm_classes", lambda: (FakeMoeCausalLM,)
+    )
+    monkeypatch.setattr(vllm_moe, "discover_qwen_moe_block_classes", lambda: (FakeMoeBlock,))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed",
+        SimpleNamespace(
+            get_pp_group=lambda: SimpleNamespace(is_last_rank=True),
+            get_tp_group=lambda: SimpleNamespace(world_size=1, device_group="tp0"),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.attention.attention_v1",
+        SimpleNamespace(AscendAttentionBackendImpl=object),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.layers.linear",
+        SimpleNamespace(UnquantizedLinearMethod=object),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.linear",
+        SimpleNamespace(AscendUnquantizedLinearMethod=object),
+    )
+    monkeypatch.setattr(ascend_attention, "_projection_gemm", lambda _factory: object())
+    monkeypatch.setattr(
+        "rl_engine.backends.ascend.attention.deterministic_attn.DeterministicAttentionAscendOp",
+        object,
+    )
+
+    def fail_set_active(_engine, _integration):
+        assert FakeMoeAttn.__init__ is not BaseAttn.__init__
+        assert FakeMoeModel.__init__ is not orig_model_init
+        assert FakeMoeCausalLM.compute_logits is not orig_compute_logits
+        assert FakeMoeBlock.forward is not orig_block_forward
+        raise RuntimeError("boom at final activation")
+
+    monkeypatch.setattr(vllm_runtime, "set_active_integration", fail_set_active)
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/R")
+    with pytest.raises(RuntimeError, match="boom at final activation"):
+        vllm_runtime.install_vllm_integration(plan)
+
+    # Every MoE class attribute and marker must be completely restored.
+    assert "__init__" not in vars(FakeMoeAttn)
+    assert not hasattr(FakeMoeAttn, vllm_moe._MOE_ASCEND_ATTN_PATCH_MARKER)
+    assert not hasattr(FakeMoeAttn, vllm_moe._MOE_ASCEND_QK_PATCH_MARKER)
+    assert FakeMoeModel.__init__ is orig_model_init
+    assert FakeMoeCausalLM.compute_logits is orig_compute_logits
+    assert not hasattr(FakeMoeCausalLM, vllm_moe._MOE_LOGITS_PATCH_MARKER)
+    assert FakeMoeBlock.forward is orig_block_forward
+    assert not hasattr(FakeMoeBlock, vllm_moe._MOE_PATCH_MARKER)
+
+
+def test_weight_extraction_cache_hit_and_invalidation_on_inplace_and_swap(monkeypatch):
+    fused = _make_fused_moe_module(num_experts=4, top_k=2, hidden_size=8, intermediate_size=6)
+    hf_mod = SimpleNamespace(
+        num_experts_per_tok=2,
+        norm_topk_prob=True,
+        gate=SimpleNamespace(weight=fused.gate.weight.clone()),
+        experts=SimpleNamespace(
+            gate_up_proj=fused.experts.w13_weight.transpose(1, 2).contiguous(),
+            down_proj=fused.experts.w2_weight.transpose(1, 2).contiguous(),
+        ),
+    )
+
+    split_calls = 0
+    orig_split = vllm_moe._split_gate_up_2d
+
+    def counting_split(weight, name):
+        nonlocal split_calls
+        split_calls += 1
+        return orig_split(weight, name)
+
+    monkeypatch.setattr(vllm_moe, "_split_gate_up_2d", counting_split)
+
+    # First call populates cache; second call is a cache hit with zero copies.
+    w1 = extract_qwen3_moe_weights(hf_mod)
+    assert split_calls == 4
+    w2 = extract_qwen3_moe_weights(hf_mod)
+    assert split_calls == 4
+    assert w2 is w1
+    assert w2.expert_gate_weights[0] is w1.expert_gate_weights[0]
+
+    # In-place mutation via .copy_() on a slice must invalidate cache immediately.
+    new_slice = torch.full_like(hf_mod.experts.gate_up_proj[0], 0.5)
+    hf_mod.experts.gate_up_proj[0].copy_(new_slice)
+    w3 = extract_qwen3_moe_weights(hf_mod)
+    assert split_calls == 8
+    assert w3 is not w1
+    assert torch.equal(w3.expert_gate_weights[0], torch.full_like(w1.expert_gate_weights[0], 0.5))
+
+    # Attribute swap to a brand-new tensor must invalidate cache immediately.
+    hf_mod.experts.down_proj = torch.full_like(hf_mod.experts.down_proj, -0.25)
+    w4 = extract_qwen3_moe_weights(hf_mod)
+    assert split_calls == 12
+    assert w4 is not w3
+    assert torch.equal(
+        w4.expert_down_weights[0], torch.full_like(w1.expert_down_weights[0], -0.25)
+    )
+
+    # Normal weights still hit the cache inside torch.inference_mode(), while
+    # inference tensors (no _version tracking) bypass caching safely.
+    with torch.inference_mode():
+        w5 = extract_qwen3_moe_weights(hf_mod)
+        assert w5 is w4
+        assert split_calls == 12
+
+        inf_mod = SimpleNamespace(
+            num_experts_per_tok=2,
+            norm_topk_prob=True,
+            gate=SimpleNamespace(weight=torch.ones(4, 8, dtype=torch.bfloat16)),
+            experts=SimpleNamespace(
+                gate_up_proj=torch.ones(4, 8, 12, dtype=torch.bfloat16),
+                down_proj=torch.ones(4, 6, 8, dtype=torch.bfloat16),
+            ),
+        )
+        w_inf1 = extract_qwen3_moe_weights(inf_mod)
+        inf_mod.experts.gate_up_proj.fill_(0.25)
+        w_inf2 = extract_qwen3_moe_weights(inf_mod)
+        assert w_inf2 is not w_inf1
+        assert torch.equal(
+            w_inf2.expert_gate_weights[0],
+            torch.full_like(w_inf1.expert_gate_weights[0], 0.25),
+        )
+
+
+def test_moe_operator_fails_closed_under_graph_capture_and_matches_nonzero_baseline(monkeypatch):
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+
+    module = _make_fused_moe_module(num_experts=8, top_k=3, hidden_size=12, intermediate_size=6)
+    op = VllmAscendMoEOperator(gemm_factory=_FakeDetGemm, swiglu_factory=_FakeSwiGLU)
+    hidden = (torch.randn(5, 12, generator=torch.Generator().manual_seed(11)) * 0.5).to(
+        dtype=torch.bfloat16
+    )
+
+    # Graph capture via NPU stream capture probe must fail closed with enforce_eager hint.
+    fake_npu = SimpleNamespace(is_current_stream_capturing=lambda: True)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    with pytest.raises(RuntimeError, match="enforce_eager=True"):
+        op(module, hidden)
+
+    # Graph capture via vllm_ascend _EXTRA_CTX must also fail closed.
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_forward_context",
+        SimpleNamespace(_EXTRA_CTX=SimpleNamespace(capturing=True)),
+    )
+    with pytest.raises(RuntimeError, match="enforce_eager=True"):
+        op(module, hidden)
+
+    # Graph capture via Dynamo compiling must also fail closed.
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_forward_context",
+        SimpleNamespace(_EXTRA_CTX=SimpleNamespace(capturing=False)),
+    )
+    monkeypatch.setattr(torch._dynamo, "is_compiling", lambda: True)
+    with pytest.raises(RuntimeError, match="enforce_eager=True"):
+        op(module, hidden)
+    monkeypatch.setattr(torch._dynamo, "is_compiling", lambda: False)
+
+    # Eager argsort/bincount grouping is 0-bit identical to independent reference (including T=0).
+    out = op(module, hidden)
+    ref = _reference_moe_forward(hidden, module)
+    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+    empty = hidden[:0]
+    assert torch.equal(op(module, empty), empty)
+
+
+def test_moe_config_fails_closed_on_missing_renormalize_or_sigmoid_scoring():
+    base = _make_fused_moe_module()
+    # Missing renormalize / norm_topk_prob must raise rather than silently default to True.
+    missing_renorm = SimpleNamespace(
+        top_k=2,
+        scoring_func="softmax",
+        gate=base.gate,
+        experts=base.experts,
+    )
+    with pytest.raises(RuntimeError, match="missing renormalize"):
+        extract_qwen3_moe_weights(missing_renorm)
+
+    # Non-bool renormalize must raise TypeError.
+    bad_type_renorm = SimpleNamespace(
+        top_k=2,
+        renormalize=1,
+        scoring_func="softmax",
+        gate=base.gate,
+        experts=base.experts,
+    )
+    with pytest.raises(TypeError, match="renormalize must be a bool"):
+        extract_qwen3_moe_weights(bad_type_renorm)
+
+    # Sigmoid scoring must be rejected per Task 31 softmax contract.
+    sigmoid_mod = SimpleNamespace(
+        top_k=2,
+        renormalize=True,
+        scoring_func="sigmoid",
+        gate=base.gate,
+        experts=base.experts,
+    )
+    with pytest.raises(RuntimeError, match="moe.softmax_fixed_tree.v1"):
+        extract_qwen3_moe_weights(sigmoid_mod)

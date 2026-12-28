@@ -34,7 +34,9 @@ from rl_engine.integrations.common.state import get_active_integration, set_acti
 from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
 from rl_engine.integrations.engines.rollout.vllm.moe import (
     STRICT_PROJECTION_MARKER as _STRICT_PROJECTION_MARKER,
-    patch_qwen_moe_attention_projections,
+    install_qwen_moe_ascend_attention,
+    install_qwen_moe_ascend_block_norm,
+    install_qwen_moe_ascend_qk,
     patch_qwen_moe_compute_logits,
     patch_qwen_moe_ffn,
 )
@@ -2062,14 +2064,19 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
 
                     restore_attention = install_ascend_attention(integration)
                     undo.callback(restore_attention)
+                    restore_moe_attention = install_qwen_moe_ascend_attention(integration)
+                    undo.callback(restore_moe_attention)
                     restore_qk = install_ascend_qk(integration)
                     undo.callback(restore_qk)
-                    patch_qwen_moe_attention_projections()
+                    restore_moe_qk = install_qwen_moe_ascend_qk(integration)
+                    undo.callback(restore_moe_qk)
                     if ffn_r:
                         from .ascend_block_norm import install_ascend_block_norm
 
                         restore_block_norm = install_ascend_block_norm(integration)
                         undo.callback(restore_block_norm)
+                        restore_moe_block_norm = install_qwen_moe_ascend_block_norm(integration)
+                        undo.callback(restore_moe_block_norm)
                 if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
                     from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
 
