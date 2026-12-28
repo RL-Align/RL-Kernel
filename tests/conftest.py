@@ -66,11 +66,27 @@ def set_matmul_flag():
         setattr(matmul, name, value)
 
 
+def _warm_up_cpu_math() -> None:
+    """Call torch's CPU math library once on one thread.
+
+    If the first exp or sin of a process runs on several threads, some of its values can have a
+    low accuracy (errors up to 2e-3, torch 2.14 with MKL); later calls are exact. That made CPU
+    tests fail at random that compare two runs bit for bit.
+    """
+
+    try:
+        import torch
+    except ImportError:
+        return
+    torch.exp(torch.zeros(1))
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
         "cuda_only: test depends on CUDA-exclusive functionality and is skipped on ROCm",
     )
+    _warm_up_cpu_math()
 
 
 def pytest_collection_modifyitems(config, items):
