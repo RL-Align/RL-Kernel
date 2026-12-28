@@ -43,6 +43,9 @@ def fused_logp_backward(
     token_ids: torch.Tensor,
     grad_output: torch.Tensor,
 ) -> torch.Tensor: ...
+def bitwise_row_diff(
+    a: torch.Tensor, b: torch.Tensor, float_inf_abs: int
+) -> list[torch.Tensor]: ...
 def fused_logp_sm90(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor: ...
 def batch_invariant_logp_sm90(
     logits: torch.Tensor,
@@ -586,6 +589,15 @@ def compress_indexer_fp8(
     ratio: int,
     overlap: bool,
 ) -> None: ...
+def k31_mx_epilogue(
+    acc: torch.Tensor,
+    delta: torch.Tensor | None = None,
+    lora_scale: float = 1.0,
+    row_scale: torch.Tensor | None = None,
+    col_scale: torch.Tensor | None = None,
+    out_scale: float = 1.0,
+    requant: bool = True,
+) -> list[torch.Tensor]: ...
 def compress_main_ds_mla(
     state_cache: torch.Tensor,
     block_table: torch.Tensor,
@@ -765,6 +777,27 @@ def dsv4_mhc_head_backward(
     norm_eps: float,
     bf16_out: bool,
 ) -> torch.Tensor: ...
+def k31_moonvit_patchify(
+    pix: torch.Tensor, lut: torch.Tensor, meta: torch.Tensor, total_rows: int
+) -> torch.Tensor: ...
+def k31_moonvit_pos_add(
+    x: torch.Tensor,
+    table: torch.Tensor,
+    time_w: torch.Tensor,
+    meta: torch.Tensor,
+    align_corners: bool,
+) -> torch.Tensor: ...
+def k31_moonvit_rope2d(
+    qkv: torch.Tensor,
+    cos_x: torch.Tensor,
+    sin_x: torch.Tensor,
+    cos_y: torch.Tensor,
+    sin_y: torch.Tensor,
+    meta: torch.Tensor,
+    heads: int,
+    head_dim: int,
+) -> torch.Tensor: ...
+def k31_moonvit_merge_pool(h: torch.Tensor, meta: torch.Tensor, total_out: int) -> torch.Tensor: ...
 def dsv41_mhc_pre(
     res: torch.Tensor,
     pmix: torch.Tensor,
@@ -906,6 +939,19 @@ def topk_divergence_out(
     summary: torch.Tensor,
     key_bits: int = 32,
 ) -> None: ...
+def stable_topk_merge_out(
+    cand_scores: torch.Tensor, cand_idx: torch.Tensor, out: torch.Tensor, top_k: int
+) -> None: ...
+def stable_topk_merge_step_out(
+    tile: torch.Tensor,
+    local: torch.Tensor,
+    lo: torch.Tensor,
+    shift: torch.Tensor,
+    acc: torch.Tensor,
+    out: torch.Tensor,
+    top_k: int,
+    first: bool,
+    finalize: bool,
 def silu_and_mul_clamp_quant_forward(
     z: torch.Tensor, limit: float, scale_ue8m0: bool, write_h: bool
 ) -> list[torch.Tensor]: ...
@@ -1021,4 +1067,22 @@ def k31_ep_token_ownership_map(
     topk_ids: torch.Tensor,
     num_experts: int,
     ep_world: int,
+def k31_dsa_sparse_fwd_recompute(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    topk_idx: torch.Tensor,
+    scale: float,
+    gate: torch.Tensor | None = None,
+) -> list[torch.Tensor]: ...
+def k31_dsa_sparse_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    topk_idx: torch.Tensor,
+    pre_gate_o: torch.Tensor,
+    lse: torch.Tensor,
+    dy: torch.Tensor,
+    scale: float,
+    gate: torch.Tensor | None = None,
 ) -> list[torch.Tensor]: ...
