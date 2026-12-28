@@ -278,6 +278,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/norm/attn_res_norm.cu")
             # DSv4 KV compressor (indexer entries).
             cuda_sources.append("csrc/cuda/compressor/compress_fp8.cu")
+            # Kimi-K3.1 AttnRes block-history commit (k31-attn-res-history-v1).
+            cuda_sources.append("csrc/cuda/norm/k31_attn_res_history.cu")
             # DSv4 attention query / output side.
             cuda_sources.append("csrc/cuda/attention/dsv4_qo.cu")
             cuda_sources.append("csrc/cuda/attention/dsv4_cache.cu")
