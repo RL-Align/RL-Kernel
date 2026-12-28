@@ -22,7 +22,7 @@ def prefix_mean(prefix_out: Tensor, prefix_mask: Tensor) -> Tensor:
     """
     tokens = prefix_out.masked_fill(~prefix_mask[..., None], 0).float()
     total = fp32_linear(tokens.mT, tokens.new_ones(1, tokens.shape[1]))[..., 0]
-    return total.bfloat16() / prefix_mask.sum(1, keepdim=True).bfloat16()
+    return total.bfloat16() / prefix_mask.sum(1, keepdim=True)
 
 
 def value_head(prefix_out: Tensor, prefix_mask: Tensor, weights: Mapping[str, Tensor]) -> Tensor:
