@@ -290,13 +290,15 @@ def read_flags() -> dict[str, Any]:
 
 
 def run_record(arm: str, condition: str, **fields: Any) -> dict[str, Any]:
-    """The record of one run as ``check_run`` wants it, with what only the caller knows."""
+    """The record of one run as ``check_run`` wants it, with what only the caller knows.
+
+    ``autocast`` must be what ``checked_autocast`` read.
+    """
     found, kernels = fields["identity"], fields["kernels"]
     # ``capture`` has kernels by step, all with the same backend.
     kernel = next(iter(kernels.values()))["backward"] if arm == "capture" else kernels["forward"]
     versions = "-".join(f"{name}{found['versions'][name]}" for name in ("torch", "diffusers"))
     card = found["gpu"].lower().replace(" ", "-")
-    plain = arm.removesuffix("/blocks") in (*contract.LIMIT_ARMS, "capture", "omni")
     direct = arm.startswith("diffusers") or arm == "capture"
     program = arm if arm == "omni" else "diffusers" if direct else "recipe"
     return {
@@ -306,7 +308,7 @@ def run_record(arm: str, condition: str, **fields: Any) -> dict[str, Any]:
         "source": "pipeline" if arm == "record" else "direct",
         "profile_id": f"cuda-sm{'%d%d' % tuple(found['sm'])}-{card}-{versions}-{kernel['backend']}",
         "program": contract.PROGRAMS[program],
-        "autocast": "none" if plain else "bfloat16",
+        "autocast": fields["autocast"],
         "condition_sha256": condition,
         "flags": read_flags(),
         "memory": {"peak_reserved_bytes": torch.cuda.max_memory_reserved()},
@@ -509,6 +511,33 @@ def checked_adapter(model: torch.nn.Module, on: bool) -> Iterator[None]:
         raise RuntimeError(f"the adapter was not {state} in {len(wrong)} of {len(layers)} layers")
 
 
+@contextmanager
+def checked_autocast(model: torch.nn.Module, expected: str) -> Iterator[list[str]]:
+    """Refuse calls of ``model`` with a layer under another autocast state than ``expected``.
+
+    A state is ``none`` or the dtype. The list gets each state once. The layers read it, because a
+    model can enter autocast in its own forward.
+    """
+    device = next((x.device.type for x in model.parameters()), "cuda")
+    found: list[str] = []
+
+    def read(*_: Any) -> None:
+        dtype = str(torch.get_autocast_dtype(device)).removeprefix("torch.")
+        state = dtype if torch.is_autocast_enabled(device) else "none"
+        if state not in found:
+            found.append(state)
+
+    layers = [x for x in model.modules() if not any(x.children())]
+    hooks = [x.register_forward_pre_hook(read) for x in layers]
+    try:
+        yield found
+    finally:
+        for hook in hooks:
+            hook.remove()
+    if set(found) - {expected}:
+        raise RuntimeError(f"autocast was {found} in the layers, expected {expected}")
+
+
 class Arm:
     """One program and precision, called directly with the recorded tensors."""
 
@@ -516,6 +545,7 @@ class Arm:
         self.name, self.transformer, self.adapter = name, transformer, adapter
         self.device, self.adapted = device, name.endswith("_adapter")
         self.flags: dict[str, Any] = {}
+        self.autocast: list[str] = []
 
     def check_adapter(self) -> Any:
         return checked_adapter(self.transformer, self.adapted)
@@ -524,14 +554,16 @@ class Arm:
     def settings(self) -> Iterator[None]:
         """Adapter on or off. TF32 and autocast as in the recipe, but not in the limit arms.
 
-        ``flags`` keeps what torch reported at the end.
+        ``flags`` keeps what torch reported at the end, ``autocast`` what the layers read.
         """
-        set_tf32(self.name not in contract.LIMIT_ARMS)
+        limits = self.name in contract.LIMIT_ARMS
+        set_tf32(not limits)
         autocast = self.name.startswith("diffusers_autocast")  # The recipe's model has its own.
         with (
             nullcontext() if self.adapted else self.adapter.disable_adapter(),
-            torch.autocast("cuda", torch.bfloat16) if autocast else nullcontext(),
+            torch.autocast(self.device, torch.bfloat16) if autocast else nullcontext(),
             self.check_adapter(),
+            checked_autocast(self.transformer, "none" if limits else "bfloat16") as self.autocast,
         ):
             yield
             self.flags = read_flags()
@@ -764,6 +796,7 @@ def record(args: argparse.Namespace) -> None:
             profiled_call(pipeline.transformer) as events,
             Observer(pipeline.transformer, text, hint_step=-1, steps=steps) as seen,
             checked_adapter(pipeline.transformer, True),
+            checked_autocast(pipeline.transformer, "bfloat16") as autocast,
         ):
             latents, log_probs, condition = sample_recipe(recipe, fixture, text, number)
         rollout = SimpleNamespace(
@@ -789,6 +822,7 @@ def record(args: argparse.Namespace) -> None:
             contract.condition_sha256(condition),
             kernels={"forward": common.check_attention(events, CALLS), "backward": None},
             adapter_sha256=contract.adapter_sha256(adapter),
+            autocast=autocast[0],
             **shared,
         )
         prompts = {k: v.cpu() for k, v in text.items()}
@@ -922,7 +956,8 @@ def capture(args: argparse.Namespace) -> None:
             forward.update(found)
             return value
 
-        captured, outputs, events = capture_blocks(transformer, layout.blocks, loss)
+        with checked_autocast(transformer, "none") as autocast:
+            captured, outputs, events = capture_blocks(transformer, layout.blocks, loss)
         kernels[f"step-{step:02d}"] = {
             "forward": forward,
             "backward": check_backward(events, calls, *KERNELS[torch.bfloat16]),
@@ -939,6 +974,7 @@ def capture(args: argparse.Namespace) -> None:
         condition,
         kernels=kernels,
         block_inputs=block_inputs,
+        autocast=autocast[0],
         adapter_sha256="none",
         identity=environment(packages=PACKAGES, sources=()),
         sources={"identity-grpo": recipe, **sources},
@@ -1003,6 +1039,7 @@ def diffusers(args: argparse.Namespace) -> None:
                     condition,
                     kernels=kernels,
                     flags=arm.flags,
+                    autocast=arm.autocast[0],
                     adapter_sha256=digest,
                     identity=identity,
                     sources=sources,
@@ -1203,6 +1240,7 @@ def recipe(args: argparse.Namespace) -> None:
                 condition,
                 kernels=kernels,
                 flags=arm.flags,
+                autocast=arm.autocast[0],
                 adapter_sha256=(
                     contract.adapter_sha256(load_file(case / contract.ADAPTER))
                     if arm.name.endswith("_adapter")
@@ -1317,11 +1355,13 @@ def omni(args: argparse.Namespace) -> None:
             with context(), observed_hints(transformer) as hints:
                 return transformer(**inputs)[0], hints
 
-        with profiled_call(transformer) as events:
-            call(trajectory, 0, "positive")
+        with checked_autocast(transformer, "none") as autocast:
+            with profiled_call(transformer) as events:
+                call(trajectory, 0, "positive")
+            tensors, report = measure_omni(layout, trajectory, call, case)
         kernels = {"forward": common.check_attention(events, CALLS), "backward": None}
-        tensors, report = measure_omni(layout, trajectory, call, case)
-        runs = {"omni": run_record("omni", condition, kernels=kernels, **shared)}
+        fields = {"kernels": kernels, "autocast": autocast[0], **shared}
+        runs = {"omni": run_record("omni", condition, **fields)}
         contract.check_run("omni", runs["omni"], condition)
         if args.store:
             contract.write_tensors(case, "velocity/omni.safetensors", tensors, condition, layout)
@@ -1407,7 +1447,11 @@ def trainer_log_probs(
     result = []
     try:
         for step in steps:
-            with torch.enable_grad(), checked_adapter(transformer, True):
+            with (
+                torch.enable_grad(),
+                checked_adapter(transformer, True),
+                checked_autocast(transformer, "bfloat16"),
+            ):
                 values = compute(
                     transformer,
                     pipeline,
@@ -1440,12 +1484,17 @@ def finish(args: argparse.Namespace) -> None:
             for path in sorted(args.runs.glob(f"*/{layout.case_id}.{command}.json"))
         ]
         recorded = json.loads((args.set / f"{layout.case_id}.record.json").read_text())
+        check_stored_hints(case, layout)
         differences = program_differences(case, layout)
-        check_reports(results, differences)
         log_probs = contract.read_trajectory(case, layout).all_log_probs[0].tolist()
-        for command, result in results:
-            if command == "recipe":
-                check_log_probs(log_probs, result["report"])
+        try:
+            check_reports(results, differences)
+            for command, result in results:
+                if command == "recipe":
+                    check_log_probs(log_probs, result["report"])
+        except KeyError as error:
+            message = f"a result has no {error}, so it is from another version of the recorder"
+            raise ValueError(message) from error
         report = {"program_differences": differences}
         condition = recorded["runs"]["record"]["condition_sha256"]
         metrics, runs = merge_results(results, report, condition)
@@ -1495,6 +1544,16 @@ def merge_results(
         "report": {**report, "processes": reports},
     }
     return metrics, runs
+
+
+def check_stored_hints(case: Path, layout: contract.CaseLayout) -> None:
+    """Refuse stored hints whose digests are not those next to the velocity of the same arm."""
+    for path in sorted((case / "hints").glob("*.safetensors")):
+        hints, velocity = load_file(path), load_file(case / "velocity" / path.name)
+        found = torch.cat([tensor_digest(hints[name]) for name in layout.hint_names])
+        index = layout.steps.index(layout.hint_step), contract.BRANCHES.index("positive")
+        if not torch.equal(velocity["hint_digests"][index], found):
+            raise ValueError(f"the hints of {path.stem} do not have the stored digests")
 
 
 def program_differences(case: Path, layout: contract.CaseLayout) -> dict[str, Any]:

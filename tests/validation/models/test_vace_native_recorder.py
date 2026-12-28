@@ -56,6 +56,13 @@ def test_wrong_condition_content(fault):
         recorder.check_condition_content(condition, images)
 
 
+def test_mask_of_another_number_of_images():
+    condition, images = make_condition()
+    condition[:, 32:, 1] = 1  # The content of both images is right.
+    with pytest.raises(ValueError, match="1 latent frames without mask"):
+        recorder.check_condition_content(condition, images)
+
+
 def scheduler_table(sigmas=SIGMAS, timesteps=FIXTURE["sampler"]["timesteps"]):
     return SimpleNamespace(
         sigmas=torch.tensor(sigmas, dtype=torch.float32),
@@ -467,6 +474,15 @@ def test_observed_hints_and_swap(model):
     assert torch.equal(own[0], hints[0])
 
 
+def test_capture_of_a_block_with_the_main_chain_is_refused(model):
+    assert model.vace_blocks[0].proj_in is not None
+    with pytest.raises(ValueError, match="vace_blocks.0 uses the hidden states"):
+        recorder.capture_blocks(
+            model, ("vace_blocks.0", "blocks.1"), lambda: tiny_velocity(model).sum()
+        )
+    assert not any(value.requires_grad for value in model.parameters())
+
+
 def test_capture_and_replay_give_the_gradients_of_the_whole_model(model):
     """Oracle: one ordinary backward of the whole model without gradient checkpointing."""
     target = random(1, 4, 2, 4, 4, seed=9)
@@ -607,6 +623,108 @@ def test_a_call_without_the_layers_of_the_adapter_is_refused(model, adapter):
     arm = recorder.Arm("diffusers_fp32", model, recorder.attach_adapter(model, adapter))
     with pytest.raises(RuntimeError, match="adapter"), arm.settings():
         pass
+
+
+@pytest.mark.parametrize("fault", ["value", "dtype"])
+def test_adapter_with_other_factors_is_refused(fault, model, adapter, monkeypatch):
+    from peft import PeftModel
+
+    load = PeftModel.from_pretrained
+
+    def other(*args, **kwargs):
+        peft = load(*args, **kwargs)
+        factor = model.blocks[2].attn1.to_q.lora_B["default"].weight
+        if fault == "value":
+            factor.data[0, 0] = torch.nextafter(factor.data[0, 0], torch.tensor(9.0))
+        else:  # The values are the same: the file has BF16.
+            factor.data = factor.data.bfloat16()
+        return peft
+
+    monkeypatch.setattr(PeftModel, "from_pretrained", other)
+    with pytest.raises(ValueError, match="not loaded exactly.*blocks.2.attn1.to_q"):
+        recorder.attach_adapter(model, adapter)
+
+
+AUTOCAST = {
+    "diffusers_bf16": "none",
+    "diffusers_fp32_adapter": "none",
+    "diffusers_autocast": "bfloat16",
+    "recipe_adapter": "bfloat16",
+}
+
+
+def wrap(model, dtype):
+    """Autocast around the forward, as Accelerate does; outside of it nothing is seen."""
+    if dtype is not None:
+        model.forward = torch.autocast("cpu", dtype)(model.forward)
+
+
+@pytest.mark.parametrize("name", AUTOCAST)
+@pytest.mark.parametrize("wrapped", [None, torch.bfloat16, torch.float16])
+def test_arm_reads_autocast_inside_the_model(name, wrapped, model, adapter):
+    if name == "diffusers_bf16":
+        recorder.cast_parameters(model, torch.bfloat16)
+    arm = recorder.Arm(name, model, recorder.attach_adapter(model, adapter), device="cpu")
+    wrap(model, wrapped)
+    inside = {None: "none", torch.bfloat16: "bfloat16", torch.float16: "float16"}[wrapped]
+    if name == "diffusers_autocast" and wrapped is None:
+        inside = "bfloat16"  # Only this arm sets it itself.
+    right = inside == AUTOCAST[name]
+    with nullcontext() if right else pytest.raises(RuntimeError, match=f"autocast.*{inside}"):
+        arm(make_trajectory(), 0, "positive")
+    assert arm.autocast == [inside]
+
+
+def test_autocast_in_one_layer_is_refused(model):
+    wrap(model.blocks[2].ffn, torch.bfloat16)
+    with pytest.raises(RuntimeError, match="autocast"):
+        with recorder.checked_autocast(model, "none"):
+            tiny_velocity(model)
+
+
+@pytest.mark.parametrize("wrong", [False, True])
+def test_autocast_of_a_replay(wrong, model, adapter):
+    captured, _, _ = recorder.capture_blocks(
+        model, BLOCKS, lambda: tiny_velocity(model).square().sum()
+    )
+    peft = recorder.attach_adapter(model, adapter)
+    arm = recorder.Arm("diffusers_fp32", model, peft, device="cpu")
+    wrap(model.get_submodule(BLOCKS[1]), torch.bfloat16 if wrong else None)
+    with pytest.raises(RuntimeError, match="autocast") if wrong else nullcontext():
+        with arm.settings():
+            recorder.replay_blocks(model, BLOCKS, captured, torch.float32, adapter=False)
+
+
+def test_a_run_needs_what_was_read():
+    kernels = {"forward": {"backend": "flash"}, "backward": None}
+    identity = {"versions": {"torch": "1", "diffusers": "2"}, "gpu": "A B", "sm": [12, 0]}
+    with pytest.raises(KeyError, match="autocast"):
+        recorder.run_record("recipe", "c", kernels=kernels, identity=identity)
+
+
+@pytest.mark.parametrize("fault", [None, "no gradient", "autocast"])
+def test_trainer_log_probs(fault, model, adapter, monkeypatch):
+    monkeypatch.setattr(torch.Tensor, "cuda", lambda self: self)
+    trajectory = make_trajectory()
+    trajectory.cfg_scale, trajectory.sigma_table = 4.5, torch.ones(3)
+    peft, steps = recorder.attach_adapter(model, adapter), []
+    for name, value in model.named_parameters():
+        value.requires_grad_(".lora_" in name)
+    wrap(model, None if fault == "autocast" else torch.bfloat16)
+
+    def compute(transformer, pipeline, sample, step, *_, conditioning_scale):
+        assert transformer.training and pipeline.transformer is transformer
+        assert torch.equal(sample["next_latents"][:, step], trajectory.all_latents[:, step + 1])
+        steps.append(step)
+        inputs = recorder.arm_inputs(trajectory, "recipe_adapter", step, "positive", "cpu")
+        value = transformer(**inputs)[0].float().square().mean()
+        return None, value.detach() if fault == "no gradient" else value
+
+    match = {"no gradient": "no gradient", "autocast": "autocast"}.get(fault)
+    with pytest.raises(RuntimeError, match=match) if fault else nullcontext():
+        found = recorder.trainer_log_probs(compute, peft, trajectory, (0, 1))
+        assert len(found) == 2 and steps == [0, 1]
+    assert not model.training and not any(x.requires_grad for x in model.parameters())
 
 
 def test_incomplete_adapter(model, adapter):
@@ -799,6 +917,63 @@ def test_replay_kernels(fault, monkeypatch):
     assert found == [(4, 4, {"backend": "flash", "dtype": "c10::BFloat16"})]
 
 
+class Reached(Exception):
+    """The command went on after the check."""
+
+
+def reached(*_, **__):
+    raise Reached
+
+
+@pytest.mark.parametrize("wrong", [False, True])
+def test_record_refuses_other_timesteps(wrong, monkeypatch, tmp_path):
+    seen = SimpleNamespace(
+        timesteps=[t + (wrong and i == 7) for i, t in enumerate(FIXTURE["sampler"]["timesteps"])],
+        velocity={},
+    )
+    recipe = SimpleNamespace(pipeline=SimpleNamespace(transformer=Model(), scheduler=None))
+    recipe.sources = {}
+    (tmp_path / "encoded.json").write_text("{}")
+    for name, value in {
+        "verify_snapshot": {}, "environment": {}, "make_adapter": {"x": torch.ones(1)},
+        "attach_adapter": None, "write_adapter_config": None, "encode_text": {},
+        "Observer": nullcontext(seen), "profiled_call": nullcontext([]),
+        "checked_adapter": nullcontext(), "checked_autocast": nullcontext(["bfloat16"]),
+        "sample_recipe": ([torch.zeros(1)] * 26, [torch.zeros(1)] * 25, None), "check_table": None,
+    }.items():  # fmt: skip
+        monkeypatch.setattr(recorder, name, lambda *_, value=value, **__: value)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(recorder.common, "load_recipe", lambda *_: recipe)
+    monkeypatch.setattr(contract, "weights_record", lambda _: {})
+    monkeypatch.setattr(recorder, "reference_images", reached)
+    args = SimpleNamespace(
+        model=None, recipe=None, encoded=tmp_path / "encoded.json", fixtures=["vace-recipe"]
+    )
+    error = pytest.raises(RuntimeError, match="timesteps") if wrong else pytest.raises(Reached)
+    with error:
+        recorder.record(args)
+
+
+@pytest.mark.parametrize("wrong", [False, True])
+def test_diffusers_refuses_another_adapter(wrong, monkeypatch, tmp_path):
+    for name, value in {
+        "check_fp32_attention": 0.0, "environment": {}, "attach_adapter": torch.nn.Module(),
+        "load_diffusers": ([torch.nn.Module()] * 3, {}), "load_file": {},
+    }.items():  # fmt: skip
+        monkeypatch.setattr(recorder, name, lambda *_, value=value, **__: value)
+    monkeypatch.setattr(torch.nn.Module, "cuda", lambda self: self)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(contract, "weights_record", lambda _: {})
+    monkeypatch.setattr(contract, "read_trajectory", reached)
+    # First the adapter that is attached, then that of the case.
+    digests = iter(["a", "b" if wrong else "a"])
+    monkeypatch.setattr(contract, "adapter_sha256", lambda _: next(digests))
+    args = SimpleNamespace(model=None, set=tmp_path, fixtures=["vace-noref"])
+    error = pytest.raises(ValueError, match="another adapter") if wrong else pytest.raises(Reached)
+    with error:
+        recorder.diffusers(args)
+
+
 def test_result_is_not_replaced(tmp_path):
     layout = contract.CaseLayout("vace-noref")
     recorder.write_result(tmp_path, layout, "recipe", 0.0, runs={})
@@ -913,6 +1088,7 @@ def test_omni_run_record(tf32, backends):
         identity={"versions": {"torch": "1", "diffusers": "2"}, "gpu": "A B", "sm": [12, 0]},
         sources={"vllm_omni": {}},
         adapter_sha256="none",
+        autocast="none",
         **contract.weights_record({"x": torch.ones(1, dtype=torch.bfloat16)}),
     )  # fmt: skip
     contract.check_run("omni", run, "c")
@@ -1059,6 +1235,24 @@ def test_reports_must_fit_the_stored_tensors(fault, tmp_path):
         recorder.check_reports(results, differences)
 
 
+@pytest.mark.parametrize("fault", [None, "value", "order", "branch"])
+@pytest.mark.parametrize("arm", ["diffusers_bf16", "diffusers_fp32_adapter"])
+def test_stored_hints_must_have_the_stored_digests(arm, fault, tmp_path):
+    layout, case = stored_case(tmp_path)
+    factor = 1.25 if "bf16" in arm else 1
+    branch = "negative" if fault == "branch" else "positive"
+    hints = [x.contiguous() for x in FakeArm(arm, factor - 1)(None, layout.hint_step, branch)[1]]
+    if fault == "value":
+        hints[14][0, 1, 3] = torch.nextafter(hints[14][0, 1, 3], torch.tensor(0.0))
+    elif fault == "order":
+        hints[3], hints[4] = hints[4], hints[3]
+    (case / "hints").mkdir()
+    named = dict(zip(layout.hint_names, hints, strict=True))
+    save_file(named, case / f"hints/{arm}.safetensors")
+    with pytest.raises(ValueError, match=f"{arm}.*digests") if fault else nullcontext():
+        recorder.check_stored_hints(case, layout)
+
+
 def process_result(process, stored, arms):
     return {
         "process_id": process,
@@ -1129,7 +1323,7 @@ def test_refused_finish_can_run_again(tmp_path, monkeypatch):
     assert metrics.exists()
 
 
-@pytest.mark.parametrize("fault", [None, "log_prob", "autocast"])
+@pytest.mark.parametrize("fault", [None, "log_prob", "autocast", "older"])
 def test_finish_checks_the_reports_and_adds_the_capture(fault, tmp_path, monkeypatch):
     layout = contract.CaseLayout("vace-recipe")
     (tmp_path / layout.case_id).mkdir()
@@ -1149,6 +1343,11 @@ def test_finish_checks_the_reports_and_adds_the_capture(fault, tmp_path, monkeyp
         },
     }.items():
         (tmp_path / f"{name}.json").write_text(json.dumps(content))
+    if fault == "older":
+        path = tmp_path / f"1/{layout.case_id}.diffusers.json"
+        path.write_text(json.dumps({"stored": True, "report": {kind: {} for kind in kinds}}))
+    checked = []
+    monkeypatch.setattr(recorder, "check_stored_hints", lambda *args: checked.append(args))
     monkeypatch.setattr(recorder, "program_differences", lambda *_: dict.fromkeys(kinds, exact))
     trajectory = SimpleNamespace(all_log_probs=torch.full((1, 1), 0.5))
     monkeypatch.setattr(contract, "read_trajectory", lambda *_: trajectory)
@@ -1158,9 +1357,14 @@ def test_finish_checks_the_reports_and_adds_the_capture(fault, tmp_path, monkeyp
         contract, "write_manifest", lambda *_, runs, **__: written.append(runs) or "digest"
     )
     args = SimpleNamespace(set=tmp_path, runs=tmp_path, fixtures=["vace-recipe"])
-    match = {"log_prob": "trainer_log_prob", "autocast": "stored tensors"}.get(fault)
+    match = {
+        "log_prob": "trainer_log_prob",
+        "autocast": "stored tensors",
+        "older": "no 'autocast'.*another version of the recorder",
+    }.get(fault)
     with pytest.raises(ValueError, match=match) if fault else nullcontext():
         recorder.finish(args)
     assert written == (
         [] if fault else [{"recipe": {}, **record["runs"], "capture": {"kernels": "k"}}]
     )
+    assert checked == [(tmp_path / layout.case_id, layout)]
