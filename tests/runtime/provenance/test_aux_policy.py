@@ -2174,6 +2174,7 @@ def test_review7_p2_oversized_integer_aux_evidence_fails_closed(fixture_catalog,
 @pytest.mark.parametrize(
     "label, expected_code, raw_variants, aux_variants, good_value",
     _SEMANTIC_EVIDENCE_CONVERGENCE_CASES,
+    ids=[case[0] for case in _SEMANTIC_EVIDENCE_CONVERGENCE_CASES],
 )
 def test_review7_scalar_evidence_encoding_hash_and_order_convergence(
     fixture_catalog, fixture_prov, label, expected_code, raw_variants, aux_variants, good_value
