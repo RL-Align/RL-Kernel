@@ -62,25 +62,8 @@ class PackedIndexCopyCudaOp:
         ):
             raise RuntimeError("packed_index_copy requires the compiled CUDA extension")
 
-    def __call__(
-        self,
-        text: Tensor,
-        video: Tensor,
-        audio: Tensor,
-        text_indices: Tensor,
-        video_indices: Tensor,
-        audio_indices: Tensor,
-        sequence_length: int,
-    ) -> Tensor:
-        return self.forward(
-            text,
-            video,
-            audio,
-            text_indices,
-            video_indices,
-            audio_indices,
-            sequence_length,
-        )
+    def __call__(self, *args, **kwargs) -> Tensor:
+        return self.forward(*args, **kwargs)
 
     def forward(
         self,
@@ -91,64 +74,21 @@ class PackedIndexCopyCudaOp:
         video_indices: Tensor,
         audio_indices: Tensor,
         sequence_length: int,
-    ) -> Tensor:
-        return self._copy(
-            text,
-            video,
-            audio,
-            text_indices,
-            video_indices,
-            audio_indices,
-            sequence_length,
-            dtype=text.dtype,
-        )
-
-    def forward_fp32(
-        self,
-        text: Tensor,
-        video: Tensor,
-        audio: Tensor,
-        text_indices: Tensor,
-        video_indices: Tensor,
-        audio_indices: Tensor,
-        sequence_length: int,
-    ) -> Tensor:
-        return self._copy(
-            text,
-            video,
-            audio,
-            text_indices,
-            video_indices,
-            audio_indices,
-            sequence_length,
-            dtype=torch.float32,
-        )
-
-    @staticmethod
-    def _copy(
-        text: Tensor,
-        video: Tensor,
-        audio: Tensor,
-        text_indices: Tensor,
-        video_indices: Tensor,
-        audio_indices: Tensor,
-        sequence_length: int,
         *,
-        dtype: torch.dtype,
+        dtype: torch.dtype | None = None,
     ) -> Tensor:
+        """The packed rows in ``dtype`` (``None``: ``text``'s dtype)."""
+
         if text.device.type != "cuda" or torch.version.hip is not None:
             raise RuntimeError("packed_index_copy requires NVIDIA CUDA tensors")
-        _validate_inputs(
-            text,
-            video,
-            audio,
-            text_indices,
-            video_indices,
-            audio_indices,
+        sources, indices = (text, video, audio), (text_indices, video_indices, audio_indices)
+        _validate_inputs(*sources, *indices, sequence_length)
+        dtype = text.dtype if dtype is None else dtype
+        return _PackedIndexCopyCudaFunction.apply(
+            *(source.to(dtype=dtype).resolve_neg() for source in sources),
+            *(index.resolve_neg() for index in indices),
             sequence_length,
         )
-        sources = tuple(source.to(dtype=dtype).resolve_neg() for source in (text, video, audio))
-        indices = tuple(
-            index.resolve_neg() for index in (text_indices, video_indices, audio_indices)
-        )
-        return _PackedIndexCopyCudaFunction.apply(*sources, *indices, sequence_length)
+
+    def forward_fp32(self, *args, **kwargs) -> Tensor:
+        return self.forward(*args, **kwargs, dtype=torch.float32)
