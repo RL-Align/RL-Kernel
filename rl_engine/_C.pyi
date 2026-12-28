@@ -964,6 +964,7 @@ def stable_topk_merge_step_out(
     top_k: int,
     first: bool,
     finalize: bool,
+) -> None: ...
 def silu_and_mul_clamp_quant_forward(
     z: torch.Tensor, limit: float, scale_ue8m0: bool, write_h: bool
 ) -> list[torch.Tensor]: ...
@@ -1079,6 +1080,7 @@ def k31_ep_token_ownership_map(
     topk_ids: torch.Tensor,
     num_experts: int,
     ep_world: int,
+) -> list[torch.Tensor]: ...
 def k31_dsa_sparse_fwd_recompute(
     q: torch.Tensor,
     k: torch.Tensor,
