@@ -1180,14 +1180,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Kimi-K3.1 batch-invariant grouped routed-expert LoRA down projection h = BF16(x @ A[e]^T)");
     m.def("k31_grouped_expert_lora_up_add", &k31_grouped_expert_lora_up_add_cuda,
           "Kimi-K3.1 batch-invariant grouped routed-expert LoRA up projection + residual epilogue");
-    m.def("k31_kda_state_scatter", &k31_kda_state_scatter_cuda,
-          "Kimi-K3.1 bit-exact KDA recurrent+conv state scatter into slot pool (CUDA)");
-    m.def("k31_kda_state_gather", &k31_kda_state_gather_cuda,
-          "Kimi-K3.1 bit-exact KDA recurrent+conv state gather from slot pool (CUDA)");
-    m.def("k31_dsa_cache_scatter", &k31_dsa_cache_scatter_cuda,
-          "Kimi-K3.1 bit-exact DSA paged latent KV + FP8 index cache scatter (CUDA)");
-    m.def("k31_dsa_cache_gather", &k31_dsa_cache_gather_cuda,
-          "Kimi-K3.1 bit-exact DSA paged latent KV + FP8 index cache gather (CUDA)");
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_SM90)
