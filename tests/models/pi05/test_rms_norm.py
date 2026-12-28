@@ -106,7 +106,7 @@ def test_rlinf(monkeypatch):
     """Both forms of RLinf before the rounding, with the modulation as the bias of its layer."""
     if "RLINF" not in os.environ:
         pytest.skip("RLINF is not set")
-    # The module imports its neighbours. The name of RLinf's scheduler is needed only for the import.
+    # The module imports its neighbours, and the scheduler of RLinf, which the norm does not use.
     scheduler = SimpleNamespace(AcceleratorType=None, Worker=None)
     monkeypatch.setitem(sys.modules, "rlinf", ModuleType("rlinf"))
     monkeypatch.setitem(sys.modules, "rlinf.scheduler", scheduler)
