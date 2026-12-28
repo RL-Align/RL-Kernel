@@ -145,6 +145,9 @@ class TestK31AllLinearTargetsAutogradAndSync:
         (out2 * grad_out).sum().backward()
 
         assert torch.equal(out1, out2)
+        assert x1.grad is not None and x2.grad is not None
+        assert ad1.a.grad is not None and ad2.a.grad is not None
+        assert ad1.b.grad is not None and ad2.b.grad is not None
         assert torch.equal(x1.grad, x2.grad)
         assert torch.equal(ad1.a.grad, ad2.a.grad)
         assert torch.equal(ad1.b.grad, ad2.b.grad)
@@ -159,6 +162,7 @@ class TestK31AllLinearTargetsAutogradAndSync:
         y_ref = yb_ref + ad1.scale * d_ref
         (y_ref * grad_out.float()).sum().backward()
 
+        assert x_ref.grad is not None and a_ref.grad is not None and b_ref.grad is not None
         assert torch.allclose(x1.grad.float(), x_ref.grad, atol=2e-2, rtol=2e-2)
         assert torch.allclose(ad1.a.grad.float(), a_ref.grad, atol=2e-2, rtol=2e-2)
         assert torch.allclose(ad1.b.grad.float(), b_ref.grad, atol=2e-2, rtol=2e-2)
@@ -360,3 +364,19 @@ class TestK31AllLinearTargetsAutogradAndSync:
             ad_shared.apply(yb, x, eids, allow_fallback=dev.type != "cuda"),
             ad_rep.apply(yb, x, eids, allow_fallback=dev.type != "cuda"),
         )
+
+
+@requires_cuda
+def test_lora_sync_and_shape_rejections():
+    a = K31LoraAdapter.init(8, 8, 2, alpha=4.0)
+    b = K31LoraAdapter.init(8, 8, 2, alpha=8.0)
+    bundle = K31LayerLoraBundle(0, "kda", True, attention={"a": a, "b": b})
+    with pytest.raises(ValueError, match="mixed alpha"):
+        bundle.export_sync_tensors()
+    x = torch.ones(2, 8, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="leading dimensions"):
+        a.apply(x.reshape(1, 16), x)
+    routed = K31RoutedExpertLoraAdapter.init(2, 8, 8, 2, alpha=4.0)
+    with pytest.raises(ValueError, match="out of range"):
+        routed.apply(x, x, torch.tensor([0, 2**32], device="cuda"))
+    assert torch.equal(lora_epilogue_add(x, x, 0.5), lora_epilogue_add_reference(x, x, 0.5))
