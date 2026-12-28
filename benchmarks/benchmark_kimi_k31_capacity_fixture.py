@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import pathlib
 import time
 
@@ -81,9 +80,9 @@ def main() -> None:
     bf16_widths = [1, 7, 16, 257, 3584, 7168]
     bf16_pass = 0
     for w in bf16_widths:
-        c = synth_bf16(16, w, 12345, row_offset=3, col_offset=5)
+        actual = synth_bf16(16, w, 12345, row_offset=3, col_offset=5)
         g = golden_synth_bf16(16, w, 12345, row_offset=3, col_offset=5)
-        assert torch.equal(c.cpu().view(torch.int16), g.view(torch.int16))
+        assert torch.equal(actual.cpu().view(torch.int16), g.view(torch.int16))
         bf16_pass += 1
 
     mxfp4_widths = [32, 64, 512, 3072, 3584]
@@ -152,21 +151,18 @@ def main() -> None:
         mx_tbps.append(tbps)
         print(f"MXFP4 synth {label.replace(chr(10), ' ')}: CUDA={us:.1f} us ({tbps:.2f} TB/s)")
 
-    # Checksum benchmark vs D2H + SHA-256
+    # Time checksum and D2H separately; they perform different work.
     chk_tensor = synth_bf16(8192, 7168, 99)
     chk_cuda_us = _bench_cuda_us(lambda: fixture_checksum_u64(chk_tensor, 99))
     chk_bytes = chk_tensor.numel() * chk_tensor.element_size()
     chk_tbps = (chk_bytes / (chk_cuda_us * 1e-6)) / 1e12
 
-    def _d2h_sha256():
-        host = chk_tensor.cpu().contiguous().view(torch.uint8).numpy()
-        for row in host:
-            hashlib.sha256(row.tobytes()).digest()
-
-    chk_cpu_us = _bench_cpu_us(_d2h_sha256, iters=3)
+    host = torch.empty_like(chk_tensor, device="cpu", pin_memory=True)
+    host.copy_(chk_tensor)
+    d2h_us = _bench_cpu_us(lambda: host.copy_(chk_tensor), iters=3)
     print(
         f"Checksum 8192x7168: CUDA={chk_cuda_us:.1f} us ({chk_tbps:.2f} TB/s) "
-        f"vs D2H+SHA256={chk_cpu_us:.1f} us ({chk_cpu_us / chk_cuda_us:.1f}x)"
+        f"D2H transfer only={d2h_us:.1f} us"
     )
 
     # 3. Chart 1: Parity & Fixture Integrity
@@ -181,11 +177,11 @@ def main() -> None:
     counts = [bf16_pass, mxfp4_pass, chk_pass, c4, c13]
     colors = ["#2563eb", "#0891b2", "#059669", "#7c3aed", "#d97706"]
     bars = ax1.bar(cats, counts, color=colors, width=0.58)
-    for b, v in zip(bars, counts):
+    for b, count in zip(bars, counts, strict=True):
         ax1.text(
             b.get_x() + b.get_width() / 2,
-            v + max(counts) * 0.03,
-            f"{v}/{v}\n0 bit diff",
+            count + max(counts) * 0.03,
+            f"{count}/{count}\n0 bit diff",
             ha="center",
             va="bottom",
             fontsize=8.5,
@@ -196,15 +192,15 @@ def main() -> None:
     ax1.set_title("Kimi-K3.1 Fixture Synthesis & Integrity (0 Bit Diff)")
     ax1.grid(axis="y", alpha=0.3)
 
-    # Right subplot: Checksum speedup (log scale)
-    m_labels = ["CUDA\nk31_fixture_checksum", "D2H +\nSHA-256"]
-    m_vals = [chk_cuda_us, chk_cpu_us]
+    # Right subplot: Independent latencies (log scale)
+    m_labels = ["CUDA\nk31_fixture_checksum", "D2H only"]
+    m_vals = [chk_cuda_us, d2h_us]
     b2 = ax2.bar(m_labels, m_vals, color=["#059669", "#94a3b8"], width=0.45)
     ax2.set_yscale("log")
-    ax2.set_ylim(10, chk_cpu_us * 4.0)
+    ax2.set_ylim(min(m_vals) / 2, max(m_vals) * 4.0)
     ax2.set_ylabel("Latency (us, log scale)")
-    ax2.set_title(f"8192x7168 BF16 Checksum ({chk_cpu_us / chk_cuda_us:,.0f}x Speedup)")
-    for b, v in zip(b2, m_vals):
+    ax2.set_title("8192x7168 BF16 independent operation latency")
+    for b, v in zip(b2, m_vals, strict=True):
         ax2.text(
             b.get_x() + b.get_width() / 2,
             v * 1.25,
@@ -223,18 +219,30 @@ def main() -> None:
     # 4. Chart 2: Synthesis Bandwidth vs H20 Roofline
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 4.6), dpi=160)
     x = np.arange(len(bf16_shapes))
-    w = 0.36
-    ax1.bar(x - w / 2, bf16_cuda_us, w, label="CUDA k31_fixture_synth_bf16", color="#2563eb")
-    ax1.bar(x + w / 2, bf16_base_us, w, label="PyTorch uniform_ (non-shard-inv)", color="#94a3b8")
+    bar_width = 0.36
+    ax1.bar(
+        x - bar_width / 2,
+        bf16_cuda_us,
+        bar_width,
+        label="CUDA k31_fixture_synth_bf16",
+        color="#2563eb",
+    )
+    ax1.bar(
+        x + bar_width / 2,
+        bf16_base_us,
+        bar_width,
+        label="PyTorch uniform_ (non-shard-inv)",
+        color="#94a3b8",
+    )
     ax1.set_xticks(x)
     ax1.set_xticklabels([s[0] for s in bf16_shapes], fontsize=8.5)
     ax1.set_ylabel("Latency (us)")
     ax1.set_title("BF16 Fixture Synthesis Latency on Original K3.1 Shapes")
     ax1.legend(fontsize=8.5)
     ax1.grid(axis="y", alpha=0.3)
-    for i, (cu, bu) in enumerate(zip(bf16_cuda_us, bf16_base_us)):
+    for i, (cu, bu) in enumerate(zip(bf16_cuda_us, bf16_base_us, strict=True)):
         ax1.text(
-            i - w / 2,
+            i - bar_width / 2,
             cu + max(bf16_base_us) * 0.02,
             f"{cu:.0f}us",
             ha="center",
@@ -242,7 +250,7 @@ def main() -> None:
             fontweight="bold",
         )
         ax1.text(
-            i + w / 2,
+            i + bar_width / 2,
             bu + max(bf16_base_us) * 0.02,
             f"{bu:.0f}us",
             ha="center",
@@ -268,7 +276,7 @@ def main() -> None:
     ax2.set_title("Effective HBM Bandwidth vs H20 4.0 TB/s Roof")
     ax2.legend(fontsize=8.5, loc="upper right")
     ax2.grid(axis="y", alpha=0.3)
-    for b, v in zip(bars, bw_vals):
+    for b, v in zip(bars, bw_vals, strict=True):
         ax2.text(
             b.get_x() + b.get_width() / 2,
             v + 0.08,
@@ -314,7 +322,7 @@ def main() -> None:
     ax1.set_ylabel("Checkpoint Footprint (GB, log scale)")
     ax1.set_title(f"Kimi-K3.1-Pro Checkpoint Breakdown (Total {fp.total_tb_decimal:.2f} TB)")
     ax1.grid(axis="y", alpha=0.3)
-    for b, v in zip(b_fp, comp_gb):
+    for b, v in zip(b_fp, comp_gb, strict=True):
         ax1.text(
             b.get_x() + b.get_width() / 2,
             v * 1.25,
@@ -363,7 +371,7 @@ def main() -> None:
     ax2.set_ylim(0, 320)
     ax2.legend(fontsize=7.8, loc="upper left")
     ax2.grid(axis="y", alpha=0.3)
-    for i, (tot, cap) in enumerate(zip(base_m + lora_m + cache_act, caps)):
+    for i, (tot, cap) in enumerate(zip(base_m + lora_m + cache_act, caps, strict=True)):
         ax2.text(
             i,
             max(tot, cap) + 6,

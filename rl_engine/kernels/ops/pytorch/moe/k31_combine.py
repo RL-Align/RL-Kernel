@@ -42,6 +42,10 @@ def ep_rank_combine(
     ids). ``partial_dtype=torch.bfloat16`` rounds every rank's partial before the cross-rank sum,
     like a BF16 all-to-all / reduce-scatter does.
     """
+    if experts_per_rank <= 0:
+        raise ValueError("experts_per_rank must be positive")
+    if inv.shape[0] == 0:
+        return rows.new_empty((0, rows.shape[1]), dtype=out_dtype)
     ids = expert_ids.long()
     order = torch.argsort(ids, dim=1, stable=True)
     inv_sorted = inv.gather(1, order)
@@ -55,8 +59,12 @@ def ep_rank_combine(
             # 0 + x == x exactly: slots of other ranks do not perturb this rank's partial.
             row = torch.where(mask[:, s : s + 1], row, torch.zeros_like(row))
             partial = row if partial is None else partial + row
+        if partial is None:
+            raise ValueError("expected at least one expert slot")
         partial = partial.to(partial_dtype).float()
         present = mask.any(dim=1, keepdim=True)
         partial = torch.where(present, partial, torch.zeros_like(partial))
         total = partial if total is None else total + partial
+    if total is None:
+        raise ValueError("expected nonnegative expert ids")
     return total.to(out_dtype)

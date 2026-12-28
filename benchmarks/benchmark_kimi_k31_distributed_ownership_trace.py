@@ -29,6 +29,7 @@ from rl_engine.validation.distributed.k31_ownership_trace import (  # noqa: E402
     ep_token_ownership_map,
     ep_token_ownership_map_ref,
     rank_slice_provenance_hash_ref,
+    has_cuda_kernels,
 )
 
 H20_HBM_BW_GBS = 4000.0
@@ -63,6 +64,8 @@ def _cpu_wall_us(fn, *, iters: int = 5) -> float:
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required"
     gpu_name = torch.cuda.get_device_name(0)
+    if "H20" not in gpu_name.split() or not has_cuda_kernels():
+        raise RuntimeError("H20 and native CUDA audit kernels required")
     out_dir = Path("docs/assets/validation/kimi-k31-distributed-ownership-trace")
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -146,7 +149,7 @@ def main() -> None:
     )
     c_flip = compare_distributed_traces(t_ref.events, t_flip.events)
     cases.append(
-        ("1-Bit Flip\nin Tensor Shard", 1 if not c_flip["aligned"] else 0, c_flip["mismatch_kind"])
+        ("1-Bit Flip\nin Tensor Shard", 0 if not c_flip["aligned"] else 1, c_flip["mismatch_kind"])
     )
 
     # Case 4: Silent rank swap
@@ -162,7 +165,7 @@ def main() -> None:
     )
     c_swap = compare_distributed_traces(t_ref.events, t_swap.events)
     cases.append(
-        ("Silent Rank\nOwnership Drift", 1 if not c_swap["aligned"] else 0, c_swap["mismatch_kind"])
+        ("Silent Rank\nOwnership Drift", 0 if not c_swap["aligned"] else 1, c_swap["mismatch_kind"])
     )
 
     # Case 5: Comm order drift (audit)
@@ -178,7 +181,7 @@ def main() -> None:
     )
     c_comm = compare_distributed_traces(t_ref.events, t_comm.events)
     cases.append(
-        ("Non-Canonical\nComm Order", 1 if not c_comm["aligned"] else 0, c_comm["mismatch_kind"])
+        ("Non-Canonical\nComm Order", 0 if not c_comm["aligned"] else 1, c_comm["mismatch_kind"])
     )
 
     # Case 6: Fallback kernel rejected fail-closed in strict mode
@@ -195,7 +198,7 @@ def main() -> None:
         )
     except DistributedOwnershipError:
         fb_rejected = True
-    cases.append(("Strict Mode\nFallback Gate", 1 if fb_rejected else 0, "fail_closed_rejected"))
+    cases.append(("Strict Mode\nFallback Gate", 0 if fb_rejected else 1, "fail_closed_rejected"))
 
     # Case 7: Out-of-range expert ID rejected fail-closed
     bad_topk = topk.clone()
@@ -205,10 +208,12 @@ def main() -> None:
         ep_token_ownership_map(bad_topk, K31_NUM_ROUTED_EXPERTS, 32, fail_on_invalid=True)
     except DistributedOwnershipError:
         bad_rejected = True
-    cases.append(("Out-of-Range\nExpert ID Gate", 1 if bad_rejected else 0, "fail_closed_rejected"))
+    cases.append(("Out-of-Range\nExpert ID Gate", 0 if bad_rejected else 1, "fail_closed_rejected"))
 
     print(f"=== Item 36 Consistency & Fail-Closed Matrix on {gpu_name} ===")
-    for lbl, code, note in cases:
+    if any(code for _, code, _ in cases):
+        raise RuntimeError(f"Gate failures: {[lbl for lbl, code, _ in cases if code]}")
+    for lbl, _, note in cases:
         print(f"  {lbl.replace(chr(10), ' '):30s} -> {note}")
 
     # 2. Performance & Roofline Benchmarks
@@ -299,16 +304,16 @@ def main() -> None:
     # Chart 1: Consistency & Fail-Closed Provenance (disttrace-parity.png)
     # ------------------------------------------------------------------
     fig, ax = plt.subplots(figsize=(12.0, 4.8), dpi=160)
-    x = np.arange(len(cases))
+    positions = np.arange(len(cases))
     bar_vals = [1.0] * len(cases)
     bar_colors = ["#059669" if c[1] == 0 else "#D97706" for c in cases]
-    ax.bar(x, bar_vals, width=0.58, color=bar_colors, edgecolor="#111827", linewidth=0.9)
-    ax.set_xticks(x)
+    ax.bar(positions, bar_vals, width=0.58, color=bar_colors, edgecolor="#111827", linewidth=0.9)
+    ax.set_xticks(positions)
     ax.set_xticklabels([c[0] for c in cases], fontsize=9)
     ax.set_ylim(0, 1.38)
     ax.set_yticks([])
     for idx, (_, code, note) in enumerate(cases):
-        tag_txt = "0-BIT\nEXACT" if code == 0 else "CAUGHT /\nREJECTED"
+        tag_txt = "VERIFIED" if code == 0 else "FAILED"
         ax.text(
             idx,
             0.52,
@@ -353,7 +358,7 @@ def main() -> None:
     sps = [float(r["speedup"]) for r in perf_rows]
 
     h = 0.36
-    ax1.barh(y - h / 2, ba_us, h, label="Baseline (D2H+SHA256 / PyTorch Eager)", color="#94A3B8")
+    ax1.barh(y - h / 2, ba_us, h, label="D2H+SHA256 / eager without digest", color="#94A3B8")
     ax1.barh(y + h / 2, cu_us, h, label="K3.1 CUDA Kernel (us)", color="#2563EB")
     ax1.set_xscale("log")
     ax1.set_yticks(y)
@@ -361,7 +366,7 @@ def main() -> None:
     ax1.invert_yaxis()
     ax1.set_xlabel("Latency (us, log scale -- lower is better)")
     ax1.set_title("CUDA Kernel vs Baseline Latency")
-    for idx, (c_val, sp) in enumerate(zip(cu_us, sps)):
+    for idx, (c_val, sp) in enumerate(zip(cu_us, sps, strict=True)):
         ax1.text(
             c_val * 1.15,
             idx + h / 2,
@@ -374,8 +379,8 @@ def main() -> None:
     ax1.grid(axis="x", alpha=0.3)
     ax1.legend(loc="lower right", fontsize=8.3)
 
-    cols = ["#059669" if b >= 2.5 else "#0284C7" for b in bw_tbs]
-    ax2.barh(y, bw_tbs, 0.55, color=cols)
+    colors = ["#059669" if b >= 2.5 else "#0284C7" for b in bw_tbs]
+    ax2.barh(y, bw_tbs, 0.55, color=colors)
     ax2.axvline(
         4.0, color="#DC2626", linestyle="--", linewidth=1.4, label="H20 HBM3 Peak (4.0 TB/s)"
     )
