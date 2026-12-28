@@ -101,7 +101,9 @@ and with the adapter.
 
 - **Repeats** — Four processes of `diffusers` gave equal velocity and hint errors at every step. The
   errors of the two blocks differ between processes, in relative L2 by at most 1.8e-4 without and
-  1.6e-3 with the adapter.
+  1.6e-3 with the adapter, and in the largest error over RMS by at most 0.057 and 0.27. With one
+  process instead of four, a limit for the error over RMS could be up to 21 % lower, and one for the
+  relative L2 up to 0.5 % lower.
 - **vLLM-Omni** — It does not repeat the bits of Diffusers: velocity and hints differ at every step.
   The cause is not found. The control, the timestep of another step, differs from `diffusers_bf16`
   at least 3.4 times as much as the engine does at the same step and branch.
