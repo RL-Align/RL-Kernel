@@ -30,7 +30,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -89,14 +89,7 @@ class StepRecord:
     chain_sha256: str
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "index": self.index,
-            "sigma": dict(self.sigma),
-            "sigma_next": dict(self.sigma_next),
-            "velocity_sha256": dict(self.velocity_sha256),
-            "latent_sha256": dict(self.latent_sha256),
-            "chain_sha256": self.chain_sha256,
-        }
+        return asdict(self)
 
 
 def _chain(previous: str, body: Mapping[str, Any]) -> str:

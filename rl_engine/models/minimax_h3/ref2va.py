@@ -37,7 +37,7 @@ state (``qwen3vl_layer50_contract``) are other rows; this row consumes their out
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 import numpy as np
@@ -425,13 +425,7 @@ class ReferenceBlock:
     audio_rows: int = 0  # channel-major rows of the soundtrack (audio, or video with sound)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "kind": self.kind,
-            "latent_frames": self.latent_frames,
-            "latent_height": self.latent_height,
-            "latent_width": self.latent_width,
-            "audio_rows": self.audio_rows,
-        }
+        return asdict(self)
 
 
 def reference_blocks(

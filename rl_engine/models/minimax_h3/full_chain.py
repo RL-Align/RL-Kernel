@@ -53,7 +53,7 @@ import math
 import platform
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
@@ -169,13 +169,7 @@ class DriftInjection:
             raise ValueError("a stage injection needs a component and no step / module")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "stage": self.stage,
-            "component": self.component,
-            "step": self.step,
-            "module": self.module,
-            "row": self.row,
-        }
+        return asdict(self)
 
 
 _INT_VIEW = {

@@ -29,7 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -142,14 +142,7 @@ class GraphNode:
     precision: str  # "fp32" or "bf16": the declared compute precision at the node
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "path": self.path,
-            "stage": self.stage,
-            "layer": self.layer,
-            "node": self.node,
-            "row": self.row,
-            "precision": self.precision,
-        }
+        return asdict(self)
 
 
 # Checkpoint-compatible FP32 boundary for block nodes: everything in the blocks is BF16.
