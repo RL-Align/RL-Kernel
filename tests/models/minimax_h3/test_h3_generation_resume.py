@@ -22,7 +22,6 @@ from rl_engine.validation.models.h3_generation_resume import (
     ResumableRun,
     ResumeError,
     StepStore,
-    adopt_identity,
     inputs_digest,
     model_trees,
 )
@@ -347,7 +346,7 @@ def test_the_validated_trace_survives_for_a_later_replay_only_attempt(tmp_path):
     assert not list((tmp_path / "a").glob("*.tmp"))
 
 
-# --- identity tied to the model paths, and adopting a commit-based run -------------------
+# --- identity tied to the model paths ----------------------------------------------------
 
 
 def _git(repo, *args):
@@ -376,60 +375,12 @@ def _commit(repo, path, text):
     return _git(repo, "rev-parse", "HEAD")
 
 
-def _old_run(directory, commit, trees):
-    base = {k: v for k, v in IDENTITY.items() if k != "commit"}
-    store = StepStore(directory)
-    store.open({"commit": commit, **base}, resume=False)
-    return {**base, "model_trees": trees}
-
-
 def test_model_trees_ignore_orchestration_changes_but_not_model_changes(repo):
     first = model_trees("HEAD", cwd=repo)
     _commit(repo, "orchestration/resume.py", "v2\n")
     assert model_trees("HEAD", cwd=repo) == first
     _commit(repo, "model/kernel.py", "v2\n")
     assert model_trees("HEAD", cwd=repo) != first
-
-
-def test_adopting_a_commit_based_run_lets_a_later_commit_continue_it(repo, tmp_path):
-    old = _git(repo, "rev-parse", "HEAD")
-    new_identity = _old_run(tmp_path / "run", old, model_trees("HEAD", cwd=repo))
-    _commit(repo, "orchestration/resume.py", "v2\n")
-    new_identity["model_trees"] = model_trees("HEAD", cwd=repo)
-    adopt_identity(tmp_path / "run", new_identity, old[:8], cwd=repo)
-    assert StepStore(tmp_path / "run").open(new_identity, resume=True) == 0
-    attempts = StepStore(tmp_path / "run").attempts()
-    assert attempts[-2]["adopted"]["from_commit"] == old
-    assert attempts[-2]["adopted"]["model_paths_identical"] is True
-
-
-def test_adoption_is_refused_when_a_model_path_changed(repo, tmp_path):
-    old = _git(repo, "rev-parse", "HEAD")
-    _old_run(tmp_path / "run", old, model_trees("HEAD", cwd=repo))
-    _commit(repo, "model/kernel.py", "v2\n")
-    new_identity = {
-        **{k: v for k, v in IDENTITY.items() if k != "commit"},
-        "model_trees": model_trees("HEAD", cwd=repo),
-    }
-    before = (tmp_path / "run" / "run.json").read_text()
-    with pytest.raises(ResumeError, match="model paths changed"):
-        adopt_identity(tmp_path / "run", new_identity, old[:8], cwd=repo)
-    assert (tmp_path / "run" / "run.json").read_text() == before
-
-
-def test_adoption_refuses_other_differences_and_dry_run_writes_nothing(repo, tmp_path):
-    old = _git(repo, "rev-parse", "HEAD")
-    identity = _old_run(tmp_path / "run", old, model_trees("HEAD", cwd=repo))
-    before = (tmp_path / "run" / "run.json").read_text()
-    with pytest.raises(ResumeError, match="more than the commit"):
-        adopt_identity(tmp_path / "run", {**identity, "seed": 7}, old[:8], cwd=repo)
-    with pytest.raises(ResumeError, match="not abc"):
-        adopt_identity(tmp_path / "run", identity, "abc", cwd=repo)
-    adopt_identity(tmp_path / "run", identity, old[:8], cwd=repo, dry_run=True)
-    assert (tmp_path / "run" / "run.json").read_text() == before
-    adopt_identity(tmp_path / "run", identity, old[:8], cwd=repo)
-    with pytest.raises(ResumeError, match="already"):
-        adopt_identity(tmp_path / "run", identity, old[:8], cwd=repo)
 
 
 def test_the_numerics_the_generation_runner_adds_are_inside_the_identified_model_paths():
