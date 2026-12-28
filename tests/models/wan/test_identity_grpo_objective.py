@@ -307,7 +307,11 @@ def _valid_loss_inputs(batch=2):
 
 @pytest.mark.parametrize("bound, sign", [(1.001, 1), (0.999, -1)], ids=["above", "below"])
 def test_gradient_at_the_clip_bound(bound, sign):
-    """A ratio on the bound keeps its full gradient; one FP32 step outside, it has none."""
+    """One FP32 step inside the bound the gradient is full, one step outside it is zero.
+
+    On the bound it is full or half: ``clamp`` passes the gradient there up to torch 2.13, and
+    not in 2.14.
+    """
     bound = torch.tensor(bound, dtype=torch.float32)
     log_prob = bound.double().log().float() + torch.linspace(-4e-7, 4e-7, 81)
     count = len(log_prob)
@@ -325,6 +329,10 @@ def test_gradient_at_the_clip_bound(bound, sign):
     inside = ratio * sign <= bound * sign
     gradient = torch.autograd.grad(result.loss, log_prob)[0].double() * count
     expected = torch.where(inside, -2.0 * sign * ratio.double(), 0)
+    on_bound = ratio == bound
+    half = on_bound & (gradient.abs() < 0.75 * expected.abs())
+    assert half.any() == half[on_bound].all()  # The same share for each of them.
+    expected = torch.where(half, expected / 2, expected)
     torch.testing.assert_close(gradient, expected, rtol=1e-6, atol=0)
 
 
