@@ -1104,6 +1104,12 @@ def sparse_attention_reference(
     return out
 
 
+#: query rows per call of :func:`sparse_attention_latent_rows`. The kernel runs one block per (row,
+#: head): 16 rows of a TP8 rank are 192 blocks, about one per SM, and the calls run one by one.
+#: 64 rows expand to about 0.8 GiB of K / V at 2048 keys.
+DECODE_ATTENTION_ROWS = 64
+
+
 @traced("sparse_attention")
 def sparse_attention_latent_rows(
     q: Tensor,
@@ -1114,7 +1120,7 @@ def sparse_attention_latent_rows(
     *,
     scale: float,
     max_valid: int,
-    chunk: int = 16,
+    chunk: int = DECODE_ATTENTION_ROWS,
 ) -> Tensor:
     """:func:`sparse_attention` when every query row has its own latent table (a decode batch):
     query ``t`` reads ``latent[rows[t], idx[t]]``. Only the selected latent rows go through

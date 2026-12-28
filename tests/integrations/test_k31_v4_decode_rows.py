@@ -103,6 +103,7 @@ def test_batched_decode_equals_per_request(device, lens, topk, monkeypatch):
     assert got.dtype == want.dtype == torch.float32
     assert torch.equal(_bits(got), _bits(want))
     # chunk sizes are not part of the arithmetic
+    assert torch.equal(_bits(_batched(case, d, chunk=16)[1]), _bits(want))
     monkeypatch.setattr(sm, "INDEXER_ROWS_BYTES", 1)
     assert torch.equal(_bits(_batched(case, d, chunk=1)[1]), _bits(want))
 
