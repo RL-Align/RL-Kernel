@@ -106,8 +106,11 @@ def worker(monkeypatch):
             for item in worker.sent.items():
                 on_bucket_received([item], False)
 
-    package = "verl.workers.rollout.vllm_rollout.bucketed_weight_transfer"
-    monkeypatch.setattr(f"{package}.BucketedWeightReceiver", Receiver)
+    try:
+        from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
+    except ImportError:
+        from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+    monkeypatch.setattr(bucketed_weight_transfer, "BucketedWeightReceiver", Receiver)
     return worker
 
 
