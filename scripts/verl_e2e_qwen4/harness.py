@@ -26,12 +26,18 @@ from typing import Any, Mapping, Sequence
 import torch
 
 from rl_engine.contracts.profiles.precision.qwen4 import Endpoint, PrecisionPair, Profile
+from rl_engine.integrations.qwen4.verl_veomni.kv_fp4 import DEFAULT_KV_RECIPE_ID
 from rl_engine.models.qwen4.spec import (
     CONFIG_SHA256,
     MODEL_ID,
     REVISIONS,
     TOKENIZER_SHA256,
     validate_architecture,
+)
+from rl_engine.validation.models.qwen4_strict_logp_gate import (
+    LayerTraceRecord,
+    WeightVersionMeta,
+    evaluate_qwen4_strict_logp_gate,
 )
 
 DEFAULT_PROMPTS: tuple[str, ...] = (
@@ -41,7 +47,6 @@ DEFAULT_PROMPTS: tuple[str, ...] = (
     "Summarize the difference between Gated DeltaNet recurrent state and paged KV cache.",
 )
 
-DEFAULT_KV_RECIPE_ID = "e4m3-per16/nvfp4-roundtrip-v1"
 PINNED_VERL_REVISION = "73b8661"
 THROUGHPUT_PLANNING_THRESHOLD = 0.90
 
@@ -371,6 +376,45 @@ def summarize_ab_perf(
         "meets_90pct_planning_threshold": ratio >= THROUGHPUT_PLANNING_THRESHOLD,
         "threshold": THROUGHPUT_PLANNING_THRESHOLD,
     }
+
+
+def evaluate_strict_gate_with_qw4_53(
+    *,
+    rollout_logprobs: torch.Tensor,
+    actor_logprobs: torch.Tensor,
+    weight_version: WeightVersionMeta | Mapping[str, Any],
+    active_mask: torch.Tensor | None = None,
+    rollout_traces: Sequence[LayerTraceRecord | Mapping[str, Any]] = (),
+    actor_traces: Sequence[LayerTraceRecord | Mapping[str, Any]] = (),
+    precision_pair: PrecisionPair | Mapping[str, Any] | None = None,
+    require_release_profile: bool = False,
+    require_traces: bool = False,
+) -> dict[str, Any]:
+    """Delegate strict bitwise logprob gating to merged QW4-53 (#1136)."""
+    return evaluate_qwen4_strict_logp_gate(
+        rollout_logprobs=rollout_logprobs,
+        actor_logprobs=actor_logprobs,
+        weight_version=weight_version,
+        active_mask=active_mask,
+        rollout_traces=rollout_traces,
+        actor_traces=actor_traces,
+        precision_pair=precision_pair,
+        require_release_profile=require_release_profile,
+        require_traces=require_traces,
+    )
+
+
+def compare_with_qw4_65(
+    native: Mapping[str, Any],
+    rlk: Mapping[str, Any],
+    *,
+    warmup: int = 0,
+    repeat_native: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Delegate paired GRPO perf comparison to merged QW4-65 (#1120)."""
+    from benchmarks.e2e.qwen4_perf import compare
+
+    return compare(native, rlk, warmup=warmup, repeat_native=repeat_native)
 
 
 def _extract_prompt_logprobs(output: Any) -> list[float]:

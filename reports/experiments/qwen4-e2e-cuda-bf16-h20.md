@@ -2,14 +2,15 @@
 
 Date: 2026-12-24  
 Work item: RFC #923 `QW4-61` (`qwen4_e2e_cuda_bf16`, CUDA)  
-Branch: `feat/qw4-61-e2e-cuda-bf16` (base `upstream/test-qwen4-35b-a3b` @ `ae642c06`)
+Branch: `feat/qw4-61-e2e-cuda-bf16` (base `upstream/test-qwen4-35b-a3b` @ `7d2e38e7`)
 
 > **Status summary:** Checkpoint verification, 40-layer BF16 weight loading/memory sizing on
 > 2 × NVIDIA H20 (96 GB), **full 40-layer BF16 `nvfp4` vs `auto` teacher-forced vLLM rollout
 > logprob comparison** (on `aic-n02`, zero expert quantization), launcher alignment with
-> `verl @ 73b8661` (shared with `#1120`), and paired A/B harness unit tests are **validated**.
-> Paired 1/10/200-step `verl @ 73b8661` GRPO runs remain **pending** (`#1246`, `QW4-50`, `#1121`,
-> `#1119`, `#1136`, `#1120`).
+> `verl @ 73b8661` (shared with `#1120`), integration of merged upstream contracts (`#1246`,
+> `#1136`, `#1120`), and paired A/B harness unit tests are **validated**. Paired 1/10/200-step
+> `verl @ 73b8661` GRPO runs remain **pending** (Path A runtime env; Path B needs `QW4-50` and
+> `#1121`).
 
 ---
 
@@ -123,8 +124,9 @@ composition tested against `verl @ 73b8661`:
 | `QW4-01` checkpoint SHA-256 & `validate_architecture` | ✅ Validated | `config_matches_qw4_01=true`, `tokenizer_matches_qw4_01=true` |
 | 40-layer BF16 weight load & VRAM sizing on 2 × H20 (`TP=2`) | ✅ Validated | `33.59 GiB/GPU` weights, `17.08–17.19 GiB/GPU` KV @ `0.55` util |
 | 40-layer BF16 `nvfp4` vs `auto` teacher-forced vLLM probe | ✅ Validated | `73/73` mismatch, `max_abs_diff=2.7320`, `k3_kl=0.0553`, all finite |
-| Paired A/B contract harness & launcher (`DRY_RUN=1`) | ✅ Validated | `tests/validation/e2e/test_qwen4_e2e_cuda_bf16.py` (6/6 passed) |
+| Paired A/B contract harness & launcher (`DRY_RUN=1`) | ✅ Validated | `tests/validation/e2e/test_qwen4_e2e_cuda_bf16.py` (7/7 passed) |
+| Upstream `QW4-07`/`QW4-53`/`QW4-65`/`QW4-54` contracts | ✅ Merged & wired | `DEFAULT_KV_RECIPE_ID="e4m3-per16/vllm-90d317c0"`, `evaluate_strict_gate_with_qw4_53`, `compare_with_qw4_65` (rebased onto `7d2e38e7`) |
 | `VLLM_BATCH_INVARIANT=1` on dilated PLE | ℹ️ Upstream guard | Disabled by design in vLLM (`short_conv_attn.py:144-156`); separate from `RL_KERNEL_QWEN4_ROLLOUT=strict` (`#1121`) |
 | `verl @ 73b8661` Hydra overrides (`#1120` alignment) | ✅ Updated | `actor_rollout_ref.actor.{veomni,rlkernel}.*`, `+...engine_kwargs.vllm.kv_cache_dtype`, `disable_log_stats=false` |
-| Path A (`verl @ 73b8661 + VeOmni`) 1/10/200-step GRPO | ⏳ Pending | Needs `verl @ 73b8661` + `VeOmni` + `#1246` (`QW4-07`) + `QW4-03`/`QW4-49`/`QW4-55` |
-| Path B (`verl @ 73b8661 + RL-Kernel`) strict 0-mismatch A/B | ⏳ Pending | Needs `QW4-50`, `#1121` (`QW4-48`), `#1119` (`QW4-54`), `#1136` (`QW4-53`), `#1120` (`QW4-65`) |
+| Path A (`verl @ 73b8661 + VeOmni`) 1/10/200-step GRPO | ⏳ Pending | Needs `verl @ 73b8661` + `VeOmni` runtime env & 8-GPU GRPO run (`#1246` merged) |
+| Path B (`verl @ 73b8661 + RL-Kernel`) strict 0-mismatch A/B | ⏳ Pending | Needs `QW4-50` & `#1121` (`QW4-48`); `#1119`, `#1136`, `#1120` merged |

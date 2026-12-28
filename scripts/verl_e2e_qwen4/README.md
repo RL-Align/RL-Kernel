@@ -55,8 +55,14 @@ DRY_RUN=1 STAGE=ab_10step ARM=both KV_FP4=on \
   `0.55` util, zero expert quantization), full 40-layer BF16 `nvfp4` vs `auto` teacher-forced
   vLLM probe on `aic-n02` (`73/73` mismatch, `max_abs_diff=2.7320`, `k3_kl=0.0553`, all finite),
   and A/B contract harness unit tests.
+- **Merged upstream contracts wired into `harness.py` (rebased onto `7d2e38e7`):**
+  - `#1246` (`QW4-07`): imports canonical `DEFAULT_KV_RECIPE_ID = "e4m3-per16/vllm-90d317c0"`.
+  - `#1136` (`QW4-53`): `evaluate_strict_gate_with_qw4_53()` delegates to
+    `rl_engine.validation.models.qwen4_strict_logp_gate.evaluate_qwen4_strict_logp_gate`.
+  - `#1120` (`QW4-65`): `compare_with_qw4_65()` delegates to `benchmarks.e2e.qwen4_perf.compare`.
+  - `#1119` (`QW4-54`): merged on `test-qwen4-35b-a3b` (sync / R3 + QSA replay).
 - **Pending / Notes:** vLLM `0.35.0rc1` intentionally disables `VLLM_BATCH_INVARIANT=1` for
   dilated `PLE_SHORT_CONV_ATTN`, which is separate from `#1121`'s
   `RL_KERNEL_QWEN4_ROLLOUT=strict` end-to-end parity setting (see
   `reports/experiments/qwen4-e2e-cuda-bf16-h20.md`). Full 1/10/200-step `verl @ 73b8661` Path A
-  and Path B strict zero-mismatch A/B GRPO runs remain pending.
+  and Path B strict zero-mismatch A/B GRPO runs remain pending (`QW4-50`, `#1121`).

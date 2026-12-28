@@ -195,3 +195,39 @@ def test_launcher_dry_run_both_arms():
     assert proc.stdout.count("data.train_batch_size=64") == 2
     assert proc.stdout.count("actor_rollout_ref.actor.ppo_mini_batch_size=64") == 2
     assert proc.stdout.count("actor_rollout_ref.rollout.n=8") == 2
+
+
+def test_qw4_07_recipe_and_qw4_53_strict_gate_integration():
+    assert harness.DEFAULT_KV_RECIPE_ID == "e4m3-per16/vllm-90d317c0"
+    assert callable(harness.compare_with_qw4_65)
+
+    wv = {
+        "trainer_mode": "sync_colocate",
+        "actor_weight_version": 1,
+        "rollout_weight_version": 1,
+        "refit_acked": True,
+        "actor_weight_sha256": _SHA,
+        "rollout_weight_sha256": _SHA,
+    }
+    a = torch.tensor([-1.5, -0.25, -3.0, -0.5], dtype=torch.float32)
+    r_ok = harness.evaluate_strict_gate_with_qw4_53(
+        rollout_logprobs=a,
+        actor_logprobs=a.clone(),
+        weight_version=wv,
+        precision_pair=_pair(),
+        require_traces=False,
+    )
+    assert r_ok["passed"] is True
+    assert r_ok["logprobs"]["mismatch_count"] == 0
+
+    b = a.clone()
+    b[0] = torch.nextafter(b[0], torch.tensor(0.0, dtype=torch.float32))
+    r_fail = harness.evaluate_strict_gate_with_qw4_53(
+        rollout_logprobs=b,
+        actor_logprobs=a,
+        weight_version=wv,
+        precision_pair=_pair(),
+        require_traces=False,
+    )
+    assert r_fail["passed"] is False
+    assert r_fail["logprobs"]["mismatch_count"] == 1
