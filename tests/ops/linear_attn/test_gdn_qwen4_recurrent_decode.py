@@ -15,6 +15,7 @@ import torch
 from rl_engine.backends.shared.triton.linear_attn import gated_delta_rule
 from rl_engine.contracts.operators.gdn import GDNContract
 from rl_engine.ops.linear_attn import gated_delta_rule_decode_, gated_delta_rule_recurrent
+from rl_engine.ops.linear_attn.qwen4_gdn_backward import POLICY, qwen4_gdn_training
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -346,14 +347,11 @@ def _decode_all(case, lengths, contract):
 @pytest.mark.parametrize("scale", [0.1, 1.0])
 @pytest.mark.parametrize("lengths", [(1,), (1, 0, 5), (17, 32, 65)])
 def test_train_profile_equals_training_forward_before_the_bf16_cast(lengths, scale):
-    training = pytest.importorskip(
-        "rl_engine.ops.linear_attn.qwen4_gdn_backward", reason="needs QW4-18 (#1019)"
-    )
     case = _train_case(lengths, scale)
     qkv, a, b, params, bank, slots, cu = case
     with torch.no_grad():
-        want_out, want_bank = training.qwen4_gdn_training(
-            qkv, a, b, *params, bank, slots, cu, contract=CONTRACT, gradient_policy=training.POLICY
+        want_out, want_bank = qwen4_gdn_training(
+            qkv, a, b, *params, bank, slots, cu, contract=CONTRACT, gradient_policy=POLICY
         )
         got_out, got_bank = gated_delta_rule_recurrent(
             qkv, a, b, *params, bank, slots, cu, contract=TRAIN_CONTRACT
