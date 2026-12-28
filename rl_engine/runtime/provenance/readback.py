@@ -219,7 +219,13 @@ def collect_dotted_path_evidence(
 
 
 def canonical_json(value: Any) -> str:
-    """Return canonical compact JSON shared by fingerprints and digests."""
+    """Return canonical compact JSON shared by fingerprints and digests.
+
+    Non-ASCII text is preserved as UTF-8 (``ensure_ascii=False``) because this
+    byte stream defines the stable canonical hash contract. Flatten helpers
+    intentionally escape non-ASCII scalar text with ``ensure_ascii=True`` so
+    serialized auxiliary evidence stays printable ASCII.
+    """
     return json.dumps(
         value,
         sort_keys=True,
@@ -280,6 +286,25 @@ def _require_exact_keys(mapping: Mapping[str, Any], keys: tuple[str, ...], name:
     if extra:
         parts.append(f"extra {extra}")
     raise ValueError(f"{name} keys mismatch: {', '.join(parts)}")
+
+
+def normalize_reason_tuple(value: Any, name: str) -> tuple[str, ...]:
+    """Validate fallback-reason/diagnostic tuples and return sorted unique strings.
+
+    Every entry must be a string whose ``.strip()`` is non-empty. Valid entries are
+    preserved verbatim (never stripped) so stored text and canonical hashes remain
+    stable for already-accepted reasons.
+    """
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValueError(f"{name} must be a tuple of strings")
+    reasons: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError(f"{name} must be a tuple of strings")
+        if not item.strip():
+            raise ValueError(f"{name} entries must be non-empty strings")
+        reasons.append(item)
+    return tuple(sorted(set(reasons)))
 
 
 def _probe_get(obj: Any, name: str) -> Any:
@@ -1028,10 +1053,10 @@ class SplitPolicyReadback:
                 raise ValueError(f"SplitPolicyReadback.{name} must be str or None")
         if not isinstance(self.fallback, bool):
             raise ValueError("SplitPolicyReadback.fallback must be bool")
-        reasons = self.fallback_reasons
-        if not isinstance(reasons, (list, tuple)) or any(not isinstance(v, str) for v in reasons):
-            raise ValueError("SplitPolicyReadback.fallback_reasons must be a tuple of str")
-        object.__setattr__(self, "fallback_reasons", tuple(sorted(set(reasons))))
+        reasons = normalize_reason_tuple(
+            self.fallback_reasons, "SplitPolicyReadback.fallback_reasons"
+        )
+        object.__setattr__(self, "fallback_reasons", reasons)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1066,6 +1091,7 @@ class SplitPolicyReadback:
         reasons = mapping["fallback_reasons"]
         if not isinstance(reasons, (list, tuple)):
             raise ValueError("SplitPolicyReadback.fallback_reasons must be a list or tuple")
+        reasons = normalize_reason_tuple(reasons, "SplitPolicyReadback.fallback_reasons")
         return cls(
             split_kind=mapping["split_kind"],
             requested_mode=mapping["requested_mode"],
@@ -1079,7 +1105,7 @@ class SplitPolicyReadback:
             downcast_at=mapping["downcast_at"],
             source=mapping["source"],
             fallback=mapping["fallback"],
-            fallback_reasons=tuple(reasons),
+            fallback_reasons=reasons,
         )
 
 
@@ -1332,6 +1358,10 @@ def flatten_scalar_text(value: Any, *, last_segment: str = "") -> str | None:
     Enum-unwrapped value). Returns ``None`` only for an empty string at a
     ``fallback_reason``/``fallback_reasons`` tail, which flattening omits;
     unsupported value types raise ``ValueError``.
+
+    Unlike ``canonical_json`` (which preserves UTF-8 via ``ensure_ascii=False``
+    for the stable hash contract), flattening escapes non-ASCII scalar text with
+    ``ensure_ascii=True`` so auxiliary evidence stays printable ASCII.
     """
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -1381,6 +1411,8 @@ def _flatten_into(out: dict[str, str], path: str, value: Any, depth: int) -> Non
             return
         if all(_is_scalar(item) for item in value):
             converted = [_scalar_json_value(item) for item in value]
+            # Auxiliary flattened list text is printable ASCII; canonical JSON
+            # hashing keeps ensure_ascii=False as the stable digest contract.
             text = json.dumps(
                 converted,
                 sort_keys=True,
@@ -1392,10 +1424,10 @@ def _flatten_into(out: dict[str, str], path: str, value: Any, depth: int) -> Non
             return
         _emit_flat(out, f"{path}_sha256", _sha256_value(value))
         return
-    text = flatten_scalar_text(value, last_segment=last_segment)
-    if text is None:
+    scalar_text = flatten_scalar_text(value, last_segment=last_segment)
+    if scalar_text is None:
         return
-    _emit_flat(out, path, text)
+    _emit_flat(out, path, scalar_text)
 
 
 def flatten_provenance(
@@ -1414,7 +1446,115 @@ def flatten_provenance(
     return out
 
 
-_FALSE_TEXT = frozenset({"false", "0", "no", "off"})
+FALSE_LIKE_TEXT = frozenset(
+    {
+        "",
+        "false",
+        "0",
+        "no",
+        "off",
+        "none",
+        "null",
+        "nil",
+        "n/a",
+        "na",
+        "disabled",
+        "disable",
+        "unused",
+        "not_used",
+        "never",
+        "not_applicable",
+        "[]",
+        "{}",
+    }
+)
+FALLBACK_SENTINEL_VALUES = frozenset({"fallback", "fallback_used", "used_fallback"})
+FALLBACK_POLICY_KEYS = frozenset(
+    {
+        "allow_fallback",
+        "no_fallback",
+        "disable_fallback",
+        "fallback_policy",
+        "fallback_enabled",
+        "fallback_allowed",
+        "fallback_supported",
+        "fallback_guard",
+        "fallback_budget",
+        "fallback_count",
+        "fallback_strategy",
+        "fallback_mode",
+        "enable_fallback",
+        "forbid_fallback",
+        "fallback_config",
+    }
+)
+
+
+def is_false_like_text(value: str) -> bool:
+    """Return True when ``value`` is a shared false-like scalar text."""
+    return isinstance(value, str) and value.strip().lower() in FALSE_LIKE_TEXT
+
+
+def is_false_like_value(value: Any) -> bool:
+    """Return True for false-like bools/numbers/text/empty containers/None."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, str):
+        return is_false_like_text(value)
+    if isinstance(value, (int, float)):
+        return value == 0
+    if isinstance(value, (list, tuple, Mapping)):
+        return len(value) == 0
+    return False
+
+
+def classify_fallback_key(key: str) -> str | None:
+    """Classify a mapping key as policy/reason/occurrence fallback evidence.
+
+    Policy/negation keys are exempt from direct fallback assertions (their
+    nested values are still scanned recursively). Remaining keys containing a
+    ``fallback`` token are reason keys when their final token is ``reason(s)``
+    and occurrence keys otherwise.
+    """
+    if not isinstance(key, str) or not key:
+        return None
+    segments = [part.strip().lower() for part in key.split(".")]
+    tokens = _tokens(key)
+    joined_tokens = "_".join(tokens)
+    if (
+        any(segment in FALLBACK_POLICY_KEYS for segment in segments if segment)
+        or joined_tokens in FALLBACK_POLICY_KEYS
+    ):
+        return "policy"
+    fallback_like = (
+        "fallback" in tokens
+        or (bool(segments) and segments[-1] == "fallback")
+        or key.strip().lower().endswith(("_fallback", ".fallback"))
+    )
+    if not fallback_like:
+        return None
+    if tokens and tokens[-1] in {"reason", "reasons"}:
+        return "reason"
+    return "occurrence"
+
+
+def aux_fallback_violation(key: str, value: str) -> bool:
+    """Return True when an auxiliary scalar key/value violates fallback policy."""
+    kind = classify_fallback_key(key)
+    if kind == "policy":
+        return False
+    if not isinstance(value, str):
+        return False
+    lowered = value.strip().lower()
+    if lowered in FALLBACK_SENTINEL_VALUES:
+        return True
+    if kind is None:
+        return False
+    if not value.strip() or lowered in FALSE_LIKE_TEXT:
+        return False
+    return True
 
 
 def scan_fallback(provenance: Any) -> tuple[bool, tuple[str, ...]]:
@@ -1424,7 +1564,7 @@ def scan_fallback(provenance: Any) -> tuple[bool, tuple[str, ...]]:
     def collect_reason_element(element: Any) -> None:
         nonlocal fallback
         if isinstance(element, str):
-            if element.strip():
+            if element.strip() and not is_false_like_text(element):
                 fallback = True
                 reasons.add(element)
         elif isinstance(element, (list, tuple)):
@@ -1456,62 +1596,63 @@ def scan_fallback(provenance: Any) -> tuple[bool, tuple[str, ...]]:
                 fallback = True
         elif element is not None:
             text = str(element)
-            if text:
+            if text.strip() and not is_false_like_text(text):
                 fallback = True
                 reasons.add(text)
+
+    def handle_reason_value(item: Any) -> None:
+        nonlocal fallback
+        if isinstance(item, str):
+            if item.strip() and not is_false_like_text(item):
+                fallback = True
+                reasons.add(item)
+        elif isinstance(item, (list, tuple)):
+            if item:
+                fallback = True
+            for element in item:
+                collect_reason_element(element)
+        elif isinstance(item, bool):
+            if item:
+                fallback = True
+        elif isinstance(item, Mapping):
+            if item:
+                collect_reason_element(item)
+        elif item is not None:
+            text = str(item)
+            if text.strip() and not is_false_like_text(text):
+                fallback = True
+                reasons.add(text)
+
+    def handle_occurrence_value(item: Any) -> None:
+        nonlocal fallback
+        if isinstance(item, bool):
+            if item:
+                fallback = True
+        elif isinstance(item, str):
+            if item.strip() and not is_false_like_text(item):
+                fallback = True
+        elif isinstance(item, (int, float)):
+            if item != 0:
+                fallback = True
+        elif isinstance(item, (list, tuple, Mapping)):
+            if len(item) > 0:
+                fallback = True
+        elif item is not None:
+            fallback = True
 
     def visit(value: Any) -> None:
         nonlocal fallback
         if isinstance(value, Mapping):
             for key, item in value.items():
                 if isinstance(key, str):
-                    low = key.lower()
-                    toks = set(_tokens(key))
-                    is_reason_key = "fallback" in toks and ("reason" in toks or "reasons" in toks)
-                    is_fallback_key = (
-                        "fallback" in toks
-                        or low.endswith("_fallback")
-                        or low.endswith(".fallback")
-                        or low.endswith("_fallback_reason")
-                        or low.endswith("_fallback_reasons")
-                        or is_reason_key
-                    )
-                    if is_fallback_key:
-                        if is_reason_key:
-                            if isinstance(item, str):
-                                if item.strip() and item.strip().lower() not in _FALSE_TEXT:
-                                    fallback = True
-                                    reasons.add(item)
-                            elif isinstance(item, (list, tuple)):
-                                if item:
-                                    fallback = True
-                                for element in item:
-                                    collect_reason_element(element)
-                            elif isinstance(item, bool):
-                                if item:
-                                    fallback = True
-                            elif item is not None:
-                                if isinstance(item, Mapping):
-                                    if item:
-                                        collect_reason_element(item)
-                                else:
-                                    fallback = True
-                                    reasons.add(str(item))
-                        else:
-                            if isinstance(item, bool):
-                                if item:
-                                    fallback = True
-                            elif isinstance(item, str):
-                                if item.strip() and item.strip().lower() not in _FALSE_TEXT:
-                                    fallback = True
-                            elif isinstance(item, (int, float)):
-                                if item != 0:
-                                    fallback = True
-                            elif isinstance(item, (list, tuple, Mapping)):
-                                if len(item) > 0:
-                                    fallback = True
-                            elif item is not None:
-                                fallback = True
+                    kind = classify_fallback_key(key)
+                    if kind == "reason":
+                        handle_reason_value(item)
+                    elif kind == "occurrence":
+                        handle_occurrence_value(item)
+                    elif kind != "policy" and isinstance(item, str):
+                        if item.strip().lower() in FALLBACK_SENTINEL_VALUES:
+                            fallback = True
                 visit(item)
         elif isinstance(value, (list, tuple)):
             for item in value:
@@ -1543,6 +1684,132 @@ def _present_backend(mapping: Any, dotted: str) -> tuple[bool, str]:
 
 
 GEMM_ROLES = frozenset({"gemm", "moe.experts", "moe.shared_expert"})
+
+BACKEND_EVIDENCE_TAILS = frozenset(
+    {
+        "actual_backend",
+        "gemm_backend",
+        "backend_id",
+        "implementation_reference",
+        "concrete_implementation",
+        "factory_reference",
+        "concrete_backend",
+    }
+)
+AUX_SOURCE_SINGLE_PREFIXES = frozenset({"registry", "vllm", "megatron", "vime"})
+
+
+class ActualBackendUnresolvedError(ValueError):
+    """Raised when provenance contains no resolvable actual-backend evidence."""
+
+
+@dataclass(frozen=True)
+class BackendEvidenceEntry:
+    path: str
+    value: str
+    segments: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BackendEvidence:
+    direct: tuple[BackendEvidenceEntry, ...] = ()
+    gemm: tuple[BackendEvidenceEntry, ...] = ()
+    wrapper: tuple[BackendEvidenceEntry, ...] = ()
+    scalar: tuple[BackendEvidenceEntry, ...] = ()
+    component: tuple[BackendEvidenceEntry, ...] = ()
+    record_id: tuple[BackendEvidenceEntry, ...] = ()
+    core: tuple[BackendEvidenceEntry, ...] = ()
+
+
+def strip_aux_source_prefix(segments: tuple[str, ...]) -> tuple[str, ...]:
+    """Strip a recognized auxiliary source prefix (not arbitrary segments)."""
+    if len(segments) >= 2 and segments[:2] == ("operator_readback", "provenance"):
+        return segments[2:]
+    if segments and segments[0] in AUX_SOURCE_SINGLE_PREFIXES:
+        return segments[1:]
+    return segments
+
+
+def _is_sequence_direct_segments(segments: tuple[str, ...]) -> bool:
+    if len(segments) < 3 or segments[:2] != ("execution", "sequences"):
+        return False
+    rest = list(segments[2:])
+    while rest and rest[0].isdigit():
+        rest.pop(0)
+    return tuple(rest) in {("actual_backend",), ("operator", "actual_backend")}
+
+
+def classify_backend_evidence_path(segments: tuple[str, ...], *, aux: bool = False) -> str | None:
+    """Classify a normalized backend-evidence path for raw and aux evidence.
+
+    Returns one of ``direct``, ``gemm``, ``wrapper``, ``scalar``, ``component``,
+    ``record_id`` or ``None``. Auxiliary paths have a recognized source prefix
+    stripped first; raw provenance paths are relative to the evidence root.
+    """
+    segs = tuple(segments)
+    if aux:
+        segs = strip_aux_source_prefix(segs)
+    if not segs:
+        return None
+    if segs in {("operator",), ("execution", "operator")}:
+        return "scalar"
+    tail = segs[-1]
+    if tail == "actual_backend":
+        if segs == ("execution", "actual_backend"):
+            return "wrapper"
+        if (
+            segs
+            in {
+                ("actual_backend",),
+                ("operator", "actual_backend"),
+                ("execution", "operator", "actual_backend"),
+            }
+            or (aux and segs == ("operator_readback", "actual_backend"))
+            or _is_sequence_direct_segments(segs)
+        ):
+            return "direct"
+        return "component"
+    if tail == "gemm_backend":
+        if segs in {("gemm_backend",), ("execution", "gemm_backend")}:
+            return "gemm"
+        return "component"
+    if tail == "backend_id":
+        if "capability" in segs[:-1]:
+            return "direct"
+        if aux:
+            if segs in {
+                ("operator_readback", "backend_id"),
+                ("semantic_instance", "backend_id"),
+                ("readback", "backend_id"),
+            }:
+                return "component"
+            if segs in {("backend_id",), ("operator_readback", "provenance", "backend_id")}:
+                return "direct"
+            return "component"
+        if segs in {
+            ("semantic_instance", "backend_id"),
+            ("backend_id",),
+            ("readback", "backend_id"),
+        }:
+            return "record_id"
+        return "component"
+    if tail in BACKEND_EVIDENCE_TAILS:
+        return "component"
+    return None
+
+
+def _evidence_entry(path: str, value: str) -> BackendEvidenceEntry:
+    segments = (
+        normalize_field_segments(path) if not any(bracket in path for bracket in "[]") else ()
+    )
+    return BackendEvidenceEntry(path=path, value=value, segments=segments)
+
+
+def _validate_backend_identity(value: str, path: str, *, label: str) -> None:
+    if is_reference_like(value):
+        raise ValueError(f"{label} evidence at {path} is reference-like")
+    if placeholder_tokens_in(value):
+        raise ValueError(f"{label} evidence at {path} contains placeholder token")
 
 
 def _collect_sequence_backends(provenance: Any) -> str | None:
@@ -1636,34 +1903,47 @@ def _capability_backend_evidence(mapping: Mapping[str, Any]) -> list[tuple[str, 
     return sorted(findings, key=lambda item: (item[0], item[1]))
 
 
-def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple[str, str]:
-    """Return (actual_backend, source_path) using the pinned role-aware precedence.
-
-    Same-level actual-backend evidence must agree regardless of which higher-priority
-    field wins. ``execution.actual_backend`` is the sole wrapper-level field and may
-    differ from component evidence (for example vLLM FFN ``det_gemm_swiglu`` wrapping
-    ``det_gemm.sm90`` or packed attention wrapper vs per-sequence core), but wrapper
-    and component identities must be non-reference and non-placeholder.
-    """
+def collect_backend_evidence(provenance: Mapping[str, Any]) -> BackendEvidence:
+    """Collect backend evidence into closed typed groups shared with aux validation."""
     mapping = _require_mapping(provenance, "provenance")
 
-    direct: list[tuple[str, str]] = []
-    present, value = _present_backend(mapping, "actual_backend")
-    if present:
-        direct.append(("actual_backend", value))
-    present, value = _present_backend(mapping, "execution.operator.actual_backend")
-    if present:
-        direct.append(("execution.operator.actual_backend", value))
+    direct: list[BackendEvidenceEntry] = []
+    for path in ("actual_backend", "execution.operator.actual_backend"):
+        present, value = _present_backend(mapping, path)
+        if present:
+            direct.append(_evidence_entry(path, value))
     sequence_backend = _collect_sequence_backends(mapping)
     if sequence_backend is not None:
-        direct.append(("execution.sequences[*].operator.actual_backend", sequence_backend))
+        direct.append(
+            BackendEvidenceEntry(
+                "execution.sequences[*].operator.actual_backend",
+                sequence_backend,
+                ("execution", "sequences"),
+            )
+        )
     present, value = _present_backend(mapping, "operator.actual_backend")
     if present:
-        direct.append(("operator.actual_backend", value))
-    direct.extend(_capability_backend_evidence(mapping))
-    if len({item for _, item in direct}) > 1:
-        details = ", ".join(f"{path}={item!r}" for path, item in direct)
+        direct.append(_evidence_entry("operator.actual_backend", value))
+    direct.extend(
+        BackendEvidenceEntry(label, value, normalize_field_segments(label))
+        for label, value in _capability_backend_evidence(mapping)
+    )
+    if len({entry.value for entry in direct}) > 1:
+        details = ", ".join(f"{entry.path}={entry.value!r}" for entry in direct)
         raise ValueError(f"conflicting actual backend evidence: {details}")
+
+    gemm: list[BackendEvidenceEntry] = []
+    for path in ("execution.gemm_backend", "gemm_backend"):
+        present, value = _present_backend(mapping, path)
+        if present:
+            gemm.append(_evidence_entry(path, value))
+    if len({entry.value for entry in gemm}) > 1:
+        raise ValueError("conflicting gemm backend evidence")
+
+    wrapper_present, wrapper_value = _present_backend(mapping, "execution.actual_backend")
+    wrapper = (
+        [_evidence_entry("execution.actual_backend", wrapper_value)] if wrapper_present else []
+    )
 
     scalar_evidence: dict[str, list[tuple[str, str]]] = {}
     for entry_path, raw in iter_normalized_mapping_entries(mapping):
@@ -1674,79 +1954,139 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
             key_label=".".join(entry_path),
         )
     validate_scalar_backend_aliases(scalar_evidence)
+    scalar: list[BackendEvidenceEntry] = []
+    for label in sorted(scalar_evidence):
+        for _key_label, value in scalar_evidence[label]:
+            scalar.append(BackendEvidenceEntry(label, value, normalize_field_segments(label)))
+    for entry in scalar:
+        if not entry.value.strip():
+            raise ValueError(f"invalid scalar backend at {entry.path}: {entry.value!r}")
+        if is_reference_like(entry.value):
+            raise ValueError(f"scalar actual backend evidence at {entry.path} is reference-like")
+        if placeholder_tokens_in(entry.value):
+            raise ValueError(
+                f"scalar actual backend evidence at {entry.path} contains placeholder token"
+            )
+    for entry in scalar:
+        slot = (*entry.segments, "actual_backend")
+        for direct_entry in direct:
+            if direct_entry.segments == slot and direct_entry.value != entry.value:
+                raise ValueError(
+                    "conflicting scalar actual backend evidence: "
+                    f"{entry.path}={entry.value!r}, {direct_entry.path}={direct_entry.value!r}"
+                )
 
-    gemm_evidence: list[tuple[str, str]] = []
-    for path in ("execution.gemm_backend", "gemm_backend"):
+    record_id: list[BackendEvidenceEntry] = []
+    for path in ("semantic_instance.backend_id", "backend_id", "readback.backend_id"):
         present, value = _present_backend(mapping, path)
         if present:
-            gemm_evidence.append((path, value))
-    if len({item for _, item in gemm_evidence}) > 1:
-        raise ValueError("conflicting gemm backend evidence")
-    present, wrapper_backend = _present_backend(mapping, "execution.actual_backend")
-    wrapper_path = "execution.actual_backend" if present else None
+            record_id.append(_evidence_entry(path, value))
+    if len({entry.value for entry in record_id}) > 1:
+        details = ", ".join(f"{entry.path}={entry.value!r}" for entry in record_id)
+        raise ValueError(f"conflicting actual backend identity evidence: {details}")
 
-    if direct and gemm_evidence:
-        if role in GEMM_ROLES and gemm_evidence[0][1] != direct[0][1]:
-            raise ValueError(
-                "gemm component backend disagrees with same-level actual backend evidence"
-            )
-        _validate_component_backend(gemm_evidence[0][1], gemm_evidence[0][0])
-    if wrapper_backend is not None:
-        _validate_component_backend(wrapper_backend, wrapper_path or "execution.actual_backend")
-
-    # Non-GEMM roles may expose a gemm component under a wrapper; it must still be
-    # non-reference/non-placeholder and consistent between aliases.
-    if gemm_evidence:
-        _validate_component_backend(gemm_evidence[0][1], gemm_evidence[0][0])
-
-    # Legacy/compact attention provenance can carry component backend lists in
-    # outer, nested, sequence, or dotted alias positions; all occurrences must agree.
-    backend_evidence_tails = frozenset(
-        {
-            "actual_backend",
-            "gemm_backend",
-            "backend_id",
-            "implementation_reference",
-            "concrete_implementation",
-            "factory_reference",
-            "concrete_backend",
-        }
-    )
+    # Validate remaining component/backend-identity occurrences and core rows.
+    component: list[BackendEvidenceEntry] = []
     row_values: list[str] = []
     for entry_path, entry_raw in iter_normalized_mapping_entries(mapping):
         joined_path = ".".join(entry_path)
         if has_malformed_field_segments(joined_path):
             raise ValueError(f"malformed dotted provenance key at {joined_path}")
         if any(
-            part in backend_evidence_tails or part == "core_actual_backends"
+            part in BACKEND_EVIDENCE_TAILS or part == "core_actual_backends"
             for part in entry_path[:-1]
         ):
             raise ValueError(f"malformed dotted backend evidence path at {joined_path}")
-        if not entry_path or entry_path[-1] != "core_actual_backends":
+        if entry_path and entry_path[-1] == "core_actual_backends":
+            if entry_raw is None:
+                continue
+            row_backends = entry_raw
+            if isinstance(row_backends, str):
+                try:
+                    row_backends = json.loads(row_backends)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("invalid core_actual_backends evidence") from exc
+            if not isinstance(row_backends, (list, tuple)) or any(
+                not isinstance(item, str) or not item.strip() for item in row_backends
+            ):
+                raise ValueError("invalid core_actual_backends evidence")
+            if len(set(row_backends)) > 1:
+                raise ValueError("conflicting core_actual_backends evidence")
+            row_values.extend(row_backends)
             continue
-        if entry_raw is None:
+        kind = classify_backend_evidence_path(entry_path, aux=False)
+        if kind != "component" or entry_raw is None:
             continue
-        row_backends = entry_raw
-        if isinstance(row_backends, str):
-            try:
-                row_backends = json.loads(row_backends)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("invalid core_actual_backends evidence") from exc
-        if not isinstance(row_backends, (list, tuple)) or any(
-            not isinstance(item, str) or not item.strip() for item in row_backends
-        ):
-            raise ValueError("invalid core_actual_backends evidence")
-        if len(set(row_backends)) > 1:
-            raise ValueError("conflicting core_actual_backends evidence")
-        row_values.extend(row_backends)
+        if not isinstance(entry_raw, str) or not entry_raw.strip():
+            raise ValueError(f"invalid backend evidence at {joined_path}: {entry_raw!r}")
+        _validate_backend_identity(entry_raw, joined_path, label="backend")
+        component.append(BackendEvidenceEntry(joined_path, entry_raw, entry_path))
     if len(set(row_values)) > 1:
         raise ValueError("conflicting core_actual_backends evidence")
+    core: list[BackendEvidenceEntry] = []
     if row_values:
         _validate_component_backend(row_values[0], "core_actual_backends")
+        core.append(
+            BackendEvidenceEntry("core_actual_backends", row_values[0], ("core_actual_backends",))
+        )
 
-    if direct:
-        return direct[0][1], direct[0][0]
+    for entry in direct:
+        _validate_backend_identity(entry.value, entry.path, label="actual backend")
+    for entry in gemm:
+        _validate_component_backend(entry.value, entry.path)
+    for entry in wrapper:
+        _validate_component_backend(entry.value, entry.path)
+    for entry in record_id:
+        _validate_backend_identity(entry.value, entry.path, label="backend")
 
+    return BackendEvidence(
+        direct=tuple(direct),
+        gemm=tuple(gemm),
+        wrapper=tuple(wrapper),
+        scalar=tuple(scalar),
+        component=tuple(component),
+        record_id=tuple(record_id),
+        core=tuple(core),
+    )
+
+
+def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple[str, str]:
+    """Return (actual_backend, source_path) using the pinned role-aware precedence.
+
+    Same-slot actual-backend evidence must agree regardless of which higher-priority
+    field wins; scalar aliases are always blank/reference/placeholder checked and
+    compared against same-slot ``operator.actual_backend`` mappings. GEMM roles also
+    require direct and same-level scalar evidence to agree with gemm evidence.
+    ``execution.actual_backend`` is the sole wrapper-level field and may differ from
+    component evidence (for example vLLM FFN ``det_gemm_swiglu`` wrapping
+    ``det_gemm.sm90``, or packed attention wrapper vs per-sequence core; top-level
+    wrapper scalar ``operator`` IDs may likewise differ), but wrapper and component
+    identities must be non-reference and non-placeholder.
+    """
+    mapping = _require_mapping(provenance, "provenance")
+    evidence = collect_backend_evidence(mapping)
+
+    if role in GEMM_ROLES and evidence.direct and evidence.gemm:
+        if evidence.gemm[0].value != evidence.direct[0].value:
+            raise ValueError(
+                "gemm component backend disagrees with same-level actual backend evidence"
+            )
+    if role in GEMM_ROLES and evidence.gemm:
+        for scalar_entry in evidence.scalar:
+            scalar_scope = scalar_entry.segments[:-1] if scalar_entry.segments else ()
+            for gemm_entry in evidence.gemm:
+                gemm_scope = gemm_entry.segments[:-1] if gemm_entry.segments else ()
+                if gemm_scope == scalar_scope and gemm_entry.value != scalar_entry.value:
+                    raise ValueError(
+                        "conflicting scalar actual backend evidence: "
+                        f"{scalar_entry.path}={scalar_entry.value!r}, "
+                        f"{gemm_entry.path}={gemm_entry.value!r}"
+                    )
+
+    if evidence.direct:
+        return evidence.direct[0].value, evidence.direct[0].path
+
+    ordered: tuple[str, ...]
     if role in GEMM_ROLES:
         ordered = (
             "execution.gemm_backend",
@@ -1757,50 +2097,125 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
         ordered = (
             "execution.actual_backend",
             "operator.actual_backend",
+            "execution.gemm_backend",
             "gemm_backend",
         )
+    by_path = {entry.path: entry for entry in (*evidence.gemm, *evidence.wrapper, *evidence.direct)}
     for path in ordered:
-        present, value = _present_backend(mapping, path)
-        if present:
-            return value, path
+        entry = by_path.get(path)
+        if entry is not None:
+            return entry.value, path
 
-    if scalar_evidence:
+    if evidence.scalar:
         # Fixed alias precedence independent of mapping key insertion order.
-        scalar_value, scalar_label = scalar_backend_alias_value(scalar_evidence)
-        if scalar_value is not None and scalar_label is not None:
-            return scalar_value, scalar_label
+        for label in ("execution.operator", "operator"):
+            matches = [entry for entry in evidence.scalar if entry.path == label]
+            if matches:
+                return matches[0].value, label
 
-    for path in ("semantic_instance.backend_id", "backend_id", "readback.backend_id"):
-        present, value = _present_backend(mapping, path)
-        if present:
-            return value, path
+    if evidence.record_id:
+        return evidence.record_id[0].value, evidence.record_id[0].path
 
-    raise ValueError("provenance does not contain a resolvable actual backend")
+    raise ActualBackendUnresolvedError("provenance does not contain a resolvable actual backend")
+
+
+CUDA_PLATFORM_TOKENS = frozenset(
+    {
+        "cuda",
+        "nv",
+        "nvidia",
+        "cublas",
+        "cublaslt",
+        "cudnn",
+        "cutlass",
+        "nvrtc",
+        "nvtx",
+        "cudart",
+        "cupti",
+        "cusparse",
+        "cusolver",
+        "nccl",
+        "tensorrt",
+        "trt",
+        "sm",
+        "hopper",
+        "ampere",
+        "ada",
+        "blackwell",
+    }
+)
+ROCM_PLATFORM_TOKENS = frozenset(
+    {
+        "rocm",
+        "hip",
+        "hipblas",
+        "hipblaslt",
+        "rocblas",
+        "rocblaslt",
+        "rccl",
+        "rocsolver",
+        "rocfft",
+        "miopen",
+        "aiter",
+        "rocm_mfma",
+        "mfma",
+        "hsa",
+        "hipify",
+        "gfx",
+        "mi300",
+        "mi250",
+        "cdna",
+    }
+)
 
 
 def platform_tokens(value: str) -> set[str]:
+    """Return recognized platform tokens from a closed whole-token mapping.
+
+    Tokens are matched exactly after lowercasing and splitting on non-alphanumeric
+    separators, with digit-suffixed architectural tokens (for example ``sm90``/
+    ``gfx942``) matching their alpha base in the closed set. Unrecognized tokens
+    are not treated as platform evidence.
+    """
     if not isinstance(value, str):
         return set()
-    return set(re.findall(r"[a-z]+|[0-9]+", value.lower())) & {
-        "cuda",
-        "rocm",
-        "hip",
-        "gfx",
-        "sm",
-    }
+    recognized = CUDA_PLATFORM_TOKENS | ROCM_PLATFORM_TOKENS
+    found: set[str] = set()
+    for token in re.findall(r"[a-z0-9]+", value.lower()):
+        if token in recognized:
+            found.add(token)
+            continue
+        match = re.fullmatch(r"([a-z]+)[0-9]+", token)
+        if match is not None and match.group(1) in recognized:
+            found.add(match.group(1))
+    return found
 
 
 def platform_token_mismatch(value: str, platform: str) -> bool:
+    """Return True when value carries a token of the opposite platform.
+
+    Unrecognized/neutral tokens (for example ``triton``/``flashinfer``) are not
+    platform evidence and return False for known platforms; unknown platforms
+    retain the fail-closed True behavior.
+    """
     tokens = platform_tokens(value)
     if platform == "cuda":
-        return bool(tokens & {"rocm", "hip", "gfx"})
+        return bool(tokens & ROCM_PLATFORM_TOKENS)
     if platform == "rocm":
-        return bool(tokens & {"cuda", "sm"})
+        return bool(tokens & CUDA_PLATFORM_TOKENS)
     return True
 
 
 __all__ = [
+    "AUX_SOURCE_SINGLE_PREFIXES",
+    "BACKEND_EVIDENCE_TAILS",
+    "BackendEvidence",
+    "BackendEvidenceEntry",
+    "CUDA_PLATFORM_TOKENS",
     "DOWNCAST_POINTS",
+    "FALSE_LIKE_TEXT",
+    "FALLBACK_POLICY_KEYS",
+    "FALLBACK_SENTINEL_VALUES",
     "GEMM_ROLES",
     "HEAD_AXES",
     "HeadShardingReadback",
@@ -1808,6 +2223,7 @@ __all__ = [
     "PLATFORMS",
     "PLACEHOLDER_TOKENS",
     "REFERENCE_TOKEN_SET",
+    "ROCM_PLATFORM_TOKENS",
     "RuntimeProvenanceIssue",
     "RuntimeTopologyReadback",
     "SCALAR_BACKEND_ALIAS_PATHS",
@@ -1827,11 +2243,18 @@ __all__ = [
     "TOPOLOGY_AXES",
     "TensorObservation",
     "TopologyAxisReadback",
+    "ActualBackendUnresolvedError",
+    "aux_fallback_violation",
     "canonical_json",
     "canonical_sp_layout_sha256",
+    "classify_backend_evidence_path",
+    "classify_fallback_key",
+    "collect_backend_evidence",
     "collect_dotted_path_evidence",
     "extract_actual_backend",
     "has_malformed_field_segments",
+    "is_false_like_text",
+    "is_false_like_value",
     "iter_normalized_mapping_entries",
     "flatten_provenance",
     "flatten_scalar_text",
@@ -1845,6 +2268,7 @@ __all__ = [
     "normalize_accumulator_dtype",
     "normalize_field_key",
     "normalize_field_segments",
+    "normalize_reason_tuple",
     "parse_evidence_int",
     "placeholder_tokens_in",
     "platform_token_mismatch",
@@ -1854,6 +2278,7 @@ __all__ = [
     "scalar_backend_alias_value",
     "scan_fallback",
     "sha256_hex",
+    "strip_aux_source_prefix",
     "validate_kv_recipe_id",
     "validate_scalar_backend_aliases",
 ]

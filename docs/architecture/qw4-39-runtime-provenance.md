@@ -665,7 +665,10 @@ Entry fields: `requested_backend`, `actual_backend`, `platform`, `kernel_id`, `s
   `ple.hash`, `ple.lookup`, `qsa.block_select.prefill/decode`, `qsa.mrope`, `embedding`;
   others float32/bfloat16/float16, strict requires float32.
 - `fallback_reasons` sorted unique non-empty iff fallback; `prior_rejections` sorted unique
-  diagnostic strings. Entry/split constructors canonicalize reasons sorted unique; strict
+  diagnostic strings. Every reason/diagnostic entry must be a string whose `.strip()` is
+  non-empty: constructors and `from_dict` reject `""`/whitespace-only entries with
+  `ValueError` while preserving accepted text verbatim (never stripping, so stored reasons
+  and hashes stay stable). Entry/split constructors canonicalize reasons sorted unique; strict
   emits `OPERATOR_FALLBACK` for entry fallback/reasons disagreement and
   `OPERATOR_SPLIT_MISMATCH` for split fallback/reasons disagreement.
 - `auxiliary_evidence`: exact scalar-only mapping: keys non-empty matching
@@ -673,15 +676,28 @@ Entry fields: `requested_backend`, `actual_backend`, `platform`, `kernel_id`, `s
   canonical `"true"`/`"false"`, ints decimal strings, enums `.value`); nested mappings/lists/
   null are rejected (auxiliary-evidence validation itself never hashes/invents values;
   callers supply scalar keys or the documented adapter flattening, which may automatically
-  hash structured subfields under explicit `*_sha256`/`*_fingerprint` keys). Fallback scan is precise: a key is fallback-like if lowercased
-  tokens (split on non-alphanumeric) contain `fallback`, or it ends with `_fallback`/
-  `.fallback`; such a key fails strict unless its lowercased value is in
-  `{"false","0","no","off","[]"}`. Values under non-fallback-like keys are never value-token
+  hash structured subfields under explicit `*_sha256`/`*_fingerprint` keys). Fallback scan
+  is shared between raw provenance and auxiliary/serialized evidence
+  (`classify_fallback_key`/`aux_fallback_violation`/`scan_fallback` in `readback.py`):
+  keys in the closed policy/negation whitelist (`allow_fallback`, `no_fallback`,
+  `disable_fallback`, `fallback_policy`, `fallback_enabled`, `fallback_allowed`,
+  `fallback_supported`, `fallback_guard`, `fallback_budget`, `fallback_count`,
+  `fallback_strategy`, `fallback_mode`, `enable_fallback`, `forbid_fallback`,
+  `fallback_config`) are never direct fallback assertions regardless of value (`"true"`,
+  `"error"`, strategy values, etc.), while their nested mapping/list children are still
+  recursively scanned for occurrence keys; other keys whose lowercased tokens (split on
+  non-alphanumeric) contain `fallback` (or end `_fallback`/`.fallback`) are reason keys when
+  their final token is `reason`/`reasons` and occurrence keys otherwise. Reason values count
+  only when non-blank/non-false-like/non-empty container; occurrence values count for bool
+  true, non-zero numbers, non-empty containers, or non-blank non-false-like text. The shared
+  false-like text set is `{"", "false", "0", "no", "off", "none", "null", "nil", "n/a",
+  "na", "disabled", "disable", "unused", "not_used", "never", "not_applicable", "[]", "{}"}`
+  (case-insensitive after strip). Values under non-fallback-like keys are never value-token
   scanned, so required booleans such as `qsa.block_sparse="true"`,
   `qsa.indexer_required="true"`, `logp.fused_lm_head="true"`, and flattened provenance
   `*.fallback="false"` pass. Separately, exact values in
-  `{"fallback","fallback_used","used_fallback"}` are rejected globally for **every** aux key
-  (value-only deny set, tested under both fallback-like and non-fallback-like keys).
+  `{"fallback","fallback_used","used_fallback"}` are rejected globally for every non-policy
+  aux key (value-only deny set, tested under both fallback-like and non-fallback-like keys).
   Scalar-only values prevent hidden nested flags;
   adapters scan nested source provenance for truthy fallback-like keys before flattening.
 - Placeholder deny tokens (case-insensitive token match) for actual_backend/kernel_id/
@@ -839,13 +855,18 @@ Entry fields: `requested_backend`, `actual_backend`, `platform`, `kernel_id`, `s
   closes arbitrary self-attested production-looking IDs and wrong-platform canonical IDs;
   publishing identities is an explicit owner merge gate.
 - Strict entry rules: production_ready true, reference_only false, not reference/placeholder;
-  fallback false/reasons empty; fallback-like auxiliary keys (per key-token rule above; fail
-  unless value false-set) fail; platform equals topology. Platform token scan tokenization
-  is exact: lowercase runs of letters and digit runs split separately (regex
-  `[a-z]+|[0-9]+`, so `sm90` -> `sm`,`90`; `gfx942` -> `gfx`,`942`); platform tokens are
-  `{cuda, rocm, hip, gfx, sm}`. Under `platform=="cuda"` allowed tokens `{cuda, sm}` and
-  forbidden `{rocm, hip, gfx}`; under `platform=="rocm"` allowed `{rocm, hip, gfx}` and
-  forbidden `{cuda, sm}`. Scan applies only to identity fields (`actual_backend`,
+  fallback false/reasons empty; fallback-like auxiliary keys (per shared key-token rule
+  above; fail unless shared false-like or policy-whitelisted); platform equals topology.
+  Platform token scan uses a closed whole-token classifier: lowercase alphanumeric tokens
+  match exact tokens in the CUDA set `{cuda, nv, nvidia, cublas, cublaslt, cudnn, cutlass,
+  nvrtc, nvtx, cudart, cupti, cusparse, cusolver, nccl, tensorrt, trt, sm, hopper, ampere,
+  ada, blackwell}` or ROCm set `{rocm, hip, hipblas, hipblaslt, rocblas, rocblaslt, rccl,
+  rocsolver, rocfft, miopen, aiter, rocm_mfma, mfma, hsa, hipify, gfx, mi300, mi250, cdna}`,
+  with digit-suffixed architecture tokens (`sm90`, `gfx942`) matching their alpha base.
+  Under `platform=="cuda"` any ROCm token is forbidden; under `platform=="rocm"` any CUDA
+  token is forbidden; values containing both sets mismatch; neutral/unrecognized tokens
+  (for example `triton`, `flashinfer`) are not platform evidence and return no mismatch;
+  unknown platform values retain fail-closed mismatch. Scan applies only to identity fields (`actual_backend`,
   `kernel_id`, `schedule_id`, requested backend, split plan backend) and aux keys whose
   exact or dotted tail is `platform`/`runtime_platform`
   (such aux values must equal topology platform exactly `"cuda"`/`"rocm"`), not semantic
@@ -917,7 +938,8 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   `requested_split_size` positive iff fixed else None; `actual_mode` non-None (None emits
   `OPERATOR_SPLIT_MISMATCH`); `actual_split_size` positive iff actual fixed else None.
 - `fallback` bool and `fallback_reasons` sorted unique non-empty tuple iff fallback else empty
-  tuple; entry/split constructors canonicalize reasons sorted unique, while strict checks the
+  tuple (every reason entry must be a non-blank string; blank/whitespace entries are rejected
+  by constructors/`from_dict`); entry/split constructors canonicalize reasons sorted unique, while strict checks the
   invariants: entry fallback/reasons disagreement emits `OPERATOR_FALLBACK`; split
   fallback/reasons disagreement emits `OPERATOR_SPLIT_MISMATCH` (with split fallback true also
   `OPERATOR_FALLBACK`). A split fallback must propagate into the enclosing operator entry
@@ -1251,9 +1273,21 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `execution.operator.actual_backend` > packed sequence backend > role-aware:
     for `gemm`/`moe.experts`/`moe.shared_expert` roles, `execution.gemm_backend` >
     `gemm_backend` > `execution.actual_backend`; for all other roles,
-    `execution.actual_backend` > `operator.actual_backend` > `gemm_backend`; then
+    `execution.actual_backend` > `operator.actual_backend` > `execution.gemm_backend` >
+    `gemm_backend`; then
     `capability.backend_id` > scalar `execution.operator` > scalar `operator` >
-    `semantic_instance.backend_id` > readback `backend_id`. This makes vLLM FFN `gemm`
+    `semantic_instance.backend_id` > readback `backend_id`. Record-identity fallbacks
+    (`semantic_instance.backend_id`, `backend_id`, `readback.backend_id`) are collected
+    together and must agree or extraction raises `ValueError`. Scalar
+    `execution.operator`/`operator` evidence is always blank/reference-like/placeholder
+    checked even when higher-precedence direct evidence exists, and compares for equality
+    only against its same-slot `operator.actual_backend`/
+    `execution.operator.actual_backend` mapping plus other scalar alias occurrences; it is
+    not forced equal to nested component or wrapper evidence (real vLLM/Megatron top-level
+    wrapper scalar `operator` IDs differ from nested `execution.gemm_backend`/
+    `execution.operator.actual_backend`/`execution.actual_backend`). The wrapper
+    `execution.actual_backend` is present-path gated and only requires non-reference/
+    non-placeholder identity. This makes vLLM FFN `gemm`
     roles record component `det_gemm` (`execution.gemm_backend`) rather than the composite
     `execution.actual_backend` (`rlkernel.<platform>.det_gemm_swiglu`), while attention
     roles use nested core `execution.operator.actual_backend`; wrapper scalar `operator` IDs
@@ -1337,29 +1371,31 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     semantic_instance hashing on flatten); all present string values must agree and
     equal explicit keyword-only `target` when supplied, otherwise `ValueError`; the agreed
     value is recorded as aux `dispatch.target` (absent if no source value and explicit
-    target None). Strict cross-checks all route-target aux keys (exact `dispatch.target`,
-    `semantic.target`, `operator_readback.target`, and any aux key whose dotted tail is
-    `target`, including flattened `operator_readback.provenance.*target`,
-    `vime.provider.target`, `vime.linear_logp.target`, `megatron.provider.target`) against
-    record `execution_side` for training/rollout; any target on standalone or mismatch emits
+    target None). Strict cross-checks route-target aux keys through the closed allowlist
+    (exact `dispatch.target`, `semantic.target`, `operator_readback.target`; relative
+    target paths `target`, `execution.target`, `execution.provider_target`,
+    `provider.target`, `linear_logp.target`, `semantic_instance.target`,
+    `execution.semantic_instance.target` under prefixes `operator_readback.provenance`,
+    `registry`, `vllm`, `megatron`, `vime` or bare); unrelated suffixes such as
+    `metrics.target` are not route evidence. Mismatch or any target on standalone emits
     `OPERATOR_ROUTE_MISMATCH`.
-  - Fallback scan over original nested provenance (mappings and lists): fallback-like keys
-    tokenize `fallback` or end `_fallback`/`.fallback`/`_fallback_reason`/
-    `_fallback_reasons`; both singular `fallback_reason` and plural `fallback_reasons`
-    (token `reasons`) are recognized as reason keys. Values under fallback-like keys:
-    boolean/string truthy (`true/1/yes/on`) or non-empty value under a
-    `fallback_reason(s)` key sets fallback true and collects reason strings; nested
-    list/tuple reason entries are traversed recursively (mapping elements collect nested
-    reason/message/error/detail/cause values or otherwise canonical JSON), and reasons from
-    multiple sources are merged, deduplicated, and sorted; false/0/no/off, None, empty
-    string, and empty list are ignored (empty reason lists are omitted on flatten). Any other non-empty value under a
-    generic fallback-like key also sets fallback true (fail closed). A non-empty explicit
+  - Fallback scan over original nested provenance (mappings and lists) uses the same shared
+    key classification/false-like vocabulary as aux validation: policy/negation whitelist
+    keys are exempt from direct assertions (children still recursively scanned); other
+    `fallback`-token keys are reason keys when their final token is `reason`/`reasons`
+    (collecting nested reason/message/error/detail/cause strings or canonical JSON into the
+    sorted/deduplicated reason set) and occurrence keys otherwise (true bool, non-zero
+    number, non-empty container, or non-blank non-false-like text). False-like text uses
+    the shared `FALSE_LIKE_TEXT` set (`""`, `false`, `0`, `no`, `off`, `none`, `null`,
+    `nil`, `n/a`, `na`, `disabled`, `disable`, `unused`, `not_used`, `never`,
+    `not_applicable`, `[]`, `{}`); empty reason lists are omitted on flatten. A non-empty explicit
     `fallback_reason` sets fallback true and contributes its reason even when the nested scan
     found no fallback (empty/whitespace explicit reason raises `ValueError`); reasons are
     collected from nested `fallback_reason`/`fallback_reasons`, explicit `fallback_reason`,
     or (for registry dispatch) top-level `prior_rejections` list when fallback true; if
     fallback true and no reason is available raise `ValueError`. `prior_rejections` are also
-    mapped to entry `prior_rejections` (sorted unique) regardless of fallback. Registry
+    mapped to entry `prior_rejections` (sorted unique; entries must be non-blank strings)
+    regardless of fallback. Registry
     `capability.implementation_kind` maps production/reference/deterministic to flags;
     explicit flags may not contradict.
   - Deterministic total flattening into scalar aux (prefix `vllm.`/`megatron.`/`vime.`) is defined
@@ -1560,8 +1596,10 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
   `.framework`, `.target`, `.module`, `.case_id`, `.execution_mode`, `.backend_id`); QW4-39
   strict requires implementation `"rl_kernel"` (implementation `"production"` / framework-
   native route emits `OPERATOR_ROUTE_MISMATCH`; absent key means not integration readback).
-  Route target cross-check: strict checks every route-target aux key (including
-  `operator_readback.target` and flattened provenance keys ending `.target`) against
+  Route target cross-check: strict checks route-target aux keys from the closed route-target
+  allowlist (including `operator_readback.target` and allowed flattened provenance target
+  paths such as `operator_readback.provenance.linear_logp.target`, not unrelated suffixes
+  like `metrics.target`) against
   record `execution_side` for `training`/`rollout`; any target on a `standalone` record emits
   `OPERATOR_ROUTE_MISMATCH`. Flag mapping has no
   capability consultation: if shared classifier marks actual backend/kernel/schedule
@@ -1675,8 +1713,8 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
   `semantic.concrete_implementation`, `semantic.implementation_reference`,
   `semantic.descriptor_fingerprint`, `semantic.implementation_fingerprint`,
   `semantic.instance_fingerprint`, `semantic.requested_backend`, `semantic.target`
-  (strict cross-checks all route-target aux keys, including `semantic.target`,
-  `operator_readback.target`, and flattened `*.target` provenance keys, against
+  (strict cross-checks route-target aux keys in the closed allowlist, including
+  `semantic.target`, `operator_readback.target`, and allowed flattened target paths, against
   `execution_side` for training/rollout; any target on standalone emits
   `OPERATOR_ROUTE_MISMATCH`). Fallback/prior:
   `fallback = bool(trace.fallback_attempts)`; `prior_rejections =
@@ -1745,11 +1783,18 @@ one typed evidence model instead of path-specific interpretation:
   backend aliases use shared `readback.py` helpers (`SCALAR_BACKEND_ALIAS_PATHS`,
   `register_scalar_backend_alias`, `validate_scalar_backend_aliases`,
   `scalar_backend_alias_value`) on both raw and auxiliary/serialized paths, rejecting blank
-  values and cross-alias conflicts regardless of insertion order, hashing, or source prefix.
+  values, reference-like/placeholder identities, and cross-alias conflicts regardless of
+  insertion order, hashing, or source prefix; aux validation also rejects any
+  reference/placeholder scalar under recognized source prefixes as
+  `OPERATOR_REFERENCE_ONLY`/`OPERATOR_PLACEHOLDER`. Scalar aliases compare for equality
+  only against same-slot `operator.actual_backend`/`execution.operator.actual_backend`
+  mappings (and each other), never forcing wrapper/provider scalar IDs equal to
+  `entry.actual_backend`; raw and aux classification shares
+  `classify_backend_evidence_path`/`collect_backend_evidence` in `readback.py`.
   Raw adapters validate cross-source conflicts in the normalized union of raw and caller
-  auxiliary scalar backend aliases before flattening, so conflicts split across sources
-  cannot be erased by a hash-triggering raw subtree. Auxiliary-only conflicts remain on
-  the strict issue-code path.
+  auxiliary scalar backend aliases before extraction/flattening, so conflicts split across
+  sources cannot be erased by a hash-triggering raw subtree. Auxiliary-only conflicts
+  remain on the strict issue-code path.
 - Descriptor evidence is modeled as typed `(scope, field, value)` occurrences
   (`_DescriptorEvidenceEntry`/`_descriptor_conflicts`). Same-scope field aliases must agree
   before QSA-prefix exemption and hashing (`Backend_ID` vs `backend_id`,
@@ -2024,7 +2069,10 @@ true; `passed` iff no issues.
 Serialization: schema literal `QWEN4_RUNTIME_PROVENANCE_SCHEMA =
 "rlkernel.qwen4.runtime_provenance.v1"`; canonical JSON is UTF-8 compact
 `json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-allow_nan=False)` (shared by fingerprint and `sp_layout.cross_rank_sha256`);
+allow_nan=False)` (shared by fingerprint and `sp_layout.cross_rank_sha256`); the
+`ensure_ascii=False` setting is part of the stable hash contract, while auxiliary
+flattening/escaping deliberately uses `ensure_ascii=True` for printable-ASCII aux text
+(both behaviors are intentional and regression-tested);
 fingerprint is lowercase 64-hex SHA-256 of canonical JSON without `provenance_sha256`.
 Canonical sorting applies to layers/operator keys/axes/aux keys, missing IDs,
 phases, and reasons/prior rejections (sorted unique). Exact keys per object; partial layers/

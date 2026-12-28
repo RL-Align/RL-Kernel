@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -24,6 +25,7 @@ from rl_engine.contracts.profiles.precision.qwen4 import AXES as QW4_05_AXES
 from rl_engine.models.qwen4 import spec as qwen4_spec
 from rl_engine.models.qwen4.ple import PleHashLayout
 from rl_engine.runtime.provenance.readback import (
+    BACKEND_EVIDENCE_TAILS,
     DOWNCAST_POINTS,
     GEMM_ROLES,
     MAX_EVIDENCE_INT_DIGITS,
@@ -34,6 +36,7 @@ from rl_engine.runtime.provenance.readback import (
     STANDARD_INTERFACES,
     STANDARD_LAYOUTS,
     TOPOLOGY_AXES,
+    ActualBackendUnresolvedError,
     HeadShardingReadback,
     RuntimeProvenanceIssue,
     RuntimeTopologyReadback,
@@ -41,37 +44,44 @@ from rl_engine.runtime.provenance.readback import (
     SplitPolicyReadback,
     TensorObservation,
     TopologyAxisReadback,
+    aux_fallback_violation,
     canonical_json,
     canonical_sp_layout_sha256,
+    classify_backend_evidence_path,
     collect_dotted_path_evidence,
     extract_actual_backend,
     flatten_provenance,
     flatten_scalar_text,
     has_malformed_field_segments,
     has_reference_token,
-    iter_normalized_mapping_entries,
+    is_false_like_text,
+    is_false_like_value,
     is_operator_id,
     is_placeholder_or_reference,
     is_reference_like,
     is_selector_dependent_aux_key,
     is_valid_namespaced_recipe_id,
+    iter_normalized_mapping_entries,
     normalize_accumulator_dtype,
     normalize_field_key,
     normalize_field_segments,
+    normalize_reason_tuple,
     parse_evidence_int,
     placeholder_tokens_in,
     platform_token_mismatch,
     register_scalar_backend_alias,
     scan_fallback,
-    validate_scalar_backend_aliases,
     sha256_hex,
+    strip_aux_source_prefix,
     validate_kv_recipe_id,
+    validate_scalar_backend_aliases,
 )
 
 QWEN4_RUNTIME_PROVENANCE_SCHEMA = "rlkernel.qwen4.runtime_provenance.v1"
 _PROVENANCE_HASH_UNSET = object()
 QWEN4_KV_FP4_RECIPE_ID = "e4m3-per16/qwen4-qsa-nvfp4-v1"
 QWEN4_OPERATOR_PROVENANCE_SCHEMA = "rlkernel.qwen4.operator_provenance.v1"
+_LOGGER = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Stable issue codes
@@ -1838,9 +1848,7 @@ _CALLSITE_SCOPE_RE = re.compile(r"^(?:all|callsite:[a-z0-9_]+)$")
 
 
 def _string_tuple(value: Any, name: str) -> tuple[str, ...]:
-    if not isinstance(value, (list, tuple)) or any(not isinstance(item, str) for item in value):
-        raise ValueError(f"{name} must be a tuple of strings")
-    return tuple(sorted(set(value)))
+    return normalize_reason_tuple(value, name)
 
 
 @dataclass(frozen=True)
@@ -2840,6 +2848,7 @@ def _validate_qsa_cache(
                         f"{base}.kv_tensors[{obs_index}].dtype",
                         "training FP4 dequantized dtype must be bfloat16/float16/float32",
                     )
+            leading: tuple[int, ...] = ()
             if len(k.shape) == 3 and layer.kv_axis_order == "tokens_kvheads_head":
                 valid_shape = (
                     k.shape[1] == layer.kv_heads.local_heads and k.shape[2] == QSA_HEAD_DIM
@@ -2949,12 +2958,7 @@ def _validate_qsa_cache(
                     f"{obs_path}.device",
                     f"expected device {expected_device}, got {obs.device}",
                 )
-            needs_contiguous = training_kv or (
-                field_name == "indexer_cache"
-                and layer.indexer_cache_layout in ("training_recorded", "fp8_recorded")
-                and training_kv
-            )
-            if needs_contiguous and not obs.is_contiguous:
+            if training_kv and not obs.is_contiguous:
                 _add_issue(
                     issues,
                     CACHE_DEVICE_MISMATCH,
@@ -2999,17 +3003,13 @@ def _validate_ple_cache(
                 "ple_parallel shard_count/shard_index must match topology ple group",
             )
     else:
-        if (
-            layer.placement in ("pinned_host", "safetensors_stream")
-            or layer.placement == "ple_parallel"
-        ):
-            if layer.shard_count != 1 or layer.shard_index != 0:
-                _add_issue(
-                    issues,
-                    PLE_SHARD_MISMATCH,
-                    f"{base}.shard_count",
-                    "PLE group size 1 requires shard_count=1 shard_index=0",
-                )
+        if layer.shard_count != 1 or layer.shard_index != 0:
+            _add_issue(
+                issues,
+                PLE_SHARD_MISMATCH,
+                f"{base}.shard_count",
+                "PLE group size 1 requires shard_count=1 shard_index=0",
+            )
     if layer.placement == "pinned_host":
         if (
             layer.table is None
@@ -3276,14 +3276,6 @@ def _parse_split_plan_fields(mapping: Mapping[str, Any], path: str) -> dict[str,
         if source_key not in mapping:
             continue
         plan[canonical] = _parse_split_plan_field(source_key, mapping[source_key], path)
-    return plan
-
-
-def _validate_split_plan_mapping(mapping: Mapping[str, Any], path: str) -> dict[str, Any]:
-    plan = _parse_split_plan_fields(mapping, path)
-    _validate_normalized_split_plan(
-        plan, path, has_boundary_evidence="actual_split_boundaries" in mapping
-    )
     return plan
 
 
@@ -4359,34 +4351,14 @@ def _validate_split_policy(
 
 
 def _aux_has_fallback(aux: Mapping[str, str]) -> bool:
-    for key, value in aux.items():
-        low_key = key.lower()
-        toks = set(_key_tokens(key))
-        fallback_like = (
-            "fallback" in toks or low_key.endswith("_fallback") or low_key.endswith(".fallback")
-        )
-        low_value = value.strip().lower()
-        if low_value in {"fallback", "fallback_used", "used_fallback"}:
-            return True
-        if fallback_like and low_value not in {"false", "0", "no", "off", "[]"}:
-            return True
-    return False
+    return any(aux_fallback_violation(key, value) for key, value in aux.items())
 
 
 def _validate_aux_fallback(
     aux: Mapping[str, str], op_path: str, issues: list[RuntimeProvenanceIssue]
 ) -> None:
     for key, value in aux.items():
-        low_key = key.lower()
-        toks = set(_key_tokens(key))
-        fallback_like = (
-            "fallback" in toks or low_key.endswith("_fallback") or low_key.endswith(".fallback")
-        )
-        low_value = value.strip().lower()
-        bad = low_value in {"fallback", "fallback_used", "used_fallback"}
-        if fallback_like and low_value not in {"false", "0", "no", "off", "[]"}:
-            bad = True
-        if bad:
+        if aux_fallback_violation(key, value):
             _add_issue(
                 issues,
                 OPERATOR_FALLBACK,
@@ -5613,23 +5585,21 @@ def _sequence_topology_aux(
     return aux
 
 
-def _aux_sequence_backend_direct(segments: tuple[str, ...]) -> bool:
-    relative = _strip_aux_source_prefix(segments)
-    if len(relative) < 3 or relative[:2] != ("execution", "sequences"):
-        return False
-    rest = list(relative[2:])
-    while rest and rest[0].isdigit():
-        rest.pop(0)
-    return rest in (["actual_backend"], ["operator", "actual_backend"])
-
-
 def _validate_aux_scalar_backend_aliases(
     aux: Mapping[str, str],
     *,
+    actual_backend: str | None = None,
     op_path: str,
     issues: list[RuntimeProvenanceIssue],
 ) -> None:
-    """Apply the raw scalar backend alias consistency rule to aux evidence."""
+    """Apply the raw scalar backend alias consistency rule to aux evidence.
+
+    Scalar aliases are always validated for blank/reference/placeholder and
+    cross-alias conflicts, and compare only against same-slot
+    ``operator.actual_backend``/``execution.operator.actual_backend`` evidence.
+    Wrapper/provider scalar IDs (for example vLLM/Megatron ``operator``) may
+    legitimately differ from nested component backends and entry actual_backend.
+    """
     evidence: dict[str, list[tuple[str, str]]] = {}
     for aux_key in sorted(aux):
         if has_malformed_field_segments(aux_key):
@@ -5660,6 +5630,29 @@ def _validate_aux_scalar_backend_aliases(
             f"{op_path}.auxiliary_evidence.{path_key}",
             str(exc),
         )
+    # Same-slot comparison against auxiliary actual_backend mappings. Do not
+    # force wrapper/provider scalar aliases to equal entry.actual_backend.
+    _ = actual_backend
+    direct_by_relative: dict[tuple[str, ...], list[tuple[str, str]]] = {}
+    for aux_key in sorted(aux):
+        if has_malformed_field_segments(aux_key):
+            continue
+        segments = normalize_field_segments(aux_key)
+        if classify_backend_evidence_path(segments, aux=True) == "direct":
+            relative = _strip_aux_source_prefix(segments)
+            direct_by_relative.setdefault(relative, []).append((aux_key, aux[aux_key]))
+    for label, occurrences in sorted(evidence.items()):
+        slot = (*normalize_field_segments(label), "actual_backend")
+        direct_entries = direct_by_relative.get(slot, [])
+        for key, value in occurrences:
+            for direct_key, direct_value in direct_entries:
+                if direct_value != value:
+                    _add_issue(
+                        issues,
+                        OPERATOR_POLICY_MISMATCH,
+                        f"{op_path}.auxiliary_evidence.{key}",
+                        f"auxiliary scalar backend evidence conflicts with same-slot {direct_key}",
+                    )
 
 
 def _validate_aux_actual_backend_evidence(
@@ -5672,10 +5665,9 @@ def _validate_aux_actual_backend_evidence(
     core_entries_seen: list[tuple[str, str]] = []
     for aux_key, aux_value in sorted(entry.auxiliary_evidence.items()):
         segments = normalize_field_segments(aux_key)
-        normalized_key = ".".join(segments)
         tail = segments[-1] if segments else ""
         if any(
-            part in _BACKEND_EVIDENCE_TAILS or part == "core_actual_backends"
+            part in BACKEND_EVIDENCE_TAILS or part == "core_actual_backends"
             for part in segments[:-1]
         ):
             _add_issue(
@@ -5694,70 +5686,18 @@ def _validate_aux_actual_backend_evidence(
                 for entry_value in _core_actual_backends_entries(aux_value):
                     core_entries_seen.append((entry_value, path))
             continue
-        kind: str | None = None
-        if normalized_key == "operator_readback.backend_id":
-            kind = "component"
-        elif tail == "actual_backend":
-            relative = _strip_aux_source_prefix(segments)
-            if relative == ("actual_backend",):
-                kind = "direct"
-            elif relative == ("execution", "actual_backend"):
-                kind = "wrapper"
-            elif relative in {
-                ("operator", "actual_backend"),
-                ("execution", "operator", "actual_backend"),
-            }:
-                kind = "direct"
-            elif _aux_sequence_backend_direct(segments):
-                # Packed-sequence per-row backend evidence is same-level direct evidence.
-                kind = "direct"
-            elif len(segments) == 2 and segments[0] in {
-                "registry",
-                "vllm",
-                "megatron",
-                "vime",
-                "operator_readback",
-            }:
-                kind = "direct"
-            elif normalized_key == "operator_readback.provenance.actual_backend":
-                kind = "direct"
-            else:
-                kind = "component"
-        elif tail == "gemm_backend":
-            relative = _strip_aux_source_prefix(segments)
-            kind = (
-                "gemm"
-                if relative in {("gemm_backend",), ("execution", "gemm_backend")}
-                else "component"
-            )
-        elif tail == "backend_id":
-            if "capability" in segments[:-1]:
-                kind = "direct"
-            elif len(segments) == 2 and segments[0] in {
-                "registry",
-                "vllm",
-                "megatron",
-                "vime",
-            }:
-                kind = "direct"
-            elif normalized_key in {"backend_id", "operator_readback.provenance.backend_id"}:
-                kind = "direct"
-            else:
-                kind = "component"
-        elif tail in _BACKEND_EVIDENCE_TAILS:
-            # implementation_reference / concrete_implementation / factory_reference /
-            # concrete_backend must not carry reference/placeholder identities.
-            kind = "component"
+        kind = classify_backend_evidence_path(segments, aux=True)
         if kind is None:
             continue
         path = f"{op_path}.auxiliary_evidence.{aux_key}"
         if not aux_value.strip():
-            _add_issue(
-                issues,
-                OPERATOR_POLICY_INVALID,
-                path,
-                "auxiliary execution backend evidence must be non-empty",
-            )
+            if kind != "scalar":
+                _add_issue(
+                    issues,
+                    OPERATOR_POLICY_INVALID,
+                    path,
+                    "auxiliary execution backend evidence must be non-empty",
+                )
             continue
         if is_reference_like(aux_value):
             _add_issue(
@@ -5774,6 +5714,10 @@ def _validate_aux_actual_backend_evidence(
                 path,
                 "auxiliary execution backend evidence contains placeholder token",
             )
+            continue
+        if kind == "scalar":
+            # Same-slot equality is checked by the scalar-alias validator;
+            # wrapper/provider scalar IDs are not forced equal to entry evidence.
             continue
         if kind == "direct" and aux_value != entry.actual_backend:
             _add_issue(
@@ -5844,7 +5788,7 @@ def _canonical_aux_alias_value(segments: tuple[str, ...], value: str) -> Any:
         return ("bool_text", lowered) if lowered in {"true", "false"} else ("raw", value)
     if tail == "profile_only":
         lowered = value.strip().lower()
-        if lowered in {"false", "0", "no", "off"}:
+        if is_false_like_text(value):
             return ("bool", False)
         if lowered in {"true", "1", "yes", "on"}:
             return ("bool", True)
@@ -5957,7 +5901,7 @@ def _validate_aux_policy_evidence(
                 "malformed capability implementation_kind auxiliary path",
             )
         if any(part == "profile_only" for part in segments):
-            if lowered_value not in {"false", "0", "no", "off"}:
+            if not is_false_like_text(aux_value):
                 _add_issue(
                     issues,
                     OPERATOR_POLICY_MISMATCH,
@@ -6077,7 +6021,12 @@ def _validate_aux_policy_evidence(
                 f"conflicting case/dotted auxiliary evidence aliases for {normalized_key!r}",
             )
     _validate_aux_descriptor_evidence(aux, op_path=op_path, issues=issues)
-    _validate_aux_scalar_backend_aliases(aux, op_path=op_path, issues=issues)
+    _validate_aux_scalar_backend_aliases(
+        aux,
+        actual_backend=entry.actual_backend,
+        op_path=op_path,
+        issues=issues,
+    )
     for aux_key, _aux_value in _aux_standard_attention_evidence(aux):
         _add_issue(
             issues,
@@ -6096,6 +6045,45 @@ def _validate_aux_policy_evidence(
         op_path=op_path,
         issues=issues,
     )
+
+
+_ROUTE_TARGET_RELATIVE_PATHS = frozenset(
+    {
+        ("target",),
+        ("execution", "target"),
+        ("execution", "provider_target"),
+        ("provider", "target"),
+        ("linear_logp", "target"),
+        ("semantic_instance", "target"),
+        ("execution", "semantic_instance", "target"),
+    }
+)
+_ROUTE_TARGET_EXACT_PATHS = frozenset(
+    {
+        ("dispatch", "target"),
+        ("semantic", "target"),
+        ("operator_readback", "target"),
+    }
+)
+_ROUTE_TARGET_PREFIXES = (
+    ("operator_readback", "provenance"),
+    ("registry",),
+    ("vllm",),
+    ("megatron",),
+    ("vime",),
+)
+
+
+def _is_route_target_aux_key(segments: tuple[str, ...]) -> bool:
+    if segments in _ROUTE_TARGET_EXACT_PATHS or segments in _ROUTE_TARGET_RELATIVE_PATHS:
+        return True
+    for prefix in _ROUTE_TARGET_PREFIXES:
+        if (
+            segments[: len(prefix)] == prefix
+            and segments[len(prefix) :] in _ROUTE_TARGET_RELATIVE_PATHS
+        ):
+            return True
+    return False
 
 
 def _validate_operator_entry(
@@ -6495,14 +6483,9 @@ def _validate_operator_entry(
                     f"{op_path}.auxiliary_evidence.qsa.kv_quant.kind",
                     "qsa.kv_quant.kind is missing or incompatible with QSA layout",
                 )
-    # Route target/implementation, including flattened provenance target paths.
+    # Route target/implementation, including closed-allowlist flattened provenance paths.
     for aux_key, target in aux.items():
-        normalized_key = normalize_field_key(aux_key)
-        if normalized_key in {
-            "semantic.target",
-            "dispatch.target",
-            "operator_readback.target",
-        } or normalize_field_segments(aux_key)[-1:] == ("target",):
+        if _is_route_target_aux_key(normalize_field_segments(aux_key)):
             if execution_side == "standalone" or target != execution_side:
                 _add_issue(
                     issues,
@@ -6792,7 +6775,9 @@ def _validate_operators(
                     _op_path("lm_head"),
                     f"overlapping lm_head entries cover phase {phase!r}",
                 )
-        elif phase in lm_forbidden or phase in observed:
+        else:
+            # Every observed phase outside lm_required (including lm_forbidden)
+            # must not carry an lm_head entry.
             if count > 0:
                 coverage_ok = False
                 _add_issue(
@@ -7001,18 +6986,7 @@ def _resolve_accumulator(value: Any, role: str) -> str | None:
 
 
 def _flag_false_like(value: Any) -> bool:
-    if value is None:
-        return True
-    if isinstance(value, bool):
-        return not value
-    if isinstance(value, str):
-        text = value.strip().lower()
-        return text == "" or text in {"false", "0", "no", "off"}
-    if isinstance(value, (int, float)):
-        return value == 0
-    if isinstance(value, (list, tuple, Mapping)):
-        return len(value) == 0
-    return False
+    return is_false_like_value(value)
 
 
 def _contains_profile_only_evidence(value: Any) -> bool:
@@ -7604,8 +7578,8 @@ def _validate_cross_source_evidence_conflicts(
             for aux_value in aux_scalar_values
         )
     ):
-        values = ", ".join(sorted(raw_scalar_values | aux_scalar_values))
-        raise ValueError(f"conflicting scalar actual backend evidence: {values}")
+        details = ", ".join(sorted(raw_scalar_values | aux_scalar_values))
+        raise ValueError(f"conflicting scalar actual backend evidence: {details}")
 
 
 def _qsa_prefixed_scopes(
@@ -7814,7 +7788,6 @@ _REQUESTED_BACKEND_SCOPES: tuple[tuple[str, ...], ...] = (
     ("execution",),
     ("execution", "operator"),
 )
-_AUX_SOURCE_SINGLE_PREFIXES = frozenset({"registry", "vllm", "megatron", "vime"})
 
 
 def _normalize_sequence_indices(path: tuple[str, ...]) -> tuple[str, ...]:
@@ -8031,11 +8004,7 @@ def _evaluate_scalar_evidence(
 
 
 def _strip_aux_source_prefix(segments: tuple[str, ...]) -> tuple[str, ...]:
-    if len(segments) >= 2 and segments[:2] == ("operator_readback", "provenance"):
-        return segments[2:]
-    if segments and segments[0] in _AUX_SOURCE_SINGLE_PREFIXES:
-        return segments[1:]
-    return segments
+    return strip_aux_source_prefix(segments)
 
 
 def _cross_check_source_fields(
@@ -8216,17 +8185,6 @@ def _extract_capability_evidence(
     return raw_kind, cap_backend
 
 
-_BACKEND_EVIDENCE_TAILS = frozenset(
-    {
-        "actual_backend",
-        "gemm_backend",
-        "backend_id",
-        "implementation_reference",
-        "concrete_implementation",
-        "factory_reference",
-        "concrete_backend",
-    }
-)
 _CAPABILITY_KINDS = frozenset({"production", "reference", "deterministic"})
 
 
@@ -8252,7 +8210,7 @@ def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
                         f"malformed capability implementation_kind evidence at {child_path}"
                     )
                 if any(
-                    part in _BACKEND_EVIDENCE_TAILS or part == "core_actual_backends"
+                    part in BACKEND_EVIDENCE_TAILS or part == "core_actual_backends"
                     for part in lowered_parts[:-1]
                 ):
                     raise ValueError(f"malformed dotted backend evidence path at {child_path}")
@@ -8291,7 +8249,7 @@ def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
                     for entry_value in _core_actual_backends_entries(raw):
                         core_entries_seen.append((entry_value, child_path))
                     continue
-                if tail in _BACKEND_EVIDENCE_TAILS:
+                if tail in BACKEND_EVIDENCE_TAILS:
                     if raw is None:
                         continue
                     if not isinstance(raw, str) or not raw.strip():
@@ -8738,6 +8696,8 @@ def operator_backend_from_dispatch_provenance(
         if recorded_requested is not None and recorded_requested != requested_backend:
             raise ValueError("requested_backend must not overwrite recorded provenance value")
         requested = requested_backend
+    extra_aux = _normalize_aux_optional(auxiliary_evidence)
+    _validate_cross_source_evidence_conflicts(prov, extra_aux)
     actual, actual_source = extract_actual_backend(prov, role=role)
     _cross_check_source_fields(
         prov,
@@ -8760,14 +8720,10 @@ def operator_backend_from_dispatch_provenance(
         source_flags=_extract_provenance_flags(prov),
     )
     nested_fb, nested_reasons = scan_fallback(prov)
-    prior_rejections: list[str] = []
+    prior_rejections: tuple[str, ...] = ()
     raw_prior = prov.get("prior_rejections")
     if raw_prior is not None:
-        if not isinstance(raw_prior, (list, tuple)) or any(
-            not isinstance(item, str) for item in raw_prior
-        ):
-            raise ValueError("prior_rejections must be a list of strings")
-        prior_rejections = list(raw_prior)
+        prior_rejections = normalize_reason_tuple(raw_prior, "prior_rejections")
     reasons = set(nested_reasons)
     fallback = nested_fb
     if fallback_reason is not None:
@@ -8776,13 +8732,11 @@ def operator_backend_from_dispatch_provenance(
         fallback = True
         reasons.add(fallback_reason)
     if fallback and source == "registry" and raw_prior:
-        reasons.update(raw_prior)
+        reasons.update(prior_rejections)
     if fallback and not reasons:
         raise ValueError("fallback requires at least one fallback reason")
     resolved_target = _extract_dispatch_target(prov, target)
     phase_aux = _extract_phase_attestation(prov, phase_scope=phase_scope)
-    extra_aux = _normalize_aux_optional(auxiliary_evidence)
-    _validate_cross_source_evidence_conflicts(prov, extra_aux)
     flat = flatten_provenance(prov, source=source, prefix=source)
     _strip_validated_split_plan_flat(flat, prefix=source, plans=source_split_plans)
     _merge_nested_topology_aux(flat, prov, prefix_parts=(source,))
@@ -8828,7 +8782,7 @@ def operator_backend_from_dispatch_provenance(
         split_policy=split,
         fallback=fallback,
         fallback_reasons=tuple(sorted(reasons)),
-        prior_rejections=tuple(sorted(set(prior_rejections))),
+        prior_rejections=prior_rejections,
         production_ready=prod_flag,
         reference_only=ref_flag,
         layer_scope=layer_scope,
@@ -8958,11 +8912,11 @@ def operator_backend_from_operator_readback(
     split = _resolve_split_policy(split_policy, role)
     source_split_plans = _extract_source_split_plans(prov)
     sequence_topology = _validate_packed_sequence_evidence(prov)
+    extra_aux = _normalize_aux_optional(auxiliary_evidence)
+    _validate_cross_source_evidence_conflicts(prov, extra_aux)
     try:
         actual, actual_source = extract_actual_backend(prov, role=role)
-    except ValueError as exc:
-        if "does not contain a resolvable actual backend" not in str(exc):
-            raise
+    except ActualBackendUnresolvedError:
         actual = readback.backend_id
         actual_source = "readback.backend_id"
     _cross_check_source_fields(
@@ -8978,14 +8932,10 @@ def operator_backend_from_operator_readback(
     if provenance_target is not None and provenance_target != readback.target:
         raise ValueError("operator readback target disagrees with provenance target")
     nested_fb, nested_reasons = scan_fallback(prov)
-    prior_rejections: list[str] = []
+    prior_rejections: tuple[str, ...] = ()
     raw_prior = prov.get("prior_rejections")
     if raw_prior is not None:
-        if not isinstance(raw_prior, (list, tuple)) or any(
-            not isinstance(item, str) for item in raw_prior
-        ):
-            raise ValueError("prior_rejections must be a list of strings")
-        prior_rejections = list(raw_prior)
+        prior_rejections = normalize_reason_tuple(raw_prior, "prior_rejections")
     reasons = set(nested_reasons)
     fallback = nested_fb
     if fallback_reason is not None:
@@ -8994,7 +8944,7 @@ def operator_backend_from_operator_readback(
         fallback = True
         reasons.add(fallback_reason)
     if fallback and raw_prior:
-        reasons.update(raw_prior)
+        reasons.update(prior_rejections)
     if fallback and not reasons:
         raise ValueError("operator readback fallback requires a reason")
     cap_kind, cap_backend = _extract_capability_evidence(prov)
@@ -9010,8 +8960,6 @@ def operator_backend_from_operator_readback(
         reference_fields=(),
         source_flags=_extract_provenance_flags(prov),
     )
-    extra_aux = _normalize_aux_optional(auxiliary_evidence)
-    _validate_cross_source_evidence_conflicts(prov, extra_aux)
     flat = flatten_provenance(
         prov, source="operator_readback", prefix="operator_readback.provenance"
     )
@@ -9076,7 +9024,7 @@ def operator_backend_from_operator_readback(
         split_policy=split,
         fallback=fallback,
         fallback_reasons=tuple(sorted(reasons)),
-        prior_rejections=tuple(sorted(set(prior_rejections))),
+        prior_rejections=prior_rejections,
         production_ready=prod_flag,
         reference_only=ref_flag,
         layer_scope=layer_scope,
@@ -9109,7 +9057,8 @@ def _default_sm90_probe() -> bool:
         marker = getattr(extension_c, "det_gemm_sm90_compiled", None)
         ext_available = bool(getattr(extension, "_EXT_AVAILABLE", False))
         return bool(ext_available and callable(marker) and marker())
-    except Exception:
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        _LOGGER.debug("sm90 strict GEMM probe unavailable: %s", exc)
         return False
 
 
@@ -9123,14 +9072,16 @@ def _default_rocm_mfma_probe() -> bool:
 
         if _device_arch(torch.cuda.current_device()) != "gfx942":
             return False
-    except Exception:
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        _LOGGER.debug("ROCm MFMA device-arch probe unavailable: %s", exc)
         return False
     try:
         from rl_engine.ops.gemm import det_gemm as gemm
 
         backend = getattr(gemm, "det_gemm_backend", None)
         return bool(callable(backend) and backend() == "triton_mfma")
-    except Exception:
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        _LOGGER.debug("ROCm MFMA backend probe unavailable: %s", exc)
         return False
 
 
@@ -9181,17 +9132,18 @@ def operator_backend_from_gemm_backend(
     split = _resolve_split_policy(split_policy, role)
     if not isinstance(fallback, bool):
         raise ValueError("fallback must be bool")
-    if isinstance(fallback_reasons, str) or not isinstance(fallback_reasons, Sequence):
+    if isinstance(fallback_reasons, (str, bytes)) or not isinstance(fallback_reasons, Sequence):
         raise ValueError("fallback_reasons must be a sequence of strings")
     if any(not isinstance(item, str) for item in fallback_reasons):
         raise ValueError("fallback_reasons must be strings")
+    fallback_reasons = normalize_reason_tuple(tuple(fallback_reasons), "fallback_reasons")
     from rl_engine.ops.gemm import det_gemm as gemm
 
     actual = gemm.det_gemm_backend_id()
     helper_reason = gemm.det_gemm_fallback_reason()
     if not isinstance(actual, str) or not actual.strip():
         raise ValueError("det_gemm_backend_id() returned an invalid backend ID")
-    reasons = {item for item in fallback_reasons if item}
+    reasons = set(fallback_reasons)
     effective_fallback = bool(fallback or helper_reason is not None)
     if helper_reason is not None:
         if not isinstance(helper_reason, str) or not helper_reason.strip():
@@ -9332,7 +9284,10 @@ def _validate_adapter_split_plan_evidence(
     if split_policy.split_kind != "none" and expected_backend is None:
         backends = {plan.get("backend") for plan in plans if plan.get("backend") is not None}
         if len(backends) == 1:
-            aux["split.plan_backend"] = next(iter(backends))
+            backend_value = next(iter(backends))
+            if not isinstance(backend_value, str):
+                raise ValueError("source split plan backend must be a string")
+            aux["split.plan_backend"] = backend_value
         elif len(backends) > 1:
             raise ValueError("source split plan evidence contains conflicting backends")
         elif not split_policy.fallback:
