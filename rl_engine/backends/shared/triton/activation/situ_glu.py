@@ -172,7 +172,7 @@ def _situ_fwd_kernel(
     x_ptr,
     w_ptr,
     out_ptr,
-    I,
+    INTER,
     beta,
     beta_inv,
     lb,
@@ -187,17 +187,17 @@ def _situ_fwd_kernel(
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    mask = cols < I
-    xr = x_ptr + row * 2 * I
+    mask = cols < INTER
+    xr = x_ptr + row * 2 * INTER
     g = tl.load(xr + cols, mask=mask, other=1.0).to(tl.float32)
-    u = tl.load(xr + I + cols, mask=mask, other=1.0).to(tl.float32)
+    u = tl.load(xr + INTER + cols, mask=mask, other=1.0).to(tl.float32)
     _tg, _s, p, uu, _tu = _situ_terms(
         g, u, beta, beta_inv, lb, bd_lo, bd_hi, ld_lo, ld_hi, P2, HAS_LB
     )
     o = p * uu
     if HAS_W:
         o = o * tl.load(w_ptr + row)
-    tl.store(out_ptr + row * I + cols, o.to(out_ptr.dtype.element_ty), mask=mask)
+    tl.store(out_ptr + row * INTER + cols, o.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -207,7 +207,7 @@ def _situ_bwd_kernel(
     dout_ptr,
     dx_ptr,
     dw_ptr,
-    I,
+    INTER,
     beta,
     lb,
     HAS_W: tl.constexpr,
@@ -215,17 +215,17 @@ def _situ_bwd_kernel(
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    xr = x_ptr + row * 2 * I
-    dxr = dx_ptr + row * 2 * I
-    dor = dout_ptr + row * I
+    xr = x_ptr + row * 2 * INTER
+    dxr = dx_ptr + row * 2 * INTER
+    dor = dout_ptr + row * INTER
     if HAS_W:
         wr = tl.load(w_ptr + row)
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
-    for c0 in range(0, I, BLOCK):
+    for c0 in range(0, INTER, BLOCK):
         cols = c0 + tl.arange(0, BLOCK)
-        mask = cols < I
+        mask = cols < INTER
         g = tl.load(xr + cols, mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(xr + I + cols, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(xr + INTER + cols, mask=mask, other=0.0).to(tl.float32)
         d = tl.load(dor + cols, mask=mask, other=0.0).to(tl.float32)
         tg, s, p, uu, tu = _situ_terms_ref(g, u, beta, lb, HAS_LB)
         omt = 1.0 - tg * tg
@@ -239,7 +239,7 @@ def _situ_bwd_kernel(
         if HAS_LB:
             du = du * (1.0 - tu * tu)
         tl.store(dxr + cols, dg.to(dx_ptr.dtype.element_ty), mask=mask)
-        tl.store(dxr + I + cols, du.to(dx_ptr.dtype.element_ty), mask=mask)
+        tl.store(dxr + INTER + cols, du.to(dx_ptr.dtype.element_ty), mask=mask)
         if HAS_W:
             acc += tl.where(mask, d * p * uu, 0.0)
     if HAS_W:
@@ -248,7 +248,7 @@ def _situ_bwd_kernel(
 
 def _cfg(
     beta: float, linear_beta: float | None
-) -> tuple[float, bool, float, float, bool, float, float, float, float]:
+) -> tuple[float, bool, float, bool, float, float, float, float]:
     """Host constants: (lb, has_lb, beta_inv, beta_p2, ranges of the fast divisions)."""
     lb, has_lb = (1.0, False) if linear_beta is None else (float(linear_beta), True)
     b32 = float(np.float32(beta))
@@ -284,25 +284,26 @@ def situ_glu_fwd_triton(
         return
     lb, has_lb, beta_inv, p2, bd_lo, bd_hi, ld_lo, ld_hi = _cfg(beta, linear_beta)
     grid = (rows, triton.cdiv(inter, _FWD_BLOCK))
-    _situ_fwd_kernel[grid](
-        x,
-        w if w is not None else x,
-        out,
-        inter,
-        float(beta),
-        beta_inv,
-        lb,
-        bd_lo,
-        bd_hi,
-        ld_lo,
-        ld_hi,
-        HAS_W=w is not None,
-        HAS_LB=has_lb,
-        P2=p2,
-        BLOCK=_FWD_BLOCK,
-        num_warps=_FWD_WARPS,
-        enable_fp_fusion=False,
-    )
+    with torch.cuda.device(x.device):
+        _situ_fwd_kernel[grid](
+            x,
+            w if w is not None else x,
+            out,
+            inter,
+            float(beta),
+            beta_inv,
+            lb,
+            bd_lo,
+            bd_hi,
+            ld_lo,
+            ld_hi,
+            HAS_W=w is not None,
+            HAS_LB=has_lb,
+            P2=p2,
+            BLOCK=_FWD_BLOCK,
+            num_warps=_FWD_WARPS,
+            enable_fp_fusion=False,
+        )
 
 
 def situ_glu_bwd_triton(
@@ -321,18 +322,19 @@ def situ_glu_bwd_triton(
     if rows == 0:
         return
     lb, has_lb = (1.0, False) if linear_beta is None else (float(linear_beta), True)
-    _situ_bwd_kernel[(rows,)](
-        x,
-        w if w is not None else x,
-        dout,
-        dx,
-        dw if dw is not None else x,
-        inter,
-        float(beta),
-        lb,
-        HAS_W=w is not None,
-        HAS_LB=has_lb,
-        BLOCK=BLOCK,
-        num_warps=4,
-        enable_fp_fusion=False,
-    )
+    with torch.cuda.device(x.device):
+        _situ_bwd_kernel[(rows,)](
+            x,
+            w if w is not None else x,
+            dout,
+            dx,
+            dw if dw is not None else x,
+            inter,
+            float(beta),
+            lb,
+            HAS_W=w is not None,
+            HAS_LB=has_lb,
+            BLOCK=BLOCK,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )

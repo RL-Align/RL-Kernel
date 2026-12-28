@@ -232,7 +232,7 @@ def test_run_to_run_bytes():
         y.backward(dy)
         outs.append((y, fin, xg.grad, wg.grad))
     for o in outs[1:]:
-        assert all(_same(a, b) for a, b in zip(outs[0], o))
+        assert all(_same(a, b) for a, b in zip(outs[0], o, strict=True))
 
 
 def test_fused_equals_three_separate_calls():
@@ -246,7 +246,7 @@ def test_fused_equals_three_separate_calls():
     cu = _cu(lengths)
     y, fin = kda_short_conv_fused(x, ws, cu, st)
     off = 0
-    for w, c in zip(ws, (cq, ck, cv)):
+    for w, c in zip(ws, (cq, ck, cv), strict=True):
         sl = slice(off, off + c)
         ys, fs = kda_short_conv(x[:, sl].contiguous(), w, cu, st[:, sl].contiguous())
         assert _same(y[:, sl], ys) and _same(fin[:, sl], fs)
@@ -367,3 +367,10 @@ def test_fail_closed():
     with pytest.raises(ValueError, match="checkpoint"):
         conv_weight_from_checkpoint(w)
     assert _same(pool, st)  # failed calls left the pool untouched
+
+
+def test_empty_fused_projection():
+    x = torch.zeros(2, 16, device=DEV, dtype=BF)
+    weights = tuple(torch.ones(c, 4, device=DEV, dtype=BF) for c in (8, 0, 8))
+    with pytest.raises(ValueError, match="positive multiple"):
+        kda_short_conv_fused(x, weights, _cu([2]))

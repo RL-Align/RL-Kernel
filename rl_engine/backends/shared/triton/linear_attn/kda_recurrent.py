@@ -141,8 +141,8 @@ def _kda_fwd_kernel(
     HAS_HT: tl.constexpr,
     SAVE_CKPT: tl.constexpr,
 ):
-    i_v = tl.program_id(0)
-    i_nh = tl.program_id(1)
+    i_v = tl.program_id(1)
+    i_nh = tl.program_id(0)
     i_n = i_nh // HV
     i_hv = i_nh % HV
     i_h = i_hv // (HV // H)
@@ -218,8 +218,8 @@ def _kda_bwd_kernel(
 ):
     """Reverse scan. Partial (per V tile) grads of qs, kn, gk and beta are
     written to ``[NV, T, HV, K]`` / ``[NV, T, HV]``; ``dv`` is complete."""
-    i_v = tl.program_id(0)
-    i_nh = tl.program_id(1)
+    i_v = tl.program_id(1)
+    i_nh = tl.program_id(0)
     i_n = i_nh // HV
     i_hv = i_nh % HV
     i_h = i_hv // (HV // H)
@@ -306,7 +306,7 @@ def kda_recurrent_fwd_triton(
     o = torch.empty((T, HV, V), dtype=out_dtype, device=q.device)
     dummy = torch.empty(1, dtype=torch.float32, device=q.device)
     dummy_i = torch.empty(1, dtype=torch.int32, device=q.device)
-    grid = (V // TRITON_KDA_BV, N * HV)
+    grid = (N * HV, V // TRITON_KDA_BV)
     _kda_fwd_kernel[grid](
         q, k, v, g, beta, A_log, dt_bias, o,
         dummy if h0 is None else h0,
@@ -348,7 +348,7 @@ def kda_recurrent_bwd_triton(
     scratch = torch.empty((N * HV * NV, ckpt_interval, BV, K), dtype=f32, device=dev)
     dummy = torch.empty(1, dtype=f32, device=dev)
     dht_buf = torch.zeros((N, HV, V, K), dtype=f32, device=dev) if dht is None else dht.contiguous()
-    _kda_bwd_kernel[(NV, N * HV)](
+    _kda_bwd_kernel[(N * HV, NV)](
         q, k, v, g, beta, A_log, dt_bias, do.contiguous(),
         dht_buf, ckpt, ckpt_offsets, scratch, cu_seqlens,
         dq_p, dk_p, dgk_p, dbeta_p, dv, dummy if dh0 is None else dh0,
