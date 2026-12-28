@@ -101,6 +101,59 @@ def reduce_rows_fp32(rows: torch.Tensor) -> torch.Tensor:
     return acc.reshape(output_shape)
 
 
+def reduce_rows_fp32_tile_tree_reference(rows: torch.Tensor, tile_rows: int) -> torch.Tensor:
+    """Torch definition of :func:`reduce_rows_fp32_tile_tree` (same adds, same order).
+
+    Stage 1 folds each ``tile_rows`` tile ``[t * tile_rows, (t + 1) * tile_rows)`` in ascending
+    row order from +0.0 (a zero-padded last tile is the same: the accumulator is never -0.0, so
+    adding +0.0 is exact). Stage 2 is the pairwise tree over the tile partials: at stride
+    ``s = 1, 2, 4, ...`` every partial ``i`` that is a multiple of ``2s`` with ``i + s < n``
+    becomes ``partial[i] + partial[i + s]``.
+    """
+    if tile_rows <= 0:
+        raise ValueError("tile_rows must be positive")
+    output_shape = tuple(rows.shape[1:])
+    flat = rows.reshape(rows.shape[0], prod(output_shape)).float()
+    n_rows, columns = flat.shape
+    tiles = -(-n_rows // tile_rows)
+    if tiles == 0:
+        return torch.zeros(output_shape, device=flat.device, dtype=torch.float32)
+    padded = torch.zeros((tiles * tile_rows, columns), device=flat.device, dtype=torch.float32)
+    padded[:n_rows] = flat
+    padded = padded.reshape(tiles, tile_rows, columns)
+    partials = torch.zeros((tiles, columns), device=flat.device, dtype=torch.float32)
+    for j in range(tile_rows):
+        partials = partials + padded[:, j]
+    stride = 1
+    while stride < tiles:
+        left = torch.arange(0, tiles - stride, 2 * stride, device=flat.device)
+        partials[left] = partials[left] + partials[left + stride]
+        stride *= 2
+    return partials[0].reshape(output_shape)
+
+
+def reduce_rows_fp32_tile_tree(rows: torch.Tensor, tile_rows: int) -> torch.Tensor:
+    """Sum dim 0 in FP32 with a fixed-shape tree: ascending fold inside fixed ``tile_rows``
+    tiles anchored at row 0, then a pairwise tree over the tiles. The tree depends only on the
+    row count and ``tile_rows``, never on the launch grid; the CUDA kernel and
+    :func:`reduce_rows_fp32_tile_tree_reference` give the same bits.
+    """
+    if rows.dim() == 0:
+        raise ValueError("rows must have at least one dimension")
+    output_shape = tuple(rows.shape[1:])
+    flat = rows.reshape(rows.shape[0], prod(output_shape)).float()
+    if (
+        flat.is_cuda
+        and torch.version.hip is None
+        and _EXT_AVAILABLE
+        and hasattr(_C, "reduce_rows_fp32_tile_tree")
+    ):
+        return _C.reduce_rows_fp32_tile_tree(flat.contiguous(), int(tile_rows)).reshape(
+            output_shape
+        )
+    return reduce_rows_fp32_tile_tree_reference(flat, tile_rows).reshape(output_shape)
+
+
 def reduce_keyed_rows_fp32(
     contributions: Mapping[tuple[str, int], torch.Tensor],
 ) -> torch.Tensor:
@@ -144,6 +197,8 @@ __all__ = [
     "reduce_keyed_outers_fp32",
     "reduce_keyed_rows_fp32",
     "reduce_rows_fp32",
+    "reduce_rows_fp32_tile_tree",
+    "reduce_rows_fp32_tile_tree_reference",
     "rmsnorm_dweight_rows_fp32",
     "row_local_bias_fp32",
     "row_local_linear_dw_fp32",
