@@ -15,14 +15,15 @@ def prefix_mean(prefix_out: Tensor, prefix_mask: Tensor) -> Tensor:
     """BF16 mean ``[B, N]`` of the BF16 tokens ``[B, T, N]`` where the bool mask ``[B, T]`` is set.
 
     The sum, the token count and the quotient each round to BF16. An FP32 sum can round to the other
-    side of a midpoint, so the sum runs in FP64, over the same pairs of tokens for every batch size.
+    side of a midpoint, so the sum runs in FP64. It adds the valid tokens in pairs, in their order,
+    so batch size and padding change no bit.
     """
     tokens = prefix_out.shape[1]
     padding = (1 << (tokens - 1).bit_length()) - tokens  # to a power of two for the ordered sum
-    valid = F.pad(prefix_mask, (0, padding))[..., None]
+    valid, order = prefix_mask.sort(dim=1, descending=True, stable=True)
     # Adding -0.0 changes no bit, while 0.0 would turn a sum of -0.0 into 0.0.
-    terms = F.pad(prefix_out, (0, 0, 0, padding)).masked_fill(~valid, -0.0)
-    total = ordered.sum(terms.double(), axis=1)
+    terms = prefix_out.take_along_dim(order[..., None], 1).masked_fill(~valid[..., None], -0.0)
+    total = ordered.sum(F.pad(terms, (0, 0, 0, padding), value=-0.0).double(), axis=1)
     # A cast from FP64 to BF16 rounds twice, to FP32 first.
     significand, exponent = torch.frexp(total)
     total = torch.ldexp((significand * 256).round(), exponent - 8).bfloat16()
