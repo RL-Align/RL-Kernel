@@ -43,14 +43,18 @@ def build_model_config(
         attn_backend=attn_backend,
         hf_config=hf_config,
     )
+    degrees = ""
     if mode == "strict":
         from rl_engine.integrations.orchestrators.miles.titan_models.inkling2.strict import (
             strict_model_config,
         )
+        from rl_engine.models.inkling2.strict.topology import check_trainer
 
+        # FSDP2 + EP only; TP / CP / PP would hand whole-tensor strict operators a shard
+        degrees = f" parallel={check_trainer(parallelism)}"
         config = strict_model_config(config, hf_config)
     print(
-        f"[rlk-inkling2] {__name__} mode={mode} model={type(config).__qualname__}",
+        f"[rlk-inkling2] {__name__} mode={mode} model={type(config).__qualname__}{degrees}",
         file=sys.stderr,
         flush=True,
     )
