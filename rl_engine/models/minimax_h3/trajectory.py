@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from rl_engine.models.minimax_h3 import fingerprint as fp
+from rl_engine.models.minimax_h3.fingerprint import _sha
 
 SCHEMA_VERSION = "rlkernel.h3.trajectory.v1"
 MODALITIES = ("video", "audio")
@@ -65,17 +66,6 @@ def f32_hex(value: float) -> str:
 
 def f32_from_hex(text: str) -> float:
     return float.fromhex(text)
-
-
-def _sha(payload: Any) -> str:
-    """sha256 of canonical JSON (sorted keys, no spaces, ASCII escapes).
-
-    The seal of the H3 artifacts and traces: stored fixtures depend on these exact bytes.
-    """
-
-    return hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
 
 
 def _file_sha256(path: Path) -> str:

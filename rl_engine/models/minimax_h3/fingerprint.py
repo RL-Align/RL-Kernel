@@ -274,6 +274,17 @@ def expected_tensor_table(config: Mapping[str, Any]) -> dict[str, tuple[str, tup
     }
 
 
+def _sha(payload: Any) -> str:
+    """sha256 of canonical JSON (sorted keys, no spaces, ASCII escapes).
+
+    The seal of the H3 artifacts and traces: stored fixtures depend on these exact bytes.
+    """
+
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 def tensor_table_digest(table: Mapping[str, tuple[str, Iterable[int]]]) -> str:
     """SHA-256 over the sorted ``name|dtype|shape`` lines of a tensor table."""
 
@@ -341,8 +352,7 @@ def build_graph(config: Mapping[str, Any] | None = None) -> tuple[GraphNode, ...
 
 
 def graph_digest(graph: Iterable[GraphNode]) -> str:
-    payload = json.dumps([node.to_dict() for node in graph], sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode()).hexdigest()
+    return _sha([node.to_dict() for node in graph])
 
 
 def rows_in_graph(graph: Iterable[GraphNode] | None = None) -> tuple[str, ...]:
@@ -440,9 +450,7 @@ def fingerprint_digest(fingerprint: Mapping[str, Any]) -> str:
     """Digest of a fingerprint without its own ``fingerprint_sha256`` key."""
 
     body = {key: value for key, value in fingerprint.items() if key != "fingerprint_sha256"}
-    return hashlib.sha256(
-        json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    return _sha(body)
 
 
 # --- Validation against a live model / checkpoint ---------------------------------------------

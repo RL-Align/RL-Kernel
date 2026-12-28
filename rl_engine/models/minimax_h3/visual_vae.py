@@ -51,7 +51,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 import torch
 
-from rl_engine.models.minimax_h3.trajectory import _file_sha256, tensor_digest
+from rl_engine.models.minimax_h3.trajectory import _file_sha256, _sha, tensor_digest
 
 CONTRACT_ID = "h3-visual-vae-f16t4d24-v1"
 FINGERPRINT_PATH = Path(__file__).with_name("visual_vae_fingerprint.json")
@@ -408,9 +408,7 @@ class TilePlan:
         return asdict(self)
 
     def digest(self) -> str:
-        return hashlib.sha256(
-            json.dumps(self.as_dict(), sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
+        return _sha(self.as_dict())
 
 
 def plan_tiles(

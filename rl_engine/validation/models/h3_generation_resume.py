@@ -38,6 +38,8 @@ from typing import Any, Callable
 
 import torch
 
+from rl_engine.validation.models.h3_weights import sha256_file
+
 RUN_FILE = "run.json"
 TRACE_FILE = "trace.json"
 
@@ -98,14 +100,6 @@ def model_trees(revision: str = "HEAD", cwd: Path | None = None) -> dict[str, st
             ["git", "rev-parse", f"{revision}:{path}"], text=True, cwd=cwd
         ).strip()
     return trees
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while block := handle.read(1 << 24):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _atomic_write(path: Path, write: Callable[[Path], object]) -> None:
@@ -175,7 +169,7 @@ class StepStore:
         count = 0
         while self._step(count).exists() and self._sidecar(count).exists():
             sidecar = json.loads(self._sidecar(count).read_text())
-            if _file_sha256(self._step(count)) != sidecar["output_sha256"]:
+            if sha256_file(self._step(count)) != sidecar["output_sha256"]:
                 break
             count += 1
         if count and not (self.directory / "initial.pt").exists():
@@ -186,7 +180,7 @@ class StepStore:
         """Persist one step's outputs, then its sidecar; both atomically."""
 
         _atomic_write(self._step(step), lambda p: torch.save(tuple(values), p))
-        sidecar = {"inputs_sha256": digest, "output_sha256": _file_sha256(self._step(step))}
+        sidecar = {"inputs_sha256": digest, "output_sha256": sha256_file(self._step(step))}
         _atomic_write(
             self._sidecar(step), lambda p: p.write_text(json.dumps(sidecar, indent=2) + "\n")
         )
@@ -207,7 +201,7 @@ class StepStore:
 
     def load(self, step: int) -> tuple[torch.Tensor, ...]:
         sidecar = json.loads(self._sidecar(step).read_text())
-        if _file_sha256(self._step(step)) != sidecar["output_sha256"]:
+        if sha256_file(self._step(step)) != sidecar["output_sha256"]:
             raise ResumeError(f"saved step {step} changed on disk")
         return tuple(torch.load(self._step(step), map_location="cpu", weights_only=True))
 

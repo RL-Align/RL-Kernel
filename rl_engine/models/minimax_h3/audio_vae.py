@@ -35,7 +35,6 @@ parameter names, so ``model.safetensors`` loads as a passthrough (``strict=True`
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import math
 from collections.abc import Iterator, Sequence
@@ -48,7 +47,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.utils.parametrizations import weight_norm
 
-from rl_engine.models.minimax_h3.trajectory import tensor_digest
+from rl_engine.models.minimax_h3.trajectory import _file_sha256, tensor_digest
 
 CONTRACT = "h3-audio-vae-v1"
 SAMPLE_RATE = 32_000
@@ -857,14 +856,6 @@ def pinned_audio_vae_sha256(task: str = "FL2VA") -> str:
 def _weights_path(root: Path) -> Path:
     config = json.loads((Path(root) / "config.json").read_text())
     return Path(root) / config["source_safetensors_path"]
-
-
-def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 24), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 # --- contract --------------------------------------------------------------------------------
