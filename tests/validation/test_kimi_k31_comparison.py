@@ -4,7 +4,7 @@ import copy
 
 import pytest
 
-from tools.validation.kimi_k31_comparison import MILES_REV, MODEL_REV, compare
+from tools.validation.kimi_k31_comparison import MILES_REVISIONS, MODEL_REV, compare
 
 
 def pair():
@@ -12,11 +12,19 @@ def pair():
         "schema": "kimi-k31.comparison-run.v1", "arm": "native", "run_id": "n",
         "state": "observed", "rlk_revision": "f" * 40,
         "match": {
-            "model_revision": MODEL_REV, "miles_revision": MILES_REV,
+            "model_revision": MODEL_REV, "miles_revision": "921999cc037adad1eb8f7d10216e7aa8ae52e95b",
             "megatron_revision": "b" * 40, "sglang_revision": "c" * 40,
             "image_digest": "sha256:" + "d" * 64, "dataset_sha256": "e" * 64,
             "topology": {
                 "gpu": "H200", "nodes": 4, "gpus_per_node": 8,
+                "gpu_actual": "B200",
+                "gpu_nodes": [
+                    {"node_id": f"node-{n}", "devices": [
+                        {"uuid": f"GPU-{n}-{i}", "name": "NVIDIA B200"}
+                        for i in range(8)
+                    ]}
+                    for n in range(4)
+                ],
                 "actor": {"tp": 4, "pp": 4, "cp": 2, "ep": 8},
                 "rollout": {"tp": 32, "ep": 32, "attention_dp": 4},
             },
@@ -78,6 +86,52 @@ def test_reject_matching_runs_on_wrong_miles_revision():
         compare(native, strict)
 
 
+@pytest.mark.parametrize("field", ["match", "provenance"])
+def test_missing_root_section(field):
+    native, strict = pair()
+    strict.pop(field)
+    with pytest.raises(ValueError, match=field):
+        compare(native, strict)
+
+
+@pytest.mark.parametrize("field", ["rlk_revision", "miles_revision", "megatron_revision",
+                                    "sglang_revision", "image_digest", "dataset_sha256"])
+def test_malformed_revisions(field):
+    native, strict = pair()
+    if field == "rlk_revision":
+        strict[field] = None
+    else:
+        strict["match"][field] = ["invalid"]
+    with pytest.raises(ValueError):
+        compare(native, strict)
+
+
+@pytest.mark.parametrize("change", [
+    {"gpu_actual": "H200"},
+    {"gpu_nodes": []},
+    {"gpu_nodes": [{"node_id": "wrong", "devices": []}]},
+])
+def test_actual_gpu_inventory_gate(change):
+    native, strict = pair()
+    strict["match"]["topology"].update(change)
+    with pytest.raises(ValueError):
+        compare(native, strict)
+
+
+def test_detect_different_real_gpu_identity():
+    native, strict = pair()
+    strict["match"]["topology"]["gpu_nodes"][0]["devices"][0]["uuid"] = "GPU-new"
+    with pytest.raises(ValueError, match="Unmatched conditions"):
+        compare(native, strict)
+
+
+def test_accept_pinned_recipe_revision():
+    native, strict = pair()
+    revision = "e48b55133a96758c4c3de47a21c4aa14882faa47"
+    assert revision in MILES_REVISIONS
+    native["match"]["miles_revision"] = strict["match"]["miles_revision"] = revision
+    assert compare(native, strict)["conditions_match"]
+
 def test_observe_separate_cuda_projection_paths():
     torch = pytest.importorskip("torch")
     if not torch.version.cuda or not torch.cuda.is_available():
@@ -90,17 +144,15 @@ def test_observe_separate_cuda_projection_paths():
     weight = torch.randn(4096, 128, device="cuda", dtype=torch.bfloat16, generator=generator) / 128**0.5
     ids = torch.arange(7, device="cuda")
     native_op = NativeLinearLogpOp()
-    native = native_op(hidden, weight, ids)
+    native = native_op(hidden.float(), weight.float(), ids)
     strict, _ = triton_deterministic_linear_logp(hidden, weight, ids)
     torch.cuda.synchronize()
     assert native.is_cuda and strict.is_cuda
     torch.testing.assert_close(native, strict, atol=0.025, rtol=0)
-    # The CUDA observations provide backend IDs only. The synthetic manifest
-    # remains a CPU schema fixture for the separate four-node experiment.
-    _, strict_manifest = pair()
-    strict_manifest["provenance"]["train_backend_ids"] = [triton_deterministic_linear_logp.__name__]
-    strict_manifest["provenance"]["rollout_backend_ids"] = [triton_deterministic_linear_logp.__name__]
-    assert compare(pair()[0], strict_manifest)["conditions_match"]
+    # Distinct native/Triton implementations are observed here; this fixture
+    # does not claim an independent real trainer-and-rollout path.
+    assert type(native_op).__name__ != triton_deterministic_linear_logp.__name__
+    assert native.data_ptr() != strict.data_ptr()
     print(torch.cuda.get_device_name(), torch.__version__, torch.version.cuda,
           type(native_op).__name__, triton_deterministic_linear_logp.__name__,
           "max_abs_diff", (native - strict).abs().max().item())

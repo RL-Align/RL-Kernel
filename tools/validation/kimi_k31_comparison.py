@@ -6,7 +6,12 @@ import re
 from pathlib import Path
 
 MODEL_REV = "80aff651e9b2d2f5b9f70f92a0a7a77054418e16"
-MILES_REV = "e48b55133a96758c4c3de47a21c4aa14882faa47"
+# #1111 pins the published image's Miles revision. The post-recipe PR head is
+# retained only for explicitly recorded native-versus-strict pairs on that build.
+MILES_REVISIONS = frozenset({
+    "921999cc037adad1eb8f7d10216e7aa8ae52e95b",
+    "e48b55133a96758c4c3de47a21c4aa14882faa47",
+})
 MATCH_KEYS = (
     "model_revision", "miles_revision", "megatron_revision", "sglang_revision",
     "image_digest", "dataset_sha256", "topology", "workload", "sampling",
@@ -15,37 +20,64 @@ MATCH_KEYS = (
 
 
 def validate_run(run, arm):
-    if run.get("schema") != "kimi-k31.comparison-run.v1" or run.get("arm") != arm:
+    if not isinstance(run, dict) or run.get("schema") != "kimi-k31.comparison-run.v1" or run.get("arm") != arm:
         raise ValueError(f"Expected {arm} comparison manifest")
     if not isinstance(run.get("run_id"), str) or not run["run_id"]:
         raise ValueError("Missing run identity")
-    if not re.fullmatch(r"[0-9a-f]{40}", run.get("rlk_revision", "")):
+    if not isinstance(run.get("rlk_revision"), str) or not re.fullmatch(r"[0-9a-f]{40}", run["rlk_revision"]):
         raise ValueError("Missing RL-Kernel revision")
     if run.get("state") != "observed":
         raise ValueError("Use resolved observed run conditions, not requested plans")
-    match = run["match"]
+    match = run.get("match")
+    provenance = run.get("provenance")
+    if not isinstance(match, dict) or not match:
+        raise ValueError("Missing match section")
+    if not isinstance(provenance, dict):
+        raise ValueError("Missing provenance section")
     for key in MATCH_KEYS:
         if key not in match or match[key] is None or match[key] == "":
             raise ValueError(f"Missing match field: {key}")
     if match["model_revision"] != MODEL_REV:
         raise ValueError("Wrong model revision")
-    if match["miles_revision"] != MILES_REV:
+    if not isinstance(match["miles_revision"], str) or match["miles_revision"] not in MILES_REVISIONS:
         raise ValueError("Wrong Miles baseline revision")
     for key in ("megatron_revision", "sglang_revision"):
-        if not re.fullmatch(r"[0-9a-f]{40}", match[key]):
+        if not isinstance(match[key], str) or not re.fullmatch(r"[0-9a-f]{40}", match[key]):
             raise ValueError(f"Unpinned {key}")
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", match["image_digest"]):
-        raise ValueError("Unpinned image")
-    if not re.fullmatch(r"[0-9a-f]{64}", match["dataset_sha256"]):
-        raise ValueError("Unpinned dataset")
+    for key, pattern in (("image_digest", r"sha256:[0-9a-f]{64}"),
+                         ("dataset_sha256", r"[0-9a-f]{64}")):
+        if not isinstance(match[key], str) or not re.fullmatch(pattern, match[key]):
+            raise ValueError(f"Unpinned {key}")
     for key in ("topology", "workload", "sampling"):
         if not isinstance(match[key], dict) or not match[key]:
             raise ValueError(f"Missing resolved {key}")
     topology = match["topology"]
-    if (topology.get("gpu"), topology.get("nodes"), topology.get("gpus_per_node")) != (
-        "H200", 4, 8
-    ):
-        raise ValueError("This full-model comparison is scoped to 32 H200s")
+    if (topology.get("gpu"), topology.get("nodes"), topology.get("gpus_per_node")) != ("H200", 4, 8):
+        raise ValueError("This recipe requires four eight-GPU nodes (H200 recipe layout)")
+    actual = topology.get("gpu_actual")
+    if actual not in ("H200", "B200"):
+        raise ValueError("Record the actual GPU SKU (H200 or B200)")
+    inventory = topology.get("gpu_nodes")
+    if not isinstance(inventory, list) or len(inventory) != 4:
+        raise ValueError("Require four observed node inventories")
+    seen_nodes, seen_devices = set(), set()
+    for node in inventory:
+        if not isinstance(node, dict) or not isinstance(node.get("node_id"), str) or not node["node_id"]:
+            raise ValueError("Missing node identity")
+        if node["node_id"] in seen_nodes:
+            raise ValueError("Duplicate node identity")
+        seen_nodes.add(node["node_id"])
+        devices = node.get("devices")
+        if not isinstance(devices, list) or len(devices) != 8:
+            raise ValueError("Require eight observed devices per node")
+        for device in devices:
+            if (not isinstance(device, dict) or not isinstance(device.get("uuid"), str)
+                    or not device["uuid"] or not isinstance(device.get("name"), str)
+                    or actual not in device["name"]):
+                raise ValueError("Missing or mismatched actual GPU identity")
+            if device["uuid"] in seen_devices:
+                raise ValueError("Duplicate GPU identity")
+            seen_devices.add(device["uuid"])
     for key, expected in (
         ("actor", {"tp": 4, "pp": 4, "cp": 2, "ep": 8}),
         ("rollout", {"tp": 32, "ep": 32, "attention_dp": 4}),
@@ -60,7 +92,6 @@ def validate_run(run, arm):
         raise ValueError("Invalid seed")
     if match["precision"] != "W4A16" or match["algorithm"] != "score_centering":
         raise ValueError("Do not substitute a different native workload")
-    provenance = run["provenance"]
     if arm == "strict":
         fallback_count = provenance.get("fallback_count")
         if (provenance.get("actual_mode") != "strict"
@@ -102,8 +133,8 @@ def main():
     p.add_argument("--strict", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
-    report = compare(json.loads(args.native.read_text()), json.loads(args.strict.read_text()))
-    with args.out.open("x") as f:
+    report = compare(json.loads(args.native.read_text(encoding="utf-8")), json.loads(args.strict.read_text(encoding="utf-8")))
+    with args.out.open("x", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
         f.write("\n")
 

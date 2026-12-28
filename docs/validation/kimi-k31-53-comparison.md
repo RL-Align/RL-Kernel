@@ -15,3 +15,21 @@ runs independent BF16 native and deterministic Triton selected-token
 projections at shape (7, 128, 4096). The manifest in the regression test
 is a schema fixture. The reported numerical difference comes from CUDA
 execution of both projections.
+
+## Real hardware and baseline identity
+
+The `gpu` field is the **H200 recipe name**, not a hardware assertion. Record
+`topology.gpu_actual` as H200 or B200 and `topology.gpu_nodes` as four entries
+of `node_id` and eight observed `devices` (`uuid` and `name`) per node.
+Both arms must use exactly the same identities, not just matching device families.
+
+The released Miles image used by #1111 reports Miles
+`921999cc037adad1eb8f7d10216e7aa8ae52e95b`; the earlier #4667
+recipe revision `e48b55133a96758c4c3de47a21c4aa14882faa47` is an
+explicit alternative, never silently substituted. Both arms must resolve to
+the same Miles source commit. Adapter bindings belong to RL-Kernel and must
+not patch Miles source; if a patched Miles source is required, record it as a
+different comparison cell rather than hiding a changed revision.
+
+The single-H100 projection probe is an independent numerical smoke test,
+not a Miles native-vs-strict performance or train/rollout parity result.
