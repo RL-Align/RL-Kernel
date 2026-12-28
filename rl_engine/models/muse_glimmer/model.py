@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, cast
@@ -40,9 +40,11 @@ import torch
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
+from rl_engine.backends.cuda.gemm import seg8_sm100 as seg8_sm100_backend
+from rl_engine.backends.extension import sm100_build
 from rl_engine.contracts.operators.gated_attention import HEAD_DIM, MAX_CONTEXT
 from rl_engine.integrations.common.weights import WeightManifestValidationError
-from rl_engine.models.muse_glimmer import gen2
+from rl_engine.models.muse_glimmer import gen2, gen2_lora
 from rl_engine.models.muse_glimmer import overlay as _overlay_res_f1
 from rl_engine.models.muse_glimmer.loader import (
     LAYER_CUT,
@@ -50,9 +52,13 @@ from rl_engine.models.muse_glimmer.loader import (
     layer_cut_note,
     open_weight_source,
 )
-from rl_engine.models.muse_glimmer import gen2_lora
-from rl_engine.models.muse_glimmer.lora import LoraFactors, MuseLayerLora, MuseLora, lora_delta
-from rl_engine.models.muse_glimmer.lora import lora_profile
+from rl_engine.models.muse_glimmer.lora import (
+    LoraFactors,
+    MuseLayerLora,
+    MuseLora,
+    lora_delta,
+    lora_profile,
+)
 from rl_engine.models.muse_glimmer.paged import MuseLayerKV, MuseStepKV, MuseStepLayout
 from rl_engine.models.muse_glimmer.weight_sync import (
     muse_glimmer_shard_specs,
@@ -80,9 +86,12 @@ from rl_engine.ops.attention.local_gated_attention import (
 )
 from rl_engine.ops.gemm.det_gemm import fixed_leaf_linear
 from rl_engine.ops.norm.fused_add_norm import (
+    boundary_kernel_matches,
     centered_norm,
+    embed_norms,
     final_norm,
     fused_add_norm,
+    last_norms,
     post_norm_residual,
     weightless_norm,
 )
@@ -468,13 +477,16 @@ class MuseHidden(NamedTuple):
 @dataclass(frozen=True)
 class MuseKernels:
     """Explicit backend, config and the shared F2 RoPE tables for one model; ``gen2`` is the
-    set of opt-in gen-2 ops (``gen2.py``; empty: gen 1), resolved once at build."""
+    set of opt-in gen-2 ops (``gen2.py``; empty: gen 1), resolved once at build.
+    ``fused_boundary``: the paged forward runs the norms before the first and after the last layer
+    as two kernels, checked at build to give the bytes of the PyTorch ones."""
 
     config: MuseConfig
     backend: Backend
     cos: Tensor
     sin: Tensor
     gen2: frozenset[str] = frozenset()
+    fused_boundary: bool = False
 
     @classmethod
     def build(
@@ -501,6 +513,8 @@ class MuseKernels:
             cos=cos,
             sin=sin,
             gen2=ops,
+            fused_boundary=backend == "cuda"
+            and boundary_kernel_matches(cos.device, config.hidden, config.rms_eps, config.post_eps),
         )
 
 
@@ -617,12 +631,17 @@ def project_add_norm(
     kernels: MuseKernels,
     lora: LoraFactors | None = None,
     tp: TPContext = TP1,
+    final_weight: Tensor | None = None,
 ) -> MuseHidden:
     """o or down projection (with its adapter), F1 post-norm + residual add + the next pre-norm.
 
-    ``pre_weight=None`` (after the last layer) only post-norms and adds."""
+    ``pre_weight=None`` (after the last layer) only post-norms and adds; with ``final_weight`` the
+    result is then the final-normed hidden (:func:`last_norms`)."""
     cfg, be = kernels.config, kernels.backend
     y = _linear(x, weight, be, lora, tp, kernels.gen2)
+    if pre_weight is None and final_weight is not None:
+        eps = {"post_eps": cfg.post_eps, "eps": cfg.rms_eps}
+        return MuseHidden(last_norms(y, residual, post_weight, final_weight, **eps), None)
     if pre_weight is None:
         return MuseHidden(post_norm_residual(y, residual, post_weight, eps=cfg.post_eps), None)
     # Gen-2 op resf1: the res_f1 consumer kernel, the same bytes as F1 (``gen2.py``). Otherwise
@@ -671,13 +690,15 @@ def decoder_layer(
     lora_i: MuseLayerLora | None = None,
     *,
     kernels: MuseKernels,
+    final_weight: Tensor | None = None,
 ) -> MuseHidden:
     """One strict decoder layer over the step's packed tokens.
 
     ``kv=None`` is the training layout (packed whole sequences, autograd); with ``kv`` the new
     tokens' K/V are written to the paged cache and attention reads it (no autograd).
     ``lora_i`` holds this layer's adapters (inputs, see ``lora.py``); every configured target
-    adds its delta, ``B == 0`` included.
+    adds its delta, ``B == 0`` included. ``final_weight`` (last layer, no autograd): return the
+    final-normed hidden in place of the residual.
     """
     _require_tp1(tp)
     if lora_i is not None and not isinstance(lora_i, MuseLayerLora):
@@ -706,6 +727,7 @@ def decoder_layer(
         kernels,
         _factors(lora_i, "mlp.down_proj"),
         tp,
+        final_weight,
     )
 
 
@@ -812,14 +834,24 @@ def forward_paged(
     if isinstance(kv, MuseStepKV):
         if tuple(kv.layer_types) != weights.config.layer_types:
             raise ValueError("KV caches do not match the loaded layers")
-        with kv.open(layout, backend=kernels.backend) as layer_kv:
+        with kv.open(layout, backend=kernels.backend) as layer_kv, _weights_at_rest(kernels):
             return _paged_layers(weights, input_ids, layout, layer_kv, kernels, lora)
     layer_kv = list(kv)
     if len(layer_kv) != len(weights.layers):
         raise ValueError("need one MuseLayerKV per loaded layer")
     if any(not isinstance(kv_i, MuseLayerKV) or kv_i.metadata is None for kv_i in layer_kv):
         raise ValueError("each MuseLayerKV needs its open paged_attention_step metadata")
-    return _paged_layers(weights, input_ids, layout, layer_kv, kernels, lora)
+    with _weights_at_rest(kernels):
+        return _paged_layers(weights, input_ids, layout, layer_kv, kernels, lora)
+
+
+def _weights_at_rest(kernels: MuseKernels) -> AbstractContextManager[None]:
+    """A paged step writes no weight and no adapter, and its first kernel (the token embedding)
+    starts after everything before it, such as a weight update: SM100 GEMMs may read weights early.
+    """
+    if kernels.backend == "cuda" and sm100_build():
+        return seg8_sm100_backend.constant_weights()
+    return nullcontext()
 
 
 def _paged_layers(
@@ -830,11 +862,20 @@ def _paged_layers(
     kernels: MuseKernels,
     lora: LayerLora | None,
 ) -> Tensor:
-    x = embed(weights, input_ids)
+    fused, eps, last = kernels.fused_boundary, weights.config.rms_eps, len(weights.layers) - 1
+    if fused and input_ids.ndim == 1:
+        _require_tp1(weights.tp)
+        first = weights.layers[0].input_layernorm
+        x = MuseHidden(*embed_norms(weights.embed_tokens, input_ids, first, eps=eps))
+    else:
+        x = embed(weights, input_ids)
     for i, (w_i, kv_i) in enumerate(zip(weights.layers, layer_kv, strict=True)):
         lora_i = None if lora is None else lora[i]
-        x = decoder_layer(w_i, x, layout, weights.tp, kv_i, lora_i, kernels=kernels)
-    return final_norm(x.residual, weights.norm, eps=weights.config.rms_eps)
+        final = weights.norm if fused and i == last else None
+        x = decoder_layer(
+            w_i, x, layout, weights.tp, kv_i, lora_i, kernels=kernels, final_weight=final
+        )
+    return x.residual if fused else final_norm(x.residual, weights.norm, eps=eps)
 
 
 _INSTALLED: Any = object()

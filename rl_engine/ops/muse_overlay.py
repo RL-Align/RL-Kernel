@@ -18,7 +18,9 @@ Ops and paths (:data:`OPS`):
   forwards without autograd (rollout, scoring); autograd forwards keep the reference kernel.
 * ``lmhead_logp``: ``forward`` = the softcap LM-head selected log-probability forward (TP1 and
   the vocabulary-parallel partials); ``backward`` = the TP1 op's bounded-scratch backward
-  (bias-free SM90 BF16; the vocabulary-parallel TP > 1 backward stays the reference).
+  (bias-free SM90 BF16; the vocabulary-parallel TP > 1 backward stays the reference). SM100
+  builds add ``sample``: one projection per sampled step (TP1), from which the engine samples and
+  then reads the selected log-probability; without it the sampling logits take their own GEMM.
 
 Where an op's scope ends (another backend, dtype, width, bias ...) the call runs the reference
 kernel. An op that is switched on but whose kernels are missing from ``rl_engine._C`` (or whose
@@ -39,8 +41,11 @@ from __future__ import annotations
 import os
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
+
+from rl_engine.backends.extension import sm100_build
+from rl_engine.contracts.operators import seg8_sm100
 
 OVERLAY_ENV = "RL_KERNEL_MUSE_OVERLAY"
 OVERLAY_OPS_ENV = "RL_KERNEL_MUSE_OVERLAY_OPS"
@@ -135,6 +140,62 @@ LMHEAD_LOGP = OverlayOp(
         ),
     },
 )
+
+# SM100 build (KERNEL_ALIGN_SM100=1): the same ops on kernels for B200, under their own ids.
+# gated_attn runs the schedules of csrc/cuda/attention/gated_attention_sm100.cuh, which return the
+# bytes of the mma.sync kernels of the pinned source. An op without its SM100 kernels in _C raises
+# (``require``), as on SM90.
+if sm100_build():
+    GATED_ATTN = replace(
+        GATED_ATTN,
+        build_id="gated_attn@6ceb637edf4809ac1c00ec1ce4b30b544113d93a;sm100a=2",
+        symbols={
+            "decode": (
+                f"{_GA_NS}::sm100::decode_sm100_kernel",
+                f"{_GA_NS}::sm100::decode_merge_sm100_kernel",
+            ),
+            "prefill": (f"{_GA_NS}::sm100::fwd_sm100_kernel",),
+            "train": (
+                f"{_GA_NS}::sm100::fwd_sm100_kernel",
+                f"{_GA_NS}::bwd_preprocess_kernel",
+                f"{_GA_NS}::sm100::bwd_dq_sm100_kernel",
+                f"{_GA_NS}::sm100::bwd_dkdv_sm100_kernel",
+                f"{_GA_NS}::bwd_combine_kernel",
+            ),
+        },
+    )
+    RES_F1 = replace(
+        RES_F1,
+        entry_points=("seg8_res_f1_persist_sm100",),
+        compiled_fn=None,
+        symbols={"no_grad": ("seg8_res_f1_persist_sm100:seg8_res_f1_persist_kernel<P=0>",)},
+    )
+    LMHEAD_LOGP = replace(
+        LMHEAD_LOGP,
+        commit=seg8_sm100.SOURCE_ID,
+        paths=("backward", "forward", "sample"),
+        entry_points=(
+            "softcap_linear_logp_sm100",
+            "softcap_sample_sm100",
+            "softcap_sampled_logp_sm100",
+            "softcap_projection_sm100",
+            "softcap_z_bf16",
+            "softcap_dz_vjp_bf16",
+            "softcap_dh_sm100",
+            "softcap_dw_sm100",
+        ),
+        symbols={
+            "forward": ("softcap_linear_logp_sm100",),
+            "backward": (
+                "softcap_projection_sm100",
+                "softcap_z_bf16_kernel",
+                "softcap_dz_vjp_bf16_kernel",
+                "softcap_dh_sm100",
+                "softcap_dw_sm100",
+            ),
+            "sample": ("softcap_sample_sm100", "softcap_sampled_logp_sm100"),
+        },
+    )
 
 OPS: dict[str, OverlayOp] = {op.name: op for op in (GATED_ATTN, RES_F1, LMHEAD_LOGP)}
 # The ops an unqualified RL_KERNEL_MUSE_OVERLAY=1 runs: those that passed the L1 overlay gate

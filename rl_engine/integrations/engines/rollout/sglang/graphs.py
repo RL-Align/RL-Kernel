@@ -53,8 +53,9 @@ STATE: dict[str, Any] = {
     "captured_bs": [],
     "replays": 0,
     "eager_refusals": {},
-    "pending_flags": False,
+    "step_flag": None,  # the device error bits of a step between its forward and its sampling
     "last_hidden": None,
+    "last_sample": None,  # the one-pass head's projection of the replayed step
     "runner": None,
     "recaptures": 0,
 }
@@ -140,6 +141,12 @@ def capturing() -> bool:
     return bool(STATE["capturing"])
 
 
+def sample_buffers() -> Any:
+    """Static storage for the one-pass head's outputs inside the capture window, else ``None``."""
+    graph = getattr(STATE["model"], "rlk_graph", None) if capturing() else None
+    return None if graph is None else graph.sample_buffers
+
+
 def refuse_capture() -> None:
     """An eager strict forward must not run inside a capture (only the strict decode graph path may)."""
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
@@ -199,47 +206,48 @@ def install_hooks() -> None:
         model = _strict_model(self)
         if model is None:
             return native_execute(self, forward_batch, pp_proxy_tensors)
-        # every replayed step's flags are read at its result processing (overlap: at most 2 in flight)
-        unread = STATE.get("flag_snapshots", 0) - STATE.get("flag_checks", 0)
-        if unread > 2 or STATE["pending_flags"]:
-            raise RuntimeError(f"strict decode graphs: {unread} replayed steps' device flags were never read")
+        require_flags_read()
         model._rlk_graph_pre_replay(forward_batch)
-        STATE["last_hidden"] = None
+        STATE["last_hidden"] = STATE["last_sample"] = None
         out = native_execute(self, forward_batch, pp_proxy_tensors)
-        hidden = STATE["last_hidden"]
-        STATE["last_hidden"] = None
+        hidden, sample = STATE["last_hidden"], STATE["last_sample"]
+        STATE["last_hidden"] = STATE["last_sample"] = None
         if hidden is None:
             raise RuntimeError("strict decode graph replay returned no strict hidden")
         raw = int(forward_batch.batch_size)
-        from .logprob import HIDDEN_ATTR
+        from .logprob import HIDDEN_ATTR, SAMPLE_ATTR
 
         setattr(out, HIDDEN_ATTR, hidden[:raw])
+        setattr(out, SAMPLE_ATTR, None if sample is None else sample.rows(raw))
         STATE["replays"] += 1
-        STATE["pending_flags"] = True
+        STATE["step_flag"] = model.rlk_graph.flag
         return out
 
     def _process_output_after_replay(self, output, forward_batch):
-        from .logprob import HIDDEN_ATTR
+        from .logprob import HIDDEN_ATTR, SAMPLE_ATTR
 
         if _strict_model(self) is not None:
             STATE["last_hidden"] = getattr(output, HIDDEN_ATTR, None)
+            STATE["last_sample"] = getattr(output, SAMPLE_ATTR, None)
         return native_after(self, output, forward_batch)
 
     from sglang.srt.managers.scheduler_components.batch_result_processor import (
         SchedulerBatchResultProcessor as BatchResultProcessor,
     )
 
-    native_result_decode = BatchResultProcessor.process_batch_result_decode
+    def checked(native):
+        def process(self, batch, result):
+            # SGLang's post-sampling sync of this step, then the strict device flags, then its outputs
+            if result.copy_done is not None:
+                result.copy_done.synchronize()
+            if getattr(result, "logits_output", None) is not None:
+                check_flags(result.logits_output)
+            return native(self, batch, result)
 
-    def process_batch_result_decode(self, batch, result):
-        # SGLang's post-sampling sync of this step, then the strict device flags, then its outputs
-        if result.copy_done is not None:
-            result.copy_done.synchronize()
-        if result.logits_output is not None:
-            check_flags(result.logits_output)
-        return native_result_decode(self, batch, result)
+        return process
 
-    BatchResultProcessor.process_batch_result_decode = process_batch_result_decode
+    for name in ("process_batch_result_prefill", "process_batch_result_decode"):
+        setattr(BatchResultProcessor, name, checked(getattr(BatchResultProcessor, name)))
     DecodeCudaGraphRunner.capture = capture
     DecodeCudaGraphRunner.can_run_graph = can_run_graph
     DecodeCudaGraphRunner.execute = execute
@@ -251,20 +259,39 @@ FLAGS_ATTR = "rlk_graph_flags"
 FLAG_TARGET = 32  # a sampled id outside the vocabulary (the LM-head forward narrowed it on the device)
 
 
-def replay_pending() -> bool:
-    """The step being sampled was a strict decode-graph replay."""
-    return bool(STATE["pending_flags"])
+def defer_checks() -> bool:
+    """An eager strict step may leave its checks to device flags: SM100 builds with the hooks that read
+    them (the decode-graph mode). Elsewhere the step reads the results on the host first."""
+    from rl_engine.backends.extension import sm100_build
+
+    return decode_graphs_on() and STATE["hooked"] and sm100_build()
+
+
+def require_flags_read() -> None:
+    """Every step's flags are read when SGLang processes its result (overlap: at most 2 in flight)."""
+    unread = STATE.get("flag_snapshots", 0) - STATE.get("flag_checks", 0)
+    if unread > 2 or STATE["step_flag"] is not None:
+        raise RuntimeError(f"strict Muse Glimmer: {unread} steps' device flags were never read")
+
+
+def flags_pending() -> bool:
+    """The step being sampled carries device flags: a decode-graph replay, or :func:`defer_checks`."""
+    return STATE["step_flag"] is not None
 
 
 @contextmanager
 def device_target_ids():
-    """Scope of the sampled-id selected logprob of a replayed step: the wgmma LM-head forward narrows
-    the ids on the device (no host read); the ids are range-checked into the device flags instead."""
-    from rl_engine.backends.extension import _C
+    """Scope of the sampled-id selected logprob of a step with device flags: the overlay LM-head forward narrows
+    the ids on the device (no host read); the ids are range-checked into the device flags instead.
+    """
+    from rl_engine.backends.extension import _C, sm100_build
 
-    setter = getattr(_C, "softcap_wgmma_set_device_targets", None)
+    name = (
+        "softcap_sm100_set_device_targets" if sm100_build() else "softcap_wgmma_set_device_targets"
+    )
+    setter = getattr(_C, name, None)
     if setter is None:
-        raise RuntimeError("strict decode graphs need rl_engine._C.softcap_wgmma_set_device_targets; rebuild _C")
+        raise RuntimeError(f"strict decode graphs need rl_engine._C.{name}; rebuild _C")
     setter(True)
     try:
         yield
@@ -272,33 +299,52 @@ def device_target_ids():
         setter(False)
 
 
-def snapshot_flags(logits_output: Any, ids: torch.Tensor, vocab: int) -> None:
-    """After sampling a replayed step: fold the sampled-id range check into the device flags and attach
-    a snapshot to the step's output; SGLang's result processing reads it after its own copy-done
-    sync (``process_batch_result_decode`` hook), before any output of the step is emitted."""
-    STATE["pending_flags"] = False
-    graph = getattr(STATE["model"], "rlk_graph", None)
-    if graph is None:
-        raise RuntimeError("strict decode graph flags pending without a graph state")
-    bad = ((ids < 0) | (ids >= vocab)).any().to(torch.int32).view(1) * FLAG_TARGET
-    setattr(logits_output, FLAGS_ATTR, graph.flag.bitwise_or(bad))
+class _StepFlags:
+    def __init__(self, flag: torch.Tensor):
+        self.flag = flag  # the step's device error bits (a graph's: overwritten by the next replay)
+        self.flags: torch.Tensor | None = None  # the step's own copy, sampled-id check included
+
+
+@contextmanager
+def replay_flags(logits_output: Any):
+    """After sampling a step with device flags: the caller sets ``.flags``, a copy of ``.flag`` (one value or
+    one per row) with the sampled-id range check added. It goes with the step's output; SGLang's
+    result processing reads it after its own copy-done sync (``process_batch_result_*`` hooks),
+    before any output of the step is emitted."""
+    flag, STATE["step_flag"] = STATE["step_flag"], None
+    if flag is None:
+        raise RuntimeError("strict Muse Glimmer: no device flags pending for this step")
+    step = _StepFlags(flag)
+    yield step
+    if step.flags is None:
+        raise RuntimeError("strict Muse Glimmer: a step's device flags were dropped")
+    setattr(logits_output, FLAGS_ATTR, step.flags)
     STATE["flag_snapshots"] = STATE.get("flag_snapshots", 0) + 1
 
 
+def snapshot_flags(logits_output: Any, ids: torch.Tensor, vocab: int) -> None:
+    """:func:`replay_flags` with the range check of ``ids`` alone."""
+    with replay_flags(logits_output) as step:
+        bad = ((ids < 0) | (ids >= vocab)).any().to(torch.int32).view(1) * FLAG_TARGET
+        step.flags = step.flag.bitwise_or(bad)
+
+
 def check_flags(logits_output: Any) -> None:
-    """At the post-sampling sync of a decode step: a set device flag raises (fail closed)."""
+    """At the post-sampling sync of a step: a set device flag raises (fail closed)."""
     snap = getattr(logits_output, FLAGS_ATTR, None)
     if snap is None:
         return
     setattr(logits_output, FLAGS_ATTR, None)
-    code = int(snap.item())
+    code = 0
+    for value in snap.tolist():
+        code |= value
     STATE["flag_checks"] = STATE.get("flag_checks", 0) + 1
     if code:
         graph = getattr(STATE["model"], "rlk_graph", None)
         what = graph.describe(code) if graph is not None else "?"
         if code & FLAG_TARGET:
             what += ", sampled id outside the vocabulary"
-        raise RuntimeError(f"strict decode graph device check failed (flags 0x{code:x}: {what})")
+        raise RuntimeError(f"strict Muse Glimmer device check failed (flags 0x{code:x}: {what})")
 
 
 def recapture() -> None:

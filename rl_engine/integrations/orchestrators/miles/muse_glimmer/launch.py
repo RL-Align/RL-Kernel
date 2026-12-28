@@ -38,6 +38,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from rl_engine.backends.extension import sm100_build
 from rl_engine.integrations.orchestrators.miles import env as menv
 from rl_engine.integrations.orchestrators.miles import pins
 from rl_engine.integrations.orchestrators.miles.muse_glimmer import recipe
@@ -46,9 +47,14 @@ REPO = Path(__file__).resolve().parents[5]
 BOOTSTRAP = REPO / "rl_engine/integrations/orchestrators/miles/bootstrap"
 # same default as preflight.py P07 / run_8x.sh ($RLK_ROOT/miles-v021): a box restored to another RLK_ROOT must not
 # launch a different (or missing) Miles checkout than the one preflight checked
-MILES_ROOT = Path(os.environ.get(
-    "RLK_MILES_ROOT", str(Path(os.environ.get("RLK_ROOT", str(Path.home() / "rlk-muse"))) / "miles-v021")))
-SOURCES = {"1.0": Path.home() / "models/Muse-Glimmer-30B", "1.5": Path.home() / "models/Muse-Glimmer-1.5-30B"}
+MILES_ROOT = Path(
+    os.environ.get(
+        "RLK_MILES_ROOT",
+        str(Path(os.environ.get("RLK_ROOT", str(Path.home() / "rlk-muse"))) / "miles-v021"),
+    )
+)
+MODELS_ROOT = Path(os.environ.get("RLK_MODELS_ROOT", str(Path.home() / "models")))
+SOURCES = {"1.0": MODELS_ROOT / "Muse-Glimmer-30B", "1.5": MODELS_ROOT / "Muse-Glimmer-1.5-30B"}
 TOKENIZER_FILES = (
     "tokenizer.json",
     "tokenizer_config.json",
@@ -204,6 +210,8 @@ def plan(ns: argparse.Namespace) -> dict[str, Any]:
     env["PYTHONUNBUFFERED"] = "1"
     argv_args = dict(model="@staged", data=_data_file(ns.data), reward_fn=reward_mod, steps=ns.steps, out=str(out))
     argv = recipe.miles_argv(cfg, strict=not native, **argv_args)
+    if env.get(menv.SGLANG_MODE) == "strict" and sm100_build():
+        argv.append("--sglang-disable-flashinfer-autotune")  # guards.check_server_args requires it there
     if not native:
         # hook H3 only runs on Miles' ray_backend launcher; ours runs train.py directly, so the trainer
         # actors get the strict env explicitly (miles/ray/specs/train.py:223, --train-env-vars JSON)

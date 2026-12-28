@@ -9,6 +9,10 @@ k-steps of 16) but without TMA, swizzle or pipelining: one warpgroup per 64 x 12
 copied into an unswizzled shared-memory layout with ordinary stores, one k-step at a time. The
 segment partials are then folded here, in PyTorch FP32, with the canonical tree and rounded to
 BF16 once. The production kernel must match this bit for bit.
+
+In a ``KERNEL_ALIGN_SM100=1`` build the probe is ``_C.seg8_gemm_probe_sm100`` (contract
+``seg8_fp32_sm100.v1``): plain ``mma.sync.m16n8k16``, one k-step of 16 at a time, in ascending k from
+zero, with no ``tcgen05``, TMA or tensor memory. The tree is the same.
 """
 
 from __future__ import annotations
@@ -37,12 +41,13 @@ def canonical_tree_fp32(parts: torch.Tensor) -> torch.Tensor:
 
 
 def seg8_probe_partials(a: torch.Tensor, w: torch.Tensor, segments: int) -> torch.Tensor:
-    """FP32 segment partials ``[segments, M, N]`` of ``a @ w.T`` from the SM90 probe kernel."""
+    """FP32 segment partials ``[segments, M, N]`` of ``a @ w.T`` from the probe kernel of the build."""
 
-    from rl_engine.backends.extension import _C
+    from rl_engine.backends.extension import _C, sm100_build
 
     contract.check_reduced_dim(a.size(-1), segments)
-    return _C.seg8_gemm_probe_sm90(a.contiguous(), w.contiguous(), segments)
+    probe = _C.seg8_gemm_probe_sm100 if sm100_build() else _C.seg8_gemm_probe_sm90
+    return probe(a.contiguous(), w.contiguous(), segments)
 
 
 def seg8_reference_linear(

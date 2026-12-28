@@ -8,18 +8,20 @@ is 0 whatever they say: the report then reads "WOULD REFUSE" instead of "REFUSE"
 ``<out>/preflight.json``.
 
 Checks (ids are stable; docs/integrations/orchestrators/miles/muse-glimmer.md lists them):
-  P01 gpus        GPU count, one SKU, H100, >= 79 GiB, driver >= 580, compute capability 9.0 (nvidia-smi)
+  P01 gpus        GPU count, one SKU, >= 79 GiB, driver >= 580, a compute capability with strict kernels: 9.0 (H100)
+                  or 10.0 (B200) (nvidia-smi); it selects the evidence box (BOXES) of P03, P07, P09 and P14
   P02 gpu_idle    no compute process on any GPU
-  P03 sku         SKU and SM count vs the evidence box (H100 80GB HBM3, 132 SMs); a new SKU makes P14 mandatory
+  P03 sku         SKU and SM count vs the evidence box; a new SKU makes P14 mandatory
   P04 topology    nvidia-smi topo -m (recorded only)
   P05 host_ram    MemTotal >= 256 GiB (plan D8; WARN below 600 GiB, 8X_READINESS S0), MemAvailable >= 200 GiB
   P06 disk        free space under --out >= 50 GB (WARN below 150 GB)
-  P07 env_pins    torch / transformers / triton / ray versions (configs/hardware/muse_glimmer_miles_h100.json),
+  P07 env_pins    torch / transformers / triton / ray versions (the box manifest, configs/hardware/muse_glimmer_miles_*.json),
                   sglang-miles, torchtitan and Miles commits (pins.py) with clean checkouts, CUDA_HOME = CUDA 13.4 shim,
                   SGLANG_RUST_BUILD_MODE=never, HF offline, RAY_ADDRESS unset
   P08 tree        the release tree: HEAD, git tree, clean (a dirty tree makes every marker FAIL), tag recorded
   P09 ext         rl_engine/_C of THIS tree: imports, det_gemm_sm90_compiled(), every *sm90* entry point the strict
-                  model and the CUDA backends call is present (the sm_90a code itself runs in P14)
+                  model and the CUDA backends call is present (the sm_90a code itself runs in P14). On an SM100 box:
+                  a KERNEL_ALIGN_SM100=1 build with every *sm100* entry point
   P10 models      checkpoint present, variant identified by config.json, verify_checkpoint + prompt identity
                   (tools/validation/models/museglimmer_reference.py; all shards hashed unless --no-hash-shards)
   P11 launch      launcher plan + preflight for the 8x config: gen 2 on both sides (OVERLAY=1 GEN2=1, no op subsets),
@@ -54,14 +56,14 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 REPO = Path(__file__).resolve().parents[2]
 R = Path(os.environ.get("RLK_ROOT", str(Path.home() / "rlk-muse")))
-MODELS = {"1.0": Path.home() / "models/Muse-Glimmer-30B", "1.5": Path.home() / "models/Muse-Glimmer-1.5-30B"}
+MODELS_ROOT = Path(os.environ.get("RLK_MODELS_ROOT", str(Path.home() / "models")))
+MODELS = {"1.0": MODELS_ROOT / "Muse-Glimmer-30B", "1.5": MODELS_ROOT / "Muse-Glimmer-1.5-30B"}
 VTAG = {"1.0": "m10", "1.5": "m15"}
 CONFIG_8X = REPO / "configs/integrations/orchestrators/miles/muse_glimmer_8x_tp1x4_fsdp4.yaml"
-HW_MANIFEST = REPO / "configs/hardware/muse_glimmer_miles_h100.json"
-REF_SKU = {"name": "NVIDIA H100 80GB HBM3", "sm": 132, "cc": "9.0"}
 # The selected sets (probes/m2/READINESS_NOTE.md item 4; train.parquet prefixes 110630c9 / d5b95fc9 / 1f50ef9a there).
 # The launcher reads train.jsonl (launch._data_file), so that file is pinned.
 DATA_PINS = {
@@ -70,7 +72,39 @@ DATA_PINS = {
     "data/m2-mix/selected-full/both/train.jsonl": "6d527d698f3a045457134b758d04e2c26fa60ecec431f10aaa61abfec99414c8",
     "data/m2-mix/selected-full/selection.json": "141c2cd07012f715bc2e6be83ede03b283e4ab7b3e4047f8fc990d5be5901a2b",
 }
-BITCHECK_REF = REPO / "docs/validation/muse-glimmer-miles-sglang/bitcheck-ref"
+BITCHECK_REF = REPO / "docs/validation/muse-glimmer-miles-sglang"
+
+
+class Box(NamedTuple):
+    """An evidence box. The architecture picks the strict kernels, so each has its own environment manifest,
+    P14 reference digests and ``_C`` build switches; the two are never compared with each other."""
+
+    sku: str
+    sm: int
+    cc: str
+    manifest: Path
+    refs: Path
+    build: str
+
+
+BOXES = {
+    "9.0": Box(
+        "NVIDIA H100 80GB HBM3",
+        132,
+        "9.0",
+        REPO / "configs/hardware/muse_glimmer_miles_h100.json",
+        BITCHECK_REF / "bitcheck-ref",
+        "TORCH_CUDA_ARCH_LIST=9.0 KERNEL_ALIGN_FORCE_SM90=1 KERNEL_ALIGN_DET_GEMM_SM90=1",
+    ),
+    "10.0": Box(
+        "NVIDIA B200",
+        148,
+        "10.0",
+        REPO / "configs/hardware/muse_glimmer_miles_b200.json",
+        BITCHECK_REF / "bitcheck-ref-b200",
+        "TORCH_CUDA_ARCH_LIST=10.0 KERNEL_ALIGN_SM100=1",
+    ),
+}
 LORA_TARGETS = "*.self_attn.q_proj,*.self_attn.k_proj,*.self_attn.v_proj,*.self_attn.o_proj,*.mlp.gate_proj,*.mlp.up_proj,*.mlp.down_proj"
 GATE_PATH = "rl_engine.integrations.orchestrators.miles.gate.exact_gate"
 # --layout 2x: a runbook rehearsal on the 2x box (trainer GPU0 + one engine GPU1), never the release run
@@ -159,18 +193,29 @@ def check_gpus(rep: Report, a) -> list[dict]:
     names = sorted({g["name"] for g in gpus})
     if len(names) != 1:
         problems.append(f"mixed SKUs {names}")
-    if not all("H100" in g["name"] for g in gpus):
-        problems.append(f"not H100: {names}")
     if not all(g["mem_mib"] >= 79 * 1024 for g in gpus):
         problems.append("a GPU has < 79 GiB")
     if not all(int(g["driver"].split(".")[0]) >= 580 for g in gpus):
-        problems.append(f"driver {sorted({g['driver'] for g in gpus})} < 580 (cu134 wheels need >= 580)")
-    if not all(g["cc"] == "9.0" for g in gpus):
-        problems.append(f"compute capability {sorted({g['cc'] for g in gpus})} != 9.0 (the strict kernels are sm_90a only)")
+        problems.append(
+            f"driver {sorted({g['driver'] for g in gpus})} < 580 (cu134 wheels need >= 580)"
+        )
+    ccs = sorted({g["cc"] for g in gpus})
+    if len(ccs) != 1 or ccs[0] not in BOXES:
+        problems.append(f"compute capability {ccs}: strict kernels exist for {sorted(BOXES)} only")
+    else:
+        a.box = BOXES[ccs[0]]
+        model = a.box.sku.split()[1]
+        if not all(model in g["name"] for g in gpus):
+            problems.append(f"not {model}: {names}")
     if problems:
         rep.hard_fail("P01", "gpus", "; ".join(problems))
     else:
-        rep.add("P01", "gpus", "PASS", f"{len(gpus)} x {names[0]}, driver {gpus[0]['driver']}, cc 9.0")
+        rep.add(
+            "P01",
+            "gpus",
+            "PASS",
+            f"{len(gpus)} x {names[0]}, driver {gpus[0]['driver']}, cc {ccs[0]}",
+        )
     return gpus
 
 
@@ -200,10 +245,18 @@ def check_sku(rep: Report, a, gpus: list[dict]) -> bool:
         rep.add("P03", "sku", "FAIL", f"torch device query failed rc={rc}: {out[-200:]}")
         return True
     rep.facts["device_props"] = props
-    new = any(p[0] != REF_SKU["name"] or p[1] != REF_SKU["sm"] or p[2] != REF_SKU["cc"] for p in props)
-    rep.add("P03", "sku", "WARN" if new else "PASS",
-            (f"NEW SKU vs the evidence box ({REF_SKU}): {sorted({tuple(p) for p in props})}; P14 is mandatory"
-             if new else f"{props[0][0]}, {props[0][1]} SMs, cc {props[0][2]} = evidence box"))
+    ref = (a.box.sku, a.box.sm, a.box.cc)
+    new = any(tuple(p) != ref for p in props)
+    rep.add(
+        "P03",
+        "sku",
+        "WARN" if new else "PASS",
+        (
+            f"NEW SKU vs the evidence box ({ref}): {sorted({tuple(p) for p in props})}; P14 is mandatory"
+            if new
+            else f"{props[0][0]}, {props[0][1]} SMs, cc {props[0][2]} = evidence box"
+        ),
+    )
     return new
 
 
@@ -253,7 +306,7 @@ def check_env(rep: Report, a) -> None:
     sys.path.insert(0, str(REPO))
     from rl_engine.integrations.orchestrators.miles import pins
 
-    hw = json.loads(HW_MANIFEST.read_text())["packages"]
+    hw = json.loads(a.box.manifest.read_text())["packages"]
     problems, facts = [], {}
     for dist in ("torch", "transformers", "triton", "ray"):
         got = _version(a, dist)
@@ -319,24 +372,31 @@ def check_tree(rep: Report, a) -> str:
 def check_ext(rep: Report, a) -> None:
     so = sorted(glob.glob(str(REPO / "rl_engine" / "_C*.so")))
     if not so:
-        rep.hard_fail("P09", "ext",
-                      f"no rl_engine/_C*.so in {REPO}; build it: (cd {REPO} && CXX=$R/envs/miles-env/cxx20-wrap/g++ "
-                "TORCH_CUDA_ARCH_LIST=9.0 KERNEL_ALIGN_FORCE_SM90=1 KERNEL_ALIGN_DET_GEMM_SM90=1 $PY setup.py build_ext --inplace)")
+        rep.hard_fail(
+            "P09",
+            "ext",
+            f"no rl_engine/_C*.so in {REPO}; build it: (cd {REPO} && CXX=$R/envs/miles-env/cxx20-wrap/g++ "
+            f"{a.box.build} $PY setup.py build_ext --inplace)",
+        )
         return
     code = r"""
 import json, pathlib, re, sys
 import torch
 from rl_engine import _C
+from rl_engine.backends.extension import sm100_build
+from rl_engine.ops import muse_overlay
 root = pathlib.Path(sys.argv[1]) / "rl_engine"
-refs = set()
+arch = "sm100" if sys.argv[2] == "10.0" else "sm90"
+compiled = sm100_build() if arch == "sm100" else bool(_C.det_gemm_sm90_compiled())
+refs = {e for op in muse_overlay.OPS.values() for e in op.entry_points} if arch == "sm100" else set()
 for sub in ("models/muse_glimmer", "backends/cuda"):
     for p in (root / sub).rglob("*.py"):
-        refs |= {r for r in re.findall(r"\b_C\.([A-Za-z0-9_]+)", p.read_text()) if "sm90" in r}
-print(json.dumps({"file": _C.__file__, "det_gemm_sm90_compiled": bool(_C.det_gemm_sm90_compiled()),
-                  "sm90_refs": len(refs), "missing": sorted(r for r in refs if not hasattr(_C, r))}))
+        refs |= {r for r in re.findall(r"\b_C\.([A-Za-z0-9_]+)", p.read_text()) if arch in r}
+print(json.dumps({"file": _C.__file__, "arch": arch, "strict_kernels_compiled": compiled,
+                  "refs": len(refs), "missing": sorted(r for r in refs if not hasattr(_C, r))}))
 """
     env = py_env(PYTHONPATH=str(REPO), CUDA_VISIBLE_DEVICES="")
-    rc, out = sh([a.py, "-s", "-c", code, str(REPO)], env=env, timeout=300, cwd="/tmp")
+    rc, out = sh([a.py, "-s", "-c", code, str(REPO), a.box.cc], env=env, timeout=300, cwd="/tmp")
     try:
         info = json_tail(out)
     except ValueError:
@@ -347,12 +407,17 @@ print(json.dumps({"file": _C.__file__, "det_gemm_sm90_compiled": bool(_C.det_gem
     problems = []
     if not info["file"].startswith(str(REPO)):
         problems.append(f"_C resolves to {info['file']}, not this tree")
-    if not info["det_gemm_sm90_compiled"]:
-        problems.append("det_gemm_sm90_compiled() is False (not built with KERNEL_ALIGN_DET_GEMM_SM90=1)")
-    if info["missing"] or not info["sm90_refs"]:
-        problems.append(f"missing sm90 entry points {info['missing']}")
-    rep.add("P09", "ext", "FAIL" if problems else "PASS",
-            "; ".join(problems) or f"_C sha256 {info['sha256'][:12]}, {info['sm90_refs']} sm90 entry points present")
+    if not info["strict_kernels_compiled"]:
+        problems.append(f"no {info['arch']} strict kernels in _C (build it with {a.box.build})")
+    if info["missing"] or not info["refs"]:
+        problems.append(f"missing {info['arch']} entry points {info['missing']}")
+    rep.add(
+        "P09",
+        "ext",
+        "FAIL" if problems else "PASS",
+        "; ".join(problems)
+        or f"_C sha256 {info['sha256'][:12]}, {info['refs']} {info['arch']} entry points present",
+    )
 
 
 def _shard_key(model: Path) -> str:
@@ -503,10 +568,17 @@ def check_bitcheck(rep: Report, a, new_sku: bool) -> None:
                 "skipped by --bitcheck " + a.bitcheck + (" on a NEW SKU: refused" if new_sku else ""))
         return
     tool = R / "probes/gen2all/g2_gate.py"
-    ref_dir = Path(os.environ.get("RLK_BITCHECK_REF_DIR", str(BITCHECK_REF)))
-    env = py_env(PYTHONPATH=str(REPO), PYTHONDONTWRITEBYTECODE="1", RL_KERNEL_REQUIRE_EXT="1",
-                 RL_KERNEL_MUSE_OVERLAY="1", RL_KERNEL_MUSE_GEN2="1", CUBLASLT_WORKSPACE_SIZE="1",
-                 CUBLAS_WORKSPACE_CONFIG=":16:8", CUDA_VISIBLE_DEVICES=os.environ.get("RLK_BITCHECK_GPU", "0"))
+    ref_dir = Path(os.environ.get("RLK_BITCHECK_REF_DIR", str(a.box.refs)))
+    env = py_env(
+        PYTHONPATH=str(REPO),
+        PYTHONDONTWRITEBYTECODE="1",
+        RL_KERNEL_REQUIRE_EXT="1",
+        RL_KERNEL_MUSE_OVERLAY="1",
+        RL_KERNEL_MUSE_GEN2="1",
+        CUBLASLT_WORKSPACE_SIZE="1",
+        CUBLAS_WORKSPACE_CONFIG=":16:8",
+        CUDA_VISIBLE_DEVICES=os.environ.get("RLK_BITCHECK_GPU", "0"),
+    )
     results = []
     for tag, var in (("m10", "1.0"), ("m15", "1.5")):
         out_json = a.out / f"bitcheck-{tag}-L4.json"
@@ -649,6 +721,7 @@ def main() -> int:
     ap.add_argument("--gpu-run", default=None, help="path of gpu_run.sh: wrap the P14 GPU job with it")
     a = ap.parse_args()
     a.gpus = 2 if a.layout == "2x" else 8
+    a.box = BOXES["9.0"]  # P01 replaces it with the box of the visible GPUs
     a.out = Path(a.out).resolve()
     a.out.mkdir(parents=True, exist_ok=True)
     a.stamp_dir = Path(os.environ.get("RLK_PREFLIGHT_STAMPS", str(R / "out-release/preflight-stamps")))

@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from rl_engine.contracts.operators import seg8_sm100
 from rl_engine.models.muse_glimmer import gen2
 from rl_engine.models.muse_glimmer import head as head_mod
 from rl_engine.models.muse_glimmer import model as model_mod
@@ -81,14 +82,18 @@ def test_active_ops_fail_closed(clean_env, flag, ops, error):
 
 def test_contract_id_and_kernel_ids():
     assert gen2.strict_contract(BASE, frozenset()) == BASE
-    assert gen2.strict_contract(BASE, frozenset({"seg8"})) == BASE + "+gen2.seg8v1"
+    assert gen2.strict_contract(BASE, frozenset({"seg8"})) == BASE + gen2.CONTRACT_PREFIX + "seg8v1"
     assert gen2.kernel_ids(frozenset()) == ()
     (kid,) = gen2.kernel_ids(frozenset({"seg8"}))
-    assert kid == "muse_glimmer.gen2.seg8[rlkernel.gemm.seg8_fp32_sm90.v1@430612656]"
+    assert kid == (
+        f"muse_glimmer.gen2.seg8[rlkernel.gemm.seg8_fp32_sm100.v1@{seg8_sm100.SOURCE_ID[:9]}]"
+        if gen2.SM100
+        else "muse_glimmer.gen2.seg8[rlkernel.gemm.seg8_fp32_sm90.v1@430612656]"
+    )
     (rb,) = gen2.readback(frozenset({"seg8"}))
     assert rb["commit"] == gen2.OPS["seg8"].commit and rb["backward"].startswith("dX:")
     both = frozenset({"resf1", "seg8"})
-    assert gen2.strict_contract(BASE, both) == BASE + "+gen2.seg8v1.resf1v1"
+    assert gen2.strict_contract(BASE, both) == BASE + gen2.CONTRACT_PREFIX + "seg8v1.resf1v1"
     assert [r["op"] for r in gen2.readback(both)] == ["seg8", "resf1"]
     assert gen2.kernel_ids(both)[1] == (
         f"muse_glimmer.gen2.resf1[{gen2.OPS['resf1'].kernel_id}@6e10bd8ef]"
@@ -166,7 +171,10 @@ def test_dispatch_on_picks_seg8_off_picks_fixed_leaf(clean_env, tmp_path):
         "muse_glimmer.head.selected_logprob[reference]",
     )
     assert on.kernel_ids == off.kernel_ids + gen2.kernel_ids(frozenset({"seg8"}))
-    assert off.strict_contract(BASE) == BASE and on.strict_contract(BASE) == BASE + "+gen2.seg8v1"
+    assert (
+        off.strict_contract(BASE) == BASE
+        and on.strict_contract(BASE) == BASE + gen2.CONTRACT_PREFIX + "seg8v1"
+    )
     assert off.readback_gen2() == [] and [r["op"] for r in on.readback_gen2()] == ["seg8"]
 
     ids = tokens(40, VOCAB, seed=1)
@@ -222,7 +230,7 @@ def test_resf1_dispatch(clean_env, tmp_path):
     clean_env.setenv(gen2.GEN2_OPS_ENV, "seg8,resf1")
     fused = toy_model(tmp_path / "fused", layers=LAYERS, vocab=VOCAB)
     assert fused.kernels.gen2 == frozenset({"seg8", "resf1"})
-    assert fused.strict_contract(BASE) == BASE + "+gen2.seg8v1.resf1v1"
+    assert fused.strict_contract(BASE) == BASE + gen2.CONTRACT_PREFIX + "seg8v1.resf1v1"
     assert fused.kernel_ids == plain.kernel_ids + gen2.kernel_ids(frozenset({"resf1"}))
 
     ids = tokens(40, VOCAB, seed=1)

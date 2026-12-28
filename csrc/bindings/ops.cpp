@@ -137,6 +137,66 @@ torch::Tensor lm_head_sm90_forward_fp32(torch::Tensor hidden,
                                         torch::optional<torch::Tensor> bias);
 #endif
 
+#if defined(RL_KERNEL_ENABLE_SM100)
+// Strict Muse Glimmer kernels for SM100 (docs/contracts/seg8-fp32-sm100.md).
+torch::Tensor seg8_gemm_sm100(torch::Tensor a, torch::Tensor w, int64_t segments, bool out_fp32,
+                              bool a_mn, bool b_mn, double scale, bool plus_zero, int64_t k_total,
+                              int64_t per_cta, int64_t cta_group);
+bool seg8_sm100_constant_weights(bool on);
+torch::Tensor seg8_lora_sm100(torch::Tensor a, torch::Tensor w, int64_t segments, bool b_mn,
+                              torch::Tensor la, torch::Tensor lb, bool lb_mn, int64_t slices,
+                              double scale, int64_t per_cta, int64_t cta_group);
+torch::Tensor seg8_gemm_probe_sm100(torch::Tensor a, torch::Tensor w, int64_t segments);
+std::vector<torch::Tensor> seg8_qkvg_f2_sm100(
+    torch::Tensor h, torch::Tensor w, c10::optional<torch::Tensor> positions,
+    c10::optional<torch::Tensor> cosine, c10::optional<torch::Tensor> sine, bool is_local,
+    int64_t q_heads, int64_t kv_heads, int64_t per_cta, int64_t cta_group);
+std::vector<torch::Tensor> seg8_gateup_swiglu_sm100(torch::Tensor x, torch::Tensor w_gu, bool train,
+                                                    int64_t per_cta, int64_t cta_group);
+std::vector<torch::Tensor> softcap_linear_logp_sm100_forward(
+    torch::Tensor hidden, torch::Tensor weight, torch::Tensor target,
+    torch::optional<torch::Tensor> bias, double output_multiplier, double softcap,
+    bool partials_only, bool save_projection);
+void softcap_sm100_set_device_targets(bool on);
+std::vector<torch::Tensor> softcap_sample_sm100(torch::Tensor hidden, torch::Tensor weight,
+                                                double output_multiplier, double softcap,
+                                                torch::optional<torch::Tensor> z_out,
+                                                torch::optional<torch::Tensor> partials_out);
+std::vector<torch::Tensor> softcap_sampled_logp_sm100(torch::Tensor z, torch::Tensor partials,
+                                                      torch::Tensor target,
+                                                      torch::optional<torch::Tensor> flag,
+                                                      int64_t flag_bit);
+std::vector<torch::Tensor> muse_decode_tables_sm100(torch::Tensor meta, torch::Tensor slots,
+                                                    torch::Tensor req, torch::Tensor req_to_token,
+                                                    torch::Tensor flag, int64_t capacity,
+                                                    int64_t full_pages, int64_t sliding_pages,
+                                                    int64_t max_len, bool check_slots);
+std::vector<torch::Tensor> muse_boundary_norms_sm100(torch::Tensor x,
+                                                     torch::optional<torch::Tensor> ids,
+                                                     torch::optional<torch::Tensor> residual,
+                                                     torch::optional<torch::Tensor> w1,
+                                                     torch::Tensor w2, double eps1, double eps2,
+                                                     bool with_stats);
+torch::Tensor softcap_projection_sm100(torch::Tensor hidden, torch::Tensor w_tile, torch::Tensor out);
+torch::Tensor softcap_dh_sm100(torch::Tensor dx, torch::Tensor w_tile, torch::Tensor gh_f32,
+                               torch::Tensor out_bf16, bool first, bool last);
+torch::Tensor softcap_dw_sm100(torch::Tensor dx, torch::Tensor x, torch::Tensor out, int64_t n_rows,
+                               c10::optional<torch::Tensor> carry, bool carry_in, bool final_store);
+torch::Tensor softcap_sm100_epilogue_selftest(std::vector<double> multipliers, double softcap);
+// Architecture-independent kernels and the mma.sync reference forward (also in SM90 builds).
+std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
+    torch::Tensor hidden, torch::Tensor weight, torch::Tensor target,
+    torch::optional<torch::Tensor> bias, double output_multiplier, double softcap,
+    bool partials_only, bool save_projection);
+std::vector<torch::Tensor> merge_softcap_linear_logp_sm90(
+    torch::Tensor part_max, torch::Tensor part_sum, torch::Tensor part_zt);
+torch::Tensor softcap_z_bf16(torch::Tensor p, double multiplier, double cap);
+torch::Tensor softcap_dz_vjp_bf16(torch::Tensor p, torch::Tensor z, torch::Tensor lse,
+                                  torch::Tensor g, torch::Tensor target, torch::Tensor target_grad,
+                                  int64_t v0, double multiplier, double cap, torch::Tensor dx,
+                                  c10::optional<torch::Tensor> dx_t);
+#endif
+
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_CUDA) || defined(KERNEL_ALIGN_WITH_ROCM)
 torch::Tensor fused_logp_forward_out(torch::Tensor logits, torch::Tensor token_ids, torch::Tensor output);
 torch::Tensor fused_logp_forward_fp32(torch::Tensor logits, torch::Tensor token_ids);
@@ -1191,6 +1251,105 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Single-card SM90 batch-invariant LM-head forward");
     m.def("lm_head_sm90_forward_fp32", &lm_head_sm90_forward_fp32,
           "Single-card SM90 batch-invariant LM-head forward with fp32 output");
+#endif
+
+#if defined(RL_KERNEL_ENABLE_SM100)
+    m.def("seg8_gemm_sm100", &seg8_gemm_sm100,
+          "seg8_fp32_sm100.v1: op(a) @ op(w)^T over fixed K segments, FP32 canonical tree; BF16 "
+          "(one rounding) or FP32 root. per_cta / cta_group (0 = auto) are schedule only",
+          py::arg("a"), py::arg("w"), py::arg("segments"), py::arg("out_fp32") = false,
+          py::arg("a_mn") = false, py::arg("b_mn") = false, py::arg("scale") = 1.0,
+          py::arg("plus_zero") = false, py::arg("k_total") = 0, py::arg("per_cta") = 0,
+          py::arg("cta_group") = 0);
+    m.def("seg8_sm100_constant_weights", &seg8_sm100_constant_weights,
+          "Promise (this thread): no kernel in flight writes a weight operand. Returns the old value",
+          py::arg("on"));
+    m.def("seg8_lora_sm100", &seg8_lora_sm100,
+          "seg8_lora_fp32_sm100.v1: bf16(root + fl32(scale * l)), the LoRA term at the FP32 root",
+          py::arg("a"), py::arg("w"), py::arg("segments"), py::arg("b_mn"), py::arg("la"),
+          py::arg("lb"), py::arg("lb_mn"), py::arg("slices"), py::arg("scale"),
+          py::arg("per_cta") = 0, py::arg("cta_group") = 0);
+    m.def("seg8_gemm_probe_sm100", &seg8_gemm_probe_sm100,
+          "seg8_fp32_sm100.v1 probe: FP32 segment partials [segments, M, N] (mma.sync reference)",
+          py::arg("a"), py::arg("w"), py::arg("segments"));
+    m.def("seg8_qkvg_f2_sm100", &seg8_qkvg_f2_sm100,
+          "seg8_fp32_sm100.v1 q|k|v|gate projection with the strict F2 epilogue: (q, k, v, gate)",
+          py::arg("h"), py::arg("w"), py::arg("positions"), py::arg("cosine"), py::arg("sine"),
+          py::arg("is_local"), py::arg("q_heads"), py::arg("kv_heads"), py::arg("per_cta") = 0,
+          py::arg("cta_group") = 0);
+    m.def("seg8_gateup_swiglu_sm100", &seg8_gateup_swiglu_sm100,
+          "seg8_fp32_sm100.v1 gate/up GEMM on w_gu = cat[Wg; Wu] with the F5 SwiGLU epilogue: "
+          "[s] or [s, gu] (train)",
+          py::arg("x"), py::arg("w_gu"), py::arg("train"), py::arg("per_cta") = 0,
+          py::arg("cta_group") = 0);
+    m.def("seg8_res_f1_persist_sm100", &seg8_res_f1_persist_sm90,
+          "res_f1: [BF16 hidden] or FP32 rank roots -> (residual_out, pre_normed), F1 bytes",
+          py::arg("src"), py::arg("residual"), py::arg("post_w"), py::arg("pre_w"),
+          py::arg("post_eps"), py::arg("pre_eps"));
+    m.def("softcap_linear_logp_sm100", &softcap_linear_logp_sm100_forward,
+          "Muse softcap LM-head selected log-prob forward on TMA + tcgen05, SM100; canonical "
+          "128-column partials (bias-free)",
+          py::arg("hidden"), py::arg("weight"), py::arg("target"), py::arg("bias") = py::none(),
+          py::arg("output_multiplier"), py::arg("softcap"), py::arg("partials_only") = false,
+          py::arg("save_projection") = false);
+    m.def("softcap_sm100_set_device_targets", &softcap_sm100_set_device_targets,
+          "Strict decode graphs: narrow the LM-head target ids on the device (caller-checked)",
+          py::arg("on"));
+    m.def("softcap_sample_sm100", &softcap_sample_sm100,
+          "First half of a sampled step, SM100: (FP32 softcapped logits, the same in BF16, "
+          "target-free canonical partials)",
+          py::arg("hidden"), py::arg("weight"), py::arg("output_multiplier"), py::arg("softcap"),
+          py::arg("z_out") = py::none(), py::arg("partials_out") = py::none());
+    m.def("softcap_sampled_logp_sm100", &softcap_sampled_logp_sm100,
+          "Second half: (logp, lse) of the sampled ids, the bits of softcap_linear_logp_sm100; with "
+          "flag also (flag | flag_bit of a row whose id is outside the vocabulary)",
+          py::arg("z"), py::arg("partials"), py::arg("target"), py::arg("flag") = py::none(),
+          py::arg("flag_bit") = 0);
+    m.def("muse_decode_tables_sm100", &muse_decode_tables_sm100,
+          "Strict decode graph step: (seq_lens, sliding_lens, sliding_origins, full table, sliding "
+          "table) int32; error bits are OR-ed into flag",
+          py::arg("meta"), py::arg("slots"), py::arg("req"), py::arg("req_to_token"),
+          py::arg("flag"), py::arg("capacity"), py::arg("full_pages"), py::arg("sliding_pages"),
+          py::arg("max_len"), py::arg("check_slots"));
+    m.def("muse_boundary_norms_sm100", &muse_boundary_norms_sm100,
+          "The norms outside F1 in one kernel, PyTorch's bytes: ids -> (embedding norm, first input "
+          "norm); residual, w1 -> (final norm of residual + post-norm); with_stats appends the FP32 "
+          "means of squares [M, 2]",
+          py::arg("x"), py::arg("ids"), py::arg("residual"), py::arg("w1"), py::arg("w2"),
+          py::arg("eps1"), py::arg("eps2"), py::arg("with_stats") = false);
+    m.def("softcap_projection_sm100", &softcap_projection_sm100,
+          "Muse softcap LM-head BF16 projection of one vocabulary slice (the forward's chain), SM100",
+          py::arg("hidden"), py::arg("w_tile"), py::arg("out"));
+    m.def("softcap_dw_sm100", &softcap_dw_sm100,
+          "Muse softcap LM-head dW of one vocabulary tile, SM100: FP32 fold of 256-row block "
+          "chains, one BF16 store; row-chunked calls continue through an FP32 carry",
+          py::arg("dx"), py::arg("x"), py::arg("out"), py::arg("n_rows"),
+          py::arg("carry") = py::none(), py::arg("carry_in") = false,
+          py::arg("final_store") = true);
+    m.def("softcap_dh_sm100", &softcap_dh_sm100,
+          "Muse softcap LM-head dHidden of one vocabulary tile, SM100: one K-ascending chain from "
+          "+0, FP32 fold into gh_f32, BF16 store on the last tile",
+          py::arg("dx"), py::arg("w_tile"), py::arg("gh_f32"), py::arg("out_bf16"),
+          py::arg("first"), py::arg("last"));
+    m.def("softcap_sm100_epilogue_selftest", &softcap_sm100_epilogue_selftest,
+          "Mismatches of the LM-head epilogue's BF16 shortcuts over every BF16 input (all 0)",
+          py::arg("multipliers"), py::arg("softcap"));
+    // Architecture-independent kernels of the softcap LM head (also in the SM90 block above).
+    m.def("merge_softcap_linear_logp_sm90", &merge_softcap_linear_logp_sm90,
+          "Merge Muse softcap FP32 partials in ascending global vocabulary order");
+    m.def("softcap_z_bf16", &softcap_z_bf16, "Muse softcap of a BF16 projection",
+          py::arg("p"), py::arg("multiplier"), py::arg("cap"));
+    m.def("softcap_dz_vjp_bf16", &softcap_dz_vjp_bf16,
+          "Muse softcap LM-head backward of one vocabulary tile: target-excluded dz and BF16 VJP",
+          py::arg("p"), py::arg("z"), py::arg("lse"), py::arg("g"), py::arg("target"),
+          py::arg("target_grad"), py::arg("v0"), py::arg("multiplier"), py::arg("cap"),
+          py::arg("dx"), py::arg("dx_t") = py::none());
+    // Test reference only: the mma.sync forward the SM100 one must equal. No strict path calls it.
+    m.def("softcap_linear_logp_reference_sm100", &fused_softcap_linear_logp_sm90_forward,
+          "Reference mma.sync softcap LM-head forward compiled for SM100 (tests only)",
+          py::arg("hidden"), py::arg("weight"), py::arg("target"), py::arg("bias") = py::none(),
+          py::arg("output_multiplier"), py::arg("softcap"), py::arg("partials_only") = false,
+          py::arg("save_projection") = false);
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_CUDA) || defined(KERNEL_ALIGN_WITH_ROCM)

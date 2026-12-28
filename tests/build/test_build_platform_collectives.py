@@ -42,6 +42,7 @@ def _load_extension_config(
     monkeypatch.delenv("KERNEL_ALIGN_FORCE_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_DET_GEMM_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_MOE_SM90", raising=False)
+    monkeypatch.delenv("KERNEL_ALIGN_SM100", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_USE_FAST_MATH", raising=False)
     for name, value in (env or {}).items():
         monkeypatch.setenv(name, value)
@@ -115,6 +116,47 @@ def test_moe_sm90_build_rejects_non_hopper(monkeypatch) -> None:
     with pytest.raises(RuntimeError, match="KERNEL_ALIGN_MOE_SM90=1 requires an SM90"):
         _load_extension_config(
             monkeypatch, hip=None, env={"KERNEL_ALIGN_MOE_SM90": "1"}, capability=(8, 0)
+        )
+
+
+SM100_SOURCES = {
+    "csrc/cuda/gemm/seg8_gemm_sm100.cu",
+    "csrc/cuda/gemm/seg8_qkvg_f2_sm100.cu",
+    "csrc/cuda/gemm/seg8_gateup_swiglu_sm100.cu",
+    "csrc/cuda/logprob/softcap_linear_logp_sm100.cu",
+}
+
+
+def test_sm100_build_is_opt_in_and_compiles_only_sm100a(monkeypatch) -> None:
+    (default,) = _load_extension_config(monkeypatch, hip=None, capability=(10, 0))
+    assert not SM100_SOURCES & set(default["sources"])
+    assert "-DRL_KERNEL_ENABLE_SM100" not in default["extra_compile_args"]["cxx"]
+
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"KERNEL_ALIGN_SM100": "1"}, capability=(10, 0)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert set(extension["sources"]) >= SM100_SOURCES
+    assert [f for f in nvcc if "gencode" in f] == ["-gencode=arch=compute_100a,code=sm_100a"]
+    for flags in (nvcc, extension["extra_compile_args"]["cxx"]):
+        assert "-DRL_KERNEL_ENABLE_SM100" in flags
+        assert "-DRL_KERNEL_ENABLE_SM90" not in flags
+
+
+@pytest.mark.parametrize(
+    ("env", "capability", "match"),
+    [
+        ({}, (9, 0), "requires an SM100"),
+        ({"KERNEL_ALIGN_DET_GEMM_SM90": "1"}, (10, 0), "cannot be combined"),
+        ({"KERNEL_ALIGN_FORCE_SM90": "1"}, (10, 0), "cannot be combined"),
+    ],
+)
+def test_sm100_build_rejects_other_targets_and_switches(
+    monkeypatch, env, capability, match
+) -> None:
+    with pytest.raises(RuntimeError, match=match):
+        _load_extension_config(
+            monkeypatch, hip=None, env={"KERNEL_ALIGN_SM100": "1", **env}, capability=capability
         )
 
 

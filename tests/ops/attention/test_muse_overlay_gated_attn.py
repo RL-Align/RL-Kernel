@@ -6,6 +6,7 @@ overlay entry points, the default selects the reference ones, and the readback n
 from __future__ import annotations
 
 import pytest
+import torch
 
 from rl_engine.ops import muse_overlay
 from rl_engine.ops.attention import gated_attention as ga
@@ -66,7 +67,7 @@ def test_ops_list_turns_paths_back_to_reference(fake_c, monkeypatch):
     assert ga._cuda_entry("forward", "prefill") == "ref:forward"
     assert ga._cuda_entry("backward", "train") == "ref:backward"
     (kid,) = muse_overlay.kernel_ids()
-    assert "{decode}[" in kid and "fwd_split_partial_kernel" in kid
+    assert "{decode}[" in kid and muse_overlay.GATED_ATTN.symbols["decode"][0] in kid
     monkeypatch.setenv(muse_overlay.OVERLAY_OPS_ENV, "res_f1,lmhead_logp")
     assert ga._cuda_entry("forward", "decode") == "ref:forward"
     monkeypatch.setenv(muse_overlay.OVERLAY_OPS_ENV, "some_other_op_only")
@@ -92,3 +93,94 @@ def test_built_extension_carries_both_kernels():
         assert callable(getattr(ext, f"gated_attention_{e}"))
         assert callable(getattr(ext, f"gated_attention_ov_attn_{e}"))
     assert ext.gated_attention_ov_attn_build_id() == muse_overlay.GATED_ATTN.build_id
+
+
+# SM100 build: gated_attention_sm100.cuh against the mma.sync kernels of the reference op.
+def _sm100_ext():
+    from rl_engine.backends.extension import sm100_build
+
+    if not torch.cuda.is_available() or not sm100_build():
+        pytest.skip("needs a B200 and a KERNEL_ALIGN_SM100=1 build")
+    return pytest.importorskip("rl_engine._C")
+
+
+def _bf16(g, *shape, norm=None):
+    x = torch.randn(*shape, device="cuda", generator=g)
+    if norm is not None:
+        x = x * norm / x.square().mean(-1, keepdim=True).sqrt()
+    return x.bfloat16()
+
+
+def _i32(values):
+    return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+
+def _assert_same_bytes(got, want):
+    for a, b in zip(got, want, strict=True):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+_SCALES = (ga.SCALE_LOG2, ga.LOG2E)
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("heads", [(32, 2), (16, 1), (4, 1)])
+@pytest.mark.parametrize("lens", [[1], [65, 0, 127], [513, 40], [2300, 300], [37] * 40])
+def test_sm100_train_matches_mma_sync(lens, heads, local):
+    ext, (hq, hk), t = _sm100_ext(), heads, sum(lens)
+    g = torch.Generator("cuda").manual_seed(t)
+    q, k = _bf16(g, t, hq, 128, norm=3.87), _bf16(g, t, hk, 128, norm=1.0)
+    v, gate, dy = _bf16(g, t, hk, 128), _bf16(g, t, hq * 128), _bf16(g, t, hq * 128)
+    v[::7] *= 1e30  # quotients outside the range of the fast division
+    cu = _i32([0, *torch.tensor(lens).cumsum(0).tolist()])
+    fwd = (q, k, v, gate, cu, cu.diff(), cu[:-1], None, None, max(lens), max(lens), False, True)
+    ref = ext.gated_attention_forward(*fwd, *_SCALES, local)
+    got = ext.gated_attention_ov_attn_forward(*fwd, *_SCALES, local)
+    _assert_same_bytes(got, ref)
+    bwd = (dy, q, k, v, gate, ref[1], ref[2], cu, max(lens), ga.SCALE_LOG2, ga.SM_SCALE, ga.LOG2E)
+    _assert_same_bytes(
+        ext.gated_attention_ov_attn_backward(*bwd, local),
+        ext.gated_attention_backward(*bwd, local),
+    )
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize(
+    "batch, kv_lens, capacity",
+    [
+        (1, [400], 41000),
+        (3, [1, 511, 512], 0),
+        (64, [513, 0, 1100, 30], 41000),
+        (200, [2049, 5000], 0),
+        (1500, [1, 600, 30], 0),
+    ],
+)
+def test_sm100_decode_matches_mma_sync(batch, kv_lens, capacity, local):
+    ext = _sm100_ext()
+    lens = [kv_lens[i % len(kv_lens)] for i in range(batch)]
+    pages = [(n + 15) // 16 for n in lens]
+    g = torch.Generator("cuda").manual_seed(batch)
+    k = _bf16(g, sum(pages) + 1, 16, 2, 128, norm=1.0)
+    v = _bf16(g, sum(pages) + 1, 16, 2, 128)
+    order = torch.randperm(sum(pages), device="cuda", generator=g).int().split(pages)
+    table = torch.full((batch, max(pages) + 1), 2**30, dtype=torch.int32, device="cuda")
+    for i, (n, own) in enumerate(zip(lens, order, strict=True)):
+        table[i, : pages[i]] = own
+        if n % 16:  # what a page holds past the end of its sequence must not matter
+            k[own[-1].item(), n % 16 :] = float("nan")
+            v[own[-1].item(), n % 16 :] = float("nan")
+    q, gate = _bf16(g, batch, 32, 128, norm=3.87), _bf16(g, batch, 32 * 128)
+    cu, one = _i32(range(batch + 1)), _i32(range(batch))
+    args = (q, k, v, gate, cu, _i32(lens), None, table, one, 1, max(capacity, *lens), True, False)
+    ref = ext.gated_attention_forward(*args, *_SCALES, local)[0]
+    assert ref.isfinite().all()
+    _assert_same_bytes([ext.gated_attention_ov_attn_forward(*args, *_SCALES, local)[0]], [ref])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for _ in range(3):  # back to back launches overlap their set-up
+            out = ext.gated_attention_ov_attn_forward(*args, *_SCALES, local)[0]
+    for _ in range(2):
+        out.zero_()
+        graph.replay()
+        _assert_same_bytes([out], [ref])

@@ -14,6 +14,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
+from rl_engine.backends.extension import sm100_build
 from rl_engine.ops import muse_overlay
 from rl_engine.ops.norm.fused_add_norm import fused_add_norm as _reference_fused_add_norm
 
@@ -45,9 +46,7 @@ def _res_f1_eligible(hidden: Tensor, residual: Tensor, post_w: Tensor, pre_w: Te
         return False
     if any(w.dim() != 1 or w.shape[0] != width for w in (post_w, pre_w)):
         return False
-    if torch.cuda.get_device_capability(hidden.device)[0] != 9:
-        return False
-    return True
+    return torch.cuda.get_device_capability(hidden.device)[0] == (10 if sm100_build() else 9)
 
 
 def _require_res_f1_kernel() -> None:
@@ -98,9 +97,9 @@ def fused_add_norm(
 def _res_f1_call(
     h2: Tensor, r2: Tensor, post_w: Tensor, pre_w: Tensor, post_eps: float, pre_eps: float
 ) -> tuple[Tensor, Tensor]:
-    from rl_engine.backends.extension import _C
+    from rl_engine.backends.cuda.gemm.seg8_res_f1 import res_f1_kernel
 
-    res_out, pre_out = _C.seg8_res_f1_persist_sm90(
+    res_out, pre_out = res_f1_kernel()(
         [h2], r2, post_w.contiguous(), pre_w.contiguous(), float(post_eps), float(pre_eps)
     )
     return res_out, pre_out

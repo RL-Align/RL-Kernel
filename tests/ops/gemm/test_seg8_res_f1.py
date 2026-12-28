@@ -2,32 +2,18 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """res_f1: seg8 o_proj / down + residual + F1 norm. The fused entries must be bitwise equal to the
 unfused strict composition (seg8 -> [canonical FP32 rank fold, BF16 once] -> CudaFusedAddNormOp),
-deterministic, batch invariant, TP-width invariant and CUDA-graph capturable (GPU, SM90 builds).
+deterministic, batch invariant, TP-width invariant and CUDA-graph capturable (GPU).
 The CPU test pins the reassociation the kernel's statistic tree relies on."""
 
 import pytest
 import torch
 
+from tests.helpers.strict_build import strict_major
+
 HIDDEN = 6656
 POST_EPS, PRE_EPS = 1e-8, 1e-5
 
-HAS_SM90 = (
-    torch.cuda.is_available()
-    and getattr(torch.version, "hip", None) is None
-    and torch.cuda.get_device_capability()[0] == 9
-)
-
-
-def _sm90_ext() -> bool:
-    if not HAS_SM90:
-        return False
-    from rl_engine.backends.cuda.gemm.seg8_gemm import seg8_sm90_available
-    from rl_engine.backends.cuda.gemm.seg8_res_f1 import seg8_res_f1_sm90_available
-
-    return seg8_sm90_available() and seg8_res_f1_sm90_available()
-
-
-needs_sm90 = pytest.mark.skipif(not _sm90_ext(), reason="needs SM90 and the seg8 SM90 extension")
+needs_seg8 = pytest.mark.skipif(not strict_major(), reason="needs SM90 or SM100 and its seg8 build")
 
 
 # --------------------------------------------------------------------------------------------
@@ -131,7 +117,7 @@ def _unfused_reduce(roots, x, pw, qw):
     )
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("m", (0, 1, 8, 64, 333, 2048))
 @pytest.mark.parametrize("w_dtype", (torch.bfloat16, torch.float32))
 def test_tp1_entry_matches_the_unfused_composition(m, w_dtype):
@@ -145,7 +131,7 @@ def test_tp1_entry_matches_the_unfused_composition(m, w_dtype):
     assert _same(got, ref)
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("tp", (1, 2, 4, 8))
 @pytest.mark.parametrize("m", (1, 64, 333))
 def test_reduce_entry_matches_the_canonical_fold_and_tp1(tp, m):
@@ -161,7 +147,7 @@ def test_reduce_entry_matches_the_canonical_fold_and_tp1(tp, m):
     assert _same(got, tp1)
 
 
-@needs_sm90
+@needs_seg8
 def test_edge_rows_zero_signed_zero_and_huge():
     from rl_engine.ops.gemm.seg8_res_f1 import seg8_linear_res_f1, seg8_reduce_res_f1
 
@@ -177,7 +163,7 @@ def test_edge_rows_zero_signed_zero_and_huge():
                      _unfused_reduce(roots, x, pw, qw))
 
 
-@needs_sm90
+@needs_seg8
 def test_deterministic_and_batch_invariant():
     from rl_engine.ops.gemm.seg8_res_f1 import seg8_linear_res_f1, seg8_reduce_res_f1
 
@@ -200,7 +186,7 @@ def test_deterministic_and_batch_invariant():
             assert _same(sub2, tuple(t[idx] for t in full2))
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("m", (1, 8, 64))
 def test_cuda_graph_replay_is_bitwise_eager(m):
     from rl_engine.ops.gemm.seg8_res_f1 import seg8_linear_res_f1, seg8_reduce_res_f1

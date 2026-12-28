@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""CUDA backend of the fused q|k|v|gate projection + F2 epilogue (SM90).
+"""CUDA backend of the fused q|k|v|gate projection + F2 epilogue (SM90; a
+``KERNEL_ALIGN_SM100=1`` build runs ``seg8_qkvg_f2_sm100``, see ``seg8_sm100``).
 
 Kernel: ``csrc/cuda/gemm/seg8_gemm_sm90.cu`` (``seg8_qkvg_f2_sm90``) with the epilogue in
 ``csrc/cuda/gemm/seg8_qkvg_f2_epilogue.cuh``. GEMM contract ``seg8_fp32_sm90.v1``, then the strict
@@ -29,8 +30,9 @@ from functools import lru_cache
 
 import torch
 
+from rl_engine.backends.cuda.gemm import seg8_sm100 as sm100
 from rl_engine.backends.cuda.gemm.seg8_gemm import _MIN_CTAS, _require, select_per_cta
-from rl_engine.backends.extension import _C
+from rl_engine.backends.extension import _C, sm100_build
 from rl_engine.contracts.operators import seg8_gemm as contract
 
 HEAD_DIM = 128
@@ -124,9 +126,13 @@ def seg8_qkvg_f2_forward(
         h = h.contiguous()
     if not w.is_contiguous():
         w = w.contiguous()
-    per_cta, cn, tg, tz = schedule(h.size(0), n, bool(tail_split))
     if not is_local:
         positions = cos = sin = None
+    if sm100_build():
+        return sm100.qkvg_f2_forward(
+            h, w, positions, cos, sin, is_local=is_local, q_heads=q_heads, kv_heads=kv_heads
+        )
+    per_cta, cn, tg, tz = schedule(h.size(0), n, bool(tail_split))
     max_ctas = -1 if persistent else 0  # -1: the kernel's automatic grid; 0: one cluster per item
     q, k, v, g = _C.seg8_qkvg_f2_sm90(
         h, w, positions, cos, sin, bool(is_local), q_heads, kv_heads, per_cta, cn, tg, tz, max_ctas

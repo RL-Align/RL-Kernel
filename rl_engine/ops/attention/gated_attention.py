@@ -14,9 +14,10 @@ selects the layout-invariant CPU-capable reference in
 from __future__ import annotations
 
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import NamedTuple
+from itertools import accumulate
+from typing import Any, NamedTuple
 
 import torch
 from torch import Tensor
@@ -245,7 +246,7 @@ class _PagedInputs(NamedTuple):
     cropped: bool
 
 
-def _validate_paged_metadata(
+def _start_paged_metadata(
     cu_seqlens_q,
     block_table,
     seq_lens,
@@ -255,7 +256,9 @@ def _validate_paged_metadata(
     *,
     snapshot=False,
     kv_origin: Tensor | None = None,
-) -> _PagedInputs:
+) -> tuple[Tensor | None, Callable[[list[int]], _PagedInputs]]:
+    """Start the checks of one page layout: the int32 results to read back (``None``: CPU metadata,
+    nothing to read) and the function that judges their host values."""
     device = cu_seqlens_q.device
     max_seqlen_q = int(max_seqlen_q)
     _check_index("cu_seqlens_q", cu_seqlens_q, 1, device)
@@ -279,6 +282,7 @@ def _validate_paged_metadata(
             kv_origin = kv_origin.clone()
         # Preserve invalid lengths as out-of-range sentinels even at int32 extremes.
         seq_lens = (seq_lens.long() - kv_origin).clamp(-1, MAX_CONTEXT + 1).int()
+    packed = None
     if cu_seqlens_q.is_cuda:
         _check_device(cu_seqlens_q)
         # Both validation kernels guard the device of cu_seqlens_q.
@@ -290,50 +294,104 @@ def _validate_paged_metadata(
         )
         if kv_origin is not None:
             packed = torch.cat((packed, kv_origin))
-        host = packed.cpu().tolist()
-        outside = any(host[2 * batch + 1 : 3 * batch + 1])
-        origins = host[3 * batch + 1 :]
-    else:
-        # Preserve metadata diagnostics for invalid CPU requests before _check_device.
-        host = cu_seqlens_q.tolist() + seq_lens.tolist()
-        origins = [] if kv_origin is None else kv_origin.tolist()
-        outside = any(
-            page < 0 or page >= pages
-            for row, n in zip(block_table, seq_lens.tolist(), strict=True)
-            for page in row[: (max(n, 0) + PAGE_SIZE - 1) // PAGE_SIZE].tolist()
+
+    def finish(host: list[int]) -> _PagedInputs:
+        if packed is not None:
+            outside = any(host[2 * batch + 1 : 3 * batch + 1])
+            origins = host[3 * batch + 1 :]
+        else:
+            # Preserve metadata diagnostics for invalid CPU requests before _check_device.
+            host = cu_seqlens_q.tolist() + seq_lens.tolist()
+            origins = [] if kv_origin is None else kv_origin.tolist()
+            outside = any(
+                page < 0 or page >= pages
+                for row, n in zip(block_table, seq_lens.tolist(), strict=True)
+                for page in row[: (max(n, 0) + PAGE_SIZE - 1) // PAGE_SIZE].tolist()
+            )
+        offsets = host[: batch + 1]
+        kv = host[batch + 1 : 2 * batch + 1]
+        width = block_table.shape[1] * PAGE_SIZE
+        _check_paged_lengths(
+            offsets, kv, max_seqlen_q, width, origins if kv_origin is not None else None
         )
-    offsets = host[: batch + 1]
+        if outside:
+            raise ValueError("block_table references a page outside the cache")
+        if not cu_seqlens_q.is_cuda:
+            _check_device(cu_seqlens_q)
+        return _PagedInputs(
+            cu_seqlens_q,
+            block_table,
+            seq_lens,
+            max_seqlen_q,
+            offsets,
+            kv,
+            max(kv),
+            pages,
+            backend,
+            kv_origin is not None,
+        )
+
+    return packed, finish
+
+
+def _check_paged_lengths(
+    offsets: list[int], kv: list[int], max_seqlen_q: int, width: int, origins: list[int] | None
+) -> None:
+    """The host values of one page layout: ``kv`` keys per row, counted from ``origins`` if given,
+    in block-table rows of ``width`` keys."""
     # Each layer checks the final offset against its own query tensor.
     q_lens = _check_lengths(offsets, None, max_seqlen_q)
-    kv = host[batch + 1 : 2 * batch + 1]
-    width = block_table.shape[1] * PAGE_SIZE
     for q_len, kv_len in zip(q_lens, kv, strict=True):
         if kv_len < q_len or kv_len > width or kv_len > MAX_CONTEXT:
             raise ValueError("each seq_len must cover its new tokens and fit the block table")
-    if kv_origin is not None:
+    if origins is not None:
         for origin, length, q_len in zip(origins, kv, q_lens, strict=True):
             _check_local_origin(origin, origin + length, q_len)
-    if outside:
-        raise ValueError("block_table references a page outside the cache")
-    if not cu_seqlens_q.is_cuda:
-        _check_device(cu_seqlens_q)
-    return _PagedInputs(
-        cu_seqlens_q,
-        block_table,
-        seq_lens,
-        max_seqlen_q,
-        offsets,
-        kv,
-        max(kv),
-        pages,
-        backend,
-        kv_origin is not None,
-    )
+
+
+def _validate_paged_metadata(*args, **kwargs) -> _PagedInputs:
+    packed, finish = _start_paged_metadata(*args, **kwargs)
+    return finish([] if packed is None else packed.cpu().tolist())
 
 
 class _PagedStep:
     def __init__(self, inputs: _PagedInputs):
         self._inputs: _PagedInputs | None = inputs
+
+
+def device_checked_step(
+    *,
+    cu_seqlens_q: Tensor,
+    block_table: Tensor,
+    lengths: Tensor,
+    offsets: list[int],
+    host_lengths: list[int],
+    max_seqlen_q: int,
+    num_pages: int,
+    origins: list[int] | None = None,
+) -> _PagedStep:
+    """``metadata`` of a step whose caller knows the lengths on the host and keeps the page check as
+    a device error flag, read before the step's results are used (the SGLang rollout; see
+    :func:`graph_safe_slots` for the write slots). ``lengths`` int32 ``[B]`` holds
+    ``host_lengths``, the keys per row from its origin. ``block_table`` must not name a page outside
+    the cache: the kernels would read there before anyone looks at the flag."""
+    _check_device(cu_seqlens_q)
+    width = block_table.shape[1] * PAGE_SIZE
+    _check_paged_lengths(offsets, host_lengths, max_seqlen_q, width, origins)
+    return _PagedStep(
+        _PagedInputs(
+            cu_seqlens_q,
+            block_table,
+            lengths,
+            max_seqlen_q,
+            offsets,
+            host_lengths,
+            max(host_lengths),
+            num_pages,
+            "cuda",
+            origins is not None,
+        )
+    )
 
 
 @contextmanager
@@ -383,6 +441,42 @@ def paged_attention_step(
         yield step
     finally:
         step._inputs = None
+
+
+@contextmanager
+def paged_attention_steps(
+    requests: Sequence[Mapping[str, Any]], slots: Sequence[tuple[Tensor, int]] = ()
+) -> Iterator[list[_PagedStep]]:
+    """:func:`paged_attention_step` for each of ``requests`` (its keyword arguments, on one GPU),
+    plus the check of each ``(slots, capacity)``, with a single host read for all of them. Inside
+    the scope ``write_kv_cache`` accepts that storage for caches of at least ``capacity`` slots
+    without another host read: the caller must not write to ``slots``."""
+    unchecked = [] if _GRAPH_SAFE["depth"] else [s for s in _merge_slots(slots) if s[0].numel()]
+    parts = [_slot_errors(*s) for s in unchecked]
+    judges = []
+    for request in requests:
+        raw = dict(request)
+        _check_backend(raw["backend"])
+        pages = raw.pop("num_pages")
+        if not isinstance(pages, int) or not 0 <= pages <= 2**31 - 1:
+            raise ValueError("invalid num_pages")
+        packed, judge = _start_paged_metadata(pages=pages, snapshot=True, **raw)
+        parts.append(packed)
+        judges.append(judge)
+    host = torch.cat(parts).tolist() if parts else []
+    ends = list(accumulate(p.numel() for p in parts))
+    results = [host[a:b] for a, b in zip([0, *ends], ends)]
+    for errors in results[: len(unchecked)]:
+        _raise_slot_errors(*errors)
+    steps = [_PagedStep(j(h)) for j, h in zip(judges, results[len(unchecked) :], strict=True)]
+    marks = [(s.data_ptr(), s.numel(), capacity) for s, capacity in unchecked]
+    _CHECKED_SLOTS.extend(marks)
+    try:
+        yield steps
+    finally:
+        del _CHECKED_SLOTS[len(_CHECKED_SLOTS) - len(marks) :]
+        for step in steps:
+            step._inputs = None
 
 
 def _validate_paged(
@@ -756,8 +850,8 @@ def graph_safe_slots():
     """Strict decode-graph scope (plan item 25): ``write_kv_cache`` skips its host slot read.
 
     Only for a caller that checks the same predicates itself as device error flags read after
-    the step (the SGLang strict decode graph, ``paged_kv.StrictDecodeGraph``). Outside the scope,
-    and under any other capture, the host check runs (and a capture fails on its host read).
+    the step (the SGLang strict rollout, ``paged_kv``). Outside the scope, and under any other
+    capture, the host check runs (and a capture fails on its host read).
     """
     _GRAPH_SAFE["depth"] += 1
     try:
@@ -766,15 +860,37 @@ def graph_safe_slots():
         _GRAPH_SAFE["depth"] -= 1
 
 
+_CHECKED_SLOTS: list[tuple[int, int, int]] = []  # (address, count, capacity) of the open scopes
+
+
 def _check_slots(slots: Tensor, capacity: int) -> None:
     if slots.numel() == 0:
         return
     if _GRAPH_SAFE["depth"]:
         return
+    if any((slots.data_ptr(), slots.numel()) == s[:2] and s[2] <= capacity for s in _CHECKED_SLOTS):
+        return
     # Check both predicates before the first write, with a single host transfer.
+    _raise_slot_errors(*_slot_errors(slots, capacity).tolist())
+
+
+def _merge_slots(slots: Sequence[tuple[Tensor, int]]) -> list[tuple[Tensor, int]]:
+    """One entry per slot storage, with the smallest capacity it is used for."""
+    merged: dict[tuple[int, int], tuple[Tensor, int]] = {}
+    for t, capacity in slots:
+        key = (t.data_ptr(), t.numel())
+        merged[key] = (t, min(capacity, merged[key][1]) if key in merged else capacity)
+    return list(merged.values())
+
+
+def _slot_errors(slots: Tensor, capacity: int) -> Tensor:
+    """int32 ``[2]``: a slot is outside the cache; a nonnegative slot repeats."""
     ordered = slots.sort().values if slots.numel() > 1 else slots
     duplicate = ((ordered[1:] == ordered[:-1]) & (ordered[1:] >= 0)).any()
-    outside, repeated = torch.stack((ordered[-1] >= capacity, duplicate)).tolist()
+    return torch.stack((ordered[-1] >= capacity, duplicate)).int()
+
+
+def _raise_slot_errors(outside: int, repeated: int) -> None:
     if outside:
         raise ValueError("slot_mapping references a slot outside the cache")
     if repeated:
@@ -1040,5 +1156,6 @@ __all__ = [
     "global_gated_attention_forward",
     "global_gated_attention_paged",
     "paged_attention_step",
+    "paged_attention_steps",
     "write_kv_cache",
 ]

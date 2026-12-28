@@ -1,0 +1,50 @@
+{
+    "schema": "rlk.hardware.miles.v1",
+    "name": "muse_glimmer_miles_b200",
+    "box": "2x NVIDIA B200 180GB HBM3e (one node of a shared cluster)",
+    "gpus": [
+        {
+            "index": "0",
+            "name": "NVIDIA B200",
+            "memory": "183359 MiB",
+            "driver": "580.126.20"
+        },
+        {
+            "index": "1",
+            "name": "NVIDIA B200",
+            "memory": "183359 MiB",
+            "driver": "580.126.20"
+        }
+    ],
+    "cuda_home": "$RLK_ROOT/miles-env/cuda-home-cu134",
+    "nvcc": "Build cuda_13.4.r13.4/compiler.38657139_0",
+    "packages": {
+        "torch": "2.15.0+cu134",
+        "triton": "3.9.0",
+        "sglang": "1.0.2.dev115+g0a126aaf9",
+        "miles": "0.2.1",
+        "torchtitan": "0.4.0",
+        "transformers": "5.19.0",
+        "ray": "2.58.2",
+        "torch_memory_saver": "0.0.10",
+        "flashinfer-python": "0.7.7",
+        "sgl-kernel": null
+    },
+    "pins": {
+        "miles": "95d7d2776a342765ba2fa59a020f5cdb7417ad5b",
+        "sglang_miles": "0a126aaf944d68baded99c1299d29327ca77eb9f",
+        "torchtitan": "45e33cd413b64cb37a7840cfd3c9765d3c639ae1"
+    },
+    "env": {
+        "SGLANG_RUST_BUILD_MODE": "never",
+        "PIP_CONSTRAINT": "$RLK_ROOT/miles-env/constraints.txt",
+        "TORCH_CUDA_ARCH_LIST": "10.0",
+        "KERNEL_ALIGN_SM100": "1"
+    },
+    "notes": [
+        "same package set as the H100 box: muse_glimmer_miles_h100.lock.txt",
+        "multi-GPU: $PY -m torch.distributed.run, never bare torchrun",
+        "never python -I with PYTHONPATH (plan item 15)",
+        "runtime env: $RLK_ROOT/envs/miles-env/env.sh"
+    ]
+}

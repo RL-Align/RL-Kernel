@@ -22,6 +22,7 @@ import argparse
 import torch
 import torch.nn.functional as F
 
+from rl_engine.models.muse_glimmer import gen2
 from rl_engine.models.muse_glimmer import model as m
 from rl_engine.models.muse_glimmer.paged import MuseKVPool
 from rl_engine.models.muse_glimmer.workload import (
@@ -54,13 +55,7 @@ def _layer(kind, index):
         return (t * (scale if scale is not None else shape[-1] ** -0.5)).bfloat16()
 
     norm = [w(H, scale=0.1) for _ in range(5)]
-    return m.MuseLayerWeights(
-        index=index,
-        kind=kind,
-        input_layernorm=norm[0],
-        post_attention_layernorm=norm[1],
-        pre_feedforward_layernorm=norm[2],
-        post_feedforward_layernorm=norm[3],
+    projections = dict(
         q_proj=w(HQ * D, H),
         k_proj=w(HK * D, H),
         v_proj=w(HK * D, H),
@@ -69,7 +64,17 @@ def _layer(kind, index):
         mlp_gate_proj=w(FFN, H),
         mlp_up_proj=w(FFN, H),
         mlp_down_proj=w(H, FFN),
+    )
+    return m.MuseLayerWeights(
+        index=index,
+        kind=kind,
+        input_layernorm=norm[0],
+        post_attention_layernorm=norm[1],
+        pre_feedforward_layernorm=norm[2],
+        post_feedforward_layernorm=norm[3],
         next_input_layernorm=norm[4],
+        # The layout the model loader gives them: the fused gen-2 ops read packed rows.
+        **gen2.pack_layer(projections, gen2.active_ops()),
     )
 
 

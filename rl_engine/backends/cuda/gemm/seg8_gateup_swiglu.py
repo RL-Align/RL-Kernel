@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""CUDA backends of the strict gate/up + F5 SwiGLU forward on ``seg8_fp32_sm90.v1`` (SM90 only).
+"""CUDA backends of the strict gate/up + F5 SwiGLU forward on ``seg8_fp32_sm90.v1`` (SM90; a
+``KERNEL_ALIGN_SM100=1`` build runs ``seg8_gateup_swiglu_sm100`` for every shape, see ``seg8_sm100``).
 
 Fused GEMM (``seg8_gateup_swiglu_forward``). Kernel: ``csrc/cuda/gemm/seg8_gemm_sm90.cu``
 (``seg8_gateup_swiglu_sm90_kernel``: the seg8 mainloop with its trimmed prologue, a split-B W tile
@@ -27,13 +28,14 @@ from __future__ import annotations
 
 import torch
 
+from rl_engine.backends.cuda.gemm import seg8_sm100 as sm100
 from rl_engine.backends.cuda.gemm.seg8gu_gemm import (
     _require,
     select_per_cta,
     seg8_gemm_partials,
     seg8_sm90_available,
 )
-from rl_engine.backends.extension import _C
+from rl_engine.backends.extension import _C, sm100_build
 from rl_engine.contracts.operators import seg8_gemm as contract
 
 # 64-row gate / up halves of the 128-wide CTA tile.
@@ -72,6 +74,10 @@ def seg8_gateup_swiglu_forward(
     x2d = x.reshape(-1, k)
     if not x2d.is_contiguous():
         x2d = x2d.contiguous()
+    if sm100_build():
+        outs = sm100.gateup_swiglu_forward(x2d, w_gu, train=train, schedule=schedule)
+        s = outs[0].reshape(*lead, n2 // 2)
+        return (s, outs[1]) if train else s
     if isinstance(schedule, str):
         if schedule != "auto":
             raise ValueError(f"unknown {contract.CONTRACT_VERSION} schedule {schedule!r}")

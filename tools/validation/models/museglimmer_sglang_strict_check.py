@@ -35,6 +35,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+from rl_engine.backends.extension import sm100_build  # noqa: E402
+
 PY = sys.executable
 STRICT_FLAGS = [
     "--tp-size", "1", "--language-model-only", "--dtype", "bfloat16", "--kv-cache-dtype", "bfloat16",
@@ -81,6 +83,8 @@ def start_server(cut: str, port: int, mode: str, log: Path, readback: str, extra
             "--tokenizer-path", str(TOKENIZERS[cut_variant(cut)]),
             "--log-level", "info", *strict_flags(decode_graphs), "--context-length", "40960", "--chunked-prefill-size", "512",
             "--mem-fraction-static", "0.6", "--skip-server-warmup", *extra_args]
+    if mode == "strict" and sm100_build():
+        argv.append("--disable-flashinfer-autotune")
     f = open(log, "w")
     f.write("argv: " + " ".join(argv) + "\n")
     f.flush()

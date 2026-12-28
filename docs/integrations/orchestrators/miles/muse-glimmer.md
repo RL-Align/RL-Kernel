@@ -58,7 +58,7 @@ Hooks (plan 6.4):
 - sglang-miles `0a126aaf944d68baded99c1299d29327ca77eb9f` (`~/rlk-muse/miles-env/src/sglang-miles`).
 - torchtitan `45e33cd413b64cb37a7840cfd3c9765d3c639ae1`.
 - torch `2.15.0+cu134`, transformers 5.19.0, triton 3.9.0, ray 2.58.2.
-- Sources: `rl_engine/integrations/orchestrators/miles/pins.py` and `configs/hardware/muse_glimmer_miles_h100.json`.
+- Sources: `rl_engine/integrations/orchestrators/miles/pins.py` and `configs/hardware/muse_glimmer_miles_{h100,b200}.json`.
   Never modify the pinned sources. The launcher refuses a Miles checkout with tracked modifications, and P07 refuses
   SGLang and TorchTitan checkouts with them.
 
@@ -71,6 +71,11 @@ Environment:
 cd <tree> && CXX=~/rlk-muse/envs/miles-env/cxx20-wrap/g++ TORCH_CUDA_ARCH_LIST=9.0 KERNEL_ALIGN_FORCE_SM90=1 \
   KERNEL_ALIGN_DET_GEMM_SM90=1 $PY setup.py build_ext --inplace
 ```
+
+  On B200 the switches are `TORCH_CUDA_ARCH_LIST=10.0 KERNEL_ALIGN_SM100=1` instead (sm_100a only; the SM90 switches
+  must be unset). The kernels then follow [`seg8_fp32_sm100.v1`](../../../contracts/seg8-fp32-sm100.md). On such a build
+  the launcher adds `--sglang-disable-flashinfer-autotune` to the strict server, and the server refuses to start without
+  it.
 
   On the 2x box this goes through `gpu_run.sh any1 1800`, since builds are exempt from the lock.
 - Never use `python -I` together with `PYTHONPATH` (plan item 15). Use `-s`.
@@ -181,20 +186,20 @@ The top level also holds `run_8x.log` and `RELEASE_VERDICT.json`.
 
 | id | check | refuses when |
 |---|---|---|
-| P01 | GPUs (nvidia-smi) | not 8 GPUs, mixed SKUs, not H100, < 79 GiB, driver < 580, or compute capability != 9.0 |
+| P01 | GPUs (nvidia-smi) | not 8 GPUs, mixed SKUs, < 79 GiB, driver < 580, or not H100 (compute capability 9.0) or B200 (10.0). The capability selects the evidence box of P03, P07, P09 and P14 |
 | P02 | GPUs idle | any compute process on any GPU |
-| P03 | SKU vs the evidence box (H100 80GB HBM3, 132 SMs, cc 9.0) | never; a new SKU makes P14 mandatory |
+| P03 | SKU vs the evidence box (H100 80GB HBM3, 132 SMs, cc 9.0; or B200, 148 SMs, cc 10.0) | never; a new SKU makes P14 mandatory |
 | P04 | topology | never (records `nvidia-smi topo -m`) |
 | P05 | host RAM | MemTotal < 256 GiB or MemAvailable < 200 GiB (WARN below 600 GiB) |
 | P06 | disk | < 50 GB free under `--out` (WARN below 150 GB; a 21-step 52L run writes ~8 GB, mostly adapters) |
 | P07 | env pins | torch / transformers / triton / ray versions differ from the hardware manifest; sglang, torchtitan or Miles are off their pin or have tracked modifications; CUDA_HOME is not the nvcc 13.4 shim; `SGLANG_RUST_BUILD_MODE != never`; HF not offline; `RAY_ADDRESS` set |
 | P08 | release tree | tracked modifications (every marker would read `+dirty`) |
-| P09 | `_C` of this tree | missing; does not import from this tree; `det_gemm_sm90_compiled()` false; an `*sm90*` entry point that the strict model or the CUDA backends call is missing |
+| P09 | `_C` of this tree | missing; does not import from this tree; `det_gemm_sm90_compiled()` false; an `*sm90*` entry point that the strict model or the CUDA backends call is missing. On B200: not a `KERNEL_ALIGN_SM100=1` build, or an `*sm100*` entry point is missing |
 | P10 | checkpoints | missing; `verify_checkpoint` (pinned config/index, sizes, all shard sha256 unless `--no-hash-shards`) or the prompt identity fails; wrong variant |
 | P11 | launcher plan + preflight of the 8x config | gen 2 not on both sides, an op subset set, CUBLAS env missing, not 4 x TP1 + DP4, seq != 16384, not one update per step, LoRA not r32/a64 on the 7 targets, gate hook missing, colocate; also any `launch preflight` refusal. The decode CUDA graph state (item 25) is recorded |
 | P12 | layer cuts | the L4 cuts (smoke + bit check) missing or without tool provenance (L1/L16 recorded) |
 | P13 | gate 7 | the pre-W10 result cannot be recorded at this tree (`gate7_status.py record-8x`); the state itself is record only |
-| P14 | gen-2 bit check (`probes/gen2all/g2_gate.py` E,B,C on m10-L4 + m15-L4, one GPU, ~45 s) | self-consistency fails, or any digest differs from `docs/validation/muse-glimmer-miles-sglang/bitcheck-ref/`. `--bitcheck sku` runs it only on a new SKU; skipping it on a new SKU refuses |
+| P14 | gen-2 bit check (`probes/gen2all/g2_gate.py` E,B,C on m10-L4 + m15-L4, one GPU, ~45 s) | self-consistency fails, or any digest differs from `docs/validation/muse-glimmer-miles-sglang/bitcheck-ref/` (H100) or `bitcheck-ref-b200/` (B200). `--bitcheck sku` runs it only on a new SKU; skipping it on a new SKU refuses |
 | P15 | data + reward | the selected set's sha256 differs from the pin; the correctness reward does not score a right / wrong GSM8K and MATH answer 1 / 0 through the tokenizer path |
 | P16 | tools | `probes/m2/{m2_step_report,nc_gate,m2_rewards,reward_fn}.py`, `probes/gen2all/g2_gate.py`, `probes/tpgate/gate7_status.py` or the verl scorer files are missing |
 
@@ -248,6 +253,7 @@ Negative controls (plan item 21). Each runs on its own, and each must read PASS-
 | id | where |
 |---|---|
 | L1 gen-2 strict contract: `muse_glimmer.gen2.gateup[rlkernel.gemm.seg8_gateup_swiglu_sm90.v1@a82935e78]+muse_glimmer.gen2.lora[rlkernel.gemm.seg8_lora_fp32_sm90.v1@73bd38171]+muse_glimmer.gen2.qkvg[rlkernel.gemm.seg8_qkvg_f2_sm90.v1@b4f16ea2c]+muse_glimmer.gen2.resf1[rlkernel.muse.res_f1.f1_consumer.v1:rl_engine._C.seg8_res_f1_persist_sm90:seg8_res_f1_persist_kernel<P=0>@6e10bd8ef]+muse_glimmer.gen2.seg8[rlkernel.gemm.seg8_fp32_sm90.v1@430612656]+muse_glimmer.head.selected_logprob[cuda]+muse_glimmer.l1[cuda]+muse_glimmer.lora.muse-lora-v1+gen2.lora.seg8_lora_fp32_sm90.v1+muse_overlay.gated_attn@6ceb637ed{...}+muse_overlay.lmhead_logp@9f52c6809{...}+muse_overlay.res_f1@6e10bd8ef{no_grad}[...]` | Read from the L1 kernel_ids on every marker, never a literal. M1, M2 and M3-lite all show this same string; the full text is in each `verdict.json` under `markers.contract` |
+| the same on a B200 build: `+gen2.sm100.<ops>`, kernel ids `rlkernel.gemm.seg8_*_sm100.v1` with the digest of the SM100 sources | [`seg8-fp32-sm100.md`](../../../contracts/seg8-fp32-sm100.md) |
 | gen-2 dense arithmetic `seg8_fp32_sm90.v1` (8 K-segments, a wgmma FP32 chain per segment, a balanced FP32 tree) | plan item 28 |
 | trainer dX `rlkernel.det_gemm.cublaslt_nosplitk.v1` + `rl_engine._C.fused_add_norm_backward` | the backward record `readback/trainer-bwd-rank<r>.jsonl` |
 | marker schema `rlk.muse.strict_marker.v1`; evidence `rlk.muse.forward_evidence.v1`; gate record `rlk.muse.miles_gate.v1` | CONTRACTS Track M |
@@ -291,7 +297,8 @@ Nothing falls back silently. Each of the following stops the run, or makes the v
   and resume cannot run at the pin. The radix-cache on/off case stays disabled until RL-kernel allows radix.
 - **Colocated topology is refused** (no memory-saver safeguards). The 8x run is disaggregated.
 - **Item 24 (sample from the reported projection) is deferred to L1.** The sampler logits come from a second projection
-  of the same head. The mismatch gate cannot see that off-policy gap.
+  of the same head. The mismatch gate cannot see that off-policy gap. SM100 builds have no such gap: they sample from
+  the projection the reported logprob comes from ([contract](../../../contracts/seg8-fp32-sm100.md)).
 - **Item-27 weight checksum (FIX_REVIEW M-2)** is fixed: a position-aware digest over base and LoRA, one Triton
   launch per layer. The engine i == engine j probe (item 23) is not built (release notes).
 - **Trainer forward+backward** is 1.13-1.29x native at L16 (was 2.4x before the bwdperf work). The strict SGLang

@@ -58,12 +58,13 @@ def test_checkout_revision_reads_git_head(tmp_path):
     assert pins.miles_checkout_revision(str(tmp_path / "none")) is None
 
 
-def test_hardware_manifest_matches_the_pins():
+@pytest.mark.parametrize("box", ["h100", "b200"])
+def test_hardware_manifest_matches_the_pins(box):
     import json
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[4]
-    m = json.loads((root / "configs/hardware/muse_glimmer_miles_h100.json").read_text())
+    m = json.loads((root / f"configs/hardware/muse_glimmer_miles_{box}.json").read_text())
     assert m["schema"] == "rlk.hardware.miles.v1"
     assert m["pins"] == {"miles": pins.MILES_REVISION, "sglang_miles": pins.SGLANG_REVISION, "torchtitan": pins.TORCHTITAN_REVISION}
     assert m["packages"]["torch"] == pins.TORCH_VERSION and len(m["gpus"]) == 2

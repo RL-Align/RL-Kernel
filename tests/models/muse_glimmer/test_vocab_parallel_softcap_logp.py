@@ -16,6 +16,7 @@ from rl_engine.models.muse_glimmer.vocab_parallel_softcap_logp import (
     _layout,
     _pack_partials,
 )
+from tests.helpers.strict_build import strict_major
 
 
 @pytest.mark.parametrize("rows", [1, 256, 257, 320, 321, 513])
@@ -87,7 +88,7 @@ def test_tile_stride_preserves_ws1_merge(n):
     )
 
     merges = [triton_merge_softcap_partials]
-    if not torch.version.hip and torch.cuda.get_device_capability()[0] == 9:
+    if strict_major():
         from rl_engine.backends.extension import _C
 
         merges.append(_C.merge_softcap_linear_logp_sm90)

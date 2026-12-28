@@ -130,8 +130,11 @@ def _forward_route(m: int, n2: int) -> str:
     """Static route of the inference forward for ``M = m`` tokens and ``2N = n2`` (see module doc)."""
 
     from rl_engine.backends.cuda.gemm.seg8gu_gemm import select_per_cta
+    from rl_engine.backends.extension import sm100_build
 
     n = n2 // 2
+    if sm100_build():  # one fused launch at every M; its kernel picks the schedule
+        return "fused" if n % (contract.TILE_N // 2) == 0 else "gemm_f5"
     if (
         m <= contract.ONE_WG_MAX_M
         and select_per_cta(m, n2, contract.SEGMENTS) < contract.SEGMENTS

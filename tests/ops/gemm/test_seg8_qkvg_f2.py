@@ -3,7 +3,7 @@
 """Fused q|k|v|gate projection + F2 on seg8_fp32_sm90.v1 (docs/contracts/seg8-qkvg-f2.md).
 
 CPU: the schedule (tail split) and the register / lane mappings of F2's fixed pair tree used by the
-GEMM epilogue and the combine kernel. GPU (SM90 builds): raw-bit equality with the unfused
+GEMM epilogue and the combine kernel. GPU (SM90 or SM100 builds): raw-bit equality with the unfused
 composition (seg8_linear per projection -> F2 CUDA), schedule invariance, TP2 shards and CUDA-graph
 capture + replay.
 """
@@ -14,23 +14,10 @@ import torch
 from rl_engine.backends.cuda.gemm.seg8_qkvg_f2 import schedule, select_tail_split
 from rl_engine.contracts.operators import seg8_gemm as contract
 from rl_engine.reference.gemm.seg8_fp32 import canonical_tree_fp32
+from tests.helpers.strict_build import strict_major
 
-HAS_SM90 = (
-    torch.cuda.is_available()
-    and getattr(torch.version, "hip", None) is None
-    and torch.cuda.get_device_capability()[0] == 9
-)
-
-
-def _sm90_ext() -> bool:
-    if not HAS_SM90:
-        return False
-    from rl_engine.backends.cuda.gemm.seg8_gemm import seg8_sm90_available
-
-    return seg8_sm90_available()
-
-
-needs_sm90 = pytest.mark.skipif(not _sm90_ext(), reason="needs SM90 and the seg8 SM90 extension")
+needs_seg8 = pytest.mark.skipif(not strict_major(), reason="needs SM90 or SM100 and its seg8 build")
+needs_sm90 = pytest.mark.skipif(strict_major() != 9, reason="an SM90 schedule; needs that build")
 
 MUSE_K = 6656
 
@@ -211,7 +198,7 @@ def _assert_same(a, b):
         assert torch.equal(_bits(x), _bits(y))
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("is_local", (True, False))
 @pytest.mark.parametrize("hq, hk", ((32, 2), (16, 1)))
 @pytest.mark.parametrize("m", (1, 8, 64, 200, 2048))
@@ -227,7 +214,7 @@ def test_fused_equals_unfused_composition_raw_bits(table, m, hq, hk, is_local):
     _assert_same(got, ref)
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("is_local", (True, False))
 @pytest.mark.parametrize("m", (1000, 1050))  # last M-tile 104 / 26 rows: TMA clips rows >= M
 def test_staged_epilogue_partial_last_tile_raw_bits(table, m, is_local):
@@ -276,7 +263,7 @@ def test_persistent_grid_is_schedule_only(table, m, hq, hk, is_local):
     _assert_same(a, c)
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("is_local", (True, False))
 def test_tp2_shards_equal_tp1_slices(table, is_local):
     from rl_engine.ops.gemm import seg8_qkvg_f2
@@ -300,7 +287,7 @@ def test_tp2_shards_equal_tp1_slices(table, is_local):
             )
 
 
-@needs_sm90
+@needs_seg8
 @pytest.mark.parametrize("is_local", (True, False))
 @pytest.mark.parametrize("m", (1, 8, 64))
 def test_cuda_graph_capture_replay_equals_eager(table, m, is_local):

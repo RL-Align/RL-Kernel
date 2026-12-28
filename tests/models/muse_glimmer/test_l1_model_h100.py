@@ -32,6 +32,8 @@ from rl_engine.models.muse_glimmer.lora import (
 from rl_engine.models.muse_glimmer.model import MuseModel, MuseWeights
 from rl_engine.models.muse_glimmer.paged import MuseStepLayout
 from rl_engine.models.muse_glimmer.workload import load_manifest, text_weight_schema
+from rl_engine.ops import muse_overlay
+from tests.helpers.strict_build import strict_major
 from tests.models.muse_glimmer.l1_oracle import PREFIX, MuseOracle
 from tests.models.muse_glimmer.l1_toy import run_chunks, tokens
 
@@ -39,12 +41,18 @@ SNAPSHOTS = {"1.0": "MUSE_GLIMMER_30B_PATH", "1.5": "MUSE_GLIMMER_1_5_30B_PATH"}
 LAYERS = 4
 
 
+@pytest.fixture(autouse=True)
+def _sm100_head(monkeypatch):
+    if strict_major() == 10:  # an SM100 build has the overlay LM head only
+        monkeypatch.setenv(muse_overlay.OVERLAY_ENV, "1")
+
+
 def _snapshot(variant):
     path = os.environ.get(SNAPSHOTS[variant])
     if not path:
         pytest.skip(f"set {SNAPSHOTS[variant]} to the pinned snapshot")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
-        pytest.skip("requires an SM90 GPU")
+    if not strict_major():
+        pytest.skip("requires an SM90 or SM100 GPU and its strict build")
     return path
 
 

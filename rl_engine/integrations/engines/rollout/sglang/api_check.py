@@ -99,6 +99,10 @@ SIGNATURES = {
         "sglang.srt.managers.scheduler_components.batch_result_processor",
         "SchedulerBatchResultProcessor.process_batch_result_decode",
     ): ("self", "batch", "result"),
+    (
+        "sglang.srt.managers.scheduler_components.batch_result_processor",
+        "SchedulerBatchResultProcessor.process_batch_result_prefill",
+    ): ("self", "batch", "result"),
     ("sglang.srt.models.muse_glimmer", "MuseGlimmerForCausalLM.load_weights"): ("self", "weights"),
     ("sglang.srt.models.muse_glimmer", "MuseGlimmerForCausalLM.forward"): (
         "self", "input_ids", "positions", "forward_batch", "input_embeds",

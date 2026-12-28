@@ -232,7 +232,8 @@ Miles steady step at the release head, 1 trainer GPU + 1 engine GPU, release def
   own samples, so equality between engines holds only indirectly. The rel/mgpu two-engine check showed A == B bytes
   on 2 GPUs.
 - **Item 24 (sample from the reported projection) is deferred to L1.** The sampling-logits equality test passes (4/4),
-  but the sampler uses a second projection. This second projection is also part of the item-25 gap.
+  but the sampler uses a second projection. This second projection is also part of the item-25 gap. SM100 builds do
+  sample from the reported projection ([contract](../contracts/seg8-fp32-sm100.md)).
 - **FIX_REVIEW findings still open: m-4, n-3, n-4.**
   - m-4: the trainer's base-weight digest is computed once per run, not every step.
   - n-3: the overlay-ops setting is stricter than needed (it still fails closed).

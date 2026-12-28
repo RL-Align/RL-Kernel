@@ -324,7 +324,28 @@ def get_extensions():
                     "KERNEL_ALIGN_MOE_SM90=1 requires an SM90 (Hopper) build target, "
                     f"got compute capability {cc_major}.{cc_minor}"
                 )
-            if not enable_sm90 and not enable_moe_sm90:
+            # Strict Muse Glimmer kernels for Blackwell (seg8_fp32_sm100.v1, tcgen05 + TMA). One build
+            # targets one architecture: the SM90 switches keep their meaning and cannot be combined.
+            enable_sm100 = envs.env_flag(envs.KERNEL_ALIGN_SM100)
+            if enable_sm100:
+                clash = [
+                    name
+                    for name in (
+                        envs.KERNEL_ALIGN_FORCE_SM90,
+                        "KERNEL_ALIGN_DET_GEMM_SM90",
+                        "KERNEL_ALIGN_MOE_SM90",
+                    )
+                    if envs.env_flag(name)
+                ]
+                if clash:
+                    raise RuntimeError(f"KERNEL_ALIGN_SM100=1 cannot be combined with {clash}")
+                if (cc_major, cc_minor) != (10, 0):
+                    raise RuntimeError(
+                        "KERNEL_ALIGN_SM100=1 requires an SM100 (Blackwell) build target, "
+                        f"got compute capability {cc_major}.{cc_minor}"
+                    )
+                nvcc_flags.append("-gencode=arch=compute_100a,code=sm_100a")
+            if not enable_sm90 and not enable_moe_sm90 and not enable_sm100:
                 # SM90 build emits 90a below; mixing plain compute_90 breaks TMA ptxas.
                 nvcc_flags.append(
                     f"-gencode=arch=compute_{cc_major}{cc_minor},code=sm_{cc_major}{cc_minor}"
@@ -467,6 +488,23 @@ def get_extensions():
                     nvcc_flags.append("-DRL_KERNEL_ENABLE_SM90")
                 if "-DRL_KERNEL_ENABLE_SM90" not in cxx_flags:
                     cxx_flags.append("-DRL_KERNEL_ENABLE_SM90")
+
+            if enable_sm100:
+                cuda_sources.extend(
+                    [
+                        "csrc/cuda/gemm/seg8_gemm_sm100.cu",
+                        "csrc/cuda/gemm/seg8_qkvg_f2_sm100.cu",
+                        "csrc/cuda/gemm/seg8_gateup_swiglu_sm100.cu",
+                        "csrc/cuda/attention/muse_step_sm100.cu",
+                        "csrc/cuda/logprob/softcap_linear_logp_sm100.cu",
+                        # Architecture-independent parts of the softcap LM head: the partials' merge
+                        # (with the mma.sync reference forward) and the pointwise dz / VJP.
+                        "csrc/cuda/logprob/fused_linear_logp_sm90.cu",
+                        "csrc/cuda/logprob/softcap_vjp_sm90.cu",
+                    ]
+                )
+                nvcc_flags.append("-DRL_KERNEL_ENABLE_SM100")
+                cxx_flags.append("-DRL_KERNEL_ENABLE_SM100")
 
         if is_rocm:
             nvcc_flags = _filter_rocm_incompatible_nvcc_flags(nvcc_flags)
