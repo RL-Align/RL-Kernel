@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import inspect
+from itertools import accumulate
 from typing import Any, Callable
 
 import torch
@@ -34,6 +35,18 @@ _FA4_PAGED_REQUIRED_PARAMETERS = _FA4_REQUIRED_PARAMETERS | frozenset(
 )
 
 
+def packed_kernel_id(result: DeterministicAttentionCoreResult) -> str:
+    """Identify the actual varlen implementation and arithmetic controls for readback."""
+    info = result.provenance
+    return (
+        f"{info['fa_api_source']}.{info['fa_function']}@{info['fa_package_version']}"
+        f"/{info['strict_schedule']}/causal={info['causal']}"
+        f"/num_splits={info['num_splits']}/deterministic={info['deterministic_backward']}"
+        f"/bwd_head_fold={info['bwd_head_fold']}"
+        f"/pack_gqa={info['pack_gqa']}/scale={info['softmax_scale']}/dropout={info['dropout_p']}"
+    )
+
+
 class StrictFlashAttentionUnavailable(RuntimeError):
     """Raised when the exact FlashAttention production contract is unavailable."""
 
@@ -43,16 +56,21 @@ def _load_fa4_cute_op() -> tuple[Callable[..., Any], str, str]:
     for api_source in _FA4_API_SOURCES:
         try:
             module = importlib.import_module(api_source)
-            op = getattr(module, "flash_attn_func")
+            op = module.flash_attn_func
         except (AttributeError, ImportError, OSError, RuntimeError) as exc:
             errors.append(f"{api_source}: {exc}")
             continue
 
-        package_name = "vllm" if api_source == _FA4_COMPAT_API_SOURCE else "flash-attn"
-        try:
-            package_version = importlib.metadata.version(package_name)
-        except importlib.metadata.PackageNotFoundError:
-            package_version = "unknown"
+        packages = (
+            ("vllm",) if api_source == _FA4_COMPAT_API_SOURCE else ("flash-attn-4", "flash-attn")
+        )
+        package_version = "unknown"
+        for name in packages:
+            try:
+                package_version = importlib.metadata.version(name)
+                break
+            except importlib.metadata.PackageNotFoundError:
+                continue
         return op, package_version, api_source
 
     raise StrictFlashAttentionUnavailable(
@@ -115,6 +133,7 @@ class StrictFlashAttention4Core:
             fwd = getattr(importlib.import_module(api_source), "_flash_attn_fwd", None)
             if callable(fwd) and "tile_mn" in inspect.signature(fwd).parameters:
                 self._paged_decode_fwd = fwd
+        self._packed_offsets: dict[tuple[Any, ...], torch.Tensor] = {}
         self._validated_position_layouts: dict[tuple[Any, ...], None] = {}
 
     def _validate_positions_cached(
@@ -351,6 +370,120 @@ class StrictFlashAttention4Core:
             deterministic=self.deterministic_backward,
             return_lse=True,
         )
+        return self._checked_result(result, q, (q.size(0), q.size(2), q.size(1)), k.size(1))
+
+    @staticmethod
+    def _packed_backward_fold(api_source: str) -> str:
+        # Some CuTe releases choose a different dK/dV reduction for a long
+        # sequence packed with short ones. The forward pack_gqa flag does not
+        # control this. Read the backend's cached setting, never change it here.
+        api = importlib.import_module(api_source)
+        getter = getattr(getattr(api, "utils", None), "_get_bwd_pack_gqa_override", None)
+        if getter is None:
+            return "backend"
+        if getter() != 0:
+            raise StrictFlashAttentionUnavailable(
+                "strict packed GQA needs FLASH_ATTENTION_BWD_PACK_GQA=0 before process start"
+            )
+        return "off"
+
+    def forward_packed_with_lse(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        q_lengths: tuple[int, ...],
+        kv_lengths: tuple[int, ...],
+        causal: bool,
+        scale: float | None = None,
+    ) -> DeterministicAttentionCoreResult:
+        """Attend within paired THD segments, including a single segment. LSE is [H, Tq].
+
+        Lengths are positive host integers. Causal attention is aligned self-attention.
+        For CuTe versions with adaptive backward head folding, launch the process
+        with FLASH_ATTENTION_BWD_PACK_GQA=0 for GQA. The forward pack_gqa flag
+        stays enabled for unequal head counts.
+        """
+        if not q_lengths or len(q_lengths) != len(kv_lengths):
+            raise ValueError("expected matching nonempty segment counts")
+        for t, lengths in ((q, q_lengths), (k, kv_lengths), (v, kv_lengths)):
+            if t.ndim != 3 or min(t.shape[1:]) < 1:
+                raise ValueError("packed inputs must have shape [tokens, heads, width]")
+            if (
+                any(type(n) is not int or n <= 0 for n in lengths)
+                or sum(lengths) != t.size(0)
+                or t.size(0) >= 2**31
+            ):
+                raise ValueError("positive segment lengths must cover the tensor and fit int32")
+        if causal and q_lengths != kv_lengths:
+            raise ValueError("packed causal attention requires aligned self-attention segments")
+        self._validate_bshd_inputs(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), None)
+        if self._paged_op is None:
+            raise StrictFlashAttentionUnavailable(
+                "packed attention requires flash_attn_varlen_func"
+            )
+
+        # Reuse the same boundaries across layers and denoising steps. Keep the
+        # allocation on its producer stream, including when that stream evicts it.
+        stream = torch.cuda.current_stream(q.device).cuda_stream
+
+        def offsets(lengths: tuple[int, ...]) -> torch.Tensor:
+            key = (q.device, stream, tuple(lengths))
+            cached = self._packed_offsets.get(key)
+            if cached is not None:
+                return cached
+            # A rollout may populate this cache before autograd saves the offsets.
+            with torch.inference_mode(False):
+                cu = torch.tensor(
+                    list(accumulate(lengths, initial=0)), dtype=torch.int32, device=q.device
+                )
+            if len(self._packed_offsets) >= 32:
+                self._packed_offsets.clear()
+            self._packed_offsets[key] = cu
+            return cu
+
+        cu_q = offsets(q_lengths)
+        pack_gqa = q.size(1) > k.size(1)
+        fold = self._packed_backward_fold(self.api_source) if pack_gqa else "n/a"
+        result = self._paged_op(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_q if q_lengths == kv_lengths else offsets(kv_lengths),
+            max_seqlen_q=max(q_lengths),
+            max_seqlen_k=max(kv_lengths),
+            softmax_scale=scale,
+            causal=causal,
+            num_splits=self.num_splits,
+            pack_gqa=pack_gqa,
+            deterministic=self.deterministic_backward,
+            return_lse=True,
+        )
+        return self._checked_result(
+            result,
+            q,
+            (q.size(1), q.size(0)),
+            max(kv_lengths),
+            fa_function="flash_attn_varlen_func",
+            layout="THD",
+            bwd_head_fold=fold,
+            pack_gqa=pack_gqa,
+            softmax_scale="default" if scale is None else scale,
+            causal=causal,
+            q_lengths=q_lengths,
+            kv_lengths=kv_lengths,
+        )
+
+    def _checked_result(
+        self,
+        result: Any,
+        q: torch.Tensor,
+        expected_lse_shape: tuple[int, ...],
+        k_length: int,
+        **extra: Any,
+    ) -> DeterministicAttentionCoreResult:
         if not isinstance(result, tuple) or len(result) != 2:
             raise StrictFlashAttentionUnavailable(
                 "FlashAttention CuTe must return exactly (out, lse) when return_lse=True"
@@ -359,7 +492,6 @@ class StrictFlashAttention4Core:
         if not isinstance(out_fa, torch.Tensor) or not isinstance(lse, torch.Tensor):
             raise StrictFlashAttentionUnavailable("FlashAttention CuTe returned non-tensor output")
         expected_out_shape = q.shape
-        expected_lse_shape = (q.size(0), q.size(2), q.size(1))
         if tuple(out_fa.shape) != expected_out_shape:
             raise StrictFlashAttentionUnavailable(
                 f"FlashAttention output must have shape {tuple(expected_out_shape)}"
@@ -368,7 +500,7 @@ class StrictFlashAttention4Core:
             raise StrictFlashAttentionUnavailable(
                 f"FlashAttention LSE must have shape {expected_lse_shape}"
             )
-        if out_fa.dtype != resolved_dtype:
+        if out_fa.dtype != q.dtype:
             raise StrictFlashAttentionUnavailable(
                 "FlashAttention output dtype does not match the requested output dtype"
             )
@@ -381,6 +513,7 @@ class StrictFlashAttention4Core:
             out=out_fa,
             lse=lse.contiguous(),
             provenance={
+                **extra,
                 "strict_core_id": self.core_id,
                 "strict_schedule": self.strict_schedule,
                 "attention_backend": self.backend_id,
@@ -389,7 +522,7 @@ class StrictFlashAttention4Core:
                 "num_splits": self.num_splits,
                 "deterministic_backward": self.deterministic_backward,
                 "dropout_p": 0.0,
-                "split_kv": self.split_kv.resolve(k.size(1), backend=self.backend_id).to_dict(),
+                "split_kv": self.split_kv.resolve(k_length, backend=self.backend_id).to_dict(),
                 "merge_order": self.merge_order,
                 "accum_dtype": self.accum_dtype,
                 "downcast_at": self.downcast_at,
