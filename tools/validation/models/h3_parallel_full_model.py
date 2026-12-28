@@ -72,9 +72,9 @@ from rl_engine.validation.models import h3_sharded_load as sl
 from rl_engine.validation.models import h3_tp
 from rl_engine.validation.models.h3_full_model import FullModelTrace
 
-# Layout name -> sized_inputs arguments (None: the 12-token layout of the full-model harness).
+# Layout name -> sized_inputs arguments ("12": the 12-token layout of the full-model harness).
 SIZES = {
-    "12": None,
+    "12": dict(text=4, frames=1, side=4, audio=2),
     "40": dict(text=8, frames=1, side=8, audio=8),
     "925": dict(text=77, frames=3, side=32, audio=40),
     "928": dict(text=80, frames=3, side=32, audio=80),
@@ -84,10 +84,9 @@ INPUTS = ("hidden_states", "audio_hidden_states", "encoder_hidden_states")
 
 def _inputs(size: str):
     """The packed request of ``size`` on CUDA."""
-    from tools.validation.models.h3_full_model import packed_inputs
-    from tools.validation.models.h3_runtime_report import sized_inputs
+    from tools.validation.models.h3_full_model import sized_inputs
 
-    return packed_inputs("cuda") if SIZES[size] is None else sized_inputs("cuda", **SIZES[size])
+    return sized_inputs("cuda", **SIZES[size])
 
 
 def _run(model, base, grid, sp, ops, gradients, digest_leaf, *, strict, inject=None):

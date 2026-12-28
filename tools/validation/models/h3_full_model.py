@@ -42,33 +42,41 @@ def verify_checkpoint(root, manifest, *, all_files=False):
     return spec
 
 
-def packed_inputs(device):
+def sized_inputs(device, *, text, frames, audio, side=None, height=None, width=None):
+    """A bigger packed request: ``side`` x ``side`` latents per frame, or ``height`` x ``width``."""
+
     layout = h3_fl2va_layout(
-        num_text_tokens=4,
-        num_latent_frames=1,
-        latent_height=4,
-        latent_width=4,
-        num_audio_latents=2,
+        num_text_tokens=text,
+        num_latent_frames=frames,
+        latent_height=side if height is None else height,
+        latent_width=side if width is None else width,
+        num_audio_latents=audio,
         device=device,
     )
-    generator = torch.Generator().manual_seed(420539)
-    values = dict(
-        hidden_states=(1, 4, 96), audio_hidden_states=(1, 4, 32), encoder_hidden_states=(1, 4, 5120)
-    )
-    result = {
-        name: torch.randn(shape, generator=generator).to(device).requires_grad_()
-        for name, shape in values.items()
-    }
     tags = layout["token_tags"]
+    video, text_idx, audio_idx = ((tags == t).nonzero().flatten() for t in (0, 1, 2))
+    gen = torch.Generator().manual_seed(420539)
+
+    def rnd(*shape):
+        return torch.randn(shape, generator=gen).to(device).requires_grad_()
+
     return dict(
-        **result,
         **layout,
+        hidden_states=rnd(1, len(video), 96),
+        audio_hidden_states=rnd(1, len(audio_idx), 32),
+        encoder_hidden_states=rnd(1, len(text_idx), 5120),
         timestep=torch.tensor([0.0, 500.0], device=device),
-        video_indices=(tags == 0).nonzero().flatten(),
-        text_indices=(tags == 1).nonzero().flatten(),
-        audio_indices=(tags == 2).nonzero().flatten(),
+        video_indices=video,
+        text_indices=text_idx,
+        audio_indices=audio_idx,
         return_dict=False,
     )
+
+
+def packed_inputs(device):
+    """The harness's 12-token request."""
+
+    return sized_inputs(device, text=4, frames=1, side=4, audio=2)
 
 
 def main():
