@@ -632,3 +632,40 @@ def h3_gate_residual_backward_dy(
 ) -> torch.Tensor:
     """``d_y = grad * gate[index[r % S]]``, the exact part of ``h3_gate_residual_backward``."""
     ...
+
+def h3_fp32_unit_sum(parts: list[torch.Tensor], groups: int) -> torch.Tensor:
+    """The canonical-unit sum of ``h3-parallel-v2`` in one kernel, bitwise the eager additions.
+
+    ``parts`` are contiguous FP32 CUDA tensors of one shape: ``groups`` (1, 2, 4 or 8) units of
+    1 to 4 pieces each, unit after unit. The pieces of a unit are added in order, the units by the
+    balanced tree.
+    """
+    ...
+
+def h3_fp32_unit_sum_blocks(
+    parts: list[torch.Tensor],
+    groups: int,
+    out: torch.Tensor,
+    blocks: int,
+    block_rows: int,
+    first_row: int,
+    stride_rows: int,
+    rows: int,
+) -> None:
+    """Write ``blocks`` row blocks of ``h3_fp32_unit_sum(parts, groups)`` into ``out``.
+
+    ``parts`` are ``(rows, columns)``. Block ``b`` holds rows ``stride_rows * b + first_row`` and
+    the next ``block_rows - 1``; a row at or past ``rows`` is zero. ``out`` is a contiguous FP32
+    tensor of ``blocks * block_rows * columns`` elements on the parts' device.
+    """
+    ...
+
+def h3_fp32_scaled_add_cast(
+    base: torch.Tensor, low: torch.Tensor, scale: float, dtype: torch.dtype
+) -> torch.Tensor:
+    """``(base + scale * low).to(dtype)`` in one kernel, bitwise the eager expression.
+
+    ``base`` and ``low`` are contiguous FP32 CUDA tensors of one shape on one device; ``dtype`` is
+    FP32, FP16 or BF16.
+    """
+    ...
