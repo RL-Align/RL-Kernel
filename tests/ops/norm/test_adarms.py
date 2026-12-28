@@ -3,10 +3,10 @@
 
 """Row 11 tests. Set ``RLINF`` to a checkout of RLinf 926e01daf04e to run its norm as well."""
 
-import functools
 import importlib
 import os
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,10 +24,7 @@ SAMPLES, TOKENS, WIDTH = 64, 10, 1024
 def make_inputs(width=WIDTH):
     """BF16 tokens, FP32 modulation and the BF16 gradients of the output and of the gate."""
     generator = torch.Generator("cuda").manual_seed(0)
-
-    def randn(*shape):
-        return torch.randn(shape, generator=generator, device="cuda")
-
+    randn = partial(torch.randn, generator=generator, device="cuda")
     x, dy = randn(2, SAMPLES, TOKENS, width).bfloat16()
     modulation = 0.3 * randn(SAMPLES, 3 * width)
     x[0] *= 2**-10  # epsilon counts
@@ -68,8 +65,8 @@ def adarms_reference(x, modulation, **eps):
 def test_reference(eps):
     """FP32 tokens show the result before its rounding. Then BF16 tokens round it once."""
     inputs = make_inputs()
-    expected = run(functools.partial(adarms_reference, **eps), *(t.double() for t in inputs))
-    function = functools.partial(adarms, **eps)
+    expected = run(partial(adarms_reference, **eps), *(t.double() for t in inputs))
+    function = partial(adarms, **eps)
     actual = run(function, *(t.float() for t in inputs))
     largest = errors(actual, expected)
     print("adarms", *(f"{e:.4f}" for e in largest))
