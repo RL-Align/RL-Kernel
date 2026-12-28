@@ -100,7 +100,6 @@ OP_SPECS = {
         gold_method="forward_fp32",
         candidate_paths={
             "pytorch": "rl_engine.reference.embedding.index_select.NativeIndexSelectOp",
-            "triton": "rl_engine.backends.shared.triton.embedding.index_select.TritonIndexSelectOp",
         },
         # The integer indices and selection mode only route the gradient back to x.
         grad_input_names=("x",),

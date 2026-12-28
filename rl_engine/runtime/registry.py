@@ -232,9 +232,6 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     # WS1 pure-PyTorch ground-truth embedding ops
     TRITON_EMBEDDING = "rl_engine.kernels.ops.triton.linear.embedding.TritonEmbeddingOp"
     PYTORCH_NATIVE_EMBEDDING = "rl_engine.kernels.ops.pytorch.linear.embedding.NativeEmbeddingOp"
-    TRITON_INDEX_SELECT = (
-        "rl_engine.backends.shared.triton.embedding.index_select.TritonIndexSelectOp"
-    )
     PYTORCH_NATIVE_INDEX_SELECT = "rl_engine.reference.embedding.index_select.NativeIndexSelectOp"
     CUDA_SM90_LM_HEAD = "rl_engine.kernels.ops.cuda.linear.lm_head.SM90LMHeadOp"
     CUDA_SM90_EMBEDDING = "rl_engine.kernels.ops.cuda.linear.embedding.SM90EmbeddingOp"
@@ -636,7 +633,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
         ),
         OperatorBackendDescriptor(
             semantic_op="index_select",
-            backend_id="triton-index-select",
+            backend_id="pytorch-index-select",
             supported_targets=frozenset({"rollout", "training"}),
             supported_devices=frozenset({"cuda"}),
             supported_dtypes=frozenset({"float32", "float16", "bfloat16"}),
@@ -649,19 +646,19 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
                 "training": {"world_size": (1,), "sharding": ("unsharded",)},
             },
             determinism_or_alignment_properties={
-                "algorithm": "unique_index_scatter_fp32_cast_once",
+                "algorithm": "torch.index_select with autograd's one-writer index_add backward",
                 "layout": "strided_rank_ge_1_explicit_dim",
                 "unique_indices_required": True,
-                "gradient_compute_dtype": "float32",
+                "gradient_compute_dtype": "input_dtype",
                 "deterministic": True,
                 "batch_invariant": True,
                 "strict_observable": True,
                 "split_policy": "none",
             },
             lifecycle=OperatorLifecycle.REQUEST,
-            implementation_class_or_factory=OpBackend.TRITON_INDEX_SELECT.value,
+            implementation_class_or_factory=OpBackend.PYTORCH_NATIVE_INDEX_SELECT.value,
             fallback_policy=OperatorFallbackPolicy.ERROR,
-            version_or_build_fingerprint="rlkernel-index-select-unique-fp32-v1",
+            version_or_build_fingerprint="NativeIndexSelectOp-v1",
         ),
         OperatorBackendDescriptor(
             semantic_op="selected_logprob",
@@ -1104,7 +1101,7 @@ class KernelRegistry:
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
-                "index_select": [OpBackend.TRITON_INDEX_SELECT],
+                "index_select": [OpBackend.PYTORCH_NATIVE_INDEX_SELECT],
                 "silu": [
                     OpBackend.CUDA_SILU,
                     OpBackend.TRITON_SILU,
