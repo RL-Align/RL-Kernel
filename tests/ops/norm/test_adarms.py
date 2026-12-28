@@ -100,11 +100,8 @@ def test_token_count():
     """More tokens change no token before them, and without a gradient change no gradient."""
     x, modulation, dy, dgate = (t.float() for t in make_inputs())
     x, dy = (t.reshape(10, 64, WIDTH) for t in (x, dy))
-    x[0], dy[0], modulation[0] = (
-        -1,
-        0,
-        0,
-    )  # The scale gradient adds -0.0, and 0.0 in the padding of 50.
+    # The scale gradient of this sample adds -0.0, and 0.0 in the padding of 50 tokens.
+    x[0], dy[0] = -1, 0
     dy[:, 50:] = 0
     y, gate, dx, dmodulation = run(adarms, x, modulation[:10], dy, dgate[:10])
     actual = run(adarms, x[:, :50], modulation[:10], dy[:, :50], dgate[:10])
