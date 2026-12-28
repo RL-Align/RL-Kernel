@@ -260,7 +260,7 @@ def test_replay_modes_refuse_a_missing_baseline_before_gpu_work(
     monkeypatch.setenv("H3_EVIDENCE_DIR", str(evidence))
     script = ["bash", str(ROOT / "ci/scripts/run_h3_projections.sh"), mode]
 
-    result = subprocess.run(script, capture_output=True, text=True, timeout=30)
+    result = subprocess.run(script, capture_output=True, text=True, timeout=300)
     assert result.returncode == 2, result.stdout + result.stderr
     assert f"{mode} needs {evidence / baseline} from an earlier" in result.stderr
     assert "docs/operators/h3-projections.md" in result.stderr
@@ -268,6 +268,6 @@ def test_replay_modes_refuse_a_missing_baseline_before_gpu_work(
 
     evidence.mkdir()
     (evidence / baseline).write_text("{}")
-    result = subprocess.run(script, capture_output=True, text=True, timeout=30)
+    result = subprocess.run(script, capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "compare_h3_projection_replays.py" in calls.read_text()

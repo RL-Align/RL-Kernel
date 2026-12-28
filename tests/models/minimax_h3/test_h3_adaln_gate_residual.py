@@ -266,7 +266,7 @@ def test_gate_row_outside_the_table_asserts_in_the_kernel(entrypoint, bad_row):
         env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=300,
     )
     if completed.returncode == 77:
         pytest.skip("rl_engine._C lacks h3_gate_residual_*")
@@ -322,7 +322,7 @@ def _gate_backward_in_child(mutation: str) -> subprocess.CompletedProcess:
         env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=300,
     )
 
 

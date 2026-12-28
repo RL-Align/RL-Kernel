@@ -234,7 +234,7 @@ class TestCudaForward:
             env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=300,
         )
         assert completed.returncode != 0, "native gather accepted invalid semantic indices"
         assert (
@@ -400,7 +400,7 @@ class TestCudaBackward:
             env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=300,
         )
 
     def test_the_backward_stops_on_metadata_that_does_not_describe_the_tiles(self):

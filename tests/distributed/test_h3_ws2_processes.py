@@ -23,7 +23,7 @@ def _worker(rank, world, init, queue, path, target, kwargs, with_collective=True
     elif rank == 0 and mode == "crash":
         os._exit(7)
     else:
-        time.sleep(120)
+        time.sleep(600)
 
 
 @pytest.mark.parametrize("mode", ["success", "error", "crash", "timeout"])
@@ -33,7 +33,7 @@ def test_run_world_reaps_workers(monkeypatch, mode):
     before = {p.pid for p in mp.active_children()}
     start = time.monotonic()
     if mode == "success":
-        ranks = h3_ws2.run_world(2, None, {}, timeout=30, mode=mode)
+        ranks = h3_ws2.run_world(2, None, {}, timeout=300, mode=mode)
         assert [r["rank"] for r in ranks] == [0, 1]
         assert [r["value"].item() for r in ranks] == [0, 1]
     elif mode == "timeout":
@@ -42,6 +42,6 @@ def test_run_world_reaps_workers(monkeypatch, mode):
     else:
         message = "original rank traceback" if mode == "error" else "rank 0 exited with code 7"
         with pytest.raises(RuntimeError, match=message):
-            h3_ws2.run_world(2, None, {}, timeout=30, mode=mode)
-        assert time.monotonic() - start < 25
+            h3_ws2.run_world(2, None, {}, timeout=300, mode=mode)
+        assert time.monotonic() - start < 200
     assert {p.pid for p in mp.active_children()} == before

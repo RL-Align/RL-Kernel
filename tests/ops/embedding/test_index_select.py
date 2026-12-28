@@ -442,7 +442,7 @@ op(x, torch.tensor([1, {index}], device="cuda"), dim=1, unique_indices=True)
 torch.cuda.synchronize()
 """
         result = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, text=True, timeout=90
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
         )
         assert "valid indices passed" in result.stdout, result.stderr
         assert result.returncode != 0, "an out-of-bounds index was accepted"

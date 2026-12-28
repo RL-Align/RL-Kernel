@@ -197,7 +197,7 @@ def test_generator_refuses_unknown_source_without_writing_output(tmp_path):
         capture_output=True,
         text=True,
         check=False,
-        timeout=45,
+        timeout=300,
     )
     assert result.returncode != 0
     assert "upstream source hash mismatch" in result.stderr

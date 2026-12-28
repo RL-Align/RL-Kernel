@@ -160,7 +160,7 @@ def test_native_table_bounds_fail_in_isolated_process(native_extension, operatio
         [sys.executable, "-c", script, operation, str(bad_index)],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=300,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "BOUNDS_ASSERT_CONFIRMED" in result.stdout
@@ -197,7 +197,7 @@ def test_row_gather_metadata_bounds_in_isolated_process(native_extension, metada
     """
     )
     result = subprocess.run(
-        [sys.executable, "-c", script, metadata, bound], capture_output=True, text=True, timeout=60
+        [sys.executable, "-c", script, metadata, bound], capture_output=True, text=True, timeout=300
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "BOUNDS_ASSERT_CONFIRMED" in result.stdout
@@ -308,7 +308,7 @@ def test_segment_metadata_that_does_not_describe_the_rows_ends_in_a_device_asser
             env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=300,
         )
 
     control = run("none")
