@@ -31,15 +31,19 @@ def make_inputs(width=WIDTH):
     x, dy = randn(2, SAMPLES, TOKENS, width).bfloat16()
     modulation = 0.3 * randn(SAMPLES, 3 * width)
     x[0] *= 2**-10  # epsilon counts
-    # The error of one long FP32 sum exceeds the limits here, forward and backward.
-    x[1] = 0.75
-    x[1, ::2] = 193 / 256
-    x[1, :, 0] = 16
-    modulation[1, :width] = 0.4
-    modulation[1, width : 2 * width] = 0
-    modulation[1, width] = -24.75
-    dy[1, ::2], dy[1, 1::2] = 1, -1
-    dy[1, :2] *= x[1, :2]
+    dy[0] *= 2**-10
+    # Long FP32 sums exceed the limits here: over the width, also in groups of 32, and over tokens.
+    x[1:3], dy[1:3] = 0, 1
+    x[1, ::2, :32] = x[1, ::2, ::32] = x[1, 1::2, -62:] = 1 / 128
+    dy[1].masked_fill_(x[1] != 0, -1 / 128)
+    x[2] = 0.5
+    x[1:3, :, 0] = torch.tensor([[32], [8]])
+    dy[1:3, :, 0] = 32
+    dy[1, 1::2] *= -1
+    dy[2, 5:] *= -1
+    modulation[1:3] = 0
+    modulation[1, width : 2 * width] = 1
+    modulation[1, 0], modulation[1, width] = 1, -64
     return x, modulation, dy, randn(SAMPLES, 1, width).bfloat16()
 
 
