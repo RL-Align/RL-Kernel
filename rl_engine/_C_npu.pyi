@@ -35,6 +35,14 @@ def rope_apply_ascend(
     sin: torch.Tensor,
     sin_sign: float,
 ) -> torch.Tensor: ...
+def deterministic_paged_decode_ascend(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    schedule: torch.Tensor,
+    scale: float,
+    bnsd: bool,
+) -> torch.Tensor: ...
 def deterministic_attention_ascend(
     q: torch.Tensor,
     k: torch.Tensor,

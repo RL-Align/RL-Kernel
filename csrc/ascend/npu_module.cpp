@@ -18,6 +18,10 @@ torch::Tensor rope_apply_ascend_forward(torch::Tensor x,
                                         torch::Tensor sin,
                                         double sin_sign);
 
+torch::Tensor deterministic_paged_decode_ascend(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor schedule,
+    double scale, bool bnsd);
+
 std::vector<torch::Tensor> deterministic_attention_ascend_forward(
     torch::Tensor q,
     torch::Tensor k,
@@ -121,6 +125,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("rope_apply_ascend",
           &rope_apply_ascend_forward,
           "GPT-NeoX/HF rotate-half RoPE apply (Ascend C forward/backward primitive)");
+    m.def("deterministic_paged_decode_ascend",
+          &deterministic_paged_decode_ascend,
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("schedule"),
+          py::arg("scale"), py::arg("bnsd"),
+          "Deterministic one-query paged KV decode (Ascend C)");
     m.def("deterministic_attention_ascend",
           &deterministic_attention_ascend_forward,
           py::arg("q"),

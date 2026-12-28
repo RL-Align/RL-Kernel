@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Paged KV reader for the Ascend dense deterministic attention kernel."""
+"""Ascend paged decode and dense causal attention over a paged KV cache."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ def _requests(metadata: Any, actual: int, block_size: int, table: Tensor):
     if not starts or starts[0] != 0:
         raise ValueError("query_start_loc must start at zero")
     requests = []
+    one_per_row = True
     for row, (start, end) in enumerate(zip(starts, starts[1:])):
         # vLLM-Ascend may append synthetic requests to satisfy the FIA layout.
         # They need neither valid KV lengths nor rows in the block table.
@@ -38,6 +39,7 @@ def _requests(metadata: Any, actual: int, block_size: int, table: Tensor):
             break
         if not start <= end <= actual:
             raise ValueError("invalid query boundary within num_actual_tokens")
+        one_per_row = one_per_row and end == start + 1
         if start == end:
             continue
         if row >= len(lengths) or row >= table.size(0):
@@ -51,7 +53,9 @@ def _requests(metadata: Any, actual: int, block_size: int, table: Tensor):
         requests.append((start, end, length, table[row, :count]))
     if not requests or requests[-1][1] != actual:
         raise ValueError("query_start_loc does not cover num_actual_tokens")
-    return requests
+    # Skipped zero-query rows break the one-to-one correspondence between
+    # packed queries and schedule rows. Keep those batches on the dense path.
+    return requests, one_per_row
 
 
 def _gather(cache: Tensor, pages: Tensor, length: int, bnsd: bool) -> Tensor:
@@ -60,6 +64,46 @@ def _gather(cache: Tensor, pages: Tensor, length: int, bnsd: bool) -> Tensor:
     if bnsd:
         selected = selected.transpose(1, 2)
     return selected.flatten(0, 1)[:length].transpose(0, 1).unsqueeze(0).contiguous()
+
+
+def _valid_kv_pages(x: Tensor) -> bool:
+    # vLLM-Ascend may store [K0, V0, K1, V1, ...]. Only the outer
+    # stride may have a gap. Match the 32-byte BF16 pitch check in C++.
+    if x.is_contiguous():
+        return True
+    row = x.size(2) * x.size(3)
+    return (
+        x.stride(3) == 1
+        and x.stride(2) == x.size(3)
+        and x.stride(1) == row
+        and x.stride(0) >= x.size(1) * row
+        and x.stride(0) % 16 == 0
+    )
+
+
+def _can_page(kernel, query, key, value, table, bnsd):
+    # Pass the original views through without copying the KV pool.
+    return (
+        query.device.type in ("npu", "privateuseone")
+        and query.dtype == torch.bfloat16
+        and query.shape[-1] == 128
+        and 0 < table.size(1) <= 1024
+        and 0 < key.size(1 if bnsd else 2) <= 1024
+        and _valid_kv_pages(key)
+        and _valid_kv_pages(value)
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value)))
+        and callable(getattr(kernel, "forward_paged_decode", None))
+    )
+
+
+def _decode(kernel, query, key, value, lengths, slots, table, scale, bnsd):
+    # Only the compact schedule is packed. Keep int64 IDs intact, including
+    # malformed values that would alias a valid page if narrowed to int32.
+    n = query.size(0)
+    schedule = torch.cat(
+        (lengths[:n, None].long(), slots[:n, None].long(), table[:n].long()), dim=1
+    ).contiguous()
+    return kernel.forward_paged_decode(query, key, value, schedule, scale, bnsd)
 
 
 def paged_dense_attention(
@@ -73,6 +117,7 @@ def paged_dense_attention(
     scale: float,
     use_bnsd: bool,
     graph_decode: bool = False,
+    provenance: dict[str, Any] | None = None,
 ) -> Tensor:
     """Consume the cache after the framework's write. Query rows are packed THD."""
     actual = query.size(0) if graph_decode else int(metadata.num_actual_tokens)
@@ -110,13 +155,36 @@ def paged_dense_attention(
         return _graph_decode(
             kernel, query, key, value, metadata, output, block_size, scale, use_bnsd
         )
-    requests = _requests(metadata, actual, block_size, table)
+    requests, one_per_row = _requests(metadata, actual, block_size, table)
     # Validate all live pages before writing any output. Unused slots may be -1.
     pages = torch.cat([r[3] for r in requests]).to(device=query.device, dtype=torch.long)
     if not bool(((pages >= 0) & (pages < key.size(0))).all()):
         raise ValueError("block table page outside KV cache")
     heads = output.view_as(query)
     heads[actual:].zero_()
+    native = one_per_row and _can_page(kernel, query, key, value, table, use_bnsd)
+    if provenance is not None:
+        provenance["dense_kv_materialized"] = not native
+    if native:
+        # Eager has already validated these real requests. Synthetic rows
+        # are excluded, so no slot_mapping is needed (all lengths positive).
+        lengths = getattr(metadata, "seq_lens_gpu", None)
+        if lengths is None:
+            lengths = metadata.seq_lens
+        lengths = lengths[:actual].to(query.device)
+        result = _decode(
+            kernel,
+            query[:actual],
+            key,
+            value,
+            lengths,
+            lengths,
+            table[:actual].to(query.device),
+            scale,
+            use_bnsd,
+        )
+        heads[:actual].copy_(result)
+        return output
     offset = 0
     for start, end, length, row in requests:
         ids = pages[offset : offset + row.numel()]
@@ -147,6 +215,10 @@ def _graph_decode(kernel, query, key, value, metadata, output, block_size, scale
             raise ValueError("graph decode requires resident seq_lens_gpu and slot_mapping")
     if table.device != query.device or table.size(0) < rows or not table.size(1) or not key.size(0):
         raise ValueError("graph decode requires a resident block table covering the bucket")
+    if _can_page(kernel, query, key, value, table, bnsd):
+        result = _decode(kernel, query, key, value, lengths, slots, table, scale, bnsd)
+        output.view_as(query).copy_(result)
+        return output
     capacity = block_size * table.size(1)
     positions = torch.arange(capacity, device=query.device, dtype=torch.int32)
     # Bound temporary dense storage per launch. Loop bounds depend only on
