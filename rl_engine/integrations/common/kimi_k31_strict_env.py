@@ -40,6 +40,15 @@ select different arithmetic:
     Trainer-only diagnostic: ``passthrough`` installs the hooks but keeps every Miles
     function native (proves the seam is inert); ``strict`` is the default under
     ``STRICT=1``.
+``RL_KERNEL_KIMI_K31_MULTIUPDATE_DIR``
+    Row 54 observer (both arms): directory for the per-step multi-update evidence
+    (trainer recompute and rollout logprobs per token, grad norm, per-shard adapter and
+    frozen-base checksums at every weight sync, and the adapter digests each SGLang rank
+    received). Unset: nothing is observed.
+``RL_KERNEL_KIMI_K31_MULTIUPDATE_CONTROL``
+    Row 54 negative controls, never set on a gate run: ``stale_adapter`` streams the
+    previous version's adapter bytes under the new version, ``skip_sync`` skips the
+    weight sync, both from sync ``..._MULTIUPDATE_CONTROL_SYNC`` (default 2) on.
 
 ``PYTHONPATH`` must hold :data:`BOOTSTRAP_DIR` and the RL-Kernel root. The bootstrap's
 ``sitecustomize`` patches Miles at import time only (no Miles source edits) and copies
@@ -62,6 +71,10 @@ MODE = PREFIX + "MODE"
 ARITH = PREFIX + "ARITH"
 READBACK_DIR = PREFIX + "READBACK_DIR"
 TRAIN_MODE = PREFIX + "TRAIN_MODE"
+MULTIUPDATE_DIR = PREFIX + "MULTIUPDATE_DIR"
+MULTIUPDATE_CONTROL = PREFIX + "MULTIUPDATE_CONTROL"
+MULTIUPDATE_CONTROL_SYNC = PREFIX + "MULTIUPDATE_CONTROL_SYNC"
+MULTIUPDATE_CONTROLS = ("none", "stale_adapter", "skip_sync")
 
 MODES = ("off", "audit", "strict")
 TRAIN_MODES = ("passthrough", "strict")
@@ -276,6 +289,10 @@ __all__ = [
     "KDA_NORM_CUDA_PROFILES",
     "MODE",
     "MODES",
+    "MULTIUPDATE_CONTROL",
+    "MULTIUPDATE_CONTROLS",
+    "MULTIUPDATE_CONTROL_SYNC",
+    "MULTIUPDATE_DIR",
     "OP_GROUPS",
     "PREFIX",
     "PROFILES",
