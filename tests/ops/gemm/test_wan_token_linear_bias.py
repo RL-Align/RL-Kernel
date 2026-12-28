@@ -344,3 +344,77 @@ def test_fp32_output_path(monkeypatch) -> None:
     dw_ieee = wtl_triton.triton_ieee_gemm(dy.float(), x0, out_dtype=torch.float32, a_t=True)
     torch.testing.assert_close(dx_ieee, x_ref.grad, **WS1_RED_FP32)
     torch.testing.assert_close(dw_ieee, w_ref.grad, **WS1_RED_FP32)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_triton_tile_does_not_change_bytes(monkeypatch) -> None:
+    pytest.importorskip("triton")
+    from rl_engine.backends.shared.triton.gemm import wan_token_linear as wtl_triton
+
+    monkeypatch.setenv(wtl.ENV, "triton")
+    pick = wtl_triton._tile
+    rows = (1, 128, 129, 512, 513)
+    small, medium, large = wtl_triton._SMALL, wtl_triton._MEDIUM, wtl_triton.CONFIG_BF16
+    assert [pick(m, 2040)[0] for m in rows] == [small, small, medium, medium, large]
+    torch.manual_seed(0)
+    for k in (96, 256):
+        x = torch.randn(513, k, device="cuda", dtype=torch.bfloat16)
+        weight = torch.randn(2040, k, device="cuda", dtype=torch.bfloat16)
+        # FP32 output shows a change in the last bits that BF16 rounds away.
+        full = wtl.wan_token_linear(x, weight, out_dtype=torch.float32)
+        for m in rows:
+            part = wtl.wan_token_linear(x[:m], weight, out_dtype=torch.float32)
+            assert torch.equal(part, full[:m]), (k, m)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_no_grad_path_same_bytes_and_errors(monkeypatch) -> None:
+    pytest.importorskip("triton")
+    from torch.autograd import forward_ad
+
+    monkeypatch.setenv(wtl.ENV, "triton")
+    torch.manual_seed(0)
+    x = torch.randn(2, 3, 256, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(512, 256, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(512, device="cuda", dtype=torch.bfloat16)
+    for args in ((x, weight), (x, weight, bias)):
+        for dtype in (torch.bfloat16, torch.float32):
+            expected = wtl.wan_token_linear(*args, out_dtype=dtype)
+            with torch.no_grad():
+                out = wtl.wan_token_linear(*args, out_dtype=dtype)
+            assert out.dtype == dtype and torch.equal(out, expected)
+
+    args = (x, weight, bias)
+    with torch.no_grad():
+        for i in range(3):
+            with forward_ad.dual_level(), pytest.raises(NotImplementedError):
+                dual = forward_ad.make_dual(args[i], args[i])
+                wtl.wan_token_linear(*args[:i], dual, *args[i + 1 :])
+        # Must not reach the kernel: it would read wrapped tensors as raw pointers.
+        with pytest.raises(RuntimeError):
+            torch.func.vmap(lambda _: wtl.wan_token_linear(*args))(x)
+        monkeypatch.setattr(wtl, "_run", lambda *a: pytest.fail("raw kernel call"))
+        with pytest.raises(RuntimeError):
+            torch.func.functionalize(wtl.wan_token_linear)(*args)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("name", ["quack", "triton"])
+def test_backward_record_names_the_backend_that_ran(monkeypatch, name) -> None:
+    pytest.importorskip("triton")
+    from rl_engine.backends.shared.triton.gemm import wan_token_linear as wtl_triton
+
+    def fake_quack(a, b, *, bias, out_dtype, tuned, split_k):
+        return wtl_triton.triton_gemm(a, b, bias=bias, out_dtype=out_dtype)
+
+    monkeypatch.setattr(wtl, "_quack_gemm", lambda: fake_quack)
+    monkeypatch.setenv(wtl.ENV, name)
+    x = torch.randn(8, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(512, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    reset_backward_runtime()
+    out = wtl.wan_token_linear(x, weight)
+    out.backward(torch.randn_like(out))
+    record = snapshot_backward_runtime()["wan_token_linear"]
+    kernel_id = {"quack": wtl.QUACK_KERNEL_ID, "triton": wtl_triton.TRITON_GEMM_KERNEL_ID}[name]
+    assert kernel_id in record["kernel_id"], record
+    assert record["family"] == {"quack": "cuda", "triton": "triton"}[name]
