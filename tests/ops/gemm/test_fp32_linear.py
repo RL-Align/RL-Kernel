@@ -175,7 +175,8 @@ def two_partial_sums(x, weight, bias):
 
 @pytest.mark.parametrize(
     "rows, k, n",
-    [(1, 256, 1), (16, 32, 1024), (65, 1024, 32), (17, 588, 1152), (17, 1024, 3072)],
+    [(1, 256, 1), (1, 300, 130), (16, 32, 1024), (65, 1024, 32), (257, 300, 130)]
+    + [(17, 588, 1152), (17, 1024, 3072)],
 )
 def test_order(rows, k, n):
     inputs = make_inputs((rows,), k, n)
@@ -222,6 +223,21 @@ def test_one_row_alone_and_among_many(k, n, row_counts):
     assert differing_after_chunk_reorder_pad(case, 17) == []
     assert differing_after_restride(case, 17) == []
     assert differing_with_special_values(case, 17, inputs=(0, 1)) == []
+
+
+@pytest.mark.parametrize("k", [16, 32, 64])
+def test_sign_of_zero(k):
+    """The last product is negative and underflows, so padding with zeros would change the sign."""
+    weight = torch.zeros(k, k, device="cuda")
+    weight[-1] = weight[:, -1] = 1e-30
+    x = torch.zeros(2, k, device="cuda")
+    x[:, -1] = -1e-30
+    y, dx, _ = run(fp32_linear, [x, weight, x])
+    y_alone, dx_alone, _ = run(fp32_linear, [x[:1], weight, x[:1]])
+    assert not y.any() and not dx.any()
+    # The kernel fills ``k`` up to a multiple of 32.
+    assert (y.signbit() == (k % 32 == 0)).all() and (dx.signbit() == (k % 32 == 0)).all()
+    assert all_bits_equal([y[:1], dx[:1]], [y_alone, dx_alone])
 
 
 def test_an_order_chosen_by_the_number_of_rows_is_found():

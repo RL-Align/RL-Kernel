@@ -3,8 +3,8 @@
 
 """FP32 linear layer whose rows do not depend on the row count or on the TF32 setting.
 
-Every sum runs in ascending order with fused IEEE multiply-adds, from +0. One tile serves
-every shape, and no cuBLAS call or global precision setting takes part.
+Every sum runs in ascending order with fused IEEE multiply-adds, from +0, so the tile
+changes the speed and no value. No cuBLAS call or global precision setting takes part.
 """
 
 from __future__ import annotations
@@ -16,15 +16,23 @@ from rl_engine.backends.shared.triton.gemm import det_gemm as shared
 from rl_engine.ops.autograd.backward_runtime import record_backward
 
 _KERNEL_ID = "rl_engine.backends.shared.triton.gemm.det_gemm._det_gemm_fp32_kernel"
-_BLOCK_M, _BLOCK_N, _BLOCK_K = 16, 32, 32
+# (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages) for one row and for more rows.
+# BLOCK_K must be the same in both: the kernel pads K to a multiple of it with products of zero,
+# and one of them turns a sum of -0.0 into +0.0.
+_ROW_TILE, _TILE = (1, 32, 32, 1, 4), (128, 64, 32, 8, 3)
 
 
 def _gemm(a: Tensor, b: Tensor) -> Tensor:
     # Triton reads raw memory, which does not hold a lazy negation of PyTorch.
     a, b = a.resolve_neg(), b.resolve_neg()
     (m, k), n = a.shape, b.shape[1]
+    # Reading a transposed ``b`` across its rows costs more than a copy from two rows of ``a`` up,
+    # except for a small ``b`` such as 32 x 1024, where the two cost about the same.
+    if b.stride(1) != 1 and m > 1:
+        b = b.contiguous()
+    block_m, block_n, block_k, warps, stages = _ROW_TILE if m == 1 else _TILE
     out = a.new_empty(m, n)
-    grid = (shared.triton.cdiv(m, _BLOCK_M), shared.triton.cdiv(n, _BLOCK_N))
+    grid = (shared.triton.cdiv(m, block_m), shared.triton.cdiv(n, block_n))
     with torch.cuda.device(a.device):
         shared._det_gemm_fp32_kernel[grid](
             a,
@@ -39,15 +47,20 @@ def _gemm(a: Tensor, b: Tensor) -> Tensor:
             stride_bn=b.stride(1),
             stride_cm=out.stride(0),
             stride_cn=out.stride(1),
-            BLOCK_M=_BLOCK_M,
-            BLOCK_N=_BLOCK_N,
-            BLOCK_K=_BLOCK_K,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
             PROMOTE_INPUTS=False,
-            num_warps=2,
-            num_stages=3,
+            num_warps=warps,
+            num_stages=stages,
             enable_fp_fusion=False,
         )
     return out
+
+
+def _sum_rows(dy: Tensor) -> Tensor:
+    # A row of ones turns the product into the sum over the rows, in their order.
+    return _gemm(dy.new_ones(1, 1).expand(1, len(dy)), dy)[0]
 
 
 class _FP32Linear(torch.autograd.Function):
@@ -68,8 +81,7 @@ class _FP32Linear(torch.autograd.Function):
         need_dx, need_dw, need_db = ctx.needs_input_grad
         dx = _gemm(dy, weight) if need_dx else None
         dw = _gemm(dy.t(), x) if need_dw else None
-        # A column of ones turns the product into the sum over the rows.
-        db = _gemm(dy.t(), dy.new_ones(1, 1).expand(len(dy), 1))[:, 0] if need_db else None
+        db = _sum_rows(dy) if need_db else None
         record_backward("fp32_linear", kernel_id=_KERNEL_ID, impl="triton_fp32", family="cuda")
         return dx, dw, db
 
