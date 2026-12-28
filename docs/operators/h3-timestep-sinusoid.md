@@ -119,7 +119,7 @@ Equal FP64 errors do not show equal bits, so the candidates are also compared by
 Every candidate above runs on identical inputs:
 2^20 uniform timesteps, every 997th FP32 bit pattern in [0, 1], and a 100001-point grid. It
 compares each output with diffusers' path and with this kernel. The comparison also includes this
-kernel compiled with `--use_fast_math`, which the build excludes (see Known Limitations).
+kernel compiled with `--use_fast_math`, which the build refuses (see Known Limitations).
 
 ![timestep_sinusoid bitwise comparison](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr483/reports/experiments/h3-bitwise-reuse-b200/timestep_sinusoid.png)
 
@@ -147,6 +147,8 @@ python tools/validation/models/h3_evidence.py --op timestep_sinusoid_h3 \
 
 - There is no ROCm kernel. ROCm dispatches the PyTorch reference.
 - `max_period` is fixed at 10000, the only value H3 uses.
-- `KERNEL_ALIGN_USE_FAST_MATH=1` builds leave out every H3 kernel (`H3_BITWISE_SOURCES` in
-  `build_tools/extensions.py`): fast math replaces `expf`/`sinf`/`cosf` with approximations and
-  breaks bitwise parity. Such builds dispatch the PyTorch reference.
+- The extension cannot be built with relaxed FP32 math, which replaces `expf`/`sinf`/`cosf` with
+  approximations and breaks bitwise parity. The build stops on `KERNEL_ALIGN_USE_FAST_MATH=1`, and
+  when `NVCC_PREPEND_FLAGS`, `NVCC_APPEND_FLAGS` or `TORCH_NVCC_FLAGS` holds `--use_fast_math`,
+  `--ftz=true`, `--prec-div=false`, `--prec-sqrt=false` or an options file, whose flags it does not
+  read.

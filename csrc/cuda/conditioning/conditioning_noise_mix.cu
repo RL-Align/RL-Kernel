@@ -11,7 +11,7 @@ namespace {
 constexpr int kThreads = 256;
 
 // Explicit PTX rounding without .ftz preserves this operator's arithmetic
-// contract even when the shared extension is built with --use_fast_math.
+// contract whatever math options nvcc gets.
 __device__ __forceinline__ float add_rn(float a, float b) {
   float result;
   asm("add.rn.f32 %0, %1, %2;" : "=f"(result) : "f"(a), "f"(b));

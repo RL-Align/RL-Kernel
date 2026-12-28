@@ -3,10 +3,9 @@
 
 """A build that leaves the H3 sources out has no ``h3_*`` symbols; no CUDA op may then construct.
 
-``KERNEL_ALIGN_USE_FAST_MATH=1``, ROCm and relaxed ``NVCC_*_FLAGS`` builds omit the H3 kernels and
-their bindings (build_tools/extensions.py). Every H3 CUDA op checks for its symbols when it is
-constructed, so the registry falls back to the PyTorch reference instead of failing on the first
-call with an AttributeError.
+ROCm builds and extensions older than a kernel lack H3 bindings (build_tools/extensions.py). Every
+H3 CUDA op checks for its symbols when it is constructed, so the registry falls back to the PyTorch
+reference instead of failing on the first call with an AttributeError.
 """
 
 from __future__ import annotations
