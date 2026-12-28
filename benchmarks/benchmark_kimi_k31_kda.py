@@ -294,18 +294,18 @@ def run_perf(heads, quick):
         x = packed_x(heads, T)
         print(f"[perf] T={T}", flush=True)
         fns = {
-            f"strict-{i}": (lambda i=i: kda_recurrent(**x, contract=contract, impl=i))
+            f"strict-{i}": (lambda i=i, x=x: kda_recurrent(**x, contract=contract, impl=i))
             for i in IMPLS
         }
-        fns["fla-chunk"] = lambda: native_train(x)
-        fns["fla-fused-recurrent"] = lambda: native_prefill_recurrent(x)
+        fns["fla-chunk"] = lambda x=x: native_train(x)
+        fns["fla-fused-recurrent"] = lambda x=x: native_prefill_recurrent(x)
         for name, fn in fns.items():
             put(perf["prefill"], name, T, safe(lambda fn=fn: bench_ms(fn)))
         do = torch.randn(T, heads, V, device=DEV).to(torch.bfloat16)
         for name in ("strict-cuda", "strict-triton", "fla-chunk"):
-            leaves = {n: x[n].detach().clone().requires_grad_() for n in TOK}
+            leaves = {n: x[n].detach().clone().requires_grad_() for n in (*TOK, "A_log", "dt_bias")}
 
-            def fwd_bwd(name=name, leaves=leaves):
+            def fwd_bwd(name=name, leaves=leaves, x=x, do=do):
                 for t in leaves.values():
                     t.grad = None
                 if name == "fla-chunk":
@@ -314,9 +314,11 @@ def run_perf(heads, quick):
                     o = kda_recurrent(**{**x, **leaves}, contract=contract, impl=name.split("-")[1])
                 o.backward(do)
 
-            def peak(fwd_bwd=fwd_bwd):
+            def peak(fwd_bwd=fwd_bwd, leaves=leaves):
                 fwd_bwd()
                 torch.cuda.synchronize()
+                for t in leaves.values():
+                    t.grad = None
                 torch.cuda.reset_peak_memory_stats()
                 base = torch.cuda.memory_allocated()
                 fwd_bwd()
@@ -333,9 +335,13 @@ def run_perf(heads, quick):
         fns = {}
         for i in IMPLS:
             pool = torch.zeros(N, heads, V, K, dtype=torch.float32, device=DEV)
-            fns[f"strict-{i}"] = lambda i=i, p=pool: strict_decode_step(x, p, slots, contract, i)
+            fns[f"strict-{i}"] = lambda i=i, p=pool, x=x, slots=slots: strict_decode_step(
+                x, p, slots, contract, i
+            )
         pool = torch.zeros(N, heads, V, K, dtype=torch.float32, device=DEV)
-        fns["fla-fused-recurrent"] = lambda: native_decode_step(x, pool, slots)
+        fns["fla-fused-recurrent"] = lambda x=x, pool=pool, slots=slots: native_decode_step(
+            x, pool, slots
+        )
         for name, fn in fns.items():
             put(perf["decode"], name, N, safe(lambda fn=fn: bench_ms(fn)))
         print(f"[perf] decode N={N} done", flush=True)
@@ -378,7 +384,7 @@ def plot_consistency(abl, heads, path):
     )
     ax.set_yscale("log")
     ax.set_xticks(range(len(names)), names, rotation=15)
-    for b, v in zip(bars, vals):
+    for b, v in zip(bars, vals, strict=True):
         ax.annotate(
             f"{v:.3e}" if v else "0",
             (b.get_x() + b.get_width() / 2, b.get_height()),
@@ -447,7 +453,7 @@ def plot_accuracy(abl, heads, path):
         ys = [acc[n][role] for n in names]
         bars = ax.bar(xs + (j - 0.5) * w, ys, w, label=role, hatch=hatch,
                       color=[COLORS[n] for n in names], edgecolor="white")  # fmt: skip
-        for b, y in zip(bars, ys):
+        for b, y in zip(bars, ys, strict=True):
             ax.annotate(
                 f"{y:.1e}", (b.get_x() + b.get_width() / 2, y), ha="center", va="bottom", fontsize=7
             )
@@ -468,11 +474,11 @@ def plot_perf(perf, heads, path):
     spec = [("prefill", "prefill forward latency", "total tokens T (4 seqs)"),
             ("fwd_bwd", "forward + backward latency", "total tokens T (4 seqs)"),
             ("decode", "decode step latency (1 token / seq)", "batch size N")]  # fmt: skip
-    for ax, (key, title, xl) in zip(axs, spec):
+    for ax, (key, title, xl) in zip(axs, spec, strict=True):
         for impl, series in perf[key].items():
             pts = [(int(k), v) for k, v in series.items() if isinstance(v, float)]
             if pts:
-                ax.plot(*zip(*sorted(pts)), marker="o", label=impl)
+                ax.plot(*zip(*sorted(pts), strict=True), marker="o", label=impl)
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.set_xlabel(xl)
