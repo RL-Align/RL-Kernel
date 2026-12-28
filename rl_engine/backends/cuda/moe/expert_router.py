@@ -76,10 +76,10 @@ class _FrozenGate(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_logits):
-        # The standard BF16 GEMM backward would round grad_logits first.
         (weight,) = ctx.saved_tensors
         with torch.cuda.device(weight.device):
-            return _triton_gemm_fp32(grad_logits, weight).bfloat16(), None
+            # Cast before GEMM to avoid reduced FP32 x BF16 precision on SM100 (Triton 3.7.1).
+            return _triton_gemm_fp32(grad_logits, weight.float()).bfloat16(), None
 
 
 class _Select(torch.autograd.Function):
