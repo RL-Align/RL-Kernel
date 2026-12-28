@@ -183,6 +183,8 @@ def plot_parity(out_dir: Path) -> None:
     loss.backward()
     with torch.no_grad():
         for p in l0.parameters() + l3.parameters():
+            if p.grad is None:
+                raise RuntimeError("Missing adapter gradient")
             p.sub_(0.1 * p.grad)
             p.grad = None
 
@@ -389,10 +391,10 @@ def plot_perf_and_roofline(out_dir: Path) -> None:
         idx1 - w / 2, cuda_routed_us, width=w, label="CUDA Grouped Expert LoRA", color="#1565c0"
     )
     ax1.bar(
-        idx1 + w / 2, eager_routed_us, width=w, label="PyTorch Per-Expert Loop", color="#ef6c00"
+        idx1 + w / 2, eager_routed_us, width=w, label="PyTorch Loop (FP32 matmul)", color="#ef6c00"
     )
     ax1.set_yscale("log")
-    for i, (c, e) in enumerate(zip(cuda_routed_us, eager_routed_us)):
+    for i, (c, e) in enumerate(zip(cuda_routed_us, eager_routed_us, strict=True)):
         ax1.text(i, max(c, e) * 1.22, f"{e/c:.1f}x", ha="center", fontsize=8.5, fontweight="bold")
     ax1.set_xticks(idx1)
     ax1.set_xticklabels([f"T={t}\n(M={16*t})" for t in tok_list], fontsize=8.5)
@@ -405,7 +407,7 @@ def plot_perf_and_roofline(out_dir: Path) -> None:
     idx2 = np.arange(len(epi_rows))
     ax2.bar(idx2 - w / 2, epi_cuda_us, width=w, label="CUDA Fused Epilogue", color="#2e7d32")
     ax2.bar(idx2 + w / 2, epi_eager_us, width=w, label="PyTorch Unfused Cast+Add", color="#ef6c00")
-    for i, (c, e) in enumerate(zip(epi_cuda_us, epi_eager_us)):
+    for i, (c, e) in enumerate(zip(epi_cuda_us, epi_eager_us, strict=True)):
         ax2.text(i, max(c, e) * 1.07, f"{e/c:.2f}x", ha="center", fontsize=8.5, fontweight="bold")
     ax2.set_xticks(idx2)
     ax2.set_xticklabels([str(r) for r in epi_rows])
@@ -458,7 +460,7 @@ def plot_perf_and_roofline(out_dir: Path) -> None:
 
     rx = np.arange(len(ranks))
     bars = ax2.bar(rx, rank_us, color="#1565c0", edgecolor="#0d3b66", width=0.52)
-    for bar, v in zip(bars, rank_us):
+    for bar, v in zip(bars, rank_us, strict=True):
         ax2.text(
             bar.get_x() + bar.get_width() / 2,
             v + max(rank_us) * 0.03,
@@ -485,13 +487,13 @@ def plot_perf_and_roofline(out_dir: Path) -> None:
     plt.close(fig)
 
     print("Routed 896-Expert LoRA Summary (H20):")
-    for t, c, e, bw in zip(tok_list, cuda_routed_us, eager_routed_us, routed_bw):
+    for t, c, e, bw in zip(tok_list, cuda_routed_us, eager_routed_us, routed_bw, strict=True):
         print(
             f"  T={t:3d} (M={16*t:4d}): cuda={c:7.1f} us, eager={e:9.1f} us, "
             f"speedup={e/c:5.1f}x, bw={bw:.2f} TB/s"
         )
     print("Fused Epilogue Summary (H20):")
-    for r, c, e, bw in zip(epi_rows, epi_cuda_us, epi_eager_us, epi_bw):
+    for r, c, e, bw in zip(epi_rows, epi_cuda_us, epi_eager_us, epi_bw, strict=True):
         print(
             f"  T={r:4d}: cuda={c:6.1f} us, eager={e:6.1f} us, "
             f"speedup={e/c:.2f}x, bw={bw:.2f} TB/s"
@@ -507,6 +509,8 @@ def main() -> None:
         help="Directory to write validation PNG charts.",
     )
     args = parser.parse_args()
+    if "H20" not in torch.cuda.get_device_name().split():
+        raise RuntimeError("This benchmark uses H20-specific hardware ceilings")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     plot_parity(args.out_dir)
     plot_perf_and_roofline(args.out_dir)
