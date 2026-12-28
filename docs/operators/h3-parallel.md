@@ -175,7 +175,7 @@ rank.
 boundary modules on the provider in both runs, for GPUs the strict boundary rows do not support.
 
 Weight-shard gradients are reduced to their digest the moment
-they are accumulated and freed (`ParallelState.digest_leaf`), so a run holds one block's shard
+they are accumulated and freed (`ParallelState.grad_sink`), so a run holds one block's shard
 gradients at a time: without that, the canonical run's unsharded leaves and gradients need about
 twice the 33B weights on top of the weights themselves, which does not fit a 94 GB H100. The digest
 (`exact_digest`) is two wrap-around int64 checksums of the bytes, accumulated 2^24 words at a time

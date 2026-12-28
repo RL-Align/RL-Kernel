@@ -702,15 +702,6 @@ class TestRefusals:
         with pytest.raises(Exception, match="wrapped on the instance"):
             runner.run([request()], loss_fn, trace=Trace())
 
-    def test_digested_gradients_hold_one_pass(self):
-        """A digest per shard key would keep only the last pass: several passes are refused."""
-
-        def digests(state):
-            state.digest_leaf = lambda name, grad: [0, 0]
-
-        with pytest.raises(ValueError, match="digest_leaf holds one pass"):
-            self._runner().run([request(), request(1)], loss_fn, trace=Trace(), configure=digests)
-
     def test_a_request_that_cannot_be_digested_is_refused_alike(self, monkeypatch):
         """Any error while reading the request is a refusal on every rank, not one rank's crash."""
 

@@ -744,17 +744,6 @@ class Pipeline:
         with grad, self.execution(trace) as state:
             if configure is not None:
                 configure(state)
-            if (
-                len(passes) > 1
-                and loss_fn is not None
-                and getattr(state, "digest_leaf", None) is not None
-                and getattr(state, "grad_sink", None) is None
-            ):
-                # a digest is taken per shard key and the gradient freed: a later pass would
-                # replace an earlier pass's digest instead of accumulating (every rank alike)
-                raise ValueError(
-                    "digest_leaf holds one pass per call: run one pass, or a grad_sink"
-                )
             module = _StageModule(self.model, layout, passes, trace, self.corrupt)
             for first, count, kind in self._groups(passes, schedule):
                 out, loss = self._run_group(
