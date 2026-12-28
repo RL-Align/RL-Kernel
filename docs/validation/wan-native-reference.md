@@ -91,6 +91,13 @@ account for all 880 checks. Two CPU processes reproduced the frozen files byte
 for byte. Block medians pool the timed BF16 calibration steps under the protocol
 above. Peaks are total PyTorch allocations.
 
+**5B regression.** The first six calibration samples (`p0`–`p2`) missed step 0.
+On `p3-s0`, the normalized peak error for `grad.hidden_states` was 0.155299,
+17% above the initial limit of 0.132810. Before any strict comparison, we
+expanded calibration to 16 samples covering steps 0–4 and kept `p3-s0` out
+of calibration as a regression check. The frozen limit is 0.191490.
+All four holdout samples from `p9` and `p10` passed both sets of limits.
+
 **Independent replay.** One fresh H100 process per fixture replayed 11 samples
 in total (4 calibration, 6 holdout, 1 regression). All 11 upstream gradients
 matched. At each precision, 364 forward tensors and 330 block gradients matched

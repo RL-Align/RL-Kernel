@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from rl_engine.models.wan import require_fixture
+from rl_engine.validation.models import wan_reference as native
 from rl_engine.validation.models.native_reference import differences
 from tools.validation.models import wan_native_reference as wan
 
@@ -24,7 +25,7 @@ def test_differences_rejects_unpaired_or_broadcastable_taps():
 def test_latent_seed_does_not_advance_window_or_sde_noise():
     fixture = require_fixture("wan5-recipe", "wan2.2-ti2v-5b")
     fixture["latent"] = dict(channels=1, frames=1, height=2, width=2)
-    rng, x, window = wan.initial_conditions(fixture, 123, 456, "cpu")
+    rng, x, window = native.initial_conditions(fixture, 123, 456, "cpu")
     expected = torch.Generator().manual_seed(456)
     start = int(torch.randint(0, 4, (1,), generator=expected))
     assert window == range(start, start + 2)
@@ -134,15 +135,17 @@ def test_scores_same_rollout_action_only_in_sde_window(monkeypatch):
     def inputs(trainer, cfg, x, t, prompts):
         return ({"timestep": t.long()},), ({"timestep": t},)
 
-    monkeypatch.setattr(wan, "model_inputs", inputs)
-    monkeypatch.setattr(
-        wan, "predict", lambda model, inputs, scale, step=None: inputs[0]["timestep"] + model
-    )
+    def predict(model, inputs, scale, step=None):
+        return inputs[0]["timestep"] + model
+
+    monkeypatch.setattr(native, "model_inputs", inputs)
+    monkeypatch.setattr(native, "predict", predict)
+    monkeypatch.setattr(wan, "predict", predict)
     cfg = SimpleNamespace(
         pipeline=SimpleNamespace(true_cfg_scale=5, num_inference_steps=2),
         algo=SimpleNamespace(noise_level=1.2, sde_type="dance_sde"),
     )
-    setup = wan.SamplingPlan(
+    setup = native.SamplingPlan(
         cfg, Scheduler(), torch.Generator().manual_seed(42), torch.zeros(1), range(1, 2)
     )
     first, last = wan.run_pair(0, 0, None, setup)

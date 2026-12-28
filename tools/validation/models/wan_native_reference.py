@@ -20,7 +20,6 @@ import torch
 
 from rl_engine.models.wan import fixture_fingerprint, require_fixture, verify_snapshot
 from rl_engine.moe.contract import tensor_bytes, tensor_sha256
-from rl_engine.validation.models import wan_reference as wan_ref
 from rl_engine.validation.models.native_reference import (
     differences,
     environment,
@@ -28,17 +27,13 @@ from rl_engine.validation.models.native_reference import (
     sdpa_backends,
 )
 from rl_engine.validation.models.wan_reference import (
-    SamplingPlan,
-    encode,
-    initial_conditions,
     load_models,
-    load_trainer,
     model_inputs,
     omni_context,
     predict,
-    predict_branches,
     prepare,
     rollout_inputs,
+    run_pair,
 )
 
 
@@ -158,13 +153,6 @@ def capture(model, inputs, *, rollout, rng):
     slot = 1 if rollout else 3
     tables = {name: tensors["self"][f"input.{slot}.{i}"] for i, name in enumerate(("cos", "sin"))}
     return values, tables, info
-
-
-@torch.no_grad()
-def run_pair(trainer, engine, prompts, setup):
-    wan_ref.model_inputs = model_inputs
-    wan_ref.predict = predict
-    return wan_ref.run_pair(trainer, engine, prompts, setup)
 
 
 @torch.no_grad()
@@ -439,33 +427,6 @@ def main():
     (output / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(args.fixture, report["timing"]["median_ms"], flush=True)
 
-
-__all__ = [
-    "SamplingPlan",
-    "benchmark",
-    "capture",
-    "capture_once",
-    "compare_modes",
-    "compile_delta",
-    "encode",
-    "execution",
-    "initial_conditions",
-    "load_models",
-    "load_trainer",
-    "main",
-    "model_inputs",
-    "omni_context",
-    "predict",
-    "predict_branches",
-    "prepare",
-    "probe",
-    "rollout_inputs",
-    "run_pair",
-    "summarize",
-    "trace_forward",
-    "training_model",
-    "validate_trajectory",
-]
 
 if __name__ == "__main__":
     main()
