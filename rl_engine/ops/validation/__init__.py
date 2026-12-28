@@ -1,4 +1,3 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-
-"""Validation ops (bitwise comparison kernels)."""
+"""Validation operator helpers."""
