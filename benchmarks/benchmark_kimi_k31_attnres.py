@@ -37,6 +37,7 @@ from common.roofline import (
     roofline_rows,
 )
 
+from rl_engine.backends.cuda.norm.attn_res import backend_name
 from rl_engine.contracts.operators.attn_res import AttnResContract
 from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
 from rl_engine.ops.norm.attn_res import (
@@ -257,7 +258,8 @@ def _consistency(stacks, T, runs):
                 sl = slice(start, start + n)
                 sub = _fwdbwd(fn, _slice(x, sl))
                 per_subset[f"start{start}_n{n}"] = {
-                    t: _diff(s, f[sl]) for t, s, f in zip(TENSORS[:3], sub[:3], full[name][:3], strict=True)
+                    t: _diff(s, f[sl])
+                    for t, s, f in zip(TENSORS[:3], sub[:3], full[name][:3], strict=True)
                 }
         batch_invariance[name] = {
             t: {k: max(d[t][k] for d in per_subset.values()) for k in ("max_abs", "mismatch")}
@@ -353,6 +355,8 @@ def _perf(quick):
                     for t in leaves:
                         t.grad = None
                     torch.cuda.empty_cache()
+                # The closures hold x and the leaves; drop them before the next allocation.
+                leaves = fwd = fwdbwd = f = None
             print(f"[perf] k={k} T={T} done", flush=True)
             x = None
             torch.cuda.empty_cache()
@@ -477,7 +481,9 @@ def _plot_perf(perf, path):
             for name in STACKS:
                 pts = [(int(t), v) for t, v in perf[k][name][key].items() if v is not None]
                 if pts:
-                    ax.plot(*zip(*sorted(pts), strict=True), marker="o", color=COLORS[name], label=name)
+                    ax.plot(
+                        *zip(*sorted(pts), strict=True), marker="o", color=COLORS[name], label=name
+                    )
             ax.set_xscale("log")
             ax.set_yscale("log")
             ax.set_xlabel("tokens T")
@@ -496,10 +502,11 @@ def _fwd_bytes(T, k):
     return T * HIDDEN * 2 * (k + 2)
 
 
-def _fwdbwd_bytes(T, k):
-    """Minimum traffic of fwd+bwd: fwd + bwd (read k+2 rows, write k+1 grads and the FP32
-    parameter row) + one read of the FP32 rows by the token reduction."""
-    return _fwd_bytes(T, k) + T * HIDDEN * (2 * (k + 2) + 2 * (k + 1) + 4 + 4)
+def _fwdbwd_bytes(T, k, name):
+    """Minimum traffic of fwd+bwd: fwd + bwd (read k+2 rows, write k+1 grads). Only strict-cuda
+    also writes one FP32 parameter row per token and reads the rows once to reduce them."""
+    rows = 4 + 4 if name == "strict-cuda" else 0
+    return _fwd_bytes(T, k) + T * HIDDEN * (2 * (k + 2) + 2 * (k + 1) + rows)
 
 
 def _gbs(ms, nbytes):
@@ -529,11 +536,11 @@ def _roofline_points(perf, key):
                 if ms is None:
                     continue
                 fl, by = (
-                    (_fwd_flops, _fwd_bytes) if key == "fwd_ms" else (_fwdbwd_flops, _fwdbwd_bytes)
+                    (_fwd_flops(T, k), _fwd_bytes(T, k))
+                    if key == "fwd_ms"
+                    else (_fwdbwd_flops(T, k), _fwdbwd_bytes(T, k, name))
                 )
-                pts[(name, k, T)] = RooflinePoint(
-                    f"{name} k={k} T={T}", fl(T, k), by(T, k), ms * 1e-3
-                )
+                pts[(name, k, T)] = RooflinePoint(f"{name} k={k} T={T}", fl, by, ms * 1e-3)
     return pts
 
 
@@ -547,7 +554,7 @@ def _summary_lines(device, acc, cons, perf):
         "",
         f"Device: {device}; H = {HIDDEN}, bf16 activations, FP32 weights, eps = {EPS}. "
         "native-eager = NeMo AutoModel `_attn_res_core` (verbatim); native-compiled = "
-        "`torch.compile` of it; native-triton = NeMo's own fused Triton kernels (`benchmarks/_nemo_attn_res_triton.py`, verbatim); strict-cuda = `attn-res-cuda-v1`.",
+        f"`torch.compile` of it; native-triton = NeMo's own fused Triton kernels (`benchmarks/_nemo_attn_res_triton.py`, verbatim); strict-cuda = `attn-res-cuda-v1` ({backend_name()} kernels).",
         "",
     ]
     if cons:
@@ -620,7 +627,7 @@ def _summary_lines(device, acc, cons, perf):
 
                     L.append(
                         f"| {k} | {T} | {n} | {_fmt(r['fwd_ms'].get(T), '{:.4f}')} | {_gbs(r['fwd_ms'].get(T), _fwd_bytes(int(T), int(k)))} | "
-                        f"{_fmt(r['fwdbwd_ms'].get(T), '{:.4f}')} | {_gbs(r['fwdbwd_ms'].get(T), _fwdbwd_bytes(int(T), int(k)))} | "
+                        f"{_fmt(r['fwdbwd_ms'].get(T), '{:.4f}')} | {_gbs(r['fwdbwd_ms'].get(T), _fwdbwd_bytes(int(T), int(k), n))} | "
                         f"{_fmt(r['fwdbwd_peak_mib'].get(T), '{:.0f}')} | {sp('fwd_ms')} / {sp('fwdbwd_ms')} |"
                     )
         L.append("")
@@ -649,7 +656,13 @@ def main() -> None:
         cons, per_token = _consistency(stacks, CONS_T, DETERMINISM_RUNS)
         (out_dir / "ablation.json").write_text(
             json.dumps(
-                {"device": device, "accuracy_rel_l2_vs_fp64": acc, "consistency": cons}, indent=2
+                {
+                    "device": device,
+                    "strict_backend": backend_name(),
+                    "accuracy_rel_l2_vs_fp64": acc,
+                    "consistency": cons,
+                },
+                indent=2,
             )
         )
         _plot_consistency(cons, per_token, out_dir / "attnres-consistency.png")
@@ -660,7 +673,13 @@ def main() -> None:
         bw = measured_copy_bandwidth()
         (out_dir / "perf.json").write_text(
             json.dumps(
-                {"device": device, "hidden": HIDDEN, "measured_copy_bw_Bps": bw, "perf": perf},
+                {
+                    "device": device,
+                    "strict_backend": backend_name(),
+                    "hidden": HIDDEN,
+                    "measured_copy_bw_Bps": bw,
+                    "perf": perf,
+                },
                 indent=2,
             )
         )
@@ -672,8 +691,8 @@ def main() -> None:
             "FLOP model: forward 6 per element per entry (6*T*(k+1)*H); fwd+bwd 15 per element per "
             "entry plus T*H adds of the token reduction. Bytes are the compulsory HBM traffic "
             "(bf16 activations, FP32 parameter rows): forward reads (k+1)*T*H and writes T*H "
-            "values; backward reads (k+2)*T*H, writes (k+1)*T*H grads and T*H FP32 rows; the "
-            "reduction reads the rows once.",
+            "values; backward reads (k+2)*T*H and writes (k+1)*T*H grads; strict-cuda also writes "
+            "T*H FP32 rows and its reduction reads them once.",
             "",
         ]
         for key, tag, png in (

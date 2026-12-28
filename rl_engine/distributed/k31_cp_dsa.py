@@ -161,7 +161,7 @@ def cp_exact_topk_merge_ref(
         lo = lo_cpu[q]
         hi = hi_cpu[q]
         valid_pairs: list[tuple[float, int]] = []
-        for s_val, g_id in zip(sc_cpu[q], id_cpu[q]):
+        for s_val, g_id in zip(sc_cpu[q], id_cpu[q], strict=True):
             if g_id < lo or g_id > hi or g_id < 0 or (s_val != s_val) or s_val == float("-inf"):
                 continue
             valid_pairs.append((s_val, g_id))
@@ -170,7 +170,7 @@ def cp_exact_topk_merge_ref(
         row_s = [float("-inf")] * top_k
         row_i = [-1] * top_k
         for idx, (s_val, g_id) in enumerate(valid_pairs[:top_k]):
-            row_s[idx] = s_val
+            row_s[idx] = 0.0 if s_val == 0.0 else s_val  # canonicalize signed-zero ties
             row_i[idx] = g_id
         out_scores.append(row_s)
         out_ids.append(row_i)
