@@ -1,0 +1,510 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Tests for Hy4.1-flash I2 verl + mlite_actor GRPO training (RFC #1408 row 24, native part)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import socket
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+import torch.nn as nn
+
+from rl_engine.integrations.hy41_flash.grpo_step_runner import (
+    GrpoLossConfig,
+    build_verl_grpo_batch,
+    compute_clipped_grpo_loss,
+    compute_grpo_group_advantages,
+    run_hy41_grpo_step,
+    slice_nested_response_logprobs,
+)
+from rl_engine.integrations.hy41_flash.lora_freeze_and_export import (
+    AdapterManifest,
+    Hy41TrainingIntegrationError,
+    audit_frozen_base_and_engram,
+    build_expert_layer_lora_targets,
+    compute_base_model_digest,
+    compute_peft_adapter_digest,
+    export_unmerged_lora_adapter,
+    snapshot_frozen_digests,
+    snapshot_lora_weights,
+    validate_lora_target_names,
+    verify_effective_lora_update,
+    verify_frozen_weights_unchanged,
+)
+from rl_engine.integrations.hy41_flash.verl_mlite_actor import (
+    Hy41VerlMliteActorConfig,
+    assert_dsv4_verl_engine_isolated,
+    build_verl_mlite_actor_engine,
+)
+
+_PRIMES = (101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179)
+
+
+def _safetensors_available() -> bool:
+    try:
+        import safetensors  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _verl_mlite_and_i1_available() -> bool:
+    try:
+        import megatron.lite  # noqa: F401
+        import safetensors  # noqa: F401
+        import verl  # noqa: F401
+        import verl_mlite.engine.mlite_engine  # noqa: F401
+
+        from rl_engine.integrations.hy41_flash import mlite_registry  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class _ToyLoraAdapter(nn.Module):
+    def __init__(self, in_f: int, out_f: int, rank: int = 4) -> None:
+        super().__init__()
+        self.lora_a = nn.Parameter(torch.randn(rank, in_f) * 0.05)
+        self.lora_b = nn.Parameter(torch.zeros(out_f, rank))
+
+
+class _ToyHy41FrozenModel(nn.Module):
+    """Minimal CPU model exercising base + Engram freeze & LoRA export contracts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.embed = nn.Parameter(torch.randn(16, 8), requires_grad=False)
+        self.engram_layer_weight = nn.Parameter(torch.randn(8, 8), requires_grad=False)
+        self.register_buffer("engram_layer_lookup", torch.arange(16, dtype=torch.int32))
+        self.q_a_adapter = _ToyLoraAdapter(8, 6, rank=4)
+        self.linear_gate_adapter = _ToyLoraAdapter(8, 6, rank=4)
+
+    def export_unmerged_lora_tensors(self, *, cpu: bool = True) -> dict[str, torch.Tensor]:
+        del cpu
+        return {
+            "base_model.model.model.layers.0.self_attn.q_a_proj.lora_A.weight": (
+                self.q_a_adapter.lora_a.detach().cpu().contiguous()
+            ),
+            "base_model.model.model.layers.0.self_attn.q_a_proj.lora_B.weight": (
+                self.q_a_adapter.lora_b.detach().cpu().contiguous()
+            ),
+            "base_model.model.model.layers.0.self_attn.linear_gate.lora_A.weight": (
+                self.linear_gate_adapter.lora_a.detach().cpu().contiguous()
+            ),
+            "base_model.model.model.layers.0.self_attn.linear_gate.lora_B.weight": (
+                self.linear_gate_adapter.lora_b.detach().cpu().contiguous()
+            ),
+        }
+
+
+def test_hy41_i2_config_and_target_validation_negative_controls_cpu():
+    """Verify I2 actor config enforces verl+mlite isolation and rejects DSv4/forbidden targets."""
+    good_targets = (
+        "model.layers.0.self_attn.q_a_proj",
+        "model.layers.0.self_attn.linear_gate",
+        "model.layers.1.mlp.routed_expert_down_proj",
+        "model.layers.1.mlp.routed_expert_up_proj",
+    )
+    cfg = Hy41VerlMliteActorConfig(
+        hf_model_path="/tmp/fake_ckpt",
+        lora_targets=good_targets,
+        lora_rank=4,
+        lora_alpha=8.0,
+    )
+    assert cfg.to_verl_mlite_impl_cfg()["freeze_base_and_engram"] is True
+
+    # Negative control 1: wrong strategy / DSv4 fallback / rlkernel backend refused.
+    with pytest.raises(Hy41TrainingIntegrationError, match="strategy='mlite'"):
+        Hy41VerlMliteActorConfig(
+            hf_model_path="/tmp/fake", lora_targets=good_targets, strategy="rlkernel"
+        )
+    with pytest.raises(Hy41TrainingIntegrationError, match="dsv4"):
+        Hy41VerlMliteActorConfig(
+            hf_model_path="/tmp/fake",
+            lora_targets=good_targets,
+            custom_backend_module="rl_engine.integrations.dsv4.verl_engine",
+        )
+    with pytest.raises(Hy41TrainingIntegrationError, match="hy41_flash"):
+        Hy41VerlMliteActorConfig(
+            hf_model_path="/tmp/fake", lora_targets=good_targets, model_name="deepseek_v4"
+        )
+    with pytest.raises(Hy41TrainingIntegrationError, match="freeze_base_and_engram"):
+        Hy41VerlMliteActorConfig(
+            hf_model_path="/tmp/fake", lora_targets=good_targets, freeze_base_and_engram=False
+        )
+
+    # Negative control 2: frozen/renamed/incomplete expert LoRA targets refused.
+    for bad_target in (
+        "model.layers.1.engram_layer.value_proj",
+        "lm_head",
+        "model.embed_tokens",
+        "model.layers.0.self_attn.compressed_indexer.key_value_projection",
+        "model.layers.1.mlp.gate",
+        "model.layers.0.hc_attn_layer.hc_pre",
+        "model.layers.0.self_attn.gate_proj",  # Transformers alias for linear_gate
+        "model.layers.1.mlp.pre_expert_proj",  # Transformers alias for routed_expert_down_proj
+        "model.layers.1.mlp.experts.gate_up_proj",  # packed experts forbidden
+    ):
+        with pytest.raises(Hy41TrainingIntegrationError):
+            validate_lora_target_names((bad_target,))
+
+    # Incomplete expert target coverage rejected when n_routed_experts is given.
+    with pytest.raises(Hy41TrainingIntegrationError, match="expert LoRA projections missing"):
+        validate_lora_target_names(("model.layers.1.mlp.experts.0.gate_proj",), n_routed_experts=8)
+
+    # Complete expert layer target list validates cleanly.
+    full_expert_targets = build_expert_layer_lora_targets(1, n_routed_experts=8)
+    assert len(full_expert_targets) == 24
+    assert (
+        validate_lora_target_names(full_expert_targets, n_routed_experts=8) == full_expert_targets
+    )
+
+
+def test_hy41_i2_freeze_audit_effective_update_and_grpo_math_cpu():
+    """Verify freeze audit, frozen digest check, zero-update rejection, and GRPO loss math."""
+    model = _ToyHy41FrozenModel()
+    lora_params = [p for n, p in model.named_parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(lora_params, lr=1e-2)
+
+    report = audit_frozen_base_and_engram(model, opt, expected_targets=("t0", "t1"))
+    assert report.trainable_lora_parameters == 4
+    assert report.engram_parameters_frozen == 1
+    assert report.optimizer_tracked_parameters == 4
+
+    # Negative control: trainable Engram leak detected immediately.
+    model.engram_layer_weight.requires_grad_(True)
+    with pytest.raises(Hy41TrainingIntegrationError, match="Engram parameters must stay frozen"):
+        audit_frozen_base_and_engram(model, opt)
+    model.engram_layer_weight.requires_grad_(False)
+
+    # Negative control: base parameter leaked into optimizer detected immediately.
+    bad_opt = torch.optim.AdamW(lora_params + [model.embed], lr=1e-2)
+    with pytest.raises(Hy41TrainingIntegrationError, match="frozen base/Engram parameter"):
+        audit_frozen_base_and_engram(model, bad_opt)
+
+    # Negative control: zero effective LoRA update rejected.
+    frozen_before = snapshot_frozen_digests(model)
+    lora_before = snapshot_lora_weights(model)
+    verify_frozen_weights_unchanged(model, frozen_before)
+    with pytest.raises(Hy41TrainingIntegrationError, match="Zero effective LoRA update"):
+        verify_effective_lora_update(model, lora_before)
+
+    # Positive control: moving LoRA B passes while frozen weights remain unchanged.
+    with torch.no_grad():
+        model.q_a_adapter.lora_b.add_(0.01)
+    deltas = verify_effective_lora_update(model, lora_before)
+    assert deltas["base_model.model.model.layers.0.self_attn.q_a_proj.lora_B.weight"] > 0.005
+
+    # Negative control: mutating frozen base weight caught by digest check.
+    with torch.no_grad():
+        model.embed.add_(1e-4)
+    with pytest.raises(Hy41TrainingIntegrationError, match="mutated"):
+        verify_frozen_weights_unchanged(model, frozen_before)
+
+    # GRPO group advantage + clipped surrogate + left-shifted nested slicing checks.
+    adv = compute_grpo_group_advantages([1.0, 0.0, 1.0, 0.0])
+    assert torch.allclose(adv.mean(), torch.tensor(0.0), atol=1e-6)
+    with pytest.raises(Hy41TrainingIntegrationError, match="all-zero advantages"):
+        compute_grpo_group_advantages([1.0, 1.0, 1.0, 1.0])
+
+    flat_lp = torch.arange(15, dtype=torch.float32)  # seq0: p=3,r=4 (7); seq1: p=5,r=3 (8)
+    sliced = slice_nested_response_logprobs(flat_lp, [3, 5], [4, 3])
+    assert sliced.shape == (2, 4)
+    assert sliced[0].tolist() == [2.0, 3.0, 4.0, 5.0]
+    assert sliced[1].tolist() == [11.0, 12.0, 13.0, 0.0]
+
+    # Clipped GRPO loss refuses detached actor_log_probs or grad-tracking old_log_probs.
+    old_lp = torch.tensor([[-1.0, -2.0], [-1.5, -0.5]])
+    actor_lp = old_lp.clone().requires_grad_(True)
+    mask = torch.tensor([[1.0, 1.0], [1.0, 0.0]])
+    adv_mat = torch.tensor([[1.0, 1.0], [-1.0, -1.0]])
+    loss, metrics = compute_clipped_grpo_loss(
+        actor_log_probs=actor_lp, old_log_probs=old_lp, advantages=adv_mat, response_mask=mask
+    )
+    loss.backward()
+    assert actor_lp.grad is not None and float(actor_lp.grad.abs().max().item()) > 0.0
+    assert abs(metrics["actor/ppo_kl"]) < 1e-6
+
+    with pytest.raises(Hy41TrainingIntegrationError, match="must require gradients"):
+        compute_clipped_grpo_loss(
+            actor_log_probs=old_lp.detach(),
+            old_log_probs=old_lp,
+            advantages=adv_mat,
+            response_mask=mask,
+        )
+
+
+@pytest.mark.skipif(not _safetensors_available(), reason="requires safetensors")
+def test_hy41_i2_peft_adapter_export_manifest_and_digest_cpu(tmp_path: Path):
+    """Exported PEFT adapter has valid manifest and exact SHA-256 matching PR #1470."""
+    model = _ToyHy41FrozenModel()
+    with torch.no_grad():
+        model.q_a_adapter.lora_b.fill_(0.02)
+    base_digest = compute_base_model_digest(model)
+    out_dir = tmp_path / "adapter_v1"
+    manifest = export_unmerged_lora_adapter(
+        model,
+        out_dir,
+        adapter_version=1,
+        lora_rank=4,
+        lora_alpha=8.0,
+        base_model_digest=base_digest,
+        config_fingerprint="cfg-fp-test",
+        global_step=1,
+    )
+    assert manifest.unmerged is True
+    assert manifest.adapter_version == 1
+    assert manifest.adapter_digest == compute_peft_adapter_digest(out_dir)
+    loaded = AdapterManifest.load(out_dir / "adapter_manifest.json")
+    assert loaded == manifest
+
+    peft_cfg = json.loads((out_dir / "adapter_config.json").read_text(encoding="utf-8"))
+    assert peft_cfg["modules_to_save"] is None
+    assert peft_cfg["peft_type"] == "LORA"
+    assert set(peft_cfg["target_modules"]) == {
+        "model.layers.0.self_attn.q_a_proj",
+        "model.layers.0.self_attn.linear_gate",
+    }
+
+
+def _write_reduced_f4_f12_checkpoint(root: Path, *, layout: str = "F4") -> dict[str, Any]:
+    from safetensors.torch import save_file
+
+    from rl_engine.integrations.hy41_flash.mlite_config import Hy41FlashConfig
+    from rl_engine.integrations.hy41_flash.mlite_model import Hy41FlashModel
+
+    if layout == "F4":
+        layer_types = ["deepseek_sparse_attention"] * 2 + ["sliding_attention"] * 2
+        engram_ids = [2]
+        n_experts, top_k = 8, 4
+    else:
+        layer_types = (
+            ["deepseek_sparse_attention"] * 2
+            + ["sliding_attention"] * 3
+            + ["deepseek_sparse_attention"]
+            + ["sliding_attention"] * 3
+            + ["deepseek_sparse_attention"]
+            + ["sliding_attention"] * 2
+        )
+        engram_ids = [2, 12]
+        n_experts, top_k = 16, 4
+
+    num_layers = len(layer_types)
+    text_cfg = {
+        "model_type": "hy_v4_flash",
+        "vocab_size": 512,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "moe_intermediate_size": 64,
+        "routed_expert_hidden_size": 64,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "swa_num_attention_heads": 4,
+        "q_lora_rank": 64,
+        "kv_lora_rank": 64,
+        "qk_nope_head_dim": 32,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 64,
+        "swa_qk_nope_head_dim": 32,
+        "swa_qk_rope_head_dim": 64,
+        "swa_v_head_dim": 64,
+        "layer_types": layer_types,
+        "mlp_layer_types": ["dense"] + ["sparse"] * (num_layers - 1),
+        "first_k_dense_replace": 1,
+        "n_routed_experts": n_experts,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": top_k,
+        "routed_scaling_factor": 3.998,
+        "norm_topk_prob": True,
+        "swiglu_limit": 10.0,
+        "sliding_window": 512,
+        "index_topk": 2048,
+        "index_head_dim": 32,
+        "index_n_heads": 4,
+        "compressed_indexer_compress_ratio": 4,
+        "compressed_indexer_group_topk": 512,
+        "enable_ihc": True,
+        "hc_mult": 4,
+        "hc_magnitude": 2.0,
+        "hc_eps": 1e-6,
+        "gated_mla": True,
+        "learnable_sink": True,
+        "sandwich_norm": True,
+        "enable_lm_head_fp32": True,
+        "engram_layer_ids": engram_ids,
+        "engram_max_ngram_size": 3,
+        "engram_n_embed_per_ngram": 32,
+        "engram_n_head_per_ngram": 8,
+        "engram_layer_head_vocab_sizes": {
+            str(lid): [list(_PRIMES[:8]), list(_PRIMES[8:])] for lid in engram_ids
+        },
+        "engram_pad_id": 0,
+        "engram_seed": 0,
+        "engram_lookup_table_size": 512,
+        "max_position_embeddings": 4096,
+        "rms_norm_eps": 1e-5,
+        "tie_word_embeddings": False,
+        "rope_parameters": {
+            "deepseek_sparse_attention": {
+                "rope_type": "default",
+                "rope_theta": 10_000_000,
+                "mrope_section": [12, 10, 10],
+                "mrope_interleaved": True,
+            },
+            "sliding_attention": {
+                "rope_type": "default",
+                "rope_theta": 10_000,
+                "mrope_section": [12, 10, 10],
+                "mrope_interleaved": True,
+            },
+        },
+    }
+    raw_cfg = {
+        "model_type": "hy_v4_flash",
+        "architectures": ["HYV4FlashForConditionalGeneration"],
+        "text_config": text_cfg,
+        "vision_config": {"model_type": "hy_v4_flash", "hidden_size": 64},
+        "tie_word_embeddings": False,
+    }
+    cfg = Hy41FlashConfig.from_hf_dict(raw_cfg)
+    model = Hy41FlashModel(cfg)
+    weights: dict[str, torch.Tensor] = {}
+    for name, tensor in model.state_dict().items():
+        if tensor.dtype == torch.int32:
+            weights[name] = torch.arange(tensor.numel(), dtype=torch.int32).reshape_as(tensor)
+            continue
+        h = hashlib.sha256(f"{layout}:{name}".encode()).digest()
+        gen = torch.Generator().manual_seed(int.from_bytes(h[:8], "little") >> 1)
+        if name.endswith("weight") and "norm" in name:
+            val = torch.ones(tensor.shape, dtype=torch.float32)
+        elif name.endswith("hc_scale") or name.endswith("hc_head_scale"):
+            val = torch.ones(tensor.shape, dtype=torch.float32)
+        else:
+            val = torch.randn(tensor.shape, generator=gen, dtype=torch.float32) * 0.05
+        weights[name] = val.to(tensor.dtype).contiguous()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "config.json").write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
+    save_file(weights, str(root / "model.safetensors"), metadata={"format": "pt"})
+    return raw_cfg
+
+
+@pytest.mark.skipif(
+    not (_verl_mlite_and_i1_available() and torch.cuda.is_available()),
+    reason="requires real verl, verl_mlite, I1 mlite_registry (row 23), and CUDA GPU",
+)
+@pytest.mark.parametrize("layout", ["F4", "F12"])
+def test_hy41_i2_real_verl_mlite_grpo_step_and_negative_controls_gpu(tmp_path: Path, layout: str):
+    """Run real verl + MegatronLiteEngine GRPO step on GPU (F4 & F12) + negative controls."""
+    import torch.distributed as dist
+
+    from rl_engine.integrations.hy41_flash.mlite_registry import unregister_hy41_mlite_model
+
+    ckpt_dir = tmp_path / f"ckpt_{layout.lower()}"
+    raw_cfg = _write_reduced_f4_f12_checkpoint(ckpt_dir, layout=layout)
+    n_experts = int(raw_cfg["text_config"]["n_routed_experts"])
+
+    started_pg = False
+    try:
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="nccl",
+                init_method=f"tcp://127.0.0.1:{_free_port()}",
+                world_size=1,
+                rank=0,
+            )
+            started_pg = True
+
+        # Complete per-expert layer coverage + MLA/linear_gate/routed_expert_{down,up}_proj.
+        lora_targets = (
+            "model.layers.0.self_attn.q_a_proj",
+            "model.layers.0.self_attn.linear_gate",
+            "model.layers.1.mlp.routed_expert_down_proj",
+            "model.layers.1.mlp.routed_expert_up_proj",
+        ) + build_expert_layer_lora_targets(1, n_routed_experts=n_experts)
+
+        actor_cfg = Hy41VerlMliteActorConfig(
+            hf_model_path=str(ckpt_dir),
+            lora_targets=lora_targets,
+            lora_rank=4,
+            lora_alpha=8.0,
+            lr=1e-2,
+            weight_decay=0.0,
+            clip_grad=1.0,
+            total_training_steps=4,
+            dtype="bfloat16",
+            n_routed_experts=n_experts,
+        )
+        engine = build_verl_mlite_actor_engine(actor_cfg, initialize=True)
+        assert_dsv4_verl_engine_isolated()
+
+        batch = build_verl_grpo_batch(
+            prompt_ids_list=[[5, 12, 27, 44, 61], [9, 18, 33, 52]],
+            response_ids_list=[[71, 84, 95, 102, 118, 129], [63, 77, 88, 99, 111]],
+            rewards=[1.0, 0.0],
+            temperature=1.0,
+        )
+
+        # Negative control: bypassed old-policy recompute must fail closed.
+        with pytest.raises(Hy41TrainingIntegrationError, match="Bypassed old-policy"):
+            run_hy41_grpo_step(engine, batch, recompute_old_log_probs=False)
+
+        # Negative control: pre-injected old_log_probs must fail closed.
+        injected = batch.clone(recurse=False)
+        injected["old_log_probs"] = torch.zeros(2, 6, dtype=torch.float32)
+        with pytest.raises(Hy41TrainingIntegrationError, match="Pre-injected"):
+            run_hy41_grpo_step(engine, injected)
+
+        # Positive control: real 2-pass GRPO step + frozen verification + adapter-only export.
+        adapter_dir = tmp_path / f"adapter_v1_{layout.lower()}"
+        res = run_hy41_grpo_step(
+            engine,
+            batch,
+            step=1,
+            adapter_export_dir=adapter_dir,
+            adapter_version=1,
+            lora_rank=actor_cfg.lora_rank,
+            lora_alpha=actor_cfg.lora_alpha,
+            n_routed_experts=n_experts,
+            loss_cfg=GrpoLossConfig(clip_ratio=0.2),
+            expected_lora_targets=lora_targets,
+        )
+        assert res.adapter_manifest is not None
+        assert res.adapter_manifest.unmerged is True
+        assert res.adapter_manifest.adapter_digest == compute_peft_adapter_digest(adapter_dir)
+        assert res.lora_max_abs_delta > 0.0
+        assert res.grad_norm > 0.0
+        assert res.old_vs_actor_max_abs_diff < 1e-4
+        assert res.old_policy_capture_id != res.grad_actor_capture_id
+        assert res.freeze_audit.engram_parameters_frozen > 0
+
+        # Negative control: zero LR produces zero effective update -> fail closed.
+        for pg in engine.handle._optimizer.param_groups:
+            pg["lr"] = 0.0
+        with pytest.raises(Hy41TrainingIntegrationError, match="Zero effective LoRA update"):
+            run_hy41_grpo_step(
+                engine,
+                batch,
+                step=2,
+                lora_rank=actor_cfg.lora_rank,
+                lora_alpha=actor_cfg.lora_alpha,
+                expected_lora_targets=lora_targets,
+            )
+    finally:
+        unregister_hy41_mlite_model()
+        if started_pg and dist.is_initialized():
+            dist.destroy_process_group()

@@ -1,0 +1,575 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Frozen base/Engram audit and unmerged PEFT LoRA export for Hy4.1-flash I2 (RFC #1408 row 24).
+
+Enforces the P0 Hy4.1-flash LoRA training invariants:
+1. All base weights, embeddings, LM head, iHC gates, IndexPool indexers, MoE routers,
+   and Engram tables/projections are strictly frozen (``requires_grad=False``) and absent
+   from every optimizer parameter group.
+2. Only canonical release-named unmerged LoRA ``A`` / ``B`` weights are trainable and
+   exported — never merged base weights or ``modules_to_save``.
+3. Exported PEFT artifacts (``adapter_config.json`` + ``adapter_model.safetensors`` +
+   ``adapter_manifest.json``) produce the exact same SHA-256 ``adapter_digest`` used by
+   the rollout prefix-cache guard (RFC #1408 row 25 / PR #1470).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+
+CONTRACT = "hy41-i2-lora-freeze-export-v1"
+MANIFEST_SCHEMA_VERSION = "hy41-adapter-manifest-v1"
+EXPERT_PROJECTIONS: tuple[str, ...] = ("gate_proj", "down_proj", "up_proj")
+
+# Mirrors RFC #1408 row 25 (PR #1470) lora_targets.py rejected patterns so training
+# never accepts a target the rollout cannot apply verbatim.
+_FORBIDDEN_TARGET_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"(.*\.)?(lm_head|embed_tokens)", "lm_head and embed_tokens are frozen"),
+    (r"layers\.\d+\.self_attn\.(compressed_)?indexer(\..+)?", "IndexPool indexer is frozen"),
+    (r"layers\.\d+\.mlp\.gate(\..+)?", "MoE router is frozen"),
+    (r"layers\.\d+\.engram_layer(\..+)?", "Engram tables and projections are frozen"),
+    (r"(layers\.\d+\.hc_\w+|hc_head)(\..+)?", "iHC hyper-connection gates are frozen"),
+    (r"(dfly_layers|mtp_layers)(\..+)?", "draft/MTP layers are outside P0 text-only LoRA"),
+    (r"(vit|visual|vision_tower)(\..+)?", "vision tower is frozen"),
+    (
+        r"layers\.\d+\.mlp\.experts(\.gate_up_proj|\.down_proj)?",
+        "packed expert adapters are forbidden; name per-expert experts.E.{gate,down,up}_proj",
+    ),
+    (
+        r"layers\.\d+\.self_attn\.gate_proj",
+        "Transformers #50903 alias; use release name self_attn.linear_gate",
+    ),
+    (
+        r"layers\.\d+\.mlp\.(pre|post)_expert_proj",
+        "Transformers #50903 alias; use release name mlp.routed_expert_{down,up}_proj",
+    ),
+    (r"language_model\..+", "use canonical release names starting with model.layers.<N>."),
+)
+
+_ALLOWED_TARGET_PATTERNS: tuple[str, ...] = (
+    (
+        r"model\.layers\.\d+\.self_attn\."
+        r"(q_a_proj|kv_a_proj_with_mqa|q_b_proj|kv_b_proj|linear_gate|o_proj)"
+    ),
+    r"model\.layers\.\d+\.mlp\.(gate_proj|up_proj|down_proj)",
+    r"model\.layers\.\d+\.mlp\.shared_experts\.(gate_proj|up_proj|down_proj)",
+    r"model\.layers\.\d+\.mlp\.routed_expert_(down|up)_proj",
+    r"model\.layers\.\d+\.mlp\.experts\.\d+\.(gate_proj|down_proj|up_proj)",
+)
+
+_EXPERT_TARGET_RE = re.compile(
+    r"^(model\.layers\.\d+\.mlp\.experts)\.(\d+)\.(gate_proj|down_proj|up_proj)$"
+)
+_PEFT_LORA_KEY_RE = re.compile(r"^base_model\.model\.(.+)\.lora_([AB])\.weight$")
+
+
+class Hy41TrainingIntegrationError(RuntimeError):
+    """Fail-closed violation of the Hy4.1-flash I2 verl+mLite training contract."""
+
+
+@dataclass(frozen=True)
+class FreezeAuditReport:
+    """Result of auditing frozen base/Engram weights and optimizer parameter groups."""
+
+    total_parameters: int
+    frozen_parameters: int
+    trainable_lora_parameters: int
+    engram_parameters_frozen: int
+    optimizer_tracked_parameters: int
+    trainable_names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class AdapterManifest:
+    """Versioned adapter-only manifest consumed by I4 publish and rollout verification."""
+
+    schema_version: str
+    adapter_version: int
+    adapter_digest: str
+    base_model_digest: str
+    config_fingerprint: str
+    lora_rank: int
+    lora_alpha: float
+    unmerged: bool
+    targets: tuple[str, ...]
+    tensor_shapes: dict[str, list[int]]
+    tensor_digests: dict[str, str]
+    global_step: int
+    producer: str = "hy41_i2_verl_mlite"
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["targets"] = list(self.targets)
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> AdapterManifest:
+        if payload.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+            raise Hy41TrainingIntegrationError(
+                f"Unsupported adapter manifest schema {payload.get('schema_version')!r}"
+            )
+        if not bool(payload.get("unmerged", False)):
+            raise Hy41TrainingIntegrationError(
+                "Hy4.1-flash adapter manifest must have unmerged=True"
+            )
+        return cls(
+            schema_version=str(payload["schema_version"]),
+            adapter_version=int(payload["adapter_version"]),
+            adapter_digest=str(payload["adapter_digest"]),
+            base_model_digest=str(payload["base_model_digest"]),
+            config_fingerprint=str(payload["config_fingerprint"]),
+            lora_rank=int(payload["lora_rank"]),
+            lora_alpha=float(payload["lora_alpha"]),
+            unmerged=True,
+            targets=tuple(str(t) for t in payload["targets"]),
+            tensor_shapes={
+                str(k): [int(d) for d in v] for k, v in payload["tensor_shapes"].items()
+            },
+            tensor_digests={str(k): str(v) for k, v in payload["tensor_digests"].items()},
+            global_step=int(payload["global_step"]),
+            producer=str(payload.get("producer", "hy41_i2_verl_mlite")),
+        )
+
+    def save(self, path: str | Path) -> Path:
+        out = Path(path)
+        out.write_text(
+            json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        return out
+
+    @classmethod
+    def load(cls, path: str | Path) -> AdapterManifest:
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def _tensor_sha256(tensor: torch.Tensor) -> str:
+    cpu_t = tensor.detach().cpu().contiguous()
+    raw = cpu_t.view(torch.uint8).numpy().tobytes()
+    h = hashlib.sha256()
+    h.update(str(cpu_t.dtype).encode("utf-8"))
+    h.update(str(tuple(cpu_t.shape)).encode("utf-8"))
+    h.update(raw)
+    return h.hexdigest()
+
+
+def is_lora_parameter_name(name: str) -> bool:
+    """Return True only for unmerged LoRA A/B parameters."""
+    return (
+        ".adapter.lora_a" in name
+        or ".adapter.lora_b" in name
+        or name.endswith(".lora_a")
+        or name.endswith(".lora_b")
+        or ".lora_A." in name
+        or ".lora_B." in name
+    )
+
+
+def validate_lora_target_names(
+    targets: Iterable[str],
+    *,
+    n_routed_experts: int | None = None,
+) -> tuple[str, ...]:
+    """Validate canonical release LoRA target names and fail closed on forbidden/incomplete sets."""
+    target_list = tuple(targets)
+    if not target_list:
+        raise Hy41TrainingIntegrationError("At least one Hy4.1-flash LoRA target is required.")
+    if len(set(target_list)) != len(target_list):
+        raise Hy41TrainingIntegrationError("Duplicate Hy4.1-flash LoRA target names are forbidden.")
+
+    problems: list[str] = []
+    expert_layers: dict[str, set[tuple[int, str]]] = {}
+    for target in target_list:
+        below = target.removeprefix("model.")
+        rejected_reason = None
+        for pattern, reason in _FORBIDDEN_TARGET_PATTERNS:
+            if re.fullmatch(pattern, below):
+                rejected_reason = reason
+                break
+        if rejected_reason is not None:
+            problems.append(f"{target}: {rejected_reason}")
+            continue
+        if not any(re.fullmatch(pat, target) for pat in _ALLOWED_TARGET_PATTERNS):
+            problems.append(f"{target}: not a recognized canonical Hy4.1-flash release LoRA target")
+            continue
+        m = _EXPERT_TARGET_RE.match(target)
+        if m is not None:
+            expert_layers.setdefault(m.group(1), set()).add((int(m.group(2)), m.group(3)))
+
+    if n_routed_experts is not None and expert_layers:
+        expected_pairs = {
+            (e, proj) for e in range(int(n_routed_experts)) for proj in EXPERT_PROJECTIONS
+        }
+        for prefix, present in sorted(expert_layers.items()):
+            missing = sorted(expected_pairs - present)
+            if missing:
+                first_e, first_p = missing[0]
+                problems.append(
+                    f"{prefix}: {len(missing)} expert LoRA projections missing (first "
+                    f"{prefix}.{first_e}.{first_p}); rollout vLLM requires all "
+                    f"{n_routed_experts} experts x {EXPERT_PROJECTIONS}"
+                )
+
+    if problems:
+        joined = "\n  ".join(problems[:10])
+        raise Hy41TrainingIntegrationError(f"Invalid Hy4.1-flash LoRA target set:\n  {joined}")
+    return target_list
+
+
+def build_expert_layer_lora_targets(layer_idx: int, n_routed_experts: int) -> tuple[str, ...]:
+    """Return the complete per-expert LoRA target list for one MoE layer."""
+    prefix = f"model.layers.{int(layer_idx)}.mlp.experts"
+    return tuple(
+        f"{prefix}.{e}.{proj}" for e in range(int(n_routed_experts)) for proj in EXPERT_PROJECTIONS
+    )
+
+
+def audit_frozen_base_and_engram(
+    model: nn.Module,
+    optimizer: Any = None,
+    *,
+    expected_targets: Iterable[str] | None = None,
+) -> FreezeAuditReport:
+    """Verify every base & Engram parameter is frozen and optimizer only tracks LoRA A/B."""
+    seen_ids: set[int] = set()
+    total_params = 0
+    frozen_params = 0
+    engram_frozen = 0
+    trainable_names: list[str] = []
+    trainable_ids: set[int] = set()
+    leaked_base: list[str] = []
+    leaked_engram: list[str] = []
+
+    for name, param in model.named_parameters():
+        pid = id(param)
+        if pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        total_params += 1
+        is_lora = is_lora_parameter_name(name)
+        is_engram = "engram_layer" in name
+        if is_lora:
+            if not param.requires_grad:
+                raise Hy41TrainingIntegrationError(
+                    f"LoRA parameter {name!r} has requires_grad=False; training cannot update it."
+                )
+            trainable_names.append(name)
+            trainable_ids.add(pid)
+        else:
+            if param.requires_grad:
+                if is_engram:
+                    leaked_engram.append(name)
+                else:
+                    leaked_base.append(name)
+            else:
+                frozen_params += 1
+                if is_engram:
+                    engram_frozen += 1
+
+    if leaked_engram:
+        raise Hy41TrainingIntegrationError(
+            f"Engram parameters must stay frozen, found trainable: {leaked_engram[:5]}"
+        )
+    if leaked_base:
+        raise Hy41TrainingIntegrationError(
+            f"Base parameters must stay frozen, found trainable: {leaked_base[:5]}"
+        )
+    if not trainable_names:
+        raise Hy41TrainingIntegrationError(
+            "No trainable LoRA parameters found; attach unmerged LoRA before training."
+        )
+
+    if expected_targets is not None:
+        expected_list = tuple(expected_targets)
+        if len(trainable_names) != 2 * len(expected_list):
+            raise Hy41TrainingIntegrationError(
+                f"Expected {2 * len(expected_list)} trainable LoRA A/B params for "
+                f"{len(expected_list)} targets, found {len(trainable_names)}."
+            )
+
+    opt_tracked_ids: set[int] = set()
+    if optimizer is not None:
+        param_groups = getattr(optimizer, "param_groups", None)
+        if param_groups is None:
+            raise Hy41TrainingIntegrationError("Optimizer does not expose param_groups for audit.")
+        for group in param_groups:
+            for p in group.get("params", ()):
+                pid = id(p)
+                if pid not in trainable_ids:
+                    raise Hy41TrainingIntegrationError(
+                        "Optimizer param_groups contains a frozen base/Engram parameter."
+                    )
+                opt_tracked_ids.add(pid)
+        missing_from_opt = trainable_ids - opt_tracked_ids
+        if missing_from_opt:
+            raise Hy41TrainingIntegrationError(
+                f"{len(missing_from_opt)} trainable LoRA parameter(s) are missing from optimizer."
+            )
+
+    return FreezeAuditReport(
+        total_parameters=total_params,
+        frozen_parameters=frozen_params,
+        trainable_lora_parameters=len(trainable_names),
+        engram_parameters_frozen=engram_frozen,
+        optimizer_tracked_parameters=len(opt_tracked_ids),
+        trainable_names=tuple(sorted(trainable_names)),
+    )
+
+
+def _canonicalize_frozen_key(name: str) -> str:
+    """Strip unmerged LoRA ``.base.`` wrapper segment so base digests match unwrapped models."""
+    return name.replace(".base.weight", ".weight").replace(".base.bias", ".bias")
+
+
+def snapshot_frozen_digests(model: nn.Module) -> dict[str, str]:
+    """Hash every frozen base & Engram parameter and buffer before an optimizer step."""
+    digests: dict[str, str] = {}
+    seen_ids: set[int] = set()
+    for name, param in model.named_parameters():
+        if id(param) in seen_ids or is_lora_parameter_name(name):
+            continue
+        seen_ids.add(id(param))
+        digests[f"param:{_canonicalize_frozen_key(name)}"] = _tensor_sha256(param)
+    for name, buf in model.named_buffers():
+        if id(buf) in seen_ids:
+            continue
+        seen_ids.add(id(buf))
+        digests[f"buffer:{_canonicalize_frozen_key(name)}"] = _tensor_sha256(buf)
+    return digests
+
+
+def compute_base_model_digest(model: nn.Module) -> str:
+    """Compute a deterministic SHA-256 over all frozen base & Engram parameters/buffers."""
+    digests = snapshot_frozen_digests(model)
+    h = hashlib.sha256()
+    for key in sorted(digests):
+        h.update(key.encode("utf-8"))
+        h.update(b"=")
+        h.update(digests[key].encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def verify_frozen_weights_unchanged(model: nn.Module, before_digests: Mapping[str, str]) -> None:
+    """Raise fail-closed if ANY frozen base or Engram tensor changed after an optimizer step."""
+    after_digests = snapshot_frozen_digests(model)
+    if set(after_digests.keys()) != set(before_digests.keys()):
+        raise Hy41TrainingIntegrationError(
+            "Frozen parameter/buffer key set mutated during training step."
+        )
+    mutated = [k for k, v in before_digests.items() if after_digests[k] != v]
+    if mutated:
+        raise Hy41TrainingIntegrationError(
+            f"Frozen base/Engram tensor(s) mutated during optimizer step: {mutated[:5]}"
+        )
+
+
+def _extract_lora_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Extract canonical PEFT-named unmerged LoRA A/B tensors from a Hy4.1-flash model."""
+    exporter = getattr(model, "export_unmerged_lora_tensors", None)
+    if callable(exporter):
+        tensors = exporter(cpu=True)
+    else:
+        tensors = {}
+        for name, param in model.named_parameters():
+            if not is_lora_parameter_name(name):
+                continue
+            cleaned = name.replace(".adapter.lora_a", ".lora_A.weight").replace(
+                ".adapter.lora_b", ".lora_B.weight"
+            )
+            if not cleaned.startswith("base_model.model."):
+                cleaned = f"base_model.model.{cleaned}"
+            tensors[cleaned] = param.detach().cpu().contiguous()
+
+    if not tensors:
+        raise Hy41TrainingIntegrationError(
+            "Model produced zero unmerged LoRA tensors; refusing empty adapter export."
+        )
+    for key, val in tensors.items():
+        if _PEFT_LORA_KEY_RE.fullmatch(key) is None:
+            raise Hy41TrainingIntegrationError(
+                f"Adapter export refused non-LoRA or malformed key {key!r}."
+            )
+        if not bool(torch.isfinite(val).all().item()):
+            raise Hy41TrainingIntegrationError(
+                f"Adapter tensor {key!r} contains non-finite values."
+            )
+    return dict(sorted(tensors.items()))
+
+
+def snapshot_lora_weights(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Clone current unmerged LoRA A/B tensors on CPU for effective-update checks."""
+    return {k: v.clone() for k, v in _extract_lora_tensors(model).items()}
+
+
+def verify_effective_lora_update(
+    model: nn.Module,
+    before_lora: Mapping[str, torch.Tensor],
+    *,
+    min_max_abs_delta: float = 1e-12,
+) -> dict[str, float]:
+    """Verify LoRA weights actually moved; fail closed on zero effective update."""
+    after_lora = _extract_lora_tensors(model)
+    if set(after_lora.keys()) != set(before_lora.keys()):
+        raise Hy41TrainingIntegrationError("LoRA tensor key set changed during optimizer step.")
+
+    per_tensor_deltas: dict[str, float] = {}
+    max_overall = 0.0
+    for key in sorted(after_lora):
+        delta = float((after_lora[key].float() - before_lora[key].float()).abs().max().item())
+        per_tensor_deltas[key] = delta
+        if delta > max_overall:
+            max_overall = delta
+
+    if max_overall <= float(min_max_abs_delta):
+        raise Hy41TrainingIntegrationError(
+            f"Zero effective LoRA update detected (max_abs_delta={max_overall:.3e} <= "
+            f"{min_max_abs_delta:.3e}); refusing silent no-op training step."
+        )
+    return per_tensor_deltas
+
+
+def compute_peft_adapter_digest(adapter_dir: str | Path) -> str:
+    """SHA-256 over ``adapter_config.json`` + ``adapter_model.safetensors``.
+
+    Matches ``rl_engine.integrations.hy41_flash.prefix_cache.adapter_digest`` (PR #1470)
+    byte-for-byte so training export and rollout cache invalidation share one digest.
+    """
+    root = Path(adapter_dir)
+    config = json.loads((root / "adapter_config.json").read_text(encoding="utf-8"))
+    digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode("utf-8"))
+    with open(root / "adapter_model.safetensors", "rb") as f:
+        while chunk := f.read(1 << 22):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def export_unmerged_lora_adapter(
+    model: nn.Module,
+    output_dir: str | Path,
+    *,
+    adapter_version: int,
+    lora_rank: int,
+    lora_alpha: float,
+    base_model_digest: str,
+    config_fingerprint: str,
+    global_step: int,
+    n_routed_experts: int | None = None,
+    dtype: torch.dtype | None = None,
+) -> AdapterManifest:
+    """Export adapter-only PEFT files + ``AdapterManifest`` with verified SHA-256 digests."""
+    from safetensors.torch import save_file
+
+    if int(adapter_version) < 0:
+        raise Hy41TrainingIntegrationError(f"adapter_version must be >= 0, got {adapter_version}")
+
+    raw_tensors = _extract_lora_tensors(model)
+    target_set: set[str] = set()
+    tensors_to_save: dict[str, torch.Tensor] = {}
+    tensor_shapes: dict[str, list[int]] = {}
+    tensor_digests: dict[str, str] = {}
+
+    for key, val in raw_tensors.items():
+        m = _PEFT_LORA_KEY_RE.fullmatch(key)
+        assert m is not None
+        target_name = m.group(1)
+        target_set.add(target_name)
+        out_t = val.to(dtype=dtype).contiguous() if dtype is not None else val.contiguous()
+        tensors_to_save[key] = out_t
+        tensor_shapes[key] = list(out_t.shape)
+        tensor_digests[key] = _tensor_sha256(out_t)
+
+    validated_targets = validate_lora_target_names(
+        sorted(target_set), n_routed_experts=n_routed_experts
+    )
+
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    peft_config = {
+        "peft_type": "LORA",
+        "task_type": "CAUSAL_LM",
+        "r": int(lora_rank),
+        "lora_alpha": float(lora_alpha),
+        "lora_dropout": 0.0,
+        "bias": "none",
+        "fan_in_fan_out": False,
+        "modules_to_save": None,
+        "target_modules": list(validated_targets),
+        "hy41_unmerged": True,
+        "hy41_adapter_version": int(adapter_version),
+    }
+    (out_root / "adapter_config.json").write_text(
+        json.dumps(peft_config, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    save_file(
+        tensors_to_save,
+        str(out_root / "adapter_model.safetensors"),
+        metadata={
+            "format": "pt",
+            "hy41_unmerged": "true",
+            "hy41_adapter_version": str(int(adapter_version)),
+            "base_model_digest": str(base_model_digest),
+        },
+    )
+
+    # Cross-check against PR #1470's rollout adapter validator when co-installed.
+    try:
+        from rl_engine.integrations.hy41_flash.lora_targets import FlashLoraLayout, check_adapter
+
+        model_cfg = getattr(model, "cfg", None)
+        if model_cfg is not None:
+            raw_hf = getattr(model_cfg, "raw_text_config", None)
+            if isinstance(raw_hf, Mapping):
+                layout = FlashLoraLayout.from_config(raw_hf)
+                check_adapter(layout, {k: v.shape for k, v in tensors_to_save.items()}, peft_config)
+    except ImportError:
+        pass
+
+    digest = compute_peft_adapter_digest(out_root)
+    manifest = AdapterManifest(
+        schema_version=MANIFEST_SCHEMA_VERSION,
+        adapter_version=int(adapter_version),
+        adapter_digest=digest,
+        base_model_digest=str(base_model_digest),
+        config_fingerprint=str(config_fingerprint),
+        lora_rank=int(lora_rank),
+        lora_alpha=float(lora_alpha),
+        unmerged=True,
+        targets=validated_targets,
+        tensor_shapes=tensor_shapes,
+        tensor_digests=tensor_digests,
+        global_step=int(global_step),
+    )
+    manifest.save(out_root / "adapter_manifest.json")
+    return manifest
+
+
+__all__ = [
+    "CONTRACT",
+    "EXPERT_PROJECTIONS",
+    "MANIFEST_SCHEMA_VERSION",
+    "AdapterManifest",
+    "FreezeAuditReport",
+    "Hy41TrainingIntegrationError",
+    "audit_frozen_base_and_engram",
+    "build_expert_layer_lora_targets",
+    "compute_base_model_digest",
+    "compute_peft_adapter_digest",
+    "export_unmerged_lora_adapter",
+    "is_lora_parameter_name",
+    "snapshot_frozen_digests",
+    "snapshot_lora_weights",
+    "validate_lora_target_names",
+    "verify_effective_lora_update",
+    "verify_frozen_weights_unchanged",
+]
