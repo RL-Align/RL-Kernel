@@ -661,6 +661,9 @@ def dsv4_q_norm_rope_kv_insert(
 def dsv4_inv_rope_fp8(
     o: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor, groups: int
 ) -> list[torch.Tensor]: ...
+def k31_attn_res_history_commit(
+    hist: torch.Tensor | None, prefix: torch.Tensor, out: torch.Tensor
+) -> None: ...
 def dsv4_ds_mla_gather(
     cache: torch.Tensor, block_size: int, slots: torch.Tensor, out: torch.Tensor
 ) -> None: ...
@@ -863,6 +866,15 @@ def dsv41_engram_gate_backward(
     clamp: float,
     bf16_out: bool,
 ) -> torch.Tensor: ...
+def k31_mm_rl_grpo_loss(
+    logp: torch.Tensor,
+    old_logp: torch.Tensor,
+    labels: torch.Tensor,
+    cu: torch.Tensor,
+    adv: torch.Tensor,
+    clip_lo: float,
+    clip_hi: float,
+) -> list[torch.Tensor]: ...
 def dsv4_router_topk(
     logits: torch.Tensor,
     bias: torch.Tensor | None,
@@ -1103,4 +1115,21 @@ def k31_lora_unpack_verify_expert_slice(
 def k31_lora_delta_diff_stats(
     train_out: torch.Tensor,
     rollout_out: torch.Tensor,
+) -> list[torch.Tensor]: ...
+def k31_cp_zigzag_index_map(
+    cu_seqlens: torch.Tensor,
+    cp_world: int,
+    cp_rank: int,
+) -> list[torch.Tensor]: ...
+def k31_cp_exact_topk_merge(
+    cand_scores: torch.Tensor,
+    cand_global_ids: torch.Tensor,
+    top_k: int,
+    valid_min_id: torch.Tensor | None = None,
+    valid_max_id: torch.Tensor | None = None,
+) -> list[torch.Tensor]: ...
+def k31_cp_kda_state_handoff(
+    chunk_decay: torch.Tensor,
+    chunk_state: torch.Tensor,
+    init_state: torch.Tensor | None = None,
 ) -> list[torch.Tensor]: ...
