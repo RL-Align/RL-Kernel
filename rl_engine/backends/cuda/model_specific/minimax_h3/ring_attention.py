@@ -63,9 +63,6 @@ def local_attention(q, k, v, chunk_rows: int = 128) -> torch.Tensor:
     return out.transpose(1, 2).contiguous()
 
 
-_peer = group_peer
-
-
 def _exchange(sends, recvs, to_rank: int, from_rank: int, group) -> None:
     """Post every send and receive of one ring step together and wait for all of them."""
     ops = [dist.P2POp(dist.isend, t, to_rank, group) for t in sends]
@@ -87,7 +84,7 @@ def ring_all_gather(blocks, shard: SeqShard, group=None, dim: int = 1) -> list[t
     held: list[list[Any]] = [[None] * cp for _ in mine]  # every slot is filled before the cat
     for i, b in enumerate(mine):
         held[i][rank] = b
-    nxt, prv = _peer(group, (rank + 1) % cp), _peer(group, (rank - 1) % cp)
+    nxt, prv = group_peer(group, (rank + 1) % cp), group_peer(group, (rank - 1) % cp)
     current = mine
     for step in range(cp - 1):
         sending, receiving = (rank - step) % cp, (rank - step - 1) % cp
@@ -143,8 +140,8 @@ class _RingAttention(torch.autograd.Function):
         else:  # the accumulators after the rows of ranks 0 .. rank-1
             dk = torch.empty(acc_shape, device=qh.device, dtype=torch.float32)
             dv = torch.empty(acc_shape, device=qh.device, dtype=torch.float32)
-            dist.recv(dk, _peer(group, rank - 1), group=group)
-            dist.recv(dv, _peer(group, rank - 1), group=group)
+            dist.recv(dk, group_peer(group, rank - 1), group=group)
+            dist.recv(dv, group_peer(group, rank - 1), group=group)
         dq = torch.empty_like(qh)
         for start in range(0, qh.shape[2], ctx.chunk_rows):
             end = min(start + ctx.chunk_rows, qh.shape[2])
@@ -157,15 +154,15 @@ class _RingAttention(torch.autograd.Function):
             del qt, p, dqt
         lo = shard.lo
         if rank < cp - 1:
-            dist.send(dk, _peer(group, rank + 1), group=group)
-            dist.send(dv, _peer(group, rank + 1), group=group)
+            dist.send(dk, group_peer(group, rank + 1), group=group)
+            dist.send(dv, group_peer(group, rank + 1), group=group)
             own = [
                 torch.empty((batch, heads, sizes[rank], dim), device=qh.device, dtype=qh.dtype)
                 for _ in range(2)
             ]
             if sizes[rank]:
-                dist.recv(own[0], _peer(group, cp - 1), group=group)
-                dist.recv(own[1], _peer(group, cp - 1), group=group)
+                dist.recv(own[0], group_peer(group, cp - 1), group=group)
+                dist.recv(own[1], group_peer(group, cp - 1), group=group)
             dk_own, dv_own = own
         else:  # the chain is complete: scale and round once, then hand every rank its rows
             dk.mul_(_SCALE)
@@ -176,7 +173,7 @@ class _RingAttention(torch.autograd.Function):
                     for t in (dk_b, dv_b):
                         dist.send(
                             t[:, :, start : start + sizes[peer]].contiguous(),
-                            _peer(group, peer),
+                            group_peer(group, peer),
                             group=group,
                         )
             dk_own = dk_b[:, :, lo : lo + sizes[rank]].contiguous()
