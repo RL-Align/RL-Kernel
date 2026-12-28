@@ -26,6 +26,9 @@ BACKWARD_KERNEL_ID = "torch.argsort[stable]+rl_engine._C.h3_rmsnorm_backward"
 # LoRA): only the row-local ``dx``, from the kernel the full backward launches for it.
 DX_BACKWARD_IMPL = "row_local_dx"
 DX_BACKWARD_KERNEL_ID = "rl_engine._C.h3_rmsnorm_backward_dx"
+# what the full backward records: the row, its kernel and its reduction (h3_qk_rmsnorm_d128 runs
+# the same node under its own name)
+BACKWARD_RECORD = ("h3_rmsnorm", BACKWARD_KERNEL_ID, BACKWARD_IMPL)
 
 
 def h3_rmsnorm_available() -> bool:
@@ -36,27 +39,29 @@ def h3_rmsnorm_available() -> bool:
 
 class _H3RMSNormCuda(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, shift, scale, index, eps):
+    def forward(ctx, x, weight, shift, scale, index, eps, record=BACKWARD_RECORD):
         hidden = x.shape[-1]
         x2 = x.contiguous().view(-1, hidden)
         y, rstd = _C.h3_rmsnorm_forward(x2, weight.contiguous(), float(eps), shift, scale, index)
         ctx.save_for_backward(x2, weight, rstd, shift, scale, index)
         ctx.x_shape = x.shape
         ctx.modulated = index is not None
+        ctx.record = record
         return y.view(x.shape)
 
     @staticmethod
     def backward(ctx, grad):
         x2, weight, rstd, shift, scale, index = ctx.saved_tensors
         g2 = grad.contiguous().view_as(x2)
+        row, kernel_id, impl = ctx.record
         if not any(ctx.needs_input_grad[1:4]):
             # nothing asks for dweight, d_shift or d_scale: skip their tiles and reductions
             # (dx is the same launch of the same kernel as below, so the same bytes)
             dx = _C.h3_rmsnorm_backward_dx(g2, x2, weight.contiguous(), rstd, shift, scale, index)
             record_backward(
-                "h3_rmsnorm", kernel_id=DX_BACKWARD_KERNEL_ID, impl=DX_BACKWARD_IMPL, family="cuda"
+                row, kernel_id=DX_BACKWARD_KERNEL_ID, impl=DX_BACKWARD_IMPL, family="cuda"
             )
-            return dx.view(ctx.x_shape), None, None, None, None, None
+            return dx.view(ctx.x_shape), None, None, None, None, None, None
         if not ctx.modulated:
             dx, dweight = _C.h3_rmsnorm_backward(g2, x2, weight.contiguous(), rstd)
             d_shift = d_scale = None
@@ -67,10 +72,8 @@ class _H3RMSNormCuda(torch.autograd.Function):
                 g2, x2, weight.contiguous(), rstd, shift, scale, index, *tiles
             )
             d_shift, d_scale = d_shift.to(shift.dtype), d_scale.to(scale.dtype)
-        record_backward(
-            "h3_rmsnorm", kernel_id=BACKWARD_KERNEL_ID, impl=BACKWARD_IMPL, family="cuda"
-        )
-        return dx.view(ctx.x_shape), dweight, d_shift, d_scale, None, None
+        record_backward(row, kernel_id=kernel_id, impl=impl, family="cuda")
+        return dx.view(ctx.x_shape), dweight, d_shift, d_scale, None, None, None
 
 
 class H3RMSNormCudaOp:
