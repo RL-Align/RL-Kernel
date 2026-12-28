@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from torch import Tensor
 
 from rl_engine.backends.cuda.gemm.fp32_linear import fp32_linear
-from rl_engine.ops.reduction.prefix_mean import prefix_mean
+from rl_engine.ops.reduction.prefix import prefix_mean
 
 
 def value_head(prefix_out: Tensor, prefix_mask: Tensor, weights: Mapping[str, Tensor]) -> Tensor:

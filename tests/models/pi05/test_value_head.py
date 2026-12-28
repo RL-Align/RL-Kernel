@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from rl_engine.models.pi05.checkpoint_identity import make_value_head
 from rl_engine.models.pi05.value_head import value_head
-from rl_engine.ops.reduction.prefix_mean import prefix_mean
+from rl_engine.ops.reduction.prefix import prefix_mean
 from rl_engine.validation.common.batch_invariance import bits_equal
 from tests.ops.gemm.test_fp32_linear import set_precision  # noqa: F401
 from tests.ops.gemm.test_fp32_linear import all_bits_equal, errors, needs_gpu, reject_all, run
@@ -40,13 +40,6 @@ def make_prefix(samples, text_lengths=(45, 1, 88, 200), seed=0):
     return (2 * mean + noise).bfloat16(), mask
 
 
-def reference_mean(prefix_out, mask, count=None):
-    """FP64 with the BF16 roundings of RLinf, of which a given ``count`` skips its own."""
-    total = (prefix_out.double() * mask[..., None]).sum(1).bfloat16().double()
-    count = mask.sum(1, keepdim=True).bfloat16() if count is None else count
-    return (total / count).bfloat16()
-
-
 def mlp(x, *weights):
     for weight, bias in zip(weights[:6:2], weights[1:6:2]):
         x = F.linear(x, weight, bias).relu()
@@ -57,7 +50,15 @@ def test_reference(weights):
     """The mean bit for bit, the values and all weight gradients under the WS1 FP32 limits."""
     prefix_out, mask = make_prefix(16)
     prefix_out = prefix_out / 2  # The values then have an RMS near 1.
-    mean = reference_mean(prefix_out, mask)
+    # A sum just below 558, the midpoint of two BF16 numbers. FP32 gives 558, which rounds to 560.
+    prefix_out[0] = 1
+    prefix_out[0, 809] = 5
+    prefix_out[0, 810:813] = torch.tensor([-6, 3, -3], device="cuda")[:, None] * 2**-18
+    total = (prefix_out.double() * mask[..., None]).sum(1)
+    spacing = 2 ** (total.abs().log2().floor() - 7)
+    total = (total / spacing).round() * spacing
+    count = mask.sum(1, keepdim=True)
+    mean = (total / count.bfloat16()).bfloat16()
     assert bits_equal(prefix_mean(prefix_out, mask), mean)
 
     g = torch.randn(16, generator=torch.Generator("cuda").manual_seed(0), device="cuda")
@@ -68,8 +69,8 @@ def test_reference(weights):
     largest = errors(actual, expected)
     print("value_head", *(f"{e:.4f}" for e in largest))
     assert all(e <= 1 for e in largest)
-    for count in (mask.shape[1], mask.sum(1, keepdim=True)):
-        wrong = reference_mean(prefix_out, mask, count)
+    for divisor in (mask.shape[1], count):
+        wrong = (total / divisor).bfloat16()
         wrong = [t.float() for t in run(lambda *w: mlp(wrong.double(), *w), exact)]
         assert reject_all(wrong, expected)
 
@@ -114,9 +115,9 @@ def test_rlinf(weights, set_precision):  # noqa: F811
         pytest.skip("RLINF is not set")
     root = Path(os.environ["RLINF"], "rlinf/models/embodiment")
     sampler = runpy.run_path(str(root / "openpi/sampling/rl_sampler.py"))
-    head = runpy.run_path(str(root / "modules/value_head.py"))["ValueHead"](
-        2048, (1024, 512, 256), activation="relu", bias_last=True
-    )
+    make_head = runpy.run_path(str(root / "modules/value_head.py"))["ValueHead"]
+    with torch.device("cuda"):
+        head = make_head(2048, (1024, 512, 256), activation="relu", bias_last=True)
     native = {name.removeprefix("value_head."): x for name, x in weights.items()}
     head.load_state_dict(native, assign=True)
     set_precision("highest")
