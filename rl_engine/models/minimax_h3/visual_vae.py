@@ -238,20 +238,6 @@ class VisualVAELayout:
         clips = -(-num_frames // self.clip_length)
         return clips * self.tokens_chunk_size - self.token_drop
 
-    def is_release_frame_count(self, num_frames: int) -> bool:
-        """``True`` for 1 or ``clip_length * n + (tokens_chunk_size * ... )`` counts.
-
-        These are the counts whose encode needs no trailing pad frames, i.e. the counts the
-        released pipeline accepts (``17 * n + 5`` for the release layout).
-        """
-
-        if num_frames == 1:
-            return True
-        if num_frames < 2:
-            return False
-        latents = self.latent_frames(num_frames)
-        return self.pixel_frames(latents) == num_frames if self.decodable(latents) else False
-
     def decode_chunks(self, num_latent_frames: int) -> int:
         tokens = num_latent_frames + self.token_drop
         pad = (-tokens) % self.tokens_chunk_size

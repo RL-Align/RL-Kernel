@@ -32,7 +32,7 @@ import json
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from rl_engine.models.minimax_h3 import fingerprint as fp
 from rl_engine.models.minimax_h3.fingerprint import _sha
@@ -393,11 +393,3 @@ def drift_report(
         "final_latent_equal": lhs["final_latent_sha256"] == rhs["final_latent_sha256"],
         "entries": entries,
     }
-
-
-def sigmas_of(artifact: Mapping[str, Any], modality: str) -> list[float]:
-    return [f32_from_hex(text) for text in artifact["sigma_grids"][modality]]
-
-
-def modalities_of(artifact: Mapping[str, Any]) -> Iterable[str]:
-    return tuple(artifact["modalities"])

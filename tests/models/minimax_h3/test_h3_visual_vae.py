@@ -56,7 +56,6 @@ def test_frame_map_17n_plus_5(n: int) -> None:
     assert layout.latent_frames(17 * n + 5) == 5 * n + 2
     if n >= 1:
         assert layout.pixel_frames(5 * n + 2) == 17 * n + 5
-        assert layout.is_release_frame_count(17 * n + 5)
 
 
 def test_frame_map_edges() -> None:
@@ -64,7 +63,8 @@ def test_frame_map_edges() -> None:
     assert layout.latent_frames(1) == 1  # a keyframe bypasses temporal chunking
     assert layout.latent_frames(17) == 2  # one clip, padded nowhere, 3 latents dropped
     assert layout.latent_frames(18) == 7  # a second clip is padded by frame repetition
-    assert [f for f in range(1, 80) if layout.is_release_frame_count(f)] == [1, 22, 39, 56, 73]
+    exact = [f for f in range(18, 80) if layout.pixel_frames(layout.latent_frames(f)) == f]
+    assert exact == [22, 39, 56, 73]  # decode returns the input frame count
     assert not layout.decodable(1) and not layout.decodable(2)
     with pytest.raises(ValueError):
         layout.latent_frames(0)

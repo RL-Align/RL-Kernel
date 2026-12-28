@@ -98,19 +98,10 @@ def test_audio_latent_num_frames_matches_diffusers():
         assert av.audio_latent_num_frames(frames) == audio_latent_num_frames(frames)
 
 
-def test_latent_frames_for_samples_and_bad_lengths():
-    assert [av.latent_frames_for_samples(n) for n in (1, 800, 801, 161_600)] == [1, 1, 2, 202]
+def test_audio_latent_num_frames_rejects_bad_lengths():
     for bad in (0, -1):
         with pytest.raises(ValueError):
-            av.latent_frames_for_samples(bad)
-        with pytest.raises(ValueError):
             av.audio_latent_num_frames(bad)
-
-
-def test_rows_are_channel_major():
-    channel, t = av.row_channel_and_time(3)
-    assert channel.tolist() == [0, 0, 0, 1, 1, 1]
-    assert t.tolist() == [0, 1, 2, 0, 1, 2]
 
 
 def test_pack_unpack_roundtrip(tiny_stats):

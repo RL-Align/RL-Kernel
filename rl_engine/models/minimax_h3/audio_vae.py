@@ -73,22 +73,6 @@ def audio_latent_num_frames(num_frames: int, fps: float = VIDEO_FPS) -> int:
     return int(round(num_frames / fps * LATENTS_PER_SECOND))
 
 
-def latent_frames_for_samples(num_samples: int) -> int:
-    """Latents the encoder emits for ``num_samples`` (right-padded to the 800-sample hop)."""
-
-    if num_samples <= 0:
-        raise ValueError(f"num_samples must be positive, got {num_samples}")
-    return math.ceil(num_samples / HOP_LENGTH)
-
-
-def row_channel_and_time(num_latents: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-row ``(stereo channel, latent index)`` of the channel-major ``2 * T`` audio rows."""
-
-    t = torch.arange(num_latents, dtype=torch.int64)
-    channel = torch.arange(STEREO_CHANNELS, dtype=torch.int64).repeat_interleave(num_latents)
-    return channel, t.repeat(STEREO_CHANNELS)
-
-
 def pack_audio_rows(
     latents: torch.Tensor, latents_mean: torch.Tensor, latents_std: torch.Tensor
 ) -> torch.Tensor:
