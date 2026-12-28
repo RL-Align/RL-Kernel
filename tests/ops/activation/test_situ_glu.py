@@ -183,5 +183,25 @@ def test_misaligned_storage_bitwise(impl, dtype):
     wg = w.detach().clone().requires_grad_(True)
     out = situ_glu(xs, beta=BETA, linear_beta=25.0, routing_weights=wg, impl=impl)
     out.backward(shifted(dout))
-    for a, b in zip((out.detach(), xs.grad, wg.grad), ref):
+    for a, b in zip((out.detach(), xs.grad, wg.grad), ref, strict=True):
         assert torch.equal(a, b)
+
+
+def test_routing_weight_dtype():
+    x = torch.zeros(2, 8, device="cuda")
+    w = torch.zeros(2, dtype=torch.bfloat16, device=x.device)
+    with pytest.raises(ValueError, match="routing_weights must be FP32"):
+        situ_glu(x, beta=BETA, linear_beta=None, routing_weights=w)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+def test_triton_uses_input_device():
+    with torch.cuda.device(0):
+        x = torch.randn(4, 128, device="cuda:1", requires_grad=True)
+        out = situ_glu(x, beta=BETA, linear_beta=None, impl="triton")
+        out.sum().backward()
+        assert torch.cuda.current_device() == 0
+        ref = situ_glu_reference(x, BETA, None)
+        torch.testing.assert_close(out, ref.float(), atol=1e-6, rtol=1e-5)
+        expected = torch.autograd.grad(ref.sum(), x)[0]
+        torch.testing.assert_close(x.grad, expected, atol=1e-6, rtol=1e-5)
