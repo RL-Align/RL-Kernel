@@ -5,6 +5,8 @@
 #include <cuda_bf16.h>
 #include <variant>
 #include <limits>
+#include <limits>
+#include <variant>
 
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);

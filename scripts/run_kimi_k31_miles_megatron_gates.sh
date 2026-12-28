@@ -13,6 +13,8 @@
 # score_centering, the K3.1 recipe's loss: native, passthrough, strict x2 on 4 and 13 layers;
 # one 4-layer strict arm under each previous contract, ARITH=v1 and ARITH=v2),
 # then the gated-norm latency bench, then prints the comparisons. Arms differ only by RL_KERNEL_KIMI_K31_* variables.
+# Sizes: EXPERTS4 (64), EXPERTS13 (32) and SEQLENS13 (3072,1024 packed tokens). A 13-layer arm peaks near
+# 155 GiB at the defaults; on an 80 GB GPU set smaller 13-layer sizes (the H100 handoff does).
 set -u
 RLK=$(pwd)
 : "${MILES_SRC:?set MILES_SRC to the Miles checkout}"
@@ -58,7 +60,7 @@ run l4-strict-v1 "${S[@]}" RL_KERNEL_KIMI_K31_ARITH=v1 RL_KERNEL_KIMI_K31_READBA
 # ARITH v2 (gated-norm dweight by the row fold): same forward as v3, different norm weight grad
 run l4-strict-v2 "${S[@]}" RL_KERNEL_KIMI_K31_ARITH=v2 RL_KERNEL_KIMI_K31_READBACK_DIR="$OUT/l4-strict-v2/rb" \
   "${F4[@]}" --out "$OUT/l4-strict-v2"
-F13=(python3 -m $M --layers 13 --experts "${EXPERTS13:-32}")
+F13=(python3 -m $M --layers 13 --experts "${EXPERTS13:-32}" --seqlens "${SEQLENS13:-3072,1024}")
 run l13-native "${F13[@]}" --out "$OUT/l13-native"
 for arm in strict-a strict-b; do
   run l13-$arm "${S[@]}" RL_KERNEL_KIMI_K31_READBACK_DIR="$OUT/l13-$arm/rb" "${F13[@]}" --out "$OUT/l13-$arm"
@@ -67,7 +69,8 @@ done
 # --loss score_centering (the K3.1 W4A16 recipes' loss)
 for L in 4 13; do
   E=$([ $L = 4 ] && echo "${EXPERTS4:-64}" || echo "${EXPERTS13:-32}")
-  FS=(python3 -m $M --layers $L --experts "$E" --loss score_centering)
+  Q=$([ $L = 4 ] && echo "3072,1024" || echo "${SEQLENS13:-3072,1024}")
+  FS=(python3 -m $M --layers $L --experts "$E" --seqlens "$Q" --loss score_centering)
   run sc-l$L-native "${FS[@]}" --out "$OUT/sc-l$L-native"
   [ $L = 4 ] && run sc-l4-pass RL_KERNEL_KIMI_K31_TRAIN_MODE=passthrough \
     RL_KERNEL_KIMI_K31_READBACK_DIR="$OUT/sc-l4-pass/rb" "${FS[@]}" --out "$OUT/sc-l4-pass"
