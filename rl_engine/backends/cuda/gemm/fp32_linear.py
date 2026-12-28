@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor
-from torch.autograd.function import once_differentiable
 
 from rl_engine.backends.shared.triton.gemm import det_gemm as shared
 from rl_engine.ops.autograd.backward_runtime import record_backward
@@ -60,8 +59,11 @@ class _FP32Linear(torch.autograd.Function):
         return y if bias is None else y.add_(bias)
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, dy):
+        # Autograd turns gradients on here only for ``create_graph=True``. The products below have
+        # no derivative, and ``once_differentiable`` is silent when dy needs no gradient.
+        if torch.is_grad_enabled():
+            raise RuntimeError("fp32_linear: create_graph=True is not supported")
         x, weight = ctx.saved_tensors
         need_dx, need_dw, need_db = ctx.needs_input_grad
         dx = _gemm(dy, weight) if need_dx else None
@@ -95,7 +97,7 @@ def _validate(x: Tensor, weight: Tensor, bias: Tensor | None) -> None:
 
 def fp32_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
     """``x[..., K] @ weight[N, K].T + bias[N]`` in FP32 on CUDA, differentiable once in
-    reverse mode.
+    reverse mode. A backward with ``create_graph=True`` raises.
 
     The bits of an output row and of its input gradient depend on that row, the weight and the
     bias alone. Weight and bias gradients add the rows of the call in their order, so another

@@ -289,14 +289,18 @@ def test_lazy_negation(negated):
 
 
 def test_autograd_modes():
-    """A backward is recorded; second derivatives and forward mode raise."""
+    """A backward is recorded; ``create_graph=True`` and forward mode raise."""
     x, weight, bias, _ = make_inputs((3,), 32, 33)
-    x.requires_grad_()
+    leaves = [t.requires_grad_() for t in (x, weight, bias)]
     reset_backward_runtime()
-    dx = torch.autograd.grad(fp32_linear(x, weight, bias).square().sum(), x, create_graph=True)[0]
+    torch.autograd.grad(fp32_linear(*leaves).sum(), leaves)
     assert snapshot_backward_runtime()["fp32_linear"]["kernel_id"].endswith("_det_gemm_fp32_kernel")
-    with pytest.raises(RuntimeError, match="once_differentiable"):
-        dx.sum().backward()
+    # The output gradient of the first loss is a constant, that of the second one is not.
+    for loss in (torch.sum, lambda y: y.square().sum()):
+        for i in range(3):
+            only = [t.detach().requires_grad_(i == j) for j, t in enumerate(leaves)]
+            with pytest.raises(RuntimeError, match="create_graph=True is not supported"):
+                torch.autograd.grad(loss(fp32_linear(*only)), only[i], create_graph=True)
     with forward_ad.dual_level(), pytest.raises(RuntimeError, match="jvp"):
         fp32_linear(forward_ad.make_dual(x.detach(), torch.ones_like(x)), weight, bias)
 
