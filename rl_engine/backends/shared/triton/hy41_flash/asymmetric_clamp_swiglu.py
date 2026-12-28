@@ -38,6 +38,7 @@ KERNEL_BWD_ID = (
 )
 
 _BLOCK_SIZE = 1024
+_PACKED_BLOCK_SIZE = 512
 _NUM_WARPS = 4
 
 if _TRITON_AVAILABLE:
@@ -250,14 +251,14 @@ def asymmetric_clamp_swiglu_packed_fwd_triton(gate_up: Tensor, limit: float) -> 
     rows = packed_c.numel() // (2 * half_width)
     if rows == 0:
         return out
-    grid = (rows, triton.cdiv(half_width, _BLOCK_SIZE))
+    grid = (rows, triton.cdiv(half_width, _PACKED_BLOCK_SIZE))
     _asymmetric_clamp_swiglu_packed_fwd_kernel[grid](
         packed_c.view(rows, 2 * half_width),
         out.view(rows, half_width),
         rows,
         half_width,
         float(limit),
-        BLOCK=_BLOCK_SIZE,
+        BLOCK=_PACKED_BLOCK_SIZE,
         num_warps=_NUM_WARPS,
         enable_fp_fusion=False,
     )
@@ -276,7 +277,7 @@ def asymmetric_clamp_swiglu_packed_bwd_triton(
     rows = packed_c.numel() // (2 * half_width)
     if rows == 0:
         return dpacked
-    grid = (rows, triton.cdiv(half_width, _BLOCK_SIZE))
+    grid = (rows, triton.cdiv(half_width, _PACKED_BLOCK_SIZE))
     _asymmetric_clamp_swiglu_packed_bwd_kernel[grid](
         dout_c.view(rows, half_width),
         packed_c.view(rows, 2 * half_width),
@@ -284,7 +285,7 @@ def asymmetric_clamp_swiglu_packed_bwd_triton(
         rows,
         half_width,
         float(limit),
-        BLOCK=_BLOCK_SIZE,
+        BLOCK=_PACKED_BLOCK_SIZE,
         num_warps=_NUM_WARPS,
         enable_fp_fusion=False,
     )
