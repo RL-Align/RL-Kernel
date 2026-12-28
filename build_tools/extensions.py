@@ -495,7 +495,7 @@ def _ascend_extensions():
     return [Extension(name="rl_engine._C_npu", sources=sources, language="asc")]
 
 
-def _compile_ascend_objects(commands: list[tuple[str, list[str]]]) -> None:
+def _compile_ascend_objects(commands: list[tuple[str, list[str]]], *, cache=None) -> None:
     """Compile independent objects, leaving the link order to the caller."""
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
@@ -503,13 +503,26 @@ def _compile_ascend_objects(commands: list[tuple[str, list[str]]]) -> None:
     if not raw.isdecimal() or int(raw) < 1:
         raise ValueError(f"MAX_JOBS must be a positive integer, got {raw!r}")
     total = len(commands)
+    if cache is not None:
+        commands = [(src, cmd) for src, cmd in commands if not cache.reusable(src, cmd)]
+        print(
+            f"[Ascend] Cache hits={total - len(commands)}/{total}, "
+            f"recompile={len(commands)} ({cache.directory})",
+            flush=True,
+        )
+        total = len(commands)
+    if not total:
+        return
     jobs = min(int(raw), total)
     print(f"[Ascend] Compiling {total} sources (jobs={jobs})", flush=True)
 
     def compile_one(src, cmd):
         start = time.monotonic()
         try:
-            subprocess.check_call(cmd)
+            if cache is None:
+                subprocess.check_call(cmd)
+            else:
+                cache.compile(src, cmd)
         except (OSError, subprocess.CalledProcessError) as exc:
             raise CompileError(f"bisheng failed for {src}: {exc}") from exc
         return time.monotonic() - start
@@ -532,7 +545,7 @@ def _compile_ascend_objects(commands: list[tuple[str, list[str]]]) -> None:
                 print(f"[Ascend] [{completed}/{total}] {src} ({elapsed:.1f}s)", flush=True)
 
 
-def _bisheng_compile_cmd(ext, ext_fullpath):
+def _bisheng_compile_cmd(ext, ext_fullpath, *, cache_dir=None, force=False):
     """Compile mixed sources if needed and return the final bisheng command."""
     import torch
     import torch.utils.cpp_extension as cpp_extension
@@ -570,12 +583,29 @@ def _bisheng_compile_cmd(ext, ext_fullpath):
         # in a second step.
         import tempfile
 
-        build_temp = tempfile.mkdtemp(prefix="rl_kernel_ascend_")
+        cache = None
+        if cache_dir is None:
+            build_temp = tempfile.mkdtemp(prefix="rl_kernel_ascend_")
+        else:
+            from build_tools.ascend_cache import ObjectCache
+
+            context = [
+                soc,
+                str(Path(ascend_home).resolve()),
+                getattr(torch, "__version__", ""),
+                getattr(torch_npu, "__version__", ""),
+                sysconfig.get_config_var("SOABI"),
+            ]
+            cache = ObjectCache(cache_dir, force=force, context=context, includes=include_dirs)
         objects = []
         commands = []
         for index, src in enumerate(ext.sources):
             src = str(src)
-            obj = os.path.join(build_temp, f"{index}_{Path(src).name}.o")
+            obj = (
+                cache.object_path(src)
+                if cache is not None
+                else os.path.join(build_temp, f"{index}_{Path(src).name}.o")
+            )
             src_cmd = [
                 "bisheng",
                 "-std=c++17",
@@ -591,7 +621,7 @@ def _bisheng_compile_cmd(ext, ext_fullpath):
             src_cmd += [src, "-o", obj]
             commands.append((src, src_cmd))
             objects.append(obj)
-        _compile_ascend_objects(commands)
+        _compile_ascend_objects(commands, cache=cache)
         print(f"[Ascend] Linking {ext.name}", flush=True)
         cmd = [
             "bisheng",
@@ -644,6 +674,11 @@ def get_cmdclass():
     class AscendBuildExtension(BuildExtension):
         """torch BuildExtension + bisheng path for language="asc" extensions."""
 
+        def finalize_options(self):
+            # PyTorch can set force=True internally when Ninja is available.
+            self._ascend_force = bool(self.force)
+            super().finalize_options()
+
         def build_extension(self, ext):
             if getattr(ext, "language", None) != "asc":
                 super().build_extension(ext)
@@ -652,7 +687,14 @@ def get_cmdclass():
             os.makedirs(os.path.dirname(ext_fullpath), exist_ok=True)
             try:
                 start = time.monotonic()
-                self.spawn(_bisheng_compile_cmd(ext, ext_fullpath))
+                from build_tools.ascend_cache import build_lock
+
+                cache_dir = Path(self.build_temp).resolve() / "ascend" / ext.name
+                with build_lock(cache_dir):
+                    cmd = _bisheng_compile_cmd(
+                        ext, ext_fullpath, cache_dir=cache_dir, force=self._ascend_force
+                    )
+                    self.spawn(cmd)
                 elapsed = time.monotonic() - start
                 print(f"[Ascend] Built {ext.name} in {elapsed:.1f}s", flush=True)
             except Exception as e:
