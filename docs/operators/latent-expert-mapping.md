@@ -133,6 +133,11 @@ The key values, order and number of active rows may change. The graph sorts
 active rows first, zeros padded contributions, and checks duplicate active keys
 on-device. For a session, the check runs across all chunks in backward.
 
+On CUDA, `CanonicalRowOrder.from_keys(keys, fixed_size=True)` uses
+`torch._assert_async` to reject duplicate active keys. The device-side
+assertion may surface at a later kernel launch or synchronization point.
+Check each parameter's active `logical_keys` for duplicates within and across chunks.
+
 ## Accuracy
 
 Reference implementations live in `rl_engine.reference.moe.latent_expert_mapping`:

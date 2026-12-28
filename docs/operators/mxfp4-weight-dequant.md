@@ -108,7 +108,7 @@ byte offsets use 64-bit indexing (`> INT32_MAX`).
 | `delta` | `[M, N]` | `float32` or `bfloat16` | Optional unmerged LoRA delta promoted to FP32 before scaling and addition |
 | `lora_scale`, `out_scale` | Scalar `float` | `float` | Must be finite FP32 scalars |
 | `out_scale_vec` | `[M]` or `ValidatedFiniteScale` | `float32` | Optional per-row routing scale; validated finite in eager mode. During active CUDA Graph capture with `allow_dynamic_routing_in_graph=True` and `requant=False`, requires a raw tensor and `out_nonfinite_flag` |
-| `out_nonfinite_flag` | `[1]` | `uint8` or `int32` | Optional sticky device fault flag (requires `out_scale_vec`; mandatory when `allow_dynamic_routing_in_graph=True`) |
+| `out_nonfinite_flag` | `[1]` | `uint8` or `int32` | Optional sticky device fault flag (requires `out_scale_vec`, mandatory when `allow_dynamic_routing_in_graph=True`). Zero the flag once before each check window. The kernel only sets it and never clears it. |
 | `requant` | `bool` | `bool` | `False` returns `bfloat16`; `True` returns an `MXTensor` (`e4m3`, block 32) and rejects non-finite outputs |
 
 ## Dispatch Behavior
