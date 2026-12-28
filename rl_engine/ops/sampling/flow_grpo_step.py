@@ -46,7 +46,7 @@ def flow_ode_step(velocity: Tensor, sample: Tensor, sigma: Tensor, sigma_next: T
     """The next latent in FP32 without noise. All samples share the two scalar sigmas.
 
     A scalar on the device of the BF16 ``velocity`` does not promote it, so ``dt`` and its product
-    round to BF16. A scalar on the CPU would stay in FP32.
+    round to BF16. With a CUDA ``velocity``, a scalar on the CPU would stay in FP32.
     """
     dt = (sigma_next - sigma).to(sample.device)
     return sample + dt * velocity
