@@ -155,6 +155,16 @@ def test_hand_worked_dilated_taps_and_history():
     torch.testing.assert_close(state[0], x[-9:], rtol=0, atol=0)
 
 
+def test_bf16_conv_combines_overlapping_tap_gradients_before_rounding():
+    x = torch.zeros(3, 1, 1, dtype=torch.bfloat16, requires_grad=True)
+    weight = x.new_tensor([[[-256, 1, 256]]])
+    out, _ = dilated_conv(x, weight, (3,), dilation=1)
+    # SiLU'(0) = 1/2. With upstream 2, dx[0] is 256 + 1 - 256.
+    # Rounding 257 to BF16 before cancellation loses the entire gradient.
+    (dx,) = torch.autograd.grad(out, x, torch.full_like(out, 2))
+    assert torch.equal(dx.flatten(), x.new_tensor([1, 257, 256]))
+
+
 def test_convolution_against_independent_grouped_conv_and_gradients():
     torch.manual_seed(11)
     x = torch.randn(12, 2, 3, dtype=torch.float64, requires_grad=True)

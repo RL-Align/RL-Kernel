@@ -574,7 +574,39 @@ allocation, offset transfer, projection, gate and convolution. They are not
 additive. The workload uses a synthetic resident table and excludes hashing.
 For before/after comparison run the identical measurement modules on both source
 trees with the same device and software, then pass the old JSON via `--compare`.
+Keep the previous report in a separate file. The runner rejects output paths
+that refer to the baseline, including hard links and symbolic links.
 The comparison checks recorded tensor digests before evaluating accuracy status.
+
+### CPU gradient diagnostics
+
+The CPU smoke fixture uses seed 92311, eight tokens and width 16. On arm64
+with PyTorch 2.16.0, the eager BF16 gate exceeded the gradient threshold at
+six key, seven hidden, one norm-key and one norm-query elements. At token 1,
+stream 1 (zero-based), the scaled dot was -0.0170303 in FP32, -0.0185993
+after rounding the normalized inputs, and -0.0214844 after BF16 products
+and reduction. This changes the signed square root's local slope from 3.83
+to 3.41. The norm parameters accumulate the same row's error over tokens.
+Keeping backward math in FP32 alone still left all four rows outside tolerance.
+Replacing only that one scaled dot with the BF16-rounded FP32 value removed
+all 15 violations. The eager gate retains its documented BF16 boundaries.
+
+The eager convolution now widens history once before slicing taps. This lets
+autograd sum overlapping tap gradients in FP32. Casting each slice separately
+could lose the unit term in `256 + 1 - 256`. On this fixture the two failing
+value projection weight gradients at [8, 543] and [13, 1268] moved from
+-0.597656 and -1.179688 to -0.636719 and -1.304688. The FP32 references were
+-0.718195 and -1.312885. Forward values and returned history were unchanged.
+Across 128 seeds (92311 through 92438), the number of out-of-tolerance
+value weight elements fell from 300 to 202. Of the 128 fixtures, 49 still
+had violations, including 11 that previously passed. Improved tap accumulation
+cannot eliminate rounding elsewhere in the eager pipeline. All recorded
+forward digests matched. CPU gradient digests can change across this revision.
+
+Run `test_wide_gradient_boundaries_on_cpu` in `test_qwen4_ple_accuracy.py` to
+exercise the wide branch with eager CPU operations and the same upstream
+gradients. It checks all 14 gate and pipeline gradient tensors against the
+existing contract. CUDA kernel reductions and graph replay require GPU tests.
 
 ### Default CUDA arithmetic
 
@@ -594,6 +626,14 @@ The pipeline check uses the public default with actual internal precision.
 Use `--compare-tree` (formerly `--wide`) to require both profiles to pass with
 identical upstream gradients. The native and shared-projection traces always
 describe the legacy tree. Compare digests only between matching profiles.
+
+On CUDA, `default_vs_eager` compares the public FP32 pipeline's BF16 residual
+and history with native BF16 PyTorch, even when both profiles run. CPU smoke
+mode uses the eager pipeline on both sides. To isolate the effect of rounding
+the branch sum, `residual_rounding` holds the eager hidden, masked gate and
+convolution values fixed and repeats both additions in FP32 before one BF16
+cast. Both diagnostics report the number of differing BF16 elements in `bits`
+and the maximum absolute error. Neither changes the accuracy thresholds.
 
 The profiler also tests a fixed-weight inference snapshot with concatenated
 key/value projection columns. It reuses the BF16 tree, checks both projection
@@ -689,6 +729,12 @@ flags. The checked eager API still raises synchronously. This inference plan
 covers local placement only. Distributed routing and runtime registration remain
 outside the operator.
 
+The graph regression `test_graph_replay_matches_full_prefill_across_tiles`
+compares a full training forward with repeated graph replays at chunk sizes
+1, 15, 16 and 17. Each replay updates hidden rows, IDs and mask in place and
+feeds the previous history back into the graph. It checks every output and
+the final nine history rows byte for byte. This test postdates the PCIe run below.
+
 ### Review validation on H100 PCIe
 
 With PyTorch 2.8.0+cu129, Triton 3.4.0 and the pinned QW4-10 overlay,
@@ -700,6 +746,31 @@ replay across three local placements. Runtime fold lengths and request counts
 avoid compiling a new reduction for each packed shape. Repeat the byte checks
 on each target architecture before deployment.
 
+The subsequent cache reuse regression also tracks `_silu_backward`. Its
+element count is a runtime argument. The test changes packed token counts
+across a 256-element block boundary and checks the cache size of each of
+the four backward kernels. The PCIe results above predate this addition.
+
 The early A40 and NVL BF16 tree timings describe the historical implementation.
 Compare optimized FP32 against baseline FP32 within the same GPU and workload.
 The SXM timings are historical measurements, not PCIe replay benchmarks.
+
+### SiLU cache reuse validation on H100 80GB HBM3
+
+On top of `9f669957`, the revised cache test reproduced the original failure
+on the unchanged kernel. Moving from two to three tokens grew the SiLU cache
+from one to two entries. With runtime `SIZE` and specialization disabled for
+that argument, all four caches stayed at their warmed sizes across token counts
+2, 3, 5, 7, 16 and 1.
+
+Using PyTorch 2.8.0+cu129 and Triton 3.4.0, the standard runner with
+`QW4_10_HANDOFF=1` passed 182 tests, including the graph replay checks.
+Compute Sanitizer 2026.1.1 reported zero errors over a 137-test subset.
+All 111 digests from the three accuracy fixtures matched both the original
+kernel revision on the same GPU and a repeat of the patched run.
+
+For seeds 92311 through 92438, calling `qualify("cuda", 8, 16, seed)` under
+`controlled("cuda")` passed all 28 checks per seed at the existing thresholds,
+including all five gradients discussed in the CPU diagnostics. This sweep
+covers the default CUDA profile. The eager BF16 gate still shows the CPU
+rounding differences documented above.

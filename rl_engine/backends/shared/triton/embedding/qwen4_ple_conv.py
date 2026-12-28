@@ -53,8 +53,8 @@ def _forward(
         tl.store(NEW + (req * R + t) * F + j, v, j < F)
 
 
-@triton.jit
-def _silu_backward(Z, DY, DA, SIZE: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["SIZE"])
+def _silu_backward(Z, DY, DA, SIZE, BLOCK: tl.constexpr):
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     z = tl.load(Z + i, i < SIZE, 0).to(tl.float32)
     dy = tl.load(DY + i, i < SIZE, 0).to(tl.float32)

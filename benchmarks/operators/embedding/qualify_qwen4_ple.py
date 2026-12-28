@@ -145,6 +145,7 @@ def qualify(device, tokens, width, seed, compare_tree=False):
         for name, u, v in zip(names, da, db, strict=True):
             record(stage + ".d_" + name, u)
             rows.append(measure(contract, stage + ".d_" + name, u, v, True))
+        return tuple(t.detach() for t in outputs)
 
     def linear(weight, fn):
         return (fn(gather.to(weight.dtype), weight),)
@@ -192,7 +193,7 @@ def qualify(device, tokens, width, seed, compare_tree=False):
         )
 
     if compare_tree or not cuda:
-        check(
+        pipeline_out, pipeline_state = check(
             "pipeline",
             ["hidden", "key", "value", "nk", "nq", "nc", "conv", "history"],
             args,
@@ -238,7 +239,7 @@ def qualify(device, tokens, width, seed, compare_tree=False):
             lambda a, b, c: dilated_conv(a, b, lengths, state=c),
             ["out", "state"],
         )
-        check(
+        pipeline_out, pipeline_state = check(
             "wide_pipeline",
             ["hidden", "key", "value", "nk", "nq", "nc", "conv", "history"],
             args,
@@ -278,6 +279,8 @@ def qualify(device, tokens, width, seed, compare_tree=False):
     candidate = trace(gather, project, gate, conv)
     eager = trace(native_lookup(), F.linear, ple_gate_reference, dilated_conv)
     matched = trace(native_lookup(), project, ple_gate_reference, dilated_conv)
+    # Hold the eager operands fixed to isolate just the branch rounding.
+    once = x.float() + (eager["gated"].float() * mask[:, None, None] + eager["conv"].float())
     for name, tensor in candidate.items():
         record("trace." + name, tensor)
     return dict(
@@ -291,6 +294,8 @@ def qualify(device, tokens, width, seed, compare_tree=False):
         width=width,
         seed=seed,
         rows=rows,
+        default_vs_eager=diff(dict(residual=pipeline_out, state=pipeline_state), eager),
+        residual_rounding=diff(dict(residual=once.bfloat16()), eager)["residual"],
         native=diff(candidate, eager),
         shared_projection=diff(candidate, matched),
     )
@@ -310,6 +315,11 @@ def main():
     parser.add_argument("--cpu-smoke", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     options = parser.parse_args()
+    if options.compare:
+        if options.output.exists() and options.output.samefile(options.compare):
+            parser.error("--output must be different from the --compare baseline")
+        # Read before writing, including when the requested baseline is missing.
+        old = json.loads(options.compare.read_text())
     device = "cpu" if options.cpu_smoke else "cuda"
     with controlled(device):
         results = [
@@ -326,7 +336,6 @@ def main():
             [r["name"] for r in case["rows"] if not r["passed"]],
         )
     if options.compare:
-        old = json.loads(options.compare.read_text())
         for a, b in zip(old, results, strict=True):
             if any(
                 a[k] != b[k] for k in ("device", "torch", "contract", "tokens", "width", "seed")

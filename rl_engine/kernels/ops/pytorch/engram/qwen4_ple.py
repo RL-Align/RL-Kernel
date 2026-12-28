@@ -194,10 +194,13 @@ def dilated_conv(
     wide_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
     for request, count in enumerate(lengths):
         history = torch.cat((state[request], x[start : start + count]), dim=0)
+        # Share one cast across overlapping tap views so autograd combines
+        # their contributions in FP32 before rounding back to BF16.
+        wide_history = history.to(wide_dtype)
         # Fix temporal tap order for the reference. No fused multiply-add promise.
         acc = torch.zeros_like(x[start : start + count], dtype=wide_dtype)
         for tap in range(weight.shape[-1]):
-            values = history[tap * dilation : tap * dilation + count].to(wide_dtype)
+            values = wide_history[tap * dilation : tap * dilation + count]
             acc = acc + values * weight[..., tap].to(wide_dtype)
         outputs.append(F.silu(acc.to(x.dtype)))
         histories.append(history[-reach:] if reach else history[:0])

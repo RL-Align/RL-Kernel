@@ -9,6 +9,41 @@ from benchmarks.operators.embedding.qualify_qwen4_ple import controlled, measure
 from rl_engine.contracts.numerical import load_contract
 
 
+@pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
+def test_compare_preserves_baseline(tmp_path, monkeypatch, alias):
+    from benchmarks.operators.embedding import qualify_qwen4_ple as runner
+
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text("[]")
+    output = tmp_path / "report.json"
+    if alias == "same":
+        output = baseline
+    elif alias == "symlink":
+        output.symlink_to(baseline)
+    else:
+        output.hardlink_to(baseline)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["qualify", "--cpu-smoke", "--compare", str(baseline), "--output", str(output)],
+    )
+    with pytest.raises(SystemExit) as exc:
+        runner.main()
+    assert exc.value.code == 2
+    assert baseline.read_text() == "[]"
+
+
+def test_compare_missing_baseline_cannot_create_itself(tmp_path, monkeypatch):
+    from benchmarks.operators.embedding import qualify_qwen4_ple as runner
+
+    missing = str(tmp_path / "missing.json")
+    monkeypatch.setattr(
+        "sys.argv", ["qualify", "--cpu-smoke", "--compare", missing, "--output", missing]
+    )
+    with pytest.raises(FileNotFoundError):
+        runner.main()
+    assert not list(tmp_path.iterdir())
+
+
 def test_accuracy_preserves_fp32_reference_and_distinct_gradient_rows():
     contract = load_contract()
     a = torch.tensor([0.0, 1.0], dtype=torch.bfloat16)
@@ -53,6 +88,46 @@ def test_cpu_protocol_covers_every_trainable_pipeline_input():
     } <= names
     assert "pipeline.d_table" not in names
     assert all(d["bits"] == 0 for d in result["native"].values())
+    assert result["default_vs_eager"] == {k: result["native"][k] for k in ("residual", "state")}
+    rounding = result["residual_rounding"]
+    assert rounding["elements"] == 3 * 4 * 4
+    assert 0 < rounding["bits"] < rounding["elements"]
+    assert rounding["max_abs"] > 0
+
+
+def test_wide_gradient_boundaries_on_cpu(monkeypatch):
+    """Replay the smoke fixture with eager math behind the CUDA branch's casts."""
+    from benchmarks.operators.embedding import qualify_qwen4_ple as runner
+    from rl_engine.kernels.ops.cuda.engram import qwen4_ple as cuda
+    from rl_engine.kernels.ops.pytorch.engram import qwen4_ple as eager
+
+    def project(embed, weight):
+        return torch.nn.functional.linear(embed.float(), weight.float())
+
+    def conv(*args, offsets, **kwargs):
+        assert offsets is None
+        return eager.dilated_conv(*args, **kwargs)
+
+    def gate(*args):
+        outputs = eager.ple_gate_reference(*(t.float() for t in args))
+        return tuple(t.to(args[0].dtype) for t in outputs)
+
+    def pipeline(x, ids, weights, lengths, *, state, mask):
+        if x.dtype == torch.float32:
+            return eager.ple_forward(x, ids, weights, lengths, state=state, mask=mask)
+        embed = eager.lookup_rows(weights.table, ids, device=x.device)
+        return cuda._wide_branch(embed, x, weights, lengths, 3, 1e-6, state, mask)
+
+    monkeypatch.setattr(cuda._WideProjection, "apply", project)
+    monkeypatch.setattr(cuda, "ple_gate_cuda", eager.ple_gate_reference)
+    monkeypatch.setattr(cuda, "_ple_conv_cuda", conv)
+    monkeypatch.setattr(runner, "ple_gate_reference", gate)
+    monkeypatch.setattr(runner, "ple_forward", pipeline)
+    with controlled("cpu"):
+        rows = qualify("cpu", 8, 16, 92311)["rows"]
+    gradients = [r for r in rows if r["name"].startswith(("gate.d_", "pipeline.d_"))]
+    assert len(gradients) == 14
+    assert not [r for r in gradients if not r["passed"]]
 
 
 @pytest.mark.parametrize("tokens", [0, 5])

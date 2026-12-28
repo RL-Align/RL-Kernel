@@ -202,6 +202,19 @@ def test_short_projection_matches_original_fp32_bytes(tokens):
         assert torch.equal(actual.view(torch.int32), reference.view(torch.int32))
 
 
+def _capture_decode(plan, x, ids, cache, mask):
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            plan(x, ids, state=cache, mask=mask)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        outputs = plan(x, ids, state=cache, mask=mask)
+    return graph, outputs
+
+
 @pytest.mark.parametrize("placement", ["cuda", "pinned", "sharded"])
 def test_graph_decode_replay_changes_ids_mask_and_cache(placement):
     from rl_engine.kernels.ops.cuda.engram.qwen4_ple import PLEDecodePlan
@@ -220,15 +233,7 @@ def test_graph_decode_replay_changes_ids_mask_and_cache(placement):
     cache = torch.randn(3, 9, 4, 13, device="cuda", dtype=x.dtype)
     mask = torch.ones(5, device="cuda", dtype=torch.bool)
     plan = PLEDecodePlan(replace(w, table=table), lengths, 2)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            plan(x, ids, state=cache, mask=mask)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        out, history, invalid = plan(x, ids, state=cache, mask=mask)
+    graph, (out, history, invalid) = _capture_decode(plan, x, ids, cache, mask)
     for i in range(3):
         ids.copy_((ids + 7) % 19)
         ids[0, 0] = 9
@@ -268,23 +273,53 @@ def test_prefill_to_cached_chunks_across_projection_tiles(chunks):
     bytes_equal(cache, h)
 
 
+@pytest.mark.parametrize("chunk", [1, 15, 16, 17])
+def test_graph_replay_matches_full_prefill_across_tiles(chunk):
+    from rl_engine.kernels.ops.cuda.engram.qwen4_ple import PLEDecodePlan
+
+    # Keep prefill on the large tile even for single-token decode. Replay
+    # long enough to replace all nine initial history rows with actual inputs.
+    tokens = max(18, 2 * chunk)
+    x, ids, w = fixture(tokens, 2048, 16, 128)
+    mask = torch.arange(tokens, device="cuda") % 7 != 1
+    cache = torch.randn(1, 9, 4, 2048, device="cuda", dtype=x.dtype)
+    expected, final = ple_forward_cuda(x, ids, w, (tokens,), state=cache, mask=mask)
+
+    plan = PLEDecodePlan(w, (chunk,), 16)
+    static_x = x[:chunk].detach().clone()
+    static_ids = ids[:chunk].clone()
+    static_mask = mask[:chunk].clone()
+    graph, (out, history, invalid) = _capture_decode(plan, static_x, static_ids, cache, static_mask)
+
+    for start in range(0, tokens, chunk):
+        rows = slice(start, start + chunk)
+        static_x.copy_(x[rows].detach())
+        static_ids.copy_(ids[rows])
+        static_mask.copy_(mask[rows])
+        graph.replay()
+        assert not invalid.any()
+        bytes_equal(out, expected[rows])
+        cache.copy_(history)
+    bytes_equal(cache, final)
+
+
 def test_variable_packing_reuses_backward_kernels():
     from rl_engine.backends.shared.triton.embedding import qwen4_ple_gate as gate
     from rl_engine.backends.shared.triton.embedding import qwen4_ple_conv as conv
 
     def cache_sizes():
         device = torch.cuda.current_device()
-        return tuple(
-            len(fn.device_caches[device][0])
-            for fn in (gate._fold_norm, gate._fold_value, conv._weight_backward)
-        )
+        kernels = (gate._fold_norm, gate._fold_value, conv._weight_backward, conv._silu_backward)
+        return {fn.__name__: len(fn.device_caches[device][0]) for fn in kernels}
 
+    # 52 elements per token exercises both sides of the 256-element SiLU
+    # block boundary and changes divisibility by 16 without changing dtype.
     for count in (2, 3, 5, 7, 16, 1):
         x, ids, w = fixture(tokens=count)
         y, _ = ple_forward_cuda(x, ids, w, (1,) * count)
         torch.autograd.grad(y.sum(), (w.norm_key, w.conv, w.value))
         if count == 2:
             warm = cache_sizes()
-            assert min(warm) > 0
+            assert min(warm.values()) > 0
         else:
             assert cache_sizes() == warm
