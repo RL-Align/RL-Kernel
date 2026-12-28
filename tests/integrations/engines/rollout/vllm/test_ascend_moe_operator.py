@@ -41,6 +41,7 @@ from rl_engine.integrations.engines.rollout.vllm.moe import (
     patch_qwen_moe_attention_projections,
     patch_qwen_moe_compute_logits,
     patch_qwen_moe_ffn,
+    patch_qwen_moe_weight_loading,
     route_tokens_deterministic,
 )
 from rl_engine.runtime.plan import IntegrationPlan
@@ -1628,7 +1629,11 @@ def test_qwen36_moe_head256_partial_mrope_gemma_norm_qwen35_discovery_and_hybrid
             norm=GemmaRMSNorm(16),
             modules=lambda: [full_attn.qkv_proj, full_attn.o_proj, lm_head],
         )
-        bind_moe_rollout_block_norm(hybrid_model, rms_op=native_rms)
+        with pytest.raises(RuntimeError, match="unbound linear_attention_layers"):
+            bind_moe_rollout_block_norm(hybrid_model, rms_op=native_rms)
+        bind_moe_rollout_block_norm(
+            hybrid_model, rms_op=native_rms, allow_unbound_linear_attention=True
+        )
         assert getattr(hybrid_model, vllm_moe._MOE_LAYER_BINDING_ATTR) == {
             "full_attention_layers": (1,),
             "linear_attention_layers": (0,),
@@ -1708,12 +1713,18 @@ def test_ascend_fused_moe_transposed_w13_w2_and_fractal_nz_rejection(monkeypatch
     hidden = torch.randn(3, 8, generator=torch.Generator().manual_seed(31)).to(torch.bfloat16)
     assert torch.equal(op(ascend_post_load, hidden), op(canonical, hidden))
 
-    # patch_qwen_moe_ffn must set skip_weight_nz_conversion = True at __init__ time.
+    # patch_qwen_moe_ffn hooks experts.quant_method.process_weights_after_loading
+    # at MoE block __init__ time so real vLLM-Ascend weight loading stays ND.
+    class FakeQuantMethod:
+        def process_weights_after_loading(self, layer):
+            layer.w13_weight = layer.w13_weight.transpose(1, 2).contiguous()
+            layer.w2_weight = layer.w2_weight.transpose(1, 2).contiguous()
+
     class FakeAscendMoeBlock:
         def __init__(self) -> None:
             self.gate = SimpleNamespace(weight=canonical.gate.weight.clone())
             self.experts = SimpleNamespace(
-                quant_method=SimpleNamespace(),
+                quant_method=FakeQuantMethod(),
                 w13_weight=canonical.experts.w13_weight.clone(),
                 w2_weight=canonical.experts.w2_weight.clone(),
             )
@@ -1725,8 +1736,9 @@ def test_ascend_fused_moe_transposed_w13_w2_and_fractal_nz_rejection(monkeypatch
     integration = VllmIntegration(plan, rl_kernel_operators={})
     patch_qwen_moe_ffn(integration, moe_classes=(FakeAscendMoeBlock,), moe_operator=op)
     blk = FakeAscendMoeBlock()
-    assert blk.experts.skip_weight_nz_conversion is True
-    assert blk.experts.quant_method.skip_weight_nz_conversion is True
+    assert hasattr(FakeQuantMethod, vllm_moe._MOE_PROCESS_WEIGHTS_PATCH_MARKER)
+    blk.experts.quant_method.process_weights_after_loading(blk.experts)
+    assert blk.experts.w13_weight.shape == ascend_post_load.experts.w13_weight.shape
 
     # FRACTAL_NZ (format 29) reported by torch_npu.get_npu_format must fail closed.
     monkeypatch.setitem(
@@ -1852,3 +1864,506 @@ def test_inherited_model_init_rollback_leaves_no_local_init_attr(monkeypatch):
 
     assert "__init__" not in vars(SubMoeModel)
     assert SubMoeModel.__init__ is BaseMoeModel.__init__
+
+
+def test_mrope_scaling_factor_none_and_interleaved_nonuniform_3d_reference_parity():
+    from rl_engine.ops.rope.rope import apply_rope
+    from rl_engine.reference.norm.rms_norm import NativeRMSNormOp
+
+    # Independent FP32 upstream interleaved MRoPE reference (vLLM 0.18.0 qwen3_5).
+    def upstream_interleaved_mrope_ref(
+        x_flat: torch.Tensor,
+        positions_3d: torch.Tensor,
+        *,
+        head_dim: int,
+        rotary_dim: int,
+        theta: float,
+        section: tuple[int, int, int],
+    ) -> torch.Tensor:
+        half = rotary_dim // 2
+        inv_freq = 1.0 / (theta ** (torch.arange(0, half, dtype=torch.float32) / half))
+        angles_by_axis = [
+            positions_3d[axis].to(torch.float32).unsqueeze(-1) * inv_freq for axis in range(3)
+        ]
+        # Interleaved frequency slot assignment: T default, H at 1,4,7,..., W at 2,5,8,...
+        angles = angles_by_axis[0].clone()
+        for axis, offset in ((1, 1), (2, 2)):
+            idx = slice(offset, section[axis] * 3, 3)
+            angles[:, idx] = angles_by_axis[axis][:, idx]
+        cos = torch.cos(angles).unsqueeze(1)  # [T, 1, half]
+        sin = torch.sin(angles).unsqueeze(1)  # [T, 1, half]
+
+        heads = x_flat.unflatten(-1, (-1, head_dim))
+        rot = heads[..., :rotary_dim].float()
+        x1, x2 = rot[..., :half], rot[..., half:]
+        rotated = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(x_flat.dtype)
+        return torch.cat((rotated, heads[..., rotary_dim:]), dim=-1).flatten(1)
+
+    layer = SimpleNamespace(
+        q_norm=SimpleNamespace(weight=torch.ones(256, dtype=torch.bfloat16), eps=1e-6),
+        k_norm=SimpleNamespace(weight=torch.ones(256, dtype=torch.bfloat16), eps=1e-6),
+        rotary_emb=SimpleNamespace(
+            head_size=256,
+            rotary_dim=64,
+            partial_rotary_factor=0.25,
+            is_neox_style=True,
+            base=10_000_000.0,
+            scaling_factor=None,  # vLLM 0.18.0 default MRoPE passes scaling_factor=None
+            mrope_section=(11, 11, 10),
+            mrope_interleaved=True,
+        ),
+    )
+    bind_moe_rollout_qk(layer, norm_op=NativeRMSNormOp(), rope_op=apply_rope)
+
+    gen = torch.Generator().manual_seed(202604)
+    q_flat = torch.randn(3, 2 * 256, generator=gen, dtype=torch.bfloat16)
+    k_flat = torch.randn(3, 256, generator=gen, dtype=torch.bfloat16)
+
+    # Distinct non-uniform [3, T] positions across T, H, W axes!
+    pos_3d = torch.tensor(
+        [[0, 5, 17], [2, 11, 3], [9, 1, 23]],
+        dtype=torch.int64,
+    )
+    q_got, k_got = layer.rotary_emb.forward(pos_3d, q_flat, k_flat)
+    q_ref = upstream_interleaved_mrope_ref(
+        q_flat, pos_3d, head_dim=256, rotary_dim=64, theta=10_000_000.0, section=(11, 11, 10)
+    )
+    k_ref = upstream_interleaved_mrope_ref(
+        k_flat, pos_3d, head_dim=256, rotary_dim=64, theta=10_000_000.0, section=(11, 11, 10)
+    )
+    assert torch.equal(q_got, q_ref)
+    assert torch.equal(k_got, k_ref)
+    # Untouched unrotated tail [64:256] must stay bitwise identical.
+    assert torch.equal(
+        q_got.unflatten(-1, (2, 256))[..., 64:], q_flat.unflatten(-1, (2, 256))[..., 64:]
+    )
+    # Distinct 3D axes must differ from 1D T-only positions.
+    q_1d, k_1d = layer.rotary_emb.forward(pos_3d[0], q_flat, k_flat)
+    assert not torch.equal(q_got, q_1d)
+    assert torch.equal(
+        q_1d,
+        upstream_interleaved_mrope_ref(
+            q_flat,
+            pos_3d[0].unsqueeze(0).expand(3, -1),
+            head_dim=256,
+            rotary_dim=64,
+            theta=10_000_000.0,
+            section=(11, 11, 10),
+        ),
+    )
+
+    # Non-float/unsupported scaling_factor must still fail closed.
+    bad_layer = SimpleNamespace(
+        q_norm=layer.q_norm,
+        k_norm=layer.k_norm,
+        rotary_emb=SimpleNamespace(
+            head_size=256,
+            rotary_dim=64,
+            is_neox_style=True,
+            base=10_000_000.0,
+            scaling_factor={"type": "yarn", "factor": 2.0},
+        ),
+    )
+    with pytest.raises(RuntimeError, match="scaling_factor=1.0 or None"):
+        bind_moe_rollout_qk(bad_layer, norm_op=NativeRMSNormOp(), rope_op=apply_rope)
+
+
+def test_qwen35_conditional_generation_delegates_language_model_lm_head_without_double_wrap(
+    monkeypatch,
+):
+    from contextlib import ExitStack
+
+    projection_calls = []
+
+    class FakeCausalLM:
+        def __init__(self) -> None:
+            self.qkv_proj = SimpleNamespace()
+            self.o_proj = SimpleNamespace()
+            setattr(self.qkv_proj, STRICT_PROJECTION_MARKER, "qkv")
+            setattr(self.o_proj, STRICT_PROJECTION_MARKER, "o_proj")
+            self.model = SimpleNamespace(
+                embed_tokens=SimpleNamespace(weight=torch.ones(16, 8, dtype=torch.bfloat16)),
+                layers=[
+                    SimpleNamespace(
+                        layer_type="full_attention",
+                        self_attn=SimpleNamespace(qkv_proj=self.qkv_proj, o_proj=self.o_proj),
+                    )
+                ],
+            )
+            self.lm_head = SimpleNamespace(
+                weight=torch.ones(16, 8, dtype=torch.bfloat16) * 0.5,
+                bias=None,
+                tp_size=1,
+                shard_indices=SimpleNamespace(padded_org_vocab_start_index=0),
+                num_embeddings_padded=16,
+                org_vocab_size=12,
+                _rl_kernel_real_vocab_size=12,
+            )
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return hidden_states * 2.0
+
+        def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            projection_calls.append(tuple(hidden_states.shape))
+            self.lm_head._rl_kernel_det_projection = True
+            return hidden_states @ self.lm_head.weight.t()
+
+    class FakeConditionalGeneration:
+        """Realistic vLLM 0.18.0 Qwen3_5MoeForConditionalGeneration wrapper.
+
+        Has ``self.language_model`` ONLY — NO ``lm_head`` or ``model`` on outer.
+        """
+
+        def __init__(self) -> None:
+            self.language_model = FakeCausalLM()
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return self.language_model.forward(hidden_states)
+
+        def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return self.language_model.compute_logits(hidden_states)
+
+    orig_cg = FakeConditionalGeneration.compute_logits
+    orig_lm = FakeCausalLM.compute_logits
+    tp = SimpleNamespace(world_size=1, device_group="tp0")
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/R")
+    integration = VllmIntegration(plan, rl_kernel_operators={})
+
+    with ExitStack() as undo:
+        token = vllm_runtime._install_undo.set(undo)
+        try:
+            hooks = patch_qwen_moe_compute_logits(
+                integration,
+                causal_lm_classes=(FakeConditionalGeneration, FakeCausalLM),
+                get_pp_group_fn=lambda: SimpleNamespace(is_last_rank=True),
+                get_tp_group_fn=lambda: tp,
+            )
+            assert len(hooks) == 2
+
+            outer = FakeConditionalGeneration()
+            assert not hasattr(outer, "lm_head")
+            assert not hasattr(outer, "model")
+
+            hidden = torch.ones(2, 8, dtype=torch.bfloat16)
+            monkeypatch.setattr(
+                torch.Tensor, "device", property(lambda _self: SimpleNamespace(type="npu"))
+            )
+            clear_rollout_linear_logp_context()
+            h_out = outer.forward(hidden)
+            logits = outer.compute_logits(h_out)
+            assert logits.shape == (2, 16)
+            assert projection_calls == [(2, 8)]  # zero double-wrapping
+            assert getattr(outer.language_model.lm_head, STRICT_PROJECTION_MARKER) == "lm_head"
+
+            ctx = take_rollout_linear_logp_context()
+            assert ctx is not None
+            assert (ctx.real_vocab_size, ctx.global_vocab_size) == (12, 16)
+
+            # Hook-activity check traverses outer.language_model cleanly.
+            class _Op:
+                def __init__(self, bid: str) -> None:
+                    self.backend_id = bid
+                    self.provenance = {"runtime_platform": "npu"}
+
+                def __call__(self, x):
+                    return x
+
+            for slot, bid in (
+                ("attention", "rlkernel.ascend.deterministic_attention"),
+                ("ffn", ASCEND_MOE_BACKEND_ID),
+                ("logp", "rlkernel.ascend.fused_logp"),
+            ):
+                op = _Op(bid)
+                integration.install_operator(slot, op)
+                integration.record_execution(slot, op)
+            summary = assert_qwen_moe_rollout_hooks_active(integration, model=outer)
+            assert summary["marked_lm_heads"] == 1
+            assert summary["marked_qkv_projections"] == 1
+            assert summary["marked_o_projections"] == 1
+        finally:
+            vllm_runtime._install_undo.reset(token)
+
+    # Exiting ExitStack without pop_all rolls back both classes cleanly.
+    assert FakeConditionalGeneration.compute_logits is orig_cg
+    assert FakeCausalLM.compute_logits is orig_lm
+    assert not hasattr(FakeConditionalGeneration, vllm_moe._MOE_LOGITS_PATCH_MARKER)
+    assert not hasattr(FakeCausalLM, vllm_moe._MOE_LOGITS_PATCH_MARKER)
+
+
+def test_gemma_unit_offset_rmsnorm_fp32_precision_matches_upstream_0ulp():
+    from rl_engine.ops.rope.rope import apply_rope
+    from rl_engine.reference.norm.rms_norm import NativeRMSNormOp, shape_invariant_rstd
+
+    # Concrete BF16 input + small non-dyadic BF16 weight that diverges by 1 ULP
+    # when (1.0 + weight.float()) is rounded to BF16 before multiplication.
+    x_256 = torch.tensor([[0.6328125] + [1.0] * 255], dtype=torch.bfloat16)
+    w_256 = torch.full((256,), 0.003, dtype=torch.bfloat16)  # 0.0030059814453125
+    eps = 1e-6
+
+    rstd = shape_invariant_rstd(x_256.float(), eps).unsqueeze(-1)
+    upstream_fp32_ref = ((x_256.float() * rstd) * (1.0 + w_256.float())).to(torch.bfloat16)
+    early_bf16_buggy = (
+        (x_256.float() * rstd) * (1.0 + w_256.float()).to(torch.bfloat16).float()
+    ).to(torch.bfloat16)
+    # Prove the test case actually discriminates the early-BF16 rounding bug!
+    assert not torch.equal(upstream_fp32_ref, early_bf16_buggy)
+    assert upstream_fp32_ref[0, 0].item() != early_bf16_buggy[0, 0].item()
+
+    class GemmaRMSNorm:
+        def __init__(self, weight: torch.Tensor) -> None:
+            self.weight = weight.clone()
+            self.variance_epsilon = eps
+            self.zero_centered_gamma = True
+
+    # 1. Verify QK-Norm (q_norm and k_norm) matches upstream FP32 to 0 ULP.
+    qk_layer = SimpleNamespace(
+        q_norm=GemmaRMSNorm(w_256),
+        k_norm=GemmaRMSNorm(w_256),
+        rotary_emb=SimpleNamespace(
+            head_size=256,
+            rotary_dim=64,
+            is_neox_style=True,
+            base=10_000_000.0,
+            scaling_factor=None,
+        ),
+    )
+    bind_moe_rollout_qk(qk_layer, norm_op=NativeRMSNormOp(), rope_op=apply_rope)
+    q_out = qk_layer.q_norm.forward(x_256.unsqueeze(1))
+    k_out = qk_layer.k_norm.forward(x_256.unsqueeze(1))
+    assert torch.equal(q_out.view(torch.int16), upstream_fp32_ref.unsqueeze(1).view(torch.int16))
+    assert torch.equal(k_out.view(torch.int16), upstream_fp32_ref.unsqueeze(1).view(torch.int16))
+
+    # 2. Verify Block-Norm (input_layernorm, post_attention_layernorm, final norm)
+    # both plain and with BF16 residual add match upstream FP32 to 0 ULP.
+    model = SimpleNamespace(
+        layers=[
+            SimpleNamespace(
+                layer_type="full_attention",
+                input_layernorm=GemmaRMSNorm(w_256),
+                post_attention_layernorm=GemmaRMSNorm(w_256),
+            )
+        ],
+        norm=GemmaRMSNorm(w_256),
+    )
+    bind_moe_rollout_block_norm(model, rms_op=NativeRMSNormOp())
+    in_out = model.layers[0].input_layernorm.forward(x_256)
+    post_out = model.layers[0].post_attention_layernorm.forward(x_256)
+    assert torch.equal(in_out.view(torch.int16), upstream_fp32_ref.view(torch.int16))
+    assert torch.equal(post_out.view(torch.int16), upstream_fp32_ref.view(torch.int16))
+
+    half_x = (x_256 * 0.5).to(torch.bfloat16)
+    res_part = (x_256 - half_x).to(torch.bfloat16)
+    final_out, updated = model.norm.forward(half_x, res_part)
+    expected_updated = half_x + res_part
+    expected_rstd = shape_invariant_rstd(expected_updated.float(), eps).unsqueeze(-1)
+    expected_final = (
+        (expected_updated.float() * expected_rstd) * (1.0 + w_256.float())
+    ).to(torch.bfloat16)
+    assert torch.equal(updated.view(torch.int16), expected_updated.view(torch.int16))
+    assert torch.equal(final_out.view(torch.int16), expected_final.view(torch.int16))
+
+
+@pytest.mark.parametrize("nz_env", [("VLLM_ASCEND_ENABLE_NZ", "2"), ("FUSED_MC2", "1")])
+def test_ascend_process_weights_after_loading_nz_cast_to_nd_and_unqueryable_format_fail_closed(
+    monkeypatch, nz_env
+):
+    from contextlib import ExitStack
+
+    monkeypatch.setenv(nz_env[0], nz_env[1])
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+
+    # Simulated torch_npu format registry keyed by data_ptr (like CANN storage format).
+    format_by_ptr: dict[int, int] = {}
+
+    def fake_npu_format_cast(tensor: torch.Tensor, fmt: int) -> torch.Tensor:
+        out = tensor.clone().contiguous()
+        format_by_ptr[int(out.data_ptr())] = int(fmt)
+        return out
+
+    def fake_get_npu_format(tensor: torch.Tensor) -> int:
+        return format_by_ptr.get(int(tensor.data_ptr()), 2)
+
+    fake_torch_npu = SimpleNamespace(
+        _rl_kernel_test_hook=True,
+        npu_format_cast=fake_npu_format_cast,
+        get_npu_format=fake_get_npu_format,
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+
+    class AscendUnquantizedFusedMoEMethod:
+        """Realistic vLLM-Ascend 0.18.0 loader converting w13/w2 to FRACTAL_NZ (29)."""
+
+        def process_weights_after_loading(self, layer):
+            w13_t = layer.w13_weight.data.transpose(1, 2).contiguous()
+            w2_t = layer.w2_weight.data.transpose(1, 2).contiguous()
+            layer.w13_weight = torch.nn.Parameter(
+                fake_npu_format_cast(w13_t, 29), requires_grad=False
+            )
+            layer.w2_weight = torch.nn.Parameter(
+                fake_npu_format_cast(w2_t, 29), requires_grad=False
+            )
+            layer.is_nz_format = True
+            self.use_nz = True
+
+    canonical = _make_fused_moe_module(
+        num_experts=4,
+        top_k=2,
+        hidden_size=8,
+        intermediate_size=6,
+        with_shared_expert=False,
+        with_shared_gate=False,
+    )
+    orig_process = AscendUnquantizedFusedMoEMethod.process_weights_after_loading
+
+    # (a) Patched load converts FRACTAL_NZ back to verified ND and executes cleanly.
+    with ExitStack() as undo:
+        token = vllm_runtime._install_undo.set(undo)
+        try:
+            hooks = patch_qwen_moe_weight_loading(
+                quant_method_classes=(AscendUnquantizedFusedMoEMethod,)
+            )
+            assert len(hooks) == 1
+            method = AscendUnquantizedFusedMoEMethod()
+            experts = SimpleNamespace(
+                quant_method=method,
+                w13_weight=torch.nn.Parameter(
+                    canonical.experts.w13_weight.clone(), requires_grad=False
+                ),
+                w2_weight=torch.nn.Parameter(
+                    canonical.experts.w2_weight.clone(), requires_grad=False
+                ),
+            )
+            method.process_weights_after_loading(experts)
+            assert fake_get_npu_format(experts.w13_weight) == 2
+            assert fake_get_npu_format(experts.w2_weight) == 2
+            assert experts.is_nz_format is False
+            assert method.use_nz is False
+
+            moe_block = SimpleNamespace(
+                top_k=2,
+                renormalize=True,
+                scoring_func="softmax",
+                gate=SimpleNamespace(weight=canonical.gate.weight.clone()),
+                experts=experts,
+            )
+            op = VllmAscendMoEOperator(gemm_factory=_FakeDetGemm, swiglu_factory=_FakeSwiGLU)
+            hidden = torch.randn(3, 8, generator=torch.Generator().manual_seed(5)).to(
+                torch.bfloat16
+            )
+            assert torch.equal(op(moe_block, hidden), op(canonical, hidden))
+
+            # (b) External post-load NZ mutation fails closed at forward.
+            format_by_ptr[int(experts.w13_weight.data_ptr())] = 29
+            with pytest.raises(RuntimeError, match="canonical ND weight format"):
+                op(moe_block, hidden)
+            format_by_ptr[int(experts.w13_weight.data_ptr())] = 2
+
+            # (c) Unqueryable NPU format (missing or raising get_npu_format) fails closed!
+            monkeypatch.setitem(
+                sys.modules, "torch_npu", SimpleNamespace(_rl_kernel_test_hook=True)
+            )
+            with pytest.raises(RuntimeError, match="get_npu_format is unavailable"):
+                op(moe_block, hidden)
+
+            def broken_fmt(_t):
+                raise RuntimeError("aclGetTensorFormat failed")
+
+            monkeypatch.setitem(
+                sys.modules,
+                "torch_npu",
+                SimpleNamespace(_rl_kernel_test_hook=True, get_npu_format=broken_fmt),
+            )
+            with pytest.raises(RuntimeError, match="failed to query NPU weight format"):
+                op(moe_block, hidden)
+        finally:
+            vllm_runtime._install_undo.reset(token)
+
+    # (d) Uninstall via ExitStack restores process_weights_after_loading cleanly.
+    assert AscendUnquantizedFusedMoEMethod.process_weights_after_loading is orig_process
+    assert not hasattr(
+        AscendUnquantizedFusedMoEMethod, vllm_moe._MOE_PROCESS_WEIGHTS_PATCH_MARKER
+    )
+
+
+def test_production_install_and_forward_fail_closed_on_hybrid_gdn_unless_opted_in(monkeypatch):
+    from rl_engine.reference.norm.rms_norm import NativeRMSNormOp
+
+    class FakeNorm:
+        def __init__(self) -> None:
+            self.weight = torch.ones(16, dtype=torch.bfloat16)
+            self.variance_epsilon = 1e-6
+            self.zero_centered_gamma = True
+
+    class HybridQwen35Model:
+        def __init__(self) -> None:
+            self.layers = [
+                SimpleNamespace(
+                    layer_type="linear_attention",
+                    linear_attn=SimpleNamespace(),
+                    input_layernorm=FakeNorm(),
+                    post_attention_layernorm=FakeNorm(),
+                ),
+                SimpleNamespace(
+                    layer_type="full_attention",
+                    self_attn=SimpleNamespace(),
+                    input_layernorm=FakeNorm(),
+                    post_attention_layernorm=FakeNorm(),
+                ),
+            ]
+            self.norm = FakeNorm()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    # Pre-existing hybrid instance created before patching.
+    preexisting = HybridQwen35Model()
+    orig_init = HybridQwen35Model.__init__
+    orig_fwd = HybridQwen35Model.forward
+
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/P")
+    integration = VllmIntegration(plan, rl_kernel_operators={})
+
+    # Production default (allow_unbound_linear_attention=False):
+    # BOTH instantiation (__init__) AND forward() must fail closed automatically!
+    restore_strict = install_qwen_moe_ascend_block_norm(
+        integration,
+        model_classes=(HybridQwen35Model,),
+        bind_fn=lambda inst: bind_moe_rollout_block_norm(
+            inst, rms_op=NativeRMSNormOp(), allow_unbound_linear_attention=False
+        ),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="unbound linear_attention_layers \\(0,\\)"):
+            HybridQwen35Model()
+        with pytest.raises(RuntimeError, match="unbound linear_attention_layers \\(0,\\)"):
+            preexisting.forward(torch.ones(2, 16, dtype=torch.bfloat16))
+    finally:
+        restore_strict()
+
+    assert HybridQwen35Model.__init__ is orig_init
+    assert HybridQwen35Model.forward is orig_fwd
+    assert not hasattr(HybridQwen35Model, vllm_moe._MOE_MODEL_FWD_PATCH_MARKER)
+
+    # Explicit opt-in allow_unbound_linear_attention=True allows selective binding & forward.
+    restore_optin = install_qwen_moe_ascend_block_norm(
+        integration,
+        model_classes=(HybridQwen35Model,),
+        bind_fn=lambda inst: bind_moe_rollout_block_norm(
+            inst, rms_op=NativeRMSNormOp(), allow_unbound_linear_attention=True
+        ),
+        allow_unbound_linear_attention=True,
+    )
+    try:
+        inst = HybridQwen35Model()
+        assert getattr(inst, vllm_moe._MOE_LAYER_BINDING_ATTR) == {
+            "full_attention_layers": (1,),
+            "linear_attention_layers": (0,),
+        }
+        x = torch.ones(2, 16, dtype=torch.bfloat16)
+        assert torch.equal(inst.forward(x), x)
+    finally:
+        restore_optin()
+
+    assert HybridQwen35Model.__init__ is orig_init
+    assert HybridQwen35Model.forward is orig_fwd

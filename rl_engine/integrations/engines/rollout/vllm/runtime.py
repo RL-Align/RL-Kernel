@@ -39,6 +39,7 @@ from rl_engine.integrations.engines.rollout.vllm.moe import (
     install_qwen_moe_ascend_qk,
     patch_qwen_moe_compute_logits,
     patch_qwen_moe_ffn,
+    patch_qwen_moe_weight_loading,
 )
 from rl_engine.integrations.engines.rollout.vllm.operators import (
     VllmAttentionOperator,
@@ -2088,6 +2089,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                     patch_qwen_moe_compute_logits(integration)
                 if ffn_r:
                     _patch_qwen_ffn(integration)
+                    patch_qwen_moe_weight_loading()
                     patch_qwen_moe_ffn(integration)
                 set_active_integration("vllm", integration)
                 undo.pop_all()

@@ -22,6 +22,7 @@ import math
 import sys
 import weakref
 from collections.abc import Callable, Iterable, Mapping
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
 from types import MethodType
@@ -37,6 +38,7 @@ from rl_engine.integrations.common.operators import _require_ffn_accelerator, _w
 from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
 from rl_engine.ops.rope.rope import build_rope_cos_sin, resolve_rotary_dim
 from rl_engine.reference.moe_numerical._tree import adjacent_tree
+from rl_engine.reference.norm.rms_norm import shape_invariant_rstd
 from rl_engine.runtime.plan import Implementation
 
 ASCEND_MOE_BACKEND_ID = "rlkernel.ascend.qwen3_moe.deterministic.v1"
@@ -44,20 +46,31 @@ _ACL_FORMAT_ND = 2
 _MOE_SUPPORTED_HEAD_DIMS = (128, 256)
 _MOE_PATCH_MARKER = "__rl_kernel_original_vllm_moe_forward__"
 _MOE_INIT_PATCH_MARKER = "__rl_kernel_original_vllm_moe_init__"
+_MOE_PROCESS_WEIGHTS_PATCH_MARKER = "__rl_kernel_original_vllm_moe_process_weights__"
 _MOE_LOGITS_PATCH_MARKER = "__rl_kernel_original_vllm_moe_compute_logits__"
 _MOE_ATTN_PATCH_MARKER = "__rl_kernel_original_vllm_moe_attn_init__"
 _MOE_ASCEND_ATTN_PATCH_MARKER = "__rl_kernel_original_vllm_moe_ascend_attn_init__"
 _MOE_ASCEND_QK_PATCH_MARKER = "__rl_kernel_original_vllm_moe_ascend_qk_init__"
+_MOE_MODEL_FWD_PATCH_MARKER = "__rl_kernel_original_vllm_moe_model_forward__"
 _MOE_ASCEND_ATTN_BOUND_ATTR = "_rl_kernel_ascend_attention_bound"
 _MOE_ASCEND_QK_BOUND_ATTR = "_rl_kernel_ascend_qk_bound"
 _MOE_ASCEND_BLOCK_NORM_BOUND_ATTR = "_rl_kernel_ascend_block_norm_bound"
 _MOE_LAYER_BINDING_ATTR = "_rl_kernel_moe_layer_binding"
 _MOE_GDN_BOUND_ATTR = "_rl_kernel_gdn_bound"
 _MOE_WEIGHT_CACHE_ATTR = "_rl_kernel_moe_weight_cache"
+_IN_MOE_COMPUTE_LOGITS: ContextVar[bool] = ContextVar(
+    "_rl_kernel_in_moe_compute_logits", default=False
+)
 # Shared with vllm/runtime.py so marked MoE attention and LM-head projections
 # always hit strict GEMM and share tied-weight guards.
 STRICT_PROJECTION_MARKER = "__rl_kernel_strict_attention_projection__"
 STRICT_LM_HEAD_TIED_MARKER = "_rl_kernel_lm_head_tied_weight"
+
+_MOE_QUANT_METHOD_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("vllm_ascend.ops.fused_moe.fused_moe", "AscendUnquantizedFusedMoEMethod"),
+    ("vllm_ascend.ops.fused_moe", "AscendUnquantizedFusedMoEMethod"),
+    ("vllm_ascend.quantization.methods.unquantized", "AscendUnquantizedFusedMoEMethod"),
+)
 
 # Candidate vLLM model modules for Qwen3 / Qwen3.5 / Qwen3.6 MoE variants
 # (including real vLLM 0.18.0 qwen3_5.py class names).
@@ -160,6 +173,12 @@ def discover_qwen_moe_model_classes() -> tuple[type[Any], ...]:
     return _discover_classes(_MOE_MODEL_CANDIDATES)
 
 
+def discover_qwen_moe_quant_method_classes() -> tuple[type[Any], ...]:
+    """Return installed vLLM-Ascend unquantized FusedMoE method classes."""
+
+    return _discover_classes(_MOE_QUANT_METHOD_CANDIDATES)
+
+
 def _patch_moe_class_attr(cls: Any, name: str, value: Any) -> None:
     """Delegate class attribute patching to runtime._patch_class_attr for undo parity."""
 
@@ -216,62 +235,174 @@ def _split_gate_up_2d(weight: torch.Tensor, name: str) -> tuple[torch.Tensor, to
     return gate, up
 
 
-def _get_npu_format(tensor: torch.Tensor) -> int | str | None:
-    """Return NPU tensor storage format when detectable, else None."""
+def _resolve_torch_npu(tensor: torch.Tensor) -> Any | None:
+    torch_npu = sys.modules.get("torch_npu")
+    if torch_npu is None and tensor.device.type == "npu":
+        try:
+            torch_npu = importlib.import_module("torch_npu")
+        except ImportError:
+            return None
+    return torch_npu
+
+
+def _query_npu_format(tensor: torch.Tensor, name: str) -> int | str | None:
+    """Query NPU storage format, failing closed if an NPU tensor is unqueryable."""
 
     if bool(getattr(tensor, "_is_fractal_nz", False)):
         return "FRACTAL_NZ"
     explicit = getattr(tensor, "_npu_format", None)
     if explicit is not None:
         return explicit
-    torch_npu = sys.modules.get("torch_npu")
-    if torch_npu is None and tensor.device.type == "npu":
-        try:
-            torch_npu = importlib.import_module("torch_npu")
-        except ImportError:
-            torch_npu = None
+
+    is_npu = tensor.device.type == "npu"
+    torch_npu = _resolve_torch_npu(tensor)
+    test_hook = bool(getattr(torch_npu, "_rl_kernel_test_hook", False))
+    if not is_npu and not test_hook:
+        return None
+
     get_fmt = getattr(torch_npu, "get_npu_format", None)
-    if callable(get_fmt) and (tensor.device.type == "npu" or torch_npu is not None):
-        if tensor.device.type == "npu" or getattr(torch_npu, "_rl_kernel_test_hook", False):
-            return int(get_fmt(tensor))
-    return None
+    if not callable(get_fmt):
+        raise RuntimeError(
+            f"strict Ascend MoE cannot verify canonical ND weight format for {name}: "
+            "torch_npu.get_npu_format is unavailable"
+        )
+    try:
+        fmt = get_fmt(tensor)
+    except Exception as exc:
+        raise RuntimeError(
+            f"strict Ascend MoE failed to query NPU weight format for {name}: {exc}"
+        ) from exc
+    if isinstance(fmt, bool) or not isinstance(fmt, int):
+        raise RuntimeError(
+            f"strict Ascend MoE received invalid NPU format {fmt!r} for {name}; "
+            f"expected integer ACL_FORMAT_ND ({_ACL_FORMAT_ND})"
+        )
+    return int(fmt)
+
+
+def _is_verified_nd_format(fmt: int | str | None) -> bool:
+    return fmt in (_ACL_FORMAT_ND, "ND", "ACL_FORMAT_ND")
 
 
 def _require_nd_npu_format(tensor: torch.Tensor, name: str) -> None:
-    """Fail closed if a weight tensor is in ACL FRACTAL_NZ or any non-ND format."""
+    """Fail closed unless ``tensor`` is verified canonical ND (or non-NPU CPU test)."""
 
-    fmt = _get_npu_format(tensor)
+    fmt = _query_npu_format(tensor, name)
     if fmt is None:
         return
-    if fmt in (_ACL_FORMAT_ND, "ND", "ACL_FORMAT_ND"):
+    if _is_verified_nd_format(fmt):
         return
     raise RuntimeError(
         f"strict Ascend MoE requires canonical ND weight format for {name}, "
-        f"got NPU format {fmt!r} (FRACTAL_NZ / non-ND weights are unsupported; "
-        "set skip_weight_nz_conversion=True before weight loading)"
+        f"got NPU format {fmt!r} (FRACTAL_NZ / non-ND weights are unsupported)"
     )
 
 
-def _mark_moe_skip_weight_nz_conversion(module: Any) -> None:
-    """Request canonical ND weights on MoE modules so Ascend skips FRACTAL_NZ."""
+def _ensure_moe_layer_nd_after_loading(layer: Any, method: Any = None) -> None:
+    """Convert any FRACTAL_NZ MoE weights back to verified ACL_FORMAT_ND right after load."""
 
-    targets: list[Any] = [module]
-    for attr in ("gate", "experts", "shared_expert", "shared_experts", "shared_expert_gate"):
-        sub = getattr(module, attr, None)
-        if sub is not None:
-            targets.append(sub)
-            quant = getattr(sub, "quant_method", None)
-            if quant is not None:
-                targets.append(quant)
-            for proj_attr in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
-                proj = getattr(sub, proj_attr, None)
-                if proj is not None:
-                    targets.append(proj)
-    for target in targets:
-        try:
-            setattr(target, "skip_weight_nz_conversion", True)
-        except (AttributeError, TypeError):
-            pass
+    weight_attrs = ("w13_weight", "w2_weight", "gate_up_proj", "down_proj")
+    for attr in weight_attrs:
+        tensor = getattr(layer, attr, None)
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        fmt = _query_npu_format(tensor, f"layer.{attr}")
+        if fmt is not None and not _is_verified_nd_format(fmt):
+            torch_npu = _resolve_torch_npu(tensor)
+            format_cast = getattr(torch_npu, "npu_format_cast", None)
+            if not callable(format_cast):
+                raise RuntimeError(
+                    f"strict Ascend MoE cannot convert {attr} from non-ND format {fmt!r} "
+                    "to ACL_FORMAT_ND: torch_npu.npu_format_cast is unavailable"
+                )
+            is_param = isinstance(tensor, torch.nn.Parameter)
+            raw_data = tensor.data if is_param else tensor
+            try:
+                casted = format_cast(raw_data, _ACL_FORMAT_ND)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"strict Ascend MoE failed to cast {attr} from format {fmt!r} to "
+                    f"ACL_FORMAT_ND: {exc}"
+                ) from exc
+            if not isinstance(casted, torch.Tensor):
+                raise RuntimeError(
+                    f"torch_npu.npu_format_cast returned non-tensor {type(casted).__name__} "
+                    f"for {attr}"
+                )
+            nd_tensor = casted.contiguous()
+            for stale_attr in ("_is_fractal_nz", "_npu_format"):
+                if hasattr(nd_tensor, stale_attr):
+                    try:
+                        delattr(nd_tensor, stale_attr)
+                    except (AttributeError, TypeError):
+                        pass
+            if is_param:
+                updated: torch.Tensor = torch.nn.Parameter(
+                    nd_tensor, requires_grad=tensor.requires_grad
+                )
+            else:
+                updated = nd_tensor
+            setattr(layer, attr, updated)
+            tensor = updated
+        _require_nd_npu_format(tensor, f"layer.{attr}")
+
+    for target in (layer, method):
+        if target is None:
+            continue
+        for flag in ("is_nz_format", "enable_nz", "use_nz"):
+            if bool(getattr(target, flag, False)):
+                try:
+                    setattr(target, flag, False)
+                except (AttributeError, TypeError):
+                    pass
+    invalidate_qwen_moe_weight_cache(layer)
+
+
+def patch_qwen_moe_weight_loading(
+    *,
+    quant_method_classes: Iterable[type[Any]] | None = None,
+) -> tuple[str, ...]:
+    """Wrap vLLM-Ascend FusedMoE ``process_weights_after_loading`` to enforce ND weights.
+
+    Hooks ``AscendUnquantizedFusedMoEMethod.process_weights_after_loading`` (via
+    ``runtime._patch_class_attr`` for clean ``_install_undo`` rollback) so even
+    under ``VLLM_ASCEND_ENABLE_NZ=2`` or ``FUSED_MC2`` MoE weights are converted
+    back to verified ``ACL_FORMAT_ND`` immediately at load time.
+    """
+
+    resolved = tuple(
+        dict.fromkeys(
+            discover_qwen_moe_quant_method_classes()
+            if quant_method_classes is None
+            else quant_method_classes
+        )
+    )
+    if not resolved:
+        return ()
+
+    installed: list[str] = []
+    for cls in resolved:
+        if hasattr(cls, _MOE_PROCESS_WEIGHTS_PATCH_MARKER):
+            continue
+        previous = getattr(cls, "process_weights_after_loading", None)
+        if not callable(previous):
+            continue
+
+        def wrapped(
+            method: Any,
+            layer: Any,
+            *args: Any,
+            _previous: Callable[..., Any] = previous,
+            **kwargs: Any,
+        ) -> Any:
+            result = _previous(method, layer, *args, **kwargs)
+            _ensure_moe_layer_nd_after_loading(layer, method)
+            return result
+
+        _patch_moe_class_attr(cls, _MOE_PROCESS_WEIGHTS_PATCH_MARKER, previous)
+        _patch_moe_class_attr(cls, "process_weights_after_loading", wrapped)
+        installed.append(f"{cls.__module__}.{cls.__name__}.process_weights_after_loading")
+    return tuple(installed)
 
 
 def _extract_shared_expert_raw_weights(
@@ -1265,7 +1396,14 @@ def patch_qwen_moe_ffn(
             ) -> None:
                 _original_init(instance, *args, **kwargs)
                 _require_eager_vllm_config(instance)
-                _mark_moe_skip_weight_nz_conversion(instance)
+                experts = getattr(instance, "experts", None)
+                quant_method = getattr(experts, "quant_method", None)
+                if quant_method is not None and callable(
+                    getattr(type(quant_method), "process_weights_after_loading", None)
+                ):
+                    patch_qwen_moe_weight_loading(
+                        quant_method_classes=(type(quant_method),)
+                    )
 
             _patch_moe_class_attr(cls, _MOE_INIT_PATCH_MARKER, original_init)
             _patch_moe_class_attr(cls, "__init__", wrapped_init)
@@ -1293,19 +1431,96 @@ def patch_qwen_moe_ffn(
     return tuple(installed)
 
 
+def _resolve_moe_backbone(model: Any) -> Any:
+    """Unwrap composite CausalLM / ConditionalGeneration wrappers to the backbone model."""
+
+    cur = model
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, "layers", None) is not None:
+            return cur
+        lang = getattr(cur, "language_model", None)
+        if lang is not None:
+            cur = lang
+            continue
+        inner = getattr(cur, "model", None)
+        if inner is not None and inner is not cur:
+            cur = inner
+            continue
+        break
+    return cur
+
+
+def _resolve_lm_head_and_model(instance: Any) -> tuple[Any, Any | None, Any | None]:
+    """Resolve ``(owner, lm_head, backbone_model)`` across CausalLM and VL wrappers."""
+
+    cur = instance
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        lm_head = getattr(cur, "lm_head", None)
+        if lm_head is not None:
+            return cur, lm_head, _resolve_moe_backbone(cur)
+        lang = getattr(cur, "language_model", None)
+        if lang is not None:
+            cur = lang
+            continue
+        break
+    return instance, None, _resolve_moe_backbone(instance)
+
+
+def _find_unbound_linear_attention_layers(model: Any) -> tuple[int, ...]:
+    """Return indices of hybrid linear-attention (GDN) layers lacking strict binding."""
+
+    backbone = _resolve_moe_backbone(model)
+    layers = getattr(backbone, "layers", None)
+    unbound: list[int] = []
+    if layers is not None:
+        for idx, layer in enumerate(layers):
+            if _classify_moe_decoder_layer(layer) == "linear_attention":
+                linear_mod = getattr(layer, "linear_attn", layer)
+                if not getattr(linear_mod, _MOE_GDN_BOUND_ATTR, False):
+                    unbound.append(idx)
+        return tuple(unbound)
+    binding = getattr(backbone, _MOE_LAYER_BINDING_ATTR, None)
+    if isinstance(binding, Mapping):
+        return tuple(int(i) for i in binding.get("linear_attention_layers", ()))
+    return ()
+
+
+def _require_no_unbound_linear_attention(
+    model: Any,
+    *,
+    allow_unbound_linear_attention: bool = False,
+) -> tuple[int, ...]:
+    """Fail closed when a hybrid model exposes unbound linear-attention (GDN) layers."""
+
+    unbound = _find_unbound_linear_attention_layers(model)
+    if unbound and not allow_unbound_linear_attention:
+        raise RuntimeError(
+            f"strict Ascend MoE rollout cannot run hybrid model with {len(unbound)} "
+            f"unbound linear_attention_layers {unbound}; strict GDN hooks are not "
+            "installed (pass allow_unbound_linear_attention=True only for selective "
+            "full-attention/MoE diagnostics)"
+        )
+    return unbound
+
+
 def patch_qwen_moe_compute_logits(
     integration: VllmIntegration,
     *,
     causal_lm_classes: Iterable[type[Any]] | None = None,
     get_pp_group_fn: Callable[[], Any] | None = None,
     get_tp_group_fn: Callable[[], Any] | None = None,
+    allow_unbound_linear_attention: bool = False,
 ) -> tuple[str, ...]:
-    """Patch MoE CausalLM ``compute_logits`` to publish rollout linear-logp context.
+    """Patch MoE CausalLM / ConditionalGeneration ``compute_logits`` for rollout logp.
 
     Mirrors ``runtime._patch_qwen_compute_logits`` Ascend LogP safety guards
-    (#1375): clears stale context, rejects tied embeddings, enforces untied
-    padded LM-head and TP=1, and verifies deterministic GEMM execution before
-    publishing context.
+    (#1375), resolves ``language_model.lm_head`` on composite wrappers such as
+    ``Qwen3_5MoeForConditionalGeneration`` without double-wrapping, and fails
+    closed on unbound hybrid linear-attention (GDN) layers unless opted in.
     """
 
     resolved = tuple(
@@ -1339,11 +1554,20 @@ def patch_qwen_moe_compute_logits(
             _original: Any = original,
             _get_pp: Callable[[], Any] = get_pp_group_fn,
             _get_tp: Callable[[], Any] = get_tp_group_fn,
+            _allow_unbound_linear: bool = allow_unbound_linear_attention,
         ) -> Any:
-            lm_head = getattr(instance, "lm_head", None)
+            if _IN_MOE_COMPUTE_LOGITS.get():
+                # Avoid double-wrapping when an outer wrapper (e.g.
+                # Qwen3_5MoeForConditionalGeneration) delegates to a patched
+                # inner language_model (Qwen3_5MoeForCausalLM).
+                return _original(instance, hidden_states)
+
+            _owner, lm_head, model = _resolve_lm_head_and_model(instance)
             if lm_head is None:
                 raise RuntimeError("strict Ascend MoE rollout logp requires an LM-head")
-            model = getattr(instance, "model", None)
+            _require_no_unbound_linear_attention(
+                instance, allow_unbound_linear_attention=_allow_unbound_linear
+            )
             is_npu = isinstance(hidden_states, torch.Tensor) and hidden_states.device.type == "npu"
             if is_npu:
                 clear_rollout_linear_logp_context()
@@ -1366,7 +1590,11 @@ def patch_qwen_moe_compute_logits(
                 # Detect quantized methods and head_dtype overrides bypassing apply.
                 lm_head._rl_kernel_det_projection = False
             setattr(lm_head, STRICT_PROJECTION_MARKER, "lm_head")
-            logits = _original(instance, hidden_states)
+            token = _IN_MOE_COMPUTE_LOGITS.set(True)
+            try:
+                logits = _original(instance, hidden_states)
+            finally:
+                _IN_MOE_COMPUTE_LOGITS.reset(token)
             if not _get_pp().is_last_rank:
                 return logits
             if is_npu and not lm_head._rl_kernel_det_projection:
@@ -1450,10 +1678,26 @@ def _is_unit_offset_rmsnorm(module: Any) -> bool:
     return "gemma" in type(module).__name__.lower()
 
 
-def _effective_rmsnorm_weight(weight: torch.Tensor, *, unit_offset: bool) -> torch.Tensor:
+def _apply_moe_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float,
+    unit_offset: bool,
+    rms_op: Any,
+) -> torch.Tensor:
+    """Apply standard RMSNorm via ``rms_op`` or FP32 Gemma ``1 + w`` RMSNorm.
+
+    Upstream Qwen3.5/Qwen3.6 Gemma RMSNorm computes ``(x_norm_fp32 * (1.0 +
+    weight.float())).to(x.dtype)`` in FP32 and must never round ``1.0 + w`` to
+    BF16 before multiplication.
+    """
+
     if not unit_offset:
-        return weight
-    return (weight.float() + 1.0).to(dtype=weight.dtype)
+        return rms_op(x, weight, eps=eps)
+    x_f = x.float()
+    rstd = shape_invariant_rstd(x_f, eps).unsqueeze(-1)
+    return ((x_f * rstd) * (1.0 + weight.float())).to(dtype=x.dtype)
 
 
 def _validate_moe_attention_impl(impl: Any, backend_cls: type[Any]) -> None:
@@ -1645,30 +1889,83 @@ def bind_moe_rollout_qk(
             "strict Ascend MoE QK/RoPE hook cannot bind a hybrid linear-attention (GDN) layer"
         )
     rotary = copy(layer.rotary_emb)
-    head_dim = int(getattr(rotary, "head_size"))
+    raw_head_size = getattr(rotary, "head_size", None)
+    if isinstance(raw_head_size, bool) or not isinstance(raw_head_size, int):
+        raise RuntimeError(
+            f"Ascend MoE QK/RoPE requires integer head_size, got {raw_head_size!r}"
+        )
+    head_dim = int(raw_head_size)
     if head_dim not in _MOE_SUPPORTED_HEAD_DIMS:
         raise RuntimeError(
             f"Ascend MoE QK/RoPE requires head_size in {_MOE_SUPPORTED_HEAD_DIMS}, "
             f"got {head_dim}"
         )
     raw_rotary_dim = getattr(rotary, "rotary_dim", None)
+    if raw_rotary_dim is not None and (
+        isinstance(raw_rotary_dim, bool) or not isinstance(raw_rotary_dim, int)
+    ):
+        raise RuntimeError(
+            f"Ascend MoE RoPE rotary_dim must be an int or None, got {raw_rotary_dim!r}"
+        )
     partial_factor = getattr(rotary, "partial_rotary_factor", None)
+    if partial_factor is not None and (
+        isinstance(partial_factor, bool) or not isinstance(partial_factor, (int, float))
+    ):
+        raise RuntimeError(
+            "Ascend MoE RoPE partial_rotary_factor must be a float or None, "
+            f"got {partial_factor!r}"
+        )
     rotary_dim = resolve_rotary_dim(
         head_dim,
         rotary_dim=int(raw_rotary_dim) if raw_rotary_dim is not None else None,
         partial_rotary_factor=float(partial_factor) if partial_factor is not None else None,
     )
-    if not getattr(rotary, "is_neox_style", False):
+    if getattr(rotary, "is_neox_style", None) is not True:
         raise RuntimeError("Ascend MoE RoPE requires GPT-NeoX rotate-half style")
-    theta = float(getattr(rotary, "base"))
+    raw_base = getattr(rotary, "base", None)
+    if raw_base is None:
+        raw_base = getattr(rotary, "rope_theta", None)
+    if isinstance(raw_base, bool) or not isinstance(raw_base, (int, float)):
+        raise RuntimeError(
+            f"Ascend MoE RoPE requires positive finite base/rope_theta, got {raw_base!r}"
+        )
+    theta = float(raw_base)
     if not math.isfinite(theta) or theta <= 0.0:
         raise RuntimeError(f"Ascend MoE RoPE requires positive finite base, got {theta!r}")
-    if float(getattr(rotary, "scaling_factor", 1.0)) != 1.0:
-        raise RuntimeError("Ascend MoE RoPE requires unscaled scaling_factor=1.0")
+    raw_scaling = getattr(rotary, "scaling_factor", None)
+    if raw_scaling is not None:
+        if isinstance(raw_scaling, bool) or not isinstance(raw_scaling, (int, float)):
+            raise RuntimeError(
+                "Ascend MoE RoPE requires unscaled scaling_factor=1.0 or None, "
+                f"got {raw_scaling!r}"
+            )
+        if float(raw_scaling) != 1.0:
+            raise RuntimeError(
+                "Ascend MoE RoPE requires unscaled scaling_factor=1.0 or None, "
+                f"got {raw_scaling!r}"
+            )
 
     raw_section = getattr(rotary, "mrope_section", None)
-    mrope_section = tuple(int(v) for v in raw_section) if raw_section is not None else None
-    mrope_interleaved = bool(getattr(rotary, "mrope_interleaved", False))
+    if raw_section is None:
+        mrope_section: tuple[int, ...] | None = None
+    else:
+        if isinstance(raw_section, (str, bytes)) or not isinstance(raw_section, Iterable):
+            raise RuntimeError(
+                f"Ascend MoE RoPE mrope_section must be a 3-int sequence, got {raw_section!r}"
+            )
+        section_items = list(raw_section)
+        if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in section_items):
+            raise RuntimeError(
+                f"Ascend MoE RoPE mrope_section entries must be positive ints, got {raw_section!r}"
+            )
+        mrope_section = tuple(int(v) for v in section_items)
+    raw_interleaved = getattr(rotary, "mrope_interleaved", None)
+    if raw_interleaved is not None and not isinstance(raw_interleaved, bool):
+        raise RuntimeError(
+            "Ascend MoE RoPE mrope_interleaved must be a bool or None, "
+            f"got {raw_interleaved!r}"
+        )
+    mrope_interleaved = bool(raw_interleaved) if raw_interleaved is not None else False
 
     if norm_op is None or rope_op is None:
         from rl_engine.integrations.common.ascend_qk import _ops
@@ -1711,8 +2008,9 @@ def bind_moe_rollout_qk(
                 raise RuntimeError("Ascend MoE QK norm requires colocated BF16 input and weight")
             if not x.numel():
                 return x
-            eff_weight = _effective_rmsnorm_weight(weight, unit_offset=_unit_offset)
-            return _op(x, eff_weight, eps=_eps)
+            return _apply_moe_rmsnorm(
+                x, weight, eps=_eps, unit_offset=_unit_offset, rms_op=_op
+            )
 
         bound_norms.append((norm, MethodType(_norm_fwd, norm)))
 
@@ -1813,11 +2111,12 @@ def _bind_moe_rmsnorm(module: Any, *, rms_op: Any) -> None:
             or weight.shape != (x.shape[-1],)
         ):
             raise RuntimeError("Ascend MoE block RMSNorm requires matching BF16 input and weight")
-        eff_weight = _effective_rmsnorm_weight(weight, unit_offset=unit_offset)
         if residual is None:
             if not x.numel():
                 return x.clone()
-            return rms_op(x, eff_weight, eps=eps_val)
+            return _apply_moe_rmsnorm(
+                x, weight, eps=eps_val, unit_offset=unit_offset, rms_op=rms_op
+            )
         if (
             x.shape != residual.shape
             or x.device != residual.device
@@ -1827,46 +2126,68 @@ def _bind_moe_rmsnorm(module: Any, *, rms_op: Any) -> None:
         updated = x + residual
         if not updated.numel():
             return updated.clone(), updated
-        return rms_op(updated, eff_weight, eps=eps_val), updated
+        return (
+            _apply_moe_rmsnorm(
+                updated, weight, eps=eps_val, unit_offset=unit_offset, rms_op=rms_op
+            ),
+            updated,
+        )
 
     module.forward = MethodType(forward, module)
 
 
-def bind_moe_rollout_block_norm(model: Any, *, rms_op: Any | None = None) -> None:
-    """Bind MoE decoder RMSNorms (standard or Gemma ``1+w``) and record hybrid layers.
+def bind_moe_rollout_block_norm(
+    model: Any,
+    *,
+    rms_op: Any | None = None,
+    allow_unbound_linear_attention: bool = False,
+) -> None:
+    """Bind MoE decoder RMSNorms (standard or Gemma ``1+w``) and guard hybrid layers.
 
     Explicitly classifies hybrid ``full_attention`` vs ``linear_attention``
-    (GDN) layers on ``model._rl_kernel_moe_layer_binding`` without falsely
-    routing GDN layers through full-attention hooks.
+    (GDN) layers on ``backbone._rl_kernel_moe_layer_binding`` and fails closed
+    when unbound linear-attention layers are present unless
+    ``allow_unbound_linear_attention=True`` is explicitly passed.
     """
 
-    if getattr(model, "start_layer", 0) != 0 or getattr(
-        model, "end_layer", len(model.layers)
-    ) != len(model.layers):
+    backbone = _resolve_moe_backbone(model)
+    layers = getattr(backbone, "layers", None)
+    if layers is None:
+        raise RuntimeError("Ascend MoE block norms require a backbone model exposing layers")
+    if getattr(backbone, "start_layer", 0) != 0 or getattr(
+        backbone, "end_layer", len(layers)
+    ) != len(layers):
         raise RuntimeError("Ascend MoE block norms require PP=1")
-    if rms_op is None:
-        from rl_engine.integrations.common.ascend_block_norm import _op
-
-        rms_op = _op()
 
     full_layers: list[int] = []
     linear_layers: list[int] = []
-    for idx, layer in enumerate(model.layers):
-        _bind_moe_rmsnorm(layer.input_layernorm, rms_op=rms_op)
-        _bind_moe_rmsnorm(layer.post_attention_layernorm, rms_op=rms_op)
+    for idx, layer in enumerate(layers):
         if _classify_moe_decoder_layer(layer) == "linear_attention":
             linear_layers.append(idx)
         else:
             full_layers.append(idx)
-    _bind_moe_rmsnorm(model.norm, rms_op=rms_op)
+
     setattr(
-        model,
+        backbone,
         _MOE_LAYER_BINDING_ATTR,
         {
             "full_attention_layers": tuple(full_layers),
             "linear_attention_layers": tuple(linear_layers),
         },
     )
+    _require_no_unbound_linear_attention(
+        backbone, allow_unbound_linear_attention=allow_unbound_linear_attention
+    )
+
+    if rms_op is None:
+        from rl_engine.integrations.common.ascend_block_norm import _op
+
+        rms_op = _op()
+
+    for layer in layers:
+        _bind_moe_rmsnorm(layer.input_layernorm, rms_op=rms_op)
+        _bind_moe_rmsnorm(layer.post_attention_layernorm, rms_op=rms_op)
+    _bind_moe_rmsnorm(backbone.norm, rms_op=rms_op)
 
 
 def install_qwen_moe_ascend_attention(
@@ -2042,8 +2363,14 @@ def install_qwen_moe_ascend_block_norm(
     *,
     model_classes: Iterable[type[Any]] | None = None,
     bind_fn: Callable[[Any], None] | None = None,
+    allow_unbound_linear_attention: bool = False,
 ) -> Callable[[], None]:
-    """Bind Qwen3 / Qwen3.5 / Qwen3.6 MoE decoder RMSNorms and BF16 residuals."""
+    """Bind Qwen3 / Qwen3.5 / Qwen3.6 MoE decoder RMSNorms and guard hybrid GDN.
+
+    Enforces fail-closed rejection of unbound ``linear_attention_layers`` both
+    at model instantiation (``__init__``) and in production ``forward()`` unless
+    ``allow_unbound_linear_attention=True`` is explicitly requested.
+    """
 
     resolved = tuple(
         dict.fromkeys(
@@ -2055,11 +2382,19 @@ def install_qwen_moe_ascend_block_norm(
 
     from rl_engine.integrations.common.ascend_block_norm import install
 
-    target_bind = bind_moe_rollout_block_norm if bind_fn is None else bind_fn
+    def default_bind(instance: Any) -> None:
+        bind_moe_rollout_block_norm(
+            instance, allow_unbound_linear_attention=allow_unbound_linear_attention
+        )
+
+    target_bind = default_bind if bind_fn is None else bind_fn
 
     def guarded_bind(instance: Any) -> None:
         if getattr(instance, _MOE_ASCEND_BLOCK_NORM_BOUND_ATTR, False):
             return
+        _require_no_unbound_linear_attention(
+            instance, allow_unbound_linear_attention=allow_unbound_linear_attention
+        )
         target_bind(instance)
         setattr(instance, _MOE_ASCEND_BLOCK_NORM_BOUND_ATTR, True)
 
@@ -2073,12 +2408,71 @@ def install_qwen_moe_ascend_block_norm(
     try:
         for cls in resolved:
             restorers.append(install(cls, guarded_bind))
+            if hasattr(cls, "forward") and not hasattr(cls, _MOE_MODEL_FWD_PATCH_MARKER):
+                owned_fwd = "forward" in vars(cls)
+                original_fwd = cls.forward
+
+                def wrapped_fwd(
+                    instance: Any,
+                    *args: Any,
+                    _original_fwd: Any = original_fwd,
+                    _allow_unbound: bool = allow_unbound_linear_attention,
+                    **kwargs: Any,
+                ) -> Any:
+                    _require_no_unbound_linear_attention(
+                        instance, allow_unbound_linear_attention=_allow_unbound
+                    )
+                    return _original_fwd(instance, *args, **kwargs)
+
+                setattr(cls, _MOE_MODEL_FWD_PATCH_MARKER, original_fwd)
+                cls.forward = wrapped_fwd
+
+                def _make_fwd_restore(
+                    target_cls: type[Any],
+                    wrapped_fn: Any,
+                    orig_fn: Any,
+                    was_owned: bool,
+                ) -> Callable[[], None]:
+                    def _restore_fwd() -> None:
+                        if getattr(target_cls, "forward", None) is wrapped_fn:
+                            if was_owned:
+                                target_cls.forward = orig_fn
+                            else:
+                                delattr(target_cls, "forward")
+                            if hasattr(target_cls, _MOE_MODEL_FWD_PATCH_MARKER):
+                                delattr(target_cls, _MOE_MODEL_FWD_PATCH_MARKER)
+
+                    return _restore_fwd
+
+                restorers.append(_make_fwd_restore(cls, wrapped_fwd, original_fwd, owned_fwd))
             hooks.append(f"{cls.__module__}.{cls.__name__}.ascend_block_norm")
         _record_hook_entries(integration, "attention", hooks)
     except Exception:
         restore()
         raise
     return restore
+
+
+def _iter_model_submodules(model: Any) -> list[Any]:
+    if hasattr(model, "modules") and callable(model.modules):
+        return list(model.modules())
+    visited: list[Any] = []
+    seen: set[int] = set()
+    stack: list[Any] = [model]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        visited.append(cur)
+        for attr in ("language_model", "model", "lm_head", "self_attn", "qkv_proj", "o_proj"):
+            child = getattr(cur, attr, None)
+            if child is not None:
+                stack.append(child)
+        layers = getattr(cur, "layers", None)
+        if isinstance(layers, (list, tuple)):
+            stack.extend(layers)
+    return visited
 
 
 def assert_qwen_moe_rollout_hooks_active(
@@ -2142,7 +2536,7 @@ def assert_qwen_moe_rollout_hooks_active(
             summary["attention_calls"] = int(attn_entry["call_count"])
 
     if model is not None:
-        modules = list(model.modules()) if hasattr(model, "modules") else [model]
+        modules = _iter_model_submodules(model)
         for sub in modules:
             marker = getattr(sub, STRICT_PROJECTION_MARKER, None)
             if marker == "qkv":
@@ -2152,18 +2546,7 @@ def assert_qwen_moe_rollout_hooks_active(
             elif marker == "lm_head":
                 summary["marked_lm_heads"] += 1
 
-        unbound_linear: list[int] = []
-        backbone = getattr(model, "model", model)
-        layers = getattr(backbone, "layers", None)
-        if layers is not None:
-            for idx, layer in enumerate(layers):
-                if _classify_moe_decoder_layer(layer) == "linear_attention":
-                    linear_mod = getattr(layer, "linear_attn", layer)
-                    if not getattr(linear_mod, _MOE_GDN_BOUND_ATTR, False):
-                        unbound_linear.append(idx)
-        elif hasattr(backbone, _MOE_LAYER_BINDING_ATTR):
-            binding = getattr(backbone, _MOE_LAYER_BINDING_ATTR)
-            unbound_linear.extend(binding.get("linear_attention_layers", ()))
+        unbound_linear = list(_find_unbound_linear_attention_layers(model))
 
         if unbound_linear:
             summary["unbound_linear_attention_layers"] = tuple(unbound_linear)
@@ -2203,6 +2586,7 @@ __all__ = [
     "discover_qwen_moe_block_classes",
     "discover_qwen_moe_causal_lm_classes",
     "discover_qwen_moe_model_classes",
+    "discover_qwen_moe_quant_method_classes",
     "extract_qwen3_moe_weights",
     "install_qwen_moe_ascend_attention",
     "install_qwen_moe_ascend_block_norm",
@@ -2212,5 +2596,6 @@ __all__ = [
     "patch_qwen_moe_attention_projections",
     "patch_qwen_moe_compute_logits",
     "patch_qwen_moe_ffn",
+    "patch_qwen_moe_weight_loading",
     "route_tokens_deterministic",
 ]
