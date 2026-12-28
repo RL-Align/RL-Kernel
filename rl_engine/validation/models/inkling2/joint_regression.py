@@ -271,19 +271,26 @@ def v_ablations(work: Path, tag: str, gate: Gate):
     return (PASS, "A0-A7 PASS") if not bad else (FAIL, f"not PASS: {bad}")
 
 
+W0_TESTS = ("cpu",) + tuple(
+    f"test_inkling2_{suite}_{n}" for n in (4, 2, 1) for suite in ("ep", "fsdp")
+)
+
+
 def v_ws2_w0(work: Path, tag: str, gate: Gate):
-    run = work / "ink56-ws2" / "runs" / f"w0_preflight-{tag}"
-    if not run.is_dir():
-        return NOT_RUN, "no W0 run dir"
-    rcs = []
-    for path in sorted(run.glob("*.txt")) + sorted(run.glob("*.log")):
-        rcs += re.findall(r"pytest [\w ]*?rc=(\d+)", _read(path) or "")
-    if len(rcs) < 7:  # cpu + EP and FSDP2 on 4, 2 and 1 cards
-        return FAIL, f"only {len(rcs)} pytest results"
+    # the W0 script reports its return codes on stdout, kept by gpu_tier.sbatch as its log
+    text = _read(work / "joint" / tag / "gates" / "ws2.W0.log")
+    if text is None:
+        return NOT_RUN, "no W0 log"
+    # whole lines only: the script runs under `set -x`, which echoes every command as well
+    rcs = dict(re.findall(r"^pytest (\w+) rc=(\d+)\s*$", text, re.M))
+    if not rcs:
+        return NOT_RUN, "no pytest result in the W0 log"
+    missing = [t for t in W0_TESTS if t not in rcs]
+    if missing:
+        return FAIL, f"no result for {', '.join(missing)}"
+    bad = [t for t in rcs if rcs[t] != "0"]
     return (
-        (PASS, f"{len(rcs)} pytest results rc=0")
-        if set(rcs) == {"0"}
-        else (FAIL, "a pytest rc != 0")
+        (FAIL, f"rc != 0: {', '.join(bad)}") if bad else (PASS, f"{len(rcs)} pytest results rc=0")
     )
 
 

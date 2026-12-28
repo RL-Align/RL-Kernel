@@ -465,14 +465,18 @@ def _green_run(work, tag, profile="full"):
             m1 / f"real_{a}.json",
             json.dumps({"bit_mismatches": 0, "nonfinite": 0, "ops": {"attention": "triton"}}),
         )
-    w0 = work / f"ink56-ws2/runs/w0_preflight-{tag}"
-    _write(
-        w0 / "stage.log",
-        "pytest cpu rc=0\n"
-        + "".join(
-            f"pytest test_inkling2_{k}_{n} rc=0\n" for k in ("ep", "fsdp") for n in (4, 2, 1)
-        ),
-    )
+    _write(work / f"joint/{tag}/gates/ws2.W0.log", _w0_log())
+
+
+def _w0_log(skip=(), failed=()):
+    """What w0_preflight.sh prints: under `set -x`, so every command is echoed too."""
+    names = ["cpu"] + [f"test_inkling2_{k}_{n}" for n in (4, 2, 1) for k in ("ep", "fsdp")]
+    out = ""
+    for name in names:
+        if name not in skip:
+            line = f"pytest {name} rc={int(name in failed)}"
+            out += f"+ echo '{line}'\n{line}\n1 passed in 1.00s\n"
+    return out
 
 
 def test_a_green_run_is_one_pass(tmp_path):
@@ -514,7 +518,9 @@ def test_an_empty_run_is_not_a_pass(tmp_path):
             json.dumps({"bit_mismatches": 0, "ops": {"a": "native:x"}}),
             "miles.M1",
         ),
-        ("ink56-ws2/runs/w0_preflight-t/stage.log", "pytest cpu rc=0\n", "ws2.W0"),
+        ("joint/t/gates/ws2.W0.log", "gpu_check busy: visible=4 gpu0=2000MiB\n", "ws2.W0"),
+        ("joint/t/gates/ws2.W0.log", _w0_log(skip=("test_inkling2_ep_4",)), "ws2.W0"),
+        ("joint/t/gates/ws2.W0.log", _w0_log(failed=("test_inkling2_fsdp_1",)), "ws2.W0"),
     ],
 )
 def test_one_failing_gate_fails_the_summary_and_only_that_gate(tmp_path, path, text, gate):
