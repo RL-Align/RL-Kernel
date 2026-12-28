@@ -17,6 +17,8 @@
 #include <cuda_runtime.h>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cmath>
 #include <cstdint>
@@ -473,6 +475,9 @@ std::vector<torch::Tensor> k31_miles_independent_selected_logp(
         logits.scalar_type() == torch::kBFloat16 || logits.scalar_type() == torch::kFloat32,
         "logits must be bfloat16 or float32");
 
+    TORCH_CHECK(logits.device() == token_ids.device(), "token_ids must be on logits device");
+    TORCH_CHECK(logits.size(1) > 0, "vocabulary cannot be empty");
+    const c10::cuda::CUDAGuard guard(logits.device());
     const int64_t num_tokens = logits.size(0);
     const int64_t vocab = logits.size(1);
     auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(logits.device());
@@ -526,6 +531,7 @@ std::vector<torch::Tensor> k31_miles_independent_selected_logp(
                     out_lse.data_ptr<float>());
         }
     }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {out_logp, out_lse};
 }
 
@@ -540,12 +546,14 @@ torch::Tensor k31_miles_logp_audit_compare(
     TORCH_CHECK(trainer_logp.scalar_type() == torch::kFloat32 && rollout_logp.scalar_type() == torch::kFloat32,
                 "logp tensors must be float32");
 
+    TORCH_CHECK(trainer_logp.device() == rollout_logp.device(), "logp tensors must share a device");
+    const c10::cuda::CUDAGuard guard(trainer_logp.device());
     const int64_t num_tokens = trainer_logp.size(0);
     const uint8_t* mask_ptr = nullptr;
     torch::Tensor mask_c;
-    if (active_mask.has_value() && active_mask->numel() > 0) {
+    if (active_mask.has_value()) {
         mask_c = active_mask->to(torch::kUInt8).contiguous();
-        TORCH_CHECK(mask_c.is_cuda() && mask_c.dim() == 1 && mask_c.size(0) == num_tokens,
+        TORCH_CHECK(mask_c.device() == trainer_logp.device() && mask_c.dim() == 1 && mask_c.size(0) == num_tokens,
                     "active_mask must be CUDA 1D [T]");
         mask_ptr = mask_c.data_ptr<uint8_t>();
     }
@@ -568,9 +576,11 @@ torch::Tensor k31_miles_logp_audit_compare(
         mask_ptr,
         num_tokens,
         b_stats.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     k31_miles_logp_audit_stage2_kernel<<<1, 256, 0, stream>>>(
         b_stats.data_ptr<int64_t>(),
         num_blocks,
         out_stats.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out_stats;
 }

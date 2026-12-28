@@ -47,8 +47,10 @@ def _make(T, k, H, dtype, seed=0, wdtype=torch.float32):
     return prefix, block, nw, pw, dout
 
 
-def _run(prefix, block, nw, pw, dout, H):
-    leaves = [t.detach().clone().requires_grad_(True) for t in (prefix, block, nw, pw)]
+def _run(prefix, block, nw, pw, dout, H, clone=True):
+    """Forward + backward; ``clone=False`` keeps the caller's storage and so its alignment."""
+    leaves = [t.detach() for t in (prefix, block, nw, pw)]
+    leaves = [(t.clone() if clone else t).requires_grad_(True) for t in leaves]
     out = attn_res_mix(*leaves, contract=_contract(H))
     out.backward(dout)
     return out.detach(), [t.grad for t in leaves]
@@ -198,7 +200,7 @@ def test_misaligned_storage_gives_same_bits(dtype, H):
         return view
 
     sh = [shifted(a) for a in args]
-    o2, g2 = _run(*sh, H)
+    o2, g2 = _run(*sh, H, clone=False)
     assert _same(o2, out)
     for a, b in zip(grads, g2, strict=True):
         assert _same(a, b)
@@ -237,6 +239,26 @@ def test_fail_closed():
         attn_res_mix(p, b, nw, pw, contract="attn-res-cuda-v1")
     with pytest.raises(ValueError):
         AttnResContract(hidden=H, eps=EPS, profile="attn-res-triton-v1")
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
+def test_kernel_rejects_tensors_on_another_device():
+    from rl_engine.backends.cuda.norm.attn_res import backend
+
+    H, T, k = 96, 4, 3
+    prefix, block, _, _, dout = _make(T, k, H, torch.float32)
+    sw, rows = prefix.new_ones(H), prefix.new_empty(T, H)
+    stats = prefix.new_empty(3, T, k + 1)
+    fwd = [prefix, block, sw, EPS, torch.empty_like(prefix), stats]
+    bwd = [prefix, block, sw, dout, stats, torch.empty_like(prefix), torch.empty_like(block), rows]
+    backend().attn_res_fwd(*fwd)
+    backend().attn_res_bwd(*bwd)
+    for fn, args in ((backend().attn_res_fwd, fwd), (backend().attn_res_bwd, bwd)):
+        for i in range(1, len(args)):
+            if isinstance(args[i], torch.Tensor):
+                moved = [*args[:i], args[i].to("cuda:1"), *args[i + 1 :]]
+                with pytest.raises(RuntimeError, match="must be on cuda:0"):
+                    fn(*moved)
 
 
 def test_empty_batch():
@@ -290,6 +312,9 @@ def test_boundary_chain_fp32_forward_backward_vs_fp64(L):
 
 
 def test_boundary_chain_bf16_vs_fp64_loose_and_finite():
+    # No FP64 bound on the gradients: BF16 rounding through 14 layers makes their error depend on
+    # the seed (0.2 to >1 relative). The bitwise rerun below covers the BF16 chain backward and
+    # test_backward_vs_fp64 the accuracy of one BF16 mix.
     (out, xs, p, trace), (ref, x64, pr) = _chain(torch.bfloat16, 14, 256, 24, seed=7)
     assert out.dtype == torch.bfloat16
     assert _rel(out, ref) < 1.5e-1
@@ -297,10 +322,11 @@ def test_boundary_chain_bf16_vs_fp64_loose_and_finite():
     assert all(torch.isfinite(w.grad).all() for w in p.leaves() if w.grad is not None)
 
 
-def test_boundary_chain_is_run_to_run_bitwise():
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_boundary_chain_is_run_to_run_bitwise(dtype):
     L, H, T = 14, 256, 24
-    a = _chain(torch.float32, L, H, T, seed=9)[0]
-    b = _chain(torch.float32, L, H, T, seed=9)[0]
+    a = _chain(dtype, L, H, T, seed=9)[0]
+    b = _chain(dtype, L, H, T, seed=9)[0]
     assert _same(a[0], b[0]) and _same(a[1].grad, b[1].grad)
     for wa, wb in zip(a[2].leaves(), b[2].leaves(), strict=True):
         assert (wa.grad is None) == (wb.grad is None)
