@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from rl_engine.backends.cuda.gemm.wan_token_linear import wan_token_linear
+from rl_engine.backends.shared.triton.modulation import row_product
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.models.qwen_image21.shared_modulation import (
     block_modulation,
@@ -436,6 +437,159 @@ def test_last_row_adds_the_samples_in_order(device):
         assert share > 0, name
 
 
+def cancelling(seed, batch, tokens, width):
+    """Update, output gradient and mask with row gradients of zero, but for the FP32 roundings.
+
+    Tokens are paired at random. A pair has one update and opposite output gradients. What is
+    left of the sum depends on its order, and BF16 keeps it. Random values hide the order.
+    """
+    generator = torch.Generator().manual_seed(seed)
+    pairs = torch.randperm(tokens, generator=generator)[: tokens // 2 * 2].view(2, -1)
+    update, cotangent = draw(seed + 1, batch, tokens, width), draw(seed + 2, batch, tokens, width)
+    mask = torch.rand(tokens, generator=generator) < 0.6
+    update[:, pairs[1]], cotangent[:, pairs[1]] = update[:, pairs[0]], -cotangent[:, pairs[0]]
+    mask[pairs[1]] = mask[pairs[0]]
+    if tokens % 2:  # the token without a partner
+        cotangent[:, torch.ones(tokens).index_fill(0, pairs.flatten(), 0).bool()] *= 2.0**-20
+    return update, cotangent, mask
+
+
+def bits(x):
+    """Zeros with another sign count as different."""
+    return x.cpu().view(torch.int16)
+
+
+def tree(products, chunk=64):
+    """Pairs of neighbours in each chunk of tokens, padded with zeros; then the chunks in order."""
+    total = None
+    for start in range(0, len(products), chunk):
+        level = list(products[start : start + chunk])
+        level += [torch.zeros_like(products[0])] * (chunk - len(level))
+        while len(level) > 1:
+            level = [a + b for a, b in zip(level[::2], level[1::2])]
+        total = level[0] if total is None else total + level[0]
+    return total
+
+
+@pytest.mark.parametrize("masked", [True, False])
+@pytest.mark.parametrize("tokens", [1, 64, 65, 200])
+def test_row_gradient_order(device, tokens, masked):
+    """The order of the FP32 sum is part of the result, and the same on CPU and CUDA."""
+    batch, width = 3, 130
+    update, cotangent, mask = cancelling(80, batch, tokens, width)
+    x, gate = draw(84, batch, tokens, width), draw(85, batch + masked, width)
+    where = mask.to(device) if masked else None
+    inputs = [t.to(device) for t in (x, update, gate)]
+    actual = run(lambda *a: gated_residual(*a, where), inputs, cotangent)[3]
+    products = cotangent.float() * update.float()
+
+    def rows_of(add):
+        if not masked:
+            return torch.stack([add(p) for p in products]).to(BF16)
+        keep = mask[:, None]
+        last = add(torch.where(keep, 0.0, products[0]))
+        for p in products[1:]:
+            last = last + add(torch.where(keep, 0.0, p))
+        return torch.stack([*(add(torch.where(keep, p, 0.0)) for p in products), last]).to(BF16)
+
+    assert torch.equal(bits(actual), bits(rows_of(tree)))
+    if tokens == 200:  # up to 96 tokens, chunks of 32 and 64 add in the same order
+        wrong = {
+            "torch.sum": lambda p: p.sum(0),
+            "left fold": sum,
+            "chunks of 32": lambda p: tree(p, 32),
+            "FP64": lambda p: p.double().sum(0).float(),
+            "from the last token": lambda p: tree(p.flip(0)),
+        }
+        for name, add in wrong.items():
+            share = (rows_of(add) != actual).double().mean().item()
+            print(f"wrong, {name}: {share:.1%} changed")
+            assert share > 0.1, name
+
+
+@needs_gpu
+@pytest.mark.parametrize("masked", [True, False])
+@pytest.mark.parametrize("tokens, rms", [(1, 1.0), (64, 1.0), (200, 1.0), (65, 2.0**-65)])
+def test_kernel_bits(monkeypatch, tokens, rms, masked):
+    """The Triton kernels and the PyTorch operations give the same bits, subnormals included."""
+    pytest.importorskip("triton")
+    batch, width = 3, 130
+    update, cotangent, mask = (t.cuda() for t in cancelling(90, batch, tokens, width))
+    x = draw(94, batch, tokens, width, rms=rms * rms).cuda()
+    wide = draw(95, batch + masked, 4 * width, rms=rms).cuda()
+    update, cotangent, mask = update * rms, cotangent * rms, mask if masked else None
+    launches = []
+    launch = row_product._launch
+    monkeypatch.setattr(
+        row_product, "_launch", lambda *a, **k: (launches.append(1), launch(*a, **k))
+    )
+
+    def both(call, inputs):
+        launches.clear()
+        kernel = run(call, inputs, cotangent)
+        assert len(launches) == 3  # forward, backward, fold
+        with monkeypatch.context() as patch:
+            patch.setattr(row_product, "HAS_TRITON", False)
+            native = run(call, inputs, cotangent)
+        assert len(launches) == 3
+        for i, (a, b) in enumerate(zip(kernel, native)):
+            assert torch.equal(bits(a), bits(b)), i
+
+    both(lambda x, y, v: gated_residual(x, y, v[:, width : 2 * width], mask), [x, update, wide])
+    both(lambda x, v: modulated_norm(x, v[:, :width], mask), [update, wide])
+    # Layouts with gaps
+    gaps = None if mask is None else mask.repeat_interleave(2)[::2]
+    both(
+        lambda x, y, v: gated_residual(x.mT, y.mT, v.mT, gaps),
+        [x.mT.contiguous(), update.mT.contiguous(), wide[:, :width].mT.contiguous()],
+    )
+
+
+@pytest.mark.parametrize("dtype", [BF16, FP64])
+def test_default_dtype(device, dtype):
+    """The default dtype of the process does not reach the sums."""
+    update, cotangent, mask = cancelling(97, 2, 200, 130)
+    inputs = [t.to(device) for t in (draw(98, 2, 200, 130), update, draw(99, 3, 130))]
+    call = lambda *a: gated_residual(*a, mask.to(device))  # noqa: E731
+    expected = run(call, inputs, cotangent)
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        actual = run(call, inputs, cotangent)
+    finally:
+        torch.set_default_dtype(default)
+    for i, (a, b) in enumerate(zip(actual, expected)):
+        assert torch.equal(bits(a), bits(b)), i
+
+
+@pytest.mark.parametrize("name", ["norm", "residual"])
+def test_second_derivative(device, name):
+    """A kernel cannot be differentiated: its result would act as a constant, without an error."""
+    x, update, rows, _ = state_and_rows(100, device)
+    rows = rows[:, :SMALL]
+    if name == "norm":
+        call, ref, inputs = modulated_norm, ref_norm, [x, rows]
+    else:
+        call, ref, inputs = gated_residual, ref_residual, [x, update, rows]
+
+    def derivatives(call, inputs, mask):
+        leaves = [t.detach().clone().requires_grad_() for t in inputs]
+        loss = call(*leaves, mask).to(FP64).square().sum()
+        plain = torch.autograd.grad(loss, leaves, retain_graph=True)
+        first = torch.autograd.grad(loss, leaves, create_graph=True)
+        for i, (a, b) in enumerate(zip(first, plain)):
+            assert torch.equal(a, b), i
+        second = torch.autograd.grad(sum(g.to(FP64).square().sum() for g in first), leaves)
+        return [g.cpu().to(FP64) for g in second]
+
+    actual = derivatives(call, inputs, MASK.to(device))
+    expected = derivatives(ref, [t.cpu().to(FP64) for t in inputs], MASK)
+    for i, (a, b) in enumerate(zip(actual, expected)):
+        error = ((a - b).norm() / b.norm()).item()
+        print(f"{name}, input {i}: {error:.2%} of the norm")
+        assert error < 0.05, i
+
+
 @pytest.mark.parametrize("name", ["norm", "residual"])
 def test_rows(device, name):
     """Each token reads the row of its own sample, or the last row."""
@@ -513,7 +667,7 @@ def test_saved_memory(device):
 
 @pytest.mark.parametrize("prefix, target", [(12, 20), (50, 1024), (176, 4096)])
 def test_prefix_and_target_apart(rows_device, prefix, target):
-    """The prefix, the target or one sample alone gives the joint bits, forward and backward.
+    """The prefix, the target or one sample alone gives the joint output and token gradient bits.
 
     The gradient of a modulation row is a sum over tokens. It is the same for a sample alone.
     """

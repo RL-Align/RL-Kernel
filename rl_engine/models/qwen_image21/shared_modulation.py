@@ -17,11 +17,13 @@ Every operation above rounds to BF16, the SiLU included. The gradients differ
 from autograd in four places: the projection has the backward of
 ``wan_token_linear``, the blocks add up in block order
 (:func:`~rl_engine.ops.autograd.shared_fan_out.fan_out`), the gradient of a
-modulation row is an FP32 sum over its tokens with one rounding, and the
+modulation row is an FP32 sum over its tokens in a fixed order with one rounding
+(:mod:`~rl_engine.backends.shared.triton.modulation.row_product`), and the
 derivative of tanh is computed in FP32.
 
-The FP32 sums for each row follow ``gate_residual`` on ``test-h3``
-(``rl_engine/reference/minimax_h3/gate_residual.py`` by Wenbo Ji, RFC #420).
+One FP32 sum for each row follows ``gate_residual`` on ``test-h3``
+(``rl_engine/reference/minimax_h3/gate_residual.py`` by Wenbo Ji, RFC #420). The
+order differs: that sum adds the batch first, this one each sample by itself.
 
 Rows and mask, the same for every function here: with ``mask=None`` there is one
 row for each sample. With a bool ``mask`` ``[S]``, shared by the batch, there are
@@ -46,6 +48,7 @@ import torch
 import torch.nn.functional as F
 
 from rl_engine.backends.cuda.gemm.wan_token_linear import wan_token_linear
+from rl_engine.backends.shared.triton.modulation import row_product
 from rl_engine.ops.autograd.shared_fan_out import fan_out
 
 _EPS = 1e-6
@@ -122,33 +125,43 @@ def _select(rows: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
     return torch.where(mask.view(1, -1, 1), rows[:-1].unsqueeze(1), rows[-1:].unsqueeze(0))
 
 
+def _use_triton(value: torch.Tensor) -> bool:
+    return row_product.HAS_TRITON and value.is_cuda
+
+
 class _RowProduct(torch.autograd.Function):
-    """``y * rows[token]``; keeps the rows and the mask, not a row for each token."""
+    """``y * rows[token]``, plus ``x`` if given; keeps the rows and the mask, not a row per token.
+
+    On CUDA Triton kernels do both directions. Without Triton, and on CPU, the same
+    operations run in PyTorch, with the same bits, except for the payload of a NaN.
+    A backward with ``create_graph=True`` also runs in PyTorch: autograd cannot
+    differentiate a kernel, and would return wrong second derivatives without an error.
+    """
 
     @staticmethod
-    def forward(ctx, y, rows, mask):
-        ctx.save_for_backward(y if ctx.needs_input_grad[1] else None, rows, mask)
-        return y * _select(rows, mask)
+    def forward(ctx, x, y, rows, mask):
+        ctx.save_for_backward(y if ctx.needs_input_grad[2] else None, rows, mask)
+        if _use_triton(y):
+            return row_product.forward(x, y, rows, mask)
+        product = y * _select(rows, mask)
+        return product if x is None else x + product
 
     @staticmethod
     def backward(ctx, grad):
         y, rows, mask = ctx.saved_tensors
-        grad_y = grad * _select(rows, mask) if ctx.needs_input_grad[0] else None
-        if not ctx.needs_input_grad[1]:
-            return grad_y, None, None
-        # One sample at a time: a sum over the batch can change the bits of a sample.
-        real, zero = [], None
-        for sample_grad, sample_y in zip(grad, y):
-            product = sample_grad.float() * sample_y.float()
-            if mask is None:
-                real.append(product.sum(0))
-                continue
-            keep = mask.unsqueeze(1)
-            real.append(torch.where(keep, product, 0.0).sum(0))
-            rest = torch.where(keep, 0.0, product).sum(0)
-            zero = rest if zero is None else zero + rest
-        sums = torch.stack(real if zero is None else [*real, zero])
-        return grad_y, sums.to(rows.dtype), None
+        need_x, need_y, need_rows, _ = ctx.needs_input_grad
+        grad_y = grad_rows = None
+        if _use_triton(grad) and not torch.is_grad_enabled():
+            if need_y or need_rows:
+                grad_y, grad_rows = row_product.backward(
+                    grad, y, rows, mask, grad_y=need_y, sums=need_rows
+                )
+        else:
+            if need_y:
+                grad_y = grad * _select(rows, mask)
+            if need_rows:
+                grad_rows = row_product.row_sums_reference(grad, y, mask).to(rows.dtype)
+        return grad if need_x else None, grad_y, grad_rows, None
 
 
 class _GateTanh(torch.autograd.Function):
@@ -202,9 +215,8 @@ def block_modulation(rows: torch.Tensor) -> BlockModulation:
     if rows.shape[1] % 4:
         raise ValueError(f"rows must have a width divisible by 4, got {rows.shape[1]}")
     scale_1, gate_1, scale_2, gate_2 = rows.chunk(4, dim=-1)
-    return BlockModulation(
-        1 + scale_1, _GateTanh.apply(gate_1), 1 + scale_2, _GateTanh.apply(gate_2)
-    )
+    tanh = _GateTanh.apply if rows.requires_grad and torch.is_grad_enabled() else torch.tanh
+    return BlockModulation(1 + scale_1, tanh(gate_1), 1 + scale_2, tanh(gate_2))
 
 
 @_eager
@@ -220,9 +232,12 @@ def modulated_norm(
 
     _check_rows("factor", x, factor, mask)
     _check_width("factor", x, factor)
-    with torch.autocast(x.device.type, enabled=False):
+    if torch.is_autocast_enabled(x.device.type):
+        with torch.autocast(x.device.type, enabled=False):
+            normed = F.layer_norm(x, (x.shape[2],), eps=_EPS)
+    else:
         normed = F.layer_norm(x, (x.shape[2],), eps=_EPS)
-    return _RowProduct.apply(normed, factor, mask)
+    return _RowProduct.apply(None, normed, factor, mask)
 
 
 @_eager
@@ -246,7 +261,7 @@ def gated_residual(
             f"update must be {tuple(x.shape)} on {x.device}, "
             f"got {tuple(update.shape)} on {update.device}"
         )
-    return x + _RowProduct.apply(update, gate, mask)
+    return _RowProduct.apply(x, update, gate, mask)
 
 
 @_eager
