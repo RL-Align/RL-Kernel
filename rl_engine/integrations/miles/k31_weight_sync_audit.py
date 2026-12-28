@@ -119,7 +119,7 @@ def audit_adapter_shard_ref(
     prev_shard: torch.Tensor | None = None,
     salt: int = 0,
 ) -> AdapterShardTelemetry:
-    """Exact PyTorch reference for delta/non-finite telemetry + deterministic CPU digest."""
+    """Reference telemetry. CPU SHA256-64 and GPU digests are separate profiles."""
     import hashlib
 
     cur = cur_shard.detach().contiguous()
@@ -342,8 +342,25 @@ class MilesK31WeightSyncAuditor:
             param_name=param_name,
             telemetry=tel,
         )
-        self._trainer_receipts[(policy_version, param_name, ep_rank)] = receipt
+        self.register_trainer_receipt(receipt)
         return receipt
+
+    def register_trainer_receipt(self, receipt: ExpertShardReceipt) -> None:
+        """Register a receipt transported alongside its shard by the Miles caller."""
+        per = self.num_experts // self.ep_world
+        if (
+            not is_allowed_k31_adapter_key(receipt.param_name)
+            or receipt.ep_world != self.ep_world
+            or not 0 <= receipt.ep_rank < self.ep_world
+            or receipt.expert_start != receipt.ep_rank * per
+            or receipt.expert_end != (receipt.ep_rank + 1) * per
+            or (self.strict and receipt.telemetry.non_finite_count != 0)
+        ):
+            raise MilesWeightSyncAuditError("invalid trainer receipt")
+        key = (receipt.policy_version, receipt.param_name, receipt.ep_rank)
+        if key in self._trainer_receipts and self._trainer_receipts[key] != receipt:
+            raise MilesWeightSyncAuditError("conflicting trainer receipt")
+        self._trainer_receipts[key] = receipt
 
     def audit_rollout_post_receive(
         self,
