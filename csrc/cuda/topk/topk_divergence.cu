@@ -43,6 +43,13 @@ constexpr int kMaxK = kThreads * kItems;  // 2048
 using Sort = cub::BlockRadixSort<uint32_t, kThreads, kItems>;
 using Reduce = cub::BlockReduce<int, kThreads>;
 
+// CUDA 13's CCCL no longer exposes cub::Min as a public functor.
+struct MinOp {
+  __device__ __forceinline__ int operator()(int lhs, int rhs) const {
+    return lhs < rhs ? lhs : rhs;
+  }
+};
+
 __device__ __forceinline__ int norm(int v) { return v < 0 ? -1 : v; }
 
 // Number of items in `mine` (valid ones) absent from the ascending `sorted` array.
@@ -99,7 +106,7 @@ __global__ void __launch_bounds__(kThreads)
     vb[i] = pos < k ? norm(br[pos]) : -1;
     if (va[i] != vb[i] && pos < first) first = pos;
   }
-  first = Reduce(tmp.reduce).Reduce(first, cub::Min());
+  first = Reduce(tmp.reduce).Reduce(first, MinOp{});
   if (threadIdx.x == 0) broadcast = first;
   __syncthreads();
   first = broadcast;
@@ -192,7 +199,7 @@ __global__ void __launch_bounds__(kThreads)
     vb[i] = pos < k ? norm(br[pos]) : -1;
     if (va[i] != vb[i] && pos < first) first = pos;
   }
-  first = Reduce(reduce_tmp).Reduce(first, cub::Min());
+  first = Reduce(reduce_tmp).Reduce(first, MinOp{});
   if (threadIdx.x == 0) broadcast = first;
   __syncthreads();
   first = broadcast;
