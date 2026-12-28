@@ -502,20 +502,6 @@ class Qwen3VLLayer50Conditioner:
         )
 
 
-class CallableTextConditioner:
-    """Adapter for a conditioner function ``request -> (prompt_embeds, text_token_tags)``."""
-
-    def __init__(self, fn: Callable[[TextRequest], Any], identity: Mapping[str, Any]) -> None:
-        self.fn = fn
-        self.identity = dict(identity)
-
-    def encode(self, request: TextRequest) -> TextConditions:
-        embeds, tags = self.fn(request)
-        return TextConditions(
-            embeds, torch.as_tensor(tags, dtype=torch.long), {"source": "callable", **self.identity}
-        )
-
-
 # --- dual schedule and the released Euler step --------------------------------------------
 
 
