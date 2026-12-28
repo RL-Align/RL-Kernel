@@ -70,13 +70,16 @@ __device__ __forceinline__ void store8(__nv_bfloat16* p, const float (&v)[kVec])
 
 template <typename RowT, typename OutT>
 __global__ void __launch_bounds__(kThreads)
-    combine_kernel(const RowT* __restrict__ rows, int64_t row_stride,
+    combine_kernel(const RowT* __restrict__ rows, int64_t row_stride, int64_t row_count,
                    const int64_t* __restrict__ inv, int slots, int hidden,
                    OutT* __restrict__ out, int64_t out_stride) {
   const int64_t t = blockIdx.x;
   const int col = (blockIdx.y * kThreads + threadIdx.x) * kVec;
   if (col >= hidden) return;
   const int64_t* idx = inv + t * slots;
+  for (int s = 0; s < slots; ++s) {
+    CUDA_KERNEL_ASSERT(idx[s] >= 0 && idx[s] < row_count);
+  }
   float acc[kVec], v[kBatch][kVec];
   load8(rows + idx[0] * row_stride + col, acc);
   for (int s0 = 1; s0 < slots; s0 += kBatch) {
@@ -114,7 +117,7 @@ void launch(const torch::Tensor& rows, const torch::Tensor& inv, torch::Tensor& 
   const dim3 grid(static_cast<unsigned>(tokens),
                   static_cast<unsigned>((hidden + kThreads * kVec - 1) / (kThreads * kVec)));
   combine_kernel<RowT, OutT><<<grid, kThreads, 0, stream>>>(
-      reinterpret_cast<const RowT*>(rows.data_ptr()), rows.stride(0), inv.data_ptr<int64_t>(),
+      reinterpret_cast<const RowT*>(rows.data_ptr()), rows.stride(0), rows.size(0), inv.data_ptr<int64_t>(),
       static_cast<int>(inv.size(1)), hidden, reinterpret_cast<OutT*>(out.data_ptr()),
       out.stride(0));
 }
@@ -134,6 +137,8 @@ void dispatch_out(const torch::Tensor& rows, const torch::Tensor& inv, torch::Te
 void k31_moe_combine(torch::Tensor rows, torch::Tensor inv, torch::Tensor out) {
   check_2d(rows, "rows");
   check_2d(out, "out");
+  TORCH_CHECK(rows.device() == out.device() && inv.device() == out.device(),
+              "k31_moe_combine: buffers must share a CUDA device");
   TORCH_CHECK(inv.is_cuda() && inv.scalar_type() == torch::kInt64 && inv.is_contiguous() &&
                   inv.dim() == 2 && inv.size(1) >= 1 && inv.size(1) <= kMaxSlots,
               "k31_moe_combine: inv must be contiguous int64 [T, S] with 1 <= S <= 32");
