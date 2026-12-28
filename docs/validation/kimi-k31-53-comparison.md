@@ -28,11 +28,16 @@ different comparison cell rather than hiding a changed revision.
 The single-H100 projection probe is an independent numerical smoke test,
 not a Miles native-vs-strict performance or train/rollout parity result.
 
-GPU inventory ordering is not significant. Node IDs and device IDs must be
-stable and unique between the two runs; devices are compared within their
-node, independently of their order in a JSON list. The raw inventory used for
-comparison may be retained privately, or GPU UUIDs may be consistently
-pseudonymized **before** writing both manifests. A blanket replacement of all
-UUIDs with `<gpu-uuid>` (as the redacted #1111 public collection does) is
-**not sufficient** for matching 32 distinct devices. Publish only safe
-identifiers and the validation verdict.
+Export both native/run.json and strict/run.json with `gpu_nodes` sorted by
+`node_id` and each node's `devices` sorted by `uuid`. The comparison
+rejects an unsorted manifest instead of silently changing its contents:
+merged #995 checks raw run[`match`] against comparison.json[`match`], so
+all three must remain exactly equal. Extra node or device metadata is
+preserved and compared, not discarded during canonicalization.
+
+Node and device identities must be stable and unique across the two runs.
+The raw inventory may be kept private, or GPU UUIDs may be consistently
+pseudonymized **before** writing both manifests. A blanket replacement
+of every UUID with `<gpu-uuid>`, as in #1111's public redacted collection,
+is **not sufficient** for a 32-device identity check. Only share safe
+identifiers and the resulting comparison verdict.

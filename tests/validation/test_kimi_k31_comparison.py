@@ -145,11 +145,47 @@ def test_topology_requires_integer_counts(key, value):
         compare(native, strict)
 
 
-def test_inventory_order_is_not_semantically_significant():
+def test_inventory_order_must_be_canonical_for_evidence_bundle():
     native, strict = pair()
     strict["match"]["topology"]["gpu_nodes"].reverse()
     strict["match"]["topology"]["gpu_nodes"][0]["devices"].reverse()
+    with pytest.raises(ValueError, match="GPU inventories must be sorted"):
+        compare(native, strict)
+    strict["match"]["topology"]["gpu_nodes"].sort(key=lambda node: node["node_id"])
+    for node in strict["match"]["topology"]["gpu_nodes"]:
+        node["devices"].sort(key=lambda device: device["uuid"])
+    report = compare(native, strict)
+    assert report["match"] == native["match"] == strict["match"]
+
+
+def test_extra_node_metadata_is_preserved_and_compared():
+    native, strict = pair()
+    native["match"]["topology"]["gpu_nodes"][0]["rack"] = "rack-a"
+    strict["match"]["topology"]["gpu_nodes"][0]["rack"] = "rack-b"
+    with pytest.raises(ValueError, match="Unmatched conditions"):
+        compare(native, strict)
+    strict["match"]["topology"]["gpu_nodes"][0]["rack"] = "rack-a"
     assert compare(native, strict)["conditions_match"]
+
+
+@pytest.mark.parametrize("key", ["tp", "pp", "cp", "ep"])
+def test_actor_layout_rejects_float_configuration(key):
+    native, strict = pair()
+    native["match"]["topology"]["actor"][key] = float(
+        native["match"]["topology"]["actor"][key]
+    )
+    strict["match"]["topology"]["actor"][key] = float(
+        strict["match"]["topology"]["actor"][key]
+    )
+    with pytest.raises(ValueError, match="Unexpected actor topology"):
+        compare(native, strict)
+
+
+def test_blank_run_id_rejected():
+    native, strict = pair()
+    strict["run_id"] = "  "
+    with pytest.raises(ValueError, match="Missing run identity"):
+        compare(native, strict)
 
 
 def test_reject_blank_gpu_identifiers():

@@ -26,7 +26,7 @@ def validate_run(run, arm):
         or run.get("arm") != arm
     ):
         raise ValueError(f"Expected {arm} comparison manifest")
-    if not isinstance(run.get("run_id"), str) or not run["run_id"]:
+    if not isinstance(run.get("run_id"), str) or not run["run_id"].strip():
         raise ValueError("Missing run identity")
     if (
         not isinstance(run.get("rlk_revision"), str)
@@ -107,7 +107,8 @@ def validate_run(run, arm):
         ("rollout", {"tp": 32, "ep": 32, "attention_dp": 4}),
     ):
         if not isinstance(topology.get(key), dict) or any(
-            topology[key].get(k) != v for k, v in expected.items()
+            type(topology[key].get(k)) is not int or topology[key][k] != v
+            for k, v in expected.items()
         ):
             raise ValueError(f"Unexpected {key} topology")
     if type(match["steps"]) is not int or match["steps"] < 2:
@@ -137,13 +138,13 @@ def validate_run(run, arm):
 
 
 def _canonical_match(match):
-    """Orderless GPU inventory, preserving node-to-device associations."""
+    """Canonical inventory order with all node/device metadata retained."""
     normalized = dict(match)
     topology = dict(match["topology"])
     topology["gpu_nodes"] = sorted(
         [
             {
-                "node_id": node["node_id"],
+                **node,
                 "devices": sorted(node["devices"], key=lambda device: device["uuid"]),
             }
             for node in topology["gpu_nodes"]
@@ -155,8 +156,15 @@ def _canonical_match(match):
 
 
 def compare(native, strict):
-    a = _canonical_match(validate_run(native, "native"))
-    b = _canonical_match(validate_run(strict, "strict"))
+    native_match = validate_run(native, "native")
+    strict_match = validate_run(strict, "strict")
+    a = _canonical_match(native_match)
+    b = _canonical_match(strict_match)
+    # #995 verifies raw run["match"] against comparison.json["match"].
+    # Requiring canonical manifests keeps the complete bundle independently
+    # verifiable, rather than reporting a normalized match that differs on disk.
+    if native_match != a or strict_match != b:
+        raise ValueError("GPU inventories must be sorted by node_id and device uuid")
     if native["run_id"] == strict["run_id"]:
         raise ValueError("Two independent run IDs required")
     if native["rlk_revision"] != strict["rlk_revision"]:
