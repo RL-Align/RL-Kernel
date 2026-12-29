@@ -194,6 +194,89 @@ def test_paged_attention_accepts_public_op_without_out(paged_core, provide_out):
     torch.testing.assert_close(result.lse, torch.full((1, 2, 2), 2.0))
 
 
+def _paged_call(core, q, *, length=16, out=None):
+    cache = torch.ones(1, 16, 1, 128, dtype=q.dtype)
+    return core.forward_paged_bshd_with_lse(
+        q,
+        cache,
+        cache,
+        page_table=torch.tensor([[0]], dtype=torch.int32),
+        seqused_k=torch.tensor([length], dtype=torch.int32),
+        max_seqlen_k=length,
+        out=out,
+    )
+
+
+def test_equal_paged_calls_are_prepared_once(paged_core, monkeypatch):
+    prepared = []
+    prepare = paged_core._prepare_paged_call
+
+    def counted(*args, **kwargs):
+        prepared.append(kwargs["max_seqlen_k"])
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(paged_core, "_prepare_paged_call", counted)
+    first, second = torch.ones(2, 1, 1, 4, 128, dtype=torch.bfloat16)
+    assert torch.equal(_paged_call(paged_core, first).out, first + 1)
+    result = _paged_call(paged_core, second * 3)
+    assert torch.equal(result.out, second * 3 + 1)
+    assert prepared == [16]
+
+    shorter = _paged_call(paged_core, first, length=8)
+    assert prepared == [16, 8]
+    assert shorter.provenance is not result.provenance
+    with pytest.raises(ValueError, match="out must have the same shape"):
+        _paged_call(paged_core, first, length=8, out=torch.zeros(1, 1, 4, 64, dtype=torch.bfloat16))
+
+
+def test_rejected_paged_result_is_checked_again(paged_core):
+    accepted = paged_core._paged_op
+
+    def wrong_lse(q, k, v, **kwargs):
+        result, lse = accepted(q, k, v, **kwargs)
+        return result, lse.to(torch.float64)
+
+    paged_core._paged_op = wrong_lse
+    q = torch.ones(1, 1, 4, 128, dtype=torch.bfloat16)
+    for _attempt in range(2):
+        with pytest.raises(StrictFlashAttentionUnavailable, match="incompatible output dtype"):
+            _paged_call(paged_core, q)
+
+
+@pytest.mark.parametrize("dense", [True, False])
+def test_runtime_lets_the_kernel_write_a_dense_output(paged_core, monkeypatch, dense):
+    from rl_engine.backends.cuda.attention.strict_runtime import StrictCUDAAttentionRuntime
+
+    destinations = []
+
+    def writes_out(q, k, v, *, out=None, **kwargs):
+        destinations.append(out.data_ptr())
+        return out.copy_(q + 1), torch.zeros(q.size(0), q.size(2), 1)
+
+    paged_core._paged_op = writes_out
+    monkeypatch.setattr(StrictCUDAAttentionRuntime, "_require_nvidia_cuda", lambda *_args: None)
+    runtime = StrictCUDAAttentionRuntime(core=paged_core, communication=object())
+    q = torch.randn(3, 4, 1, 128, dtype=torch.bfloat16)
+    cache = torch.ones(1, 16, 1, 128, dtype=q.dtype)
+    storage = torch.zeros(3, 4, 2, 128, dtype=q.dtype)
+    out = torch.zeros_like(q) if dense else storage[:, :, :1]
+    result = runtime.forward_paged_with_lse(
+        q,
+        cache,
+        cache,
+        page_table=torch.zeros(3, 1, dtype=torch.int32),
+        seqused_k=torch.full((3,), 16, dtype=torch.int32),
+        max_seqlen_k=16,
+        scale=None,
+        out=out,
+    )
+    assert result.out is out
+    assert torch.equal(out, q + 1)
+    assert (destinations == [out.data_ptr()]) is dense
+    if not dense:
+        assert not storage[:, :, 1:].any()
+
+
 def _mock_fa4_config_module(*, reject_sm120_paged: bool = False):
     @dataclass(frozen=True)
     class FakeFwdConfig:

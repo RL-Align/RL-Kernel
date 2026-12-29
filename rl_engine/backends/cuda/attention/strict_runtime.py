@@ -10,7 +10,9 @@ logical position IDs.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -34,7 +36,7 @@ from rl_engine.contracts.operators.attention import (
 class StrictCUDAAttentionResult:
     out: torch.Tensor
     lse: torch.Tensor
-    provenance: dict[str, Any]
+    provenance: Mapping[str, Any]
 
 
 class StrictCUDAAttentionRuntime:
@@ -64,6 +66,7 @@ class StrictCUDAAttentionRuntime:
         self.communication_executed = False
         self._position_layout_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
         self._validated_global_position_layouts: dict[tuple[Any, ...], None] = {}
+        self._paged_record: tuple[Mapping[str, Any], int, Mapping[str, Any]] | None = None
 
     def _position_layout(
         self,
@@ -387,13 +390,12 @@ class StrictCUDAAttentionRuntime:
             out.shape != q.shape or out.dtype != q.dtype or out.device != q.device
         ):
             raise ValueError("paged Attention out must match q shape, dtype, and device")
-        paged_out = None
-        if out is not None:
-            paged_out = torch.empty(
-                q.transpose(1, 2).shape,
-                dtype=q.dtype,
-                device=q.device,
-            )
+        # [B, H, 1, D] and [B, 1, H, D] are the same bytes, so the kernel can write into a dense
+        # ``out`` directly. A strided ``out`` still gets a temporary and a copy.
+        paged_out = None if out is None else out.transpose(1, 2)
+        direct_out = paged_out is not None and paged_out.is_contiguous()
+        if paged_out is not None and not direct_out:
+            paged_out = torch.empty(paged_out.shape, dtype=q.dtype, device=q.device)
         result = self._core.forward_paged_bshd_with_lse(
             q.transpose(1, 2).contiguous(),
             k_cache,
@@ -406,15 +408,27 @@ class StrictCUDAAttentionRuntime:
             out=paged_out,
         )
         self.communication_executed = False
-        result_out = result.out.transpose(1, 2).contiguous()
-        if out is not None:
-            out.copy_(result_out)
+        if out is None:
+            result_out = result.out.transpose(1, 2).contiguous()
+        else:
+            if not direct_out or result.out.data_ptr() != out.data_ptr():
+                out.copy_(result.out.transpose(1, 2))
             result_out = out
         return StrictCUDAAttentionResult(
             out=result_out,
             lse=result.lse,
-            provenance={
-                **result.provenance,
+            provenance=self._paged_provenance(result.provenance, q.size(0)),
+        )
+
+    def _paged_provenance(self, core: Mapping[str, Any], rows: int) -> Mapping[str, Any]:
+        """Describe a paged call. The core returns the same record for every layer of a forward."""
+
+        cached = self._paged_record
+        if cached is not None and cached[0] is core and cached[1] == rows:
+            return cached[2]
+        provenance = MappingProxyType(
+            {
+                **core,
                 "strict_core_id": self.core_id,
                 "strict_schedule": self.strict_schedule,
                 "actual_backend": self.backend_id,
@@ -426,14 +440,16 @@ class StrictCUDAAttentionRuntime:
                 "fallback_reason": None,
                 "reference_only": False,
                 "query_schedule": "paged_single_query_batch",
-                "core_row_count": q.size(0),
+                "core_row_count": rows,
                 "core_launch_count": 1,
-                "core_batch_size": q.size(0),
+                "core_batch_size": rows,
                 "core_actual_backends": [
-                    result.provenance.get("attention_backend", "flash_attention_4.cute.paged")
+                    core.get("attention_backend", "flash_attention_4.cute.paged")
                 ],
-            },
+            }
         )
+        self._paged_record = (core, rows, provenance)
+        return provenance
 
     @staticmethod
     def _require_nvidia_cuda(tensor: torch.Tensor) -> None:

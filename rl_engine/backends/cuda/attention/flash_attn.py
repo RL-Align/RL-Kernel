@@ -6,8 +6,10 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import inspect
+from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import lru_cache
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Callable
 
 import torch
@@ -337,6 +339,17 @@ def resolve_paged_decode_tile_mn(
     )
 
 
+@dataclass(frozen=True)
+class _PagedCall:
+    """What one paged launch needs besides its tensors; equal for every layer of a forward."""
+
+    key: tuple[Any, ...]
+    op: Callable[..., Any]
+    kwargs: Mapping[str, Any]
+    forwards_out: bool
+    provenance: Mapping[str, Any]
+
+
 class StrictFlashAttention4Core:
     """Shared CUDA production core with the reduction-affecting FA4 knobs fixed."""
 
@@ -396,6 +409,7 @@ class StrictFlashAttention4Core:
             if callable(fwd) and "tile_mn" in inspect.signature(fwd).parameters:
                 self._paged_decode_fwd = fwd
         self._validated_position_layouts: dict[tuple[Any, ...], None] = {}
+        self._paged_call: _PagedCall | None = None
 
     def _validate_positions_cached(
         self,
@@ -818,6 +832,95 @@ class StrictFlashAttention4Core:
     ) -> DeterministicAttentionCoreResult:
         """Run the strict FA4 schedule directly over a paged KV cache."""
 
+        # The layers of one model forward differ only in their tensors. Everything the checks and
+        # the kernel choice read is in this key, so only the first layer pays for them.
+        key = (
+            q.shape,
+            q.dtype,
+            q.device,
+            k_cache.shape,
+            k_cache.dtype,
+            k_cache.device,
+            v_cache.shape,
+            v_cache.dtype,
+            v_cache.device,
+            page_table.shape,
+            page_table.dtype,
+            page_table.device,
+            seqused_k.shape,
+            seqused_k.dtype,
+            seqused_k.device,
+            max_seqlen_k,
+            scale,
+            output_dtype,
+            None if out is None else (out.shape, out.dtype, out.device, out.is_contiguous()),
+            q.requires_grad or k_cache.requires_grad or v_cache.requires_grad,
+            self._paged_op,
+            self._paged_decode_fwd,
+            self._device_capability,
+        )
+        compiling = torch._dynamo.is_compiling()
+        call = None if compiling else self._paged_call
+        known = call is not None and call.key == key
+        if call is None or not known:
+            call = self._prepare_paged_call(
+                key,
+                q,
+                k_cache,
+                v_cache,
+                page_table=page_table,
+                seqused_k=seqused_k,
+                max_seqlen_k=max_seqlen_k,
+                scale=scale,
+                output_dtype=output_dtype,
+                out=out,
+            )
+        out_kwargs = {"out": out} if call.forwards_out else {}
+        out_fa, lse, *_ = call.op(
+            q,
+            k_cache,
+            v_cache,
+            page_table=page_table,
+            seqused_k=seqused_k,
+            **call.kwargs,
+            **out_kwargs,
+        )
+        if not known:
+            self._validate_paged_result(q, out_fa, lse)
+            # Kept only after a launch that passed every check.
+            if not compiling:
+                self._paged_call = call
+        if call.forwards_out:
+            assert out is not None
+            if out_fa.data_ptr() != out.data_ptr():
+                raise StrictFlashAttentionUnavailable(
+                    "paged FlashAttention did not write to the requested output buffer"
+                )
+        elif out is not None:
+            out.copy_(out_fa)
+            out_fa = out
+        return DeterministicAttentionCoreResult(
+            out=out_fa,
+            lse=lse.contiguous(),
+            provenance=call.provenance,
+        )
+
+    def _prepare_paged_call(
+        self,
+        key: tuple[Any, ...],
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        *,
+        page_table: torch.Tensor,
+        seqused_k: torch.Tensor,
+        max_seqlen_k: int,
+        scale: float | None,
+        output_dtype: torch.dtype | None,
+        out: torch.Tensor | None,
+    ) -> _PagedCall:
+        """Check the inputs and choose the kernel for one paged signature."""
+
         if self._paged_op is None:
             raise StrictFlashAttentionUnavailable(
                 "strict paged Attention requires flash_attn_varlen_func"
@@ -841,9 +944,7 @@ class StrictFlashAttention4Core:
             if not out.is_contiguous():
                 raise ValueError("paged Attention out must be contiguous")
 
-        paged_kwargs = {
-            "page_table": page_table,
-            "seqused_k": seqused_k,
+        kwargs: dict[str, Any] = {
             "max_seqlen_k": max_seqlen_k,
             "softmax_scale": scale,
             "causal": False,
@@ -893,14 +994,46 @@ class StrictFlashAttention4Core:
                 )
         selected_op = self._paged_decode_fwd if tile_mn is not None else self._paged_op
         assert selected_op is not None
-        forwarded_out = out is not None and _accepts_keyword(selected_op, "out")
-        if forwarded_out:
-            paged_kwargs["out"] = out
         if tile_mn is not None:
-            paged_kwargs.pop("deterministic")  # backward-only public API option
-            out_fa, lse, *_ = selected_op(q, k_cache, v_cache, tile_mn=tile_mn, **paged_kwargs)
-        else:
-            out_fa, lse = selected_op(q, k_cache, v_cache, **paged_kwargs)
+            kwargs.pop("deterministic")  # backward-only public API option
+            kwargs["tile_mn"] = tile_mn
+        forwards_out = out is not None and _accepts_keyword(selected_op, "out")
+        return _PagedCall(
+            key=key,
+            op=selected_op,
+            kwargs=kwargs,
+            forwards_out=forwards_out,
+            provenance=MappingProxyType(
+                {
+                    "strict_core_id": self.core_id,
+                    "strict_schedule": self.strict_schedule,
+                    "attention_backend": f"{self.backend_id}.paged",
+                    "fa_api_source": self.api_source,
+                    "fa_package_version": self.package_version,
+                    "num_splits": self.num_splits,
+                    "deterministic_backward": self.deterministic_backward,
+                    "dropout_p": 0.0,
+                    "split_kv": self.split_kv.resolve(
+                        max_seqlen_k, backend=self.backend_id
+                    ).to_dict(),
+                    "merge_order": self.merge_order,
+                    "accum_dtype": self.accum_dtype,
+                    "downcast_at": self.downcast_at,
+                    "kv_layout": "paged_direct",
+                    "query_tile_m": tile_mn[0] if tile_mn is not None else "library_default",
+                    "paged_tile_mn": list(tile_mn) if tile_mn is not None else "library_default",
+                    "output_buffer_reused": forwards_out,
+                    "fallback": False,
+                    "fallback_reason": None,
+                    "native_attention_arithmetic": True,
+                    "production_ready": True,
+                    "reference_only": False,
+                }
+            ),
+        )
+
+    @staticmethod
+    def _validate_paged_result(q: torch.Tensor, out_fa: Any, lse: Any) -> None:
         expected_lse_shape = (q.size(0), q.size(2), q.size(1))
         if not isinstance(out_fa, torch.Tensor) or tuple(out_fa.shape) != tuple(q.shape):
             raise StrictFlashAttentionUnavailable(
@@ -910,7 +1043,7 @@ class StrictFlashAttention4Core:
             raise StrictFlashAttentionUnavailable(
                 f"paged FlashAttention LSE must have shape {expected_lse_shape}"
             )
-        if out_fa.dtype != resolved_dtype or lse.dtype != torch.float32:
+        if out_fa.dtype != q.dtype or lse.dtype != torch.float32:
             raise StrictFlashAttentionUnavailable(
                 "paged FlashAttention returned an incompatible output dtype"
             )
@@ -918,42 +1051,6 @@ class StrictFlashAttention4Core:
             raise StrictFlashAttentionUnavailable(
                 "paged FlashAttention returned output on an incompatible device"
             )
-        if forwarded_out:
-            assert out is not None
-            if out_fa.data_ptr() != out.data_ptr():
-                raise StrictFlashAttentionUnavailable(
-                    "paged FlashAttention did not write to the requested output buffer"
-                )
-        elif out is not None:
-            out.copy_(out_fa)
-            out_fa = out
-        return DeterministicAttentionCoreResult(
-            out=out_fa,
-            lse=lse.contiguous(),
-            provenance={
-                "strict_core_id": self.core_id,
-                "strict_schedule": self.strict_schedule,
-                "attention_backend": f"{self.backend_id}.paged",
-                "fa_api_source": self.api_source,
-                "fa_package_version": self.package_version,
-                "num_splits": self.num_splits,
-                "deterministic_backward": self.deterministic_backward,
-                "dropout_p": 0.0,
-                "split_kv": self.split_kv.resolve(max_seqlen_k, backend=self.backend_id).to_dict(),
-                "merge_order": self.merge_order,
-                "accum_dtype": self.accum_dtype,
-                "downcast_at": self.downcast_at,
-                "kv_layout": "paged_direct",
-                "query_tile_m": tile_mn[0] if tile_mn is not None else "library_default",
-                "paged_tile_mn": list(tile_mn) if tile_mn is not None else "library_default",
-                "output_buffer_reused": forwarded_out,
-                "fallback": False,
-                "fallback_reason": None,
-                "native_attention_arithmetic": True,
-                "production_ready": True,
-                "reference_only": False,
-            },
-        )
 
     @staticmethod
     def _validate_paged_bshd_inputs(
