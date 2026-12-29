@@ -986,6 +986,9 @@ class VllmAttentionOperator:
             .to(dtype=torch.int32)
             .contiguous()
         )
+        # vLLM fills the page-table rows of padded graph slots with -1. Their one-token read must
+        # stay inside the KV cache, so point it at page 0. vLLM ignores the output of these slots.
+        pages = pages.masked_fill(~active_queries[:, None], 0)
         cu_seqlens_q = torch.arange(num_actual + 1, dtype=torch.int32, device=query.device)
         kv_indptr = cu_seqlens_q * page_count
         groups = [
