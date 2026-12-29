@@ -24,6 +24,12 @@ implementations mirror the documented interfaces so CPU tests pass on a base
 that predates those PRs, and automatically exercise the real modules once they
 land.
 
+Synthetic bytes use a deterministic CPU-dispatch-independent generator
+(``GENERATOR_VERSION`` v2): chunked ``torch.rand`` uniform draws mapped to
+N(0,1) with ``clamp`` + ``erfinv``. Output bytes are identical across
+``ATEN_CPU_CAPABILITY`` settings (default/avx2/avx512); ``torch.randn`` and
+``torch.special.ndtri`` are not used because their CPU kernels vary with
+dispatch.
 """
 
 from __future__ import annotations
@@ -107,7 +113,8 @@ from rl_engine.validation.fixtures.glm_loop.remap import (
 )
 
 REPORT_SCHEMA_VERSION = "rlkernel.glm54_fixture_build_report.v1"
-GENERATOR_VERSION = "glm54-fixture-generator.v1"
+GENERATOR_VERSION = "glm54-fixture-generator.v2"
+NORMAL_CHUNK_ELEMENTS = 8_000_000
 BASE_SEED = 20261224
 SEED_POLICY = (
     "sha256(f'{seed}:{schema_version}:{tensor_name}')[:8] little-endian; "
@@ -131,6 +138,7 @@ __all__ = [
     "METADATA_SCALE_GB",
     "MLP_LAYER_TYPES_15",
     "MODEL_PREFIX",
+    "NORMAL_CHUNK_ELEMENTS",
     "REPORT_SCHEMA_VERSION",
     "SCHEMA_VERSION",
     "SEED_POLICY",
@@ -163,6 +171,7 @@ __all__ = [
     "fixture_id",
     "fixture_to_source_name",
     "generate_logical_fp32",
+    "generate_normal_fp32",
     "golden_manifest_data",
     "is_tiny_config",
     "load_fixture",
@@ -430,6 +439,48 @@ def tensor_seed(name: str, *, seed: int = BASE_SEED, schema_version: str = SCHEM
     return int.from_bytes(digest[:8], "little")
 
 
+def generate_normal_fp32(
+    shape: tuple[int, ...],
+    *,
+    seed: int,
+    chunk_elements: int = NORMAL_CHUNK_ELEMENTS,
+) -> torch.Tensor:
+    """Deterministic N(0,1) FP32 tensor independent of CPU dispatch configuration.
+
+    Generates uniforms with ``torch.rand`` (serial MT19937 stream, byte-identical
+    across ``ATEN_CPU_CAPABILITY`` settings) in bounded chunks, then maps them to
+    a standard normal with ``clamp`` and ``torch.erfinv(2u - 1) * sqrt(2)``.
+    This avoids ``torch.randn`` and ``torch.special.ndtri``, whose CPU kernels
+    vary with dispatch (for example AVX2/AVX512 versus default).
+    """
+    if (
+        isinstance(chunk_elements, bool)
+        or not isinstance(chunk_elements, int)
+        or chunk_elements <= 0
+    ):
+        raise FixtureError("chunk_elements must be a positive integer")
+    total = 1
+    for dim in shape:
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
+            raise FixtureError(f"invalid normal tensor shape {shape!r}")
+        total *= dim
+    out = torch.empty(total, dtype=torch.float32)
+    if total == 0:
+        return out.view(shape)
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(int(seed))
+    normal_scale = math.sqrt(2.0)
+    for start in range(0, total, chunk_elements):
+        end = min(start + chunk_elements, total)
+        u = torch.rand(end - start, generator=gen, dtype=torch.float32)
+        u.clamp_(1e-7, 1.0 - 1e-7)
+        u.mul_(2.0).sub_(1.0)
+        torch.erfinv(u, out=u)
+        u.mul_(normal_scale)
+        out[start:end] = u
+    return out.view(shape)
+
+
 def generate_logical_fp32(
     name: str,
     spec: TensorSpec,
@@ -438,9 +489,10 @@ def generate_logical_fp32(
     schema_version: str = SCHEMA_VERSION,
 ) -> torch.Tensor:
     """Deterministic FP32 source values shared by BF16 and MXFP8 formats."""
-    gen = torch.Generator(device="cpu")
-    gen.manual_seed(tensor_seed(name, seed=seed, schema_version=schema_version))
-    x = torch.randn(spec.shape, generator=gen, dtype=torch.float32)
+    x = generate_normal_fp32(
+        spec.shape,
+        seed=tensor_seed(name, seed=seed, schema_version=schema_version),
+    )
     if len(spec.shape) == 2:
         in_features = spec.shape[1]
         if in_features <= 0:

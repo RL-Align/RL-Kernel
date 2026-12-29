@@ -99,7 +99,7 @@
       "model.language_model.loop_region_gate_1_1": "model.language_model.loop_damp_gates.1"
     }
   },
-  "generator_version": "glm54-fixture-generator.v1",
+  "generator_version": "glm54-fixture-generator.v2",
   "indexer_types": [
     "full",
     "full",

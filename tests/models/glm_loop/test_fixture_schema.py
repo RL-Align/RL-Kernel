@@ -314,6 +314,14 @@ def test_schema_digest_and_config_digest_are_stable_and_distinct():
     )
 
 
+def test_committed_golden_manifest_is_generator_v2_without_dispatch_lock():
+    committed = json.loads(GOLDEN_MANIFEST.read_text())
+    assert fixture.GENERATOR_VERSION == "glm54-fixture-generator.v2"
+    assert committed["generator_version"] == fixture.GENERATOR_VERSION
+    assert "generation_environment" not in committed
+    assert committed == fixture.golden_manifest_data()
+
+
 def test_model_package_aliases_share_canonical_validation_modules():
     import importlib
 

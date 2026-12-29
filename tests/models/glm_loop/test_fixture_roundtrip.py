@@ -764,6 +764,7 @@ def test_shard_split_does_not_change_tensor_values(tmp_path):
 def test_tiny_golden_hashes_file_matches():
     assert TINY_GOLDEN.is_file(), TINY_GOLDEN
     committed = json.loads(TINY_GOLDEN.read_text())
+    assert committed["generator_version"] == "glm54-fixture-generator.v2"
     assert committed == fixture.tiny_golden_hashes()
 
 
@@ -1378,3 +1379,110 @@ def test_writer_releases_previous_unit_before_next_provider(tmp_path):
         shard_target_bytes=1,
     )
     assert all(ref() is None for ref in previous_refs)
+
+
+def test_generate_normal_fp32_is_deterministic_and_chunk_invariant():
+    shape = (37, 129)
+    reference = fixture.generate_normal_fp32(shape, seed=12345)
+    assert tuple(reference.shape) == shape
+    assert reference.dtype == torch.float32
+    assert bool(torch.isfinite(reference).all())
+    for chunk_elements in (64, 997, 8_000_000):
+        chunked = fixture.generate_normal_fp32(shape, seed=12345, chunk_elements=chunk_elements)
+        assert fixture.tensors_bitwise_equal(reference, chunked)
+    other = fixture.generate_normal_fp32(shape, seed=12346)
+    assert not fixture.tensors_bitwise_equal(reference, other)
+    with pytest.raises(fixture.FixtureError):
+        fixture.generate_normal_fp32(shape, seed=12345, chunk_elements=0)
+    with pytest.raises(fixture.FixtureError):
+        fixture.generate_normal_fp32((4, -1), seed=12345)
+
+
+_DISPATCH_PROBE = """
+import json
+import os
+import sys
+
+sys.path.insert(0, os.getcwd())
+import torch
+from rl_engine.models.glm_loop import fixture
+
+golden = fixture.tiny_golden_hashes()
+sample = fixture.generate_normal_fp32((257, 129), seed=7)
+chunked = fixture.generate_normal_fp32((257, 129), seed=7, chunk_elements=4099)
+print(
+    json.dumps(
+        {
+            "capability": str(torch.backends.cpu.get_cpu_capability()),
+            "golden": golden,
+            "sample_sha256": fixture.tensor_sha256(sample),
+            "chunk_equal": torch.equal(sample, chunked),
+        },
+        sort_keys=True,
+    )
+)
+"""
+
+
+def _host_cpu_flags() -> set[str] | None:
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text()
+    except OSError:
+        return None
+    for line in cpuinfo.splitlines():
+        if line.startswith("flags") and ":" in line:
+            return set(line.split(":", 1)[1].split())
+    return None
+
+
+def test_tiny_fixture_generation_is_cpu_dispatch_independent():
+    committed = json.loads(TINY_GOLDEN.read_text())
+    flags = _host_cpu_flags()
+    results: dict[str, dict] = {}
+    for capability in ("default", "avx2", "avx512"):
+        if capability != "default" and flags is not None:
+            required = "avx2" if capability == "avx2" else "avx512f"
+            if required not in flags:
+                continue
+        env = os.environ.copy()
+        env["ATEN_CPU_CAPABILITY"] = capability
+        env["RL_KERNEL_LOG_STREAM"] = "stderr"
+        proc = subprocess.run(
+            [sys.executable, "-c", _DISPATCH_PROBE],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=240,
+        )
+        if proc.returncode != 0:
+            if capability == "default":
+                raise AssertionError(f"ATEN_CPU_CAPABILITY=default probe failed: {proc.stderr}")
+            continue
+        result = json.loads(proc.stdout)
+        expected_name = "DEFAULT" if capability == "default" else capability.upper()
+        assert result["capability"] == expected_name, (capability, proc.stderr)
+        results[capability] = result
+    if flags is not None:
+        if "avx2" in flags:
+            assert "avx2" in results
+        if "avx512f" in flags:
+            assert "avx512" in results
+    if len(results) < 2:
+        pytest.skip("host exposes only one ATEN_CPU_CAPABILITY setting")
+    baseline = results["default"]
+    assert baseline["chunk_equal"] is True
+    assert baseline["golden"] == committed
+    assert baseline["golden"]["generator_version"] == "glm54-fixture-generator.v2"
+    for capability, result in results.items():
+        assert result["golden"] == baseline["golden"], capability
+        assert result["sample_sha256"] == baseline["sample_sha256"], capability
+        assert result["chunk_equal"] is True, capability
+
+
+def test_generated_fixture_metadata_has_no_dispatch_lock(tiny_fixtures):
+    for fmt in ("bf16", "mxfp8"):
+        root = tiny_fixtures[fmt].root
+        report = json.loads((root / "fixture_build_report.json").read_text())
+        assert "generation_environment" not in report
+        assert "environment constraint" not in (root / "README.md").read_text().lower()

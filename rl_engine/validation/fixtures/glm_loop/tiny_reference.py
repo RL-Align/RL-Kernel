@@ -131,9 +131,11 @@ def _seed_for(seed: int, name: str) -> int:
 
 
 def _randn(seed: int, name: str, shape: tuple[int, ...], scale: float = 1.0) -> torch.Tensor:
-    gen = torch.Generator(device="cpu")
-    gen.manual_seed(_seed_for(seed, name))
-    out = torch.randn(shape, generator=gen, dtype=torch.float32) * scale
+    # Reuse the dispatch-independent fixture generator (torch.rand + erfinv)
+    # so tiny reference weights are byte-identical across ATEN_CPU_CAPABILITY.
+    out = fixture.generate_normal_fp32(shape, seed=_seed_for(seed, name))
+    if scale != 1.0:
+        out.mul_(float(scale))
     if not bool(torch.isfinite(out).all()):
         raise TinyReferenceError(f"non-finite stand-in weights generated for {name}")
     return out
