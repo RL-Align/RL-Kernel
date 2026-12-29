@@ -44,6 +44,10 @@ select different arithmetic:
     per operator group), ``unbound``, ``overrides``, ``fallbacks``, ``complete``,
     ``fallback_free``). :mod:`rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.readback`
     reads them back.
+``RL_KERNEL_KIMI_K31_PERF_DIR``
+    Row 55 timing / token probe (either arm): per-process ``perf-<host>-p<pid>.jsonl``
+    with Miles timer phases, the driver's weight syncs and per-rollout token counts.
+    It changes no operator and does not by itself turn a binding on.
 ``RL_KERNEL_KIMI_K31_TRAIN_MODE``
     Trainer-only diagnostic: ``passthrough`` installs the hooks but keeps every Miles
     function native (proves the seam is inert); ``strict`` is the default under
@@ -84,6 +88,7 @@ MULTIUPDATE_DIR = PREFIX + "MULTIUPDATE_DIR"
 MULTIUPDATE_CONTROL = PREFIX + "MULTIUPDATE_CONTROL"
 MULTIUPDATE_CONTROL_SYNC = PREFIX + "MULTIUPDATE_CONTROL_SYNC"
 MULTIUPDATE_CONTROLS = ("none", "stale_adapter", "skip_sync")
+PERF_DIR = PREFIX + "PERF_DIR"
 
 MODES = ("off", "audit", "strict")
 TRAIN_MODES = ("passthrough", "strict")
