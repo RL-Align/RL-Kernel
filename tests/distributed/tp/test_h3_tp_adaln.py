@@ -213,18 +213,19 @@ class TestShardArithmetic:
 
 
 @pytest.mark.parametrize("world", [2, 4, 8])
+@pytest.mark.parametrize("timesteps", [1, 3])
 @pytest.mark.skipif(int(os.environ.get("WORLD_SIZE", "1")) != 1, reason="owns its processes")
-def test_nccl_byte_equal_to_ws1(h3_weights_cpu, world):
+def test_nccl_byte_equal_to_ws1(h3_weights_cpu, world, timesteps):
     if torch.cuda.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
     _require_ext()
     weight, bias = h3_weights_cpu[WEIGHT], h3_weights_cpu[BIAS]
     g = torch.Generator(device="cpu").manual_seed(world)
     inputs = {
-        "temb": torch.randn(3, weight.shape[1], generator=g) * 2,
+        "temb": torch.randn(timesteps, weight.shape[1], generator=g) * 2,
         "weight": weight,
         "bias": bias,
-        "grad": torch.randn(3, weight.shape[0], generator=g).bfloat16(),
+        "grad": torch.randn(timesteps, weight.shape[0], generator=g).bfloat16(),
     }
     ws1 = {
         k: v.cpu() for k, v in ws1_projection(**{k: v.cuda() for k, v in inputs.items()}).items()

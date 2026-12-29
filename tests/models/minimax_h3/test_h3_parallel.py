@@ -722,7 +722,7 @@ class TestCollectiveCapacity:
     def test_gather_rows_splits_a_shard_above_the_capacity(self):
         from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
 
-        shard = torch.randn(4096, 64)  # 1 MiB: above the padding range
+        shard = torch.randn(4096, 64)
         capped = _CappedCollective(2, max_size_bytes=shard.numel() * 4 // 3)
         got = ws2_comm.gather_rows(capped, shard)
         assert torch.equal(got, _CappedCollective(2).all_gather(shard))
