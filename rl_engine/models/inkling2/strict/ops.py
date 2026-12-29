@@ -379,6 +379,7 @@ def route(
     *,
     top_k: int,
     route_scale: float,
+    select: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sigmoid top-k router; returns (expert ids [N, k] int64, route weights [N, k] FP32).
 
@@ -386,6 +387,9 @@ def route(
     The bias only orders experts; ties keep the lower expert ID (stable
     descending sort). Selected unbiased scores are normalized by a left-fold
     sum plus 1e-20 and multiplied by ``route_scale``.
+
+    ``select`` (routing replay) maps the router's own ids to the ids to use; the weights are
+    then this call's scores of those ids. Ids it returns unchanged give unchanged bits.
     """
     logits = det_linear(x, weight, out_dtype=torch.float32)
     scores = torch.sigmoid(logits)
@@ -397,9 +401,14 @@ def route(
     ):
         from rl_engine.backends.shared.triton.inkling2_ws1.router_topk import route_topk_weights
 
-        return route_topk_weights(scores.detach(), bias, top_k, route_scale)
-    choice = scores.detach() + bias.float()
-    ids = torch.argsort(choice, dim=-1, descending=True, stable=True)[:, :top_k]
+        ids, weights = route_topk_weights(scores.detach(), bias, top_k, route_scale)
+        if select is None:
+            return ids, weights
+    else:
+        choice = scores.detach() + bias.float()
+        ids = torch.argsort(choice, dim=-1, descending=True, stable=True)[:, :top_k]
+    if select is not None:
+        ids = select(ids)
     selected = scores.gather(1, ids)
     weights = selected / (fold_last(selected) + 1e-20).unsqueeze(-1) * route_scale
     return ids, weights

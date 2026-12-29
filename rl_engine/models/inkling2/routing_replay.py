@@ -20,6 +20,42 @@ def _check_ids(ids: torch.Tensor) -> None:
         raise ValueError("duplicate expert IDs in a route")
 
 
+def logical_visit(
+    layer: int, pass_index: int, *, core_start: int, core_end: int, num_passes: int
+) -> int:
+    """Execution-order visit (0-47 for Mini) of physical ``layer`` in core pass ``pass_index``.
+
+    The same order as ``StrictInkling2Config.visits``: prelude, every core pass, coda.
+    Layers outside the core run once, with ``pass_index`` 0.
+    """
+    num_core = core_end - core_start
+    if core_start <= layer < core_end:
+        if not 0 <= pass_index < num_passes:
+            raise ValueError(f"core pass {pass_index} outside [0, {num_passes})")
+        return layer + pass_index * num_core
+    if pass_index != 0:
+        raise ValueError(f"layer {layer} is outside the loop core and runs once")
+    return layer if layer < core_start else layer + (num_passes - 1) * num_core
+
+
+def check_route_rows(rows: torch.Tensor) -> None:
+    """Refuse a rollout trace ``[tokens, 48, 8]`` that cannot be this model's routing.
+
+    A token's row is either complete (eight distinct expert IDs at each of the 48 visits) or
+    padding (all -1). A rollout that captured nothing (zeros), only the 24 physical layers, or
+    only some visits or tokens fails here. Host tensors only: the check reads values.
+    """
+    if rows.ndim != 3 or tuple(rows.shape[1:]) != (NUM_VISITS, TOP_K):
+        raise ValueError(
+            f"route rows must be [tokens, {NUM_VISITS} logical visits, {TOP_K}], "
+            f"got {tuple(rows.shape)}"
+        )
+    captured = rows[~(rows == -1).flatten(1).all(dim=1)]
+    if not captured.numel():
+        raise ValueError("no captured route rows")
+    _check_ids(captured)
+
+
 class VisitRouteReplay:
     """Snapshot a rollout trace in explicit logical-visit order [T, 48, 8].
 

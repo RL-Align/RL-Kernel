@@ -66,6 +66,26 @@ def test_route_with_gradients_keeps_the_eager_path():
     assert weights.requires_grad
 
 
+@pytest.mark.parametrize("grad", [False, True])
+@pytest.mark.parametrize("rows", [1, 64, 777])
+def test_replaying_the_own_routes_keeps_the_bits(rows, grad):
+    """Routing replay (R3) leaves the fused kernel; the weights must not notice."""
+    from rl_engine.models.inkling2.strict.ops import route
+
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    x = torch.randn(rows, 256, device="cuda", generator=g).bfloat16()
+    w = torch.randn(128, 256, device="cuda", generator=g).bfloat16().requires_grad_(grad)
+    bias = torch.randn(128, device="cuda", generator=g) * 0.1
+    ids, weights = route(x, w, bias, top_k=8, route_scale=8.0)
+    got_ids, got = route(x, w, bias, top_k=8, route_scale=8.0, select=lambda own: own.int().long())
+    assert torch.equal(ids, got_ids) and torch.equal(weights, got)
+    if grad:
+        up = torch.randn_like(weights)
+        assert torch.equal(
+            torch.autograd.grad(weights, w, up)[0], torch.autograd.grad(got, w, up)[0]
+        )
+
+
 @pytest.mark.parametrize("tokens", [1, 2, 7, 64, 130, 512])
 @pytest.mark.parametrize("experts,top_k", [(128, 8), (16, 4), (5, 5)])
 def test_small_route_plan_equals_the_sorted_layout(tokens, experts, top_k):
