@@ -3,6 +3,7 @@
 
 """Row 03 tests with providers that return prepared readbacks. The kernel names are examples."""
 
+import re
 from dataclasses import replace
 
 import pytest
@@ -15,8 +16,8 @@ from rl_engine.models.flux3_klein.strict_backend_profile import (
     check_run,
     compare_runs,
 )
-from rl_engine.models.flux3_klein.trajectory import TrajectoryMismatch
-from tests.models.flux3_klein.test_trajectory import record  # noqa: F401
+from rl_engine.models.flux3_klein.trajectory import Flux3Trajectory, TrajectoryMismatch
+from tests.models.flux3_klein.test_trajectory import _capture, record  # noqa: F401
 
 pytestmark = pytest.mark.unit
 
@@ -33,7 +34,6 @@ CALLS = [
         (3072, 9216),
         (3072, 18432),
         (9216, 3072),
-        (3072, 6144),
         (3072, 128),
     ),
     ("modulated_norm", "float32", (3072,)),
@@ -86,12 +86,13 @@ def make_changed_readbacks(profile, operator, requested=None, actual=None, fallb
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-@pytest.mark.parametrize("cached", [False, True])
-def test_strict_run(profile, compiled, cached):
+@pytest.mark.parametrize("text_stream_cached", [False, True])
+def test_strict_run(profile, compiled, text_stream_cached):
     profile = replace(profile, compiled=compiled)
-    check_run(profile, make_readbacks(profile, cached), cached)
-    with pytest.raises(ValueError, match=f"cached: {cached} requested, approved {{{not cached}}}$"):
-        check_run(profile, make_readbacks(profile, cached), not cached)
+    check_run(profile, make_readbacks(profile, text_stream_cached), text_stream_cached)
+    message = f"cached: {text_stream_cached} requested, approved {{{not text_stream_cached}}}$"
+    with pytest.raises(ValueError, match=message):
+        check_run(profile, make_readbacks(profile, text_stream_cached), not text_stream_cached)
 
 
 def test_approved_shapes():
@@ -125,7 +126,9 @@ def test_actual_state(profile, name, value):
 def test_requested_state(profile, name, value):
     """A run cannot approve its own request, also if that is what ran."""
     readbacks = make_changed_readbacks(profile, "token_linear", {name: value}, {name: value})
-    with pytest.raises(ValueError, match=f"^token_linear.{name}: .* requested, approved "):
+    with pytest.raises(
+        ValueError, match=f"^token_linear.{name}: {re.escape(repr(value))} requested, "
+    ):
         check_run(profile, readbacks, text_stream_cached=True)
 
 
@@ -180,25 +183,26 @@ def test_other_platform(profile, record, monkeypatch, side):  # noqa: F811
         compare_runs(profile, *runs)
 
 
-def test_comparison(profile, record):  # noqa: F811
+def test_comparison(profile):
     """Strict runs are compared, here without an SDE step."""
     operators = KLEIN_OPERATORS.keys() - {"flow_sde_step"}
+    capture, metadata = _capture(sde_steps=())
+    ode = replace(Flux3Trajectory.from_miles(*capture, **metadata), profile_id=profile.profile_id)
 
-    def make_run(cached, **changes):
-        trajectory = replace(
-            record, profile_id=profile.profile_id, text_stream_cached=cached, **changes
-        )
-        readbacks = make_readbacks(profile, cached)
-        return trajectory, lambda: (r for r in readbacks if r.operator in operators)
+    def make_run(text_stream_cached=True, **changes):
+        trajectory = replace(ode, text_stream_cached=text_stream_cached, **changes)
+        readbacks = [
+            readback
+            for readback in make_readbacks(profile, text_stream_cached)
+            if readback.operator in operators
+        ]
+        return trajectory, lambda: readbacks
 
     with pytest.raises(ValueError, match=r"^no readback of \['flow_sde_step'\]$"):
-        compare_runs(profile, make_run(True), make_run(True))
-    assert compare_runs(profile, make_run(True), make_run(True), operators) is None
-    later = make_run(True, weight_version=8)
-    assert compare_runs(profile, make_run(True), later, operators) == TrajectoryMismatch(
-        "weight_version"
-    )
-    paths = make_run(True), make_run(False)
-    assert compare_runs(profile, *paths, operators) == TrajectoryMismatch("text_stream_cached")
-    paths = make_run(True), make_run(False)
-    assert compare_runs(profile, *paths, operators, compare_execution=False) is None
+        compare_runs(profile, make_run(), make_run())
+    assert compare_runs(profile, make_run(), make_run(), operators) is None
+    runs = make_run(), make_run(weight_version=8)
+    assert compare_runs(profile, *runs, operators) == TrajectoryMismatch("weight_version")
+    runs = make_run(), make_run(text_stream_cached=False)
+    assert compare_runs(profile, *runs, operators) == TrajectoryMismatch("text_stream_cached")
+    assert compare_runs(profile, *runs, operators, compare_execution=False) is None

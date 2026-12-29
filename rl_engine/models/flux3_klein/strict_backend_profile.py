@@ -22,6 +22,7 @@ KLEIN_OPERATORS: dict[str, tuple[str, set[tuple[int, ...]]]] = {
     # In the timestep MLP and before each modulation layer.
     "silu": ("bfloat16", {(3072,)}),
     # Q, K and V can share one matrix, 3,072 to 9,216. The gate and value of the FFN always do.
+    # Shift and scale of the final norm are two calls.
     "token_linear": (
         "bfloat16",
         {
@@ -32,7 +33,6 @@ KLEIN_OPERATORS: dict[str, tuple[str, set[tuple[int, ...]]]] = {
             (3072, 9216),
             (3072, 18432),
             (9216, 3072),
-            (3072, 6144),
             (3072, 128),
         },
     ),
@@ -48,6 +48,7 @@ KLEIN_OPERATORS: dict[str, tuple[str, set[tuple[int, ...]]]] = {
     "branch_sum": ("bfloat16", {(3072,)}),
     "gated_residual": ("float32", {(3072,)}),
     "guidance": ("bfloat16", {(128,)}),
+    # Its product rounds to BF16 before the sum.
     "flow_ode_step": ("float32", {(128,)}),
     "flow_sde_step": ("float32", {(128,)}),
 }
@@ -127,10 +128,7 @@ def compare_runs(
     *,
     compare_execution: bool = True,
 ) -> TrajectoryMismatch | None:
-    """Compare two trajectories, but only after both providers have shown a strict run.
-
-    ``compare_execution`` is that of ``compare_trajectories``.
-    """
+    """Compare two trajectories, but only after both providers have shown a strict run."""
     for trajectory, provider in (expected, actual):
         if trajectory.profile_id != profile.profile_id:
             raise ValueError(f"profile {trajectory.profile_id!r}, expected {profile.profile_id!r}")
