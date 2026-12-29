@@ -61,6 +61,16 @@ REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
     "logp": ("deterministic_logp_tile_stats",),
     "kda_conv": ("k31_kda_short_conv_fwd", "k31_kda_short_conv_decode"),
     "kda_norm": ("rmsnorm_gated_forward",),
+    "gemm": ("det_gemm_fwd_rhs_transposed",),
+    "tp_reduce": (),
+    "mla": ("det_gemm_fwd_rhs_transposed", "stable_topk_per_row_out", "rmsnorm_forward"),
+    "moe": (
+        "det_gemm_fwd_rhs_transposed",
+        "k31_mxfp4_dequant_indexed",
+        "situ_glu_fwd",
+        "rmsnorm_forward",
+    ),
+    "lm_head": ("det_gemm_fwd_rhs_transposed",),
 }
 #: backends that run an ``rl_engine._C`` kernel (``golden`` / ``reference`` are PyTorch)
 EXTENSION_BACKENDS = ("cuda", "canonical")
@@ -124,6 +134,10 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         contract_seams.install_class_hooks()
         kda_contract_seams.install_class_hooks()
         contract_seams.activate(self.rlk_ctx)
+        from . import full_seams
+
+        # ARITH v4 groups: class hooks and the raw-MXFP4 keep must precede weight loading
+        full_seams.install_class_hooks(self.rlk_ctx, self.rlk_seams)
         if "dsa_topk" in backends:
             # before the attention backend is built (it reads the switch at init)
             contract_seams.unfuse_dsa_topk()
@@ -175,6 +189,9 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
             ctx.ledger.installed["kda_norm"] = norms
             ctx.ledger.per_forward["kda_norm"] = norms
         contract_seams.disable_fused_norm_paths(self)
+        from . import full_seams
+
+        full_seams.install_model_seams(self, ctx, self.rlk_seams)
         if "rmsnorm" in self.rlk_seams:
             # every bound norm runs once per forward
             norms = contract_seams.install_rmsnorm_seams(self, ctx)
@@ -224,10 +241,10 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         comparator reads both sides); the SGLang ledger, its verdict and the
         provenance ride along in the same line.
         """
-        from . import provenance
+        from . import full_seams, provenance
         from .dispatch import ledger_verdict
         from .readback import contract_record
-        from .seams import PENDING_SEAMS, SEAMS
+        from .seams import PENDING_GROUP, PENDING_SEAMS, SEAMS
 
         ctx = self.rlk_ctx
         assert ctx is not None and self._rlk_readback_dir
@@ -240,10 +257,14 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
             "forward_mode": forward_batch.forward_mode.name,
             "tokens": int(forward_batch.input_ids.shape[0]),
             "weight_version": ctx.weight_version,
+            "v4_layout": dict(full_seams.LAYOUT),
+            "gemm_kernel": full_seams.sm.gemm_kernel(),
             "seam_backends": dict(ctx.impls),
             "bound_seams": list(self.rlk_seams),
             "unbound_seams": [s for s in SEAMS if s not in self.rlk_seams],
-            "pending_seams": sorted(PENDING_SEAMS),
+            "pending_seams": sorted(
+                s for s in PENDING_SEAMS if PENDING_GROUP[s] not in self.rlk_seams
+            ),
             "kda_backends": self.rlk_kda_backends,
             "ledger": snap,
             "ledger_verdict": ledger_verdict(snap, ctx.mode),

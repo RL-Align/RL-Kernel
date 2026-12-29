@@ -459,6 +459,9 @@ class RolloutObserver:
     def __init__(self) -> None:
         self.acks = _Writer(f"rollout-acks-p{os.getpid()}.jsonl")
         self.index = 0
+        #: routed-expert stacks this rank keeps only its EP rows of: ``hf_key`` ->
+        #: (digest of the whole stack as received, digest of the kept rows, [start, stop])
+        self.ep_rows: dict[str, tuple[str, str, list[int]]] = {}
 
     @staticmethod
     def tp_rank(manager: Any = None) -> int:
@@ -474,11 +477,30 @@ class RolloutObserver:
         except Exception:
             return -1
 
+    def on_ep_rows(self, hf_key: str, tensor: Any, rows: slice) -> None:
+        self.ep_rows[hf_key] = (
+            sha256_tensor(tensor),
+            sha256_tensor(tensor[rows]),
+            [int(rows.start), int(rows.stop)],
+        )
+
     def on_apply(self, stash: dict, result: Any, manager: Any = None) -> None:
         digests = {
             lora: {name: sha256_tensor(t) for name, t in sorted(tensors.items())}
             for lora, tensors in stash.items()
         }
+        # Under EP a rank holds its rows of a per-expert stack, so its digest differs from the
+        # trainer's and from the other ranks'. Report the received stack's digest, only while the
+        # held rows are bit for bit the rows cut from it; otherwise the held digest stays and the
+        # ranks disagree (as with several adapters, whose stacks share these keys).
+        ep_rows: dict[str, list[int]] = {}
+        if len(digests) == 1:
+            held = next(iter(digests.values()))
+            for name, (whole, kept, bounds) in self.ep_rows.items():
+                if held.get(name) == kept:
+                    held[name] = whole
+                    ep_rows[name] = bounds
+        self.ep_rows = {}
         ok, msg = (tuple(result) + (None, None))[:2] if isinstance(result, tuple) else (None, None)
         self.acks.write(
             {
@@ -489,6 +511,7 @@ class RolloutObserver:
                 "message": None if msg is None else str(msg)[:300],
                 "adapter_sha256": digests,
                 "adapter_policy_digest": {k: policy_digest(v) for k, v in digests.items()},
+                "ep_rows": ep_rows,
             }
         )
         self.index += 1
@@ -512,7 +535,6 @@ def _hook_sglang_updater(module: Any) -> None:
 
     @functools.wraps(native)
     def _apply_lora_stash(self: Any, expected_checksums: Any) -> Any:
-        # rows a rank keeps under EP are sliced at stash time; the digest is of what it holds
         stash = {k: dict(v) for k, v in self._lora_stash.items()}
         result = native(self, expected_checksums)
         try:
@@ -522,6 +544,21 @@ def _hook_sglang_updater(module: Any) -> None:
         return result
 
     cls._apply_lora_stash = _apply_lora_stash
+
+    native_rows = getattr(cls, "_local_rows_of_routed_expert_stack", None)
+    if native_rows is not None:
+
+        @functools.wraps(native_rows)
+        def _local_rows_of_routed_expert_stack(self: Any, hf_key: str, tensor: Any) -> Any:
+            rows = native_rows(self, hf_key, tensor)
+            if rows is not None:
+                try:
+                    rollout().on_ep_rows(hf_key, tensor, rows)
+                except Exception as exc:
+                    rollout().acks.write({"event": "observer_error", "error": repr(exc)[:500]})
+            return rows
+
+        cls._local_rows_of_routed_expert_stack = _local_rows_of_routed_expert_stack
     cls._rlk_k31_mu = True
 
 
