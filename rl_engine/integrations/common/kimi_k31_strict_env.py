@@ -87,7 +87,23 @@ DEFAULT_ARITH = "v3"
 
 #: Operator groups bound by the strict arm, in a fixed order. ``kda_conv`` / ``kda_norm`` were
 #: added after ``situ_glu`` .. ``logp``; appending keeps the earlier groups' order.
-OP_GROUPS = ("situ_glu", "attn_res", "kda", "dsa_topk", "rmsnorm", "logp", "kda_conv", "kda_norm")
+OP_GROUPS = (
+    "situ_glu",
+    "attn_res",
+    "kda",
+    "dsa_topk",
+    "rmsnorm",
+    "logp",
+    "kda_conv",
+    "kda_norm",
+    "gemm",
+    "tp_reduce",
+    "mla",
+    "moe",
+    "lm_head",
+)
+#: Groups added by ARITH ``v4`` (full strict); ``v1``-``v3`` leave them native on both sides.
+FULL_GROUPS = ("gemm", "tp_reduce", "mla", "moe", "lm_head")
 
 #: Backend of every operator group per arithmetic contract. ``v1``: the CUDA kernels of
 #: #931 (``situ-glu-cuda-v1``), #935 (``attn-res-cuda-v1``), #930 (``kda-recurrent-cuda-v1``),
@@ -106,11 +122,21 @@ _V1 = {
     "logp": "cuda",
     "kda_conv": "native",
     "kda_norm": "native",
+    **{op: "native" for op in FULL_GROUPS},
 }
+#: ``v4``: the ``v3`` backends plus every seam that ``v3`` leaves native on both sides
+#: (:mod:`rl_engine.integrations.common.kimi_k31_strict_math`): ``gemm`` (every dense and
+#: LoRA-base BF16 GEMM through the det_gemm midpoint K-tree), ``tp_reduce`` (TP all-reduce /
+#: reduce-scatter as the item 31 fixed tree), ``mla`` (the MLA + DSA attention block: projections,
+#: FP8-payload indexer, stable top-2048, FP32 tree sparse attention, output gate), ``moe`` (strict
+#: router weights, exact MXFP4 dequant, det-GEMM experts, slot-order combine) and ``lm_head``
+#: (det-GEMM logits feeding the ``logp`` seam).
+_V3 = {**_V1, "kda_conv": "cuda", "kda_norm": "cuda"}
 ARITH_BACKENDS: dict[str, dict[str, str]] = {
     "v1": dict(_V1),
-    "v2": {**_V1, "kda_conv": "cuda", "kda_norm": "cuda"},
-    "v3": {**_V1, "kda_conv": "cuda", "kda_norm": "cuda"},
+    "v2": dict(_V3),
+    "v3": dict(_V3),
+    "v4": {**_V3, **{op: "cuda" for op in FULL_GROUPS}},
 }
 
 #: Fixed numeric parameters of each contract that both sides must share.
@@ -123,6 +149,7 @@ ARITH_PARAMS: dict[str, dict[str, int]] = {
     "v1": {"logp_num_vocab_tiles": 64, "kda_norm_dw_tile_rows": 0},
     "v2": {"logp_num_vocab_tiles": 64, "kda_norm_dw_tile_rows": 0},
     "v3": {"logp_num_vocab_tiles": 64, "kda_norm_dw_tile_rows": 256},
+    "v4": {"logp_num_vocab_tiles": 64, "kda_norm_dw_tile_rows": 256},
 }
 
 #: Profile of the CUDA gated output norm per ``kda_norm_dw_tile_rows``.
@@ -141,6 +168,7 @@ ALLOWED_BACKENDS: dict[str, tuple[str, ...]] = {
     "logp": ("cuda", "reference", "native"),
     "kda_conv": ("cuda", "golden", "native"),
     "kda_norm": ("cuda", "golden", "native"),
+    **{op: ("cuda", "native") for op in FULL_GROUPS},
 }
 
 #: Numeric profile ids recorded in provenance for each (group, backend).
@@ -159,6 +187,11 @@ PROFILES: dict[tuple[str, str], str] = {
     ("kda_conv", "golden"): "k31-kda-short-conv-golden-v1",
     ("kda_norm", "cuda"): "rmsnorm-gated-sigmoid-cuda-v1",
     ("kda_norm", "golden"): "rmsnorm-gated-sigmoid-golden-v1",
+    ("gemm", "cuda"): "k31-det-gemm-midpoint-ktree-v1+canonical-k-chunks",
+    ("tp_reduce", "cuda"): "k31-tp-fixed-tree-bf16-v1",
+    ("mla", "cuda"): "k31-mla-nonabsorbed-gated-v1+indexer-fp8-tree+sparse-attn-tree-fp32-v1",
+    ("moe", "cuda"): "k31-moe-mxfp4-lut-det-gemm-slot-combine-v1",
+    ("lm_head", "cuda"): "k31-det-gemm-midpoint-ktree-v1",
 }
 
 
@@ -291,6 +324,7 @@ __all__ = [
     "ARITH_PARAMS",
     "BOOTSTRAP_DIR",
     "DEFAULT_ARITH",
+    "FULL_GROUPS",
     "KDA_NORM_CUDA_PROFILES",
     "MODE",
     "MODES",

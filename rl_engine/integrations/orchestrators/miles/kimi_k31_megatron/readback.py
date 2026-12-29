@@ -32,18 +32,19 @@ SCHEMA = "rlkernel.k31.miles_binding_readback.v1"
 
 #: Miles K3.1 trainer operators that stay native under ``ARITH=v1`` (no qualified
 #: RL-Kernel kernel yet, or outside the item-39 scope); recorded, never silently claimed.
-TRAINER_UNBOUND = (
-    "dsa_indexer_scores (miles lighting_indexer; item 15 #957 not bound)",
-    "dsa_sparse_attention (miles sparse_attention; item 17 open, item 18 #971 bwd only)",
-    "mla_projections + dense/lora GEMMs (TE / Megatron linear; items 09/25 not bound)",
-    "moe_router + grouped experts (Megatron TopKRouter / TEGroupedMLP; items 20/22 not bound)",
-    "entropy (miles compute_entropy_from_logits; metric only)",
-)
+TRAINER_UNBOUND = ("entropy (miles compute_entropy_from_logits; metric only)",)
 
 #: Listed as unbound only when the contract leaves the group native (``ARITH=v1`` or an override).
 GROUP_UNBOUND = {
     "kda_conv": "kda_short_conv (miles linear_attn.causal_short_conv -> fla causal_conv1d)",
     "kda_norm": "kda_gated_output_norm (miles linear_attn.rms_norm_gated -> fla)",
+    "mla": "mla block: dsa_indexer_scores (miles lighting_indexer) + dsa_sparse_attention "
+    "(miles sparse_attention) + absorbed MLA (ARITH v4 binds it)",
+    "gemm": "dense/lora GEMMs (TE / Megatron linear, F.linear; ARITH v4 binds them)",
+    "tp_reduce": "TP all-reduce / reduce-scatter (NCCL; ARITH v4 binds the fixed tree)",
+    "moe": "moe_router weights + grouped experts + combine (Megatron TopKRouter / TEGroupedMLP; "
+    "ARITH v4 binds them)",
+    "lm_head": "lm_head GEMM (Megatron ColumnParallelLinear; ARITH v4 binds it)",
 }
 
 
@@ -55,6 +56,12 @@ def trainer_unbound(backends: dict[str, object]) -> list[str]:
 
 
 _FLUSH_SECONDS = 30.0
+
+
+def _gemm_kernel() -> str:
+    from rl_engine.integrations.common.kimi_k31_strict_math import gemm_kernel
+
+    return gemm_kernel()
 
 
 def _rank() -> int:
@@ -98,6 +105,7 @@ class Readback:
         self._profiles: dict[str, str] = {}
         self._fallbacks: list[str] = []
         self._audit: dict[str, dict[str, Any]] = {}
+        self._limits: list[str] = []
         self._lock = threading.Lock()
         self._last_flush = 0.0
         self._path: Path | None = None
@@ -141,6 +149,12 @@ class Readback:
                 slot["mismatched"] += int(stats["mismatched"])
                 slot["max_abs"] = max(float(slot["max_abs"]), float(stats["max_abs"]))
 
+    def note_limit(self, text: str) -> None:
+        """Record a known limit of a bound seam once (a path the strict seam does not cover)."""
+        with self._lock:
+            if text not in self._limits:
+                self._limits.append(text)
+
     # ------------------------------------------------------------------ state
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -149,6 +163,7 @@ class Readback:
             fallbacks = list(self._fallbacks)
             profiles = dict(self._profiles)
             audit = {op: dict(v) for op, v in self._audit.items()}
+            limits = list(self._limits)
         expected = [op for op, backend in self.requested.items() if backend != "native"]
         ops: dict[str, dict[str, Any]] = {
             op: {
@@ -180,12 +195,14 @@ class Readback:
             "pid": os.getpid(),
             "mode": self.mode,
             "arith": self.arith,
+            "gemm_kernel": _gemm_kernel(),
             "ops": ops,
             "bound": expected,
             "unbound": self.unbound,
             "overrides": self.overrides,
             "fallbacks": fallbacks + [f"{op}: ran a non-requested backend" for op in mismatched],
             "audit": audit,
+            "limits": limits,
             "complete": complete,
             "fallback_free": fallback_free,
         }

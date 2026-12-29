@@ -63,6 +63,11 @@ BINDING_TARGETS = (
     "miles.backends.training_utils.loss.hub.fused_log_probs",
     "miles.backends.training_utils.loss.hub.row_log_prob",
     "transformer_engine.pytorch.module.rmsnorm",
+    "megatron.core.extensions.transformer_engine",
+    "megatron.core.tensor_parallel.mappings",
+    "megatron.core.transformer.moe.moe_layer",
+    "megatron.core.transformer.linear_cross_entropy",
+    "miles.backends.megatron_utils.lora.native.modules.linear",
 )
 PERF_PROBE = "rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.perf_probe"
 # Mirrors perf_probe.TARGETS (checked by tests).

@@ -647,10 +647,11 @@ def _rb(tmp_path, mode="strict", **backends):
 
 def test_readback_gate(tmp_path):
     rb = _rb(tmp_path)
-    for op in env.OP_GROUPS:
+    default = env.ARITH_BACKENDS[env.DEFAULT_ARITH]
+    # ARITH v4-only groups stay native under the default and are not expected
+    for op in [op for op in env.OP_GROUPS if default[op] != "native"]:
         assert not rb.snapshot()["fallback_free"]
-        backend = env.ARITH_BACKENDS[env.DEFAULT_ARITH][op]
-        rb.visit(op, backend, env.PROFILES[(op, backend)])
+        rb.visit(op, default[op], env.PROFILES[(op, default[op])])
     snap = rb.snapshot()
     assert snap["complete"] and snap["fallback_free"]
     assert snap["unbound"] == []
