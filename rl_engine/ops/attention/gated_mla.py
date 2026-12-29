@@ -11,7 +11,11 @@ import torch
 from torch import Tensor
 
 from rl_engine.contracts.operators.gated_mla import GatedMLAProjectionContract, GatedMLAQKV
-from rl_engine.ops.autograd.canonical_backward import CanonicalBackwardSession, active_session
+from rl_engine.ops.autograd.canonical_backward import (
+    CanonicalBackwardSession,
+    CanonicalRowOrder,
+    active_session,
+)
 
 if TYPE_CHECKING:
     from rl_engine.backends.cuda.attention.gated_mla import ParameterReduction
@@ -43,6 +47,9 @@ def gated_mla_provenance(
         "rmsnorm": "cuda_rmsnorm",
         "cast_profile": contract.cast_profile,
         "precision_profile": "ws1-c1-v2",
+        "query_vjp": "pre_round_fp32_v1",
+        "latent_out_cast": "bf16_rne_before_w_vc",
+        "gate": "post_w_vc_bf16_sigmoid_bf16_product",
         "mla_use_nope": contract.mla_use_nope,
         "split_k": False,
     }
@@ -69,9 +76,52 @@ def _validate_keys(x: Tensor, keys: Tensor | None) -> Tensor | None:
     return keys.to(x.device)
 
 
-def _reductions(weights: dict[str, Tensor], keys: Tensor | None) -> dict[str, ParameterReduction]:
+def _register_chunk(
+    session: CanonicalBackwardSession,
+    parameter_ids: tuple[str, ...],
+    keys: Tensor,
+    *,
+    check: bool,
+) -> dict[str, int]:
+    """Check before mutating the session. Fixed-size reductions also check on device."""
+    if session.backward_started:
+        raise RuntimeError("cannot register canonical rows after backward started")
+    if not parameter_ids:
+        return {}
+    # Each projection shares a single owned key tensor across all its parameters.
+    keys = keys.detach().clone()
+    histories: dict[tuple[int, ...], list[Tensor]] = {}
+    for name in parameter_ids:
+        previous = session.uses.get(name)
+        if not previous:
+            continue
+        first = previous[0].keys
+        if first.shape[1] != keys.shape[1] or first.device != keys.device:
+            raise ValueError("logical key width and device must match across chunks")
+        if check:
+            # register() detaches each view. Group identical histories by storage.
+            histories[tuple(u.keys.data_ptr() for u in previous)] = [u.keys for u in previous]
+    if check:
+        _, within = CanonicalRowOrder.fixed_order(keys)
+        status = within.int()
+        for history in histories.values():
+            _, repeated = CanonicalRowOrder.fixed_order(torch.cat([*history, keys]))
+            status |= repeated.int() * 2
+        flags = int(status)
+        if flags & 1:
+            raise ValueError("duplicate active logical keys within chunk")
+        if flags & 2:
+            raise ValueError("duplicate active logical keys across chunks")
+    return {name: session.register(name, keys) for name in parameter_ids}
+
+
+def _reductions(
+    weights: dict[str, Tensor], keys: Tensor | None, *, check_logical_keys: bool
+) -> dict[str, ParameterReduction]:
     from rl_engine.backends.cuda.attention.gated_mla import ParameterReduction
 
+    if type(check_logical_keys) is not bool:
+        raise TypeError("check_logical_keys must be a bool")
     session = active_session()
     if session is None and keys is not None:
         session = CanonicalBackwardSession()
@@ -80,7 +130,7 @@ def _reductions(weights: dict[str, Tensor], keys: Tensor | None) -> dict[str, Pa
     if session is not None and torch.is_grad_enabled():
         assert keys is not None
         trainable_ids = tuple(ids[name] for name, weight in weights.items() if weight.requires_grad)
-        slots = session.register_unique(trainable_ids, keys)
+        slots = _register_chunk(session, trainable_ids, keys, check=check_logical_keys)
     return {
         name: ParameterReduction(session, parameter_id, slots.get(parameter_id))
         for name, parameter_id in ids.items()
@@ -99,6 +149,7 @@ def gated_mla_qkv_proj(
     contract: GatedMLAProjectionContract = _DEFAULT_CONTRACT,
     position_ids: Tensor | None = None,
     logical_keys: Tensor | None = None,
+    check_logical_keys: bool = True,
 ) -> GatedMLAQKV:
     """Return normalized Q, absorbed Q, and compressed KV in checkpoint layout.
 
@@ -121,7 +172,7 @@ def gated_mla_qkv_proj(
     cuda.require_backend()
     # The kc and vc reductions occupy disjoint coordinates of the same parameter.
     weights["w_kc"] = weights.pop("kv_b_proj")
-    reductions = _reductions(weights, keys)
+    reductions = _reductions(weights, keys, check_logical_keys=check_logical_keys)
 
     # The query VJPs use FP32 cotangents and saved rows before BF16 rounding.
     # RMSNorm and the head projection still consume the rounded forward values.
@@ -175,8 +226,9 @@ def gated_mla_output_gate_proj(
     *,
     contract: GatedMLAProjectionContract = _DEFAULT_CONTRACT,
     logical_keys: Tensor | None = None,
+    check_logical_keys: bool = True,
 ) -> Tensor:
-    """Project sparse MLA's latent output through the BF16 gate and output weight."""
+    """Round BF16 or FP32 attention output to BF16 before the value projection."""
     weights = {"kv_b_proj": kv_b_proj, "g_proj": g_proj, "o_proj": o_proj}
     keys = _validate_keys(x, logical_keys)
     contract.validate_inputs(x, weights, latent_out=latent_out)
@@ -185,13 +237,16 @@ def gated_mla_output_gate_proj(
 
     cuda.require_backend()
     weights["w_vc"] = weights.pop("kv_b_proj")
-    reductions = _reductions(weights, keys)
+    reductions = _reductions(weights, keys, check_logical_keys=check_logical_keys)
     w_vc = kv_b_proj.reshape(
         contract.num_attention_heads,
         contract.qk_nope_head_dim + contract.v_head_dim,
         contract.kv_lora_rank,
     )[:, contract.qk_nope_head_dim :]
-    values = cuda.head_linear(latent_out, w_vc, reductions["w_vc"]).flatten(1)
+    # Item 17 retains its FP32 output for item 18. Round here so both the
+    # forward dot and the saved input for dW_vc see the same BF16 values.
+    latent_bf16 = latent_out.to(torch.bfloat16)
+    values = cuda.head_linear(latent_bf16, w_vc, reductions["w_vc"]).flatten(1)
     logits = cuda.linear(x, g_proj, reductions["g_proj"])
     return cuda.linear(cuda.output_gate(values, logits), o_proj, reductions["o_proj"])
 

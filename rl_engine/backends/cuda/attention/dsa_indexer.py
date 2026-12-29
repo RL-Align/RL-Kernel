@@ -59,11 +59,12 @@ def scores_cuda(
     profile: str,
     block_table: Tensor | None = None,
     page_size: int = 0,
+    out: Tensor | None = None,
 ) -> Tensor:
     op = cuda_op(q, "scores")
     if route_report_enabled():
         _report_route(profile)
-    return op(
+    args = (
         q.contiguous(),
         keys if block_table is not None and keys.dtype == torch.uint8 else keys.contiguous(),
         weights.contiguous(),
@@ -74,3 +75,8 @@ def scores_cuda(
         block_table,
         page_size,
     )
+    if out is None:
+        return op(*args)
+    op(*args, out)
+    torch.autograd.graph.increment_version(out)
+    return out
