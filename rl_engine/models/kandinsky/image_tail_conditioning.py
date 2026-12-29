@@ -12,7 +12,7 @@ per step, which puts the clean tail back, and ``ImageTail.strip`` after the last
 same without ``ImageTail``, and ``None`` for the token types and the positions.
 
 The caller supplies the video VAE; Diffusers is not imported here. No function writes to its input,
-unlike the pinned loop, so a record of the latents needs no copy.
+unlike the pinned loop, so a record of the latents needs no copy. Inputs may have any memory layout.
 
 Not checked: autocast, which changes the values of the VAE.
 
@@ -136,8 +136,12 @@ def draw_initial_latents(
     ``KANDINSKY_LITE_AUDIO_CHANNEL_LAST_SHAPE``; the channel-first ``KANDINSKY_LITE_AUDIO_SHAPE`` is
     not seen here and gives other noise. Another order gives latents that look right, so this
     function owns it. All checks run before the first draw, so a call that they reject leaves the
-    generator as it was. Of its device only the type is compared, not the index. Whether it was
-    fresh is for the caller to check: row 24 compares ``noise_rng_state``.
+    generator as it was. Whether it was fresh is for the caller to check: row 24 compares
+    ``noise_rng_state``.
+
+    ``generator`` is on the CPU, for any ``device``, or on ``device`` itself. The two give different
+    noise. A generator on another GPU than ``device`` is not supported and not seen: only the device
+    types are compared.
     """
     batch, _, height, width, channels = _validate_shape_dims(
         video_shape, rank=5, name="video_shape"
@@ -224,7 +228,11 @@ class ImageTail:
         return torch.cat([video, self.clean[:, None]], dim=1)
 
     def strip(self, latents: Tensor) -> Tensor:
-        """Drop the tail after the last step. The result is a view, as in the pinned pipeline."""
+        """Drop the tail after the last step.
+
+        The result is a view, as in the pinned pipeline: it shares memory with ``latents``, so
+        writing to one changes the other. Clone it before writing to either one.
+        """
         self._check_video(latents, self.num_frames + 1, "latents with the tail")
         return latents[:, :-1]
 
@@ -234,9 +242,9 @@ def visual_model_input(latents: Tensor, tail: ImageTail | None = None) -> tuple[
 
     The input holds the latents, zeros and the mask. The zeros are the pinned condition channels,
     which stay unused with an image too. Give the scheduler the returned latents. Call this once per
-    step, for both guidance passes. Without ``tail`` the call is T2AV: latents that do have a tail
-    are then accepted as one more frame, and with ``tail`` the last frame is replaced also if it was
-    never a tail. Row 24 compares the first model input.
+    step, for both guidance passes. Without ``tail`` the call is T2AV and gives ``latents`` itself:
+    latents that do have a tail are then accepted as one more frame, and with ``tail`` the last
+    frame is replaced also if it was never a tail. Row 24 compares the first model input.
     """
     if tail is None:
         _check_floating(latents, 5, "latents")
@@ -263,8 +271,9 @@ def add_token_types(patch_tokens: Tensor, token_type_ids: Tensor, weight: Tensor
     _require(
         isinstance(token_type_ids, Tensor)
         and token_type_ids.dtype == torch.long
-        and token_type_ids.dim() == 2,
-        "token_type_ids must be an int64 tensor [B, T]",
+        and token_type_ids.dim() == 2
+        and token_type_ids.shape[1] > 0,
+        "token_type_ids must be an int64 tensor [B, T] with at least one frame",
     )
     batch, count, width = patch_tokens.shape
     frames = token_type_ids.shape[1]

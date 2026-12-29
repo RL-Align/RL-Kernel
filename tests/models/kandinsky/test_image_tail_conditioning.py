@@ -604,6 +604,61 @@ def test_token_types_meet_their_tier(grid, centred, dtype, device):
     assert omitted > 1
 
 
+def test_one_frame(device):
+    """The smallest video: one frame and its tail, and token types of a single frame."""
+    video, clean = _normal((2, 1, 4, 6, 4), 1, device), _normal((2, 4, 6, 4), 2, device)
+    tail = ImageTail(clean, num_frames=1)
+    latents, model_input = image_tail.visual_model_input(tail.append(video), tail)
+    assert torch.equal(tail.strip(latents), video) and torch.equal(latents[:, 1], clean)
+    assert model_input[..., -1].flatten(2).unique(dim=2).tolist() == [[[0], [1]]] * 2
+    tokens, weight = _normal((2, 6, 8), 3, device), _normal((2, 8), 4, device)
+    ids = tail.token_type_ids[:, 1:]
+    assert torch.equal(image_tail.add_token_types(tokens, ids, weight), tokens + weight[1])
+
+
+def _strided(x):
+    """The same values with gaps in memory and the dimensions stored in reverse order."""
+    order = tuple(reversed(range(x.dim())))
+    stored = x.permute(order).repeat_interleave(2, dim=-1).contiguous()
+    view = stored[..., ::2].permute(order)
+    assert torch.equal(view, x) and not view.is_contiguous()
+    return view
+
+
+@pytest.mark.parametrize("dtype", [BF16, FP32], ids=["bf16", "fp32"])
+def test_memory_layout_does_not_change_values(dtype, device):
+    video = _normal((2, 5, 4, 6, 4), 1, device, dtype)
+    clean = _normal((2, 4, 6, 4), 2, device, dtype)
+    tokens, weight = _normal((2, 36, 8), 3, device, dtype), _normal((2, 8), 4, device, dtype)
+    pixels = _normal((2, 3, 32, 48), 5, device).tanh()
+    ids = ImageTail(clean, 5).token_type_ids
+
+    def outputs(change):
+        tail = ImageTail(change(clean), 5)
+        latents, model_input = image_tail.visual_model_input(change(tail.append(video)), tail)
+        draws = _draw(
+            video_shape=video.shape,
+            audio_shape=(2, 6, 4),
+            device=device,
+            dtype=dtype,
+            vae=StubVAE(FP32, device),
+            pixels=change(pixels),
+        )
+        added = image_tail.add_token_types(change(tokens), change(ids), change(weight))
+        return [tail.append(change(video)), tail.strip(latents), model_input, added, *draws[:3]]
+
+    for strided, contiguous in zip(outputs(_strided), outputs(torch.clone), strict=True):
+        assert torch.equal(strided, contiguous)
+
+
+def test_strip_returns_a_view(device):
+    """Writing to the result changes the latents that the caller still holds."""
+    tail = ImageTail(torch.zeros(1, 4, 6, 4, device=device), num_frames=5)
+    latents = tail.append(torch.zeros(1, 5, 4, 6, 4, device=device))
+    tail.strip(latents).fill_(1)
+    assert latents[:, :-1].all() and not latents[:, -1].any()
+
+
 def _draw(**change):
     options = dict(
         video_shape=(1, 5, 4, 6, 4),
@@ -699,6 +754,7 @@ def test_wrong_tensors_are_rejected():
         "types: none": lambda: add(tokens, None, weight),
         "types: one dimension": lambda: add(tokens, ids[0], weight),
         "types: int32": lambda: add(tokens, ids.int(), weight),
+        "types: no frames": lambda: add(tokens, ids[:, :0], weight),
         "types: 2": lambda: add(tokens, ids * 2, weight),
         "types: -1": lambda: add(tokens, -ids, weight),
         "types: weight dtype": lambda: add(tokens.to(BF16), ids, weight),
