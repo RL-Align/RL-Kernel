@@ -69,6 +69,12 @@ HY41_ENGRAM_HEAD_DIM = HY41_EMBED_DIM_PER_NGRAM // HY41_HEADS_PER_NGRAM  # 96
 HY41_ENGRAM_WIDTH = (HY41_NGRAM_SIZE - 1) * HY41_EMBED_DIM_PER_NGRAM  # 1536
 HY41_PAD_TOKEN_ID = 120002
 HY41_RMSNORM_EPS = 1e-5
+_INTEGER_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+
+
+def _require_int_tensor(t: Tensor, name: str) -> None:
+    if t.dtype not in _INTEGER_DTYPES:
+        raise TypeError(f"{name} must have an integer dtype, got {t.dtype}")
 
 
 def map_engram_layer_id_1based_to_0based(
@@ -219,6 +225,7 @@ class Hy41EngramHashState:
         cu_seqlens: Sequence[int] | None = None,
     ) -> Tensor:
         """Build ``[T, ngram_size]`` int64 windows ``[tok(t), tok(t-1), ...]`` and advance state."""
+        _require_int_tensor(token_ids, "token_ids")
         if token_ids.ndim != 1:
             raise ValueError(f"token_ids must be 1-D [T], got {tuple(token_ids.shape)}")
         t_total = int(token_ids.shape[0])
@@ -263,6 +270,7 @@ def compute_hy41_engram_hashes(
     pad_token_id: int = HY41_PAD_TOKEN_ID,
 ) -> Tensor:
     """Compute ``[T, num_hash_heads]`` per-head prime hash buckets (matching ``hash_ngrams``)."""
+    _require_int_tensor(ngram_windows, "ngram_windows")
     if ngram_windows.ndim != 2:
         raise ValueError(
             f"ngram_windows must be 2-D [T, ngram_size], got {tuple(ngram_windows.shape)}"
@@ -325,6 +333,7 @@ class Hy41EngramEmbedding(nn.Module):
 
     def forward(self, hash_ids: Tensor) -> Tensor:
         """Gather ``[T, num_heads, head_dim]`` on table device, returning on ``hash_ids.device``."""
+        _require_int_tensor(hash_ids, "hash_ids")
         if hash_ids.ndim != 2 or hash_ids.shape[1] != len(self.head_vocab_sizes):
             raise ValueError(
                 f"hash_ids must be [T, {len(self.head_vocab_sizes)}], got {tuple(hash_ids.shape)}"
@@ -448,10 +457,11 @@ class _Hy41EngramInjectFn(torch.autograd.Function):
             dot,
         )
         ctx.add_residual = bool(add_residual)
+        ctx.set_materialize_grads(False)
         return out
 
     @staticmethod
-    def backward(ctx, grad_out: Tensor):
+    def backward(ctx, grad_out: Tensor | None):
         (
             hidden,
             keys,
@@ -467,6 +477,19 @@ class _Hy41EngramInjectFn(torch.autograd.Function):
             rstd_q,
             dot,
         ) = ctx.saved_tensors
+        (
+            need_hidden,
+            need_keys,
+            need_value,
+            need_nkw,
+            need_nqw,
+            need_pg,
+            need_hcs,
+        ) = ctx.needs_input_grad[:7]
+        if grad_out is None or not (
+            need_hidden or need_keys or need_value or need_nkw or need_nqw or need_pg or need_hcs
+        ):
+            return (None,) * 10
         dh, dk, dv, d_nkw, d_nqw, d_pg, d_hcs = engram_inject_backward_triton(
             hidden,
             keys,
@@ -483,28 +506,43 @@ class _Hy41EngramInjectFn(torch.autograd.Function):
             rstd_q,
             dot,
             add_residual=ctx.add_residual,
+            need_hidden=need_hidden,
+            need_keys=need_keys,
+            need_value=need_value,
+            need_norm_key_w=need_nkw,
+            need_norm_query_w=need_nqw,
+            need_pre_gamma=need_pg,
+            need_hc_scales=need_hcs,
         )
-        if hidden.shape[0] > 0:
+        t_size, hc_mult, h_dim = hidden.shape
+        need_stream = need_hidden or need_keys or need_nkw or need_nqw or need_hcs
+        need_val = need_value or need_pg
+        launched = []
+        if t_size > 0 and hc_mult > 0 and need_stream:
+            launched.append(INJECT_BWD_STREAM_KERNEL_ID)
+        if t_size > 0 and need_val:
+            launched.append(INJECT_BWD_VAL_KERNEL_ID)
+        if (
+            t_size > 0
+            and h_dim > 0
+            and ((hc_mult > 0 and (need_nkw or need_nqw or need_hcs)) or need_pg)
+        ):
+            launched.append(INJECT_BWD_REDUCE_KERNEL_ID)
+        if launched:
             record_backward(
                 "hy41_engram_injection",
-                kernel_id="+".join(
-                    (
-                        INJECT_BWD_STREAM_KERNEL_ID,
-                        INJECT_BWD_VAL_KERNEL_ID,
-                        INJECT_BWD_REDUCE_KERNEL_ID,
-                    )
-                ),
+                kernel_id="+".join(launched),
                 impl="exact_hy41_engram_4stream_bwd",
                 family="triton",
             )
         return (
-            dh if ctx.needs_input_grad[0] else None,
-            dk if ctx.needs_input_grad[1] else None,
-            dv if ctx.needs_input_grad[2] else None,
-            d_nkw if ctx.needs_input_grad[3] else None,
-            d_nqw if ctx.needs_input_grad[4] else None,
-            d_pg if ctx.needs_input_grad[5] else None,
-            d_hcs if ctx.needs_input_grad[6] else None,
+            dh,
+            dk,
+            dv,
+            d_nkw,
+            d_nqw,
+            d_pg,
+            d_hcs,
             None,
             None,
             None,

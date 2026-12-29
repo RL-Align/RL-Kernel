@@ -20,6 +20,7 @@ from rl_engine.models.hy41_flash.engram import (
     HY41_HC_MULT,
     HY41_HIDDEN_SIZE,
     Hy41EngramConfig,
+    Hy41EngramEmbedding,
     Hy41EngramHashState,
     Hy41EngramLayer,
     compute_hy41_engram_hashes,
@@ -146,6 +147,23 @@ def test_hy41_engram_18a_layer_mapping_primes_and_chunk_lookback_cpu():
         pad_token_id=pad,
     )
     assert torch.equal(h_full, h_chunk)
+
+    # Non-integer token_ids, ngram_windows, and hash_ids fail closed.
+    with pytest.raises(TypeError, match="integer dtype"):
+        st_full.build_windows(toks.float())
+    with pytest.raises(TypeError, match="integer dtype"):
+        st_full.build_windows(torch.ones(4, dtype=torch.bool))
+    with pytest.raises(TypeError, match="integer dtype"):
+        compute_hy41_engram_hashes(
+            win_full.float(),
+            lookup_table=lt,
+            multipliers=m2,
+            head_vocab_sizes=torch.tensor(_TEST_PRIMES, dtype=torch.int64),
+            pad_token_id=pad,
+        )
+    emb_cpu = Hy41EngramEmbedding(_TEST_PRIMES, 8, host_offload=False, device="cpu")
+    with pytest.raises(TypeError, match="integer dtype"):
+        emb_cpu(h_full.float())
 
 
 @_requires_cuda_triton()
@@ -279,3 +297,75 @@ def test_hy41_engram_18b_4stream_inject_fwd_bwd_vs_fp64_and_ple_mask_negative_co
     _assert_bytes(h1.grad[perm], hp.grad)
     _assert_bytes(k1.grad[perm], kp.grad)
     _assert_bytes(v1.grad[perm], vp.grad)
+
+
+@_requires_cuda_triton()
+def test_hy41_engram_partial_backward_empty_telemetry_and_grid_y_guard():
+    """Partial backward skips unlaunched kernels & telemetry; T=0 emits 0 events; hc_mult guard."""
+    from rl_engine.backends.shared.triton.hy41_flash.engram import (
+        engram_inject_backward_triton,
+        engram_inject_forward_triton,
+    )
+
+    torch.manual_seed(1809)
+    t_size = 16
+    hidden = torch.randn(t_size, HY41_HC_MULT, 128, device="cuda", dtype=torch.bfloat16)
+    keys = torch.randn_like(hidden)
+    value = torch.randn(t_size, 128, device="cuda", dtype=torch.bfloat16)
+    nkw = torch.ones(HY41_HC_MULT, 128, device="cuda", dtype=torch.bfloat16)
+    nqw = torch.ones(HY41_HC_MULT, 128, device="cuda", dtype=torch.bfloat16)
+    pg = torch.ones(128, device="cuda", dtype=torch.bfloat16)
+    hcs = torch.zeros(HY41_HC_MULT, 128, device="cuda", dtype=torch.bfloat16)
+    ple_mask = torch.ones(t_size, device="cuda", dtype=torch.bool)
+    g_out = torch.randn_like(hidden)
+
+    # Full backward reference for bit-exact comparison.
+    h_all = hidden.detach().clone().requires_grad_(True)
+    v_all = value.detach().clone().requires_grad_(True)
+    o_all = hy41_engram_4stream_inject(h_all, keys, v_all, nkw, nqw, pg, hcs, ple_mask)
+    (o_all * g_out).sum().backward()
+
+    # 1. Only hidden requires_grad -> ONLY stream kernel launches/records (no val, no reduce).
+    h_only = hidden.detach().clone().requires_grad_(True)
+    reset_backward_runtime()
+    o_h = hy41_engram_4stream_inject(h_only, keys, value, nkw, nqw, pg, hcs, ple_mask)
+    (o_h * g_out).sum().backward()
+    ev_h = snapshot_backward_runtime()
+    assert ev_h["hy41_engram_injection"]["kernel_id"] == INJECT_BWD_STREAM_KERNEL_ID
+    _assert_bytes(h_only.grad, h_all.grad)
+
+    # 2. Only value requires_grad -> ONLY value kernel launches/records (no stream, no reduce).
+    v_only = value.detach().clone().requires_grad_(True)
+    reset_backward_runtime()
+    o_v = hy41_engram_4stream_inject(hidden, keys, v_only, nkw, nqw, pg, hcs, ple_mask)
+    (o_v * g_out).sum().backward()
+    ev_v = snapshot_backward_runtime()
+    assert ev_v["hy41_engram_injection"]["kernel_id"] == INJECT_BWD_VAL_KERNEL_ID
+    _assert_bytes(v_only.grad, v_all.grad)
+
+    # 3. Empty batch T=0 emits zero backward telemetry.
+    h_e = torch.empty(
+        (0, HY41_HC_MULT, 128), device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    k_e = torch.empty_like(h_e)
+    v_e = torch.empty((0, 128), device="cuda", dtype=torch.bfloat16)
+    pm_e = torch.empty((0,), device="cuda", dtype=torch.bool)
+    reset_backward_runtime()
+    hy41_engram_4stream_inject(h_e, k_e, v_e, nkw, nqw, pg, hcs, pm_e).sum().backward()
+    assert snapshot_backward_runtime() == {}
+
+    # 4. Host gridDim.y guard (hc_mult > 65535) fails closed before kernel launch.
+    hc_ov = 65536
+    h_ov = torch.empty((0, hc_ov, 16), device="cuda", dtype=torch.bfloat16)
+    v_ov = torch.empty((0, 16), device="cuda", dtype=torch.bfloat16)
+    w_ov = torch.empty((hc_ov, 16), device="cuda", dtype=torch.bfloat16)
+    pg_ov = torch.empty((16,), device="cuda", dtype=torch.bfloat16)
+    pm_ov = torch.empty((0,), device="cuda", dtype=torch.bool)
+    f_ov = torch.empty((0, hc_ov), device="cuda", dtype=torch.float32)
+    rv_ov = torch.empty((0,), device="cuda", dtype=torch.float32)
+    with pytest.raises(ValueError, match="gridDim.y"):
+        engram_inject_forward_triton(h_ov, h_ov, v_ov, w_ov, w_ov, pg_ov, w_ov, pm_ov)
+    with pytest.raises(ValueError, match="gridDim.y"):
+        engram_inject_backward_triton(
+            h_ov, h_ov, v_ov, w_ov, w_ov, pg_ov, w_ov, pm_ov, h_ov, f_ov, rv_ov, f_ov, f_ov, f_ov
+        )

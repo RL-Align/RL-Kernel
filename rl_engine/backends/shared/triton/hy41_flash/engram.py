@@ -48,6 +48,7 @@ INJECT_BWD_REDUCE_KERNEL_ID = (
 
 _BLOCK_D = 1024
 _GATE_CLAMP_EPS = 1e-6
+_MAX_CUDA_GRID_Y = 65535
 
 
 if _TRITON_AVAILABLE:
@@ -440,6 +441,11 @@ def _require_triton() -> None:
         raise RuntimeError("Triton is required for Hy4.1-flash Engram kernels")
 
 
+def _check_grid_y(grid_y: int, label: str) -> None:
+    if grid_y > _MAX_CUDA_GRID_Y:
+        raise ValueError(f"{label}={grid_y} exceeds CUDA gridDim.y limit ({_MAX_CUDA_GRID_Y})")
+
+
 def engram_per_head_rmsnorm_triton(x: Tensor, gamma: Tensor, *, eps: float = 1e-5) -> Tensor:
     """Deterministic per-head RMSNorm over ``[T, HEADS, DIM]``."""
     _require_triton()
@@ -483,6 +489,7 @@ def engram_inject_forward_triton(
     """Deterministic Triton 4-stream Engram gated injection forward."""
     _require_triton()
     t_size, hc_mult, h_dim = hidden.shape
+    _check_grid_y(hc_mult, "hc_mult")
     hc = hidden.contiguous()
     kc = keys.contiguous()
     vc = value.contiguous()
@@ -570,25 +577,49 @@ def engram_inject_backward_triton(
     dot: Tensor,
     *,
     add_residual: bool = True,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    need_hidden: bool = True,
+    need_keys: bool = True,
+    need_value: bool = True,
+    need_norm_key_w: bool = True,
+    need_norm_query_w: bool = True,
+    need_pre_gamma: bool = True,
+    need_hc_scales: bool = True,
+) -> tuple[
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+]:
     """Deterministic atomic-free backward for 4-stream Engram gated injection."""
     _require_triton()
     t_size, hc_mult, h_dim = hidden.shape
+    _check_grid_y(hc_mult, "hc_mult")
     hc = hidden.contiguous()
     kc = keys.contiguous()
     vc = value.contiguous()
     doc = dout.contiguous()
     pm = ple_mask.to(torch.uint8).contiguous()
 
-    dhidden = torch.empty_like(hc)
-    dkeys = torch.empty_like(kc)
-    dvalue = torch.empty_like(vc)
-    d_nkw_tok = torch.empty((t_size, hc_mult, h_dim), device=hc.device, dtype=torch.float32)
-    d_nqw_tok = torch.empty((t_size, hc_mult, h_dim), device=hc.device, dtype=torch.float32)
-    d_hcs_tok = torch.empty((t_size, hc_mult, h_dim), device=hc.device, dtype=torch.float32)
-    d_pg_tok = torch.empty((t_size, h_dim), device=hc.device, dtype=torch.float32)
+    need_stream = need_hidden or need_keys or need_norm_key_w or need_norm_query_w or need_hc_scales
+    need_val = need_value or need_pre_gamma
 
-    if t_size > 0:
+    dhidden = torch.empty_like(hc) if need_hidden else None
+    dkeys = torch.empty_like(kc) if need_keys else None
+    dvalue = torch.empty_like(vc) if need_value else None
+    d_nkw = torch.zeros_like(norm_key_w) if need_norm_key_w else None
+    d_nqw = torch.zeros_like(norm_query_w) if need_norm_query_w else None
+    d_pg = torch.zeros_like(pre_gamma) if need_pre_gamma else None
+    d_hcs = torch.zeros_like(hc_scales) if need_hc_scales else None
+
+    if t_size > 0 and hc_mult > 0 and need_stream:
+        dhidden_buf = dhidden if dhidden is not None else torch.empty_like(hc)
+        dkeys_buf = dkeys if dkeys is not None else torch.empty_like(kc)
+        d_nkw_tok = torch.empty((t_size, hc_mult, h_dim), device=hc.device, dtype=torch.float32)
+        d_nqw_tok = torch.empty((t_size, hc_mult, h_dim), device=hc.device, dtype=torch.float32)
+        d_hcs_tok = torch.empty((t_size, hc_mult, h_dim), device=hc.device, dtype=torch.float32)
         with torch.cuda.device(hc.device):
             _hy41_engram_inject_bwd_stream_kernel[(t_size, hc_mult)](
                 hc,
@@ -605,8 +636,8 @@ def engram_inject_backward_triton(
                 rstd_k.contiguous(),
                 rstd_q.contiguous(),
                 dot.contiguous(),
-                dhidden,
-                dkeys,
+                dhidden_buf,
+                dkeys_buf,
                 d_nkw_tok,
                 d_nqw_tok,
                 d_hcs_tok,
@@ -620,6 +651,17 @@ def engram_inject_backward_triton(
                 num_warps=4,
                 enable_fp_fusion=False,
             )
+        if need_norm_key_w:
+            d_nkw = _reduce_param_tok(d_nkw_tok, norm_key_w.dtype)
+        if need_norm_query_w:
+            d_nqw = _reduce_param_tok(d_nqw_tok, norm_query_w.dtype)
+        if need_hc_scales:
+            d_hcs = _reduce_param_tok(d_hcs_tok, hc_scales.dtype)
+
+    if t_size > 0 and need_val:
+        dvalue_buf = dvalue if dvalue is not None else torch.empty_like(vc)
+        d_pg_tok = torch.empty((t_size, h_dim), device=hc.device, dtype=torch.float32)
+        with torch.cuda.device(hc.device):
             _hy41_engram_inject_bwd_value_kernel[(t_size,)](
                 vc,
                 pre_gamma.contiguous(),
@@ -628,7 +670,7 @@ def engram_inject_backward_triton(
                 doc,
                 gates.contiguous(),
                 rstd_v.contiguous(),
-                dvalue,
+                dvalue_buf,
                 d_pg_tok,
                 t_size,
                 HC_MULT=int(hc_mult),
@@ -638,11 +680,9 @@ def engram_inject_backward_triton(
                 num_warps=4,
                 enable_fp_fusion=False,
             )
+        if need_pre_gamma:
+            d_pg = _reduce_param_tok(d_pg_tok, pre_gamma.dtype)
 
-    d_nkw = _reduce_param_tok(d_nkw_tok, norm_key_w.dtype)
-    d_nqw = _reduce_param_tok(d_nqw_tok, norm_query_w.dtype)
-    d_pg = _reduce_param_tok(d_pg_tok, pre_gamma.dtype)
-    d_hcs = _reduce_param_tok(d_hcs_tok, hc_scales.dtype)
     return dhidden, dkeys, dvalue, d_nkw, d_nqw, d_pg, d_hcs
 
 
