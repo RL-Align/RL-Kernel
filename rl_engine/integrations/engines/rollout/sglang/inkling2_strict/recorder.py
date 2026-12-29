@@ -64,6 +64,9 @@ def _readback_line(directory: str, evidence: dict, *, rows: int) -> None:
         "rows": rows,
         "graph_replay": bool(evidence.get("graph_replay")),
     }
+    tp = evidence.get("topology", {}).get("groups", {}).get("tp")
+    if tp is not None:  # each rank writes its own file
+        line["tp"] = tp
     device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
     os.makedirs(directory, exist_ok=True)
     path = os.path.join(directory, f"sglang-gpu{device}-{os.getpid()}.jsonl")

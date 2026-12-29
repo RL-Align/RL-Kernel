@@ -166,9 +166,7 @@ class MilesSyncCheck:
         if not state:
             tp = dist.get_world_size(protocol._ipc_gather_group)
             for rank in range(tp):
-                placement = SGLangPlacement(
-                    attn_tp_rank=rank, attn_tp_size=tp, moe_tp_rank=rank, moe_tp_size=tp
-                )
+                placement = SGLangPlacement.for_tp_rank(rank, tp)
                 state[placement] = (SGLangLayout(placement), {})
             state["engine"] = protocol._ipc_engine
         start = time.perf_counter()

@@ -166,6 +166,12 @@ class SGLangPlacement:
                 raise ValueError(f"invalid placement {self}")
 
     @classmethod
+    def for_tp_rank(cls, rank: int, size: int) -> SGLangPlacement:
+        """Rank ``rank`` of ``--tp-size size``: SGLang splits this model's experts by ID over
+        the same ranks as the attention heads (EP = TP)."""
+        return cls(attn_tp_rank=rank, attn_tp_size=size, moe_ep_rank=rank, moe_ep_size=size)
+
+    @classmethod
     def from_parallelism_info(cls, info: Any, *, ep_size: int = 1) -> SGLangPlacement:
         """From the ``parallelism_info`` SGLang's weights checker returns (attention DP off).
 

@@ -12,9 +12,12 @@ scaled into a separate cache (``Inkling2AttnRes._scaled_queries``) and the loop
 controllers are re-pointed at rows of a stacked tensor. ``verify_against_checkpoint``
 checks every view against the checkpoint bits, so a layout change is caught rather
 than assumed.
+
+Under tensor parallelism a view is this rank's shard, except for the tensors every rank
+reads whole (``parallel.WholeTensors``).
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 
 import torch
 
@@ -44,10 +47,21 @@ class SGLangWeightViews:
 
     The parameter table is read once; ``storage_signature()`` tells whether any
     parameter has since been given new storage (then the views must be rebuilt).
+
+    ``whole`` (tensor parallelism, by SGLang parameter name): read instead of the shard.
     """
 
-    def __init__(self, model: torch.nn.Module):
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        *,
+        whole: Mapping[str, torch.Tensor] | None = None,
+        rank: int = 0,
+        size: int = 1,
+    ):
         self.model = model
+        self.whole = whole or {}
+        self.rank, self.size = rank, size
         self.params = dict(model.named_parameters())
         self.signature = self.storage_signature()
         self.handed: list[torch.Tensor] = []
@@ -88,7 +102,7 @@ class SGLangWeightViews:
         name, shard = sglang_param_name(checkpoint_name)
         if name not in self.params:
             raise KeyError(f"{checkpoint_name}: no SGLang parameter {name}")
-        data = self.params[name].data
+        data = self.whole[name] if name in self.whole else self.params[name].data
         if shard is not None:
             if not name.endswith(".weight"):
                 raise KeyError(f"{checkpoint_name}: packed bias shards are not in this profile")
@@ -96,6 +110,17 @@ class SGLangWeightViews:
             data = data.narrow(0, start, size)
         self.handed.append(data)
         return data
+
+    def expected(self, checkpoint_name: str, tensor: torch.Tensor) -> torch.Tensor:
+        """The part of a checkpoint tensor that ``get`` should return on this rank."""
+        name, shard = sglang_param_name(checkpoint_name)
+        if self.size == 1 or name in self.whole:
+            return tensor
+        if shard is not None:
+            return tensor.chunk(self.size)[self.rank]
+        from rl_engine.integrations.common.inkling2_weight_sync import SGLangPlacement, sglang_local
+
+        return sglang_local(name, tensor, SGLangPlacement.for_tp_rank(self.rank, self.size))
 
 
 def strict_weights_from(config, get: Callable[[str], torch.Tensor]):
@@ -130,7 +155,7 @@ def verify_against_checkpoint(
     for file, group in sorted(by_file.items()):
         with safe_open(f"{model_dir}/{file}", "pt", device="cpu") as f:
             for n in group:
-                ref = f.get_tensor(n)
+                ref = views.expected(n, f.get_tensor(n))
                 got = views.get(n)
                 same = (
                     got.shape == ref.shape

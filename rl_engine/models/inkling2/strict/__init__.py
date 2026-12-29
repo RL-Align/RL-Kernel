@@ -13,6 +13,7 @@ from .moe import (
     reference_moe,
     register_moe_backend,
 )
+from .parallel import TensorParallel, shard_config, shard_weights
 from .weights import StrictInkling2Weights, build_weights, load_hf_weights, random_weights
 
 __all__ = [
@@ -31,6 +32,7 @@ __all__ = [
     "StrictInkling2Weights",
     "StrictKVPool",
     "StrictSequenceState",
+    "TensorParallel",
     "Visit",
     "get_attention_backend",
     "get_moe_backend",
@@ -40,4 +42,6 @@ __all__ = [
     "reference_moe",
     "register_attention_backend",
     "register_moe_backend",
+    "shard_config",
+    "shard_weights",
 ]
