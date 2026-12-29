@@ -5,15 +5,17 @@
 
 References written from the formulas, with their own angles, grade each operation on the tensors
 that it received, and the FP32 module and sublayer from their inputs, for the value and every
-gradient. In BF16 the roundings of a whole module add up, so its ratios are only printed and its
-bits are compared with the pinned operators. Two tests need Diffusers at the pinned commit. ``-s``
-shows the ratios (see ``test_stream_mlp``). Random inputs are drawn on the CPU, so every device gets
-the same ones. Rows 15 and 17 build their own ``Call``; their modules need the ``pytestmark`` below.
+gradient. In BF16 the roundings of a whole module add up, so its ratios are only printed, except
+for the LoRA gradients, and its bits are compared with the pinned operators. Two tests need
+Diffusers at the pinned commit. ``-s`` shows the ratios (see ``test_stream_mlp``). Random inputs are
+drawn on the CPU, so every device gets the same ones. Rows 15 and 17 build their own ``Call``; their
+modules need the ``pytestmark`` below.
 """
 
 from __future__ import annotations
 
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from unittest import mock
@@ -24,6 +26,7 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from rl_engine.contracts.numerical import resolve_tolerance
 from rl_engine.models.kandinsky.attention import (
     QK_NORM_EPS,
     AttentionInputError,
@@ -48,6 +51,7 @@ from rl_engine.models.kandinsky.time_modulation import (
 )
 from tests.models.kandinsky.test_stream_mlp import (
     BF16,
+    CONTRACT,
     FP32,
     _judge,
     _judge_wrong,
@@ -371,8 +375,9 @@ def _judge_call(label, call, wrong):
 
 
 def _check_pinned_bits(call):
-    """The BF16 tiers hide a wrong cast, and only this grades the Q and K gradients of the approved
-    BF16 kernels. So exchanging those must show here."""
+    """The BF16 tiers hide a wrong cast. Except for norm weights of 1, only this and the LoRA test's
+    bound grade the Q and K gradients of the approved BF16 kernels. So exchanging those must show
+    here."""
     names = [*"xy"[: len(call.inputs)], *call.weights]
     actual, pinned = (
         dict(zip(["output", *names], results, strict=True))
@@ -696,6 +701,103 @@ def test_lora_wraps_the_projections(dtype):
                 call.run()
         call.module.to_value.get_submodule(name).to(FP32)
     call.run()
+
+
+def _lora_call(call, rank=32, alpha=48):
+    """The call with LoRA factors on its four projections, the factors, and the FP64 gradients of
+    the factors and the inputs."""
+    plain, block = replace(call, module=deepcopy(call.module)), torch.nn.Module()
+    block.self_attention, device = call.module, call.cotangent.device
+    add_lora(block, [f"self_attention.{name}" for name in LINEARS], rank, alpha)
+    factors = {n: x for n, x in call.weights.items() if ".lora_" in n}
+    for seed, (name, x) in enumerate(factors.items(), 300):
+        rms = 0.01 if "lora_b" in name else x.shape[1] ** -0.5
+        x.data = _normal(x.shape, seed, device, FP32, rms)
+
+    def oracle(*tensors):
+        inputs, wide = tensors[: len(call.inputs)], dict(zip(factors, tensors[len(call.inputs) :]))
+        weights = {name: x.detach().to(FP64) for name, x in plain.weights.items()}
+        for name in LINEARS:
+            a, b = (wide[f"{name}.lora_{x}.weight"] for x in "ab")
+            weights[f"{name}.weight"] = weights[f"{name}.weight"] + b @ a * (alpha / rank)
+        return plain.oracle(*inputs, *weights.values())
+
+    wide = [x.detach().to(FP64) for x in (*call.inputs, *factors.values())]
+    names = [*("x", "y")[: len(call.inputs)], *factors]
+    return factors, dict(zip(names, _run(oracle, wide, call.cotangent.to(FP64))[1:], strict=True))
+
+
+def _regression_ratio(actual, expected, dtype):
+    """The relative L2 error, divided by the largest that a gradient inside its tier can have. This
+    is a regression bound for the approved BF16 kernels, which can miss the tier; it is no tier."""
+    tier = resolve_tolerance(
+        CONTRACT, judgment="gradient_accuracy", op_class="attention", dtype=dtype
+    )
+    error = (actual.double() - expected).norm() / expected.norm()
+    return (error / (tier.atol + tier.rtol)).item()
+
+
+@every_dtype
+@every_case
+@pytest.mark.parametrize("case", ["video", "shift", "context", "masked"])
+def test_lora_gradients_follow_fp64(device, width, grid, dtype, case):
+    """The gradients that train the factors and that go on to the block before. In FP32 all meet
+    their tier. In BF16 those of the V and output factors do with the math kernel, and all have a
+    regression bound. Neither holds for tokens that share a large vector (``one-vector``)."""
+    call = _video_call(device, dtype, width, grid)
+    if case == "shift":
+        noise, shared = (
+            _normal((SAMPLES, n, width), seed, device, FP32)
+            for n, seed in ((call.inputs[0].shape[1], 1), (1, 4))
+        )
+        call = replace(call, inputs=((noise + 0.3 * shared).to(dtype),))
+    elif case in ("context", "masked"):
+        # As many keys as queries, so that the tables can be swapped.
+        call = _context_call(device, dtype, width, width // 2, grid, call.inputs[0].shape[1])
+        call = call if case == "masked" else replace(call, mask=None)
+    factors, expected = _lora_call(call)
+    label = f"LoRA {case}, {device} {grid} {dtype}"
+
+    def ratios(measure, call=call):
+        results = _run(call.run, call.inputs, call.cotangent, factors.values())[1:]
+        return {
+            name: measure(x, y, dtype)
+            for (name, y), x in zip(expected.items(), results, strict=True)
+        }
+
+    def show(kind, found):
+        print(f"\n{label}, {kind}:", *(f"{n} {x:.3g}" for n, x in found.items()), end="")
+
+    def check(kind, found):
+        show(kind, found)
+        assert all(ratio <= 1 for ratio in found.values()), (label, kind, found)
+
+    tier = partial(_ratio, op_class="attention", judgment="gradient_accuracy")
+    with sdpa_kernel(SDPBackend.MATH):
+        found = ratios(tier)
+    if dtype == BF16:
+        found = {n: x for n, x in found.items() if n.startswith(("to_value.", "out_layer."))}
+    (show if OLD_TORCH and dtype == BF16 else check)("tier, math kernel", found)
+    if dtype == FP32:
+        check("tier", ratios(tier))
+    check("regression bound", ratios(_regression_ratio))
+
+    def lose_head(_, args):
+        return (args[0] * (torch.arange(width, device=device) >= HEAD),)
+
+    wrong = {"no rotation": ratios(_regression_ratio, replace(call, ropes=None))}
+    if len(call.inputs) == 2:
+        wrong["tables swapped"] = ratios(_regression_ratio, replace(call, ropes=call.ropes[::-1]))
+    hook = call.module.out_layer.register_forward_pre_hook(lose_head)
+    wrong["one head lost"] = ratios(_regression_ratio)
+    hook.remove()
+    for name in LINEARS:
+        call.module.get_submodule(name).scale *= 1.1
+    scaled = ratios(_regression_ratio)
+    wrong["factor scale"] = {name: scaled[name] for name in factors}
+    for kind, found in wrong.items():
+        show(f"wrong, {kind}", found)
+        assert all(ratio > 1 for ratio in found.values()), (label, kind, found)
 
 
 def _repeated(call):
