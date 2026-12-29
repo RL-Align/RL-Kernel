@@ -20,6 +20,8 @@ from rl_engine.kernels.ops.pytorch.router.magi2_moe_router import (
     DEFAULT_ROUTE_SCALE,
     TOP_K,
     Magi2RoutePlan,
+    route_ids_to_int32,
+    validate_route_ids,
 )
 
 _TOP_K_SYMBOLS = ("magi2_moe_router_topk",)
@@ -40,7 +42,7 @@ def _extension(symbols: tuple[str, ...]):
     return ext
 
 
-def route_topk_cuda(
+def _route_topk_cuda_impl(
     logits: Tensor,
     bias: Tensor,
     *,
@@ -48,7 +50,6 @@ def route_topk_cuda(
     route_norm: bool = True,
     norm_eps: float = DEFAULT_NORM_EPS,
 ) -> tuple[Tensor, Tensor]:
-    """``(weights FP32 [H, S, 6], ids int32 [H, S, 6])`` on CUDA."""
     if not isinstance(logits, Tensor) or not isinstance(bias, Tensor):
         raise TypeError("logits and bias must be torch.Tensor")
     if logits.dtype != torch.float32 or logits.dim() != 3:
@@ -77,6 +78,56 @@ def route_topk_cuda(
     return weights, ids
 
 
+class _Magi2RouteTopkCudaFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logits, bias, route_scale, route_norm, norm_eps):
+        weights, ids = _route_topk_cuda_impl(
+            logits,
+            bias,
+            route_scale=route_scale,
+            route_norm=route_norm,
+            norm_eps=norm_eps,
+        )
+        ctx.route_scale = route_scale
+        ctx.route_norm = route_norm
+        ctx.norm_eps = norm_eps
+        ctx.save_for_backward(logits, ids)
+        ctx.mark_non_differentiable(ids)
+        return weights, ids
+
+    @staticmethod
+    def backward(ctx, grad_weights, grad_ids):
+        if grad_weights is None or not ctx.needs_input_grad[0]:
+            return (None, None, None, None, None)
+        logits, ids = ctx.saved_tensors
+        d_logits = route_backward_logits_cuda(
+            logits,
+            ids,
+            grad_weights.contiguous(),
+            route_scale=ctx.route_scale,
+            route_norm=ctx.route_norm,
+            norm_eps=ctx.norm_eps,
+            validate_ids=False,
+        )
+        return (d_logits, None, None, None, None)
+
+
+def route_topk_cuda(
+    logits: Tensor,
+    bias: Tensor,
+    *,
+    route_scale: float = DEFAULT_ROUTE_SCALE,
+    route_norm: bool = True,
+    norm_eps: float = DEFAULT_NORM_EPS,
+) -> tuple[Tensor, Tensor]:
+    """``(weights FP32 [H, S, 6], ids int32 [H, S, 6])`` on CUDA.
+
+    Supports autograd through ``logits`` with the same fixed-selection backward
+    as the golden router; ``ids`` are non-differentiable.
+    """
+    return _Magi2RouteTopkCudaFunction.apply(logits, bias, route_scale, route_norm, norm_eps)
+
+
 def route_backward_logits_cuda(
     logits: Tensor,
     ids: Tensor,
@@ -85,8 +136,16 @@ def route_backward_logits_cuda(
     route_scale: float = DEFAULT_ROUTE_SCALE,
     route_norm: bool = True,
     norm_eps: float = DEFAULT_NORM_EPS,
+    validate_ids: bool = True,
 ) -> Tensor:
-    """``dL/dlogits`` FP32 ``[H, S, E]`` from ``dL/dweights`` ``[H, S, 6]`` on CUDA."""
+    """``dL/dlogits`` FP32 ``[H, S, E]`` from ``dL/dweights`` ``[H, S, 6]`` on CUDA.
+
+    ``ids`` is an int32 ``[H, S, 6]`` tensor produced by ``route_topk_cuda``;
+    each row's six values must be distinct and in ``[0, num_experts)``.
+    ``validate_ids=True`` checks the ``ids`` value/uniqueness contract;
+    ``validate_ids=False`` avoids the host sync and is only valid for ``ids``
+    produced by the same forward pass.
+    """
     if not isinstance(logits, Tensor) or logits.dtype != torch.float32 or logits.dim() != 3:
         raise TypeError("logits must be float32 [H, S, E]")
     heads, seq_len, experts = logits.shape
@@ -104,6 +163,10 @@ def route_backward_logits_cuda(
         raise ValueError("d_weights and logits must be on the same device")
     if not isinstance(route_norm, bool):
         raise TypeError("route_norm must be a bool")
+    if not isinstance(validate_ids, bool):
+        raise TypeError("validate_ids must be a bool")
+    if validate_ids:
+        validate_route_ids(ids, experts)
     logits_c = logits.contiguous()
     ids_c = ids.contiguous()
     d_weights_c = d_weights.contiguous()
@@ -122,7 +185,12 @@ def route_backward_logits_cuda(
 
 
 def build_route_plan_cuda(ids: Tensor, weights: Tensor, num_experts: int) -> Magi2RoutePlan:
-    """Stable global plan on CUDA matching official ``flash_mh_moe_global_sort``."""
+    """Stable global plan on CUDA matching official ``flash_mh_moe_global_sort``.
+
+    ``ids`` is an ``[H, S, 6]`` integer tensor produced by ``route_topk_cuda``;
+    each row's six values must be distinct and in ``[0, num_experts)``.
+    Non-int32 ids are validated before narrowing; int32 ids stay host-sync-free.
+    """
     if not isinstance(ids, Tensor) or ids.dtype not in (torch.int16, torch.int32, torch.int64):
         raise TypeError("ids must be an integer tensor")
     if not isinstance(weights, Tensor) or weights.dtype != torch.float32:
@@ -140,7 +208,7 @@ def build_route_plan_cuda(ids: Tensor, weights: Tensor, num_experts: int) -> Mag
         raise ValueError("build_route_plan_cuda requires CUDA tensors")
 
     ext = _extension(_PLAN_SYMBOLS)
-    ids_i32 = ids.to(torch.int32).contiguous()
+    ids_i32 = route_ids_to_int32(ids, num_experts)
     gather_ids, probs_sorted, expert_offsets, perm, inv = ext.magi2_moe_router_global_sort(
         ids_i32, weights.contiguous(), int(num_experts)
     )

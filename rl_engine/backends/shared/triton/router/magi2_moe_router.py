@@ -33,6 +33,8 @@ from rl_engine.kernels.ops.pytorch.router.magi2_moe_router import (
     DEFAULT_ROUTE_SCALE,
     TOP_K,
     Magi2RoutePlan,
+    route_ids_to_int32,
+    validate_route_ids,
 )
 
 _MAX_BLOCK_E = 4096
@@ -229,7 +231,7 @@ def _validate_route_inputs(
     return heads, seq_len, experts
 
 
-def route_topk_triton(
+def _route_topk_triton_impl(
     logits: Tensor,
     bias: Tensor,
     *,
@@ -238,7 +240,6 @@ def route_topk_triton(
     route_norm: bool = True,
     norm_eps: float = DEFAULT_NORM_EPS,
 ) -> tuple[Tensor, Tensor]:
-    """Return ``(weights FP32 [H, S, 6], ids int32 [H, S, 6])`` on Triton."""
     heads, seq_len, experts = _validate_route_inputs(
         logits,
         bias,
@@ -274,6 +275,60 @@ def route_topk_triton(
     return weights, ids
 
 
+class _Magi2RouteTopkTritonFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logits, bias, top_k, route_scale, route_norm, norm_eps):
+        weights, ids = _route_topk_triton_impl(
+            logits,
+            bias,
+            top_k=top_k,
+            route_scale=route_scale,
+            route_norm=route_norm,
+            norm_eps=norm_eps,
+        )
+        ctx.route_scale = route_scale
+        ctx.route_norm = route_norm
+        ctx.norm_eps = norm_eps
+        ctx.save_for_backward(logits, ids)
+        ctx.mark_non_differentiable(ids)
+        return weights, ids
+
+    @staticmethod
+    def backward(ctx, grad_weights, grad_ids):
+        if grad_weights is None or not ctx.needs_input_grad[0]:
+            return (None, None, None, None, None, None)
+        logits, ids = ctx.saved_tensors
+        d_logits = route_backward_logits_triton(
+            logits,
+            ids,
+            grad_weights.contiguous(),
+            route_scale=ctx.route_scale,
+            route_norm=ctx.route_norm,
+            norm_eps=ctx.norm_eps,
+            validate_ids=False,
+        )
+        return (d_logits, None, None, None, None, None)
+
+
+def route_topk_triton(
+    logits: Tensor,
+    bias: Tensor,
+    *,
+    top_k: int = TOP_K,
+    route_scale: float = DEFAULT_ROUTE_SCALE,
+    route_norm: bool = True,
+    norm_eps: float = DEFAULT_NORM_EPS,
+) -> tuple[Tensor, Tensor]:
+    """Return ``(weights FP32 [H, S, 6], ids int32 [H, S, 6])`` on Triton.
+
+    Supports autograd through ``logits`` with the same fixed-selection backward
+    as the golden router; ``ids`` are non-differentiable.
+    """
+    return _Magi2RouteTopkTritonFunction.apply(
+        logits, bias, top_k, route_scale, route_norm, norm_eps
+    )
+
+
 def route_backward_logits_triton(
     logits: Tensor,
     ids: Tensor,
@@ -282,8 +337,16 @@ def route_backward_logits_triton(
     route_scale: float = DEFAULT_ROUTE_SCALE,
     route_norm: bool = True,
     norm_eps: float = DEFAULT_NORM_EPS,
+    validate_ids: bool = True,
 ) -> Tensor:
-    """Return selected-weight gradient ``dL/dlogits`` FP32 ``[H, S, E]`` on Triton."""
+    """Return selected-weight gradient ``dL/dlogits`` FP32 ``[H, S, E]`` on Triton.
+
+    ``ids`` is an ``[H, S, 6]`` integer tensor produced by ``route_topk_triton``;
+    each row's six values must be distinct and in ``[0, num_experts)``.
+    ``validate_ids=True`` checks the ``ids`` value/uniqueness contract.
+    ``validate_ids=False`` is a fast path only for ``ids`` produced by the same
+    forward pass; non-int32 ids are still validated before narrowing.
+    """
     if not isinstance(logits, Tensor) or logits.dtype != torch.float32 or logits.dim() != 3:
         raise TypeError("logits must be float32 [H, S, E]")
     heads, seq_len, experts = logits.shape
@@ -318,6 +381,10 @@ def route_backward_logits_triton(
         or float(norm_eps) <= 0.0
     ):
         raise ValueError(f"norm_eps must be finite and positive, got {norm_eps!r}")
+    if not isinstance(validate_ids, bool):
+        raise TypeError("validate_ids must be a bool")
+    if validate_ids or ids.dtype != torch.int32:
+        validate_route_ids(ids, experts)
 
     logits_c = logits.contiguous()
     ids_c = ids.to(torch.int32).contiguous()
@@ -489,7 +556,12 @@ def build_route_plan_triton(
     weights: Tensor,
     num_experts: int,
 ) -> Magi2RoutePlan:
-    """Build the stable global route plan on Triton (cross-platform CUDA/ROCm)."""
+    """Build the stable global route plan on Triton (cross-platform CUDA/ROCm).
+
+    ``ids`` is an ``[H, S, 6]`` integer tensor produced by ``route_topk_triton``;
+    each row's six values must be distinct and in ``[0, num_experts)``.
+    Non-int32 ids are validated before narrowing; int32 ids stay host-sync-free.
+    """
     if not isinstance(ids, Tensor) or ids.dtype not in (torch.int16, torch.int32, torch.int64):
         raise TypeError("ids must be an integer tensor")
     if not isinstance(weights, Tensor) or weights.dtype != torch.float32:
@@ -535,7 +607,7 @@ def build_route_plan_triton(
             num_experts=num_experts,
         )
 
-    ids_c = ids.to(torch.int32).contiguous()
+    ids_c = route_ids_to_int32(ids, num_experts)
     weights_c = weights.contiguous()
     keys = torch.empty(pairs, dtype=torch.int32, device=device)
     values = torch.empty(pairs, dtype=torch.int32, device=device)

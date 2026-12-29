@@ -222,7 +222,6 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_topk_kernel(
   const float* b = bias + head * experts;
   const int warp = threadIdx.x >> 5;
   extern __shared__ __align__(16) unsigned char shared_raw[];
-  constexpr int kHeadWords = kWarpsPerBlock * 32 * (kTopK + 1);
 
   if constexpr (kPerLane <= 8) {
     // Fast path: sort 32-bit candidates carrying the top 24 ordered-key bits and
@@ -414,7 +413,8 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_backward_kernel(
   // instead of zeroing the global row and then scattering six selected values.
   extern __shared__ __align__(16) unsigned char shared_raw[];
   float* srow = reinterpret_cast<float*>(shared_raw) + warp * experts;
-  const bool vec = (experts & 3) == 0;
+  const bool vec =
+      (experts & 3) == 0 && reinterpret_cast<uintptr_t>(out) % 16 == 0;
   if (vec) {
     const float4 zero4 = make_float4(0.f, 0.f, 0.f, 0.f);
     float4* srow4 = reinterpret_cast<float4*>(srow);
@@ -491,7 +491,10 @@ void launch_topk_dispatch(const torch::Tensor& logits, const torch::Tensor& bias
                           bool route_norm, torch::Tensor& weights, torch::Tensor& ids,
                           cudaStream_t stream) {
   if constexpr ((kPerLane % 4) == 0) {
-    if (experts == 32 * kPerLane && experts % 128 == 0) {
+    const bool aligned16 =
+        (reinterpret_cast<uintptr_t>(logits.data_ptr<float>()) % 16 == 0) &&
+        (reinterpret_cast<uintptr_t>(bias.data_ptr<float>()) % 16 == 0);
+    if (aligned16 && experts == 32 * kPerLane && experts % 128 == 0) {
       launch_topk<kPerLane, true>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
                                   route_norm, weights, ids, stream);
       return;

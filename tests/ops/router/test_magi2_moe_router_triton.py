@@ -209,6 +209,85 @@ def test_triton_route_plan_empty_experts() -> None:
     _assert_plan_equal(got, ref)
 
 
+def test_triton_backward_rejects_invalid_ids() -> None:
+    torch.manual_seed(67)
+    logits = torch.randn(2, 3, 16, device="cuda", dtype=torch.float32)
+    bias = torch.randn(2, 16, device="cuda", dtype=torch.float32) * 0.1
+    _, ids = route_topk(logits, bias)
+    d_weights = torch.ones(2, 3, TOP_K, device="cuda", dtype=torch.float32)
+    negative = ids.clone()
+    negative[0, 0, 0] = -1
+    out_of_range = ids.clone()
+    out_of_range[0, 1, 0] = 16
+    duplicate = ids.clone()
+    duplicate[0, 2, 1] = duplicate[0, 2, 0]
+    with pytest.raises(ValueError, match="ids must be in"):
+        route_backward_logits_triton(logits, negative, d_weights)
+    with pytest.raises(ValueError, match="ids must be in"):
+        route_backward_logits_triton(logits, out_of_range, d_weights)
+    with pytest.raises(ValueError, match="ids must be unique within each row"):
+        route_backward_logits_triton(logits, duplicate, d_weights)
+    expected = route_backward_logits_triton(logits, ids, d_weights)
+    got = route_backward_logits_triton(logits, ids, d_weights, validate_ids=False)
+    assert _same_bits(got, expected)
+    with pytest.raises(TypeError):
+        route_backward_logits_triton(logits, ids, d_weights, validate_ids=1)  # type: ignore[arg-type]
+    wide = ids.to(torch.int64).clone()
+    wide[0, 0, 0] = 2**31
+    with pytest.raises(ValueError, match="ids must be in"):
+        route_backward_logits_triton(logits, wide, d_weights, validate_ids=False)
+
+
+def test_triton_route_plan_int64_validates_before_narrowing() -> None:
+    torch.manual_seed(73)
+    logits = torch.randn(12, 4, 16, device="cuda", dtype=torch.float32)
+    bias = torch.randn(12, 16, device="cuda", dtype=torch.float32) * 0.1
+    weights, ids = route_topk(logits, bias)
+    ids64 = ids.to(torch.int64)
+    got = build_route_plan_triton(ids64, weights, 16)
+    ref = build_route_plan(ids, weights, 16)
+    _assert_plan_equal(got, ref)
+
+    truncated_by_int32 = ids64.clone()
+    truncated_by_int32[0, 0, 0] = 2**31
+    with pytest.raises(ValueError, match="ids must be in"):
+        build_route_plan_triton(truncated_by_int32, weights, 16)
+    above_range = ids64.clone()
+    above_range[0, 0, 0] = 17
+    with pytest.raises(ValueError, match="ids must be in"):
+        build_route_plan_triton(above_range, weights, 16)
+
+
+@pytest.mark.parametrize("experts", [16, 256])
+def test_triton_route_topk_autograd_matches_manual_backward(experts: int) -> None:
+    torch.manual_seed(77 + experts)
+    router = Magi2MoERouter(Magi2MoERouterConfig(num_heads=2, num_experts=experts))
+    logits = torch.randn(2, 3, experts, device="cuda", dtype=torch.float32)
+    bias = torch.randn(2, experts, device="cuda", dtype=torch.float32) * 0.1
+    logits.requires_grad_(True)
+    bias.requires_grad_(True)
+    weights, ids = router.route(logits, bias, use_triton=True)
+    assert weights.requires_grad and weights.grad_fn is not None
+    assert ids.requires_grad is False
+
+    torch.manual_seed(78 + experts)
+    d_weights = torch.randn(2, 3, TOP_K, device="cuda", dtype=torch.float32)
+    (weights * d_weights).sum().backward()
+    assert logits.grad is not None
+    golden_ref = route_backward_logits(logits.detach(), ids, d_weights)
+    manual = route_backward_logits_triton(logits.detach(), ids, d_weights)
+    manual_via_router = router.backward_logits(logits.detach(), ids, d_weights, use_triton=True)
+    assert _same_bits(logits.grad, golden_ref)
+    assert _same_bits(logits.grad, manual)
+    assert _same_bits(logits.grad, manual_via_router)
+    assert bias.grad is None
+
+    with torch.no_grad():
+        ng_weights, ng_ids = router.route(logits.detach(), bias.detach(), use_triton=True)
+    assert ng_weights.grad_fn is None
+    assert ng_ids.grad_fn is None
+
+
 def test_triton_route_input_validation() -> None:
     logits = torch.zeros(1, 2, 16, device="cuda", dtype=torch.float32)
     bias = torch.zeros(1, 16, device="cuda", dtype=torch.float32)

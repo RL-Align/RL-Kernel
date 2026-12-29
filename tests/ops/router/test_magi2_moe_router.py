@@ -24,8 +24,10 @@ from rl_engine.kernels.ops.pytorch.router.magi2_moe_router import (
     Magi2RoutePlan,
     build_route_plan,
     route_backward_logits,
+    route_ids_to_int32,
     route_topk,
     sigmoid_fixed,
+    validate_route_ids,
 )
 
 
@@ -310,6 +312,77 @@ def test_backward_logits_eps_branch_and_no_norm() -> None:
     torch.testing.assert_close(got2, ref2, rtol=1e-5, atol=1e-6)
 
 
+def test_backward_logits_validation_rejects_bad_ids() -> None:
+    logits = _logits(heads=2, seq_len=3, experts=16, seed=83)
+    bias = _bias(2, 16, seed=83)
+    _, ids = route_topk(logits, bias)
+    d_weights = torch.randn(2, 3, TOP_K, dtype=torch.float32)
+    negative = ids.clone()
+    negative[0, 0, 0] = -1
+    out_of_range = ids.clone()
+    out_of_range[0, 1, 0] = 16
+    duplicate = ids.clone()
+    duplicate[0, 2, 1] = duplicate[0, 2, 0]
+    with pytest.raises(ValueError, match="ids must be in"):
+        route_backward_logits(logits, negative, d_weights)
+    with pytest.raises(ValueError, match="ids must be in"):
+        route_backward_logits(logits, out_of_range, d_weights)
+    with pytest.raises(ValueError, match="ids must be unique within each row"):
+        route_backward_logits(logits, duplicate, d_weights)
+    expected = route_backward_logits(logits, ids, d_weights)
+    got = route_backward_logits(logits, ids, d_weights, validate_ids=False)
+    assert _same_bits(got, expected)
+    with pytest.raises(TypeError):
+        route_backward_logits(logits, ids, d_weights, validate_ids=1)  # type: ignore[arg-type]
+
+
+def test_route_id_helpers_validate_and_narrow() -> None:
+    base = torch.tensor([[[0, 1, 2, 3, 4, 5]]], dtype=torch.int32)
+    for dtype in (torch.int16, torch.int32, torch.int64):
+        ids = base.to(dtype)
+        validate_route_ids(ids, 16)
+        out = route_ids_to_int32(ids, 16)
+        assert out.dtype == torch.int32 and out.is_contiguous()
+        assert torch.equal(out, base)
+
+    empty = torch.empty(2, 0, TOP_K, dtype=torch.int64)
+    validate_route_ids(empty, 16)
+    out = route_ids_to_int32(empty, 16)
+    assert out.shape == (2, 0, TOP_K) and out.dtype == torch.int32
+
+    strided = torch.arange(TOP_K, dtype=torch.int32).view(1, 1, TOP_K).expand(2, 1, TOP_K)
+    assert not strided.is_contiguous()
+    out = route_ids_to_int32(strided, 16)
+    assert out.is_contiguous() and torch.equal(out, strided)
+
+    with pytest.raises(TypeError):
+        validate_route_ids(base.float(), 16)
+    with pytest.raises(TypeError):
+        route_ids_to_int32(base.float(), 16)
+    with pytest.raises(ValueError, match="ids must be"):
+        validate_route_ids(torch.zeros(1, TOP_K, dtype=torch.int32), 16)
+    with pytest.raises(ValueError, match=f"num_experts must be an integer >= {TOP_K}"):
+        validate_route_ids(base, 4)
+    with pytest.raises(ValueError, match=f"num_experts must be an integer >= {TOP_K}"):
+        validate_route_ids(base, True)  # type: ignore[arg-type]
+    negative = base.clone()
+    negative[0, 0, 0] = -1
+    with pytest.raises(ValueError, match="ids must be in"):
+        validate_route_ids(negative, 16)
+    upper = base.clone()
+    upper[0, 0, 0] = 16
+    with pytest.raises(ValueError, match="ids must be in"):
+        validate_route_ids(upper, 16)
+    duplicate = base.clone()
+    duplicate[0, 0, 1] = 0
+    with pytest.raises(ValueError, match="ids must be unique within each row"):
+        validate_route_ids(duplicate, 16)
+
+    wide = torch.tensor([[[0, 1, 2, 3, 4, 2**31]]], dtype=torch.int64)
+    with pytest.raises(ValueError, match="ids must be in"):
+        route_ids_to_int32(wide, 16)
+
+
 def test_route_plan_matches_pinned_official_and_empty_experts() -> None:
     logits = _logits(heads=12, seq_len=4, experts=16, seed=41)
     bias = _bias(12, 16, seed=41)
@@ -388,7 +461,6 @@ def _cuda_ready() -> bool:
             "magi2_moe_router_topk",
             "magi2_moe_router_backward_logits",
             "magi2_moe_router_global_sort",
-            "moe_route_plan",
         )
     )
 
@@ -425,6 +497,39 @@ def test_cuda_topk_matches_golden_ties_and_batch_invariance(experts: int, seq_le
         single_w, single_ids = route_topk_cuda(logits[:, :1].contiguous(), bias)
         assert torch.equal(single_ids, got_ids[:, :1])
         assert _same_bits(single_w, got_w[:, :1].contiguous())
+
+
+@_cuda_only
+@pytest.mark.parametrize("offset_logits,offset_bias", [(True, False), (False, True), (True, True)])
+def test_cuda_topk_handles_unaligned_contiguous_views(
+    offset_logits: bool, offset_bias: bool
+) -> None:
+    from rl_engine.kernels.ops.cuda.router.magi2_moe_router import route_topk_cuda
+
+    heads, seq_len, experts = 2, 3, 256
+    g = torch.Generator().manual_seed(53)
+    logits_flat = torch.randn(
+        heads * seq_len * experts + 1, generator=g, dtype=torch.float32
+    ).cuda()
+    bias_flat = (torch.randn(heads * experts + 1, generator=g, dtype=torch.float32) * 0.1).cuda()
+    if offset_logits:
+        logits = logits_flat.narrow(0, 1, heads * seq_len * experts).view(heads, seq_len, experts)
+    else:
+        logits = logits_flat.narrow(0, 0, heads * seq_len * experts).view(heads, seq_len, experts)
+    if offset_bias:
+        bias = bias_flat.narrow(0, 1, heads * experts).view(heads, experts)
+    else:
+        bias = bias_flat.narrow(0, 0, heads * experts).view(heads, experts)
+    assert logits.is_contiguous() and bias.is_contiguous()
+    if offset_logits:
+        assert logits.data_ptr() % 16 != 0
+    if offset_bias:
+        assert bias.data_ptr() % 16 != 0
+
+    ref_w, ref_ids = route_topk(logits, bias)
+    got_w, got_ids = route_topk_cuda(logits, bias)
+    assert torch.equal(got_ids, ref_ids)
+    assert _same_bits(got_w, ref_w)
 
 
 @_cuda_only
@@ -470,6 +575,96 @@ def test_cuda_backward_logits_matches_golden(experts: int) -> None:
 
     mask = torch.zeros_like(logits, dtype=torch.bool).scatter_(-1, ids.long(), True)
     assert torch.equal(got[~mask], torch.zeros_like(got[~mask]))
+
+
+@_cuda_only
+def test_cuda_backward_logits_rejects_invalid_ids() -> None:
+    from rl_engine.kernels.ops.cuda.router.magi2_moe_router import (
+        route_backward_logits_cuda,
+        route_topk_cuda,
+    )
+
+    logits = _logits(heads=2, seq_len=3, experts=16, seed=67).cuda()
+    bias = _bias(2, 16, seed=67).cuda()
+    _, ids = route_topk_cuda(logits, bias)
+    d_weights = torch.ones(2, 3, TOP_K, device="cuda", dtype=torch.float32)
+    negative = ids.clone()
+    negative[0, 0, 0] = -1
+    out_of_range = ids.clone()
+    out_of_range[0, 1, 0] = 16
+    duplicate = ids.clone()
+    duplicate[0, 2, 1] = duplicate[0, 2, 0]
+    with pytest.raises(ValueError, match="ids must be in"):
+        route_backward_logits_cuda(logits, negative, d_weights)
+    with pytest.raises(ValueError, match="ids must be in"):
+        route_backward_logits_cuda(logits, out_of_range, d_weights)
+    with pytest.raises(ValueError, match="ids must be unique within each row"):
+        route_backward_logits_cuda(logits, duplicate, d_weights)
+    expected = route_backward_logits_cuda(logits, ids, d_weights)
+    got = route_backward_logits_cuda(logits, ids, d_weights, validate_ids=False)
+    assert _same_bits(got, expected)
+    with pytest.raises(TypeError):
+        route_backward_logits_cuda(logits, ids, d_weights, validate_ids=1)  # type: ignore[arg-type]
+
+
+@_cuda_only
+def test_cuda_route_plan_int64_validates_before_narrowing() -> None:
+    from rl_engine.kernels.ops.cuda.router.magi2_moe_router import build_route_plan_cuda
+
+    logits = _logits(heads=12, seq_len=4, experts=16, seed=73).cuda()
+    bias = _bias(12, 16, seed=73).cuda()
+    weights, ids = route_topk(logits, bias)
+    ids64 = ids.to(torch.int64)
+    got = build_route_plan_cuda(ids64, weights, num_experts=16)
+    ref = build_route_plan(ids.cpu(), weights.cpu(), num_experts=16)
+    assert torch.equal(got.gather_ids.cpu(), ref.gather_ids)
+    assert torch.equal(got.probs_sorted.cpu().view(torch.int32), ref.probs_sorted.view(torch.int32))
+    assert torch.equal(got.expert_offsets.cpu(), ref.expert_offsets)
+    assert torch.equal(got.perm.cpu(), ref.perm)
+    assert torch.equal(got.inv.cpu(), ref.inv)
+
+    truncated_by_int32 = ids64.clone()
+    truncated_by_int32[0, 0, 0] = 2**31
+    with pytest.raises(ValueError, match="ids must be in"):
+        build_route_plan_cuda(truncated_by_int32, weights, num_experts=16)
+    above_range = ids64.clone()
+    above_range[0, 0, 0] = 17
+    with pytest.raises(ValueError, match="ids must be in"):
+        build_route_plan_cuda(above_range, weights, num_experts=16)
+
+
+@_cuda_only
+@pytest.mark.parametrize("experts", [16, 256])
+def test_cuda_route_topk_autograd_matches_manual_backward(experts: int) -> None:
+    from rl_engine.kernels.ops.cuda.router.magi2_moe_router import route_backward_logits_cuda
+    from rl_engine.models.magi2.mh_moe_router import Magi2MoERouter, Magi2MoERouterConfig
+
+    router = Magi2MoERouter(Magi2MoERouterConfig(num_heads=2, num_experts=experts))
+    g = torch.Generator().manual_seed(77 + experts)
+    logits = torch.randn(2, 3, experts, generator=g, dtype=torch.float32).cuda()
+    bias = (torch.randn(2, experts, generator=g, dtype=torch.float32) * 0.1).cuda()
+    logits.requires_grad_(True)
+    bias.requires_grad_(True)
+    weights, ids = router.route(logits, bias, use_cuda=True)
+    assert weights.requires_grad and weights.grad_fn is not None
+    assert ids.requires_grad is False
+
+    gd = torch.Generator().manual_seed(78 + experts)
+    d_weights = torch.randn(2, 3, TOP_K, generator=gd, dtype=torch.float32).cuda()
+    (weights * d_weights).sum().backward()
+    assert logits.grad is not None
+    golden_ref = route_backward_logits(logits.detach(), ids, d_weights)
+    manual = route_backward_logits_cuda(logits.detach(), ids, d_weights)
+    manual_via_router = router.backward_logits(logits.detach(), ids, d_weights, use_cuda=True)
+    assert _same_bits(logits.grad, golden_ref)
+    assert _same_bits(logits.grad, manual)
+    assert _same_bits(logits.grad, manual_via_router)
+    assert bias.grad is None
+
+    with torch.no_grad():
+        ng_weights, ng_ids = router.route(logits.detach(), bias.detach(), use_cuda=True)
+    assert ng_weights.grad_fn is None
+    assert ng_ids.grad_fn is None
 
 
 @_cuda_only

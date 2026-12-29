@@ -300,6 +300,11 @@ class Magi2MoERouter:
         use_cuda: bool | None = None,
         use_triton: bool = False,
     ) -> Magi2RoutePlan:
+        """Return the stable global route plan.
+
+        ``ids`` is an ``[H, S, 6]`` integer tensor produced by ``route``; each
+        row's six values must be distinct and in ``[0, num_experts)``.
+        """
         if not isinstance(ids, Tensor):
             raise TypeError("ids must be a torch.Tensor")
         if (
@@ -332,7 +337,17 @@ class Magi2MoERouter:
         *,
         use_cuda: bool | None = None,
         use_triton: bool = False,
+        validate_ids: bool = True,
     ) -> Tensor:
+        """Return ``dL/dlogits`` FP32 ``[H, S, E]``.
+
+        ``ids`` is an ``[H, S, 6]`` integer tensor produced by ``route``; each
+        row's six values must be distinct and in ``[0, num_experts)``.
+        ``validate_ids=False`` is a fast path only for ``ids`` produced by the
+        same forward pass.
+        """
+        if not isinstance(validate_ids, bool):
+            raise TypeError("validate_ids must be a bool")
         logits = self._prepare_logits(logits)
         if not isinstance(use_triton, bool):
             raise TypeError("use_triton must be a bool")
@@ -352,6 +367,7 @@ class Magi2MoERouter:
                 route_scale=self.config.route_scale,
                 route_norm=self.config.route_norm,
                 norm_eps=self.config.norm_eps,
+                validate_ids=validate_ids,
             )
         if self._resolve_cuda(logits, use_cuda):
             from rl_engine.kernels.ops.cuda.router.magi2_moe_router import (
@@ -365,6 +381,7 @@ class Magi2MoERouter:
                 route_scale=self.config.route_scale,
                 route_norm=self.config.route_norm,
                 norm_eps=self.config.norm_eps,
+                validate_ids=validate_ids,
             )
         return route_backward_logits(
             logits,
@@ -373,6 +390,7 @@ class Magi2MoERouter:
             route_scale=self.config.route_scale,
             route_norm=self.config.route_norm,
             norm_eps=self.config.norm_eps,
+            validate_ids=validate_ids,
         )
 
 

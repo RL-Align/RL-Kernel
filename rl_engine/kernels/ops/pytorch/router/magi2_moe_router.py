@@ -102,6 +102,42 @@ def _validate_logits_bias(
     return heads, seq_len, experts
 
 
+def validate_route_ids(ids: Tensor, num_experts: int) -> None:
+    """Validate trusted route ids values and per-row uniqueness.
+
+    ``ids`` must be an ``[H, S, 6]`` integer tensor whose six entries in each
+    ``(head, token)`` row are distinct and lie in ``[0, num_experts)``.
+    """
+    if not isinstance(ids, Tensor) or ids.dtype not in (torch.int16, torch.int32, torch.int64):
+        raise TypeError("ids must be an integer tensor")
+    if ids.dim() != 3 or ids.shape[-1] != TOP_K:
+        raise ValueError(f"ids must be [H, S, {TOP_K}]")
+    if isinstance(num_experts, bool) or not isinstance(num_experts, int) or num_experts < TOP_K:
+        raise ValueError(f"num_experts must be an integer >= {TOP_K}")
+    if ids.numel() == 0:
+        return
+    if bool((ids < 0).any()) or bool((ids >= num_experts).any()):
+        raise ValueError(f"ids must be in [0, {num_experts})")
+    ordered = torch.sort(ids, dim=-1).values
+    if bool((ordered[..., 1:] == ordered[..., :-1]).any()):
+        raise ValueError("ids must be unique within each row")
+
+
+def route_ids_to_int32(ids: Tensor, num_experts: int) -> Tensor:
+    """Return contiguous int32 ids; validate before narrowing non-int32 ids.
+
+    Contiguous int32 ids are returned unchanged without a host sync. Other
+    integer dtypes are validated in their source width before narrowing so
+    out-of-range or duplicate values cannot silently truncate.
+    """
+    if not isinstance(ids, Tensor) or ids.dtype not in (torch.int16, torch.int32, torch.int64):
+        raise TypeError("ids must be an integer tensor")
+    if ids.dtype == torch.int32:
+        return ids.contiguous()
+    validate_route_ids(ids, num_experts)
+    return ids.to(torch.int32).contiguous()
+
+
 def route_topk(
     logits: Tensor,
     bias: Tensor,
@@ -148,13 +184,20 @@ def route_backward_logits(
     route_scale: float = DEFAULT_ROUTE_SCALE,
     route_norm: bool = True,
     norm_eps: float = DEFAULT_NORM_EPS,
+    validate_ids: bool = True,
 ) -> Tensor:
     """Return ``dL/dlogits`` FP32 ``[H, S, E]`` from ``dL/dweights`` ``[H, S, 6]``.
 
-    ``ids`` are held fixed (top-k selection carries no gradient). The derivative
-    includes the L1 normalization coupling between the six selected scores, the
+    ``ids`` is an ``[H, S, 6]`` integer tensor produced by ``route_topk``; each
+    row's six values must be distinct and in ``[0, num_experts)``. ``ids`` are
+    held fixed (top-k selection carries no gradient). The derivative includes
+    the L1 normalization coupling between the six selected scores, the
     ``route_scale`` factor, and ``clamp_min(total, norm_eps)`` (including the
     ``total <= norm_eps`` branch).
+
+    ``validate_ids=True`` checks the ``ids`` value/uniqueness contract before
+    use. ``validate_ids=False`` is a fast path only for ``ids`` produced by the
+    same forward pass.
     """
     if not isinstance(logits, Tensor) or logits.dtype != torch.float32 or logits.dim() != 3:
         raise TypeError("logits must be float32 [H, S, E]")
@@ -191,6 +234,10 @@ def route_backward_logits(
         or float(norm_eps) <= 0.0
     ):
         raise ValueError(f"norm_eps must be finite and positive, got {norm_eps!r}")
+    if not isinstance(validate_ids, bool):
+        raise TypeError("validate_ids must be a bool")
+    if validate_ids:
+        validate_route_ids(ids, experts)
 
     idx = ids.long()
     selected_logits = logits.gather(-1, idx)
@@ -237,6 +284,9 @@ class Magi2RoutePlan:
 
 def build_route_plan(ids: Tensor, weights: Tensor, num_experts: int) -> Magi2RoutePlan:
     """Build the stable global plan from ``ids``/``weights`` ``[H, S, 6]``.
+
+    ``ids`` is an ``[H, S, 6]`` integer tensor produced by ``route_topk``; each
+    row's six values must be distinct and in ``[0, num_experts)``.
 
     The global expert id is ``head * num_experts + local_id``. Global order is
     therefore the per-head order concatenated in head order; each head's plan

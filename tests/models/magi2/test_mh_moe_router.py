@@ -278,6 +278,26 @@ def test_router_strict_profile_rejects_bf16_and_backend_drift() -> None:
         )
 
 
+def test_wrapper_backward_logits_validate_ids_contract() -> None:
+    router, logits, bias = _reduced_router()
+    weights, ids = router.route(logits, bias)
+    d_weights = torch.randn_like(weights)
+    expected = router.backward_logits(logits, ids, d_weights)
+    got = router.backward_logits(logits, ids, d_weights, validate_ids=False)
+    assert torch.equal(got, expected)
+
+    out_of_range = ids.clone()
+    out_of_range[0, 0, 0] = 16
+    with pytest.raises(ValueError, match="ids must be in"):
+        router.backward_logits(logits, out_of_range, d_weights)
+    duplicate = ids.clone()
+    duplicate[0, 0, 1] = duplicate[0, 0, 0]
+    with pytest.raises(ValueError, match="ids must be unique within each row"):
+        router.backward_logits(logits, duplicate, d_weights)
+    with pytest.raises(TypeError):
+        router.backward_logits(logits, ids, d_weights, validate_ids=1)  # type: ignore[arg-type]
+
+
 def test_wrapper_validation_fails_closed() -> None:
     logits, bias = _inputs()
     router = Magi2MoERouter()
