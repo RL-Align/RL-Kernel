@@ -112,7 +112,8 @@ def build_samples(
         # as soon as any part of it lies in a supervised piece; testing only its start
         # would silently drop the first target of the response.
         for i, (start, end) in enumerate(enc.offsets):
-            if any(start < b and end > a for a, b in supervised):
+            # Require a non-empty intersection, so an empty span (a == b) never supervises.
+            if any(max(start, a) < min(end, b) for a, b in supervised):
                 mask[i] = True
         samples.append({"ids": torch.tensor(enc.ids, dtype=torch.long), "mask": mask})
     return samples

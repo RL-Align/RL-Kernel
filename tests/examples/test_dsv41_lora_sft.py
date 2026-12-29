@@ -73,6 +73,27 @@ def test_bpe_token_spanning_the_prompt_response_boundary_stays_supervised():
     assert sample["mask"].tolist() == [True, True]
 
 
+def test_empty_response_piece_is_not_supervised():
+    """An empty assistant message must not supervise a token that merely touches it."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import BPE
+
+    tokenizer = Tokenizer(
+        BPE({"h": 0, "i": 1, "o": 2, "k": 3, "hi": 4, "hio": 5}, [("h", "i"), ("hi", "o")])
+    )
+    row = {
+        "messages": [
+            {"role": "user", "content": "khi"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "ok"},
+        ]
+    }
+    (sample,) = build_samples([row], tokenizer)
+    # "hio" spans offsets (1, 4) and merely touches the empty assistant span (3, 3);
+    # only a non-empty intersection counts, so the row has no supervised token.
+    assert sample["mask"].tolist() == [False, False, False]
+
+
 class _FakeAdapter:
     def __init__(self, rank, alpha, in_features=3, out_features=4):
         self.a = torch.zeros(rank, in_features, dtype=torch.bfloat16)
