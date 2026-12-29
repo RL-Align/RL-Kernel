@@ -7,8 +7,12 @@ stack and uses the existing stream ordering and completion checks.
 
 ## Configure consumers
 
-Use the SGLang 0.5.22 PyPI wheel pinned in the
+Task 26 uses the SGLang 0.5.22 PyPI wheel pinned in the
 [Miles H100 manifest](https://github.com/RL-Align/RL-Kernel/blob/bb9c1fecbe77acfcba271243fd405a3bfae9df45/configs/hardware/qwen3_6_miles_h100.json#L30-L40).
+[Task 46](https://github.com/RL-Align/RL-Kernel/pull/949) pins the
+`sglang-miles` source at [`297e54fd`](https://github.com/sgl-project/sglang/commit/297e54fd105e974cdf401e5b4d20253a22c16f90).
+The tests below cover the 0.5.22 wheel only.
+
 Install RL-Kernel in that environment. The adapter has no plugin entry
 point of its own. Call `install_gdn_state_adapter` from the consuming plugin's
 `sglang.srt.plugins` registration function in each process that needs it.
@@ -29,8 +33,8 @@ SGLang applies registered hooks once after loading the plugins. Install during
 registration, before model initialization. The adapter checks SGLang's
 active plugin context and raises `RuntimeError` on a first installation outside
 registration. The adapter resolves dependencies first. If registration fails,
-it restores the previous hook lists for the affected targets. SGLang logs
-plugin registration errors and may continue startup.
+it tries to restore each hook list, logs any rollback failures and re-raises
+the original error. SGLang may continue startup after a plugin error.
 
 Pass the callbacks you need together. A state consumer installs only the
 layer and cache hooks. A length consumer installs only the result hook. An
@@ -91,6 +95,10 @@ It carries the process-local `forward_iter`, batch row, request ID, cumulative
 processed input length, and status. The consumer may retain it. The cumulative
 length comes from that batch's CPU metadata and excludes newly sampled tokens
 until they enter a forward. It can include an existing prefix after a cache hit.
+
+SGLang reserves [request pool row 0](https://github.com/sgl-project/sglang/blob/v0.5.22/python/sglang/srt/mem_cache/memory_pool.py#L397-L407)
+for padding and assigns live requests indices starting at 1. The adapter treats
+`req_pool_indices_cpu[i] <= 0` as padding and reports no request ID or length.
 
 | Status | Length |
 | --- | --- |

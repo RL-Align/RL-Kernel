@@ -159,6 +159,32 @@ def test_failed_install_preserves_existing_hooks_and_allows_retry(
     assert len(native_hooks) == 4 and sum(map(len, native_hooks.values())) == 5
 
 
+def test_rollback_failure_preserves_registration_error(monkeypatch, caplog):
+    from sglang.srt.plugins.hook_registry import HookRegistry
+
+    target = f"{gdn_state._GDN_BACKEND}.forward_decode"
+
+    class Hooks(dict):
+        def __setitem__(self, key, value):
+            raise TypeError("cannot restore hook list")
+
+    hooks = Hooks({target: []})
+
+    def register(name, hook, kind):
+        hooks.setdefault(name, []).append((kind, hook))
+        if name == gdn_state._LAYER_CACHE:
+            raise RuntimeError("registration failed")
+
+    monkeypatch.setattr(HookRegistry, "_hooks", hooks)
+    monkeypatch.setattr(HookRegistry, "register", register)
+    with pytest.raises(RuntimeError, match="registration failed"):
+        install_gdn_state_adapter(on_state=[].append)
+
+    assert target in caplog.text
+    assert list(hooks) == [target]
+    assert gdn_state._state_consumer is None
+
+
 def test_install_outside_plugin_registration_is_rejected(monkeypatch, native_hooks):
     source = sys.modules["sglang.srt.plugins.hook_registry"]._current_plugin_source
     monkeypatch.setattr(source, "get", lambda: None)

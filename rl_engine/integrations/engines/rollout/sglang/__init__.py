@@ -3,6 +3,7 @@
 
 """Consumer interface for eager SGLang GDN."""
 
+import logging
 from collections.abc import Callable
 
 from . import gdn_state, processed_length
@@ -10,6 +11,8 @@ from .gdn_state import GDNForwardState
 from .processed_length import GDNProcessedLength
 
 __all__ = ["GDNForwardState", "GDNProcessedLength", "install_gdn_state_adapter"]
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def install_gdn_state_adapter(
@@ -55,10 +58,13 @@ def install_gdn_state_adapter(
             HookRegistry.register(target, hook, kind)
     except Exception:
         for target, saved in previous.items():
-            if saved is None:
-                pending.pop(target, None)
-            else:
-                pending[target] = saved
+            try:
+                if saved is None:
+                    pending.pop(target, None)
+                else:
+                    pending[target] = saved
+            except Exception:
+                _LOGGER.exception("Failed to restore SGLang hooks for %s", target)
         raise
 
     gdn_state._state_consumer = on_state
