@@ -673,9 +673,22 @@ if _TRITON_AVAILABLE:
         )
 
 
+_MAX_CUDA_GRID_Y = 65535
+
+
 def _require_triton() -> None:
     if not _TRITON_AVAILABLE:
         raise RuntimeError("Triton is required for Hy4.1-flash CP attention kernels")
+
+
+def _check_grid_y(grid_y: int, label: str) -> None:
+    if grid_y > _MAX_CUDA_GRID_Y:
+        raise ValueError(f"{label}={grid_y} exceeds CUDA gridDim.y limit ({_MAX_CUDA_GRID_Y})")
+
+
+def _require_index_dtype(indices: Tensor, name: str = "indices") -> None:
+    if indices.dtype not in (torch.int32, torch.int64):
+        raise TypeError(f"{name} must have dtype int32 or int64, got {indices.dtype}")
 
 
 def cp_bwd_prep_triton(
@@ -683,6 +696,7 @@ def cp_bwd_prep_triton(
 ) -> tuple[Tensor, Tensor]:
     _require_triton()
     s_q, h_size, d_v = out.shape
+    _check_grid_y(h_size, "h_size")
     oc = out.contiguous()
     doc = grad_out.contiguous()
     lsec = lse.to(torch.float32).contiguous()
@@ -747,6 +761,7 @@ def cp_swa_fwd_triton(
     _require_triton()
     s_q, h_size, d_qk = q_local.shape
     ext_len, _, d_v = v_ext.shape
+    _check_grid_y(h_size, "h_size")
     qc, kc, vc = q_local.contiguous(), k_ext.contiguous(), v_ext.contiguous()
     sc = sinks.to(torch.float32).contiguous()
     out = torch.empty((s_q, h_size, d_v), device=q_local.device, dtype=q_local.dtype)
@@ -810,6 +825,7 @@ def cp_swa_bwd_dq_triton(
     _require_triton()
     s_q, h_size, d_qk = q_local.shape
     ext_len, _, d_v = v_ext.shape
+    _check_grid_y(h_size, "h_size")
     qc, kc, vc, doc = (
         q_local.contiguous(),
         k_ext.contiguous(),
@@ -882,6 +898,7 @@ def cp_swa_bwd_dkv_triton(
     _require_triton()
     s_k, h_size, d_qk = k_local.shape
     q_ext_len, _, d_v = do_ext.shape
+    _check_grid_y(h_size, "h_size")
     qc, kc, vc, doc = (
         q_ext.contiguous(),
         k_local.contiguous(),
@@ -952,8 +969,10 @@ def cp_sparse_fwd_triton(
     scale: float,
 ) -> tuple[Tensor, Tensor]:
     _require_triton()
+    _require_index_dtype(indices_local, "indices_local")
     s_q, h_size, d_qk = q_local.shape
     s_k, _, d_v = v_global.shape
+    _check_grid_y(h_size, "h_size")
     budget = indices_local.shape[1]
     qc, kc, vc = q_local.contiguous(), k_global.contiguous(), v_global.contiguous()
     ic = indices_local.to(torch.int32).contiguous()
@@ -1014,8 +1033,10 @@ def cp_sparse_bwd_dq_triton(
     scale: float,
 ) -> Tensor:
     _require_triton()
+    _require_index_dtype(indices_local, "indices_local")
     s_q, h_size, d_qk = q_local.shape
     s_k, _, d_v = v_global.shape
+    _check_grid_y(h_size, "h_size")
     budget = indices_local.shape[1]
     qc, kc, vc, doc = (
         q_local.contiguous(),
@@ -1087,8 +1108,10 @@ def cp_sparse_bwd_dkv_canonical_triton(
 ) -> tuple[Tensor, Tensor]:
     """Build CSR of attending global queries in ascending global Q order for each local key."""
     _require_triton()
+    _require_index_dtype(indices_global, "indices_global")
     s_k_local, h_size, d_qk = k_local.shape
     _, _, d_v = v_local.shape
+    _check_grid_y(h_size, "h_size")
     dev = k_local.device
     dk = torch.zeros_like(k_local)
     dv = torch.zeros_like(v_local)

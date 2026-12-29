@@ -305,6 +305,7 @@ def test_hy41_cp_swa_and_sparse_reference_accuracy_fp64():
     v_t = v.clone().requires_grad_(True)
     s_t = sinks.clone().requires_grad_(True)
     out_t, lse_t = hy41_cp_swa_attention(q_t, k_t, v_t, s_t, plan=plan, return_lse=True)
+    assert not lse_t.requires_grad
     (out_t * dy).sum().backward()
 
     q_r = q.double().requires_grad_(True)
@@ -358,6 +359,7 @@ def test_hy41_cp_swa_and_sparse_reference_accuracy_fp64():
     out2_t, lse2_t = hy41_cp_sparse_attention(
         q2_t, k2_t, v2_t, s2_t, sel, plan=plan2, return_lse=True
     )
+    assert not lse2_t.requires_grad
     (out2_t * dy2).sum().backward()
 
     q2_r = q2.double().requires_grad_(True)
@@ -433,3 +435,69 @@ def test_hy41_cp4_indexpool_4tok_and_global_top511_sparse_mla_bitwise_equal_to_c
         assert r["gk_match"] and r["idx_match"] and r["neg_rank_local_diff"]
         assert r["out_match"] and r["lse_match"]
         assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
+
+
+@_requires_gpus(1)
+def test_hy41_cp_validation_empty_telemetry_and_grid_y_guard():
+    """Verify non-integer indices_local rejection, empty-batch telemetry, and h_size guard."""
+    from rl_engine.backends.shared.triton.hy41_flash.cp_attn import (
+        cp_bwd_prep_triton,
+        cp_sparse_fwd_triton,
+    )
+    from rl_engine.ops.autograd.backward_runtime import (
+        reset_backward_runtime,
+        snapshot_backward_runtime,
+    )
+
+    dev = torch.device("cuda:0")
+    plan_small = Hy41CPShardPlan.even(4, 0, 1)
+    q = torch.randn(4, 4, 64, device=dev, dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    sinks = torch.zeros(4, device=dev, dtype=torch.float32)
+
+    # Non-integer indices_local must fail closed with TypeError.
+    with pytest.raises(TypeError, match="int32 or int64"):
+        hy41_cp_sparse_attention(
+            q, k, v, sinks, torch.zeros((4, 8), device=dev, dtype=torch.float32), plan=plan_small
+        )
+    with pytest.raises(TypeError, match="int32 or int64"):
+        hy41_cp_sparse_attention(
+            q, k, v, sinks, torch.zeros((4, 8), device=dev, dtype=torch.bool), plan=plan_small
+        )
+
+    # Empty-batch backward records zero telemetry for both CP SWA and CP Sparse.
+    plan_empty = Hy41CPShardPlan.even(0, 0, 1)
+    q_e = torch.empty((0, 4, 64), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    k_e = torch.empty((0, 4, 64), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    v_e = torch.empty((0, 4, 64), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    s_e = torch.zeros((4,), device=dev, dtype=torch.float32, requires_grad=True)
+    reset_backward_runtime()
+    o_swa, lse_swa = hy41_cp_swa_attention(q_e, k_e, v_e, s_e, plan=plan_empty, return_lse=True)
+    assert not lse_swa.requires_grad
+    o_swa.sum().backward()
+    assert snapshot_backward_runtime() == {}
+
+    idx_e = torch.empty((0, 8), device=dev, dtype=torch.int32)
+    reset_backward_runtime()
+    o_sp, lse_sp = hy41_cp_sparse_attention(
+        q_e, k_e, v_e, s_e, idx_e, plan=plan_empty, return_lse=True
+    )
+    assert not lse_sp.requires_grad
+    o_sp.sum().backward()
+    assert snapshot_backward_runtime() == {}
+
+    # Host gridDim.y guard (h_size > 65535) fails closed before launch.
+    h_ov = 65536
+    q_ov = torch.empty((0, h_ov, 64), device=dev, dtype=torch.bfloat16)
+    s_ov = torch.zeros((h_ov,), device=dev, dtype=torch.float32)
+    lse_ov = torch.empty((0, h_ov), device=dev, dtype=torch.float32)
+    i32_e = torch.empty((0,), device=dev, dtype=torch.int32)
+    with pytest.raises(ValueError, match="gridDim.y"):
+        cp_swa_fwd_triton(
+            q_ov, q_ov, q_ov, s_ov, q_global_pos=i32_e, q_sample_start=i32_e, ext_start=0, scale=0.1
+        )
+    with pytest.raises(ValueError, match="gridDim.y"):
+        cp_sparse_fwd_triton(q_ov, q_ov, q_ov, s_ov, idx_e, scale=0.1)
+    with pytest.raises(ValueError, match="gridDim.y"):
+        cp_bwd_prep_triton(q_ov, q_ov, lse_ov, s_ov)

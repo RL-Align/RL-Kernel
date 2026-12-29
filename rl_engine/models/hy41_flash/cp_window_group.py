@@ -246,6 +246,8 @@ class _Hy41CPSwaHaloFn(torch.autograd.Function):
         delta_local, dsink_tok_local = cp_bwd_prep_triton(
             out_local, grad_out_local, lse_local, sinks
         )
+        s_q_local, h_size = q_local.shape[:2]
+        s_k_local = k_local.shape[0]
         dq = dk = dv = dsink = None
         launched = []
 
@@ -263,7 +265,8 @@ class _Hy41CPSwaHaloFn(torch.autograd.Function):
                 scale=ctx.scale,
                 window_size=ctx.window_size,
             )
-            launched.append(CP_SWA_BWD_DQ_KERNEL_ID)
+            if s_q_local > 0 and h_size > 0:
+                launched.append(CP_SWA_BWD_DQ_KERNEL_ID)
 
         if need_dk or need_dv:
             q_ext_end = min(plan.total_len, plan.local_end + (ctx.window_size - 1))
@@ -298,14 +301,16 @@ class _Hy41CPSwaHaloFn(torch.autograd.Function):
                 scale=ctx.scale,
                 window_size=ctx.window_size,
             )
-            launched.append(CP_SWA_BWD_DKV_KERNEL_ID)
+            if s_k_local > 0 and h_size > 0:
+                launched.append(CP_SWA_BWD_DKV_KERNEL_ID)
 
         if need_dsink:
             dsink_tok_all = _all_gather_varlen_dim0(
                 dsink_tok_local, plan.rank_lengths, ctx.cp_group
             )
             dsink = cp_dsink_reduce_triton(dsink_tok_all)
-            launched.append(CP_DSINK_KERNEL_ID)
+            if dsink_tok_all.shape[0] > 0 and h_size > 0:
+                launched.append(CP_DSINK_KERNEL_ID)
 
         if launched:
             record_backward(
@@ -552,6 +557,8 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
         delta_local, dsink_tok_local = cp_bwd_prep_triton(
             out_local, grad_out_local, lse_local, sinks
         )
+        s_q_local, h_size = q_local.shape[:2]
+        s_k_local = k_local.shape[0]
         dq = dk = dv = dsink = None
         launched = []
 
@@ -566,7 +573,8 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
                 indices_local,
                 scale=ctx.scale,
             )
-            launched.append(CP_SPARSE_BWD_DQ_KERNEL_ID)
+            if s_q_local > 0 and h_size > 0:
+                launched.append(CP_SPARSE_BWD_DQ_KERNEL_ID)
 
         if need_dk or need_dv:
             q_global = _all_gather_varlen_dim0(q_local, plan.rank_lengths, ctx.cp_group)
@@ -585,17 +593,19 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
                 k_rank_start=plan.local_start,
                 scale=ctx.scale,
             )
-            launched.append(
-                "rl_engine.backends.shared.triton.hy41_flash.cp_attn."
-                "_hy41_cp_sparse_bwd_dkv_canonical_kernel"
-            )
+            if s_k_local > 0 and h_size > 0 and q_global.shape[0] > 0:
+                launched.append(
+                    "rl_engine.backends.shared.triton.hy41_flash.cp_attn."
+                    "_hy41_cp_sparse_bwd_dkv_canonical_kernel"
+                )
 
         if need_dsink:
             dsink_tok_all = _all_gather_varlen_dim0(
                 dsink_tok_local, plan.rank_lengths, ctx.cp_group
             )
             dsink = cp_dsink_reduce_triton(dsink_tok_all)
-            launched.append(CP_DSINK_KERNEL_ID)
+            if dsink_tok_all.shape[0] > 0 and h_size > 0:
+                launched.append(CP_DSINK_KERNEL_ID)
 
         if launched:
             record_backward(
@@ -629,6 +639,18 @@ def hy41_cp_sparse_attention(
     return_lse: bool = False,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """Run deterministic CP sparse KV gather attention & canonical backward (31b)."""
+    if indices_local.dtype not in (torch.int32, torch.int64):
+        raise TypeError(f"indices_local must have dtype int32 or int64, got {indices_local.dtype}")
+    if indices_local.ndim != 2 or indices_local.shape[0] != plan.local_len:
+        raise ValueError(
+            f"indices_local must be 2-D [{plan.local_len}, budget], "
+            f"got {tuple(indices_local.shape)}"
+        )
+    if q_local.shape[0] != plan.local_len or k_local.shape[0] != plan.local_len:
+        raise ValueError(
+            f"local shard length mismatch: q={q_local.shape[0]}, k={k_local.shape[0]}, "
+            f"plan.local_len={plan.local_len}"
+        )
     resolved_scale = q_local.shape[-1] ** (-0.5) if scale is None else float(scale)
     out, lse = _Hy41CPSparseMlaFn.apply(
         q_local, k_local, v_local, sinks, indices_local, plan, cp_group, resolved_scale
