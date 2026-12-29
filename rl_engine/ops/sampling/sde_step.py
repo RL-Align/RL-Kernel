@@ -49,11 +49,16 @@ def score_tensor_step(
 
     Latent tensors share shape [B, ...]. Each sigma is scalar or [B].
     For SDE values close to one, pass the scheduler's second entry as scalar sigma_max.
+    CPS accepts a noise level in [0, 1] and requires positive sigma_next.
+    At zero noise, or when the noise scale rounds to zero in FP32, CPS still
+    scores the squared residual against the deterministic transition mean.
     """
     if sde_type not in ("sde", "cps"):
         raise ValueError("sde_type must be sde or cps")
-    invalid_noise = not math.isfinite(noise_level) or noise_level < 0
-    if invalid_noise or (sde_type == "sde" and noise_level == 0):
+    if sde_type == "cps":
+        if not 0 <= noise_level <= 1:
+            raise ValueError("CPS noise_level must be finite and in [0, 1]")
+    elif not math.isfinite(noise_level) or noise_level <= 0:
         raise ValueError("noise_level must be finite and nonnegative, and positive for sde")
     if sample.ndim < 2 or not all(sample.shape):
         raise ValueError("sample must have a nonempty batch and latent dimensions")
