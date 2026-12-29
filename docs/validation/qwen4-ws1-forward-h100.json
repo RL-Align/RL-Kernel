@@ -1,0 +1,123 @@
+{
+  "hardware": "NVIDIA H100 80GB HBM3",
+  "torch": "2.8.0+cu129",
+  "transformers": "5.16.1",
+  "driver": "595.112.07",
+  "checkpoint_revision": "849378c8db0d4537b7c6731738147378729d8920",
+  "files_sha256": "52b0717b8ea02c1306c84b0c3b64a844a4d79deaa416b7436b33b3c32e851575",
+  "trace_revision": "51d86a3d5a972276ef86ce62df5e2612187ec679",
+  "adapter_sha256": {
+    "rl_engine/validation/models/qwen4_veomni_trace.py": "4c9b5fbd6ff5aa884a5f9bc12dbef79bf4db90301f22dbab06f956494dcd18c7",
+    "rl_engine/validation/models/qwen4_ws1_forward_chain.py": "668cdd8bdfad8097f6583527bf1dd70dc2033307f361e776f91517d3eacabaa6"
+  },
+  "cases": [
+    {
+      "layers": 4,
+      "tokens": 11,
+      "records": 33,
+      "native_payload_sha256": "5d53c5964357096f6260ff176d08ce45cecf74410ab3af780eaa1ba7bbd839c4",
+      "prior_qw403_payload_sha256": "ff13770f657b3370b6c969ac04391264c161daf047603ef7fce5523898bacdb9",
+      "prior_payload_differences": [
+        "records[9].layer_id: 2 -> 1"
+      ],
+      "selected_scores": 10,
+      "first_mix_bf16_words": 22528,
+      "first_mix_changed_words": 4891,
+      "natural": {
+        "first_record": 2,
+        "changed_scores": 10,
+        "max_abs_logp": 0.10741901397705078
+      },
+      "fixed": {
+        "first_record": 2,
+        "changed_scores": 10,
+        "max_abs_logp": 0.031444549560546875
+      },
+      "bf16_control": {
+        "mix_sites": 9,
+        "changed_words": 0,
+        "changed_scores": 0,
+        "max_abs_logp": 0.0
+      }
+    },
+    {
+      "layers": 4,
+      "tokens": 33,
+      "records": 33,
+      "native_payload_sha256": "3960c70d8746d03af24a94a26959b85bcefde3fb963ea2cccadfacc2aa6f8f75",
+      "selected_scores": 32,
+      "first_mix_bf16_words": 67584,
+      "first_mix_changed_words": 14673,
+      "natural": {
+        "first_record": 2,
+        "changed_scores": 32,
+        "max_abs_logp": 0.20485782623291016
+      },
+      "fixed": {
+        "first_record": 2,
+        "changed_scores": 32,
+        "max_abs_logp": 0.06555652618408203
+      },
+      "bf16_control": {
+        "mix_sites": 9,
+        "changed_words": 0,
+        "changed_scores": 0,
+        "max_abs_logp": 0.0
+      }
+    },
+    {
+      "layers": 40,
+      "tokens": 11,
+      "records": 285,
+      "native_payload_sha256": "f682c0cb581fd2894191b15f6a9974b27bb9b7b1b72f2ed093b7d64657701983",
+      "prior_qw403_payload_sha256": "678986c600a0ed0993504da4c05c55c6f9ca8fafc71f8985cd54ab1b94c85908",
+      "prior_payload_differences": [
+        "records[9].layer_id: 2 -> 1"
+      ],
+      "selected_scores": 10,
+      "first_mix_bf16_words": 22528,
+      "first_mix_changed_words": 4891,
+      "natural": {
+        "first_record": 2,
+        "changed_scores": 10,
+        "max_abs_logp": 0.6115016937255859
+      },
+      "fixed": {
+        "first_record": 2,
+        "changed_scores": 10,
+        "max_abs_logp": 0.0934610366821289
+      },
+      "bf16_control": {
+        "mix_sites": 81,
+        "changed_words": 0,
+        "changed_scores": 0,
+        "max_abs_logp": 0.0
+      }
+    },
+    {
+      "layers": 40,
+      "tokens": 33,
+      "records": 285,
+      "native_payload_sha256": "e16557a81872cadbb9da696d181e2c99ccf23c6482ce7335e60d18172f7fd454",
+      "selected_scores": 32,
+      "first_mix_bf16_words": 67584,
+      "first_mix_changed_words": 14673,
+      "natural": {
+        "first_record": 2,
+        "changed_scores": 32,
+        "max_abs_logp": 1.6516427993774414
+      },
+      "fixed": {
+        "first_record": 2,
+        "changed_scores": 32,
+        "max_abs_logp": 0.37873125076293945
+      },
+      "bf16_control": {
+        "mix_sites": 81,
+        "changed_words": 0,
+        "changed_scores": 0,
+        "max_abs_logp": 0.0
+      }
+    }
+  ]
+}
