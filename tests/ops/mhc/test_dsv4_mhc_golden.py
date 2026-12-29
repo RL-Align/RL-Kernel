@@ -95,7 +95,7 @@ def _ref(residual, fn, scale, base, hc_head=False):
     return y, post, comb
 
 
-def _partials(res, fn):
+def _partials_rows(res, fn):
     """Synthetic GEMM partials (16 K chunks, FP32 matmul), padded to a multiple of 8 rows."""
     t = res.shape[0]
     x = res.reshape(t, -1).float()
@@ -104,6 +104,17 @@ def _partials(res, fn):
     xc = x.reshape(t, g.SPLITS, -1).permute(1, 0, 2)
     fc = f.reshape(n_pad, g.SPLITS, -1).permute(1, 0, 2)
     return torch.bmm(xc, fc.transpose(1, 2)), (xc * xc).sum(-1)
+
+
+def _partials(res, fn):
+    """The same partials, one token per call.
+
+    ``torch.bmm`` may pick another kernel, and so another FP32 accumulation order, for a
+    different row count (seen on arm64 CPUs). Computing each token alone keeps this input
+    generator batch invariant, so ``test_batch_invariant`` checks the golden, not BLAS.
+    """
+    rows = [_partials_rows(res[i : i + 1], fn) for i in range(res.shape[0])]
+    return torch.cat([p for p, _ in rows], dim=1), torch.cat([s for _, s in rows], dim=1)
 
 
 def _pre(res, fn, scale, base):
