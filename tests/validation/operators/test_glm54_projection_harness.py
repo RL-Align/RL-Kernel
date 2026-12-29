@@ -1180,6 +1180,124 @@ def test_lm_invariance_wrong_padded_output_shape_fails_closed():
     assert all("shape_gate_error" in failure for failure in failures)
 
 
+def test_lm_real_vs_padded_wrong_shape_fails_closed_under_cublaslt(tmp_path, monkeypatch):
+    runtimes = _fake_runtimes()
+    projections = _tiny_projections()
+    real_n = projections["lm_head"].n
+    contract, device_probe, base_backend_record, extension_info, triton_info = (
+        _valid_fake_preflight_inputs()
+    )
+    backend_record = {
+        **base_backend_record,
+        "backend_env": "cublaslt_nosplitk",
+        "requested_backend_env": "cublaslt_nosplitk",
+        "resolved_backend": "cublaslt_nosplitk",
+        "det_gemm_backend_id": glm.CUBLASLT_BACKEND_ID,
+    }
+
+    def wrong_real_shape_lm_forward(hidden, weight):
+        out = _cuda_lm_forward(hidden, weight)
+        if weight.shape[0] == real_n:
+            return out[:, : real_n // 2]
+        return out
+
+    def cublaslt_det_path(operation, k_red, n_out):
+        return {
+            "path_id": glm.cuda_det_gemm_path_id(
+                k_red, n_out, operation=operation, backend_id=glm.CUBLASLT_BACKEND_ID
+            ),
+            "det_gemm_backend_id": glm.CUBLASLT_BACKEND_ID,
+            "kernel_id": "torch.mm:cublaslt_nosplitk",
+            "actual_backend": "cuda",
+        }
+
+    def cublaslt_lm_path(entry_point, vocab, hidden):
+        del vocab, hidden
+        mapping = {
+            "lm_head": glm.PATH_C_LMHEAD_BLOCK,
+            "lm_head_dx": glm.PATH_C_NAIVE_TREE,
+        }
+        return {
+            "path_id": mapping[entry_point],
+            "det_gemm_backend_id": glm.CUBLASLT_BACKEND_ID,
+            "kernel_id": "fake_cublaslt_lm_head",
+            "actual_backend": "cuda",
+        }
+
+    cublaslt_runtime = harness.Glm54Runtime(
+        **{
+            **runtimes["cuda"].__dict__,
+            "det_gemm_backend_id": glm.CUBLASLT_BACKEND_ID,
+            "kernel_id": glm.CUBLASLT_BACKEND_ID,
+            "det_gemm_path": cublaslt_det_path,
+            "lm_head_forward": wrong_real_shape_lm_forward,
+            "lm_head_path": cublaslt_lm_path,
+        }
+    )
+    cuda_prov = BackendProvenance(
+        backend_profile="cuda_bf16",
+        requested_backend="cuda",
+        actual_backend="cuda",
+        execution_dtype="bfloat16",
+        accumulation_dtype="float32",
+        output_dtype="bfloat16",
+        reference_dtype="float32",
+        candidate_tf32_enabled=False,
+        reference_tf32_enabled=False,
+    )
+    plan = harness.QualificationPlan(
+        seed=123,
+        quick=False,
+        accuracy=(),
+        invariance=(
+            harness.InvarianceCase(
+                "cuda", "lm_head", "lm_head", "forward", "lm_real_vs_padded", 1, 123
+            ),
+        ),
+        tiling=(),
+    )
+    monkeypatch.setattr(harness, "collect_device_probe", lambda device: device_probe)
+    monkeypatch.setattr(harness, "collect_extension_info", lambda: extension_info)
+    monkeypatch.setattr(harness, "collect_triton_info", lambda: triton_info)
+    monkeypatch.setattr(harness.glm, "det_gemm_backend_record", lambda: dict(backend_record))
+    monkeypatch.setattr(harness.glm, "GLM54_PROJECTIONS_BY_NAME", projections)
+    monkeypatch.setattr(
+        harness, "_make_cuda_runtime", lambda record, loaded: (cublaslt_runtime, cuda_prov)
+    )
+    monkeypatch.setattr(harness, "_execution_device", lambda probe: torch.device("cpu"))
+    monkeypatch.setattr(harness, "build_qualification_plan", lambda seed=123, quick=False: plan)
+    args = cli.parse_args(
+        [
+            "--device",
+            "cuda",
+            "--candidate",
+            "cuda",
+            "--output",
+            str(tmp_path / "cublaslt_failed.json"),
+        ]
+    )
+    environ = {
+        "RL_KERNEL_DET_GEMM_BACKEND": "cublaslt_nosplitk",
+        "CUBLAS_WORKSPACE_CONFIG": ":16:8",
+        "CUBLASLT_WORKSPACE_SIZE": "1",
+    }
+    report, exit_code = harness.run_qualification(args, environ=environ)
+    assert exit_code == 1
+    assert report["overall_passed"] is False
+    assert report["failures"]
+    assert all("LM invariance failed" in failure for failure in report["failures"])
+    assert any("shape_gate_error" in failure for failure in report["failures"])
+    assert len(report["invariance"]) == 1
+    row = report["invariance"][0]
+    assert row["passed"] is False
+    assert row["enforced"] is False
+    assert row["candidate_output_shape_matches_weight_rows"] is False
+    assert row["real_output_shape"] == [1, real_n // 2]
+    assert row["padded_output_shape"] == [1, projections["lm_head"].padded_n]
+    assert "real output shape" in row["shape_gate_error"]
+    assert "limitation" not in row
+
+
 def test_tiling_execution_t4_t5_t6_and_negative_controls_pass():
     result = _run_execution_functions()
     assert result["failures"] == []

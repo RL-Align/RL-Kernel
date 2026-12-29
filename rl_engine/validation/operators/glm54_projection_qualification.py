@@ -2686,7 +2686,7 @@ def _execute_lm_invariance_case(
         if shape_errors:
             row["passed"] = False
             row["shape_gate_error"] = "; ".join(shape_errors)
-        if not row["passed"] and not enforced:
+        if not row["passed"] and not enforced and not shape_errors:
             row["limitation"] = (
                 "C-CUBLASLT may select a different algorithm when vocab width changes from "
                 "real to padded; recorded as a backend limitation, not a tree conclusion"
@@ -2746,7 +2746,8 @@ def _execute_lm_invariance_case(
             row["shape_gate_error"] = "; ".join(shape_errors)
     else:
         raise ValueError(f"unknown LM invariance check {case.check!r}")
-    if not row["passed"] and enforced:
+    shape_gate_failed = bool(row.get("shape_gate_error"))
+    if not row["passed"] and (enforced or shape_gate_failed):
         shape_detail = row.get("shape_gate_error")
         suffix = f" shape_gate_error={shape_detail}" if shape_detail else ""
         failures.append(
