@@ -25,8 +25,8 @@ SPLIT = (2048, 1024, 1024)  # Q, K and V. The output projection has the shape of
 
 
 def make_inputs(tokens, outputs, seed=0):
-    """Input, weight, LoRA pair and output gradient. The scales give the base output, the LoRA
-    output and the gradients of the base layer and the factors an RMS of 1, before ``SCALE``."""
+    """Input, weight, LoRA pair and output gradient. The scales give both products, their
+    shares of the input gradient and the factor gradients an RMS of 1, before ``SCALE``."""
     generator = torch.Generator("cuda").manual_seed(tokens + seed)
 
     def draw(rows, cols, scale):
@@ -65,10 +65,10 @@ def test_reference(tokens, outputs):
     leaves = [t.double().requires_grad_() for t in (x, *pair)]
     base = leaves[0] @ weight.double().T
     delta = leaves[0] @ leaves[1].T @ leaves[2].T
-    reference = base.detach().float().bfloat16().double() + delta.detach() * SCALE
+    reference = base.float().bfloat16().double() + delta * SCALE
     assert (output != reference.float().bfloat16()).double().mean() <= 0.01
     _check(output, reference, "forward_accuracy")
-    references = torch.autograd.grad(base + delta * SCALE, leaves, dy.double())
+    references = torch.autograd.grad(reference, leaves, dy.double())
     for actual, reference in zip(grads, references, strict=True):
         _check(actual, reference, "gradient_accuracy")
 
@@ -100,9 +100,9 @@ def test_rounding_points():
 
 
 def test_stacked_weight():
-    x = make_inputs(256, WIDTH)[0].view(2, 128, -1)
-    parts = [make_inputs(256, n, seed)[1:] for seed, n in enumerate(SPLIT)]
-    parts = [(weight, [pair], dy.view(2, 128, -1)) for weight, pair, dy in parts]
+    parts = [make_inputs(256, n, seed) for seed, n in enumerate(SPLIT)]
+    x = parts[0][0].view(2, 128, -1)
+    parts = [(weight, [pair], dy.view(2, 128, -1)) for _, weight, pair, dy in parts]
     single = [run(x, *part) for part in parts]
     weights, pairs, dys = zip(*parts)
     output, _, *grads = run(x, torch.cat(weights), sum(pairs, []), torch.cat(dys, dim=-1))
