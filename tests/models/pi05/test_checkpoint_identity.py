@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Row 01 tests. To check the downloads as well, set ``PI05_LIBERO`` to the folder of the pinned
-revision and ``PI05_VALUE_HEAD`` to the stored value head."""
+"""Row 01. Optional inputs are the ``PI05_LIBERO`` directory and the ``PI05_VALUE_HEAD`` file."""
 
 import copy
 import hashlib
@@ -220,7 +219,6 @@ def test_value_head():
 
 @pytest.mark.skipif("PI05_VALUE_HEAD" not in os.environ, reason="PI05_VALUE_HEAD is not set")
 def test_stored_head():
-    """The stored file has the pinned bytes and the drawn weights."""
     path = Path(os.environ["PI05_VALUE_HEAD"])
     assert hashlib.sha256(path.read_bytes()).hexdigest() == RELEASE["value_head"]["sha256"]
     assert weights_digest(load_file(path)) == weights_digest(make_value_head())
