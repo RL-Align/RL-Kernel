@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from rl_engine.runtime.provenance.qwen4_common import (
+from rl_engine.runtime.provenance.qwen4.common import (
     _AUX_SCOPED_ACCUMULATOR_EVIDENCE_FIELDS,
     _OPAQUE_PROVENANCE_SEGMENTS,
     _PHASE_MODE_ANCESTORS,
@@ -34,7 +34,7 @@ from rl_engine.runtime.provenance.qwen4_common import (
     _core_actual_backends_problems,
     _strip_aux_source_prefix,
 )
-from rl_engine.runtime.provenance.qwen4_evidence import (
+from rl_engine.runtime.provenance.qwen4.evidence import (
     _aux_standard_attention_evidence,
     _collect_aux_scalar_evidence,
     _documented_evidence_path_malformed,
@@ -42,7 +42,7 @@ from rl_engine.runtime.provenance.qwen4_evidence import (
     _ScalarEvidenceFacts,
     _validate_aux_descriptor_evidence,
 )
-from rl_engine.runtime.provenance.qwen4_schema import (
+from rl_engine.runtime.provenance.qwen4.schema import (
     Qwen4OperatorEntry,
 )
 from rl_engine.runtime.provenance.readback import (

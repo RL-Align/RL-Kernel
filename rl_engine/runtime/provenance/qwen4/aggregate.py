@@ -10,15 +10,15 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from rl_engine.runtime.provenance import qwen4_common
-from rl_engine.runtime.provenance.qwen4_aux import (
+from rl_engine.runtime.provenance.qwen4 import common
+from rl_engine.runtime.provenance.qwen4.aux import (
     _aux_has_fallback,
     _canonical_aux_alias_value,
     _normalized_dispatch_aux,
     _validate_aux_policy_evidence,
     _validate_entry_phase_rules,
 )
-from rl_engine.runtime.provenance.qwen4_common import (
+from rl_engine.runtime.provenance.qwen4.common import (
     CALLSITE_CATALOG,
     OFFICIAL_PHASES,
     PHASE_SUFFIXED_ROLES,
@@ -30,15 +30,15 @@ from rl_engine.runtime.provenance.qwen4_common import (
     _parse_operator_key,
     _role_callsites,
 )
-from rl_engine.runtime.provenance.qwen4_schema import (
+from rl_engine.runtime.provenance.qwen4.schema import (
     OperatorReadbackRecord,
     Qwen4OperatorEntry,
 )
-from rl_engine.runtime.provenance.qwen4_split import (
+from rl_engine.runtime.provenance.qwen4.split import (
     _split_plan_backend_forbidden,
     _validate_aux_split_plan_evidence,
 )
-from rl_engine.runtime.provenance.qwen4_validate import (
+from rl_engine.runtime.provenance.qwen4.validate import (
     _entry_phase_cells,
 )
 from rl_engine.runtime.provenance.readback import (
@@ -192,7 +192,7 @@ def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]
     if role == "logp":
         if _normalized_aux_value(aux, "logp.fused_lm_head") not in {"true", "false"}:
             problems.append("logp entry requires logp.fused_lm_head true/false evidence")
-    catalog = qwen4_common.QWEN4_QUALIFIED_OPERATOR_IDS
+    catalog = common.QWEN4_QUALIFIED_OPERATOR_IDS
     if isinstance(catalog, Mapping) and role in catalog:
         identities = tuple(
             item for item in catalog[role] if isinstance(item, QualifiedOperatorIdentity)

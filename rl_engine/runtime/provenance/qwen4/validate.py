@@ -10,15 +10,15 @@ from collections.abc import Mapping
 from typing import Any
 
 from rl_engine.models.qwen4 import spec as qwen4_spec
-from rl_engine.runtime.provenance import qwen4_common
-from rl_engine.runtime.provenance.qwen4_aux import (
+from rl_engine.runtime.provenance.qwen4 import common
+from rl_engine.runtime.provenance.qwen4.aux import (
     _aux_has_fallback,
     _is_route_target_aux_key,
     _validate_aux_policy_evidence,
     _validate_aux_topology_evidence,
     _validate_entry_phase_rules,
 )
-from rl_engine.runtime.provenance.qwen4_common import (
+from rl_engine.runtime.provenance.qwen4.common import (
     ALL_ROLES,
     CALLSITE_CATALOG,
     MODEL_IDENTITY_UNPINNED,
@@ -56,16 +56,16 @@ from rl_engine.runtime.provenance.qwen4_common import (
     _role_allowed_phases,
     _role_callsites,
 )
-from rl_engine.runtime.provenance.qwen4_schema import (
+from rl_engine.runtime.provenance.qwen4.schema import (
     QSACacheReadback,
     Qwen4OperatorEntry,
     Qwen4ProvenanceVerdict,
     Qwen4RuntimeProvenance,
 )
-from rl_engine.runtime.provenance.qwen4_split import (
+from rl_engine.runtime.provenance.qwen4.split import (
     _validate_split_policy,
 )
-from rl_engine.runtime.provenance.qwen4_topology import (
+from rl_engine.runtime.provenance.qwen4.topology import (
     _validate_gdn_cache,
     _validate_ple_cache,
     _validate_qsa_cache,
@@ -197,7 +197,7 @@ def _validate_catalog_entry(
     aten_like = any(
         isinstance(value, str) and value.startswith("aten.") for value in (actual, kernel, schedule)
     )
-    catalog = qwen4_common.QWEN4_QUALIFIED_OPERATOR_IDS
+    catalog = common.QWEN4_QUALIFIED_OPERATOR_IDS
     if not isinstance(catalog, Mapping) or role not in catalog:
         if aten_like:
             _add_issue(

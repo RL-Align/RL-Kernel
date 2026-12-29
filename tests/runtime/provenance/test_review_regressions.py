@@ -11,6 +11,7 @@ import pytest
 
 from rl_engine.runtime.provenance import qwen4 as q4
 from rl_engine.runtime.provenance import readback as rb
+from rl_engine.runtime.provenance.qwen4 import common as q4_common
 
 from ._helpers import (
     _OMIT,
@@ -246,7 +247,7 @@ def test_review39_round2_counterexamples(monkeypatch, fixture_catalog, fixture_p
     active_plan = _split_plan(active=True)
     active_split = _kv_split_policy()
     monkeypatch.setattr(
-        q4,
+        q4_common,
         "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS",
         {"cuda": ("rlkernel.qwen4.split.qsa.v1",), "rocm": ()},
     )
@@ -459,7 +460,7 @@ def test_review39_round3_counterexamples(monkeypatch, fixture_catalog, fixture_p
     )
     custom_catalog = dict(fixture_catalog)
     custom_catalog["gemm"] = (cuda_identity, rocm_identity)
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", custom_catalog)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", custom_catalog)
     ctx.passed_prov(fixture_prov)
     aggregate_entries = {
         f"gemm@layer={layer_id}@phase=decode": _entry(
@@ -476,7 +477,7 @@ def test_review39_round3_counterexamples(monkeypatch, fixture_catalog, fixture_p
     cuda_required = replace(cuda_identity, required_aux={"cuda.only.evidence": "cuda-v1"})
     custom_catalog_missing = dict(fixture_catalog)
     custom_catalog_missing["gemm"] = (cuda_required, rocm_identity)
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", custom_catalog_missing)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", custom_catalog_missing)
     missing_entries = {
         f"gemm@layer={layer_id}@phase=decode": _entry(
             "gemm",

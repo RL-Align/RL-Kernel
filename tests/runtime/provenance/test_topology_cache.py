@@ -9,6 +9,7 @@ import torch
 
 from rl_engine.runtime.provenance import qwen4 as q4
 from rl_engine.runtime.provenance import readback as rb
+from rl_engine.runtime.provenance.qwen4 import common as q4_common
 
 from ._helpers import (
     _assert_code,
@@ -424,7 +425,7 @@ def test_multi_phase_lm_head_branch_and_nvfp4_qsa_positive(monkeypatch, fixture_
     ple = _ple_cache()
     catalog = dict(fixture_catalog)
     catalog["logp"] = (replace(catalog["logp"][0], required_aux={}),)
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
     operators = {}
     for role in q4.ALL_ROLES:
         if role == "qsa.kv_quant":
@@ -494,7 +495,7 @@ def test_multi_phase_lm_head_branch_and_nvfp4_qsa_positive(monkeypatch, fixture_
         "qsa.kv_quant",
     ):
         nv_catalog[role] = (replace(nv_catalog[role][0], required_aux=_qsa_aux(role, "nvfp4")),)
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", nv_catalog)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", nv_catalog)
     nv_qsa = q4.QSACacheReadback.from_layers(_nvfp4_paged_layers(recipe=recipe))
     nv_operators = {}
     for role in q4.ALL_ROLES:

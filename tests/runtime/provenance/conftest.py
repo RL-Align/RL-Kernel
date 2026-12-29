@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from rl_engine.runtime.provenance import qwen4 as q4
+from rl_engine.runtime.provenance.qwen4 import common as q4_common
 
 from ._helpers import _complete_fixture, _fixture_catalog
 
@@ -13,7 +13,7 @@ from ._helpers import _complete_fixture, _fixture_catalog
 @pytest.fixture
 def fixture_catalog(monkeypatch):
     catalog = _fixture_catalog()
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
     return catalog
 
 

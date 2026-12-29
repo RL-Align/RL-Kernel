@@ -16,7 +16,7 @@ from typing import Any
 
 from rl_engine.contracts.profiles.precision.qwen4 import AXES as QW4_05_AXES
 from rl_engine.models.qwen4 import spec as qwen4_spec
-from rl_engine.runtime.provenance.qwen4_common import (
+from rl_engine.runtime.provenance.qwen4.common import (
     _HEX64_RE,
     EXECUTION_SIDES,
     GDN_CONV_HISTORY,

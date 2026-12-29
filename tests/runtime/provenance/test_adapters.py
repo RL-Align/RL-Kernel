@@ -11,6 +11,8 @@ import pytest
 
 from rl_engine.runtime.provenance import qwen4 as q4
 from rl_engine.runtime.provenance import readback as rb
+from rl_engine.runtime.provenance.qwen4 import adapters as q4_adapters
+from rl_engine.runtime.provenance.qwen4 import common as q4_common
 
 from ._helpers import (
     _assert_code,
@@ -403,7 +405,7 @@ def test_gemm_adapter_probes_and_fallback(monkeypatch):
     assert record.entry.fallback is False
     _raises_value_error(call, gemm_sm90_probe=lambda: False)
     # Unconfigured/default sm90 probe is fail-closed (host-independent).
-    monkeypatch.setattr(q4, "_default_sm90_probe", lambda: False)
+    monkeypatch.setattr(q4_adapters, "_default_sm90_probe", lambda: False)
     _raises_value_error(call)
 
     monkeypatch.setattr(
@@ -486,7 +488,7 @@ def test_attention_plan_adapter(monkeypatch, fixture_catalog, fixture_prov):
         fallback=False,
     )
     monkeypatch.setattr(
-        q4,
+        q4_common,
         "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS",
         {"cuda": ("rlkernel.qwen4.split.qsa.v1",), "rocm": ()},
     )
@@ -716,7 +718,7 @@ def test_semantic_adapter_relations_and_flags():
 
 def test_operator_readback_rocm_strict_through_validator(monkeypatch):
     catalog = _fixture_catalog("rocm")
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
     prov = _complete_fixture(platform="rocm", catalog=catalog)
     role = "gemm"
     identity = catalog[role][0]

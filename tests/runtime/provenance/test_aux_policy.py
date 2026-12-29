@@ -12,6 +12,7 @@ import pytest
 
 from rl_engine.runtime.provenance import qwen4 as q4
 from rl_engine.runtime.provenance import readback as rb
+from rl_engine.runtime.provenance.qwen4 import common as q4_common
 
 from ._helpers import (
     _assert_agg_raise,
@@ -232,7 +233,7 @@ def test_operator_policy_domain_fallback_negatives(monkeypatch, fixture_catalog,
             },
         ),
     )
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", relaxed)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", relaxed)
     assert _strict(fixture_prov).passed
     aux = dict(qbase.auxiliary_evidence)
     aux.pop("qsa.producer")
@@ -243,7 +244,7 @@ def test_operator_policy_domain_fallback_negatives(monkeypatch, fixture_catalog,
         for issue in verdict.issues
     )
     # A catalog-pinned producer value mismatch is also rejected.
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", fixture_catalog)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", fixture_catalog)
 
     bad = _set_entry(fixture_prov, qkey, _with_aux(qbase, {"qsa.producer": "other_qsa_producer"}))
     _assert_code(bad, q4.OPERATOR_QSA_EVIDENCE)

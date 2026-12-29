@@ -7,6 +7,7 @@ from dataclasses import replace
 
 from rl_engine.runtime.provenance import qwen4 as q4
 from rl_engine.runtime.provenance import readback as rb
+from rl_engine.runtime.provenance.qwen4 import common as q4_common
 
 from ._helpers import (
     _OMIT,
@@ -71,7 +72,7 @@ def test_split_raw_negatives(monkeypatch, fixture_catalog, fixture_prov):
     )
     canonical = f"rlkernel.qwen4.split.{key}.v1"
     monkeypatch.setattr(
-        q4, "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS", {"cuda": (canonical,), "rocm": ()}
+        q4_common, "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS", {"cuda": (canonical,), "rocm": ()}
     )
     verdict = validate_split(bad_boundary, {"split.plan_backend": canonical})
     assert q4.OPERATOR_SPLIT_BOUNDARIES in _codes(verdict)
@@ -85,12 +86,12 @@ def test_split_raw_negatives(monkeypatch, fixture_catalog, fixture_prov):
     verdict = validate_split(forbidden, {"split.plan_backend": "requested_only"})
     assert q4.OPERATOR_SPLIT_MISMATCH in _codes(verdict)
     # No allowlist -> profile unsupported.
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS", {"cuda": (), "rocm": ()})
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS", {"cuda": (), "rocm": ()})
     verdict = validate_split(good, {"split.plan_backend": canonical})
     assert q4.PROFILE_UNSUPPORTED_V1 in _codes(verdict)
     downcast = replace(good, downcast_at=None)
     monkeypatch.setattr(
-        q4, "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS", {"cuda": (canonical,), "rocm": ()}
+        q4_common, "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS", {"cuda": (canonical,), "rocm": ()}
     )
     assert q4.OPERATOR_SPLIT_DOWNCAST in _codes(
         validate_split(downcast, {"split.plan_backend": canonical})
@@ -106,7 +107,7 @@ def test_default_aten_positive_and_split_forbidden_variants(
 ):
     catalog = dict(fixture_catalog)
     catalog["ple.hash"] = q4._base_qualified_catalog()["ple.hash"]
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
     prov = _complete_fixture(catalog=catalog)
     verdict = _strict(prov)
     assert verdict.passed, verdict.issues
@@ -130,7 +131,7 @@ def test_default_aten_positive_and_split_forbidden_variants(
     )
     for bad_backend in ("deterministic_cp_fallback", "contract_reference"):
         monkeypatch.setattr(
-            q4, "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS", {"cuda": (bad_backend,), "rocm": ()}
+            q4_common, "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS", {"cuda": (bad_backend,), "rocm": ()}
         )
         aux = dict(base.auxiliary_evidence)
         aux["split.plan_backend"] = bad_backend
@@ -208,7 +209,7 @@ def test_review39_p1_1_split_plan_cross_check(monkeypatch, fixture_catalog, fixt
 
     # A consistent active policy matches the source plan and synthesizes plan backend.
     monkeypatch.setattr(
-        q4,
+        q4_common,
         "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS",
         {"cuda": ("rlkernel.qwen4.split.qsa.v1",), "rocm": ()},
     )
@@ -263,7 +264,7 @@ def test_review4_p1_1_split_numeric_evidence_and_boundary_digest(
     active_plan = _split_plan(active=True)
     active_split = _kv_split_policy()
     monkeypatch.setattr(
-        q4,
+        q4_common,
         "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS",
         {"cuda": ("rlkernel.qwen4.split.qsa.v1",), "rocm": ()},
     )

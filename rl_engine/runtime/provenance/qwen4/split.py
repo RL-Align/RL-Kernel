@@ -10,8 +10,8 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from rl_engine.runtime.provenance import qwen4_common
-from rl_engine.runtime.provenance.qwen4_common import (
+from rl_engine.runtime.provenance.qwen4 import common
+from rl_engine.runtime.provenance.qwen4.common import (
     _HEX64_RE,
     OPERATOR_FALLBACK,
     OPERATOR_PLATFORM_MISMATCH,
@@ -29,7 +29,7 @@ from rl_engine.runtime.provenance.qwen4_common import (
     _normalized_aux_matches,
     _normalized_aux_value,
 )
-from rl_engine.runtime.provenance.qwen4_schema import (
+from rl_engine.runtime.provenance.qwen4.schema import (
     Qwen4OperatorEntry,
 )
 from rl_engine.runtime.provenance.readback import (
@@ -1209,7 +1209,7 @@ def _validate_split_policy(
                         "split.plan_backend is forbidden/reference/not canonical",
                     )
                 else:
-                    allow = qwen4_common.QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS
+                    allow = common.QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS
                     values = allow.get(topology.platform, ()) if isinstance(allow, Mapping) else ()
                     if not values:
                         _add_issue(
@@ -1330,7 +1330,7 @@ def _validate_split_plan_backend_adapter(platform: str, backend: str, source: st
         raise ValueError("split plan backend must be a non-empty string")
     if _split_plan_backend_forbidden(backend):
         raise ValueError("split plan backend is forbidden/reference/not canonical")
-    allow = qwen4_common.QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS
+    allow = common.QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS
     values = allow.get(platform, ()) if isinstance(allow, Mapping) else ()
     if not values:
         raise ValueError("no qualified split plan backends published for platform")

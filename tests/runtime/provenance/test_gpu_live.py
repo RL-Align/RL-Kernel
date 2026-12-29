@@ -10,6 +10,7 @@ import torch
 
 from rl_engine.runtime.provenance import qwen4 as q4
 from rl_engine.runtime.provenance import readback as rb
+from rl_engine.runtime.provenance.qwen4 import common as q4_common
 
 from ._helpers import (
     _assert_code,
@@ -33,7 +34,7 @@ def test_gpu_guarded_live_observations_and_topology(monkeypatch):
     assert topology.architecture.startswith(("sm", "gfx"))
     device = f"cuda:{topology.device_index}"
     catalog = _fixture_catalog(topology.platform)
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
     gdn_layers = []
     for layer_id in q4.GDN_LAYER_IDS:
         conv = torch.zeros((1, 8192, 3), device=device, dtype=torch.bfloat16)

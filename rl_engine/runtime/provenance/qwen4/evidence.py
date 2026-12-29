@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from rl_engine.runtime.provenance.qwen4_common import (
+from rl_engine.runtime.provenance.qwen4.common import (
     _AUX_KERNEL_EVIDENCE_FIELDS,
     _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS,
     _AUX_SCHEDULE_EVIDENCE_FIELDS,

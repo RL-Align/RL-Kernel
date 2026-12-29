@@ -11,6 +11,7 @@ import pytest
 from rl_engine.models.qwen4 import spec as q4spec
 from rl_engine.runtime.provenance import qwen4 as q4
 from rl_engine.runtime.provenance import readback as rb
+from rl_engine.runtime.provenance.qwen4 import common as q4_common
 
 from ._helpers import (
     _assert_code,
@@ -116,7 +117,7 @@ def test_complete_fixture_strict_positive_and_roundtrip(fixture_prov, monkeypatc
     strict_metadata = _strict(fixture_prov, allow_metadata_only=False)
     assert not strict_metadata.passed
     assert q4.TENSOR_OBSERVATION_UNVERIFIED in _codes(strict_metadata)
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", q4._base_qualified_catalog())
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", q4._base_qualified_catalog())
     _assert_code(fixture_prov, q4.PROFILE_UNSUPPORTED_V1)
 
 
@@ -155,20 +156,29 @@ def test_qw4_05_endpoint_recipe_parity_and_precision_axes(fixture_prov):
 
 def test_runtime_modules_import_boundary_and_mapping_input(fixture_prov):
     import ast
+    import types
 
-    for module in (q4, rb):
-        tree = ast.parse(Path(module.__file__).read_text())
+    assert isinstance(q4, types.ModuleType)
+    assert type(q4) is types.ModuleType
+    assert hasattr(q4, "__path__")
+    assert not hasattr(q4, "_FORWARD_TARGETS")
+    assert len(q4.__all__) == len(set(q4.__all__))
+    assert all(hasattr(q4, name) for name in q4.__all__)
+
+    qwen4_sources = sorted(Path(q4.__file__).parent.glob("*.py"))
+    for source in (*qwen4_sources, Path(rb.__file__)):
+        tree = ast.parse(source.read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     assert not alias.name.startswith("rl_engine.integrations")
-                    if module is rb:
-                        assert alias.name != "rl_engine.runtime.provenance.qwen4"
+                    if source.name == "readback.py":
+                        assert not alias.name.startswith("rl_engine.runtime.provenance.qwen4")
             elif isinstance(node, ast.ImportFrom):
                 name = node.module or ""
                 assert not name.startswith("rl_engine.integrations")
-                if module is rb:
-                    assert name != "rl_engine.runtime.provenance.qwen4"
+                if source.name == "readback.py":
+                    assert not name.startswith("rl_engine.runtime.provenance.qwen4")
 
     verdict = _strict(fixture_prov.to_dict())
     assert verdict.passed and verdict.complete and verdict.fallback_free
@@ -184,7 +194,7 @@ def test_catalog_missing_vs_empty_diagnostics(monkeypatch, fixture_prov):
     base = _fixture_catalog()
     missing = dict(base)
     missing.pop("gemm")
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", missing)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", missing)
     verdict = _strict(fixture_prov)
     gemm_issues = [
         issue
@@ -195,7 +205,7 @@ def test_catalog_missing_vs_empty_diagnostics(monkeypatch, fixture_prov):
     assert any(issue.path.endswith(".catalog_key") for issue in gemm_issues)
     empty = dict(base)
     empty["gemm"] = ()
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", empty)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", empty)
     verdict = _strict(fixture_prov)
     gemm_issues = [
         issue
@@ -206,7 +216,7 @@ def test_catalog_missing_vs_empty_diagnostics(monkeypatch, fixture_prov):
     assert any(issue.path.endswith(".catalog_entries") for issue in gemm_issues)
 
     # Unregistered aten.* identity emits deterministic OPERATOR_POLICY_INVALID.
-    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", base)
+    monkeypatch.setattr(q4_common, "QWEN4_QUALIFIED_OPERATOR_IDS", base)
     key = "gemm"
     entry = replace(
         fixture_prov.operators[key],

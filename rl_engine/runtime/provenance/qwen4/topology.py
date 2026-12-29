@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from rl_engine.runtime.provenance.qwen4_common import (
+from rl_engine.runtime.provenance.qwen4.common import (
     _HEX64_RE,
     CACHE_DEVICE_MISMATCH,
     CACHE_OCCUPANCY_MISSING,
@@ -35,7 +35,7 @@ from rl_engine.runtime.provenance.qwen4_common import (
     _add_issue,
     _norm_transport,
 )
-from rl_engine.runtime.provenance.qwen4_schema import (
+from rl_engine.runtime.provenance.qwen4.schema import (
     PAGED_QSA_LAYOUTS,
     TRAINING_QSA_LAYOUTS,
     GDNCacheReadback,

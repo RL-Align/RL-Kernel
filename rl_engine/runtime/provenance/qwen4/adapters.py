@@ -14,7 +14,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum
 from typing import Any
 
-from rl_engine.runtime.provenance.qwen4_aux import (
+from rl_engine.runtime.provenance.qwen4.aux import (
     _PHASE_NON_MARKER_SEGMENTS,
     _assert_phase_aux_serializable,
     _merge_nested_topology_aux,
@@ -22,7 +22,7 @@ from rl_engine.runtime.provenance.qwen4_aux import (
     _sequence_topology_aux,
     _validate_packed_sequence_evidence,
 )
-from rl_engine.runtime.provenance.qwen4_common import (
+from rl_engine.runtime.provenance.qwen4.common import (
     _HEX64_RE,
     _PHASE_ATTESTATION_MARKER_KEYS,
     _PHASE_MODE_ANCESTORS,
@@ -41,7 +41,7 @@ from rl_engine.runtime.provenance.qwen4_common import (
     _source_path_values,
     _source_single_value,
 )
-from rl_engine.runtime.provenance.qwen4_evidence import (
+from rl_engine.runtime.provenance.qwen4.evidence import (
     _aux_has_standard_attention,
     _collect_raw_scalar_evidence,
     _detect_standard_attention,
@@ -52,12 +52,12 @@ from rl_engine.runtime.provenance.qwen4_evidence import (
     _validate_cross_source_evidence_conflicts,
     _validate_raw_descriptor_evidence,
 )
-from rl_engine.runtime.provenance.qwen4_schema import (
+from rl_engine.runtime.provenance.qwen4.schema import (
     OperatorReadbackRecord,
     Qwen4OperatorEntry,
     _normalize_auxiliary_evidence,
 )
-from rl_engine.runtime.provenance.qwen4_split import (
+from rl_engine.runtime.provenance.qwen4.split import (
     _extract_source_split_plans,
     _strip_validated_split_plan_flat,
     _validate_adapter_split_plan_evidence,
