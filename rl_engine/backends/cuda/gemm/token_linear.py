@@ -65,14 +65,16 @@ def _quack_gemm(a, b, bias, out, transpose_b):
 
 
 @lru_cache(maxsize=128)
-def _bf16_launcher(device, m, n, k, a_stride, b_stride, backend, transpose_b, bias_dtype):
+def _bf16_launcher(
+    device, m, n, k, a_stride, b_stride, backend, transpose_b, bias_dtype, fixed_tile
+):
     """Key on the bias dtype (None for no bias), never on tensors or streams."""
     if backend == "triton":
         from rl_engine.backends.shared.triton.gemm.token_linear import prepare_bf16
 
         if transpose_b:
             b_stride = b_stride[::-1]
-        return prepare_bf16(device, m, n, k, a_stride, b_stride, bias_dtype)
+        return prepare_bf16(device, m, n, k, a_stride, b_stride, bias_dtype, fixed_tile)
 
     import quack.gemm as quack
 
@@ -98,6 +100,7 @@ def _gemm(
     backend: str,
     *,
     transpose_b: bool = False,
+    fixed_tile: bool = False,
 ) -> Tensor:
     m, k = a.shape
     n = b.shape[0 if transpose_b else 1]
@@ -118,7 +121,16 @@ def _gemm(
     if cacheable:
         bias_dtype = None if bias is None else bias.dtype
         launch = _bf16_launcher(
-            a.get_device(), m, n, k, a.stride(), b.stride(), backend, transpose_b, bias_dtype
+            a.get_device(),
+            m,
+            n,
+            k,
+            a.stride(),
+            b.stride(),
+            backend,
+            transpose_b,
+            bias_dtype,
+            fixed_tile,
         )
         out = a.new_empty((m, n))
         launch(a, b, bias, out)
@@ -129,7 +141,7 @@ def _gemm(
     if backend == "triton":
         from rl_engine.backends.shared.triton.gemm.token_linear import gemm
 
-        return gemm(a, b, bias, dtype)
+        return gemm(a, b, bias, dtype, fixed_tile)
 
     out = a.new_empty((m, n), dtype=dtype)
     _quack_gemm(a, b, bias, out, transpose_b=False)
@@ -138,7 +150,7 @@ def _gemm(
 
 class _TokenLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, out_dtype, backend):
+    def forward(ctx, x, weight, bias, out_dtype, backend, fixed_tile):
         # Both dX and dW have K columns, even when the inputs have padded strides.
         if (
             backend == "quack"
@@ -152,7 +164,8 @@ class _TokenLinear(torch.autograd.Function):
         ctx.save_for_backward(x, weight)
         ctx.bias_dtype = bias.dtype if bias is not None else None
         ctx.backend = backend
-        return _gemm(x, weight, bias, out_dtype, backend, transpose_b=True)
+        ctx.fixed_tile = fixed_tile
+        return _gemm(x, weight, bias, out_dtype, backend, transpose_b=True, fixed_tile=fixed_tile)
 
     @staticmethod
     def backward(ctx, dy):
@@ -167,9 +180,9 @@ class _TokenLinear(torch.autograd.Function):
                 # A contiguous slice can still start at an unaligned storage offset.
                 dy = dy.clone(memory_format=torch.contiguous_format)
             if need_dx:
-                dx = _gemm(dy, weight, None, x.dtype, backend)
+                dx = _gemm(dy, weight, None, x.dtype, backend, fixed_tile=ctx.fixed_tile)
             if need_dw:
-                dw = _gemm(dy.t(), x, None, weight.dtype, backend)
+                dw = _gemm(dy.t(), x, None, weight.dtype, backend, fixed_tile=ctx.fixed_tile)
             if dx is not None or dw is not None:
                 kernels.append(QUACK_GEMM if backend == "quack" else TRITON_GEMM)
             if need_db:
@@ -183,7 +196,7 @@ class _TokenLinear(torch.autograd.Function):
             impl="token_linear_bwd",
             family="quack" if QUACK_GEMM in kernels else "triton",
         )
-        return dx, dw, db, None, None
+        return dx, dw, db, None, None, None
 
 
 def token_linear(
@@ -193,11 +206,17 @@ def token_linear(
     *,
     out_dtype: torch.dtype = torch.bfloat16,
     backend: str = "triton",
+    fixed_tile: bool = False,
 ) -> Tensor:
-    """Project BF16 x[..., K] using weight[N, K] and optional BF16/FP32 bias[N]."""
+    """Project BF16 x[..., K] using weight[N, K] and optional BF16/FP32 bias[N].
+
+    fixed_tile keeps the BF16 tile independent of the matrix sizes; Triton only.
+    """
     validate_token_linear(x, weight, bias)
     if out_dtype not in (torch.bfloat16, torch.float32):
         raise TypeError("out_dtype must be bfloat16 or float32")
+    if fixed_tile and backend == "quack":
+        raise ValueError("token_linear: fixed_tile supports only backend='triton'")
     if not x.is_cuda or torch.version.hip is not None:
         raise ValueError("token_linear requires NVIDIA CUDA")
     if backend not in ("triton", "quack"):
@@ -217,9 +236,11 @@ def token_linear(
         if torch.is_grad_enabled() and (
             x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
         ):
-            y = _TokenLinear.apply(flat, weight, bias, out_dtype, backend)
+            y = _TokenLinear.apply(flat, weight, bias, out_dtype, backend, fixed_tile)
         else:
-            y = _gemm(flat, weight, bias, out_dtype, backend, transpose_b=True)
+            y = _gemm(
+                flat, weight, bias, out_dtype, backend, transpose_b=True, fixed_tile=fixed_tile
+            )
     return y if x.ndim == 2 else y.view(*x.shape[:-1], weight.shape[0])
 
 

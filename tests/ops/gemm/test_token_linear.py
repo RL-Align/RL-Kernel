@@ -16,7 +16,6 @@ from rl_engine.reference.gemm.token_linear import token_linear_reference_fp32
 pytestmark = pytest.mark.ws1
 CONTRACT = load_contract()
 
-
 @pytest.fixture(params=["triton", "quack"])
 def backend(request):
     if not torch.cuda.is_available() or torch.version.hip:
@@ -51,6 +50,8 @@ def test_rounding_and_input_contract():
         token_linear(x.float(), x)
     with pytest.raises(ValueError, match="CUDA"):
         token_linear(x, x)
+    with pytest.raises(ValueError, match="token_linear.*fixed_tile"):
+        token_linear(x, x, backend="quack", fixed_tile=True)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -80,7 +81,17 @@ def test_reference_precision(device):
 
 @pytest.mark.parametrize(
     ("m", "k", "n", "bias_dtype"),
-    [(256, 192, 2048, torch.bfloat16), (390, 2048, 192, torch.float32), (2730, 2048, 9216, None)],
+    [
+        (256, 192, 2048, torch.bfloat16),
+        (390, 2048, 192, torch.float32),
+        (2730, 2048, 9216, None),
+        (3264, 768, 4096, torch.bfloat16),
+        (3264, 4096, 768, None),
+        (64, 1536, 768, torch.bfloat16),
+        (4576, 9728, 2560, None),
+        (768, 1024, 3072, torch.bfloat16),
+        (64, 128, 1, torch.bfloat16),
+    ],
 )
 def test_projection_and_gradients(backend, m, k, n, bias_dtype):
     from rl_engine.backends.shared.triton.gemm.token_linear import bias_gradient
@@ -266,3 +277,63 @@ def test_gqa_fusion_and_row_invariance(backend):
     expected = dy.double() @ weight.detach().double()
     _check(dx, expected, "gradient_accuracy")
     _check(dx_split, expected, "gradient_accuracy")
+
+
+@pytest.mark.parametrize("capability", [(9, 0), (10, 0), (12, 0)])
+def test_fixed_tile_ignores_row_count(monkeypatch, capability):
+    pytest.importorskip("triton")
+    from rl_engine.backends.shared.triton.gemm.token_linear import _gemm_config
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    _gemm_config.cache_clear()
+    products = [(torch.bfloat16, True), (torch.float32, True), (torch.bfloat16, False)]
+    tiles = {product: set() for product in products}
+    for rows in range(1, 49_153):
+        for k, n in ((768, 768), (2560, 9728)):
+            # (M, N, K) of the forward product, the input gradient and the weight gradient.
+            for shape in ((rows, n, k), (rows, k, n), (n, k, rows)):
+                for dtype, fixed_tile in products:
+                    _, params, warps, _ = _gemm_config(
+                        0, *shape, (1, 1), (1, 1), dtype, fixed_tile=fixed_tile
+                    )
+                    tiles[dtype, fixed_tile].add((params[-4:-1], warps))
+    _gemm_config.cache_clear()  # it holds answers for the patched card
+    bf16, fp32, default = (tiles[product] for product in products)
+    assert len(bf16) == 1 and len(fp32) == 1, (bf16, fp32)
+    # The range crosses the default's switch, so it can tell one tile from several.
+    assert len(default) > 1, default
+
+
+@pytest.mark.parametrize("backend", ["triton"], indirect=True)
+def test_fixed_tile_reaches_every_product(backend, monkeypatch):
+    from rl_engine.backends.shared.triton.gemm import token_linear as kernel
+
+    x = torch.ones(64, 768, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = x.new_ones((768, 768), requires_grad=True)
+    tiles = []
+    config = kernel._gemm_config
+
+    def record(*args, **kwargs):
+        answer = config(*args, **kwargs)
+        tiles.append((*answer[1][-4:-1], answer[2]))  # and the warps
+        return answer
+
+    monkeypatch.setattr(kernel, "_gemm_config", record)
+
+    def run(out_dtype, grad, **options):
+        tiles.clear()
+        with torch.set_grad_enabled(grad):
+            y = token_linear(x, w, out_dtype=out_dtype, **options)
+            if grad:
+                torch.autograd.grad(y, (x, w), torch.ones_like(y))
+        return list(tiles)
+
+    fixed, fp32 = (64, 128, 64, 4), (64, 64, 32, 4)
+    for out_dtype in (torch.bfloat16, torch.float32):
+        for grad in (True, False):
+            # With BF16 output, a default launcher with these shapes is cached when the
+            # fixed call comes.
+            _bf16_launcher.cache_clear()
+            assert run(out_dtype, grad)[0] == (64, 64, 64, 4)
+            gradients = [fixed if out_dtype == torch.bfloat16 else fp32] * 2 if grad else []
+            assert run(out_dtype, grad, fixed_tile=True) == [fixed, *gradients]

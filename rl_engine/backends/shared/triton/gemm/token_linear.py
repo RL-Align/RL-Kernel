@@ -78,10 +78,16 @@ def _launch(kernel, grid, tensors, params, warps, stages=3):
 
 
 @lru_cache(maxsize=128)
-def _gemm_config(device, m, n, k, a_stride, b_stride, dtype):
+def _gemm_config(device, m, n, k, a_stride, b_stride, dtype, fixed_tile=False):
     """Cache shape-dependent launch parameters, never the operands."""
     if dtype == torch.float32:
         bm, bn, bk, warps, stages = 64, 64, 32, 4, 3
+    elif fixed_tile:
+        # One tile for every row count: the rows are M in the forward product and the
+        # input gradient, and K in the weight gradient.
+        sm90 = torch.cuda.get_device_capability(device) == (9, 0)
+        bm, bn, bk, warps = 64, 128, 64, 4
+        stages = 5 if sm90 and k >= 5 * bk else 3
     else:
         sm90 = torch.cuda.get_device_capability(device) == (9, 0)
         if m * n <= 64 * 128 * 128:
@@ -98,9 +104,11 @@ def _gemm_config(device, m, n, k, a_stride, b_stride, dtype):
     return grid, params, warps, stages
 
 
-def prepare_bf16(device, m, n, k, a_stride, b_stride, bias_dtype):
+def prepare_bf16(device, m, n, k, a_stride, b_stride, bias_dtype, fixed_tile=False):
     """Bind the launch arguments once for an aligned BF16 matrix product."""
-    grid, params, warps, stages = _gemm_config(device, m, n, k, a_stride, b_stride, torch.bfloat16)
+    grid, params, warps, stages = _gemm_config(
+        device, m, n, k, a_stride, b_stride, torch.bfloat16, fixed_tile
+    )
     dtypes = (torch.bfloat16, torch.bfloat16, bias_dtype, torch.bfloat16)
     run = _launcher(_gemm, device, grid, dtypes, params, warps, stages)
 
@@ -110,7 +118,9 @@ def prepare_bf16(device, m, n, k, a_stride, b_stride, bias_dtype):
     return launch
 
 
-def gemm(a: Tensor, b: Tensor, bias: Tensor | None, out_dtype: torch.dtype) -> Tensor:
+def gemm(
+    a: Tensor, b: Tensor, bias: Tensor | None, out_dtype: torch.dtype, fixed_tile: bool = False
+) -> Tensor:
     """Compute a @ b, then add bias in FP32 before the final store."""
     m, k = a.shape
     n = b.shape[1]
@@ -118,7 +128,7 @@ def gemm(a: Tensor, b: Tensor, bias: Tensor | None, out_dtype: torch.dtype) -> T
         # Widen before launch to keep mixed FP32/BF16 backward off TF32 on SM100.
         b = b.float()
     grid, params, warps, stages = _gemm_config(
-        a.get_device(), m, n, k, a.stride(), b.stride(), a.dtype
+        a.get_device(), m, n, k, a.stride(), b.stride(), a.dtype, fixed_tile
     )
     out = a.new_empty((m, n), dtype=out_dtype)
     _launch(_gemm, grid, (a, b, bias, out), params, warps, stages)
