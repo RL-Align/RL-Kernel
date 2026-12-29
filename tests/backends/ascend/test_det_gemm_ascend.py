@@ -317,9 +317,7 @@ class TestAscendDetGemmBackward:
         # One past the widened boundary must fail closed in both DetGemmAscendOp
         # and the C++ host dispatch (#761, #563) without allocating large buffers.
         from rl_engine import _C_npu
-        from rl_engine.backends.ascend.gemm.det_gemm import (
-            ASCEND_DET_GEMM_MAX_REDUCTION_LEN,
-        )
+        from rl_engine.backends.ascend.gemm.det_gemm import ASCEND_DET_GEMM_MAX_REDUCTION_LEN
 
         op = _get_op()
         r = ASCEND_DET_GEMM_MAX_REDUCTION_LEN + 1  # 33554433
@@ -439,9 +437,7 @@ class TestAscendDetGemmQwen36AndEdges:
         g = _rand(5, 129, seed=53)
         out.backward(g)
         exp_dbias = g.float().sum(dim=0).to(bias_dtype)
-        torch.testing.assert_close(
-            bias.grad.float(), exp_dbias.float(), atol=_ATOL, rtol=_RTOL
-        )
+        torch.testing.assert_close(bias.grad.float(), exp_dbias.float(), atol=_ATOL, rtol=_RTOL)
 
     def test_long_reduction_above_32768(self):
         from rl_engine.reference.gemm.det_gemm import DetGemmTreeReferenceOp
@@ -603,3 +599,55 @@ def test_det_gemm_decode_matches_prefill_tail_and_full_tile():
         full = op.linear(a, weight)
         for row in (0, 16, 32):
             assert torch.equal(full[row], single[0])
+
+
+def _require_cube_vector_device():
+    if not torch.npu.get_device_name(0).startswith(("Ascend910B", "Ascend910_93", "Ascend950")):
+        pytest.skip("requires a dav-2201 or dav-3510 Cube/Vector build")
+
+
+@requires_ascend
+@pytest.mark.parametrize("shape", [(17, 65, 1665), (3, 33, 65537)])
+def test_det_gemm_cube_vector_exact_leaf_parity(monkeypatch, shape):
+    from rl_engine.backends.ascend.gemm.det_gemm import _C_npu
+
+    _require_cube_vector_device()
+    m, k, n = shape
+    # Exact leaf sums isolate layout and reduction-tree differences from MMAD rounding.
+    rng = torch.Generator().manual_seed(1669)
+    a = torch.randint(-7, 8, (m, k), generator=rng).bfloat16().to("npu")
+    b = torch.randint(-7, 8, (k, n), generator=rng).bfloat16().to("npu")
+    at, bt = a.t().contiguous(), b.t().contiguous()
+
+    def run(mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETGEMM", mode)
+        return (
+            _C_npu.det_gemm_ascend_fwd(a, b),
+            _C_npu.det_gemm_ascend_fwd_rhs_transposed(a, bt),
+            _C_npu.det_gemm_ascend_fwd_fp32(a, b),
+            _C_npu.det_gemm_ascend_db_transposed(at, b),
+            _C_npu.det_gemm_ascend_fwd(a[:1], b),
+        )
+
+    cube, vector = run("cube"), run("vector")
+    for actual, expected in zip(cube, vector, strict=True):
+        _assert_same_bits(actual, expected)
+    _assert_same_bits(cube[0][:1], cube[-1])
+
+
+@requires_ascend
+def test_det_gemm_cube_vector_random_wide_pitch(monkeypatch):
+    from rl_engine.backends.ascend.gemm.det_gemm import _C_npu
+
+    _require_cube_vector_device()
+    a, b = _rand(3, 33, seed=13), _rand(33, 65537, seed=12)
+    outputs = []
+    for mode in ("cube", "vector"):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETGEMM", mode)
+        out = _C_npu.det_gemm_ascend_fwd(a, b)
+        _assert_same_bits(out[:1], _C_npu.det_gemm_ascend_fwd(a[:1], b))
+        _assert_same_bits(out, _C_npu.det_gemm_ascend_fwd_rhs_transposed(a, b.t().contiguous()))
+        outputs.append(out.cpu().float())
+    # MMAD and Vector can round an inexact FP32 leaf differently. Layout and
+    # batch invariance above are bitwise within each mode.
+    torch.testing.assert_close(*outputs, atol=_ATOL, rtol=_RTOL)

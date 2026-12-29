@@ -2,7 +2,7 @@
 // Copyright (c) 2026 RL-Kernel Contributors
 #pragma once
 
-// Included by det_gemm_ascend.asc only on dav-2201.
+// Included by det_gemm_ascend.asc only on dav-2201 and dav-3510.
 namespace det_cv {
 constexpr uint32_t TM = 16;
 constexpr uint32_t TN = 128;
