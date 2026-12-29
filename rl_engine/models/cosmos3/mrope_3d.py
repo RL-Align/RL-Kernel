@@ -3,8 +3,6 @@
 
 """Positions and angle table of the 3-axis RoPE in Cosmos3 (RFC #1476 row 07)."""
 
-import math
-
 import torch
 from torch import Tensor
 
@@ -16,7 +14,7 @@ BASE_FPS, MODALITY_MARGIN = 24, 15000
 
 def mrope_positions(num_text: int, grid: tuple[int, int, int], fps: float = 24.0) -> Tensor:
     """FP32 (time, height, width) of the text tokens, then of the latent patches, ``[3, S]``."""
-    if not 0 < fps < math.inf:
+    if not 0 < fps < torch.inf:
         raise ValueError(f"fps: {fps}, expected a positive finite number")
     text = torch.arange(num_text, dtype=torch.float32).expand(3, -1)
     time, height, width = (torch.arange(size, dtype=torch.float32) for size in grid)
