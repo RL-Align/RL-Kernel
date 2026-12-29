@@ -99,6 +99,7 @@ def test_frequency_and_angle_controls():
 )
 def test_compiled_rotation(monkeypatch):
     import re
+
     from rl_engine.backends.shared.triton.rope import split_half
 
     kernel = split_half._split_half_kernel
