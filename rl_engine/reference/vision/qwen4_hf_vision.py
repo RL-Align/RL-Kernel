@@ -10,10 +10,13 @@ Differences vs ``rl_engine.models.qwen4.vision_vit.Qwen4VisionViT``:
 - Attention follows the HF packed path: QKV over the full packed sequence,
   then per-``cu_seqlens`` softmax attention (eager).
 - Softmax attention is a local eager implementation (not ``NativeAttentionOp``),
-  so parity tests have an independent golden.
+  so ``test_hf_golden_*`` / official-HF gates cross-check the **attention path**.
 
-Geometry helpers are shared with the production module
-(``vision_geometry``), which itself mirrors ``transformers.vision_utils``.
+Shared (intentionally not duplicated here): patch-embed, MLP, axial RoPE helpers
+from ``vision_vit``, plus geometry from ``vision_geometry``. Defects in those
+shared blocks would appear on both sides of the local golden and must be
+caught by official ``transformers`` parity / dedicated unit tests — not by
+this module alone. Merger golden (``qwen4_hf_merger``) stays fully local.
 """
 
 from __future__ import annotations
