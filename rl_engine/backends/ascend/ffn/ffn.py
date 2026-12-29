@@ -2,9 +2,9 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Ascend Qwen3 FFN assembled from deterministic GEMM + split SwiGLU.
 
-Rollout transitional path (TP=1 / CP=1): separate gate/up linears, then
-``SwiGLUAscendOp``, then down projection. No packed SwiGLU kernel and no
-TP collective yet. The packed inference entry is a registered custom op so
+Rollout (TP=1 / CP=1) projects the packed gate/up weight in one GEMM,
+then applies ``SwiGLUAscendOp`` and the down projection. Separate weights
+remain supported. The packed inference entry is a registered custom op so
 vLLM's Dynamo capture can hold it as a single node.
 """
 
@@ -41,8 +41,8 @@ def _split_gate_up(weight: Tensor, name: str) -> tuple[Tensor, Tensor]:
         raise ValueError(f"{name} first dimension must contain equal gate/up shards")
     if weight.size(0) == 0:
         raise ValueError(f"{name} must contain non-empty gate/up shards")
-    gate, up = weight.chunk(2, dim=0)
-    return gate.contiguous(), up.contiguous()
+    # Validation only needs views. Materialize the packed weight once at GEMM.
+    return weight.chunk(2, dim=0)
 
 
 def _validate_npu_tensor(tensor: Tensor, name: str) -> None:
@@ -113,8 +113,8 @@ def _swiglu() -> Any:
 
 def qwen3_ffn(
     rmsnorm_output: Tensor,
-    gate_weight: Tensor,
-    up_weight: Tensor,
+    gate_weight: Tensor | None,
+    up_weight: Tensor | None,
     down_weight: Tensor,
     *,
     fused_gate_up_weight: Tensor | None = None,
@@ -142,6 +142,8 @@ def qwen3_ffn(
         raise RuntimeError(f"strict Ascend FFN requires TP=1, got TP={tp_world}")
     if fused_gate_up_weight is not None:
         gate_weight, up_weight = _split_gate_up(fused_gate_up_weight, "fused_gate_up_weight")
+    elif gate_weight is None or up_weight is None:
+        raise ValueError("gate_weight and up_weight are required without fused_gate_up_weight")
     _validate_ffn_inputs(
         rmsnorm_output,
         gate_weight,
@@ -151,7 +153,15 @@ def qwen3_ffn(
     input_shape = rmsnorm_output.shape
     hidden_2d = rmsnorm_output.reshape(-1, input_shape[-1]).contiguous()
     gemm = _gemm()
-    activated = _swiglu()(gemm.linear(hidden_2d, gate_weight), gemm.linear(hidden_2d, up_weight))
+    if fused_gate_up_weight is None:
+        activated = _swiglu()(
+            gemm.linear(hidden_2d, gate_weight),
+            gemm.linear(hidden_2d, up_weight),
+        )
+    else:
+        gate_up = gemm.linear(hidden_2d, fused_gate_up_weight.contiguous())
+        gate, up = gate_up.chunk(2, dim=-1)
+        activated = _swiglu()(gate, up)
     output = gemm.linear(activated, down_weight)
     return output.reshape(*input_shape[:-1], down_weight.shape[0])
 
@@ -165,18 +175,18 @@ def _qwen3_ffn_packed_inference_ascend(
 ) -> Tensor:
     """Run the strict rollout FFN as one node vLLM's compiled graph can hold.
 
-    The gate/up GEMMs, SwiGLU and down GEMM all bottom out in ``_C_npu``
+    The packed gate/up GEMM, SwiGLU and down GEMM all bottom out in ``_C_npu``
     pybind entry points, which Dynamo refuses to trace. vLLM compiles the Qwen3
     decoder layer without allowing graph breaks, so the whole FFN enters the
     graph through this registered op. Arithmetic is unchanged.
     """
 
-    gate, up = _split_gate_up(fused_gate_up_weight, "fused_gate_up_weight")
     result = qwen3_ffn(
         rmsnorm_output,
-        gate,
-        up,
+        None,
+        None,
         down_weight,
+        fused_gate_up_weight=fused_gate_up_weight,
         tp_group=None,
         cp_group=None,
         sequence_parallel=False,
@@ -276,8 +286,8 @@ class Qwen3FFNOp:
     def apply(
         self,
         rmsnorm_output: Tensor,
-        gate_weight: Tensor,
-        up_weight: Tensor,
+        gate_weight: Tensor | None,
+        up_weight: Tensor | None,
         down_weight: Tensor,
         *,
         fused_gate_up_weight: Tensor | None = None,

@@ -664,12 +664,16 @@ class MegatronFFNOperator:
                 "strict Ascend FFN requires TP=1 and CP=1, " f"got TP={tp_world} CP={cp_world}"
             )
         hidden_states = _fused_rms_norm_input(module.linear_fc1, hidden_states, "linear_fc1")
-        gate, up = _split_gate_up(_weight(module.linear_fc1, "linear_fc1"), "linear_fc1")
+        fused_gate_up = _weight(module.linear_fc1, "linear_fc1")
+        if fused_gate_up.size(0) == 0 or fused_gate_up.size(0) % 2:
+            raise RuntimeError("linear_fc1.weight must contain equal non-empty gate/up shards")
         down = _weight(module.linear_fc2, "linear_fc2").contiguous()
         flat = hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous()
         gemm = self._npu_gemm()
         swiglu = self._npu_swiglu()
-        activated = swiglu(gemm.linear(flat, gate), gemm.linear(flat, up))
+        gate_up = gemm.linear(flat, fused_gate_up.contiguous())
+        gate, up = gate_up.chunk(2, dim=-1)
+        activated = swiglu(gate, up)
         output = gemm.linear(activated, down).reshape(*hidden_states.shape[:-1], down.shape[0])
         self._last_provenance = {
             "framework_layout": "megatron_sequence_parallel",
@@ -679,7 +683,7 @@ class MegatronFFNOperator:
             "actual_backend": "rlkernel.ascend.det_gemm_swiglu",
             "gemm_backend": "rlkernel.ascend.det_gemm",
             "fallback": False,
-            "gate_up_projection": "separate_linear",
+            "gate_up_projection": "packed_single_launch",
             "deterministic_all_reduce_backend": "none",
             "triton_used": False,
         }

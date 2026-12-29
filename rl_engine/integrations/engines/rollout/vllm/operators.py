@@ -1324,7 +1324,7 @@ class VllmFFNOperator:
                 "actual_backend": "rlkernel.ascend.det_gemm_swiglu",
                 "gemm_backend": "rlkernel.ascend.det_gemm",
                 "fallback": False,
-                "gate_up_projection": "separate_linear",
+                "gate_up_projection": "packed_single_launch",
                 "deterministic_all_reduce_backend": (
                     "none"
                     if deterministic_all_reduce_backend in {"none", "unbound"}
@@ -1403,9 +1403,20 @@ class VllmFFNOperator:
                 collective_handle=collective_handle,
                 tp_world_size=bound_tp_world,
             )
+        elif torch._dynamo.is_compiling():
+            raise RuntimeError("packed rollout FFN was not bound before torch.compile capture")
+        elif runtime_platform == "npu":
+            output = operator(
+                hidden_states,
+                None,
+                None,
+                down,
+                fused_gate_up_weight=fused_gate_up,
+                tp_group=tp_group,
+                sequence_parallel=False,
+                deterministic=True,
+            )
         else:
-            if torch._dynamo.is_compiling():
-                raise RuntimeError("packed rollout FFN was not bound before torch.compile capture")
             gate, up = _split_gate_up(fused_gate_up, "gate_up_proj")
             output = operator(
                 hidden_states,
