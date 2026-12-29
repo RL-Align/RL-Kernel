@@ -752,12 +752,14 @@ if _TRITON_AVAILABLE:
         CHUNK_K: tl.constexpr = 0,
         EVEN_K: tl.constexpr = False,
         EVEN_N: tl.constexpr = False,
+        WIDE_TILE: tl.constexpr = False,
     ):
         # One program = one output tile, walks the whole K in fixed order.
         # No split-K -> K-accumulation order independent of M -> batch-invariant.
         # CHUNK_K > 0: one program = one tile of one fixed-width K chunk, summed as two
         # halves; the output is [chunk, M, N]. HAS_BIAS adds a column bias before the store.
         # EVEN_K / EVEN_N drop the load masks; the caller proves the tiles divide K / N.
+        # WIDE_TILE: the offsets inside one tile do not fit in i32 (_tile_offsets_exceed_int32).
         pid_m, pid_n = tl.program_id(0), tl.program_id(1)
         chunk = tl.program_id(2) if CHUNK_K else 0
         tile_m, tile_n, tile_k = tl.arange(0, BLOCK_M), tl.arange(0, BLOCK_N), tl.arange(0, BLOCK_K)
@@ -766,10 +768,13 @@ if _TRITON_AVAILABLE:
         offs_k = chunk * CHUNK_K + tile_k
         # int64 tile origins: in i32, offs_m * stride_am wraps once M * stride_am passes
         # 2**31 (e.g. the lm_head input gradient, stride 129280, at M > 16611). Inside a
-        # tile i32 is wide enough, for row strides below 2**31 / BLOCK_M, and needs fewer
-        # instructions for each K step. Adding the origin last gives a K loop that is up to
-        # 1 % faster than adding it first.
+        # tile i32 needs fewer instructions for each K step; the launchers check that it is
+        # wide enough and set WIDE_TILE otherwise. Adding the origin last gives a K loop that
+        # is up to 1 % faster than adding it first.
         # Only addresses change, not the values or their order.
+        if WIDE_TILE:
+            stride_am, stride_ak = tl.cast(stride_am, tl.int64), tl.cast(stride_ak, tl.int64)
+            stride_bk, stride_bn = tl.cast(stride_bk, tl.int64), tl.cast(stride_bn, tl.int64)
         first_m = tl.cast(pid_m * BLOCK_M, tl.int64)
         first_n = tl.cast(pid_n * BLOCK_N, tl.int64)
         first_k = tl.cast(chunk * CHUNK_K, tl.int64)
@@ -877,6 +882,16 @@ def _fp32_operand_pair(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, 
     return a.float(), b.float()
 
 
+def _tile_offsets_exceed_int32(
+    a: torch.Tensor, b: torch.Tensor, block_m: int, block_n: int, block_k: int = _BLOCK_K
+) -> bool:
+    """Whether an operand offset inside one tile, or the step to the next K tile, passes i32."""
+
+    reach_a = (block_m - 1) * a.stride(0) + block_k * a.stride(1)
+    reach_b = block_k * b.stride(0) + (block_n - 1) * b.stride(1)
+    return max(reach_a, reach_b) >= 2**31
+
+
 def _triton_chunked_gemm_fp32(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -938,6 +953,7 @@ def _triton_chunked_gemm_fp32(
         PROMOTE_INPUTS=True,
         HAS_BIAS=False,
         CHUNK_K=_FP32_CHUNK_K,
+        WIDE_TILE=_tile_offsets_exceed_int32(a, b, block_m, block_n),
         enable_fp_fusion=False,
         num_warps=num_warps,
     )
@@ -995,6 +1011,7 @@ def _triton_gemm_fp32(
         HAS_BIAS=bias is not None,
         EVEN_K=aligned_tiles and K % _BLOCK_K == 0,
         EVEN_N=aligned_tiles and N % _BLOCK_N == 0,
+        WIDE_TILE=_tile_offsets_exceed_int32(a, b, _BLOCK_M, _BLOCK_N),
     )
     return c
 

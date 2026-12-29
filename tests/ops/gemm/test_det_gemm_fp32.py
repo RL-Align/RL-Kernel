@@ -193,6 +193,62 @@ def test_offsets_above_int32(m, k, n, chunked, transposed):
     _assert_bytes(gemm(a, b)[-1:, -1:], gemm(a[-1:].contiguous(), b[:, -1:].contiguous()))
 
 
+def _bf16_with_row_stride(rows, columns, stride):
+    """A [rows, columns] view of a tensor whose rows are ``stride`` elements long."""
+
+    free, _ = torch.cuda.mem_get_info()
+    if free < 12 * 2**30:
+        pytest.skip("needs 12 GiB of free GPU memory for a tensor with more than 2**31 elements")
+    generator = torch.Generator(device="cuda").manual_seed(426)
+    full = torch.empty((rows, stride), device="cuda", dtype=torch.bfloat16)
+    return full.normal_(generator=generator)[:, :columns]
+
+
+def test_offsets_above_int32_inside_one_tile_full_k():
+    """Row 63 of the first tile starts over 2**31 elements into the operand."""
+
+    k = 34_100_000
+    a, b = _bf16_with_row_stride(64, k, k), torch.zeros((k, 1), device="cuda", dtype=torch.bfloat16)
+    b[-4096:] = 1  # the last columns, which only the wide offsets reach
+    c = det_gemm._triton_gemm_fp32(a, b)
+    _assert_bytes(c[-1:], det_gemm._triton_gemm_fp32(a[-1:], b))
+    assert c.abs().min() > 0
+
+
+@pytest.mark.parametrize("operand", ["a", "b", "a-transposed"])
+def test_offsets_above_int32_inside_one_tile_chunked(operand):
+    """The chunks read strided operands: rows (or K terms) many million elements apart."""
+
+    tile = (128, 64, 4)
+    if operand == "a":
+        a, b = _bf16_with_row_stride(128, 257, 17_000_000), _randn((257, 3), 427, torch.bfloat16)
+    elif operand == "b":
+        a, b = (
+            _randn((3, 257), 427, torch.bfloat16),
+            _bf16_with_row_stride(128, 257, 17_000_000).t(),
+        )
+        tile = (64, 128, 4)
+    else:  # K terms 31 and 32, i.e. the last of the first K tile and the first of the second
+        a, b = _bf16_with_row_stride(33, 5, 70_000_000).t(), _randn((33, 3), 427, torch.bfloat16)
+    c = det_gemm._triton_chunked_gemm_fp32(a, b, tile=tile)
+    _assert_bytes(c, det_gemm._triton_chunked_gemm_fp32(a.contiguous(), b.contiguous(), tile=tile))
+
+
+def test_only_large_strides_use_wide_offsets():
+    def exceed(row_stride, block_m=64, transposed=False):
+        a = torch.empty((32, row_stride), device="meta")
+        return det_gemm._tile_offsets_exceed_int32(a.t() if transposed else a, b, block_m, 64)
+
+    b = torch.empty((32, 8), device="meta")
+    assert not exceed(151_936)
+    assert not exceed(34_087_041)  # 63 rows and one K tile: 2**31 - 33
+    assert exceed(34_087_042)
+    assert not exceed(16_000_000, block_m=128)
+    assert exceed(17_000_000, block_m=128)
+    assert not exceed(2**26 - 2, transposed=True)
+    assert exceed(2**26, transposed=True)  # the step to the next K tile
+
+
 def _fp32_tree_reference(a, b):
     # Evaluate the existing plan with independent CPU FP32 scalar arithmetic.
     a, b = a.cpu(), b.cpu()
