@@ -218,7 +218,8 @@ def exact_norm(values, group=None) -> float:
     exactly one of them. The squares are binned as integers and the bins are summed with an
     integer all-reduce, so neither the partition of the tensors nor the reduction order of the
     collective changes the result. Without an initialised process group, or with a group of
-    one rank, this is the norm of the local tensors.
+    one rank, this is the norm of the local tensors. They may live on several devices; the
+    all-reduce then runs on the device of the first one.
     """
 
     values = [values] if isinstance(values, torch.Tensor) else list(values)
@@ -228,7 +229,14 @@ def exact_norm(values, group=None) -> float:
     world = torch.distributed.get_world_size(group) if distributed else 1
     if sum(v.numel() for v in values) * world >= (1 << 63) // 65535:
         raise OverflowError("exact gradient norm integer accumulator capacity exceeded")
-    bins = integer_square_bins(values)
+    by_device: dict[torch.device, list[torch.Tensor]] = {}
+    for value in values:
+        by_device.setdefault(value.device, []).append(value)
+    bins, *others = [integer_square_bins(v) for v in by_device.values()] or [
+        integer_square_bins([])
+    ]
+    for other in others:
+        bins += other.to(bins.device)
     if world > 1:
         torch.distributed.all_reduce(bins, group=group)
     return norm_from_bins(bins.cpu().tolist())
@@ -241,7 +249,9 @@ def clip_grad_norm_exact_(parameters, max_norm: float, *, counted=None, group=No
     gradients enter the norm on this rank (default: all of them); use it so that each replicated
     parameter is counted once across ``group``. Every gradient is then scaled by
     ``clamp(max_norm / (norm + 1e-6), max=1)`` computed in FP32, as PyTorch does, and multiplied at
-    FP32 whatever the gradients' dtype. A non-finite norm leaves the gradients unchanged and is
+    FP32 whatever the gradients' dtype. Finite gradients can have a norm above FP32's range, where
+    PyTorch's coefficient is 0 and clears every gradient; the coefficient is then computed in FP64
+    from the exact norm. A non-finite norm leaves the gradients unchanged and is
     returned, so that the caller can skip the step (verl's FSDP2 clip does the same).
     """
 
@@ -252,11 +262,14 @@ def clip_grad_norm_exact_(parameters, max_norm: float, *, counted=None, group=No
     total = exact_norm([p.grad for p in keep], group)
     if not math.isfinite(total):
         return total
-    coef = torch.clamp(
-        torch.tensor(max_norm, dtype=torch.float32)
-        / (torch.tensor(total, dtype=torch.float32) + 1e-6),
-        max=1.0,
-    )
+    if total > torch.finfo(torch.float32).max:
+        coef = min(max_norm / (total + 1e-6), 1.0)
+    else:
+        coef = torch.clamp(
+            torch.tensor(max_norm, dtype=torch.float32)
+            / (torch.tensor(total, dtype=torch.float32) + 1e-6),
+            max=1.0,
+        )
     # The FP32 coefficient is passed as a Python scalar, so the kernels multiply at FP32 for FP16
     # and BF16 gradients too. PyTorch's clip passes a 0-d tensor, which type promotion casts to
     # the gradients' dtype: a coefficient below FP16's range then zeroes every gradient. For FP32

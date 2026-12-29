@@ -212,6 +212,35 @@ def test_one_tensor_is_one_parameter(shape):
 
 
 @CUDA
+@pytest.mark.parametrize("max_norm", [1.0, 1e39])
+def test_a_norm_above_fp32_range_still_scales(max_norm):
+    """Four gradients of 3e38 have the norm 6e38. In FP32 it is inf, and the coefficient 0."""
+
+    p = torch.nn.Parameter(torch.zeros(4, device="cuda"))
+    p.grad = torch.full((4,), 3e38, device="cuda")
+    total = clip_grad_norm_exact_(p, max_norm)
+    assert total == pytest.approx(6e38, rel=1e-6)
+    want = 3e38 * min(1.0, max_norm / 6e38)
+    assert p.grad.tolist() == pytest.approx([want] * 4, rel=1e-5)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two accelerators required")
+def test_gradients_on_two_devices_are_one_norm():
+    """torch.nn.utils.clip_grad_norm_ accepts them too, e.g. for a model split over two GPUs."""
+
+    split, together = _params(13), _params(13)
+    moved = torch.nn.Parameter(split[1].detach().to("cuda:1"))
+    moved.grad = split[1].grad.to("cuda:1")
+    split[1] = moved
+    assert exact_norm([p.grad for p in split]) == exact_norm([p.grad for p in together])
+    total = clip_grad_norm_exact_(split, 0.5)
+    assert total == clip_grad_norm_exact_(together, 0.5)
+    for p, q in zip(split, together):
+        assert p.grad.device == p.device
+        assert torch.equal(p.grad.cpu(), q.grad.cpu())
+
+
+@CUDA
 def test_clip_leaves_a_non_finite_norm_to_the_caller():
     params = _params(10)
     params[1].grad[0] = float("nan")
