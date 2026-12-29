@@ -231,6 +231,22 @@ def inkling_dynamic_conv_with_coefficients(
     )
 
 
+_SEQ_IDS_LAST: list = []
+
+
+def _cached_seq_ids(cu_seqlens: torch.Tensor, tokens: int) -> torch.Tensor:
+    """``_seq_ids`` once per layout: a forward calls the in-place convolution 192 times with the
+    same ``cu_seqlens`` object, and each ``_seq_ids`` is three tiny launches. Keyed on the tensor
+    object itself (held alive here), so a new layout never sees an old answer."""
+    if _SEQ_IDS_LAST:
+        cu, n, ids = _SEQ_IDS_LAST[0]
+        if cu is cu_seqlens and n == tokens:
+            return ids
+    ids = _seq_ids(cu_seqlens, tokens)
+    _SEQ_IDS_LAST[:] = [(cu_seqlens, tokens, ids)]
+    return ids
+
+
 def _run_indexed(
     x, positions, cu_seqlens, state_ref, weight, static_w, coef, *, kernel_size, heads, launch=None
 ):
@@ -258,7 +274,7 @@ def _run_indexed(
         spec,
         x.contiguous(),
         positions.contiguous(),
-        _seq_ids(cu, x.shape[0]),
+        _cached_seq_ids(cu, x.shape[0]),
         cu,
         pool,
         rows,
@@ -342,7 +358,7 @@ def _run_indexed_pair(
         spec,
         (xs[0].contiguous(), xs[1].contiguous()),
         positions.contiguous(),
-        _seq_ids(cu, xs[0].shape[0]),
+        _cached_seq_ids(cu, xs[0].shape[0]),
         cu,
         (pool0, pool1),
         rows,

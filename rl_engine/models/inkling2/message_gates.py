@@ -6,6 +6,7 @@ K, V and MoE. TorchTitan calls these attn, k, v and mlp.
 This is a reference contract, not a registered CUDA or ROCm kernel.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Mapping
 
@@ -156,6 +157,60 @@ def blend_cross_pass_message_rmsnorm_strict(
         weights.forget,
         norm_weight=rmsnorm_weight,
         normalize=True,
+        norm_eps=eps,
+        out_dtype=out_dtype,
+    )
+
+
+def blend_cross_pass_messages_rmsnorm_strict(
+    destinations: Sequence[torch.Tensor],
+    messages: Sequence[torch.Tensor],
+    weights: Sequence[GateWeights],
+    rmsnorm_weights: Sequence[torch.Tensor],
+    *,
+    eps: float = 1e-6,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, ...]:
+    """``blend_cross_pass_message_rmsnorm_strict`` for the attn, K and V gates of a visit.
+
+    Same bits as three calls. On CUDA without gradients the three independent
+    gates of a small batch (``X3_MAX_TOKENS`` rows or fewer, as in decode) share each
+    launch; otherwise it makes the three calls.
+    """
+    groups = list(zip(destinations, messages, weights, rmsnorm_weights, strict=True))
+    needs_grad = torch.is_grad_enabled() and any(
+        t.requires_grad for d, m, w, n in groups for t in (d, m, w.down, w.gain, w.forget, n)
+    )
+    batched = (
+        len(groups) == 3
+        and not needs_grad
+        and torch.version.hip is None
+        and destinations[0].is_cuda
+        and destinations[0].shape[0] > 0
+        and all(d.shape == destinations[0].shape for d, *_ in groups)
+    )
+    if batched:
+        from rl_engine.backends.shared.triton.inkling2 import X3_MAX_TOKENS
+
+        batched = destinations[0].shape[0] <= X3_MAX_TOKENS
+    if not batched:
+        return tuple(
+            blend_cross_pass_message_rmsnorm_strict(d, m, w, n, eps=eps, out_dtype=out_dtype)
+            for d, m, w, n in groups
+        )
+    for d, m, w, n in groups:
+        _validate_gate(d, m, w)
+        if n.shape != (d.shape[-1],) or n.device != d.device:
+            raise ValueError("norm weight must be [hidden] on the gate device")
+    from rl_engine.backends.shared.triton.inkling2 import message_gate_forward_x3
+
+    return message_gate_forward_x3(
+        destinations,
+        messages,
+        [w.down for w in weights],
+        [w.gain for w in weights],
+        [w.forget for w in weights],
+        rmsnorm_weights,
         norm_eps=eps,
         out_dtype=out_dtype,
     )

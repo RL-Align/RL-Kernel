@@ -388,10 +388,22 @@ class _StaticCache:
         self.conv[name][visit].copy_(value)
 
 
+@pytest.mark.parametrize("side_stream", [False, True])
 @pytest.mark.parametrize("arith", ["v2", "v3"])
-def test_arith_v2_decode_cuda_graph_replay(model, monkeypatch, arith):
+def test_arith_v2_decode_cuda_graph_replay(model, monkeypatch, arith, side_stream):
     """v2 decode=True captures in a CUDA graph; replays equal eager decode bit for bit."""
     monkeypatch.setenv("RL_KERNEL_INKLING2_ARITH", arith)
+    visit_stream = torch.cuda.Stream() if side_stream else None
+    monkeypatch.setattr(model, "side_stream", visit_stream)
+    waits = []
+    wait_stream = torch.cuda.Stream.wait_stream
+
+    def counted(self, other):
+        if self is visit_stream:
+            waits.append(torch.cuda.is_current_stream_capturing())
+        return wait_stream(self, other)
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_stream", counted)
     cfg = model.config
     docs = [_doc(50 + i, n) for i, n in enumerate((70, 45, 90))]
     prompts = [40, 20, 61]
@@ -441,6 +453,8 @@ def test_arith_v2_decode_cuda_graph_replay(model, monkeypatch, arith):
             graph.replay()
             replayed.append(captured.logprob.clone())
     torch.cuda.synchronize()
+    # the side stream serves every visit of the captured forward and no eager one
+    assert waits == ([True] * cfg.num_visits if side_stream else [])
     _, full = _full(model, docs)  # decode=True rows equal the training forward too
     for i in range(steps):
         assert torch.equal(_bits(replayed[i]), _bits(eager[i])), i

@@ -77,3 +77,17 @@ def test_triton_kernels_are_bitwise_the_torch_form(dtype, strided):
     scatter_conv_rows(buf, rows, value)
     ref.index_copy_(0, rows, value)
     assert torch.equal(buf.nan_to_num(), ref.nan_to_num())
+
+
+def test_seq_ids_are_computed_once_per_layout_object():
+    from rl_engine.backends.shared.triton.inkling2_ws1.conv import _seq_ids
+    from rl_engine.models.inkling2.short_conv_triton import _cached_seq_ids
+
+    cu = torch.tensor([0, 2, 3, 6], dtype=torch.int32)
+    first = _cached_seq_ids(cu, 6)
+    assert _cached_seq_ids(cu, 6) is first
+    assert torch.equal(first, _seq_ids(cu, 6))
+    other = torch.tensor([0, 1, 4], dtype=torch.int32)
+    again = _cached_seq_ids(other, 4)
+    assert again is not first and torch.equal(again, _seq_ids(other, 4))
+    assert _cached_seq_ids(cu, 6) is not first  # one entry: the old layout is recomputed, not stale
