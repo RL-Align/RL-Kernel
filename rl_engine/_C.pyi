@@ -449,6 +449,39 @@ def deterministic_collective_rocm_ipc_all_gather_input(
 ) -> None: ...
 def fp8_group_quant_forward(x: torch.Tensor, scale_ue8m0: bool) -> list[torch.Tensor]: ...
 def fp8_group_quant_tokens_forward(x: torch.Tensor, scale_ue8m0: bool) -> list[torch.Tensor]: ...
+def nvfp4_kv_quantize_forward(x: torch.Tensor) -> list[torch.Tensor]: ...
+def nvfp4_kv_dequantize_forward(
+    packed: torch.Tensor, scales: torch.Tensor, out_dtype_code: int
+) -> torch.Tensor: ...
+def nvfp4_kv_roundtrip_forward(x: torch.Tensor, out_dtype_code: int) -> torch.Tensor: ...
+def qsa_score_packed(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    qcu: torch.Tensor,
+    kcu: torch.Tensor,
+    vis: torch.Tensor,
+    width: int,
+) -> torch.Tensor: ...
+def qsa_score_paged(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    pages: torch.Tensor,
+    counts: torch.Tensor,
+    seq: torch.Tensor,
+    vis: torch.Tensor,
+    width: int,
+) -> torch.Tensor: ...
+def qsa_compress_mean4(
+    raw: torch.Tensor,
+    cu: torch.Tensor,
+    pos: torch.Tensor,
+    old: torch.Tensor,
+    lens: torch.Tensor,
+    old_pos: torch.Tensor,
+    bcu: torch.Tensor,
+    blocks: int,
+) -> list[torch.Tensor]: ...
+def _qsa_decode_bytes(bits: torch.Tensor) -> torch.Tensor: ...
 def indexer_q_rope_fp8_forward(
     q: torch.Tensor,
     positions: torch.Tensor,
@@ -764,3 +797,22 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def mrope_apply_cuda(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    num_heads: int,
+    seq_len: int,
+    table_batch: int,
+    token_major: bool,
+    sin_sign: float,
+) -> torch.Tensor: ...
+def mrope_vision_positions_cuda(
+    input_ids: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    image_grid_thw: torch.Tensor,
+    video_grid_thw: torch.Tensor,
+    image_token_id: int,
+    video_token_id: int,
+    spatial_merge_size: int,
+) -> list[torch.Tensor]: ...

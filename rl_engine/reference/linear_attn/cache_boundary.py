@@ -44,14 +44,19 @@ class GDNCacheBoundary:
             or recurrent.dtype not in (torch.float32, torch.bfloat16)
         ):
             raise ValueError("recurrent bank must be FP32/BF16 [slots, HV, V, K]")
+        contract.check_state_dtype(recurrent.dtype)
         tail = (conv_width - 1, channels) if conv_layout == "SD" else (channels, conv_width - 1)
         if convolution.shape != (recurrent.shape[0], *tail):
             raise ValueError("convolution bank shape must match layout and non-speculative history")
         if convolution.dtype not in (torch.float32, torch.bfloat16, torch.float16):
             raise ValueError("unsupported convolution dtype")
         for bank in (recurrent, convolution):
+            if bank.layout != torch.strided:
+                raise ValueError("banks must use strided storage")
             if bank.device.type != "cpu" or not bank.is_contiguous() or bank.requires_grad:
                 raise ValueError("banks must be contiguous CPU tensors without gradients")
+        if recurrent.untyped_storage().data_ptr() == convolution.untyped_storage().data_ptr():
+            raise ValueError("banks must use separate storage")
         self.recurrent = recurrent
         self.convolution = convolution
         self.conv_layout = conv_layout
@@ -95,6 +100,8 @@ class GDNCacheBoundary:
         if self.conv_layout == "SD":
             logical_conv = logical_conv.transpose(1, 2)
         for value, bank in ((recurrent, self.recurrent), (convolution, logical_conv)):
+            if value.layout != torch.strided:
+                raise ValueError("states must use strided storage")
             if (
                 value.shape != (slots.numel(), *bank.shape[1:])
                 or value.dtype != bank.dtype
@@ -102,6 +109,10 @@ class GDNCacheBoundary:
                 or value.requires_grad
             ):
                 raise ValueError("states must match active-row shape, dtype and CPU device")
+        if not torch.is_inference_mode_enabled() and (
+            self.recurrent.is_inference() or self.convolution.is_inference()
+        ):
+            raise RuntimeError("mutating inference banks requires torch.inference_mode()")
         # Snapshot sources before writes, including when the caller passes bank views.
         recurrent = recurrent.clone()
         convolution = convolution.clone()

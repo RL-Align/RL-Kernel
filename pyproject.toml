@@ -33,6 +33,9 @@ rl_kernel = "rl_engine.integrations.engines.rollout.vllm.runtime:register_vllm_p
 cuda = ["flashinfer-python>=0.6.0,<0.7", "nvidia-ml-py"]
 rocm = ["aiter"]
 vllm = ["vllm>=0.6.0"]
+# QW4-56 full Qwen4VLProcessor path (tokenizer remote code needs xgrammar)
+# plus verl geo3k ``fetch_image`` / smart_resize (qwen-vl-utils).
+qwen4-vision = ["xgrammar", "Pillow>=10", "qwen-vl-utils==0.0.14"]
 # DSv4 SM90 FP8 GEMMs. Pinned to the vLLM fork's DeepGEMM commit validated by
 # scripts/probe_dsv4_deepgemm_bi.py; build with CUDA_HOME at CUDA 12.8+ and
 # --no-build-isolation (see rl_engine/kernels/ops/cuda/matmul/deepgemm.py).

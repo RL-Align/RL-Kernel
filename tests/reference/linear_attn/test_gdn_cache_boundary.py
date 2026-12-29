@@ -110,3 +110,31 @@ def test_unsupported_physical_contract_rejected(bad):
             contract=GDNContract(1, 2, 3, 2, scale=3**-0.5),
             conv_layout=layout,
         )
+
+
+def test_reject_shared_bank_storage():
+    storage = torch.ones(120)
+    with pytest.raises(ValueError, match="separate storage"):
+        GDNCacheBoundary(
+            storage[:48].view(4, 2, 2, 3),
+            storage.view(4, 3, 10),
+            contract=GDNContract(1, 2, 3, 2, scale=3**-0.5),
+            conv_layout="SD",
+        )
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_invalid_second_copy_preserves_both_banks(inference):
+    with torch.inference_mode(inference):
+        boundary, _ = make_boundary()
+    slots = torch.tensor([1])
+    _, r, c = boundary.read(slots)
+    if inference:
+        with pytest.raises(RuntimeError, match="inference_mode"):
+            boundary.write(slots, r + 1, c + 1)
+    else:
+        with pytest.raises(ValueError, match="strided"):
+            boundary.write(slots, r + 1, c.to_sparse())
+    _, after_r, after_c = boundary.read(slots)
+    assert_bytes(after_r, r)
+    assert_bytes(after_c, c)

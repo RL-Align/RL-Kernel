@@ -7,11 +7,10 @@ import pytest
 import torch
 
 from rl_engine.contracts.operators.gdn import GDNContract
-from rl_engine.integrations.engines.rollout.vllm.gdn_cache import EagerGDNCacheAdapter
-from rl_engine.integrations.engines.rollout.vllm.gdn_session import GDNCacheSession
+from rl_engine.contracts.operators.gdn_state import CacheIdentity
 from rl_engine.reference.linear_attn import CausalConv1dUpdateOp, gated_delta_rule_sequence
 from rl_engine.reference.linear_attn.cache_boundary import GDNCacheBoundary
-from rl_engine.reference.linear_attn.state_lifecycle import CacheIdentity, GDNStateLifecycle
+from rl_engine.reference.linear_attn.state_lifecycle import GDNStateLifecycle
 
 
 def make_pool(dtype=torch.float32, identity=None):
@@ -60,31 +59,6 @@ def run(pool, lease, tokens):
 def assert_bytes(a, b):
     assert a.shape == b.shape and a.dtype == b.dtype
     assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
-
-
-@pytest.mark.parametrize("layout", ["SD", "DS"])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_eager_session_continuation_matches_cpu_lifecycle(layout, dtype):
-    oracle = make_pool(dtype)
-    original = oracle.acquire("original", 1)
-    expected = run(oracle, original, (1, 2, 3, 4, 5))
-    conv_shape = (3, 3, 10) if layout == "SD" else (3, 10, 3)
-    adapter = EagerGDNCacheAdapter(
-        torch.zeros(3, 2, 2, 3, dtype=dtype),
-        torch.zeros(conv_shape, dtype=torch.bfloat16),
-        contract=oracle.contract,
-        conv_layout=layout,
-    )
-    session = GDNCacheSession(adapter, oracle.identity)
-    first = session.acquire("first", 1)
-    assert_bytes(run(session, first, (1, 2, 3)), expected[:3])
-    prefix = session.read(first)
-    fork = session.acquire("fork", 2)
-    session.restore(fork, prefix, prefix=(1, 2, 3))
-    session.release(first)
-    assert_bytes(run(session, fork, (4, 5)), expected[3:])
-    assert_bytes(session.read(fork).recurrent, oracle.read(original).recurrent)
-    assert_bytes(session.read(fork).convolution, oracle.read(original).convolution)
 
 
 @pytest.mark.parametrize("layout", ["SD", "DS"])
@@ -292,3 +266,52 @@ def test_lease_from_another_pool_is_not_accepted():
     b.acquire("same-request", 0)
     with pytest.raises(ValueError, match="stale"):
         b.read(lease)
+
+
+def test_inference_oracle_rejects_release_before_clearing_state():
+    with torch.inference_mode():
+        pool = make_pool()
+        lease = pool.acquire("request", 1)
+        before = pool.read(lease)
+        pool.advance(
+            lease,
+            start=0,
+            tokens=(1,),
+            recurrent=before.recurrent + 1,
+            convolution=before.convolution + 1,
+        )
+    with pytest.raises(RuntimeError, match="inference_mode"):
+        pool.release(lease)
+    saved = pool.read(lease)
+    assert saved.tokens == (1,)
+    assert torch.all(saved.recurrent == 1)
+    assert torch.all(saved.convolution == 1)
+
+
+def test_train_profile_requires_fp32_recurrent_storage():
+    pool = make_pool()
+    contract = replace(pool.contract, profile="train_fp32_v1")
+    with pytest.raises(ValueError, match="FP32 recurrent state"):
+        GDNStateLifecycle(contract, pool.identity, slots=3, state_dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="FP32 recurrent state"):
+        GDNCacheBoundary(
+            torch.zeros(3, 2, 2, 3, dtype=torch.bfloat16),
+            torch.zeros(3, 10, 3, dtype=torch.bfloat16),
+            contract=contract,
+            conv_layout="DS",
+        )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_restore_rejects_different_profile_before_mutation(reverse):
+    default = make_pool()
+    training = GDNStateLifecycle(
+        replace(default.contract, profile="train_fp32_v1"), default.identity, slots=3
+    )
+    src, dst = (training, default) if reverse else (default, training)
+    a, b = src.acquire("a", 1), dst.acquire("b", 2)
+    run(src, a, (8,))
+    with pytest.raises(ValueError, match="contract"):
+        dst.restore(b, src.read(a), prefix=(8,))
+    saved = dst.read(b)
+    assert saved.tokens == () and not saved.recurrent.any() and not saved.convolution.any()

@@ -34,15 +34,21 @@ class GDNStateLifecycle:
             raise ValueError("slots and conv_width must be positive integers")
         if state_dtype not in (torch.float32, torch.bfloat16):
             raise ValueError("recurrent state must be FP32 or BF16")
+        contract.check_state_dtype(state_dtype)
         if conv_dtype not in (torch.float32, torch.bfloat16, torch.float16):
             raise ValueError("unsupported convolution state dtype")
         self.contract, self.identity = contract, identity
         channels = 2 * contract.num_k_heads * contract.key_dim
         channels += contract.num_v_heads * contract.value_dim
         self._recurrent = torch.zeros(
-            slots, contract.num_v_heads, contract.value_dim, contract.key_dim, dtype=state_dtype
+            slots,
+            contract.num_v_heads,
+            contract.value_dim,
+            contract.key_dim,
+            device="cpu",
+            dtype=state_dtype,
         )
-        self._conv = torch.zeros(slots, channels, conv_width - 1, dtype=conv_dtype)
+        self._conv = torch.zeros(slots, channels, conv_width - 1, device="cpu", dtype=conv_dtype)
         self._owners: dict[int, RequestSlot] = {}
         self._generations = [0] * slots
         self._tokens: dict[int, tuple[int, ...]] = {}
@@ -62,12 +68,18 @@ class GDNStateLifecycle:
             ("recurrent", recurrent, self._recurrent),
             ("convolution", convolution, self._conv),
         ):
+            if value.layout != torch.strided:
+                raise ValueError(f"{name} state must use strided storage")
             if (
                 value.shape != bank.shape[1:]
                 or value.dtype != bank.dtype
                 or value.device != bank.device
             ):
                 raise ValueError(f"{name} state must match logical shape, dtype and CPU device")
+
+    def _check_writable(self) -> None:
+        if self._recurrent.is_inference() and not torch.is_inference_mode_enabled():
+            raise RuntimeError("mutating inference banks requires torch.inference_mode()")
 
     def acquire(self, request_id: str, slot: int) -> RequestSlot:
         """Start a fresh request at a caller-selected free slot, including slot zero."""
@@ -77,6 +89,7 @@ class GDNStateLifecycle:
             raise ValueError("slot is out of range")
         if slot in self._owners or any(x.request_id == request_id for x in self._owners.values()):
             raise ValueError("slot or request already active")
+        self._check_writable()
         self._generations[slot] += 1
         lease = RequestSlot(request_id, slot, self._generations[slot])
         self._recurrent[slot].zero_()
@@ -114,6 +127,7 @@ class GDNStateLifecycle:
         if type(start) is not int or start != len(self._tokens[slot]) or not tokens:
             raise ValueError("advance requires nonempty tokens at the current prefix length")
         self._check_states(recurrent, convolution)
+        self._check_writable()
         with torch.no_grad():
             self._recurrent[slot].copy_(recurrent)
             self._conv[slot].copy_(convolution)
@@ -132,6 +146,7 @@ class GDNStateLifecycle:
         if snapshot.tokens != prefix:
             raise ValueError("cached prefix tokens do not match")
         self._check_states(snapshot.recurrent, snapshot.convolution)
+        self._check_writable()
         with torch.no_grad():
             self._recurrent[slot].copy_(snapshot.recurrent)
             self._conv[slot].copy_(snapshot.convolution)
@@ -139,6 +154,7 @@ class GDNStateLifecycle:
 
     def release(self, lease: RequestSlot) -> None:
         slot = self._check(lease)
+        self._check_writable()
         self._recurrent[slot].zero_()
         self._conv[slot].zero_()
         del self._owners[slot]
