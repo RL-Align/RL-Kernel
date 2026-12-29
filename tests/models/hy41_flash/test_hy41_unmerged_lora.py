@@ -131,6 +131,53 @@ def test_adapter_manifest_schema_and_fail_closed_cpu():
     with pytest.raises(UnmergedLoraError, match="transposed"):
         Hy41LoraAdapter(3072, 1024, rank=16, alpha=32.0, lora_a=a_t, lora_b=b_ok)
 
+    # Multi-shard manifest verification by (target, shard) catches earlier-shard tampering
+    # and rejects ambiguous flat target-only verification.
+    t_name = "model.layers.0.self_attn.q_a_proj"
+    ad_s0 = Hy41LoraAdapter(3072, 512, rank=16, alpha=32.0, seed=201, zero_b=False)
+    ad_s1 = Hy41LoraAdapter(3072, 512, rank=16, alpha=32.0, seed=202, zero_b=False)
+    ms_manifest = AdapterManifest(
+        frozen_base_digest=base_digest,
+        version=1,
+        entries=(
+            ad_s0.to_manifest_entry(
+                target=t_name, layer=0, frozen_base_digest=base_digest, shard="tp0/2", version=1
+            ),
+            ad_s1.to_manifest_entry(
+                target=t_name, layer=0, frozen_base_digest=base_digest, shard="tp1/2", version=1
+            ),
+        ),
+    )
+    ms_manifest.verify_adapters({(t_name, "tp0/2"): ad_s0, (t_name, "tp1/2"): ad_s1})
+    with pytest.raises(UnmergedLoraError, match="multiple shards"):
+        ms_manifest.verify_adapters({t_name: ad_s1})
+    with pytest.raises(UnmergedLoraError, match="missing target adapters"):
+        ms_manifest.verify_adapters({(t_name, "tp1/2"): ad_s1})
+    with torch.no_grad():
+        ad_s0.lora_b[0, 0] += 1.0
+    with pytest.raises(UnmergedLoraError, match="checksum mismatch"):
+        ms_manifest.verify_adapters({(t_name, "tp0/2"): ad_s0, (t_name, "tp1/2"): ad_s1})
+
+
+def test_hy41_unmerged_lora_sm90_helpers_do_not_touch_c_ext_cpu(monkeypatch):
+    """_det_base_fwd / _det_base_dinput must not eagerly dereference _C under cublaslt_nosplitk."""
+    from rl_engine.models.hy41_flash import lora as lora_mod
+
+    monkeypatch.setattr(lora_mod, "_C", None)
+    monkeypatch.setattr(
+        lora_mod, "det_gemm_linear", lambda x, w: (x.float() @ w.float().t()).bfloat16()
+    )
+    monkeypatch.setattr(
+        lora_mod,
+        "det_gemm_linear_input_gradient",
+        lambda dy, w: (dy.float() @ w.float()).bfloat16(),
+    )
+    x = torch.randn(4, 16, dtype=torch.bfloat16)
+    w = torch.randn(8, 16, dtype=torch.bfloat16)
+    y = lora_mod._det_base_fwd(x, w, use_sm90=True)
+    dx = lora_mod._det_base_dinput(y, w, use_sm90=True)
+    assert y.shape == (4, 8) and dx.shape == (4, 16)
+
 
 @_requires_cuda_triton()
 @pytest.mark.parametrize(
@@ -232,8 +279,37 @@ def test_hy41_unmerged_lora_packed_slices_and_residual_single_round():
     _assert_bytes(y_packed, torch.cat([y_split0, y_split1], dim=-1))
 
     # Partial adapted packed projection (slice 0 adapted, slice 1 unadapted):
-    y_partial = hy41_unmerged_lora_packed_slices(x, w_packed, widths, (ad0, None))
+    # verify BOTH forward AND backward x.grad preserve the unadapted slice's contribution!
+    x_part = x.detach().clone().requires_grad_(True)
+    y_partial = hy41_unmerged_lora_packed_slices(x_part, w_packed, widths, (ad0, None))
     _assert_bytes(y_partial[:, : widths[0]], y_split0)
+    g_part = torch.randn_like(y_partial) * 0.5
+    (y_partial * g_part).sum().backward()
+    assert x_part.grad is not None
+    x_part_ref = x.detach().double().requires_grad_(True)
+    y_p0_ref = hy41_unmerged_lora_reference_fp64(
+        x_part_ref,
+        ad0.lora_a.detach(),
+        ad0.lora_b.detach(),
+        alpha=ad0.alpha,
+        base_weight=w_packed[: widths[0]].detach(),
+    )
+    y_p1_ref = torch.nn.functional.linear(x_part_ref, w_packed[widths[0] :].detach().double())
+    y_part_ref = torch.cat([y_p0_ref, y_p1_ref], dim=-1)
+    (y_part_ref * g_part.double()).sum().backward()
+    torch.testing.assert_close(x_part.grad.double(), x_part_ref.grad, atol=6e-2, rtol=3e-2)
+    # Negative control: dropping slice 1's x.grad contribution must fail decisively.
+    x_only0 = x.detach().double().requires_grad_(True)
+    y_only0 = hy41_unmerged_lora_reference_fp64(
+        x_only0,
+        ad0.lora_a.detach(),
+        ad0.lora_b.detach(),
+        alpha=ad0.alpha,
+        base_weight=w_packed[: widths[0]].detach(),
+    )
+    (y_only0 * g_part[:, : widths[0]].double()).sum().backward()
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(x_part.grad.double(), x_only0.grad, atol=6e-2, rtol=3e-2)
 
     # 2. Latent up-projection with shared-expert residual folded into single BF16 round:
     x_lat = torch.randn(t_size, 1536, device="cuda", dtype=torch.bfloat16)
@@ -261,6 +337,59 @@ def test_hy41_unmerged_lora_packed_slices_and_residual_single_round():
         out_dtype=torch.float32,
     )
     _assert_bytes(y_bf, y_f32.to(torch.bfloat16))
+
+    # Zero-B + residual single-round verification against FP64 (no double BF16 base rounding!).
+    ad_zero_up = Hy41LoraAdapter(1536, 3072, 16, 32.0, device="cuda", seed=24, zero_b=True)
+    y_zero_res = hy41_unmerged_lora_linear(
+        x_lat,
+        ad_zero_up.lora_a,
+        ad_zero_up.lora_b,
+        alpha=ad_zero_up.alpha,
+        base_weight=w_up,
+        residual=shared_out,
+        out_dtype=torch.bfloat16,
+    )
+    y_zero_res_ref = (
+        torch.nn.functional.linear(x_lat.double(), w_up.double()) + shared_out.double()
+    ).to(torch.bfloat16)
+    exact_match_rate = float((_bits(y_zero_res) == _bits(y_zero_res_ref)).float().mean().item())
+    assert exact_match_rate > 0.995, f"expected single-round parity >99.5%, got {exact_match_rate}"
+
+    # 3. Precomputed FP32 base_out + residual forward & backward (d_base_out, d_res, dX, dA, dB).
+    base_f32 = torch.nn.functional.linear(x_lat.float(), w_up.float()).detach().requires_grad_(True)
+    res_req = shared_out.detach().clone().requires_grad_(True)
+    x_bo = x_lat.detach().clone().requires_grad_(True)
+    a_bo = ad_up.lora_a.detach().clone().requires_grad_(True)
+    b_bo = ad_up.lora_b.detach().clone().requires_grad_(True)
+    y_bo = hy41_unmerged_lora_linear(
+        x_bo,
+        a_bo,
+        b_bo,
+        alpha=ad_up.alpha,
+        base_out=base_f32,
+        residual=res_req,
+        out_dtype=torch.bfloat16,
+    )
+    g_bo = torch.randn_like(y_bo) * 0.5
+    (y_bo * g_bo).sum().backward()
+    assert base_f32.grad.dtype == torch.float32
+    assert res_req.grad.dtype == shared_out.dtype
+
+    base_ref = base_f32.detach().double().requires_grad_(True)
+    res_ref = shared_out.detach().double().requires_grad_(True)
+    x_bor = x_lat.detach().double().requires_grad_(True)
+    a_bor = ad_up.lora_a.detach().double().requires_grad_(True)
+    b_bor = ad_up.lora_b.detach().double().requires_grad_(True)
+    y_bor = hy41_unmerged_lora_reference_fp64(
+        x_bor, a_bor, b_bor, alpha=ad_up.alpha, base_out=base_ref, residual=res_ref
+    )
+    (y_bor * g_bo.double()).sum().backward()
+    torch.testing.assert_close(y_bo.double(), y_bor, atol=4e-2, rtol=2e-2)
+    torch.testing.assert_close(base_f32.grad.double(), base_ref.grad, atol=2e-2, rtol=1e-2)
+    torch.testing.assert_close(res_req.grad.double(), res_ref.grad, atol=2e-2, rtol=1e-2)
+    torch.testing.assert_close(x_bo.grad.double(), x_bor.grad, atol=6e-2, rtol=3e-2)
+    torch.testing.assert_close(a_bo.grad.double(), a_bor.grad, atol=6e-2, rtol=3e-2)
+    torch.testing.assert_close(b_bo.grad.double(), b_bor.grad, atol=6e-2, rtol=3e-2)
 
 
 @_requires_cuda_triton()

@@ -279,34 +279,82 @@ class AdapterManifest:
         ).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 
-    def verify_adapters(self, adapters: Mapping[str, Hy41LoraAdapter]) -> None:
-        """Verify live adapter tensors against every entry's shape, rank, alpha, and checksum."""
-        by_target = {e.target: e for e in self.entries}
-        missing = sorted(set(by_target) - set(adapters))
-        extra = sorted(set(adapters) - set(by_target))
+    def verify_adapters(
+        self,
+        adapters: Mapping[tuple[str, str], Hy41LoraAdapter] | Mapping[str, Hy41LoraAdapter],
+    ) -> None:
+        """Verify live adapter tensors against every ``(target, shard)`` manifest entry.
+
+        Accepts either canonical ``{(target, shard): adapter}`` mappings (required for
+        multi-shard manifests) or flat ``{target: adapter}`` mappings when every target
+        in the manifest has exactly one shard.
+        """
+        by_key: dict[tuple[str, str], AdapterEntry] = {(e.target, e.shard): e for e in self.entries}
+        if not adapters:
+            raise UnmergedLoraError(f"missing target adapters: {sorted(by_key)}")
+
+        has_tuple_keys = any(isinstance(k, tuple) for k in adapters)
+        has_str_keys = any(isinstance(k, str) for k in adapters)
+        if has_tuple_keys and has_str_keys:
+            raise UnmergedLoraError(
+                "adapters keys must be uniformly (target, shard) tuples or target strings"
+            )
+        if has_tuple_keys:
+            keyed: dict[tuple[str, str], Hy41LoraAdapter] = {}
+            for k, ad in adapters.items():
+                if (
+                    not isinstance(k, tuple)
+                    or len(k) != 2
+                    or not isinstance(k[0], str)
+                    or not isinstance(k[1], str)
+                ):
+                    raise UnmergedLoraError(f"invalid adapter key {k!r}; expected (target, shard)")
+                keyed[k] = ad
+        elif has_str_keys:
+            shards_by_target: dict[str, list[str]] = {}
+            for target, shard in by_key:
+                shards_by_target.setdefault(target, []).append(shard)
+            ambiguous = sorted(t for t, shards in shards_by_target.items() if len(shards) > 1)
+            if ambiguous:
+                raise UnmergedLoraError(
+                    f"manifest contains multiple shards for target(s) {ambiguous}; "
+                    "pass adapters keyed by (target, shard)"
+                )
+            flat_to_key = {
+                target: (target, shards[0]) for target, shards in shards_by_target.items()
+            }
+            keyed = {}
+            for k, ad in adapters.items():
+                assert isinstance(k, str)
+                keyed[flat_to_key.get(k, (k, ""))] = ad
+        else:
+            raise UnmergedLoraError(
+                "adapters keys must be (target, shard) tuples or target strings"
+            )
+
+        missing = sorted(set(by_key) - set(keyed))
+        extra = sorted(set(keyed) - set(by_key))
         if missing:
             raise UnmergedLoraError(f"missing target adapters: {missing}")
         if extra:
             raise UnmergedLoraError(f"undeclared target adapters: {extra}")
-        for target, entry in by_target.items():
-            ad = adapters[target]
+        for key, entry in by_key.items():
+            ad = keyed[key]
             if (ad.out_features, ad.in_features) != entry.shape:
                 raise UnmergedLoraError(
-                    f"target {target!r} shape {(ad.out_features, ad.in_features)} != "
+                    f"adapter {key!r} shape {(ad.out_features, ad.in_features)} != "
                     f"manifest {entry.shape}"
                 )
             if ad.rank != entry.rank:
-                raise UnmergedLoraError(
-                    f"target {target!r} rank {ad.rank} != manifest {entry.rank}"
-                )
+                raise UnmergedLoraError(f"adapter {key!r} rank {ad.rank} != manifest {entry.rank}")
             if not math.isclose(ad.alpha, entry.alpha, rel_tol=0.0, abs_tol=1e-12):
                 raise UnmergedLoraError(
-                    f"target {target!r} alpha {ad.alpha} != manifest {entry.alpha}"
+                    f"adapter {key!r} alpha {ad.alpha} != manifest {entry.alpha}"
                 )
             got_sum = adapter_pair_checksum(ad.lora_a, ad.lora_b)
             if got_sum != entry.checksum:
                 raise UnmergedLoraError(
-                    f"target {target!r} checksum mismatch: {got_sum} != {entry.checksum}"
+                    f"adapter {key!r} checksum mismatch: {got_sum} != {entry.checksum}"
                 )
 
 
@@ -444,14 +492,51 @@ def _sm90_det_gemm_ready(device: torch.device | None = None) -> bool:
 
 def _det_base_fwd(x_2d: Tensor, w: Tensor, use_sm90: bool) -> Tensor:
     if use_sm90:
-        return det_gemm_linear(x_2d, w, native_op=_C.det_gemm_fwd_rhs_transposed)
+        return det_gemm_linear(x_2d, w)
     return _triton_tree_gemm(x_2d, w.t().contiguous())
 
 
 def _det_base_dinput(dy_bf16: Tensor, w: Tensor, use_sm90: bool) -> Tensor:
     if use_sm90:
-        return det_gemm_linear_input_gradient(dy_bf16, w, native_op=_C.det_gemm_fwd)
+        return det_gemm_linear_input_gradient(dy_bf16, w)
     return _triton_tree_gemm(dy_bf16, w)
+
+
+class _Hy41FrozenBaseLinearFn(torch.autograd.Function):
+    """Autograd wrapper for frozen unadapted slices so ``x.grad`` is preserved."""
+
+    @staticmethod
+    def forward(
+        ctx, x_2d: Tensor, weight: Tensor, use_sm90: bool, out_dtype: torch.dtype
+    ) -> Tensor:
+        with torch.amp.autocast(device_type="cuda", enabled=False):
+            xc = x_2d.detach().contiguous()
+            wc = weight.detach().contiguous()
+            if out_dtype == torch.float32:
+                out = lora_ieee_matmul(xc, wc, b_t=True, out_dtype=torch.float32)
+            else:
+                out = _det_base_fwd(xc, wc, use_sm90).to(out_dtype)
+        ctx.save_for_backward(wc)
+        ctx.use_sm90 = bool(use_sm90)
+        ctx.in_dtype = x_2d.dtype
+        ctx.set_materialize_grads(False)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor | None):
+        if grad_out is None or not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        (wc,) = ctx.saved_tensors
+        if grad_out.shape[0] == 0:
+            return (
+                torch.empty((0, wc.shape[1]), device=wc.device, dtype=ctx.in_dtype),
+                None,
+                None,
+                None,
+            )
+        with torch.amp.autocast(device_type="cuda", enabled=False):
+            dx = _det_base_dinput(grad_out.to(torch.bfloat16).contiguous(), wc, ctx.use_sm90)
+        return dx.to(ctx.in_dtype), None, None, None
 
 
 class _Hy41UnmergedLoraLinearFn(torch.autograd.Function):
@@ -477,7 +562,12 @@ class _Hy41UnmergedLoraLinearFn(torch.autograd.Function):
                 y_base = base_out_2d.detach().contiguous()
             else:
                 assert wc is not None
-                y_base = _det_base_fwd(xc, wc, use_sm90)
+                if residual_2d is not None or out_dtype == torch.float32:
+                    # Keep y_base in FP32 so lora_epilogue_add performs a single BF16
+                    # cast for base + LoRA + residual (RFC #1408 17a single-round contract).
+                    y_base = lora_ieee_matmul(xc, wc, b_t=True, out_dtype=torch.float32)
+                else:
+                    y_base = _det_base_fwd(xc, wc, use_sm90)
             h_bf16 = lora_ieee_matmul(xc, ac, b_t=True, out_dtype=torch.bfloat16)
             delta_f32 = lora_ieee_matmul(h_bf16, bc, b_t=True, out_dtype=torch.float32)
             rc = None if residual_2d is None else residual_2d.detach().contiguous()
@@ -709,8 +799,8 @@ def hy41_unmerged_lora_packed_slices(
         w_slice = packed_base_weight[offset : offset + width].contiguous()
         offset += width
         if adapter is None:
-            y_slice = _det_base_fwd(x_2d, w_slice, use_sm90)
-            outputs.append(y_slice.to(out_dtype).reshape(*lead_shape, width))
+            y_slice = _Hy41FrozenBaseLinearFn.apply(x_2d, w_slice, use_sm90, out_dtype)
+            outputs.append(y_slice.reshape(*lead_shape, width))
         else:
             if adapter.out_features != width or adapter.in_features != in_features:
                 raise UnmergedLoraError(
