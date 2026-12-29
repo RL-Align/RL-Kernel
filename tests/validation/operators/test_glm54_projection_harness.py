@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Harness tests for the GLM-5.4 projection qualification CLI.
+"""Harness tests for GLM-5.4 projection qualification.
 
-These tests load no real kernel.  A CPU/fake runtime exercises the pure plan
-builder, JSON evidence schema, failure propagation, comparator negative
-controls, M ladders, split variants, LM real/padded checks, and ``--quick``
-marking.
+These tests load no real kernel.  A CPU/fake runtime exercises the library
+harness in ``rl_engine.validation.operators.glm54_projection_qualification``:
+the pure plan builder, JSON evidence schema, failure propagation, comparator
+negative controls, M ladders, split variants, LM real/padded checks, and
+``--quick`` marking, plus the thin CLI wrapper.
 """
 
 from __future__ import annotations
@@ -19,7 +20,8 @@ from rl_engine.contracts.numerical import BackendProvenance, load_contract
 from rl_engine.reference.embedding.lm_head import NativeLMHeadOp
 from rl_engine.reference.gemm.det_gemm import DetGemmTreeReferenceOp, ElementSplitTreeReferenceOp
 from rl_engine.validation.operators import glm54_projection as glm
-from tools.validation.operators import check_glm54_projection_gemm as harness
+from rl_engine.validation.operators import glm54_projection_qualification as harness
+from tools.validation.operators import check_glm54_projection_gemm as cli
 
 _DET = DetGemmTreeReferenceOp()
 _ELEM = ElementSplitTreeReferenceOp()
@@ -1913,7 +1915,7 @@ def test_run_qualification_fake_cpu_report_schema_and_quick(tmp_path, monkeypatc
     monkeypatch.setattr(
         harness, "build_qualification_plan", lambda seed=123, quick=False: _tiny_plan(quick=quick)
     )
-    args = harness.parse_args(
+    args = cli.parse_args(
         [
             "--device",
             "cuda",
@@ -1981,12 +1983,11 @@ def test_run_qualification_fake_cpu_report_schema_and_quick(tmp_path, monkeypatc
     assert "extension_build_commit" in loaded["environment"]
     assert loaded["environment"]["extension_build_commit"] is None
     assert any(row.get("path_hint") == glm.PATH_T_LMHEAD_FP32 for row in loaded["not_applicable"])
-    assert all(
-        row["N"] > 0 and row["passed"] for row in loaded["invariance"]
-    ), "invariance rows must be non-empty and pass"
+    invariance_ok = all(row["N"] > 0 and row["passed"] for row in loaded["invariance"])
+    assert invariance_ok, "invariance rows must be non-empty and pass"
     assert len(loaded["backend_provenance"]) == 2
 
-    quick_args = harness.parse_args(
+    quick_args = cli.parse_args(
         [
             "--device",
             "cuda",
@@ -2056,7 +2057,7 @@ def test_run_qualification_failure_propagates_to_exit_code_and_json(tmp_path, mo
     )
     monkeypatch.setattr(harness, "build_qualification_plan", lambda seed=123, quick=False: plan)
     output_path = tmp_path / "failed.json"
-    args = harness.parse_args(
+    args = cli.parse_args(
         [
             "--device",
             "cuda",
@@ -2090,7 +2091,7 @@ def test_runtime_setup_failure_writes_json_and_fails_closed(tmp_path, monkeypatc
 
     monkeypatch.setattr(harness, "_make_cuda_runtime", exploding_runtime)
     output_path = tmp_path / "runtime_failure.json"
-    args = harness.parse_args(
+    args = cli.parse_args(
         [
             "--device",
             "cuda",
@@ -2137,7 +2138,7 @@ def test_preflight_failure_writes_json_before_exit_on_cpu(tmp_path, monkeypatch)
     )
     monkeypatch.setattr(harness.glm, "det_gemm_backend_record", lambda: dict(backend_record))
     monkeypatch.delenv("RL_KERNEL_DET_GEMM_BACKEND", raising=False)
-    exit_code = harness.main(
+    exit_code = cli.main(
         [
             "--device",
             "cuda",
@@ -2158,3 +2159,68 @@ def test_preflight_failure_writes_json_before_exit_on_cpu(tmp_path, monkeypatch)
     assert loaded["accuracy"] == []
     assert loaded["invariance"] == []
     assert loaded["lm_head"] == []
+
+
+def test_cli_wrapper_is_thin_and_reexports_library_api():
+    from rl_engine.validation.operators import glm54_projection_qualification as qualification
+
+    assert cli.run_qualification is qualification.run_qualification
+    assert cli.build_qualification_plan is qualification.build_qualification_plan
+    assert cli.Glm54Runtime is qualification.Glm54Runtime
+    assert cli.SCHEMA_VERSION == qualification.SCHEMA_VERSION
+    # Legacy access to non-exported helpers still resolves through the wrapper.
+    assert cli._write_report is qualification._write_report
+    args = cli.parse_args(
+        [
+            "--device",
+            "cuda",
+            "--candidate",
+            "triton",
+            "--output",
+            "evidence.json",
+            "--seed",
+            "7",
+            "--quick",
+        ]
+    )
+    assert vars(args) == {
+        "device": "cuda",
+        "candidate": "triton",
+        "output": "evidence.json",
+        "seed": 7,
+        "quick": True,
+    }
+
+
+def test_cli_main_delegates_to_library_run_qualification(monkeypatch):
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        return {"overall_passed": False}, 3
+
+    monkeypatch.setattr(cli, "run_qualification", fake_run)
+    exit_code = cli.main(
+        [
+            "--device",
+            "cuda",
+            "--candidate",
+            "cuda",
+            "--output",
+            "out.json",
+            "--seed",
+            "9",
+            "--quick",
+        ]
+    )
+    assert exit_code == 3
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert kwargs == {}
+    assert (args.device, args.candidate, args.output, args.seed, args.quick) == (
+        "cuda",
+        "cuda",
+        "out.json",
+        9,
+        True,
+    )

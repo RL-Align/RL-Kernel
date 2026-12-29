@@ -154,8 +154,10 @@ untied, `bias=None`). Row 13 qualifies the LM path through
 
 - Shared constants, inputs (real/padded same-source generators, zero padding
   rows/columns), path helpers, and gold selection live in
-  `rl_engine/validation/operators/glm54_projection.py`; the harness is
-  `tools/validation/operators/check_glm54_projection_gemm.py`. The CLI `dX`
+  `rl_engine/validation/operators/glm54_projection.py`; the reusable harness is
+  `rl_engine/validation/operators/glm54_projection_qualification.py`, and
+  `tools/validation/operators/check_glm54_projection_gemm.py` is its thin CLI
+  wrapper. The CLI `dX`
   rows call the underlying GEMM kernels directly rather than the operator
   backward wrappers, whose autograd paths are covered only by the GPU smoke
   tests (`test_glm54_lm_head_ops_real_and_padded_smoke` and

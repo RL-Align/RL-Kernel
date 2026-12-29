@@ -149,9 +149,10 @@ projection qualifies its forward output and input gradient `dX`.
   `ElementSplitTreeReferenceOp` (in `rl_engine/reference/gemm/det_gemm.py`)
   supplies the element-midpoint K-tree gold for the Triton tree and CUDA naive
   paths; `DetGemmTreeReferenceOp` remains the leaf-space 32-wide SM90 gold.
-- The qualification harness is
-  `tools/validation/operators/check_glm54_projection_gemm.py`. On a 1× H20
-  96GB SM90 host run:
+- The reusable qualification harness lives in
+  `rl_engine/validation/operators/glm54_projection_qualification.py`; the CLI
+  entry point `tools/validation/operators/check_glm54_projection_gemm.py` is a
+  thin wrapper around it. On a 1× H20 96GB SM90 host run:
 
   ```bash
   RL_KERNEL_DET_GEMM_BACKEND=sm90 python \
