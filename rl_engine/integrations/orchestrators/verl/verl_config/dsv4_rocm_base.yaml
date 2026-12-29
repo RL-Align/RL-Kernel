@@ -43,6 +43,9 @@ actor_rollout_ref:
       vllm:
         worker_cls: rl_engine.integrations.engines.rollout.vllm.plugin_worker.DSV4ROCmWorker
         worker_extension_cls: rl_engine.integrations.engines.rollout.vllm.plugin_worker.DSV4ROCmWorkerExtension
+        # The Actor scores FP8 indexer keys; vLLM's default is MXFP4 on gfx950.
+        attention_config:
+          indexer_kv_dtype: fp8
     checkpoint_engine:
       backend: naive
       update_weights_bucket_megabytes: 512
