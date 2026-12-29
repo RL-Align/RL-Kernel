@@ -130,6 +130,14 @@ def test_requested_state(profile, name, value):
     assert str(error.value).startswith(f"token_linear.{name}: {value!r} requested, ")
 
 
+@pytest.mark.parametrize("kernel", [None, ""])
+def test_unfinished_profile(profile, kernel):
+    """An operator without an approved kernel is rejected, also if the run reports the same."""
+    profile = replace(profile, kernels=profile.kernels | {"swiglu": kernel})
+    with pytest.raises(ValueError, match="^swiglu.kernel: the profile approves none$"):
+        check_run(profile, make_readbacks(profile), text_stream_cached=True)
+
+
 def test_missing_readback(profile):
     """Every operator is needed, unless the caller names the operators."""
     operators = KLEIN_OPERATORS.keys() - {"swiglu"}

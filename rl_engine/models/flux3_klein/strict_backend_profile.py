@@ -92,6 +92,7 @@ def check_run(
 ) -> None:
     """Reject a state that is not approved or not what was requested, and a missing readback.
 
+    One readback of each operator is enough, so a call that the provider leaves out goes unnoticed.
     ``text_stream_cached`` is the state in the record of the run. A run of a part of the model, or
     without an SDE step, names its ``operators``.
     """
@@ -99,6 +100,8 @@ def check_run(
     for readback in readbacks:
         operator = readback.operator
         dtype, shapes = KLEIN_OPERATORS[operator]
+        if not profile.kernels[operator]:
+            raise ValueError(f"{operator}.kernel: the profile approves none")
         for name, values in (
             ("kernel", {profile.kernels[operator]}),
             ("dtype", {dtype}),
