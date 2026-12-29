@@ -6,6 +6,7 @@
 
 #include "../utils/tma_utils.cuh"
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <algorithm>
 #include <cctype>
@@ -37,7 +38,9 @@ constexpr int STAGES = 2;     // double-buffering
 //   * vocab split count ......... N_SPLIT_CONTRACT (64), a function of V only
 //   * in-tile sum ............... adjacent-pairwise balanced binary tree over
 //                                 BN registers (one add per level)
-//   * cross-tile / cross-split .. ascending-index sequential scalar chains
+//   * cross-tile / cross-split .. ascending-index sequential scalar chains;
+//                                 S = fma(S, e_old, s * e_new) per tile and
+//                                 S = fma(s_j, e_j, S) per split (explicit intrinsics)
 //   * row max ................... successive fmaxf (order-free)
 //   * transcendentals ........... expf / logf (IEEE), never __expf
 //   * padding lanes ............. -inf to max, exp() -> exact 0 to sum
@@ -307,7 +310,10 @@ __global__ void fused_linear_logp_sm90_kernel(const __grid_constant__ CUtensorMa
             const float old_max = sMax[r];
             const float new_max = fmaxf(old_max, tmax);
             if (new_max != -CUDART_INF_F) {  // avoid (-inf) - (-inf) = NaN
-                sSum[r] = sSum[r] * expf(old_max - new_max) + tsum * expf(tmax - new_max);
+                // Pinned contraction: what nvcc (-fmad=true) emitted for the plain
+                // `a * b + c * d` (measured on H200), spelled out so it cannot move.
+                sSum[r] = __fmaf_rn(sSum[r], expf(old_max - new_max),
+                                    __fmul_rn(tsum, expf(tmax - new_max)));
                 sMax[r] = new_max;
             }
         }
@@ -504,7 +510,7 @@ __global__ void fused_linear_logp_sm90_combine_kernel(const float *__restrict__ 
     float zt = 0.0f;
     for (int s = 0; s < n_split; ++s) {  // ascending-index sequential chain
         const int idx = s * N + r;
-        S += part_sum[idx] * expf(part_max[idx] - M);
+        S = __fmaf_rn(part_sum[idx], expf(part_max[idx] - M), S);  // pinned contraction
         zt += part_zt[idx];
     }
     const float lse = M + logf(S);
@@ -2037,16 +2043,25 @@ torch::Tensor linear_logp_logits_bf16_to_dlogits(torch::Tensor logits,
                                                   vocab_start_index);
 }
 
-std::vector<torch::Tensor> fused_linear_logp_sm90_forward_impl(
+// Per-split partial online-softmax state of one weight shard: returns
+// {part_max, part_sum, part_zt} ([n_split, N] f32 each) and, with return_logits,
+// the unscaled FP32 logits [N, V]. ``n_split <= 0`` selects the contract split
+// count min(N_SPLIT_CONTRACT, vtiles). A vocab-parallel caller passes the share
+// of the global splits its shard owns, so every split covers the same columns as
+// in the unsharded launch and the combine sees the same partials in the same order.
+std::vector<torch::Tensor> fused_linear_logp_sm90_partials_impl(
     torch::Tensor hidden, torch::Tensor weight, torch::Tensor target,
-    torch::optional<torch::Tensor> bias, int64_t vocab_start_index, bool return_target_logit,
-    torch::optional<torch::Tensor> temperature, bool return_logits, int64_t real_vocab_size) {
+    torch::optional<torch::Tensor> bias, int64_t vocab_start_index,
+    torch::optional<torch::Tensor> temperature, bool return_logits, int64_t real_vocab_size,
+    int64_t n_split_request) {
     TORCH_CHECK(hidden.is_cuda() && weight.is_cuda(), "hidden and weight must be CUDA tensors");
     TORCH_CHECK(weight.device() == hidden.device(),
                 "lm_head_weight must be on the same device as hidden");
     TORCH_CHECK(hidden.scalar_type() == at::kBFloat16, "hidden must be bfloat16");
     TORCH_CHECK(weight.scalar_type() == at::kBFloat16, "weight must be bfloat16");
     TORCH_CHECK(hidden.is_contiguous() && weight.is_contiguous(), "inputs must be contiguous");
+    // Everything below (allocations, cuTensorMapEncodeTiled, the launch) runs on hidden's device.
+    const c10::cuda::CUDAGuard device_guard(hidden.device());
     const int N = hidden.size(0);
     const int D = hidden.size(1);
     const int V = weight.size(0);
@@ -2076,8 +2091,6 @@ std::vector<torch::Tensor> fused_linear_logp_sm90_forward_impl(
     }
 
     auto opts_f = hidden.options().dtype(torch::kFloat);
-    auto out_value = torch::empty({N}, opts_f);
-    auto lse = torch::empty({N}, opts_f);
     torch::Tensor logits;
     float *logits_ptr = nullptr;
     if (return_logits) {
@@ -2122,31 +2135,90 @@ std::vector<torch::Tensor> fused_linear_logp_sm90_forward_impl(
     // the GPU for large batches is recovered by launching more row blocks (a
     // bit-neutral axis), never by changing n_split.
     int n_split = std::max(1, std::min(N_SPLIT_CONTRACT, total_vtiles));
+    if (n_split_request > 0) {
+        TORCH_CHECK(n_split_request <= total_vtiles, "n_split=", n_split_request,
+                    " exceeds the ", total_vtiles, " vocab tiles of this shard");
+        n_split = static_cast<int>(n_split_request);
+    }
 
     auto part_max = torch::empty({n_split, N}, opts_f);
     auto part_sum = torch::empty({n_split, N}, opts_f);
     auto part_zt = torch::empty({n_split, N}, opts_f);
+    if (N == 0) {
+        if (return_logits)
+            return {part_max, part_sum, part_zt, logits};
+        return {part_max, part_sum, part_zt};
+    }
 
     if (smem > 48 * 1024) {
         cudaFuncSetAttribute(fused_linear_logp_sm90_kernel,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     }
 
+    auto stream = at::cuda::getCurrentCUDAStream();
     dim3 grid(row_blocks, n_split);
-    fused_linear_logp_sm90_kernel<<<grid, WG_THREADS, smem>>>(
+    fused_linear_logp_sm90_kernel<<<grid, WG_THREADS, smem, stream>>>(
         h_tmap, w_tmap, target_i.data_ptr<int>(), bias_ptr, temp_ptr, logits_ptr,
         part_max.data_ptr<float>(), part_sum.data_ptr<float>(), part_zt.data_ptr<float>(), N, D,
         V, n_split, static_cast<int>(vocab_start_index), real_vocab_end);
-
-    const int combine_threads = 256;
-    const int combine_blocks = (N + combine_threads - 1) / combine_threads;
-    fused_linear_logp_sm90_combine_kernel<<<combine_blocks, combine_threads>>>(
-        part_max.data_ptr<float>(), part_sum.data_ptr<float>(), part_zt.data_ptr<float>(),
-        out_value.data_ptr<float>(), lse.data_ptr<float>(), N, n_split, return_target_logit);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     if (return_logits)
-        return {out_value, lse, logits};
+        return {part_max, part_sum, part_zt, logits};
+    return {part_max, part_sum, part_zt};
+}
+
+// Fold [n_split, N] partials in ascending split order (the pinned chain).
+// Returns (value [N] f32, lse [N] f32); value is min(zt - lse, 0), or the raw
+// target logit with return_target_logit.
+std::vector<torch::Tensor> fused_linear_logp_sm90_combine_impl(torch::Tensor part_max,
+                                                               torch::Tensor part_sum,
+                                                               torch::Tensor part_zt,
+                                                               bool return_target_logit) {
+    TORCH_CHECK(part_max.is_cuda() && part_sum.is_cuda() && part_zt.is_cuda(),
+                "partials must be CUDA tensors");
+    TORCH_CHECK(part_max.scalar_type() == at::kFloat && part_sum.scalar_type() == at::kFloat &&
+                    part_zt.scalar_type() == at::kFloat,
+                "partials must be float32");
+    TORCH_CHECK(part_max.dim() == 2 && part_max.sizes() == part_sum.sizes() &&
+                    part_max.sizes() == part_zt.sizes(),
+                "partials must be [n_split, N] with matching shapes");
+    TORCH_CHECK(part_max.device() == part_sum.device() && part_max.device() == part_zt.device(),
+                "partials must be on one device");
+    auto pm = part_max.contiguous();
+    auto ps = part_sum.contiguous();
+    auto pz = part_zt.contiguous();
+    const int n_split = pm.size(0);
+    const int N = pm.size(1);
+    TORCH_CHECK(n_split >= 1, "at least one split is required");
+    auto opts_f = pm.options();
+    auto out_value = torch::empty({N}, opts_f);
+    auto lse = torch::empty({N}, opts_f);
+    if (N == 0)
+        return {out_value, lse};
+    const c10::cuda::CUDAGuard device_guard(pm.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int combine_threads = 256;
+    const int combine_blocks = (N + combine_threads - 1) / combine_threads;
+    fused_linear_logp_sm90_combine_kernel<<<combine_blocks, combine_threads, 0, stream>>>(
+        pm.data_ptr<float>(), ps.data_ptr<float>(), pz.data_ptr<float>(),
+        out_value.data_ptr<float>(), lse.data_ptr<float>(), N, n_split, return_target_logit);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {out_value, lse};
+}
+
+std::vector<torch::Tensor> fused_linear_logp_sm90_forward_impl(
+    torch::Tensor hidden, torch::Tensor weight, torch::Tensor target,
+    torch::optional<torch::Tensor> bias, int64_t vocab_start_index, bool return_target_logit,
+    torch::optional<torch::Tensor> temperature, bool return_logits, int64_t real_vocab_size) {
+    auto parts = fused_linear_logp_sm90_partials_impl(hidden, weight, target, bias,
+                                                      vocab_start_index, temperature,
+                                                      return_logits, real_vocab_size, 0);
+    auto out = fused_linear_logp_sm90_combine_impl(parts[0], parts[1], parts[2],
+                                                   return_target_logit);
+    if (return_logits)
+        return {out[0], out[1], parts[3]};
+    return out;
 }
 
 // Forward: hidden [N, D] bf16, weight [V, D] bf16, target [N] int32, optional
@@ -2173,6 +2245,26 @@ std::vector<torch::Tensor> fused_linear_logp_sm90_global_target_forward(
     return fused_linear_logp_sm90_forward_impl(
         hidden, weight, target, bias, vocab_start_index, true, temperature, false,
         real_vocab_size);
+}
+
+// Split partials of one vocab shard (no bias): {part_max, part_sum, part_zt}
+// [n_split, N] f32 and, with return_logits, the unscaled FP32 logits [N, V].
+// Target ids are global; only the split holding the target records its logit.
+std::vector<torch::Tensor> fused_linear_logp_sm90_split_partials(
+    torch::Tensor hidden, torch::Tensor weight, torch::Tensor target, int64_t vocab_start_index,
+    int64_t n_split, torch::optional<torch::Tensor> temperature, int64_t real_vocab_size,
+    bool return_logits) {
+    TORCH_CHECK(n_split >= 1, "n_split must be positive, got ", n_split);
+    return fused_linear_logp_sm90_partials_impl(hidden, weight, target, c10::nullopt,
+                                                vocab_start_index, temperature, return_logits,
+                                                real_vocab_size, n_split);
+}
+
+// Ascending-split fold of gathered partials: (logp = min(zt - lse, 0), lse).
+std::vector<torch::Tensor> fused_linear_logp_sm90_combine(torch::Tensor part_max,
+                                                          torch::Tensor part_sum,
+                                                          torch::Tensor part_zt) {
+    return fused_linear_logp_sm90_combine_impl(part_max, part_sum, part_zt, false);
 }
 
 // Backward fast path: compute local dlogits in one CUDA kernel, then use GEMMs

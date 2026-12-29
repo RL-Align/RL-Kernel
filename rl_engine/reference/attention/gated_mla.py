@@ -87,7 +87,7 @@ def gated_mla_output_gate_proj_native(
     contract: GatedMLAProjectionContract = _DEFAULT_CONTRACT,
 ) -> Tensor:
     """Native PyTorch BF16 baseline using the two rounded gate operations."""
-    return _output(x, latent_out, kv_b_proj, g_proj, o_proj, contract)
+    return _output(x, latent_out.bfloat16(), kv_b_proj, g_proj, o_proj, contract)
 
 
 def gated_mla_qkv_proj_fp32(
