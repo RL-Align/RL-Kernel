@@ -108,6 +108,10 @@ def test_grade():
 
     zero, one = torch.zeros(2), torch.ones(2)
     assert grade(one, zero, one, (0.5, 1)).verdict == "fail"
+    assert grade(zero, zero, zero, (0, 0)).verdict == "pass"
+    # A poor native result must not disqualify an exact FP32 match or excuse an all-zero output.
+    exact = grade(one, -one, one, (0.5, 1))
+    assert exact.verdict == "pass" and exact.closer
     assert grade(zero, -one, one, (0.5, 1)).verdict == "fail"
     assert grade(one * torch.nan, one, one, None).verdict == "fail"
     assert not grade(-zero, zero, zero, None).bit_equal

@@ -166,9 +166,9 @@ def grade(
 ) -> Grade:
     """Compare aligned outputs using a frozen entry or a published pair of limits.
 
-    Both errors against native must pass. A candidate outside either limit also
-    passes if neither error against FP32 exceeds native's. A missing or report-only
-    limit never grants a pass. Bitwise equality is reported separately.
+    Both errors against native must be within their limits. A nonzero candidate
+    outside either limit can still pass if neither FP32 error exceeds native's.
+    A missing or report-only limit never grants a pass. Bitwise equality is reported separately.
     """
     if isinstance(limit, Mapping):
         limit = None if limit["report_only"] else (limit["relative_l2"], limit["max_abs_over_rms"])
@@ -196,8 +196,8 @@ def grade(
         within = to_native[0] <= limit[0] and to_native[1] <= limit[1]
         closer = (
             not within
-            and native_to_fp32[0] < 1
             and all(a <= b for a, b in zip(to_fp32, native_to_fp32, strict=True))
+            and bool(actual.any())
         )
         verdict = "pass" if within or closer else "fail"
     return Grade(
