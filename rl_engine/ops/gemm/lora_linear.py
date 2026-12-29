@@ -21,7 +21,7 @@ def lora_linear(
     *,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> Tensor:
-    """``x @ weight.T + bias + scale * (x @ A.T) @ B.T`` with the rounding points of PEFT.
+    """``x @ weight.T + bias + (x @ A.T @ B.T) * scale`` with the rounding points of PEFT.
 
     The base output rounds to BF16 before LoRA is added. FP32 factors keep LoRA in FP32 up to the
     rounding of the sum. With BF16 factors every product, the scaled output and the sum round to
