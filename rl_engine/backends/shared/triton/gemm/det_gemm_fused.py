@@ -27,6 +27,8 @@ from dataclasses import dataclass
 
 import torch
 
+from rl_engine.backends.shared.triton.autotuning import TunableKernel
+
 try:
     import triton
     import triton.language as tl
@@ -774,11 +776,16 @@ if _TRITON_AVAILABLE:
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         tl.store(workspace_ptr + offsets, root, mask=mask)
 
+    # The warp count may be tuned here: a thread adds all K terms of its output elements itself, in
+    # ascending order, and the tree adds are elementwise, so warps only divide the output tile.
     _GROUP_KERNELS = {
-        (True, 4): _fused_group4_full_kernel,
-        (True, 8): _fused_group8_full_kernel,
-        (False, 4): _fused_group4_masked_kernel,
-        (False, 8): _fused_group8_masked_kernel,
+        key: TunableKernel(kernel, outputs=(2,), core=True, tune_warps=True)
+        for key, kernel in {
+            (True, 4): _fused_group4_full_kernel,
+            (True, 8): _fused_group8_full_kernel,
+            (False, 4): _fused_group4_masked_kernel,
+            (False, 8): _fused_group8_masked_kernel,
+        }.items()
     }
 else:
     _GROUP_KERNELS = {}

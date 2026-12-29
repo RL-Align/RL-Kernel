@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from rl_engine.platforms import autotuner
 from rl_engine.platforms.autotuner import (
     PersistentAutotuner,
     TuneConfig,
@@ -49,6 +50,25 @@ def test_memory_disk_and_key_isolation(tmp_path):
         ("version", 2),
     ]:
         assert tuner.select({**sig, field: value}, CANDIDATES, _timing).source == "tuned"
+
+
+def test_signatures_per_kernel_are_limited(tmp_path, monkeypatch, caplog):
+    """Past the limit, new signatures run the default and touch neither timing nor disk."""
+    monkeypatch.setattr(autotuner, "_MAX_SIGNATURES_PER_KERNEL", 2)
+    tuner = PersistentAutotuner(tmp_path)
+    for rows in (1, 2):
+        assert tuner.select({"kernel": "a", "rows": rows}, CANDIDATES, _timing).source == "tuned"
+    files = sorted(tmp_path.iterdir())
+    for rows in (3, 4):
+        result = tuner.select(
+            {"kernel": "a", "rows": rows}, CANDIDATES, lambda _: pytest.fail("Limit reached")
+        )
+        assert result.config == DEFAULT and result.source == "limit"
+    assert sorted(tmp_path.iterdir()) == files and len(tuner._memory) == 2
+    assert caplog.text.count("holds 2 signatures of a") == 1
+    # Known signatures and other kernels are not affected.
+    assert tuner.select({"kernel": "a", "rows": 1}, CANDIDATES, _timing).source == "memory"
+    assert tuner.select({"kernel": "b", "rows": 3}, CANDIDATES, _timing).source == "tuned"
 
 
 def test_rejection_and_ties_keep_default(tmp_path):
@@ -315,8 +335,13 @@ def test_launch_falls_back_when_profiling_runs_out_of_memory(monkeypatch, tmp_pa
         fn = staticmethod(_stub_kernel_body)
 
         def __getitem__(self, grid):
-            """Return a launcher that records its grid and arguments."""
-            return lambda *args, **kwargs: calls.append((grid, args, kwargs))
+            """Return a launcher that records its grid and arguments and copies x to out."""
+
+            def launch(*args, **kwargs):
+                calls.append((grid, args, kwargs))
+                args[1].copy_(args[0])
+
+            return launch
 
     monkeypatch.setattr(autotuning, "autotune_enabled", lambda: True)
     monkeypatch.setattr(autotuning, "_TUNER", PersistentAutotuner(tmp_path))
@@ -361,13 +386,13 @@ def test_launch_propagates_profiling_errors_that_are_not_out_of_memory(monkeypat
     from rl_engine.backends.shared.triton import autotuning
 
     class Jit:
-        """A kernel whose launches do nothing."""
+        """A kernel whose launches copy x to out."""
 
         fn = staticmethod(_stub_kernel_body)
 
         def __getitem__(self, grid):
-            """Return a launcher that does nothing."""
-            return lambda *args, **kwargs: None
+            """Return a launcher that copies its first argument to its second."""
+            return lambda x, out, **kwargs: out.copy_(x)
 
     def broken(*args, **kwargs):
         """Stand-in for ``torch.cuda.graph`` that fails for a reason other than memory."""

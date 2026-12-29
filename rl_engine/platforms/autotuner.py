@@ -15,6 +15,7 @@ import math
 import os
 import tempfile
 import threading
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,10 @@ from rl_engine.runtime.policy import RLKernelMode, rl_kernel_mode
 
 _LOG = logging.getLogger(__name__)
 _SCHEMA = 1
+# Signatures one process keeps per kernel. Callers bucket sizes by power of two, so a run needs
+# a few tens; the limit bounds profiling time, memory and cache files if a workload does not fit
+# that pattern.
+_MAX_SIGNATURES_PER_KERNEL = 64
 
 
 def autotune_enabled() -> bool:
@@ -44,7 +49,7 @@ class TuneConfig:
 
 @dataclass(frozen=True)
 class TuneSelection:
-    """A selected configuration and where it came from: tuned, disk, memory or capture_default."""
+    """A selected configuration and its source: tuned, disk, memory, capture_default or limit."""
 
     config: TuneConfig
     source: str
@@ -84,6 +89,8 @@ class PersistentAutotuner:
         """Use ``cache_dir``, or resolve the environment/default directory on select."""
         self.cache_dir = cache_dir
         self._memory: dict[str, TuneConfig] = {}
+        self._signatures: Counter = Counter()
+        self._limit_warned: set = set()
         self._lock = threading.RLock()
 
     def select(
@@ -99,7 +106,9 @@ class PersistentAutotuner:
 
         ``evaluate`` returns a timing in milliseconds, or ``None`` to reject a
         candidate. During graph capture this never evaluates or touches disk; it
-        returns a memory hit or the unchanged launch.
+        returns a memory hit or the unchanged launch. New signatures of a kernel
+        (``signature["kernel"]``) also get the unchanged launch once the process
+        holds ``_MAX_SIGNATURES_PER_KERNEL`` of them.
         """
         if not candidates or candidates[0] != TuneConfig():
             raise ValueError("The first candidate must be the unchanged launch")
@@ -111,6 +120,16 @@ class PersistentAutotuner:
         with self._lock:
             if key in self._memory:
                 return TuneSelection(self._memory[key], "memory")
+            kernel = signature.get("kernel")
+            if self._signatures[kernel] == _MAX_SIGNATURES_PER_KERNEL:
+                if kernel not in self._limit_warned:
+                    self._limit_warned.add(kernel)
+                    _LOG.warning(
+                        "Autotune holds %d signatures of %s; new ones run the fixed configuration",
+                        _MAX_SIGNATURES_PER_KERNEL,
+                        kernel,
+                    )
+                return TuneSelection(candidates[0], "limit")
             directory = (
                 self.cache_dir
                 or Path(
@@ -138,6 +157,7 @@ class PersistentAutotuner:
                         self._write(path, key, config)
                     source = "tuned"
                 self._memory[key] = config
+                self._signatures[kernel] += 1
                 return TuneSelection(config, source)
 
     @staticmethod

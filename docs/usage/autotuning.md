@@ -29,7 +29,7 @@ subsequently change. Configure the environment before starting work.
 | RMSNorm | Forward and input-gradient kernels; weight-gradient row fold fixed |
 | ratio/KL | Forward and backward launch parameters |
 | GRPO | Reward normalization; PyTorch loss reductions unchanged |
-| Explicit tuned GEMM | FP32 GEMM and BF16 tree-leaf launch parameters; K-tree fixed |
+| Explicit tuned GEMM | FP32 GEMM, BF16 tree-leaf and fused leaf-group launch parameters; K-tree fixed |
 | Explicit tuned attention | Forward and backward kernels; arithmetic and softmax lanes fixed |
 | Explicit tuned logprob | Forward and backward; vocabulary block and traversal fixed |
 
@@ -38,9 +38,10 @@ Reduction layouts, arithmetic precision, K partitioning and Split-K policy are
 not search dimensions. Reduction candidates vary pipeline stage count only;
 warp layouts are fixed because changing them can reorder a reduction and produce
 differences on later inputs despite matching the initial validation input.
-Elementwise candidates also vary warp counts; SiLU and SwiGLU with separate
-inputs vary block sizes. Packed SwiGLU input keeps its block and its
-two-dimensional (rows x tiles) grid.
+Elementwise candidates and the fused GEMM leaf groups also vary warp counts; in a
+leaf group every thread adds all K terms of its own output elements, so warps do not
+change the order. SiLU and SwiGLU with separate inputs vary block sizes. Packed
+SwiGLU input keeps its block and its two-dimensional (rows x tiles) grid.
 
 ## Independent core backends
 
@@ -68,30 +69,38 @@ backward restriction for FP32-input forward calls. Tuned attention compares agai
 fixed **Triton** implementation; CUDA native-libm parity is not claimed.
 
 Each candidate is compared byte-for-byte against the fixed launch, including
-auxiliary outputs and mutated workspace. Mismatches are rejected before timing;
-ties select the original launch. Forward and backward select independently.
-There is no new cross-device or cross-batch invariance guarantee. Validation on
-one input does not establish equivalence for every possible input: hardware
-regression tests remain necessary before deploying on a new architecture.
+auxiliary outputs and mutated workspace. It must match on two inputs: the
+caller's, and one whose floating-point tensors are replaced by seeded random
+values, so a zero or dummy warm-up input cannot qualify a candidate alone. Integer
+tensors (token ids, masks) keep the caller's values. If the random values do not
+change the output at all, for example because every row is masked, nothing was
+verified: the call runs the fixed launch and nothing is cached. Mismatches are
+rejected before timing; ties select the original launch. Forward and backward
+select independently. There is no new cross-device or cross-batch invariance
+guarantee. Validation on two inputs does not establish equivalence for every
+possible input: hardware regression tests remain necessary before deploying on a
+new architecture.
 
 ## Cache and execution behavior
 
-The first call pays compilation, validation and timing costs. Trials copy every
-mutated tensor to private storage and validate all candidates before timing.
-Timing uses interleaved CUDA/HIP graph replays of 32 launches to exclude Python
-submission gaps. Read/write buffers are restored inside each replay; their
-identical reset cost is included for every candidate. Graphs are captured on a
-private stream and replayed/timed on the caller's device and current stream. Large GEMM workspaces therefore increase
-cold-call memory usage. Profiling is skipped when two private copies of the mutated
-tensors would need more than half of the free device memory, and it is abandoned when
-an allocation for the copies or the timing graphs runs out of memory. In both cases the
-call runs the fixed launch and nothing is cached or persisted, so a later call with
-enough free memory tunes again; the out-of-memory case warns once per kernel. Only
-known Triton resource-limit failures reject a candidate; other execution errors propagate.
+The first call pays compilation, validation and timing costs. Trials copy every mutated
+tensor to private storage and validate all candidates before timing. Timing uses
+interleaved CUDA/HIP graph replays of 32 launches to exclude Python submission gaps. The
+capture restricts only the calling thread, so data loader and watchdog threads can keep
+using CUDA. Read/write buffers are restored inside each replay; their identical reset
+cost is included for every candidate. Graphs are captured on a private stream and
+replayed/timed on the caller's device and current stream. Large GEMM workspaces
+therefore increase cold-call memory usage. Profiling is skipped when its private copies
+(three of each mutated tensor, one of each floating-point input) would need more than
+half of the free device memory, and it is abandoned when an allocation for the copies or
+the timing graphs runs out of memory. In both cases the call runs the fixed launch and
+nothing is cached or persisted, so a later call with enough free memory tunes again; the
+out-of-memory case warns once per kernel. Only known Triton resource-limit failures
+reject a candidate; other execution errors propagate.
 
 Cache keys include device UUID/PCI information, architecture, driver and runtime
 versions, PyTorch/Triton versions, module source revision, candidate set, tensor
-shape/dtype/stride/device, launch grid and scalar arguments. Separate kernel
+shape/dtype/stride/device, launch grid rank and scalar arguments. Separate kernel
 identities distinguish forward and backward. No tensor contents are written.
 Missing stable hardware identity or driver metadata disables disk persistence,
 but still permits process-local reuse.
@@ -104,8 +113,28 @@ changes invalidate matching keys automatically.
 
 Graph capture uses an already populated memory selection, or the fixed launch.
 It never profiles or accesses disk. For graphs containing backward, warm up and
-capture on the same non-default stream. Warm up each relevant shape before capture;
+capture on the same non-default stream. Warm up each relevant size class before capture;
 Triton still needs its normal compilation warmup even when tuning is disabled.
+
+### Changing shapes
+
+Sizes that a kernel receives at run time (tensor shapes, row counts, the strides of
+non-contiguous tensors) enter the key as a power-of-two bucket plus whether they are a
+multiple of 16. Triton compiles the same kernel for every size in such a class.
+Compile-time constants, such as the hidden size of most kernels, stay exact. A new
+token count in a known class reuses the selection without profiling. The weight
+gradient of the GEMM is an exception: the token count is its K, a compile-time
+constant, so each new token count is compiled there (with tuning off as well) and
+profiled.
+
+One process keeps at most 64 signatures per kernel. After that, new signatures run
+the fixed launch, and a warning is logged once per kernel. Ready launches are kept
+for at most 256 exact shapes per kernel.
+
+The first call in each class still profiles in the middle of the step that makes
+it. For eager training with a new length on almost every step, warm up the length
+range first, or leave tuning off: no eager case in the B200 results below was faster
+with tuning.
 
 ## Verification and benchmark
 

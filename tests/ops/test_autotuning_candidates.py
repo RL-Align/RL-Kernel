@@ -270,3 +270,30 @@ def test_fp32_output_and_lse_variants(qualify, monkeypatch, name, dtype, seed, v
     for left, right in zip(expected + expected_grads, actual + actual_grads, strict=True):
         bits(left, right)
     assert qualify
+
+
+@pytest.mark.parametrize("leaf", ["dot", "scalar"])
+@pytest.mark.parametrize("values", ["random", "special"])
+@pytest.mark.parametrize(
+    "shape", [(3, 256, 65), (33, 250, 129), (17, 512, 32768), (17, 500, 32768)]
+)
+def test_fused_gemm_candidates(qualify, monkeypatch, shape, values, leaf):
+    """Every candidate of the fused leaf kernels matches the fixed launch bitwise.
+
+    The GEMM uses this schedule by default on SM12x only, with the dot leaf; it is forced here.
+    """
+    from rl_engine.backends.shared.triton.gemm import det_gemm_fused
+    from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_tree_gemm
+
+    if torch.version.hip is not None:
+        pytest.skip("The fused schedule is CUDA-only")
+    monkeypatch.setattr(det_gemm_fused, "_dot_supported", lambda device: True)
+    torch.manual_seed(2026)
+    rows, inner, columns = shape
+    a = torch.randn((rows, inner), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((inner, columns), device="cuda", dtype=torch.bfloat16)
+    if values == "special":
+        a[0, :5] = torch.tensor([0.0, -0.0, float("inf"), float("nan"), 1e-39])
+        b[-3:, 1] = torch.tensor([-float("inf"), 3e38, -0.0])
+    _triton_tree_gemm(a, b, fused=True, fused_dot=leaf == "dot")
+    assert any("det_gemm_fused" in name for name, _ in qualify)

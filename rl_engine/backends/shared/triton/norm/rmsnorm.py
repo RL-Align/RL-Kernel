@@ -21,7 +21,7 @@ if _TRITON_AVAILABLE:
         W,
         Y,
         RSTD,
-        T: tl.constexpr,
+        T,  # runtime value: a constexpr row count would recompile for every batch size
         H: tl.constexpr,
         EPS: tl.constexpr,
         BLOCK_H: tl.constexpr,
@@ -48,7 +48,7 @@ if _TRITON_AVAILABLE:
         RSTD,
         DX,
         PARTIAL_DW,
-        T: tl.constexpr,
+        T,  # runtime value: a constexpr row count would recompile for every batch size
         H: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):

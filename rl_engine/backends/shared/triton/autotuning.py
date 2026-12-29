@@ -26,8 +26,8 @@ from rl_engine.platforms.autotuner import (
 )
 
 
-class _ProfilingDoesNotFit(Exception):
-    """Raised inside selection when the private output copies need more than free memory allows."""
+class _ProfilingSkipped(Exception):
+    """Raised inside selection when this call cannot be tuned: launch it fixed, cache nothing."""
 
 
 @dataclass
@@ -40,12 +40,20 @@ class TuneState:
     phase: str = "forward"
 
 
+# Shared by every call made with tuning off, so the default path allocates no state.
+_OFF = TuneState(False)
+_OFF_BACKWARD = TuneState(False, phase="backward")
 _STATE: ContextVar[TuneState | None] = ContextVar("rl_kernel_autotune", default=None)
 _TUNER = PersistentAutotuner()
 _DEVICES: dict[tuple[int, int], dict] = {}
 _LOG = logging.getLogger(__name__)
 # Kernels whose profiling already ran out of memory once; the warning is not repeated.
 _PROFILING_OOM_WARNED: set[str] = set()
+# Exact argument shapes each kernel keeps a ready launch for. Past it the table starts over: the
+# selections live in the tuner, so a dropped entry costs one lookup and is not profiled again.
+_MAX_LAUNCHES = 256
+# Not a seed that callers are likely to use: with theirs, the random input could equal the live one.
+_QUALIFICATION_SEED = 0x524C4B544E
 
 
 @contextmanager
@@ -58,6 +66,15 @@ def tuning_scope(state: TuneState):
         _STATE.reset(token)
 
 
+def _call_under(state: TuneState, function, *args, **kwargs):
+    """Call ``function`` under ``state``; cheaper per launch than entering ``tuning_scope``."""
+    token = _STATE.set(state)
+    try:
+        return function(*args, **kwargs)
+    finally:
+        _STATE.reset(token)
+
+
 def pin_autotune(function_class):
     """Pin the forward policy on the autograd context, including core opt-in."""
     forward = function_class.forward
@@ -66,19 +83,18 @@ def pin_autotune(function_class):
     @wraps(forward)
     def pinned_forward(ctx, *args, **kwargs):
         """Run forward under the current policy and keep it for backward."""
-        ctx.autotune_state = _STATE.get()
-        if ctx.autotune_state is not None:
+        ctx.autotune_state = state = _STATE.get()
+        if state is not None:
             return forward(ctx, *args, **kwargs)
-        ctx.autotune_state = TuneState(autotune_enabled())
-        with tuning_scope(ctx.autotune_state):
-            return forward(ctx, *args, **kwargs)
+        ctx.autotune_state = state = TuneState(True) if autotune_enabled() else _OFF
+        return _call_under(state, forward, ctx, *args, **kwargs)
 
     @wraps(backward)
     def pinned_backward(ctx, *args, **kwargs):
         """Run backward under the policy captured in forward, or the environment's if none."""
         state = getattr(ctx, "autotune_state", None) or TuneState(autotune_enabled())
-        with tuning_scope(replace(state, phase="backward")):
-            return backward(ctx, *args, **kwargs)
+        state = replace(state, phase="backward") if state.enabled else _OFF_BACKWARD
+        return _call_under(state, backward, ctx, *args, **kwargs)
 
     function_class.forward = staticmethod(pinned_forward)
     function_class.backward = staticmethod(pinned_backward)
@@ -130,39 +146,118 @@ def _device_identity(device: torch.device, capture: bool) -> dict | None:
     return identity
 
 
+def _size_class(size: int) -> int | list:
+    """Bucket a size by power of two, and by whether it is a multiple of 16.
+
+    Sizes in one class compile to the same kernel: Triton specializes an integer argument on
+    ``== 1``, on divisibility by 16 and on its 32- or 64-bit type. Negative values are flags
+    (``ignore_index``), not sizes, and stay exact.
+    """
+    return [size.bit_length(), size % 16 == 0] if size >= 0 else size
+
+
+def _argument_class(value, bucket: bool):
+    """Describe one launch argument for the cache key; sizes are bucketed if ``bucket``.
+
+    The strides of a contiguous tensor follow from its shape and are not listed: as products of
+    sizes they would cross a bucket boundary where no size does.
+    """
+    if isinstance(value, torch.Tensor):
+        strides = None if value.is_contiguous() else value.stride()
+        return {
+            "shape": [_size_class(n) if bucket else n for n in value.shape],
+            "stride": strides and [_size_class(n) if bucket else n for n in strides],
+            "dtype": str(value.dtype),
+            "device": str(value.device),
+        }
+    return _size_class(value) if bucket and type(value) is int else value
+
+
 def _bitwise_equal(left: torch.Tensor, right: torch.Tensor) -> bool:
     """Return whether two tensors have identical bytes."""
     return torch.equal(left.contiguous().view(torch.uint8), right.contiguous().view(torch.uint8))
 
 
+def _extent(tensor: torch.Tensor) -> int:
+    """Return how many elements of storage a tensor spans, gaps between its rows included."""
+    if tensor.numel() == 0:
+        return 0
+    return 1 + sum((n - 1) * step for n, step in zip(tensor.shape, tensor.stride(), strict=True))
+
+
+def _reads_floats(index: int, value, outputs, inout) -> bool:
+    """Return whether argument ``index`` is a floating-point tensor that the kernel reads."""
+    return (
+        isinstance(value, torch.Tensor)
+        and value.is_floating_point()
+        and (index not in outputs or index in inout)
+    )
+
+
+def _seeded_inputs(args, outputs, inout) -> list:
+    """Replace every floating-point tensor the kernel reads with seeded normal values.
+
+    Shape, strides and dtype are kept. Integer tensors (token ids, masks, tree nodes) keep the
+    caller's values, because random ones could index out of bounds. The private generator leaves
+    the caller's random state alone.
+    """
+    generator = torch.Generator(args[outputs[0]].device).manual_seed(_QUALIFICATION_SEED)
+    values = list(args)
+    for index, value in enumerate(args):
+        if _reads_floats(index, value, outputs, inout):
+            values[index] = torch.randn(
+                _extent(value), generator=generator, dtype=value.dtype, device=value.device
+            ).as_strided(value.shape, value.stride())
+    return values
+
+
+def _qualify(candidates, args, outputs, scratch, run):
+    """Return the candidates that match the fixed launch bytewise on ``args``, and its outputs."""
+    from triton.runtime.errors import OutOfResources
+
+    reference = list(args)
+    for index in outputs:
+        reference[index] = args[index].clone()
+    run(TuneConfig(), reference)
+    valid = []
+    trial = [scratch[index] if index in outputs else value for index, value in enumerate(args)]
+    for config in candidates:
+        for index in outputs:
+            trial[index].copy_(args[index])
+        try:
+            run(config, trial)
+        except OutOfResources:
+            if config == TuneConfig():
+                raise
+            continue
+        if all(_bitwise_equal(reference[index], trial[index]) for index in outputs):
+            valid.append(config)
+    return valid, [reference[index] for index in outputs]
+
+
 def _profile_candidates(candidates, args, outputs, inout, run):
     """Compare validated kernels using interleaved graph replays on the caller's stream.
+
+    A candidate must match the fixed launch on the caller's input and on a seeded random one, so
+    a zero or dummy first input cannot qualify it alone. If the random values do not change the
+    fixed output at all (every row masked, for example), the comparison proves nothing and the
+    call is not tuned.
 
     Multiple captured launches remove Python dispatch gaps from GPU timing.
     Read/write buffers are reset inside the graph; their identical reset cost
     is included for every candidate. Pure outputs need no reset between launches.
     """
-    from triton.runtime.errors import OutOfResources
-
-    reference, scratch = list(args), list(args)
+    scratch = list(args)
     for index in outputs:
-        reference[index] = args[index].clone()
         scratch[index] = args[index].clone()
-    run(TuneConfig(), reference)
-    valid = []
     timings = dict.fromkeys(candidates)
-    # Finish all JIT compilation before timing any candidate.
-    for config in candidates:
-        for index in outputs:
-            scratch[index].copy_(args[index])
-        try:
-            run(config, scratch)
-        except OutOfResources:
-            if config == TuneConfig():
-                raise
-            continue
-        if all(_bitwise_equal(reference[index], scratch[index]) for index in outputs):
-            valid.append(config)
+    # Qualification also finishes all JIT compilation before timing any candidate.
+    valid, live = _qualify(candidates, args, outputs, scratch, run)
+    seeded_args = _seeded_inputs(args, outputs, inout)
+    valid, seeded = _qualify(valid, seeded_args, outputs, scratch, run)
+    if all(_bitwise_equal(*pair) for pair in zip(live, seeded, strict=True)):
+        raise _ProfilingSkipped
+    del live, seeded, seeded_args
 
     repeats = 32
     graphs = {}
@@ -171,7 +266,9 @@ def _profile_candidates(candidates, args, outputs, inout, run):
     capture_stream.wait_stream(caller_stream)
     for config in valid:
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=capture_stream):
+        # Only this thread is restricted while the graph is captured. In the default "global"
+        # mode, a CUDA allocation in a data loader or watchdog thread would fail.
+        with torch.cuda.graph(graph, stream=capture_stream, capture_error_mode="thread_local"):
             for _ in range(repeats):
                 for index in inout:
                     scratch[index].copy_(args[index])
@@ -249,6 +346,14 @@ class TunableKernel:
         self.flat_block = flat_block
         self.tune_warps = tune_warps or flat_block is not None
         self.name = f"{kernel.fn.__module__}.{kernel.fn.__name__}"
+        # Positions and names of the runtime arguments. Compile-time constants and launch
+        # options are never bucketed in the cache key.
+        self._runtime_args = {
+            key
+            for param in getattr(kernel, "params", ())
+            if not param.is_constexpr
+            for key in (param.num, param.name)
+        }
         # Include helpers and host launch constants, not just the JIT body.
         kernel_module = inspect.getmodule(kernel.fn)
         tuner_module = inspect.getmodule(TuneState)
@@ -258,29 +363,36 @@ class TunableKernel:
         self.revision = hashlib.sha256(source.encode()).hexdigest()
 
     def _profiling_fits(self, args) -> bool:
-        """Return whether two private copies of every output fit in half the free memory.
+        """Return whether the private copies that profiling makes fit in half the free memory.
 
-        Profiling clones each output twice (reference and scratch). The other half is headroom
-        for compilation, so a call that fits untuned is not turned into an out-of-memory error.
+        Profiling holds up to three copies of each output (scratch, and the fixed result for each
+        of the two inputs) and one seeded copy of each floating-point input. The other half is
+        headroom for compilation, so a call that fits untuned is not turned into an
+        out-of-memory error.
         """
-        needed = 2 * sum(args[i].numel() * args[i].element_size() for i in self.outputs)
+        needed = 3 * sum(args[i].numel() * args[i].element_size() for i in self.outputs)
+        needed += sum(
+            _extent(a) * a.element_size()
+            for i, a in enumerate(args)
+            if _reads_floats(i, a, self.outputs, self.inout)
+        )
         device = args[self.outputs[0]].device
         free = torch.cuda.mem_get_info(device)[0]
         free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
         return needed <= free // 2
 
     def __getitem__(self, grid):
-        """Return a launcher for ``grid`` that uses the cached or newly selected config."""
+        """Return a launcher for ``grid``: the kernel's own one unless tuning applies."""
+        state = _STATE.get()
+        enabled = state.enabled if state is not None else autotune_enabled()
+        if not enabled or (self.core and (state is None or not state.core)):
+            return self.kernel[grid]
 
         def launch(*args, **kwargs):
-            """Launch with the selected configuration, or the fixed one when tuning is off."""
-            state = _STATE.get()
-            enabled = state.enabled if state is not None else autotune_enabled()
+            """Launch with the cached or newly selected configuration."""
             if (
-                not enabled
-                or (self.core and (state is None or not state.core))
                 # An output passed by keyword cannot be cloned for benchmarking: launch it fixed.
-                or len(args) <= max(self.outputs)
+                len(args) <= max(self.outputs)
                 or args[self.outputs[0]].device.type != "cuda"
             ):
                 return self.kernel[grid](*args, **kwargs)
@@ -336,20 +448,13 @@ class TunableKernel:
                     "revision": self.revision,
                     "device": identity,
                     "args": [
-                        (
-                            {
-                                "shape": list(a.shape),
-                                "stride": list(a.stride()),
-                                "dtype": str(a.dtype),
-                                "device": str(a.device),
-                            }
-                            if isinstance(a, torch.Tensor)
-                            else a
-                        )
-                        for a in args
+                        _argument_class(a, i in self._runtime_args) for i, a in enumerate(args)
                     ],
-                    "kwargs": kwargs,
-                    "grid": list(grid) if not callable(grid) else "config_grid",
+                    "kwargs": {
+                        k: _argument_class(a, k in self._runtime_args) for k, a in kwargs.items()
+                    },
+                    # The grid itself follows from the sizes above.
+                    "grid": len(grid) if not callable(grid) else "config_grid",
                 }
 
                 try:
@@ -375,7 +480,7 @@ class TunableKernel:
                     nonlocal timings
                     if timings is None:
                         if not self._profiling_fits(args):
-                            raise _ProfilingDoesNotFit
+                            raise _ProfilingSkipped
                         timings = _profile_candidates(
                             candidates, args, self.outputs, self.inout, run
                         )
@@ -392,8 +497,8 @@ class TunableKernel:
                         ),
                         capture=capture,
                     )
-                except _ProfilingDoesNotFit:
-                    # Nothing was cached or persisted, so a later call with room can still tune.
+                except _ProfilingSkipped:
+                    # Nothing was cached or persisted, so a later call can still tune.
                     return self.kernel[grid](*args, **kwargs)
                 except torch.cuda.OutOfMemoryError:
                     # The estimate passed, but an allocation for the private copies or the timing
@@ -416,6 +521,8 @@ class TunableKernel:
                     if self.flat_block is not None and "BLOCK" in selected.config.to_dict():
                         count = args[self.flat_block]
                         selected_grid = ((count + options["BLOCK"] - 1) // options["BLOCK"],)
+                    if len(self._launches) >= _MAX_LAUNCHES:
+                        self._launches.clear()
                     self._launches[local_key] = (
                         selected.config,
                         self.kernel[selected_grid],

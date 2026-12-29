@@ -415,3 +415,170 @@ def test_unsupported_core_dtype_preserves_fixed_error(tuning, name):
         tuned(*inputs)
     assert str(actual.value) == str(baseline.value)
     assert not autotuning._TUNER._memory
+
+
+@pytest.mark.parametrize("name", ["silu", "rmsnorm", "ratio_kl", "logp", "gemm"])
+def test_new_sizes_reuse_the_selection_of_their_size_class(tuning, monkeypatch, name):
+    """A changed row count in the same power-of-two bucket is not profiled again.
+
+    The GEMM runs forward only: its weight gradient takes the row count as K, which is a
+    compile-time constant of the leaf kernel, so there every row count is a kernel of its own.
+    """
+    from benchmarks.tuning.autotuning_cases import make_case
+
+    def run(rows):
+        """Return outputs and gradients for ``rows`` rows with tuning off, then on."""
+        torch.manual_seed(rows)
+        case = make_case(name, torch.bfloat16, rows=rows, width=129)
+        results = []
+        for enabled in ("0", "1"):
+            monkeypatch.setenv("RL_KERNEL_AUTOTUNE", enabled)
+            outputs = case.forward()
+            if name != "gemm":
+                ones = tuple(torch.ones_like(x) for x in outputs)
+                outputs += torch.autograd.grad(outputs, case.variables, ones)
+            results.append(outputs)
+        return results
+
+    run(67)
+    signatures = len(autotuning._TUNER._memory)
+    assert signatures
+    monkeypatch.setattr(
+        autotuning, "_profile_candidates", lambda *a, **kw: pytest.fail("Profiled a known class")
+    )
+    for rows in (70, 90, 127):
+        for fixed, tuned in zip(*run(rows), strict=True):
+            equal_bits(fixed, tuned)
+    assert len(autotuning._TUNER._memory) == signatures
+
+
+def test_launch_table_is_bounded(tuning, monkeypatch):
+    """A kernel keeps a bounded number of ready launches, however many shapes it sees."""
+    from rl_engine.backends.shared.triton.activation import swiglu
+
+    monkeypatch.setattr(autotuning, "_MAX_LAUNCHES", 4)
+    monkeypatch.setattr(swiglu._silu_fwd_kernel, "_launches", {})
+    op = swiglu.TritonSiLUOp()
+    for size in range(513, 533):
+        op(torch.randn(size, device="cuda"))
+        assert len(swiglu._silu_fwd_kernel._launches) <= 4
+
+
+def _torch_kernel(launch):
+    """Wrap a Python function as the kernel of a one-input, one-output ``TunableKernel``."""
+
+    class Jit:
+        """Launches ``launch(x, out, options)`` in place of a compiled kernel."""
+
+        fn = staticmethod(_torch_kernel)
+
+        def __getitem__(self, grid):
+            """Return a launcher that ignores the grid."""
+            return lambda x, out, **options: launch(x, out, options)
+
+    return autotuning.TunableKernel(Jit(), outputs=(1,))
+
+
+def test_zero_first_input_does_not_qualify_a_wrong_candidate(tuning):
+    """A candidate that differs only on nonzero values is rejected on a zero first input."""
+    kernel = _torch_kernel(lambda x, out, options: torch.mul(x, 2.0 if options else 1.0, out=out))
+    x, out = torch.zeros(64, device="cuda"), torch.empty(64, device="cuda")
+    state = autotuning.TuneState(True)
+    with autotuning.tuning_scope(state):
+        kernel[(1,)](x, out)
+        x.fill_(3.0)
+        kernel[(1,)](x, out)
+    assert [record["config"] for record in state.records] == [{}, {}]
+    equal_bits(out, x)
+
+
+def test_callers_seed_does_not_reproduce_the_qualification_input(tuning):
+    """Synthetic inputs drawn right after a usual seed still tune."""
+    from rl_engine.backends.shared.triton.activation.swiglu import TritonSiLUOp
+
+    for size, seed in ((600, 0), (1200, 1), (2400, 42), (4800, 2026)):
+        torch.manual_seed(seed)
+        TritonSiLUOp()(torch.randn(size, device="cuda"))
+    assert len(autotuning._TUNER._memory) == 4
+
+
+def test_input_that_hides_every_value_is_not_tuned(tuning):
+    """If random values do not change the output, nothing was verified: do not cache."""
+    kernel = _torch_kernel(lambda x, out, options: out.zero_())
+    x, out = torch.zeros(64, device="cuda"), torch.empty(64, device="cuda")
+    kernel[(1,)](x, out)
+    equal_bits(out, torch.zeros_like(out))
+    assert not autotuning._TUNER._memory and not kernel._launches
+    assert not list(tuning.glob("*.json"))
+
+
+def test_profiling_keeps_the_callers_random_state(tuning):
+    """The seeded qualification input does not advance the caller's generators."""
+    from rl_engine.backends.shared.triton.activation.swiglu import TritonSiLUOp
+
+    before = torch.get_rng_state(), torch.cuda.get_rng_state()
+    TritonSiLUOp()(torch.ones(579, device="cuda"))
+    assert autotuning._TUNER._memory
+    for old, new in zip(before, (torch.get_rng_state(), torch.cuda.get_rng_state()), strict=True):
+        assert torch.equal(old, new)
+
+
+def test_profiling_allows_cuda_work_in_other_threads(tuning):
+    """A thread that allocates CUDA memory while a timing graph is captured does not fail."""
+    import threading
+
+    results = []
+
+    def allocate():
+        """Allocate more than the caching allocator holds, so the driver is called."""
+        try:
+            torch.empty(torch.cuda.memory_reserved() + (1 << 26), dtype=torch.uint8, device="cuda")
+            results.append(None)
+        except Exception as error:
+            results.append(error)
+
+    def launch(x, out, options):
+        """Copy the input; during capture, first let another thread allocate."""
+        if torch.cuda.is_current_stream_capturing() and not results:
+            worker = threading.Thread(target=allocate)
+            worker.start()
+            worker.join()
+        out.copy_(x)
+
+    x, out = torch.randn(64, device="cuda"), torch.empty(64, device="cuda")
+    _torch_kernel(launch)[(1,)](x, out)
+    assert results == [None]
+    equal_bits(out, x)
+
+
+@pytest.mark.parametrize(
+    "shape,kernel",
+    [
+        ((33, 256, 65), "_fused_group4_full_kernel"),
+        ((33, 250, 65), "_fused_group4_masked_kernel"),
+        ((17, 512, 32768), "_fused_group8_full_kernel"),
+        ((17, 500, 32768), "_fused_group8_masked_kernel"),
+    ],
+)
+def test_tuned_gemm_covers_the_fused_leaf_kernels(tuning, monkeypatch, shape, kernel):
+    """The tuned GEMM selects launches for the fused CUDA schedule and keeps its bits.
+
+    The GEMM uses this schedule by default on SM12x only. It is forced here, so the launches are
+    covered on other NVIDIA GPUs too.
+    """
+    from rl_engine.backends.shared.triton.gemm import det_gemm_fused
+    from rl_engine.backends.shared.triton.gemm.det_gemm import TritonDetGemmOp
+    from rl_engine.backends.shared.triton.tuned import TunedGemmOp
+
+    if torch.version.hip is not None:
+        pytest.skip("The fused schedule is CUDA-only")
+    monkeypatch.setattr(det_gemm_fused, "_dot_supported", lambda device: True)
+    rows, inner, columns = shape
+    a = torch.randn((rows, inner), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((inner, columns), device="cuda", dtype=torch.bfloat16)
+    op = TunedGemmOp()
+    equal_bits(op(a, b), TritonDetGemmOp()(a, b))
+    launched = [
+        record["kernel"].rpartition(".")[2] for record in op.autotune_provenance["launches"]
+    ]
+    assert launched == [kernel]
