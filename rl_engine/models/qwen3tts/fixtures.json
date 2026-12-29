@@ -17,6 +17,7 @@
     "temperature": 1.0,
     "top_p": 1.0,
     "top_k": -1,
+    "end_at_first_allowed_frame": false,
     "cases": [
       {
         "text": "Hello.",

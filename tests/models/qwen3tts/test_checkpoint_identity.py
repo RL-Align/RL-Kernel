@@ -41,9 +41,19 @@ def make_config(architecture: dict[str, Any]) -> dict[str, Any]:
     talker = architecture["talker"]
     predictor = talker["code_predictor"]
     speaker = architecture["speaker_encoder"]
+    token_ids = architecture["token_ids"]
     return {
+        "architectures": architecture["architectures"],
+        "model_type": architecture["model_type"],
+        "tokenizer_type": architecture["tokenizer_type"],
+        "tts_model_type": architecture["tts_model_type"],
         "tts_model_size": architecture["tts_model_size"],
-        "tts_model_type": "base",
+        "assistant_token_id": token_ids["assistant"],
+        "im_start_token_id": token_ids["im_start"],
+        "im_end_token_id": token_ids["im_end"],
+        "tts_pad_token_id": token_ids["tts_pad"],
+        "tts_bos_token_id": token_ids["tts_bos"],
+        "tts_eos_token_id": token_ids["tts_eos"],
         "talker_config": {
             key: value
             for key, value in talker.items()
@@ -58,26 +68,79 @@ def make_config(architecture: dict[str, Any]) -> dict[str, Any]:
 
 
 SMALL: dict[str, Any] = {
+    "architectures": ["Qwen3TTSForConditionalGeneration"],
+    "model_type": "qwen3_tts",
+    "tokenizer_type": "qwen3_tts_tokenizer_12hz",
+    "tts_model_type": "base",
     "tts_model_size": "0b6",
+    "token_ids": {
+        "assistant": 7,
+        "im_start": 1,
+        "im_end": 2,
+        "tts_pad": 3,
+        "tts_bos": 4,
+        "tts_eos": 5,
+    },
     "talker": {
+        "model_type": "qwen3_tts_talker",
         "hidden_size": 6,
         "intermediate_size": 7,
         "num_hidden_layers": 1,
         "num_attention_heads": 2,
         "num_key_value_heads": 1,
         "head_dim": 3,
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "attention_dropout": 0,
+        "initializer_range": 0.02,
+        "rms_norm_eps": 1e-06,
+        "rope_theta": 1000000,
+        "rope_scaling": {
+            "interleaved": True,
+            "mrope_section": [24, 20, 20],
+            "rope_type": "default",
+            "type": "default",
+        },
+        "max_position_embeddings": 32768,
+        "sliding_window": None,
+        "use_sliding_window": False,
+        "use_cache": True,
+        "position_id_per_seconds": 13,
         "text_hidden_size": 4,
         "text_vocab_size": 11,
         "vocab_size": 10,
         "num_code_groups": 3,
+        "codec_pad_id": 8,
+        "codec_bos_id": 9,
+        "codec_eos_token_id": 10,
+        "codec_nothink_id": 11,
+        "codec_think_id": 12,
+        "codec_think_bos_id": 13,
+        "codec_think_eos_id": 14,
+        "codec_language_id": {"english": 15},
+        "spk_id": {},
+        "spk_is_dialect": {},
         "code_predictor": {
+            "model_type": "qwen3_tts_talker_code_predictor",
             "num_hidden_layers": 1,
             "hidden_size": 5,
             "intermediate_size": 8,
             "num_attention_heads": 2,
             "num_key_value_heads": 1,
             "head_dim": 2,
+            "hidden_act": "silu",
+            "attention_bias": False,
+            "attention_dropout": 0,
+            "initializer_range": 0.02,
+            "rms_norm_eps": 1e-06,
+            "rope_theta": 1000000,
+            "max_position_embeddings": 65536,
             "vocab_size": 9,
+            "num_code_groups": 3,
+            "layer_types": ["full_attention"],
+            "tie_word_embeddings": False,
+            "use_cache": True,
+            "use_sliding_window": False,
         },
     },
     "speaker_encoder": {
@@ -97,10 +160,10 @@ SMALL: dict[str, Any] = {
 def test_release_pins():
     """Both JSON files and the architecture shape digest are pinned."""
     assert (
-        json_digest(RELEASE) == "e748fdbdf8272b7ddb137ffcf2295019fb07d323a4320e5dc2d87e1ec6076f35"
+        json_digest(RELEASE) == "fd6813b5cb41db7b8f270d617e0baebb00a08404c48db9cbaea059a65c58583f"
     )
     assert (
-        json_digest(FIXTURES) == "1dd99ba2a7696d4311e275cb69328a5b3c4089c6d248d0634fc624c9ba7165c2"
+        json_digest(FIXTURES) == "5cab47c6919cafbe27f73927b3b99ef661519cb9b933bf04452c017bcf44172a"
     )
     shapes = tensor_shapes(RELEASE["architecture"])
     assert json_digest(shapes) == "4636c223bf72e0f651e38b9fc02a7309f16f9beb3b758fdc31a34f1bc85c756b"
@@ -152,7 +215,7 @@ def test_fixtures():
             lengths.add(len(case["text_ids"]))
         if name == "tts-recipe":
             assert len(lengths) > 1
-    assert "end_at_first_allowed_frame" not in fixture("tts-recipe")
+    assert fixture("tts-recipe")["end_at_first_allowed_frame"] is False
     assert fixture("tts-short")["end_at_first_allowed_frame"] is True
     with pytest.raises(KeyError):
         fixture("tts-1p7b")
@@ -233,12 +296,139 @@ def test_small_snapshot(root):
     )
 
 
-def test_wrong_config(root):
-    """Changing any architecture field changes the header fingerprint."""
+SHAPE_FIELDS = (
+    ("architectures",),
+    ("model_type",),
+    ("tokenizer_type",),
+    ("tts_model_type",),
+    ("token_ids", "assistant"),
+    ("token_ids", "im_start"),
+    ("token_ids", "im_end"),
+    ("token_ids", "tts_pad"),
+    ("token_ids", "tts_bos"),
+    ("token_ids", "tts_eos"),
+    ("talker", "model_type"),
+    ("talker", "hidden_size"),
+    ("talker", "intermediate_size"),
+    ("talker", "num_hidden_layers"),
+    ("talker", "num_attention_heads"),
+    ("talker", "num_key_value_heads"),
+    ("talker", "head_dim"),
+    ("talker", "hidden_act"),
+    ("talker", "attention_bias"),
+    ("talker", "attention_dropout"),
+    ("talker", "initializer_range"),
+    ("talker", "rms_norm_eps"),
+    ("talker", "rope_theta"),
+    ("talker", "rope_scaling"),
+    ("talker", "max_position_embeddings"),
+    ("talker", "sliding_window"),
+    ("talker", "use_sliding_window"),
+    ("talker", "use_cache"),
+    ("talker", "position_id_per_seconds"),
+    ("talker", "text_hidden_size"),
+    ("talker", "text_vocab_size"),
+    ("talker", "vocab_size"),
+    ("talker", "num_code_groups"),
+    ("talker", "codec_pad_id"),
+    ("talker", "codec_bos_id"),
+    ("talker", "codec_eos_token_id"),
+    ("talker", "codec_nothink_id"),
+    ("talker", "codec_think_id"),
+    ("talker", "codec_think_bos_id"),
+    ("talker", "codec_think_eos_id"),
+    ("talker", "codec_language_id"),
+    ("talker", "spk_id"),
+    ("talker", "spk_is_dialect"),
+    ("talker", "code_predictor", "model_type"),
+    ("talker", "code_predictor", "hidden_size"),
+    ("talker", "code_predictor", "intermediate_size"),
+    ("talker", "code_predictor", "num_hidden_layers"),
+    ("talker", "code_predictor", "num_attention_heads"),
+    ("talker", "code_predictor", "num_key_value_heads"),
+    ("talker", "code_predictor", "head_dim"),
+    ("talker", "code_predictor", "hidden_act"),
+    ("talker", "code_predictor", "attention_bias"),
+    ("talker", "code_predictor", "attention_dropout"),
+    ("talker", "code_predictor", "initializer_range"),
+    ("talker", "code_predictor", "rms_norm_eps"),
+    ("talker", "code_predictor", "rope_theta"),
+    ("talker", "code_predictor", "max_position_embeddings"),
+    ("talker", "code_predictor", "vocab_size"),
+    ("talker", "code_predictor", "num_code_groups"),
+    ("talker", "code_predictor", "layer_types"),
+    ("talker", "code_predictor", "tie_word_embeddings"),
+    ("talker", "code_predictor", "use_cache"),
+    ("talker", "code_predictor", "use_sliding_window"),
+    ("speaker_encoder", "enc_dim"),
+    ("speaker_encoder", "sample_rate"),
+)
+
+
+def flatten(value: Any, prefix: tuple[str, ...] = ()) -> dict[tuple[str, ...], Any]:
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            result.update(flatten(item, prefix + (key,)))
+        return result
+    return {prefix: value}
+
+
+TOKEN_IDS = {
+    "assistant": "assistant_token_id",
+    "im_start": "im_start_token_id",
+    "im_end": "im_end_token_id",
+    "tts_pad": "tts_pad_token_id",
+    "tts_bos": "tts_bos_token_id",
+    "tts_eos": "tts_eos_token_id",
+}
+
+
+def raw_config_path(path):
+    if path[0] == "token_ids":
+        return (TOKEN_IDS[path[1]],)
+    if path[0] == "talker":
+        rest = path[1:]
+        if rest[0] == "code_predictor":
+            return ("talker_config", "code_predictor_config", *rest[1:])
+        return ("talker_config", *rest)
+    if path[0] == "speaker_encoder":
+        return ("speaker_encoder_config", *path[1:])
+    return path
+
+
+def config_value(path):
+    value = config_fingerprint(make_config(RELEASE["architecture"]))
+    for key in path:
+        value = value[key]
+    return value
+
+
+@pytest.mark.parametrize("path", SHAPE_FIELDS)
+def test_wrong_config(root, path):
+    """Changing any pinned field is rejected and the error names the path."""
     config = json.loads((root / "config.json").read_bytes())
-    config["talker_config"]["code_predictor_config"]["num_hidden_layers"] += 1
+    value = config_value(path)
+    if isinstance(value, list):
+        changed = value + ["extra"]
+    elif isinstance(value, dict):
+        changed = dict(value)
+        changed["unexpected"] = 1
+    elif isinstance(value, bool):
+        changed = not value
+    elif isinstance(value, (int, float)):
+        changed = value + 1
+    elif value is None:
+        changed = 1
+    else:
+        changed = value + "_x"
+    target = config
+    raw_path = raw_config_path(path)
+    for key in raw_path[:-1]:
+        target = target[key]
+    target[raw_path[-1]] = changed
     (root / "config.json").write_text(json.dumps(config))
-    with pytest.raises(ValueError, match="^config.json: architecture"):
+    with pytest.raises(ValueError, match="^config.json: fields "):
         verify_headers(root)
 
 

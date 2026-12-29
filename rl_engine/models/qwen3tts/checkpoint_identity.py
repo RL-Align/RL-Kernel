@@ -147,33 +147,93 @@ def trained_tensors(shapes: Mapping[str, Any]) -> tuple[str, ...]:
     )
 
 
+def _pick(source: Mapping[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return {key: source[key] for key in keys}
+
+
 def config_fingerprint(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Architecture fields that determine the pinned tensor headers."""
+    """Architecture fields that determine the pinned tensor headers and numerics."""
     talker = config["talker_config"]
     predictor = talker["code_predictor_config"]
     speaker = config["speaker_encoder_config"]
     return {
+        "architectures": config["architectures"],
+        "model_type": config["model_type"],
+        "tokenizer_type": config["tokenizer_type"],
+        "tts_model_type": config["tts_model_type"],
         "tts_model_size": config["tts_model_size"],
+        "token_ids": {
+            "assistant": config["assistant_token_id"],
+            "im_start": config["im_start_token_id"],
+            "im_end": config["im_end_token_id"],
+            "tts_pad": config["tts_pad_token_id"],
+            "tts_bos": config["tts_bos_token_id"],
+            "tts_eos": config["tts_eos_token_id"],
+        },
         "talker": {
-            "hidden_size": talker["hidden_size"],
-            "intermediate_size": talker["intermediate_size"],
-            "num_hidden_layers": talker["num_hidden_layers"],
-            "num_attention_heads": talker["num_attention_heads"],
-            "num_key_value_heads": talker["num_key_value_heads"],
-            "head_dim": talker["head_dim"],
-            "text_hidden_size": talker["text_hidden_size"],
-            "text_vocab_size": talker["text_vocab_size"],
-            "vocab_size": talker["vocab_size"],
-            "num_code_groups": talker["num_code_groups"],
-            "code_predictor": {
-                "num_hidden_layers": predictor["num_hidden_layers"],
-                "hidden_size": predictor["hidden_size"],
-                "intermediate_size": predictor["intermediate_size"],
-                "num_attention_heads": predictor["num_attention_heads"],
-                "num_key_value_heads": predictor["num_key_value_heads"],
-                "head_dim": predictor["head_dim"],
-                "vocab_size": predictor["vocab_size"],
-            },
+            **_pick(
+                talker,
+                (
+                    "model_type",
+                    "hidden_size",
+                    "intermediate_size",
+                    "num_hidden_layers",
+                    "num_attention_heads",
+                    "num_key_value_heads",
+                    "head_dim",
+                    "hidden_act",
+                    "attention_bias",
+                    "attention_dropout",
+                    "initializer_range",
+                    "rms_norm_eps",
+                    "rope_theta",
+                    "rope_scaling",
+                    "max_position_embeddings",
+                    "sliding_window",
+                    "use_sliding_window",
+                    "use_cache",
+                    "position_id_per_seconds",
+                    "text_hidden_size",
+                    "text_vocab_size",
+                    "vocab_size",
+                    "num_code_groups",
+                    "codec_pad_id",
+                    "codec_bos_id",
+                    "codec_eos_token_id",
+                    "codec_nothink_id",
+                    "codec_think_id",
+                    "codec_think_bos_id",
+                    "codec_think_eos_id",
+                    "codec_language_id",
+                    "spk_id",
+                    "spk_is_dialect",
+                ),
+            ),
+            "code_predictor": _pick(
+                predictor,
+                (
+                    "model_type",
+                    "hidden_size",
+                    "intermediate_size",
+                    "num_hidden_layers",
+                    "num_attention_heads",
+                    "num_key_value_heads",
+                    "head_dim",
+                    "hidden_act",
+                    "attention_bias",
+                    "attention_dropout",
+                    "initializer_range",
+                    "rms_norm_eps",
+                    "rope_theta",
+                    "max_position_embeddings",
+                    "vocab_size",
+                    "num_code_groups",
+                    "layer_types",
+                    "tie_word_embeddings",
+                    "use_cache",
+                    "use_sliding_window",
+                ),
+            ),
         },
         "speaker_encoder": {
             "enc_dim": speaker["enc_dim"],
@@ -189,17 +249,35 @@ def config_fingerprint(config: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _diff_paths(
+    actual: Mapping[str, Any], expected: Mapping[str, Any], prefix: str = ""
+) -> list[str]:
+    paths: list[str] = []
+    for key in sorted(set(actual) | set(expected)):
+        path = f"{prefix}.{key}" if prefix else key
+        if key not in actual:
+            paths.append(f"{path} (pinned)")
+        elif key not in expected:
+            paths.append(f"{path} (unexpected)")
+        elif isinstance(actual[key], Mapping) and isinstance(expected[key], Mapping):
+            paths.extend(_diff_paths(actual[key], expected[key], path))
+        elif actual[key] != expected[key]:
+            paths.append(path)
+    return paths
+
+
 def validate_config(config: Mapping[str, Any]) -> None:
     """Accept only the pinned 0.6B architecture; the 1.7B config is rejected."""
     actual = config_fingerprint(config)
     expected = RELEASE["architecture"]
+    if actual["tts_model_size"] != expected["tts_model_size"]:
+        raise ValueError(
+            f"config.json: tts_model_size {actual['tts_model_size']!r} is not "
+            f"{expected['tts_model_size']!r}; only the 0.6B model is allowed"
+        )
     if actual != expected:
-        if actual["tts_model_size"] != expected["tts_model_size"]:
-            raise ValueError(
-                f"config.json: tts_model_size {actual['tts_model_size']!r} is not "
-                f"{expected['tts_model_size']!r}; only the 0.6B model is allowed"
-            )
-        raise ValueError(f"config.json: architecture {actual} is not pinned {expected}")
+        fields = ", ".join(_diff_paths(actual, expected))
+        raise ValueError(f"config.json: fields {fields} are not pinned")
 
 
 def safetensors_header_digest(path: Path) -> str:
