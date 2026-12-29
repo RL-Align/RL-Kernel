@@ -61,6 +61,9 @@ def _has_ext(*symbols: str) -> bool:
     return all(hasattr(_C, s) for s in symbols)
 
 
+_REAL_TP = cs._tp
+
+
 def _ctx(mode: str, impls: dict | None = None, capture: str | None = None, device="cpu"):
     ledger = DispatchLedger(SEAMS, torch.device(device))
     return SeamContext(mode, dict(IMPLS if impls is None else impls), ledger,
@@ -360,6 +363,29 @@ def test_selected_logp_is_the_trainers_ws2_op():
     assert torch.equal(got, _ws2_reference(z, ids, _tiles()))
     torch.testing.assert_close(got, torch.log_softmax(z, -1).gather(1, ids[:, None])[:, 0])
     assert cs.selected_logp(z[:0], ids[:0], "reference").shape == (0,)
+
+
+def test_logp_merges_over_the_attention_tp_group(monkeypatch):
+    """DP attention: each DP group samples its own rows, so the WS2 merge group is the
+    attention-TP group, not the full TP group (row 53, rollout TP32 with attention DP 4)."""
+    import sys
+
+    def coord(rank, world, tag):
+        return SimpleNamespace(rank_in_group=rank, world_size=world, device_group=tag)
+
+    ps = SimpleNamespace(get_tp_group=lambda: coord(16, 32, "tp"),
+                         get_attn_tp_group=lambda: coord(0, 8, "attn_tp"))  # fmt: skip
+    dist = SimpleNamespace(parallel_state=ps)
+    monkeypatch.setitem(
+        sys.modules, "sglang", SimpleNamespace(srt=SimpleNamespace(distributed=dist))
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt", sys.modules["sglang"].srt)
+    monkeypatch.setitem(sys.modules, "sglang.srt.distributed", dist)
+    monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", ps)
+    assert _REAL_TP() == (0, 8, "attn_tp")
+    # an SGLang without the attention-TP getter: the TP group
+    del ps.get_attn_tp_group
+    assert _REAL_TP() == (16, 32, "tp")
 
 
 def test_selected_logp_refuses_uneven_vocab_shards(monkeypatch):
