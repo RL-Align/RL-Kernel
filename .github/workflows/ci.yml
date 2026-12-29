@@ -74,6 +74,9 @@ jobs:
       - name: Run Miles CPU Integration Tests
         run: python ci/run.py miles-unit -v
 
+      - name: Run SGLang GDN Adapter Unit Tests
+        run: python -m pytest -q -m unit tests/integrations/engines/rollout/sglang/
+
       - name: Run Mocked Hardware Discovery Tests
         run: |
           python -m pytest tests/runtime/test_dispatch.py -v
