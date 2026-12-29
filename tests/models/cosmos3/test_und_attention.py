@@ -2,12 +2,12 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import json
-import os
 from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from rl_engine.backends.cuda.attention.flash_attn import _FA4_API_SOURCES, StrictFlashAttention4Core
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
@@ -26,18 +26,59 @@ def _bits(a, b):
     assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
 
 
-def _reference(inputs, dy):
+def _reference(inputs, dy, *, omit_key=False):
     leaves = [t.detach().double().requires_grad_() for t in inputs]
     q, k, v = [x.transpose(1, 2) for x in leaves]
     scores = q @ k.repeat_interleave(2, 1).transpose(-1, -2) / 128**0.5
     future = torch.ones_like(scores, dtype=torch.bool).triu(1)
+    if omit_key:
+        future[..., 1] = True
     out = (
         scores.masked_fill(future, -torch.inf).softmax(-1) @ v.repeat_interleave(2, 1)
     ).transpose(1, 2)
     return (out, *torch.autograd.grad(out, leaves, dy.double()))
 
 
-def _check(core, samples):
+def _gradient_errors(inputs, grad, actual, refs, seed):
+    q, k, v = [t.detach().requires_grad_() for t in inputs]
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+        flash = torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2),
+            k.transpose(1, 2).repeat_interleave(2, 1),
+            v.transpose(1, 2).repeat_interleave(2, 1),
+            is_causal=True,
+        ).transpose(1, 2)
+    baseline = torch.autograd.grad(flash, (q, k, v), grad)
+    wrong = _reference(inputs, grad, omit_key=True)[1:]
+    tol = resolve_tolerance(
+        load_contract(), judgment="gradient_accuracy", op_class="attention", dtype="bfloat16"
+    )
+    errors = []
+    for name, gradients in (("FA4", actual), ("flash", baseline), ("missing key", wrong)):
+        row = []
+        for label, x, ref in zip(("dQ", "dK", "dV"), gradients, refs, strict=True):
+            diff = (x.double() - ref).abs()
+            if name != "missing key":
+                misses = diff > tol.atol + tol.rtol * ref.abs()
+                if misses.any():
+                    print(
+                        "WS1",
+                        name,
+                        q.size(1),
+                        seed,
+                        label,
+                        misses.nonzero().tolist(),
+                        diff[misses].tolist(),
+                    )
+            row.append(
+                torch.stack((diff.norm() / ref.norm(), diff.max() / ref.square().mean().sqrt()))
+            )
+        errors.append(torch.stack(row))
+    return torch.stack(errors)
+
+
+def _check(core, samples, seeds):
+    errors = []
     ns = tuple(row[0].size(1) for row in samples)
 
     def run(inputs, lengths, dy):
@@ -79,26 +120,40 @@ def _check(core, samples):
         grad = dy[i : i + 1, :n].contiguous()
         alone = run(inputs, (n,), grad)
         repeat = run(inputs, (n,), grad)
-        for j, (x, y, z, ref) in enumerate(
-            zip(alone, repeat, mixed, _reference(inputs, grad), strict=True)
-        ):
+        refs = _reference(inputs, grad)
+        errors.append(_gradient_errors(inputs, grad, alone[1:], refs[1:], seeds[i]))
+        for j, (x, y, z, ref) in enumerate(zip(alone, repeat, mixed, refs, strict=True)):
             _bits(x, y)
             _bits(x, z[i : i + 1, :n])
             assert not z[i, n:].count_nonzero()
+            if j:
+                continue
             tol = resolve_tolerance(
                 load_contract(),
-                judgment="gradient_accuracy" if j else "forward_accuracy",
+                judgment="forward_accuracy",
                 op_class="attention",
                 dtype="bfloat16",
             )
             torch.testing.assert_close(x.double(), ref, atol=tol.atol, rtol=tol.rtol)
         wrong = core.forward_bshd_with_lse(*inputs, causal=False).out
         assert not torch.equal(wrong, alone[0])
+    return errors
+
+
+def _check_peaks(errors):
+    # RFC #1476 row 11 compares maxima over the entire fixed set, separately
+    # for dQ/dK/dV and for relative L2 and maximum error over reference RMS.
+    data = torch.stack(errors)
+    assert torch.isfinite(data).all()
+    fa, flash, _ = data.amax(0)
+    print("FA4 and flash peaks", fa, flash, "ratio", fa / flash)
+    assert (fa <= 2 * flash).all()
+    assert (data[:, 2] > 2 * flash).any(-1).any(-1).all()
 
 
 @pytest.mark.cuda_only
-@pytest.mark.parametrize("native", [False, True])
-def test_edge(native):
+@pytest.mark.parametrize("v_scale", [1.5, 2.0, None], ids=["synthetic", "stress", "native"])
+def test_edge(v_scale):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     for provider in _FA4_API_SOURCES:
@@ -114,22 +169,29 @@ def test_edge(native):
     cases = json.loads(
         (Path(__file__).resolve().parents[3] / "rl_engine/models/cosmos3/edge_t2i.json").read_text()
     )["cases"]
-    samples = []
-    for case in cases:
-        torch.manual_seed(case["seed"])
-        n = len(case["token_ids"])
-        if native:
-            samples.append(_native_inputs(n))
-        else:
-            # Keep the larger V case reproducible for FA4 backward diagnostics.
-            v_scale = 2.0 if os.environ.get("COSMOS3_UND_STRESS") == "1" else 1.5
-            samples.append(
-                [
-                    torch.randn(1, n, h, 128, device="cuda", dtype=torch.bfloat16) * scale
-                    for h, scale in ((16, 1.5), (8, 1.5), (8, v_scale))
-                ]
-            )
-    _check(core, samples)
+    lengths = tuple(len(case["token_ids"]) for case in cases)
+    assert lengths == (43, 49, 56, 67)
+    errors = []
+    # Keep the original four seed/length pairs and their padded upstream
+    # gradient, then rotate the seeds so every length sees all four seeds.
+    seeds = (17, 42, 73, 1337)
+    for offset in range(4):
+        batch_seeds = seeds[offset:] + seeds[:offset]
+        samples = []
+        for seed, n in zip(batch_seeds, lengths, strict=True):
+            torch.manual_seed(seed)
+            if v_scale is None:
+                samples.append(_native_inputs(n))
+            else:
+                samples.append(
+                    [
+                        torch.randn(1, n, h, 128, device="cuda", dtype=torch.bfloat16) * scale
+                        for h, scale in ((16, 1.5), (8, 1.5), (8, v_scale))
+                    ]
+                )
+        errors.extend(_check(core, samples, batch_seeds))
+    assert len(errors) == 16
+    _check_peaks(errors)
     with torch.inference_mode():
         q, k, v = samples[0]
         _, keys, values = und_causal_attention(core, q, k, v, und_lengths=(q.size(1),), gen_k=k)
