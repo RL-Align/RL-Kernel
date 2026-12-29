@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +25,22 @@ from rl_engine.moe.mx_format import e4m3_decode, e8m0_decode
 ROOT = Path(__file__).resolve().parents[3]
 TINY_GOLDEN = ROOT / "tests" / "fixtures" / "glm_loop" / "tiny_golden_hashes.json"
 CLI = ROOT / "tools" / "weights" / "build_glm54_fixture.py"
+
+FULL_BF16_PAYLOAD_BYTES = 25_632_663_940
+FULL_MXFP8_PAYLOAD_BYTES = 15_063_054_724
+FULL_FIXTURE_TWO_COPY_BYTES = 2 * (FULL_BF16_PAYLOAD_BYTES + FULL_MXFP8_PAYLOAD_BYTES)
+FULL_FIXTURE_MIN_FREE_BYTES = 100 * 10**9
+
+
+def _full_fixture_disk_skip_reason(free_bytes: int) -> str | None:
+    if free_bytes >= FULL_FIXTURE_MIN_FREE_BYTES:
+        return None
+    return (
+        "full 15-layer fixture generation and round-trip need at least 100 GB free disk "
+        "(original bf16+mxfp8 payload ~40.7 GB plus round-trip copies ~40.7 GB, "
+        f"total >=81.4 GB payload before metadata); free={free_bytes / 10**9:.1f} GB; "
+        "set RLK_RUN_GLM54_FULL_FIXTURE=1 on a host with sufficient storage"
+    )
 
 
 @pytest.fixture(scope="module")
@@ -1212,9 +1229,16 @@ def test_load_fixture_rejects_incomplete_or_forged_manifest(tiny_fixtures, tmp_p
 
 @pytest.mark.skipif(
     os.environ.get("RLK_RUN_GLM54_FULL_FIXTURE") != "1",
-    reason="slow: full 15-layer fixture needs ~40GB disk; set RLK_RUN_GLM54_FULL_FIXTURE=1",
+    reason=(
+        "slow: full 15-layer fixture plus round-trip needs >=100 GB free disk "
+        "(original ~40.7 GB + round-trip copies ~40.7 GB = >=81.4 GB payload); "
+        "set RLK_RUN_GLM54_FULL_FIXTURE=1"
+    ),
 )
 def test_slow_full_15layer_fixture_generate_and_roundtrip(tmp_path):
+    disk_reason = _full_fixture_disk_skip_reason(shutil.disk_usage(tmp_path).free)
+    if disk_reason is not None:
+        pytest.skip(disk_reason)
     for fmt in ("bf16", "mxfp8"):
         cfg = fixture.fixture_config(format=fmt)
         root = tmp_path / fmt
@@ -1223,3 +1247,134 @@ def test_slow_full_15layer_fixture_generate_and_roundtrip(tmp_path):
         assert manifest.payload_bytes == (25_632_663_940 if fmt == "bf16" else 15_063_054_724)
         fixture.validate_fixture(root)
         fixture.roundtrip_fixture(root, tmp_path / f"{fmt}_rt")
+
+
+def test_cli_rejects_mixed_fixture_layouts(tmp_path):
+    out = tmp_path / "mixed"
+    single = subprocess.run(
+        [sys.executable, str(CLI), "build", "--tiny", "--out", str(out)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    assert single.returncode == 0, single.stderr
+    both = subprocess.run(
+        [sys.executable, str(CLI), "build", "--tiny", "--formats", "both", "--out", str(out)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    assert both.returncode != 0
+    assert "mixed fixture layout" in both.stderr
+    assert not (out / "bf16").exists()
+    assert not (out / "mxfp8").exists()
+    # Reverse direction: both -> single is also rejected before writing.
+    both_dir = tmp_path / "both"
+    first = subprocess.run(
+        [
+            sys.executable,
+            str(CLI),
+            "build",
+            "--tiny",
+            "--formats",
+            "both",
+            "--out",
+            str(both_dir),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    assert first.returncode == 0, first.stderr
+    reverse = subprocess.run(
+        [sys.executable, str(CLI), "build", "--tiny", "--out", str(both_dir)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    assert reverse.returncode != 0
+    assert "refusing to overwrite non-empty" in reverse.stderr
+    # _format_roots refuses a directory with both a root manifest and subdirectories.
+    from rl_engine.entrypoints.glm54_fixture import _format_roots
+
+    hand_mixed = tmp_path / "hand_mixed"
+    hand_mixed.mkdir()
+    (hand_mixed / "fixture_manifest.json").write_text("{}\n")
+    (hand_mixed / "bf16").mkdir()
+    with pytest.raises(fixture.FixtureError, match="mixed fixture layout"):
+        _format_roots(hand_mixed)
+    mixed_validate = subprocess.run(
+        [sys.executable, str(CLI), "validate", str(hand_mixed)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert mixed_validate.returncode != 0
+    assert "mixed fixture layout" in mixed_validate.stderr
+
+
+def test_cli_budget_rejects_scenario_all_with_measured_json(tmp_path):
+    rejected = subprocess.run(
+        [
+            sys.executable,
+            str(CLI),
+            "budget",
+            "--scenario",
+            "all",
+            "--measured-json",
+            json.dumps({"hbm_peak_gib": 50.0}),
+            "--json",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert rejected.returncode == 2
+    assert rejected.stdout == ""
+    assert "cannot be combined with --scenario all" in rejected.stderr
+
+
+def test_full_fixture_disk_guard_accounts_for_two_copies():
+    assert FULL_FIXTURE_TWO_COPY_BYTES == 2 * (25_632_663_940 + 15_063_054_724)
+    assert FULL_FIXTURE_TWO_COPY_BYTES > 81 * 10**9
+    assert FULL_FIXTURE_MIN_FREE_BYTES >= FULL_FIXTURE_TWO_COPY_BYTES
+    assert _full_fixture_disk_skip_reason(0) is not None
+    assert "100 GB" in (_full_fixture_disk_skip_reason(0) or "")
+    assert _full_fixture_disk_skip_reason(FULL_FIXTURE_TWO_COPY_BYTES) is not None
+    assert _full_fixture_disk_skip_reason(FULL_FIXTURE_MIN_FREE_BYTES) is None
+
+
+def test_writer_releases_previous_unit_before_next_provider(tmp_path):
+    cfg = fixture.fixture_config(format="bf16", tiny=True)
+    full_schema = fixture.tensor_schema(cfg, "bf16")
+    names = [
+        "model.language_model.layers.0.input_layernorm.weight",
+        "model.language_model.layers.0.post_attention_layernorm.weight",
+    ]
+    schema = {name: full_schema[name] for name in names}
+    previous_refs: list[weakref.ReferenceType] = []
+
+    def provider(name: str) -> list[tuple[str, torch.Tensor]]:
+        if previous_refs:
+            assert all(ref() is None for ref in previous_refs)
+        spec = schema[name]
+        tensor = torch.ones(spec.shape, dtype=spec.dtype)
+        previous_refs[:] = [weakref.ref(tensor)]
+        return [(name, tensor)]
+
+    root = tmp_path / "release"
+    root.mkdir()
+    fixture._write_sharded_fixture(
+        root,
+        schema,
+        provider,
+        metadata={"rlk_fixture": "synthetic-v1"},
+        shard_target_bytes=1,
+    )
+    assert all(ref() is None for ref in previous_refs)

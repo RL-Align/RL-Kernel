@@ -312,3 +312,14 @@ def test_schema_digest_and_config_digest_are_stable_and_distinct():
     assert fixture.schema_sha256(bf16, "bf16") == fixture.schema_sha256(
         fixture.fixture_config(format="bf16"), "bf16"
     )
+
+
+def test_model_package_aliases_share_canonical_validation_modules():
+    import importlib
+
+    for name in ("fixture", "capacity", "tiny_reference"):
+        model_module = importlib.import_module(f"rl_engine.models.glm_loop.{name}")
+        canonical = importlib.import_module(f"rl_engine.validation.fixtures.glm_loop.{name}")
+        assert model_module is canonical
+    entrypoint = importlib.import_module("rl_engine.entrypoints.glm54_fixture")
+    assert callable(entrypoint.main)

@@ -322,3 +322,52 @@ def test_corrupted_config_fails_tiny_reference():
         tiny_reference.tiny_reference_forward(torch.tensor([0, 1]), config=bad2)
     with pytest.raises((fixture.FixtureError, tiny_reference.TinyReferenceError)):
         tiny_reference.make_tiny_weights(bad1)
+
+
+def test_sequence_inputs_validate_integer_ids_before_cast(trace):
+    assert tiny_reference.tiny_traces_equal(
+        trace, tiny_reference.tiny_reference_forward([0, 1, 2, 3])
+    )
+    assert tiny_reference.tiny_traces_equal(
+        trace, tiny_reference.tiny_reference_forward((0, 1, 2, 3))
+    )
+    for bad in (
+        [-0.5, 1.9],
+        [True, False],
+        [0.0, 1.0],
+        [0, 128],
+        [-1, 0],
+        [],
+        ["0", "1"],
+        "0123",
+        b"\x00\x01",
+        5,
+    ):
+        with pytest.raises(tiny_reference.TinyReferenceError):
+            tiny_reference.tiny_reference_forward(bad)
+
+
+def test_routing_stream_rejects_fractional_and_boolean_ids(trace):
+    visit, layer = 0, 3
+    rows = trace.routing_streams[visit][layer]
+    assert rows
+
+    def corrupted_streams(row: tuple) -> dict:
+        streams = {v: dict(entries) for v, entries in trace.routing_streams.items()}
+        streams[visit][layer] = (row,) + tuple(rows[1:])
+        return streams
+
+    first = rows[0]
+    for bad_row in (
+        (first[0] + 0.5,) + first[1:],
+        (True,) + first[1:],
+        (4,) + first[1:],
+        first[::-1] if len(set(first)) == len(first) else (first[0], first[0]),
+    ):
+        tampered = dataclasses.replace(trace, routing_streams=corrupted_streams(bad_row))
+        with pytest.raises(tiny_reference.TinyReferenceError):
+            tiny_reference.validate_tiny_trace(tampered)
+    with pytest.raises(tiny_reference.TinyReferenceError):
+        tiny_reference.validate_expert_ids([[0.5, 1]], 4)
+    with pytest.raises(tiny_reference.TinyReferenceError):
+        tiny_reference.validate_expert_ids([True, False], 4)

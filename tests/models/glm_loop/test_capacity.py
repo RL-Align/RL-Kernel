@@ -497,3 +497,105 @@ def test_budget_cli_json_and_stability(capsys):
     b = json.dumps(capacity.analyze_capacity("S3"), sort_keys=True)
     assert a == b
     assert math.isfinite(capacity.analyze_capacity("S5")["dimensions"]["hbm"]["total_gib"])
+
+
+def test_device_input_validation_and_provenance_validation():
+    with pytest.raises(ValueError, match="nominal_gb"):
+        capacity.analyze_capacity("S3", device={"nominal_gb": True})
+    with pytest.raises(ValueError, match="safety_fraction"):
+        capacity.analyze_capacity("S3", device={"safety_fraction": True})
+    with pytest.raises(ValueError, match="nominal_gb"):
+        capacity.analyze_capacity("S3", device={"nominal_gb": "96"})
+    with pytest.raises(ValueError, match="safety_fraction"):
+        capacity.analyze_capacity("S3", device={"safety_fraction": "0.9"})
+    with pytest.raises(ValueError, match="provenance"):
+        capacity.analyze_capacity("S3", provenance="official")
+    with pytest.raises(ValueError, match="seed"):
+        capacity.analyze_capacity("S3", seed=True)
+    sliced = capacity.analyze_capacity("S3", provenance="sliced", seed=7)
+    assert sliced["fixture"]["provenance"] == "sliced"
+    assert sliced["fixture"]["seed"] is None
+    synthetic = capacity.analyze_capacity("S3", provenance="synthetic", seed=7)
+    assert synthetic["fixture"]["seed"] == 7
+
+
+def test_validation_report_requires_complete_boolean_checks():
+    assert capacity.REQUIRED_VALIDATION_CHECKS == ("cpu_tests", "fixture_validate")
+    inputs = _pass_inputs()
+
+    partial = copy.deepcopy(inputs)
+    partial["checks"] = {"cpu_tests": True}
+    report = capacity.build_validation_report(scenario="S3", **partial)
+    assert report["status"] == "pending"
+    assert "checks.fixture_validate" in report["missing_inputs"]
+    assert report["blocking_reasons"] == []
+
+    partial = copy.deepcopy(inputs)
+    partial["checks"] = {"fixture_validate": True}
+    report = capacity.build_validation_report(scenario="S3", **partial)
+    assert report["status"] == "pending"
+    assert "checks.cpu_tests" in report["missing_inputs"]
+
+    empty = copy.deepcopy(inputs)
+    empty["checks"] = {}
+    report = capacity.build_validation_report(scenario="S3", **empty)
+    assert report["status"] == "pending"
+    assert "checks" in report["missing_inputs"]
+
+    for bad_value in ("false", "true", 1, 0, None, [True]):
+        invalid = copy.deepcopy(inputs)
+        invalid["checks"] = {"cpu_tests": bad_value, "fixture_validate": True}
+        with pytest.raises(ValueError, match="checks.cpu_tests must be a boolean"):
+            capacity.build_validation_report(scenario="S3", **invalid)
+
+    failed = copy.deepcopy(inputs)
+    failed["checks"] = {"fixture_validate": False}
+    report = capacity.build_validation_report(scenario="S3", **failed)
+    assert report["status"] == "blocked"
+    assert "check_failed:fixture_validate" in report["blocking_reasons"]
+    # Blocked takes priority over the missing required check key.
+    assert "checks.cpu_tests" in report["missing_inputs"]
+
+    both_failed = copy.deepcopy(inputs)
+    both_failed["checks"] = {"fixture_validate": False, "cpu_tests": False}
+    report = capacity.build_validation_report(scenario="S3", **both_failed)
+    assert report["status"] == "blocked"
+    assert "check_failed:fixture_validate" in report["blocking_reasons"]
+    assert "check_failed:cpu_tests" in report["blocking_reasons"]
+
+    extra_ok = copy.deepcopy(inputs)
+    extra_ok["checks"] = {"cpu_tests": True, "fixture_validate": True, "manifest": True}
+    assert capacity.build_validation_report(scenario="S3", **extra_ok)["status"] == "pass"
+
+
+def test_budget_cli_rejects_scenario_all_with_measured_json(capsys):
+    measured_json = json.dumps({"hbm_peak_gib": 50.0})
+    with pytest.raises(SystemExit) as excinfo:
+        capacity.main(["--scenario", "all", "--json", "--measured-json", measured_json])
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "cannot be combined with --scenario all" in captured.err
+    # The rejected form would otherwise have overridden S5 (tight -> fits).
+    assert capacity.analyze_capacity("S5")["verdict"] == "tight"
+    assert capacity.analyze_capacity("S5", measured={"hbm_peak_gib": 50.0})["verdict"] == "fits"
+    with pytest.raises(SystemExit) as excinfo:
+        capacity.run_budget_cli(["--scenario", "S3", "--measured-json", "not-json"])
+    assert excinfo.value.code == 2
+    assert "not valid JSON" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as excinfo:
+        capacity.run_budget_cli(["--scenario", "S3", "--measured-json", "[1, 2]"])
+    assert excinfo.value.code == 2
+    assert "must be a JSON object" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as excinfo:
+        capacity.main(["--scenario", "S3", "--measured-json", '{"hbm_peak_gib": "x"}'])
+    assert excinfo.value.code == 2
+    # Single scenario measured overrides still work, including human output.
+    assert (
+        capacity.main(["--scenario", "S3", "--measured-json", json.dumps({"hbm_peak_gib": 86.0})])
+        == 0
+    )
+    human = capsys.readouterr().out
+    assert "analytic_total" in human
+    assert "measured_peak_hbm_gib=86.000" in human
+    assert "blocked" in human
