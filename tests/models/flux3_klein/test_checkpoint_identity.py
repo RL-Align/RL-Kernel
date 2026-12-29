@@ -51,10 +51,10 @@ def json_digest(value):
 def test_release_pins():
     """The pinned JSON files and fixtures have stable digests."""
     assert (
-        json_digest(RELEASE) == "8adc9f3c65fda3f28a9ee706c30f05eea65a44e2b95bce877f93dddcebad4765"
+        json_digest(RELEASE) == "b26457ad8b2230f753204739d5349dad32b016cb05f5bd3bcab5558b84de5575"
     )
     assert (
-        json_digest(F3K) == "6667fede2af0a4a4af019383a3833c2ba1eb64b540aa3ed34810884a6ef73b30"
+        json_digest(F3K) == "616066874b8eb232ab52c87ef83a104c5ffa315623d1382119e0b15a03eaf1bc"
     )
 
 
@@ -77,17 +77,34 @@ def test_fixtures():
         assert fixture["height"] == pixels
         assert fixture["width"] == pixels
         assert fixture["image_tokens"] == (pixels // 16) ** 2
+        assert fixture["latent_grid"] == [pixels // 16, pixels // 16, 128]
         assert fixture["num_inference_steps"] == 10
         assert fixture["guidance_scale"] == 3.5
         assert fixture["noise_level"] == 0.7
         assert fixture["sde_num_steps"] == 1
         assert fixture["sde_candidate_steps"] == [1, 2]
+        assert fixture["sde_step_indices"] == [1]
         assert len(fixture["schedule"]["sigmas"]) == 11
         assert len(fixture["schedule"]["timesteps"]) == 10
         assert len(fixture["cases"]) == 4
-        assert all(case["prompt"] for case in fixture["cases"])
-        assert any(case["negative_prompt"] for case in fixture["cases"])
-        assert all(set(case) == {"seed", "prompt", "negative_prompt"} for case in fixture["cases"])
+        assert all(case["prompt"] and case["negative_prompt"] for case in fixture["cases"])
+        assert all(
+            set(case)
+            == {
+                "seed",
+                "prompt",
+                "prompt_ids",
+                "negative_prompt",
+                "negative_prompt_ids",
+                "prompt_padded_length",
+                "negative_prompt_padded_length",
+            }
+            for case in fixture["cases"]
+        )
+        assert all(case["prompt_ids"] != case["negative_prompt_ids"] for case in fixture["cases"])
+        assert all(case["prompt_ids"][-3:] == [151644, 77091, 198] for case in fixture["cases"])
+        assert all(case["prompt_padded_length"] % 80 == 0 for case in fixture["cases"])
+        assert all(case["negative_prompt_padded_length"] % 80 == 0 for case in fixture["cases"])
         assert schedule(fixture["schedule"]["alpha"]) == fixture["schedule"]["sigmas"]
 
 
@@ -143,6 +160,26 @@ def test_wrong_config(root):
     config["dit"]["hidden"] += 8
     path.write_text(json.dumps(config))
     with pytest.raises(ValueError, match="dit config differs"):
+        verify_headers(root)
+
+
+def test_step_distilled_config_rejected(root):
+    """The step-distilled Klein package carries flow_map=true and is rejected."""
+    path = root / "config.json"
+    config = json.loads(path.read_bytes())
+    config["dit"]["flow_map"] = True
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="config.json: root config differs"):
+        verify_headers(root)
+
+
+def test_wrong_transformer_config(root):
+    """The diffusers transformer config is pinned as well."""
+    path = root / "transformer/config.json"
+    config = json.loads(path.read_bytes())
+    config["flow_map"] = True
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="transformer/config.json: config differs"):
         verify_headers(root)
 
 

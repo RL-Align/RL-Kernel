@@ -2317,5 +2317,6 @@
       "size": 2117,
       "git_blob_sha1": "7abcd59b2383356f14f66f0b74a220d29f07e6e5"
     }
-  }
+  },
+  "gated_file_note": "README.md and modular_model_index.json are gated-only text files; they are recorded by official file size and git blob SHA-1, not SHA-256, because their bytes are not published without accepting the FLUX Kommunity License. All other published files have SHA-256 pins in files."
 }
