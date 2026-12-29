@@ -186,12 +186,17 @@ def test_frozen_weight(roundings, width, eps, monkeypatch):
     monkeypatch.setattr(rmsnorm, "reduce_rows_fp32", sums)
     hidden, weight = make_inputs(16, width)
     grad = hidden.flip(0)
-    _, dx, _ = run_backward(partial(NORMS[roundings], eps=eps), hidden, weight, grad)
+    dx = run_backward(partial(NORMS[roundings], eps=eps), hidden, weight, grad)[1]
     sums.assert_called_once()
     # The second form multiplies by the weight outside the recorded kernel.
-    assert len(snapshot_backward_runtime()["rms_norm"]["kernel_ids"]) == 3 - roundings
+    kernel_ids = [
+        "rl_engine.backends.shared.triton.norm.rmsnorm._rmsnorm_bwd_dx_kernel",
+        "rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32",
+    ]
+    recorded = snapshot_backward_runtime()["rms_norm"]["kernel_ids"]
+    assert recorded == kernel_ids[: 3 - roundings]
     hidden.requires_grad_()
     NORMS[roundings](hidden, weight, eps=eps).backward(grad)
     sums.assert_called_once()
-    assert len(snapshot_backward_runtime()["rms_norm"]["kernel_ids"]) == 1
+    assert snapshot_backward_runtime()["rms_norm"]["kernel_ids"] == kernel_ids[:1]
     assert bits_equal(hidden.grad, dx)

@@ -180,24 +180,22 @@ class _WeightProduct(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, normed, weight):
-        ctx.save_for_backward(normed if ctx.needs_input_grad[1] else None, weight)
+        ctx.save_for_backward(normed, weight)
         return normed * weight
 
     @staticmethod
     def backward(ctx, grad_out):
         normed, weight = ctx.saved_tensors
-        dw = None
-        if ctx.needs_input_grad[1]:
-            rows = (grad_out.float() * normed).reshape(-1, weight.numel())
-            dw = _weight_gradient(rows, weight)
-        return grad_out * weight, dw
+        rows = (grad_out.float() * normed).reshape(-1, weight.numel())
+        return grad_out * weight, _weight_gradient(rows, weight)
 
 
 class TwoRoundingsOp:
     """RMSNorm that rounds to the dtype of ``x`` before and after the weight."""
 
     def __call__(self, x, weight, *, eps: float):
-        return _WeightProduct.apply(self._normalization(x, weight, eps), weight)
+        normed = self._normalization(x, weight, eps)
+        return _WeightProduct.apply(normed, weight) if weight.requires_grad else normed * weight
 
     def parameter_vjp_contributions_fp32(self, *, x, weight, grad_output, eps: float):
         return {"weight": grad_output.float() * self._normalization(x, weight, eps)}
