@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Wan 2.1/2.2 text-to-video block assembly (RFC #1352, row 14)."""
+"""Shared Wan attention and FFN block with optional unmerged LoRA (RFC #1352)."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import Tensor
@@ -17,9 +17,40 @@ if TYPE_CHECKING:
     from diffusers.models.transformers.transformer_wan import WanAttention, WanTransformerBlock
 
 
+def _projections(block: WanTransformerBlock) -> tuple[Any, ...]:
+    def attention(attn: WanAttention) -> tuple[Any, ...]:
+        return attn.to_q, attn.to_k, attn.to_v, attn.to_out[0]
+
+    return (
+        *attention(block.attn1),
+        *attention(block.attn2),
+        block.ffn.net[0].proj,
+        block.ffn.net[2],
+    )
+
+
+def _lora_factors(layer: Any) -> tuple[Tensor, Tensor, float] | None:
+    active = layer.active_adapters
+    if layer.merged or len(active) > 1:
+        raise ValueError("Expected at most one active, unmerged LoRA adapter")
+    if layer.disable_adapters or not active:
+        return None
+    name = active[0]
+    if (
+        name not in layer.lora_A
+        or name in layer.lora_variant
+        or layer.lora_B[name].bias is not None
+    ):
+        raise ValueError("Expected standard LoRA without adapter bias")
+    dropout = layer.lora_dropout[name]
+    if dropout.training and isinstance(dropout, torch.nn.Dropout) and dropout.p:
+        raise ValueError("Expected zero LoRA dropout during training")
+    return layer.lora_A[name].weight, layer.lora_B[name].weight, layer.scaling[name]
+
+
 @dataclass(frozen=True)
 class WanBlockOps:
-    """Operators for base BF16 Wan blocks with plain Linear projections."""
+    """BF16 Wan operators. Plain and adapted projections can coexist in one block."""
 
     linear: Callable[..., Tensor]
     rmsnorm: Callable[..., Tensor]
@@ -29,10 +60,14 @@ class WanBlockOps:
     modulate: Callable[..., tuple[Tensor, Tensor]]
     residual: Callable[..., Tensor]
     ffn_up: Callable[..., Tensor]
+    lora_linear: Callable[..., Tensor] | None = None
+    lora_ffn_up: Callable[..., Tensor] | None = None
 
     @classmethod
-    def cuda(cls, *, rotate: Callable[[Tensor, Tensor, Tensor], Tensor]) -> WanBlockOps:
-        """Bind the CUDA operators once. The caller supplies the Row 05 rotation."""
+    def cuda(
+        cls, *, rotate: Callable[[Tensor, Tensor, Tensor], Tensor], lora: bool = False
+    ) -> WanBlockOps:
+        """Bind the CUDA operators. The caller supplies the RoPE rotation."""
         from rl_engine.backends.cuda.gemm.wan_ffn_up_gelu import wan_ffn_up_gelu
         from rl_engine.backends.cuda.gemm.wan_token_linear import wan_token_linear
         from rl_engine.backends.cuda.model_specific.wan import WanAttentionFA4
@@ -43,6 +78,12 @@ class WanBlockOps:
             wan_gated_residual,
         )
 
+        if lora:
+            from rl_engine.backends.cuda.gemm.wan_lora_linear import (
+                wan_lora_ffn_up_gelu,
+                wan_lora_linear,
+            )
+
         return cls(
             linear=wan_token_linear,
             rmsnorm=RMSNormCudaOp(),
@@ -52,6 +93,8 @@ class WanBlockOps:
             modulate=wan_adaln_modulate,
             residual=wan_gated_residual,
             ffn_up=wan_ffn_up_gelu,
+            lora_linear=wan_lora_linear if lora else None,
+            lora_ffn_up=wan_lora_ffn_up_gelu if lora else None,
         )
 
     def bind(self, block: WanTransformerBlock) -> Callable[..., Tensor]:
@@ -60,18 +103,35 @@ class WanBlockOps:
             raise ValueError("Wan image conditioning is unsupported by the T2V block")
         if isinstance(block.norm2, torch.nn.Identity):
             raise ValueError("Wan requires cross_attn_norm=True")
+        factors: set[Any] = set()
         for name, module in block.named_modules():
-            if hasattr(module, "lora_A"):
-                raise ValueError(f"{name}: remove the LoRA wrapper before binding the Wan block")
+            if not hasattr(module, "lora_A"):
+                continue
+            if self.lora_linear is None or self.lora_ffn_up is None:
+                raise ValueError(f"{name}: enable LoRA before binding a LoRA wrapper")
+            from peft.tuners.lora import Linear as LoraLinear
+
+            if type(module) is not LoraLinear or type(module.base_layer) is not torch.nn.Linear:
+                raise TypeError(f"{name}: expected a PEFT Linear wrapping a plain Linear")
+            factors.update(a.weight for a in module.lora_A.values())
+            factors.update(b.weight for b in module.lora_B.values())
+            _lora_factors(module)
         for name, param in block.named_parameters():
+            if param.dtype == torch.float32 and param in factors:
+                continue
             if param.dtype != torch.bfloat16:
                 raise TypeError(f"{name}: expected BF16, got {param.dtype}")
-        return partial(self._forward, block)
+        return partial(self._forward, block, _projections(block))
 
-    def _project(self, x: Tensor, layer: torch.nn.Module, *, gelu: bool = False) -> Tensor:
-        # Reading raw weights would bypass a wrapper installed after binding.
+    def _project(self, x: Tensor, layer: Any, *, gelu: bool = False) -> Tensor:
         if type(layer) is not torch.nn.Linear:
-            raise TypeError("Wan requires plain Linear projections without LoRA wrappers")
+            lora_op = self.lora_ffn_up if gelu else self.lora_linear
+            if lora_op is None:
+                raise TypeError("Expected plain Linear projections without LoRA wrappers")
+            factors = _lora_factors(layer)
+            if factors is not None:
+                return lora_op(x, layer.weight, *factors, layer.bias)
+            layer = layer.base_layer
         op = self.ffn_up if gelu else self.linear
         return op(x, layer.weight, layer.bias)
 
@@ -101,15 +161,19 @@ class WanBlockOps:
     def _forward(
         self,
         block: WanTransformerBlock,
+        projections: tuple[torch.nn.Module, ...],
         hidden_states: Tensor,
         encoder_hidden_states: Tensor,
         time_proj: Tensor,
         rotary_emb: tuple[Tensor, Tensor],
     ) -> Tensor:
-        """Run a base Diffusers block with projected text and [B, 6, H] time_proj.
+        """Run the Wan core with projected text and [B, 6, H] time_proj.
 
-        The two FP32 RoPE tables hold one value per adjacent channel pair.
+        The FP32 RoPE tables hold one value per adjacent channel pair.
+        The caller handles VACE control projections and hint addition.
         """
+        if _projections(block) != projections:
+            raise TypeError("Replaced a layer or LoRA wrapper; rebind the block")
         inputs = (hidden_states, encoder_hidden_states, time_proj)
         if any(t.dtype != torch.bfloat16 for t in inputs):
             raise TypeError("Wan hidden states, text and time_proj must be BF16")
@@ -125,6 +189,5 @@ class WanBlockOps:
         x = x + self._attention(block.attn2, normed, encoder_hidden_states)
 
         normed, gate = self.modulate(x, time_proj, table, slot=1, eps=block.norm3.eps)
-        up = cast(torch.nn.Linear, block.ffn.net[0].proj)
-        activated = self._project(normed, up, gelu=True)
+        activated = self._project(normed, block.ffn.net[0].proj, gelu=True)
         return self.residual(x, self._project(activated, block.ffn.net[2]), gate)

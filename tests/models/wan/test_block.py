@@ -27,18 +27,48 @@ def _block(heads, width, ffn, device, *, cross_attn_norm=True):
 
 
 def _rotate(x, cos, sin):
-    # Test-only adjacent-pair rotation using the compact Row 05 tables.
+    # Test-only adjacent-pair rotation using compact [S, D/2] tables.
     a, b = x.unflatten(-1, (-1, 2)).unbind(-1)
     c, s = cos.unsqueeze(-2), sin.unsqueeze(-2)
     return torch.stack((a * c - b * s, a * s + b * c), dim=-1).flatten(-2).to(x.dtype)
 
 
 def _rotate_fp32(x, cos, sin):
-    # Row 05 accumulates both terms of the transposed rotation before casting dX.
     return _rotate(x.float(), cos, sin).to(x.dtype)
 
 
-def _native_ops():
+def _add_lora(block, adapter, *, dropout=0.0):
+    peft = pytest.importorskip("peft")
+    targets = ["to_q", "to_k", "to_v", "to_out.0"]
+    if adapter == "wan":
+        targets.extend(["ffn.net.0.proj", "ffn.net.2"])
+    rank, alpha = (16, 24) if adapter == "wan" else (32, 32)
+    config = peft.LoraConfig(
+        r=rank,
+        lora_alpha=alpha,
+        target_modules=targets,
+        lora_dropout=dropout,
+        init_lora_weights=False,
+    )
+    peft.inject_adapter_in_model(config, block, adapter_name=adapter)
+    if adapter == "wan":
+        for layer in block.modules():
+            if hasattr(layer, "lora_A"):
+                # Exercise FP32 values that cannot already be represented in BF16.
+                layer.lora_A[adapter].float().reset_parameters()
+                layer.lora_B[adapter].float().reset_parameters()
+
+
+def _native_ops(*, lora=False):
+    def lora_linear(x, w, a, b, scale, bias):
+        # Match native PEFT rounding in this CPU wiring check.
+        base = F.linear(x, w, bias)
+        delta = F.linear(F.linear(x.to(a.dtype), a), b)
+        return (base + delta * scale).to(x.dtype)
+
+    def lora_ffn_up(*args):
+        return F.gelu(lora_linear(*args), approximate="tanh")
+
     def modulate(x, time, table, **kwargs):
         y, gate = wan_adaln_modulate_reference_fp32(x, time, table, **kwargs)
         return y.to(x.dtype), gate
@@ -59,12 +89,29 @@ def _native_ops():
         modulate=modulate,
         residual=lambda x, y, gate: wan_gated_residual_reference_fp32(x, y, gate).to(x.dtype),
         ffn_up=lambda x, w, b: F.gelu(F.linear(x, w, b), approximate="tanh"),
+        lora_linear=lora_linear if lora else None,
+        lora_ffn_up=lora_ffn_up if lora else None,
     )
 
 
-def test_block_wiring_matches_diffusers():
+def _check_forward_and_grads(actual, expected, leaves):
+    assert_bits_equal(actual, expected)
+    dy = torch.randn_like(expected)
+    grads = torch.autograd.grad(actual, leaves, dy)
+    reference = torch.autograd.grad(expected, leaves, dy)
+    for grad, ref in zip(grads, reference, strict=True):
+        assert_bits_equal(grad, ref)
+
+
+@pytest.mark.parametrize("adapter", [None, "wan", "vace"])
+def test_block_wiring_matches_diffusers(adapter):
     torch.manual_seed(1352)
     block = _block(2, 32, 64, "cpu")
+    if adapter:
+        _add_lora(block, adapter)
+        # VACE's recorded scale is 1. Exercise a per-layer, non-power-of-two scale.
+        if adapter == "vace":
+            block.attn1.to_q.set_scale(adapter, 0.7)
     x, text, time = (
         torch.randn(2, n, 32, dtype=torch.bfloat16, requires_grad=True) for n in (7, 5, 6)
     )
@@ -72,17 +119,15 @@ def test_block_wiring_matches_diffusers():
     rope = (phase.cos(), phase.sin())
     native_rope = tuple(t.repeat_interleave(2, -1)[None, :, None, :] for t in rope)
     expected = block(x, text, time, native_rope)
-    ops = _native_ops()
+    ops = _native_ops(lora=bool(adapter))
     forward = ops.bind(block)
     actual = forward(x, text, time, rope)
-    assert_bits_equal(actual, expected)
+    trainable = [p for p in block.parameters() if p.requires_grad]
+    _check_forward_and_grads(actual, expected, (x, text, time, *trainable))
 
-    leaves = (x, text, time, *block.parameters())
-    dy = torch.randn_like(x)
-    grads = torch.autograd.grad(actual, leaves, dy)
-    native = torch.autograd.grad(expected, leaves, dy)
-    for grad, ref in zip(grads, native, strict=True):
-        assert_bits_equal(grad, ref)
+    if adapter:
+        assert len(trainable) == (20 if adapter == "wan" else 16)
+        return
 
     with pytest.raises(ValueError, match="FP32 RoPE"):
         forward(x, text, time, tuple(t.bfloat16() for t in rope))
@@ -114,12 +159,57 @@ def test_block_wiring_matches_diffusers():
         ops.bind(block)
 
 
+def test_lora_state_after_binding():
+    torch.manual_seed(1352)
+    block = _block(2, 32, 64, "cpu")
+    ops = _native_ops(lora=True)
+    phase = torch.randn(7, 8)
+    x, text, time = (torch.randn(1, n, 32, dtype=torch.bfloat16) for n in (7, 5, 6))
+    args = x, text, time, (phase.cos(), phase.sin())
+    base = ops.bind(block)
+    expected = base(*args)
+    _add_lora(block, "wan", dropout=0.1)
+    with pytest.raises(TypeError, match="rebind"):
+        base(*args)
+    block.eval()
+    forward = ops.bind(block)
+    assert not torch.equal(forward(*args), expected)
+
+    layer = block.attn1.to_q
+    block.attn1.to_q = layer.base_layer
+    with pytest.raises(TypeError, match="rebind"):
+        forward(*args)
+    block.attn1.to_q = layer
+
+    layers = [m for m in block.modules() if hasattr(m, "lora_A")]
+    for projection in layers:
+        projection.enable_adapters(False)
+    assert_bits_equal(forward(*args), expected)
+    for projection in layers:
+        projection.enable_adapters(True)
+
+    block.train()
+    with pytest.raises(ValueError, match="dropout"):
+        forward(*args)
+    block.eval()
+    layer.set_adapter(["wan", "other"])
+    with pytest.raises(ValueError, match="one active"):
+        ops.bind(block)
+    layer.set_adapter("wan")
+    layer.merge()
+    with pytest.raises(ValueError, match="unmerged"):
+        forward(*args)
+
+
 @pytest.mark.cuda_only
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_block_cuda_cfg_batch_invariance():
+@pytest.mark.parametrize("adapter", [None, "wan"])
+def test_block_cuda_cfg_batch_invariance(adapter):
     torch.manual_seed(1352)
     block = _block(12, 1536, 8960, "cuda")
-    ops = WanBlockOps.cuda(rotate=_rotate_fp32)
+    if adapter:
+        _add_lora(block, adapter)
+    ops = WanBlockOps.cuda(rotate=_rotate_fp32, lora=bool(adapter))
     forward = ops.bind(block)
     phase = torch.randn(129, 64, device="cuda")
     rope = (phase.cos(), phase.sin())
@@ -131,7 +221,8 @@ def test_block_cuda_cfg_batch_invariance():
     text = torch.randn(2, 512, 1536, device="cuda", dtype=torch.bfloat16)
     inputs = tuple(t.requires_grad_() for t in (x, text, time))
     dy = torch.randn_like(x)
-    leaves = (*inputs, *block.parameters())
+    trainable = {name: p for name, p in block.named_parameters() if p.requires_grad}
+    leaves = (*inputs, *trainable.values())
 
     q, dout = (t.unflatten(-1, (12, 128)) for t in (x, dy))
     dq = torch.autograd.grad(ops.rotate(q, *rope), q, dout)[0]
@@ -142,11 +233,11 @@ def test_block_cuda_cfg_batch_invariance():
         return out, *torch.autograd.grad(out, leaves, dy)
 
     batch = run()
-    names = ("out", "hidden", "text", "time", *dict(block.named_parameters()))
+    names = ("out", "hidden", "text", "time", *trainable)
     for name, value, repeat in zip(names, batch, run(), strict=True):
-        assert value.dtype == torch.bfloat16, name
+        assert value.dtype == (torch.float32 if ".lora_" in name else torch.bfloat16), name
         assert_bits_equal(value, repeat, name=name)
-        assert torch.count_nonzero(value), name
+        assert torch.isfinite(value).all() and torch.count_nonzero(value), name
 
     for i in range(2):
         row = slice(i, i + 1)
@@ -155,3 +246,20 @@ def test_block_cuda_cfg_batch_invariance():
         dx = torch.autograd.grad(y, single, dy[row])
         for merged, alone in zip(batch[:4], (y, *dx), strict=True):
             assert_bits_equal(merged[row], alone)
+
+    if adapter:
+        from rl_engine.backends.cuda.gemm.wan_lora_linear import (
+            wan_lora_ffn_up_gelu,
+            wan_lora_linear,
+        )
+
+        # A repeatable projection can still have the wrong scale or miss GELU.
+        for layer, gelu, direct in (
+            (block.attn1.to_q, False, wan_lora_linear),
+            (block.ffn.net[0].proj, True, wan_lora_ffn_up_gelu),
+        ):
+            layer.scaling[adapter] = 0.7
+            a, b = layer.lora_A[adapter].weight, layer.lora_B[adapter].weight
+            expected = direct(x, layer.weight, a, b, 0.7, layer.bias)
+            actual = ops._project(x, layer, gelu=gelu)
+            _check_forward_and_grads(actual, expected, (x, a, b))
