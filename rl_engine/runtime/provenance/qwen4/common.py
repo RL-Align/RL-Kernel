@@ -169,7 +169,8 @@ QSA_INDEXER_KV_HEADS = int(qwen4_spec.OFFICIAL_FINGERPRINT["indexer_kv_heads"])
 QSA_INDEXER_HEAD_DIM = int(qwen4_spec.OFFICIAL_FINGERPRINT["indexer_head_dim"])
 
 # NVFP4 one-head row layout derived from the pinned head dim and scale group size:
-# 256 values pack into 128 bytes plus 16 e4m3 scale bytes.
+# QSA_HEAD_DIM // 2 packed bytes plus QSA_HEAD_DIM // NVFP4_SCALE_GROUP_SIZE e4m3
+# scale bytes (see NVFP4_PACKED_BYTES / NVFP4_SCALE_BYTES below).
 NVFP4_SCALE_GROUP_SIZE = int(qwen4_spec.TEXT_SEMANTICS["kv_scale_group_size"])
 
 NVFP4_PACKED_BYTES = QSA_HEAD_DIM // 2

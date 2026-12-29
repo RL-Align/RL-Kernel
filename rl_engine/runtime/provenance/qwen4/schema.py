@@ -1126,7 +1126,7 @@ class PLECacheReadback:
         layers = _coerce_layers(self.layers, PLELayerReadback, "PLECacheReadback")
         ids = [layer.layer_id for layer in layers]
         if len(ids) > 1 or any(layer_id != PLE_LAYER_ID for layer_id in ids):
-            raise ValueError("PLE cache supports at most layer 2")
+            raise ValueError(f"PLE cache supports at most layer {PLE_LAYER_ID}")
         object.__setattr__(self, "layers", layers)
         if layers:
             layer = layers[0]
