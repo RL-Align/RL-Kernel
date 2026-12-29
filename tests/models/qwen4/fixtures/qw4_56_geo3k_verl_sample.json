@@ -1,0 +1,21 @@
+{
+  "data_source": "hiyouga/geometry3k",
+  "prompt": [
+    {
+      "role": "user",
+      "content": "<image>\nFind the measure of angle x. You FIRST think about the reasoning process as an internal monologue and then provide the final answer. The reasoning process MUST BE enclosed within <think> </think> tags. The final answer MUST BE put in \\boxed{}."
+    }
+  ],
+  "images": ["qw4_56_solid_64.png"],
+  "ability": "math",
+  "reward_model": {
+    "style": "rule",
+    "ground_truth": "42"
+  },
+  "extra_info": {
+    "split": "train",
+    "index": 0,
+    "answer": "42",
+    "question": "Find the measure of angle x."
+  }
+}

@@ -1,0 +1,192 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B",
+  "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+  "layer_prefix": "model.language_model.layers.1.ple.",
+  "logical_rows": 160003086,
+  "global_padded_rows": 160003584,
+  "rows_per_shard": 1250028,
+  "runtime_padded_rows_per_shard": 1250304,
+  "checkpoint_rows_per_shard": [
+    1250028
+  ],
+  "shard_count": 128,
+  "head_count": 16,
+  "head_dim": 128,
+  "head_vocab_sizes": [
+    10000019,
+    10000079,
+    10000103,
+    10000121,
+    10000139,
+    10000141,
+    10000169,
+    10000189,
+    10000223,
+    10000229,
+    10000247,
+    10000253,
+    10000261,
+    10000271,
+    10000303,
+    10000339
+  ],
+  "head_offsets": [
+    0,
+    10000019,
+    20000098,
+    30000201,
+    40000322,
+    50000461,
+    60000602,
+    70000771,
+    80000960,
+    90001183,
+    100001412,
+    110001659,
+    120001912,
+    130002173,
+    140002444,
+    150002747
+  ],
+  "convolution_dilation": 3,
+  "convolution_history": 9,
+  "non_table_tensors": {
+    "model.language_model.layers.1.ple.conv1d.weight": {
+      "shape": [
+        8192,
+        1,
+        4
+      ],
+      "dtype": "BF16"
+    },
+    "model.language_model.layers.1.ple.key_proj.weight": {
+      "shape": [
+        8192,
+        2048
+      ],
+      "dtype": "BF16"
+    },
+    "model.language_model.layers.1.ple.norm_conv.weight": {
+      "shape": [
+        8192
+      ],
+      "dtype": "BF16"
+    },
+    "model.language_model.layers.1.ple.norm_key.weight": {
+      "shape": [
+        8192
+      ],
+      "dtype": "BF16"
+    },
+    "model.language_model.layers.1.ple.norm_query.weight": {
+      "shape": [
+        8192
+      ],
+      "dtype": "BF16"
+    },
+    "model.language_model.layers.1.ple.ple_embedding.layer_multipliers": {
+      "shape": [
+        3
+      ],
+      "dtype": "I64"
+    },
+    "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets": {
+      "shape": [
+        16
+      ],
+      "dtype": "I64"
+    },
+    "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes": {
+      "shape": [
+        16
+      ],
+      "dtype": "I64"
+    },
+    "model.language_model.layers.1.ple.value_proj.weight": {
+      "shape": [
+        2048,
+        2048
+      ],
+      "dtype": "BF16"
+    }
+  },
+  "evidence": "Sampled rows and six full tensors. Synthetic hidden state, local placements only.",
+  "multipliers": [
+    23703573157769,
+    20109073645365,
+    8052911324071
+  ],
+  "sample": {
+    "ids": [
+      0,
+      1250027,
+      1250028,
+      4616835,
+      6832071,
+      10000019,
+      10467095,
+      15333894,
+      20000098,
+      26176495,
+      27925815,
+      30000201,
+      31021480,
+      39516527,
+      40000322,
+      44118742,
+      45177433,
+      50000461,
+      56690577,
+      58907606,
+      60000602,
+      65950814,
+      69769714,
+      70000771,
+      72708383,
+      73841048,
+      78751763,
+      78751764,
+      80000960,
+      80001791,
+      80001792,
+      86541683,
+      89894352,
+      90001183,
+      92346686,
+      93859977,
+      100001412,
+      105230173,
+      108332726,
+      110001659,
+      112158805,
+      116537752,
+      120001912,
+      126381521,
+      129023389,
+      130002173,
+      132360036,
+      139781587,
+      140002444,
+      140551015,
+      147505750,
+      150002747,
+      150200405,
+      158753555,
+      158753556,
+      158841176,
+      160003085
+    ],
+    "device": "cuda",
+    "sha256": {
+      "key_proj": "6c536364f11760f0606ec23ac17c3fe58a4097525e2d93d7e13db127de9c5ac1",
+      "value_proj": "e2b3a6604a5a1de502ee7daa8da2cddd9b432586f7d18a54ce8dae3acc9d9644",
+      "norm_key": "434f8f21d633daf36d319b42d00516ef4d31c9d2a7de949b5de230f221c40145",
+      "norm_query": "b226fe13db78f2b813d17362e6d0d04faf4132271d362185f1146ecebc9a830f",
+      "norm_conv": "c53353799806d9281a8980ea1b4115fc592fc63ca27e6333db7d10483eb278be",
+      "conv1d": "340bc9713a0a7b8e2f59faffe7ef807b99eb292f1b1f87278bf0fe36c41a6d4c"
+    },
+    "rows_sha256": "335a729113731cd92bd53100f4bfc7e492514f3637b2661fd6c89cfa87f29763",
+    "output_sha256": "f6a0ff85078c357cd692a5d01501d88b732dabf84a8b7d87d514745418db5454",
+    "history_sha256": "4956729187bc1d5f35403a5235bee689b4a6c4348f5ff12e98b5ea933713f977"
+  }
+}
