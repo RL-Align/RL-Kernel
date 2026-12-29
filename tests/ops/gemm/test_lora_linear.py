@@ -99,13 +99,14 @@ def test_rounding_points():
 
 def test_stacked_weight():
     parts = [make_inputs(256, n) for n in SPLIT]
-    x = parts[0][0]
-    single = [run(x, weight, [pair], dy) for _, weight, pair, dy in parts]
-    weights, pairs, grads = zip(*(p[1:] for p in parts))
-    output, exact, _, *factors = run(x, torch.cat(weights), pairs, torch.cat(grads, dim=1))
-    assert bits_equal(output, torch.cat([s[0] for s in single], dim=1))
-    assert bits_equal(exact, torch.cat([s[1] for s in single], dim=1))
-    for actual, expected in zip(factors, [f for s in single for f in s[3:]], strict=True):
+    x = parts[0][0].view(2, 128, -1)
+    parts = [(weight, [pair], dy.view(2, 128, -1)) for _, weight, pair, dy in parts]
+    single = [run(x, *part) for part in parts]
+    weights, pairs, grads = zip(*parts)
+    stacked = run(x, torch.cat(weights), sum(pairs, []), torch.cat(grads, dim=-1))
+    for i in range(2):
+        assert bits_equal(stacked[i], torch.cat([s[i] for s in single], dim=-1))
+    for actual, expected in zip(stacked[3:], [f for s in single for f in s[3:]], strict=True):
         assert bits_equal(actual, expected)
 
 
