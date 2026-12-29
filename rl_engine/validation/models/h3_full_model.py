@@ -266,10 +266,9 @@ def _strict_boundaries(model, trace, ops, native=frozenset()):
     """Rebind every boundary module to its row: the projections, the token refiner and the
     ``time_embedder`` / ``norm_out`` pair."""
 
-    from rl_engine.runtime.registry import KernelRegistry
+    from rl_engine.runtime.registry import kernel_registry as registry
     from rl_engine.validation.models import h3_refiner
 
-    registry = KernelRegistry()
     try:
         row_ops = {
             name: _cuda_row(registry, row)
@@ -411,24 +410,19 @@ def _packed_rows(model, trace):
     """Bind the available scatter and gather independently and record which rows ran."""
 
     from rl_engine.reference.embedding.index_select import NativeIndexSelectOp
-    from rl_engine.runtime.registry import KernelRegistry, OpBackend
+    from rl_engine.runtime.registry import OpBackend, kernel_registry
     from rl_engine.validation.models import h3_packed_forward as hpf
 
-    registry = KernelRegistry()
-
-    def resolve(name, backend, device):
-        # The registry can fall back to PyTorch. Only count the requested kernel as a bound row.
-        try:
-            op = registry.get_op(name, device=device)
-        except torch.cuda.OutOfMemoryError:
-            raise
-        except (RuntimeError, ImportError):
-            return None
-        if f"{type(op).__module__}.{type(op).__qualname__}" == backend.value:
-            return op
-        return None
-
-    pack = resolve("packed_index_copy", OpBackend.CUDA_PACKED_INDEX_COPY, "cuda")
+    try:
+        pack = kernel_registry.get_op("packed_index_copy", device="cuda")
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except (RuntimeError, ImportError):
+        pack = None
+    # The registry can fall back to PyTorch. Only count the requested kernel as a bound row.
+    got = f"{type(pack).__module__}.{type(pack).__qualname__}"
+    if got != OpBackend.CUDA_PACKED_INDEX_COPY.value:
+        pack = None
     # The output selection is the shared operator's PyTorch reference on every device. It gives
     # the provider's bytes.
     select = NativeIndexSelectOp()

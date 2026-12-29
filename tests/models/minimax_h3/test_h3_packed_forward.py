@@ -401,7 +401,7 @@ def test_the_pack_falls_back_only_for_a_missing_row(monkeypatch, error, op):
 
     monkeypatch.setattr(_Registry, "error", error)
     monkeypatch.setattr(_Registry, "op", op)
-    monkeypatch.setattr(registry, "KernelRegistry", _Registry)
+    monkeypatch.setattr(registry, "kernel_registry", _Registry())
     model, trace = _Model(), hfm.FullModelTrace()
     with hfm._packed_rows(model, trace):
         assert "forward" not in model.__dict__
@@ -413,7 +413,7 @@ def test_an_out_of_memory_error_while_binding_the_pack_raises(monkeypatch):
     from rl_engine.validation.models import h3_full_model as hfm
 
     monkeypatch.setattr(_Registry, "error", torch.cuda.OutOfMemoryError("out of memory"))
-    monkeypatch.setattr(registry, "KernelRegistry", _Registry)
+    monkeypatch.setattr(registry, "kernel_registry", _Registry())
     with pytest.raises(torch.cuda.OutOfMemoryError):
         with hfm._packed_rows(_Model(), hfm.FullModelTrace()):
             pass
