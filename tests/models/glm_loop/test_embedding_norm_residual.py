@@ -4275,6 +4275,333 @@ def test_cuda_canonical_embedding_grad_disabled_smoke() -> None:
         _assert_raw_equal(out, expected)
 
 
+@requires_cuda_rmsnorm
+def test_cuda_canonical_rms_norm_padding_nan() -> None:
+    device = torch.device("cuda")
+    hidden = GLM54_HIDDEN_SIZE
+    generator = torch.Generator(device=device).manual_seed(306)
+    x = torch.randn((3, hidden), generator=generator, device=device, dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    dy = torch.randn((3, hidden), generator=generator, device=device, dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    weight = torch.randn((hidden,), generator=generator, device=device, dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    keys = torch.tensor([[0, 0], [0, 1], [0, 2]], device=device, dtype=torch.long)
+    parameter_id = "layer0.input_layernorm"
+
+    x_ref = x.clone().requires_grad_(True)
+    w_ref = weight.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        out_ref = glm54_canonical_rms_norm(
+            x_ref, w_ref, keys, spec=GLM54_SPEC, parameter_id=parameter_id
+        )
+        out_ref.backward(dy)
+        session.validate_complete()
+    assert x_ref.grad is not None and w_ref.grad is not None
+
+    pad_x = torch.full((2, hidden), float("nan"), device=device, dtype=torch.bfloat16)
+    pad_dy = torch.full((2, hidden), float("nan"), device=device, dtype=torch.bfloat16)
+    x_pad = torch.cat([x, pad_x], dim=0).detach().clone().requires_grad_(True)
+    w_pad = weight.clone().requires_grad_(True)
+    keys_pad = torch.tensor(
+        [[0, 0], [0, 1], [0, 2], [-1, -1], [-1, -1]], device=device, dtype=torch.long
+    )
+    with canonical_backward_session() as session:
+        out_pad = glm54_canonical_rms_norm(
+            x_pad, w_pad, keys_pad, spec=GLM54_SPEC, parameter_id=parameter_id
+        )
+        out_pad.backward(torch.cat([dy, pad_dy], dim=0))
+        session.validate_complete()
+    assert x_pad.grad is not None and w_pad.grad is not None
+    assert torch.isfinite(w_pad.grad).all()
+    assert torch.isfinite(x_pad.grad[:3]).all()
+    _assert_raw_equal(w_pad.grad, w_ref.grad)
+    _assert_raw_equal(out_pad[:3].detach(), out_ref.detach())
+    _assert_raw_equal(x_pad.grad[:3], x_ref.grad)
+
+    finite_pad_dy = _rand_bf16((2, hidden), seed=307, device=device)
+    x_fin = torch.cat([x, x[:2].clone()], dim=0).detach().clone().requires_grad_(True)
+    w_fin = weight.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        out_fin = glm54_canonical_rms_norm(
+            x_fin, w_fin, keys_pad, spec=GLM54_SPEC, parameter_id=parameter_id
+        )
+        out_fin.backward(torch.cat([dy, finite_pad_dy], dim=0))
+        session.validate_complete()
+    assert w_fin.grad is not None
+    _assert_raw_equal(w_fin.grad, w_ref.grad)
+    _assert_raw_equal(out_fin[:3].detach(), out_ref.detach())
+
+
+@requires_cuda_rmsnorm
+def test_cuda_canonical_rms_norm_multi_use_order_swap() -> None:
+    device = torch.device("cuda")
+    hidden = GLM54_HIDDEN_SIZE
+    weight = _rand_bf16((hidden,), seed=311, device=device)
+    x_a = _rand_bf16((3, hidden), seed=312, device=device)
+    x_b = _rand_bf16((3, hidden), seed=313, device=device)
+    dy_a = _rand_bf16((3, hidden), seed=314, device=device)
+    dy_b = _rand_bf16((3, hidden), seed=315, device=device)
+    keys_a = torch.tensor([[0, 0, 0], [0, 0, 1], [0, 1, 0]], device=device, dtype=torch.long)
+    keys_b = torch.tensor([[1, 0, 0], [1, 0, 1], [1, 1, 0]], device=device, dtype=torch.long)
+    parameter_id = "layer0.core.input_layernorm"
+
+    def run_uses(
+        uses: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        order: tuple[str, ...],
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        weight_leaf = weight.clone().requires_grad_(True)
+        leaves = {
+            label: (x.detach().clone().requires_grad_(True), keys, dy)
+            for label, (x, keys, dy) in uses.items()
+        }
+        outputs = []
+        grads = []
+        with canonical_backward_session() as session:
+            for label in order:
+                x_leaf, keys_use, dy_use = leaves[label]
+                outputs.append(
+                    glm54_canonical_rms_norm(
+                        x_leaf,
+                        weight_leaf,
+                        keys_use,
+                        spec=GLM54_SPEC,
+                        parameter_id=parameter_id,
+                    )
+                )
+                grads.append(dy_use)
+            torch.autograd.backward(outputs, grads)
+            session.validate_complete()
+        assert weight_leaf.grad is not None
+        dxs = {}
+        for label, (x_leaf, _, _) in leaves.items():
+            assert x_leaf.grad is not None
+            dxs[label] = x_leaf.grad.detach()
+        return weight_leaf.grad.detach(), dxs
+
+    multi_uses = {"a": (x_a, keys_a, dy_a), "b": (x_b, keys_b, dy_b)}
+    dw_ab, dx_ab = run_uses(multi_uses, ("a", "b"))
+    dw_ba, dx_ba = run_uses(multi_uses, ("b", "a"))
+    _assert_raw_equal(dw_ab, dw_ba)
+    _assert_raw_equal(dx_ab["a"], dx_ba["a"])
+    _assert_raw_equal(dx_ab["b"], dx_ba["b"])
+
+    x_all = torch.cat([x_a, x_b], dim=0)
+    dy_all = torch.cat([dy_a, dy_b], dim=0)
+    keys_all = torch.cat([keys_a, keys_b], dim=0)
+    dw_all, dx_all = run_uses({"all": (x_all, keys_all, dy_all)}, ("all",))
+    _assert_raw_equal(dw_ab, dw_all)
+    _assert_raw_equal(dx_ab["a"], dx_all["all"][:3])
+    _assert_raw_equal(dx_ab["b"], dx_all["all"][3:])
+
+    keys_chunk = torch.tensor([[0, 0], [0, 1], [1, 0]], device=device, dtype=torch.long)
+    x_chunk = x_a
+    dy_chunk = dy_a
+    chunk_uses = {
+        "c0": (x_chunk[:2], keys_chunk[:2], dy_chunk[:2]),
+        "c1": (x_chunk[2:], keys_chunk[2:], dy_chunk[2:]),
+    }
+    dw_c01, dx_c01 = run_uses(chunk_uses, ("c0", "c1"))
+    dw_c10, dx_c10 = run_uses(chunk_uses, ("c1", "c0"))
+    _assert_raw_equal(dw_c01, dw_c10)
+    _assert_raw_equal(dx_c01["c0"], dx_c10["c0"])
+    _assert_raw_equal(dx_c01["c1"], dx_c10["c1"])
+    dw_full, dx_full = run_uses({"full": (x_chunk, keys_chunk, dy_chunk)}, ("full",))
+    _assert_raw_equal(dw_c01, dw_full)
+    _assert_raw_equal(dx_c01["c0"], dx_full["full"][:2])
+    _assert_raw_equal(dx_c01["c1"], dx_full["full"][2:])
+
+
+@requires_sm90_embedding
+def test_cuda_canonical_embedding_padding_and_multi_use() -> None:
+    device = torch.device("cuda")
+    spec = Glm54NormResidualSpec(hidden_size=64, vocab_size=8, rms_norm_eps=GLM54_RMS_NORM_EPS)
+    weight = _rand_bf16((8, 64), seed=321).to(device)
+    ids = torch.tensor([0, 3, 5], device=device, dtype=torch.long)
+    keys = torch.tensor([[0, 0], [0, 1], [1, 0]], device=device, dtype=torch.long)
+    dy = _rand_bf16((3, 64), seed=322, device=device)
+    parameter_id = "embed_tokens.weight"
+
+    expected_out = glm54_embedding(ids, weight, spec=spec)
+    w_ref = weight.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        out_ref = glm54_canonical_embedding(ids, w_ref, keys, spec=spec, parameter_id=parameter_id)
+        out_ref.backward(dy)
+        session.validate_complete()
+    assert w_ref.grad is not None
+    _assert_raw_equal(out_ref.detach(), expected_out)
+
+    ids_pad = torch.cat([ids, torch.tensor([1, 2], device=device, dtype=torch.long)])
+    keys_pad = torch.cat([keys, torch.full((2, 2), -1, device=device, dtype=torch.long)], dim=0)
+    dy_nan_pad = torch.cat(
+        [dy, torch.full((2, 64), float("nan"), device=device, dtype=torch.bfloat16)], dim=0
+    )
+    w_pad = weight.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        out_pad = glm54_canonical_embedding(
+            ids_pad, w_pad, keys_pad, spec=spec, parameter_id=parameter_id
+        )
+        out_pad.backward(dy_nan_pad)
+        session.validate_complete()
+    assert w_pad.grad is not None
+    assert torch.isfinite(w_pad.grad).all()
+    _assert_raw_equal(w_pad.grad, w_ref.grad)
+    _assert_raw_equal(out_pad[:3].detach(), expected_out)
+
+    dy_fin_pad = torch.cat([dy, _rand_bf16((2, 64), seed=323, device=device)], dim=0)
+    w_fin_pad = weight.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        out_fin_pad = glm54_canonical_embedding(
+            ids_pad, w_fin_pad, keys_pad, spec=spec, parameter_id=parameter_id
+        )
+        out_fin_pad.backward(dy_fin_pad)
+        session.validate_complete()
+    assert w_fin_pad.grad is not None
+    _assert_raw_equal(w_fin_pad.grad, w_ref.grad)
+    keys_sensitive = torch.cat(
+        [keys, torch.tensor([[2, 0], [2, 1]], device=device, dtype=torch.long)], dim=0
+    )
+    w_sensitive = weight.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        out_sensitive = glm54_canonical_embedding(
+            ids_pad, w_sensitive, keys_sensitive, spec=spec, parameter_id=parameter_id
+        )
+        out_sensitive.backward(dy_fin_pad)
+        session.validate_complete()
+    assert w_sensitive.grad is not None
+    assert not _raw_equal(w_sensitive.grad, w_ref.grad)
+
+    ids_a = torch.tensor([0, 3, 5], device=device, dtype=torch.long)
+    ids_b = torch.tensor([3, 4, 6], device=device, dtype=torch.long)
+    dy_a = _rand_bf16((3, 64), seed=331, device=device)
+    dy_b = _rand_bf16((3, 64), seed=332, device=device)
+    keys_a = torch.tensor([[0, 0, 0], [0, 0, 1], [0, 1, 0]], device=device, dtype=torch.long)
+    keys_b = torch.tensor([[1, 0, 0], [1, 0, 1], [1, 1, 0]], device=device, dtype=torch.long)
+
+    def run_uses(
+        uses: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        order: tuple[str, ...],
+    ) -> torch.Tensor:
+        weight_leaf = weight.clone().requires_grad_(True)
+        outputs = []
+        grads = []
+        with canonical_backward_session() as session:
+            for label in order:
+                ids_use, keys_use, dy_use = uses[label]
+                outputs.append(
+                    glm54_canonical_embedding(
+                        ids_use,
+                        weight_leaf,
+                        keys_use,
+                        spec=spec,
+                        parameter_id=parameter_id,
+                    )
+                )
+                grads.append(dy_use)
+            torch.autograd.backward(outputs, grads)
+            session.validate_complete()
+        assert weight_leaf.grad is not None
+        return weight_leaf.grad.detach()
+
+    multi_uses = {"a": (ids_a, keys_a, dy_a), "b": (ids_b, keys_b, dy_b)}
+    grad_ab = run_uses(multi_uses, ("a", "b"))
+    grad_ba = run_uses(multi_uses, ("b", "a"))
+    _assert_raw_equal(grad_ab, grad_ba)
+    ids_all = torch.cat([ids_a, ids_b], dim=0)
+    dy_all = torch.cat([dy_a, dy_b], dim=0)
+    keys_all = torch.cat([keys_a, keys_b], dim=0)
+    _assert_raw_equal(grad_ab, run_uses({"all": (ids_all, keys_all, dy_all)}, ("all",)))
+
+    ids_chunk = torch.tensor([0, 3, 0], device=device, dtype=torch.long)
+    dy_chunk = _rand_bf16((3, 64), seed=333, device=device)
+    keys_chunk = torch.tensor([[0, 0], [0, 1], [1, 0]], device=device, dtype=torch.long)
+    chunk_uses = {
+        "c0": (ids_chunk[:2], keys_chunk[:2], dy_chunk[:2]),
+        "c1": (ids_chunk[2:], keys_chunk[2:], dy_chunk[2:]),
+    }
+    grad_c01 = run_uses(chunk_uses, ("c0", "c1"))
+    grad_c10 = run_uses(chunk_uses, ("c1", "c0"))
+    _assert_raw_equal(grad_c01, grad_c10)
+    _assert_raw_equal(
+        grad_c01,
+        run_uses({"full": (ids_chunk, keys_chunk, dy_chunk)}, ("full",)),
+    )
+
+
+@requires_cuda_rmsnorm
+def test_cuda_layer_shell_canonical_padding_nan() -> None:
+    device = torch.device("cuda")
+    hidden = GLM54_HIDDEN_SIZE
+    generator = torch.Generator(device=device).manual_seed(308)
+    x = torch.randn((2, hidden), generator=generator, device=device, dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    dy = torch.randn((2, hidden), generator=generator, device=device, dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    w_in = torch.randn((hidden,), generator=generator, device=device, dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    w_post = torch.randn((hidden,), generator=generator, device=device, dtype=torch.float32).to(
+        torch.bfloat16
+    )
+
+    def attn_fn(value: torch.Tensor) -> torch.Tensor:
+        return (value.float() * 0.5 + 0.25).to(torch.bfloat16)
+
+    def mlp_fn(value: torch.Tensor) -> torch.Tensor:
+        return (value.float() * -0.25 + 0.5).to(torch.bfloat16)
+
+    def run_shell(
+        hidden_arg: torch.Tensor, keys_arg: torch.Tensor, dy_arg: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        x_leaf = hidden_arg.detach().clone().requires_grad_(True)
+        w_in_leaf = w_in.clone().requires_grad_(True)
+        w_post_leaf = w_post.clone().requires_grad_(True)
+        with canonical_backward_session() as session:
+            out = glm54_layer_shell(
+                x_leaf,
+                input_norm_weight=w_in_leaf,
+                post_norm_weight=w_post_leaf,
+                attn_fn=attn_fn,
+                mlp_fn=mlp_fn,
+                logical_keys=keys_arg,
+                norm_parameter_ids=(
+                    "layer0.input_layernorm",
+                    "layer0.post_attention_layernorm",
+                ),
+                spec=GLM54_SPEC,
+            )
+            out.backward(dy_arg)
+            session.validate_complete()
+        assert x_leaf.grad is not None
+        assert w_in_leaf.grad is not None and w_post_leaf.grad is not None
+        return (
+            out.detach(),
+            x_leaf.grad.detach(),
+            w_in_leaf.grad.detach(),
+            w_post_leaf.grad.detach(),
+        )
+
+    keys = torch.tensor([[0, 0], [0, 1]], device=device, dtype=torch.long)
+    out_ref, dx_ref, dw_in_ref, dw_post_ref = run_shell(x, keys, dy)
+    pad_x = torch.full((2, hidden), float("nan"), device=device, dtype=torch.bfloat16)
+    pad_dy = torch.full((2, hidden), float("nan"), device=device, dtype=torch.bfloat16)
+    keys_pad = torch.tensor([[0, 0], [0, 1], [-1, -1], [-1, -1]], device=device, dtype=torch.long)
+    out_pad, dx_pad, dw_in_pad, dw_post_pad = run_shell(
+        torch.cat([x, pad_x], dim=0), keys_pad, torch.cat([dy, pad_dy], dim=0)
+    )
+    assert torch.isfinite(dw_in_pad).all() and torch.isfinite(dw_post_pad).all()
+    assert torch.isfinite(dx_pad[:2]).all()
+    _assert_raw_equal(dw_in_pad, dw_in_ref)
+    _assert_raw_equal(dw_post_pad, dw_post_ref)
+    _assert_raw_equal(dx_pad[:2], dx_ref)
+    _assert_raw_equal(out_pad[:2], out_ref)
+
+
 # Seed 1700 covers the reported dense-12288 embedding tolerance case and is
 # intentionally kept for dense 2048 as well. On CPU, dense 2048 seed 1700 has
 # a known single-element w_in boundary (index 2140) from the chunk-32 vs plain
