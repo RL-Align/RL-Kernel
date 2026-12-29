@@ -178,6 +178,7 @@ def test_cache_segments_tables_and_conv(monkeypatch):
     state = ext.conv_state(0, "attn")  # rows of slots 5 and 2
     assert state.shape == (2, 3, 6)
     assert bool((state[0] == 0).all()) and bool((state[1] == 9).all())  # request 0 is new
+    assert ext.conv_state_ref(0, "attn") is None  # CPU pool: the gather/scatter pair serves
     ext.set_conv_state(2, "k", torch.ones(2, 3, 6))
     assert bool((conv[(2, 0)][5] == 1).all()) and bool((conv[(2, 0)][2] == 1).all())
     assert bool((conv[(2, 0)][0] == 9).all())

@@ -233,6 +233,11 @@ class StrictInkling2Model:
     # ------------------------------------------------------------- sub-blocks
     def _conv(self, ctx: _ForwardContext, visit: Visit, stream: str, x, kernel, **dyn):
         layout, cache = ctx.layout, ctx.cache
+        if ctx.v2 and cache is not None and hasattr(cache, "conv_state_ref"):
+            # The engine's state pool is read and rewritten in place: no gather, no scatter.
+            ref = cache.conv_state_ref(visit.logical, stream)
+            if ref is not None:
+                return self._conv_in_place(ctx, visit, stream, x, kernel, ref, **dyn)
         state = None if cache is None else cache.conv_state(visit.logical, stream)
         if ctx.v2:
             # WS1 packed short convolution: no per-row history gather.
@@ -279,6 +284,85 @@ class StrictInkling2Model:
             f"short_conv.{stream}", visit.logical, short_conv, x, history, layout.pos, kernel, **dyn
         )
 
+    def _conv_kv(self, ctx: _ForwardContext, visit: Visit, k, v, k_kernel, v_kernel, **kw):
+        """The k and v convolutions of one visit: one launch pair when the engine's state pools
+        can be addressed in place (and no diagnostic mutation wraps the call), else two calls."""
+        cache = ctx.cache
+        if (
+            ctx.v2
+            and ctx.mutation is None
+            and cache is not None
+            and hasattr(cache, "conv_state_ref")
+        ):
+            refs = (
+                cache.conv_state_ref(visit.logical, "k"),
+                cache.conv_state_ref(visit.logical, "v"),
+            )
+            if refs[0] is not None and refs[1] is not None and refs[0][1] is refs[1][1]:
+                from rl_engine.models.inkling2.short_conv_triton import (
+                    inkling_dynamic_conv_with_coefficients_indexed_pair,
+                    inkling_short_conv_indexed_pair,
+                )
+
+                layout = ctx.layout
+                if kw:
+                    return inkling_dynamic_conv_with_coefficients_indexed_pair(
+                        (k, v),
+                        layout.pos,
+                        (k_kernel, v_kernel),
+                        kw["dyn"],
+                        heads=kw["heads"],
+                        cu_seqlens=layout.cu_seqlens,
+                        state_refs=refs,
+                    )
+                return inkling_short_conv_indexed_pair(
+                    (k, v),
+                    layout.pos,
+                    (k_kernel, v_kernel),
+                    cu_seqlens=layout.cu_seqlens,
+                    state_refs=refs,
+                )
+        if kw:
+            k_dyn, v_dyn = kw["dyn"]
+            k = self._conv(ctx, visit, "k", k, k_kernel, dynamic=k_dyn, heads=kw["heads"])
+            v = self._conv(ctx, visit, "v", v, v_kernel, dynamic=v_dyn, heads=kw["heads"])
+            return k, v
+        return (
+            self._conv(ctx, visit, "k", k, k_kernel),
+            self._conv(ctx, visit, "v", v, v_kernel),
+        )
+
+    def _conv_in_place(self, ctx: _ForwardContext, visit, stream, x, kernel, ref, **dyn):
+        from rl_engine.models.inkling2.short_conv_triton import (
+            inkling_dynamic_conv_with_coefficients_indexed,
+            inkling_short_conv_indexed,
+        )
+
+        layout = ctx.layout
+        if dyn:
+            return ctx.call(
+                f"short_conv.{stream}",
+                visit.logical,
+                inkling_dynamic_conv_with_coefficients_indexed,
+                x,
+                layout.pos,
+                kernel,
+                dyn["dynamic"],
+                heads=dyn["heads"],
+                cu_seqlens=layout.cu_seqlens,
+                state_ref=ref,
+            )
+        return ctx.call(
+            f"short_conv.{stream}",
+            visit.logical,
+            inkling_short_conv_indexed,
+            x,
+            layout.pos,
+            kernel,
+            cu_seqlens=layout.cu_seqlens,
+            state_ref=ref,
+        )
+
     def _kv(self, ctx: _ForwardContext, visit: Visit, k, v):
         layout, cache = ctx.layout, ctx.cache
         if cache is None:
@@ -323,15 +407,15 @@ class StrictInkling2Model:
         k = linear("wk", k_in, lw.wk)
         v = linear("wv", v_in, lw.wv)
         if lw.is_local:
-            k = self._conv(ctx, visit, "k", k, lw.k_sconv)
-            v = self._conv(ctx, visit, "v", v, lw.v_sconv)
+            k, v = self._conv_kv(ctx, visit, k, v, lw.k_sconv, lw.v_sconv)
             tau = None
         else:
             assert lw.k_sconv_proj is not None and lw.v_sconv_proj is not None
             k_dyn = linear("k_sconv_proj", k_in, lw.k_sconv_proj)
             v_dyn = linear("v_sconv_proj", v_in, lw.v_sconv_proj)
-            k = self._conv(ctx, visit, "k", k, lw.k_sconv, dynamic=k_dyn, heads=Hkv)
-            v = self._conv(ctx, visit, "v", v, lw.v_sconv, dynamic=v_dyn, heads=Hkv)
+            k, v = self._conv_kv(
+                ctx, visit, k, v, lw.k_sconv, lw.v_sconv, dyn=(k_dyn, v_dyn), heads=Hkv
+            )
             tau = layout.tau
         q = ctx.call(
             "l2_clip.q",
