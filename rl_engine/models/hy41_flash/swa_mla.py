@@ -42,12 +42,22 @@ HY41_SWA_QK_HEAD_DIM = 256
 HY41_SWA_V_HEAD_DIM = 256
 
 
+_INTEGER_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+
+
 def _validate_cu_seqlens(cu_seqlens: Sequence[int] | Tensor, total_tokens: int) -> list[int]:
-    vals = (
-        cu_seqlens.detach().cpu().tolist()
-        if isinstance(cu_seqlens, Tensor)
-        else [int(v) for v in cu_seqlens]
-    )
+    if isinstance(cu_seqlens, Tensor):
+        if cu_seqlens.dtype not in _INTEGER_DTYPES:
+            raise TypeError(f"cu_seqlens must have an integer dtype, got {cu_seqlens.dtype}")
+        if cu_seqlens.ndim != 1:
+            raise ValueError(f"cu_seqlens tensor must be 1-D, got {tuple(cu_seqlens.shape)}")
+        vals = [int(v) for v in cu_seqlens.detach().cpu().tolist()]
+    else:
+        vals = []
+        for v in cu_seqlens:
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise TypeError(f"cu_seqlens elements must be ints, got {type(v).__name__}")
+            vals.append(int(v))
     if len(vals) < 2 or vals[0] != 0 or vals[-1] != total_tokens:
         raise ValueError(f"cu_seqlens must start at 0 and end at {total_tokens}, got {vals}")
     for i in range(len(vals) - 1):
@@ -189,12 +199,14 @@ class _Hy41SwaPackedFn(torch.autograd.Function):
             need_dkv=(need_dk or need_dv),
             need_dsink=need_dsink,
         )
+        t_q, h_size = q.shape[:2]
+        t_k = k.shape[0]
         launched = []
-        if need_dq:
+        if need_dq and t_q > 0 and h_size > 0:
             launched.append(SWA_BWD_DQ_KERNEL_ID)
-        if need_dk or need_dv:
+        if (need_dk or need_dv) and t_k > 0 and t_q > 0 and h_size > 0:
             launched.append(SWA_BWD_DKV_KERNEL_ID)
-        if need_dsink:
+        if need_dsink and t_q > 0 and h_size > 0:
             launched.append(SWA_BWD_DSINK_KERNEL_ID)
         if launched:
             record_backward(
@@ -234,7 +246,7 @@ class _Hy41SwaGateMulFn(torch.autograd.Function):
         need_x = ctx.needs_input_grad[0]
         need_g = ctx.needs_input_grad[1]
         dx, dg = swa_sigmoid_gate_backward_triton(x, gate, grad_out, need_x=need_x, need_g=need_g)
-        if need_x or need_g:
+        if x.numel() > 0 and (need_x or need_g):
             record_backward(
                 "hy41_swa_gate_mul",
                 kernel_id=SWA_GATE_BWD_KERNEL_ID,

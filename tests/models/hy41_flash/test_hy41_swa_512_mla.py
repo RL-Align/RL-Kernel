@@ -61,6 +61,14 @@ def test_hy41_swa_512_validation_cpu():
         hy41_swa_512_attention(q, k, v, s)
     with pytest.raises(ValueError, match="ring capacity"):
         Hy41SwaKvCache(num_seqs=1, num_heads=8, window_size=512, capacity=256, device="cpu")
+    with pytest.raises(TypeError, match="integer dtype"):
+        hy41_swa_512_attention_reference_fp64(
+            q, k, v, s, cu_seqlens_q=torch.tensor([0.0, 4.0]), cu_seqlens_k=[0, 4]
+        )
+    with pytest.raises(TypeError, match="must be ints"):
+        hy41_swa_512_attention_reference_fp64(
+            q, k, v, s, cu_seqlens_q=[False, 4], cu_seqlens_k=[0, 4]
+        )
 
 
 @_requires_cuda_triton()
@@ -304,3 +312,69 @@ def test_hy41_swa_sigmoid_gate_int64_offset_beyond_int32_max():
     assert float(dx_b[-1].item()) == 0.375
     del xb, gb, ob, dx_b
     torch.cuda.empty_cache()
+
+
+@_requires_cuda_triton()
+def test_hy41_swa_512_lse_nondiff_empty_telemetry_and_grid_y_guard():
+    """Verify non-differentiable LSE, empty-batch backward telemetry, and h_size > 65535 guard."""
+    from rl_engine.backends.shared.triton.hy41_flash.swa_mla import (
+        swa_packed_backward_triton,
+        swa_packed_forward_triton,
+    )
+
+    q_e = torch.empty((0, 8, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k_e = torch.empty((0, 8, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v_e = torch.empty((0, 8, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    g_e = torch.empty((0, 8, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    s_e = torch.zeros((8,), device="cuda", dtype=torch.float32, requires_grad=True)
+    reset_backward_runtime()
+    out_e, lse_e = hy41_swa_512_attention(q_e, k_e, v_e, s_e, gate=g_e, return_lse=True)
+    assert not lse_e.requires_grad
+    out_e.sum().backward()
+    assert snapshot_backward_runtime() == {}
+
+    # Non-empty forward also marks lse non-differentiable.
+    q_ne = torch.randn((4, 8, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k_ne = torch.randn_like(q_ne, requires_grad=True)
+    v_ne = torch.randn_like(q_ne, requires_grad=True)
+    _, lse_ne = hy41_swa_512_attention(q_ne, k_ne, v_ne, s_e, return_lse=True)
+    assert not lse_ne.requires_grad
+
+    # Host gridDim.y guard (h_size > 65535) fails closed before kernel launch.
+    h_ov = 65536
+    q_ov = torch.empty((0, h_ov, 64), device="cuda", dtype=torch.bfloat16)
+    s_ov = torch.zeros((h_ov,), device="cuda", dtype=torch.float32)
+    lse_ov = torch.empty((0, h_ov), device="cuda", dtype=torch.float32)
+    empty_i32 = torch.empty((0,), device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="gridDim.y"):
+        swa_packed_forward_triton(
+            q_ov,
+            q_ov,
+            q_ov,
+            s_ov,
+            q_seq_ids=empty_i32,
+            q_logical_pos=empty_i32,
+            k_seq_starts=empty_i32,
+            k_seq_lens=empty_i32,
+            scale=0.125,
+        )
+    with pytest.raises(ValueError, match="gridDim.y"):
+        swa_packed_backward_triton(
+            q_ov,
+            q_ov,
+            q_ov,
+            s_ov,
+            q_ov,
+            lse_ov,
+            q_ov,
+            q_seq_ids=empty_i32,
+            q_logical_pos=empty_i32,
+            k_seq_ids=empty_i32,
+            k_logical_pos=empty_i32,
+            q_seq_starts=empty_i32,
+            q_seq_lens=empty_i32,
+            q_seq_offsets=empty_i32,
+            k_seq_starts=empty_i32,
+            k_seq_lens=empty_i32,
+            scale=0.125,
+        )

@@ -441,9 +441,17 @@ if _TRITON_AVAILABLE:
             tl.store(dg_ptr + offs, dg.to(tl.bfloat16) if OUT_BF16 else dg, mask=mask)
 
 
+_MAX_CUDA_GRID_Y = 65535
+
+
 def _require_triton() -> None:
     if not _TRITON_AVAILABLE:
         raise RuntimeError("Triton is required for Hy4.1-flash SWA-512 MLA kernels")
+
+
+def _check_grid_y(grid_y: int, label: str) -> None:
+    if grid_y > _MAX_CUDA_GRID_Y:
+        raise ValueError(f"{label}={grid_y} exceeds CUDA gridDim.y limit ({_MAX_CUDA_GRID_Y})")
 
 
 def swa_packed_forward_triton(
@@ -463,6 +471,7 @@ def swa_packed_forward_triton(
     """Deterministic packed/cached SWA + FP32 sink attention forward."""
     _require_triton()
     t_q, h_size, d_qk = q.shape
+    _check_grid_y(h_size, "h_size")
     d_v = v.shape[2]
     qc = q.contiguous()
     kc = k.contiguous()
@@ -541,6 +550,7 @@ def swa_packed_backward_triton(
     _require_triton()
     t_q, h_size, d_qk = q.shape
     t_k, _, d_v = v.shape
+    _check_grid_y(h_size, "h_size")
     qc = q.contiguous()
     kc = k.contiguous()
     vc = v.contiguous()
