@@ -170,6 +170,7 @@ def rlinf_weights(weights: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor
 def make_value_head() -> dict[str, torch.Tensor]:
     """RLinf's random start of the value head, from the pinned seed.
 
+    The dataset in ``RELEASE["value_head"]`` stores the result, in case a later torch draws others.
     The normal values are drawn in FP64, since FP32 draws depend on the vector width of the CPU.
     """
     generator = torch.Generator().manual_seed(RELEASE["value_head"]["seed"])

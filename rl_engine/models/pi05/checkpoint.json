@@ -54,7 +54,11 @@
   ],
   "value_head": {
     "seed": 42,
-    "widths": [2048, 1024, 512, 256, 1]
+    "widths": [2048, 1024, 512, 256, 1],
+    "dataset": "abinzzz/pi05-libero-native-reference",
+    "revision": "bb48a8fd416501d3e6cfe55b933282c93dafa137",
+    "path": "value_head.safetensors",
+    "sha256": "77bafa900443d612afcbccef502ea5f62abec0211c824a630a2d6818f5d86055"
   },
   "weights_sha256": "df8fb07dae3bac15221294c1188bceb9a2f5050c658af81b500b229c9af16741"
 }

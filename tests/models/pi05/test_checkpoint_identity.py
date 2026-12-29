@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Row 01 tests. Set ``PI05_LIBERO`` to a download of the pinned revision to check it as well."""
+"""Row 01 tests. To check the downloads as well, set ``PI05_LIBERO`` to the folder of the pinned
+revision and ``PI05_VALUE_HEAD`` to the stored value head."""
 
 import copy
 import hashlib
@@ -61,7 +62,7 @@ def json_digest(value):
 def test_release_pins():
     """The file pins are those of Hugging Face, and both files are as generated."""
     assert (
-        json_digest(RELEASE) == "f083ec6747b022b90cac6cc801329bf74d9b025ce3ad3f92fb422268cb41990d"
+        json_digest(RELEASE) == "ba2dbe054db501cd0b5a6be6baf6bd585683f239a8662348c9405595a284ec7e"
     )
     assert (
         json_digest(SPATIAL) == "61fb48aaef2cc67317407408383df6609b127caa5c4f621b756b821f6a2b7b1e"
@@ -215,6 +216,14 @@ def test_value_head():
         assert weight.std().item() == pytest.approx(scale, rel=0.1)
         bias = head[f"value_head.mlp.{2 * index}.bias"]
         torch.testing.assert_close(bias, torch.zeros(output_width), rtol=0, atol=0)
+
+
+@pytest.mark.skipif("PI05_VALUE_HEAD" not in os.environ, reason="PI05_VALUE_HEAD is not set")
+def test_stored_head():
+    """The stored file has the pinned bytes and the drawn weights."""
+    path = Path(os.environ["PI05_VALUE_HEAD"])
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == RELEASE["value_head"]["sha256"]
+    assert weights_digest(load_file(path)) == weights_digest(make_value_head())
 
 
 def test_spatial_inputs():
