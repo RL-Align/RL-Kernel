@@ -173,17 +173,36 @@ def test_impl_selection_fails_closed():
 def test_cuda_matches_golden_and_fp64(site, order, impl):
     hidden, eps = K31_NORMS[site]
     c = _contract(hidden, eps, order)
+    other = "fp32_epilogue" if order == "round_then_weight" else "round_then_weight"
     x, w = _inputs(512, hidden, seed=6, device="cuda")
     y = contract_rms_norm(x, w, contract=c, impl=impl)
     g = contract_rms_norm(x, w, contract=c, impl="golden")
+    g_other = contract_rms_norm(x, w, contract=_contract(hidden, eps, other), impl="golden")
     assert y.dtype == torch.bfloat16 and y.shape == x.shape
     # Same formula; only the FP32 reduction tree and the rstd rounding differ from the golden.
     # One FP32 ulp of rstd can move bf16(x * rstd) by one ulp, which the second rounding of
     # round_then_weight can turn into two.
-    assert int(ulp(y, g).max()) <= (1 if order == "fp32_epilogue" else 2)
+    d_same = ulp(y, g)
+    assert int(d_same.max()) <= (1 if order == "fp32_epilogue" else 2)
+    # Pin cast-order separation: a max-ulp bound of <=2 alone would not catch an ignored or
+    # swapped cast_order because the two orders differ by at most 1 ulp per element, but they
+    # disagree on ~25% of elements while the matching order agrees on >99%.
+    assert float((d_same > 0).float().mean()) < 0.01
+    assert float((ulp(y, g_other) > 0).float().mean()) > 0.1
     assert int(ulp(y, _ref64(x, w, eps).to(torch.bfloat16)).max()) <= (
         1 if order == "fp32_epilogue" else 2
     )
+
+
+@pytest.mark.parametrize("impl", CUDA_IMPLS)
+def test_cuda_cast_orders_are_distinct(impl):
+    """Both CUDA impls separate round_then_weight from fp32_epilogue (same rstd, <=1 ulp)."""
+    x, w = _inputs(256, 7168, seed=1, device="cuda")
+    a = contract_rms_norm(x, w, contract=_contract(7168, 1e-5, ORDERS[0]), impl=impl)
+    b = contract_rms_norm(x, w, contract=_contract(7168, 1e-5, ORDERS[1]), impl=impl)
+    d = ulp(a, b)
+    assert int(d.max()) == 1
+    assert float((d > 0).float().mean()) > 0.1
 
 
 @needs_cuda
@@ -333,34 +352,43 @@ def _fwd_bwd(x, w, dy, c, impl):
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("site", sorted(K31_NORMS))
 def test_k31_kernel_is_byte_equal_to_its_golden(site, order, rows):
-    """y, dx and dW of the CUDA kernel equal the PyTorch replay, on GPU and on CPU."""
+    """CUDA y and dx equal the PyTorch replay on GPU and CPU; dW matches the CPU left fold.
+
+    ``_K31RMSNorm`` has dedicated CUDA kernels for forward (``y``, ``rstd``) and ``dx``, while
+    ``dW`` has no dedicated ``k31`` CUDA kernel: both ``impl="k31"`` and ``impl="k31_golden"``
+    share ``k31_ref.weight_grad_rows`` followed by ``reduce_rows_fp32``. GPU-vs-GPU therefore
+    compares only ``y`` and ``dx`` (avoiding a self-comparison on ``dw``), while GPU-vs-CPU
+    compares ``y``, ``dx`` and ``dw`` (exercising CUDA ``rstd`` + ``_C.reduce_rows_fp32_left_fold``
+    against the pure-PyTorch CPU left fold).
+    """
     hidden, eps = K31_NORMS[site]
     c = _contract(hidden, eps, order)
     x, w = _inputs(rows, hidden, seed=rows + hidden, device="cuda")
     dy, _ = _inputs(rows, hidden, seed=rows + 1, device="cuda", outliers=False)
-    got = _fwd_bwd(x, w, dy, c, "k31")
-    gpu_golden = _fwd_bwd(x, w, dy, c, "k31_golden")
-    for name, a, b in zip(("y", "dx", "dw"), got, gpu_golden, strict=True):
-        assert torch.equal(a, b), f"{name} differs from the GPU golden"
-    # The golden is a standalone PyTorch replay (no _C call); check it on the CPU as well, at
-    # every row count including the 4096-row K3.1 shapes.
-    cpu_golden = _fwd_bwd(x.cpu(), w.cpu(), dy.cpu(), c, "k31_golden")
-    for name, a, b in zip(("y", "dx", "dw"), got, cpu_golden, strict=True):
-        assert torch.equal(a.cpu(), b), f"{name} differs from the CPU golden"
+    y_cuda, dx_cuda, dw_cuda = _fwd_bwd(x, w, dy, c, "k31")
+    y_gpu, dx_gpu, _ = _fwd_bwd(x, w, dy, c, "k31_golden")
+    assert torch.equal(y_cuda, y_gpu), "y differs from the GPU golden"
+    assert torch.equal(dx_cuda, dx_gpu), "dx differs from the GPU golden"
+    # Standalone CPU replay (no _C calls): checks CUDA y/dx kernels and CUDA rstd +
+    # _C.reduce_rows_fp32_left_fold against pure-PyTorch CPU arithmetic at every row count.
+    y_cpu, dx_cpu, dw_cpu = _fwd_bwd(x.cpu(), w.cpu(), dy.cpu(), c, "k31_golden")
+    assert torch.equal(y_cuda.cpu(), y_cpu), "y differs from the CPU golden"
+    assert torch.equal(dx_cuda.cpu(), dx_cpu), "dx differs from the CPU golden"
+    assert torch.equal(dw_cuda.cpu(), dw_cpu), "dw differs from the CPU golden"
 
 
 @needs_k31
 @pytest.mark.parametrize("hidden", [8, 256, 1024, 2048, 2056, 8192, 8200, 16384])
 def test_k31_kernel_other_widths(hidden):
-    """Every thread-count bucket and ragged vector counts, both orders."""
+    """Every thread-count bucket and ragged vector counts, both orders (CUDA y and dx)."""
     for order in ORDERS:
         c = _contract(hidden, 1e-5, order)
         x, w = _inputs(33, hidden, seed=hidden, device="cuda")
         dy, _ = _inputs(33, hidden, seed=hidden + 1, device="cuda", outliers=False)
-        for a, b in zip(
-            _fwd_bwd(x, w, dy, c, "k31"), _fwd_bwd(x, w, dy, c, "k31_golden"), strict=True
-        ):
-            assert torch.equal(a, b)
+        y_cuda, dx_cuda, _ = _fwd_bwd(x, w, dy, c, "k31")
+        y_gpu, dx_gpu, _ = _fwd_bwd(x, w, dy, c, "k31_golden")
+        assert torch.equal(y_cuda, y_gpu)
+        assert torch.equal(dx_cuda, dx_gpu)
 
 
 @needs_k31

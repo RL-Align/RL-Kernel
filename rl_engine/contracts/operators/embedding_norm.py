@@ -279,11 +279,15 @@ def kimi_k31_embedding_norm_contract(
     hidden = int(tc["hidden_size"])
     eps = float(tc["rms_norm_eps"])
     layers = int(tc["num_hidden_layers"])
-    pad = tc.get("pad_token_id", config.get("pad_token_id"))
+    pad = tc.get("pad_token_id")
+    if pad is None:
+        pad = config.get("pad_token_id")
+    if pad is not None and (isinstance(pad, bool) or not isinstance(pad, int)):
+        raise ValueError(f"pad_token_id must be an integer or None, got {pad!r}")
     embedding = EmbeddingContract(
         vocab_size=int(tc["vocab_size"]),
         hidden=hidden,
-        padding_idx=None if pad is None else int(pad),
+        padding_idx=pad,
     )
 
     def site(name, key, idx, width, site_eps, note=""):
@@ -302,18 +306,26 @@ def kimi_k31_embedding_norm_contract(
     # A JSON null block reads as an empty one (no MLA sites), not as an AttributeError.
     blocks = {}
     for key in ("linear_attn_config", "dsa_config"):
-        block = tc.get(key) or {}
+        block = tc.get(key)
+        if block is None:
+            block = {}
         if not isinstance(block, Mapping):
             raise ValueError(f"config.{key} must be a mapping, got {type(block).__name__}")
         blocks[key] = block
     full_attn = blocks["linear_attn_config"].get("full_attn_layers")
     if full_attn is None:
-        full_attn = blocks["dsa_config"].get("dsa_layers") or []
+        full_attn = blocks["dsa_config"].get("dsa_layers")
+    if full_attn is None:
+        full_attn = []
     if not isinstance(full_attn, (list, tuple)):
         raise ValueError("full_attn_layers / dsa_layers must be a list of layer numbers")
-    if any(not 1 <= int(i) <= layers for i in full_attn):
-        raise ValueError(f"full_attn_layers must be 1-based layer numbers in [1, {layers}]")
-    mla_idx = sorted(int(i) - 1 for i in full_attn)
+    if any(
+        isinstance(i, bool) or not isinstance(i, int) or not 1 <= i <= layers for i in full_attn
+    ):
+        raise ValueError(
+            f"full_attn_layers / dsa_layers must be 1-based integer layer numbers in [1, {layers}]"
+        )
+    mla_idx = sorted(i - 1 for i in full_attn)
     all_idx = range(layers)
     sites = [
         site("input_layernorm", "model.layers.{i}.input_layernorm.weight", all_idx, hidden, eps),

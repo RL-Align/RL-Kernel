@@ -104,6 +104,45 @@ def test_contract_rejects_zero_based_full_attn_layers():
         kimi_k31_embedding_norm_contract(_cfg(linear_attn_config={"full_attn_layers": [0, 4]}))
 
 
+@pytest.mark.parametrize(
+    "bad_layers",
+    [
+        [True, 4],
+        [False],
+        [4, None],
+        [4.5],
+        ["4"],
+        [94],
+    ],
+)
+def test_contract_rejects_non_int_or_bool_layer_indices(bad_layers):
+    with pytest.raises(ValueError, match="1-based integer"):
+        kimi_k31_embedding_norm_contract(_cfg(linear_attn_config={"full_attn_layers": bad_layers}))
+    with pytest.raises(ValueError, match="1-based integer"):
+        kimi_k31_embedding_norm_contract(
+            _cfg(linear_attn_config=None, dsa_config={"dsa_layers": bad_layers})
+        )
+
+
+def test_pad_token_id_coalesces_explicit_none_to_top_level():
+    # text_config.pad_token_id=None (JSON null) falls back to top-level pad_token_id.
+    cfg = _cfg(pad_token_id=None)
+    assert cfg["pad_token_id"] == 163839
+    assert kimi_k31_embedding_norm_contract(cfg).embedding.padding_idx == 163839
+
+    # Both None -> padding_idx is None.
+    cfg["pad_token_id"] = None
+    assert kimi_k31_embedding_norm_contract(cfg).embedding.padding_idx is None
+
+    # Explicit 0 in text_config is preserved rather than falling back to top-level.
+    cfg_zero = _cfg(pad_token_id=0)
+    assert kimi_k31_embedding_norm_contract(cfg_zero).embedding.padding_idx == 0
+
+    # Non-integer / boolean pad_token_id fails closed with ValueError.
+    with pytest.raises(ValueError, match="pad_token_id"):
+        kimi_k31_embedding_norm_contract(_cfg(pad_token_id=True))
+
+
 def test_contract_accepts_text_config_directly_and_round_then_weight():
     c = kimi_k31_embedding_norm_contract(K31_CONFIG["text_config"], cast_order="round_then_weight")
     assert c.embedding.padding_idx == 163839
