@@ -17,7 +17,10 @@ then runs this file at startup (Miles forwards ``PYTHONPATH`` to its Ray workers
   ``...kimi_k31_megatron.multiupdate_observer.TARGETS`` so the observer records every
   optimizer step, weight sync and rollout (and forwards the variables the same way);
 * when ``RL_KERNEL_KIMI_K31_STRICT=1`` and the checkout has the strict SGLang package
-  (item 40), sets SGLang's ``SGLANG_EXTERNAL_MODEL_PACKAGE`` to it (``setdefault``).
+  (item 40), sets SGLang's ``SGLANG_EXTERNAL_MODEL_PACKAGE`` to it (``setdefault``);
+* when ``RL_KERNEL_KIMI_K31_PERF_DIR`` is set (row 55, either arm), hooks Miles' timer, the
+  driver's weight sync and the rollout metrics with the timing / token probe of
+  ``perf_probe`` (no operator changes) and forwards the variables to the Ray job as above.
 
 The launch command and recipe stay byte-identical to the native arm; no Miles file is
 changed. Without the variables nothing is patched. This file runs at every interpreter
@@ -31,13 +34,14 @@ import importlib.machinery
 import importlib.util
 import os
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 PREFIX = "RL_KERNEL_KIMI_K31_"
 STRICT_ENV = PREFIX + "STRICT"
 MODE_ENV = PREFIX + "MODE"
 TRAIN_MODE_ENV = PREFIX + "TRAIN_MODE"
 MULTIUPDATE_ENV = PREFIX + "MULTIUPDATE_DIR"
+PERF_DIR_ENV = PREFIX + "PERF_DIR"
 BINDING = "rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.binding"
 OBSERVER = "rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.multiupdate_observer"
 # Miles builds the Ray job's runtime_env from this module's train_env_vars()
@@ -64,6 +68,13 @@ BINDING_TARGETS = (
     "megatron.core.transformer.moe.moe_layer",
     "megatron.core.transformer.linear_cross_entropy",
     "miles.backends.megatron_utils.lora.native.modules.linear",
+)
+PERF_PROBE = "rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.perf_probe"
+# Mirrors perf_probe.TARGETS (checked by tests).
+PERF_TARGETS = (
+    "miles.utils.timer",
+    "miles.ray.placement_group",
+    "miles.ray.rollout.metrics",
 )
 _HERE = os.path.dirname(os.path.abspath(__file__))
 # Mirrors multiupdate_observer.TARGETS (checked by tests).
@@ -118,6 +129,13 @@ def _observer_hook(name: str) -> Callable[[Any], None]:
     return hook
 
 
+def _perf_hook(name: str) -> Callable[[Any], None]:
+    def hook(module: Any) -> None:
+        importlib.import_module(PERF_PROBE).on_import(name, module)
+
+    return hook
+
+
 def _chain(*hooks: Callable[[Any], None]) -> Callable[[Any], None]:
     def hook(module: Any) -> None:
         for h in hooks:
@@ -126,10 +144,28 @@ def _chain(*hooks: Callable[[Any], None]) -> Callable[[Any], None]:
     return hook
 
 
+def build_hooks(env: Any = os.environ) -> dict:
+    """Import hooks for this process: the strict binding, the row-55 perf probe and / or the
+    row-54 multi-update observer."""
+    hooks: dict = {}
+    if requested(env):
+        hooks[ENV_TARGET] = forward_strict_env
+        hooks.update({name: _binding_hook(name) for name in BINDING_TARGETS})
+    if env.get(PERF_DIR_ENV):
+        hooks[ENV_TARGET] = forward_strict_env
+        for name in PERF_TARGETS:
+            perf = _perf_hook(name)
+            hooks[name] = _chain(hooks[name], perf) if name in hooks else perf
+    if observing(env):
+        hooks[ENV_TARGET] = forward_strict_env
+        for name in OBSERVER_TARGETS:
+            obs = _observer_hook(name)
+            hooks[name] = _chain(hooks[name], obs) if name in hooks else obs
+    return hooks
+
+
 HOOKS: dict = {ENV_TARGET: forward_strict_env}
 HOOKS.update({name: _binding_hook(name) for name in BINDING_TARGETS})
-OBSERVER_HOOKS: dict = {ENV_TARGET: forward_strict_env}
-OBSERVER_HOOKS.update({name: _observer_hook(name) for name in OBSERVER_TARGETS})
 
 
 class _PatchingLoader(importlib.abc.Loader):
@@ -162,14 +198,12 @@ class K31HookFinder(importlib.abc.MetaPathFinder):
         return None
 
 
-def install(observe: bool = False) -> None:
+def install(hooks: Optional[dict] = None) -> None:
+    if hooks is not None:
+        HOOKS.clear()
+        HOOKS.update(hooks)
     if any(isinstance(f, K31HookFinder) for f in sys.meta_path):
         return
-    if observe:
-        for name, hook in OBSERVER_HOOKS.items():
-            if name == ENV_TARGET:
-                continue
-            HOOKS[name] = _chain(HOOKS[name], hook) if name in HOOKS else hook
     for name, hook in HOOKS.items():
         if name in sys.modules:
             hook(sys.modules[name])
@@ -202,10 +236,6 @@ def observing(env: Any = os.environ) -> bool:
 
 
 _run_shadowed_sitecustomize()
-if requested() or observing():
-    if not requested():
-        # observer only (native arm): no binding hooks, only the env forwarding
-        for _name in BINDING_TARGETS:
-            HOOKS.pop(_name, None)
-    install(observe=observing())
+if requested() or observing() or os.environ.get(PERF_DIR_ENV):
+    install(build_hooks())
 select_sglang_package()

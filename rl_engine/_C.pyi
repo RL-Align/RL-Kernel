@@ -2,6 +2,8 @@
 # This file is a type stub for the compiled C++ extension module.
 import torch
 
+k31_mxfp4_grouped_gemm_kernel_id: str
+
 def deterministic_collective_ipc_meta(
     tensor: torch.Tensor,
 ) -> tuple[list[int], int]: ...
@@ -64,6 +66,21 @@ def fused_linear_logp_sm90_global_target(
     target: torch.Tensor,
     bias: torch.Tensor | None,
     vocab_start_index: int,
+) -> list[torch.Tensor]: ...
+def fused_linear_logp_sm90_split_partials(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    vocab_start_index: int,
+    n_split: int,
+    temperature: torch.Tensor | None = None,
+    real_vocab_size: int = -1,
+    return_logits: bool = False,
+) -> list[torch.Tensor]: ...
+def fused_linear_logp_sm90_combine(
+    part_max: torch.Tensor,
+    part_sum: torch.Tensor,
+    part_zt: torch.Tensor,
 ) -> list[torch.Tensor]: ...
 def fused_linear_logp_sm90_backward(
     grad_logp: torch.Tensor,
@@ -518,8 +535,29 @@ def dsa_indexer_scores(
     width: int,
     table: torch.Tensor | None,
     page_size: int,
-    /,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
+def k31_rmsnorm_forward(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    round_then_weight: bool,
+) -> list[torch.Tensor]: ...
+def k31_rmsnorm_backward_dx(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    round_then_weight: bool,
+) -> torch.Tensor: ...
+def k31_embedding_dw_fold(
+    grad: torch.Tensor,
+    order: torch.Tensor,
+    starts: torch.Tensor,
+    counts: torch.Tensor,
+    ids: torch.Tensor,
+    out: torch.Tensor,
+) -> None: ...
 def deterministic_collective_rocm_ipc_allocate(size_bytes: int) -> torch.Tensor: ...
 def deterministic_collective_rocm_ipc_meta(tensor: torch.Tensor) -> tuple[list[int], int]: ...
 def deterministic_collective_rocm_ipc_create(
@@ -949,6 +987,20 @@ def stable_topk_per_row_out(
     top_k: int,
     threads: int = 0,
 ) -> None: ...
+def k31_dsa_sparse_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    idx: torch.Tensor,
+    scale: float,
+    block_table: torch.Tensor | None = None,
+    token_req: torch.Tensor | None = None,
+    block_size: int = 1,
+    workspace: torch.Tensor | None = None,
+    out_o: torch.Tensor | None = None,
+    out_lse: torch.Tensor | None = None,
+) -> list[torch.Tensor]: ...
+def k31_dsa_sparse_fwd_workspace_bytes(T: int, H: int, Hkv: int, K: int, Dv: int) -> int: ...
 def topk_divergence_out(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -971,11 +1023,19 @@ def stable_topk_merge_step_out(
     top_k: int,
     first: bool,
     finalize: bool,
+) -> None: ...
 def silu_and_mul_clamp_quant_forward(
     z: torch.Tensor, limit: float, scale_ue8m0: bool, write_h: bool
 ) -> list[torch.Tensor]: ...
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
+) -> torch.Tensor: ...
+def k31_mxfp4_dequant_selected(
+    codes: torch.Tensor, scales: torch.Tensor, selected: torch.Tensor, scratch: torch.Tensor
+) -> None: ...
+def k31_mxfp4_lora_vjp(d: torch.Tensor, w: torch.Tensor, ids: torch.Tensor) -> torch.Tensor: ...
+def k31_mxfp4_lora_grad(
+    x: torch.Tensor, d: torch.Tensor, offsets: torch.Tensor
 ) -> torch.Tensor: ...
 def k31_mxfp4_dequant_bf16(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor: ...
 def k31_mxfp4_dequant_fp32(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor: ...
@@ -1092,6 +1152,7 @@ def k31_ep_token_ownership_map(
     topk_ids: torch.Tensor,
     num_experts: int,
     ep_world: int,
+) -> list[torch.Tensor]: ...
 def k31_dsa_sparse_fwd_recompute(
     q: torch.Tensor,
     k: torch.Tensor,
