@@ -19,6 +19,7 @@ from rl_engine.models.hy41_flash.engram import (
     HY41_ENGRAM_LAYER_INDICES_0BASED,
     HY41_HC_MULT,
     HY41_HIDDEN_SIZE,
+    HY41_RMSNORM_EPS,
     Hy41EngramConfig,
     Hy41EngramEmbedding,
     Hy41EngramHashState,
@@ -165,6 +166,49 @@ def test_hy41_engram_18a_layer_mapping_primes_and_chunk_lookback_cpu():
     with pytest.raises(TypeError, match="integer dtype"):
         emb_cpu(h_full.float())
 
+    # Empty T=0 returns (0, ngram_size) and feeds cleanly into compute_hy41_engram_hashes.
+    win_empty = st_full.build_windows(torch.empty((0,), dtype=torch.int64))
+    assert win_empty.shape == (0, 3) and win_empty.dtype == torch.int64
+    h_empty = compute_hy41_engram_hashes(
+        win_empty,
+        lookup_table=lt,
+        multipliers=m2,
+        head_vocab_sizes=torch.tensor(_TEST_PRIMES, dtype=torch.int64),
+        pad_token_id=pad,
+    )
+    assert h_empty.shape == (0, len(_TEST_PRIMES)) and h_empty.dtype == torch.int64
+
+    # Upstream vLLM / Transformers FP32 eps alignment.
+    assert HY41_RMSNORM_EPS == float(torch.finfo(torch.float32).eps)
+    assert Hy41EngramConfig(layer_id_1based=2, head_vocab_sizes=_TEST_PRIMES).rms_norm_eps == float(
+        torch.finfo(torch.float32).eps
+    )
+
+
+def test_hy41_engram_det_linear_does_not_touch_c_ext_under_cublaslt_cpu(monkeypatch):
+    """_DetLinearFn must not eagerly dereference _C when cublaslt_nosplitk is active."""
+    from rl_engine.models.hy41_flash import engram as eng_mod
+
+    monkeypatch.setattr(eng_mod, "_C", None)
+    monkeypatch.setattr(
+        eng_mod, "det_gemm_linear", lambda x, w: (x.float() @ w.float().t()).to(x.dtype)
+    )
+    monkeypatch.setattr(
+        eng_mod,
+        "det_gemm_linear_input_gradient",
+        lambda dy, w: (dy.float() @ w.float()).to(dy.dtype),
+    )
+    monkeypatch.setattr(
+        eng_mod,
+        "det_gemm_linear_weight_gradient",
+        lambda x, dy: (dy.float().t() @ x.float()).to(x.dtype),
+    )
+    x = torch.randn(4, 16, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(8, 16, dtype=torch.bfloat16, requires_grad=True)
+    out = eng_mod._DetLinearFn.apply(x, w, None, True)
+    out.sum().backward()
+    assert x.grad is not None and w.grad is not None
+
 
 @_requires_cuda_triton()
 def test_hy41_engram_18a_host_offload_vs_gpu_lookup_bitwise_parity():
@@ -186,8 +230,12 @@ def test_hy41_engram_18a_host_offload_vs_gpu_lookup_bitwise_parity():
             layer_gpu.multi_head_embedding.weight.cpu()
         )
         layer_cpu_offload.lookup_per_head_norm_weights.copy_(layer_gpu.lookup_per_head_norm_weights)
+        layer_gpu.value_proj_bias.normal_(0.0, 0.2)
+        layer_gpu.key_proj_biases.normal_(0.0, 0.2)
         layer_cpu_offload.value_proj_weight.copy_(layer_gpu.value_proj_weight)
+        layer_cpu_offload.value_proj_bias.copy_(layer_gpu.value_proj_bias)
         layer_cpu_offload.key_proj_weights.copy_(layer_gpu.key_proj_weights)
+        layer_cpu_offload.key_proj_biases.copy_(layer_gpu.key_proj_biases)
         layer_cpu_offload.norm_key_weight.copy_(layer_gpu.norm_key_weight)
         layer_cpu_offload.norm_query_weight.copy_(layer_gpu.norm_query_weight)
         layer_cpu_offload.unified_pre_gamma.copy_(layer_gpu.unified_pre_gamma)
@@ -369,3 +417,159 @@ def test_hy41_engram_partial_backward_empty_telemetry_and_grid_y_guard():
         engram_inject_backward_triton(
             h_ov, h_ov, v_ov, w_ov, w_ov, pg_ov, w_ov, pm_ov, h_ov, f_ov, rv_ov, f_ov, f_ov, f_ov
         )
+
+
+@_requires_cuda_triton()
+def test_hy41_engram_mixed_dtype_fp32_hidden_bf16_keys_under_autocast():
+    """Mixed FP32 hidden_streams + BF16 keys/value fwd & bwd under autocast must match FP64."""
+    torch.manual_seed(1815)
+    t_size, h_dim = 24, 256
+    hidden = torch.randn(t_size, HY41_HC_MULT, h_dim, device="cuda", dtype=torch.float32)
+    keys = torch.randn(t_size, HY41_HC_MULT, h_dim, device="cuda", dtype=torch.bfloat16)
+    value = torch.randn(t_size, h_dim, device="cuda", dtype=torch.bfloat16)
+    nkw = torch.randn(HY41_HC_MULT, h_dim, device="cuda", dtype=torch.bfloat16) * 0.4 + 1.0
+    nqw = torch.randn(HY41_HC_MULT, h_dim, device="cuda", dtype=torch.bfloat16) * 0.4 + 1.0
+    pg = torch.randn(h_dim, device="cuda", dtype=torch.bfloat16) * 0.4 + 1.0
+    hcs = torch.randn(HY41_HC_MULT, h_dim, device="cuda", dtype=torch.bfloat16) * 0.2
+    ple_mask = torch.ones(t_size, device="cuda", dtype=torch.bool)
+    ple_mask[[0, 7, 23]] = False
+    g_out = torch.randn(t_size, HY41_HC_MULT, h_dim, device="cuda", dtype=torch.float32) * 2.0
+
+    h1, k1, v1, nkw1, nqw1, pg1, hcs1 = [
+        t.detach().clone().requires_grad_(True) for t in (hidden, keys, value, nkw, nqw, pg, hcs)
+    ]
+    with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+        out1 = hy41_engram_4stream_inject(h1, k1, v1, nkw1, nqw1, pg1, hcs1, ple_mask)
+        (out1 * g_out).sum().backward()
+
+    assert out1.dtype == torch.float32
+    assert h1.grad.dtype == torch.float32
+    assert k1.grad.dtype == torch.bfloat16
+    assert v1.grad.dtype == torch.bfloat16
+    # ~ple_mask mixed-dtype passthrough: FP32 copy for dhidden, BF16 zeros for dkeys.
+    _assert_bytes(out1[~ple_mask], hidden[~ple_mask])
+    _assert_bytes(h1.grad[~ple_mask], g_out[~ple_mask])
+    assert torch.equal(k1.grad[~ple_mask], torch.zeros_like(k1.grad[~ple_mask]))
+
+    h2, k2, v2, nkw2, nqw2, pg2, hcs2 = [
+        t.detach().double().requires_grad_(True) for t in (hidden, keys, value, nkw, nqw, pg, hcs)
+    ]
+    out2 = hy41_engram_4stream_inject_reference_fp64(h2, k2, v2, nkw2, nqw2, pg2, hcs2, ple_mask)
+    (out2 * g_out.double()).sum().backward()
+
+    torch.testing.assert_close(out1.double(), out2, atol=2e-2, rtol=1e-2)
+    torch.testing.assert_close(h1.grad.double(), h2.grad, atol=3e-2, rtol=2e-2)
+    torch.testing.assert_close(k1.grad.double(), k2.grad, atol=5e-2, rtol=3e-2)
+    torch.testing.assert_close(v1.grad.double(), v2.grad, atol=5e-2, rtol=2e-2)
+
+
+@_requires_cuda_triton()
+def test_hy41_engram_layer_nonzero_biases_and_lookup_norm_grad_parity():
+    """Verify value_proj/key_projs biases & lookup_per_head_norm_weights grad vs upstream FP64."""
+    torch.manual_seed(1820)
+    lt = torch.arange(4096, dtype=torch.int32)
+    cfg = Hy41EngramConfig(
+        layer_id_1based=2,
+        head_vocab_sizes=_TEST_PRIMES,
+        hidden_size=256,
+        pad_token_id=4000,
+    )
+    layer = Hy41EngramLayer(cfg, lt, host_offload=False, device="cuda")
+    with torch.no_grad():
+        layer.multi_head_embedding.weight.normal_(0.0, 0.5)
+        layer.lookup_per_head_norm_weights.uniform_(0.7, 1.3)
+        layer.value_proj_bias.normal_(0.0, 0.35)
+        layer.key_proj_biases.normal_(0.0, 0.35)
+
+    t_size = 32
+    toks = torch.randint(0, 3999, (t_size,), device="cuda", dtype=torch.int64)
+    win = Hy41EngramHashState(1, pad_token_id=4000).build_windows(toks)
+    hidden = torch.randn(t_size, HY41_HC_MULT, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
+    ple_mask = torch.ones(t_size, device="cuda", dtype=torch.bool)
+    ple_mask[[0, 15]] = False
+    g_out = torch.randn_like(hidden) * 0.25
+
+    # Non-vacuous check: nonzero biases must visibly shift output compared to zero biases.
+    with torch.no_grad():
+        vb_saved = layer.value_proj_bias.clone()
+        kb_saved = layer.key_proj_biases.clone()
+        out_with_bias = layer(hidden, win, ple_mask)
+        layer.value_proj_bias.zero_()
+        layer.key_proj_biases.zero_()
+        out_no_bias = layer(hidden, win, ple_mask)
+        layer.value_proj_bias.copy_(vb_saved)
+        layer.key_proj_biases.copy_(kb_saved)
+        assert float((out_with_bias - out_no_bias).float().abs().max().item()) > 0.05
+
+    # Forward + backward through full Hy41EngramLayer (incl. lookup_per_head_norm_weights & biases).
+    layer.zero_grad()
+    h_req = hidden.detach().clone().requires_grad_(True)
+    out = layer(h_req, win, ple_mask)
+    (out * g_out).sum().backward()
+
+    assert layer.lookup_per_head_norm_weights.grad is not None
+    assert layer.value_proj_bias.grad is not None
+    assert layer.key_proj_biases.grad is not None
+
+    # Independent upstream FP64 reference matching vLLM/Transformers (FP32 eps + linear biases).
+    eps = float(torch.finfo(torch.float32).eps)
+    hash_ids = compute_hy41_engram_hashes(
+        win,
+        lookup_table=layer.lookup_table,
+        multipliers=layer.hash_multipliers,
+        head_vocab_sizes=layer.head_vocab_sizes,
+        heads_per_ngram=cfg.heads_per_ngram,
+        pad_token_id=cfg.pad_token_id,
+    )
+    raw_emb = layer.multi_head_embedding(hash_ids).double()
+    ln_w = layer.lookup_per_head_norm_weights.detach().double().requires_grad_(True)
+    raw_norm = (
+        raw_emb * torch.rsqrt(raw_emb.pow(2).mean(dim=-1, keepdim=True) + eps) * ln_w.unsqueeze(0)
+    ).reshape(t_size, cfg.engram_width)
+
+    vw = layer.value_proj_weight.detach().double().requires_grad_(True)
+    vb = layer.value_proj_bias.detach().double().requires_grad_(True)
+    kw = layer.key_proj_weights.detach().double().requires_grad_(True)
+    kb = layer.key_proj_biases.detach().double().requires_grad_(True)
+    h_ref = hidden.detach().double().requires_grad_(True)
+
+    val_ref = torch.nn.functional.linear(raw_norm, vw, vb)
+    keys_ref = torch.stack(
+        [torch.nn.functional.linear(raw_norm, kw[c], kb[c]) for c in range(HY41_HC_MULT)], dim=1
+    )
+    out_ref = hy41_engram_4stream_inject_reference_fp64(
+        h_ref,
+        keys_ref,
+        val_ref,
+        layer.norm_key_weight.detach(),
+        layer.norm_query_weight.detach(),
+        layer.unified_pre_gamma.detach(),
+        layer.unified_per_hc_scales.detach(),
+        ple_mask,
+        eps=eps,
+    )
+    (out_ref * g_out.double()).sum().backward()
+
+    torch.testing.assert_close(out.double(), out_ref, atol=5e-2, rtol=3e-2)
+    torch.testing.assert_close(
+        layer.lookup_per_head_norm_weights.grad.double(), ln_w.grad, atol=1.5e-1, rtol=5e-2
+    )
+    torch.testing.assert_close(layer.value_proj_bias.grad.double(), vb.grad, atol=1e-1, rtol=3e-2)
+    torch.testing.assert_close(layer.key_proj_biases.grad.double(), kb.grad, atol=1e-1, rtol=3e-2)
+    assert float(ln_w.grad.abs().max().item()) > 0.1
+    assert float(vb.grad.abs().max().item()) > 0.1
+    assert float(kb.grad.abs().max().item()) > 0.1
+
+    # Also verify _Hy41EngramPerHeadRMSNormFn standalone in FP32 to 1e-5 against FP64.
+    from rl_engine.models.hy41_flash.engram import _Hy41EngramPerHeadRMSNormFn
+
+    x_n = torch.randn(16, 16, 96, device="cuda", dtype=torch.float32)
+    g_n = torch.randn(16, 96, device="cuda", dtype=torch.float32)
+    dy_n = torch.randn_like(x_n)
+    x_n1, g_n1 = x_n.clone().requires_grad_(True), g_n.clone().requires_grad_(True)
+    (_Hy41EngramPerHeadRMSNormFn.apply(x_n1, g_n1, eps) * dy_n).sum().backward()
+    x_n2, g_n2 = x_n.double().requires_grad_(True), g_n.double().requires_grad_(True)
+    y_n2 = x_n2 * torch.rsqrt(x_n2.pow(2).mean(dim=-1, keepdim=True) + eps) * g_n2.unsqueeze(0)
+    (y_n2 * dy_n.double()).sum().backward()
+    torch.testing.assert_close(x_n1.grad.double(), x_n2.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(g_n1.grad.double(), g_n2.grad, atol=1e-5, rtol=1e-5)

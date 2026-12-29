@@ -51,9 +51,12 @@ from rl_engine.backends.shared.triton.hy41_flash.engram import (
     INJECT_BWD_REDUCE_KERNEL_ID,
     INJECT_BWD_STREAM_KERNEL_ID,
     INJECT_BWD_VAL_KERNEL_ID,
+    LOOKUP_NORM_BWD_KERNEL_ID,
     engram_inject_backward_triton,
     engram_inject_forward_triton,
+    engram_per_head_rmsnorm_backward_triton,
     engram_per_head_rmsnorm_triton,
+    engram_reduce_rows_triton,
 )
 from rl_engine.ops.autograd.backward_runtime import record_backward
 
@@ -68,7 +71,7 @@ HY41_EMBED_DIM_PER_NGRAM = 768
 HY41_ENGRAM_HEAD_DIM = HY41_EMBED_DIM_PER_NGRAM // HY41_HEADS_PER_NGRAM  # 96
 HY41_ENGRAM_WIDTH = (HY41_NGRAM_SIZE - 1) * HY41_EMBED_DIM_PER_NGRAM  # 1536
 HY41_PAD_TOKEN_ID = 120002
-HY41_RMSNORM_EPS = 1e-5
+HY41_RMSNORM_EPS = float(torch.finfo(torch.float32).eps)
 _INTEGER_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
 
 
@@ -257,6 +260,8 @@ class Hy41EngramHashState:
                 windows.append(row)
                 hist = [tok, *hist[:-1]]
             self._history[r] = hist
+        if not windows:
+            return torch.empty((0, self.ngram_size), dtype=torch.int64, device=token_ids.device)
         return torch.tensor(windows, dtype=torch.int64, device=token_ids.device)
 
 
@@ -375,43 +380,86 @@ def _safe_tree_gemm(a: Tensor, b: Tensor) -> Tensor:
 
 class _DetLinearFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x_2d: Tensor, weight: Tensor, use_sm90: bool) -> Tensor:
-        xc = x_2d.detach().contiguous()
-        wc = weight.detach().contiguous()
-        out = (
-            det_gemm_linear(xc, wc, native_op=_C.det_gemm_fwd_rhs_transposed)
-            if use_sm90
-            else _safe_tree_gemm(xc, wc.t().contiguous())
-        )
+    def forward(ctx, x_2d: Tensor, weight: Tensor, bias: Tensor | None, use_sm90: bool) -> Tensor:
+        with torch.amp.autocast(device_type="cuda", enabled=False):
+            xc = x_2d.detach().contiguous()
+            wc = weight.detach().contiguous()
+            out = det_gemm_linear(xc, wc) if use_sm90 else _safe_tree_gemm(xc, wc.t().contiguous())
+            if bias is not None:
+                out = (out.float() + bias.detach().float()).to(out.dtype)
         ctx.save_for_backward(xc, wc)
         ctx.use_sm90 = bool(use_sm90)
+        ctx.has_bias = bias is not None
+        ctx.bias_dtype = None if bias is None else bias.dtype
+        ctx.set_materialize_grads(False)
         return out
 
     @staticmethod
-    def backward(ctx, grad_out: Tensor):
+    def backward(ctx, grad_out: Tensor | None):
+        if grad_out is None:
+            return None, None, None, None
         xc, wc = ctx.saved_tensors
-        dy = grad_out.to(xc.dtype).contiguous()
-        dx = dw = None
-        if ctx.needs_input_grad[0]:
-            dx = (
-                det_gemm_linear_input_gradient(dy, wc, native_op=_C.det_gemm_fwd)
-                if ctx.use_sm90
-                else _safe_tree_gemm(dy, wc)
-            )
-        if ctx.needs_input_grad[1]:
-            dw = (
-                det_gemm_linear_weight_gradient(xc, dy, native_op=_C.det_gemm_db_transposed)
-                if ctx.use_sm90
-                else _safe_tree_gemm(dy.t().contiguous(), xc)
-            )
-        return dx, dw, None
+        with torch.amp.autocast(device_type="cuda", enabled=False):
+            dy = grad_out.to(xc.dtype).contiguous()
+            dx = dw = db = None
+            if ctx.needs_input_grad[0]:
+                dx = (
+                    det_gemm_linear_input_gradient(dy, wc)
+                    if ctx.use_sm90
+                    else _safe_tree_gemm(dy, wc)
+                )
+            if ctx.needs_input_grad[1]:
+                dw = (
+                    det_gemm_linear_weight_gradient(xc, dy)
+                    if ctx.use_sm90
+                    else _safe_tree_gemm(dy.t().contiguous(), xc)
+                )
+            if ctx.has_bias and ctx.needs_input_grad[2]:
+                assert ctx.bias_dtype is not None
+                db = engram_reduce_rows_triton(dy, ctx.bias_dtype)
+        return dx, dw, db, None
 
 
-def _det_linear(x: Tensor, weight: Tensor) -> Tensor:
+def _det_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
     use_sm90 = _sm90_det_gemm_ready(x.device)
     if not use_sm90 and not _TREE_TRITON:
         raise RuntimeError("Engram projections require SM90 det_gemm or Triton K-tree GEMM")
-    return _DetLinearFn.apply(x, weight, use_sm90)
+    return _DetLinearFn.apply(x, weight, bias, use_sm90)
+
+
+class _Hy41EngramPerHeadRMSNormFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: Tensor, gamma: Tensor, eps: float) -> Tensor:
+        with torch.amp.autocast(device_type="cuda", enabled=False):
+            out = engram_per_head_rmsnorm_triton(x.detach(), gamma.detach(), eps=eps)
+        ctx.save_for_backward(x.detach(), gamma.detach())
+        ctx.eps = float(eps)
+        ctx.set_materialize_grads(False)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor | None):
+        need_x = ctx.needs_input_grad[0]
+        need_g = ctx.needs_input_grad[1]
+        if grad_out is None or not (need_x or need_g):
+            return None, None, None
+        x, gamma = ctx.saved_tensors
+        with torch.amp.autocast(device_type="cuda", enabled=False):
+            dx, dgamma = engram_per_head_rmsnorm_backward_triton(
+                x, gamma, grad_out, eps=ctx.eps, need_x=need_x, need_gamma=need_g
+            )
+        t_size, heads = x.shape[:2]
+        if t_size > 0 and heads > 0:
+            launched = [LOOKUP_NORM_BWD_KERNEL_ID]
+            if need_g:
+                launched.append(INJECT_BWD_REDUCE_KERNEL_ID)
+            record_backward(
+                "hy41_engram_per_head_rmsnorm",
+                kernel_id="+".join(launched),
+                impl="exact_hy41_engram_per_head_rmsnorm_bwd",
+                family="triton",
+            )
+        return dx, dgamma, None
 
 
 class _Hy41EngramInjectFn(torch.autograd.Function):
@@ -681,9 +729,11 @@ class Hy41EngramLayer(nn.Module):
         self.value_proj_weight = nn.Parameter(
             torch.empty(self.hidden_size, self.engram_width, **bf16)
         )
+        self.value_proj_bias = nn.Parameter(torch.zeros(self.hidden_size, **bf16))
         self.key_proj_weights = nn.Parameter(
             torch.empty(self.hc_mult, self.hidden_size, self.engram_width, **bf16)
         )
+        self.key_proj_biases = nn.Parameter(torch.zeros(self.hc_mult, self.hidden_size, **bf16))
         self.norm_key_weight = nn.Parameter(torch.ones(self.hc_mult, self.hidden_size, **bf16))
         self.norm_query_weight = nn.Parameter(torch.ones(self.hc_mult, self.hidden_size, **bf16))
         self.unified_pre_gamma = nn.Parameter(torch.ones(self.hidden_size, **bf16))
@@ -695,7 +745,9 @@ class Hy41EngramLayer(nn.Module):
     def reset_parameters(self) -> None:
         with torch.no_grad():
             self.value_proj_weight.normal_(0.0, 1.0 / math.sqrt(self.engram_width))
+            self.value_proj_bias.zero_()
             self.key_proj_weights.normal_(0.0, 1.0 / math.sqrt(self.engram_width))
+            self.key_proj_biases.zero_()
             self.unified_per_hc_scales.normal_(0.0, 0.05)
 
     def lookup_features(self, ngram_windows: Tensor) -> Tensor:
@@ -709,8 +761,8 @@ class Hy41EngramLayer(nn.Module):
             pad_token_id=self.config.pad_token_id,
         )
         raw_emb = self.multi_head_embedding(hash_ids)
-        normed = engram_per_head_rmsnorm_triton(
-            raw_emb, self.lookup_per_head_norm_weights, eps=self.config.rms_norm_eps
+        normed = _Hy41EngramPerHeadRMSNormFn.apply(
+            raw_emb, self.lookup_per_head_norm_weights, float(self.config.rms_norm_eps)
         )
         return normed.reshape(ngram_windows.shape[0], self.engram_width)
 
@@ -723,24 +775,28 @@ class Hy41EngramLayer(nn.Module):
         add_residual: bool = True,
     ) -> Tensor:
         """Run 18a lookup + 18b deterministic projections & 4-stream iHC gated injection."""
-        feats = self.lookup_features(ngram_windows)
-        value = _det_linear(feats, self.value_proj_weight)
-        keys = torch.stack(
-            [_det_linear(feats, self.key_proj_weights[c]) for c in range(self.hc_mult)],
-            dim=1,
-        )
-        return hy41_engram_4stream_inject(
-            hidden_streams,
-            keys,
-            value,
-            self.norm_key_weight,
-            self.norm_query_weight,
-            self.unified_pre_gamma,
-            self.unified_per_hc_scales,
-            ple_mask,
-            eps=self.config.rms_norm_eps,
-            add_residual=add_residual,
-        )
+        with torch.amp.autocast(device_type="cuda", enabled=False):
+            feats = self.lookup_features(ngram_windows)
+            value = _det_linear(feats, self.value_proj_weight, self.value_proj_bias)
+            keys = torch.stack(
+                [
+                    _det_linear(feats, self.key_proj_weights[c], self.key_proj_biases[c])
+                    for c in range(self.hc_mult)
+                ],
+                dim=1,
+            )
+            return hy41_engram_4stream_inject(
+                hidden_streams,
+                keys,
+                value,
+                self.norm_key_weight,
+                self.norm_query_weight,
+                self.unified_pre_gamma,
+                self.unified_per_hc_scales,
+                ple_mask,
+                eps=self.config.rms_norm_eps,
+                add_residual=add_residual,
+            )
 
 
 __all__ = [
