@@ -356,3 +356,39 @@ def test_detailed_state_drift(stage, field):
     b.records = (*b.records[:i], right, *b.records[i:])
     diff = compare(a, b, depth=4)
     assert (diff.category, diff.field, diff.index) == ("state", field, i)
+
+
+@pytest.mark.parametrize("depth", [4, 40])
+@pytest.mark.parametrize("ple_id", [1, 2])
+def test_ple_coordinates_follow_the_provider_even_for_identical_traces(depth, ple_id):
+    def validate(index, kind, op, stream):
+        assert (kind, op, stream) == ("ple", "ple_conv", None)
+        if index != ple_id:
+            raise ValueError("wrong PLE coordinate")
+
+    api = SimpleNamespace(
+        validate_layer_site=validate,
+        LayerType=SimpleNamespace(PLE="ple"),
+        OpName=SimpleNamespace(PLE_CONV="ple_conv"),
+        assert_strict_provenance=lambda t: None,
+        hash_tensor=lambda t: "value",
+        OperatorTraceRecord=Row,
+    )
+    expected = (ple_id, "ple", "ple_conv")
+    assert forward_boundaries(depth, api=api)[5] == expected
+    row = record_activation(
+        api,
+        torch.ones(1),
+        layer_index=1,
+        layer_type="ple",
+        sublayer="ple_conv",
+        ple_conv_state_hash="history",
+    )
+    assert row.key[:3] == expected
+    sample = trace(depth)
+    sample.records = (*sample.records[:5], row, *sample.records[6:])
+    assert compare_forward_chains(sample, sample, depth=depth, api=api) is None
+    wrong = replace(row, layer_id=3 - ple_id)
+    sample.records = (*sample.records[:5], wrong, *sample.records[6:])
+    gap = compare_forward_chains(sample, sample, depth=depth, api=api)
+    assert (gap.category, gap.index, gap.expected) == ("interface", 5, expected)

@@ -16,7 +16,11 @@ from rl_engine.contracts.operators.qsa_block_select import QSABlockSelectContrac
 from rl_engine.ops.attention.qsa_block_select import expand_qsa_selected_tokens, qsa_select_blocks
 from rl_engine.reference.linear_attn import gated_delta_rule_sequence
 from rl_engine.reference.quant.nvfp4_kv_quant import nvfp4_kv_dequantize, nvfp4_kv_quantize
-from rl_engine.validation.models.qwen4_veomni_trace import _veomni_blocks, trace_veomni_forward
+from rl_engine.validation.models.qwen4_veomni_trace import (
+    _veomni_blocks,
+    capture_repeatable_forward,
+    trace_veomni_forward,
+)
 from rl_engine.validation.models.qwen4_ws1_forward_chain import compare_forward_chains
 
 
@@ -233,6 +237,16 @@ def test_refuse_unsafe_profiles(case):
     case["header"].fallback_state = True
     with pytest.raises(ValueError, match="backend"):
         trace_veomni_forward(**case)
+
+
+def test_refuse_disallowed_auto_backend_before_running_decoder(case):
+    case["api"].AUTO_BACKEND_REQUESTS = {"auto"}
+    case["api"].DISALLOWED_ACTUAL_BACKENDS = {"fallback"}
+    case["header"].requested_backend = "auto"
+    case["header"].actual_backend = "fallback"
+    with pytest.raises(ValueError, match="backend"):
+        trace_veomni_forward(**case)
+    assert not hasattr(case["text_model"], "history")
 
 
 def test_check_declared_depth_before_running_decoder(case):
@@ -808,3 +822,128 @@ def test_effective_route_difference_with_equal_outputs(
         field,
         (3, "qsa", "moe_router", None, role),
     )
+
+
+@pytest.mark.parametrize("case", [4, 40], indirect=True)
+def test_offline_dispatch_comparison(routed, aligned_case, tmp_path, capsys):
+    import json
+
+    from tools.validation.models.qwen4_compare_forward import main
+
+    case, _ = aligned_case
+    depth = case["header"].num_layers
+    ref, _ = trace_veomni_forward(**case, route_digest=lambda i, ids: "a" * 64)
+    path = tmp_path / "ref.json"
+    other = tmp_path / "candidate.json"
+    path.write_text(ref.to_json())
+    other.write_text(ref.to_json())
+    pin = json.loads(ref.to_json())["sha256"]
+    args = [str(path), str(other), "--depth", str(depth), "--reference-sha256", pin]
+    capsys.readouterr()
+    assert main([*args, "--backend", "cpu"]) == 0
+    assert json.loads(capsys.readouterr().out)["first_difference"] is None
+
+    routed.replay = lambda ids, w: w[0].copy_(w.new_tensor([0.25, 0.75]))
+    changed, _ = trace_veomni_forward(**case, route_digest=lambda i, ids: "a" * 64)
+    other.write_text(changed.to_json())
+    assert main(args) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["selected_token_logprob_equal"]
+    assert report["first_difference"]["key"] == [depth - 1, "qsa", "moe_router", None, "weights"]
+
+    def invalid(reason, options):
+        with pytest.raises(SystemExit) as error:
+            main(options)
+        assert error.value.code == 2
+        assert reason in capsys.readouterr().err
+
+    invalid("SHA256", [*args[:-1], "0" * 64])
+    invalid("expected backend", [*args, "--backend", "cuda"])
+    invalid("num_layers", [*args[:3], "40" if depth == 4 else "4"])
+    rows = ref.records
+    gpu = replace(rows[-1], requested_backend="cuda", actual_backend="cuda")
+    other.write_text(replace(ref, records=(*rows[:-1], gpu)).to_json())
+    invalid("expected backend", [*args, "--backend", "cpu"])
+    for broken, reason in (
+        (rows[1:], "prompt"),
+        (rows[:-1], "selected_token_logprob"),
+        (rows[:5] + rows[6:], "records"),
+        ((*rows[:5], rows[6], rows[5], *rows[7:]), "reordered dispatch"),
+        ((*rows[:5], replace(rows[5], route_replay_hash="b" * 64), *rows[6:]), "route digest"),
+        ((*changed.records[:-1], replace(rows[-1], fallback_used=True)), "fallback"),
+    ):
+        other.write_text(replace(ref, records=broken).to_json())
+        invalid(reason, args)
+
+
+@pytest.mark.parametrize("case", [4, 40], indirect=True)
+def test_repeatable_capture_matches_plain_pass(routed, aligned_case):
+    case, _ = aligned_case
+    api = case["api"]
+    calls = []
+    with case["lm_head"].register_forward_hook(lambda *args: calls.append(1)):
+        trace, scores = capture_repeatable_forward(
+            **case, route_digest=lambda i, ids: api.hash_tensor(ids)
+        )
+    assert len(calls) == 3
+    assert len(trace.records) == 7 * case["header"].num_layers + 5
+    assert api.hash_tensor(scores) == trace.records[-1].tensor_hash
+    assert not routed.experts._forward_hooks
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("plain", "untraced logits"),
+        ("dispatch", "moe_router"),
+        ("annotation", "annotations"),
+        ("fallback", "fallback"),
+    ],
+)
+def test_repeatable_capture_rejects_drift(routed, aligned_case, fault, reason):
+    case, _ = aligned_case
+    api = case["api"]
+    calls = 0
+    original = case["metadata"]
+
+    def change_head(module, args, output):
+        nonlocal calls
+        calls += 1
+        if calls == 2 and fault == "plain":
+            return output + 1
+
+    def metadata(module, index, stage):
+        fields = original(module, index, stage)
+        if calls == 3:
+            if fault == "annotation":
+                fields["kernel_id"] = "other"
+            if fault == "fallback":
+                fields["fallback_used"] = True
+        return fields
+
+    def change_route(ids, weights):
+        if calls == 2 and fault == "dispatch":
+            ids[0].copy_(torch.tensor([1, 0]))
+
+    routed.replay = change_route
+    case["metadata"] = metadata
+    with (
+        case["lm_head"].register_forward_hook(change_head),
+        pytest.raises(ValueError, match=reason),
+    ):
+        capture_repeatable_forward(**case, route_digest=lambda i, ids: api.hash_tensor(ids))
+    assert not routed.experts._forward_hooks
+
+
+def test_repeatable_capture_checks_next_token_scores(routed, aligned_case, monkeypatch):
+    from rl_engine.reference.logprob.logp import NativeLogpOp
+
+    case, _ = aligned_case
+    original = NativeLogpOp.forward_fp32
+
+    def wrong_target(self, logits, ids):
+        return original(self, logits, ids) + 1
+
+    monkeypatch.setattr(NativeLogpOp, "forward_fp32", wrong_target)
+    with pytest.raises(ValueError, match="selected-token"):
+        capture_repeatable_forward(**case, route_digest=lambda i, ids: case["api"].hash_tensor(ids))

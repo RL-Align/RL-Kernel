@@ -54,13 +54,23 @@ class ForwardDifference:
     key: tuple | None = None
 
 
-def _trace_id(layer_index, layer_type):
-    # QW4-02 uses the config ID for PLE alone. The checkpoint's
-    # layers.1.ple executes before the second layer's attention HC.
-    if layer_type == "ple":
-        if layer_index + 1 not in OFFICIAL_FINGERPRINT["ple_layer_ids"]:
-            raise ValueError(f"unexpected PLE at backbone index {layer_index}")
-        return layer_index + 1
+def _trace_id(layer_index, layer_type, api):
+    if layer_type != "ple":
+        return layer_index
+    config_id = layer_index + 1
+    if config_id not in OFFICIAL_FINGERPRINT["ple_layer_ids"]:
+        raise ValueError(f"unexpected PLE at backbone index {layer_index}")
+    # The original trace API used config IDs. Ask the pinned schema which
+    # coordinate it accepts, independently of either trace's observed rows.
+    validate = getattr(api, "validate_layer_site", None)
+    if validate is None:
+        return config_id
+    site = (api.LayerType.PLE, api.OpName.PLE_CONV, None)
+    try:
+        validate(layer_index, *site)
+    except ValueError:
+        validate(config_id, *site)
+        return config_id
     return layer_index
 
 
@@ -76,21 +86,21 @@ def record_activation(api, tensor: torch.Tensor, *, layer_index: int, layer_type
     if not tensor.numel() or not torch.isfinite(tensor).all():
         raise ValueError(f"empty or non-finite activation at {layer_type} index {layer_index}")
     return api.OperatorTraceRecord(
-        layer_id=_trace_id(layer_index, layer_type),
+        layer_id=_trace_id(layer_index, layer_type, api),
         layer_type=layer_type,
         tensor_hash=api.hash_tensor(tensor),
         **metadata,
     )
 
 
-def forward_boundaries(depth: int) -> tuple[tuple[int, str, str], ...]:
+def forward_boundaries(depth: int, *, api=None) -> tuple[tuple[int, str, str], ...]:
     """Minimum combined outputs of one text pass, in QW4-02 coordinates."""
     if type(depth) is not int or depth not in (4, len(LAYER_TYPES)):
         raise ValueError("expected the 4-layer fixture or the 40-layer text backbone")
     sites = [(0, "embedding", "token_embedding")]
     for i, layer_type in enumerate(LAYER_TYPES[:depth]):
         if i + 1 in OFFICIAL_FINGERPRINT["ple_layer_ids"]:
-            sites.append((_trace_id(i, "ple"), "ple", "ple_conv"))
+            sites.append((_trace_id(i, "ple", api), "ple", "ple_conv"))
         kind = {"linear_attention": "gdn", "full_attention": "qsa"}[layer_type]
         for stage in ("hc_combine", f"{kind}_out_proj", "hc_combine", "moe_combine"):
             sites.append((i, kind, stage))
@@ -165,7 +175,7 @@ def compare_forward_chains(
     if api is None:
         from rl_engine.runtime.provenance import qwen4_trace as api
 
-    boundaries = forward_boundaries(depth)
+    boundaries = forward_boundaries(depth, api=api)
     # A later fallback must never be hidden by an earlier mismatch.
     for trace in (reference, candidate):
         api.assert_strict_provenance(trace)

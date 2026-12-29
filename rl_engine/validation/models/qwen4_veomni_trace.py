@@ -16,6 +16,7 @@ from rl_engine.reference.logprob.logp import NativeLogpOp
 from rl_engine.validation.models.qwen4_ws1_forward_chain import (
     check_forward_coverage,
     check_trace_depth,
+    compare_forward_chains,
     forward_boundaries,
     record_activation,
 )
@@ -173,7 +174,11 @@ def trace_veomni_forward(
     if text_model.training or lm_head.training:
         raise ValueError("set the decoder and LM head to eval mode before tracing")
     auto = header.requested_backend in getattr(api, "AUTO_BACKEND_REQUESTS", ())
-    if header.fallback_state or (not auto and header.actual_backend != header.requested_backend):
+    if (
+        header.fallback_state
+        or header.actual_backend in getattr(api, "DISALLOWED_ACTUAL_BACKENDS", ())
+        or (not auto and header.actual_backend != header.requested_backend)
+    ):
         raise ValueError("cannot run a substituted backend as the requested reference")
     topology = header.topology
     if (topology.tp, topology.sp, topology.ep, topology.fsdp, topology.ple_parallel) != (1,) * 5:
@@ -181,7 +186,7 @@ def trace_veomni_forward(
 
     config = text_model.config
     depth = len(text_model.layers)
-    required = forward_boundaries(depth)
+    required = forward_boundaries(depth, api=api)
     check_trace_depth(header, depth)
     if config.num_hidden_layers != depth or tuple(config.layer_types) != LAYER_TYPES[:depth]:
         raise ValueError("decoder depth or layer types differ from the Qwen4 text schedule")
@@ -376,3 +381,57 @@ def trace_veomni_forward(
     if history:
         raise ValueError("unconsumed PLE history")
     return trace, selected.cpu()
+
+
+@torch.no_grad()
+def capture_repeatable_forward(
+    api, text_model, lm_head, token_ids, *, header, metadata, route_digest, **options
+):
+    """Check an uncached pass between two dispatch captures on the same loaded model.
+
+    A repeatable trace is a provisional baseline, not an independent model oracle.
+    Providers must be deterministic and reset any request-local state on each call.
+    """
+    depth = len(text_model.layers)
+    if getattr(header, "num_layers", None) != depth or not callable(route_digest):
+        raise ValueError("expected versioned header matching decoder depth and route digest")
+
+    def capture():
+        trace, scores = trace_veomni_forward(
+            api,
+            text_model,
+            lm_head,
+            token_ids.clone(),
+            header=header,
+            metadata=metadata,
+            route_digest=route_digest,
+            **options,
+        )
+        if trace.records[0].tensor_hash != api.hash_tensor(token_ids):
+            raise ValueError("captured prompt differs from requested token IDs")
+        return trace, scores
+
+    first, scores = capture()
+    # No trace hooks or state requests on this pass. Read the actual model
+    # output and select next-token scores independently of NativeLogpOp.
+    hidden = text_model(input_ids=token_ids.clone().unsqueeze(0), use_cache=False).last_hidden_state
+    logits = lm_head(hidden)
+    if logits.shape != (1, token_ids.numel(), text_model.config.vocab_size):
+        raise ValueError("unexpected untraced logits shape")
+    if api.hash_tensor(logits[0]) != first.records[-2].tensor_hash:
+        raise ValueError("untraced logits differ from captured LM head")
+    positions = torch.arange(token_ids.numel() - 1, device=logits.device)
+    plain = logits[0, :-1].float().log_softmax(-1)[positions, token_ids[1:]]
+    if api.hash_tensor(plain) != first.records[-1].tensor_hash:
+        raise ValueError("untraced selected-token log probabilities differ")
+    del hidden, logits, plain
+
+    repeat, _ = capture()
+    diff = compare_forward_chains(first, repeat, depth=depth, api=api)
+    if diff is not None:
+        raise ValueError(f"non-repeatable forward: {diff}")
+    # Cross-provider comparisons permit different kernels. A repeat on one
+    # model must keep its recorded implementation and backend as well.
+    if first != repeat:
+        raise ValueError("execution annotations changed on repeat")
+    return first, scores

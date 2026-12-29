@@ -35,12 +35,15 @@ records.append(
 )
 ```
 
-Use physical, zero-based backbone indices. In both tested QW4-02 revisions,
-the PLE record alone uses configuration ID 2 for `layers.1.ple`. Its visit
-still occurs before the second layer's first HC. Keep this convention in
-`_trace_id` if the upstream schema changes. Never sort traces by layer ID.
+Always pass physical, zero-based backbone indices. The PLE module is
+`layers.1.ple` and runs before the second layer's first HC. QW4-02 at
+[`51d86a3d`](https://github.com/RL-Align/RL-Kernel/commit/51d86a3d5a972276ef86ce62df5e2612187ec679)
+records physical index 1. Earlier revisions including `b10f3afe` record
+configuration ID 2. The adapter asks the active schema to validate the site
+during capture and comparison. Never sort traces by layer ID.
 
-For each run, use `forward_boundaries(depth)` to inspect the required order.
+Use `forward_boundaries(depth, api=api)` for that schema's required order.
+Omitting `api` retains the original configuration-ID convention.
 These combined observations have `hc_stream=None`. Use the `output` role
 except for the pre-MoE HC visit described below.
 
@@ -101,6 +104,69 @@ comparison separates policy checks from numerical differences.
 | `state` | The first differing cache, routing, selection or scale digest. Inspect that state before investigating later outputs. |
 | `tensor` | QW4-02 hashes cover dtype, shape and bits. Check the first two before attributing the change to arithmetic. |
 | `None` | All required boundaries, supplied tensor and state digests, and required provenance agree for these inputs. |
+
+### Establish a provisional baseline on a loaded model
+
+Use `capture_repeatable_forward` with the same provider arguments described
+below, a versioned QW4-02 header and the route digest callback. Keep any
+QW4-07 quantization hooks active for all three passes. The provider must
+start each uncached request with the same inputs and replay decisions.
+
+```python
+from pathlib import Path
+
+from rl_engine.validation.models.qwen4_veomni_trace import capture_repeatable_forward
+
+trace, scores = capture_repeatable_forward(
+    api, text_model, lm_head, tokens, header=run_header, metadata=read_provider,
+    route_digest=digest, capture_eager_gdn=True, qsa_kv_backend="qw4_21_pytorch",
+)
+with Path("reference.json").open("x", encoding="utf-8") as output:
+    output.write(trace.to_json())
+```
+
+The example uses the PyTorch K/V provider. Set the backend to the one under
+test. Between two captures the runner executes a pass without trace hooks
+and checks all logit bits plus independently indexed FP32 next-token scores.
+It also requires both captures to agree on state, dispatch and implementation
+annotations. Use a fresh filename for each experiment. This checks repeatability
+and the effect of tracing on visible outputs. Both paths still use the same
+model, so agreement cannot establish QW4-03 reference parity.
+
+### Compare saved VeOmni captures offline
+
+Use the same QW4-02 revision for both passes and enable `route_digest`.
+For existing [QW4-03](https://github.com/RL-Align/RL-Kernel/pull/1590)
+H100 exports recorded with `b10f3afe`, load the original schema. New captures
+can use `51d86a3d`. Editing a saved PLE ID invalidates its payload digest.
+For a new revision, recapture both passes and retain their manifests.
+Keep the reference envelope's `sha256` independently when creating the baseline.
+Run this command from the repository root in an environment with QW4-02 available.
+
+```bash
+python -m tools.validation.models.qwen4_compare_forward reference.json candidate.json \
+  --depth 4 --reference-sha256 "$REFERENCE_SHA256" --backend cpu
+```
+
+Use `--depth 40` for the full chain. The optional `--backend` pins every actual
+backend, including the header, to one name. Omit it for heterogeneous runs.
+Strict fallback and substitution checks still apply. The optional digest
+pins the reference payload even if someone replaces the entire file.
+
+The command expects 33 or 285 records. It checks the prompt IDs, per-layer
+state at each producing boundary, ordered expert IDs, dispatch weights,
+routed output, route digest consistency and final selected-token log probabilities.
+Use the Python comparator above for partial instrumentation or extra sites.
+
+- Exit 0 means the recorded observations agree.
+- Exit 1 means a difference was found. Inspect `first_difference` in the JSON
+  report even when `selected_token_logprob_equal` is true. This flag compares
+  the complete vector digest and cannot count individual mismatches.
+- Exit 2 indicates invalid input, a failed policy check or missing dependencies.
+  Diagnostics go to stderr.
+
+These checks cannot establish that the stated checkpoint was loaded or that
+the provider recorded its backend accurately. Retain the run manifest.
 
 ### Alignment limits
 
@@ -297,3 +363,113 @@ For tied logits, compare free selection first, then replay the same IDs to
 isolate weight and expert arithmetic. Check weights separately because
 VeOmni recomputes them from logits when a replay controller supplies IDs.
 Matching replayed decisions alone cannot establish independent router parity.
+
+## H100 validation on released weights
+
+The [measurement extract](qwen4-ws1-forward-h100.json) records the source
+hashes, checkpoint digest, native trace digests and mismatch counts. One
+H100 80 GB HBM3 ran PyTorch 2.8.0+cu129, Transformers 5.16.1 and driver
+595.112.07. The loader verified all 33 shards of Qwen/Qwen4-35B-A3B at
+`849378c8db0d4537b7c6731738147378729d8920`. Frozen PLE rows stayed on
+the host. The decoder used eager VeOmni, FP32 GDN state and the standalone
+PyTorch NVFP4 K/V path.
+
+For the 11-token QW4-03 request, the saved and recaptured payloads had
+identical headers and tensor and state hashes at all 33 and 285 visits.
+The only field that changed was `records[9].layer_id` (2 to 1). This was
+a field-by-field audit of both exports. The strict comparator operates
+within one schema. The 33-token request repeated the same IDs three times
+and had no earlier independent capture.
+
+### First difference and controls
+
+Replace only the first attention HC mixed input with the
+[QW4-13 PyTorch reference](https://github.com/RL-Align/RL-Kernel/blob/7ef6acb1fca2210043d7b299114a33ce28aae39c/rl_engine/reference/mhc/qwen4_hc.py).
+Keep the residual and injection weights from VeOmni. Both lengths first
+diverged at record 2, layer 0, `gdn/hc_combine`. The changed BF16 counts
+were 4,891 of 22,528 and 14,673 of 67,584. Applying only the FP32 gate
+mix to VeOmni's gate logits reproduced the QW4-13 mixed input bit for bit.
+
+Each column reports the maximum absolute difference in FP32 next-token
+log probabilities versus native VeOmni. The first two columns change all
+10 or 32 scores. Fixed routing reuses both native expert IDs and weights
+at every layer. The last column uses the BF16 gate below at every HC mix.
+
+| Layers | Tokens | Natural routing | Fixed routing | BF16 gate |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 11 | 0.107419 | 0.031445 | 0 |
+| 4 | 33 | 0.204858 | 0.065557 | 0 |
+| 40 | 11 | 0.611502 | 0.093461 | 0 |
+| 40 | 33 | 1.651643 | 0.378731 | 0 |
+
+QW4-13 computes the sigmoid in FP32, accumulates four products with
+`addcmul`, divides by four and casts back to BF16. For the control,
+pass this function as `gate_mix` to `lowrank_mix` with BF16 inputs.
+
+```python
+def bf16_gate(normalized, logits):
+    products = logits.sigmoid() * normalized
+    return products.unflatten(-1, (4, 2048)).mean(dim=-2)
+```
+
+The control matched all 9 or 81 mixed outputs, including the final
+mixer checked directly before the head. Every recorded state, tensor and
+score matched. Each variant ran twice with tracing and once without trace
+hooks to check the logits and selected scores. The test retained the
+intervention hooks for the untraced pass. This experiment covers PyTorch
+arithmetic on CUDA. It leaves fused HC kernels and production arithmetic
+unchanged.
+
+### Reproduce the first differing visit
+
+Start with the [QW4-03 staging instructions](https://github.com/JLiu4Coding/RL-Kernel/blob/f0ffb5454d6bb4c19d73d9603122474d9f1c21ac/docs/validation/qwen4-reference-golden.md)
+for the environment, VeOmni revision and checkpoint. In a separate staging
+directory use both QW4-02 modules from `51d86a3d5a972276ef86ce62df5e2612187ec679`
+and copy this PR's two adapter modules and comparison CLI. The original
+QW4-03 CLI pins the earlier pair. For this experiment use the Python API
+below with the adapter hashes in the measurement extract. Set `HF_SNAPSHOT`
+to the verified checkpoint directory and `DEPTH` to 4 or 40. Run each
+depth in a fresh process.
+
+```python
+import os
+from dataclasses import replace
+from pathlib import Path
+
+import torch
+
+from rl_engine.reference.mhc.qwen4_hc import lowrank_mix
+from rl_engine.validation.models.qwen4_reference_golden import (
+    capture_forward, load_reference, request,
+)
+from rl_engine.validation.models.qwen4_ws1_forward_chain import compare_forward_chains
+from tools.validation.models.qwen4.reference_golden import configure_cuda
+
+configure_cuda()
+torch.set_grad_enabled(False)
+depth = int(os.environ["DEPTH"])
+model, verified = load_reference(Path(os.environ["HF_SNAPSHOT"]), depth, host_ple=True)
+site = model.decoder.layers[0].attn_hyper_connection
+
+
+def replace_mix(module, args, output):
+    _, residual, alpha = output
+    mixed, _ = lowrank_mix(
+        module.hc_norm(args[0])[0],
+        module.input_mix_weight_down.weight,
+        module.input_mix_weight_up.weight,
+    )
+    return mixed[None], residual, alpha
+
+
+for length in (11, 33):
+    ids = request(length)[0].cuda()
+    ref, scores = capture_forward(model, ids, verified["files_sha256"])
+    with site.register_forward_hook(replace_mix):
+        alt, other = capture_forward(model, ids, verified["files_sha256"])
+    row = replace(alt.records[2], kernel_id="QW4-13.7ef6acb1.lowrank_mix")
+    alt = replace(alt, records=(*alt.records[:2], row, *alt.records[3:]))
+    diff = compare_forward_chains(ref, alt, depth=depth)
+    assert diff.index == 2 and diff.category == "tensor"
+    print(length, diff.key, (scores - other).abs().max().item())
+```
