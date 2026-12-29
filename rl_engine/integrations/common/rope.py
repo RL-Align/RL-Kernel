@@ -7,15 +7,14 @@ from __future__ import annotations
 
 import torch
 
-from rl_engine.backends.cuda.rope import RoPESM90Op
-from rl_engine.backends.extension import _C
+from rl_engine.backends.cuda.rope.rope import RoPESM90Op, sm90_rope_available
 from rl_engine.integrations.common.runtime import UnsupportedGroupPath
 
 
 def sm90_rope_operator() -> RoPESM90Op | None:
     # Resolve once at hook installation. CPU-only hosts and builds without
     # the extension must still be able to install a relaxed group plan.
-    if torch.version.hip is not None or not hasattr(_C, "rope_apply_sm90"):
+    if torch.version.hip is not None or not sm90_rope_available():
         return None
     return RoPESM90Op()
 

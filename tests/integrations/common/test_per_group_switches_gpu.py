@@ -1050,9 +1050,11 @@ def _install_vllm_g1(monkeypatch):
     monkeypatch.setattr(vrun, "set_patch_attribute", partial(monkeypatch.setattr, raising=False))
     monkeypatch.setattr(memory, "set_patch_attribute", partial(monkeypatch.setattr, raising=False))
     integration = vrun.install_vllm_integration(IntegrationPlan.from_groups("G1"))
-    with set_current_vllm_config(VllmConfig()):
-        norm = RMSNorm(HIDDEN, dtype=torch.bfloat16).cuda()
-        rope = RotaryEmbedding(HIDDEN, HIDDEN, ROWS, 10000.0, True, torch.bfloat16).cuda()
+    # vLLM builds its modules under the target device, where the RoPE table is prepared.
+    with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
+        norm = RMSNorm(HIDDEN, dtype=torch.bfloat16)
+        rope = RotaryEmbedding(HIDDEN, HIDDEN, ROWS, 10000.0, True, torch.bfloat16)
+    assert getattr(rope, vrun._SM90_ROPE_COS).shape == (ROWS, HIDDEN // 2)
     return integration, norm, rope
 
 

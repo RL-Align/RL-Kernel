@@ -1111,6 +1111,36 @@ def _patch_strict_lm_head_linear(
         integration.record_group_hook(G4, "lm_head", f"{linear_method_cls.__name__}.apply")
 
 
+_SM90_ROPE_COS = "_rl_kernel_sm90_rope_cos_fp32"
+_SM90_ROPE_SIN = "_rl_kernel_sm90_rope_sin_fp32"
+
+
+def _prepare_sm90_rope_table(operator: Any, instance: Any) -> None:
+    """Build the FP32 table of every position once, before any graph capture.
+
+    Instances without a table keep the per-call one, which has the same bits.
+    """
+    cache = getattr(instance, "cos_sin_cache", None)
+    head_size = getattr(instance, "head_size", 0)
+    if (
+        operator is None
+        or not isinstance(cache, torch.Tensor)
+        or not cache.is_cuda
+        or torch.cuda.get_device_capability(cache.device)[0] != 9
+        or getattr(instance, "rotary_dim", None) != head_size
+        or not getattr(instance, "is_neox_style", True)
+    ):
+        return
+    table = operator.position_table(
+        int(instance.max_position_embeddings),
+        int(head_size),
+        theta=float(instance.base),
+        device=cache.device,
+    )
+    for name, value in zip((_SM90_ROPE_COS, _SM90_ROPE_SIN), table, strict=True):
+        instance.register_buffer(name, value, persistent=False)
+
+
 def _sm90_rotary_embedding(
     operator: Any,
     instance: Any,
@@ -1148,6 +1178,10 @@ def _sm90_rotary_embedding(
         ):
             raise UnsupportedGroupPath("CUDA RoPE expects [tokens, heads * head_size] Q/K")
     flat = positions.reshape(-1)
+    cos = getattr(instance, _SM90_ROPE_COS, None)
+    if key is not None and cos is not None:
+        sin = getattr(instance, _SM90_ROPE_SIN)
+        return op.rotate_pair(query, key, flat.to(torch.int64), cos, sin, head_dim=dim)
 
     def rotate(value: torch.Tensor) -> torch.Tensor:
         heads = value.view(value.size(0), -1, dim).transpose(0, 1)
@@ -2359,6 +2393,8 @@ def _patch_qwen3_strict_model(
             prepare = getattr(instance, "_rl_kernel_prepare_strict_rocm_tables", None)
             if isinstance(cache, torch.Tensor) and cache.is_cuda and callable(prepare):
                 prepare(cache.device)
+            if original_rotary is None and type(instance) is rotary_cls:
+                _prepare_sm90_rope_table(cuda_rope, instance)
 
         set_patch_attribute(rotary_cls, _STRICT_ROTARY_INIT_MARKER, rotary_init)
         if integration is not None:

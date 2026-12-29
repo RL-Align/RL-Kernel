@@ -550,12 +550,108 @@ def _apply_strict_rocm_rope(
     raise RuntimeError(f"strict ROCm RoPE expects 3-D or 4-D tensors, got {tensor.shape}")
 
 
+def _sm90_rope_table(
+    freqs: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    tokens: int,
+    max_len: int | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the table row of every token and the FP32 cos/sin table."""
+
+    # NeoX duplicates the angles across both halves. The SM90 kernel reads one.
+    angles = freqs[:, 0, 0, : freqs.size(-1) // 2].contiguous()
+    rows = torch.arange(tokens, device=freqs.device)
+    if cu_seqlens is None:
+        return rows, angles.cos(), angles.sin()
+    # Packed input can carry a table for the entire pack or one shared
+    # table that starts over at each sequence boundary.
+    offsets = cu_seqlens.to(device=freqs.device, dtype=torch.int64).contiguous()
+    lengths = offsets[1:] - offsets[:-1]
+    # Megatron 0.20 can pad THD beyond the final cumulative length.
+    # Match its clamped tail lookup. Downstream masks discard those rows.
+    seq = torch.searchsorted(offsets[1:], rows, right=True).clamp_max(lengths.numel() - 1)
+    local_rows = rows - offsets[seq]
+    if max_len is None:
+        exact = offsets[-1] == angles.size(0)
+        positions = torch.where(exact, rows, local_rows)
+        table_valid = exact | (lengths <= angles.size(0)).all()
+    elif angles.size(0) > max_len:
+        positions = rows
+        table_valid = offsets[-1] <= angles.size(0)
+    else:
+        positions = local_rows
+        table_valid = (lengths <= angles.size(0)).all()
+    torch._assert_async(
+        (offsets[0] == 0) & (offsets[-1] <= tokens) & (lengths > 0).all() & table_valid,
+        "invalid CUDA RoPE packed lengths",
+    )
+    return positions.clamp(0, angles.size(0) - 1), angles.cos(), angles.sin()
+
+
+def _same_values(left: torch.Tensor | None, right: torch.Tensor | None) -> bool:
+    """Whether two live tensors view the same unmodified memory.
+
+    Activation checkpointing hands every layer its own detached view of the
+    frequencies. A detached view shares the version counter of its base.
+    """
+    if left is None or right is None:
+        return left is right
+    return left is right or (
+        left.data_ptr() == right.data_ptr()
+        and left.device == right.device
+        and left.dtype == right.dtype
+        and left.shape == right.shape
+        and left.stride() == right.stride()
+    )
+
+
+class _Sm90RopeTables:
+    """Keep the table of the last layout: Q and K of every layer ask for the same one.
+
+    The entry holds its input tensors, so their memory cannot be reused for
+    other values, and in-place writes change their version.
+    """
+
+    def __init__(self) -> None:
+        self._inputs: tuple[torch.Tensor, torch.Tensor | None] | None = None
+        self._key: tuple[Any, ...] | None = None
+        self._table: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+    def __call__(
+        self,
+        freqs: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
+        tokens: int,
+        max_len: int | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        inputs = (freqs, cu_seqlens)
+        # Inference tensors have no version, and tables built in inference
+        # mode cannot be saved for a later backward.
+        if torch.is_inference_mode_enabled() or any(
+            value is not None and value.is_inference() for value in inputs
+        ):
+            return _sm90_rope_table(freqs, cu_seqlens, tokens, max_len)
+        versions = tuple(None if value is None else value._version for value in inputs)
+        key = (tokens, max_len, versions)
+        if (
+            self._table is None
+            or self._inputs is None
+            or self._key != key
+            or not all(_same_values(a, b) for a, b in zip(self._inputs, inputs, strict=True))
+        ):
+            self._table = _sm90_rope_table(freqs, cu_seqlens, tokens, max_len)
+            self._inputs, self._key = inputs, key
+        return self._table
+
+
 def _sm90_megatron_rope(
     operator: Any,
     tensor: torch.Tensor,
     freqs: torch.Tensor,
     cu_seqlens: torch.Tensor | None,
     cp_group: Any,
+    *,
+    tables: _Sm90RopeTables | None = None,
     **kwargs: Any,
 ) -> torch.Tensor:
     """Use Megatron's FP32 angles, including offsets and the model's rotary base."""
@@ -579,50 +675,21 @@ def _sm90_megatron_rope(
         or freqs.requires_grad
     ):
         raise UnsupportedGroupPath("CUDA RoPE requires full-width FP32 NeoX frequencies")
-    # NeoX duplicates the angles across both halves. The SM90 kernel reads
-    # one half and indexes rows modulo the token count.
-    angles = freqs[:, 0, 0, : tensor.size(-1) // 2]
     if tensor.ndim == 4:
-        if cu_seqlens is not None or angles.size(0) != tensor.size(0):
+        if cu_seqlens is not None or freqs.size(0) != tensor.size(0):
             raise UnsupportedGroupPath("CUDA RoPE expects one frequency row per SBHD step")
-        heads = tensor.flatten(1, 2).transpose(0, 1)
-    else:
-        if (
-            cu_seqlens is None
-            or cu_seqlens.ndim != 1
-            or cu_seqlens.numel() < 2
-            or cu_seqlens.dtype not in (torch.int32, torch.int64)
-            or (cp_group is not None and cp_group.size() != 1)
-        ):
-            raise UnsupportedGroupPath("CUDA RoPE requires CP=1 and cumulative THD lengths")
-        # Packed input can carry a table for the entire pack or one shared
-        # table that starts over at each sequence boundary.
-        offsets = cu_seqlens.to(device=tensor.device, dtype=torch.int64).contiguous()
-        lengths = offsets[1:] - offsets[:-1]
-        max_len = kwargs.get("max_seqlen")
-        # Megatron 0.20 can pad THD beyond the final cumulative length.
-        # Match its clamped tail lookup. Downstream masks discard those rows.
-        rows = torch.arange(tensor.size(0), device=tensor.device)
-        seq = torch.searchsorted(offsets[1:], rows, right=True).clamp_max(lengths.numel() - 1)
-        local_rows = rows - offsets[seq]
-        if max_len is None:
-            exact = offsets[-1] == angles.size(0)
-            positions = torch.where(exact, rows, local_rows)
-            table_valid = exact | (lengths <= angles.size(0)).all()
-        elif angles.size(0) > max_len:
-            positions = rows
-            table_valid = offsets[-1] <= angles.size(0)
-        else:
-            positions = local_rows
-            table_valid = (lengths <= angles.size(0)).all()
-        torch._assert_async(
-            (offsets[0] == 0) & (offsets[-1] <= tensor.size(0)) & (lengths > 0).all() & table_valid,
-            "invalid CUDA RoPE packed lengths",
-        )
-        angles = angles.index_select(0, positions.clamp(0, angles.size(0) - 1))
-        heads = tensor.transpose(0, 1)
-    rotated = op.forward_from_freqs(heads, angles)
-    return rotated.transpose(0, 1).contiguous().view_as(tensor)
+    elif (
+        cu_seqlens is None
+        or cu_seqlens.ndim != 1
+        or cu_seqlens.numel() < 2
+        or cu_seqlens.dtype not in (torch.int32, torch.int64)
+        or (cp_group is not None and cp_group.size() != 1)
+    ):
+        raise UnsupportedGroupPath("CUDA RoPE requires CP=1 and cumulative THD lengths")
+    layout = (freqs, cu_seqlens, tensor.size(0), kwargs.get("max_seqlen"))
+    table = _sm90_rope_table(*layout) if tables is None else tables(*layout)
+    rows = tensor.reshape(tensor.size(0), -1)
+    return op.rotate(rows, *table, head_dim=tensor.size(-1)).view_as(tensor)
 
 
 def _patch_strict_rocm_rope(integration: MegatronIntegration | None = None) -> None:
@@ -634,6 +701,7 @@ def _patch_strict_rocm_rope(integration: MegatronIntegration | None = None) -> N
     if hasattr(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER):
         return
     cuda_rope = sm90_rope_operator()
+    cuda_tables = _Sm90RopeTables()
     operator = None
     if torch.version.hip is not None:
         from rl_engine.backends.rocm.rope.rope import RocmDeterministicRoPEOp
@@ -661,7 +729,9 @@ def _patch_strict_rocm_rope(integration: MegatronIntegration | None = None) -> N
             if operator is None:
                 if getattr(config, "apply_rope_fusion", False):
                     raise UnsupportedGroupPath("aligned CUDA RoPE requires apply_rope_fusion=False")
-                return _sm90_megatron_rope(cuda_rope, tensor, freqs, cu_seqlens, cp_group, **kwargs)
+                return _sm90_megatron_rope(
+                    cuda_rope, tensor, freqs, cu_seqlens, cp_group, tables=cuda_tables, **kwargs
+                )
             if freqs.ndim < 1 or int(freqs.shape[-1]) != int(tensor.shape[-1]):
                 raise UnsupportedGroupPath("strict ROCm RoPE requires full-dimension frequencies")
             positions = _strict_rocm_rope_positions(tensor, freqs, cu_seqlens, cp_group)

@@ -80,6 +80,15 @@ torch::Tensor linear_logp_logits_bf16_to_dlogits(torch::Tensor logits,
                                                  int64_t vocab_start_index);
 // RoPE (rotate-half) apply for SM90; cos/sin precomputed fp32, sin_sign = +1 fwd / -1 bwd.
 torch::Tensor rope_apply_sm90(torch::Tensor x, torch::Tensor cos, torch::Tensor sin, double sin_sign);
+// Same rotation on [tokens, heads * head_dim] Q and optional K, table rows picked by position.
+std::tuple<torch::Tensor, torch::Tensor> rope_apply_token_major_sm90(
+    torch::Tensor q,
+    torch::optional<torch::Tensor> k,
+    torch::Tensor positions,
+    torch::Tensor cos,
+    torch::Tensor sin,
+    int64_t head_dim,
+    double sin_sign);
 torch::Tensor embedding_sm90_forward(torch::Tensor token_ids, torch::Tensor weight);
 torch::Tensor embedding_sm90_forward_fp32(torch::Tensor token_ids, torch::Tensor weight);
 torch::Tensor lm_head_sm90_forward(torch::Tensor hidden,
@@ -852,6 +861,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Build bf16 dlogits from bf16 logits and fp32 lse");
     // RoPE rotate-half apply, SM90 (forward and backward share the kernel via sin_sign)
     m.def("rope_apply_sm90", &rope_apply_sm90, "RoPE rotate-half apply (GPT-NeoX), SM90");
+    m.def("rope_apply_token_major_sm90", &rope_apply_token_major_sm90,
+          "Token-major RoPE for Q and optional K in one launch, SM90");
     m.def("embedding_sm90_forward", &embedding_sm90_forward,
           "Single-card SM90 batch-invariant embedding forward");
     m.def("embedding_sm90_forward_fp32", &embedding_sm90_forward_fp32,

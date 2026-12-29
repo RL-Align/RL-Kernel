@@ -1521,6 +1521,36 @@ def test_vllm_sm90_head_order_and_preflight(monkeypatch):
     assert op.call_count == 2
 
 
+def test_vllm_sm90_uses_the_prepared_table_in_one_call(monkeypatch):
+    monkeypatch.setattr(vrun, "require_sm90_rope", lambda op, x: op)
+    cos, sin = torch.zeros(8, 2), torch.ones(8, 2)
+    rotary = NS(head_size=4, rotary_dim=4, base=500_000.0)
+    setattr(rotary, vrun._SM90_ROPE_COS, cos)
+    setattr(rotary, vrun._SM90_ROPE_SIN, sin)
+    q = torch.arange(48).reshape(3, 16).float()
+    k = q[:, :8]
+    positions = torch.tensor([[4, 1, 2]], dtype=torch.int32)
+    op = Mock()
+    op.rotate_pair.side_effect = lambda query, key, *_a, **_k: (query + 1, key + 2)
+    actual = vrun._sm90_rotary_embedding(op, rotary, positions, q, k)
+    assert torch.equal(actual[0], q + 1) and torch.equal(actual[1], k + 2)
+    op.rotate_pair.assert_called_once()
+    _, _, rows, *table = op.rotate_pair.call_args.args
+    assert rows.dtype == torch.int64 and rows.tolist() == [4, 1, 2]
+    assert table[0] is cos and table[1] is sin
+    assert op.rotate_pair.call_args.kwargs == {"head_dim": 4}
+    with pytest.raises(UnsupportedGroupPath):
+        vrun._sm90_rotary_embedding(op, rotary, positions, q, k[:2])
+    op.assert_not_called()
+
+
+def _rotate_rows(x, positions, cos, sin, *, head_dim):
+    heads = x.view(x.size(0), -1, head_dim)
+    low, high = heads.chunk(2, dim=-1)
+    c, s = cos[positions][:, None], sin[positions][:, None]
+    return torch.cat((low * c - high * s, high * c + low * s), dim=-1).view_as(x)
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_megatron_sm90_preserves_frequency_offsets_and_heads(monkeypatch, packed):
     monkeypatch.setattr(mrun, "require_sm90_rope", lambda op, x: op)
@@ -1534,16 +1564,58 @@ def test_megatron_sm90_preserves_frequency_offsets_and_heads(monkeypatch, packed
         lengths = torch.tensor([0, 1, 4, 6], dtype=torch.int32)
         expected = angles[[0, 0, 1, 2, 0, 1]]
     op = Mock()
-    op.forward_from_freqs.side_effect = lambda heads, table: heads + table.repeat(1, 2)
+    op.rotate.side_effect = _rotate_rows
     actual = mrun._sm90_megatron_rope(op, x, freqs, lengths, None)
-    assert torch.equal(op.forward_from_freqs.call_args.args[1], expected)
-    offsets = expected.repeat(1, 2).reshape(x.size(0), *([1] * (x.ndim - 2)), 4)
-    assert torch.equal(actual, x + offsets)
+    rows, positions, cos, sin = op.rotate.call_args.args
+    assert rows.shape == (x.size(0), x[0].numel())
+    assert torch.equal(cos[positions], expected.cos())
+    assert torch.equal(sin[positions], expected.sin())
+    reference = _rotate_rows(
+        x.reshape(x.size(0), -1),
+        torch.arange(x.size(0)),
+        expected.cos(),
+        expected.sin(),
+        head_dim=4,
+    )
+    assert torch.equal(actual, reference.view_as(x))
     with pytest.raises(UnsupportedGroupPath):
         mrun._sm90_megatron_rope(op, x, freqs, lengths, None, inverse=True)
     with pytest.raises(UnsupportedGroupPath):
         mrun._sm90_megatron_rope(op, x, freqs[..., :2], lengths, None)
-    assert op.forward_from_freqs.call_count == 1
+    assert op.rotate.call_count == 1
+
+
+def test_megatron_sm90_rope_table_follows_the_layout(monkeypatch):
+    build = Mock(side_effect=mrun._sm90_rope_table)
+    monkeypatch.setattr(mrun, "_sm90_rope_table", build)
+    tables = mrun._Sm90RopeTables()
+    freqs = (torch.arange(8).reshape(4, 2).float() + 1).repeat(1, 2)[:, None, None, :]
+    lengths = torch.tensor([0, 2, 6], dtype=torch.int32)
+
+    def check(freqs, lengths, tokens, builds, max_len=None):
+        actual = tables(freqs, lengths, tokens, max_len)
+        fresh = build.side_effect(freqs, lengths, tokens, max_len)
+        assert all(torch.equal(a, b) for a, b in zip(actual, fresh, strict=True))
+        assert build.call_count == builds
+        return actual
+
+    first = check(freqs, lengths, 6, 1)
+    # Q, K and a checkpointed layer's detached view share the table.
+    assert check(freqs, lengths, 6, 1) is first
+    assert check(freqs.detach(), lengths, 6, 1) is first
+    # Equal values in other memory, another size or another limit do not.
+    check(freqs.clone(), lengths, 6, 2)
+    check(freqs, lengths, 7, 3)
+    check(freqs, lengths, 7, 4, max_len=4)
+    # In-place writes, also through a view, invalidate the entry.
+    lengths[1] = 3
+    check(freqs, lengths, 7, 5, max_len=4)
+    freqs.detach().mul_(2)
+    check(freqs, lengths, 7, 6, max_len=4)
+    # A table made in inference mode must not reach a later backward.
+    with torch.inference_mode():
+        check(freqs, lengths, 6, 7)
+    assert not any(value.is_inference() for value in check(freqs, lengths, 6, 8))
 
 
 @pytest.mark.parametrize("strict", [False, True])

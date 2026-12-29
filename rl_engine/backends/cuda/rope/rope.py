@@ -81,6 +81,33 @@ def _rope_apply_sm90_fake(x: Tensor, cos: Tensor, sin: Tensor, direction: float)
     return torch.empty_like(x)
 
 
+@torch.library.custom_op("rl_kernel::rope_apply_token_major_sm90", mutates_args=())
+def _rope_apply_token_major_sm90(
+    query: Tensor,
+    key: Tensor,
+    positions: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    head_dim: int,
+    direction: float,
+) -> tuple[Tensor, Tensor]:
+    # Keep the extension call opaque to Dynamo and Inductor.
+    return _C.rope_apply_token_major_sm90(query, key, positions, cos, sin, head_dim, direction)
+
+
+@_rope_apply_token_major_sm90.register_fake
+def _rope_apply_token_major_sm90_fake(
+    query: Tensor,
+    key: Tensor,
+    positions: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    head_dim: int,
+    direction: float,
+) -> tuple[Tensor, Tensor]:
+    return tuple(torch.empty(x.shape, dtype=x.dtype, device=x.device) for x in (query, key))
+
+
 def _rope_apply(x: Tensor, cos: Tensor, sin: Tensor, sin_sign: float) -> Tensor:
     if torch.version.hip is not None:
         return _C.deterministic_rope_apply_rocm(x, cos, sin, sin_sign)
@@ -99,6 +126,21 @@ class _RoPEFunction(torch.autograd.Function):
         return _rope_apply(grad_out.contiguous(), cos, sin, -1.0), None, None
 
 
+class _TokenMajorRoPEFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: Tensor, positions: Tensor, cos: Tensor, sin: Tensor, head_dim: int):
+        ctx.save_for_backward(positions, cos, sin)
+        ctx.head_dim = head_dim
+        return _C.rope_apply_token_major_sm90(x, None, positions, cos, sin, head_dim, 1.0)[0]
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor):
+        grad = _C.rope_apply_token_major_sm90(
+            grad_out.contiguous(), None, *ctx.saved_tensors, ctx.head_dim, -1.0
+        )[0]
+        return grad, None, None, None, None
+
+
 def _rotate_positions(x: Tensor, positions: Tensor, theta: float) -> Tensor:
     # Leave the layout operations in autograd so both table sources share
     # the same inverse rotation, including the batched head permutation.
@@ -113,20 +155,30 @@ def _is_hopper(device: torch.device) -> bool:
         return False
 
 
+def sm90_rope_available() -> bool:
+    return _EXT_AVAILABLE and all(
+        hasattr(_C, name) for name in ("rope_apply_sm90", "rope_apply_token_major_sm90")
+    )
+
+
 class RoPESM90Op:
     """Custom CUDA RoPE op for SM90 (GPT-NeoX rotate-half), differentiable w.r.t. ``x``.
 
     Qwen3 defaults: theta=1e6, head_dim=128, full-dimension rotation. cos/sin are
     computed in fp32 from ``positions`` and ``theta`` (matching the reference); the
     rotation runs in the precompiled ``_C.rope_apply_sm90`` CUDA kernel.
+
+    ``rotate`` and ``rotate_pair`` give the same bits on the frameworks' own
+    ``[tokens, heads * head_dim]`` layout. They read a cos/sin table that the
+    caller builds once, so one call is one kernel.
     """
 
     op_class = "elementwise"
 
     def __init__(self) -> None:
-        if not _EXT_AVAILABLE or not hasattr(_C, "rope_apply_sm90"):
+        if not sm90_rope_available():
             raise RuntimeError(
-                "CUDA RoPE kernel 'rope_apply_sm90' is not compiled into _C. "
+                "CUDA RoPE kernels 'rope_apply[_token_major]_sm90' are not compiled into _C. "
                 "Rebuild the extension with 'KERNEL_ALIGN_FORCE_SM90=1 pip install -e .'."
             )
         logger.info("Successfully linked to precompiled _C.rope_apply_sm90 kernel.")
@@ -154,6 +206,37 @@ class RoPESM90Op:
         rows = x.contiguous().view(-1, x.shape[-1])
         angles = angles.contiguous()
         return _RoPEFunction.apply(rows, angles.cos(), angles.sin()).view_as(x)
+
+    @staticmethod
+    def position_table(
+        rows: int, head_dim: int, *, theta: float, device: torch.device
+    ) -> tuple[Tensor, Tensor]:
+        """FP32 cos/sin of positions ``0 .. rows - 1``, the values ``forward`` computes."""
+        if rows <= 0 or head_dim <= 0 or head_dim % 2:
+            raise ValueError("RoPE table needs positive rows and a positive even head_dim")
+        positions = torch.arange(rows, dtype=torch.int64, device=device)
+        return _build_cos_sin(positions, head_dim // 2, float(theta), device)
+
+    def rotate(
+        self, x: Tensor, positions: Tensor, cos: Tensor, sin: Tensor, *, head_dim: int
+    ) -> Tensor:
+        """Differentiable rotation of ``[tokens, heads * head_dim]`` by table row."""
+        self._check_device(x)
+        return _TokenMajorRoPEFunction.apply(x, positions, cos, sin, head_dim)
+
+    def rotate_pair(
+        self,
+        query: Tensor,
+        key: Tensor,
+        positions: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        *,
+        head_dim: int,
+    ) -> tuple[Tensor, Tensor]:
+        """Rotate rollout Q and K in one launch. Positions outside the table give NaN."""
+        self._check_device(query)
+        return _rope_apply_token_major_sm90(query, key, positions, cos, sin, head_dim, 1.0)
 
     @staticmethod
     def _check_device(x: Tensor) -> None:
@@ -192,4 +275,4 @@ class RocmDeterministicRoPEOp:
         return _rotate_positions(x, positions, theta)
 
 
-__all__ = ["RoPESM90Op", "RocmDeterministicRoPEOp"]
+__all__ = ["RoPESM90Op", "RocmDeterministicRoPEOp", "sm90_rope_available"]
