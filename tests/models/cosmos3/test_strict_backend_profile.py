@@ -118,6 +118,14 @@ def test_requested_state(profile, name, value):
         check_run(cached, readbacks)
 
 
+@pytest.mark.parametrize("kernel", [None, ""])
+def test_unfinished_profile(profile, kernel):
+    """An operator without an approved kernel is rejected, also if the run reports the same."""
+    profile = replace(profile, kernels=profile.kernels | {"rope": kernel})
+    with pytest.raises(ValueError, match="^rope.kernel: the profile approves none$"):
+        check_run(profile, make_readbacks(profile))
+
+
 def test_missing_readback(profile):
     """Every operator is needed, unless the caller names the operators."""
     operators = EDGE_OPERATORS.keys() - {"rms_norm"}

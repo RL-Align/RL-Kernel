@@ -82,12 +82,15 @@ def check_run(
 ) -> None:
     """Reject a state that is not approved or not what was requested, and a missing readback.
 
+    One readback of each operator is enough, so a call that the provider leaves out goes unnoticed.
     A run of a part of the model, or without an adapter, names its ``operators``.
     """
     missing = set(operators)
     for readback in readbacks:
         operator = readback.operator
         dtype, shapes = EDGE_OPERATORS[operator]
+        if not profile.kernels[operator]:
+            raise ValueError(f"{operator}.kernel: the profile approves none")
         for name, values in (
             ("kernel", {profile.kernels[operator]}),
             ("dtype", {dtype}),
