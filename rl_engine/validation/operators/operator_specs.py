@@ -180,6 +180,17 @@ OP_SPECS = {
         },
         grad_input_names=("hidden", "weight"),
     ),
+    "token_linear": OperatorSpec(
+        name="token_linear",
+        op_class="reduction",
+        gold_path="rl_engine.reference.gemm.token_linear.TokenLinearReference",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.gemm.token_linear.TokenLinearReference",
+            "cuda": "rl_engine.backends.cuda.gemm.token_linear.TokenLinearOp",
+        },
+        grad_input_names=("x", "weight", "bias"),
+    ),
     "det_gemm": OperatorSpec(
         name="det_gemm",
         op_class="reduction",
