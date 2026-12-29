@@ -67,7 +67,7 @@ class SplitHalfOp:
 
     def __call__(self, x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
         for table in (cos, sin):
-            if table.shape != (x.shape[0], x.shape[2] / 2):
+            if x.dim() != 3 or table.shape != (x.shape[0], x.shape[2] / 2):
                 shapes = f"{tuple(table.shape)} does not fit {tuple(x.shape)}"
                 raise ValueError(f"SplitHalfOp: table {shapes}")
         return _SplitHalf.apply(x, *(table.to(x).contiguous() for table in (cos, sin)))

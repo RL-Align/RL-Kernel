@@ -79,13 +79,14 @@ def test_accuracy():
 
 
 def test_rejected_calls():
-    """Duplicated halves as in Diffusers, other tokens, an odd width and a second derivative."""
+    """Tables or queries of another shape, and a second derivative."""
     x, cos, sin = make_inputs(4)
     for inputs, shapes in (
         ((x, cos.repeat(1, 2), sin.repeat(1, 2)), r"\(4, 128\) does not fit \(4, 16, 128\)"),
         ((x[1:], cos, sin[1:]), r"\(4, 64\) does not fit \(3, 16, 128\)"),
         ((x, cos, sin[1:]), r"\(3, 64\) does not fit \(4, 16, 128\)"),
         ((x[..., 1:], cos[:, 1:], sin[:, 1:]), r"\(4, 63\) does not fit \(4, 16, 127\)"),
+        ((x[..., None], cos, sin), r"\(4, 64\) does not fit \(4, 16, 128, 1\)"),
     ):
         with pytest.raises(ValueError, match=f"^SplitHalfOp: table {shapes}$"):
             SplitHalfOp()(*inputs)

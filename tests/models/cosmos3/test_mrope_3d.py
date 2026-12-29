@@ -60,6 +60,12 @@ def test_positions(num_text, grid, fps):
     assert bits_equal(positions, upstream_positions(num_text, grid, fps).float())
 
 
+@pytest.mark.parametrize("fps", [0, -24, float("inf"), float("nan")])
+def test_rejected_fps(fps):
+    with pytest.raises(ValueError, match=f"^fps: {fps}, expected a positive finite number$"):
+        mrope_positions(37, (6, 9, 20), fps)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("theta", [EDGE_THETA, NANO_THETA])
 def test_table(theta, device):
