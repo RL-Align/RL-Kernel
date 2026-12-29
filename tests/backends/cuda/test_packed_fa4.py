@@ -46,6 +46,7 @@ def test_packed(causal, hk):
     ]
     result = core.forward_packed_with_lse(q, k, v, q_lengths=qs, kv_lengths=ks, causal=causal)
     assert result.provenance["fa_function"] == "flash_attn_varlen_func"
+    assert result.provenance["split_kv"]["actual_split_boundaries"] == [[0, k.size(0)]]
     assert result.provenance["deterministic_backward"] and not result.provenance["fallback"]
     inputs = tuple(t.detach().double().requires_grad_() for t in (q, k, v))
     outs = []

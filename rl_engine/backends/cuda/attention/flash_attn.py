@@ -471,7 +471,7 @@ class StrictFlashAttention4Core:
             result,
             q,
             (q.size(1), q.size(0)),
-            max(kv_lengths),
+            k.size(0),
             fa_function="flash_attn_varlen_func",
             layout="THD",
             length_floor=_PACKED_LENGTH_FLOOR,
