@@ -126,6 +126,14 @@ def test_requested_state(profile, name, value):
         check_run(cached, readbacks)
 
 
+@pytest.mark.parametrize("kernel", [None, ""])
+def test_unfinished_profile(profile, kernel):
+    """An operator without an approved kernel is rejected, also if the run reports the same."""
+    profile = replace(profile, kernels=profile.kernels | {"rope": kernel})
+    with pytest.raises(ValueError, match="^rope.kernel: the profile approves none$"):
+        check_run(profile, make_readbacks(profile))
+
+
 def test_missing_readback(profile):
     readbacks = [x for x in make_readbacks(profile) if x.operator != "rms_norm"]
     with pytest.raises(ValueError, match=r"^no readback of \['rms_norm'\]\Z"):
