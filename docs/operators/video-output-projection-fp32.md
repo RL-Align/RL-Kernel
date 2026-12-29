@@ -130,8 +130,10 @@ fixed-chunk GEMM otherwise. This keeps the short `dX` reduction on the existing
 path. Forward, long `dW`, and long `dbias` share the reused chunk helper. Each
 128-term chunk forms two 64-term partial sums from ascending 32-term dots,
 then combines them in FP32. A second kernel merges chunk partials in a fixed
-balanced order. Chunking is part of the declared arithmetic and does not depend
-on physical row placement or occupancy.
+order, which is balanced with Triton 3.8.0. Above 2048 terms the order depends on
+the Triton version, so rollout and trainer need the same one. Chunking is part of
+the declared arithmetic and does not depend on physical row placement or
+occupancy.
 
 ### Projection and Video Selection
 

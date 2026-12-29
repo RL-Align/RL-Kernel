@@ -251,12 +251,11 @@ DeepSeek-V4 and V4.1, use one checkout for each.
 
 ### MiniMax-H3 with verl-omni
 
-FlowGRPO on text-to-video-and-audio generation, on two nodes with four H100 or B200 GPUs each. The code is
-on the [`test-h3`](https://github.com/RL-Align/RL-Kernel/tree/test-h3) branch. Setup downloads about
-210 GB of model and reward weights.
+FlowGRPO on text-to-video-and-audio generation, on two nodes with four H100 or B200 GPUs each. Setup
+downloads about 210 GB of model and reward weights.
 
 ```bash
-git clone -b test-h3 https://github.com/RL-Align/RL-Kernel && cd RL-Kernel
+git clone https://github.com/RL-Align/RL-Kernel && cd RL-Kernel
 
 bash scripts/h3_verl_omni/setup.sh all     # locked environment, MiniMax-H3 and reward weights, prompts
 bash scripts/h3_verl_omni/run.sh gate      # 2 steps: bitwise check of rollout and trainer
@@ -264,7 +263,7 @@ bash scripts/h3_verl_omni/run.sh rr        # 8 steps with RL-Kernel
 bash scripts/h3_verl_omni/run.sh stock     # 8 steps of the stock verl-omni recipe
 ```
 
-The [recipe guide](https://github.com/RL-Align/RL-Kernel/blob/test-h3/scripts/h3_verl_omni/README.md)
+The [recipe guide](scripts/h3_verl_omni/README.md)
 has the container image and the other GPU layouts; the
 [blog](docs/blog/2026-12-23-rl-kernel-verl-omni-h3-zero-mismatch.md#results)
 has the 100-step results and a narrated video.

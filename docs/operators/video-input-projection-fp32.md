@@ -8,7 +8,7 @@ reference. The model adapter owns the subsequent cast into the BF16 packed strea
 
 The implementation reuses RL-Kernel's Triton FP32 GEMM and canonical
 parameter-gradient session. Input and weight VJPs use fixed 128-term K chunks
-and one balanced FP32 merge. Long bias VJPs retain the one-row Triton tree.
+and one fixed FP32 merge. Long bias VJPs retain the one-row Triton tree.
 Only this one-row FP32 tree uses paired-leaf scheduling. Each tree node retains
 its original workspace slot. Other FP32 tree shapes reuse the existing default
 tile and per-level schedule.
@@ -109,10 +109,12 @@ GEMM. The Triton input and weight VJPs reuse that kernel with fixed 128-term
 chunks. Each chunk computes four ascending 32-term FP32 dots from zero. It adds
 the first pair and the second pair independently, then combines both 64-term halves.
 This balanced sum reduces cancellation error in the long weight VJP. Chunk
-partials remain FP32. A second grid uses a fixed balanced reduction over the
-next power-of-two chunk count, with zero padding. The merge uses 64 output
-elements per program and four warps. VJP GEMMs use fixed 128-by-32 output tiles,
-32-term dot tiles, and four warps. The forward retains its 64-by-64 output tile.
+partials remain FP32. A second grid uses a fixed reduction over the next
+power-of-two chunk count, with zero padding. With Triton 3.8.0 this reduction is
+balanced. Above 2048 terms its order depends on the Triton version, so rollout
+and trainer need the same one. The merge uses 64 output elements per program and
+four warps. VJP GEMMs use fixed 128-by-32 output tiles, 32-term dot tiles, and
+four warps. The forward retains its 64-by-64 output tile.
 These settings define the Triton implementation identity. The K partition
 and VJP tile do not depend on M, row placement, or occupancy.
 The VJP kernels consume positive-stride views directly, including `G.T`.

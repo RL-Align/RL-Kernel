@@ -29,11 +29,7 @@ try:
         _copy_tree_root_kernel,
         _det_gemm_tree_leaf_kernel,
         _det_gemm_tree_reduce_kernel,
-    )
-    from rl_engine.backends.shared.triton.gemm.det_gemm import (
-        _det_gemm_tree_reduce_to_output_rocm_kernel as _det_gemm_tree_reduce_to_output_kernel,
-    )
-    from rl_engine.backends.shared.triton.gemm.det_gemm import (
+        _det_gemm_tree_reduce_to_output_kernel,
         _device_tree_plan,
         _gfx942_qwen_tree_leaf_config,
         _triton_tree_gemm,

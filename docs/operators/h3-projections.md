@@ -21,8 +21,8 @@ The NVIDIA adapter reuses the existing Triton `_det_gemm_fp32_kernel`:
 64x64x32 tiles, four warps, two stages, no fusion, autotuning or split-K.
 Each 32-wide BF16 dot produces FP32; tile sums are added in increasing K order
 and cast to BF16 once. Forward, dX and dW use this policy and 64-bit indexing.
-The adapter explicitly disables bias, compensation, K chunks and aligned-load
-shortcuts. The shared kernel retains upstream bias/chunk features for other callers.
+The adapter explicitly disables bias, K chunks and aligned-load shortcuts. The
+shared kernel retains upstream bias/chunk features for other callers.
 There is no new native CUDA C++ kernel and no fallback.
 
 ```python
@@ -106,29 +106,18 @@ comparator without byte-invariance qualification.
 
 ## Shared FP32 regression and CI
 
-`tests/ops/gemm/test_det_gemm_fp32.py` exercises actual default
-`INDEX_64=False` launches: 24 accuracy/repeat/permutation/chunk cases across
-three shapes, four BF16/FP32 dtype pairs and contiguous/strided layouts;
-four exact cancellation cases; four bias/aligned-load cases; and two upstream
-chunked-reduction cases with K tails. The generic NVIDIA FP32-output entry
-points select eight warps and explicitly rounded compensated tile addition.
-Direct H3 and video projection callers retain four-warp uncompensated
-arithmetic. Upstream chunked callers use wide indexing and retain their
-two-half reduction.
+`tests/ops/gemm/test_det_gemm_fp32.py` covers the FP32 paths of the shared
+Triton GEMM: accuracy and row invariance over three shapes, four BF16/FP32 dtype
+pairs and contiguous/strided layouts; the optional bias; the 128-term chunks; and
+the canonical tree with FP32 nodes.
 
 ```bash
 RL_KERNEL_REQUIRE_FP32_GPU=1 python -m pytest -q tests/ops/gemm/test_det_gemm_fp32.py
 ```
 
 Strict mode fails on missing NVIDIA SM90+ or Triton prerequisites. The H3 smoke
-script requires exact SM90 and runs it first. GitHub loads the
-`pull_request_target` workflow from the default branch, `main`. The workflow
-checks out its runner script from the trusted `test-h3` base commit. The
-changes proposed here require the `test-h3` SM90 job trigger on `main` and
-the shared FP32 test step in the trusted `test-h3` runner. With both in
-place, a maintainer can approve the run with the `needs-gpu-ci` label.
-An existing trusted SM90+ CI route can also execute the strict command above.
-The shared FP32 suite still awaits a CI run.
+script requires exact SM90 and runs it first. The SM90 job of `gpu-ci.yml` runs
+it too; a maintainer starts that job with the `needs-gpu-ci` label.
 
 ## Results and evidence status
 
@@ -136,7 +125,9 @@ Manual H100 validation on 2026-10-30 tested clean source
 `a7de8b2c21d20139b4846094e6f3eb7d9f4db514`, including integration with
 `test-h3` at `59725d83bd045ebb1c56dc27ccd1be3163df7c7d`. It used one
 NVIDIA H100 80GB HBM3 (SM90), Python 3.11.10, PyTorch 2.4.1+cu124,
-Triton 3.0.0 and driver 595.91.07.
+Triton 3.0.0 and driver 595.91.07. In those runs the generic FP32 entry points
+of the shared kernel used compensated addition, which the kernel on `main` does
+not have. The H3 calls never used it.
 
 | Manual H100 selection | Outcome |
 | --- | --- |

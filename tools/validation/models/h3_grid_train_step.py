@@ -24,7 +24,7 @@ can only fail a run, not pass one. The grid run also exports its LoRA as the rol
 checks that both CP replicas of each TP rank hold the same tensors.
 
     srun --ntasks 8 python tools/validation/models/h3_grid_train_step.py \\
-        --checkpoint <dir with transformer/> --tp 4 --cp 2 --sp --cp-mode ring --size 925 \\
+        --checkpoint <dir with transformer/> --tp 4 --cp 2 --sp --cp-mode ring --size 928 \\
         --provider-boundaries --refiner-lora --repeat --out <dir>
 
 ``--dp D`` runs ``D`` replicas of the grid (``D * tp * cp`` ranks): replica ``r`` runs passes
