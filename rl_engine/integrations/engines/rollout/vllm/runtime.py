@@ -14,7 +14,7 @@ import sys
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from threading import Lock
 from types import MethodType
@@ -67,6 +67,7 @@ from rl_engine.runtime.plan import (
     configure_integration_environment,
     integration_plan_from_environment,
 )
+from rl_engine.runtime.provenance.dispatch import SettledProvenance
 from rl_engine.utils.eager_dispatch import register_dispatch_transparent_type
 
 G1, G2, G3, G4, G5, _, _ = OperatorGroup
@@ -1414,6 +1415,27 @@ def _filter_group_execution(event: GroupExecution) -> bool:
     return not _is_strict_profile_forward()
 
 
+def _merge_group_calls(calls: Iterable[GroupExecution]) -> tuple[GroupExecution, ...]:
+    """Merge equal consecutive evidence of each path, so a replay publishes it once per route.
+
+    Publishing one event with the summed call count leaves the same evidence as publishing its
+    parts. The paths are independent, so only the order within a path matters.
+    """
+    merged: list[GroupExecution] = []
+    last: dict[tuple[OperatorGroup, str], int] = {}
+    for event in calls:
+        path = (event.group, event.subpath)
+        index = last.get(path)
+        if index is not None and replace(merged[index], call_count=event.call_count) == event:
+            total = merged[index].call_count + event.call_count
+            merged[index] = replace(merged[index], call_count=total)
+            continue
+        last[path] = len(merged)
+        # The captured calls never change again, so their evidence is read once for all replays.
+        merged.append(replace(event, provenance=SettledProvenance(event.provenance)))
+    return tuple(merged)
+
+
 def _count_captured_ffn() -> None:
     capture = _FFN_GRAPH_CAPTURE.get()
     if capture is not None:
@@ -1526,7 +1548,10 @@ def _patch_graph_replay(
                     setattr(
                         context.cuda_graph,
                         _GROUP_GRAPH_CALLS,
-                        (state["integration"], tuple(context._rl_kernel_capture.group_calls)),
+                        (
+                            state["integration"],
+                            _merge_group_calls(context._rl_kernel_capture.group_calls),
+                        ),
                     )
                 setattr(context.cuda_graph, _FFN_GRAPH_CALLS, context._rl_kernel_capture.calls)
                 setattr(
