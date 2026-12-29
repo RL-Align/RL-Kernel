@@ -2,6 +2,7 @@
 // Copyright (c) 2026 RL-Kernel Contributors
 
 #include <ATen/ATen.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -44,9 +45,19 @@ __device__ __forceinline__ float decode_nibble(unsigned nibble, float scale) {
   return __fmul_rn(__uint_as_float(bits | sign), scale);
 }
 
-template <bool BF16, bool Aligned>
+template <bool BF16, bool Aligned, bool Selected = false>
 __global__ void dequant_kernel(
-    const uint8_t* packed, const uint8_t* scales, void* out, int64_t groups) {
+    const uint8_t* packed, const uint8_t* scales, void* out, int64_t groups,
+    const int* selected = nullptr, int experts = 0) {
+  if constexpr (Selected) {
+    // One grid slice per scratch slot. A sentinel leaves that slot unused.
+    const int id = selected[blockIdx.y];
+    CUDA_KERNEL_ASSERT(id >= 0 && id <= experts);
+    if (id < 0 || id >= experts) return;
+    packed += static_cast<int64_t>(id) * groups * kPackedBlock;
+    scales += static_cast<int64_t>(id) * groups;
+    out = static_cast<uint16_t*>(out) + static_cast<int64_t>(blockIdx.y) * groups * kBlock;
+  }
   const int lane = threadIdx.x % kGroupLanes;
   const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x / kGroupLanes;
@@ -218,6 +229,57 @@ at::Tensor k31_mxfp4_dequant_bf16(const at::Tensor& packed, const at::Tensor& sc
 
 at::Tensor k31_mxfp4_dequant_fp32(const at::Tensor& packed, const at::Tensor& scales) {
   return dequant<false>(packed, scales);
+}
+
+// Reuse the item 10 decoder for a bounded window of active experts. The
+// caller owns the BF16 scratch and never reads slots marked with sentinel E.
+void k31_mxfp4_dequant_selected(
+    const at::Tensor& packed, const at::Tensor& scales, const at::Tensor& selected,
+    at::Tensor scratch) {
+  const auto device = packed.device();
+  check_tensor(packed, device, "packed");
+  check_tensor(scales, device, "scales");
+  check_tensor(selected, device, "selected");
+  check_tensor(scratch, device, "scratch");
+  TORCH_CHECK(packed.dim() == 3 && packed.scalar_type() == at::kByte &&
+              packed.size(0) > 0 && packed.size(0) <= 896, "invalid K31 packed bank");
+  const int experts = packed.size(0);
+  const auto n = packed.size(1);
+  const auto bytes = packed.size(2);
+  TORCH_CHECK((n == 6144 && bytes == 1792) || (n == 3584 && bytes == 1536),
+              "invalid K31 projection dimensions");
+  TORCH_CHECK(scales.scalar_type() == at::kByte &&
+              scales.sizes() == at::IntArrayRef({experts, n, bytes / kPackedBlock}),
+              "invalid K31 block scales");
+  TORCH_CHECK(selected.dim() == 1 && selected.scalar_type() == at::kInt &&
+              selected.numel() > 0 && selected.numel() <= experts,
+              "invalid K31 expert selection");
+  TORCH_CHECK(scratch.scalar_type() == at::kBFloat16 &&
+              scratch.sizes() == at::IntArrayRef({selected.numel(), n, bytes * 2}) &&
+              reinterpret_cast<uintptr_t>(scratch.data_ptr()) % 16 == 0,
+              "invalid K31 BF16 scratch");
+  at::assert_no_overlap(scratch, packed);
+  at::assert_no_overlap(scratch, scales);
+  at::assert_no_overlap(scratch, selected);
+  const c10::cuda::CUDAGuard guard(device);
+  check_hopper();
+  const int64_t groups = n * bytes / kPackedBlock;
+  // Bound the number of CTAs sent to unused slots on sparse owners. The
+  // decoder already advances by grid stride for large matrices.
+  const int blocks = std::min(1024, grid_size(groups, kThreads / kGroupLanes));
+  const dim3 grid(blocks, selected.numel());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const auto* src = packed.const_data_ptr<uint8_t>();
+  const auto* codes = scales.const_data_ptr<uint8_t>();
+  const auto* ids = selected.const_data_ptr<int>();
+  if (reinterpret_cast<uintptr_t>(src) % 16 == 0) {
+    dequant_kernel<true, true, true><<<grid, kThreads, 0, stream>>>(
+        src, codes, scratch.mutable_data_ptr(), groups, ids, experts);
+  } else {
+    dequant_kernel<true, false, true><<<grid, kThreads, 0, stream>>>(
+        src, codes, scratch.mutable_data_ptr(), groups, ids, experts);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 std::variant<at::Tensor, std::vector<at::Tensor>> k31_mxfp4_epilogue(

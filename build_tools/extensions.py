@@ -253,6 +253,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/distributed/k31_distributed_ownership_trace.cu")
             cuda_sources.append("csrc/cuda/ablation/k31_parallel_batch_ablation.cu")
             cuda_sources.append("csrc/cuda/distributed/k31_cp_dsa_indices.cu")
+            # Kimi-K3.1 RMSNorm (k31-rmsnorm-v1) and embedding dW fold (RFC #924 item 08).
+            cuda_sources.append("csrc/cuda/norm/k31_rmsnorm.cu")
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
@@ -264,6 +266,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/activation/silu_and_mul_clamp.cu")
             # Strict SiTU-GLU activation (Kimi-K3.1, RFC #924 item 23).
             cuda_sources.append("csrc/cuda/activation/situ_glu.cu")
+            # Strict DSA sparse attention forward (Kimi-K3.1, RFC #924 item 17).
+            cuda_sources.append("csrc/cuda/attention/k31_dsa_sparse_fwd.cu")
             # DSv4 indexer stable top-k (uses CUB block radix sort).
             cuda_sources.append("csrc/cuda/topk/stable_topk.cu")
             # First-divergence locator for top-k index tensors (CUB block radix sort).
@@ -318,6 +322,7 @@ def get_extensions():
             # Kimi-K3.1 streamed LoRA sync & ablation diff kernels (RFC #924 item 50).
             cuda_sources.append("csrc/cuda/lora/k31_lora_sync.cu")
             cuda_sources.append("csrc/cuda/moe/k31_mxfp4_dequant.cu")
+            cuda_sources.append("csrc/cuda/moe/k31_mxfp4_grouped_expert_gemm.cu")
             # Kimi-K3.1 unmerged all-linear & grouped routed-expert LoRA (RFC #924 item 25).
             cuda_sources.append("csrc/cuda/lora/k31_unmerged_lora.cu")
             # Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07).
