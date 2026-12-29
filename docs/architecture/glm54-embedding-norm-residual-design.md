@@ -6,12 +6,12 @@
 | Track / 优先级 | WS1 P1 · **CUDA first, ROCm next** · Reuse / qualify |
 | 依赖 | row 03 `architecture_fingerprint`（@abinzzz，PR #1407）、row 04 `capacity_and_fixture`（相邻 worktree `rlk-1388-04-capacity-fixture`，本轮只读） |
 | Owner | CUDA @Xingkai98 |
-| 工作区 / 分支 | `/root/orca/workspaces/RL-Kernel/rlk-1388-12-embedding-norm-residual` · `feat/rfc1388-12-embedding-norm-residual`（base `origin/main` @ `8d2aaa3d`） |
+| 工作区 / 分支 | `/root/orca/workspaces/RL-Kernel/rlk-1388-12-embedding-norm-residual` · `feat/rfc1388-12-embedding-norm-residual`（base `test-glm-54`；PR #1438） |
 | 目标硬件 | 1× NVIDIA H20 96GB（SM90） |
-| 状态 | **方案设计稿**：未修改实现代码、未 commit/push、未开 PR、未评论 GitHub；等待主人确认方案后进入实现 |
+| 状态 | **已实现并提交 PR #1438**：设计结论冻结；H20/SM90 实跑证据见 PR（`40a089d4` 全文件 74 passed / 0 failed / 0 skipped）；本轮 review 修复后的 H20 全文件复跑（含新增 CUDA canonical 测试）仍 pending |
 | 相关资产 | 本文 · [一页图](glm54-embedding-norm-residual-onepager.md) · 审阅摘要 [`reports/experiments/glm54-embedding-norm-residual/reviews/summary.md`](../../reports/experiments/glm54-embedding-norm-residual/reviews/summary.md) |
 
-> 说明：本轮只做方案设计与零上下文审阅闭环。文中“现状”均已对照 main @ `8d2aaa3d` 的源码/测试核对；GLM-5.4 的维度与配置来自 issue #1388 与上游 Miles `96842d30a508` 的模型 spec/launcher（经 GitHub API 读取）。本机没有 GPU（`nvidia-smi` 不存在；`torch 2.15.0+cpu`），也没有构建 CUDA extension，因此所有 H20/GPU 结果均为**待执行的验证计划**，不是已取得证据。
+> 说明：设计阶段在无 GPU 的 CPU 工作站完成（`torch 2.15.0+cpu`），文中“现状”对照 `main` @ `8d2aaa3d` 的源码/测试核对；GLM-5.4 的维度与配置来自 issue #1388 与上游 Miles `96842d30a508` 的模型 spec/launcher（经 GitHub API 读取）。实现 PR 已 retarget 到 `test-glm-54`；H20/SM90 结果以 PR #1438 证据为准（截至 `40a089d4` 全文件 74 passed / 0 failed / 0 skipped；review 修复后的复跑 pending），ROCm 仍未验证。
 
 ---
 
@@ -201,7 +201,7 @@ row 12 的定位是 **复用现有确定性算子并补齐 GLM 维度、eps、la
 | C11 | Loop damp gate | BF16 cycle input & hidden | weightless RMSNorm（eps=`finfo(dtype).eps`）+ sigmoid + `x + beta*(y-x)` | 按 row 22 契约 | BF16/row 22 定义 | row 22（**不是** row 12） |
 
 7. **Backward 约定**：
-   - BF16 cast 的 autograd VJP 是 dtype 转换/恒等（`dL/d(pre-cast) = dL/d(post-cast)` 转回输入 dtype），**不是** STE；本行梯度正确性针对上述 staged forward 计算，不引入量化误差修正项。
+   - BF16 cast 的 autograd VJP 是 dtype 转换/恒等（`dL/d(pre-cast) = dL/d(post-cast)` 转回输入 dtype），**不是** STE；本行梯度正确性针对上述 staged forward 计算，不引入量化误差修正项。测试 helper 命名澄清：`_bf16_ste` 默认 `round_grad=True` 仍按上述 cast VJP 建模 BF16 输入边界的上游梯度 cast（仅 `h_ad` 用 `round_grad=False`），不改变“cast VJP 不是 STE”的结论；stage anchoring 的 `candidate.to(ref_dtype) + (ref - ref.detach())` 才是恒等 STE（forward 取候选 BF16 值、backward 直通）。
    - RMSNorm：`dx` 为 FP32 计算后按 `x.dtype` 舍入；`dw` 为 FP32 逐行贡献按 logical 顺序向左折叠后 cast 到 `weight.dtype`。padding 行必须不贡献到 `dw`。
    - Embedding：`dweight` 是稀疏 gather-add；只有被 id 选中且 active 的行贡献；重复 id 按 logical 顺序累加（canonical 路径）；padding 行通过 logical key `-1` 或上游零梯度排除。
    - Residual：`dL/dh = dL/ddelta = dy`（elementwise，无 reduction、无跨 token 混合）。
@@ -385,7 +385,7 @@ python tools/validation/operators/check_operator.py \
 ### 4.6 PR 计划（实现阶段）
 
 - **认领**：按 issue #1388 约定，实现前在 issue 以 work-item ID（12 `embedding_norm_residual`）、目标硬件（1× H20 96GB / SM90）与 proposed PR scope 评论认领；本轮设计阶段不评论 GitHub，等主人确认方案后执行。
-- **分支/底座**：新分支从 `main` @ `8d2aaa3d`（或合并时最新 `main`）切出；**one row one PR**，base `main`。依赖 row 03（#1407）与 row 04：在二者未合并前可按主人既有做法先开 draft/本地候选，PR 描述中链接依赖与范围；不把 row 04/13 的改动夹带进本 PR。
+- **分支/底座**：新分支从 `main` @ `8d2aaa3d`（或合并时最新 `main`）切出；**one row one PR**，base `main`。依赖 row 03（#1407）与 row 04：在二者未合并前可按主人既有做法先开 draft/本地候选，PR 描述中链接依赖与范围；不把 row 04/13 的改动夹带进本 PR。（实际 PR #1438 已按依赖 PR 约定 retarget 到 `test-glm-54`。）
 - **标题**：沿用 #1388 已合并/在审 PR 风格，例如
   `[WS1][CUDA][GLM-5.4] embedding_norm_residual: qualify embedding, RMSNorm eps 1e-5, residual/cast points and adapter gradients (RFC #1388 row 12)`。
 - **PR body 顶部**：按仓库/issue 约定写明 `Refs RL-Align/RL-Kernel#1388 (row 12 embedding_norm_residual)`；参照 GLM PR #1407/#1416 的 `Labels: GLM-5.4, new-model`（是否加 `platform: cuda` 以 issue/维护者约定为准，因为 issue 标签含 `platform: cuda`/`platform: rocm`；本行 CUDA-first，ROCm 未验证，建议在 body 标明 "CUDA/SM90 only; ROCm next" 并在 Labels 行与 owner 确认后填写，不擅自在 GitHub 添加标签）。

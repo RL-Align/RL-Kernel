@@ -62,12 +62,19 @@ stages; no threshold or seed changes) before the reference forward value is
 replaced by the candidate BF16 value through an identity-backward STE
 `candidate.to(ref_dtype) + (ref - ref.detach())`. The gradient therefore stays
 the reference's own, and the per-edge `_bf16_ste` and Option A `dh` semantics are
-unchanged. The per-stage assertion runs before anchoring, so a real forward
-defect cannot be masked. Negative tests cover a missing LoRA scale (caught at
-`gate`), a 5% rstd error (caught at `x`), and a 5% `dB` error (caught at the
-`gate_b` gradient assertion). This keeps the local 1-ULP RMSNorm `rstd`
-difference at its own stage instead of amplifying it through downstream BF16
-storage boundaries. H20 rerun of the anchored tests is pending after this change.
+unchanged. Despite the helper name, `_bf16_ste` with the default
+`round_grad=True` models that BF16 cast VJP (not a generic STE); only the
+stage-anchoring identity-backward replacement
+`candidate + (ref - ref.detach())` is an identity STE. The per-stage assertion
+runs before anchoring, so a real forward defect cannot be masked. Negative tests
+cover a missing LoRA scale (caught at `gate`), a 5% rstd error (caught at `x`),
+and a 5% `dB` error (caught at the `gate_b` gradient assertion). This keeps the
+local 1-ULP RMSNorm `rstd` difference at its own stage instead of amplifying it
+through downstream BF16 storage boundaries. H20 full-file evidence at
+`40a089d4` (PR #1438) reports 74 passed / 0 failed / 0 skipped; the H20 rerun
+after the review fixes (grad-disabled canonical fallback, narrow-integer
+token-id widening, and the new CUDA canonical padding/multi-use tests) is
+pending.
 
 `attn_fn`/`mlp_fn` returning FP32, wrong shape/device, or non-contiguous output are
 rejected (`TypeError`/`ValueError`), so an implicit FP32 residual stream cannot form.
@@ -83,7 +90,9 @@ rejected (`TypeError`/`ValueError`), so an implicit FP32 residual stream cannot 
   forward_op=None, family="cuda", parameter_id="embed_tokens.weight")` — canonical
   logical-key wrapper over `canonical_embedding`. Requires an active
   `canonical_backward_session`; validation rejects misaligned/duplicate active
-  keys, all-padding calls, and malformed padding rows.
+  keys, all-padding calls, and malformed padding rows. Under `torch.no_grad()`
+  or `torch.inference_mode()` it falls back to `glm54_embedding` and registers
+  no canonical session use (such calls do not count toward `expect_uses`).
 - `glm54_rms_norm(x, weight, *, eps=GLM54_RMS_NORM_EPS, spec=GLM54_SPEC, op=None)` —
   accepts any `[..., H]` BF16 tensor, BF16/FP32 weight, enforces `eps == spec`
   (`1e-5`) and `T > 0`, flattens/copies non-contiguous input, and restores shape.
@@ -93,8 +102,10 @@ rejected (`TypeError`/`ValueError`), so an implicit FP32 residual stream cannot 
   spec=GLM54_SPEC, parameter_id)` — 2D canonical wrapper over
   `canonical_cuda_rmsnorm` on CUDA. On CPU it uses the native-gold counterpart with
   the same session row-submission/folding contract. A frozen `weight`
-  (`requires_grad=False`, e.g. GLM LoRA norms) takes the row-wise forward/per-token
-  dx path so no dangling session use is registered; `validate_complete()` succeeds.
+  (`requires_grad=False`, e.g. GLM LoRA norms) or a grad-disabled call
+  (`torch.no_grad()` / `torch.inference_mode()`) takes the row-wise
+  forward/per-token dx path so no dangling session use is registered (grad-disabled
+  calls do not count toward `expect_uses`); `validate_complete()` succeeds.
   Active keys must be unique per use; padding rows are all `-1`; cross-use
   partitions (chunks/visits) must not overlap.
 - `glm54_residual_add(hidden, delta, *, spec=GLM54_SPEC)` — BF16-only single-round
@@ -103,8 +114,10 @@ rejected (`TypeError`/`ValueError`), so an implicit FP32 residual stream cannot 
   mlp_fn, logical_keys=None, norm_parameter_ids=(...), spec=GLM54_SPEC)` — pre-norm
   decoder shell. Without `logical_keys` it uses the row-wise norm path (forward and
   per-token gradients); with `logical_keys` it requires an active canonical session
-  and uses `glm54_canonical_rms_norm` for both norms. `norm_parameter_ids` must be
-  distinct and globally scoped when layers are stacked.
+  and uses `glm54_canonical_rms_norm` for both norms. Frozen norm weights or
+  grad-disabled calls take the row-wise forward/per-token-dx path inside that
+  wrapper so they register no dangling canonical session uses. `norm_parameter_ids`
+  must be distinct and globally scoped when layers are stacked.
 - `validate_logical_keys(logical_keys, *, expected_rows, device=None,
   require_active=True)` — shared key validator. Rows are either all non-negative
   (active, unique within a use) or all `-1` (padding); all-padding is rejected.
