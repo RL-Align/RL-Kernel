@@ -9,6 +9,10 @@
   "guidance_interval": [400, 1000],
   "sde_type": "sde",
   "noise_level": 0.9,
+  "sde_window_size": 3,
+  "sde_window_range": [2, 9],
+  "sde_contiguous": false,
+  "sde_window_seed": 42,
   "cases": [
     {
       "seed": 17,

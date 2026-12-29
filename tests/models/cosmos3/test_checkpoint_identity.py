@@ -58,7 +58,7 @@ def test_release_pins():
         json_digest(RELEASE) == "9060e42e41946b6cfe626915a6ab4d0f69138135b5b6b733467ee65062990090"
     )
     assert (
-        json_digest(EDGE_T2I) == "f97de1be029379a06f4c3ad2156955d89f6bdf4f177c5fb2a7bcb10f34a0f4c8"
+        json_digest(EDGE_T2I) == "d0277d79aee492fb506bd98d00c490f1888bb34100e0ea24da6f903b20039f28"
     )
 
 
