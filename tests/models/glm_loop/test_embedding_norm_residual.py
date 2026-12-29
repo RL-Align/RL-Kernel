@@ -1044,6 +1044,87 @@ def test_glm54_embedding_real_vocab_boundaries_cpu() -> None:
             glm54_embedding(torch.tensor([bad_id], dtype=torch.long), weight, spec=spec)
 
 
+def test_glm54_embedding_narrow_integer_id_boundaries_cpu() -> None:
+    real_spec = Glm54NormResidualSpec(
+        hidden_size=8, vocab_size=GLM54_VOCAB_SIZE, rms_norm_eps=GLM54_RMS_NORM_EPS
+    )
+    real_weight = _rand_bf16((GLM54_VOCAB_SIZE, 8), seed=78)
+    real_cases = (
+        (torch.int8, [0, 1, 127], [-1, -128]),
+        (torch.uint8, [0, 1, 127, 255], []),
+        (torch.int16, [0, 1, 127, 23808, 30000, 32767], [-1, -32768]),
+        (torch.int32, [0, 1, 154879], [-1, 154880, 155647]),
+        (torch.int64, [0, 1, 154879], [-1, 154880, 155647]),
+    )
+    for dtype, valid_ids, invalid_ids in real_cases:
+        ids = torch.tensor(valid_ids, dtype=dtype)
+        out = glm54_embedding(ids, real_weight, spec=real_spec)
+        assert out.dtype == torch.bfloat16
+        _assert_raw_equal(out, real_weight[ids.long()])
+        for bad_id in invalid_ids:
+            with pytest.raises(ValueError, match="token_ids must be in"):
+                glm54_embedding(
+                    torch.tensor([bad_id], dtype=dtype),
+                    real_weight,
+                    spec=real_spec,
+                )
+    with pytest.raises(ValueError) as narrow_error:
+        glm54_embedding(torch.tensor([-1], dtype=torch.int16), real_weight, spec=real_spec)
+    assert "got [-1, -1]" in str(narrow_error.value)
+
+    reduced_cases = (
+        (torch.uint8, 256, [0, 1, 127, 255], []),
+        (torch.uint8, 128, [0, 1, 127], [128, 255]),
+        (torch.int8, 128, [0, 1, 127], [-1, -128]),
+        (torch.int16, 128, [0, 1, 127], [-1, 128, 32767]),
+    )
+    for dtype, vocab_size, valid_ids, invalid_ids in reduced_cases:
+        spec = Glm54NormResidualSpec(
+            hidden_size=8, vocab_size=vocab_size, rms_norm_eps=GLM54_RMS_NORM_EPS
+        )
+        weight = _rand_bf16((vocab_size, 8), seed=79)
+        ids = torch.tensor(valid_ids, dtype=dtype)
+        out = glm54_embedding(ids, weight, spec=spec)
+        _assert_raw_equal(out, weight[ids.long()])
+        for bad_id in invalid_ids:
+            with pytest.raises(ValueError, match="token_ids must be in"):
+                glm54_embedding(torch.tensor([bad_id], dtype=dtype), weight, spec=spec)
+
+
+def test_glm54_canonical_embedding_narrow_integer_ids_cpu() -> None:
+    spec = Glm54NormResidualSpec(hidden_size=8, vocab_size=128, rms_norm_eps=GLM54_RMS_NORM_EPS)
+    weight = _rand_bf16((128, 8), seed=81)
+    keys = torch.tensor([[0, 0], [0, 1], [1, 0]], dtype=torch.long)
+    dy = _rand_bf16((3, 8), seed=82)
+    expected_grad = _embedding_dweight_reference(
+        torch.tensor([0, 1, 127], dtype=torch.long),
+        dy,
+        keys,
+        vocab_size=128,
+        hidden_size=8,
+        weight_dtype=torch.bfloat16,
+    )
+    for dtype in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64):
+        ids = torch.tensor([0, 1, 127], dtype=dtype)
+        weight_leaf = weight.clone().requires_grad_(True)
+        with canonical_backward_session() as session:
+            out = glm54_canonical_embedding(ids, weight_leaf, keys, spec=spec)
+            assert out.dtype == torch.bfloat16
+            _assert_raw_equal(out, weight[ids.long()])
+            out.backward(dy)
+            session.validate_complete()
+        assert weight_leaf.grad is not None
+        _assert_raw_equal(weight_leaf.grad, expected_grad)
+    with canonical_backward_session():
+        with pytest.raises(ValueError, match="token_ids must be in"):
+            glm54_canonical_embedding(
+                torch.tensor([127, -1, 0], dtype=torch.int8),
+                weight,
+                keys,
+                spec=spec,
+            )
+
+
 def test_glm54_embedding_rejects_invalid_inputs() -> None:
     weight = _rand_bf16((_TINY_V, _TINY_H), seed=21)
     ids = torch.tensor([1, 2], dtype=torch.long)

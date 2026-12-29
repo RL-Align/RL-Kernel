@@ -144,7 +144,10 @@ def _validate_token_ids(
         raise TypeError(f"token_ids must use an integer dtype, got {token_ids.dtype}")
     if token_ids.device != weight.device:
         raise ValueError(f"token_ids device {token_ids.device} != weight device {weight.device}")
-    flat = token_ids.reshape(-1)
+    # Widen before comparing: PyTorch wraps the Python scalar threshold to the
+    # tensor dtype, so narrow int8/uint8/int16 ids would otherwise reject legal
+    # values (e.g. 154880 wraps to 0 in int8/uint8 and to 23808 in int16).
+    flat = token_ids.reshape(-1).to(torch.int64)
     if flat.numel() == 0:
         return
     invalid = (flat < 0) | (flat >= spec.vocab_size)
