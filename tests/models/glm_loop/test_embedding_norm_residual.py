@@ -2035,6 +2035,146 @@ def test_glm54_layer_shell_canonical_frozen_norms_session_complete() -> None:
         )
 
 
+@pytest.mark.parametrize("grad_mode", ["no_grad", "inference_mode"])
+def test_glm54_canonical_rms_norm_grad_disabled_fallback_cpu(grad_mode: str) -> None:
+    canonical = _make_layouts()["canonical"]
+    hidden = canonical.hidden.reshape(_N_ACTIVE, _TINY_H)
+    keys = _flat_keys(canonical.keys)
+    weight = _rand_bf16((_TINY_H,), seed=833)
+    expected = glm54_rms_norm(hidden, weight, eps=GLM54_RMS_NORM_EPS, spec=_TINY_SPEC)
+    weight_leaf = weight.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        with getattr(torch, grad_mode)():
+            direct_out = glm54_rms_norm(hidden, weight, eps=GLM54_RMS_NORM_EPS, spec=_TINY_SPEC)
+            out = glm54_canonical_rms_norm(
+                hidden,
+                weight_leaf,
+                keys,
+                eps=GLM54_RMS_NORM_EPS,
+                spec=_TINY_SPEC,
+                parameter_id="layer0.input_layernorm",
+            )
+        assert not out.requires_grad and out.grad_fn is None
+        assert not direct_out.requires_grad and direct_out.grad_fn is None
+        assert session.uses == {}
+        session.validate_complete()
+    assert weight_leaf.grad is None
+    _assert_raw_equal(direct_out, expected)
+    _assert_raw_equal(out, expected)
+    assert torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize("grad_mode", ["no_grad", "inference_mode"])
+def test_glm54_canonical_embedding_grad_disabled_fallback_cpu(grad_mode: str) -> None:
+    padded = _make_layouts()["padded_right"]
+    weight = _rand_bf16((_TINY_V, _TINY_H), seed=843)
+    expected = glm54_embedding(padded.ids, weight, spec=_TINY_SPEC)
+    weight_leaf = weight.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        with getattr(torch, grad_mode)():
+            direct_out = glm54_embedding(padded.ids, weight, spec=_TINY_SPEC)
+            out = glm54_canonical_embedding(
+                padded.ids,
+                weight_leaf,
+                padded.keys,
+                spec=_TINY_SPEC,
+            )
+        assert not out.requires_grad and out.grad_fn is None
+        assert not direct_out.requires_grad and direct_out.grad_fn is None
+        assert session.uses == {}
+        session.validate_complete()
+    assert weight_leaf.grad is None
+    _assert_raw_equal(direct_out, expected)
+    _assert_raw_equal(out, expected)
+    assert tuple(out.shape) == tuple(padded.shape) + (_TINY_H,)
+
+
+@pytest.mark.parametrize("grad_mode", ["no_grad", "inference_mode"])
+def test_glm54_layer_shell_grad_disabled_fallback_cpu(grad_mode: str) -> None:
+    canonical = _make_layouts()["canonical"]
+    hidden = canonical.hidden.reshape(_N_ACTIVE, _TINY_H)
+    keys = _flat_keys(canonical.keys)
+    w_in = _rand_bf16((_TINY_H,), seed=853)
+    w_post = _rand_bf16((_TINY_H,), seed=854)
+
+    def attn_fn(value: torch.Tensor) -> torch.Tensor:
+        return (value.float() * 0.5 + 0.25).to(torch.bfloat16)
+
+    def mlp_fn(value: torch.Tensor) -> torch.Tensor:
+        return (value.float() * -0.25 + 0.5).to(torch.bfloat16)
+
+    expected = glm54_layer_shell(
+        hidden,
+        input_norm_weight=w_in,
+        post_norm_weight=w_post,
+        attn_fn=attn_fn,
+        mlp_fn=mlp_fn,
+        spec=_TINY_SPEC,
+    )
+    w_in_leaf = w_in.clone().requires_grad_(True)
+    w_post_leaf = w_post.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        with getattr(torch, grad_mode)():
+            out = glm54_layer_shell(
+                hidden,
+                input_norm_weight=w_in_leaf,
+                post_norm_weight=w_post_leaf,
+                attn_fn=attn_fn,
+                mlp_fn=mlp_fn,
+                logical_keys=keys,
+                spec=_TINY_SPEC,
+            )
+        assert not out.requires_grad and out.grad_fn is None
+        assert session.uses == {}
+        session.validate_complete()
+    assert w_in_leaf.grad is None and w_post_leaf.grad is None
+    _assert_raw_equal(out, expected)
+
+
+def test_glm54_canonical_grad_disabled_does_not_consume_expected_uses_cpu() -> None:
+    canonical = _make_layouts()["canonical"]
+    hidden = canonical.hidden.reshape(_N_ACTIVE, _TINY_H)
+    dy = canonical.dy.reshape(_N_ACTIVE, _TINY_H)
+    keys = _flat_keys(canonical.keys)
+    ids = canonical.ids.reshape(-1)
+    norm_weight = _rand_bf16((_TINY_H,), seed=861)
+    embedding_weight = _rand_bf16((_TINY_V, _TINY_H), seed=862)
+    eval_norm_weight = norm_weight.clone().requires_grad_(True)
+    eval_embedding_weight = embedding_weight.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        session.expect_uses(1)
+        with torch.no_grad():
+            eval_norm = glm54_canonical_rms_norm(
+                hidden,
+                eval_norm_weight,
+                keys,
+                spec=_TINY_SPEC,
+                parameter_id="layer0.input_layernorm",
+            )
+            eval_embedding = glm54_canonical_embedding(
+                ids, eval_embedding_weight, keys, spec=_TINY_SPEC
+            )
+        assert not session.uses
+        assert not eval_norm.requires_grad and not eval_embedding.requires_grad
+        hidden_leaf = hidden.detach().clone().requires_grad_(True)
+        norm_leaf = norm_weight.clone().requires_grad_(True)
+        embedding_leaf = embedding_weight.clone().requires_grad_(True)
+        out_norm = glm54_canonical_rms_norm(
+            hidden_leaf,
+            norm_leaf,
+            keys,
+            spec=_TINY_SPEC,
+            parameter_id="layer0.input_layernorm",
+        )
+        out_embedding = glm54_canonical_embedding(ids, embedding_leaf, keys, spec=_TINY_SPEC)
+        torch.autograd.backward([out_norm, out_embedding], [dy, dy])
+        session.validate_complete()
+    assert eval_norm_weight.grad is None and eval_embedding_weight.grad is None
+    assert hidden_leaf.grad is not None and torch.isfinite(hidden_leaf.grad).all()
+    assert norm_leaf.grad is not None and torch.isfinite(norm_leaf.grad).all()
+    assert embedding_leaf.grad is not None and torch.isfinite(embedding_leaf.grad).all()
+
+
 def test_rms_norm_adapter_registry_and_inventory_contracts() -> None:
     adapter = get_adapter("rms_norm")
     assert [tensor.name for tensor in adapter.tensors] == ["dx", "dweight"]
@@ -3954,6 +4094,104 @@ def test_cuda_residual_add_and_shell_glm_shape() -> None:
     assert shell_out.dtype == torch.bfloat16
     assert tuple(shell_out.shape) == tuple(hidden.shape)
     assert torch.isfinite(shell_out).all()
+
+
+@requires_cuda_rmsnorm
+def test_cuda_canonical_rms_norm_and_shell_grad_disabled_smoke() -> None:
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(305)
+    hidden = GLM54_HIDDEN_SIZE
+    x = torch.randn((2, hidden), generator=generator, device=device, dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    weight = torch.randn((hidden,), generator=generator, device=device, dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    keys = torch.tensor([[0, 0], [0, 1]], device=device, dtype=torch.long)
+    expected_norm = glm54_rms_norm(x, weight)
+
+    def attn_fn(value: torch.Tensor) -> torch.Tensor:
+        return (value.float() * 0.5 + 0.25).to(torch.bfloat16)
+
+    def mlp_fn(value: torch.Tensor) -> torch.Tensor:
+        return (value.float() * -0.25 + 0.5).to(torch.bfloat16)
+
+    w_post = torch.randn((hidden,), generator=generator, device=device, dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    expected_shell = glm54_layer_shell(
+        x,
+        input_norm_weight=weight,
+        post_norm_weight=w_post,
+        attn_fn=attn_fn,
+        mlp_fn=mlp_fn,
+        spec=GLM54_SPEC,
+    )
+    for grad_mode in ("no_grad", "inference_mode"):
+        weight_leaf = weight.clone().requires_grad_(True)
+        with canonical_backward_session() as session:
+            with getattr(torch, grad_mode)():
+                direct_out = glm54_rms_norm(x, weight)
+                out = glm54_canonical_rms_norm(
+                    x,
+                    weight_leaf,
+                    keys,
+                    spec=GLM54_SPEC,
+                    parameter_id="layer0.input_layernorm",
+                )
+            assert not out.requires_grad and out.grad_fn is None
+            assert not direct_out.requires_grad and direct_out.grad_fn is None
+            assert not session.uses
+            session.validate_complete()
+        assert weight_leaf.grad is None
+        _assert_raw_equal(direct_out, expected_norm)
+        _assert_raw_equal(out, expected_norm)
+
+        w_in_leaf = weight.clone().requires_grad_(True)
+        w_post_leaf = w_post.clone().requires_grad_(True)
+        with canonical_backward_session() as session:
+            with getattr(torch, grad_mode)():
+                shell_out = glm54_layer_shell(
+                    x,
+                    input_norm_weight=w_in_leaf,
+                    post_norm_weight=w_post_leaf,
+                    attn_fn=attn_fn,
+                    mlp_fn=mlp_fn,
+                    logical_keys=keys,
+                    norm_parameter_ids=(
+                        "layer0.input_layernorm",
+                        "layer0.post_attention_layernorm",
+                    ),
+                    spec=GLM54_SPEC,
+                )
+            assert not shell_out.requires_grad and shell_out.grad_fn is None
+            assert not session.uses
+            session.validate_complete()
+        assert w_in_leaf.grad is None and w_post_leaf.grad is None
+        _assert_raw_equal(shell_out, expected_shell)
+
+
+@requires_sm90_embedding
+def test_cuda_canonical_embedding_grad_disabled_smoke() -> None:
+    device = torch.device("cuda")
+    spec = Glm54NormResidualSpec(hidden_size=64, vocab_size=8, rms_norm_eps=GLM54_RMS_NORM_EPS)
+    weight = _rand_bf16((8, 64), seed=315).to(device)
+    ids = torch.tensor([0, 3, 5], device=device, dtype=torch.long)
+    keys = torch.tensor([[0, 0], [0, 1], [1, 0]], device=device, dtype=torch.long)
+    expected = glm54_embedding(ids, weight, spec=spec)
+    for grad_mode in ("no_grad", "inference_mode"):
+        weight_leaf = weight.clone().requires_grad_(True)
+        with canonical_backward_session() as session:
+            with getattr(torch, grad_mode)():
+                direct_out = glm54_embedding(ids, weight, spec=spec)
+                out = glm54_canonical_embedding(ids, weight_leaf, keys, spec=spec)
+            assert not out.requires_grad and out.grad_fn is None
+            assert not direct_out.requires_grad and direct_out.grad_fn is None
+            assert not session.uses
+            session.validate_complete()
+        assert weight_leaf.grad is None
+        _assert_raw_equal(direct_out, expected)
+        _assert_raw_equal(out, expected)
 
 
 # Seed 1700 covers the reported dense-12288 embedding tolerance case and is

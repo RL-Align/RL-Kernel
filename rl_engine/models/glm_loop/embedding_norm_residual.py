@@ -306,7 +306,13 @@ def glm54_canonical_embedding(
     family: str = "cuda",
     parameter_id: str = "embed_tokens.weight",
 ) -> torch.Tensor:
-    """Canonical logical-key embedding forward/VJP wrapper for GLM-5.4."""
+    """Canonical logical-key embedding forward/VJP wrapper for GLM-5.4.
+
+    Requires an active ``canonical_backward_session``. Under ``torch.no_grad()``
+    or ``torch.inference_mode()`` the wrapper falls back to ``glm54_embedding``
+    and registers no session use, so grad-disabled calls do not count toward
+    ``expect_uses`` and cannot leave a dangling canonical submission.
+    """
 
     _validate_spec(spec)
     _validate_embedding_weight(weight, spec)
@@ -322,6 +328,11 @@ def glm54_canonical_embedding(
         forward_op = _default_embedding_op(token_ids.device).forward
     elif not callable(forward_op):
         raise TypeError("forward_op must be callable")
+    if not torch.is_grad_enabled():
+        # ``autograd.Function.apply`` still runs forward under no_grad /
+        # inference_mode but never calls backward to submit the registered use;
+        # skip canonical registration and use the row-wise embedding path.
+        return glm54_embedding(token_ids, weight, spec=spec, op=forward_op)
     output = canonical_embedding(
         token_ids,
         weight,
@@ -495,7 +506,11 @@ def glm54_canonical_rms_norm(
     spec: Glm54NormResidualSpec = GLM54_SPEC,
     parameter_id: str,
 ) -> torch.Tensor:
-    """Canonical logical-key RMSNorm wrapper for GLM-5.4 (2D ``x``)."""
+    """Canonical logical-key RMSNorm wrapper for GLM-5.4 (2D ``x``).
+
+    Under ``torch.no_grad()`` or ``torch.inference_mode()`` the wrapper takes
+    the row-wise path and registers no canonical session use.
+    """
 
     _validate_spec(spec)
     eps_f = _validate_eps(eps, spec)
@@ -531,11 +546,15 @@ def glm54_canonical_rms_norm(
         raise RuntimeError("canonical RMSNorm requires an active backward session")
     x_c = x.contiguous()
     weight_c = weight.contiguous()
-    if not weight.requires_grad:
-        # A frozen norm weight has no canonical parameter VJP to fold. Registering
-        # a session use unconditionally would strand it and make
+    if not weight.requires_grad or not torch.is_grad_enabled():
+        # A frozen norm weight has no canonical parameter VJP to fold, and under
+        # ``torch.no_grad()`` / ``torch.inference_mode()`` the autograd.Function
+        # still runs forward but never calls backward to submit the registered
+        # use. Registering a session use in either case would strand it and make
         # ``validate_complete`` fail (e.g. frozen GLM LoRA / shell with logical
-        # keys), so use the row-wise operator path for forward and per-token dx.
+        # keys or grad-disabled eval sharing a session), so use the row-wise
+        # operator path for forward and per-token dx. Grad-disabled calls do not
+        # count toward ``expect_uses``.
         output = glm54_rms_norm(x_c, weight_c, eps=eps_f, spec=spec)
         return _validate_rms_norm_output(output, x_c, name="glm54_canonical_rms_norm")
     if x.is_cuda:
@@ -633,8 +652,9 @@ def glm54_layer_shell(
     """Pre-norm decoder layer shell: norm -> callback -> residual, twice.
 
     With ``logical_keys`` the two norms use ``glm54_canonical_rms_norm``.
-    Frozen norm weights take the row-wise forward/per-token-dx path inside that
-    wrapper so they register no dangling canonical session uses.
+    Frozen norm weights or grad-disabled calls (``torch.no_grad()`` /
+    ``torch.inference_mode()``) take the row-wise forward/per-token-dx path
+    inside that wrapper so they register no dangling canonical session uses.
     """
 
     _validate_spec(spec)
