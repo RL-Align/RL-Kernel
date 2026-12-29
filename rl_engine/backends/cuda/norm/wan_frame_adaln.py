@@ -44,6 +44,9 @@ def _get_timestep_condition_op():
 
 def _ascending_sum_fp32(t: torch.Tensor, dim: int) -> torch.Tensor:
     size = t.shape[dim]
+    if size == 0:
+        out_shape = t.shape[:dim] + t.shape[dim + 1 :]
+        return torch.zeros(out_shape, device=t.device, dtype=torch.float32)
     acc = t.select(dim, 0).float()
     for i in range(1, size):
         acc = acc + t.select(dim, i).float()
@@ -108,11 +111,12 @@ class _WanFrameAdaLNFn(torch.autograd.Function):
         x_c, tp_c, tbl_c = ctx.saved_tensors
         need_x, need_tp, need_tbl = ctx.needs_input_grad[:3]
         need_mod = need_tp or need_tbl
+        dy_c = grad_y.contiguous() if grad_y is not None else torch.zeros_like(x_c)
         dx, d_sh, d_sc = wfa_triton.frame_adaln_bwd(
             x_c,
             tp_c,
             tbl_c,
-            grad_y.contiguous(),
+            dy_c,
             num_frames=ctx.num_frames,
             offset=ctx.offset,
             eps=ctx.eps,
@@ -177,7 +181,7 @@ class _WanFrameGatedResidualFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         br_c, g_c = ctx.saved_tensors
-        dy = grad_out.contiguous()
+        dy = grad_out.contiguous() if grad_out is not None else torch.zeros_like(br_c)
         d_res = dy if ctx.needs_input_grad[0] else None
         d_br, d_gate = wfa_triton.frame_gated_residual_bwd(
             br_c,

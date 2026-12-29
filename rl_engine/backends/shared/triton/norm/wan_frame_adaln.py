@@ -29,6 +29,17 @@ except ImportError:
 
 CHUNK_P = 256
 BLOCK_H = 128
+_MAX_GRID_X = (1 << 31) - 1
+_MAX_GRID_YZ = 65535
+
+
+def _validate_cuda_grid(grid: tuple[int, ...], kernel_name: str) -> None:
+    if grid[0] > _MAX_GRID_X:
+        raise ValueError(f"{kernel_name} grid.x={grid[0]} exceeds CUDA limit {_MAX_GRID_X}")
+    if len(grid) > 1 and grid[1] > _MAX_GRID_YZ:
+        raise ValueError(f"{kernel_name} grid.y={grid[1]} exceeds CUDA limit {_MAX_GRID_YZ}")
+    if len(grid) > 2 and grid[2] > _MAX_GRID_YZ:
+        raise ValueError(f"{kernel_name} grid.z={grid[2]} exceeds CUDA limit {_MAX_GRID_YZ}")
 
 if HAS_TRITON:
 
@@ -312,10 +323,14 @@ if HAS_TRITON:
 
 
 def _reduce_per_frame_2stage(src: torch.Tensor, b: int, f: int, p: int, h: int) -> torch.Tensor:
+    if b * p == 0:
+        return torch.zeros((b, f, h), device=src.device, dtype=torch.float32)
     num_chunks = triton.cdiv(p, CHUNK_P)
+    h_grid = triton.cdiv(h, BLOCK_H)
+    _validate_cuda_grid((b * f, num_chunks, h_grid), "_frame_reduce_stage1_kernel")
+    _validate_cuda_grid((b * f, h_grid), "_frame_reduce_stage2_kernel")
     stage1 = torch.empty((b * f, num_chunks, h), device=src.device, dtype=torch.float32)
     out = torch.empty((b, f, h), device=src.device, dtype=torch.float32)
-    h_grid = triton.cdiv(h, BLOCK_H)
     with torch.cuda.device(src.device):
         _frame_reduce_stage1_kernel[(b * f, num_chunks, h_grid)](
             src,
@@ -354,6 +369,15 @@ def frame_adaln_fwd(
     p = s // num_frames
     y = torch.empty((b, s, h), device=x.device, dtype=out_dtype)
     gate = torch.empty((b, num_frames, h), device=x.device, dtype=torch.float32)
+    if b * s == 0:
+        if b > 0:
+            g = (
+                table[0, offset + 2 : offset + 3].float().unsqueeze(0)
+                + time_proj[:, :, offset + 2, :].float()
+            )
+            gate.copy_(g)
+        return y, gate
+    _validate_cuda_grid((b * s,), "_frame_adaln_fwd_kernel")
     block = triton.next_power_of_2(h)
     with torch.cuda.device(x.device):
         _frame_adaln_fwd_kernel[(b * s,)](
@@ -391,6 +415,17 @@ def frame_adaln_bwd(
     b, s, h = x.shape
     p = s // num_frames
     dx = torch.empty((b, s, h), device=x.device, dtype=dx_dtype)
+    if b * s == 0:
+        if not need_mod:
+            return dx, None, None
+        zeros = torch.zeros((b, num_frames, h), device=x.device, dtype=torch.float32)
+        return dx, zeros, zeros.clone()
+    _validate_cuda_grid((b * s,), "_frame_adaln_bwd_rows_kernel")
+    if need_mod:
+        num_chunks = triton.cdiv(p, CHUNK_P)
+        h_grid = triton.cdiv(h, BLOCK_H)
+        _validate_cuda_grid((b * num_frames, num_chunks, h_grid), "_frame_reduce_stage1_kernel")
+        _validate_cuda_grid((b * num_frames, h_grid), "_frame_reduce_stage2_kernel")
     part_sh = torch.empty((b, s, h), device=x.device, dtype=torch.float32) if need_mod else dx
     part_sc = torch.empty((b, s, h), device=x.device, dtype=torch.float32) if need_mod else dx
     block = triton.next_power_of_2(h)
@@ -432,9 +467,13 @@ def frame_gated_residual_fwd(
 ) -> torch.Tensor:
     b, s, h = residual.shape
     p = s // num_frames
+    if b * s == 0:
+        return torch.empty((b, s, h), device=residual.device, dtype=out_dtype)
+    h_grid = triton.cdiv(h, BLOCK_H)
+    _validate_cuda_grid((b * s, h_grid), "_frame_gated_residual_fwd_kernel")
     out = torch.empty((b, s, h), device=residual.device, dtype=out_dtype)
     with torch.cuda.device(residual.device):
-        _frame_gated_residual_fwd_kernel[(b * s, triton.cdiv(h, BLOCK_H))](
+        _frame_gated_residual_fwd_kernel[(b * s, h_grid)](
             residual,
             branch_out,
             gate,
@@ -465,45 +504,57 @@ def frame_gated_residual_bwd(
     d_gate = None
     h_grid = triton.cdiv(h, BLOCK_H)
     if need_branch:
+        if b * s > 0:
+            _validate_cuda_grid((b * s, h_grid), "_frame_gated_residual_bwd_dbranch_kernel")
         d_br = torch.empty((b, s, h), device=branch_out.device, dtype=dbranch_dtype)
-        with torch.cuda.device(branch_out.device):
-            _frame_gated_residual_bwd_dbranch_kernel[(b * s, h_grid)](
-                gate,
-                dy,
-                d_br,
-                F=num_frames,
-                P=p,
-                H=h,
-                BLOCK_H_C=BLOCK_H,
-                num_warps=4,
-                enable_fp_fusion=False,
-            )
+        if b * s > 0:
+            with torch.cuda.device(branch_out.device):
+                _frame_gated_residual_bwd_dbranch_kernel[(b * s, h_grid)](
+                    gate,
+                    dy,
+                    d_br,
+                    F=num_frames,
+                    P=p,
+                    H=h,
+                    BLOCK_H_C=BLOCK_H,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
     if need_gate:
-        num_chunks = triton.cdiv(p, CHUNK_P)
-        stage1 = torch.empty((b * num_frames, num_chunks, h), device=dy.device, dtype=torch.float32)
-        d_gate = torch.empty((b, num_frames, h), device=dy.device, dtype=torch.float32)
-        with torch.cuda.device(dy.device):
-            _frame_gated_residual_dgate_stage1_kernel[(b * num_frames, num_chunks, h_grid)](
-                branch_out,
-                dy,
-                stage1,
-                p,
-                num_chunks,
-                H=h,
-                CHUNK_P_C=CHUNK_P,
-                BLOCK_H_C=BLOCK_H,
-                num_warps=4,
-                enable_fp_fusion=False,
+        if b * s == 0:
+            d_gate = torch.zeros((b, num_frames, h), device=dy.device, dtype=torch.float32)
+        else:
+            num_chunks = triton.cdiv(p, CHUNK_P)
+            _validate_cuda_grid(
+                (b * num_frames, num_chunks, h_grid), "_frame_gated_residual_dgate_stage1_kernel"
             )
-            _frame_reduce_stage2_kernel[(b * num_frames, h_grid)](
-                stage1,
-                d_gate,
-                num_chunks,
-                H=h,
-                BLOCK_H_C=BLOCK_H,
-                num_warps=4,
-                enable_fp_fusion=False,
+            _validate_cuda_grid((b * num_frames, h_grid), "_frame_reduce_stage2_kernel")
+            stage1 = torch.empty(
+                (b * num_frames, num_chunks, h), device=dy.device, dtype=torch.float32
             )
+            d_gate = torch.empty((b, num_frames, h), device=dy.device, dtype=torch.float32)
+            with torch.cuda.device(dy.device):
+                _frame_gated_residual_dgate_stage1_kernel[(b * num_frames, num_chunks, h_grid)](
+                    branch_out,
+                    dy,
+                    stage1,
+                    p,
+                    num_chunks,
+                    H=h,
+                    CHUNK_P_C=CHUNK_P,
+                    BLOCK_H_C=BLOCK_H,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+                _frame_reduce_stage2_kernel[(b * num_frames, h_grid)](
+                    stage1,
+                    d_gate,
+                    num_chunks,
+                    H=h,
+                    BLOCK_H_C=BLOCK_H,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
     return d_br, d_gate
 
 
@@ -518,6 +569,9 @@ def frame_final_adaln_fwd(
 ) -> torch.Tensor:
     b, s, h = x.shape
     p = s // num_frames
+    if b * s == 0:
+        return torch.empty((b, s, h), device=x.device, dtype=out_dtype)
+    _validate_cuda_grid((b * s,), "_frame_final_adaln_fwd_kernel")
     y = torch.empty((b, s, h), device=x.device, dtype=out_dtype)
     block = triton.next_power_of_2(h)
     with torch.cuda.device(x.device):
@@ -553,6 +607,17 @@ def frame_final_adaln_bwd(
     b, s, h = x.shape
     p = s // num_frames
     dx = torch.empty((b, s, h), device=x.device, dtype=dx_dtype)
+    if b * s == 0:
+        if not need_mod:
+            return dx, None, None
+        zeros = torch.zeros((b, num_frames, h), device=x.device, dtype=torch.float32)
+        return dx, zeros, zeros.clone()
+    _validate_cuda_grid((b * s,), "_frame_final_adaln_bwd_rows_kernel")
+    if need_mod:
+        num_chunks = triton.cdiv(p, CHUNK_P)
+        h_grid = triton.cdiv(h, BLOCK_H)
+        _validate_cuda_grid((b * num_frames, num_chunks, h_grid), "_frame_reduce_stage1_kernel")
+        _validate_cuda_grid((b * num_frames, h_grid), "_frame_reduce_stage2_kernel")
     part_sh = torch.empty((b, s, h), device=x.device, dtype=torch.float32) if need_mod else dx
     part_sc = torch.empty((b, s, h), device=x.device, dtype=torch.float32) if need_mod else dx
     block = triton.next_power_of_2(h)

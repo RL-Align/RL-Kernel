@@ -414,3 +414,226 @@ def test_single_frame_matches_row11_bitwise(h: int) -> None:
     fn_f = wfa.wan_frame_final_adaln_norm(gr_f, temb.unsqueeze(1), tbl_f, num_frames=1)
     fn_11 = wan_final_adaln_norm(gr_11, temb, tbl_f)
     assert torch.equal(_bits(fn_f), _bits(fn_11))
+
+
+@pytest.mark.parametrize(("b", "s"), [(2, 0), (0, 0), (0, 12)])
+@pytest.mark.parametrize("slot", [0, 1])
+def test_empty_batch_and_sequence_match_reference(b: int, s: int, slot: int) -> None:
+    _require_cuda()
+    f, h = 3, 1536
+    p = s // f
+    gen = torch.Generator(device="cuda").manual_seed(135410 + b + s + slot)
+    x0 = torch.empty((b, s, h), device="cuda", dtype=torch.bfloat16)
+    res0 = torch.empty((b, s, h), device="cuda", dtype=torch.bfloat16)
+    br0 = torch.empty((b, s, h), device="cuda", dtype=torch.bfloat16)
+    dy = torch.empty((b, s, h), device="cuda", dtype=torch.bfloat16)
+    tp0 = torch.randn((b, f, 6, h), generator=gen, device="cuda", dtype=torch.float32) * 0.25
+    tbl0 = torch.randn((1, 6, h), generator=gen, device="cuda", dtype=torch.float32) * 0.25
+    dg = torch.randn((b, f, h), generator=gen, device="cuda", dtype=torch.float32) * 0.25
+    temb0 = torch.randn((b, f, h), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.25
+    tbl_f0 = torch.randn((1, 2, h), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.25
+
+    # 1) Block AdaLN: gate must be deterministically computed (not uninitialized) when S=0.
+    y_ref, g_ref = wan_frame_adaln_modulate_reference_fp32(
+        x0, tp0, tbl0, num_frames=f, slot=slot
+    )
+    x = x0.clone().requires_grad_(True)
+    tp = tp0.clone().requires_grad_(True)
+    tbl = tbl0.clone().requires_grad_(True)
+    y, g = wfa.wan_frame_adaln_modulate(x, tp, tbl, num_frames=f, slot=slot)
+    assert y.shape == (b, s, h) and y.dtype == torch.bfloat16
+    assert g.shape == (b, f, h) and g.dtype == torch.float32
+    assert torch.equal(_bits(g.detach()), _bits(g_ref))
+    assert y_ref.shape == y.shape
+
+    torch.autograd.backward([y, g], [dy, dg])
+    off = slot * 3
+    assert x.grad is not None and x.grad.shape == x.shape
+    tp_grad_ref = torch.zeros_like(tp0)
+    tp_grad_ref[:, :, off + 2, :] = dg
+    tbl_grad_ref = torch.zeros_like(tbl0)
+    if b > 0:
+        tbl_grad_ref[0, off + 2, :] = dg.sum(dim=(0, 1))
+    assert torch.equal(_bits(tp.grad), _bits(tp_grad_ref))
+    torch.testing.assert_close(tbl.grad, tbl_grad_ref, **WS1_EW_FP32)
+
+    # 2) Gated residual: empty output and exact zero d_gate.
+    res = res0.clone().requires_grad_(True)
+    br = br0.clone().requires_grad_(True)
+    g_in = g_ref.clone().requires_grad_(True)
+    out = wfa.wan_frame_gated_residual(res, br, g_in, num_frames=f)
+    out_ref = wan_frame_gated_residual_reference_fp32(res0, br0, g_ref, num_frames=f)
+    assert out.shape == out_ref.shape == (b, s, h)
+    out.backward(dy)
+    assert res.grad is not None and res.grad.shape == res.shape
+    assert br.grad is not None and br.grad.shape == br.shape
+    assert g_in.grad is not None and torch.equal(
+        g_in.grad, torch.zeros((b, f, h), device="cuda", dtype=torch.float32)
+    )
+
+    # 3) Final AdaLN norm: empty output and exact zero modulation gradients.
+    xf = x0.clone().requires_grad_(True)
+    tf = temb0.clone().requires_grad_(True)
+    tbl_f = tbl_f0.clone().requires_grad_(True)
+    yf = wfa.wan_frame_final_adaln_norm(xf, tf, tbl_f, num_frames=f)
+    yf_ref = wan_frame_final_adaln_norm_reference_fp32(x0, temb0, tbl_f0, num_frames=f)
+    assert yf.shape == yf_ref.shape == (b, s, h)
+    yf.backward(dy)
+    assert xf.grad is not None and xf.grad.shape == xf.shape
+    assert tf.grad is not None and torch.equal(tf.grad, torch.zeros_like(temb0))
+    assert tbl_f.grad is not None and torch.equal(tbl_f.grad, torch.zeros_like(tbl_f0))
+    assert p == (0 if s == 0 else s // f)
+
+
+def test_cuda_grid_limit_rejected_clearly() -> None:
+    # Direct unit checks on grid dimension limits (x, y, z).
+    with pytest.raises(ValueError, match="grid.y=65536 exceeds CUDA limit 65535"):
+        wfa_triton._validate_cuda_grid((1, 65536), "_frame_gated_residual_fwd_kernel")
+    with pytest.raises(ValueError, match="grid.y=65536 exceeds CUDA limit 65535"):
+        wfa_triton._validate_cuda_grid((2, 65536, 1), "_frame_reduce_stage1_kernel")
+    with pytest.raises(ValueError, match="grid.z=65536 exceeds CUDA limit 65535"):
+        wfa_triton._validate_cuda_grid((2, 1, 65536), "_frame_reduce_stage1_kernel")
+    with pytest.raises(ValueError, match="grid.x=2147483648 exceeds CUDA limit 2147483647"):
+        wfa_triton._validate_cuda_grid((1 << 31,), "_frame_adaln_fwd_kernel")
+
+    # End-to-end check on CUDA: H = 65536 * 128 yields grid.y = 65536 > 65535.
+    _require_cuda()
+    h = 65536 * wfa_triton.BLOCK_H
+    res = torch.empty((1, 1, h), device="cuda", dtype=torch.bfloat16)
+    br = torch.empty((1, 1, h), device="cuda", dtype=torch.bfloat16)
+    gate = torch.empty((1, 1, h), device="cuda", dtype=torch.float32)
+    with pytest.raises(ValueError, match="grid.y=65536 exceeds CUDA limit 65535"):
+        wfa.wan_frame_gated_residual(res, br, gate, num_frames=1)
+
+
+def test_non_contiguous_inputs_and_grads_match_contiguous_bitwise() -> None:
+    _require_cuda()
+    gen = torch.Generator(device="cuda").manual_seed(135411)
+    b, f, p, h = 2, 3, 64, 1536
+    s = f * p
+
+    def _non_contig(t: torch.Tensor) -> torch.Tensor:
+        # Allocate interleaved buffer and slice stride-2 along the innermost axis (or dim 0)
+        # so even size-1-batch tables like (1, 6, H) are genuinely non-contiguous.
+        buf = torch.empty((*t.shape[:-1], t.shape[-1] * 2), device=t.device, dtype=t.dtype)
+        buf[..., ::2].copy_(t)
+        out = buf[..., ::2]
+        assert not out.is_contiguous()
+        return out
+
+    x0 = torch.randn((b, s, h), generator=gen, device="cuda", dtype=torch.bfloat16)
+    res0 = torch.randn((b, s, h), generator=gen, device="cuda", dtype=torch.bfloat16)
+    tp0 = torch.randn((b, f, 6, h), generator=gen, device="cuda", dtype=torch.float32) * 0.25
+    tbl0 = torch.randn((1, 6, h), generator=gen, device="cuda", dtype=torch.float32) * 0.25
+    temb0 = torch.randn((b, f, h), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.25
+    tbl_f0 = torch.randn((1, 2, h), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.25
+    dy0 = torch.randn((b, s, h), generator=gen, device="cuda", dtype=torch.bfloat16)
+    dg0 = torch.randn((b, f, h), generator=gen, device="cuda", dtype=torch.float32) * 0.25
+
+    # 1) Block AdaLN
+    xc = x0.clone().requires_grad_(True)
+    tpc = tp0.clone().requires_grad_(True)
+    tblc = tbl0.clone().requires_grad_(True)
+    yc, gc = wfa.wan_frame_adaln_modulate(xc, tpc, tblc, num_frames=f)
+    torch.autograd.backward([yc, gc], [dy0, dg0])
+
+    xnc = _non_contig(x0).requires_grad_(True)
+    tpnc = _non_contig(tp0).requires_grad_(True)
+    tblnc = _non_contig(tbl0).requires_grad_(True)
+    ync, gnc = wfa.wan_frame_adaln_modulate(xnc, tpnc, tblnc, num_frames=f)
+    torch.autograd.backward([ync, gnc], [_non_contig(dy0), _non_contig(dg0)])
+    assert torch.equal(_bits(ync.detach()), _bits(yc.detach()))
+    assert torch.equal(_bits(gnc.detach()), _bits(gc.detach()))
+    assert torch.equal(_bits(xnc.grad), _bits(xc.grad))
+    assert torch.equal(_bits(tpnc.grad), _bits(tpc.grad))
+    assert torch.equal(_bits(tblnc.grad), _bits(tblc.grad))
+
+    # 2) Gated residual
+    resc = res0.clone().requires_grad_(True)
+    brc = x0.clone().requires_grad_(True)
+    gc_in = gc.detach().clone().requires_grad_(True)
+    outc = wfa.wan_frame_gated_residual(resc, brc, gc_in, num_frames=f)
+    outc.backward(dy0)
+
+    resnc = _non_contig(res0).requires_grad_(True)
+    brnc = _non_contig(x0).requires_grad_(True)
+    gnc_in = _non_contig(gc.detach()).requires_grad_(True)
+    outnc = wfa.wan_frame_gated_residual(resnc, brnc, gnc_in, num_frames=f)
+    outnc.backward(_non_contig(dy0))
+    assert torch.equal(_bits(outnc.detach()), _bits(outc.detach()))
+    assert torch.equal(_bits(resnc.grad), _bits(resc.grad))
+    assert torch.equal(_bits(brnc.grad), _bits(brc.grad))
+    assert torch.equal(_bits(gnc_in.grad), _bits(gc_in.grad))
+
+    # 3) Final AdaLN norm
+    xfc = x0.clone().requires_grad_(True)
+    tc = temb0.clone().requires_grad_(True)
+    tblfc = tbl_f0.clone().requires_grad_(True)
+    yfc = wfa.wan_frame_final_adaln_norm(xfc, tc, tblfc, num_frames=f)
+    yfc.backward(dy0)
+
+    xfnc = _non_contig(x0).requires_grad_(True)
+    tnc = _non_contig(temb0).requires_grad_(True)
+    tblfnc = _non_contig(tbl_f0).requires_grad_(True)
+    yfnc = wfa.wan_frame_final_adaln_norm(xfnc, tnc, tblfnc, num_frames=f)
+    yfnc.backward(_non_contig(dy0))
+    assert torch.equal(_bits(yfnc.detach()), _bits(yfc.detach()))
+    assert torch.equal(_bits(xfnc.grad), _bits(xfc.grad))
+    assert torch.equal(_bits(tnc.grad), _bits(tc.grad))
+    assert torch.equal(_bits(tblfnc.grad), _bits(tblfc.grad))
+
+
+def test_frame_final_adaln_norm_backward_bf16_one_plus_scale() -> None:
+    """Backward must compute (1 + scale) in BF16, not FP32, matching forward & Diffusers."""
+    _require_cuda()
+    gen = torch.Generator(device="cuda").manual_seed(135412)
+    b, f, p, h = 2, 3, 64, 1536
+    s = f * p
+    x0 = torch.randn((b, s, h), generator=gen, device="cuda", dtype=torch.bfloat16)
+    # 2^-8 * 1.5 = 0.005859375 (BF16-exact):
+    #   BF16 (1 + scale) rounds to 1.0078125, whereas FP32 (1 + scale) is 1.005859375.
+    t0 = torch.zeros((b, f, h), device="cuda", dtype=torch.bfloat16)
+    tbl0 = torch.zeros((1, 2, h), device="cuda", dtype=torch.bfloat16)
+    tbl0[0, 1, :] = 2.0**-8 * 1.5
+    dy = torch.randn((b, s, h), generator=gen, device="cuda", dtype=torch.bfloat16) * 4.0
+
+    # Pre-rounding FP32 backward path isolates (1 + scale) precision from BF16 output rounding.
+    dx_f32, _, _ = wfa_triton.frame_final_adaln_bwd(
+        x0,
+        t0,
+        tbl0,
+        dy,
+        num_frames=f,
+        eps=1e-6,
+        need_mod=False,
+        dx_dtype=torch.float32,
+    )
+
+    mod_b = (tbl0.float().unsqueeze(0) + t0.float().unsqueeze(2)).to(torch.bfloat16)
+    one_p_sc_bf16 = (
+        (torch.ones((), dtype=torch.bfloat16, device="cuda") + mod_b[:, :, 1, :])
+        .float()
+        .repeat_interleave(p, dim=1)
+    )
+    one_p_sc_fp32 = (1.0 + mod_b[:, :, 1, :].float()).repeat_interleave(p, dim=1)
+
+    xr1 = x0.float().clone().requires_grad_(True)
+    (torch.nn.functional.layer_norm(xr1, (h,), eps=1e-6) * one_p_sc_bf16).backward(dy.float())
+    dx_ref_bf16_sc = xr1.grad
+
+    xr2 = x0.float().clone().requires_grad_(True)
+    (torch.nn.functional.layer_norm(xr2, (h,), eps=1e-6) * one_p_sc_fp32).backward(dy.float())
+    dx_ref_fp32_sc = xr2.grad
+
+    # Must match BF16 (1 + scale) tightly and clearly reject FP32 (1 + scale).
+    torch.testing.assert_close(dx_f32, dx_ref_bf16_sc, **WS1_EW_FP32)
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(dx_f32, dx_ref_fp32_sc, **WS1_EW_FP32)
+    assert (dx_f32 - dx_ref_fp32_sc).abs().max().item() > 100.0 * WS1_EW_FP32["atol"]
+
+    # BF16 autograd path must match dx_f32.to(bfloat16) bitwise.
+    x_bf16 = x0.clone().requires_grad_(True)
+    y_bf16 = wfa.wan_frame_final_adaln_norm(x_bf16, t0, tbl0, num_frames=f)
+    y_bf16.backward(dy)
+    assert torch.equal(_bits(x_bf16.grad), _bits(dx_f32.to(torch.bfloat16)))
+    assert not torch.equal(_bits(x_bf16.grad), _bits(dx_ref_fp32_sc.to(torch.bfloat16)))
