@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""SP1 operator integration and failure localization."""
+
+from collections import Counter
+
+import pytest
+import torch
+
+from rl_engine.kernels.ops.pytorch.indexer import qsa_indexer as ref
+from rl_engine.ops.attention.qsa_block_select import qsa_select_blocks
+from rl_engine.validation.models.qwen4_cache_session import QSA, operator_factory
+from rl_engine.validation.models.qwen4_ws1_prefill_decode import assert_qwen4_prefill_decode
+from tests.validation.models._qwen4_mixed_cache import _batch
+
+
+@pytest.fixture(scope="module")
+def factory():
+    previous = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        yield operator_factory("cpu")
+    finally:
+        torch.set_num_threads(previous)
+
+
+DEVICES = [
+    "cpu",
+    pytest.param(
+        "cuda",
+        marks=[
+            pytest.mark.cuda_only,
+            pytest.mark.skipif(not torch.cuda.is_available(), reason="requires NVIDIA CUDA"),
+        ],
+    ),
+]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_operator_session(device, factory):
+    make = factory if device == "cpu" else operator_factory(device)
+    tokens, mask = _batch(device)
+
+    def run(ids):
+        calls = Counter()
+        boundaries = []
+
+        def observe(session, phase, step, gdn, ple, out, blocks):
+            calls[phase] += 1
+            offsets = step.cu_seqlens.tolist()
+            for i, row in enumerate(step.rows):
+                if offsets[i] == offsets[i + 1]:
+                    continue
+                # Snapshot before scratch reuse. The harness checks all tokens
+                # and seven cache fields separately against fresh prefill.
+                last = offsets[i + 1] - 1
+                data = torch.cat(
+                    [
+                        x[last].contiguous().view(torch.uint8).flatten()
+                        for x in (gdn, ple, out, blocks)
+                    ]
+                )
+                boundaries.append((phase, row, int(step.positions[last]), data.cpu()))
+
+        assert_qwen4_prefill_decode(
+            lambda *args: make(*args, observe=observe),
+            ids,
+            mask,
+            chunk_ends=(3, 4, 5, 15),
+            include_mixed=True,
+        )
+        assert calls == {"prefill": 13, "decode": 6, "mixed": 1}
+        assert len(boundaries) == 52
+        return boundaries
+
+    base = run(tokens)
+    repeat = run(tokens)
+    neighbor = tokens.clone()
+    neighbor[3, mask[3]] += 17
+    changes = Counter()
+    for a, b, c in zip(base, repeat, run(neighbor), strict=True):
+        assert a[:3] == b[:3] == c[:3]
+        assert torch.equal(a[3], b[3]), a[:3]
+        if not torch.equal(a[3], c[3]):
+            changes[a[1]] += 1
+    assert changes == {3: 17}
+
+
+def test_relocate_pages_between_calls(factory):
+    # Move live KV and compressed keys together, including partially filled
+    # pages. A lookup by stale physical slot must fail on the next append.
+    def relocate(session, phase, *unused):
+        if phase == "prefill":
+            session.pool = session.pool.roll(1, 1)
+            session.keys = session.keys.roll(1, 0)
+            session.table = (session.table + 1) % len(session.keys)
+
+    assert_qwen4_prefill_decode(
+        lambda *args: factory(*args, observe=relocate),
+        *_batch(),
+        chunk_ends=(3, 4, 5, 15),
+        include_mixed=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("fault", "expected"),
+    [
+        ("partial", "row=2 end=2 qsa_indexer"),
+        ("paused", "row=3 end=9 qsa_scales"),
+        ("conv", "row=0 end=16 ple_conv"),
+        ("metadata", "row=2 end=2 invalid QSA tail metadata"),
+    ],
+)
+def test_mixed_physical_corruption(factory, fault, expected):
+    def inject(session, phase, *unused):
+        if phase != "mixed":
+            return
+        if fault == "partial":
+            session.tail.tail_keys[2].view(torch.uint8)[0, 0, 0] ^= 1
+        elif fault == "paused":
+            session.pool[1, session.table[3, 0], 0, 0, 128] ^= 1
+        elif fault == "conv":
+            session.history[0].view(torch.uint8)[0, 0, 0] ^= 1
+        else:
+            session.tail.tail_first_pos[2] += 1
+
+    with pytest.raises(AssertionError, match=expected):
+        assert_qwen4_prefill_decode(
+            lambda *args: factory(*args, observe=inject),
+            *_batch(),
+            chunk_ends=(3,),
+            include_mixed=True,
+        )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_qsa_budget_across_shuffled_pages(device):
+    """Compare 511 through 514 complete groups with a packed CPU oracle."""
+    if device == "cuda":
+        from rl_engine.kernels.ops.cuda.indexer.qsa_indexer import (
+            qsa_compress_keys_mean4_cuda as compress,
+        )
+        from rl_engine.kernels.ops.cuda.indexer.qsa_indexer import (
+            qsa_indexer_score_packed_cuda as packed,
+        )
+        from rl_engine.kernels.ops.cuda.indexer.qsa_indexer import (
+            qsa_indexer_score_paged_cuda as paged,
+        )
+    else:
+        packed, paged, compress = (
+            ref.qsa_indexer_score_packed,
+            ref.qsa_indexer_score_paged,
+            ref.qsa_compress_keys_mean4,
+        )
+    rng = torch.Generator().manual_seed(92330)
+    pos = torch.cat([torch.arange(n - 13, n) for n in (2055, 19, 2059)])
+    q = torch.randn(39, 4, 128, generator=rng).bfloat16()
+    raw = torch.randn(4133, 1, 128, generator=rng).bfloat16()
+    cu = torch.tensor([0, 2055, 2055, 2074, 4133], dtype=torch.int32)
+    qcu = torch.tensor([0, 13, 13, 26, 39], dtype=torch.int32)
+    vis = ref.qsa_visible_blocks(pos)
+    k, kcu, first = ref.qsa_compress_keys_mean4(raw, cu)
+    target = ref.qsa_indexer_score_packed(q, k, qcu, kcu, vis, logits_width=514)
+    ids = qsa_select_blocks(target, pos, contract=QSA, impl="golden")
+    keys, offsets, starts = compress(raw.to(device), cu.to(device))
+    assert torch.equal(keys.cpu().view(torch.int16), k.view(torch.int16))
+    assert torch.equal(offsets.cpu(), kcu) and torch.equal(starts.cpu(), first)
+    q, qcu, vis, pos = [v.to(device) for v in (q, qcu, vis, pos)]
+    a = packed(q, keys, qcu, offsets, vis, logits_width=514)
+    counts = offsets.diff()
+    table = torch.randperm(132, generator=rng, dtype=torch.int32).view(4, 33).to(device)
+    pool = keys.new_full((132, 16, 1, 128), float("nan"))
+    for r, n in enumerate(counts.tolist()):
+        i = torch.arange(n, device=device)
+        pool[table[r, i // 16], i % 16] = keys[int(kcu[r]) : int(kcu[r + 1])]
+    order = torch.randperm(39, generator=rng).to(device)
+    seq = torch.arange(4, dtype=torch.int32, device=device).repeat_interleave(qcu.diff())
+    shuffled = paged(q[order], pool, table, counts, seq[order], vis[order], logits_width=514)
+    b = shuffled[order.argsort()]
+    for scores in (a, b):
+        ref.assert_fp32_bits_equal(scores.cpu(), target)
+        got = qsa_select_blocks(
+            scores, pos, contract=QSA, impl="cuda" if device == "cuda" else "golden"
+        )
+        assert torch.equal(got.cpu(), ids)
+    assert int((vis > 512).sum()) == 12
