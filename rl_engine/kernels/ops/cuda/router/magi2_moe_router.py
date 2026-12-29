@@ -13,6 +13,7 @@ import importlib
 
 import torch
 from torch import Tensor
+from torch.autograd.function import once_differentiable
 from torch.version import hip as torch_hip
 
 from rl_engine.kernels.ops.pytorch.router.magi2_moe_router import (
@@ -96,6 +97,7 @@ class _Magi2RouteTopkCudaFunction(torch.autograd.Function):
         return weights, ids
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad_weights, grad_ids):
         if grad_weights is None or not ctx.needs_input_grad[0]:
             return (None, None, None, None, None)

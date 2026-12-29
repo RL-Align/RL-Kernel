@@ -231,7 +231,9 @@ def test_triton_backward_rejects_invalid_ids() -> None:
     got = route_backward_logits_triton(logits, ids, d_weights, validate_ids=False)
     assert _same_bits(got, expected)
     with pytest.raises(TypeError):
-        route_backward_logits_triton(logits, ids, d_weights, validate_ids=1)  # type: ignore[arg-type]
+        route_backward_logits_triton(
+            logits, ids, d_weights, validate_ids=1  # type: ignore[arg-type]
+        )
     wide = ids.to(torch.int64).clone()
     wide[0, 0, 0] = 2**31
     with pytest.raises(ValueError, match="ids must be in"):
