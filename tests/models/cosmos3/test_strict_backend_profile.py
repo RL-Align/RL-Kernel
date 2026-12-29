@@ -43,7 +43,9 @@ CALLS = [
 def settings(request):
     platform, architecture = request.param
     kernels = {operator: f"{platform}.{operator}" for operator in EDGE_OPERATORS}
-    return StrictProfile(f"edge-t2i-{platform}", kernels, architecture, topology="one-gpu")
+    return StrictProfile(
+        f"edge-t2i-{platform}", kernels, architecture, topology="one-gpu", text_cache=(False, True)
+    )
 
 
 def make_readbacks(profile, text_cache=True):

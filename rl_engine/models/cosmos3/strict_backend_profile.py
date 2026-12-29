@@ -71,8 +71,8 @@ class StrictProfile:
     kernels: Mapping[str, str]
     architecture: str
     topology: str
+    text_cache: tuple[bool, ...]
     compiled: bool = False
-    text_cache: tuple[bool, ...] = (False, True)
 
 
 def check_run(
