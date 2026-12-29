@@ -38,7 +38,7 @@ def _ready() -> bool:
     return all(hasattr(ext, n) for n in need) and deepgemm_available()
 
 
-pytestmark = pytest.mark.skipif(
+_requires_sm90 = pytest.mark.skipif(
     not _ready(), reason="SM90, DeepGEMM, and a KERNEL_ALIGN_MOE_SM90=1 build"
 )
 
@@ -84,6 +84,7 @@ def _same_bf16(a: torch.Tensor, b: torch.Tensor) -> bool:
     return torch.equal(a.contiguous().view(torch.int16), b.contiguous().view(torch.int16))
 
 
+@_requires_sm90
 @pytest.mark.parametrize("persist_w8", [False, True])
 @pytest.mark.parametrize("mode", ["token_gather", "row_aligned", "no_z_add"])
 @pytest.mark.parametrize("t", [1, 17, 64, 129])
@@ -138,6 +139,7 @@ def test_fc1_lora_epilogue_bitexact(persist_w8: bool, mode: str, t: int):
         assert torch.equal(hq_new.scales, hq_base.scales)
 
 
+@_requires_sm90
 @pytest.mark.parametrize("persist_w8", [False, True])
 def test_fc1_lora_epilogue_padded_and_empty(persist_w8: bool):
     from rl_engine.kernels.ops.cuda.moe import mxfp8_act_quant_fwd_cuda
@@ -181,6 +183,7 @@ def test_fc1_lora_epilogue_padded_and_empty(persist_w8: bool):
     assert _same_bf16(h_new[:valid], h_ref[:valid])
 
 
+@_requires_sm90
 @pytest.mark.parametrize(
     "fc1,fc2,zero_b",
     [(True, True, False), (True, False, False), (False, True, False), (True, True, True)],
@@ -204,3 +207,27 @@ def test_moe_forward_bitexact_and_batch_invariant(
     for idx in (0, 17, 36):
         y_single = moe.forward(x[idx : idx + 1], res[idx : idx + 1])
         assert _same_bf16(y_new[idx : idx + 1], y_single)
+
+
+def test_stale_extension_skips_fused_fc1_lora_epilogue(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
+    from rl_engine.models.deepseek_v4.moe import Dsv4MoE
+    from rl_engine.moe.backends.sm90_fused_mlp import Sm90FusedMoeMlp
+
+    monkeypatch.setenv("RL_KERNEL_DSV4_MOE_FC1_LORA_EPILOGUE", "1")
+
+    stale = object.__new__(Sm90FusedMoeMlp)
+    stale._ext = SimpleNamespace()
+    fresh = object.__new__(Sm90FusedMoeMlp)
+    fresh._ext = SimpleNamespace(sm90_moe_fc1_swiglu_quant_lora_forward=object())
+
+    moe_stale = object.__new__(Dsv4MoE)
+    moe_stale._routed = stale
+    moe_fresh = object.__new__(Dsv4MoE)
+    moe_fresh._routed = fresh
+
+    assert not stale.has_fused_fc1_lora()
+    assert not moe_stale._use_fused_fc1_lora()
+    assert fresh.has_fused_fc1_lora()
+    assert moe_fresh._use_fused_fc1_lora()

@@ -393,6 +393,14 @@ class Dsv4MoE:
             self.lora.shared_fc1 is not None or self.lora.shared_fc2 is not None
         )
 
+    def _use_fused_fc1_lora(self) -> bool:
+        if not _fc1_lora_epilogue_enabled():
+            return False
+        checker = getattr(self._routed, "has_fused_fc1_lora", None)
+        if checker is not None:
+            return bool(checker())
+        return hasattr(self._routed, "fc1_swiglu_quant_lora")
+
     def _routed_lora_rows(self, rows: _Rows, hidden: int, z_add, z_token):
         """Expert compute on this rank's rows with the routed adapters:
         fc1_z (+ ``z_add[z_token]``) -> clamp-SwiGLU * p_s -> MXFP8 -> fc3 (+ fc2 delta).
@@ -409,7 +417,7 @@ class Dsv4MoE:
                 torch.empty(0, f, dtype=torch.bfloat16, device=dev),
             )
         batch, x_q = self._expert_batch(rows, hidden)
-        if _fc1_lora_epilogue_enabled() and hasattr(self._routed, "fc1_swiglu_quant_lora"):
+        if self._use_fused_fc1_lora():
             h_q, h = self._routed.fc1_swiglu_quant_lora(batch, x_q, z_add, z_token)
         else:
             z = self._routed.fc1_z(batch, x_q)
@@ -445,7 +453,7 @@ class Dsv4MoE:
             z_add = lora_up(state["u1_local"], lo.fc1)
             token = (
                 None
-                if _fc1_lora_epilogue_enabled()
+                if self._use_fused_fc1_lora()
                 else torch.arange(z_add.shape[0], device=z_add.device)
             )
         y_local, h = self._routed_lora_rows(local, hidden, z_add, token)

@@ -184,6 +184,10 @@ class Sm90FusedMoeMlp:
             codes=codes, scales=scales, elem_format="e4m3", shape=(batch.rows, batch.ffn)
         )
 
+    def has_fused_fc1_lora(self) -> bool:
+        """Whether the loaded ``rl_engine._C`` exports the fused FC1 LoRA epilogue kernel."""
+        return hasattr(self._ext, "sm90_moe_fc1_swiglu_quant_lora_forward")
+
     def fc1_swiglu_quant_lora(
         self,
         batch: ExpertBatch,
