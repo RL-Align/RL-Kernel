@@ -70,5 +70,4 @@ class SplitHalfOp:
             if table.shape != (x.shape[0], x.shape[2] / 2):
                 shapes = f"{tuple(table.shape)} does not fit {tuple(x.shape)}"
                 raise ValueError(f"SplitHalfOp: table {shapes}")
-        cos, sin = (table.to(x.dtype).contiguous() for table in (cos, sin))
-        return _SplitHalf.apply(x, cos, sin)
+        return _SplitHalf.apply(x, *(table.to(x).contiguous() for table in (cos, sin)))
