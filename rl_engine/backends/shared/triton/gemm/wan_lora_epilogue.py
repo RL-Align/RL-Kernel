@@ -65,12 +65,23 @@ def fused_add_scale_gelu(
     out_dtype: torch.dtype,
     apply_gelu: bool = False,
     emit_pre: bool = False,
+    inplace_base: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Compute ``round(gelu?(base_fp32 + scale * delta_fp32))`` in one pass."""
+    """Compute ``round(gelu?(base_fp32 + scale * delta_fp32))`` in one pass.
+
+    When ``inplace_base=True`` and ``emit_pre=True``, ``pre`` reuses
+    ``base_fp32`` in place (avoiding a second ``(M, N)`` FP32 allocation).
+    """
     base_c = base_fp32.contiguous()
     delta_c = delta_fp32.contiguous()
     out = torch.empty(base_c.shape, device=base_c.device, dtype=out_dtype)
-    pre = torch.empty(base_c.shape, device=base_c.device, dtype=torch.float32) if emit_pre else None
+    if emit_pre:
+        if inplace_base and base_c.dtype == torch.float32:
+            pre = base_c
+        else:
+            pre = torch.empty(base_c.shape, device=base_c.device, dtype=torch.float32)
+    else:
+        pre = None
     numel = base_c.numel()
     if numel == 0:
         return out, pre

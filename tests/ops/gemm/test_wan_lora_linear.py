@@ -13,6 +13,12 @@ import torch.nn.functional as F
 
 from rl_engine.backends.cuda.gemm import wan_lora_linear as wll
 from rl_engine.backends.cuda.gemm import wan_token_linear as wtl
+from rl_engine.backends.shared.triton.gemm import wan_ffn_up_gelu as wffn_triton
+from rl_engine.backends.shared.triton.gemm import wan_token_linear as wtl_triton
+from rl_engine.ops.autograd.backward_runtime import (
+    reset_backward_runtime,
+    snapshot_backward_runtime,
+)
 from rl_engine.reference.gemm.wan_lora_linear import (
     validate_wan_lora_linear,
     wan_lora_ffn_up_gelu_reference_fp32,
@@ -22,6 +28,17 @@ from rl_engine.reference.gemm.wan_lora_linear import (
 WS1_RED_BF16 = dict(atol=5.0e-2, rtol=2.0e-2)
 WS1_RED_FP32 = dict(atol=1.0e-4, rtol=1.0e-4)
 NON_POW2_SCALE = 3.0 / 7.0
+
+# Exact 2-way (pairwise) covering array for
+# (shape[2], lora_dtype[2], bias_dtype[3], gemm[2]) — reduces 24 cases to 6.
+PAIRWISE_LINEAR_CASES = [
+    ((128, 1536, 1536), torch.bfloat16, None, "fast"),
+    ((128, 1536, 1536), torch.float32, torch.bfloat16, "ieee"),
+    ((128, 1536, 1536), torch.bfloat16, torch.float32, "ieee"),
+    ((64, 3072, 3072), torch.float32, None, "ieee"),
+    ((64, 3072, 3072), torch.bfloat16, torch.bfloat16, "fast"),
+    ((64, 3072, 3072), torch.float32, torch.float32, "fast"),
+]
 
 
 def _bits(t: torch.Tensor) -> torch.Tensor:
@@ -35,6 +52,12 @@ def _rms(t: torch.Tensor) -> float:
 def _require_cuda() -> None:
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
+
+
+def _require_cuda_quack() -> None:
+    _require_cuda()
+    if wtl.backend() != "quack":
+        pytest.skip("needs quack backend")
 
 
 def _contract_linear_ref_fp32(
@@ -111,18 +134,29 @@ class TestValidation:
             validate_wan_lora_linear(x, w, a, b, float("nan"))
         with pytest.raises(ValueError, match="ranks"):
             validate_wan_lora_linear(x, w, a, torch.zeros(32, 4, dtype=torch.float32), 0.5)
+        with pytest.raises(ValueError, match="ranks"):
+            validate_wan_lora_linear(
+                x,
+                w,
+                torch.zeros(0, 16, dtype=torch.float32),
+                torch.zeros(32, 0, dtype=torch.float32),
+                0.5,
+            )
         with pytest.raises(TypeError, match="bfloat16"):
             validate_wan_lora_linear(x.float(), w, a, b, 0.5)
+        with pytest.raises(ValueError, match="unknown LoRA gemm mode"):
+            wll.wan_lora_linear(x, w, a, b, 0.5, gemm="bogus")
 
 
-@pytest.mark.parametrize(("m", "k", "n"), [(128, 1536, 1536), (64, 3072, 3072)])
-@pytest.mark.parametrize("lora_dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("bias_dtype", [None, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("gemm", ["fast", "ieee"])
+@pytest.mark.parametrize(("shape", "lora_dtype", "bias_dtype", "gemm"), PAIRWISE_LINEAR_CASES)
 def test_lora_linear_accuracy_and_frozen_base_grads(
-    m: int, k: int, n: int, lora_dtype: torch.dtype, bias_dtype: torch.dtype | None, gemm: str
+    shape: tuple[int, int, int],
+    lora_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+    gemm: str,
 ) -> None:
     _require_cuda()
+    m, k, n = shape
     x0, w0, a0, b0, bias0, dy = _make_lora_inputs(
         m, k, n, 16, lora_dtype=lora_dtype, bias_dtype=bias_dtype, seed=m + k + n
     )
@@ -438,6 +472,402 @@ def test_lora_bias_grad_matches_fp64_and_qkv_split_bitwise(gemm: str) -> None:
     y_ref.backward(dy_f.double())
     bf_s = _rms(bias_ref.grad.float())
     tol = WS1_RED_BF16 if gemm == "fast" else WS1_RED_FP32
-    torch.testing.assert_close(
-        bias_fg.grad.float() / bf_s, bias_ref.grad.float() / bf_s, **tol
+    torch.testing.assert_close(bias_fg.grad.float() / bf_s, bias_ref.grad.float() / bf_s, **tol)
+
+
+class TestBackwardProvenance:
+    def test_fast_mixed_shape_records_each_dispatch(self) -> None:
+        _require_cuda_quack()
+        m, k, n, r = 128, 1536, 8960, 64
+        x0, w0, a0, b0, bias0, dy = _make_lora_inputs(
+            m, k, n, r, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=555
+        )
+        # No bias grad: 6 GEMM dispatches (dz, d_b, d_a, lora_dx, fused gemm_add d_x, d_w).
+        reset_backward_runtime()
+        x = x0.clone().requires_grad_(True)
+        w = w0.clone().requires_grad_(True)
+        a = a0.clone().requires_grad_(True)
+        b = b0.clone().requires_grad_(True)
+        wll.wan_lora_linear(x, w, a, b, NON_POW2_SCALE, bias0, gemm="fast").backward(dy)
+        rec = snapshot_backward_runtime()["wan_lora_linear"]
+        assert rec["family"] == "cuda"
+        expected_q = wtl.QUACK_KERNEL_ID
+        expected_qadd = (
+            wll.QUACK_GEMM_ADD_KERNEL_ID if wll._quack_gemm_add() is not None else expected_q
+        )
+        assert rec["kernel_ids"] == [
+            expected_q,
+            expected_q,
+            expected_q,
+            expected_q,
+            expected_qadd,
+            expected_q,
+        ]
+
+        # With bias grad: adds triton_dbias -> family becomes "triton".
+        reset_backward_runtime()
+        x = x0.clone().requires_grad_(True)
+        w = w0.clone().requires_grad_(True)
+        a = a0.clone().requires_grad_(True)
+        b = b0.clone().requires_grad_(True)
+        bi = bias0.clone().requires_grad_(True)
+        wll.wan_lora_linear(x, w, a, b, NON_POW2_SCALE, bi, gemm="fast").backward(dy)
+        rec_b = snapshot_backward_runtime()["wan_lora_linear"]
+        assert rec_b["family"] == "triton"
+        assert rec_b["kernel_ids"] == rec["kernel_ids"] + [wtl_triton.TRITON_DBIAS_KERNEL_ID]
+
+    def test_ffn_up_fast_records_gelu_and_all_gemms(self) -> None:
+        _require_cuda_quack()
+        x0, w0, a0, b0, bias0, dy = _make_lora_inputs(
+            128, 1536, 8960, 64, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=556
+        )
+        reset_backward_runtime()
+        wll.wan_lora_ffn_up_gelu(
+            x0.clone().requires_grad_(True),
+            w0.clone().requires_grad_(True),
+            a0.clone().requires_grad_(True),
+            b0.clone().requires_grad_(True),
+            NON_POW2_SCALE,
+            bias0.clone().requires_grad_(True),
+            gemm="fast",
+        ).backward(dy)
+        rec = snapshot_backward_runtime()["wan_lora_ffn_up_gelu"]
+        assert rec["family"] == "triton"
+        expected_q = wtl.QUACK_KERNEL_ID
+        expected_qadd = (
+            wll.QUACK_GEMM_ADD_KERNEL_ID if wll._quack_gemm_add() is not None else expected_q
+        )
+        assert rec["kernel_ids"] == [
+            wffn_triton.KERNEL_ID,
+            expected_q,
+            expected_q,
+            expected_q,
+            expected_q,
+            expected_qadd,
+            expected_q,
+            wtl_triton.TRITON_DBIAS_KERNEL_ID,
+        ]
+
+    def test_ieee_mode_records_triton_ieee_gemms(self) -> None:
+        _require_cuda()
+        x0, w0, a0, b0, bias0, dy = _make_lora_inputs(
+            64, 1536, 256, 16, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=557
+        )
+        # BF16 output/dy with gemm="ieee": 4 LoRA GEMMs use TRITON_IEEE_KERNEL_ID,
+        # 2 base GEMMs use Row 07 BF16 path (quack when TMA-aligned), plus dbias.
+        reset_backward_runtime()
+        wll.wan_lora_linear(
+            x0.clone().requires_grad_(True),
+            w0.clone().requires_grad_(True),
+            a0.clone().requires_grad_(True),
+            b0.clone().requires_grad_(True),
+            NON_POW2_SCALE,
+            bias0.clone().requires_grad_(True),
+            gemm="ieee",
+        ).backward(dy)
+        rec = snapshot_backward_runtime()["wan_lora_linear"]
+        assert rec["family"] == "triton"
+        assert rec["kernel_ids"][:4] == [wtl_triton.TRITON_IEEE_KERNEL_ID] * 4
+        assert rec["kernel_ids"][-1] == wtl_triton.TRITON_DBIAS_KERNEL_ID
+        assert len(rec["kernel_ids"]) == 7
+
+        # FP32 output/dy with gemm="ieee": ALL 6 GEMMs use TRITON_IEEE_KERNEL_ID.
+        reset_backward_runtime()
+        wll.wan_lora_linear(
+            x0.clone().requires_grad_(True),
+            w0.clone().requires_grad_(True),
+            a0.clone().requires_grad_(True),
+            b0.clone().requires_grad_(True),
+            NON_POW2_SCALE,
+            bias0.clone().requires_grad_(True),
+            out_dtype=torch.float32,
+            gemm="ieee",
+        ).backward(dy.float())
+        rec_f32 = snapshot_backward_runtime()["wan_lora_linear"]
+        assert rec_f32["family"] == "triton"
+        assert rec_f32["kernel_ids"] == [wtl_triton.TRITON_IEEE_KERNEL_ID] * 6 + [
+            wtl_triton.TRITON_DBIAS_KERNEL_ID
+        ]
+
+        # FFN-up IEEE: gelu_tanh_backward + ALL 6 GEMMs IEEE + dbias.
+        reset_backward_runtime()
+        wll.wan_lora_ffn_up_gelu(
+            x0.clone().requires_grad_(True),
+            w0.clone().requires_grad_(True),
+            a0.clone().requires_grad_(True),
+            b0.clone().requires_grad_(True),
+            NON_POW2_SCALE,
+            bias0.clone().requires_grad_(True),
+            gemm="ieee",
+        ).backward(dy)
+        rec_f = snapshot_backward_runtime()["wan_lora_ffn_up_gelu"]
+        assert rec_f["family"] == "triton"
+        assert rec_f["kernel_ids"] == [wffn_triton.KERNEL_ID] + [
+            wtl_triton.TRITON_IEEE_KERNEL_ID
+        ] * 6 + [wtl_triton.TRITON_DBIAS_KERNEL_ID]
+
+        # QKV IEEE with FP32 dy: 3 * 4 LoRA + 3 base d_x + 1 d_w + 1 dbias = 16 IEEE + 1 dbias.
+        h = 128
+        xq, wq, aq, bq, bq_bias, dyq = _make_lora_inputs(
+            32, 256, 3 * h, 16, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=558
+        )
+        as_q = tuple(aq.clone().requires_grad_(True) for _ in range(3))
+        bs_q = tuple(bq[:h].clone().requires_grad_(True) for _ in range(3))
+        reset_backward_runtime()
+        wll.wan_lora_qkv_linear(
+            xq.clone().requires_grad_(True),
+            wq.clone().requires_grad_(True),
+            as_q,
+            bs_q,
+            NON_POW2_SCALE,
+            bq_bias.clone().requires_grad_(True),
+            splits=(h, h, h),
+            out_dtype=torch.float32,
+            gemm="ieee",
+        ).backward(dyq.float())
+        rec_q = snapshot_backward_runtime()["wan_lora_qkv_linear"]
+        assert rec_q["family"] == "triton"
+        assert rec_q["kernel_ids"] == [wtl_triton.TRITON_IEEE_KERNEL_ID] * 16 + [
+            wtl_triton.TRITON_DBIAS_KERNEL_ID
+        ]
+
+    def test_layout_fallback_records_mixed_triton_and_quack(self, monkeypatch) -> None:
+        _require_cuda_quack()
+        # rank=4 makes LoRA B/z/dz stride % 8 != 0 (Triton fallback) while W/X/d_pre stay TMA.
+        x0, w0, a0, b0, _, dy = _make_lora_inputs(
+            128, 1536, 8960, 4, lora_dtype=torch.float32, bias_dtype=None, seed=559
+        )
+        reset_backward_runtime()
+        wll.wan_lora_linear(
+            x0.clone().requires_grad_(True),
+            w0.clone().requires_grad_(True),
+            a0.clone().requires_grad_(True),
+            b0.clone().requires_grad_(True),
+            NON_POW2_SCALE,
+            None,
+            gemm="fast",
+        ).backward(dy)
+        rec = snapshot_backward_runtime()["wan_lora_linear"]
+        expected_q = wtl.QUACK_KERNEL_ID
+        expected_qadd = (
+            wll.QUACK_GEMM_ADD_KERNEL_ID if wll._quack_gemm_add() is not None else expected_q
+        )
+        assert rec["family"] == "triton"
+        assert rec["kernel_ids"] == [
+            wtl_triton.TRITON_GEMM_KERNEL_ID,
+            wtl_triton.TRITON_GEMM_KERNEL_ID,
+            wtl_triton.TRITON_GEMM_KERNEL_ID,
+            wtl_triton.TRITON_GEMM_KERNEL_ID,
+            expected_qadd,
+            expected_q,
+        ]
+
+        # Forced Triton backend fallback records all TRITON_GEMM_KERNEL_ID.
+        wtl._resolve.cache_clear()
+        monkeypatch.setenv(wtl.ENV, "triton")
+        try:
+            reset_backward_runtime()
+            wll.wan_lora_linear(
+                x0.clone().requires_grad_(True),
+                w0.clone().requires_grad_(True),
+                a0.clone().requires_grad_(True),
+                b0.clone().requires_grad_(True),
+                NON_POW2_SCALE,
+                None,
+                gemm="fast",
+            ).backward(dy)
+            rec_t = snapshot_backward_runtime()["wan_lora_linear"]
+            assert rec_t["family"] == "triton"
+            assert rec_t["kernel_ids"] == [wtl_triton.TRITON_GEMM_KERNEL_ID] * 6
+        finally:
+            wtl._resolve.cache_clear()
+
+
+@pytest.mark.parametrize("shape", [(0, 1536), (0, 4, 1536), (2, 0, 1536)])
+@pytest.mark.parametrize("gemm", ["fast", "ieee"])
+def test_empty_shapes_fwd_and_bwd(shape: tuple[int, ...], gemm: str) -> None:
+    _require_cuda()
+    k = shape[-1]
+    n, r = 256, 16
+    w = torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
+    a = torch.randn((r, k), device="cuda", dtype=torch.float32)
+    b = torch.randn((n, r), device="cuda", dtype=torch.float32)
+    bias = torch.randn((n,), device="cuda", dtype=torch.float32)
+    expected_y_shape = (*shape[:-1], n)
+
+    for fn in (wll.wan_lora_linear, wll.wan_lora_ffn_up_gelu):
+        x = torch.empty(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        wi = w.clone().requires_grad_(True)
+        ai = a.clone().requires_grad_(True)
+        bi = b.clone().requires_grad_(True)
+        biasi = bias.clone().requires_grad_(True)
+        reset_backward_runtime()
+        y = fn(x, wi, ai, bi, NON_POW2_SCALE, biasi, gemm=gemm)
+        assert y.shape == expected_y_shape and y.dtype == torch.bfloat16
+        y.backward(torch.empty_like(y))
+        assert x.grad.shape == shape and x.grad.dtype == torch.bfloat16
+        assert torch.equal(wi.grad, torch.zeros_like(wi))
+        assert torch.equal(ai.grad, torch.zeros_like(ai))
+        assert torch.equal(bi.grad, torch.zeros_like(bi))
+        assert torch.equal(biasi.grad, torch.zeros_like(biasi))
+
+    # Empty QKV
+    h = 128
+    xq = torch.empty(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w_qkv = torch.randn((3 * h, k), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    b_qkv = torch.randn((3 * h,), device="cuda", dtype=torch.float32, requires_grad=True)
+    as_q = tuple(
+        torch.randn((r, k), device="cuda", dtype=torch.float32, requires_grad=True)
+        for _ in range(3)
     )
+    bs_q = tuple(
+        torch.randn((h, r), device="cuda", dtype=torch.float32, requires_grad=True)
+        for _ in range(3)
+    )
+    yq = wll.wan_lora_qkv_linear(
+        xq, w_qkv, as_q, bs_q, NON_POW2_SCALE, b_qkv, splits=(h, h, h), gemm=gemm
+    )
+    assert yq.shape == (*shape[:-1], 3 * h) and yq.dtype == torch.bfloat16
+    yq.backward(torch.empty_like(yq))
+    assert xq.grad.shape == shape
+    assert torch.equal(w_qkv.grad, torch.zeros_like(w_qkv))
+    assert torch.equal(b_qkv.grad, torch.zeros_like(b_qkv))
+    for ai, bi in zip(as_q, bs_q, strict=True):
+        assert torch.equal(ai.grad, torch.zeros_like(ai))
+        assert torch.equal(bi.grad, torch.zeros_like(bi))
+
+
+@pytest.mark.parametrize("gemm", ["fast", "ieee"])
+def test_non_contiguous_inputs_match_contiguous_bitwise(gemm: str) -> None:
+    _require_cuda()
+    m, k, n, r = 64, 256, 512, 16
+    x0, w0, a0, b0, bias0, dy0 = _make_lora_inputs(
+        m, k, n, r, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=808
+    )
+
+    def _strided_clone(t: torch.Tensor) -> torch.Tensor:
+        if t.ndim == 1:
+            buf = torch.empty((t.shape[0] * 2,), device=t.device, dtype=t.dtype)
+            view = buf[::2]
+        elif t.ndim == 2:
+            buf = torch.empty((t.shape[0], t.shape[1] * 2), device=t.device, dtype=t.dtype)
+            view = buf[:, ::2]
+        else:
+            raise AssertionError(t.shape)
+        view.copy_(t)
+        assert not view.is_contiguous()
+        return view
+
+    for fn in (wll.wan_lora_linear, wll.wan_lora_ffn_up_gelu):
+        xc = x0.clone().requires_grad_(True)
+        wc = w0.clone().requires_grad_(True)
+        ac = a0.clone().requires_grad_(True)
+        bc = b0.clone().requires_grad_(True)
+        bic = bias0.clone().requires_grad_(True)
+        yc = fn(xc, wc, ac, bc, NON_POW2_SCALE, bic, gemm=gemm)
+        yc.backward(dy0)
+
+        xnc = _strided_clone(x0).requires_grad_(True)
+        wnc = _strided_clone(w0).requires_grad_(True)
+        anc = _strided_clone(a0).requires_grad_(True)
+        bnc = _strided_clone(b0).requires_grad_(True)
+        binc = _strided_clone(bias0).requires_grad_(True)
+        dync = _strided_clone(dy0)
+        ync = fn(xnc, wnc, anc, bnc, NON_POW2_SCALE, binc, gemm=gemm)
+        ync.backward(dync)
+
+        assert torch.equal(_bits(ync.detach()), _bits(yc.detach()))
+        assert torch.equal(_bits(xnc.grad), _bits(xc.grad))
+        assert torch.equal(_bits(wnc.grad), _bits(wc.grad))
+        assert torch.equal(_bits(anc.grad), _bits(ac.grad))
+        assert torch.equal(_bits(bnc.grad), _bits(bc.grad))
+        assert torch.equal(_bits(binc.grad), _bits(bic.grad))
+
+
+def test_bf16_intermediate_rounding_contract_fwd_and_bwd() -> None:
+    """Explicit regression protecting both fast-mode BF16 intermediate rounding points.
+
+    Verifies:
+    1. Forward ``z = round_bf16(x @ A_bf16^T)`` matches the rounded-z reference tightly
+       and differs in a nonzero number of BF16 outputs when rounding is removed or z is
+       perturbed by 0.4%.
+    2. Backward ``dz = round_bf16(scale * (d_pre @ B_bf16))`` matches the rounded-dz
+       reference tightly for ``d_a`` and ``lora_dx`` while unrounded ``dz`` diverges.
+    3. ``gemm="ieee"`` skips both BF16 intermediate rounds and matches unrounded FP32.
+    """
+    _require_cuda()
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        m, k, n, r = 128, 512, 512, 32
+        x0, _, a0, b0, _, dy = _make_lora_inputs(
+            m, k, n, r, lora_dtype=torch.float32, bias_dtype=None, seed=909
+        )
+        # Zero base weight isolates the LoRA branch so rounding points are unambiguous.
+        w_zero = torch.zeros((n, k), device="cuda", dtype=torch.bfloat16)
+        xf = x0.float()
+        af = a0.to(torch.bfloat16).float()
+        bf = b0.to(torch.bfloat16).float()
+        dyf = dy.float()
+
+        # 1. Forward z rounding point
+        z_exact_f32 = F.linear(xf, af)
+        z_round_f32 = z_exact_f32.to(torch.bfloat16).float()
+        y_fast_ref_f32 = NON_POW2_SCALE * F.linear(z_round_f32, bf)
+        y_unrounded_ref_f32 = NON_POW2_SCALE * F.linear(z_exact_f32, bf)
+        y_perturbed_ref_f32 = NON_POW2_SCALE * F.linear(z_round_f32 * 1.004, bf)
+
+        y_fast_f32 = wll.wan_lora_linear(
+            x0, w_zero, a0, b0, NON_POW2_SCALE, None, out_dtype=torch.float32, gemm="fast"
+        )
+        y_fast_bf16 = wll.wan_lora_linear(x0, w_zero, a0, b0, NON_POW2_SCALE, None, gemm="fast")
+        y_ieee_f32 = wll.wan_lora_linear(
+            x0, w_zero, a0, b0, NON_POW2_SCALE, None, out_dtype=torch.float32, gemm="ieee"
+        )
+
+        torch.testing.assert_close(y_fast_f32, y_fast_ref_f32, **WS1_RED_FP32)
+        torch.testing.assert_close(y_ieee_f32, y_unrounded_ref_f32, **WS1_RED_FP32)
+        assert not torch.allclose(y_fast_f32, y_unrounded_ref_f32, **WS1_RED_FP32)
+        assert not torch.allclose(y_fast_f32, y_perturbed_ref_f32, **WS1_RED_FP32)
+        # Count differing BF16 outputs directly (addresses fusheng-ji's non-blocking gap).
+        diff_vs_contract = int(
+            (_bits(y_fast_bf16) != _bits(y_fast_ref_f32.to(torch.bfloat16))).sum()
+        )
+        diff_vs_unrounded = int(
+            (_bits(y_fast_bf16) != _bits(y_unrounded_ref_f32.to(torch.bfloat16))).sum()
+        )
+        diff_vs_perturbed = int(
+            (_bits(y_fast_bf16) != _bits(y_perturbed_ref_f32.to(torch.bfloat16))).sum()
+        )
+        assert diff_vs_unrounded > diff_vs_contract
+        assert diff_vs_perturbed > diff_vs_contract
+
+        # 2. Backward dz rounding point
+        dz_exact_f32 = NON_POW2_SCALE * (dyf @ bf)
+        dz_round_f32 = dz_exact_f32.to(torch.bfloat16).float()
+        da_round_ref = dz_round_f32.t() @ xf
+        da_unrounded_ref = dz_exact_f32.t() @ xf
+        dx_round_ref = dz_round_f32 @ af
+        dx_unrounded_ref = dz_exact_f32 @ af
+
+        x_f = x0.clone().requires_grad_(True)
+        a_f = a0.clone().requires_grad_(True)
+        b_f = b0.clone().requires_grad_(True)
+        wll.wan_lora_linear(x_f, w_zero, a_f, b_f, NON_POW2_SCALE, None, gemm="fast").backward(dy)
+
+        x_i = x0.clone().requires_grad_(True)
+        a_i = a0.clone().requires_grad_(True)
+        b_i = b0.clone().requires_grad_(True)
+        wll.wan_lora_linear(x_i, w_zero, a_i, b_i, NON_POW2_SCALE, None, gemm="ieee").backward(dy)
+
+        da_s = _rms(da_round_ref)
+        dx_s = _rms(dx_round_ref)
+        torch.testing.assert_close(a_f.grad / da_s, da_round_ref / da_s, **WS1_RED_FP32)
+        torch.testing.assert_close(a_i.grad / da_s, da_unrounded_ref / da_s, **WS1_RED_FP32)
+        assert not torch.allclose(a_f.grad / da_s, da_unrounded_ref / da_s, **WS1_RED_FP32)
+        assert int((_bits(x_f.grad) != _bits(dx_unrounded_ref.to(torch.bfloat16))).sum()) > int(
+            (_bits(x_f.grad) != _bits(dx_round_ref.to(torch.bfloat16))).sum()
+        )
+        torch.testing.assert_close(x_f.grad.float() / dx_s, dx_round_ref / dx_s, **WS1_RED_BF16)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
