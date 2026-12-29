@@ -38,6 +38,18 @@ std::vector<torch::Tensor> fused_linear_logp_sm90_global_target_forward(
     int64_t vocab_start_index,
     torch::optional<torch::Tensor> temperature,
     int64_t real_vocab_size);
+std::vector<torch::Tensor> fused_linear_logp_sm90_split_partials(
+    torch::Tensor hidden,
+    torch::Tensor weight,
+    torch::Tensor target,
+    int64_t vocab_start_index,
+    int64_t n_split,
+    torch::optional<torch::Tensor> temperature,
+    int64_t real_vocab_size,
+    bool return_logits);
+std::vector<torch::Tensor> fused_linear_logp_sm90_combine(torch::Tensor part_max,
+                                                          torch::Tensor part_sum,
+                                                          torch::Tensor part_zt);
 std::vector<torch::Tensor> fused_linear_logp_sm90_backward(torch::Tensor grad_logp,
                                                            torch::Tensor hidden,
                                                            torch::Tensor weight,
@@ -408,6 +420,16 @@ std::vector<torch::Tensor> k31_ep_token_ownership_map(
     torch::Tensor topk_ids,
     int64_t num_experts,
     int64_t ep_world);
+#endif
+
+#if defined(KERNEL_ALIGN_WITH_CUDA)
+// Kimi-K3.1 RMSNorm k31-rmsnorm-v1 and embedding dW fold (csrc/cuda/norm/k31_rmsnorm.cu)
+std::vector<torch::Tensor> k31_rmsnorm_forward_cuda(torch::Tensor x, torch::Tensor weight,
+                                                    double eps, bool round_then_weight);
+torch::Tensor k31_rmsnorm_backward_dx_cuda(torch::Tensor dy, torch::Tensor x, torch::Tensor weight,
+                                           torch::Tensor rstd, bool round_then_weight);
+void k31_embedding_dw_fold_cuda(torch::Tensor grad, torch::Tensor order, torch::Tensor starts,
+                                torch::Tensor counts, torch::Tensor ids, torch::Tensor out);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -824,7 +846,8 @@ torch::Tensor dsa_indexer_scores_cuda(const torch::Tensor& q, const torch::Tenso
                                      const std::optional<torch::Tensor>& scales,
                                      const torch::Tensor& starts, const torch::Tensor& ends,
                                      int64_t width, const std::optional<torch::Tensor>& table,
-                                     int64_t page_size);
+                                     int64_t page_size,
+                                     const std::optional<torch::Tensor>& out);
 // DSv4 indexer compressor (csrc/cuda/compressor/compress_fp8.cu)
 void compress_indexer_fp8_cuda(torch::Tensor state_cache, torch::Tensor block_table,
                                torch::Tensor token_to_req, torch::Tensor positions,
@@ -1030,6 +1053,13 @@ std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool ch
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
 // Kimi K3.1 MXFP4 weight dequantization and reproducible epilogue.
 torch::Tensor k31_mxfp4_dequant_bf16(const torch::Tensor& packed, const torch::Tensor& scales);
+const char* k31_mxfp4_grouped_gemm_kernel_id();
+void k31_mxfp4_dequant_selected(const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&, torch::Tensor);
+torch::Tensor k31_mxfp4_lora_vjp(const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&);
+torch::Tensor k31_mxfp4_lora_grad(const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&);
 torch::Tensor k31_mxfp4_dequant_fp32(const torch::Tensor& packed, const torch::Tensor& scales);
 torch::Tensor k31_mxfp4_dequant_indexed(torch::Tensor packed, torch::Tensor scales,
                                         torch::Tensor index, std::optional<torch::Tensor> dst);
@@ -1100,6 +1130,14 @@ void situ_glu_fwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, double b
 void situ_glu_bwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, torch::Tensor dout,
                        double beta, double linear_beta, torch::Tensor dx,
                        std::optional<torch::Tensor> dw);
+// Kimi-K3.1 strict DSA sparse attention forward (csrc/cuda/attention/k31_dsa_sparse_fwd.cu)
+std::vector<torch::Tensor> k31_dsa_sparse_fwd(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor idx, double scale,
+    std::optional<torch::Tensor> block_table, std::optional<torch::Tensor> token_req,
+    int64_t block_size, std::optional<torch::Tensor> workspace,
+    std::optional<torch::Tensor> out_o, std::optional<torch::Tensor> out_lse);
+int64_t k31_dsa_sparse_fwd_workspace_bytes(int64_t T, int64_t H, int64_t Hkv, int64_t K,
+                                           int64_t Dv);
 #endif
 
 // PyBind11 Module Registration
@@ -1143,7 +1181,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("dsa_indexer_store_k", &dsa_indexer_store_k_cuda,
           "Kimi-K3.1 DSA fused BF16 to SGLang SoA FP8 key cache");
     m.def("dsa_indexer_scores", &dsa_indexer_scores_cuda,
-          "Kimi-K3.1 DSA sequential non-FMA BF16 or FP8 scores");
+          "Kimi-K3.1 DSA sequential non-FMA BF16 or FP8 scores",
+          py::arg("q"), py::arg("keys"), py::arg("weights"), py::arg("scales"),
+          py::arg("starts"), py::arg("ends"), py::arg("width"), py::arg("table"),
+          py::arg("page_size"), py::arg("out") = py::none());
     m.def("compress_indexer_fp8", &compress_indexer_fp8_cuda,
           "DSv4 indexer compressor: window softmax, RMSNorm, RoPE, FP8 entry into the K cache");
     m.def("k31_mx_epilogue", &k31_mx_epilogue_cuda,
@@ -1244,6 +1285,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("check_finite") = true);
     m.def("mxfp8_act_quant_ste_backward", &mxfp8_act_quant_ste_backward_cuda,
           "Straight-through estimator backward for mxfp8_act_quant (dX = dY)");
+    m.attr("k31_mxfp4_grouped_gemm_kernel_id") = py::str(k31_mxfp4_grouped_gemm_kernel_id());
+    m.def("k31_mxfp4_dequant_selected", &k31_mxfp4_dequant_selected);
+    m.def("k31_mxfp4_lora_vjp", &k31_mxfp4_lora_vjp);
+    m.def("k31_mxfp4_lora_grad", &k31_mxfp4_lora_grad);
     m.def("k31_mxfp4_dequant_bf16", &k31_mxfp4_dequant_bf16,
           py::arg("packed"), py::arg("scales"));
     m.def("k31_mxfp4_dequant_fp32", &k31_mxfp4_dequant_fp32,
@@ -1320,6 +1365,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Kimi-K3.1 bit-exact batch-invariant 64-bit per-row fingerprint (CUDA)");
     m.def("k31_row_fingerprint_diff", &k31_row_fingerprint_diff_cuda,
           "Kimi-K3.1 GPU row fingerprint diff: returns int64[2] = [mismatch_count, first_row]");
+    m.def("k31_dsa_sparse_fwd", &k31_dsa_sparse_fwd,
+          "Kimi-K3.1 strict DSA sparse attention forward (k31-sparse-attn-tree-fp32-v2): "
+          "returns (o fp32 [T,H,Dv], lse fp32 [T,H])",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("idx"), py::arg("scale"),
+          py::arg("block_table") = py::none(), py::arg("token_req") = py::none(),
+          py::arg("block_size") = 1, py::arg("workspace") = py::none(),
+          py::arg("out_o") = py::none(), py::arg("out_lse") = py::none());
+    m.def("k31_dsa_sparse_fwd_workspace_bytes", &k31_dsa_sparse_fwd_workspace_bytes,
+          "Workspace bytes of k31_dsa_sparse_fwd on the current device", py::arg("T"),
+          py::arg("H"), py::arg("Hkv"), py::arg("K"), py::arg("Dv"));
     m.def("k31_lora_epilogue_add", &k31_lora_epilogue_add_cuda,
           "Kimi-K3.1 fused unmerged LoRA epilogue: BF16(FP32(y_base) + scale * delta)");
     m.def("k31_grouped_expert_lora_down", &k31_grouped_expert_lora_down_cuda,
@@ -1358,6 +1413,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("hidden"), py::arg("weight"), py::arg("target"),
           py::arg("bias") = py::none(), py::arg("vocab_start_index"),
           py::arg("temperature") = py::none(), py::arg("real_vocab_size") = -1);
+    m.def("fused_linear_logp_sm90_split_partials", &fused_linear_logp_sm90_split_partials,
+          "SM90 fused linear log-prob split partials (max, sumexp, target logit) of one "
+          "vocab shard; the vocab-parallel half of the frozen reduction contract",
+          py::arg("hidden"), py::arg("weight"), py::arg("target"),
+          py::arg("vocab_start_index"), py::arg("n_split"),
+          py::arg("temperature") = py::none(), py::arg("real_vocab_size") = -1,
+          py::arg("return_logits") = false);
+    m.def("fused_linear_logp_sm90_combine", &fused_linear_logp_sm90_combine,
+          "Ascending-split fold of fused linear log-prob partials -> (logp, lse)",
+          py::arg("part_max"), py::arg("part_sum"), py::arg("part_zt"));
     m.def("fused_linear_logp_sm90_backward", &fused_linear_logp_sm90_backward,
           "CUDA fused backward for linear log-prob, SM90 backend");
     m.def("linear_logp_probs_bf16_forward", &linear_logp_probs_bf16_forward,
@@ -1596,6 +1661,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Fixed-shape FP32 row reduction CUDA: ascending fold per tile_rows tile, pairwise tree over tiles",
         py::arg("rows"),
         py::arg("tile_rows"));
+#endif
+#if defined(KERNEL_ALIGN_WITH_CUDA)
+    m.def("k31_rmsnorm_forward", &k31_rmsnorm_forward_cuda,
+          "Kimi-K3.1 RMSNorm forward (k31-rmsnorm-v1), returns (y, rstd)");
+    m.def("k31_rmsnorm_backward_dx", &k31_rmsnorm_backward_dx_cuda,
+          "Kimi-K3.1 RMSNorm backward dx (k31-rmsnorm-v1)");
+    m.def("k31_embedding_dw_fold", &k31_embedding_dw_fold_cuda,
+          "Deterministic embedding dW: FP32 left fold per id in token order, BF16 rows");
 #endif
 
     // registry SiLU / SwiGLU (elementwise activation)
