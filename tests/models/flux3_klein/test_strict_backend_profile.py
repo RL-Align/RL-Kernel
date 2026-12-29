@@ -59,9 +59,9 @@ def settings(request):
     return StrictProfile(f"f3k-recipe-{platform}", kernels, architecture, topology="one-gpu")
 
 
-def make_readbacks(profile, text_stream_cached=True):
+def make_readbacks(profile, text_stream_cached=True, operators=KLEIN_OPERATORS):
     for operator, dtype, *shapes in CALLS:
-        for shape in shapes:
+        for shape in shapes if operator in operators else ():
             state = OperatorState(
                 profile.kernels[operator],
                 dtype,
@@ -135,7 +135,7 @@ def test_requested_state(profile, name, value):
 def test_missing_readback(profile):
     """Every operator is needed, unless the caller names the operators."""
     operators = KLEIN_OPERATORS.keys() - {"swiglu"}
-    readbacks = [readback for readback in make_readbacks(profile) if readback.operator in operators]
+    readbacks = list(make_readbacks(profile, operators=operators))
     with pytest.raises(ValueError, match=r"^no readback of \['swiglu'\]\Z"):
         check_run(profile, readbacks, text_stream_cached=True)
     check_run(profile, readbacks, text_stream_cached=True, operators=operators)
@@ -186,17 +186,13 @@ def test_other_platform(profile, record, monkeypatch, side):  # noqa: F811
 def test_comparison(profile):
     """Strict runs are compared, here without an SDE step."""
     operators = KLEIN_OPERATORS.keys() - {"flow_sde_step"}
-    capture, metadata = _capture(sde_steps=())
-    ode = replace(Flux3Trajectory.from_miles(*capture, **metadata), profile_id=profile.profile_id)
+    capture, kwargs = _capture(sde_steps=())
+    kwargs["profile_id"] = profile.profile_id
+    strict = Flux3Trajectory.from_miles(*capture, **kwargs)
 
     def make_run(text_stream_cached=True, **changes):
-        trajectory = replace(ode, text_stream_cached=text_stream_cached, **changes)
-        readbacks = [
-            readback
-            for readback in make_readbacks(profile, text_stream_cached)
-            if readback.operator in operators
-        ]
-        return trajectory, lambda: readbacks
+        trajectory = replace(strict, text_stream_cached=text_stream_cached, **changes)
+        return trajectory, lambda: make_readbacks(profile, text_stream_cached, operators)
 
     with pytest.raises(ValueError, match=r"^no readback of \['flow_sde_step'\]$"):
         compare_runs(profile, make_run(), make_run())
