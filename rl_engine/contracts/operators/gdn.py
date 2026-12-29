@@ -8,6 +8,10 @@ from dataclasses import dataclass
 
 import torch
 
+# ``train_fp32_v1`` is the forward arithmetic of the Qwen4 training operator
+# (RFC #923 QW4-18), for rollouts that must equal it bit for bit.
+GDN_PROFILES = ("vllm_decode_v1", "train_fp32_v1")
+
 
 @dataclass(frozen=True)
 class GDNContract:
@@ -37,8 +41,13 @@ class GDNContract:
             raise ValueError("scale must be a finite real number")
         if not isinstance(self.use_qk_l2norm, bool):
             raise ValueError("use_qk_l2norm must be bool")
-        if self.profile != "vllm_decode_v1":
-            raise ValueError("profile must be 'vllm_decode_v1'; other providers are unqualified")
+        if self.profile not in GDN_PROFILES:
+            raise ValueError(f"profile must be one of {GDN_PROFILES}; others are unqualified")
+
+    def check_state_dtype(self, dtype: torch.dtype) -> None:
+        """``train_fp32_v1`` is qualified only with the FP32 state training keeps."""
+        if self.profile == "train_fp32_v1" and dtype != torch.float32:
+            raise ValueError("profile 'train_fp32_v1' requires FP32 recurrent state")
 
     def validate(
         self,
@@ -78,6 +87,7 @@ class GDNContract:
             or state.device != mixed_qkv.device
         ):
             raise ValueError("state must be FP32/BF16 [blocks, HV, V, K] on the input device")
+        self.check_state_dtype(state.dtype)
         if (
             cu_seqlens.ndim != 1
             or cu_seqlens.numel() < 1
