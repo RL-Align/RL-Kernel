@@ -67,7 +67,11 @@ from verl.workers.config.engine import EngineConfig
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
 from verl.workers.engine.utils import detach_tree, postprocess_batch_func, prepare_micro_batches
 
-from rl_engine.integrations.common.stochastic_round import adapter_checksum, copy_parameter_masters_
+from rl_engine.integrations.common.stochastic_round import (
+    adapter_checksum,
+    copy_parameter_masters_,
+    rounding_route,
+)
 from rl_engine.utils.logger import logger
 
 BACKEND = "rlkernel"
@@ -94,7 +98,10 @@ class RlkEngineConfig(EngineConfig):
     BF16 tensor, so this changes no train/rollout log-probability byte. Each optimizer
     update returns an update manifest (rounding mode, base seed, per-parameter
     offset/seed/route/reason, adapter checksum); when ``update_manifest_path`` is set,
-    rank 0 appends one JSON line per update there.
+    rank 0 appends one JSON line per update there. Checkpoint resume restores the saved
+    BF16 bytes and validates mode/seed, but future stochastic writes are bitwise
+    reproducible only on the same rounding route (Triton vs fallback); a route change
+    logs a warning.
     """
 
     strategy: str = BACKEND
@@ -486,16 +493,21 @@ class RlkernelEngine(BaseEngine):
         return names
 
     def _append_update_manifest(self, manifest: dict[str, Any]) -> None:
+        """Append one manifest JSON line on rank 0; failures are logged, not raised."""
+
         path = getattr(self.engine_config, "update_manifest_path", "") or ""
         if not path:
             return
         if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
             return
-        directory = os.path.dirname(os.path.abspath(path))
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with open(path, "a", encoding="utf-8") as stream:
-            stream.write(json.dumps(manifest, sort_keys=True) + "\n")
+        try:
+            directory = os.path.dirname(os.path.abspath(path))
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(manifest, sort_keys=True) + "\n")
+        except (OSError, TypeError, ValueError) as error:
+            logger.warning("rlkernel: could not append update manifest to %s: %s", path, error)
 
     def _copy_masters_to_parameters(self) -> None:
         cfg = self.engine_config
@@ -523,8 +535,8 @@ class RlkernelEngine(BaseEngine):
                 replica_checksums,
             )
         self._last_update_manifest = manifest
-        self._append_update_manifest(manifest)
         self._rounding_step += 1
+        self._append_update_manifest(manifest)
 
     def optimizer_step(self):
         grads = [m.grad for m in self.master]
@@ -653,9 +665,12 @@ class RlkernelEngine(BaseEngine):
             }
             torch.save(state, self._ckpt_file(local_path))
             if self._last_update_manifest is not None:
-                with open(self._manifest_file(local_path), "w", encoding="utf-8") as stream:
-                    json.dump(self._last_update_manifest, stream, indent=2, sort_keys=True)
-                    stream.write("\n")
+                try:
+                    with open(self._manifest_file(local_path), "w", encoding="utf-8") as stream:
+                        json.dump(self._last_update_manifest, stream, indent=2, sort_keys=True)
+                        stream.write("\n")
+                except OSError as error:
+                    logger.warning("rlkernel: could not write update manifest sidecar: %s", error)
         dist.barrier()
 
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=True, **_):
@@ -683,6 +698,17 @@ class RlkernelEngine(BaseEngine):
                 raise ValueError("checkpoint update manifest has no matching adapter snapshot")
             if adapter_checksum(saved_adapters) != manifest.get("checksum"):
                 raise ValueError("checkpoint adapter snapshot does not match its update manifest")
+            saved_route = manifest.get("route")
+            if current_rounding and parameters and saved_route in ("triton", "fallback", "rne"):
+                selected_route = rounding_route(parameters[0].device, parameters[0].dtype)
+                if selected_route != saved_route:
+                    logger.warning(
+                        "rlkernel checkpoint rounding route %s differs from this host's %s; "
+                        "resume restores the saved adapter bytes, but future stochastic-rounding "
+                        "writes may differ from the original route",
+                        saved_route,
+                        selected_route,
+                    )
         with torch.no_grad():
             for m, saved in zip(self.master, state["master"]):
                 m.copy_(saved)

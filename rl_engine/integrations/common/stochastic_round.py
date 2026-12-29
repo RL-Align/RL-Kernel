@@ -11,12 +11,15 @@ which is unbiased and lets the update accumulate.
 
 The seed is derived from ``(run_seed, step, parameter_index)`` by the caller, so
 runs are reproducible and replicated parameters can share a stream. The
-parameter's cumulative element offset in the flat adapter stream is passed as the
-RNG counter offset, so parameter streams stay disjoint, and recorded with its
-rounding route and the checksum of the rounded parameters in the update manifest
-returned by :func:`copy_parameter_masters_`. This module only changes the FP32
-to BF16/FP16 write; it is not part of any forward or backward numerical
-contract.
+parameter's cumulative element offset in the flat adapter stream is recorded in
+the update manifest returned by :func:`copy_parameter_masters_`: the Triton path
+adds it to the per-element RNG counter (``idx + param_offset``), while the
+fallback folds it into the per-parameter generator seed via ``_mix_seed`` and
+starts a fresh generator at the start of the parameter, keeping streams disjoint
+through distinct mixed seeds rather than counter ranges. The manifest also
+records each parameter's rounding route/reason and checksum, plus the aggregate
+checksum of the rounded parameters. This module only changes the FP32 to
+BF16/FP16 write; it is not part of any forward or backward numerical contract.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ __all__ = [
     "copy_stochastic_",
     "derive_seed",
     "parameter_offsets",
+    "rounding_route",
     "stochastic_round",
 ]
 
@@ -80,6 +84,21 @@ def _mix_seed(seed: int, offset: int) -> int:
 
 def _is_low_precision(dtype: torch.dtype) -> bool:
     return dtype in {torch.bfloat16, torch.float16}
+
+
+def rounding_route(device: torch.device, dtype: torch.dtype = torch.bfloat16) -> str:
+    """Rounding route this host selects for a tensor of ``dtype`` on ``device``.
+
+    Returns ``"triton"`` when the Triton kernel can run, ``"fallback"`` for the
+    deterministic reference, or ``"rne"`` when the destination is not BF16/FP16.
+    """
+
+    if not _is_low_precision(dtype):
+        return _ROUTE_RNE
+    dst = torch.empty(1, dtype=dtype, device=device)
+    src = torch.empty(1, dtype=torch.float32, device=device)
+    ok, _ = triton_stochastic_round_reason(dst, src)
+    return _ROUTE_TRITON if ok else _ROUTE_FALLBACK
 
 
 def _record_provenance(provenance: dict[str, str] | None, route: str, reason: str) -> None:
@@ -377,39 +396,40 @@ def copy_parameter_masters_(
         else _validated_offsets(parameters, param_offsets)
     )
     entries: list[dict[str, Any]] = []
-    for index, (parameter, master) in enumerate(zip(parameters, masters, strict=True)):
-        name = names[index] if names is not None else f"param_{index}"
-        seed = derive_seed(base_seed, step, index)
-        if enabled:
-            provenance: dict[str, str] = {}
-            copy_stochastic_(
-                parameter,
-                master,
-                seed=seed,
-                param_offset=offsets[index],
-                provenance=provenance,
+    with torch.no_grad():
+        for index, (parameter, master) in enumerate(zip(parameters, masters, strict=True)):
+            name = names[index] if names is not None else f"param_{index}"
+            seed = derive_seed(base_seed, step, index)
+            if enabled:
+                provenance: dict[str, str] = {}
+                copy_stochastic_(
+                    parameter,
+                    master,
+                    seed=seed,
+                    param_offset=offsets[index],
+                    provenance=provenance,
+                )
+                route = provenance["route"]
+                reason = provenance.get("reason", "")
+                rounding = _ROUNDING_RNE if route == _ROUTE_RNE else _ROUNDING_STOCHASTIC
+            else:
+                parameter.copy_(master.to(parameter.dtype))
+                route = _ROUTE_RNE
+                reason = "stochastic rounding disabled"
+                rounding = _ROUNDING_RNE
+            entries.append(
+                {
+                    "name": name,
+                    "index": index,
+                    "param_offset": offsets[index],
+                    "seed": seed,
+                    "rounding": rounding,
+                    "route": route,
+                    "reason": reason,
+                    "shape": [int(dim) for dim in parameter.shape],
+                    "dtype": str(parameter.dtype),
+                }
             )
-            route = provenance["route"]
-            reason = provenance.get("reason", "")
-            rounding = _ROUNDING_RNE if route == _ROUTE_RNE else _ROUNDING_STOCHASTIC
-        else:
-            parameter.copy_(master.to(parameter.dtype))
-            route = _ROUTE_RNE
-            reason = "stochastic rounding disabled"
-            rounding = _ROUNDING_RNE
-        entries.append(
-            {
-                "name": name,
-                "index": index,
-                "param_offset": offsets[index],
-                "seed": seed,
-                "rounding": rounding,
-                "route": route,
-                "reason": reason,
-                "shape": [int(dim) for dim in parameter.shape],
-                "dtype": str(parameter.dtype),
-            }
-        )
 
     checksums, checksum = _parameter_checksums(parameters)
     for entry, parameter_checksum in zip(entries, checksums, strict=True):

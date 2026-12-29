@@ -16,6 +16,7 @@ from rl_engine.integrations.common.stochastic_round import (
     copy_stochastic_,
     derive_seed,
     parameter_offsets,
+    rounding_route,
     stochastic_round,
 )
 
@@ -228,6 +229,7 @@ def test_cuda_manifest_uses_triton_route_and_offsets():
     assert manifest["rounding"] == "stochastic"
     assert manifest["route"] == "triton"
     assert manifest["checksum"] == adapter_checksum(parameters)
+    assert rounding_route(torch.device("cuda")) == "triton"
     for index, entry in enumerate(manifest["parameters"]):
         assert entry["route"] == "triton"
         assert entry["rounding"] == "stochastic"
@@ -442,6 +444,33 @@ def test_copy_parameter_masters_manifest_records_provenance_and_checksum():
 def test_parameter_offsets_are_cumulative_element_offsets():
     tensors = [torch.empty((2, 3)), torch.empty((4,)), torch.empty((0, 5)), torch.empty((3, 3))]
     assert parameter_offsets(tensors) == [0, 6, 10, 10]
+
+
+def test_rounding_route_reports_cpu_fallback_and_rne():
+    assert rounding_route(torch.device("cpu")) == "fallback"
+    assert rounding_route(torch.device("cpu"), torch.float16) == "fallback"
+    assert rounding_route(torch.device("cpu"), torch.float32) == "rne"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_copy_parameter_masters_handles_leaf_requires_grad(enabled):
+    master = torch.full((64,), 0.02, dtype=torch.float32)
+    updated = master - 1e-7
+    parameter = torch.zeros_like(master, dtype=torch.bfloat16).requires_grad_(True)
+    manifest = copy_parameter_masters_(
+        [parameter],
+        [updated],
+        enabled=enabled,
+        base_seed=5,
+        step=1,
+    )
+    expected = (
+        stochastic_round(updated, torch.bfloat16, seed=derive_seed(5, 1, 0))
+        if enabled
+        else updated.to(torch.bfloat16)
+    )
+    assert torch.equal(parameter.detach(), expected)
+    assert manifest["parameters"][0]["sha256"] == _raw_sha256(parameter.detach())
 
 
 def test_copy_parameter_masters_explicit_offsets_and_overlap_rejection():
