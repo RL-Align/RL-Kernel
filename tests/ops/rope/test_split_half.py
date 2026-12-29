@@ -81,22 +81,14 @@ def test_accuracy():
 def test_rejected_calls():
     """Duplicated halves as in Diffusers, other tokens, an odd width and a second derivative."""
     x, cos, sin = make_inputs(4)
-    with pytest.raises(
-        ValueError, match=r"^SplitHalfOp: table \(4, 128\) does not fit \(4, 16, 128\)$"
+    for inputs, shapes in (
+        ((x, cos.repeat(1, 2), sin.repeat(1, 2)), r"\(4, 128\) does not fit \(4, 16, 128\)"),
+        ((x[1:], cos, sin[1:]), r"\(4, 64\) does not fit \(3, 16, 128\)"),
+        ((x, cos, sin[1:]), r"\(3, 64\) does not fit \(4, 16, 128\)"),
+        ((x[..., 1:], cos[:, 1:], sin[:, 1:]), r"\(4, 63\) does not fit \(4, 16, 127\)"),
     ):
-        SplitHalfOp()(x, cos.repeat(1, 2), sin.repeat(1, 2))
-    with pytest.raises(
-        ValueError, match=r"^SplitHalfOp: table \(4, 64\) does not fit \(3, 16, 128\)$"
-    ):
-        SplitHalfOp()(x[1:], cos, sin)
-    with pytest.raises(
-        ValueError, match=r"^SplitHalfOp: table \(3, 64\) does not fit \(4, 16, 128\)$"
-    ):
-        SplitHalfOp()(x, cos, sin[1:])
-    with pytest.raises(
-        ValueError, match=r"^SplitHalfOp: table \(4, 63\) does not fit \(4, 16, 127\)$"
-    ):
-        SplitHalfOp()(x[..., 1:], cos[:, 1:], sin[:, 1:])
+        with pytest.raises(ValueError, match=f"^SplitHalfOp: table {shapes}$"):
+            SplitHalfOp()(*inputs)
     x.requires_grad_()
     grad = torch.ones_like(x, requires_grad=True)
     (dx,) = torch.autograd.grad(SplitHalfOp()(x, cos, sin), x, grad, create_graph=True)
