@@ -89,6 +89,17 @@ std::tuple<torch::Tensor, torch::Tensor> rope_apply_token_major_sm90(
     torch::Tensor sin,
     int64_t head_dim,
     double sin_sign);
+// Per-head RMSNorm of Q and K (head_dim 128), then that rotation, in one launch.
+std::tuple<torch::Tensor, torch::Tensor> qk_norm_rope_token_major_sm90(
+    torch::Tensor q,
+    torch::Tensor k,
+    torch::Tensor q_weight,
+    torch::Tensor k_weight,
+    torch::Tensor positions,
+    torch::Tensor cos,
+    torch::Tensor sin,
+    double q_eps,
+    double k_eps);
 torch::Tensor embedding_sm90_forward(torch::Tensor token_ids, torch::Tensor weight);
 torch::Tensor embedding_sm90_forward_fp32(torch::Tensor token_ids, torch::Tensor weight);
 torch::Tensor lm_head_sm90_forward(torch::Tensor hidden,
@@ -863,6 +874,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rope_apply_sm90", &rope_apply_sm90, "RoPE rotate-half apply (GPT-NeoX), SM90");
     m.def("rope_apply_token_major_sm90", &rope_apply_token_major_sm90,
           "Token-major RoPE for Q and optional K in one launch, SM90");
+    m.def("qk_norm_rope_token_major_sm90", &qk_norm_rope_token_major_sm90,
+          "Per-head RMSNorm and token-major RoPE of Q and K in one launch, SM90");
     m.def("embedding_sm90_forward", &embedding_sm90_forward,
           "Single-card SM90 batch-invariant embedding forward");
     m.def("embedding_sm90_forward_fp32", &embedding_sm90_forward_fp32,

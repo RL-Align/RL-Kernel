@@ -29,11 +29,18 @@ rope = NativeRoPEOp()
 | --- | --- | --- | --- |
 | PyTorch native | `NativeRoPEOp` | None | Reference baseline for Qwen3-style RoPE. |
 | Ascend C | `RoPEAscendOp` | `_C_npu.rope_apply_ascend` | FP16/BF16/FP32, FP32 rotation math, autograd through the inverse rotation. |
-| CUDA SM90 | `RoPESM90Op` | `_C.rope_apply_sm90`, `_C.rope_apply_token_major_sm90` | Hopper build only. |
+| CUDA SM90 | `RoPESM90Op` | `_C.rope_apply_sm90`, `_C.rope_apply_token_major_sm90`, `_C.qk_norm_rope_token_major_sm90` | Hopper build only. |
 | Triton | `TritonRoPEOp` | JIT kernel | CUDA/ROCm candidate. |
 
 `kernel_registry.get_op("rope")` prefers `RoPEAscendOp` on NPU, the SM90/Triton
 candidates on CUDA, and the PyTorch implementation as the portable fallback.
+
+`RoPESM90Op.normalize_and_rotate_pair` runs the per-head RMSNorm of Q and K and their
+rotation in one launch, for 128-wide heads and rollout only. It repeats the arithmetic of
+`torch.nn.functional.rms_norm`, which belongs to PyTorch and can change between versions.
+`norm_matches_torch(device)` therefore compares both paths once per device in FP32. The
+strict vLLM path uses the fused kernel only if they agree bit for bit, and otherwise keeps
+the separate operators.
 
 ## Tensor Contract
 

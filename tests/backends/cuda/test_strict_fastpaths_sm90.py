@@ -115,6 +115,78 @@ def test_rope_pair_matches_the_per_call_table(tokens, strided):
         _assert_same_bits(output, expected)
 
 
+def _separate_qk_norm_rope(op, rows, weights, positions, cos, sin, eps):
+    normalized = [
+        torch.nn.functional.rms_norm(x.view(x.size(0), -1, HEAD_DIM), (HEAD_DIM,), w, e).view_as(x)
+        for x, w, e in zip(rows, weights, eps, strict=True)
+    ]
+    return op.rotate_pair(*normalized, positions, cos, sin, head_dim=HEAD_DIM)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("tokens", [1, 3, 16, 128, 5000])
+def test_fused_qk_norm_and_rope_match_the_separate_operators(tokens, dtype):
+    from rl_engine.backends.cuda.rope.rope import RoPESM90Op
+
+    op = RoPESM90Op()
+    generator = torch.Generator(device="cuda").manual_seed(tokens)
+    cos, sin = op.position_table(4000, HEAD_DIM, theta=1_000_000.0, device=torch.device("cuda"))
+    positions = torch.randint(0, 4000, (tokens,), device="cuda", generator=generator)
+    eps = (1e-6, 1e-5)
+    # FP32 rows expose any difference in the order of operations. Zero rows leave only eps.
+    for scale in (0.0, 1e-3, 1.0, 100.0):
+        qkv = torch.randn(
+            tokens, (Q_HEADS + 2 * KV_HEADS) * HEAD_DIM, device="cuda", generator=generator
+        )
+        qkv = (qkv * scale).to(dtype)
+        qkv[:, 5] = -0.0
+        weights = torch.randn(2, HEAD_DIM, device="cuda", generator=generator).to(dtype).unbind()
+        rows = qkv.split([n * HEAD_DIM for n in (Q_HEADS, KV_HEADS, KV_HEADS)], dim=-1)[:2]
+        expected = _separate_qk_norm_rope(op, rows, weights, positions, cos, sin, eps)
+        actual = op.normalize_and_rotate_pair(
+            *rows, *weights, positions, cos, sin, query_eps=eps[0], key_eps=eps[1]
+        )
+        for output, reference in zip(actual, expected, strict=True):
+            _assert_same_bits(output, reference)
+
+
+def test_fused_qk_norm_follows_new_inputs_in_a_cuda_graph():
+    from rl_engine.backends.cuda.rope.rope import RoPESM90Op
+
+    op = RoPESM90Op()
+    assert op.norm_matches_torch(torch.device("cuda", torch.cuda.current_device()))
+    cos, sin = op.position_table(4000, HEAD_DIM, theta=1_000_000.0, device=torch.device("cuda"))
+    rows = (_random(32, Q_HEADS * HEAD_DIM, seed=1), _random(32, KV_HEADS * HEAD_DIM, seed=2))
+    weights = (_random(HEAD_DIM, seed=3), _random(HEAD_DIM, seed=4))
+    positions = torch.arange(32, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.inference_mode(), torch.cuda.graph(graph):
+        captured = op.normalize_and_rotate_pair(
+            *rows, *weights, positions, cos, sin, query_eps=1e-6, key_eps=1e-6
+        )
+    for seed in range(3):
+        for index, value in enumerate((*rows, *weights)):
+            value.copy_(_random(*value.shape, seed=10 * seed + index))
+        positions.copy_(torch.randint(0, 4000, (32,), device="cuda"))
+        graph.replay()
+        expected = _separate_qk_norm_rope(op, rows, weights, positions, cos, sin, (1e-6, 1e-6))
+        for output, reference in zip(captured, expected, strict=True):
+            _assert_same_bits(output, reference)
+
+
+def test_fused_qk_norm_rejects_fp64():
+    from rl_engine.backends.cuda.rope.rope import RoPESM90Op
+
+    op = RoPESM90Op()
+    cos, sin = op.position_table(8, HEAD_DIM, theta=1_000_000.0, device=torch.device("cuda"))
+    rows = torch.ones(2, HEAD_DIM, device="cuda", dtype=torch.float64)
+    positions = torch.arange(2, device="cuda")
+    with pytest.raises(RuntimeError, match="FP64"):
+        op.normalize_and_rotate_pair(
+            rows, rows, rows[0], rows[0], positions, cos, sin, query_eps=1e-6, key_eps=1e-6
+        )
+
+
 def test_rope_rows_outside_the_table_are_nan():
     from rl_engine.backends.cuda.rope.rope import RoPESM90Op
 

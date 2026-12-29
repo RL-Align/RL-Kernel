@@ -14,6 +14,7 @@ import torch
 from torch import Tensor
 
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+from rl_engine.utils.eager_dispatch import direct_call_allowed, eager_body
 from rl_engine.utils.logger import logger
 
 
@@ -108,6 +109,38 @@ def _rope_apply_token_major_sm90_fake(
     return tuple(torch.empty(x.shape, dtype=x.dtype, device=x.device) for x in (query, key))
 
 
+@torch.library.custom_op("rl_kernel::qk_norm_rope_token_major_sm90", mutates_args=())
+def _qk_norm_rope_token_major_sm90(
+    query: Tensor,
+    key: Tensor,
+    query_weight: Tensor,
+    key_weight: Tensor,
+    positions: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    query_eps: float,
+    key_eps: float,
+) -> tuple[Tensor, Tensor]:
+    return _C.qk_norm_rope_token_major_sm90(
+        query, key, query_weight, key_weight, positions, cos, sin, query_eps, key_eps
+    )
+
+
+@_qk_norm_rope_token_major_sm90.register_fake
+def _qk_norm_rope_token_major_sm90_fake(
+    query: Tensor,
+    key: Tensor,
+    query_weight: Tensor,
+    key_weight: Tensor,
+    positions: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    query_eps: float,
+    key_eps: float,
+) -> tuple[Tensor, Tensor]:
+    return tuple(torch.empty(x.shape, dtype=x.dtype, device=x.device) for x in (query, key))
+
+
 def _rope_apply(x: Tensor, cos: Tensor, sin: Tensor, sin_sign: float) -> Tensor:
     if torch.version.hip is not None:
         return _C.deterministic_rope_apply_rocm(x, cos, sin, sin_sign)
@@ -174,8 +207,10 @@ class RoPESM90Op:
     """
 
     op_class = "elementwise"
+    norm_head_dim = 128
 
     def __init__(self) -> None:
+        self._norm_matches: dict[torch.device, bool] = {}
         if not sm90_rope_available():
             raise RuntimeError(
                 "CUDA RoPE kernels 'rope_apply[_token_major]_sm90' are not compiled into _C. "
@@ -237,6 +272,75 @@ class RoPESM90Op:
         """Rotate rollout Q and K in one launch. Positions outside the table give NaN."""
         self._check_device(query)
         return _rope_apply_token_major_sm90(query, key, positions, cos, sin, head_dim, 1.0)
+
+    def normalize_and_rotate_pair(
+        self,
+        query: Tensor,
+        key: Tensor,
+        query_weight: Tensor,
+        key_weight: Tensor,
+        positions: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        *,
+        query_eps: float,
+        key_eps: float,
+    ) -> tuple[Tensor, Tensor]:
+        """Per-head RMSNorm of rollout Q and K, then ``rotate_pair``, in one launch.
+
+        Heads are ``norm_head_dim`` wide. The bits are those of ``F.rms_norm`` and
+        ``rotate_pair`` if :meth:`norm_matches_torch` is true for the device.
+        """
+        self._check_device(query)
+        tensors = (query, key, query_weight, key_weight, positions, cos, sin)
+        if direct_call_allowed(*tensors):
+            with eager_body():
+                return _C.qk_norm_rope_token_major_sm90(*tensors, query_eps, key_eps)
+        return _qk_norm_rope_token_major_sm90(*tensors, query_eps, key_eps)
+
+    def norm_matches_torch(self, device: torch.device) -> bool:
+        """Whether the fused kernel has the bits of the separate operators here.
+
+        The kernel repeats the operations of PyTorch's RMSNorm kernel, which other
+        PyTorch versions may change. FP32 rows show any difference in the last bit;
+        the BF16 output would hide most of them. Checked once per device, outside
+        graph capture.
+        """
+        if not hasattr(_C, "qk_norm_rope_token_major_sm90"):
+            return False
+        if device not in self._norm_matches:
+            self._norm_matches[device] = self._compare_with_torch_norm(device)
+            if not self._norm_matches[device]:
+                logger.warning(
+                    "The fused QK-Norm and RoPE kernel does not match F.rms_norm of PyTorch %s "
+                    "bit for bit on %s; the separate strict operators stay in use.",
+                    torch.__version__,
+                    device,
+                )
+        return self._norm_matches[device]
+
+    def _compare_with_torch_norm(self, device: torch.device) -> bool:
+        dim, tokens, eps = self.norm_head_dim, 256, 1e-6
+        generator = torch.Generator(device=device).manual_seed(0)
+
+        def random(*shape: int) -> Tensor:
+            return torch.randn(*shape, device=device, dtype=torch.float32, generator=generator)
+
+        with torch.inference_mode():
+            rows = (random(tokens, 2 * dim), random(tokens, dim))
+            weights = (random(dim), random(dim))
+            positions = torch.arange(tokens, device=device)
+            cos, sin = self.position_table(tokens, dim, theta=1_000_000.0, device=device)
+            query, key = (
+                torch.nn.functional.rms_norm(x.view(tokens, -1, dim), (dim,), w, eps).view_as(x)
+                for x, w in zip(rows, weights, strict=True)
+            )
+            expected = self.rotate_pair(query, key, positions, cos, sin, head_dim=dim)
+            actual = self.normalize_and_rotate_pair(
+                *rows, *weights, positions, cos, sin, query_eps=eps, key_eps=eps
+            )
+            # torch.equal compares values, and no value here is NaN or a zero of either sign.
+            return all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
 
     @staticmethod
     def _check_device(x: Tensor) -> None:

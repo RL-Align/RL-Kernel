@@ -1114,6 +1114,7 @@ def _patch_strict_lm_head_linear(
 
 _SM90_ROPE_COS = "_rl_kernel_sm90_rope_cos_fp32"
 _SM90_ROPE_SIN = "_rl_kernel_sm90_rope_sin_fp32"
+_SM90_QK_NORM_ROPE = "_rl_kernel_sm90_qk_norm_rope"
 
 
 def _prepare_sm90_rope_table(operator: Any, instance: Any) -> None:
@@ -1189,6 +1190,26 @@ def _sm90_rotary_embedding(
         return op(heads, flat, theta=float(theta)).transpose(0, 1).contiguous().view_as(value)
 
     return rotate(query), None if key is None else rotate(key)
+
+
+def _sm90_qk_norm_rope_supported(
+    operator: Any, attention: Any, rms_norm_cls: type[Any], rotary_cls: type[Any] | None
+) -> bool:
+    """Whether Q/K norm and RoPE of this module can run as one kernel with the same bits."""
+    norms = [getattr(attention, name, None) for name in ("q_norm", "k_norm")]
+    rotary = getattr(attention, "rotary_emb", None)
+    cos = getattr(rotary, _SM90_ROPE_COS, None)
+    return (
+        operator is not None
+        and type(rotary) is rotary_cls
+        and cos is not None
+        and getattr(attention, "head_dim", None) == operator.norm_head_dim
+        and all(
+            type(norm) is rms_norm_cls and norm.has_weight and norm.variance_size_override is None
+            for norm in norms
+        )
+        and operator.norm_matches_torch(cos.device)
+    )
 
 
 def _patch_strict_rocm_rotary_embedding(rotary_cls: type[Any]) -> None:
@@ -2380,6 +2401,7 @@ def _patch_qwen3_strict_model(
         if integration is not None:
             integration.record_group_hook(G1, "rmsnorm", "vllm.RMSNorm.forward_cuda")
 
+    cuda_rope: Any = None
     if (
         use_strict_norm
         and rotary_cls is not None
@@ -2389,7 +2411,8 @@ def _patch_qwen3_strict_model(
         rotary_forward = rotary_cls.forward_cuda
         original_rotary = getattr(rotary_cls, _STRICT_ROCM_ROPE_PATCH_MARKER, None)
 
-        cuda_rope = sm90_rope_operator() if integration is not None else None
+        if integration is not None:
+            cuda_rope = sm90_rope_operator()
 
         def routed_rotary(instance: Any, *args: Any, **kwargs: Any):
             assert integration is not None
@@ -2501,9 +2524,45 @@ def _patch_qwen3_strict_model(
             )
             return output
 
+        def sm90_attention_forward(instance, positions, hidden_states):
+            assert integration is not None
+            if (
+                not getattr(instance, _SM90_QK_NORM_ROPE, False)
+                or positions.ndim != 1
+                or hidden_states.ndim != 2
+                or hidden_states.dtype != instance.q_norm.weight.dtype
+            ):
+                return attention_forward(instance, positions, hidden_states)
+            qkv, _ = instance.qkv_proj(hidden_states)
+            q, k, v = qkv.split([instance.q_size, instance.kv_size, instance.kv_size], dim=-1)
+            rotary = instance.rotary_emb
+            query, key = cuda_rope.normalize_and_rotate_pair(
+                q,
+                k,
+                instance.q_norm.weight,
+                instance.k_norm.weight,
+                positions.to(torch.int64),
+                getattr(rotary, _SM90_ROPE_COS),
+                getattr(rotary, _SM90_ROPE_SIN),
+                query_eps=instance.q_norm.variance_epsilon,
+                key_eps=instance.k_norm.variance_epsilon,
+            )
+            integration.record_group_execution(
+                G1, "rmsnorm", "rlkernel.rms_norm.strict.v1", dependency=query
+            )
+            integration.record_group_execution(
+                G1, "rope", "rlkernel.rope.aligned.v1", dependency=key
+            )
+            output, _ = instance.o_proj(instance.attn(query, key, v))
+            return output
+
         def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
             require_rocm_graph_runtime()
             attention_init(instance, *args, **kwargs)
+            if cuda_rope is not None and _sm90_qk_norm_rope_supported(
+                cuda_rope, instance, rms_norm_cls, rotary_cls
+            ):
+                setattr(instance, _SM90_QK_NORM_ROPE, True)
             if use_strict_projections:
                 if getattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, None) != "qkv":
                     setattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, "qkv")
@@ -2537,6 +2596,8 @@ def _patch_qwen3_strict_model(
             and attention_forward is not None
         ):
             set_patch_attribute(target_cls, "forward", strict_attention_forward)
+        elif cuda_rope is not None and attention_forward is not None:
+            set_patch_attribute(target_cls, "forward", sm90_attention_forward)
 
     for target_cls in attention_classes:
         patch_attention_class(target_cls)

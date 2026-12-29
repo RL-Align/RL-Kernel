@@ -19,6 +19,10 @@
 // layout, [tokens, heads * D], for Q and optionally K in one launch. It reads
 // row positions[token] of the cos/sin table, so the caller needs neither the
 // transposes nor a table per call. Both kernels share rotate_pair().
+//
+// qk_norm_rope_token_major_sm90 puts Qwen3's per-head RMSNorm of Q and K in
+// front of that rotation, still in one launch. It gives the bits of
+// torch.nn.functional.rms_norm followed by rope_apply_token_major_sm90.
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -30,13 +34,24 @@
 
 namespace {
 
+// (x1, x2) is one column pair of a head. The compiler may fuse either product of
+// a rotation, and the choice changes the last bit, so the rounding is written out:
+// every kernel here fuses the product with x1.
+__device__ __forceinline__ float rotate_low(float x1, float x2, float c, float sn) {
+  return __fmaf_rn(x1, c, -__fmul_rn(x2, sn));
+}
+
+__device__ __forceinline__ float rotate_high(float x1, float x2, float c, float sn) {
+  return __fmaf_rn(x1, sn, __fmul_rn(x2, c));
+}
+
 template <typename scalar_t>
 __device__ __forceinline__ void rotate_pair(
     const scalar_t* __restrict__ x, scalar_t* __restrict__ out, int half, float c, float sn) {
   const float x1 = static_cast<float>(x[0]);
   const float x2 = static_cast<float>(x[half]);
-  out[0] = static_cast<scalar_t>(x1 * c - x2 * sn);
-  out[half] = static_cast<scalar_t>(x2 * c + x1 * sn);
+  out[0] = static_cast<scalar_t>(rotate_low(x1, x2, c, sn));
+  out[half] = static_cast<scalar_t>(rotate_high(x1, x2, c, sn));
 }
 
 template <typename scalar_t>
@@ -112,6 +127,103 @@ __global__ void rope_token_major_kernel(
   }
 }
 
+// Bits of F.rms_norm for one 128-wide head per warp. PyTorch 2.10 runs
+// vectorized_layer_norm_kernel (ATen/native/cuda/layer_norm_kernel.cu): each of
+// 32 threads adds the squares of four neighbours with FMAs, the warp folds with
+// offsets 16, 8, 4, 2, 1, and the norm is (x * rsqrt(sum / 128 + eps)) * weight.
+// The order does not depend on the number of rows. Rounding is spelled out here
+// because these steps must match another library; the caller compares the result
+// with the installed PyTorch before it uses this kernel.
+constexpr int kNormHeadDim = 128;
+constexpr int kNormWarp = 32;
+constexpr int kNormPerLane = kNormHeadDim / kNormWarp;
+constexpr unsigned kFullWarp = 0xffffffffu;
+
+template <typename scalar_t>
+__global__ void qk_norm_rope_token_major_kernel(
+    const scalar_t* __restrict__ q,         // [tokens, q_heads * 128], row stride q_stride
+    const scalar_t* __restrict__ k,         // [tokens, k_heads * 128], row stride k_stride
+    const scalar_t* __restrict__ q_weight,  // [128]
+    const scalar_t* __restrict__ k_weight,  // [128]
+    const int64_t* __restrict__ positions,  // [tokens], row of the cos/sin table
+    const float* __restrict__ cos,          // [table_rows, 64]
+    const float* __restrict__ sin,          // [table_rows, 64]
+    scalar_t* __restrict__ q_out,
+    scalar_t* __restrict__ k_out,
+    const int64_t tokens,
+    const int64_t q_stride,
+    const int64_t k_stride,
+    const int q_heads,
+    const int k_heads,
+    const int64_t table_rows,
+    const float q_eps,
+    const float k_eps) {
+  constexpr int half = kNormHeadDim / 2;
+  const int lane = threadIdx.x % kNormWarp;
+  const int64_t row =
+      blockIdx.x * static_cast<int64_t>(blockDim.x / kNormWarp) + threadIdx.x / kNormWarp;
+  if (row >= tokens * (q_heads + k_heads)) {
+    return;  // the whole warp leaves
+  }
+  const int64_t token = row / (q_heads + k_heads);
+  const int in_token = static_cast<int>(row - token * (q_heads + k_heads));
+  const bool is_query = in_token < q_heads;
+  const int head = is_query ? in_token : in_token - q_heads;
+  const scalar_t* x =
+      (is_query ? q + token * q_stride : k + token * k_stride) + head * kNormHeadDim;
+  const scalar_t* weight = is_query ? q_weight : k_weight;
+  scalar_t* out = is_query ? q_out + (token * q_heads + head) * kNormHeadDim
+                           : k_out + (token * k_heads + head) * kNormHeadDim;
+
+  float value[kNormPerLane];
+  float sum = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kNormPerLane; ++j) {
+    value[j] = static_cast<float>(x[lane * kNormPerLane + j]);
+    sum = __fmaf_rn(value[j], value[j], sum);
+  }
+#pragma unroll
+  for (int offset = kNormWarp / 2; offset > 0; offset >>= 1) {
+    sum = __fadd_rn(sum, __shfl_down_sync(kFullWarp, sum, offset));
+  }
+  sum = __shfl_sync(kFullWarp, sum, 0);
+  const float rstd = rsqrtf(
+      __fadd_rn(__fmul_rn(sum, 1.0f / kNormHeadDim), is_query ? q_eps : k_eps));
+
+  const int64_t position = positions[token];
+  const bool known = position >= 0 && position < table_rows;
+#pragma unroll
+  for (int j = 0; j < kNormPerLane; ++j) {
+    const int column = lane * kNormPerLane + j;
+    const int i = column % half;
+    // The separate operators store the norm in the input dtype before the rotation.
+    const float own = static_cast<float>(static_cast<scalar_t>(
+        __fmul_rn(__fmul_rn(value[j], rstd), static_cast<float>(weight[column]))));
+    const float other = __shfl_xor_sync(kFullWarp, own, kNormWarp / 2);
+    const float c = known ? cos[position * half + i] : NAN;
+    const float sn = known ? sin[position * half + i] : NAN;
+    out[column] = static_cast<scalar_t>(
+        column < half ? rotate_low(own, other, c, sn) : rotate_high(other, own, c, sn));
+  }
+}
+
+void check_positions_and_table(
+    const torch::Tensor& positions, const torch::Tensor& cos, const torch::Tensor& sin,
+    int64_t head_dim) {
+  TORCH_CHECK(head_dim > 0 && head_dim % 2 == 0, "token-major rope: head_dim must be even");
+  TORCH_CHECK(positions.is_cuda() && positions.dim() == 1 && positions.is_contiguous() &&
+                  positions.scalar_type() == torch::kInt64,
+              "token-major rope: positions must be contiguous int64 [tokens] on CUDA");
+  TORCH_CHECK(cos.dim() == 2 && cos.size(0) > 0 && cos.size(1) == head_dim / 2 &&
+                  sin.sizes() == cos.sizes(),
+              "token-major rope: cos/sin must be [rows, head_dim / 2]");
+  for (const auto& table : {cos, sin}) {
+    TORCH_CHECK(table.is_cuda() && table.device() == positions.device() &&
+                    table.scalar_type() == torch::kFloat32 && table.is_contiguous(),
+                "token-major rope: cos/sin must be contiguous fp32 on the input's device");
+  }
+}
+
 void check_token_major(const torch::Tensor& x, const torch::Tensor& positions, int64_t head_dim) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) > 0 && x.size(1) % head_dim == 0 &&
                   x.stride(1) == 1 && x.size(0) == positions.size(0) &&
@@ -178,18 +290,7 @@ std::tuple<torch::Tensor, torch::Tensor> rope_apply_token_major_sm90(
     torch::Tensor sin,
     int64_t head_dim,
     double sin_sign) {
-  TORCH_CHECK(head_dim > 0 && head_dim % 2 == 0, "token-major rope: head_dim must be even");
-  TORCH_CHECK(positions.is_cuda() && positions.dim() == 1 && positions.is_contiguous() &&
-                  positions.scalar_type() == torch::kInt64,
-              "token-major rope: positions must be contiguous int64 [tokens] on CUDA");
-  TORCH_CHECK(cos.dim() == 2 && cos.size(0) > 0 && cos.size(1) == head_dim / 2 &&
-                  sin.sizes() == cos.sizes(),
-              "token-major rope: cos/sin must be [rows, head_dim / 2]");
-  for (const auto& table : {cos, sin}) {
-    TORCH_CHECK(table.is_cuda() && table.device() == positions.device() &&
-                    table.scalar_type() == torch::kFloat32 && table.is_contiguous(),
-                "token-major rope: cos/sin must be contiguous fp32 on the input's device");
-  }
+  check_positions_and_table(positions, cos, sin, head_dim);
   check_token_major(q, positions, head_dim);
   const bool with_k = k.has_value();
   if (with_k) {
@@ -232,6 +333,72 @@ std::tuple<torch::Tensor, torch::Tensor> rope_apply_token_major_sm90(
             half,
             cos.size(0),
             static_cast<float>(sin_sign));
+      });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {q_out, k_out};
+}
+
+// q and k: [tokens, heads * 128]; q_weight and k_weight: [128] in the same dtype; the rest as in
+// rope_apply_token_major_sm90. Forward only.
+std::tuple<torch::Tensor, torch::Tensor> qk_norm_rope_token_major_sm90(
+    torch::Tensor q,
+    torch::Tensor k,
+    torch::Tensor q_weight,
+    torch::Tensor k_weight,
+    torch::Tensor positions,
+    torch::Tensor cos,
+    torch::Tensor sin,
+    double q_eps,
+    double k_eps) {
+  check_positions_and_table(positions, cos, sin, kNormHeadDim);
+  check_token_major(q, positions, kNormHeadDim);
+  check_token_major(k, positions, kNormHeadDim);
+  TORCH_CHECK(k.scalar_type() == q.scalar_type(), "qk-norm rope: Q and K dtypes differ");
+  // The arithmetic is FP32, while F.rms_norm would use FP64 for FP64 rows.
+  TORCH_CHECK(q.scalar_type() != torch::kFloat64, "qk-norm rope: FP64 is not supported");
+  for (const auto& weight : {q_weight, k_weight}) {
+    TORCH_CHECK(weight.is_cuda() && weight.device() == q.device() && weight.dim() == 1 &&
+                    weight.size(0) == kNormHeadDim && weight.is_contiguous() &&
+                    weight.scalar_type() == q.scalar_type(),
+                "qk-norm rope: weights must be contiguous [128] in the dtype of Q and K");
+  }
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
+  auto q_out = torch::empty(q.sizes(), q.options());
+  auto k_out = torch::empty(k.sizes(), k.options());
+  const int64_t tokens = q.size(0);
+  if (tokens == 0) {
+    return {q_out, k_out};
+  }
+
+  const int q_heads = static_cast<int>(q.size(1) / kNormHeadDim);
+  const int k_heads = static_cast<int>(k.size(1) / kNormHeadDim);
+  const int threads = 256;
+  const int64_t rows_per_block = threads / kNormWarp;
+  const int64_t blocks = (tokens * (q_heads + k_heads) + rows_per_block - 1) / rows_per_block;
+  auto stream = at::cuda::getCurrentCUDAStream();
+
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::ScalarType::Half, at::ScalarType::BFloat16, q.scalar_type(),
+      "qk_norm_rope_token_major_sm90", [&] {
+        qk_norm_rope_token_major_kernel<scalar_t><<<blocks, threads, 0, stream>>>(
+            q.data_ptr<scalar_t>(),
+            k.data_ptr<scalar_t>(),
+            q_weight.data_ptr<scalar_t>(),
+            k_weight.data_ptr<scalar_t>(),
+            positions.data_ptr<int64_t>(),
+            cos.data_ptr<float>(),
+            sin.data_ptr<float>(),
+            q_out.data_ptr<scalar_t>(),
+            k_out.data_ptr<scalar_t>(),
+            tokens,
+            q.stride(0),
+            k.stride(0),
+            q_heads,
+            k_heads,
+            cos.size(0),
+            static_cast<float>(q_eps),
+            static_cast<float>(k_eps));
       });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {q_out, k_out};
