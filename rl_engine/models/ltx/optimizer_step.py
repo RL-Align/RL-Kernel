@@ -50,8 +50,10 @@ def apply_update(
     moves the LR once per process, so four of them end the schedule after a quarter of the updates.
 
     Not checked: gradients that are all zero, that belong to another step, that were rounded to
-    another dtype before, or that are swapped between factors of one shape; NaN in a factor or a
-    moment. The caller must rule these out.
+    another dtype before, or that are swapped between factors of one shape; NaN in a factor. The
+    caller must rule these out, and also answers for optimizer and scheduler state that it restores:
+    step counts, moments, LR and settings of another run, or moments that are NaN or were rounded,
+    are used as they are.
     """
     if scheduler.optimizer is not optimizer:
         raise ValueError("the scheduler belongs to another optimizer")

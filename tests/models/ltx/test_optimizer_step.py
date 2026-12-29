@@ -374,9 +374,13 @@ def test_strict_run(monkeypatch):
 def test_supplied_gradients_are_kept(max_norm):
     """The caller's tensors never change, and names decide which factor gets which gradient.
 
-    Without a limit, ``grad`` holds the supplied values.
+    Without a limit, ``grad`` holds the supplied values. Half of the gradients are row-major, as
+    autograd stores them: ``contiguous()`` returns those without a copy.
     """
     gradients = supplied_gradients("cpu")[0]
+    for name in list(gradients)[::2]:
+        gradients[name] = gradients[name].contiguous()
+    assert {g.is_contiguous() for g in gradients.values()} == {True, False}
     copies = {name: g.clone() for name, g in gradients.items()}
     model = adapted_model("cpu")
     another_order = dict(reversed(gradients.items()))
