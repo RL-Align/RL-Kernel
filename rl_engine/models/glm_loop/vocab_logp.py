@@ -47,6 +47,8 @@ GLM54_VOCAB_SIZE = 154880
 GLM54_DEFAULT_PADDED_VOCAB = 155648  # 152 * 1024; divisible by 64 tiles and TP1/2/4/8
 GLM54_FINAL_RMSNORM_EPS = 1e-5
 GLM54_DEFAULT_NUM_VOCAB_TILES = 64
+GLM54_PAD_TOKEN_ID = 154820
+GLM54_EOS_TOKEN_IDS = (154820, 154827, 154829)
 
 
 def even_vocab_shard_bounds(
@@ -232,6 +234,8 @@ class _DetLMHeadFn(torch.autograd.Function):
         x_2d: Tensor,
         weight: Tensor,
         use_sm90: bool,
+        use_cublaslt: bool,
+        tile_width: int,
         tp_group: Any,
         tp_world_size: int,
         shard_widths: tuple[int, ...],
@@ -239,11 +243,27 @@ class _DetLMHeadFn(torch.autograd.Function):
         xc = x_2d.detach().contiguous()
         wc = weight.detach().contiguous()
         if use_sm90:
-            out = det_gemm_linear(xc, wc, native_op=_C.det_gemm_fwd_rhs_transposed)
+            if use_cublaslt and tile_width > 0 and wc.shape[0] > tile_width:
+                local_tiles = wc.shape[0] // tile_width
+                out = torch.cat(
+                    [
+                        det_gemm_linear(
+                            xc,
+                            wc.narrow(0, i * tile_width, tile_width).contiguous(),
+                            native_op=_C.det_gemm_fwd_rhs_transposed,
+                        )
+                        for i in range(local_tiles)
+                    ],
+                    dim=1,
+                )
+            else:
+                out = det_gemm_linear(xc, wc, native_op=_C.det_gemm_fwd_rhs_transposed)
         else:
             out = _triton_tree_gemm(xc, wc.t().contiguous())
         ctx.save_for_backward(xc, wc)
         ctx.use_sm90 = use_sm90
+        ctx.use_cublaslt = bool(use_cublaslt)
+        ctx.tile_width = int(tile_width)
         ctx.tp_group = tp_group
         ctx.tp_world_size = int(tp_world_size)
         ctx.shard_widths = tuple(int(w) for w in shard_widths)
@@ -256,7 +276,21 @@ class _DetLMHeadFn(torch.autograd.Function):
         dx = dw = None
         if ctx.needs_input_grad[0]:
             if ctx.use_sm90:
-                dx = det_gemm_linear_input_gradient(dy, wc, native_op=_C.det_gemm_fwd)
+                if ctx.use_cublaslt and ctx.tile_width > 0:
+                    # Canonical vocab-tile binary-tree reduction matches TP1 == TP2/4/8
+                    # bit-for-bit on SM90 cuBLASLt (which otherwise rounds once per shard).
+                    local_tiles = wc.shape[0] // ctx.tile_width
+                    parts = [
+                        det_gemm_linear_input_gradient(
+                            dy.narrow(1, i * ctx.tile_width, ctx.tile_width).contiguous(),
+                            wc.narrow(0, i * ctx.tile_width, ctx.tile_width).contiguous(),
+                            native_op=_C.det_gemm_fwd,
+                        )
+                        for i in range(local_tiles)
+                    ]
+                    dx = _reduce_dx_tree(parts)
+                else:
+                    dx = det_gemm_linear_input_gradient(dy, wc, native_op=_C.det_gemm_fwd)
             else:
                 dx = _triton_tree_gemm(dy, wc)
             if ctx.tp_world_size > 1:
@@ -268,10 +302,26 @@ class _DetLMHeadFn(torch.autograd.Function):
                 dx = _reduce_dx_tree(gathered)
         if ctx.needs_input_grad[1]:
             if ctx.use_sm90:
-                dw = det_gemm_linear_weight_gradient(xc, dy, native_op=_C.det_gemm_db_transposed)
+                if ctx.use_cublaslt and ctx.tile_width > 0 and wc.shape[0] > ctx.tile_width:
+                    local_tiles = wc.shape[0] // ctx.tile_width
+                    dw = torch.cat(
+                        [
+                            det_gemm_linear_weight_gradient(
+                                xc,
+                                dy.narrow(1, i * ctx.tile_width, ctx.tile_width).contiguous(),
+                                native_op=_C.det_gemm_db_transposed,
+                            )
+                            for i in range(local_tiles)
+                        ],
+                        dim=0,
+                    )
+                else:
+                    dw = det_gemm_linear_weight_gradient(
+                        xc, dy, native_op=_C.det_gemm_db_transposed
+                    )
             else:
                 dw = _triton_tree_gemm(dy.t().contiguous(), xc)
-        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+        if xc.shape[0] > 0 and (ctx.needs_input_grad[0] or ctx.needs_input_grad[1]):
             record_backward(
                 "glm54_lm_head",
                 kernel_id=(
@@ -282,7 +332,7 @@ class _DetLMHeadFn(torch.autograd.Function):
                 impl="exact_glm54_det_lm_head_bwd",
                 family="cuda" if ctx.use_sm90 else "triton",
             )
-        return dx, dw, None, None, None, None
+        return dx, dw, None, None, None, None, None, None
 
 
 def glm54_final_norm_lm_head_logp(
@@ -348,6 +398,33 @@ def glm54_final_norm_lm_head_logp(
     use_sm90 = _sm90_det_gemm_ready(hidden_states.device)
     if not use_sm90 and not _TRITON_AVAILABLE:
         raise RuntimeError("GLM-5.4 LM head requires SM90 det_gemm or Triton K-tree GEMM")
+    use_cublaslt = bool(use_sm90 and det_gemm_backend() == "cublaslt_nosplitk")
+    tile_width = 0
+    if use_cublaslt:
+        if num_vocab_tiles <= 0 or (num_vocab_tiles & (num_vocab_tiles - 1)) != 0:
+            raise ValueError(
+                "SM90 cublaslt_nosplitk cross-TP parity requires power-of-2 "
+                f"num_vocab_tiles, got {num_vocab_tiles}"
+            )
+        padded_vocab = contract.sharding.padded_vocab_size
+        if padded_vocab % num_vocab_tiles != 0:
+            raise ValueError(
+                f"num_vocab_tiles={num_vocab_tiles} must divide "
+                f"padded_vocab_size={padded_vocab}"
+            )
+        tile_width = padded_vocab // num_vocab_tiles
+        local_vocab = end - start
+        if local_vocab % tile_width != 0:
+            raise ValueError(
+                f"local vocab shard width ({local_vocab}) must be a multiple of "
+                f"tile_width ({tile_width})"
+            )
+        local_tiles = local_vocab // tile_width
+        if local_tiles < 1 or (local_tiles & (local_tiles - 1)) != 0:
+            raise ValueError(
+                f"SM90 cublaslt_nosplitk requires a power-of-2 local tile count, "
+                f"got {local_tiles} (local_vocab={local_vocab}, tile_width={tile_width})"
+            )
 
     # Pass mask=None to RMSNorm so inactive-row LSE derivatives remain intact;
     # CudaVocabParallelLogprobOp already suppresses inactive selected-logp gradients.
@@ -359,6 +436,8 @@ def glm54_final_norm_lm_head_logp(
         normed,
         lm_head_weight,
         use_sm90,
+        use_cublaslt,
+        tile_width,
         tp_group,
         contract.sharding.tp_world_size,
         shard_widths,
@@ -403,8 +482,10 @@ __all__ = [
     "CONTRACT",
     "GLM54_DEFAULT_NUM_VOCAB_TILES",
     "GLM54_DEFAULT_PADDED_VOCAB",
+    "GLM54_EOS_TOKEN_IDS",
     "GLM54_FINAL_RMSNORM_EPS",
     "GLM54_HIDDEN_SIZE",
+    "GLM54_PAD_TOKEN_ID",
     "GLM54_VOCAB_SIZE",
     "even_vocab_shard_bounds",
     "glm54_final_norm_lm_head_logp",

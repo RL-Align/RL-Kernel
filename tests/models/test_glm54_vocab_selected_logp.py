@@ -24,8 +24,10 @@ from rl_engine.contracts.operators.logprob import LogprobContractError
 from rl_engine.models.glm_loop.vocab_logp import (
     GLM54_DEFAULT_NUM_VOCAB_TILES,
     GLM54_DEFAULT_PADDED_VOCAB,
+    GLM54_EOS_TOKEN_IDS,
     GLM54_FINAL_RMSNORM_EPS,
     GLM54_HIDDEN_SIZE,
+    GLM54_PAD_TOKEN_ID,
     GLM54_VOCAB_SIZE,
     _reduce_dx_tree,
     _validate_tp_dx_reduction,
@@ -85,16 +87,21 @@ def _limit(op_class: str, dtype: torch.dtype, *, gradient: bool = False):
 
 
 def test_glm54_shift_response_targets_eos_and_contract_cpu():
-    """Verify shifted response alignment, first response target, EOS, and fail-closed checks."""
-    eos_id = GLM54_VOCAB_SIZE - 1
-    # Sequence: 3 prompt tokens [10, 20, 30], 3 response tokens [77440, 100, eos_id], 1 pad.
-    token_ids = torch.tensor([[10, 20, 30, 77440, 100, eos_id, 0]], dtype=torch.long)
-    response_mask = torch.tensor([[False, False, False, True, True, True, False]])
+    """Verify shifted response alignment, first response target, real EOS IDs, and guards."""
+    assert GLM54_PAD_TOKEN_ID == 154820
+    assert GLM54_EOS_TOKEN_IDS == (154820, 154827, 154829)
+    # Test all three actual GLM-5.4 EOS token IDs ([154820, 154827, 154829]) and pad ID (154820).
+    for eos_id in GLM54_EOS_TOKEN_IDS:
+        # Sequence: 3 prompt tokens [10, 20, 30], 3 response tokens [77440, 100, eos_id], 1 pad.
+        token_ids = torch.tensor(
+            [[10, 20, 30, 77440, 100, eos_id, GLM54_PAD_TOKEN_ID]], dtype=torch.long
+        )
+        response_mask = torch.tensor([[False, False, False, True, True, True, False]])
 
-    targets, active = shift_response_targets(token_ids, response_mask)
-    # Logit position 2 predicts the first response token (77440); position 4 predicts EOS.
-    assert active.tolist() == [[False, False, True, True, True, False]]
-    assert targets.tolist() == [[-100, -100, 77440, 100, eos_id, -100]]
+        targets, active = shift_response_targets(token_ids, response_mask)
+        # Logit position 2 predicts the first response token (77440); position 4 predicts EOS.
+        assert active.tolist() == [[False, False, True, True, True, False]]
+        assert targets.tolist() == [[-100, -100, 77440, 100, eos_id, -100]]
 
     # Contract bounds divide GLM-5.4 unpadded (154,880) and padded (155,648) across TP 1/2/4/8.
     for vocab in (GLM54_VOCAB_SIZE, GLM54_DEFAULT_PADDED_VOCAB):
@@ -161,13 +168,26 @@ def test_glm54_tp_dx_reduction_and_shard_bounds_guards_cpu(monkeypatch):
 def test_glm54_final_norm_lm_head_logp_vs_fp64_and_padding_isolation(padded_vocab):
     """Qualify full H=6,144, eps=1e-5, V=154,880 (and padded 155,648) forward & backward."""
     hidden = GLM54_HIDDEN_SIZE
-    eos_id = GLM54_VOCAB_SIZE - 1
-    # 10 positions: 2 prompt (inactive), 7 active (shard boundaries + first response + EOS), 1 pad.
+    # 12 positions: 2 prompt (inactive), 9 active (shard boundaries + first response +
+    # all 3 actual GLM-5.4 EOS token IDs 154820/154827/154829), 1 trailing pad (154820).
     token_ids = torch.tensor(
-        [5, 12, 0, 19359, 19360, 38720, 77439, 77440, eos_id, 99, 0], dtype=torch.long
+        [
+            5,
+            12,
+            0,
+            19359,
+            19360,
+            38720,
+            77439,
+            77440,
+            *GLM54_EOS_TOKEN_IDS,
+            GLM54_VOCAB_SIZE - 1,
+            GLM54_PAD_TOKEN_ID,
+        ],
+        dtype=torch.long,
     )
     response_mask = torch.tensor(
-        [False, False, False, True, True, True, True, True, True, True, False]
+        [False, False, False, True, True, True, True, True, True, True, True, True, False]
     )
     targets_cpu, active_cpu = shift_response_targets(token_ids, response_mask)
     targets = targets_cpu.cuda()
@@ -426,8 +446,8 @@ def _glm54_tp_worker(rank, world_size, init_method, result_queue, padded_vocab):
         bounds = even_vocab_shard_bounds(padded_vocab, world_size)
         start, end = bounds[rank]
 
-        # Build targets hitting every rank's start & end-1 boundary, EOS, plus an inactive row.
-        boundary_targets = [0, GLM54_VOCAB_SIZE - 1]
+        # Build targets hitting every rank's start & end-1 boundary, real EOS IDs, plus inactive.
+        boundary_targets = [0, *GLM54_EOS_TOKEN_IDS, GLM54_VOCAB_SIZE - 1]
         for s, e in bounds:
             if s < GLM54_VOCAB_SIZE:
                 boundary_targets.append(s)
@@ -588,7 +608,7 @@ def _glm54_end_to_end_tp2_worker(rank, init_method, result_queue):
         start, end = bounds[rank]
 
         g = torch.Generator(device="cpu").manual_seed(2802)
-        num_tokens = 6
+        num_tokens = 8
         x = torch.randn((num_tokens, hidden), generator=g).to(device=device, dtype=torch.bfloat16)
         w_norm = (1.0 + 0.1 * torch.randn((hidden,), generator=g)).to(
             device=device, dtype=torch.bfloat16
@@ -597,9 +617,9 @@ def _glm54_end_to_end_tp2_worker(rank, init_method, result_queue):
             device=device, dtype=torch.bfloat16
         )
         targets = torch.tensor(
-            [-100, 0, 77439, 77440, vocab - 1, -100], device=device, dtype=torch.long
+            [-100, 0, 77439, 77440, *GLM54_EOS_TOKEN_IDS, -100], device=device, dtype=torch.long
         )
-        active = (False, True, True, True, True, False)
+        active = (False, True, True, True, True, True, True, False)
 
         c_tp = glm54_logprob_contract(
             num_tokens=num_tokens,
@@ -690,6 +710,181 @@ def test_glm54_end_to_end_final_norm_lm_head_logp_tp2_bitwise_equal_to_tp1():
                     p.terminate()
     for r in results:
         assert r["ok"], r.get("traceback")
+        assert r["logp_match"] and r["lse_match"]
+        assert r["dx_match"] and r["dwn_match"] and r["dwlm_match"]
+    for p in procs:
+        assert p.exitcode == 0
+
+
+def _glm54_sm90_cublaslt_sim_tp2_worker(rank, init_method, result_queue):
+    import torch.distributed as dist
+
+    from rl_engine.models.glm_loop import vocab_logp as vlp
+
+    try:
+        torch.cuda.set_device(rank)
+        device = torch.device(f"cuda:{rank}")
+        dist.init_process_group(backend="nccl", init_method=init_method, world_size=2, rank=rank)
+
+        # Simulate SM90 cublaslt_nosplitk (full-K FP32 accumulation + single BF16 cast per call).
+        orig_ready = vlp._sm90_det_gemm_ready
+        orig_backend = vlp.det_gemm_backend
+        orig_fwd = vlp.det_gemm_linear
+        orig_dx = vlp.det_gemm_linear_input_gradient
+        orig_dw = vlp.det_gemm_linear_weight_gradient
+
+        def _sim_fwd(a: torch.Tensor, w: torch.Tensor, *, native_op=None) -> torch.Tensor:
+            del native_op
+            return (a.float() @ w.float().t()).bfloat16()
+
+        def _sim_dx(dy: torch.Tensor, w: torch.Tensor, *, native_op=None) -> torch.Tensor:
+            del native_op
+            return (dy.float() @ w.float()).bfloat16()
+
+        def _sim_dw(a: torch.Tensor, dy: torch.Tensor, *, native_op=None) -> torch.Tensor:
+            del native_op
+            return (dy.float().t() @ a.float()).bfloat16()
+
+        vlp._sm90_det_gemm_ready = lambda device=None: True
+        vlp.det_gemm_backend = lambda: "cublaslt_nosplitk"
+        vlp.det_gemm_linear = _sim_fwd
+        vlp.det_gemm_linear_input_gradient = _sim_dx
+        vlp.det_gemm_linear_weight_gradient = _sim_dw
+        try:
+            hidden = 256
+            vocab = 4096
+            num_tiles = 64
+            bounds = even_vocab_shard_bounds(vocab, 2)
+            start, end = bounds[rank]
+
+            g = torch.Generator(device="cpu").manual_seed(2890)
+            num_tokens = 6
+            x = torch.randn((num_tokens, hidden), generator=g).to(
+                device=device, dtype=torch.bfloat16
+            )
+            w_norm = (1.0 + 0.1 * torch.randn((hidden,), generator=g)).to(
+                device=device, dtype=torch.bfloat16
+            )
+            w_lm_full = (torch.randn((vocab, hidden), generator=g) / math.sqrt(hidden)).to(
+                device=device, dtype=torch.bfloat16
+            )
+            targets = torch.tensor([-100, 0, 2047, 2048, vocab - 1, -100], device=device)
+            active = (False, True, True, True, True, False)
+
+            # Non-vacuous check: untiled single-K GEMM genuinely differs from 2-shard BF16 sum.
+            dy_probe = torch.randn((num_tokens, vocab), generator=g).to(
+                device=device, dtype=torch.bfloat16
+            )
+            dx_untiled_tp1 = _sim_dx(dy_probe, w_lm_full)
+            dx_untiled_tp2 = _sim_dx(dy_probe[:, : vocab // 2], w_lm_full[: vocab // 2]) + _sim_dx(
+                dy_probe[:, vocab // 2 :], w_lm_full[vocab // 2 :]
+            )
+            untiled_differs = not bool((_bits(dx_untiled_tp1) == _bits(dx_untiled_tp2)).all())
+
+            c_tp = glm54_logprob_contract(
+                num_tokens=num_tokens,
+                active_mask=active,
+                tp_rank=rank,
+                tp_world_size=2,
+                real_vocab_size=vocab,
+                padded_vocab_size=vocab,
+                vocab_shard_bounds=bounds,
+                dtype="bf16",
+            )
+            x_tp = x.detach().clone().requires_grad_(True)
+            wn_tp = w_norm.detach().clone().requires_grad_(True)
+            wlm_tp = w_lm_full[start:end].detach().contiguous().clone().requires_grad_(True)
+            lp_tp, lse_tp = glm54_final_norm_lm_head_logp(
+                x_tp,
+                wn_tp,
+                wlm_tp,
+                targets,
+                contract=c_tp,
+                tp_group=dist.group.WORLD,
+                eps=GLM54_FINAL_RMSNORM_EPS,
+                num_vocab_tiles=num_tiles,
+            )
+            (lp_tp.sum() + 0.5 * lse_tp.sum()).backward()
+
+            c_one = glm54_logprob_contract(
+                num_tokens=num_tokens,
+                active_mask=active,
+                tp_rank=0,
+                tp_world_size=1,
+                real_vocab_size=vocab,
+                padded_vocab_size=vocab,
+                dtype="bf16",
+            )
+            x_one = x.detach().clone().requires_grad_(True)
+            wn_one = w_norm.detach().clone().requires_grad_(True)
+            wlm_one = w_lm_full.detach().clone().requires_grad_(True)
+            lp_one, lse_one = glm54_final_norm_lm_head_logp(
+                x_one,
+                wn_one,
+                wlm_one,
+                targets,
+                contract=c_one,
+                eps=GLM54_FINAL_RMSNORM_EPS,
+                num_vocab_tiles=num_tiles,
+            )
+            (lp_one.sum() + 0.5 * lse_one.sum()).backward()
+
+            result_queue.put(
+                {
+                    "ok": True,
+                    "rank": rank,
+                    "untiled_differs": untiled_differs,
+                    "logp_match": bool((_bits(lp_tp) == _bits(lp_one)).all()),
+                    "lse_match": bool((_bits(lse_tp) == _bits(lse_one)).all()),
+                    "dx_match": bool((_bits(x_tp.grad) == _bits(x_one.grad)).all()),
+                    "dwn_match": bool((_bits(wn_tp.grad) == _bits(wn_one.grad)).all()),
+                    "dwlm_match": bool(
+                        (_bits(wlm_tp.grad) == _bits(wlm_one.grad[start:end])).all()
+                    ),
+                }
+            )
+        finally:
+            vlp._sm90_det_gemm_ready = orig_ready
+            vlp.det_gemm_backend = orig_backend
+            vlp.det_gemm_linear = orig_fwd
+            vlp.det_gemm_linear_input_gradient = orig_dx
+            vlp.det_gemm_linear_weight_gradient = orig_dw
+    except Exception:  # pragma: no cover
+        result_queue.put({"ok": False, "rank": rank, "traceback": traceback.format_exc()})
+        raise
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@_requires_gpus(2)
+def test_glm54_end_to_end_sm90_cublaslt_sim_tp2_bitwise_equal_to_tp1():
+    """Canonical vocab-tile tree keeps TP2 == TP1 bit-identical under single-K cuBLASLt."""
+    ctx = mp.get_context("spawn")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        init_method = (Path(tmpdir) / "nccl_init_sm90_sim").as_uri()
+        q = ctx.Queue()
+        procs = [
+            ctx.Process(
+                target=_glm54_sm90_cublaslt_sim_tp2_worker,
+                args=(rank, init_method, q),
+            )
+            for rank in range(2)
+        ]
+        results = []
+        try:
+            for p in procs:
+                p.start()
+            for _ in range(2):
+                results.append(q.get(timeout=_SPAWN_TIMEOUT_S))
+        finally:
+            for p in procs:
+                p.join(timeout=30)
+                if p.is_alive():
+                    p.terminate()
+    for r in results:
+        assert r["ok"], r.get("traceback")
+        assert r["untiled_differs"], "probe should distinguish untiled TP1 vs TP2 cuBLASLt rounding"
         assert r["logp_match"] and r["lse_match"]
         assert r["dx_match"] and r["dwn_match"] and r["dwlm_match"]
     for p in procs:
