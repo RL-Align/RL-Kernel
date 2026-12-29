@@ -19,6 +19,7 @@ a request with another temperature is rejected rather than reported differently.
 """
 
 from collections.abc import Callable
+from typing import Any
 
 import torch
 from sglang.srt.layers.logits_processor import LogitsMetadata
@@ -35,6 +36,9 @@ class StrictHead:
     ``valid_logits(hidden)``: softcapped FP32 ``[T, valid vocab]`` (what SGLang samples
     from, padded with ``-inf`` to ``padded`` columns); ``selected_logprob(hidden, ids)``:
     the FP32 selected-token logprob at temperature 1 exactly as ``forward_full`` reports it.
+    ``sampling_logits(hidden)`` returns the padded logits and the ``lse`` of the same rows, or
+    None; ``sampled_logprob(hidden, ids, lse)`` is then ``selected_logprob`` bit for bit,
+    without a second pass over the vocabulary.
     """
 
     def __init__(
@@ -42,15 +46,42 @@ class StrictHead:
         valid_logits: Callable[[torch.Tensor], torch.Tensor],
         selected_logprob: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
         padded: int,
+        width: int,
+        sampling_logits: Callable[[torch.Tensor], Any] | None = None,
+        sampled_logprob: Callable[..., torch.Tensor] | None = None,
     ):
         self.valid_logits = valid_logits
         self.selected_logprob = selected_logprob
         self.padded = padded
+        self.width = width  # hidden size
+        self.sampling_logits = sampling_logits
+        self.sampled_logprob = sampled_logprob
 
     def pad(self, valid: torch.Tensor) -> torch.Tensor:
         out = valid.new_full((valid.shape[0], self.padded), float("-inf"))
         out[:, : valid.shape[1]] = valid
         return out
+
+
+# ``lse`` travels with the hidden rows it belongs to, as raw bits in extra BF16 columns: the
+# hidden_states field is what survives a CUDA-graph replay and its slicing to the live rows.
+# Eight columns keep the rows 16-byte aligned for the GEMM.
+_LSE_COLS = 8
+
+
+def pack_lse(hidden: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
+    """``[T, H + 8]`` BF16: the hidden rows, then the bits of the FP32 ``lse`` (four copies)."""
+    if hidden.dtype != torch.bfloat16 or lse.dtype != torch.float32:
+        raise TypeError("expected BF16 hidden rows and FP32 lse")
+    bits = lse[:, None].expand(-1, _LSE_COLS // 2).contiguous().view(torch.bfloat16)
+    return torch.cat((hidden, bits), dim=1)
+
+
+def unpack_lse(packed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(hidden view, lse)`` of :func:`pack_lse`."""
+    width = packed.shape[1] - _LSE_COLS
+    lse = packed[:, width : width + 2].contiguous().view(torch.float32)[:, 0]
+    return packed[:, :width], lse
 
 
 def _last_rows(forward_batch: ForwardBatch) -> torch.Tensor | None:
@@ -66,14 +97,17 @@ class StrictLogitsProcessor(Inkling2LogitsProcessor):
     from their hidden by the sampler hook."""
 
     rlk_head: StrictHead
-    _rlk_sample: tuple[int, torch.Tensor] | None = None
+    _rlk_sample: tuple[int, torch.Tensor, bool] | None = None  # rows, logits, already padded
 
     def _compute_lm_head(self, hidden_states, lm_head, embedding_bias=None, *, out=None):
         if embedding_bias is not None:
             raise RuntimeError("strict Inkling2 head has no embedding bias")
         sample = self._rlk_sample
         if sample is not None and sample[0] == hidden_states.shape[0]:
-            logits = self.rlk_head.pad(sample[1])  # the sampled rows' logits, already computed
+            # the sampled rows' logits, already computed; handed out once, SGLang may edit them
+            logits = sample[1] if sample[2] else self.rlk_head.pad(sample[1])
+            if sample[2]:
+                self._rlk_sample = None
         else:
             logits = self.rlk_head.pad(self.rlk_head.valid_logits(hidden_states))
         if out is not None and out.shape == logits.shape and out.dtype == logits.dtype:
@@ -98,9 +132,17 @@ class StrictLogitsProcessor(Inkling2LogitsProcessor):
         last = _last_rows(forward_batch)
         sample_hidden = hidden_states if last is None else hidden_states[last]
         head = self.rlk_head
-        valid = head.valid_logits(sample_hidden)
-        # with input logprobs SGLang computes logits for other rows too: no reuse there
-        self._rlk_sample = None if input_logprobs else (valid.shape[0], valid)
+        lse = None
+        if input_logprobs:
+            # SGLang computes logits for other rows too: no reuse there
+            self._rlk_sample = None
+        else:
+            fused = None if head.sampling_logits is None else head.sampling_logits(sample_hidden)
+            if fused is None:
+                self._rlk_sample = (sample_hidden.shape[0], head.valid_logits(sample_hidden), False)
+            else:
+                logits, lse = fused
+                self._rlk_sample = (sample_hidden.shape[0], logits, True)
         try:
             output = super().forward(
                 input_ids,
@@ -125,7 +167,8 @@ class StrictLogitsProcessor(Inkling2LogitsProcessor):
 
         if output.hidden_states is not None:
             raise RuntimeError("strict Inkling2 does not serve return_hidden_states")
-        output.hidden_states = sample_hidden  # the sampler hook's input (survives a replay)
+        # the sampler hook's input (survives a replay)
+        output.hidden_states = sample_hidden if lse is None else pack_lse(sample_hidden, lse)
         emit = getattr(self, "rlk_emit", None)
         if emit is not None:  # captured: replays of this graph write their readback lines
             _STRICT["replay_emit"] = emit
@@ -219,7 +262,13 @@ def install_sampler_hook() -> None:
         if return_logprob:
             # a replayed graph serves the first rows of the captured batch
             rows = hidden[: ids.shape[0]]
-            logits_output.next_token_logprobs = head.selected_logprob(rows, ids.to(torch.int64))
+            ids64 = ids.to(torch.int64)
+            if rows.shape[1] == head.width:
+                logprobs = head.selected_logprob(rows, ids64)
+            else:
+                rows, lse = unpack_lse(rows)
+                logprobs = head.sampled_logprob(rows, ids64, lse)
+            logits_output.next_token_logprobs = logprobs
         if not getattr(logits_output, EAGER, False) and _STRICT.get("replay_emit") is not None:
             _STRICT["replay_emit"](ids.shape[0])
         return ids

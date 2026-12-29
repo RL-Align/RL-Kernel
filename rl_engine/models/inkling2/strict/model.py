@@ -58,6 +58,9 @@ from rl_engine.models.inkling2.message_gates import GateWeights
 from rl_engine.models.inkling2.message_gates import (
     blend_cross_pass_message_rmsnorm_strict as blend_rmsnorm,
 )
+from rl_engine.models.inkling2.message_gates import (
+    blend_cross_pass_messages_rmsnorm_strict as blend_rmsnorms,
+)
 from rl_engine.models.inkling2.norm_clip import inkling_rmsnorm_tree_strict as rmsnorm_tree
 from rl_engine.models.inkling2.sink_gate import (
     apply_attention_sink_gate_strict as apply_attention_sink_gate,
@@ -78,6 +81,7 @@ from .layout import (
 )
 from .moe import get_moe_backend
 from .ops import (
+    PackedWeights,
     det_linear,
     det_linear_multi,
     gemm_kernel_id,
@@ -96,6 +100,7 @@ BACKEND_ID = "rl_engine.inkling2.strict"
 _V_NORM_EPS = 1e-6
 MUTATION_FALLBACK = "diagnostic_mutation"
 _LOGIT_ROWS = 1024
+_SIDE_STREAM_ROWS = 512  # a larger batch already fills the GPU
 
 
 @dataclass
@@ -127,6 +132,7 @@ class _ForwardContext:
         self.kernel_id = ""
         self.overrides: list[str] = []
         self.mutation = mutation
+        self.side_stream: torch.cuda.Stream | None = None  # see StrictInkling2Model.side_stream
 
     def call(self, site: str, visit: int | None, fn: Callable[..., Any], *args, **kwargs):
         """Run ``fn`` at a named site; a mutation may replace the call (diagnostics only)."""
@@ -189,11 +195,30 @@ class StrictInkling2Model:
         follows ``RL_KERNEL_INKLING2_ARITH`` (and its per-operator overrides) at
         every forward, so the trainer and the engine switch together."""
         self.weights = weights
+        self.packed_q: PackedWeights | None = None
+        # An engine may set a second stream. A captured decode batch then computes V and the
+        # relative logits of a visit on it, beside K: neither reads the other's output, and
+        # a small batch leaves most of the GPU idle. Same kernels, so the same bits.
+        self.side_stream: torch.cuda.Stream | None = None
         self.config: StrictInkling2Config = weights.config
         self.device = weights.embed.device
         self.attention_backend = attention_backend
         self.moe_backend = moe_backend
         self._topology = read_topology(self.device, {}, platform="cuda")
+
+    def pack_query_projections(self) -> None:
+        """Hold each layer's ``[wq, wr, gate, sink]`` concatenated instead of per visit.
+
+        Only for an engine that calls :meth:`refresh_packed_weights` after every
+        weight update; the same values, so the same bits.
+        """
+        self.packed_q = PackedWeights(
+            [[lw.wq, lw.wr, lw.gate, lw.sink] for lw in self.weights.layers]
+        )
+
+    def refresh_packed_weights(self) -> None:
+        if self.packed_q is not None:
+            self.packed_q.refresh()
 
     def _backends(self) -> tuple[str, Callable[..., Any], Callable[..., Any], str, list[str]]:
         """(arith, attention backend, MoE backend, kernel id, overrides) for one forward.
@@ -233,6 +258,11 @@ class StrictInkling2Model:
     # ------------------------------------------------------------- sub-blocks
     def _conv(self, ctx: _ForwardContext, visit: Visit, stream: str, x, kernel, **dyn):
         layout, cache = ctx.layout, ctx.cache
+        if ctx.v2 and cache is not None and hasattr(cache, "conv_state_ref"):
+            # The engine's state pool is read and rewritten in place: no gather, no scatter.
+            ref = cache.conv_state_ref(visit.logical, stream)
+            if ref is not None:
+                return self._conv_in_place(ctx, visit, stream, x, kernel, ref, **dyn)
         state = None if cache is None else cache.conv_state(visit.logical, stream)
         if ctx.v2:
             # WS1 packed short convolution: no per-row history gather.
@@ -279,6 +309,85 @@ class StrictInkling2Model:
             f"short_conv.{stream}", visit.logical, short_conv, x, history, layout.pos, kernel, **dyn
         )
 
+    def _conv_kv(self, ctx: _ForwardContext, visit: Visit, k, v, k_kernel, v_kernel, **kw):
+        """The k and v convolutions of one visit: one launch pair when the engine's state pools
+        can be addressed in place (and no diagnostic mutation wraps the call), else two calls."""
+        cache = ctx.cache
+        if (
+            ctx.v2
+            and ctx.mutation is None
+            and cache is not None
+            and hasattr(cache, "conv_state_ref")
+        ):
+            refs = (
+                cache.conv_state_ref(visit.logical, "k"),
+                cache.conv_state_ref(visit.logical, "v"),
+            )
+            if refs[0] is not None and refs[1] is not None and refs[0][1] is refs[1][1]:
+                from rl_engine.models.inkling2.short_conv_triton import (
+                    inkling_dynamic_conv_with_coefficients_indexed_pair,
+                    inkling_short_conv_indexed_pair,
+                )
+
+                layout = ctx.layout
+                if kw:
+                    return inkling_dynamic_conv_with_coefficients_indexed_pair(
+                        (k, v),
+                        layout.pos,
+                        (k_kernel, v_kernel),
+                        kw["dyn"],
+                        heads=kw["heads"],
+                        cu_seqlens=layout.cu_seqlens,
+                        state_refs=refs,
+                    )
+                return inkling_short_conv_indexed_pair(
+                    (k, v),
+                    layout.pos,
+                    (k_kernel, v_kernel),
+                    cu_seqlens=layout.cu_seqlens,
+                    state_refs=refs,
+                )
+        if kw:
+            k_dyn, v_dyn = kw["dyn"]
+            k = self._conv(ctx, visit, "k", k, k_kernel, dynamic=k_dyn, heads=kw["heads"])
+            v = self._conv(ctx, visit, "v", v, v_kernel, dynamic=v_dyn, heads=kw["heads"])
+            return k, v
+        return (
+            self._conv(ctx, visit, "k", k, k_kernel),
+            self._conv(ctx, visit, "v", v, v_kernel),
+        )
+
+    def _conv_in_place(self, ctx: _ForwardContext, visit, stream, x, kernel, ref, **dyn):
+        from rl_engine.models.inkling2.short_conv_triton import (
+            inkling_dynamic_conv_with_coefficients_indexed,
+            inkling_short_conv_indexed,
+        )
+
+        layout = ctx.layout
+        if dyn:
+            return ctx.call(
+                f"short_conv.{stream}",
+                visit.logical,
+                inkling_dynamic_conv_with_coefficients_indexed,
+                x,
+                layout.pos,
+                kernel,
+                dyn["dynamic"],
+                heads=dyn["heads"],
+                cu_seqlens=layout.cu_seqlens,
+                state_ref=ref,
+            )
+        return ctx.call(
+            f"short_conv.{stream}",
+            visit.logical,
+            inkling_short_conv_indexed,
+            x,
+            layout.pos,
+            kernel,
+            cu_seqlens=layout.cu_seqlens,
+            state_ref=ref,
+        )
+
     def _kv(self, ctx: _ForwardContext, visit: Visit, k, v):
         layout, cache = ctx.layout, ctx.cache
         if cache is None:
@@ -294,8 +403,11 @@ class StrictInkling2Model:
             slots = table[layout.seg, layout.pos // block].long() * block + layout.pos % block
             ctx.slots[id(table)] = (table, block, slots)
         k_buf, v_buf = cache.kv_buffers(visit.logical)
-        k_buf[slots] = k
-        v_buf[slots] = v
+        from rl_engine.backends.shared.triton.inkling2_ws1.kv_store import kv_store
+
+        if not kv_store(k_buf, v_buf, slots, k, v):
+            k_buf[slots] = k
+            v_buf[slots] = v
         return k_buf, v_buf, table, block
 
     def _attention(self, ctx, visit: Visit, lw: LayerWeights, q_in, k_in, v_in):
@@ -308,31 +420,65 @@ class StrictInkling2Model:
 
         if ctx.v2:
             # One GEMM for the four projections of q_in (same bits per column).
+            packed = self.packed_q
             q, r, gate, sinks = ctx.call(
                 "linear.q_group",
                 j,
                 det_linear_multi,
                 q_in,
                 [lw.wq, lw.wr, lw.gate, lw.sink],
+                cat=None if packed is None else packed.buffers[visit.physical],
             )
         else:
             q = linear("wq", q_in, lw.wq)
             r = linear("wr", q_in, lw.wr)
             gate = linear("gate", q_in, lw.gate)
             sinks = linear("sink", q_in, lw.sink)
-        k = linear("wk", k_in, lw.wk)
-        v = linear("wv", v_in, lw.wv)
-        if lw.is_local:
-            k = self._conv(ctx, visit, "k", k, lw.k_sconv)
-            v = self._conv(ctx, visit, "v", v, lw.v_sconv)
-            tau = None
+        tau = None if lw.is_local else layout.tau
+
+        def relative(r):
+            r = ctx.call(
+                "l2_clip.r",
+                j,
+                l2_clip,
+                r.view(n, H, cfg.d_rel),
+                threshold=cfg.rel_clip,
+                scale=lw.rel_scale,
+                output_scale=tau,
+            )
+            return ctx.call("relative_logits", j, relative_logits, r, lw.rel_proj)
+
+        assert lw.is_local or (lw.k_sconv_proj is not None and lw.v_sconv_proj is not None)
+        side, rel, k_dyn, v_dyn = ctx.side_stream, None, None, None
+        if side is not None:
+            # The allocator hands a freed block out again without waiting for another stream.
+            # So v_in and r stay referenced until the join, and the side stream allocates
+            # nothing after v (its block) is freed here, until the next visit's wait.
+            main = torch.cuda.current_stream()
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                v = linear("wv", v_in, lw.wv)
+                if not lw.is_local:
+                    v_dyn = linear("v_sconv_proj", v_in, lw.v_sconv_proj)
+                v_ready = side.record_event()
+                rel = relative(r)
+                rel_ready = side.record_event()
+            k = linear("wk", k_in, lw.wk)
+            if not lw.is_local:
+                k_dyn = linear("k_sconv_proj", k_in, lw.k_sconv_proj)
+            main.wait_event(v_ready)
         else:
-            assert lw.k_sconv_proj is not None and lw.v_sconv_proj is not None
-            k_dyn = linear("k_sconv_proj", k_in, lw.k_sconv_proj)
-            v_dyn = linear("v_sconv_proj", v_in, lw.v_sconv_proj)
-            k = self._conv(ctx, visit, "k", k, lw.k_sconv, dynamic=k_dyn, heads=Hkv)
-            v = self._conv(ctx, visit, "v", v, lw.v_sconv, dynamic=v_dyn, heads=Hkv)
-            tau = layout.tau
+            k = linear("wk", k_in, lw.wk)
+            v = linear("wv", v_in, lw.wv)
+            if not lw.is_local:
+                k_dyn = linear("k_sconv_proj", k_in, lw.k_sconv_proj)
+                v_dyn = linear("v_sconv_proj", v_in, lw.v_sconv_proj)
+        if lw.is_local:
+            k, v = self._conv_kv(ctx, visit, k, v, lw.k_sconv, lw.v_sconv)
+        else:
+            k, v = self._conv_kv(
+                ctx, visit, k, v, lw.k_sconv, lw.v_sconv, dyn=(k_dyn, v_dyn), heads=Hkv
+            )
         q = ctx.call(
             "l2_clip.q",
             j,
@@ -347,17 +493,11 @@ class StrictInkling2Model:
             v = ctx.call("rmsnorm.v", j, rmsnorm_tree, v.view(n, Hkv, Dh), None, eps=_V_NORM_EPS)
         else:
             v = ctx.call("rmsnorm.v", j, rmsnorm, v.view(n, Hkv, Dh), None, _V_NORM_EPS)
-        r = ctx.call(
-            "l2_clip.r",
-            j,
-            l2_clip,
-            r.view(n, H, cfg.d_rel),
-            threshold=cfg.rel_clip,
-            scale=lw.rel_scale,
-            output_scale=tau,
-        )
-        rel = ctx.call("relative_logits", j, relative_logits, r, lw.rel_proj)
+        if side is None:
+            rel = relative(r)
         k_store, v_store, table, block = self._kv(ctx, visit, k, v)
+        if side is not None:
+            main.wait_event(rel_ready)
         # A backend with a fused sink/gate epilogue returns the gated BF16 rows
         # directly (bitwise equal to the separate epilogue below + BF16 cast).
         fuse = bool(getattr(ctx.attention, "fused_sink_gate", False))
@@ -646,19 +786,29 @@ class StrictInkling2Model:
                     partial,
                     [lw.attn_query[0], lw.attn_query[1], lw.attn_query[2]],
                 )
-            q_in, k_in, v_in = (
-                ctx.call(
-                    f"message_controller.{name}",
-                    j,
-                    blend_rmsnorm,
-                    stream,
-                    msgs[name],
-                    gate(name),
-                    norm_w,
+            names = ("attn", "k", "v")
+            if ctx.mutation is None:  # the three gates are independent: one launch per stage
+                q_in, k_in, v_in = blend_rmsnorms(
+                    streams,
+                    [msgs[name] for name in names],
+                    [gate(name) for name in names],
+                    norms,
                     eps=eps,
                 )
-                for name, stream, norm_w in zip(("attn", "k", "v"), streams, norms, strict=True)
-            )
+            else:
+                q_in, k_in, v_in = (
+                    ctx.call(
+                        f"message_controller.{name}",
+                        j,
+                        blend_rmsnorm,
+                        stream,
+                        msgs[name],
+                        gate(name),
+                        norm_w,
+                        eps=eps,
+                    )
+                    for name, stream, norm_w in zip(names, streams, norms, strict=True)
+                )
         attention = self._attention(ctx, visit, lw, q_in, k_in, v_in)
 
         boundary = lw.layer % cfg.block_size == 0
@@ -762,6 +912,15 @@ class StrictInkling2Model:
         version, ctx.attention, ctx.moe, ctx.kernel_id, ctx.overrides = self._backends()
         ctx.v2 = version in ("v2", "v3")  # tensor-core GEMM, Triton attention/MoE/conv/embedding
         ctx.v3 = version == "v3"  # plus fused tree-RMSNorm AttnRes, gate+norm, tc LM head
+        if (
+            self.side_stream is not None
+            and cache is not None
+            and ctx.v2
+            and mutation is None
+            and layout.pos.numel() <= _SIDE_STREAM_ROWS
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            ctx.side_stream = self.side_stream
         tokens = tokens.to(device=self.device, dtype=torch.long)
         if debug_checks() and bool(((tokens < 0) | (tokens >= cfg.vocab_size)).any()):
             raise ValueError("token id outside the embedding table")
@@ -875,6 +1034,31 @@ class StrictInkling2Model:
             for i in range(0, hidden.shape[0], _LOGIT_ROWS)
         ]
         return torch.cat(rows)
+
+    def sampling_logits(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """``(logits [N, vocab], lse [N])`` for an engine that samples, or None if unsupported.
+
+        The logits are those of :meth:`logits`, padded with ``-inf`` to the table's rows. With
+        ``lse``, :meth:`sampled_logprob` gives :meth:`selected_logprob` of the sampled ids
+        without computing the vocabulary again.
+        """
+        from rl_engine.models.inkling2 import lm_head_logprob as head
+
+        if arith_version() != "v3" or hidden.shape[0] > _LOGIT_ROWS:
+            return None
+        if not head.split_head_supported(hidden.device):
+            return None
+        return head.lm_head_logits_lse_tc(
+            hidden, self.weights.unembed, valid_vocab_size=self.config.valid_vocab
+        )
+
+    def sampled_logprob(
+        self, hidden: torch.Tensor, targets: torch.Tensor, lse: torch.Tensor
+    ) -> torch.Tensor:
+        """:meth:`selected_logprob` from the ``lse`` of :meth:`sampling_logits`, same bits."""
+        from rl_engine.models.inkling2.lm_head_logprob import lm_head_logprob_from_lse_tc
+
+        return lm_head_logprob_from_lse_tc(hidden, self.weights.unembed, targets, lse)
 
     def selected_logprob(
         self, hidden: torch.Tensor, targets: torch.Tensor, *, mutation: Any = None
