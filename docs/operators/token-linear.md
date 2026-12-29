@@ -18,8 +18,8 @@ The handwritten SM90 [deterministic GEMM](det-gemm.md) rounds each 32-term
 partial sum to BF16 before merging. Adding bias to the BF16 output of
 `DetGemmOp.linear` can differ from adding it to the FP32 accumulator here.
 
-For BF16 inputs, Triton uses 64×64 tiles for up to 1,048,576 output elements
-and 128×128 tiles for larger outputs. On SM90, small tiles use five pipeline
+By default, for BF16 inputs, Triton uses 64×64 tiles for up to 1,048,576 output
+elements and 128×128 tiles for larger outputs. On SM90, small tiles use five pipeline
 stages when K ≥ 320 and three otherwise. For at least 4,194,304 output elements
 and K ≥ 1,024, SM90 uses 128×256 tiles. All configurations traverse K in the
 same order, 64 elements at a time. The kernel omits K bounds checks when K
@@ -31,11 +31,19 @@ require `ceil(M / BM) ≤ 2³¹ − 1` and `ceil(N / BN) ≤ 65,535`. At `BM=128
 70,000 rows use 547 blocks along x. Both backends reduce bias gradients
 in blocks of 32 columns, so computing `db` requires `N ≤ 2,097,120`.
 
+By default the tile follows the output size M × N, so the row count can change
+it. Pass `fixed_tile=True` to keep the same tile for every row count.
+BF16 products then use one tile for every size: 64×128, K in ascending blocks of
+64, and 4 warps, in the forward product and in both gradient products. On SM90
+the pipeline stages of the weight gradient still follow the row count; they do not
+change the order of the sum. Only `backend="triton"` has this option;
+`backend="quack"` raises a `ValueError`.
+
 For aligned BF16 products, eager execution reuses a Triton launcher or a
 Quack execution plan. RL-Kernel's launcher cache holds up to 128 entries.
 Triton and Quack manage their own caches separately. The launcher key
 includes the device, matrix dimensions and strides, backend, weight
-orientation and bias type (absent, BF16 or FP32). Each call uses the current
+orientation, bias type (absent, BF16 or FP32) and `fixed_tile`. Each call uses the current
 tensors and CUDA stream. The cache retains no tensors. FP32 results and
 `torch.compile` bypass this cache. Misaligned Triton views use regular JIT
 dispatch.
@@ -69,6 +77,13 @@ fixed across training runs that require bitwise reproducibility.
 Avoiding split-K limits scheduling choices. Across [21 BF16 shapes on H100](https://github.com/RL-Align/RL-Kernel/pull/1493),
 median forward throughput was 80.7% of cuBLAS for Triton and 81.8% for
 Quack. Including backward, the medians were 76.1% and 80.8%, respectively.
+
+## Limits
+
+- Second derivatives are not supported. With `create_graph=True`, a loss made of
+  the gradient alone raises; a loss that adds other terms silently misses the
+  second-order part.
+- A `torch._neg_view` input silently gives wrong values.
 
 ## Reproduce
 
