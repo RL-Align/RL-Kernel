@@ -14,12 +14,22 @@ BF16 or FP32 `bias[N]`. Each row accumulates in FP32 in a fixed order. Bias
 is added in FP32 before rounding once to BF16. Set `out_dtype=torch.float32`
 to inspect the accumulator. The output shape is `[..., N]`.
 
+The handwritten SM90 [deterministic GEMM](det-gemm.md) rounds each 32-term
+partial sum to BF16 before merging. Adding bias to the BF16 output of
+`DetGemmOp.linear` can differ from adding it to the FP32 accumulator here.
+
 For BF16 inputs, Triton uses 64×64 tiles for up to 1,048,576 output elements
 and 128×128 tiles for larger outputs. On SM90, small tiles use five pipeline
 stages when K ≥ 320 and three otherwise. For at least 4,194,304 output elements
 and K ≥ 1,024, SM90 uses 128×256 tiles. All configurations traverse K in the
 same order, 64 elements at a time. The kernel omits K bounds checks when K
 is divisible by 64.
+
+Flattening strided inputs to `M` rows may require a copy. For each Triton
+GEMM with output `[M, N]`, the [CUDA grid limits](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html)
+require `ceil(M / BM) ≤ 2³¹ − 1` and `ceil(N / BN) ≤ 65,535`. At `BM=128`,
+70,000 rows use 547 blocks along x. Both backends reduce bias gradients
+in blocks of 32 columns, so computing `db` requires `N ≤ 2,097,120`.
 
 For aligned BF16 products, eager execution reuses a Triton launcher or a
 Quack execution plan. RL-Kernel's launcher cache holds up to 128 entries.
@@ -55,6 +65,10 @@ the full dot product. Three separate calls round their input gradients
 before autograd adds them, so their sum can differ. We check both against
 the same FP64 reference under the WS1 gradient tolerance. Keep the packing
 fixed across training runs that require bitwise reproducibility.
+
+Avoiding split-K limits scheduling choices. Across [21 BF16 shapes on H100](https://github.com/RL-Align/RL-Kernel/pull/1493),
+median forward throughput was 80.7% of cuBLAS for Triton and 81.8% for
+Quack. Including backward, the medians were 76.1% and 80.8%, respectively.
 
 ## Reproduce
 
