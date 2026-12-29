@@ -178,7 +178,9 @@ def _compute_lora_bwd_common(
             d_w = wtl_triton.triton_ieee_gemm(d_pre, x_2d, out_dtype=w.dtype, a_t=True)
 
     d_bias = (
-        wtl_triton.bias_grad_f32(d_pre, bias.dtype) if (need_bias and bias is not None) else None
+        wtl_triton.triton_dbias(d_pre, out_dtype=bias.dtype)
+        if (need_bias and bias is not None)
+        else None
     )
     return d_x, d_w, d_a, d_b, d_bias
 
@@ -353,7 +355,7 @@ class _WanLoraQkvFn(torch.autograd.Function):
                 d_w = wtl_triton.triton_ieee_gemm(dy_2d, x_2d, out_dtype=w_c.dtype, a_t=True)
 
         d_bias = (
-            wtl_triton.bias_grad_f32(dy_2d, bias_c.dtype)
+            wtl_triton.triton_dbias(dy_2d, out_dtype=bias_c.dtype)
             if (need_bias and bias_c is not None)
             else None
         )

@@ -360,3 +360,84 @@ def test_scale_folding_negative_control_and_batch_invariance() -> None:
     y1.backward(dy[2:3])
     assert torch.equal(_bits(y4[2:3].detach()), _bits(y1.detach()))
     assert torch.equal(_bits(x4.grad[2:3]), _bits(x1.grad))
+
+
+@pytest.mark.parametrize("gemm", ["fast", "ieee"])
+def test_lora_bias_grad_matches_fp64_and_qkv_split_bitwise(gemm: str) -> None:
+    """Regression test: bias.requires_grad=True routes through triton_dbias cleanly."""
+    _require_cuda()
+    m, k, h = 64, 1536, 1536
+    x0, w_q, a_q, b_q, bias_q, dy = _make_lora_inputs(
+        m, k, h, 16, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=101
+    )
+    _, w_k, a_k, b_k, bias_k, _ = _make_lora_inputs(
+        m, k, h, 16, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=202
+    )
+    _, w_v, a_v, b_v, bias_v, _ = _make_lora_inputs(
+        m, k, h, 16, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=303
+    )
+
+    # 1. wan_lora_linear with bias.requires_grad=True
+    bq = bias_q.clone().requires_grad_(True)
+    y_lin = wll.wan_lora_linear(x0, w_q, a_q, b_q, NON_POW2_SCALE, bq, gemm=gemm)
+    y_lin.backward(dy)
+    assert bq.grad is not None and torch.isfinite(bq.grad).all()
+    b_ref = dy.double().sum(dim=0)
+    b_s = _rms(b_ref.float())
+    torch.testing.assert_close(bq.grad.float() / b_s, b_ref.float() / b_s, **WS1_RED_FP32)
+
+    # 2. wan_lora_qkv_linear bias.grad bitwise equal to 3 separate calls
+    dy_qkv = torch.randn((m, 3 * h), device="cuda", dtype=torch.bfloat16)
+    bqs = bias_q.clone().requires_grad_(True)
+    bks = bias_k.clone().requires_grad_(True)
+    bvs = bias_v.clone().requires_grad_(True)
+    y_sep = torch.cat(
+        [
+            wll.wan_lora_linear(x0, w_q, a_q, b_q, NON_POW2_SCALE, bqs, gemm=gemm),
+            wll.wan_lora_linear(x0, w_k, a_k, b_k, NON_POW2_SCALE, bks, gemm=gemm),
+            wll.wan_lora_linear(x0, w_v, a_v, b_v, NON_POW2_SCALE, bvs, gemm=gemm),
+        ],
+        dim=-1,
+    )
+    y_sep.backward(dy_qkv)
+
+    w_qkv = torch.cat([w_q, w_k, w_v], dim=0).contiguous()
+    b_qkv = torch.cat([bias_q, bias_k, bias_v], dim=0).contiguous().requires_grad_(True)
+    y_fused = wll.wan_lora_qkv_linear(
+        x0,
+        w_qkv,
+        (a_q, a_k, a_v),
+        (b_q, b_k, b_v),
+        NON_POW2_SCALE,
+        b_qkv,
+        splits=(h, h, h),
+        gemm=gemm,
+    )
+    y_fused.backward(dy_qkv)
+    assert b_qkv.grad is not None and torch.isfinite(b_qkv.grad).all()
+    b_sep_cat = torch.cat([bqs.grad, bks.grad, bvs.grad], dim=0)
+    assert torch.equal(_bits(b_qkv.grad), _bits(b_sep_cat))
+
+    # 3. wan_lora_ffn_up_gelu with bias.requires_grad=True
+    n_ffn = 256
+    xf, wf, af, bf, bias_f, dy_f = _make_lora_inputs(
+        m, k, n_ffn, 16, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=404
+    )
+    bias_fg = bias_f.clone().requires_grad_(True)
+    y_ffn = wll.wan_lora_ffn_up_gelu(xf, wf, af, bf, NON_POW2_SCALE, bias_fg, gemm=gemm)
+    y_ffn.backward(dy_f)
+    assert bias_fg.grad is not None and torch.isfinite(bias_fg.grad).all()
+    bias_ref = bias_f.double().requires_grad_(True)
+    af_d = af.to(torch.bfloat16).double()
+    bf_d = bf.to(torch.bfloat16).double()
+    z_d = F.linear(xf.double(), af_d)
+    if gemm == "fast":
+        z_d = z_d.to(torch.bfloat16).double()
+    pre_d = F.linear(xf.double(), wf.double(), bias_ref) + NON_POW2_SCALE * F.linear(z_d, bf_d)
+    y_ref = F.gelu(pre_d, approximate="tanh")
+    y_ref.backward(dy_f.double())
+    bf_s = _rms(bias_ref.grad.float())
+    tol = WS1_RED_BF16 if gemm == "fast" else WS1_RED_FP32
+    torch.testing.assert_close(
+        bias_fg.grad.float() / bf_s, bias_ref.grad.float() / bf_s, **tol
+    )
