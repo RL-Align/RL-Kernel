@@ -17,7 +17,7 @@ import rl_engine.integrations.engines.rollout.vllm.operators as operators
 def test_sampler_replays_active_request_support_and_preserves_raw_logits(
     monkeypatch, top_p, worker, temperature, inference
 ):
-    monkeypatch.setattr(operators, "_require_nvidia_cuda", lambda *_: None)
+    monkeypatch.setattr(operators, "_require_logp_accelerator", lambda *_: "rocm")
     monkeypatch.setattr(torch.version, "hip", "test")
     monkeypatch.setenv("RL_KERNEL_VLLM_TEMPERATURE", str(temperature))
     context = SimpleNamespace(

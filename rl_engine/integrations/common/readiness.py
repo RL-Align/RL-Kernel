@@ -168,9 +168,12 @@ def strict_readiness_issues(payload: Mapping[str, Any]) -> list[str]:
         if _contains_triton(operator):
             wrong_backends.append(f"{module}=triton")
             continue
+        allow_npu = module in {"ffn", "logp"} or (
+            module == "attention" and payload.get("framework") == "vllm"
+        )
         platform = _runtime_platform(operator.get("provenance"))
-        if platform not in _ACCEPTED_PLATFORMS:
-            wrong_backends.append(f"{module}=non-cuda/rocm")
+        if platform not in _ACCEPTED_PLATFORMS and not (allow_npu and platform == "npu"):
+            wrong_backends.append(f"{module}=non-cuda/rocm" + ("/npu" if allow_npu else ""))
             continue
         if target == "rollout" and module == "attention":
             if deterministic_projection_verified(operator.get("provenance")) is False:

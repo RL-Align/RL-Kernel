@@ -21,7 +21,11 @@ import torch
 
 from rl_engine.distributed.algorithms import canonical_cp
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
-from rl_engine.integrations.common.operators import _strict_attention_projection_op
+from rl_engine.integrations.common.operators import (
+    _is_npu_tensor,
+    _npu_available,
+    _strict_attention_projection_op,
+)
 from rl_engine.integrations.common.rope import require_sm90_rope, sm90_rope_operator
 from rl_engine.integrations.common.runtime import UnsupportedGroupPath, resolve_group_preflight
 from rl_engine.integrations.common.state import get_active_integration, set_active_integration
@@ -50,6 +54,8 @@ _STRICT_ATTENTION_CORE_MARKER = "__rl_kernel_strict_attention_core__"
 _STRICT_TE_RMS_NORM_PATCH_MARKER = "__rl_kernel_original_strict_rms_norm_forward__"
 _STRICT_LOGP_OUTPUT_PATCH_MARKER = "__rl_kernel_original_strict_logp_output_forward__"
 _STRICT_LOGP_REUSABLE_MARKER = "__rl_kernel_reusable_local_logits__"
+_NPU_OUTPUT_LAYER_MARKER = "_rlk_npu_output_layer"
+_NPU_LOGP_PATCH_MARKER = "_rlk_npu_logp_patched"
 _STRICT_ROCM_ROPE_PATCH_MARKER = "__rl_kernel_original_rocm_rope_apply__"
 _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_forward__"
 _LOGP_PROVIDER_HOOK = (
@@ -766,6 +772,10 @@ def _module_tp_group(module: Any) -> Any | None:
         return None
 
 
+def _tensor_on_npu(tensor: torch.Tensor) -> bool:
+    return tensor.device.type == "npu"
+
+
 def _tp_world_size(group: Any | None) -> int:
     if (
         group is None
@@ -1091,6 +1101,7 @@ def _patch_strict_attention_projections(
         det_gemm = _strict_attention_projection_op()
 
     attention_init = self_attention_cls.__init__
+    ascend_qk = _npu_available()
     column_forward_impl = column_linear_cls._forward_impl
     row_forward_impl = row_linear_cls._forward_impl
 
@@ -1108,16 +1119,25 @@ def _patch_strict_attention_projections(
             def linear(x, w):
                 return det_gemm(x, w.t().contiguous())
 
-        cp_layout = canonical_cp.current_layout() if deterministic_collectives else None
-        output_2d = (
-            _CanonicalColumnProjection.apply(input_2d, weight, linear, column_tp_world)
-            if deterministic_collectives and column_tp_world is not None
-            else (
-                canonical_cp.CPRowLinear.apply(input_2d, weight, linear, cp_layout)
-                if cp_layout is not None
-                else linear(input_2d, weight)
+        if _tensor_on_npu(input_2d):
+            if column_tp_world not in (None, 1):
+                raise RuntimeError(
+                    "strict Ascend Attention projection requires TP=1, " f"got TP={column_tp_world}"
+                )
+            if canonical_cp.current_layout() is not None:
+                raise RuntimeError("strict Ascend Attention projection requires CP=1")
+            output_2d = linear(input_2d, weight)
+        else:
+            cp_layout = canonical_cp.current_layout() if deterministic_collectives else None
+            output_2d = (
+                _CanonicalColumnProjection.apply(input_2d, weight, linear, column_tp_world)
+                if deterministic_collectives and column_tp_world is not None
+                else (
+                    canonical_cp.CPRowLinear.apply(input_2d, weight, linear, cp_layout)
+                    if cp_layout is not None
+                    else linear(input_2d, weight)
+                )
             )
-        )
         output = output_2d.reshape(*input_value.shape[:-1], weight.shape[0])
         return _add_optional_bias(output, bias)
 
@@ -1131,6 +1151,10 @@ def _patch_strict_attention_projections(
         if not deterministic_collectives:
             return deterministic_projection(input_value, weight, None)
         tp_world = _tp_world_size(_module_tp_group(module))
+        if _tensor_on_npu(input_value) and tp_world != 1:
+            raise RuntimeError(
+                f"strict Ascend Attention projection requires TP=1, got TP={tp_world}"
+            )
         canonical_tp = int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world)))
         if canonical_tp < tp_world or canonical_tp % tp_world:
             raise RuntimeError(
@@ -1174,6 +1198,8 @@ def _patch_strict_attention_projections(
         core_attention: Any,
         input_value: torch.Tensor,
     ) -> torch.Tensor:
+        if _tensor_on_npu(input_value) and _tp_world_size(_module_tp_group(module)) != 1:
+            raise RuntimeError("strict Ascend Attention projection requires TP=1")
         if copy_to_tp is not None:
             record_collective_backend(
                 core_attention,
@@ -1198,6 +1224,8 @@ def _patch_strict_attention_projections(
         core_attention: Any,
         input_value: torch.Tensor,
     ) -> torch.Tensor:
+        if _tensor_on_npu(input_value) and _tp_world_size(_module_tp_group(module)) != 1:
+            raise RuntimeError("strict Ascend Attention projection requires TP=1")
         if reduce_from_tp is not None:
             record_collective_backend(
                 core_attention,
@@ -1331,6 +1359,11 @@ def _patch_strict_attention_projections(
 
     def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
         attention_init(instance, *args, **kwargs)
+        if ascend_qk and getattr(getattr(instance, "config", None), "qk_layernorm", False):
+            from rl_engine.integrations.common.ascend_qk import bind_training_qk
+
+            attention_module = importlib.import_module("megatron.core.transformer.attention")
+            bind_training_qk(instance, attention_module)
         if use_strict_norm:
             _mark_attention_norms(instance)
         qkv = instance.linear_qkv
@@ -1722,6 +1755,98 @@ def _patch_strict_logp_output_layer(
     return True
 
 
+def _patch_npu_logp() -> None:
+    """Send verl's existing LM head and vocab cross entropy through Ascend ops."""
+
+    import megatron.core.tensor_parallel as tensor_parallel
+    import megatron.core.tensor_parallel.cross_entropy as cross_entropy
+    from megatron.core import parallel_state
+    from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.tensor_parallel.layers import ColumnParallelLinear
+
+    from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+    from rl_engine.backends.ascend.logprob.logp import FusedLogpAscendOp
+
+    if getattr(GPTModel, _NPU_LOGP_PATCH_MARKER, False):
+        return
+    if (
+        parallel_state.model_parallel_is_initialized()
+        and parallel_state.get_tensor_model_parallel_world_size() != 1
+    ):
+        raise RuntimeError("strict Ascend logprob requires TP=1")
+
+    gemm = DetGemmAscendOp()
+    logp = FusedLogpAscendOp()
+    original_init = GPTModel.__init__
+
+    def init_wrapped(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        # Non-final pipeline stages set post_process False and have no LM head.
+        if not getattr(self, "post_process", True):
+            return
+        layer = getattr(self, "output_layer", None)
+        if not isinstance(layer, ColumnParallelLinear):
+            raise RuntimeError("strict Ascend logprob requires ColumnParallelLinear output_layer")
+        if (
+            parallel_state.model_parallel_is_initialized()
+            and parallel_state.get_tensor_model_parallel_world_size() != 1
+        ):
+            raise RuntimeError("strict Ascend logprob requires TP=1")
+        if bool(getattr(layer, "sequence_parallel", False)):
+            raise RuntimeError("strict Ascend logprob requires sequence_parallel=False")
+        if getattr(layer, "bias", None) is not None:
+            raise RuntimeError("strict Ascend logprob does not support output bias")
+        setattr(layer, _NPU_OUTPUT_LAYER_MARKER, True)
+
+    _patch_attribute(GPTModel, "__init__", init_wrapped)
+    original_forward = ColumnParallelLinear.forward
+
+    def forward_wrapped(self, input_, weight=None, runtime_gather_output=None):
+        if getattr(self, _NPU_OUTPUT_LAYER_MARKER, False) and _is_npu_tensor(input_):
+            if parallel_state.get_tensor_model_parallel_world_size() != 1:
+                raise RuntimeError("strict Ascend logprob requires TP=1")
+            if weight is None:
+                weight = self.weight
+            if weight is None:
+                raise RuntimeError("strict Ascend logprob requires an output weight")
+            if input_.ndim != 3:
+                raise RuntimeError(
+                    "strict Ascend logprob expects [S,B,H] hidden states, "
+                    f"got {tuple(input_.shape)}"
+                )
+            sequence, batch, _hidden = input_.shape
+            logits = gemm.linear(input_.reshape(sequence * batch, _hidden), weight)
+            return logits.reshape(sequence, batch, -1), None
+        return original_forward(
+            self,
+            input_,
+            weight=weight,
+            runtime_gather_output=runtime_gather_output,
+        )
+
+    _patch_attribute(ColumnParallelLinear, "forward", forward_wrapped)
+    original_cross_entropy = tensor_parallel.vocab_parallel_cross_entropy
+
+    def cross_entropy_wrapped(vocab_parallel_logits, target, label_smoothing=0.0):
+        if _is_npu_tensor(vocab_parallel_logits):
+            if label_smoothing != 0.0:
+                raise RuntimeError("strict Ascend logprob does not support label smoothing")
+            if parallel_state.get_tensor_model_parallel_world_size() != 1:
+                raise RuntimeError("strict Ascend logprob requires TP=1")
+            # FusedLogpAscendOp returns log p. Megatron's cross entropy returns -log p,
+            # and verl negates that result again in vocab_parallel_log_probs_from_logits.
+            return -logp(vocab_parallel_logits, target)
+        return original_cross_entropy(
+            vocab_parallel_logits,
+            target,
+            label_smoothing=label_smoothing,
+        )
+
+    _patch_attribute(tensor_parallel, "vocab_parallel_cross_entropy", cross_entropy_wrapped)
+    _patch_attribute(cross_entropy, "vocab_parallel_cross_entropy", cross_entropy_wrapped)
+    _patch_attribute(GPTModel, _NPU_LOGP_PATCH_MARKER, True)
+
+
 @megatron_install_transaction()
 def install_megatron_integration(
     plan: IntegrationPlan,
@@ -1759,6 +1884,9 @@ def install_megatron_integration(
         return existing
 
     grouped = plan.uses_group_routing
+    npu = _npu_available()
+    if npu and grouped:
+        raise RuntimeError("per-group RL-Kernel routing is not supported on Ascend")
     g3 = plan.uses_rl_kernel(G3, module="attention", target="training")
     ffn = plan.uses_rl_kernel(G2, module="ffn", target="training")
     logp = plan.uses_rl_kernel(G4, module="logp", target="training")
@@ -1805,8 +1933,16 @@ def install_megatron_integration(
 
     _patch_layer_alignment_diagnostics()
     fused_logp_installed = False
+    npu_logp_patched = False
     if logp and patch_logp_output_layer:
-        if grouped:
+        # NPU uses the Ascend LM-head / fused-logp path (MindSpeed core r0.18
+        # has no LinearCrossEntropyModule). Non-NPU must install the strict
+        # LinearCrossEntropyModule patch for real; do not swallow ImportError
+        # and then claim the hook is installed.
+        if npu:
+            _patch_npu_logp()
+            npu_logp_patched = True
+        elif grouped:
             fused_logp_installed = _patch_strict_logp_output_layer(
                 integration=evidence, deterministic_collectives=collectives
             )
@@ -1839,7 +1975,15 @@ def install_megatron_integration(
         _patch_strict_rocm_rope()
         _patch_strict_attention_projections()
         if norm:
-            _patch_strict_te_rms_norm()
+            if npu:
+                from megatron.core.transformer.transformer_block import TransformerBlock
+
+                from rl_engine.integrations.common.ascend_block_norm import bind_training, install
+
+                transaction.on_rollback(install(TransformerBlock, bind_training))
+                integration.record_installed_hook("attention", "TransformerBlock.ascend_block_norm")
+            else:
+                _patch_strict_te_rms_norm()
     if resolved_attention and (g3 or not grouped):
         for cls in resolved_attention:
             _patch_forward(cls, integration=integration, module="attention")
@@ -1857,6 +2001,12 @@ def install_megatron_integration(
     if logp:
         if hook_logp_id is not None:
             integration.record_installed_hook("logp", hook_logp_id)
+        elif npu_logp_patched:
+            integration.record_installed_hook(
+                "logp",
+                "megatron.core.models.gpt.gpt_model.GPTModel.output_layer,"
+                "megatron.core.tensor_parallel.vocab_parallel_cross_entropy",
+            )
         elif patch_logp_output_layer:
             hooks = [_LOGP_PROVIDER_HOOK]
             if fused_logp_installed:
@@ -1905,7 +2055,13 @@ def initialize_from_environment(
 def _precompile_strict_attention_training(args: Any) -> None:
     """Warm FA4 CuTe fwd/bwd JIT outside Vime's actor_train timer."""
 
-    if args is None or torch.version.hip is not None or not torch.cuda.is_available():
+    # transfer_to_npu makes torch.cuda.is_available() true on Ascend.
+    if (
+        _npu_available()
+        or args is None
+        or torch.version.hip is not None
+        or not torch.cuda.is_available()
+    ):
         return
     if os.getenv("RL_KERNEL_PRECOMPILE_FA4", "1") == "0":
         return

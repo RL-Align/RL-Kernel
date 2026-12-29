@@ -3,7 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from rl_engine.integrations.engines.rollout.vllm.memory import patch_weight_pool
+from rl_engine.integrations.engines.rollout.vllm.memory import (
+    _uses_dsv4_tp_exact,
+    patch_weight_pool,
+)
 
 
 def test_skipped_weight_pool_is_entered_and_restored():
@@ -123,3 +126,22 @@ def test_prepare_worker_ipc_sizes_tp_arena_for_batched_tokens(monkeypatch, world
         assert calls == [(group, {"min_size_bytes": 80 << 20})]
     else:
         assert calls == []
+
+
+def _config(architectures, model_type=None):
+    hf_config = SimpleNamespace(architectures=architectures, model_type=model_type)
+    return SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config))
+
+
+def test_exact_tp_arena_is_sized_only_for_dsv4():
+    # The DSV4 exact TP gather arena must not grow other models' resident IPC memory.
+    assert _uses_dsv4_tp_exact(_config(["DeepseekV4ForCausalLM"]))
+    assert _uses_dsv4_tp_exact(_config(["DeepseekV41ForCausalLM"]))
+    assert not _uses_dsv4_tp_exact(_config(["Qwen3ForCausalLM"]))
+    assert not _uses_dsv4_tp_exact(_config(None))
+    assert not _uses_dsv4_tp_exact(SimpleNamespace())
+    # Either field identifies DSV4, so the dsv4-rocm arena survives a missing one.
+    assert _uses_dsv4_tp_exact(_config(None, "deepseek_v4"))
+    assert _uses_dsv4_tp_exact(_config([], "deepseek_v41"))
+    assert not _uses_dsv4_tp_exact(_config(["Qwen3ForCausalLM"], "qwen3"))
+    assert not _uses_dsv4_tp_exact(_config(["DeepseekV3ForCausalLM"], "deepseek_v3"))

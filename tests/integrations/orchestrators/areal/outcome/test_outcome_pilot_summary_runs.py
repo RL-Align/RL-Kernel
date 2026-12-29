@@ -9,6 +9,7 @@ import itertools
 import json
 import random
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -277,6 +278,74 @@ def test_b2_exemption_is_stated_as_a_protocol_amendment(view, tmp_path):
     assert "spec.phase" not in amendment  # the phase is the arm's own, not an amendment
     text = (tmp_path / "out" / "comment-872.md").read_text(encoding="utf-8")
     assert "Protocol amendment:" in text and amendment in text
+
+
+AREAL_A = {"commit": None}  # as in every published pilot-a record
+AREAL_B2 = {**pilot_summary.B2_AREAL, "dirty": False, "describe": "v2.1.1-4-gee91b917"}
+
+
+def _set_areal(run: Path, areal: dict) -> Path:
+    revisions = json.loads((run / "revisions.json").read_text())
+    revisions["areal"] = areal
+    revisions["packages"]["areal"] = "2.1.1"
+    record_file = run / "run_record.json"
+    (run / "revisions.json").write_text(json.dumps(revisions))
+    record_file.write_text(
+        json.dumps({**json.loads(record_file.read_text()), "revisions": revisions})
+    )
+    return run
+
+
+@pytest.mark.parametrize(
+    "reference", [AREAL_A, {**pilot_summary.PILOT_A_AREAL, "dirty": False, "describe": "b7ae4034"}]
+)
+def test_b2_runs_on_pilot_a_areal_plus_the_hook(view, tmp_path, reference):
+    b0 = _set_areal(_write_run(tmp_path / "runs", record(view, "B0", B0), code=CODE), reference)
+    b2 = _set_areal(write_b2(tmp_path / "runs", view, code=CODE), AREAL_B2)
+    recorded = matching.compare(matching.RunArtefacts.from_dir(b0),
+                                matching.RunArtefacts.from_dir(b2), protocol=view.data)  # fmt: skip
+    (b2 / "matching.json").write_text(json.dumps(pilot_summary.b2_view(recorded)))
+    result = cli(tmp_path / "out", b0, b2)
+    assert result["arms"]["B2"]["controls"]["ok"] is True, result["arms"]["B2"]["controls"]
+    (areal,) = [text for text in result["decision"]["amendments"] if "on AReaL" in text]
+    assert "B2 runs on AReaL ee91b9175" in areal
+    theirs = "b7ae40347" if reference["commit"] else "2.1.1 (commit not recorded)"
+    assert f"pilot a's B0 on {theirs}." in areal
+
+
+@pytest.mark.parametrize(
+    ("areal", "key"),
+    [
+        ({**AREAL_B2, "commit": "1" * 40}, "revisions.areal.commit"),
+        ({**AREAL_B2, "tree": "1" * 40}, "revisions.areal.tree"),
+        ({**AREAL_B2, "dirty": True}, "revisions.areal.dirty"),
+        ({**AREAL_B2, "describe": "v2.1.2"}, "revisions.areal.describe"),
+        ({**AREAL_B2, "remote": "x"}, "revisions.areal.remote"),
+    ],
+)
+def test_any_other_areal_is_a_mismatch(view, tmp_path, areal, key):
+    b0 = _set_areal(_write_run(tmp_path / "runs", record(view, "B0", B0)), AREAL_A)
+    b2 = _set_areal(write_b2(tmp_path / "runs", view), areal)
+    controls = cli(tmp_path / "out", b0, b2)["arms"]["B2"]["controls"]
+    assert controls["ok"] is False and controls["differing_keys"] == [key]
+
+
+def test_the_areal_exemption_is_only_from_pilot_a(view, tmp_path):
+    b0 = _set_areal(_write_run(tmp_path / "runs", record(view, "B0", B0)), {"commit": "1" * 40})
+    b2 = _set_areal(write_b2(tmp_path / "runs", view), AREAL_B2)
+    controls = cli(tmp_path / "out", b0, b2)["arms"]["B2"]["controls"]
+    assert controls["ok"] is False and "revisions.areal.commit" in controls["differing_keys"]
+
+
+def test_two_unrecorded_areal_commits_are_not_a_match(view, tmp_path):
+    b0 = _set_areal(_write_run(tmp_path / "runs", record(view, "B0", B0), code=CODE), AREAL_A)
+    b2 = _set_areal(write_b2(tmp_path / "runs", view, code=CODE), AREAL_A)
+    recorded = matching.compare(matching.RunArtefacts.from_dir(b0),
+                                matching.RunArtefacts.from_dir(b2), protocol=view.data)  # fmt: skip
+    (b2 / "matching.json").write_text(json.dumps(pilot_summary.b2_view(recorded)))
+    result = cli(tmp_path / "out", b0, b2)
+    assert result["arms"]["B2"]["controls"]["ok"] is None
+    assert "B2's AReaL commit is not recorded" in reasons(result)
 
 
 def test_b2_view_reclassifies_a_wider_recorded_exemption():

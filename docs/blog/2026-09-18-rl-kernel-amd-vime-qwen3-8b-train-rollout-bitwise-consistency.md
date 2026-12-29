@@ -424,6 +424,7 @@ The experimental materials for these CUDA results include 200-step records, aggr
 | Hardware | 1 node, 8× NVIDIA H100 80GB |
 | Megatron | TP4 / CP2 / PP1, using 8 GPUs |
 | Rollout | 2 vLLM engines, each with TP4 |
+| Rollout logprob reuse | Enabled for both G10 and G11 |
 | Placement | Actor and rollout colocated |
 | Horizon | 200 rollout/training steps |
 | Seeds | Training 1234, rollout 1234 |
@@ -471,21 +472,24 @@ We completed a 200-step strict R/R validation on ROCm using the full system of M
 
 ### Experimental Configuration
 
+Figures 4–6 use the [200-step ROCm G10/G11 configuration](../usage/rocm-sparse-performance.md#historical-reference).
+
 | Item | Configuration |
 | :---- | :---- |
 | Model / dtype | Qwen3-8B / BF16 |
 | Hardware | 1 node, 8× AMD Instinct MI300X 192GB |
 | Megatron | TP4 / CP2 / PP1, using 8 GPUs |
 | Rollout | 2 vLLM engines, each with TP4 |
+| Rollout logprob reuse | Enabled for both G10 and G11 |
 | Placement | Actor and rollout colocated |
 | Horizon | 200 rollout/training steps |
 | Seeds | Training 1234, rollout 1234 |
 | Sampling | 1 prompt × 8 samples per step, global batch 8 |
-| Response limit | 7,168 tokens |
+| Response limit | 6,912 tokens |
 | Dynamic batching | Maximum 4,096 tokens/GPU |
 | vLLM memory utilization | 0.38 |
 | HIP Graph | `FULL_AND_PIECEWISE`, retaining the production graph execution path |
-| KL loss | Enabled, coefficient 0.001 |
+| KL loss | Enabled, coefficient 0.01 |
 | Validation requirement | Frozen inputs and frozen sources must remain unchanged before and after the run; every step must pass runtime provenance and mismatch validation |
 
 On the strict path, both `mismatch_count` and `max_abs_diff` remained at 0 for all 200 steps.

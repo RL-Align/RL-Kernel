@@ -46,6 +46,8 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any
 
+from rl_engine.runtime.groups import GROUP_PRESETS as _GROUP_SWITCH_PRESETS
+from rl_engine.runtime.groups import MODEL_GROUPS as _GROUP_MODEL_GROUPS
 from rl_engine.runtime.plan import (
     Implementation,
     IntegrationPlan,
@@ -171,7 +173,10 @@ class ConsistencyPreset:
         }
 
 
-# Official presets are added from the Dense ablation (roadmap task 14).
+# Official presets for the 3-unit consistency API remain empty. Per-group
+# G1-G5 presets (including provisional ``relaxed-dense-v0``) live in
+# ``rl_engine.runtime.groups`` and resolve via ``GroupSwitchPlan.resolve`` /
+# ``IntegrationPlan.from_mode``.
 OFFICIAL_PRESETS: Mapping[str, ConsistencyPreset] = MappingProxyType({})
 
 _OVERRIDE_VALUES = {
@@ -416,6 +421,17 @@ def resolve_consistency(
         try:
             selected = presets[preset]
         except KeyError as exc:
+            if presets is OFFICIAL_PRESETS and preset in _GROUP_SWITCH_PRESETS:
+                family, rl_groups = _GROUP_SWITCH_PRESETS[preset]
+                native_groups = _GROUP_MODEL_GROUPS[family] - rl_groups
+                raise ValueError(
+                    f"consistency preset {preset!r} is a G1-G5 group preset "
+                    f"(rl_kernel={sorted(group.value for group in rl_groups)}, "
+                    f"native={sorted(group.value for group in native_groups)}) and cannot be "
+                    f"resolved on the 3-unit consistency API ({', '.join(CONSISTENCY_GROUPS)}) "
+                    "without lossy approximation; use IntegrationPlan.from_mode('relaxed', "
+                    f"preset={preset!r}) or GroupSwitchPlan.resolve('relaxed', preset={preset!r})"
+                ) from exc
             available = ", ".join(sorted(presets)) or "none"
             raise ValueError(
                 f"unknown consistency preset {preset!r}; available: {available}"
