@@ -149,7 +149,10 @@ class GatedMLAProjectionContract:
         for name, tensor in tensors.items():
             if tensor.layout != torch.strided:
                 raise TypeError(f"{name} must be a strided tensor")
-            if tensor.dtype != torch.bfloat16:
+            if name == "latent_out":
+                if tensor.dtype not in (torch.bfloat16, torch.float32):
+                    raise TypeError("latent_out must be BF16 or FP32")
+            elif tensor.dtype != torch.bfloat16:
                 raise TypeError(f"{name} must be BF16")
             if tensor.device != x.device:
                 raise ValueError(f"{name} must be on {x.device}")
