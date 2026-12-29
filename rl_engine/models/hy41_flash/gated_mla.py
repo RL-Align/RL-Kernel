@@ -195,12 +195,13 @@ class _Hy41InterleavedMRoPEFn(torch.autograd.Function):
         dx = None
         if ctx.needs_input_grad[0]:
             dx = interleaved_mrope_triton(grad_out, cos_half, sin_half, inverse=True)
-            record_backward(
-                "hy41_interleaved_mrope",
-                kernel_id=MROPE_KERNEL_ID,
-                impl="exact_hy41_interleaved_mrope_bwd",
-                family="triton",
-            )
+            if grad_out.numel() > 0:
+                record_backward(
+                    "hy41_interleaved_mrope",
+                    kernel_id=MROPE_KERNEL_ID,
+                    impl="exact_hy41_interleaved_mrope_bwd",
+                    family="triton",
+                )
         return dx, None, None
 
 
@@ -271,12 +272,14 @@ class _Hy41SinkAttentionFn(torch.autograd.Function):
             need_dkv=(need_dk or need_dv),
             need_dsink=need_dsink,
         )
+        b_size, h_size, s_q = q.shape[:3]
+        s_k = k.shape[2]
         launched = []
-        if need_dq:
+        if need_dq and b_size > 0 and h_size > 0 and s_q > 0:
             launched.append(ATTN_BWD_DQ_KERNEL_ID)
-        if need_dk or need_dv:
+        if (need_dk or need_dv) and b_size > 0 and h_size > 0 and s_k > 0 and s_q > 0:
             launched.append(ATTN_BWD_DKV_KERNEL_ID)
-        if need_dsink:
+        if need_dsink and b_size > 0 and h_size > 0 and s_q > 0:
             launched.append(ATTN_BWD_DSINK_KERNEL_ID)
         if launched:
             record_backward(
@@ -335,7 +338,7 @@ class _Hy41SigmoidGateMulFn(torch.autograd.Function):
         need_x = ctx.needs_input_grad[0]
         need_g = ctx.needs_input_grad[1]
         dx, dg = sigmoid_gate_mul_backward_triton(x, gate, grad_out, need_x=need_x, need_g=need_g)
-        if need_x or need_g:
+        if x.numel() > 0 and (need_x or need_g):
             record_backward(
                 "hy41_sigmoid_gate_mul",
                 kernel_id=GATE_MUL_BWD_KERNEL_ID,

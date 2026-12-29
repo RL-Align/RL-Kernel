@@ -155,6 +155,7 @@ def test_hy41_sink_attention_fwd_bwd_vs_fp64_and_sink_not_value_negative_control
 
     reset_backward_runtime()
     out, lse = hy41_sink_attention(q_req, k_req, v_req, s_req, return_lse=True)
+    assert not lse.requires_grad
     g_out = torch.randn_like(out) * 2.0
     (out * g_out).sum().backward()
     events = snapshot_backward_runtime()
@@ -298,3 +299,52 @@ def test_hy41_long_context_grid_and_int64_offset_regression():
         assert float(dx_b[-1].item()) == 0.375
         del xb, gb, ob, dx_b
         torch.cuda.empty_cache()
+
+
+@_requires_cuda_triton()
+def test_hy41_gated_mla_empty_batch_telemetry_and_grid_y_guard():
+    """Empty inputs must not emit backward telemetry; b*h > 65535 fails closed on host."""
+    from rl_engine.backends.shared.triton.hy41_flash.gated_mla import (
+        interleaved_mrope_triton,
+        sink_attention_backward_triton,
+        sink_attention_forward_triton,
+    )
+
+    # Empty-batch backward telemetry guards across all 3 autograd wrappers.
+    x_empty = torch.empty((0, 4, 8, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    cos_empty = torch.empty((0, 8, 32), device="cuda", dtype=torch.float32)
+    sin_empty = torch.empty((0, 8, 32), device="cuda", dtype=torch.float32)
+    reset_backward_runtime()
+    y_mrope = apply_hy41_interleaved_mrope(x_empty, cos_empty, sin_empty)
+    y_mrope.sum().backward()
+    assert snapshot_backward_runtime() == {}
+
+    q_e = torch.empty((0, 4, 8, 256), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k_e = torch.empty((0, 4, 8, 256), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v_e = torch.empty((0, 4, 8, 256), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    s_e = torch.zeros((4,), device="cuda", dtype=torch.float32, requires_grad=True)
+    reset_backward_runtime()
+    o_e, lse_e = hy41_sink_attention(q_e, k_e, v_e, s_e, return_lse=True)
+    assert not lse_e.requires_grad
+    o_e.sum().backward()
+    assert snapshot_backward_runtime() == {}
+
+    gx_e = torch.empty((0, 4, 256), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    gg_e = torch.empty((0, 4, 256), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    reset_backward_runtime()
+    hy41_sigmoid_gate_mul(gx_e, gg_e).sum().backward()
+    assert snapshot_backward_runtime() == {}
+
+    # Host gridDim.y guard (b_size * h_size > 65535) fails closed before kernel launch.
+    x_ov = torch.empty((1025, 64, 0, 64), device="cuda", dtype=torch.bfloat16)
+    c_ov = torch.empty((1025, 0, 32), device="cuda", dtype=torch.float32)
+    with pytest.raises(ValueError, match="gridDim.y"):
+        interleaved_mrope_triton(x_ov, c_ov, c_ov)
+
+    q_ov = torch.empty((1025, 64, 0, 256), device="cuda", dtype=torch.bfloat16)
+    s_ov = torch.zeros((64,), device="cuda", dtype=torch.float32)
+    lse_ov = torch.empty((1025, 64, 0), device="cuda", dtype=torch.float32)
+    with pytest.raises(ValueError, match="gridDim.y"):
+        sink_attention_forward_triton(q_ov, q_ov, q_ov, s_ov, scale=0.0625)
+    with pytest.raises(ValueError, match="gridDim.y"):
+        sink_attention_backward_triton(q_ov, q_ov, q_ov, s_ov, q_ov, lse_ov, q_ov, scale=0.0625)

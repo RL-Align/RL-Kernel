@@ -217,7 +217,7 @@ if _TRITON_AVAILABLE:
             alpha = libdevice.exp(m_i - m_new)
             p = tl.where(valid, libdevice.exp(qk - m_new[:, None]), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
-            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee")
+            acc = acc * alpha[:, None] + tl.dot(p, v, input_precision="ieee")
             m_i = m_new
             k_base = k_base + k_step
             v_base = v_base + v_step
@@ -415,7 +415,7 @@ if _TRITON_AVAILABLE:
             v = tl.load(v_base + v_tile_offs, mask=n_mask[:, None], other=0.0)
             dp = tl.dot(do, tl.trans(v), input_precision="ieee")
             ds = p * (dp - delta[:, None]) * scale
-            dq = dq + tl.dot(ds, k.to(tl.float32), input_precision="ieee")
+            dq = dq + tl.dot(ds, k, input_precision="ieee")
             k_base = k_base + k_step
             v_base = v_base + v_step
 
@@ -544,9 +544,9 @@ if _TRITON_AVAILABLE:
                 valid = valid & (on[None, :] >= (q_pos[:, None] - (WINDOW_SIZE - 1)))
             p = tl.where(valid, libdevice.exp(qk - lse[:, None]), 0.0)
             dp = tl.dot(do, tl.trans(v), input_precision="ieee")
-            dv = dv + tl.dot(tl.trans(p), do.to(tl.float32), input_precision="ieee")
+            dv = dv + tl.dot(tl.trans(p), do, input_precision="ieee")
             ds = p * (dp - delta[:, None]) * scale
-            dk = dk + tl.dot(tl.trans(ds), q.to(tl.float32), input_precision="ieee")
+            dk = dk + tl.dot(tl.trans(ds), q, input_precision="ieee")
             q_base = q_base + q_step
             do_base = do_base + do_step
             lse_base = lse_base + lse_step
@@ -618,9 +618,17 @@ if _TRITON_AVAILABLE:
             tl.store(dg_ptr + offs, dg.to(tl.bfloat16) if OUT_BF16 else dg, mask=mask)
 
 
+_MAX_CUDA_GRID_Y = 65535
+
+
 def _require_triton() -> None:
     if not _TRITON_AVAILABLE:
         raise RuntimeError("Triton is required for Hy4.1-flash Gated MLA kernels")
+
+
+def _check_grid_y(grid_y: int, label: str) -> None:
+    if grid_y > _MAX_CUDA_GRID_Y:
+        raise ValueError(f"{label}={grid_y} exceeds CUDA gridDim.y limit ({_MAX_CUDA_GRID_Y})")
 
 
 def interleaved_mrope_triton(
@@ -633,6 +641,7 @@ def interleaved_mrope_triton(
     """Apply interleaved paired rotation ``(2i, 2i+1)`` in FP32 to ``[B, H, S, D]``."""
     _require_triton()
     b_size, h_size, s_len, d_rope = x.shape
+    _check_grid_y(b_size * h_size, "b_size * h_size")
     half_d = d_rope // 2
     xc = x.contiguous()
     cc = cos_half.to(torch.float32).contiguous()
@@ -686,14 +695,18 @@ def sink_attention_forward_triton(
     _require_triton()
     b_size, h_size, s_q, d_qk = q.shape
     _, _, s_k, d_v = v.shape
-    qc = q.contiguous()
-    kc = k.contiguous()
-    vc = v.contiguous()
-    sc = sinks.to(torch.float32).contiguous()
+    _check_grid_y(b_size * h_size, "b_size * h_size")
     out = torch.empty((b_size, h_size, s_q, d_v), device=q.device, dtype=q.dtype)
     lse = torch.empty((b_size, h_size, s_q), device=q.device, dtype=torch.float32)
     if b_size == 0 or h_size == 0 or s_q == 0:
         return out, lse
+    # Pre-cast Q/K/V to FP32 on host so every tl.dot(..., input_precision="ieee")
+    # receives native FP32 operands (avoids SM100 + Triton 3.7.1 in-kernel BF16->FP32
+    # lowering to TF32 tensor cores while preserving q.dtype on output).
+    qc = q.to(torch.float32).contiguous()
+    kc = k.to(torch.float32).contiguous()
+    vc = v.to(torch.float32).contiguous()
+    sc = sinks.to(torch.float32).contiguous()
     block_m, block_n = 16, 16
     grid = (triton.cdiv(s_q, block_m), b_size * h_size)
     with torch.cuda.device(q.device):
@@ -762,11 +775,14 @@ def sink_attention_backward_triton(
     _require_triton()
     b_size, h_size, s_q, d_qk = q.shape
     _, _, s_k, d_v = v.shape
-    qc = q.contiguous()
-    kc = k.contiguous()
-    vc = v.contiguous()
+    _check_grid_y(b_size * h_size, "b_size * h_size")
+    # Pre-cast Q/K/V/dO to FP32 on host so every tl.dot(..., input_precision="ieee")
+    # receives native FP32 operands; allocate dQ/dK/dV in input dtypes.
+    qc = q.to(torch.float32).contiguous()
+    kc = k.to(torch.float32).contiguous()
+    vc = v.to(torch.float32).contiguous()
     oc = out.contiguous()
-    doc = grad_out.contiguous()
+    doc = grad_out.to(torch.float32).contiguous()
     lsec = lse.to(torch.float32).contiguous()
     sc = sinks.to(torch.float32).contiguous()
 
@@ -812,7 +828,7 @@ def sink_attention_backward_triton(
                 )
 
     if need_dq:
-        dq = torch.empty_like(qc)
+        dq = torch.empty(q.shape, device=q.device, dtype=q.dtype)
         if b_size > 0 and h_size > 0 and s_q > 0:
             with torch.cuda.device(q.device):
                 _hy41_sink_attn_bwd_dq_kernel[(triton.cdiv(s_q, block_m), b_size * h_size)](
@@ -859,13 +875,13 @@ def sink_attention_backward_triton(
                     BLOCK_N=block_n,
                     OUT_BF16=(q.dtype == torch.bfloat16),
                     num_warps=4,
-                    num_stages=1,
+                    num_stages=2,
                     enable_fp_fusion=False,
                 )
 
     if need_dkv:
-        dk = torch.empty_like(kc)
-        dv = torch.empty_like(vc)
+        dk = torch.empty(k.shape, device=k.device, dtype=k.dtype)
+        dv = torch.empty(v.shape, device=v.device, dtype=v.dtype)
         if b_size > 0 and h_size > 0 and s_k > 0:
             if s_q == 0:
                 dk.zero_()
