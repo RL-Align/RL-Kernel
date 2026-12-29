@@ -1087,6 +1087,14 @@ void situ_glu_fwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, double b
 void situ_glu_bwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, torch::Tensor dout,
                        double beta, double linear_beta, torch::Tensor dx,
                        std::optional<torch::Tensor> dw);
+// Kimi-K3.1 strict DSA sparse attention forward (csrc/cuda/attention/k31_dsa_sparse_fwd.cu)
+std::vector<torch::Tensor> k31_dsa_sparse_fwd(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor idx, double scale,
+    std::optional<torch::Tensor> block_table, std::optional<torch::Tensor> token_req,
+    int64_t block_size, std::optional<torch::Tensor> workspace,
+    std::optional<torch::Tensor> out_o, std::optional<torch::Tensor> out_lse);
+int64_t k31_dsa_sparse_fwd_workspace_bytes(int64_t T, int64_t H, int64_t Hkv, int64_t K,
+                                           int64_t Dv);
 #endif
 
 // PyBind11 Module Registration
@@ -1307,6 +1315,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Kimi-K3.1 bit-exact batch-invariant 64-bit per-row fingerprint (CUDA)");
     m.def("k31_row_fingerprint_diff", &k31_row_fingerprint_diff_cuda,
           "Kimi-K3.1 GPU row fingerprint diff: returns int64[2] = [mismatch_count, first_row]");
+    m.def("k31_dsa_sparse_fwd", &k31_dsa_sparse_fwd,
+          "Kimi-K3.1 strict DSA sparse attention forward (k31-sparse-attn-tree-fp32-v2): "
+          "returns (o fp32 [T,H,Dv], lse fp32 [T,H])",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("idx"), py::arg("scale"),
+          py::arg("block_table") = py::none(), py::arg("token_req") = py::none(),
+          py::arg("block_size") = 1, py::arg("workspace") = py::none(),
+          py::arg("out_o") = py::none(), py::arg("out_lse") = py::none());
+    m.def("k31_dsa_sparse_fwd_workspace_bytes", &k31_dsa_sparse_fwd_workspace_bytes,
+          "Workspace bytes of k31_dsa_sparse_fwd on the current device", py::arg("T"),
+          py::arg("H"), py::arg("Hkv"), py::arg("K"), py::arg("Dv"));
     m.def("k31_lora_epilogue_add", &k31_lora_epilogue_add_cuda,
           "Kimi-K3.1 fused unmerged LoRA epilogue: BF16(FP32(y_base) + scale * delta)");
     m.def("k31_grouped_expert_lora_down", &k31_grouped_expert_lora_down_cuda,
