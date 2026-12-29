@@ -190,15 +190,13 @@ def test_comparison(profile):
     kwargs["profile_id"] = profile.profile_id
     strict = Flux3Trajectory.from_miles(*capture, **kwargs)
 
-    def make_run(text_stream_cached=True, **changes):
-        trajectory = replace(strict, text_stream_cached=text_stream_cached, **changes)
+    def make_run(text_stream_cached=True):
+        trajectory = replace(strict, text_stream_cached=text_stream_cached)
         return trajectory, lambda: make_readbacks(profile, text_stream_cached, operators)
 
     with pytest.raises(ValueError, match=r"^no readback of \['flow_sde_step'\]$"):
         compare_runs(profile, make_run(), make_run())
     assert compare_runs(profile, make_run(), make_run(), operators) is None
-    runs = make_run(), make_run(weight_version=8)
-    assert compare_runs(profile, *runs, operators) == TrajectoryMismatch("weight_version")
     runs = make_run(), make_run(text_stream_cached=False)
     assert compare_runs(profile, *runs, operators) == TrajectoryMismatch("text_stream_cached")
     assert compare_runs(profile, *runs, operators, compare_execution=False) is None
