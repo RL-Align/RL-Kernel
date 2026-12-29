@@ -15,13 +15,12 @@ checks the four trace source files and the VeOmni modeling file by SHA-256.
 
 | Source | Git revision | Files |
 | --- | --- | --- |
-| RL-Align/RL-Kernel #1002 | `b10f3afed1ef3d79183798750978f5f7a092e05f` | `rl_engine/models/qwen4/trace_topology.py`, `rl_engine/runtime/provenance/qwen4_trace.py` |
-| RL-Align/RL-Kernel #1272 | `c24de5b861072235b4e66eb455d005c7d179dc74` | `rl_engine/validation/models/qwen4_veomni_trace.py`, `rl_engine/validation/models/qwen4_ws1_forward_chain.py` |
+| RL-Align/RL-Kernel #1002 | `51d86a3d5a972276ef86ce62df5e2612187ec679` | `rl_engine/models/qwen4/trace_topology.py`, `rl_engine/runtime/provenance/qwen4_trace.py` |
+| RL-Align/RL-Kernel #1272 | `85d7b435aaeebbd529d3f5a1a7d98b58a8490d58` | `rl_engine/validation/models/qwen4_veomni_trace.py`, `rl_engine/validation/models/qwen4_ws1_forward_chain.py` |
 | ByteDance-Seed/VeOmni #1497 | `3336c403bc86e68927bbc1259571402333e0facb` | `veomni/` |
 | verl-project/verl #8825 | `64aef647d08113b2dc3643624ec916dbf025926d` | Compatibility target only. The runner calls VeOmni directly. |
 
-QW4-29 at this revision emits PLE trace ID 2. QW4-02 at `51d86a3d` expects
-zero-based ID 1. Update the two adapters together before changing pins.
+Both adapters use physical PLE layer ID 1 for config ID 2.
 Transformers 5.16.1 canonicalizes full attention to qwen_sparse_attention.
 The loader restores the released full_attention spelling before construction
 so VeOmni prepares shared QSA metadata and QW4-29 sees the checkpoint schedule.
@@ -39,10 +38,10 @@ git archive HEAD rl_engine tools/validation/models/qwen4 tests/validation/models
 cd "$stage"
 rlk=https://raw.githubusercontent.com/RL-Align/RL-Kernel
 for f in rl_engine/models/qwen4/trace_topology.py rl_engine/runtime/provenance/qwen4_trace.py; do
-  curl -fsSL "$rlk/b10f3afed1ef3d79183798750978f5f7a092e05f/$f" -o "$f"
+  curl -fsSL "$rlk/51d86a3d5a972276ef86ce62df5e2612187ec679/$f" -o "$f"
 done
 for f in rl_engine/validation/models/qwen4_veomni_trace.py rl_engine/validation/models/qwen4_ws1_forward_chain.py; do
-  curl -fsSL "$rlk/c24de5b861072235b4e66eb455d005c7d179dc74/$f" -o "$f"
+  curl -fsSL "$rlk/85d7b435aaeebbd529d3f5a1a7d98b58a8490d58/$f" -o "$f"
 done
 curl -fsSL https://codeload.github.com/ByteDance-Seed/VeOmni/tar.gz/3336c403bc86e68927bbc1259571402333e0facb -o veomni.tar.gz
 mkdir upstream
@@ -54,7 +53,7 @@ python -m pytest -q -rs tests/validation/models/test_qwen4_reference_golden.py
 QW4_03_TEST_DEVICE=cuda python -m pytest -q -rs tests/validation/models/test_qwen4_reference_golden.py -k 'native_replay and 4-11'
 ```
 
-Expect 14 CPU passes and one synthetic CUDA smoke pass. A skipped replay
+Expect 16 CPU passes and one synthetic CUDA smoke pass. A skipped replay
 means an optional source is missing. Resolve it before running the checkpoint.
 
 ## Real checkpoint
@@ -135,10 +134,18 @@ logical size. Use a new output directory for each request.
 - Two uncached forward traces must agree. Both gradient-enabled passes must
   reproduce the prompt, logits, scores and decisions. The runner compares
   each repeated gradient and the persisted gradient bytes with the first
-  digest. The manifest includes hardware, versions and peak memory.
+  digest. Before writing the manifest, it checks the saved trace bytes and
+  reloads the request and decision files to verify tensor names, shapes,
+  dtypes and contents. The manifest includes hardware, versions and peak memory.
   Agreement measures repeatability. Candidate parity needs a separate run.
 
 ## H100 observations
+
+The original captures used QW4-02 `b10f3afe` and QW4-29 `c24de5b8`.
+For the 11-token host-PLE traces at both depths, changing only
+`records[9].layer_id` from 2 to 1 in memory reproduces the native payload
+digests in [QW4-29's H100 results](https://github.com/RL-Align/RL-Kernel/blob/85d7b435aaeebbd529d3f5a1a7d98b58a8490d58/docs/validation/qwen4-ws1-forward-h100.json).
+The gradient and memory measurements below come from the original runs.
 
 The three runs used the same real checkpoint, one 11-token sequence and
 two complete captures per configuration. The host control changes only

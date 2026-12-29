@@ -152,6 +152,9 @@ def test_native_replay(tmp_path, synthetic, depth, length):
     assert not set(model.unused).intersection(result["gradients"])
     assert all(p.grad is None for p in model.parameters())
     trace = api.OperatorTrace.from_json((out / "forward.json").read_text())
+    assert [
+        (i, rec.layer_id) for i, rec in enumerate(trace.records) if rec.layer_type == "ple"
+    ] == [(9, 1)]
     saved = load_file(out / "request.safetensors")
     assert torch.equal(saved["targets"], tokens[1:].cpu())
     assert api.hash_tensor(saved["logits"]) == trace.records[-2].tensor_hash
@@ -182,7 +185,15 @@ def test_parallel_verification(tmp_path, monkeypatch):
         ck.verify_files(tmp_path, workers=2)
 
 
-def test_corrupt_saved_gradient_aborts_replay(tmp_path, synthetic, monkeypatch):
+@pytest.mark.parametrize(
+    "target,error",
+    [
+        ("layers.1.ple", "layers.1.ple: saved gradient differs"),
+        ("logits", "request.safetensors: saved tensors differ"),
+        ("layers.0.routes", "decisions.safetensors: saved tensors differ"),
+    ],
+)
+def test_corrupt_saved_tensor_aborts_replay(tmp_path, synthetic, monkeypatch, target, error):
     pytest.importorskip("rl_engine.runtime.provenance.qwen4_trace")
     pytest.importorskip("rl_engine.validation.models.qwen4_veomni_trace")
     from safetensors import torch as storage
@@ -191,18 +202,17 @@ def test_corrupt_saved_gradient_aborts_replay(tmp_path, synthetic, monkeypatch):
     ref.install_weights(model, slots, read, "cpu")
     tokens, seed = ref.request(11)
     original = storage.save_file
-    target = "layers.1.ple"
 
     def corrupt(tensors, filename):
         if target in tensors:
             damaged = tensors[target].clone()
             damaged.view(torch.uint8).reshape(-1)[0].bitwise_xor_(1)
-            tensors = {target: damaged}
+            tensors = {**tensors, target: damaged}
         original(tensors, filename)
 
     monkeypatch.setattr(storage, "save_file", corrupt)
     output = tmp_path / "corrupt"
-    with pytest.raises(ValueError, match="layers.1.ple: saved gradient differs"):
+    with pytest.raises(ValueError, match=error):
         ref.export_reference(model, tokens, seed, output, "a" * 64, "synthetic-923")
     assert not (output / "manifest.json").exists()
     assert all(p.grad is None for p in model.parameters())

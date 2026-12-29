@@ -387,12 +387,18 @@ def decisions(model):
 
 def export_reference(model, tokens, seed, output, weight_hash, revision, *, sparse_files=False):
     """Require two identical forward traces and two identical backward manifests."""
-    from safetensors.torch import load_file, save_file
+    from safetensors.torch import load, load_file, save_file
 
     output.mkdir(exist_ok=False, parents=True)
     with decisions(model) as choices:
         trace, scores = capture_forward(model, tokens, weight_hash, revision)
-    save_file(choices, str(output / "decisions.safetensors"))
+
+    def save_payload(name, tensors):
+        expected = {k: checkpoint._tensor_record(v) for k, v in tensors.items()}
+        save_file(tensors, str(output / name))
+        return expected
+
+    decision_records = save_payload("decisions.safetensors", choices)
 
     def backward(sink):
         with decisions(model) as observed:
@@ -414,7 +420,8 @@ def export_reference(model, tokens, seed, output, weight_hash, revision, *, spar
             subprocess.run(["fallocate", "--dig-holes", str(path)], check=True)
 
     logits = backward(write)
-    save_file(
+    request_records = save_payload(
+        "request.safetensors",
         {
             "logits": logits,
             "selected_logp": scores,
@@ -422,7 +429,6 @@ def export_reference(model, tokens, seed, output, weight_hash, revision, *, spar
             "targets": tokens[1:].cpu().clone(),
             "cotangents": seed.cpu(),
         },
-        str(output / "request.safetensors"),
     )
     repeat, _ = capture_forward(model, tokens, weight_hash, revision)
     if repeat != trace:
@@ -440,13 +446,21 @@ def export_reference(model, tokens, seed, output, weight_hash, revision, *, spar
     backward(compare)
     if checked != records.keys():
         raise ValueError("backward inventory changed")
-    payload_hashes = {
-        name: sha256((output / name).read_bytes()).hexdigest()
-        for name in ("forward.json", "request.safetensors", "decisions.safetensors")
-    }
+    forward = (output / "forward.json").read_bytes()
+    if forward != trace.to_json().encode():
+        raise ValueError("saved forward trace differs")
+    payload_hashes = {"forward.json": sha256(forward).hexdigest()}
+    for name, expected in (
+        ("request.safetensors", request_records),
+        ("decisions.safetensors", decision_records),
+    ):
+        data = (output / name).read_bytes()
+        if {k: checkpoint._tensor_record(v) for k, v in load(data).items()} != expected:
+            raise ValueError(f"{name}: saved tensors differ")
+        payload_hashes[name] = sha256(data).hexdigest()
     return dict(
         payload_sha256=payload_hashes,
-        decisions={k: checkpoint._tensor_record(v) for k, v in choices.items()},
+        decisions=decision_records,
         checkpoint_revision=revision,
         weight_hash=weight_hash,
         ple_placement=trace.header.ple_placement,

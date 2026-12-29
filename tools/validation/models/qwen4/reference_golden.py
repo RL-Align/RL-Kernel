@@ -27,16 +27,16 @@ def check_sources():
     from rl_engine.validation.models import qwen4_veomni_trace, qwen4_ws1_forward_chain
 
     for module, digest in (
-        (trace_topology, "ebfdc3fbc76525ce6d43d0cd419f85fdedbb63823399195a185990b8eb2ad706"),
-        (qwen4_trace, "de174b71bd65242d8664fa1bdf2f53cd67e4c724c7d44bf9416954bdc948c101"),
-        (qwen4_veomni_trace, "858a17dafa34dd4621b0faff27e2d5d2a36e6d8389221acfc87d41cf4b167eba"),
+        (trace_topology, "880fb018234b64bca72187aa82077d3a1853e28966ac092f39591464f0a86e38"),
+        (qwen4_trace, "2be61fb8a6346cf746f4f23ed36fa15873becd33011fc516882c4c9a74644f7e"),
+        (qwen4_veomni_trace, "4c9b5fbd6ff5aa884a5f9bc12dbef79bf4db90301f22dbab06f956494dcd18c7"),
         (
             qwen4_ws1_forward_chain,
-            "63d8c8ddd3b5c235f0d37bde7b0c561d03669fd91779e1cb4c333b0d48e2f9ce",
+            "668cdd8bdfad8097f6583527bf1dd70dc2033307f361e776f91517d3eacabaa6",
         ),
     ):
         if sha256(Path(module.__file__).read_bytes()).hexdigest() != digest:
-            raise ValueError(f"{module.__name__}: expected QW4-02 b10f3afe and QW4-29 c24de5b8")
+            raise ValueError(f"{module.__name__}: expected QW4-02 51d86a3d and QW4-29 85d7b435")
     return qwen4_trace
 
 
@@ -104,8 +104,8 @@ def main():
         checkpoint=verified,
         veomni_revision=VEOMNI_REVISION,
         verl_compatibility_target=VERL_COMPAT_REVISION,
-        trace_revision="b10f3afed1ef3d79183798750978f5f7a092e05f",
-        forward_revision="c24de5b861072235b4e66eb455d005c7d179dc74",
+        trace_revision="51d86a3d5a972276ef86ce62df5e2612187ec679",
+        forward_revision="85d7b435aaeebbd529d3f5a1a7d98b58a8490d58",
         precision_profile=pair.profile_id,
         kv_backend="standalone_pytorch",
         ste="identity",
