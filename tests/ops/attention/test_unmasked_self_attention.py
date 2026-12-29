@@ -88,12 +88,17 @@ class TestUnmaskedSelfAttentionContract:
         )
         assert native.shape == actual.shape
 
-    def test_one_image_and_many_images_are_bitwise_equal(self):
-        q, k, v = _make_qkv(3, PI05_HEAD_DIM, seed=1539)
+    @pytest.mark.parametrize("head_dim", [PI05_HEAD_DIM, LINGBOT_HEAD_DIM], ids=["d72", "d64"])
+    @pytest.mark.parametrize("batch", [2, 3, 4, 8])
+    def test_one_image_and_many_images_are_bitwise_equal(self, head_dim, batch):
+        q, k, v = _make_qkv(batch, head_dim, seed=1539 + batch + head_dim)
         op = UnmaskedSelfAttentionOp()
         full = op(q, k, v)
-        single = op(q[0:1], k[0:1], v[0:1])
-        assert torch.equal(full[0], single[0])
+        for row in range(batch):
+            single = op(q[row : row + 1], k[row : row + 1], v[row : row + 1])
+            assert torch.equal(
+                full[row], single[0]
+            ), f"head_dim={head_dim}, batch={batch}, row={row}"
 
     def test_eval_no_grad_and_grad_modes_use_one_path(self):
         q, k, v = _make_qkv(1, PI05_HEAD_DIM, seed=1540)
