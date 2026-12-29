@@ -66,7 +66,10 @@ class ElementSplitTreeReferenceOp:
 
     Splits the reduction range in ELEMENT space until a leaf is at most
     ``_K_TREE_LEAF`` wide, sums each leaf in FP32 and rounds it to BF16, then
-    merges siblings in FP32 and rounds every internal node to BF16.  This is
+    merges sibling subtrees as BF16 tensor additions with BF16 RNE at every
+    mid-split merge (a single binary add, equivalent to adding in FP32 and
+    rounding once to BF16), matching the merge arithmetic of
+    :class:`DetGemmTreeReferenceOp`.  This is
     the topology of the Triton ``_build_tree_plan`` and the CUDA scalar naive
     fallback, which differ from the leaf-space tree of
     :class:`DetGemmTreeReferenceOp` whenever K is not a multiple of the
