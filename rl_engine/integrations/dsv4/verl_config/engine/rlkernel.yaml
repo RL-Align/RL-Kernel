@@ -49,5 +49,9 @@ stochastic_rounding: True
 # 0 uses the engine seed above; set explicitly to decouple the rounding stream.
 stochastic_rounding_seed: 0
 
+# Optional JSONL file where rank 0 appends one update manifest per optimizer step:
+# rounding mode, base seed, per-parameter offset/seed/route/reason, adapter checksums.
+update_manifest_path: ""
+
 # Longest sequence the model serves (RoPE tables)
 max_model_len: 65536

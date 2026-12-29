@@ -167,6 +167,7 @@ def main() -> int:
 
     # training steps
     norms = []
+    manifests = []
     for step in range(3):
         td, _ = make_batch(lens, vocab, 200 + 10 * step + rank, T, 1100, False)
         torch.cuda.synchronize()
@@ -176,6 +177,7 @@ def main() -> int:
             out = engine.train_batch(td, loss_function=loss_fn)
         engine.lr_scheduler_step()
         norms.append(out["metrics"]["grad_norm"])
+        manifests.append(engine.update_manifest)
         if rank == 0:
             peak = (torch.cuda.max_memory_allocated() - before) / 2**30
             print(f"step {step}: peak over the weights {peak:.2f} GiB (recompute {args.recompute})")
@@ -190,6 +192,22 @@ def main() -> int:
     dist.broadcast(ref, 0)
     identical = torch.equal(flat.view(torch.int16), ref.view(torch.int16))
     check("adapters identical on every rank", identical)
+    check(
+        "update manifests: stochastic rounding, offsets and checksums",
+        all(
+            m is not None
+            and m["rounding"] == "stochastic"
+            and m["route"] in ("triton", "fallback")
+            and m["parameters"][0]["param_offset"] == 0
+            and all(
+                b["param_offset"] > a["param_offset"]
+                for a, b in zip(m["parameters"], m["parameters"][1:], strict=False)
+            )
+            for m in manifests
+        )
+        and all(m["replica_checksum_match"] for m in manifests if m is not None)
+        and len({m["checksum"] for m in manifests if m is not None}) == len(manifests),
+    )
 
     trained = invariance("trained adapters")
     check("training changed the log-probs", not same(trained, base))
@@ -220,6 +238,13 @@ def main() -> int:
     engine.load_checkpoint(path[0])
     back, _ = infer(engine, make_batch(lens, vocab, 100 + rank, T, 1 << 16)[0])
     check("checkpoint round trip", same(back, trained) and not same(moved, trained))
+    restored = engine.update_manifest
+    check(
+        "checkpoint restores update manifest",
+        restored is not None
+        and restored["checksum"] == manifests[-1]["checksum"]
+        and restored["step"] == manifests[-1]["step"],
+    )
 
     record = {"base": [t.cpu() for t in base], "norms": norms}
     if args.dump:

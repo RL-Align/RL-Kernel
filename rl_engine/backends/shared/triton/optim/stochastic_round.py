@@ -68,25 +68,45 @@ if _TRITON_AVAILABLE:
         tl.store(dst_ptr + idx, rounded.to(dst_ptr.dtype.element_ty), mask=mask)
 
 
+def triton_stochastic_round_reason(
+    dst: torch.Tensor, src: torch.Tensor, offset: int = 0
+) -> tuple[bool, str]:
+    """Whether the BF16 Triton kernel can write ``dst``; the reason when it cannot."""
+
+    if dst.numel() == 0:
+        return True, ""
+    if not _TRITON_AVAILABLE:
+        return False, "triton is not installed"
+    if dst.dtype != torch.bfloat16:
+        return False, f"destination dtype {dst.dtype} is not bfloat16"
+    if dst.device.type != "cuda" or src.device != dst.device:
+        return False, f"device pair ({dst.device}, {src.device}) is not a matching CUDA device"
+    if dst.shape != src.shape:
+        return False, f"shape mismatch {tuple(dst.shape)} vs {tuple(src.shape)}"
+    if not dst.is_contiguous() or not src.is_contiguous():
+        return False, "destination or source is not contiguous"
+    n_elements = int(dst.numel())
+    int32_offset = int(offset) & 0x7FFFFFFF
+    # Kernel indices are (pid * BLOCK + arange(BLOCK)) + offset in int32; keep the
+    # whole last block below 2**31 so its mask cannot wrap to a negative index.
+    if n_elements > 0x7FFFFFFF - _BLOCK - int32_offset:
+        return False, "element count exceeds the int32 kernel index range"
+    return True, ""
+
+
 def triton_stochastic_round_(
     dst: torch.Tensor, src: torch.Tensor, seed: int, offset: int = 0
 ) -> bool:
     """Round BF16 ``src`` into ``dst`` in place. Returns False when Triton cannot run."""
 
-    if not _TRITON_AVAILABLE or dst.numel() == 0:
-        return dst.numel() == 0
-    if dst.dtype != torch.bfloat16:
+    if dst.numel() == 0:
+        return True
+    ok, _ = triton_stochastic_round_reason(dst, src, offset)
+    if not ok:
         return False
-    if dst.device.type != "cuda" or src.device != dst.device:
-        return False
-    if not dst.is_contiguous() or not src.is_contiguous():
-        return False
-
     n_elements = int(dst.numel())
-    if n_elements > 0x7FFFFFFF:
-        return False
-    int32_seed = int(seed) & 0x7FFFFFFF
     int32_offset = int(offset) & 0x7FFFFFFF
+    int32_seed = int(seed) & 0x7FFFFFFF
     grid = (triton.cdiv(n_elements, _BLOCK),)
     _stochastic_round_bf16_kernel[grid](
         src.view(-1),
