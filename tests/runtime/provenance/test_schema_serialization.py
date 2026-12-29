@@ -54,6 +54,43 @@ def test_geometry_and_catalog_constants():
     assert q4.QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS == {"cuda": (), "rocm": ()}
 
 
+def test_geometry_constants_derive_from_model_spec():
+    fp = q4spec.OFFICIAL_FINGERPRINT
+    assert q4_common.GDN_KEY_HEADS == fp["linear_num_key_heads"]
+    assert q4_common.GDN_VALUE_HEADS == fp["linear_num_value_heads"]
+    assert q4_common.GDN_KEY_DIM == fp["linear_key_head_dim"]
+    assert q4_common.GDN_VALUE_DIM == fp["linear_value_head_dim"]
+    assert q4_common.GDN_CONV_HISTORY == fp["linear_conv_kernel_dim"] - 1
+    assert q4_common.GDN_CONV_WIDTH == (
+        2 * fp["linear_num_key_heads"] * fp["linear_key_head_dim"]
+        + fp["linear_num_value_heads"] * fp["linear_value_head_dim"]
+    )
+    assert q4_common.QSA_QUERY_HEADS == fp["num_attention_heads"]
+    assert q4_common.QSA_KV_HEADS == fp["num_key_value_heads"]
+    assert q4_common.QSA_HEAD_DIM == fp["head_dim"]
+    assert q4_common.QSA_INDEXER_QUERY_HEADS == fp["indexer_n_heads"]
+    assert q4_common.QSA_INDEXER_KV_HEADS == fp["indexer_kv_heads"]
+    assert q4_common.QSA_INDEXER_HEAD_DIM == fp["indexer_head_dim"]
+    assert q4_common.NVFP4_SCALE_GROUP_SIZE == q4spec.TEXT_SEMANTICS["kv_scale_group_size"]
+    assert q4_common.NVFP4_PACKED_BYTES == fp["head_dim"] // 2
+    assert q4_common.NVFP4_SCALE_BYTES == (
+        fp["head_dim"] // q4spec.TEXT_SEMANTICS["kv_scale_group_size"]
+    )
+    assert q4_common.NVFP4_ROW_BYTES == 144
+    assert q4_common.PLE_LAYER_ID == fp["ple_layer_ids"][0]
+    assert q4_common.PLE_EMBED_DIM == fp["ple_embed_dim"]
+    assert q4_common.PLE_HEAD_COUNT == (fp["ngram_size"] - 1) * fp["heads_per_ngram"]
+    assert q4_common.PLE_CONV_HISTORY == fp["ple_conv_kernel_size"] - 1
+    assert q4_common.PLE_SHARD_COUNT == fp["split_ngram_parts"]
+    assert q4_common.ALL_LAYER_IDS == tuple(range(len(q4spec.LAYER_TYPES)))
+    assert q4_common.GDN_LAYER_IDS == tuple(
+        i for i, kind in enumerate(q4spec.LAYER_TYPES) if kind == "linear_attention"
+    )
+    assert q4_common.QSA_LAYER_IDS == tuple(
+        i for i, kind in enumerate(q4spec.LAYER_TYPES) if kind == "full_attention"
+    )
+
+
 def test_identity_factory_and_strict_negatives(fixture_catalog):
     fixtures = Path("tests/models/qwen4/fixtures")
     config_bytes = (fixtures / "config.json").read_bytes()

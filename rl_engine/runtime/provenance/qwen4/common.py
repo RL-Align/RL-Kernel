@@ -126,15 +126,15 @@ OFFICIAL_PHASES = ("prefill", "chunked_prefill", "decode")
 
 EXECUTION_SIDES = ("training", "rollout", "standalone")
 
-GDN_KEY_HEADS = 16
+GDN_KEY_HEADS = int(qwen4_spec.OFFICIAL_FINGERPRINT["linear_num_key_heads"])
 
-GDN_VALUE_HEADS = 32
+GDN_VALUE_HEADS = int(qwen4_spec.OFFICIAL_FINGERPRINT["linear_num_value_heads"])
 
-GDN_KEY_DIM = 128
+GDN_KEY_DIM = int(qwen4_spec.OFFICIAL_FINGERPRINT["linear_key_head_dim"])
 
-GDN_VALUE_DIM = 128
+GDN_VALUE_DIM = int(qwen4_spec.OFFICIAL_FINGERPRINT["linear_value_head_dim"])
 
-GDN_CONV_HISTORY = 3
+GDN_CONV_HISTORY = int(qwen4_spec.OFFICIAL_FINGERPRINT["linear_conv_kernel_dim"]) - 1
 
 GDN_CONV_WIDTH = 2 * GDN_KEY_HEADS * GDN_KEY_DIM + GDN_VALUE_HEADS * GDN_VALUE_DIM
 
@@ -156,19 +156,27 @@ QSA_BLOCK_TOPK = int(_QSA_CONTRACT.block_topk)
 
 QSA_SELECTION_WIDTH = int(_QSA_CONTRACT.selection_width)
 
-QSA_QUERY_HEADS = 16
+QSA_QUERY_HEADS = int(qwen4_spec.OFFICIAL_FINGERPRINT["num_attention_heads"])
 
-QSA_KV_HEADS = 2
+QSA_KV_HEADS = int(qwen4_spec.OFFICIAL_FINGERPRINT["num_key_value_heads"])
 
-QSA_HEAD_DIM = 256
+QSA_HEAD_DIM = int(qwen4_spec.OFFICIAL_FINGERPRINT["head_dim"])
 
-QSA_INDEXER_QUERY_HEADS = 4
+QSA_INDEXER_QUERY_HEADS = int(qwen4_spec.OFFICIAL_FINGERPRINT["indexer_n_heads"])
 
-QSA_INDEXER_KV_HEADS = 1
+QSA_INDEXER_KV_HEADS = int(qwen4_spec.OFFICIAL_FINGERPRINT["indexer_kv_heads"])
 
-QSA_INDEXER_HEAD_DIM = 128
+QSA_INDEXER_HEAD_DIM = int(qwen4_spec.OFFICIAL_FINGERPRINT["indexer_head_dim"])
 
-NVFP4_ROW_BYTES = 144
+# NVFP4 one-head row layout derived from the pinned head dim and scale group size:
+# 256 values pack into 128 bytes plus 16 e4m3 scale bytes.
+NVFP4_SCALE_GROUP_SIZE = int(qwen4_spec.TEXT_SEMANTICS["kv_scale_group_size"])
+
+NVFP4_PACKED_BYTES = QSA_HEAD_DIM // 2
+
+NVFP4_SCALE_BYTES = QSA_HEAD_DIM // NVFP4_SCALE_GROUP_SIZE
+
+NVFP4_ROW_BYTES = NVFP4_PACKED_BYTES + NVFP4_SCALE_BYTES
 
 GDN_LAYER_IDS: tuple[int, ...] = tuple(
     index for index, kind in enumerate(qwen4_spec.LAYER_TYPES) if kind == "linear_attention"
@@ -184,19 +192,23 @@ OFFICIAL_GDN_IDS = frozenset(GDN_LAYER_IDS)
 
 OFFICIAL_QSA_IDS = frozenset(QSA_LAYER_IDS)
 
-PLE_LAYER_ID = 2
+PLE_LAYER_ID = int(qwen4_spec.OFFICIAL_FINGERPRINT["ple_layer_ids"][0])
 
+# Zero-based index among the pinned PLE layers (the spec pins a single PLE layer).
 PLE_LAYER_INDEX = 0
 
-PLE_EMBED_DIM = 2048
+PLE_EMBED_DIM = int(qwen4_spec.OFFICIAL_FINGERPRINT["ple_embed_dim"])
 
-PLE_HEAD_COUNT = 16
+# Bigram + trigram head groups (`ngram_size=3` orders) times heads per n-gram.
+PLE_HEAD_COUNT = (int(qwen4_spec.OFFICIAL_FINGERPRINT["ngram_size"]) - 1) * int(
+    qwen4_spec.OFFICIAL_FINGERPRINT["heads_per_ngram"]
+)
 
 PLE_ROW_DIM = PLE_EMBED_DIM // PLE_HEAD_COUNT
 
 PLE_CONV_HISTORY = int(qwen4_spec.OFFICIAL_FINGERPRINT["ple_conv_kernel_size"]) - 1
 
-PLE_SHARD_COUNT = 128
+PLE_SHARD_COUNT = int(qwen4_spec.OFFICIAL_FINGERPRINT["split_ngram_parts"])
 
 
 @lru_cache(maxsize=4)

@@ -22,6 +22,7 @@ from rl_engine.runtime.provenance.qwen4.common import (
     GDN_CONV_HISTORY,
     GDN_KEY_DIM,
     GDN_VALUE_DIM,
+    NVFP4_SCALE_GROUP_SIZE,
     OFFICIAL_GDN_IDS,
     OFFICIAL_PHASES,
     OFFICIAL_QSA_IDS,
@@ -579,9 +580,12 @@ class QSALayerReadback:
                 self.scale_dtype != "e4m3fn"
                 or not isinstance(self.scale_group_size, int)
                 or isinstance(self.scale_group_size, bool)
-                or self.scale_group_size != 16
+                or self.scale_group_size != NVFP4_SCALE_GROUP_SIZE
             ):
-                raise ValueError("nvfp4 QSA cache requires scale_dtype e4m3fn and group size 16")
+                raise ValueError(
+                    "nvfp4 QSA cache requires scale_dtype e4m3fn and group size "
+                    f"{NVFP4_SCALE_GROUP_SIZE}"
+                )
         else:
             if any(
                 value is not None
@@ -955,7 +959,7 @@ class PLELayerReadback:
     def __post_init__(self) -> None:
         _require_int(self.layer_id, "PLE layer_id")
         if self.layer_id != PLE_LAYER_ID or self.layer_type != "ple":
-            raise ValueError("PLE layer must be layer_id=2 with layer_type='ple'")
+            raise ValueError(f"PLE layer must be layer_id={PLE_LAYER_ID} with layer_type='ple'")
         if self.placement not in PLE_PLACEMENTS:
             raise ValueError(f"invalid PLE placement: {self.placement!r}")
         if self.storage_dtype not in PLE_STORAGE_DTYPES:
@@ -1022,7 +1026,7 @@ class PLELayerReadback:
                 else PLE_SHARD_COUNT // self.shard_count
             )
             if self.placement != "pinned_host" and PLE_SHARD_COUNT % self.shard_count != 0:
-                raise ValueError("PLE shard_count must divide 128")
+                raise ValueError(f"PLE shard_count must divide {PLE_SHARD_COUNT}")
             if self.storage_dtype == "bfloat16":
                 if self.table.dtype != "bfloat16":
                     raise ValueError("BF16 PLE table must be bfloat16")

@@ -826,7 +826,7 @@ Entry fields: `requested_backend`, `actual_backend`, `platform`, `kernel_id`, `s
   `qsa.attention.prefill`/`decode` additionally require `qsa.domain="qsa_block_sparse"`,
   `qsa.block_sparse="true"`, `qsa.output_gate="sigmoid"`, `qsa.indexer_required="true"`, and
   `qsa.kv_precision` equal to the QSA cache `kv_cache_dtype` (missing/mismatch emits
-  `OPERATOR_QSA_EVIDENCE`). **Fail-closed qualification catalog:** `qwen4.py` defines
+  `OPERATOR_QSA_EVIDENCE`). **Fail-closed qualification catalog:** `qwen4/common.py` defines
   versioned `QualifiedOperatorIdentity(actual_backend, kernel_id, schedule_id, platforms,
   required_aux, production_ready, reference_only, accumulator_dtype)` (frozen dataclass;
   `platforms` non-empty frozenset subset of `{"cuda","rocm"}`; `required_aux` exact scalar
@@ -1072,8 +1072,9 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   Adapters reject only missing/ill-typed required arguments and documented plan-reference/
   fallback checks; tests assert validator codes by constructing/parsing raw records.
 
-Adapters (`rl_engine/runtime/provenance/qwen4.py`, using model-neutral extraction/classifier
-helpers in `readback.py`; one-way import qwen4 -> readback). Common contract: every
+Adapters (`rl_engine/runtime/provenance/qwen4/adapters.py`, using model-neutral
+extraction/classifier helpers in `readback.py`; one-way import qwen4 -> readback). Common
+contract: every
 adapter returns `OperatorReadbackRecord(operator_key, entry)`, where `operator_key` is the
 canonical key derived from `role`/`layer_scope`/`phase_scope` and `entry` is serialized under
 `operators[operator_key]`. Every adapter takes explicit `role`, `layer_scope`, and
@@ -1909,14 +1910,23 @@ constructed/parsed. `from_dict`/fingerprint canonicalization runs before validat
   (`TensorObservation`, topology/sp-layout/head/split/operator primitives, canonical
   JSON/fingerprint, reference/module-path classifier, provenance extractor/flattener, local
   `validate_kv_recipe_id` syntax/valid-fixture parity-tested against QW4-05 `Endpoint`,
-  local deny-token checks stricter). Imports no `qwen4.py`
-  and no `rl_engine.integrations`; Qwen4 module imports it one-way.
-- `rl_engine/runtime/provenance/qwen4.py`: compatibility facade re-exporting the split
-  Qwen4 provenance modules (`qwen4_common.py`, `qwen4_schema.py`, `qwen4_evidence.py`,
-  `qwen4_topology.py`, `qwen4_split.py`, `qwen4_aux.py`, `qwen4_validate.py`,
-  `qwen4_adapters.py`, `qwen4_aggregate.py`) and primitive readback types. The facade keeps
-  the legacy `qwen4.*` import surface and monkeypatch-compatible mutable globals while the
-  sibling modules have acyclic one-way dependencies.
+  local deny-token checks stricter). Imports neither the `qwen4` package nor
+  `rl_engine.integrations`; the Qwen4 package imports it one-way.
+- `rl_engine/runtime/provenance/qwen4/`: Qwen4-specific provenance subpackage with an
+  explicit public re-export entry point (`__init__.py`) over acyclic focused modules:
+  `common.py` (issue codes, roles/catalog/policy, architecture constants derived from
+  `rl_engine/models/qwen4/spec.py`), `schema.py` (dataclasses/canonical JSON/precision
+  summaries), `evidence.py` (scalar/descriptor evidence), `topology.py` (topology,
+  head-sharding, and cache validators), `split.py` (split policy/plan evidence), `aux.py`
+  (auxiliary evidence validation), `validate.py` (strict validator/assert entrypoints),
+  `adapters.py` (dispatch/readback/GEMM/plan/semantic adapters), and `aggregate.py` (role
+  aggregation). `__init__.py` re-exports the pinned public `__all__` surface with no
+  monkeypatch forwarding logic; mutable configuration globals live in `qwen4/common.py`
+  and probe hooks in `qwen4/adapters.py`, so overrides target the owning module.
+  Architecture constants (`GDN_*`, `QSA_*`, `PLE_*`, NVFP4 row widths) derive from
+  `qwen4_spec.OFFICIAL_FINGERPRINT`/`TEXT_SEMANTICS`/`LAYER_TYPES`; provenance-owned
+  validation constants without a spec field (e.g. pinned PLE table row counts and hex/digest
+  grammar) stay local to the validating module.
 - No edits to QW4-05 or shared attention-binding files; only new provenance modules (plus
   tests/design doc). No `attention_parity.py` module is shipped in v1.
 
@@ -1952,7 +1962,8 @@ Public interface names/shapes (pinned):
   `parse_evidence_int`), and shared scalar backend-alias helpers
   (`SCALAR_BACKEND_ALIAS_PATHS`, `register_scalar_backend_alias`,
   `validate_scalar_backend_aliases`, `scalar_backend_alias_value`).
-- `rl_engine/runtime/provenance/qwen4.py`: `Qwen4RuntimeProvenance` (top-level class with
+- `rl_engine/runtime/provenance/qwen4/` (public entry point re-exporting):
+  `Qwen4RuntimeProvenance` (top-level class with
   exact top-level fields and `to_dict`/`from_dict`/`from_json`/`fingerprint`),
   `Qwen4ModelIdentityReadback`, `GDNCacheReadback`, `QSACacheReadback`, `PLECacheReadback`,
   `Qwen4PrecisionSummary`, `Qwen4OperatorEntry`, `OperatorReadbackRecord(operator_key:
@@ -2212,9 +2223,10 @@ No native `.cu`. Topology probe via torch.cuda/torch.version.hip + live torch.di
 QW4-05 `AXES` imported read-only; local recipe validator syntax/valid-fixture parity-tested
 against `Endpoint` (deny tokens stricter).
 Adapters reuse existing provenance/contracts; runtime modules import no
-`rl_engine.integrations`; ops imports lazy. Module dependency is one-way: the `qwen4_*`
-sibling modules import `readback.py` primitives/helpers and `qwen4.py` is a thin facade
-re-exporting them; `readback.py` imports neither `qwen4*.py` nor `rl_engine.integrations`;
+`rl_engine.integrations`; ops imports lazy. Module dependency is one-way: the
+`rl_engine/runtime/provenance/qwen4/` modules import `readback.py` primitives/helpers and
+`qwen4/__init__.py` explicitly re-exports the public surface; `readback.py` imports neither
+the `qwen4` package nor `rl_engine.integrations`;
 no `attention_parity.py`/diagnostic attention adapter is shipped.
 
 ## 6. Test strategy
@@ -2549,7 +2561,7 @@ python3 -m pytest tests/runtime -q
 python3 -m pytest tests/contracts/test_qwen4_precision_profiles.py tests/contracts/operators/test_attention_contract.py -q
 python3 -m pytest tests/models/qwen4/test_arch_fingerprint.py tests/models/qwen4/test_ple_ngram_hash.py -q
 python3 -m pytest tests/ops/quant/test_nvfp4_kv_quant.py tests/ops/attention/test_attention_cross_config_binding.py -q
-python3 -m ruff check rl_engine/runtime/provenance/readback.py rl_engine/runtime/provenance/qwen4*.py tests/runtime/provenance tests/runtime/test_provenance_readback.py
+python3 -m ruff check rl_engine/runtime/provenance/readback.py rl_engine/runtime/provenance/qwen4 tests/runtime/provenance tests/runtime/test_provenance_readback.py
 python3 ci/run.py layout -q
 mkdocs build --strict -f mkdocs.yaml  # if docs tooling installed
 ```
@@ -2598,13 +2610,16 @@ mkdocs build --strict -f mkdocs.yaml  # if docs tooling installed
     `loaded_tensor` observation but cannot independently prove pinned memory; adding
     explicit pinned readback requires a schema version bump. `sp_layout`
     `cross_rank_sha256` is a local ranked digest, not a cross-rank equality digest.
-12. GDN/QSA geometry constants remain pinned in `qwen4.py` (GDN 16/32 heads, 128 dims; QSA
-    16/2/4/1 heads, 256/128 dims; NVFP4 144-byte rows); `_GDN_CONTRACT`, `PleHashLayout`,
-    `qwen4_qsa_block_select_contract`, and `ple_table_geometry()` are instantiations/test
-    checks rather than full derivation, and future qualification should derive/assert them
-    directly from contracts/fingerprint. `qwen4.py` remains a large single module (~6.6k
-    lines); an internal module split is optional follow-up to avoid churn/risk and preserve
-    public import paths.
+12. GDN/QSA/PLE geometry constants in `qwen4/common.py` derive from `qwen4_spec`
+    (`OFFICIAL_FINGERPRINT`, `TEXT_SEMANTICS`, `LAYER_TYPES`): GDN 16/32 heads and 128 dims,
+    QSA 16/2/4/1 heads and 256/128 dims, PLE layer/embed/head/shard/conv geometry, and NVFP4
+    packed/scale/row bytes (256-dim head -> 128 packed + 16 scale = 144 bytes).
+    `_GDN_CONTRACT`, `PleHashLayout`, `qwen4_qsa_block_select_contract`, and
+    `ple_table_geometry()` remain instantiations/test checks over spec inputs. Validation
+    constants that the model spec does not define (the pinned PLE table row/stride
+    assertions and digest/hex grammar checks) stay local to the validating module. The
+    Qwen4-specific modules are grouped under `runtime/provenance/qwen4/` with an explicit
+    `__init__.py` re-export entry point and no monkeypatch forwarding.
 
 ## 8. Resolved notes
 
@@ -2613,6 +2628,6 @@ mkdocs build --strict -f mkdocs.yaml  # if docs tooling installed
   recipe ID enforced strict; proposed
   `QWEN4_KV_FP4_RECIPE_ID` coordination-only until owners confirm.
 - CP/DP required explicit axes; execution_side uses `training/rollout/standalone`.
-- Shared module path: `readback.py` + `qwen4.py` (no `attention_parity.py`; diagnostic
+- Shared module path: `readback.py` + `qwen4/` package (no `attention_parity.py`; diagnostic
   attention-readback adapter/parity validator deferred); join record in §4; QW4-02
   confirmation gate. No edits to QW4-05 or attention-binding files.

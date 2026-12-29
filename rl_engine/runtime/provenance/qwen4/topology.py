@@ -13,10 +13,13 @@ from rl_engine.runtime.provenance.qwen4.common import (
     GDN_KEY_HEADS,
     GDN_VALUE_HEADS,
     HEAD_SHARDING_MISMATCH,
+    NVFP4_PACKED_BYTES,
     NVFP4_ROW_BYTES,
+    NVFP4_SCALE_BYTES,
     OPERATOR_QUANT_RECIPE_MISMATCH,
     OPERATOR_QUANT_RECIPE_UNKNOWN,
     PLE_CACHE_INCOMPLETE,
+    PLE_LAYER_ID,
     PLE_NOT_FROZEN,
     PLE_PLACEMENT_MISMATCH,
     PLE_SHARD_COUNT,
@@ -52,6 +55,8 @@ from rl_engine.runtime.provenance.readback import (
     is_valid_namespaced_recipe_id,
     validate_kv_recipe_id,
 )
+
+_GDN_VALUE_HEADS_PER_KEY_HEAD = GDN_VALUE_HEADS // GDN_KEY_HEADS
 
 
 def _active_group_product(topology: RuntimeTopologyReadback) -> int:
@@ -477,23 +482,24 @@ def _validate_gdn_cache(
             topology=topology,
             issues=issues,
         )
-        if layer.value_heads.local_heads != 2 * layer.key_heads.local_heads:
+        ratio = _GDN_VALUE_HEADS_PER_KEY_HEAD
+        if layer.value_heads.local_heads != ratio * layer.key_heads.local_heads:
             _add_issue(
                 issues,
                 HEAD_SHARDING_MISMATCH,
                 f"{base}.value_heads.local_heads",
-                "GDN local_value_heads must equal 2 * local_key_heads",
+                f"GDN local_value_heads must equal {ratio} * local_key_heads",
             )
         key_ids = set(layer.key_heads.local_head_ids)
         value_ids = set(layer.value_heads.local_head_ids)
-        if any((value // 2) not in key_ids for value in value_ids):
+        if any((value // ratio) not in key_ids for value in value_ids):
             _add_issue(
                 issues,
                 HEAD_SHARDING_MISMATCH,
                 f"{base}.value_heads.local_head_ids",
                 "every local GDN value head must map to a local key head",
             )
-        if any(2 * key not in value_ids or 2 * key + 1 not in value_ids for key in key_ids):
+        if any(ratio * key not in value_ids or ratio * key + 1 not in value_ids for key in key_ids):
             _add_issue(
                 issues,
                 HEAD_SHARDING_MISMATCH,
@@ -710,26 +716,28 @@ def _validate_qsa_cache(
                         obs.dtype != "uint8"
                         or len(obs.shape) != len(leading) + 1
                         or obs.shape[:-1] != leading
-                        or obs.shape[-1] != 128
+                        or obs.shape[-1] != NVFP4_PACKED_BYTES
                     ):
                         _add_issue(
                             issues,
                             OPERATOR_QUANT_RECIPE_MISMATCH,
                             f"{base}.kv_packed",
-                            "packed KV must be uint8 with leading shape + [128]",
+                            "packed KV must be uint8 with leading shape + "
+                            f"[{NVFP4_PACKED_BYTES}]",
                         )
                 for obs in scales:
                     if (
                         obs.dtype not in ("float8_e4m3fn", "uint8")
                         or len(obs.shape) != len(leading) + 1
                         or obs.shape[:-1] != leading
-                        or obs.shape[-1] != 16
+                        or obs.shape[-1] != NVFP4_SCALE_BYTES
                     ):
                         _add_issue(
                             issues,
                             OPERATOR_QUANT_RECIPE_MISMATCH,
                             f"{base}.kv_scales",
-                            "KV scales must be e4m3fn/uint8 with leading shape + [16]",
+                            "KV scales must be e4m3fn/uint8 with leading shape + "
+                            f"[{NVFP4_SCALE_BYTES}]",
                         )
                 if packed[0].shape != packed[1].shape or packed[0].device != packed[1].device:
                     _add_issue(
@@ -792,7 +800,12 @@ def _validate_ple_cache(
 ) -> None:
     expected_device = f"cuda:{topology.device_index}"
     if not cache.complete or len(cache.layers) != 1:
-        _add_issue(issues, PLE_CACHE_INCOMPLETE, "ple_cache", "PLE cache must contain layer 2")
+        _add_issue(
+            issues,
+            PLE_CACHE_INCOMPLETE,
+            "ple_cache",
+            f"PLE cache must contain layer {PLE_LAYER_ID}",
+        )
         if not cache.layers:
             return
     layer = cache.layers[0]
@@ -855,7 +868,7 @@ def _validate_ple_cache(
                 issues,
                 PLE_SHARD_MISMATCH,
                 f"{base}.shard_count",
-                "PLE shard_count must divide 128",
+                f"PLE shard_count must divide {PLE_SHARD_COUNT}",
             )
     elif layer.placement == "safetensors_stream":
         if layer.table is not None or layer.table_metadata_source not in (
