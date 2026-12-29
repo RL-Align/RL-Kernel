@@ -283,15 +283,15 @@ std::vector<torch::Tensor> sm90_moe_prepare_weight_ref(torch::Tensor w_scales);
 torch::Tensor sm90_moe_fc1_forward(torch::Tensor a_codes, torch::Tensor a_scales,
                                    torch::Tensor w1_codes, torch::Tensor w1_scales,
                                    torch::Tensor w_ref, torch::Tensor w_res, torch::Tensor expert_offsets,
-                                   c10::optional<torch::Tensor> w8);
+                                   c10::optional<torch::Tensor> w8, bool small_m);
 std::vector<torch::Tensor> sm90_moe_fc1_swiglu_quant_forward(
     torch::Tensor a_codes, torch::Tensor a_scales, torch::Tensor w1_codes,
     torch::Tensor w1_scales, torch::Tensor w_ref, torch::Tensor w_res, torch::Tensor expert_offsets, torch::Tensor p_s,
-    c10::optional<torch::Tensor> w8);
+    c10::optional<torch::Tensor> w8, bool small_m);
 torch::Tensor sm90_moe_fc3_forward(torch::Tensor h_codes, torch::Tensor h_scales,
                                    torch::Tensor w2_codes, torch::Tensor w2_scales,
                                    torch::Tensor w_ref, torch::Tensor w_res, torch::Tensor expert_offsets,
-                                   c10::optional<torch::Tensor> w8);
+                                   c10::optional<torch::Tensor> w8, bool small_m);
 torch::Tensor sm90_moe_expand_w8(torch::Tensor w_codes, torch::Tensor w_res,
                                  torch::Tensor expert_offsets);
 // SM90 routed-expert backward (csrc/cuda/moe/sm90_moe_mlp_backward.cu)
@@ -1054,16 +1054,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sm90_moe_fc1_forward", &sm90_moe_fc1_forward,
           "Grouped MXFP8 x MXFP4 fc1 -> FP32 z [M, 2F] (SM90 FP8 WGMMA)", py::arg("a_codes"),
           py::arg("a_scales"), py::arg("w1_codes"), py::arg("w1_scales"), py::arg("w_ref"),
-          py::arg("w_res"), py::arg("expert_offsets"), py::arg("w8") = py::none());
+          py::arg("w_res"), py::arg("expert_offsets"), py::arg("w8") = py::none(),
+          py::arg("small_m") = false);
     m.def("sm90_moe_fc1_swiglu_quant_forward", &sm90_moe_fc1_swiglu_quant_forward,
           "fc1 + clamp-SwiGLU * p_s + MX re-quant fused epilogue -> (h codes, h scales)",
           py::arg("a_codes"), py::arg("a_scales"), py::arg("w1_codes"), py::arg("w1_scales"),
           py::arg("w_ref"), py::arg("w_res"), py::arg("expert_offsets"), py::arg("p_s"),
-          py::arg("w8") = py::none());
+          py::arg("w8") = py::none(), py::arg("small_m") = false);
     m.def("sm90_moe_fc3_forward", &sm90_moe_fc3_forward,
           "Grouped MXFP8 x MXFP4 fc3 -> BF16 y [M, H]", py::arg("h_codes"), py::arg("h_scales"),
           py::arg("w2_codes"), py::arg("w2_scales"), py::arg("w_ref"), py::arg("w_res"),
-          py::arg("expert_offsets"), py::arg("w8") = py::none());
+          py::arg("expert_offsets"), py::arg("w8") = py::none(), py::arg("small_m") = false);
     m.def("sm90_moe_expand_w8", &sm90_moe_expand_w8,
           "MXFP4 W + residuals -> folded E4M3 [E, N, K] for experts with rows (forward w8)");
     m.def("sm90_moe_bwd_dx", &sm90_moe_bwd_dx,

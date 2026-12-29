@@ -316,6 +316,7 @@ def sm90_moe_fc1_forward(
     w_res: torch.Tensor,
     expert_offsets: torch.Tensor,
     w8: torch.Tensor | None = None,
+    small_m: bool = False,
 ) -> torch.Tensor: ...
 def sm90_moe_fc1_swiglu_quant_forward(
     a_codes: torch.Tensor,
@@ -327,6 +328,7 @@ def sm90_moe_fc1_swiglu_quant_forward(
     expert_offsets: torch.Tensor,
     p_s: torch.Tensor,
     w8: torch.Tensor | None = None,
+    small_m: bool = False,
 ) -> list[torch.Tensor]: ...
 def sm90_moe_fc3_forward(
     h_codes: torch.Tensor,
@@ -337,6 +339,7 @@ def sm90_moe_fc3_forward(
     w_res: torch.Tensor,
     expert_offsets: torch.Tensor,
     w8: torch.Tensor | None = None,
+    small_m: bool = False,
 ) -> torch.Tensor: ...
 def sm90_moe_expand_w8(
     w_codes: torch.Tensor, w_res: torch.Tensor, expert_offsets: torch.Tensor

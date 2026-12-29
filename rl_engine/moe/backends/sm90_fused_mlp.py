@@ -33,6 +33,7 @@ profile, base weights only (no LoRA), and CUDA tensors on an SM90 device.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -94,14 +95,28 @@ class Sm90FusedMoeMlp:
     name = "sm90-fused-moe-mlp"
     numeric_profile = PROFILE
 
-    def __init__(self, preexpand: bool | None = None, persist_w8: bool = True) -> None:
+    def __init__(
+        self,
+        preexpand: bool | None = None,
+        persist_w8: bool = True,
+        small_m: bool | None = None,
+    ) -> None:
         """``preexpand``: None picks per call; True / False force the weight
         pre-expansion (forward and backward) on / off. ``persist_w8``: keep the forward's
         E4M3 expansion of every expert across calls (unless ``preexpand`` is False).
-        Same bytes in every case."""
+        ``small_m``: opt-in PERF-08 BN=64 persistent inline kernel (env
+        ``RL_KERNEL_DSV4_MOE_SMALL_M=1`` when None). Same bytes in every case."""
         self._ext = _extension()
         self._preexpand = preexpand
         self._persist_w8 = persist_w8
+        if small_m is None:
+            small_m = os.environ.get("RL_KERNEL_DSV4_MOE_SMALL_M", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+        self._small_m = small_m
         self._cache: dict[tuple, Any] = {}  # (weights id, kind) -> PreparedWeight or a flag
 
     # ------------------------------------------------------------ metadata
@@ -154,6 +169,19 @@ class Sm90FusedMoeMlp:
         """Unfused fc1 -> FP32 z [M, 2F] (gate | up), for validation."""
         self._check_batch(batch, x_q)
         w1 = self.prepare(batch.w1)
+        w8 = self._expanded_w8(w1, batch.expert_offsets, batch.rows)
+        if self._small_m and w8 is None:
+            return self._ext.sm90_moe_fc1_forward(
+                x_q.codes,
+                x_q.scales,
+                w1.codes,
+                w1.scales,
+                w1.ref,
+                w1.res,
+                batch.expert_offsets,
+                None,
+                True,
+            )
         return self._ext.sm90_moe_fc1_forward(
             x_q.codes,
             x_q.scales,
@@ -162,24 +190,39 @@ class Sm90FusedMoeMlp:
             w1.ref,
             w1.res,
             batch.expert_offsets,
-            self._expanded_w8(w1, batch.expert_offsets, batch.rows),
+            w8,
         )
 
     def fc1_swiglu_quant(self, batch: ExpertBatch, x_q: MXTensor) -> MXTensor:
         """fc1 with clamp-SwiGLU * p_s and MX re-quantization fused: h_q [M, F]."""
         self._check_batch(batch, x_q)
         w1 = self.prepare(batch.w1)
-        codes, scales = self._ext.sm90_moe_fc1_swiglu_quant_forward(
-            x_q.codes,
-            x_q.scales,
-            w1.codes,
-            w1.scales,
-            w1.ref,
-            w1.res,
-            batch.expert_offsets,
-            batch.p_s.contiguous(),
-            self._expanded_w8(w1, batch.expert_offsets, batch.rows),
-        )
+        w8 = self._expanded_w8(w1, batch.expert_offsets, batch.rows)
+        if self._small_m and w8 is None:
+            codes, scales = self._ext.sm90_moe_fc1_swiglu_quant_forward(
+                x_q.codes,
+                x_q.scales,
+                w1.codes,
+                w1.scales,
+                w1.ref,
+                w1.res,
+                batch.expert_offsets,
+                batch.p_s.contiguous(),
+                None,
+                True,
+            )
+        else:
+            codes, scales = self._ext.sm90_moe_fc1_swiglu_quant_forward(
+                x_q.codes,
+                x_q.scales,
+                w1.codes,
+                w1.scales,
+                w1.ref,
+                w1.res,
+                batch.expert_offsets,
+                batch.p_s.contiguous(),
+                w8,
+            )
         return MXTensor(
             codes=codes, scales=scales, elem_format="e4m3", shape=(batch.rows, batch.ffn)
         )
@@ -207,6 +250,19 @@ class Sm90FusedMoeMlp:
     def fc3(self, batch: ExpertBatch, h_q: MXTensor) -> torch.Tensor:
         """fc3 (down projection): BF16 y [M, H]."""
         w2 = self.prepare(batch.w2)
+        w8 = self._expanded_w8(w2, batch.expert_offsets, batch.rows)
+        if self._small_m and w8 is None:
+            return self._ext.sm90_moe_fc3_forward(
+                h_q.codes,
+                h_q.scales,
+                w2.codes,
+                w2.scales,
+                w2.ref,
+                w2.res,
+                batch.expert_offsets,
+                None,
+                True,
+            )
         return self._ext.sm90_moe_fc3_forward(
             h_q.codes,
             h_q.scales,
@@ -215,7 +271,7 @@ class Sm90FusedMoeMlp:
             w2.ref,
             w2.res,
             batch.expert_offsets,
-            self._expanded_w8(w2, batch.expert_offsets, batch.rows),
+            w8,
         )
 
     def _use_preexpand(self, w_shape: tuple[int, ...], rows: int, elem_bytes: int) -> bool:
