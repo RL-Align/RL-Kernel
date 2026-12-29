@@ -26,10 +26,13 @@ compressed keys together after prefill. Negative controls corrupt an open
 block, its metadata, a paused row’s scales and the fresh prompt’s PLE state.
 
 On NVIDIA hardware with the CUDA extension and Triton installed, run the
-following cases and require all six to pass. Skips leave coverage outstanding.
+following commands twice. Require all six operator tests and both sparse
+attention fixtures to pass on each run. A skip leaves coverage outstanding.
 
 ```sh
 python -m pytest -q -ra tests/validation/models/test_qwen4_cache_session.py -k cuda
+python -m pytest -q -ra tests/ops/attention/test_qsa_sparse_attention.py \
+    -k cuda_train_chunk_and_reordered_decode
 ```
 
 ## Connect a model
@@ -148,9 +151,8 @@ indexer and stable top-k extension bindings. It used base `004aa0a4`,
 QSA source `07abc1a9` and the [QW4-29 observer](../validation/qwen4-ws1-forward.md)
 with QW4-02 at `51d86a3d`. Both QSA implementation files and the sparse
 attention test match the merge at `78036ef3` byte for byte. The session
-and schedule harness at `4f9bacd9` match the measured sources. The later
-single-row continuation fix still needs a CUDA run. The pytest wrapper was
-added afterwards and uses direct byte comparisons without the trace schema.
+and schedule harness at `4f9bacd9` match the measured sources. The pytest wrapper
+added afterwards uses direct byte comparisons without the trace schema.
 
 - Each base, repeat and changed-neighbor pass made 13 prefill, six decode
   and one mixed call. All token and cache checks passed. The observer
@@ -162,6 +164,17 @@ added afterwards and uses direct byte comparisons without the trace schema.
 - Compute Sanitizer memcheck reported zero errors on the base pass alone.
   Trace backend labels came from the observer. They do not independently
   verify runtime dispatch.
+
+### Single-row continuation follow-up
+
+On 2026-12-29, two fresh processes at `5ff71530` on one H100 NVL with
+driver 595.112.13 [passed all eight CUDA cases](../validation/qwen4-ws1-prefill-decode-h100-nvl.txt)
+with zero skips. Both used the Python, PyTorch, Triton and nvcc versions
+listed above. The six operator cases cover four
+single-row split patterns, the five-schedule batch and the indexer budget.
+The two QW4-24 fixtures check short and 2,055-token addressing.
+
+The NVL run did not repeat memcheck or regenerate the PCIe trace records.
 
 The measured path reads BF16 attention pages after explicit dequantization.
 Direct FP4 reads on SM120, page eviction and reuse in vLLM, real-weight

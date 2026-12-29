@@ -1,0 +1,53 @@
+QW4-30 single-row continuation and operator regression
+Selected lines from two fresh Python processes on the same H100 NVL.
+The second process reused the compiled extension. Durations include test setup.
+
+SHA-256
+1f4d8f8274dda13c9e9fd07f13448ea8ee815e11f62badfa7e92422993f8ff52  capture.log
+1b12d120bb4045477cce1476d535dcbf07d68894ed120b15e0b548efb37cc88d  rl_engine/validation/models/qwen4_cache_session.py
+1e58dbf6d604979d78fad66ffd07d7d398feb898aae0e3eb6531316315779c8c  rl_engine/validation/models/qwen4_ws1_prefill_decode.py
+9dc95850d55c21f596d98b0d7cc720b2b31759df3da5166f5bcf111962850a2e  tests/validation/models/test_qwen4_cache_session.py
+bdf8cd908916bea3a3dfafeceeced4b670294af5566b71e600cacf5678c6c670  tests/validation/models/_qwen4_mixed_cache.py
+70427cbb396de74aa5f64ab3c16a16cbd1b11350e71f9d63e1306b1b39c113ca  tests/ops/attention/test_qsa_sparse_attention.py
+
+Tue Dec 29 14:20:32 UTC 2026
+NVIDIA H100 NVL, 595.112.13, 95322 MiB
+Tue Dec 29 14:20:49 UTC 2026
+Verified 5ff71530c3836f748645225e360979f83671a571 3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0] 2.8.0+cu129
+NVIDIA H100 NVL 12.9 3.4.0
+NVIDIA H100 NVL, 595.112.13, 95319 MiB
+Cuda compilation tools, release 12.9, V12.9.86
+extension 44f0daeb4c35049b10ed19faf006666099f4bd93ea46aef49567b360f4fe0d39
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0 -- /usr/local/bin/python
+collecting ... collected 8 items
+tests/validation/models/test_qwen4_cache_session.py::test_single_row_continuation[aligned-cuda] PASSED [ 12%]
+tests/validation/models/test_qwen4_cache_session.py::test_single_row_continuation[one-token-cuda] PASSED [ 25%]
+tests/validation/models/test_qwen4_cache_session.py::test_single_row_continuation[partial-cuda] PASSED [ 37%]
+tests/validation/models/test_qwen4_cache_session.py::test_single_row_continuation[relocated-cuda] PASSED [ 50%]
+tests/validation/models/test_qwen4_cache_session.py::test_operator_session[cuda] PASSED [ 62%]
+tests/validation/models/test_qwen4_cache_session.py::test_qsa_budget_across_shuffled_pages[cuda] PASSED [ 75%]
+tests/ops/attention/test_qsa_sparse_attention.py::test_cuda_train_chunk_and_reordered_decode[False] PASSED [ 87%]
+tests/ops/attention/test_qsa_sparse_attention.py::test_cuda_train_chunk_and_reordered_decode[True] PASSED [100%]
+============================== 8 passed in 20.91s ==============================
+PASS cuda 8 cases
+exit 0 run1
+Tue Dec 29 14:23:26 UTC 2026
+Verified 5ff71530c3836f748645225e360979f83671a571 3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0] 2.8.0+cu129
+NVIDIA H100 NVL 12.9 3.4.0
+NVIDIA H100 NVL, 595.112.13, 95319 MiB
+Cuda compilation tools, release 12.9, V12.9.86
+extension 44f0daeb4c35049b10ed19faf006666099f4bd93ea46aef49567b360f4fe0d39
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0 -- /usr/local/bin/python
+collecting ... collected 8 items
+tests/validation/models/test_qwen4_cache_session.py::test_single_row_continuation[aligned-cuda] PASSED [ 12%]
+tests/validation/models/test_qwen4_cache_session.py::test_single_row_continuation[one-token-cuda] PASSED [ 25%]
+tests/validation/models/test_qwen4_cache_session.py::test_single_row_continuation[partial-cuda] PASSED [ 37%]
+tests/validation/models/test_qwen4_cache_session.py::test_single_row_continuation[relocated-cuda] PASSED [ 50%]
+tests/validation/models/test_qwen4_cache_session.py::test_operator_session[cuda] PASSED [ 62%]
+tests/validation/models/test_qwen4_cache_session.py::test_qsa_budget_across_shuffled_pages[cuda] PASSED [ 75%]
+tests/ops/attention/test_qsa_sparse_attention.py::test_cuda_train_chunk_and_reordered_decode[False] PASSED [ 87%]
+tests/ops/attention/test_qsa_sparse_attention.py::test_cuda_train_chunk_and_reordered_decode[True] PASSED [100%]
+============================== 8 passed in 5.56s ===============================
+PASS cuda 8 cases
+exit 0 run2
+Tue Dec 29 14:23:35 UTC 2026
