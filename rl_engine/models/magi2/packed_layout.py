@@ -7,9 +7,11 @@ layout as captured in RFC #1114 row 03 (``official_fixtures_t2va``), with zero
 SandAI runtime imports.
 
 Contract:
-- A packed sequence concatenates ``N >= 1`` segments (default 2 CFG branches:
-  ``("positive", "negative")``) described by 1-D integer ``cu_seqlens`` of length
-  ``N + 1`` with ``cu_seqlens[0] == 0`` and ``cu_seqlens[-1] == total_valid_tokens``.
+- A packed sequence concatenates ``N >= 1`` segments (neutral default names
+  ``("segment_0", "segment_1", ...)``; ``build_official_t2va_layout`` uses the
+  2 CFG branches ``("positive", "negative")``) described by 1-D integer
+  ``cu_seqlens`` of length ``N + 1`` with ``cu_seqlens[0] == 0`` and
+  ``cu_seqlens[-1] == total_valid_tokens``.
 - Optional right-padding extends the packed buffer to ``total_tokens >=
   total_valid_tokens``; padding rows are isolated via ``valid_mask`` and never
   leak into unpacked segments or modality permutations.
@@ -52,6 +54,7 @@ class Modality(IntEnum):
 
 VALID_MODALITY_IDS: frozenset[int] = frozenset(int(m) for m in Modality)
 _INT_DTYPES: tuple[torch.dtype, ...] = (torch.int32, torch.int64)
+_INT32_MAX: int = int(torch.iinfo(torch.int32).max)
 
 
 class PackedLayoutError(ValueError):
@@ -61,6 +64,13 @@ class PackedLayoutError(ValueError):
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise PackedLayoutError(message)
+
+
+def _check_int32_length(value: int, name: str) -> None:
+    _require(
+        value <= _INT32_MAX,
+        f"{name} ({value}) exceeds int32 max ({_INT32_MAX})",
+    )
 
 
 def _require_int_1d(tensor: Any, name: str) -> torch.Tensor:
@@ -83,10 +93,7 @@ def _validate_cu_seqlens(cu_seqlens: torch.Tensor) -> tuple[torch.Tensor, int]:
             vals[idx] >= vals[idx - 1],
             f"cu_seqlens must be non-decreasing at index {idx}: {vals[idx - 1]} -> {vals[idx]}",
         )
-    _require(
-        vals[-1] <= torch.iinfo(torch.int32).max,
-        f"cu_seqlens[-1]={vals[-1]} exceeds int32 range",
-    )
+    _check_int32_length(int(vals[-1]), "cu_seqlens[-1]")
     return cu.to(torch.int32).contiguous(), int(vals[-1])
 
 
@@ -361,6 +368,7 @@ def build_packed_layout(
             isinstance(total_tokens, int) and not isinstance(total_tokens, bool),
             f"total_tokens must be an int, got {type(total_tokens).__name__}",
         )
+        _check_int32_length(total_tokens, "total_tokens")
         _require(
             total_tokens >= valid_tokens,
             f"total_tokens ({total_tokens}) < cu_seqlens[-1] ({valid_tokens})",
@@ -474,6 +482,29 @@ class PackedBatch:
     time_token_sequence: torch.Tensor | None = None
 
 
+def _cat_with_right_pad(
+    tensors: Sequence[torch.Tensor],
+    *,
+    total_tokens: int,
+    valid_tokens: int,
+) -> torch.Tensor:
+    """Concatenate segment tensors along dim 0 with optional zero right-padding.
+
+    Always routes through ``torch.cat`` so even all-empty batches (with or
+    without right-padding) preserve autograd connectivity to every input tensor
+    with matching zero-shape gradients.
+    """
+    cat = torch.cat(list(tensors), dim=0)
+    if total_tokens == valid_tokens:
+        return cat.contiguous()
+    pad = torch.zeros(
+        (total_tokens - valid_tokens, *cat.shape[1:]),
+        device=cat.device,
+        dtype=cat.dtype,
+    )
+    return torch.cat([cat, pad], dim=0).contiguous()
+
+
 def pack_segments(
     segments: Sequence[torch.Tensor],
     *,
@@ -483,7 +514,15 @@ def pack_segments(
     coords_mappings: Sequence[torch.Tensor] | None = None,
     time_token_sequences: Sequence[torch.Tensor] | None = None,
 ) -> PackedBatch:
-    """Pack variable-length segments with optional right-padding into a ``PackedBatch``."""
+    """Pack variable-length segments with optional right-padding into a ``PackedBatch``.
+
+    Backward contract: ``tokens`` (and optional ``coords_mapping`` /
+    ``time_token_sequence``) are assembled via ``torch.cat`` with an optional
+    zero right-padding tail, so autograd remains connected to every input
+    segment—including all-empty batches with or without ``pad_to``—producing
+    matching zero-shape gradients for empty segments. Cumulative token lengths
+    and ``pad_to`` must fit within ``int32``.
+    """
     _require(len(segments) >= 1, "pack_segments requires at least one segment")
     _require(
         len(modality_mappings) == len(segments),
@@ -534,7 +573,9 @@ def pack_segments(
                 isinstance(ts, torch.Tensor) and ts.shape[0] == seg.shape[0],
                 f"time_token_sequences[{i}] length mismatch vs segment {i} ({seg.shape[0]})",
             )
-        cu_list.append(cu_list[-1] + int(seg.shape[0]))
+        next_cu = cu_list[-1] + int(seg.shape[0])
+        _check_int32_length(next_cu, "cumulative packed token count")
+        cu_list.append(next_cu)
 
     valid_tokens = cu_list[-1]
     if pad_to is None:
@@ -544,6 +585,7 @@ def pack_segments(
             isinstance(pad_to, int) and not isinstance(pad_to, bool) and pad_to >= 0,
             f"pad_to must be a non-negative int, got {pad_to!r}",
         )
+        _check_int32_length(pad_to, "pad_to")
         _require(
             pad_to >= valid_tokens,
             f"pad_to ({pad_to}) is smaller than total valid tokens ({valid_tokens})",
@@ -554,23 +596,27 @@ def pack_segments(
     mm_cat = torch.cat([m.to(device=device, dtype=torch.int32) for m in modality_mappings], dim=0)
     layout = build_packed_layout(cu, mm_cat, total_tokens=total_tokens, segment_names=segment_names)
 
-    packed = torch.zeros((total_tokens, *tail_shape), device=device, dtype=dtype)
-    if valid_tokens > 0:
-        packed[:valid_tokens] = torch.cat(list(segments), dim=0)
+    packed = _cat_with_right_pad(
+        segments,
+        total_tokens=total_tokens,
+        valid_tokens=valid_tokens,
+    )
 
     packed_coords: torch.Tensor | None = None
     if coords_mappings is not None:
-        c0 = coords_mappings[0]
-        packed_coords = torch.zeros((total_tokens, *c0.shape[1:]), device=c0.device, dtype=c0.dtype)
-        if valid_tokens > 0:
-            packed_coords[:valid_tokens] = torch.cat(list(coords_mappings), dim=0)
+        packed_coords = _cat_with_right_pad(
+            coords_mappings,
+            total_tokens=total_tokens,
+            valid_tokens=valid_tokens,
+        )
 
     packed_time: torch.Tensor | None = None
     if time_token_sequences is not None:
-        t0 = time_token_sequences[0]
-        packed_time = torch.zeros((total_tokens, *t0.shape[1:]), device=t0.device, dtype=t0.dtype)
-        if valid_tokens > 0:
-            packed_time[:valid_tokens] = torch.cat(list(time_token_sequences), dim=0)
+        packed_time = _cat_with_right_pad(
+            time_token_sequences,
+            total_tokens=total_tokens,
+            valid_tokens=valid_tokens,
+        )
 
     return PackedBatch(
         tokens=packed,
@@ -653,12 +699,27 @@ def build_official_t2va_layout(
 
     Each CFG branch places tokens in ``[VIDEO, AUDIO, TEXT]`` order.
     """
-    _require(video_tokens >= 0 and audio_tokens >= 0, "video/audio token counts must be >= 0")
+    _require(
+        isinstance(video_tokens, int)
+        and not isinstance(video_tokens, bool)
+        and video_tokens >= 0
+        and isinstance(audio_tokens, int)
+        and not isinstance(audio_tokens, bool)
+        and audio_tokens >= 0,
+        "video/audio token counts must be non-negative ints",
+    )
     _require(len(text_tokens_by_branch) >= 1, "text_tokens_by_branch must be non-empty")
-    mm_parts: list[torch.Tensor] = []
     cu_vals = [0]
     for txt_len in text_tokens_by_branch:
-        _require(txt_len >= 0, f"text token count must be >= 0, got {txt_len}")
+        _require(
+            isinstance(txt_len, int) and not isinstance(txt_len, bool) and txt_len >= 0,
+            f"text token count must be a non-negative int, got {txt_len!r}",
+        )
+        next_cu = cu_vals[-1] + video_tokens + audio_tokens + txt_len
+        _check_int32_length(next_cu, "cumulative official T2VA token count")
+        cu_vals.append(next_cu)
+    mm_parts: list[torch.Tensor] = []
+    for txt_len in text_tokens_by_branch:
         seg_mm = torch.cat(
             [
                 torch.full((video_tokens,), int(Modality.VIDEO), device=device, dtype=torch.int32),
@@ -668,7 +729,6 @@ def build_official_t2va_layout(
             dim=0,
         )
         mm_parts.append(seg_mm)
-        cu_vals.append(cu_vals[-1] + video_tokens + audio_tokens + txt_len)
     cu = torch.tensor(cu_vals, device=device, dtype=torch.int32)
     mm = torch.cat(mm_parts, dim=0)
     names = CFG_BRANCHES if len(text_tokens_by_branch) == len(CFG_BRANCHES) else None

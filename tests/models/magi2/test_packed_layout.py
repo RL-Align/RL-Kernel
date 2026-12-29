@@ -393,7 +393,18 @@ def test_validate_official_fixture_request_rejects_corrupt_digests_and_gather() 
             good_req, modality_mapping=layout.modality_mapping, cu_seqlens=bad_cu
         )
 
-    # Mismatched manifest SHA-256 digest must fail even with matching shapes.
+    # Mismatched cu_seqlens manifest SHA-256 digest must fail even with matching shapes.
+    bad_cu_sealed = dict(sealed)
+    bad_cu_sealed["cu_seqlens"] = _ref(
+        "cu_seqlens",
+        layout.cu_seqlens,
+        replace(records["packed_layout.cu_seqlens"], sha256="f" * 64),
+    )
+    bad_cu_req = replace(good_req, sealed_tensors=bad_cu_sealed)
+    with pytest.raises(PackedLayoutError, match="cu_seqlens SHA-256 mismatch"):
+        validate_official_fixture_request(bad_cu_req)
+
+    # Mismatched modality_mapping manifest SHA-256 digest must fail even with matching shapes.
     bad_sealed = dict(sealed)
     bad_sealed["modality_mapping"] = _ref(
         "modality_mapping",
@@ -401,8 +412,250 @@ def test_validate_official_fixture_request_rejects_corrupt_digests_and_gather() 
         replace(records["packed_layout.modality_mapping"], sha256="0" * 64),
     )
     bad_req = replace(good_req, sealed_tensors=bad_sealed)
-    with pytest.raises(PackedLayoutError, match="SHA-256 mismatch"):
+    with pytest.raises(PackedLayoutError, match="modality_mapping SHA-256 mismatch"):
         validate_official_fixture_request(bad_req)
+
+
+def test_neutral_default_segment_names_for_two_unrelated_segments() -> None:
+    cu = torch.tensor([0, 3, 5], dtype=torch.int32)
+    mm = torch.tensor(
+        [Modality.VIDEO, Modality.TEXT, Modality.AUDIO, Modality.TEXT, Modality.TIME],
+        dtype=torch.int32,
+    )
+    layout = build_packed_layout(cu, mm)
+    assert layout.segment_names == ("segment_0", "segment_1")
+    assert layout.segment_names != ("positive", "negative")
+    assert "positive" not in layout.segment_names
+    assert "negative" not in layout.segment_names
+
+    s0 = torch.randn((3, 4), dtype=torch.float32)
+    s1 = torch.randn((2, 4), dtype=torch.float32)
+    packed = pack_segments([s0, s1], modality_mappings=[mm[:3], mm[3:]])
+    assert packed.layout.segment_names == ("segment_0", "segment_1")
+
+    explicit = build_packed_layout(cu, mm, segment_names=("sample_a", "sample_b"))
+    assert explicit.segment_names == ("sample_a", "sample_b")
+
+    official_two = build_official_t2va_layout(
+        video_tokens=1, audio_tokens=1, text_tokens_by_branch=(1, 1)
+    )
+    assert official_two.segment_names == ("positive", "negative")
+
+    official_three = build_official_t2va_layout(
+        video_tokens=1, audio_tokens=1, text_tokens_by_branch=(1, 1, 1)
+    )
+    assert official_three.segment_names == ("segment_0", "segment_1", "segment_2")
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("pad_to", [None, 0, 5])
+def test_all_empty_backward_contract(device: str, pad_to: int | None) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+
+    # Multiple empty segments (and optional right-padding) remain autograd-connected.
+    s0 = torch.empty((0, 4), device=device, dtype=torch.float32, requires_grad=True)
+    s1 = torch.empty((0, 4), device=device, dtype=torch.float32, requires_grad=True)
+    c0 = torch.empty((0, 3), device=device, dtype=torch.float32, requires_grad=True)
+    c1 = torch.empty((0, 3), device=device, dtype=torch.float32, requires_grad=True)
+    mm_empty = torch.empty((0,), device=device, dtype=torch.int32)
+
+    batch = pack_segments(
+        [s0, s1],
+        modality_mappings=[mm_empty, mm_empty],
+        pad_to=pad_to,
+        coords_mappings=[c0, c1],
+    )
+    expected_rows = 0 if pad_to is None else pad_to
+    assert batch.tokens.shape == (expected_rows, 4)
+    assert batch.tokens.requires_grad
+    assert batch.coords_mapping is not None
+    assert batch.coords_mapping.shape == (expected_rows, 3)
+    assert batch.coords_mapping.requires_grad
+    if expected_rows > 0:
+        assert torch.count_nonzero(batch.tokens).item() == 0
+        assert torch.count_nonzero(batch.coords_mapping).item() == 0
+
+    # Forward unpack + empty permute/unpermute round-trip remain connected.
+    unpacked = unpack_segments(batch.tokens, batch.layout)
+    assert all(u.shape == (0, 4) and u.requires_grad for u in unpacked)
+    valid = batch.tokens[: batch.layout.total_valid_tokens]
+    restored = unpermute_tokens(
+        permute_tokens(valid, batch.layout.permutation),
+        batch.layout.permutation,
+    )
+    assert restored.shape == (0, 4)
+    assert restored.requires_grad
+
+    grad_out = torch.randn_like(batch.tokens)
+    grad_coords = torch.randn_like(batch.coords_mapping)
+    g0, g1, gc0, gc1 = torch.autograd.grad(
+        (batch.tokens, batch.coords_mapping),
+        (s0, s1, c0, c1),
+        grad_outputs=(grad_out, grad_coords),
+    )
+    assert g0.shape == (0, 4) and g1.shape == (0, 4)
+    assert gc0.shape == (0, 3) and gc1.shape == (0, 3)
+
+    # Single empty segment via .sum().backward() also yields a matching zero-shape grad.
+    solo = torch.empty((0, 4), device=device, dtype=torch.float32, requires_grad=True)
+    solo_batch = pack_segments([solo], modality_mappings=[mm_empty], pad_to=pad_to)
+    solo_batch.tokens.sum().backward()
+    assert solo.grad is not None and solo.grad.shape == (0, 4)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("pad_to", [None, 12])
+def test_mixed_empty_segments_and_strided_inputs_backward(device: str, pad_to: int | None) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+
+    gen = torch.Generator(device="cpu").manual_seed(607)
+    # Build strided (non-contiguous) leaf-derived segments along both dim 0 and dim 1.
+    raw_a = torch.randn((8, 12), generator=gen, dtype=torch.float32).to(device).requires_grad_(True)
+    raw_b = torch.randn((6, 12), generator=gen, dtype=torch.float32).to(device).requires_grad_(True)
+    seg_a = raw_a[::2, ::2]  # (4, 6), non-contiguous
+    seg_b = raw_b.transpose(0, 1)[::6, :6]  # (2, 6), transposed + strided
+    assert not seg_a.is_contiguous()
+    assert not seg_b.is_contiguous()
+
+    empty_head = torch.empty((0, 6), device=device, dtype=torch.float32, requires_grad=True)
+    empty_mid = torch.empty((0, 6), device=device, dtype=torch.float32, requires_grad=True)
+    empty_tail = torch.empty((0, 6), device=device, dtype=torch.float32, requires_grad=True)
+
+    mm_empty = torch.empty((0,), device=device, dtype=torch.int32)
+    mm_a = torch.tensor(
+        [Modality.TEXT, Modality.VIDEO, Modality.TIME, Modality.AUDIO],
+        device=device,
+        dtype=torch.int32,
+    )
+    mm_b = torch.tensor([Modality.AUDIO, Modality.VIDEO], device=device, dtype=torch.int32)
+
+    batch = pack_segments(
+        [empty_head, seg_a, empty_mid, seg_b, empty_tail],
+        modality_mappings=[mm_empty, mm_a, mm_empty, mm_b, mm_empty],
+        pad_to=pad_to,
+    )
+    assert batch.tokens.is_contiguous()
+
+    # Exact forward round-trip through permute -> unpermute -> unpack.
+    valid = batch.tokens[: batch.layout.total_valid_tokens]
+    permuted = permute_tokens(valid, batch.layout.permutation)
+    restored = unpermute_tokens(permuted, batch.layout.permutation)
+    assert _bit_equal(restored, valid)
+    u0, u1, u2, u3, u4 = unpack_segments(batch.tokens, batch.layout)
+    assert u0.shape == (0, 6) and u2.shape == (0, 6) and u4.shape == (0, 6)
+    assert _bit_equal(u1, seg_a)
+    assert _bit_equal(u3, seg_b)
+
+    # Exact backward check through pack -> permute -> unpermute -> unpack (with padding tail).
+    grad_seg_a = torch.randn((4, 6), generator=gen, dtype=torch.float32).to(device)
+    grad_seg_b = torch.randn((2, 6), generator=gen, dtype=torch.float32).to(device)
+    grad_pad = torch.randn((batch.layout.pad_tokens, 6), generator=gen, dtype=torch.float32).to(
+        device
+    )
+
+    repacked_valid = unpermute_tokens(
+        permute_tokens(batch.tokens[: batch.layout.total_valid_tokens], batch.layout.permutation),
+        batch.layout.permutation,
+    )
+    full_out = (
+        repacked_valid
+        if batch.layout.pad_tokens == 0
+        else torch.cat([repacked_valid, batch.tokens[batch.layout.total_valid_tokens :]], dim=0)
+    )
+    upstream = (
+        torch.cat([grad_seg_a, grad_seg_b], dim=0)
+        if batch.layout.pad_tokens == 0
+        else torch.cat([grad_seg_a, grad_seg_b, grad_pad], dim=0)
+    )
+    grads = torch.autograd.grad(
+        full_out,
+        (empty_head, seg_a, empty_mid, seg_b, empty_tail),
+        grad_outputs=upstream,
+        retain_graph=True,
+    )
+    g_head, g_a, g_mid, g_b, g_tail = grads
+    assert g_head.shape == (0, 6)
+    assert g_mid.shape == (0, 6)
+    assert g_tail.shape == (0, 6)
+    assert torch.equal(g_a, grad_seg_a)
+    assert torch.equal(g_b, grad_seg_b)
+
+    # Also check exact backward through unpack_segments (including check_padding=True).
+    unpacked_grad_check = unpack_segments(full_out, batch.layout)
+    u_grads = torch.autograd.grad(
+        unpacked_grad_check,
+        (empty_head, seg_a, empty_mid, seg_b, empty_tail),
+        grad_outputs=(
+            torch.empty((0, 6), device=device, dtype=torch.float32),
+            grad_seg_a,
+            torch.empty((0, 6), device=device, dtype=torch.float32),
+            grad_seg_b,
+            torch.empty((0, 6), device=device, dtype=torch.float32),
+        ),
+        retain_graph=True,
+    )
+    assert u_grads[0].shape == (0, 6)
+    assert u_grads[2].shape == (0, 6)
+    assert u_grads[4].shape == (0, 6)
+    assert torch.equal(u_grads[1], grad_seg_a)
+    assert torch.equal(u_grads[3], grad_seg_b)
+
+    # Also verify gradients propagate correctly back into the underlying strided leaf storages.
+    loss = (full_out * upstream).sum()
+    loss.backward()
+    assert raw_a.grad is not None and raw_b.grad is not None
+    expected_raw_a = torch.zeros_like(raw_a)
+    expected_raw_a[::2, ::2] = grad_seg_a
+    expected_raw_b = torch.zeros_like(raw_b)
+    expected_raw_b.transpose(0, 1)[::6, :6] = grad_seg_b
+    assert torch.equal(raw_a.grad, expected_raw_a)
+    assert torch.equal(raw_b.grad, expected_raw_b)
+
+
+def test_cumulative_int32_length_limits() -> None:
+    int32_max = int(torch.iinfo(torch.int32).max)
+    empty_mm = torch.empty((0,), dtype=torch.int32)
+
+    # cu_seqlens overflow via int64 input.
+    with pytest.raises(PackedLayoutError, match="int32"):
+        build_packed_layout(torch.tensor([0, int32_max + 1], dtype=torch.int64), empty_mm)
+
+    # total_tokens overflow.
+    with pytest.raises(PackedLayoutError, match="int32"):
+        build_packed_layout(
+            torch.tensor([0, 0], dtype=torch.int32), empty_mm, total_tokens=int32_max + 1
+        )
+
+    # pad_to overflow in pack_segments.
+    with pytest.raises(PackedLayoutError, match="int32"):
+        pack_segments(
+            [torch.empty((0, 4), dtype=torch.float32)],
+            modality_mappings=[empty_mm],
+            pad_to=int32_max + 1,
+        )
+
+    # Cumulative segment length overflow in pack_segments (zero-memory expanded views).
+    half_plus = (int32_max // 2) + 1
+    big_seg = torch.zeros((1, 4), dtype=torch.float32).expand(half_plus, 4)
+    big_mm = torch.zeros((1,), dtype=torch.int32).expand(half_plus)
+    with pytest.raises(PackedLayoutError, match="cumulative packed token count.*int32"):
+        pack_segments([big_seg, big_seg], modality_mappings=[big_mm, big_mm])
+
+    # Official T2VA layout cumulative overflow (caught before allocating modality tags).
+    with pytest.raises(PackedLayoutError, match="cumulative official T2VA token count.*int32"):
+        build_official_t2va_layout(
+            video_tokens=int32_max, audio_tokens=1, text_tokens_by_branch=(0,)
+        )
+    with pytest.raises(PackedLayoutError, match="cumulative official T2VA token count.*int32"):
+        build_official_t2va_layout(
+            video_tokens=half_plus, audio_tokens=0, text_tokens_by_branch=(0, 0)
+        )
+    with pytest.raises(PackedLayoutError, match="cumulative official T2VA token count.*int32"):
+        build_official_t2va_layout(
+            video_tokens=4, audio_tokens=2, text_tokens_by_branch=(half_plus, half_plus)
+        )
 
 
 def test_live_row03_official_manifest_and_gather_indices() -> None:
