@@ -801,7 +801,7 @@ if _TRITON_AVAILABLE:
         c = acc.to(c_ptr.dtype.element_ty)
         c_ptrs = (
             c_ptr
-            + tl.cast(chunk, tl.int64) * M * N
+            + tl.cast(chunk, tl.int64) * M * stride_cm
             + offs_m[:, None] * stride_cm
             + offs_n[None, :] * stride_cn
         )
@@ -826,7 +826,8 @@ if _TRITON_AVAILABLE:
             mask=(chunks[:, None] < CHUNKS) & (offsets[None, :] < ELEMENTS),
             other=0.0,
         )
-        # Pinned padded width and launch configuration define this FP32 tree.
+        # The padded width, the launch configuration and the Triton version define this FP32
+        # tree: above 2048 terms, 3.7.1 and 3.8.0 add the chunks in a different order.
         total = tl.sum(values, axis=0)
         tl.store(output_ptr + offsets, total, mask=offsets < ELEMENTS)
 
@@ -888,7 +889,10 @@ def _triton_chunked_gemm_fp32(
     if padded_chunks * merge_block_c > tl.TRITON_MAX_TENSOR_NUMEL:
         max_k = (tl.TRITON_MAX_TENSOR_NUMEL // merge_block_c) * _FP32_CHUNK_K
         raise ValueError(f"FP32 chunk GEMM supports K <= {max_k}; got K={k_size}")
-    rows_per_chunk = _MAX_TREE_WORKSPACE_ELEMENTS // (chunks * n_size)
+    # Triton lays out the merge, and with it the order of its additions, by whether 16 divides
+    # the element count. Padded columns keep that the same for every number of rows.
+    width = triton.cdiv(n_size, 16) * 16
+    rows_per_chunk = _MAX_TREE_WORKSPACE_ELEMENTS // (chunks * width)
     if rows_per_chunk < 1:
         raise RuntimeError("FP32 chunk GEMM exceeds the workspace budget for one row")
     if m_size > rows_per_chunk:
@@ -903,8 +907,8 @@ def _triton_chunked_gemm_fp32(
             ],
             dim=0,
         )
-    partial = torch.empty((chunks, m_size, n_size), device=a.device, dtype=torch.float32)
-    output = torch.empty((m_size, n_size), device=a.device, dtype=torch.float32)
+    partial = torch.empty((chunks, m_size, width), device=a.device, dtype=torch.float32)
+    output = torch.empty((m_size, width), device=a.device, dtype=torch.float32)
     block_m, block_n, num_warps = tile
     grid = (triton.cdiv(m_size, block_m), triton.cdiv(n_size, block_n), chunks)
     _det_gemm_fp32_kernel[grid](
@@ -917,7 +921,7 @@ def _triton_chunked_gemm_fp32(
         k_size,
         *a.stride(),
         *b.stride(),
-        n_size,
+        width,
         1,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
@@ -928,17 +932,17 @@ def _triton_chunked_gemm_fp32(
         enable_fp_fusion=False,
         num_warps=num_warps,
     )
-    _det_gemm_fp32_chunk_merge_kernel[(triton.cdiv(m_size * n_size, merge_block_c),)](
+    _det_gemm_fp32_chunk_merge_kernel[(triton.cdiv(m_size * width, merge_block_c),)](
         partial,
         output,
-        m_size * n_size,
+        m_size * width,
         CHUNKS=chunks,
         PADDED_CHUNKS=padded_chunks,
         BLOCK_C=merge_block_c,
         enable_fp_fusion=False,
         num_warps=4,
     )
-    return output
+    return output if width == n_size else output[:, :n_size].contiguous()
 
 
 def _triton_gemm_fp32(

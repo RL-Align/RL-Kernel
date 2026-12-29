@@ -138,6 +138,16 @@ def test_chunked_strides_rows_and_workspace(k, monkeypatch):
     _assert_bytes(det_gemm._triton_chunked_gemm_fp32(a, b), expected)
 
 
+@pytest.mark.parametrize("n", [1, 5, 73, 96])
+def test_chunked_rows_do_not_depend_on_the_row_count(n):
+    """The sum over the chunks has one order, whatever the number of output elements."""
+
+    a, b = _randn((48, 5376), 426), _randn((5376, n), 427)
+    expected = det_gemm._triton_chunked_gemm_fp32(a, b)
+    for rows in (1, 7, 16, 33):
+        _assert_bytes(det_gemm._triton_chunked_gemm_fp32(a[:rows], b), expected[:rows])
+
+
 def test_order_of_the_additions():
     """Next to 1, a running sum loses every term of 2**-24; the sum of a 32-term tile is kept."""
 
