@@ -19,13 +19,16 @@ FP32 operands use ``input_precision="ieee"`` (no TF32, no reduced-precision redu
 The bias is added once in FP32 and the result is rounded once to the output dtype.
 ``gemm_f32`` is the FP32 (``ieee``) arithmetic for operands of which either may be stored in BF16:
 they are widened to FP32 in registers after the load (exact), so its bytes are those of ``gemm``
-on FP32 copies of the operands, without the copies.
+on FP32 copies of the operands, without the copies (Triton below 3.8 on sm_100 needs them:
+``_ieee_dot_needs_fp32_loads``).
 The accumulation order inside one MMA instruction is the architecture's, so the contract
 is bitwise per architecture family (Hopper wgmma, Ampere/Ada mma.sync), not across them;
 tile configurations below are fixed per dtype and therefore part of the contract.
 """
 
 from __future__ import annotations
+
+import functools
 
 import torch
 
@@ -130,7 +133,22 @@ def gemm(
     return _launch(a, b, bias, out_dtype or dtype, a_t, b_t, config, ieee=dtype == torch.float32)
 
 
+@functools.lru_cache(maxsize=None)
+def _ieee_dot_needs_fp32_loads(index: int) -> bool:
+    """Whether this Triton lowers an ``ieee`` dot of BF16 loads to TF32 on CUDA device ``index``.
+
+    Triton 3.7.1 on sm_100 does (``tcgen05.mma kind::tf32``: an FP32 operand is rounded to TF32,
+    and the additions run in another order), also when the kernel widens the BF16 bits itself with
+    integer operations. FP32 loads keep the FP32 instructions. Triton 3.8.0 keeps them for both.
+    """
+
+    release = tuple(int(part) for part in triton.__version__.split(".")[:2])
+    return release < (3, 8) and torch.cuda.get_device_capability(index)[0] == 10
+
+
 def _launch(a, b, bias, out_dtype, a_t, b_t, config, *, ieee):
+    if ieee and _ieee_dot_needs_fp32_loads(a.device.index):
+        a, b = a.float(), b.float()  # exact; a no-op for FP32 operands
     if a_t:
         k, m = a.shape
         sam, sak = a.stride(1), a.stride(0)
@@ -184,7 +202,8 @@ def gemm_f32(
 ) -> torch.Tensor:
     """``C = A @ B`` in FP32 ``ieee`` arithmetic (``gemm``'s FP32 configuration) for operands
     stored as FP32 or BF16, each widened to FP32 in registers: bitwise ``gemm(a.float(),
-    b.float())``. Same layouts and strides as ``gemm``; nothing is copied."""
+    b.float())``. Same layouts and strides as ``gemm``; nothing is copied, except where Triton would
+    not run FP32 arithmetic on BF16 loads (:func:`_ieee_dot_needs_fp32_loads`)."""
 
     if not HAS_TRITON:
         raise RuntimeError("triton is required for the H3 projection rows (no cuBLAS fallback)")
