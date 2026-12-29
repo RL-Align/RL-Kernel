@@ -114,18 +114,24 @@ class OperatorSession:
             self.compress = index.qsa_compress_keys_mean4_step
             self.packed, self.paged = index.qsa_indexer_score_packed, index.qsa_indexer_score_paged
 
+    def _logical_kv(self, row):
+        pos = torch.arange(self.lengths[row], device=self.pool.device)
+        slots = self.table[row, pos // PAGE] * PAGE + pos % PAGE
+        return torch.stack([read_paged_rows(pool, slots, page_size=PAGE) for pool in self.pool], 1)
+
+    def _completed_keys(self, row):
+        return self.keys[self.table[row]].flatten(0, 1)[: self.lengths[row] // 4]
+
     def read_cache(self, row):
         n = self.lengths[row]
-        pos = torch.arange(n, device=self.pool.device)
-        slots = self.table[row, pos // PAGE] * PAGE + pos % PAGE
-        data = torch.stack([read_paged_rows(pool, slots, page_size=PAGE) for pool in self.pool], 1)
+        data = self._logical_kv(row)
         full, rem = divmod(n, 4)
         if int(self.tail.tail_len[row]) != rem or (
             rem and int(self.tail.tail_first_pos[row]) != n - rem
         ):
             raise AssertionError(f"row={row} end={n} invalid QSA tail metadata")
         logical = self.keys.new_zeros((full + bool(rem), 3, 1, 128))
-        logical[:full, 0] = self.keys[self.table[row]].flatten(0, 1)[:full]
+        logical[:full, 0] = self._completed_keys(row)
         if rem:
             logical[-1, :rem] = self.tail.tail_keys[row, :rem]
         return HybridCache(
@@ -192,6 +198,12 @@ class OperatorSession:
         self.keys[self.table[owners, first // PAGE], first % PAGE // 4] = pooled
         visible = index.qsa_visible_blocks(pos)
         if self.single:
+            # A fresh singleton stays independent of the page table. On
+            # continuation the compressor emits only newly completed blocks,
+            # while visibility counts from the beginning of the request.
+            if self.lengths[0] > len(pos):
+                pooled = self._completed_keys(0)
+                bcu = cu.new_tensor([0, len(pooled)])
             scores = self.packed(q, pooled, cu, bcu, visible)
         else:
             counts = cu.new_tensor(self.lengths) // 4
@@ -206,26 +218,38 @@ class OperatorSession:
         self.pool[:, self.table[req, pos // PAGE], pos % PAGE] = packed_rows(
             codes, scales
         ).transpose(0, 1)
-        if self.single and self.cuda:
-            from rl_engine.ops.attention.qsa_sparse_attention import qwen4_qsa_sparse_attention
-
+        if self.single:
+            # Packed attention also addresses the entire prefix, including
+            # tokens in the incomplete indexer block.
+            if self.lengths[0] > len(pos):
+                data = self._logical_kv(0)
+                codes, scales = data[..., :128], data[..., 128:]
             k, v = self.dequant(codes, scales, out_dtype=torch.bfloat16).unbind(1)
-            return qwen4_qsa_sparse_attention(
-                q, k, v, gate, ids, pos.int(), seq_starts=torch.zeros_like(req)
-            )
-        k, v = self.dequant(self.pool[..., :128], self.pool[..., 128:], out_dtype=torch.bfloat16)
-        if self.cuda:
-            from rl_engine.ops.attention.qsa_sparse_attention import qwen4_qsa_paged_decode
+            if self.cuda:
+                from rl_engine.ops.attention.qsa_sparse_attention import qwen4_qsa_sparse_attention
 
-            return qwen4_qsa_paged_decode(
-                q, k, v, gate, ids, pos.int(), page_table=self.table, request_ids=req
+                return qwen4_qsa_sparse_attention(
+                    q, k, v, gate, ids, pos.int(), seq_starts=torch.zeros_like(req)
+                )
+        else:
+            k, v = self.dequant(
+                self.pool[..., :128], self.pool[..., 128:], out_dtype=torch.bfloat16
             )
+            if self.cuda:
+                from rl_engine.ops.attention.qsa_sparse_attention import qwen4_qsa_paged_decode
+
+                return qwen4_qsa_paged_decode(
+                    q, k, v, gate, ids, pos.int(), page_table=self.table, request_ids=req
+                )
+            k, v = k.flatten(0, 1), v.flatten(0, 1)
         outputs, stats = [], []
         for i, tokens in enumerate(expand_qsa_selected_tokens(ids, pos, contract=QSA)):
             active = tokens[tokens >= 0]
-            pages = self.table[req[i], active // PAGE]
-            slots = pages * PAGE + active % PAGE
-            raw, lse = selected_gqa(q[i : i + 1], k.flatten(0, 1), v.flatten(0, 1), slots[None])
+            slots = active
+            if not self.single:
+                pages = self.table[req[i], active // PAGE]
+                slots = pages * PAGE + active % PAGE
+            raw, lse = selected_gqa(q[i : i + 1], k, v, slots[None])
             outputs.append((raw.bfloat16().float() * gate[i : i + 1].float().sigmoid()).bfloat16())
             stats.append(lse)
         return torch.cat(outputs), torch.cat(stats)

@@ -10,7 +10,13 @@ import torch
 from rl_engine.kernels.ops.pytorch.indexer import qsa_indexer as ref
 from rl_engine.ops.attention.qsa_block_select import qsa_select_blocks
 from rl_engine.validation.models.qwen4_cache_session import QSA, operator_factory
-from rl_engine.validation.models.qwen4_ws1_prefill_decode import assert_qwen4_prefill_decode
+from rl_engine.validation.models.qwen4_ws1_prefill_decode import (
+    PackedStep,
+    _check_cache,
+    _compare,
+    _singleton,
+    assert_qwen4_prefill_decode,
+)
 from tests.validation.models._qwen4_mixed_cache import _batch
 
 
@@ -84,6 +90,32 @@ def test_operator_session(device, factory):
         if not torch.equal(a[3], c[3]):
             changes[a[1]] += 1
     assert changes == {3: 17}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_single_row_continuation(device, factory):
+    make = factory if device == "cpu" else operator_factory(device)
+    tokens = torch.arange(20, device=device) * 13 + 5
+    session = make(1, len(tokens), tokens.device)
+    # Two complete blocks, decode without a new block, then cross the
+    # reversed 16-token page boundary and finish a partial block.
+    start = 0
+    for end in (4, 8, 9, 16, 17, 20):
+        expected, cache = _singleton(make, tokens[:end])
+        step = PackedStep(
+            (0,),
+            tokens[start:end],
+            torch.arange(start, end, device=device),
+            torch.tensor([0, end - start], device="cpu"),
+        )
+        call = session.decode if end == start + 1 else session.prefill
+        result = call(step)
+        label = f"single row end={end}"
+        _compare(expected.output[start:], result.output, f"{label} output")
+        _compare(expected.selected_blocks[start:], result.selected_blocks, f"{label} blocks")
+        _check_cache(cache, session.read_cache(0), end, label)
+        start = end
 
 
 def test_relocate_pages_between_calls(factory):

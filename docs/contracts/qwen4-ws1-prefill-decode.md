@@ -26,7 +26,7 @@ compressed keys together after prefill. Negative controls corrupt an open
 block, its metadata, a paused row’s scales and the fresh prompt’s PLE state.
 
 On NVIDIA hardware with the CUDA extension and Triton installed, run the
-following cases and require both to pass. Skips leave coverage outstanding.
+following cases and require all three to pass. Skips leave coverage outstanding.
 
 ```sh
 python -m pytest -q -ra tests/validation/models/test_qwen4_cache_session.py -k cuda
@@ -116,7 +116,13 @@ leading one-token segment. The PLE branch uses QW4-11 wide CUDA arithmetic.
 Its table has fewer rows, with real-width projections and history.
 
 QW4-22 carries pending raw keys and their first position. The reference scores
-contiguous keys. Scheduled requests use a shuffled physical page table. QW4-23
+contiguous keys. A fresh singleton uses the compressor output directly.
+On a single-row continuation, gather all completed keys and the full K/V
+prefix in logical order, including tokens in the open block for attention.
+The continuation test compares prefixes of 4, 8, 9, 16, 17 and 20 tokens
+against uninterrupted prefill across a reversed page boundary.
+
+Scheduled requests use a shuffled physical page table. QW4-23
 selects ordered blocks. QW4-21 provides the NVFP4 payload and scale bytes.
 QW4-24 requires BF16 pages, so dequantization is explicit and cache comparisons
 still use the original bytes. The operator test uses the merged [QW4-24 implementation](qsa_sparse_attention.md)
@@ -140,7 +146,8 @@ indexer and stable top-k extension bindings. It used base `004aa0a4`,
 QSA source `07abc1a9` and the [QW4-29 observer](../validation/qwen4-ws1-forward.md)
 with QW4-02 at `51d86a3d`. Both QSA implementation files and the sparse
 attention test match the merge at `78036ef3` byte for byte. The session
-and schedule harness match the measured sources. The pytest wrapper was
+and schedule harness at `4f9bacd9` match the measured sources. The later
+single-row continuation fix still needs a CUDA run. The pytest wrapper was
 added afterwards and uses direct byte comparisons without the trace schema.
 
 - Each base, repeat and changed-neighbor pass made 13 prefill, six decode
