@@ -1,0 +1,220 @@
+{
+  "speaker": {
+    "kind": "synthetic",
+    "source": "generated from a fixed seed; not derived from any person recording",
+    "seed": 20261229,
+    "generator": "torch.Generator().manual_seed(seed); torch.empty(shape, dtype=torch.float64).normal_(0, 1, generator=g).float()",
+    "dtype": "torch.float32",
+    "shape": [
+      1024
+    ],
+    "digest": "92dd0346f26cc52790e26f522facafa5bb583a1b0a0ed7f31a0a2fd30beb12fb"
+  },
+  "tts-recipe": {
+    "max_response_tokens": 360,
+    "min_tokens": 2,
+    "samples_per_text": 8,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": -1,
+    "cases": [
+      {
+        "text": "Hello.",
+        "text_ids": [
+          151644,
+          77091,
+          198,
+          9707,
+          13
+        ],
+        "seeds": [
+          1000,
+          1001,
+          1002,
+          1003,
+          1004,
+          1005,
+          1006,
+          1007
+        ]
+      },
+      {
+        "text": "The morning train arrives on time.",
+        "text_ids": [
+          151644,
+          77091,
+          198,
+          785,
+          6556,
+          5426,
+          29682,
+          389,
+          882,
+          13
+        ],
+        "seeds": [
+          1100,
+          1101,
+          1102,
+          1103,
+          1104,
+          1105,
+          1106,
+          1107
+        ]
+      },
+      {
+        "text": "Clear pronunciation makes this short audio easy to inspect.",
+        "text_ids": [
+          151644,
+          77091,
+          198,
+          14008,
+          70622,
+          3643,
+          419,
+          2805,
+          7699,
+          4135,
+          311,
+          24085,
+          13
+        ],
+        "seeds": [
+          1200,
+          1201,
+          1202,
+          1203,
+          1204,
+          1205,
+          1206,
+          1207
+        ]
+      },
+      {
+        "text": "A longer sentence checks that the prompt layout, the text tokens, and the response limit remain correct when several clauses and punctuation marks appear before the assistant answers.",
+        "text_ids": [
+          151644,
+          77091,
+          198,
+          32,
+          5021,
+          11652,
+          12341,
+          429,
+          279,
+          9934,
+          6789,
+          11,
+          279,
+          1467,
+          11211,
+          11,
+          323,
+          279,
+          2033,
+          3930,
+          7146,
+          4396,
+          979,
+          3807,
+          49098,
+          323,
+          61503,
+          15423,
+          4994,
+          1573,
+          279,
+          17847,
+          11253,
+          13
+        ],
+        "seeds": [
+          1300,
+          1301,
+          1302,
+          1303,
+          1304,
+          1305,
+          1306,
+          1307
+        ]
+      }
+    ]
+  },
+  "tts-short": {
+    "max_response_tokens": 360,
+    "min_tokens": 2,
+    "samples_per_text": 8,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": -1,
+    "end_at_first_allowed_frame": true,
+    "cases": [
+      {
+        "text": "Hi.",
+        "text_ids": [
+          151644,
+          77091,
+          198,
+          13048,
+          13
+        ],
+        "seeds": [
+          2000,
+          2001,
+          2002,
+          2003,
+          2004,
+          2005,
+          2006,
+          2007
+        ]
+      },
+      {
+        "text": "Good morning.",
+        "text_ids": [
+          151644,
+          77091,
+          198,
+          15216,
+          6556,
+          13
+        ],
+        "seeds": [
+          2100,
+          2101,
+          2102,
+          2103,
+          2104,
+          2105,
+          2106,
+          2107
+        ]
+      },
+      {
+        "text": "Thank you very much.",
+        "text_ids": [
+          151644,
+          77091,
+          198,
+          13060,
+          498,
+          1602,
+          1753,
+          13
+        ],
+        "seeds": [
+          2200,
+          2201,
+          2202,
+          2203,
+          2204,
+          2205,
+          2206,
+          2207
+        ]
+      }
+    ]
+  }
+}
