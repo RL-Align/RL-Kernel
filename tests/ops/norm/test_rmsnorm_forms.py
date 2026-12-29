@@ -176,3 +176,22 @@ def test_contribution_rows(roundings, width, eps):
     together = fn(x=strided, weight=weight, grad_output=heads, eps=eps)["weight"]
     split = split_contributions(roundings, eps, hidden, weight, grad)
     assert bits_equal(together.flatten(0, 1), split)
+
+
+def test_frozen_weight(roundings, width, eps, monkeypatch):
+    """The rows are summed once for a trained weight, and not at all for a frozen one."""
+    sums = []
+
+    def reduce_rows(rows):
+        sums.append(rows)
+        return reduce_rows_fp32(rows)
+
+    monkeypatch.setattr(rmsnorm, "reduce_rows_fp32", reduce_rows)
+    hidden, weight = make_inputs(16, width)
+    grad = hidden.flip(0)
+    _, dx, _ = run_backward(partial(NORMS[roundings], eps=eps), hidden, weight, grad)
+    assert len(sums) == 1
+    hidden.requires_grad_()
+    NORMS[roundings](hidden, weight, eps=eps).backward(grad)
+    assert len(sums) == 1
+    assert bits_equal(hidden.grad, dx)

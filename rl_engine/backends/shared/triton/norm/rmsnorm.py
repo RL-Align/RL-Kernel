@@ -132,13 +132,14 @@ class RMSNormTriton(torch.autograd.Function):
     def backward(ctx, grad_out):
         x, weight, rstd = ctx.saved_tensors
         dx, partial_dw = rmsnorm_triton_backward_rows(grad_out.contiguous(), x, weight, rstd)
-        dw = _weight_gradient(partial_dw, weight)
+        dw = None
+        kernel_id = "rl_engine.backends.shared.triton.norm.rmsnorm._rmsnorm_bwd_dx_kernel"
+        if ctx.needs_input_grad[1]:
+            dw = _weight_gradient(partial_dw, weight)
+            kernel_id += "+rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32"
         record_backward(
             "rms_norm",
-            kernel_id=(
-                "rl_engine.backends.shared.triton.norm.rmsnorm._rmsnorm_bwd_dx_kernel"
-                "+rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32"
-            ),
+            kernel_id=kernel_id,
             impl="triton_rmsnorm_dx_declared_fp32_rowfold_dw",
             family="triton",
         )
@@ -185,8 +186,11 @@ class _WeightProduct(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         normed, weight = ctx.saved_tensors
-        rows = (grad_out.float() * normed).reshape(-1, weight.numel())
-        return grad_out * weight, _weight_gradient(rows, weight)
+        dw = None
+        if ctx.needs_input_grad[1]:
+            rows = (grad_out.float() * normed).reshape(-1, weight.numel())
+            dw = _weight_gradient(rows, weight)
+        return grad_out * weight, dw
 
 
 class TwoRoundingsOp:
