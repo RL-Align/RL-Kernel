@@ -788,6 +788,65 @@ def test_triton_fused_chunks_columns_when_n_exceeds_workspace(monkeypatch):
 
 
 @pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+@pytest.mark.parametrize("chunked", (False, True))
+@pytest.mark.parametrize("fused", (False, True))
+def test_triton_gradients_do_not_recompile_for_new_token_counts(monkeypatch, fused, chunked):
+    """The token count is K in the weight gradient; a new count must reuse the kernels."""
+
+    from rl_engine.backends.shared.triton.gemm import det_gemm, det_gemm_fused
+
+    if fused and IS_ROCM:
+        pytest.skip("the fused schedule is CUDA-only")
+    if chunked:
+        # The largest tree below has 15 nodes: at most 16 of the 96 output rows per chunk.
+        for module in (det_gemm, det_gemm_fused):
+            monkeypatch.setattr(module, "_MAX_TREE_WORKSPACE_ELEMENTS", 15 * 16 * 65)
+    schedule = {"fused": True, "fused_dot": False} if fused else {"fused": False}
+    tree_gemm = det_gemm._triton_tree_gemm
+    monkeypatch.setattr(
+        det_gemm,
+        "_triton_tree_gemm",
+        # Chunked calls pass the schedule on themselves.
+        lambda *args, **kwargs: tree_gemm(*args, **{**schedule, **kwargs}),
+    )
+    fused_launches = []
+    fused_impl = det_gemm_fused._fused_tree_gemm_impl
+    monkeypatch.setattr(
+        det_gemm_fused,
+        "_fused_tree_gemm_impl",
+        lambda *args: fused_launches.append(None) or fused_impl(*args),
+    )
+    compiled = []
+    jit_function = type(_det_gemm_tree_leaf_kernel)
+    do_compile = jit_function._do_compile
+
+    def record(self, *args, **kwargs):
+        compiled.append(self.__name__)
+        return do_compile(self, *args, **kwargs)
+
+    monkeypatch.setattr(jit_function, "_do_compile", record)
+
+    def check(tokens):
+        a = _rand(tokens, 96).requires_grad_(True)
+        b = _rand(96, 65).requires_grad_(True)
+        grad_output = _rand(tokens, 65)
+        fused_launches.clear()
+        deterministic_gemm_triton(a, b).backward(grad_output)
+        assert bool(fused_launches) == fused
+        _assert_same_raw_bytes(b.grad, _k_tree_gemm_sequential(a.t(), grad_output))
+        _assert_same_raw_bytes(a.grad, _k_tree_gemm_sequential(grad_output, b.t()))
+
+    # Triton keeps one kernel for sizes divisible by 16 and one for the others.
+    for tokens in (160, 133):
+        check(tokens)
+    compiled.clear()
+    # Kernels stay loaded between the cases, so the chunked cases need counts of their own.
+    for tokens in (134, 176, 203, 224, 253) if chunked else (132, 144, 201, 208, 255):
+        check(tokens)
+    assert compiled == []
+
+
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
 def test_triton_fused_backward_eligible_case():
     """Both gradients have eight reduction leaves and can use fusion."""
 

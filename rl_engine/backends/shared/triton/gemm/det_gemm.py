@@ -356,7 +356,7 @@ def _device_tree_plan(k_size: int, device: torch.device) -> _DeviceTreePlan:
 
 if _TRITON_AVAILABLE:
 
-    @triton.jit(do_not_specialize=["M"])
+    @triton.jit(do_not_specialize=["M", "K"])
     def _det_gemm_tree_leaf_kernel(
         a_ptr,
         b_ptr,
@@ -366,7 +366,7 @@ if _TRITON_AVAILABLE:
         leaf_nodes_ptr,
         M,
         N: tl.constexpr,
-        K: tl.constexpr,
+        K,  # the token count in the weight gradient: a constexpr would recompile for each one
         stride_am: tl.constexpr,
         stride_ak: tl.constexpr,
         stride_bk: tl.constexpr,
@@ -810,7 +810,7 @@ def _triton_tree_gemm(
     b = b.contiguous()
     m_size, k_size = a.shape
     n_size = b.size(1)
-    if fused is not False and not transpose_output and out is None and not preserve_a_strides:
+    if fused is not False and not transpose_output and out is None:
         from rl_engine.backends.shared.triton.gemm.det_gemm_fused import fused_tree_gemm
 
         fused_result = fused_tree_gemm(a, b, use_dot=fused_dot)
@@ -1085,8 +1085,14 @@ class _TritonDetGemmFn(torch.autograd.Function):
             if ctx.needs_input_grad[0]
             else None
         )
+        # Pass A as a transposed view: its strides depend on the layer only. A contiguous copy
+        # has the token count as its row stride, a compile-time constant of the leaf kernel.
         db = (
-            _triton_tree_gemm(a.t().contiguous(), grad_out.to(torch.bfloat16))
+            _triton_tree_gemm(
+                a.contiguous().t(),
+                grad_out.to(torch.bfloat16),
+                preserve_a_strides=True,
+            )
             if ctx.needs_input_grad[1]
             else None
         )
