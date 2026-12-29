@@ -2,6 +2,9 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """CPU guards for the DSv4.1 LoRA SFT example: rendering, loss mask alignment, NLL."""
 
+import json
+import os
+
 import pytest
 import torch
 
@@ -9,6 +12,7 @@ from examples.post_training.dsv41_lora_sft import (
     build_samples,
     check_batch_plan,
     keep_samples,
+    load_adapter,
     make_synthetic_rows,
     masked_nll,
     plain_render,
@@ -51,6 +55,75 @@ def test_bos_is_not_supervised():
     (sample,) = build_samples([row], _CharTokenizer(), bos="<s>")
     assert sample["ids"].numel() == 5  # "<s>" + "a" + "b"
     assert sample["mask"].tolist() == [False, False, False, False, True]
+
+
+def test_bpe_token_spanning_the_prompt_response_boundary_stays_supervised():
+    """A BPE token that covers the tail of the prompt and the head of the response."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import BPE
+
+    tokenizer = Tokenizer(
+        BPE({"h": 0, "i": 1, "o": 2, "k": 3, "hi": 4, "hio": 5}, [("h", "i"), ("hi", "o")])
+    )
+    assert tokenizer.encode("hiok").offsets == [(0, 3), (3, 4)]  # "hio" straddles offset 2
+    row = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]}
+    (sample,) = build_samples([row], tokenizer)
+    # Both tokens overlap the assistant piece ("ok", offsets 2..4): the first one starts
+    # in the prompt, so a start-offset test would have silently dropped it.
+    assert sample["mask"].tolist() == [True, True]
+
+
+class _FakeAdapter:
+    def __init__(self, rank, alpha, in_features=3, out_features=4):
+        self.a = torch.zeros(rank, in_features, dtype=torch.bfloat16)
+        self.b = torch.zeros(out_features, rank, dtype=torch.bfloat16)
+        self.alpha = alpha
+
+    @property
+    def rank(self):
+        return self.a.shape[0]
+
+
+def _fake_layers(n_layers=2, rank=2, alpha=4.0):
+    from types import SimpleNamespace
+
+    layers = []
+    for i in range(n_layers):
+        w = SimpleNamespace(lora={"wq_a": _FakeAdapter(rank, alpha)})
+        layers.append(SimpleNamespace(index=i, attn=SimpleNamespace(w=w)))
+    return SimpleNamespace(layers=layers)
+
+
+def _write_adapter_dir(path, n_layers=2, rank=2, alpha=4.0, **cfg_overrides):
+    from safetensors.torch import save_file
+
+    os.makedirs(path, exist_ok=True)
+    sd = {}
+    for i in range(n_layers):
+        sd[f"layers.{i}.attn.wq_a.lora_A.weight"] = torch.ones(rank, 3, dtype=torch.bfloat16) * (
+            i + 1
+        )
+        sd[f"layers.{i}.attn.wq_a.lora_B.weight"] = torch.ones(4, rank, dtype=torch.bfloat16)
+    save_file(sd, os.path.join(path, "adapter_model.safetensors"))
+    cfg = {"peft_type": "LORA", "r": rank, "lora_alpha": alpha}
+    cfg.update(cfg_overrides)
+    with open(os.path.join(path, "adapter_config.json"), "w") as f:
+        json.dump(cfg, f)
+    return path
+
+
+def test_load_adapter_checks_the_saved_rank_and_alpha(tmp_path):
+    model = _fake_layers(n_layers=2, rank=2, alpha=4.0)
+    d = _write_adapter_dir(str(tmp_path / "ok"))
+    assert load_adapter(model, d) == 4  # 2 layers x (A, B)
+    assert torch.equal(
+        model.layers[0].attn.w.lora["wq_a"].a, torch.ones(2, 3, dtype=torch.bfloat16)
+    )
+
+    with pytest.raises(ValueError, match="does not match"):
+        load_adapter(model, _write_adapter_dir(str(tmp_path / "r"), rank=3))
+    with pytest.raises(ValueError, match="does not match"):
+        load_adapter(model, _write_adapter_dir(str(tmp_path / "a"), lora_alpha=8.0))
 
 
 def test_target_mask_points_at_the_predictor_of_each_target():

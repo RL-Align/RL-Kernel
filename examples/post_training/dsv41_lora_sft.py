@@ -24,10 +24,24 @@ Roles listed in ``--supervise-roles`` (default ``assistant``) are the supervised
 ones. The default renderer concatenates the message contents as-is; pass
 ``--renderer module:function`` to use a tokenizer's own chat template. A renderer
 takes the JSON row and returns ``[(text, role), ...]`` whose concatenation is the
-sequence; token offsets map the pieces to the loss mask.
+sequence; token offsets map the pieces to the loss mask (a token that straddles a
+piece boundary is supervised if any part of it lies in a supervised piece).
 
 ``--recompute device`` (default) uses the upstream activation recompute,
 ``--recompute cpu`` the host-offloaded variant, ``--recompute none`` disables it.
+
+Settings used for the validated 8x H20 (95 GiB, EP8) runs:
+
+* ``--recompute cpu`` (host-offloaded recompute, PR #1498): a 16,028-token
+  forward+backward peaks at 83.3 GiB with it; ``device`` OOMs at that length.
+  A 4K step with 16 synthetic rows peaks at 51.9 GiB.
+* ``RL_KERNEL_DSV4_PERSIST_W8=0``: the default keeps the expanded w8 of every
+  expert resident (~1 GiB/layer x 40 layers), which OOMs an H20 at 4K.
+* ``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`` to avoid fragmentation.
+* ``RL_KERNEL_CUDNN_DSA_ALLOW_UNPINNED=1`` when the installed
+  ``nvidia-cudnn-frontend`` is outside the validated set (e.g. 1.26.0).
+* ``RL_KERNEL_DSV4_PERSIST_W8`` / ``--recompute cpu`` are optional: the example
+  runs without them on a node whose memory allows it.
 """
 
 from __future__ import annotations
@@ -92,9 +106,13 @@ def build_samples(
         for piece, role in pieces:
             spans.append((cur, cur + len(piece), role))
             cur += len(piece)
+        supervised = [(a, b) for a, b, role in spans if role in supervise_roles]
         mask = torch.zeros(len(enc.ids), dtype=torch.bool)
-        for i, (start, _) in enumerate(enc.offsets):
-            if any(a <= start < b and role in supervise_roles for a, b, role in spans):
+        # A token that straddles a piece boundary (common with BPE) counts as supervised
+        # as soon as any part of it lies in a supervised piece; testing only its start
+        # would silently drop the first target of the response.
+        for i, (start, end) in enumerate(enc.offsets):
+            if any(start < b and end > a for a, b in supervised):
                 mask[i] = True
         samples.append({"ids": torch.tensor(enc.ids, dtype=torch.long), "mask": mask})
     return samples
@@ -182,9 +200,16 @@ def save_adapter(
 
 
 def load_adapter(model, out_dir: str, peft_prefix: str = "") -> int:
-    """Copy a saved adapter back into ``model``'s adapters; returns the tensor count."""
+    """Copy a saved adapter back into ``model``'s adapters; returns the tensor count.
+
+    ``adapter_config.json`` is checked against every attached adapter: a checkpoint
+    saved with another ``r`` or ``lora_alpha`` would otherwise be copied into tensors
+    of a different shape, or silently keep the model's own ``alpha / r`` scale.
+    """
     from safetensors.torch import load_file
 
+    with open(os.path.join(out_dir, "adapter_config.json")) as f:
+        saved = json.load(f)
     sd = load_file(os.path.join(out_dir, "adapter_model.safetensors"))
     n = 0
     # The adapter tensors are leaves with requires_grad=True, so an in-place copy_ under
@@ -194,6 +219,11 @@ def load_adapter(model, out_dir: str, peft_prefix: str = "") -> int:
         for layer in model.layers:
             for t, ad in layer.attn.w.lora.items():
                 key = f"{peft_prefix}layers.{layer.index}.attn.{t}"
+                if int(saved["r"]) != ad.rank or float(saved["lora_alpha"]) != float(ad.alpha):
+                    raise ValueError(
+                        f"{key}: checkpoint r={saved['r']} alpha={saved['lora_alpha']} does not "
+                        f"match the attached adapter r={ad.rank} alpha={ad.alpha}"
+                    )
                 ad.a.copy_(sd[f"{key}.lora_A.weight"].to(ad.a.device))
                 ad.b.copy_(sd[f"{key}.lora_B.weight"].to(ad.b.device))
                 n += 2
