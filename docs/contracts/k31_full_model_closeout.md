@@ -3,7 +3,7 @@
 Contract id: `k31-full-model-closeout-v1` (schema `rlkernel.k31.full_model_cells.v1`).
 Code: `rl_engine/validation/distributed/k31_full_model_cells.py` (cell plan, ledger gates),
 `k31_checkpoint_bank.py` (checkpoint slices, MXFP4 experts), `k31_full_model.py` (per-rank state, tokens).
-Runner: `benchmarks/kimi_k31_full_model_closeout.py`. Plan: `docs/assets/validation/kimi-k31-full-model/plan.json`.
+Runner: `benchmarks/kimi_k31_full_model_closeout.py`. Plan: `docs/assets/validation/kimi-k31-full-model/plan-table.md`.
 
 ## Question
 
