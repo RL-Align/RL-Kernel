@@ -98,8 +98,10 @@ def test_nvrtc_candidates_find_cuda13_wheel_layout(tmp_path):
     from rl_engine.ops.norm.reproducible import _nvrtc_candidates
 
     wheel = _touch(tmp_path / "cu13" / "lib" / "libnvrtc.so.13")
+    _touch(tmp_path / "cu13" / "lib" / "libnvrtc.alt.so.13")
     candidates = _nvrtc_candidates(tmp_path, "13.0")
     assert candidates[0] == wheel
+    assert not any(".alt." in name for name in candidates)
     assert candidates.index("libnvrtc.so.13") < candidates.index("libnvrtc.so.12")
 
 
