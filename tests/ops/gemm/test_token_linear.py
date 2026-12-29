@@ -127,6 +127,46 @@ def test_projection_and_gradients(backend, m, k, n, bias_dtype):
             _same_bits(result, raw.to(result.dtype))
 
 
+@pytest.mark.parametrize("shape", [(70_000, 128), (2, 7, 2048), (2, 4, 3, 2048)])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_large_and_strided_rows(backend, shape, with_bias):
+    # Keep the tall case narrow so the FP64 oracle fits on smaller GPUs.
+    gen = torch.Generator(device="cuda").manual_seed(1476)
+    width = shape[-1]
+
+    def draw(*dims):
+        return torch.randn(*dims, device="cuda", dtype=torch.bfloat16, generator=gen)
+
+    if len(shape) == 3:
+        x = draw(shape[0], 2 * shape[1], width)[:, ::2]
+    elif len(shape) == 4:
+        x = draw(shape[0], shape[2], shape[1], width).transpose(1, 2)
+    else:
+        x = draw(*shape)
+    if len(shape) > 2:
+        assert not x.is_contiguous()
+
+    # Balance the three products while preserving the input strides.
+    scale = (x.numel() // width) ** 0.25
+    inputs = [x.div_(scale), draw(width, width) * (scale / width**0.5)]
+    if with_bias:
+        inputs.append(draw(width))
+    for t in inputs:
+        t.requires_grad_()
+    dy = draw(*shape) / scale
+
+    def run():
+        y = token_linear(*inputs, backend=backend)
+        return y.detach(), *torch.autograd.grad(y, inputs, dy)
+
+    ref_inputs = [t.detach().double().requires_grad_() for t in inputs]
+    ref = F.linear(*ref_inputs)
+    gold = (ref, *torch.autograd.grad(ref, ref_inputs, dy.double()))
+    for i, (actual, repeat, expected) in enumerate(zip(run(), run(), gold, strict=True)):
+        _same_bits(actual, repeat)
+        _check(actual, expected, "forward_accuracy" if i == 0 else "gradient_accuracy")
+
+
 def test_bias_rounding_and_reduction_order(backend):
     x = torch.zeros(260, 192, dtype=torch.bfloat16, device="cuda")
     x[:, 0] = 1 + 1 / 128
