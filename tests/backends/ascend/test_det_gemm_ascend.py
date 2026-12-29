@@ -129,6 +129,12 @@ def _assert_tree_close(
     ``ceil(log2(num_leaves))`` BF16 tree adds, so every output stays within
     ``depth * ulp(max_leaf)`` of the reference.  Only a rare boundary output
     may use that envelope; the rest must satisfy the contract tolerance.
+
+    The count of beyond-tolerance (but within-envelope) outputs is strictly
+    proportional to the output size, never rounded up to one.  A small output
+    therefore demands zero outliers, so a single wrong element cannot hide
+    behind a per-tensor allowance; only large reductions (which genuinely land
+    a few elements on BF16 leaf boundaries) get headroom.
     """
     out_f, ref_f = out.float(), ref.float()
     assert (
@@ -144,11 +150,69 @@ def _assert_tree_close(
         f"BF16 leaf-rounding envelope; worst diff {float(diff.max()):.6g}"
     )
     strict = int((diff > tolerance).sum())
-    allowed = max(1, int(out.numel() * _MAX_LEAF_ROUNDING_OUTLIER_FRACTION))
+    # Proportional only: no `max(1, ...)` floor, so sub-50K outputs (numel *
+    # fraction < 1) must have zero beyond-tolerance elements.
+    allowed = int(out.numel() * _MAX_LEAF_ROUNDING_OUTLIER_FRACTION)
     assert strict <= allowed, (
         f"{strict} elements exceed the contract tolerance; expected at most "
-        f"{allowed} BF16 leaf-rounding boundary cases"
+        f"{allowed} BF16 leaf-rounding boundary cases for {out.numel()} outputs"
     )
+
+
+class TestAssertTreeCloseContract:
+    """Self-tests for the ``_assert_tree_close`` oracle helper (CPU only).
+
+    The NPU suites lean on this helper as their accuracy gate, so pin down that
+    it actually rejects non-finite values and single-element deviations instead
+    of silently passing them.
+    """
+
+    @staticmethod
+    def _leaf(max_abs: float = 1.0) -> torch.Tensor:
+        # One BF16 ULP at 1.0 is 2**-7; depth(num_leaves=4) == 2, so the
+        # envelope adds ~0.0156 on top of the 0.05 contract tolerance.
+        return torch.tensor(max_abs, dtype=torch.float32)
+
+    def test_accepts_in_tolerance_output(self):
+        ref = torch.zeros(4, 8)
+        out = ref + _ATOL * 0.5  # within atol
+        _assert_tree_close(out, ref, self._leaf(), num_leaves=4)
+
+    def test_rejects_nan_output(self):
+        ref = torch.zeros(2, 2)
+        out = ref.clone()
+        out[0, 0] = float("nan")
+        with pytest.raises(AssertionError, match="NaN/Inf"):
+            _assert_tree_close(out, ref, self._leaf(), num_leaves=4)
+
+    def test_rejects_single_element_beyond_envelope(self):
+        # One element far outside the leaf-rounding envelope must fail even
+        # though every other element matches exactly.
+        ref = torch.zeros(1, 32)
+        out = ref.clone()
+        out[0, 3] = 10.0
+        with pytest.raises(AssertionError, match="BF16 leaf-rounding envelope"):
+            _assert_tree_close(out, ref, self._leaf(), num_leaves=4)
+
+    def test_small_output_has_zero_outlier_allowance(self):
+        # A single element just above the contract tolerance (but inside the
+        # envelope) must now fail on a small tensor: no `max(1, ...)` floor.
+        ref = torch.zeros(1, 32)  # numel=32 -> proportional allowance 0
+        out = ref.clone()
+        out[0, 5] = _ATOL + 1e-3  # > tolerance, well within depth*ulp(1.0)
+        assert int(out.numel() * _MAX_LEAF_ROUNDING_OUTLIER_FRACTION) == 0
+        with pytest.raises(AssertionError, match="expected at most 0"):
+            _assert_tree_close(out, ref, self._leaf(), num_leaves=4)
+
+    def test_large_output_allows_proportional_outliers(self):
+        # Many outputs -> a couple of within-envelope boundary cases are allowed.
+        n = 100_000
+        ref = torch.zeros(1, n)
+        out = ref.clone()
+        out[0, 0] = _ATOL + 1e-3
+        out[0, 1] = _ATOL + 1e-3
+        assert int(n * _MAX_LEAF_ROUNDING_OUTLIER_FRACTION) == 2
+        _assert_tree_close(out, ref, self._leaf(), num_leaves=4)
 
 
 # ---------------------------------------------------------------------------
@@ -492,9 +556,11 @@ class TestAscendDetGemmBackward:
         a = _rand(2, k, seed=30)
         b = _rand(k, 32, seed=31)
         out = op(a, b)
-        ref = _k_tree_gemm(a, b)
-        assert out.isfinite().all()
-        torch.testing.assert_close(out.float(), ref.float(), atol=_ATOL, rtol=_RTOL)
+        ref, max_leaf, _ = _k_tree_gemm_with_bound(a, b)
+        # Same BF16-leaf contract as test_forward_matches_tree_reference, so the
+        # accuracy bar is identical for equal reduction lengths (no strict-vs-
+        # relaxed mismatch between suites).
+        _assert_tree_close(out, ref, max_leaf, num_leaves)
         if num_leaves % 2 == 0:
             half = k // 2
             sharded = op(a[:, :half].contiguous(), b[:half].contiguous()) + op(
@@ -520,6 +586,11 @@ class TestAscendDetGemmBackward:
         assert tuple(da_nk.shape) == (tokens, hidden)
         assert tuple(da_kn.shape) == (tokens, hidden)
         assert da_nk.isfinite().all() and da_kn.isfinite().all()
+        # Both entry points hand identical BF16 leaves to the same fixed-order
+        # Cube+Vector tree (rhs-transposed strided view vs materialized
+        # contiguous transposed operand); the physical layout does not change
+        # leaf tiling or reduction order, so the outputs are bitwise identical.
+        # Confirmed here for tokens in {1, 4, 17}.
         assert torch.equal(da_nk, da_kn)
 
         # Spot-check first 64 columns against the canonical tree reference.
