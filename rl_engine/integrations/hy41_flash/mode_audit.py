@@ -15,8 +15,9 @@ Wires Hy4.1-flash actor and rollout workers onto :mod:`rl_engine.runtime.policy`
 
 from __future__ import annotations
 
+import contextlib
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -58,6 +59,23 @@ def propagate_rl_kernel_mode(
     target_env = dict(os.environ if env is None else env)
     target_env["RL_KERNEL_MODE"] = policy.mode.value
     return policy, target_env
+
+
+@contextlib.contextmanager
+def scoped_rl_kernel_mode(
+    mode: str | RLKernelMode | None = None,
+) -> Iterator[RLKernelModePolicy]:
+    """Set ``os.environ['RL_KERNEL_MODE']`` for child/worker spawns and restore on exit."""
+    policy = rl_kernel_mode_policy(mode)
+    prev = os.environ.get("RL_KERNEL_MODE")
+    os.environ["RL_KERNEL_MODE"] = policy.mode.value
+    try:
+        yield policy
+    finally:
+        if prev is None:
+            os.environ.pop("RL_KERNEL_MODE", None)
+        else:
+            os.environ["RL_KERNEL_MODE"] = prev
 
 
 def verify_cross_component_mode_propagation(
@@ -198,5 +216,6 @@ __all__ = [
     "RLKernelModePolicy",
     "StrictModeFallbackError",
     "propagate_rl_kernel_mode",
+    "scoped_rl_kernel_mode",
     "verify_cross_component_mode_propagation",
 ]

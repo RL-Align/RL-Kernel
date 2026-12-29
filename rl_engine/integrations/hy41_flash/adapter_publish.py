@@ -23,6 +23,12 @@ from pathlib import Path
 from typing import Any
 
 CONTRACT = "hy41-i4-adapter-publish-v1"
+PEFT_EXPORT_MANIFEST_SCHEMA = "hy41-peft-export-manifest-v1"
+RFC1408_MANIFEST_SCHEMA = "hy41-adapter-manifest-v1"
+SUPPORTED_MANIFEST_SCHEMAS: tuple[str, ...] = (
+    PEFT_EXPORT_MANIFEST_SCHEMA,
+    RFC1408_MANIFEST_SCHEMA,
+)
 
 
 class PublishBarrierError(RuntimeError):
@@ -121,6 +127,7 @@ class RankAck:
     cache_invalidated: bool
     cache_salt: str
     unmerged: bool = True
+    executed_mode: str = ""
 
 
 @dataclass(frozen=True)
@@ -210,25 +217,57 @@ class AdapterPublishCoordinator:
         manifest_path = root / "adapter_manifest.json"
         if manifest_path.is_file():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if not bool(manifest.get("unmerged", False)):
-                raise PublishBarrierError("Adapter manifest has unmerged=False; refusing publish.")
-            if manifest.get("adapter_digest") != digest:
+            schema_ver = manifest.get("schema_version")
+            if schema_ver not in SUPPORTED_MANIFEST_SCHEMAS:
                 raise PublishBarrierError(
-                    f"Adapter manifest digest mismatch: manifest={manifest.get('adapter_digest')} "
-                    f"vs computed={digest}."
+                    f"Unsupported adapter manifest schema_version={schema_ver!r}; "
+                    f"expected one of {SUPPORTED_MANIFEST_SCHEMAS}."
                 )
-            if int(manifest.get("adapter_version", -1)) != int(adapter_version):
-                raise PublishBarrierError(
-                    f"Adapter manifest version {manifest.get('adapter_version')} != "
-                    f"requested publish version {adapter_version}."
-                )
-            m_base = str(manifest.get("base_model_digest", ""))
-            if m_base and m_base != self.base_model_digest:
-                raise PublishBarrierError(
-                    f"Base model digest mismatch: adapter built on {m_base[:12]} "
-                    f"vs rollout base {self.base_model_digest[:12]}."
-                )
-            targets = tuple(str(t) for t in manifest.get("targets", ()))
+            if schema_ver == RFC1408_MANIFEST_SCHEMA and "entries" in manifest:
+                entries = manifest.get("entries") or []
+                if not entries or not all(bool(e.get("unmerged", False)) for e in entries):
+                    raise PublishBarrierError(
+                        "RFC #1408 adapter manifest entries must all have unmerged=True."
+                    )
+                if manifest.get("adapter_digest") and manifest.get("adapter_digest") != digest:
+                    raise PublishBarrierError(
+                        f"Adapter manifest digest mismatch: "
+                        f"manifest={manifest.get('adapter_digest')} vs computed={digest}."
+                    )
+                if int(manifest.get("version", -1)) != int(adapter_version):
+                    raise PublishBarrierError(
+                        f"Adapter manifest version {manifest.get('version')} != "
+                        f"requested publish version {adapter_version}."
+                    )
+                m_base = str(manifest.get("frozen_base_digest", ""))
+                if m_base and m_base != self.base_model_digest:
+                    raise PublishBarrierError(
+                        f"Base model digest mismatch: adapter built on {m_base[:12]} "
+                        f"vs rollout base {self.base_model_digest[:12]}."
+                    )
+                targets = tuple(sorted({str(e["target"]) for e in entries}))
+            else:
+                if not bool(manifest.get("unmerged", False)):
+                    raise PublishBarrierError(
+                        "Adapter manifest has unmerged=False; refusing publish."
+                    )
+                if manifest.get("adapter_digest") != digest:
+                    raise PublishBarrierError(
+                        f"Adapter manifest digest mismatch: "
+                        f"manifest={manifest.get('adapter_digest')} vs computed={digest}."
+                    )
+                if int(manifest.get("adapter_version", -1)) != int(adapter_version):
+                    raise PublishBarrierError(
+                        f"Adapter manifest version {manifest.get('adapter_version')} != "
+                        f"requested publish version {adapter_version}."
+                    )
+                m_base = str(manifest.get("base_model_digest", ""))
+                if m_base and m_base != self.base_model_digest:
+                    raise PublishBarrierError(
+                        f"Base model digest mismatch: adapter built on {m_base[:12]} "
+                        f"vs rollout base {self.base_model_digest[:12]}."
+                    )
+                targets = tuple(str(t) for t in manifest.get("targets", ()))
         else:
             targets = tuple(str(t) for t in peft_cfg.get("target_modules", ()))
 
@@ -435,6 +474,9 @@ class AdapterPublishCoordinator:
 
 __all__ = [
     "CONTRACT",
+    "PEFT_EXPORT_MANIFEST_SCHEMA",
+    "RFC1408_MANIFEST_SCHEMA",
+    "SUPPORTED_MANIFEST_SCHEMAS",
     "AdapterPublishCoordinator",
     "PublishBarrierError",
     "PublishReceipt",

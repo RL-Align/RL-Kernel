@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import socket
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +18,8 @@ import pytest
 import torch
 
 from rl_engine.integrations.hy41_flash.adapter_publish import (
+    PEFT_EXPORT_MANIFEST_SCHEMA,
+    RFC1408_MANIFEST_SCHEMA,
     AdapterPublishCoordinator,
     PublishBarrierError,
     RankAck,
@@ -27,6 +32,7 @@ from rl_engine.integrations.hy41_flash.live_sync_smoke import (
     VllmHy41RolloutWorker,
     WorkerLedgerEntry,
     build_three_view_drift_report,
+    compute_pairwise_drift,
     pack_fp32_logprobs,
     run_hy41_live_sync_smoke,
     run_hy41_vllm_live_sync_smoke,
@@ -38,8 +44,10 @@ from rl_engine.integrations.hy41_flash.mode_audit import (
     RLKernelMode,
     StrictModeFallbackError,
     propagate_rl_kernel_mode,
+    scoped_rl_kernel_mode,
     verify_cross_component_mode_propagation,
 )
+from rl_engine.runtime.policy import rl_kernel_mode, strict_contract_enabled
 
 _PRIMES = (101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179)
 
@@ -111,13 +119,14 @@ def _write_fake_peft_adapter(
     (root / "adapter_model.safetensors").write_bytes(payload_bytes)
     digest = compute_adapter_digest(root)
     manifest = {
-        "schema_version": "hy41-adapter-manifest-v1",
+        "schema_version": PEFT_EXPORT_MANIFEST_SCHEMA,
         "adapter_version": version,
         "adapter_digest": digest,
         "base_model_digest": base_digest,
         "config_fingerprint": "fp-test",
         "lora_rank": 4,
         "lora_alpha": 8.0,
+        "adapter_dtype": "bf16",
         "unmerged": True,
         "targets": ["model.layers.0.self_attn.q_a_proj"],
         "tensor_shapes": {},
@@ -246,6 +255,44 @@ def test_hy41_i4_publish_ack_barrier_replay_and_stale_cache_negative_controls_cp
         "hy41_lora", shared_path, v2_digest, cache_salt=make_adapter_cache_salt(v2_digest)
     )
 
+    # RFC #1408 entries schema (#1504) is accepted; unknown schema_version fails closed.
+    rfc_dir = tmp_path / "v_rfc"
+    rfc_digest = _write_fake_peft_adapter(
+        rfc_dir, version=0, payload_bytes=b"rfc-bytes", base_digest=base_digest
+    )
+    (rfc_dir / "adapter_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": RFC1408_MANIFEST_SCHEMA,
+                "frozen_base_digest": base_digest,
+                "version": 0,
+                "adapter_digest": rfc_digest,
+                "entries": [
+                    {
+                        "target": "model.layers.0.self_attn.q_a_proj",
+                        "unmerged": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    coord_rfc = AdapterPublishCoordinator(expected_ranks=[0], base_model_digest=base_digest)
+    art_rfc = coord_rfc.publish_version(rfc_dir, adapter_version=0, step=0)
+    assert art_rfc.adapter_digest == rfc_digest
+
+    bad_schema_dir = tmp_path / "v_bad_schema"
+    _write_fake_peft_adapter(
+        bad_schema_dir, version=0, payload_bytes=b"bad-schema", base_digest=base_digest
+    )
+    bad_m = json.loads((bad_schema_dir / "adapter_manifest.json").read_text(encoding="utf-8"))
+    bad_m["schema_version"] = "unknown-manifest-v99"
+    (bad_schema_dir / "adapter_manifest.json").write_text(json.dumps(bad_m), encoding="utf-8")
+    with pytest.raises(PublishBarrierError, match="Unsupported adapter manifest schema_version"):
+        AdapterPublishCoordinator(
+            expected_ranks=[0], base_model_digest=base_digest
+        ).publish_version(bad_schema_dir, adapter_version=0, step=0)
+
 
 def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -301,10 +348,41 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
             self.llm_engine = _StubEngine()
             self.reset_result: bool = True
             self.reset_calls = 0
+            self.worker_mode: str | None = "off"
+            self.worker_installed: bool = True
+            self.worker_tamper_digest: bool = False
 
-        def collective_rpc(self, method: str) -> list[tuple[str, int, int]]:
-            assert method == "rlk_model_layout"
-            return [("RlkHYV4FlashVLForConditionalGeneration", 0, 16)] * 2
+        def collective_rpc(self, method: str, args: tuple[Any, ...] = ()) -> list[Any]:
+            if method == "rlk_model_layout":
+                return [("RlkHYV4FlashVLForConditionalGeneration", 0, 16)] * 2
+            if method == "rlk_worker_runtime_info":
+                return [
+                    {
+                        "rank": r,
+                        "pid": 10000 + r,
+                        "rl_kernel_mode": self.worker_mode,
+                        "installed_lora_ids": [],
+                    }
+                    for r in (0, 1)
+                ]
+            if method == "rlk_verify_installed_adapter":
+                lora_id, adapter_dir, ver, salt = args
+                dig = "0" * 64 if self.worker_tamper_digest else compute_adapter_digest(adapter_dir)
+                return [
+                    {
+                        "rank": r,
+                        "pid": 10000 + r,
+                        "installed": self.worker_installed if r == 1 else True,
+                        "lora_int_id": lora_id,
+                        "adapter_version": ver,
+                        "adapter_digest": dig,
+                        "cache_salt": salt,
+                        "rl_kernel_mode": self.worker_mode,
+                        "unmerged": True,
+                    }
+                    for r in (0, 1)
+                ]
+            raise AssertionError(f"unexpected collective_rpc method {method!r}")
 
         def reset_prefix_cache(self) -> bool:
             self.reset_calls += 1
@@ -355,6 +433,24 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
     assert worker.cache_invalidation_count == inv_before
     with pytest.raises(PublishBarrierError, match="awaiting ACK"):
         coord2.assert_ready_for_sampling(expected_version=2)
+
+    # Case 3: worker reports installed=False or tampered digest -> fails closed & rolls back!
+    coord3 = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
+    stub_llm.reset_result = True
+    stub_llm.worker_installed = False
+    with pytest.raises(PublishBarrierError, match="reported installed=False"):
+        coord3.publish_and_apply_to_workers([worker], v0_dir, adapter_version=0, step=0)
+    stub_llm.worker_installed = True
+    stub_llm.worker_tamper_digest = True
+    coord4 = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
+    with pytest.raises(PublishBarrierError, match="digest mismatch"):
+        coord4.publish_and_apply_to_workers([worker], v0_dir, adapter_version=0, step=0)
+
+    # Case 4: worker missing RL_KERNEL_MODE in process env fails closed at worker init!
+    stub_llm.worker_tamper_digest = False
+    stub_llm.worker_mode = None
+    with pytest.raises(ModePropagationError, match="did not receive RL_KERNEL_MODE"):
+        VllmHy41RolloutWorker(llm=stub_llm, base_model_digest=base_digest, owns_engine=False)
 
 
 def test_hy41_i4_three_view_anti_echo_and_rl_kernel_mode_audit_cpu():
@@ -466,6 +562,149 @@ def test_hy41_i4_three_view_anti_echo_and_rl_kernel_mode_audit_cpu():
             executed_backend="rl_kernel_triton",
             used_rl_kernel=True,
         )
+
+
+def test_hy41_i4_drift_edge_cases_logical_join_and_env_isolation_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Negative tests: signed zero, empty mask, NaN/Inf, padding, logical join, env isolation."""
+    # 1. Signed zero (+0.0 vs -0.0): max_abs_diff == 0.0 but exact_bit_matches == 0.
+    pos_zero = torch.tensor([0.0, -1.0], dtype=torch.float32)
+    neg_zero = torch.tensor([-0.0, -1.0], dtype=torch.float32)
+    m2 = torch.tensor([1.0, 1.0])
+    sz_stats = compute_pairwise_drift("signed_zero", pos_zero, neg_zero, m2)
+    assert sz_stats.max_abs_diff == 0.0
+    assert sz_stats.exact_bit_matches == 1  # only -1.0 matches bitwise; +0.0 != -0.0
+
+    # 2. Empty mask fails closed.
+    with pytest.raises(Hy41LiveSmokeError, match="Zero active tokens"):
+        compute_pairwise_drift("empty", pos_zero, pos_zero, torch.zeros_like(m2))
+
+    # 3. Matching NaN bits and Inf values MUST fail closed (never count as bit-exact!).
+    nan_t = torch.tensor([float("nan"), -1.0], dtype=torch.float32)
+    with pytest.raises(Hy41LiveSmokeError, match="Non-finite"):
+        compute_pairwise_drift("nan_pair", nan_t, nan_t.clone(), m2)
+    inf_t = torch.tensor([float("-inf"), -1.0], dtype=torch.float32)
+    with pytest.raises(Hy41LiveSmokeError, match="Non-finite"):
+        compute_pairwise_drift("inf_pair", inf_t, inf_t.clone(), m2)
+
+    # 4. RFC #1408 §6.1 logical-key join: permuted rollout records align by
+    #    (target_id, logical_pos, policy_version, reasoning_effort), and padding-mask
+    #    active beyond short rollout length fails closed!
+    lp_a = [-1.0, -2.0, -3.0]
+    lp_b = [-0.5, -1.5]
+    bytes_a = pack_fp32_logprobs(lp_a)
+    bytes_b = pack_fp32_logprobs(lp_b)
+    ledger = {
+        "req-a": WorkerLedgerEntry("cap-a", (10, 11, 12), bytes_a, 1, "dig-v1"),
+        "req-b": WorkerLedgerEntry("cap-b", (20, 21), bytes_b, 1, "dig-v1"),
+    }
+    rec_a = RolloutSampleRecord(
+        "req-a",
+        (1,),
+        (10, 11, 12),
+        bytes_a,
+        1,
+        "dig-v1",
+        "cap-a",
+        target_id="traj-A",
+        reasoning_effort="high",
+    )
+    rec_b = RolloutSampleRecord(
+        "req-b",
+        (2,),
+        (20, 21),
+        bytes_b,
+        1,
+        "dig-v1",
+        "cap-b",
+        target_id="traj-B",
+        reasoning_effort="low",
+    )
+    # Actor rows are [traj-B, traj-A] (reversed vs rollout_records=[rec_a, rec_b]).
+    old_lp = torch.tensor([[-0.5, -1.5, 0.0], [-1.0, -2.0, -3.0]], dtype=torch.float32)
+    actor_lp = old_lp.clone()
+    good_mask = torch.tensor([[1.0, 1.0, 0.0], [1.0, 1.0, 1.0]], dtype=torch.float32)
+    rep_perm = build_three_view_drift_report(
+        adapter_version=1,
+        adapter_digest="dig-v1",
+        rollout_records=[rec_a, rec_b],
+        rollout_ledger=ledger,
+        old_policy_log_probs=old_lp,
+        grad_actor_log_probs=actor_lp,
+        response_mask=good_mask,
+        old_policy_capture_id="old-perm",
+        grad_actor_capture_id="grad-perm",
+        actor_row_keys=[("traj-B", 1, "low"), ("traj-A", 1, "high")],
+    )
+    assert rep_perm.rollout_vs_old_policy.num_tokens == 5
+    assert rep_perm.rollout_vs_old_policy.exact_bit_matches == 5
+
+    # Mismatched reasoning_effort or policy_version fails logical-key join closed!
+    with pytest.raises(Hy41LiveSmokeError, match="Logical-key join failed"):
+        build_three_view_drift_report(
+            adapter_version=1,
+            adapter_digest="dig-v1",
+            rollout_records=[rec_a, rec_b],
+            rollout_ledger=ledger,
+            old_policy_log_probs=old_lp,
+            grad_actor_log_probs=actor_lp,
+            response_mask=good_mask,
+            old_policy_capture_id="old-bad-eff",
+            grad_actor_capture_id="grad-bad-eff",
+            actor_row_keys=[("traj-B", 1, "high"), ("traj-A", 1, "high")],
+        )
+    with pytest.raises(Hy41LiveSmokeError, match="policy_version"):
+        build_three_view_drift_report(
+            adapter_version=1,
+            adapter_digest="dig-v1",
+            rollout_records=[rec_a, rec_b],
+            rollout_ledger=ledger,
+            old_policy_log_probs=old_lp,
+            grad_actor_log_probs=actor_lp,
+            response_mask=good_mask,
+            old_policy_capture_id="old-bad-ver",
+            grad_actor_capture_id="grad-bad-ver",
+            actor_row_keys=[("traj-B", 0, "low"), ("traj-A", 1, "high")],
+        )
+
+    # Active response_mask on padded position past short rollout (traj-B len=2, col 2 active).
+    bad_pad_mask = torch.tensor([[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]], dtype=torch.float32)
+    with pytest.raises(Hy41LiveSmokeError, match="Padding-mask violation"):
+        build_three_view_drift_report(
+            adapter_version=1,
+            adapter_digest="dig-v1",
+            rollout_records=[rec_a, rec_b],
+            rollout_ledger=ledger,
+            old_policy_log_probs=old_lp,
+            grad_actor_log_probs=actor_lp,
+            response_mask=bad_pad_mask,
+            old_policy_capture_id="old-bad-pad",
+            grad_actor_capture_id="grad-bad-pad",
+            actor_row_keys=[("traj-B", 1, "low"), ("traj-A", 1, "high")],
+        )
+
+    # 5. Unset RL_KERNEL_MODE, legacy VIME_RL_KERNEL_STRICT, and subprocess mode isolation.
+    monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
+    monkeypatch.delenv("VIME_RL_KERNEL_STRICT", raising=False)
+    assert rl_kernel_mode() == RLKernelMode.STRICT
+    assert strict_contract_enabled() is False
+
+    monkeypatch.setenv("VIME_RL_KERNEL_STRICT", "1")
+    assert strict_contract_enabled() is True
+    monkeypatch.setenv("RL_KERNEL_MODE", "off")
+    assert strict_contract_enabled() is False  # explicit RL_KERNEL_MODE overrides legacy var
+
+    monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
+    monkeypatch.delenv("VIME_RL_KERNEL_STRICT", raising=False)
+    assert os.environ.get("RL_KERNEL_MODE") is None
+    with scoped_rl_kernel_mode(RLKernelMode.AUDIT):
+        out = subprocess.check_output(
+            [sys.executable, "-c", "import os; print(os.environ.get('RL_KERNEL_MODE', ''))"],
+            text=True,
+        ).strip()
+        assert out == "audit"
+    assert os.environ.get("RL_KERNEL_MODE") is None  # parent env cleanly restored!
 
 
 def _write_reduced_checkpoint(root: Path, *, layout: str = "F4") -> dict[str, Any]:
@@ -622,12 +861,15 @@ def test_hy41_i4_live_sync_smoke_v0_to_v1_three_view_drift_gpu(tmp_path: Path, l
             "model.layers.1.mlp.routed_expert_up_proj",
         ) + build_expert_layer_lora_targets(1, n_routed_experts=n_experts)
 
+        p0 = [7, 19, 31, 43]
+        p1 = [11, 23, 37, 53, 67]
+        prev_mode_env = os.environ.get("RL_KERNEL_MODE")
         report = run_hy41_live_sync_smoke(
             hf_model_path=ckpt_dir,
             work_dir=tmp_path / f"run_{layout.lower()}",
             lora_targets=lora_targets,
-            prompts=[[7, 19, 31, 43], [11, 23, 37, 53, 67]],
-            rewards=[1.0, 0.0],
+            prompts=[p0, p0, p1, p1],
+            rewards=[10.0, 8.0, 2.0, 0.0],
             n_routed_experts=n_experts,
             layout=layout,
             lora_rank=4,
@@ -638,6 +880,7 @@ def test_hy41_i4_live_sync_smoke_v0_to_v1_three_view_drift_gpu(tmp_path: Path, l
             dtype="bfloat16",
             mode=RLKernelMode.OFF,
         )
+        assert os.environ.get("RL_KERNEL_MODE") == prev_mode_env
         assert report.v0_adapter_digest != report.v1_adapter_digest
         assert report.v0_ack_ranks == (0, 1)
         assert report.v1_ack_ranks == (0, 1)
@@ -652,9 +895,53 @@ def test_hy41_i4_live_sync_smoke_v0_to_v1_three_view_drift_gpu(tmp_path: Path, l
         assert report.v1_drift.old_policy_vs_grad_actor.max_abs_diff < 1e-4
         assert report.mode_audit["mode"] == "off"
         assert report.mode_audit["fallback_count"] == 0
+        assert len(report.mode_audit["worker_runtime_info"]) == 2
+        assert all(w["rl_kernel_mode"] == "off" for w in report.mode_audit["worker_runtime_info"])
         # JSON serializable drift report check.
         serialized = json.dumps(report.to_dict(), indent=2)
         assert '"v0_drift"' in serialized and '"v1_drift"' in serialized
+
+        if layout == "F4":
+            # Strict mode on native backend MUST fail closed with StrictModeFallbackError!
+            with pytest.raises(StrictModeFallbackError, match="RL_KERNEL_MODE=strict rejected"):
+                run_hy41_live_sync_smoke(
+                    hf_model_path=ckpt_dir,
+                    work_dir=tmp_path / "run_f4_strict",
+                    lora_targets=lora_targets,
+                    prompts=[p0, p0],
+                    rewards=[1.0, 0.0],
+                    n_routed_experts=n_experts,
+                    layout=layout,
+                    lora_rank=4,
+                    lora_alpha=8.0,
+                    lr=2e-2,
+                    max_new_tokens=3,
+                    num_rollout_ranks=1,
+                    dtype="bfloat16",
+                    mode=RLKernelMode.STRICT,
+                )
+            assert os.environ.get("RL_KERNEL_MODE") == prev_mode_env
+
+            # Audit mode records native fallbacks cleanly without crashing.
+            audit_rep = run_hy41_live_sync_smoke(
+                hf_model_path=ckpt_dir,
+                work_dir=tmp_path / "run_f4_audit",
+                lora_targets=lora_targets,
+                prompts=[p0, p0],
+                rewards=[1.0, 0.0],
+                n_routed_experts=n_experts,
+                layout=layout,
+                lora_rank=4,
+                lora_alpha=8.0,
+                lr=2e-2,
+                max_new_tokens=3,
+                num_rollout_ranks=1,
+                dtype="bfloat16",
+                mode=RLKernelMode.AUDIT,
+            )
+            assert audit_rep.mode_audit["mode"] == "audit"
+            assert audit_rep.mode_audit["fallback_count"] >= 2
+            assert audit_rep.mode_audit["worker_runtime_info"][0]["rl_kernel_mode"] == "audit"
     finally:
         unregister_hy41_mlite_model()
         if started_pg and dist.is_initialized():
@@ -854,11 +1141,13 @@ def test_hy41_i4_real_vllm_verl_mlite_live_sync_smoke_gpu(tmp_path: Path):
             "model.layers.1.mlp.routed_expert_up_proj",
         ) + build_expert_layer_lora_targets(1, n_routed_experts=n_experts)
 
+        vp0 = [7, 19, 31, 43, 59]
+        prev_mode_env = os.environ.get("RL_KERNEL_MODE")
         report = run_hy41_vllm_live_sync_smoke(
             hf_model_path=ckpt_dir,
             work_dir=tmp_path / "vllm_live_run",
             lora_targets=lora_targets,
-            prompts=[[7, 19, 31, 43, 59], [11, 23, 37, 53, 67, 79]],
+            prompts=[vp0, vp0],
             rewards=[1.0, 0.0],
             n_routed_experts=n_experts,
             layout="F4-vLLM-VL",
@@ -873,6 +1162,7 @@ def test_hy41_i4_real_vllm_verl_mlite_live_sync_smoke_gpu(tmp_path: Path):
             dtype="bfloat16",
             mode=RLKernelMode.OFF,
         )
+        assert os.environ.get("RL_KERNEL_MODE") == prev_mode_env
         assert report.v0_adapter_digest != report.v1_adapter_digest
         assert report.v0_ack_ranks == (0,)
         assert report.v1_ack_ranks == (0,)
@@ -889,6 +1179,35 @@ def test_hy41_i4_real_vllm_verl_mlite_live_sync_smoke_gpu(tmp_path: Path):
         assert report.mode_audit["mode"] == "off"
         assert report.mode_audit["fallback_count"] == 0
         assert set(report.mode_audit["components_observed"]) == {"actor", "rollout"}
+        # Confirm worker runtime info came from a real spawned vLLM worker process!
+        w_infos = report.mode_audit["worker_runtime_info"]
+        assert len(w_infos) == 1
+        assert w_infos[0]["rl_kernel_mode"] == "off"
+        assert int(w_infos[0]["pid"]) != os.getpid()
+        assert 1 in w_infos[0]["installed_lora_ids"] and 2 in w_infos[0]["installed_lora_ids"]
+
+        # Real vLLM Strict mode must fail closed with StrictModeFallbackError!
+        with pytest.raises(StrictModeFallbackError, match="RL_KERNEL_MODE=strict rejected"):
+            run_hy41_vllm_live_sync_smoke(
+                hf_model_path=ckpt_dir,
+                work_dir=tmp_path / "vllm_live_strict",
+                lora_targets=lora_targets,
+                prompts=[vp0, vp0],
+                rewards=[1.0, 0.0],
+                n_routed_experts=n_experts,
+                layout="F4-vLLM-VL",
+                lora_rank=4,
+                lora_alpha=8.0,
+                lr=2e-2,
+                max_new_tokens=3,
+                tensor_parallel_size=1,
+                language_model_only=True,
+                max_model_len=1024,
+                gpu_memory_utilization=0.25,
+                dtype="bfloat16",
+                mode=RLKernelMode.STRICT,
+            )
+        assert os.environ.get("RL_KERNEL_MODE") == prev_mode_env
     finally:
         unregister_hy41_mlite_model()
         if started_pg and dist.is_initialized():
