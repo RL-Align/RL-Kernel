@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Cosmos3-Edge projections, adapted from @daii-0818's Wan tests (#1364)."""
+"""Cosmos3-Edge and LingBot-VLA 2.0 projections, adapted from @daii-0818's Wan tests (#1364)."""
 
+from functools import reduce
 from unittest.mock import patch
 
 import pytest
@@ -15,6 +16,21 @@ from rl_engine.reference.gemm.token_linear import token_linear_reference_fp32
 
 pytestmark = pytest.mark.ws1
 CONTRACT = load_contract()
+
+# (K, N, bias) of the LingBot-VLA 2.0 projections, from the checkpoint at revision 04518557;
+# the three value head entries are from RFC row 20 (the checkpoint has no value head).
+LINGBOT_LAYERS = [
+    (1536, 1024, True),
+    *[(1024, 3072, True), (1024, 1024, True), (1024, 4096, True), (4096, 1024, True)],
+    *[(4096, 4096, True), (4096, 2560, True)],
+    *[(2560, 4096, False), (2560, 1024, False), (2560, 9728, False), (4096, 2560, False)],
+    (9728, 2560, False),
+    *[(768, 4096, True), (768, 1024, True), (768, 768, True)],
+    *[(4096, 768, False), (768, 704, False), (704, 768, False)],
+    *[(55, 768, True), (768, 55, True), (1536, 768, True), (5120, 2560, True)],
+    *[(2615, 512, True), (512, 128, True), (128, 1, True)],
+]
+
 
 @pytest.fixture(params=["triton", "quack"])
 def backend(request):
@@ -337,3 +353,113 @@ def test_fixed_tile_reaches_every_product(backend, monkeypatch):
             assert run(out_dtype, grad)[0] == (64, 64, 64, 4)
             gradients = [fixed if out_dtype == torch.bfloat16 else fp32] * 2 if grad else []
             assert run(out_dtype, grad, fixed_tile=True) == [fixed, *gradients]
+
+
+@pytest.mark.parametrize("backend", ["triton"], indirect=True)
+@pytest.mark.parametrize(("k", "n", "has_bias"), LINGBOT_LAYERS)
+def test_rows_and_split_weights_keep_bits(backend, k, n, has_bias):
+    from rl_engine.backends.shared.triton.gemm.token_linear import bias_gradient
+
+    gen = torch.Generator(device="cuda").manual_seed(1539)
+
+    def draw(*shape):
+        return torch.randn(*shape, device="cuda", generator=gen)
+
+    x = draw(1536, k).bfloat16()
+    w = (draw(n, k) / k**0.5).bfloat16().requires_grad_()
+    bias = draw(n).bfloat16().requires_grad_() if has_bias else None
+    dy = draw(1536, n).bfloat16()
+
+    def per_row(rows, fixed_tile=True):
+        a = x[rows].clone().requires_grad_()
+        y = token_linear(a, w, bias, fixed_tile=fixed_tile)
+        upstream = dy[rows].clone()
+        (dx,) = torch.autograd.grad(y, a, upstream)
+        return (
+            y,
+            token_linear(a, w, bias, out_dtype=torch.float32, fixed_tile=fixed_tile),
+            dx,
+            _gemm(upstream, w.detach(), None, torch.float32, backend, fixed_tile=fixed_tile),
+        )
+
+    together = per_row(slice(None))
+    for count in (1, 51, 286, 768):
+        rows = slice(700, 700 + count)
+        for alone, batched in zip(per_row(rows), together, strict=True):
+            _same_bits(alone, batched[rows])
+
+    def reduced(rows, fixed_tile, inputs=x, upstream=dy):
+        # An FP32 bias gives the bias gradient before any cast.
+        leaves = [w] if bias is None else [w, bias.detach().float().requires_grad_()]
+        a, upstream = inputs[rows], upstream[rows]
+        y = token_linear(a, *leaves, out_dtype=upstream.dtype, fixed_tile=fixed_tile)
+        dw = _gemm(upstream.t(), a, None, torch.float32, backend, fixed_tile=fixed_tile)
+        return [*torch.autograd.grad(y, leaves, upstream), dw]
+
+    # The default changes its tile at m * n of 1,048,576; 51 and 1,536 rows lie on both sides
+    # for all layers but 512->128 and 128->1.
+    for rows in (slice(700, 751), slice(None)):
+        for results in (per_row, reduced):
+            for default, fixed in zip(results(rows, False), results(rows, True), strict=True):
+                _same_bits(default, fixed)
+
+    # Zero rows at the end add nothing, so other bits mean that the order follows the row count.
+    # The counts are 50 action rows, and 1, 4 and 16 samples of 1, 51, 286 and 768 rows without
+    # the smallest and the largest, 1 and 12,288.
+    more_x, more_dy = (draw(4576, size).bfloat16() for size in (k, n))
+    for count in (4, 16, 50, 51, 204, 286, 768, 816, 1144, 3072, 4576):
+        long_x, long_dy = x.new_zeros(12288, k), dy.new_zeros(12288, n)
+        long_x[:count], long_dy[:count] = more_x[:count], more_dy[:count]
+        alone, padded = (
+            token_linear(a, w, bias, fixed_tile=True) for a in (long_x[:count], long_x)
+        )
+        _same_bits(alone, padded[:count])
+        for upstream in (long_dy, long_dy.float()):
+            for fixed_tile in (True, False):
+                alone, padded = (
+                    reduced(slice(end), fixed_tile, long_x, upstream) for end in (count, None)
+                )
+                for short, long in zip(alone, padded, strict=True):
+                    _same_bits(short, long)
+
+    # Q, K and V in one weight or in three.
+    params = [w] if bias is None else [w, bias]
+    size = (n + 2) // 3
+    split = [[t.detach().clone().requires_grad_() for t in p.split(size)] for p in params]
+    outputs = [token_linear(x, *part, fixed_tile=True) for part in zip(*split, strict=True)]
+    fused = token_linear(x, w, bias, fixed_tile=True)
+    _same_bits(fused, torch.cat(outputs, -1))
+    grads = torch.autograd.grad(fused, params, dy)
+    leaves = [t for parts in split for t in parts]
+    split_grads = iter(torch.autograd.grad(outputs, leaves, dy.split(size, -1)))
+    for grad, parts in zip(grads, split, strict=True):
+        _same_bits(grad, torch.cat([next(split_grads) for _ in parts]))
+
+    def weight_gradient(upstream, inputs):
+        # FP32: the cast to BF16 hides almost every change of the row order.
+        return _gemm(upstream.t(), inputs, None, torch.float32, backend, fixed_tile=True)
+
+    ordered = weight_gradient(dy, x)
+    _same_bits(ordered, torch.cat([weight_gradient(part, x) for part in dy.split(size, -1)]))
+    if bias is not None:
+        parts = [bias_gradient(part, torch.float32) for part in dy.split(size, -1)]
+        _same_bits(bias_gradient(dy, torch.float32), torch.cat(parts))
+        groups = [reduce(torch.add, group) for group in dy.float().split(256)]
+        _same_bits(bias_gradient(dy, torch.float32), reduce(torch.add, groups))
+
+    if (k, n) == (768, 4096):
+        # The comparison must see another row order.
+        order = torch.randperm(1536, device="cuda", generator=gen)
+        assert not torch.equal(weight_gradient(dy[order], x[order]), ordered)
+        torch.compiler.reset()
+        compiled = torch.compile(token_linear)
+        with torch.no_grad():
+            opts = dict(out_dtype=torch.float32, fixed_tile=True)
+            _same_bits(compiled(x, w, bias, **opts), token_linear(x, w, bias, **opts))
+
+        def gradients(op):
+            a = x.clone().requires_grad_()
+            return torch.autograd.grad(op(a, w, bias, fixed_tile=True), (a, *params), dy)
+
+        for actual, eager in zip(gradients(compiled), gradients(token_linear), strict=True):
+            _same_bits(actual, eager)
