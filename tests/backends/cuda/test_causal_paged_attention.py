@@ -57,7 +57,7 @@ def test_original_paged_call_keeps_noncausal_schedule():
 
 
 def test_causal_paged_matches_trailing_query():
-    core = require_packed_core(gqa=True)
+    core = require_packed_core()
     torch.manual_seed(10)
     q, k, v = [torch.randn(1, 144, h, 128, device="cuda", dtype=torch.bfloat16) for h in (8, 4, 4)]
     ids = torch.arange(144, device=q.device)[None]
@@ -83,7 +83,7 @@ def test_causal_paged_matches_trailing_query():
 
 
 def test_causal_paged_graph_replays_updated_metadata():
-    core = require_packed_core(gqa=True)
+    core = require_packed_core()
     torch.manual_seed(10)
     n = 272
     q, k, v = [torch.randn(1, n, h, 128, device="cuda", dtype=torch.bfloat16) for h in (8, 4, 4)]
