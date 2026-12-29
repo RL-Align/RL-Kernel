@@ -248,10 +248,10 @@ def _file_sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def runtime_preflight(checkpoint, train, validation, node_ips, ray_address):
+def runtime_preflight(profile, checkpoint, train, validation, node_ips, ray_address):
     from .runtime_versions import runtime_identity
 
-    runtime = runtime_identity()
+    runtime = runtime_identity(profile)
     model = Path(checkpoint)
     config = json.loads((model / "config.json").read_text())
     if config.get("num_hidden_layers") != 43:
@@ -399,7 +399,12 @@ def main():
         print(json.dumps(plan, indent=2))
         return 0
     runtime = runtime_preflight(
-        args.checkpoint, args.train, args.validation, args.node_ips.split(","), args.ray_address
+        load_profile(args.profile),
+        args.checkpoint,
+        args.train,
+        args.validation,
+        args.node_ips.split(","),
+        args.ray_address,
     )
     identity = (
         None

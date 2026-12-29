@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 
+from .runtime_versions import profile_architecture, runtime_identity
+
 
 def enabled():
     return os.environ.get("RLK_PLUGIN_M2F1") == "1"
@@ -75,8 +77,7 @@ def validate_actor_placement(records, node_ips, profile=None):
     """  # noqa: E501
     profile = profile or recipe_profile()
     actor = profile["actor"]
-    # The two-node files say VERIFY_GFX942_OR_GFX950, but only gfx942 is accepted for them.
-    architecture = "gfx950" if profile["hardware"]["architecture"] == "gfx950" else "gfx942"
+    architecture = profile_architecture(profile)
     stages, dense_dp, ep_size = actor["pp"], actor["dense_dp"], actor["ep"]
     world = stages * dense_dp
     if len(records) != world or {r["rank"] for r in records} != set(range(world)):
@@ -119,8 +120,6 @@ def attest_actor():
 
     from rl_engine.integrations.common.device_identity import hip_device_identity
 
-    from .runtime_versions import runtime_identity
-
     gpu_ids = ray.get_runtime_context().get_accelerator_ids().get("GPU", [])
     if len(gpu_ids) != 1:
         raise ValueError("M2F-1 Actor must have one explicit Ray GPU assignment")
@@ -134,7 +133,7 @@ def attest_actor():
         node_ip=ray.util.get_node_ip_address(),
         device=hip_device_identity(),
         groups={},
-        runtime=runtime_identity(),
+        runtime=runtime_identity(recipe_profile()),
         pid=os.getpid(),
     )
     for name, group in (
@@ -169,8 +168,6 @@ def rollout_identity(worker):
     from vllm.distributed import get_pp_group, get_tp_group
 
     from rl_engine.integrations.common.device_identity import hip_device_identity
-
-    from .runtime_versions import runtime_identity
 
     rollout = recipe_profile()["rollout"]
     replica = int(os.environ["VERL_REPLICA_RANK"])
@@ -213,7 +210,7 @@ def rollout_identity(worker):
         hostname=socket.gethostname(),
         pid=os.getpid(),
         device=hip_device_identity(),
-        runtime=runtime_identity(),
+        runtime=runtime_identity(recipe_profile()),
     )
     actors = json.loads(
         (Path(os.environ["RLK_PLUGIN_OUTPUT"]) / "actor-placement.json").read_text()

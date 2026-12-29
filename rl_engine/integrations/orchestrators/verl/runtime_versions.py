@@ -15,17 +15,23 @@ PINS = {
     "vllm": ("vllm", "c07d58dc82d75f7d1a947b3264b460384ec3e18d"),
     "megatron-core": ("megatron.core", "97b50bdd936022ef58031c35db6d10581c181be0"),
 }
-# Reviewed torch builds: the first ran on gfx942, the second on gfx950 (not checked here). It also
-# pins Triton (4cff872c drops the fill value of masked async loads) and HIP (rocm-systems#10005).
+# The reviewed packages of each architecture. gfx950 also pins Triton (4cff872c drops the fill value
+# of masked async loads) and HIP (rocm-systems#10005).
 RUNTIMES = {
-    "2.13.0+rocm10.0.0": {"transformers": "5.13.1", "amd-aiter": "0.1.29"},
-    "2.12.0+rocm7.14.0a20260608": {
+    "gfx942": {"torch": "2.13.0+rocm10.0.0", "transformers": "5.13.1", "amd-aiter": "0.1.29"},
+    "gfx950": {
+        "torch": "2.12.0+rocm7.14.0a20260608",
         "transformers": "5.18.0",
         "amd-aiter": "0.1.29",
         "triton": "3.8.0+git669b31ac.rocm10.0.0",
         "rocm-sdk-core": "7.14.1",
     },
 }
+
+
+def profile_architecture(profile):
+    # The two-node files say VERIFY_GFX942_OR_GFX950, but only gfx942 is accepted for them.
+    return "gfx950" if profile["hardware"]["architecture"] == "gfx950" else "gfx942"
 
 
 def source_revision(distribution, module):
@@ -56,12 +62,13 @@ def reviewed_commit(value):
     return value
 
 
-def runtime_identity():
+def runtime_identity(profile):
     import torch
 
-    packages = RUNTIMES.get(str(torch.__version__))
-    if packages is None or not torch.version.hip:
-        raise ValueError(f"the Plugin requires a pinned ROCm torch build: {', '.join(RUNTIMES)}")
+    packages = dict(RUNTIMES[profile_architecture(profile)])
+    build = packages.pop("torch")
+    if torch.__version__ != build or not torch.version.hip:
+        raise ValueError(f"{profile['name']} requires the pinned ROCm torch {build} build")
     pins = dict(PINS)
     pins["RL-Kernel"] = ("rl_engine", reviewed_commit(os.environ.get("RL_KERNEL_COMMIT", "")))
     versions = {}

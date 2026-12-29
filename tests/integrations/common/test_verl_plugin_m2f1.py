@@ -152,8 +152,25 @@ def test_execution_command_requires_explicit_optimizer_and_three_updates(tmp_pat
 def test_preflight_cannot_execute_on_cpu():
     if torch.version.hip:
         pytest.skip("CPU-only negative preflight")
+    profile = load_profile("M2F-1")
     with pytest.raises(ValueError, match="pinned ROCm torch"):
-        runtime_preflight("/missing", "/missing", "/missing", ["node0", "node1"], "auto")
+        runtime_preflight(profile, "/missing", "/missing", "/missing", ["node0", "node1"], "auto")
+
+
+@pytest.mark.parametrize("name", EXECUTABLE_PROFILES)
+@pytest.mark.parametrize(
+    "family,build", [("M1F", "2.12.0+rocm7.14.0a20260608"), ("M2F", "2.13.0+rocm10.0.0")]
+)
+def test_each_profile_accepts_only_the_runtime_of_its_architecture(
+    monkeypatch, name, family, build
+):
+    monkeypatch.setattr(torch, "__version__", build)
+    monkeypatch.setattr(torch.version, "hip", "double")
+    monkeypatch.delenv("RL_KERNEL_COMMIT", raising=False)
+    # With an accepted torch build the next check is the missing commit.
+    match = "RL_KERNEL_COMMIT" if name.startswith(family) else "pinned ROCm torch"
+    with pytest.raises(ValueError, match=match):
+        runtime_preflight(load_profile(name), "/missing", "/missing", "/missing", [], "auto")
 
 
 def write_raw_records(root, profile, version, world):
