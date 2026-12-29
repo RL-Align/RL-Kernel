@@ -324,7 +324,7 @@ void dsa_indexer_store_k_cuda(const Tensor& k, Tensor cache, const Tensor& slots
 Tensor dsa_indexer_scores_cuda(const Tensor& q, const Tensor& keys, const Tensor& weights,
                               const std::optional<Tensor>& scales, const Tensor& starts,
                               const Tensor& ends, int64_t width, const std::optional<Tensor>& table,
-                              int64_t page_size) {
+                              int64_t page_size, const std::optional<Tensor>& out) {
     check_sm90(q);
     const c10::cuda::CUDAGuard guard(q.device());
     const bool fp8 = q.scalar_type() == at::kFloat8_e4m3fn;
@@ -358,7 +358,20 @@ Tensor dsa_indexer_scores_cuda(const Tensor& q, const Tensor& keys, const Tensor
         check_dense(*scales, q, at::kFloat);
         TORCH_CHECK(scales->sizes() == at::IntArrayRef{width}, "invalid DSA key scale shape");
     }
-    auto scores = at::empty({q.size(0), width}, q.options().dtype(at::kFloat));
+    Tensor scores;
+    if (out) {
+        check_dense(*out, q, at::kFloat);
+        TORCH_CHECK(out->sizes() == (at::IntArrayRef{q.size(0), width}) && !out->requires_grad(),
+                    "DSA score output must be a detached [R, width] tensor");
+        TORCH_CHECK(!out->is_alias_of(q) && !out->is_alias_of(keys) &&
+                        !out->is_alias_of(weights) && !out->is_alias_of(starts) &&
+                        !out->is_alias_of(ends) && (!table || !out->is_alias_of(*table)) &&
+                        (!scales || !out->is_alias_of(*scales)),
+                    "DSA score output must use separate storage from inputs");
+        scores = *out;
+    } else {
+        scores = at::empty({q.size(0), width}, q.options().dtype(at::kFloat));
+    }
     if (!scores.numel()) return scores;
     if (fp8 && table) {
         launch_scores<uint8_t, true>(q, keys, weights, scales, starts, ends, table, page_size, scores);
