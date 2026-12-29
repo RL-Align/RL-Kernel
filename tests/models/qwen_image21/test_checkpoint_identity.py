@@ -81,7 +81,7 @@ def test_release_pins():
         json_digest(RELEASE) == "effda999b8c7219bae9f61581be95dd1a0c748fc3bd4e909923b1eb133f3cbf3"
     )
     assert (
-        json_digest(QI21) == "369dd2bb8f3d1be9a641fc40a13d78b9389df997715fb70d1b192eb1fbb99d1d"
+        json_digest(QI21) == "be151525e488bd113f5ec926543d1f892efc21a678e8d75cfce2cab54a622d1a"
     )
 
 
@@ -101,16 +101,24 @@ def test_schedule_and_fixture():
         assert sigmas.numel() == 11 and timesteps.numel() == 10
         assert sigmas.tolist() == fixture["schedule"]["sigmas"]
         assert timesteps.tolist() == fixture["schedule"]["timesteps"]
-        assert fixture["latent_shape"] == [64, pixels // 16, pixels // 16]
-        assert fixture["target_tokens"] == pixels // 16 * (pixels // 16)
+        assert fixture["latent_grid"] == [pixels // 16, pixels // 16, 64]
+        assert fixture["latent_channels"] == 64
+        assert fixture["image_tokens"] == (pixels // 16) ** 2
+        assert fixture["vae_scale_factor"] == 16
         assert len(fixture["cases"]) == 4
         assert all(case["prompt_ids"][0] == 151644 for case in fixture["cases"])
+        assert all(
+            case["prompt_ids"][-5:] == [151645, 198, 151644, 77091, 198]
+            for case in fixture["cases"]
+        )
+        assert fixture["sde_step_indices"] == [3, 4]
+        assert fixture["sde_window_range"] == [3, 5]
 
 
 def test_wrong_sample_geometry():
     """A 512 fixture is 32 x 32 latent tokens, not 16 x 32."""
     assert QI21["qi21-recipe"]["height"] == 512
-    assert QI21["qi21-recipe"]["target_tokens"] == 1024
+    assert QI21["qi21-recipe"]["image_tokens"] == 1024
 
 
 @pytest.fixture
