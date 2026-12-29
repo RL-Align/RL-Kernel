@@ -55,7 +55,9 @@ def reference(velocity, sample, *, sigma, sigma_next, sigma_max, noise_level):
     velocity, sample = velocity.double(), sample.double()
     sigma, sigma_next, sigma_max = (x.double() for x in (sigma, sigma_next, sigma_max))
     dt = sigma_next - sigma
-    variance = noise_level**2 * sigma / (1 - (sigma_max if sigma == 1 else sigma))
+    variance = (
+        noise_level**2 * sigma / (1 - (sigma_max if sigma.isclose(sigma.new_tensor(1)) else sigma))
+    )
     drift = variance / (2 * sigma) * (sample + (1 - sigma) * velocity)
     return sample + dt * (velocity + drift), (variance * -dt).sqrt()
 
