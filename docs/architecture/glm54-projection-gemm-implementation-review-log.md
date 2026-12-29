@@ -8,17 +8,17 @@
 | Implementation commits | `bb2884cc` (initial), `8ce51e51` (round-1 fixes), `01a3db69` (round-2 fixes; final reviewed code head) |
 | Reviewer | independent zero-context worker, `deepseek,deepseek-flash`, effort `max` |
 | Inputs per round | task requirement + frozen design (`glm54-projection-gemm-design.md`, `-onepager.md`) + code diff / changed files only; no history or prior review records |
-| Output format | `## 阻断问题` / `## 非阻断建议` / `## 结论` |
+| Output format | `## Blocking issues` / `## Non-blocking suggestions` / `## Conclusion` |
 | Max rounds | 5 |
-| Final result | Round 3: 0 blockers, `通过`; code frozen at `01a3db69`, no further code changes |
+| Final result | Round 3: 0 blockers, `passed`; code frozen at `01a3db69`, no further code changes |
 
 ## Round summary
 
 | Round | Reviewed commit | Diff baseline | Dispatch / task | Blockers | Conclusion | Raw record |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `bb2884cc` | `aa734b0d` | `ctx_e8943885566e` / `task_26880f9bb60f` | 4 | 需要修改 | [`code-round-01.md`](../../reports/experiments/glm54-projection-gemm/reviews/code-round-01.md) |
-| 2 | `8ce51e51` | `aa734b0d` | `ctx_3924aa6f359b` / `task_9cedd0e50317` | 2 | 需要修改 | [`code-round-02.md`](../../reports/experiments/glm54-projection-gemm/reviews/code-round-02.md) |
-| 3 | `01a3db69` | `aa734b0d` | `ctx_e712113a276a` / `task_d667882aaa18` | 0 | 通过（冻结） | [`code-round-03.md`](../../reports/experiments/glm54-projection-gemm/reviews/code-round-03.md) |
+| 1 | `bb2884cc` | `aa734b0d` | `ctx_e8943885566e` / `task_26880f9bb60f` | 4 | Changes required | [`code-round-01.md`](../../reports/experiments/glm54-projection-gemm/reviews/code-round-01.md) |
+| 2 | `8ce51e51` | `aa734b0d` | `ctx_3924aa6f359b` / `task_9cedd0e50317` | 2 | Changes required | [`code-round-02.md`](../../reports/experiments/glm54-projection-gemm/reviews/code-round-02.md) |
+| 3 | `01a3db69` | `aa734b0d` | `ctx_e712113a276a` / `task_d667882aaa18` | 0 | Passed (frozen) | [`code-round-03.md`](../../reports/experiments/glm54-projection-gemm/reviews/code-round-03.md) |
 
 Round-2/3 helper workers ended their turn without sending `worker_done`; their complete final
 review outputs were taken verbatim from their own Claude transcripts and saved as the raw
@@ -71,12 +71,13 @@ and strict FP32 context, `observed_shapes` naming, and docs M-subset wording.
 
 ## Round 3 (`01a3db69`, 0 blockers -> passed and frozen)
 
-Round 3 found no blockers and returned `通过`. It listed 10 non-blocking suggestions (T1 broad
-exception handling, C-CUBLASLT `enforced=false` row semantics, LM dX small-M coverage wording,
-Triton LM T5 dX M set, C-CUBLASLT N/A record, per-stage memory/time measurement, non-standard
-JSON `Infinity`/`NaN` cleanup, T2 legacy mismatch detail, fixed `hw_role` label, module
-docstring wording). Per the task rule ("通过（0 阻断）即冻结停止，不要为非阻断建议扩写/反复改动"),
-none of these were applied; the code remains frozen at `01a3db69`. Round-3 verification:
+Round 3 found no blockers and returned `passed`. It listed 10 non-blocking suggestions (T1
+broad exception handling, C-CUBLASLT `enforced=false` row semantics, LM dX small-M coverage
+wording, Triton LM T5 dX M set, C-CUBLASLT N/A record, per-stage memory/time measurement,
+non-standard JSON `Infinity`/`NaN` cleanup, T2 legacy mismatch detail, fixed `hw_role` label,
+module docstring wording). Per the task rule ("pass with 0 blockers freezes and stops; do not
+expand or repeatedly modify for non-blocking suggestions"), none of these were applied; the
+code remains frozen at `01a3db69`. Round-3 verification:
 `python3 -m pytest tests/ops/gemm/test_glm54_projection_gemm.py tests/validation/operators/test_glm54_projection_harness.py -q -p no:cacheprovider` -> `71 passed, 24 skipped`.
 
 ## Scope and remaining status
