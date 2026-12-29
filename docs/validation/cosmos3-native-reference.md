@@ -91,8 +91,8 @@ changes between processes, so time a strict layer in the same process as the nat
 The [limits](cosmos3-edge-limits-l40s.json) are 2 × the largest difference between BF16 and FP32 over
 six recorded inputs of layer 14, from all four prompts and four different steps. Each entry has the
 relative L2 limit, then the limit for the largest error over the RMS of the reference. BF16 ran with
-the flash kernel, and FP32, which that kernel does not support, with the memory-efficient one. The
-limits therefore include the difference between the two kernels.
+the flash kernel, and FP32, which that kernel does not support, with the memory-efficient one.
+Limits of tensors that depend on the attention include the difference between the two kernels.
 
 | Tensors | Relative L2 limits |
 | --- | ---: |
