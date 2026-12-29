@@ -121,7 +121,7 @@ def test_actual_gpu_inventory_gate(change):
 
 def test_detect_different_real_gpu_identity():
     native, strict = pair()
-    strict["match"]["topology"]["gpu_nodes"][0]["devices"][0]["uuid"] = "GPU-new"
+    strict["match"]["topology"]["gpu_nodes"][0]["devices"][0]["uuid"] = "GPU-0-0-new"
     with pytest.raises(ValueError, match="Unmatched conditions"):
         compare(native, strict)
 

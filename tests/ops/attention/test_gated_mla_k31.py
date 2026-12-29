@@ -89,6 +89,48 @@ def _reference_run(qkv_op, output_op, dtype, x, latent, weights, upstream, c):
     return tuple(tensor.detach() for tensor in (*outputs, *grads))
 
 
+@hopper
+@pytest.mark.parametrize("c, tokens", [(REDUCED, 17), (FULL, 1), (FULL, 64)])
+@pytest.mark.parametrize("latent_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("train_weights", [False, True])
+def test_grad_enabled_vs_no_grad_forward_bits(c, tokens, latent_dtype, train_weights):
+    x, latent, weights, _ = _inputs(c, tokens, "cuda", train_weights=train_weights)
+    if latent_dtype == torch.float32:
+        latent = (latent.detach().float() + 2**-9).requires_grad_()
+    args = (gated_mla_qkv_proj, gated_mla_output_gate_proj, x, latent, weights, c)
+    with torch.enable_grad():
+        train = _evaluate(*args)
+    with torch.no_grad():
+        rollout = _evaluate(*args)
+    for a, b in zip(train, rollout, strict=True):
+        assert a.requires_grad and not b.requires_grad
+        _raw_equal(a, b)
+
+
+@hopper
+def test_fp32_latent_rounds_before_value_projection():
+    x, latent, weights, upstream = _inputs(REDUCED, 17, "cuda", train_weights=True)
+    source = latent.detach().float() + 2**-9
+    # Midpoints that round to the even neighbor in opposite directions.
+    source[0, 0, :2] = source.new_tensor([1 + 2**-8, 1 + 3 * 2**-8])
+    original = source.clone()
+    rounded = source.bfloat16()
+    _raw_equal(rounded[0, 0, :2], rounded.new_tensor([1, 1 + 2**-6]))
+
+    def run(rows):
+        rows.requires_grad_()
+        y = gated_mla_output_gate_proj(x, rows, *weights[5:], contract=REDUCED)
+        grads = torch.autograd.grad(y, (rows, x, *weights[5:]), upstream[-1])
+        return y, *grads
+
+    actual = run(source)
+    expected = run(rounded)
+    _raw_equal(source, original)
+    for i, (a, b) in enumerate(zip(actual, expected, strict=True)):
+        # Only the cotangent of the FP32 input is widened.
+        _raw_equal(a, b.float() if i == 1 else b)
+
+
 def test_pinned_contract_and_duck_typed_config():
     cfg = asdict(FULL)
     del cfg["cast_profile"]
@@ -134,6 +176,11 @@ def test_strict_input_guards_on_cpu():
         gated_mla_qkv_proj(x, *weights[:2], weights[2][:-1], *weights[3:6], contract=REDUCED)
     with pytest.raises(ValueError, match="latent_out"):
         gated_mla_output_gate_proj(x, latent[:, :, :-1], *weights[5:], contract=REDUCED)
+    for dtype in (torch.float16, torch.float64):
+        with pytest.raises(TypeError, match="latent_out"):
+            gated_mla_output_gate_proj(x, latent.to(dtype), *weights[5:], contract=REDUCED)
+    with pytest.raises(RuntimeError, match="Hopper SM90"):
+        gated_mla_output_gate_proj(x, latent.float(), *weights[5:], contract=REDUCED)
     with pytest.raises(TypeError, match="x must be BF16"):
         gated_mla_qkv_proj(x.float(), *weights[:6], contract=REDUCED)
     with pytest.raises(TypeError, match="g_proj must be BF16"):
@@ -551,3 +598,43 @@ def test_empty_canonical_reductions_return_zero_grads(tokens):
         session.validate_complete()
     for weight in weights:
         _raw_equal(weight.grad, torch.zeros_like(weight))
+
+
+@hopper
+def test_prevalidated_keys_graph_replay_matches_checked_gradients():
+    x, latent, weights, upstream = _inputs(REDUCED, 17, "cuda", train_weights=True)
+    positions = torch.arange(17, device="cuda")
+    keys = torch.stack((positions % 3, positions), dim=1)
+    keys[-2:] = -1
+
+    def run(check):
+        with canonical_backward_session() as session:
+            outputs = _evaluate(
+                gated_mla_qkv_proj,
+                gated_mla_output_gate_proj,
+                x,
+                latent,
+                weights,
+                REDUCED,
+                logical_keys=keys,
+                check_logical_keys=check,
+            )
+            grads = torch.autograd.grad(outputs, weights, upstream)
+            session.validate_complete()
+        return grads
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            run(False)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run(False)
+    for _ in range(2):
+        keys.copy_(keys.roll(1, 0))
+        expected = run(True)
+        graph.replay()
+        for actual, reference in zip(captured, expected, strict=True):
+            _raw_equal(actual, reference)

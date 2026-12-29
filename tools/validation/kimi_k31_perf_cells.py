@@ -146,6 +146,7 @@ def build_cell(spec: dict[str, str], warmup: int) -> dict[str, Any]:
         "cell": spec["label"],
         "checker_mode": conditions.get("checker_mode", "upstream"),
         "substituted_fields": conditions.get("substituted_fields", []),
+        "substituted_diffs": conditions.get("substituted_diffs", {}),
         "conditions_schema": conditions["schema"],
         # set when #992 rejected only the strict arm's provenance (conditions-only record)
         "strict_provenance": conditions.get("strict_provenance", {"accepted": True}),

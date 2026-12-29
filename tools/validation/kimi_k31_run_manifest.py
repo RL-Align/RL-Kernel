@@ -14,8 +14,10 @@ Everything comes from what the run resolved and recorded, not from the requested
   group, fallbacks, overrides; rollout ledger implementation IDs).
 
 ``model_revision`` is the fixture's weight digest (``fixture:<weights_sha256>``), not the
-Kimi-K3.1 Hub revision: the full checkpoint is item 03. ``rlk_revision`` is the RL-Kernel commit
-the job ran.
+Kimi-K3.1 Hub revision. A full-checkpoint arm (row 53, no ``fixture_manifest.json``) takes the Hub
+revision from ``--checkpoint-report``: item 04's full verification report
+(``kimi_k31.checkpoint_verification_report.v1``, mode ``full``, every shard byte-verified).
+``rlk_revision`` is the RL-Kernel commit the job ran.
 """
 
 from __future__ import annotations
@@ -181,22 +183,36 @@ def strict_provenance(readback_dir: Path) -> dict[str, Any]:
 
 
 def build(
-    arm_dir: Path, arm: str, run_root: Path, image_digest: str, dataset: Path
+    arm_dir: Path,
+    arm: str,
+    run_root: Path,
+    image_digest: str,
+    dataset: Path,
+    checkpoint_report: Path | None = None,
 ) -> dict[str, Any]:
     launch = json.loads((arm_dir / "launch.json").read_text())
     revisions = json.loads((run_root / "revisions.json").read_text())
     if revisions.get("miles_dirty"):
         raise ValueError("the Miles checkout had local changes; it is not the recorded revision")
     env = json.loads((run_root / "env.json").read_text())
-    fixture = json.loads(
-        (Path(launch["script_args"]["hf_checkpoint"]) / "fixture_manifest.json").read_text()
-    )
-    if fixture.get("schema") != "kimi-k31.hf-fixture.v1":
-        raise ValueError("expected a kimi-k31.hf-fixture.v1 fixture manifest")
+    fixture_path = Path(launch["script_args"]["hf_checkpoint"]) / "fixture_manifest.json"
+    fixture: dict[str, Any] | None = None
+    checkpoint: dict[str, Any] | None = None
+    if fixture_path.is_file():
+        loaded: dict[str, Any] = json.loads(fixture_path.read_text())
+        if loaded.get("schema") != "kimi-k31.hf-fixture.v1":
+            raise ValueError("expected a kimi-k31.hf-fixture.v1 fixture manifest")
+        fixture = loaded
+        model_revision = f"fixture:{loaded['weights_sha256']}"
+    else:
+        if checkpoint_report is None:
+            raise ValueError("full checkpoint (no fixture manifest): pass --checkpoint-report")
+        checkpoint = verified_checkpoint(json.loads(checkpoint_report.read_text()))
+        model_revision = checkpoint["commit_sha"]
     workload, sampling, topology = workload_and_sampling(launch)
     flags = parse_flags(launch["train_args"])
     match = {
-        "model_revision": f"fixture:{fixture['weights_sha256']}",
+        "model_revision": model_revision,
         "miles_revision": revisions["miles"],
         "megatron_revision": revisions["megatron"],
         "sglang_revision": revisions["sglang"],
@@ -222,7 +238,7 @@ def build(
         }
     provenance["rl_engine_c_sha256"] = env.get("c_sha256")
     provenance["arm_env"] = sorted(launch.get("arm_env", {}))
-    return {
+    manifest: dict[str, Any] = {
         "schema": SCHEMA,
         "run_id": launch["run_id"],
         "arm": arm,
@@ -230,13 +246,48 @@ def build(
         "rlk_revision": (run_root / "commit.txt").read_text().strip(),
         "match": match,
         "provenance": provenance,
-        "fixture": {
+    }
+    if fixture is not None:
+        manifest["fixture"] = {
             k: fixture.get(k)
             for k in (
                 "schema", "layers", "seed", "roles", "num_tensors", "total_bytes",
                 "keyset_sha256", "weights_sha256",
             )
-        },  # fmt: skip
+        }  # fmt: skip
+    else:
+        manifest["checkpoint"] = checkpoint
+    return manifest
+
+
+CHECKPOINT_REPORT = "kimi_k31.checkpoint_verification_report.v1"
+
+
+def verified_checkpoint(report: Mapping[str, Any]) -> dict[str, Any]:
+    """The Hub identity of a fully byte-verified checkpoint, or ``ValueError``."""
+    if report.get("schema_version") != CHECKPOINT_REPORT or report.get("mode") != "full":
+        raise ValueError(f"expected a full {CHECKPOINT_REPORT}")
+    total = report.get("total_shards")
+    if not (
+        report.get("all_shards_verified_locally") is True
+        and report.get("shard_digests_verified") is True
+        and report.get("index_verified") is True
+        and report.get("unverified_shards_count") == 0
+        and isinstance(total, int)
+        and total > 0
+        and report.get("verified_shards_count") == total
+    ):
+        raise ValueError("checkpoint report does not byte-verify every shard")
+    identity = report.get("expected_identity") or {}
+    sha = str(identity.get("commit_sha", ""))
+    if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+        raise ValueError("checkpoint report has no full Hub commit")
+    return {
+        "schema": CHECKPOINT_REPORT,
+        "repo_id": identity.get("repo_id"),
+        "commit_sha": sha,
+        "manifest_digest": report.get("manifest_digest"),
+        "verified_shards": total,
     }
 
 
@@ -249,9 +300,15 @@ def main() -> None:
     p.add_argument("--run-root", type=Path, required=True)
     p.add_argument("--image-digest", required=True, help="sha256:<hex> of the container image file")
     p.add_argument("--dataset", type=Path, required=True)
+    p.add_argument(
+        "--checkpoint-report",
+        type=Path,
+        default=None,
+        help="full-checkpoint arms: item 04's full verification report",
+    )
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
-    manifest = build(a.arm_dir, a.arm, a.run_root, a.image_digest, a.dataset)
+    manifest = build(a.arm_dir, a.arm, a.run_root, a.image_digest, a.dataset, a.checkpoint_report)
     with a.out.open("x") as stream:
         json.dump(manifest, stream, indent=2, sort_keys=True)
         stream.write("\n")
