@@ -48,7 +48,7 @@ def score_tensor_step(
     """Score an observed next latent given FP32 tensors and a descending sigma pair.
 
     Latent tensors share shape [B, ...]. Each sigma is scalar or [B].
-    For the SDE unit-sigma guard, pass the scheduler's second entry as scalar sigma_max.
+    For SDE values close to one, pass the scheduler's second entry as scalar sigma_max.
     """
     if sde_type not in ("sde", "cps"):
         raise ValueError("sde_type must be sde or cps")
@@ -72,15 +72,16 @@ def score_tensor_step(
 
     observed = observed.detach()
     if sde_type == "sde":
+        at_one = torch.isclose(sigma, sigma.new_tensor(1.0))
         guarded_sigma = sigma
         if sigma_max is None:
-            if (sigma == 1).any():
-                raise ValueError("SDE at unit sigma requires the scheduler's sigma_max")
+            if at_one.any():
+                raise ValueError("SDE at or near unit sigma requires the scheduler's sigma_max")
         else:
             if sigma_max.ndim != 0 or not ((sigma_max >= 0) & (sigma_max < 1)):
                 raise ValueError("sigma_max must be a scalar in [0, 1)")
             sigma_max = _broadcast_sigma("sigma_max", sigma_max, sample)
-            guarded_sigma = torch.where(sigma == 1, sigma_max, sigma)
+            guarded_sigma = torch.where(at_one, sigma_max, sigma)
         dt = sigma_next - sigma
         std_dev_t = torch.sqrt(sigma / (1 - guarded_sigma)) * noise_level
         mean = (
@@ -104,9 +105,9 @@ def score_tensor_step(
         log_prob = -((observed - mean) ** 2)
 
     batch = sample.shape[0]
-    # Each row must use the same reduction order when scored alone or in a batch.
+    # Use the same per-sample reduction order across batch sizes and input strides.
     reduce_dims = tuple(range(1, log_prob.ndim))
-    log_prob = torch.cat([row.mean(dim=reduce_dims) for row in log_prob.split(1)])
+    log_prob = torch.cat([row.contiguous().mean(dim=reduce_dims) for row in log_prob.split(1)])
     return RecordedStep(
         mean, std_dev_t.reshape(-1).expand(batch), noise_scale.reshape(-1).expand(batch), log_prob
     )
