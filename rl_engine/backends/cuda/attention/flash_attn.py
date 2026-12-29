@@ -24,6 +24,9 @@ from rl_engine.contracts.operators.attention import (
 )
 from rl_engine.utils.logger import logger
 
+# Standalone FA4 4.0.0b45 can switch tiles for short sequences at width 128.
+# Keep the same path when a longer sequence joins the batch.
+_PACKED_LENGTH_FLOOR = 257
 _FA4_API_SOURCE = "flash_attn.cute.interface"
 _FA4_COMPAT_API_SOURCE = "vllm.vllm_flash_attn.cute.interface"
 _FA4_API_SOURCES = (_FA4_API_SOURCE, _FA4_COMPAT_API_SOURCE)
@@ -42,6 +45,7 @@ def packed_kernel_id(result: DeterministicAttentionCoreResult) -> str:
         f"{info['fa_api_source']}.{info['fa_function']}@{info['fa_package_version']}"
         f"/{info['strict_schedule']}/causal={info['causal']}"
         f"/num_splits={info['num_splits']}/deterministic={info['deterministic_backward']}"
+        f"/length_floor={info['length_floor']}"
         f"/bwd_head_fold={info['bwd_head_fold']}"
         f"/pack_gqa={info['pack_gqa']}/scale={info['softmax_scale']}/dropout={info['dropout_p']}"
     )
@@ -405,6 +409,8 @@ class StrictFlashAttention4Core:
         with FLASH_ATTENTION_BWD_PACK_GQA=0 for GQA. The forward pack_gqa flag
         stays enabled for unequal head counts.
         """
+        if q.ndim == 3 and q.size(-1) != 128:
+            raise ValueError("strict packed FA4 requires head width 128")
         if not q_lengths or len(q_lengths) != len(kv_lengths):
             raise ValueError("expected matching nonempty segment counts")
         for t, lengths in ((q, q_lengths), (k, kv_lengths), (v, kv_lengths)):
@@ -452,8 +458,8 @@ class StrictFlashAttention4Core:
             v,
             cu_seqlens_q=cu_q,
             cu_seqlens_k=cu_q if q_lengths == kv_lengths else offsets(kv_lengths),
-            max_seqlen_q=max(q_lengths),
-            max_seqlen_k=max(kv_lengths),
+            max_seqlen_q=max(_PACKED_LENGTH_FLOOR, max(q_lengths)),
+            max_seqlen_k=max(_PACKED_LENGTH_FLOOR, max(kv_lengths)),
             softmax_scale=scale,
             causal=causal,
             num_splits=self.num_splits,
@@ -468,6 +474,7 @@ class StrictFlashAttention4Core:
             max(kv_lengths),
             fa_function="flash_attn_varlen_func",
             layout="THD",
+            length_floor=_PACKED_LENGTH_FLOOR,
             bwd_head_fold=fold,
             pack_gqa=pack_gqa,
             softmax_scale="default" if scale is None else scale,

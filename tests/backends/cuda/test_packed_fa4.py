@@ -110,17 +110,35 @@ def test_single_unmasked_requires_varlen():
         core.forward_packed_with_lse(q, k, k, q_lengths=(320,), kv_lengths=(512,), causal=False)
 
 
+def test_refuse_unqualified_width():
+    def plain(*args, softmax_scale, causal, num_splits, pack_gqa, deterministic, return_lse):
+        pytest.fail("unexpected plain fallback")
+
+    core = StrictFlashAttention4Core(_op=plain)
+    x = torch.empty(64, 4, 64, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="head width 128"):
+        core.forward_packed_with_lse(x, x, x, q_lengths=(64,), kv_lengths=(64,), causal=False)
+
+
+_SHORT_MIX = (1, 64, 77, 128, 256, 2100)
+
+
 @pytest.mark.cuda_only
 @pytest.mark.parametrize(
     "heads,kv_heads,qs,ks,causal",
     [
+        (32, 32, _SHORT_MIX, _SHORT_MIX, False),
+        (32, 32, _SHORT_MIX, _SHORT_MIX, True),
+        (24, 24, _SHORT_MIX, _SHORT_MIX, False),
+        (16, 8, _SHORT_MIX, _SHORT_MIX, False),
+        (16, 8, _SHORT_MIX, _SHORT_MIX, True),
         (32, 32, (271, 700, 4096), (271, 700, 4096), True),
         (32, 32, (271, 700, 4096), (309, 789, 4608), False),
         (24, 24, (1536, 4608, 700), (1536, 4608, 700), False),
         (16, 8, (321, 700, 4000), (364, 767, 4512), False),
     ],
 )
-def test_three_sequences_and_controls(heads, kv_heads, qs, ks, causal, monkeypatch):
+def test_packed_sequences_and_controls(heads, kv_heads, qs, ks, causal, monkeypatch):
     torch.manual_seed(1475)
     core = require_packed_core(gqa=heads != kv_heads)
     plain, packed = core._op, core._paged_op
@@ -130,6 +148,8 @@ def test_three_sequences_and_controls(heads, kv_heads, qs, ks, causal, monkeypat
 
     def dispatch(*args, **kwargs):
         calls.append(kwargs["cu_seqlens_q"].numel() - 1)
+        assert kwargs["max_seqlen_q"] >= 257
+        assert kwargs["max_seqlen_k"] >= 257
         assert kwargs["pack_gqa"] is gqa
         assert kwargs["deterministic"] and kwargs["num_splits"] == 1
         assert kwargs["causal"] is causal
@@ -152,6 +172,7 @@ def test_three_sequences_and_controls(heads, kv_heads, qs, ks, causal, monkeypat
         inputs = tuple(t.detach().requires_grad_() for t in (a, b, c))
         result = core.forward_packed_with_lse(*inputs, q_lengths=lq, kv_lengths=lk, causal=causal)
         assert f"pack_gqa={gqa}" in packed_kernel_id(result)
+        assert "length_floor=257" in packed_kernel_id(result)
         return (
             result.out.detach(),
             result.lse.detach().T,
@@ -168,8 +189,8 @@ def test_three_sequences_and_controls(heads, kv_heads, qs, ks, causal, monkeypat
     samples = list(zip(q.split(qs), k.split(ks), v.split(ks), dy.split(qs), strict=True))
     singles = [evaluate(a, b, c, g, (len(a),), (len(b),)) for a, b, c, g in samples]
     exact(tuple(torch.cat(parts) for parts in zip(*singles, strict=True)))
-    assert calls == [3] * 5 + [1] * 3
-    if causal:
+    assert calls == [len(qs)] * 5 + [1] * len(qs)
+    if causal or qs == _SHORT_MIX:
         return
     # Some implementations agree even on this control. The dispatch checks
     # above must still catch a wrong entry point or a missing explicit flag.
