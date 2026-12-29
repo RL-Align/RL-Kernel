@@ -66,6 +66,15 @@ def _check(core, samples):
     padded = [torch.cat([pad(x) for x in group]) for group in zip(*samples, strict=True)]
     dy = torch.randn_like(padded[0])
     mixed = run(padded, ns, dy)
+    # Rollout uses inference tensors and the same padded layout as training.
+    with torch.inference_mode():
+        q, k, v = (t.clone() for t in padded)
+        gen_k = -k
+        rollout, keys, values = und_causal_attention(core, q, k, v, und_lengths=ns, gen_k=gen_k)
+        _bits(rollout, mixed[0])
+        assert keys is gen_k and values is v
+        _bits(keys, -padded[1])
+        _bits(values, padded[2])
     for i, (inputs, n) in enumerate(zip(samples, ns, strict=True)):
         grad = dy[i : i + 1, :n].contiguous()
         alone = run(inputs, (n,), grad)
