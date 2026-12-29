@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Qwen4-35B-A3B model specification, operator qualification and vision transformer."""
+"""Qwen4-35B-A3B model specification, operator qualification, vision transformer and merger."""
 
 from rl_engine.models.qwen4.reuse_qualification import (
     COVERAGE,
@@ -22,6 +22,13 @@ from rl_engine.models.qwen4.spec import (
     VISION_PROFILE,
     Qwen4Spec,
     Qwen4VisionSpec,
+)
+from rl_engine.models.qwen4.vision_merger import (
+    Qwen4VisionPatchMerger,
+    Qwen4VisionTower,
+    Qwen4VisionTowerOutput,
+    merged_cu_seqlens,
+    merged_token_count,
 )
 from rl_engine.models.qwen4.vision_vit import (
     Qwen4VisionBlock,
@@ -54,6 +61,11 @@ __all__ = [
     "Qwen4VisionLinear",
     "Qwen4VisionViT",
     "Qwen4VisionVitOutput",
+    "Qwen4VisionPatchMerger",
+    "Qwen4VisionTower",
+    "Qwen4VisionTowerOutput",
+    "merged_cu_seqlens",
+    "merged_token_count",
     "head_dim_note",
     "make_synthetic_pixel_values",
 ]
