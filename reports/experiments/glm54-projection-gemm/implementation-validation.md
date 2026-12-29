@@ -6,7 +6,7 @@
 | Base | `origin/main` @ `8d2aaa3d` |
 | Design commit | `aa734b0d` (frozen design + round 1-3 design review records) |
 | Implementation commits | `bb2884cc` (initial), `8ce51e51` (code-review round 1 fixes), `01a3db69` (round 2 fixes; final frozen code head) |
-| Code review | 3 rounds, 0 blockers in round 3 (`通过`, frozen); records in [`reviews/code-round-01.md`](reviews/code-round-01.md), [`code-round-02.md`](reviews/code-round-02.md), [`code-round-03.md`](reviews/code-round-03.md); summary in [`../../docs/architecture/glm54-projection-gemm-implementation-review-log.md`](../../docs/architecture/glm54-projection-gemm-implementation-review-log.md) |
+| Code review | 3 rounds, 0 blockers in round 3 (`通过`, frozen); records in [`reviews/code-round-01.md`](reviews/code-round-01.md), [`code-round-02.md`](reviews/code-round-02.md), [`code-round-03.md`](reviews/code-round-03.md); summary in [`../../../docs/architecture/glm54-projection-gemm-implementation-review-log.md`](../../../docs/architecture/glm54-projection-gemm-implementation-review-log.md) |
 | Scope | Six GLM-5.4 projections: Q-A/Q-B/KV-A/KV-B/O/LM (real 154,880 / padded 155,648) qualification harness, same-path golds, positive/negative matrices, CLI and docs |
 | Record commit | Review records, this report, and the implementation review log are committed in the documentation commit following `01a3db69`; no code changed after round 3 passed |
 

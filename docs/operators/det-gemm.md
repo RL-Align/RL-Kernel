@@ -163,8 +163,11 @@ projection qualifies its forward output and input gradient `dX`.
   It emits structured JSON evidence (environment, accuracy/diagnostics,
   row-wise raw-bit invariance, tiling/split policy, LM real/padded special
   cases, fail-closed negative controls, path assertions, pending items) and
-  exits non-zero on any failure. Thresholds are resolved only through
-  `rl_engine/contracts/numerical.py` and `ws1.json` (no private thresholds).
+  exits non-zero on any enforced failure. Non-enforced C-CUBLASLT rows
+  (`enforced=false`, with a `limitation` note) may record `passed=false`
+  without failing the run and must be checked separately in the JSON.
+  Thresholds are resolved only through `rl_engine/contracts/numerical.py` and
+  `ws1.json` (no private thresholds).
 - CPU contract, reference, comparator, and harness tests:
 
   ```bash

@@ -146,24 +146,29 @@ untied, `bias=None`). Row 13 qualifies the LM path through
 | Entry point | Path ID | Gold |
 | --- | --- | --- |
 | `SM90LMHeadOp.forward` | `C-LMHEAD-BLOCK` | `NativeLMHeadOp.forward_fp32` |
-| `SM90LMHeadOp.backward` `dX` (`_C.det_gemm_fwd`) | `C-NAIVE-TREE` | `ElementSplitTreeReferenceOp` |
+| `SM90LMHeadOp` `dX` CLI adapter (direct `_C.det_gemm_fwd`, not the backward wrapper) | `C-NAIVE-TREE` | `ElementSplitTreeReferenceOp` |
 | `TritonLMHeadOp.forward` (BF16) | `T-TREE` | `ElementSplitTreeReferenceOp` |
 | `TritonLMHeadOp.forward_fp32` / prepared | `T-LMHEAD-FP32` | `NativeLMHeadOp.forward_fp32` (FP32 tolerance key) |
-| `TritonLMHeadOp.backward` `dX` | `T-LMHEAD-BWD-FP32` | FP32 VJP cast to BF16 |
+| `TritonLMHeadOp` `dX` CLI adapter (direct `_triton_gemm(..., output_dtype=float32)`, not the backward wrapper) | `T-LMHEAD-BWD-FP32` | FP32 VJP cast to BF16 |
 | `det_gemm_linear` LM training projection | `C-SM90-TREE` / `T-TREE` / `C-NAIVE-TREE` (large-K `dX`) | same-path tree gold |
 
 - Shared constants, inputs (real/padded same-source generators, zero padding
   rows/columns), path helpers, and gold selection live in
   `rl_engine/validation/operators/glm54_projection.py`; the harness is
-  `tools/validation/operators/check_glm54_projection_gemm.py`. See the
+  `tools/validation/operators/check_glm54_projection_gemm.py`. The CLI `dX`
+  rows call the underlying GEMM kernels directly rather than the operator
+  backward wrappers, whose autograd paths are covered only by the GPU smoke
+  tests (`test_glm54_lm_head_ops_real_and_padded_smoke` and
+  `test_glm54_triton_lm_head_real_and_padded_smoke`, M ∈ {1, 8}). See the
   [GLM-5.4 projection design](../architecture/glm54-projection-gemm-design.md)
   for the full matrix.
 - Qualification covers: forward/dX accuracy on both real and padded weights
   (real columns gated, padding columns isolated), forward real-column raw-bit
   equality between real and padded weights, padding-row perturbation isolation,
-  prepared vs unprepared FP32 raw-bit equality, output-column splits, and
+  prepared vs unprepared FP32 raw-bit equality, and output-column splits. The
   `SM90LMHeadOp` grid limit `M * V <= INT_MAX` (M ≤ 13865 for V=154880, M ≤
-  13797 for padded V=155648).
+  13797 for padded V=155648) is recorded in the JSON report
+  (`lm_head_grid_limits`); boundary-M execution is not covered.
 - Run on 1× H20 SM90 (never as CPU evidence):
 
   ```bash
