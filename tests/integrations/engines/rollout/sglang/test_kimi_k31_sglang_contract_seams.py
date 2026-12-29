@@ -126,8 +126,7 @@ def test_model_requires_extension_symbols_per_seam():
     from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict import model
 
     for seam in SEAMS:
-        # the TP reductions are NCCL and PyTorch, without a kernel of their own
-        assert model.REQUIRED_SYMBOLS[seam] or seam == "tp_reduce"
+        assert model.REQUIRED_SYMBOLS[seam]
     assert "canonical" in model.EXTENSION_BACKENDS
 
 

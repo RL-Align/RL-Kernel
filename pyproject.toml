@@ -39,6 +39,8 @@ vllm = ["vllm>=0.6.0"]
 dsv4 = [
     "deep_gemm @ git+https://github.com/vllm-project/DeepGEMM.git@e21c821f39a2056d68067a466c64ddc942200106",
 ]
+# Kimi-K3.1 ARITH v5: the BF16 GEMM. Pinned, since the version is part of the contract's bits.
+k31-v5 = ["quack-kernels==0.6.5"]
 drift-viewer = ["Pillow>=10", "PySide6>=6.6"]
 dev = ["pytest", "black", "isort", "ruff", "mypy", "pre-commit"]
 

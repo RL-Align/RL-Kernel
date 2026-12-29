@@ -8,6 +8,9 @@ attention, output gate), the latent-MoE block (router weights, MXFP4 experts, sl
 LM-head GEMM. Both bindings call the functions below, so a trainer row and a rollout row run the
 same arithmetic by construction; nothing here depends on the framework.
 
+ARITH ``v5`` is ``v4`` with one operator changed, the BF16 GEMM (:func:`gemm_impl`): quack instead
+of det_gemm, see :func:`quack_linear`.
+
 The operators are the ones the item 29 full-checkpoint chain (#1040, ``PortableStrictOps``) runs
 bitwise on Blackwell, copied here unchanged so that this module does not import validation code:
 
@@ -55,7 +58,7 @@ K_TREE_LEAF = 32
 DET_GEMM_TMA_MAX_K = K_TREE_LEAF * (1 << 10)
 #: output columns per tile of the same kernel (its scalar fallback has other bits)
 DET_GEMM_COL_TILE = 64
-#: finest TP the canonical K chunking supports
+#: finest TP the canonical K chunking supports (MLP rows under quack: :func:`mlp_row_slices`)
 CANONICAL_TP = 8
 FP8_MAX = 448.0
 #: K3.1 SiTU-GLU constants (``activation_situ_beta`` / ``activation_situ_linear_beta``)
@@ -113,6 +116,17 @@ def tree_sum(x: Tensor, dim: int) -> Tensor:
 
 
 def fixed_tree(parts: Sequence[Tensor]) -> Tensor:
+    """:func:`fixed_tree_reference`, in one CUDA kernel for 2 to 32 BF16 parts on a GPU."""
+    if len(parts) in (2, 4, 8, 16, 32) and all(
+        p.is_cuda and p.dtype == torch.bfloat16 for p in parts
+    ):
+        from rl_engine.backends.extension import _C
+
+        return _C.k31_fixed_tree(list(parts))
+    return fixed_tree_reference(parts)
+
+
+def fixed_tree_reference(parts: Sequence[Tensor]) -> Tensor:
     """Rank-ordered balanced tree, FP32 add + output-dtype rounding at each node (item 31)."""
     level = list(parts)
     if len(level) & (len(level) - 1):
@@ -126,6 +140,43 @@ def fixed_tree(parts: Sequence[Tensor]) -> Tensor:
 
 
 # --------------------------------------------------------------------------- GEMM
+
+
+@functools.lru_cache(maxsize=None)
+def gemm_impl() -> str:
+    """``det`` (ARITH ``v4``) or ``quack`` (``v5``): the GEMM behind every function below."""
+    from rl_engine.integrations.common import kimi_k31_strict_env as env
+
+    return env.gemm_impl()
+
+
+@functools.lru_cache(maxsize=None)
+def mlp_row_slices() -> int:
+    """Canonical K slices of an MLP ``down_proj`` (dense MLP, shared experts) under quack: the only
+    row-parallel GEMMs SGLang shards over its whole TP group, which may be larger than 8."""
+    from rl_engine.integrations.common import kimi_k31_strict_env as env
+
+    return env.mlp_row_slices()
+
+
+def k_slices(world: int, total: int = CANONICAL_TP) -> int:
+    """Canonical K slices, of ``total``, one rank holds of a GEMM whose K is sharded over ``world``
+    ranks (1: this rank has the whole K)."""
+    if world < 1 or total % world:
+        raise ValueError(
+            f"TP {world} does not divide the canonical {total} K slices"
+            " (for an MLP down_proj, see RL_KERNEL_KIMI_K31_MLP_ROW_SLICES)"
+        )
+    return total // world
+
+
+def row_slices(world: int, mlp: bool = False) -> int:
+    """``slices`` of a row-parallel GEMM over ``world`` ranks for the functions below: its canonical
+    K slices under quack (:func:`quack_linear`), 1 under det_gemm, whose K shards are subtrees.
+    ``mlp``: the GEMM is an MLP ``down_proj`` or its adapter's ``A`` (:func:`mlp_row_slices`)."""
+    if gemm_impl() != "quack":
+        return 1
+    return k_slices(world, mlp_row_slices() if mlp else CANONICAL_TP)
 
 
 def canonical_k_chunks(k: int) -> int:
@@ -186,14 +237,136 @@ def det_tree_linear(x: Tensor, w: Tensor) -> Tensor:
     return y if w.shape[0] == n else y[:, :n].contiguous()
 
 
+#: K -> parts a quack GEMM of that K is cut into; any other K runs as one ascending accumulation.
+#: Fixed by the contract, never tuned per batch: the split changes the bits. K3.1's hidden size is
+#: the one K where a split pays off (few rows leave most of the GPU idle without it).
+QUACK_K_SPLIT = {7168: 4}
+#: quack takes only output widths that are a multiple of this
+QUACK_COL_MULTIPLE = 8
+
+
+def quack_split(k: int) -> int:
+    return QUACK_K_SPLIT.get(k, 1)
+
+
+def _quack_gemm(x: Tensor, w: Tensor, split: int, cu_seqlens_m: Optional[Tensor] = None) -> Tensor:
+    """One quack call, BF16 out. ``tuned=False`` and an explicit ``split_k``: nothing is measured or
+    chosen at run time. The parts of a split are kept in FP32 and added in ascending order by a
+    second kernel (``SEPARATE``), so the result does not depend on their arrival."""
+    from quack.gemm_interface import SplitKMode, gemm
+
+    if cu_seqlens_m is not None:
+        return gemm(
+            x, w.mT, out_dtype=torch.bfloat16, cu_seqlens_m=cu_seqlens_m, tuned=False, split_k=1
+        )
+    return gemm(
+        x,
+        w.mT,
+        out_dtype=torch.bfloat16,
+        tuned=False,
+        split_k=split,
+        split_k_mode=SplitKMode.SEPARATE,
+    )
+
+
+def _dense_rows(t: Tensor) -> Tensor:
+    """``t`` itself if quack can read it in place (dense rows, every other stride a positive
+    multiple of 16 elements), else a contiguous copy."""
+    if t.stride(-1) == 1 and all(s > 0 and s % 16 == 0 for s in t.stride()[:-1]):
+        return t
+    return t.contiguous()
+
+
+def _quack_operands(x: Tensor, w: Tensor, slices: int) -> tuple[Tensor, Tensor, int]:
+    """Operands with dense rows and the output width quack takes, and the K of one slice."""
+    if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16:
+        raise TypeError(f"the quack GEMM takes BF16, got {x.dtype} x {w.dtype}")
+    k = x.shape[-1]
+    if w.shape[-1] != k:
+        raise ValueError(f"K differs: x {tuple(x.shape)}, w {tuple(w.shape)}")
+    if slices < 1 or k % slices:
+        raise ValueError(f"K={k} has no {slices} equal slices")
+    pad_n = -w.shape[-2] % QUACK_COL_MULTIPLE
+    if pad_n:
+        w = torch.nn.functional.pad(w, (0, 0, 0, pad_n))
+    return _dense_rows(x), _dense_rows(w), k // slices
+
+
+def quack_linear(x: Tensor, w: Tensor, slices: int = 1) -> Tensor:
+    """``x [M, K] @ w [N, K]^T`` (BF16 in, BF16 out) through quack.
+
+    Each element depends only on its row of ``x``, its row of ``w`` and K: not on which rows or
+    columns share the call. Unlike the det_gemm K-tree, a K shard is *not* a subtree of the full
+    GEMM, so TP independence is part of the call: a row-parallel GEMM is defined as
+    :data:`CANONICAL_TP` equal K slices (an MLP ``down_proj``: :func:`mlp_row_slices`), each
+    rounded to BF16, added with :func:`fixed_tree`. A rank holding ``slices`` of them returns their
+    subtree and the TP reduction continues it, so every TP size that divides the slices gives the
+    same bits, and a TP equal to them is one plain call per rank. ``slices=1`` is a
+    GEMM with the whole K on the rank (replicated or column-parallel), or one slice."""
+    n = w.shape[0]
+    if x.shape[0] == 0:
+        return x.new_empty((0, n))
+    x, w, width = _quack_operands(x, w, slices)
+    parts = [
+        _quack_gemm(
+            x[:, i * width : (i + 1) * width],
+            w[:, i * width : (i + 1) * width],
+            quack_split(width),
+        )
+        for i in range(slices)
+    ]
+    y = fixed_tree(parts)
+    return y if y.shape[1] == n else y[:, :n].contiguous()
+
+
+def _group_offsets(row_group: Tensor, groups: int) -> Tensor:
+    """First row of every group (and the end) of an ascending ``row_group``. No host sync."""
+    count = torch.zeros(groups + 1, dtype=torch.int32, device=row_group.device)
+    one = torch.ones((), dtype=torch.int32, device=row_group.device).expand(row_group.shape[0])
+    count.scatter_add_(0, row_group.long() + 1, one)
+    return count.cumsum(0).to(torch.int32)
+
+
+def _quack_grouped(x: Tensor, w: Tensor, row_group: Tensor, slices: int) -> Tensor:
+    """:func:`det_grouped_linear` on quack: one call over ragged groups (empty ones allowed).
+    ``row_group`` is ascending. No host sync. The K slices go to quack as strided views, as in
+    :func:`quack_linear`: a copy per slice would move all of ``w`` once more, which cost more than
+    the GEMMs."""
+    n = w.shape[1]
+    if x.shape[0] == 0:
+        return x.new_empty((0, n))
+    x, w, width = _quack_operands(x, w, slices)
+    if quack_split(width) != 1:
+        raise ValueError(f"grouped quack GEMM: K={width} is split, which a grouped call cannot do")
+    cu = _group_offsets(row_group, w.shape[0])
+    parts = [
+        _quack_gemm(
+            x[:, i * width : (i + 1) * width],
+            w[:, :, i * width : (i + 1) * width],
+            1,
+            cu,
+        )
+        for i in range(slices)
+    ]
+    y = fixed_tree(parts)
+    return y if y.shape[1] == n else y[:, :n].contiguous()
+
+
+def _base_linear(x: Tensor, w: Tensor, slices: int) -> Tensor:
+    """The contract's GEMM. The det_gemm K-tree needs no ``slices``: its K shards are subtrees."""
+    if gemm_impl() == "quack":
+        return quack_linear(x, w, slices)
+    return det_tree_linear(x, w)
+
+
 class _StrictLinearFn(torch.autograd.Function):
-    """Forward: :func:`det_tree_linear`. Backward: plain autograd math (not strict)."""
+    """Forward: the contract's GEMM. Backward: plain autograd math (not strict)."""
 
     @staticmethod
-    def forward(ctx, x: Tensor, w: Tensor) -> Tensor:
+    def forward(ctx, x: Tensor, w: Tensor, slices: int) -> Tensor:
         ctx.save_for_backward(x, w)
         shape = x.shape
-        y = det_tree_linear(x.reshape(-1, shape[-1]), w)
+        y = _base_linear(x.reshape(-1, shape[-1]), w, slices)
         return y.reshape(*shape[:-1], w.shape[0])
 
     @staticmethod
@@ -205,7 +378,7 @@ class _StrictLinearFn(torch.autograd.Function):
             dx = (dy2 @ w).reshape(x.shape).to(x.dtype)
         if ctx.needs_input_grad[1]:
             dw = (dy2.t() @ x.reshape(-1, x.shape[-1]).to(w.dtype)).to(w.dtype)
-        return dx, dw
+        return dx, dw, None
 
 
 @functools.lru_cache(maxsize=None)
@@ -213,7 +386,7 @@ def group_row_tile() -> int:
     """Rows each group of :func:`det_grouped_linear` is padded to. The SM90 kernel needs whole
     128-row tiles; every other kernel takes any row count, and padding would only be computed
     and thrown away. Rows never mix, so the padding changes no bit."""
-    if not torch.cuda.is_available():
+    if gemm_impl() == "quack" or not torch.cuda.is_available():
         return 1
     from rl_engine.backends.extension import _C
 
@@ -223,9 +396,15 @@ def group_row_tile() -> int:
 @functools.lru_cache(maxsize=None)
 def gemm_kernel() -> str:
     """The kernel behind this process's det-GEMMs (recorded in both readbacks): its bits are part
-    of the v4 contract, and an extension built without the tile kernel has other bits."""
+    of the v4 contract, and an extension built without the tile kernel has other bits. For quack
+    the package version is named: both sides must run the same one."""
     if not torch.cuda.is_available():
         return "cpu"
+    if gemm_impl() == "quack":
+        from importlib.metadata import version
+
+        split = ",".join(f"k{k}/{s}" for k, s in sorted(QUACK_K_SPLIT.items()))
+        return f"quack-{version('quack-kernels')}+split-{split}+column-pad{QUACK_COL_MULTIPLE}"
     if group_row_tile() > 1:
         return f"mma-tile-{group_row_tile()}x{DET_GEMM_COL_TILE}x{K_TREE_LEAF}+column-pad"
     return "scalar-ktree"
@@ -246,24 +425,48 @@ def require_tile_gemm() -> None:
         )
 
 
+@functools.lru_cache(maxsize=None)
+def require_gemm() -> None:
+    """Refuse a full-strict run whose GEMM cannot run as the contract fixes it (fail closed)."""
+    if gemm_impl() == "det":
+        require_tile_gemm()
+        return
+    if not torch.cuda.is_available():
+        return
+    if torch.cuda.get_device_capability()[0] < 9:
+        raise RuntimeError("strict Kimi-K3.1 v5: the quack GEMM is checked on H100 / B200 only")
+    try:
+        from quack.gemm_interface import SplitKMode, gemm  # noqa: F401
+
+        SplitKMode.SEPARATE  # noqa: B018 - older quack has no ordered split
+    except (ImportError, AttributeError) as exc:
+        raise RuntimeError(
+            f"strict Kimi-K3.1 v5 needs quack-kernels with SplitKMode.SEPARATE (0.6.5): {exc}"
+        ) from exc
+
+
 @traced("grouped_gemm")
-def det_grouped_linear(x: Tensor, w: Tensor, row_group: Tensor) -> Tensor:
+def det_grouped_linear(x: Tensor, w: Tensor, row_group: Tensor, slices: int = 1) -> Tensor:
     """Row ``r`` of ``x [R, K]`` times ``w[row_group[r]] [N, K]^T`` (BF16 in / out).
 
     ``R`` is a multiple of :func:`group_row_tile` and every tile of that many rows belongs to
     one group (callers pad each group). Each row has the bits of :func:`det_tree_linear` on its
     group's rows: the CUDA kernel is the det-GEMM with a per-group B offset, and its kernel
-    choice mirrors the plain call. Off the GPU it is that per-group loop."""
+    choice mirrors the plain call. Off the GPU it is that per-group loop. Under ``v5`` both are
+    quack, and ``slices`` is :func:`quack_linear`'s."""
     if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16:
         raise TypeError(f"det_grouped_linear takes BF16, got {x.dtype} x {w.dtype}")
-    if x.shape[1] % K_TREE_LEAF or canonical_k_chunks(x.shape[1]) != 1:
+    quack = gemm_impl() == "quack"
+    if quack and x.is_cuda:
+        return _quack_grouped(x, w, row_group, slices)
+    if not quack and (x.shape[1] % K_TREE_LEAF or canonical_k_chunks(x.shape[1]) != 1):
         raise ValueError(f"det_grouped_linear: K={x.shape[1]} needs the single-chunk K-tree")
     if not x.is_cuda:
         out = x.new_empty((x.shape[0], w.shape[1]))
         groups, runs = torch.unique_consecutive(row_group, return_counts=True)
         r0 = 0
         for g, n in zip(groups.tolist(), runs.tolist()):
-            out[r0 : r0 + n] = det_tree_linear(x[r0 : r0 + n], w[g])
+            out[r0 : r0 + n] = _base_linear(x[r0 : r0 + n], w[g], slices)
             r0 += n
         return out
     from rl_engine.backends.extension import _C
@@ -276,19 +479,117 @@ def det_grouped_linear(x: Tensor, w: Tensor, row_group: Tensor) -> Tensor:
     return y if w.shape[1] == n else y[:, :n].contiguous()
 
 
+def _grouped_input_grad(dy: Tensor, w: Tensor, row_group: Tensor) -> Tensor:
+    """``dy[r] @ w[row_group[r]]``: the input gradient of a grouped GEMM (plain math, not strict).
+    ``w [G, N, K]``, rows ascending by group."""
+    if dy.is_cuda and gemm_impl() == "quack" and dy.shape[0]:
+        k = w.shape[-1]
+        rhs = torch.nn.functional.pad(w, (0, -k % QUACK_COL_MULTIPLE)).contiguous()
+        cu = _group_offsets(row_group, w.shape[0])
+        return _quack_gemm(dy.contiguous(), rhs.mT, 1, cu)[:, :k]
+    out = dy.new_empty((dy.shape[0], w.shape[-1]))
+    groups, runs = torch.unique_consecutive(row_group, return_counts=True)
+    r0 = 0
+    for g, n in zip(groups.tolist(), runs.tolist()):
+        out[r0 : r0 + n] = dy[r0 : r0 + n] @ w[g]
+        r0 += n
+    return out
+
+
+def _grouped_weight_grad(dy: Tensor, x: Tensor, counts: Sequence[int]) -> Tensor:
+    """``[G, N, K]``: ``dy_g^T x_g`` over the ``counts[g]`` consecutive rows of each group (plain
+    math, not strict). Groups of similar size share one batched GEMM, padded with zero rows."""
+    out = dy.new_zeros((len(counts), dy.shape[1], x.shape[1]))
+    buckets: dict[int, list[int]] = {}
+    starts, r0 = [], 0
+    for g, n in enumerate(counts):
+        starts.append(r0)
+        r0 += n
+        if n:
+            buckets.setdefault((n - 1).bit_length(), []).append(g)
+    if r0 != dy.shape[0]:
+        raise ValueError(f"group sizes sum to {r0}, not to {dy.shape[0]} rows")
+    for members in buckets.values():
+        size = torch.tensor([counts[g] for g in members], device=dy.device)
+        first = torch.tensor([starts[g] for g in members], device=dy.device)
+        step = torch.arange(max(counts[g] for g in members), device=dy.device)
+        used = step[None, :] < size[:, None]
+        rows = torch.where(used, first[:, None] + step[None, :], 0)
+        dy_g = dy[rows].masked_fill_(~used[..., None], 0)
+        out[torch.tensor(members, device=dy.device)] = torch.bmm(dy_g.mT, x[rows])
+    return out
+
+
+class _GroupedLinearFn(torch.autograd.Function):
+    """Forward: :func:`det_grouped_linear`. Backward: plain autograd math (not strict)."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, w: Tensor, row_group: Tensor, counts, slices: int) -> Tensor:
+        ctx.save_for_backward(x, w, row_group)
+        ctx.counts = counts
+        return det_grouped_linear(x, w, row_group, slices)
+
+    @staticmethod
+    def backward(ctx, dy: Tensor):  # type: ignore[override]
+        x, w, row_group = ctx.saved_tensors
+        dy = dy.to(w.dtype)
+        dx = _grouped_input_grad(dy, w, row_group) if ctx.needs_input_grad[0] else None
+        dw = _grouped_weight_grad(dy, x, ctx.counts) if ctx.needs_input_grad[1] else None
+        return dx, dw, None, None, None
+
+
+class _FrozenGroupedLinearFn(torch.autograd.Function):
+    """:class:`_GroupedLinearFn` for frozen weights made by ``weights()``. They are made again in
+    the backward instead of being kept: a layer's BF16 experts are gigabytes."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, weights, row_group: Tensor, slices: int) -> Tensor:
+        ctx.save_for_backward(row_group)
+        ctx.weights = weights
+        return det_grouped_linear(x, weights(), row_group, slices)
+
+    @staticmethod
+    def backward(ctx, dy: Tensor):  # type: ignore[override]
+        (row_group,) = ctx.saved_tensors
+        w = ctx.weights()
+        return _grouped_input_grad(dy.to(w.dtype), w, row_group), None, None, None
+
+
+class _TakeRowsFn(torch.autograd.Function):
+    """``x[tok]``; the gradient sums the rows of a token in slot order, one slot at a time, in FP32.
+    A token repeats across slots but not within one, so no two GPU threads add to one row and the
+    gradient is reproducible."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, tok: Tensor, slot: Tensor, slots: int) -> Tensor:
+        ctx.save_for_backward(tok, slot)
+        ctx.tokens, ctx.slots = x.shape[0], slots
+        return x[tok]
+
+    @staticmethod
+    def backward(ctx, dy: Tensor):  # type: ignore[override]
+        tok, slot = ctx.saved_tensors
+        order = torch.sort(slot, stable=True).indices
+        dx = torch.zeros((ctx.tokens, dy.shape[1]), dtype=torch.float32, device=dy.device)
+        for rows in order.split(torch.bincount(slot, minlength=ctx.slots).tolist()):
+            dx.index_add_(0, tok[rows], dy[rows].float())
+        return dx.to(dy.dtype), None, None, None
+
+
 @traced("gemm")
-def strict_linear(x: Tensor, w: Tensor, bias: Optional[Tensor] = None) -> Tensor:
-    """``F.linear`` with a det-GEMM forward on any leading shape (BF16)."""
+def strict_linear(x: Tensor, w: Tensor, bias: Optional[Tensor] = None, slices: int = 1) -> Tensor:
+    """``F.linear`` with the contract's GEMM forward on any leading shape (BF16). A row-parallel
+    GEMM (its K sharded over TP) passes ``slices=row_slices(tp)``."""
     x_dtype = x.dtype
     if x.dtype != torch.bfloat16:
         x = x.to(torch.bfloat16)
     if w.dtype != torch.bfloat16:
         w = w.to(torch.bfloat16)
     if torch.is_grad_enabled() and (x.requires_grad or w.requires_grad):
-        y = _StrictLinearFn.apply(x, w)
+        y = _StrictLinearFn.apply(x, w, slices)
     else:
         shape = x.shape
-        y = det_tree_linear(x.reshape(-1, shape[-1]), w).reshape(*shape[:-1], w.shape[0])
+        y = _base_linear(x.reshape(-1, shape[-1]), w, slices).reshape(*shape[:-1], w.shape[0])
     if bias is not None:
         y = y + bias.to(y.dtype)
     return y if x_dtype == torch.bfloat16 else y.to(x_dtype)
@@ -306,6 +607,26 @@ def _gather_rank_ordered(t: Tensor, group: Any) -> Tensor:
 
 #: bound on the gathered bytes per call; rows are independent so chunking changes no bit
 TP_REDUCE_CHUNK_BYTES = 256 * 1024 * 1024
+#: From these sizes on :func:`tp_tree_all_reduce` exchanges blocks instead of gathering every rank.
+#: B200: 117 MB gathered over 32 ranks 0.88 -> 0.63 ms, 235 MB over 8 ranks 0.46 -> 0.20 ms;
+#: 29 MB over 8 ranks gained nothing.
+TP_EXCHANGE_MIN_BYTES = 64 * 1024 * 1024
+TP_EXCHANGE_MIN_WORLD = 8
+
+
+def _exchange_tree(flat: Tensor, group: Any, world: int) -> Tensor:
+    """The fixed tree over the ranks of 1-D ``flat``, ``numel`` divisible by ``world``: rank ``b``
+    receives everyone's block ``b``, adds it up in rank order, and the results are gathered.
+    Elementwise, so the bits are those of gathering everything, for ``2 / world`` of the traffic."""
+    # bytes: every backend can move them, whatever it knows about BF16
+    got = torch.empty_like(flat)
+    dist.all_to_all_single(got.view(torch.uint8), flat.view(torch.uint8), group=group)
+    mine = fixed_tree(got.view(world, -1).unbind(0)).contiguous()
+    out = torch.empty_like(flat)
+    dist.all_gather_into_tensor(  # type: ignore[attr-defined]
+        out.view(torch.uint8), mine.view(torch.uint8), group=group
+    )
+    return out
 
 
 @traced("tp_reduce")
@@ -315,9 +636,17 @@ def tp_tree_all_reduce(partial: Tensor, group: Any) -> Tensor:
         return partial
     world = dist.get_world_size(group)
     flat = partial.reshape(-1, partial.shape[-1]) if partial.dim() > 1 else partial.view(1, -1)
+    if (
+        world >= TP_EXCHANGE_MIN_WORLD
+        and flat.numel() % world == 0
+        and flat.numel() * flat.element_size() * world >= TP_EXCHANGE_MIN_BYTES
+    ):
+        return _exchange_tree(flat.contiguous().view(-1), group, world).view(partial.shape)
     rows = flat.shape[0]
     row_bytes = max(1, flat.shape[1] * flat.element_size() * world)
     step = max(1, TP_REDUCE_CHUNK_BYTES // row_bytes)
+    if 0 < rows <= step:
+        return fixed_tree(_gather_rank_ordered(flat, group).unbind(0)).view(partial.shape)
     out = torch.empty_like(flat)
     for i in range(0, max(rows, 1), step):
         j = min(rows, i + step)
@@ -325,6 +654,27 @@ def tp_tree_all_reduce(partial: Tensor, group: Any) -> Tensor:
             break
         parts = _gather_rank_ordered(flat[i:j], group)
         out[i:j] = fixed_tree(list(parts.unbind(0)))
+    return out.view(partial.shape)
+
+
+@traced("tp_reduce")
+def one_owner_all_reduce(partial: Tensor, group: Any) -> Tensor:
+    """:func:`tp_tree_all_reduce` for BF16 values that at most one rank holds and every other rank
+    has as zero (forward only): the same bits without gathering ``world`` copies.
+
+    With one non-zero part the fixed tree only copies it (``x + 0`` is exact) and turns ``-0`` into
+    ``+0``. Here the sign of zero is cleared first and the raw bits are summed as integers, so all
+    other ranks add 0 and no floating-point rule of the collective (rounding, subnormals) matters.
+    """
+    if group is None or dist.get_world_size(group) == 1:
+        return partial
+    if partial.dtype != torch.bfloat16 or partial.numel() % 2:
+        raise ValueError(
+            f"one_owner_all_reduce: an even number of BF16 values, got {partial.numel()} of "
+            f"{partial.dtype}"
+        )
+    out = partial.reshape(-1) + 0.0  # a new tensor; -0 + 0 = +0
+    dist.all_reduce(out.view(torch.int32), group=group)  # NCCL has no 16-bit integers
     return out.view(partial.shape)
 
 
@@ -439,8 +789,34 @@ def indexer_quantize_q(q: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:
     return (qf / scale).to(fp8).contiguous(), (w * scale[:, :, 0]).contiguous()
 
 
+def _scores_kernel(q8: Tensor) -> bool:
+    """The model's 32 x 128 FP8 queries on a GPU go to ``k31_indexer_scores``; it has the
+    reference's bits."""
+    fp8 = torch.float8_e4m3fn  # type: ignore[attr-defined]
+    return q8.is_cuda and q8.dtype == fp8 and tuple(q8.shape[1:]) == (32, 128)
+
+
 @traced("indexer_logits")
 def indexer_logits_tree(
+    q8: Tensor,
+    w_eff: Tensor,
+    k8: Tensor,
+    k_scale: Tensor,
+    ks: Tensor,
+    ke: Tensor,
+    row_chunk: int = 8,
+    key_chunk: int = 4096,
+) -> Tensor:
+    """:func:`indexer_logits_reference`, in one CUDA kernel for the model's shape on a GPU (the
+    chunks are the reference's loops only)."""
+    if _scores_kernel(q8):
+        from rl_engine.backends.extension import _C
+
+        return _C.k31_indexer_scores(q8, w_eff.float(), k8, k_scale.float(), ks, ke)
+    return indexer_logits_reference(q8, w_eff, k8, k_scale, ks, ke, row_chunk, key_chunk)
+
+
+def indexer_logits_reference(
     q8: Tensor,
     w_eff: Tensor,
     k8: Tensor,
@@ -493,6 +869,11 @@ def indexer_logits_rows(
     one row per request): ``k8 [T, S, D]`` / ``k_scale [T, S]``, row ``t`` over keys
     ``[0, ends[t])``, ``-inf`` elsewhere. Same products and same trees per ``(query, key)``, so
     each logit has the bits of the per-request call."""
+    if _scores_kernel(q8):
+        from rl_engine.backends.extension import _C
+
+        starts = torch.zeros_like(ends)
+        return _C.k31_indexer_scores(q8, w_eff.float(), k8, k_scale.float(), starts, ends)
     t, h, dim = q8.shape
     s = k8.shape[1]
     out = torch.full((t, s), float("-inf"), dtype=torch.float32, device=q8.device)
@@ -562,8 +943,40 @@ def _gather_chunk(k: Tensor, v: Tensor, ids: Tensor):
     return ids, valid, k[safe].float(), v[safe].float()
 
 
+def _join_key(k: Tensor, extra: Tensor) -> Tensor:
+    """``[S, H, D + De]``: every head's key dims followed by the shared ones."""
+    return torch.cat([k, extra.unsqueeze(1).expand(-1, k.shape[1], -1)], dim=-1)
+
+
+def _tree_kernel(q: Tensor, k: Tensor, v: Tensor) -> bool:
+    """BF16 CUDA operands go to ``k31_sparse_attn_tree_fwd``; it has the reference's bits."""
+    return q.is_cuda and all(x.dtype == torch.bfloat16 for x in (q, k, v))
+
+
 @traced("sparse_attention")
 def sparse_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    idx: Tensor,
+    *,
+    scale: float,
+    chunk: int = 8,
+    k_extra: Optional[Tensor] = None,
+) -> Tensor:
+    """:func:`sparse_attention_reference`, in one CUDA kernel for BF16 operands on a GPU
+    (``chunk`` is the reference's loop only). ``k_extra [S, De]``: the key's last ``De`` dims when
+    all heads share them; ``k`` then holds the others, and the kernel reads both in place."""
+    if _tree_kernel(q, k, v):
+        from rl_engine.backends.extension import _C
+
+        return _C.k31_sparse_attn_tree_fwd(q, k, v, idx.to(torch.int32), float(scale), k_extra)
+    if k_extra is not None:
+        k = _join_key(k, k_extra)
+    return sparse_attention_reference(q, k, v, idx, scale=scale, chunk=chunk)
+
+
+def sparse_attention_reference(
     q: Tensor, k: Tensor, v: Tensor, idx: Tensor, *, scale: float, chunk: int = 8
 ) -> Tensor:
     """``q [T, H, Dq]`` over the K/V tables ``[S, H, D*]`` at ``idx [T, K]`` (-1 padded valid
@@ -584,7 +997,7 @@ def sparse_attention_latent_rows(
     latent: Tensor,
     rows: Tensor,
     idx: Tensor,
-    expand: Callable[[Tensor], tuple[Tensor, Tensor]],
+    expand: Callable[[Tensor], tuple[Tensor, ...]],
     *,
     scale: float,
     max_valid: int,
@@ -594,6 +1007,7 @@ def sparse_attention_latent_rows(
     query ``t`` reads ``latent[rows[t], idx[t]]``. Only the selected latent rows go through
     ``expand`` (:func:`mla_expand_kv`, row-wise), so their K / V have the bits of the
     full-table expansion; slot order, trees and the power-of-two slot trim are the same.
+    ``expand`` may return the shared key dims apart (:func:`mla_expand_kv_parts`).
 
     ``max_valid`` bounds the valid ids of every row (the caller knows it on the host), so no
     length is read back from the device."""
@@ -605,14 +1019,22 @@ def sparse_attention_latent_rows(
         valid = ids >= 0
         c = ids.shape[0]
         lat = latent[rows[i : i + chunk, None], ids.clamp(min=0).long()]  # [c, width, D]
-        gk, gv = expand(lat.reshape(c * width, -1))
-        o = _chunk_attention(
-            q[i : i + chunk].float(),
-            gk.reshape(c, width, h, -1).float(),
-            gv.reshape(c, width, h, -1).float(),
-            valid,
-            scale,
-        )
+        gk, gv, *rest = expand(lat.reshape(c * width, -1))
+        extra = rest[0] if rest else None
+        if _tree_kernel(q, gk, gv):
+            # slot j of row b is row b * width + j of the expanded tables
+            own = torch.arange(c * width, device=ids.device, dtype=torch.int32).view(c, width)
+            at = torch.where(valid, own, -1)
+            o = sparse_attention(q[i : i + chunk], gk, gv, at, scale=scale, k_extra=extra)
+        else:
+            gk = gk if extra is None else _join_key(gk, extra)
+            o = _chunk_attention(
+                q[i : i + chunk].float(),
+                gk.reshape(c, width, h, -1).float(),
+                gv.reshape(c, width, h, -1).float(),
+                valid,
+                scale,
+            )
         if out is None:
             out = o.new_empty((t, h, o.shape[-1]))
         out[i : i + chunk] = o
@@ -621,7 +1043,62 @@ def sparse_attention_latent_rows(
     return out
 
 
+#: bound on one ``[H, rows, keys]`` FP32 block of :func:`sparse_attention_backward` (bytes)
+SPARSE_BWD_BLOCK_BYTES = 256 * 1024 * 1024
+
+
+def sparse_attention_backward(
+    q: Tensor, k: Tensor, v: Tensor, idx: Tensor, do: Tensor, scale: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    """FP32 gradients of :func:`sparse_attention` for ``q``, ``k``, ``v``: plain math, not strict.
+
+    The selected ids become a mask over the key table, so the softmax gradient is a few batched
+    matmuls over many rows at a time. Autograd through the strict trees needs a gathered table per
+    row and thousands of small kernels, which was about half of a trainer step. Matmuls also
+    accumulate into ``k`` and ``v`` without the atomics of a CUDA ``index_add_``.
+    """
+    t, h, _ = q.shape
+    s = k.shape[0]
+    # [H, rows or keys, D]
+    qh, kh, vh, g = (x.float().transpose(0, 1).contiguous() for x in (q, k, v, do))
+    dq, dk, dv = torch.zeros_like(qh), torch.zeros_like(kh), torch.zeros_like(vh)
+    valid = idx >= 0
+    # every row block only needs the keys between its smallest and largest id
+    first = torch.where(valid, idx, s).amin(1)
+    last = torch.where(valid, idx, -1).amax(1)
+    rows = max(1, SPARSE_BWD_BLOCK_BYTES // max(1, 4 * h * s))
+    starts = range(0, t, rows)
+    spans = [torch.stack((first[i : i + rows].amin(), last[i : i + rows].amax())) for i in starts]
+    bounds = torch.stack(spans).tolist() if spans else []
+    tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for i, (a, z) in zip(starts, bounds):
+            j, n = min(t, i + rows), int(z) - int(a) + 1
+            if n <= 0:
+                continue
+            a = int(a)
+            ok = valid[i:j]
+            mask = torch.zeros((j - i, n + 1), dtype=torch.bool, device=q.device)
+            mask.scatter_(1, torch.where(ok, idx[i:j] - a, n).long(), True)  # column n: padding
+            off = ~mask[:, :n]
+            kb, vb = kh[:, a : a + n], vh[:, a : a + n]
+            p = (qh[:, i:j] @ kb.mT).mul_(scale).masked_fill_(off, -math.inf).softmax(-1)
+            p = p.masked_fill_(off, 0.0)  # also a row without any id
+            o = p @ vb
+            ds = (g[:, i:j] @ vb.mT).sub_((g[:, i:j] * o).sum(-1, keepdim=True)).mul_(p)
+            ds = ds.mul_(scale)
+            dq[:, i:j] = ds @ kb
+            dk[:, a : a + n] += ds.mT @ qh[:, i:j]
+            dv[:, a : a + n] += p.mT @ g[:, i:j]
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+    return dq.transpose(0, 1), dk.transpose(0, 1), dv.transpose(0, 1)
+
+
 class _SparseAttnFn(torch.autograd.Function):
+    """Forward: the strict sparse attention. Backward: :func:`sparse_attention_backward`."""
+
     @staticmethod
     def forward(ctx, q, k, v, idx, scale, chunk):
         ctx.save_for_backward(q, k, v, idx)
@@ -630,25 +1107,9 @@ class _SparseAttnFn(torch.autograd.Function):
             return sparse_attention(q, k, v, idx, scale=scale, chunk=chunk)
 
     @staticmethod
-    def backward(ctx, do):
+    def backward(ctx, do):  # type: ignore[override]
         q, k, v, idx = ctx.saved_tensors
-        dq = torch.zeros(q.shape, dtype=torch.float32, device=q.device)
-        dk = torch.zeros(k.shape, dtype=torch.float32, device=q.device)
-        dv = torch.zeros(v.shape, dtype=torch.float32, device=q.device)
-        step = 8
-        for i in range(0, q.shape[0], step):
-            ids, valid, gk, gv = _gather_chunk(k, v, idx[i : i + step])
-            with torch.enable_grad():
-                qi = q[i : i + step].float().requires_grad_()
-                gk = gk.requires_grad_()
-                gv = gv.requires_grad_()
-                o = _chunk_attention(qi, gk, gv, valid, ctx.scale)
-                dqi, dgk, dgv = torch.autograd.grad(o, (qi, gk, gv), do[i : i + step].float())
-            dq[i : i + step] = dqi
-            sel = ids.clamp(min=0).long().reshape(-1)
-            m = valid.reshape(-1)
-            dk.index_add_(0, sel[m], dgk.reshape(-1, *dgk.shape[2:])[m])
-            dv.index_add_(0, sel[m], dgv.reshape(-1, *dgv.shape[2:])[m])
+        dq, dk, dv = sparse_attention_backward(q, k, v, idx, do, ctx.scale)
         return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype), None, None, None
 
 
@@ -730,11 +1191,20 @@ def mla_expand_kv(
 ) -> tuple[Tensor, Tensor]:
     """Non-absorbed per-head ``K [S, h, 192]`` (nope from ``kv_b``, extra broadcast) and
     ``V [S, h, 128]``; row-wise, so cached rows and recomputed rows are the same bits."""
+    k_nope, v, extra = mla_expand_kv_parts(latent, kv_b, d)
+    return _join_key(k_nope, extra), v.contiguous()
+
+
+@traced("mla_expand_kv_parts")
+def mla_expand_kv_parts(
+    latent: Tensor, kv_b: Callable[[Tensor], Tensor], d: MLADims
+) -> tuple[Tensor, Tensor, Tensor]:
+    """:func:`mla_expand_kv` without its copies: ``K_nope [S, h, 128]`` and ``V [S, h, 128]`` as
+    views of one GEMM output, and the key dims all heads share, ``[S, 64]``, as a view of
+    ``latent``."""
     s = latent.shape[0]
     kvb = kv_b(latent[:, : d.kv_lora].contiguous()).view(s, d.local_heads, d.qk_nope + d.v_head)
-    k_nope, v = kvb[..., : d.qk_nope], kvb[..., d.qk_nope :]
-    extra = latent[:, d.kv_lora :].unsqueeze(1).expand(-1, d.local_heads, -1)
-    return torch.cat([k_nope, extra], dim=-1).contiguous(), v.contiguous()
+    return kvb[..., : d.qk_nope], kvb[..., d.qk_nope :], latent[:, d.kv_lora :]
 
 
 @traced("indexer_payload")
@@ -816,24 +1286,30 @@ def dequant_mxfp4(packed: Tensor, scale: Tensor, cols: int) -> Tensor:
 
 
 @traced("dequant_mxfp4")
-def dequant_mxfp4_experts(packed: Tensor, scale: Tensor, experts: Tensor, cols: int) -> Tensor:
+def dequant_mxfp4_experts(
+    packed: Tensor, scale: Tensor, experts: Tensor, cols: int, out: Optional[Tensor] = None
+) -> Tensor:
     """``[G, rows, cols]`` BF16 of ``experts [G]`` out of ``packed [E, rows, cols / 2]``: each
-    expert's :func:`dequant_mxfp4`, stacked (elementwise, so stacking changes no bit)."""
+    expert's :func:`dequant_mxfp4`, stacked (elementwise, so stacking changes no bit). Written into
+    ``out`` if given."""
     if packed.is_cuda:
-        return _dequant_mxfp4_cuda(packed, scale, experts, cols)
+        return _dequant_mxfp4_cuda(packed, scale, experts, cols, out)
     g, rows = experts.shape[0], packed.shape[1]
     flat_p = packed[experts].reshape(g * rows, -1)
     flat_s = scale[experts].reshape(g * rows, -1)
-    return dequant_mxfp4_reference(flat_p, flat_s, cols).view(g, rows, cols)
+    dense = dequant_mxfp4_reference(flat_p, flat_s, cols).view(g, rows, cols)
+    return dense if out is None else out.copy_(dense)
 
 
-def _dequant_mxfp4_cuda(packed: Tensor, scale: Tensor, experts: Tensor, cols: int) -> Tensor:
+def _dequant_mxfp4_cuda(
+    packed: Tensor, scale: Tensor, experts: Tensor, cols: int, out: Optional[Tensor] = None
+) -> Tensor:
     from rl_engine.backends.extension import _C
 
     if packed.shape[-1] * 2 != cols:
         raise ValueError(f"MXFP4 rows of {packed.shape[-1]} bytes do not hold {cols} elements")
     return _C.k31_mxfp4_dequant_indexed(
-        packed.view(torch.uint8), scale.view(torch.uint8), experts.long()
+        packed.view(torch.uint8), scale.view(torch.uint8), experts.long(), out
     )
 
 
@@ -856,20 +1332,40 @@ def situ(gate_up: Tensor, beta: float, linear_beta: float) -> Tensor:
     return situ_glu(gate_up.contiguous(), beta=beta, linear_beta=linear_beta, impl="cuda")
 
 
-def lora_add(base: Tensor, delta: Tensor, scale: float) -> Tensor:
+def lora_add(base: Tensor, delta: Tensor, scale: float | Tensor) -> Tensor:
     """``base + scale * delta`` in FP32, one BF16 rounding: Miles' ``torch.add(out, delta,
-    alpha=scale)``, the order every strict LoRA seam uses on both sides."""
+    alpha=scale)``, the order every strict LoRA seam uses on both sides. A tensor ``scale`` (read
+    by a CUDA graph at replay) must be a power of two: the product is then exact, so the written
+    out form below has the bits of ``torch.add``. The caller checks it."""
+    if isinstance(scale, Tensor):
+        return (base.float() + delta.to(base.dtype).float() * scale).to(base.dtype)
     return torch.add(base, delta.to(base.dtype), alpha=float(scale))
 
 
-def lora_delta(x: Tensor, a: Tensor, b: Tensor) -> Tensor:
-    """Unscaled ``B (A x)``: two det-GEMMs, the down projection rounded to BF16 between them."""
-    return strict_linear(strict_linear(x, a), b)
+def lora_add_rows(
+    base: Tensor, deltas: Sequence[Tensor], scale: float | Tensor, mask: Tensor
+) -> None:
+    """:func:`lora_add` in place on the rows of ``base [R, C]`` where ``mask [R]`` is set; the
+    columns of ``deltas`` side by side are the delta's (forward only, one kernel on a GPU). As for
+    :func:`lora_add`, a tensor ``scale`` is a power of two."""
+    if base.is_cuda and isinstance(scale, Tensor):
+        from rl_engine.backends.extension import _C
+
+        _C.k31_lora_add_rows(base, [d.to(base.dtype) for d in deltas], scale.float(), mask)
+        return
+    delta = deltas[0] if len(deltas) == 1 else torch.cat(list(deltas), dim=-1)
+    base.copy_(torch.where(mask[:, None], lora_add(base, delta, scale), base))
+
+
+def lora_delta(x: Tensor, a: Tensor, b: Tensor, slices: int = 1) -> Tensor:
+    """Unscaled ``B (A x)``: two strict GEMMs, the down projection rounded to BF16 between them.
+    ``slices``: of ``A``'s K."""
+    return strict_linear(strict_linear(x, a, slices=slices), b)
 
 
 @traced("row_lora")
 def row_lora_partial(
-    x: Tensor, w: Tensor, a: Tensor, b: Tensor, scale: float, world: int
+    x: Tensor, w: Tensor, a: Tensor, b: Tensor, scale: float | Tensor, world: int
 ) -> Tensor:
     """This rank's partial of a row-parallel host whose adapter joins *before* the TP reduce
     (Miles ``LoRAUnreducedRowLinear``: KDA ``o_proj``), with bits that do not depend on ``world``.
@@ -881,9 +1377,7 @@ def row_lora_partial(
     rank: the per-rank order itself. ``x [..., K_r]``, ``w [N, K_r]``, ``a [r, K_r]``, ``b [N, r]``.
     """
     k = x.shape[-1]
-    if world < 1 or CANONICAL_TP % world:
-        raise ValueError(f"row LoRA: TP {world} does not divide the canonical {CANONICAL_TP}")
-    slices = CANONICAL_TP // world
+    slices = k_slices(world)
     if w.shape[1] != k or a.shape[1] != k or k % (slices * K_TREE_LEAF):
         raise ValueError(
             f"row LoRA: K {k} (w {tuple(w.shape)}, a {tuple(a.shape)}) has no {slices} "
@@ -948,11 +1442,13 @@ def expert_mlp(
     linear_beta: float,
     lora: ExpertLoRA | None = None,
 ) -> Tensor:
-    """One expert over its full intermediate (the trainer, EP): ``w2 act (+ s b2 a2 act)``."""
+    """One expert over its full intermediate (the trainer, EP): ``w2 act (+ s b2 a2 act)``. The
+    rollout may shard the intermediate over TP, so both GEMMs on it are row-parallel ones."""
     act = expert_act(x, w1, w3, beta, linear_beta, lora)
-    out = strict_linear(act, w2)
+    whole = row_slices(1)
+    out = strict_linear(act, w2, slices=whole)
     if lora is not None and lora.a2 is not None:
-        out = lora_add(out, lora_delta(act, lora.a2, lora.b2), lora.scale)
+        out = lora_add(out, lora_delta(act, lora.a2, lora.b2, slices=whole), lora.scale)
     return out
 
 
@@ -964,21 +1460,92 @@ def expert_mlp_partial(
     beta: float,
     linear_beta: float,
     lora: ExpertLoRA | None = None,
+    slices: int = 1,
 ) -> tuple[Tensor, Tensor | None]:
     """One expert on this rank's intermediate shard (the rollout, TP-MoE): the K-slice partials
-    of ``w2 act`` and of the down adapter's ``a2 act``. The fixed TP tree completes both (the
-    shards are subtrees of the full-K det-GEMM); the caller then applies ``b2`` and adds it with
-    :func:`lora_add`, as :func:`expert_mlp` does."""
+    of ``w2 act`` and of the down adapter's ``a2 act``, this shard being ``slices`` canonical K
+    slices. The fixed TP tree completes both (the shards are subtrees of the full-K GEMM); the
+    caller then applies ``b2`` and adds it with :func:`lora_add`, as :func:`expert_mlp` does."""
     act = expert_act(x, w1, w3, beta, linear_beta, lora)
     inner = None
     if lora is not None and lora.a2 is not None:
-        inner = strict_linear(act, lora.a2)
-    return strict_linear(act, w2), inner
+        inner = strict_linear(act, lora.a2, slices=slices)
+    return strict_linear(act, w2, slices=slices), inner
 
 
 @traced("combine_slots")
-def combine_slots(out: Tensor, w: Tensor) -> Tensor:
-    """``sum_s w[:, s] * out[:, s]`` in router slot order, FP32, one rounding (#1040 combine)."""
+@traced("expert_groups")
+def expert_groups(ids: Tensor, lo: int, hi: int) -> tuple[Tensor, Tensor, Tensor, list[int]]:
+    """:func:`expert_plan` as tensors on the device of ``ids``: ``(experts - lo, token rows, slots,
+    rows per expert)`` of the routed experts ``lo <= e < hi``, in the same order."""
+    t, k = ids.shape
+    e = ids.reshape(-1).long() - lo
+    pair = ((e >= 0) & (e < hi - lo)).nonzero().squeeze(1)  # ascending (token, slot)
+    e = e[pair]
+    pair = pair[torch.sort(e, stable=True).indices]
+    counts = torch.bincount(e, minlength=hi - lo)
+    active = counts.nonzero().squeeze(1)
+    tok = torch.div(pair, k, rounding_mode="floor")
+    return active, tok, pair - tok * k, counts[active].tolist()
+
+
+def expert_mlp_grouped(
+    x: Tensor,
+    row_group: Tensor,
+    counts: Sequence[int],
+    w13: Callable[[], Tensor],
+    w2: Callable[[], Tensor],
+    beta: float,
+    linear_beta: float,
+    lora: ExpertLoRA | None = None,
+) -> Tensor:
+    """:func:`expert_mlp` over the rows of several experts at once, with its bits per row.
+
+    ``row_group`` (ascending) names each row's expert among the ``counts`` groups, ``w13 [G, 2 I,
+    in]`` and ``w2 [G, out, I]`` make the frozen BF16 weights, and ``lora`` holds stacked ``b1 / b3
+    [G, I, r]`` and ``a2 [G, r, I]``. A grouped GEMM row has the bits of the per-expert GEMM and the
+    shared ``a13`` / ``b2`` are row-wise GEMMs, so grouping changes no output bit."""
+    whole = row_slices(1)
+
+    def grouped(rows: Tensor, w: Tensor, slices: int = 1) -> Tensor:
+        return _GroupedLinearFn.apply(rows, w.to(torch.bfloat16), row_group, counts, slices)
+
+    gu = _FrozenGroupedLinearFn.apply(x, w13, row_group, 1)
+    if lora is not None and lora.a13 is not None:
+        r = lora.a13.shape[0] // 2
+        joint = strict_linear(x, lora.a13)
+        d = torch.cat(
+            [grouped(joint[:, :r].contiguous(), lora.b1),
+             grouped(joint[:, r:].contiguous(), lora.b3)],
+            dim=-1,
+        )  # fmt: skip
+        gu = lora_add(gu, d, lora.scale)
+    act = situ(gu, beta, linear_beta)
+    out = _FrozenGroupedLinearFn.apply(act, w2, row_group, whole)
+    if lora is not None and lora.a2 is not None:
+        delta = strict_linear(grouped(act, lora.a2, whole), lora.b2)
+        out = lora_add(out, delta, lora.scale)
+    return out
+
+
+def combine_slots(
+    out: Tensor, w: Tensor, lora: tuple[Tensor, Tensor, Tensor] | None = None
+) -> Tensor:
+    """``sum_s w[:, s] * out[:, s]`` in router slot order, FP32, one rounding (#1040 combine).
+
+    ``lora``: ``(delta, scale, mask [T])``; the rows in ``mask`` first take :func:`lora_add` of
+    their ``delta [T, k, C]`` (``scale`` is a 0-d tensor holding a power of two). One kernel on a
+    GPU unless a gradient is needed."""
+    grad = torch.is_grad_enabled() and (out.requires_grad or w.requires_grad)
+    if out.is_cuda and out.dtype == torch.bfloat16 and not grad:
+        from rl_engine.backends.extension import _C
+
+        if lora is None:
+            return _C.k31_combine_slots(out, w.float())
+        return _C.k31_combine_slots(out, w.float(), lora[0], lora[1].float(), lora[2])
+    if lora is not None:
+        delta, scale, mask = lora
+        out = torch.where(mask[:, None, None], lora_add(out, delta, scale), out)
     acc = out[:, 0].float() * w[:, 0:1].float()
     for s in range(1, out.shape[1]):
         acc = acc + out[:, s].float() * w[:, s : s + 1].float()
@@ -1060,6 +1627,11 @@ def expert_plan(ids: Tensor, lo: int, hi: int) -> list[tuple[int, Tensor, Tensor
 
 
 __all__ = [
+    "one_owner_all_reduce",
+    "quack_linear",
+    "require_gemm",
+    "row_slices",
+    "mlp_row_slices",
     "require_tile_gemm",
     "GEMM_PROFILE",
     "INDEXER_PROFILE",
@@ -1077,13 +1649,18 @@ __all__ = [
     "expert_mlp",
     "expert_plan",
     "fixed_tree",
+    "fixed_tree_reference",
+    "gemm_impl",
     "gemm_kernel",
     "group_row_tile",
     "pad_columns",
     "indexer_logits_rows",
+    "indexer_logits_reference",
     "indexer_logits_tree",
     "indexer_payload",
+    "k_slices",
     "mla_expand_kv",
+    "mla_expand_kv_parts",
     "mla_gated_output",
     "mla_latent",
     "mla_queries",
@@ -1092,7 +1669,9 @@ __all__ = [
     "situ",
     "sparse_attention",
     "sparse_attention_autograd",
+    "sparse_attention_backward",
     "sparse_attention_latent_rows",
+    "sparse_attention_reference",
     "strict_linear",
     "tp_all_reduce",
     "tp_reduce_scatter",

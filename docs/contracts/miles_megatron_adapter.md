@@ -99,6 +99,7 @@ SGLang rollout binding:
 | `RL_KERNEL_KIMI_K31_STRICT` | `0` / `1` | Master switch, read by trainer and rollout |
 | `RL_KERNEL_KIMI_K31_MODE` | `off` / `audit` / `strict` | Defaults from `STRICT`. A contradiction is an error |
 | `RL_KERNEL_KIMI_K31_ARITH` | `v3` (default) / `v2` / `v1` | One backend per operator group, plus `logp_num_vocab_tiles=64` and `kda_norm_dw_tile_rows` (v3: 256, v1/v2: 0 = left fold). `v1` leaves `kda_conv` / `kda_norm` native; `v2` is v3 with the left-fold norm dW |
+| `RL_KERNEL_KIMI_K31_MLP_ROW_SLICES` | `8` (default) / `16` / `32` | `ARITH=v5` only: canonical K slices of the dense-MLP and shared-expert `down_proj`. The rollout TP must divide it, so TP 32 needs `32`. Same value on both sides (it changes the bits); recorded in the `gemm` profile |
 | `RL_KERNEL_KIMI_K31_<OP>_BACKEND` | see `ALLOWED_BACKENDS` | Diagnostic override (`native` unbinds). Never a gate run |
 | `RL_KERNEL_KIMI_K31_READBACK_DIR` | path | Per-process provenance JSONL |
 | `RL_KERNEL_KIMI_K31_TRAIN_MODE` | `passthrough` / `strict` | Trainer diagnostic: `passthrough` hooks everything but stays native |

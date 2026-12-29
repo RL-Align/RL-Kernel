@@ -25,7 +25,8 @@ same shared math (:mod:`rl_engine.integrations.common.kimi_k31_strict_math`):
 ``moe``
     ``mlp.experts.forward`` of the latent-MoE layers: the raw MXFP4 bytes (kept before the
     Marlin repack), exact LUT dequant, det-GEMM experts on this rank's intermediate shard,
-    per-slot fixed-tree TP reduction, FP32 slot-order combine. Routed-expert LoRA runs inside
+    per-slot reduction (fixed tree over K slices; a plain sum under expert parallel, where one
+    rank holds the whole expert), FP32 slot-order combine. Routed-expert LoRA runs inside
     (gate/up delta before SiTU; the down adapter's ``A act`` tree-reduced with the base partial,
     then ``B`` and one add), from SGLang's shared-outer buffers with the pre-scale undone
     (exact for a power-of-two ``alpha / r``; refused otherwise). The kept bytes are
@@ -34,8 +35,9 @@ same shared math (:mod:`rl_engine.integrations.common.kimi_k31_strict_math`):
 ``lm_head``
     ``LogitsProcessor._compute_lm_head``: det-GEMM logits of this rank's vocab shard.
 
-Needs ``--disable-cuda-graph`` (the MLA and MoE seams are eager, data-dependent code) and
-``SGLANG_K3_AR_FUSION=0``.
+The seams are eager, data-dependent code; under ``v5`` plain decode also runs in CUDA graphs
+through the fixed-shape paths of :mod:`.decode_graph` (``v4`` needs ``--disable-cuda-graph``, and
+prefill graphs stay off). Both need ``SGLANG_K3_AR_FUSION=0``.
 """
 
 from __future__ import annotations
@@ -48,10 +50,15 @@ import torch
 
 from rl_engine.integrations.common import kimi_k31_strict_math as sm
 
+from . import decode_graph
+from .decode_graph import GRAPH
+
 logger = logging.getLogger(__name__)
 
 V4_SEAMS = ("gemm", "tp_reduce", "mla", "moe", "lm_head")
 _PATCHED = "_rlk_v4_native"
+#: on a partial whose sum every rank already has: ``(process group, the sum)``
+_REDUCED = "_rlk_reduced"
 
 _CTX: Any = None
 
@@ -84,6 +91,15 @@ def _bump(seam: str) -> None:
         ctx.ledger.bump(seam, ctx.path())
 
 
+def _refuse_foreign_capture(seam: str) -> None:
+    """Only the decode runner's capture (:class:`.decode_graph.DecodeGraph`) may record a seam."""
+    if not GRAPH.active and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            f"strict {seam}: only v5 decode runs in CUDA graphs; use --disable-cuda-graph, or "
+            "--disable-prefill-cuda-graph under v5"
+        )
+
+
 def _patch(owner: Any, name: str, make: Callable[[Callable[..., Any]], Callable[..., Any]]) -> None:
     native = getattr(owner, name)
     if hasattr(native, _PATCHED):
@@ -106,6 +122,15 @@ def _bf16_2d(x: torch.Tensor, w: Any) -> bool:
 # ------------------------------------------------------------------------------ gemm
 
 
+def _row_slices(layer: Any) -> int:
+    """Canonical K slices this rank holds of ``layer``'s GEMM (1 unless its K is sharded)."""
+    if sm.gemm_impl() != "quack" or not hasattr(layer, "input_is_parallel"):
+        return 1
+    group = _row_host_group(layer)
+    world = 1 if group is None else group.world_size
+    return sm.row_slices(world, mlp=getattr(layer, "_rlk_mlp_row", False))
+
+
 def _install_gemm() -> None:
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
@@ -115,7 +140,7 @@ def _install_gemm() -> None:
             w = getattr(layer, "weight", None)
             if _on("gemm") and _bf16_2d(x, w):
                 _bump("gemm")
-                return sm.strict_linear(x, w, bias)
+                return sm.strict_linear(x, w, bias, _row_slices(layer))
             return native(self, layer, x, bias)
 
         return apply
@@ -126,7 +151,7 @@ def _install_gemm() -> None:
             w = getattr(layer, "weight", None)
             if _on("gemm") and _bf16_2d(x, w):
                 _bump("gemm")
-                output.copy_(sm.strict_linear(x, w, bias).view_as(output))
+                output.copy_(sm.strict_linear(x, w, bias, _row_slices(layer)).view_as(output))
                 return output
             return native(self, layer, x, output, bias)
 
@@ -139,7 +164,7 @@ def _install_gemm() -> None:
             if _on("gemm") and _bf16_2d(x, w):
                 _bump("gemm")
                 # GEMM rounded to BF16, then one BF16 add (the trainer's two steps)
-                return sm.strict_linear(x, w, bias) + addend
+                return sm.strict_linear(x, w, bias, _row_slices(layer)) + addend
             return native(self, layer, x, addend, bias)
 
         return apply_with_addend
@@ -193,9 +218,13 @@ def _install_tp_reduce() -> int:
             @functools.wraps(native)
             def all_reduce(input_: torch.Tensor) -> torch.Tensor:
                 if _on("tp_reduce") and input_.is_cuda and input_.dtype == torch.bfloat16:
-                    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-                        raise RuntimeError("strict v4 tp_reduce runs eagerly: --disable-cuda-graph")
+                    _refuse_foreign_capture("tp_reduce")
                     _bump("tp_reduce")
+                    done = getattr(input_, _REDUCED, None)
+                    if done is not None and done[0] is coord.device_group:
+                        delattr(input_, _REDUCED)
+                        input_.copy_(done[1])
+                        return input_
                     out = sm.tp_tree_all_reduce(input_.contiguous(), coord.device_group)
                     # callers use the return value or rely on in-place: serve both
                     input_.copy_(out.view_as(input_))
@@ -231,6 +260,7 @@ ROW_PER_RANK = "per_rank"
 
 
 def mark_row_lora_modes(model: torch.nn.Module) -> int:
+    """Mark every row host with its adapter order, and the MLP ones for :func:`_row_slices`."""
     from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention, KimiK3MLAAttention, KimiK3MLP
 
     n = 0
@@ -244,7 +274,9 @@ def mark_row_lora_modes(model: torch.nn.Module) -> int:
         else:
             continue
         if target is not None:
-            getattr(target, "base_layer", target)._rlk_row_mode = mode
+            host = getattr(target, "base_layer", target)
+            host._rlk_row_mode = mode
+            host._rlk_mlp_row = isinstance(module, KimiK3MLP)
             n += 1
     return n
 
@@ -266,11 +298,37 @@ def _per_batch(bi: Any, key: tuple, build: Callable[[], Any]) -> Any:
 
 @sm.traced("lora_rows")
 def _dense_lora_rows(backend: Any, t: int, device: torch.device, r: int):
-    """``[(adapter slot, scale, token rows)]`` of the batch's active dense adapters."""
+    """``[(adapter slot, scale, token rows)]`` of the batch's active dense adapters. For a CUDA
+    graph the three are device tensors and the rows a mask (:func:`_take`, :func:`_put`)."""
     bi = backend.get_batch_info()
     if bi is None:
         return []
+    if GRAPH.active:
+        ad = decode_graph.dense_adapter(bi, t, r)
+        return [(ad.slot, ad.scale, ad.mask)]
     return _per_batch(bi, ("dense", t, r), lambda: _read_dense_lora_rows(bi, t, device, r))
+
+
+def _take(v: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """The rows an adapter runs on: indices select, a graph's mask keeps every row."""
+    return v if rows.dtype == torch.bool else v[rows]
+
+
+def _put(out: torch.Tensor, rows: torch.Tensor, new: torch.Tensor) -> None:
+    """Write :func:`_take`'s results back; rows outside a mask keep their value."""
+    if rows.dtype == torch.bool:
+        out.copy_(torch.where(rows.view(-1, *[1] * (out.dim() - 1)), new, out))
+    else:
+        out[rows] = new
+
+
+def _add_lora(out: torch.Tensor, base: torch.Tensor, rows: torch.Tensor, d: torch.Tensor,
+              scale: Any) -> None:  # fmt: skip
+    """``out[rows] = lora_add(base[rows], d, scale)``; ``out`` still equals ``base`` there."""
+    if rows.dtype == torch.bool:
+        sm.lora_add_rows(out, [d], scale, rows)
+    else:
+        out[rows] = sm.lora_add(base[rows], d, scale)
 
 
 def _read_dense_lora_rows(bi: Any, t: int, device: torch.device, r: int):
@@ -339,15 +397,20 @@ def strict_forward_with_base(backend: Any, layer: Any, x: torch.Tensor, base_fn:
         full = base if world == 1 else sm.tp_tree_all_reduce(base.contiguous(), coord.device_group)
         out = full.clone()
         for slot, scale, idx in rows:
-            down = sm.strict_linear(x[idx], lora_a[slot, :r])
+            a, b = decode_graph.pick(lora_a, slot), decode_graph.pick(lora_b, slot)
+            down = sm.strict_linear(_take(x, idx), a[:r], slices=_row_slices(host))
             if world > 1:
                 down = sm.tp_tree_all_reduce(down, coord.device_group)
-            d = sm.strict_linear(down, lora_b[slot, bounds[0] : bounds[1]])
-            out[idx] = sm.lora_add(full[idx], d, scale)
-        if reduce or world == 1 or coord.rank_in_group == 0:
+            d = sm.strict_linear(down, b[bounds[0] : bounds[1]])
+            _add_lora(out, full, idx, d, scale)
+        if reduce or world == 1:
             return out
-        # the caller still reduces this output: the other ranks contribute exact zeros
-        return torch.zeros_like(out)
+        # The caller still reduces this output: the other ranks contribute exact zeros. Every rank
+        # already has the sum, so it goes along and the patched all_reduce takes it. An op in
+        # between drops the attribute, and the reduction then runs.
+        part = out if coord.rank_in_group == 0 else torch.zeros_like(out)
+        setattr(part, _REDUCED, (coord.device_group, out.view_as(out)))
+        return part
     out = base.clone()
     if is_row and rows:
         coord = _row_host_group(host)
@@ -359,16 +422,19 @@ def strict_forward_with_base(backend: Any, layer: Any, x: torch.Tensor, base_fn:
             )
         LAYOUT["row_lora_tp"] = world  # TP size the per-slice KDA adapter ran at
         for slot, scale, idx in rows:
-            out[idx] = sm.row_lora_partial(
-                x[idx], w, lora_a[slot, :r], lora_b[slot, bounds[0] : bounds[1]], scale, world
+            a, b = decode_graph.pick(lora_a, slot), decode_graph.pick(lora_b, slot)
+            new = sm.row_lora_partial(
+                _take(x, idx), w, a[:r], b[bounds[0] : bounds[1]], scale, world
             )
+            _put(out, idx, new)
         rows = []
     for slot, scale, idx in rows:
-        xs = x[idx]
+        xs = _take(x, idx)
+        a, b = decode_graph.pick(lora_a, slot), decode_graph.pick(lora_b, slot)
         for i in range(len(bounds) - 1):
             lo, hi = bounds[i], bounds[i + 1]
-            d = sm.lora_delta(xs, lora_a[slot, i * r : (i + 1) * r], lora_b[slot, lo:hi])
-            out[idx, lo:hi] = sm.lora_add(base[idx, lo:hi], d, scale)
+            d = sm.lora_delta(xs, a[i * r : (i + 1) * r], b[lo:hi])
+            _add_lora(out[:, lo:hi], base[:, lo:hi], idx, d, scale)
     if reduce and is_row:
         coord = _row_host_group(host)
         if coord is not None:
@@ -486,6 +552,15 @@ def _keep_mxfp4(layer: Any, raw: tuple[torch.Tensor, ...]) -> None:
     }
     if any(r.data_ptr() in live for r in raw):
         raise RuntimeError("strict v4 moe: MXFP4 bytes repacked in place")
+    want = getattr(layer, "_rlk_mxfp4_want", None)
+    if want is not None:
+        # a decode graph points at the first bytes and their fingerprint: update both in place
+        for dst, src in zip(layer._rlk_mxfp4_raw, raw):
+            if dst.shape != src.shape:
+                raise RuntimeError("strict moe: reloaded MXFP4 experts changed shape under a graph")
+            dst.copy_(src)
+        raw = layer._rlk_mxfp4_raw
+        want.copy_(_byte_sums(raw))
     # tensors and a tuple of ints: plain attributes, not parameters / submodules
     object.__setattr__(layer, "_rlk_mxfp4_raw", raw)
     object.__setattr__(layer, "_rlk_mxfp4_fp", _fingerprint(raw))
@@ -538,6 +613,13 @@ def _raw_bytes(experts: Any) -> tuple[torch.Tensor, ...]:
     raw = getattr(holder, "_rlk_mxfp4_raw", None)
     if raw is None:
         raise RuntimeError("strict v4 moe: no raw MXFP4 bytes kept for this layer")
+    if GRAPH.active:
+        want = getattr(holder, "_rlk_mxfp4_want", None)
+        if want is None:  # in the warm-up forward: outside the graph's memory
+            want = torch.tensor(holder._rlk_mxfp4_fp, dtype=torch.int64, device=raw[0].device)
+            object.__setattr__(holder, "_rlk_mxfp4_want", want)
+        GRAPH.flag("mxfp4_bytes", (_byte_sums(raw) != want).any().long())
+        return raw
     if id(holder) in _PENDING_FP:  # a new forward, and no LM head closed the last one
         check_raw_bytes()
     _PENDING_FP[id(holder)] = (getattr(holder, "_rlk_mxfp4_fp", ()), _byte_sums(raw))
@@ -573,18 +655,24 @@ def _fingerprint(raw: tuple[torch.Tensor, ...]) -> tuple[int, ...]:
 
 @sm.traced("moe_lora_rows")
 def _moe_lora_rows(experts: Any, t: int, device: torch.device):
-    """``[(adapter slot, scale, token rows)]`` of this batch's active routed-expert adapters."""
+    """``[(adapter slot, scale, token rows)]`` of this batch's active routed-expert adapters
+    (for a CUDA graph as in :func:`_dense_lora_rows`)."""
     if (
         not getattr(experts, "set_lora", False)
         or getattr(experts, "gate_up_lora_a_weights", None) is None
     ):
+        GRAPH.note_moe_without_lora()
         return []
     from sglang.srt.runtime_context import LoRABatchLayout
 
     bi = experts.lora_backend.get_batch_info(LoRABatchLayout.TP_GLOBAL)
     if bi is None or bi.moe_lora_info is None:
+        GRAPH.note_moe_without_lora()
         return []
     r_max = experts.gate_up_lora_a_weights.shape[2] // 2
+    if GRAPH.active:
+        ad = decode_graph.moe_adapter(bi, t, r_max)
+        return [(ad.slot, ad.scale, ad.mask)]
     return _per_batch(bi, ("moe", t, r_max), lambda: _read_moe_lora_rows(bi, t, device, r_max))
 
 
@@ -642,6 +730,7 @@ def _experts_partials(
     raw: tuple[torch.Tensor, ...],
     experts: Any,
     adapters: list,
+    slices: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor | None, int]:
     """Every (token, slot) of this rank's experts in a few grouped det-GEMMs.
 
@@ -651,7 +740,8 @@ def _experts_partials(
     the per-expert det-GEMM
     (rows never mix; the kernel and its K-tree are the per-expert ones). Returns the K-slice
     partials ``out [t, k, latent]`` of ``w2 act`` and ``inner [t, k, r]`` of ``a2 act`` (per
-    (token, slot); zeros for other ranks' experts), and ``r``."""
+    (token, slot); zeros for other ranks' experts), and ``r``. ``slices``: canonical K slices in
+    this rank's shard of the intermediate (:func:`strict_math.row_slices`)."""
     w13, s13, w2, s2 = raw
     t, k = ids.shape
     latent = x.shape[1]
@@ -730,7 +820,9 @@ def _experts_partials(
             gu[a0:a1] = sm.lora_add(gu[a0:a1], d, scale)
             lo_g = hi_g
         act = sm.situ(gu, sm.SITU_BETA, sm.SITU_LINEAR_BETA)
-        yp[r0:r1] = sm.det_grouped_linear(act, sm.dequant_mxfp4_experts(w2, s2, e, inter), rg)
+        yp[r0:r1] = sm.det_grouped_linear(
+            act, sm.dequant_mxfp4_experts(w2, s2, e, inter), rg, slices
+        )
         if ip is not None:
             lo_g = c0
             while lo_g < c1 and g_adapter[lo_g] < len(adapters):
@@ -743,7 +835,9 @@ def _experts_partials(
                 a1 = start_list[hi_g - 1] + padded_list[hi_g - 1] - r0
                 if a2 is not None:
                     rga = rg[a0:a1] - (lo_g - c0)
-                    ip[r0 + a0 : r0 + a1] = sm.det_grouped_linear(act[a0:a1], _bf16(a2), rga)
+                    ip[r0 + a0 : r0 + a1] = sm.det_grouped_linear(
+                        act[a0:a1], _bf16(a2), rga, slices
+                    )
                 lo_g = hi_g
     out[pair] = yp[dest]
     if inner is not None and ip is not None:
@@ -776,6 +870,7 @@ def _moe_experts_forward(moe: Any, experts: Any, native: Callable[..., Any]):
     def forward(hidden_states: torch.Tensor, topk_output: Any, *args: Any, **kwargs: Any):
         if not _on("moe"):
             return native(hidden_states, topk_output, *args, **kwargs)
+        _refuse_foreign_capture("moe")
         raw = _raw_bytes(experts)
         x = hidden_states
         t = x.shape[0]
@@ -784,22 +879,44 @@ def _moe_experts_forward(moe: Any, experts: Any, native: Callable[..., Any]):
         k = ids.shape[1]
         # token -> (adapter slot, scale); tokens without an adapter run the base experts only
         adapters = _moe_lora_rows(experts, t, x.device)
-        out, inner, r_max = _experts_partials(x, ids, raw, experts, adapters)
         group = get_tp_group()
+        # expert parallel keeps each expert whole; otherwise its K is sharded over TP
+        ep = int(getattr(getattr(experts, "base_layer", experts), "moe_ep_size", 1))
+        slices = sm.row_slices(1 if ep > 1 else group.world_size)
+        if GRAPH.active:
+            ad = decode_graph.Adapter(*adapters[0]) if adapters else None
+            out, inner, r_max = decode_graph.experts_partials(x, ids, raw, experts, ad, slices)
+        else:
+            out, inner, r_max = _experts_partials(x, ids, raw, experts, adapters, slices)
         if group.world_size > 1:
-            # per-slot K-slice partials -> the full-K expert outputs (subtree-aligned)
-            out = sm.tp_tree_all_reduce(out, group.device_group)
+            if ep > 1:
+                # whole experts: a (token, slot) is non-zero on its expert's rank only. The tree
+                # would gather world x [T, 16, latent] here, 0.9 GB per layer at TP32 and T = 256
+                if ep != group.world_size:
+                    raise RuntimeError(
+                        f"strict moe: {ep} EP ranks in a TP group of {group.world_size}"
+                    )
+                reduce = sm.one_owner_all_reduce
+            else:
+                # per-slot K-slice partials -> the full-K expert outputs (subtree-aligned)
+                reduce = sm.tp_tree_all_reduce
+            out = reduce(out, group.device_group)
             if inner is not None:
-                inner = sm.tp_tree_all_reduce(inner, group.device_group)
+                inner = reduce(inner, group.device_group)
+        joined = None
         if inner is not None:
             if experts.down_lora_b_weights.shape[1] != 1:
                 raise RuntimeError("strict v4 moe: per-expert down LoRA B needs shared-outer LoRAs")
             # the down adapter's B on the completed a2 act, then one add (Miles' fc2 order)
             for slot, scale, rows in adapters:
-                b2 = experts.down_lora_b_weights[slot, 0] / scale
-                d = sm.strict_linear(inner[rows].reshape(-1, r_max), b2).view(len(rows), k, -1)
-                out[rows] = sm.lora_add(out[rows], d, scale)
-        comb = sm.combine_slots(out, w)
+                b2 = decode_graph.pick(experts.down_lora_b_weights, slot)[0] / scale
+                d = sm.strict_linear(_take(inner, rows).reshape(-1, r_max), b2)
+                d = d.view(-1, k, d.shape[-1])
+                if rows.dtype == torch.bool:  # a graph's one adapter: added while combining
+                    joined = (d, scale, rows)
+                else:
+                    out[rows] = sm.lora_add(out[rows], d, scale)
+        comb = sm.combine_slots(out, w, joined)
         _bump("moe")
         return comb
 
@@ -882,6 +999,11 @@ class _RequestCaches:
         have = 0 if entry is None else entry[0].shape[1]
         if entry is not None and have >= need:
             return entry
+        if GRAPH.width is not None and layer_id in self.layers:
+            raise RuntimeError(
+                f"strict mla: position {need - 1} does not fit the caches the decode graphs point "
+                f"at ({have} wide); raise {decode_graph.GRAPH_CTX}"
+            )
         width = max(need, have + have // 2)
         width = min(ctx, -(-width // self._ALIGN) * self._ALIGN)
         grown = (
@@ -1018,10 +1140,50 @@ def _mla_decode_rows(
         lat_c,
         rows,
         idx,
-        lambda lat: sm.mla_expand_kv(lat, lambda v: attn.kv_b_proj(v)[0], d),
+        lambda lat: sm.mla_expand_kv_parts(lat, lambda v: attn.kv_b_proj(v)[0], d),
         scale=d.scale,
         max_valid=min(need, d.topk),
     )
+
+
+def _mla_graph_rows(
+    attn: Any,
+    d: sm.MLADims,
+    fb: Any,
+    pos: torch.Tensor,
+    q4: torch.Tensor,
+    q8: torch.Tensor,
+    w_eff: torch.Tensor,
+    latent: torch.Tensor,
+    k8: torch.Tensor,
+    ksc: torch.Tensor,
+) -> torch.Tensor:
+    """The decode branch below for a CUDA graph: all ``T`` rows of the captured batch over the
+    caches' fixed width. Padding rows carry the reserved request slot 0 and position 0."""
+    t = q4.shape[0]
+    if not fb.forward_mode.is_decode() or fb.req_pool_indices.shape[0] != t:
+        raise RuntimeError(f"strict mla: a decode graph takes one token per request, got {t}")
+    pool = _req_to_token(fb)
+    width = decode_graph.graph_width(pool.shape[1])
+    if GRAPH.width not in (None, width):
+        raise RuntimeError(f"strict mla: graph width changed from {GRAPH.width} to {width}")
+    caches = _CACHES.get(
+        attn.layer_id, pool, width, latent.shape[1], k8.shape[1], k8.dtype, q4.device
+    )
+    GRAPH.width = width  # from here on the caches stay where they are
+    lat_c, k8_c, ksc_c = caches
+    rows = fb.req_pool_indices.long().clamp(min=0)
+    real = rows > 0
+    GRAPH.flag("position", ((pos >= width) & real).sum())
+    GRAPH.count("mla_rows", real.sum())
+    GRAPH.count("mla_padding_rows", (~real).sum())
+    p = pos.clamp(0, width - 1)
+    lat_c[rows, p] = latent
+    k8_c[rows, p] = k8
+    ksc_c[rows, p] = ksc
+    for _ in range(t):
+        _bump("dsa_topk")
+    return _mla_decode_rows(attn, d, q4, q8, w_eff, lat_c, k8_c, ksc_c, rows, p + 1, width)
 
 
 def _strict_mla_forward(attn: Any, native: Callable[..., Any]):
@@ -1029,8 +1191,7 @@ def _strict_mla_forward(attn: Any, native: Callable[..., Any]):
     def forward(positions, hidden_states, forward_batch, zero_allocator=None, **kwargs):
         if not _on("mla"):
             return native(positions, hidden_states, forward_batch, zero_allocator, **kwargs)
-        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("strict v4 mla runs eagerly: --disable-cuda-graph")
+        _refuse_foreign_capture("mla")
         nst = getattr(attn, "next_skip_topk", None)
         if nst:
             raise RuntimeError("strict v4 mla: next_skip_topk (top-k reuse) is not supported")
@@ -1064,8 +1225,13 @@ def _strict_mla_forward(attn: Any, native: Callable[..., Any]):
             q_an, x, ind.wq_b.weight, wk, ind.k_norm.weight, ind.k_norm.bias, wproj, d
         )
         fb = forward_batch
-        pool = _req_to_token(fb)
         pos = positions.long()
+        if GRAPH.active:
+            o = _mla_graph_rows(attn, d, fb, pos, q4, q8, w_eff, latent, k8, ksc)
+            out, _ = attn.o_proj(sm.mla_gated_output(o, attn.g_proj(x)[0], d))
+            _bump("mla")
+            return out
+        pool = _req_to_token(fb)
         need = _positions_needed(attn.layer_id, fb, positions)
         lat_c, k8_c, ksc_c = _CACHES.get(
             attn.layer_id,
@@ -1148,7 +1314,7 @@ def install_class_hooks(ctx: Any, seams: tuple[str, ...]) -> None:
     """Before weights load: class-level patches and the raw-MXFP4 keep."""
     activate(ctx)
     if {"gemm", "mla", "moe", "lm_head"} & set(seams):
-        sm.require_tile_gemm()
+        sm.require_gemm()
     if "gemm" in seams:
         _install_gemm()
         _install_dense_lora()
@@ -1158,6 +1324,9 @@ def install_class_hooks(ctx: Any, seams: tuple[str, ...]) -> None:
         _install_mxfp4_raw_keep()
     if "tp_reduce" in seams or "moe" in seams:
         _check_ar_fusion_off()
+    if set(V4_SEAMS) & set(seams):
+        # check_raw_bytes: close the last eager forward's device reads before recording
+        decode_graph.install(_patch, check_raw_bytes)
 
 
 def install_model_seams(model: torch.nn.Module, ctx: Any, seams: tuple[str, ...]) -> dict[str, int]:

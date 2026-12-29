@@ -333,6 +333,14 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/utils/k31_row_fingerprint.cu")
             # Kimi-K3.1 zero-atomic deterministic DSA sparse backward (RFC #924 item 18).
             cuda_sources.append("csrc/cuda/attention/k31_dsa_sparse_bwd.cu")
+            # Kimi-K3.1 strict sparse attention forward (k31-sparse-attn-tree-fp32-v1).
+            cuda_sources.append("csrc/cuda/attention/k31_sparse_attn_tree.cu")
+            # Kimi-K3.1 strict DSA indexer scores (k31-indexer-fp8-payload-tree-fp32-v1).
+            cuda_sources.append("csrc/cuda/attention/k31_indexer_scores.cu")
+            # Kimi-K3.1 BF16 rank-ordered balanced tree (TP reduce, canonical K slices).
+            cuda_sources.append("csrc/cuda/utils/k31_fixed_tree.cu")
+            # Kimi-K3.1 strict LoRA add and routed-expert slot combine, one launch each.
+            cuda_sources.append("csrc/cuda/lora/k31_lora_combine.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's

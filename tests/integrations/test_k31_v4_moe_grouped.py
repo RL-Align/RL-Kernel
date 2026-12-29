@@ -252,6 +252,11 @@ def test_dequant_kernel_equals_the_lookup_table():
         [sm.dequant_mxfp4_reference(packed[i], scale[i], cols) for i in idx.tolist()]
     )
     got = sm.dequant_mxfp4_experts(packed.cuda(), scale.contiguous().cuda(), idx.cuda(), cols)
+    into = torch.full_like(got, float("nan"))
+    again = sm.dequant_mxfp4_experts(
+        packed.cuda(), scale.contiguous().cuda(), idx.cuda(), cols, into
+    )
+    assert again.data_ptr() == into.data_ptr() and torch.equal(into, got)
     assert torch.equal(_bits(got.cpu()), _bits(want))
     joint = torch.cat([packed[2], scale[2]], dim=1).cuda()
     half = cols // 2

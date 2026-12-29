@@ -338,6 +338,33 @@ def det_gemm_grouped_rhs_transposed(
 ) -> torch.Tensor: ...
 def det_gemm_group_row_tile() -> int: ...
 def det_gemm_naive_rhs_transposed(a: torch.Tensor, bt: torch.Tensor) -> torch.Tensor: ...
+def k31_sparse_attn_tree_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    idx: torch.Tensor,
+    scale: float,
+    k_extra: torch.Tensor | None = None,
+) -> torch.Tensor: ...
+def k31_fixed_tree(parts: list[torch.Tensor]) -> torch.Tensor: ...
+def k31_lora_add_rows(
+    base: torch.Tensor, deltas: list[torch.Tensor], scale: torch.Tensor, mask: torch.Tensor
+) -> None: ...
+def k31_combine_slots(
+    slots: torch.Tensor,
+    w: torch.Tensor,
+    delta: torch.Tensor | None = None,
+    scale: torch.Tensor | None = None,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor: ...
+def k31_indexer_scores(
+    q8: torch.Tensor,
+    w: torch.Tensor,
+    k8: torch.Tensor,
+    k_scale: torch.Tensor,
+    starts: torch.Tensor,
+    ends: torch.Tensor,
+) -> torch.Tensor: ...
 def fused_shared_expert_fc1_swiglu(x: torch.Tensor, w_fc1: torch.Tensor) -> torch.Tensor: ...
 def sm90_moe_prepare_weight_ref(w_scales: torch.Tensor) -> list[torch.Tensor]: ...
 def sm90_moe_fc1_forward(

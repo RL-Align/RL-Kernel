@@ -65,6 +65,7 @@ BINDING_TARGETS = (
     "transformer_engine.pytorch.module.rmsnorm",
     "megatron.core.extensions.transformer_engine",
     "megatron.core.tensor_parallel.mappings",
+    "megatron.core.transformer.mlp",
     "megatron.core.transformer.moe.moe_layer",
     "megatron.core.transformer.linear_cross_entropy",
     "miles.backends.megatron_utils.lora.native.modules.linear",

@@ -44,6 +44,8 @@ from pathlib import Path
 RLK = Path(__file__).resolve().parents[1]
 BOOT = RLK / "rl_engine/integrations/orchestrators/miles/kimi_k31_megatron/bootstrap"
 PREFIX = "RL_KERNEL_KIMI_K31_"
+#: ARITH contracts with every seam strict (eager rollout)
+FULL_STRICT = ("v4", "v5")
 
 
 def synthetic_prompts(path: Path, n: int = 64) -> None:
@@ -89,10 +91,11 @@ def recipe_args(a: argparse.Namespace) -> str:
     if a.sglang_mem_fraction_static is not None:
         # argparse keeps the last value, so this overrides the launcher's own flag
         s += f"--sglang-mem-fraction-static {a.sglang_mem_fraction_static} "
-    if a.arm == "strict" and a.arith == "v4":
-        # the v4 MLA / MoE / TP-reduce seams are eager code; SGLang's K3 all-reduce
-        # fusion must stay off (the launcher's env sets SGLANG_K3_AR_FUSION=0)
-        s += "--sglang-disable-cuda-graph "
+    if a.arm == "strict" and a.arith in FULL_STRICT:
+        # the v4 / v5 MLA / MoE / TP-reduce seams are eager code, except v5 plain decode, which can
+        # run in CUDA graphs; SGLang's K3 all-reduce fusion must stay off (the launcher's env
+        # sets SGLANG_K3_AR_FUSION=0)
+        s += f"--sglang-disable-{'prefill-' if a.decode_graph else ''}cuda-graph "
     return s
 
 
@@ -108,7 +111,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--arith",
         default=None,
-        help="strict arm: RL_KERNEL_KIMI_K31_ARITH (v1-v4); default: the bindings' own default",
+        help="strict arm: RL_KERNEL_KIMI_K31_ARITH (v1-v5); default: the bindings' own default",
+    )
+    p.add_argument(
+        "--mlp-row-slices",
+        type=int,
+        choices=(8, 16, 32),
+        default=8,
+        help="strict v5: canonical K slices of the MLP down_proj; a multiple of the rollout TP "
+        "(RL_KERNEL_KIMI_K31_MLP_ROW_SLICES)",
+    )
+    p.add_argument(
+        "--decode-graph",
+        action="store_true",
+        help="strict v5: decode in CUDA graphs (prefill stays eager), over caches of "
+        "--response-len + 1024 positions per request",
     )
     p.add_argument(
         "--backend",
@@ -152,6 +169,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--dry-run", action="store_true", help="write launch.json only")
     a = p.parse_args(argv)
+    if a.decode_graph and (a.arm, a.arith) != ("strict", "v5"):
+        p.error("--decode-graph needs --arm strict --arith v5")
+    if a.mlp_row_slices != 8 and (a.arm, a.arith) != ("strict", "v5"):
+        p.error("--mlp-row-slices needs --arm strict --arith v5")
 
     miles = Path.cwd()
     sys.path[:0] = [str(miles), str(miles / "scripts" / "models")]
@@ -179,8 +200,12 @@ def main(argv: list[str] | None = None) -> int:
         env.update({f"{PREFIX}STRICT": "1", f"{PREFIX}MODE": "strict"})
         if a.arith:
             env[f"{PREFIX}ARITH"] = a.arith
-        if a.arith == "v4":
+        if a.arith in FULL_STRICT:
             env["SGLANG_K3_AR_FUSION"] = "0"
+        if a.mlp_row_slices != 8:
+            env[f"{PREFIX}MLP_ROW_SLICES"] = str(a.mlp_row_slices)
+        if a.decode_graph:
+            env[f"{PREFIX}GRAPH_CTX"] = str(a.response_len + 1024)
         if str(RLK) not in sys.path:
             sys.path.insert(0, str(RLK))
         from rl_engine.integrations.common import kimi_k31_strict_env as contract

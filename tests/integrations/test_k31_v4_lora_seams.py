@@ -68,6 +68,15 @@ class _Exchange:
         self.barrier.wait()
         return out.view(partial.shape)
 
+    def sum_in_place(self, x: torch.Tensor, group=None) -> None:
+        """``dist.all_reduce`` over the threads."""
+        rank = self.local.rank
+        self.slots[rank] = x.clone()
+        self.barrier.wait()
+        total = sum(self.slots[1:], self.slots[0])  # type: ignore[arg-type]
+        self.barrier.wait()
+        x.copy_(total)
+
     def coord(self):
         return types.SimpleNamespace(world_size=self.world, rank_in_group=self.local.rank,
                                      device_group="tp")  # fmt: skip
@@ -333,7 +342,7 @@ def _partials(x, w):
             for r in range(TP)]  # fmt: skip
 
 
-def test_row_reduce_first_lora_matches_miles_lora_linear(env):
+def test_row_reduce_first_lora_matches_miles_lora_linear(env, monkeypatch):
     from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.full_seams import (
         ROW_REDUCE_FIRST,
     )
@@ -346,6 +355,25 @@ def test_row_reduce_first_lora_matches_miles_lora_linear(env):
     want[ROWS] = torch.add(base[ROWS], sm.strict_linear(down, b), alpha=SCALE)
     for got in _row_rollout(env, ROW_REDUCE_FIRST, case):
         assert torch.equal(_bits(got), _bits(want))
+    # the layer boundary: every rank has the sum already, so nothing is added up again
+    ex, fs = env
+    coord = types.SimpleNamespace(world_size=TP, device_group="tp", all_reduce=None)
+    ps = types.ModuleType("parallel_state")
+    ps.get_tp_group = lambda: coord
+    monkeypatch.setattr(sys.modules["sglang.srt.distributed"], "parallel_state", ps, raising=False)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: True))  # the patch's guard
+    monkeypatch.setattr(sm, "fixed_tree", sm.fixed_tree_reference)
+    assert fs._install_tp_reduce() == 1
+    real, calls = ex.reduce, []
+    monkeypatch.setattr(sm, "tp_tree_all_reduce", lambda x, g: calls.append(1) or real(x, g))
+    for change, reduces in ((lambda t: t, 0), (lambda t: t + 0, TP)):  # an op drops the shortcut
+        inner = 2 * TP  # the base and the adapter's down projection
+        monkeypatch.setattr(ex, "reduce", lambda x, g: coord.all_reduce(change(x)))
+        calls.clear()
+        for got in _row_rollout(env, ROW_REDUCE_FIRST, case):
+            assert torch.equal(_bits(got), _bits(want))
+        assert len(calls) == inner + reduces
+    monkeypatch.setattr(ex, "reduce", real)
     # sabotage: the other order (SGLang's native one) must not pass for this host
     from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.full_seams import (
         ROW_PER_RANK,
@@ -428,7 +456,13 @@ def test_trainer_hook_replaces_the_per_rank_order(env, monkeypatch, tp):
         def bind_host(self, host):
             self.host = host
 
-    module = types.SimpleNamespace(LoRAUnreducedRowLinear=LoRAUnreducedRowLinear)
+    class LoRALinear:
+        def bind_host(self, host):
+            pytest.fail("the KDA adapter has its own bind_host here")
+
+    module = types.SimpleNamespace(
+        LoRALinear=LoRALinear, LoRAUnreducedRowLinear=LoRAUnreducedRowLinear
+    )
     strict_full._hook_miles_lora(module)
     strict_full._hook_miles_lora(module)  # idempotent
 

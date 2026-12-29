@@ -923,6 +923,24 @@ torch::Tensor k31_grouped_expert_lora_up_add_cuda(torch::Tensor y_base, torch::T
 // Kimi-K3.1 operator trace deterministic GPU row fingerprint (csrc/cuda/utils/k31_row_fingerprint.cu)
 torch::Tensor k31_row_fingerprint_cuda(torch::Tensor x);
 torch::Tensor k31_row_fingerprint_diff_cuda(torch::Tensor hash_a, torch::Tensor hash_b);
+// Kimi-K3.1 strict sparse attention forward, trees in top-k slot order
+// (csrc/cuda/attention/k31_sparse_attn_tree.cu)
+torch::Tensor k31_sparse_attn_tree_fwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v,
+                                            torch::Tensor idx, double scale,
+                                            std::optional<torch::Tensor> k_extra);
+// Kimi-K3.1 BF16 rank-ordered balanced tree (csrc/cuda/utils/k31_fixed_tree.cu)
+torch::Tensor k31_fixed_tree_cuda(std::vector<torch::Tensor> parts);
+// Kimi-K3.1 strict LoRA add and slot combine (csrc/cuda/lora/k31_lora_combine.cu)
+void k31_lora_add_rows_cuda(torch::Tensor base, std::vector<torch::Tensor> deltas,
+                            torch::Tensor scale, torch::Tensor mask);
+torch::Tensor k31_combine_slots_cuda(torch::Tensor slots, torch::Tensor w,
+                                     std::optional<torch::Tensor> delta,
+                                     std::optional<torch::Tensor> scale,
+                                     std::optional<torch::Tensor> mask);
+// Kimi-K3.1 strict DSA indexer scores (csrc/cuda/attention/k31_indexer_scores.cu)
+torch::Tensor k31_indexer_scores_cuda(torch::Tensor q8, torch::Tensor w, torch::Tensor k8,
+                                      torch::Tensor k_scale, torch::Tensor starts,
+                                      torch::Tensor ends);
 // DSv4 selected-token log-probability (csrc/cuda/logprob/dsv4_logprob.cu)
 std::vector<torch::Tensor> dsv4_logprob_tile_stats(torch::Tensor z, int64_t tile_len,
                                                    double temperature);
@@ -1363,6 +1381,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Kimi-K3.1 batch-invariant grouped routed-expert LoRA down projection h = BF16(x @ A[e]^T)");
     m.def("k31_grouped_expert_lora_up_add", &k31_grouped_expert_lora_up_add_cuda,
           "Kimi-K3.1 batch-invariant grouped routed-expert LoRA up projection + residual epilogue");
+    m.def("k31_sparse_attn_tree_fwd", &k31_sparse_attn_tree_fwd_cuda,
+          "Kimi-K3.1 strict sparse attention forward (k31-sparse-attn-tree-fp32-v1), FP32 [T,H,Dv]",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("idx"), py::arg("scale"),
+          py::arg("k_extra") = std::nullopt);
+    m.def("k31_fixed_tree", &k31_fixed_tree_cuda,
+          "Kimi-K3.1 rank-ordered balanced tree over 2 / 4 / 8 / 16 / 32 BF16 tensors, BF16 at every node");
+    m.def("k31_lora_add_rows", &k31_lora_add_rows_cuda,
+          "Kimi-K3.1 strict LoRA add in place on the rows of a mask, FP32 with one BF16 rounding",
+          py::arg("base"), py::arg("deltas"), py::arg("scale"), py::arg("mask"));
+    m.def("k31_combine_slots", &k31_combine_slots_cuda,
+          "Kimi-K3.1 weighted sum of the routed-expert slots in router order, optional LoRA add",
+          py::arg("slots"), py::arg("w"), py::arg("delta") = std::nullopt,
+          py::arg("scale") = std::nullopt, py::arg("mask") = std::nullopt);
+    m.def("k31_indexer_scores", &k31_indexer_scores_cuda,
+          "Kimi-K3.1 strict DSA indexer scores (k31-indexer-fp8-payload-tree-fp32-v1), FP32 [T,S]");
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_SM90)

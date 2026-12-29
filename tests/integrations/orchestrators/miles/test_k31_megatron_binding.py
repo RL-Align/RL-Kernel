@@ -77,7 +77,9 @@ def test_arith_v3_is_v2_with_the_tile_tree_norm_dweight():
     assert env.profile_id("kda_norm", "cuda", "v1") == "rmsnorm-gated-sigmoid-cuda-v1"
     for version in env.ARITH_BACKENDS:
         for key, profile in env.PROFILES.items():
-            if key != ("kda_norm", "cuda"):
+            if version == "v5" and key[1] == "cuda" and key[0] in env.QUACK_PROFILES:
+                assert env.profile_id(*key, version) == env.QUACK_PROFILES[key[0]] != profile
+            elif key != ("kda_norm", "cuda"):
                 assert env.profile_id(*key, version) == profile
     with pytest.raises(ValueError, match="unknown ARITH"):
         env.profile_id("kda", "cuda", "v9")
@@ -662,7 +664,7 @@ def test_readback_gate(tmp_path):
 def test_readback_files_round_trip(tmp_path):
     rb = _rb(tmp_path)
     for op in env.OP_GROUPS:
-        rb.visit(op, env.ARITH_BACKENDS[env.DEFAULT_ARITH][op])
+        rb.visit(op, env.ARITH_BACKENDS[env.DEFAULT_ARITH][op], f"{op}-id")
     path = rb.flush()
     assert path is not None and path.name.startswith("trainer-r")
     other = readback.Readback(
@@ -673,6 +675,7 @@ def test_readback_files_round_trip(tmp_path):
     assert {r["side"] for r in records} == {"trainer", "rollout"}
     summary = readback.summarize(readback.load(tmp_path, side="trainer"))
     assert summary["processes"] == 1 and summary["fallback_free"]
+    assert summary["ops"]["gemm"]["profiles"] == ["gemm-id"]
     assert not readback.summarize(records)["fallback_free"]
     json.dumps(summary)
 
