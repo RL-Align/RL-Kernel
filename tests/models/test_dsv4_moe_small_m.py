@@ -60,7 +60,6 @@ def _same_bf16(a: torch.Tensor, b: torch.Tensor) -> bool:
 )
 def test_small_m_kernels_bitexact(q: int, valid: int, skew: bool):
     from rl_engine.kernels.ops.cuda.moe import mxfp8_act_quant_fwd_cuda
-    from rl_engine.models.deepseek_v4.moe import _Rows
     from rl_engine.moe.backends.sm90_fused_mlp import Sm90FusedMoeMlp
     from rl_engine.moe.contract import ExpertBatch
 
@@ -152,10 +151,14 @@ def test_moe_forward_small_m_bitexact_and_batch_invariant(
 
     monkeypatch.setenv("RL_KERNEL_DSV4_PERSIST_W8", "0")
     monkeypatch.setenv("RL_KERNEL_DSV4_MOE_SMALL_M", "0")
-    y_ref = Dsv4MoE(Dsv4Router(gate, bias=bias, routed_scaling_factor=SCALE), w1, w2, s1, s2, lora=lora).forward(x, res)
+    y_ref = Dsv4MoE(
+        Dsv4Router(gate, bias=bias, routed_scaling_factor=SCALE), w1, w2, s1, s2, lora=lora
+    ).forward(x, res)
 
     monkeypatch.setenv("RL_KERNEL_DSV4_MOE_SMALL_M", "1")
-    moe_sm = Dsv4MoE(Dsv4Router(gate, bias=bias, routed_scaling_factor=SCALE), w1, w2, s1, s2, lora=lora)
+    moe_sm = Dsv4MoE(
+        Dsv4Router(gate, bias=bias, routed_scaling_factor=SCALE), w1, w2, s1, s2, lora=lora
+    )
     y_sm = moe_sm.forward(x, res)
     assert _same_bf16(y_sm, y_ref)
 
