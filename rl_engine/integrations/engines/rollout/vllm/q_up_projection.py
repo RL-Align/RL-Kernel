@@ -50,14 +50,14 @@ def bind_q_up_projection(attention):
         modules.append(attention.indexer.wq_b)
     for module in modules:
         kernel = module.quant_method.fp8_linear
+        # use_triton (gfx950, tuned shapes) keeps the unshuffled weight; apply() replaces its GEMM.
         if (
             not isinstance(kernel, AiterFp8BlockScaledMMKernel)
-            or kernel.use_triton
             or kernel.use_bpreshuffle
             or kernel.config.out_dtype != torch.bfloat16
             or getattr(kernel, "_rlk_q_up_fixed", False)
         ):
-            raise ValueError("expected the unbound gfx942 native local unshuffled Q-up kernel")
+            raise ValueError("expected the unbound native local unshuffled Q-up kernel")
 
         def apply(instance, A, B, As, Bs):
             result = fixed_q_up_fp8(A, B, As, Bs)
