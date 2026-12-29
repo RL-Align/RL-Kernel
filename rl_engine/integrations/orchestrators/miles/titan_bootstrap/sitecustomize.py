@@ -16,6 +16,9 @@ forwards ``PYTHONPATH`` to its Ray workers). It does two things only:
   ``..._STEP_DIGEST_DIR``, ``..._WEIGHT_SYNC_CHECK``; any of them also turns the
   two hooks above on), hands ``miles.backends.torchtitan_utils.actor`` to
   ``rl_engine.integrations.common.inkling2_ws2.patch_actor`` once Miles imports it;
+* when ``RL_KERNEL_INKLING2_IMAGES=1`` (native or strict; it also turns the first two
+  hooks on) hands Miles' processor and TorchTitan trainer modules to
+  ``rl_engine.integrations.orchestrators.miles.inkling2_images`` (image prompts);
 * when ``RL_KERNEL_INKLING2_STRICT=1`` (not the diagnostic mode alone) and the
   checkout has the strict SGLang package, sets SGLang's own
   ``SGLANG_EXTERNAL_MODEL_PACKAGE`` to it (``setdefault``), so the rollout side
@@ -117,10 +120,33 @@ def patch_ws2_actor(actor_module) -> None:
     importlib.import_module(WS2_MODULE).patch_actor(actor_module)
 
 
+# INK-65: image prompts (frozen vision tower) in Miles' processor and TorchTitan trainer
+IMAGES_ENV = PREFIX + "IMAGES"
+IMAGES_MODULE = "rl_engine.integrations.orchestrators.miles.inkling2_images"
+PROCESSING_TARGET = "miles.utils.processing_utils"
+TRAINER_TARGET = "miles.backends.torchtitan_utils.trainer"
+
+
+def images_requested(env=os.environ) -> bool:
+    return env.get(IMAGES_ENV, "0") != "0"  # a bad value is refused by the module itself
+
+
+def patch_images(module) -> None:
+    if not images_requested():
+        return
+    import importlib
+
+    images = importlib.import_module(IMAGES_MODULE)
+    hook = images.patch_processing if module.__name__ == PROCESSING_TARGET else images.patch_trainer
+    hook(module)
+
+
 HOOKS: dict[str, Callable[[Any], None]] = {
     TARGET: prepend_model_root,
     ENV_TARGET: forward_strict_env,
     WS2_TARGET: patch_ws2_actor,
+    PROCESSING_TARGET: patch_images,
+    TRAINER_TARGET: patch_images,
 }
 
 
@@ -182,7 +208,12 @@ def select_sglang_package(env=os.environ) -> None:
 
 
 def requested(env=os.environ) -> bool:
-    return env.get(STRICT_ENV, "0") == "1" or bool(env.get(TRAIN_MODE_ENV)) or ws2_requested(env)
+    return (
+        env.get(STRICT_ENV, "0") == "1"
+        or bool(env.get(TRAIN_MODE_ENV))
+        or ws2_requested(env)
+        or images_requested(env)
+    )
 
 
 _run_shadowed_sitecustomize()
