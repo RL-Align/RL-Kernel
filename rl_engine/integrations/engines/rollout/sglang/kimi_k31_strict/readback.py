@@ -60,7 +60,8 @@ def contract_record(
     complete = all(ops[op]["visits"] > 0 for op in expected)
     overrides = [str(o) for o in backends.get("overrides", ())]  # type: ignore[union-attr]
     unbound = (
-        [f"{op} (no SGLang seam yet)" for op in contract.OP_GROUPS if op not in seam_of]
+        [f"{op} (no SGLang seam yet)" for op in contract.OP_GROUPS
+         if op not in seam_of and op not in contract.FULL_GROUPS]
         + [f"{op} (native in this contract or overridden)" for op in contract.OP_GROUPS
            if op in seam_of and backends[op] == "native"]
         + [f"{seam} ({why})" for seam, why in sorted(PENDING_SEAMS.items())]
