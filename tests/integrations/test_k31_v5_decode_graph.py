@@ -75,17 +75,62 @@ def test_experts_equal_the_per_expert_reference(seams, monkeypatch, lora, t, pas
     x, ids, raw, experts, adapters, ad = _expert_case("cpu", t, lora=lora)
     want_out, want_inner = moe._reference(x, ids, raw, experts, adapters)
     with seams.graph.capture_scope(CPU):
-        out, inner, r = seams.dg.experts_partials(
+        both, r = seams.dg.experts_partials(
             x, ids, raw, experts, None if ad is None else seams.dg.Adapter(*ad)
         )
+    out, inner = both[..., : moe.LAT], both[..., moe.LAT :]
     assert _same(out, want_out) and out.abs().sum() > 0
-    if lora:
-        assert r == moe.R and _same(inner, want_inner)
-    else:
-        assert inner is None and r == 0
+    assert r == (moe.R if lora else 0) and inner.shape[-1] == r
+    assert not lora or _same(inner, want_inner)
     eager = seams.fs._experts_partials(x, ids, raw, experts, adapters)
     assert _same(out, eager[0])
     assert seams.graph.layout()["expert_pairs"] == seams.fs.LAYOUT["expert_pairs"] > 0
+
+
+@pytest.mark.parametrize("passes", ["one", "many"])
+@pytest.mark.parametrize("own", ["none", "one expert", "all"])
+def test_any_number_of_own_rows(seams, monkeypatch, own, passes):
+    """The rows of a rank are data: none of the pairs, all of them, or all on one expert."""
+    monkeypatch.setattr(sm, "situ", moe._situ)
+    if passes == "many":
+        monkeypatch.setattr(seams.dg, "expert_bytes", lambda: 1)
+    x, ids, raw, experts, adapters, ad = _expert_case("cpu", 12)
+    if own == "none":
+        ids = torch.where(torch.arange(12)[:, None] % 2 == 0, -1, moe.E)
+        ids = ids.expand(12, moe.TOPK)
+    elif own == "one expert":
+        ids = torch.full_like(ids, 3)
+    else:
+        ids = ids.clamp(0, moe.E - 1)
+    want = torch.cat(moe._reference(x, ids, raw, experts, adapters), dim=-1)
+    with seams.graph.capture_scope(CPU):
+        got, _ = seams.dg.experts_partials(x, ids, raw, experts, seams.dg.Adapter(*ad))
+    assert _same(got, want) and (got.abs().sum() > 0) == (own != "none")
+
+
+@pytest.mark.parametrize("offsets", ["group", "past the end"])
+def test_wrong_offsets_are_caught(seams, monkeypatch, offsets):
+    """One row in the neighbour's group, or one row too few."""
+    monkeypatch.setattr(sm, "situ", moe._situ)
+    x, ids, raw, experts, _, _ = _expert_case("cpu", 40, lora=False)
+    with seams.graph.capture_scope(CPU):
+        want, _ = seams.dg.experts_partials(x, ids, raw, experts, None)
+        plan = sm.expert_rows(ids, moe.E)
+        plan.offsets[3 if offsets == "group" else moe.E] -= 1
+        monkeypatch.setattr(sm, "expert_rows", lambda *a: plan)
+        got, _ = seams.dg.experts_partials(x, ids, raw, experts, None)
+    bad = (got.view(torch.int16) != want.view(torch.int16)).any(-1)
+    assert int(bad.sum()) == 1
+
+
+def test_the_sign_of_zero_survives_unless_dropped():
+    """A K-sharded expert goes through the fixed tree, where ``-0 + -0`` stays ``-0``."""
+    y = torch.tensor([[-0.0] * 8, [1.0] * 8, [7.0] * 8], dtype=torch.bfloat16)
+    inv, has = torch.tensor([1, -1, 0], dtype=torch.int32), torch.ones(3, dtype=torch.bool)
+    kept, dropped = (sm.scatter_rows([y], inv, has, positive) for positive in (False, True))
+    assert torch.equal(kept, dropped) and kept[0, 0] == 1
+    assert torch.signbit(kept).any(1).tolist() == [False, False, True]
+    assert not torch.signbit(dropped).any()
 
 
 def test_adapter_buffers_are_read_in_place(seams, monkeypatch):
@@ -98,8 +143,6 @@ def test_adapter_buffers_are_read_in_place(seams, monkeypatch):
         seen.append(ws.untyped_storage().data_ptr())
         return real(xs, ws, *args)
 
-    grouped = sm._quack_grouped
-    monkeypatch.setattr(sm, "det_grouped_linear", lambda x, w, rg, k=1: grouped(x, w, rg, k))
     monkeypatch.setattr(sm, "_quack_gemm", record)
     with seams.graph.capture_scope(CPU):
         seams.dg.experts_partials(x, ids, raw, experts, seams.dg.Adapter(*ad))
@@ -118,7 +161,7 @@ def test_wrong_adapter_rows_or_slot_are_caught(seams, monkeypatch):
         # not the scale: SGLang's B is pre-scaled, so a power of two cancels (dense LoRA below)
         for bad in [(slot, scale, ~mask), (slot * 0, scale, mask)]:
             got = seams.dg.experts_partials(x, ids, raw, experts, seams.dg.Adapter(*bad))[0]
-            assert not _same(got, want)
+            assert not _same(got[..., : moe.LAT], want)
 
 
 def test_tensor_scale_has_the_bits_of_torch_add():
@@ -279,7 +322,7 @@ def test_the_recorded_path_reads_nothing_back(cpu_kernels, seams, monkeypatch): 
     def linear(x, w, *a):
         return x.new_empty((x.shape[0], w.shape[-2]))
 
-    monkeypatch.setattr(sm, "det_grouped_linear", linear)
+    monkeypatch.setattr(sm, "ragged_linear", linear)
     monkeypatch.setattr(sm, "_base_linear", linear)
     monkeypatch.setattr(sm, "situ", lambda gu, *a: gu.chunk(2, -1)[0])
     monkeypatch.setattr(
@@ -311,10 +354,10 @@ def test_the_recorded_path_reads_nothing_back(cpu_kernels, seams, monkeypatch): 
     fwd = seams.fs._strict_mla_forward(mla._rollout_attn(w), None)
     holder = types.SimpleNamespace(_rlk_mxfp4_raw=raw, _rlk_mxfp4_fp=(1, 2, 3, 4))
     with seams.graph.capture_scope(meta):
-        out, inner, _ = seams.dg.experts_partials(
+        both, r = seams.dg.experts_partials(
             to_meta(x), to_meta(ids), raw, experts, seams.dg.Adapter(*map(to_meta, ad))
         )
-        assert out.shape == (8, moe.TOPK, moe.LAT) and inner is not None
+        assert both.shape == (8, moe.TOPK, moe.LAT + moe.R) and r == moe.R
         seams.fs._raw_bytes(holder)
         h = torch.empty(8, 64, dtype=torch.bfloat16, device=meta)
         lora_a = torch.empty(2, 32, 64, dtype=torch.bfloat16, device=meta)
@@ -395,8 +438,8 @@ def test_graph_width_comes_from_the_environment(seams, monkeypatch):
         seams.dg.graph_width(10)
 
 
-@pytest.mark.parametrize("gib,passes", [(None, 1), ("2", 5)])
-def test_all_slots_of_an_ep8_rank_fit_in_one_pass(seams, monkeypatch, gib, passes):
+@pytest.mark.parametrize("gib,passes", [(None, 1), ("2", 3)])
+def test_all_experts_of_an_ep8_rank_fit_in_one_pass(seams, monkeypatch, gib, passes):
     """K3.1's shapes on ``meta``: 112 local experts, 32 tokens x 16 experts, one adapter. Every pass
     is replayed in every step, so the default budget must not split them."""
     meta = torch.device("meta")
@@ -410,7 +453,7 @@ def test_all_slots_of_an_ep8_rank_fit_in_one_pass(seams, monkeypatch, gib, passe
         return out
 
     monkeypatch.setattr(sm, "dequant_mxfp4_experts", dequant)
-    monkeypatch.setattr(sm, "det_grouped_linear",
+    monkeypatch.setattr(sm, "ragged_linear",
                         lambda x, w, *a: x.new_empty((x.shape[0], w.shape[1])))  # fmt: skip
     monkeypatch.setattr(sm, "strict_linear", lambda x, w: x.new_empty((x.shape[0], w.shape[0])))
     monkeypatch.setattr(sm, "situ", lambda gu, *a: gu.chunk(2, -1)[0])
@@ -433,7 +476,7 @@ def test_all_slots_of_an_ep8_rank_fit_in_one_pass(seams, monkeypatch, gib, passe
     with seams.graph.capture_scope(meta):
         seams.dg.experts_partials(bf(32, lat), ids, raw, experts, adapter, 8)
     assert len(groups) == 2 * passes
-    assert sum(groups[::2]) - passes == 2 * n  # every slot once, and the dropped group per pass
+    assert sum(groups[::2]) == n  # every expert once
 
 
 def test_the_expert_budget_comes_from_the_environment(seams, monkeypatch):
@@ -455,13 +498,13 @@ def test_the_scratch_holds_no_state(seams, monkeypatch, passes):
 
     def run():
         with seams.graph.capture_scope(CPU):
-            return seams.dg.experts_partials(x, ids, raw, experts, seams.dg.Adapter(*ad))[:2]
+            return seams.dg.experts_partials(x, ids, raw, experts, seams.dg.Adapter(*ad))[0]
 
     want = run()
     memory = seams.graph._scratch.data_ptr()
     for junk in (float("nan"), float("inf"), -3.0):
         seams.graph._scratch.fill_(junk)
-        assert all(_same(a, b) for a, b in zip(run(), want))
+        assert _same(run(), want)
     assert seams.graph._scratch.data_ptr() == memory
 
 
@@ -601,9 +644,10 @@ def test_replayed_experts_equal_eager(seams, monkeypatch, lora, passes):
 
     def run():
         adapter = seams.dg.Adapter(*static[2:]) if lora else None
-        return seams.dg.experts_partials(static[0], static[1], raw, experts, adapter)[:2]
+        return seams.dg.experts_partials(static[0], static[1], raw, experts, adapter)[0]
 
-    recorded, (out, inner) = _record(seams.graph, run)
+    recorded, both = _record(seams.graph, run)
+    out, inner = both[..., : moe.LAT], both[..., moe.LAT :]
     for seed in range(1, 6):
         x2, ids2, _, _, _, _ = _expert_case("cuda", t, seed)
         if seed == 4:
@@ -668,6 +712,95 @@ def test_replayed_mla_rows_equal_eager(seams, monkeypatch):
     torch.cuda.synchronize()
     with pytest.raises(RuntimeError, match="position"):
         seams.graph.check()
+
+
+def _plan_case(t: int, k: int, experts: int, share: float, seed: int = 0):
+    """``share`` of the pairs is on this rank."""
+    g = torch.Generator().manual_seed(seed)
+    ids = torch.randint(0, experts, (t, k), generator=g)
+    other = torch.where(torch.rand(t, k, generator=g) < 0.5, -1, experts)
+    ids = torch.where(torch.rand(t, k, generator=g) < share, ids, other)
+    return ids, torch.rand(t, generator=g) < 0.5
+
+
+@pytest.mark.parametrize(
+    "t,k,experts,share",
+    [
+        (256, 16, 28, 0.03),
+        (256, 16, 28, 0.0),
+        (256, 16, 28, 1.0),
+        (1, 1, 1, 1.0),
+        (33, 16, 112, 0.2),
+        (1024, 16, 1024, 0.7),
+    ],
+)
+def test_expert_row_kernels_equal_the_references(t, k, experts, share):
+    device = _gpu()
+    from rl_engine.backends.extension import _C
+
+    ids, mask = _plan_case(t, k, experts, share)
+    g = torch.Generator().manual_seed(1)
+    for m in (mask, None):
+        want = sm.expert_rows(ids, experts, m)
+        got = sm.expert_rows(ids.to(device), experts, None if m is None else m.to(device))
+        assert all(torch.equal(a.cpu(), b) and a.dtype == b.dtype for a, b in zip(got, want))
+    n = int(want.offsets[-1])
+    src = _rand(g, t, 3584)
+    rows = sm.gather_rows(src.to(device), got, k)
+    assert _same(rows[:n].cpu(), sm.gather_rows(src, want, k)[:n])
+    y = [_rand(g, t * k, c) for c in (72, 40)]
+    y[0][:, ::3] = -0.0
+    live = got.offsets[-1:]
+    wide = torch.cat([y[1], y[1]], 1)
+    for positive in (False, True):
+        for parts in (y, y[:1], [y[0], wide[:, 3:43]]):  # the last one: a strided view
+            on = [p.to(device) for p in parts]
+            back = sm.scatter_rows(on, got.inv, got.has, positive)
+            assert _same(back.cpu(), sm.scatter_rows(parts, want.inv, want.has, positive))
+    assert _same(_C.k31_fixed_tree([p.to(device) for p in (wide, wide)], live)[:n].cpu(),
+                 sm.fixed_tree_reference([wide, wide])[:n])  # fmt: skip
+    gu = _rand(g, t * k, 128).to(device)
+    full, some = sm.situ(gu, 2.0, 4.0), sm.situ(gu, 2.0, 4.0, live)
+    assert _same(some[:n], full[:n])
+
+
+@pytest.mark.parametrize("cols", [576, 72, 20])  # 20: not whole 16-byte words, PyTorch's kernel
+def test_take_rows_equals_indexing(cols):
+    device = _gpu()
+    g = torch.Generator().manual_seed(3)
+    src = _rand(g, 300, cols)
+    at = torch.randint(0, 300, (5000,), generator=g)
+    got = sm.take_rows(src.to(device), at.to(device))
+    assert _same(got.cpu(), src[at])
+    assert not _same(got.cpu(), src[(at + 1) % 300])
+    if cols % 8 == 0:  # a row the table does not have is NaN, not somebody's memory
+        from rl_engine.backends.extension import _C
+
+        bad = _C.k31_gather_rows(src.to(device), torch.tensor([2, 300, -1], device=device), 1)
+        assert _same(bad[0].cpu(), src[2]) and bad[1:].isnan().all()
+
+
+def test_rows_past_the_live_ones_are_not_written():
+    """Only the rows a rank has cost time: the outputs land in memory full of sevens."""
+    device = _gpu()
+    ids, _ = _plan_case(64, 16, 28, 0.1)
+    plan = sm.expert_rows(ids.to(device), 28)
+    n = int(plan.offsets[-1])
+    x = torch.ones(64 * 16, 3584, dtype=torch.bfloat16, device=device)
+    w = torch.ones(28, 128, 3584, dtype=torch.bfloat16, device=device)
+    for run in (
+        lambda: sm.gather_rows(x[:64], plan, 16),
+        lambda: sm.situ(x, 2.0, 4.0, plan.offsets[-1:]),
+        lambda: sm.fixed_tree([x, x], plan.offsets[-1:]),
+        lambda: sm.ragged_linear(x, w, plan.offsets),
+    ):
+        like = run()  # warm: a first call may allocate for itself
+        torch.cuda.empty_cache()  # then the only free blocks of this size are the ones below
+        filled = [torch.full_like(like, 7.0) for _ in range(4)]
+        del filled
+        got = run()
+        assert (got[n:] == 7.0).all() and not (got[:n] == 7.0).all()
+        del like, got
 
 
 def test_dequant_kernel_skips_negative_experts():

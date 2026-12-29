@@ -341,6 +341,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/utils/k31_fixed_tree.cu")
             # Kimi-K3.1 strict LoRA add and routed-expert slot combine, one launch each.
             cuda_sources.append("csrc/cuda/lora/k31_lora_combine.cu")
+            # Kimi-K3.1 routed experts in a CUDA graph: only the rows this rank owns.
+            cuda_sources.append("csrc/cuda/moe/k31_expert_rows.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's

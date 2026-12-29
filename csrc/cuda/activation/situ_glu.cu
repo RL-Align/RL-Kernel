@@ -364,10 +364,11 @@ __host__ __device__ constexpr int fwd_per() { return VEC == 1 ? 4 : 1; }
 template <typename T, int VEC, bool ALIGNED, bool P2, bool HAS_LB, bool HAS_W>
 __global__ void __launch_bounds__(kFwdThreads)
     situ_fwd_kernel(const T* __restrict__ x, const float* __restrict__ w, T* __restrict__ out,
-                    int64_t I, Params P) {
+                    int64_t I, Params P, const int32_t* live) {
   constexpr int PER = fwd_per<VEC>();
   constexpr int B = VEC * PER;
   const int64_t r = blockIdx.x;
+  if (live != nullptr && r >= *live) return;
   const T* xr = x + r * 2 * I;
   T* orow = out + r * I;
   float g[B], u[B], o[B];
@@ -597,8 +598,10 @@ void dispatch(const torch::Tensor& x, int64_t I, bool aligned, const Cfg& cfg, F
 }  // namespace
 
 // Forward. ``out`` is preallocated [..., I] in x's dtype. linear_beta NaN or <= 0 means none.
+// ``live`` (one int32 on x's device): only the rows before it are computed, for a CUDA graph whose
+// row count is data; the others are left unwritten.
 void situ_glu_fwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, double beta,
-                       double linear_beta, torch::Tensor out) {
+                       double linear_beta, torch::Tensor out, std::optional<torch::Tensor> live) {
   const at::cuda::CUDAGuard guard(x.device());
   int64_t rows = 0;
   const int64_t I = check_x(x, rows);
@@ -607,6 +610,10 @@ void situ_glu_fwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, double b
   check_cuda(out, "out");
   TORCH_CHECK(out.scalar_type() == x.scalar_type() && out.numel() == rows * I,
               "situ_glu: out must be [..., I] in x's dtype");
+  TORCH_CHECK(!live.has_value() || (live->device() == x.device() && live->numel() == 1 &&
+                                    live->scalar_type() == torch::kInt32),
+              "situ_glu: live must be one int32 on x's device");
+  const int32_t* lp = live.has_value() ? live->data_ptr<int32_t>() : nullptr;
   if (rows == 0) return;
   auto stream = at::cuda::getCurrentCUDAStream();
   dispatch(x, I, aligned16({&x, &out}), cfg,
@@ -623,7 +630,7 @@ void situ_glu_fwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, double b
              auto launch = [&](auto has_w) {
                rl_situ::situ_fwd_kernel<T, VEC, decltype(aligned)::value, decltype(p2)::value,
                                         decltype(has_lb)::value, decltype(has_w)::value>
-                   <<<grid, rl_situ::kFwdThreads, 0, stream>>>(xp, wp, op, I, cfg.p);
+                   <<<grid, rl_situ::kFwdThreads, 0, stream>>>(xp, wp, op, I, cfg.p, lp);
              };
              if (wp != nullptr)
                launch(std::true_type{});

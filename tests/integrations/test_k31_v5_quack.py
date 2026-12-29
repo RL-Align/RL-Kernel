@@ -73,9 +73,13 @@ def fake_quack(x, w, split, cu_seqlens_m=None):
     one BF16 rounding at the end."""
     assert w.shape[-2] % sm.QUACK_COL_MULTIPLE == 0, "quack refuses this width"
     if cu_seqlens_m is not None:
+        assert cu_seqlens_m.data_ptr() % sm.QUACK_ALIGN == 0, "quack refuses this address"
         cu = cu_seqlens_m.tolist()
-        assert len(cu) == w.shape[0] + 1 and cu[-1] == x.shape[0] and split == 1
-        return torch.cat([fake_quack(x[a:b], w[g], 1) for g, (a, b) in enumerate(zip(cu, cu[1:]))])
+        assert len(cu) == w.shape[0] + 1 and cu[-1] <= x.shape[0] and split == 1
+        out = x.new_full((x.shape[0], w.shape[-2]), float("nan"))  # rows of no group: not written
+        for g, (a, b) in enumerate(zip(cu, cu[1:])):
+            out[a:b] = fake_quack(x[a:b], w[g], 1)
+        return out
     total = None
     for xs, ws in zip(x.float().chunk(split, -1), w.float().chunk(split, -1)):
         part = x.new_zeros((x.shape[0], w.shape[0]), dtype=torch.float32)

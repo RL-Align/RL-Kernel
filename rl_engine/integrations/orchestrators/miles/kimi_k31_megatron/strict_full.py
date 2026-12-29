@@ -359,6 +359,8 @@ def make_forward_mla(native: Callable[..., Any]) -> Callable[..., Any]:
         with torch.no_grad():
             local = sm.select_topk(q8, w_eff, k8, ksc, starts, ends, d.topk)
             idx = torch.where(local >= 0, local + starts[:, None].to(local.dtype), local)
+        # the seam selects by itself, not through get_dsa_topk_fn
+        _visit("dsa_topk", "_forward_mla")
         o = sm.sparse_attention_autograd(q4, k_tab, v_tab, idx, scale=d.scale)
         gp = _linear(self.g_proj, hidden_states).reshape(t, -1)
         gated = sm.mla_gated_output(o, gp, d)
