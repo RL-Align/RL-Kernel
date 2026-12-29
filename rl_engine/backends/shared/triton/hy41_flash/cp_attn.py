@@ -22,7 +22,7 @@ from torch import Tensor
 try:
     import triton
     import triton.language as tl
-    from triton.language.extra.cuda import libdevice
+    from triton.language.extra import libdevice
 
     _TRITON_AVAILABLE = True
 except Exception:  # pragma: no cover
@@ -47,6 +47,12 @@ CP_SPARSE_BWD_DQ_KERNEL_ID = (
 )
 CP_DSINK_KERNEL_ID = (
     "rl_engine.backends.shared.triton.hy41_flash.cp_attn._hy41_cp_dsink_reduce_kernel"
+)
+CP_INDEXPOOL_COMPRESS_KERNEL_ID = (
+    "rl_engine.backends.shared.triton.hy41_flash.cp_attn._hy41_cp_indexpool_compress_kernel"
+)
+CP_INDEXPOOL_SCORE_KERNEL_ID = (
+    "rl_engine.backends.shared.triton.hy41_flash.cp_attn._hy41_cp_indexpool_score_kernel"
 )
 
 
@@ -672,6 +678,185 @@ if _TRITON_AVAILABLE:
             dv.to(tl.bfloat16) if OUT_BF16 else dv,
         )
 
+    @triton.jit
+    def _hy41_cp_indexpool_compress_kernel(
+        k_ptr,
+        group_starts_ptr,
+        vp_w_ptr,
+        gp_w_ptr,
+        pos_bias_ptr,
+        norm_w_ptr,
+        out_ptr,
+        G,
+        D,
+        stride_kt,
+        stride_kd,
+        stride_vpo,
+        stride_vpk,
+        stride_gpo,
+        stride_gpk,
+        stride_pbm,
+        stride_pbd,
+        stride_og,
+        stride_od,
+        eps,
+        BLOCK_O: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Pinned-tile deterministic FP32 4-token gated pooling + RMSNorm per group."""
+        g = tl.program_id(0).to(tl.int64)
+        if g >= G:
+            return
+        t0 = tl.load(group_starts_ptr + g).to(tl.int64)
+        oo_base = tl.arange(0, BLOCK_O).to(tl.int64)
+        kk_base = tl.arange(0, BLOCK_K).to(tl.int64)
+
+        sq_sum = 0.0
+        for o0 in range(0, D, BLOCK_O):
+            oo = o0 + oo_base
+            o_mask = oo < D
+            v0 = tl.zeros((BLOCK_O,), dtype=tl.float32)
+            v1 = tl.zeros((BLOCK_O,), dtype=tl.float32)
+            v2 = tl.zeros((BLOCK_O,), dtype=tl.float32)
+            v3 = tl.zeros((BLOCK_O,), dtype=tl.float32)
+            g0 = tl.zeros((BLOCK_O,), dtype=tl.float32)
+            g1 = tl.zeros((BLOCK_O,), dtype=tl.float32)
+            g2 = tl.zeros((BLOCK_O,), dtype=tl.float32)
+            g3 = tl.zeros((BLOCK_O,), dtype=tl.float32)
+
+            for k0 in range(0, D, BLOCK_K):
+                kk = k0 + kk_base
+                k_mask = kk < D
+                w_mask = o_mask[:, None] & k_mask[None, :]
+                x0 = tl.load(
+                    k_ptr + (t0 + 0) * stride_kt + kk * stride_kd, mask=k_mask, other=0.0
+                ).to(tl.float32)
+                x1 = tl.load(
+                    k_ptr + (t0 + 1) * stride_kt + kk * stride_kd, mask=k_mask, other=0.0
+                ).to(tl.float32)
+                x2 = tl.load(
+                    k_ptr + (t0 + 2) * stride_kt + kk * stride_kd, mask=k_mask, other=0.0
+                ).to(tl.float32)
+                x3 = tl.load(
+                    k_ptr + (t0 + 3) * stride_kt + kk * stride_kd, mask=k_mask, other=0.0
+                ).to(tl.float32)
+                vw = tl.load(
+                    vp_w_ptr + oo[:, None] * stride_vpo + kk[None, :] * stride_vpk,
+                    mask=w_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                gw = tl.load(
+                    gp_w_ptr + oo[:, None] * stride_gpo + kk[None, :] * stride_gpk,
+                    mask=w_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                v0 = v0 + tl.sum(vw * x0[None, :], axis=1)
+                v1 = v1 + tl.sum(vw * x1[None, :], axis=1)
+                v2 = v2 + tl.sum(vw * x2[None, :], axis=1)
+                v3 = v3 + tl.sum(vw * x3[None, :], axis=1)
+                g0 = g0 + tl.sum(gw * x0[None, :], axis=1)
+                g1 = g1 + tl.sum(gw * x1[None, :], axis=1)
+                g2 = g2 + tl.sum(gw * x2[None, :], axis=1)
+                g3 = g3 + tl.sum(gw * x3[None, :], axis=1)
+
+            pb0 = tl.load(
+                pos_bias_ptr + 0 * stride_pbm + oo * stride_pbd, mask=o_mask, other=0.0
+            ).to(tl.float32)
+            pb1 = tl.load(
+                pos_bias_ptr + 1 * stride_pbm + oo * stride_pbd, mask=o_mask, other=0.0
+            ).to(tl.float32)
+            pb2 = tl.load(
+                pos_bias_ptr + 2 * stride_pbm + oo * stride_pbd, mask=o_mask, other=0.0
+            ).to(tl.float32)
+            pb3 = tl.load(
+                pos_bias_ptr + 3 * stride_pbm + oo * stride_pbd, mask=o_mask, other=0.0
+            ).to(tl.float32)
+            g0 = g0 + pb0
+            g1 = g1 + pb1
+            g2 = g2 + pb2
+            g3 = g3 + pb3
+            g_max = tl.maximum(tl.maximum(g0, g1), tl.maximum(g2, g3))
+            e0 = libdevice.exp(g0 - g_max)
+            e1 = libdevice.exp(g1 - g_max)
+            e2 = libdevice.exp(g2 - g_max)
+            e3 = libdevice.exp(g3 - g_max)
+            e_sum = (e0 + e1) + (e2 + e3)
+            pooled = (v0 * (e0 / e_sum) + v1 * (e1 / e_sum)) + (
+                v2 * (e2 / e_sum) + v3 * (e3 / e_sum)
+            )
+            tl.store(out_ptr + g * stride_og + oo * stride_od, pooled, mask=o_mask)
+            sq_sum = sq_sum + tl.sum(tl.where(o_mask, pooled * pooled, 0.0), axis=0)
+
+        tl.debug_barrier()
+        rstd = libdevice.rsqrt(sq_sum / D + eps)
+        for o0 in range(0, D, BLOCK_O):
+            oo = o0 + oo_base
+            o_mask = oo < D
+            pooled = tl.load(out_ptr + g * stride_og + oo * stride_od, mask=o_mask, other=0.0).to(
+                tl.float32
+            )
+            nw = tl.load(norm_w_ptr + oo, mask=o_mask, other=0.0).to(tl.float32)
+            tl.store(out_ptr + g * stride_og + oo * stride_od, pooled * rstd * nw, mask=o_mask)
+
+    @triton.jit
+    def _hy41_cp_indexpool_score_kernel(
+        q_ptr,
+        qw_ptr,
+        gk_ptr,
+        scores_ptr,
+        S_Q,
+        G,
+        H_IDX,
+        D_IDX,
+        num_g_tiles,
+        stride_qt,
+        stride_qh,
+        stride_qd,
+        stride_qwt,
+        stride_qwh,
+        stride_gkg,
+        stride_gkd,
+        stride_st,
+        stride_sg,
+        BLOCK_G: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Pinned-tile deterministic FP32 multi-head ReLU-weighted indexer scoring."""
+        pid = tl.program_id(0).to(tl.int64)
+        q_idx = pid // num_g_tiles
+        g_tile = pid - q_idx * num_g_tiles
+        if q_idx >= S_Q:
+            return
+        g_offs = g_tile * BLOCK_G + tl.arange(0, BLOCK_G).to(tl.int64)
+        g_mask = g_offs < G
+        d_base = tl.arange(0, BLOCK_D).to(tl.int64)
+        score_acc = tl.zeros((BLOCK_G,), dtype=tl.float32)
+
+        for h in range(H_IDX):
+            w_qh = tl.load(qw_ptr + q_idx * stride_qwt + h * stride_qwh).to(tl.float32)
+            dot = tl.zeros((BLOCK_G,), dtype=tl.float32)
+            for d0 in range(0, D_IDX, BLOCK_D):
+                d_offs = d0 + d_base
+                d_mask = d_offs < D_IDX
+                q_vec = tl.load(
+                    q_ptr + q_idx * stride_qt + h * stride_qh + d_offs * stride_qd,
+                    mask=d_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                gk_blk = tl.load(
+                    gk_ptr + g_offs[:, None] * stride_gkg + d_offs[None, :] * stride_gkd,
+                    mask=g_mask[:, None] & d_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                dot = dot + tl.sum(gk_blk * q_vec[None, :], axis=1)
+            score_acc = score_acc + tl.maximum(dot, 0.0) * w_qh
+
+        tl.store(
+            scores_ptr + q_idx * stride_st + g_offs * stride_sg,
+            score_acc,
+            mask=g_mask,
+        )
+
 
 _MAX_CUDA_GRID_Y = 65535
 
@@ -691,16 +876,29 @@ def _require_index_dtype(indices: Tensor, name: str = "indices") -> None:
         raise TypeError(f"{name} must have dtype int32 or int64, got {indices.dtype}")
 
 
+def _require_fp32_sinks(sinks: Tensor, h_size: int) -> None:
+    if sinks.dtype != torch.float32:
+        raise TypeError(f"sinks must have dtype torch.float32, got {sinks.dtype}")
+    if sinks.ndim != 1 or sinks.shape[0] != h_size:
+        raise ValueError(f"sinks must have shape ({h_size},), got {tuple(sinks.shape)}")
+
+
+def _require_valid_window(window_size: int) -> None:
+    if int(window_size) < 1:
+        raise ValueError(f"window_size must be >= 1, got {window_size}")
+
+
 def cp_bwd_prep_triton(
     out: Tensor, grad_out: Tensor, lse: Tensor, sinks: Tensor
 ) -> tuple[Tensor, Tensor]:
     _require_triton()
     s_q, h_size, d_v = out.shape
     _check_grid_y(h_size, "h_size")
+    _require_fp32_sinks(sinks, h_size)
     oc = out.contiguous()
     doc = grad_out.contiguous()
     lsec = lse.to(torch.float32).contiguous()
-    sc = sinks.to(torch.float32).contiguous()
+    sc = sinks.contiguous()
     delta = torch.empty((s_q, h_size), device=out.device, dtype=torch.float32)
     dsink_tok = torch.empty((s_q, h_size), device=out.device, dtype=torch.float32)
     if s_q > 0 and h_size > 0:
@@ -759,11 +957,13 @@ def cp_swa_fwd_triton(
     window_size: int = 512,
 ) -> tuple[Tensor, Tensor]:
     _require_triton()
+    _require_valid_window(window_size)
     s_q, h_size, d_qk = q_local.shape
     ext_len, _, d_v = v_ext.shape
     _check_grid_y(h_size, "h_size")
+    _require_fp32_sinks(sinks, h_size)
     qc, kc, vc = q_local.contiguous(), k_ext.contiguous(), v_ext.contiguous()
-    sc = sinks.to(torch.float32).contiguous()
+    sc = sinks.contiguous()
     out = torch.empty((s_q, h_size, d_v), device=q_local.device, dtype=q_local.dtype)
     lse = torch.empty((s_q, h_size), device=q_local.device, dtype=torch.float32)
     if s_q == 0 or h_size == 0:
@@ -823,6 +1023,7 @@ def cp_swa_bwd_dq_triton(
     window_size: int = 512,
 ) -> Tensor:
     _require_triton()
+    _require_valid_window(window_size)
     s_q, h_size, d_qk = q_local.shape
     ext_len, _, d_v = v_ext.shape
     _check_grid_y(h_size, "h_size")
@@ -896,6 +1097,7 @@ def cp_swa_bwd_dkv_triton(
     window_size: int = 512,
 ) -> tuple[Tensor, Tensor]:
     _require_triton()
+    _require_valid_window(window_size)
     s_k, h_size, d_qk = k_local.shape
     q_ext_len, _, d_v = do_ext.shape
     _check_grid_y(h_size, "h_size")
@@ -973,10 +1175,11 @@ def cp_sparse_fwd_triton(
     s_q, h_size, d_qk = q_local.shape
     s_k, _, d_v = v_global.shape
     _check_grid_y(h_size, "h_size")
+    _require_fp32_sinks(sinks, h_size)
     budget = indices_local.shape[1]
     qc, kc, vc = q_local.contiguous(), k_global.contiguous(), v_global.contiguous()
     ic = indices_local.to(torch.int32).contiguous()
-    sc = sinks.to(torch.float32).contiguous()
+    sc = sinks.contiguous()
     out = torch.empty((s_q, h_size, d_v), device=q_local.device, dtype=q_local.dtype)
     lse = torch.empty((s_q, h_size), device=q_local.device, dtype=torch.float32)
     if s_q == 0 or h_size == 0:
@@ -1196,9 +1399,109 @@ def cp_sparse_bwd_dkv_canonical_triton(
     return dk, dv
 
 
+def cp_indexpool_compress_triton(
+    k_all: Tensor,
+    group_token_starts: Tensor,
+    value_proj_w: Tensor,
+    gate_proj_w: Tensor,
+    position_bias: Tensor,
+    norm_weight: Tensor,
+    *,
+    eps: float = 1e-5,
+) -> Tensor:
+    """Pinned-tile deterministic FP32 4-token gated IndexPool key compression."""
+    _require_triton()
+    g_count = int(group_token_starts.shape[0])
+    d_idx = int(k_all.shape[-1])
+    out = torch.empty((g_count, d_idx), device=k_all.device, dtype=torch.float32)
+    if g_count == 0 or d_idx == 0:
+        return out
+    kc = k_all.contiguous()
+    gs = group_token_starts.to(torch.int64).contiguous()
+    vpw = value_proj_w.to(torch.float32).contiguous()
+    gpw = gate_proj_w.to(torch.float32).contiguous()
+    pb = position_bias.to(torch.float32).contiguous()
+    nw = norm_weight.to(torch.float32).contiguous()
+    with torch.cuda.device(k_all.device):
+        _hy41_cp_indexpool_compress_kernel[(g_count,)](
+            kc,
+            gs,
+            vpw,
+            gpw,
+            pb,
+            nw,
+            out,
+            g_count,
+            d_idx,
+            kc.stride(0),
+            kc.stride(1),
+            vpw.stride(0),
+            vpw.stride(1),
+            gpw.stride(0),
+            gpw.stride(1),
+            pb.stride(0),
+            pb.stride(1),
+            out.stride(0),
+            out.stride(1),
+            float(eps),
+            BLOCK_O=32,
+            BLOCK_K=32,
+            num_warps=2,
+            enable_fp_fusion=False,
+        )
+    return out
+
+
+def cp_indexpool_score_triton(
+    q_idx_local: Tensor,
+    q_weights_local: Tensor,
+    group_keys_global: Tensor,
+) -> Tensor:
+    """Pinned-tile deterministic FP32 multi-head ReLU-weighted indexer scoring."""
+    _require_triton()
+    s_q, h_idx, d_idx = q_idx_local.shape
+    g_count = int(group_keys_global.shape[0])
+    scores = torch.empty((s_q, g_count), device=q_idx_local.device, dtype=torch.float32)
+    if s_q == 0 or g_count == 0:
+        return scores
+    qc = q_idx_local.contiguous()
+    qwc = q_weights_local.to(torch.float32).contiguous()
+    gkc = group_keys_global.to(torch.float32).contiguous()
+    block_g = 32
+    num_g_tiles = triton.cdiv(g_count, block_g)
+    with torch.cuda.device(q_idx_local.device):
+        _hy41_cp_indexpool_score_kernel[(s_q * num_g_tiles,)](
+            qc,
+            qwc,
+            gkc,
+            scores,
+            s_q,
+            g_count,
+            h_idx,
+            d_idx,
+            num_g_tiles,
+            qc.stride(0),
+            qc.stride(1),
+            qc.stride(2),
+            qwc.stride(0),
+            qwc.stride(1),
+            gkc.stride(0),
+            gkc.stride(1),
+            scores.stride(0),
+            scores.stride(1),
+            BLOCK_G=block_g,
+            BLOCK_D=32,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return scores
+
+
 __all__ = [
     "CONTRACT",
     "CP_DSINK_KERNEL_ID",
+    "CP_INDEXPOOL_COMPRESS_KERNEL_ID",
+    "CP_INDEXPOOL_SCORE_KERNEL_ID",
     "CP_SPARSE_BWD_DQ_KERNEL_ID",
     "CP_SPARSE_FWD_KERNEL_ID",
     "CP_SWA_BWD_DKV_KERNEL_ID",
@@ -1207,6 +1510,8 @@ __all__ = [
     "_TRITON_AVAILABLE",
     "cp_bwd_prep_triton",
     "cp_dsink_reduce_triton",
+    "cp_indexpool_compress_triton",
+    "cp_indexpool_score_triton",
     "cp_sparse_bwd_dkv_canonical_triton",
     "cp_sparse_bwd_dq_triton",
     "cp_sparse_fwd_triton",

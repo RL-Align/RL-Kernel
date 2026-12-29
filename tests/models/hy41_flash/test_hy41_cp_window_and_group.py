@@ -55,6 +55,74 @@ def test_hy41_cp_shard_plan_and_validation_cpu():
         Hy41CPShardPlan.even(1024, cp_rank=4, cp_world_size=4)
     with pytest.raises(ValueError, match="cu_seqlens"):
         Hy41CPShardPlan.even(1024, cp_rank=0, cp_world_size=2, cu_seqlens=[0, 500])
+    with pytest.raises(ValueError, match="non-decreasing"):
+        Hy41CPShardPlan.even(10, cp_rank=0, cp_world_size=1, cu_seqlens=[0, 6, 4, 10])
+
+    # Fail-closed validation on sinks dtype/shape, v_local length, and window_size >= 1 (CPU).
+    plan_small = Hy41CPShardPlan.even(4, cp_rank=0, cp_world_size=1)
+    q = torch.randn(4, 4, 16, dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    sinks = torch.zeros(4, dtype=torch.float32)
+    idx = torch.full((4, 8), -1, dtype=torch.int32)
+
+    with pytest.raises(TypeError, match="sinks must have dtype torch.float32"):
+        hy41_cp_swa_attention(q, k, v, sinks.to(torch.bfloat16), plan=plan_small)
+    with pytest.raises(TypeError, match="sinks must have dtype torch.float32"):
+        hy41_cp_sparse_attention(q, k, v, sinks.to(torch.float64), idx, plan=plan_small)
+    with pytest.raises(ValueError, match="sinks must have shape"):
+        hy41_cp_swa_attention(q, k, v, torch.zeros(3, dtype=torch.float32), plan=plan_small)
+    with pytest.raises(ValueError, match="sinks must have shape"):
+        hy41_cp_sparse_attention(
+            q, k, v, torch.zeros((4, 1), dtype=torch.float32), idx, plan=plan_small
+        )
+    with pytest.raises(ValueError, match="local shard length mismatch"):
+        hy41_cp_swa_attention(q, k, v[:3], sinks, plan=plan_small)
+    with pytest.raises(ValueError, match="local shard length mismatch"):
+        hy41_cp_sparse_attention(q, k, v[:2], sinks, idx, plan=plan_small)
+    with pytest.raises(ValueError, match="window_size must be >= 1"):
+        hy41_cp_swa_attention(q, k, v, sinks, plan=plan_small, window_size=0)
+    with pytest.raises(ValueError, match="window_size must be >= 1"):
+        hy41_cp_swa_attention(q, k, v, sinks, plan=plan_small, window_size=-5)
+
+
+def test_hy41_cp_indexpool_sample_relative_no_leak_cu_0_5_10_cpu():
+    """Verify cu_seqlens=[0, 5, 10] never lets query 8 attend to token 4 of sample 0."""
+    torch.manual_seed(3105)
+    plan = Hy41CPShardPlan.even(10, cp_rank=0, cp_world_size=1, cu_seqlens=[0, 5, 10])
+    h_idx, d_idx = 4, 16
+    k_idx = torch.randn(10, d_idx, dtype=torch.bfloat16)
+    q_idx = torch.randn(10, h_idx, d_idx, dtype=torch.bfloat16)
+    qw = torch.ones(10, h_idx, dtype=torch.float32)
+    vp_w = torch.randn(d_idx, d_idx, dtype=torch.float32) * 0.1
+    gp_w = torch.randn(d_idx, d_idx, dtype=torch.float32) * 0.1
+    pb = torch.randn(4, d_idx, dtype=torch.float32) * 0.1
+    nw = torch.ones(d_idx, dtype=torch.float32)
+
+    gk = cp_indexpool_compress_fp32(k_idx, vp_w, gp_w, pb, nw, plan=plan)
+    # Two complete groups: [0,1,2,3] for sample 0 and [5,6,7,8] for sample 1.
+    assert gk.shape == (2, d_idx)
+    sel = cp_indexpool_select_global(q_idx, qw, gk, plan=plan, prior_group_budget=4)
+
+    # Query 8 (local pos 3 in sample 1 [5, 10)): own group is [5, 6, 7, 8], NO prior groups!
+    q8_valid = [int(v) for v in sel[8].tolist() if v >= 0]
+    assert q8_valid == [5, 6, 7, 8], f"query 8 leaked outside sample 1: {q8_valid}"
+    # Query 9 (local pos 4 in sample 1): prior group [5,6,7,8] + own [9].
+    q9_valid = [int(v) for v in sel[9].tolist() if v >= 0]
+    assert q9_valid == [5, 6, 7, 8, 9], f"query 9 leaked outside sample 1: {q9_valid}"
+    # Every query in sample 1 only references tokens in [5, g_pos], and sample 0 in [0, g_pos].
+    for qi in range(10):
+        s_lo = 0 if qi < 5 else 5
+        vals = [int(v) for v in sel[qi].tolist() if v >= 0]
+        assert all(s_lo <= v <= qi for v in vals), f"query {qi} out of [{s_lo}, {qi}]: {vals}"
+
+    # Mutating sample 0 keys must NOT affect sample 1's group key or selections!
+    k_idx_mut = k_idx.clone()
+    k_idx_mut[:5] = 99.0
+    gk_mut = cp_indexpool_compress_fp32(k_idx_mut, vp_w, gp_w, pb, nw, plan=plan)
+    assert torch.equal(gk[1], gk_mut[1])
+    sel_mut = cp_indexpool_select_global(q_idx, qw, gk_mut, plan=plan, prior_group_budget=4)
+    assert torch.equal(sel[5:], sel_mut[5:])
 
 
 def _cp_swa_worker(rank: int, world_size: int, init_method: str, total_len: int, cu_seqlens, q_out):
@@ -164,7 +232,17 @@ def _cp_swa_worker(rank: int, world_size: int, init_method: str, total_len: int,
             dist.destroy_process_group()
 
 
-def _cp_indexpool_worker(rank: int, world_size: int, init_method: str, total_len: int, q_out):
+def _cp_indexpool_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    total_len: int,
+    cu_seqlens,
+    h_idx: int,
+    d_idx: int,
+    near_ties: bool,
+    q_out,
+):
     try:
         os.environ["MASTER_ADDR"] = "127.0.0.1"
         torch.cuda.set_device(rank)
@@ -172,13 +250,23 @@ def _cp_indexpool_worker(rank: int, world_size: int, init_method: str, total_len
         dist.init_process_group(
             backend="nccl", init_method=init_method, world_size=world_size, rank=rank
         )
-        torch.manual_seed(3150 + total_len)
+        torch.manual_seed(3150 + total_len + h_idx * 17 + (1 if near_ties else 0))
         num_heads, d_qk, d_v = 4, 128, 128
-        h_idx, d_idx = 4, 64
 
-        # Full sequence > 2,048 tokens with non-multiple-of-4 CP shards (e.g., 2060 / 4 = 515)!
-        k_idx_full = torch.randn(total_len, d_idx, device=dev, dtype=torch.bfloat16)
-        q_idx_full = torch.randn(total_len, h_idx, d_idx, device=dev, dtype=torch.bfloat16)
+        if near_ties:
+            # Construct near-tie keys where 1-ULP SGEMM drift would flip Top-511 choices!
+            base_k = torch.randn(1, d_idx, device=dev, dtype=torch.float32) * 0.5
+            k_idx_full = (
+                base_k + torch.randn(total_len, d_idx, device=dev, dtype=torch.float32) * 1e-4
+            ).contiguous()
+            base_q = torch.randn(1, h_idx, d_idx, device=dev, dtype=torch.float32) * 0.5
+            q_idx_full = (
+                base_q
+                + torch.randn(total_len, h_idx, d_idx, device=dev, dtype=torch.float32) * 1e-4
+            ).contiguous()
+        else:
+            k_idx_full = torch.randn(total_len, d_idx, device=dev, dtype=torch.bfloat16)
+            q_idx_full = torch.randn(total_len, h_idx, d_idx, device=dev, dtype=torch.bfloat16)
         qw_full = torch.rand(total_len, h_idx, device=dev, dtype=torch.float32) + 0.1
         vp_w = torch.randn(d_idx, d_idx, device=dev, dtype=torch.float32) * 0.1
         gp_w = torch.randn(d_idx, d_idx, device=dev, dtype=torch.float32) * 0.1
@@ -191,8 +279,8 @@ def _cp_indexpool_worker(rank: int, world_size: int, init_method: str, total_len
         sinks = torch.linspace(0.3, 1.5, num_heads, device=dev, dtype=torch.float32)
         dy_full = torch.randn(total_len, num_heads, d_v, device=dev, dtype=torch.bfloat16) * 2.0
 
-        plan_cp = Hy41CPShardPlan.even(total_len, rank, world_size)
-        plan_1 = Hy41CPShardPlan.even(total_len, 0, 1)
+        plan_cp = Hy41CPShardPlan.even(total_len, rank, world_size, cu_seqlens=cu_seqlens)
+        plan_1 = Hy41CPShardPlan.even(total_len, 0, 1, cu_seqlens=cu_seqlens)
         s0, s1 = plan_cp.local_start, plan_cp.local_end
 
         # 1. Cross-rank 4-token FP32 IndexPool compression: CP vs CP1 bitwise equality!
@@ -214,17 +302,28 @@ def _cp_indexpool_worker(rank: int, world_size: int, init_method: str, total_len
         assert idx_cp.shape == (plan_cp.local_len, HY41_INDEX_BUDGET)
         idx_match = bool(torch.equal(idx_cp, idx_1[s0:s1]))
 
-        # Negative control on rank >= 1: rank-local Top-K MUST diverge from global Top-511+own!
+        # Verify strict sample-boundary confinement for every local query!
+        g_pos_all, s_start_all, _ = plan_cp.global_sample_bounds(dev)
+        g_pos_l = g_pos_all[s0:s1].unsqueeze(1)
+        s_start_l = s_start_all[s0:s1].unsqueeze(1)
+        valid_mask = idx_cp >= 0
+        no_cross_sample_leak = bool(
+            (~valid_mask | ((idx_cp >= s_start_l) & (idx_cp <= g_pos_l))).all()
+        )
+
+        # Negative control on rank >= 1 (when at least one local query has a cross-rank candidate).
         neg_rank_local_diff = True
         if rank >= 1:
-            idx_local_only = cp_indexpool_select_global(
-                q_idx_full[s0:s1],
-                qw_full[s0:s1],
-                gk_cp,
-                plan=plan_cp,
-                buggy_rank_local_only=True,
-            )
-            neg_rank_local_diff = not bool(torch.equal(idx_local_only, idx_1[s0:s1]))
+            has_cross_rank_cand = bool((s_start_all[s0:s1] < s0).any())
+            if has_cross_rank_cand:
+                idx_local_only = cp_indexpool_select_global(
+                    q_idx_full[s0:s1],
+                    qw_full[s0:s1],
+                    gk_cp,
+                    plan=plan_cp,
+                    buggy_rank_local_only=True,
+                )
+                neg_rank_local_diff = not bool(torch.equal(idx_local_only, idx_1[s0:s1]))
 
         # 3. Cross-rank sparse KV gather + canonical atomic-free backward: CP vs CP1 bitwise!
         q_l = q_full[s0:s1].detach().clone().requires_grad_(True)
@@ -245,12 +344,43 @@ def _cp_indexpool_worker(rank: int, world_size: int, init_method: str, total_len
         )
         (out_1 * dy_full).sum().backward()
 
+        # Packed isolation check on rank 0: sample 1 inside packed run must match standalone!
+        packed_iso_match = True
+        if rank == 0 and cu_seqlens is not None and len(cu_seqlens) >= 3:
+            a1, b1 = cu_seqlens[1], cu_seqlens[2]
+            plan_s1 = Hy41CPShardPlan.even(b1 - a1, 0, 1)
+            gk_s1 = cp_indexpool_compress_fp32(
+                k_idx_full[a1:b1], vp_w, gp_w, pos_bias, norm_w, plan=plan_s1
+            )
+            idx_s1 = cp_indexpool_select_global(
+                q_idx_full[a1:b1], qw_full[a1:b1], gk_s1, plan=plan_s1
+            )
+            q_s1 = q_full[a1:b1].detach().clone().requires_grad_(True)
+            k_s1 = k_full[a1:b1].detach().clone().requires_grad_(True)
+            v_s1 = v_full[a1:b1].detach().clone().requires_grad_(True)
+            s_s1 = sinks.detach().clone().requires_grad_(True)
+            out_s1, lse_s1 = hy41_cp_sparse_attention(
+                q_s1, k_s1, v_s1, s_s1, idx_s1, plan=plan_s1, return_lse=True
+            )
+            (out_s1 * dy_full[a1:b1]).sum().backward()
+            shifted_idx = torch.where(idx_s1 >= 0, idx_s1 + a1, idx_s1)
+            packed_iso_match = bool(
+                torch.equal(idx_1[a1:b1], shifted_idx)
+                and (_bits(out_1[a1:b1]) == _bits(out_s1)).all()
+                and (_bits(lse_1[a1:b1]) == _bits(lse_s1)).all()
+                and (_bits(q_1.grad[a1:b1]) == _bits(q_s1.grad)).all()
+                and (_bits(k_1.grad[a1:b1]) == _bits(k_s1.grad)).all()
+                and (_bits(v_1.grad[a1:b1]) == _bits(v_s1.grad)).all()
+            )
+
         q_out.put(
             {
                 "ok": True,
                 "rank": rank,
                 "gk_match": gk_match,
                 "idx_match": idx_match,
+                "no_cross_sample_leak": no_cross_sample_leak,
+                "packed_iso_match": packed_iso_match,
                 "neg_rank_local_diff": neg_rank_local_diff,
                 "out_match": bool((_bits(out_l) == _bits(out_1[s0:s1])).all()),
                 "lse_match": bool((_bits(lse_l) == _bits(lse_1[s0:s1])).all()),
@@ -418,10 +548,11 @@ def test_hy41_cp4_swa_512_multi_hop_halo_and_packed_samples_bitwise_equal_to_cp1
 @_requires_gpus(2)
 def test_hy41_cp2_indexpool_4tok_and_global_top511_sparse_mla_bitwise_equal_to_cp1():
     # 2,060 tokens (> 2,048!) split across CP2 = [1030, 1030] -> boundary splits a 4-tok group!
-    results = _run_mp(_cp_indexpool_worker, 2, (2060,))
+    results = _run_mp(_cp_indexpool_worker, 2, (2060, None, 4, 64, False))
     for r in results:
         assert r["ok"], r.get("traceback")
-        assert r["gk_match"] and r["idx_match"] and r["neg_rank_local_diff"]
+        assert r["gk_match"] and r["idx_match"] and r["no_cross_sample_leak"]
+        assert r["neg_rank_local_diff"]
         assert r["out_match"] and r["lse_match"]
         assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
 
@@ -429,12 +560,77 @@ def test_hy41_cp2_indexpool_4tok_and_global_top511_sparse_mla_bitwise_equal_to_c
 @_requires_gpus(4)
 def test_hy41_cp4_indexpool_4tok_and_global_top511_sparse_mla_bitwise_equal_to_cp1():
     # 2,060 tokens (> 2,048) across CP4 = [515]*4 -> EVERY boundary splits a 4-tok group!
-    results = _run_mp(_cp_indexpool_worker, 4, (2060,))
+    results = _run_mp(_cp_indexpool_worker, 4, (2060, None, 4, 64, False))
     for r in results:
         assert r["ok"], r.get("traceback")
-        assert r["gk_match"] and r["idx_match"] and r["neg_rank_local_diff"]
+        assert r["gk_match"] and r["idx_match"] and r["no_cross_sample_leak"]
+        assert r["neg_rank_local_diff"]
         assert r["out_match"] and r["lse_match"]
         assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
+
+
+@_requires_gpus(4)
+def test_hy41_cp4_indexpool_packed_non_mult4_zero_leak_and_bitwise_cp1():
+    # Packed non-multiple-of-4 samples: [0, 1030, 2060] across CP4 (515/rank).
+    # Sample 0 has 1030 tokens (1030 % 4 = 2) and spans ranks 0..1; sample 1 starts at 1030
+    # and spans ranks 2..3. Must have 0 cross-sample leakage and bitwise match standalone sample 1!
+    results = _run_mp(_cp_indexpool_worker, 4, (2060, [0, 1030, 2060], 4, 64, False))
+    for r in results:
+        assert r["ok"], r.get("traceback")
+        assert r["gk_match"] and r["idx_match"] and r["no_cross_sample_leak"]
+        assert r["packed_iso_match"] and r["neg_rank_local_diff"]
+        assert r["out_match"] and r["lse_match"]
+        assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
+
+
+@_requires_gpus(4)
+def test_hy41_cp4_indexpool_16h_128d_near_ties_bitwise_equal_to_cp1():
+    # Real Hy4.1-flash IndexPool (16H x 128D) with near-tie group keys and >2048 tokens.
+    # Pinned-tile FP32 Triton compress + score must match CP1 bitwise on every rank.
+    results = _run_mp(_cp_indexpool_worker, 4, (2060, None, 16, 128, True))
+    for r in results:
+        assert r["ok"], r.get("traceback")
+        assert r["gk_match"] and r["idx_match"] and r["no_cross_sample_leak"]
+        assert r["neg_rank_local_diff"]
+        assert r["out_match"] and r["lse_match"]
+        assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
+
+
+@_requires_gpus(1)
+def test_hy41_cp_indexpool_triton_compress_score_fp64_accuracy_and_cu_0_5_10():
+    """Verify Triton compress/score vs FP64 reference and cu_seqlens=[0,5,10] on GPU."""
+    from rl_engine.backends.shared.triton.hy41_flash.cp_attn import cp_indexpool_score_triton
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(3188)
+    plan = Hy41CPShardPlan.even(10, 0, 1, cu_seqlens=[0, 5, 10])
+    h_idx, d_idx = 16, 128
+    k_idx = torch.randn(10, d_idx, device=dev, dtype=torch.bfloat16)
+    q_idx = torch.randn(10, h_idx, d_idx, device=dev, dtype=torch.bfloat16)
+    qw = torch.rand(10, h_idx, device=dev, dtype=torch.float32) + 0.1
+    vp_w = torch.randn(d_idx, d_idx, device=dev, dtype=torch.float32) * 0.1
+    gp_w = torch.randn(d_idx, d_idx, device=dev, dtype=torch.float32) * 0.1
+    pb = torch.randn(4, d_idx, device=dev, dtype=torch.float32) * 0.1
+    nw = torch.linspace(0.8, 1.2, d_idx, device=dev, dtype=torch.float32)
+
+    gk = cp_indexpool_compress_fp32(k_idx, vp_w, gp_w, pb, nw, plan=plan)
+    assert gk.shape == (2, d_idx)
+    # Exact FP64 reference for the two within-sample 4-token groups [0..3] and [5..8].
+    grouped = torch.stack([k_idx[0:4], k_idx[5:9]], dim=0).double()
+    vals = torch.nn.functional.linear(grouped, vp_w.double())
+    gates = torch.nn.functional.linear(grouped, gp_w.double()) + pb.double()[None, :, :]
+    pooled = (vals * torch.softmax(gates, dim=1)).sum(dim=1)
+    gk_ref = pooled * torch.rsqrt(pooled.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * nw.double()
+    assert torch.allclose(gk, gk_ref.float(), atol=1e-5, rtol=1e-5)
+
+    scores = cp_indexpool_score_triton(q_idx, qw, gk)
+    head_ref = torch.einsum("qhd,gd->qhg", q_idx.double(), gk.double())
+    scores_ref = (torch.relu(head_ref) * qw.double().unsqueeze(-1)).sum(dim=1)
+    assert torch.allclose(scores, scores_ref.float(), atol=1e-4, rtol=1e-5)
+
+    sel = cp_indexpool_select_global(q_idx, qw, gk, plan=plan, prior_group_budget=4)
+    assert [int(v) for v in sel[8].tolist() if v >= 0] == [5, 6, 7, 8]
+    assert [int(v) for v in sel[9].tolist() if v >= 0] == [5, 6, 7, 8, 9]
 
 
 @_requires_gpus(1)
