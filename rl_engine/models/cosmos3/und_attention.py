@@ -53,15 +53,18 @@ def und_causal_attention(
     )
     if readback is not None:
         info = result.provenance
-        api = importlib.import_module(info["fa_api_source"])
+        source = info["fa_api_source"]
+        if not isinstance(source, str):
+            raise TypeError("expected a string FA4 API source")
+        api = importlib.import_module(source)
         getter = getattr(getattr(api, "utils", None), "_get_bwd_pack_gqa_override", None)
-        override = getter() if getter is not None else "backend"
+        override = getter() if getter is not None else "unknown"
         readback(
             operator="text_attention",
             dtype=q.dtype,
             shape=(16, 8, 128),
             kernel_id=(
-                f"{info['fa_api_source']}.flash_attn_func@{info['fa_package_version']}"
+                f"{source}.flash_attn_func@{info['fa_package_version']}"
                 f"/{info['strict_schedule']}/causal=True/pack_gqa=True"
                 f"/bwd_pack_gqa_override={override}"
                 f"/num_splits={info['num_splits']}/deterministic={info['deterministic_backward']}"

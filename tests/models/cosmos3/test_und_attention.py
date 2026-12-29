@@ -2,6 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import json
+import os
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -20,6 +21,63 @@ def test_reject_bad_lengths():
     for lengths in ((), (3,), (0,), (True,), (1, 2)):
         with pytest.raises(ValueError, match="lengths"):
             und_causal_attention(None, q, k, k, und_lengths=lengths, gen_k=k)
+
+
+def _check_override(kernel_id):
+    requested = os.getenv("FLASH_ATTENTION_BWD_PACK_GQA")
+    if requested in (None, ""):
+        assert "/bwd_pack_gqa_override=" in kernel_id
+        return
+    expected = None if requested == "auto" else int(requested)
+    assert f"/bwd_pack_gqa_override={expected}/" in kernel_id
+
+
+def test_explicit_override_readback(monkeypatch):
+    monkeypatch.setenv("FLASH_ATTENTION_BWD_PACK_GQA", "0")
+    _check_override("fa4/bwd_pack_gqa_override=0/num_splits=1")
+    for value in ("unknown", "backend", "1", "00", "None"):
+        with pytest.raises(AssertionError):
+            _check_override(f"fa4/bwd_pack_gqa_override={value}/num_splits=1")
+    monkeypatch.setenv("FLASH_ATTENTION_BWD_PACK_GQA", "auto")
+    _check_override("fa4/bwd_pack_gqa_override=None/num_splits=1")
+
+
+def test_readback_provider(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    info = {
+        "fa_api_source": 42,
+        "fa_package_version": "test",
+        "strict_schedule": "test",
+        "num_splits": 1,
+        "deterministic_backward": True,
+    }
+    q = torch.empty(1, 2, 16, 128, dtype=torch.bfloat16)
+    k = q[:, :, :8]
+    core = Mock()
+    core.forward_bshd_with_lse.return_value = SimpleNamespace(out=q, provenance=info)
+    records = []
+
+    def run():
+        und_causal_attention(
+            core,
+            q,
+            k,
+            k,
+            und_lengths=(2,),
+            gen_k=k,
+            readback=lambda **kwargs: records.append(kwargs),
+        )
+
+    with pytest.raises(TypeError, match="API source"):
+        run()
+    info["fa_api_source"] = "math"  # No provider-specific getter.
+    run()
+    assert "/bwd_pack_gqa_override=unknown/" in records[0]["kernel_id"]
+    monkeypatch.setenv("FLASH_ATTENTION_BWD_PACK_GQA", "0")
+    with pytest.raises(AssertionError):
+        _check_override(records[0]["kernel_id"])
 
 
 def _bits(a, b):
@@ -98,7 +156,7 @@ def _check(core, samples, seeds):
         _bits(values, saved[1])
         assert records[0]["operator"] == "text_attention"
         assert "flash_attn_func" in records[0]["kernel_id"]
-        assert "/bwd_pack_gqa_override=" in records[0]["kernel_id"]
+        _check_override(records[0]["kernel_id"])
         return (out, *torch.autograd.grad(out, leaves, dy))
 
     def pad(t):
