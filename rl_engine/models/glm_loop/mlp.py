@@ -18,9 +18,11 @@ Contract ``glm54-mlp-v1``:
   - ``triton_tree``: reuses ``rl_engine.backends.shared.triton.gemm.det_gemm._triton_tree_gemm``
     (canonical 32-wide FP32-leaf / BF16-node midpoint K-tree) on any CUDA architecture
     including SM120 Blackwell.
-- Because the midpoint K-tree splits a fused ``[gate; up]`` projection cleanly at
-  ``I`` and ``swiglu_packed_*`` matches ``swiglu_*`` bit-for-bit, fused and unfused
-  forward outputs and gradients agree byte-for-byte.
+- Because ``swiglu_packed_*`` matches ``swiglu_*`` bit-for-bit, the midpoint K-tree
+  splits aligned ``[gate; up]`` backward cleanly at ``I`` on ``triton_tree``, and
+  fused ``dX`` explicitly splits at ``I`` on ``sm90`` (or unaligned ``I``) to match
+  the unfused BF16 rounding boundary, fused and unfused forward outputs and gradients
+  agree byte-for-byte on both ``sm90`` and ``triton_tree``.
 """
 
 from __future__ import annotations
@@ -258,9 +260,10 @@ class _Glm54SwiGLUMLPFn(torch.autograd.Function):
                 d_gate_up: Tensor | None = None
                 if ctx.needs_input_grad[0]:
                     inter = d_gate.shape[1]
-                    if 2 * inter <= 32:
-                        # Preserve the unfused half-result BF16 rounding boundary when
-                        # 2 * I <= 32 fits inside a single 32-wide K-tree leaf.
+                    if gemm_backend == "sm90" or inter < 32 or (inter % 32) != 0:
+                        # Match the unfused half-result BF16 rounding boundary whenever a
+                        # single K=2*I GEMM would not split cleanly at I (always on SM90
+                        # cuBLASLt/det_gemm, and on triton_tree when I < 32 or I % 32 != 0).
                         dx_gate = _det_linear_dx(d_gate, fused_c[:inter], gemm_backend=gemm_backend)
                         dx_up = _det_linear_dx(d_up, fused_c[inter:], gemm_backend=gemm_backend)
                         dx = (dx_gate + dx_up).reshape(ctx.orig_shape)

@@ -365,3 +365,82 @@ def test_glm54_mlp_small_intermediate_fused_vs_unfused_dx_bitwise():
 
     _assert_bytes(yu.detach(), yf.detach())
     _assert_bytes(dxu, dxf)
+
+
+@_REQUIRES_CUDA
+def test_glm54_mlp_sm90_cublaslt_and_unaligned_fused_vs_unfused_dx_bitwise(monkeypatch):
+    """Fused and unfused dX must share exact BF16 rounding on SM90 cuBLASLt and unaligned I."""
+    from rl_engine.models.glm_loop import mlp as mlp_mod
+
+    # 1. Unaligned intermediate width (I = 40, 2*I = 80 > 32, I % 32 != 0) on triton_tree.
+    g = torch.Generator(device="cuda").manual_seed(2340)
+    x_ua = torch.randn((8, 64), device="cuda", generator=g).bfloat16()
+    wg_ua, wu_ua, wd_ua = _make_weights(64, 40, seed=2341)
+    wf_ua = torch.cat((wg_ua, wu_ua), dim=0).contiguous()
+    dy_ua = torch.randn((8, 64), device="cuda", generator=g).bfloat16()
+
+    xu = x_ua.clone().requires_grad_(True)
+    (dxu,) = torch.autograd.grad(glm54_mlp(xu, wg_ua, wu_ua, wd_ua), (xu,), dy_ua)
+    xf = x_ua.clone().requires_grad_(True)
+    (dxf,) = torch.autograd.grad(
+        glm54_mlp(xf, None, None, wd_ua, fused_gate_up_weight=wf_ua), (xf,), dy_ua
+    )
+    _assert_bytes(dxu, dxf)
+
+    # 2. Simulated SM90 cuBLASLt path (full-K FP32 accumulation + single BF16 cast) on I = 64
+    #    (2*I = 128 > 32): construct values where single-GEMM K=2*I rounds differently from
+    #    bf16(d_gate @ W_gate) + bf16(d_up @ W_up), and verify fused matches unfused bit-for-bit.
+    calls: list[tuple[int, int]] = []
+
+    def _sim_sm90_fwd(a: torch.Tensor, w: torch.Tensor, *, native_op=None) -> torch.Tensor:
+        del native_op
+        return (a.float() @ w.float().t()).bfloat16()
+
+    def _sim_sm90_dx(grad_out: torch.Tensor, w: torch.Tensor, *, native_op=None) -> torch.Tensor:
+        del native_op
+        calls.append((int(grad_out.shape[1]), int(w.shape[0])))
+        return (grad_out.float() @ w.float()).bfloat16()
+
+    def _sim_sm90_dw(a: torch.Tensor, grad_out: torch.Tensor, *, native_op=None) -> torch.Tensor:
+        del native_op
+        return (grad_out.float().t() @ a.float()).bfloat16()
+
+    monkeypatch.setattr(
+        mlp_mod, "resolve_mlp_gemm_backend", lambda device=None, backend=None: "sm90"
+    )
+    monkeypatch.setattr(mlp_mod, "det_gemm_linear", _sim_sm90_fwd)
+    monkeypatch.setattr(mlp_mod, "det_gemm_linear_input_gradient", _sim_sm90_dx)
+    monkeypatch.setattr(mlp_mod, "det_gemm_linear_weight_gradient", _sim_sm90_dw)
+
+    inter = 64
+    hidden = 64
+    x_s = torch.randn((4, hidden), device="cuda", generator=g).bfloat16()
+    wg_s, wu_s, wd_s = _make_weights(hidden, inter, seed=2364)
+    wf_s = torch.cat((wg_s, wu_s), dim=0).contiguous()
+    dy_s = torch.randn((4, hidden), device="cuda", generator=g).bfloat16()
+
+    # Confirm the two rounding modes genuinely differ on this input (non-vacuous test).
+    d_act_chk = _sim_sm90_dx(dy_s, wd_s)
+    gu_chk = _sim_sm90_fwd(x_s, wf_s)
+    dg_chk, du_chk = mlp_mod._C.swiglu_packed_backward(d_act_chk, gu_chk)
+    dx_single_k = _sim_sm90_dx(torch.cat((dg_chk, du_chk), dim=-1), wf_s)
+    dx_split_k = _sim_sm90_dx(dg_chk, wg_s) + _sim_sm90_dx(du_chk, wu_s)
+    assert not torch.equal(
+        dx_single_k.view(torch.uint16), dx_split_k.view(torch.uint16)
+    ), "test input should distinguish single-K vs split-K BF16 rounding"
+
+    calls.clear()
+    xu_s = x_s.clone().requires_grad_(True)
+    yu_s = glm54_mlp(xu_s, wg_s, wu_s, wd_s, backend="sm90")
+    (dxu_s,) = torch.autograd.grad(yu_s, (xu_s,), dy_s)
+    calls_unfused = list(calls)
+
+    calls.clear()
+    xf_s = x_s.clone().requires_grad_(True)
+    yf_s = glm54_mlp(xf_s, None, None, wd_s, fused_gate_up_weight=wf_s, backend="sm90")
+    (dxf_s,) = torch.autograd.grad(yf_s, (xf_s,), dy_s)
+    calls_fused = list(calls)
+
+    assert calls_fused == calls_unfused == [(hidden, hidden), (inter, inter), (inter, inter)]
+    _assert_bytes(yu_s.detach(), yf_s.detach())
+    _assert_bytes(dxu_s, dxf_s)
