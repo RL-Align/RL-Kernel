@@ -82,6 +82,7 @@ torch::Tensor linear_logp_logits_bf16_to_dlogits(torch::Tensor logits,
 torch::Tensor rope_apply_sm90(torch::Tensor x, torch::Tensor cos, torch::Tensor sin, double sin_sign);
 torch::Tensor embedding_sm90_forward(torch::Tensor token_ids, torch::Tensor weight);
 torch::Tensor embedding_sm90_forward_fp32(torch::Tensor token_ids, torch::Tensor weight);
+torch::Tensor embedding_sm90_backward(torch::Tensor token_ids, torch::Tensor grad_output, int64_t vocab_size);
 torch::Tensor lm_head_sm90_forward(torch::Tensor hidden,
                                    torch::Tensor weight,
                                    torch::optional<torch::Tensor> bias);
@@ -267,10 +268,70 @@ std::vector<torch::Tensor> swiglu_backward_cuda(
     torch::Tensor dy,
     torch::Tensor gate,
     torch::Tensor up);
+torch::Tensor inkling2_shared_weight_grad_forward(
+    torch::Tensor gradients, int64_t shard_start, int64_t shard_end);
+torch::Tensor inkling2_shared_weight_grad_backward(
+    torch::Tensor grad_output, int64_t visits, int64_t full_rows, int64_t elements,
+    int64_t shard_start, int64_t shard_end);
 torch::Tensor swiglu_packed_forward_cuda(torch::Tensor gate_up);
+torch::Tensor inkling2_attention_o_residual_forward(
+    torch::Tensor attention,
+    torch::Tensor residual,
+    torch::Tensor weight,
+    torch::Tensor bias);
+std::vector<torch::Tensor> inkling2_attention_o_residual_backward(
+    torch::Tensor dy,
+    torch::Tensor attention,
+    torch::Tensor residual,
+    torch::Tensor weight,
+    bool need_bias);
+torch::Tensor inkling2_visit_state_clone(torch::Tensor source);
+torch::Tensor inkling2_dynamic_kv_conv_forward(
+    torch::Tensor x, torch::Tensor coefficients, torch::Tensor state);
+std::vector<torch::Tensor> inkling2_dynamic_kv_conv_forward_with_state(
+    torch::Tensor x, torch::Tensor coefficients, torch::Tensor state);
+std::vector<torch::Tensor> inkling2_dynamic_kv_conv_backward(
+    torch::Tensor grad_output, torch::Tensor x, torch::Tensor coefficients, torch::Tensor state);
+std::tuple<torch::Tensor, torch::Tensor> inkling2_router_forward(
+    torch::Tensor logits, torch::Tensor selection_bias, int64_t top_k, double route_scale);
+torch::Tensor inkling2_short_conv_forward(torch::Tensor x, torch::Tensor weight, torch::Tensor state);
+std::vector<torch::Tensor> inkling2_short_conv_forward_with_state(
+    torch::Tensor x, torch::Tensor weight, torch::Tensor state);
+std::vector<torch::Tensor> inkling2_short_conv_backward(
+    torch::Tensor grad_output, torch::Tensor x, torch::Tensor weight, torch::Tensor state);
+torch::Tensor inkling2_grouped_gemm_forward(
+    torch::Tensor tokens,
+    torch::Tensor expert_indices,
+    torch::Tensor expert_weights,
+    torch::Tensor bias);
+std::vector<torch::Tensor> inkling2_grouped_gemm_backward(
+    torch::Tensor dy,
+    torch::Tensor tokens,
+    torch::Tensor expert_indices,
+    torch::Tensor expert_weights,
+    bool need_bias);
 std::vector<torch::Tensor> swiglu_packed_backward_cuda(
     torch::Tensor dy,
     torch::Tensor gate_up);
+std::vector<torch::Tensor> inkling2_expert_gate_up_forward(
+    torch::Tensor hidden,
+    torch::Tensor gate_weight,
+    torch::Tensor up_weight,
+    torch::Tensor gate_bias,
+    torch::Tensor up_bias,
+    double gate_cap,
+    double up_cap);
+std::vector<torch::Tensor> inkling2_expert_gate_up_backward(
+    torch::Tensor dy,
+    torch::Tensor hidden,
+    torch::Tensor gate_weight,
+    torch::Tensor up_weight,
+    torch::Tensor gate_pre,
+    torch::Tensor up_pre,
+    double gate_cap,
+    double up_cap,
+    bool need_gate_bias,
+    bool need_up_bias);
 
 // Fused shared-expert fc1 + SwiGLU (csrc/cuda/moe/fused_shared_expert_mlp.cu)
 torch::Tensor fused_shared_expert_fc1_swiglu(torch::Tensor x, torch::Tensor w_fc1);
@@ -487,6 +548,15 @@ std::vector<torch::Tensor> deterministic_attention_backward(
     bool causal,
     double scale,
     torch::optional<torch::Tensor> key_padding_mask);
+std::vector<torch::Tensor> inkling2_full_attention_forward(
+    torch::Tensor query, torch::Tensor key, torch::Tensor value, torch::Tensor relative_bias,
+    torch::Tensor sink, torch::Tensor output_gate, torch::Tensor query_documents,
+    torch::Tensor key_documents, bool causal, double scale);
+std::vector<torch::Tensor> inkling2_full_attention_backward(
+    torch::Tensor grad_output, torch::Tensor query, torch::Tensor key, torch::Tensor value,
+    torch::Tensor probabilities, torch::Tensor pre_gate, torch::Tensor sink_probability,
+    torch::Tensor relative_bias, torch::Tensor sink, torch::Tensor output_gate,
+    torch::Tensor query_documents, torch::Tensor key_documents, bool causal, double scale);
 
 #if defined(KERNEL_ALIGN_WITH_ROCM)
 torch::Tensor deterministic_rope_apply_rocm(
@@ -1039,11 +1109,44 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("silu_forward", &silu_forward, "Batch-invariant SiLU forward CUDA");
     m.def("silu_backward", &silu_backward, "Batch-invariant SiLU backward CUDA");
     m.def("swiglu_forward", &swiglu_forward, "Batch-invariant SwiGLU forward CUDA");
+    m.def("inkling2_grouped_gemm_forward", &inkling2_grouped_gemm_forward,
+          "Inkling 2 Mini native CUDA grouped expert GEMM forward");
+    m.def("inkling2_grouped_gemm_backward", &inkling2_grouped_gemm_backward,
+          "Inkling 2 Mini native CUDA grouped expert GEMM backward");
+    m.def("inkling2_attention_o_residual_forward", &inkling2_attention_o_residual_forward,
+          "Inkling 2 Mini native CUDA attention O residual forward");
+    m.def("inkling2_attention_o_residual_backward", &inkling2_attention_o_residual_backward,
+          "Inkling 2 Mini native CUDA attention O residual backward");
+    m.def("inkling2_shared_weight_grad_forward", &inkling2_shared_weight_grad_forward,
+          "Inkling 2 Mini native CUDA shared-weight gradient fold");
+    m.def("inkling2_shared_weight_grad_backward", &inkling2_shared_weight_grad_backward,
+          "Inkling 2 Mini native CUDA shared-weight gradient backward");
     m.def("swiglu_backward", &swiglu_backward, "Batch-invariant SwiGLU backward CUDA");
+    m.def("inkling2_dynamic_kv_conv_forward", &inkling2_dynamic_kv_conv_forward,
+          "Inkling 2 Mini CUDA dynamic K/V convolution forward");
+    m.def("inkling2_dynamic_kv_conv_forward_with_state",
+          &inkling2_dynamic_kv_conv_forward_with_state,
+          "Inkling 2 Mini CUDA dynamic K/V convolution forward with next state");
+    m.def("inkling2_dynamic_kv_conv_backward", &inkling2_dynamic_kv_conv_backward,
+          "Inkling 2 Mini CUDA dynamic K/V convolution backward");
+    m.def("inkling2_router_forward", &inkling2_router_forward,
+          "Inkling 2 Mini CUDA deterministic sigmoid top-k router");
+    m.def("inkling2_short_conv_forward", &inkling2_short_conv_forward,
+          "Inkling 2 Mini CUDA causal short convolution forward");
+    m.def("inkling2_short_conv_forward_with_state", &inkling2_short_conv_forward_with_state,
+          "Inkling 2 Mini CUDA causal short convolution forward with next state");
+    m.def("inkling2_short_conv_backward", &inkling2_short_conv_backward,
+          "Inkling 2 Mini CUDA causal short convolution backward");
     m.def("swiglu_packed_forward", &swiglu_packed_forward,
           "Batch-invariant SwiGLU forward for [rows, 2 * intermediate]");
     m.def("swiglu_packed_backward", &swiglu_packed_backward,
           "Batch-invariant SwiGLU backward for [rows, 2 * intermediate]");
+    m.def("inkling2_expert_gate_up_forward", &inkling2_expert_gate_up_forward,
+          "Inkling 2 Mini native CUDA softcapped expert gate/up forward");
+    m.def("inkling2_expert_gate_up_backward", &inkling2_expert_gate_up_backward,
+          "Inkling 2 Mini native CUDA softcapped expert gate/up backward");
+    m.def("inkling2_visit_state_clone", &inkling2_visit_state_clone,
+          "Inkling 2 Mini native CUDA visit-state clone");
 
     // SM90 fused routed-expert MLP (profile p5-sm90-fused-mlp-v1)
     m.def("fused_shared_expert_fc1_swiglu", &fused_shared_expert_fc1_swiglu,
@@ -1089,6 +1192,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_attention_backward",
         &deterministic_attention_backward,
         "Deterministic standard softmax attention backward (dQ, dK, dV)");
+    m.def("inkling2_full_attention_forward", &inkling2_full_attention_forward,
+          "Inkling 2 Mini native CUDA full attention forward");
+    m.def("inkling2_full_attention_backward", &inkling2_full_attention_backward,
+          "Inkling 2 Mini native CUDA full attention backward");
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
         "deterministic_rope_apply_rocm",

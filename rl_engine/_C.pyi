@@ -119,6 +119,9 @@ def linear_logp_logits_bf16_to_dlogits(
 ) -> torch.Tensor: ...
 def embedding_sm90_forward(token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor: ...
 def embedding_sm90_forward_fp32(token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor: ...
+def embedding_sm90_backward(
+    token_ids: torch.Tensor, grad_output: torch.Tensor, vocab_size: int
+) -> torch.Tensor: ...
 def lm_head_sm90_forward(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -764,3 +767,117 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def inkling2_attention_o_residual_forward(
+    attention: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+) -> torch.Tensor: ...
+def inkling2_attention_o_residual_backward(
+    dy: torch.Tensor,
+    attention: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    need_bias: bool,
+) -> list[torch.Tensor]: ...
+def inkling2_visit_state_clone(source: torch.Tensor) -> torch.Tensor: ...
+def inkling2_dynamic_kv_conv_forward(
+    x: torch.Tensor, coefficients: torch.Tensor, state: torch.Tensor
+) -> torch.Tensor: ...
+def inkling2_dynamic_kv_conv_forward_with_state(
+    x: torch.Tensor, coefficients: torch.Tensor, state: torch.Tensor
+) -> list[torch.Tensor]: ...
+def inkling2_dynamic_kv_conv_backward(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    coefficients: torch.Tensor,
+    state: torch.Tensor,
+) -> list[torch.Tensor]: ...
+def inkling2_router_forward(
+    logits: torch.Tensor, selection_bias: torch.Tensor, top_k: int, route_scale: float
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+def inkling2_shared_weight_grad_forward(
+    gradients: torch.Tensor, shard_start: int, shard_end: int
+) -> torch.Tensor: ...
+def inkling2_shared_weight_grad_backward(
+    grad_output: torch.Tensor,
+    visits: int,
+    full_rows: int,
+    elements: int,
+    shard_start: int,
+    shard_end: int,
+) -> torch.Tensor: ...
+def inkling2_full_attention_forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    relative_bias: torch.Tensor,
+    sink: torch.Tensor,
+    output_gate: torch.Tensor,
+    query_documents: torch.Tensor,
+    key_documents: torch.Tensor,
+    causal: bool,
+    scale: float,
+) -> list[torch.Tensor]: ...
+def inkling2_full_attention_backward(
+    grad_output: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    probabilities: torch.Tensor,
+    pre_gate: torch.Tensor,
+    sink_probability: torch.Tensor,
+    relative_bias: torch.Tensor,
+    sink: torch.Tensor,
+    output_gate: torch.Tensor,
+    query_documents: torch.Tensor,
+    key_documents: torch.Tensor,
+    causal: bool,
+    scale: float,
+) -> list[torch.Tensor]: ...
+def inkling2_expert_gate_up_forward(
+    hidden: torch.Tensor,
+    gate_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    gate_bias: torch.Tensor,
+    up_bias: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+) -> list[torch.Tensor]: ...
+def inkling2_expert_gate_up_backward(
+    dy: torch.Tensor,
+    hidden: torch.Tensor,
+    gate_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    gate_pre: torch.Tensor,
+    up_pre: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    need_gate_bias: bool,
+    need_up_bias: bool,
+) -> list[torch.Tensor]: ...
+def inkling2_grouped_gemm_forward(
+    tokens: torch.Tensor,
+    expert_indices: torch.Tensor,
+    expert_weights: torch.Tensor,
+    bias: torch.Tensor,
+) -> torch.Tensor: ...
+def inkling2_grouped_gemm_backward(
+    dy: torch.Tensor,
+    tokens: torch.Tensor,
+    expert_indices: torch.Tensor,
+    expert_weights: torch.Tensor,
+    need_bias: bool,
+) -> list[torch.Tensor]: ...
+def inkling2_short_conv_forward(
+    x: torch.Tensor, weight: torch.Tensor, state: torch.Tensor
+) -> torch.Tensor: ...
+def inkling2_short_conv_forward_with_state(
+    x: torch.Tensor, weight: torch.Tensor, state: torch.Tensor
+) -> list[torch.Tensor]: ...
+def inkling2_short_conv_backward(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+) -> list[torch.Tensor]: ...
