@@ -74,7 +74,7 @@ def test_reference(tokens, outputs):
 
 
 def test_rounding_points():
-    x, weight, (lora_a, lora_b), _ = make_inputs(256, 2048)
+    x, weight, (lora_a, lora_b), dy = make_inputs(256, 2048)
     output = lora_linear(x, weight, [(lora_a, lora_b)], SCALE)
     pre = lora_linear(x, weight, [(lora_a, lora_b)], SCALE, out_dtype=torch.float32)
     base, delta = token_linear(x, weight), fp32_linear(fp32_linear(x.float(), lora_a), lora_b)
@@ -92,11 +92,9 @@ def test_rounding_points():
     delta = token_linear(token_linear(x, low[0]), low[1])
     assert bits_equal(lora_linear(x, weight, [low], SCALE), base + (delta * SCALE))
 
-    zero = lora_a, torch.zeros_like(lora_b)
-    for bias in (None, weight[:, 0].contiguous()):
-        assert bits_equal(
-            lora_linear(x, weight, [zero], SCALE, bias), token_linear(x, weight, bias)
-        )
+    zero, bias = [(lora_a, torch.zeros_like(lora_b))], dy[0]
+    assert bits_equal(lora_linear(x, weight, zero, SCALE), base)
+    assert bits_equal(lora_linear(x, weight, zero, SCALE, bias), token_linear(x, weight, bias))
 
 
 def test_stacked_weight():
