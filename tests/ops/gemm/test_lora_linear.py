@@ -101,17 +101,12 @@ def test_rounding_points():
     assert bits_equal(lora_fp32(x, weight, zero, SCALE, bias), token_linear(x, weight, bias))
 
 
-@pytest.mark.parametrize("wrong", [0, 1])
-@pytest.mark.parametrize(
-    "lora_dtype, other, message",
-    [
-        (torch.bfloat16, torch.float32, "requires bfloat16"),
-        (torch.float32, torch.bfloat16, "must be FP32"),
-    ],
-)
-def test_factor_dtype(lora_dtype, other, message, wrong):
+@pytest.mark.parametrize("low_index", [0, 1])
+@pytest.mark.parametrize("lora_dtype", [torch.bfloat16, torch.float32])
+def test_factor_dtype(lora_dtype, low_index):
     x, weight, pair, _ = make_inputs(256, 1024)
-    pair = tuple(f.to(other if i == wrong else lora_dtype) for i, f in enumerate(pair))
+    pair = tuple(f.bfloat16() if i == low_index else f for i, f in enumerate(pair))
+    message = "requires bfloat16" if lora_dtype == torch.bfloat16 else "must be FP32"
     with pytest.raises(TypeError, match=message):
         lora_linear(x, weight, [pair], SCALE, lora_dtype=lora_dtype)
 
