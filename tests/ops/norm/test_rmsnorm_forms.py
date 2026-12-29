@@ -4,6 +4,7 @@
 """RMSNorm in BF16 with one and with two roundings, at the widths and epsilons of Cosmos3."""
 
 from functools import partial
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -16,6 +17,7 @@ from rl_engine.backends.shared.triton.norm.rmsnorm import (
     TwoRoundingsOp,
 )
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+from rl_engine.ops.autograd.backward_runtime import snapshot_backward_runtime
 from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
 from rl_engine.validation.common.batch_invariance import bits_equal
 
@@ -180,18 +182,16 @@ def test_contribution_rows(roundings, width, eps):
 
 def test_frozen_weight(roundings, width, eps, monkeypatch):
     """The rows are summed once for a trained weight, and not at all for a frozen one."""
-    sums = []
-
-    def reduce_rows(rows):
-        sums.append(rows)
-        return reduce_rows_fp32(rows)
-
-    monkeypatch.setattr(rmsnorm, "reduce_rows_fp32", reduce_rows)
+    sums = Mock(wraps=reduce_rows_fp32)
+    monkeypatch.setattr(rmsnorm, "reduce_rows_fp32", sums)
     hidden, weight = make_inputs(16, width)
     grad = hidden.flip(0)
     _, dx, _ = run_backward(partial(NORMS[roundings], eps=eps), hidden, weight, grad)
-    assert len(sums) == 1
+    sums.assert_called_once()
+    # The second form multiplies by the weight outside the recorded kernel.
+    assert len(snapshot_backward_runtime()["rms_norm"]["kernel_ids"]) == 3 - roundings
     hidden.requires_grad_()
     NORMS[roundings](hidden, weight, eps=eps).backward(grad)
-    assert len(sums) == 1
+    sums.assert_called_once()
+    assert len(snapshot_backward_runtime()["rms_norm"]["kernel_ids"]) == 1
     assert bits_equal(hidden.grad, dx)
