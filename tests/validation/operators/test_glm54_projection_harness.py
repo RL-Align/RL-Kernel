@@ -1849,6 +1849,21 @@ def test_collect_environment_contains_required_evidence_fields():
     assert environment["extension_build_flags"]["KERNEL_ALIGN_DET_GEMM_SM90"] == "1"
     assert environment["det_gemm_backend_id"] == glm.SM90_BACKEND_ID
     assert environment["allow_tf32_reference"] is False
+    assert environment["git_commit"]
+    assert environment["extension_build_commit"] is None
+    with_build_commit = harness.collect_environment(
+        args=_fake_args(),
+        environ={
+            "RL_KERNEL_DET_GEMM_BACKEND": "sm90",
+            "RL_KERNEL_BUILD_COMMIT": "abc123",
+        },
+        device_probe=device_probe,
+        backend_record=backend_record,
+        extension_info=extension_info,
+        triton_info=triton_info,
+        contract=contract,
+    )
+    assert with_build_commit["extension_build_commit"] == "abc123"
 
 
 def test_run_qualification_fake_cpu_report_schema_and_quick(tmp_path, monkeypatch):
@@ -1964,6 +1979,7 @@ def test_run_qualification_fake_cpu_report_schema_and_quick(tmp_path, monkeypatc
     assert loaded["lm_head_grid_limits"]["padded_vocab"]["max_m_int32_grid"] == 13797
     assert "git_commit" in loaded["environment"]
     assert "extension_build_commit" in loaded["environment"]
+    assert loaded["environment"]["extension_build_commit"] is None
     assert any(row.get("path_hint") == glm.PATH_T_LMHEAD_FP32 for row in loaded["not_applicable"])
     assert all(
         row["N"] > 0 and row["passed"] for row in loaded["invariance"]

@@ -1812,7 +1812,7 @@ def collect_environment(
         "backend_error": backend_record.get("error"),
         "tolerance_contract_version": contract.get("version"),
         "git_commit": _git_commit(),
-        "extension_build_commit": environ.get("RL_KERNEL_BUILD_COMMIT") or _git_commit(),
+        "extension_build_commit": environ.get("RL_KERNEL_BUILD_COMMIT") or None,
         "work_item": glm.WORK_ITEM,
         "dimension_source": glm.GLM54_DIMENSION_SOURCE,
         "hw_role": "1x NVIDIA H20 96GB SM90 (CUDA first; ROCm next)",
