@@ -184,6 +184,43 @@ class Sm90FusedMoeMlp:
             codes=codes, scales=scales, elem_format="e4m3", shape=(batch.rows, batch.ffn)
         )
 
+    def fc1_swiglu_quant_lora(
+        self,
+        batch: ExpertBatch,
+        x_q: MXTensor,
+        z_add: torch.Tensor | None = None,
+        token: torch.Tensor | None = None,
+    ) -> tuple[MXTensor, torch.Tensor]:
+        """fc1 + optional LoRA delta + clamp-SwiGLU * p_s + MX re-quant + BF16 ``h`` fused.
+
+        Bit-identical on valid rows to ``swiglu_quant(fc1_z(batch, x_q), p_s, z_add, token)``
+        without materializing the FP32 ``z`` intermediate.
+        """
+        if not hasattr(self._ext, "sm90_moe_fc1_swiglu_quant_lora_forward"):
+            raise NotImplementedError(
+                "rl_engine._C lacks sm90_moe_fc1_swiglu_quant_lora_forward; "
+                "rebuild with KERNEL_ALIGN_MOE_SM90=1 on an SM90 host"
+            )
+        self._check_batch(batch, x_q)
+        w1 = self.prepare(batch.w1)
+        codes, scales, h = self._ext.sm90_moe_fc1_swiglu_quant_lora_forward(
+            x_q.codes,
+            x_q.scales,
+            w1.codes,
+            w1.scales,
+            w1.ref,
+            w1.res,
+            batch.expert_offsets,
+            batch.p_s.float().contiguous(),
+            None if z_add is None else z_add.float().contiguous(),
+            None if (z_add is None or token is None) else token.long().contiguous(),
+            self._expanded_w8(w1, batch.expert_offsets, batch.rows),
+        )
+        return (
+            MXTensor(codes=codes, scales=scales, elem_format="e4m3", shape=(batch.rows, batch.ffn)),
+            h,
+        )
+
     def swiglu_quant(
         self,
         z: torch.Tensor,
@@ -199,7 +236,7 @@ class Sm90FusedMoeMlp:
             z.contiguous(),
             p_s.float().contiguous(),
             None if z_add is None else z_add.float().contiguous(),
-            None if token is None else token.long().contiguous(),
+            None if (z_add is None or token is None) else token.long().contiguous(),
         )
         f = z.shape[1] // 2
         return MXTensor(codes=codes, scales=scales, elem_format="e4m3", shape=(z.shape[0], f)), h

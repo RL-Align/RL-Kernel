@@ -328,6 +328,19 @@ def sm90_moe_fc1_swiglu_quant_forward(
     p_s: torch.Tensor,
     w8: torch.Tensor | None = None,
 ) -> list[torch.Tensor]: ...
+def sm90_moe_fc1_swiglu_quant_lora_forward(
+    a_codes: torch.Tensor,
+    a_scales: torch.Tensor,
+    w1_codes: torch.Tensor,
+    w1_scales: torch.Tensor,
+    w_ref: torch.Tensor,
+    w_res: torch.Tensor,
+    expert_offsets: torch.Tensor,
+    p_s: torch.Tensor,
+    z_add: torch.Tensor | None = None,
+    z_token: torch.Tensor | None = None,
+    w8: torch.Tensor | None = None,
+) -> list[torch.Tensor]: ...
 def sm90_moe_fc3_forward(
     h_codes: torch.Tensor,
     h_scales: torch.Tensor,

@@ -60,6 +60,17 @@ from rl_engine.moe.contract import ExpertBatch
 from rl_engine.moe.mx_format import MXTensor
 
 
+def _fc1_lora_epilogue_enabled() -> bool:
+    """Opt-in PERF-07: fuse the LoRA FC1 delta, clamp-SwiGLU * p_s, MXFP8 re-quant, and
+    BF16 ``h`` write into the SM90 FC1 epilogue (avoids the FP32 ``z`` HBM round-trip)."""
+    return os.environ.get("RL_KERNEL_DSV4_MOE_FC1_LORA_EPILOGUE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _routed_backend():
     """``RL_KERNEL_DSV4_PERSIST_W8=0``: expand the E4M3 expert weights per call instead of
     keeping every expert expanded (same bytes). Keeping them costs E x N x K bytes per
@@ -398,9 +409,12 @@ class Dsv4MoE:
                 torch.empty(0, f, dtype=torch.bfloat16, device=dev),
             )
         batch, x_q = self._expert_batch(rows, hidden)
-        z = self._routed.fc1_z(batch, x_q)
-        h_q, h = self._routed.swiglu_quant(z, rows.p_s, z_add, z_token)
-        del z
+        if _fc1_lora_epilogue_enabled() and hasattr(self._routed, "fc1_swiglu_quant_lora"):
+            h_q, h = self._routed.fc1_swiglu_quant_lora(batch, x_q, z_add, z_token)
+        else:
+            z = self._routed.fc1_z(batch, x_q)
+            h_q, h = self._routed.swiglu_quant(z, rows.p_s, z_add, z_token)
+            del z
         y = self._routed.fc3(batch, h_q)
         if lo.fc2 is not None:
             y = lora_delta(h, lo.fc2).add_(y).to(torch.bfloat16)
@@ -429,7 +443,11 @@ class Dsv4MoE:
         if u1 is not None:
             state["u1_local"] = ep_send(u1, ex, self.ep_group)
             z_add = lora_up(state["u1_local"], lo.fc1)
-            token = torch.arange(z_add.shape[0], device=z_add.device)
+            token = (
+                None
+                if _fc1_lora_epilogue_enabled()
+                else torch.arange(z_add.shape[0], device=z_add.device)
+            )
         y_local, h = self._routed_lora_rows(local, hidden, z_add, token)
         state["h"] = h
         return ep_return(y_local, ex, self.ep_group), (local, ex, state)

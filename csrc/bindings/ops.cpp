@@ -288,6 +288,12 @@ std::vector<torch::Tensor> sm90_moe_fc1_swiglu_quant_forward(
     torch::Tensor a_codes, torch::Tensor a_scales, torch::Tensor w1_codes,
     torch::Tensor w1_scales, torch::Tensor w_ref, torch::Tensor w_res, torch::Tensor expert_offsets, torch::Tensor p_s,
     c10::optional<torch::Tensor> w8);
+std::vector<torch::Tensor> sm90_moe_fc1_swiglu_quant_lora_forward(
+    torch::Tensor a_codes, torch::Tensor a_scales, torch::Tensor w1_codes,
+    torch::Tensor w1_scales, torch::Tensor w_ref, torch::Tensor w_res,
+    torch::Tensor expert_offsets, torch::Tensor p_s,
+    c10::optional<torch::Tensor> z_add, c10::optional<torch::Tensor> z_token,
+    c10::optional<torch::Tensor> w8);
 torch::Tensor sm90_moe_fc3_forward(torch::Tensor h_codes, torch::Tensor h_scales,
                                    torch::Tensor w2_codes, torch::Tensor w2_scales,
                                    torch::Tensor w_ref, torch::Tensor w_res, torch::Tensor expert_offsets,
@@ -1059,6 +1065,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "fc1 + clamp-SwiGLU * p_s + MX re-quant fused epilogue -> (h codes, h scales)",
           py::arg("a_codes"), py::arg("a_scales"), py::arg("w1_codes"), py::arg("w1_scales"),
           py::arg("w_ref"), py::arg("w_res"), py::arg("expert_offsets"), py::arg("p_s"),
+          py::arg("w8") = py::none());
+    m.def("sm90_moe_fc1_swiglu_quant_lora_forward", &sm90_moe_fc1_swiglu_quant_lora_forward,
+          "fc1 + optional LoRA delta + clamp-SwiGLU * p_s + MX re-quant fused epilogue "
+          "-> (h codes, h scales, BF16 h)",
+          py::arg("a_codes"), py::arg("a_scales"), py::arg("w1_codes"), py::arg("w1_scales"),
+          py::arg("w_ref"), py::arg("w_res"), py::arg("expert_offsets"), py::arg("p_s"),
+          py::arg("z_add") = py::none(), py::arg("z_token") = py::none(),
           py::arg("w8") = py::none());
     m.def("sm90_moe_fc3_forward", &sm90_moe_fc3_forward,
           "Grouped MXFP8 x MXFP4 fc3 -> BF16 y [M, H]", py::arg("h_codes"), py::arg("h_scales"),
