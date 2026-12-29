@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 import torch
-from torch.utils._pytree import tree_leaves, tree_map_only
+from torch.utils._pytree import tree_map_only, tree_map_only_
 
 from rl_engine.models.pi05.trajectory import Mismatch, TrajectoryRecord, first_mismatch
 
@@ -100,11 +100,10 @@ def test_reused_buffers(record):
     for name in ("image", "image_mask"):
         fields[name] = OrderedDict(fields[name])
     first, second = (TrajectoryRecord(**fields) for _ in range(2))
-    for x in tree_leaves(fields):
-        if isinstance(x, torch.Tensor):
-            x.logical_not_()
-    fields["image"].clear()
-    fields["image_mask"].clear()
+    tree_map_only_(torch.Tensor, torch.Tensor.logical_not_, fields)
+    for name in ("image", "image_mask"):
+        assert type(getattr(first, name)) is dict
+        fields[name].popitem(last=False)
     assert first_mismatch(record, first) is None
     second.velocity[1, 2] += 1
     assert first_mismatch(first, second) == Mismatch("velocity", 2, 1)
@@ -115,7 +114,7 @@ def test_empty_axes(record):
         torch.Tensor, lambda x: x if x is record.timesteps else x[:0], vars(record)
     )
     no_steps = {"timesteps": record.timesteps[:1], "chains": record.chains[:, :1]}
-    no_steps |= {x: getattr(record, x)[:, :0] for x in ("step_noise", "velocity", "denoise_inds")}
+    no_steps |= {name: getattr(record, name)[:, :0] for name in STEPS if name not in no_steps}
     for updates, message in (
         (no_samples, "chains: torch.float32[0, 4, 10, 32], expected torch.float32 BTHD"),
         (no_steps, "step_noise: torch.float32[2, 0, 10, 32], expected torch.float32 BNHD"),
