@@ -812,7 +812,12 @@ class FrameworkOperatorIntegration:
                 f"{self.framework} {normalized} execution evidence did not use "
                 "the installed RL-Kernel operator"
             )
-        if execution_mode not in {"eager", "compiled_cuda_graph", "compiled_hip_graph"}:
+        if execution_mode not in {
+            "eager",
+            "compiled_cuda_graph",
+            "compiled_hip_graph",
+            "compiled_npu_op",
+        }:
             raise ValueError(f"unknown execution mode {execution_mode!r}")
         backend_id = getattr(selected, "backend_id", None)
         if self.plan.uses_group_routing:

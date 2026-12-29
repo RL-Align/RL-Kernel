@@ -136,6 +136,8 @@ RUN_LOCAL_ENV = (
 # compared in each block that sets it.
 MATCHED_ENV = ("RL_KERNEL_AREAL_VLLM_SERVER_ARGS",)
 ARM_KEYS_SPEC = ("arm",)
+# What AReaL's numerics-backend hook loads is the arm itself; recorded with the arm-only values.
+ARM_KEYS_CONFIG = ("actor.megatron.numerics_backend", "actor.megatron.numerics_options")
 SCHEDULING_BLOCKS = ("actor.scheduling_spec", "rollout.scheduling_spec")
 
 # Files that decide data, reward, grading, evaluation, the protocol and the launch, relative
@@ -380,7 +382,7 @@ def _comparable(
     for key, value in config.items():
         if _under(key, RUN_LOCAL["config"]) or _under(key, SCHEDULING_BLOCKS):
             continue
-        if _under(key, sorted(protocol_arm_keys)):
+        if _under(key, sorted(protocol_arm_keys)) or _under(key, ARM_KEYS_CONFIG):
             arm_only[f"config.{key}"] = value
             continue
         values[("config", key)] = value

@@ -312,7 +312,7 @@ def test_vllm_tp2_packed_ffn_skip_binding(monkeypatch, vllm_modules, determinist
     import vllm.distributed
 
     group = object()
-    monkeypatch.setattr(vops, "_require_nvidia_cuda", lambda *_: None)
+    monkeypatch.setattr(vops, "_require_ffn_accelerator", lambda *_: "cuda")
     monkeypatch.setattr(vops, "_vllm_tp_coordinates", lambda: (2, 0, group))
     monkeypatch.setattr(vops, "_vllm_cp_world", lambda: 1)
     monkeypatch.setattr(vops, "det_gemm_backend_id", lambda: "test")
@@ -504,7 +504,7 @@ def test_vime_group_provider_uses_real_callback_and_plan_precedence(monkeypatch)
 def test_sampler_fallback_never_resamples(monkeypatch, strict, stage):
     plan = IntegrationPlan.from_mode("strict") if strict else IntegrationPlan.from_groups("G4")
     integration = _integration("vllm", plan)
-    monkeypatch.setattr(vops, "_require_nvidia_cuda", lambda *_: None)
+    monkeypatch.setattr(vops, "_require_logp_accelerator", lambda *_: "cuda")
     monkeypatch.setattr(vops, "_vllm_tp_coordinates", lambda: (1, 0, None))
     logits = torch.ones((2, 4), dtype=torch.bfloat16)
     context = NS(
@@ -1354,7 +1354,7 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
                     handle = NS(get=lambda *_a, **_kw: backend, provenance={})
                     patch.setattr(qwen2, "Qwen2MLP", MLP)
                     patch.setattr(vops, "_vllm_cp_world", lambda: 1)
-                    patch.setattr(vops, "_require_nvidia_cuda", lambda *_: None)
+                    patch.setattr(vops, "_require_ffn_accelerator", lambda *_: "cuda")
                     patch.setattr(vops, "det_gemm_backend_id", lambda: "test")
                     patch.setattr(vrun, "_configure_strict_ffn_compilation", lambda: None)
                     patch.setattr(

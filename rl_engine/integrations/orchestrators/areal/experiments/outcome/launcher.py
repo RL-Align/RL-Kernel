@@ -10,9 +10,9 @@ the plan and writes ``run.json``.
 
 ``PrototypeLauncher`` delegates to the launch wrapper of the AReaL prototype
 (``rl_engine.integrations.orchestrators.areal.launch`` / ``run_trainer`` / ``worker``,
-branch ``perf/areal-training-overhead-round1``) and is the only launcher until the task 4
-adapter lands; a second implementation then replaces it without touching the experiment
-scripts. The prototype modules are imported lazily, so this module imports without them.
+branch ``perf/areal-training-overhead-round1``), which ran pilot a. ``AdapterLauncher``
+(``adapter_launcher``) runs every arm, relaxed included, through the AReaL adapter that has
+replaced the prototype at that path. A tree has one or the other, so both are imported lazily.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
@@ -60,6 +60,7 @@ class LaunchPlan:
     trial_name: str
     checkpoint_root: Path
     notes: list[str] = field(default_factory=list)
+    selection: dict[str, Any] | None = None  # relaxed arms: the preset_selection.json record
 
     @property
     def stats_path(self) -> Path:
@@ -168,8 +169,7 @@ class PrototypeLauncher:
                 self._module = None
                 raise ArmUnavailable(
                     f"{PROTOTYPE_LAUNCH_MODULE} is not the prototype launcher (missing "
-                    f"{', '.join(missing)}); with the task 4 adapter installed, use a launcher "
-                    "built on it"
+                    f"{', '.join(missing)}); this tree has the adapter: use --launcher adapter"
                 )
         return self._module
 
@@ -260,7 +260,16 @@ class PrototypeLauncher:
         )
 
 
-LAUNCHERS = {"prototype": PrototypeLauncher}
+def _adapter_launcher() -> Launcher:
+    from rl_engine.integrations.orchestrators.areal.experiments.outcome import adapter_launcher
+
+    return adapter_launcher.AdapterLauncher()
+
+
+LAUNCHERS: dict[str, Callable[[], Launcher]] = {
+    "prototype": PrototypeLauncher,
+    "adapter": _adapter_launcher,
+}
 
 
 def get_launcher(name: str) -> Launcher:

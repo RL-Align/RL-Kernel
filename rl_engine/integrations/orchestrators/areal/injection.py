@@ -514,17 +514,17 @@ def _rewrite_native_training_role(
     megatron["numerics_backend"] = NUMERICS_BACKEND_NAME
     megatron["numerics_options"] = config.to_numerics_options()
 
-    if config.mode == "strict":
+    if config.replaces_lm_head:
         original = dict(megatron)
         if _select(root, f"{role}.megatron.entropy_requires_grad") is True:
             raise ValueError(
-                f"{role}.megatron.entropy_requires_grad=True is incompatible with strict "
+                f"{role}.megatron.entropy_requires_grad=True is incompatible with {config.mode} "
                 "chunked logits"
             )
         chunked = _select(root, f"{role}.megatron.enable_chunked_logits")
         if chunked is False:
             raise ValueError(
-                f"{role}.megatron.enable_chunked_logits=False conflicts with strict mode"
+                f"{role}.megatron.enable_chunked_logits=False conflicts with {config.mode} mode"
             )
         if chunked is not None and not isinstance(chunked, bool):
             raise ValueError(
@@ -549,8 +549,8 @@ def _rewrite_native_training_role(
                 )
             if chunk_size < 0:
                 raise ValueError(
-                    f"{role}.megatron.lm_head_loss_chunk_size must be positive in strict mode; "
-                    f"got {chunk_size}"
+                    f"{role}.megatron.lm_head_loss_chunk_size must be positive in "
+                    f"{config.mode} mode; got {chunk_size}"
                 )
 
         if chunked_edits is not None:
@@ -646,10 +646,15 @@ class InjectionStrategy(Injection, ABC):
     def validate_rewrite(
         self, areal_config: Path, config: ArealConfig, roles: tuple[str, ...]
     ) -> None:
-        if config.mode == "strict" and "actor" not in roles:
+        if config.installs_kernels and "actor" not in roles:
             raise SystemExit(
-                f"{areal_config}: strict injection requires actor to be wired as "
+                f"{areal_config}: {config.mode} injection requires actor to be wired as "
                 "a Megatron training role; set actor.backend to a Megatron allocation"
+            )
+        if config.mode == "relaxed" and "rollout" not in roles:
+            raise SystemExit(
+                f"{areal_config}: relaxed injection requires a rollout section: every group "
+                "switches on both sides"
             )
         if config.enabled and not roles:
             raise SystemExit(f"{areal_config}: {self._missing_roles_message}")

@@ -1,3 +1,7 @@
+# Byte-pinned DSV4 ROCm evidence: measured result files, and the sources whose SHA-256 is
+# recorded in results/*/tested-source-hashes.json. Reformatting them would break the record.
+exclude: '^examples/operators/dsv4_4l/(results/|acceptance-cases\.json$|copy_task\.py$|replay_grpo_failure\.py$|run_grpo\.py$)'
+
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.6.0

@@ -25,6 +25,21 @@ def tp_collective_min_bytes(config) -> int:
     return tokens * hidden * element_size
 
 
+def _uses_dsv4_tp_exact(config) -> bool:
+    """Only DeepSeek-V4(.1) rollouts run the exact TP gathers in ``tp_exact``.
+
+    Matches either the checkpoint architecture (``DeepseekV4ForCausalLM``,
+    ``DeepseekV41ForCausalLM``) or the model type (``deepseek_v4*``), so a DSV4
+    checkpoint keeps the arena that dsv4-rocm validated even if one field is absent.
+    """
+    hf_config = getattr(getattr(config, "model_config", None), "hf_config", None)
+    architectures = getattr(hf_config, "architectures", None) or ()
+    model_type = str(getattr(hf_config, "model_type", "") or "")
+    return model_type.startswith("deepseek_v4") or any(
+        "DeepseekV4" in str(arch) for arch in architectures
+    )
+
+
 def prepare_worker_ipc(worker):
     """Create resident IPC arenas before entering vLLM's offloadable pool."""
     import os
@@ -37,7 +52,14 @@ def prepare_worker_ipc(worker):
     config = worker.vllm_config
     tp = get_tp_group()
     if tp.world_size > 1:
-        collective_for_group(tp.device_group, min_size_bytes=tp_collective_min_bytes(config))
+        min_bytes = tp_collective_min_bytes(config)
+        if _uses_dsv4_tp_exact(config):
+            # Capacity for the largest exact TP all-gather (see tp_exact.gather_last_dim).
+            from .tp_exact import capacity_bytes
+
+            tokens = config.scheduler_config.max_num_batched_tokens
+            min_bytes = max(min_bytes, capacity_bytes(tokens, tp.world_size))
+        collective_for_group(tp.device_group, min_size_bytes=min_bytes)
     cp = int(getattr(config.parallel_config, "prefill_context_parallel_size", 1))
     if cp > 1:
         from vllm.distributed import get_pcp_group

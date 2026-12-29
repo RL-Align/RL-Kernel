@@ -322,7 +322,7 @@ def test_missing_readback_side_is_not_measured(tmp_path, sides, rope, missing):
     _write_readbacks(tmp_path / "rb", sides=sides, rope=rope)
     result = G.evaluate(_rows(_complete()), readback=G.readback_summary(tmp_path / "rb"))
     assert result["verdict"] == "FAIL"
-    marker = {"framework": "framework readback", "RoPE": "RoPE marker"}
+    marker = {"framework": "framework readback", "RoPE": "RoPE evidence"}
     expected = [f"readback not measured: no {m.split()[0]} {marker[m.split()[1]]}" for m in missing]
     assert sorted(result["problems"]) == sorted(expected)
 
