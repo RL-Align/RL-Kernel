@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+import importlib
 from collections.abc import Callable
 
 import torch
@@ -52,6 +53,9 @@ def und_causal_attention(
     )
     if readback is not None:
         info = result.provenance
+        api = importlib.import_module(info["fa_api_source"])
+        getter = getattr(getattr(api, "utils", None), "_get_bwd_pack_gqa_override", None)
+        override = getter() if getter is not None else "backend"
         readback(
             operator="text_attention",
             dtype=q.dtype,
@@ -59,6 +63,7 @@ def und_causal_attention(
             kernel_id=(
                 f"{info['fa_api_source']}.flash_attn_func@{info['fa_package_version']}"
                 f"/{info['strict_schedule']}/causal=True/pack_gqa=True"
+                f"/bwd_pack_gqa_override={override}"
                 f"/num_splits={info['num_splits']}/deterministic={info['deterministic_backward']}"
             ),
         )

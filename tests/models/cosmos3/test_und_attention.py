@@ -57,6 +57,7 @@ def _check(core, samples):
         _bits(values, saved[1])
         assert records[0]["operator"] == "text_attention"
         assert "flash_attn_func" in records[0]["kernel_id"]
+        assert "/bwd_pack_gqa_override=" in records[0]["kernel_id"]
         return (out, *torch.autograd.grad(out, leaves, dy))
 
     def pad(t):
