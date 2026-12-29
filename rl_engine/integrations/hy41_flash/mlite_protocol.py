@@ -306,7 +306,11 @@ def build_model(model_cfg: Hy41FlashConfig, *, impl_cfg: ImplConfig) -> Any:
     ps = init_parallel(parallel)
 
     providers = Hy41ProviderSlots(mode=impl_cfg.provider_mode)
-    model = Hy41FlashModel(model_cfg, providers=providers)
+    model = Hy41FlashModel(
+        model_cfg,
+        providers=providers,
+        deterministic=bool(impl_cfg.deterministic),
+    )
     target_dtype = torch.bfloat16 if impl_cfg.dtype == "bfloat16" else torch.float32
     model = model.to(dtype=target_dtype)
     # Keep mandatory FP32 buffers/params in FP32 after module-wide dtype conversion.
@@ -322,6 +326,7 @@ def build_model(model_cfg: Hy41FlashConfig, *, impl_cfg: ImplConfig) -> Any:
                 ci = layer.self_attn.compressed_indexer
                 ci.key_value_projection.to(torch.float32)
                 ci.key_gate_projection.to(torch.float32)
+                ci.key_norm.to(torch.float32)
                 ci.intra_group_ape.data = ci.intra_group_ape.data.float()
             if hasattr(layer.mlp, "gate"):
                 layer.mlp.gate.to(torch.float32)
@@ -356,6 +361,7 @@ def build_model(model_cfg: Hy41FlashConfig, *, impl_cfg: ImplConfig) -> Any:
             "model_cfg": model_cfg,
             "optimizer_backend": opt_backend,
             "provider_mode": providers.mode,
+            "deterministic": bool(impl_cfg.deterministic),
         },
     )
 

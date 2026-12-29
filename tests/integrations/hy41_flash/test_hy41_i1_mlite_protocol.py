@@ -372,6 +372,50 @@ def test_hy41_unmerged_lora_zero_b_identity_and_base_export_isolation_cpu():
             base_model(toks, ple_mask=torch.ones((1, toks.shape[1] - 1), dtype=torch.bool))
 
 
+def test_hy41_engram_hash_multipliers_recomputed_for_compressed_lookup_table_cpu():
+    """Loading a compressed Engram lookup_table recomputes hash_multipliers (vLLM parity)."""
+    import numpy as np
+
+    cfg = Hy41FlashConfig.from_hf_dict(_make_vl_config(layout="F4"))
+    model = Hy41FlashModel(cfg)
+    engram = model.model.layers[1].engram_layer
+    assert engram is not None
+
+    stale_mults = engram.hash_multipliers.clone()
+    raw = _deterministic_state_dict(model, seed=91)
+    # Real checkpoints compress vocab_size (512) into a smaller range (e.g., 137 IDs).
+    compressed_vocab_size = 137
+    compressed_table = torch.arange(cfg.vocab_size, dtype=torch.int32) % compressed_vocab_size
+    raw["model.layers.1.engram_layer.lookup_table"] = compressed_table
+
+    load_hf_weights(model, raw, cfg)
+    expected_bound = max(1, (np.iinfo(np.int64).max // compressed_vocab_size) // 2)
+    expected_mults = torch.tensor(
+        (
+            np.random.default_rng(cfg.engram_seed + 10007 * 2).integers(
+                0, expected_bound, size=cfg.engram_max_ngram_size, dtype=np.int64
+            )
+            * 2
+            + 1
+        ).tolist(),
+        dtype=torch.int64,
+    )
+    assert not torch.equal(engram.hash_multipliers, stale_mults)
+    assert torch.equal(engram.hash_multipliers, expected_mults)
+
+    # Also verify direct load_state_dict refreshes hash_multipliers identically.
+    model2 = Hy41FlashModel(cfg)
+    model2.load_state_dict(model.state_dict())
+    assert torch.equal(model2.model.layers[1].engram_layer.hash_multipliers, expected_mults)
+
+    # Also verify compressed_indexer.key_norm stays FP32 on export even when export_dtype=bfloat16.
+    exported_bf16 = dict(export_hf_weights([model], cfg, export_dtype="bfloat16", cpu=True))
+    assert (
+        exported_bf16["model.layers.0.self_attn.compressed_indexer.key_norm.weight"].dtype
+        == torch.float32
+    )
+
+
 @pytest.mark.skipif(not _mlite_available(), reason="requires NVIDIA megatron.lite")
 def test_hy41_opt_in_mlite_registry_and_negative_controls():
     """Verify opt-in registration leaves deepseek_v4 intact and rejects bad aliases/DS fallback."""
@@ -469,6 +513,12 @@ def test_hy41_real_mlite_runtime_f4_f12_fwd_bwd_and_unmerged_lora(tmp_path: Path
         trainable = [n for n, p in model.named_parameters() if p.requires_grad]
         assert len(trainable) == 2 * len(lora_targets)
         assert all("lora_a" in n or "lora_b" in n for n in trainable)
+        # Mandatory FP32 compressed_indexer.key_norm must remain FP32 under BF16 build.
+        assert model.deterministic is True
+        assert (
+            model.model.layers[0].self_attn.compressed_indexer.key_norm.weight.dtype
+            == torch.float32
+        )
 
         # Snapshot base embedding & Engram weights before step.
         base_embed_before = model.model.embed_tokens.weight.detach().clone()
@@ -515,3 +565,167 @@ def test_hy41_real_mlite_runtime_f4_f12_fwd_bwd_and_unmerged_lora(tmp_path: Path
         unregister_hy41_mlite_model()
         if started_pg and dist.is_initialized():
             dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+def test_hy41_fp32_tf32_guard_and_sparse_packed_gt2048_with_mrope_gpu():
+    """Verify global allow_tf32=True invariance and packed >2048 IndexPool sparsity + MRoPE."""
+    dev = torch.device("cuda:0")
+    raw_cfg = _make_reduced_text_config(layout="F4")
+    # Real IndexPool 128-dim head with 64-dim interleaved MRoPE tail.
+    raw_cfg["index_head_dim"] = 128
+    raw_cfg["index_n_heads"] = 4
+    cfg = Hy41FlashConfig.from_hf_dict(raw_cfg)
+
+    model = Hy41FlashModel(cfg, deterministic=True).to(device=dev, dtype=torch.bfloat16)
+    with torch.no_grad():
+        model.model.hc_head.to(torch.float32)
+        for layer in model.model.layers:
+            layer.hc_attn_layer.to(torch.float32)
+            layer.hc_mlp_layer.to(torch.float32)
+            layer.self_attn.learnable_sink_param.data = (
+                layer.self_attn.learnable_sink_param.data.float()
+            )
+            if layer.self_attn.compressed_indexer is not None:
+                ci = layer.self_attn.compressed_indexer
+                ci.key_value_projection.to(torch.float32)
+                ci.key_gate_projection.to(torch.float32)
+                ci.key_norm.to(torch.float32)
+                ci.intra_group_ape.data = ci.intra_group_ape.data.float()
+            if hasattr(layer.mlp, "gate"):
+                layer.mlp.gate.to(torch.float32)
+            if layer.engram_layer is not None:
+                layer.engram_layer.lookup_table.data = layer.engram_layer.lookup_table.data.to(
+                    torch.int32
+                )
+    weights = _deterministic_state_dict(model, seed=1619)
+    load_hf_weights(model, weights, cfg)
+    assert model.model.layers[0].self_attn.compressed_indexer.key_norm.weight.dtype == torch.float32
+    model.attach_unmerged_lora(
+        ("model.layers.0.self_attn.q_a_proj", "model.layers.1.mlp.routed_expert_down_proj"),
+        rank=4,
+        alpha=8.0,
+        dtype=torch.float32,
+        init_b_std=0.05,
+    )
+    model.freeze_base_and_engram()
+
+    # 1. Global allow_tf32=True MUST match allow_tf32=False bitwise on fwd + bwd and restore flag!
+    toks_small = torch.randint(1, 500, (1, 24), device=dev, dtype=torch.int64)
+    labels_small = toks_small.clone()
+    prev_matmul = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        model.zero_grad(set_to_none=True)
+        out_off = model(toks_small, labels=labels_small)
+        out_off["loss"].backward()
+        grads_off = {
+            n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None
+        }
+
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        model.zero_grad(set_to_none=True)
+        out_on = model(toks_small, labels=labels_small)
+        out_on["loss"].backward()
+        # Global TF32 flags must be preserved on exit!
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.backends.cudnn.allow_tf32 is True
+        grads_on = {
+            n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None
+        }
+
+        assert torch.equal(out_off["logits"], out_on["logits"])
+        assert torch.equal(out_off["loss"], out_on["loss"])
+        for name, g_off in grads_off.items():
+            assert torch.equal(g_off, grads_on[name]), f"TF32 leaked into grad for {name}"
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+    # 2. Packed sequence > 2,048 tokens with non-multiple-of-4 sample lengths [2054, 19]:
+    #    - Sample 0 (2054 > 2048, 2054 % 4 == 2) exercises actual Top-511 sparse eviction.
+    #    - Sample 1 (19) starts at non-4-aligned offset 2054 and must stay 100% isolated.
+    #    - IndexPool MRoPE rotates trailing 64 dims of q and pooled group_keys.
+    model.eval()
+    ci = model.model.layers[0].self_attn.compressed_indexer
+    assert ci is not None
+    gen = torch.Generator(device=dev).manual_seed(2049)
+    l0, l1 = 2054, 19
+    h0 = torch.randn(1, l0, cfg.hidden_size, device=dev, dtype=torch.bfloat16, generator=gen)
+    h1 = torch.randn(1, l1, cfg.hidden_size, device=dev, dtype=torch.bfloat16, generator=gen)
+    q0 = torch.randn(1, l0, cfg.q_lora_rank, device=dev, dtype=torch.bfloat16, generator=gen)
+    q1 = torch.randn(1, l1, cfg.q_lora_rank, device=dev, dtype=torch.bfloat16, generator=gen)
+    h_pack = torch.cat([h0, h1], dim=1)
+    q_pack = torch.cat([q0, q1], dim=1)
+
+    with torch.no_grad():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        try:
+            mask_pack = ci.select_mask(h_pack, q_pack, seq_lens=[l0, l1])
+            mask_s0 = ci.select_mask(h0, q0)
+            mask_s1 = ci.select_mask(h1, q1)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+
+    # Zero cross-sample leakage and exact parity with standalone samples!
+    assert not bool(mask_pack[0, :l0, l0:].any().item())
+    assert not bool(mask_pack[0, l0:, :l0].any().item())
+    assert torch.equal(mask_pack[0, :l0, :l0], mask_s0[0])
+    assert torch.equal(mask_pack[0, l0:, l0:], mask_s1[0])
+
+    # Confirm actual sparse eviction occurred on sample 0 (last token sees 511*4 + 2 = 2046 < 2054).
+    last_row_active = int(mask_s0[0, l0 - 1].sum().item())
+    assert last_row_active == (cfg.compressed_indexer_group_topk - 1) * 4 + (l0 % 4)
+    assert last_row_active < l0
+
+    # Confirm IndexPool Interleaved MRoPE leaves channels 0..63 untouched and rotates 64..127,
+    # and actually affects sparse Top-511 group selection when 3D MRoPE positions differ!
+    x_probe = torch.randn(1, 2, 8, 128, device=dev, dtype=torch.float32)
+    pos_3d = torch.stack(
+        [
+            torch.arange(8, device=dev, dtype=torch.int64),
+            torch.arange(8, device=dev, dtype=torch.int64) * 3,
+            torch.arange(8, device=dev, dtype=torch.int64) * 7,
+        ],
+        dim=0,
+    ).unsqueeze(1)
+    x_rot = ci._apply_indexer_mrope(x_probe, pos_3d)
+    assert torch.equal(x_rot[..., :64], x_probe[..., :64])
+    assert not torch.equal(x_rot[..., 64:], x_probe[..., 64:])
+
+    # Changing positions (3D MRoPE vs flat zeros) must alter selected Top-511 mask on >2048 tokens!
+    pos_zero = torch.zeros((1, l0), device=dev, dtype=torch.int64)
+    pos_3d_long = torch.stack(
+        [
+            torch.arange(l0, device=dev, dtype=torch.int64),
+            torch.arange(l0, device=dev, dtype=torch.int64) * 5,
+            torch.arange(l0, device=dev, dtype=torch.int64) * 11,
+        ],
+        dim=0,
+    ).unsqueeze(1)
+    mask_zero_pos = ci.select_mask(h0, q0, position_ids=pos_zero)
+    mask_3d_pos = ci.select_mask(h0, q0, position_ids=pos_3d_long)
+    assert not torch.equal(mask_zero_pos, mask_3d_pos)
+
+    # Full end-to-end Hy41FlashModel forward on packed [2054, 19] matches standalone samples
+    # with zero cross-sample leakage (tested in FP32 to separate isolation from eager BF16
+    # cuBLAS batch-size variance, plus finite BF16 forward smoke).
+    t0 = torch.randint(1, 500, (1, l0), device=dev, dtype=torch.int64, generator=gen)
+    t1 = torch.randint(1, 500, (1, l1), device=dev, dtype=torch.int64, generator=gen)
+    t_pack = torch.cat([t0, t1], dim=1)
+    with torch.no_grad():
+        logits_bf16 = model(t_pack, seq_lens=[l0, l1])["logits"]
+        assert torch.isfinite(logits_bf16).all()
+
+    model_fp32 = Hy41FlashModel(cfg, deterministic=True).to(device=dev, dtype=torch.float32)
+    load_hf_weights(model_fp32, _deterministic_state_dict(model_fp32, seed=1619), cfg)
+    model_fp32.eval()
+    with torch.no_grad():
+        logits_pack = model_fp32(t_pack, seq_lens=[l0, l1])["logits"][0]
+        logits_s0 = model_fp32(t0)["logits"][0]
+        logits_s1 = model_fp32(t1)["logits"][0]
+    assert float((logits_pack[:l0] - logits_s0).abs().max().item()) < 1e-4
+    assert float((logits_pack[l0:] - logits_s1).abs().max().item()) < 1e-4

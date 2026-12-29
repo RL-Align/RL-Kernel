@@ -109,6 +109,7 @@ _FP32_SUFFIXES: tuple[str, ...] = (
     ".mlp.gate.e_score_correction_bias",
     ".compressed_indexer.key_value_projection.weight",
     ".compressed_indexer.key_gate_projection.weight",
+    ".compressed_indexer.key_norm.weight",
     ".compressed_indexer.intra_group_ape",
 )
 
@@ -402,6 +403,10 @@ def load_hf_weights(
         for name, dst in expected.items():
             src = mapped[name]
             dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+        for mod in chunk.modules():
+            refresh_fn = getattr(mod, "refresh_hash_multipliers", None)
+            if callable(refresh_fn):
+                refresh_fn()
     return report
 
 
