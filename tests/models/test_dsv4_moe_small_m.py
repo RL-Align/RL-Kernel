@@ -31,7 +31,7 @@ def _ready() -> bool:
     return all(hasattr(ext, n) for n in need) and deepgemm_available()
 
 
-pytestmark = pytest.mark.skipif(
+_requires_sm90 = pytest.mark.skipif(
     not _ready(), reason="SM90, DeepGEMM, and a KERNEL_ALIGN_MOE_SM90=1 build"
 )
 
@@ -42,6 +42,7 @@ def _same_bf16(a: torch.Tensor, b: torch.Tensor) -> bool:
     return torch.equal(a.contiguous().view(torch.int16), b.contiguous().view(torch.int16))
 
 
+@_requires_sm90
 @pytest.mark.parametrize(
     "q,valid,skew",
     [
@@ -121,6 +122,7 @@ def test_small_m_kernels_bitexact(q: int, valid: int, skew: bool):
         assert z1.shape == (q, 2 * F) and y1.shape == (q, H)
 
 
+@_requires_sm90
 @pytest.mark.parametrize("use_lora", [False, True])
 def test_moe_forward_small_m_bitexact_and_batch_invariant(
     monkeypatch: pytest.MonkeyPatch, use_lora: bool
@@ -164,3 +166,15 @@ def test_moe_forward_small_m_bitexact_and_batch_invariant(
 
     for idx in (0, 17, 36):
         assert _same_bf16(y_sm[idx : idx + 1], moe_sm.forward(x[idx : idx + 1], res[idx : idx + 1]))
+
+
+def test_provenance_reports_small_m_geometry():
+    from rl_engine.moe.backends.sm90_fused_mlp import Sm90FusedMoeMlp
+
+    for flag in (False, True):
+        backend = object.__new__(Sm90FusedMoeMlp)
+        backend._small_m = flag
+        prov = backend.provenance()
+        assert prov["small_m"] is flag
+        assert prov["tiles"]["inline"] == {"BM": 64, "BN": 128, "BK": 128, "stages": 4}
+        assert prov["tiles"]["inline_small_m"] == {"BM": 64, "BN": 64, "BK": 128, "stages": 3}

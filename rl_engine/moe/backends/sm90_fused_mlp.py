@@ -139,8 +139,10 @@ class Sm90FusedMoeMlp:
             "tensor_core": "wgmma.m64n{64,128}k32.e4m3.e4m3.f32",
             "tiles": {
                 "inline": {"BM": 64, "BN": 128, "BK": 128, "stages": 4},
+                "inline_small_m": {"BM": 64, "BN": 64, "BK": 128, "stages": 3},
                 "preexpanded": {"BM": 128, "BN": 128, "BK": 128, "stages": 6},
             },
+            "small_m": self._small_m,
             "mx_scaling": "exact per 32-block: weight scale folded into FP8 (per-column ref), "
             "activation scale promoted on CUDA cores",
             "split_k": 1,
