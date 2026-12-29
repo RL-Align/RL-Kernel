@@ -3,7 +3,6 @@
 
 """Row 03 tests with providers that return prepared readbacks. The kernel names are examples."""
 
-import re
 from dataclasses import replace
 
 import pytest
@@ -126,10 +125,9 @@ def test_actual_state(profile, name, value):
 def test_requested_state(profile, name, value):
     """A run cannot approve its own request, also if that is what ran."""
     readbacks = make_changed_readbacks(profile, "token_linear", {name: value}, {name: value})
-    with pytest.raises(
-        ValueError, match=f"^token_linear.{name}: {re.escape(repr(value))} requested, "
-    ):
+    with pytest.raises(ValueError) as error:
         check_run(profile, readbacks, text_stream_cached=True)
+    assert str(error.value).startswith(f"token_linear.{name}: {value!r} requested, ")
 
 
 def test_missing_readback(profile):

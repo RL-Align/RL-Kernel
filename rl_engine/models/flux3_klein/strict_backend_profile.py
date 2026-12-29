@@ -125,7 +125,6 @@ def compare_runs(
     expected: tuple[Flux3Trajectory, Callable[[], Iterable[OperatorReadback]]],
     actual: tuple[Flux3Trajectory, Callable[[], Iterable[OperatorReadback]]],
     operators: Collection[str] = KLEIN_OPERATORS,
-    *,
     compare_execution: bool = True,
 ) -> TrajectoryMismatch | None:
     """Compare two trajectories, but only after both providers have shown a strict run."""
