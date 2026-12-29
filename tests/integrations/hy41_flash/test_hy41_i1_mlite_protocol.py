@@ -363,6 +363,14 @@ def test_hy41_unmerged_lora_zero_b_identity_and_base_export_isolation_cpu():
         assert float((l0 - lp[:6]).abs().max().item()) < 1e-5
         assert float((l1 - lp[6:]).abs().max().item()) < 1e-5
 
+        # Non-bool or mismatched-shape ple_mask must fail closed (avoiding bitwise ~ on ints).
+        with pytest.raises(Hy41ModelProtocolError, match="torch.bool"):
+            base_model(toks, ple_mask=torch.ones_like(toks, dtype=torch.int64))
+        with pytest.raises(Hy41ModelProtocolError, match="torch.bool"):
+            base_model(toks, ple_mask=torch.ones_like(toks, dtype=torch.float32))
+        with pytest.raises(Hy41ModelProtocolError, match="must have shape"):
+            base_model(toks, ple_mask=torch.ones((1, toks.shape[1] - 1), dtype=torch.bool))
+
 
 @pytest.mark.skipif(not _mlite_available(), reason="requires NVIDIA megatron.lite")
 def test_hy41_opt_in_mlite_registry_and_negative_controls():

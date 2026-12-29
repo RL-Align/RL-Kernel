@@ -306,6 +306,15 @@ class Hy41EngramLayer(nn.Module):
         )
         out = gates_t * main_signal.float().unsqueeze(2) + branch
         if ple_mask is not None:
+            if ple_mask.dtype != torch.bool:
+                raise Hy41ModelProtocolError(
+                    f"ple_mask must have dtype torch.bool, got {ple_mask.dtype}"
+                )
+            if tuple(ple_mask.shape) != tuple(hidden_streams.shape[:2]):
+                raise Hy41ModelProtocolError(
+                    f"ple_mask must have shape {tuple(hidden_streams.shape[:2])}, "
+                    f"got {tuple(ple_mask.shape)}"
+                )
             out = out.masked_fill(~ple_mask[:, :, None, None], 0.0)
         return out.to(hidden_streams.dtype)
 
@@ -985,6 +994,15 @@ class Hy41FlashModel(nn.Module):
         sample_mask = _build_packed_sample_mask(seq_lens, device) if seq_lens is not None else None
         if ple_mask is None:
             ple_mask = torch.ones((bsz, seq_len), device=device, dtype=torch.bool)
+        else:
+            if ple_mask.dtype != torch.bool:
+                raise Hy41ModelProtocolError(
+                    f"ple_mask must have dtype torch.bool, got {ple_mask.dtype}"
+                )
+            if tuple(ple_mask.shape) != (bsz, seq_len):
+                raise Hy41ModelProtocolError(
+                    f"ple_mask must have shape {(bsz, seq_len)}, got {tuple(ple_mask.shape)}"
+                )
 
         hidden = self.model.embed_tokens(input_ids)
         streams = self._init_streams(hidden)
