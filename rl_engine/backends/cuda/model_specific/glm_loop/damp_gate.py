@@ -42,14 +42,22 @@ except ImportError:  # pragma: no cover
     HAS_TRITON = False
 
 CONTRACT = "glm54-loop-damp-gate-triton-v1"
-FWD_KERNEL_ID = "rl_engine.backends.shared.triton.glm_loop.damp_gate._damp_gate_fwd_kernel"
+FWD_KERNEL_ID = "rl_engine.backends.cuda.model_specific.glm_loop.damp_gate._damp_gate_fwd_kernel"
 BWD_DX_DY_KERNEL_ID = (
-    "rl_engine.backends.shared.triton.glm_loop.damp_gate._damp_gate_bwd_dx_dy_kernel"
+    "rl_engine.backends.cuda.model_specific.glm_loop.damp_gate._damp_gate_bwd_dx_dy_kernel"
 )
-BWD_DW_STAGE1_KERNEL_ID = "rl_engine.backends.shared.triton.glm_loop.damp_gate._dw_stage1_kernel"
-BWD_DW_STAGE2_KERNEL_ID = "rl_engine.backends.shared.triton.glm_loop.damp_gate._dw_stage2_kernel"
-BWD_DB_STAGE1_KERNEL_ID = "rl_engine.backends.shared.triton.glm_loop.damp_gate._db_stage1_kernel"
-BWD_DB_STAGE2_KERNEL_ID = "rl_engine.backends.shared.triton.glm_loop.damp_gate._db_stage2_kernel"
+BWD_DW_STAGE1_KERNEL_ID = (
+    "rl_engine.backends.cuda.model_specific.glm_loop.damp_gate._dw_stage1_kernel"
+)
+BWD_DW_STAGE2_KERNEL_ID = (
+    "rl_engine.backends.cuda.model_specific.glm_loop.damp_gate._dw_stage2_kernel"
+)
+BWD_DB_STAGE1_KERNEL_ID = (
+    "rl_engine.backends.cuda.model_specific.glm_loop.damp_gate._db_stage1_kernel"
+)
+BWD_DB_STAGE2_KERNEL_ID = (
+    "rl_engine.backends.cuda.model_specific.glm_loop.damp_gate._db_stage2_kernel"
+)
 
 # Pinned launch constants (no autotuning; changing any changes bytes).
 BLOCK_H = 1024

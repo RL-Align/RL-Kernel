@@ -32,7 +32,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from rl_engine.backends.shared.triton.glm_loop import damp_gate as triton_dg
+from rl_engine.backends.cuda.model_specific.glm_loop import damp_gate as triton_dg
 from rl_engine.ops.autograd.backward_runtime import record_backward
 
 CONTRACT = "glm54-loop-damp-gate-v1"

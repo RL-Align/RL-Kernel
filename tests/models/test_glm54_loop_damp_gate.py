@@ -11,7 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from rl_engine.backends.shared.triton.glm_loop import damp_gate as triton_dg
+from rl_engine.backends.cuda.model_specific.glm_loop import damp_gate as triton_dg
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.models.glm_loop.damp_gate import (
     GLM54_HIDDEN_SIZE,
