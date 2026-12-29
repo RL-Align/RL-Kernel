@@ -237,6 +237,28 @@ class TestAscendAttentionCorrectness:
         assert torch.isfinite(out[0]).all()
         assert torch.isfinite(lse[0]).all()
 
+    @pytest.mark.parametrize("dim", [128, 256])
+    def test_causal_masked_gradient_tiles(self, dtype, dim):
+        # The first queries have no visible keys despite a live KV suffix.
+        # The mask also crosses a 64-key boundary and ends on a partial tile.
+        qkv = _make_qkv(1, 2, 1, 5, 69, dtype, dim=dim)
+        q, k, v = (x.requires_grad_() for x in qkv)
+        mask = torch.zeros(1, 69, dtype=torch.bool, device="npu")
+        mask[:, 66::2] = True
+        op = _get_op()
+        out = op(q, k, v, causal=True, key_padding_mask=mask)
+        dout = torch.ones_like(out)
+        grads = torch.autograd.grad(out, qkv, dout)
+        suffix = (q[:, :, 2:].contiguous(), k, v)
+        ref = op(*suffix, causal=True, key_padding_mask=mask)
+        dq, dk, dv = torch.autograd.grad(ref, suffix, dout[:, :, 2:].contiguous())
+        _assert_same_bits(grads[0][:, :, 2:], dq)
+        _assert_same_bits(grads[1], dk)
+        _assert_same_bits(grads[2], dv)
+        assert torch.count_nonzero(grads[0][:, :, :2].cpu()) == 0
+        for grad in grads[1:]:
+            assert torch.count_nonzero(grad.cpu()[:, :, ~mask[0].cpu()]) == 0
+
     def test_explicit_scale(self, dtype):
         op = _get_op()
         q, k, v = _make_qkv(1, 4, 4, 32, 32, dtype)
