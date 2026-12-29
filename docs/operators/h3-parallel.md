@@ -14,8 +14,8 @@ RFC #420 rows `tp_attention_7168`, `tp_ffn_14336`, `cp_full_attention` (Ulysses 
 Result (H100, 2 nodes x 4 GPUs, block 0 of the pinned checkpoint, 264 packed rows): every rank's
 rows of the forward, the input gradient and every weight-gradient shard are **bitwise equal** to the
 single-GPU canonical block for TP2, TP4, TP8 (two nodes), TP4 x CP2 (two nodes) and TP4 x CP2 + SP.
-Evidence: `reports/experiments/h3-ws2-parallel-h100/*.json`. That evidence is `h3-parallel-v1`,
-before the gate/up, O and down projections moved to their rows' kernel (next section).
+That result is `h3-parallel-v1`, before the gate/up, O and down projections moved to their rows'
+kernel (next section).
 
 **Run it end to end:** `scripts/h3_verl_omni/` packages the verl-omni RL recipe on this grid (image, setup,
 the R/R gate, the stock baseline, and the actor layouts with their measured cost and memory); see its README,
@@ -468,8 +468,7 @@ this is the time of a whole `block_case(..., backward=False)` call, not of the k
   `torch.distributed.new_group` requires; a TP subgroup without that list is refused. The
   hierarchical path with CP > 1 has a CPU test of the creation order only, no GPU run.
 
-## Hopper evidence chart
+## Hopper evidence
 
-These outputs and figures are not part of this diff; they are on the fork's `pr_assets` branch (links in the PR description).
-Per-layout results of the 2 nodes x 4 H100 runs (`reports/experiments/h3-ws2-parallel-h100/*.json`): every layout is bitwise equal to the single-GPU reference
-(forward and input gradient); mean per-rank forward time of block 0 is in the figure.
+Per-layout results of the 2 nodes x 4 H100 runs: every layout is bitwise equal to the single-GPU reference
+(forward and input gradient).

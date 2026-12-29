@@ -72,10 +72,9 @@ Fail-closed strict mode is therefore enforced per node by the trace, not by the 
 
 ## Hopper evidence (H100)
 
-These outputs and figures are not part of this diff; they are on the fork's `pr_assets` branch (links in the PR description).
-`reports/experiments/h3-token-refiner-h100/report.json` (from `tools/validation/models/h3_refiner_report.py`, real block-0 weights) records per-node agreement,
+`tools/validation/models/h3_refiner_report.py` (real block-0 weights) records per-node agreement,
 batch/repeat invariance, relative error vs FP64 and block time at 12, 257 and 925 tokens.
 Time: 3.7 ms vs 0.54 ms (12 tokens), 8.5 vs 0.62 ms (257), 32.3 vs 1.42 ms (925) for RL-Kernel vs provider. These timings are
 historical: they were measured when full attention and the O/gate_up/down GEMMs still ran their interim bindings, and almost all of
-the gap was those nodes; the rows this PR adds (QKV, norms, residual) were within about 2x of the provider. They have not been
+the gap was those nodes; the other rows (QKV, norms, residual) were within about 2x of the provider. They have not been
 re-measured with `H3FullAttentionOp` and the #535/#554 GEMM rows bound.
