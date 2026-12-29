@@ -31,6 +31,7 @@ import argparse
 import concurrent.futures as cf
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -114,6 +115,17 @@ class Server:
             *SERVER_FLAGS,
             *extra,
         ]
+        # The health poll below accepts whoever answers. With another server on this port (another
+        # job on the same node) the probe would send it requests, weight updates included, while our
+        # own server fails to bind.
+        with socket.socket() as sock:
+            sock.setsockopt(
+                socket.SOL_SOCKET, socket.SO_REUSEADDR, 1
+            )  # a closed server's TIME_WAIT is free
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError as exc:
+                raise SystemExit(f"port {port} is in use, refusing to start: {exc}") from exc
         self.port = port
         self.proc = subprocess.Popen(cmd, stdout=open(log, "w"), stderr=subprocess.STDOUT, env=env)
         t0 = time.time()

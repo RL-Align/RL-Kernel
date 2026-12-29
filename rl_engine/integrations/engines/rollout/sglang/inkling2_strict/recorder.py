@@ -105,7 +105,7 @@ def record_forward(forward_batch, cache, out, *, emit: bool = True) -> None:
         mode="decode" if cache.is_decode else "extend", rows=cache.num_rows, evidence=evidence
     )
     directory = os.environ.get(env.ROUTES_DIR)
-    if not directory or torch.cuda.is_current_stream_capturing():
+    if not directory or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
         return
     keys = _request_keys(forward_batch, len(cache.requests))
     requests = []
