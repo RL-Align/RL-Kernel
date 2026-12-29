@@ -846,7 +846,7 @@ def run_cached(model, doc: torch.Tensor, prefill: int, *, page_size: int = 128, 
         logprobs.append(out.logprob)
         recorders.append(recorder)
         start = stop
-    pool_bytes = sum(t.numel() * t.element_size() for t in (pool.k, pool.v))
+    pool_bytes = pool.nbytes
     return torch.cat(logprobs), recorders, pool_bytes
 
 

@@ -258,6 +258,7 @@ class StrictAttention(Inkling2Attention):
         fuse = bool(getattr(_Strict.attention, "fused_sink_gate", False))
         if fuse:
             extra.update(gate=gate, sinks=sinks)
+        table, block_size = layout.table_for(_Strict.attention)
         context, lse = _Strict.attention(
             q,
             k,
@@ -265,8 +266,8 @@ class StrictAttention(Inkling2Attention):
             rel,
             layout.pos,
             layout.seg,
-            layout.block_table,
-            layout.block_size,
+            table,
+            block_size,
             window=self.window,
             scale=Dh**-0.5,
             # v2's Triton attention reads cu_seqlens from the layout; fresh K/V (no paged cache)

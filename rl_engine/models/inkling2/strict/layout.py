@@ -35,11 +35,45 @@ class StrictLayout:
     taps: int  # kernel taps - 1 (history length)
     cu_seqlens: torch.Tensor  # [S + 1] int32 row boundaries of the segments
     seg_start: torch.Tensor  # [S] int32 position of each segment's first row
-    # Training attention key table over the fresh K/V rows (block_size 1); None for inference.
-    block_table: torch.Tensor | None = None
+    # Training layouts: document starts [S] (long) and the row count N. The attention key
+    # table over the fresh K/V rows (block_size 1, [S, N]) is built from them on first use:
+    # only the reference backend reads it, and it is S * N entries (4 GB at 1M rows in
+    # 1000 documents). None for inference.
+    table_starts: torch.Tensor | None = None
     block_size: int = 1
     # Per-forward memo for backends (e.g. attention launch metadata).
     memo: dict = field(default_factory=dict)
+
+    @property
+    def block_table(self) -> torch.Tensor | None:
+        """Training key table: document position ``j`` of segment ``s`` is row ``table[s, j]``."""
+        if self.table_starts is None:
+            return None
+        table = self.memo.get("train_block_table")
+        if table is None:
+            n = self.pos.shape[0]
+            table = self.table_starts[:, None] + torch.arange(n, device=self.pos.device)[None, :]
+            table = table.clamp_(max=n - 1).to(torch.int32)
+            self.memo["train_block_table"] = table
+        return table
+
+    def table_for(self, attention) -> tuple[torch.Tensor, int]:
+        """``(block_table, block_size)`` to pass to a training attention call.
+
+        A backend that reads the fresh K/V through the layout (``fresh_kv_table = False``,
+        the Triton varlen path) gets a one-column placeholder and never builds the table.
+        """
+        if getattr(attention, "fresh_kv_table", True):
+            table = self.block_table
+            assert table is not None
+            return table, self.block_size
+        return (
+            self.memo.setdefault(
+                "table_placeholder",
+                torch.zeros((self.num_segments, 1), dtype=torch.int32, device=self.pos.device),
+            ),
+            self.block_size,
+        )
 
 
 def log_scaling_tau(pos: torch.Tensor, n_floor: int, alpha: float) -> torch.Tensor:
@@ -98,8 +132,6 @@ def full_layout(
             raise ValueError("positions must count 0, 1, 2, ... within each document")
         if cu_seqlens is not None and not torch.equal(torch.nonzero(pos == 0).flatten(), starts):
             raise ValueError("cu_seqlens disagree with positions")
-    # Width n (not the longest document) keeps the table shape host-known.
-    table = (starts[:, None] + torch.arange(n, device=pos.device)[None, :]).clamp(max=n - 1)
     taps = sconv_kernel - 1
     hist_index, state_index = _history_index(seg, pos, starts, lengths, num_segments, taps)
     bounds = torch.cat((starts, torch.full((1,), n, device=pos.device, dtype=starts.dtype)))
@@ -113,7 +145,7 @@ def full_layout(
         taps=taps,
         cu_seqlens=bounds.to(torch.int32),
         seg_start=torch.zeros(num_segments, device=pos.device, dtype=torch.int32),
-        block_table=table.to(torch.int32),
+        table_starts=starts,
         block_size=1,
     )
 

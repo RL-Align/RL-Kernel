@@ -278,6 +278,9 @@ def triton_attention(
 
 
 triton_attention.fused_sink_gate = True  # type: ignore[attr-defined]
+# With fresh K/V (training) the kernel addresses rows through the layout's cu_seqlens: the
+# [S, N] key table is not read, so the layout does not build it.
+triton_attention.fresh_kv_table = False  # type: ignore[attr-defined]
 triton_attention.kernel_id = (  # type: ignore[attr-defined]
     "rl_engine.triton.inkling2_attention[ebbf10913,varlen+paged,bf16-out,fused-sink-gate,decode-rows16(sm100)]"
 )
