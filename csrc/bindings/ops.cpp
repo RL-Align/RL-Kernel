@@ -1019,6 +1019,13 @@ std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool ch
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
 // Kimi K3.1 MXFP4 weight dequantization and reproducible epilogue.
 torch::Tensor k31_mxfp4_dequant_bf16(const torch::Tensor& packed, const torch::Tensor& scales);
+const char* k31_mxfp4_grouped_gemm_kernel_id();
+void k31_mxfp4_dequant_selected(const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&, torch::Tensor);
+torch::Tensor k31_mxfp4_lora_vjp(const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&);
+torch::Tensor k31_mxfp4_lora_grad(const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&);
 torch::Tensor k31_mxfp4_dequant_fp32(const torch::Tensor& packed, const torch::Tensor& scales);
 std::variant<torch::Tensor, std::vector<torch::Tensor>> k31_mxfp4_epilogue(
     const torch::Tensor& acc, const std::optional<torch::Tensor>& row_scale,
@@ -1242,6 +1249,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("check_finite") = true);
     m.def("mxfp8_act_quant_ste_backward", &mxfp8_act_quant_ste_backward_cuda,
           "Straight-through estimator backward for mxfp8_act_quant (dX = dY)");
+    m.attr("k31_mxfp4_grouped_gemm_kernel_id") = py::str(k31_mxfp4_grouped_gemm_kernel_id());
+    m.def("k31_mxfp4_dequant_selected", &k31_mxfp4_dequant_selected);
+    m.def("k31_mxfp4_lora_vjp", &k31_mxfp4_lora_vjp);
+    m.def("k31_mxfp4_lora_grad", &k31_mxfp4_lora_grad);
     m.def("k31_mxfp4_dequant_bf16", &k31_mxfp4_dequant_bf16,
           py::arg("packed"), py::arg("scales"));
     m.def("k31_mxfp4_dequant_fp32", &k31_mxfp4_dequant_fp32,
