@@ -541,6 +541,118 @@ class StrictFlashAttention4Core:
             },
         )
 
+    def forward_causal_paged_bshd_with_lse(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        *,
+        page_table: torch.Tensor,
+        seqused_k: torch.Tensor,
+        max_seqlen_k: int,
+        causal: bool,
+        query_position_ids: torch.Tensor,
+        key_position_ids: torch.Tensor,
+        scale: float | None = None,
+    ) -> DeterministicAttentionCoreResult:
+        """Decode one trailing query per request directly from a paged cache.
+
+        Position IDs are logical [B, 1] and [B, max_seqlen_k]. Only the live
+        prefix of each key row is used. During graph replay invalid metadata
+        triggers a device assertion, so validate requests before replay.
+        """
+        if causal is not True:
+            raise ValueError("causal paged decode requires causal=True")
+        if self._paged_op is None:
+            raise StrictFlashAttentionUnavailable(
+                "causal paged decode requires flash_attn_varlen_func"
+            )
+        if any(x.requires_grad for x in (q, k_cache, v_cache)):
+            raise ValueError("causal paged decode is inference only")
+        if q.ndim != 4 or min(q.shape) < 1 or q.size(-1) != 128:
+            raise ValueError("causal paged decode requires nonempty BSHD queries of width 128")
+        if page_table.ndim != 2 or k_cache.ndim != 4 or min(k_cache.shape) < 1:
+            raise ValueError("expected a 2D page table and nonempty 4D cache")
+        self._validate_paged_bshd_inputs(
+            q,
+            k_cache,
+            v_cache,
+            page_table=page_table,
+            seqused_k=seqused_k,
+            max_seqlen_k=max_seqlen_k,
+        )
+        self._validate_paged_positions(
+            query_position_ids,
+            key_position_ids,
+            seqused_k,
+            max_seqlen_k,
+            page_table,
+            k_cache.size(0),
+            k_cache.size(1),
+        )
+        pack_gqa = q.size(2) > k_cache.size(2)
+        result = self._paged_op(
+            q,
+            k_cache,
+            v_cache,
+            page_table=page_table,
+            seqused_k=seqused_k,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=scale,
+            causal=True,
+            num_splits=self.num_splits,
+            pack_gqa=pack_gqa,
+            deterministic=self.deterministic_backward,
+            return_lse=True,
+        )
+        return self._checked_result(
+            result,
+            q,
+            (q.size(0), q.size(2), 1),
+            max_seqlen_k,
+            fa_function="flash_attn_varlen_func",
+            kv_layout="paged_direct",
+            causal=True,
+            pack_gqa=pack_gqa,
+        )
+
+    @staticmethod
+    def _validate_paged_positions(
+        query: torch.Tensor | None,
+        keys: torch.Tensor | None,
+        lengths: torch.Tensor,
+        capacity: int,
+        table: torch.Tensor,
+        pages: int,
+        page_size: int,
+    ) -> None:
+        """FA4 aligns a single query with the last live key, ignoring right padding."""
+        batch = lengths.size(0)
+        if query is None or keys is None:
+            raise ValueError(
+                "causal paged attention requires query_position_ids and key_position_ids"
+            )
+        if query.shape != (batch, 1) or keys.shape != (batch, capacity):
+            raise ValueError("expected position IDs of shape [B, 1] and [B, max_seqlen_k]")
+        for ids in (query, keys):
+            if ids.device != lengths.device or ids.dtype not in (torch.int32, torch.int64):
+                raise ValueError("position IDs must be integers on the Q device")
+
+        # Validate logical positions before dispatch. Physical page order is unrelated.
+        offsets = torch.arange(capacity, device=lengths.device)
+        live = offsets < lengths[:, None]
+        valid = (lengths > 0) & (lengths <= capacity)
+        valid &= query[:, 0] == keys[:, 0].long() + lengths - 1
+        valid &= ((keys == keys[:, :1] + offsets) | ~live).all(dim=1)
+        used = torch.arange(table.size(1), device=lengths.device) * page_size < lengths[:, None]
+        valid &= (((table >= 0) & (table < pages)) | ~used).all(dim=1)
+        message = "invalid causal cache lengths, positions or page indices"
+        # Replay must validate the current metadata without a host read.
+        if lengths.is_cuda and torch.cuda.is_current_stream_capturing():
+            torch._assert_async(valid.all(), message)
+        elif not bool(valid.all()):
+            raise ValueError(message)
+
     def forward_paged_bshd_with_lse(
         self,
         q: torch.Tensor,
