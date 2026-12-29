@@ -100,10 +100,8 @@ def check_run(
     for readback in readbacks:
         operator = readback.operator
         dtype, shapes = KLEIN_OPERATORS[operator]
-        if not profile.kernels[operator]:
-            raise ValueError(f"{operator}.kernel: the profile approves none")
         for name, values in (
-            ("kernel", {profile.kernels[operator]}),
+            ("kernel", {profile.kernels[operator]} - {None, ""}),
             ("dtype", {dtype}),
             ("shape", shapes),
             ("architecture", {profile.architecture}),

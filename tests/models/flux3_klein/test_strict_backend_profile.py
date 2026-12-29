@@ -131,10 +131,10 @@ def test_requested_state(profile, name, value):
 
 
 @pytest.mark.parametrize("kernel", [None, ""])
-def test_unfinished_profile(profile, kernel):
+def test_unapproved_kernel(profile, kernel):
     """An operator without an approved kernel is rejected, also if the run reports the same."""
     profile = replace(profile, kernels=profile.kernels | {"swiglu": kernel})
-    with pytest.raises(ValueError, match="^swiglu.kernel: the profile approves none$"):
+    with pytest.raises(ValueError, match=f"^swiglu.kernel: {kernel!r} requested, approved set"):
         check_run(profile, make_readbacks(profile), text_stream_cached=True)
 
 
