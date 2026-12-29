@@ -10,11 +10,16 @@ from tests.backends.cuda.packed_checks import check_packed, require_packed_core
 
 @pytest.mark.cuda_only
 @pytest.mark.parametrize(
-    "lengths",
-    [(576, 4096), (43, 91), (576 + 43, 576 + 91), (4096 + 43, 4096 + 91)],
+    "segment,lengths",
+    [
+        ("image", (576, 4096)),
+        ("text", (43, 91)),
+        ("joint", (576 + 43, 576 + 91)),
+        ("joint", (4096 + 43, 4096 + 91)),
+    ],
     ids=["image", "text", "joint-384", "joint-1024"],
 )
-def test_mixed(lengths):
+def test_mixed(segment, lengths):
     core = require_packed_core()
 
     def call(batch):
@@ -22,13 +27,15 @@ def test_mixed(lengths):
         out = packed_attention(
             core,
             *(torch.cat(xs) for xs in zip(*batch, strict=True)),
+            segment=segment,
             readback=lambda **fields: records.append(fields),
             lengths=tuple(len(row[0]) for row in batch),
         )
 
         (record,) = records
-        assert record["operator"] == "packed_attention"
-        assert record["shape"] == (24, 24, 128)
+        assert record["operator"] == f"{segment}_attention"
+        assert record["shape"] == (24, 128)
+        assert record["dtype"] == torch.bfloat16
         assert "pack_gqa=False" in record["kernel_id"]
         return out
 
@@ -55,3 +62,12 @@ def test_guidance_branches_are_isolated():
         for x in inputs:
             x[lengths[0] :].neg_()
         assert torch.equal(out.view(torch.uint8), first(*inputs).view(torch.uint8))
+
+
+@pytest.mark.parametrize("segment", [None, "other"])
+def test_readback_requires_known_segment(segment):
+    x = torch.empty(1, 24, 128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="segment"):
+        packed_attention(
+            None, x, x, x, lengths=(1,), segment=segment, readback=lambda **fields: None
+        )

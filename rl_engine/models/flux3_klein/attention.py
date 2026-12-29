@@ -2,6 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 from collections.abc import Callable
+from typing import Literal
 
 import torch
 
@@ -14,10 +15,18 @@ def packed_attention(
     k: torch.Tensor,
     v: torch.Tensor,
     *,
+    segment: Literal["image", "text", "joint"] | None = None,
     readback: Callable[..., None] | None = None,
     lengths: tuple[int, ...],
 ) -> torch.Tensor:
-    """Run image, text or joint self-attention on concatenated unpadded THD samples."""
+    """Run image, text or joint self-attention on concatenated unpadded THD samples.
+
+    Supply the segment for profile readback. Token counts alone cannot identify it.
+    """
+    if segment is None and readback is not None:
+        raise ValueError("attention readback requires a segment")
+    if segment is not None and segment not in ("image", "text", "joint"):
+        raise ValueError("unknown attention segment")
     if (
         q.shape != k.shape
         or q.shape != v.shape
@@ -30,9 +39,9 @@ def packed_attention(
     )
     if readback is not None:
         readback(
-            operator="packed_attention",
+            operator=f"{segment}_attention",
             dtype=q.dtype,
-            shape=(q.size(-2), k.size(-2), q.size(-1)),
+            shape=(q.size(-2), q.size(-1)),
             kernel_id=packed_kernel_id(result),
         )
     return result.out
