@@ -92,16 +92,30 @@ def test_operator_session(device, factory):
     assert changes == {3: 17}
 
 
+def _relocate_pages(session):
+    # Physical rows move together. Logical token and block order stays fixed.
+    session.pool = session.pool.roll(1, 1)
+    session.keys = session.keys.roll(1, 0)
+    session.table = (session.table + 1) % len(session.keys)
+
+
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    ("ends", "move_after"),
+    [
+        pytest.param((4, 8, 9, 16, 17, 20), None, id="aligned"),
+        pytest.param((1, 4, 9, 20), None, id="one-token"),
+        pytest.param((3, 8, 15, 20), None, id="partial"),
+        pytest.param((5, 9, 15, 20), 15, id="relocated"),
+    ],
+)
 @torch.inference_mode()
-def test_single_row_continuation(device, factory):
+def test_single_row_continuation(device, factory, ends, move_after):
     make = factory if device == "cpu" else operator_factory(device)
     tokens = torch.arange(20, device=device) * 13 + 5
     session = make(1, len(tokens), tokens.device)
-    # Two complete blocks, decode without a new block, then cross the
-    # reversed 16-token page boundary and finish a partial block.
     start = 0
-    for end in (4, 8, 9, 16, 17, 20):
+    for end in ends:
         expected, cache = _singleton(make, tokens[:end])
         step = PackedStep(
             (0,),
@@ -109,12 +123,16 @@ def test_single_row_continuation(device, factory):
             torch.arange(start, end, device=device),
             torch.tensor([0, end - start], device="cpu"),
         )
-        call = session.decode if end == start + 1 else session.prefill
+        call = session.decode if start and end == start + 1 else session.prefill
         result = call(step)
         label = f"single row end={end}"
         _compare(expected.output[start:], result.output, f"{label} output")
         _compare(expected.selected_blocks[start:], result.selected_blocks, f"{label} blocks")
         _check_cache(cache, session.read_cache(0), end, label)
+        if end == move_after:
+            # The next append closes the open block and crosses a page.
+            _relocate_pages(session)
+            _check_cache(cache, session.read_cache(0), end, f"{label} relocated")
         start = end
 
 
@@ -123,9 +141,7 @@ def test_relocate_pages_between_calls(factory):
     # pages. A lookup by stale physical slot must fail on the next append.
     def relocate(session, phase, *unused):
         if phase == "prefill":
-            session.pool = session.pool.roll(1, 1)
-            session.keys = session.keys.roll(1, 0)
-            session.table = (session.table + 1) % len(session.keys)
+            _relocate_pages(session)
 
     assert_qwen4_prefill_decode(
         lambda *args: factory(*args, observe=relocate),

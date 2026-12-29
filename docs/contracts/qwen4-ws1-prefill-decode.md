@@ -26,7 +26,7 @@ compressed keys together after prefill. Negative controls corrupt an open
 block, its metadata, a paused row’s scales and the fresh prompt’s PLE state.
 
 On NVIDIA hardware with the CUDA extension and Triton installed, run the
-following cases and require all three to pass. Skips leave coverage outstanding.
+following cases and require all six to pass. Skips leave coverage outstanding.
 
 ```sh
 python -m pytest -q -ra tests/validation/models/test_qwen4_cache_session.py -k cuda
@@ -119,8 +119,10 @@ QW4-22 carries pending raw keys and their first position. The reference scores
 contiguous keys. A fresh singleton uses the compressor output directly.
 On a single-row continuation, gather all completed keys and the full K/V
 prefix in logical order, including tokens in the open block for attention.
-The continuation test compares prefixes of 4, 8, 9, 16, 17 and 20 tokens
-against uninterrupted prefill across a reversed page boundary.
+The continuation tests compare each prefix against uninterrupted prefill.
+They cover a one-token prompt, partial blocks (3+5 and 5+4), decode and
+reversed pages. One case moves the pages at length 15, checks the cache
+immediately and then appends five tokens across the 16-token boundary.
 
 Scheduled requests use a shuffled physical page table. QW4-23
 selects ordered blocks. QW4-21 provides the NVFP4 payload and scale bytes.
