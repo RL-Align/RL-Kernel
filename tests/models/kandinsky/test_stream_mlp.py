@@ -56,6 +56,17 @@ every_stream = pytest.mark.parametrize("stream", ["video", "audio"])
 every_dtype = pytest.mark.parametrize("dtype", [BF16, FP32], ids=["bf16", "fp32"])
 
 
+@pytest.fixture(autouse=True)
+def _full_fp32_products():
+    """With TF32, which ``TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1`` turns on, FP32 products on CUDA miss
+    the FP32 tiers. ``NVIDIA_TF32_OVERRIDE=1`` can be removed only before the first cuBLAS call of
+    the process, which a fixture cannot ensure."""
+    before = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    yield
+    torch.set_float32_matmul_precision(before)
+
+
 def _normal(shape, seed, device, dtype, rms=1.0):
     noise = torch.randn(shape, generator=torch.Generator().manual_seed(seed))
     return (noise * rms).to(device, dtype)
@@ -266,9 +277,8 @@ def test_each_operation_meets_its_tier(device, stream, dtype):
 def test_cancelling_gradients(device, stream, dtype, tokens):
     """The tokens of a sample share a vector, and their cotangents add up to about zero. The weight
     gradients then keep the rounding errors of large terms, so in BF16 correct code can miss the
-    tier, in the pinned code too. FP32 is asserted, and in BF16 the bits of the pinned operators.
-    For the linears the FP32 reference runs the same kernel, so it does not show their own error.
-    """
+    tier, in the pinned code too: there only the bits of the pinned operators hold them. For the
+    linears the FP32 reference runs the same kernel, so it does not show their own error."""
     hidden, cotangent = (_tokens(stream, device, FP32, seed) for seed in (20, 21))
     shared = _normal((SAMPLES, 1, hidden.shape[-1]), 22, device, FP32)
     hidden = hidden + 0.3 * shared if tokens == "shifted" else 0.05 * hidden + shared
@@ -279,6 +289,8 @@ def test_cancelling_gradients(device, stream, dtype, tokens):
     for name, (actual, expected, op_class) in operations.items():
         label = f"cancelling, {tokens}, {device} {stream} {dtype} {name}"
         _judge(label, actual, expected, op_class, held=dtype == FP32)
+        if dtype == BF16:
+            _judge(f"{label}, value and input", actual[:2], expected[:2], op_class)
 
     def pinned(hidden, first, second):
         return F.linear(F.gelu(F.linear(hidden, first)), second)
