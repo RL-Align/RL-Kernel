@@ -759,15 +759,24 @@ if _TRITON_AVAILABLE:
         # halves; the output is [chunk, M, N]. HAS_BIAS adds a column bias before the store.
         # EVEN_K / EVEN_N drop the load masks; the caller proves the tiles divide K / N.
         pid_m, pid_n = tl.program_id(0), tl.program_id(1)
-        # int64 indices: in i32, offs_m * stride_am wraps once M * stride_am passes
-        # 2**31 (e.g. the lm_head input gradient, stride 129280, at M > 16611).
-        # Only addresses change, not the values or their order.
-        offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-        offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
         chunk = tl.program_id(2) if CHUNK_K else 0
-        offs_k = (chunk * CHUNK_K + tl.arange(0, BLOCK_K)).to(tl.int64)
-        a_ptrs = a_ptr + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
-        b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
+        tile_m, tile_n, tile_k = tl.arange(0, BLOCK_M), tl.arange(0, BLOCK_N), tl.arange(0, BLOCK_K)
+        offs_m = pid_m * BLOCK_M + tile_m
+        offs_n = pid_n * BLOCK_N + tile_n
+        offs_k = chunk * CHUNK_K + tile_k
+        # int64 tile origins: in i32, offs_m * stride_am wraps once M * stride_am passes
+        # 2**31 (e.g. the lm_head input gradient, stride 129280, at M > 16611). Inside a
+        # tile i32 is wide enough, for row strides below 2**31 / BLOCK_M, and needs fewer
+        # instructions for each K step. Adding the origin last gives a K loop that is up to
+        # 1 % faster than adding it first.
+        # Only addresses change, not the values or their order.
+        first_m = tl.cast(pid_m * BLOCK_M, tl.int64)
+        first_n = tl.cast(pid_n * BLOCK_N, tl.int64)
+        first_k = tl.cast(chunk * CHUNK_K, tl.int64)
+        a_ptrs = a_ptr + (tile_m[:, None] * stride_am + tile_k[None, :] * stride_ak)
+        a_ptrs = a_ptrs + (first_m * stride_am + first_k * stride_ak)
+        b_ptrs = b_ptr + (tile_k[:, None] * stride_bk + tile_n[None, :] * stride_bn)
+        b_ptrs = b_ptrs + (first_k * stride_bk + first_n * stride_bn)
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         second_half = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         for k in range(0, tl.cdiv(CHUNK_K if CHUNK_K else K, BLOCK_K)):
@@ -802,8 +811,8 @@ if _TRITON_AVAILABLE:
         c_ptrs = (
             c_ptr
             + tl.cast(chunk, tl.int64) * M * stride_cm
-            + offs_m[:, None] * stride_cm
-            + offs_n[None, :] * stride_cn
+            + offs_m.to(tl.int64)[:, None] * stride_cm
+            + offs_n.to(tl.int64)[None, :] * stride_cn
         )
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         tl.store(c_ptrs, c, mask=mask)

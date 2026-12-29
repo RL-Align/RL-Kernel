@@ -164,19 +164,33 @@ def test_order_of_the_additions():
 
 
 @pytest.mark.parametrize(
-    "m,k,n", [(65537, 32769, 1), (1, 32769, 65537), (65537, 1, 32769)], ids=["a", "b", "output"]
+    "m,k,n,chunked,transposed",
+    [
+        pytest.param(65537, 32769, 1, False, False, id="a"),
+        pytest.param(1, 32769, 65537, False, False, id="b"),
+        pytest.param(65537, 1, 32769, False, False, id="output"),
+        pytest.param(65537, 32769, 1, True, False, id="a-chunked"),
+        pytest.param(65537, 32769, 1, True, True, id="a-chunked-transposed"),
+        pytest.param(1, 32769, 65537, True, False, id="b-chunked"),
+        pytest.param(1, 32769, 65537, True, True, id="b-chunked-transposed"),
+    ],
 )
-def test_full_k_offsets_above_int32(m, k, n):
+def test_offsets_above_int32(m, k, n, chunked, transposed):
     """The last element of an operand or of the output is over 2**31 elements from the first."""
 
     free, _ = torch.cuda.mem_get_info()
     if free < 10 * 2**30:
         pytest.skip("needs 10 GiB of free GPU memory for a tensor with more than 2**31 elements")
     generator = torch.Generator(device="cuda").manual_seed(425)
-    a = torch.randn((m, k), generator=generator, device="cuda", dtype=torch.bfloat16)
-    b = torch.randn((k, n), generator=generator, device="cuda", dtype=torch.bfloat16)
-    last = det_gemm._triton_gemm_fp32(a, b)[-1:, -1:]
-    _assert_bytes(last, det_gemm._triton_gemm_fp32(a[-1:], b[:, -1:]))
+
+    def operand(rows, columns):
+        shape = (columns, rows) if transposed else (rows, columns)
+        value = torch.randn(shape, generator=generator, device="cuda", dtype=torch.bfloat16)
+        return value.t() if transposed else value
+
+    gemm = det_gemm._triton_chunked_gemm_fp32 if chunked else det_gemm._triton_gemm_fp32
+    a, b = operand(m, k), operand(k, n)
+    _assert_bytes(gemm(a, b)[-1:, -1:], gemm(a[-1:].contiguous(), b[:, -1:].contiguous()))
 
 
 def _fp32_tree_reference(a, b):
