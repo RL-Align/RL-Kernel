@@ -35,6 +35,23 @@ def test_cuda_strict_is_the_same_recipe_plus_environment(tmp_path):
         plan(*args, platform="cuda", mode="strict", steps=10, qualified_entry=tmp_path / "w.py")
 
 
+def test_expert_parallel_degree(tmp_path):
+    args = (tmp_path, tmp_path, tmp_path, tmp_path / "out")
+    default = plan(*args, platform="cuda", mode="strict", steps=1)
+    assert plan(*args, platform="cuda", mode="strict", steps=1, ep=8)["argv"] == default["argv"]
+    for ep in (2, 4):
+        for mode in ("native", "strict"):
+            run = plan(*args, platform="cuda", mode=mode, steps=1, ep=ep)
+            assert run["manifest"]["ep"] == ep and run["manifest"]["gpus"] == 8
+            extra = ["--expert-model-parallel-size", str(ep)]
+            assert run["argv"] == default["argv"] + extra
+    for ep in (0, 1, 3, 16):
+        with pytest.raises(ValueError, match="divide"):
+            plan(*args, platform="cuda", mode="strict", steps=1, ep=ep)
+    with pytest.raises(ValueError, match="one expert group"):
+        plan(*args, platform="rocm", mode="strict", steps=200, ep=4, qualified_entry="w.py")
+
+
 def test_launch_environment_drops_inherited_strict_variables():
     base = {
         strict_env.STRICT: "1",

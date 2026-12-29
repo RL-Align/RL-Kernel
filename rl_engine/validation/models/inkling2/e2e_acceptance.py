@@ -19,7 +19,11 @@ def validate_pair(native: dict, strict: dict, *, platform: str, steps: int) -> d
         raise ValueError("wrong requested stage")
     if native["precision"] != "bf16-dequant" or native["rollout_tp"] != 1:
         raise ValueError("expected BF16-dequant TP1 rollout")
-    if native["gpu_count"] not in (2, 4, 8) or native["ep"] != native["gpu_count"]:
+    if (
+        native["gpu_count"] not in (2, 4, 8)
+        or native["ep"] not in (2, 4, 8)
+        or native["gpu_count"] % native["ep"]
+    ):
         raise ValueError("unexpected initial EP topology")
     if platform == "cuda" and (native["hardware"] != "B200" or native["gpu_count"] != 8):
         raise ValueError("CUDA reference requires eight B200 GPUs")
