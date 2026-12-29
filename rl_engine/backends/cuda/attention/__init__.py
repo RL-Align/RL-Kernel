@@ -11,6 +11,10 @@ from rl_engine.backends.cuda.attention.flash_attn import (
     StrictFlashAttentionUnavailable,
 )
 from rl_engine.backends.cuda.attention.prefix_shared_attn import PrefixSharedAttentionOp
+from rl_engine.backends.cuda.attention.unmasked_self_attention import (
+    UnmaskedSelfAttentionOp,
+    UnmaskedSelfAttentionResult,
+)
 
 __all__ = [
     "DeterministicAttentionCoreResult",
@@ -20,6 +24,8 @@ __all__ = [
     "PrefixSharedAttentionOp",
     "StrictFlashAttention4Core",
     "StrictFlashAttentionUnavailable",
+    "UnmaskedSelfAttentionOp",
+    "UnmaskedSelfAttentionResult",
 ]
 
 
