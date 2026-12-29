@@ -170,6 +170,9 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
             self.rlk_whole = None if tp is None else WholeTensors(self, tp.rank, tp.size)
             if tp is not None and os.environ.get(env.CHECK_RANKS) == "1":
                 set_check_ranks(tp.check_same)
+                logger.info(
+                    "strict Inkling2: comparing sampled ids and logprobs across %d ranks", tp.size
+                )
             # the packed projections are refreshed in load_weights, which a direct
             # update skips: SGLang rejects such updates for a model that says so
             self._direct_weight_update_error = (
@@ -209,11 +212,11 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
             views.mark_updated()  # the in-place update must invalidate weight-derived caches
             self.rlk_strict.refresh_packed_weights()
             return
-        tp = self.rlk_parallel
+        tp, whole = self.rlk_parallel, self.rlk_whole
         views = self.rlk_views = (
             SGLangWeightViews(self)
-            if tp is None
-            else SGLangWeightViews(self, whole=self.rlk_whole.buffers, rank=tp.rank, size=tp.size)
+            if tp is None or whole is None  # set together
+            else SGLangWeightViews(self, whole=whole.buffers, rank=tp.rank, size=tp.size)
         )
         strict_weights = strict_weights_from(self.rlk_config, lambda n: views.get("model.llm." + n))
         # the strict model follows RL_KERNEL_INKLING2_ARITH (and its per-op overrides) at
