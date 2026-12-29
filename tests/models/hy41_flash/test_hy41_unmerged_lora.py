@@ -340,7 +340,8 @@ def test_hy41_unmerged_lora_batch_invariance_checkpointing_and_negative_controls
             x, ad.lora_a.t().contiguous(), ad.lora_b, alpha=ad.alpha, base_weight=w_base
         )
 
-    # Empty batch T=0 succeeds cleanly.
+    # Empty batch T=0 succeeds cleanly and emits zero backward telemetry.
+    reset_backward_runtime()
     x_empty = torch.empty(0, n_in, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     y_empty = hy41_unmerged_lora_linear(
         x_empty, ad.lora_a, ad.lora_b, alpha=ad.alpha, base_weight=w_base
@@ -348,6 +349,15 @@ def test_hy41_unmerged_lora_batch_invariance_checkpointing_and_negative_controls
     assert y_empty.shape == (0, n_out)
     y_empty.sum().backward()
     assert x_empty.grad.shape == (0, n_in)
+    assert snapshot_backward_runtime() == {}
+
+    # Host gridDim.y guard in lora_ieee_matmul fails closed before launch.
+    from rl_engine.backends.shared.triton.hy41_flash.unmerged_lora import lora_ieee_matmul
+
+    a_ov = torch.empty((0, 0), device="cuda", dtype=torch.float32)
+    b_ov = torch.empty((0, 65536 * 64), device="cuda", dtype=torch.float32)
+    with pytest.raises(ValueError, match="gridDim.y"):
+        lora_ieee_matmul(a_ov, b_ov)
 
 
 @_requires_cuda_triton()

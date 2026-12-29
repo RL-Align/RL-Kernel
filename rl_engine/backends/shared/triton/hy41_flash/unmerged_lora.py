@@ -110,6 +110,9 @@ if _TRITON_AVAILABLE:
         tl.store(out_ptr + offs, out, mask=mask)
 
 
+_MAX_CUDA_GRID_Y = 65535
+
+
 def _require_triton() -> None:
     if not _TRITON_AVAILABLE:
         raise RuntimeError("Triton is required for Hy4.1-flash unmerged LoRA kernels")
@@ -125,23 +128,29 @@ def lora_ieee_matmul(
 ) -> Tensor:
     """Deterministic pinned-tile IEEE FP32 matmul ``op(a) @ op(b)``."""
     _require_triton()
+    m_size, k_a = (a.shape[1], a.shape[0]) if a_t else (a.shape[0], a.shape[1])
+    k_b, n_size = (b.shape[1], b.shape[0]) if b_t else (b.shape[0], b.shape[1])
+    if k_a != k_b:
+        raise ValueError(f"inner dim mismatch: {k_a} != {k_b}")
+    block_m, block_n, block_k = 32, 64, 32
+    grid_n = triton.cdiv(n_size, block_n)
+    if grid_n > _MAX_CUDA_GRID_Y:
+        raise ValueError(
+            f"cdiv(n_size={n_size}, block_n={block_n})={grid_n} exceeds "
+            f"CUDA gridDim.y limit ({_MAX_CUDA_GRID_Y})"
+        )
+    out = torch.empty((m_size, n_size), device=a.device, dtype=out_dtype)
+    if m_size == 0 or n_size == 0:
+        return out
+    if k_a == 0:
+        return out.zero_()
     a_f32 = a.to(torch.float32).contiguous()
     b_f32 = b.to(torch.float32).contiguous()
     if a_t:
         a_f32 = a_f32.t()
     if b_t:
         b_f32 = b_f32.t()
-    m_size, k_a = a_f32.shape
-    k_b, n_size = b_f32.shape
-    if k_a != k_b:
-        raise ValueError(f"inner dim mismatch: {k_a} != {k_b}")
-    out = torch.empty((m_size, n_size), device=a.device, dtype=out_dtype)
-    if m_size == 0 or n_size == 0:
-        return out
-    if k_a == 0:
-        return out.zero_()
-    block_m, block_n, block_k = 32, 64, 32
-    grid = (triton.cdiv(m_size, block_m), triton.cdiv(n_size, block_n))
+    grid = (triton.cdiv(m_size, block_m), grid_n)
     with torch.cuda.device(a.device):
         _hy41_lora_ieee_matmul_kernel[grid](
             a_f32,
