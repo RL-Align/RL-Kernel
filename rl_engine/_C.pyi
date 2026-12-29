@@ -741,7 +741,14 @@ def moe_swiglu_quant(
     p_s: torch.Tensor,
     z_add: torch.Tensor | None = None,
     token: torch.Tensor | None = None,
+    valid_rows: torch.Tensor | None = None,
 ) -> list[torch.Tensor]: ...
+def moe_lora_scale_add_bf16(
+    y_base: torch.Tensor,
+    delta: torch.Tensor,
+    scale: float,
+    valid_rows: torch.Tensor | None = None,
+) -> torch.Tensor: ...
 def moe_route_plan(ids: torch.Tensor, num_experts: int) -> list[torch.Tensor]: ...
 def moe_slot_sum(
     rows: torch.Tensor,

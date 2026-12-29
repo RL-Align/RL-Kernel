@@ -679,7 +679,10 @@ void dsv4_compressor_backward(torch::Tensor score, torch::Tensor ape, torch::Ten
 // P5 routed experts: standalone clamp-SwiGLU * p_s -> MXFP8 (csrc/cuda/moe/moe_swiglu_quant.cu)
 std::vector<torch::Tensor> moe_swiglu_quant(torch::Tensor z, torch::Tensor p_s,
                                             c10::optional<torch::Tensor> z_add,
-                                            c10::optional<torch::Tensor> token);
+                                            c10::optional<torch::Tensor> token,
+                                            c10::optional<torch::Tensor> valid_rows);
+torch::Tensor moe_lora_scale_add_bf16(torch::Tensor y_base, torch::Tensor delta, double scale,
+                                      c10::optional<torch::Tensor> valid_rows);
 // DSv4 MoE route plan (csrc/cuda/moe/moe_route_plan.cu)
 std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts);
 // DSv4 MoE combine / backward fan-in (csrc/cuda/moe/moe_slot_sum.cu)
@@ -783,9 +786,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("cos_sin"), py::arg("ratio"), py::arg("eps"), py::arg("d_score"));
     m.def("moe_swiglu_quant", &moe_swiglu_quant,
           "P5 routed experts: FP32 z -> clamp-SwiGLU * p_s -> (MXFP8 codes, scales, BF16 h), "
-          "byte-equal to the fused fc1 epilogue; optional per-token z_add (LoRA fc1 delta)",
+          "byte-equal to the fused fc1 epilogue; optional per-token z_add (LoRA fc1 delta) and "
+          "device-resident valid_rows [1]",
           py::arg("z"), py::arg("p_s"), py::arg("z_add") = py::none(),
-          py::arg("token") = py::none());
+          py::arg("token") = py::none(), py::arg("valid_rows") = py::none());
+    m.def("moe_lora_scale_add_bf16", &moe_lora_scale_add_bf16,
+          "Fused BF16(FP32(delta * scale) + FP32(y_base)) guarded by optional valid_rows [1]",
+          py::arg("y_base"), py::arg("delta"), py::arg("scale"),
+          py::arg("valid_rows") = py::none());
     m.def("moe_route_plan", &moe_route_plan,
           "DSv4 MoE route plan: stable counting sort of (token, slot) pairs by expert"
           " -> (perm, token, inv, expert_offsets)");
