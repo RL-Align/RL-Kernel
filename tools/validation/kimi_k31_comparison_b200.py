@@ -36,9 +36,10 @@ substituted``. Its result is always a conditions-only record, never a comparison
 ``strict_provenance.accepted`` reports whether the real strict provenance passes.
 
 The report keeps #992's schema and fields (so #994's report and #995's bundle accept it) with the
-*real* match block, and adds ``checker_mode``, ``substituted_fields``, ``substituted_values`` and
-``upstream_checker``. It is a reduced-fixture cell on the GPU it ran on (``checker_mode`` starts
-with that GPU, e.g. ``b200-`` or ``h100-``), never a 32xH200 result.
+*real* match block, and adds ``checker_mode``, ``substituted_fields``, ``substituted_values``,
+``substituted_diffs`` (each leaf that differs from #992's pin, e.g. ``topology.actor.cp`` 1 vs 2 for
+row 53's CP1 cell) and ``upstream_checker``. It is a reduced-fixture cell on the GPU it ran on
+(``checker_mode`` starts with that GPU, e.g. ``b200-`` or ``h100-``), never a 32xH200 result.
 """
 
 from __future__ import annotations
@@ -58,13 +59,21 @@ MODE = "b200-reduced-fixture-scope-substituted"
 LOSS_MODE = "b200-reduced-fixture-scope-and-loss-substituted"
 
 
+def cell_kind(native: dict[str, Any]) -> str:
+    """``full-checkpoint`` when the cell ran #992's pinned Hub revision (row 53's 4 x 8 cell),
+    else ``reduced-fixture``."""
+    revision = native.get("match", {}).get("model_revision")
+    return "full-checkpoint" if revision == upstream.MODEL_REV else "reduced-fixture"
+
+
 def modes(native: dict[str, Any]) -> tuple[str, str]:
-    """(scope mode, loss mode) labelled with the cell's real GPU (``topology.gpu``); B200 cells
-    keep :data:`MODE` / :data:`LOSS_MODE`."""
+    """(scope mode, loss mode) labelled with the cell's real GPU (``topology.gpu``) and kind
+    (:func:`cell_kind`); B200 reduced-fixture cells keep :data:`MODE` / :data:`LOSS_MODE`."""
     gpu = str(native.get("match", {}).get("topology", {}).get("gpu", "B200")).lower()
+    kind = cell_kind(native)
     return (
-        f"{gpu}-reduced-fixture-scope-substituted",
-        f"{gpu}-reduced-fixture-scope-and-loss-substituted",
+        f"{gpu}-{kind}-scope-substituted",
+        f"{gpu}-{kind}-scope-and-loss-substituted",
     )
 
 
@@ -131,6 +140,23 @@ def device_identity(native: dict[str, Any], strict: dict[str, Any]) -> str:
             raise ValueError(f"Unmatched scope field between arms: {dotted}")
         recorded.append(bool(a))
     return "matched" if all(recorded) else "not recorded"
+
+
+def scope_diffs(match: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    """Every leaf of the substituted fields where the run differs from #992's pin, as
+    ``{dotted: {"run": ..., "pinned": ...}}`` (e.g. ``topology.actor.cp``: 1 vs 2)."""
+    diffs: dict[str, Any] = {}
+
+    def walk(dotted: str, run: Any, pinned: Any) -> None:
+        if isinstance(run, dict) and isinstance(pinned, dict):
+            for key in sorted(set(run) | set(pinned)):
+                walk(f"{dotted}.{key}", run.get(key), pinned.get(key))
+        elif json.dumps(run, sort_keys=True) != json.dumps(pinned, sort_keys=True):
+            diffs[dotted] = {"run": copy.deepcopy(run), "pinned": copy.deepcopy(pinned)}
+
+    for dotted in fields:
+        walk(dotted, _get(match, dotted), _scope_value(dotted))
+    return diffs
 
 
 CONDITIONS_ONLY = "kimi-k31.comparison-conditions-only.v1"
@@ -227,10 +253,11 @@ def compare(
     report["substituted_fields"] = list(fields)
     report["substituted_values"] = substituted
     report["device_identity"] = identity
+    report["substituted_diffs"] = scope_diffs(native["match"], fields)
     report["upstream_checker"] = upstream_result
     report["acceptance"] = (
         upstream.compare.__module__ + f": conditions only, {native['match']['topology']['gpu']} "
-        "reduced-fixture cell; "
+        f"{cell_kind(native)} cell; "
         "numerical and performance evidence separate"
     )
     return report

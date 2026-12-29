@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""RFC #924 rows 53/55: one arm of a matched Miles Kimi-K3.1 run on a reduced fixture.
+"""RFC #924 rows 53/55: one arm of a matched Miles Kimi-K3.1 run on a reduced fixture or
+the released checkpoint.
 
 Runs inside the Miles Kimi-K3.1 image with the pinned Miles checkout importable. It drives Miles'
 own W4A16 single-LoRA recipe (``scripts/kimi_k31_w4a16_lora_common.py``: score-centering loss
@@ -31,6 +32,11 @@ in both arms and recorded in ``launch.json``:
 
 The arm is chosen *only* by the environment the caller exports (``RL_KERNEL_KIMI_K31_STRICT=1``
 for strict); ``RL_KERNEL_KIMI_K31_PERF_DIR`` turns the row-55 probe on in both arms.
+
+``--layers 93`` runs the released checkpoint instead of a fixture (row 53's full-model cell): Miles'
+own ``run_kimi_k31_w4a16_lora_32xh200`` recipe with its layout (4 x 8 GPUs, PP4 TP4 CP2 EP8;
+rollout TP32 EP32 attention DP4), reward and workload; of the changes above only the
+arm-independent switches apply (dropped flags, Miles router, radix cache off, seeds, no saving).
 """
 
 from __future__ import annotations
@@ -40,10 +46,12 @@ import dataclasses
 import json
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-LAYERS = (4, 13)
+LAYERS = (4, 13, 93)
+FULL_LAYERS = 93  # the released checkpoint: row 53's full-model cell
 # rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.fixed_length.PATH (a test compares)
 FIXED_LENGTH_GENERATE = (
     "rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.fixed_length.generate"
@@ -112,7 +120,12 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("--miles-src", type=Path, required=True)
-    p.add_argument("--model", type=Path, required=True, help="fixture checkpoint directory")
+    p.add_argument(
+        "--model",
+        type=Path,
+        required=True,
+        help="fixture or full native MXFP4 checkpoint directory",
+    )
     p.add_argument("--layers", type=int, choices=LAYERS, required=True)
     p.add_argument(
         "--data-dir", type=Path, required=True, help="holds dapo-math-17k/dapo-math-17k.jsonl"
@@ -125,10 +138,18 @@ def main() -> None:
     p.add_argument("--tp", type=int, default=None, help="Megatron TP (Miles tp_size_override)")
     p.add_argument("--ep", type=int, default=None, help="Megatron EP (Miles ep_size_override)")
     p.add_argument("--rollout-tp", type=int, default=None, help="SGLang TP per engine")
+    p.add_argument(
+        "--cp",
+        type=int,
+        choices=(1, 2),
+        default=None,
+        help="full-checkpoint cell only: Megatron CP (recipe 2). CP1 keeps TP4 PP4 EP8 and gives "
+        "DP2 on the same 32 GPUs; strict KDA has no CP contract (RFC #924 item 34)",
+    )
     p.add_argument("--num-rollout", type=int, default=6)
-    p.add_argument("--rollout-batch-size", type=int, default=8)
-    p.add_argument("--n-samples", type=int, default=8)
-    p.add_argument("--max-response-len", type=int, default=3072)
+    p.add_argument("--rollout-batch-size", type=int, default=None, help="fixture 8; full: recipe")
+    p.add_argument("--n-samples", type=int, default=None, help="fixture 8; full: recipe")
+    p.add_argument("--max-response-len", type=int, default=None, help="3072 (recipe)")
     p.add_argument(
         "--fixed-response-len",
         action="store_true",
@@ -159,8 +180,81 @@ def main() -> None:
 
     text = json.loads((a.model / "config.json").read_text())["text_config"]
     if int(text["num_hidden_layers"]) != a.layers:
-        raise SystemExit(f"--layers {a.layers} but the fixture has {text['num_hidden_layers']}")
+        raise SystemExit(f"--layers {a.layers} but the checkpoint has {text['num_hidden_layers']}")
     experts = int(text["num_experts"])
+    if a.layers == FULL_LAYERS:
+        args = _full_checkpoint_args(a, experts)
+    else:
+        args = _fixture_args(a, k3, W4A16LoraArgs, experts)
+    refuse_strict_cp(args)
+    _run(a, args, train_w4a16_lora)
+
+
+def refuse_strict_cp(args: Any, env: Mapping[str, str] | None = None) -> None:
+    """Stop a strict arm with CP > 1 before Ray starts. Strict KDA (short conv and recurrence)
+    refuses a context-parallel split (RFC #924 item 34, not implemented); without this check
+    the arm only fails at its first training step, after the whole rollout."""
+    from rl_engine.integrations.common.kimi_k31_strict_env import strict_enabled
+
+    cp = int(getattr(args, "context_parallel_size", 1) or 1)
+    if cp > 1 and strict_enabled(env):
+        raise SystemExit(
+            f"strict arm with context_parallel_size={cp}: strict KDA has no context-parallel "
+            "contract (RFC #924 item 34); run the cell with --cp 1"
+        )
+
+
+def _full_checkpoint_args(a: argparse.Namespace, experts: int) -> Any:
+    """Row 53's full-model cell: Miles' own 32-GPU recipe (``run_kimi_k31_w4a16_lora_32xh200``:
+    PP4 x TP4 x CP2 with EP8 per stage; one TP32 EP32 rollout engine with attention DP4) on the
+    real native MXFP4 checkpoint, unchanged except for the arm-independent switches listed in the
+    module docstring. The recipe's reward (deepscaler) and workload stay. The recipe accepts only
+    its own ``H200`` profile, which for Kimi-K3.1 sets nothing but 8 GPUs per node, so it keeps that
+    profile; ``--hardware`` (``launch.json`` ``hardware``) records the GPU the cell ran on.
+    ``--cp 1`` is the one layout change it takes (strict KDA has no CP contract, RFC #924 item 34):
+    TP4 PP4 EP8 stay, DP becomes 2; ``launch.json`` ``layout_deviation`` records it."""
+    from scripts.run_kimi_k31_w4a16_lora_32xh200 import ScriptArgs as Recipe32
+
+    if experts != 896 or a.num_nodes != 4 or a.gpus_per_node != 8:
+        raise SystemExit("the full-checkpoint cell is the recipe's 4 x 8 GPU, 896-expert layout")
+    if a.tp is not None or a.ep is not None or a.rollout_tp is not None:
+        raise SystemExit("the full-checkpoint cell keeps the recipe's layout; drop --tp/--ep")
+    recipe = Recipe32.__dataclass_fields__
+    cp = getattr(a, "cp", None) or recipe["context_parallel_size"].default
+    batch = a.rollout_batch_size or recipe["rollout_batch_size"].default
+    samples = a.n_samples or recipe["n_samples_per_prompt"].default
+    return Recipe32(
+        hf_checkpoint=str(a.model),
+        data_dir=str(a.data_dir),
+        model_dir=str(a.model.parent),
+        save_dir=str(a.out / "save"),
+        output_dir=str(a.out / "miles-output"),
+        run_id=a.run_id,
+        num_rollout=a.num_rollout,
+        rollout_batch_size=batch,
+        n_samples_per_prompt=samples,
+        global_batch_size=batch * samples,
+        rollout_max_response_len=a.max_response_len or recipe["rollout_max_response_len"].default,
+        skip_saving=True,
+        context_parallel_size=cp,
+        extra_args=_extra(a, experts),
+    )
+
+
+def _extra(a: argparse.Namespace, experts: int) -> str:
+    return (
+        f"--seed {a.seed} --rollout-seed {a.seed} --sglang-disable-radix-cache "
+        "--use-miles-router "
+        f"{'--num-experts ' + str(experts) + ' ' if experts != 896 else ''}"
+        f"{fixed_length_args(a.fixed_response_len)}"
+        f"{a.extra_args}"
+    )
+
+
+def _fixture_args(a: argparse.Namespace, k3: Any, W4A16LoraArgs: Any, experts: int) -> Any:
+    a.rollout_batch_size = a.rollout_batch_size or 8
+    a.n_samples = a.n_samples or 8
+    a.max_response_len = a.max_response_len or 3072
     name = f"Kimi-K3.1-{a.layers}layer-{experts}e-fixture"
     k3._DEFAULT_MODEL_ORG[name] = ""
     k3._MEGATRON_MODEL_TYPE[name] = "kimi-k31"  # K3 args + K3.1 spec; layers from the env
@@ -168,14 +262,8 @@ def main() -> None:
     k3._NUM_EXPERTS[name] = experts
     os.environ["MODEL_ARGS_NUM_LAYERS"] = str(a.layers)
 
-    extra = (
-        f"--seed {a.seed} --rollout-seed {a.seed} --sglang-disable-radix-cache "
-        "--use-miles-router "
-        f"{'--num-experts ' + str(experts) + ' ' if experts != 896 else ''}"
-        f"{fixed_length_args(a.fixed_response_len)}"
-        f"{a.extra_args}"
-    )
-    args = W4A16LoraArgs(
+    extra = _extra(a, experts)
+    return W4A16LoraArgs(
         model_name=name,  # type: ignore[arg-type]
         hardware=a.hardware,
         num_nodes=a.num_nodes,
@@ -200,6 +288,8 @@ def main() -> None:
         extra_args=extra,
     )
 
+
+def _run(a: argparse.Namespace, args: Any, train_w4a16_lora: Any) -> None:
     captured: dict[str, Any] = {}
     from miles.utils.external_utils.command_utils.ray_backend import backend as ray_backend
 
@@ -230,6 +320,16 @@ def main() -> None:
     train_w4a16_lora(args)
 
 
+def _layout_deviation(a: argparse.Namespace, args: Any) -> dict[str, Any]:
+    """Full-checkpoint cell: recipe fields this run changed ({} when it runs the recipe as is)."""
+    if a.layers != FULL_LAYERS or getattr(a, "cp", None) is None:
+        return {}
+    recipe = type(args).__dataclass_fields__["context_parallel_size"].default
+    if args.context_parallel_size == recipe:
+        return {}
+    return {"context_parallel_size": {"recipe": recipe, "run": args.context_parallel_size}}
+
+
 def _write_launch(a: argparse.Namespace, args: Any, captured: dict[str, Any]) -> None:
     launch = {
         "schema": "kimi-k31.miles-arm-launch.v1",
@@ -238,7 +338,8 @@ def _write_launch(a: argparse.Namespace, args: Any, captured: dict[str, Any]) ->
         "num_nodes": a.num_nodes,
         "hardware": a.hardware,
         "arm_extra_args": a.extra_args,
-        "fixed_response_len": a.max_response_len if a.fixed_response_len else None,
+        "layout_deviation": _layout_deviation(a, args),
+        "fixed_response_len": args.rollout_max_response_len if a.fixed_response_len else None,
         "script_args": {f.name: _plain(getattr(args, f.name)) for f in dataclasses.fields(args)},
         "derived": {
             "tensor_parallel_size": args.tensor_parallel_size,
