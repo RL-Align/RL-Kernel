@@ -124,7 +124,9 @@ def check_online_logp_inputs(
         and not copy_logits
         and ids_ready
         and indices_ready
-        and logits.size(-1) > 0
+        and rows <= _INT_MAX
+        and (count is None or count <= _INT_MAX)
+        and 0 < logits.size(-1) <= _INT_MAX
     ):
         return
     if count == 0:
@@ -158,6 +160,8 @@ def check_online_logp_inputs(
         if torch.cuda.is_current_stream_capturing():
             return
         free, _ = torch.cuda.mem_get_info()
+        if needed <= free:
+            return
         available = free + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
     if needed > available:
         raise torch.cuda.OutOfMemoryError(

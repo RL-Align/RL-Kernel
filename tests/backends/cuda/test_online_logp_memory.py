@@ -93,6 +93,19 @@ def test_wrapper_rejects_before_copy_or_dispatch():
         op.online_indexed_out(torch.empty(2, 3), torch.zeros(2), torch.zeros(1), torch.empty(1))
 
 
+@pytest.mark.parametrize(
+    "rows,vocab,count,reason",
+    [(2**31, 1, None, "grid-x"), (1, 2**31, None, "vocab"), (1, 1, 2**31, "grid-x")],
+)
+def test_preallocated_contiguous_limits(rows, vocab, count, reason):
+    logits = torch.empty(rows, vocab, device="meta")
+    ids = torch.empty(rows, dtype=torch.long, device="meta")
+    indices = None if count is None else torch.empty(count, dtype=torch.long, device="meta")
+    output = torch.empty(rows, device="meta")
+    with pytest.raises(ValueError, match=reason):
+        check_online_logp_inputs(logits, ids, indices, output)
+
+
 @pytest.mark.parametrize("indexed", [True, False])
 @pytest.mark.parametrize("preallocated", [True, False])
 def test_online_wrapper_layout(indexed, preallocated):
@@ -178,6 +191,13 @@ def test_empty_selection_only_charges_wrapper_copies(mock_cuda_budget, monkeypat
         check_online_logp_inputs(sliced, ids.int(), empty)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (56, 128))
     check_online_logp_inputs(sliced, ids.int(), empty)
+
+
+def test_free_memory_alone_covers_allocation(mock_cuda_budget, monkeypatch):
+    # Eight free bytes cover two FP32 outputs without inspecting the allocator cache.
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: pytest.fail("cache query"))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: pytest.fail("cache query"))
+    check_online_logp_inputs(torch.empty(2, 3), torch.zeros(2, dtype=torch.long))
 
 
 def test_copy_budget_uses_only_incremental_allocations(mock_cuda_budget, monkeypatch):
