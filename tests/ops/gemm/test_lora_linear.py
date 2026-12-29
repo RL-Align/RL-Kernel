@@ -3,6 +3,8 @@
 
 """``lora_linear`` on the GEN projections of Cosmos3-Edge."""
 
+from functools import partial
+
 import pytest
 import torch
 
@@ -21,6 +23,7 @@ pytestmark = [
 ]
 
 WIDTH, RANK, SCALE = 2048, 64, 0.7
+lora_fp32 = partial(lora_linear, lora_dtype=torch.float32)
 SPLIT = (2048, 1024, 1024)  # Q, K and V. The output projection has the shape of Q.
 
 
@@ -45,7 +48,7 @@ def run(x, weight, adapters, dy, out_dtype=torch.float32):
     """The output and the gradients of input and factors. BF16 could hide a difference."""
     leaves = [t.detach().requires_grad_() for t in (x, *(f for pair in adapters for f in pair))]
     pairs = list(zip(leaves[1::2], leaves[2::2]))
-    output = lora_linear(leaves[0], weight, pairs, SCALE, out_dtype=out_dtype)
+    output = lora_fp32(leaves[0], weight, pairs, SCALE, out_dtype=out_dtype)
     return [output.detach(), *torch.autograd.grad(output, leaves, dy.to(out_dtype))]
 
 
@@ -75,26 +78,42 @@ def test_reference(tokens, outputs):
 
 def test_rounding_points():
     x, weight, (lora_a, lora_b), dy = make_inputs(256, 2048)
-    output = lora_linear(x, weight, [(lora_a, lora_b)], SCALE)
-    pre = lora_linear(x, weight, [(lora_a, lora_b)], SCALE, out_dtype=torch.float32)
+    output = lora_fp32(x, weight, [(lora_a, lora_b)], SCALE)
+    pre = lora_fp32(x, weight, [(lora_a, lora_b)], SCALE, out_dtype=torch.float32)
     base, delta = token_linear(x, weight), fp32_linear(fp32_linear(x.float(), lora_a), lora_b)
     assert bits_equal(pre, base.float() + delta * SCALE)
     assert bits_equal(output, pre.bfloat16())
 
     late = token_linear(x, weight, out_dtype=torch.float32) + delta * SCALE
-    folded = lora_linear(x, weight, [(lora_a, lora_b * SCALE)], 1, out_dtype=torch.float32)
+    folded = lora_fp32(x, weight, [(lora_a, lora_b * SCALE)], 1, out_dtype=torch.float32)
     low = lora_a.bfloat16(), lora_b.bfloat16()
-    rounded = lora_linear(x, weight, [tuple(f.float() for f in low)], SCALE, out_dtype=pre.dtype)
+    rounded = lora_fp32(x, weight, [tuple(f.float() for f in low)], SCALE, out_dtype=pre.dtype)
     for wrong in (late, folded, rounded):
         assert not bits_equal(wrong, pre) and not bits_equal(wrong.bfloat16(), output)
 
     # With BF16 factors, as in Miles, every step rounds.
     delta = token_linear(token_linear(x, low[0]), low[1])
-    assert bits_equal(lora_linear(x, weight, [low], SCALE), base + (delta * SCALE))
+    output = lora_linear(x, weight, [low], SCALE, lora_dtype=torch.bfloat16)
+    assert bits_equal(output, base + (delta * SCALE))
 
     zero, bias = [(lora_a, torch.zeros_like(lora_b))], dy[0]
-    assert bits_equal(lora_linear(x, weight, zero, SCALE), base)
-    assert bits_equal(lora_linear(x, weight, zero, SCALE, bias), token_linear(x, weight, bias))
+    assert bits_equal(lora_fp32(x, weight, zero, SCALE), base)
+    assert bits_equal(lora_fp32(x, weight, zero, SCALE, bias), token_linear(x, weight, bias))
+
+
+@pytest.mark.parametrize("wrong", [0, 1])
+@pytest.mark.parametrize(
+    "lora_dtype, other, message",
+    [
+        (torch.bfloat16, torch.float32, "requires bfloat16"),
+        (torch.float32, torch.bfloat16, "must be FP32"),
+    ],
+)
+def test_factor_dtype(lora_dtype, other, message, wrong):
+    x, weight, pair, _ = make_inputs(256, 1024)
+    pair = tuple(f.to(other if i == wrong else lora_dtype) for i, f in enumerate(pair))
+    with pytest.raises(TypeError, match=message):
+        lora_linear(x, weight, [pair], SCALE, lora_dtype=lora_dtype)
 
 
 def test_stacked_weight():
