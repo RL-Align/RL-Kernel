@@ -59,18 +59,24 @@ def _assert_bytes(a: torch.Tensor, b: torch.Tensor) -> None:
 def test_hy41_gated_mla_config_and_mrope_cpu():
     sparse_cfg = Hy41GatedMLAConfig(layer_type="indexed_attention")
     assert sparse_cfg.num_heads == 32 and sparse_cfg.rope_theta == 1e7
+    assert sparse_cfg.sliding_window == -1
     assert sparse_cfg.qk_head_dim == 256 and sparse_cfg.v_head_dim == 256
 
     swa_cfg = Hy41GatedMLAConfig(layer_type="sliding_attention")
     assert swa_cfg.num_heads == 64 and swa_cfg.rope_theta == 1e4
+    assert swa_cfg.sliding_window == 512
 
-    # Negative controls: wrong head count, swapped theta, invalid MRoPE section.
+    # Negative controls: wrong head count, swapped theta, invalid window, invalid MRoPE section.
     with pytest.raises(ValueError, match="num_heads=32"):
         Hy41GatedMLAConfig(layer_type="indexed_attention", num_heads=64)
     with pytest.raises(ValueError, match="rope_theta"):
         Hy41GatedMLAConfig(layer_type="indexed_attention", rope_theta=1e4)
     with pytest.raises(ValueError, match="rope_theta"):
         Hy41GatedMLAConfig(layer_type="sliding_attention", rope_theta=1e7)
+    with pytest.raises(ValueError, match="sliding_window"):
+        Hy41GatedMLAConfig(layer_type="sliding_attention", sliding_window=-1)
+    with pytest.raises(ValueError, match="sliding_window=512"):
+        Hy41GatedMLAConfig(layer_type="sliding_attention", sliding_window=256)
     with pytest.raises(ValueError, match="mrope_section"):
         Hy41GatedMLAConfig(mrope_section=(10, 10, 10))
 
@@ -348,3 +354,61 @@ def test_hy41_gated_mla_empty_batch_telemetry_and_grid_y_guard():
         sink_attention_forward_triton(q_ov, q_ov, q_ov, s_ov, scale=0.0625)
     with pytest.raises(ValueError, match="gridDim.y"):
         sink_attention_backward_triton(q_ov, q_ov, q_ov, s_ov, q_ov, lse_ov, q_ov, scale=0.0625)
+
+
+@_requires_cuda_triton()
+def test_hy41_sliding_attention_default_window_512_beyond_512_tokens():
+    """Verify sliding_attention defaults to 512-token window and strictly evicts t-512."""
+    torch.manual_seed(1512)
+    s_len = 544  # > 512
+    # 1. Core module with sliding_attention config defaults to window_size=512 (no explicit arg).
+    cfg = Hy41GatedMLAConfig(layer_type="sliding_attention")
+    assert cfg.sliding_window == 512
+    mod = Hy41GatedMLACore(cfg, device="cuda")
+    x = torch.randn(1, s_len, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
+    pos = torch.arange(s_len, device="cuda").unsqueeze(0)
+
+    with torch.no_grad():
+        y_base = mod(x, pos)
+        x_poison = x.clone()
+        x_poison[:, 0, :].fill_(25.0)
+        y_poison = mod(x_poison, pos)
+        # Position 511 sees token 0 (inside [0, 511]) -> output changes.
+        assert not torch.equal(_bits(y_base[:, 511]), _bits(y_poison[:, 511]))
+        # Positions >= 512 strictly evict token 0 -> outputs stay bit-identical.
+        _assert_bytes(y_base[:, 512:], y_poison[:, 512:])
+
+    # 2. Direct windowed sink attention fwd + bwd vs FP64 oracle at S=544, window_size=512.
+    q = torch.randn(1, 8, s_len, HY41_QK_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 8, s_len, HY41_QK_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, 8, s_len, HY41_V_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    sinks = torch.linspace(0.5, 2.0, 8, device="cuda", dtype=torch.float32)
+
+    # Downstream grad only on queries >= 512 must produce strictly zero grad on key/value 0.
+    q_ev = q.clone().requires_grad_(True)
+    k_ev = k.clone().requires_grad_(True)
+    v_ev = v.clone().requires_grad_(True)
+    out_ev = hy41_sink_attention(q_ev, k_ev, v_ev, sinks, window_size=512)
+    dy_ev = torch.zeros_like(out_ev)
+    dy_ev[:, :, 512:, :].normal_(0.0, 2.0)
+    (out_ev * dy_ev).sum().backward()
+    assert torch.equal(k_ev.grad[:, :, 0, :], torch.zeros_like(k_ev.grad[:, :, 0, :]))
+    assert torch.equal(v_ev.grad[:, :, 0, :], torch.zeros_like(v_ev.grad[:, :, 0, :]))
+    assert float(k_ev.grad[:, :, 1:, :].abs().max().item()) > 0.0
+
+    # Full dense fwd + bwd comparison against FP64 golden at S=544, window_size=512.
+    q1, k1, v1, s1 = [t.clone().requires_grad_(True) for t in (q, k, v, sinks)]
+    o1, lse1 = hy41_sink_attention(q1, k1, v1, s1, window_size=512, return_lse=True)
+    dy = torch.randn_like(o1) * 4.0
+    (o1 * dy).sum().backward()
+
+    q2, k2, v2, s2 = [t.double().requires_grad_(True) for t in (q, k, v, sinks)]
+    o2, lse2 = hy41_sink_attention_reference_fp64(q2, k2, v2, s2, window_size=512)
+    (o2 * dy.double()).sum().backward()
+
+    torch.testing.assert_close(o1.double(), o2, atol=2e-2, rtol=1e-2)
+    torch.testing.assert_close(lse1.double(), lse2, atol=2e-4, rtol=2e-4)
+    torch.testing.assert_close(q1.grad.double(), q2.grad, atol=5e-2, rtol=2e-2)
+    torch.testing.assert_close(k1.grad.double(), k2.grad, atol=5e-2, rtol=2e-2)
+    torch.testing.assert_close(v1.grad.double(), v2.grad, atol=5e-2, rtol=2e-2)
+    torch.testing.assert_close(s1.grad.double(), s2.grad, atol=3e-1, rtol=2e-2)

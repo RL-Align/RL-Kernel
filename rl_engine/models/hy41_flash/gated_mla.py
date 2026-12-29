@@ -64,6 +64,7 @@ HY41_SPARSE_NUM_HEADS = 32
 HY41_SWA_NUM_HEADS = 64
 HY41_SPARSE_ROPE_THETA = 1e7
 HY41_SWA_ROPE_THETA = 1e4
+HY41_SWA_WINDOW_SIZE = 512
 HY41_MROPE_SECTION = (12, 10, 10)
 HY41_RMSNORM_EPS = 1e-5
 
@@ -81,6 +82,7 @@ class Hy41GatedMLAConfig:
     qk_rope_head_dim: int = HY41_QK_ROPE_HEAD_DIM
     v_head_dim: int = HY41_V_HEAD_DIM
     rope_theta: float | None = None
+    sliding_window: int | None = None
     mrope_section: tuple[int, int, int] = HY41_MROPE_SECTION
     rms_norm_eps: float = HY41_RMSNORM_EPS
     learnable_sink_init: float = 0.0
@@ -100,11 +102,20 @@ class Hy41GatedMLAConfig:
             if self.layer_type == "indexed_attention"
             else HY41_SWA_ROPE_THETA
         )
+        default_window = HY41_SWA_WINDOW_SIZE if self.layer_type == "sliding_attention" else -1
         resolved_heads = default_heads if self.num_heads is None else int(self.num_heads)
         resolved_theta = default_theta if self.rope_theta is None else float(self.rope_theta)
+        resolved_window = (
+            default_window if self.sliding_window is None else int(self.sliding_window)
+        )
         object.__setattr__(self, "num_heads", resolved_heads)
         object.__setattr__(self, "rope_theta", resolved_theta)
+        object.__setattr__(self, "sliding_window", resolved_window)
 
+        if self.layer_type == "sliding_attention" and resolved_window <= 0:
+            raise ValueError(
+                f"sliding_attention requires sliding_window > 0, got {resolved_window}"
+            )
         if len(self.mrope_section) != 3 or any(
             not isinstance(n, int) or n < 0 for n in self.mrope_section
         ):
@@ -128,6 +139,11 @@ class Hy41GatedMLAConfig:
                 raise ValueError(
                     f"layer_type={self.layer_type!r} requires rope_theta={default_theta}, "
                     f"got {resolved_theta}"
+                )
+            if self.layer_type == "sliding_attention" and resolved_window != HY41_SWA_WINDOW_SIZE:
+                raise ValueError(
+                    f"layer_type='sliding_attention' requires "
+                    f"sliding_window={HY41_SWA_WINDOW_SIZE}, got {resolved_window}"
                 )
 
     @property
@@ -390,11 +406,7 @@ class _DetLinearFn(torch.autograd.Function):
     def forward(ctx, x_2d: Tensor, weight: Tensor, use_sm90: bool) -> Tensor:
         xc = x_2d.detach().contiguous()
         wc = weight.detach().contiguous()
-        out = (
-            det_gemm_linear(xc, wc, native_op=_C.det_gemm_fwd_rhs_transposed)
-            if use_sm90
-            else _safe_tree_gemm(xc, wc.t().contiguous())
-        )
+        out = det_gemm_linear(xc, wc) if use_sm90 else _safe_tree_gemm(xc, wc.t().contiguous())
         ctx.save_for_backward(xc, wc)
         ctx.use_sm90 = bool(use_sm90)
         return out
@@ -405,14 +417,10 @@ class _DetLinearFn(torch.autograd.Function):
         dy = grad_out.to(xc.dtype).contiguous()
         dx = dw = None
         if ctx.needs_input_grad[0]:
-            dx = (
-                det_gemm_linear_input_gradient(dy, wc, native_op=_C.det_gemm_fwd)
-                if ctx.use_sm90
-                else _safe_tree_gemm(dy, wc)
-            )
+            dx = det_gemm_linear_input_gradient(dy, wc) if ctx.use_sm90 else _safe_tree_gemm(dy, wc)
         if ctx.needs_input_grad[1]:
             dw = (
-                det_gemm_linear_weight_gradient(xc, dy, native_op=_C.det_gemm_db_transposed)
+                det_gemm_linear_weight_gradient(xc, dy)
                 if ctx.use_sm90
                 else _safe_tree_gemm(dy.t().contiguous(), xc)
             )
@@ -557,7 +565,7 @@ class Hy41GatedMLACore(nn.Module):
         hidden_states: Tensor,
         position_ids: Tensor,
         *,
-        window_size: int = -1,
+        window_size: int | None = None,
     ) -> Tensor:
         if hidden_states.ndim != 3:
             raise ValueError(
@@ -565,6 +573,9 @@ class Hy41GatedMLACore(nn.Module):
             )
         if hidden_states.dtype != torch.bfloat16:
             raise TypeError(f"hidden_states must be bfloat16, got {hidden_states.dtype}")
+        resolved_window = (
+            int(self.config.sliding_window) if window_size is None else int(window_size)
+        )
         b_size, seq_len, _ = hidden_states.shape
 
         gate_states = _det_linear(hidden_states, self.linear_gate_weight).view(
@@ -611,7 +622,7 @@ class Hy41GatedMLACore(nn.Module):
             v_states,
             self.learnable_sink_param,
             scale=self.scaling,
-            window_size=window_size,
+            window_size=resolved_window,
         )
         attn_out = attn_out.transpose(1, 2).contiguous()
         gated = hy41_sigmoid_gate_mul(attn_out, gate_states).reshape(
@@ -624,9 +635,12 @@ class Hy41GatedMLACore(nn.Module):
         hidden_states: Tensor,
         position_ids: Tensor,
         *,
-        window_size: int = -1,
+        window_size: int | None = None,
     ) -> Tensor:
         """Independent FP64 PyTorch golden for the full Gated MLA module."""
+        resolved_window = (
+            int(self.config.sliding_window) if window_size is None else int(window_size)
+        )
         b_size, seq_len, _ = hidden_states.shape
         x = hidden_states.double()
         eps = float(self.config.rms_norm_eps)
@@ -682,7 +696,7 @@ class Hy41GatedMLACore(nn.Module):
             v_states,
             self.learnable_sink_param,
             scale=self.scaling,
-            window_size=window_size,
+            window_size=resolved_window,
         )
         attn_out = attn_out.transpose(1, 2)
         gated = (attn_out * torch.sigmoid(gate)).reshape(
@@ -705,6 +719,7 @@ __all__ = [
     "HY41_SPARSE_ROPE_THETA",
     "HY41_SWA_NUM_HEADS",
     "HY41_SWA_ROPE_THETA",
+    "HY41_SWA_WINDOW_SIZE",
     "HY41_V_HEAD_DIM",
     "Hy41GatedMLAConfig",
     "Hy41GatedMLACore",
