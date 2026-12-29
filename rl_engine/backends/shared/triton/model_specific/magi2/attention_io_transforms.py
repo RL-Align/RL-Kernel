@@ -1,0 +1,645 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Deterministic Triton kernels for MAGI-2 attention IO transforms (RFC #1114 row 12)."""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+
+import torch
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON = True
+except Exception:  # pragma: no cover - import guard
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    HAS_TRITON = False
+
+_RMS_BLOCK_MAX = 1024
+_RMS_BLOCK_DW = 64
+_RMS_CHUNK_ROWS = 64
+_BF16_GEMM_CFG = dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=32, num_warps=8, num_stages=3)
+
+
+def _device_ctx(tensor: torch.Tensor):
+    return torch.cuda.device(tensor.device) if tensor.is_cuda else nullcontext()
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def _block_size(dim: int, maximum: int | None = None) -> int:
+    block = triton.next_power_of_2(dim)
+    if maximum is not None:
+        block = min(block, maximum)
+    return int(block)
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _bf16_det_gemm_kernel(
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        M,
+        N,
+        K,
+        stride_am,
+        stride_ak,
+        stride_bk,
+        stride_bn,
+        stride_cm,
+        stride_cn,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        om = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        on = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+        m_mask = om < M
+        n_mask = on < N
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            ok = (k0 + tl.arange(0, BLOCK_K)).to(tl.int64)
+            k_mask = ok < K
+            a = tl.load(
+                a_ptr + om[:, None] * stride_am + ok[None, :] * stride_ak,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            b = tl.load(
+                b_ptr + ok[:, None] * stride_bk + on[None, :] * stride_bn,
+                mask=k_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            )
+            acc = tl.dot(a, b, acc=acc, out_dtype=tl.float32)
+        tl.store(
+            c_ptr + om[:, None] * stride_cm + on[None, :] * stride_cn,
+            acc.to(c_ptr.dtype.element_ty),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
+    @triton.jit
+    def _modal_rmsnorm_fwd_kernel(
+        x_ptr,
+        mods_ptr,
+        w_ptr,
+        y_ptr,
+        rstd_ptr,
+        D,
+        eps,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        mod = tl.load(mods_ptr + row).to(tl.int64)
+        base = row * D
+        wbase = mod * D
+        ssq = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for d0 in range(0, D, BLOCK_D):
+            od = d0 + tl.arange(0, BLOCK_D)
+            mask = od < D
+            xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+            ssq = ssq + xv * xv
+        rstd = tl.rsqrt(tl.sum(ssq, axis=0) / D.to(tl.float32) + eps)
+        tl.store(rstd_ptr + row, rstd)
+        for d0 in range(0, D, BLOCK_D):
+            od = d0 + tl.arange(0, BLOCK_D)
+            mask = od < D
+            xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+            wv = tl.load(w_ptr + wbase + od, mask=mask, other=0.0).to(tl.float32) + 1.0
+            tl.store(
+                y_ptr + base + od,
+                (xv * rstd * wv).to(y_ptr.dtype.element_ty),
+                mask=mask,
+            )
+
+    @triton.jit
+    def _modal_rmsnorm_bwd_dx_kernel(
+        x_ptr,
+        mods_ptr,
+        w_ptr,
+        dy_ptr,
+        rstd_ptr,
+        dx_ptr,
+        D,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        mod = tl.load(mods_ptr + row).to(tl.int64)
+        base = row * D
+        wbase = mod * D
+        rstd = tl.load(rstd_ptr + row)
+        dot_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for d0 in range(0, D, BLOCK_D):
+            od = d0 + tl.arange(0, BLOCK_D)
+            mask = od < D
+            xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+            wv = tl.load(w_ptr + wbase + od, mask=mask, other=0.0).to(tl.float32) + 1.0
+            dyv = tl.load(dy_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+            dot_acc = dot_acc + (dyv * wv) * xv
+        coeff = tl.sum(dot_acc, axis=0) * (rstd * rstd) / D.to(tl.float32)
+        for d0 in range(0, D, BLOCK_D):
+            od = d0 + tl.arange(0, BLOCK_D)
+            mask = od < D
+            xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+            wv = tl.load(w_ptr + wbase + od, mask=mask, other=0.0).to(tl.float32) + 1.0
+            dyv = tl.load(dy_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+            dxv = (dyv * wv - xv * coeff) * rstd
+            tl.store(
+                dx_ptr + base + od,
+                dxv.to(dx_ptr.dtype.element_ty),
+                mask=mask,
+            )
+
+    @triton.jit
+    def _rmsnorm_dw_chunk_kernel(
+        x_ptr,
+        dy_ptr,
+        rstd_ptr,
+        part_ptr,
+        R,
+        D,
+        CHUNK_ROWS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_c = tl.program_id(0).to(tl.int64)
+        pid_d = tl.program_id(1).to(tl.int64)
+        od = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        d_mask = od < D
+        t_start = pid_c * CHUNK_ROWS
+        t_end = tl.minimum(t_start + CHUNK_ROWS, R)
+        acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for t in range(t_start, t_end):
+            rstd = tl.load(rstd_ptr + t)
+            xv = tl.load(x_ptr + t * D + od, mask=d_mask, other=0.0).to(tl.float32)
+            dyv = tl.load(dy_ptr + t * D + od, mask=d_mask, other=0.0).to(tl.float32)
+            acc = acc + dyv * xv * rstd
+        tl.store(part_ptr + pid_c * D + od, acc, mask=d_mask)
+
+    @triton.jit
+    def _reduce_chunks_kernel(
+        part_ptr,
+        out_ptr,
+        num_chunks,
+        D,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_d = tl.program_id(0).to(tl.int64)
+        od = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        d_mask = od < D
+        acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for c in range(0, num_chunks):
+            acc = acc + tl.load(part_ptr + c * D + od, mask=d_mask, other=0.0)
+        tl.store(out_ptr + od, acc, mask=d_mask)
+
+    @triton.jit
+    def _rope_fwd_kernel(
+        x_ptr,
+        rope_ptr,
+        y_ptr,
+        H,
+        D,
+        HALF,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        pid = tl.program_id(1).to(tl.int64)
+        tok = row // H
+        j = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = j < HALF
+        xbase = row * D
+        rbase = tok * (2 * HALF)
+        x1 = tl.load(x_ptr + xbase + j, mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(x_ptr + xbase + HALF + j, mask=mask, other=0.0).to(tl.float32)
+        sin = tl.load(rope_ptr + rbase + j, mask=mask, other=0.0).to(tl.float32)
+        cos = tl.load(rope_ptr + rbase + HALF + j, mask=mask, other=0.0).to(tl.float32)
+        y1 = x1 * cos - x2 * sin
+        y2 = x2 * cos + x1 * sin
+        tl.store(y_ptr + xbase + j, y1.to(y_ptr.dtype.element_ty), mask=mask)
+        tl.store(y_ptr + xbase + HALF + j, y2.to(y_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _rope_bwd_dx_kernel(
+        dy_ptr,
+        rope_ptr,
+        dx_ptr,
+        H,
+        D,
+        HALF,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        pid = tl.program_id(1).to(tl.int64)
+        tok = row // H
+        j = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = j < HALF
+        base = row * D
+        rbase = tok * (2 * HALF)
+        dy1 = tl.load(dy_ptr + base + j, mask=mask, other=0.0).to(tl.float32)
+        dy2 = tl.load(dy_ptr + base + HALF + j, mask=mask, other=0.0).to(tl.float32)
+        sin = tl.load(rope_ptr + rbase + j, mask=mask, other=0.0).to(tl.float32)
+        cos = tl.load(rope_ptr + rbase + HALF + j, mask=mask, other=0.0).to(tl.float32)
+        dx1 = dy1 * cos + dy2 * sin
+        dx2 = -dy1 * sin + dy2 * cos
+        tl.store(dx_ptr + base + j, dx1.to(dx_ptr.dtype.element_ty), mask=mask)
+        tl.store(dx_ptr + base + HALF + j, dx2.to(dx_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _rope_bwd_rope_kernel(
+        x_ptr,
+        dy_ptr,
+        drope_ptr,
+        H,
+        D,
+        HALF,
+        BLOCK: tl.constexpr,
+    ):
+        tok = tl.program_id(0).to(tl.int64)
+        pid = tl.program_id(1).to(tl.int64)
+        j = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = j < HALF
+        dsin = tl.zeros((BLOCK,), dtype=tl.float32)
+        dcos = tl.zeros((BLOCK,), dtype=tl.float32)
+        for h in range(0, H):
+            row = tok * H + h
+            base = row * D
+            x1 = tl.load(x_ptr + base + j, mask=mask, other=0.0).to(tl.float32)
+            x2 = tl.load(x_ptr + base + HALF + j, mask=mask, other=0.0).to(tl.float32)
+            dy1 = tl.load(dy_ptr + base + j, mask=mask, other=0.0).to(tl.float32)
+            dy2 = tl.load(dy_ptr + base + HALF + j, mask=mask, other=0.0).to(tl.float32)
+            dsin = dsin + (-dy1 * x2 + dy2 * x1)
+            dcos = dcos + (dy1 * x1 + dy2 * x2)
+        rbase = tok * (2 * HALF)
+        tl.store(
+            drope_ptr + rbase + j,
+            dsin.to(drope_ptr.dtype.element_ty),
+            mask=mask,
+        )
+        tl.store(
+            drope_ptr + rbase + HALF + j,
+            dcos.to(drope_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
+    @triton.jit
+    def _gate_mul_fwd_kernel(
+        attn_ptr,
+        g_ptr,
+        out_ptr,
+        D,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        od = tl.arange(0, BLOCK_D)
+        mask = od < D
+        g = tl.load(g_ptr + row).to(tl.float32)
+        gate = 1.0 / (1.0 + tl.exp(-g))
+        xv = tl.load(attn_ptr + row * D + od, mask=mask, other=0.0).to(tl.float32)
+        tl.store(
+            out_ptr + row * D + od,
+            (xv * gate).to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
+    @triton.jit
+    def _gate_mul_bwd_kernel(
+        dy_ptr,
+        attn_ptr,
+        g_ptr,
+        dattn_ptr,
+        dg_ptr,
+        D,
+        NEED_DATTN: tl.constexpr,
+        NEED_DG: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        od = tl.arange(0, BLOCK_D)
+        mask = od < D
+        g = tl.load(g_ptr + row).to(tl.float32)
+        gate = 1.0 / (1.0 + tl.exp(-g))
+        dyv = tl.load(dy_ptr + row * D + od, mask=mask, other=0.0).to(tl.float32)
+        xv = tl.load(attn_ptr + row * D + od, mask=mask, other=0.0).to(tl.float32)
+        if NEED_DATTN:
+            dattn = dyv * gate
+            tl.store(
+                dattn_ptr + row * D + od,
+                dattn.to(dattn_ptr.dtype.element_ty),
+                mask=mask,
+            )
+        if NEED_DG:
+            dg = tl.sum(dyv * xv, axis=0) * gate * (1.0 - gate)
+            tl.store(dg_ptr + row, dg.to(dg_ptr.dtype.element_ty))
+
+
+def bf16_det_gemm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+    a_t: bool = False,
+    b_t: bool = False,
+) -> torch.Tensor:
+    _require(HAS_TRITON, "Triton is required for MAGI-2 attention IO kernels")
+    a2 = a.t() if a_t else a
+    b2 = b.t() if b_t else b
+    m, k = int(a2.shape[0]), int(a2.shape[1])
+    kb, n = int(b2.shape[0]), int(b2.shape[1])
+    _require(k == kb, f"reduction axes differ: {k} vs {kb}")
+    out = torch.empty((m, n), dtype=out_dtype, device=a2.device)
+    if m == 0 or n == 0 or k == 0:
+        return out.zero_()
+    grid = (
+        triton.cdiv(m, _BF16_GEMM_CFG["BLOCK_M"]),
+        triton.cdiv(n, _BF16_GEMM_CFG["BLOCK_N"]),
+    )
+    with _device_ctx(a2):
+        _bf16_det_gemm_kernel[grid](
+            a2,
+            b2,
+            out,
+            m,
+            n,
+            k,
+            a2.stride(0),
+            a2.stride(1),
+            b2.stride(0),
+            b2.stride(1),
+            out.stride(0),
+            out.stride(1),
+            BLOCK_M=_BF16_GEMM_CFG["BLOCK_M"],
+            BLOCK_N=_BF16_GEMM_CFG["BLOCK_N"],
+            BLOCK_K=_BF16_GEMM_CFG["BLOCK_K"],
+            num_warps=_BF16_GEMM_CFG["num_warps"],
+            num_stages=_BF16_GEMM_CFG["num_stages"],
+            enable_fp_fusion=False,
+        )
+    return out
+
+
+def modal_rmsnorm_fwd(
+    x: torch.Tensor,
+    modality_ids: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _require(HAS_TRITON, "Triton is required for MAGI-2 attention IO kernels")
+    _require(x.ndim == 2 and x.is_contiguous(), "x must be contiguous 2-D [R, D]")
+    _require(modality_ids.ndim == 1 and modality_ids.numel() == x.shape[0], "bad modality_ids")
+    _require(weight.ndim == 2 and weight.shape[1] == x.shape[1], "bad norm weight shape")
+    r, d = int(x.shape[0]), int(x.shape[1])
+    y = torch.empty((r, d), dtype=out_dtype, device=x.device)
+    rstd = torch.empty((r,), dtype=torch.float32, device=x.device)
+    if r == 0:
+        return y, rstd
+    block_d = _block_size(d, _RMS_BLOCK_MAX)
+    with _device_ctx(x):
+        _modal_rmsnorm_fwd_kernel[(r,)](
+            x,
+            modality_ids,
+            weight,
+            y,
+            rstd,
+            d,
+            float(eps),
+            BLOCK_D=block_d,
+            num_warps=8,
+            enable_fp_fusion=False,
+        )
+    return y, rstd
+
+
+def modal_rmsnorm_bwd_dx(
+    x: torch.Tensor,
+    modality_ids: torch.Tensor,
+    weight: torch.Tensor,
+    dy: torch.Tensor,
+    rstd: torch.Tensor,
+    *,
+    dx_dtype: torch.dtype,
+) -> torch.Tensor:
+    _require(HAS_TRITON, "Triton is required for MAGI-2 attention IO kernels")
+    r, d = int(x.shape[0]), int(x.shape[1])
+    dx = torch.empty((r, d), dtype=dx_dtype, device=x.device)
+    if r == 0:
+        return dx
+    block_d = _block_size(d, _RMS_BLOCK_MAX)
+    with _device_ctx(x):
+        _modal_rmsnorm_bwd_dx_kernel[(r,)](
+            x,
+            modality_ids,
+            weight,
+            dy.contiguous(),
+            rstd,
+            dx,
+            d,
+            BLOCK_D=block_d,
+            num_warps=8,
+            enable_fp_fusion=False,
+        )
+    return dx
+
+
+def modal_rmsnorm_bwd_dw(
+    x: torch.Tensor,
+    modality_ids: torch.Tensor,
+    dy: torch.Tensor,
+    rstd: torch.Tensor,
+    num_modalities: int,
+) -> torch.Tensor:
+    _require(HAS_TRITON, "Triton is required for MAGI-2 attention IO kernels")
+    r, d = int(x.shape[0]), int(x.shape[1])
+    dw = torch.zeros((num_modalities, d), dtype=torch.float32, device=x.device)
+    if r == 0:
+        return dw
+    for m in range(num_modalities):
+        idx = (modality_ids == m).nonzero(as_tuple=False).flatten()
+        if idx.numel() == 0:
+            continue
+        x_m = x.index_select(0, idx).contiguous()
+        dy_m = dy.index_select(0, idx).contiguous()
+        rstd_m = rstd.index_select(0, idx).contiguous()
+        r_m = int(idx.numel())
+        num_chunks = int(triton.cdiv(r_m, _RMS_CHUNK_ROWS))
+        part = torch.empty((num_chunks, d), dtype=torch.float32, device=x.device)
+        out_m = torch.empty((d,), dtype=torch.float32, device=x.device)
+        grid1 = (num_chunks, triton.cdiv(d, _RMS_BLOCK_DW))
+        with _device_ctx(x):
+            _rmsnorm_dw_chunk_kernel[grid1](
+                x_m,
+                dy_m,
+                rstd_m,
+                part,
+                r_m,
+                d,
+                CHUNK_ROWS=_RMS_CHUNK_ROWS,
+                BLOCK_D=_RMS_BLOCK_DW,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+            _reduce_chunks_kernel[(triton.cdiv(d, _RMS_BLOCK_DW),)](
+                part,
+                out_m,
+                num_chunks,
+                d,
+                BLOCK_D=_RMS_BLOCK_DW,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+        dw[m] = out_m
+    return dw
+
+
+def rope_fwd(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
+    _require(HAS_TRITON, "Triton is required for MAGI-2 attention IO kernels")
+    _require(x.ndim == 3, f"x must be [T, H, D], got {tuple(x.shape)}")
+    _require(rope.ndim == 2 and rope.shape[0] == x.shape[0], "bad rope shape")
+    _require(rope.shape[1] % 2 == 0, "rope last dim must be even")
+    tokens, heads, dim = (int(v) for v in x.shape)
+    half = int(rope.shape[1]) // 2
+    _require(2 * half <= dim, f"rope dim {2 * half} exceeds head dim {dim}")
+    y = x.clone().contiguous()
+    if tokens == 0 or heads == 0 or half == 0:
+        return y
+    block = _block_size(half)
+    grid = (tokens * heads, triton.cdiv(half, block))
+    with _device_ctx(x):
+        _rope_fwd_kernel[grid](
+            x.contiguous(),
+            rope.contiguous(),
+            y,
+            heads,
+            dim,
+            half,
+            BLOCK=block,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return y
+
+
+def rope_bwd(
+    x: torch.Tensor,
+    rope: torch.Tensor,
+    dy: torch.Tensor,
+    *,
+    need_rope_grad: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    _require(HAS_TRITON, "Triton is required for MAGI-2 attention IO kernels")
+    tokens, heads, dim = (int(v) for v in x.shape)
+    half = int(rope.shape[1]) // 2
+    dy_f = dy.to(torch.float32).contiguous()
+    dx = dy_f.clone()
+    drope = None
+    if tokens == 0 or heads == 0 or half == 0:
+        if need_rope_grad:
+            drope = torch.zeros_like(rope)
+        return dx, drope
+    block = _block_size(half)
+    grid = (tokens * heads, triton.cdiv(half, block))
+    with _device_ctx(x):
+        _rope_bwd_dx_kernel[grid](
+            dy_f,
+            rope.contiguous(),
+            dx,
+            heads,
+            dim,
+            half,
+            BLOCK=block,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        if need_rope_grad:
+            drope = torch.zeros_like(rope)
+            _rope_bwd_rope_kernel[(tokens, triton.cdiv(half, block))](
+                x.contiguous(),
+                dy_f,
+                drope,
+                heads,
+                dim,
+                half,
+                BLOCK=block,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+    return dx, drope
+
+
+def gate_mul_fwd(attn_out: torch.Tensor, g_logits: torch.Tensor) -> torch.Tensor:
+    _require(HAS_TRITON, "Triton is required for MAGI-2 attention IO kernels")
+    _require(attn_out.ndim == 3, "attn_out must be [T, H, D]")
+    tokens, heads, dim = (int(v) for v in attn_out.shape)
+    _require(g_logits.shape == (tokens, heads), "g_logits must match [T, H]")
+    out = torch.empty_like(attn_out)
+    rows = tokens * heads
+    if rows == 0 or dim == 0:
+        return out
+    block_d = _block_size(dim)
+    with _device_ctx(attn_out):
+        _gate_mul_fwd_kernel[(rows,)](
+            attn_out.contiguous(),
+            g_logits.contiguous(),
+            out,
+            dim,
+            BLOCK_D=block_d,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return out
+
+
+def gate_mul_bwd(
+    dy: torch.Tensor,
+    attn_out: torch.Tensor,
+    g_logits: torch.Tensor,
+    *,
+    need_attn_grad: bool,
+    need_g_grad: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    _require(HAS_TRITON, "Triton is required for MAGI-2 attention IO kernels")
+    tokens, heads, dim = (int(v) for v in attn_out.shape)
+    dattn = torch.empty_like(attn_out) if need_attn_grad else attn_out
+    dg = torch.empty_like(g_logits) if need_g_grad else g_logits
+    rows = tokens * heads
+    if rows == 0 or dim == 0:
+        if need_g_grad:
+            dg.zero_()
+        return (dattn if need_attn_grad else None), (dg if need_g_grad else None)
+    block_d = _block_size(dim)
+    with _device_ctx(attn_out):
+        _gate_mul_bwd_kernel[(rows,)](
+            dy.contiguous(),
+            attn_out.contiguous(),
+            g_logits.contiguous(),
+            dattn,
+            dg,
+            dim,
+            NEED_DATTN=need_attn_grad,
+            NEED_DG=need_g_grad,
+            BLOCK_D=block_d,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return (dattn if need_attn_grad else None), (dg if need_g_grad else None)
+
+
+__all__ = [
+    "HAS_TRITON",
+    "bf16_det_gemm",
+    "gate_mul_bwd",
+    "gate_mul_fwd",
+    "modal_rmsnorm_bwd_dw",
+    "modal_rmsnorm_bwd_dx",
+    "modal_rmsnorm_fwd",
+    "rope_bwd",
+    "rope_fwd",
+]
