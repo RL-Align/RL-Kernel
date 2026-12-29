@@ -1920,6 +1920,61 @@ def _forward_by_entry(
     raise ValueError(f"unsupported forward entry point {entry_point!r}")
 
 
+def _validate_padded_forward_output(
+    candidate: torch.Tensor,
+    inputs: glm.Glm54Inputs,
+    projection: glm.Glm54Projection,
+    *,
+    padded_vocab: bool,
+    extra_checks: dict[str, Any],
+    extra_failures: list[str],
+) -> torch.Tensor:
+    if not padded_vocab:
+        return candidate
+    expected = (int(inputs.x.shape[0]), int(inputs.weight.shape[0]))
+    actual = tuple(candidate.shape)
+    shape_ok = actual == expected
+    extra_checks["candidate_output_shape_matches_weight_rows"] = shape_ok
+    if not shape_ok:
+        extra_checks["padding_columns_zero"] = False
+        extra_failures.append(f"padded forward output shape {actual} != expected {expected}")
+        return candidate
+    candidate_comparison = candidate[:, : projection.n]
+    padding_columns = candidate[:, projection.n :]
+    padding_zero = bool(padding_columns.numel() > 0 and (padding_columns.float() == 0).all().item())
+    extra_checks["padding_columns_zero"] = padding_zero
+    if not padding_zero:
+        extra_failures.append("padding columns are not zero for zero padding rows")
+    return candidate_comparison
+
+
+def _validate_dx_output_shape(
+    candidate: torch.Tensor,
+    inputs: glm.Glm54Inputs,
+    *,
+    extra_checks: dict[str, Any],
+    extra_failures: list[str],
+) -> None:
+    expected = (int(inputs.x.shape[0]), int(inputs.weight.shape[1]))
+    actual = tuple(candidate.shape)
+    shape_ok = actual == expected
+    extra_checks["candidate_output_shape_matches_weight_cols"] = shape_ok
+    if not shape_ok:
+        extra_failures.append(f"dX output shape {actual} != expected {expected}")
+
+
+def _invariance_shape_error(
+    output: torch.Tensor,
+    inputs: glm.Glm54Inputs,
+    label: str,
+) -> str | None:
+    expected = (int(inputs.x.shape[0]), int(inputs.weight.shape[0]))
+    actual = tuple(output.shape)
+    if actual == expected:
+        return None
+    return f"{label} output shape {actual} != expected {expected}"
+
+
 def _invariance_stats_for_pairs(
     pairs: Sequence[tuple[torch.Tensor, torch.Tensor]],
     row_maps: Sequence[Sequence[int] | None] | None = None,
@@ -2136,21 +2191,20 @@ def _execute_accuracy_cases(
                     full_vocab=projection.name == "lm_head",
                     chunk_rows=gold_chunk_rows,
                 )
-                candidate_comparison = candidate[:, : projection.n] if padded_vocab else candidate
+                candidate_comparison = _validate_padded_forward_output(
+                    candidate,
+                    inputs,
+                    projection,
+                    padded_vocab=padded_vocab,
+                    extra_checks=extra_checks,
+                    extra_failures=extra_failures,
+                )
                 diagnostic = glm.fp32_diagnostic(
                     candidate_comparison,
                     a_ref,
                     real_weight.t().contiguous(),
                     chunk_rows=gold_chunk_rows if projection.name == "lm_head" else None,
                 )
-                if padded_vocab:
-                    padding_columns = candidate[:, projection.n :]
-                    padding_zero = bool(
-                        padding_columns.numel() == 0 or (padding_columns.float() == 0).all().item()
-                    )
-                    extra_checks["padding_columns_zero"] = padding_zero
-                    if not padding_zero:
-                        extra_failures.append("padding columns are not zero for zero padding rows")
             else:
                 path_info = runtime.det_gemm_path(
                     "dx",
@@ -2158,6 +2212,12 @@ def _execute_accuracy_cases(
                     inputs.weight.shape[1],
                 )
                 candidate = runtime.input_gradient(inputs.dy, inputs.weight)
+                _validate_dx_output_shape(
+                    candidate,
+                    inputs,
+                    extra_checks=extra_checks,
+                    extra_failures=extra_failures,
+                )
                 spec = glm.tree_gold_for_path(str(path_info["path_id"]), operation="dx")
                 a_ref = inputs.dy
                 b_ref = _gold_rhs(spec, inputs.weight, "dx")
@@ -2192,21 +2252,20 @@ def _execute_accuracy_cases(
                     full_vocab=True,
                     chunk_rows=gold_chunk_rows,
                 )
-                candidate_comparison = candidate[:, : projection.n] if padded_vocab else candidate
+                candidate_comparison = _validate_padded_forward_output(
+                    candidate,
+                    inputs,
+                    projection,
+                    padded_vocab=padded_vocab,
+                    extra_checks=extra_checks,
+                    extra_failures=extra_failures,
+                )
                 diagnostic = glm.fp32_diagnostic(
                     candidate_comparison,
                     a_ref,
                     real_weight.t().contiguous(),
                     chunk_rows=gold_chunk_rows,
                 )
-                if padded_vocab:
-                    padding_columns = candidate[:, projection.n :]
-                    padding_zero = bool(
-                        padding_columns.numel() == 0 or (padding_columns.float() == 0).all().item()
-                    )
-                    extra_checks["padding_columns_zero"] = padding_zero
-                    if not padding_zero:
-                        extra_failures.append("padding columns are not zero for zero padding rows")
             elif case.entry_point in ("lm_head_fp32", "lm_head_fp32_prepared"):
                 path_info = _require_callable(runtime, "lm_head_path")(
                     case.entry_point, vocab, projection.k
@@ -2239,27 +2298,32 @@ def _execute_accuracy_cases(
                     full_vocab=True,
                     chunk_rows=gold_chunk_rows,
                 )
-                candidate_comparison = candidate[:, : projection.n] if padded_vocab else candidate
+                candidate_comparison = _validate_padded_forward_output(
+                    candidate,
+                    inputs,
+                    projection,
+                    padded_vocab=padded_vocab,
+                    extra_checks=extra_checks,
+                    extra_failures=extra_failures,
+                )
                 diagnostic = glm.fp32_diagnostic(
                     candidate_comparison,
                     a_ref,
                     real_weight.t().contiguous(),
                     chunk_rows=gold_chunk_rows,
                 )
-                if padded_vocab:
-                    padding_columns = candidate[:, projection.n :]
-                    padding_zero = bool(
-                        padding_columns.numel() == 0 or (padding_columns.float() == 0).all().item()
-                    )
-                    extra_checks["padding_columns_zero"] = padding_zero
-                    if not padding_zero:
-                        extra_failures.append("padding columns are not zero for zero padding rows")
             elif case.entry_point == "lm_head_dx":
                 path_info = _require_callable(runtime, "lm_head_path")(
                     "lm_head_dx", vocab, projection.k
                 )
                 candidate = _require_callable(runtime, "lm_head_input_gradient")(
                     inputs.dy, inputs.weight
+                )
+                _validate_dx_output_shape(
+                    candidate,
+                    inputs,
+                    extra_checks=extra_checks,
+                    extra_failures=extra_failures,
                 )
                 spec = glm.tree_gold_for_path(str(path_info["path_id"]), operation="dx")
                 a_ref = inputs.dy
@@ -2581,11 +2645,16 @@ def _execute_lm_invariance_case(
         padded_out = _forward_by_entry(
             runtime, case.entry_point, padded_inputs.x, padded_inputs.weight
         )
+        real_shape_error = _invariance_shape_error(real_out, real_inputs, "real")
+        padded_shape_error = _invariance_shape_error(padded_out, padded_inputs, "padded")
+        shape_errors = [
+            error for error in (real_shape_error, padded_shape_error) if error is not None
+        ]
         enforced = not (
             runtime.name == "cuda" and runtime.det_gemm_backend_id == glm.CUBLASLT_BACKEND_ID
         )
         row = glm.compare_invariance_tensors(
-            padded_out[:, : projection.n],
+            padded_out[:, : projection.n] if padded_shape_error is None else padded_out,
             real_out,
             variant=f"A6-real-vs-padded-{case.candidate}-{case.entry_point}",
             m=case.m,
@@ -2600,12 +2669,18 @@ def _execute_lm_invariance_case(
                 "padded_vocab": True,
                 "real_vocab": projection.n,
                 "padded_vocab_width": padded_inputs.weight.shape[0],
+                "candidate_output_shape_matches_weight_rows": not shape_errors,
+                "real_output_shape": list(real_out.shape),
+                "padded_output_shape": list(padded_out.shape),
                 "enforced": enforced,
                 "backend_profile": runtime.backend_profile,
                 "actual_backend": runtime.name,
                 **_path_extra(pad_path),
             },
         )
+        if shape_errors:
+            row["passed"] = False
+            row["shape_gate_error"] = "; ".join(shape_errors)
         if not row["passed"] and not enforced:
             row["limitation"] = (
                 "C-CUBLASLT may select a different algorithm when vocab width changes from "
@@ -2632,9 +2707,14 @@ def _execute_lm_invariance_case(
         perturbed_out = _forward_by_entry(
             runtime, case.entry_point, padded_inputs.x, perturbed_weight
         )
+        base_shape_error = _invariance_shape_error(base_out, padded_inputs, "base")
+        perturbed_shape_error = _invariance_shape_error(perturbed_out, padded_inputs, "perturbed")
+        shape_errors = [
+            error for error in (base_shape_error, perturbed_shape_error) if error is not None
+        ]
         row = glm.compare_invariance_tensors(
-            perturbed_out[:, : projection.n],
-            base_out[:, : projection.n],
+            perturbed_out[:, : projection.n] if perturbed_shape_error is None else perturbed_out,
+            base_out[:, : projection.n] if base_shape_error is None else base_out,
             variant=f"A6-padding-rows-perturbed-{case.candidate}-{case.entry_point}",
             m=case.m,
             seed=case.seed,
@@ -2648,17 +2728,25 @@ def _execute_lm_invariance_case(
                 "padded_vocab": True,
                 "padding_rows": pad_rows,
                 "padding_rows_modified": True,
+                "candidate_output_shape_matches_weight_rows": not shape_errors,
+                "base_output_shape": list(base_out.shape),
+                "perturbed_output_shape": list(perturbed_out.shape),
                 "enforced": True,
                 "backend_profile": runtime.backend_profile,
                 "actual_backend": runtime.name,
             },
         )
+        if shape_errors:
+            row["passed"] = False
+            row["shape_gate_error"] = "; ".join(shape_errors)
     else:
         raise ValueError(f"unknown LM invariance check {case.check!r}")
     if not row["passed"] and enforced:
+        shape_detail = row.get("shape_gate_error")
+        suffix = f" shape_gate_error={shape_detail}" if shape_detail else ""
         failures.append(
             f"LM invariance failed: candidate={case.candidate} entry={case.entry_point} "
-            f"check={case.check} M={case.m} mismatch_count={row['mismatch_count']}"
+            f"check={case.check} M={case.m} mismatch_count={row['mismatch_count']}{suffix}"
         )
     return row
 

@@ -907,6 +907,112 @@ def test_accuracy_execution_propagates_failure():
     assert failures and "accuracy failed" in failures[0]
 
 
+def test_padded_forward_wrong_shape_fails_closed():
+    runtimes = _fake_runtimes()
+    projections = _tiny_projections()
+    contract = load_contract()
+    real_n = projections["lm_head"].n
+
+    def truncate(fn):
+        def wrapped(*args):
+            return fn(*args)[:, :real_n]
+
+        return wrapped
+
+    broken_cuda = harness.Glm54Runtime(
+        **{
+            **runtimes["cuda"].__dict__,
+            "forward": truncate(_tree_forward),
+            "lm_head_forward": truncate(_cuda_lm_forward),
+        }
+    )
+    broken_triton = harness.Glm54Runtime(
+        **{
+            **runtimes["triton"].__dict__,
+            "lm_head_forward_fp32": truncate(_triton_lm_fp32),
+            "lm_head_forward_fp32_prepared": truncate(_triton_lm_prepared),
+        }
+    )
+    plan = harness.QualificationPlan(
+        seed=123,
+        quick=False,
+        accuracy=(
+            harness.AccuracyCase("cuda", "lm_head", "det_gemm", "forward", 1, 123, True),
+            harness.AccuracyCase("cuda", "lm_head", "lm_head", "forward", 1, 123, True),
+            harness.AccuracyCase("triton", "lm_head", "lm_head_fp32", "forward", 1, 123, True),
+            harness.AccuracyCase(
+                "triton", "lm_head", "lm_head_fp32_prepared", "forward", 1, 123, True
+            ),
+        ),
+        invariance=(),
+        tiling=(),
+    )
+    failures: list[str] = []
+    lmemory: dict[str, float | None] = {}
+    with glm.strict_fp32_context("cpu"):
+        rows, _ = harness._execute_accuracy_cases(
+            plan,
+            {"cuda": broken_cuda, "triton": broken_triton},
+            projections,
+            contract=contract,
+            device=torch.device("cpu"),
+            arch_key=None,
+            gold_chunk_rows=2,
+            failures=failures,
+            lmemory=lmemory,
+        )
+    assert len(rows) == 4
+    for row in rows:
+        assert row["passed"] is False
+        assert row["candidate_output_shape_matches_weight_rows"] is False
+        assert row["padding_columns_zero"] is False
+        assert row["extra_checks_passed"] is False
+        assert "output shape" in row["message"]
+    assert len(failures) == 4
+    assert all("accuracy failed" in failure for failure in failures)
+
+
+def test_padded_forward_empty_padding_columns_is_not_zero():
+    runtimes = _fake_runtimes()
+    projection = glm.Glm54Projection(
+        name="lm_head",
+        k=256,
+        n=256,
+        lora_target=False,
+        frozen=True,
+        notes="padded width equal to real width",
+        padded_vocab=True,
+        padded_n=256,
+    )
+    projections = {"lm_head": projection}
+    contract = load_contract()
+    plan = harness.QualificationPlan(
+        seed=123,
+        quick=False,
+        accuracy=(harness.AccuracyCase("cuda", "lm_head", "det_gemm", "forward", 1, 123, True),),
+        invariance=(),
+        tiling=(),
+    )
+    failures: list[str] = []
+    lmemory: dict[str, float | None] = {}
+    with glm.strict_fp32_context("cpu"):
+        rows, _ = harness._execute_accuracy_cases(
+            plan,
+            runtimes,
+            projections,
+            contract=contract,
+            device=torch.device("cpu"),
+            arch_key=None,
+            gold_chunk_rows=2,
+            failures=failures,
+            lmemory=lmemory,
+        )
+    assert len(rows) == 1 and rows[0]["passed"] is False
+    assert rows[0]["candidate_output_shape_matches_weight_rows"] is True
+    assert rows[0]["padding_columns_zero"] is False
+    assert failures
+
+
 def test_invariance_execution_rows_have_schema_and_pass():
     result = _run_execution_functions()
     assert result["failures"] == []
@@ -1024,6 +1130,52 @@ def test_lm_padding_perturbation_detects_leaking_padding_rows():
     assert rows[0]["passed"] is False
     assert rows[0]["mismatch_count"] > 0
     assert failures and "LM invariance failed" in failures[0]
+
+
+def test_lm_invariance_wrong_padded_output_shape_fails_closed():
+    runtimes = _fake_runtimes()
+    projections = _tiny_projections()
+    real_n = projections["lm_head"].n
+
+    def truncated_lm_forward(hidden, weight):
+        return _cuda_lm_forward(hidden, weight)[:, :real_n]
+
+    broken = harness.Glm54Runtime(
+        **{**runtimes["cuda"].__dict__, "lm_head_forward": truncated_lm_forward}
+    )
+    plan = harness.QualificationPlan(
+        seed=123,
+        quick=False,
+        accuracy=(),
+        invariance=(
+            harness.InvarianceCase(
+                "cuda", "lm_head", "lm_head", "forward", "lm_real_vs_padded", 1, 123
+            ),
+            harness.InvarianceCase(
+                "cuda", "lm_head", "lm_head", "forward", "lm_padding_perturbation", 1, 123
+            ),
+        ),
+        tiling=(),
+    )
+    failures: list[str] = []
+    lmemory: dict[str, float | None] = {}
+    with glm.strict_fp32_context("cpu"):
+        rows = harness._execute_invariance_cases(
+            plan,
+            {"cuda": broken},
+            projections,
+            device=torch.device("cpu"),
+            failures=failures,
+            lmemory=lmemory,
+        )
+    assert len(rows) == 2
+    for row in rows:
+        assert row["passed"] is False
+        assert row["candidate_output_shape_matches_weight_rows"] is False
+        assert "output shape" in row["shape_gate_error"]
+    assert len(failures) == 2
+    assert all("LM invariance failed" in failure for failure in failures)
+    assert all("shape_gate_error" in failure for failure in failures)
 
 
 def test_tiling_execution_t4_t5_t6_and_negative_controls_pass():
