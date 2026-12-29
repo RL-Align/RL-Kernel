@@ -198,16 +198,27 @@ def test_vocabulary_gather_is_off_and_ranks_are_compared(monkeypatch):
     assert type(processor) is logprob.StrictLogitsProcessor
     assert not processor.do_tensor_parallel_all_gather
 
+    recorder = sys.modules[logprob.count_compared.__module__]
+    monkeypatch.setattr(recorder, "_COMPARED", {"token_ids": 0, "logprobs": 0})
     logprob.install_sampler_hook()
     output = SimpleNamespace(next_token_logits=None, hidden_states=torch.zeros(2, 4))
     Sampler().forward(output, None, True, None, None, None)
-    assert seen == []
+    assert seen == [] and recorder._COMPARED == {"token_ids": 0, "logprobs": 0}
     logprob.set_check_ranks(lambda tensor, what: seen.append((what, tensor.tolist())))
     Sampler().forward(output, None, True, None, None, None)
     assert seen == [
         ("the sampled token ids", [3, 7]),
         ("the returned logprobs", [3.0, 7.0]),
     ]
+    assert recorder._COMPARED == {"token_ids": 2, "logprobs": 2}
+
+    def disagree(tensor, what):
+        raise RuntimeError(f"tensor-parallel ranks disagree on {what}")
+
+    logprob.set_check_ranks(disagree)
+    with pytest.raises(RuntimeError, match="disagree on the sampled token ids"):
+        Sampler().forward(output, None, True, None, None, None)
+    assert recorder._COMPARED == {"token_ids": 2, "logprobs": 2}  # a failed check is not counted
     sys.modules.pop(_LOGPROB, None)
 
 
@@ -219,4 +230,6 @@ def test_readback_names_the_rank(tmp_path):
         evidence = {"logical_visits": 48, "topology": {"groups": groups}}
         recorder._readback_line(str(tmp_path / str(i)), evidence, rows=3)
         (file,) = (tmp_path / str(i)).iterdir()
-        assert json.loads(file.read_text()).get("tp") == groups.get("tp")
+        line = json.loads(file.read_text())
+        assert line.get("tp") == groups.get("tp")
+        assert ("ranks_compared" in line) == ("tp" in groups)

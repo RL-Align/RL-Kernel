@@ -28,6 +28,8 @@ import torch
 from . import env
 
 _COUNTER = itertools.count()
+# values this process has compared across the TP ranks so far (env.CHECK_RANKS)
+_COMPARED = {"token_ids": 0, "logprobs": 0}
 _LAST: dict = {}
 
 
@@ -41,6 +43,11 @@ def _request_keys(forward_batch, n: int) -> list:
     if keys is not None and len(keys) == n:
         return list(keys)
     return [f"slot{int(r)}" for r in forward_batch.req_pool_indices.tolist()]
+
+
+def count_compared(what: str, tensor: torch.Tensor) -> None:
+    """The rank check compared ``tensor`` and found no difference."""
+    _COMPARED[what] += tensor.numel()
 
 
 def _readback_line(directory: str, evidence: dict, *, rows: int) -> None:
@@ -67,6 +74,7 @@ def _readback_line(directory: str, evidence: dict, *, rows: int) -> None:
     tp = evidence.get("topology", {}).get("groups", {}).get("tp")
     if tp is not None:  # each rank writes its own file
         line["tp"] = tp
+        line["ranks_compared"] = dict(_COMPARED)  # running totals, 0 with the check off
     device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
     os.makedirs(directory, exist_ok=True)
     path = os.path.join(directory, f"sglang-gpu{device}-{os.getpid()}.jsonl")

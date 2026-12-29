@@ -65,7 +65,37 @@ does; the probes' recompute does). Readback lines record the ptxas used.
   capturer indexes 24 physical layers) and a per-forward evidence check
   (`logical_visits == 48`, `fallback_free`).
 
-Text only, TP1, no speculative decoding, no mixed prefill/decode chunks.
+* `parallel.py`: the supported tensor-parallel shape and the weights every rank keeps whole
+  (next section).
+
+Text only, no speculative decoding, no mixed prefill/decode chunks.
+
+## Tensor parallelism
+
+`--tp-size 2` or `4` (in Miles `--rollout-num-gpus-per-engine 2` or `4`) needs no other
+flag. SGLang splits this model's attention by heads and its experts by ID over the same
+ranks (EP = TP) and sizes the KV pool for one rank's heads; the strict model uses that split
+in place. A floating-point sum across ranks would add in another order than one GPU does, so
+there is none. Two exchanges per visit carry finished BF16 values:
+
+| Exchange | What | Why it keeps the bits |
+| --- | --- | --- |
+| all-gather of the attention output of every head, in head order | before the output projection | a head does not depend on the heads beside it; each rank then runs the projection on the whole row |
+| int32 all-reduce of the expert output of every `(token, slot)` | before the fixed-order combine | one rank computed the row and the others hold zero bits, so the integer sum is that rank's row |
+
+Every rank keeps the token table, the LM head and the output projections whole and computes
+all logits, so there is no logits gather and each rank samples the same token by itself. The
+copies are made as the tensors pass through `load_weights`, so an online update refreshes
+them together with SGLang's shard.
+
+Refused at start: attention, MoE and whole-model data parallelism, pipeline and context
+parallelism, and any EP size other than the TP size. `load_format=direct` updates stay refused.
+
+`RL_KERNEL_INKLING2_SGLANG_CHECK_RANKS=1` is a diagnostic: after every sampled step it
+compares the token ids and the returned logprobs across the ranks (synchronizes the host).
+Readback lines carry `tp` (rank and size) and `ranks_compared` (how many token ids and
+logprobs this rank has compared so far; 0 means nothing was checked), and every rank writes
+its own file.
 
 ## Check
 

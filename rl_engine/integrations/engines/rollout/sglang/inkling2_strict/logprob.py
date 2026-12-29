@@ -26,6 +26,8 @@ from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.inkling2 import Inkling2LogitsProcessor
 
+from .recorder import count_compared
+
 EAGER = "rlk_strict_eager"  # set on eager outputs; a replayed graph's output lacks it
 # "head": the installed StrictHead, "replay_emit": readback for replays,
 # "check_ranks": TensorParallel.check_same when env.CHECK_RANKS is on
@@ -277,6 +279,7 @@ def install_sampler_hook() -> None:
         check_ranks = _STRICT.get("check_ranks")
         if check_ranks is not None:
             check_ranks(ids, "the sampled token ids")
+            count_compared("token_ids", ids)
         if return_logprob:
             # a replayed graph serves the first rows of the captured batch
             rows = hidden[: ids.shape[0]]
@@ -289,6 +292,7 @@ def install_sampler_hook() -> None:
             logits_output.next_token_logprobs = logprobs
             if check_ranks is not None:
                 check_ranks(logprobs, "the returned logprobs")
+                count_compared("logprobs", logprobs)
         if not getattr(logits_output, EAGER, False) and _STRICT.get("replay_emit") is not None:
             _STRICT["replay_emit"](ids.shape[0])
         return ids
