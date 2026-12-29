@@ -181,7 +181,10 @@ def test_fc1_lora_epilogue_padded_and_empty(persist_w8: bool):
     assert _same_bf16(h_new[:valid], h_ref[:valid])
 
 
-@pytest.mark.parametrize("fc1,fc2,zero_b", [(True, True, False), (True, False, False), (False, True, False), (True, True, True)])
+@pytest.mark.parametrize(
+    "fc1,fc2,zero_b",
+    [(True, True, False), (True, False, False), (False, True, False), (True, True, True)],
+)
 def test_moe_forward_bitexact_and_batch_invariant(
     monkeypatch: pytest.MonkeyPatch, fc1: bool, fc2: bool, zero_b: bool
 ):
