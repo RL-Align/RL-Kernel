@@ -180,7 +180,7 @@ class _WeightProduct(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, normed, weight):
-        ctx.save_for_backward(normed, weight)
+        ctx.save_for_backward(normed if ctx.needs_input_grad[1] else None, weight)
         return normed * weight
 
     @staticmethod
