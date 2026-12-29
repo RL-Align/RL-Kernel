@@ -99,6 +99,8 @@ torch::Tensor det_gemm_ascend_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_ascend_db(torch::Tensor a, torch::Tensor dc);
 torch::Tensor det_gemm_ascend_db_transposed(torch::Tensor a, torch::Tensor dc);
 
+torch::Tensor reduce_rows_fp32_left_fold_ascend(torch::Tensor input);
+
 torch::Tensor rmsnorm_ascend_forward(torch::Tensor x,
                                      torch::Tensor weight,
                                      torch::Tensor rstd);
@@ -195,6 +197,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("swiglu_backward", &swiglu_ascend_backward, "SwiGLU backward (Ascend C)");
     m.def("silu_forward", &silu_ascend_forward, "SiLU forward (Ascend C)");
     m.def("silu_backward", &silu_ascend_backward, "SiLU backward (Ascend C)");
+    m.def("reduce_rows_fp32_left_fold",
+          &reduce_rows_fp32_left_fold_ascend,
+          "Sequential FP32 dim-0 reduction in physical row order (Ascend C)");
     m.def("det_gemm_rowwise_ascend_fwd_fp32",
           &det_gemm_rowwise_ascend_fwd_fp32,
           py::arg("a"),
