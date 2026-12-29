@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import NamedTuple
 
 import torch
-from torch.utils._pytree import tree_map_only
 
 SCHEMA = "flow-policy-trajectory-v1"
 # B samples, N steps between T = N + 1 times, L text tokens, H actions of D dimensions, of which
@@ -61,7 +60,7 @@ class TrajectoryRecord:
         sizes = {"1": 1, "3": 3, "N": len(self.timesteps) - 1}
 
         def check(name: str, x: torch.Tensor, dtype: torch.dtype, layout: str) -> None:
-            fits = x.dtype == dtype and x.dim() == len(layout) and x.numel() > 0
+            fits = x.dtype == dtype and x.dim() == len(layout) and x.numel()
             # The first tensor with an axis sets its size, if it has none yet.
             if not fits or any(sizes.setdefault(axis, n) != n for axis, n in zip(layout, x.shape)):
                 raise ValueError(f"{name}: {x.dtype}{list(x.shape)}, expected {dtype} {layout}")
@@ -78,7 +77,10 @@ class TrajectoryRecord:
             raise ValueError(f"denoise_inds: {self.denoise_inds.tolist()}, expected one step")
         if (sample := changed_sample(self.chains[:, 0], self.noise)) is not None:
             raise ValueError(f"chains: sample {sample} does not start from noise")
-        vars(self).update(tree_map_only(torch.Tensor, torch.clone, vars(self)))
+        fields = vars(self)
+        fields.update({name: fields[name].clone() for name in LAYOUTS})
+        for name in ("image", "image_mask"):
+            fields[name] = {slot: x.clone() for slot, x in fields[name].items()}
 
     def save(self, path: Path) -> None:
         torch.save({"schema": SCHEMA, **vars(self)}, path)

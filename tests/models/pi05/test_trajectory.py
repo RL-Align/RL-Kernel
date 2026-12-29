@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+from collections import OrderedDict
 from dataclasses import replace
 
 import pytest
 import torch
-from torch.utils._pytree import tree_map_only
+from torch.utils._pytree import tree_leaves, tree_map_only
 
-from rl_engine.models.pi05.trajectory import LAYOUTS, Mismatch, TrajectoryRecord, first_mismatch
+from rl_engine.models.pi05.trajectory import Mismatch, TrajectoryRecord, first_mismatch
 
 pytestmark = pytest.mark.unit
 SLOTS = "base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"
@@ -96,8 +97,12 @@ def test_mismatch_order(record):
 def test_reused_buffers(record):
     """Buffers that are filled again change neither the record nor the comparison with it."""
     fields = tree_map_only(torch.Tensor, torch.clone, vars(record))
-    first, second = (replace(record, **fields) for _ in range(2))
-    tree_map_only(torch.Tensor, torch.zero_, fields)
+    for name in ("image", "image_mask"):
+        fields[name] = OrderedDict(fields[name])
+    first, second = (TrajectoryRecord(**fields) for _ in range(2))
+    for x in tree_leaves(fields):
+        if isinstance(x, torch.Tensor):
+            x.logical_not_()
     fields["image"].clear()
     fields["image_mask"].clear()
     assert first_mismatch(record, first) is None
@@ -106,29 +111,27 @@ def test_reused_buffers(record):
 
 
 def test_empty_axes(record):
-    tensors = {name: getattr(record, name) for name in LAYOUTS}
-    no_samples = {name: x if name == "timesteps" else x[:0] for name, x in tensors.items()}
-    for name in ("image", "image_mask"):
-        no_samples[name] = {slot: x[:0] for slot, x in getattr(record, name).items()}
-    no_steps = {name: tensors[name][:, :0] for name in ("step_noise", "velocity", "denoise_inds")}
-    no_steps |= {"timesteps": record.timesteps[:1], "chains": record.chains[:, :1]}
-    for fields, message in (
+    no_samples = tree_map_only(
+        torch.Tensor, lambda x: x if x is record.timesteps else x[:0], vars(record)
+    )
+    no_steps = {"timesteps": record.timesteps[:1], "chains": record.chains[:, :1]}
+    no_steps |= {x: getattr(record, x)[:, :0] for x in ("step_noise", "velocity", "denoise_inds")}
+    for updates, message in (
         (no_samples, "chains: torch.float32[0, 4, 10, 32], expected torch.float32 BTHD"),
         (no_steps, "step_noise: torch.float32[2, 0, 10, 32], expected torch.float32 BNHD"),
     ):
         with pytest.raises(ValueError) as error:
-            replace(record, **fields)
+            replace(record, **updates)
         assert str(error.value) == message
 
 
 def test_strided_velocity(record):
-    velocity = record.velocity.transpose(1, 3).contiguous().transpose(1, 3)
+    changed = make_change(record, "velocity", 1, 2)
+    velocity = changed.velocity.transpose(1, 3).contiguous().transpose(1, 3)
     assert not velocity.is_contiguous()
     strided = replace(record, velocity=velocity)
-    assert first_mismatch(record, strided) is None
-    assert first_mismatch(strided, make_change(record, "velocity", 1, 2)) == Mismatch(
-        "velocity", 2, 1
-    )
+    assert first_mismatch(changed, strided) is None
+    assert first_mismatch(record, strided) == Mismatch("velocity", 2, 1)
 
 
 def test_wrong_step(record):
