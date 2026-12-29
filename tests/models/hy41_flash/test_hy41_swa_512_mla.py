@@ -70,6 +70,19 @@ def test_hy41_swa_512_validation_cpu():
             q, k, v, s, cu_seqlens_q=[False, 4], cu_seqlens_k=[0, 4]
         )
 
+    # Atomic multi-seq preflight on CPU: if seq 1 overflows capacity, seq 0 must NOT mutate.
+    cache_cpu = Hy41SwaKvCache(
+        num_seqs=2, num_heads=8, d_qk=64, d_v=64, window_size=4, capacity=6, device="cpu"
+    )
+    k_before = cache_cpu.k_buf.clone()
+    v_before = cache_cpu.v_buf.clone()
+    q_bad = torch.randn(10, 8, 64, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="exceeding ring capacity"):
+        cache_cpu.append_and_attend(q_bad, q_bad, q_bad, s, cu_seqlens_q=[0, 3, 10])
+    assert cache_cpu.seq_lens == [0, 0]
+    assert torch.equal(cache_cpu.k_buf, k_before)
+    assert torch.equal(cache_cpu.v_buf, v_before)
+
 
 @_requires_cuda_triton()
 @pytest.mark.parametrize("seq_len", [511, 512, 513, 1024])
@@ -378,3 +391,73 @@ def test_hy41_swa_512_lse_nondiff_empty_telemetry_and_grid_y_guard():
             k_seq_lens=empty_i32,
             scale=0.125,
         )
+
+
+@_requires_cuda_triton()
+def test_hy41_swa_kv_cache_validation_and_atomic_multiseq_preflight():
+    """Verify packed K/V length checks, strict sinks/gate/dtype checks, and atomic ring updates."""
+    q = torch.randn(4, 8, 64, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(5, 8, 64, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(4, 8, 64, device="cuda", dtype=torch.bfloat16)
+    sinks = torch.zeros(8, device="cuda", dtype=torch.float32)
+
+    # Packed k/v token length mismatch fails closed.
+    with pytest.raises(ValueError, match="token lengths must match"):
+        hy41_swa_512_attention(q, k, v, sinks)
+
+    cache = Hy41SwaKvCache(
+        num_seqs=2, num_heads=8, d_qk=64, d_v=64, window_size=4, capacity=6, device="cuda"
+    )
+    # Seed seq 0 & seq 1 with valid initial tokens.
+    q_init = torch.randn(4, 8, 64, device="cuda", dtype=torch.bfloat16)
+    k_init = torch.randn(4, 8, 64, device="cuda", dtype=torch.bfloat16)
+    v_init = torch.randn(4, 8, 64, device="cuda", dtype=torch.bfloat16)
+    g_init = torch.randn(4, 8, 64, device="cuda", dtype=torch.bfloat16)
+    out_init = cache.append_and_attend(
+        q_init, k_init, v_init, sinks, cu_seqlens_q=[0, 2, 4], gate=g_init
+    )
+    assert out_init.shape == (4, 8, 64) and cache.seq_lens == [2, 2]
+
+    k_snap = cache.k_buf.clone()
+    v_snap = cache.v_buf.clone()
+
+    # Non-FP32 sinks rejected without mutating cache.
+    with pytest.raises(TypeError, match="float32"):
+        cache.append_and_attend(q_init, k_init, v_init, sinks.bfloat16(), cu_seqlens_q=[0, 2, 4])
+    # Mismatched gate shape/dtype/device rejected without mutating cache.
+    with pytest.raises(ValueError, match="gate shape"):
+        cache.append_and_attend(
+            q_init, k_init, v_init, sinks, cu_seqlens_q=[0, 2, 4], gate=g_init[:2]
+        )
+    with pytest.raises(TypeError, match="gate dtype"):
+        cache.append_and_attend(
+            q_init, k_init, v_init, sinks, cu_seqlens_q=[0, 2, 4], gate=g_init.float()
+        )
+    with pytest.raises(ValueError, match="gate must be on"):
+        cache.append_and_attend(
+            q_init, k_init, v_init, sinks, cu_seqlens_q=[0, 2, 4], gate=g_init.cpu()
+        )
+    # Wrong q/k/v dim or dtype rejected without mutating cache.
+    with pytest.raises(ValueError, match="incompatible shapes"):
+        cache.append_and_attend(
+            torch.randn(4, 8, 32, device="cuda", dtype=torch.bfloat16),
+            k_init,
+            v_init,
+            sinks,
+            cu_seqlens_q=[0, 2, 4],
+        )
+    with pytest.raises(TypeError, match="cache dtype"):
+        cache.append_and_attend(
+            q_init.float(), k_init.float(), v_init.float(), sinks, cu_seqlens_q=[0, 2, 4]
+        )
+    # Multi-seq capacity overflow on seq 1 (seq 0 fits 2+1=3<=6, seq 1 needs 2+5=7>6) is atomic.
+    q_ov = torch.randn(6, 8, 64, device="cuda", dtype=torch.bfloat16)
+    k_ov = torch.randn(6, 8, 64, device="cuda", dtype=torch.bfloat16)
+    v_ov = torch.randn(6, 8, 64, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="exceeding ring capacity"):
+        cache.append_and_attend(q_ov, k_ov, v_ov, sinks, cu_seqlens_q=[0, 1, 6])
+
+    # Every rejected call must have left ring buffer and seq_lens byte-identical.
+    assert cache.seq_lens == [2, 2]
+    _assert_bytes(cache.k_buf, k_snap)
+    _assert_bytes(cache.v_buf, v_snap)

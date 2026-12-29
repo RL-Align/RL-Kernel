@@ -297,14 +297,23 @@ def hy41_swa_512_attention(
             raise ValueError("cu_seqlens is only valid for 3-D packed [T, H, D] inputs")
         b_size, h_size, s_q, d_qk = q.shape
         _, _, s_k, d_v = v.shape
+        if k.shape[:2] != (b_size, h_size) or k.shape[:3] != v.shape[:3]:
+            raise ValueError(
+                f"incompatible shapes q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}"
+            )
         q_3d = q.transpose(1, 2).reshape(b_size * s_q, h_size, d_qk)
         k_3d = k.transpose(1, 2).reshape(b_size * s_k, h_size, d_qk)
         v_3d = v.transpose(1, 2).reshape(b_size * s_k, h_size, d_v)
         cu_q = [i * s_q for i in range(b_size + 1)]
         cu_k = [i * s_k for i in range(b_size + 1)]
+        expected_out_shape: tuple[int, ...] = (b_size, h_size, s_q, d_v)
     elif q.ndim == 3:
         if k.ndim != 3 or v.ndim != 3:
             raise ValueError("packed q requires 3-D [T, H, D] k and v")
+        if k.shape[0] != v.shape[0]:
+            raise ValueError(
+                f"packed k and v token lengths must match, got k={k.shape[0]} vs v={v.shape[0]}"
+            )
         q_3d, k_3d, v_3d = q, k, v
         t_q, h_size, d_qk = q_3d.shape
         t_k, _, d_v = v_3d.shape
@@ -314,6 +323,7 @@ def hy41_swa_512_attention(
             raise ValueError(
                 f"cu_seqlens_q ({len(cu_q) - 1} seqs) != cu_seqlens_k ({len(cu_k) - 1} seqs)"
             )
+        expected_out_shape = (t_q, h_size, d_v)
     else:
         raise ValueError(f"q must be 3-D [T, H, D] or 4-D [B, H, S, D], got {tuple(q.shape)}")
 
@@ -324,6 +334,14 @@ def hy41_swa_512_attention(
             f"incompatible shapes q={tuple(q_3d.shape)}, k={tuple(k_3d.shape)}, "
             f"v={tuple(v_3d.shape)}"
         )
+    if gate is not None:
+        if gate.device != q.device:
+            raise ValueError(f"gate must be on {q.device}, got {gate.device}")
+        if tuple(gate.shape) != expected_out_shape or gate.dtype != q.dtype:
+            raise ValueError(
+                f"gate shape/dtype ({tuple(gate.shape)}, {gate.dtype}) != "
+                f"expected ({expected_out_shape}, {q.dtype})"
+            )
 
     q_seq_ids, q_pos, q_starts, q_lens, q_offs = _build_packed_metadata(
         cu_q, device=q.device, q_offsets=q_offsets
@@ -357,11 +375,6 @@ def hy41_swa_512_attention(
         lse = lse_2d
 
     if gate is not None:
-        if gate.shape != out.shape or gate.dtype != out.dtype:
-            raise ValueError(
-                f"gate shape/dtype ({tuple(gate.shape)}, {gate.dtype}) != "
-                f"out ({tuple(out.shape)}, {out.dtype})"
-            )
         out = _Hy41SwaGateMulFn.apply(out, gate)
 
     return (out, lse) if return_lse else out
@@ -407,6 +420,7 @@ class Hy41SwaKvCache:
             dtype=dtype,
             device=self.device,
         )
+        self.device = self.k_buf.device
         self.v_buf = torch.zeros(
             (self.num_seqs * self.capacity, self.num_heads, self.d_v),
             dtype=dtype,
@@ -432,11 +446,51 @@ class Hy41SwaKvCache:
         return_lse: bool = False,
     ) -> Tensor | tuple[Tensor, Tensor]:
         """Append chunk/decode KV into the ring buffer and run SWA-512 attention."""
+        # 1. Fail-closed input validation before any cache state mutation.
         if q.ndim != 3 or k_new.ndim != 3 or v_new.ndim != 3:
             raise ValueError("q, k_new, and v_new must be packed 3-D [T, H, D]")
         t_q = q.shape[0]
         if k_new.shape[0] != t_q or v_new.shape[0] != t_q:
             raise ValueError("q, k_new, and v_new must have equal token counts")
+        if (
+            q.shape[1:] != (self.num_heads, self.d_qk)
+            or k_new.shape[1:] != (self.num_heads, self.d_qk)
+            or v_new.shape[1:] != (self.num_heads, self.d_v)
+        ):
+            raise ValueError(
+                f"incompatible shapes q={tuple(q.shape)}, k_new={tuple(k_new.shape)}, "
+                f"v_new={tuple(v_new.shape)}; expected H={self.num_heads}, "
+                f"d_qk={self.d_qk}, d_v={self.d_v}"
+            )
+        if q.dtype != self.dtype or k_new.dtype != self.dtype or v_new.dtype != self.dtype:
+            raise TypeError(
+                f"q, k_new, v_new must match cache dtype {self.dtype}, "
+                f"got {q.dtype}/{k_new.dtype}/{v_new.dtype}"
+            )
+        if self.dtype not in (torch.bfloat16, torch.float32):
+            raise TypeError(f"cache dtype must be bfloat16/float32, got {self.dtype}")
+        if sinks.dtype != torch.float32 or sinks.ndim != 1:
+            raise TypeError(
+                f"learnable_sink_param must be 1-D float32, got {sinks.dtype} {sinks.shape}"
+            )
+        if sinks.shape[0] != self.num_heads:
+            raise ValueError(f"sinks length ({sinks.shape[0]}) != num_heads ({self.num_heads})")
+        if (
+            q.device != self.device
+            or k_new.device != self.device
+            or v_new.device != self.device
+            or sinks.device != self.device
+        ):
+            raise ValueError(f"q, k_new, v_new, and sinks must all be on {self.device}")
+        if gate is not None:
+            if gate.device != self.device:
+                raise ValueError(f"gate must be on {self.device}, got {gate.device}")
+            expected_gate = (t_q, self.num_heads, self.d_v)
+            if gate.dtype != self.dtype:
+                raise TypeError(f"gate dtype ({gate.dtype}) != cache dtype ({self.dtype})")
+            if tuple(gate.shape) != expected_gate:
+                raise ValueError(f"gate shape ({tuple(gate.shape)}) != expected ({expected_gate})")
+
         if cu_seqlens_q is None:
             if self.num_seqs != 1:
                 raise ValueError("cu_seqlens_q is required when num_seqs > 1")
@@ -448,7 +502,8 @@ class Hy41SwaKvCache:
                     f"cu_seqlens_q has {len(cu_q) - 1} seqs, cache expects {self.num_seqs}"
                 )
 
-        q_offsets = list(self.seq_lens)
+        # 2. Preflight capacity across ALL sequences before mutating any ring-buffer state.
+        pending_updates: list[tuple[int, int, int, int]] = []
         for r in range(self.num_seqs):
             s0, s1 = cu_q[r], cu_q[r + 1]
             count = s1 - s0
@@ -459,9 +514,18 @@ class Hy41SwaKvCache:
             live_span = (start_pos + count) - earliest_needed
             if live_span > self.capacity:
                 raise ValueError(
-                    f"chunk of {count} tokens at pos {start_pos} requires {live_span} "
+                    f"chunk of {count} tokens at pos {start_pos} (seq {r}) requires {live_span} "
                     f"simultaneously live KV slots, exceeding ring capacity {self.capacity}"
                 )
+            pending_updates.append((r, s0, s1, start_pos))
+
+        if self.device.type != "cuda":
+            raise ValueError(f"Hy41SwaKvCache.append_and_attend requires CUDA, got {self.device}")
+
+        # 3. Commit ring-buffer updates atomically after all checks pass.
+        q_offsets = list(self.seq_lens)
+        for r, s0, s1, start_pos in pending_updates:
+            count = s1 - s0
             slots = (
                 torch.arange(start_pos, start_pos + count, device=self.device, dtype=torch.long)
                 % self.capacity
