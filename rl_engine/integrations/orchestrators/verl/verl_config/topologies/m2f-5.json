@@ -1,0 +1,308 @@
+{
+  "schema_version": 4,
+  "family": "dsv4-full-43l-rocm-m2f-v4",
+  "name": "M2F-5",
+  "scope": "CANDIDATE_NOT_EXECUTABLE_NOT_GPU_VALIDATED",
+  "hardware": {
+    "nodes": 2,
+    "gpus_per_node": 8,
+    "architecture": "VERIFY_GFX942_OR_GFX950",
+    "model": "MI308X_OR_MI300X_OR_MI355X_AS_ALLOCATED"
+  },
+  "model": {
+    "name": "DeepSeek-V4-Flash",
+    "original_layers": 43,
+    "checkpoint_revision": "60d8d70770c6776ff598c94bb586a859a38244f1",
+    "checkpoint_dir": "CONFIGURE_FULL_ORIGINAL_MODEL_PATH",
+    "mtp": false
+  },
+  "dataset": {
+    "name": "DAPO-Math-17k",
+    "revision": "65877096c24ffa7abc4e4fa5edb95cf3413a5674",
+    "train_path": "CONFIGURE_NATIVE_DAPO_PARQUET",
+    "val_path": "CONFIGURE_NATIVE_VALIDATION_PARQUET",
+    "reward": "ORIGINAL_NATIVE_MATH_REWARD"
+  },
+  "strategy": {
+    "actor_rollout_phase_reuse": true,
+    "requires_disjoint_residency": false,
+    "one_rollout_instance": false,
+    "requires_full_rank_readback": true,
+    "rollout_model_count": 2,
+    "performance_comparison_requires_matched_load": true
+  },
+  "actor": {
+    "tp": 1,
+    "pp": 2,
+    "ep": 8,
+    "etp": 1,
+    "cp": 1,
+    "dense_dp": 8,
+    "expert_dp": 1,
+    "layer_split": [
+      22,
+      21
+    ],
+    "physical_assignments": [
+      {
+        "node": 0,
+        "gpus": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ]
+      },
+      {
+        "node": 1,
+        "gpus": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ]
+      }
+    ],
+    "stage_rank_map": [
+      [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          2
+        ],
+        [
+          0,
+          3
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          2
+        ],
+        [
+          1,
+          3
+        ]
+      ],
+      [
+        [
+          0,
+          4
+        ],
+        [
+          0,
+          5
+        ],
+        [
+          0,
+          6
+        ],
+        [
+          0,
+          7
+        ],
+        [
+          1,
+          4
+        ],
+        [
+          1,
+          5
+        ],
+        [
+          1,
+          6
+        ],
+        [
+          1,
+          7
+        ]
+      ]
+    ]
+  },
+  "rollout": {
+    "tp": 8,
+    "pp": 1,
+    "ep": 1,
+    "cp": 1,
+    "dp": 1,
+    "layer_split": [
+      43
+    ],
+    "physical_assignments": [
+      {
+        "node": 0,
+        "gpus": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ]
+      },
+      {
+        "node": 1,
+        "gpus": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ]
+      }
+    ],
+    "instances": 2,
+    "engine_rank_map": [
+      [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          2
+        ],
+        [
+          0,
+          3
+        ],
+        [
+          0,
+          4
+        ],
+        [
+          0,
+          5
+        ],
+        [
+          0,
+          6
+        ],
+        [
+          0,
+          7
+        ]
+      ],
+      [
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          2
+        ],
+        [
+          1,
+          3
+        ],
+        [
+          1,
+          4
+        ],
+        [
+          1,
+          5
+        ],
+        [
+          1,
+          6
+        ],
+        [
+          1,
+          7
+        ]
+      ]
+    ]
+  },
+  "grpo": {
+    "train_batch_prompts": 8,
+    "responses_per_prompt": 16,
+    "prompt_cap": 1024,
+    "response_cap": 7168,
+    "effective_updates": 3,
+    "seed": 1234,
+    "kl_loss": false
+  },
+  "site": {
+    "node_ips": [
+      "REPLACE_NODE0_IP",
+      "REPLACE_NODE1_IP"
+    ],
+    "network_interface": "REPLACE_RCCL_INTERFACE",
+    "shared_work_dir": "REPLACE_SHARED_WORK_DIR",
+    "rdma": "VERIFY_WITH_CLUSTER_ADMIN"
+  },
+  "notes": "Cross-node Actor EP8, each PP stage uses 4+4 GPUs. Candidate only; no GPU acceptance claimed.",
+  "gates": [
+    "FULL_43L_MODEL_ASSETS_HASHED",
+    "REAL_NODE_GPU_ALLOCATION_VERIFIED",
+    "ACTOR_EP8_FULL_MODEL_MEMORY_FEASIBILITY_VERIFIED",
+    "STRICT_ACTOR_EP8_TRAINING_ADAPTED",
+    "STRICT_ROLLOUT_ENGINE_TOPOLOGY_ADAPTED",
+    "ALL_ROLLOUT_INSTANCES_POLICY_VERSION_AND_LOGPROBS_VERIFIED",
+    "CROSS_NODE_RCCL_NUMERICAL_CONTRACT_VERIFIED",
+    "THREE_EFFECTIVE_DAPO_GRPO_UPDATES",
+    "BITWISE_RAW_FP32_ZERO_MISMATCH",
+    "POST_UPDATE_FRESH_FIXED_AUDIT_PASS",
+    "PERFORMANCE_WARMUP_AND_STEADY_STATE_MEASURED",
+    "OFFLINE_WANDB_ZIP",
+    "FROZEN_M2F_1_CROSS_CONFIG_ACTOR_AND_ROLLOUT_ZERO_MISMATCH",
+    "ACTUAL_CROSS_NODE_EP_GROUP_MEMBERSHIP_AND_RCCL_VERIFIED",
+    "ACTUAL_RANK_MAP_AND_COMMUNICATOR_MEMBERSHIP_VERIFIED"
+  ],
+  "benchmark": {
+    "status": "NOT_RUN",
+    "warmup_steps": 5,
+    "measured_steps": 20,
+    "match_model_dataset_precision_seed_batch": true,
+    "metrics": [
+      "total_output_tokens_per_second",
+      "rollout_decode_tokens_per_second",
+      "actor_train_seconds_per_step",
+      "actor_logprob_seconds_per_step",
+      "weight_sync_seconds_per_step",
+      "rollout_seconds_per_step",
+      "end_to_end_seconds_per_step",
+      "peak_gpu_hbm_gib",
+      "inter_node_communication_seconds_per_step"
+    ]
+  },
+  "priority": "OPTIONAL"
+}
