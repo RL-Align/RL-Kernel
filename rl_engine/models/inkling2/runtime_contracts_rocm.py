@@ -13,7 +13,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -197,9 +197,13 @@ def run_device_sync_parity(
     def replay(where: str) -> tuple[str, list[Any]]:
         events: list[Any] = []
         replayed: list[RouteReplayRecord] = []
+
+        def replay_routes(routes: Sequence[RouteReplayRecord]) -> None:
+            replayed.extend(routes)
+            events.append("replay")
+
         sync = VersionedWeightSync(
-            reset_cache=lambda: events.append("reset"),
-            replay_routes=lambda routes: (replayed.extend(routes), events.append("replay")),
+            reset_cache=lambda: events.append("reset"), replay_routes=replay_routes
         )
         sync.publish(version=1, fingerprint=cpu_fp if where == "cpu" else dev_fp)
         sync.replay(_route_records(logits.to(where), top_k))

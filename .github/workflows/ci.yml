@@ -200,6 +200,11 @@ jobs:
             tests/models/deepseek_v4/test_expert_training.py \
             tests/backends/rocm/test_expert_training_binding.py
 
+      - name: Run Inkling 2 Tests (CPU-safe)
+        run: |
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
+            tests/models/inkling2/
+
   docs:
     runs-on: ubuntu-latest
     steps:

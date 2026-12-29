@@ -7,6 +7,14 @@ import torch
 from rl_engine.models.inkling2.grouped_gemm import grouped_expert_gemm
 
 
+def _project_token(token, weight, bias):
+    """One token: the hidden columns summed in order (``@`` may fuse or reorder them)."""
+    value = torch.zeros(weight.shape[0])
+    for hidden_index in range(token.shape[0]):
+        value = value + token[hidden_index] * weight[:, hidden_index]
+    return value + bias
+
+
 def test_grouped_gemm_matches_per_token_reference():
     tokens = torch.arange(15, dtype=torch.float32).reshape(5, 3) / 10
     expert_indices = torch.tensor([1, 0, 1, 2, 0])
@@ -16,7 +24,7 @@ def test_grouped_gemm_matches_per_token_reference():
 
     expected = torch.stack(
         [
-            tokens[row] @ weights[expert].transpose(0, 1) + bias[expert]
+            _project_token(tokens[row], weights[expert], bias[expert])
             for row, expert in enumerate(expert_indices)
         ]
     )
