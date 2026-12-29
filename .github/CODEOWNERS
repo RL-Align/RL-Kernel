@@ -6,7 +6,7 @@
 /rl_engine/alignment/ @inaniloquentee @Flink-ddd
 /rl_engine/validation/ @inaniloquentee @Flink-ddd
 /rl_engine/executors/ @inaniloquentee @Flink-ddd
-/rl_engine/integrations/ @inaniloquentee @Flink-ddd
+/rl_engine/integrations/ @inaniloquentee @Flink-ddd @ZiyiTsang
 /rl_engine/platforms/ @Flink-ddd
 /rl_engine/utils/ @Flink-ddd
 
@@ -57,8 +57,8 @@
 /tests/ops/test_op_accuracy.py @Flink-ddd @inaniloquentee
 /tests/reference/test_reference_ops.py @inaniloquentee @maxiaosong1124
 /tests/benchmarks/test_profiler.py @Flink-ddd
-/tests/integrations/engines/rollout/vllm/test_vllm_rollout_sampler.py @inaniloquentee @Flink-ddd
-/tests/integrations/common/test_weight_sync_bridge.py @inaniloquentee @Flink-ddd
+/tests/integrations/engines/rollout/vllm/test_vllm_rollout_sampler.py @inaniloquentee @Flink-ddd @ZiyiTsang
+/tests/integrations/common/test_weight_sync_bridge.py @inaniloquentee @Flink-ddd @ZiyiTsang
 
 # CI, packaging, and build configuration.
 /.github/ @Flink-ddd @bitborne @ziying
@@ -77,7 +77,7 @@
 /docs/operators/ @Flink-ddd @inaniloquentee
 /docs/usage/ @inaniloquentee @Flink-ddd
 /docs/usage/grpo-single-gpu-example.md @inaniloquentee @Flink-ddd
-/docs/usage/weight-sync-bridge.md @inaniloquentee @Flink-ddd
+/docs/usage/weight-sync-bridge.md @inaniloquentee @Flink-ddd @ZiyiTsang
 /mkdocs.yaml @Flink-ddd
 /requirements/docs.txt @Flink-ddd
 

@@ -288,6 +288,9 @@ def test_plan_environment_is_shared_by_both_framework_installers(monkeypatch, tm
 def test_vllm_rlkernel_attention_overrides_selected_flash_attn_backend(
     monkeypatch,
 ):
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.runtime._npu_available", lambda: False
+    )
     monkeypatch.delenv("VLLM_ATTENTION_BACKEND", raising=False)
     plan = IntegrationPlan.from_case_ids(attention="P/R")
 
@@ -298,6 +301,9 @@ def test_vllm_rlkernel_attention_overrides_selected_flash_attn_backend(
 
 
 def test_vllm_rocm_attention_selects_aiter_metadata_backend(monkeypatch):
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.runtime._npu_available", lambda: False
+    )
     monkeypatch.delenv("VLLM_ATTENTION_BACKEND", raising=False)
     monkeypatch.setattr(torch.version, "hip", "7.1")
     plan = IntegrationPlan.from_case_ids(attention="P/R")
