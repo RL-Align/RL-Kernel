@@ -66,7 +66,9 @@ class SplitHalfOp:
     """Rotate ``[S, H, D]`` queries or keys by FP32 cosines and sines, ``[S, D / 2]``."""
 
     def __call__(self, x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
-        if cos.shape != (x.shape[0], x.shape[2] // 2):
-            raise ValueError(f"SplitHalfOp: table {tuple(cos.shape)} does not fit {tuple(x.shape)}")
-        table = (value.to(x.dtype).contiguous() for value in (cos, sin))
-        return _SplitHalf.apply(x, *table)
+        for table in (cos, sin):
+            if table.shape != (x.shape[0], x.shape[2] / 2):
+                shapes = f"{tuple(table.shape)} does not fit {tuple(x.shape)}"
+                raise ValueError(f"SplitHalfOp: table {shapes}")
+        cos, sin = (table.to(x.dtype).contiguous() for table in (cos, sin))
+        return _SplitHalf.apply(x, cos, sin)
