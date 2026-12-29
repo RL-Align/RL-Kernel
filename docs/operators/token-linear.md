@@ -85,12 +85,30 @@ Quack. Including backward, the medians were 76.1% and 80.8%, respectively.
   second-order part.
 - A `torch._neg_view` input silently gives wrong values.
 
+## LingBot-VLA 2.0
+
+This operator covers the widths of the BF16 projections of the vision tower, the
+mergers, the prefix model, the action expert, the action and time projections
+and the value head, except the router and the routed experts (rows 13 to 15 of
+[RFC #1539](https://github.com/RL-Align/RL-Kernel/issues/1539)). No model is
+bound to it yet (row 25). Call it with `fixed_tile=True` there:
+
+```python
+y = token_linear(x, weight, bias, fixed_tile=True)
+```
+
+```bash
+python -m benchmarks.operators.gemm.benchmark_token_linear --profile lingbot-vla2
+```
+
 ## Reproduce
 
 Run from the repository root. The operator check uses the WS1 reduction
-tolerances. The benchmark reports median CUDA time and peak allocated memory
-against PyTorch/cuBLAS for 256, 390 and 2,730 tokens. Add `--quack` to include
-the optional backend.
+tolerances. The benchmark reports median wall time against PyTorch/cuBLAS, and
+the peak memory that one step adds, without and with the cuBLAS workspace. Its
+default profile has 256, 390 and 2,730 tokens; `lingbot-vla2` has 1, 51, 286
+and 768 rows for each of 1, 4 and 16 samples, and also times `fixed_tile=True`.
+Add `--quack` to include the optional backend.
 
 ```bash
 python -m pytest -q tests/ops/gemm/test_token_linear.py
