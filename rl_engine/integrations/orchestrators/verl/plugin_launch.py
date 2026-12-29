@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Launch the guarded M2F-1, M2F-2 and M2F-3 candidates through the pinned official verl trainer."""
+"""Launch the guarded M1F and M2F candidates through the pinned official verl trainer."""
 
 import argparse
 import hashlib
@@ -15,8 +15,10 @@ from pathlib import Path
 from .runtime_versions import reviewed_commit
 
 CONFIG = "rl_engine.integrations.orchestrators.verl.verl_config"
-EXECUTABLE_PROFILES = ("M2F-1", "M2F-2", "M2F-3")
-PROFILES = tuple(f"{family}-{i}" for family in ("M2F", "M4") for i in range(1, 6))
+EXECUTABLE_PROFILES = ("M1F-1", "M1F-2", "M2F-1", "M2F-2", "M2F-3")
+PROFILES = ("M1F-1", "M1F-2") + tuple(
+    f"{family}-{i}" for family in ("M2F", "M4") for i in range(1, 6)
+)
 
 
 def load_profile(name):
@@ -70,7 +72,7 @@ def blockers(profile):
         return []
     actor = profile["actor"]
     reasons = [
-        "Only M2F-1, M2F-2 and M2F-3 have a Plugin runtime placement/residency and regression admission path.",  # noqa: E501
+        "Only M1F-1/2 and M2F-1/2/3 have a Plugin runtime placement/residency and regression admission path.",  # noqa: E501
         "This topology needs independent AMD GPU qualification; no fallback is permitted.",
     ]
     if actor["pp"] != 2 or actor["dense_dp"] != actor["ep"] * actor["expert_dp"]:
@@ -122,6 +124,7 @@ def launch_plan(profile, *, checkpoint, train, validation):
         command=shlex.join(args),
         argv=args,
         environment={"RLK_DSV4_PP_SPLIT": ",".join(map(str, actor["layer_split"]))},
+        nodes=hardware["nodes"],
         actor=actor,
         rollout=rollout,
         blockers=blockers(profile),
@@ -154,8 +157,9 @@ def m2f1_arguments(
     commit = reviewed_commit(
         os.environ.get("RL_KERNEL_COMMIT", "") if rl_kernel_commit is None else rl_kernel_commit
     )
-    if len(node_ips) != 2 or len(set(node_ips)) != 2 or not all(node_ips):
-        raise ValueError("supply two ordered Ray node IPs")
+    count = plan["nodes"]
+    if len(node_ips) != count or len(set(node_ips)) != count or not all(node_ips):
+        raise ValueError(f"supply {count} ordered, distinct Ray node IPs")
     if node_ips != sorted(node_ips):
         raise ValueError("node IP order must match official verl's lexicographic placement order")
     if steps < 3 or not math.isfinite(learning_rate) or learning_rate <= 0:
@@ -244,10 +248,10 @@ def _file_sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def runtime_preflight(checkpoint, train, validation, node_ips, ray_address):
+def runtime_preflight(profile, checkpoint, train, validation, node_ips, ray_address):
     from .runtime_versions import runtime_identity
 
-    runtime = runtime_identity()
+    runtime = runtime_identity(profile)
     model = Path(checkpoint)
     config = json.loads((model / "config.json").read_text())
     if config.get("num_hidden_layers") != 43:
@@ -395,7 +399,12 @@ def main():
         print(json.dumps(plan, indent=2))
         return 0
     runtime = runtime_preflight(
-        args.checkpoint, args.train, args.validation, args.node_ips.split(","), args.ray_address
+        load_profile(args.profile),
+        args.checkpoint,
+        args.train,
+        args.validation,
+        args.node_ips.split(","),
+        args.ray_address,
     )
     identity = (
         None
