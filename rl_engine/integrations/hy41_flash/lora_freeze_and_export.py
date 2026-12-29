@@ -28,7 +28,9 @@ import torch
 import torch.nn as nn
 
 CONTRACT = "hy41-i2-lora-freeze-export-v1"
-MANIFEST_SCHEMA_VERSION = "hy41-adapter-manifest-v1"
+MANIFEST_SCHEMA_VERSION = "hy41-peft-export-manifest-v1"
+RFC1408_MANIFEST_SCHEMA_VERSION = "hy41-adapter-manifest-v1"
+RFC1408_CANONICAL_ORIENTATION = "A:[r,in],B:[out,r]"
 EXPERT_PROJECTIONS: tuple[str, ...] = ("gate_proj", "down_proj", "up_proj")
 
 # Mirrors RFC #1408 row 25 (PR #1470) lora_targets.py rejected patterns so training
@@ -68,8 +70,9 @@ _ALLOWED_TARGET_PATTERNS: tuple[str, ...] = (
 )
 
 _EXPERT_TARGET_RE = re.compile(
-    r"^(model\.layers\.\d+\.mlp\.experts)\.(\d+)\.(gate_proj|down_proj|up_proj)$"
+    r"^(model\.layers\.(\d+)\.mlp\.experts)\.(\d+)\.(gate_proj|down_proj|up_proj)$"
 )
+_LAYER_IDX_RE = re.compile(r"^model\.layers\.(\d+)\.")
 _PEFT_LORA_KEY_RE = re.compile(r"^base_model\.model\.(.+)\.lora_([AB])\.weight$")
 
 
@@ -105,6 +108,7 @@ class AdapterManifest:
     tensor_shapes: dict[str, list[int]]
     tensor_digests: dict[str, str]
     global_step: int
+    adapter_dtype: str = "bf16"
     producer: str = "hy41_i2_verl_mlite"
 
     def to_dict(self) -> dict[str, Any]:
@@ -112,11 +116,65 @@ class AdapterManifest:
         payload["targets"] = list(self.targets)
         return payload
 
+    def to_rfc1408_manifest_dict(self, *, shard: str = "tp0") -> dict[str, Any]:
+        """Convert this PEFT export descriptor into RFC #1408 ``entries`` schema (#1504)."""
+        if not shard:
+            raise Hy41TrainingIntegrationError("shard must be a non-empty identifier")
+        entries: list[dict[str, Any]] = []
+        for target in self.targets:
+            lm = _LAYER_IDX_RE.match(target)
+            if lm is None:
+                raise Hy41TrainingIntegrationError(
+                    f"Cannot extract layer index from LoRA target {target!r}"
+                )
+            layer_idx = int(lm.group(1))
+            key_a = f"base_model.model.{target}.lora_A.weight"
+            key_b = f"base_model.model.{target}.lora_B.weight"
+            if key_a not in self.tensor_shapes or key_b not in self.tensor_shapes:
+                raise Hy41TrainingIntegrationError(
+                    f"Missing lora_A/lora_B shapes for target {target!r}"
+                )
+            shape_a = self.tensor_shapes[key_a]
+            shape_b = self.tensor_shapes[key_b]
+            if len(shape_a) != 2 or len(shape_b) != 2 or shape_a[0] != shape_b[1]:
+                raise Hy41TrainingIntegrationError(
+                    f"Invalid LoRA shapes for {target!r}: A={shape_a}, B={shape_b}"
+                )
+            pair_digest = hashlib.sha256(
+                f"{self.tensor_digests.get(key_a, '')}:{self.tensor_digests.get(key_b, '')}".encode(
+                    "utf-8"
+                )
+            ).hexdigest()
+            entries.append(
+                {
+                    "frozen_base_digest": self.base_model_digest,
+                    "target": target,
+                    "layer": layer_idx,
+                    "shard": shard,
+                    "shape": [int(shape_b[0]), int(shape_a[1])],
+                    "dtype": self.adapter_dtype,
+                    "rank": int(self.lora_rank),
+                    "alpha": float(self.lora_alpha),
+                    "orientation": RFC1408_CANONICAL_ORIENTATION,
+                    "unmerged": True,
+                    "checksum": pair_digest,
+                    "version": int(self.adapter_version),
+                }
+            )
+        return {
+            "schema_version": RFC1408_MANIFEST_SCHEMA_VERSION,
+            "frozen_base_digest": self.base_model_digest,
+            "version": int(self.adapter_version),
+            "adapter_digest": self.adapter_digest,
+            "entries": entries,
+        }
+
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> AdapterManifest:
         if payload.get("schema_version") != MANIFEST_SCHEMA_VERSION:
             raise Hy41TrainingIntegrationError(
-                f"Unsupported adapter manifest schema {payload.get('schema_version')!r}"
+                f"Unsupported adapter manifest schema {payload.get('schema_version')!r}; "
+                f"expected {MANIFEST_SCHEMA_VERSION!r}"
             )
         if not bool(payload.get("unmerged", False)):
             raise Hy41TrainingIntegrationError(
@@ -137,6 +195,7 @@ class AdapterManifest:
             },
             tensor_digests={str(k): str(v) for k, v in payload["tensor_digests"].items()},
             global_step=int(payload["global_step"]),
+            adapter_dtype=str(payload.get("adapter_dtype", "bf16")),
             producer=str(payload.get("producer", "hy41_i2_verl_mlite")),
         )
 
@@ -203,7 +262,7 @@ def validate_lora_target_names(
             continue
         m = _EXPERT_TARGET_RE.match(target)
         if m is not None:
-            expert_layers.setdefault(m.group(1), set()).add((int(m.group(2)), m.group(3)))
+            expert_layers.setdefault(m.group(1), set()).add((int(m.group(3)), m.group(4)))
 
     if n_routed_experts is not None and expert_layers:
         expected_pairs = {
@@ -453,6 +512,16 @@ def compute_peft_adapter_digest(adapter_dir: str | Path) -> str:
     return digest.hexdigest()
 
 
+def _dtype_label(dtype: torch.dtype) -> str:
+    if dtype == torch.bfloat16:
+        return "bf16"
+    if dtype == torch.float32:
+        return "fp32"
+    if dtype == torch.float16:
+        return "fp16"
+    return str(dtype).removeprefix("torch.")
+
+
 def export_unmerged_lora_adapter(
     model: nn.Module,
     output_dir: str | Path,
@@ -464,7 +533,8 @@ def export_unmerged_lora_adapter(
     config_fingerprint: str,
     global_step: int,
     n_routed_experts: int | None = None,
-    dtype: torch.dtype | None = None,
+    dtype: torch.dtype | None = torch.bfloat16,
+    model_config: Any = None,
 ) -> AdapterManifest:
     """Export adapter-only PEFT files + ``AdapterManifest`` with verified SHA-256 digests."""
     from safetensors.torch import save_file
@@ -477,6 +547,7 @@ def export_unmerged_lora_adapter(
     tensors_to_save: dict[str, torch.Tensor] = {}
     tensor_shapes: dict[str, list[int]] = {}
     tensor_digests: dict[str, str] = {}
+    exported_dtypes: set[torch.dtype] = set()
 
     for key, val in raw_tensors.items():
         m = _PEFT_LORA_KEY_RE.fullmatch(key)
@@ -484,6 +555,7 @@ def export_unmerged_lora_adapter(
         target_name = m.group(1)
         target_set.add(target_name)
         out_t = val.to(dtype=dtype).contiguous() if dtype is not None else val.contiguous()
+        exported_dtypes.add(out_t.dtype)
         tensors_to_save[key] = out_t
         tensor_shapes[key] = list(out_t.shape)
         tensor_digests[key] = _tensor_sha256(out_t)
@@ -492,8 +564,6 @@ def export_unmerged_lora_adapter(
         sorted(target_set), n_routed_experts=n_routed_experts
     )
 
-    out_root = Path(output_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
     peft_config = {
         "peft_type": "LORA",
         "task_type": "CAUSAL_LM",
@@ -507,6 +577,36 @@ def export_unmerged_lora_adapter(
         "hy41_unmerged": True,
         "hy41_adapter_version": int(adapter_version),
     }
+
+    # Cross-check against PR #1470's rollout adapter validator BEFORE writing files
+    # (resolving #1619's model.config or explicit model_config directly).
+    cfg_obj = model_config
+    if cfg_obj is None:
+        cfg_obj = getattr(model, "config", None)
+    if cfg_obj is None:
+        legacy_cfg = getattr(model, "cfg", None)
+        if legacy_cfg is not None:
+            cfg_obj = getattr(legacy_cfg, "raw_text_config", legacy_cfg)
+    if cfg_obj is not None:
+        try:
+            from rl_engine.integrations.hy41_flash.lora_targets import (
+                FlashLoraLayout,
+                LoraTargetError,
+                check_adapter,
+            )
+        except ImportError:
+            pass
+        else:
+            try:
+                layout = FlashLoraLayout.from_config(cfg_obj)
+                check_adapter(layout, {k: v.shape for k, v in tensors_to_save.items()}, peft_config)
+            except LoraTargetError as exc:
+                raise Hy41TrainingIntegrationError(
+                    f"Rollout adapter layout validation failed: {exc}"
+                ) from exc
+
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
     (out_root / "adapter_config.json").write_text(
         json.dumps(peft_config, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -522,19 +622,7 @@ def export_unmerged_lora_adapter(
         },
     )
 
-    # Cross-check against PR #1470's rollout adapter validator when co-installed.
-    try:
-        from rl_engine.integrations.hy41_flash.lora_targets import FlashLoraLayout, check_adapter
-
-        model_cfg = getattr(model, "cfg", None)
-        if model_cfg is not None:
-            raw_hf = getattr(model_cfg, "raw_text_config", None)
-            if isinstance(raw_hf, Mapping):
-                layout = FlashLoraLayout.from_config(raw_hf)
-                check_adapter(layout, {k: v.shape for k, v in tensors_to_save.items()}, peft_config)
-    except ImportError:
-        pass
-
+    resolved_dtype = next(iter(exported_dtypes)) if len(exported_dtypes) == 1 else torch.bfloat16
     digest = compute_peft_adapter_digest(out_root)
     manifest = AdapterManifest(
         schema_version=MANIFEST_SCHEMA_VERSION,
@@ -549,6 +637,7 @@ def export_unmerged_lora_adapter(
         tensor_shapes=tensor_shapes,
         tensor_digests=tensor_digests,
         global_step=int(global_step),
+        adapter_dtype=_dtype_label(resolved_dtype),
     )
     manifest.save(out_root / "adapter_manifest.json")
     return manifest
@@ -558,6 +647,8 @@ __all__ = [
     "CONTRACT",
     "EXPERT_PROJECTIONS",
     "MANIFEST_SCHEMA_VERSION",
+    "RFC1408_CANONICAL_ORIENTATION",
+    "RFC1408_MANIFEST_SCHEMA_VERSION",
     "AdapterManifest",
     "FreezeAuditReport",
     "Hy41TrainingIntegrationError",

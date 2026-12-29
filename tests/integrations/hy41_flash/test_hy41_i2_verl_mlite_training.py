@@ -24,6 +24,9 @@ from rl_engine.integrations.hy41_flash.grpo_step_runner import (
     slice_nested_response_logprobs,
 )
 from rl_engine.integrations.hy41_flash.lora_freeze_and_export import (
+    MANIFEST_SCHEMA_VERSION,
+    RFC1408_CANONICAL_ORIENTATION,
+    RFC1408_MANIFEST_SCHEMA_VERSION,
     AdapterManifest,
     Hy41TrainingIntegrationError,
     audit_frozen_base_and_engram,
@@ -215,11 +218,32 @@ def test_hy41_i2_freeze_audit_effective_update_and_grpo_math_cpu():
     with pytest.raises(Hy41TrainingIntegrationError, match="mutated"):
         verify_frozen_weights_unchanged(model, frozen_before)
 
-    # GRPO group advantage + clipped surrogate + left-shifted nested slicing checks.
+    # GRPO group advantage + multi-prompt sign preservation + left-shifted nested slicing checks.
     adv = compute_grpo_group_advantages([1.0, 0.0, 1.0, 0.0])
     assert torch.allclose(adv.mean(), torch.tensor(0.0), atol=1e-6)
     with pytest.raises(Hy41TrainingIntegrationError, match="all-zero advantages"):
         compute_grpo_group_advantages([1.0, 1.0, 1.0, 1.0])
+
+    # Multi-prompt regression test: prompt A has rewards [10, 8], prompt B has [2, 0].
+    # Batch-wide normalization would make 8.0 positive (+0.78) and 2.0 negative (-0.78)!
+    # Per-prompt-group normalization MUST preserve intra-prompt signs: [+, -, +, -].
+    mp_adv = compute_grpo_group_advantages(
+        [10.0, 8.0, 2.0, 0.0], group_ids=["prompt_A", "prompt_A", "prompt_B", "prompt_B"]
+    )
+    assert float(mp_adv[0]) > 0.0 and float(mp_adv[1]) < 0.0
+    assert float(mp_adv[2]) > 0.0 and float(mp_adv[3]) < 0.0
+    assert torch.allclose(mp_adv[:2].mean(), torch.tensor(0.0), atol=1e-6)
+    assert torch.allclose(mp_adv[2:].mean(), torch.tensor(0.0), atol=1e-6)
+
+    # Interleaved prompt groups produce the exact same per-prompt advantages.
+    interleaved = compute_grpo_group_advantages(
+        [10.0, 2.0, 8.0, 0.0], group_ids=["prompt_A", "prompt_B", "prompt_A", "prompt_B"]
+    )
+    assert torch.allclose(interleaved, torch.tensor([mp_adv[0], mp_adv[2], mp_adv[1], mp_adv[3]]))
+
+    # Single-trajectory prompt group must fail closed.
+    with pytest.raises(Hy41TrainingIntegrationError, match="requires at least 2 trajectories"):
+        compute_grpo_group_advantages([1.0, 0.0], group_ids=["prompt_A", "prompt_B"])
 
     flat_lp = torch.arange(15, dtype=torch.float32)  # seq0: p=3,r=4 (7); seq1: p=5,r=3 (8)
     sliced = slice_nested_response_logprobs(flat_lp, [3, 5], [4, 3])
@@ -266,11 +290,34 @@ def test_hy41_i2_peft_adapter_export_manifest_and_digest_cpu(tmp_path: Path):
         config_fingerprint="cfg-fp-test",
         global_step=1,
     )
+    assert manifest.schema_version == MANIFEST_SCHEMA_VERSION
+    assert manifest.schema_version != RFC1408_MANIFEST_SCHEMA_VERSION
+    assert manifest.adapter_dtype == "bf16"
     assert manifest.unmerged is True
     assert manifest.adapter_version == 1
     assert manifest.adapter_digest == compute_peft_adapter_digest(out_dir)
     loaded = AdapterManifest.load(out_dir / "adapter_manifest.json")
     assert loaded == manifest
+
+    # Converter emits #1504's RFC #1408 entries schema while preserving adapter_digest for #1470.
+    rfc_dict = manifest.to_rfc1408_manifest_dict(shard="tp0")
+    assert rfc_dict["schema_version"] == RFC1408_MANIFEST_SCHEMA_VERSION
+    assert rfc_dict["frozen_base_digest"] == base_digest
+    assert rfc_dict["adapter_digest"] == manifest.adapter_digest
+    assert rfc_dict["version"] == 1
+    assert len(rfc_dict["entries"]) == 2
+    for entry in rfc_dict["entries"]:
+        assert entry["dtype"] == "bf16"
+        assert entry["orientation"] == RFC1408_CANONICAL_ORIENTATION
+        assert entry["unmerged"] is True
+        assert entry["shard"] == "tp0"
+        assert entry["layer"] == 0
+        assert entry["shape"] == [6, 8]
+        assert len(entry["checksum"]) == 64
+
+    # PEFT export manifest loader rejects #1504's distinct schema_version fail-closed.
+    with pytest.raises(Hy41TrainingIntegrationError, match="Unsupported adapter manifest schema"):
+        AdapterManifest.from_dict(rfc_dict)
 
     peft_cfg = json.loads((out_dir / "adapter_config.json").read_text(encoding="utf-8"))
     assert peft_cfg["modules_to_save"] is None
@@ -279,6 +326,156 @@ def test_hy41_i2_peft_adapter_export_manifest_and_digest_cpu(tmp_path: Path):
         "model.layers.0.self_attn.q_a_proj",
         "model.layers.0.self_attn.linear_gate",
     }
+
+
+@pytest.mark.skipif(not _safetensors_available(), reason="requires safetensors")
+def test_hy41_i2_export_runs_1470_check_adapter_on_model_config_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify export_unmerged_lora_adapter resolves model.config and rejects bad shapes/layers."""
+    import sys
+    import types
+
+    # Build a faithful #1470 lora_targets contract (or use real #1470 if co-installed).
+    calls: list[dict[str, Any]] = []
+    try:
+        from rl_engine.integrations.hy41_flash import lora_targets as real_lt
+
+        orig_check = real_lt.check_adapter
+
+        def _spy_check(layout, shapes, peft_config=None):
+            calls.append({"layout": layout, "shapes": dict(shapes)})
+            return orig_check(layout, shapes, peft_config)
+
+        monkeypatch.setattr(real_lt, "check_adapter", _spy_check)
+    except ImportError:
+        fake_lt = types.ModuleType("rl_engine.integrations.hy41_flash.lora_targets")
+
+        class _LoraTargetError(ValueError):
+            pass
+
+        class _FlashLoraLayout:
+            def __init__(self, hidden: int, q_rank: int, dense: tuple[bool, ...]) -> None:
+                self.hidden = hidden
+                self.q_rank = q_rank
+                self.dense = dense
+
+            @classmethod
+            def from_config(cls, cfg: Any) -> _FlashLoraLayout:
+                get = cfg.get if isinstance(cfg, dict) else lambda k, d=None: getattr(cfg, k, d)
+                kinds = get("mlp_layer_types")
+                return cls(
+                    hidden=int(get("hidden_size")),
+                    q_rank=int(get("q_lora_rank")),
+                    dense=tuple(k == "dense" for k in kinds),
+                )
+
+        def _check_adapter(layout, shapes, peft_config=None):
+            del peft_config
+            calls.append({"layout": layout, "shapes": dict(shapes)})
+            for key, shape in shapes.items():
+                if key.endswith("layers.0.self_attn.q_a_proj.lora_A.weight"):
+                    if tuple(shape)[1] != layout.hidden:
+                        raise _LoraTargetError(f"bad lora_A in_features {shape}")
+                if key.endswith("layers.0.self_attn.q_a_proj.lora_B.weight"):
+                    if tuple(shape)[0] != layout.q_rank:
+                        raise _LoraTargetError(f"bad lora_B out_features {shape}")
+                if ".layers.1.mlp.gate_proj." in key and not layout.dense[1]:
+                    raise _LoraTargetError("dense mlp.gate_proj refused on MoE layer 1")
+                if ".layers.0.mlp.routed_expert_down_proj." in key and layout.dense[0]:
+                    raise _LoraTargetError("MoE routed_expert_down_proj refused on dense layer 0")
+            return []
+
+        fake_lt.LoraTargetError = _LoraTargetError  # type: ignore[attr-defined]
+        fake_lt.FlashLoraLayout = _FlashLoraLayout  # type: ignore[attr-defined]
+        fake_lt.check_adapter = _check_adapter  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "rl_engine.integrations.hy41_flash.lora_targets", fake_lt)
+
+    class _CfgObj:
+        """Mimics #1619 Hy41FlashModel.config attributes (no .cfg / .raw_text_config)."""
+
+        num_hidden_layers = 2
+        layer_types = ("indexed_attention", "sliding_attention")
+        mlp_layer_types = ("dense", "sparse")
+        hidden_size = 8
+        q_lora_rank = 6
+        kv_lora_rank = 4
+        qk_rope_head_dim = 4
+        qk_nope_head_dim = 2
+        swa_qk_nope_head_dim = 2
+        v_head_dim = 3
+        swa_v_head_dim = 3
+        num_attention_heads = 2
+        swa_num_attention_heads = 2
+        intermediate_size = 16
+        moe_intermediate_size = 8
+        n_shared_experts = 1
+        routed_expert_hidden_size = 8
+        n_routed_experts = 4
+
+    class _ConfigurableToyModel(_ToyHy41FrozenModel):
+        def __init__(self, extra_tensors: dict[str, torch.Tensor] | None = None) -> None:
+            super().__init__()
+            self.config = _CfgObj()
+            self._extra = extra_tensors
+
+        def export_unmerged_lora_tensors(self, *, cpu: bool = True) -> dict[str, torch.Tensor]:
+            if self._extra is not None:
+                return self._extra
+            return super().export_unmerged_lora_tensors(cpu=cpu)
+
+    # 1. Valid model.config + valid shapes passes AND genuinely invokes check_adapter().
+    good_model = _ConfigurableToyModel()
+    export_unmerged_lora_adapter(
+        good_model,
+        tmp_path / "good",
+        adapter_version=1,
+        lora_rank=4,
+        lora_alpha=8.0,
+        base_model_digest="a" * 64,
+        config_fingerprint="fp",
+        global_step=1,
+    )
+    assert len(calls) == 1
+
+    # 2. Bad shape (wrong out_features for q_a_proj: 12 != q_lora_rank=6) is rejected!
+    bad_shape_model = _ConfigurableToyModel(
+        {
+            "base_model.model.model.layers.0.self_attn.q_a_proj.lora_A.weight": torch.randn(4, 8),
+            "base_model.model.model.layers.0.self_attn.q_a_proj.lora_B.weight": torch.randn(12, 4),
+        }
+    )
+    with pytest.raises(Hy41TrainingIntegrationError, match="Rollout adapter layout validation"):
+        export_unmerged_lora_adapter(
+            bad_shape_model,
+            tmp_path / "bad_shape",
+            adapter_version=1,
+            lora_rank=4,
+            lora_alpha=8.0,
+            base_model_digest="a" * 64,
+            config_fingerprint="fp",
+            global_step=1,
+        )
+    assert not (tmp_path / "bad_shape" / "adapter_model.safetensors").exists()
+
+    # 3. Wrong layer kind (dense mlp.gate_proj on MoE layer 1) is rejected!
+    bad_layer_model = _ConfigurableToyModel(
+        {
+            "base_model.model.model.layers.1.mlp.gate_proj.lora_A.weight": torch.randn(4, 8),
+            "base_model.model.model.layers.1.mlp.gate_proj.lora_B.weight": torch.randn(16, 4),
+        }
+    )
+    with pytest.raises(Hy41TrainingIntegrationError, match="Rollout adapter layout validation"):
+        export_unmerged_lora_adapter(
+            bad_layer_model,
+            tmp_path / "bad_layer",
+            adapter_version=1,
+            lora_rank=4,
+            lora_alpha=8.0,
+            base_model_digest="a" * 64,
+            config_fingerprint="fp",
+            global_step=1,
+        )
 
 
 def _write_reduced_f4_f12_checkpoint(root: Path, *, layout: str = "F4") -> dict[str, Any]:
@@ -452,12 +649,28 @@ def test_hy41_i2_real_verl_mlite_grpo_step_and_negative_controls_gpu(tmp_path: P
         engine = build_verl_mlite_actor_engine(actor_cfg, initialize=True)
         assert_dsv4_verl_engine_isolated()
 
+        # Multi-prompt GRPO batch (2 prompts x 2 responses = 4 trajectories) split across
+        # micro_batch_size=2 (2 real microbatches) to test BOTH per-prompt group normalization
+        # and multi-microbatch log-prob / metric aggregation on GPU!
+        p0 = [5, 12, 27, 44, 61]
+        p1 = [9, 18, 33, 52]
         batch = build_verl_grpo_batch(
-            prompt_ids_list=[[5, 12, 27, 44, 61], [9, 18, 33, 52]],
-            response_ids_list=[[71, 84, 95, 102, 118, 129], [63, 77, 88, 99, 111]],
-            rewards=[1.0, 0.0],
+            prompt_ids_list=[p0, p0, p1, p1],
+            response_ids_list=[
+                [71, 84, 95, 102, 118, 129],
+                [72, 85, 96, 103, 119],
+                [63, 77, 88, 99, 111],
+                [64, 78, 89, 100],
+            ],
+            rewards=[10.0, 8.0, 2.0, 0.0],
+            micro_batch_size=2,
             temperature=1.0,
         )
+        # Verify per-prompt-group advantage signs [+, -, +, -] (not batch-wide [+, +, -, -]).
+        assert float(batch["advantages"][0, 0]) > 0.0
+        assert float(batch["advantages"][1, 0]) < 0.0
+        assert float(batch["advantages"][2, 0]) > 0.0
+        assert float(batch["advantages"][3, 0]) < 0.0
 
         # Negative control: bypassed old-policy recompute must fail closed.
         with pytest.raises(Hy41TrainingIntegrationError, match="Bypassed old-policy"):
@@ -465,11 +678,11 @@ def test_hy41_i2_real_verl_mlite_grpo_step_and_negative_controls_gpu(tmp_path: P
 
         # Negative control: pre-injected old_log_probs must fail closed.
         injected = batch.clone(recurse=False)
-        injected["old_log_probs"] = torch.zeros(2, 6, dtype=torch.float32)
+        injected["old_log_probs"] = torch.zeros(4, 6, dtype=torch.float32)
         with pytest.raises(Hy41TrainingIntegrationError, match="Pre-injected"):
             run_hy41_grpo_step(engine, injected)
 
-        # Positive control: real 2-pass GRPO step + frozen verification + adapter-only export.
+        # Positive control: real 2-pass multi-microbatch GRPO step + frozen check + PEFT export.
         adapter_dir = tmp_path / f"adapter_v1_{layout.lower()}"
         res = run_hy41_grpo_step(
             engine,
@@ -483,7 +696,11 @@ def test_hy41_i2_real_verl_mlite_grpo_step_and_negative_controls_gpu(tmp_path: P
             loss_cfg=GrpoLossConfig(clip_ratio=0.2),
             expected_lora_targets=lora_targets,
         )
+        assert res.old_log_probs.shape == (4, 6)
+        assert res.actor_log_probs.shape == (4, 6)
         assert res.adapter_manifest is not None
+        assert res.adapter_manifest.schema_version == MANIFEST_SCHEMA_VERSION
+        assert res.adapter_manifest.adapter_dtype == "bf16"
         assert res.adapter_manifest.unmerged is True
         assert res.adapter_manifest.adapter_digest == compute_peft_adapter_digest(adapter_dir)
         assert res.lora_max_abs_delta > 0.0

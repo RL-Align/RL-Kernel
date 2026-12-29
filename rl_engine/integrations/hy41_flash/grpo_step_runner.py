@@ -78,20 +78,44 @@ class GrpoStepResult:
 def compute_grpo_group_advantages(
     rewards: Sequence[float] | torch.Tensor,
     *,
+    group_ids: Sequence[Any] | None = None,
     eps: float = 1e-6,
     allow_zero_advantage: bool = False,
 ) -> torch.Tensor:
-    """Compute group-normalized GRPO advantages ``(r - mean) / (std + eps)`` in FP32."""
+    """Compute per-prompt-group normalized GRPO advantages ``(r - mean_g) / (std_g + eps)``."""
     r = torch.as_tensor(rewards, dtype=torch.float32).reshape(-1)
-    if r.numel() < 2:
+    n = int(r.numel())
+    if n < 2:
         raise Hy41TrainingIntegrationError(
-            f"GRPO group advantage normalization requires at least 2 trajectories, got {r.numel()}."
+            f"GRPO group advantage normalization requires at least 2 trajectories, got {n}."
         )
     if not bool(torch.isfinite(r).all().item()):
         raise Hy41TrainingIntegrationError("GRPO rewards must be finite.")
-    mean = r.mean()
-    std = r.std(unbiased=False)
-    adv = (r - mean) / (std + float(eps))
+
+    if group_ids is None:
+        groups: dict[Any, list[int]] = {0: list(range(n))}
+    else:
+        gid_list = list(group_ids)
+        if len(gid_list) != n:
+            raise Hy41TrainingIntegrationError(
+                f"group_ids length {len(gid_list)} != rewards length {n}."
+            )
+        groups = {}
+        for idx, gid in enumerate(gid_list):
+            groups.setdefault(gid, []).append(idx)
+
+    adv = torch.empty_like(r)
+    for gid, idxs in groups.items():
+        if len(idxs) < 2:
+            raise Hy41TrainingIntegrationError(
+                f"GRPO prompt group {gid!r} requires at least 2 trajectories, got {len(idxs)}."
+            )
+        idx_t = torch.tensor(idxs, dtype=torch.int64, device=r.device)
+        vals = r.index_select(0, idx_t)
+        mean_g = vals.mean()
+        std_g = vals.std(unbiased=False)
+        adv.index_copy_(0, idx_t, (vals - mean_g) / (std_g + float(eps)))
+
     if not allow_zero_advantage and float(adv.abs().max().item()) <= 1e-12:
         raise Hy41TrainingIntegrationError(
             "Degenerate GRPO rewards produced all-zero advantages; refusing no-op update."
@@ -196,6 +220,8 @@ def build_verl_grpo_batch(
     response_ids_list: Sequence[Sequence[int]],
     rewards: Sequence[float] | torch.Tensor,
     *,
+    prompt_group_ids: Sequence[Any] | None = None,
+    micro_batch_size: int | None = None,
     temperature: float = 1.0,
     response_masks: Sequence[Sequence[float]] | None = None,
     allow_zero_advantage: bool = False,
@@ -211,7 +237,21 @@ def build_verl_grpo_batch(
         raise Hy41TrainingIntegrationError(
             "prompt_ids_list and response_ids_list must have equal non-zero batch size."
         )
-    adv_per_seq = compute_grpo_group_advantages(rewards, allow_zero_advantage=allow_zero_advantage)
+    mb_size = bsz if micro_batch_size is None else int(micro_batch_size)
+    if mb_size < 1 or mb_size > bsz or bsz % mb_size != 0:
+        raise Hy41TrainingIntegrationError(
+            f"micro_batch_size={mb_size} must evenly divide batch size {bsz}."
+        )
+    resolved_group_ids = (
+        list(prompt_group_ids)
+        if prompt_group_ids is not None
+        else [tuple(int(t) for t in p) for p in prompt_ids_list]
+    )
+    adv_per_seq = compute_grpo_group_advantages(
+        rewards,
+        group_ids=resolved_group_ids,
+        allow_zero_advantage=allow_zero_advantage,
+    )
     if adv_per_seq.numel() != bsz:
         raise Hy41TrainingIntegrationError(
             f"rewards length {adv_per_seq.numel()} != batch size {bsz}."
@@ -270,8 +310,8 @@ def build_verl_grpo_batch(
         pad_mode=DatasetPadMode.NO_PADDING,
         max_response_len=max_resp_len,
         global_batch_size=bsz,
-        micro_batch_size=bsz,
-        micro_batch_size_per_gpu=bsz,
+        micro_batch_size=mb_size,
+        micro_batch_size_per_gpu=mb_size,
         use_dynamic_bsz=False,
         max_token_len_per_gpu=sum(int(row.numel()) for row in full_rows),
         calculate_entropy=True,
@@ -355,7 +395,7 @@ def run_hy41_grpo_step(
     # Phase 2: Grad-enabled actor forward + clipped GRPO loss backward + optimizer step.
     grad_actor_capture_id = f"grad_actor:{step}:{uuid.uuid4().hex[:12]}"
     captured_actor_lp: list[torch.Tensor] = []
-    captured_metrics: list[dict[str, float]] = []
+    captured_metrics: list[tuple[float, dict[str, float]]] = []
 
     def _grpo_loss_fn(model_output: dict[str, torch.Tensor], data: Any, dp_group: Any = None):
         del dp_group
@@ -375,8 +415,9 @@ def run_hy41_grpo_step(
             entropy=padded_ent,
             entropy_coeff=cfg.entropy_coeff,
         )
+        tok_weight = float(data["padded_response_mask"].detach().float().sum().item())
         captured_actor_lp.append(actor_lp.detach().float().clone())
-        captured_metrics.append(metrics)
+        captured_metrics.append((tok_weight, metrics))
         return loss, metrics
 
     with engine.train_mode():
@@ -385,14 +426,43 @@ def run_hy41_grpo_step(
                 "engine.train_mode() disabled gradients during actor update."
             )
         engine.optimizer_zero_grad()
-        engine.forward_backward_batch(train_batch, loss_function=_grpo_loss_fn, forward_only=False)
+        train_out = engine.forward_backward_batch(
+            train_batch, loss_function=_grpo_loss_fn, forward_only=False
+        )
         grad_norm = float(engine.optimizer_step())
         engine.lr_scheduler_step()
 
     if not captured_actor_lp:
         raise Hy41TrainingIntegrationError("GRPO loss function did not execute during actor step.")
-    actor_log_probs = captured_actor_lp[0]
-    metrics_last = captured_metrics[-1]
+
+    # Use engine's postprocessed full-batch log-probs (already reordered across microbatches);
+    # fall back to concatenating captured microbatches with strict shape validation.
+    if (
+        isinstance(train_out, Mapping)
+        and isinstance(train_out.get("model_output"), Mapping)
+        and train_out["model_output"].get("log_probs") is not None
+    ):
+        actor_log_probs = _extract_model_output_logprobs(train_out, train_batch).detach().clone()
+    else:
+        target_w = int(old_log_probs.shape[1])
+        padded_chunks = [
+            F.pad(lp, (0, target_w - lp.shape[1])) if lp.shape[1] < target_w else lp
+            for lp in captured_actor_lp
+        ]
+        actor_log_probs = torch.cat(padded_chunks, dim=0)
+
+    if tuple(actor_log_probs.shape) != tuple(old_log_probs.shape):
+        raise Hy41TrainingIntegrationError(
+            f"Multi-microbatch actor_log_probs shape {tuple(actor_log_probs.shape)} != "
+            f"old_log_probs shape {tuple(old_log_probs.shape)}."
+        )
+
+    total_tok_weight = sum(w for w, _ in captured_metrics)
+    if total_tok_weight <= 0.0:
+        raise Hy41TrainingIntegrationError("Zero total active response tokens across microbatches.")
+    agg_pg_loss = sum(w * m["actor/pg_loss"] for w, m in captured_metrics) / total_tok_weight
+    agg_clipfrac = sum(w * m["actor/pg_clipfrac"] for w, m in captured_metrics) / total_tok_weight
+    agg_ppo_kl = sum(w * m["actor/ppo_kl"] for w, m in captured_metrics) / total_tok_weight
 
     # Phase 3: Post-step invariant verification (frozen base/Engram + effective LoRA update).
     verify_frozen_weights_unchanged(model, frozen_before)
@@ -421,10 +491,10 @@ def run_hy41_grpo_step(
 
     return GrpoStepResult(
         step=int(step),
-        loss=float(metrics_last["actor/pg_loss"]),
+        loss=float(agg_pg_loss),
         grad_norm=grad_norm,
-        pg_clipfrac=float(metrics_last["actor/pg_clipfrac"]),
-        ppo_kl=float(metrics_last["actor/ppo_kl"]),
+        pg_clipfrac=float(agg_clipfrac),
+        ppo_kl=float(agg_ppo_kl),
         old_log_probs=old_log_probs.cpu(),
         actor_log_probs=actor_log_probs.cpu(),
         response_mask=mask_f.cpu(),
