@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+import math
+
 import pytest
 import torch
 
@@ -112,6 +114,71 @@ def test_sde_near_unit_sigma_uses_the_scheduler_guard(latents):
     expected = torch.sqrt(current / (1 - guarded)) * noise_level
     _assert_fp32_bits(result.std_dev_t, expected)
     _assert_fp32_bits(result.noise_scale, expected * torch.sqrt(current - following))
+
+
+@pytest.mark.parametrize("noise_level", [-0.1, 1.000001, 3.0, float("inf"), float("nan")])
+def test_cps_rejects_noise_outside_unit_interval(latents, noise_level):
+    with pytest.raises(ValueError, match=r"CPS noise_level must be finite and in \[0, 1\]"):
+        score_tensor_step(
+            *latents,
+            sigma=torch.tensor(0.75, dtype=torch.float32),
+            sigma_next=torch.tensor(0.5, dtype=torch.float32),
+            noise_level=noise_level,
+            sde_type="cps",
+        )
+
+
+@pytest.mark.parametrize(
+    ("noise_level", "zero_scale"), [(0.0, True), (1e-50, True), (1e-8, False), (1.0, False)]
+)
+@pytest.mark.parametrize("adjacent_sigmas", [False, True])
+def test_cps_noise_boundaries_with_positive_step(latents, noise_level, zero_scale, adjacent_sigmas):
+    sigma_next = torch.tensor(0.5, dtype=torch.float32)
+    sigma = torch.tensor(0.75, dtype=torch.float32)
+    if adjacent_sigmas:
+        sigma = torch.nextafter(sigma_next, sigma)
+    sample, velocity, observed = latents
+    result = score_tensor_step(
+        *latents,
+        sigma=sigma,
+        sigma_next=sigma_next,
+        noise_level=noise_level,
+        sde_type="cps",
+    )
+
+    theta = noise_level * math.pi / 2
+    current, following = sigma.item(), sigma_next.item()
+    reference_scale = torch.full_like(result.noise_scale, following * math.sin(theta))
+    _assert_fp32_bits(result.noise_scale, result.std_dev_t)
+    torch.testing.assert_close(result.noise_scale, reference_scale, rtol=1e-6, atol=0)
+    assert bool((result.noise_scale == 0).all()) == zero_scale
+    if not zero_scale:
+        assert (result.noise_scale > 0).all()
+    reference_mean = (sample.double() - current * velocity.double()) * (1 - following)
+    reference_mean += (sample.double() + (1 - current) * velocity.double()) * (
+        following * math.cos(theta)
+    )
+    reference_score = -(observed.double() - reference_mean).square().flatten(1).mean(1)
+    torch.testing.assert_close(result.mean.double(), reference_mean, rtol=0, atol=1e-6)
+    torch.testing.assert_close(result.log_prob.double(), reference_score, rtol=0, atol=1e-6)
+
+
+def test_cps_rejects_zero_step(latents):
+    sigma = torch.tensor(0.5, dtype=torch.float32)
+    with pytest.raises(ValueError, match="finite and descending"):
+        score_tensor_step(*latents, sigma=sigma, sigma_next=sigma, noise_level=0, sde_type="cps")
+
+
+def test_sde_still_accepts_noise_above_one(latents):
+    result = score_tensor_step(
+        *latents,
+        sigma=torch.tensor(0.75, dtype=torch.float32),
+        sigma_next=torch.tensor(0.5, dtype=torch.float32),
+        noise_level=3.0,
+        sde_type="sde",
+    )
+    assert (result.noise_scale > 0).all()
+    assert torch.isfinite(result.log_prob).all()
 
 
 @pytest.mark.parametrize("method", ["sde", "cps"])
