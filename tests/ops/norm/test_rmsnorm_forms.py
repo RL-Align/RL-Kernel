@@ -135,7 +135,7 @@ def test_strided_gradient(roundings, width, eps):
 
 
 def test_row_counts(roundings, width, eps):
-    """A row has the same bits as a vector, in any batch and with a head axis. No rows are valid."""
+    """A row has the same bits as a vector, in any batch and with a head axis."""
     hidden, weight = make_inputs(4096, width)
     grad = hidden.flip(0)
     grad[2048:] = 0  # padding
