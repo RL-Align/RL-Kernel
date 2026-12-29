@@ -97,8 +97,12 @@ length comes from that batch's CPU metadata and excludes newly sampled tokens
 until they enter a forward. It can include an existing prefix after a cache hit.
 
 SGLang reserves [request pool row 0](https://github.com/sgl-project/sglang/blob/v0.5.22/python/sglang/srt/mem_cache/memory_pool.py#L397-L407)
-for padding and assigns live requests indices starting at 1. The adapter treats
-`req_pool_indices_cpu[i] <= 0` as padding and reports no request ID or length.
+for padding so that dummy reads and writes do not affect live requests.
+Real requests receive indices starting at 1.
+
+For `req_pool_indices_cpu[i] <= 0`, the adapter emits a `padding` record with
+both `request_id` and `processed_length` set to `None`. This preserves batch row
+alignment without attributing progress to a real request.
 
 | Status | Length |
 | --- | --- |
