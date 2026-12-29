@@ -9,7 +9,7 @@ import hashlib
 import json
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
@@ -56,6 +56,7 @@ from rl_engine.validation.cross_config.schema import (
     IsolationScope,
     MaterializationStatus,
     MaterializedCase,
+    RuntimeProvenance,
     ScoreArtifact,
     ScoreSide,
     SerializableModel,
@@ -797,10 +798,10 @@ def run_ablation_case(
     }
 
     rollout_artifact = _score_artifact(
-        case.case_id, attempt.attempt_id, ScoreSide.ROLLOUT, batch, rollout_score
+        case.case_id, attempt.attempt_id, ScoreSide.ROLLOUT, batch, rollout_score, case.selection
     )
     training_artifact = _score_artifact(
-        case.case_id, attempt.attempt_id, ScoreSide.TRAINING, batch, training_score
+        case.case_id, attempt.attempt_id, ScoreSide.TRAINING, batch, training_score, case.selection
     )
     alignment = compare_score_artifacts(rollout_artifact, training_artifact)
 
@@ -987,6 +988,7 @@ def _score_artifact(
     side: ScoreSide,
     batch: CanonicalScoringBatch,
     score: SideScore,
+    selection: GroupSelection,
 ) -> ScoreArtifact:
     if score.scorer.side is not side:
         raise AblationRunnerError(
@@ -1001,8 +1003,26 @@ def _score_artifact(
         scorer=score.scorer,
         selected_logprobs=score.selected_logprobs,
         active_mask=score.active_mask,
-        provenance=score.provenance,
+        provenance=_comparison_provenance(score.provenance, selection),
     )
+
+
+def _comparison_provenance(
+    provenance: RuntimeProvenance, selection: GroupSelection
+) -> RuntimeProvenance:
+    """Record the logp backends in the mapping form the comparison requires.
+
+    Scorers report ``actual["logp"]`` as a backend name, and a backend that was not
+    observed stays ``None`` so that the artifact never claims an unseen route.
+    """
+
+    requested = dict(provenance.requested)
+    if not isinstance(requested.get("logp"), Mapping):
+        requested["logp"] = {"backend": selection.unit_case("logp")}
+    actual = dict(provenance.actual)
+    if not isinstance(actual.get("logp"), Mapping):
+        actual["logp"] = {"backend": actual.get("logp")}
+    return replace(provenance, requested=requested, actual=actual)
 
 
 def _score_metadata(artifact: ScoreArtifact) -> dict[str, Any]:

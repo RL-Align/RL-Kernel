@@ -12,6 +12,7 @@ import pathlib
 import re
 import sys
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
@@ -33,7 +34,7 @@ from rl_engine.integrations.common.linear_logp import (
     clear_rollout_linear_logp_context,
     publish_rollout_linear_logp_context,
 )
-from rl_engine.integrations.common.operators import _strict_attention_projection_op
+from rl_engine.integrations.common.operators import _npu_available, _strict_attention_projection_op
 from rl_engine.integrations.common.patching import (
     current_patch_transaction,
     patch_transaction,
@@ -713,7 +714,10 @@ def configure_vllm_environment(plan: IntegrationPlan, *, readback_dir: str | Non
                 "RL_KERNEL_VLLM_PADDED_VOCAB_SIZE"
             )
     attention_backend = "ROCM_AITER_FA" if torch.version.hip is not None else "FLASH_ATTN"
-    if plan.uses_rl_kernel(G3, module="attention", target="rollout"):
+    if _npu_available():
+        # vLLM-Ascend selects its own attention backend.
+        pass
+    elif plan.uses_rl_kernel(G3, module="attention", target="rollout"):
         os.environ["VLLM_ATTENTION_BACKEND"] = attention_backend
     elif (
         plan.uses_group_routing
@@ -730,6 +734,41 @@ def configure_vllm_environment(plan: IntegrationPlan, *, readback_dir: str | Non
     configure_integration_environment(plan, readback_dir=readback_dir)
 
 
+def _resolve_lm_head_classes() -> tuple[type[Any], ...]:
+    """Return every LM-head class whose ``__init__`` the engine actually runs.
+
+    vLLM-Ascend registers ``AscendParallelLMHead`` in place of upstream
+    ``ParallelLMHead``, and its ``__init__`` calls
+    ``AscendVocabParallelEmbedding.__init__`` directly instead of
+    ``super().__init__``. Patching only the upstream base would leave the
+    Megatron padded-vocab contract silently unapplied while strict LogP still
+    assumed it, so the Ascend entry point must be patched as its own class.
+    ``AscendParallelLMHead310`` chains through ``super().__init__`` and is
+    therefore already covered by the base Ascend class.
+    """
+
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    classes: list[type[Any]] = [ParallelLMHead]
+    if not _npu_available():
+        return tuple(classes)
+    try:
+        from vllm_ascend.ops.vocab_parallel_embedding import AscendParallelLMHead
+    except ImportError as exc:
+        raise RuntimeError(
+            "strict rollout linear_logp on NPU requires vllm_ascend's "
+            "AscendParallelLMHead; without it the Megatron padded-vocab "
+            "contract cannot be applied to the LM-head the engine builds"
+        ) from exc
+    # An intermediate base can supply the Ascend constructor or loader.
+    if any(
+        getattr(AscendParallelLMHead, name, None) is not getattr(ParallelLMHead, name, None)
+        for name in ("__init__", "weight_loader", "tie_weights")
+    ):
+        classes.append(AscendParallelLMHead)
+    return tuple(classes)
+
+
 def _patch_qwen_lm_head_padding() -> None:
     """Make vLLM's TP LM-head partition identical to Megatron's padded layout."""
 
@@ -738,7 +777,10 @@ def _patch_qwen_lm_head_padding() -> None:
         VocabParallelEmbedding,
     )
 
-    if hasattr(ParallelLMHead, _PATCH_MARKER):
+    # A subclass inherits the base marker, so membership must be checked on the
+    # class' own namespace or the OOT Ascend head would look already patched.
+    pending = [cls for cls in _resolve_lm_head_classes() if _PATCH_MARKER not in vars(cls)]
+    if not pending:
         return
     real_vocab = int(os.environ["RL_KERNEL_VLLM_REAL_VOCAB_SIZE"])
     padded_vocab = int(os.environ["RL_KERNEL_VLLM_PADDED_VOCAB_SIZE"])
@@ -746,11 +788,24 @@ def _patch_qwen_lm_head_padding() -> None:
         raise RuntimeError(
             f"invalid strict rollout vocab contract: real={real_vocab}, padded={padded_vocab}"
         )
-    original = ParallelLMHead.__init__
     original_weight_loader = VocabParallelEmbedding.weight_loader
-    original_tie_weights = getattr(ParallelLMHead, "tie_weights", None)
+    # Resolve overrides before replacing any inherited methods.
+    loaders = [(VocabParallelEmbedding, original_weight_loader)]
+    loaders.extend(
+        (cls, cls.weight_loader)
+        for cls in pending
+        if cls.weight_loader is not original_weight_loader
+    )
+    ties = [(cls, getattr(cls, "tie_weights", None)) for cls in pending]
+    constructors = [
+        (cls, cls.__init__)
+        for cls in pending
+        if cls is ParallelLMHead or cls.__init__ is not ParallelLMHead.__init__
+    ]
 
-    def strict_weight_loader(instance: Any, param: Any, loaded_weight: torch.Tensor) -> None:
+    def strict_weight_loader(
+        instance: Any, param: Any, loaded_weight: torch.Tensor, *, fallback: Any
+    ) -> None:
         # vLLM loaders write through ``param.data``, which does not reliably
         # advance the Parameter version counter.  Explicitly invalidate before
         # any write so a failed or incomplete hot update cannot reuse old
@@ -778,52 +833,71 @@ def _patch_qwen_lm_head_padding() -> None:
                 param[shard_size:].data.fill_(0)
             _mark_lm_head_weight_cache_refreshable(param)
             return
-        original_weight_loader(instance, param, loaded_weight)
+        fallback(instance, param, loaded_weight)
         _mark_lm_head_weight_cache_refreshable(param)
 
-    def wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
-        if real_vocab < padded_vocab:
-            if args:
-                args = (padded_vocab, *args[1:])
-            else:
-                kwargs["num_embeddings"] = padded_vocab
-            # Keep Megatron's padded rows in one contiguous vLLM vocab segment.
-            kwargs["org_num_embeddings"] = padded_vocab
-        kwargs["padding_size"] = padded_vocab
-        original(instance, *args, **kwargs)
-        instance._rl_kernel_real_vocab_size = real_vocab
-        setattr(instance, _STRICT_PROJECTION_MARKER, "lm_head")
-        if (
-            int(getattr(instance, "org_vocab_size", -1)) != padded_vocab
-            or int(getattr(instance, "num_embeddings_padded", -1)) != padded_vocab
-        ):
-            raise RuntimeError(
-                "strict rollout LM-head padding did not produce the Megatron "
-                f"padded vocab layout {padded_vocab}"
-            )
+    def make_wrapped(original: Any) -> Any:
+        def wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
+            # ``org_num_embeddings`` and ``padding_size`` are arguments 5 and 6
+            # of every LM-head signature here. Rewriting them by keyword while
+            # the caller passed them positionally would raise an opaque
+            # duplicate-argument TypeError, so reject that shape explicitly.
+            if len(args) > 4:
+                raise RuntimeError(
+                    "strict rollout LM-head padding cannot rewrite a positional "
+                    "vocab contract; expected org_num_embeddings / padding_size "
+                    "to be passed by keyword"
+                )
+            if real_vocab < padded_vocab:
+                if args:
+                    args = (padded_vocab, *args[1:])
+                else:
+                    kwargs["num_embeddings"] = padded_vocab
+                # Keep Megatron's padded rows in one contiguous vLLM vocab segment.
+                kwargs["org_num_embeddings"] = padded_vocab
+            # vLLM rounds to a multiple, rather than adding this many rows. The
+            # already padded canonical size must remain unchanged for every TP.
+            kwargs["padding_size"] = padded_vocab
+            original(instance, *args, **kwargs)
+            instance._rl_kernel_real_vocab_size = real_vocab
+            setattr(instance, _STRICT_PROJECTION_MARKER, "lm_head")
+            if (
+                int(getattr(instance, "org_vocab_size", -1)) != padded_vocab
+                or int(getattr(instance, "num_embeddings_padded", -1)) != padded_vocab
+            ):
+                raise RuntimeError(
+                    "strict rollout LM-head padding did not produce the Megatron "
+                    f"padded vocab layout {padded_vocab}"
+                )
 
-    set_patch_attribute(ParallelLMHead, _PATCH_MARKER, original)
-    if callable(original_tie_weights) and not hasattr(
-        ParallelLMHead, _STRICT_LM_HEAD_TIE_PATCH_MARKER
-    ):
+        return wrapped
 
-        def strict_tie_weights(instance: Any, embed_tokens: Any) -> Any:
-            result = original_tie_weights(instance, embed_tokens)
+    for cls, tie in ties:
+        if not callable(tie) or _STRICT_LM_HEAD_TIE_PATCH_MARKER in vars(cls):
+            continue
+
+        def strict_tie_weights(instance: Any, embed_tokens: Any, *, _tie: Any = tie) -> Any:
+            result = _tie(instance, embed_tokens)
             setattr(instance, _STRICT_LM_HEAD_TIED, True)
             return result
 
-        set_patch_attribute(
-            ParallelLMHead,
-            _STRICT_LM_HEAD_TIE_PATCH_MARKER,
-            original_tie_weights,
-        )
-        set_patch_attribute(ParallelLMHead, "tie_weights", strict_tie_weights)
-    if not hasattr(VocabParallelEmbedding, "__rl_kernel_original_weight_loader__"):
-        set_patch_attribute(
-            VocabParallelEmbedding, "__rl_kernel_original_weight_loader__", original_weight_loader
-        )
-        set_patch_attribute(VocabParallelEmbedding, "weight_loader", strict_weight_loader)
-    set_patch_attribute(ParallelLMHead, "__init__", wrapped)
+        set_patch_attribute(cls, _STRICT_LM_HEAD_TIE_PATCH_MARKER, tie)
+        set_patch_attribute(cls, "tie_weights", strict_tie_weights)
+
+    for cls, loader in loaders:
+        if "__rl_kernel_original_weight_loader__" in vars(cls):
+            continue
+
+        def load(
+            instance: Any, param: Any, loaded_weight: torch.Tensor, *, _loader: Any = loader
+        ) -> None:
+            strict_weight_loader(instance, param, loaded_weight, fallback=_loader)
+
+        set_patch_attribute(cls, "__rl_kernel_original_weight_loader__", loader)
+        set_patch_attribute(cls, "weight_loader", load)
+    for head_cls, head_original in constructors:
+        set_patch_attribute(head_cls, _PATCH_MARKER, head_original)
+        set_patch_attribute(head_cls, "__init__", make_wrapped(head_original))
 
 
 def _patch_qwen_compute_logits(integration: VllmIntegration) -> None:
@@ -857,6 +931,27 @@ def _patch_qwen_compute_logits(integration: VllmIntegration) -> None:
             ):
                 setattr(lm_head, _STRICT_LM_HEAD_TIED, True)
                 raise RuntimeError("strict ROCm LM-head cache does not support tied embeddings")
+            is_npu = isinstance(hidden_states, torch.Tensor) and hidden_states.device.type == "npu"
+            if is_npu:
+                clear_rollout_linear_logp_context()
+                # Reject aliases before marking a shared embedding as an LM-head.
+                embed_tokens = getattr(model, "embed_tokens", None)
+                head_weight = getattr(lm_head, "weight", None)
+                if (
+                    getattr(lm_head, _STRICT_LM_HEAD_TIED, False)
+                    or lm_head is embed_tokens
+                    or (
+                        head_weight is not None
+                        and head_weight is getattr(embed_tokens, "weight", None)
+                    )
+                ):
+                    raise RuntimeError("strict Ascend LogP does not support tied embeddings")
+                if getattr(lm_head, "_rl_kernel_real_vocab_size", None) is None:
+                    raise RuntimeError("strict Ascend LogP requires an untied, padded LM-head")
+                if get_tp_group().world_size != 1 or getattr(lm_head, "tp_size", 1) != 1:
+                    raise RuntimeError("strict Ascend LM-head requires TP=1")
+                # Detect quantized methods and head_dtype overrides bypassing apply.
+                lm_head._rl_kernel_det_projection = False
             setattr(lm_head, _STRICT_PROJECTION_MARKER, "lm_head")
             if not get_pp_group().is_last_rank:
                 return _original(instance, hidden_states)
@@ -886,6 +981,8 @@ def _patch_qwen_compute_logits(integration: VllmIntegration) -> None:
                     f"the expected padded vocabulary {expected_padded}"
                 )
             logits = _original(instance, hidden_states)
+            if is_npu and not lm_head._rl_kernel_det_projection:
+                raise RuntimeError("strict Ascend LM-head bypassed deterministic GEMM")
             tp = get_tp_group()
             publish_rollout_linear_logp_context(
                 hidden_states,
@@ -974,7 +1071,14 @@ def _patch_strict_lm_head_linear(
                 _validated_lm_head_weight_cache(layer, prepare_weight),
             )
         else:
+            if x.device.type == "npu":
+                if bias is not None or getattr(layer, "bias", None) is not None:
+                    raise RuntimeError("strict Ascend LM-head does not support bias")
+                if x.dtype != torch.bfloat16 or layer.weight.dtype != x.dtype:
+                    raise TypeError("strict Ascend LM-head requires BF16 inputs and weights")
             output_2d = det_gemm.linear(x_2d, layer.weight)
+            if x.device.type == "npu":
+                layer._rl_kernel_det_projection = True
         output = output_2d.reshape(*x.shape[:-1], layer.weight.size(0))
         return output if bias is None else output + bias
 
@@ -1503,14 +1607,18 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
         raise RuntimeError("vLLM Qwen2MLP is already RL-Kernel patched")
     original = Qwen2MLP.forward
     selected = operator if operator is not None else original
-    _patch_graph_replay(integration, None if grouped else selected)
+    is_npu = _npu_available()
+    if not is_npu:
+        _patch_graph_replay(integration, None if grouped else selected)
 
     if operator is not None:
         if hasattr(Qwen2MLP, _STRICT_FFN_INIT_MARKER):
             raise RuntimeError("vLLM Qwen2MLP init is already RL-Kernel patched")
         original_init = Qwen2MLP.__init__
+        compiled_evidence_armed = False
 
         def wrapped_init(instance: Any, *args: Any, **kwargs: Any) -> None:
+            nonlocal compiled_evidence_armed
             original_init(instance, *args, **kwargs)
             if grouped and (
                 operator.preflight_fatal_reason(instance) is not None
@@ -1518,6 +1626,18 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
             ):
                 return
             _handle, tp_world_size = operator.bind_packed_inference(instance)
+            if is_npu and not compiled_evidence_armed:
+                # Ascend has no CUDA graph to count. A compiled custom op may run
+                # during warmup or capture; its Python callback cannot prove a
+                # device graph replay.
+                from rl_engine.backends.ascend.ffn.ffn import register_packed_inference_observer
+
+                register_packed_inference_observer(
+                    lambda: integration.record_execution(
+                        "ffn", operator, execution_mode="compiled_npu_op"
+                    )
+                )
+                compiled_evidence_armed = True
             if deterministic_collectives and (tp_world_size > 1 or torch.version.hip is not None):
                 _configure_strict_ffn_compilation()
 
@@ -1525,6 +1645,9 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
         set_patch_attribute(Qwen2MLP, "__init__", wrapped_init)
 
     def wrapped(instance: Any, hidden_states: torch.Tensor) -> torch.Tensor:
+        if is_npu:
+            # The CUDA graph markers and vLLM's profile check do not apply on Ascend.
+            return integration.execute("ffn", original, instance, hidden_states)
         if grouped:
             # Group routing owns the preflight, fallback and compiled execution evidence.
             return integration.execute(
@@ -2432,7 +2555,12 @@ def _patch_sampler(
 
     set_patch_attribute(Sampler, _PATCH_MARKER, original)
     set_patch_attribute(Sampler, "forward", wrapped)
-    integration.record_installed_hook("logp", "vllm.v1.sample.sampler.Sampler.forward")
+    hook = "vllm.v1.sample.sampler.Sampler.forward"
+    if strict_linear_logp and _npu_available():
+        projection = integration.readback()["installed_hooks"].get("logp")
+        if projection:
+            hook = f"{projection},{hook}"
+    integration.record_installed_hook("logp", hook)
 
 
 def _patch_worker_sampler(
@@ -2826,6 +2954,7 @@ def _patch_worker_readback() -> None:
 def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
     """Install vLLM paged Attention, Qwen dense FFN and sampler Logp routes."""
 
+    npu = _npu_available()
     with _INSTALL_LOCK, patch_transaction() as rollback:
         existing = get_active_integration("vllm")
         if existing is not None:
@@ -2834,14 +2963,47 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
             if existing.plan != plan:
                 raise RuntimeError("vLLM integration is already installed with another plan")
             return existing
+        if npu and plan.uses_group_routing:
+            raise RuntimeError("per-group RL-Kernel routing is not supported on Ascend")
         _STRICT_PROJECTION_STATS.reset()
-        integration = VllmIntegration(plan, rl_kernel_operators={}, defer_persist=True)
+        # vLLM-Ascend runs its own worker class, so the Worker.load_model hook that
+        # activates deferred persistence never fires there.
+        integration = VllmIntegration(plan, rl_kernel_operators={}, defer_persist=not npu)
         rollback.callback(integration.disarm)
-        _install_vllm_patches(integration)
-        _allow_vllm_parameters_on_eager_fast_path()
+        if npu:
+            _install_ascend_patches(integration, rollback)
+        else:
+            _install_vllm_patches(integration)
+            _allow_vllm_parameters_on_eager_fast_path()
         set_active_integration("vllm", integration)
         rollback.callback(clear_active_integration, "vllm", expected=integration)
         return integration
+
+
+def _install_ascend_patches(integration: VllmIntegration, rollback: ExitStack) -> None:
+    plan = integration.plan
+    attention_r = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+    ffn_r = plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
+    if attention_r:
+        from .ascend_attention import install_ascend_attention
+        from .ascend_qk import install_ascend_qk
+
+        rollback.callback(install_ascend_attention(integration))
+        rollback.callback(install_ascend_qk(integration))
+        if ffn_r:
+            from .ascend_block_norm import install_ascend_block_norm
+
+            rollback.callback(install_ascend_block_norm(integration))
+    if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
+        from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+
+        gemm = DetGemmAscendOp()
+        _patch_qwen_lm_head_padding()
+        _patch_strict_lm_head_linear(det_gemm=gemm)
+        _patch_qwen_compute_logits(integration)
+        _patch_sampler(integration, strict_linear_logp=True)
+    if ffn_r:
+        _patch_qwen_ffn(integration)
 
 
 def _install_vllm_patches(integration: VllmIntegration) -> None:
@@ -2931,16 +3093,27 @@ def _install_vllm_patches(integration: VllmIntegration) -> None:
 
 
 def register_vllm_plugin() -> None:
-    """vLLM general-plugin entry point; inactive unless Vime exported a plan.
+    """vLLM general-plugin entry point; inactive unless Vime exported a plan or one of
+    these flags is set.
 
     ``RL_KERNEL_VLLM_STRICT_MOE=1`` installs the strict Qwen3-MoE layer (``moe.py``) on its
     own; it is not part of the attention/FFN/logp integration plan yet.
+    ``RL_KERNEL_DSV4_ROLLOUT=1`` / ``RL_KERNEL_DSV41_ROLLOUT=1`` register the DeepSeek-V4 /
+    V4.1 rollout model.
     """
 
     if os.getenv("RL_KERNEL_VLLM_STRICT_MOE", "").strip() in {"1", "true", "True"}:
         from rl_engine.integrations.engines.rollout.vllm.moe import patch_qwen3_moe_strict
 
         patch_qwen3_moe_strict()
+    if os.getenv("RL_KERNEL_DSV4_ROLLOUT", "").strip() in {"1", "true", "True"}:
+        from rl_engine.integrations.dsv4.vllm_model import register
+
+        register()
+    if os.getenv("RL_KERNEL_DSV41_ROLLOUT", "").strip() in {"1", "true", "True"}:
+        from rl_engine.integrations.dsv41.vllm_model import register as register_v41
+
+        register_v41()
     if os.getenv("RL_KERNEL_VLLM_INTEGRATION", "").strip() not in {"1", "true", "True"}:
         return
     install_vllm_integration(plan_from_environment())

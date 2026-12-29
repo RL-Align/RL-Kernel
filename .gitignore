@@ -168,6 +168,9 @@ dmypy.json
 # Cython debug symbols
 cython_debug/
 
+# Vscode
+.vscode
+
 # PyCharm
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
@@ -190,6 +193,10 @@ cython_debug/
 
 # Ruff stuff:
 .ruff_cache/
+
+# Local tool caches and browser artifacts
+.playwright-mcp/
+.pre-commit-cache/
 
 # PyPI configuration file
 .pypirc
@@ -226,3 +233,6 @@ csrc/hip/*_hip.hip
 .rlk-profile.json
 
 /artifacts/
+
+# Local DSv4 probe reports (regenerate with scripts/probe_dsv4_deepgemm_bi.py)
+docs/validation/dsv4-deepgemm-bi-*.json
