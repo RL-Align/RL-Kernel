@@ -5,8 +5,9 @@ from dataclasses import replace
 
 import pytest
 import torch
+from torch.utils._pytree import tree_map_only
 
-from rl_engine.models.pi05.trajectory import Mismatch, TrajectoryRecord, first_mismatch
+from rl_engine.models.pi05.trajectory import LAYOUTS, Mismatch, TrajectoryRecord, first_mismatch
 
 pytestmark = pytest.mark.unit
 SLOTS = "base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"
@@ -90,6 +91,44 @@ def test_mismatch_order(record):
     for updates in ({"profile_id": "native"}, {"weight_version": 6}):
         changed = replace(changed, **updates)
         assert first_mismatch(record, changed) == Mismatch(*updates)
+
+
+def test_reused_buffers(record):
+    """Buffers that are filled again change neither the record nor the comparison with it."""
+    fields = tree_map_only(torch.Tensor, torch.clone, vars(record))
+    first, second = (replace(record, **fields) for _ in range(2))
+    tree_map_only(torch.Tensor, torch.zero_, fields)
+    fields["image"].clear()
+    fields["image_mask"].clear()
+    assert first_mismatch(record, first) is None
+    second.velocity[1, 2] += 1
+    assert first_mismatch(first, second) == Mismatch("velocity", 2, 1)
+
+
+def test_empty_axes(record):
+    tensors = {name: getattr(record, name) for name in LAYOUTS}
+    no_samples = {name: x if name == "timesteps" else x[:0] for name, x in tensors.items()}
+    for name in ("image", "image_mask"):
+        no_samples[name] = {slot: x[:0] for slot, x in getattr(record, name).items()}
+    no_steps = {name: tensors[name][:, :0] for name in ("step_noise", "velocity", "denoise_inds")}
+    no_steps |= {"timesteps": record.timesteps[:1], "chains": record.chains[:, :1]}
+    for fields, message in (
+        (no_samples, "chains: torch.float32[0, 4, 10, 32], expected torch.float32 BTHD"),
+        (no_steps, "step_noise: torch.float32[2, 0, 10, 32], expected torch.float32 BNHD"),
+    ):
+        with pytest.raises(ValueError) as error:
+            replace(record, **fields)
+        assert str(error.value) == message
+
+
+def test_strided_velocity(record):
+    velocity = record.velocity.transpose(1, 3).contiguous().transpose(1, 3)
+    assert not velocity.is_contiguous()
+    strided = replace(record, velocity=velocity)
+    assert first_mismatch(record, strided) is None
+    assert first_mismatch(strided, make_change(record, "velocity", 1, 2)) == Mismatch(
+        "velocity", 2, 1
+    )
 
 
 def test_wrong_step(record):
