@@ -934,6 +934,14 @@ def test_inputs_are_checked():
             rejected("rope", **{name: x})
     for x in [*wrong(mask)[:-1], mask.to(BF16), mask.float(), mask[:, None, None], mask[:, :-1]]:
         rejected("mask", mask=x)
+    one_key = torch.zeros_like(mask)
+    one_key[0, 0] = one_key[1, -1] = True
+    for empty in ([0], [1], [0, 1]):
+        for some in (mask, one_key):
+            rows = torch.tensor([[row not in empty] for row in range(SAMPLES)])
+            rejected("mask", mask=some & rows)
+    on_meta = [x.to("meta") for x in (hidden, context, mask)]
+    _attention(256, "meta", BF16, 128).check_inputs(*on_meta[:2], mask=on_meta[2])
     for name, weight in module.state_dict().items():
         # A tensor that was not loaded, and the FP32 norm weights of the file without the cast.
         for bad in (weight.to("meta"), weight.float()):
@@ -944,6 +952,9 @@ def test_inputs_are_checked():
     module.check_inputs(hidden, **good)
     assert not ran
     assert module(hidden, **good).shape == hidden.shape and ran == [1]
+    kept = module.to_value(context)[[0, 1], [0, -1]][:, None].expand_as(hidden)
+    output = module(hidden, **{**good, "mask": one_key})
+    assert _ratio(output, module.out_layer(kept), BF16, "attention") <= 1
     sizes = [(100, 64), (126, 63), (0, 64), (True, 1), (256, 0), (256, -64), (256.0, 64), (None, 2)]
     for size in sizes:
         with pytest.raises(AttentionInputError):

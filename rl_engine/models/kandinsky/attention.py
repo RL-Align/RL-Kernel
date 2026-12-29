@@ -159,6 +159,11 @@ class KandinskyAttention(nn.Module):
                 _require_tensor(rope, name, shape, torch.float32, device)
         if mask is not None:
             _require_tensor(mask, "mask", (batch, keys), torch.bool, device)
+            # This waits for the GPU. ``meta`` tensors have no values.
+            _require(
+                mask.is_meta or bool(mask.any(1).all()),
+                "mask must keep at least one key for each sample",
+            )
 
     def forward(
         self,
@@ -177,8 +182,7 @@ class KandinskyAttention(nn.Module):
 
         The inputs, and the dtype and device of the weights, are checked before anything runs. Not
         checked: a forgotten context if both widths are equal, two forgotten tables, a table of
-        the right length for other positions, an inverted mask, and a sample without any key, whose
-        result depends on the PyTorch version (zeros or NaN).
+        the right length for other positions, and an inverted mask that leaves a key.
         """
         context = hidden if context is None else context
         self.check_inputs(hidden, context, query_rope=query_rope, key_rope=key_rope, mask=mask)
