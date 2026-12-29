@@ -1,38 +1,170 @@
-# 实现代码零上下文独立审阅 · Round 1
+# Zero-context independent implementation review · Round 1
 
-审阅对象：commit 54985930（base 8d2aaa3d），GLM-5.4 RFC #1388 work item 04 实现。
-审阅范围声明：仅阅读了任务要求的冻结设计文档 `docs/architecture/glm54-capacity-fixture-design.md`、`docs/architecture/glm54-capacity-fixture-onepager.md`、`docs/assets/rfc/glm54/capacity-fixture-onepager.svg`，以及本次 commit 的 13 个改动文件（`__init__.py`、`fixture.py`、`capacity.py`、`tiny_reference.py`、`fixture_manifest.json`、`tools/weights/build_glm54_fixture.py`、5 个测试文件、`tiny_golden_hashes.json`）；运行了 `git diff --stat 8d2aaa3d 54985930`、`python3 -m pytest tests/models/glm_loop -q`（70 passed, 1 skipped：slow 15-layer 需 `RLK_RUN_GLM54_FULL_FIXTURE=1`）以及少量不写仓库文件的只读内存边界探针。未读取历史审阅记录（`glm54-capacity-fixture-review.md`、`reports/experiments/glm54-capacity-fixture/reviews/`），未阅读其他无关仓库文件或无关 git 历史；未修改任何代码、测试、设计文档、manifest 或 git 状态，只写入了本审阅文件。
+Reviewed target: commit 54985930 (base 8d2aaa3d), GLM-5.4 RFC #1388 work item 04 implementation.
+Scope statement: read only the task-required frozen design documents
+`docs/architecture/glm54-capacity-fixture-design.md`,
+`docs/architecture/glm54-capacity-fixture-onepager.md`,
+`docs/assets/rfc/glm54/capacity-fixture-onepager.svg`, and the 13 changed files in this
+commit (`__init__.py`, `fixture.py`, `capacity.py`, `tiny_reference.py`,
+`fixture_manifest.json`, `tools/weights/build_glm54_fixture.py`, 5 test files,
+`tiny_golden_hashes.json`); ran `git diff --stat 8d2aaa3d 54985930`,
+`python3 -m pytest tests/models/glm_loop -q` (70 passed, 1 skipped: slow 15-layer needs
+`RLK_RUN_GLM54_FULL_FIXTURE=1`), and a few read-only in-memory boundary probes that wrote
+no repository files. Did not read historical review records
+(`glm54-capacity-fixture-review.md`, `reports/experiments/glm54-capacity-fixture/reviews/`)
+or unrelated repository files/git history; modified no code, tests, design docs, manifest,
+or git state; only wrote this review file.
 
-## 阻断问题
+## Blocking issues
 
-1. **`rl_engine/models/glm_loop/fixture.py:2365-2405`（`_verify_source_files`）忽略 row 01 `verify_files` 的失败返回值，硬编码 `verified: True`。**
-   - 问题：`_verify_source_files` 只把 `_ckpt_id.verify_files(...)` 抛异常视为失败；无论返回值是 `False`、`{"verified": False, ...}` 还是包含 `ok: False` 的条目列表，函数都在第 2403 行固定返回 `"verified": True`（`verified_files` 还会回退为全部 `names`）。`_SourceSlicer.__init__` 第 2185-2197 行随后只检查这个恒真字段，`_validate_sliced_source_block`（3055-3059 行）也会放行。
-   - 触发场景：将 `_ckpt_id` 替换为返回 `False` 或 `{"verified": False, "errors": [...]}` 的 row 01 `verify_files`（只读内存探针已复现），生成 sliced fixture 会得到 `manifest.source.verified=true`，`validate_fixture` 视为通过；这违背 R1/A8 “sliced 仅可选且需 row 01 `verify_files` 校验”的契约，会静默接受未通过源文件校验的 source。应显式判定返回值为失败并抛 `FixtureError`（拒绝 `False`、`verified/ok is False`、失败条目，仅对明确的成功形式或异常即成功的约定做兼容），并补充假依赖返回失败的回归测试。
+1. **`rl_engine/models/glm_loop/fixture.py:2365-2405` (`_verify_source_files`) ignores row
+   01 `verify_files` failure return values and hardcodes `verified: True`.**
+   - Problem: `_verify_source_files` only treats `_ckpt_id.verify_files(...)` raising an
+     exception as failure; whether the return is `False`, `{"verified": False, ...}`, or
+     an entry list containing `ok: False`, the function always returns `"verified": True`
+     at line 2403 (`verified_files` even falls back to all `names`). `_SourceSlicer.__init__`
+     lines 2185-2197 then only check this always-true field, and
+     `_validate_sliced_source_block` (3055-3059) also lets it pass.
+   - Trigger: replacing `_ckpt_id` with a row 01 `verify_files` returning `False` or
+     `{"verified": False, "errors": [...]}` (reproduced with a read-only memory probe)
+     makes a generated sliced fixture carry `manifest.source.verified=true` and pass
+     `validate_fixture`; this violates R1/A8 "sliced is optional and requires row 01
+     `verify_files` verification" and silently accepts source that failed verification.
+     Explicitly treat failure return values as failure and raise `FixtureError` (reject
+     `False`, `verified/ok is False`, failure entries; support only explicit success forms
+     or documented exception-means-success convention), and add fake-dependency failure
+     regression tests.
 
-2. **`rl_engine/models/glm_loop/capacity.py:718-743`（`build_validation_report`）未把 `analytic` 的 `blocked` / `blocking_issues` 传播到 `ValidationReport.status`，可产生 `status="pass"` 而内嵌 analytic 为 `blocked` 的报告。**
-   - 问题：`blocking` 只由 `checks`、`oom`、`swap` 和 `measured` 的 peak HBM 构造（718-736 行），`missing` 只由 `hardware/software/fixture_hashes/checks/measured.*` 构造（702-716 行），完全没有读取 `analytic_dict["verdict"]`、`blocking_issues` 或 `missing_inputs`。第 738-743 行因此可在 `analytic` 已 blocked 时返回 `status="pass"`。
-   - 触发场景：`bad = capacity.analyze_capacity({"kv_tokens": 8192})`（缺少场景必填项，`verdict="blocked"`，`blocking_issues` 非空，`missing_inputs` 含 `scenario.base_copies missing` 等），再以完整 `hardware/software/fixture_hashes/checks` 与全部 `measured`（峰值低于安全水位）调用 `build_validation_report(analytic=bad, ...)`；实测返回 `status="pass"`、`missing_inputs=[]`，但报告的 `analytic.verdict` 是 `blocked`、analytic 有 10 项缺失输入。这直接违背设计 §4.7.4 “`status` 仅在全部验证与实测通过时为 `pass`”以及“超预算/缺失输入必须显式 blocked 不得静默通过”。应将 analytic 的 blocked verdict/blocking_issues（以及非空 scenario 缺失输入）并入阻塞原因或 pending 依据，并增加该反例测试。
+2. **`rl_engine/models/glm_loop/capacity.py:718-743` (`build_validation_report`) does not
+   propagate analytic `blocked` / `blocking_issues` to `ValidationReport.status`, allowing
+   `status="pass"` with a blocked embedded analytic report.**
+   - Problem: `blocking` is built only from `checks`, `oom`, `swap`, and measured peak
+     HBM (718-736), and `missing` only from `hardware/software/fixture_hashes/checks/
+     measured.*` (702-716); it never reads `analytic_dict["verdict"]`, `blocking_issues`,
+     or `missing_inputs`. Lines 738-743 can therefore return `status="pass"` when
+     `analytic` is already blocked.
+   - Trigger: `bad = capacity.analyze_capacity({"kv_tokens": 8192})` (missing required
+     scenario fields, `verdict="blocked"`, non-empty `blocking_issues`, `missing_inputs`
+     containing `scenario.base_copies missing`, etc.), then call
+     `build_validation_report(analytic=bad, ...)` with complete
+     `hardware/software/fixture_hashes/checks` and all `measured` (peak below safety
+     limit); observed `status="pass"`, `missing_inputs=[]`, while `analytic.verdict` is
+     `blocked` with 10 missing inputs. This directly violates §4.7.4 "`status` is `pass`
+     only when all validation and measurements pass" and "over-budget/missing inputs must
+     be explicitly blocked, never silently pass". Merge analytic blocked verdict/
+     blocking_issues (and non-empty scenario missing inputs) into blocking reasons or
+     pending basis and add this counterexample test.
 
-3. **`rl_engine/models/glm_loop/capacity.py:487-499`（`analyze_capacity`）的 `requires_measurement` / `missing_inputs` 未覆盖 `activation_workspace_gib`，可在 activation 仍为解析假设时报告“无需实测”。**
-   - 问题：`MEASURED_CAPACITY_KEYS`（130-136 行）把 `activation_workspace_gib` 列为 measured 覆盖项，`scenario.activation.measured`（572-580 行）和 `dimensions.hbm.components_gib.activation_workspace_reserve`（469 行）也保留其解析/实测状态；但 `missing_measurements` 只检查 `hbm_peak_gib`、`host_ram_peak_gib`、`sync_ms`、`sync_bandwidth_gbs`，没有把未提供的 `activation_workspace_gib` 计入 `missing_inputs` 或 `requires_measurement`。
-   - 触发场景：`analyze_capacity("S3", measured={"hbm_peak_gib": 50, "host_ram_peak_gib": 30, "sync_ms": 1.2, "sync_bandwidth_gbs": 40})` 返回 `requires_measurement=False`、`missing_inputs=[]`，同时 `scenario.activation.measured=False`、`assumption` 仍为 `PENDING H20 measurement`，且 HBM 组件仍使用 8.0 GiB 解析值。下游若以 `requires_measurement` 判断是否仍有估算项，会静默接受未实测的 activation/workspace 假设；这违反设计 §4.7.4 与 `capacity.py` 文档中“every unmeasured input is reported through `requires_measurement` / `missing_inputs`”的契约。应将 activation 的未实测状态纳入（或明确在契约/测试中说明 measured HBM 已完全替代 activation 且同步修改 `activation.measured`/assumption 语义），并补充仅缺 activation 覆盖的测试。
+3. **`rl_engine/models/glm_loop/capacity.py:487-499` (`analyze_capacity`) does not cover
+   `activation_workspace_gib` in `requires_measurement` / `missing_inputs`, allowing
+   "no measurement needed" while activation remains an analytic assumption.**
+   - Problem: `MEASURED_CAPACITY_KEYS` (130-136) lists `activation_workspace_gib` as a
+     measured override, and `scenario.activation.measured` (572-580) and
+     `dimensions.hbm.components_gib.activation_workspace_reserve` (469) preserve its
+     analytic/measured state; but `missing_measurements` checks only `hbm_peak_gib`,
+     `host_ram_peak_gib`, `sync_ms`, `sync_bandwidth_gbs`, omitting unmeasured
+     `activation_workspace_gib` from `missing_inputs`/`requires_measurement`.
+   - Trigger: `analyze_capacity("S3", measured={"hbm_peak_gib": 50, "host_ram_peak_gib":
+     30, "sync_ms": 1.2, "sync_bandwidth_gbs": 40})` returns `requires_measurement=False`,
+     `missing_inputs=[]`, while `scenario.activation.measured=False`, `assumption` still
+     says `PENDING H20 measurement`, and HBM components still use the 8.0 GiB analytic
+     value. Downstream consumers using `requires_measurement` would silently accept an
+     unmeasured activation/workspace assumption, violating §4.7.4 and `capacity.py`'s
+     "every unmeasured input is reported through `requires_measurement` / `missing_inputs`".
+     Include unmeasured activation state (or explicitly document/test that measured HBM
+     fully replaces activation and update `activation.measured`/assumption semantics) and
+     add a test where only activation override is missing.
 
-## 非阻断建议
+## Non-blocking suggestions
 
-1. **`rl_engine/models/glm_loop/fixture.py:3048-3100`（`_validate_sliced_source_block`）**：只检查 `repo/release/revision/verified_files` 中部分字段存在，不要求 `repo/release/revision` 存在或 `verified_files` 非空、覆盖 source index 的 shard 列表；且 sliced manifest 的 `source` 块在第 3133-3146 行被排除出确定性 manifest 比对。建议至少要求 `verified_files` 为非空字符串列表并记录/校验 `release`/`revision`（可用时），并加篡改 source 块的反例测试。
-2. **`rl_engine/models/glm_loop/fixture.py:2788-2902`（`_load_manifest_checked`）**：`required` 未包含 `layout`，也未校验 `seed_policy` 的值，且 `bool(data["synthetic"])` 会把字符串 `"false"` 当作真值；`validate_fixture` 的完整 deterministic manifest 比对能兜住多数情况，但单独 `load_fixture` 会接受这些不一致。建议让 manifest loader 复用/补齐完整 schema 校验。
-3. **`rl_engine/models/glm_loop/fixture.py:2841-2879, 2939-2945` 与 `tools/weights/build_glm54_fixture.py:194-198`**：损坏 manifest/index 的字段类型（例如 `source_experts: null`、`metadata.total_size: "abc"`/`NaN`）会抛出未经包装的 `TypeError`/`ValueError` 而不是 `FixtureError`；CLI `main` 只捕获 `FixtureError`，会直接 traceback 退出。建议在 loader 中包装类型转换错误并增加类型损坏反例。
-4. **`rl_engine/models/glm_loop/fixture.py:1845-1889`（`_compat_map_scales`）**：检查了缺/多 scale 与缺 q-weight，但未拒绝 index 中额外的未知非 scale weight，也未检查 `unquantized` tensor 在 index 中齐全（例如加入 `bogus.weight` 仍返回 708 映射）；`validate_fixture` 会由 index schema 检查捕获，但直接调用 `map_scales(fixture_root)` 时不会。建议补充 `extra_weights`/缺失 unquantized 检查与测试。
-5. **`rl_engine/models/glm_loop/fixture.py:3252-3266, 3320`**：当 `fixture_build_report.json` 只含 `shards`、既无 `tensors` 也无 `payload_sha256` 时，校验会跳过二者、仍把 `"hashes"` 加入 `checks` 且 `report_verified=True`；虽然 shard 哈希仍被校验，但设计 §4.3.3 的 report summary 未被实质验证。建议对 15-layer 要求 report 至少提供 `payload_sha256` 或逐 tensor `tensors`，或不要把该状态标记为完整 hashes 验证。
-6. **`rl_engine/models/glm_loop/fixture.py:2007-2038`（`golden_manifest_data` / 提交的 `fixture_manifest.json`）**：仓库内提交的 golden manifest 没有显式 `provenance`/`synthetic` 字段（生成目录中的 per-fixture manifest 有 `provenance`、`synthetic`、`seed`）；设计 §4.3.3 把 `synthetic` flag 列为 `fixture_manifest.json` 字段。建议补充显式标记或在文档/测试中明确 golden manifest 与 fixture-root manifest 的字段边界。
-7. **`rl_engine/models/glm_loop/fixture.py:2178-2197, 2365-2392`（sliced source 初始化/校验顺序）**：`_SourceSlicer` 在调用 `_verify_source_files` 前已读取 source `config.json`/index 并打开 `OriginalCheckpointSource`，且 `verify_files` 的 `names` 只含 shard 文件（`self.source_files`），不含 `config.json`/index；若 `_verify_source_files` 抛异常，`self.stack` 未关闭（只有 verified 检查失败分支在 2194 行 close），`write_fixture` 还会留下已创建的空输出目录。建议先校验再解析/读取 source 元数据（或把 source 元数据纳入 names），并用 `try/except` 保证所有异常路径关闭 `ExitStack`。
-8. **`rl_engine/models/glm_loop/fixture.py:2351-2353`**：`if is_router and scale_sha != raw_sha: pass` 为无效分支（router 无 scale）；`_slice_router_rows`（2309 行）的 `spec` 参数也未使用。建议删除或改为断言 router 无 scale。
-9. **`rl_engine/models/glm_loop/fixture.py:1746-1764`（`dequantize_mxfp8_rows`）**：直接调用时不拒绝 E8M0 code 255 或非有限 E4M3 codes，可能返回 NaN；虽然后续 `archive.tensor`/`quantize_mxfp8_rows` 会拒绝，但建议在 dequant 入口做同样的 finite/255 检查以保持公共 API 契约一致。
-10. **`rl_engine/models/glm_loop/fixture.py:3111-3180, 3267-3290`（`validate_fixture` 顺序）**：实际检查顺序（remap/modules → verify_weights → report/tensor hashes → map_scales）与设计 §4.4 固定顺序（slots → verify_weights → map_scales/modules → remap → loader）不一致；所有检查都执行且当前测试通过，但多缺陷损坏样例可能报与设计不同的错误。建议按设计顺序整理或在文档中明确等价性。
-11. **`rl_engine/models/glm_loop/tiny_reference.py:391-393, 489-493, 743-758`**：`routing_streams` 以 `layer` 为 key（visit1 的 keys 是 7-10 而对应 slots 11-14；coda keys 11-14 而 slots 15-18），而设计 §4.2.4 规定 replay stream 按 slot 编号、visit 0/1 独立；`SlotTrace.expert_ids` 本身按 slot 记录。建议将 `routing_streams` 改为按 slot key（或同时保留 mapping 并注明契约），避免 row 24/25 消费方误用。
-12. **`rl_engine/models/glm_loop/tiny_reference.py:81-125, 720-727, 709-710, 770`**：`TinyWeights.validate` 只对 `embed/lm_head/final_norm` 做 finite 检查，未检查各层 `attn/norm/mlp/shared/router/experts` 与 gate 的 dtype/finite；`validate_tiny_trace` 只检查每个 slot 的 `input_hash`/`output_hash` 是 64 位字符串，未重算/校验链；`routing_streams_expected_visits` 只是 `set(range(cycles))` 包装，`del h, prelude, coda, first_visit_slot_by_layer` 为清理未使用局部变量。建议补强权重校验和 hash 验证，清理冗余代码。
-13. **`rl_engine/models/glm_loop/capacity.py:62, 792-825` 与 `tools/weights/build_glm54_fixture.py:194-198`**：`METADATA_SCALE_GB` 未使用；`budget --measured-json` 传入非法 JSON（或未知 key 引发 `ValueError`）时 `capacity.run_budget_cli` 的 `json.loads`/调用异常未被 `tools` 的 `main` 捕获（只捕获 `FixtureError`），CLI 会 traceback。建议捕获并输出结构化/可读错误，补充非法 CLI 输入测试。
-14. **测试覆盖补充（非阻断）**：`tests/models/glm_loop/test_fixture_roundtrip.py:996-1008` 的 15-layer 完整生成/roundtrip 默认被 `RLK_RUN_GLM54_FULL_FIXTURE` skip，默认 CI 实际只验证 tiny 的 276 对 `map_scales`，15-layer 708 对的真实路径仅在 slow 测试；`:506-528` 的缺 `fixture_build_report.json` 失败测试用 tiny fixture（同一代码路径，但未按 A6 字面在 15-layer 上覆盖）；`:883-907` 的 sliced 测试只 mock 成功路径，未覆盖上述 `verify_files` 失败返回；`tests/models/glm_loop/test_capacity.py:270-311, 366-419` 未覆盖“仅缺 activation 覆盖”与“analytic blocked 传入 ValidationReport”。建议为这些路径补充轻量反例/回归测试（在不生成 15-layer 大文件的前提下可用 metadata-only 或 fake row01/row03 模块）。
+1. **`rl_engine/models/glm_loop/fixture.py:3048-3100` (`_validate_sliced_source_block`)**:
+   only checks that some of `repo/release/revision/verified_files` exist, without requiring
+   `repo/release/revision` or non-empty `verified_files` covering source index shards; the
+   sliced manifest `source` block is excluded from deterministic manifest comparison at
+   3133-3146. At least require `verified_files` non-empty string list and record/verify
+   `release`/`revision` when available, and add source-block tampering counterexample tests.
+2. **`rl_engine/models/glm_loop/fixture.py:2788-2902` (`_load_manifest_checked`)**:
+   `required` omits `layout`, `seed_policy` value is unchecked, and
+   `bool(data["synthetic"])` treats string `"false"` as truthy; `validate_fixture`'s full
+   deterministic manifest comparison catches most cases, but standalone `load_fixture`
+   accepts these inconsistencies. Reuse/complete full schema validation in manifest loader.
+3. **`rl_engine/models/glm_loop/fixture.py:2841-2879, 2939-2945` and
+   `tools/weights/build_glm54_fixture.py:194-198`**: corrupted manifest/index field types
+   (e.g. `source_experts: null`, `metadata.total_size: "abc"`/`NaN`) raise unwrapped
+   `TypeError`/`ValueError` instead of `FixtureError`; CLI `main` catches only
+   `FixtureError` and exits with a traceback. Wrap conversions in loader and add corrupted
+   type counterexamples.
+4. **`rl_engine/models/glm_loop/fixture.py:1845-1889` (`_compat_map_scales`)**: checks
+   missing/extra scales and missing q-weights, but does not reject extra unknown non-scale
+   weights in index or missing unquantized tensors (e.g. adding `bogus.weight` still
+   returns 708 mappings); `validate_fixture` catches via index schema check, but direct
+   `map_scales(fixture_root)` does not. Add `extra_weights`/missing-unquantized checks and
+   tests.
+5. **`rl_engine/models/glm_loop/fixture.py:3252-3266, 3320`**: when
+   `fixture_build_report.json` has only `shards` and neither `tensors` nor
+   `payload_sha256`, validation skips both, still adds `"hashes"` to checks and sets
+   `report_verified=True`; shard hashes are still checked, but the §4.3.3 report summary is
+   not substantively verified. Require 15-layer report to provide at least `payload_sha256`
+   or per-tensor `tensors`, or do not mark this state as complete hashes verification.
+6. **`rl_engine/models/glm_loop/fixture.py:2007-2038` (`golden_manifest_data` / committed
+   `fixture_manifest.json`)**: committed golden manifest lacks explicit `provenance`/
+   `synthetic` fields (per-fixture manifests in generated roots have `provenance`,
+   `synthetic`, `seed`); §4.3.3 lists `synthetic` flag as a `fixture_manifest.json` field.
+   Add explicit markers or document/test the field boundary between golden and fixture-root
+   manifests.
+7. **`rl_engine/models/glm_loop/fixture.py:2178-2197, 2365-2392` (sliced source init/
+   verification order)**: `_SourceSlicer` reads source `config.json`/index and opens
+   `OriginalCheckpointSource` before calling `_verify_source_files`, and `verify_files`
+   `names` contain only shard files (`self.source_files`), not `config.json`/index; if
+   `_verify_source_files` raises, `self.stack` is not closed (only the verified-check
+   failure branch closes at 2194), and `write_fixture` leaves a created empty output
+   directory. Verify first then parse/read source metadata (or include source metadata in
+   `names`), and use `try/except` to close `ExitStack` on all exception paths.
+8. **`rl_engine/models/glm_loop/fixture.py:2351-2353`**: `if is_router and scale_sha !=
+   raw_sha: pass` is a no-op branch (router has no scale); `_slice_router_rows`'s `spec`
+   parameter (2309) is unused. Remove or assert router has no scale.
+9. **`rl_engine/models/glm_loop/fixture.py:1746-1764` (`dequantize_mxfp8_rows`)**: direct
+   calls do not reject E8M0 code 255 or non-finite E4M3 codes and may return NaN; although
+   later `archive.tensor`/`quantize_mxfp8_rows` reject them, add the same finite/255 checks
+   at dequant entry to keep public API contract consistent.
+10. **`rl_engine/models/glm_loop/fixture.py:3111-3180, 3267-3290` (`validate_fixture`
+    order)**: actual check order (remap/modules → verify_weights → report/tensor hashes →
+    map_scales) differs from design §4.4 fixed order (slots → verify_weights →
+    map_scales/modules → remap → loader); all checks execute and current tests pass, but
+    multi-defect corrupted samples may report different errors than design. Align order or
+    document equivalence.
+11. **`rl_engine/models/glm_loop/tiny_reference.py:391-393, 489-493, 743-758`**:
+    `routing_streams` is keyed by `layer` (visit1 keys 7-10 correspond to slots 11-14; coda
+    keys 11-14 correspond to slots 15-18), while design §4.2.4 specifies replay streams
+    keyed by slot with independent visit 0/1; `SlotTrace.expert_ids` is keyed by slot.
+    Consider keying `routing_streams` by slot (or keep mapping plus contract note) to avoid
+    row 24/25 consumer misuse.
+12. **`rl_engine/models/glm_loop/tiny_reference.py:81-125, 720-727, 709-710, 770`**:
+    `TinyWeights.validate` checks finiteness only for `embed/lm_head/final_norm`, not per-
+    layer `attn/norm/mlp/shared/router/experts` and gate dtype/finite; `validate_tiny_trace`
+    only checks per-slot `input_hash`/`output_hash` are 64-char strings, without
+    recomputing/validating the chain; `routing_streams_expected_visits` is just a
+    `set(range(cycles))` wrapper, and `del h, prelude, coda, first_visit_slot_by_layer`
+    cleans unused locals. Strengthen weight validation/hash verification and clean
+    redundant code.
+13. **`rl_engine/models/glm_loop/capacity.py:62, 792-825` and
+    `tools/weights/build_glm54_fixture.py:194-198`**: `METADATA_SCALE_GB` is unused; when
+    `budget --measured-json` receives invalid JSON (or unknown key causes `ValueError`),
+    `capacity.run_budget_cli`'s `json.loads`/call exception is not caught by `tools`
+    `main` (catches only `FixtureError`), producing a CLI traceback. Catch and emit
+    structured/readable errors and add invalid CLI input tests.
+14. **Test coverage additions (non-blocking)**:
+    `tests/models/glm_loop/test_fixture_roundtrip.py:996-1008` slow 15-layer full
+    generation/roundtrip is skipped by `RLK_RUN_GLM54_FULL_FIXTURE` by default, so default
+    CI only validates tiny 276 `map_scales` pairs; real 15-layer 708-pair path runs only in
+    slow test; `:506-528` missing `fixture_build_report.json` failure test uses tiny
+    fixture (same code path, but not literally 15-layer per A6); `:883-907` sliced tests
+    mock only success paths, not the above `verify_files` failure returns;
+    `tests/models/glm_loop/test_capacity.py:270-311, 366-419` lacks "only activation
+    override missing" and "analytic blocked passed to ValidationReport". Add lightweight
+    counterexample/regression tests (metadata-only or fake row01/row03 modules without
+    generating large 15-layer files).
 
-## 结论
-需要修改
+## Conclusion
+
+Needs changes

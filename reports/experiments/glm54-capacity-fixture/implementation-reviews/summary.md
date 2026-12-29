@@ -1,113 +1,233 @@
-# GLM-5.4 `capacity_and_fixture` 实现代码审阅记录与摘要（RFC #1388 work item 04）
+# GLM-5.4 `capacity_and_fixture` implementation review record and summary (RFC #1388 work item 04)
 
-本文件汇总实现阶段的零上下文独立代码审阅闭环。逐轮原始记录保存在本目录
-[`round-01.md`](round-01.md) – [`round-04.md`](round-04.md)。冻结设计文档与设计阶段审阅摘要位于
-`docs/architecture/glm54-capacity-fixture-design.md`、`glm54-capacity-fixture-onepager.md`、
-`glm54-capacity-fixture-review.md`（设计阶段 Round 2 已冻结，本轮未修改）。
+This document summarizes the implementation-phase zero-context independent code review loop.
+Raw per-round records are stored in this directory
+[`round-01.md`](round-01.md) – [`round-04.md`](round-04.md). The frozen design documents and
+design-phase review summary are in
+`docs/architecture/glm54-capacity-fixture-design.md`, `glm54-capacity-fixture-onepager.md`,
+and `glm54-capacity-fixture-review.md` (design Round 2 frozen; not modified in that phase).
 
-## 审阅协议
+## Review protocol
 
-- **审阅者**：独立 worker，模型 `deepseek-flash`（`--model deepseek,deepseek-flash`），reasoning effort `max`；
-  每轮均为新建、无历史上下文的 worker。
-- **输入范围**：任务原始要求（RFC #1388 work item 04 验收点 A1–A8、冻结设计约束与 §5 R1–R13 待确认项）、
-  冻结设计三份文件、当前实现 commit 的 diff 与 13 个改动文件。明确禁止读取历史审阅记录、无关仓库文件/git 历史，
-  禁止修改代码、测试、设计文档、manifest 或 git 状态；仅允许写本轮审阅记录。
-- **输出格式**：`## 阻断问题` / `## 非阻断建议` / `## 结论`（`通过` 或 `需要修改`）；
-  存在任何阻断即 `需要修改`，0 阻断必须为 `通过`。
-- **闭环规则**：最多 5 轮；每轮只修阻断/重要问题并自检一致性；某轮结论为通过（0 阻断）立即冻结停止，
-  不为非阻断建议继续修改实现。
+- **Reviewer**: independent worker, model `deepseek-flash` (`--model deepseek,deepseek-flash`),
+  reasoning effort `max`; fresh worker with no history context each round.
+- **Input scope**: original task requirements (RFC #1388 work item 04 acceptance points
+  A1–A8, frozen design constraints, and §5 R1–R13 open items), the three frozen design
+  files, the current implementation commit diff and 13 changed files. Historical review
+  records, unrelated repository files/git history were forbidden; modifying code, tests,
+  design docs, manifest, or git state was forbidden; only the current round review record
+  could be written.
+- **Output format**: `## Blocking issues` / `## Non-blocking suggestions` / `## Conclusion`
+  (`Pass` or `Needs changes`); any blocking issue means `Needs changes`, 0 blocking must be
+  `Pass`.
+- **Loop rule**: up to 5 rounds; each round fixes only blocking/important issues and checks
+  consistency; once a round concludes `Pass` (0 blocking), freeze immediately and stop
+  applying non-blocking suggestions.
 
-## 轮次摘要
+## Round summary
 
-| 轮次 | 审阅 commit | 审阅 worker（dispatch / task） | 阻断 | 非阻断 | 结论 | 记录 |
+| Round | Reviewed commit | Reviewer worker (dispatch / task) | Blocking | Non-blocking | Conclusion | Record |
 | --- | --- | --- | ---: | ---: | --- | --- |
-| Round 1 | `54985930` | `ctx_14c525297aba` / `task_43566643eb62` | 3 | 14 | 需要修改 | [`round-01.md`](round-01.md) |
-| Round 2 | `01925204` | `ctx_38f1296df6cb` / `task_6e3d5612cd8e` | 3 | 10 | 需要修改 | [`round-02.md`](round-02.md) |
-| Round 3 | `9c0095f9` | `ctx_d97beb1a5842` / `task_3086e7022ddb` | 2 | 12 | 需要修改 | [`round-03.md`](round-03.md) |
-| Round 4 | `2f32f9cf` | `ctx_6a18215120b5` / `task_ad7ef2e6faab` | 0 | 9 | **通过** | [`round-04.md`](round-04.md) |
+| Round 1 | `54985930` | `ctx_14c525297aba` / `task_43566643eb62` | 3 | 14 | Needs changes | [`round-01.md`](round-01.md) |
+| Round 2 | `01925204` | `ctx_38f1296df6cb` / `task_6e3d5612cd8e` | 3 | 10 | Needs changes | [`round-02.md`](round-02.md) |
+| Round 3 | `9c0095f9` | `ctx_d97beb1a5842` / `task_3086e7022ddb` | 2 | 12 | Needs changes | [`round-03.md`](round-03.md) |
+| Round 4 | `2f32f9cf` | `ctx_6a18215120b5` / `task_ad7ef2e6faab` | 0 | 9 | **Pass** | [`round-04.md`](round-04.md) |
 
-**实现审阅闭环结果**：共 **4 轮**（未超过 5 轮上限）；Round 4 结论为 **通过（0 阻断）**，
-实现自 commit `2f32f9cf`（当前 HEAD）起冻结；Round 4 的 9 条非阻断建议未再改实现（按规则冻结）。
+**Implementation review loop result**: **4 rounds** (within the 5-round limit); Round 4
+concluded **Pass (0 blocking)**, implementation frozen from commit `2f32f9cf` (HEAD at that
+time); the 9 Round 4 non-blocking suggestions were not applied under the frozen rule.
 
-## 各轮阻断问题与修复摘要
+## Blocking issues and fix summary by round
 
-### Round 1（commit `54985930` → 修复 commit `01925204`）
+### Round 1 (commit `54985930` → fix commit `01925204`)
 
-1. **sliced `verify_files` 失败返回值被忽略**：`_verify_source_files` 原先只把异常视为失败，对 `False` /
-   `{"verified": False}` / `{"ok": False}` 等返回值仍硬编码 `verified=True`。
-   修复：显式解释成功/失败返回约定并 fail-closed，增加 fake row 01 失败/成功回归测试；失败时关闭 source stack。
-2. **`ValidationReport` 未传播 analytic `blocked`**：`build_validation_report` 可在内嵌 `CapacityReport` 为
-   `blocked` / 缺场景输入时仍返回 `status="pass"`。
-   修复：将 analytic `verdict == "blocked"`、`blocking_issues` 与 `scenario.*` 缺失输入并入
-   `blocking_reasons` / `missing_inputs`，增加反例测试。
-3. **activation 未实测状态未进入 `requires_measurement`**：提供其余 measured override 但缺
-   `activation_workspace_gib` 时曾返回 `requires_measurement=false`、`missing_inputs=[]`。
-   修复：measured HBM 峰值已提供而 activation 仍为假设时报告 `h20_measured_activation` 并保持
-   `requires_measurement=true`；提供 activation override 后才清零。S3 无 measured 时仍与设计示例一致
-   （`h20_measured_hbm`、`h20_measured_host_ram`、`sync_timing` 3 项）。
+1. **Sliced `verify_files` failure return values ignored**: `_verify_source_files` originally
+   treated only exceptions as failure and hardcoded `verified=True` for `False` /
+   `{"verified": False}` / `{"ok": False}` returns.
+   Fix: explicitly interpret success/failure return conventions fail-closed; add fake row
+   01 failure/success regression tests; close source stack on failure.
+2. **`ValidationReport` did not propagate analytic `blocked`**: `build_validation_report`
+   could return `status="pass"` while embedded `CapacityReport` was `blocked` or had
+   missing scenario inputs.
+   Fix: merge analytic `verdict == "blocked"`, `blocking_issues`, and `scenario.*` missing
+   inputs into `blocking_reasons` / `missing_inputs`; add counterexample tests.
+3. **Activation unmeasured state excluded from `requires_measurement`**: providing other
+   measured overrides without `activation_workspace_gib` returned
+   `requires_measurement=false`, `missing_inputs=[]`.
+   Fix: when measured HBM peak is provided but activation remains assumed, report
+   `h20_measured_activation` and keep `requires_measurement=true`; only an activation
+   override clears it. S3 with no measurements still matches design example
+   (`h20_measured_hbm`, `h20_measured_host_ram`, `sync_timing`).
 
-### Round 2（commit `01925204` → 修复 commit `9c0095f9`）
+### Round 2 (commit `01925204` → fix commit `9c0095f9`)
 
-1. **sliced 来源验证可被部分/伪成功结果通过**：`verify_files` 返回文件列表未要求覆盖全部请求文件；
-   `{"status": "ok"}` 等 status 字段被误当文件名；未把 source `config.json`/index 纳入验证；
-   source 身份字段未校验。
-   修复：请求文件包含全部 shards + `config.json` + `model.safetensors.index.json`，强制覆盖检查；
-   识别 `status`/`state` 字段并 fail-closed 处理未知状态；manifest 记录 `requested_files`，校验
-   `repo`/`release`/`revision` 非空与 `verified_files` 覆盖 `requested_files`；增加部分覆盖/status 反例。
-2. **`load_fixture` manifest 校验不完整**：篡改 `layout`、`seed_policy`、provenance、缺失 source 块等可静默加载；
-   损坏字段类型可能抛 `TypeError`。
-   修复：`_load_manifest_checked` 补齐 `layout`、`seed_policy`、synthetic/source 互斥、sliced source 完整校验、
-   字段类型检查（统一 `FixtureError`）与 slot row 严格类型校验；增加 load 反例测试。
-3. **full 15-layer 合成生成器峰值 host RAM 超 8 GiB 预算**：FP32 out-of-place 缩放叠加前一 shard 的
-   BF16 ~1.8 GiB tensor，峰值估算 ~8.86 GiB。
-   修复：`generate_logical_fp32` 改原地缩放；`_write_sharded_fixture` 在生成大 unit 前按预测输出字节预 flush；
-   新增保守峰值估算器 `estimated_synthetic_peak_bytes/gib`（full bf16/mxfp8 均 < 6.5 GiB tensor 级，8 GiB 预算含
-   进程开销）并在容量报告 notes 与测试中体现；tiny golden 逐字节不变。
+1. **Sliced source verification could pass partial/pseudo-success results**:
+   `verify_files` returned file list did not require coverage of all requested files;
+   `{"status": "ok"}` status fields were mistaken for filenames; source
+   `config.json`/index were not included in verification; source identity fields were not
+   validated.
+   Fix: requested files include all shards + `config.json` + `model.safetensors.index.json`,
+   enforce coverage; recognize `status`/`state` fields and fail closed on unknown states;
+   manifest records `requested_files`; validate `repo`/`release`/`revision` non-empty and
+   `verified_files` covering `requested_files`; add partial-coverage/status
+   counterexamples.
+2. **`load_fixture` manifest validation incomplete**: tampering `layout`, `seed_policy`,
+   provenance, or missing `source` block could load silently; corrupted field types could
+   raise `TypeError`.
+   Fix: `_load_manifest_checked` adds `layout`, `seed_policy`, synthetic/source mutual
+   exclusion, complete sliced source validation, field type checks (uniform `FixtureError`),
+   and strict slot row types; add load counterexample tests.
+3. **Full 15-layer synthetic generator peak host RAM exceeded 8 GiB budget**: out-of-place
+   FP32 scaling stacked on previous shard's ~1.8 GiB BF16 tensor gave ~8.86 GiB peak.
+   Fix: in-place scaling in `generate_logical_fp32`; `_write_sharded_fixture` pre-flushes
+   by predicted output bytes before large units; new conservative peak estimator
+   `estimated_synthetic_peak_bytes/gib` (full bf16/mxfp8 both < 6.5 GiB tensor-level, 8 GiB
+   budget includes process overhead) reflected in capacity report notes and tests; tiny
+   golden byte-identical.
 
-### Round 3（commit `9c0095f9` → 修复 commit `2f32f9cf`）
+### Round 3 (commit `9c0095f9` → fix commit `2f32f9cf`)
 
-1. **sliced `validate_fixture(check_weights=False)` 必然误判失败**：`require_hashes=True` 时
-   `tensor_hashes` 初始化为空 dict 但未填值，与 `sliced_source_hashes` 比较必然不等。
-   修复：仅在 `require_hashes and check_weights` 时初始化并填充 hash map，否则传 `None` 跳过逐项比较；
-   增加 sliced 两种格式 + `check_weights=False` / `require_hashes=False` 回归测试。
-2. **row 03 `verify_weights` mapping 返回值 fail-open**：`{}`、`{"verified": false}`、`{"errors": [...]}` 等会被当作通过。
-   修复：改为 fail-closed 解释（接受 `None`/`True`/显式成功或已知 status 字段的成功 mapping、空列表；
-   拒绝 `False`、不成功 status 字段、失败诊断、空/未知 mapping 与其它类型），增加 fake row03 结果矩阵测试。
+1. **Sliced `validate_fixture(check_weights=False)` necessarily false-failed**:
+   `tensor_hashes` initialized as empty dict when `require_hashes=True` but not filled when
+   `check_weights=False`, so comparison against `sliced_source_hashes` always differed.
+   Fix: only initialize and fill hash map when `require_hashes and check_weights`; otherwise
+   pass `None` to skip per-item comparison; add sliced both-format + `check_weights=False` /
+   `require_hashes=False` regression tests.
+2. **Row 03 `verify_weights` mapping return fail-open**: `{}`, `{"verified": false}`,
+   `{"errors": [...]}` were accepted as pass.
+   Fix: fail-closed interpretation (accept `None`/`True`/explicit success or known status
+   success mapping/empty list; reject `False`, non-success status fields, failure
+   diagnostics, empty/unknown mapping, other types); add fake row03 result matrix tests.
 
-### Round 4（commit `2f32f9cf`）
+### Round 4 (commit `2f32f9cf`)
 
-- **阻断问题：无。**
-- 结论：**通过**，实现冻结。9 条非阻断建议（`SchemaStats.e4m3_bytes` BF16 语义、部分畸形 JSON 非
-  `FixtureError`、tiny 序列 `input_ids` 静默 cast、capacity provenance 词表、`remap_plan` 位置参数兼容、
-  CLI 组合/异常提示、slow 测试磁盘提示、可选覆盖、清理项）按规则未再修改，详见
-  [`round-04.md`](round-04.md)。
+- **Blocking issues: none.**
+- Conclusion: **Pass**, implementation frozen. The 9 non-blocking suggestions (including
+  `SchemaStats.e4m3_bytes` BF16 semantics, malformed JSON not `FixtureError`, tiny sequence
+  `input_ids` silent cast, capacity provenance vocabulary, `remap_plan` positional
+  compatibility, CLI combinations/exception messages, slow test disk hint, optional
+  coverage, cleanups) were not applied under the frozen rule; see
+  [`round-04.md`](round-04.md).
 
-## 最终验证（commit `2f32f9cf`）
+## Final validation at commit `2f32f9cf`
 
-- `python3 -m pytest tests/models/glm_loop -q` → **75 passed, 1 skipped**
-  （skip 为显式 `RLK_RUN_GLM54_FULL_FIXTURE=1` 的完整 15-layer 慢测；需 ~80+ GB 磁盘）。
-- `python3 -m pytest tests/runtime/test_layout_compatibility.py tests/build -q` → **40 passed, 1 skipped**。
-- `python3 ci/run.py layout` → 退出码 0（40 passed, 1 skipped）。
-- `ruff check` → All checks passed；`ruff format --check` → 11 files already formatted。
-- tiny CLI 冒烟：`build --tiny --formats both`、`validate --roundtrip`（bf16/mxfp8 roundtrip bitwise 相等）、
-  `budget --format bf16 --device-gb 96 --json`（S3 verdict `fits`, 37.597 GiB）均通过（亦由
-  `test_cli_tiny_build_validate_roundtrip` 覆盖）。
-- 未执行：完整 15-layer fixture 生成/roundtrip（无 ≥100 GB 临时盘，未伪造）；H20 实测（无 GPU）；
-  `pre-commit`/`mypy`/`black`/`isort`（环境未安装且无网络）；与 row 01/03 真实依赖模块的联调
-  （PR #1401/#1407 尚未合入，本 base 使用自动检测的 compat fallback，接口按冻结设计对齐）。
+- `python3 -m pytest tests/models/glm_loop -q` → **75 passed, 1 skipped** (skip is explicit
+  `RLK_RUN_GLM54_FULL_FIXTURE=1` full 15-layer slow test; needs ~80+ GB disk).
+- `python3 -m pytest tests/runtime/test_layout_compatibility.py tests/build -q` → **40
+  passed, 1 skipped**.
+- `python3 ci/run.py layout` → exit code 0 (40 passed, 1 skipped).
+- `ruff check` → All checks passed; `ruff format --check` → 11 files already formatted.
+- Tiny CLI smoke: `build --tiny --formats both`, `validate --roundtrip` (bf16/mxfp8
+  roundtrip bitwise equal), `budget --format bf16 --device-gb 96 --json` (S3 verdict `fits`,
+  37.597 GiB) all passed (also covered by `test_cli_tiny_build_validate_roundtrip`).
+- Not executed: full 15-layer fixture generation/roundtrip (no ≥100 GB temporary disk, not
+  faked); H20 measurements (no GPU); `pre-commit`/`mypy`/`black`/`isort` (not installed and
+  no network at that time); integration with real row 01/03 dependencies (PRs #1401/#1407
+  unmerged; base uses auto-detected compat fallback aligned with frozen design).
 
-## 待主人/维护者确认事项（设计 §5 R1–R13，本轮按设计默认假设实现）
+## Post-review follow-up (2026-12-29, PR #1437)
 
-- **R1** 默认 synthetic weights（manifest/README/shard metadata 明确标记 `synthetic-v1`，不冒充官方）；
-  sliced 模式需 row 01 `verify_files`，默认拒绝未验证/未覆盖来源。
-- **R2** layer map `0–6→0–6`、`7–10→27–30`、`11–14→55–58`；**R3** indexer full 0,1,2,6,10,14；
-  **R4** expert `floor(e×256/16)=16e`；**R5** text-only、`num_nextn_predict_layers=0`、无 vision。
-- **R6** 存储 ~40.7 GB、建议 ≥100 GB；**R7** gate config `loop_damp_gates.*` ↔ shard
-  `loop_region_gate_1_*`、`_scale_inv` 命名；**R8** tiny reference 仅 topology/remap/loader/scale +
-  stand-in attention/router（数值 oracle 留 row 08/24/25）。
-- **R9** unquantized 全部先按 BF16 建模（FP32 router 为计算精度假设，官方 header 例外需按 pin 调整）；
-  **R10** #1401/#1407 合并后按最终接口重跑测试/重算 manifest（兼容层会自动切换到真实模块）；
-  **R11** synthetic MXFP8 使用 `mx_format` frozen block-32 规则，不声称与官方 release codes 等价。
-- **R12** H20 1 卡 96GB 未实测：S2/S3/S4 解析 fits，S5 解析 tight（~80.45 GiB，余量 ~0.016 GiB），
-  native smoke 拓扑/实际 RAM/磁盘需 H20/row 05 确认；**R13** synthetic loop gate 非零小权重/零 bias。
-- 其余未决项见设计文档 §5；实现审阅无遗留阻断问题。
+After the 2026-12-29 PR review (maxiaosong1124 review at 2026-12-29T08:44:22Z and
+Flink-ddd review at 2026-12-29T09:55:13Z), a follow-up revision landed on PR #1437
+(`feat/rfc1388-04-capacity-fixture`):
+
+- Fixed all 12 reported/verified mypy errors (capacity 3 + fixture 9); mypy over model,
+  validation fixtures, entrypoint, and tools reports clean.
+- Tightened `build_validation_report` checks: `REQUIRED_VALIDATION_CHECKS =
+  ("cpu_tests", "fixture_validate")`, strict bool values (non-bool raises `ValueError`),
+  missing required keys enter `missing_inputs` as `checks.<name>`, explicit `False` enters
+  `blocking_reasons` as `check_failed:<name>` with blocked priority; added positive/negative
+  tests.
+- `run_budget_cli` rejects `--scenario all` combined with `--measured-json` via
+  `parser.error` (covers both CLIs) and converts invalid JSON / bad values into clean
+  parser errors; added CLI tests including the `{"hbm_peak_gib": 50}` S5 override
+  reproduction.
+- **Major 4 Option A (owner-selected)**: replaced the `torch.randn`/`ndtri`-dependent
+  RNG with a deterministic CPU-dispatch-independent generator **v2** (`generate_normal_fp32`:
+  chunked `torch.rand` uniforms, clamp to `[1e-7, 1-1e-7]`, `torch.erfinv(2u-1)*sqrt(2)`;
+  chunk size 8,000,000 and byte-invariant). `GENERATOR_VERSION` is now
+  `glm54-fixture-generator.v2`; `tiny_reference._randn` reuses the same helper.
+  `rl_engine/models/glm_loop/fixture_manifest.json` and
+  `tests/fixtures/glm_loop/tiny_golden_hashes.json` were regenerated by the v2 generator
+  (payload bytes/sizes unchanged: tiny bf16 1,217,028 B, mxfp8 650,580 B; payload/manifest
+  hashes changed; bf16 payload `f60568a0…`, mxfp8 `c907f732…`). Manifest, README,
+  build report, and code record only generator v2 metadata; environment-specific
+  constraints are not recorded or checked.
+- **Cross-dispatch regression test**: a subprocess test runs tiny golden generation and a
+  normal sample under `ATEN_CPU_CAPABILITY=default`, `avx2`, and `avx512` (host-supported
+  combinations; all three on this host) and asserts identical golden dicts, sample
+  hashes, and chunk invariance, plus equality with the committed golden. Result:
+  `DEFAULT`, `AVX2`, and `AVX512` produce identical tiny golden/manifest/shard hashes
+  (`bf16` payload `f60568a0…`, `mxfp8` payload `c907f732…`), and the committed golden
+  matches under all three.
+- Minor 5: `cmd_build` pre-checks fresh output layout and rejects mixed layouts before
+  writing; `_format_roots` rejects root manifest + subdirectory mixtures; added CLI tests.
+- Minor 6: `tiny_reference` validates non-bool integer token IDs before tensor
+  construction and validates routing stream rows with `validate_expert_ids` before
+  comparison; fractional/boolean/out-of-range counterexamples tested.
+- Minor 7: full 15-layer slow test skip hint updated to ≥100 GB (original ~40.7 GB +
+  round-trip copies ~40.7 GB = ≥81.4 GB payload) plus programmatic `shutil.disk_usage`
+  guard; guard tests added.
+- Additional cleanup: writer releases previous unit `pairs/filtered/tensor` references
+  before next provider; `_parse_device` rejects bool/non-numeric values;
+  `analyze_capacity` validates provenance and seed; human budget output shows measured
+  peak beside analytic total; `json.loads` errors handled.
+- **#497 layout split**: model package `rl_engine/models/glm_loop/` now keeps only frozen
+  model specification (`spec.py`), slot topology contract (`topology.py`), committed golden
+  manifest, and thin compatibility aliases; fixture generation/validation/remap/capacity/
+  tiny reference live under `rl_engine/validation/fixtures/glm_loop/`; CLI implementation
+  lives in `rl_engine/entrypoints/glm54_fixture.py`; `tools/weights/build_glm54_fixture.py`
+  is a thin launcher. Alias modules re-export the same canonical module objects (no
+  duplicated implementation).
+- **Documentation**: design docs, onepager text/SVG, design review records, implementation
+  review records, and this summary translated to English; technical data/evidence/
+  conclusions preserved and updated for the new layout and Option A deterministic v2 generator.
+- **Validation after follow-up (local CPU)**:
+  - `python3 -m pytest tests/models/glm_loop -q` → **89 passed, 1 skipped** (skip is the
+    opt-in full 15-layer slow test; slow suite not run).
+  - `python3 -m pytest tests/runtime/test_layout_compatibility.py tests/build -q` →
+    **40 passed, 1 skipped**.
+  - `python3 ci/run.py layout` → exit 0 (40 passed, 1 skipped).
+  - `ruff check` / `ruff format --check` on changed paths → clean (19 files formatted);
+    `pre-commit run --files` on changed code and docs → all hooks passed.
+  - `mypy --ignore-missing-imports` on `rl_engine/models/glm_loop`,
+    `rl_engine/validation/fixtures/glm_loop`, `rl_engine/entrypoints/glm54_fixture.py`,
+    `tools/weights/build_glm54_fixture.py` → **0 errors** (13 files); full `rl_engine/`
+    still reports 71 pre-existing errors in 20 unrelated files (baseline was 83/22; the
+    12 PR errors are gone).
+  - Tiny CLI smoke: `build --tiny --formats both`, `validate --roundtrip` (bf16/mxfp8
+    round-trip bitwise equal), `budget --json` (`S3` `fits`, 37.597 GiB; `--scenario all`
+    gives S2/S3/S4 `fits`, S5 `tight`).
+  - Cross-`ATEN_CPU_CAPABILITY`: `default`/`avx2`/`avx512` tiny golden payload/manifest/
+    shard hashes identical and equal to committed v2 golden; `generate_normal_fp32`
+    chunk-invariance (64/997/8,000,000) verified.
+- Still **pending**: full 15-layer fixture regeneration/round-trip with generator v2 and
+  H20 measurements (current environment has no GPU and no ≥100 GB disk budget); the
+  earlier v1 full-fixture result is historical and must be regenerated with v2.
+
+## Owner/maintainer open items (design §5 R1–R13, implemented with design defaults)
+
+- **R1** default synthetic weights (manifest/README/shard metadata explicitly marked
+  `synthetic-v1`, never official); sliced mode requires row 01 `verify_files` and rejects
+  unverified/uncovered sources by default.
+- **R2** layer map `0–6→0–6`, `7–10→27–30`, `11–14→55–58`; **R3** indexer full
+  0,1,2,6,10,14; **R4** expert `floor(e×256/16)=16e`; **R5** text-only,
+  `num_nextn_predict_layers=0`, no vision.
+- **R6** storage ~40.7 GB, recommend ≥100 GB; **R7** gate config `loop_damp_gates.*` ↔
+  shard `loop_region_gate_1_*`, `_scale_inv` naming; **R8** tiny reference only
+  topology/remap/loader/scale + stand-in attention/router (numerical oracle reserved for
+  rows 08/24/25).
+- **R9** unquantized all modeled BF16 first (FP32 router is compute precision assumption;
+  official header exceptions per pin); **R10** after #1401/#1407 merge rerun tests/recompute
+  manifest per final interfaces (compat layer auto-switches to real modules); **R11**
+  synthetic MXFP8 uses `mx_format` frozen block-32 rules, no claim of identical official
+  release codes.
+- **R12** H20 single-card 96GB not measured: S2/S3/S4 analytic fits, S5 analytic tight
+  (~80.45 GiB, headroom ~0.016 GiB), native smoke topology/actual RAM/disk require H20/row
+  05; **R13** synthetic loop gate nonzero small weights/zero bias.
+- **R14** CPU dispatch independence: Option A deterministic generator v2 (chunked
+  `torch.rand` + clamp + `erfinv`); bytes identical across `default`/`avx2`/`avx512`;
+  manifest/tiny golden recomputed with v2; full 15-layer regeneration and H20 acceptance
+  pending.
+- Remaining open items in design §5; implementation review has no outstanding blocking
+  issues.
