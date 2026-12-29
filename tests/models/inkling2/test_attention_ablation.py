@@ -6,7 +6,6 @@ import torch
 
 from rl_engine.models.inkling2.full_attention import full_attention_cuda
 
-
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
 
 

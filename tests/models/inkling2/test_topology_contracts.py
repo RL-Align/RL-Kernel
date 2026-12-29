@@ -5,8 +5,8 @@ import pytest
 
 from rl_engine.models.inkling2.topology_contracts import (
     InklingTopology,
-    TopologyEvidence,
     TopologyContractError,
+    TopologyEvidence,
     assess_deferred_parallelism,
     qualify_tp_ep,
 )

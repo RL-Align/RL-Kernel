@@ -65,7 +65,7 @@ def full_attention(
     query_fp32 = query.float().transpose(1, 2)
     key_fp32 = key_gqa.float().transpose(1, 2)
     value_fp32 = value_gqa.float().transpose(1, 2)
-    attention_scale = float(scale) if scale is not None else dim**-0.5
+    attention_scale = float(scale) if scale is not None else dim ** -0.5
     scores = torch.matmul(query_fp32, key_fp32.transpose(-2, -1)) * attention_scale
     if bias is not None:
         scores = scores + bias
@@ -250,7 +250,7 @@ def full_attention_cuda(
             raise ValueError("document IDs must match query and key batch/sequence dimensions")
         query_documents = query_documents.to(device=query.device, dtype=torch.int64).contiguous()
         key_documents = key_documents.to(device=query.device, dtype=torch.int64).contiguous()
-    attention_scale = float(scale) if scale is not None else dim**-0.5
+    attention_scale = float(scale) if scale is not None else dim ** -0.5
     return _NativeFullAttentionFunction.apply(
         query,
         key,
