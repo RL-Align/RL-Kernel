@@ -80,6 +80,7 @@ def test_distinct_sigmas_follow_each_sample(latents, method):
     [
         ("sde", [[0.5], [0.5], [0.5]], 0.4, "scalar or"),
         ("sde", 1.0, 0.9, "requires the scheduler"),
+        ("sde", 0.999999, 0.9, "requires the scheduler"),
         ("cps", 0.5, 0.0, "positive sigma_next"),
     ],
 )
@@ -94,6 +95,25 @@ def test_invalid_tensor_step_inputs(latents, method, sigma, sigma_next, error):
         )
 
 
+def test_sde_near_unit_sigma_uses_the_scheduler_guard(latents):
+    current = torch.tensor([1.0, 0.999999, 0.9999], dtype=torch.float32)
+    following = torch.full_like(current, 0.5)
+    sigma_max = torch.tensor(0.75, dtype=torch.float32)
+    noise_level = 0.7
+    result = score_tensor_step(
+        *latents,
+        sigma=current,
+        sigma_next=following,
+        sigma_max=sigma_max,
+        noise_level=noise_level,
+        sde_type="sde",
+    )
+    guarded = torch.tensor([0.75, 0.75, 0.9999], dtype=torch.float32)
+    expected = torch.sqrt(current / (1 - guarded)) * noise_level
+    _assert_fp32_bits(result.std_dev_t, expected)
+    _assert_fp32_bits(result.noise_scale, expected * torch.sqrt(current - following))
+
+
 @pytest.mark.parametrize("method", ["sde", "cps"])
 @pytest.mark.parametrize(
     "device",
@@ -104,22 +124,26 @@ def test_invalid_tensor_step_inputs(latents, method, sigma, sigma_next, error):
         ),
     ],
 )
-def test_edge_t2i_log_prob_bits_do_not_depend_on_batch_size(method, device):
+@pytest.mark.parametrize("transpose", [False, True])
+def test_edge_t2i_log_prob_bits_do_not_depend_on_batch_size(method, device, transpose):
     generator = torch.Generator(device="cpu").manual_seed(0)
     shape = (8, 48, 1, 32, 32)
     sample, velocity, noise = (
         torch.randn(shape, generator=generator, dtype=torch.float32).to(device) for _ in range(3)
     )
     observed = sample + 0.1 * noise
+    inputs = sample, velocity, observed
+    if transpose:
+        inputs = tuple(tensor.transpose(-1, -2) for tensor in inputs)
     options = {
         "sigma": torch.tensor(0.75, dtype=torch.float32, device=device),
         "sigma_next": torch.tensor(0.67, dtype=torch.float32, device=device),
         "noise_level": 0.9,
         "sde_type": method,
     }
-    inputs = sample, velocity, observed
+    contiguous = tuple(tensor.contiguous() for tensor in inputs)
     single = [
-        score_tensor_step(*(tensor[i : i + 1] for tensor in inputs), **options).log_prob
+        score_tensor_step(*(tensor[i : i + 1] for tensor in contiguous), **options).log_prob
         for i in range(shape[0])
     ]
     expected = torch.cat(single)
