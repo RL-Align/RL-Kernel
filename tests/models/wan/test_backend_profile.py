@@ -73,8 +73,11 @@ def test_requires_concrete_identities():
             replace(CUDA, software_versions={**CUDA.software_versions, key: "unknown"})
     with pytest.raises(ValueError, match="BF16"):
         replace(CUDA, parameter_dtype="fp32")
-    with pytest.raises(ValueError, match="unknown feature shape"):
-        replace(PROFILE, operators={OP: replace(REQUEST, feature_shape=(-1, 3072))})
+    for shape in ((), (-1, 3072)):
+        with pytest.raises(ValueError, match="unknown feature shape"):
+            replace(PROFILE, operators={OP: replace(REQUEST, feature_shape=shape)})
+    with pytest.raises(ValueError, match="unsupported dtype"):
+        replace(PROFILE, operators={OP: replace(REQUEST, dtype="int8")})
     with pytest.raises(ValueError, match="invalid topology"):
         replace(PROFILE, operators={OP: replace(REQUEST, topology={"tp": 0})})
     for kernel in ("", "auto", "rlkernel.gemm.unidentified"):
