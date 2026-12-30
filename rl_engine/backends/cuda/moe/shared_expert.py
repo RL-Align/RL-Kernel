@@ -17,6 +17,7 @@ from rl_engine.backends.extension import _C
 from rl_engine.backends.shared.triton.gemm import det_gemm
 from rl_engine.contracts.operators.shared_expert import (
     BACKEND_ID,
+    FP32_BACKEND_ID,
     HIDDEN_SIZE,
     INTERMEDIATE_SIZE,
     validate_shared_expert,
@@ -43,13 +44,21 @@ def _pack_shared_weights(G, U, D, GU, DT, H: tl.constexpr, MID: tl.constexpr, BL
     tl.store(DT + src, tl.trans(d))
 
 
-def _project(a: Tensor, b: Tensor, dtype: torch.dtype = torch.float32) -> Tensor:
-    """Keep forward_fp32's K order and convert leaf gradients only at the store."""
+def _project(
+    a: Tensor, b: Tensor, dtype: torch.dtype = torch.float32, *, bf16_dot: bool = False
+) -> Tensor:
+    """Use BF16 operands only for the packed gate/up projection. Accumulate in FP32."""
     m, k = a.shape
     n = b.size(1)
     # Only the independent output tiles vary. Small token batches and the
     # single-row scalar weight gradient need more tiles to fill a Hopper.
-    if m <= 64 or (m <= 128 and n == INTERMEDIATE_SIZE):
+    if bf16_dot:
+        # Both operands already have BF16 storage. Keep the same K traversal
+        # for every token, including single-token decode and graph replay.
+        bm = 64 if m <= 1024 else 128
+        bn = 64 if m <= 512 else 128
+        warps = 4
+    elif m <= 64 or (m <= 128 and n == INTERMEDIATE_SIZE):
         bm, bn, warps = 16, 16, 1
     elif m <= 512 and n == INTERMEDIATE_SIZE:
         bm, bn, warps = 32, 32, 2
@@ -78,21 +87,23 @@ def _project(a: Tensor, b: Tensor, dtype: torch.dtype = torch.float32) -> Tensor
         1,
         BLOCK_M=bm,
         BLOCK_N=bn,
-        BLOCK_K=32,
-        PROMOTE_INPUTS=True,
+        BLOCK_K=64 if bf16_dot else 32,
+        PROMOTE_INPUTS=not bf16_dot,
         num_warps=warps,
     )
     return out
 
 
-def _mlp_forward(x, gate, up, down):
+def _mlp_forward(x, gate, up, down, *, backend_id):
+    if backend_id not in (BACKEND_ID, FP32_BACKEND_ID):
+        raise ValueError(f"Unknown shared_expert backend: {backend_id}")
     # Read the live weights on every invocation, including graph replay.
     h, i, block = HIDDEN_SIZE, INTERMEDIATE_SIZE, 32
     packed = gate.new_empty((h, 2 * i))
     dt_dtype = torch.float32 if x.size(0) > _SMALL_BATCH_ROWS else down.dtype
     dt = down.new_empty((i, h), dtype=dt_dtype)
     _pack_shared_weights[(i // block, h // block)](gate, up, down, packed, dt, h, i, block)
-    gu = _project(x, packed)
+    gu = _project(x, packed, bf16_dot=backend_id == BACKEND_ID)
     del packed
     activation = _C.swiglu_packed_forward(gu)
     return gu, activation, _project(activation, dt)
@@ -100,15 +111,16 @@ def _mlp_forward(x, gate, up, down):
 
 class _SharedExpert(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, gate, up, down, scalar):
+    def forward(ctx, x, gate, up, down, scalar, backend_id):
+        ctx.backend_id = backend_id
         if x.size(0) == 0:
             ctx.save_for_backward(x, gate, up, down, scalar)
             return torch.empty_like(x)
 
-        gu, activation, branch = _mlp_forward(x, gate, up, down)
+        gu, activation, branch = _mlp_forward(x, gate, up, down, backend_id=backend_id)
         output, probability = gate_forward(x, scalar, branch)
 
-        nx, ng, nu, nd, nq = ctx.needs_input_grad
+        nx, ng, nu, nd, nq, _ = ctx.needs_input_grad
         need_gu = nx or ng or nu
         ctx.save_for_backward(
             x if ng or nu or nq else None,
@@ -126,7 +138,7 @@ class _SharedExpert(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dy):
-        nx, ng, nu, nd, nq = ctx.needs_input_grad
+        nx, ng, nu, nd, nq, _ = ctx.needs_input_grad
         if dy.size(0) == 0:
             x, *weights = ctx.saved_tensors
             return (
@@ -135,6 +147,7 @@ class _SharedExpert(torch.autograd.Function):
                     torch.zeros_like(w) if need else None
                     for w, need in zip(weights, (ng, nu, nd, nq), strict=True)
                 ),
+                None,
             )
 
         x, gate, up, down, scalar, gu, activation, branch, probability = ctx.saved_tensors
@@ -168,14 +181,15 @@ class _SharedExpert(torch.autograd.Function):
                 if nx:
                     dx = input_gradient(_project(dg, gate), _project(du, up), dz, scalar)
                     kernels += "+_shared_input_grad"
-        record_backward("shared_expert", kernel_id=kernels, impl=BACKEND_ID, family="cuda")
-        return dx, dwg, dwu, dwd, dwq
+        record_backward("shared_expert", kernel_id=kernels, impl=ctx.backend_id, family="cuda")
+        return dx, dwg, dwu, dwd, dwq, None
 
 
 class SharedExpertOp:
-    """Single-device Qwen3.6 arithmetic with FP32 intermediates and BF16 boundaries."""
+    """Original profile with FP32 operands in all projections."""
 
     op_class = "reduction"
+    backend_id = FP32_BACKEND_ID
 
     def __call__(
         self,
@@ -206,4 +220,11 @@ class SharedExpertOp:
             return _SharedExpert.apply(
                 x.resolve_neg().contiguous(),
                 *(w.resolve_neg().contiguous() for w in weights),
+                self.backend_id,
             )
+
+
+class BF16GateUpSharedExpertOp(SharedExpertOp):
+    """Default Hopper profile with BF16 gate/up products and FP32 intermediates."""
+
+    backend_id = BACKEND_ID

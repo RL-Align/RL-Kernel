@@ -98,7 +98,7 @@ def _case(tokens, warmup, samples):
         x, gate, up, down, scalar = inputs
 
         def mlp():
-            return _mlp_forward(x, gate, up, down)[2]
+            return _mlp_forward(x, gate, up, down, backend_id=BACKEND_ID)[2]
 
         with torch.no_grad():
             branch = mlp()

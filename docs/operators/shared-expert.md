@@ -46,12 +46,13 @@ returns an empty input gradient and zeros for every requested weight gradient.
 
 ## Dispatch and arithmetic
 
-The registered CUDA implementation is
-`rlkernel.moe.shared_expert.cuda.fp32.v1` for training and rollout on a
-single SM90 device with tensor parallel size one. The entry point requires
-Triton and the packed SwiGLU forward and backward symbols in `rl_engine._C`.
-An unavailable kernel, unsupported platform, shape or dtype raises an error.
-There is no fallback to a different arithmetic profile.
+The public entry point selects `rlkernel.moe.shared_expert.cuda.bf16_gate_up.v1`
+for both training and rollout on a single SM90 device with tensor parallel size
+one. The semantic registry also accepts an explicit request for the original
+`rlkernel.moe.shared_expert.cuda.fp32.v1` profile. Use the **same backend ID**
+in both phases. The two profiles can produce different BF16 outputs even on
+identical rows. Neither falls back to the other. Both require Triton and the
+packed SwiGLU forward and backward symbols in `rl_engine._C`.
 
 ```text
 G = X @ Wg.T              U = X @ Wu.T
@@ -60,14 +61,21 @@ z = X @ Wq.T              p = sigmoid(z)
 S = BF16(B * p)
 ```
 
-This profile keeps **all internal values in FP32**, including the down
-projection, logit, probability and cotangents. A single kernel transposes the
-three live MLP weights and packs gate and up side by side on every forward,
-including CUDA Graph replay. Above 256 rows it promotes the transposed down
-weight to FP32 during packing. The projections use the same Triton kernel as
-`TritonDetGemmOp.forward_fp32` with fixed K steps of 32, TF32 disabled and
-no split-K. Output tiles vary with shape to expose more parallelism for
-short inputs. Packed CUDA SwiGLU operates on FP32 rows.
+A single kernel transposes the three live MLP weights and packs gate and up
+side by side on every forward, including CUDA Graph replay. Above 256 rows it
+promotes the transposed down weight to FP32 during packing.
+
+| Projection | Default `bf16_gate_up.v1` | Explicit `fp32.v1` |
+| --- | --- | --- |
+| Packed gate and up | BF16 Tensor Core operands, FP32 accumulation, K step 64 | FP32 operands and accumulation, K step 32 |
+| Down and backward GEMMs | FP32 operands and accumulation, K step 32 | FP32 operands and accumulation, K step 32 |
+
+Both profiles disable TF32 and split-K. Each output tile traverses the
+full reduction dimension in order. Only the output tile dimensions change
+with batch size. The default uses BF16 operands where the inputs and weights
+already have that dtype. It stores the gate and up projections in FP32 for
+packed SwiGLU and keeps the activation, down projection, logit, probability
+and intermediate gradients in FP32.
 A Triton program owns a complete 2048-channel row, reduces the scalar
 projection in 11 adjacent-pair levels and applies the sigmoid and product.
 The BF16 output rounds to nearest with ties to even.
@@ -108,7 +116,11 @@ each element. The forward uses `atol=0.05, rtol=0.02`, and the gradients
 use `atol=0.10, rtol=0.02`.
 
 The tests compare raw bits across repeats, grad-enabled and no-grad forwards,
-neighboring tokens, padding, permutations and chunking. Other cases cover
+neighboring tokens, padding, permutations and chunking. For each backend the
+tests also compare full training forwards with chunked inference and single-row
+CUDA Graph replay. The mixed profile checks a fixed BF16 dot tile across the
+512- and 1024-row boundaries. The original profile checks the exact reduction
+order of `TritonDetGemmOp.forward_fp32`. Other cases cover
 gate saturation, projection cancellation, parameter views, partial gradients,
 CUDA Graph replay, and one addition of the shared contribution. With
 Transformers installed, a locally constructed `Qwen3_5MoeSparseMoeBlock`

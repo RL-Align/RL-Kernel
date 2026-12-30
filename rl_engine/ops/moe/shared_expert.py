@@ -18,6 +18,7 @@ def shared_expert(
 
     Inputs are BF16 on one Hopper. Pass [T,2048] rows, [512,2048] gate and
     up weights, [2048,512] down weights and a separate [1,2048] gate vector.
+    Gate/up use BF16 products with FP32 accumulation in both training and rollout.
     Add the returned [T,2048] tensor once to the restored routed result.
     """
     if not isinstance(x, Tensor):

@@ -181,6 +181,9 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_NATIVE_SWIGLU = "rl_engine.kernels.ops.pytorch.activation.swiglu.NativeSwiGLUOp"
     CUDA_SILU = "rl_engine.kernels.ops.cuda.activation.swiglu.SiLUCudaOp"
     CUDA_SHARED_EXPERT = "rl_engine.backends.cuda.moe.shared_expert.SharedExpertOp"
+    CUDA_SHARED_EXPERT_BF16_GATE_UP = (
+        "rl_engine.backends.cuda.moe.shared_expert.BF16GateUpSharedExpertOp"
+    )
     CUDA_SWIGLU = "rl_engine.kernels.ops.cuda.activation.swiglu.SwiGLUCudaOp"
     ASCEND_SWIGLU = "rl_engine.kernels.ops.ascend.activation.swiglu.SwiGLUAscendOp"
     ASCEND_SILU = "rl_engine.kernels.ops.ascend.activation.silu.SiLUAscendOp"
@@ -215,6 +218,30 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_NATIVE_EMBEDDING = "rl_engine.kernels.ops.pytorch.linear.embedding.NativeEmbeddingOp"
     CUDA_SM90_LM_HEAD = "rl_engine.kernels.ops.cuda.linear.lm_head.SM90LMHeadOp"
     CUDA_SM90_EMBEDDING = "rl_engine.kernels.ops.cuda.linear.embedding.SM90EmbeddingOp"
+
+
+def _shared_expert_descriptor(
+    backend_id: str, backend: OpBackend, algorithm: str
+) -> OperatorBackendDescriptor:
+    return OperatorBackendDescriptor(
+        semantic_op="shared_expert",
+        backend_id=backend_id,
+        supported_targets=frozenset({"rollout", "training"}),
+        supported_devices=frozenset({"cuda"}),
+        supported_dtypes=frozenset({"bfloat16"}),
+        supported_topologies={"world_size": (1,), "tensor_parallel_size": (1,)},
+        determinism_or_alignment_properties={
+            "algorithm": algorithm,
+            "architecture": "sm90",
+            "batch_invariant": True,
+            "deterministic": True,
+            "strict_observable": True,
+        },
+        lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+        implementation_class_or_factory=backend.value,
+        fallback_policy=OperatorFallbackPolicy.ERROR,
+        version_or_build_fingerprint=backend_id,
+    )
 
 
 def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
@@ -366,24 +393,15 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             fallback_policy=OperatorFallbackPolicy.RUNTIME_MANAGED,
             version_or_build_fingerprint="runtime-native-ffn-unresolved-v1",
         ),
-        OperatorBackendDescriptor(
-            semantic_op="shared_expert",
-            backend_id=shared_expert.BACKEND_ID,
-            supported_targets=frozenset({"rollout", "training"}),
-            supported_devices=frozenset({"cuda"}),
-            supported_dtypes=frozenset({"bfloat16"}),
-            supported_topologies={"world_size": (1,), "tensor_parallel_size": (1,)},
-            determinism_or_alignment_properties={
-                "algorithm": "fp32_swiglu_shared_gate_pairwise",
-                "architecture": "sm90",
-                "batch_invariant": True,
-                "deterministic": True,
-                "strict_observable": True,
-            },
-            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
-            implementation_class_or_factory=OpBackend.CUDA_SHARED_EXPERT.value,
-            fallback_policy=OperatorFallbackPolicy.ERROR,
-            version_or_build_fingerprint=shared_expert.BACKEND_ID,
+        _shared_expert_descriptor(
+            shared_expert.BACKEND_ID,
+            OpBackend.CUDA_SHARED_EXPERT_BF16_GATE_UP,
+            "bf16_gate_up_fp32_swiglu_shared_gate_pairwise",
+        ),
+        _shared_expert_descriptor(
+            shared_expert.FP32_BACKEND_ID,
+            OpBackend.CUDA_SHARED_EXPERT,
+            "fp32_swiglu_shared_gate_pairwise",
         ),
     )
 
@@ -632,7 +650,7 @@ class KernelRegistry:
                     OpBackend.TRITON_SILU,
                     OpBackend.PYTORCH_NATIVE_SILU,
                 ],
-                "shared_expert": [OpBackend.CUDA_SHARED_EXPERT],
+                "shared_expert": [OpBackend.CUDA_SHARED_EXPERT_BF16_GATE_UP],
                 "swiglu": [
                     OpBackend.CUDA_SWIGLU,
                     OpBackend.TRITON_SWIGLU,

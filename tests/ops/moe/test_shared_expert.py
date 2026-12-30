@@ -6,7 +6,11 @@ import pytest
 import torch
 
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
-from rl_engine.contracts.operators.shared_expert import BACKEND_ID, validate_shared_expert
+from rl_engine.contracts.operators.shared_expert import (
+    BACKEND_ID,
+    FP32_BACKEND_ID,
+    validate_shared_expert,
+)
 from rl_engine.ops.autograd.backward_runtime import snapshot_backward_runtime
 from rl_engine.ops.moe.shared_expert import shared_expert
 from rl_engine.reference.moe.shared_expert import shared_expert_reference
@@ -24,27 +28,33 @@ HOPPER = (
 hopper = pytest.mark.skipif(not HOPPER, reason="requires NVIDIA Hopper")
 
 
+def _resolve(session, backend_id, target="training", device="cuda", dtype="bfloat16", tp=1):
+    return session.resolve(
+        semantic_op="shared_expert",
+        requested_backend=backend_id,
+        target=target,
+        requirements=OperatorRequirements(
+            device=device,
+            dtype=dtype,
+            topology={"world_size": 1, "tensor_parallel_size": tp},
+            alignment_properties={"deterministic": True, "batch_invariant": True},
+        ),
+    )
+
+
 def test_registry_rejects_unsupported_dispatch(monkeypatch):
     registry = KernelRegistry()
-
-    def resolve(target="training", device="cuda", dtype="bfloat16", tp=1):
-        return registry.semantic.session().resolve(
-            semantic_op="shared_expert",
-            requested_backend=BACKEND_ID,
-            target=target,
-            requirements=OperatorRequirements(
-                device=device,
-                dtype=dtype,
-                topology={"world_size": 1, "tensor_parallel_size": tp},
-                alignment_properties={"deterministic": True, "batch_invariant": True},
-            ),
-        )
-
-    for target in ("training", "rollout"):
-        assert resolve(target).descriptor.backend_id == BACKEND_ID
-    for kw in ({"device": "cpu"}, {"device": "rocm"}, {"dtype": "float32"}, {"tp": 2}):
-        with pytest.raises(OperatorResolutionError):
-            resolve(**kw)
+    session = registry.semantic.session()
+    assert BACKEND_ID != FP32_BACKEND_ID
+    for backend_id in (BACKEND_ID, FP32_BACKEND_ID):
+        for target in ("training", "rollout"):
+            descriptor = _resolve(session, backend_id, target).descriptor
+            assert descriptor.backend_id == descriptor.version_or_build_fingerprint == backend_id
+        for kw in ({"device": "cpu"}, {"device": "rocm"}, {"dtype": "float32"}, {"tp": 2}):
+            with pytest.raises(OperatorResolutionError):
+                _resolve(session, backend_id, **kw)
+    with pytest.raises(OperatorResolutionError):
+        _resolve(session, "unknown")
     with pytest.raises(RuntimeError, match="shared_expert"):
         shared_expert(*(torch.empty(0, 4) for _ in range(5)))
     monkeypatch.setattr(registry, "_load_backend", lambda _: None)
@@ -210,13 +220,87 @@ def test_projection_tiles_preserve_fixed_fp32_order(n):
     fixed = TritonDetGemmOp().forward_fp32
     gu = fixed(x, torch.cat((wg.T, wu.T), dim=1))
     a = _C.swiglu_packed_forward(gu)
-    _bits(_mlp_forward(x, wg, wu, wd), (gu, a, fixed(a, wd.T)))
+    _bits(_mlp_forward(x, wg, wu, wd, backend_id=FP32_BACKEND_ID), (gu, a, fixed(a, wd.T)))
 
     # The weight VJPs read transposed FP32 views and only round at the store.
     db = dy.float()
     _bits((_project(db, wd),), (fixed(db, wd),))
     for left, right in ((db.T, a), (gu.T, x), (gu[:, :1].contiguous().T, x)):
         _bits((_project(left, right, BF),), (fixed(left, right).bfloat16(),))
+
+
+@hopper
+@pytest.mark.parametrize("n", [1, 511, 512, 513, 1023, 1024, 1025, 4096])
+def test_bf16_gate_up_matches_fixed_tile_and_keeps_fp32_intermediates(n):
+    from rl_engine.backends.cuda.moe.shared_expert import _mlp_forward
+    from rl_engine.backends.extension import _C
+    from rl_engine.backends.shared.triton.gemm import TritonDetGemmOp, det_gemm
+
+    x, wg, wu, wd, *_ = _inputs(n)
+    packed = torch.cat((wg.T, wu.T), dim=1).contiguous()
+    width = packed.size(1)
+    gu = x.new_empty((n, width), dtype=torch.float32)
+    # Use a fixed 64x64 reference tile across both output tile transitions.
+    det_gemm._det_gemm_fp32_kernel[((n + 63) // 64, width // 64)](
+        x,
+        packed,
+        gu,
+        n,
+        width,
+        H,
+        *x.stride(),
+        *packed.stride(),
+        *gu.stride(),
+        BLOCK_M=64,
+        BLOCK_N=64,
+        BLOCK_K=64,
+        PROMOTE_INPUTS=False,
+        num_warps=4,
+    )
+    a = _C.swiglu_packed_forward(gu)
+    down = TritonDetGemmOp().forward_fp32(a, wd.T)
+    _bits(_mlp_forward(x, wg, wu, wd, backend_id=BACKEND_ID), (gu, a, down))
+
+
+@hopper
+@pytest.mark.parametrize("backend_id", [BACKEND_ID, FP32_BACKEND_ID])
+def test_training_and_rollout_resolve_the_same_arithmetic(backend_id):
+    session = KernelRegistry().semantic.session()
+    train = session.instantiate(_resolve(session, backend_id, "training"))
+    rollout = session.instantiate(_resolve(session, backend_id, "rollout"))
+    assert train.backend_id == rollout.backend_id == backend_id
+    args = _inputs(1025)
+    *inputs, dy = args
+    leaves = [t.detach().requires_grad_() for t in inputs]
+    y = train(*leaves)
+    out = (y.detach(), *torch.autograd.grad(y, leaves, dy))
+    assert snapshot_backward_runtime()["shared_expert"]["impl"] == backend_id
+    _accuracy(out, args)
+    with torch.inference_mode():
+        x, *weights = inputs
+        chunks = [rollout(part, *weights) for part in x.split(512)]
+        _bits((torch.cat(chunks),), out[:1])
+        # Replay single-token decode with changing input rows and fixed weights.
+        token = x[:1].clone()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                rollout(token, *weights)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = rollout(token, *weights)
+        for i in (0, 512, 1024):
+            token.copy_(x[i : i + 1])
+            graph.replay()
+            _bits((captured,), (out[0][i : i + 1],))
+        default = shared_expert(*inputs)
+        if backend_id == BACKEND_ID:
+            _bits((default,), out[:1])
+        else:
+            # This fixture distinguishes the two profiles after the BF16 store.
+            assert not torch.equal(default, out[0])
 
 
 @hopper
@@ -382,6 +466,8 @@ def test_reject_unsupported_profile_and_missing_kernels(monkeypatch):
     from rl_engine.backends.cuda.moe import shared_expert as backend
 
     x, wg, wu, wd, wq, _ = _inputs(0)
+    with pytest.raises(ValueError, match="Unknown shared_expert backend"):
+        backend._mlp_forward(x, wg, wu, wd, backend_id="unknown")
     with pytest.raises(TypeError, match="BF16"):
         shared_expert(*(t.float() for t in (x, wg, wu, wd, wq)))
     with pytest.raises(ValueError, match="width"):

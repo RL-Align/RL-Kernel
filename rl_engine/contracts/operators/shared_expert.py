@@ -5,7 +5,8 @@
 import torch
 from torch import Tensor
 
-BACKEND_ID = "rlkernel.moe.shared_expert.cuda.fp32.v1"
+BACKEND_ID = "rlkernel.moe.shared_expert.cuda.bf16_gate_up.v1"
+FP32_BACKEND_ID = "rlkernel.moe.shared_expert.cuda.fp32.v1"
 HIDDEN_SIZE = 2048
 INTERMEDIATE_SIZE = 512
 
