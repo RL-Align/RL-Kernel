@@ -327,6 +327,11 @@ class Hy41EngramEmbedding(nn.Module):
         for v in self.head_vocab_sizes[:-1]:
             offsets.append(offsets[-1] + v)
         self.register_buffer("offsets", torch.tensor(offsets, dtype=torch.int64), persistent=False)
+        self.register_buffer(
+            "head_vocab_sizes_tensor",
+            torch.tensor(self.head_vocab_sizes, dtype=torch.int64),
+            persistent=False,
+        )
 
         if self.host_offload:
             weight_data = torch.empty((total_rows, self.head_dim), dtype=dtype, device="cpu")
@@ -346,9 +351,11 @@ class Hy41EngramEmbedding(nn.Module):
         target_device = hash_ids.device
         table_device = self.weight.device
         offsets = self.offsets.to(device=table_device)
+        head_sizes = self.head_vocab_sizes_tensor.to(device=table_device)
         local_ids = hash_ids.detach().to(device=table_device, dtype=torch.int64)
-        valid = local_ids >= 0
-        flat_idx = local_ids.clamp_min(0) + offsets[None, :]
+        valid = (local_ids >= 0) & (local_ids < head_sizes[None, :])
+        safe_local = torch.where(valid, local_ids, torch.zeros_like(local_ids))
+        flat_idx = safe_local + offsets[None, :]
         gathered = F.embedding(flat_idx, self.weight)
         if not bool(valid.all()):
             gathered = gathered.masked_fill(~valid.unsqueeze(-1), 0.0)
@@ -620,12 +627,38 @@ def hy41_engram_4stream_inject(
         raise ValueError(f"keys shape {tuple(keys.shape)} != {(t_size, hc_mult, h_dim)}")
     if value.shape != (t_size, h_dim):
         raise ValueError(f"value shape {tuple(value.shape)} != {(t_size, h_dim)}")
+    if norm_key_weight.shape != (hc_mult, h_dim):
+        raise ValueError(
+            f"norm_key_weight shape {tuple(norm_key_weight.shape)} != {(hc_mult, h_dim)}"
+        )
+    if norm_query_weight.shape != (hc_mult, h_dim):
+        raise ValueError(
+            f"norm_query_weight shape {tuple(norm_query_weight.shape)} != {(hc_mult, h_dim)}"
+        )
+    if unified_pre_gamma.shape != (h_dim,):
+        raise ValueError(f"unified_pre_gamma shape {tuple(unified_pre_gamma.shape)} != {(h_dim,)}")
+    if unified_per_hc_scales.shape != (hc_mult, h_dim):
+        raise ValueError(
+            f"unified_per_hc_scales shape {tuple(unified_per_hc_scales.shape)} != "
+            f"{(hc_mult, h_dim)}"
+        )
     if ple_mask.dtype != torch.bool or ple_mask.shape != (t_size,):
         raise ValueError(
             f"ple_mask must be bool[T={t_size}], got {ple_mask.dtype} {ple_mask.shape}"
         )
     if not hidden_streams.is_cuda:
         raise ValueError(f"hidden_streams must be on CUDA, got {hidden_streams.device}")
+    for name, tensor in (
+        ("keys", keys),
+        ("value", value),
+        ("norm_key_weight", norm_key_weight),
+        ("norm_query_weight", norm_query_weight),
+        ("unified_pre_gamma", unified_pre_gamma),
+        ("unified_per_hc_scales", unified_per_hc_scales),
+        ("ple_mask", ple_mask),
+    ):
+        if tensor.device != hidden_streams.device:
+            raise ValueError(f"{name} must be on {hidden_streams.device}, got {tensor.device}")
     return _Hy41EngramInjectFn.apply(
         hidden_streams,
         keys,

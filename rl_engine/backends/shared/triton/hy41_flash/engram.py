@@ -477,8 +477,11 @@ if _TRITON_AVAILABLE:
         c = pid * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
         mask = c < COLS
         acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        cols_i64 = tl.cast(COLS, tl.int64)
         for t in range(T):
-            acc = acc + tl.load(tok_ptr + t * COLS + c, mask=mask, other=0.0).to(tl.float32)
+            acc = acc + tl.load(
+                tok_ptr + tl.cast(t, tl.int64) * cols_i64 + c, mask=mask, other=0.0
+            ).to(tl.float32)
         out = acc.to(tl.bfloat16) if OUT_BF16 else acc
         tl.store(out_ptr + c, out, mask=mask)
 
@@ -493,12 +496,29 @@ def _check_grid_y(grid_y: int, label: str) -> None:
         raise ValueError(f"{label}={grid_y} exceeds CUDA gridDim.y limit ({_MAX_CUDA_GRID_Y})")
 
 
+def _validate_cuda_device(ref_device: torch.device, tensors: dict[str, Tensor]) -> None:
+    if ref_device.type != "cuda":
+        raise ValueError(f"Expected CUDA tensors, got {ref_device}")
+    for name, t in tensors.items():
+        if not t.is_cuda:
+            raise ValueError(f"{name} must be on CUDA, got {t.device}")
+        if t.device != ref_device:
+            raise ValueError(f"{name} must be on {ref_device}, got {t.device}")
+
+
 def engram_per_head_rmsnorm_triton(
     x: Tensor, gamma: Tensor, *, eps: float = _DEFAULT_ENGRAM_EPS
 ) -> Tensor:
     """Deterministic per-head RMSNorm over ``[T, HEADS, DIM]``."""
     _require_triton()
+    if x.ndim != 3:
+        raise ValueError(f"x must be 3-D [T, HEADS, DIM], got {tuple(x.shape)}")
     t_size, heads, dim = x.shape
+    if dim <= 0:
+        raise ValueError(f"x last dim must be > 0, got {dim}")
+    if gamma.shape != (heads, dim):
+        raise ValueError(f"gamma shape {tuple(gamma.shape)} != {(heads, dim)}")
+    _validate_cuda_device(x.device, {"x": x, "gamma": gamma})
     with torch.amp.autocast(device_type="cuda", enabled=False):
         xc = x.contiguous()
         gc = gamma.contiguous()
@@ -534,7 +554,17 @@ def engram_per_head_rmsnorm_backward_triton(
 ) -> tuple[Tensor | None, Tensor | None]:
     """Deterministic backward for per-head RMSNorm over ``[T, HEADS, DIM]``."""
     _require_triton()
+    if x.ndim != 3:
+        raise ValueError(f"x must be 3-D [T, HEADS, DIM], got {tuple(x.shape)}")
     t_size, heads, dim = x.shape
+    if dim <= 0:
+        raise ValueError(f"x last dim must be > 0, got {dim}")
+    if gamma.shape != (heads, dim) or dy.shape != x.shape:
+        raise ValueError(
+            f"incompatible shapes x={tuple(x.shape)}, gamma={tuple(gamma.shape)}, "
+            f"dy={tuple(dy.shape)}"
+        )
+    _validate_cuda_device(x.device, {"x": x, "gamma": gamma, "dy": dy})
     with torch.amp.autocast(device_type="cuda", enabled=False):
         xc = x.contiguous()
         gc = gamma.contiguous()
@@ -576,6 +606,10 @@ def engram_per_head_rmsnorm_backward_triton(
 def engram_reduce_rows_triton(rows: Tensor, out_dtype: torch.dtype) -> Tensor:
     """Deterministic ascending-row FP32 reduction over dim 0 (used for projection bias grads)."""
     _require_triton()
+    if rows.ndim < 1:
+        raise ValueError(f"rows must be at least 1-D, got {tuple(rows.shape)}")
+    if not rows.is_cuda:
+        raise ValueError(f"rows must be on CUDA, got {rows.device}")
     with torch.amp.autocast(device_type="cuda", enabled=False):
         return _reduce_param_tok(rows.to(torch.float32), out_dtype)
 
@@ -595,7 +629,39 @@ def engram_inject_forward_triton(
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Deterministic Triton 4-stream Engram gated injection forward."""
     _require_triton()
+    if hidden.ndim != 3:
+        raise ValueError(f"hidden must be 3-D [T, hc_mult, H], got {tuple(hidden.shape)}")
     t_size, hc_mult, h_dim = hidden.shape
+    if h_dim <= 0:
+        raise ValueError(f"hidden last dim H must be > 0, got {h_dim}")
+    if keys.shape != (t_size, hc_mult, h_dim):
+        raise ValueError(f"keys shape {tuple(keys.shape)} != {(t_size, hc_mult, h_dim)}")
+    if value.shape != (t_size, h_dim):
+        raise ValueError(f"value shape {tuple(value.shape)} != {(t_size, h_dim)}")
+    if norm_key_w.shape != (hc_mult, h_dim) or norm_query_w.shape != (hc_mult, h_dim):
+        raise ValueError(
+            f"norm_key_w/norm_query_w must have shape {(hc_mult, h_dim)}, got "
+            f"{tuple(norm_key_w.shape)}/{tuple(norm_query_w.shape)}"
+        )
+    if pre_gamma.shape != (h_dim,):
+        raise ValueError(f"pre_gamma shape {tuple(pre_gamma.shape)} != {(h_dim,)}")
+    if hc_scales.shape != (hc_mult, h_dim):
+        raise ValueError(f"hc_scales shape {tuple(hc_scales.shape)} != {(hc_mult, h_dim)}")
+    if ple_mask.shape != (t_size,):
+        raise ValueError(f"ple_mask shape {tuple(ple_mask.shape)} != {(t_size,)}")
+    _validate_cuda_device(
+        hidden.device,
+        {
+            "hidden": hidden,
+            "keys": keys,
+            "value": value,
+            "norm_key_w": norm_key_w,
+            "norm_query_w": norm_query_w,
+            "pre_gamma": pre_gamma,
+            "hc_scales": hc_scales,
+            "ple_mask": ple_mask,
+        },
+    )
     _check_grid_y(hc_mult, "hc_mult")
     with torch.amp.autocast(device_type="cuda", enabled=False):
         hc = hidden.contiguous()
@@ -703,7 +769,46 @@ def engram_inject_backward_triton(
 ]:
     """Deterministic atomic-free backward for 4-stream Engram gated injection."""
     _require_triton()
+    if hidden.ndim != 3:
+        raise ValueError(f"hidden must be 3-D [T, hc_mult, H], got {tuple(hidden.shape)}")
     t_size, hc_mult, h_dim = hidden.shape
+    if h_dim <= 0:
+        raise ValueError(f"hidden last dim H must be > 0, got {h_dim}")
+    if (
+        keys.shape != (t_size, hc_mult, h_dim)
+        or value.shape != (t_size, h_dim)
+        or dout.shape != (t_size, hc_mult, h_dim)
+        or norm_key_w.shape != (hc_mult, h_dim)
+        or norm_query_w.shape != (hc_mult, h_dim)
+        or pre_gamma.shape != (h_dim,)
+        or hc_scales.shape != (hc_mult, h_dim)
+        or ple_mask.shape != (t_size,)
+        or gates.shape != (t_size, hc_mult)
+        or rstd_v.shape != (t_size,)
+        or rstd_k.shape != (t_size, hc_mult)
+        or rstd_q.shape != (t_size, hc_mult)
+        or dot.shape != (t_size, hc_mult)
+    ):
+        raise ValueError(f"incompatible Engram backward shapes for hidden={tuple(hidden.shape)}")
+    _validate_cuda_device(
+        hidden.device,
+        {
+            "hidden": hidden,
+            "keys": keys,
+            "value": value,
+            "norm_key_w": norm_key_w,
+            "norm_query_w": norm_query_w,
+            "pre_gamma": pre_gamma,
+            "hc_scales": hc_scales,
+            "ple_mask": ple_mask,
+            "dout": dout,
+            "gates": gates,
+            "rstd_v": rstd_v,
+            "rstd_k": rstd_k,
+            "rstd_q": rstd_q,
+            "dot": dot,
+        },
+    )
     _check_grid_y(hc_mult, "hc_mult")
     with torch.amp.autocast(device_type="cuda", enabled=False):
         hc = hidden.contiguous()

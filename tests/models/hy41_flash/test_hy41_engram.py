@@ -165,6 +165,18 @@ def test_hy41_engram_18a_layer_mapping_primes_and_chunk_lookback_cpu():
     emb_cpu = Hy41EngramEmbedding(_TEST_PRIMES, 8, host_offload=False, device="cpu")
     with pytest.raises(TypeError, match="integer dtype"):
         emb_cpu(h_full.float())
+    # Out-of-range hash IDs (<0 or >= head_vocab_sizes) MUST zero cleanly without cross-head reads!
+    with torch.no_grad():
+        emb_cpu.weight.fill_(1.5)
+    oob_ids = torch.zeros((2, len(_TEST_PRIMES)), dtype=torch.int64)
+    oob_ids[0, 0] = -1
+    oob_ids[0, 1] = _TEST_PRIMES[1]  # exact upper bound (would read head 2 if unchecked!)
+    oob_ids[1, -1] = _TEST_PRIMES[-1] + 99999  # way past table end (would OOB crash!)
+    out_oob = emb_cpu(oob_ids)
+    assert torch.equal(out_oob[0, 0], torch.zeros(8, dtype=out_oob.dtype))
+    assert torch.equal(out_oob[0, 1], torch.zeros(8, dtype=out_oob.dtype))
+    assert torch.equal(out_oob[1, -1], torch.zeros(8, dtype=out_oob.dtype))
+    assert torch.equal(out_oob[0, 2], torch.full((8,), 1.5, dtype=out_oob.dtype))
 
     # Empty T=0 returns (0, ngram_size) and feeds cleanly into compute_hy41_engram_hashes.
     win_empty = st_full.build_windows(torch.empty((0,), dtype=torch.int64))
@@ -573,3 +585,44 @@ def test_hy41_engram_layer_nonzero_biases_and_lookup_norm_grad_parity():
     (y_n2 * dy_n.double()).sum().backward()
     torch.testing.assert_close(x_n1.grad.double(), x_n2.grad, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(g_n1.grad.double(), g_n2.grad, atol=1e-5, rtol=1e-5)
+
+
+@_requires_cuda_triton()
+def test_hy41_engram_weight_shape_device_and_launcher_validation():
+    """Verify weight shape & CUDA/multi-GPU device guards on Engram injection and launchers."""
+    from rl_engine.backends.shared.triton.hy41_flash.engram import (
+        engram_inject_forward_triton,
+        engram_per_head_rmsnorm_triton,
+        engram_reduce_rows_triton,
+    )
+
+    t_size, h_dim = 8, 64
+    h = torch.randn(t_size, HY41_HC_MULT, h_dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(h)
+    v = torch.randn(t_size, h_dim, device="cuda", dtype=torch.bfloat16)
+    nkw = torch.ones(HY41_HC_MULT, h_dim, device="cuda", dtype=torch.bfloat16)
+    nqw = torch.ones(HY41_HC_MULT, h_dim, device="cuda", dtype=torch.bfloat16)
+    pg = torch.ones(h_dim, device="cuda", dtype=torch.bfloat16)
+    hcs = torch.zeros(HY41_HC_MULT, h_dim, device="cuda", dtype=torch.bfloat16)
+    pm = torch.ones(t_size, device="cuda", dtype=torch.bool)
+
+    with pytest.raises(ValueError, match="norm_key_weight shape"):
+        hy41_engram_4stream_inject(h, k, v, nkw[:, :32], nqw, pg, hcs, pm)
+    with pytest.raises(ValueError, match="norm_query_weight shape"):
+        hy41_engram_4stream_inject(h, k, v, nkw, nqw[:2], pg, hcs, pm)
+    with pytest.raises(ValueError, match="unified_pre_gamma shape"):
+        hy41_engram_4stream_inject(h, k, v, nkw, nqw, pg[:32], hcs, pm)
+    with pytest.raises(ValueError, match="unified_per_hc_scales shape"):
+        hy41_engram_4stream_inject(h, k, v, nkw, nqw, pg, hcs[:2], pm)
+    with pytest.raises(ValueError, match="must be on"):
+        hy41_engram_4stream_inject(h, k, v, nkw.cpu(), nqw, pg, hcs, pm)
+    with pytest.raises(ValueError, match="CUDA"):
+        engram_per_head_rmsnorm_triton(torch.randn(4, 2, 16), torch.ones(2, 16))
+    with pytest.raises(ValueError, match="CUDA"):
+        engram_reduce_rows_triton(torch.randn(4, 16), torch.bfloat16)
+    with pytest.raises(ValueError, match="pre_gamma shape"):
+        engram_inject_forward_triton(h, k, v, nkw, nqw, pg[:32], hcs, pm)
+
+    if torch.cuda.device_count() >= 2:
+        with pytest.raises(ValueError, match="must be on"):
+            hy41_engram_4stream_inject(h, k.to("cuda:1"), v, nkw, nqw, pg, hcs, pm)
