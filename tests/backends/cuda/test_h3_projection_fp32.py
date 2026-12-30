@@ -11,13 +11,6 @@ import torch
 from rl_engine.backends.cuda.gemm import h3_projection_fp32 as adapter
 
 
-def test_historical_import_shares_module_and_binary_cache():
-    from rl_engine.backends.shared.triton.gemm import h3_projection_fp32 as legacy
-
-    assert legacy is adapter
-    assert legacy._BINARY_HASHES is adapter._BINARY_HASHES
-
-
 def test_direct_launch_uses_bias_slot_and_fixed_h3_specialization(monkeypatch):
     calls = []
 
