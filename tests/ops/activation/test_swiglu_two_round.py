@@ -77,6 +77,40 @@ def test_output_and_both_gradients(width, device):
             assert torch.equal(a.view(torch.int16), b[0].view(torch.int16))
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_dgate_rounds_before_silu_backward(device):
+    # Adapted from @Andzy324's B200 reproducer:
+    # https://github.com/RL-Align/RL-Kernel/pull/1718#issuecomment-8221781640
+    if device == "cuda" and (not torch.cuda.is_available() or torch.version.hip):
+        pytest.skip("requires NVIDIA CUDA")
+    op = SwiGLUTwoRoundReference() if device == "cpu" else swiglu_two_round
+    limit = resolve_tolerance(
+        load_contract(), judgment="gradient_accuracy", op_class="elementwise", dtype=torch.bfloat16
+    )
+    rng = torch.Generator(device=device).manual_seed(1718)
+    for width in (704, 3072, 9728):
+        gate, up, dy = [
+            torch.randn(32, width, device=device, generator=rng, dtype=torch.bfloat16)
+            for _ in range(3)
+        ]
+        gate.requires_grad_()
+        (dgate,) = torch.autograd.grad(op(gate, up), gate, dy)
+        (eager,) = torch.autograd.grad(F.silu(gate) * up, gate, dy)
+        torch.testing.assert_close(dgate, eager, atol=limit.atol, rtol=limit.rtol)
+        _, gold, _ = _fp64(gate, up, dy)
+
+        # Backprop through the SiLU output cast rounds dy * up before the derivative.
+        x = gate.detach().double()
+        sig = x.sigmoid()
+        derivative = sig * (1 + x * (1 - sig))
+        prod = dy.double() * up.double()
+        rounded = (prod.bfloat16().double() * derivative).bfloat16()
+        unrounded = (prod * derivative).bfloat16()
+        assert torch.equal(rounded, gold.bfloat16()), width
+        assert _changed(dgate, gold) <= 0.01, width
+        assert _changed(unrounded, gold) > 0.01, width
+
+
 def test_cuda_launcher_reuse_and_unaligned_views():
     if not torch.cuda.is_available() or torch.version.hip:
         pytest.skip("requires NVIDIA CUDA")
