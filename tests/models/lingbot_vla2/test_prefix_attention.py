@@ -122,6 +122,7 @@ def test_repeats_and_output_dtypes():
     k, v = (strided(t.masked_fill(hidden, float("nan"))) for t in (case.k, case.v))
     stored = Case(q, k, v, case.valid)
     before = k.clone(), v.clone()
+    contiguous = [t.clone() for t in case]
 
     first = run(stored)
     for _ in range(4):
@@ -129,6 +130,7 @@ def test_repeats_and_output_dtypes():
     assert same_bytes(first.to(BF16), run(stored, BF16))
     assert same_bytes(k, before[0]) and same_bytes(v, before[1])
     assert same_bytes(first, run(case))
+    assert all(map(same_bytes, case, contiguous))
     with torch.no_grad():
         assert same_bytes(first, run(stored._replace(q=q.clone().requires_grad_())))
 
