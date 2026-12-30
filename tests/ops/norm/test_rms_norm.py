@@ -416,6 +416,60 @@ def test_cuda_rms_norm_launches_on_the_input_device():
         assert torch.equal(want, have)
 
 
+@pytest.mark.parametrize("rows", [0, 4])
+def test_cuda_rms_norm_op_rejects_weight_on_another_device(rows):
+    """Checked before the extension is used, so it runs without a GPU."""
+    x = torch.ones(rows, _HEAD_DIM)
+    weight = torch.ones(_HEAD_DIM, device="meta")
+
+    with pytest.raises(ValueError, match="weight must be on the same device as x"):
+        RMSNormCudaOp()(x, weight)
+
+
+def test_cuda_rms_norm_rejects_mask_on_another_device():
+    x, weight = torch.ones(4, _HEAD_DIM), torch.ones(_HEAD_DIM)
+    mask = torch.ones(4, device="meta", dtype=torch.bool)
+
+    with pytest.raises(ValueError, match="mask must be on the same device as x"):
+        rmsnorm_cuda(x, weight, mask=mask)
+
+
+@requires_cuda_rmsnorm
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
+@pytest.mark.parametrize("x_device,other", [("cuda:0", "cuda:1"), ("cuda:1", "cuda:0")])
+def test_cuda_rms_norm_kernels_reject_operands_on_another_device(x_device, other):
+    """The bindings check too: canonical_rmsnorm calls them without RMSNormCudaOp."""
+    x = torch.ones(4, _HEAD_DIM, device=x_device)
+    weight = torch.ones(_HEAD_DIM, device=x_device)
+    rstd = torch.ones(4, device=x_device)
+    mask = torch.ones(4, device=x_device, dtype=torch.bool)
+
+    def rejects(name):
+        return pytest.raises(RuntimeError, match=f"{name} must be on the same device as x")
+
+    with rejects("weight"):
+        _C.rmsnorm_forward(x, weight.to(other), _EPS)
+    with rejects("dy"):
+        _C.rmsnorm_backward_dx(x.to(other), x, weight, rstd)
+    with rejects("weight"):
+        _C.rmsnorm_backward_dx(x, x, weight.to(other), rstd)
+    with rejects("rstd"):
+        _C.rmsnorm_backward_dx(x, x, weight, rstd.to(other))
+    if hasattr(_C, "rmsnorm_backward_dw"):
+        with rejects("dy"):
+            _C.rmsnorm_backward_dw(x.to(other), x, rstd, mask)
+        with rejects("rstd"):
+            _C.rmsnorm_backward_dw(x, x, rstd.to(other), mask)
+        with rejects("mask"):
+            _C.rmsnorm_backward_dw(x, x, rstd, mask.to(other))
+
+    # The rejected calls leave no CUDA error behind.
+    torch.cuda.synchronize(0)
+    torch.cuda.synchronize(1)
+    y, _ = _C.rmsnorm_forward(x, weight, _EPS)
+    assert y.device == x.device
+
+
 @requires_cuda
 def test_triton_rms_norm_long_context_dw_reduction():
     torch.manual_seed(2)
