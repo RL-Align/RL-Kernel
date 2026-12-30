@@ -23,6 +23,7 @@ STRICT_CUDA_PROFILE_SCHEMA_VERSION = "kandinsky6-strict-cuda-profile-v1"
 STRICT_CUDA_PROBE_SCHEMA_VERSION = "kandinsky6-strict-cuda-probe-v1"
 FIRST_QUALIFIED_CUDA_SKU = "NVIDIA RTX 6000D"
 LITE_STRICT_CUDA_PROFILE_ID = "kandinsky6-lite-cuda-bf16-strict-rtx-6000d-v1"
+RTX_PRO_6000_SERVER_CUDA_SKU = "NVIDIA RTX PRO 6000 Blackwell Server Edition"
 DEFAULT_ATTENTION_ROUTE = "native"
 DEFAULT_ATTENTION_KERNELS = ("flash", "mem_efficient")
 ATTENTION_KERNELS = ("flash", "mem_efficient", "math", "cudnn")
@@ -173,6 +174,10 @@ LITE_STRICT_CUDA_PROFILE = StrictCudaProfile(
     profile_id=LITE_STRICT_CUDA_PROFILE_ID,
     qualified_sku=FIRST_QUALIFIED_CUDA_SKU,
 )
+LITE_STRICT_CUDA_PROFILE_RTX_PRO_6000_SERVER = StrictCudaProfile(
+    profile_id="kandinsky6-lite-cuda-bf16-strict-rtx-pro-6000-blackwell-server-v1",
+    qualified_sku=RTX_PRO_6000_SERVER_CUDA_SKU,
+)
 
 
 @dataclass(frozen=True)
@@ -228,7 +233,9 @@ class StrictCudaProfileRegistry:
         raise StrictCudaProfileError(f"no qualified CUDA profile for device name {device_name!r}")
 
 
-QUALIFIED_CUDA_PROFILES = StrictCudaProfileRegistry(profiles=(LITE_STRICT_CUDA_PROFILE,))
+QUALIFIED_CUDA_PROFILES = StrictCudaProfileRegistry(
+    profiles=(LITE_STRICT_CUDA_PROFILE, LITE_STRICT_CUDA_PROFILE_RTX_PRO_6000_SERVER)
+)
 
 
 def qualified_cuda_profile_for_device(
