@@ -36,12 +36,13 @@ def prefix_attention(
 ) -> torch.Tensor:
     """Attend causally from each valid prefix token to itself and the valid tokens before it.
 
-    Layout is ``[B, H, S, 128]`` after RoPE, not the reference's ``[B, S, H, 128]``. Rows of
-    padded tokens are zero. ``k`` and ``v`` are not modified. Forward only. The FP32 result is
-    rounded once, to ``output_dtype``: BF16, or FP32 for the value before the rounding. CUDA only.
+    Layout is ``[B, H, S, 128]`` after RoPE, not the reference's ``[B, S, H, 128]``. For finite
+    valid tokens, rows of padded tokens are zero. ``k`` and ``v`` are not modified. Forward only.
+    The FP32 result is rounded once, to ``output_dtype``: BF16, or FP32 for the value before the
+    rounding. CUDA only.
 
-    Not checked (rows 21 and 22): BF16-rounded or unrotated inputs, swapped ``k`` and ``v``, an
-    inverted ``valid``, NaN or Inf in a valid token, and a sample without a valid token.
+    Not checked: BF16-rounded or unrotated inputs, swapped ``k`` and ``v``, an inverted ``valid``,
+    NaN or Inf in a valid token, and a sample without a valid token.
     """
     batch, tokens = (q.shape[0], q.shape[2]) if q.ndim == 4 else (1, 1)
     for x, name, heads in ((q, "q", QUERY_HEADS), (k, "k", KV_HEADS), (v, "v", KV_HEADS)):
