@@ -31,6 +31,7 @@ OUT_DIR="${OUT_DIR:-/data3/cuigeng/tmp/qw4_61_runs}"
 # Pinned topology (override for 2x8 or H200/B200 reference runs).
 NNODES="${NNODES:-1}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
+FSDP_SIZE="${FSDP_SIZE:-$((NNODES * GPUS_PER_NODE))}"
 EP_SIZE="${EP_SIZE:-8}"
 SP_SIZE="${SP_SIZE:-2}"
 PLE_PARALLEL_SIZE="${PLE_PARALLEL_SIZE:-8}"
@@ -42,6 +43,9 @@ TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-64}"
 PPO_MINI_BATCH_SIZE="${PPO_MINI_BATCH_SIZE:-64}"
 ROLLOUT_N="${ROLLOUT_N:-8}"
 
+HF_MODULES_DIR="${HF_HOME:-${HOME}/.cache/huggingface}/modules"
+RUN_PYTHONPATH="${REPO_ROOT}:${HF_MODULES_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+
 case "${KV_FP4}" in
   on)  KV_CACHE_DTYPE="nvfp4" ;;
   off) KV_CACHE_DTYPE="auto" ;;
@@ -50,9 +54,18 @@ esac
 
 case "${STAGE}" in
   preflight)
-    CMD=("${PYTHON_BIN}" "${SCRIPT_DIR}/harness.py" --mode preflight --checkpoint "${CHECKPOINT}" --tp-size "${ROLLOUT_TP_SIZE}")
+    CMD=(
+      "${PYTHON_BIN}" "${SCRIPT_DIR}/harness.py"
+      --mode preflight
+      --checkpoint "${CHECKPOINT}"
+      --fsdp-size "${FSDP_SIZE}"
+      --ep-size "${EP_SIZE}"
+      --sp-size "${SP_SIZE}"
+      --ple-parallel-size "${PLE_PARALLEL_SIZE}"
+      --tp-size "${ROLLOUT_TP_SIZE}"
+    )
     echo "[QW4-61] ${CMD[*]}"
-    [[ "${DRY_RUN}" == "1" ]] || PYTHONPATH="${REPO_ROOT}" "${CMD[@]}"
+    [[ "${DRY_RUN}" == "1" ]] || PYTHONPATH="${RUN_PYTHONPATH}" "${CMD[@]}"
     exit 0
     ;;
   rollout_probe)
@@ -67,7 +80,7 @@ case "${STAGE}" in
       --out-json "${OUT_DIR}/vllm_40l_probe.json"
     )
     echo "[QW4-61] ${CMD[*]}"
-    [[ "${DRY_RUN}" == "1" ]] || PYTHONPATH="${REPO_ROOT}" "${CMD[@]}"
+    [[ "${DRY_RUN}" == "1" ]] || PYTHONPATH="${RUN_PYTHONPATH}" "${CMD[@]}"
     exit 0
     ;;
   ab_1step)   STEPS=1 ;;
@@ -117,6 +130,7 @@ run_arm() {
     "actor_rollout_ref.rollout.n=${ROLLOUT_N}"
     "actor_rollout_ref.rollout.tensor_model_parallel_size=${ROLLOUT_TP_SIZE}"
     "actor_rollout_ref.rollout.dtype=bfloat16"
+    "actor_rollout_ref.rollout.gpu_memory_utilization=${GPU_MEM_UTIL}"
     "+actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype=${KV_CACHE_DTYPE}"
     "actor_rollout_ref.rollout.disable_log_stats=false"
     "actor_rollout_ref.rollout.enable_rollout_routing_replay=True"
@@ -129,9 +143,13 @@ run_arm() {
     cmd+=("${extra_flags[@]}")
   fi
 
-  echo "[QW4-61][${STAGE}][${arm}][kv_fp4=${KV_FP4}] ${extra_env[*]} ${cmd[*]}"
+  local env_prefix=""
+  if (( ${#extra_env[@]} > 0 )); then
+    env_prefix="${extra_env[*]} "
+  fi
+  echo "[QW4-61][${STAGE}][${arm}][kv_fp4=${KV_FP4}] ${env_prefix}${cmd[*]}"
   if [[ "${DRY_RUN}" != "1" ]]; then
-    env "${extra_env[@]}" PYTHONPATH="${REPO_ROOT}" "${cmd[@]}"
+    env ${extra_env[@]+"${extra_env[@]}"} "PYTHONPATH=${RUN_PYTHONPATH}" "${cmd[@]}"
   fi
 }
 

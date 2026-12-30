@@ -239,8 +239,13 @@ def validate_ab_pair(
             f"r3_replay_enabled mismatch: A={path_a.r3_replay_enabled} vs "
             f"B={path_b.r3_replay_enabled}"
         )
-    if path_b.rollout_correction_enabled:
-        errors.append("Path B strict gate forbids rollout correction from masking arithmetic drift")
+    if path_a.qsa_replay_enabled != path_b.qsa_replay_enabled:
+        errors.append(
+            f"qsa_replay_enabled mismatch: A={path_a.qsa_replay_enabled} vs "
+            f"B={path_b.qsa_replay_enabled}"
+        )
+    if path_a.rollout_correction_enabled or path_b.rollout_correction_enabled:
+        errors.append("rollout correction must be disabled on both arms of the strict gate")
 
     for label, spec in (("Path A", path_a), ("Path B", path_b)):
         pair = spec.precision
@@ -252,11 +257,8 @@ def validate_ab_pair(
         if require_release_profile and pair.profile != Profile.BF16_KV_FP4:
             errors.append(f"{label} requires release profile BF16_KV_FP4, got {pair.profile.value}")
 
-    if path_a.precision.profile != path_b.precision.profile:
-        errors.append(
-            f"precision profile mismatch: A={path_a.precision.profile.value} vs "
-            f"B={path_b.precision.profile.value}"
-        )
+    if path_a.precision != path_b.precision:
+        errors.append(f"precision mismatch: A={path_a.precision} vs B={path_b.precision}")
 
     if errors:
         raise ValueError("Invalid QW4-61 A/B pair:\n- " + "\n- ".join(errors))
@@ -308,9 +310,14 @@ def evaluate_teacher_forced_parity(
         diff = (a - b).abs()
         max_abs = float(diff.max().item())
         mean_abs = float(diff.mean().item())
-        # k3 KL estimator: E[exp(log_a - log_b) - (log_a - log_b) - 1]
-        log_ratio = (a - b).clamp(min=-20.0, max=20.0)
-        k3 = float((torch.exp(log_ratio) - log_ratio - 1.0).mean().item())
+        # k3 KL estimator in float64 (matching qwen4_strict_logp_gate):
+        # E[exp(log_a - log_b) - 1 - (log_a - log_b)]
+        delta = a.double() - b.double()
+        k3 = (
+            float("inf")
+            if float(delta.max().item()) > 700.0
+            else float((torch.exp(delta) - 1.0 - delta).mean().item())
+        )
     else:
         max_abs = float("nan")
         mean_abs = float("nan")
@@ -350,6 +357,11 @@ def summarize_ab_perf(
     """Summarize paired Path A vs Path B throughput, step time, and peak memory."""
     if not path_a_steps or not path_b_steps:
         raise ValueError("both path_a_steps and path_b_steps must be non-empty")
+    if len(path_a_steps) != len(path_b_steps):
+        raise ValueError(
+            f"paired comparison requires equal step counts: "
+            f"A={len(path_a_steps)} vs B={len(path_b_steps)}"
+        )
 
     def _agg(steps: Sequence[StepPerfMetrics]) -> dict[str, float]:
         n = float(len(steps))
@@ -388,7 +400,7 @@ def evaluate_strict_gate_with_qw4_53(
     actor_traces: Sequence[LayerTraceRecord | Mapping[str, Any]] = (),
     precision_pair: PrecisionPair | Mapping[str, Any] | None = None,
     require_release_profile: bool = False,
-    require_traces: bool = False,
+    require_traces: bool = True,
 ) -> dict[str, Any]:
     """Delegate strict bitwise logprob gating to merged QW4-53 (#1136)."""
     return evaluate_qwen4_strict_logp_gate(
@@ -417,21 +429,22 @@ def compare_with_qw4_65(
     return compare(native, rlk, warmup=warmup, repeat_native=repeat_native)
 
 
-def _extract_prompt_logprobs(output: Any) -> list[float]:
-    """Extract per-token chosen prompt logprobs (skipping position 0 which is None)."""
+def _extract_prompt_logprobs(output: Any) -> tuple[list[int], list[float]]:
+    """Extract per-token chosen prompt token IDs and logprobs (skipping position 0)."""
     plps = output.prompt_logprobs or []
     token_ids = output.prompt_token_ids or []
+    scored_ids: list[int] = []
     vals: list[float] = []
     for pos in range(1, len(token_ids)):
         if pos >= len(plps) or plps[pos] is None:
             continue
         entry = plps[pos]
         tok_id = token_ids[pos]
-        if tok_id in entry:
-            vals.append(float(entry[tok_id].logprob))
-        elif entry:
-            vals.append(float(next(iter(entry.values())).logprob))
-    return vals
+        if tok_id not in entry:
+            raise ValueError(f"missing chosen token {tok_id} in prompt_logprobs[{pos}]")
+        scored_ids.append(int(tok_id))
+        vals.append(float(entry[tok_id].logprob))
+    return scored_ids, vals
 
 
 def _run_single_vllm_kv_probe(
@@ -474,11 +487,14 @@ def _run_single_vllm_kv_probe(
     outputs = llm.generate(list(prompts), params)
     gen_s = time.perf_counter() - t1
 
+    per_prompt_ids: list[list[int]] = []
     per_prompt_lps: list[list[float]] = []
     prompt_tokens = 0
     for out in outputs:
         prompt_tokens += len(out.prompt_token_ids or [])
-        per_prompt_lps.append(_extract_prompt_logprobs(out))
+        ids, lps = _extract_prompt_logprobs(out)
+        per_prompt_ids.append(ids)
+        per_prompt_lps.append(lps)
 
     # Query nvidia-smi for real multi-process worker VRAM footprint.
     used_mib: list[int] = []
@@ -502,6 +518,7 @@ def _run_single_vllm_kv_probe(
         "num_logprob_tokens": len(flat_lps),
         "all_finite": all(math.isfinite(v) for v in flat_lps),
         "gpu_memory_used_mib_snapshot": used_mib,
+        "prompt_token_ids": per_prompt_ids,
         "prompt_logprobs": per_prompt_lps,
     }
 
@@ -560,6 +577,16 @@ def run_vllm_rollout_probe(
 
     comparisons: dict[str, Any] = {}
     if "nvfp4" in runs and "auto" in runs:
+        auto_ids = runs["auto"]["prompt_token_ids"]
+        nvfp4_ids = runs["nvfp4"]["prompt_token_ids"]
+        if nvfp4_ids != auto_ids:
+            raise ValueError("nvfp4 token alignment differs from auto run")
+        auto_lens = [len(row) for row in runs["auto"]["prompt_logprobs"]]
+        nvfp4_lens = [len(row) for row in runs["nvfp4"]["prompt_logprobs"]]
+        if nvfp4_lens != auto_lens:
+            raise ValueError(
+                f"per-prompt logprob length mismatch: nvfp4={nvfp4_lens} vs auto={auto_lens}"
+            )
         lp_nvfp4 = torch.tensor(
             [v for row in runs["nvfp4"]["prompt_logprobs"] for v in row], dtype=torch.float32
         )
@@ -572,7 +599,8 @@ def run_vllm_rollout_probe(
 
     # Strip full per-token arrays from top-level summary artifact for compactness.
     compact_runs = {
-        k: {rk: rv for rk, rv in v.items() if rk != "prompt_logprobs"} for k, v in runs.items()
+        k: {rk: rv for rk, rv in v.items() if rk not in ("prompt_logprobs", "prompt_token_ids")}
+        for k, v in runs.items()
     }
     report = {
         "work_item": "QW4-61",
@@ -613,6 +641,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         required=True,
     )
     ap.add_argument("--checkpoint", default="/aic-efs/aic-infer/models/vlm/Qwen4-35B-A3B")
+    ap.add_argument("--fsdp-size", type=int, default=1)
+    ap.add_argument("--ep-size", type=int, default=1)
+    ap.add_argument("--sp-size", type=int, default=1)
+    ap.add_argument("--ple-parallel-size", type=int, default=1)
     ap.add_argument("--tp-size", type=int, default=2)
     ap.add_argument("--kv-cache-dtype", default="nvfp4")
     ap.add_argument("--kv-cache-dtypes", default="nvfp4,auto")
@@ -626,6 +658,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.mode == "preflight":
         prov = collect_provenance(
             args.checkpoint,
+            fsdp_size=args.fsdp_size,
+            ep_size=args.ep_size,
+            sp_size=args.sp_size,
+            ple_parallel_size=args.ple_parallel_size,
             rollout_tp_size=args.tp_size,
             verify_qw4_01=True,
         )
