@@ -280,6 +280,11 @@ def hy41_swa_512_attention(
         raise ValueError(f"window_size must be >= 1, got {window_size}")
     if not (q.is_cuda and k.is_cuda and v.is_cuda and sinks.is_cuda):
         raise ValueError("q, k, v, and sinks must be on CUDA")
+    if k.device != q.device or v.device != q.device or sinks.device != q.device:
+        raise ValueError(
+            f"q, k, v, and sinks must be on the same CUDA device, got "
+            f"{q.device}/{k.device}/{v.device}/{sinks.device}"
+        )
     if sinks.dtype != torch.float32 or sinks.ndim != 1:
         raise TypeError(
             f"learnable_sink_param must be 1-D float32, got {sinks.dtype} {sinks.shape}"

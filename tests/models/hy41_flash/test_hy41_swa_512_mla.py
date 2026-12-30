@@ -461,3 +461,80 @@ def test_hy41_swa_kv_cache_validation_and_atomic_multiseq_preflight():
     assert cache.seq_lens == [2, 2]
     _assert_bytes(cache.k_buf, k_snap)
     _assert_bytes(cache.v_buf, v_snap)
+
+
+@_requires_cuda_triton()
+def test_hy41_swa_triton_launcher_and_multigpu_device_validation():
+    """Verify exported Triton launchers & hy41_swa_512_attention validate device/shape/window."""
+    from rl_engine.backends.shared.triton.hy41_flash.swa_mla import (
+        swa_packed_backward_triton,
+        swa_packed_forward_triton,
+        swa_sigmoid_gate_backward_triton,
+        swa_sigmoid_gate_forward_triton,
+    )
+
+    q_cpu = torch.randn(4, 8, 64, dtype=torch.bfloat16)
+    s_cpu = torch.zeros(8, dtype=torch.float32)
+    i_cpu = torch.zeros(4, dtype=torch.int32)
+    with pytest.raises(ValueError, match="CUDA"):
+        swa_packed_forward_triton(
+            q_cpu,
+            q_cpu,
+            q_cpu,
+            s_cpu,
+            q_seq_ids=i_cpu,
+            q_logical_pos=i_cpu,
+            k_seq_starts=i_cpu[:1],
+            k_seq_lens=i_cpu[:1],
+            scale=0.125,
+        )
+    with pytest.raises(ValueError, match="CUDA"):
+        swa_sigmoid_gate_forward_triton(q_cpu, q_cpu)
+
+    q_gpu = q_cpu.cuda()
+    s_gpu = s_cpu.cuda()
+    i_gpu = i_cpu.cuda()
+    with pytest.raises(ValueError, match="window_size"):
+        swa_packed_forward_triton(
+            q_gpu,
+            q_gpu,
+            q_gpu,
+            s_gpu,
+            q_seq_ids=i_gpu,
+            q_logical_pos=i_gpu,
+            k_seq_starts=i_gpu[:1],
+            k_seq_lens=i_gpu[:1],
+            scale=0.125,
+            window_size=0,
+        )
+    with pytest.raises(ValueError, match="shapes must match"):
+        swa_sigmoid_gate_forward_triton(q_gpu, q_gpu[:2])
+    with pytest.raises(ValueError, match="shapes must match"):
+        swa_sigmoid_gate_backward_triton(q_gpu, q_gpu, q_gpu[:2], need_x=True, need_g=True)
+    with pytest.raises(ValueError, match="incompatible backward shapes"):
+        swa_packed_backward_triton(
+            q_gpu,
+            q_gpu,
+            q_gpu,
+            s_gpu,
+            q_gpu[:2],
+            torch.zeros(4, 8, device="cuda"),
+            q_gpu,
+            q_seq_ids=i_gpu,
+            q_logical_pos=i_gpu,
+            k_seq_ids=i_gpu,
+            k_logical_pos=i_gpu,
+            q_seq_starts=i_gpu[:1],
+            q_seq_lens=i_gpu[:1],
+            q_seq_offsets=i_gpu[:1],
+            k_seq_starts=i_gpu[:1],
+            k_seq_lens=i_gpu[:1],
+            scale=0.125,
+        )
+
+    if torch.cuda.device_count() >= 2:
+        k_dev1 = q_cpu.to("cuda:1")
+        with pytest.raises(ValueError, match="same CUDA device"):
+            hy41_swa_512_attention(q_gpu, k_dev1, q_gpu, s_gpu)
+        with pytest.raises(ValueError, match="must be on"):
+            swa_sigmoid_gate_forward_triton(q_gpu, k_dev1)

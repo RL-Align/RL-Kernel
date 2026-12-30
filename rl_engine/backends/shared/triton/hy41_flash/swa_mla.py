@@ -202,8 +202,9 @@ if _TRITON_AVAILABLE:
         if h >= H:
             return
         acc = 0.0
+        h_i64 = tl.cast(H, tl.int64)
         for q_idx in range(T_Q):
-            acc = acc + tl.load(dsink_tok_ptr + q_idx * H + h).to(tl.float32)
+            acc = acc + tl.load(dsink_tok_ptr + tl.cast(q_idx, tl.int64) * h_i64 + h).to(tl.float32)
         tl.store(dsink_ptr + h, acc)
 
     @triton.jit
@@ -454,6 +455,21 @@ def _check_grid_y(grid_y: int, label: str) -> None:
         raise ValueError(f"{label}={grid_y} exceeds CUDA gridDim.y limit ({_MAX_CUDA_GRID_Y})")
 
 
+def _validate_cuda_device(ref_device: torch.device, tensors: dict[str, Tensor]) -> None:
+    if ref_device.type != "cuda":
+        raise ValueError(f"Expected CUDA tensors, got {ref_device}")
+    for name, t in tensors.items():
+        if not t.is_cuda:
+            raise ValueError(f"{name} must be on CUDA, got {t.device}")
+        if t.device != ref_device:
+            raise ValueError(f"{name} must be on {ref_device}, got {t.device}")
+
+
+def _check_pow2_dim(dim: int, label: str) -> None:
+    if dim <= 0 or (dim & (dim - 1)) != 0:
+        raise ValueError(f"{label} must be a positive power of two, got {dim}")
+
+
 def swa_packed_forward_triton(
     q: Tensor,
     k: Tensor,
@@ -470,9 +486,53 @@ def swa_packed_forward_triton(
 ) -> tuple[Tensor, Tensor]:
     """Deterministic packed/cached SWA + FP32 sink attention forward."""
     _require_triton()
+    if window_size < 1:
+        raise ValueError(f"window_size must be >= 1, got {window_size}")
+    if ring_capacity < 0:
+        raise ValueError(f"ring_capacity must be >= 0, got {ring_capacity}")
+    if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+        raise ValueError(
+            f"q, k, v must be 3-D [T, H, D], got {tuple(q.shape)}, {tuple(k.shape)}, "
+            f"{tuple(v.shape)}"
+        )
+    _validate_cuda_device(
+        q.device,
+        {
+            "q": q,
+            "k": k,
+            "v": v,
+            "sinks": sinks,
+            "q_seq_ids": q_seq_ids,
+            "q_logical_pos": q_logical_pos,
+            "k_seq_starts": k_seq_starts,
+            "k_seq_lens": k_seq_lens,
+        },
+    )
+    if q.dtype not in (torch.bfloat16, torch.float32) or k.dtype != q.dtype or v.dtype != q.dtype:
+        raise TypeError(
+            f"q, k, v must share bfloat16/float32 dtype, got {q.dtype}/{k.dtype}/{v.dtype}"
+        )
     t_q, h_size, d_qk = q.shape
+    t_k, _, d_v = v.shape
+    if k.shape != (t_k, h_size, d_qk) or v.shape[1] != h_size:
+        raise ValueError(
+            f"incompatible shapes q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}"
+        )
+    if sinks.ndim != 1 or sinks.shape[0] != h_size:
+        raise ValueError(f"sinks must have shape ({h_size},), got {tuple(sinks.shape)}")
+    if q_seq_ids.shape != (t_q,) or q_logical_pos.shape != (t_q,):
+        raise ValueError(
+            f"q_seq_ids/q_logical_pos must have shape ({t_q},), got "
+            f"{tuple(q_seq_ids.shape)}/{tuple(q_logical_pos.shape)}"
+        )
+    if k_seq_starts.ndim != 1 or k_seq_lens.shape != k_seq_starts.shape:
+        raise ValueError(
+            f"k_seq_starts/k_seq_lens must be matching 1-D tensors, got "
+            f"{tuple(k_seq_starts.shape)}/{tuple(k_seq_lens.shape)}"
+        )
+    _check_pow2_dim(d_qk, "d_qk")
+    _check_pow2_dim(d_v, "d_v")
     _check_grid_y(h_size, "h_size")
-    d_v = v.shape[2]
     qc = q.contiguous()
     kc = k.contiguous()
     vc = v.contiguous()
@@ -548,8 +608,64 @@ def swa_packed_backward_triton(
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
     """Deterministic atomic-free packed SWA + FP32 sink backward."""
     _require_triton()
+    if window_size < 1:
+        raise ValueError(f"window_size must be >= 1, got {window_size}")
+    if q.ndim != 3 or k.ndim != 3 or v.ndim != 3 or out.ndim != 3 or grad_out.ndim != 3:
+        raise ValueError("q, k, v, out, and grad_out must be 3-D [T, H, D]")
+    _validate_cuda_device(
+        q.device,
+        {
+            "q": q,
+            "k": k,
+            "v": v,
+            "sinks": sinks,
+            "out": out,
+            "lse": lse,
+            "grad_out": grad_out,
+            "q_seq_ids": q_seq_ids,
+            "q_logical_pos": q_logical_pos,
+            "k_seq_ids": k_seq_ids,
+            "k_logical_pos": k_logical_pos,
+            "q_seq_starts": q_seq_starts,
+            "q_seq_lens": q_seq_lens,
+            "q_seq_offsets": q_seq_offsets,
+            "k_seq_starts": k_seq_starts,
+            "k_seq_lens": k_seq_lens,
+        },
+    )
+    if q.dtype not in (torch.bfloat16, torch.float32) or k.dtype != q.dtype or v.dtype != q.dtype:
+        raise TypeError(
+            f"q, k, v must share bfloat16/float32 dtype, got {q.dtype}/{k.dtype}/{v.dtype}"
+        )
     t_q, h_size, d_qk = q.shape
     t_k, _, d_v = v.shape
+    if (
+        k.shape != (t_k, h_size, d_qk)
+        or v.shape[1] != h_size
+        or out.shape != (t_q, h_size, d_v)
+        or grad_out.shape != (t_q, h_size, d_v)
+        or lse.shape != (t_q, h_size)
+        or sinks.shape != (h_size,)
+    ):
+        raise ValueError(
+            f"incompatible backward shapes q={tuple(q.shape)}, k={tuple(k.shape)}, "
+            f"v={tuple(v.shape)}, out={tuple(out.shape)}, grad_out={tuple(grad_out.shape)}, "
+            f"lse={tuple(lse.shape)}, sinks={tuple(sinks.shape)}"
+        )
+    if q_seq_ids.shape != (t_q,) or q_logical_pos.shape != (t_q,):
+        raise ValueError("q_seq_ids and q_logical_pos must have shape (t_q,)")
+    if k_seq_ids.shape != (t_k,) or k_logical_pos.shape != (t_k,):
+        raise ValueError("k_seq_ids and k_logical_pos must have shape (t_k,)")
+    if (
+        q_seq_starts.ndim != 1
+        or q_seq_lens.shape != q_seq_starts.shape
+        or q_seq_offsets.shape != q_seq_starts.shape
+        or k_seq_starts.shape != q_seq_starts.shape
+        or k_seq_lens.shape != q_seq_starts.shape
+    ):
+        raise ValueError("sequence metadata tensors must be matching 1-D tensors")
+    _check_pow2_dim(d_qk, "d_qk")
+    _check_pow2_dim(d_v, "d_v")
     _check_grid_y(h_size, "h_size")
     qc = q.contiguous()
     kc = k.contiguous()
@@ -699,6 +815,13 @@ def swa_packed_backward_triton(
 
 def swa_sigmoid_gate_forward_triton(x: Tensor, gate: Tensor) -> Tensor:
     _require_triton()
+    _validate_cuda_device(x.device, {"x": x, "gate": gate})
+    if x.shape != gate.shape:
+        raise ValueError(
+            f"x and gate shapes must match, got {tuple(x.shape)} vs {tuple(gate.shape)}"
+        )
+    if x.dtype not in (torch.bfloat16, torch.float32) or gate.dtype != x.dtype:
+        raise TypeError(f"x and gate must share bfloat16/float32 dtype, got {x.dtype}/{gate.dtype}")
     xc = x.contiguous()
     gc = gate.contiguous()
     out = torch.empty_like(xc)
@@ -724,6 +847,14 @@ def swa_sigmoid_gate_backward_triton(
     x: Tensor, gate: Tensor, grad_out: Tensor, *, need_x: bool, need_g: bool
 ) -> tuple[Tensor | None, Tensor | None]:
     _require_triton()
+    _validate_cuda_device(x.device, {"x": x, "gate": gate, "grad_out": grad_out})
+    if x.shape != gate.shape or x.shape != grad_out.shape:
+        raise ValueError(
+            f"x, gate, and grad_out shapes must match, got "
+            f"{tuple(x.shape)}, {tuple(gate.shape)}, {tuple(grad_out.shape)}"
+        )
+    if x.dtype not in (torch.bfloat16, torch.float32) or gate.dtype != x.dtype:
+        raise TypeError(f"x and gate must share bfloat16/float32 dtype, got {x.dtype}/{gate.dtype}")
     xc = x.contiguous()
     gc = gate.contiguous()
     dyc = grad_out.contiguous()
