@@ -132,6 +132,7 @@ def main() -> int:
         "seconds": round(time.time() - t0, 1),
     }
     if a.out:
+        pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         with open(a.out, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
     print(f"row03: {report['passed']}/{report['total']} pass={report['pass']}")

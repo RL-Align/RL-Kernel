@@ -48,7 +48,8 @@ def load(path: Path) -> dict[str, Any]:
         key = (cell["cell"], cell.get("layer", -1))
         if "ms" in cell:
             slowest[key] = max(slowest[key], float(cell["ms"]))
-        first.setdefault(key, cell)
+        if key not in first or "skipped" in cell:  # one skipped rank marks the cell
+            first[key] = cell
         equal[key] = equal.get(key, True) and cell.get("equal") is True
     return {"doc": doc, "ms": dict(slowest), "cell": first, "equal": equal}
 
@@ -75,13 +76,16 @@ def _title(fig: Any, title: str, subtitle: str) -> None:
     fig.text(0.02, 0.91, subtitle, fontsize=9, color=TEXT_2, va="top")
 
 
-def _bars(ax: Any, xs: list[int], series: list[tuple[str, str, list[float]]], fmt: str) -> None:
+def _bars(
+    ax: Any, xs: list[int], series: list[tuple[str, str, list[float], str]], fmt: str
+) -> None:
+    """``series``: (label, color, values, text over a zero bar)."""
     width = 0.36
-    for i, (label, color, values) in enumerate(series):
+    for i, (label, color, values, zero) in enumerate(series):
         offs = [x + (i - (len(series) - 1) / 2) * (width + 0.02) for x in range(len(xs))]
         ax.bar(offs, values, width, color=color, label=label, edgecolor="white", linewidth=1)
         for x, v in zip(offs, values):
-            text = fmt.format(v) if v else "0 (bitwise)"
+            text = fmt.format(v) if v else zero
             ax.annotate(
                 text,
                 (x, v),
@@ -97,8 +101,8 @@ def _bars(ax: Any, xs: list[int], series: list[tuple[str, str, list[float]]], fm
 def accuracy_tp(fwd: dict[str, Any], out: Path) -> None:
     """Share of a_proj outputs that differ from TP1: released recipe vs strict."""
     xs = [2, 4, 8]
-    require_bitwise(fwd, [(f"block-tp{n}", 1) for n in xs])
-    released, strict = [], [0.0] * len(xs)
+    require_bitwise(fwd, [(f"{c}-tp{n}", 1) for c in ("block", "strict-row") for n in xs])
+    released, strict = [], [0.0] * len(xs)  # zero: every rank's cell is bitwise equal
     for n in xs:
         row = _rows(fwd["cell"][(f"released-row-tp{n}", 1)])[0]
         released.append(100.0 * row.get("mismatch", 0) / row.get("numel", 1))
@@ -108,13 +112,13 @@ def accuracy_tp(fwd: dict[str, Any], out: Path) -> None:
         ax,
         xs,
         [
-            ("Released recipe (BF16 partial + NCCL sum)", SERIES_2, released),
-            ("Strict 8-unit tree", SERIES_1, strict),
+            ("Released recipe (BF16 partial + NCCL sum)", SERIES_2, released, "0"),
+            ("Strict 8-unit tree", SERIES_1, strict, "0 (bitwise)"),
         ],
         "{:.0f}%",
     )
     ax.set_ylabel("Outputs that differ from TP1 (%)", fontsize=9, color=TEXT_2)
-    ax.set_ylim(0, 75)
+    ax.set_ylim(0, max(75.0, 1.25 * max(released)))
     _style(ax)
     ax.legend(frameon=False, fontsize=9, labelcolor=TEXT, loc="upper left")
     _title(
@@ -193,7 +197,7 @@ def grad_error(grad: dict[str, Any], out: Path) -> None:
     )
     ax.set_xticks(range(len(names)), [f"grad {n}" for n in names])
     ax.set_ylabel("Relative L2 error", fontsize=9, color=TEXT_2)
-    ax.set_ylim(0, 4.6e-3)
+    ax.set_ylim(0, 1.18 * max(bf16, *values))
     _style(ax)
     _title(
         fig,

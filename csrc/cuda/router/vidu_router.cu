@@ -195,9 +195,15 @@ void check_logits(const torch::Tensor& logits) {
               "vidu_router: logits must be FP32 CUDA [T, E] with unit column stride");
 }
 
+void check_device(const torch::Tensor& t, const torch::Tensor& logits, const char* name) {
+  TORCH_CHECK(t.device() == logits.device(), "vidu_router: ", name, " must be on ",
+              logits.device(), " like the logits, got ", t.device());
+}
+
 void check_out(const torch::Tensor& t, const torch::Tensor& logits, int64_t top_k,
                torch::ScalarType dtype, const char* name) {
-  TORCH_CHECK(t.is_cuda() && t.scalar_type() == dtype && t.is_contiguous() && t.dim() == 2 &&
+  check_device(t, logits, name);
+  TORCH_CHECK(t.scalar_type() == dtype && t.is_contiguous() && t.dim() == 2 &&
                   t.size(0) == logits.size(0) && t.size(1) == top_k,
               "vidu_router: ", name, " has the wrong dtype or shape");
 }
@@ -219,14 +225,16 @@ void vidu_router_topk(torch::Tensor logits, torch::Tensor bias, int64_t top_k,
               "vidu_router_topk: E must be 32, 64, 128, 256 or 512");
   TORCH_CHECK(top_k >= 1 && top_k <= kMaxTopK && top_k <= experts,
               "vidu_router_topk: 1 <= K <= min(16, E)");
-  TORCH_CHECK(bias.is_cuda() && bias.scalar_type() == torch::kFloat32 && bias.is_contiguous() &&
+  check_device(bias, logits, "expert_bias");
+  TORCH_CHECK(bias.scalar_type() == torch::kFloat32 && bias.is_contiguous() &&
                   bias.numel() == experts,
               "vidu_router_topk: expert_bias must be contiguous FP32 [E]");
   check_out(weights, logits, top_k, torch::kFloat32, "weights");
   check_out(ids, logits, top_k, torch::kInt64, "ids");
   float* margin_ptr = nullptr;
   if (margin.has_value()) {
-    TORCH_CHECK(margin->is_cuda() && margin->scalar_type() == torch::kFloat32 &&
+    check_device(*margin, logits, "margin");
+    TORCH_CHECK(margin->scalar_type() == torch::kFloat32 &&
                     margin->is_contiguous() && margin->numel() == logits.size(0),
                 "vidu_router_topk: margin must be contiguous FP32 [T]");
     margin_ptr = margin->data_ptr<float>();
@@ -254,7 +262,8 @@ void vidu_router_topk(torch::Tensor logits, torch::Tensor bias, int64_t top_k,
 // R3 replay: weights for the given ids (ids must lie in [0, E); checked by the caller).
 void vidu_router_replay(torch::Tensor logits, torch::Tensor ids, torch::Tensor weights) {
   check_logits(logits);
-  TORCH_CHECK(ids.is_cuda() && ids.scalar_type() == torch::kInt64 && ids.is_contiguous() &&
+  check_device(ids, logits, "ids");
+  TORCH_CHECK(ids.scalar_type() == torch::kInt64 && ids.is_contiguous() &&
                   ids.dim() == 2 && ids.size(0) == logits.size(0) && ids.size(1) >= 1 &&
                   ids.size(1) <= kMaxTopK,
               "vidu_router_replay: ids must be contiguous int64 [T, K], K <= 16");
@@ -273,12 +282,14 @@ void vidu_router_replay(torch::Tensor logits, torch::Tensor ids, torch::Tensor w
 void vidu_router_backward(torch::Tensor logits, torch::Tensor ids, torch::Tensor d_weights,
                           torch::Tensor d_logits) {
   check_logits(logits);
-  TORCH_CHECK(ids.is_cuda() && ids.scalar_type() == torch::kInt64 && ids.is_contiguous() &&
+  check_device(ids, logits, "ids");
+  TORCH_CHECK(ids.scalar_type() == torch::kInt64 && ids.is_contiguous() &&
                   ids.dim() == 2 && ids.size(0) == logits.size(0) && ids.size(1) >= 1 &&
                   ids.size(1) <= kMaxTopK,
               "vidu_router_backward: ids must be contiguous int64 [T, K], K <= 16");
   check_out(d_weights, logits, ids.size(1), torch::kFloat32, "d_weights");
-  TORCH_CHECK(d_logits.is_cuda() && d_logits.scalar_type() == torch::kFloat32 &&
+  check_device(d_logits, logits, "d_logits");
+  TORCH_CHECK(d_logits.scalar_type() == torch::kFloat32 &&
                   d_logits.dim() == 2 && d_logits.stride(1) == 1 &&
                   d_logits.sizes() == logits.sizes(),
               "vidu_router_backward: d_logits must be FP32 [T, E] with unit column stride");
