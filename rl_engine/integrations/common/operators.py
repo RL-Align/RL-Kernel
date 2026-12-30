@@ -82,6 +82,18 @@ def _require_nvidia_cuda(tensor: torch.Tensor, module: str) -> None:
         raise RuntimeError(f"strict {module} R/R requires CUDA/ROCm GPU tensors")
 
 
+def _require_logp_accelerator(tensor: torch.Tensor) -> str:
+    if tensor.device.type != "npu":
+        _require_nvidia_cuda(tensor, "Logp")
+    return _device_name(tensor)
+
+
+def _require_ffn_accelerator(tensor: torch.Tensor) -> str:
+    if tensor.device.type != "npu":
+        _require_nvidia_cuda(tensor, "FFN")
+    return _device_name(tensor)
+
+
 def _require_attention_accelerator(tensor: torch.Tensor) -> str:
     """Return the real Attention platform behind PyTorch's CUDA device API."""
 
