@@ -36,6 +36,42 @@ def test_uneven_shards_share_one_partition(sharding):
     assert sharding.padded_vocab_size == 8
 
 
+def test_to_dict_preserves_shards_in_tp_rank_order(sharding):
+    assert sharding.to_dict() == {
+        "real_vocab_size": 7,
+        "padded_vocab_size": 8,
+        "vocab_shard_bounds": [
+            {"start": 0, "end": 3},
+            {"start": 3, "end": 8},
+        ],
+    }
+
+
+def test_cross_rank_fingerprint_is_stable_for_uneven_shards(sharding):
+    """Pin the digest so a serialization change across revisions is visible."""
+    expected = "6227bff5775bca79b9cf132b5619cf287643008f815b73126ab759e7b6bfc9d9"
+    assert sharding.cross_rank_fingerprint() == expected
+
+
+def test_cross_rank_fingerprint_detects_partition_changes(sharding):
+    """Each layout is valid locally, but the ranks must agree on the entire partition."""
+    moved_boundary = replace(
+        sharding,
+        vocab_shard_bounds=(VocabShardBounds(start=0, end=4), VocabShardBounds(start=4, end=8)),
+    )
+    more_padding = replace(
+        sharding,
+        padded_vocab_size=9,
+        vocab_shard_bounds=(VocabShardBounds(start=0, end=3), VocabShardBounds(start=3, end=9)),
+    )
+    fewer_tokens = replace(sharding, real_vocab_size=6)
+
+    fingerprint = sharding.cross_rank_fingerprint()
+    assert moved_boundary.cross_rank_fingerprint() != fingerprint
+    assert more_padding.cross_rank_fingerprint() != fingerprint
+    assert fewer_tokens.cross_rank_fingerprint() != fingerprint
+
+
 @pytest.mark.parametrize("tp_rank", [-1, 2, False, 1.0])
 def test_shard_for_rank_rejects_invalid_index(sharding, tp_rank):
     with pytest.raises(EmbeddingContractError) as error:

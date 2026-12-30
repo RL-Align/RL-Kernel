@@ -49,6 +49,11 @@ class PyTorchKernels(VocabParallelEmbeddingKernels):
         Each run of equal IDs has a starting offset in the sorted rows.
         For `sorted_ids=[1, 1, 1, 3, 3]`, the runs have `tokens=[1, 3]`,
         `counts=[3, 2]` and `starts=[0, 3]`.
+
+        On CUDA, `nonzero()` synchronizes with the host. When a local ID
+        repeats, `.tolist()` also copies the schedule to the host once
+        before the stage loop. Gradients stay on the device and accumulate
+        in FP32 in the original token order.
         """
         grad_weight = grad_rows.new_zeros(weight_spec.shape, dtype=weight_spec.dtype)
         owned = (local_ids >= 0).nonzero(as_tuple=True)[0]

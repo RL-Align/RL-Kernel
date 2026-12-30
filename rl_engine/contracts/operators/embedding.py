@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
+from typing import Any
 
 
 class EmbeddingContractError(ValueError):
@@ -135,3 +138,24 @@ class EmbeddingShardingSpec:
                 f"expected 0 <= tp_rank < {num_shards}, got tp_rank={tp_rank}"
             )
         return self.vocab_shard_bounds[tp_rank]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-compatible dictionary with shard bounds in TP rank order."""
+        return {
+            "real_vocab_size": self.real_vocab_size,
+            "padded_vocab_size": self.padded_vocab_size,
+            "vocab_shard_bounds": [
+                {"start": shard.start, "end": shard.end} for shard in self.vocab_shard_bounds
+            ],
+        }
+
+    def cross_rank_fingerprint(self) -> str:
+        """Return a SHA-256 hex digest of the vocabulary partition shared by all TP ranks.
+
+        Each rank includes both vocabulary sizes and every shard in TP rank order.
+        Callers can compare the digests during setup, even when local shard sizes
+        differ. This method runs locally and performs no collective communication.
+        """
+        payload = self.to_dict()
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

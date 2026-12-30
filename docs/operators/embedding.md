@@ -164,6 +164,17 @@ rank **within that group**. For example, if the group contains global ranks
 2 and 3, they own `[0, 124160)` and `[124160, 248320)` respectively.
 The caller supplies the corresponding `local_weight` with `shard.size` rows.
 
+During setup, the caller can compare `spec.cross_rank_fingerprint()` across
+the TP group. Each rank computes the digest locally from both vocabulary
+sizes and the full list of shard bounds in rank order. For example, moving
+the split from row 4 to row 5 changes the digest even when both vocabulary
+sizes stay the same. The operator performs no fingerprint exchange in forward.
+
+Local row counts may differ, but the caller must ensure that all TP ranks use
+the same `weight.dtype` and hidden width (`weight.size(1)`). Each rank checks
+only its own shard. The byte-wise `SUM` cannot detect an FP16/BF16 mismatch
+because both formats use two bytes per element.
+
 Omitting `tp_group` selects TP=1 and requires a single shard even if a default
 process group exists. All TP ranks must agree on the partition, ids and optional
 boolean mask. An active id must be inside the real vocabulary. A masked position
@@ -224,6 +235,11 @@ the first two occurrences of all three groups together. Only the last group
 needs the next three iterations. The scheduling sort can break ties freely
 because each group writes to a different weight row.
 
+When local IDs repeat, the PyTorch reference calls `.tolist()` once before
+the loop. In this example, the schedule `[[2, 2], [5, 1]]` means two groups
+finish after their second contribution and one after its fifth. On a GPU,
+the host waits for this schedule while the gradient rows stay on the device.
+
 The Triton forward reads the local shard using its strides. Backward stably
 sorts local ids and uses the original token positions to read gradients directly.
 Only the first position of each owned id in the sorted list writes its gradient
@@ -234,6 +250,13 @@ positions and gradients together, then add each row to the same FP32 accumulator
 in the original order. It handles any remaining rows one at a time. This avoids
 rounding a separate subtotal for each group of eight. For example, 18 matches
 require the first row, two eight-row windows and one final row.
+
+**Triton on CUDA.** Each hidden tile uses one block along `grid.y`, which
+[CUDA limits to 65,535 blocks](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html).
+Forward covers up to 1,024 columns per tile, so its maximum hidden width is
+67,107,840. Backward covers up to 128 columns per tile, limiting training
+to a hidden width of 8,388,480. Qwen3.6-35B-A3B uses `hidden=2048`, so
+`grid.y` is 2 in forward and 16 in backward.
 
 ### Validation and benchmarks
 
