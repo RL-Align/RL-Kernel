@@ -668,7 +668,8 @@ def grouped_wgrad(
     split = dy.dtype == torch.float32 and x.dtype != torch.float32
     if split and not dense:
         raise ValueError("the hi/mid/lo weight gradient is only supported for one dense group")
-    if row_index is not None and not _is_sm100(x.device):
+    if row_index is not None and (split or not _is_sm100(x.device)):
+        # The split repeats every row three times, so its rows must be gathered first.
         x = x.index_select(0, row_index)
         row_index = None
     if row_index is not None and row_index.dtype != torch.int32:
