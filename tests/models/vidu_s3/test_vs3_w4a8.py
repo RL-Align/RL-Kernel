@@ -423,6 +423,18 @@ def test_offsets_that_do_not_cover_the_rows_are_refused(bad):
 
 
 @cuda
+def test_offsets_whose_int32_differences_wrap_are_refused():
+    ops = _ops()
+    x, w = _x(1, 256, dev="cuda"), _weight(64, 256, experts=3, dev="cuda")
+    offsets = torch.tensor([0, 2**31 - 1, -2, 1], dtype=torch.int32, device="cuda")
+    assert (offsets.diff() >= 0).all()  # the wrapped differences look ascending
+    with pytest.raises(ValueError, match="must ascend from 0 to 1"):
+        ops.grouped_w4a8_linear(x, w, offsets)
+    with pytest.raises(ValueError, match="must ascend from 0 to 1"):
+        ops.plan_rows(offsets, 1)
+
+
+@cuda
 def test_inputs_that_want_a_gradient_are_refused():
     ops = _ops()
     x, w = _x(6, 256, dev="cuda"), _weight(64, 256, dev="cuda")

@@ -123,9 +123,10 @@ def plan_rows(expert_offsets: Tensor, rows: int, *, check_range: bool = True) ->
     if expert_offsets.dim() != 1 or expert_offsets.numel() < 2 or rows < 0:
         raise ValueError(f"expert_offsets must be [E + 1], got {list(expert_offsets.shape)}")
     if check_range:
-        ends = torch.stack((expert_offsets[0], expert_offsets[-1], expert_offsets.diff().min()))
-        first, last, step = ends.tolist()
-        if first != 0 or last != rows or step < 0:
+        # compare neighbours: an int32 difference can wrap and look ascending
+        falls = (expert_offsets[1:] < expert_offsets[:-1]).any().int()
+        first, last, falling = torch.stack((expert_offsets[0], expert_offsets[-1], falls)).tolist()
+        if first != 0 or last != rows or falling:
             raise ValueError(f"expert_offsets must ascend from 0 to {rows}, got {first} to {last}")
     if not rows:
         none = expert_offsets.new_empty(0)
