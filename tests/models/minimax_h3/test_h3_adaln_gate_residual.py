@@ -11,18 +11,13 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
-import textwrap
-from pathlib import Path
-
 import pytest
 import torch
 
 from rl_engine.reference.minimax_h3.gate_residual import NativeH3GateResidualOp
 from rl_engine.validation.models.h3_cases import h3_packed_layout
 from rl_engine.validation.models.h3_provider import provider_gate_residual
+from tests.models.minimax_h3._probe import assert_probe_fails
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 
@@ -230,20 +225,18 @@ class TestCuda:
         assert type(op).__name__ == "H3GateResidualCudaOp"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@requires_cuda
 @pytest.mark.parametrize("entrypoint", ["forward", "backward"])
 @pytest.mark.parametrize("bad_row", [-1, 2], ids=["negative", "past-table"])
 def test_gate_row_outside_the_table_asserts_in_the_kernel(entrypoint, bad_row):
     """check_range=False callers get a device-side assert, not a read past the gate table."""
 
-    probe = textwrap.dedent(
-        """
+    _cuda_op()
+    probe = """
         import sys
         import torch
         from rl_engine.backends.extension import _C
 
-        if not hasattr(_C, "h3_gate_residual_forward"):
-            sys.exit(77)
         entrypoint, bad_row = sys.argv[1], int(sys.argv[2])
         x = torch.randn(4, 8, device="cuda")
         gate = torch.ones(2, 8, device="cuda")  # a table of two rows
@@ -258,96 +251,5 @@ def test_gate_row_outside_the_table_asserts_in_the_kernel(entrypoint, bad_row):
                 torch.tensor([2, 4], **i64), torch.tensor([0, 1, 2], **i64),
             )
         torch.cuda.synchronize()
-        """
-    )
-    completed = subprocess.run(
-        [sys.executable, "-c", probe, entrypoint, str(bad_row)],
-        cwd=Path(__file__).resolve().parents[3],
-        env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    if completed.returncode == 77:
-        pytest.skip("rl_engine._C lacks h3_gate_residual_*")
-    assert completed.returncode != 0, "the kernel accepted a gate row outside the table"
-    assert (
-        "device-side assert triggered" in completed.stderr
-    ), f"expected a CUDA bounds assertion, got:\n{completed.stdout}\n{completed.stderr}"
-
-
-def _gate_backward_in_child(mutation: str) -> subprocess.CompletedProcess:
-    probe = textwrap.dedent(
-        """
-        import sys
-        import torch
-        from rl_engine.backends.extension import _C
-
-        if not hasattr(_C, "h3_gate_residual_backward"):
-            sys.exit(77)
-        mutation = sys.argv[1]
-        x = torch.randn(4, 8, device="cuda")
-        gate = torch.ones(2, 8, device="cuda")
-        index = torch.tensor([0, 1, 0, 1], dtype=torch.int64, device="cuda")
-        i64 = dict(dtype=torch.int64, device="cuda")
-        sorted_pos = torch.tensor([0, 2, 1, 3], **i64)
-        begin, end = torch.tensor([0, 2], **i64), torch.tensor([2, 4], **i64)
-        first = torch.tensor([0, 1, 2], **i64)
-        if mutation == "tile_end_past_rows":
-            end = torch.tensor([2, 9], **i64)
-        elif mutation == "position_past_rows":
-            sorted_pos = torch.tensor([0, 2, 1, 4], **i64)
-        elif mutation == "segments_past_tiles":
-            first = torch.tensor([0, 1, 5], **i64)
-        elif mutation == "no_tiles":
-            begin, end = begin[:0], end[:0]
-        elif mutation == "gap_between_tiles":
-            begin = torch.tensor([0, 3], **i64)
-        elif mutation == "overlapping_tiles":
-            begin = torch.tensor([0, 1], **i64)
-        elif mutation == "last_tile_stops_short":
-            end = torch.tensor([2, 3], **i64)
-        elif mutation == "short_sorted_pos":
-            sorted_pos = sorted_pos[:3]
-        elif mutation == "no_boundary":
-            first = first[:0]
-        grad = torch.ones_like(x)
-        _C.h3_gate_residual_backward(grad, x, gate, index, sorted_pos, begin, end, first)
-        torch.cuda.synchronize()
-        """
-    )
-    return subprocess.run(
-        [sys.executable, "-c", probe, mutation],
-        cwd=Path(__file__).resolve().parents[3],
-        env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-def test_the_gate_backward_stops_on_tile_metadata_that_does_not_describe_the_rows():
-    control = _gate_backward_in_child("none")
-    if control.returncode == 77:
-        pytest.skip("rl_engine._C lacks h3_gate_residual_*")
-    assert control.returncode == 0, control.stderr
-    for mutation in (
-        "tile_end_past_rows",
-        "position_past_rows",
-        "segments_past_tiles",
-        "gap_between_tiles",
-        "overlapping_tiles",
-        "last_tile_stops_short",
-    ):
-        done = _gate_backward_in_child(mutation)
-        assert done.returncode != 0, mutation
-        assert "device-side assert triggered" in done.stderr, (mutation, done.stderr)
-    # Lengths are checked on the host, before any launch.
-    for mutation, message in (
-        ("no_tiles", "the tile list is empty but there are 4 positions to sum"),
-        ("short_sorted_pos", "sorted_pos must have M entries"),
-        ("no_boundary", "seg_first_tile must hold R + 1 entries"),
-    ):
-        done = _gate_backward_in_child(mutation)
-        assert done.returncode != 0 and message in done.stderr, (mutation, done.stderr)
+    """
+    assert_probe_fails(probe, entrypoint, bad_row)

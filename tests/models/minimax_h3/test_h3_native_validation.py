@@ -8,6 +8,8 @@ from __future__ import annotations
 import pytest
 import torch
 
+from tests.models.minimax_h3._probe import assert_probe_fails, run_probe
+
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 
 
@@ -127,12 +129,7 @@ def test_native_accepts_same_device_inputs(native_extension, native_case, operat
 @pytest.mark.parametrize("operation", ["gate_dy", "norm_dx"])
 @pytest.mark.parametrize("bad_index", [-1, 2])
 def test_native_table_bounds_fail_in_isolated_process(native_extension, operation, bad_index):
-    import subprocess
-    import sys
-    import textwrap
-
-    script = textwrap.dedent(
-        """
+    script = """
         import sys
         import torch
         from rl_engine import _C
@@ -142,39 +139,19 @@ def test_native_table_bounds_fail_in_isolated_process(native_extension, operatio
         table = torch.ones(2, 8, device="cuda")
         index = torch.tensor([bad, 0], device="cuda")
         rstd = torch.ones(2, device="cuda")
-        try:
-            if op == "gate_dy":
-                _C.h3_gate_residual_backward_dy(x, table, index)
-            else:
-                _C.h3_rmsnorm_backward_dx(x, x, w, rstd, table, table, index)
-            torch.cuda.synchronize()
-        except RuntimeError as exc:
-            if "device-side assert" in str(exc):
-                print("BOUNDS_ASSERT_CONFIRMED")
-                sys.exit(0)
-            raise
-        raise AssertionError("invalid index reached native table lookup without an assertion")
+        if op == "gate_dy":
+            _C.h3_gate_residual_backward_dy(x, table, index)
+        else:
+            _C.h3_rmsnorm_backward_dx(x, x, w, rstd, table, table, index)
+        torch.cuda.synchronize()
     """
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script, operation, str(bad_index)],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "BOUNDS_ASSERT_CONFIRMED" in result.stdout
+    assert_probe_fails(script, operation, bad_index)
 
 
 @pytest.mark.parametrize("metadata", ["sorted_pos", "tile_begin", "tile_end", "seg_first_tile"])
 @pytest.mark.parametrize("bound", ["negative", "past_end"])
 def test_row_gather_metadata_bounds_in_isolated_process(native_extension, metadata, bound):
-    import subprocess
-    import sys
-    import textwrap
-
-    script = textwrap.dedent(
-        """
+    script = """
         import sys
         import torch
         from rl_engine import _C
@@ -185,22 +162,10 @@ def test_row_gather_metadata_bounds_in_isolated_process(native_extension, metada
                         tile_end=torch.tensor([2], device="cuda"),
                         seg_first_tile=torch.tensor([0, 1], device="cuda"))
         metadata[name][0] = -1 if bound == "negative" else 3
-        try:
-            _C.h3_adaln_row_gather_backward(grad, **metadata, out_dtype=torch.float32)
-            torch.cuda.synchronize()
-        except RuntimeError as exc:
-            if "device-side assert" in str(exc):
-                print("BOUNDS_ASSERT_CONFIRMED")
-                sys.exit(0)
-            raise
-        raise AssertionError("invalid metadata was not rejected")
+        _C.h3_adaln_row_gather_backward(grad, **metadata, out_dtype=torch.float32)
+        torch.cuda.synchronize()
     """
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script, metadata, bound], capture_output=True, text=True, timeout=300
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "BOUNDS_ASSERT_CONFIRMED" in result.stdout
+    assert_probe_fails(script, metadata, bound)
 
 
 def test_rmsnorm_rejects_modulation_rows_that_overlap(native_extension, native_case):
@@ -250,6 +215,18 @@ elif mutation == "position_past_rows":
     sorted_pos = torch.tensor([0, 2, 1, 4], **i64)
 elif mutation == "segments_past_tiles":
     first = torch.tensor([0, 1, 5], **i64)
+elif mutation == "no_tiles":
+    begin, end = begin[:0], end[:0]
+elif mutation == "gap_between_tiles":
+    begin = torch.tensor([0, 3], **i64)
+elif mutation == "overlapping_tiles":
+    begin = torch.tensor([0, 1], **i64)
+elif mutation == "last_tile_stops_short":
+    end = torch.tensor([2, 3], **i64)
+elif mutation == "short_sorted_pos":
+    sorted_pos = sorted_pos[:3]
+elif mutation == "no_boundary":
+    first = first[:0]
 elif mutation == "index_past_table":
     index = torch.tensor([0, 1, 0, 2], **i64)
 elif mutation == "index_negative":
@@ -259,6 +236,9 @@ if kind == "rmsnorm_backward":
     shift, scale = torch.zeros(2, 16, device="cuda").chunk(2, dim=1)
     _C.h3_rmsnorm_backward(torch.ones_like(x), x, weight, rstd, shift, scale, index, sorted_pos,
                            begin, end, first)
+elif kind == "gate_backward":
+    _C.h3_gate_residual_backward(torch.ones_like(x), x, torch.ones(2, 8, device="cuda"), index,
+                                 sorted_pos, begin, end, first)
 elif kind == "gate_partials":  # sequence parallel: explicit row list and tiles
     _C.h3_gate_grad_partials(torch.ones_like(x), x, sorted_pos, begin, end)
 elif kind == "gate_fold":
@@ -281,11 +261,28 @@ torch.cuda.synchronize()
 
 _METADATA_CASES = {
     "rmsnorm_backward": ("tile_end_past_rows", "position_past_rows", "segments_past_tiles"),
+    "gate_backward": (
+        "tile_end_past_rows",
+        "position_past_rows",
+        "segments_past_tiles",
+        "gap_between_tiles",
+        "overlapping_tiles",
+        "last_tile_stops_short",
+        "no_tiles",
+        "short_sorted_pos",
+        "no_boundary",
+    ),
     "gate_partials": ("tile_end_past_rows", "position_past_rows"),
     "gate_fold": ("segments_past_tiles",),
     "rmsnorm_partials": ("tile_end_past_rows", "position_past_rows"),
     "rmsnorm_partials_modulated": ("index_past_table", "index_negative"),
     "rmsnorm_fold": ("segments_past_tiles",),
+}
+# Lengths are checked on the host, before any launch.
+_HOST_CHECKS = {
+    "no_tiles": "the tile list is empty but there are 4 positions to sum",
+    "short_sorted_pos": "sorted_pos must have M entries",
+    "no_boundary": "seg_first_tile must hold R + 1 entries",
 }
 
 
@@ -295,28 +292,13 @@ def test_segment_metadata_that_does_not_describe_the_rows_ends_in_a_device_asser
 ):
     """Every entry point that reads caller-built tile lists checks them before it reads."""
 
-    import os
-    import subprocess
-    import sys
-
-    if not hasattr(native_extension, "h3_gate_grad_partials"):
+    if kind != "gate_backward" and not hasattr(native_extension, "h3_gate_grad_partials"):
         pytest.skip("rl_engine._C lacks the H3 SP entry points")
-
-    def run(mutation):
-        return subprocess.run(
-            [sys.executable, "-c", _BACKWARD_CHILD, kind, mutation],
-            env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-
-    control = run("none")
+    control = run_probe(_BACKWARD_CHILD, kind, "none")
     assert control.returncode == 0, control.stderr
     for mutation in _METADATA_CASES[kind]:
-        done = run(mutation)
-        assert done.returncode != 0, (kind, mutation)
-        assert "device-side assert triggered" in done.stderr, (kind, mutation, done.stderr)
+        message = _HOST_CHECKS.get(mutation, "device-side assert triggered")
+        assert_probe_fails(_BACKWARD_CHILD, kind, mutation, message=message)
 
 
 def _vector(*values, device="cuda"):

@@ -16,18 +16,13 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
-import textwrap
-from pathlib import Path
-
 import pytest
 import torch
 
 from rl_engine.reference.minimax_h3.adaln_row_gather import NativeH3AdaLNRowGatherOp
 from rl_engine.validation.models.h3_cases import h3_packed_layout
 from rl_engine.validation.models.h3_provider import provider_adaln_row_gather
+from tests.models.minimax_h3._probe import assert_probe_fails, run_probe
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 
@@ -207,8 +202,7 @@ class TestCudaForward:
         """Reject semantic index violations without poisoning pytest's CUDA context."""
 
         _cuda_op()
-        probe = textwrap.dedent(
-            """
+        probe = """
             import sys
             import torch
             from rl_engine.backends.extension import _C
@@ -226,20 +220,8 @@ class TestCudaForward:
             else:
                 H3AdaLNRowGatherCudaOp().forward(rows, ti, tags, check_range=False)
             torch.cuda.synchronize()
-            """
-        )
-        completed = subprocess.run(
-            [sys.executable, "-c", probe, entrypoint, str(timestep), str(tag), index_dtype],
-            cwd=Path(__file__).resolve().parents[3],
-            env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        assert completed.returncode != 0, "native gather accepted invalid semantic indices"
-        assert (
-            "device-side assert triggered" in completed.stderr
-        ), f"expected a CUDA bounds assertion, got:\n{completed.stdout}\n{completed.stderr}"
+        """
+        assert_probe_fails(probe, entrypoint, timestep, tag, index_dtype)
 
     def test_gather_chunks_drop_in(self):
         rows = _rows(2, hidden=16)
@@ -350,62 +332,49 @@ class TestCudaBackward:
             first.float(), self._cuda_grad(rows, ti, tags, grads).float(), atol=1e-1, rtol=2e-2
         )
 
-    @staticmethod
-    def _backward_probe(mutation: str):
-        """Run the native backward on corrupted tile metadata in a child process."""
-
-        probe = textwrap.dedent(
-            """
-            import sys
-            import torch
-            from rl_engine.backends.extension import _C
-            from rl_engine.backends.cuda.model_specific.minimax_h3.adaln_row_gather import (
-                _segment_tiles,
-            )
-
-            mutation = sys.argv[1]
-            seq, hidden = 40, 8
-            index = (torch.arange(seq, device="cuda") % 3)
-            grad = torch.ones(6, seq, hidden, device="cuda")
-            sorted_pos, begin, end, first = _segment_tiles(index, 3)
-            if mutation == "tile_end_past_seq":
-                end = end.clone(); end[-1] = seq + 5
-            elif mutation == "position_past_seq":
-                sorted_pos = sorted_pos.clone(); sorted_pos[0] = seq
-            elif mutation == "segments_past_tiles":
-                first = first.clone(); first[-1] = begin.numel() + 3
-            elif mutation == "first_segment_not_at_tile_zero":
-                first = first.clone(); first[0] = 1
-            elif mutation == "last_tile_owned_by_no_segment":
-                first = first.clone(); first[-1] = first[-1] - 1
-            elif mutation == "no_tiles":
-                begin = begin[:0]; end = end[:0]
-            elif mutation == "no_tiles_and_empty_segments":
-                begin = begin[:0]; end = end[:0]; first = torch.zeros_like(first)
-            elif mutation == "gap_between_tiles":
-                begin = begin.clone(); begin[1] += 1
-            elif mutation == "overlapping_tiles":
-                begin = begin.clone(); begin[1] -= 1
-            elif mutation == "first_tile_not_at_zero":
-                begin = begin.clone(); begin[0] += 1
-            elif mutation == "last_tile_stops_short":
-                end = end.clone(); end[-1] -= 1
-            _C.h3_adaln_row_gather_backward(grad, sorted_pos, begin, end, first, torch.float32)
-            torch.cuda.synchronize()
-            """
+    # The native backward on corrupted tile metadata.
+    _BACKWARD_PROBE = """
+        import sys
+        import torch
+        from rl_engine.backends.extension import _C
+        from rl_engine.backends.cuda.model_specific.minimax_h3.adaln_row_gather import (
+            _segment_tiles,
         )
-        return subprocess.run(
-            [sys.executable, "-c", probe, mutation],
-            cwd=Path(__file__).resolve().parents[3],
-            env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+
+        mutation = sys.argv[1]
+        seq, hidden = 40, 8
+        index = (torch.arange(seq, device="cuda") % 3)
+        grad = torch.ones(6, seq, hidden, device="cuda")
+        sorted_pos, begin, end, first = _segment_tiles(index, 3)
+        if mutation == "tile_end_past_seq":
+            end = end.clone(); end[-1] = seq + 5
+        elif mutation == "position_past_seq":
+            sorted_pos = sorted_pos.clone(); sorted_pos[0] = seq
+        elif mutation == "segments_past_tiles":
+            first = first.clone(); first[-1] = begin.numel() + 3
+        elif mutation == "first_segment_not_at_tile_zero":
+            first = first.clone(); first[0] = 1
+        elif mutation == "last_tile_owned_by_no_segment":
+            first = first.clone(); first[-1] = first[-1] - 1
+        elif mutation == "no_tiles":
+            begin = begin[:0]; end = end[:0]
+        elif mutation == "no_tiles_and_empty_segments":
+            begin = begin[:0]; end = end[:0]; first = torch.zeros_like(first)
+        elif mutation == "gap_between_tiles":
+            begin = begin.clone(); begin[1] += 1
+        elif mutation == "overlapping_tiles":
+            begin = begin.clone(); begin[1] -= 1
+        elif mutation == "first_tile_not_at_zero":
+            begin = begin.clone(); begin[0] += 1
+        elif mutation == "last_tile_stops_short":
+            end = end.clone(); end[-1] -= 1
+        _C.h3_adaln_row_gather_backward(grad, sorted_pos, begin, end, first, torch.float32)
+        torch.cuda.synchronize()
+    """
 
     def test_the_backward_stops_on_metadata_that_does_not_describe_the_tiles(self):
         _cuda_op()
-        control = self._backward_probe("none")
+        control = run_probe(self._BACKWARD_PROBE, "none")
         assert control.returncode == 0, control.stderr
         for mutation in (
             "tile_end_past_seq",
@@ -418,15 +387,11 @@ class TestCudaBackward:
             "first_tile_not_at_zero",
             "last_tile_stops_short",
         ):
-            done = self._backward_probe(mutation)
-            assert done.returncode != 0, mutation
-            assert "device-side assert triggered" in done.stderr, (mutation, done.stderr)
+            assert_probe_fails(self._BACKWARD_PROBE, mutation)
         # An empty tile list over a non-empty sequence is refused on the host, before any launch,
         # whether or not the segment boundaries agree with it.
         for mutation in ("no_tiles", "no_tiles_and_empty_segments"):
-            done = self._backward_probe(mutation)
-            assert done.returncode != 0, mutation
-            assert "tile list is empty" in done.stderr, (mutation, done.stderr)
+            assert_probe_fails(self._BACKWARD_PROBE, mutation, message="tile list is empty")
 
     @pytest.mark.parametrize("grad_dtype", [torch.float32, torch.bfloat16, torch.float16])
     @pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
