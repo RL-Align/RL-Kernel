@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import pathlib
 import time
 
 import torch
@@ -142,6 +143,7 @@ def commit_and_history(device: str, strict: bool) -> dict:
             report["pass"]
             and out[variant]["commit_steps"] == out[variant]["expected_commit_steps"]
             and ro.evicted == [2, 3, 4]
+            and s.cache.evicted == ro.evicted
         )
     return out
 
@@ -172,6 +174,7 @@ def main() -> None:
         if arm in report:
             parts += [report[arm][v]["pass"] for v in ("avatar-pro", "avatar-mini")]
     report["pass"] = all(parts)
+    pathlib.Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, sort_keys=True)
     print(json.dumps({"pass": report["pass"], "seconds": report["seconds"]}))
