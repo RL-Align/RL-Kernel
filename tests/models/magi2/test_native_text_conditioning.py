@@ -2,8 +2,10 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Preview positive/negative conditioning and Row 30 calibration checks."""
 
-from dataclasses import replace
+import hashlib
+import json
 from copy import deepcopy
+from dataclasses import replace
 
 import pytest
 import torch
@@ -69,6 +71,19 @@ def refs():
 
 
 def test_frozen_calibration_and_held_out_requests():
+    from rl_engine.models.magi2.official_fixtures_runner import (
+        DEFAULT_NEGATIVE_PROMPT,
+        DEFAULT_PROMPTS,
+    )
+
+    digest = hashlib.sha256(json.dumps(REQUESTS, sort_keys=True).encode()).hexdigest()
+    assert digest == "9101ebaedcaaf3451941e2405deb4f9cb6de6e9db64a27b6d4fc2c370f0333e7"
+    assert REQUESTS == {
+        **CALIBRATION,
+        "held_positive": DEFAULT_PROMPTS[42],
+        "held_negative": DEFAULT_NEGATIVE_PROMPT,
+    }
+    assert CALIBRATION["fox"] == DEFAULT_PROMPTS[17]
     assert len(set(CALIBRATION.values())) == 6
     assert all(REQUESTS[k] not in CALIBRATION.values() for k in ("held_positive", "held_negative"))
     candidate, bf, fp, limit = refs()
@@ -77,7 +92,9 @@ def test_frozen_calibration_and_held_out_requests():
     candidate.embedding[0, 0, 0] += 1 / 128
     result = grade(candidate, bf, fp, limit)
     assert not result["equal_bits"]
-    assert 0 < result["relative_l2"] <= limit.rel_l2_limit
+    assert result["relative_l2"] == pytest.approx((1 / 128) / 6**0.5)
+    assert result["max_over_rms"] == pytest.approx(1 / 128)
+    assert result["relative_l2"] <= limit.rel_l2_limit
 
 
 def test_hook_removed_after_forward_error(monkeypatch):
@@ -123,3 +140,36 @@ def test_preview_preserves_the_pinned_tokenizer_split():
 
     chunks = _preview_split().pre_tokenize_str(CALIBRATION["spacing"])
     assert [text for text, _ in chunks] == ["  ", "A", " close-up.\n", "T", "wo quick cuts!  "]
+
+
+@pytest.mark.parametrize("calls", [0, 2])
+def test_capture_rejects_missing_or_repeated_model_calls(tmp_path, monkeypatch, calls):
+    from types import SimpleNamespace
+
+    from tools.validation.models import magi2_text
+
+    class Encoder:
+        def __init__(self, path, *, device, precision, skip_layer):
+            self.text_model = TextModel().eval().to(precision)
+            self.skip_layer = skip_layer
+
+        def encode(self, prompt):
+            ids = torch.ones(1, 2, dtype=torch.long)
+            with torch.inference_mode():
+                for _ in range(calls):
+                    self.text_model(
+                        input_ids=ids,
+                        attention_mask=ids,
+                        output_hidden_states=False,
+                        return_dict=True,
+                    )
+            return torch.ones(1, 2, 5120, dtype=torch.bfloat16)
+
+    source = tmp_path / "encoder.py"
+    source.write_bytes(b"")
+    monkeypatch.setattr(magi2_text, "OFFICIAL_SHA", hashlib.sha256(b"").hexdigest())
+    monkeypatch.setattr(magi2_text.runpy, "run_path", lambda _: {"Qwen35TextEncoder": Encoder})
+    args = SimpleNamespace(official=source, model=tmp_path, precision="bf16", out=tmp_path)
+    with pytest.raises(ValueError, match="Bad reference|Expected one Preview"):
+        magi2_text.capture(args)
+    assert not (tmp_path / "bf16.pt").exists()

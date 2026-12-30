@@ -47,11 +47,16 @@ def capture(args):
     cls = runpy.run_path(str(args.official))["Qwen35TextEncoder"]
     dtype = torch.bfloat16 if args.precision == "bf16" else torch.float32
     enc = cls(str(args.model), device="cuda", precision=dtype, skip_layer=2)
+    if enc.text_model.training or enc.skip_layer != 2:
+        raise ValueError("Expected the frozen Preview encoder with skip_layer=2")
     if any(p.dtype != dtype for p in enc.text_model.parameters()):
         raise ValueError("Unexpected parameter precision")
     records = {}
 
     def observe(module, args, kwargs):
+        # The pinned encode() makes exactly one keyword-only model call.
+        if records or args or not {"input_ids", "attention_mask"} <= kwargs.keys():
+            raise ValueError("Expected one Preview text call with keyword IDs and mask")
         for k in ("input_ids", "attention_mask"):
             records[k] = kwargs[k].detach().cpu()
 
@@ -96,7 +101,8 @@ def grade(candidate, released, fp32, limit):
         raise ValueError("Unexpected embedding precision")
 
     def errors(a, b):
-        return compute_limit_stats("text", [("pair", a, b)])[1:]
+        _, rel_l2, max_abs_over_ref_rms = compute_limit_stats("text", [("pair", a, b)])
+        return rel_l2, max_abs_over_ref_rms
 
     # Always evaluate all three pairs, including non-finite and zero-reference checks.
     delta = errors(actual, native)
@@ -141,7 +147,7 @@ def compare(args):
     else:
         frozen.write_text(payload)
     print(payload)
-    encoder = PreviewTextEncoder(args.model)
+    encoder = PreviewTextEncoder(args.model, device="cuda")
     report = {}
     for key, prompt in REQUESTS.items():
         candidate = encoder.encode(prompt)
