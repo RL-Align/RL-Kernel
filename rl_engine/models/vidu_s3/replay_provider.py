@@ -137,6 +137,16 @@ def _default_linear(gemm: str) -> LinearFn:
     return fn
 
 
+def _trace_version(trace: Sequence[S.ChunkTrace], given: int | None) -> int | None:
+    versions = {chunk.adapter_version for chunk in trace}
+    if len(versions) > 1:
+        raise ProviderError(f"the trace mixes adapter versions {sorted(versions, key=str)}")
+    bound = versions.pop() if versions else None
+    if bound is not None and given is not None and given != bound:
+        raise ProviderError(f"trace_version {given}, but the trace is from version {bound}")
+    return given if bound is None else bound
+
+
 class ReplayProvider:
     """Rollout plus windowed training replay of one fixture under the strict profile.
 
@@ -235,6 +245,8 @@ class ReplayProvider:
             result = S.rollout(self.fx, self.inputs, kernels=self.kernels, label=label, keep=keep)
         self._require_all_hit(binding)
         self._trace_version = None if self.adapter is None else self.adapter.version
+        for chunk in result.trace:  # the version travels with the trace, not with the provider
+            chunk.adapter_version = self._trace_version
         return result
 
     def forward(
@@ -247,9 +259,12 @@ class ReplayProvider:
         grad: bool = True,
         trace_version: int | None = None,
     ) -> WindowOutput:
-        """Replay body chunks ``[a, b]`` with a detached prefix; velocities carry autograd."""
-        if trace_version is None:
-            trace_version = self._trace_version
+        """Replay body chunks ``[a, b]`` with a detached prefix; velocities carry autograd.
+
+        The trace carries the adapter version that generated it. ``trace_version`` names it for a
+        trace without one and must agree with it otherwise.
+        """
+        trace_version = _trace_version(trace, trace_version)
         with self._bound() as binding:
             rp = S.replay(
                 self.fx,
