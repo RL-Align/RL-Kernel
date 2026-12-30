@@ -30,9 +30,7 @@ from torch import Tensor
 
 def tensor_digest(t: Tensor) -> str:
     """sha256 over the contiguous CPU bytes (dtype-exact, layout-independent)."""
-    data = t.detach().contiguous().cpu()
-    if data.dtype == torch.bfloat16:
-        data = data.view(torch.int16)
+    data = t.detach().contiguous().cpu().reshape(-1).view(torch.uint8)
     return hashlib.sha256(data.numpy().tobytes()).hexdigest()
 
 
@@ -65,7 +63,7 @@ class Drift:
 
 @dataclass
 class Ledger:
-    """Ordered digest record; ``keep`` stores tensors for drift magnitudes."""
+    """Ordered digest record; ``keep`` stores CPU copies for drift magnitudes."""
 
     label: str
     keep: bool = False
@@ -79,7 +77,7 @@ class Ledger:
         key = EntryKey(chunk, step, layer, stream, name)
         self.entries.append(Entry(key, str(t.dtype), tuple(t.shape), tensor_digest(t)))
         if self.keep:
-            self._tensors[key] = t.detach().clone()
+            self._tensors[key] = t.detach().to("cpu", copy=True)
 
     def record_noise(self, t: Tensor, *, chunk: int, name: str = "chunk_noise") -> None:
         key = EntryKey(chunk, -1, -1, "noise", name)
