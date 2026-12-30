@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import math
 import os
@@ -161,6 +162,12 @@ def test_validate_ab_pair_rejects_mismatches_and_lowbit_experts():
             _spec("A", "veomni", p_fp32_gdn),
             _spec("B", "rlkernel", p_rocm_mono),
         )
+    # Homogeneous non-CUDA backend/monokernel pair also rejected by QW4-61 CUDA gate
+    with pytest.raises(ValueError, match="requires CUDA backend"):
+        harness.validate_ab_pair(
+            _spec("A", "veomni", p_rocm_mono),
+            _spec("B", "rlkernel", p_rocm_mono),
+        )
 
     # MXFP4 and MXFP8 rollout experts rejected
     for expert_dtype in ("mxfp4", "mxfp8"):
@@ -203,7 +210,7 @@ def test_evaluate_teacher_forced_parity():
     assert r_nan.all_finite is False
     assert r_nan.strict_pass is False
 
-    # Unclamped float64 k3 KL preserves severe drift magnitude and guards overflow
+    # Unclamped float64 k3 KL preserves severe drift magnitude and uses +inf overflow sentinel
     r_large = harness.evaluate_teacher_forced_parity(
         torch.tensor([0.0], dtype=torch.float32),
         torch.tensor([-25.0], dtype=torch.float32),
@@ -213,7 +220,8 @@ def test_evaluate_teacher_forced_parity():
         torch.tensor([0.0], dtype=torch.float32),
         torch.tensor([-701.0], dtype=torch.float32),
     )
-    assert math.isinf(r_huge.k3_kl)
+    assert r_huge.strict_pass is False
+    assert math.isinf(r_huge.k3_kl) and r_huge.k3_kl > 0
 
     # Chosen prompt logprob extraction returns aligned token IDs and fails if token is missing
     good_out = SimpleNamespace(
@@ -235,6 +243,21 @@ def test_evaluate_teacher_forced_parity():
     with pytest.raises(ValueError, match="missing chosen token 20"):
         harness._extract_prompt_logprobs(missing_out)
 
+    # Missing/None entries after position 0 must fail so repeated IDs cannot hide misalignment
+    none_out = SimpleNamespace(
+        prompt_token_ids=[10, 20, 20],
+        prompt_logprobs=[None, None, {20: SimpleNamespace(logprob=-0.3)}],
+    )
+    with pytest.raises(ValueError, match="missing prompt_logprobs entry at position 1"):
+        harness._extract_prompt_logprobs(none_out)
+
+    short_out = SimpleNamespace(
+        prompt_token_ids=[10, 20, 20],
+        prompt_logprobs=[None, {20: SimpleNamespace(logprob=-0.3)}],
+    )
+    with pytest.raises(ValueError, match="missing prompt_logprobs entry at position 2"):
+        harness._extract_prompt_logprobs(short_out)
+
 
 def test_summarize_ab_perf_threshold():
     a = [harness.StepPerfMetrics(1, 10.0, 6.0, 1.0, 2.5, 0.5, 1000, 60.0)]
@@ -246,6 +269,21 @@ def test_summarize_ab_perf_threshold():
     b_slow = [harness.StepPerfMetrics(1, 12.5, 7.5, 1.5, 3.0, 0.5, 1000, 65.0)]
     res_low = harness.summarize_ab_perf(a, b_slow)
     assert res_low["meets_90pct_planning_threshold"] is False
+
+    # Multi-step total-token / total-time aggregation (not unweighted per-step ratio mean)
+    a_multi = [
+        harness.StepPerfMetrics(1, 10.0, 6.0, 1.0, 2.5, 0.5, 1000, 60.0),
+        harness.StepPerfMetrics(2, 10.0, 6.0, 1.0, 2.5, 0.5, 3000, 62.0),
+    ]
+    b_multi = [
+        harness.StepPerfMetrics(1, 20.0, 12.0, 2.0, 5.0, 1.0, 1000, 61.0),
+        harness.StepPerfMetrics(2, 10.0, 6.0, 1.0, 2.5, 0.5, 3000, 63.0),
+    ]
+    res_multi = harness.summarize_ab_perf(a_multi, b_multi)
+    assert res_multi["path_a"]["throughput_tok_per_s"] == pytest.approx(4000.0 / 20.0)
+    assert res_multi["path_b"]["throughput_tok_per_s"] == pytest.approx(4000.0 / 30.0)
+    assert res_multi["path_b_vs_a_throughput_ratio"] == pytest.approx(20.0 / 30.0)
+    assert res_multi["meets_90pct_planning_threshold"] is False
 
     # Unequal step counts rejected
     with pytest.raises(ValueError, match="equal step counts"):
@@ -278,12 +316,14 @@ def test_launcher_dry_run_both_arms():
     assert "actor_rollout_ref.rollout.kv_cache_dtype=" not in proc.stdout
     assert "model_engine=veomni" in path_a_line
     assert "model_engine=rlkernel" in path_b_line
+    assert "RL_KERNEL_QWEN4_ROLLOUT=0" in path_a_line
     assert "RL_KERNEL_QWEN4_ROLLOUT=strict" not in path_a_line
     assert "RL_KERNEL_QWEN4_ROLLOUT=strict" in path_b_line
     assert "actor_rollout_ref.rollout.gpu_memory_utilization=0.55" in path_a_line
     assert "actor_rollout_ref.rollout.gpu_memory_utilization=0.55" in path_b_line
     for engine, line in (("veomni", path_a_line), ("rlkernel", path_b_line)):
         assert f"actor_rollout_ref.actor.{engine}.seed=42" in line
+        assert f"actor_rollout_ref.actor.{engine}.fsdp_size=8" in line
         assert f"actor_rollout_ref.actor.{engine}.param_offload=true" in line
         assert f"actor_rollout_ref.actor.{engine}.optimizer_offload=true" in line
         assert f"actor_rollout_ref.actor.{engine}.ulysses_parallel_size=2" in line
@@ -337,7 +377,7 @@ def test_qw4_07_recipe_and_qw4_53_strict_gate_integration():
     }
     a = torch.tensor([-1.5, -0.25, -3.0, -0.5], dtype=torch.float32)
 
-    # Default require_traces=True rejects empty layer traces
+    # Default require_traces=True rejects empty layer traces and passes valid traces
     r_no_traces = harness.evaluate_strict_gate_with_qw4_53(
         rollout_logprobs=a,
         actor_logprobs=a.clone(),
@@ -345,6 +385,31 @@ def test_qw4_07_recipe_and_qw4_53_strict_gate_integration():
         precision_pair=_pair(),
     )
     assert r_no_traces["passed"] is False
+
+    trace = harness.LayerTraceRecord(
+        layer_id=3,
+        layer_type="qsa",
+        sublayer="attn",
+        hc_stream=0,
+        tensor_role="attn_out",
+        requested_backend="cuda",
+        actual_backend="cuda",
+        kernel_id="qsa_nvfp4_v1",
+        fallback_used=False,
+        tensor_hash="d" * 64,
+        qsa_selected_block_hash="e" * 64,
+        kv_fp4_scale_hash="f" * 64,
+    )
+    r_traced = harness.evaluate_strict_gate_with_qw4_53(
+        rollout_logprobs=a,
+        actor_logprobs=a.clone(),
+        weight_version=wv,
+        rollout_traces=[trace],
+        actor_traces=[trace],
+        precision_pair=_pair(),
+    )
+    assert r_traced["passed"] is True
+    assert len(r_traced["layers"]) == 1
 
     r_ok = harness.evaluate_strict_gate_with_qw4_53(
         rollout_logprobs=a,
@@ -422,8 +487,8 @@ def test_qw4_07_recipe_and_qw4_53_strict_gate_integration():
     }
     rlk = {
         "engine": "rlkernel",
-        "config": config,
-        "actor_settings": actor_settings,
+        "config": copy.deepcopy(config),
+        "actor_settings": copy.deepcopy(actor_settings),
         "steps": [
             {
                 "step": 1,
@@ -432,7 +497,7 @@ def test_qw4_07_recipe_and_qw4_53_strict_gate_integration():
                 "peak_bytes": [11 * 2**30, 11 * 2**30],
                 "device_bytes": [13 * 2**30, 13 * 2**30],
                 "concurrency": [1],
-                "requests": [req],
+                "requests": [copy.deepcopy(req)],
             }
         ],
     }

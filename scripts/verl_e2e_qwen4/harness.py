@@ -249,6 +249,8 @@ def validate_ab_pair(
 
     for label, spec in (("Path A", path_a), ("Path B", path_b)):
         pair = spec.precision
+        if pair.backend != "cuda":
+            errors.append(f"{label} requires CUDA backend for QW4-61, got {pair.backend!r}")
         if pair.policy.comparison_only:
             errors.append(
                 f"{label} precision profile {pair.profile.value} is comparison_only "
@@ -437,7 +439,7 @@ def _extract_prompt_logprobs(output: Any) -> tuple[list[int], list[float]]:
     vals: list[float] = []
     for pos in range(1, len(token_ids)):
         if pos >= len(plps) or plps[pos] is None:
-            continue
+            raise ValueError(f"missing prompt_logprobs entry at position {pos}")
         entry = plps[pos]
         tok_id = token_ids[pos]
         if tok_id not in entry:
@@ -677,7 +679,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_model_len=args.max_model_len,
             gpu_memory_utilization=args.gpu_memory_utilization,
         )
-        Path(args.out_json).write_text(json.dumps(res, indent=2) + "\n")
+        out_path = Path(args.out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(res, indent=2) + "\n")
         return 0
 
     if args.mode == "vllm-rollout-probe":
@@ -701,7 +705,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         steps_a = [StepPerfMetrics(**s) for s in data_a["steps"]]
         steps_b = [StepPerfMetrics(**s) for s in data_b["steps"]]
         summary = summarize_ab_perf(steps_a, steps_b)
-        Path(args.out_json).write_text(json.dumps(summary, indent=2) + "\n")
+        out_path = Path(args.out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary, indent=2))
         return 0
 

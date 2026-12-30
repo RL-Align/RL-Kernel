@@ -27,6 +27,9 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 CHECKPOINT="${CHECKPOINT:-/aic-efs/aic-infer/models/vlm/Qwen4-35B-A3B}"
 DATASET_TRAIN="${DATASET_TRAIN:-/data3/cuigeng/data/dapo_math_17k.parquet}"
 OUT_DIR="${OUT_DIR:-/data3/cuigeng/tmp/qw4_61_runs}"
+# Path B modules land with QW4-50; override if testing an alternate integration package.
+PATH_B_CONFIG_PKG="${PATH_B_CONFIG_PKG:-rl_engine.integrations.qwen4.verl_config}"
+PATH_B_EXTERNAL_LIB="${PATH_B_EXTERNAL_LIB:-rl_engine.integrations.qwen4.verl_engine}"
 
 # Pinned topology (override for 2x8 or H200/B200 reference runs).
 NNODES="${NNODES:-1}"
@@ -94,12 +97,13 @@ run_arm() {
   local engine extra_flags=() extra_env=()
   if [[ "${arm}" == "path_a" ]]; then
     engine="veomni"
+    extra_env+=("RL_KERNEL_QWEN4_ROLLOUT=0")
   elif [[ "${arm}" == "path_b" ]]; then
     engine="rlkernel"
     extra_env+=("RL_KERNEL_QWEN4_ROLLOUT=strict")
     extra_flags+=(
-      "hydra.searchpath=[pkg://rl_engine.integrations.qwen4.verl_config]"
-      "actor_rollout_ref.model.external_lib=rl_engine.integrations.qwen4.verl_engine"
+      "hydra.searchpath=[pkg://${PATH_B_CONFIG_PKG}]"
+      "actor_rollout_ref.model.external_lib=${PATH_B_EXTERNAL_LIB}"
     )
   else
     echo "ERROR: unknown ARM='${arm}'" >&2
@@ -119,6 +123,7 @@ run_arm() {
     "actor_rollout_ref.actor.use_remove_padding=True"
     "actor_rollout_ref.actor.ppo_mini_batch_size=${PPO_MINI_BATCH_SIZE}"
     "actor_rollout_ref.actor.${engine}.seed=${SEED}"
+    "actor_rollout_ref.actor.${engine}.fsdp_size=${FSDP_SIZE}"
     "actor_rollout_ref.actor.${engine}.param_offload=true"
     "actor_rollout_ref.actor.${engine}.optimizer_offload=true"
     "actor_rollout_ref.actor.${engine}.ulysses_parallel_size=${SP_SIZE}"
@@ -149,6 +154,10 @@ run_arm() {
   fi
   echo "[QW4-61][${STAGE}][${arm}][kv_fp4=${KV_FP4}] ${env_prefix}${cmd[*]}"
   if [[ "${DRY_RUN}" != "1" ]]; then
+    if [[ "${arm}" == "path_b" ]]; then
+      PYTHONPATH="${RUN_PYTHONPATH}" "${PYTHON_BIN}" -c \
+        "import importlib.util, sys; mods = ('${PATH_B_CONFIG_PKG}', '${PATH_B_EXTERNAL_LIB}'); missing = [m for m in mods if importlib.util.find_spec(m) is None]; sys.exit(0 if not missing else f'ERROR: Path B modules not installed (requires QW4-50): {missing}')"
+    fi
     env ${extra_env[@]+"${extra_env[@]}"} "PYTHONPATH=${RUN_PYTHONPATH}" "${cmd[@]}"
   fi
 }
