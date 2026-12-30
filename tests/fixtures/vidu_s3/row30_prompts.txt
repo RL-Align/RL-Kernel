@@ -1,0 +1,8 @@
+# RFC #1015 row 30 caption fixture: one prompt per line, '#' lines are comments.
+# Synthetic text only; the tests tokenize it with a hash tokenizer, not a released vocabulary.
+a presenter greets the camera
+a presenter in a bright studio explains a chart and points at the second bar while smiling
+the speaker turns to the left window and the light changes from morning to noon over a quiet street
+wide shot of a kitchen where two people chop vegetables talk about dinner plans and laugh at a joke about burnt toast before one of them reaches for the salt
+close up of hands typing
+a long take of a presenter walking through a workshop describing each tool on the wall one by one pausing at the lathe to show how the chuck holds a small wooden bowl blank while sawdust drifts in the window light
