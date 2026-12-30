@@ -145,7 +145,11 @@ class OperatorTrace:
 
 
 def load_records(paths: Iterable[str | Path]) -> list[OperatorTraceRecord]:
-    """Records of one or more trace files; a field absent from a file stays missing."""
+    """Records of one or more trace files; a field absent from a file stays missing.
+
+    ``calls`` is not part of a record, so a row without a positive count is rejected here: it
+    would otherwise cover a site that never ran.
+    """
 
     records: list[OperatorTraceRecord] = []
     for path in paths:
@@ -156,6 +160,9 @@ def load_records(paths: Iterable[str | Path]) -> list[OperatorTraceRecord]:
             unknown = sorted(set(row) - set(_RECORD_FIELDS) - {"calls"})
             if unknown:
                 raise OperatorTraceError(f"{path}: unknown record fields {unknown}")
+            calls = row.get("calls")
+            if type(calls) is not int or calls < 1:
+                raise OperatorTraceError(f"{path}: calls must be a positive integer, got {calls!r}")
             records.append(
                 OperatorTraceRecord(**{name: row[name] for name in _RECORD_FIELDS if name in row})
             )

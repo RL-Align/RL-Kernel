@@ -215,11 +215,23 @@ def test_trace_files_round_trip_and_keep_missing_fields_missing(tmp_path, sites)
         trace.load_records([path])
 
 
+@pytest.mark.parametrize("calls", [0, -1, None, True, 1.0, "1"])
+def test_trace_files_with_a_site_that_never_ran_are_rejected(tmp_path, sites, calls):
+    path = tmp_path / "trace.json"
+    row = asdict(_complete(sites[:1])[0])
+    path.write_text(json.dumps({"schema": trace.SCHEMA, "records": [row | {"calls": 1}]}))
+    assert trace.operator_trace_problems(trace.load_records([path]), sites[:1]) == []
+    bad = row if calls is None else row | {"calls": calls}
+    path.write_text(json.dumps({"schema": trace.SCHEMA, "records": [bad]}))
+    with pytest.raises(trace.OperatorTraceError, match="calls must be a positive integer"):
+        trace.load_records([path])
+
+
 @pytest.mark.parametrize("env", ["off", "auto", "audit"])
 def test_check_command_fails_on_problems_outside_strict(tmp_path, sites, monkeypatch, env):
     monkeypatch.setenv("RL_KERNEL_MODE", env)
     path = tmp_path / "trace.json"
-    records = [asdict(record) for record in _complete(sites)]
+    records = [asdict(record) | {"calls": 1} for record in _complete(sites)]
     for rows, expected in ((records, 0), (records[1:], 1)):
         path.write_text(json.dumps({"schema": trace.SCHEMA, "records": rows}))
         assert qwen.main([str(path), "--num-layers", "4"]) == expected
