@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+
 import torch
 
 
@@ -143,22 +144,60 @@ def recompute_forward(
 @dataclass(frozen=True)
 class VisitScheduleEntry:
     physical_layer: int
-    pass_index: int
+    pass_index: int | None  # None for prelude and coda visits (run once)
     logical_visit: int
+    phase: str = "core"
 
 
 def build_recompute_schedule(
-    physical_layers: int, *, repeated_passes: int = 3
+    *,
+    prelude_layers: int = 6,
+    core_layers: int = 12,
+    coda_layers: int = 6,
+    repeated_passes: int = 3,
 ) -> tuple[VisitScheduleEntry, ...]:
-    if physical_layers <= 0 or repeated_passes <= 0:
-        raise SequenceContractError("physical_layers and repeated_passes must be positive")
-    entries = []
-    logical_visit = 0
+    """Forward visit order of the looped decoder, one entry per logical visit.
+
+    Only the core layers repeat: prelude layers ``0 .. P-1`` run once, core
+    layers ``P .. P+C-1`` run ``repeated_passes`` times (pass 0, 1, 2, ...),
+    and coda layers run once after the last pass. The defaults are the
+    released Inkling 2 Mini checkpoint and equal
+    ``loop_schedule.inkling2_mini_visits()`` (6 + 3 x 12 + 6 = 48 visits).
+    Activation checkpointing saves one input per logical visit, so a core
+    layer owns ``repeated_passes`` distinct saved inputs.
+    """
+    if prelude_layers < 0 or coda_layers < 0:
+        raise SequenceContractError("prelude_layers and coda_layers must be nonnegative")
+    if core_layers <= 0 or repeated_passes <= 0:
+        raise SequenceContractError("core_layers and repeated_passes must be positive")
+    entries: list[VisitScheduleEntry] = []
+
+    def add(layer: int, pass_index: int | None, phase: str) -> None:
+        entries.append(VisitScheduleEntry(layer, pass_index, len(entries), phase))
+
+    for layer in range(prelude_layers):
+        add(layer, None, "prelude")
+    core_end = prelude_layers + core_layers
     for pass_index in range(repeated_passes):
-        for physical_layer in range(physical_layers):
-            entries.append(VisitScheduleEntry(physical_layer, pass_index, logical_visit))
-            logical_visit += 1
+        for layer in range(prelude_layers, core_end):
+            add(layer, pass_index, "core")
+    for layer in range(core_end, core_end + coda_layers):
+        add(layer, None, "coda")
     return tuple(entries)
+
+
+def backward_recompute_order(
+    schedule: Sequence[VisitScheduleEntry],
+) -> tuple[VisitScheduleEntry, ...]:
+    """Order in which per-visit activation checkpoints recompute during backward.
+
+    Backward consumes saved activations last-in first-out, so the coda
+    recomputes first and each core layer recomputes once per pass, latest
+    pass first, from that pass's own saved input.
+    """
+    if [entry.logical_visit for entry in schedule] != list(range(len(schedule))):
+        raise SequenceContractError("schedule must list logical visits 0 .. N-1 in order")
+    return tuple(reversed(tuple(schedule)))
 
 
 def validate_unrelated_row_invariance(

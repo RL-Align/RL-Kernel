@@ -66,7 +66,7 @@ def test_device_results_have_expected_values_and_are_run_to_run_identical():
     assert first["packed_offsets"].tolist() == [0, 1, 6, 70, 135, 265]
     assert first["packed_position_ids"][:7].tolist() == [0, 0, 1, 2, 3, 4, 0]
     assert first["mask_window_1"].sum().item() == 7  # only key == query survives window=1
-    assert first["schedule"][-1].tolist() == [4, 2, 14]
+    assert first["schedule"][-1].tolist() == [4, -1, 10]
     # The local mask keeps exactly min(i + 1, 128) keys per query row.
     counts = first["mask_local_300"][0].sum(dim=1)
     assert counts.tolist() == [min(i + 1, 128) for i in range(300)]

@@ -175,9 +175,14 @@ def sequence_contract_results(device: torch.device | str) -> dict[str, torch.Ten
 
     # INK-71: recompute path, schedule, unrelated-row invariance
     results.update({f"recompute_{k}": v for k, v in _recompute_exact(device).items()})
-    schedule = build_recompute_schedule(5, repeated_passes=3)
+    schedule = build_recompute_schedule(
+        prelude_layers=1, core_layers=3, coda_layers=1, repeated_passes=3
+    )
     results["schedule"] = torch.tensor(
-        [[e.physical_layer, e.pass_index, e.logical_visit] for e in schedule]
+        [
+            [e.physical_layer, -1 if e.pass_index is None else e.pass_index, e.logical_visit]
+            for e in schedule
+        ]
     )
     reference = torch.arange(24, device=device, dtype=torch.float32).reshape(6, 4)
     changed = reference.clone()

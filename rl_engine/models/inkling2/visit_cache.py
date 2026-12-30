@@ -50,21 +50,47 @@ class VisitState:
 
 
 class VisitStateCache:
-    """Store cloned KV/conv states under physical-layer and logical-visit IDs."""
+    """Store cloned KV/conv states under physical-layer and logical-visit IDs.
 
-    def __init__(self) -> None:
+    CUDA states are cloned by the native ``inkling2_visit_state_clone`` copy.
+    A CUDA state that cannot take that path (extension missing or unsupported
+    dtype) is cloned with ``tensor.clone()`` and recorded in :attr:`fallbacks`;
+    :meth:`fallback` returns the reason string for ``VisitEvidence.record``.
+    With ``strict=True`` such a state raises instead. CPU states are the
+    reference path and are not counted as fallbacks.
+    """
+
+    NATIVE_BACKEND = "_C.inkling2_visit_state_clone"
+
+    def __init__(self, *, strict: bool = False) -> None:
         self._states: dict[VisitKey, VisitState] = {}
+        self.strict = strict
+        self.fallbacks: list[str] = []
 
-    @staticmethod
-    def _clone_state(tensor: torch.Tensor | None) -> torch.Tensor | None:
+    def _clone_state(self, tensor: torch.Tensor | None) -> torch.Tensor | None:
         if tensor is None:
             return None
-        if tensor.is_cuda and tensor.dtype in (torch.float16, torch.bfloat16, torch.float32):
+        if not tensor.is_cuda:
+            return tensor.clone()
+        reason = None
+        if tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            reason = f"torch.clone: native visit-state clone does not take {tensor.dtype}"
+        else:
             from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 
-            if _EXT_AVAILABLE and hasattr(_C, "inkling2_visit_state_clone"):
-                return clone_visit_state_cuda(tensor)
+            if not _EXT_AVAILABLE or not hasattr(_C, "inkling2_visit_state_clone"):
+                reason = "torch.clone: Inkling 2 visit-state CUDA extension is unavailable"
+        if reason is None:
+            return clone_visit_state_cuda(tensor)
+        if self.strict:
+            raise RuntimeError(f"strict visit cache refuses a fallback clone ({reason})")
+        if reason not in self.fallbacks:
+            self.fallbacks.append(reason)
         return tensor.clone()
+
+    def fallback(self) -> str | None:
+        """``None`` when every CUDA clone used the native kernel, else the reasons."""
+        return "; ".join(self.fallbacks) if self.fallbacks else None
 
     def put(
         self,
