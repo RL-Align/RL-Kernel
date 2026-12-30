@@ -13,6 +13,9 @@ Byte-equal to the goldens in :mod:`rl_engine.reference.vidu_s3.ops`:
 * the dispatch backward (expert-input gradient fan-in) is ``slot_sum_cuda``
   (``moe_slot_sum.cu``, top-8 instance), equal to ``ops.dispatch_backward``.
 
+Row strides are honoured: the kernels read ``stride(0)`` of logits, values and ``dout``,
+so a column slice or every other row needs no copy. Only the columns must be contiguous.
+
 Fails closed when the extension lacks a symbol. No host synchronisation, except
 :func:`check_replay_ids` (an explicit validation of externally supplied ids).
 """
