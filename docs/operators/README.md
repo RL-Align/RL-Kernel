@@ -40,6 +40,7 @@ Every operator page should include:
 - [Sampling](sampling.md)
 - [Token Embedding](embedding.md)
 - [Vision Patch Embedding and 2D Rotation](vision-embed-rope.md)
+- [Interleaved mRoPE](interleaved-mrope.md)
 - DSv4 (SM90 batch-invariant kernel set; start at the [DSv4 design](../architecture/dsv4-design.md)):
   - [DSv4 MoE](dsv4-moe.md)
   - [DSv4 FP8 Group Quant](fp8-group-quant.md)

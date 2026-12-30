@@ -15,22 +15,25 @@ from rl_engine.ops.embedding.patch_position_embed import check_bf16, check_grid,
 
 
 @torch.compiler.disable
-def _frequencies(dim: int, theta: float) -> torch.Tensor:
+def _frequencies(dim: int, theta: float, dtype: torch.dtype) -> torch.Tensor:
     exponents = torch.arange(0, dim, 2, dtype=torch.float32, device="cpu") / dim
-    return (1.0 / theta**exponents).to(torch.bfloat16)
+    return (1.0 / theta**exponents).to(dtype)
+
+
+def check_theta(name: str, theta: float) -> None:
+    limits = torch.finfo(torch.float32)
+    if type(theta) not in (int, float) or not limits.tiny <= theta <= limits.max:
+        raise ValueError(
+            f"{name}: theta must be a positive int or float in FP32 range, got {theta}"
+        )
 
 
 def bf16_inverse_frequencies(dim: int, theta: float = 10000.0) -> torch.Tensor:
     """Return ``theta ** (-k / dim)`` for even ``k``, computed in FP32, as BF16 on the CPU."""
     if type(dim) is not int or dim < 2 or dim % 2:
         raise ValueError(f"bf16_inverse_frequencies: dim must be a positive even int, got {dim}")
-    limits = torch.finfo(torch.float32)
-    if type(theta) not in (int, float) or not limits.tiny <= theta <= limits.max:
-        raise ValueError(
-            "bf16_inverse_frequencies: theta must be a positive int or float "
-            f"in FP32 range, got {theta}"
-        )
-    return _frequencies(dim, float(theta))
+    check_theta("bf16_inverse_frequencies", theta)
+    return _frequencies(dim, float(theta), torch.bfloat16)
 
 
 @torch.compiler.disable
