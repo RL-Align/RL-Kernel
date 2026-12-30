@@ -192,3 +192,15 @@ def test_grade_cuda_tokens_against_cpu_capture():
             ),
             *args,
         )
+
+
+def test_grade_strided_features_and_signed_zero():
+    candidate, bf, fp, limit = refs()
+    features = torch.ones(1, 2, 6, dtype=torch.bfloat16)[..., ::2]
+    features[0, 0, 0] = 0.0
+    bf["embedding"][0, 0, 0] = 0.0
+    strided = replace(candidate, embedding=features)
+    assert features.stride(-1) == 2
+    assert grade(strided, bf, fp, limit)["equal_bits"]
+    features[0, 0, 0] = -0.0
+    assert not grade(strided, bf, fp, limit)["equal_bits"]

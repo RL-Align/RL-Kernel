@@ -76,6 +76,15 @@ def capture(args):
     torch.save(dict(profile=profile(), data=data), args.out / f"{args.precision}.pt")
 
 
+def _equal_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
+    # A dtype-changing view requires unit stride on the last dimension.
+    return (
+        a.shape == b.shape
+        and a.dtype == b.dtype
+        and torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+    )
+
+
 def grade(candidate, released, fp32, limit):
     from rl_engine.models.magi2.official_fixtures import compute_limit_stats
 
@@ -115,7 +124,7 @@ def grade(candidate, released, fp32, limit):
         length=candidate.length,
         relative_l2=delta[0],
         max_over_rms=delta[1],
-        equal_bits=torch.equal(actual.view(torch.uint8), native.view(torch.uint8)),
+        equal_bits=_equal_bits(actual, native),
         to_fp32=ours,
         official_to_fp32=baseline,
     )
@@ -160,7 +169,7 @@ def compare(args):
             ("null_txt_feat", "held_negative"),
         ):
             first = encoder.encode(REQUESTS[key]).embedding
-            if not torch.equal(first.view(torch.uint8), pair[arg].view(torch.uint8)):
+            if not _equal_bits(first, pair[arg]):
                 raise ValueError(f"CFG branch drift for {seed}/{arg}")
     (args.out / "comparison.json").write_text(json.dumps(report, indent=2) + "\n")
 
