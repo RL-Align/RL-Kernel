@@ -239,6 +239,13 @@ def _check(x: Tensor, w1: Tensor, w2: Tensor, kind: Kind, lora1, lora2, gemm: Ge
     for name, t in (("x", x), ("fc1", w1), ("fc2", w2)):
         if not t.is_cuda or t.dtype != BF:
             raise TypeError(f"{name} must be a bf16 CUDA tensor")
+    operands = [("fc1", w1), ("fc2", w2)]
+    for name, lora in (("lora1", lora1), ("lora2", lora2)):
+        if lora is not None:
+            operands += [(f"{name}.a", lora.a), (f"{name}.b", lora.b)]
+    for name, t in operands:
+        if t.device != x.device:
+            raise ValueError(f"{name} must be on {x.device} like x, got {t.device}")
     hidden = x.shape[-1]
     if w1.dim() != 2 or w1.shape[1] != hidden:
         raise ValueError(f"fc1 must be [F, {hidden}], got {tuple(w1.shape)}")
