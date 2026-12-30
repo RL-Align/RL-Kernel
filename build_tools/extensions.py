@@ -146,8 +146,8 @@ _ROCM_NVCC_FLAGS_WITH_SEPARATE_VALUE = {
 }
 
 
-# PyTorch accepts numeric ("12.0", "9.0a", "8.6") and named aliases in
-# TORCH_CUDA_ARCH_LIST. This table maps each named alias to the concrete
+# PyTorch accepts numeric ("12.0", "9.0a", "8.6", "12.0+PTX") and named aliases
+# in TORCH_CUDA_ARCH_LIST. This table maps each named alias to the concrete
 # (major, minor) targets torch expands it to (mirrors torch's named_arches).
 _NAMED_CUDA_ARCH_TARGETS: dict[str, tuple[tuple[int, int], ...]] = {
     "maxwell": ((5, 0), (5, 2)),
@@ -161,35 +161,50 @@ _NAMED_CUDA_ARCH_TARGETS: dict[str, tuple[tuple[int, int], ...]] = {
 }
 
 
-def _parse_cuda_arch_token(raw: str) -> tuple[int, int] | None:
-    """Parse one TORCH_CUDA_ARCH_LIST token ("12.0", "9.0a", "86") -> (major, minor)."""
-    base = raw.rstrip("aA")
+def _parse_cuda_arch_token(raw: str) -> tuple[int, int, bool] | None:
+    """Parse one token -> (major, minor, want_ptx); e.g. "12.0", "9.0a", "86", "12.0+PTX"."""
+    parts = raw.split("+")
+    base = parts[0].strip().rstrip("aA")
+    want_ptx = any(p.strip().upper() == "PTX" for p in parts[1:])
     if "." in base:
         try:
             major, minor = base.split(".", 1)
-            return (int(major), int(minor))
+            return (int(major), int(minor), want_ptx)
         except ValueError:
             return None
     if base.isdigit():
         value = int(base)
-        return (value // 10, value % 10) if value >= 10 else (value, 0)
+        return (value // 10, value % 10, want_ptx) if value >= 10 else (value, 0, want_ptx)
     return None
 
 
-def _cuda_arch_targets(cc_major: int, cc_minor: int) -> list[tuple[int, int]]:
-    """Concrete (major, minor) targets from TORCH_CUDA_ARCH_LIST, else the host."""
+def _cuda_arch_entries(cc_major: int, cc_minor: int) -> list[tuple[int, int, bool]]:
+    """(major, minor, want_ptx) targets from TORCH_CUDA_ARCH_LIST, else the host."""
     arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
     if not arch_list:
-        return [(cc_major, cc_minor)]
-    targets: list[tuple[int, int]] = []
+        return [(cc_major, cc_minor, False)]
+    merged: dict[tuple[int, int], bool] = {}
     for token in arch_list.replace(";", " ").replace(",", " ").split():
-        raw = token.split("+")[0].strip()
-        named = _NAMED_CUDA_ARCH_TARGETS.get(raw.lower())
-        candidates = list(named) if named is not None else [_parse_cuda_arch_token(raw)]
-        for target in candidates:
-            if target is not None and target not in targets:
-                targets.append(target)
-    return targets or [(cc_major, cc_minor)]
+        raw = token.strip()
+        named = _NAMED_CUDA_ARCH_TARGETS.get(raw.split("+")[0].strip().lower())
+        if named is not None:
+            ptx = any(p.strip().upper() == "PTX" for p in raw.split("+")[1:])
+            for target in named:
+                merged[target] = merged.get(target, False) or ptx
+            continue
+        entry = _parse_cuda_arch_token(raw)
+        if entry is None:
+            continue
+        major, minor, ptx = entry
+        merged[(major, minor)] = merged.get((major, minor), False) or ptx
+    if not merged:
+        return [(cc_major, cc_minor, False)]
+    return [(major, minor, ptx) for (major, minor), ptx in merged.items()]
+
+
+def _cuda_arch_targets(cc_major: int, cc_minor: int) -> list[tuple[int, int]]:
+    """Concrete (major, minor) targets selected by TORCH_CUDA_ARCH_LIST."""
+    return [(major, minor) for major, minor, _ in _cuda_arch_entries(cc_major, cc_minor)]
 
 
 def _target_cuda_arch_majors(cc_major: int) -> set[int]:
@@ -197,27 +212,62 @@ def _target_cuda_arch_majors(cc_major: int) -> set[int]:
     return {major for major, _ in _cuda_arch_targets(cc_major, 0)}
 
 
-def _cuda_gencode_flags(cc_major: int, cc_minor: int, *, arch_native: bool = False) -> list[str]:
-    """One ``-gencode`` per requested target, honoring TORCH_CUDA_ARCH_LIST.
+def _cuda_gencode_flags(
+    cc_major: int,
+    cc_minor: int,
+    *,
+    arch_native: bool = False,
+    native_majors: set[int] | None = None,
+) -> list[str]:
+    """-gencode flags for TORCH_CUDA_ARCH_LIST (incl. +PTX), else ``[]``.
 
-    ``arch_native`` emits the ``a`` (WGMMA/TMA) variant for SM90+ targets. Returns
-    ``[]`` when the env var is unset so the caller keeps the build-host default;
-    a pre-existing ``-gencode`` suppresses PyTorch's own TORCH_CUDA_ARCH_LIST
-    handling, so cross-builds must emit the flags here.
+    ``arch_native`` emits the ``a`` (WGMMA/TMA) image; ``native_majors`` further
+    restricts it to the majors whose sources support the arch-native features
+    (e.g. Hopper-only WGMMA), so a multi-arch list never forces an sm_120a image
+    on Hopper-only sources. ``+PTX`` also emits a ``code=compute_XX`` image for
+    forward compatibility. Returns ``[]`` when the env var is unset so the caller
+    keeps the build-host default.
     """
     if not os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip():
         return []
     flags: list[str] = []
-    for major, minor in _cuda_arch_targets(cc_major, cc_minor):
+
+    def _add(flag: str) -> None:
+        if flag not in flags:
+            flags.append(flag)
+
+    for major, minor, want_ptx in _cuda_arch_entries(cc_major, cc_minor):
         if arch_native:
-            if major < 9:
+            if native_majors is not None:
+                if major not in native_majors:
+                    continue
+            elif major < 9:
                 continue
             arch = f"{major}{minor}a"
         else:
             arch = f"{major}{minor}"
-        flag = f"-gencode=arch=compute_{arch},code=sm_{arch}"
-        if flag not in flags:
-            flags.append(flag)
+        _add(f"-gencode=arch=compute_{arch},code=sm_{arch}")
+        if want_ptx:
+            _add(f"-gencode=arch=compute_{arch},code=compute_{arch}")
+    return flags
+
+
+def _native_gencode_flags(
+    cc_major: int, cc_minor: int, native_majors: set[int], label: str
+) -> list[str]:
+    """Arch-native gencode, honoring TORCH_CUDA_ARCH_LIST or falling back to host.
+
+    When TORCH_CUDA_ARCH_LIST is set but selects no target in ``native_majors``,
+    raise instead of silently building for the host (which would not run there).
+    """
+    if not os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip():
+        return [f"-gencode=arch=compute_{cc_major}{cc_minor}a,code=sm_{cc_major}{cc_minor}a"]
+    flags = _cuda_gencode_flags(cc_major, cc_minor, arch_native=True, native_majors=native_majors)
+    if not flags:
+        raise RuntimeError(
+            f"{label} requires a build target in {sorted(native_majors)} but "
+            f"TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST')!r} selects none"
+        )
     return flags
 
 
@@ -377,10 +427,15 @@ def get_extensions():
                     "KERNEL_ALIGN_MOE_SM90=1 requires an SM90 (Hopper) build target, "
                     f"got compute capability {cc_major}.{cc_minor}"
                 )
-            if not enable_sm90 and not enable_moe_sm90:
-                # SM90 build emits 90a below; mixing plain compute_90 breaks TMA ptxas.
-                # Prefer TORCH_CUDA_ARCH_LIST (cross-compile targets 12.0 on an SM80
-                # host); fall back to the build host only when it is unset.
+            if (
+                not enable_sm90
+                and not enable_moe_sm90
+                and os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") != "1"
+            ):
+                # The SM90/det_gemm/MoE paths emit their arch-native ``a`` image
+                # below; mixing a plain compute_90 pass breaks TMA ptxas. Prefer
+                # TORCH_CUDA_ARCH_LIST (cross-compile targets 12.0 on an SM80 host);
+                # fall back to the build host only when it is unset.
                 arch_gencodes = _cuda_gencode_flags(cc_major, cc_minor)
                 if arch_gencodes:
                     nvcc_flags.extend(arch_gencodes)
@@ -481,9 +536,9 @@ def get_extensions():
                 # WGMMA/TMA require the arch-native 'a' variant; honor
                 # TORCH_CUDA_ARCH_LIST when cross-building.
                 cuda_sources.extend(present_sm90)
-                for flag in _cuda_gencode_flags(cc_major, cc_minor, arch_native=True) or [
-                    f"-gencode=arch=compute_{cc_major}{cc_minor}a,code=sm_{cc_major}{cc_minor}a"
-                ]:
+                for flag in _native_gencode_flags(
+                    cc_major, cc_minor, {9}, "KERNEL_ALIGN_FORCE_SM90"
+                ):
                     if flag not in nvcc_flags:
                         nvcc_flags.append(flag)
                 cxx_flags.append("-DKERNEL_ALIGN_WITH_SM90")
@@ -495,9 +550,9 @@ def get_extensions():
             # the shared tma_utils.cuh). det_gemm uses its own gemm/det_gemm_tma.cuh.
             enable_det_gemm_sm90 = os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") == "1"
             if enable_det_gemm_sm90:
-                for flag in _cuda_gencode_flags(cc_major, cc_minor, arch_native=True) or [
-                    f"-gencode=arch=compute_{cc_major}{cc_minor}a,code=sm_{cc_major}{cc_minor}a"
-                ]:
+                for flag in _native_gencode_flags(
+                    cc_major, cc_minor, {9, 10, 12}, "KERNEL_ALIGN_DET_GEMM_SM90"
+                ):
                     if flag not in nvcc_flags:
                         nvcc_flags.append(flag)
                 if "-lcuda" not in extra_link_args:
@@ -513,9 +568,7 @@ def get_extensions():
                 cuda_sources.append("csrc/cuda/moe/sm90_moe_mlp_backward.cu")
                 nvcc_flags.append("-DRL_KERNEL_ENABLE_MOE_SM90")
                 cxx_flags.append("-DRL_KERNEL_ENABLE_MOE_SM90")
-                for flag in _cuda_gencode_flags(cc_major, cc_minor, arch_native=True) or [
-                    f"-gencode=arch=compute_{cc_major}{cc_minor}a,code=sm_{cc_major}{cc_minor}a"
-                ]:
+                for flag in _native_gencode_flags(cc_major, cc_minor, {9}, "KERNEL_ALIGN_MOE_SM90"):
                     if flag not in nvcc_flags:
                         nvcc_flags.append(flag)
                 if "-lcuda" not in extra_link_args:
