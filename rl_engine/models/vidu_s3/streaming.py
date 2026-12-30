@@ -410,6 +410,8 @@ class _Session:
         sink_clean: bool = True,
         graphs: GraphCache | None = None,
     ):
+        if graphs is not None and kernels.trace is not None:
+            raise ValueError("an operator trace needs eager runs: a replayed graph calls no kernel")
         self.fx, self.kernels, self.ledger = fx, kernels, ledger
         self.inputs: Any = inputs  # AvatarInputs for Avatar fixtures, EditingInputs for Editing
         self.graphs = graphs  # None: eager; else every evaluation replays a CUDA Graph (row 39)

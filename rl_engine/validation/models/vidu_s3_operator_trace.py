@@ -48,6 +48,7 @@ from rl_engine.reference.vidu_s3.rope import apply_rotary
 
 SCHEMA_VERSION = "vidu_s3.operator_trace/1"
 OPS = ("attention", "joint_attention", "rotary", "moe")
+PROFILES = ("strict", "performance")
 PROVENANCE = ("strict", "golden", "fallback")
 QUANT_BACKENDS = ("bf16", "int8", "w4a8")
 ATTENTION_BACKENDS = ("eager", "fa4", "flash_attn", "sage", "other")
@@ -94,7 +95,7 @@ class OperatorTrace:
     """Collects :class:`OpRecord` s; scope is set by the session via :meth:`at`."""
 
     variant: str
-    profile: str = "strict"  # "strict" | "performance"
+    profile: str = "strict"  # one of PROFILES
     quant: str = "bf16"
     keep_experts: bool = False
     records: list[OpRecord] = field(default_factory=list)
@@ -302,8 +303,11 @@ def validate_trace(doc: Mapping[str, Any]) -> None:
     allowed = {"schema", "variant", "profile", "records", "summary", "meta", "kv_window"}
     extra = set(doc) - allowed
     _need(not extra, errs, f"unknown top-level fields {sorted(extra)}")
-    _need(doc.get("profile") in ("strict", "performance"), errs, "profile")
+    missing = allowed - {"kv_window"} - set(doc)
+    _need(not missing, errs, f"missing top-level fields {sorted(missing)}")
+    _need(doc.get("profile") in PROFILES, errs, "profile")
     last: tuple[int, int, int, int] | None = None
+    scopes: set[tuple[int, int, int]] = set()
     fields = {f.name for f in dataclasses.fields(OpRecord)}
     for i, r in enumerate(doc.get("records", [])):
         _need(set(r) == fields, errs, f"record {i}: fields {sorted(set(r) ^ fields)}")
@@ -332,6 +336,10 @@ def validate_trace(doc: Mapping[str, Any]) -> None:
         key = (r["chunk"], r["step"], r["layer"], r["ordinal"])
         if last is not None and key[:3] == last[:3]:
             _need(key[3] == last[3] + 1, errs, f"record {i}: ordinal gap in one scope")
+        else:
+            _need(key[3] == 0, errs, f"record {i}: scope {key[:3]} starts at ordinal {key[3]}")
+            _need(key[:3] not in scopes, errs, f"record {i}: scope {key[:3]} appears twice")
+            scopes.add(key[:3])
         last = key
     if errs:
         raise TraceError("; ".join(errs[:8]) + (f" (+{len(errs) - 8})" if len(errs) > 8 else ""))
@@ -350,6 +358,8 @@ def check_profile(
     backends outside ``allow_attention`` (Sage never belongs to the strict profile).
     ``performance`` only forbids unlabelled fallbacks.
     """
+    if profile not in PROFILES:
+        raise ValueError(f"profile must be one of {PROFILES}, got {profile!r}")
     out: list[str] = []
     for r in records:
         d = dataclasses.asdict(r) if isinstance(r, OpRecord) else dict(r)

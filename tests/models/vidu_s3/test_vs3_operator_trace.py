@@ -142,6 +142,8 @@ def test_strict_profile_rejects_sage_and_quantised_backends():
         experts=None,
     )
     assert any("sage" in m for m in T.check_profile([rec], profile="strict"))
+    with pytest.raises(ValueError, match="profile must be one of"):
+        T.check_profile([rec], profile="fast")
     assert T.check_profile([rec], profile="performance") == []
     int8 = {**rec, "attention_backend": "fa4", "quant": "int8"}
     assert any("int8" in m for m in T.check_profile([int8], profile="strict"))
@@ -196,8 +198,21 @@ def test_document_is_json_and_schema_fails_closed():
         lambda d: d["records"][0].update(quant="fp4"),
         lambda d: d["records"][0].pop("impl"),
         lambda d: d["records"][0].update(attention_backend="x"),
+        lambda d: d.pop("records"),
+        lambda d: d.pop("summary"),
+        lambda d: d["records"].pop(0),  # the first scope no longer starts at 0
+        lambda d: d["records"].extend(d["records"][:1]),  # an earlier scope comes back
     ):
         bad = copy.deepcopy(doc)
         mutate(bad)
         with pytest.raises(T.TraceError):
             T.validate_trace(bad)
+
+
+def test_a_trace_refuses_cuda_graphs():
+    from rl_engine.models.vidu_s3.cuda_graph import GraphCache
+
+    cfg, fx, inputs = _setup("avatar-mini", chunks=2)
+    kernels = T.trace_kernels(_strict_kernels(cfg), T.OperatorTrace("avatar-mini"))
+    with pytest.raises(ValueError, match="needs eager runs"):
+        S.rollout(fx, inputs, kernels=kernels, graphs=GraphCache())

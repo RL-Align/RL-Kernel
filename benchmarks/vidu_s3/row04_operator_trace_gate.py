@@ -20,7 +20,9 @@ Reports hold operator ids, shapes and counts only (no tensors, no weights).
 
 from __future__ import annotations
 
+import json
 import os
+import pathlib
 import sys
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -83,7 +85,7 @@ def variant_section(gate: Gate, variant: str, chunks: int) -> dict[str, Any]:
     seen = {c for c, _, _ in scopes if c >= 0}
     gate.flag(
         f"{tag}.scope_covers_chunks_and_layers",
-        layers == {0, 1} and seen == set(range(max(seen) + 1)),
+        layers == {0, 1} and seen == set(range(inputs.num_chunks)),
         chunks=sorted(seen),
         layers=sorted(layers),
     )
@@ -158,10 +160,9 @@ def main() -> int:
     report = gate.report()
     report["operators"] = results
     if a.out:
-        import json
-
-        with open(a.out, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
+        path = pathlib.Path(a.out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"{gate.name}: gated {report['gated_pass']}/{report['gated']} pass={report['pass']}")
     return 0 if report["pass"] else 1
 
