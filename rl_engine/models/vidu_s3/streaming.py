@@ -457,10 +457,14 @@ class _Session:
 
     # .................................................................. graph hook
     def _exec(self, key: Any, fn: Any, args: Any) -> Any:
-        """Eager call, or the CUDA Graph of ``key`` (row 39); ``fn`` is pure in ``args``."""
+        """Eager call, or the CUDA Graph of ``key`` (row 39); ``fn`` is pure in ``args``.
+
+        A graph bakes in what ``fn`` closes over. The weights and kernels are keyed by identity
+        (the cache keeps ``fn`` and so both alive); ``key`` must name everything else.
+        """
         if self.graphs is None:
             return fn(args)
-        return self.graphs.run(key, fn, args)
+        return self.graphs.run((id(self.fx), id(self.kernels), key), fn, args)
 
     def _positions_for(self, **kw: Any) -> AvatarPositions:
         """``avatar_positions``; under graphs memoised per signature (host work, built outside)."""
@@ -558,7 +562,9 @@ class _Session:
             return velocity, currents, new_caption, new_refs, hidden
 
         args = (video, audio, ref_tokens, caption, history, caption_kv, reference_kv)
-        key = ("pro", step, frames, inputs.grid, tuple(pos.reference_sizes), self._shapes(args))
+        # equal-size references of another grid have other positions, which the graph bakes in
+        ref_grids = computed_refs.grids if computed_refs is not None else ()
+        key = ("pro", step, frames, inputs.grid, ref_grids, self._shapes(args))
         velocity, currents, new_caption, new_refs, hidden = self._exec(key, core, args)
         if self.record_layers:
             for i, (x, aud, refs) in enumerate(hidden):

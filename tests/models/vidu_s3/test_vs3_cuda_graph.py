@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
 from rl_engine.models.vidu_s3 import streaming as S
 from rl_engine.models.vidu_s3.joint_attention import JointAttention
-from rl_engine.reference.vidu_s3.block import Kernels
+from rl_engine.reference.vidu_s3 import ops
+from rl_engine.reference.vidu_s3.block import GOLDEN, Kernels
 from rl_engine.validation.models.vidu_s3_trajectory import gate_report
 
 from .conftest import fa4_available
@@ -91,6 +94,40 @@ def test_graph_rollout_equals_eager_across_eviction(variant, layers):
         assert torch.equal(eager.latents[-1], g.latents[-1])
         assert g.evicted == eager.evicted
     assert cache.captures > 1  # one graph per distinct stored length / step / condition state
+
+
+@pytest.mark.parametrize("variant,layers", [("avatar-mini", 2), ("avatar-pro", 1)])
+@pytest.mark.parametrize("cached", [True, False])
+def test_shared_cache_tells_equal_size_reference_grids_apart(variant, layers, cached):
+    cfg = S.tiny_config(variant, layers)
+    fx = S.random_fixture(cfg, seed=layers, device="cuda")
+    base = S.random_inputs(
+        cfg, chunks=2, seed=5, num_references=1, cache_references=cached, device="cuda"
+    )
+    latents = base.references[0].latents
+    kernels, cache = _kernels(cfg, "golden"), GraphCache()
+    eager = []
+    for grid in ((1, 2, 3), (1, 3, 2)):  # same tokens, same latents, other positions
+        refs = S.References(latents, (grid,))
+        inputs = replace(base, references=(refs,) * len(base.references))
+        eager.append(S.rollout(fx, inputs, kernels=kernels))
+        graph = S.rollout(fx, inputs, kernels=kernels, graphs=cache)
+        report = gate_report(eager[-1].ledger, graph.ledger)
+        assert report["pass"], (grid, report["first_drift"])
+    assert not torch.equal(eager[0].latents[1], eager[1].latents[1])
+
+
+def test_shared_cache_tells_weights_and_kernels_apart():
+    cfg = S.tiny_config("avatar-mini", 1)
+    inputs = S.random_inputs(cfg, chunks=1, seed=5, device="cuda")
+    fixtures = [S.random_fixture(cfg, seed=s, device="cuda") for s in (1, 2)]
+    scaled = Kernels(attention=lambda q, k, v: ops.attention(q, k, v) * (1 + 2**-4))
+    cache = GraphCache()
+    for fx, kernels in ((fixtures[0], GOLDEN), (fixtures[1], GOLDEN), (fixtures[0], scaled)):
+        eager = S.rollout(fx, inputs, kernels=kernels)
+        graph = S.rollout(fx, inputs, kernels=kernels, graphs=cache)
+        report = gate_report(eager.ledger, graph.ledger)
+        assert report["pass"], report["first_drift"]
 
 
 @pytest.mark.skipif(not fa4_available(), reason="strict FA4 core unavailable")
