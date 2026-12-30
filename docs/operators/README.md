@@ -32,6 +32,7 @@ Every operator page should include:
 - [Matmul](matmul.md)
 - [Sampling](sampling.md)
 - [Token Embedding](embedding.md)
+- [GDN Causal Conv1d (packed)](gdn-causal-conv1d.md)
 - [GDN Gated RMSNorm](gdn-gated-rmsnorm.md)
 - [GDN Gates and Q/K L2 Norm](gdn-gates-l2norm.md)
 - DSv4 (SM90 batch-invariant kernel set; start at the [DSv4 design](../architecture/dsv4-design.md)):
