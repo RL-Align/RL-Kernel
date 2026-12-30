@@ -587,6 +587,7 @@ def qk_norm_rope(
     fused: bool = False,
     low_precision: bool = False,
     eps: float = EPS,
+    check_range: bool = True,
 ) -> Tensor:
     """Fused ``rope(rms_norm(x, weight)) + r_embed[ids]`` for ``[T,H,D]`` or ``[B,H,T,D]``.
 
@@ -595,6 +596,8 @@ def qk_norm_rope(
     ``r_embed`` is the ``[R, D]`` identity table (or one ``[D]`` row); without
     ``embed_ids`` every token adds row 0 (video Q/K, history K); with ``embed_ids``
     (``[T]`` integers) token ``t`` adds row ``embed_ids[t]`` (reference Q/K).
+    ``check_range=False`` skips the host sync that refuses ids outside the table
+    (for CUDA graph capture); the caller then guarantees them.
     Differentiable in ``x``, ``weight`` and ``r_embed``; the tables are constants.
     """
     widths, axes = _check_phases(x, phases)
@@ -617,6 +620,8 @@ def qk_norm_rope(
         embed = r_embed if r_embed.ndim == 2 else r_embed.reshape(1, -1)
         if embed.shape[1] != d or embed.dtype != x.dtype or embed.device != x.device:
             raise ValueError("r_embed must be [R, D] (or [D]) in the activation dtype")
+        if embed.shape[0] == 0:
+            raise ValueError("r_embed needs at least one row")
         if embed.stride(1) != 1:
             raise ValueError("r_embed rows must be contiguous")
         if embed_ids is not None:
@@ -625,6 +630,10 @@ def qk_norm_rope(
                 raise ValueError("embed_ids must be [T] on the input device")
             if embed_ids.dtype not in (torch.int32, torch.int64):
                 raise ValueError("embed_ids must be integers")
+            if check_range and tokens:
+                lo, hi = int(embed_ids.min()), int(embed_ids.max())
+                if lo < 0 or hi >= embed.shape[0]:
+                    raise IndexError(f"embed_ids [{lo}, {hi}] out of range [0, {embed.shape[0]})")
             ids = embed_ids.contiguous()
     elif embed_ids is not None:
         raise ValueError("embed_ids without r_embed")

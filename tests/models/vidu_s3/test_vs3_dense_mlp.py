@@ -73,7 +73,7 @@ def test_torch_gemm_path_is_the_golden(kind):
 
 @cuda
 @pytest.mark.parametrize("kind", ["gelu", "swiglu"])
-@pytest.mark.parametrize("gemm", ["tc", "ieee"])
+@pytest.mark.parametrize("gemm", ["tma", "tc", "ieee"])
 def test_forward_invariance_and_accuracy(kind, gemm):
     dm = _dm()
     w1, w2 = _weights(kind)
@@ -123,7 +123,7 @@ def _run(dm, kind, gemm, x, w1, w2, l1, l2, cot):
 
 @cuda
 @pytest.mark.parametrize("kind", ["gelu", "swiglu"])
-@pytest.mark.parametrize("gemm", ["tc", "ieee"])
+@pytest.mark.parametrize("gemm", ["tma", "tc", "ieee"])
 def test_lora_backward_deterministic_invariant_accurate(kind, gemm):
     dm = _dm()
     w1, w2 = _weights(kind)
@@ -179,6 +179,19 @@ def test_rejects_lora_tensors_off_the_input_device(name):
     loras[which] = loras[which]._replace(**{side: getattr(loras[which], side).cpu()})
     with pytest.raises(ValueError, match=name):
         dm.dense_mlp(_w(4, K, seed=1), w1, w2, kind="gelu", **loras)
+
+
+@cuda
+def test_rejects_malformed_lora_and_operands_off_the_gpu():
+    dm = _dm()
+    x, w = _w(4, K, seed=1), dict(zip(("w1", "w2"), _weights("gelu")))
+    good = _lora(FF, K, seed=2)
+    for a, b in ((good.a.sum(), good.b), (good.a[0], good.b), (good.a, good.b.to(torch.int8))):
+        with pytest.raises(ValueError, match="floating-point matrices"):
+            dm.dense_mlp(x, w["w1"], w["w2"], kind="gelu", lora1=dm.LoRA(a, b, 1.0))
+    for a, b in ((x, w["w1"].t().cpu()), (x.cpu(), w["w1"].t().cpu())):
+        with pytest.raises(ValueError, match="share one GPU"):
+            dm.mm(a, b, "tc")
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")

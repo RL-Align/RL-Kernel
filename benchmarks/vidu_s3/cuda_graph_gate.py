@@ -51,6 +51,7 @@ from rl_engine.models.vidu_s3 import streaming as S  # noqa: E402
 from rl_engine.models.vidu_s3.config import preset  # noqa: E402
 from rl_engine.models.vidu_s3.cuda_graph import GraphCache, probe_capture, trees_equal  # noqa: E402
 from rl_engine.models.vidu_s3.joint_attention import JointAttention, readback  # noqa: E402
+from rl_engine.models.vidu_s3.strict_kernels import strict_kernels as full_strict  # noqa: E402
 from rl_engine.reference.vidu_s3 import ops  # noqa: E402
 from rl_engine.reference.vidu_s3.block import (  # noqa: E402
     Kernels,
@@ -78,17 +79,6 @@ def rnd(*shape: int, seed: int, scale: float = 0.5, dtype=BF) -> torch.Tensor:
 # ----------------------------------------------------------------------------- strict kernels
 
 
-def strict_moe_for(cfg, gate: Gate) -> Callable | None:
-    """The strict MoE FFN as a ``Kernels.moe`` hook, or None when it cannot run at ``cfg``."""
-    from rl_engine.models.vidu_s3.moe import MoEWeights, moe_strict
-
-    def hook(x: torch.Tensor, w) -> torch.Tensor:
-        out, _ = moe_strict(x, MoEWeights.from_block(dict(w), top_k=cfg.top_k))
-        return out
-
-    return hook
-
-
 def pro_config(layers: int):
     """Tiny Pro geometry with a router the strict kernels accept (E = 32, top 8)."""
     from dataclasses import replace
@@ -97,11 +87,9 @@ def pro_config(layers: int):
 
 
 def strict_kernels(cfg, *, moe: bool = False, gate: Gate | None = None) -> Kernels:
+    """Strict attention (and MoE) on the eager reference; :func:`full_strict` has every kernel."""
     ja = JointAttention.for_numerics(cfg.numerics, backend="fa4")
-    return Kernels(
-        joint_attention=ja,
-        moe=strict_moe_for(cfg, gate) if moe and cfg.is_moe else None,  # type: ignore[arg-type]
-    )
+    return Kernels(joint_attention=ja, moe=full_strict(cfg).moe if moe and cfg.is_moe else None)
 
 
 # ----------------------------------------------------------------------------- probes

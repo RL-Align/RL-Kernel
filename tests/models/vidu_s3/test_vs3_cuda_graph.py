@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from dataclasses import replace
 
 import pytest
@@ -11,6 +13,7 @@ import torch
 
 from rl_engine.models.vidu_s3 import streaming as S
 from rl_engine.models.vidu_s3.joint_attention import JointAttention
+from rl_engine.models.vidu_s3.strict_kernels import strict_kernels
 from rl_engine.reference.vidu_s3 import ops
 from rl_engine.reference.vidu_s3.block import GOLDEN, Kernels
 from rl_engine.validation.models.vidu_s3_trajectory import gate_report
@@ -148,6 +151,64 @@ def test_graph_rollout_equals_eager_strict_fa4(variant, layers):
         report = gate_report(eager.ledger, g.ledger)
         assert report["pass"], report["first_drift"]
         assert torch.equal(eager.latents[-1], g.latents[-1])
+
+
+@pytest.mark.skipif(not fa4_available(), reason="strict FA4 core unavailable")
+@pytest.mark.parametrize("variant", ["avatar-mini", "avatar-pro"])
+@pytest.mark.parametrize("cache_history", [True, False])
+def test_graph_rollout_equals_eager_with_every_strict_kernel(variant, cache_history):
+    cfg = S.tiny_config(variant, 2)
+    if cfg.is_moe:
+        cfg = replace(cfg, num_experts=32, top_k=8)  # the strict router's geometry
+    fx = S.random_fixture(cfg, seed=2, device="cuda")
+    inputs = S.random_inputs(
+        cfg, chunks=7, seed=5, prompt_changes=(4,), reference_changes=(6,), device="cuda"
+    )
+    kernels, cache = strict_kernels(cfg), GraphCache()
+    eager = S.rollout(fx, inputs, kernels=kernels, cache_history=cache_history)
+    for _ in range(2):  # captures, then replays only
+        graph = S.rollout(fx, inputs, kernels=kernels, cache_history=cache_history, graphs=cache)
+        report = gate_report(eager.ledger, graph.ledger)
+        assert report["pass"], report["first_drift"]
+        assert torch.equal(eager.latents[-1], graph.latents[-1])
+
+
+def test_one_cache_serves_sessions_with_and_without_the_history_cache():
+    cfg = S.tiny_config("avatar-mini", 1)
+    fx = S.random_fixture(cfg, seed=1, device="cuda")
+    inputs = S.random_inputs(cfg, chunks=2, seed=5, device="cuda")
+    kernels, cache = _kernels(cfg, "golden"), GraphCache()
+    eager = S.rollout(fx, inputs, kernels=kernels)
+    for cached, layers in ((True, True), (False, True), (True, False)):
+        graph = S.rollout(
+            fx, inputs, kernels=kernels, cache_history=cached, record_layers=layers, graphs=cache
+        )
+        assert torch.equal(eager.latents[-1], graph.latents[-1])
+        if layers:
+            report = gate_report(eager.ledger, graph.ledger)
+            assert report["pass"], report["first_drift"]
+
+
+def test_a_graph_does_not_keep_its_session():
+    cfg = S.tiny_config("avatar-mini", 1)
+    fx = S.random_fixture(cfg, seed=1, device="cuda")
+    inputs = S.random_inputs(cfg, chunks=1, seed=5, device="cuda")
+    cache = GraphCache()
+    with torch.no_grad():
+        session = S._Session(fx, inputs, GOLDEN, S.Ledger("graph"), graphs=cache)
+        session.run_head()
+    assert cache.captures == 1
+    gone = weakref.ref(session)
+    del session
+    gc.collect()
+    assert gone() is None
+
+
+def test_a_tp_session_refuses_graphs():
+    from rl_engine.models.vidu_s3.tp_streaming import TPSession
+
+    with pytest.raises(ValueError, match="one device"):
+        TPSession(None, None, GOLDEN, S.Ledger("graph"), graphs=GraphCache())
 
 
 def test_a_graph_session_refuses_blocks_on_another_device():

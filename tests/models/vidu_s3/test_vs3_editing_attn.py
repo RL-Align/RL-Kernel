@@ -225,11 +225,6 @@ def test_replay_gradients_reach_window_weights_not_frozen_streams():
     }
 
 
-def test_editing_pro_is_out_of_scope():
-    with pytest.raises(ValueError):
-        S.tiny_config("editing-pro")
-
-
 @pytest.mark.skipif(not fa4_available(), reason="needs CUDA and the FA4 CuTe core")
 def test_strict_replay_with_batch_placement():
     cfg, fx, inputs = _session(device="cuda", chunks=9)

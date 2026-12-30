@@ -15,11 +15,17 @@ the Vidu Q/K chain ``rope(rms_norm(x, w)) + r_embed[0]``:
   ``apply_rope_with_cos_sin_cache`` (permuted), identity added in torch;
 * ``vllm.rms_norm`` / ``flashinfer.rmsnorm`` alone against the golden norm.
 
+Mini and Pro use the phase tables and the norm of their presets. The library
+kernels multiply the bf16 weight in fp32, which is the Mini order, so they have
+one path for both variants.
+
 For each it records forward bit equality with the eager golden (which is
 bitwise the released chain, see the row-09 gate), the forward error against an
 fp64 reference, batch invariance (a token prefix and a head subset computed
-alone must give the same bits), and latency. Missing libraries are reported as
-unavailable rather than failing.
+alone must give the same bits), and latency. ``fwd_us`` includes the per-call
+channel permutation (and vLLM's QKV packing) that these APIs need, not the
+constants (positions, cos/sin cache, permuted weight), which are built once per
+input shape. Missing libraries are reported as unavailable rather than failing.
 
 usage: python benchmarks/vidu_s3/prior_art_rope_qknorm.py --out prior_art.json
 """
@@ -28,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import pathlib
 import statistics
@@ -41,6 +48,7 @@ import torch  # noqa: E402
 
 from rl_engine.backends.cuda.vidu_s3 import rope_tables as tables  # noqa: E402
 from rl_engine.backends.cuda.vidu_s3.qk_norm_rope import qk_norm_rope  # noqa: E402
+from rl_engine.models.vidu_s3.config import preset  # noqa: E402
 from rl_engine.reference.vidu_s3 import ops as golden_ops  # noqa: E402
 from rl_engine.reference.vidu_s3 import rope as golden  # noqa: E402
 
@@ -84,29 +92,39 @@ def fp64_chain(x, w, phases, embed):
     return rot[..., inv] + embed[0].double()
 
 
-def unpermute(y):
-    inv = torch.argsort(torch.tensor(PERM, device=y.device))
-    return y[..., inv]
+class Constants:
+    """What an adapter needs besides ``x``, rebuilt only when the inputs change."""
+
+    def __init__(self):
+        self.key = None
+
+    def update(self, w, phases):
+        key = (w, phases.cos, phases.sin)
+        if self.key is None or any(a is not b for a, b in zip(key, self.key)):
+            self.key = key  # keeps the tensors alive, so identity cannot be recycled
+            self.perm = torch.tensor(PERM, device=w.device)
+            self.inv = torch.argsort(self.perm)
+            self.cache = torch.cat((phases.cos, phases.sin), 1).contiguous()
+            self.pos = torch.arange(phases.cos.shape[0], device=w.device, dtype=torch.long)
+            self.wp = w[self.perm].contiguous()
+        return self
 
 
 def make_vllm():
     from vllm import _custom_ops as vops
 
-    perm = None
+    constants = Constants()
 
     def run(x, w, phases, embed, wf32):
-        nonlocal perm
-        if perm is None:
-            perm = torch.tensor(PERM, device=x.device)
-        t, h, d = x.shape
-        xp = x[..., perm]
-        qkv = torch.cat((xp, xp, torch.zeros_like(xp)), 1).reshape(t, 3 * h * d).contiguous()
-        cache = torch.cat((phases.cos, phases.sin), 1).contiguous()
-        pos = torch.arange(t, device=x.device, dtype=torch.long)
-        wp = w[perm].contiguous()
-        vops.fused_qk_norm_rope(qkv, h, h, h, d, EPS, wp, wp, cache, True, pos)
-        q = qkv.reshape(t, 3, h, d)[:, 0]
-        return unpermute(q) + embed[0]
+        c = constants.update(w, phases)
+        # The op handles Q and K in one call: give each half of the heads.
+        t, heads, d = x.shape
+        h = heads // 2
+        xp = x[..., c.perm]
+        qkv = torch.cat((xp, torch.zeros_like(xp[:, :h])), 1).reshape(t, 3 * h * d).contiguous()
+        vops.fused_qk_norm_rope(qkv, h, h, h, d, EPS, c.wp, c.wp, c.cache, True, c.pos)
+        qk = qkv.reshape(t, 3 * h, d)[:, :heads]
+        return qk[..., c.inv] + embed[0]
 
     def norm(x, w, wf32):
         out = torch.empty_like(x)
@@ -119,19 +137,17 @@ def make_vllm():
 def make_flashinfer():
     import flashinfer
 
-    perm = None
+    constants = Constants()
 
     def run(x, w, phases, embed, wf32):
-        nonlocal perm
-        if perm is None:
-            perm = torch.tensor(PERM, device=x.device)
+        c = constants.update(w, phases)
         t, h, d = x.shape
         n = flashinfer.norm.rmsnorm(x.reshape(-1, d), w, EPS).reshape(t, h, d)
-        np_ = n[..., perm].reshape(t, h * d).contiguous()
-        cache = torch.cat((phases.cos, phases.sin), 1).contiguous()
-        pos = torch.arange(t, device=x.device, dtype=torch.long)
-        q, _ = flashinfer.rope.apply_rope_with_cos_sin_cache(pos, np_, np_.clone(), d, cache, True)
-        return unpermute(q.reshape(t, h, d)) + embed[0]
+        np_ = n[..., c.perm]
+        q, k = (part.reshape(t, h // 2 * d).contiguous() for part in np_.split(h // 2, 1))
+        q, k = flashinfer.rope.apply_rope_with_cos_sin_cache(c.pos, q, k, d, c.cache, True)
+        qk = torch.cat((q.reshape(t, h // 2, d), k.reshape(t, h // 2, d)), 1)
+        return qk[..., c.inv] + embed[0]
 
     def norm(x, w, wf32):
         t, h, d = x.shape
@@ -155,7 +171,8 @@ def evaluate(name, fn, x, w, phases, embed, wf32, ref, ref64):
     return {
         "impl": name,
         "variant": "mini" if wf32 else "pro",
-        "bitwise_vs_released": mism == 0,
+        # The golden is the reference itself: nothing to compare.
+        "bitwise_vs_golden": None if fn is golden_chain else mism == 0,
         "mismatched": mism,
         "numel": out.numel(),
         "max_abs_diff": float((out.float() - ref.float()).abs().max()),
@@ -172,8 +189,8 @@ def main() -> int:
     args = ap.parse_args()
     dev = torch.device("cuda")
     gen = torch.Generator().manual_seed(0)
-    phases = tables.video_rotary(((3, 60, 104),), 16, 128, dev, mode="exp")
-    t = phases.cos.shape[0]
+    grid = (3, 60, 104)
+    t = math.prod(grid)
     x = (torch.randn(t, 32, 128, generator=gen) * 3 + 0.5).to(BF).to(dev)
     w = (1 + 0.2 * torch.randn(128, generator=gen)).to(BF).to(dev)
     embed = (0.5 * torch.randn(8, 128, generator=gen)).to(BF).to(dev)
@@ -191,8 +208,11 @@ def main() -> int:
         os.environ.pop("TRITON_PTXAS_BLACKWELL_PATH", None)
     else:
         os.environ["TRITON_PTXAS_BLACKWELL_PATH"] = ptxas
-    ref64 = fp64_chain(x, w, phases, embed)
-    for wf32 in (True, False):
+    for variant in ("mini", "pro"):
+        numerics = preset(f"avatar-{variant}").numerics
+        wf32 = numerics.rmsnorm_weight_in_fp32
+        phases = tables.video_rotary((grid,), 16, 128, dev, mode=numerics.rope_mode)
+        ref64 = fp64_chain(x, w, phases, embed)
         ref = golden_chain(x, w, phases, embed, wf32)
         golden_entry = evaluate("eager_golden", golden_chain, x, w, phases, embed, wf32, ref, ref64)
         rows.append(golden_entry)
@@ -230,6 +250,7 @@ def main() -> int:
             pass
     print(json.dumps(norms, indent=1))
     if args.out:
+        pathlib.Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         pathlib.Path(args.out).write_text(json.dumps(report, indent=1), encoding="utf-8")
     return 0
 

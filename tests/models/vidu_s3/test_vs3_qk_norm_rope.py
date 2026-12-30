@@ -163,6 +163,25 @@ def test_backward_close_to_fp64(wf32, mode, normalize):
         assert dw is None
 
 
+@needs_cuda
+@pytest.mark.parametrize("bad", [8, -1])
+def test_identity_ids_outside_the_table_are_refused(bad):
+    pytest.importorskip("triton")
+    from rl_engine.backends.cuda.vidu_s3.qk_norm_rope import qk_norm_rope
+
+    x, w, embed, _ = _data((4, 2, 128), seed=3)
+    phases = golden.video_rotary(((1, 2, 2),), 0, 128, "cuda", mode="exp2")
+    ids = torch.tensor([1, 2, 1, 7], device="cuda")
+    ok = qk_norm_rope(x, w, phases, weight_in_fp32=True, r_embed=embed, embed_ids=ids)
+    unchecked = qk_norm_rope(
+        x, w, phases, weight_in_fp32=True, r_embed=embed, embed_ids=ids, check_range=False
+    )
+    assert torch.equal(ok, unchecked)
+    ids[1] = bad
+    with pytest.raises(IndexError, match="out of range"):
+        qk_norm_rope(x, w, phases, weight_in_fp32=True, r_embed=embed, embed_ids=ids)
+
+
 def test_fail_closed():
     pytest.importorskip("triton")
     from rl_engine.backends.cuda.vidu_s3.qk_norm_rope import qk_norm_rope
@@ -202,3 +221,30 @@ def test_strided_weight_equals_its_dense_copy(wf32, mode):
     ref, got = run(dense, dense), run(strided, strided[::2])
     assert torch.equal(got[0], ref[0]) and torch.equal(got[1], ref[1])
     assert torch.equal(got[2][::2], ref[2]) and not got[2][1::2].any()
+
+
+@needs_cuda
+@pytest.mark.parametrize("mode", ["exp2", "exp"])
+@pytest.mark.parametrize("empty", [(0, 4, 5), (2, 0, 5), (2, 4, 0)])
+def test_an_empty_grid_between_real_ones_changes_nothing(empty, mode):
+    from rl_engine.backends.cuda.vidu_s3 import rope_tables as tables
+
+    real = ((1, 4, 6), (2, 3, 5))
+    for pinned in (False, True):
+        want = tables.video_rotary(real, 3, 128, "cuda", mode=mode, pinned=pinned)
+        for grids in ((empty, *real), (real[0], empty, real[1]), (*real, empty)):
+            got = tables.video_rotary(grids, 3, 128, "cuda", mode=mode, pinned=pinned)
+            same_time = pinned or empty[0] == 0 or grids[-1] == empty
+            assert got.cos.shape == want.cos.shape and bool(got.cos.isfinite().all())
+            if same_time:
+                assert torch.equal(got.cos, want.cos) and torch.equal(got.sin, want.sin)
+
+
+@needs_cuda
+def test_an_embedding_table_without_rows_is_refused():
+    from rl_engine.backends.cuda.vidu_s3.qk_norm_rope import qk_norm_rope
+
+    phases = golden.video_rotary(((1, 2, 2),), 0, 128, "cuda", mode="exp2")
+    x, w, _, _ = _data((4, 2, 128), 0)
+    with pytest.raises(ValueError, match="at least one row"):
+        qk_norm_rope(x, w, phases, weight_in_fp32=True, r_embed=x.new_zeros(0, 128))
