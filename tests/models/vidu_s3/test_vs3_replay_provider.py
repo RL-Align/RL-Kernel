@@ -207,3 +207,17 @@ def test_a_kernel_set_with_its_own_dense_hooks_still_runs_the_adapter(variant):
         out.append((ro.latents[-1], win.targets_hit, win.grad_calls, win.nograd_calls))
     assert torch.equal(out[0][0], out[1][0]) and out[0][1:] == out[1][1:]
     assert plain_calls and not any(plain_calls)  # every MLP weight here is an adapter target
+
+
+def test_the_version_belongs_to_the_trace_not_to_the_last_rollout():
+    p = make()
+    v0 = p.rollout().trace
+    p.adapter.version += 1
+    v1 = p.rollout().trace
+    old, new = p.forward(v0, (1, 2)), p.forward(v1, (1, 2))
+    assert (old.trace_version, old.adapter_version, old.on_policy) == (0, 1, False)
+    assert (new.trace_version, new.adapter_version, new.on_policy) == (1, 1, True)
+    with pytest.raises(ProviderError, match="the trace is from version 0"):
+        p.forward(v0, (1, 2), trace_version=1)
+    with pytest.raises(ProviderError, match="mixes adapter versions"):
+        p.forward([*v0[:1], *v1[1:]], (1, 2))
