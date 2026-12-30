@@ -34,6 +34,7 @@ def _gemm(
     stride_ak,
     stride_bk,
     stride_bn,
+    FULL_COLUMNS: tl.constexpr,
     NARROW: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
@@ -48,16 +49,24 @@ def _gemm(
         rows = _row_start(tl.program_id(0), BM) + tl.arange(0, BM)
         cols = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
         offsets = tl.arange(0, BK).to(tl.int64)
+    # For long, row-major input gradients every K and N tile is complete.
+    # Load a valid row for the M tail and discard its output at the masked store.
+    if FULL_COLUMNS:
+        safe_rows = tl.where(rows < M, rows, 0)
     acc = tl.zeros((BM, BN), tl.float32)
     for start in range(0, K, BK):
         k = offsets + start
-        mask_a = rows[:, None] < M
-        mask_b = cols[None, :] < N
-        if not EVEN_K:
-            mask_a = mask_a & (k[None, :] < K)
-            mask_b = mask_b & (k[:, None] < K)
-        a = tl.load(A + rows[:, None] * stride_am + k[None, :] * stride_ak, mask_a, other=0.0)
-        b = tl.load(B + k[:, None] * stride_bk + cols[None, :] * stride_bn, mask_b, other=0.0)
+        if FULL_COLUMNS:
+            a = tl.load(A + safe_rows[:, None] * stride_am + k[None, :] * stride_ak)
+            b = tl.load(B + k[:, None] * stride_bk + cols[None, :] * stride_bn)
+        else:
+            mask_a = rows[:, None] < M
+            mask_b = cols[None, :] < N
+            if not EVEN_K:
+                mask_a = mask_a & (k[None, :] < K)
+                mask_b = mask_b & (k[:, None] < K)
+            a = tl.load(A + rows[:, None] * stride_am + k[None, :] * stride_ak, mask_a, other=0.0)
+            b = tl.load(B + k[:, None] * stride_bk + cols[None, :] * stride_bn, mask_b, other=0.0)
         acc = tl.dot(a, b, acc, input_precision="ieee")
     if Bias is not None:
         bias = tl.load(Bias + cols, cols < N, other=0.0).to(tl.float32)
@@ -126,7 +135,12 @@ def _gemm_config(device, m, n, k, a_stride, b_stride, dtype, fixed_tile=False):
         else:
             bm, bn, bk, warps, stages = 128, 128, 64, 8, 3
     grid = ((m + bm - 1) // bm, (n + bn - 1) // bn)
-    params = (m, n, k, *a_stride, *b_stride, narrow, bm, bn, bk, k % bk == 0)
+    full_columns = narrow and k == 16384 and n % bn == 0 and b_stride[1] == 1
+    # A small grid cannot hide the long K loop behind other resident
+    # programs. Prefetch deeper without changing the tile or dot order.
+    if full_columns and grid[0] * grid[1] <= 128:
+        stages = 7
+    params = (m, n, k, *a_stride, *b_stride, full_columns, narrow, bm, bn, bk, k % bk == 0)
     return grid, params, warps, stages
 
 

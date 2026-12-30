@@ -327,13 +327,13 @@ def test_fixed_tile_ignores_row_count(monkeypatch, capability):
         )
         assert stages == (1 if capability == (10, 0) and k <= 64 else 3)
     for k in (4096, 16384):
-        for rows in (10, 256, 968):
+        for rows in (10, 256, 512, 513, 968):
             _, _, _, stages = _gemm_config(
                 0, rows, 2048, k, (k, 1), (2048, 1), torch.bfloat16, fixed_tile=True
             )
             expected = 5 if capability == (9, 0) else 3
             if capability == (10, 0) and k == 16384:
-                expected = 4
+                expected = 7 if rows <= 512 else 4
             assert stages == expected
     _gemm_config.cache_clear()  # it holds answers for the patched card
     bf16, fp32, default = (tiles[product] for product in products)
@@ -543,3 +543,21 @@ def test_fixed_strided_fallback_matches_dense(backend):
 
     for wide, dense in zip(evaluate(x), evaluate(x.detach().contiguous()), strict=True):
         _same_bits(wide, dense)
+
+
+@pytest.mark.parametrize("backend", ["triton"], indirect=True)
+def test_long_dx_tail_and_pipeline_boundary(backend):
+    # A contiguous weight gives dX full column tiles. Compare the same
+    # values with a strided weight that requires the masked path.
+    gen = torch.Generator(device="cuda").manual_seed(153805)
+    w = torch.randn(16384, 4096, device="cuda", dtype=torch.bfloat16, generator=gen)[:, ::2]
+    dy = torch.randn(513, 16384, device="cuda", dtype=torch.bfloat16, generator=gen)
+    dense = w.contiguous()
+
+    def dx(rows, weight):
+        return _gemm(dy[:rows], weight, None, torch.bfloat16, backend, fixed_tile=True)
+
+    expected = dx(513, w)
+    for count in (1, 10, 512, 513):
+        _same_bits(dx(count, dense), expected[:count])
+    _same_bits(dx(10, dense[:, :-1]), expected[:10, :-1])

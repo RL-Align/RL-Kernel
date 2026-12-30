@@ -36,8 +36,10 @@ it. Pass `fixed_tile=True` to keep the same tile for every row count.
 BF16 products then use one tile for every size: 64×128, K in ascending blocks of
 64, and 8 warps, in the forward product and in both gradient products. On SM90
 the pipeline is deeper for long reductions. SM100 uses one stage for a
-single K block (K ≤ 64) and four stages for K = 16,384. Pipeline depth
-does not change the order of the sum.
+single K block (K ≤ 64) and four stages for K = 16,384. For the latter,
+a row-major right operand with complete column tiles and 32-bit offsets
+uses seven stages for grids of at most 128 programs. Pipeline depth does
+not change the order of the sum.
 On SM100 the fixed BF16 kernel uses 32-bit element offsets only when M, N, K
 and all input strides are at most 32,768. Larger or more widely strided inputs
 retain 64-bit offsets. The bias reduction always uses 64-bit offsets.
