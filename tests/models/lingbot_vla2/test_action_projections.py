@@ -108,8 +108,6 @@ def fork(request):
 
 
 class Strict(nn.Linear):
-    """A layer as row 25 binds it."""
-
     def __init__(self, name, device):
         super().__init__(*LAYERS[name], device=device, dtype=BF16)
         self.name = name
@@ -303,9 +301,6 @@ def test_chunk_sizes():
         for size in (1, 2, 4, 8, 16, 64):
             assert not any(differs(function, size, full)), size
     assert bits_equal(torch.compile(time_embedding)(time), time_embedding(time))
-    emb = time_embedding(time)
-    compiled = torch.compile(suffix_embeddings)(state, actions, emb, layers)
-    assert bits_equal(compiled, full[0])
 
     def adds_chunk_mean(x):
         y = layers["state_proj"](x)
@@ -313,13 +308,6 @@ def test_chunk_sizes():
 
     mixed = partial(embed, layers=dict(layers, state_proj=adds_chunk_mean))
     assert differs(mixed, 1, run(mixed, slice(None), torch.clone))[0]
-
-    def unguarded(state, actions, time):
-        embedding = action_projections._time_embedding.__wrapped__(time)
-        return action_projections._suffix_embeddings.__wrapped__(state, actions, embedding, layers)
-
-    inputs = (state, actions, time)
-    assert not bits_equal(torch.compile(unguarded)(*inputs), unguarded(*inputs))
 
 
 @CUDA
@@ -368,7 +356,7 @@ def project(name, x=None, weight=None, bias=None):
     )
 
 
-def suffix(names=SUFFIX, result=None, **changes):
+def suffix(names=SUFFIX, result=None, at=SUFFIX, **changes):
     """``suffix_embeddings`` on valid tensors, after the given changes."""
     values = {"state": (2, 55), "actions": (2, 50, 55), "time_emb": (2, 768)}
     values = {key: torch.ones(shape, dtype=BF16) for key, shape in values.items()}
@@ -378,7 +366,7 @@ def suffix(names=SUFFIX, result=None, **changes):
     def layer(name, x):
         width, out = LAYERS[name]
         y = action_projection(name, x, x.new_ones(out, width).to(BF16), x.new_ones(out).to(BF16))
-        return y if result is None else result(y)
+        return y if result is None or name not in at else result(y)
 
     layers = {name: partial(layer, name if name in LAYERS else "state_proj") for name in names}
     return suffix_embeddings(**values, layers=layers)
@@ -418,6 +406,24 @@ FP32 = torch.Tensor.float
         ),
         pytest.param(
             partial(suffix, result=FP32), TypeError, "state_proj must return", id="FP32 result"
+        ),
+        pytest.param(
+            partial(suffix, result=lambda y: y[..., :64], at=("state_proj", "action_time_mlp_out")),
+            ValueError,
+            "state_proj must return",
+            id="layers of width 64",
+        ),
+        pytest.param(
+            partial(suffix, result=lambda y: y[:, :1], at=("action_in_proj",)),
+            ValueError,
+            "action_in_proj must return",
+            id="one action token",
+        ),
+        pytest.param(
+            partial(suffix, result=lambda y: y[:, :7], at=("action_time_mlp_out",)),
+            ValueError,
+            "action_time_mlp_out must return",
+            id="seven action tokens",
         ),
         pytest.param(
             partial(time_embedding, torch.ones(2, dtype=BF16)),

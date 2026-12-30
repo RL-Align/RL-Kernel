@@ -64,15 +64,10 @@ def suffix_embeddings(
     time_emb: Tensor,
     layers: Mapping[str, Callable[[Tensor], Tensor]],
 ) -> Tensor:
-    """BF16 ``[B, 1 + N, 768]``: the state token, then ``N`` action tokens; a compile graph break.
+    """BF16 ``[B, 1 + N, 768]``: the state token, then ``N`` action tokens.
 
     ``layers`` maps the names of :data:`LAYERS` to callables, whose weights are not checked here.
     """
-    return _suffix_embeddings(state, actions, time_emb, layers)
-
-
-@torch.compiler.disable
-def _suffix_embeddings(state, actions, time_emb, layers):
     suffix_layers = [name for name in LAYERS if name != "action_out_proj"]
     missing = [name for name in suffix_layers if name not in layers]
     unknown = [name for name in layers if name not in LAYERS]
@@ -90,6 +85,11 @@ def _suffix_embeddings(state, actions, time_emb, layers):
 
     def run(name, x):
         y = layers[name](x)
+        shape = (*x.shape[:-1], LAYERS[name][1])
+        if y.shape != shape:
+            raise ValueError(
+                f"suffix_embeddings: {name} must return {list(shape)}, got {list(y.shape)}"
+            )
         # torch.cat would widen the whole suffix to the dtype of one FP32 result.
         if y.dtype != torch.bfloat16:
             raise TypeError(f"suffix_embeddings: {name} must return BF16, got {y.dtype}")
