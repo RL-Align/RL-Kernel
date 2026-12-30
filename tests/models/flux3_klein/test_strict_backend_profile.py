@@ -138,6 +138,16 @@ def test_unapproved_kernel(profile, kernel):
         check_run(profile, make_readbacks(profile), text_stream_cached=True)
 
 
+def test_missing_kernel(profile):
+    """The error names the first operator that the profile leaves out."""
+    readbacks = list(make_readbacks(profile))
+    profile = replace(profile, kernels={})
+    with pytest.raises(
+        ValueError, match=rf"^{readbacks[0].operator}\.kernel: .* approved set\(\)$"
+    ):
+        check_run(profile, readbacks, text_stream_cached=True)
+
+
 def test_missing_readback(profile):
     """Every operator is needed, unless the caller names the operators."""
     operators = KLEIN_OPERATORS.keys() - {"swiglu"}

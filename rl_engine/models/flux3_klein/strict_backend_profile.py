@@ -101,7 +101,7 @@ def check_run(
         operator = readback.operator
         dtype, shapes = KLEIN_OPERATORS[operator]
         for name, values in (
-            ("kernel", {profile.kernels[operator]} - {None, ""}),
+            ("kernel", {profile.kernels.get(operator)} - {None, ""}),
             ("dtype", {dtype}),
             ("shape", shapes),
             ("architecture", {profile.architecture}),
