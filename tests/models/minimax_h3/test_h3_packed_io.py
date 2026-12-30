@@ -15,20 +15,7 @@ import pytest
 import torch
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
-from rl_engine.validation.distributed.h3_ws2 import run_world
-
-
-def _world(world, target, inputs, **kwargs):
-    """Plain NCCL ranks: no fixed-tree collective, so any world size (3, 5, ...) works."""
-
-    return run_world(world, target, inputs, deterministic_collective=False, **kwargs)
-
-
-needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-
-
-def gpus(n):
-    return pytest.mark.skipif(torch.cuda.device_count() < n, reason=f"needs {n} GPUs")
+from tests.models.minimax_h3._grid import needs_gpu, world
 
 
 def _layout(length, seed=3):
@@ -238,4 +225,4 @@ def test_packed_io_matches_single_process_bitwise(cp, length, root):
     """Distributed packed IO equals the single-process result bitwise on ``cp`` ranks."""
     if torch.cuda.device_count() < cp:
         pytest.skip(f"needs {cp} GPUs")
-    _check(_world(cp, _io_target, {"dummy": torch.zeros(1)}, length=length, root=min(root, cp - 1)))
+    _check(world(cp, _io_target, length=length, root=min(root, cp - 1)))

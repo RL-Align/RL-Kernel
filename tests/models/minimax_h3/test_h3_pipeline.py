@@ -25,6 +25,7 @@ import torch
 from rl_engine.validation.models import h3_parallel_model as pm
 from rl_engine.validation.models import h3_pipeline as pipe
 from rl_engine.validation.models import h3_tp
+from tests.models.minimax_h3._grid import gpus, strict_extension, world
 
 transformer = pytest.importorskip(
     "diffusers.models.transformers.transformer_minimax_h3",
@@ -825,10 +826,6 @@ def test_nccl_connects_every_pair_at_init_for_a_pipeline_only(monkeypatch):
 BLOCKS = 4
 
 
-def gpus(n):
-    return pytest.mark.skipif(torch.cuda.device_count() < n, reason=f"needs {n} GPUs")
-
-
 class GridPipeline(pipe.Pipeline):
     """The pipeline on the real grid blocks of a model with fewer blocks than the released one
     (``full_model_execution`` takes the 50-block structure only)."""
@@ -1011,18 +1008,10 @@ def test_stages_on_the_grid_equal_the_single_gpu_run_bitwise(
     gradients of PP x TP x CP (x SP) equal the canonical single-GPU run bit for bit."""
     del h3_block_weights_cuda
     pytest.importorskip("triton")
-    from rl_engine.backends.cuda.attention import h3_full_attention as fa
-    from rl_engine.validation.distributed.h3_ws2 import run_world
-
-    try:
-        fa._extension()
-    except RuntimeError as exc:
-        pytest.skip(str(exc))
-    ranks = run_world(
+    strict_extension()
+    ranks = world(
         pp * tp * cp,
         _grid_target,
-        {"dummy": torch.zeros(1)},
-        deterministic_collective=False,
         pp=pp,
         tp=tp,
         cp=cp,

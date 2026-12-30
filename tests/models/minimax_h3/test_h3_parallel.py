@@ -17,14 +17,8 @@ import torch
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
 from rl_engine.backends.shared.triton.gemm import h3_projection as g
 from rl_engine.distributed.algorithms.hierarchical import tree_add
-from rl_engine.validation.distributed.h3_ws2 import run_world
 from rl_engine.validation.models import h3_tp
-
-needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-
-
-def gpus(n):
-    return pytest.mark.skipif(torch.cuda.device_count() < n, reason=f"needs {n} GPUs")
+from tests.models.minimax_h3._grid import check_block_on_grid, gpus, needs_gpu, world
 
 
 def _triton():
@@ -298,22 +292,6 @@ class TestPackedIO:
 # --- Multi-process grids --------------------------------------------------------------------
 
 
-def _reference(weights, seq_len=0, backward=False):
-    return h3_tp.block_case(weights, h3_tp.Grid(1, 1, 0, 0), seq_len=seq_len, backward=backward)
-
-
-def _assemble(ranks, tp, cp, key="out"):
-    """Global rows from the ranks; replicated ranks must agree bitwise."""
-
-    pieces: dict[tuple[int, int], torch.Tensor] = {}
-    for r in ranks:
-        span = tuple(int(v) for v in r["rows"])
-        if span in pieces:
-            assert torch.equal(pieces[span], r[key]), f"ranks disagree on rows {span}"
-        pieces[span] = r[key]
-    return torch.cat([pieces[s] for s in sorted(pieces)], dim=1), sorted(pieces)
-
-
 GRIDS = [
     pytest.param(2, 1, False, 0, id="tp2", marks=gpus(2)),
     pytest.param(4, 1, False, 0, id="tp4", marks=gpus(4)),
@@ -334,22 +312,9 @@ def test_parallel_block_equals_single_gpu_bitwise(tp, cp, sp, length, h3_block_w
     """Each TP / CP / SP layout of the block equals the single-GPU block bitwise, dW included."""
     # the fixture skips without extracted weights; every rank loads the same pinned files
     _triton()
-    ranks = run_world(
-        tp * cp,
-        h3_tp.block_target,
-        {"dummy": torch.zeros(1)},
-        tp=tp,
-        cp=cp,
-        sp=sp,
-        seq_len=length,
-        backward=True,
+    ranks, ref = check_block_on_grid(
+        tp, cp, h3_block_weights_cuda, sp=sp, seq_len=length, deterministic_collective=True
     )
-    ref = _reference(h3_block_weights_cuda, length, backward=True)
-    out, spans = _assemble(ranks, tp, cp)
-    assert out.shape == ref["out"].shape, (spans, out.shape)
-    assert torch.equal(out.cpu(), ref["out"].cpu()), "forward differs from the single-GPU block"
-    dx, _ = _assemble(ranks, tp, cp, "dx")
-    assert torch.equal(dx.cpu(), ref["dx"].cpu()), "input gradient differs"
     # weight gradients are shards of the unsharded gradient; with CP every CP rank of a TP column
     # computes the same shard (the sweep over all rows), so the columns agree with each other
     ordered = sorted(ranks, key=lambda r: r["rank"])
@@ -378,20 +343,9 @@ def test_tp_adaln_gives_every_rank_the_single_gpu_temb_gradient(tp, h3_block_wei
     time embedder's input gradient is still the single-GPU one, bitwise, on every rank."""
 
     _triton()
-    ranks = run_world(
-        tp,
-        h3_tp.block_target,
-        {"dummy": torch.zeros(1)},
-        tp=tp,
-        cp=1,
-        backward=True,
-        temb_grad=True,
+    ranks, ref = check_block_on_grid(
+        tp, 1, h3_block_weights_cuda, temb_grad=True, deterministic_collective=True
     )
-    ref = h3_tp.block_case(
-        h3_block_weights_cuda, h3_tp.Grid(1, 1, 0, 0), backward=True, temb_grad=True
-    )
-    out, _ = _assemble(ranks, tp, 1)
-    assert torch.equal(out.cpu(), ref["out"].cpu())
     for r in ranks:
         assert torch.equal(r["dtemb"].cpu(), ref["dtemb"].cpu()), f"rank {int(r['rank'])} d_temb"
 
@@ -401,7 +355,7 @@ def test_tp_adaln_gives_every_rank_the_single_gpu_temb_gradient(tp, h3_block_wei
 def test_ulysses_matches_unsharded_attention_for_ragged_lengths():
     _triton()
     for length in (1, 2, 7, 130):
-        ranks = run_world(2, _ulysses_target, {"dummy": torch.zeros(1)}, length=length)
+        ranks = world(2, _ulysses_target, length=length, deterministic_collective=True)
         gathered = torch.cat([r["out"] for r in ranks], dim=1)
         assert torch.equal(gathered.cpu(), ranks[0]["ref"].cpu()), f"length {length}"
 
@@ -479,8 +433,8 @@ def _scatter_units_target(collective, dummy, *, capacity):
 
 
 @needs_gpu
-@pytest.mark.parametrize("world", [pytest.param(2, marks=gpus(2)), pytest.param(4, marks=gpus(4))])
-def test_unit_sums_reduced_through_the_staging_payload_are_the_plain_ones_bitwise(world):
+@pytest.mark.parametrize("size", [pytest.param(2, marks=gpus(2)), pytest.param(4, marks=gpus(4))])
+def test_unit_sums_reduced_through_the_staging_payload_are_the_plain_ones_bitwise(size):
     """``scatter_units`` / ``all_reduce_units`` against ``sp_scatter`` / ``all_reduce`` of the
     materialized ``unit_sum``, on every rank: one chunk (256 MiB capacity) and many (1 MiB)."""
 
@@ -488,13 +442,13 @@ def test_unit_sums_reduced_through_the_staging_payload_are_the_plain_ones_bitwis
 
     if not hasattr(_C, "deterministic_collective_reduce_scatter_reserved"):
         pytest.skip("extension without reserved staging")
-    ranks = run_world(world, _scatter_units_target, {"dummy": torch.zeros(1)}, capacity=1 << 20)
+    ranks = world(size, _scatter_units_target, capacity=1 << 20, deterministic_collective=True)
     for r in ranks:
         for coll_name in ("big", "small"):
             for i, (rows, *_rest) in enumerate(_UNIT_CASES):
                 key = f"{coll_name}.{i}"
                 assert _same_bits(r[f"{key}.staged"], r[f"{key}.plain"]), (int(r["rank"]), key)
-                if rows % world == 0:
+                if rows % size == 0:
                     assert _same_bits(r[f"{key}.ar_staged"], r[f"{key}.ar_plain"]), key
         # the large cases went through the payload: one chunk each at 256 MiB, several at 1 MiB
         assert r["big.reserved"] >= len(_UNIT_CASES) - 1
@@ -531,8 +485,8 @@ def _hier_target(collective, dummy, *, local_size, dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("local_size", [1, 2])
 def test_hierarchical_equals_single_node_fixed_tree(local_size, dtype):
-    ranks = run_world(
-        4, _hier_target, {"dummy": torch.zeros(1)}, local_size=local_size, dtype=dtype
+    ranks = world(
+        4, _hier_target, local_size=local_size, dtype=dtype, deterministic_collective=True
     )
     for r in ranks:
         assert torch.equal(r["flat"], r["hier"]), f"rank {r['rank']}: hierarchical != fixed tree"

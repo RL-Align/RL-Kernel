@@ -15,14 +15,16 @@ import torch
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention as fa4
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
-from rl_engine.validation.distributed.h3_ws2 import run_world
 from rl_engine.validation.models import h3_tp
-
-needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-
-
-def gpus(n):
-    return pytest.mark.skipif(torch.cuda.device_count() < n, reason=f"needs {n} GPUs")
+from tests.models.minimax_h3._grid import (
+    check_block_on_grid,
+    check_equal_to_unsharded,
+    compare_with_unsharded,
+    gpus,
+    needs_gpu,
+    qkvg,
+    world,
+)
 
 
 def _fa4_or_skip():
@@ -107,15 +109,6 @@ def test_the_grid_report_names_the_fa4_build_only_for_fa4(monkeypatch):
 # --- GPU -------------------------------------------------------------------------------------
 
 
-def _qkvg(batch, length, heads, seed):
-    gen = torch.Generator().manual_seed(seed)
-
-    def draw():
-        return torch.randn(batch, length, heads, 128, generator=gen).bfloat16().cuda()
-
-    return draw(), draw(), draw(), draw()
-
-
 def _run(q, k, v, grad):
     leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v)]
     out = fa4.attention(*leaves)
@@ -134,13 +127,13 @@ def test_fa4_repeats_and_is_batch_and_head_shard_invariant(length):
     heads in the launch; a sample's bytes are the same alone and in a batch of two."""
 
     _fa4_or_skip()
-    q, k, v, g = _qkvg(1, length, 56, 3)
+    q, k, v, g = qkvg(length, 56, seed=3)
     full = _run(q, k, v, g)
     assert _equal(full, _run(q, k, v, g)), "not repeatable"
     for heads in (28, 14, 7):
         part = _run(*(t[:, :, :heads].contiguous() for t in (q, k, v, g)))
         assert _equal(part, [t[:, :, :heads] for t in full]), f"{heads} heads differ"
-    other = _qkvg(1, length, 7, 5)
+    other = qkvg(length, 7, seed=5)
     alone = _run(*(t[:, :, :7].contiguous() for t in (q, k, v, g)))
     pair = _run(*(torch.cat([t[:, :, :7], o]) for t, o in zip((q, k, v, g), other, strict=True)))
     assert _equal([t[:1] for t in pair], alone), "batch changes the bytes"
@@ -155,22 +148,12 @@ def test_fa4_refuses_head_counts_outside_the_grid():
 
 
 def _ulysses_target(collective, dummy, *, length, heads):
-    import torch.distributed as dist
-
     del collective, dummy
-    cp, rank = dist.get_world_size(), dist.get_rank()
-    shard = par.SeqShard(length, cp, rank)
-    q, k, v, grad = _qkvg(1, length, heads, 7)
-    ref = _run(q, k, v, grad)
-    mine = [t.clone().requires_grad_(True) for t in par.coshard(shard, q, k, v, dim=1)]
-    out = par.ulysses_attention(*mine, fa4.attention, shard, dist.group.WORLD)
-    out.backward(*par.coshard(shard, grad, dim=1))
-    got = [out.detach()] + [t.grad for t in mine]
-    result = {"rank": torch.tensor(rank)}
-    for name, a, b in zip(("out", "dq", "dk", "dv"), got, ref, strict=True):
-        (want,) = par.coshard(shard, b, dim=1)
-        result[f"equal_{name}"] = torch.tensor(int(torch.equal(a, want)))
-    return result
+
+    def sharded(q, k, v, shard, group):
+        return par.ulysses_attention(q, k, v, fa4.attention, shard, group)
+
+    return compare_with_unsharded(fa4.attention, sharded, length=length, heads=heads)
 
 
 @needs_gpu
@@ -178,28 +161,7 @@ def _ulysses_target(collective, dummy, *, length, heads):
 @pytest.mark.parametrize(("cp", "heads"), [(2, 14), pytest.param(4, 28, marks=gpus(4))])
 def test_ulysses_fa4_equals_the_unsharded_attention(cp, heads):
     _fa4_or_skip()
-    ranks = run_world(
-        cp,
-        _ulysses_target,
-        {"dummy": torch.zeros(1)},
-        deterministic_collective=False,
-        length=261,
-        heads=heads,
-    )
-    for r in ranks:
-        for name in ("out", "dq", "dk", "dv"):
-            assert int(r[f"equal_{name}"]) == 1, f"rank {int(r['rank'])}: {name} differs"
-
-
-def _assemble(ranks, key="out"):
-    """Join the ranks' row spans into the full tensor; ranks holding a span must agree."""
-    pieces: dict[tuple[int, int], torch.Tensor] = {}
-    for r in ranks:
-        span = tuple(int(v) for v in r["rows"])
-        if span in pieces:
-            assert torch.equal(pieces[span], r[key]), f"ranks disagree on rows {span}"
-        pieces[span] = r[key]
-    return torch.cat([pieces[s] for s in sorted(pieces)], dim=1)
+    check_equal_to_unsharded(world(cp, _ulysses_target, length=261, heads=heads))
 
 
 BLOCK_GRIDS = [
@@ -222,24 +184,6 @@ def test_block_with_fa4_attention_equals_single_gpu_bitwise(tp, cp, sp, length):
     _fa4_or_skip()
     from rl_engine.validation.models.h3_weights import load_h3_block_weights
 
-    ranks = run_world(
-        tp * cp,
-        h3_tp.block_target,
-        {"dummy": torch.zeros(1)},
-        deterministic_collective=False,
-        tp=tp,
-        cp=cp,
-        sp=sp,
-        seq_len=length,
-        backward=True,
-        attention="fa4",
-        cp_mode="ulysses",
+    check_block_on_grid(
+        tp, cp, load_h3_block_weights("cuda"), sp=sp, seq_len=length, attention="fa4"
     )
-    ref = h3_tp.block_case(
-        load_h3_block_weights("cuda"),
-        h3_tp.Grid(1, 1, 0, 0, attention="fa4"),
-        seq_len=length,
-        backward=True,
-    )
-    assert torch.equal(_assemble(ranks).cpu(), ref["out"].cpu()), "forward differs"
-    assert torch.equal(_assemble(ranks, "dx").cpu(), ref["dx"].cpu()), "input gradient differs"
