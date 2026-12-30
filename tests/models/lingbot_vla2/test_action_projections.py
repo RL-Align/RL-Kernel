@@ -299,6 +299,8 @@ def test_chunk_sizes():
     compiled = torch.compile(embed)
     full, compiled_full = (run(f, slice(None), torch.clone) for f in (embed, compiled))
     assert all(map(bits_equal, compiled_full[:2], full[:2]))
+    for grad, eager in zip(compiled_full[2:], full[2:]):
+        check_reduction_tier(grad, eager.double(), "gradient_accuracy")
     # Compiled SiLU backward can round to the other BF16 neighbour, so it has its own full batch.
     for function, expected in ((embed, full), (compiled, compiled_full)):
         for size in (1, 2, 4, 8, 16, 64):
