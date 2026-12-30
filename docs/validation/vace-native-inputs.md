@@ -159,7 +159,7 @@ limits, from different runs:
 - **Relative L2** — from the recorded `diffusers_bf16`, which uses flash.
 - **Largest error over the RMS of the reference** — from native BF16 with flash, memory-efficient and
   cuDNN attention on two cards. `maximum` of each tensor names the card and the kernel of the largest
-  error.
+  error, and the first of them if several have the same error.
 
 | Card | Source | Tensors | Processes |
 | --- | --- | --- | --- |
@@ -167,7 +167,9 @@ limits, from different runs:
 | NVIDIA B200 | [Andzy324](https://github.com/Andzy324/RL-Kernel/tree/f29f55d2df6e7583adb6175ca84c1633c90326f9/evidence/vace) | the two blocks | 1 for each kernel |
 
 `rl_engine/validation/models/vace_native_kernels.json` has the largest error of each tensor, card and
-kernel, and the SHA-256 of each source. The file from the B200 does not name its card, and
+kernel, and the SHA-256 of each source. `rtx-pro-6000-native-errors.json`, the output of `merge`, is in
+[`row03-vace_native_kernel_errors`](https://huggingface.co/datasets/barry0916/RL-Kernel-fixtures/tree/main/issue-1353/row03-vace_native_kernel_errors)
+of the same dataset. The file from the B200 does not name its card, and
 its README says that it "cannot certify hardware-specific limits"; the name of the card, and the use
 of the values for its limits, come from the RFC. Velocity and hints have no data from the B200, and
 `no_data` in the limits says so.
@@ -183,7 +185,7 @@ of the values for its limits, come from the RFC. Velocity and hints have no data
 **All three fixtures set the limits, and none is held out.** The comparison accepts references from
 these two cards, with the recorded versions and any of the three kernels for BF16. All results must
 come from one card. It refuses other cards, and velocity and hints on the B200. It does not check
-the driver of a B200, because the source does not state it.
+the driver, Accelerate, PEFT or Transformers of a B200, because the source does not state them.
 
 The next table counts how often a wrong result is refused. Each refused result fails the relative
 L2, but for 9 of the 21 hint tensors in the row of one step of each fixture: these fail only the

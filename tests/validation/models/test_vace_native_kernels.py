@@ -5,7 +5,9 @@ import argparse
 import copy
 import hashlib
 import json
+from contextlib import nullcontext
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -121,6 +123,67 @@ def test_another_card_can_measure_without_the_blocks(monkeypatch, tmp_path):
         assert result["runs"].keys() == set(contract.LIMIT_ARMS)
         assert result["errors"] == {"base": calls, "adapter": calls}
         assert all("blocks" not in run for run in result["runs"].values())
+
+
+@pytest.mark.parametrize(
+    ("name", "kernel", "expected"),
+    [(f"diffusers_bf16{x}", k, k) for x in ("", "_adapter") for k in contract.NATIVE_KERNELS]
+    + [("diffusers_bf16", None, "flash"), ("diffusers_fp32", None, "efficient")],
+)
+def test_the_profile_of_an_arm_must_have_its_kernel(monkeypatch, name, kernel, expected):
+    monkeypatch.setattr(tool.recorder, "profiled_call", lambda _: nullcontext(["event"]))
+    monkeypatch.setattr(tool.recorder.Arm, "__call__", lambda *_: None)
+    monkeypatch.setattr(
+        tool.recorder.common, "check_attention", lambda events, calls, **found: (events, found)
+    )
+    events, found = tool.recorder.Arm(name, None, None, kernel=kernel).forward_kernel(None)
+    dtype = "float" if name == "diffusers_fp32" else "c10::BFloat16"
+    assert (events, found) == (["event"], {"backend": expected, "dtype": dtype})
+
+
+@pytest.mark.parametrize("fault", [None, "attention", "run"])
+def test_measure_writes_nothing_after_a_failed_check(monkeypatch, tmp_path, fault):
+    """FP32 attention is checked before the model is loaded, and each run before the file."""
+    done = []
+
+    def check(name):
+        def call(*args, **_):
+            done.append((name, *args[:1]) if name == "run" else name)
+            if name == fault:
+                raise ValueError(f"bad {name}")
+
+        return call
+
+    case = SimpleNamespace(
+        manifest={"adapter_sha256": "digest", "condition_sha256": "c"},
+        case=tmp_path,
+        layout=None,
+        trajectory=None,
+    )
+    model = SimpleNamespace(named_parameters=dict, cuda=lambda: None)
+    for name, value in {
+        "check_start": check("start"),
+        "check_fp32_attention": check("attention"),
+        "load_diffusers": lambda *_: done.append("load") or ([model, model], {}),
+        "attach_adapter": lambda *_: model,
+        "write_result": check("write"),
+    }.items():
+        monkeypatch.setattr(tool.recorder, name, value)
+    monkeypatch.setattr(tool, "environment", lambda **_: {})
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(contract, "load_native_inputs", lambda *_: case)
+    monkeypatch.setattr(contract, "weights_record", lambda _: {})
+    monkeypatch.setattr(contract, "check_run", check("run"))
+    runs = {kernel: {"runs": {f"{kernel}-run": {}}} for kernel in contract.NATIVE_KERNELS}
+    monkeypatch.setattr(tool, "measure_case", lambda *_, **__: runs)
+    args = argparse.Namespace(
+        out=tmp_path, model=None, set=None, fixtures=["vace-noref"], without_blocks=True
+    )
+    with pytest.raises(ValueError, match=f"bad {fault}") if fault else nullcontext():
+        tool.measure(args)
+    checked = [("run", f"{kernel}-run") for kernel in runs]
+    everything = ["start", "attention", "load", *checked, "write"]
+    assert done == {None: everything, "attention": everything[:2], "run": everything[:4]}[fault]
 
 
 @pytest.fixture
