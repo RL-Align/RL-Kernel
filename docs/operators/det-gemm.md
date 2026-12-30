@@ -71,8 +71,12 @@ explicitly.
   determinism and the contiguous-half-K TP property (the same platform-level
   contract every other Ascend kernel in this repo provides). Within Ascend,
   the Cube leaf order and torch_npu's FP32 matmul can round one 32-product
-  sum to adjacent BF16 leaves; the forward test allows a bounded
-  `depth × ULP(max leaf)` envelope for a rare boundary element.
+  sum to adjacent BF16 leaves; the forward test allows a bounded envelope for a
+  rare boundary element. The envelope scales with each reduction node's own
+  magnitude (one BF16 ULP per add along the affected leaf's path), not with
+  `ULP(max leaf)` — a naive `depth × ULP(max leaf)` bound is not a valid worst
+  case because large partial sums that cancel can round by a much larger ULP,
+  so it would reject a valid single-ULP leaf rounding.
 
 Dtypes: BF16 in, FP32 accumulation, BF16 out (`forward_fp32` returns FP32).
 

@@ -74,7 +74,7 @@ _MAX_LEAF_ROUNDING_OUTLIER_FRACTION = 2.0e-5
 def _k_tree_gemm_with_bound(
     a: torch.Tensor, b: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """Canonical tree reference plus the per-element largest |BF16 leaf|.
+    """Canonical tree reference plus a per-element BF16 leaf-rounding bound.
 
     The tree splits in LEAF space (32-element leaves, the kernel's fixed
     reduction granularity), matching the kernel's MidTreeMergeCount exactly.
@@ -82,8 +82,22 @@ def _k_tree_gemm_with_bound(
     K is not 32 * 2**j (e.g. K=12288 -> 24-element leaves), which is a
     different tree than the kernel evaluates.
 
-    The returned ``max_leaf`` bounds how far one BF16 leaf-rounding difference
-    can move an output after the tree merges.
+    The returned ``rounding_bound`` (per output element) upper-bounds how far a
+    **single** BF16 leaf rounding difference can move that output through the
+    fixed BF16 reduction tree.  A 1-ULP leaf difference propagates up the tree
+    and at each BF16 add the worst case grows by one ULP of *that node's*
+    magnitude (the rounding of the add), so::
+
+        sens(leaf) = ULP(|leaf|)
+        sens(node) = max(sens(left), sens(right)) + ULP(|node value|)
+
+    This is the correct per-node scale.  A naive ``depth * ULP(max_leaf)`` is
+    *not* a valid worst case: when large partial sums cancel (e.g. a
+    ``+16.125 / -16.125`` split collapsing to 0) a node whose magnitude is far
+    above ``max_leaf`` can round by a much larger ULP, so the naive bound both
+    rejects valid leaf rounding and fails to be an upper bound.  The extra
+    ``depth * ULP(max_leaf)`` floor is kept so no result the old envelope
+    accepted is now rejected.
     """
 
     a = a.detach().contiguous()
@@ -92,19 +106,27 @@ def _k_tree_gemm_with_bound(
     num_leaves = (k + _K_TREE_LEAF - 1) // _K_TREE_LEAF
     max_leaf = torch.zeros(a.size(0), b.size(1), dtype=torch.float32, device=a.device)
 
-    def reduce_range(lo: int, hi: int) -> torch.Tensor:
-        # [lo, hi) is a range of LEAF indices.
+    def reduce_range(lo: int, hi: int) -> tuple[torch.Tensor, torch.Tensor]:
+        # [lo, hi) is a range of LEAF indices. Returns (value, single-leaf sens).
         nonlocal max_leaf
         if hi - lo == 1:
             start = lo * _K_TREE_LEAF
             end = min(start + _K_TREE_LEAF, k)
             leaf = (a[:, start:end].float() @ b[start:end, :].float()).to(torch.bfloat16)
-            max_leaf = torch.maximum(max_leaf, leaf.float().abs())
-            return leaf
+            absf = leaf.float().abs()
+            max_leaf = torch.maximum(max_leaf, absf)
+            return leaf, _bf16_storage_ulp(absf)
         midpoint = lo + (hi - lo) // 2
-        return reduce_range(lo, midpoint) + reduce_range(midpoint, hi)
+        lval, lsens = reduce_range(lo, midpoint)
+        rval, rsens = reduce_range(midpoint, hi)
+        node = lval + rval
+        sens = torch.maximum(lsens, rsens) + _bf16_storage_ulp(node.float().abs())
+        return node, sens
 
-    return reduce_range(0, num_leaves), max_leaf, num_leaves
+    ref, sens = reduce_range(0, num_leaves)
+    depth = max(0, (num_leaves - 1).bit_length())
+    rounding_bound = torch.maximum(sens, depth * _bf16_storage_ulp(max_leaf))
+    return ref, rounding_bound, num_leaves
 
 
 def _k_tree_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -120,21 +142,24 @@ def _bf16_storage_ulp(x: torch.Tensor) -> torch.Tensor:
 
 
 def _assert_tree_close(
-    out: torch.Tensor, ref: torch.Tensor, max_leaf: torch.Tensor, num_leaves: int
+    out: torch.Tensor, ref: torch.Tensor, rounding_bound: torch.Tensor, num_leaves: int
 ) -> None:
     """Contract tolerance, with a bounded BF16 leaf-rounding envelope.
 
     Cube and torch_npu's FP32 matmul can round one 32-product leaf to adjacent
-    BF16 values.  A leaf difference then propagates through at most
-    ``ceil(log2(num_leaves))`` BF16 tree adds, so every output stays within
-    ``depth * ulp(max_leaf)`` of the reference.  Only a rare boundary output
-    may use that envelope; the rest must satisfy the contract tolerance.
+    BF16 values.  A single-ULP leaf difference propagates through at most
+    ``ceil(log2(num_leaves))`` BF16 tree adds; each add rounds to BF16, so the
+    worst case grows by one ULP of *that node's* magnitude, which can be far
+    larger than ``ULP(max_leaf)`` when large partial sums cancel.  The
+    per-element, data-dependent ``rounding_bound`` from
+    ``_k_tree_gemm_with_bound`` carries this, so the envelope is a valid
+    worst-case cap for one differing leaf rather than an underestimate.
 
     The count of beyond-tolerance (but within-envelope) outputs is strictly
     proportional to the output size, never rounded up to one.  A small output
     therefore demands zero outliers, so a single wrong element cannot hide
-    behind a per-tensor allowance; only large reductions (which genuinely land
-    a few elements on BF16 leaf boundaries) get headroom.
+    behind a per-tensor allowance; the envelope is the per-element cap and the
+    fraction gate below is the real bug detector.
     """
     out_f, ref_f = out.float(), ref.float()
     assert (
@@ -142,8 +167,7 @@ def _assert_tree_close(
     ), "NaN/Inf in output or reference; the tolerance checks below would mask it"
     diff = (out_f - ref_f).abs()
     tolerance = _ATOL + _RTOL * ref_f.abs()
-    depth = max(0, (num_leaves - 1).bit_length())
-    envelope = tolerance + depth * _bf16_storage_ulp(max_leaf)
+    envelope = tolerance + rounding_bound
     beyond = diff > envelope
     assert not beyond.any(), (
         f"{int(beyond.sum())} element(s) exceed the contract tolerance plus the "
@@ -169,8 +193,9 @@ class TestAssertTreeCloseContract:
 
     @staticmethod
     def _leaf(max_abs: float = 1.0) -> torch.Tensor:
-        # One BF16 ULP at 1.0 is 2**-7; depth(num_leaves=4) == 2, so the
-        # envelope adds ~0.0156 on top of the 0.05 contract tolerance.
+        # A fixed absolute rounding bound of 1.0 (larger than any realistic
+        # leaf envelope) so these self-tests exercise the contract tolerance and
+        # the outlier-fraction gate, not the per-element cap.
         return torch.tensor(max_abs, dtype=torch.float32)
 
     def test_accepts_in_tolerance_output(self):
@@ -214,6 +239,23 @@ class TestAssertTreeCloseContract:
         assert int(n * _MAX_LEAF_ROUNDING_OUTLIER_FRACTION) == 2
         _assert_tree_close(out, ref, self._leaf(), num_leaves=4)
 
+    def test_accepts_single_leaf_ulp_cancellation(self):
+        # Regression for the error-bound counterexample: a 1-ULP shift in one
+        # leaf of a 32-leaf ``+16.125 / -16.125`` cancellation moves the BF16
+        # tree output 0.0 -> 0.125.  The naive ``depth * ULP(max_leaf)``
+        # envelope (~0.089) rejects this *valid* leaf rounding, so the bound
+        # must instead scale with the intermediate partial-sum magnitudes.
+        n = 100_000
+        ref = torch.zeros(1, n)
+        out = ref.clone()
+        out[0, 0] = 0.125  # propagated 1-ULP leaf shift
+        naive = _ATOL + 5 * float(_bf16_storage_ulp(torch.tensor(1.015625)))
+        assert naive < 0.125  # the old bound would have rejected a valid result
+        # Node-magnitude bound: a partial sum of 16.125 has ULP 0.125, and a
+        # path of ~6 BF16 adds upper-bounds the single-leaf response (~0.75).
+        bound = 6 * float(_bf16_storage_ulp(torch.tensor(16.125)))
+        _assert_tree_close(out, ref, torch.full((1, n), bound), num_leaves=32)
+
 
 # ---------------------------------------------------------------------------
 # Forward correctness
@@ -252,10 +294,10 @@ class TestAscendDetGemmCorrectness:
         op = _get_op()
         a, b = _rand(m, k, seed=3), _rand(k, n, seed=4)
         out = op(a, b)
-        ref, max_leaf, num_leaves = _k_tree_gemm_with_bound(a, b)
+        ref, rounding_bound, num_leaves = _k_tree_gemm_with_bound(a, b)
         assert out.dtype == torch.bfloat16
         assert tuple(out.shape) == (m, n)
-        _assert_tree_close(out, ref, max_leaf, num_leaves)
+        _assert_tree_close(out, ref, rounding_bound, num_leaves)
 
     @pytest.mark.parametrize(
         "shape",
@@ -556,11 +598,11 @@ class TestAscendDetGemmBackward:
         a = _rand(2, k, seed=30)
         b = _rand(k, 32, seed=31)
         out = op(a, b)
-        ref, max_leaf, _ = _k_tree_gemm_with_bound(a, b)
+        ref, rounding_bound, _ = _k_tree_gemm_with_bound(a, b)
         # Same BF16-leaf contract as test_forward_matches_tree_reference, so the
         # accuracy bar is identical for equal reduction lengths (no strict-vs-
         # relaxed mismatch between suites).
-        _assert_tree_close(out, ref, max_leaf, num_leaves)
+        _assert_tree_close(out, ref, rounding_bound, num_leaves)
         if num_leaves % 2 == 0:
             half = k // 2
             sharded = op(a[:, :half].contiguous(), b[:half].contiguous()) + op(
@@ -611,9 +653,9 @@ class TestAscendDetGemmBackward:
         weight = _rand(n, k, seed=21)  # physical [N, K]
         g = _rand(m, n, seed=22)
         op.linear(a, weight).backward(g)
-        ref, max_leaf, num_leaves = _k_tree_gemm_with_bound(g, weight)
+        ref, rounding_bound, num_leaves = _k_tree_gemm_with_bound(g, weight)
         assert tuple(a.grad.shape) == (m, k)
-        _assert_tree_close(a.grad, ref, max_leaf, num_leaves)
+        _assert_tree_close(a.grad, ref, rounding_bound, num_leaves)
 
     def test_reduction_above_max_r_raises(self):
         # TREE_DEPTH = 20 supports R <= 32 * 2^20 = 33,554,432. One past the
