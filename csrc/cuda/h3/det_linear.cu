@@ -58,11 +58,12 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
-#include <cuda_bf16.h>
 
 #include <cstdint>
 #include <limits>
 #include <vector>
+
+#include "scalar_types.cuh"
 
 namespace {
 
@@ -75,18 +76,6 @@ constexpr int kFp32Cols = 2;
 constexpr int kFp32Ahead = 6;
 
 enum Activation : int64_t { kActNone = 0, kActSilu = 1 };
-
-__device__ __forceinline__ float to_float(float v) { return v; }
-__device__ __forceinline__ float to_float(__nv_bfloat16 v) { return __bfloat162float(v); }
-
-template <typename T>
-__device__ __forceinline__ T from_float(float v);
-template <>
-__device__ __forceinline__ float from_float<float>(float v) { return v; }
-template <>
-__device__ __forceinline__ __nv_bfloat16 from_float<__nv_bfloat16>(float v) {
-  return __float2bfloat16(v);  // round to nearest even, like at::BFloat16
-}
 
 // 16-byte vector load converted to FP32.
 template <typename T>
@@ -105,7 +94,7 @@ struct Vec16 {
   __device__ __forceinline__ static void unpack(const uint4& raw, float (&out)[kN]) {
     const T* vals = reinterpret_cast<const T*>(&raw);
 #pragma unroll
-    for (int i = 0; i < kN; ++i) out[i] = to_float(vals[i]);
+    for (int i = 0; i < kN; ++i) out[i] = to_f(vals[i]);
   }
 };
 
@@ -193,10 +182,10 @@ __global__ void __launch_bounds__(kWarpsPerBlock * kWarp)
           const int64_t t = t0 + r;
           const float sum = warp_butterfly_sum(acc[c][r]);
           if (lane == c * kRows + r && t < rows && n < n_out) {
-            float v = sum + (bias != nullptr ? to_float(bias[n]) : 0.0f);
+            float v = sum + (bias != nullptr ? to_f(bias[n]) : 0.0f);
             if (pre_act != nullptr) pre_act[t * n_out + n] = v;
             if (activation == kActSilu) v = v / (1.0f + expf(-v));
-            out[t * n_out + n] = from_float<out_t>(v);
+            out[t * n_out + n] = from_f<out_t>(v);
           }
         }
       }
@@ -307,11 +296,11 @@ __global__ void det_linear_dinput_partial_kernel(const g_t* __restrict__ grad,
 #pragma unroll
     for (int r = 0; r < kRowTile; ++r) acc[r] = 0.0f;
     for (int64_t n = n_begin; n < n_end; ++n) {
-      const float wv = to_float(w[n * k_in + k]);
+      const float wv = to_f(w[n * k_in + k]);
 #pragma unroll
       for (int r = 0; r < kRowTile; ++r) {
         const int64_t t = t0 + r;
-        if (t < rows) acc[r] = fmaf(to_float(grad[t * n_out + n]), wv, acc[r]);
+        if (t < rows) acc[r] = fmaf(to_f(grad[t * n_out + n]), wv, acc[r]);
       }
     }
 #pragma unroll
@@ -329,7 +318,7 @@ __global__ void det_fold_chunks_kernel(const float* __restrict__ partial, out_t*
   if (i >= elems) return;
   float acc = partial[i];
   for (int64_t c = 1; c < chunks; ++c) acc += partial[c * elems + i];
-  out[i] = from_float<out_t>(acc);
+  out[i] = from_f<out_t>(acc);
 }
 
 // dW[n, k] = sum_t g[t, n] * x[t, k] ; ascending t, FP32 from 0, one cast.
@@ -344,9 +333,9 @@ __global__ void det_linear_dweight_kernel(const g_t* __restrict__ grad, const x_
     const int64_t k = i - n * k_in;
     float acc = 0.0f;
     for (int64_t t = 0; t < rows; ++t) {
-      acc = fmaf(to_float(grad[t * n_out + n]), to_float(x[t * k_in + k]), acc);
+      acc = fmaf(to_f(grad[t * n_out + n]), to_f(x[t * k_in + k]), acc);
     }
-    dw[i] = from_float<w_t>(acc);
+    dw[i] = from_f<w_t>(acc);
   }
 }
 
@@ -356,18 +345,9 @@ __global__ void det_linear_dbias_kernel(const g_t* __restrict__ grad, w_t* __res
   const int64_t n = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (n >= n_out) return;
   float acc = 0.0f;
-  for (int64_t t = 0; t < rows; ++t) acc += to_float(grad[t * n_out + n]);
-  db[n] = from_float<w_t>(acc);
+  for (int64_t t = 0; t < rows; ++t) acc += to_f(grad[t * n_out + n]);
+  db[n] = from_f<w_t>(acc);
 }
-
-template <typename T>
-struct CudaType {
-  using type = T;
-};
-template <>
-struct CudaType<at::BFloat16> {
-  using type = __nv_bfloat16;
-};
 
 template <typename T>
 const typename CudaType<T>::type* cptr(const torch::Tensor& t) {
