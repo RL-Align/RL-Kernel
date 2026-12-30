@@ -17,7 +17,8 @@ slice bit for bit. Cells:
   the world size are dropped with a message.
 * ``router-tp{n}``: FP32 router logits and the selected experts (row 35).
 * ``released-row-tp{n}``: reported only. The released row-parallel recipe
-  (BF16 partials + NCCL sum) against its own TP1, showing why the strict
+  (BF16 partials + NCCL sum) against its own TP1 (``strict-row-tp{n}``: the
+  strict recipe against its TP1, gated), showing why the strict
   path exists.
 * ``strict-tp1-vs-golden`` (``--golden``): reported only. How far the strict
   block sits from the golden block.
@@ -283,6 +284,15 @@ def make_group(world: int, rank: int, size: int, strided: bool):
     return mine
 
 
+def strict_row(x: Tensor, w: Tensor, tp: par.TPGroup) -> tuple[Tensor, Tensor]:
+    """The strict row-parallel product and its TP1 result, on this rank's tokens."""
+    k = x.shape[1] // tp.size
+    ks = slice(tp.rank * k, (tp.rank + 1) * k)
+    got = par.row_linear_scatter(x[:, ks].contiguous(), w[:, ks].t().contiguous(), tp, x.shape[1])
+    ref = par.row_linear_scatter(x, w.t().contiguous(), par.SINGLE, x.shape[1])
+    return got, par.split_sequence(ref, tp)
+
+
 def released_row(x: Tensor, w: Tensor, tp_rank: int, size: int, pg) -> Tensor:
     """Released recipe: BF16 partial per rank, NCCL sum (all-reduce form)."""
     k = x.shape[1] // size
@@ -525,6 +535,15 @@ def main() -> int:
             if not strided:
                 xa = fx["streams"][1]
                 wa = w["self_attention.a_proj.weight"]
+                row = compare("a_proj", *strict_row(xa, wa, tp))
+                record(
+                    {
+                        "cell": f"strict-row-tp{size}",
+                        "layer": layer,
+                        "equal": row["equal"],
+                        "rows": [row],
+                    }
+                )
                 y = released_row(xa, wa, tp_rank, size, pg)
                 y1 = F.linear(xa, wa)
                 record(
