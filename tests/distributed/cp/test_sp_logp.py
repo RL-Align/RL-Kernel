@@ -451,19 +451,29 @@ class TestSPLogpOpNCCL2:
         bounds = ((0, 7), (7, 24))
         device = torch.device("cuda", 0)
         x_full, w_init, ids_full, mask_full = _shared_weight_problem(device=device)
+
+        # Independent full-batch reference for the parameter-gradient SUM tolerance contract.
         w_ref = w_init.clone().requires_grad_(True)
-        logp_ref = NativeLogpOp()(x_full @ w_ref, ids_full)
-        loss_ref = masked_mean(logp_ref, mask_full)
-        loss_ref.backward()
+        loss_full_ref = masked_mean(NativeLogpOp()(x_full @ w_ref, ids_full), mask_full)
+        loss_full_ref.backward()
         assert w_ref.grad is not None
+
+        # The bitwise checks use per-shard GEMM shapes matching the workers, because GEMM
+        # kernel selection can depend on M even though SPLogpOp itself is strictly row-local.
+        local_ref_logps = [
+            NativeLogpOp()(x_full[:, start:end] @ w_init, ids_full[:, start:end])
+            for start, end in bounds
+        ]
+        ref_logp = torch.cat(local_ref_logps, dim=1)
+        ref_loss = masked_mean(ref_logp, mask_full)
 
         results = _run_ranks("nccl", 2, "shared_weight_grad", (bounds,))
         assert len(results) == 2
         for item in results:
             assert item["ok"], item.get("error")
             start, end = item["start"], item["end"]
-            assert item["logp_bits"] == _bits(logp_ref.detach()[:, start:end])
-            assert item["loss_bits"] == _scalar_bits(loss_ref.detach())
+            assert item["logp_bits"] == _bits(ref_logp.detach()[:, start:end])
+            assert item["loss_bits"] == _scalar_bits(ref_loss.detach())
 
         summed_w_grad = torch.tensor(results[0]["w_grad"], dtype=torch.float32) + torch.tensor(
             results[1]["w_grad"], dtype=torch.float32
