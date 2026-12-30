@@ -820,7 +820,7 @@ def test_hy41_cp_validation_empty_telemetry_and_grid_y_guard():
     out_np2.sum().backward()
     assert torch.isfinite(q_np2.grad).all() and torch.isfinite(v_np2.grad).all()
 
-    # Out-of-range / int64-wraparound indices and k_rank_start < 0 fail closed!
+    # Out-of-range / int64-wraparound, future-key, and cross-sample indices fail closed!
     with pytest.raises(ValueError, match="indices_local"):
         hy41_cp_sparse_attention(
             q,
@@ -830,6 +830,37 @@ def test_hy41_cp_validation_empty_telemetry_and_grid_y_guard():
             torch.tensor([[2**32], [0], [0], [0]], device=dev, dtype=torch.int64),
             plan=plan_small,
         )
+    # Future key within same sample (query 0 attending to key 2 > 0) rejected!
+    with pytest.raises(ValueError, match="future key"):
+        hy41_cp_sparse_attention(
+            q,
+            k,
+            v,
+            sinks,
+            torch.tensor([[2, -1], [0, -1], [0, -1], [0, -1]], device=dev, dtype=torch.int32),
+            plan=plan_small,
+        )
+    # Cross-sample key in packed sequence [0, 4, 8] (both earlier-sample & later-sample) rejected!
+    plan_packed_8 = Hy41CPShardPlan.even(8, 0, 1, cu_seqlens=[0, 4, 8])
+    q8 = torch.randn(8, 4, 64, device=dev, dtype=torch.bfloat16)
+    k8 = torch.randn_like(q8)
+    v8 = torch.randn_like(q8)
+    idx_cross_prev = torch.full((8, 2), -1, device=dev, dtype=torch.int32)
+    idx_cross_prev[5, 0] = 2  # sample 1 query (pos 5 in [4, 8)) referencing sample 0 key 2!
+    with pytest.raises(ValueError, match="another packed sample"):
+        hy41_cp_sparse_attention(q8, k8, v8, sinks, idx_cross_prev, plan=plan_packed_8)
+    idx_cross_next = torch.full((8, 2), -1, device=dev, dtype=torch.int32)
+    idx_cross_next[2, 0] = 5  # sample 0 query (pos 2 in [0, 4)) referencing sample 1 key 5!
+    with pytest.raises(ValueError, match="another packed sample"):
+        hy41_cp_sparse_attention(q8, k8, v8, sinks, idx_cross_next, plan=plan_packed_8)
+    # Also verify multi-rank CP shard (rank 1 owns [4, 8)): future key & cross-sample key rejected!
+    plan_cp2_r1 = Hy41CPShardPlan.even(8, 1, 2, cu_seqlens=[0, 4, 8])
+    idx_r1_cross = torch.tensor([[3], [4], [5], [6]], device=dev, dtype=torch.int32)
+    with pytest.raises(ValueError, match="another packed sample"):
+        hy41_cp_sparse_attention(q, k, v, sinks, idx_r1_cross, plan=plan_cp2_r1)
+    idx_r1_future = torch.tensor([[4], [6], [5], [6]], device=dev, dtype=torch.int32)
+    with pytest.raises(ValueError, match="future key"):
+        hy41_cp_sparse_attention(q, k, v, sinks, idx_r1_future, plan=plan_cp2_r1)
     with pytest.raises(ValueError, match="k_rank_start"):
         cp_sparse_bwd_dkv_canonical_triton(
             q,

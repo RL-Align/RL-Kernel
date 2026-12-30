@@ -920,13 +920,37 @@ def hy41_cp_sparse_attention(
             f"indices_local device {indices_local.device} != q_local device {q_local.device}"
         )
     if indices_local.numel() > 0:
-        lo = int(indices_local.min().item())
-        hi = int(indices_local.max().item())
+        idx_i64 = indices_local.to(torch.int64)
+        lo = int(idx_i64.min().item())
+        hi = int(idx_i64.max().item())
         if lo < -1 or hi >= plan.total_len:
             raise ValueError(
                 f"indices_local entries must be in [-1, {plan.total_len - 1}], "
                 f"got min={lo}, max={hi}"
             )
+        valid = idx_i64 >= 0
+        if bool(valid.any().item()):
+            g_pos_all, s_start_all, s_end_all = plan.global_sample_bounds(q_local.device)
+            q_g_pos = g_pos_all[plan.local_start : plan.local_end].to(torch.int64)[:, None]
+            q_s_start = s_start_all[plan.local_start : plan.local_end].to(torch.int64)[:, None]
+            q_s_end = s_end_all[plan.local_start : plan.local_end].to(torch.int64)[:, None]
+            cross_sample = valid & ((idx_i64 < q_s_start) | (idx_i64 >= q_s_end))
+            if bool(cross_sample.any().item()):
+                bad_pos = cross_sample.nonzero(as_tuple=False)[0]
+                qi, bi = int(bad_pos[0].item()), int(bad_pos[1].item())
+                raise ValueError(
+                    f"indices_local[{qi}, {bi}]={int(idx_i64[qi, bi].item())} references a key "
+                    f"from another packed sample outside "
+                    f"[{int(q_s_start[qi, 0].item())}, {int(q_s_end[qi, 0].item())})"
+                )
+            future_keys = valid & (idx_i64 > q_g_pos)
+            if bool(future_keys.any().item()):
+                bad_pos = future_keys.nonzero(as_tuple=False)[0]
+                qi, bi = int(bad_pos[0].item()), int(bad_pos[1].item())
+                raise ValueError(
+                    f"indices_local[{qi}, {bi}]={int(idx_i64[qi, bi].item())} references a "
+                    f"future key beyond query position {int(q_g_pos[qi, 0].item())}"
+                )
     resolved_scale = q_local.shape[-1] ** (-0.5) if scale is None else float(scale)
     out, lse = _Hy41CPSparseMlaFn.apply(
         q_local, k_local, v_local, sinks, indices_local, plan, cp_group, resolved_scale
