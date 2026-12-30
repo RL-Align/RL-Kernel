@@ -89,7 +89,9 @@ copies are made as the tensors pass through `load_weights`, so an online update 
 them together with SGLang's shard.
 
 Refused at start: attention, MoE and whole-model data parallelism, pipeline and context
-parallelism, and any EP size other than the TP size. `load_format=direct` updates stay refused.
+parallelism, and any EP size other than the TP size. SGLang refuses some of these itself, and on
+SM100 it sets the EP size to the TP size for this model whatever `--ep-size` says. An online
+update sends one payload per rank; `load_format=direct` updates stay refused.
 
 `RL_KERNEL_INKLING2_SGLANG_CHECK_RANKS=1` is a diagnostic: after every sampled step it
 compares the token ids and the returned logprobs across the ranks (synchronizes the host).
@@ -99,7 +101,8 @@ its own file.
 
 ## Check
 
-`scripts/inkling2_sglang_strict_check.py` runs inside the Miles image on one GPU:
+`scripts/inkling2_sglang_strict_check.py` runs inside the Miles image, on one GPU or, with
+`--extra --tp-size N` at the end of `probe`, on N:
 
 ```bash
 python scripts/inkling2_sglang_strict_check.py probe --mode strict --model <bf16 dir> \
@@ -116,6 +119,47 @@ time and 16 concurrent), measures throughput, applies one Miles-style weight upd
 including a packed `qkvr` shard and an AttnRes query, `end_weight_update`, continue)
 and repeats. `recompute` runs `forward_full` on every probed sequence (packed several
 per call) and counts FP32 bit mismatches against what SGLang returned.
+
+## Results at TP 1, 2 and 4, B200
+
+Same image and weights as below. Each v2 / v3 row: 16 prompts (49,285 scored positions), 64
+sampled tokens per prompt solo and 16 concurrent, before and after a weight update, 152,975
+logprobs in all. v1 is slow: 4 prompts (so at most 4 concurrent) and 8 tokens, 33,460 logprobs.
+
+| Strict arithmetic | Engine | Mismatches vs `forward_full`, TP2 | TP4 |
+| --- | --- | --- | --- |
+| v1 | eager | 0 | 0 |
+| v1, 512-token chunked prefill | eager | 0 | 0 |
+| v2 | eager | 0 | 0 |
+| v2 | decode CUDA graph | 0 | 0 |
+| v3 | eager | 0 | 0 |
+| v3 | decode CUDA graph | 0 | 0 |
+
+With the same prompts and seeds TP1, TP2 and TP4 return the same tokens and logprobs (v1 eager,
+v2 and v3 with graphs), and TP1 returns the bits it returned before tensor parallelism was added.
+In every run all ranks compared every sampled ID and logprob (up to 5,120 per rank) and recorded
+the same routes.
+
+Decode step in ms, v3 with decode CUDA graphs, against native SGLang with the same flags (memory
+fraction 0.55, at most 64 running requests), diagnostics off, 129 tokens per request. Median over
+8 / 4 / 3 runs at 1 / 16 / 64 concurrent requests:
+
+| | 1 request | 16 | 64 | Weights per GPU |
+| --- | --- | --- | --- | --- |
+| strict TP1 | 10.6 | 16.6 | 22.3 | 49.3 GB |
+| strict TP2 | 11.9 | 15.7 | 19.3 | 26.9 GB |
+| strict TP4 | 11.9 | 14.5 | 16.9 | 14.8 GB |
+| native TP1 | 8.5 | 14.9 | 21.0 | 48.6 GB |
+| native TP2 | 7.5 | 11.0 | 14.7 | 25.2 GB |
+| native TP4 | 7.5 | 9.1 | 11.8 | 13.0 GB |
+
+A 2-step Miles run on 8×B200 (strict trainer, v3, four engines of 2 GPUs, decode CUDA graphs)
+gave 0 mismatches between the trainer's recompute and the rollout logprobs over 1,491,019 tokens.
+The digests of the weight sync after step 0 matched on every rank of the four engines; the
+initial sync of a run is not covered by that check.
+
+Strict tensor parallelism saves memory first: a single request is slower than on one GPU, and 64
+concurrent requests take 0.87x (TP2) and 0.76x (TP4) of the TP1 step. H100 not run.
 
 ## Results, 1×B200 and 1×H100
 
