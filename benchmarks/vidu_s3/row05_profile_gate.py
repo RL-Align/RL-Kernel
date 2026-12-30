@@ -175,6 +175,7 @@ def main() -> int:
         "checks": c.rows,
     }
     if a.out:
+        pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         with open(a.out, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
     print(f"{report['gate']}: gated {report['gated_pass']}/{report['gated']} pass={report['pass']}")
