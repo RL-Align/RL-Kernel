@@ -40,10 +40,15 @@ os.environ.setdefault("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
 os.environ.setdefault("NVTE_FLASH_ATTN", "0")
 os.environ.setdefault("NVTE_FUSED_ATTN", "1")
 
+import sys  # noqa: E402
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+
 import argparse  # noqa: E402
 import contextlib  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
+import pathlib  # noqa: E402
 import platform  # noqa: E402
 import time  # noqa: E402
 import traceback  # noqa: E402
@@ -142,23 +147,25 @@ def _flashinfer_ragged(disable_split_kv: bool) -> Batched:
 
     workspace = torch.empty(256 * 1024 * 1024, dtype=torch.uint8, device="cuda")
     wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(workspace, "NHD")
+    planned: tuple | None = None
 
     def fn(q, k, v):
+        nonlocal planned
         b, tq, h, d = q.shape
         tk = k.shape[1]
-        qo = torch.arange(b + 1, dtype=torch.int32, device="cuda") * tq
-        kv = torch.arange(b + 1, dtype=torch.int32, device="cuda") * tk
-        wrapper.plan(
-            qo,
-            kv,
-            h,
-            h,
-            d,
-            causal=False,
-            sm_scale=SCALE,
-            q_data_type=BF,
-            disable_split_kv=disable_split_kv,
-        )
+        if planned != (b, tq, tk, h, d):  # one plan per shape, as a serving loop would
+            wrapper.plan(
+                torch.arange(b + 1, dtype=torch.int32, device="cuda") * tq,
+                torch.arange(b + 1, dtype=torch.int32, device="cuda") * tk,
+                h,
+                h,
+                d,
+                causal=False,
+                sm_scale=SCALE,
+                q_data_type=BF,
+                disable_split_kv=disable_split_kv,
+            )
+            planned = (b, tq, tk, h, d)
         out = wrapper.run(q.reshape(b * tq, h, d), k.reshape(b * tk, h, d), v.reshape(b * tk, h, d))
         return out.view(b, tq, h, d)
 
@@ -396,6 +403,7 @@ def main() -> None:
                     flush=True,
                 )
     report["seconds"] = round(time.time() - t0, 1)
+    pathlib.Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, sort_keys=True)
 
