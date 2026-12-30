@@ -359,3 +359,66 @@ def test_independent_pitches_and_invalid_inner_view(ops):
     schedule = torch.tensor([[41, 40, 3, 1, 2]], dtype=torch.int64, device="npu")
     with pytest.raises(RuntimeError, match="page strides"):
         fn(q, k.transpose(1, 2), v.transpose(1, 2), schedule, 128**-0.5, True)
+
+
+@pytest.mark.parametrize("bnsd", [False, True])
+@torch.inference_mode()
+def test_multi_item_per_group_invalid_then_valid_replay(ops, bnsd):
+    native, dense = ops
+    # 4 rows x 8 KV heads = 32 work items across 24 CV groups, so group 0
+    # processes row 0 (invalid: slot=-1, len=0) followed by row 3 (valid: len=65).
+    gen = torch.Generator().manual_seed(166903)
+    shape = (8, 64, 128) if bnsd else (64, 8, 128)
+    cache = torch.randn(2, 8, *shape, generator=gen, dtype=torch.bfloat16).to("npu")
+    q = torch.randn(4, 32, 128, generator=gen, dtype=cache.dtype).to("npu")
+    out = torch.empty_like(q)
+    meta = _meta(
+        [0, 17, 0, 65],
+        [[0, 1], [2, -1], [3, -1], [4, 5]],
+        [-1, 2 * 64 + 16, -1, 5 * 64 + 0],
+        "npu",
+    )
+
+    def check_rows(actual):
+        for invalid_row in (0, 2):
+            assert actual[invalid_row].cpu().view(torch.uint16).eq(0).all()
+        for valid_row in (1, 3):
+            one = _meta(
+                [int(meta.seq_lens_gpu[valid_row].item())],
+                [meta.block_tables[valid_row].tolist()],
+                [int(meta.slot_mapping[valid_row].item())],
+                "npu",
+            )
+            ref = _run(dense, q[valid_row : valid_row + 1], cache, one, bnsd)
+            _bits(actual[valid_row : valid_row + 1], ref)
+
+    # Eager repeated calls
+    for _ in range(3):
+        eager_out = _run(native, q, cache, meta, bnsd, graph=True)
+        check_rows(eager_out)
+
+    # ACLGraph capture + multi-round replay
+    def step():
+        _run(native, q, cache, meta, bnsd, graph=True, out=out)
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        for _ in range(3):
+            step()
+    torch.npu.current_stream().wait_stream(stream)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        step()
+
+    for lengths, pages, slots in (
+        ([0, 17, 0, 65], [[0, 1], [2, -1], [3, -1], [4, 5]], [-1, 2 * 64 + 16, -1, 5 * 64]),
+        ([0, 65, 0, 73], [[1, 0], [5, 6], [2, -1], [6, 7]], [-1, 6 * 64, -1, 7 * 64 + 8]),
+        ([0, 1, 0, 128], [[0, -1], [3, -1], [1, -1], [7, 4]], [-1, 3 * 64, -1, 4 * 64 + 63]),
+    ):
+        q.add_(0.125)
+        meta.seq_lens_gpu.copy_(torch.tensor(lengths, dtype=torch.int32))
+        meta.block_tables.copy_(torch.tensor(pages, dtype=torch.int64))
+        meta.slot_mapping.copy_(torch.tensor(slots, dtype=torch.int64))
+        graph.replay()
+        check_rows(out)
