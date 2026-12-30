@@ -167,3 +167,24 @@ def test_rejects_lora_on_torch_path_and_bad_shapes():
         dm.dense_mlp(x, w1, w2, kind="swiglu")
     with pytest.raises(ValueError):
         dm.dense_mlp(x, w1, w2, kind="gelu", lora1=_lora(FF, K + 1, seed=2))
+
+
+@cuda
+@pytest.mark.parametrize("name", ["lora1.a", "lora1.b", "lora2.a", "lora2.b"])
+def test_rejects_lora_tensors_off_the_input_device(name):
+    dm = _dm()
+    w1, w2 = _weights("gelu")
+    loras = {"lora1": _lora(FF, K, seed=2), "lora2": _lora(K, FF, seed=4)}
+    which, side = name.split(".")
+    loras[which] = loras[which]._replace(**{side: getattr(loras[which], side).cpu()})
+    with pytest.raises(ValueError, match=name):
+        dm.dense_mlp(_w(4, K, seed=1), w1, w2, kind="gelu", **loras)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+@pytest.mark.parametrize("name", ["fc1", "fc2"])
+def test_rejects_weights_on_another_gpu(name):
+    w = dict(zip(("fc1", "fc2"), _weights("gelu")))
+    w[name] = w[name].to("cuda:1")
+    with pytest.raises(ValueError, match=name):
+        _dm().dense_mlp(_w(4, K, seed=1), w["fc1"], w["fc2"], kind="gelu")
