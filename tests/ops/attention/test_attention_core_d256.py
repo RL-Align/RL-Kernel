@@ -302,6 +302,19 @@ def test_backward_batch_and_layout_invariance(op, page_size):
         _bits_equal(dv_i, alone[i][2])
 
 
+def test_remapping_the_page_table_after_the_forward_does_not_redirect_gradients(op):
+    q, k, v = _request(40, seed=105)
+    k_pages, v_pages, layout = _paged([(k, v)], 16, seed=11)
+    upstream = _random((40, HQ, D), seed=108)
+    want = _gradients(op, q, k_pages, v_pages, layout, upstream)
+    leaves = [t.detach().clone().requires_grad_() for t in (q, k_pages, v_pages)]
+    out = op(*leaves, layout)
+    layout.page_table[:, :2] = layout.page_table[:, :2].flip(1)  # still valid, disjoint pages
+    out.backward(upstream)
+    for leaf, value in zip(leaves, want):
+        _bits_equal(leaf.grad, value)
+
+
 def test_l2_length_prefill_decode_and_layout(op):
     """32,768 positions: full prefill = tail chunk = one-token decode, packed = paged."""
     hq, hkv = 6, 1  # one head group: the per-row arithmetic does not depend on the count

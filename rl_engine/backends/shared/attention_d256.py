@@ -18,7 +18,7 @@ position, so the calls share one arithmetic (RFC #954 row 14).
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch.autograd import Function
@@ -34,7 +34,8 @@ KEY_BLOCK = 64
 @dataclass(frozen=True)
 class PagedKVLayout:
     """Key addressing for one call. Key ``l`` of request ``r`` is slot ``l % S`` of page
-    ``page_table[r, l // S]``; entries past ``ceil(seq_lens[r] / S)`` are never read."""
+    ``page_table[r, l // S]``; entries past ``ceil(seq_lens[r] / S)`` are never read.
+    A call copies the table, so remapping it afterwards does not change that call's backward."""
 
     page_table: torch.Tensor  # int32 [R, max_pages], on the query device
     query_lens: tuple[int, ...]
@@ -136,6 +137,9 @@ def validate_inputs(
         raise ValueError("strict D256 attention is BF16 only")
     if not q.is_cuda or any(t.device != q.device for t in (k_pages, v_pages, layout.page_table)):
         raise ValueError("q, k_pages, v_pages and page_table must be on one GPU")
+    # The backward reads the table again; the caller may remap its own one before that.
+    table = layout.page_table.clone(memory_format=torch.contiguous_format)
+    layout = replace(layout, page_table=table)
     if sum(layout.query_lens) != q.size(0):
         raise ValueError(f"query_lens sum to {sum(layout.query_lens)}, q has {q.size(0)} tokens")
 
@@ -161,7 +165,7 @@ def validate_inputs(
         return t.to(dtype=torch.int32).to(device)
 
     return LaunchMetadata(
-        layout.page_table.contiguous(),
+        table,
         on_device(token_req),
         on_device(token_pos),
         on_device(query_start),
