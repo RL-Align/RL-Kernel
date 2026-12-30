@@ -180,3 +180,25 @@ def test_fail_closed():
                 cuda_phases,
                 weight_in_fp32=True,
             )
+
+
+@needs_cuda
+@pytest.mark.parametrize("wf32,mode", ORDERS)
+def test_strided_weight_equals_its_dense_copy(wf32, mode):
+    from rl_engine.backends.cuda.vidu_s3.qk_norm_rope import qk_norm_rope
+
+    phases = golden.video_rotary(((1, 4, 5),), 0, 128, "cuda", mode=mode)
+    x, w, _, g = _data((20, 4, 128), 5)
+    base = torch.full((256,), 7.0, dtype=BF, device="cuda")
+    base[::2] = w
+
+    def run(leaf, weight):
+        xx = x.clone().requires_grad_(True)
+        out = qk_norm_rope(xx, weight, phases, weight_in_fp32=wf32)
+        out.backward(g)
+        return out.detach(), xx.grad, leaf.grad
+
+    dense, strided = w.clone().requires_grad_(True), base.clone().requires_grad_(True)
+    ref, got = run(dense, dense), run(strided, strided[::2])
+    assert torch.equal(got[0], ref[0]) and torch.equal(got[1], ref[1])
+    assert torch.equal(got[2][::2], ref[2]) and not got[2][1::2].any()
