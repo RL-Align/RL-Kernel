@@ -96,12 +96,13 @@ def build_samples(
     bos: str = "",
     supervise_roles: tuple[str, ...] = DEFAULT_SUPERVISE_ROLES,
 ) -> list[dict]:
-    """Tokenize each row and mark the tokens whose text starts in a supervised piece."""
+    """Tokenize each row (no automatic special tokens) and mark the tokens that overlap a
+    supervised piece."""
     samples = []
     for row in rows:
         pieces = render(row)
         text = bos + "".join(piece for piece, _ in pieces)
-        enc = tokenizer.encode(text)
+        enc = tokenizer.encode(text, add_special_tokens=False)
         spans, cur = [], len(bos)
         for piece, role in pieces:
             spans.append((cur, cur + len(piece), role))
@@ -259,15 +260,9 @@ def _forward(model, ids, batch, caches, windows, recompute: str):
     if recompute == "none":
         return model.forward_train(ids, batch, caches, **kwargs)
     if recompute == "cpu":
-        try:
-            return model.forward_train(
-                ids, batch, caches, recompute=True, recompute_offload="cpu", **kwargs
-            )
-        except TypeError as exc:  # upstream without the host-offload option
-            raise SystemExit(
-                "--recompute cpu needs the host-offloaded recompute "
-                "(forward_train(..., recompute_offload='cpu')); use --recompute device"
-            ) from exc
+        return model.forward_train(
+            ids, batch, caches, recompute=True, recompute_offload="cpu", **kwargs
+        )
     return model.forward_train(ids, batch, caches, recompute=True, **kwargs)
 
 
@@ -326,9 +321,10 @@ def train(args) -> None:
     from rl_engine.models.deepseek_v41.engram import build_compressed_token_map, ngram_windows
     from rl_engine.models.deepseek_v41.loader import load_model
 
-    dist.init_process_group("nccl")
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group("nccl", device_id=torch.device("cuda", local_rank))
     r, world = dist.get_rank(), dist.get_world_size()
-    torch.cuda.set_device(r)
     torch.manual_seed(args.seed)
 
     tokenizer_json = args.tokenizer or os.path.join(args.model, "tokenizer.json")
@@ -465,7 +461,11 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--tokenizer", default=None, help="tokenizer.json (default: model dir)")
     ap.add_argument("--renderer", default=None, help="module:function -> [(text, role)]")
-    ap.add_argument("--bos", default="", help="string prepended to every sequence")
+    ap.add_argument(
+        "--bos",
+        default="",
+        help="text prepended to every sequence (special tokens are never added automatically)",
+    )
     ap.add_argument("--supervise-roles", default=",".join(DEFAULT_SUPERVISE_ROLES))
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--global-batch", type=int, default=16)

@@ -30,7 +30,8 @@ class _Encoding:
 class _CharTokenizer:
     """One token per character; the offsets are the character spans."""
 
-    def encode(self, text):
+    def encode(self, text, add_special_tokens=False):
+        assert not add_special_tokens  # build_samples must not ask for special tokens
         return _Encoding([ord(c) % 251 for c in text], [(i, i + 1) for i in range(len(text))])
 
 
@@ -56,6 +57,35 @@ def test_bos_is_not_supervised():
     (sample,) = build_samples([row], _CharTokenizer(), bos="<s>")
     assert sample["ids"].numel() == 5  # "<s>" + "a" + "b"
     assert sample["mask"].tolist() == [False, False, False, False, True]
+
+
+def test_special_tokens_are_not_inserted_and_non_ascii_masks_align():
+    """A tokenizer that would add <s>/</s> must not do so, and non-ASCII offsets still map."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import BPE
+    from tokenizers.processors import TemplateProcessing
+
+    tok = Tokenizer(BPE({"你": 0, "好": 1, "答": 2, "<s>": 3, "</s>": 4}, []))
+    tok.post_processor = TemplateProcessing(
+        single="<s> $A </s>", special_tokens=[("<s>", 3), ("</s>", 4)]
+    )
+    # Sanity: this tokenizer does add <s>/</s> unless told otherwise.
+    assert tok.encode("你好答").ids == [3, 0, 1, 2, 4]
+
+    row = {
+        "messages": [
+            {"role": "user", "content": "你好"},
+            {"role": "assistant", "content": "答"},
+        ]
+    }
+    (sample,) = build_samples([row], tok)
+    assert sample["ids"].tolist() == [0, 1, 2]
+    assert sample["mask"].tolist() == [False, False, True]
+
+    # An explicit --bos prefix is prepended as text and stays unsupervised.
+    (sample,) = build_samples([row], _CharTokenizer(), bos="<bos>")
+    assert sample["ids"].numel() == 8
+    assert sample["mask"].tolist() == [False] * 7 + [True]
 
 
 def test_bpe_token_spanning_the_prompt_response_boundary_stays_supervised():
