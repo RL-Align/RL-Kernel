@@ -401,10 +401,16 @@ def eval_expected(view: ProtocolView, steps_completed: int) -> set[tuple[str, in
     return {(bench, update) for bench in view.benchmark_ids for update in updates}
 
 
-def evaluable(attempt: Mapping[str, Any]) -> bool:
-    """Attempts that count are evaluated, also when they did not reach their budget."""
+def evaluable(attempt: Mapping[str, Any], primary: str | None = None) -> bool:
+    """Attempts that count are evaluated, also when they did not reach their budget.
 
-    return attempt.get("outcome") in ("done", "failed", "timeout") and bool(attempt.get("steps"))
+    ``primary``, the run its cell reports, always counts: an owner may retain any outcome.
+    """
+
+    counts = attempt.get("outcome") in ("done", "failed", "timeout") or (
+        primary is not None and attempt.get("run_id") == primary
+    )
+    return counts and bool(attempt.get("steps"))
 
 
 def next_item(queue: Queue, view: ProtocolView) -> dict[str, Any] | None:
@@ -462,8 +468,9 @@ def next_item(queue: Queue, view: ProtocolView) -> dict[str, Any] | None:
                     "expect": "strict" if cell.arm == "B1" else "observe",
                 }
         for cell in group:
+            primary = primary_run(state, cell.cell_id)
             for ended in cell_state(state, cell.cell_id)["attempts"]:
-                if not evaluable(ended):
+                if not evaluable(ended, primary):
                     continue
                 ev = state.get("evals", {}).get(ended["run_id"]) or {}
                 if ev.get("done"):

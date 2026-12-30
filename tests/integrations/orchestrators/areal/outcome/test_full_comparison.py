@@ -480,6 +480,21 @@ def test_a_cell_reports_a_rejected_run_only_after_the_owner_retained_it(
     assert fc.next_item(queue, view)["reference"] == str(queue.run_dir(item["run_id"]))
 
 
+def test_a_retained_run_is_evaluated(tmp_path, view):
+    queue = fc.Queue(tmp_path)
+    fc.init(queue, _plan(view))
+    item, _ = _run(queue, view, gate="FAIL")
+    fc.owner_decision(queue, item["cell"], "requeue", "again")
+    second, _ = _run(queue, view, gate="FAIL")
+    fc.owner_decision(queue, item["cell"], "retain", "reported")
+    for _ in range(2):  # the arms of the seed
+        _run(queue, view)
+    # The run the cell reports, not the attempt that was replaced.
+    nxt = fc.next_item(queue, view)
+    assert nxt["kind"] == "eval" and nxt["run_id"] == second["run_id"] != item["run_id"]
+    assert nxt["native_run_id"] == second["run_id"]
+
+
 def test_a_seed_whose_native_failed_twice_waits_for_the_owner(tmp_path, view):
     queue = fc.Queue(tmp_path)
     fc.init(queue, _plan(view))

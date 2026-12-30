@@ -244,7 +244,8 @@ python -m $FC finish-eval --root "$CMP" --run-id full_async-B0-s1  # after eval_
   requeues (optionally with a new limit) or retains it. A B0 that failed twice stops the queue
   too, because the arms of its seed would have no pair. Every attempt is kept and listed.
 - **Primary run**: `comparison.json` names a cell's `done` attempt, or the last attempt of a cell
-  that the owner retained. Until then `primary` is null, and task 21 does not analyse the cell.
+  that the owner retained; that attempt is evaluated whatever its outcome. Until then `primary`
+  is null, and task 21 does not analyse the cell.
 - **Evaluation**: `run_record.json` is written when the training ends. `finish-eval` adds the
   scores to it and compares them with the expected (benchmark, update) pairs, so a finished
   evaluation is one the report can read. Missing and unexpected ones are named.
