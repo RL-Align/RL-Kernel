@@ -303,6 +303,51 @@ def test_unexpected_attention_is_refused(events):
         common.check_attention(events, 8)
 
 
+EFFICIENT = "aten::_scaled_dot_product_efficient_attention"
+CUDNN = "aten::_scaled_dot_product_cudnn_attention"
+CUDNN_KERNELS = (
+    "cudnn_generated_fort_native_sdpa_sm120_flash_fprop_f16_knob_1_64x64x128_4x1x1_cga1x1x1_kernel0_0",
+    "cudnn_generated_fort_native_sdpa_sm80_flash_bprop_wmma_f16_knob_2_64x64x128_1x4x1_cga1x1x1_kernel0_0",
+)
+
+
+def cudnn_trace(*kernels):
+    return [event(CUDNN, BF16)] * 8 + [event(name, device=CUDA) for name in kernels]
+
+
+def test_the_own_kernels_of_cudnn_are_not_foreign():
+    found = common.check_attention(cudnn_trace(*CUDNN_KERNELS), 8, backend="cudnn")
+    assert (found["backend"], found["calls"]) == ("cudnn", 8)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "void pytorch_flash::flash_fwd_kernel<...>",
+        "void flash::flash_fwd_kernel<...>",
+        "fmha_cutlassF_bf16_aligned_64x128_rf_sm80(PyTorchMemEffAttention::AttentionKernel<...>)",
+        "my_cudnn_generated_fort_native_sdpa_flash",
+    ],
+)
+def test_another_attention_kernel_is_refused_under_cudnn(name):
+    with pytest.raises(RuntimeError, match="attention outside"):
+        common.check_attention(cudnn_trace(*CUDNN_KERNELS, name), 8, backend="cudnn")
+
+
+def test_a_flash_call_is_refused_under_cudnn():
+    for events in (trace(), cudnn_trace(*CUDNN_KERNELS) + [event(FLASH, BF16)]):
+        with pytest.raises(RuntimeError, match="expected 8 cudnn calls"):
+            common.check_attention(events, 8, backend="cudnn")
+
+
+@pytest.mark.parametrize("backend, name", [("flash", FLASH), ("efficient", EFFICIENT)])
+def test_the_kernels_of_cudnn_are_refused_under_another_backend(backend, name):
+    for kernel in CUDNN_KERNELS:
+        with pytest.raises(RuntimeError, match="attention outside"):
+            events = trace(name=name) + [event(kernel, device=CUDA)]
+            common.check_attention(events, 8, backend=backend)
+
+
 def test_an_eager_trace_is_not_a_compiled_run():
     for regions in (0, 3):
         with pytest.raises(RuntimeError, match="compiled regions"):
