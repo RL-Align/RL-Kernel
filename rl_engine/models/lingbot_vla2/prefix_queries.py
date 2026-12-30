@@ -41,8 +41,10 @@ def _forbid_gradients(op: str, *tensors: torch.Tensor) -> None:
         raise ValueError(f"{op}: forward only, call it under torch.no_grad() or detach the inputs")
 
 
+@torch.compiler.disable
 def _fp32_mean(table: torch.Tensor) -> torch.Tensor:
     """FP32 [8, D] mean of each 32 rows of a [256, D] table, summed by pairwise halving."""
+    # The compiler would fold a caller's cast to BF16 into .float() and drop its rounding.
     rows = table.reshape(8, 32, table.shape[1]).float()
     while rows.shape[1] > 1:
         rows = rows[:, ::2] + rows[:, 1::2]
@@ -54,6 +56,7 @@ def prefix_queries(weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
 
     ``weights`` holds the checkpoint's four ``*_align_embs`` [256, D] and two
     ``*_shared_task_proj`` weights [D, 2D] and biases [D], BF16, named without ``model.``.
+    ``torch.compile(fullgraph=True)`` cannot trace it.
     Not checked: tables of equal shape under each other's name, NaN or Inf.
     """
     op = "prefix_queries"
@@ -173,7 +176,7 @@ def add_vision_features(
     """Add level ``layer`` to the output of that prefix layer; from layer 3 on, return ``states``.
 
     BF16 ``states`` [B, S >= 214, D] and three ``levels`` [B, 3, 64, D]; bool ``camera_valid``
-    [B, 3].
+    [B, 3]. ``torch.compile(fullgraph=True)`` cannot trace it.
     Not checked: the order of ``levels``, or that ``states`` is the output of ``layer`` (row 22).
     """
     op = "add_vision_features"

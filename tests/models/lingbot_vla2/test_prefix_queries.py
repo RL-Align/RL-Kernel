@@ -126,6 +126,31 @@ def test_queries():
         with pytest.raises(AssertionError):
             check(actual * factor)
 
+    trained = {k: torch.randn(v.shape, generator=rng).cuda() for k, v in weights.items()}
+
+    def cast_inside(trained):
+        return prefix_queries({k: v.to(BF16) for k, v in trained.items()})
+
+    torch.compiler.reset()
+    try:
+        _same_bits(torch.compile(cast_inside)(trained), cast_inside(trained))
+    except torch._dynamo.exc.BackendCompilerFailed as error:
+        pytest.skip(f"torch.compile cannot build here: {error}")
+
+
+def test_compiled_mean():
+    table = torch.randn(256, 64, generator=torch.Generator().manual_seed(18))
+
+    def cast_inside(table):
+        return _fp32_mean(table.to(BF16))
+
+    assert not torch.equal(_fp32_mean(table), cast_inside(table))
+    torch.compiler.reset()
+    try:
+        _same_bits(torch.compile(cast_inside)(table), cast_inside(table))
+    except torch._dynamo.exc.BackendCompilerFailed as error:
+        pytest.skip(f"torch.compile cannot build here: {error}")
+
 
 def _upstream_prefix(image_states, camera_valid, text_ids, text_valid, table, queries):
     """``embed_prefix`` of RLinf/lingbot-vla-v2 c1a56c59, after the vision tower and the means."""
