@@ -10,7 +10,7 @@ import torch
 
 from rl_engine.backends.cuda.gemm.token_linear import token_linear
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
-from rl_engine.ops.norm.rms_norm import _pair_sum, weighted_adarms
+from rl_engine.ops.norm.rms_norm import _pair_sum, adarms
 from rl_engine.validation.common.batch_invariance import bits_equal
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -35,6 +35,12 @@ def run(function, *inputs):
     leaves = [t.detach().requires_grad_() for t in leaves]
     y = function(*leaves)
     return [y.detach(), *torch.autograd.grad(y, leaves, dy)]
+
+
+def weighted_adarms(x, weight, scale, shift, **eps):
+    y, gate = adarms(x, torch.cat([scale, shift], dim=-1), weight=weight, **eps)
+    assert gate.numel() == 0
+    return y
 
 
 def reference(x, weight, scale, shift, eps=1e-6):
@@ -65,6 +71,16 @@ def test_reference(eps):
     x, weight, scale, shift, _ = (t.float() for t in inputs)
     for wrong in ((scale - 1, shift), (shift, scale)):  # without the one, swapped
         assert not within_tier(function(x, weight, *wrong), expected[0], "forward_accuracy")
+
+
+def test_no_weight():
+    """A missing weight is a weight of ones, also in the gradients. The gate keeps its bits."""
+    x, weight, scale, shift, dy = make_inputs()
+    expected = run(weighted_adarms, x, torch.ones_like(weight), scale, shift, dy)
+    actual = run(lambda x, *factors: adarms(x, torch.cat(factors, dim=-1))[0], x, scale, shift, dy)
+    assert all(map(bits_equal, actual, (*expected[:2], *expected[3:])))
+    gate = adarms(x, torch.cat([scale, shift, dy[:, 0]], dim=-1), weight=weight)[1]
+    assert bits_equal(gate, dy[:, :1])
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
