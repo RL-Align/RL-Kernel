@@ -31,8 +31,20 @@ session = WanTraining.bind_sync(
     checkpoint=base_state, model_config=model_config, rollout_config=rollout_config,
 )
 await session.update(sender, version=0, base=base_state)
+# After the last rollout, while the replicas are awake
+session.finish_rollout()
+# Replay and training can now proceed with the replicas asleep.
+# The next update runs with the replicas awake again.
 await session.update(sender, version=1, lora=factors, scales=scales)
 ```
+
+Route the trainer's own `update_weights` through `session.update`. The stock
+worker calls the sender without `rlk_version`. In the synchronous trainer's
+`on_sample_end`, call `finish_rollout()` on every trainer session after
+the last sample and wait for all calls before invoking the parent hook.
+The parent calls `sleep_replicas()`, which can unmap the weights. During
+replay, `prepare_model_inputs` checks the verified version locally. The
+next sync invalidates that evidence. Do not interleave sampling and replay.
 
 Provide materialized, unsharded tensors. Supply both FP32 factors for every
 target and a layer-to-scale mapping. A base change with an active adapter

@@ -6,6 +6,7 @@ from verl_omni.pipelines.model_base import DiffusionModelBase, VllmOmniPipelineB
 from verl_omni.pipelines.wan22_dance_grpo.diffusers_training_adapter import Wan22DanceGRPO
 from verl_omni.pipelines.wan22_dance_grpo.vllm_omni_rollout_adapter import (
     Wan22DanceGRPOPipelineWithLogProb,
+    _unwrap_single_request,
 )
 
 from .sync import WanSync
@@ -45,10 +46,15 @@ class WanRollout(Wan22DanceGRPOPipelineWithLogProb):
         self._wan_verify = verify
         self._wan_failed = False
 
-    def forward(self, *args, **kwargs):
+    def forward(self, req, *args, **kwargs):
+        # The pinned engine sends this sentinel before the worker can bind.
+        # The parent returns an empty output without touching the model.
+        prompt = _unwrap_single_request(req).prompt
+        if isinstance(prompt, dict) and prompt.get("prompt") == "dummy run":
+            return super().forward(req, *args, **kwargs)
         if getattr(self, "_wan_failed", True):
             raise RuntimeError("no verified Wan binding")
         self._wan_failed = True
         self._wan_verify()
         self._wan_failed = False
-        return super().forward(*args, **kwargs)
+        return super().forward(req, *args, **kwargs)

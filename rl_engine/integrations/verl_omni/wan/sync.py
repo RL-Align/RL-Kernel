@@ -133,13 +133,23 @@ class WanSync:
         self._state = Snapshot(None, {k: tensor_sha256(t) for k, t in base.items()}, {})
         self._state.verify(reports, world_size)
         self._ready = True
+        self._verified_rollout: Snapshot | None = None
 
-    def before_replay(self):
+    def finish_rollout(self):
+        """Read live weights once, after sampling and before sleep_replicas."""
         if not self._ready:
             raise RuntimeError("unverified engine weights")
         self._ready = False
         self._state.verify(self._report(verify_weights=True), self._world_size)
+        self._verified_rollout = self._state
         self._ready = True
+
+    def before_replay(self):
+        """The engine may have unmapped the weights. Only consult trainer state."""
+        if not self._ready:
+            raise RuntimeError("unverified engine weights")
+        if self._verified_rollout is None or self._verified_rollout.version != self._state.version:
+            raise RuntimeError("rollout not verified before sleep")
 
     async def update(self, sender, *, version, base=None, lora=None, scales=None):
         """Use ServerAdapter.update_weights with one complete IPC snapshot."""
@@ -173,6 +183,7 @@ class WanSync:
             dict(mapped),
         )
         self._ready = False
+        self._verified_rollout = None
         await sender.update_weights(iter(payload.items()), **options)
         expected.verify(self._report(verify_weights=True), self._world_size)
         self._state = expected

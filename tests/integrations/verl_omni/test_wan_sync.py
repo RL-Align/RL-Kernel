@@ -78,6 +78,7 @@ class Engine:
             )
             if include_specs:
                 row["specs"] = {
+                    "scales": dict(self.scales),
                     "base": {self.name: (2,)},
                     "lora": {k: t.shape for k, t in self.factors.items()},
                 }
@@ -93,6 +94,7 @@ class Engine:
 def test_checkpoint_and_three_versions():
     e = Engine()
     client = WanSync(e.report, 2, e.base)
+    client.finish_rollout()
     client.before_replay()
     e.base["scale_shift_table"].zero_()
     asyncio.run(client.update(e, version=0, base=e.base))
@@ -100,6 +102,7 @@ def test_checkpoint_and_three_versions():
         for t in e.factors.values():
             t.add_(1)
         asyncio.run(client.update(e, version=step, lora=e.factors, scales=e.scales))
+        client.finish_rollout()
         client.before_replay()
     with pytest.raises(ValueError, match="stale"):
         asyncio.run(client.update(e, version=3, base=e.base))
@@ -111,7 +114,7 @@ def test_checkpoint_and_three_versions():
     asyncio.run(client.update(e, version=4, base=e.base, lora=e.factors, scales=e.scales))
     e.live_scales.clear()
     with pytest.raises(ValueError, match="stale"):
-        client.before_replay()
+        client.finish_rollout()
 
 
 @pytest.mark.parametrize("change", ["version", "digests", "scales", "rank", "missing"])
@@ -236,3 +239,74 @@ def test_worker_blocks_inference_after_dropped_failure(fail_load):
     with pytest.raises(RuntimeError, match="no verified"):
         apply_snapshot(pipeline, receiver, load, version=1, scales=None)
     assert calls == ["receive", "load", "receive"]
+
+
+def test_verify_once_before_sleep_and_invalidate_on_sync():
+    engine = Engine()
+    calls = []
+    asleep = False
+
+    def report(**kwargs):
+        assert not asleep, "reading sleeping weights"
+        calls.append(kwargs)
+        return engine.report(**kwargs)
+
+    session = WanSync(report, 2, engine.base)
+    for version in (None, 0, 1):
+        if version is not None:
+            asyncio.run(session.update(engine, version=version, base=engine.base))
+        with pytest.raises(RuntimeError, match="before sleep"):
+            session.before_replay()
+        session.finish_rollout()
+        asleep = True
+        for _ in range(24):
+            session.before_replay()
+        asleep = False
+    assert len(calls) == 6
+    engine.version = 2
+    with pytest.raises(ValueError, match="stale"):
+        session.finish_rollout()
+    with pytest.raises(RuntimeError, match="unverified"):
+        session.before_replay()
+
+
+def test_refuse_mismatched_target_scale():
+    engine = Engine()
+    session = WanSync(engine.report, 2, engine.base)
+    with pytest.raises(ValueError, match="unexpected adapter scales"):
+        asyncio.run(
+            session.update(
+                engine, version=1, lora=engine.factors, scales=dict.fromkeys(engine.scales, 1.0)
+            )
+        )
+    assert engine.version is None
+
+
+def test_replicas_must_agree_on_specs():
+    engine = Engine()
+
+    def report(**kwargs):
+        rows = engine.report(**kwargs)
+        rows[1]["specs"]["base"][engine.name] = (3,)
+        return rows
+
+    with pytest.raises(ValueError, match="inconsistent"):
+        WanSync(report, 2, engine.base)
+
+
+def test_refuse_cast_base():
+    engine = Engine()
+    with pytest.raises(ValueError, match="precision"):
+        WanSync(engine.report, 2, {"scale_shift_table": torch.ones(2)})
+
+
+@pytest.mark.parametrize(
+    "name,ends", [("a", [False]), ("a", [True, True]), ("a.lora_A.weight", [True])]
+)
+def test_bad_stream_never_reaches_worker(name, ends):
+    def receive(on_bucket_received):
+        for last in ends:
+            on_bucket_received([(name, torch.ones(1))], last)
+
+    with pytest.raises(ValueError, match="incomplete|after end"):
+        receive_snapshot(SimpleNamespace(receive_weights=receive), None, version=1, scales=None)

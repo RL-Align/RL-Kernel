@@ -129,7 +129,17 @@ async def main():
     cls = DiffusionModelBase.get_class_by_name("WanPipeline", "dance_grpo", external)
     assert cls.__module__ == external
     assert VllmOmniPipelineBase.get_class("WanPipeline", "dance_grpo").__module__ == external
-    print("both registered")
+    rollout = VllmOmniPipelineBase.get_class("WanPipeline", "dance_grpo")
+    pipeline = object.__new__(rollout)
+    dummy = SimpleNamespace(prompt={"prompt": "dummy run"})
+    assert pipeline.forward(dummy).output is None
+    try:
+        pipeline.forward(SimpleNamespace(prompt={"prompt": "real request"}))
+    except RuntimeError as error:
+        assert "no verified Wan binding" in str(error)
+    else:
+        raise AssertionError("unbound rollout accepted")
+    print("both registered, startup and binding guards verified")
     model = network()
     checkpoint = model.state_dict()
     adapters, scales = attach(model)
@@ -169,6 +179,7 @@ async def main():
                 model_config=SimpleNamespace(lora_rank=32, lora_dtype="fp32"),
                 rollout_config=SimpleNamespace(tensor_model_parallel_size=1),
             )
+            session.finish_rollout()
             session.before_replay()
             with torch.no_grad():
                 model.proj_out.weight.add_(0.125)
@@ -178,6 +189,7 @@ async def main():
                 for factor in adapters.values():
                     factor.add_(0.01)
                 await session.update(Sender(), version=version, lora=adapters, scales=scales)
+                session.finish_rollout()
                 session.before_replay()
                 print("IPC factor readback", version, len(adapters))
         finally:
