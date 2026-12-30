@@ -347,6 +347,8 @@ class ReplayProvider:
                 ledger=ledger,
             )
         hits = self._require_all_hit(binding)
+        for done in rp.trace:  # so a replayed chunk can take its place in the rollout's trace
+            done.adapter_version = self.adapter_version
         grad_calls = binding.grad_calls if binding else 0
         nograd_calls = binding.nograd_calls if binding else 0
         a, b = window
