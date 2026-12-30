@@ -36,7 +36,7 @@ import hashlib
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, get_args
 
 import torch
 from torch import Tensor
@@ -44,7 +44,8 @@ from torch import Tensor
 from rl_engine.models.vidu_s3.config import ViduS3Config
 from rl_engine.reference.vidu_s3.block import block_weight_shapes
 
-Gemm = Literal["tc", "ieee", "torch"]
+# no "torch": cuBLAS is the released MLP path of ``dense_mlp`` and takes no LoRA
+Gemm = Literal["tma", "tc", "ieee"]
 KINDS = ("qkv", "proj", "mlp_fc1", "mlp_fc2", "expert_fc1", "expert_fc2")
 CONTRACT = "y = bf16(x W^T + s * ((x A^T) B^T)); z fp32; fp32 add; one rounding; B=0 at init"
 
@@ -84,16 +85,23 @@ def lora_targets(
     layers: Iterable[int] | None = None,
     kinds: Iterable[str] = KINDS,
 ) -> dict[str, Target]:
-    """Every LoRA target of ``layers`` (default: all), keyed by full checkpoint key."""
+    """Every LoRA target of ``layers`` (default: all), keyed by full checkpoint key.
+
+    Editing backbones have no audio stream, so they have no audio targets.
+    """
     want = set(kinds)
     unknown = want - set(KINDS)
     if unknown:
         raise AdapterError(f"unknown target kinds {sorted(unknown)}")
     out: dict[str, Target] = {}
     for layer in range(cfg.num_layers) if layers is None else layers:
+        if not 0 <= layer < cfg.num_layers:
+            raise AdapterError(f"layer {layer} is outside [0, {cfg.num_layers})")
         for name, (shape, _dtype) in block_weight_shapes(cfg, layer).items():
             kind = _kind_of(name)
             if kind is None or kind not in want:
+                continue
+            if not cfg.is_avatar and name.startswith(("self_attention.a_", "a_mlp.")):
                 continue
             key = f"vidu_blocks.{layer}.{name}"
             if kind.startswith("expert"):
@@ -186,6 +194,8 @@ def validate_adapter(
     spec = adapter.spec
     problems: list[str] = []
     want = lora_targets(cfg, adapter.layers, spec.kinds)
+    if not want:
+        problems.append(f"no target: layers {adapter.layers}, kinds {spec.kinds}")
     for key in sorted(set(want) - set(adapter.tensors)):
         problems.append(f"missing target {key}")
     for key in sorted(set(adapter.tensors) - set(want)):
@@ -212,6 +222,11 @@ def validate_adapter(
 
 
 # ----------------------------------------------------------------------------- arithmetic
+
+
+def _check_gemm(gemm: str) -> None:
+    if gemm not in get_args(Gemm):
+        raise AdapterError(f"gemm must be one of {get_args(Gemm)}, got {gemm!r}")
 
 
 def _dm():
@@ -253,12 +268,14 @@ def lora_linear(
     """Unmerged ``bf16(x W^T + s (x A^T) B^T)``; frozen ``W`` gets no gradient."""
     if w.requires_grad:
         raise AdapterError("the base weight is frozen: set requires_grad_(False)")
+    _check_gemm(gemm)
     x2 = x.contiguous().view(-1, x.shape[-1])
     return _LoRALinearFn.apply(x2, w, a, b, scale, gemm).view(*x.shape[:-1], w.shape[0])
 
 
 def base_linear(x: Tensor, w: Tensor, gemm: Gemm = "tc") -> Tensor:
     """The base ``bf16(x W^T)`` on the same fixed-order GEMM (what ``B = 0`` must reproduce)."""
+    _check_gemm(gemm)
     x2 = x.contiguous().view(-1, x.shape[-1])
     y, _ = _dm()._linear32(x2, w, None, gemm)
     return y.to(x.dtype).view(*x.shape[:-1], w.shape[0])
