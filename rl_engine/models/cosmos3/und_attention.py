@@ -21,6 +21,8 @@ def und_causal_attention(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run plain FA4 on rotated, right-padded UND tensors in BSHD order.
 
+    Training with standalone FA4 requires FLASH_ATTENTION_BWD_PACK_GQA=0
+    before the first call for bitwise gradient parity across padded batches.
     The caller supplies Edge's separately normalized and rotated GEN keys
     (or k itself on Nano). Return them and v unchanged for joint attention.
     """

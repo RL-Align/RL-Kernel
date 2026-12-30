@@ -135,7 +135,7 @@ def _gradient_errors(inputs, grad, actual, refs, seed):
     return torch.stack(errors)
 
 
-def _check(core, samples, seeds):
+def _check(core, samples, seeds=None):
     errors = []
     ns = tuple(row[0].size(1) for row in samples)
 
@@ -160,7 +160,9 @@ def _check(core, samples, seeds):
         return (out, *torch.autograd.grad(out, leaves, dy))
 
     def pad(t):
-        return torch.nn.functional.pad(t, (0, 0, 0, 0, 0, max(ns) + 7 - t.size(1)), value=100)
+        return torch.nn.functional.pad(
+            t, (0, 0, 0, 0, 0, max(ns) + 7 - t.size(1)), value=float("nan")
+        )
 
     padded = [torch.cat([pad(x) for x in group]) for group in zip(*samples, strict=True)]
     dy = torch.randn_like(padded[0])
@@ -178,21 +180,21 @@ def _check(core, samples, seeds):
         grad = dy[i : i + 1, :n].contiguous()
         alone = run(inputs, (n,), grad)
         repeat = run(inputs, (n,), grad)
-        refs = _reference(inputs, grad)
-        errors.append(_gradient_errors(inputs, grad, alone[1:], refs[1:], seeds[i]))
-        for j, (x, y, z, ref) in enumerate(zip(alone, repeat, mixed, refs, strict=True)):
+        for x, y, z in zip(alone, repeat, mixed, strict=True):
+            assert torch.isfinite(z).all()
             _bits(x, y)
             _bits(x, z[i : i + 1, :n])
             assert not z[i, n:].count_nonzero()
-            if j:
-                continue
+        if seeds is not None:
+            refs = _reference(inputs, grad)
+            errors.append(_gradient_errors(inputs, grad, alone[1:], refs[1:], seeds[i]))
             tol = resolve_tolerance(
                 load_contract(),
                 judgment="forward_accuracy",
                 op_class="attention",
                 dtype="bfloat16",
             )
-            torch.testing.assert_close(x.double(), ref, atol=tol.atol, rtol=tol.rtol)
+            torch.testing.assert_close(alone[0].double(), refs[0], atol=tol.atol, rtol=tol.rtol)
         wrong = core.forward_bshd_with_lse(*inputs, causal=False).out
         assert not torch.equal(wrong, alone[0])
     return errors
@@ -209,9 +211,8 @@ def _check_peaks(errors):
     assert (data[:, 2] > 2 * flash).any(-1).any(-1).all()
 
 
-@pytest.mark.cuda_only
-@pytest.mark.parametrize("v_scale", [1.5, 2.0, None], ids=["synthetic", "stress", "native"])
-def test_edge(v_scale):
+@pytest.fixture
+def core():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     for provider in _FA4_API_SOURCES:
@@ -223,7 +224,23 @@ def test_edge(v_scale):
                 raise
     else:
         pytest.skip("FA4 provider required")
-    core = StrictFlashAttention4Core()
+    return StrictFlashAttention4Core()
+
+
+@pytest.mark.cuda_only
+def test_long_padded_batch(core):
+    # Long prefixes exercise a different backward GQA schedule than Edge prompts.
+    torch.manual_seed(17)
+    samples = [
+        [torch.randn(1, n, heads, 128, device="cuda", dtype=torch.bfloat16) for heads in (16, 8, 8)]
+        for n in (1024, 17, 700, 513)
+    ]
+    _check(core, samples)
+
+
+@pytest.mark.cuda_only
+@pytest.mark.parametrize("v_scale", [1.5, 2.0, None], ids=["synthetic", "stress", "native"])
+def test_edge(core, v_scale):
     cases = json.loads(
         (Path(__file__).resolve().parents[3] / "rl_engine/models/cosmos3/edge_t2i.json").read_text()
     )["cases"]
