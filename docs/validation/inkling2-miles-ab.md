@@ -104,26 +104,29 @@ and torch as arm A.
 
 The recipe itself, `inkling2_recipe.py --platform cuda --mode strict --ep 4|2 --steps 10 --arith v3
 --execute` (plus `--dump-details` for the bit count). The recipe does not set
-`RL_KERNEL_INKLING2_DETERMINISTIC`, so this is its default gradient path. These two runs were made
-before the recipe passed `--sglang-router-policy round_robin`; they used Miles' default router:
+`RL_KERNEL_INKLING2_DETERMINISTIC`, so this is its default gradient path. The first column is the
+recipe as it is now, with `--sglang-router-policy round_robin`; the other two were run before that
+argument was added, with Miles' default router:
 
-| Measure | EP4 | EP2 |
-| --- | --- | --- |
-| Selected tokens, 10 steps | 7,526,274 | 7,488,741 |
-| Bit mismatches, trainer vs rollout, each step | 0 | 0 |
-| EP degree in the trainer mesh, 8 processes | 4 | 2 |
-| `ep` in `run.json` | 4 | 2 |
-| Forwards, trainer / SGLang | 5,120 / 334,391 | 5,120 / 330,573 |
-| Forwards with a missing visit or a fallback | 0 | 0 |
-| Step time, median of steps 1 to 9 | 533.7 s | 483.0 s |
-| Rollout / training time, medians of the same steps | 449.0 s / 48.8 s | 396.9 s / 50.6 s |
-| Peak GPU memory, busiest GPU / the other seven | 177.3 GiB / 115.9 GiB | 177.6 GiB / 114.7 GiB |
+| Measure | EP4, `round_robin` | EP4, default router | EP2, default router |
+| --- | --- | --- | --- |
+| Selected tokens, 10 steps | 7,537,919 | 7,526,274 | 7,488,741 |
+| Bit mismatches, trainer vs rollout, each step | 0 | 0 | 0 |
+| EP degree in the trainer mesh, 8 processes | 4 | 4 | 2 |
+| `ep` in `run.json` | 4 | 4 | 2 |
+| Forwards, trainer / SGLang | 5,120 / 327,768 | 5,120 / 334,391 | 5,120 / 330,573 |
+| Forwards with a missing visit or a fallback | 0 | 0 | 0 |
+| Rollout tokens on the busiest engine (even: 12.5%) | 12.8% | 34.4% | 32.9% |
+| Peak GPU memory, busiest GPU | 115.6 GiB | 177.3 GiB | 177.6 GiB |
+| Peak GPU memory, highest of the other seven | 114.9 GiB | 115.9 GiB | 114.7 GiB |
+| Rollout time, steps 1 to 9, median (range) | 379.3 s (378 to 380) | 449.0 s (374 to 552) | 396.9 s (377 to 529) |
 
-With Miles' default router, one of the eight engines processed 34% (EP4) and 33% (EP2) of the
-rollout tokens, and its GPU came within 2 GiB of the card's 179 GiB. The end-to-end runs below used
-`round_robin`, had 12% to 13% on every engine and stayed below 126 GiB; the recipe now passes
-`round_robin` in both arms and records it as `router_policy` in `run.json`. The recipe leaves decode
-CUDA graphs off, so its rollout times do not compare with the runs below.
+The two EP4 runs have the same command except for the router. With the default router the overloaded
+engine's GPU came within 2 GiB of the card's 179 GiB; with `round_robin` the load is even and the
+peak is gone. The recipe now passes `round_robin` in both arms and records it as `router_policy` in
+`run.json`. The two EP4 runs used different nodes, so their times are not a performance comparison.
+The recipe also leaves decode CUDA graphs off, so its rollout times do not compare with the runs
+below.
 
 With `RL_KERNEL_INKLING2_DETERMINISTIC=1`, `round_robin` and decode CUDA graphs, launched without
 the recipe script, 3 steps per arm:
@@ -161,8 +164,8 @@ an inference from the code and the size; no run isolates it. After one update th
 degrees differ by as much as those of two EP8 runs, one with and one without the deterministic
 gradient reduction (mean 0.0160). Keep the EP degree fixed when comparing runs.
 
-Not run: the gradient comparison between EP degrees on the recipe's default gradient path, a
-repeat of the same arm, more than 10 steps, H100.
+Not run: the recipe at EP2 with `round_robin`, the gradient comparison between EP degrees on the
+recipe's default gradient path, a repeat of the same arm, more than 10 steps, H100.
 
 ## Known gaps
 
