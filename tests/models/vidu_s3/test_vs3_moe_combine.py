@@ -86,6 +86,20 @@ def test_fma_f32_is_correctly_rounded():
     assert (a[0].double() * b[0].double() + c[0].double()).float().item() == 1 + 2**-8
 
 
+def test_fma_f32_backward_is_that_of_the_product_sum():
+    """The rounding correction must stay off the autograd path: ``torch.nextafter`` has no
+    backward in PyTorch 2.10. Entry 0 takes the corrected branch, the others do not."""
+    g = torch.Generator().manual_seed(2)
+    a, b, c = (torch.randn(64, generator=g) for _ in range(3))
+    a[0], b[0], c[0] = DR_VALUES[1], DR_WEIGHTS[1], 1 + 2**-8
+    dy = torch.randn(64, generator=g)
+    leaves = [t.clone().requires_grad_() for t in (a, b, c)]
+    out = ops.fma_f32(*leaves)
+    assert out[0].item() == 1 + 2**-8 + 2**-23
+    da, db, dc = torch.autograd.grad(out, leaves, dy)
+    assert torch.equal(da, dy * b) and torch.equal(db, dy * a) and torch.equal(dc, dy)
+
+
 def test_combine_double_rounding_counterexample():
     vals = torch.tensor([[[DR_VALUES[0]] * 8, [DR_VALUES[1]] * 8]], dtype=BF)
     w = torch.tensor([DR_WEIGHTS], dtype=torch.float32)
