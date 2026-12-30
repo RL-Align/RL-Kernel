@@ -27,14 +27,14 @@ is divisible by 64.
 
 Flattening strided inputs to `M` rows may require a copy. For each Triton
 GEMM with output `[M, N]`, the [CUDA grid limits](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html)
-require `ceil(M / BM) ≤ 2³¹ − 1` and `ceil(N / BN) ≤ 65,535`. At `BM=128`,
+require `ceil(M / BM) ≤ 2³¹ − 1` and `ceil(N / BN) ≤ 65,535`. At the default `BM=128`,
 70,000 rows use 547 blocks along x. Both backends reduce bias gradients
 in blocks of 32 columns, so computing `db` requires `N ≤ 2,097,120`.
 
 By default the tile follows the output size M × N, so the row count can change
 it. Pass `fixed_tile=True` to keep the same tile for every row count.
 BF16 products then use one tile for every size: 64×128, K in ascending blocks of
-64, and 4 warps, in the forward product and in both gradient products. On SM90
+64, and 8 warps, in the forward product and in both gradient products. On SM90
 the pipeline stages of the weight gradient still follow the row count; they do not
 change the order of the sum. Only `backend="triton"` has this option;
 `backend="quack"` raises a `ValueError`.
@@ -74,7 +74,7 @@ before autograd adds them, so their sum can differ. We check both against
 the same FP64 reference under the WS1 gradient tolerance. Keep the packing
 fixed across training runs that require bitwise reproducibility.
 
-Avoiding split-K limits scheduling choices. Across [21 BF16 shapes on H100](https://github.com/RL-Align/RL-Kernel/pull/1493),
+Avoiding split-K limits scheduling choices. Across [21 BF16 shapes on H100](https://github.com/RL-Align/RL-Kernel/pull/1493) with the default tile,
 median forward throughput was 80.7% of cuBLAS for Triton and 81.8% for
 Quack. Including backward, the medians were 76.1% and 80.8%, respectively.
 
