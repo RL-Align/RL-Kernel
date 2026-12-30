@@ -342,7 +342,13 @@ class Hy41EngramEmbedding(nn.Module):
         self.weight = nn.Parameter(weight_data, requires_grad=False)
 
     def forward(self, hash_ids: Tensor) -> Tensor:
-        """Gather ``[T, num_heads, head_dim]`` on table device, returning on ``hash_ids.device``."""
+        """Gather ``[T, num_heads, head_dim]`` on table device, returning on ``hash_ids.device``.
+
+        Public OOB contract (matching upstream vLLM ``engram_ops.py``): any hash ID outside
+        ``[0, head_vocab_sizes[h])`` (negative or ``>= head_vocab_sizes[h]``) is treated as
+        invalid/padded and mapped deterministically to an all-zero embedding vector without
+        cross-head reads or out-of-bounds memory access.
+        """
         _require_int_tensor(hash_ids, "hash_ids")
         if hash_ids.ndim != 2 or hash_ids.shape[1] != len(self.head_vocab_sizes):
             raise ValueError(

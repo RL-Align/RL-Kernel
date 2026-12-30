@@ -271,6 +271,24 @@ def test_hy41_engram_18a_host_offload_vs_gpu_lookup_bitwise_parity():
     # ~ple_mask rows MUST pass hidden_streams through bit-for-bit unchanged!
     _assert_bytes(out_offload[~ple_mask], hidden[~ple_mask])
 
+    # Out-of-range hash IDs (< 0 or >= head_vocab_sizes) MUST map to exact zeros on BOTH
+    # GPU-resident and CPU pinned host-offload tables with 0-bit parity (matching vLLM contract).
+    oob_ids = torch.zeros((4, len(_TEST_PRIMES)), device="cuda", dtype=torch.int64)
+    oob_ids[0, 0] = -1
+    oob_ids[0, 1] = _TEST_PRIMES[1]  # exact upper bound (must not cross into head 2)
+    oob_ids[1, -1] = _TEST_PRIMES[-1] + 50_000  # well past table end
+    oob_ids[2, :] = torch.tensor(_TEST_PRIMES, device="cuda", dtype=torch.int64)  # all OOB
+    oob_ids[3, 0] = 5  # valid entry for non-vacuous check
+    emb_oob_gpu = layer_gpu.multi_head_embedding(oob_ids)
+    emb_oob_offload = layer_cpu_offload.multi_head_embedding(oob_ids)
+    _assert_bytes(emb_oob_gpu, emb_oob_offload)
+    zero_vec = torch.zeros(cfg.head_dim, device="cuda", dtype=emb_oob_gpu.dtype)
+    assert torch.equal(emb_oob_gpu[0, 0], zero_vec)
+    assert torch.equal(emb_oob_gpu[0, 1], zero_vec)
+    assert torch.equal(emb_oob_gpu[1, -1], zero_vec)
+    assert torch.equal(emb_oob_gpu[2], torch.zeros_like(emb_oob_gpu[2]))
+    assert float(emb_oob_gpu[3, 0].float().abs().max().item()) > 0.0
+
 
 @_requires_cuda_triton()
 def test_hy41_engram_18b_4stream_inject_fwd_bwd_vs_fp64_and_ple_mask_negative_control():
@@ -478,7 +496,10 @@ def test_hy41_engram_mixed_dtype_fp32_hidden_bf16_keys_under_autocast():
 @_requires_cuda_triton()
 def test_hy41_engram_layer_nonzero_biases_and_lookup_norm_grad_parity():
     """Verify value_proj/key_projs biases & lookup_per_head_norm_weights grad vs upstream FP64."""
-    torch.manual_seed(1820)
+    # Draw all test weights/inputs from a CPU Generator so SM90/SM100/SM120 run on bit-identical
+    # tensors (CUDA Philox draw layout varies by SM count, and sign(dot)*sqrt(|dot|) has an
+    # infinite derivative at dot == 0 where BF16 projection rounding can flip a near-zero sign).
+    cpu_gen = torch.Generator(device="cpu").manual_seed(1820)
     lt = torch.arange(4096, dtype=torch.int32)
     cfg = Hy41EngramConfig(
         layer_id_1based=2,
@@ -488,18 +509,97 @@ def test_hy41_engram_layer_nonzero_biases_and_lookup_norm_grad_parity():
     )
     layer = Hy41EngramLayer(cfg, lt, host_offload=False, device="cuda")
     with torch.no_grad():
-        layer.multi_head_embedding.weight.normal_(0.0, 0.5)
-        layer.lookup_per_head_norm_weights.uniform_(0.7, 1.3)
-        layer.value_proj_bias.normal_(0.0, 0.35)
-        layer.key_proj_biases.normal_(0.0, 0.35)
+        layer.multi_head_embedding.weight.copy_(
+            torch.randn(
+                layer.multi_head_embedding.weight.shape, generator=cpu_gen, dtype=torch.float32
+            ).to(torch.bfloat16)
+            * 0.5
+        )
+        layer.lookup_per_head_norm_weights.copy_(
+            (
+                torch.rand(
+                    layer.lookup_per_head_norm_weights.shape,
+                    generator=cpu_gen,
+                    dtype=torch.float32,
+                )
+                * 0.6
+                + 0.7
+            ).to(torch.bfloat16)
+        )
+        layer.value_proj_weight.copy_(
+            (
+                torch.randn(layer.value_proj_weight.shape, generator=cpu_gen, dtype=torch.float32)
+                / (cfg.engram_width**0.5)
+            ).to(torch.bfloat16)
+        )
+        layer.value_proj_bias.copy_(
+            (
+                torch.randn(layer.value_proj_bias.shape, generator=cpu_gen, dtype=torch.float32)
+                * 0.35
+            ).to(torch.bfloat16)
+        )
+        layer.key_proj_weights.copy_(
+            (
+                torch.randn(layer.key_proj_weights.shape, generator=cpu_gen, dtype=torch.float32)
+                / (cfg.engram_width**0.5)
+            ).to(torch.bfloat16)
+        )
+        layer.key_proj_biases.copy_(
+            (
+                torch.randn(layer.key_proj_biases.shape, generator=cpu_gen, dtype=torch.float32)
+                * 0.35
+            ).to(torch.bfloat16)
+        )
+        layer.unified_per_hc_scales.copy_(
+            (
+                torch.randn(
+                    layer.unified_per_hc_scales.shape, generator=cpu_gen, dtype=torch.float32
+                )
+                * 0.05
+            ).to(torch.bfloat16)
+        )
 
     t_size = 32
-    toks = torch.randint(0, 3999, (t_size,), device="cuda", dtype=torch.int64)
+    toks = torch.randint(0, 3999, (t_size,), generator=cpu_gen, dtype=torch.int64).cuda()
     win = Hy41EngramHashState(1, pad_token_id=4000).build_windows(toks)
-    hidden = torch.randn(t_size, HY41_HC_MULT, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
+    hidden = (
+        torch.randn((t_size, HY41_HC_MULT, cfg.hidden_size), generator=cpu_gen, dtype=torch.float32)
+        .to(torch.bfloat16)
+        .cuda()
+    )
     ple_mask = torch.ones(t_size, device="cuda", dtype=torch.bool)
     ple_mask[[0, 15]] = False
-    g_out = torch.randn_like(hidden) * 0.25
+    # Bound all active (t, c) pairs away from the non-Lipschitz dot == 0 singularity of
+    # sigmoid(sign(dot) * sqrt(|dot|)) (whose derivative 0.5/sqrt(|dot|) -> inf at dot == 0),
+    # while keeping both positive and negative dot signs so both gate branches are exercised.
+    with torch.no_grad():
+        from rl_engine.models.hy41_flash.engram import _det_linear
+
+        init_feats = layer.lookup_features(win)
+        init_keys = torch.stack(
+            [
+                _det_linear(init_feats, layer.key_proj_weights[c], layer.key_proj_biases[c])
+                for c in range(HY41_HC_MULT)
+            ],
+            dim=1,
+        )
+        sign_grid = (
+            (
+                torch.arange(t_size, device="cuda")[:, None]
+                + torch.arange(HY41_HC_MULT, device="cuda")[None, :]
+            )
+            % 2
+        ) == 0
+        sign_pattern = torch.where(sign_grid, 1.0, -1.0)
+        hidden = (hidden.float() + 0.2 * sign_pattern[:, :, None] * init_keys.float()).to(
+            torch.bfloat16
+        )
+    g_out = (
+        torch.randn((t_size, HY41_HC_MULT, cfg.hidden_size), generator=cpu_gen, dtype=torch.float32)
+        .to(torch.bfloat16)
+        .cuda()
+        * 0.25
+    )
 
     # Non-vacuous check: nonzero biases must visibly shift output compared to zero biases.
     with torch.no_grad():
@@ -563,6 +663,34 @@ def test_hy41_engram_layer_nonzero_biases_and_lookup_norm_grad_parity():
     (out_ref * g_out.double()).sum().backward()
 
     torch.testing.assert_close(out.double(), out_ref, atol=5e-2, rtol=3e-2)
+    fwd_rel_l2 = float((out.double() - out_ref).norm().item() / max(out_ref.norm().item(), 1e-12))
+    assert fwd_rel_l2 < 5e-3, f"Engram end-to-end forward rel_l2={fwd_rel_l2:.3e}"
+    # Also verify staged injection parity (exact BF16 keys/value vs FP64) to isolate injection
+    # accuracy from BF16 projection rounding near dot == 0.
+    with torch.no_grad():
+        from rl_engine.models.hy41_flash.engram import _det_linear
+
+        feats_bf16 = layer.lookup_features(win)
+        val_bf16 = _det_linear(feats_bf16, layer.value_proj_weight, layer.value_proj_bias)
+        keys_bf16 = torch.stack(
+            [
+                _det_linear(feats_bf16, layer.key_proj_weights[c], layer.key_proj_biases[c])
+                for c in range(HY41_HC_MULT)
+            ],
+            dim=1,
+        )
+        out_ref_staged = hy41_engram_4stream_inject_reference_fp64(
+            hidden.detach(),
+            keys_bf16.detach(),
+            val_bf16.detach(),
+            layer.norm_key_weight.detach(),
+            layer.norm_query_weight.detach(),
+            layer.unified_pre_gamma.detach(),
+            layer.unified_per_hc_scales.detach(),
+            ple_mask,
+            eps=eps,
+        )
+        torch.testing.assert_close(out.double(), out_ref_staged, atol=2e-2, rtol=1e-2)
     torch.testing.assert_close(
         layer.lookup_per_head_norm_weights.grad.double(), ln_w.grad, atol=1.5e-1, rtol=5e-2
     )
