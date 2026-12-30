@@ -422,14 +422,29 @@ def test_the_wheel_of_the_other_card_can_name_its_cuda_build(cases, errors):  # 
     assert contract.compare_gradients(*results, limits).verdict == "pass"
 
 
-def test_velocity_and_hints_of_each_card_are_compared(cases, errors):  # noqa: F811
+@pytest.mark.parametrize("gpu", [OWN, GATE])
+@pytest.mark.parametrize("kernel", kernels.NATIVE_KERNELS)
+@pytest.mark.parametrize("kind", ["velocity", "hints"])
+def test_velocity_and_hints_of_each_card_are_compared(
+    cases,  # noqa: F811
+    errors,  # noqa: F811
+    kind,
+    kernel,
+    gpu,
+):
     limits = contract.build_limits(cases)
-    bf16, fp32 = references(cases[0], 4)
-    results = [on_card(x, GATE) for x in (replace(bf16, run=own_run(bf16)), bf16, fp32)]
-    assert contract.compare_velocity(*results, limits).verdict == "pass"
+    compare = getattr(contract, f"compare_{kind}")
+    read, place = getattr(cases[0], kind), (4, "positive") if kind == "velocity" else ()
+    bf16, fp32 = (read(f"diffusers_{x}", *place) for x in ("bf16", "fp32"))
+    results = [
+        on_card(replace(bf16, run=own_run(bf16)), gpu),
+        on_card(bf16, gpu, kernel),
+        on_card(fp32, gpu),
+    ]
+    assert compare(*results, limits).verdict == "pass"
     wrong = {name: value * 3 for name, value in bf16.tensors.items()}
     results[0] = replace(results[0], tensors=wrong)
-    assert contract.compare_velocity(*results, limits).verdict == "fail"
+    assert compare(*results, limits).verdict == "fail"
 
 
 FACTORS = {"flash": 0.5, "efficient": 2.0, "cudnn": 3.0}
@@ -595,6 +610,20 @@ def test_one_process_is_not_enough(join_arguments):
 
 
 NOREF = "noref-seed42.kernels.json"
+
+
+@pytest.mark.parametrize("file", [x["file"] for x in tool.B200_SOURCES[1:]])
+def test_each_file_of_the_b200_reaches_the_join(join_arguments, monkeypatch, file):
+    tool.merge(join_arguments)
+    value = json.loads((join_arguments.b200 / file).read_bytes())
+    value["kernels"]["cudnn"]["errors"]["base"]["step-00/negative"]["velocity"][1] = 1e3
+    write_b200(join_arguments, file, value, monkeypatch)
+    out = join_arguments.set / "kernels.json"
+    tool.join(argparse.Namespace(**vars(join_arguments) | {"out": out}))
+    card = json.loads(out.read_bytes())["cards"]["NVIDIA B200"]
+    assert card["base"]["velocity"]["cudnn"][0] == 1e3
+
+
 CUDNN = ["kernels", "cudnn"]
 
 

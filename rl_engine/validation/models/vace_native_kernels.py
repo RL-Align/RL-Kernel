@@ -10,7 +10,7 @@
      "cards": {gpu: {"identity", "sources": [{..., "sha256"}],
                      "base" | "adapter": {tensor: {kernel: [largest error / RMS, input]}}}}}
 
-Each identity has only what all sources of the card state.
+The first source of the B200, with the block errors, withholds the card; the others state it.
 """
 
 from __future__ import annotations

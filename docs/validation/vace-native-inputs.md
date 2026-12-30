@@ -122,7 +122,7 @@ do. On the published set or on another card, `measure --without-blocks` measures
 of all three fixtures. `merge` does not take such a result, and `join` takes only the pinned files of
 the B200.
 
-No command replaces an existing output. For the runs that stored their tensors, `finish` computes the
+Only `join` replaces an existing output. For the runs that stored their tensors, `finish` computes the
 velocity differences between the arms again from those tensors, and stops if they differ. It also
 stops if the recipe's sampler or trainer step does not repeat the recorded log-probabilities exactly.
 
@@ -163,7 +163,7 @@ limits, from different runs:
 - **Relative L2** — from the recorded `diffusers_bf16`, which uses flash.
 - **Largest error over the RMS of the reference** — from native BF16 with flash, memory-efficient and
   cuDNN attention on two cards. `maximum` of each tensor names the card and the kernel of the largest
-  error, and the first of them if several have the same error.
+  error, and the first in alphabetical order if several have the same error.
 
 | Card | Source | Tensors | Processes |
 | --- | --- | --- | --- |
