@@ -159,6 +159,52 @@ def test_moe_sm90_build_defines_det_gemm_tc(monkeypatch) -> None:
     assert SM90_MOE_SOURCE in extension["sources"]
 
 
+def test_cuda_build_preserves_plus_ptx(monkeypatch) -> None:
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "12.0+PTX"}, capability=(8, 0)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_120,code=sm_120" in nvcc
+    assert "-gencode=arch=compute_120,code=compute_120" in nvcc
+
+
+def test_det_gemm_tc_multi_arch_keeps_pre_sm90(monkeypatch) -> None:
+    # "8.6;12.0" with TC on: emit sm_120a for the TC kernel AND keep plain sm_86
+    # (the default kernels); never a plain sm_120 that would collide with 120a.
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_DET_GEMM_TC": "1", "TORCH_CUDA_ARCH_LIST": "8.6;12.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_120a,code=sm_120a" in nvcc
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
+    assert "-gencode=arch=compute_120,code=sm_120" not in nvcc
+
+
+def test_force_sm90_native_restricted_to_hopper(monkeypatch) -> None:
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_FORCE_SM90": "1", "TORCH_CUDA_ARCH_LIST": "9.0;12.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc
+    assert not any("sm_120a" in flag for flag in nvcc)
+
+
+def test_force_sm90_without_hopper_target_raises(monkeypatch) -> None:
+    with pytest.raises(RuntimeError, match="KERNEL_ALIGN_FORCE_SM90 requires a build target"):
+        _load_extension_config(
+            monkeypatch,
+            hip=None,
+            env={"KERNEL_ALIGN_FORCE_SM90": "1", "TORCH_CUDA_ARCH_LIST": "12.0"},
+            capability=(9, 0),
+        )
+
+
 def test_moe_sm90_build_compiles_only_sm90a(monkeypatch) -> None:
     (extension,) = _load_extension_config(
         monkeypatch, hip=None, env={"KERNEL_ALIGN_MOE_SM90": "1"}, capability=(9, 0)
