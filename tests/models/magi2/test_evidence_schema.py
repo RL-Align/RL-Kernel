@@ -558,7 +558,7 @@ def test_base_requires_both_streams_and_engine_record():
 
 
 @pytest.fixture
-def packed_request(monkeypatch):
+def engine_request(monkeypatch):
     """Stop pinned SGLang (9fb295044974) at the capture hook, before the DiT."""
     import os
     from types import SimpleNamespace
@@ -569,8 +569,13 @@ def packed_request(monkeypatch):
         packed = torch.load(path, map_location="cpu", weights_only=True)["magi2_packed_sequence"]
     else:
         prefix = "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2."
-        stage = pytest.importorskip(prefix + "base_denoising")
-        rollout = pytest.importorskip(prefix + "base_rollout")
+        from importlib import import_module
+
+        pytest.importorskip(
+            "sglang", reason="packing integration needs SGLang or MAGI2_SYNTHETIC_PACK"
+        )
+        stage = import_module(prefix + "base_denoising")
+        rollout = import_module(prefix + "base_rollout")
 
         class Captured(Exception):
             pass
@@ -598,12 +603,55 @@ def packed_request(monkeypatch):
                 transformer=None,
             )
         packed = captured.value.args[0]
-    # The response builder removes one batch dimension.
+    return _split_request(sample, packed)
+
+
+def _split_request(sample, packed):
+    # The response builder removes one batch dimension from a single request.
+    ranks = {"coords": 3, "static_rows": 3, "text": 3, "modality": 2, "time_ids": 2}
+    for key, rank in ranks.items():
+        assert packed[key].ndim == rank and packed[key].shape[0] == 1, key
     env = {k: t[0] if isinstance(t, torch.Tensor) else t for k, t in packed.items()}
     return replace(sample, pos_cond_kwargs={"magi2_packed_sequence": env})
 
 
+@pytest.fixture
+def packed_request():
+    # Unit data only. Replay the shapes and tags observed at the pinned hook
+    # with zero payloads so schema coverage never requires an engine install.
+    return _split_request(
+        _generated_request(),
+        {
+            "coords": torch.zeros(1, 48, 10),
+            "static_rows": torch.zeros(1, 17, 64),
+            "text": torch.zeros(1, 11, 5120),
+            "modality": torch.tensor([[0] * 24 + [1] * 7 + [2] * 5 + [0] * 6 + [2] * 6]),
+            "time_ids": torch.tensor([[0] * 24 + [1] * 7 + [2] * 17]),
+            "valid": 42,
+        },
+    )
+
+
+@pytest.mark.parametrize("shape", [(48, 10), (2, 48, 10)])
+def test_bad_capture_batch(packed_request, shape):
+    packed = packed_request.pos_cond_kwargs["magi2_packed_sequence"]
+    with pytest.raises(AssertionError, match="coords"):
+        _split_request(packed_request, {**packed, "coords": torch.zeros(shape)})
+
+
+def test_sglang_packing_integration(engine_request, packed_request):
+    captured = engine_request.pos_cond_kwargs["magi2_packed_sequence"]
+    expected = packed_request.pos_cond_kwargs["magi2_packed_sequence"]
+    for key in ("modality", "time_ids"):
+        assert torch.equal(captured[key], expected[key])
+    _check_trace(engine_request)
+
+
 def test_base_trace(packed_request):
+    _check_trace(packed_request)
+
+
+def _check_trace(packed_request):
     record = packed_request
     trace = record.seal()
     restored = EvidenceTrace.from_dict(json.loads(json.dumps(trace.to_dict())))
@@ -642,6 +690,17 @@ def test_base_record_boundaries(packed_request):
         change(valid=49).seal()
     with pytest.raises(EvidenceError, match="static rows"):
         change(static_rows=packed["static_rows"][:-1]).seal()
+    # Reference images keep video modality with clean (2) time ids.
+    assert (packed["modality"][36:42] == 0).all()
+    assert (packed["time_ids"][36:42] == 2).all()
+    tags = packed["modality"].clone()
+    tags[36] = 2
+    with pytest.raises(EvidenceError, match="packed text"):
+        change(modality=tags).seal()
+    tags[36] = 0
+    tags[42] = 0
+    with pytest.raises(EvidenceError, match="padding"):
+        change(modality=tags).seal()
     times = packed["time_ids"].clone()
     times[36] = 0
     with pytest.raises(EvidenceError, match="time ids"):

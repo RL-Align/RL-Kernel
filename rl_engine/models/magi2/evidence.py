@@ -1164,6 +1164,8 @@ class BaseTrajectory:
             and (m[valid:] == 2).all().item(),
             "Invalid packed targets or padding",
         )
+        # SGLang assigns clean time before it tags reference audio/video
+        # (base_denoising.py at 9fb295044974). Only padding must be text.
         _require(
             torch.equal(m[: v + a], packed["time_ids"][: v + a])
             and (packed["time_ids"][v + a :] == 2).all().item(),
