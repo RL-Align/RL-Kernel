@@ -38,6 +38,38 @@ def test_canonical_linear_bias_and_legacy_call(with_bias, batch):
         torch.testing.assert_close(bias.grad, grad.reshape(8, 5).sum(0))
 
 
+@pytest.mark.parametrize("shape", [(1,), (4,), (1, 5), ()])
+def test_canonical_linear_rejects_a_bias_of_another_shape(shape):
+    """A caller's matmul may read one bias value per output column, so none is broadcast."""
+
+    def gemm(a, b, *, bias=None):
+        raise AssertionError("the product must not start")
+
+    with pytest.raises(ValueError, match="bias must have shape"):
+        canonical_linear_fp32(
+            torch.randn(8, 3),
+            torch.randn(5, 3),
+            None,
+            parameter_id="weight",
+            family="triton",
+            bias=torch.randn(shape),
+            matmul_op=gemm,
+        )
+
+
+def test_gemm_operands_are_checked_before_a_launch():
+    from rl_engine.backends.shared.triton.gemm import det_gemm
+
+    a, b = torch.ones(64, 128), torch.ones(32, 64)
+    for gemm in (det_gemm._triton_gemm_fp32, det_gemm._triton_chunked_gemm_fp32):
+        with pytest.raises(ValueError, match="K mismatch"):
+            gemm(a, b)
+        with pytest.raises(ValueError, match="2-D"):
+            gemm(a[0], b)
+        with pytest.raises(RuntimeError, match="one accelerator device"):
+            gemm(a[:, :32], b)
+
+
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_canonical_linear_custom_matmul_covers_all_vjps(with_bias, monkeypatch):
     from rl_engine.ops.autograd.backward_runtime import (

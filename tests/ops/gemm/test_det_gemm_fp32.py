@@ -249,6 +249,73 @@ def test_only_large_strides_use_wide_offsets():
     assert exceed(2**26, transposed=True)  # the step to the next K tile
 
 
+def test_fp32_tree_with_more_reduction_blocks_than_the_cuda_grid_limit():
+    """4096 x 4096 outputs are 65,536 blocks of 256; CUDA takes at most 65,535 on the Y axis."""
+
+    a, b = _randn((4096, 96), 428), _randn((96, 4096), 429)
+    plan = det_gemm._build_tree_plan(96)
+    assert plan.node_count * 4096 * 4096 <= det_gemm._MAX_TREE_WORKSPACE_ELEMENTS  # no row split
+
+    def gemm(lhs):
+        return det_gemm._triton_tree_gemm(lhs, b, output_dtype=torch.float32)
+
+    _assert_bytes(gemm(a), torch.cat([gemm(part) for part in a.split(1000)]))
+
+
+def test_key_order_with_rows_far_apart():
+    """Row 3580 of a view starts 2,148,000,000 elements into the tensor, past 2**31."""
+
+    rows, stride = 4096, 600_000
+    if torch.cuda.mem_get_info()[0] < 12 * 2**30:
+        pytest.skip("needs 12 GiB of free GPU memory for a tensor with more than 2**31 elements")
+    full = torch.empty((rows, stride), device="cuda", dtype=torch.int32)
+    keys = full[:, :2]
+    keys[:, 0], keys[:, 1] = 0, torch.arange(rows, device="cuda")
+    assert keys.stride() == (stride, 1)
+    assert det_gemm._triton_keys_are_canonical(keys)
+    keys[4000, 1] = 3999  # equal to the row before
+    assert not det_gemm._triton_keys_are_canonical(keys)
+
+
+FP32_GEMMS = pytest.mark.parametrize(
+    "gemm",
+    [det_gemm._triton_gemm_fp32, det_gemm._triton_chunked_gemm_fp32],
+    ids=["full_k", "chunked"],
+)
+
+
+@FP32_GEMMS
+def test_rejects_operands_that_do_not_fit(gemm):
+    a, b = torch.ones((64, 128), device="cuda"), torch.ones((32, 64), device="cuda")
+    with pytest.raises(ValueError, match="K mismatch"):
+        gemm(a, b)
+    with pytest.raises(ValueError, match="2-D"):
+        gemm(a[0], b)
+    with pytest.raises(RuntimeError, match="one accelerator device"):
+        gemm(a[:, :32], b.cpu())
+
+
+@FP32_GEMMS
+@pytest.mark.parametrize("shape", [(3, 0, 5), (0, 4, 5), (3, 4, 0)], ids=["k", "m", "n"])
+def test_empty_operands_match_torch(gemm, shape):
+    m, k, n = shape
+    a, b = torch.ones((m, k), device="cuda"), torch.ones((k, n), device="cuda")
+    _assert_bytes(gemm(a, b), a @ b)
+
+
+def test_bias_must_have_one_value_per_column():
+    a, b = _randn((64, 32), 430), _randn((32, 64), 431)
+    for shape in [(1,), (63,), (1, 64), ()]:
+        with pytest.raises(ValueError, match="bias must have shape"):
+            det_gemm._triton_gemm_fp32(a, b, bias=torch.ones(shape, device="cuda"))
+    with pytest.raises(RuntimeError, match="bias must be on"):
+        det_gemm._triton_gemm_fp32(a, b, bias=torch.ones(64))
+    bias = _randn((64,), 432)
+    _assert_bytes(
+        det_gemm._triton_gemm_fp32(a[:, :0], b[:0], bias=bias), bias.expand(64, 64).contiguous()
+    )
+
+
 def _fp32_tree_reference(a, b):
     # Evaluate the existing plan with independent CPU FP32 scalar arithmetic.
     a, b = a.cpu(), b.cpu()

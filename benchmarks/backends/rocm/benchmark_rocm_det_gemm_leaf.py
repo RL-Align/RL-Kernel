@@ -327,8 +327,8 @@ def _launch_tree(
         strict=True,
     ):
         grid = (
-            len(operations),
             triton.cdiv(case.m_size * case.n_size, reduction_block),
+            len(operations),
         )
         _det_gemm_tree_reduce_kernel[grid](
             workspace,

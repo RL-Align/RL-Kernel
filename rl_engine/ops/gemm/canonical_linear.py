@@ -69,6 +69,11 @@ class _CanonicalLinearFn(torch.autograd.Function):
             raise ValueError("canonical parameter gradients require logical keys")
         if bias is not None and str(parameter_id) == str(bias_parameter_id):
             raise ValueError("weight and bias parameter identities must differ")
+        if bias is not None and bias.shape != weight.shape[:1]:
+            raise ValueError(
+                f"canonical linear bias must have shape {tuple(weight.shape[:1])}, "
+                f"got {tuple(bias.shape)}"
+            )
         ctx.save_for_backward(a, weight)
         ctx.session = session
         ctx.parameter_id = str(parameter_id)

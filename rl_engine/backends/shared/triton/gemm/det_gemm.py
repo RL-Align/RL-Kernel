@@ -533,8 +533,9 @@ if _TRITON_AVAILABLE:
         N: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        operation = tl.program_id(0)
-        block = tl.program_id(1)
+        # Blocks on X: CUDA stops at 65,535 on Y, which M * N / BLOCK can pass.
+        block = tl.program_id(0)
+        operation = tl.program_id(1)
         offsets = (block * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
         elements = tl.cast(M, tl.int64) * N  # int64: M * N may pass 2**31
         mask = offsets < elements
@@ -613,8 +614,9 @@ if _TRITON_AVAILABLE:
         BLOCK: tl.constexpr,
         WRITE_OUTPUT: tl.constexpr,
     ):
-        operation = tl.program_id(0)
-        block = tl.program_id(1)
+        # Blocks on X: CUDA stops at 65,535 on Y, which M * N / BLOCK can pass.
+        block = tl.program_id(0)
+        operation = tl.program_id(1)
         offsets = (block * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
         elements = tl.cast(M, tl.int64) * N  # int64: M * N may pass 2**31
         mask = offsets < elements
@@ -709,7 +711,9 @@ if _TRITON_AVAILABLE:
     ):
         """Write one flag per block for strictly ordered keys without padding."""
 
-        rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        # int64: a view keeps its strides, and rows * stride_row may pass 2**31.
+        rows = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+        stride_col = tl.cast(stride_col, tl.int64)
         first = tl.load(keys_ptr + rows * stride_row, mask=rows < ROWS, other=-1)
         greater = tl.full((BLOCK,), False, tl.int1)
         equal = tl.full((BLOCK,), True, tl.int1)
@@ -865,6 +869,17 @@ def _triton_keys_are_canonical(keys: torch.Tensor) -> bool:
     return bool(torch.all(flags))
 
 
+def _check_gemm_operands(a: torch.Tensor, b: torch.Tensor) -> None:
+    """Reject operands whose shapes or devices the kernels would read out of bounds."""
+
+    if a.dim() != 2 or b.dim() != 2:
+        raise ValueError("Triton deterministic GEMM expects two 2-D tensors")
+    if a.size(1) != b.size(0):
+        raise ValueError(f"Triton deterministic GEMM K mismatch: {a.size(1)} and {b.size(0)}")
+    if a.device != b.device or a.device.type == "cpu":
+        raise RuntimeError("Triton deterministic GEMM inputs must share one accelerator device")
+
+
 def _fp32_operand_pair(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Give the FP32 GEMM kernel one operand dtype: a mixed pair is promoted to FP32 first.
 
@@ -904,9 +919,12 @@ def _triton_chunked_gemm_fp32(
     to keep the partial-result workspace within its element budget.
     """
 
-    a, b = _fp32_operand_pair(a, b)
+    _check_gemm_operands(a, b)
     m_size, k_size = a.shape
     n_size = b.shape[1]
+    if not (m_size and k_size and n_size):  # nothing to launch; an empty sum is 0
+        return torch.zeros((m_size, n_size), device=a.device, dtype=torch.float32)
+    a, b = _fp32_operand_pair(a, b)
     chunks = triton.cdiv(k_size, _FP32_CHUNK_K)
     padded_chunks = triton.next_power_of_2(chunks)
     merge_block_c = 64
@@ -982,12 +1000,21 @@ def _triton_gemm_fp32(
     ``aligned_tiles`` allows the K / N load masks to be dropped where the tiles divide them.
     """
 
+    _check_gemm_operands(a, b)
+    M, K = a.shape
+    _, N = b.shape
+    if bias is not None:
+        if bias.shape != (N,):
+            raise ValueError(f"FP32 GEMM bias must have shape ({N},), got {tuple(bias.shape)}")
+        if bias.device != a.device:
+            raise RuntimeError(f"FP32 GEMM bias must be on {a.device}, got {bias.device}")
+    if not (M and K and N):  # nothing to launch; an empty sum is 0
+        c = torch.zeros((M, N), device=a.device, dtype=torch.float32)
+        return c if bias is None else c + bias.float()
     a, b = _fp32_operand_pair(a, b)
     a, b = a.contiguous(), b.contiguous()
     # The kernel reads the bias with a unit stride.
     bias = bias.contiguous() if bias is not None else None
-    M, K = a.shape
-    _, N = b.shape
     c = torch.empty((M, N), device=a.device, dtype=torch.float32)
     grid = (triton.cdiv(M, _BLOCK_M), triton.cdiv(N, _BLOCK_N))
     _det_gemm_fp32_kernel[grid](
@@ -1045,10 +1072,7 @@ def _triton_tree_gemm(
 ) -> torch.Tensor:
     if not _TRITON_AVAILABLE:
         raise RuntimeError("Triton is unavailable")
-    if a.dim() != 2 or b.dim() != 2:
-        raise ValueError("Triton deterministic GEMM expects two 2-D tensors")
-    if a.size(1) != b.size(0):
-        raise ValueError(f"Triton deterministic GEMM K mismatch: {a.size(1)} and {b.size(0)}")
+    _check_gemm_operands(a, b)
     if output_dtype not in (torch.bfloat16, torch.float32):
         raise TypeError("Triton tree GEMM output must be BF16 or FP32")
     # FP32 nodes: the same tree and operand order on FP32 inputs, without BF16 rounding.
@@ -1244,7 +1268,7 @@ def _triton_tree_gemm(
             second_level = pair_index * 2 + 2
             operations = plan.host.reduction_levels[second_level]
             write_final_output = second_level == len(plan.host.reduction_levels) - 1
-            _det_gemm_tree_reduce_two_levels_rocm_kernel[(len(operations), blocks)](
+            _det_gemm_tree_reduce_two_levels_rocm_kernel[(blocks, len(operations))](
                 workspace,
                 result,
                 *nodes,
@@ -1276,7 +1300,7 @@ def _triton_tree_gemm(
             second_level = pair_index * 2 + 1
             operations = plan.host.reduction_levels[second_level]
             write_final_output = second_level == len(plan.host.reduction_levels) - 1
-            _det_gemm_tree_reduce_two_levels_rocm_kernel[(len(operations), blocks)](
+            _det_gemm_tree_reduce_two_levels_rocm_kernel[(blocks, len(operations))](
                 workspace,
                 result,
                 *nodes,
@@ -1323,7 +1347,7 @@ def _triton_tree_gemm(
                     BLOCK=reduction_block,
                 )
             else:
-                reduction_grid = (len(operations), triton.cdiv(m_size * n_size, reduction_block))
+                reduction_grid = (triton.cdiv(m_size * n_size, reduction_block), len(operations))
                 _det_gemm_tree_reduce_kernel[reduction_grid](
                     workspace,
                     lower,
