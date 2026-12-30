@@ -46,7 +46,8 @@ def _hbars(ax, labels, series, fmt, log=True):
     for i, (name, values) in enumerate(series.items()):
         ys = [j + (i - (n - 1) / 2) * height for j in range(len(labels))]
         vals = [v if v is not None else 0 for v in values]
-        ax.barh(ys, vals, height=height * 0.9, color=COLORS[name], label=name, edgecolor="white")
+        color = COLORS[name.split(",")[0]]  # a series name may carry a note after a comma
+        ax.barh(ys, vals, height=height * 0.9, color=color, label=name, edgecolor="white")
         for y, v in zip(ys, values):
             if v:
                 ax.text(
