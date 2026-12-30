@@ -100,7 +100,8 @@ def embed_prefix(
 
     BF16 ``image_states`` [B, 3, 64, D], ``embed_weight`` [V, D] and ``queries`` [16, D]; bool
     ``camera_valid`` [B, 3]; int64 ``text_ids`` and bool ``text_valid`` [B, L].
-    A missing camera keeps its content. Not checked: inverted masks, NaN or Inf.
+    A missing camera keeps its content. ``torch.compile(fullgraph=True)`` cannot trace it.
+    Not checked: inverted masks, NaN or Inf.
     """
     op = "embed_prefix"
     if (
@@ -176,7 +177,7 @@ def add_vision_features(
     """Add level ``layer`` to the output of that prefix layer; from layer 3 on, return ``states``.
 
     BF16 ``states`` [B, S >= 214, D] and three ``levels`` [B, 3, 64, D]; bool ``camera_valid``
-    [B, 3]. ``torch.compile(fullgraph=True)`` cannot trace it.
+    [B, 3]. ``torch.compile(fullgraph=True)`` cannot trace layers 0 to 2.
     Not checked: the order of ``levels``, or that ``states`` is the output of ``layer`` (row 22).
     """
     op = "add_vision_features"
