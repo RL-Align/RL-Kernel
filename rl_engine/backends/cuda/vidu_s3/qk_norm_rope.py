@@ -611,6 +611,7 @@ def qk_norm_rope(
             raise ValueError("normalize=True needs a [D] weight on the input device")
         if eps != EPS:
             raise ValueError(f"Vidu S3 Q/K RMSNorm pins eps={EPS}")
+        weight = weight.contiguous()  # both kernels index the weight with unit stride
     else:
         weight = None
     embed = None
