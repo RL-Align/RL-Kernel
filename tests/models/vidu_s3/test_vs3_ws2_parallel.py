@@ -340,3 +340,17 @@ def test_collectives_and_block_over_gloo(world):
         while not failures.empty():
             msgs.append(failures.get())
         raise AssertionError("\n".join(msgs) or "worker failed")
+
+
+def test_a_skipped_golden_comparison_is_not_reported_as_a_pass():
+    from benchmarks.distributed.vidu_s3_ws2_matrix import skipped_cell, summarize_cells
+
+    equal = {"cell": "golden", "layer": 0, "reported_only": True, "rows": [{"equal": True}]}
+    oom = skipped_cell("golden", 0, RuntimeError("Tried to allocate 2.00 GiB"))
+    both = summarize_cells([equal, equal])["golden/L0"]
+    assert both["pass"] and (both["equal_ranks"], both["skipped_ranks"]) == (2, 0)
+    for cells, equal_ranks in (([equal, oom], 1), ([oom, oom], 0)):
+        s = summarize_cells(cells)["golden/L0"]
+        assert not s["pass"]
+        assert (s["ranks"], s["equal_ranks"]) == (2, equal_ranks)
+        assert s["skipped_ranks"] == 2 - equal_ranks
