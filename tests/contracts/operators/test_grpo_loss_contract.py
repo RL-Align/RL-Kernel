@@ -11,6 +11,7 @@ The distributed behaviour they describe is exercised in
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -133,15 +134,64 @@ class TestSequenceOwnership:
         with pytest.raises(LossContractError, match="end > start"):
             _sharding(dp=2, sequence_shard_bounds=((0, 0), (0, NUM_SEQUENCES)))
 
-    def test_context_parallelism_is_rejected(self):
-        # CP splits a sequence's tokens across ranks, which this contract does
-        # not model; it must fail loudly rather than silently drop the rest.
-        with pytest.raises(LossContractError, match="cp_world_size=2 is unsupported"):
-            _sharding(cp_world_size=2)
+    def test_partition_degree_exceeding_extent_rejected_before_slicing(self):
+        with pytest.raises(LossContractError, match="requires at least 1 slot"):
+            LossShardingSpec(
+                dp_rank=0,
+                dp_world_size=sys.maxsize,
+                num_sequences=2,
+                padded_seq_len=PADDED_SEQ_LEN,
+                sequence_shard_bounds=((0, 2),),
+                group_boundaries=(0, 2),
+            )
 
-    def test_cp_rank_must_be_zero(self):
-        with pytest.raises(LossContractError, match="cp_rank must be 0"):
-            _sharding(cp_rank=1)
+    def test_context_parallelism_equal_bounds_default(self):
+        for cp in (1, 2, 4):
+            total = 0
+            for cp_rank in range(cp):
+                sharding = _sharding(cp_rank=cp_rank, cp_world_size=cp)
+                assert sharding.local_seq_len == PADDED_SEQ_LEN // cp
+                total += sharding.local_num_token_slots
+            assert total == NUM_SEQUENCES * PADDED_SEQ_LEN
+
+    def test_cp_omitted_bounds_require_divisible_seq_len(self):
+        with pytest.raises(LossContractError, match="divisible by cp_world_size=2"):
+            _sharding(padded_seq_len=7, cp_world_size=2)
+
+    def test_uneven_token_shard_bounds_accepted(self):
+        bounds = ((0, 3), (3, PADDED_SEQ_LEN))
+        r0 = _sharding(cp_rank=0, cp_world_size=2, token_shard_bounds=bounds)
+        r1 = _sharding(cp_rank=1, cp_world_size=2, token_shard_bounds=bounds)
+        assert r0.local_token_start == 0 and r0.local_token_end == 3
+        assert r1.local_token_start == 3 and r1.local_token_end == PADDED_SEQ_LEN
+        assert r0.local_num_token_slots == NUM_SEQUENCES * 3
+        assert r1.local_num_token_slots == NUM_SEQUENCES * (PADDED_SEQ_LEN - 3)
+
+    @pytest.mark.parametrize(("cp_rank", "cp_world"), [(1, 1), (2, 2)])
+    def test_cp_rank_must_be_smaller_than_cp_world_size(self, cp_rank, cp_world):
+        with pytest.raises(LossContractError, match="cp_rank="):
+            _sharding(cp_rank=cp_rank, cp_world_size=cp_world)
+
+    @pytest.mark.parametrize(
+        ("token_bounds", "match"),
+        [
+            (((0, PADDED_SEQ_LEN),), "per CP rank"),
+            (((0, 3), (4, PADDED_SEQ_LEN)), "contiguous"),
+            (((0, 0), (0, PADDED_SEQ_LEN)), "end > start"),
+            (((0, 4), (4, PADDED_SEQ_LEN - 1)), "cover padded_seq_len"),
+            (((0, 3, 99), (3, PADDED_SEQ_LEN)), "exactly 2 endpoints"),
+            (((0,), (0, PADDED_SEQ_LEN)), "exactly 2 endpoints"),
+            (((0, 3), (3, 6), (6, PADDED_SEQ_LEN)), "per CP rank"),
+            (((rank, rank + 1) for rank in range(100)), "more than 2"),
+        ],
+    )
+    def test_invalid_token_shard_bounds_rejected(self, token_bounds, match):
+        with pytest.raises(LossContractError, match=match):
+            _sharding(cp_world_size=2, token_shard_bounds=token_bounds)
+
+    def test_json_list_token_shard_bounds_normalized_to_tuples(self):
+        sharding = _sharding(cp_world_size=2, token_shard_bounds=[[0, 3], [3, PADDED_SEQ_LEN]])
+        assert sharding.token_shard_bounds == ((0, 3), (3, PADDED_SEQ_LEN))
 
 
 class TestGroupBoundaries:
@@ -253,6 +303,23 @@ class TestContractCoherence:
     def test_global_token_slots(self):
         assert _contract().global_token_slots == NUM_SEQUENCES * PADDED_SEQ_LEN
 
+    def test_cp_rank_must_agree_with_logprob_path(self):
+        sharding = _sharding(cp_rank=1, cp_world_size=2)
+        logprob = _logprob_contract(
+            sharding.local_num_token_slots,
+            sharding=ShardingSpec(
+                tp_rank=0,
+                tp_world_size=1,
+                cp_rank=0,
+                cp_world_size=2,
+                vocab_shard_bounds=((0, PADDED_VOCAB),),
+                real_vocab_size=REAL_VOCAB,
+                padded_vocab_size=PADDED_VOCAB,
+            ),
+        )
+        with pytest.raises(LossContractError, match="cp_rank disagrees"):
+            GRPOLossContract(logprob=logprob, sharding=sharding)
+
 
 class TestFingerprint:
     @pytest.mark.parametrize("dp", [2, 4, 8])
@@ -264,6 +331,47 @@ class TestFingerprint:
             _contract(dp_rank=rank, dp=dp).cross_rank_fingerprint() for rank in range(dp)
         }
         assert len(fingerprints) == 1
+
+    @pytest.mark.parametrize("cp", [2, 4])
+    def test_every_cp_rank_agrees(self, cp):
+        fingerprints = set()
+        for cp_rank in range(cp):
+            sharding = _sharding(cp_rank=cp_rank, cp_world_size=cp)
+            logprob = _logprob_contract(
+                sharding.local_num_token_slots,
+                sharding=ShardingSpec(
+                    tp_rank=0,
+                    tp_world_size=1,
+                    cp_rank=cp_rank,
+                    cp_world_size=cp,
+                    vocab_shard_bounds=((0, PADDED_VOCAB),),
+                    real_vocab_size=REAL_VOCAB,
+                    padded_vocab_size=PADDED_VOCAB,
+                ),
+            )
+            fingerprints.add(
+                GRPOLossContract(logprob=logprob, sharding=sharding).cross_rank_fingerprint()
+            )
+        assert len(fingerprints) == 1
+
+    def test_cp_degree_changes_the_fingerprint(self):
+        sharding_cp2 = _sharding(cp_rank=0, cp_world_size=2)
+        contract_cp2 = GRPOLossContract(
+            logprob=_logprob_contract(
+                sharding_cp2.local_num_token_slots,
+                sharding=ShardingSpec(
+                    tp_rank=0,
+                    tp_world_size=1,
+                    cp_rank=0,
+                    cp_world_size=2,
+                    vocab_shard_bounds=((0, PADDED_VOCAB),),
+                    real_vocab_size=REAL_VOCAB,
+                    padded_vocab_size=PADDED_VOCAB,
+                ),
+            ),
+            sharding=sharding_cp2,
+        )
+        assert _contract().cross_rank_fingerprint() != contract_cp2.cross_rank_fingerprint()
 
     def test_dp_degree_changes_the_fingerprint(self):
         # A different partition is a different logical invocation, so a rank
@@ -305,6 +413,26 @@ class TestFingerprint:
         assert payload["reduction"]["cp_is_merge_axis"] is False
         assert payload["reduction"]["dp_is_merge_axis"] is True
         assert payload["logprob"]["reduction"]["cp_is_merge_axis"] is False
+
+        sharding_cp2 = _sharding(cp_rank=1, cp_world_size=2)
+        contract_cp2 = GRPOLossContract(
+            logprob=_logprob_contract(
+                sharding_cp2.local_num_token_slots,
+                sharding=ShardingSpec(
+                    tp_rank=0,
+                    tp_world_size=1,
+                    cp_rank=1,
+                    cp_world_size=2,
+                    vocab_shard_bounds=((0, PADDED_VOCAB),),
+                    real_vocab_size=REAL_VOCAB,
+                    padded_vocab_size=PADDED_VOCAB,
+                ),
+            ),
+            sharding=sharding_cp2,
+        )
+        payload_cp2 = contract_cp2.to_dict()
+        assert payload_cp2["reduction"]["cp_is_merge_axis"] is True
+        assert payload_cp2["sharding"]["token_shard_bounds"] == [[0, 4], [4, 8]]
 
 
 def _capability(**overrides) -> LossBackendCapability:
