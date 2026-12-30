@@ -128,7 +128,10 @@ def embed_prefix(
     if bad_id:
         raise ValueError(f"{op}: text_ids must be in [0, {rows})")
     if bad_vision:
-        raise ValueError(f"{op}: a valid text slot holds a vision token ID")
+        raise ValueError(
+            f"{op}: a valid text slot holds a vision token ID "
+            f"({_VISION_START}, {_VISION_END} or {_IMAGE_PAD})"
+        )
 
     start = embed_weight[_VISION_START].expand(batch, 3, 1, width)
     end = embed_weight[_VISION_END].expand(batch, 3, 1, width)
