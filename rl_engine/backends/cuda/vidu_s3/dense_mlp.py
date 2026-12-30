@@ -109,6 +109,8 @@ def mm(a: Tensor, b: Tensor, gemm: Gemm) -> Tensor:
     k2, n = b.shape
     if k != k2:
         raise ValueError(f"GEMM K mismatch: {k} vs {k2}")
+    if not a.is_cuda or a.device != b.device:
+        raise ValueError(f"GEMM operands must share one GPU, got {a.device} and {b.device}")
     c = torch.empty((m, n), device=a.device, dtype=F32)
     if m == 0 or n == 0:
         return c
@@ -307,6 +309,11 @@ class _DenseMLPFn(torch.autograd.Function):
         return d_x, d_w1, d_w2, d_a1, d_b1, d_a2, d_b2, None, None, None, None
 
 
+def _check_tma(x: Tensor) -> None:
+    if torch.cuda.get_device_capability(x.device) < (9, 0):
+        raise ValueError("gemm='tma' needs SM90 or later; use gemm='tc'")
+
+
 def _check(x: Tensor, w1: Tensor, w2: Tensor, kind: Kind, lora1, lora2, gemm: Gemm) -> None:
     if kind not in ("gelu", "swiglu"):
         raise ValueError(f"kind must be 'gelu' or 'swiglu', got {kind!r}")
@@ -330,13 +337,15 @@ def _check(x: Tensor, w1: Tensor, w2: Tensor, kind: Kind, lora1, lora2, gemm: Ge
         raise ValueError("SwiGLU fc1 must have an even output width (gate, up)")
     if w2.dim() != 2 or w2.shape[1] != inner:
         raise ValueError(f"fc2 must be [N, {inner}], got {tuple(w2.shape)}")
-    if gemm == "tma" and torch.cuda.get_device_capability(x.device) < (9, 0):
-        raise ValueError("gemm='tma' needs SM90 or later; use gemm='tc'")
+    if gemm == "tma":
+        _check_tma(x)
     for lora, (n_out, k_in) in ((lora1, w1.shape), (lora2, w2.shape)):
         if lora is None:
             continue
         if gemm == "torch":
             raise ValueError("gemm='torch' is the released reference path; it takes no LoRA")
+        if lora.a.dim() != 2 or not lora.a.is_floating_point() or not lora.b.is_floating_point():
+            raise ValueError("LoRA A and B must be floating-point matrices")
         r = lora.a.shape[0]
         if gemm == "tma" and (lora.a.dtype != BF or lora.b.dtype != BF):
             raise TypeError("gemm='tma' takes bf16 LoRA factors")
@@ -424,6 +433,7 @@ def strict_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tens
     for name, t in (("x", x), ("weight", weight), ("bias", bias)):
         if t is not None and (not t.is_cuda or t.dtype != BF):
             raise TypeError(f"{name} must be a bf16 CUDA tensor")
+    _check_tma(x)
     if weight.dim() != 2 or weight.shape[1] != x.shape[-1]:
         raise ValueError(f"weight {tuple(weight.shape)} does not match x {tuple(x.shape)}")
     if bias is not None and bias.shape != (weight.shape[0],):

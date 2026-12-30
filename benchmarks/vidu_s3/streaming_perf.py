@@ -12,8 +12,9 @@ KV window is full; the body chunks after that are timed with the digest ledger o
 Arms:
 
 * ``native``: cuBLAS linears, FA4 on its default schedule and, with ``--upstream`` (a local
-  clone of the released code), the released norm, RoPE and BF16 MoE. Without the clone the
-  strict RoPE and MoE stand in, and the report says so. It is not batch-invariant.
+  clone of the released code), the released RoPE and BF16 MoE. The norm is the eager
+  reference, the same tensor ops as the released module. Without the clone the strict
+  RoPE and MoE stand in, and the report says so. It is not batch-invariant.
 * ``native_tuned``: the fastest BF16 set that is not strict: cuBLAS linears, the released
   MoE, and the strict attention and Q/K kernels, which outrun their native counterparts.
   Its gap to ``strict`` is the price of the fixed-order GEMMs, less the history reuse.

@@ -178,12 +178,10 @@ def backward_gates(out: dict, fc1, fc2) -> bool:
             bits_equal(a[:128], b[:128]) for a, b in zip(ga, gb)
         )
         if not mode:
-            empty = torch.ones(E, dtype=torch.bool, device="cuda")
-            empty[ids.unique()] = False
-            res["empty_experts"] = int(empty.sum())
-            res["empty_expert_dw_zero"] = bool(
-                (gw[0][empty] == 0).all() and (gw[1][empty] == 0).all()
-            )
+            # Uniform draws reach every expert, so route around the last eight on purpose.
+            res["empty_experts"] = 8
+            _, g_sparse = run(x, _ids(t, 6, experts=E - 8), dy_tok, mode)
+            res["empty_expert_dw_zero"] = all(bool((q[E - 8 :] == 0).all()) for q in g_sparse)
             # FP32 reference for dX and dW of four experts.
             xs = x.float().requires_grad_(True)
             w1 = fc1.float().requires_grad_(True)

@@ -15,6 +15,10 @@ the Vidu Q/K chain ``rope(rms_norm(x, w)) + r_embed[0]``:
   ``apply_rope_with_cos_sin_cache`` (permuted), identity added in torch;
 * ``vllm.rms_norm`` / ``flashinfer.rmsnorm`` alone against the golden norm.
 
+Mini and Pro use the phase tables and the norm of their presets. The library
+kernels multiply the bf16 weight in fp32, which is the Mini order, so they have
+one path for both variants.
+
 For each it records forward bit equality with the eager golden (which is
 bitwise the released chain, see the row-09 gate), the forward error against an
 fp64 reference, batch invariance (a token prefix and a head subset computed
@@ -30,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import pathlib
 import statistics
@@ -43,6 +48,7 @@ import torch  # noqa: E402
 
 from rl_engine.backends.cuda.vidu_s3 import rope_tables as tables  # noqa: E402
 from rl_engine.backends.cuda.vidu_s3.qk_norm_rope import qk_norm_rope  # noqa: E402
+from rl_engine.models.vidu_s3.config import preset  # noqa: E402
 from rl_engine.reference.vidu_s3 import ops as golden_ops  # noqa: E402
 from rl_engine.reference.vidu_s3 import rope as golden  # noqa: E402
 
@@ -165,7 +171,8 @@ def evaluate(name, fn, x, w, phases, embed, wf32, ref, ref64):
     return {
         "impl": name,
         "variant": "mini" if wf32 else "pro",
-        "bitwise_vs_released": mism == 0,
+        # The golden is the reference itself: nothing to compare.
+        "bitwise_vs_golden": None if fn is golden_chain else mism == 0,
         "mismatched": mism,
         "numel": out.numel(),
         "max_abs_diff": float((out.float() - ref.float()).abs().max()),
@@ -182,8 +189,8 @@ def main() -> int:
     args = ap.parse_args()
     dev = torch.device("cuda")
     gen = torch.Generator().manual_seed(0)
-    phases = tables.video_rotary(((3, 60, 104),), 16, 128, dev, mode="exp")
-    t = phases.cos.shape[0]
+    grid = (3, 60, 104)
+    t = math.prod(grid)
     x = (torch.randn(t, 32, 128, generator=gen) * 3 + 0.5).to(BF).to(dev)
     w = (1 + 0.2 * torch.randn(128, generator=gen)).to(BF).to(dev)
     embed = (0.5 * torch.randn(8, 128, generator=gen)).to(BF).to(dev)
@@ -201,8 +208,11 @@ def main() -> int:
         os.environ.pop("TRITON_PTXAS_BLACKWELL_PATH", None)
     else:
         os.environ["TRITON_PTXAS_BLACKWELL_PATH"] = ptxas
-    ref64 = fp64_chain(x, w, phases, embed)
-    for wf32 in (True, False):
+    for variant in ("mini", "pro"):
+        numerics = preset(f"avatar-{variant}").numerics
+        wf32 = numerics.rmsnorm_weight_in_fp32
+        phases = tables.video_rotary((grid,), 16, 128, dev, mode=numerics.rope_mode)
+        ref64 = fp64_chain(x, w, phases, embed)
         ref = golden_chain(x, w, phases, embed, wf32)
         golden_entry = evaluate("eager_golden", golden_chain, x, w, phases, embed, wf32, ref, ref64)
         rows.append(golden_entry)

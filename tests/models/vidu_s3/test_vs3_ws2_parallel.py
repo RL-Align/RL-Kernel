@@ -354,3 +354,15 @@ def test_a_skipped_golden_comparison_is_not_reported_as_a_pass():
         assert not s["pass"]
         assert (s["ranks"], s["equal_ranks"]) == (2, equal_ranks)
         assert s["skipped_ranks"] == 2 - equal_ranks
+
+
+def test_gather_heads_takes_a_strided_input(monkeypatch):
+    def all_gather(bufs, x, group=None):
+        for r, b in enumerate(bufs):
+            assert b.is_contiguous() and x.is_contiguous()
+            b.copy_(x + r)
+
+    monkeypatch.setattr(par.dist, "all_gather", all_gather)
+    x = torch.arange(24.0).view(2, 3, 4).transpose(0, 1)  # [T=3, H/tp=2, 4], permuted strides
+    out = par.gather_heads(x, _group(2, 0))
+    assert torch.equal(out, torch.cat([x, x + 1], dim=1))

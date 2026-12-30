@@ -620,6 +620,8 @@ def qk_norm_rope(
         embed = r_embed if r_embed.ndim == 2 else r_embed.reshape(1, -1)
         if embed.shape[1] != d or embed.dtype != x.dtype or embed.device != x.device:
             raise ValueError("r_embed must be [R, D] (or [D]) in the activation dtype")
+        if embed.shape[0] == 0:
+            raise ValueError("r_embed needs at least one row")
         if embed.stride(1) != 1:
             raise ValueError("r_embed rows must be contiguous")
         if embed_ids is not None:

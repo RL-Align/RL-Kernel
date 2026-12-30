@@ -60,3 +60,19 @@ def test_flags_only_report_writes_nothing(tmp_path, monkeypatch):
 def test_no_gate_report_at_all_is_an_error(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="no Gate report"):
         _plot(tmp_path, monkeypatch, row18={"row": 18})
+
+
+@pytest.mark.parametrize(
+    ("name", "want"),
+    [
+        ("fwd.tc.T256", ("fwd.tc.T256", "ours")),
+        ("fwd.tma.T256", ("fwd.tma.T256", "ours")),
+        ("fwd.ieee.T256", ("fwd.T256", "ieee")),
+        ("fwd.eager_cublas.T256", ("fwd.T256", "eager")),
+        ("fwd.strict", ("fwd", "ours")),
+        ("video fwd mini native", ("video fwd mini", "eager")),
+        ("video fwd mini strict", ("video fwd mini", "ours")),
+    ],
+)
+def test_timing_names_give_a_label_and_an_implementation(name, want):
+    assert plot_gates._impl(name) == want
