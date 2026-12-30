@@ -8,6 +8,7 @@ Both rely on vLLM applying top-k/top-p with the ascending sort that
 ``rl_engine.ops.sampling.policy.sampling_keep_mask`` reproduces, which
 ``install_sort_contract`` enforces.
 """
+
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -81,9 +82,12 @@ def install_capture():
     from vllm.v1.sample.ops import topk_topp_sampler
 
     if getattr(topk_topp_sampler.apply_top_k_top_p, _MARKER, False):
-        return
+        return lambda: None
+    prev_dispatcher = topk_topp_sampler.apply_top_k_top_p
+    sort_was_installed = bool(getattr(prev_dispatcher, _SORT_MARKER, False))
+    bound_modules = [] if sort_was_installed else _modules_binding(prev_dispatcher)
     # The captured support must be the one sampling_keep_mask reproduces.
-    install_sort_contract()
+    sort_installed = install_sort_contract()
     original = topk_topp_sampler.apply_top_k_top_p
 
     @wraps(original)
@@ -96,6 +100,16 @@ def install_capture():
 
     setattr(wrapped, _MARKER, True)
     topk_topp_sampler.apply_top_k_top_p = wrapped
+
+    def restore() -> None:
+        if getattr(topk_topp_sampler, "apply_top_k_top_p", None) is wrapped:
+            topk_topp_sampler.apply_top_k_top_p = original
+        if sort_installed and not sort_was_installed:
+            for module in bound_modules:
+                if getattr(module, "apply_top_k_top_p", None) is original:
+                    module.apply_top_k_top_p = prev_dispatcher
+
+    return restore
 
 
 def supports_capture(sampler):
