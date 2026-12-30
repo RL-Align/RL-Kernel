@@ -276,3 +276,21 @@ def test_triton_runs_on_the_device_of_its_inputs():
         assert all(t.grad.device == t.device for t in leaves)
         results.append([y.detach().cpu()] + [t.grad.cpu() for t in leaves])
     assert all(_same(a, b) for a, b in zip(*results, strict=True))
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_bindings_reject_a_tensor_on_another_gpu():
+    reason = _family_skip("cuda")
+    if reason:
+        pytest.skip(reason)
+    x, w, g = _inputs(4)
+    y, rstd = _C.rmsnorm_gated_forward(x, w, g, EPS)
+    calls = (
+        (lambda *a: _C.rmsnorm_gated_forward(*a, EPS), (x, w, g)),
+        (_C.rmsnorm_gated_backward, (torch.ones_like(y), x, w, g, rstd)),
+    )
+    for call, args in calls:
+        for i in range(len(args)):
+            moved = [t.to("cuda:1") if i == j else t for j, t in enumerate(args)]
+            with pytest.raises(RuntimeError, match="device"):
+                call(*moved)

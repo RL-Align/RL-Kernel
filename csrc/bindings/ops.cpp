@@ -451,6 +451,8 @@ std::vector<torch::Tensor> rmsnorm_gated_forward(
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(weight, "weight");
   rmsnorm_check_input(gate, "gate");
+  TORCH_CHECK(weight.device() == x.device() && gate.device() == x.device(),
+              "x, weight and gate must be on the same device");
 
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
   TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
@@ -478,6 +480,10 @@ std::vector<torch::Tensor> rmsnorm_gated_backward(
   rmsnorm_check_input(weight, "weight");
   rmsnorm_check_input(gate, "gate");
   rmsnorm_check_input(rstd, "rstd");
+  for (const auto& t : {std::make_pair(dy, "dy"), std::make_pair(weight, "weight"),
+                        std::make_pair(gate, "gate"), std::make_pair(rstd, "rstd")}) {
+    TORCH_CHECK(t.first.device() == x.device(), t.second, " must be on the device of x");
+  }
 
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
   TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
