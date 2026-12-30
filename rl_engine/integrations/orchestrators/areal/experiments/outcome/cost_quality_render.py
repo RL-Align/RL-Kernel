@@ -313,8 +313,9 @@ def _attempt_lines(built: Mapping[str, Any]) -> list[str]:
 
 def _verdict_lines(group: Mapping[str, Any], view: ProtocolView) -> list[str]:
     lines = [
-        "| Mode | Verdict | Non-inferior | Faster | Reaches target | Recommendation |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| Mode | Verdict | Non-inferior | Faster | Reaches target | Strict gate | Matched | "
+        "Recommendation |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
 
     def flag(value: Any) -> str:
@@ -324,23 +325,22 @@ def _verdict_lines(group: Mapping[str, Any], view: ProtocolView) -> list[str]:
         rec = row["recommendation"]
         result = row.get("verdict")
         if result is None:
-            verdict_text, noninf, faster, reach = (
-                ("baseline", "—", "—", "—")
-                if row["arm"] == view.baseline_arm
-                else ("—", "—", "—", "—")
-            )
+            verdict_text = "baseline" if row["arm"] == view.baseline_arm else "—"
+            noninf = faster = reach = consistent = matched = "—"
         else:
             verdict_text = f"**{result['verdict']}**"
-            if result["failed"] and result["verdict"] != "descriptive":
+            if result["verdict"] == "not_worthwhile":
                 verdict_text += " (fails: " + "; ".join(result["failed"]) + ")"
             c = result["conditions"]
             noninf = ", ".join(f"{b} {flag(v)}" for b, v in c["non_inferior"].items())
             faster, reach = flag(c["faster"]), flag(c["reaches_target"])
+            consistent, matched = flag(c["consistent"]), flag(c["matched"])
         text = f"`{rec['id']}`: {rec['text']}"
         if rec["notes"]:
             text += " " + " ".join(rec["notes"])
         lines.append(
-            f"| {row['label']} | {verdict_text} | {noninf} | {faster} | {reach} | {text} |"
+            f"| {row['label']} | {verdict_text} | {noninf} | {faster} | {reach} | "
+            f"{consistent} | {matched} | {text} |"
         )
     return lines
 
@@ -367,7 +367,8 @@ def render_markdown(built: Mapping[str, Any], view: ProtocolView) -> str:
         f"−{rules['worst_seed_factor']:g} × margin, on every scored benchmark), faster "
         f"(geo-mean time ratio ≤ {rules['max_ratio']:g} and faster in ≥ "
         f"{rules['min_faster_seeds']} seeds), and reaches the target in as many seeds as "
-        f"native. Fewer steps alone are not enough.",
+        f"native. Fewer steps alone are not enough. A verdict also needs comparable runs: the "
+        f"strict gate passed, controls and generation settings matched, every evaluation present.",
         "",
     ]
     if built["inferred_layout"]:

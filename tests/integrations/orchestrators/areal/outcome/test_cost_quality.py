@@ -122,6 +122,132 @@ def test_strict_note_follows_the_measured_mismatch(tmp_path, view):
     assert any("showed same-version mismatches" in note for note in notes)
 
 
+def _strict(**changes):
+    """A strict arm that is as good as native and faster, so only the evidence decides."""
+
+    return _arm("B1", mismatch=0.0, **changes)
+
+
+def _verdict(built, arm):
+    row = _row(built, arm)
+    return row["verdict"], row["recommendation"]
+
+
+def test_strict_is_worthwhile_only_with_a_passed_gate_in_every_seed(tmp_path, view):
+    result, _ = _verdict(_build(tmp_path / "pass", view, _native() + _strict()), "B1")
+    assert result["verdict"] == "worthwhile", result
+    assert result["conditions"]["consistent"] is True
+
+    # One failed gate, although the recorded mismatch rate is zero (a fallback, say).
+    arms = _strict()
+    arms[1] = replace(arms[1], gate="FAIL")
+    result, rec = _verdict(_build(tmp_path / "fail", view, _native() + arms), "B1")
+    assert result["verdict"] == "inconclusive" and result["conditions"]["consistent"] is False
+    assert "the consistency gate failed for seeds [2]" in result["reasons"]
+    assert rec["id"] == "no_recommendation" and CQ.STRICT_NOTE not in rec["notes"]
+
+    # A mismatch in the record counts even if somebody ran the gate in observe mode.
+    arms[1] = replace(arms[1], gate="OBSERVED", mismatch=1e-4)
+    result, _ = _verdict(_build(tmp_path / "rate", view, _native() + arms), "B1")
+    assert result["verdict"] == "inconclusive"
+    assert "strict has same-version mismatches in seeds [2]" in result["reasons"]
+
+    # Not measured is not passed.
+    arms[1] = replace(arms[1], gate=None, mismatch=0.0)
+    result, _ = _verdict(_build(tmp_path / "none", view, _native() + arms), "B1")
+    assert result["verdict"] == "inconclusive" and result["conditions"]["consistent"] is None
+    assert "no strict consistency gate result for seeds [2]" in result["reasons"]
+
+
+def _drop_evals(root: Path, run_id: str, bench: str, first: int) -> None:
+    for path in (root / run_id / "eval" / bench).glob("step_*.json"):
+        if int(path.stem.partition("_")[2]) >= first:
+            path.unlink()
+    # The record is captured again, as after an evaluation that stopped early.
+    SC.capture.write_record(root / run_id, SC.capture.capture(root / run_id))
+
+
+@pytest.mark.parametrize("first", [0, 280])  # no AIME at all; the last three evaluations missing
+@pytest.mark.parametrize("arm", ["B2", "B0"])
+def test_two_of_three_seeds_with_aime_are_inconclusive(tmp_path, view, arm, first):
+    arms = _native() + _arm("B2")
+    for run in arms:
+        SC.write_run(tmp_path, run)
+    _drop_evals(tmp_path, f"full_async-{arm}-s3", "aime2024", first)
+    SC.write_comparison(tmp_path, arms)
+    attempts = [CQ.load_attempt(p) for p in CQ.find_records([tmp_path])]
+    built = CQ.build(attempts, view, comparison=CQ.load_comparison(tmp_path / "comparison.json"))
+    result, rec = _verdict(built, "B2")
+    assert result["conditions"]["non_inferior"] == {"math500": True, "aime2024": None}
+    assert result["verdict"] == "inconclusive" and rec["id"] == "no_recommendation"
+    assert "aime2024: no complete evaluation for seeds [3]" in result["reasons"]
+
+
+def test_gaps_in_the_primary_evaluation_decide_nothing(tmp_path, view):
+    arms = _native() + _arm("B2")
+    for run in arms:
+        SC.write_run(tmp_path, run)
+    # Native's evaluation stopped early: its target would look not reached (B2 "faster").
+    _drop_evals(tmp_path, "full_async-B0-s2", "math500", 60)
+    SC.write_comparison(tmp_path, arms)
+    attempts = [CQ.load_attempt(p) for p in CQ.find_records([tmp_path])]
+    built = CQ.build(attempts, view, comparison=CQ.load_comparison(tmp_path / "comparison.json"))
+    result, _ = _verdict(built, "B2")
+    conditions = result["conditions"]
+    assert conditions["faster"] is None and conditions["reaches_target"] is None
+    assert result["verdict"] == "inconclusive"
+
+
+def test_unmatched_runs_support_no_verdict(tmp_path, view):
+    arms = _native() + _arm("B2")
+    matched = SC.matched_block(arms)
+    entry = matched["full_async"]["per_seed"]["2"]["arms"]["B2"]
+    entry.update(matched=False, mismatched_controls=["optimizer"])
+    result, rec = _verdict(_build(tmp_path / "arm", view, arms, matched=matched), "B2")
+    assert result["verdict"] == "inconclusive" and result["conditions"]["matched"] is False
+    assert "controls not matched: seed 2 (optimizer)" in result["reasons"]
+    assert rec["id"] == "no_recommendation"
+
+    matched = SC.matched_block(arms)
+    matched["full_async"]["cross_seed_native"]["3"].update(
+        matched=False, mismatched_controls=["checkpoint"]
+    )
+    result, _ = _verdict(_build(tmp_path / "cross", view, arms, matched=matched), "B2")
+    assert result["verdict"] == "inconclusive"
+    assert any("native seed 3 against seed 1 (checkpoint)" in r for r in result["reasons"])
+
+    # A negative verdict needs comparable runs as well.
+    matched = SC.matched_block(arms)
+    matched["full_async"]["per_seed"]["1"]["arms"]["B2"]["matched"] = False
+    slow = _native() + _arm("B2", tau=60, step_s=80.0)
+    result, _ = _verdict(_build(tmp_path / "slow", view, slow, matched=matched), "B2")
+    assert result["failed"] == ["faster"] and result["verdict"] == "inconclusive"
+
+
+def test_a_matched_check_must_be_recorded_for_the_analysed_runs(tmp_path, view):
+    arms = _native() + _arm("B2")
+    result, _ = _verdict(_build(tmp_path / "none", view, arms, matched=None), "B2")
+    assert result["verdict"] == "inconclusive" and result["conditions"]["matched"] is None
+    assert any(r.startswith("no matched check recorded: seed 1") for r in result["reasons"])
+
+    matched = SC.matched_block(arms)
+    matched["full_async"]["per_seed"]["2"]["arms"]["B2"]["candidate"] += "-a2"  # another attempt
+    result, _ = _verdict(_build(tmp_path / "other", view, arms, matched=matched), "B2")
+    assert result["verdict"] == "inconclusive"
+    assert "no matched check recorded: seed 2" in result["reasons"]
+
+
+@pytest.mark.parametrize("where", ["arm", "native", "seed"])
+def test_generation_settings_must_agree_across_arms_and_seeds(tmp_path, view, where):
+    arms = _native() + _arm("B2")
+    changed = {"arm": [4], "native": [1], "seed": [2, 5]}[where]  # one run, or a whole seed
+    for index in changed:
+        arms[index] = replace(arms[index], temperature=0.8)
+    result, _ = _verdict(_build(tmp_path, view, arms), "B2")  # comparison.json says matched
+    assert result["verdict"] == "inconclusive" and result["conditions"]["matched"] is False
+    assert any("spec.temperature in " + arms[changed[0]].run_id in r for r in result["reasons"])
+
+
 def test_same_cost_is_neutral(tmp_path, view):
     built = _build(tmp_path, view, _native() + _arm("B2", tau=60, step_s=60.5))
     row = _row(built, "B2")
@@ -279,11 +405,16 @@ def test_unfrozen_targets_from_the_group_are_descriptive_only(tmp_path, view):
 def test_pilot_b0_target_is_confirmatory(tmp_path, view):
     pilot = tmp_path / "pilot"
     SC.write_run(pilot, Arm("B0", 1, phase="pilot_a"))
-    built = _build(tmp_path / "full", view, _native() + _arm("B2"), comparison=False, pilot=[pilot])
+    arms = _native() + _arm("B2")
+    built = _build(tmp_path / "full", view, arms, frozen_targets={}, pilot=[pilot])
     group = built["groups"][0]
     assert group["target_source"] == "pilot_a_b0" and group["confirmatory"]
     assert "pilot-a B0 (pilot_a-B0-s1)" in group["target_notes"]["math500"]
     assert _row(built, "B2")["verdict"]["verdict"] == "worthwhile"
+    # Without comparison.json nobody checked the controls: no positive verdict.
+    built = _build(tmp_path / "bare", view, arms, comparison=False, pilot=[pilot])
+    assert built["groups"][0]["confirmatory"]
+    assert _row(built, "B2")["verdict"]["verdict"] == "inconclusive"
 
 
 def test_protocol_frozen_targets_win(tmp_path, view):
@@ -475,6 +606,7 @@ def _task20_comparison(arms, primaries, outcomes):
         "frozen_targets_source": {"source": "pilot_a_b0", "run_id": "pilot_a-B0-s1"},
         "selection": {"arms": ["B2"], "outcome": "confirm_arm"},
         "phases": phases,
+        "matched": SC.matched_block(arms),
     }
 
 

@@ -6,8 +6,8 @@ table, and recommend when to use each mode. Neutral and negative results are
 reported in the same tables as positive ones.
 
 The report reads only run artefacts (`run_record.json` from the task 17
-`capture` step, plus `run_spec.json`, `revisions.json` and `launch/config.yaml`
-for the publication manifest). The decision rules are the task 16 protocol's
+`capture` step, `run_spec.json`, `launch/config.yaml` and `consistency.json` for
+the checks below, plus `revisions.json` for the publication manifest). The decision rules are the task 16 protocol's
 (`configs/integrations/orchestrators/areal/protocol_v0.yaml` and
 `experiments/protocol.py`): targets, final-window score, sustained
 time-to-target, score margins and the success criterion.
@@ -33,6 +33,7 @@ takes the root or run directories; every `run_record.json` below them is read.
     launch/{run.json, stats.jsonl, config.yaml}
     eval/<benchmark>/step_NNNNN.json
     run_record.json          # capture.py
+    consistency.json         # task 18 gate; a strict arm needs PASS
     STOP.txt                 # optional: stopped by hand
 ```
 
@@ -50,17 +51,19 @@ takes the root or run directories; every `run_record.json` below them is read.
   as cancelled.
 - **`comparison.json`** (optional), in either of two schemas:
   - task 20's queue file (`rlkernel.areal.outcome.full_comparison.v1`:
-    phases → seeds → arms → attempts, with the cell's `primary` attempt);
+    phases → seeds → arms → attempts, with the cell's `primary` attempt, and
+    the matched-controls results);
   - this report's flat form (`rlkernel.areal.outcome.comparison.v1`):
     protocol id and version, frozen targets, selected arms and the pilot
     decision that selected them, seeds, step budgets, the evaluation engine,
     and a role per run (`first`, `rerun`, `analysis`, or `excluded` with a
-    reason).
+    reason). Its optional `matched` block has task 20's form.
 
   A run named as the analysis run (task 20's `primary`) is used for its
   (phase, arm, seed) even when it did not complete its budget; the verdict
   then lists that seed as incomplete. Without the file, everything is
-  inferred from the records and the report says so.
+  inferred from the records and the report says so; no verdict can then be
+  `worthwhile`, because nothing shows that the controls matched.
 - **Excluded runs.** A run that deviates from the protocol
   (`deviations_from_protocol`: smoke, calibration) or that `comparison.json`
   marks `excluded` is listed but never enters a statistic.
@@ -164,11 +167,26 @@ over the seeds of `full_async`:
    faster in at least 2 seeds (censoring as above).
 3. **Reaches the target** in at least as many seeds as B0.
 
+The mean in 1 needs a score from every protocol seed. With fewer seeds,
+non-inferiority is undecided, unless a seed below −2 × margin already fails it.
+
+A verdict also needs runs that can be compared (`cost_quality_evidence.py`):
+
+| Check | Source | Failed | Not recorded |
+| --- | --- | --- | --- |
+| Strict arm consistent in every paired seed | `consistency.json` is `PASS` and the run record has no same-version mismatch; for other arms only a recorded `FAIL` counts | no verdict (`inconclusive`) | blocks `worthwhile` |
+| Controls matched | `matched` in `comparison.json`: each arm against its seed's B0, and each B0 against the first seed's, for exactly the runs analysed | no verdict | blocks `worthwhile` |
+| Generation and evaluation settings equal across arms and seeds | `run_spec.json` and `launch/config.yaml` (sampling, samples per prompt, batch); protocol, grader hash and sample count of every evaluation | no verdict | blocks `worthwhile` |
+| Every evaluation up to the run's last update present | `run_record.json` | – | that benchmark is undecided for the seed; on the primary benchmark also conditions 2 and 3 |
+
+A failed check gives no verdict in either direction: a difference between runs
+with other settings says nothing about the arm.
+
 | Verdict | When |
 | --- | --- |
-| `worthwhile` | 1, 2 and 3 hold, on every protocol seed, in a confirmatory group |
-| `not_worthwhile` | any of 1–3 fails; the failed conditions are listed |
-| `inconclusive` | conditions that could be checked hold, but a seed is missing or failed, the target was not frozen, or the primary target is uninformative |
+| `worthwhile` | 1, 2 and 3 hold, on every protocol seed, in a confirmatory group, and every check above holds |
+| `not_worthwhile` | no check above failed, and any of 1–3 fails; the failed conditions are listed |
+| `inconclusive` | a check above failed; or the conditions that could be checked hold, but a check was not recorded, a seed or its evaluation is missing or failed, the target was not frozen, or the primary target is uninformative |
 | `descriptive` | n = 1 or a group other than `full_async` (pilots, sync control): no verdict |
 
 B0+ is evaluated with the same statistics against B0, and each RL-Kernel arm
@@ -194,7 +212,7 @@ Mode-specific notes come from #872:
 - **Strict** keeps zero same-version mismatches by construction, so with a
   `neutral` or `negative_cost` result it is recommended as a reproducibility
   and diagnosis tool rather than for training cost (#872 pilot table, last
-  row).
+  row). The note is left out when the consistency gate failed.
 - **Fewer steps alone are not enough.** When the steps ratio is ≤ 0.90 but the
   time ratio is not ≤ 0.95, the report says so and points to task 22.
 - A realized-staleness confound (lag-0 fraction differs from B0's by more

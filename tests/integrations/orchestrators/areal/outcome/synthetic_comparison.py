@@ -56,6 +56,8 @@ class Arm:
     config_extra: str = ""
     rl_kernel_commit: str = "0" * 40
     eval_std: float = 0.012
+    temperature: float = 1.0
+    gate: str | None = "auto"  # consistency.json verdict; "auto": the gate's own rule
 
     run_suffix: str = "r"  # "a" = task 20's queue naming
 
@@ -140,6 +142,11 @@ def write_run(root: Path, a: Arm) -> Path:
         "train_tp": 4,
         "rollout_tp": 4,
         "max_offpolicyness": 0 if a.mode == "sync" else 1,
+        "temperature": a.temperature,
+        "top_p": 1.0,
+        "max_new_tokens": 8192,
+        "n_samples": 8,
+        "batch_size": 32,
         "protocol_id": "areal-dense-v0",
         "protocol": "areal-dense-v0 0.1.0 (proposal)",
         "attempt": a.attempt,
@@ -160,6 +167,11 @@ def write_run(root: Path, a: Arm) -> Path:
     (run_dir / "launch" / "config.yaml").write_text(
         f"experiment_name: {a.run_id}\nseed: {a.seed}\n{a.config_extra}"
     )
+    gate = a.gate
+    if gate == "auto":
+        gate = ("FAIL" if a.mismatch else "PASS") if a.arm == "B1" else "OBSERVED"
+    if gate is not None:
+        (run_dir / "consistency.json").write_text(json.dumps({"verdict": gate}))
     with (run_dir / "launch" / "stats.jsonl").open("w") as handle:
         for row in _stats_rows(a):
             handle.write(json.dumps(row) + "\n")
@@ -190,6 +202,32 @@ def write_run(root: Path, a: Arm) -> Path:
     return run_dir
 
 
+def matched_block(runs: list[Arm]) -> dict[str, Any]:
+    """Task 20's ``matched`` block: every arm against its seed's B0, every B0 against seed 1's."""
+
+    def result(reference: Arm, candidate: Arm) -> dict[str, Any]:
+        return {
+            "reference": reference.run_id,
+            "candidate": candidate.run_id,
+            "matched": True,
+            "mismatched_controls": [],
+        }
+
+    last = {(a.phase, a.seed, a.arm): a for a in runs if not a.deviations}
+    out: dict[str, Any] = {}
+    for (phase, seed, arm), run in last.items():
+        block = out.setdefault(phase, {"per_seed": {}, "cross_seed_native": {}})
+        native = last.get((phase, seed, "B0"))
+        if native is None:
+            continue
+        entry = block["per_seed"].setdefault(str(seed), {"native": native.run_id, "arms": {}})
+        if arm != "B0":
+            entry["arms"][arm] = result(native, run)
+        elif (first := last.get((phase, 1, "B0"))) is not None and seed != 1:
+            block["cross_seed_native"][str(seed)] = result(first, run)
+    return out
+
+
 def write_comparison(root: Path, runs: list[Arm], **extra: Any) -> Path:
     data = {
         "schema": "rlkernel.areal.outcome.comparison.v1",
@@ -201,6 +239,7 @@ def write_comparison(root: Path, runs: list[Arm], **extra: Any) -> Path:
         "seeds": [1, 2, 3],
         "steps": {"full_async": 300, "full_sync_control": 150},
         "eval_engine": {"vllm": "0.19.1", "hardware": "H100"},
+        "matched": matched_block(runs),
         "runs": [
             {
                 "run_id": a.run_id,

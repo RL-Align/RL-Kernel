@@ -39,6 +39,10 @@ from typing import Any
 
 from rl_engine.integrations.orchestrators.areal.experiments.outcome import cost_quality_stats as S
 from rl_engine.integrations.orchestrators.areal.experiments.outcome import report
+from rl_engine.integrations.orchestrators.areal.experiments.outcome.cost_quality_evidence import (
+    Evidence,
+    assess,
+)
 from rl_engine.integrations.orchestrators.areal.experiments.outcome.protocol_view import (
     ProtocolView,
     load_view,
@@ -247,6 +251,7 @@ def normalize_full_comparison(data: Mapping[str, Any]) -> dict[str, Any]:
         "selected_arms": selection.get("arms"),
         "selected_by": selection.get("outcome") or selection.get("reason"),
         "seeds": sorted(int(seed) for seed in seeds),
+        "matched": data.get("matched"),
         "runs": runs,
     }
 
@@ -670,39 +675,64 @@ def verdict(
     rules: Mapping[str, Any],
     confirmatory: bool,
     target_note: str | None,
+    evidence: Evidence,
 ) -> dict[str, Any]:
-    """The protocol's success criterion for one arm, with every condition and reason."""
+    """The protocol's success criterion for one arm, with every condition and reason.
 
-    reasons: list[str] = []
+    ``evidence`` says whether the runs can be compared. An invalid comparison gives no verdict
+    in either direction; missing evidence or a seed without its scores blocks ``worthwhile``.
+    """
+
+    reasons: list[str] = list(evidence.invalid)
     n_paired = len(cmp["paired_seeds"])
     required = [s for s in rules["seeds"]]
     noninferior: dict[str, bool | None] = {}
     for bench in view.scored_benchmarks:
         block = cmp["quality"][bench]["budget"]
         margin = view.margin(bench)
-        if margin is None or block["mean"] is None:
+        gaps = set(evidence.eval_gaps.get(bench, ()))
+        scores = {
+            row["seed"]: row["diff"]
+            for row in block["per_seed"]
+            if row["diff"] is not None and row["seed"] not in gaps
+        }
+        needed = required if confirmatory else cmp["paired_seeds"]
+        unscored = [s for s in cmp["paired_seeds"] if s not in scores]
+        if unscored and margin is not None:
+            reasons.append(f"{bench}: no complete evaluation for seeds {unscored}")
+        if margin is None or not scores:
             noninferior[bench] = None
             continue
-        worst = block["min"]
-        noninferior[bench] = bool(
-            block["mean"] >= -margin - 1e-12
-            and worst is not None
-            and worst >= -rules["worst_seed_factor"] * margin - 1e-12
-        )
+        if min(scores.values()) < -rules["worst_seed_factor"] * margin - 1e-12:
+            noninferior[bench] = False  # one such seed fails, whatever the others give
+        elif not set(needed) <= set(scores):
+            noninferior[bench] = None  # the mean is over every required seed
+        else:
+            noninferior[bench] = bool(block["mean"] >= -margin - 1e-12)
     cost = cmp["cost"].get(view.primary, {}).get("hours")
+    # A run with evaluation gaps may have reached the target where nobody looked.
+    decidable = cost is not None and not evidence.eval_gaps.get(view.primary)
     faster: bool | None = None
-    if cost is not None and cost["n"] > 0:
+    if not decidable:
+        pass
+    elif cost["n"] > 0:
         faster = bool(
             cost["mean"] is not None
             and cost["mean"] <= rules["max_ratio"]
             and cost["n_faster"] >= min(rules["min_faster_seeds"], n_paired)
         )
-    elif cost is not None and cost["n_excluded"] == n_paired and n_paired:
+    elif cost["n_excluded"] == n_paired and n_paired:
         reasons.append("both arms censored in every seed")  # faster cannot be decided
     reaches: bool | None = None
-    if cost is not None:
+    if decidable:
         reaches = cmp["reached"]["arm"] >= cmp["reached"]["ref"]
-    conditions = {"non_inferior": noninferior, "faster": faster, "reaches_target": reaches}
+    conditions = {
+        "non_inferior": noninferior,
+        "faster": faster,
+        "reaches_target": reaches,
+        "consistent": evidence.consistent,
+        "matched": evidence.matched,
+    }
 
     checked = [v for v in noninferior.values() if v is not None]
     failed = []
@@ -735,6 +765,10 @@ def verdict(
         name = "descriptive"
         if n_paired < 2:
             reasons.insert(0, f"{n_paired} paired seed(s): per-seed values only")
+        return {"verdict": name, "conditions": conditions, "failed": failed, "reasons": reasons}
+    reasons += evidence.missing
+    if evidence.invalid:
+        name = "inconclusive"
     elif failed:
         name = "not_worthwhile"
     elif (
@@ -815,11 +849,12 @@ def recommend(
     if rec == "no_recommendation" and result["reasons"]:
         text = "No recommendation: " + "; ".join(result["reasons"]) + "."
     if arm == "B1":
+        gate_failed = result["conditions"]["consistent"] is False
         if mismatch_rate is None:
             notes.append(STRICT_UNMEASURED_NOTE)
         elif mismatch_rate > 0:
             notes.append(STRICT_MISMATCH_NOTE.format(rate=mismatch_rate))
-        elif rec in ("neutral", "negative_cost", "no_recommendation"):
+        elif rec in ("neutral", "negative_cost", "no_recommendation") and not gate_failed:
             notes.append(STRICT_NOTE)
     return {"id": rec, "text": text, "notes": notes}
 
@@ -931,6 +966,7 @@ def build(
         elif source == "none":
             target_note = "no target: no native run and no frozen targets"
         native = by_arm.get(view.baseline_arm, {})
+        recorded = ((comparison or {}).get("matched") or {}).get(phase)
         arms = _order(by_arm)
         comparisons = []
         arm_rows = []
@@ -951,7 +987,14 @@ def build(
                 )
                 if arm in CANDIDATE_ARMS or arm == CORRECTION_ARM:
                     result = verdict(
-                        view, cmp, rules=rules, confirmatory=confirmatory, target_note=target_note
+                        view,
+                        cmp,
+                        rules=rules,
+                        confirmatory=confirmatory,
+                        target_note=target_note,
+                        evidence=assess(
+                            view, arm, by_arm[arm], native, cmp["paired_seeds"], recorded
+                        ),
                     )
                 comparisons.append(cmp)
             row["vs_native"] = cmp
@@ -1019,7 +1062,8 @@ def build(
         "protocol_source": view.source,
         "clock": view.clock,
         "rules": rules,
-        "comparison": {k: v for k, v in (comparison or {}).items() if k != "runs"} or None,
+        "comparison": {k: v for k, v in (comparison or {}).items() if k not in ("runs", "matched")}
+        or None,
         "inferred_layout": comparison is None,
         "headline": None if headline is None else [headline["phase"], headline["mode"]],
         "groups": out_groups,
