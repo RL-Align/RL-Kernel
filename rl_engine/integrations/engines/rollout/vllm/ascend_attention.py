@@ -206,6 +206,7 @@ class AscendRolloutAttention:
         if not capture and (attn_metadata is None or attn_metadata.num_actual_tokens == 0):
             self.provenance = {"profile_only": True}
             return output.zero_()
+        cache_info = {}
         result = paged_dense_attention(
             self.kernel,
             query,
@@ -216,6 +217,7 @@ class AscendRolloutAttention:
             scale=float(impl.scale),
             use_bnsd=impl.use_bnsd_kv_cache,
             graph_decode=capture,
+            provenance=None if capture else cache_info,
         )
         if capture:
             # Capturing a graph is not evidence of a real replay.
@@ -227,7 +229,7 @@ class AscendRolloutAttention:
             "fallback": False,
             "triton_used": False,
             "tp_world_size": 1,
-            "dense_kv_materialized": True,
+            **cache_info,
             "num_actual_tokens": int(attn_metadata.num_actual_tokens),
             "projection": _strict_attention_projection_provenance("npu"),
         }

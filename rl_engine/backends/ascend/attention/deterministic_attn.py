@@ -83,6 +83,24 @@ class _DeterministicAttentionAscendFn(Function):
         return dq, dk, dv, None, None, None, None
 
 
+@torch.library.custom_op("rl_kernel::ascend_paged_decode", mutates_args=())
+def _paged_decode(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    schedule: torch.Tensor,
+    scale: float,
+    bnsd: bool,
+) -> torch.Tensor:
+    """Keep the inference-only pybind launch opaque to Dynamo."""
+    return _C_npu.deterministic_paged_decode_ascend(q, k, v, schedule, scale, bnsd)
+
+
+@_paged_decode.register_fake
+def _paged_decode_fake(q, k, v, schedule, scale, bnsd):
+    return torch.empty_like(q, memory_format=torch.contiguous_format)
+
+
 class DeterministicAttentionAscendOp:
     """Batch-invariant standard softmax attention on Ascend NPU.
 
@@ -101,6 +119,12 @@ class DeterministicAttentionAscendOp:
             )
         logger.info(
             "Successfully linked to precompiled _C_npu.deterministic_attention_ascend kernel."
+        )
+
+    @staticmethod
+    def forward_paged_decode(q, k, v, schedule, scale, bnsd):
+        return torch.ops.rl_kernel.ascend_paged_decode(
+            q.contiguous(), k, v, schedule, float(scale), bnsd
         )
 
     def __call__(
