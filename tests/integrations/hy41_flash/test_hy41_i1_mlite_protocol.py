@@ -244,6 +244,69 @@ def test_hy41_config_parsing_f4_f12_release_and_negative_controls_cpu():
     with pytest.raises(Hy41ModelProtocolError, match="Mixed provider mode"):
         Hy41ProviderSlots(mode="eager", attention_fn=lambda *a: None)
 
+    # Strict mode must reject empty, partially populated, and non-callable hook tables.
+    with pytest.raises(Hy41ModelProtocolError, match="missing"):
+        Hy41ProviderSlots(mode="strict")
+    with pytest.raises(Hy41ModelProtocolError, match="missing"):
+        Hy41ProviderSlots(mode="strict", attention_fn=lambda *a, **kw: None)
+    with pytest.raises(Hy41ModelProtocolError, match="lora_fn"):
+        Hy41ProviderSlots(
+            mode="strict",
+            attention_fn=lambda *a, **kw: None,
+            router_fn=lambda *a, **kw: None,
+            ihc_fn=lambda *a, **kw: None,
+            engram_fn=lambda *a, **kw: None,
+        )
+    with pytest.raises(Hy41ModelProtocolError, match="non-callable"):
+        Hy41ProviderSlots(
+            mode="strict",
+            attention_fn="not_callable",  # type: ignore[arg-type]
+            router_fn=lambda *a, **kw: None,
+            ihc_fn=lambda *a, **kw: None,
+            engram_fn=lambda *a, **kw: None,
+            lora_fn=lambda *a, **kw: None,
+        )
+
+    # Fully populated strict slots are accepted and dispatch all 5 hooks with zero native fallback.
+    called: dict[str, int] = {"attn": 0, "router": 0, "ihc": 0, "engram": 0, "lora": 0}
+
+    def _strict_attn(q, k, v, sink, spec, sample_mask):
+        del k, sink, spec, sample_mask
+        called["attn"] += 1
+        return torch.zeros_like(v)
+
+    def _strict_router(flat, gate_mod):
+        called["router"] += 1
+        return gate_mod(flat)
+
+    def _strict_ihc(hc_mod, streams):
+        called["ihc"] += 1
+        return hc_mod(streams)
+
+    def _strict_engram(eng_mod, streams, input_ids, **kwargs):
+        called["engram"] += 1
+        return eng_mod(streams, input_ids, **kwargs)
+
+    def _strict_lora(x, base_out, lora_a, lora_b, scale):
+        del x, lora_a, lora_b, scale
+        called["lora"] += 1
+        return base_out
+
+    full_slots = Hy41ProviderSlots(
+        mode="strict",
+        attention_fn=_strict_attn,
+        router_fn=_strict_router,
+        ihc_fn=_strict_ihc,
+        engram_fn=_strict_engram,
+        lora_fn=_strict_lora,
+    )
+    strict_model = Hy41FlashModel(cfg_vl, providers=full_slots).float().eval()
+    strict_model.attach_unmerged_lora(("model.layers.0.self_attn.q_a_proj",), rank=2, alpha=4.0)
+    with torch.no_grad():
+        strict_out = strict_model(torch.tensor([[1, 2, 3, 4]], dtype=torch.int64))
+    assert strict_out["logits"].shape == (1, 4, cfg_vl.vocab_size)
+    assert all(count > 0 for count in called.values()), f"Unused strict hook(s): {called}"
+
 
 def test_hy41_checkpoint_map_slice_transpose_and_negative_controls_cpu():
     """Verify reversible checkpoint round-trip, unpacked experts, TF #50903 remap & guards."""
@@ -805,11 +868,23 @@ def test_hy41_fp32_tf32_guard_and_sparse_packed_gt2048_with_mrope_gpu():
     )
     model.freeze_base_and_engram()
 
-    # 1. Global allow_tf32=True MUST match allow_tf32=False bitwise on fwd + bwd and restore flag!
+    # 1. Global allow_tf32=True MUST match allow_tf32=False bitwise on fwd + bwd, NEVER
+    #    mutate process-global CUDA/cuDNN TF32 flags transiently, and stay invariant under
+    #    concurrent flag toggling from another thread!
+    import threading
+
     toks_small = torch.randint(1, 500, (1, 24), device=dev, dtype=torch.int64)
     labels_small = toks_small.clone()
     prev_matmul = torch.backends.cuda.matmul.allow_tf32
     prev_cudnn = torch.backends.cudnn.allow_tf32
+    observed_mid_flags: list[tuple[bool, bool]] = []
+
+    def _observe_global_flags(_mod, _inp, _out):
+        observed_mid_flags.append(
+            (bool(torch.backends.cuda.matmul.allow_tf32), bool(torch.backends.cudnn.allow_tf32))
+        )
+
+    hook_handle = model.model.hc_head.register_forward_hook(_observe_global_flags)
     try:
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
@@ -820,12 +895,14 @@ def test_hy41_fp32_tf32_guard_and_sparse_packed_gt2048_with_mrope_gpu():
             n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None
         }
 
+        observed_mid_flags.clear()
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         model.zero_grad(set_to_none=True)
         out_on = model(toks_small, labels=labels_small)
         out_on["loss"].backward()
-        # Global TF32 flags must be preserved on exit!
+        # Global TF32 flags must NEVER be mutated (not even transiently inside forward).
+        assert observed_mid_flags == [(True, True)]
         assert torch.backends.cuda.matmul.allow_tf32 is True
         assert torch.backends.cudnn.allow_tf32 is True
         grads_on = {
@@ -836,7 +913,37 @@ def test_hy41_fp32_tf32_guard_and_sparse_packed_gt2048_with_mrope_gpu():
         assert torch.equal(out_off["loss"], out_on["loss"])
         for name, g_off in grads_off.items():
             assert torch.equal(g_off, grads_on[name]), f"TF32 leaked into grad for {name}"
+
+        # Concurrent thread toggling process-global TF32 flags must NOT perturb outputs/grads.
+        stop_toggle = threading.Event()
+
+        def _toggle_tf32() -> None:
+            flag = True
+            while not stop_toggle.is_set():
+                torch.backends.cuda.matmul.allow_tf32 = flag
+                torch.backends.cudnn.allow_tf32 = flag
+                flag = not flag
+
+        toggler = threading.Thread(target=_toggle_tf32, daemon=True)
+        toggler.start()
+        try:
+            model.zero_grad(set_to_none=True)
+            out_conc = model(toks_small, labels=labels_small)
+            out_conc["loss"].backward()
+            grads_conc = {
+                n: p.grad.detach().clone()
+                for n, p in model.named_parameters()
+                if p.grad is not None
+            }
+        finally:
+            stop_toggle.set()
+            toggler.join(timeout=5.0)
+        assert torch.equal(out_off["logits"], out_conc["logits"])
+        assert torch.equal(out_off["loss"], out_conc["loss"])
+        for name, g_off in grads_off.items():
+            assert torch.equal(g_off, grads_conc[name]), f"Concurrent TF32 toggle perturbed {name}"
     finally:
+        hook_handle.remove()
         torch.backends.cuda.matmul.allow_tf32 = prev_matmul
         torch.backends.cudnn.allow_tf32 = prev_cudnn
 

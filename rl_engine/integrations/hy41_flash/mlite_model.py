@@ -40,6 +40,16 @@ import torch.nn.functional as F
 import torch.utils.checkpoint as torch_checkpoint
 from torch import Tensor
 
+try:
+    import triton
+    import triton.language as tl
+
+    _TRITON_AVAILABLE = True
+except ImportError:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _TRITON_AVAILABLE = False
+
 from rl_engine.integrations.hy41_flash.mlite_config import (
     Hy41FlashConfig,
     Hy41LayerSpec,
@@ -49,6 +59,17 @@ from rl_engine.integrations.hy41_flash.mlite_config import (
 CONTRACT = "hy41-i1-mlite-model-v1"
 HY41_ENGRAM_RMSNORM_EPS: float = float(torch.finfo(torch.float32).eps)
 _EXPERT_PROJ_NAMES = ("gate_proj", "down_proj", "up_proj")
+_STRICT_PROVIDER_HOOKS: tuple[str, ...] = (
+    "attention_fn",
+    "router_fn",
+    "ihc_fn",
+    "engram_fn",
+    "lora_fn",
+)
+_IEEE_GEMM_BLOCK_M = 64
+_IEEE_GEMM_BLOCK_N = 64
+_IEEE_GEMM_BLOCK_K = 32
+_CUDA_MAX_GRID_Z = 65535
 
 # Frozen targets refused for LoRA adaptation (matches #1470 lora_targets.py).
 _FROZEN_LORA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -63,7 +84,13 @@ _FROZEN_LORA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 @dataclass(frozen=True)
 class Hy41ProviderSlots:
-    """Provider hook table reserved for Row 21 Strict operator substitution."""
+    """Provider hook table reserved for Row 21 Strict operator substitution.
+
+    - ``mode="eager"`` forbids passing any custom hooks (no mixed eager/strict runs).
+    - ``mode="strict"`` requires all five hooks (``attention_fn``, ``router_fn``,
+      ``ihc_fn``, ``engram_fn``, ``lora_fn``) to be bound to callables so no
+      operator can silently fall back to the native eager path.
+    """
 
     mode: str = "eager"
     attention_fn: Callable[..., Tensor] | None = None
@@ -77,13 +104,26 @@ class Hy41ProviderSlots:
             raise Hy41ModelProtocolError(
                 f"Unsupported provider mode={self.mode!r}; expected 'eager' or 'strict'"
             )
-        has_any_hook = any(
-            fn is not None
-            for fn in (self.attention_fn, self.router_fn, self.ihc_fn, self.engram_fn, self.lora_fn)
-        )
-        if self.mode == "eager" and has_any_hook:
+        bound = {name: getattr(self, name) for name in _STRICT_PROVIDER_HOOKS}
+        if self.mode == "eager":
+            supplied = [name for name, fn in bound.items() if fn is not None]
+            if supplied:
+                raise Hy41ModelProtocolError(
+                    "Mixed provider mode forbidden: custom Strict hooks passed with "
+                    f"mode='eager': {supplied}"
+                )
+            return
+
+        missing = [name for name, fn in bound.items() if fn is None]
+        if missing:
             raise Hy41ModelProtocolError(
-                "Mixed provider mode forbidden: custom Strict hooks passed with mode='eager'"
+                "Strict provider mode requires all required hooks to be bound; "
+                f"missing: {missing}"
+            )
+        non_callable = [name for name, fn in bound.items() if not callable(fn)]
+        if non_callable:
+            raise Hy41ModelProtocolError(
+                f"Strict provider hooks must be callable; non-callable: {non_callable}"
             )
 
 
@@ -103,26 +143,155 @@ class Hy41RMSNorm(nn.Module):
         return (x_f * rstd).to(x.dtype) * self.weight
 
 
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _ieee_fp32_bmm_kernel(
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        M,
+        N,
+        K,
+        stride_ab,
+        stride_am,
+        stride_ak,
+        stride_bb,
+        stride_bk,
+        stride_bn,
+        stride_cb,
+        stride_cm,
+        stride_cn,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Fixed-K-order IEEE-754 FP32 batched matmul isolated from global TF32 flags."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_n = tl.program_id(1).to(tl.int64)
+        pid_b = tl.program_id(2).to(tl.int64)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+        a_base = a_ptr + pid_b * stride_ab
+        b_base = b_ptr + pid_b * stride_bb
+        c_base = c_ptr + pid_b * stride_cb
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k_start in range(0, K, BLOCK_K):
+            k_offs = k_start + offs_k
+            a_ptrs = a_base + offs_m[:, None] * stride_am + k_offs[None, :] * stride_ak
+            b_ptrs = b_base + k_offs[:, None] * stride_bk + offs_n[None, :] * stride_bn
+            a_tile = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (k_offs[None, :] < K), other=0.0)
+            b_tile = tl.load(b_ptrs, mask=(k_offs[:, None] < K) & (offs_n[None, :] < N), other=0.0)
+            acc = tl.dot(a_tile, b_tile, acc, input_precision="ieee")
+        c_ptrs = c_base + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+        tl.store(c_ptrs, acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+
+
+def _ieee_fp32_bmm(a_3d: Tensor, b_3d: Tensor) -> Tensor:
+    """Compute ``[B, M, K] @ [B, K, N]`` in IEEE FP32 without touching global TF32 flags."""
+    bsz, m_size, k_size = a_3d.shape
+    _, k_b, n_size = b_3d.shape
+    if k_size != k_b:
+        raise Hy41ModelProtocolError(f"FP32 matmul K mismatch: {k_size} vs {k_b}")
+    if bsz == 0 or m_size == 0 or n_size == 0 or k_size == 0:
+        return torch.zeros((bsz, m_size, n_size), device=a_3d.device, dtype=torch.float32)
+    if a_3d.device.type != "cuda":
+        return torch.bmm(a_3d, b_3d)
+    if not _TRITON_AVAILABLE:
+        if torch.backends.cuda.matmul.allow_tf32:
+            raise Hy41ModelProtocolError(
+                "Isolated IEEE FP32 CUDA matmul requires Triton when global "
+                "torch.backends.cuda.matmul.allow_tf32 is True (process-global TF32 "
+                "flags are never mutated)"
+            )
+        return torch.bmm(a_3d, b_3d)
+    if any(s < 0 for s in a_3d.stride()):
+        a_3d = a_3d.contiguous()
+    if any(s < 0 for s in b_3d.stride()):
+        b_3d = b_3d.contiguous()
+    out = torch.empty((bsz, m_size, n_size), device=a_3d.device, dtype=torch.float32)
+    grid_m = triton.cdiv(m_size, _IEEE_GEMM_BLOCK_M)
+    grid_n = triton.cdiv(n_size, _IEEE_GEMM_BLOCK_N)
+    with torch.cuda.device(a_3d.device):
+        for b_start in range(0, bsz, _CUDA_MAX_GRID_Z):
+            b_end = min(bsz, b_start + _CUDA_MAX_GRID_Z)
+            a_chunk = a_3d[b_start:b_end]
+            b_chunk = b_3d[b_start:b_end]
+            c_chunk = out[b_start:b_end]
+            _ieee_fp32_bmm_kernel[(grid_m, grid_n, b_end - b_start)](
+                a_chunk,
+                b_chunk,
+                c_chunk,
+                m_size,
+                n_size,
+                k_size,
+                a_chunk.stride(0),
+                a_chunk.stride(1),
+                a_chunk.stride(2),
+                b_chunk.stride(0),
+                b_chunk.stride(1),
+                b_chunk.stride(2),
+                c_chunk.stride(0),
+                c_chunk.stride(1),
+                c_chunk.stride(2),
+                BLOCK_M=_IEEE_GEMM_BLOCK_M,
+                BLOCK_N=_IEEE_GEMM_BLOCK_N,
+                BLOCK_K=_IEEE_GEMM_BLOCK_K,
+                num_warps=4,
+            )
+    return out
+
+
+def _ieee_fp32_mm(a_2d: Tensor, b_2d: Tensor) -> Tensor:
+    return _ieee_fp32_bmm(a_2d.unsqueeze(0), b_2d.unsqueeze(0)).squeeze(0)
+
+
+def _ieee_fp32_matmul_nd(a: Tensor, b: Tensor) -> Tensor:
+    """Broadcast-aware N-D (``ndim >= 2``) IEEE FP32 matmul isolated from global TF32."""
+    if a.ndim == 2 and b.ndim == 2:
+        return _ieee_fp32_mm(a, b)
+    batch_shape = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+    a_exp = a.expand(*batch_shape, a.shape[-2], a.shape[-1])
+    b_exp = b.expand(*batch_shape, b.shape[-2], b.shape[-1])
+    flat_b = math.prod(batch_shape) if batch_shape else 1
+    out_3d = _ieee_fp32_bmm(
+        a_exp.reshape(flat_b, a.shape[-2], a.shape[-1]),
+        b_exp.reshape(flat_b, b.shape[-2], b.shape[-1]),
+    )
+    return out_3d.reshape(*batch_shape, a.shape[-2], b.shape[-1])
+
+
+def _reduce_broadcast_grad(grad: Tensor, target_shape: tuple[int, ...]) -> Tensor:
+    """Sum out leading or size-1 broadcast dimensions to match ``target_shape``."""
+    extra = grad.ndim - len(target_shape)
+    if extra > 0:
+        grad = grad.sum(dim=tuple(range(extra)))
+    reduce_dims = tuple(
+        idx
+        for idx, (g_dim, t_dim) in enumerate(zip(grad.shape, target_shape, strict=True))
+        if t_dim == 1 < g_dim
+    )
+    if reduce_dims:
+        grad = grad.sum(dim=reduce_dims, keepdim=True)
+    return grad
+
+
 @contextlib.contextmanager
 def _fp32_exact_context(device_type: str, *, disable_tf32: bool = True):
-    """Disable autocast and (on CUDA) cuBLAS/cuDNN TF32, restoring prior flags on exit."""
+    """Disable thread-local autocast without mutating process-global CUDA/cuDNN TF32 flags.
+
+    TF32 isolation on CUDA is enforced per-call inside :func:`_exact_fp32_linear` and
+    :func:`_exact_fp32_matmul` via a Triton ``input_precision="ieee"`` GEMM kernel, so
+    concurrent threads using ``allow_tf32=True`` are never affected.
+    """
+    del disable_tf32
     with torch.amp.autocast(device_type=device_type, enabled=False):
-        if disable_tf32 and device_type == "cuda":
-            prev_matmul = torch.backends.cuda.matmul.allow_tf32
-            prev_cudnn = torch.backends.cudnn.allow_tf32
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
-            try:
-                yield
-            finally:
-                torch.backends.cuda.matmul.allow_tf32 = prev_matmul
-                torch.backends.cudnn.allow_tf32 = prev_cudnn
-        else:
-            yield
+        yield
 
 
 class _ExactFP32LinearFn(torch.autograd.Function):
-    """Autograd-safe FP32 linear that enforces TF32-off in both forward and backward."""
+    """Autograd-safe FP32 linear isolated from process-global CUDA TF32 flags."""
 
     @staticmethod
     def forward(ctx, x: Tensor, weight: Tensor, bias: Tensor | None, disable_tf32: bool) -> Tensor:
@@ -130,46 +299,74 @@ class _ExactFP32LinearFn(torch.autograd.Function):
         ctx.has_bias = bias is not None
         ctx.disable_tf32 = bool(disable_tf32)
         with _fp32_exact_context(x.device.type, disable_tf32=ctx.disable_tf32):
+            if ctx.disable_tf32 and x.device.type == "cuda":
+                x2 = x.reshape(-1, x.shape[-1])
+                out = _ieee_fp32_mm(x2, weight.t()).reshape(*x.shape[:-1], weight.shape[0])
+                if bias is not None:
+                    out = out + bias
+                return out
             return F.linear(x, weight, bias)
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
         x, weight = ctx.saved_tensors
         with _fp32_exact_context(grad_out.device.type, disable_tf32=ctx.disable_tf32):
-            grad_x = F.linear(grad_out, weight.t()) if ctx.needs_input_grad[0] else None
+            g2 = grad_out.reshape(-1, grad_out.shape[-1])
+            use_ieee = ctx.disable_tf32 and grad_out.device.type == "cuda"
+            if ctx.needs_input_grad[0]:
+                if use_ieee:
+                    grad_x = _ieee_fp32_mm(g2, weight).reshape_as(x)
+                else:
+                    grad_x = F.linear(grad_out, weight.t())
+            else:
+                grad_x = None
             if ctx.needs_input_grad[1]:
-                g2 = grad_out.reshape(-1, grad_out.shape[-1])
                 x2 = x.reshape(-1, x.shape[-1])
-                grad_w = g2.t().matmul(x2)
+                grad_w = _ieee_fp32_mm(g2.t(), x2) if use_ieee else g2.t().matmul(x2)
             else:
                 grad_w = None
             if ctx.has_bias and ctx.needs_input_grad[2]:
-                grad_b = grad_out.reshape(-1, grad_out.shape[-1]).sum(dim=0)
+                grad_b = g2.sum(dim=0)
             else:
                 grad_b = None
         return grad_x, grad_w, grad_b, None
 
 
 class _ExactFP32MatmulFn(torch.autograd.Function):
-    """Autograd-safe FP32 matmul that enforces TF32-off in both forward and backward."""
+    """Autograd-safe FP32 matmul isolated from process-global CUDA TF32 flags."""
 
     @staticmethod
     def forward(ctx, a: Tensor, b: Tensor, disable_tf32: bool) -> Tensor:
         ctx.save_for_backward(a, b)
         ctx.disable_tf32 = bool(disable_tf32)
         with _fp32_exact_context(a.device.type, disable_tf32=ctx.disable_tf32):
+            if ctx.disable_tf32 and a.device.type == "cuda":
+                return _ieee_fp32_matmul_nd(a, b)
             return torch.matmul(a, b)
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
         a, b = ctx.saved_tensors
         with _fp32_exact_context(grad_out.device.type, disable_tf32=ctx.disable_tf32):
-            grad_a = (
-                torch.matmul(grad_out, b.transpose(-1, -2)) if ctx.needs_input_grad[0] else None
-            )
-            grad_b = (
-                torch.matmul(a.transpose(-1, -2), grad_out) if ctx.needs_input_grad[1] else None
-            )
+            use_ieee = ctx.disable_tf32 and grad_out.device.type == "cuda"
+            if ctx.needs_input_grad[0]:
+                raw_a = (
+                    _ieee_fp32_matmul_nd(grad_out, b.transpose(-1, -2))
+                    if use_ieee
+                    else torch.matmul(grad_out, b.transpose(-1, -2))
+                )
+                grad_a = _reduce_broadcast_grad(raw_a, tuple(a.shape))
+            else:
+                grad_a = None
+            if ctx.needs_input_grad[1]:
+                raw_b = (
+                    _ieee_fp32_matmul_nd(a.transpose(-1, -2), grad_out)
+                    if use_ieee
+                    else torch.matmul(a.transpose(-1, -2), grad_out)
+                )
+                grad_b = _reduce_broadcast_grad(raw_b, tuple(b.shape))
+            else:
+                grad_b = None
         return grad_a, grad_b, None
 
 
@@ -629,21 +826,31 @@ class Hy41CompressedIndexer(nn.Module):
 
         with _fp32_exact_context(device.type, disable_tf32=self.deterministic):
             q = (
-                self.query_projection(q_resid)
+                _det_linear(self.query_projection, q_resid, deterministic=self.deterministic)
                 .view(bsz, seq_len, self.num_heads, self.head_dim)
                 .float()
             )
             # Apply Interleaved MRoPE on last 64 dims of indexer q (matches vLLM indexpool_ops).
             q = self._apply_indexer_mrope(q.transpose(1, 2), position_ids).transpose(1, 2)
-            w = self.head_weight_projection(hidden_states).float()  # [B, L, H_idx]
-            k_tok = self.token_key_norm(self.token_key_projection(hidden_states)).float()
+            w = _det_linear(
+                self.head_weight_projection, hidden_states, deterministic=self.deterministic
+            ).float()  # [B, L, H_idx]
+            k_tok = self.token_key_norm(
+                _det_linear(
+                    self.token_key_projection, hidden_states, deterministic=self.deterministic
+                )
+            ).float()
             num_complete = seq_len // self.group_size
             grouped = k_tok[:, : num_complete * self.group_size].view(
                 bsz, num_complete, self.group_size, self.head_dim
             )
-            vals = F.linear(grouped, self.key_value_projection.weight.float())
+            vals = _exact_fp32_linear(
+                grouped, self.key_value_projection.weight, disable_tf32=self.deterministic
+            )
             gates = (
-                F.linear(grouped, self.key_gate_projection.weight.float())
+                _exact_fp32_linear(
+                    grouped, self.key_gate_projection.weight, disable_tf32=self.deterministic
+                )
                 + self.intra_group_ape.float()
             )
             group_keys = self.key_norm((vals * gates.softmax(dim=2)).sum(dim=2)).float()
@@ -655,9 +862,11 @@ class Hy41CompressedIndexer(nn.Module):
                     1
                 )
 
-            # Multi-head ReLU weighted group score: [B, L, G] (pure FP32, TF32 disabled).
-            head_scores = torch.matmul(
-                q.transpose(1, 2), group_keys.unsqueeze(1).transpose(-1, -2)
+            # Multi-head ReLU weighted group score: [B, L, G] (isolated IEEE FP32).
+            head_scores = _exact_fp32_matmul(
+                q.transpose(1, 2),
+                group_keys.unsqueeze(1).transpose(-1, -2),
+                disable_tf32=self.deterministic,
             ).transpose(1, 2)
             scores = (F.relu(head_scores) * w.unsqueeze(-1)).sum(dim=2)
 
@@ -1162,16 +1371,30 @@ class Hy41DecoderLayer(nn.Module):
     ) -> Tensor:
         dtype = hidden_streams.dtype
         if self.engram_layer is not None:
-            hidden_streams = hidden_streams + self.engram_layer(
-                hidden_streams,
-                input_ids,
-                ple_mask=ple_mask,
-                position_ids=position_ids,
-                seq_lens=seq_lens,
-            )
+            if providers is not None and providers.engram_fn is not None:
+                engram_delta = providers.engram_fn(
+                    self.engram_layer,
+                    hidden_streams,
+                    input_ids,
+                    ple_mask=ple_mask,
+                    position_ids=position_ids,
+                    seq_lens=seq_lens,
+                )
+            else:
+                engram_delta = self.engram_layer(
+                    hidden_streams,
+                    input_ids,
+                    ple_mask=ple_mask,
+                    position_ids=position_ids,
+                    seq_lens=seq_lens,
+                )
+            hidden_streams = hidden_streams + engram_delta
 
         residual = hidden_streams
-        post, attn_in = self.hc_attn_layer(hidden_streams)
+        if providers is not None and providers.ihc_fn is not None:
+            post, attn_in = providers.ihc_fn(self.hc_attn_layer, hidden_streams)
+        else:
+            post, attn_in = self.hc_attn_layer(hidden_streams)
         attn_in = self.input_layernorm(attn_in)
         attn_out = self.self_attn(
             attn_in,
@@ -1185,7 +1408,10 @@ class Hy41DecoderLayer(nn.Module):
         ).to(dtype)
 
         residual = hidden_streams
-        post, mlp_in = self.hc_mlp_layer(hidden_streams)
+        if providers is not None and providers.ihc_fn is not None:
+            post, mlp_in = providers.ihc_fn(self.hc_mlp_layer, hidden_streams)
+        else:
+            post, mlp_in = self.hc_mlp_layer(hidden_streams)
         mlp_in = self.post_attention_layernorm(mlp_in)
         if isinstance(self.mlp, Hy41LatentMoE):
             mlp_out = self.mlp(mlp_in, providers=providers)
@@ -1233,6 +1459,7 @@ class Hy41LoraDelta(nn.Module):
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float32,
         deterministic: bool = True,
+        lora_fn: Callable[..., Tensor] | None = None,
     ) -> None:
         super().__init__()
         if rank < 1:
@@ -1244,6 +1471,7 @@ class Hy41LoraDelta(nn.Module):
         self.alpha = float(alpha)
         self.scale = float(alpha) / float(rank)
         self.deterministic = bool(deterministic)
+        self.lora_fn = lora_fn
         self.lora_a = nn.Parameter(
             torch.empty(self.rank, self.in_features, device=device, dtype=dtype)
         )
@@ -1253,6 +1481,8 @@ class Hy41LoraDelta(nn.Module):
         nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5.0))
 
     def add_to(self, x: Tensor, base_out: Tensor) -> Tensor:
+        if self.lora_fn is not None:
+            return self.lora_fn(x, base_out, self.lora_a, self.lora_b, self.scale)
         with _fp32_exact_context(x.device.type, disable_tf32=self.deterministic):
             mid = _exact_fp32_linear(x, self.lora_a, disable_tf32=self.deterministic)
             delta = _exact_fp32_linear(mid, self.lora_b, disable_tf32=self.deterministic)
@@ -1368,6 +1598,7 @@ class Hy41FlashModel(nn.Module):
                     device=experts.down_proj.device,
                     dtype=dtype,
                     deterministic=self.deterministic,
+                    lora_fn=self.providers.lora_fn,
                 )
                 if init_b_std > 0.0:
                     nn.init.normal_(delta.lora_b, std=init_b_std)
@@ -1393,6 +1624,7 @@ class Hy41FlashModel(nn.Module):
                 device=mod.weight.device,
                 dtype=dtype,
                 deterministic=self.deterministic,
+                lora_fn=self.providers.lora_fn,
             )
             if init_b_std > 0.0:
                 nn.init.normal_(delta.lora_b, std=init_b_std)
@@ -1543,7 +1775,10 @@ class Hy41FlashModel(nn.Module):
                     seq_lens=seq_lens,
                     providers=self.providers,
                 )
-        collapsed = self.model.hc_head(streams)
+        if self.providers.ihc_fn is not None:
+            collapsed = self.providers.ihc_fn(self.model.hc_head, streams)
+        else:
+            collapsed = self.model.hc_head(streams)
         normed = self.model.norm(collapsed)
 
         # Mandatory FP32 LM head (`enable_lm_head_fp32=True`, TF32 disabled when deterministic).
