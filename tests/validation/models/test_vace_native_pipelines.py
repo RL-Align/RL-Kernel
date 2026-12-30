@@ -306,8 +306,10 @@ def test_unexpected_attention_is_refused(events):
 EFFICIENT = "aten::_scaled_dot_product_efficient_attention"
 CUDNN = "aten::_scaled_dot_product_cudnn_attention"
 CUDNN_KERNELS = (
-    "cudnn_generated_fort_native_sdpa_sm120_flash_fprop_f16_knob_1_64x64x128_4x1x1_cga1x1x1_kernel0_0",
-    "cudnn_generated_fort_native_sdpa_sm80_flash_bprop_wmma_f16_knob_2_64x64x128_1x4x1_cga1x1x1_kernel0_0",
+    "cudnn_generated_fort_native_sdpa_sm120_flash_fprop_f16_knob_1_"
+    "64x64x128_4x1x1_cga1x1x1_kernel0_0",
+    "cudnn_generated_fort_native_sdpa_sm80_flash_bprop_wmma_f16_knob_2_"
+    "64x64x128_1x4x1_cga1x1x1_kernel0_0",
 )
 
 

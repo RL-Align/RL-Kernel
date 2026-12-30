@@ -928,7 +928,9 @@ def test_only_flash_must_repeat_the_captured_outputs(kernel, monkeypatch, tmp_pa
         json.dumps({"outputs": {str(step): {"b.output.x": "other"} for step in (0, 5, 9)}})
     )
     used = []
-    monkeypatch.setattr(recorder, "replay_kernels", lambda _, dtype, *own: used.append((dtype, own)))
+    monkeypatch.setattr(
+        recorder, "replay_kernels", lambda _, dtype, *own: used.append((dtype, own))
+    )
     exact = kernel in (None, "flash")
     with pytest.raises(RuntimeError, match="captured outputs") if exact else nullcontext():
         recorder.measure_blocks(tmp_path, layout, "c", arms, False, kernel=kernel)
