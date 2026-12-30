@@ -244,3 +244,20 @@ def test_alone_caption_attends_without_mask_batched_with_mask(prompts):
     assert kinds["batched"]["with_mask"] == 4
     assert kinds["alone"]["enable_gqa"] == 4 and kinds["batched"]["enable_gqa"] == 0
     assert kinds["alone"]["q_shape"][0] == 1 and kinds["batched"]["q_shape"][0] == 2
+
+
+def test_signed_zeros_count_as_a_difference(monkeypatch, prompts):
+    zero, neg = torch.zeros(3, 4, dtype=BF), -torch.zeros(3, 4, dtype=BF)
+    assert torch.equal(zero, neg) and not C.same_bytes(zero, neg) and C.same_bytes(zero, zero)
+    assert C.first_divergence([zero, zero], [zero, neg]) == {"hidden_index": 1, "max_abs_diff": 0.0}
+
+    def encode(encoder, tok, pl, *, max_length, with_layers):
+        out = zero if len(pl.texts) == 1 else neg
+        return out, [out]
+
+    monkeypatch.setattr(C, "encode_placement", encode)
+    rows = C.invariance(None, C.HashTokenizer(), prompts[:2], max_length=128)
+    assert any(not r["equal"] for r in rows)
+    for r in rows:
+        assert r["equal"] == (r["digest"] == r["alone_digest"])
+        assert (r["first_divergence"] is None) == r["equal"]

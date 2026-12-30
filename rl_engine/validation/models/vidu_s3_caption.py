@@ -318,10 +318,15 @@ def sdpa_call_kinds(
     return out
 
 
+def same_bytes(a: Tensor, b: Tensor) -> bool:
+    """Byte equality; ``torch.equal`` would call ``+0`` and ``-0`` the same."""
+    return a.dtype == b.dtype and a.shape == b.shape and tensor_digest(a) == tensor_digest(b)
+
+
 def first_divergence(a: Sequence[Tensor], b: Sequence[Tensor]) -> dict | None:
     """First hidden-state index (0 = embeddings) where two layer stacks differ in bytes."""
     for i, (x, y) in enumerate(zip(a, b)):
-        if not torch.equal(x, y):
+        if not same_bytes(x, y):
             return {"hidden_index": i, "max_abs_diff": float((x.float() - y.float()).abs().max())}
     return None
 
@@ -345,7 +350,7 @@ def invariance(
             got, layers = encode_placement(
                 encoder, tok, pl, max_length=max_length, with_layers=True
             )
-            same = torch.equal(ref, got)
+            same = same_bytes(ref, got)
             rows.append(
                 {
                     "caption": target,

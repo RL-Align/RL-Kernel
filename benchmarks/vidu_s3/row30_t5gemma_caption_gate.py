@@ -72,7 +72,7 @@ def encoder_arm(
     a, _ = C.encode_placement(encoder, tok, pl, max_length=128)
     b, _ = C.encode_placement(encoder, tok, pl, max_length=128)
     out["sdpa_calls"] = C.sdpa_call_kinds(encoder, tok, [prompts[-1], prompts[0]], max_length=128)
-    out["repeat_equal"] = bool(torch.equal(a, b))
+    out["repeat_equal"] = C.same_bytes(a, b)
     out["digests"] = {r["key"]: r["digest"] for s in (short, out["max_length"]) for r in s["rows"]}
     return out
 
@@ -114,9 +114,9 @@ def projection_arm(
         y = C.project(x, weight, bias)
         again = C.project(x.clone(), weight, bias)
         case = {"tokens": tokens, **C.projection_check(y, x, weight, bias)}
-        case["deterministic"] = bool(torch.equal(y, again))
+        case["deterministic"] = C.same_bytes(y, again)
         half = max(1, tokens // 2)
-        case["row_prefix_equal"] = bool(torch.equal(C.project(x[:half], weight, bias), y[:half]))
+        case["row_prefix_equal"] = C.same_bytes(C.project(x[:half], weight, bias), y[:half])
         case["out_dtype"] = str(y.dtype)
         out["cases"].append(case)
         if digests:
