@@ -326,6 +326,15 @@ def test_fixed_tile_ignores_row_count(monkeypatch, capability):
             0, 4096, 1024, k, (1, 4096), (1024, 1), torch.bfloat16, fixed_tile=True
         )
         assert stages == (1 if capability == (10, 0) and k <= 64 else 3)
+    for k in (4096, 16384):
+        for rows in (10, 256, 968):
+            _, _, _, stages = _gemm_config(
+                0, rows, 2048, k, (k, 1), (2048, 1), torch.bfloat16, fixed_tile=True
+            )
+            expected = 5 if capability == (9, 0) else 3
+            if capability == (10, 0) and k == 16384:
+                expected = 4
+            assert stages == expected
     _gemm_config.cache_clear()  # it holds answers for the patched card
     bf16, fp32, default = (tiles[product] for product in products)
     assert len(bf16) == 1 and len(fp32) == 1, (bf16, fp32)

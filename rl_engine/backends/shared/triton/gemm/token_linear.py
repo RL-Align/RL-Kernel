@@ -110,6 +110,10 @@ def _gemm_config(device, m, n, k, a_stride, b_stride, dtype, fixed_tile=False):
         # next load to pipeline. Keep the same tile and reduction order.
         if capability == (10, 0) and k <= bk:
             stages = 1
+        # The long reduction in the prefix FFN benefits from another
+        # outstanding load. Keep the same tile and ascending K order.
+        elif capability == (10, 0) and k == 16384:
+            stages = 4
     else:
         sm90 = torch.cuda.get_device_capability(device) == (9, 0)
         if m * n <= 64 * 128 * 128:
