@@ -85,6 +85,7 @@ def test_hook_removed_after_forward_error(monkeypatch):
     layer = enc.model.layers[-3]
 
     def fail(_x):
+        assert len(layer._forward_hooks) == 1
         raise RuntimeError("decoder failure")
 
     monkeypatch.setattr(enc.model.layers[-1], "forward", fail)
