@@ -1082,9 +1082,18 @@ class TestInstallLifecycle:
             ext.rlk_h3_install("ckpt", release_weights=True, attention="fa4")
         assert ext._rlk_h3 is None and "forward" not in dit.__dict__ and not dit.w.is_meta
 
-    @pytest.mark.parametrize("attention", ["h3_full", "fa4"])
-    def test_the_actor_attention_reaches_the_rollout_grid(self, monkeypatch, attention):
-        """``rlk_h3_install(attention=...)`` builds the rollout grid with that attention."""
+    @pytest.mark.parametrize(
+        "chosen",
+        [
+            {"attention": "h3_full"},
+            {"attention": "fa4"},
+            {"lora_gemm": "ieee"},
+            {"lora_gemm": "fast"},
+        ],
+        ids=str,
+    )
+    def test_the_actor_programs_reach_the_rollout_grid(self, monkeypatch, chosen):
+        """``rlk_h3_install`` builds the rollout grid with the chosen attention and LoRA GEMM."""
 
         from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
         from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
@@ -1099,26 +1108,8 @@ class TestInstallLifecycle:
             return stub(*args, **kwargs)
 
         monkeypatch.setattr(om, "tp_grid_from_group", capture)
-        assert len(ext.rlk_h3_install("ckpt", attention=attention)) == 4
-        assert seen == {"attention": attention, "lora_gemm": "ieee"}
-
-    @pytest.mark.parametrize("lora_gemm", ["ieee", "fast"])
-    def test_the_actor_lora_gemm_reaches_the_rollout_grid(self, monkeypatch, lora_gemm):
-        """``rlk_h3_install(lora_gemm=...)`` builds the rollout grid with that LoRA program."""
-
-        from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
-
-        ext = self._ext(monkeypatch, [])
-        stub = om.tp_grid_from_group
-        seen = {}
-
-        def capture(*args, **kwargs):
-            seen.update(kwargs)
-            return stub(*args, **kwargs)
-
-        monkeypatch.setattr(om, "tp_grid_from_group", capture)
-        assert len(ext.rlk_h3_install("ckpt", lora_gemm=lora_gemm)) == 4
-        assert seen == {"attention": "h3_full", "lora_gemm": lora_gemm}
+        assert len(ext.rlk_h3_install("ckpt", **chosen)) == 4
+        assert seen == {"attention": "h3_full", "lora_gemm": "ieee"} | chosen
 
     def test_an_unknown_lora_gemm_is_refused_before_anything_changes(self, monkeypatch):
         ext = self._ext(monkeypatch, [])

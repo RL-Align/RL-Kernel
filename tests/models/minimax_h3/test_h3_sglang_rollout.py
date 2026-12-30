@@ -19,6 +19,7 @@ import torch
 from rl_engine.integrations.engines.rollout.sglang import h3 as adapter
 from rl_engine.models.minimax_h3 import checkpoint_mapper as cm
 from rl_engine.models.minimax_h3 import fingerprint as fp
+from tests.models.minimax_h3._grid import gpus
 
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 TESTED = adapter.TESTED_SGLANG_VERSIONS[0]
@@ -620,15 +621,7 @@ def test_bound_sglang_operators_equal_the_training_arithmetic_bitwise(h3_block_w
         assert rank[f"restored_equals_native_{name}"], name
 
 
-@pytest.mark.parametrize(
-    "tp",
-    [
-        pytest.param(
-            t, marks=pytest.mark.skipif(torch.cuda.device_count() < t, reason=f"needs {t} GPUs")
-        )
-        for t in (2, 4, 8)
-    ],
-)
+@pytest.mark.parametrize("tp", [pytest.param(t, marks=gpus(t)) for t in (2, 4, 8)])
 def test_bound_sglang_operators_at_tp_n_equal_tp1(h3_block_weights_cuda, tp):
     _sglang_dit()
     hs, (one,), _ = _rollout_world(1, h3_block_weights_cuda)
@@ -645,15 +638,7 @@ def test_bound_sglang_operators_at_tp_n_equal_tp1(h3_block_weights_cuda, tp):
             assert all(torch.equal(r[f"bound_{name}"], one[f"bound_{name}"]) for r in ranks), name
 
 
-@pytest.mark.parametrize(
-    "tp",
-    [
-        pytest.param(
-            t, marks=pytest.mark.skipif(torch.cuda.device_count() < t, reason=f"needs {t} GPUs")
-        )
-        for t in (1, 2)
-    ],
-)
+@pytest.mark.parametrize("tp", [pytest.param(t, marks=gpus(t)) for t in (1, 2)])
 def test_the_adapter_binds_sglangs_whole_dit_and_every_bound_forward_runs(tp):
     """SGLang's ``MiniMaxH3DiTModel`` (2 blocks at H3's widths, seeded weights) on one denoising
     step packed by SGLang's request builder: all 27 bound forwards run once per model forward.
@@ -673,15 +658,7 @@ def test_the_adapter_binds_sglangs_whole_dit_and_every_bound_forward_runs(tp):
         assert rank["restored_equals_native"] and rank["batching_restored"]
 
 
-@pytest.mark.parametrize(
-    "tp",
-    [
-        pytest.param(
-            t, marks=pytest.mark.skipif(torch.cuda.device_count() < t, reason=f"needs {t} GPUs")
-        )
-        for t in (1, 2)
-    ],
-)
+@pytest.mark.parametrize("tp", [pytest.param(t, marks=gpus(t)) for t in (1, 2)])
 def test_the_sglang_plugin_installs_the_adapter_in_sglangs_worker_lifecycle(tmp_path, tp):
     """RL-Kernel's entry point, found by SGLang's own ``load_plugins()`` / ``apply_plugin_hooks()``,
     hooks ``TransformerLoader.load_customized`` (its body returns the seeded whole DiT: no H3

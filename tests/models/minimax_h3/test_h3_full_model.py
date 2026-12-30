@@ -94,27 +94,6 @@ def test_binding_restored_after_failure():
     assert model.transformer_blocks[12].forward == original
 
 
-def test_candidate_execution_requires_every_node():
-    trace = FullModelTrace()
-    trace.candidate = True
-    for name in [f"block.{i}" for i in range(50)] + [
-        "refiner.0",
-        "refiner.1",
-        "proj_in",
-        "audio_proj_in",
-        "context_embedder",
-        "time_proj",
-        "token_refiner",
-        "time_embedder",
-        "norm_out",
-        "proj_out",
-        "audio_proj_out",
-    ]:
-        trace.calls[name] = 1
-    with pytest.raises(ValueError, match="candidate nodes did not execute"):
-        trace.validate()
-
-
 BOUNDARIES = [
     "proj_in",
     "audio_proj_in",
@@ -126,6 +105,15 @@ BOUNDARIES = [
     "proj_out",
     "audio_proj_out",
 ]
+
+
+def test_candidate_execution_requires_every_node():
+    trace = FullModelTrace()
+    trace.candidate = True
+    for name in [f"block.{i}" for i in range(50)] + ["refiner.0", "refiner.1"] + BOUNDARIES:
+        trace.calls[name] = 1
+    with pytest.raises(ValueError, match="candidate nodes did not execute"):
+        trace.validate()
 
 
 def _complete_trace(*, skip=(), backward_skip=("time_proj",)):
