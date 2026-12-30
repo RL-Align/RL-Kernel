@@ -190,13 +190,19 @@ def test_frozen_weight(roundings, width, eps, monkeypatch):
     grad = hidden.flip(0)
     dx = run_backward(partial(NORMS[roundings], eps=eps), hidden, weight, grad)[1]
     sums.assert_called_once()
-    # The second form multiplies by the weight outside the recorded kernel.
-    kernel_ids = ["rl_engine.backends.shared.triton.norm.rmsnorm._rmsnorm_bwd_dx_kernel"]
-    if roundings == 1:
-        kernel_ids.append("rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32")
+    kernel_ids = [
+        "rl_engine.backends.shared.triton.norm.rmsnorm._rmsnorm_bwd_dx_kernel",
+        "rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32",
+    ]
     assert snapshot_backward_runtime()["rms_norm"]["kernel_ids"] == kernel_ids
     hidden.requires_grad_()
     NORMS[roundings](hidden, weight, eps=eps).backward(grad)
     sums.assert_called_once()
     assert snapshot_backward_runtime()["rms_norm"]["kernel_ids"] == kernel_ids[:1]
     assert bits_equal(hidden.grad, dx)
+    # A trained weight with a frozen input still records the row reduction.
+    NORMS[roundings](hidden[:2].detach(), weight.clone().requires_grad_(), eps=eps).backward(
+        grad[:2]
+    )
+    expected = kernel_ids if roundings == 1 else kernel_ids[1:]
+    assert snapshot_backward_runtime()["rms_norm"]["kernel_ids"] == expected
