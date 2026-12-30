@@ -19,6 +19,8 @@ Diffusers ``Kandinsky6Transformer3DModel`` (commit
 * ``KandinskyFusedBlockModulation`` mirrors the pinned fused decoder block's
   video/audio visual modulation and cross-modal modulation, including the
   ``fix_modulation`` input routing and ``cross_gates`` split sizes.
+* ``modulated_norm`` and ``apply_gate_sum`` are the FP32 steps around every
+  attention and feed-forward of a block.
 
 All modules use device-agnostic PyTorch operations and preserve the pinned
 state-dict suffixes (for example ``video_time_embeddings.timestep_embedder``
@@ -32,6 +34,9 @@ from typing import Any, NamedTuple
 
 import torch
 from torch import Tensor, nn
+
+# PyTorch's default. Every LayerNorm of the pinned transformer uses it.
+LAYER_NORM_EPS = 1e-5
 
 
 class TimeModulationError(ValueError):
@@ -374,6 +379,73 @@ class ModulationParams(NamedTuple):
     gate: Tensor
 
 
+def apply_scale_shift(normed: Tensor, x: Tensor, scale: Tensor, shift: Tensor) -> Tensor:
+    """Apply the pinned AdaLN affine in FP32 and cast back to ``x.dtype``.
+
+    ``normed`` is computed by the caller as ``norm(x.float())``. ``scale`` and
+    ``shift`` are cast to FP32 before the unit offset is added to ``scale``.
+    """
+    if x.ndim > 2 and scale.ndim == 2:
+        shape = (scale.shape[0],) + (1,) * (x.ndim - 2) + (scale.shape[-1],)
+        scale = scale.reshape(shape)
+        shift = shift.reshape(shape)
+    return (normed * (scale.float() + 1.0) + shift.float()).to(dtype=x.dtype)
+
+
+def _describe(value: Any) -> str:
+    if not isinstance(value, Tensor):
+        return repr(value)
+    return f"{value.dtype} with shape {tuple(value.shape)} on {value.device}"
+
+
+def _require_tokens(x: Any, name: str) -> None:
+    _require(
+        isinstance(x, Tensor) and x.is_floating_point() and x.dim() == 3 and x.numel() > 0,
+        f"{name} must be a non-empty floating point [B, T, C] tensor, got {_describe(x)}",
+    )
+
+
+def _require_like(value: Any, name: str, x: Tensor, shape: tuple[int, ...]) -> None:
+    """Require this exact shape, and the dtype and device of ``x``: nothing may broadcast."""
+    _require(
+        isinstance(value, Tensor)
+        and tuple(value.shape) == shape
+        and value.dtype == x.dtype
+        and value.device == x.device,
+        f"{name} must be {x.dtype} with shape {shape} on {x.device}, got {_describe(value)}",
+    )
+
+
+def _require_per_sample(value: Any, name: str, x: Tensor) -> None:
+    _require_like(value, name, x, (x.shape[0], x.shape[2]))
+
+
+def modulated_norm(x: Tensor, params: ModulationParams) -> Tensor:
+    """Normalize ``x`` and apply its shift and scale in FP32, then round once to ``x.dtype``.
+
+    ``x`` is ``[B, T, C]``. Shift and scale are ``[B, C]`` in the dtype of ``x``. The gate is not
+    looked at, because with ``cross_gates`` it has the width of the other stream. The caller must
+    ensure that the values belong to this stream and sublayer. NaN and Inf are not checked.
+    """
+    _require_tokens(x, "x")
+    _require_per_sample(params.shift, "shift", x)
+    _require_per_sample(params.scale, "scale", x)
+    normed = nn.functional.layer_norm(x.float(), (x.shape[-1],), eps=LAYER_NORM_EPS)
+    return apply_scale_shift(normed, x, params.scale, params.shift)
+
+
+def apply_gate_sum(x: Tensor, out: Tensor, gate: Tensor) -> Tensor:
+    """Return ``x + gate * out``, computed in FP32 and rounded once to ``x.dtype``.
+
+    ``x`` and ``out`` are ``[B, T, C]`` and ``gate`` is ``[B, C]``, all in the same dtype. NaN and
+    Inf are not checked.
+    """
+    _require_tokens(x, "x")
+    _require_like(out, "out", x, tuple(x.shape))
+    _require_per_sample(gate, "gate", x)
+    return (x.float() + gate[:, None].float() * out.float()).to(dtype=x.dtype)
+
+
 class BlockModulationParams(NamedTuple):
     """Pinned decoder-block modulation groups for one stream."""
 
@@ -714,9 +786,13 @@ __all__ = [
     "KandinskyFusedBlockModulationOutput",
     "KandinskyTimeModulation",
     "KandinskyTimeModulationOutput",
+    "LAYER_NORM_EPS",
     "ModulationParams",
     "TimeModulationError",
     "TimestepEmbedding",
     "Timesteps",
+    "apply_gate_sum",
+    "apply_scale_shift",
     "get_timestep_embedding",
+    "modulated_norm",
 ]
