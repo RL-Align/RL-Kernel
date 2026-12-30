@@ -102,7 +102,9 @@ def test_magi2_lora_merge_fwd_and_bwd_vs_fp64(
     shape: tuple[int, ...],
 ) -> None:
     _require_cuda()
-    w0, a0, b0, dw = _make_inputs(shape, rank, factor_dtype, seed=1000 + rank, dw_dtype=torch.float32)
+    w0, a0, b0, dw = _make_inputs(
+        shape, rank, factor_dtype, seed=1000 + rank, dw_dtype=torch.float32
+    )
 
     # Pre-rounding FP32 forward + backward check (WS1 FP32 reduction tier)
     a_f = a0.clone().requires_grad_(True)
@@ -240,3 +242,53 @@ def test_magi2_lora_merge_negative_controls_bf16_and_double_round() -> None:
     with pytest.raises(AssertionError):
         torch.testing.assert_close(bad_double_round_fp32, good_fp32, **WS1_RED_FP32)
     assert not torch.equal(_bits(bad_double_round_fp32.to(torch.bfloat16)), _bits(good_bf16))
+
+
+def test_magi2_lora_merge_large_stack_int64_offsets() -> None:
+    """Regression test for E * N * K > INT32_MAX (int64 stride offset arithmetic)."""
+    _require_cuda()
+    free_bytes, total_bytes = torch.cuda.mem_get_info()
+    # W + out + dW in BF16 for (1040, 4096, 512) take ~13.1 GB total.
+    if total_bytes < 24 * 1024**3 or free_bytes < 15 * 1024**3:
+        pytest.skip(
+            f"Need >=24 GiB total and >=15 GiB free VRAM for E=1040 test "
+            f"(got {total_bytes / 1024**3:.1f} GiB total, {free_bytes / 1024**3:.1f} GiB free)"
+        )
+
+    e_total, n, k, rank = 1040, 4096, 512, 8
+    assert e_total * n * k > 2**31 - 1
+    check_indices = (0, e_total // 2, e_total - 1)
+
+    w0 = a0 = b0 = dw = y_full = da_full = db_full = None
+    try:
+        w0, a0, b0, dw = _make_inputs(
+            (e_total, n, k), rank, torch.float32, seed=4096, dw_dtype=torch.bfloat16
+        )
+        a_f = a0.clone().requires_grad_(True)
+        b_f = b0.clone().requires_grad_(True)
+        y_full = magi2_lora_merge(
+            w0, a_f, b_f, NON_POW2_SCALE, factor_dtype=torch.float32, out_dtype=torch.bfloat16
+        )
+        y_full.backward(dw)
+        da_full = a_f.grad
+        db_full = b_f.grad
+        assert da_full is not None and db_full is not None
+
+        for idx in check_indices:
+            a_s = a0[idx : idx + 1].clone().requires_grad_(True)
+            b_s = b0[idx : idx + 1].clone().requires_grad_(True)
+            y_s = magi2_lora_merge(
+                w0[idx : idx + 1],
+                a_s,
+                b_s,
+                NON_POW2_SCALE,
+                factor_dtype=torch.float32,
+                out_dtype=torch.bfloat16,
+            )
+            y_s.backward(dw[idx : idx + 1])
+            assert torch.equal(_bits(y_full[idx : idx + 1].detach()), _bits(y_s.detach()))
+            assert torch.equal(_bits(da_full[idx : idx + 1]), _bits(a_s.grad))
+            assert torch.equal(_bits(db_full[idx : idx + 1]), _bits(b_s.grad))
+    finally:
+        del w0, a0, b0, dw, y_full, da_full, db_full
+        torch.cuda.empty_cache()

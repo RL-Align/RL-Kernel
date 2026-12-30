@@ -51,9 +51,7 @@ class _Magi2LoraMergeFn(torch.autograd.Function):
             a_3d = a_3d.unsqueeze(0)
             b_3d = b_3d.unsqueeze(0)
 
-        out_3d = triton_magi2_lora_merge_fwd(
-            w_3d, a_3d, b_3d, float(scale), out_dtype=out_dtype
-        )
+        out_3d = triton_magi2_lora_merge_fwd(w_3d, a_3d, b_3d, float(scale), out_dtype=out_dtype)
         ctx.save_for_backward(a_3d, b_3d)
         ctx.scale = float(scale)
         ctx.is_batched = is_batched
@@ -76,7 +74,8 @@ class _Magi2LoraMergeFn(torch.autograd.Function):
             da_3d = triton_magi2_lora_merge_bwd_da(dw_3d, b_3d, ctx.scale)
             da = da_3d if ctx.is_batched else da_3d.squeeze(0)
             # PyTorch autograd requires returned grad dtype to match the input tensor dtype;
-            # callers needing unrounded FP32 grads for BF16 factors use magi2_lora_merge_backward_fp32.
+            # callers needing unrounded FP32 grads for BF16 factors use
+            # magi2_lora_merge_backward_fp32.
             d_a = da.to(a_3d.dtype)
 
         d_b = None
@@ -132,16 +131,16 @@ def magi2_lora_merge(
 ) -> torch.Tensor:
     """Merge ``W + s * (B @ A)`` in FP32 with a single rounding to ``out_dtype``.
 
-    Factor gradients ``dA`` and ``dB`` are always returned in FP32.
+    Autograd returns factor gradients ``dA`` and ``dB`` in each input factor's
+    dtype (FP32 for FP32 factors, BF16 for BF16 factors); use
+    :func:`magi2_lora_merge_backward_fp32` for unrounded FP32 gradients for both.
     """
     is_batched, _, _, _, _ = validate_magi2_lora_merge(
         weight, lora_a, lora_b, scale, factor_dtype=factor_dtype, out_dtype=out_dtype
     )
     if not weight.is_cuda:
         raise ValueError("magi2_lora_merge: requires CUDA tensors")
-    return _Magi2LoraMergeFn.apply(
-        weight, lora_a, lora_b, float(scale), out_dtype, is_batched
-    )
+    return _Magi2LoraMergeFn.apply(weight, lora_a, lora_b, float(scale), out_dtype, is_batched)
 
 
 class Magi2LoraMergeOp:

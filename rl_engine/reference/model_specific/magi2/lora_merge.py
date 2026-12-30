@@ -11,7 +11,9 @@ Contract ``magi2-lora-merge-v1``:
 - ``lora_a`` and ``lora_b`` must share one explicitly declared ``factor_dtype``
   (``torch.float32`` or ``torch.bfloat16``), identical in forward and sync.
 - Backward computes ``dA`` and ``dB`` from ``dW`` in FP32 (no BF16 intermediate
-  rounding) and returns both factor gradients in FP32.
+  rounding). Autograd returns factor gradients in each input factor's dtype
+  (FP32 for FP32 factors, BF16 for BF16 factors), while
+  ``magi2_lora_merge_backward_fp32`` returns unrounded FP32 gradients for both.
 """
 
 from __future__ import annotations
@@ -44,9 +46,7 @@ def validate_magi2_lora_merge(
             f"{mod}: factor_dtype must be one of {ALLOWED_FACTOR_DTYPES}, got {factor_dtype}"
         )
     if out_dtype not in ALLOWED_OUT_DTYPES:
-        raise ValueError(
-            f"{mod}: out_dtype must be one of {ALLOWED_OUT_DTYPES}, got {out_dtype}"
-        )
+        raise ValueError(f"{mod}: out_dtype must be one of {ALLOWED_OUT_DTYPES}, got {out_dtype}")
     if weight.dtype != torch.bfloat16:
         raise ValueError(f"{mod}: base weight must have dtype bfloat16, got {weight.dtype}")
     if lora_a.dtype != factor_dtype:
