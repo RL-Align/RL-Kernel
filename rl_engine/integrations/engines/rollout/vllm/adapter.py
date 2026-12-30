@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from threading import RLock
 from typing import Any
 
 from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
@@ -18,6 +19,7 @@ class VllmIntegration(FrameworkOperatorIntegration):
         plan: IntegrationPlan,
         *,
         rl_kernel_operators: Mapping[str, Callable[..., Any]],
+        uninstall_lock: Any | None = None,
     ) -> None:
         super().__init__(
             framework="vllm",
@@ -26,29 +28,40 @@ class VllmIntegration(FrameworkOperatorIntegration):
             rl_kernel_operators=rl_kernel_operators,
         )
         self._restore_callbacks: list[Callable[[], None]] = []
+        self._uninstall_lock = uninstall_lock if uninstall_lock is not None else RLock()
+        self._uninstalling = False
+        self._uninstalled = False
 
     def register_restore(self, callback: Callable[[], None]) -> None:
         if not callable(callback):
             raise TypeError("restore callback must be callable")
-        with self._lock:
+        with self._uninstall_lock, self._lock:
+            if self._uninstalling or self._uninstalled:
+                raise RuntimeError("cannot register restore callback during or after uninstall")
             self._restore_callbacks.append(callback)
 
     def uninstall(self) -> None:
-        with self._lock:
-            callbacks = list(reversed(self._restore_callbacks))
-            self._restore_callbacks.clear()
-        errors: list[Exception] = []
-        for callback in callbacks:
+        with self._uninstall_lock:
+            with self._lock:
+                if self._uninstalled:
+                    return
+                if self._uninstalling:
+                    raise RuntimeError("vLLM integration uninstall is already in progress")
+                self._uninstalling = True
             try:
-                callback()
-            except Exception as exc:
-                errors.append(exc)
-        if errors:
-            first = errors[0]
-            for extra in errors[1:]:
-                if hasattr(first, "add_note"):
-                    first.add_note(f"additional uninstall error: {extra!r}")
-            raise first
+                while True:
+                    with self._lock:
+                        if not self._restore_callbacks:
+                            self._uninstalled = True
+                            return
+                        callback = self._restore_callbacks[-1]
+                    callback()
+                    with self._lock:
+                        if self._restore_callbacks and self._restore_callbacks[-1] is callback:
+                            self._restore_callbacks.pop()
+            finally:
+                with self._lock:
+                    self._uninstalling = False
 
     def attention(self, native: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return self.execute("attention", native, *args, **kwargs)
