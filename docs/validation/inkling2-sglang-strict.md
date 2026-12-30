@@ -126,3 +126,35 @@ Two engine-specific effects found on the way, both handled in the binding: SGLan
 weight loaders write `param.data.copy_`, a new tensor object, so caches keyed on a
 weight's version counter would go stale (the binding bumps its views' versions after
 each update); and the ptxas choice above.
+
+## Long contexts, 1×B200
+
+Real Inkling-2-Mini bf16 weights, same image as above. H100 not run. Training at these
+lengths not run.
+
+Strict model at 1,048,576 tokens, one sequence unless noted, 0 differing bits in every
+comparison:
+
+| Compared | v2 | v3 |
+| --- | --- | --- |
+| Chunked prefill 8192 == 4096 (last 32 tokens decoded) == 12288 | yes | yes |
+| Two packed 524,288-token sequences == each alone | yes | yes |
+| Prefill seconds, 8192-token chunks | 194 | 191 |
+| Median decode step, ms | 159 | 151 |
+| Peak allocated memory, 8192-token chunks, GiB | 84.0 | 83.6 |
+
+`forward_full` (the training layout, no autograd) equals chunked prefill bit for bit up
+to 524,288 packed rows (peak 151 GiB under v2, 149 GiB under v3; v2 needed
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`). A 1,048,576-row `forward_full`
+does not fit on the card, and rows above 524,288 are not verified.
+
+Strict SGLang server (ARITH v3, decode CUDA graphs, context length 1,048,576, chunked
+prefill 2048, `--swa-full-tokens-ratio 0.05`, `--mem-fraction-static 0.75`), every input
+logprob and 8 sampled tokens recomputed by the strict model in 8192-token chunks:
+
+| Prompt tokens | Differing bits | Prefill seconds per request | Recompute peak, GiB |
+| --- | --- | --- | --- |
+| 262,144 | 0 | 51 | 59.6 |
+| 1,048,000 | 0 | 218 | 83.6 |
+
+At 1,048,000 tokens the server held 49 GB of weights and 35 GB of KV cache.
