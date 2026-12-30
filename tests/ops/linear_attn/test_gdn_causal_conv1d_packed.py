@@ -277,6 +277,28 @@ def test_binding_rejects_tokens_without_a_sequence_and_zero_channels():
         _conv("cuda", *empty, _cu(5, 4), slots)
 
 
+BAD_PACKING = [
+    ([0, 2], [0], "span"),  # one token: the kernel would read a second one
+    ([1, 1], [0], "span"),
+    ([0, 2, 1], [0, 1], "nondecreasing"),
+    ([0, 1], [2], "inside the state bank"),
+    ([0, 1], [-1], "inside the state bank"),
+    ([0, 1, 1], [0, 0], "unique"),
+]
+
+
+@pytest.mark.parametrize(("bounds", "slots", "message"), BAD_PACKING)
+def test_binding_checks_bounds_and_slots_before_the_launch(bounds, slots, message):
+    reason = _family_skip("cuda")
+    if reason:
+        pytest.skip(reason)
+    x, weight, _, state, _, _ = _make([1], bank=2)
+    cu = torch.tensor(bounds, dtype=torch.int32, device=DEV)
+    slot = torch.tensor(slots, dtype=torch.int64, device=DEV)
+    with pytest.raises(RuntimeError, match=message):
+        _C.causal_conv1d_packed_forward(x, weight, None, state, cu, slot, True)
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
 def test_triton_runs_on_the_device_of_its_inputs():
     reason = _family_skip("triton")
