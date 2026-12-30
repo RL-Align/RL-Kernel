@@ -23,7 +23,6 @@ from torch import Tensor, nn
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.models.lingbot_vla2 import action_projections
 from rl_engine.models.lingbot_vla2.action_projections import (
-    LAYERS,
     action_projection,
     suffix_embeddings,
     time_embedding,
@@ -35,6 +34,14 @@ from rl_engine.validation.common.batch_invariance import bits_equal
 pytestmark = pytest.mark.unit
 BF16 = torch.bfloat16
 CONTRACT = load_contract()
+# (in, out) of the fork's nn.Linear layers at widths 55 and 768, not read from the module under test.
+LAYERS = {
+    "state_proj": (55, 768),
+    "action_in_proj": (55, 768),
+    "action_time_mlp_in": (1536, 768),
+    "action_time_mlp_out": (768, 768),
+    "action_out_proj": (768, 55),
+}
 SUFFIX = [name for name in LAYERS if name != "action_out_proj"]
 CUDA = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None, reason="needs an NVIDIA GPU"
