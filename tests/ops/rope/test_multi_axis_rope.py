@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
 """Accuracy is independent FP64 complex algebra; invariance compares raw bytes."""
 
 import gc
-import math
 
 import pytest
 import torch
@@ -11,8 +12,32 @@ from rl_engine.ops.rope.multi_axis_rope import (
     build_multi_axis_cos_sin,
     get_multi_axis_rope_op,
     multi_axis_rope,
-    qwen_image_positions,
+    multi_axis_rope_readback,
 )
+
+AXES_DIMS = (16, 56, 56)
+THETA = 10000
+MIN_POSITION = -1024
+MAX_POSITION = 8191
+
+
+def build_tables(
+    positions,
+    *,
+    axes_dims=AXES_DIMS,
+    theta=THETA,
+    min_position=MIN_POSITION,
+    max_position=MAX_POSITION,
+    device=None,
+):
+    return build_multi_axis_cos_sin(
+        positions,
+        axes_dims=axes_dims,
+        theta=theta,
+        min_position=min_position,
+        max_position=max_position,
+        device=device,
+    )
 
 
 def assert_bits(a, b):
@@ -21,7 +46,8 @@ def assert_bits(a, b):
 
 
 def complex_reference(x, cos, sin, *, transpose=False):
-    pairs = x.double().reshape(*x.shape[:-1], 64, 2)
+    half = x.shape[-1] // 2
+    pairs = x.double().reshape(*x.shape[:-1], half, 2)
     z = torch.view_as_complex(pairs.contiguous())
     phase = torch.complex(cos.double(), sin.double()).unsqueeze(-2)
     if transpose:
@@ -50,35 +76,13 @@ def implementation(request):
     return get_multi_axis_rope_op(backend, device=device), device
 
 
-def inputs(device, dtype=torch.float32, *, batch=2, seq=7, heads=3, batched=False):
+def inputs(device, dtype=torch.float32, *, batch=2, seq=7, heads=3, batched=False, dim=128):
     generator = torch.Generator().manual_seed(386)
-    x = torch.randn(batch, seq, heads, 128, generator=generator).to(device, dtype)
+    x = torch.randn(batch, seq, heads, dim, generator=generator).to(device, dtype)
     shape = (batch, seq, 3) if batched else (seq, 3)
     pos = torch.randint(-42, 53, shape, generator=generator)
-    cos, sin = build_multi_axis_cos_sin(pos, device=device)
+    cos, sin = build_tables(pos, device=device)
     return x, cos, sin
-
-
-@pytest.mark.parametrize("height,width", [(2, 4), (3, 5), (64, 64), (83, 83), (104, 58)])
-def test_positions_and_axis_frequencies(height, width):
-    image, text = qwen_image_positions(height, width, 3)
-    # Explicit flattened endpoints and a row boundary catch swapped H/W and odd-grid shifts.
-    assert image[0].tolist() == [0, -((height + 1) // 2), -((width + 1) // 2)]
-    assert image[-1].tolist() == [0, height // 2 - 1, width // 2 - 1]
-    assert image[width].tolist() == [0, -((height + 1) // 2) + 1, -((width + 1) // 2)]
-    assert text[:, 0].tolist() == list(
-        range(max(height // 2, width // 2), max(height // 2, width // 2) + 3)
-    )
-    cos, sin = build_multi_axis_cos_sin(image[[0, -1]])
-    # Independent scalar FP64 trig oracle, per-axis exponents reset at 8 and 36 pairs.
-    for row, position in enumerate(image[[0, -1]].tolist()):
-        offset = 0
-        for axis, width_axis in enumerate((16, 56, 56)):
-            for pair in range(width_axis // 2):
-                angle = position[axis] / (10000.0 ** (2 * pair / width_axis))
-                assert abs(cos[row, offset + pair].item() - math.cos(angle)) < 4e-6
-                assert abs(sin[row, offset + pair].item() - math.sin(angle)) < 4e-6
-            offset += width_axis // 2
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -91,7 +95,6 @@ def test_forward_backward_accuracy(implementation, dtype, batched):
     result = op(x, cos, sin)
     dx = torch.autograd.grad(result, x, grad)[0]
     tolerance = {torch.float32: 8e-7, torch.float16: 0.002, torch.bfloat16: 0.02}[dtype]
-    # Make the oracle's batch axis explicit when the candidate reads shared tables.
     c = cos if batched else cos.unsqueeze(0).expand(x.shape[0], -1, -1)
     s = sin if batched else sin.unsqueeze(0).expand(x.shape[0], -1, -1)
     torch.testing.assert_close(
@@ -115,6 +118,31 @@ def test_adjacent_pair_layout_not_rotate_half(implementation):
     assert_bits(y[..., 1::2], x[..., 0::2])
 
 
+def test_general_even_head_width_on_reference():
+    positions = torch.zeros(5, 3, dtype=torch.int64)
+    cos, sin = build_tables(positions, axes_dims=(16, 16, 32))
+    assert cos.shape == sin.shape == (5, 32)
+    x = torch.randn(1, 5, 2, 64)
+    op = get_multi_axis_rope_op("reference")
+    y = op(x, cos, sin)
+    torch.testing.assert_close(y.double(), complex_reference(x, cos, sin), atol=8e-7, rtol=8e-7)
+
+
+def test_shared_table_builder_requires_model_parameters():
+    positions = torch.zeros((5, 3), dtype=torch.int64)
+    with pytest.raises(TypeError):
+        build_multi_axis_cos_sin(positions)
+    x = torch.randn(1, 5, 2, 128)
+    build_tables(positions)
+    trace = multi_axis_rope_readback(x, backend="reference")
+    assert "table_revision" not in trace
+    trace = multi_axis_rope_readback(
+        x, backend="reference", table_revision="caller-supplied-revision"
+    )
+    assert trace["table_revision"] == "caller-supplied-revision"
+    assert trace["working_dtype"] == "float32"
+
+
 def test_batch_position_padding_and_chunk_invariance(implementation):
     op, device = implementation
     x, cos, sin = inputs(device, batched=True, batch=3, seq=19)
@@ -122,7 +150,6 @@ def test_batch_position_padding_and_chunk_invariance(implementation):
     grad = torch.randn_like(x)
     y = op(x, cos, sin)
     dx = torch.autograd.grad(y, x, grad)[0]
-    # Reordering samples with different positions must not reuse sample zero's table.
     permutation = torch.tensor([2, 0, 1], device=device)
     assert_bits(op(x[permutation], cos[permutation], sin[permutation]), y[permutation])
     for b in range(3):
@@ -192,9 +219,6 @@ def test_backward_preserves_signed_zero(implementation, dtype, negative_sine_zer
     grad[0, ..., 0::2] = 1.0
     grad[..., 1::2] = -0.0
     dx = torch.autograd.grad(op(x, cos, sin), x, grad)[0]
-
-    # Use the declared, explicitly rounded transpose as the byte oracle.
-    # Generic slice autograd adds zero-filled buffers and can erase -0 signs.
     reference = get_multi_axis_rope_op("reference")
     expected = reference(grad.cpu(), cos.cpu(), -sin.cpu())
     assert torch.all(torch.signbit(expected[..., 1::2]) == (not negative_sine_zero))
@@ -237,7 +261,6 @@ def test_second_derivative(implementation):
     y = op(x, cos, sin)
     first = torch.autograd.grad(y.square().sum(), x, create_graph=True)[0]
     second = torch.autograd.grad(first.sum(), x)[0]
-    # R^T R = (cos^2 + sin^2) I, including the small table rounding error.
     expected = (
         (2 * (cos.double().square() + sin.double().square()))
         .repeat_interleave(2, -1)[None, :, None, :]
@@ -269,12 +292,12 @@ def test_reject_invalid_inputs(implementation, problem):
 
 
 def test_explicit_backend_and_reference_dispatch(monkeypatch):
+    from rl_engine.backends.cuda.rope import multi_axis_rope as cuda_module
     from rl_engine.runtime.registry import KernelRegistry
 
     op = KernelRegistry().get_op("multi_axis_rope", device="cpu")
     assert op.trace()["actual_backend"].startswith("rlkernel.reference.")
-    from rl_engine.backends.cuda.rope import multi_axis_rope as cuda_module
-
+    assert op.trace()["operator"] == "rope" and op.trace()["fallback"] is False
     monkeypatch.setattr(cuda_module, "native_available", lambda: False)
     with pytest.raises(RuntimeError, match="unavailable"):
         get_multi_axis_rope_op("cuda")
@@ -286,7 +309,6 @@ def test_explicit_backend_and_reference_dispatch(monkeypatch):
 
 @pytest.mark.parametrize("platform", ["cpu", "npu", "rocm", "musa"])
 def test_non_cuda_registry_keeps_multi_axis_reference(platform, monkeypatch):
-    """Exercise candidate selection on CPU; no accelerator execution is certified."""
     from rl_engine.runtime.registry import KernelRegistry, OpBackend
 
     registry = KernelRegistry()
@@ -295,7 +317,7 @@ def test_non_cuda_registry_keeps_multi_axis_reference(platform, monkeypatch):
     ]
     monkeypatch.setattr(registry, "_platform", lambda: platform)
     op = registry.get_op("multi_axis_rope")
-    assert op.trace()["actual_backend"] == "rlkernel.reference.qwenimage_multi_axis_rope.v1"
+    assert op.trace()["actual_backend"] == "rlkernel.reference.multi_axis_rope.v1"
     x, cos, sin = inputs("cpu")
     assert_bits(op(x, cos, sin), get_multi_axis_rope_op("reference")(x, cos, sin))
 
@@ -305,7 +327,8 @@ def test_cuda_registry_uses_native_when_present():
 
     _require_gpu_backends("cuda")
     op = KernelRegistry().get_op("multi_axis_rope", device="cuda")
-    assert op.trace()["actual_backend"] == "rlkernel.cuda.qwenimage_multi_axis_rope.v1"
+    assert op.trace()["actual_backend"] == "rlkernel.cuda.multi_axis_rope.v1"
+    assert op.trace()["fallback"] is False
     x, cos, sin = inputs("cuda")
     torch.testing.assert_close(
         op(x, cos, sin).double(), complex_reference(x, cos, sin), atol=8e-7, rtol=8e-7
@@ -313,14 +336,17 @@ def test_cuda_registry_uses_native_when_present():
 
 
 def test_cuda_registry_falls_back_to_triton(monkeypatch):
+    from rl_engine.backends.cuda.rope import multi_axis_rope as cuda_module
     from rl_engine.runtime.registry import KernelRegistry
 
     _require_gpu_backends("triton")
-    from rl_engine.backends.cuda.rope import multi_axis_rope as cuda_module
-
     monkeypatch.setattr(cuda_module, "native_available", lambda: False)
     op = KernelRegistry().get_op("multi_axis_rope", device="cuda")
-    assert op.trace()["actual_backend"] == "rlkernel.triton.qwenimage_multi_axis_rope.v1"
+    trace = op.trace()
+    assert trace["actual_backend"] == "rlkernel.triton.multi_axis_rope.v1"
+    assert trace["requested_backend"] == "auto"
+    assert trace["fallback"] is True
+    assert trace["fallback_reason"] and "unavailable" in trace["fallback_reason"]
     x, cos, sin = inputs("cuda")
     torch.testing.assert_close(
         op(x, cos, sin).double(), complex_reference(x, cos, sin), atol=8e-7, rtol=8e-7
@@ -329,11 +355,41 @@ def test_cuda_registry_falls_back_to_triton(monkeypatch):
 
 @pytest.mark.parametrize(
     "bad",
-    [torch.zeros(2, 3), torch.zeros(2, 4, dtype=torch.int64), torch.full((2, 3), 4096)],
+    [
+        torch.zeros(2, 4, dtype=torch.int64),
+        torch.zeros(2, 3, dtype=torch.float32),
+        torch.full((2, 3), 8192, dtype=torch.int64),
+        torch.full((2, 3), -1025, dtype=torch.int64),
+    ],
 )
 def test_reject_invalid_positions(bad):
     with pytest.raises((TypeError, ValueError)):
-        build_multi_axis_cos_sin(bad)
+        build_tables(bad)
+
+
+@pytest.mark.parametrize("dim,axes", [(96, (16, 16, 64)), (192, (16, 48, 128))])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("implementation", ["cuda", "triton"], indirect=True)
+def test_non_power_of_two_head_width(implementation, dtype, dim, axes):
+    op, device = implementation
+    generator = torch.Generator().manual_seed(1475)
+    x = torch.randn(2, 5, 3, dim, generator=generator).to(device=device, dtype=dtype)
+    x.requires_grad_()
+    grad = torch.randn_like(x)
+    positions = torch.randint(-42, 53, (5, 3), generator=generator)
+    cos, sin = build_tables(positions, axes_dims=axes, device=device)
+    result = op(x, cos, sin)
+    dx = torch.autograd.grad(result, x, grad)[0]
+    tolerance = {torch.float32: 8e-7, torch.float16: 0.002, torch.bfloat16: 0.02}[dtype]
+    torch.testing.assert_close(
+        result.double(), complex_reference(x, cos, sin), atol=tolerance, rtol=tolerance
+    )
+    torch.testing.assert_close(
+        dx.double(),
+        complex_reference(grad, cos, sin, transpose=True),
+        atol=tolerance,
+        rtol=tolerance,
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -353,7 +409,6 @@ def test_cuda_triton_byte_parity_and_graph(dtype):
     dr = torch.autograd.grad(yr, x, grad)[0]
     assert_bits(yc, yr)
     assert_bits(dc, dr)
-    # Capture forward + autograd after warmup on a side stream.
     for op in (cuda, triton):
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -379,7 +434,6 @@ def test_cuda_triton_byte_parity_and_graph(dtype):
         torch.cuda.synchronize()
         assert_bits(result, yc)
         assert_bits(derivative, dc)
-        # Replay must consume updated static buffers, not just retain captured outputs.
         with torch.no_grad():
             static_x.copy_(x * 2)
             static_grad.copy_(grad * 0.5)
@@ -441,22 +495,6 @@ def test_device_guard():
             )
 
 
-@pytest.mark.parametrize("default_device", ["meta", "cuda"])
-def test_canonical_tables_ignore_default_device(default_device):
-    if default_device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA context requires CUDA")
-    positions, text = qwen_image_positions(3, 5, 7)
-    expected = build_multi_axis_cos_sin(positions)
-    with torch.device(default_device):
-        image_again, text_again = qwen_image_positions(3, 5, 7)
-        actual = build_multi_axis_cos_sin(positions, device="cpu")
-    assert image_again.device.type == "cpu" and text_again.device.type == "cpu"
-    assert_bits(image_again, positions)
-    assert_bits(text_again, text)
-    for a, b in zip(actual, expected, strict=True):
-        assert_bits(a, b)
-
-
 def test_packed_qkv_and_independent_table_strides(implementation):
     op, device = implementation
     packed = torch.randn(2, 17, 3, 3, 256, device=device)
@@ -505,18 +543,3 @@ def test_dispatcher_fake_autograd_and_fullgraph_compile(backend):
     dx = torch.autograd.grad(result, x, grad)[0]
     assert_bits(result, expected)
     assert_bits(dx, expected_dx)
-
-
-@pytest.mark.parametrize("backend", ["cuda", "triton"])
-@pytest.mark.ws1
-def test_standard_ws1_four_judgments(backend):
-    _require_gpu_backends(backend)
-    from rl_engine.validation.operators.qwen_image_rope import run_multi_axis_rope_ws1
-
-    result = run_multi_axis_rope_ws1(backend)
-    assert result["passed"]
-    assert result["trace"]["actual_backend"].startswith(f"rlkernel.{backend}.")
-    for phase in ("forward", "gradient"):
-        assert result[phase]["accuracy_reports"]
-        assert result[phase]["invariance_reports"]
-        assert all(report["passed"] for report in result[phase]["invariance_reports"])

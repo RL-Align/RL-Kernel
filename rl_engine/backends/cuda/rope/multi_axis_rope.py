@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
 """Architecture-independent CUDA implementation; no Hopper-only instructions."""
 
 import torch
@@ -17,7 +19,7 @@ def native_available():
 
 
 _rotation = register_rotation(
-    "qwen_image_rope_cuda",
+    "multi_axis_rope_cuda",
     _apply,
     kernel_id="torch.ops.rl_kernel_native.multi_axis_rope",
     family="cuda",
@@ -25,8 +27,10 @@ _rotation = register_rotation(
 
 
 class MultiAxisRoPECudaOp(MultiAxisRoPEMetadata):
-    backend_id = "rlkernel.cuda.qwenimage_multi_axis_rope.v1"
+    backend_id = "rlkernel.cuda.multi_axis_rope.v1"
     kernel_id = "torch.ops.rl_kernel_native.multi_axis_rope"
+    backend_alias = "cuda"
+    default_architecture = "cuda"
 
     def __init__(self):
         if not native_available():

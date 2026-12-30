@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Qwen-Image adjacent-pair rotation. Reads strided BSHD inputs/tables directly.
+// Multi-axis adjacent-pair rotation. Reads strided BSHD inputs/tables directly.
 #include <ATen/ATen.h>
 #include <c10/core/GradMode.h>
 #include <torch/library.h>
@@ -10,8 +10,6 @@
 #include <algorithm>
 
 namespace {
-constexpr int64_t kHeadDim = 128;
-constexpr int64_t kPairsPerHead = kHeadDim / 2;
 
 struct Strides {
   int64_t xb, xs, xh, xd;
@@ -21,12 +19,12 @@ struct Strides {
 template <typename scalar_t>
 __global__ void rotate_pairs(const scalar_t* x, const float* cos, const float* sin,
                              scalar_t* y, int64_t n, int64_t seq, int64_t heads,
-                             Strides strides, bool transpose) {
+                             int64_t pairs, Strides strides, bool transpose) {
   const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < n; i += step) {
-    const int64_t pair = i % kPairsPerHead;
-    const int64_t row = i / kPairsPerHead;
+    const int64_t pair = i % pairs;
+    const int64_t row = i / pairs;
     const int64_t head = row % heads;
     const int64_t token = row / heads;
     const int64_t batch = token / seq;
@@ -39,8 +37,8 @@ __global__ void rotate_pairs(const scalar_t* x, const float* cos, const float* s
     const float a = static_cast<float>(x[xi]);
     const float b = static_cast<float>(x[xi + strides.xd]);
     float even, odd;
-    // Explicit PTX rounding without .ftz preserves the RoPE contract even
-    // when the full extension enables --use_fast_math for unrelated sources.
+    // Explicit PTX rounding without .ftz preserves the rotation contract even
+    // when the extension enables --use_fast_math for unrelated sources.
     // Consume every input before writing either output (registers may alias).
     asm("{\n\t"
         ".reg .f32 ac, bs, bc, a_s;\n\t"
@@ -61,30 +59,33 @@ __global__ void rotate_pairs(const scalar_t* x, const float* cos, const float* s
 template <typename scalar_t>
 void launch_rotation(const at::Tensor& x, const at::Tensor& cos, const at::Tensor& sin,
                      at::Tensor& y, int64_t n, bool transpose) {
+  const int64_t pairs = x.size(3) / 2;
   const Strides strides{x.stride(0), x.stride(1), x.stride(2), x.stride(3),
       cos.dim() == 3 ? cos.stride(0) : 0, cos.stride(-2), cos.stride(-1),
       sin.dim() == 3 ? sin.stride(0) : 0, sin.stride(-2), sin.stride(-1)};
   const int blocks = static_cast<int>(std::min<int64_t>((n + 255) / 256, 65535));
   auto stream = c10::cuda::getCurrentCUDAStream(x.get_device());
   rotate_pairs<scalar_t><<<blocks, 256, 0, stream>>>(x.data_ptr<scalar_t>(), cos.data_ptr<float>(),
-      sin.data_ptr<float>(), y.data_ptr<scalar_t>(), n, x.size(1), x.size(2), strides, transpose);
+      sin.data_ptr<float>(), y.data_ptr<scalar_t>(), n, x.size(1), x.size(2), pairs, strides,
+      transpose);
 }
 
 at::Tensor multi_axis_rope_apply(const at::Tensor& x, const at::Tensor& cos,
                                 const at::Tensor& sin, bool transpose) {
   TORCH_CHECK(x.is_cuda() && x.device() == cos.device() && x.device() == sin.device(),
               "multi_axis_rope: x, cos and sin must share a CUDA device");
-  TORCH_CHECK(x.dim() == 4 && x.size(3) == kHeadDim && x.size(2) > 0,
-              "multi_axis_rope: x must be [B, S, H, 128], H > 0");
+  TORCH_CHECK(x.dim() == 4 && x.size(3) > 0 && x.size(3) % 2 == 0 && x.size(2) > 0,
+              "multi_axis_rope: x must be [B, S, H, D] with H > 0 and positive even D");
   TORCH_CHECK(x.scalar_type() == at::kFloat || x.scalar_type() == at::kHalf ||
               x.scalar_type() == at::kBFloat16, "multi_axis_rope: unsupported input dtype");
   TORCH_CHECK(cos.scalar_type() == at::kFloat && sin.scalar_type() == at::kFloat,
               "multi_axis_rope: tables must be fp32");
+  const int64_t pairs = x.size(3) / 2;
   const auto table_shape = cos.sizes();
   TORCH_CHECK(table_shape == sin.sizes() &&
-              (table_shape == at::IntArrayRef{x.size(1), kPairsPerHead} ||
-               table_shape == at::IntArrayRef{x.size(0), x.size(1), kPairsPerHead}),
-              "multi_axis_rope: tables must have matching [S, 64] or [B, S, 64] shapes");
+              (table_shape == at::IntArrayRef{x.size(1), pairs} ||
+               table_shape == at::IntArrayRef{x.size(0), x.size(1), pairs}),
+              "multi_axis_rope: tables must have matching [S, D/2] or [B, S, D/2] shapes");
   TORCH_CHECK(!cos.requires_grad() && !sin.requires_grad(), "multi_axis_rope: table gradients unsupported");
   // The Python custom op supplies recursive VJPs and calls this primitive with
   // grad mode disabled. Raw grad-enabled calls must not lose input gradients.

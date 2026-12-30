@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
 """Dispatcher, fake and recursive input-VJP registration for the RoPE profile."""
 
 import torch

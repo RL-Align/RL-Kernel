@@ -33,6 +33,7 @@ def rotary_kernel(
     stride_sin_seqlen,
     stride_sin_dim,
     HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
     CONJUGATE: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -43,7 +44,7 @@ def rotary_kernel(
 
     rh = pid_head * BLOCK_H + tl.arange(0, BLOCK_H)
     rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    rk_half = tl.arange(0, HEAD_DIM // 2)
+    rk_half = tl.arange(0, BLOCK_D // 2)
     valid_rows = rm < seqlen
 
     COS = (
@@ -58,14 +59,15 @@ def rotary_kernel(
         + rm[:, None] * stride_sin_seqlen
         + rk_half[None, :] * stride_sin_dim
     )
-    cos = tl.load(COS, mask=valid_rows[:, None], other=1.0).to(tl.float32)
-    sin = tl.load(SIN, mask=valid_rows[:, None], other=0.0).to(tl.float32)
+    half_mask = rk_half[None, :] < HEAD_DIM // 2
+    cos = tl.load(COS, mask=valid_rows[:, None] & half_mask, other=1.0).to(tl.float32)
+    sin = tl.load(SIN, mask=valid_rows[:, None] & half_mask, other=0.0).to(tl.float32)
     if CONJUGATE:
         # Triton 3.5 lowers unary minus to 0 - x, which loses the sign of +0.
         # Flip the FP32 sign bit to match CUDA's transpose, including +/-0.
         sin = (sin.to(tl.uint32, bitcast=True) ^ 0x80000000).to(tl.float32, bitcast=True)
 
-    rk = tl.arange(0, HEAD_DIM)
+    rk = tl.arange(0, BLOCK_D)
     X = (
         X
         + pid_batch * stride_x_batch
@@ -80,9 +82,9 @@ def rotary_kernel(
         + rm[None, :, None] * stride_out_seqlen
         + rk[None, None, :] * stride_out_headdim
     )
-    mask = (rh[:, None, None] < nheads) & valid_rows[None, :, None]
+    mask = (rh[:, None, None] < nheads) & valid_rows[None, :, None] & (rk[None, None, :] < HEAD_DIM)
     x = tl.load(X, mask=mask, other=0.0).to(tl.float32)
-    x0, x1 = tl.split(tl.reshape(x, [BLOCK_H, BLOCK_M, HEAD_DIM // 2, 2]))
+    x0, x1 = tl.split(tl.reshape(x, [BLOCK_H, BLOCK_M, BLOCK_D // 2, 2]))
     o0 = x0 * cos - x1 * sin
     o1 = x0 * sin + x1 * cos
-    tl.store(OUT, tl.reshape(tl.join(o0, o1), [BLOCK_H, BLOCK_M, HEAD_DIM]), mask=mask)
+    tl.store(OUT, tl.reshape(tl.join(o0, o1), [BLOCK_H, BLOCK_M, BLOCK_D]), mask=mask)
