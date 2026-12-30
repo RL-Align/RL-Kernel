@@ -86,6 +86,7 @@ def _lora_grads(leaves: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     out = {}
     for name, leaf in leaves.items():
         g = leaf.grad
+        assert g is not None, f"{name} got no gradient"
         if name.endswith(".lora.ff.net.0.proj.B"):
             out[name + ".hidden"], out[name + ".gate"] = _half(g, 0), _half(g, 1)
         else:
@@ -161,10 +162,10 @@ def reference_step(
             loss.backward()
             grads = _lora_grads(leaves)
         for name in spec.trainable:
-            if name == "image_rows":
-                grads[name] = rows.grad
-            elif name == "prompt_embeds":
-                grads[name] = embeds.grad
+            if name in ("image_rows", "prompt_embeds"):
+                grad = rows.grad if name == "image_rows" else embeds.grad
+                assert grad is not None, f"{name} got no gradient"
+                grads[name] = grad
             elif named[name].grad is not None:
                 grads[name] = named[name].grad
         for b in sorted(spec.train_blocks):
