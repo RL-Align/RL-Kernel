@@ -220,5 +220,23 @@ def test_echoed_actor_scores_are_detected():
 def test_only_fp32_values_are_recorded():
     with pytest.raises(ValueError, match="FP32"):
         rollout_logprobs.fp32_bytes([-0.1])  # an FP64 value
-    with pytest.raises(ValueError, match="FP32"):
-        rollout_logprobs.fp32_bytes([float("nan")])
+
+
+@pytest.mark.parametrize("value", [float("-inf"), float("inf"), float("nan")])
+def test_nonfinite_values_are_refused(value):
+    with pytest.raises(ValueError, match="finite"):
+        rollout_logprobs.fp32_bytes([-0.5, value])
+    # The sampler's own value is refused too, both on collection and in a finished record.
+    worker = _Worker()
+    worker.ledger.append(
+        ["2-22222222"], [0], torch.tensor([4]), torch.tensor([value]), torch.tensor([1])
+    )
+    with pytest.raises(ValueError, match="finite"):
+        rollout_logprobs.collect(worker, [_output("2", [4], [value], 0)], drop=False)
+    ledger = worker.ledger.entries(["2"])
+    entry = ledger["2"]
+    record = rollout_logprobs.RolloutLogprobs(
+        "2", entry.token_ids, entry.logprobs, "raw_logprobs", entry.adapter_id, entry.capture_id
+    )
+    with pytest.raises(rollout_logprobs.LogprobSourceError, match="finite"):
+        rollout_logprobs.check_source(record, ledger)

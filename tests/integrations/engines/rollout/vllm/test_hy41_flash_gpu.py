@@ -264,7 +264,9 @@ def _score(llm, lora=None) -> torch.Tensor:
         prompt = {"prompt_token_ids": ids}
         result = llm.generate(prompt, params, lora_request=lora, use_tqdm=False)[0]
         out += [step[t].logprob for t, step in zip(ids[1:], result.prompt_logprobs[1:])]
-    return torch.tensor(out).double()
+    scores = torch.tensor(out).double()
+    assert scores.isfinite().all()  # the closest-pair checks below could skip a NaN run
+    return scores
 
 
 def _mean(a, b) -> float:
@@ -461,7 +463,9 @@ def _first_gap(a, b, tokens) -> float:
     def mean(outs, token) -> float:
         return sum(out.outputs[0].logprobs[0][token].logprob for out in outs) / len(outs)
 
-    return sum(abs(mean(a, t) - mean(b, t)) for t in tokens) / len(tokens)
+    gap = sum(abs(mean(a, t) - mean(b, t)) for t in tokens) / len(tokens)
+    assert gap < float("inf")  # also fails for NaN
+    return gap
 
 
 def test_stale_prefix_pages_are_detected(llm, suite):

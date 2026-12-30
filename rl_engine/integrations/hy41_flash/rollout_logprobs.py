@@ -13,11 +13,14 @@ gives every request a random capture id:
 3. :func:`check_source` compares a record with the ledger: capture id, tokens, FP32 bytes,
    adapter. Scores copied from the actor carry no capture id, or fail the byte comparison.
 
+Steps 2 and 3 refuse NaN and infinite log-probs, also when the sampler itself produced them.
+
 The ledger grows until it is read with ``drop=True`` or cleared.
 """
 
 from __future__ import annotations
 
+import math
 import struct
 import uuid
 from collections.abc import Iterable, Mapping
@@ -57,10 +60,11 @@ class RolloutLogprobs:
 
 
 def fp32_bytes(values: Iterable[float]) -> bytes:
-    """FP32 bytes of log-probs that are already FP32 values; refuses any that are not."""
+    """FP32 bytes of log-probs that are already finite FP32 values; refuses any that are not."""
     values = list(values)
     data = struct.pack(f"<{len(values)}f", *values)
-    if any(a != b for a, (b,) in zip(values, struct.iter_unpack("<f", data))):
+    unpacked = struct.iter_unpack("<f", data)
+    if any(not math.isfinite(a) or a != b for a, (b,) in zip(values, unpacked)):
         raise ValueError("rollout log-probs must be finite FP32 values")
     return data
 
@@ -133,6 +137,8 @@ def check_source(record: RolloutLogprobs, ledger: Mapping[str, LedgerEntry]) -> 
         problem = "the tokens are not the sampled ones"
     elif record.logprobs != entry.logprobs[: 4 * n]:
         problem = "the FP32 bytes differ from the sampler's"
+    elif not all(map(math.isfinite, record.values())):
+        problem = "the sampler's log-probs are not finite"
     else:
         return
     raise LogprobSourceError(f"request {record.request_id}: {problem}")
