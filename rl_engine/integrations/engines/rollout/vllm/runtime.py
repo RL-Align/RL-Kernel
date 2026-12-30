@@ -100,27 +100,51 @@ _ROCM_GRAPH_ROUTE_ENVIRONMENT = (
 )
 _VLLM_COMPILE_CACHE_PROFILE_KEY = "RL_KERNEL_VLLM_PROFILE"
 _VLLM_COMPILE_CACHE_PROFILE_SCHEMA = "rl_kernel.vllm_compile_cache_profile.v1"
-_COMPILE_CACHE_PROFILE_ENV_VARS: tuple[str, ...] = (
-    "CUBLAS_WORKSPACE_CONFIG",
-    "CUBLASLT_WORKSPACE_SIZE",
-    "RL_KERNEL_ALIGNMENT_DIAGNOSTICS",
-    "RL_KERNEL_DET_GEMM_BACKEND",
-    "RL_KERNEL_DSV41_ROLLOUT",
-    "RL_KERNEL_DSV4_PERSIST_W8",
-    "RL_KERNEL_DSV4_ROLLOUT",
-    "RL_KERNEL_ENABLE_EXPERIMENTAL_SM90_LOGP",
-    "RL_KERNEL_LAYER_ALIGNMENT_DIAGNOSTICS",
-    "RL_KERNEL_MODE",
-    "RL_KERNEL_ROCM_ATTENTION_BACKEND",
-    "RL_KERNEL_ROCM_ATTN_BACKEND",
-    "RL_KERNEL_ROCM_FIXED_PAGED_TILE",
-    "RL_KERNEL_ROCM_PAGED_KV_MAX_TOKENS",
-    "RL_KERNEL_SPARSE_LOGP_CANONICAL_COLUMNS",
-    "RL_KERNEL_STRICT_CANONICAL_TP",
-    "RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE",
-    "RL_KERNEL_VLLM_CUDAGRAPH_MAX_CAPTURE_SIZE",
-    "RL_KERNEL_VLLM_PADDED_VOCAB_SIZE",
-    "RL_KERNEL_VLLM_REAL_VOCAB_SIZE",
+_COMPILE_CACHE_ENV_PREFIX = "RL_KERNEL_"
+_COMPILE_CACHE_EXTRA_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "CUBLAS_WORKSPACE_CONFIG",
+        "CUBLASLT_WORKSPACE_SIZE",
+    }
+)
+_COMPILE_CACHE_EXCLUDED_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "RL_KERNEL_ABLATION_CASE",
+        "RL_KERNEL_ALIGNMENT_LAYERS",
+        "RL_KERNEL_ALIGNMENT_MAX_ROWS",
+        "RL_KERNEL_ALIGNMENT_ROWS",
+        "RL_KERNEL_COMMIT",
+        "RL_KERNEL_MISMATCH_METRICS_HOOK",
+        "RL_KERNEL_MISMATCH_SIDECAR_MARKER",
+        "RL_KERNEL_PLATFORM",
+        "RL_KERNEL_PLUGIN_ENTRY_POINT",
+        "RL_KERNEL_PROFILE_ROLLOUT",
+        "RL_KERNEL_REAL_PYTHON",
+        "RL_KERNEL_ROUTE_REPORT",
+        "RL_KERNEL_VLLM_PROFILE",
+    }
+)
+_COMPILE_CACHE_EXCLUDED_ENV_SUFFIXES: tuple[str, ...] = (
+    "_DEBUG",
+    "_DIR",
+    "_DUMP",
+    "_FILE",
+    "_HOST",
+    "_LOG",
+    "_LOG_LEVEL",
+    "_LOG_STREAM",
+    "_PATH",
+    "_PID",
+    "_PORT",
+    "_RANK",
+    "_RANKS",
+    "_ROOT",
+    "_RUN_ID",
+    "_SEED",
+    "_TIMEOUT",
+    "_TIMESTAMP",
+    "_TRACE",
+    "_WORLD_SIZE",
 )
 
 
@@ -658,6 +682,18 @@ def _resolve_vllm_envs() -> Any | None:
         return None
 
 
+def _is_compile_cache_env_var(name: str) -> bool:
+    """Return True when ``name`` should participate in the vLLM compile cache key."""
+
+    if name in _COMPILE_CACHE_EXTRA_ENV_VARS:
+        return True
+    if not name.startswith(_COMPILE_CACHE_ENV_PREFIX):
+        return False
+    if name in _COMPILE_CACHE_EXCLUDED_ENV_VARS:
+        return False
+    return not name.endswith(_COMPILE_CACHE_EXCLUDED_ENV_SUFFIXES)
+
+
 def _vllm_compile_cache_profile(integration: VllmIntegration) -> dict[str, Any]:
     """Build a deterministic rollout profile for vLLM's AOT/compile cache key."""
 
@@ -669,8 +705,9 @@ def _vllm_compile_cache_profile(integration: VllmIntegration) -> dict[str, Any]:
         for module in sorted(integration.plan.cases)
     }
     env_profile = {
-        name: None if (raw := os.environ.get(name)) is None else raw.strip()
-        for name in _COMPILE_CACHE_PROFILE_ENV_VARS
+        name: os.environ[name].strip()
+        for name in sorted(os.environ)
+        if _is_compile_cache_env_var(name)
     }
     return {
         "env": env_profile,

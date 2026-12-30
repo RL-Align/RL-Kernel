@@ -35,50 +35,45 @@ def _install_fake_vllm_envs(monkeypatch, compile_factors_fn):
 
 
 def _stub_common_install_hooks(monkeypatch, *, platform: str) -> None:
-    if platform == "npu":
-        monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
-        monkeypatch.setattr(
-            "rl_engine.integrations.engines.rollout.vllm.ascend_attention.install_ascend_attention",
-            lambda _integration: lambda: None,
-        )
-        monkeypatch.setattr(
-            "rl_engine.integrations.engines.rollout.vllm.ascend_qk.install_ascend_qk",
-            lambda _integration: lambda: None,
-        )
-        monkeypatch.setattr(
-            "rl_engine.integrations.engines.rollout.vllm.ascend_block_norm."
-            "install_ascend_block_norm",
-            lambda _integration: lambda: None,
-        )
-        monkeypatch.setattr("rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendOp", object)
-    else:
-        monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: False)
-        monkeypatch.setattr(
-            torch.version,
-            "hip",
-            "6.4.0" if platform == "rocm" else None,
-        )
-        monkeypatch.setattr(vllm_runtime, "_install_flash_attn_ops_compatibility", lambda: None)
-        monkeypatch.setattr(
-            "rl_engine.integrations.engines.rollout.vllm.memory.patch_weight_pool",
-            lambda **_kwargs: None,
-        )
-        monkeypatch.setattr(
-            "rl_engine.integrations.engines.rollout.vllm.sampling_support.install_capture",
-            lambda: None,
-        )
-        monkeypatch.setattr(vllm_runtime, "_patch_qwen3_strict_model", lambda: None)
-        monkeypatch.setattr(vllm_runtime, "_patch_rocm_weight_cache_refresh", lambda: None)
-        monkeypatch.setattr(vllm_runtime, "_patch_qwen3_layer_alignment_diagnostics", lambda: None)
-        monkeypatch.setattr(vllm_runtime, "_patch_rocm_top_p_scan", lambda _integration: None)
-        monkeypatch.setattr(vllm_runtime, "_patch_tokens_api_top_logprobs", lambda: None)
-        monkeypatch.setattr(vllm_runtime, "_register_attention_backend", lambda _integration: None)
-        monkeypatch.setattr(
-            vllm_runtime,
-            "_patch_worker_sampler",
-            lambda _integration, *, strict_linear_logp: None,
-        )
-
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: platform == "npu")
+    monkeypatch.setattr(
+        torch.version,
+        "hip",
+        "6.4.0" if platform == "rocm" else None,
+    )
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.ascend_attention.install_ascend_attention",
+        lambda _integration: lambda: None,
+    )
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.ascend_qk.install_ascend_qk",
+        lambda _integration: lambda: None,
+    )
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.ascend_block_norm.install_ascend_block_norm",
+        lambda _integration: lambda: None,
+    )
+    monkeypatch.setattr("rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendOp", object)
+    monkeypatch.setattr(vllm_runtime, "_install_flash_attn_ops_compatibility", lambda: None)
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.memory.patch_weight_pool",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.sampling_support.install_capture",
+        lambda: None,
+    )
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen3_strict_model", lambda: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_rocm_weight_cache_refresh", lambda: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_qwen3_layer_alignment_diagnostics", lambda: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_rocm_top_p_scan", lambda _integration: None)
+    monkeypatch.setattr(vllm_runtime, "_patch_tokens_api_top_logprobs", lambda: None)
+    monkeypatch.setattr(vllm_runtime, "_register_attention_backend", lambda _integration: None)
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_patch_worker_sampler",
+        lambda _integration, *, strict_linear_logp: None,
+    )
     monkeypatch.setattr(vllm_runtime, "_patch_qwen_lm_head_padding", lambda: None)
     monkeypatch.setattr(vllm_runtime, "_patch_strict_lm_head_linear", lambda **_kwargs: None)
     monkeypatch.setattr(vllm_runtime, "_patch_qwen_compute_logits", lambda _integration: None)
@@ -173,6 +168,11 @@ def test_different_rollout_plans_produce_distinct_keys(monkeypatch):
         ("RL_KERNEL_ROCM_FIXED_PAGED_TILE", "0", "1"),
         ("RL_KERNEL_ROCM_ATTENTION_BACKEND", "ck", "aiter"),
         ("RL_KERNEL_VLLM_PADDED_VOCAB_SIZE", "152064", "152576"),
+        ("RL_KERNEL_VLLM_TEMPERATURE", "0.7", "1.0"),
+        ("RL_KERNEL_LOGPROB_NUM_VOCAB_TILES", "4", "8"),
+        ("RL_KERNEL_LINEAR_LOGP_FUSED_BWD_PRECISION", "fp32", "bf16"),
+        ("RL_KERNEL_LINEAR_LOGP_STREAMING_BWD_VOCAB_TILE", "2048", "4096"),
+        ("RL_KERNEL_FUTURE_CUSTOM_KERNEL_FLAG", "v1", "v2"),
         ("RL_KERNEL_MODE", "strict", "relaxed"),
         ("CUBLAS_WORKSPACE_CONFIG", ":16:8", ":4096:8"),
     ],
@@ -218,10 +218,22 @@ def test_deterministic_cache_hit_and_non_mutation_of_original_dict(monkeypatch):
         first = vllm_envs.compile_factors()
         second = vllm_envs.compile_factors()
 
-        # Volatile paths / rank / logging flags must not break cache hits.
+        # Volatile paths / logging / telemetry / seed / network flags must not break cache hits.
         monkeypatch.setenv("RL_KERNEL_READBACK_DIR", "/tmp/run-1")
         monkeypatch.setenv("RL_KERNEL_ALIGNMENT_DIAGNOSTICS_DIR", "/tmp/diag-1")
+        monkeypatch.setenv("RL_KERNEL_LOG_STREAM", "stderr")
         monkeypatch.setenv("RL_KERNEL_ROUTE_REPORT", "0")
+        monkeypatch.setenv("RL_KERNEL_ROUTE_REPORT_ALL_RANKS", "1")
+        monkeypatch.setenv("RL_KERNEL_RUN_ID", "run-abc-123")
+        monkeypatch.setenv("RL_KERNEL_SEED", "42")
+        monkeypatch.setenv("RL_KERNEL_ROLLOUT_SEED", "99")
+        monkeypatch.setenv("RL_KERNEL_ROOT", "/workspace/a")
+        monkeypatch.setenv("RL_KERNEL_DSV4_DUMP", "/tmp/dump-a")
+        monkeypatch.setenv("RL_KERNEL_CUSTOM_DEBUG", "1")
+        monkeypatch.setenv("RL_KERNEL_CUSTOM_TRACE", "1")
+        monkeypatch.setenv("RL_KERNEL_CUSTOM_PORT", "29500")
+        monkeypatch.setenv("RL_KERNEL_CUSTOM_HOST", "node-01")
+        monkeypatch.setenv("RL_KERNEL_CUSTOM_TIMEOUT", "60")
         monkeypatch.setenv("RANK", "3")
         monkeypatch.setenv("LOCAL_RANK", "3")
         third = vllm_envs.compile_factors()
@@ -438,3 +450,110 @@ def test_list_tuple_and_readonly_mapping_return_values_handled_safely(monkeypatc
         assert vllm_runtime._VLLM_COMPILE_CACHE_PROFILE_KEY not in readonly_mapping
     finally:
         restore_mapping()
+
+
+def _assert_vllm_json_hashable(value: object) -> None:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            assert isinstance(key, str)
+            _assert_vllm_json_hashable(item)
+        return
+    if isinstance(value, list):
+        for item in value:
+            _assert_vllm_json_hashable(item)
+        return
+    raise AssertionError(f"unsupported vLLM compile factor value type: {type(value)!r}")
+
+
+def test_vllm_compile_factors_key_derivation_contract(monkeypatch):
+    """Verify the serialization and module-lookup contract consumed by vLLM."""
+
+    def original():
+        return {"VLLM_USE_V1": "1", "VLLM_ENABLE_INDUCTOR": True}
+
+    _install_fake_vllm_envs(monkeypatch, original)
+    _stub_common_install_hooks(monkeypatch, platform="cuda")
+
+    from vllm import envs as imported_envs
+
+    def derive_vllm_keys():
+        factors = imported_envs.compile_factors()
+        assert isinstance(factors, dict)
+        _assert_vllm_json_hashable(factors)
+        serialized = json.dumps(factors, sort_keys=True)
+        assert json.loads(serialized) == factors
+        sha256_key = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        repr_key = hashlib.sha256(str(factors).encode("utf-8")).hexdigest()
+        return sha256_key, repr_key
+
+    native_keys = derive_vllm_keys()
+
+    integ_rr = vllm_runtime.install_vllm_integration(
+        IntegrationPlan.from_case_ids(attention="R/R", ffn="R/R", logp="R/R")
+    )
+    try:
+        rr_keys_first = derive_vllm_keys()
+        rr_keys_second = derive_vllm_keys()
+    finally:
+        integ_rr.uninstall()
+
+    integ_pr = vllm_runtime.install_vllm_integration(
+        IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/R")
+    )
+    try:
+        pr_keys = derive_vllm_keys()
+    finally:
+        integ_pr.uninstall()
+
+    restored_keys = derive_vllm_keys()
+
+    assert rr_keys_first == rr_keys_second
+    assert native_keys[0] != rr_keys_first[0]
+    assert native_keys[1] != rr_keys_first[1]
+    assert rr_keys_first[0] != pr_keys[0]
+    assert rr_keys_first[1] != pr_keys[1]
+    assert restored_keys == native_keys
+
+
+def test_real_vllm_cache_key_derivation_end_to_end(monkeypatch):
+    """Exercise vLLM's real compile-factor key builder when vLLM is installed."""
+
+    caching = pytest.importorskip("vllm.compilation.caching")
+    vllm_envs = pytest.importorskip("vllm.envs")
+    config_utils = pytest.importorskip("vllm.config.utils")
+
+    if not callable(getattr(vllm_envs, "compile_factors", None)):
+        pytest.skip("installed vLLM does not expose vllm.envs.compile_factors")
+
+    _stub_common_install_hooks(monkeypatch, platform="cuda")
+    caching_envs = getattr(caching, "envs", vllm_envs)
+    hash_factors = getattr(config_utils, "hash_factors", None)
+
+    def build_key():
+        factors = caching_envs.compile_factors()
+        if callable(hash_factors):
+            return hash_factors(factors)
+        return _hash_factors(factors)
+
+    native_key = build_key()
+    integ_rr = vllm_runtime.install_vllm_integration(
+        IntegrationPlan.from_case_ids(attention="R/R", ffn="R/R", logp="R/R")
+    )
+    try:
+        rr_key = build_key()
+    finally:
+        integ_rr.uninstall()
+
+    integ_pp = vllm_runtime.install_vllm_integration(
+        IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="P/P")
+    )
+    try:
+        pp_key = build_key()
+    finally:
+        integ_pp.uninstall()
+
+    assert native_key != rr_key
+    assert rr_key != pp_key
+    assert build_key() == native_key
