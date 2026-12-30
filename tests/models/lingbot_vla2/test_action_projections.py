@@ -34,7 +34,7 @@ from rl_engine.validation.common.batch_invariance import bits_equal
 pytestmark = pytest.mark.unit
 BF16 = torch.bfloat16
 CONTRACT = load_contract()
-# (in, out) of the fork's nn.Linear layers at widths 55 and 768, not read from the module under test.
+# (in, out) of the fork's nn.Linear layers at widths 55 and 768, not the module's own table.
 LAYERS = {
     "state_proj": (55, 768),
     "action_in_proj": (55, 768),
