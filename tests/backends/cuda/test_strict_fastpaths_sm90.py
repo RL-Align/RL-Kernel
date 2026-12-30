@@ -115,12 +115,69 @@ def test_rope_pair_matches_the_per_call_table(tokens, strided):
         _assert_same_bits(output, expected)
 
 
+def _previous_rope(op, value, positions):
+    """RoPE as it was before the token-major kernels: head-major rows, one table per call."""
+    heads = value.reshape(value.size(0), -1, HEAD_DIM).transpose(0, 1)
+    return op(heads, positions).transpose(0, 1).contiguous().view(value.shape)
+
+
+def test_rope_pair_follows_new_inputs_in_a_cuda_graph():
+    from rl_engine.backends.cuda.rope.rope import RoPESM90Op
+
+    op = RoPESM90Op()
+    cos, sin = op.position_table(4000, HEAD_DIM, theta=1_000_000.0, device=torch.device("cuda"))
+    rows = (_random(32, Q_HEADS * HEAD_DIM, seed=1), _random(32, KV_HEADS * HEAD_DIM, seed=2))
+    positions = torch.arange(32, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.inference_mode(), torch.cuda.graph(graph):
+        captured = op.rotate_pair(*rows, positions, cos, sin, head_dim=HEAD_DIM)
+    replays = []
+    for seed in range(3):
+        for index, value in enumerate(rows):
+            value.copy_(_random(*value.shape, seed=10 * seed + index))
+        positions.copy_(torch.randint(0, 4000, (32,), device="cuda"))
+        graph.replay()
+        for output, value in zip(captured, rows, strict=True):
+            _assert_same_bits(output, _previous_rope(op, value, positions))
+        replays.append(captured[0].clone())
+    assert not torch.equal(replays[0], replays[1]) and not torch.equal(replays[1], replays[2])
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_rope_accepts_rows_with_an_inner_stride(fused):
+    from rl_engine.backends.cuda.rope.rope import RoPESM90Op
+
+    op = RoPESM90Op()
+    cos, sin = op.position_table(4000, HEAD_DIM, theta=1_000_000.0, device=torch.device("cuda"))
+    # Transposed Q and K and every second position: no kernel can read these in place.
+    rows = [_random(n * HEAD_DIM, 16, seed=n).t() for n in (Q_HEADS, KV_HEADS)]
+    positions = torch.randint(0, 4000, (32,), device="cuda")[::2]
+    assert rows[0].stride(-1) != 1 and not positions.is_contiguous()
+    if fused:
+        weights, eps = (_random(HEAD_DIM, seed=3), _random(HEAD_DIM, seed=4)), (1e-6, 1e-5)
+        actual = op.normalize_and_rotate_pair(
+            *rows, *weights, positions, cos, sin, query_eps=eps[0], key_eps=eps[1]
+        )
+        ready = [x.contiguous() for x in rows]
+        expected = _separate_qk_norm_rope(op, ready, weights, positions, cos, sin, eps)
+    else:
+        actual = op.rotate_pair(*rows, positions, cos, sin, head_dim=HEAD_DIM)
+        expected = [_previous_rope(op, x, positions) for x in rows]
+        trained = op.rotate(rows[0], positions, cos, sin, head_dim=HEAD_DIM)
+        _assert_same_bits(trained, expected[0])
+    for output, reference in zip(actual, expected, strict=True):
+        _assert_same_bits(output, reference)
+
+
 def _separate_qk_norm_rope(op, rows, weights, positions, cos, sin, eps):
     normalized = [
         torch.nn.functional.rms_norm(x.view(x.size(0), -1, HEAD_DIM), (HEAD_DIM,), w, e).view_as(x)
         for x, w, e in zip(rows, weights, eps, strict=True)
     ]
-    return op.rotate_pair(*normalized, positions, cos, sin, head_dim=HEAD_DIM)
+    pair = op.rotate_pair(*normalized, positions, cos, sin, head_dim=HEAD_DIM)
+    for output, value in zip(pair, normalized, strict=True):
+        _assert_same_bits(output, _previous_rope(op, value, positions))
+    return pair
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])

@@ -507,12 +507,15 @@ def test_megatron_packed_attention_runs_each_sequence_in_thd_order(monkeypatch):
     ]
 
 
-def test_megatron_packed_attention_uses_one_varlen_launch_at_cp1(monkeypatch):
+@pytest.mark.parametrize("varlen", [True, False])
+def test_megatron_packed_attention_uses_one_varlen_launch_at_cp1(monkeypatch, varlen):
     packed_calls: list[tuple[torch.Tensor, dict[str, object]]] = []
+    grouped_calls: list[torch.Size] = []
 
     class Runtime:
         core_id = megatron_operators.STRICT_ATTENTION_PRODUCTION_CORE_ID
         strict_schedule = megatron_operators.STRICT_ATTENTION_FA4_SCHEDULE_ID
+        supports_packed = varlen  # False: a dense-only FlashAttention
 
         def forward_packed_with_lse(self, q, k, v, **kwargs):
             del k, v
@@ -528,8 +531,14 @@ def test_megatron_packed_attention_uses_one_varlen_launch_at_cp1(monkeypatch):
             assert process_group is None
             return Runtime()
 
-        def __call__(self, *args, **kwargs):
-            raise AssertionError("CP=1 packed Attention must not take the grouped path")
+        def __call__(self, q, k, v, **kwargs):
+            assert not varlen, "CP=1 packed Attention must not take the grouped path"
+            grouped_calls.append(q.shape)
+            return SimpleNamespace(
+                out=q.clone(),
+                lse=torch.zeros(q.shape[:3]),
+                provenance={"actual_backend": "rlkernel.cuda.attention.fa4_ag_rs.v1"},
+            )
 
     class Handle:
         provenance = {}
@@ -566,6 +575,12 @@ def test_megatron_packed_attention_uses_one_varlen_launch_at_cp1(monkeypatch):
         )
 
     assert torch.equal(output, query.flatten(start_dim=1))
+    if not varlen:
+        # One launch per sequence length (3, 5, 3), as before the packed launch existed.
+        assert packed_calls == []
+        assert [(shape[0], shape[2]) for shape in grouped_calls] == [(2, 3), (1, 5)] * 2
+        assert adapter.provenance["execution"]["packed_sequence_count"] == 3
+        return
     assert len(packed_calls) == 2
     first, second = (kwargs for _q, kwargs in packed_calls)
     assert first["cu_seqlens"].tolist() == [0, 3, 8, 11]

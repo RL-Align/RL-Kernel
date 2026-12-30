@@ -1523,10 +1523,17 @@ def test_vllm_sm90_head_order_and_preflight(monkeypatch):
 
 def test_vllm_sm90_uses_the_prepared_table_in_one_call(monkeypatch):
     monkeypatch.setattr(vrun, "require_sm90_rope", lambda op, x: op)
-    cos, sin = torch.zeros(8, 2), torch.ones(8, 2)
-    rotary = NS(head_size=4, rotary_dim=4, base=500_000.0)
-    setattr(rotary, vrun._SM90_ROPE_COS, cos)
-    setattr(rotary, vrun._SM90_ROPE_SIN, sin)
+    cos, sin = torch.rand(8, 2), torch.rand(8, 2)
+    rotary = torch.nn.Module()
+    rotary.head_size, rotary.rotary_dim, rotary.base = 4, 4, 500_000.0
+    rotary.max_position_embeddings = 8
+    rotary.cos_sin_cache = Mock(spec=torch.Tensor, is_cuda=True, device=torch.device("cuda"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    vrun._prepare_sm90_rope_table(NS(position_table=lambda *_a, **_k: (cos, sin)), rotary)
+    # vLLM saves and restores named_buffers() around sleep; a cast must not round the table.
+    assert {vrun._SM90_ROPE_COS, vrun._SM90_ROPE_SIN} <= set(dict(rotary.named_buffers()))
+    assert not rotary.state_dict()
+    rotary.to(torch.bfloat16).to(torch.float32)
     q = torch.arange(48).reshape(3, 16).float()
     k = q[:, :8]
     positions = torch.tensor([[4, 1, 2]], dtype=torch.int32)
@@ -1537,7 +1544,17 @@ def test_vllm_sm90_uses_the_prepared_table_in_one_call(monkeypatch):
     op.rotate_pair.assert_called_once()
     _, _, rows, *table = op.rotate_pair.call_args.args
     assert rows.dtype == torch.int64 and rows.tolist() == [4, 1, 2]
-    assert table[0] is cos and table[1] is sin
+    assert table[0].dtype == table[1].dtype == torch.float32
+    assert torch.equal(table[0], cos) and torch.equal(table[1], sin)
+    # The FP32 views are reused, follow an in-place restore, and are renewed with the buffers.
+    views = vrun._sm90_rope_table(rotary)
+    assert vrun._sm90_rope_table(rotary) is views
+    restored = cos + 1
+    getattr(rotary, vrun._SM90_ROPE_COS).copy_(restored.view(torch.int32))
+    assert torch.equal(views[0], restored)
+    rotary._apply(torch.clone)
+    renewed = vrun._sm90_rope_table(rotary)
+    assert renewed is not views and torch.equal(renewed[0], restored)
     assert op.rotate_pair.call_args.kwargs == {"head_dim": 4}
     with pytest.raises(UnsupportedGroupPath):
         vrun._sm90_rotary_embedding(op, rotary, positions, q, k[:2])

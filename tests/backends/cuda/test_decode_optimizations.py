@@ -129,6 +129,14 @@ def paged_core(monkeypatch):
     return core
 
 
+def test_packed_support_follows_the_varlen_api(paged_core):
+    from rl_engine.backends.cuda.attention.strict_runtime import StrictCUDAAttentionRuntime
+
+    dense_only = StrictFlashAttention4Core(_op=paged_core._op, _device_capability=(9, 0))
+    assert not StrictCUDAAttentionRuntime(core=dense_only).supports_packed
+    assert StrictCUDAAttentionRuntime(core=paged_core).supports_packed
+
+
 @pytest.mark.parametrize("route", ["public", "public_kwargs", "decode"])
 @pytest.mark.parametrize("writes_out", [True, False])
 def test_paged_attention_requires_out_pointer_only_if_forwarded(paged_core, route, writes_out):

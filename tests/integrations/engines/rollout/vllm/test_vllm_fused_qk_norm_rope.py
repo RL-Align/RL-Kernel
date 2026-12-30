@@ -70,8 +70,8 @@ def _install(monkeypatch, *, matches=True, table=True, head_dim=DIM):
 
     def prepare(op, instance):
         if table:
-            setattr(instance, vrun._SM90_ROPE_COS, torch.zeros(8, DIM // 2))
-            setattr(instance, vrun._SM90_ROPE_SIN, torch.ones(8, DIM // 2))
+            for name, value in ((vrun._SM90_ROPE_COS, 0.0), (vrun._SM90_ROPE_SIN, 1.0)):
+                setattr(instance, name, torch.full((8, DIM // 2), value).view(torch.int32))
 
     separate = Mock(side_effect=lambda op, instance, positions, q, k: (q + 1, k + 2))
     monkeypatch.setattr(vrun, "sm90_rope_operator", lambda: operator)
@@ -121,8 +121,8 @@ def test_qk_norm_and_rope_run_in_one_call(monkeypatch):
     assert torch.equal(args.args[0], q) and torch.equal(args.args[1], k)
     assert args.args[2] is attention.q_norm.weight and args.args[3] is attention.k_norm.weight
     assert args.args[4].dtype == torch.int64 and args.args[4].tolist() == [4, 1, 2]
-    assert args.args[5] is getattr(attention.rotary_emb, vrun._SM90_ROPE_COS)
-    assert args.args[6] is getattr(attention.rotary_emb, vrun._SM90_ROPE_SIN)
+    assert torch.equal(args.args[5], torch.zeros(8, DIM // 2))
+    assert torch.equal(args.args[6], torch.ones(8, DIM // 2))
     assert args.kwargs == {"query_eps": 1e-6, "key_eps": 1e-5}
     subpaths = integration.readback()["groups"]["G1"]["subpaths"]
     assert subpaths["rmsnorm"]["actual_backend"] == "rlkernel.rms_norm.strict.v1"
@@ -141,12 +141,18 @@ def test_unsupported_modules_keep_the_separate_strict_operators(monkeypatch, opt
     assert _calls(integration) == {"rmsnorm": 2, "rope": 1}
 
 
-@pytest.mark.parametrize("change", ["dtype", "positions"])
+@pytest.mark.parametrize("change", ["dtype", "key norm dtype", "fp64", "positions"])
 def test_unsupported_calls_keep_the_separate_strict_operators(monkeypatch, change):
     attention, operator, separate, _ = _install(monkeypatch)
     positions, hidden = _inputs()
     if change == "dtype":
         hidden = hidden.bfloat16()
+    elif change == "key norm dtype":
+        attention.k_norm.weight = torch.nn.Parameter(torch.ones(DIM, dtype=torch.bfloat16))
+    elif change == "fp64":
+        hidden = hidden.double()
+        for norm in (attention.q_norm, attention.k_norm):
+            norm.weight = torch.nn.Parameter(torch.ones(DIM, dtype=torch.float64))
     else:
         positions = positions[None]
     attention.forward(positions, hidden)

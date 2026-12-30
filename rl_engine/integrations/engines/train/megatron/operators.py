@@ -584,6 +584,7 @@ class MegatronAttentionOperator:
                 cp_world == 1
                 and runtime_platform == "cuda"
                 and callable(packed_runtime)
+                and getattr(runtime, "supports_packed", False)
                 and getattr(runtime, "core_id", None) == strict_core_id
                 and getattr(runtime, "strict_schedule", None) == strict_schedule
             ):

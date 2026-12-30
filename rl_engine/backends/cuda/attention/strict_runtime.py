@@ -314,6 +314,11 @@ class StrictCUDAAttentionRuntime:
             },
         )
 
+    @property
+    def supports_packed(self) -> bool:
+        """Whether the core can run :meth:`forward_packed_with_lse`."""
+        return bool(getattr(self._core, "supports_varlen", False))
+
     def forward_packed_with_lse(
         self,
         q: torch.Tensor,

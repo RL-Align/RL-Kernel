@@ -712,6 +712,11 @@ class StrictFlashAttention4Core:
             },
         )
 
+    @property
+    def supports_varlen(self) -> bool:
+        """Whether this FA4 has ``flash_attn_varlen_func``; some builds are dense-only."""
+        return self._paged_op is not None
+
     def forward_varlen_with_lse(
         self,
         q: torch.Tensor,

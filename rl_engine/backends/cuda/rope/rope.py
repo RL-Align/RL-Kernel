@@ -82,6 +82,11 @@ def _rope_apply_sm90_fake(x: Tensor, cos: Tensor, sin: Tensor, direction: float)
     return torch.empty_like(x)
 
 
+def _unit_stride(x: Tensor) -> Tensor:
+    """``x`` for the token-major kernels: rows may have a stride, the values in them may not."""
+    return x if x.stride(-1) == 1 else x.contiguous()
+
+
 @torch.library.custom_op("rl_kernel::rope_apply_token_major_sm90", mutates_args=())
 def _rope_apply_token_major_sm90(
     query: Tensor,
@@ -93,7 +98,15 @@ def _rope_apply_token_major_sm90(
     direction: float,
 ) -> tuple[Tensor, Tensor]:
     # Keep the extension call opaque to Dynamo and Inductor.
-    return _C.rope_apply_token_major_sm90(query, key, positions, cos, sin, head_dim, direction)
+    return _C.rope_apply_token_major_sm90(
+        _unit_stride(query),
+        _unit_stride(key),
+        _unit_stride(positions),
+        cos,
+        sin,
+        head_dim,
+        direction,
+    )
 
 
 @_rope_apply_token_major_sm90.register_fake
@@ -109,6 +122,30 @@ def _rope_apply_token_major_sm90_fake(
     return tuple(torch.empty(x.shape, dtype=x.dtype, device=x.device) for x in (query, key))
 
 
+def _launch_qk_norm_rope(
+    query: Tensor,
+    key: Tensor,
+    query_weight: Tensor,
+    key_weight: Tensor,
+    positions: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    query_eps: float,
+    key_eps: float,
+) -> tuple[Tensor, Tensor]:
+    return _C.qk_norm_rope_token_major_sm90(
+        _unit_stride(query),
+        _unit_stride(key),
+        query_weight,
+        key_weight,
+        _unit_stride(positions),
+        cos,
+        sin,
+        query_eps,
+        key_eps,
+    )
+
+
 @torch.library.custom_op("rl_kernel::qk_norm_rope_token_major_sm90", mutates_args=())
 def _qk_norm_rope_token_major_sm90(
     query: Tensor,
@@ -121,7 +158,7 @@ def _qk_norm_rope_token_major_sm90(
     query_eps: float,
     key_eps: float,
 ) -> tuple[Tensor, Tensor]:
-    return _C.qk_norm_rope_token_major_sm90(
+    return _launch_qk_norm_rope(
         query, key, query_weight, key_weight, positions, cos, sin, query_eps, key_eps
     )
 
@@ -162,6 +199,7 @@ class _RoPEFunction(torch.autograd.Function):
 class _TokenMajorRoPEFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: Tensor, positions: Tensor, cos: Tensor, sin: Tensor, head_dim: int):
+        x, positions = _unit_stride(x), _unit_stride(positions)
         ctx.save_for_backward(positions, cos, sin)
         ctx.head_dim = head_dim
         return _C.rope_apply_token_major_sm90(x, None, positions, cos, sin, head_dim, 1.0)[0]
@@ -295,7 +333,7 @@ class RoPESM90Op:
         tensors = (query, key, query_weight, key_weight, positions, cos, sin)
         if direct_call_allowed(*tensors):
             with eager_body():
-                return _C.qk_norm_rope_token_major_sm90(*tensors, query_eps, key_eps)
+                return _launch_qk_norm_rope(*tensors, query_eps, key_eps)
         return _qk_norm_rope_token_major_sm90(*tensors, query_eps, key_eps)
 
     def norm_matches_torch(self, device: torch.device) -> bool:
