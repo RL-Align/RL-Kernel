@@ -46,7 +46,7 @@ try:
 
     @triton.jit
     def _row_dot_kernel(A, B, OUT, H: tl.constexpr, BLOCK: tl.constexpr):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         offs = tl.arange(0, BLOCK)
         mask = offs < H
         a = tl.load(A + row * H + offs, mask=mask, other=0.0).to(tl.float32)
@@ -202,8 +202,9 @@ def gather_heads(x: Tensor, tp: TPGroup) -> Tensor:
     """``[T, H/tp, ...]`` -> ``[T, H, ...]``: every head on every rank (bitwise copy)."""
     if tp.size == 1:
         return x
+    x = x.contiguous()  # before the buffers: empty_like keeps the strides of its input
     bufs = [torch.empty_like(x) for _ in range(tp.size)]
-    dist.all_gather(bufs, x.contiguous(), group=tp.group)
+    dist.all_gather(bufs, x, group=tp.group)
     return torch.cat(bufs, dim=1)
 
 

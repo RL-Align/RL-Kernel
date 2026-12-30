@@ -58,6 +58,7 @@ def _tp_cells() -> list[dict]:
                 )
             row = {"name": "a_proj", "equal": n == 1, "mismatch": n, "numel": 100}
             cells.append({"cell": f"released-row-tp{n}", "layer": 1, "rows": [row]})
+            cells.append({"cell": f"strict-row-tp{n}", "layer": 1, "equal": True})
     return cells
 
 
@@ -83,6 +84,34 @@ def test_bitwise_chart_is_refused_when_any_rank_differs(tmp_path, monkeypatch):
     last["equal"] = False
     with pytest.raises(ValueError, match="block-tp4"):
         _run_plot(_load("plot_vidu_s3_ws2"), tmp_path, monkeypatch, cells)
+
+
+def test_strict_series_needs_an_equal_a_proj_on_every_rank(tmp_path, monkeypatch):
+    """Equal block outputs do not show that the ``a_proj`` output itself is equal."""
+    pytest.importorskip("matplotlib")
+    plot, cells = _load("plot_vidu_s3_ws2"), _tp_cells()
+    [c for c in cells if c["cell"] == "strict-row-tp4"][-1]["equal"] = False
+    with pytest.raises(ValueError, match="strict-row-tp4"):
+        _run_plot(plot, tmp_path, monkeypatch, cells)
+
+
+def test_released_bars_are_not_clipped_or_called_bitwise(tmp_path, monkeypatch):
+    plt = pytest.importorskip("matplotlib.pyplot")
+    plot, shown = _load("plot_vidu_s3_ws2"), {}
+
+    def keep(fig):
+        ax = fig.axes[0]
+        shown.setdefault("top", ax.get_ylim()[1])
+        shown.setdefault("text", [t.get_text() for t in ax.texts])
+
+    monkeypatch.setattr(plt, "close", keep)
+    cells = _tp_cells()
+    for cell in cells:
+        if cell["cell"].startswith("released-row"):
+            cell["rows"][0]["mismatch"] = {"2": 0, "4": 90, "8": 99}.get(cell["cell"][-1], 0)
+    _run_plot(plot, tmp_path, monkeypatch, cells)
+    assert shown["top"] > 99
+    assert shown["text"] == ["0", "90%", "99%"] + ["0 (bitwise)"] * 3
 
 
 def test_missing_cell_is_an_error_not_zero_ms(tmp_path, monkeypatch):
@@ -114,6 +143,17 @@ def test_ep_charts_and_a_skipped_autograd_cell(tmp_path, monkeypatch):
         cells = _tp_cells() + _ep_cells(skip)
         names = _run_plot(plot, root, monkeypatch, cells, "--grad", "SRC")
         assert names == tp | {"ws2_ep_latency.png"} | (set() if skip else {"ws2_grad_error.png"})
+
+
+def test_autograd_chart_is_dropped_when_any_rank_skipped(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    done, skipped = _ep_cells()[-1], _ep_cells(True)[-1]
+    for i, order in enumerate(([done, skipped], [skipped, done])):
+        root = tmp_path / str(i)
+        root.mkdir()
+        cells = _tp_cells() + _ep_cells()[:-1] + order
+        names = _run_plot(_load("plot_vidu_s3_ws2"), root, monkeypatch, cells, "--grad", "SRC")
+        assert "ws2_grad_error.png" not in names and "ws2_ep_latency.png" in names
 
 
 def test_ep_chart_is_refused_when_a_gradient_differs(tmp_path, monkeypatch):
