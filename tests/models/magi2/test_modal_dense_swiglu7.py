@@ -424,3 +424,64 @@ def test_live_row03_official_layer0_dense_mlp_fwd_and_bwd() -> None:
         print(f"[row03 layer0.mlp bwd {name}] rel_l2={rel_l2:.6f} max/rms={max_over_rms:.4f}")
         assert rel_l2 <= 0.01
         assert max_over_rms <= 2.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+@pytest.mark.parametrize("shape", [(6144,), (8, 128), (64, 128)])
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
+def test_482b_direct_scale(shape, shared, input_dtype):
+    gen = torch.Generator(device="cuda").manual_seed(165408)
+    d = shape[-1]
+
+    def draw(*size):
+        return torch.randn(*size, device="cuda", generator=gen)
+
+    x = draw(513, *shape).to(input_dtype).requires_grad_()
+    w = draw(d if shared else 3 * d)
+    counts = (1, 256, 256)
+    out = mds.magi2_modality_rmsnorm(x, w, counts)
+    dtype = torch.bfloat16 if len(shape) == 1 else torch.float32
+    assert out.dtype == dtype
+    dy = draw(*out.shape).to(dtype)
+    dx = torch.autograd.grad(out, x, dy)[0]
+    gold_x = x.detach().double().requires_grad_()
+    normalized = gold_x * torch.rsqrt(gold_x.square().mean(-1, True) + 1e-6)
+    scales = w.double().view(-1, d).expand(3, d)
+    scale = torch.repeat_interleave(scales, torch.tensor(counts, device=x.device), dim=0)
+    if len(shape) == 2:
+        scale = scale[:, None, :]
+    ref = normalized * scale
+    torch.testing.assert_close(
+        out.double(), ref, **(WS1_RED_FP32 if dtype == torch.float32 else WS1_RED_BF16)
+    )
+    torch.testing.assert_close(
+        dx.double(),
+        torch.autograd.grad(ref, gold_x, dy.double())[0],
+        **(WS1_RED_FP32 if input_dtype == dtype == torch.float32 else WS1_RED_BF16),
+    )
+    assert not torch.equal(out, (normalized * (scale + 1)).to(dtype))
+    if not shared:
+        assert not torch.equal(out, mds.magi2_modality_rmsnorm(x, w.roll(d), counts))
+    for i, offset in enumerate((0, 1, 257)):
+        for n in (1, 257, 513):
+            rows = x[offset : offset + 1].detach().expand(n, *shape).contiguous().requires_grad_()
+            actual = mds.magi2_modality_rmsnorm(
+                rows, w, tuple(n if j == i else 0 for j in range(3))
+            )
+            grad = torch.autograd.grad(actual, rows, dy[offset : offset + 1].expand_as(actual))[0]
+            assert torch.equal(_bits(actual), _bits(out[offset : offset + 1].expand_as(actual)))
+            assert torch.equal(_bits(grad), _bits(dx[offset : offset + 1].expand_as(grad)))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_482b_rmsnorm_rejects_bad_layout():
+    x = torch.zeros(2, 8, 128, device="cuda")
+    w = torch.ones(128, device="cuda")
+    for counts in ((1, 0, 0), (1, -1, 2), (True, 1, 0)):
+        with pytest.raises(ValueError, match="counts"):
+            mds.magi2_modality_rmsnorm(x, w, counts)
+    with pytest.raises(ValueError, match="weights"):
+        mds.magi2_modality_rmsnorm(x, w.repeat(2), (1, 1, 0))
+    with pytest.raises(TypeError, match="FP32 weights"):
+        mds.magi2_modality_rmsnorm(x, w.bfloat16(), (1, 1, 0))

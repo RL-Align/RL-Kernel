@@ -120,12 +120,13 @@ class _SwiGLU7Fn(torch.autograd.Function):
         return dx, None, None, None
 
 
-class _ModalRMSNormBias1Fn(torch.autograd.Function):
+class _ModalRMSNormFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, eps, out_dtype):
+    def forward(ctx, x, weight, eps, out_dtype, add_one):
         x_c = x.detach().contiguous()
         w_c = weight.detach().contiguous()
-        y, rstd = triton_ops.rmsnorm_bias1_fwd(x_c, w_c, eps, out_dtype)
+        y, rstd = triton_ops.rmsnorm_bias1_fwd(x_c, w_c, eps, out_dtype, add_one=add_one)
+        ctx.add_one = add_one
         ctx.save_for_backward(x_c, w_c, rstd)
         ctx.dx_dtype = x_c.dtype
         return y
@@ -139,6 +140,7 @@ class _ModalRMSNormBias1Fn(torch.autograd.Function):
             grad_y.detach().contiguous(),
             rstd,
             need_dw=ctx.needs_input_grad[1],
+            add_one=ctx.add_one,
             dx_dtype=ctx.dx_dtype,
         )
         record_backward(
@@ -147,10 +149,10 @@ class _ModalRMSNormBias1Fn(torch.autograd.Function):
                 "rl_engine.backends.shared.triton.model_specific.magi2"
                 ".modal_dense_swiglu7._rmsnorm_bias1_bwd_rows_kernel"
             ),
-            impl="tiled_fp32_rmsnorm_bias1_bwd",
+            impl="tiled_fp32_rmsnorm_bias1_bwd" if ctx.add_one else "tiled_fp32_rmsnorm_bwd",
             family="cuda",
         )
-        return (dx if ctx.needs_input_grad[0] else None), dw, None, None
+        return (dx if ctx.needs_input_grad[0] else None), dw, None, None, None
 
 
 class _DetLinearNoBiasFn(torch.autograd.Function):
@@ -185,6 +187,44 @@ class _DetLinearNoBiasFn(torch.autograd.Function):
             family="cuda",
         )
         return dx, dw, None
+
+
+def magi2_modality_rmsnorm(
+    x: torch.Tensor, weight: torch.Tensor, rows_per_modality: tuple[int, int, int]
+) -> torch.Tensor:
+    """482B direct scale on video, audio and text rows in Miles modality order.
+
+    One flat FP32 vector is shared or three are concatenated. Normalize
+    each Q/K head independently and round only the branch pre-norm to BF16.
+    """
+    if not x.is_cuda or weight.device != x.device:
+        raise ValueError("MAGI-2 RMSNorm requires inputs on one CUDA device")
+    if x.dtype not in (torch.float32, torch.bfloat16) or weight.dtype != torch.float32:
+        raise TypeError("MAGI-2 RMSNorm expects FP32 or BF16 rows and FP32 weights")
+    if x.ndim == 2 and x.shape[1] == 6144:
+        dtype = torch.bfloat16
+    elif x.ndim == 3 and x.shape[1] in (8, 64) and x.shape[2] == 128:
+        dtype = torch.float32
+    else:
+        raise ValueError("Expected MAGI-2 hidden rows or Q/K heads")
+    d = x.shape[-1]
+    if weight.shape not in ((d,), (3 * d,)):
+        raise ValueError("Expected one shared or three modality weights")
+    if (
+        len(rows_per_modality) != 3
+        or any(type(n) is not int or n < 0 for n in rows_per_modality)
+        or sum(rows_per_modality) != len(x)
+    ):
+        raise ValueError("Expected video, audio and text counts covering all rows")
+
+    def norm(rows, w):
+        return _ModalRMSNormFn.apply(rows.reshape(-1, d), w, 1e-6, dtype, False).reshape(rows.shape)
+
+    if weight.numel() == d:
+        return norm(x, weight)
+    return torch.cat(
+        [norm(rows, w) for rows, w in zip(x.split(rows_per_modality), weight.chunk(3), strict=True)]
+    )
 
 
 def magi2_swiglu7(
@@ -241,7 +281,7 @@ def magi2_modal_dense_mlp(
         raise ValueError(f"modality_ids out of range [0, {num_m}], got [{min_m}, {max_m}]")
     if min_m == max_m or (min_m == num_m - 1 and max_m == num_m):
         m = min(min_m, num_m - 1)
-        xn = _ModalRMSNormBias1Fn.apply(x, norm_weights[m], float(eps), torch.bfloat16)
+        xn = _ModalRMSNormFn.apply(x, norm_weights[m], float(eps), torch.bfloat16, True)
         up = _DetLinearNoBiasFn.apply(xn, up_weights[m], torch.bfloat16)
         act = magi2_swiglu7(up, alpha=alpha, limit=limit, out_dtype=torch.bfloat16)
         return _DetLinearNoBiasFn.apply(act, down_weights[m], resolved_out)
@@ -257,7 +297,7 @@ def magi2_modal_dense_mlp(
     for m in active:
         cnt = counts[m]
         xm = x_sorted[offset : offset + cnt]
-        xn = _ModalRMSNormBias1Fn.apply(xm, norm_weights[m], float(eps), torch.bfloat16)
+        xn = _ModalRMSNormFn.apply(xm, norm_weights[m], float(eps), torch.bfloat16, True)
         up = _DetLinearNoBiasFn.apply(xn, up_weights[m], torch.bfloat16)
         act = magi2_swiglu7(up, alpha=alpha, limit=limit, out_dtype=torch.bfloat16)
         chunks.append(_DetLinearNoBiasFn.apply(act, down_weights[m], resolved_out))
@@ -266,4 +306,4 @@ def magi2_modal_dense_mlp(
     return torch.empty_like(out_sorted).index_copy(0, order, out_sorted)
 
 
-__all__ = ["CONTRACT", "magi2_modal_dense_mlp", "magi2_swiglu7"]
+__all__ = ["CONTRACT", "magi2_modality_rmsnorm", "magi2_modal_dense_mlp", "magi2_swiglu7"]
