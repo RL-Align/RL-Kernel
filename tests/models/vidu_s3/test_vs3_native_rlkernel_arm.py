@@ -103,3 +103,12 @@ def test_shadow_with_identical_kernels_reports_zero_distance():
     mod.flash_attn_func(q, k, v)
     row = stats.report()["per_engine_call"][0]
     assert row["max_abs"] == 0.0 and row["max_rel_l2"] == 0.0 and row["mean_equal_fraction"] == 1.0
+
+
+@pytest.mark.parametrize("out,ref", [(1.0, 0.0), (float("nan"), 1.0), (1.0, float("nan"))])
+def test_shadow_never_reports_an_undefined_distance_as_zero(out, ref):
+    b = arm.Bucket()
+    b.add(torch.zeros(4), torch.zeros(4))
+    assert b.max_rel_l2 == 0.0
+    b.add(torch.full((4,), out), torch.full((4,), ref))
+    assert b.max_rel_l2 == float("inf") and b.max_abs > 0

@@ -23,6 +23,7 @@ Pure Python plus torch: the engine is imported by the caller, not here.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -38,6 +39,15 @@ class ArmError(RuntimeError):
     """The engine called attention in a way the RL-Kernel arm does not cover."""
 
 
+def relative_l2(diff: float, ref: float) -> float:
+    """``diff / ref`` of two norms. Infinite, never zero, when it is undefined: a nonzero output
+    against a zero reference, or a NaN on either side."""
+    if diff == 0 and ref == 0:
+        return 0.0
+    rel = diff / ref if ref > 0 else math.inf
+    return math.inf if math.isnan(rel) else rel
+
+
 @dataclass
 class Bucket:
     calls: int = 0
@@ -50,10 +60,10 @@ class Bucket:
     def add(self, out: Tensor, ref: Tensor) -> None:
         a, b = out.float(), ref.float()
         diff = a - b
-        denom = float(b.norm())
-        rel = float(diff.norm()) / denom if denom > 0 else 0.0
+        rel = relative_l2(float(diff.norm()), float(b.norm()))
+        worst = float(diff.abs().max())
         self.compared += 1
-        self.max_abs = max(self.max_abs, float(diff.abs().max()))
+        self.max_abs = max(self.max_abs, math.inf if math.isnan(worst) else worst)
         self.max_rel_l2 = max(self.max_rel_l2, rel)
         self.sum_rel_l2 += rel
         self.equal_fraction_sum += float((out == ref).float().mean())
