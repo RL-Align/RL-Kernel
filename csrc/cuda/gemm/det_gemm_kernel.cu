@@ -473,12 +473,26 @@ bool launch_sm90(const nv_bf16* A, const nv_bf16* Bt, output_t* C,
   // enqueueing: a rejected launch would otherwise leave a sticky
   // cudaErrorNoKernelImageForDevice while the caller's naive fallback races this
   // kernel's stores into the same buffer.
-  cudaFuncAttributes func_attrs;
-  if (cudaFuncGetAttributes(&func_attrs, det_gemm_sm90_kernel<output_t, TRANSPOSE_OUTPUT>) !=
-      cudaSuccess) {
-    (void)cudaGetLastError();  // clear the probe's error
-    return false;
+  // Cross-arch availability probe, cached per device (invariant per
+  // (device, kernel instantiation)) so the hot forward path does not pay a CUDA
+  // runtime call on every launch. A rejected launch would otherwise leave a
+  // sticky cudaErrorNoKernelImageForDevice while the caller's naive fallback
+  // races this kernel's stores into the same buffer.
+  static int tc_cached_dev = -1;
+  static bool tc_cached_ok = false;
+  int tc_cur_dev = -1;
+  cudaGetDevice(&tc_cur_dev);
+  if (tc_cur_dev != tc_cached_dev) {
+    cudaFuncAttributes func_attrs;
+    tc_cached_ok =
+        cudaFuncGetAttributes(&func_attrs,
+                              det_gemm_sm90_kernel<output_t, TRANSPOSE_OUTPUT>) == cudaSuccess;
+    if (!tc_cached_ok) {
+      (void)cudaGetLastError();  // clear the probe's error
+    }
+    tc_cached_dev = tc_cur_dev;
   }
+  if (!tc_cached_ok) return false;
 
   CUtensorMap a_tmap, bt_tmap;
   det_gemm::init_tmap_noswizzle(&a_tmap, A, M, K, BM, BK);

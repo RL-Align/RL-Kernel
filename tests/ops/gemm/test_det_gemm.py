@@ -205,12 +205,30 @@ def _k_tree_gemm_sequential(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def _cuda_uses_tensor_core() -> bool:
-    return (
+    """Whether the TC kernel is compiled *and actually launchable* on this device.
+
+    A cross-arch build (e.g. sm_90a image on an sm_120 GPU) compiles
+    ``det_gemm_sm90_compiled()`` True while ``launch_sm90`` silently falls back to
+    the naive kernel, so testing compile flags alone would report TC coverage that
+    never runs. Confirm by checking that the TC forward differs from the naive
+    forward on an aligned random operand (on a real TC build they are not bitwise
+    equal; if they are, TC did not launch).
+    """
+    if not (
         hasattr(_C, "det_gemm_sm90_compiled")
         and bool(_C.det_gemm_sm90_compiled())
+        and hasattr(_C, "det_gemm_fwd_naive")
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability()[0] >= 9
-    )
+    ):
+        return False
+    try:
+        torch.manual_seed(0)
+        a = torch.randn(128, 512, device="cuda", dtype=torch.bfloat16)  # K%32==0
+        b = torch.randn(512, 256, device="cuda", dtype=torch.bfloat16)  # N%64==0
+        return not torch.equal(_C.det_gemm_fwd(a, b), _C.det_gemm_fwd_naive(a, b))
+    except Exception:
+        return False
 
 
 def _skip_reference_equality_for_tensor_core(name: str) -> None:
