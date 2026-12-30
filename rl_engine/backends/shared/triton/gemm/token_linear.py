@@ -92,9 +92,13 @@ def _gemm_config(device, m, n, k, a_stride, b_stride, dtype, fixed_tile=False):
         # One tile for every row count: the rows are M in the forward product and the
         # input gradient, and K in the weight gradient.
         # 8 warps: with 4, forward products with K not a multiple of 16 were slow on SM120.
-        sm90 = torch.cuda.get_device_capability(device) == (9, 0)
+        capability = torch.cuda.get_device_capability(device)
         bm, bn, bk, warps = 64, 128, 64, 8
-        stages = 5 if sm90 and k >= 5 * bk else 3
+        stages = 5 if capability == (9, 0) and k >= 5 * bk else 3
+        # The short action sequence gives dW a single K block. There is no
+        # next load to pipeline. Keep the same tile and reduction order.
+        if capability == (10, 0) and k <= bk:
+            stages = 1
     else:
         sm90 = torch.cuda.get_device_capability(device) == (9, 0)
         if m * n <= 64 * 128 * 128:

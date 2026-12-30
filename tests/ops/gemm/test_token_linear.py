@@ -320,6 +320,12 @@ def test_fixed_tile_ignores_row_count(monkeypatch, capability):
                         0, *shape, (1, 1), (1, 1), dtype, fixed_tile=fixed_tile
                     )
                     tiles[dtype, fixed_tile].add((params[-4:-1], warps))
+    # The SM100 action weight gradient needs only one iteration at K <= 64.
+    for k in (10, 64, 65):
+        _, _, _, stages = _gemm_config(
+            0, 4096, 1024, k, (1, 4096), (1024, 1), torch.bfloat16, fixed_tile=True
+        )
+        assert stages == (1 if capability == (10, 0) and k <= 64 else 3)
     _gemm_config.cache_clear()  # it holds answers for the patched card
     bf16, fp32, default = (tiles[product] for product in products)
     assert len(bf16) == 1 and len(fp32) == 1, (bf16, fp32)

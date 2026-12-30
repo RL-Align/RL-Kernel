@@ -35,8 +35,8 @@ By default the tile follows the output size M × N, so the row count can change
 it. Pass `fixed_tile=True` to keep the same tile for every row count.
 BF16 products then use one tile for every size: 64×128, K in ascending blocks of
 64, and 8 warps, in the forward product and in both gradient products. On SM90
-the pipeline stages of the weight gradient still follow the row count; they do not
-change the order of the sum. Only `backend="triton"` has this option;
+the pipeline is deeper for long reductions. SM100 uses one stage for a
+single K block (K ≤ 64). Neither changes the order of the sum. Only `backend="triton"` has this option;
 `backend="quack"` raises a `ValueError`.
 
 For aligned BF16 products, eager execution reuses a Triton launcher or a
