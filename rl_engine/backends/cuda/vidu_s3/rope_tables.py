@@ -94,9 +94,11 @@ def _vs3_phase_table(
             inside_token = token - first_token
             inside = (inside_token >= 0) & (inside_token < frames * area)
             if not PINNED:
-                t_pos = tl.where(inside, inside_token // area + first_frame, t_pos)
-            y_pos = tl.where(inside, (inside_token // width) % height, y_pos)
-            x_pos = tl.where(inside, inside_token % width, x_pos)
+                t_pos = tl.where(inside, inside_token // tl.maximum(area, 1) + first_frame, t_pos)
+            y_pos = tl.where(
+                inside, (inside_token // tl.maximum(width, 1)) % tl.maximum(height, 1), y_pos
+            )
+            x_pos = tl.where(inside, inside_token % tl.maximum(width, 1), x_pos)
             first_token += frames * area
             first_frame += frames
         position = tl.where(

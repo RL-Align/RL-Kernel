@@ -92,12 +92,16 @@ def test_runtime_check_strict_rejects_everything_off_the_allow_list():
     assert any("checkpoint" in m for m in P.check_runtime(P.STRICT, checkpoint="w4a8"))
     with pytest.raises(P.ProfileError):
         P.require(P.STRICT, attention=["sage_sm90"])
+    for check in (P.check_runtime, P.require):
+        with pytest.raises(P.ProfileError, match="unknown profile"):
+            check("released_w8a8")
 
 
 def test_performance_profile_allows_sage_but_not_bf16_gemm():
     kw = dict(gemm="w4a8", moe="w4a8", checkpoint="w4a8", collectives="quantized")
     assert P.check_runtime("released_w4a8", attention=["sage_sm90"], **kw) == []
-    assert P.check_runtime("released_w4a8", attention=["sage_sm90"], gemm="bf16") != []
+    bad = P.check_runtime("released_w4a8", attention=["sage_sm90"], **{**kw, "gemm": "bf16"})
+    assert len(bad) == 1 and "GEMM" in bad[0]
 
 
 def test_released_attention_table():
@@ -112,3 +116,17 @@ def test_released_attention_table():
 def test_describe_is_json_and_covers_every_profile():
     doc = json.loads(json.dumps(P.describe()))
     assert {d["name"] for d in doc} == set(P.PROFILES)
+
+
+def test_the_gate_checks_a_published_refiner_export(tmp_path):
+    from benchmarks.vidu_s3 import row05_profile_gate as G
+
+    def flag(root):
+        c = G.Checks()
+        G.real_root(c, root)
+        return {r["name"]: r["pass"] for r in c.rows}[
+            "refiner-avatar.strict_resolves_to_bf16_export"
+        ]
+
+    _ckpt(tmp_path, "refiner/avatar/bf16", "bf16", False)
+    assert flag(tmp_path)
