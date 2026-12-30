@@ -75,6 +75,11 @@ def avatar_positions(
     device: torch.device | str = "cpu",
 ) -> AvatarPositions:
     """Compacted positions: history at ``0..past-1``, the current chunk right after it."""
+    if len(reference_grids) >= max(cfg.reference_embeddings, 1):
+        raise ValueError(
+            f"{len(reference_grids)} reference grids need ids 1..{len(reference_grids)}, but "
+            f"r_embed has {cfg.reference_embeddings} rows (row 0 is the identity)"
+        )
     mode, d = cfg.numerics.rope_mode, cfg.head_dim
     h, w = grid
     interp = cfg.rope_interpolate_factor
@@ -126,8 +131,14 @@ def _cat(parts: Sequence[Tensor]) -> Tensor:
 def modulation_tables(
     cfg: ViduS3Config, w: Weights, embeddings: tuple[Tensor, ...], *, last: bool
 ) -> dict[str, Tensor]:
-    """``x_modulation`` ``[steps, 4, H]`` plus t=0 rows for caption/audio (``[4, H]``)."""
+    """``x_modulation`` ``[steps, 4, H]`` plus t=0 rows for caption/audio (``[4, H]``).
+
+    Like the released ``precompute_adaln``, the tables are built on the CPU, from the CPU
+    embeddings of ``timestep_embeddings`` and CPU copies of the modulation weights; the
+    caller moves them to the activation device.
+    """
     f = cfg.numerics.fp32_silu
+    w = {k: v.cpu() for k, v in w.items() if "_adamod." in k}
     tables = {
         "x": ops.adaln_table(
             embeddings,
