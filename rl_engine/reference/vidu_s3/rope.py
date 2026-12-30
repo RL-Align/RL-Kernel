@@ -180,6 +180,19 @@ def temporal_rotary(
     return RotaryPhases(torch.cos(angle).to(dtype), torch.sin(angle).to(dtype), (dim,))
 
 
+def _fma_with_grad(a: Tensor, b: Tensor, c: Tensor) -> Tensor:
+    """``fma_f32`` with the gradient of ``a * b + c``.
+
+    ``fma_f32`` corrects its rounding with ``torch.nextafter``, which has no backward in
+    PyTorch 2.10, so the correction is added as a constant.
+    """
+    value = (a.double() * b.double() + c.double()).float()
+    with torch.no_grad():
+        exact = fma_f32(a, b, c)
+        step = exact - value  # exact: zero or one FP32 ulp
+    return torch.where(exact != value, value + step, value)
+
+
 def apply_rotary(
     x: Tensor,
     phases: RotaryPhases,
@@ -228,7 +241,7 @@ def apply_rotary(
         if x.dtype != torch.float32:
             value = value.to(x.dtype).to(torch.float32)
     elif fused:
-        value = fma_f32(head, c, signed_other * s)
+        value = _fma_with_grad(head, c, signed_other * s)
     else:
         value = head * c + signed_other * s
     out = torch.cat((value, own[..., rot:]), dim=-1)
