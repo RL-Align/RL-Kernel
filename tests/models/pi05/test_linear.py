@@ -5,7 +5,6 @@
 import pytest
 import torch
 
-from rl_engine.backends.cuda.gemm.token_linear import token_linear
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.models.pi05.linear import project
 from rl_engine.validation.common.batch_invariance import bits_equal
@@ -42,6 +41,8 @@ def check(value, ref, judgment):
 
 @pytest.mark.parametrize("k,n,bias", SHAPES)
 def test_projection(k, n, bias):
+    from rl_engine.backends.cuda.gemm.token_linear import token_linear
+
     rng = torch.Generator(device="cuda").manual_seed(153805)
 
     def draw(*shape):
