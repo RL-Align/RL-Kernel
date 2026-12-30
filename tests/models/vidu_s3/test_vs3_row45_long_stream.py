@@ -322,6 +322,24 @@ def test_a_missing_or_reshaped_entry_is_an_infinite_drift():
     assert all(r["max_abs"] == float("inf") for r in rows)
 
 
+@pytest.mark.parametrize(
+    "other",
+    [torch.zeros(6), torch.zeros(2, 3, dtype=torch.int32)],
+    ids=["shape", "dtype"],
+)
+def test_equal_bytes_in_another_layout_are_an_infinite_drift(other):
+    ref = L.HostLedger()
+    ref.record(torch.zeros(2, 3), chunk=0, stream="video", name="hidden")
+    got, kept = L.DriftLedger(ref), L.HostLedger("replay")
+    for ledger in (got, kept):
+        ledger.record(other, chunk=0, stream="video", name="hidden")
+    assert ref.entries[0].digest == got.entries[0].digest
+    row = L.chunk_drift(ref, got, [0])[0]
+    assert row == L.chunk_drift(ref, kept, [0])[0]
+    assert (row["entries_differing"], row["max_abs"]) == (1, float("inf"))
+    assert L.layer_drift(got, 0) == [float("inf")]
+
+
 # ----------------------------------------------------------------------------- Editing updates
 
 

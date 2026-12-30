@@ -99,8 +99,13 @@ class DriftLedger(Ledger):
         super().record(t, chunk=chunk, step=step, layer=layer, stream=stream, name=name)
         mine = self.entries[-1]
         ref = self._index.get(mine.key)
-        if ref is not None and ref.digest != mine.digest:
+        if ref is not None and _layout(ref) != _layout(mine):
             self.diffs[mine.key] = _difference(self.reference, ref, t)
+
+
+def _layout(e: Entry) -> tuple:
+    """What two equal entries share: the digest covers the bytes only, not their layout."""
+    return e.dtype, e.shape, e.digest
 
 
 def _difference(reference: Ledger, entry: Entry, t: Tensor | None) -> tuple[float, float]:
@@ -167,7 +172,7 @@ def _pool(
     latent = None if final is None else 0.0
     for e in entries:
         c = cand.get(e.key)
-        if c is not None and (c.dtype, c.shape, c.digest) == (e.dtype, e.shape, e.digest):
+        if c is not None and _layout(c) == _layout(e):
             continue
         if c is None:
             total, largest = math.inf, math.inf
