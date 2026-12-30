@@ -249,77 +249,87 @@ def test_glm54_top8_empty_experts_reordered_tokens_and_grouped_gemm():
     counts = plan.expert_offsets[1:] - plan.expert_offsets[:-1]
     assert int((counts == 0).sum().item()) >= num_experts - allowed.numel()
 
-    # Dispatch and execute grouped GEMM per expert (skipping empty experts).
-    x_rows, p_s, _ = dispatch(x, weights, plan)
-    y_rows = torch.empty_like(x_rows, dtype=torch.float32)
-    offsets_cpu = plan.expert_offsets.cpu().tolist()
-    for e in range(num_experts):
-        lo, hi = offsets_cpu[e], offsets_cpu[e + 1]
-        if lo == hi:
-            continue
-        ye = (x_rows[lo:hi].float() @ w_experts[e].float().t()) * p_s[lo:hi].unsqueeze(-1)
-        y_rows[lo:hi] = ye
+    # Pin FP32 matmul precision (TF32 disabled) so the FP32 grouped-GEMM reference is
+    # reproducible regardless of ambient process-global TF32 settings.
+    prev_matmul_prec = torch.get_float32_matmul_precision()
+    prev_allow_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        # Dispatch and execute grouped GEMM per expert (skipping empty experts).
+        x_rows, p_s, _ = dispatch(x, weights, plan)
+        y_rows = torch.empty_like(x_rows, dtype=torch.float32)
+        offsets_cpu = plan.expert_offsets.cpu().tolist()
+        for e in range(num_experts):
+            lo, hi = offsets_cpu[e], offsets_cpu[e + 1]
+            if lo == hi:
+                continue
+            ye = (x_rows[lo:hi].float() @ w_experts[e].float().t()) * p_s[lo:hi].unsqueeze(-1)
+            y_rows[lo:hi] = ye
 
-    out_cuda = combine_cuda(y_rows, plan, shared, res)
-    out_gold = combine(y_rows, plan, shared, res)
-    assert torch.equal(out_cuda.view(torch.int16), out_gold.view(torch.int16))
+        out_cuda = combine_cuda(y_rows, plan, shared, res)
+        out_gold = combine(y_rows, plan, shared, res)
+        assert torch.equal(out_cuda.view(torch.int16), out_gold.view(torch.int16))
 
-    # Reordered token batch matches bitwise after unshuffling.
-    perm_tok = torch.randperm(tokens, generator=g, device="cuda")
-    inv_tok = perm_tok.argsort()
-    plan_shuf = build_plan_cuda(ids[perm_tok], num_experts, top_k=GLM54_TOP_K)
-    x_rows_s, p_s_s, _ = dispatch(x[perm_tok], weights[perm_tok], plan_shuf)
-    y_rows_s = torch.empty_like(x_rows_s, dtype=torch.float32)
-    off_s = plan_shuf.expert_offsets.cpu().tolist()
-    for e in range(num_experts):
-        lo, hi = off_s[e], off_s[e + 1]
-        if lo == hi:
-            continue
-        y_rows_s[lo:hi] = (x_rows_s[lo:hi].float() @ w_experts[e].float().t()) * p_s_s[
-            lo:hi
-        ].unsqueeze(-1)
-    out_shuf = combine_cuda(y_rows_s, plan_shuf, shared[perm_tok], res[perm_tok])
-    assert torch.equal(out_shuf[inv_tok].view(torch.int16), out_cuda.view(torch.int16))
+        # Reordered token batch matches bitwise after unshuffling.
+        perm_tok = torch.randperm(tokens, generator=g, device="cuda")
+        inv_tok = perm_tok.argsort()
+        plan_shuf = build_plan_cuda(ids[perm_tok], num_experts, top_k=GLM54_TOP_K)
+        x_rows_s, p_s_s, _ = dispatch(x[perm_tok], weights[perm_tok], plan_shuf)
+        y_rows_s = torch.empty_like(x_rows_s, dtype=torch.float32)
+        off_s = plan_shuf.expert_offsets.cpu().tolist()
+        for e in range(num_experts):
+            lo, hi = off_s[e], off_s[e + 1]
+            if lo == hi:
+                continue
+            y_rows_s[lo:hi] = (x_rows_s[lo:hi].float() @ w_experts[e].float().t()) * p_s_s[
+                lo:hi
+            ].unsqueeze(-1)
+        out_shuf = combine_cuda(y_rows_s, plan_shuf, shared[perm_tok], res[perm_tok])
+        assert torch.equal(out_shuf[inv_tok].view(torch.int16), out_cuda.view(torch.int16))
 
-    # Backward fan-in and route-weight gradients are exact & batch invariant.
-    dy = torch.randn(tokens, hidden, generator=g, device="cuda")
-    dy_rows = combine_backward(dy, plan)
-    dx_rows = torch.empty_like(dy_rows)
-    dp_s = torch.empty_like(p_s)
-    for e in range(num_experts):
-        lo, hi = offsets_cpu[e], offsets_cpu[e + 1]
-        if lo == hi:
-            continue
-        raw_ye = x_rows[lo:hi].float() @ w_experts[e].float().t()
-        dx_rows[lo:hi] = (dy_rows[lo:hi] * p_s[lo:hi].unsqueeze(-1)) @ w_experts[e].float()
-        dp_s[lo:hi] = (dy_rows[lo:hi] * raw_ye).sum(dim=-1)
+        # Backward fan-in and route-weight gradients are exact & batch invariant.
+        dy = torch.randn(tokens, hidden, generator=g, device="cuda")
+        dy_rows = combine_backward(dy, plan)
+        dx_rows = torch.empty_like(dy_rows)
+        dp_s = torch.empty_like(p_s)
+        for e in range(num_experts):
+            lo, hi = offsets_cpu[e], offsets_cpu[e + 1]
+            if lo == hi:
+                continue
+            raw_ye = x_rows[lo:hi].float() @ w_experts[e].float().t()
+            dx_rows[lo:hi] = (dy_rows[lo:hi] * p_s[lo:hi].unsqueeze(-1)) @ w_experts[e].float()
+            dp_s[lo:hi] = (dy_rows[lo:hi] * raw_ye).sum(dim=-1)
 
-    dx_shared = torch.randn(tokens, hidden, generator=g, device="cuda")
-    dx_cuda = dispatch_backward_cuda(dx_rows, plan, dx_shared)
-    dx_gold = dispatch_backward(dx_rows, plan, dx_shared)
-    assert torch.equal(dx_cuda.view(torch.int32), dx_gold.view(torch.int32))
-    dp_w = weights_backward(dp_s, plan)
-    assert dp_w.shape == (tokens, GLM54_TOP_K) and torch.isfinite(dp_w).all()
+        dx_shared = torch.randn(tokens, hidden, generator=g, device="cuda")
+        dx_cuda = dispatch_backward_cuda(dx_rows, plan, dx_shared)
+        dx_gold = dispatch_backward(dx_rows, plan, dx_shared)
+        assert torch.equal(dx_cuda.view(torch.int32), dx_gold.view(torch.int32))
+        dp_w = weights_backward(dp_s, plan)
+        assert dp_w.shape == (tokens, GLM54_TOP_K) and torch.isfinite(dp_w).all()
 
-    # Cross-check hand-accumulated dx_cuda (routed part) and dp_w against PyTorch FP64 autograd.
-    x_ref = x.double().requires_grad_(True)
-    w_ref = weights.double().requires_grad_(True)
-    y_ref = torch.zeros((tokens, hidden), device="cuda", dtype=torch.float64)
-    for t_idx in range(tokens):
-        for s_idx in range(GLM54_TOP_K):
-            e_id = int(ids[t_idx, s_idx].item())
-            y_ref[t_idx] = y_ref[t_idx] + w_ref[t_idx, s_idx] * (
-                x_ref[t_idx] @ w_experts[e_id].double().t()
-            )
-    dx_routed_ref, dp_w_ref = torch.autograd.grad(y_ref, (x_ref, w_ref), dy.double())
-    dx_routed_cuda = dispatch_backward_cuda(dx_rows, plan, None)
-    torch.testing.assert_close(dx_routed_cuda, dx_routed_ref.float(), atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(dp_w, dp_w_ref.float(), atol=1e-4, rtol=1e-4)
-    # Negative controls: zero and negated gradients must fail decisively.
-    for actual, ref in ((dx_routed_cuda, dx_routed_ref), (dp_w, dp_w_ref)):
-        for bad in (torch.zeros_like(actual), -actual):
-            with pytest.raises(AssertionError):
-                torch.testing.assert_close(bad, ref.float(), atol=1e-4, rtol=1e-4)
+        # Cross-check hand-accumulated dx_cuda (routed part) and dp_w against PyTorch FP64 autograd.
+        x_ref = x.double().requires_grad_(True)
+        w_ref = weights.double().requires_grad_(True)
+        y_ref = torch.zeros((tokens, hidden), device="cuda", dtype=torch.float64)
+        for t_idx in range(tokens):
+            for s_idx in range(GLM54_TOP_K):
+                e_id = int(ids[t_idx, s_idx].item())
+                y_ref[t_idx] = y_ref[t_idx] + w_ref[t_idx, s_idx] * (
+                    x_ref[t_idx] @ w_experts[e_id].double().t()
+                )
+        dx_routed_ref, dp_w_ref = torch.autograd.grad(y_ref, (x_ref, w_ref), dy.double())
+        dx_routed_cuda = dispatch_backward_cuda(dx_rows, plan, None)
+        torch.testing.assert_close(dx_routed_cuda, dx_routed_ref.float(), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(dp_w, dp_w_ref.float(), atol=1e-4, rtol=1e-4)
+        # Negative controls: zero and negated gradients must fail decisively.
+        for actual, ref in ((dx_routed_cuda, dx_routed_ref), (dp_w, dp_w_ref)):
+            for bad in (torch.zeros_like(actual), -actual):
+                with pytest.raises(AssertionError):
+                    torch.testing.assert_close(bad, ref.float(), atol=1e-4, rtol=1e-4)
+    finally:
+        torch.set_float32_matmul_precision(prev_matmul_prec)
+        torch.backends.cuda.matmul.allow_tf32 = prev_allow_tf32
 
     # Two distinct visits with different routing tables keep independent plans & outputs.
     ids_v1 = _ids_k(tokens, GLM54_TOP_K, 909, num_experts)
@@ -419,3 +429,59 @@ def test_moe_slot_sum_rejects_nonempty_tokens_with_empty_rows():
     out = torch.empty((2, 128), device="cuda", dtype=torch.float32)
     with pytest.raises(RuntimeError, match="rows must be non-empty"):
         ext.moe_slot_sum(rows, inv, None, None, out)
+
+
+@pytest.mark.skipif(not _ready() or not _plan_cuda_ready(), reason="moe_route_plan build")
+@pytest.mark.parametrize("row_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+def test_moe_slot_sum_zero_hidden_dim_early_return(row_dtype, out_dtype):
+    """T > 0, H == 0 must early-return cleanly instead of launching with grid.y == 0."""
+    from rl_engine.kernels.ops.cuda.moe import build_plan_cuda, slot_sum_cuda
+    from rl_engine.kernels.ops.pytorch.moe.route_plan import GLM54_TOP_K
+
+    tokens = 8
+    ids = _ids_k(tokens, GLM54_TOP_K, 1403)
+    plan = build_plan_cuda(ids, E, top_k=GLM54_TOP_K)
+    rows = torch.empty((tokens * GLM54_TOP_K, 0), device="cuda", dtype=row_dtype)
+    shared = torch.empty((tokens, 0), device="cuda", dtype=row_dtype)
+    residual = torch.empty((tokens, 0), device="cuda", dtype=torch.bfloat16)
+
+    for sh, res in ((None, None), (shared, residual)):
+        got = slot_sum_cuda(rows, plan, sh, res, out_dtype)
+        ref = slot_sum(rows, plan, sh, res, out_dtype)
+        assert got.shape == (tokens, 0) and got.dtype == out_dtype
+        assert torch.equal(got, ref)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(
+    not (_ready() and torch.cuda.device_count() >= 2),
+    reason="requires CUDA rl_engine._C and >= 2 GPUs for cross-device validation",
+)
+def test_moe_slot_sum_rejects_cross_device_operands():
+    """Every operand (rows, inv, shared, residual) must reside on out.device()."""
+    import rl_engine._C as ext
+
+    d0 = torch.device("cuda:0")
+    d1 = torch.device("cuda:1")
+    for tokens in (4, 0):
+        rows0 = torch.zeros((tokens * 8, 64), device=d0, dtype=torch.bfloat16)
+        inv0 = torch.zeros((tokens, 8), device=d0, dtype=torch.int64)
+        shared0 = torch.zeros((tokens, 64), device=d0, dtype=torch.bfloat16)
+        res0 = torch.zeros((tokens, 64), device=d0, dtype=torch.bfloat16)
+        out0 = torch.empty((tokens, 64), device=d0, dtype=torch.bfloat16)
+
+        with pytest.raises(RuntimeError, match="rows and out must reside on the same CUDA device"):
+            ext.moe_slot_sum(rows0.to(d1), inv0, shared0, res0, out0)
+        with pytest.raises(RuntimeError, match="inv and out must reside on the same CUDA device"):
+            ext.moe_slot_sum(rows0, inv0.to(d1), shared0, res0, out0)
+        with pytest.raises(
+            RuntimeError, match="shared and out must reside on the same CUDA device"
+        ):
+            ext.moe_slot_sum(rows0, inv0, shared0.to(d1), res0, out0)
+        with pytest.raises(
+            RuntimeError, match="residual and out must reside on the same CUDA device"
+        ):
+            ext.moe_slot_sum(rows0, inv0, shared0, res0.to(d1), out0)
+        with pytest.raises(RuntimeError, match="same CUDA device"):
+            ext.moe_slot_sum(rows0, inv0, shared0, res0, out0.to(d1))

@@ -107,7 +107,7 @@ void check_rows(const torch::Tensor& t, const char* name) {
                   (t.scalar_type() == torch::kFloat32 || t.scalar_type() == torch::kBFloat16),
               "moe_slot_sum: ", name, " must be FP32/BF16 [n, H] with unit column stride");
   const int64_t align = t.scalar_type() == torch::kFloat32 ? 4 : 8;
-  TORCH_CHECK(t.size(0) == 0 || (t.stride(0) % align == 0 &&
+  TORCH_CHECK(t.numel() == 0 || (t.stride(0) % align == 0 &&
                                  reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0),
               "moe_slot_sum: ", name, " rows must be 16-byte aligned");
 }
@@ -173,10 +173,14 @@ void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Te
                   std::optional<torch::Tensor> residual, torch::Tensor out) {
   check_rows(rows, "rows");
   check_rows(out, "out");
+  TORCH_CHECK(rows.device() == out.device(),
+              "moe_slot_sum: rows and out must reside on the same CUDA device");
   TORCH_CHECK(inv.is_cuda() && inv.scalar_type() == torch::kInt64 && inv.is_contiguous() &&
                   inv.dim() == 2 && inv.size(1) >= 1 &&
                   inv.size(1) <= std::numeric_limits<int>::max(),
               "moe_slot_sum: inv must be contiguous int64 [T, K] with 1 <= K <= INT_MAX");
+  TORCH_CHECK(inv.device() == out.device(),
+              "moe_slot_sum: inv and out must reside on the same CUDA device");
   const int64_t tokens = inv.size(0);
   TORCH_CHECK(tokens == 0 || rows.size(0) > 0,
               "moe_slot_sum: rows must be non-empty when tokens > 0");
@@ -186,6 +190,8 @@ void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Te
               " (gridDim.y <= 65535), and H equal to rows'");
   if (shared.has_value()) {
     check_rows(*shared, "shared");
+    TORCH_CHECK(shared->device() == out.device(),
+                "moe_slot_sum: shared and out must reside on the same CUDA device");
     TORCH_CHECK(shared->size(0) == tokens && shared->size(1) == out.size(1),
                 "moe_slot_sum: shared must be [T, H]");
   }
@@ -193,13 +199,15 @@ void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Te
   int64_t residual_stride = 0;
   if (residual.has_value()) {
     check_rows(*residual, "residual");
+    TORCH_CHECK(residual->device() == out.device(),
+                "moe_slot_sum: residual and out must reside on the same CUDA device");
     TORCH_CHECK(residual->scalar_type() == torch::kBFloat16 && residual->size(0) == tokens &&
                     residual->size(1) == out.size(1),
                 "moe_slot_sum: residual must be BF16 [T, H]");
     residual_ptr = reinterpret_cast<const __nv_bfloat16*>(residual->data_ptr());
     residual_stride = residual->stride(0);
   }
-  if (tokens == 0) return;
+  if (tokens == 0 || out.size(1) == 0) return;
   const c10::cuda::CUDAGuard guard(out.device());
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if (rows.scalar_type() == torch::kFloat32) {
