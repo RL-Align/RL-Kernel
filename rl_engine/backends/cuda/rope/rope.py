@@ -73,6 +73,13 @@ def _restore_rope(out_2d: Tensor, x: Tensor, positions: Tensor) -> Tensor:
 class _RoPEFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: Tensor, positions: Tensor, theta: float) -> Tensor:
+        # Validate the head-dim / positions contract even for empty inputs (the
+        # ``numel == 0`` fast path below would otherwise bypass ``_rope_table``'s
+        # checks, e.g. silently accepting an odd head_dim on a zero-element tensor).
+        if x.shape[-1] % 2 != 0:
+            raise ValueError(f"RoPE head_dim must be even, got {x.shape[-1]}")
+        if positions.dim() not in (1, 2):
+            raise ValueError(f"positions must be [S] or [B, S], got shape {tuple(positions.shape)}")
         if x.numel() == 0:
             # Empty S=0 / B=0 / D=0 inputs would hit ``% table_len`` (division by
             # zero) or ``reshape(-1, 0)`` before the C++ zero-grid guard, so

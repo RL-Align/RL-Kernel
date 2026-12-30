@@ -335,6 +335,8 @@ class TestCandidateRoPELayouts:
 
         if not _EXT_AVAILABLE or not hasattr(_C, "rope_apply_sm90"):
             pytest.skip("rope_apply_sm90 not compiled")
+        if torch.cuda.get_device_capability()[0] not in (9, 12):
+            pytest.skip("rope_apply_sm90 image requires an SM90/SM120 device")
         # n_rows == 0 with a valid sequence length exercises the <<<0, threads>>>
         # launch path; it must return early instead of leaving a sticky CUDA error.
         x = torch.empty(0, QWEN3_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
@@ -371,6 +373,20 @@ def test_cuda_rope_empty_inputs_return_shaped_empty(x_shape, pos):
     out = op.forward(x, pos().cuda(), theta=QWEN3_THETA)
     assert out.shape == x.shape
     assert out.dtype == x.dtype
+
+
+def test_cuda_rope_empty_input_still_validates_head_dim():
+    # The empty-input fast path must not bypass the even-head-dim contract.
+    from rl_engine.backends.cuda.rope.rope import RoPESM90Op
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if torch.cuda.get_device_capability()[0] not in (9, 12):
+        pytest.skip("RoPESM90Op requires SM90/SM120")
+    op = RoPESM90Op()
+    x = torch.empty(1, 2, 0, 3, device="cuda", dtype=torch.bfloat16)  # odd head_dim, empty
+    with pytest.raises(ValueError, match="head_dim must be even"):
+        op.forward(x, torch.empty(0, dtype=torch.long, device="cuda"), theta=QWEN3_THETA)
 
 
 # ---------------------------------------------------------------------------
