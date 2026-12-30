@@ -153,7 +153,7 @@ accumulation described above.
 - Tests: `tests/ops/gemm/test_h3_ffn_down.py`,
   `tests/backends/shared/triton/gemm/test_h3_down_backend.py`,
   `tests/benchmarks/test_h3_down_report.py` and
-  `tests/validation/operators/test_h3_down_{fixture,tooling}.py`.
+  `tests/validation/operators/test_h3_{projection_fixture,down_tooling}.py`.
 
 ## Reproduction and remaining qualification
 
@@ -176,7 +176,8 @@ python3.10 -m venv .venv
 source .venv/bin/activate
 python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
 python -m pip install -r requirements/h3-down.txt
-python tools/weights/prepare_h3_down_fixture.py --rows 129 --output ${FIXTURE_ROOT}/h3-down-fixture.pt
+python tools/weights/prepare_h3_projection_fixture.py --operator h3_ffn_down_gemm --rows 129 \
+  --output ${FIXTURE_ROOT}/h3-down-fixture.pt
 H3_FIXTURE=${FIXTURE_ROOT}/h3-down-fixture.pt bash ci/scripts/run_h3_down_h100.sh smoke
 python tools/validation/operators/validate_h3_ffn_down.py --seed 420 --repeats 5 \
   --rows 1,31,32,33,127,128,129,256,513,1024,2048,4096,8192,16385,24577,32768 \
