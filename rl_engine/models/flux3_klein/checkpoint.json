@@ -1,0 +1,2243 @@
+{
+  "repository": "black-forest-labs/flux-3-image-klein-base",
+  "revision": "617a460237d514f6affc64684ca4e7fb2edecd5c",
+  "license": {
+    "id": "flux-kommunity-license",
+    "name": "FLUX Kommunity License",
+    "url": "https://huggingface.co/black-forest-labs/flux-3-image-klein-base/blob/617a460237d514f6affc64684ca4e7fb2edecd5c/LICENSE.md"
+  },
+  "files": {
+    ".gitattributes": {
+      "size": 1732,
+      "sha256": "79ffe9e1916d4cf950cb5431e58b78b555915d6074d7abea539b6a98d5f66fa7"
+    },
+    "LICENSE.md": {
+      "size": 19593,
+      "sha256": "100a3a5af8f1a2943dca0d127671bcaa93ad894a63330825219f1a0a44451f22"
+    },
+    "NOTICE.md": {
+      "size": 330,
+      "sha256": "a12f7eb0cab87ed210ffb0921425589a1c88abded6ba0c4285b4d32cbaf5f35c"
+    },
+    "ae.safetensors": {
+      "size": 336211292,
+      "sha256": "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3"
+    },
+    "config.json": {
+      "size": 805,
+      "sha256": "89cc799ddb8c0f5a60104d9312824c37cecb923e6a08dfe30a70e4fa2e850535"
+    },
+    "launch-gallery.jpg": {
+      "size": 6537996,
+      "sha256": "0c6efa4c1cae8648a3d491431dd77c507979e309f655fb0c44bd1c827f8d5f9f"
+    },
+    "manifest.json": {
+      "size": 404,
+      "sha256": "f79410b5b24d0a9a41dd7038eaa9af39353794bc2e7ee9cdcc5859826280377b"
+    },
+    "model.safetensors": {
+      "size": 11076957072,
+      "sha256": "5c921759dc03663dbb67df11d8e3d317d2d5b893b31b969c95dc77ebf861b19c"
+    },
+    "teaser.jpg": {
+      "size": 1094632,
+      "sha256": "e83954f766bdf993f7a3115bdb3181ba29dfda89b2c9a5d75de612499e760db0"
+    },
+    "text_encoder/LICENSE": {
+      "size": 11357,
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    "text_encoder/README.md": {
+      "size": 7133,
+      "sha256": "a884e5e78f7d6f7bfe237f909dbc41a126542e259dc79d8ab33cc8980580ff79"
+    },
+    "text_encoder/chat_template.json": {
+      "size": 5502,
+      "sha256": "6f8a6a55027e3da5160105556cda5dd69f6423f1c32645f6730d32de7773d0c4"
+    },
+    "text_encoder/config.json": {
+      "size": 1505,
+      "sha256": "edac7703329133edfc53e46ac0081835144c99d7eebf28b71c732694d435224d"
+    },
+    "text_encoder/generation_config.json": {
+      "size": 269,
+      "sha256": "8469742d1fce0de951c8909b26a2c0c0d8490837ce476efb114da9e0cefc4d44"
+    },
+    "text_encoder/merges.txt": {
+      "size": 1671839,
+      "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+    },
+    "text_encoder/model-00001-of-00002.safetensors": {
+      "size": 4967229296,
+      "sha256": "30a01a0556622645a3cce87b655bbbbbc1f170c196099f1b666c93202c3339a9"
+    },
+    "text_encoder/model-00002-of-00002.safetensors": {
+      "size": 3908490048,
+      "sha256": "046296a2a387efb43b0c997d5833c789604d168834f6e0d3064bf7bb13d002a6"
+    },
+    "text_encoder/model.safetensors.index.json": {
+      "size": 64742,
+      "sha256": "58a7841d7bff2548dd91577d216274a83cf1b500bc6a534b809d6c1b1707cf2b"
+    },
+    "text_encoder/preprocessor_config.json": {
+      "size": 390,
+      "sha256": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"
+    },
+    "text_encoder/tokenizer.json": {
+      "size": 7032403,
+      "sha256": "a5d85b6dcc535e6b93115a9ef287e6132fdbf30270da6218194ba742261173c7"
+    },
+    "text_encoder/tokenizer_config.json": {
+      "size": 10868,
+      "sha256": "c2da771801886ad9ae98181793ffd3dfb7f1af30f6f7c6a4e15d7dbba52e2399"
+    },
+    "text_encoder/video_preprocessor_config.json": {
+      "size": 385,
+      "sha256": "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"
+    },
+    "text_encoder/vocab.json": {
+      "size": 2776833,
+      "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+    },
+    "transformer/config.json": {
+      "size": 416,
+      "sha256": "bdebcf6b591b456742fe579f65978fd7bcffa459ef003ad668edac393d37e7b5"
+    },
+    "transformer/diffusion_pytorch_model-00001-of-00002.safetensors": {
+      "size": 9887081880,
+      "sha256": "160026c6235e6a10842208d4f4077fd51018cdc525b57e69385a783d7a4d4b43"
+    },
+    "transformer/diffusion_pytorch_model-00002-of-00002.safetensors": {
+      "size": 1189878064,
+      "sha256": "1b4a893a94561112c9cfc2d69f4043d6686e012b050a9c7149d064e23d92413a"
+    },
+    "transformer/diffusion_pytorch_model.safetensors.index.json": {
+      "size": 37747,
+      "sha256": "16253e59b96211abaf36f46a3d3b6e175f3532e0118028b9d40b3bfbe4561907"
+    },
+    "vae/config.json": {
+      "size": 808,
+      "sha256": "66564b3cd3f3f3ce5ce3cd4df72f1de883b242c7f338e27d420fe5ddcb0a6ed9"
+    },
+    "vae/diffusion_pytorch_model.safetensors": {
+      "size": 336213556,
+      "sha256": "d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5"
+    },
+    "variants/fp8r/config.json": {
+      "size": 807,
+      "sha256": "09eca89ea7721ce2002c39be0e2ac57000894536b046f1bf7fd794e0945a5356"
+    },
+    "variants/fp8r/hf_quant_config.json": {
+      "size": 1377,
+      "sha256": "3ac69dfb2f59149a303ded08f93ca9edc497ee701aefd1ece3b95d96a43c7e45"
+    },
+    "variants/fp8r/manifest.json": {
+      "size": 1815,
+      "sha256": "4a63f76d763d91364ec497cb3391a6c257eaf5c60161ba05aacf4ccf431c617c"
+    },
+    "variants/fp8r/model.safetensors": {
+      "size": 6250501712,
+      "sha256": "60de5b577f26b6bc3cf4823c180406f888416caec9474265c82d71cc4b515241"
+    },
+    "variants/nvfp4/config.json": {
+      "size": 808,
+      "sha256": "b220b36d76f4d9c32cb016d528681a63f7582933114215643988b8a703e61ab6"
+    },
+    "variants/nvfp4/hf_quant_config.json": {
+      "size": 2723,
+      "sha256": "e89e3d65189332d04f1cd488e1a742229b5a849791c48a514a236a05a3e06ab0"
+    },
+    "variants/nvfp4/manifest.json": {
+      "size": 3916,
+      "sha256": "5c258d202b53e08301df6e2e69521a67c05074c3382f979a36cde7684b493390"
+    },
+    "variants/nvfp4/model.safetensors": {
+      "size": 5257226696,
+      "sha256": "fa3341c15644cbcbae9416c40349b82d8dc20bdd9224a64f4d63818b1116df3e"
+    }
+  },
+  "tensor_shapes": {
+    "content_mode_blocks.image.0.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.0.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.0.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "content_mode_blocks.image.0.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "content_mode_blocks.image.0.norm.key_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image.0.norm.query_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image.0.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.0.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.1.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.1.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.1.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "content_mode_blocks.image.1.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "content_mode_blocks.image.1.norm.key_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image.1.norm.query_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image.1.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.1.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.2.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.2.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.2.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "content_mode_blocks.image.2.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "content_mode_blocks.image.2.norm.key_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image.2.norm.query_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image.2.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.2.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.3.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.3.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.3.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "content_mode_blocks.image.3.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "content_mode_blocks.image.3.norm.key_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image.3.norm.query_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image.3.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.3.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.4.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.4.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.4.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "content_mode_blocks.image.4.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "content_mode_blocks.image.4.norm.key_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image.4.norm.query_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image.4.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image.4.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.0.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.0.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.0.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "content_mode_blocks.image_cond.0.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "content_mode_blocks.image_cond.0.norm.key_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image_cond.0.norm.query_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image_cond.0.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.0.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.1.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.1.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.1.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "content_mode_blocks.image_cond.1.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "content_mode_blocks.image_cond.1.norm.key_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image_cond.1.norm.query_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image_cond.1.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.1.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.2.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.2.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.2.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "content_mode_blocks.image_cond.2.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "content_mode_blocks.image_cond.2.norm.key_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image_cond.2.norm.query_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image_cond.2.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.2.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.3.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.3.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.3.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "content_mode_blocks.image_cond.3.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "content_mode_blocks.image_cond.3.norm.key_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image_cond.3.norm.query_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image_cond.3.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.3.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.4.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.4.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.4.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "content_mode_blocks.image_cond.4.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "content_mode_blocks.image_cond.4.norm.key_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image_cond.4.norm.query_norm.scale": [
+      128
+    ],
+    "content_mode_blocks.image_cond.4.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "content_mode_blocks.image_cond.4.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "early_stream_modulations.image.lin.weight": [
+      9216,
+      3072
+    ],
+    "early_stream_modulations.image_cond.lin.weight": [
+      9216,
+      3072
+    ],
+    "early_stream_modulations.txt.lin.weight": [
+      9216,
+      3072
+    ],
+    "emb_in.image.weight": [
+      3072,
+      128
+    ],
+    "emb_in.image_cond.weight": [
+      3072,
+      128
+    ],
+    "final_layer.image.adaLN_modulation.1.weight": [
+      6144,
+      3072
+    ],
+    "final_layer.image.linear.weight": [
+      128,
+      3072
+    ],
+    "single_blocks.0.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.0.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.0.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.0.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.0.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.0.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.0.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.0.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.1.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.1.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.1.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.1.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.1.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.1.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.1.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.1.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.10.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.10.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.10.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.10.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.10.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.10.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.10.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.10.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.11.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.11.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.11.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.11.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.11.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.11.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.11.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.11.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.12.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.12.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.12.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.12.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.12.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.12.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.12.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.12.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.13.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.13.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.13.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.13.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.13.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.13.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.13.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.13.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.14.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.14.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.14.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.14.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.14.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.14.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.14.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.14.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.15.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.15.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.15.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.15.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.15.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.15.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.15.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.15.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.16.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.16.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.16.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.16.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.16.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.16.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.16.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.16.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.17.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.17.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.17.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.17.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.17.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.17.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.17.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.17.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.18.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.18.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.18.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.18.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.18.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.18.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.18.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.18.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.19.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.19.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.19.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.19.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.19.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.19.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.19.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.19.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.2.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.2.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.2.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.2.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.2.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.2.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.2.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.2.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.20.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.20.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.20.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.20.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.20.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.20.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.20.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.20.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.21.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.21.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.21.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.21.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.21.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.21.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.21.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.21.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.22.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.22.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.22.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.22.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.22.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.22.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.22.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.22.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.23.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.23.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.23.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.23.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.23.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.23.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.23.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.23.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.24.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.24.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.24.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.24.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.24.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.24.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.24.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.24.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.25.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.25.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.25.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.25.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.25.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.25.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.25.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.25.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.26.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.26.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.26.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.26.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.26.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.26.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.26.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.26.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.27.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.27.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.27.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.27.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.27.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.27.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.27.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.27.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.3.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.3.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.3.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.3.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.3.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.3.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.3.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.3.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.4.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.4.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.4.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.4.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.4.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.4.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.4.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.4.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.5.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.5.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.5.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.5.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.5.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.5.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.5.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.5.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.6.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.6.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.6.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.6.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.6.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.6.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.6.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.6.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.7.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.7.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.7.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.7.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.7.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.7.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.7.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.7.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.8.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.8.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.8.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.8.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.8.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.8.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.8.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.8.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.9.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.9.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.9.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "single_blocks.9.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "single_blocks.9.norm.key_norm.scale": [
+      128
+    ],
+    "single_blocks.9.norm.query_norm.scale": [
+      128
+    ],
+    "single_blocks.9.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_blocks.9.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "single_stream_modulations.image.lin.weight": [
+      9216,
+      3072
+    ],
+    "single_stream_modulations.image_cond.lin.weight": [
+      9216,
+      3072
+    ],
+    "single_stream_modulations.txt.lin.weight": [
+      9216,
+      3072
+    ],
+    "time_in.in_layer.weight": [
+      3072,
+      256
+    ],
+    "time_in.out_layer.weight": [
+      3072,
+      3072
+    ],
+    "txt_in.weight": [
+      3072,
+      20480
+    ],
+    "txt_mode_blocks.0.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.0.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.0.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "txt_mode_blocks.0.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "txt_mode_blocks.0.norm.key_norm.scale": [
+      128
+    ],
+    "txt_mode_blocks.0.norm.query_norm.scale": [
+      128
+    ],
+    "txt_mode_blocks.0.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.0.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.1.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.1.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.1.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "txt_mode_blocks.1.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "txt_mode_blocks.1.norm.key_norm.scale": [
+      128
+    ],
+    "txt_mode_blocks.1.norm.query_norm.scale": [
+      128
+    ],
+    "txt_mode_blocks.1.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.1.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.2.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.2.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.2.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "txt_mode_blocks.2.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "txt_mode_blocks.2.norm.key_norm.scale": [
+      128
+    ],
+    "txt_mode_blocks.2.norm.query_norm.scale": [
+      128
+    ],
+    "txt_mode_blocks.2.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.2.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.3.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.3.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.3.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "txt_mode_blocks.3.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "txt_mode_blocks.3.norm.key_norm.scale": [
+      128
+    ],
+    "txt_mode_blocks.3.norm.query_norm.scale": [
+      128
+    ],
+    "txt_mode_blocks.3.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.3.v_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.4.attn_out.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.4.k_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.4.mlp_in.weight": [
+      18432,
+      3072
+    ],
+    "txt_mode_blocks.4.mlp_out.weight": [
+      3072,
+      9216
+    ],
+    "txt_mode_blocks.4.norm.key_norm.scale": [
+      128
+    ],
+    "txt_mode_blocks.4.norm.query_norm.scale": [
+      128
+    ],
+    "txt_mode_blocks.4.q_proj.weight": [
+      3072,
+      3072
+    ],
+    "txt_mode_blocks.4.v_proj.weight": [
+      3072,
+      3072
+    ]
+  },
+  "bf16_tensors": [
+    "content_mode_blocks.image.0.attn_out.weight",
+    "content_mode_blocks.image.0.k_proj.weight",
+    "content_mode_blocks.image.0.mlp_in.weight",
+    "content_mode_blocks.image.0.mlp_out.weight",
+    "content_mode_blocks.image.0.norm.key_norm.scale",
+    "content_mode_blocks.image.0.norm.query_norm.scale",
+    "content_mode_blocks.image.0.q_proj.weight",
+    "content_mode_blocks.image.0.v_proj.weight",
+    "content_mode_blocks.image.1.attn_out.weight",
+    "content_mode_blocks.image.1.k_proj.weight",
+    "content_mode_blocks.image.1.mlp_in.weight",
+    "content_mode_blocks.image.1.mlp_out.weight",
+    "content_mode_blocks.image.1.norm.key_norm.scale",
+    "content_mode_blocks.image.1.norm.query_norm.scale",
+    "content_mode_blocks.image.1.q_proj.weight",
+    "content_mode_blocks.image.1.v_proj.weight",
+    "content_mode_blocks.image.2.attn_out.weight",
+    "content_mode_blocks.image.2.k_proj.weight",
+    "content_mode_blocks.image.2.mlp_in.weight",
+    "content_mode_blocks.image.2.mlp_out.weight",
+    "content_mode_blocks.image.2.norm.key_norm.scale",
+    "content_mode_blocks.image.2.norm.query_norm.scale",
+    "content_mode_blocks.image.2.q_proj.weight",
+    "content_mode_blocks.image.2.v_proj.weight",
+    "content_mode_blocks.image.3.attn_out.weight",
+    "content_mode_blocks.image.3.k_proj.weight",
+    "content_mode_blocks.image.3.mlp_in.weight",
+    "content_mode_blocks.image.3.mlp_out.weight",
+    "content_mode_blocks.image.3.norm.key_norm.scale",
+    "content_mode_blocks.image.3.norm.query_norm.scale",
+    "content_mode_blocks.image.3.q_proj.weight",
+    "content_mode_blocks.image.3.v_proj.weight",
+    "content_mode_blocks.image.4.attn_out.weight",
+    "content_mode_blocks.image.4.k_proj.weight",
+    "content_mode_blocks.image.4.mlp_in.weight",
+    "content_mode_blocks.image.4.mlp_out.weight",
+    "content_mode_blocks.image.4.norm.key_norm.scale",
+    "content_mode_blocks.image.4.norm.query_norm.scale",
+    "content_mode_blocks.image.4.q_proj.weight",
+    "content_mode_blocks.image.4.v_proj.weight",
+    "content_mode_blocks.image_cond.0.attn_out.weight",
+    "content_mode_blocks.image_cond.0.k_proj.weight",
+    "content_mode_blocks.image_cond.0.mlp_in.weight",
+    "content_mode_blocks.image_cond.0.mlp_out.weight",
+    "content_mode_blocks.image_cond.0.norm.key_norm.scale",
+    "content_mode_blocks.image_cond.0.norm.query_norm.scale",
+    "content_mode_blocks.image_cond.0.q_proj.weight",
+    "content_mode_blocks.image_cond.0.v_proj.weight",
+    "content_mode_blocks.image_cond.1.attn_out.weight",
+    "content_mode_blocks.image_cond.1.k_proj.weight",
+    "content_mode_blocks.image_cond.1.mlp_in.weight",
+    "content_mode_blocks.image_cond.1.mlp_out.weight",
+    "content_mode_blocks.image_cond.1.norm.key_norm.scale",
+    "content_mode_blocks.image_cond.1.norm.query_norm.scale",
+    "content_mode_blocks.image_cond.1.q_proj.weight",
+    "content_mode_blocks.image_cond.1.v_proj.weight",
+    "content_mode_blocks.image_cond.2.attn_out.weight",
+    "content_mode_blocks.image_cond.2.k_proj.weight",
+    "content_mode_blocks.image_cond.2.mlp_in.weight",
+    "content_mode_blocks.image_cond.2.mlp_out.weight",
+    "content_mode_blocks.image_cond.2.norm.key_norm.scale",
+    "content_mode_blocks.image_cond.2.norm.query_norm.scale",
+    "content_mode_blocks.image_cond.2.q_proj.weight",
+    "content_mode_blocks.image_cond.2.v_proj.weight",
+    "content_mode_blocks.image_cond.3.attn_out.weight",
+    "content_mode_blocks.image_cond.3.k_proj.weight",
+    "content_mode_blocks.image_cond.3.mlp_in.weight",
+    "content_mode_blocks.image_cond.3.mlp_out.weight",
+    "content_mode_blocks.image_cond.3.norm.key_norm.scale",
+    "content_mode_blocks.image_cond.3.norm.query_norm.scale",
+    "content_mode_blocks.image_cond.3.q_proj.weight",
+    "content_mode_blocks.image_cond.3.v_proj.weight",
+    "content_mode_blocks.image_cond.4.attn_out.weight",
+    "content_mode_blocks.image_cond.4.k_proj.weight",
+    "content_mode_blocks.image_cond.4.mlp_in.weight",
+    "content_mode_blocks.image_cond.4.mlp_out.weight",
+    "content_mode_blocks.image_cond.4.norm.key_norm.scale",
+    "content_mode_blocks.image_cond.4.norm.query_norm.scale",
+    "content_mode_blocks.image_cond.4.q_proj.weight",
+    "content_mode_blocks.image_cond.4.v_proj.weight",
+    "early_stream_modulations.image.lin.weight",
+    "early_stream_modulations.image_cond.lin.weight",
+    "early_stream_modulations.txt.lin.weight",
+    "emb_in.image.weight",
+    "emb_in.image_cond.weight",
+    "final_layer.image.adaLN_modulation.1.weight",
+    "final_layer.image.linear.weight",
+    "single_blocks.0.attn_out.weight",
+    "single_blocks.0.k_proj.weight",
+    "single_blocks.0.mlp_in.weight",
+    "single_blocks.0.mlp_out.weight",
+    "single_blocks.0.norm.key_norm.scale",
+    "single_blocks.0.norm.query_norm.scale",
+    "single_blocks.0.q_proj.weight",
+    "single_blocks.0.v_proj.weight",
+    "single_blocks.1.attn_out.weight",
+    "single_blocks.1.k_proj.weight",
+    "single_blocks.1.mlp_in.weight",
+    "single_blocks.1.mlp_out.weight",
+    "single_blocks.1.norm.key_norm.scale",
+    "single_blocks.1.norm.query_norm.scale",
+    "single_blocks.1.q_proj.weight",
+    "single_blocks.1.v_proj.weight",
+    "single_blocks.10.attn_out.weight",
+    "single_blocks.10.k_proj.weight",
+    "single_blocks.10.mlp_in.weight",
+    "single_blocks.10.mlp_out.weight",
+    "single_blocks.10.norm.key_norm.scale",
+    "single_blocks.10.norm.query_norm.scale",
+    "single_blocks.10.q_proj.weight",
+    "single_blocks.10.v_proj.weight",
+    "single_blocks.11.attn_out.weight",
+    "single_blocks.11.k_proj.weight",
+    "single_blocks.11.mlp_in.weight",
+    "single_blocks.11.mlp_out.weight",
+    "single_blocks.11.norm.key_norm.scale",
+    "single_blocks.11.norm.query_norm.scale",
+    "single_blocks.11.q_proj.weight",
+    "single_blocks.11.v_proj.weight",
+    "single_blocks.12.attn_out.weight",
+    "single_blocks.12.k_proj.weight",
+    "single_blocks.12.mlp_in.weight",
+    "single_blocks.12.mlp_out.weight",
+    "single_blocks.12.norm.key_norm.scale",
+    "single_blocks.12.norm.query_norm.scale",
+    "single_blocks.12.q_proj.weight",
+    "single_blocks.12.v_proj.weight",
+    "single_blocks.13.attn_out.weight",
+    "single_blocks.13.k_proj.weight",
+    "single_blocks.13.mlp_in.weight",
+    "single_blocks.13.mlp_out.weight",
+    "single_blocks.13.norm.key_norm.scale",
+    "single_blocks.13.norm.query_norm.scale",
+    "single_blocks.13.q_proj.weight",
+    "single_blocks.13.v_proj.weight",
+    "single_blocks.14.attn_out.weight",
+    "single_blocks.14.k_proj.weight",
+    "single_blocks.14.mlp_in.weight",
+    "single_blocks.14.mlp_out.weight",
+    "single_blocks.14.norm.key_norm.scale",
+    "single_blocks.14.norm.query_norm.scale",
+    "single_blocks.14.q_proj.weight",
+    "single_blocks.14.v_proj.weight",
+    "single_blocks.15.attn_out.weight",
+    "single_blocks.15.k_proj.weight",
+    "single_blocks.15.mlp_in.weight",
+    "single_blocks.15.mlp_out.weight",
+    "single_blocks.15.norm.key_norm.scale",
+    "single_blocks.15.norm.query_norm.scale",
+    "single_blocks.15.q_proj.weight",
+    "single_blocks.15.v_proj.weight",
+    "single_blocks.16.attn_out.weight",
+    "single_blocks.16.k_proj.weight",
+    "single_blocks.16.mlp_in.weight",
+    "single_blocks.16.mlp_out.weight",
+    "single_blocks.16.norm.key_norm.scale",
+    "single_blocks.16.norm.query_norm.scale",
+    "single_blocks.16.q_proj.weight",
+    "single_blocks.16.v_proj.weight",
+    "single_blocks.17.attn_out.weight",
+    "single_blocks.17.k_proj.weight",
+    "single_blocks.17.mlp_in.weight",
+    "single_blocks.17.mlp_out.weight",
+    "single_blocks.17.norm.key_norm.scale",
+    "single_blocks.17.norm.query_norm.scale",
+    "single_blocks.17.q_proj.weight",
+    "single_blocks.17.v_proj.weight",
+    "single_blocks.18.attn_out.weight",
+    "single_blocks.18.k_proj.weight",
+    "single_blocks.18.mlp_in.weight",
+    "single_blocks.18.mlp_out.weight",
+    "single_blocks.18.norm.key_norm.scale",
+    "single_blocks.18.norm.query_norm.scale",
+    "single_blocks.18.q_proj.weight",
+    "single_blocks.18.v_proj.weight",
+    "single_blocks.19.attn_out.weight",
+    "single_blocks.19.k_proj.weight",
+    "single_blocks.19.mlp_in.weight",
+    "single_blocks.19.mlp_out.weight",
+    "single_blocks.19.norm.key_norm.scale",
+    "single_blocks.19.norm.query_norm.scale",
+    "single_blocks.19.q_proj.weight",
+    "single_blocks.19.v_proj.weight",
+    "single_blocks.2.attn_out.weight",
+    "single_blocks.2.k_proj.weight",
+    "single_blocks.2.mlp_in.weight",
+    "single_blocks.2.mlp_out.weight",
+    "single_blocks.2.norm.key_norm.scale",
+    "single_blocks.2.norm.query_norm.scale",
+    "single_blocks.2.q_proj.weight",
+    "single_blocks.2.v_proj.weight",
+    "single_blocks.20.attn_out.weight",
+    "single_blocks.20.k_proj.weight",
+    "single_blocks.20.mlp_in.weight",
+    "single_blocks.20.mlp_out.weight",
+    "single_blocks.20.norm.key_norm.scale",
+    "single_blocks.20.norm.query_norm.scale",
+    "single_blocks.20.q_proj.weight",
+    "single_blocks.20.v_proj.weight",
+    "single_blocks.21.attn_out.weight",
+    "single_blocks.21.k_proj.weight",
+    "single_blocks.21.mlp_in.weight",
+    "single_blocks.21.mlp_out.weight",
+    "single_blocks.21.norm.key_norm.scale",
+    "single_blocks.21.norm.query_norm.scale",
+    "single_blocks.21.q_proj.weight",
+    "single_blocks.21.v_proj.weight",
+    "single_blocks.22.attn_out.weight",
+    "single_blocks.22.k_proj.weight",
+    "single_blocks.22.mlp_in.weight",
+    "single_blocks.22.mlp_out.weight",
+    "single_blocks.22.norm.key_norm.scale",
+    "single_blocks.22.norm.query_norm.scale",
+    "single_blocks.22.q_proj.weight",
+    "single_blocks.22.v_proj.weight",
+    "single_blocks.23.attn_out.weight",
+    "single_blocks.23.k_proj.weight",
+    "single_blocks.23.mlp_in.weight",
+    "single_blocks.23.mlp_out.weight",
+    "single_blocks.23.norm.key_norm.scale",
+    "single_blocks.23.norm.query_norm.scale",
+    "single_blocks.23.q_proj.weight",
+    "single_blocks.23.v_proj.weight",
+    "single_blocks.24.attn_out.weight",
+    "single_blocks.24.k_proj.weight",
+    "single_blocks.24.mlp_in.weight",
+    "single_blocks.24.mlp_out.weight",
+    "single_blocks.24.norm.key_norm.scale",
+    "single_blocks.24.norm.query_norm.scale",
+    "single_blocks.24.q_proj.weight",
+    "single_blocks.24.v_proj.weight",
+    "single_blocks.25.attn_out.weight",
+    "single_blocks.25.k_proj.weight",
+    "single_blocks.25.mlp_in.weight",
+    "single_blocks.25.mlp_out.weight",
+    "single_blocks.25.norm.key_norm.scale",
+    "single_blocks.25.norm.query_norm.scale",
+    "single_blocks.25.q_proj.weight",
+    "single_blocks.25.v_proj.weight",
+    "single_blocks.26.attn_out.weight",
+    "single_blocks.26.k_proj.weight",
+    "single_blocks.26.mlp_in.weight",
+    "single_blocks.26.mlp_out.weight",
+    "single_blocks.26.norm.key_norm.scale",
+    "single_blocks.26.norm.query_norm.scale",
+    "single_blocks.26.q_proj.weight",
+    "single_blocks.26.v_proj.weight",
+    "single_blocks.27.attn_out.weight",
+    "single_blocks.27.k_proj.weight",
+    "single_blocks.27.mlp_in.weight",
+    "single_blocks.27.mlp_out.weight",
+    "single_blocks.27.norm.key_norm.scale",
+    "single_blocks.27.norm.query_norm.scale",
+    "single_blocks.27.q_proj.weight",
+    "single_blocks.27.v_proj.weight",
+    "single_blocks.3.attn_out.weight",
+    "single_blocks.3.k_proj.weight",
+    "single_blocks.3.mlp_in.weight",
+    "single_blocks.3.mlp_out.weight",
+    "single_blocks.3.norm.key_norm.scale",
+    "single_blocks.3.norm.query_norm.scale",
+    "single_blocks.3.q_proj.weight",
+    "single_blocks.3.v_proj.weight",
+    "single_blocks.4.attn_out.weight",
+    "single_blocks.4.k_proj.weight",
+    "single_blocks.4.mlp_in.weight",
+    "single_blocks.4.mlp_out.weight",
+    "single_blocks.4.norm.key_norm.scale",
+    "single_blocks.4.norm.query_norm.scale",
+    "single_blocks.4.q_proj.weight",
+    "single_blocks.4.v_proj.weight",
+    "single_blocks.5.attn_out.weight",
+    "single_blocks.5.k_proj.weight",
+    "single_blocks.5.mlp_in.weight",
+    "single_blocks.5.mlp_out.weight",
+    "single_blocks.5.norm.key_norm.scale",
+    "single_blocks.5.norm.query_norm.scale",
+    "single_blocks.5.q_proj.weight",
+    "single_blocks.5.v_proj.weight",
+    "single_blocks.6.attn_out.weight",
+    "single_blocks.6.k_proj.weight",
+    "single_blocks.6.mlp_in.weight",
+    "single_blocks.6.mlp_out.weight",
+    "single_blocks.6.norm.key_norm.scale",
+    "single_blocks.6.norm.query_norm.scale",
+    "single_blocks.6.q_proj.weight",
+    "single_blocks.6.v_proj.weight",
+    "single_blocks.7.attn_out.weight",
+    "single_blocks.7.k_proj.weight",
+    "single_blocks.7.mlp_in.weight",
+    "single_blocks.7.mlp_out.weight",
+    "single_blocks.7.norm.key_norm.scale",
+    "single_blocks.7.norm.query_norm.scale",
+    "single_blocks.7.q_proj.weight",
+    "single_blocks.7.v_proj.weight",
+    "single_blocks.8.attn_out.weight",
+    "single_blocks.8.k_proj.weight",
+    "single_blocks.8.mlp_in.weight",
+    "single_blocks.8.mlp_out.weight",
+    "single_blocks.8.norm.key_norm.scale",
+    "single_blocks.8.norm.query_norm.scale",
+    "single_blocks.8.q_proj.weight",
+    "single_blocks.8.v_proj.weight",
+    "single_blocks.9.attn_out.weight",
+    "single_blocks.9.k_proj.weight",
+    "single_blocks.9.mlp_in.weight",
+    "single_blocks.9.mlp_out.weight",
+    "single_blocks.9.norm.key_norm.scale",
+    "single_blocks.9.norm.query_norm.scale",
+    "single_blocks.9.q_proj.weight",
+    "single_blocks.9.v_proj.weight",
+    "single_stream_modulations.image.lin.weight",
+    "single_stream_modulations.image_cond.lin.weight",
+    "single_stream_modulations.txt.lin.weight",
+    "time_in.in_layer.weight",
+    "time_in.out_layer.weight",
+    "txt_in.weight",
+    "txt_mode_blocks.0.attn_out.weight",
+    "txt_mode_blocks.0.k_proj.weight",
+    "txt_mode_blocks.0.mlp_in.weight",
+    "txt_mode_blocks.0.mlp_out.weight",
+    "txt_mode_blocks.0.norm.key_norm.scale",
+    "txt_mode_blocks.0.norm.query_norm.scale",
+    "txt_mode_blocks.0.q_proj.weight",
+    "txt_mode_blocks.0.v_proj.weight",
+    "txt_mode_blocks.1.attn_out.weight",
+    "txt_mode_blocks.1.k_proj.weight",
+    "txt_mode_blocks.1.mlp_in.weight",
+    "txt_mode_blocks.1.mlp_out.weight",
+    "txt_mode_blocks.1.norm.key_norm.scale",
+    "txt_mode_blocks.1.norm.query_norm.scale",
+    "txt_mode_blocks.1.q_proj.weight",
+    "txt_mode_blocks.1.v_proj.weight",
+    "txt_mode_blocks.2.attn_out.weight",
+    "txt_mode_blocks.2.k_proj.weight",
+    "txt_mode_blocks.2.mlp_in.weight",
+    "txt_mode_blocks.2.mlp_out.weight",
+    "txt_mode_blocks.2.norm.key_norm.scale",
+    "txt_mode_blocks.2.norm.query_norm.scale",
+    "txt_mode_blocks.2.q_proj.weight",
+    "txt_mode_blocks.2.v_proj.weight",
+    "txt_mode_blocks.3.attn_out.weight",
+    "txt_mode_blocks.3.k_proj.weight",
+    "txt_mode_blocks.3.mlp_in.weight",
+    "txt_mode_blocks.3.mlp_out.weight",
+    "txt_mode_blocks.3.norm.key_norm.scale",
+    "txt_mode_blocks.3.norm.query_norm.scale",
+    "txt_mode_blocks.3.q_proj.weight",
+    "txt_mode_blocks.3.v_proj.weight",
+    "txt_mode_blocks.4.attn_out.weight",
+    "txt_mode_blocks.4.k_proj.weight",
+    "txt_mode_blocks.4.mlp_in.weight",
+    "txt_mode_blocks.4.mlp_out.weight",
+    "txt_mode_blocks.4.norm.key_norm.scale",
+    "txt_mode_blocks.4.norm.query_norm.scale",
+    "txt_mode_blocks.4.q_proj.weight",
+    "txt_mode_blocks.4.v_proj.weight"
+  ],
+  "text_to_image_tensors": [
+    "content_mode_blocks.image.0.attn_out.weight",
+    "content_mode_blocks.image.0.k_proj.weight",
+    "content_mode_blocks.image.0.mlp_in.weight",
+    "content_mode_blocks.image.0.mlp_out.weight",
+    "content_mode_blocks.image.0.norm.key_norm.scale",
+    "content_mode_blocks.image.0.norm.query_norm.scale",
+    "content_mode_blocks.image.0.q_proj.weight",
+    "content_mode_blocks.image.0.v_proj.weight",
+    "content_mode_blocks.image.1.attn_out.weight",
+    "content_mode_blocks.image.1.k_proj.weight",
+    "content_mode_blocks.image.1.mlp_in.weight",
+    "content_mode_blocks.image.1.mlp_out.weight",
+    "content_mode_blocks.image.1.norm.key_norm.scale",
+    "content_mode_blocks.image.1.norm.query_norm.scale",
+    "content_mode_blocks.image.1.q_proj.weight",
+    "content_mode_blocks.image.1.v_proj.weight",
+    "content_mode_blocks.image.2.attn_out.weight",
+    "content_mode_blocks.image.2.k_proj.weight",
+    "content_mode_blocks.image.2.mlp_in.weight",
+    "content_mode_blocks.image.2.mlp_out.weight",
+    "content_mode_blocks.image.2.norm.key_norm.scale",
+    "content_mode_blocks.image.2.norm.query_norm.scale",
+    "content_mode_blocks.image.2.q_proj.weight",
+    "content_mode_blocks.image.2.v_proj.weight",
+    "content_mode_blocks.image.3.attn_out.weight",
+    "content_mode_blocks.image.3.k_proj.weight",
+    "content_mode_blocks.image.3.mlp_in.weight",
+    "content_mode_blocks.image.3.mlp_out.weight",
+    "content_mode_blocks.image.3.norm.key_norm.scale",
+    "content_mode_blocks.image.3.norm.query_norm.scale",
+    "content_mode_blocks.image.3.q_proj.weight",
+    "content_mode_blocks.image.3.v_proj.weight",
+    "content_mode_blocks.image.4.attn_out.weight",
+    "content_mode_blocks.image.4.k_proj.weight",
+    "content_mode_blocks.image.4.mlp_in.weight",
+    "content_mode_blocks.image.4.mlp_out.weight",
+    "content_mode_blocks.image.4.norm.key_norm.scale",
+    "content_mode_blocks.image.4.norm.query_norm.scale",
+    "content_mode_blocks.image.4.q_proj.weight",
+    "content_mode_blocks.image.4.v_proj.weight",
+    "early_stream_modulations.image.lin.weight",
+    "early_stream_modulations.txt.lin.weight",
+    "emb_in.image.weight",
+    "final_layer.image.adaLN_modulation.1.weight",
+    "final_layer.image.linear.weight",
+    "single_blocks.0.attn_out.weight",
+    "single_blocks.0.k_proj.weight",
+    "single_blocks.0.mlp_in.weight",
+    "single_blocks.0.mlp_out.weight",
+    "single_blocks.0.norm.key_norm.scale",
+    "single_blocks.0.norm.query_norm.scale",
+    "single_blocks.0.q_proj.weight",
+    "single_blocks.0.v_proj.weight",
+    "single_blocks.1.attn_out.weight",
+    "single_blocks.1.k_proj.weight",
+    "single_blocks.1.mlp_in.weight",
+    "single_blocks.1.mlp_out.weight",
+    "single_blocks.1.norm.key_norm.scale",
+    "single_blocks.1.norm.query_norm.scale",
+    "single_blocks.1.q_proj.weight",
+    "single_blocks.1.v_proj.weight",
+    "single_blocks.10.attn_out.weight",
+    "single_blocks.10.k_proj.weight",
+    "single_blocks.10.mlp_in.weight",
+    "single_blocks.10.mlp_out.weight",
+    "single_blocks.10.norm.key_norm.scale",
+    "single_blocks.10.norm.query_norm.scale",
+    "single_blocks.10.q_proj.weight",
+    "single_blocks.10.v_proj.weight",
+    "single_blocks.11.attn_out.weight",
+    "single_blocks.11.k_proj.weight",
+    "single_blocks.11.mlp_in.weight",
+    "single_blocks.11.mlp_out.weight",
+    "single_blocks.11.norm.key_norm.scale",
+    "single_blocks.11.norm.query_norm.scale",
+    "single_blocks.11.q_proj.weight",
+    "single_blocks.11.v_proj.weight",
+    "single_blocks.12.attn_out.weight",
+    "single_blocks.12.k_proj.weight",
+    "single_blocks.12.mlp_in.weight",
+    "single_blocks.12.mlp_out.weight",
+    "single_blocks.12.norm.key_norm.scale",
+    "single_blocks.12.norm.query_norm.scale",
+    "single_blocks.12.q_proj.weight",
+    "single_blocks.12.v_proj.weight",
+    "single_blocks.13.attn_out.weight",
+    "single_blocks.13.k_proj.weight",
+    "single_blocks.13.mlp_in.weight",
+    "single_blocks.13.mlp_out.weight",
+    "single_blocks.13.norm.key_norm.scale",
+    "single_blocks.13.norm.query_norm.scale",
+    "single_blocks.13.q_proj.weight",
+    "single_blocks.13.v_proj.weight",
+    "single_blocks.14.attn_out.weight",
+    "single_blocks.14.k_proj.weight",
+    "single_blocks.14.mlp_in.weight",
+    "single_blocks.14.mlp_out.weight",
+    "single_blocks.14.norm.key_norm.scale",
+    "single_blocks.14.norm.query_norm.scale",
+    "single_blocks.14.q_proj.weight",
+    "single_blocks.14.v_proj.weight",
+    "single_blocks.15.attn_out.weight",
+    "single_blocks.15.k_proj.weight",
+    "single_blocks.15.mlp_in.weight",
+    "single_blocks.15.mlp_out.weight",
+    "single_blocks.15.norm.key_norm.scale",
+    "single_blocks.15.norm.query_norm.scale",
+    "single_blocks.15.q_proj.weight",
+    "single_blocks.15.v_proj.weight",
+    "single_blocks.16.attn_out.weight",
+    "single_blocks.16.k_proj.weight",
+    "single_blocks.16.mlp_in.weight",
+    "single_blocks.16.mlp_out.weight",
+    "single_blocks.16.norm.key_norm.scale",
+    "single_blocks.16.norm.query_norm.scale",
+    "single_blocks.16.q_proj.weight",
+    "single_blocks.16.v_proj.weight",
+    "single_blocks.17.attn_out.weight",
+    "single_blocks.17.k_proj.weight",
+    "single_blocks.17.mlp_in.weight",
+    "single_blocks.17.mlp_out.weight",
+    "single_blocks.17.norm.key_norm.scale",
+    "single_blocks.17.norm.query_norm.scale",
+    "single_blocks.17.q_proj.weight",
+    "single_blocks.17.v_proj.weight",
+    "single_blocks.18.attn_out.weight",
+    "single_blocks.18.k_proj.weight",
+    "single_blocks.18.mlp_in.weight",
+    "single_blocks.18.mlp_out.weight",
+    "single_blocks.18.norm.key_norm.scale",
+    "single_blocks.18.norm.query_norm.scale",
+    "single_blocks.18.q_proj.weight",
+    "single_blocks.18.v_proj.weight",
+    "single_blocks.19.attn_out.weight",
+    "single_blocks.19.k_proj.weight",
+    "single_blocks.19.mlp_in.weight",
+    "single_blocks.19.mlp_out.weight",
+    "single_blocks.19.norm.key_norm.scale",
+    "single_blocks.19.norm.query_norm.scale",
+    "single_blocks.19.q_proj.weight",
+    "single_blocks.19.v_proj.weight",
+    "single_blocks.2.attn_out.weight",
+    "single_blocks.2.k_proj.weight",
+    "single_blocks.2.mlp_in.weight",
+    "single_blocks.2.mlp_out.weight",
+    "single_blocks.2.norm.key_norm.scale",
+    "single_blocks.2.norm.query_norm.scale",
+    "single_blocks.2.q_proj.weight",
+    "single_blocks.2.v_proj.weight",
+    "single_blocks.20.attn_out.weight",
+    "single_blocks.20.k_proj.weight",
+    "single_blocks.20.mlp_in.weight",
+    "single_blocks.20.mlp_out.weight",
+    "single_blocks.20.norm.key_norm.scale",
+    "single_blocks.20.norm.query_norm.scale",
+    "single_blocks.20.q_proj.weight",
+    "single_blocks.20.v_proj.weight",
+    "single_blocks.21.attn_out.weight",
+    "single_blocks.21.k_proj.weight",
+    "single_blocks.21.mlp_in.weight",
+    "single_blocks.21.mlp_out.weight",
+    "single_blocks.21.norm.key_norm.scale",
+    "single_blocks.21.norm.query_norm.scale",
+    "single_blocks.21.q_proj.weight",
+    "single_blocks.21.v_proj.weight",
+    "single_blocks.22.attn_out.weight",
+    "single_blocks.22.k_proj.weight",
+    "single_blocks.22.mlp_in.weight",
+    "single_blocks.22.mlp_out.weight",
+    "single_blocks.22.norm.key_norm.scale",
+    "single_blocks.22.norm.query_norm.scale",
+    "single_blocks.22.q_proj.weight",
+    "single_blocks.22.v_proj.weight",
+    "single_blocks.23.attn_out.weight",
+    "single_blocks.23.k_proj.weight",
+    "single_blocks.23.mlp_in.weight",
+    "single_blocks.23.mlp_out.weight",
+    "single_blocks.23.norm.key_norm.scale",
+    "single_blocks.23.norm.query_norm.scale",
+    "single_blocks.23.q_proj.weight",
+    "single_blocks.23.v_proj.weight",
+    "single_blocks.24.attn_out.weight",
+    "single_blocks.24.k_proj.weight",
+    "single_blocks.24.mlp_in.weight",
+    "single_blocks.24.mlp_out.weight",
+    "single_blocks.24.norm.key_norm.scale",
+    "single_blocks.24.norm.query_norm.scale",
+    "single_blocks.24.q_proj.weight",
+    "single_blocks.24.v_proj.weight",
+    "single_blocks.25.attn_out.weight",
+    "single_blocks.25.k_proj.weight",
+    "single_blocks.25.mlp_in.weight",
+    "single_blocks.25.mlp_out.weight",
+    "single_blocks.25.norm.key_norm.scale",
+    "single_blocks.25.norm.query_norm.scale",
+    "single_blocks.25.q_proj.weight",
+    "single_blocks.25.v_proj.weight",
+    "single_blocks.26.attn_out.weight",
+    "single_blocks.26.k_proj.weight",
+    "single_blocks.26.mlp_in.weight",
+    "single_blocks.26.mlp_out.weight",
+    "single_blocks.26.norm.key_norm.scale",
+    "single_blocks.26.norm.query_norm.scale",
+    "single_blocks.26.q_proj.weight",
+    "single_blocks.26.v_proj.weight",
+    "single_blocks.27.attn_out.weight",
+    "single_blocks.27.k_proj.weight",
+    "single_blocks.27.mlp_in.weight",
+    "single_blocks.27.mlp_out.weight",
+    "single_blocks.27.norm.key_norm.scale",
+    "single_blocks.27.norm.query_norm.scale",
+    "single_blocks.27.q_proj.weight",
+    "single_blocks.27.v_proj.weight",
+    "single_blocks.3.attn_out.weight",
+    "single_blocks.3.k_proj.weight",
+    "single_blocks.3.mlp_in.weight",
+    "single_blocks.3.mlp_out.weight",
+    "single_blocks.3.norm.key_norm.scale",
+    "single_blocks.3.norm.query_norm.scale",
+    "single_blocks.3.q_proj.weight",
+    "single_blocks.3.v_proj.weight",
+    "single_blocks.4.attn_out.weight",
+    "single_blocks.4.k_proj.weight",
+    "single_blocks.4.mlp_in.weight",
+    "single_blocks.4.mlp_out.weight",
+    "single_blocks.4.norm.key_norm.scale",
+    "single_blocks.4.norm.query_norm.scale",
+    "single_blocks.4.q_proj.weight",
+    "single_blocks.4.v_proj.weight",
+    "single_blocks.5.attn_out.weight",
+    "single_blocks.5.k_proj.weight",
+    "single_blocks.5.mlp_in.weight",
+    "single_blocks.5.mlp_out.weight",
+    "single_blocks.5.norm.key_norm.scale",
+    "single_blocks.5.norm.query_norm.scale",
+    "single_blocks.5.q_proj.weight",
+    "single_blocks.5.v_proj.weight",
+    "single_blocks.6.attn_out.weight",
+    "single_blocks.6.k_proj.weight",
+    "single_blocks.6.mlp_in.weight",
+    "single_blocks.6.mlp_out.weight",
+    "single_blocks.6.norm.key_norm.scale",
+    "single_blocks.6.norm.query_norm.scale",
+    "single_blocks.6.q_proj.weight",
+    "single_blocks.6.v_proj.weight",
+    "single_blocks.7.attn_out.weight",
+    "single_blocks.7.k_proj.weight",
+    "single_blocks.7.mlp_in.weight",
+    "single_blocks.7.mlp_out.weight",
+    "single_blocks.7.norm.key_norm.scale",
+    "single_blocks.7.norm.query_norm.scale",
+    "single_blocks.7.q_proj.weight",
+    "single_blocks.7.v_proj.weight",
+    "single_blocks.8.attn_out.weight",
+    "single_blocks.8.k_proj.weight",
+    "single_blocks.8.mlp_in.weight",
+    "single_blocks.8.mlp_out.weight",
+    "single_blocks.8.norm.key_norm.scale",
+    "single_blocks.8.norm.query_norm.scale",
+    "single_blocks.8.q_proj.weight",
+    "single_blocks.8.v_proj.weight",
+    "single_blocks.9.attn_out.weight",
+    "single_blocks.9.k_proj.weight",
+    "single_blocks.9.mlp_in.weight",
+    "single_blocks.9.mlp_out.weight",
+    "single_blocks.9.norm.key_norm.scale",
+    "single_blocks.9.norm.query_norm.scale",
+    "single_blocks.9.q_proj.weight",
+    "single_blocks.9.v_proj.weight",
+    "single_stream_modulations.image.lin.weight",
+    "single_stream_modulations.txt.lin.weight",
+    "time_in.in_layer.weight",
+    "time_in.out_layer.weight",
+    "txt_in.weight",
+    "txt_mode_blocks.0.attn_out.weight",
+    "txt_mode_blocks.0.k_proj.weight",
+    "txt_mode_blocks.0.mlp_in.weight",
+    "txt_mode_blocks.0.mlp_out.weight",
+    "txt_mode_blocks.0.norm.key_norm.scale",
+    "txt_mode_blocks.0.norm.query_norm.scale",
+    "txt_mode_blocks.0.q_proj.weight",
+    "txt_mode_blocks.0.v_proj.weight",
+    "txt_mode_blocks.1.attn_out.weight",
+    "txt_mode_blocks.1.k_proj.weight",
+    "txt_mode_blocks.1.mlp_in.weight",
+    "txt_mode_blocks.1.mlp_out.weight",
+    "txt_mode_blocks.1.norm.key_norm.scale",
+    "txt_mode_blocks.1.norm.query_norm.scale",
+    "txt_mode_blocks.1.q_proj.weight",
+    "txt_mode_blocks.1.v_proj.weight",
+    "txt_mode_blocks.2.attn_out.weight",
+    "txt_mode_blocks.2.k_proj.weight",
+    "txt_mode_blocks.2.mlp_in.weight",
+    "txt_mode_blocks.2.mlp_out.weight",
+    "txt_mode_blocks.2.norm.key_norm.scale",
+    "txt_mode_blocks.2.norm.query_norm.scale",
+    "txt_mode_blocks.2.q_proj.weight",
+    "txt_mode_blocks.2.v_proj.weight",
+    "txt_mode_blocks.3.attn_out.weight",
+    "txt_mode_blocks.3.k_proj.weight",
+    "txt_mode_blocks.3.mlp_in.weight",
+    "txt_mode_blocks.3.mlp_out.weight",
+    "txt_mode_blocks.3.norm.key_norm.scale",
+    "txt_mode_blocks.3.norm.query_norm.scale",
+    "txt_mode_blocks.3.q_proj.weight",
+    "txt_mode_blocks.3.v_proj.weight",
+    "txt_mode_blocks.4.attn_out.weight",
+    "txt_mode_blocks.4.k_proj.weight",
+    "txt_mode_blocks.4.mlp_in.weight",
+    "txt_mode_blocks.4.mlp_out.weight",
+    "txt_mode_blocks.4.norm.key_norm.scale",
+    "txt_mode_blocks.4.norm.query_norm.scale",
+    "txt_mode_blocks.4.q_proj.weight",
+    "txt_mode_blocks.4.v_proj.weight"
+  ],
+  "condition_image_tensors": [
+    "content_mode_blocks.image_cond.0.attn_out.weight",
+    "content_mode_blocks.image_cond.0.k_proj.weight",
+    "content_mode_blocks.image_cond.0.mlp_in.weight",
+    "content_mode_blocks.image_cond.0.mlp_out.weight",
+    "content_mode_blocks.image_cond.0.norm.key_norm.scale",
+    "content_mode_blocks.image_cond.0.norm.query_norm.scale",
+    "content_mode_blocks.image_cond.0.q_proj.weight",
+    "content_mode_blocks.image_cond.0.v_proj.weight",
+    "content_mode_blocks.image_cond.1.attn_out.weight",
+    "content_mode_blocks.image_cond.1.k_proj.weight",
+    "content_mode_blocks.image_cond.1.mlp_in.weight",
+    "content_mode_blocks.image_cond.1.mlp_out.weight",
+    "content_mode_blocks.image_cond.1.norm.key_norm.scale",
+    "content_mode_blocks.image_cond.1.norm.query_norm.scale",
+    "content_mode_blocks.image_cond.1.q_proj.weight",
+    "content_mode_blocks.image_cond.1.v_proj.weight",
+    "content_mode_blocks.image_cond.2.attn_out.weight",
+    "content_mode_blocks.image_cond.2.k_proj.weight",
+    "content_mode_blocks.image_cond.2.mlp_in.weight",
+    "content_mode_blocks.image_cond.2.mlp_out.weight",
+    "content_mode_blocks.image_cond.2.norm.key_norm.scale",
+    "content_mode_blocks.image_cond.2.norm.query_norm.scale",
+    "content_mode_blocks.image_cond.2.q_proj.weight",
+    "content_mode_blocks.image_cond.2.v_proj.weight",
+    "content_mode_blocks.image_cond.3.attn_out.weight",
+    "content_mode_blocks.image_cond.3.k_proj.weight",
+    "content_mode_blocks.image_cond.3.mlp_in.weight",
+    "content_mode_blocks.image_cond.3.mlp_out.weight",
+    "content_mode_blocks.image_cond.3.norm.key_norm.scale",
+    "content_mode_blocks.image_cond.3.norm.query_norm.scale",
+    "content_mode_blocks.image_cond.3.q_proj.weight",
+    "content_mode_blocks.image_cond.3.v_proj.weight",
+    "content_mode_blocks.image_cond.4.attn_out.weight",
+    "content_mode_blocks.image_cond.4.k_proj.weight",
+    "content_mode_blocks.image_cond.4.mlp_in.weight",
+    "content_mode_blocks.image_cond.4.mlp_out.weight",
+    "content_mode_blocks.image_cond.4.norm.key_norm.scale",
+    "content_mode_blocks.image_cond.4.norm.query_norm.scale",
+    "content_mode_blocks.image_cond.4.q_proj.weight",
+    "content_mode_blocks.image_cond.4.v_proj.weight",
+    "early_stream_modulations.image_cond.lin.weight",
+    "emb_in.image_cond.weight",
+    "single_stream_modulations.image_cond.lin.weight"
+  ],
+  "weights_sha256": {
+    "full": "1f10cb09aafe2005e1c769e316be3852fa69bb74c3e46ab988fc9fcac1d37adf",
+    "text_to_image": "94a5586121e6973a6883489546d073ea05ba09afb728ce828acf372f7f7317c8",
+    "condition_image": "6dfd520df6d5dbaece5fa7fef78846c7b08dc275cb7177fe79b8757d64011df8"
+  },
+  "gated_files": {
+    "README.md": {
+      "size": 15005,
+      "git_blob_sha1": "7c874caf53f935635a74cf56f3d2af3da3a2682e"
+    },
+    "modular_model_index.json": {
+      "size": 2117,
+      "git_blob_sha1": "7abcd59b2383356f14f66f0b74a220d29f07e6e5"
+    }
+  },
+  "gated_file_note": "The config JSON files and repository text files are non-LFS files. Their SHA-256 pins were computed from local copies whose git blob SHA-1 matches the official revision metadata. README.md and modular_model_index.json could not be matched byte-for-byte because the public mirror differs from the official revision, so only the official size and git blob SHA-1 are recorded for them. Every LFS file, including gated weight shards, has its official published SHA-256 in files.",
+  "rejected_step_distilled": {
+    "repository": "black-forest-labs/flux-3-image-klein",
+    "reason": "root config.json has dit.flow_map=true and sampler.guidance=null; the base checkpoint has dit.flow_map absent and guidance=3.5"
+  }
+}
