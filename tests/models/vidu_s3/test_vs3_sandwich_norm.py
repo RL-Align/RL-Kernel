@@ -316,4 +316,5 @@ def test_pro_norm_runs_on_a_gpu_that_is_not_the_current_one():
         table.to("cuda:1"),
     )
     assert torch.cuda.current_device() == 0
-    assert all(torch.equal(a, b.to("cuda:0")) for a, b in zip(want, far, strict=True))
+    pairs = zip([want[0], *want[1]], [far[0], *far[1]], strict=True)
+    assert all(torch.equal(a, b.to("cuda:0")) for a, b in pairs)
