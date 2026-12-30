@@ -173,7 +173,14 @@ std::vector<torch::Tensor> inkling2_attention_o_residual_backward(
   auto d_bias = need_bias ? torch::empty({weight.size(0)}, attention.options()) : torch::Tensor();
   const int64_t input_total = attention.numel();
   const int64_t weight_total = weight.numel();
-  if (input_total == 0 || weight_total == 0) return {d_attention, d_residual, d_weight, d_bias};
+  if (input_total == 0 || weight_total == 0) {
+    // No token contributes: every weight and bias gradient is zero, not unwritten memory.
+    d_attention.zero_();
+    d_residual.copy_(dy);
+    d_weight.zero_();
+    if (need_bias) d_bias.zero_();
+    return {d_attention, d_residual, d_weight, d_bias};
+  }
   const int input_blocks = static_cast<int>((input_total + kThreads - 1) / kThreads);
   const int weight_blocks = static_cast<int>((weight_total + kThreads - 1) / kThreads);
   const int bias_blocks = static_cast<int>((weight.size(0) + kThreads - 1) / kThreads);

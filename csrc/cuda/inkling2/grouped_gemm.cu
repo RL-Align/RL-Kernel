@@ -205,7 +205,13 @@ std::vector<torch::Tensor> inkling2_grouped_gemm_backward(
   const int token_blocks = static_cast<int>((tokens.numel() + kThreads - 1) / kThreads);
   const int weight_blocks = static_cast<int>((expert_weights.numel() + kThreads - 1) / kThreads);
   const int bias_blocks = static_cast<int>((expert_weights.size(0) * expert_weights.size(1) + kThreads - 1) / kThreads);
-  if (tokens.numel() == 0 || expert_weights.numel() == 0) return {d_tokens, d_weights, d_bias};
+  if (tokens.numel() == 0 || expert_weights.numel() == 0) {
+    // No token contributes: every gradient is zero, not unwritten memory.
+    d_tokens.zero_();
+    d_weights.zero_();
+    if (need_bias) d_bias.zero_();
+    return {d_tokens, d_weights, d_bias};
+  }
 
   AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, tokens.scalar_type(),
                                   "inkling2_grouped_gemm_backward", [&] {

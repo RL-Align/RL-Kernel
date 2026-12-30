@@ -285,6 +285,12 @@ std::vector<torch::Tensor> inkling2_expert_gate_up_backward(
   const int weight_blocks = static_cast<int>((weight_total + kThreads - 1) / kThreads);
   const int bias_blocks = static_cast<int>((intermediate_size + kThreads - 1) / kThreads);
   if (hidden_total == 0 || weight_total == 0) {
+    // No token contributes: every gradient is zero, not unwritten memory.
+    d_hidden.zero_();
+    d_gate_weight.zero_();
+    d_up_weight.zero_();
+    if (need_gate_bias) d_gate_bias.zero_();
+    if (need_up_bias) d_up_bias.zero_();
     return {d_hidden, d_gate_weight, d_up_weight, d_gate_bias, d_up_bias};
   }
   auto gate_bias_workspace = need_gate_bias ? d_gate_bias : torch::empty({intermediate_size}, hidden.options());
