@@ -221,7 +221,10 @@ class Arms:
             return None
         index = plan.row_index if gather else None
         routes = plan.offsets if routes is None else routes
-        return self.ops.grouped_w4a8_linear(x, w, routes, row_index=index, lora=lora)
+        # The plan built the index, so the range check (a host sync) stays out of the timings.
+        return self.ops.grouped_w4a8_linear(
+            x, w, routes, row_index=index, lora=lora, check_range=False
+        )
 
     def released_dense(self, x, w):
         # One K128 block crashes the compiler of newer Triton versions; the pinned one runs it.

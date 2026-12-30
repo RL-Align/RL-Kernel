@@ -217,12 +217,15 @@ def grouped_w4a8_linear(
     row_index: Tensor | None = None,
     lora: LowRank | None = None,
     dtype: torch.dtype | None = None,
+    check_range: bool = True,
 ) -> Tensor:
     """Grouped W4A8 projection; ``[rows, N]`` in routed-row order.
 
     ``routes`` is the int32 ``[E + 1]`` expert offsets of the routed rows, or a :func:`plan_rows`
     result when several projections share one routing. With ``row_index`` routed row ``i`` reads
     ``x[row_index[i]]`` (fc1); without it ``x`` already holds one row per route (fc2).
+    ``check_range=False`` skips the host sync that refuses indices outside ``x``; the caller then
+    guarantees them.
     """
     dtype = x.dtype if dtype is None else dtype
     _check_activation(x, dtype)
@@ -242,6 +245,10 @@ def grouped_w4a8_linear(
             raise ValueError(f"row_index must be int32 [rows], got {row_index.dtype}")
         _check_device(x.device, row_index=row_index)
         rows = row_index.shape[0]
+        if check_range and rows:
+            lo, hi = torch.stack(row_index.aminmax()).tolist()
+            if lo < 0 or hi >= x.shape[0]:
+                raise ValueError(f"row_index [{lo}, {hi}] is outside the {x.shape[0]} rows of x")
     r = 0 if lora is None else _check_lora(lora, (experts,), n, k, x.device)
     ext = _extension()
     plan = routes if isinstance(routes, RowPlan) else plan_rows(expert_offsets, rows)

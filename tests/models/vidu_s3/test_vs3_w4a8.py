@@ -390,3 +390,21 @@ def test_quantizer_ties_and_extreme_rows():
     (q, s), (q_ref, s_ref) = ops.quantize_rows(rows, inv), ref.quantize_rows(rows, inv)
     assert torch.equal(q, q_ref) and _same(s, s_ref)
     assert math.isfinite(s.max().item())
+
+
+@cuda
+@pytest.mark.parametrize("bad", [-1, 3])
+@pytest.mark.parametrize("with_lora", [False, True])
+def test_row_index_outside_the_activation_is_refused(bad, with_lora):
+    ops = _ops()
+    x, gw = _x(3, 200, dev="cuda"), _weight(8, 200, experts=4, dev="cuda")
+    offsets = torch.tensor([0, 1, 1, 2, 3], dtype=torch.int32, device="cuda")
+    index = torch.tensor([0, bad, 2], dtype=torch.int32, device="cuda")
+    lora = _lora(8, 200, 2, experts=4, dev="cuda") if with_lora else None
+    with pytest.raises(ValueError, match="outside the 3 rows"):
+        ops.grouped_w4a8_linear(x, gw, offsets, row_index=index, lora=lora)
+    ok = index.clamp(0, 2)
+    want = ops.grouped_w4a8_linear(x, gw, offsets, row_index=ok, lora=lora)
+    assert _same(
+        ops.grouped_w4a8_linear(x, gw, offsets, row_index=ok, lora=lora, check_range=False), want
+    )
