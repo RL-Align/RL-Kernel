@@ -151,6 +151,25 @@ class TestAscendAttentionCorrectness:
         for actual, ref in zip(grads, ref_grads, strict=True):
             torch.testing.assert_close(actual.cpu().float(), ref, atol=atol, rtol=rtol)
 
+    @pytest.mark.parametrize("dim,skv", [(128, 4096), (256, 131)])
+    def test_score_cache_boundary_with_left_padding(self, dtype, dim, skv):
+        op = _get_op()
+        q, k, v = _make_qkv(1, 2, 1, 2, skv, dtype, dim=dim)
+        # One left pad crosses the cache limit at D=128. Both D=256 calls
+        # must fit a single score tile, even for an unaligned first key.
+        mask = torch.ones(1, skv, dtype=torch.bool, device="npu")
+        mask[:, 9::37] = False
+        ref = op.forward_with_lse(q, k, v, causal=True, key_padding_mask=mask)
+        padded = op.forward_with_lse(
+            q,
+            torch.cat((k[:, :, :1], k), dim=2),
+            torch.cat((v[:, :, :1], v), dim=2),
+            causal=True,
+            key_padding_mask=torch.cat((~mask[:, :1], mask), dim=1),
+        )
+        for actual, expected in zip(padded, ref, strict=True):
+            _assert_same_bits(actual, expected)
+
     def test_prefill_causal(self, dtype):
         op = _get_op()
         q, k, v = _make_qkv(2, 8, 2, 128, 128, dtype)

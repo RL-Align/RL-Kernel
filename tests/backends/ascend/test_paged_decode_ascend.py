@@ -150,6 +150,23 @@ def test_decode_vs_dense_and_prefill_tail(ops, bnsd, page_size):
         _bits(got[0], prior[0, :, -1])
 
 
+@torch.inference_mode()
+def test_paged_decode_rounds_bf16_ties_like_dense(ops):
+    native, dense = ops
+    q = torch.zeros(1, 4, 128, dtype=torch.bfloat16, device="npu")
+    cache = torch.zeros(2, 1, 128, 1, 128, dtype=q.dtype)
+    # With equal scores, averaging adjacent BF16 values lands on an exact tie.
+    eps = torch.finfo(q.dtype).eps
+    pair = torch.tensor([[1, 1 + eps], [1 + eps, 1 + 2 * eps]])
+    cache[1, 0, :2, 0, :4] = torch.cat((pair, -pair), dim=1)
+    cache = cache.to("npu")
+    meta = _meta([2], [[0]], [1], "npu")
+    got = _run(native, q, cache, meta, False)
+    _bits(got, _run(dense, q, cache, meta, False))
+    want = torch.tensor([1, 1 + 2 * eps, -1, -1 - 2 * eps], dtype=q.dtype)
+    _bits(got[0, 0, :4], want)
+
+
 @pytest.mark.parametrize("length", [4095, 4096, 4097])
 @torch.inference_mode()
 def test_score_cache_boundary(ops, length):
