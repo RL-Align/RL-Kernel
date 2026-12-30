@@ -32,7 +32,7 @@ Every operator page should include:
 - [Matmul](matmul.md)
 - [Sampling](sampling.md)
 - [Token Embedding](embedding.md)
-- [GDN Token-Serial Recurrence](gdn-recurrence.md)
+- [GDN Gated RMSNorm](gdn-gated-rmsnorm.md)
 - DSv4 (SM90 batch-invariant kernel set; start at the [DSv4 design](../architecture/dsv4-design.md)):
   - [DSv4 MoE](dsv4-moe.md)
   - [DSv4 FP8 Group Quant](fp8-group-quant.md)
@@ -44,4 +44,5 @@ Every operator page should include:
   - [DSv4 Decoder Layer and Model](dsv4-model.md)
   - [DSv4 Selected-Token Log-Probability](dsv4-logprob.md)
 - [Final Logit Softcap](final-logit-softcap.md)
+- [GDN Token-Serial Recurrence](gdn-recurrence.md)
 - [Operator Doc Template](../contributing/operator-doc-template.md)

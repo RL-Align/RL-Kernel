@@ -76,6 +76,7 @@ norecursedirs = [".git", ".venv", "site", "dist", "artifacts", "*.egg-info"]
 markers = [
     "smoke_operator: temporary smoke-only operator plumbing tests",
     "unit: CPU-safe unit tests",
+    "real_checkpoint: downloaded checkpoint identity checks (requires RLK_QWEN38_CHECKPOINT_DIR)",
     "ws1: single-device operator and model-chain acceptance",
     "ws2: distributed numerical acceptance",
     "e2e: real rollout and training engine acceptance",

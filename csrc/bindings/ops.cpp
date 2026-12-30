@@ -338,16 +338,29 @@ void rmsnorm_backward_reduce_dw_cuda(
 
 int64_t rmsnorm_backward_dw_chunks_cuda(int64_t rows);
 
+void rmsnorm_gated_forward_cuda(
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor y,
+  torch::Tensor rstd,
+  double eps);
+
+void rmsnorm_gated_backward_cuda(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor rstd,
+  torch::Tensor dx,
+  torch::Tensor dgate,
+  torch::Tensor dw_rows);
+
 #if !defined(USE_ROCM)
 void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor rows,
   torch::Tensor output);
 #endif
-
-void gdn_recurrence_token_serial_cuda(
-  torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g, torch::Tensor beta,
-  torch::Tensor state, torch::Tensor cu_seqlens, torch::Tensor slots, torch::Tensor out,
-  torch::Tensor new_state);
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
   TORCH_CHECK(x.is_cuda(), name, " must be a CUDA tensor");
@@ -431,6 +444,68 @@ torch::Tensor rmsnorm_backward_dw(
   return dw;
 }
 
+std::vector<torch::Tensor> rmsnorm_gated_forward(
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  double eps)
+{
+  rmsnorm_check_input(x, "x");
+  rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_input(gate, "gate");
+  TORCH_CHECK(weight.device() == x.device() && gate.device() == x.device(),
+              "x, weight and gate must be on the same device");
+
+  TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
+  TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
+  TORCH_CHECK(x.size(1) == weight.size(0), "x.size(1) must equal weight.size(0)");
+  TORCH_CHECK(gate.sizes() == x.sizes(), "gate and x must have same shape");
+  TORCH_CHECK(gate.scalar_type() == x.scalar_type(), "gate and x must have the same dtype");
+
+  auto y = torch::empty_like(x);
+  auto rstd = torch::empty({x.size(0)}, x.options().dtype(torch::kFloat32));
+
+  rmsnorm_gated_forward_cuda(x, weight, gate, y, rstd, eps);
+
+  return {y, rstd};
+}
+
+std::vector<torch::Tensor> rmsnorm_gated_backward(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor rstd)
+{
+  rmsnorm_check_input(dy, "dy");
+  rmsnorm_check_input(x, "x");
+  rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_input(gate, "gate");
+  rmsnorm_check_input(rstd, "rstd");
+  for (const auto& t : {std::make_pair(dy, "dy"), std::make_pair(weight, "weight"),
+                        std::make_pair(gate, "gate"), std::make_pair(rstd, "rstd")}) {
+    TORCH_CHECK(t.first.device() == x.device(), t.second, " must be on the device of x");
+  }
+
+  TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
+  TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
+  TORCH_CHECK(x.size(1) == weight.size(0), "x.size(1) must equal weight.size(0)");
+  TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
+  TORCH_CHECK(gate.sizes() == x.sizes(), "gate and x must have same shape");
+  TORCH_CHECK(dy.scalar_type() == x.scalar_type(), "dy and x must have the same dtype");
+  TORCH_CHECK(gate.scalar_type() == x.scalar_type(), "gate and x must have the same dtype");
+  TORCH_CHECK(rstd.dim() == 1 && rstd.size(0) == x.size(0), "rstd must be [T]");
+  TORCH_CHECK(rstd.scalar_type() == torch::kFloat32, "rstd must be float32");
+
+  auto dx = torch::empty_like(x);
+  auto dgate = torch::empty_like(x);
+  auto dw_rows = torch::empty(x.sizes(), x.options().dtype(torch::kFloat32));
+
+  rmsnorm_gated_backward_cuda(dy, x, weight, gate, rstd, dx, dgate, dw_rows);
+
+  return {dx, dgate, dw_rows};
+}
+
 #if !defined(USE_ROCM)
 torch::Tensor reduce_rows_fp32_left_fold(torch::Tensor rows)
 {
@@ -445,6 +520,41 @@ torch::Tensor reduce_rows_fp32_left_fold(torch::Tensor rows)
   return output;
 }
 #endif
+
+// SiLU / SwiGLU wrappers (WS1 elementwise activations)
+torch::Tensor silu_forward(torch::Tensor x) {
+  return silu_forward_cuda(x);
+}
+
+torch::Tensor silu_backward(torch::Tensor dy, torch::Tensor x) {
+  return silu_backward_cuda(dy, x);
+}
+
+torch::Tensor swiglu_forward(torch::Tensor gate, torch::Tensor up) {
+  return swiglu_forward_cuda(gate, up);
+}
+
+std::vector<torch::Tensor> swiglu_backward(
+    torch::Tensor dy,
+    torch::Tensor gate,
+    torch::Tensor up) {
+  return swiglu_backward_cuda(dy, gate, up);
+}
+
+torch::Tensor swiglu_packed_forward(torch::Tensor gate_up) {
+  return swiglu_packed_forward_cuda(gate_up);
+}
+
+std::vector<torch::Tensor> swiglu_packed_backward(
+    torch::Tensor dy,
+    torch::Tensor gate_up) {
+  return swiglu_packed_backward_cuda(dy, gate_up);
+}
+
+void gdn_recurrence_token_serial_cuda(
+  torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g, torch::Tensor beta,
+  torch::Tensor state, torch::Tensor cu_seqlens, torch::Tensor slots, torch::Tensor out,
+  torch::Tensor new_state);
 
 // Gated DeltaNet FP32 token-serial canonical recurrence (RFC #954 row 20).
 // q, k [T, H, K] FP32 (normalized, q scaled); v [T, HV, V] (FP32 / BF16 / FP16); g, beta [T, HV] FP32;
@@ -482,36 +592,6 @@ std::vector<torch::Tensor> gdn_recurrence_token_serial(
   auto new_state = state.clone();
   gdn_recurrence_token_serial_cuda(q, k, v, g, beta, state, cu_seqlens, slots, out, new_state);
   return {out, new_state};
-}
-
-// SiLU / SwiGLU wrappers (WS1 elementwise activations)
-torch::Tensor silu_forward(torch::Tensor x) {
-  return silu_forward_cuda(x);
-}
-
-torch::Tensor silu_backward(torch::Tensor dy, torch::Tensor x) {
-  return silu_backward_cuda(dy, x);
-}
-
-torch::Tensor swiglu_forward(torch::Tensor gate, torch::Tensor up) {
-  return swiglu_forward_cuda(gate, up);
-}
-
-std::vector<torch::Tensor> swiglu_backward(
-    torch::Tensor dy,
-    torch::Tensor gate,
-    torch::Tensor up) {
-  return swiglu_backward_cuda(dy, gate, up);
-}
-
-torch::Tensor swiglu_packed_forward(torch::Tensor gate_up) {
-  return swiglu_packed_forward_cuda(gate_up);
-}
-
-std::vector<torch::Tensor> swiglu_packed_backward(
-    torch::Tensor dy,
-    torch::Tensor gate_up) {
-  return swiglu_packed_backward_cuda(dy, gate_up);
 }
 
 // Deterministic standard-softmax attention (issue #147)
@@ -1073,8 +1153,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
     m.def("rmsnorm_backward_dx", &rmsnorm_backward_dx, "Batch-invariant RMSNorm backward dx CUDA");
     m.def("rmsnorm_backward_dw", &rmsnorm_backward_dw, "Deterministic RMSNorm backward dweight CUDA");
-    m.def("gdn_recurrence_token_serial", &gdn_recurrence_token_serial,
-          "Gated DeltaNet FP32 token-serial canonical recurrence CUDA");
+    m.def("rmsnorm_gated_forward", &rmsnorm_gated_forward, "Gated RMSNorm (GDN output norm) forward CUDA");
+    m.def("rmsnorm_gated_backward", &rmsnorm_gated_backward, "Gated RMSNorm backward CUDA: dx, dgate, FP32 dweight rows");
 #if !defined(USE_ROCM)
     m.def(
         "reduce_rows_fp32_left_fold",
@@ -1091,6 +1171,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Batch-invariant SwiGLU forward for [rows, 2 * intermediate]");
     m.def("swiglu_packed_backward", &swiglu_packed_backward,
           "Batch-invariant SwiGLU backward for [rows, 2 * intermediate]");
+    m.def("gdn_recurrence_token_serial", &gdn_recurrence_token_serial,
+          "Gated DeltaNet FP32 token-serial canonical recurrence CUDA");
 
     // SM90 fused routed-expert MLP (profile p5-sm90-fused-mlp-v1)
     m.def("fused_shared_expert_fc1_swiglu", &fused_shared_expert_fc1_swiglu,

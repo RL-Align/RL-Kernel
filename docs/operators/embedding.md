@@ -117,6 +117,18 @@ test at the real Qwen3-8B dims (`vocab=151936, hidden=4096`, boundary ids `0` an
 `vocab-1`) that skips when CUDA or GPU memory is unavailable. Additional tests cover the
 Triton sorted-segment backward and canonical logical-row ordering.
 
+### Qwen3.8-27B table (RFC #954 row 08)
+
+`tests/ops/embedding/test_embedding_v248320.py` runs the lookups on a synthetic untied
+table of `[vocab=248320, hidden=5120]` (padded vocabulary rows included), no checkpoint.
+The forward is a bitwise gather, invariant to batch shape, packing, row order and the
+contents of padding positions. The weight gradient goes through `canonical_embedding`, so
+duplicates fold in logical-key order: the bits do not depend on the physical order,
+chunking or masked padding rows of the same logical contributions, rows no token reaches
+stay exactly zero, and the result is within one BF16 ulp of an FP64 reference. Adding
+unmasked tokens changes the gradient by definition and is not covered. The raw
+`SM90EmbeddingOp` backward folds duplicates in physical order and is only reported.
+
 ## Implementation Files
 
 - `rl_engine/reference/embedding/embedding.py`
