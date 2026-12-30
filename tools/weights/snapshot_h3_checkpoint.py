@@ -129,7 +129,7 @@ def main() -> None:
     parser.add_argument("--token-file", type=Path, default=None)
     args = parser.parse_args()
     snapshot = build_snapshot(Hub(_token(args.token_file)))
-    args.out.write_text(json.dumps(snapshot, indent=1, sort_keys=True) + "\n")
+    args.out.write_text(fp.compact_json(snapshot, sort_keys=True) + "\n")
     print(f"wrote {args.out}")
     for directory, info in snapshot["tensor_tables"].items():
         print(f"{directory}: {info['tensors']} tensors, {info['parameters']:,} parameters")

@@ -27,6 +27,7 @@ import ast
 import copy
 import hashlib
 import json
+import re
 import types
 
 import torch
@@ -145,8 +146,13 @@ def main() -> None:
         "cases": cases,
     }
     with open(args.out, "w", encoding="utf-8") as handle:
-        json.dump(fixture, handle, indent=2)
-        handle.write("\n")
+        # A list or an object without nested ones goes on one line.
+        text = re.sub(
+            r"[\[{][^\[\]{}]*[\]}]",
+            lambda m: re.sub(r"\n\s*", "", m[0].replace(",\n", ", \n")),
+            json.dumps(fixture, indent=2),
+        )
+        handle.write(text + "\n")
     print(f"wrote {args.out} with {len(cases)} cases")
 
 

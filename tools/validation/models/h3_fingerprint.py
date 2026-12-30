@@ -28,7 +28,7 @@ GOLDEN = REPO_ROOT / "rl_engine/models/minimax_h3/arch_fingerprint.json"
 
 
 def _dump(fingerprint: dict) -> str:
-    return json.dumps(fingerprint, indent=1, sort_keys=True) + "\n"
+    return fp.compact_json(fingerprint, sort_keys=True) + "\n"
 
 
 def main() -> int:

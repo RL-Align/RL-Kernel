@@ -1626,7 +1626,7 @@ def verify(artifact: Mapping[str, Any], *, check_fingerprint: bool = True) -> No
 
 def dumps(artifact: Mapping[str, Any]) -> str:
     verify(artifact)
-    return json.dumps(artifact, indent=1, sort_keys=True, allow_nan=False) + "\n"
+    return fp.compact_json(artifact, sort_keys=True, allow_nan=False) + "\n"
 
 
 def loads(text: str, *, check_fingerprint: bool = True) -> dict[str, Any]:
