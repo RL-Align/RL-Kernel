@@ -4,6 +4,8 @@
 #include <torch/extension.h>
 #include <cuda_bf16.h>
 
+#include "gdn_packing.h"
+
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
 #if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
@@ -488,6 +490,7 @@ std::vector<torch::Tensor> causal_conv1d_packed_forward(
               slots.size(0) + 1 == cu_seqlens.size(0),
               "slots must be a 1D int64 CUDA tensor with one entry per sequence");
   TORCH_CHECK(x.size(0) == 0 || slots.size(0) > 0, "tokens need at least one sequence");
+  gdn_check_packing(cu_seqlens, slots, x.size(0), state.size(0));
   TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && state.is_contiguous(),
               "x, weight and state must be contiguous");
   if (bias.has_value()) {
