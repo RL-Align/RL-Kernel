@@ -86,6 +86,13 @@ def test_config_fails_closed():
         ViduS3Config(variant="avatar-mini", num_experts=8, top_k=2)
     with pytest.raises(ValueError):
         ViduS3Config(variant="avatar-mini", hidden_size=4096, num_attention_heads=48)
+    for bad in ({"num_attention_heads": 0}, {"num_attention_heads": -1}, {"hidden_size": 0}):
+        with pytest.raises(ValueError, match="must be positive"):
+            dataclasses.replace(tiny("avatar-mini"), **bad)
+    for chunk_frames in (0, -3):
+        numerics = dataclasses.replace(NUMERICS["avatar-pro"], chunk_frames=chunk_frames)
+        with pytest.raises(ValueError, match="chunk_frames must be positive"):
+            dataclasses.replace(tiny("avatar-pro"), numerics=numerics)
     with pytest.raises(ValueError, match="MoE experts"):
         dataclasses.replace(tiny("editing-pro"), num_experts=0, top_k=0)
     for name in ("expert_hidden_size", "condition_ffn_hidden_size"):
