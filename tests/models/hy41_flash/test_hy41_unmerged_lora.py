@@ -383,7 +383,13 @@ def test_hy41_unmerged_lora_packed_slices_and_residual_single_round():
     assert exact_match_rate > 0.995, f"expected single-round parity >99.5%, got {exact_match_rate}"
 
     # 3. Precomputed FP32 base_out + residual forward & backward (d_base_out, d_res, dX, dA, dB).
-    base_f32 = torch.nn.functional.linear(x_lat.float(), w_up.float()).detach().requires_grad_(True)
+    # Construct base_f32 in FP64 so the fixture is completely independent of host TF32 flags.
+    base_f32 = (
+        torch.nn.functional.linear(x_lat.double(), w_up.double())
+        .float()
+        .detach()
+        .requires_grad_(True)
+    )
     res_req = shared_out.detach().clone().requires_grad_(True)
     x_bo = x_lat.detach().clone().requires_grad_(True)
     a_bo = ad_up.lora_a.detach().clone().requires_grad_(True)
@@ -572,3 +578,134 @@ def test_hy41_unmerged_lora_launcher_and_unadapted_packed_slice_guards():
             lora_epilogue_add(x_gpu, x_cpu.float().to("cuda:1"), scale=1.0)
         with pytest.raises(ValueError, match="expected"):
             hy41_unmerged_lora_packed_slices(x_gpu, w_cpu.to("cuda:1"), (8, 8), (None, None))
+
+
+@_requires_cuda_triton()
+def test_hy41_unmerged_lora_fp32_output_non_bf16_grad_out_parity():
+    """FP32-output bwd preserves non-BF16-representable FP32 grad_out on adapted & base paths."""
+    torch.manual_seed(1910)
+    t_size, n_in, rank = 32, 512, 16
+    w0_out, w1_out = 256, 256
+    widths = (w0_out, w1_out)
+    x = torch.randn(t_size, n_in, device="cuda", dtype=torch.bfloat16)
+    w_packed = (
+        torch.randn(sum(widths), n_in, device="cuda", dtype=torch.float32) / math.sqrt(n_in)
+    ).to(torch.bfloat16)
+    ad0 = Hy41LoraAdapter(n_in, w0_out, rank, alpha=32.0, device="cuda", seed=41, zero_b=False)
+
+    # Non-BF16-representable FP32 upstream gradients (1.0009765625 truncates to 1.0 in BF16!).
+    g_const = torch.full((t_size, w0_out), 1.0009765625, device="cuda", dtype=torch.float32)
+    assert float(g_const.bfloat16().float()[0, 0].item()) == 1.0
+
+    # 1. Adapted standalone path under out_dtype=torch.float32 vs FP64 reference.
+    w0 = w_packed[:w0_out].contiguous()
+    x1 = x.detach().clone().requires_grad_(True)
+    a1 = ad0.lora_a.detach().clone().requires_grad_(True)
+    b1 = ad0.lora_b.detach().clone().requires_grad_(True)
+    y1 = hy41_unmerged_lora_linear(
+        x1, a1, b1, alpha=ad0.alpha, base_weight=w0, out_dtype=torch.float32
+    )
+    assert y1.dtype == torch.float32
+    (y1 * g_const).sum().backward()
+
+    x_ref = x.detach().double().requires_grad_(True)
+    a_ref = ad0.lora_a.detach().double().requires_grad_(True)
+    b_ref = ad0.lora_b.detach().double().requires_grad_(True)
+    y_ref = hy41_unmerged_lora_reference_fp64(
+        x_ref, a_ref, b_ref, alpha=ad0.alpha, base_weight=w0.detach()
+    )
+    (y_ref * g_const.double()).sum().backward()
+
+    # Exact FP32 accumulation before single BF16 cast matches FP64 cast to BF16 closely!
+    dx_ref_bf16 = x_ref.grad.to(torch.bfloat16).double()
+    dx_rel_l2 = float(
+        (x1.grad.double() - x_ref.grad).norm().item() / max(x_ref.grad.norm().item(), 1e-12)
+    )
+    assert dx_rel_l2 < 2.5e-3, f"adapted FP32 grad_out dx rel_l2={dx_rel_l2:.3e}"
+    torch.testing.assert_close(x1.grad.double(), dx_ref_bf16, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(a1.grad.double(), a_ref.grad, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(b1.grad.double(), b_ref.grad, atol=2e-2, rtol=2e-2)
+
+    # 2. Packed slices (slice 0 adapted, slice 1 unadapted frozen base) under out_dtype=float32
+    #    with fine non-BF16-representable FP32 upstream grad (base=0.0, fine=1.0009765625 - 1.0).
+    #    Using a purely sub-BF16 perturbation on top of 1.0 magnifies any BF16 grad truncation!
+    g_packed = torch.full((t_size, sum(widths)), 1.0009765625, device="cuda", dtype=torch.float32)
+    # Subtract exact 1.0 on half the columns with opposite sign so BF16 truncation (1.0 - 1.0 = 0)
+    # would wipe out the true signal while FP32 accumulation preserves it!
+    g_packed[:, 1::2] = -1.0
+    x_p = x.detach().clone().requires_grad_(True)
+    y_p = hy41_unmerged_lora_packed_slices(
+        x_p, w_packed, widths, (ad0, None), out_dtype=torch.float32
+    )
+    assert y_p.dtype == torch.float32
+    (y_p * g_packed).sum().backward()
+
+    x_pr = x.detach().double().requires_grad_(True)
+    y_p0r = hy41_unmerged_lora_reference_fp64(
+        x_pr,
+        ad0.lora_a.detach(),
+        ad0.lora_b.detach(),
+        alpha=ad0.alpha,
+        base_weight=w_packed[:w0_out].detach(),
+    )
+    y_p1r = torch.nn.functional.linear(x_pr, w_packed[w0_out:].detach().double())
+    (torch.cat([y_p0r, y_p1r], dim=-1) * g_packed.double()).sum().backward()
+
+    dx_p_rel = float(
+        (x_p.grad.double() - x_pr.grad).norm().item() / max(x_pr.grad.norm().item(), 1e-12)
+    )
+    assert dx_p_rel < 2.5e-3, f"packed FP32 grad_out dx rel_l2={dx_p_rel:.3e}"
+    # Verify specifically the unadapted-only slice with non-BF16 FP32 grad_out preserves precision!
+    x_u = x.detach().clone().requires_grad_(True)
+    y_u = hy41_unmerged_lora_packed_slices(
+        x_u, w_packed, widths, (None, None), out_dtype=torch.float32
+    )
+    (y_u * g_packed).sum().backward()
+    x_ur = x.detach().double().requires_grad_(True)
+    (
+        torch.nn.functional.linear(x_ur, w_packed.detach().double()) * g_packed.double()
+    ).sum().backward()
+    dx_u_rel = float(
+        (x_u.grad.double() - x_ur.grad).norm().item() / max(x_ur.grad.norm().item(), 1e-12)
+    )
+    assert dx_u_rel < 2.5e-3, f"unadapted FP32 grad_out dx rel_l2={dx_u_rel:.3e}"
+
+    # Cancellation probe: duplicate weight rows inside one projection with +1.0009765625 and -1.0
+    # upstream grads. Truncating grad_out to BF16 turns +1.0009765625 into +1.0 and cancels the
+    # entire frozen-base gradient to 0.0, whereas FP32 accumulation preserves the sub-BF16 residual!
+    w_pair = torch.cat([w0, w0], dim=0).contiguous()
+    g_cancel = torch.cat(
+        [
+            torch.full((t_size, w0_out), 1.0009765625, device="cuda", dtype=torch.float32),
+            torch.full((t_size, w0_out), -1.0, device="cuda", dtype=torch.float32),
+        ],
+        dim=-1,
+    )
+    # (a) Unadapted slice path (_Hy41FrozenBaseLinearFn)
+    x_c = x.detach().clone().requires_grad_(True)
+    y_c = hy41_unmerged_lora_packed_slices(
+        x_c, w_pair, (2 * w0_out,), (None,), out_dtype=torch.float32
+    )
+    (y_c * g_cancel).sum().backward()
+    x_cr = x.detach().double().requires_grad_(True)
+    (torch.nn.functional.linear(x_cr, w_pair.double()) * g_cancel.double()).sum().backward()
+    assert float(x_cr.grad.abs().max().item()) > 1e-3
+    assert float(x_c.grad.abs().max().item()) > 1e-3  # would be 0.0 if grad_out truncated to BF16!
+    torch.testing.assert_close(x_c.grad.double(), x_cr.grad, atol=2e-4, rtol=2e-2)
+
+    # (b) Adapted path (_Hy41UnmergedLoraLinearFn) with zero-B adapter isolates dx_base in FP32!
+    ad_pair_zero = Hy41LoraAdapter(
+        n_in, 2 * w0_out, rank, alpha=32.0, device="cuda", seed=42, zero_b=True
+    )
+    x_ca = x.detach().clone().requires_grad_(True)
+    y_ca = hy41_unmerged_lora_linear(
+        x_ca,
+        ad_pair_zero.lora_a,
+        ad_pair_zero.lora_b,
+        alpha=ad_pair_zero.alpha,
+        base_weight=w_pair,
+        out_dtype=torch.float32,
+    )
+    (y_ca * g_cancel).sum().backward()
+    assert float(x_ca.grad.abs().max().item()) > 1e-3
+    torch.testing.assert_close(x_ca.grad.double(), x_cr.grad, atol=2e-4, rtol=2e-2)

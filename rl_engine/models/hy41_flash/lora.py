@@ -30,8 +30,12 @@ Backward (``base_weight`` frozen; exact deterministic FP32 IEEE matmuls):
     ``dh = FP32(dd @ B)``
     ``dA = BF16(dh^T @ x)``
     ``dx_lora = FP32(dh @ A)``
-    ``dx_base = det_base_dinput(grad_out, base_weight)``
-    ``dx = BF16(FP32(dx_base) + dx_lora)``
+    ``dx_base = FP32(grad_out.float() @ W)`` via ``lora_ieee_matmul`` when
+        ``out_dtype == torch.float32`` or ``grad_out.dtype == torch.float32``
+        (preserving non-BF16-representable FP32 upstream gradients), else
+        ``det_base_dinput(BF16(grad_out), base_weight)`` for BF16 outputs.
+    ``dx = BF16(FP32(dx_base) + dx_lora)`` (single final cast after combining
+        base and LoRA contributions in FP32).
 
 Supports all Hy4.1-flash release targets (harmonized with #1467 and #1470):
 - Attention: ``self_attn.{q_a_proj, kv_a_proj_with_mqa, q_b_proj, kv_b_proj,
@@ -537,6 +541,7 @@ class _Hy41FrozenBaseLinearFn(torch.autograd.Function):
         ctx.save_for_backward(wc)
         ctx.use_sm90 = bool(use_sm90)
         ctx.in_dtype = x_2d.dtype
+        ctx.out_dtype = out_dtype
         ctx.set_materialize_grads(False)
         return out
 
@@ -553,7 +558,12 @@ class _Hy41FrozenBaseLinearFn(torch.autograd.Function):
                 None,
             )
         with torch.amp.autocast(device_type="cuda", enabled=False):
-            dx = _det_base_dinput(grad_out.to(torch.bfloat16).contiguous(), wc, ctx.use_sm90)
+            if ctx.out_dtype == torch.float32 or grad_out.dtype == torch.float32:
+                dx = lora_ieee_matmul(
+                    grad_out.to(torch.float32).contiguous(), wc, out_dtype=torch.float32
+                )
+            else:
+                dx = _det_base_dinput(grad_out.to(torch.bfloat16).contiguous(), wc, ctx.use_sm90)
         return dx.to(ctx.in_dtype), None, None, None
 
 
@@ -604,6 +614,7 @@ class _Hy41UnmergedLoraLinearFn(torch.autograd.Function):
         ctx.has_residual = residual_2d is not None
         ctx.res_dtype = None if residual_2d is None else residual_2d.dtype
         ctx.base_out_dtype = None if base_out_2d is None else base_out_2d.dtype
+        ctx.out_dtype = out_dtype
         ctx.scale = float(scale)
         ctx.use_sm90 = bool(use_sm90)
         return out
@@ -671,15 +682,20 @@ class _Hy41UnmergedLoraLinearFn(torch.autograd.Function):
                 dx_lora = lora_ieee_matmul(dh, ac, out_dtype=torch.float32)
                 launched.append(IEEE_MATMUL_KERNEL_ID)
                 if ctx.has_base_weight:
-                    dx_base = _det_base_dinput(
-                        grad_out.to(torch.bfloat16).contiguous(), wc, ctx.use_sm90
-                    )
-                    dx = (dx_base.to(torch.float32) + dx_lora).to(torch.bfloat16)
-                    launched.append(
-                        "rl_engine.backends.cuda.gemm.det_gemm"
-                        if ctx.use_sm90
-                        else "rl_engine.backends.shared.triton.gemm.det_gemm._triton_tree_gemm"
-                    )
+                    if ctx.out_dtype == torch.float32 or grad_out.dtype == torch.float32:
+                        dx_base_f32 = lora_ieee_matmul(g_f32, wc, out_dtype=torch.float32)
+                        dx = (dx_base_f32 + dx_lora).to(torch.bfloat16)
+                        launched.append(IEEE_MATMUL_KERNEL_ID)
+                    else:
+                        dx_base = _det_base_dinput(
+                            grad_out.to(torch.bfloat16).contiguous(), wc, ctx.use_sm90
+                        )
+                        dx = (dx_base.to(torch.float32) + dx_lora).to(torch.bfloat16)
+                        launched.append(
+                            "rl_engine.backends.cuda.gemm.det_gemm"
+                            if ctx.use_sm90
+                            else "rl_engine.backends.shared.triton.gemm.det_gemm._triton_tree_gemm"
+                        )
                 else:
                     dx = dx_lora.to(torch.bfloat16)
 
