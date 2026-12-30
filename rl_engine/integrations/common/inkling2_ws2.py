@@ -17,13 +17,14 @@ workers), independent of ``RL_KERNEL_INKLING2_STRICT``:
 ``RL_KERNEL_INKLING2_STEP_DIGEST_DIR=<dir>``
     Per-rank gradient and parameter digests at every optimizer step.
 ``RL_KERNEL_INKLING2_WEIGHT_SYNC_CHECK=enforce|record``
-    After every Miles weight update, rebuild on each sending rank the tensors
-    its colocated SGLang engine must hold (:class:`SGLangLayout`), digest them
-    with SGLang's own GPU checksum, read the engine's per-parameter GPU
-    checksums back (``/weights_checker`` ``checksum``), compare, flush the
-    engine cache and publish the version (:class:`WeightSync`). ``enforce``
-    fails the step on any mismatch. Reports go to
-    ``RL_KERNEL_INKLING2_WEIGHT_SYNC_DIR`` (default: the step-digest dir).
+    After every Miles weight update, the initial one included, rebuild on each
+    sending rank the tensors its colocated SGLang engine must hold
+    (:class:`SGLangLayout`), digest them with SGLang's own GPU checksum, read
+    the engine's per-parameter GPU checksums back (``/weights_checker``
+    ``checksum``), compare, flush the engine cache and publish the version
+    (:class:`WeightSync`). ``enforce`` fails the step on any mismatch. Reports
+    go to ``RL_KERNEL_INKLING2_WEIGHT_SYNC_DIR`` (default: the step-digest
+    dir).
 
 :func:`patch_actor` is the only entry point; the trainer bootstrap calls it
 with ``miles.backends.torchtitan_utils.actor`` right after that module is
@@ -191,17 +192,22 @@ class MilesSyncCheck:
         version = int(getattr(actor, "_published_weight_version", 0)) + 1
         start = time.perf_counter()
 
-        def reload():
-            holder["out"] = update()
-
         state = self._recording
+        # An update that fails leaves no published version.
+        self.sync.version = self.sync.digest = None
         try:
+            # Miles connects the engines inside its first update, so which rank
+            # feeds which engine is known only after the update.
+            out = update()
             if not _is_sender_rank(actor):
-                reload()
-                return holder["out"]
+                if not _has_engine(actor):
+                    _log(f"rank {_rank()}: weight sync not checked, no colocated engine")
+                return out
 
             def readback():
-                engine = state["engine"]
+                engine = state.get("engine")
+                if engine is None:
+                    raise RuntimeError("the update sent no weights to the colocated engine")
                 t0 = time.perf_counter()
                 response = async_utils.run(
                     engine.check_weights(action="checksum", skip_list=CHECKSUM_SKIP)
@@ -236,7 +242,7 @@ class MilesSyncCheck:
                 comparison = self.sync.publish_digests(
                     version,
                     expected,
-                    reload=reload,
+                    reload=lambda: None,  # done above
                     readback=readback,
                     aliases=loop_aliases,
                     reset_cache=reset_cache,
@@ -260,7 +266,7 @@ class MilesSyncCheck:
             }
             _log(json.dumps({k: record[k] for k in ("rank", "version", "ok", "digest")}))
             _write_json(self.out_dir, f"weight-sync-rank{record['rank']}.jsonl", record)
-            return holder["out"]
+            return out
         finally:
             self._recording = None
 
@@ -299,14 +305,17 @@ class _LazyMapping(dict):
         return super().keys()
 
 
+def _has_engine(actor) -> bool:
+    protocol = getattr(getattr(actor, "weight_updater", None), "protocol", None)
+    return getattr(protocol, "_ipc_engine", None) is not None
+
+
 def _is_sender_rank(actor) -> bool:
+    """Whether this rank feeds an engine; known once Miles has connected the engines."""
     import torch.distributed as dist
 
-    protocol = getattr(getattr(actor, "weight_updater", None), "protocol", None)
-    return (
-        protocol is not None
-        and getattr(protocol, "_ipc_engine", None) is not None
-        and dist.get_rank() == getattr(protocol, "_ipc_gather_src", None)
+    return _has_engine(actor) and (
+        dist.get_rank() == getattr(actor.weight_updater.protocol, "_ipc_gather_src", None)
     )
 
 
