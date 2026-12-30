@@ -222,7 +222,9 @@
       64
     ],
     "latent_channels": 64,
-    "image_tokens": 1024
+    "image_tokens": 1024,
+    "schedule_source": "NumPy 1.24.3 (FP64 stretch scale)",
+    "schedule_storage": "Both sides must read the stored sigmas and timesteps; do not recompute them. The table was generated on NumPy 1.24.3 (FP64 scale in stretch_shift_to_terminal)."
   },
   "qi21-1024": {
     "height": 1024,
@@ -447,6 +449,8 @@
       64
     ],
     "latent_channels": 64,
-    "image_tokens": 4096
+    "image_tokens": 4096,
+    "schedule_source": "NumPy 1.24.3 (FP64 stretch scale)",
+    "schedule_storage": "Both sides must read the stored sigmas and timesteps; do not recompute them. The table was generated on NumPy 1.24.3 (FP64 scale in stretch_shift_to_terminal)."
   }
 }

@@ -80,9 +80,7 @@ def test_release_pins():
     assert (
         json_digest(RELEASE) == "effda999b8c7219bae9f61581be95dd1a0c748fc3bd4e909923b1eb133f3cbf3"
     )
-    assert (
-        json_digest(QI21) == "be151525e488bd113f5ec926543d1f892efc21a678e8d75cfce2cab54a622d1a"
-    )
+    assert json_digest(QI21) == "e292791056ec5c678eff78a849f5bf138243cef19b9da56d5e951058caf3ff39"
 
 
 def test_tensor_shapes():
@@ -234,3 +232,19 @@ def test_pinned_release():
         weights |= load_file(path)
     verify_weights(weights)
     assert sorted(weights) == RELEASE["bf16_tensors"]
+
+
+def test_schedule_is_dtype_independent_and_square_only():
+    """Non-square images are rejected, and both schedulers match the stored table."""
+    scheduler = RELEASE["architecture"]["scheduler"]
+    with pytest.raises(ValueError, match="square images only"):
+        schedule_for(512, 1024, scheduler)
+    for pixels in (512, 1024):
+        sigmas, timesteps = schedule_for(pixels, pixels, scheduler)
+        stored = QI21["qi21-recipe" if pixels == 512 else "qi21-1024"]["schedule"]
+        assert sigmas.tolist() == stored["sigmas"]
+        assert timesteps.tolist() == stored["timesteps"]
+        assert stored["sigmas"][-1] == 0.0
+        assert all(isinstance(x, float) for x in stored["sigmas"])
+        assert "NumPy 1.24.3" in QI21["qi21-recipe"]["schedule_source"]
+        assert "do not recompute" in QI21["qi21-recipe"]["schedule_storage"]

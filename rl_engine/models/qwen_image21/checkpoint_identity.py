@@ -64,20 +64,27 @@ def tensor_shapes(config: Mapping[str, Any]) -> dict[str, tuple[int, ...]]:
 def schedule_for(
     height: int, width: int, scheduler: Mapping[str, Any]
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The ten-step FlowMatchEuler sigma and timestep schedule of a square image."""
-    del width
-    side = height // 16
-    seq_len = side * side
+    """The ten-step FlowMatchEuler sigma and timestep schedule of a square image.
+
+    Every intermediate has an explicit dtype so NumPy 1 and NumPy 2 reproduce the
+    stored table bit for bit; consumers must still use the stored values.
+    """
+    if height <= 0 or width <= 0 or height % 16 or width % 16:
+        raise ValueError("height and width must be positive multiples of 16")
+    if height != width:
+        raise ValueError("schedule_for supports square images only")
+    seq_len = (height // 16) * (width // 16)
     base, max_shift = scheduler["base_shift"], scheduler["max_shift"]
     base_len, max_len = scheduler["base_image_seq_len"], scheduler["max_image_seq_len"]
     slope = (max_shift - base) / (max_len - base_len)
     mu = seq_len * slope + base - slope * base_len
-    raw = np.linspace(1.0, 1.0 / 10, 10)
-    raw = np.array(raw).astype(np.float32)
-    shifted = math.exp(mu) / (math.exp(mu) + (1 / raw - 1) ** 1.0)
-    one_minus = 1.0 - shifted
-    scale = one_minus[-1] / (1.0 - scheduler["shift_terminal"])
-    stretched = 1.0 - one_minus / scale
+    raw = np.linspace(1.0, 1.0 / 10, 10).astype(np.float32)
+    exp_mu = np.float32(math.exp(mu))
+    unit = np.float32(1.0)
+    shifted = (exp_mu / (exp_mu + (unit / raw - unit) ** unit)).astype(np.float32)
+    one_minus = (unit - shifted).astype(np.float32)
+    scale = np.float64(one_minus[-1]) / np.float64(1.0 - scheduler["shift_terminal"])
+    stretched = (unit - one_minus / np.float32(scale)).astype(np.float32)
     sigmas = torch.from_numpy(stretched).to(dtype=torch.float32)
     sigmas = torch.cat((sigmas, torch.zeros(1, dtype=torch.float32)))
     return sigmas, sigmas[:-1] * 1000
