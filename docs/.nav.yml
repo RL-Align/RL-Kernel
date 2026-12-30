@@ -46,6 +46,7 @@ nav:
       - operators/dsv4-lora.md
       - operators/embedding.md
       - operators/vision-embed-rope.md
+      - operators/interleaved-mrope.md
       - operators/dsv4-moe.md
       - operators/fp8-group-quant.md
       - operators/stable-topk.md
