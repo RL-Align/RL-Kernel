@@ -216,7 +216,7 @@ was generated from a clean tree of the first version of #539 (`41e4293`) on an o
   - leaf errors are at most 1.5 × diffusers' + 5e-3, or, for a BF16 leaf, at most 6 ulps
     (of its largest golden element) above diffusers'. A stored gradient's worst element moves
     in whole ulps, so the relative rule alone is seed- and torch-version-sensitive;
-    `tools/validation/models/h3_block_ulp_sweep.py` measured at most +4.15 ulps over
+    `tools/validation/models/h3_block_replay.py --seeds` measured at most +4.15 ulps over
     tiny/small × 10 seeds on torch 2.13 and 2.9.1, and +5.15 ulps over 34 single-node
     candidate/provider swaps.
 

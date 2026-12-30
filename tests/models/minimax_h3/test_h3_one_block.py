@@ -52,7 +52,7 @@ BACKWARD_FACTOR, BACKWARD_FLOOR = 1.5, 5e-3
 # golden element. Its max|err| / max|golden| is set by one rounded element, so it moves in
 # whole ulps (0.004 relative for attn.norm_q.weight), and the relative rule alone failed on
 # seed 2 with torch 2.13 and on seed 0 with torch 2.9.1. Sized from
-# tools/validation/models/h3_block_ulp_sweep.py over tiny/small x seeds 0-9 on both torch
+# tools/validation/models/h3_block_replay.py over tiny/small x --seeds 0-9 on both torch
 # versions (max excess +4.15 ulp) and 34 single-node candidate/provider swaps (max +5.15 ulp).
 BACKWARD_BF16_EXCESS_ULPS = 6.0
 

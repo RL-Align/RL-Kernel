@@ -9,6 +9,11 @@ See ``rl_engine/validation/models/h3_block.py`` for what is compared.
     python tools/weights/prepare_h3_weights.py --out <dir> --block
     export RL_KERNEL_H3_WEIGHTS=<dir>
     python tools/validation/models/h3_block_replay.py --out block_replay.json
+
+Several ``--seeds`` with ``--layouts tiny,small --timing-repeats 0`` measure the ulp allowance of
+``tests/models/minimax_h3/test_h3_one_block.py``: ``excess_ulps`` of a leaf gradient is the
+candidate's error minus diffusers' error, both against the FP32 golden in ulps of the leaf's
+storage dtype at ``max|golden|``.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from itertools import product
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -40,7 +46,7 @@ def main() -> None:
         default="tiny,small,medium",
         help=f"comma list of packed FL2VA layouts: {', '.join(H3_BLOCK_LAYOUTS)}",
     )
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seed", "--seeds", dest="seeds", default="0", help="comma list")
     parser.add_argument("--no-backward", action="store_true", help="forward replay only")
     parser.add_argument("--timing-repeats", type=int, default=5)
     parser.add_argument("--out", type=Path, default=None)
@@ -58,13 +64,13 @@ def main() -> None:
     ops = h3_block.CandidateOps()
 
     forward, backward = [], []
-    for layout in layouts:
+    for layout, seed in product(layouts, map(int, args.seeds.split(","))):
         case = h3_block.run_block_case(
-            weights, layout=layout, seed=args.seed, ops=ops, timing_repeats=args.timing_repeats
+            weights, layout=layout, seed=seed, ops=ops, timing_repeats=args.timing_repeats
         )
         forward.append(case)
         print(
-            f"{layout} S={case['seq_len']}: first_drift={case['first_drift']} "
+            f"{layout} S={case['seq_len']} seed={seed}: first_drift={case['first_drift']} "
             f"first_isolated_drift={case['first_isolated_drift']} "
             f"first_rope_acceptance_failure={case['first_rope_acceptance_failure']} "
             f"repeat_drift={case['first_repeat_drift']} batch_drift={case['first_batch_drift']} "
@@ -73,15 +79,22 @@ def main() -> None:
         )
         if not args.no_backward:
             case = h3_block.run_block_backward(
-                weights, layout=layout, seed=args.seed, ops=ops, timing_repeats=args.timing_repeats
+                weights, layout=layout, seed=seed, ops=ops, timing_repeats=args.timing_repeats
             )
             backward.append(case)
-            det = all(v["repeat_bitwise_equal"] for v in case["leaves"].values())
+            leaves = case["leaves"]
+            for leaf in leaves.values():
+                leaf["excess_ulps"] = (
+                    leaf["candidate_ulps_vs_golden"] - leaf["provider_ulps_vs_golden"]
+                )
+            worst = max(leaves, key=lambda n: leaves[n]["excess_ulps"])
+            det = all(v["repeat_bitwise_equal"] for v in leaves.values())
             print(
-                f"{layout} backward: leaves {'det' if det else 'NONDET'}, "
+                f"{layout} seed={seed} backward: leaves {'det' if det else 'NONDET'}, "
                 f"grad_repeat_drift={case['first_grad_repeat_drift']} "
                 f"grad_batch_drift={case['first_grad_batch_drift']} "
-                f"dX batch-row {case['leaves']['hidden']['batch_row_bitwise_equal']}"
+                f"dX batch-row {leaves['hidden']['batch_row_bitwise_equal']} "
+                f"worst excess {leaves[worst]['excess_ulps']:+.2f} ulp ({worst})"
             )
         torch.cuda.empty_cache()
 
@@ -107,6 +120,14 @@ def main() -> None:
         "forward_cases": forward,
         "backward_cases": backward,
     }
+    if backward:
+        evidence["max_bf16_excess_ulps"] = max(
+            leaf["excess_ulps"]
+            for case in backward
+            for leaf in case["leaves"].values()
+            if leaf["storage_dtype"] == "bfloat16"
+        )
+        print(f"max BF16 excess: {evidence['max_bf16_excess_ulps']:+.2f} ulp")
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         # A failing numerical comparison can produce NaN. Preserve the failure
