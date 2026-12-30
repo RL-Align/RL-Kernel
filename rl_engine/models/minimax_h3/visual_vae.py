@@ -651,13 +651,6 @@ def output_digests(rows: Sequence[torch.Tensor]) -> tuple[str, list[str]]:
     return whole.hexdigest(), row_digests
 
 
-def _config_value(vae: Any, key: str) -> Any:
-    config = getattr(vae, "config", None)
-    if config is None:
-        raise TypeError("vae has no config")
-    return config[key] if isinstance(config, Mapping) else getattr(config, key)
-
-
 class VisualVAEContract:
     """Drive a Diffusers-compatible MiniMax-H3 VisualVAE under the pinned contract.
 
@@ -682,12 +675,10 @@ class VisualVAEContract:
     ) -> None:
         self.vae = vae
         self.policy = policy
-        config = vae.config
-        self.layout = VisualVAELayout.from_config(
-            config if isinstance(config, Mapping) else dict(config)
-        )
-        self.mean = torch.tensor(_config_value(vae, "latents_mean"), dtype=torch.float32)
-        self.std = torch.tensor(_config_value(vae, "latents_std"), dtype=torch.float32)
+        config = dict(vae.config)
+        self.layout = VisualVAELayout.from_config(config)
+        self.mean = torch.tensor(config["latents_mean"], dtype=torch.float32)
+        self.std = torch.tensor(config["latents_std"], dtype=torch.float32)
         self.require_release = require_release
         if require_release:
             self.check_release()
@@ -798,17 +789,9 @@ class VisualVAEContract:
                 if round_fp16:
                     z = round_condition_latents(z)
                 rows.append(normalize_latents(z.float().cpu(), self.mean, self.std, self.layout))
-        latents = torch.cat(rows)
         record = self._record("encode", runtime, plan)
         record.update(posterior=posterior, seed=seed, round_fp16=round_fp16, batch=batch)
-        digest, row_digests = output_digests(rows)
-        return VAEOutput(
-            tensor=latents,
-            digest=digest,
-            row_digests=row_digests,
-            tile_plan=plan,
-            record=record,
-        )
+        return VAEOutput(torch.cat(rows), *output_digests(rows), plan, record)
 
     # -- decode --
     @torch.no_grad()
@@ -838,17 +821,9 @@ class VisualVAEContract:
                 if video.shape[2] != frames:
                     raise RuntimeError(f"decoded {video.shape[2]} frames, layout says {frames}")
                 rows.append(postprocess_pixels(video).cpu())
-        video = torch.cat(rows)
         record = self._record("decode", runtime, plan)
         record.update(autocast_fp16=autocast_fp16, batch=latents.shape[0])
-        digest, row_digests = output_digests(rows)
-        return VAEOutput(
-            tensor=video,
-            digest=digest,
-            row_digests=row_digests,
-            tile_plan=plan,
-            record=record,
-        )
+        return VAEOutput(torch.cat(rows), *output_digests(rows), plan, record)
 
 
 def contract_manifest(
