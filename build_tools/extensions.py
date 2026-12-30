@@ -589,6 +589,8 @@ def _bisheng_compile_cmd(ext, ext_fullpath):
                 src_cmd += ["-x", "asc", f"--npu-arch={soc}"]
                 if soc in ("dav-2201", "dav-3510") and Path(src).name == "det_gemm_ascend.asc":
                     src_cmd.append("-DRLK_DETGEMM_CV=1")
+                    if soc == "dav-3510":
+                        src_cmd.append("-DRLK_DETGEMM_950DT=1")
             src_cmd += [f"-I{d}" for d in include_dirs if d]
             src_cmd += [src, "-o", obj]
             commands.append((src, src_cmd))

@@ -607,7 +607,16 @@ def _require_cube_vector_device():
 
 
 @requires_ascend
-@pytest.mark.parametrize("shape", [(17, 65, 1665), (3, 33, 65537)])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (17, 65, 1665),
+        (3, 33, 65537),
+        (1, 512, 6144),  # 192 columns, one 16-leaf NK stripe
+        (32, 257, 255),  # 256 columns, padded K/N and a different single-row tile
+        (3, 512, 24575),  # 384 columns, two NK stripes and a partial last tile
+    ],
+)
 def test_det_gemm_cube_vector_exact_leaf_parity(monkeypatch, shape):
     from rl_engine.backends.ascend.gemm.det_gemm import _C_npu
 

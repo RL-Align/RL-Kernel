@@ -11,14 +11,22 @@ constexpr uint32_t HALF_N = TN / 2;
 constexpr uint32_t LANES = TM * HALF_N;
 constexpr uint32_t SLOT = TM * TN;
 constexpr uint32_t SLOTS = 2;
+// The 950DT used by this experiment has 32 AIC / 64 AIV cores.
+#ifdef RLK_DETGEMM_950DT
+constexpr uint32_t GROUPS = 32;
+#else
 constexpr uint32_t GROUPS = 24;
+#endif
 static_assert(TK == 32 && TM == 16 && TN == 128, "L0 layouts assume 16x128x32");
 
 // One Cube and both of its Vectors walk the same cyclic output-tile list.
 // Ready flags 0,1 are posted by FIX. Free flags 2,3 are posted by BOTH
 // MTE2 readers after the GM->UB transfer. Sequence numbers span tile
 // boundaries, including one-leaf tiles. There is no device-wide barrier.
+template <uint32_t TN>
 class Producer {
+    static constexpr uint32_t SLOT = TM * TN;
+
 public:
     __aicore__ inline void Run(AscendC::TPipe& pipe, GM_ADDR lhs, GM_ADDR rhs,
                                GM_ADDR scratch, int64_t m, int64_t nPitch,
@@ -28,8 +36,14 @@ public:
         a_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(lhs));
         b_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(rhs));
         ring_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(scratch) + group * SLOTS * SLOT);
-        pipe.InitBuffer(a1_, 2, TM * TK * sizeof(bfloat16_t));
-        pipe.InitBuffer(b1_, 2, TN * TK * sizeof(bfloat16_t));
+        // NK forms consecutive strips of K in NZ. Keep the MMAD leaf width fixed.
+        const uint32_t stripe = nk && m < TM && TN <= 192 && kPitch % (16 * TK) == 0
+                              && GROUPS == 32 ? 16 * TK
+                              : nk && kPitch % (8 * TK) == 0 && GROUPS == 32 ? 8 * TK
+                              : nk && kPitch % (4 * TK) == 0 && GROUPS == 32 ? 4 * TK
+                              : nk && kPitch % (2 * TK) == 0 && GROUPS == 32 ? 2 * TK : TK;
+        pipe.InitBuffer(a1_, 2, TM * stripe * sizeof(bfloat16_t));
+        pipe.InitBuffer(b1_, 2, TN * stripe * sizeof(bfloat16_t));
         pipe.InitBuffer(a2_, 2, TM * TK * sizeof(bfloat16_t));
         pipe.InitBuffer(b2_, 2, TN * TK * sizeof(bfloat16_t));
         pipe.InitBuffer(c1_, 2, SLOT * sizeof(float));
@@ -41,21 +55,23 @@ public:
             const int64_t row = tile / cols * TM;
             const int64_t col = tile % cols * TN;
             const uint32_t rows = m - row < TM ? m - row : TM;
-            for (int64_t k = 0; k < kPitch; k += TK, ++seq) {
+            for (int64_t k = 0; k < kPitch; k += stripe) {
                 auto a = a1_.AllocTensor<bfloat16_t>();
                 auto b = b1_.AllocTensor<bfloat16_t>();
                 // Only real M rows are fetched. No inactive output row is consumed.
-                LoadNZ(a, a_[row * kPitch + k], rows, TK, kPitch, TM);
+                LoadNZ(a, a_[row * kPitch + k], rows, stripe, kPitch, TM);
                 a1_.EnQue(a);
                 if (nk) {
-                    LoadNZ(b, b_[col * kPitch + k], TN, TK, kPitch, TN);
+                    LoadNZ(b, b_[col * kPitch + k], TN, stripe, kPitch, TN);
                 } else {
                     LoadNZ(b, b_[k * nPitch + col], TK, TN, nPitch, TK);
                 }
                 b1_.EnQue(b);
-                PrepareL0(nk);
-                Multiply();
-                Publish(seq, rows);
+                if (k == 0) { continue; }
+                ConsumeStripe(nk, stripe, rows, seq);
+            }
+            if (kPitch > 0) {
+                ConsumeStripe(nk, stripe, rows, seq);
             }
         }
         // Every issued slot has exactly one paired acknowledgement.
@@ -91,9 +107,23 @@ private:
         }
     }
 
-    __aicore__ inline void PrepareL0(bool nk)
+    __aicore__ inline void ConsumeStripe(bool nk, uint32_t stripe, uint32_t rows, uint64_t& seq)
     {
         auto a1 = a1_.DeQue<bfloat16_t>();
+        auto b1 = b1_.DeQue<bfloat16_t>();
+        for (uint32_t offset = 0; offset < stripe; offset += TK) {
+            PrepareL0(nk, a1[offset * TM], b1[offset * TN]);
+            Multiply();
+            Publish(seq++, rows);
+        }
+        a1_.FreeTensor(a1);
+        b1_.FreeTensor(b1);
+    }
+
+    __aicore__ inline void PrepareL0(bool nk,
+                                     AscendC::LocalTensor<bfloat16_t> a1,
+                                     AscendC::LocalTensor<bfloat16_t> b1)
+    {
         auto a2 = a2_.AllocTensor<bfloat16_t>();
         AscendC::LoadData2DParams p{};
         p.srcStride = 1;
@@ -101,9 +131,7 @@ private:
         // A has just one M fractal, so its NZ order is already ZZ.
         AscendC::LoadData(a2, a1, p);
         a2_.EnQue(a2);
-        a1_.FreeTensor(a1);
 
-        auto b1 = b1_.DeQue<bfloat16_t>();
         auto b2 = b2_.AllocTensor<bfloat16_t>();
         // L0B ZN is [k1,n1,n0,k0]. Physical [N,K] is already in
         // this order after ND->NZ. For [K,N], transpose every fractal
@@ -120,7 +148,6 @@ private:
             }
         }
         b2_.EnQue(b2);
-        b1_.FreeTensor(b1);
     }
 
     __aicore__ inline void Multiply()
@@ -162,14 +189,19 @@ private:
 
     AscendC::GlobalTensor<bfloat16_t> a_, b_;
     AscendC::GlobalTensor<float> ring_;
-    AscendC::TQue<AscendC::TPosition::A1, 1> a1_;
-    AscendC::TQue<AscendC::TPosition::B1, 1> b1_;
+    AscendC::TQue<AscendC::TPosition::A1, 2> a1_;
+    AscendC::TQue<AscendC::TPosition::B1, 2> b1_;
     AscendC::TQue<AscendC::TPosition::A2, 1> a2_;
     AscendC::TQue<AscendC::TPosition::B2, 1> b2_;
     AscendC::TQue<AscendC::TPosition::CO1, 1> c1_;
 };
 
+template <uint32_t TN>
 class Consumer {
+    static constexpr uint32_t SLOT = TM * TN;
+    static constexpr uint32_t HALF_N = TN / 2;
+    static constexpr uint32_t LANES = TM * HALF_N;
+
 public:
     __aicore__ inline void Run(AscendC::TPipe& pipe, GM_ADDR out, GM_ADDR scratch,
                                int64_t m, int64_t n, int64_t nPitch, int64_t kPitch,
@@ -184,7 +216,10 @@ public:
         pipe.InitBuffer(result_, 1, LANES * sizeof(float));
         pipe.InitBuffer(bf_, LANES * sizeof(bfloat16_t));
         // One extra slot for the current right leaf at maximum depth.
-        pipe.InitBuffer(stack_, (TREE_DEPTH + 1) * LANES * sizeof(float));
+        // The wide path is limited to 8192 leaves, including padding.
+        // A 384-column tile is used only for at most 128 leaves.
+        constexpr uint32_t depth = TN == 384 ? 7 : (TN > 128 ? 13 : TREE_DEPTH);
+        pipe.InitBuffer(stack_, (depth + 1) * LANES * sizeof(float));
         if (transpose) {
             pipe.InitBuffer(offsets_, LANES * sizeof(uint32_t));
             auto offsets = offsets_.Get<uint32_t>();
@@ -299,11 +334,36 @@ extern "C" __global__ __mix__(1, 2) void det_gemm_ascend_cv_bf16(
 {
     AscendC::TPipe pipe;
     if ASCEND_IS_AIC {
-        det_cv::Producer producer;
-        producer.Run(pipe, lhs, rhs, scratch, m, nPitch, kPitch, nk != 0, groups);
+        if (m < 16 && nPitch == 24576 && kPitch <= 4096 && det_cv::GROUPS == 32) {
+            det_cv::Producer<384> producer;
+            producer.Run(pipe, lhs, rhs, scratch, m, nPitch, kPitch, nk != 0, groups);
+        } else if (nPitch % 256 == 0 && (nPitch >= 8192 || m >= 32) && kPitch <= 262144
+            && det_cv::GROUPS == 32) {
+            det_cv::Producer<256> producer;
+            producer.Run(pipe, lhs, rhs, scratch, m, nPitch, kPitch, nk != 0, groups);
+        } else if (nPitch == 6144 && kPitch <= 262144 && det_cv::GROUPS == 32) {
+            det_cv::Producer<192> producer;
+            producer.Run(pipe, lhs, rhs, scratch, m, nPitch, kPitch, nk != 0, groups);
+        } else {
+            det_cv::Producer<128> producer;
+            producer.Run(pipe, lhs, rhs, scratch, m, nPitch, kPitch, nk != 0, groups);
+        }
+
     }
     if ASCEND_IS_AIV {
-        det_cv::Consumer consumer;
-        consumer.Run(pipe, out, scratch, m, n, nPitch, kPitch, transpose != 0, fp32 != 0, groups);
+        if (m < 16 && nPitch == 24576 && kPitch <= 4096 && det_cv::GROUPS == 32) {
+            det_cv::Consumer<384> consumer;
+            consumer.Run(pipe, out, scratch, m, n, nPitch, kPitch, transpose != 0, fp32 != 0, groups);
+        } else if (nPitch % 256 == 0 && (nPitch >= 8192 || m >= 32) && kPitch <= 262144
+            && det_cv::GROUPS == 32) {
+            det_cv::Consumer<256> consumer;
+            consumer.Run(pipe, out, scratch, m, n, nPitch, kPitch, transpose != 0, fp32 != 0, groups);
+        } else if (nPitch == 6144 && kPitch <= 262144 && det_cv::GROUPS == 32) {
+            det_cv::Consumer<192> consumer;
+            consumer.Run(pipe, out, scratch, m, n, nPitch, kPitch, transpose != 0, fp32 != 0, groups);
+        } else {
+            det_cv::Consumer<128> consumer;
+            consumer.Run(pipe, out, scratch, m, n, nPitch, kPitch, transpose != 0, fp32 != 0, groups);
+        }
     }
 }
