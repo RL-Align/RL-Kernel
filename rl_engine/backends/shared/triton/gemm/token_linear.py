@@ -122,6 +122,10 @@ def _gemm_config(device, m, n, k, a_stride, b_stride, dtype, fixed_tile=False):
         # The long reduction in the prefix FFN benefits from another
         # outstanding load. Keep the same tile and ascending K order.
         elif capability == (10, 0) and k == 16384:
+            # One warp group covers the prefix up projection dX tile.
+            # Select by weight layout, independent of the number of tokens.
+            if n == 2048 and b_stride == (2048, 1):
+                warps = 4
             stages = 4
     else:
         sm90 = torch.cuda.get_device_capability(device) == (9, 0)

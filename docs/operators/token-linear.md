@@ -34,7 +34,9 @@ in blocks of 32 columns, so computing `db` requires `N ≤ 2,097,120`.
 By default the tile follows the output size M × N, so the row count can change
 it. Pass `fixed_tile=True` to keep the same tile for every row count.
 BF16 products then use one tile for every size: 64×128, K in ascending blocks of
-64, and 8 warps, in the forward product and in both gradient products. On SM90
+64, in the forward product and in both gradient products. SM100 uses four
+warps for a contiguous 16,384 × 2,048 right operand (prefix up projection
+input gradient). Other fixed BF16 products use eight warps. On SM90
 the pipeline is deeper for long reductions. SM100 uses one stage for a
 single K block (K ≤ 64) and four stages for K = 16,384. For the latter,
 a row-major right operand with complete column tiles and 32-bit offsets
