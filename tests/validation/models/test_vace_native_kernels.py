@@ -204,8 +204,7 @@ def errors(cases, tmp_path, monkeypatch):  # noqa: F811
             value, place = entry["largest"][1], entry["at"][1]
             row = {"flash": [value, place], "efficient": [0.0, place], "cudnn": [0.0, place]}
             cards[OWN][kind][name] = row
-            blocks = name.startswith(("blocks.", "vace_blocks."))
-            cards[GATE][kind][name] = copy.deepcopy(row) if blocks else None
+            cards[GATE][kind][name] = copy.deepcopy(row)
     cards[OWN]["base"]["velocity"]["efficient"] = [30.0, "long-seed135301/step-03/negative"]
     cards[GATE]["base"][BLOCK]["cudnn"] = [20.0, "recipe-seed42/step-14"]
     value = {
@@ -245,8 +244,6 @@ def test_the_limits_take_the_largest_error_of_all_cards_and_kernels(
             assert entry["limit"] == [2 * entry["largest"][0], 2 * value]
             assert entry["maximum"]["kernel"] == source[1]
             assert source[0] in (None, entry["maximum"]["gpu"])
-            blocks = name.startswith(("blocks.", "vace_blocks."))
-            assert entry["maximum"]["no_data"] == ([] if blocks else [GATE])
     path = tmp_path / "limits.json"
     path.write_bytes(contract._json(limits))
     assert contract.load_limits(path) == limits
@@ -281,10 +278,10 @@ def test_the_join_keeps_everything_but_the_error_over_rms(cases, errors, monkeyp
         (["cards", GATE, "sources", 0, "sha256"], "unknown", "without SHA-256"),
         (["cards", GATE, "base", BLOCK, "cudnn"], DELETE, "needs the kernels"),
         (["cards", GATE, "base", BLOCK, "math"], [0.1, "x"], "needs the kernels"),
-        (["cards", GATE, "base", BLOCK], None, f"no data for base {BLOCK}"),
+        (["cards", GATE, "base", BLOCK], None, "needs the kernels"),
         (["cards", GATE, "base", BLOCK], DELETE, "missing or unknown tensors in base"),
-        (["cards", GATE, "adapter", "hint.15"], None, "missing or unknown tensors in adapter"),
-        (["cards", OWN, "base", "velocity"], None, "base velocity is below the recorded error"),
+        (["cards", GATE, "base", "velocity"], None, "base velocity needs the kernels"),
+        (["cards", GATE, "adapter", "hint.14"], DELETE, "missing or unknown tensors in adapter"),
         (["cards", OWN, "base", BLOCK, "flash", 0], 0.0, "is below the recorded error"),
         (["cards", GATE, "base", BLOCK, "flash", 0], float("inf"), "invalid error"),
         (["cards", GATE, "base", BLOCK, "flash", 0], float("nan"), "invalid error"),
@@ -305,7 +302,7 @@ def test_incomplete_kernel_errors_give_no_limits(cases, errors, path, value, mes
         (["base", BLOCK, "maximum", "kernel"], "flash", f"base {BLOCK}"),
         (["base", BLOCK, "maximum"], DELETE, f"base {BLOCK}"),
         (["base", BLOCK, "at", 1], "recipe-seed42/step-18", f"base {BLOCK}"),
-        (["base", "velocity", "maximum", "no_data"], [], "base velocity"),
+        (["base", "velocity", "maximum", "no_data"], [GATE], "base velocity"),
         (["base", "velocity"], DELETE, "missing or unknown tensors in base"),
         (["cards", GATE], DELETE, "cards"),
         (["cards", GATE, "sm"], [12, 0], "cards"),
@@ -425,13 +422,14 @@ def test_the_wheel_of_the_other_card_can_name_its_cuda_build(cases, errors):  # 
     assert contract.compare_gradients(*results, limits).verdict == "pass"
 
 
-def test_a_tensor_without_data_of_the_card_is_refused(cases, errors):  # noqa: F811
+def test_velocity_and_hints_of_each_card_are_compared(cases, errors):  # noqa: F811
     limits = contract.build_limits(cases)
     bf16, fp32 = references(cases[0], 4)
-    results = replace(bf16, run=own_run(bf16)), bf16, fp32
+    results = [on_card(x, GATE) for x in (replace(bf16, run=own_run(bf16)), bf16, fp32)]
     assert contract.compare_velocity(*results, limits).verdict == "pass"
-    with pytest.raises(ValueError, match=f"no data of {GATE} for \\['velocity'\\]"):
-        contract.compare_velocity(*(on_card(x, GATE) for x in results), limits)
+    wrong = {name: value * 3 for name, value in bf16.tensors.items()}
+    results[0] = replace(results[0], tensors=wrong)
+    assert contract.compare_velocity(*results, limits).verdict == "fail"
 
 
 FACTORS = {"flash": 0.5, "efficient": 2.0, "cudnn": 3.0}
@@ -439,7 +437,7 @@ FACTORS = {"flash": 0.5, "efficient": 2.0, "cudnn": 3.0}
 
 @pytest.fixture
 def join_arguments(cases, tmp_path, monkeypatch):  # noqa: F811
-    """Two processes of each case and kernel, and a file as of the B200.
+    """Two processes of each case and kernel, and the files as of the B200.
 
     The errors are the recorded ones times ``FACTORS``, and 10 % more in the second process.
     """
@@ -466,7 +464,7 @@ def join_arguments(cases, tmp_path, monkeypatch):  # noqa: F811
             file.write_text(json.dumps({"process_id": process, "kernels": parts}))
     recipe = by_fixture["vace-recipe"]
     recorded_errors = recipe.metrics()["processes"]["host-1"]["errors"]
-    b200 = {
+    blocks = {
         "manifest_sha256": contract.file_sha256(recipe.case / contract.MANIFEST),
         "errors": {
             kernel: {
@@ -487,16 +485,44 @@ def join_arguments(cases, tmp_path, monkeypatch):  # noqa: F811
         runs=tmp_path / "runs",
         out=tmp_path / "merged.json",
         errors=tmp_path / "merged.json",
-        b200=tmp_path / "b200.json",
+        b200=tmp_path / "b200",
     )
-    write_b200(arguments, b200, monkeypatch)
+    arguments.b200.mkdir()
+    write_b200(arguments, B200_BLOCKS, blocks, monkeypatch)
+    for name in contract.CHECKPOINTS:
+        layout = by_fixture[name].layout
+        source = tmp_path / "runs" / "0" / f"{layout.case_id}.kernels.json"
+        parts = json.loads(source.read_bytes())["kernels"]
+        for part in parts.values():
+            part["runs"] = {key: part["runs"][key] for key in contract.LIMIT_ARMS}
+            for run in part["runs"].values():
+                versions = run["identity"]["versions"] | tool.B200_IDENTITY["versions"]
+                run["identity"] |= tool.B200_IDENTITY | {"versions": versions, "driver": "3"}
+            for positions in part["errors"].values():
+                for position in [x for x in positions if "/pass-" in x]:
+                    del positions[position]
+                for pairs in positions.values():
+                    for pair in pairs.values():
+                        pair[1] *= 7
+        value = {
+            "condition_sha256": by_fixture[name].manifest["condition_sha256"],
+            "kernels": parts,
+        }
+        write_b200(arguments, source.name, value, monkeypatch)
     return arguments
 
 
-def write_b200(arguments, value, monkeypatch):
-    arguments.b200.write_text(json.dumps(value))
-    source = tool.B200_SOURCE | {"sha256": contract.file_sha256(arguments.b200)}
-    monkeypatch.setattr(tool, "B200_SOURCE", source)
+B200_BLOCKS = "native-errors.json"
+
+
+def write_b200(arguments, name, value, monkeypatch):
+    """Write one file as of the B200 and pin it."""
+    path = arguments.b200 / name
+    path.write_text(json.dumps(value))
+    digest = {"sha256": contract.file_sha256(path)}
+    sources = [x | digest if x["file"].endswith(name) else x for x in tool.B200_SOURCES]
+    assert sources != tool.B200_SOURCES
+    monkeypatch.setattr(tool, "B200_SOURCES", sources)
 
 
 def test_the_join_has_the_largest_error_of_each_card_and_kernel(
@@ -512,7 +538,7 @@ def test_the_join_has_the_largest_error_of_each_card_and_kernel(
     sources = {x["file"]: x["sha256"] for x in cards[OWN]["sources"]}
     merged = hashlib.sha256(join_arguments.errors.read_bytes()).hexdigest()
     assert sources.pop("merged.json") == merged and len(sources) == 3
-    assert cards["NVIDIA B200"]["sources"] == [tool.B200_SOURCE]
+    assert cards["NVIDIA B200"]["sources"] == tool.B200_SOURCES
     for kind in ("base", "adapter"):
         places = {}  # the recorded errors are the same in both processes and passes
         for case in cases:
@@ -527,19 +553,12 @@ def test_the_join_has_the_largest_error_of_each_card_and_kernel(
             for kernel, factor in {"flash": 1, "efficient": 2.2, "cudnn": 3.3}.items():
                 value, place = rows[OWN][kernel]
                 assert value == pytest.approx(factor * largest) and values[place] == largest
-            if name == "velocity" or name.startswith("hint."):
-                assert rows["NVIDIA B200"] is None
-                continue
             for kernel, factor in FACTORS.items():
                 value, place = rows["NVIDIA B200"][kernel]
                 assert value == pytest.approx(7 * factor * largest) and values[place] == largest
     limits = contract.build_limits(cases)
-    assert limits["base"][BLOCK]["maximum"]["gpu"] == "NVIDIA B200"
-    assert limits["base"]["velocity"]["maximum"] == {
-        "gpu": OWN,
-        "kernel": "cudnn",
-        "no_data": ["NVIDIA B200"],
-    }
+    for name in (BLOCK, "velocity"):
+        assert limits["base"][name]["maximum"] == {"gpu": "NVIDIA B200", "kernel": "cudnn"}
 
 
 @pytest.mark.parametrize(
@@ -575,23 +594,69 @@ def test_one_process_is_not_enough(join_arguments):
         tool.merge(join_arguments)
 
 
-def test_other_b200_errors_are_refused(join_arguments, monkeypatch):
+NOREF = "noref-seed42.kernels.json"
+CUDNN = ["kernels", "cudnn"]
+
+
+@pytest.mark.parametrize(
+    "file, path, value, message",
+    [
+        (B200_BLOCKS, ["manifest_sha256"], "0" * 64, "belong to another case"),
+        (B200_BLOCKS, ["errors", "cudnn"], DELETE, "needs the kernels"),
+        (B200_BLOCKS, ["errors", "cudnn", "base"], {}, "needs the kernels"),
+        (NOREF, ["condition_sha256"], "0" * 64, "belong to another case than noref-seed42"),
+        (NOREF, CUDNN, DELETE, "noref-seed42 needs the kernels"),
+        (NOREF, [*CUDNN, "errors", "base", "step-00/negative"], DELETE, "missing or unknown"),
+        (
+            NOREF,
+            [*CUDNN, "errors", "adapter", "step-00/positive", "hint.3"],
+            DELETE,
+            "noref-seed42 cudnn adapter: missing or unknown errors",
+        ),
+        (
+            NOREF,
+            [*CUDNN, "runs", "diffusers_bf16", "kernels", "forward", "backend"],
+            "flash",
+            "cudnn diffusers_bf16: ran with {'flash'}",
+        ),
+        (
+            NOREF,
+            [*CUDNN, "runs", "diffusers_fp32", "kernels", "forward", "backend"],
+            "cudnn",
+            "cudnn diffusers_fp32: ran with {'cudnn'}",
+        ),
+        (
+            NOREF,
+            [*CUDNN, "runs", "diffusers_bf16_adapter", "adapter_sha256"],
+            "0" * 64,
+            "another adapter_sha256",
+        ),
+        (
+            NOREF,
+            [*CUDNN, "runs", "diffusers_fp32", "weights_sha256"],
+            "0" * 64,
+            "another weights_sha256",
+        ),
+        (NOREF, [*CUDNN, "runs", "diffusers_bf16", "identity", "gpu"], OWN, "than the B200"),
+        (
+            NOREF,
+            [*CUDNN, "runs", "diffusers_bf16", "identity", "versions", "torch"],
+            "2.13.0",
+            "than the B200",
+        ),
+    ],
+)
+def test_other_b200_errors_are_refused(join_arguments, monkeypatch, file, path, value, message):
     tool.merge(join_arguments)
     arguments = argparse.Namespace(**vars(join_arguments) | {"out": join_arguments.set / "x.json"})
-    original = json.loads(arguments.b200.read_bytes())
-    arguments.b200.write_text(json.dumps(original, indent=1))
+    wrong = json.loads((arguments.b200 / file).read_bytes())
+    put(wrong, path, value)
+    (arguments.b200 / file).write_text(json.dumps(wrong))
     with pytest.raises(ValueError, match="not the pinned file"):
         tool.join(arguments)
-    for path, value, message in (
-        (["manifest_sha256"], "0" * 64, "belong to another case"),
-        (["errors", "cudnn"], DELETE, "needs the kernels"),
-        (["errors", "cudnn", "base"], {}, "needs the kernels"),
-    ):
-        wrong = copy.deepcopy(original)
-        put(wrong, path, value)
-        write_b200(arguments, wrong, monkeypatch)
-        with pytest.raises(ValueError, match=message):
-            tool.join(arguments)
+    write_b200(arguments, file, wrong, monkeypatch)
+    with pytest.raises(ValueError, match=message):
+        tool.join(arguments)
     assert not arguments.out.exists()
 
 
@@ -611,11 +676,10 @@ def test_the_committed_limits_name_the_card_and_kernel_of_each_tensor():
     limits = contract.load_limits(COMMITTED_LIMITS)
     errors = json.loads(kernels.KERNEL_ERRORS.read_bytes())["cards"]
     assert limits["cards"] == {gpu: errors[gpu]["identity"] for gpu in kernels.CARDS}
-    assert errors["NVIDIA B200"]["sources"] == [tool.B200_SOURCE]
+    assert errors["NVIDIA B200"]["sources"] == tool.B200_SOURCES
     assert errors["NVIDIA B200"]["identity"] == tool.B200_IDENTITY
     for kind in ("base", "adapter"):
         for name, entry in limits[kind].items():
-            maximum, block = entry["maximum"], "blocks." in name
-            assert maximum["no_data"] == ([] if block else ["NVIDIA B200"]), name
+            maximum = entry["maximum"]
             row = errors[maximum["gpu"]][kind][name][maximum["kernel"]]
             assert row == [entry["limit"][1] / 2, entry["at"][1]], name

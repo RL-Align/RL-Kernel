@@ -16,8 +16,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -40,8 +39,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     8.053412801061616e-07,
@@ -64,8 +62,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0016356128458592735,
@@ -88,8 +85,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -112,8 +108,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     2.7539694201017886e-05,
@@ -136,8 +131,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     1.1320559879547665e-05,
@@ -160,8 +154,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     9.65936399510356e-07,
@@ -184,8 +177,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     2.8521633405227675e-07,
@@ -208,8 +200,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     1.3237434688413013e-05,
@@ -232,8 +223,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     1.659485372838658e-05,
@@ -256,8 +246,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     1.741735584230488e-05,
@@ -280,8 +269,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     1.9953631192164145e-06,
@@ -304,8 +292,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -328,8 +315,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -352,8 +338,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -376,8 +361,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -400,8 +384,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     9.801637317237433e-06,
@@ -424,8 +407,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     3.8540297246907745e-07,
@@ -448,8 +430,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -472,8 +453,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -496,10 +476,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -509,23 +486,20 @@
   "hint.1": {
    "at": [
     "long-seed135301/step-02/negative",
-    "long-seed135301/step-09/positive"
+    "long-seed135301/step-09/negative"
    ],
    "inputs": 72,
    "largest": [
     0.013108100787343193,
-    0.8613018373434104
+    0.8885783320840063
    ],
    "limit": [
     0.026216201574686387,
-    1.7226036746868207
+    1.7771566641680125
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -548,10 +522,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -574,10 +545,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -600,10 +568,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -626,10 +591,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -652,10 +614,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -678,10 +637,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -696,18 +652,15 @@
    "inputs": 72,
    "largest": [
     0.015911538675209707,
-    0.6895880067569572
+    0.7162324058498455
    ],
    "limit": [
     0.031823077350419414,
-    1.3791760135139144
+    1.432464811699691
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -730,10 +683,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -756,10 +706,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -782,10 +729,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -808,10 +752,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -834,10 +775,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -860,10 +798,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -886,8 +821,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     7.018947013040164e-07,
@@ -910,8 +844,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -934,8 +867,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     4.142011515118234e-06,
@@ -958,8 +890,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -982,8 +913,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -1006,8 +936,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     6.984166806428549e-05,
@@ -1030,8 +959,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     1.3343647961275643e-05,
@@ -1054,8 +982,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     1.1193306261004024e-05,
@@ -1078,8 +1005,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     1.5002003582367113e-06,
@@ -1102,8 +1028,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     2.2122242030218203e-05,
@@ -1126,8 +1051,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     1.1253536801822742e-05,
@@ -1150,8 +1074,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     1.7242185077881618e-05,
@@ -1174,8 +1097,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     5.440910961303572e-06,
@@ -1198,8 +1120,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -1222,8 +1143,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -1246,8 +1166,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -1270,8 +1189,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -1294,8 +1212,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     1.2567266311741543e-05,
@@ -1318,8 +1235,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     9.178473826983169e-07,
@@ -1342,8 +1258,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -1366,8 +1281,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -1377,23 +1291,20 @@
   "velocity": {
    "at": [
     "long-seed135301/step-00/negative",
-    "recipe-seed42/step-24/positive"
+    "recipe-seed42/step-24/negative"
    ],
    "inputs": 72,
    "largest": [
     0.046673076538697865,
-    1.2648445170236742
+    1.4121021285831379
    ],
    "limit": [
     0.09334615307739573,
-    2.5296890340473484
+    2.8242042571662758
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -1419,8 +1330,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -1443,8 +1353,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     2.7260105451773486e-07,
@@ -1467,8 +1376,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.00017298929440297088,
@@ -1491,8 +1399,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -1515,8 +1422,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0001832844297348004,
@@ -1539,8 +1445,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     8.62143013835772e-05,
@@ -1563,8 +1468,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     7.089070131896351e-05,
@@ -1587,8 +1491,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     2.2968564278788572e-06,
@@ -1611,8 +1514,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     2.001751204763931e-07,
@@ -1635,8 +1537,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     9.215170757373436e-08,
@@ -1659,8 +1560,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     2.0852342422445456e-05,
@@ -1683,8 +1583,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     2.9091021937592554e-06,
@@ -1707,8 +1606,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     1.0960042029342643e-05,
@@ -1731,8 +1629,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     5.051936777219004e-07,
@@ -1755,8 +1652,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -1779,8 +1675,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     1.7357380177260295e-09,
@@ -1803,8 +1698,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -1827,8 +1721,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -1851,8 +1744,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -1875,8 +1767,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -1899,8 +1790,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     5.725598601919596e-08,
@@ -1923,8 +1813,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     1.1247201494972436e-07,
@@ -1947,8 +1836,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -1971,8 +1859,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -1995,8 +1882,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2019,8 +1905,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -2043,8 +1928,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2067,8 +1951,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2091,8 +1974,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     4.7815078372584995e-06,
@@ -2115,8 +1997,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     2.3349095491188507e-06,
@@ -2139,8 +2020,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.00017298929440297088,
@@ -2155,18 +2035,15 @@
    "inputs": 72,
    "largest": [
     0.012274307808903179,
-    0.37529046284354334
+    0.37530148374945227
    ],
    "limit": [
     0.024548615617806357,
-    0.7505809256870867
+    0.7506029674989045
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2176,23 +2053,20 @@
   "hint.1": {
    "at": [
     "long-seed135301/step-02/negative",
-    "long-seed135301/step-09/positive"
+    "long-seed135301/step-09/negative"
    ],
    "inputs": 72,
    "largest": [
     0.013046471886938603,
-    0.7878903649014034
+    0.7992509861054822
    ],
    "limit": [
     0.026092943773877206,
-    1.5757807298028068
+    1.5985019722109644
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -2207,18 +2081,15 @@
    "inputs": 72,
    "largest": [
     0.03906473413936493,
-    0.8302492952583724
+    0.8937034350402119
    ],
    "limit": [
     0.07812946827872987,
-    1.6604985905167449
+    1.7874068700804238
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2233,18 +2104,15 @@
    "inputs": 72,
    "largest": [
     0.04404030909953661,
-    0.677708252166464
+    0.7666508035769192
    ],
    "limit": [
     0.08808061819907322,
-    1.355416504332928
+    1.5333016071538383
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2259,18 +2127,15 @@
    "inputs": 72,
    "largest": [
     0.03707701389319152,
-    0.8116453496464267
+    0.8555753039314887
    ],
    "limit": [
     0.07415402778638304,
-    1.6232906992928533
+    1.7111506078629775
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2285,18 +2150,15 @@
    "inputs": 72,
    "largest": [
     0.02851249692399971,
-    0.36710191611247445
+    0.3690320775173738
    ],
    "limit": [
     0.05702499384799942,
-    0.7342038322249489
+    0.7380641550347476
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2319,10 +2181,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2345,10 +2204,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2363,18 +2219,15 @@
    "inputs": 72,
    "largest": [
     0.015922395350383443,
-    0.7735253430609389
+    0.8142563494767704
    ],
    "limit": [
     0.03184479070076689,
-    1.5470506861218778
+    1.6285126989535408
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2389,18 +2242,15 @@
    "inputs": 72,
    "largest": [
     0.026719371971860764,
-    0.8054663677862408
+    0.8230959635254134
    ],
    "limit": [
     0.05343874394372153,
-    1.6109327355724816
+    1.6461919270508267
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2423,10 +2273,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -2449,10 +2296,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -2467,18 +2311,15 @@
    "inputs": 72,
    "largest": [
     0.0482346168251293,
-    1.2943244862741428
+    1.4174773517887183
    ],
    "limit": [
     0.0964692336502586,
-    2.5886489725482855
+    2.8349547035774365
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2493,18 +2334,15 @@
    "inputs": 72,
    "largest": [
     0.04479029600318185,
-    1.2426021109875864
+    1.451327760070017
    ],
    "limit": [
     0.0895805920063637,
-    2.485204221975173
+    2.902655520140034
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2519,18 +2357,15 @@
    "inputs": 72,
    "largest": [
     0.04018992878796686,
-    0.9850071671941397
+    1.0213498535290988
    ],
    "limit": [
     0.08037985757593372,
-    1.9700143343882794
+    2.0426997070581976
    ],
    "maximum": {
-    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "gpu": "NVIDIA B200",
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2553,8 +2388,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     4.0795680935831746e-07,
@@ -2577,8 +2411,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -2601,8 +2434,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     1.2563136470503892e-05,
@@ -2625,8 +2457,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2649,8 +2480,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -2673,8 +2503,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     0.00018359285737640924,
@@ -2697,8 +2526,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     0.00016090536206895927,
@@ -2721,8 +2549,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     6.683606850218723e-05,
@@ -2745,8 +2572,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     1.8952377242236612e-05,
@@ -2769,8 +2595,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     3.2118668069776833e-06,
@@ -2793,8 +2618,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     3.2757038624826873e-07,
@@ -2817,8 +2641,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     4.0296706242655064e-05,
@@ -2841,8 +2664,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     1.3751460860415149e-05,
@@ -2865,8 +2687,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     1.672508806408032e-05,
@@ -2889,8 +2710,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     7.318178495072103e-07,
@@ -2913,8 +2733,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -2937,8 +2756,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     3.621645082267644e-08,
@@ -2961,8 +2779,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -2985,8 +2802,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -3009,8 +2825,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -3033,8 +2848,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -3057,8 +2871,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     1.3017920312378972e-07,
@@ -3081,8 +2894,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     7.277813065280012e-07,
@@ -3105,8 +2917,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -3129,8 +2940,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -3153,8 +2963,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -3177,8 +2986,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     0.0,
@@ -3201,8 +3009,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -3225,8 +3032,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -3249,8 +3055,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     6.950230740364674e-06,
@@ -3273,8 +3078,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     7.320814375103707e-06,
@@ -3297,8 +3101,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA B200",
-    "kernel": "cudnn",
-    "no_data": []
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -3321,8 +3124,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "efficient",
-    "no_data": []
+    "kernel": "efficient"
    },
    "spread": [
     0.0,
@@ -3345,8 +3147,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "flash",
-    "no_data": []
+    "kernel": "flash"
    },
    "spread": [
     1.2563136470503892e-05,
@@ -3369,10 +3170,7 @@
    ],
    "maximum": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "kernel": "cudnn",
-    "no_data": [
-     "NVIDIA B200"
-    ]
+    "kernel": "cudnn"
    },
    "spread": [
     0.0,
@@ -3446,7 +3244,7 @@
    "transformers": "5.18.0"
   }
  },
- "kernel_errors_sha256": "d9021905c1fc7d7e65530c563fa6be28150066b5b31fe098f6d05f71e25da25f",
+ "kernel_errors_sha256": "37c8c839ccc717ccb1435e084e0b741b32186f928a062ad19aee4f8c7cbcce25",
  "kernels": {
   "bf16/backward": "flash",
   "bf16/forward": "flash",

@@ -1124,8 +1124,8 @@ def compare_velocity(
     attention, because the limits belong to BF16.
 
     Limits with ``cards`` accept each of these cards and each of ``NATIVE_KERNELS`` for ``native``.
-    All three results must come from the same card, and a tensor without data of that card is
-    refused. Of the references, only what ``cards`` states of a card is checked.
+    All three results must come from the same card. Of the references, only what ``cards`` states of
+    a card is checked.
 
     Not checked for ``actual``: driver, CUDA and package versions, ``flags`` such as TF32, which
     attention backend it used, and whether it ran in the process of a reference. Its ``run`` is
@@ -1232,9 +1232,6 @@ def _compare(
     entries = limits["base" if adapter == "none" else "adapter"]
     missing = sorted(native.tensors.keys() - entries.keys())
     _require(not missing, f"the limits do not have {missing}")
-    if cards:
-        missing = sorted(k for k in native.tensors if gpu in entries[k]["maximum"]["no_data"])
-        _require(not missing, f"the limits have no data of {gpu} for {missing}")
     return Comparison(
         {
             name: grade(actual.tensors[name], value, fp32.tensors[name], entries[name]["limit"])

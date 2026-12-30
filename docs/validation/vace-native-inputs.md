@@ -109,14 +109,18 @@ $ENGINE_PYTHON $kernels join --set $OUT/set --errors $OUT/kernels.json --b200 $B
     --out rl_engine/validation/models/vace_native_kernels.json
 ```
 
-`measure` runs `diffusers_bf16` with each attention kernel of PyTorch. `$B200_ERRORS` is
-[`native-errors.json`](https://github.com/Andzy324/RL-Kernel/blob/f29f55d2df6e7583adb6175ca84c1633c90326f9/evidence/vace/native-errors.json),
-which `join` checks by its SHA-256.
+`measure` runs `diffusers_bf16` with each attention kernel of PyTorch. `$B200_ERRORS` is a folder with
+four files of the B200, which `join` checks by their SHA-256:
+[`native-errors.json`](https://github.com/Andzy324/RL-Kernel/blob/f29f55d2df6e7583adb6175ca84c1633c90326f9/evidence/vace/native-errors.json)
+for the blocks, and the three `*.kernels.json` of
+[this revision](https://github.com/Andzy324/RL-Kernel/tree/b2d1b63a953c08a15989357d078846cd7beefc3e)
+for velocity and hints.
 
 The replay of the blocks needs `recipe-seed42.capture.json`, which `capture` writes and the published
 set does not have, and flash must repeat the captured outputs exactly, which another card need not
 do. On the published set or on another card, `measure --without-blocks` measures velocity and hints
-of all three fixtures. `merge` and `join` do not take such a result yet.
+of all three fixtures. `merge` does not take such a result, and `join` takes only the pinned files of
+the B200.
 
 No command replaces an existing output. For the runs that stored their tensors, `finish` computes the
 velocity differences between the arms again from those tensors, and stops if they differ. It also
@@ -164,15 +168,15 @@ limits, from different runs:
 | Card | Source | Tensors | Processes |
 | --- | --- | --- | --- |
 | RTX PRO 6000 Blackwell Server Edition | the recorded set, and `measure` | all | flash 4 recorded and 2 or 4 new, others 2 or 4 |
-| NVIDIA B200 | [Andzy324](https://github.com/Andzy324/RL-Kernel/tree/f29f55d2df6e7583adb6175ca84c1633c90326f9/evidence/vace) | the two blocks | 1 for each kernel |
+| NVIDIA B200 | [Andzy324, blocks](https://github.com/Andzy324/RL-Kernel/tree/f29f55d2df6e7583adb6175ca84c1633c90326f9/evidence/vace) | the two blocks | 1 for each kernel |
+| NVIDIA B200 | [Andzy324, velocity and hints](https://github.com/Andzy324/RL-Kernel/tree/b2d1b63a953c08a15989357d078846cd7beefc3e) | velocity and hints | 1 for each kernel |
 
 `rl_engine/validation/models/vace_native_kernels.json` has the largest error of each tensor, card and
 kernel, and the SHA-256 of each source. `rtx-pro-6000-native-errors.json`, the output of `merge`, is in
 [`row03-vace_native_kernel_errors`](https://huggingface.co/datasets/barry0916/RL-Kernel-fixtures/tree/main/issue-1353/row03-vace_native_kernel_errors)
-of the same dataset. The file from the B200 does not name its card, and
+of the same dataset. The file with the block errors of the B200 does not name its card, and
 its README says that it "cannot certify hardware-specific limits"; the name of the card, and the use
-of the values for its limits, come from the RFC. Velocity and hints have no data from the B200, and
-`no_data` in the limits says so.
+of the values for its limits, come from the RFC. The files with velocity and hints name the card.
 
 | Limits, relative L2 | Without adapter | With adapter |
 | --- | --- | --- |
@@ -184,8 +188,8 @@ of the values for its limits, come from the RFC. Velocity and hints have no data
 
 **All three fixtures set the limits, and none is held out.** The comparison accepts references from
 these two cards, with the recorded versions and any of the three kernels for BF16. All results must
-come from one card. It refuses other cards, and velocity and hints on the B200. It does not check
-the driver, Accelerate, PEFT or Transformers of a B200, because the source does not state them.
+come from one card. It refuses other cards. It does not check the driver, Accelerate, PEFT or
+Transformers of a B200, because the source of its block errors does not state them.
 
 The next table counts how often a wrong result is refused. Each refused result fails the relative
 L2, but for 9 of the 21 hint tensors in the row of one step of each fixture: these fail only the
@@ -221,6 +225,6 @@ its limit. The comparison makes no exception.
 
 **Held-out runs stay within the limits.** The limits over RMS were built again without one kernel of
 one card, without one kernel on both cards, and without one card. None of the errors left out was
-above them. The largest was 0.96 of its limit, without the B200. Without the RTX PRO 6000, velocity
-and hints have no limit over RMS, so that case is not tested. The relative L2 limits stayed the same
-in this test, and no run was above them.
+above them. The largest was 0.96 of its limit, a block tensor without the B200. For velocity and
+hints it was 0.88, without cuDNN on both cards. The relative L2 limits stayed the same in this test,
+and no run was above them.

@@ -25,19 +25,39 @@ from rl_engine.validation.models import vace_native_kernels as joined
 from rl_engine.validation.models.native_reference import environment
 from tools.validation.models import vace_native_inputs as recorder
 
-B200_SOURCE = {
-    "repository": "Andzy324/RL-Kernel",
-    "revision": "f29f55d2df6e7583adb6175ca84c1633c90326f9",
-    "file": "evidence/vace/native-errors.json",
-    "sha256": "dd650dd615d5e622219f4b3a6805fe0756fda6c82fc5313a65e6ee894c32db6a",
-}
-# The file withholds the card. Issue #1353 names it, with torch 2.14.0+cu130 and Diffusers 0.43.0.
+# The errors of the blocks, then those of velocity and hints in the order of ``CHECKPOINTS``.
+B200_SOURCES = [
+    {"repository": "Andzy324/RL-Kernel", "revision": revision, "file": file, "sha256": sha256}
+    for revision, files in {
+        "f29f55d2df6e7583adb6175ca84c1633c90326f9": {
+            "evidence/vace/native-errors.json": (
+                "dd650dd615d5e622219f4b3a6805fe0756fda6c82fc5313a65e6ee894c32db6a"
+            ),
+        },
+        "b2d1b63a953c08a15989357d078846cd7beefc3e": {
+            "recipe-seed42.kernels.json": (
+                "50b7bdd2b18bbbb5dfd4a0b1d5211bbca3c626d40490afc9467d1adf802173e4"
+            ),
+            "noref-seed42.kernels.json": (
+                "7e1c4445178e334211b40b41e62d72c5b0515e342fa99da8a60f80861dc9b9f3"
+            ),
+            "long-seed135301.kernels.json": (
+                "f448d03049549bbe2ad88c7e0d6e5b441b5dd2a5822c19523883c8dddf9dd970"
+            ),
+        },
+    }.items()
+    for file, sha256 in files.items()
+]
+# The first file withholds the card. Issue #1353 names it, with torch 2.14.0+cu130 and Diffusers
+# 0.43.0. The other files state this and more, such as the driver.
 B200_IDENTITY = {
     "gpu": "NVIDIA B200",
     "sm": [10, 0],
     "cuda": "13.0",
     "versions": {"torch": "2.14.0", "diffusers": "0.43.0"},
 }
+
+SAME_MODEL = ("weights_sha256", "adapter_sha256")
 
 
 def measure_calls(
@@ -177,16 +197,22 @@ def measure(args: argparse.Namespace) -> None:
 def check_kernel_runs(metrics: Mapping[str, Any], case: contract.NativeInputs, kernel: str) -> None:
     """The runs are repeats with ``kernel``, on the card and with the weights of the case."""
     contract.check_metrics(metrics, case.layout, case.manifest["condition_sha256"])
-    published = next(iter(case.metrics()["processes"].values()))["runs"]
     for process in metrics["processes"].values():
-        for key, run in process["runs"].items():
-            for name in ("identity", "weights_sha256", "adapter_sha256"):
-                if run[name] != published[key][name]:
-                    raise ValueError(f"{case.layout.case_id} {kernel} {key}: another {name}")
-            expected = kernel if key.startswith("diffusers_bf16") else "efficient"
-            found = {call["backend"] for call in run["kernels"].values() if call}
-            if found != {expected}:
-                raise ValueError(f"{case.layout.case_id} {kernel} {key}: ran with {found}")
+        _check_same_runs(process["runs"], case, kernel, ("identity", *SAME_MODEL))
+
+
+def _check_same_runs(
+    runs: Mapping[str, Any], case: contract.NativeInputs, kernel: str, names: Iterable[str]
+) -> None:
+    published = next(iter(case.metrics()["processes"].values()))["runs"]
+    for key, run in runs.items():
+        for name in names:
+            if run[name] != published[key][name]:
+                raise ValueError(f"{case.layout.case_id} {kernel} {key}: another {name}")
+        expected = kernel if key.startswith("diffusers_bf16") else "efficient"
+        found = {call["backend"] for call in run["kernels"].values() if call}
+        if found != {expected}:
+            raise ValueError(f"{case.layout.case_id} {kernel} {key}: ran with {found}")
 
 
 def merge(args: argparse.Namespace) -> None:
@@ -232,26 +258,46 @@ def largest_errors(
     return result
 
 
-def b200_errors(path: Path, recipe: contract.NativeInputs) -> dict[str, dict[str, Any]]:
-    """The errors of the B200, with ``None`` for each tensor that it has no data for."""
-    if contract.file_sha256(path) != B200_SOURCE["sha256"]:
-        raise ValueError(f"{path} is not the pinned file of the B200")
-    source = json.loads(path.read_bytes())
-    if source["manifest_sha256"] != contract.file_sha256(recipe.case / contract.MANIFEST):
-        raise ValueError("the errors of the B200 belong to another case")
-    found = largest_errors(
+def b200_errors(
+    folder: Path, cases: Mapping[str, contract.NativeInputs]
+) -> dict[str, dict[str, Any]]:
+    """The largest errors of the B200, from the files of ``B200_SOURCES`` in ``folder``."""
+    paths = [folder / Path(source["file"]).name for source in B200_SOURCES]
+    for path, source in zip(paths, B200_SOURCES, strict=True):
+        if contract.file_sha256(path) != source["sha256"]:
+            raise ValueError(f"{path} is not the pinned file of the B200")
+    recipe = cases["vace-recipe"]
+    blocks, *calls = (json.loads(path.read_bytes()) for path in paths)
+    if blocks["manifest_sha256"] != contract.file_sha256(recipe.case / contract.MANIFEST):
+        raise ValueError("the block errors of the B200 belong to another case")
+    runs = [
         (
             recipe.layout.case_id,
             kernel,
             {kind: {f"step-{step}": x for step, x in kinds[kind].items()} for kind in kinds},
         )
-        for kernel, kinds in source["errors"].items()
-    )
-    expected = {k: set().union(*v.values()) for k, v in recipe.layout.errors.items()}
-    return {
-        kind: {name: found[kind].get(name) for name in names | found[kind].keys()}
-        for kind, names in expected.items()
-    }
+        for kernel, kinds in blocks["errors"].items()
+    ]
+    for case, source in zip(cases.values(), calls, strict=True):
+        name = case.layout.case_id
+        if source["condition_sha256"] != case.manifest["condition_sha256"]:
+            raise ValueError(f"the errors of the B200 belong to another case than {name}")
+        if source["kernels"].keys() != set(contract.NATIVE_KERNELS):
+            raise ValueError(f"{name} needs the kernels {contract.NATIVE_KERNELS}")
+        for kernel, result in source["kernels"].items():
+            runs_by_arm = {key: result["runs"][key] for key in contract.LIMIT_ARMS}
+            _check_same_runs(runs_by_arm, case, kernel, SAME_MODEL)
+            for key, run in runs_by_arm.items():
+                identity = run["identity"]
+                versions = identity["versions"] | B200_IDENTITY["versions"]
+                if identity != identity | B200_IDENTITY | {"versions": versions}:
+                    raise ValueError(f"{name} {kernel} {key}: another identity than the B200")
+            for kind, positions in case.layout.errors.items():
+                expected = {k: v for k, v in positions.items() if "/pass-" not in k}
+                if {k: set(v) for k, v in result["errors"][kind].items()} != expected:
+                    raise ValueError(f"{name} {kernel} {kind}: missing or unknown errors")
+            runs.append((name, kernel, result["errors"]))
+    return largest_errors(runs)
 
 
 def join(args: argparse.Namespace) -> None:
@@ -277,8 +323,8 @@ def join(args: argparse.Namespace) -> None:
             identity["gpu"]: {"identity": identity, "sources": sources, **largest_errors(runs)},
             B200_IDENTITY["gpu"]: {
                 "identity": B200_IDENTITY,
-                "sources": [B200_SOURCE],
-                **b200_errors(args.b200, cases["vace-recipe"]),
+                "sources": B200_SOURCES,
+                **b200_errors(args.b200, cases),
             },
         },
     }
