@@ -296,10 +296,13 @@ def test_chunk_sizes():
         chunks = [run(function, rows, strided) for rows in order.split(size)]
         return [not bits_equal(torch.cat(c), f[order]) for c, f in zip(zip(*chunks), full)]
 
-    full = run(embed, slice(None), torch.clone)
-    for function in (embed, torch.compile(embed)):
+    compiled = torch.compile(embed)
+    full, compiled_full = (run(f, slice(None), torch.clone) for f in (embed, compiled))
+    assert all(map(bits_equal, compiled_full[:2], full[:2]))
+    # Compiled SiLU backward can round to the other BF16 neighbour, so it has its own full batch.
+    for function, expected in ((embed, full), (compiled, compiled_full)):
         for size in (1, 2, 4, 8, 16, 64):
-            assert not any(differs(function, size, full)), size
+            assert not any(differs(function, size, expected)), size
     assert bits_equal(torch.compile(time_embedding)(time), time_embedding(time))
 
     def adds_chunk_mean(x):
