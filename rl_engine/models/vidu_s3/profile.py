@@ -225,6 +225,8 @@ def check_runtime(
     fallbacks: int = 0,
 ) -> list[str]:
     """Violations of ``profile`` by a description of what ran; empty means it complies."""
+    if isinstance(profile, str) and profile not in PROFILES:
+        raise ProfileError(f"unknown profile {profile!r}; known: {sorted(PROFILES)}")
     p = PROFILES[profile] if isinstance(profile, str) else profile
     bad: list[str] = []
     if checkpoint != p.checkpoint:

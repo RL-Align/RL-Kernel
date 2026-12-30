@@ -93,7 +93,8 @@ def runtime(c: Checks) -> None:
         "released_w4a8.accepts_sage",
         P.check_runtime("released_w4a8", attention=["sage_sm90"], **perf) == [],
     )
-    c.flag("released_w4a8.rejects_bf16_gemm", P.check_runtime("released_w4a8", gemm="bf16") != [])
+    bad = P.check_runtime("released_w4a8", attention=["sage_sm90"], **{**perf, "gemm": "bf16"})
+    c.flag("released_w4a8.rejects_bf16_gemm", len(bad) == 1 and "GEMM" in bad[0])
     c.flag(
         "released_attention_table",
         P.released_attention((9, 0)).endswith("_sm90")
@@ -135,15 +136,16 @@ def real_root(c: Checks, root: pathlib.Path) -> dict[str, Any]:
                     f"{comp}.strict_blocked_when_bf16_absent_from_root",
                     raises(P.ProfileBlocked, P.select_profile, comp, root=root),
                 )
+        elif pub["bf16"]:
+            sel = P.select_profile(comp, root=root)
+            c.flag(
+                f"{comp}.strict_resolves_to_bf16_export",
+                P.checkpoint_precision(sel.directory) == "bf16",
+            )
         else:
             c.flag(
                 f"{comp}.strict_blocked_with_root",
-                (
-                    raises(P.ProfileBlocked, P.select_profile, comp, root=root)
-                    if not pub["bf16"]
-                    else True
-                ),
-                bf16_published=pub["bf16"],
+                raises(P.ProfileBlocked, P.select_profile, comp, root=root),
             )
     return seen
 
