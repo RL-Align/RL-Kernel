@@ -54,11 +54,7 @@ def make_config(architecture: dict[str, Any]) -> dict[str, Any]:
         "tts_pad_token_id": token_ids["tts_pad"],
         "tts_bos_token_id": token_ids["tts_bos"],
         "tts_eos_token_id": token_ids["tts_eos"],
-        "talker_config": {
-            key: value
-            for key, value in talker.items()
-            if key != "code_predictor"
-        }
+        "talker_config": {key: value for key, value in talker.items() if key != "code_predictor"}
         | {"code_predictor_config": predictor},
         "speaker_encoder_config": {
             "enc_dim": speaker["enc_dim"],

@@ -299,8 +299,7 @@ def verify_headers(root: Path) -> None:
     config = json.loads((root / "config.json").read_bytes())
     validate_config(config)
     expected = {
-        name: ("BF16", shape)
-        for name, shape in tensor_shapes(config_fingerprint(config)).items()
+        name: ("BF16", shape) for name, shape in tensor_shapes(config_fingerprint(config)).items()
     }
     found = {}
     with safe_open(root / "model.safetensors", "pt") as file:
