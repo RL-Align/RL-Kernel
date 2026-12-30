@@ -13,7 +13,7 @@ import math
 
 import torch
 
-from rl_engine.backends.cuda.gemm.wan_token_linear import wan_token_linear
+from rl_engine.backends.cuda.gemm.token_linear import token_linear
 
 MAX_GRID_SIDE = 256  # BF16 has every integer up to 256
 
@@ -60,7 +60,7 @@ def merge_order(values: torch.Tensor, merge_size: int) -> torch.Tensor:
 
 @torch.compiler.disable
 def _linear(patches: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
-    return wan_token_linear(patches, weight.flatten(1), bias)
+    return token_linear(patches, weight.flatten(1), bias, fixed_tile=True)
 
 
 def patch_embed(patches: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
