@@ -551,7 +551,12 @@ class RlkernelEngine(BaseEngine):
                 g.copy_(v.view_as(g))
         clip = self.optimizer_config.clip_grad
         grad_norm = torch.nn.utils.clip_grad_norm_(self.master, max_norm=clip)
-        if not torch.isfinite(grad_norm):
+        finite = int(bool(torch.isfinite(grad_norm)))
+        if self.get_data_parallel_size() > 1 and dist.is_available() and dist.is_initialized():
+            flag = torch.tensor([finite], dtype=torch.int32, device=grad_norm.device)
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.get_data_parallel_group())
+            finite = int(flag.item())
+        if not finite:
             print(f"WARN: rlkernel grad_norm is not finite: {grad_norm}")
             self.optimizer_zero_grad()
         else:
@@ -685,7 +690,7 @@ class RlkernelEngine(BaseEngine):
                 f"config {current_rounding}; resume with the same stochastic_rounding setting"
             )
         saved_seed = state.get("rounding_seed")
-        if saved_seed is not None and int(saved_seed) != self._rounding_seed():
+        if current_rounding and saved_seed is not None and int(saved_seed) != self._rounding_seed():
             raise ValueError(
                 f"checkpoint rounding seed {saved_seed} differs from the current rounding "
                 f"seed {self._rounding_seed()}; deterministic resume needs the same seed"

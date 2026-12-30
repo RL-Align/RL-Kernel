@@ -589,6 +589,20 @@ def test_copy_parameter_masters_disabled_uses_rne():
     assert manifest["checksum"] == adapter_checksum([parameter])
 
 
+def test_copy_parameter_masters_disabled_rejects_shape_mismatch():
+    parameter = torch.full((64,), 2.0, dtype=torch.bfloat16)
+    master = torch.full((1,), 0.02, dtype=torch.float32)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        copy_parameter_masters_(
+            [parameter],
+            [master],
+            enabled=False,
+            base_seed=0,
+            step=0,
+        )
+    assert torch.equal(parameter, torch.full_like(parameter, 2.0))
+
+
 def test_copy_parameter_masters_rejects_length_mismatch():
     with pytest.raises(ValueError):
         copy_parameter_masters_(

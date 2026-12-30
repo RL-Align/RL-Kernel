@@ -94,6 +94,13 @@ def _is_low_precision(dtype: torch.dtype) -> bool:
     return dtype in {torch.bfloat16, torch.float16}
 
 
+def _validate_round_pair(dst: torch.Tensor, src: torch.Tensor) -> None:
+    if dst.shape != src.shape:
+        raise ValueError(f"stochastic round shape mismatch: {dst.shape} vs {src.shape}")
+    if dst.device != src.device:
+        raise ValueError(f"stochastic round device mismatch: {dst.device} vs {src.device}")
+
+
 def _validated_param_offset(param_offset: int) -> int:
     offset = int(param_offset)
     if offset < 0:
@@ -290,10 +297,7 @@ def copy_stochastic_(
     """
 
     param_offset = _validated_param_offset(param_offset)
-    if dst.shape != src.shape:
-        raise ValueError(f"stochastic round shape mismatch: {dst.shape} vs {src.shape}")
-    if dst.device != src.device:
-        raise ValueError(f"stochastic round device mismatch: {dst.device} vs {src.device}")
+    _validate_round_pair(dst, src)
 
     with torch.no_grad():
         if dst.numel() == 0:
@@ -436,6 +440,7 @@ def copy_parameter_masters_(
                 reason = provenance.get("reason", "")
                 rounding = _ROUNDING_RNE if route == _ROUTE_RNE else _ROUNDING_STOCHASTIC
             else:
+                _validate_round_pair(parameter, master)
                 parameter.copy_(master.to(parameter.dtype))
                 route = _ROUTE_RNE
                 reason = "stochastic rounding disabled"
