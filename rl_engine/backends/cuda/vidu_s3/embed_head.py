@@ -423,6 +423,7 @@ class _ScaleTableFn(torch.autograd.Function):
         w, b, e = (t.detach().to("cpu", BF) for t in (weight, bias, temb))
         with torch.autocast("cpu", enabled=False):
             table = torch.cat([1 + F.linear(F.silu(e[s : s + 1]), w, b) for s in range(len(e))])
+        ctx.bias_like = (bias.device, bias.dtype)
         ctx.save_for_backward(temb, weight)
         return table.to(weight.device, dtype)
 
@@ -431,7 +432,12 @@ class _ScaleTableFn(torch.autograd.Function):
         temb, weight = ctx.saved_tensors
         d_pre = grad.to(weight.device, F32)
         grads = adaln.projection_backward(
-            d_pre, temb, weight, fp32_silu=False, needs=ctx.needs_input_grad[:3]
+            d_pre,
+            temb,
+            weight,
+            fp32_silu=False,
+            needs=ctx.needs_input_grad[:3],
+            bias_like=ctx.bias_like,
         )
         record_backward(
             "vidu_s3_final_scale_table",
