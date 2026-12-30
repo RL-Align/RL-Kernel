@@ -56,6 +56,16 @@ def test_strict_linear_matches_fp64_and_ignores_other_rows(n, k, bias):
     assert _rel(dw, dy.double().t() @ x.double()) < 5e-3
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_strict_linear_refuses_a_gpu_without_tma(monkeypatch):
+    from rl_engine.backends.cuda.vidu_s3.dense_mlp import strict_linear
+
+    x, w = _rand(2, 128, seed=1), _rand(16, 128, seed=2)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (8, 0))
+    with pytest.raises(ValueError, match="SM90"):
+        strict_linear(x, w)
+
+
 @needs_sm90
 @pytest.mark.parametrize("kind", ["gelu", "swiglu"])
 @pytest.mark.parametrize("rank", [8, 5])
