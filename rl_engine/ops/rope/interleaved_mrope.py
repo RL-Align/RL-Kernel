@@ -3,11 +3,9 @@
 
 """Interleaved multimodal rotary position embedding: positions, table and FP32 rotation.
 
-The arithmetic is that of the text model in ``modeling_qwen3_vl.py`` of Transformers v4.57.3
-(Qwen Team and Hugging Face, Apache-2.0) after a cast of the whole model to BF16. The position of
-the first token after the prefix follows ``modeling_lingbot_vla_v2.py`` of RLinf/lingbot-vla-v2
-``c1a56c5968d3`` (Apache-2.0). The axis index of the table follows PR #1519 (``3fe2b355e``,
-abinzzz).
+Ported from Transformers v4.57.3 ``modeling_qwen3_vl.py`` (Qwen Team and Hugging Face) and
+RLinf/lingbot-vla-v2 ``c1a56c5968d3`` ``modeling_lingbot_vla_v2.py``, both Apache-2.0; the axis
+index follows PR #1519 (``3fe2b355e``, abinzzz).
 """
 
 from __future__ import annotations
@@ -22,8 +20,7 @@ def mrope_prefix_positions(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return positions ``[3, B, P]`` of a prefix and the position that follows it, ``[B]``.
 
-    ``images`` holds ``(start, height, width)`` of each image, after the merge. A token that is
-    not valid has position 1.
+    ``images`` holds ``(start, height, width)`` after the merge. Invalid tokens get position 1.
     """
     name = "mrope_prefix_positions"
     if valid.dtype != torch.bool:
@@ -108,10 +105,7 @@ def interleaved_mrope_table(
     sections: tuple[int, int, int],
     frequency_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return FP32 cosine and sine ``[B, S, 2 * sum(sections)]`` for ``positions`` ``[3, B, S]``.
-
-    ``frequency_dtype=torch.float32`` leaves the frequencies unrounded, for an ablation.
-    """
+    """Return FP32 cosine and sine ``[B, S, 2 * sum(sections)]`` for ``positions`` ``[3, B, S]``."""
     name = "interleaved_mrope_table"
     if positions.dtype not in (torch.int32, torch.int64):
         raise TypeError(f"{name}: positions must be int32 or int64, got {positions.dtype}")
@@ -142,7 +136,7 @@ def _rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tens
 def rotate_interleaved_mrope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """Rotate queries or keys ``x`` ``[B, H, S, D]`` by ``cos`` and ``sin`` ``[B, S, D]``, in FP32.
 
-    Element ``i`` pairs with element ``i + D / 2``. Gradients come from autograd.
+    Element ``i`` pairs with element ``i + D / 2``.
     """
     name = "rotate_interleaved_mrope"
     for argument, value, ndim in (("x", x, 4), ("cos", cos, 3), ("sin", sin, 3)):
