@@ -671,7 +671,7 @@ class _InstallUndo:
     def __enter__(self) -> _InstallUndo:
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         while self._callbacks:
             cb = self._callbacks.pop()
             try:
@@ -681,7 +681,6 @@ class _InstallUndo:
                     exc_val.add_note(f"install rollback error: {cleanup_exc!r}")
                 elif exc_val is None:
                     raise
-        return False
 
 
 _install_undo: ContextVar[_InstallUndo | None] = ContextVar("vllm_install_undo", default=None)
