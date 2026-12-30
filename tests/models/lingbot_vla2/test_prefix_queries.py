@@ -186,6 +186,9 @@ def test_sequence(device, length):
     _same_bits(changed.states[out.valid], out.states[out.valid])
     assert not torch.equal(changed.states, out.states)
 
+    one_word = (images, cameras, text_ids[:, :1], text_valid[:, :1], table, queries)
+    _same_bits(embed_prefix(*one_word).states, _upstream_prefix(*one_word)[0])
+
     text_first = 198 + length
     queries_first = torch.cat(
         [states[:, :198], states[:, text_first:], states[:, 198:text_first]], 1

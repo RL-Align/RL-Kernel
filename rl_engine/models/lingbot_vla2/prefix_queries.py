@@ -50,12 +50,11 @@ def _fp32_mean(table: torch.Tensor) -> torch.Tensor:
 
 
 def prefix_queries(weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
-    """Return the BF16 [16, D] query tokens, current depth first.
+    """Return the BF16 [16, D] query tokens, current depth first (CUDA only).
 
-    ``weights`` maps checkpoint names without ``model.``: the four ``*_align_embs`` [256, D] and
-    both ``*_shared_task_proj.weight`` [D, 2D] and ``.bias`` [D], all BF16. CUDA only.
-
-    Not checked: tables of equal shape under each other's name, and NaN or Inf.
+    ``weights`` holds the checkpoint's four ``*_align_embs`` [256, D] and two
+    ``*_shared_task_proj`` weights [D, 2D] and biases [D], BF16, named without ``model.``.
+    Not checked: tables of equal shape under each other's name, NaN or Inf.
     """
     op = "prefix_queries"
     tables = [f"{t}_align_embs" for pair in _QUERY_TABLES.values() for t in pair]
@@ -96,11 +95,9 @@ def embed_prefix(
 ) -> Prefix:
     """Join the images with their boundary tokens, the text and the queries, in this order.
 
-    ``image_states`` is BF16 [B, 3, 64, D], ``camera_valid`` bool [B, 3], ``text_ids`` int64 and
-    ``text_valid`` bool [B, L], ``embed_weight`` BF16 [V, D] and ``queries`` BF16 [16, D].
-    A missing camera keeps its content and is marked invalid.
-
-    Not checked: inverted masks, and NaN or Inf.
+    BF16 ``image_states`` [B, 3, 64, D], ``embed_weight`` [V, D] and ``queries`` [16, D]; bool
+    ``camera_valid`` [B, 3]; int64 ``text_ids`` and bool ``text_valid`` [B, L].
+    A missing camera keeps its content. Not checked: inverted masks, NaN or Inf.
     """
     op = "embed_prefix"
     if (
@@ -170,14 +167,11 @@ def add_vision_features(
     levels: Sequence[torch.Tensor],
     camera_valid: torch.Tensor,
 ) -> torch.Tensor:
-    """Add vision level ``layer`` to the output of prefix layer ``layer``.
+    """Add level ``layer`` to the output of that prefix layer; from layer 3 on, return ``states``.
 
-    Layers 0, 1 and 2 return a new tensor, the other layers return ``states`` itself. ``states`` is
-    BF16 [B, S, D] with S >= 214, ``levels`` three BF16 [B, 3, 64, D] and ``camera_valid`` bool
+    BF16 ``states`` [B, S >= 214, D] and three ``levels`` [B, 3, 64, D]; bool ``camera_valid``
     [B, 3].
-
-    Not checked: the order of ``levels``, or that ``states`` is the output of ``layer``; row 22
-    binds both.
+    Not checked: the order of ``levels``, or that ``states`` is the output of ``layer`` (row 22).
     """
     op = "add_vision_features"
     if (
