@@ -91,6 +91,15 @@ def decoder_input(model, input_ids: torch.Tensor, forward_batch) -> torch.Tensor
     for inputs in forward_batch.mm_inputs:
         for item in [] if inputs is None else inputs.mm_items:
             _span(item)
+    # empty in a rollout, which scores sampled tokens only: no device sync there
+    targets = forward_batch.extend_input_logprob_token_ids_gpu
+    if targets is not None and targets.numel():
+        # SGLang clamps the image hashes it finds as targets to the last id of the table
+        if bool((targets >= model.rlk_strict.config.valid_vocab).any()):
+            raise RuntimeError(
+                "strict Inkling2 does not score image placeholders: "
+                "set logprob_start_len to the last image row or later"
+            )
     return prepare_mm_inputs(
         input_ids,
         forward_batch,

@@ -310,6 +310,7 @@ def test_engine_decoder_input(monkeypatch):
     patches, grids = media((1, 2))
     tower = Tower()
     strict = SimpleNamespace(
+        config=SimpleNamespace(valid_vocab=6),
         weights=SimpleNamespace(embed=torch.zeros(8, H)),
         embed=lambda ids: ids[:, None].expand(-1, H).to(BF16).clone(),
     )
@@ -317,8 +318,9 @@ def test_engine_decoder_input(monkeypatch):
         visual=tower, rlk_strict=strict, get_image_feature=lambda i: S.encode_items(tower, i)
     )
 
-    def batch(decode=False, items=()):
+    def batch(decode=False, items=(), targets=None):
         return SimpleNamespace(
+            extend_input_logprob_token_ids_gpu=targets,
             forward_mode=SimpleNamespace(is_decode=lambda: decode),
             contains_mm_inputs=lambda: bool(items),
             mm_inputs=[None, SimpleNamespace(mm_items=list(items))],
@@ -332,6 +334,11 @@ def test_engine_decoder_input(monkeypatch):
     out = S.decoder_input(model, ids, batch(items=[image]))
     assert torch.equal(out[1:3], V.encode_images(Tower(), patches, grids)[0])
     assert out[0, 0] == 4 and out[3, 0] == 5
+    for targets in (torch.tensor([], dtype=torch.long), torch.tensor([5, 0])):
+        scored = S.decoder_input(model, ids, batch(items=[image], targets=targets))
+        assert torch.equal(scored, out)
+    with pytest.raises(RuntimeError, match="score image placeholders"):  # 7: a clamped hash
+        S.decoder_input(model, ids, batch(items=[image], targets=torch.tensor([7, 5])))
     with pytest.raises(RuntimeError, match="precomputed"):
         bad = item(patches, grids, start=1, precomputed_embeddings=patches)
         S.decoder_input(model, ids, batch(items=[bad]))
