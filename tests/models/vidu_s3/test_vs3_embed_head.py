@@ -276,3 +276,45 @@ def test_scale_table_bias_gradient_keeps_the_bias_device_and_dtype(dtype):
     got = run(b.to("cpu", dtype).requires_grad_(True))
     assert (got.device.type, got.dtype) == ("cpu", dtype)
     assert torch.equal(got.to("cuda", BF), run(b.clone().requires_grad_(True)))
+
+
+@needs_sm90
+@pytest.mark.parametrize("variant", ["avatar-mini", "avatar-pro"])
+def test_head_weight_gradient_alone_equals_the_full_backward(variant):
+    from rl_engine.backends.cuda.vidu_s3 import embed_head as eh
+
+    x, table = _rand(70, 512, seed=1), _rand(4, 512, seed=2)
+    w, b, g = _rand(48, 512, seed=3), _rand(48, seed=4), _rand(70, 48, seed=5)
+
+    def grad_w(train):
+        leaves = [t.clone().requires_grad_(train or t is w) for t in (x, table, w, b)]
+        eh.velocity_head(leaves[0], leaves[1], 2, leaves[2], leaves[3]).backward(g)
+        return leaves[2].grad
+
+    assert torch.equal(grad_w(False), grad_w(True))
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_embed_and_head_run_on_a_gpu_that_is_not_the_current_one():
+    from rl_engine.backends.cuda.vidu_s3 import embed_head as eh
+
+    x, w, b, n = (
+        _rand(9, 64, seed=1),
+        _rand(256, 64, seed=2),
+        _rand(256, seed=3),
+        _rand(256, seed=4),
+    )
+    h, table = _rand(9, 256, seed=5), _rand(4, 256, seed=6)
+    hw, hb = _rand(48, 256, seed=7), _rand(48, seed=8)
+
+    def run(dev):
+        leaves = [t.to(dev).requires_grad_(True) for t in (x, w, b, n, h, table, hw, hb)]
+        out = eh.embed(*leaves[:4], order="pro")
+        head = eh.velocity_head(leaves[4], leaves[5], 1, leaves[6], leaves[7])
+        (out.float().sum() + head.float().sum()).backward()
+        return [t.detach().to("cuda:0") for t in (out, head, *(q.grad for q in leaves))]
+
+    assert torch.cuda.current_device() == 0
+    assert all(torch.equal(a, c) for a, c in zip(run("cuda:0"), run("cuda:1"), strict=True))
+    with pytest.raises(ValueError, match="bias must be on"):
+        eh.embed(x, w, b.to("cuda:1"), n, order="pro")

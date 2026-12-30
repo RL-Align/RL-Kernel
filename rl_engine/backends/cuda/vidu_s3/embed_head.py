@@ -250,6 +250,8 @@ def _check(name: str, x: Tensor, hidden: int, **tensors: Tensor) -> None:
     for key, t in (("x", x), *tensors.items()):
         if not t.is_cuda or t.dtype != BF:
             raise TypeError(f"{name}: {key} must be a bf16 CUDA tensor")
+        if t.device != x.device:
+            raise ValueError(f"{name}: {key} must be on {x.device}, got {t.device}")
     if x.dim() != 2:
         raise ValueError(f"{name}: x must be [tokens, width], got {tuple(x.shape)}")
     if hidden < 2 * _STRIP or hidden & (hidden - 1):
@@ -344,9 +346,10 @@ def embed(x: Tensor, weight: Tensor, bias: Tensor, norm_weight: Tensor, *, order
     _shape("embed", "norm_weight", norm_weight, (hidden,))
     if order not in ("mini", "pro"):
         raise ValueError(f"order must be 'pro' or 'mini', got {order!r}")
-    return _EmbedFn.apply(
-        x, weight.contiguous(), bias.contiguous(), norm_weight.contiguous(), order
-    )
+    with torch.cuda.device(x.device):  # Triton launches on the current device
+        return _EmbedFn.apply(
+            x, weight.contiguous(), bias.contiguous(), norm_weight.contiguous(), order
+        )
 
 
 class _HeadFn(torch.autograd.Function):
@@ -376,7 +379,10 @@ class _HeadFn(torch.autograd.Function):
         need_x, need_t, _, need_w, need_b = ctx.needs_input_grad[:5]
         dy = grad.contiguous()
         dx = ds = m = d_table = None
-        if need_x or need_t or need_w:
+        if need_w and not (need_x or need_t):
+            # Only the GEMM input is needed: the kernel's bf16(bf16(rstd x) * scale) again.
+            m = (x.float() * rstd[:, None]).to(BF) * scale
+        elif need_x or need_t:
             g = dm._dx(dy, weight, "tma", lora=False).contiguous()
             dx, ds, _, m = _norm_backward(
                 g, x, rstd, scale, round_n=True, sum_dx=False, keep_m=need_w
@@ -411,7 +417,8 @@ def velocity_head(x: Tensor, table: Tensor, step: int, weight: Tensor, bias: Ten
         raise ValueError("velocity_head: table must be on the tokens' device")
     if not 0 <= step < table.shape[0]:
         raise IndexError(f"step {step} out of range [0, {table.shape[0]})")
-    return _HeadFn.apply(x, table, int(step), weight.contiguous(), bias.contiguous())
+    with torch.cuda.device(x.device):
+        return _HeadFn.apply(x, table, int(step), weight.contiguous(), bias.contiguous())
 
 
 # ----------------------------------------------------------------------------- scale table
