@@ -34,6 +34,7 @@ from typing import Any
 
 import torch
 
+from rl_engine.backends.cuda.logprob._deterministic_autograd import needs_ad
 from rl_engine.backends.shared.triton.gemm import wan_token_linear as wtl_triton
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.reference.gemm.wan_token_linear import validate_wan_token_linear
@@ -78,8 +79,9 @@ def backend(device: torch.device | None = None) -> str:
 def _tma_layout(t: torch.Tensor) -> bool:
     if t.dim() != 2 or t.data_ptr() % 16 != 0:
         return False
-    s0, s1 = t.stride()
-    return (s1 == 1 and s0 % 8 == 0) or (s0 == 1 and s1 % 8 == 0)
+    (rows, cols), (s0, s1) = t.shape, t.stride()
+    # A shorter outer stride, such as the 0 of ``expand``, makes the rows share memory.
+    return (s1 == 1 and s0 % 8 == 0 and s0 >= cols) or (s0 == 1 and s1 % 8 == 0 and s1 >= rows)
 
 
 def _quack_bias_ok(bias: torch.Tensor | None, n: int) -> bool:
@@ -141,17 +143,22 @@ def gemm(
     b2 = b.t() if b_t else b
     if a2.shape[1] != b2.shape[0]:
         raise ValueError(f"reduction axes differ: {a2.shape[1]} vs {b2.shape[0]}")
-    if _quack_applies(a2, b2, bias, resolved_out):
-        with torch.cuda.device(a2.device):
-            return _quack_gemm()(
-                a2,
-                b2,
-                bias=bias,
-                out_dtype=resolved_out,
-                tuned=False,
-                split_k=1,
-            )
-    return wtl_triton.triton_gemm(a2, b2, bias=bias, out_dtype=resolved_out)
+    validate_wan_token_linear(a2, b2.t(), bias, out_dtype=resolved_out)
+    return _run(a2, b2, bias, resolved_out)[0]
+
+
+def _run(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, str]:
+    """Run checked operands; return the product and the backend that computed it."""
+    if _quack_applies(a, b, bias, out_dtype):
+        with torch.cuda.device(a.device):
+            out = _quack_gemm()(a, b, bias=bias, out_dtype=out_dtype, tuned=False, split_k=1)
+        return out, "quack"
+    return wtl_triton.triton_gemm(a, b, bias=bias, out_dtype=out_dtype), "triton"
 
 
 def _as_2d(tensor: torch.Tensor) -> torch.Tensor:
@@ -169,13 +176,12 @@ class _WanTokenLinearFn(torch.autograd.Function):
     def forward(ctx, x, weight, bias, out_dtype):
         x2d = _as_2d(x)
         has_bias = bias is not None
-        out2d = gemm(x2d, weight, bias=bias, out_dtype=out_dtype, b_t=True)
+        out2d, _ = _run(x2d, weight.t(), bias, out_dtype)
         ctx.save_for_backward(x2d, weight)
         ctx.x_shape = x.shape
         ctx.has_bias = has_bias
         ctx.bias_dtype = bias.dtype if has_bias else None
         ctx.out_dtype = out_dtype
-        ctx.used_backend = "quack" if _quack_applies(x2d, weight.t(), bias, out_dtype) else "triton"
         return out2d.view(*x.shape[:-1], weight.shape[0])
 
     @staticmethod
@@ -190,18 +196,16 @@ class _WanTokenLinearFn(torch.autograd.Function):
                 dx2d = wtl_triton.triton_ieee_gemm(grad2d, weight, out_dtype=x2d.dtype)
                 bwd_backends.append("triton_ieee")
             else:
-                dx_quack = _quack_applies(grad2d, weight, None, x2d.dtype)
-                dx2d = gemm(grad2d, weight, out_dtype=x2d.dtype)
-                bwd_backends.append("quack" if dx_quack else "triton")
+                dx2d, name = _run(grad2d, weight, None, x2d.dtype)
+                bwd_backends.append(name)
             dx = dx2d.view(ctx.x_shape)
         if ctx.needs_input_grad[1]:
             if use_ieee:
                 dw = wtl_triton.triton_ieee_gemm(grad2d, x2d, out_dtype=weight.dtype, a_t=True)
                 bwd_backends.append("triton_ieee")
             else:
-                dw_quack = _quack_applies(grad2d.t(), x2d, None, weight.dtype)
-                dw = gemm(grad2d, x2d, out_dtype=weight.dtype, a_t=True)
-                bwd_backends.append("quack" if dw_quack else "triton")
+                dw, name = _run(grad2d.t(), x2d, None, weight.dtype)
+                bwd_backends.append(name)
         if ctx.has_bias and ctx.needs_input_grad[2]:
             db = wtl_triton.triton_dbias(grad2d, out_dtype=ctx.bias_dtype)
 
@@ -237,6 +241,11 @@ def wan_token_linear(
     resolved_out = validate_wan_token_linear(x, weight, bias, out_dtype=out_dtype)
     if not x.is_cuda:
         raise ValueError("wan_token_linear requires CUDA tensors")
+    if not any(needs_ad(t) for t in (weight, x, bias) if t is not None):
+        # The same product without the cost of an autograd Function. Forward-mode
+        # derivatives and functorch transforms still go through it, as before.
+        out2d, _ = _run(_as_2d(x), weight.t(), bias, resolved_out)
+        return out2d.view(*x.shape[:-1], weight.shape[0])
     return _WanTokenLinearFn.apply(x, weight, bias, resolved_out)
 
 

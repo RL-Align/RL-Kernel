@@ -27,8 +27,8 @@ def bf16_timestep_mlp(
     rounding of the models. The gradients round at the same places.
 
     One row has the same bits alone and in a batch, forward and in the gradient of
-    ``features``. The gradients of the two weights are sums over the rows, so they depend on
-    how a batch is split.
+    ``features`` (measured on SM100 and SM120). The gradients of the two weights are sums
+    over the rows, so they depend on how a batch is split.
     """
     if features.ndim != 2 or features.shape[0] == 0:
         raise ValueError(
