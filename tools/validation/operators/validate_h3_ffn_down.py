@@ -10,11 +10,10 @@ import hashlib
 import json
 import os
 import platform
-import statistics
 import subprocess
 import sys
-import time
 import traceback
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -27,40 +26,28 @@ from rl_engine.contracts.numerical import load_contract  # noqa: E402
 from rl_engine.ops.gemm.h3_ffn_down import (  # noqa: E402
     H3_CHECKPOINT_REVISION,
     H3_DOWN_BACKEND,
+    H3_FFN_DIM,
+    H3_HIDDEN_DIM,
     H3_LEGACY_DOWN_BACKEND,
     H3_MAX_ROWS,
     H3FFNDownGemmOp,
     _require_backend,
     _weight_gradient,
 )
-from rl_engine.validation.operators.h3_projection_validation import (  # noqa: E402
-    comparison,
-    logical_keys,
-    reference_projection,
-    training_projection,
+from rl_engine.validation.operators.h3_projection_validation import comparison  # noqa: E402
+from tools.validation.operators.validate_h3_projections import (  # noqa: E402
+    add_checks,
+    check_and_time,
 )
+from tools.validation.operators.validate_h3_projections import (  # noqa: E402
+    make_inputs as make_projection_inputs,
+)
+from tools.validation.operators.validate_h3_projections import sha256, timed  # noqa: E402
 
 
 def command(args):
     result = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, check=False)
     return result.stdout.strip() if result.returncode == 0 else result.stderr.strip()
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def tensor_digest(tensor):
-    data = tensor.detach().contiguous().view(torch.uint8).cpu().numpy()
-    return {
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "dtype": str(tensor.dtype),
-        "shape": list(tensor.shape),
-    }
 
 
 def provenance(args):
@@ -105,6 +92,7 @@ def provenance(args):
         "rl_engine/contracts/numerical.py",
         "rl_engine/runtime/registry.py",
         "tools/validation/operators/validate_h3_ffn_down.py",
+        "tools/validation/operators/validate_h3_projections.py",
     ):
         result["source_hashes"][name] = sha256(ROOT / name)
     if base._EXT_AVAILABLE:
@@ -112,45 +100,6 @@ def provenance(args):
     if args.build_log:
         result["build_log_sha256"] = sha256(args.build_log)
     return result
-
-
-def timed(fn, repeats):
-    for _ in range(2):
-        fn()
-    torch.cuda.synchronize()
-    base_memory = torch.cuda.memory_allocated()
-    torch.cuda.reset_peak_memory_stats()
-    samples = []
-    # Wall clock includes host-side canonical-key validation, copies and reduction prep.
-    for _ in range(repeats):
-        start = time.perf_counter()
-        value = fn()
-        torch.cuda.synchronize()
-        samples.append((time.perf_counter() - start) * 1000)
-        del value
-    return {
-        "median_ms": statistics.median(samples),
-        "samples_ms": samples,
-        "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
-        "incremental_peak_bytes": torch.cuda.max_memory_allocated() - base_memory,
-        "timing_scope": "synchronized wall time, includes wrapper/copies/padding",
-    }
-
-
-def add_checks(report, actual, expected, transform, *, accuracy=False):
-    for i, (left, right) in enumerate(zip(actual, expected, strict=True)):
-        judgment = "forward_" if i == 0 else "gradient_"
-        judgment += "accuracy" if accuracy else "invariance"
-        row = comparison(left, right, judgment)
-        row.update(tensor=("y", "dx", "dw")[i], transform=transform)
-        report["checks"].append(row)
-
-
-def row_local(op, x, w, dy):
-    x = x.detach().clone().requires_grad_(True)
-    y = op(x, w.detach())
-    (dx,) = torch.autograd.grad(y, x, dy)
-    return y.detach(), dx.detach()
 
 
 def vllm_comparison(x, w, dy, reference, repeats):
@@ -207,120 +156,25 @@ def vllm_comparison(x, w, dy, reference, repeats):
 
 
 def run_case(x, w, dy, label, repeats, *, compare_vllm=False, backend=H3_DOWN_BACKEND):
-    rows = x.shape[0]
-    keys = logical_keys(rows, x.device)
-    op = H3FFNDownGemmOp(backend=backend)
-    case = {"rows": rows, "input_family": label, "checks": [], "benchmarks": {}}
-    canonical, traces = training_projection(op, x, w, dy, keys)
-    case["execution_traces"] = traces
-    case["output_digests"] = {
-        name: tensor_digest(value) for name, value in zip(("y", "dx", "dw"), canonical, strict=True)
-    }
-    reference = reference_projection(x, w, dy)
-    add_checks(case, canonical, reference, "fp32_reference", accuracy=True)
-    if compare_vllm:
-        case["vllm_comparison"] = vllm_comparison(x, w, dy, reference, repeats)
-    del reference
-    repeat, _ = training_projection(op, x, w, dy, keys)
-    add_checks(case, repeat, canonical, "repeat")
-    del repeat
-    order = torch.arange(rows - 1, -1, -1, device=x.device)
-    inverse = torch.argsort(order)
-    permuted, _ = training_projection(op, x[order], w, dy[order], keys[order])
-    add_checks(
-        case,
-        (permuted[0][inverse], permuted[1][inverse], permuted[2]),
-        canonical,
-        "permuted_logical_rows",
+    case = check_and_time(
+        H3FFNDownGemmOp(backend=backend),
+        x,
+        w,
+        dy,
+        label,
+        repeats,
+        extension=_require_backend(x.device, backend),
+        weight_gradient=_weight_gradient,
+        weight_gradient_name="candidate_dw_reducer_only",
+        max_rows=H3_MAX_ROWS,
+        vllm_probe=partial(vllm_comparison, x, w, dy, repeats=repeats) if compare_vllm else None,
     )
-    del permuted
-    chunked, _ = training_projection(op, x, w, dy, keys, chunk_size=31)
-    add_checks(case, chunked, canonical, "chunk31_single_backward")
-    del chunked
-    # Force non-contiguous activations AND native-shaped non-contiguous weights.
-    layout_x, layout_w = x.t().contiguous().t(), w.t().contiguous().t()
-    layout, _ = training_projection(op, layout_x, layout_w, dy, keys)
-    add_checks(case, layout, canonical, "strided_input_and_weight")
-    del layout, layout_x, layout_w
-    pad = 17
-    padded_x = torch.cat((x, torch.ones(pad, 14336, device=x.device, dtype=x.dtype)))
-    padded_dy = torch.cat((dy, torch.zeros(pad, 5376, device=x.device, dtype=dy.dtype)))
-    padded_keys = torch.cat((keys, torch.full((pad, 2), -1, device=x.device, dtype=torch.int64)))
-    if rows + pad <= H3_MAX_ROWS:
-        padded, _ = training_projection(op, padded_x, w, padded_dy, padded_keys)
-        add_checks(
-            case, (padded[0][:rows], padded[1][:rows], padded[2]), canonical, "inactive_padding"
-        )
-        del padded
-    del padded_x, padded_dy, padded_keys
-    if rows % 2 == 0:
-        batched, _ = training_projection(
-            op, x.reshape(2, rows // 2, 14336), w, dy.reshape(2, rows // 2, 5376), keys
-        )
-        add_checks(
-            case,
-            (batched[0].reshape(rows, 5376), batched[1].reshape(rows, 14336), batched[2]),
-            canonical,
-            "batch2_reshape",
-        )
-        del batched
-    # Compare only row-local tensors when the effective logical row set changes.
-    one = row_local(op, x[:1], w, dy[:1])
-    mutated_x, mutated_dy = x.clone(), dy.clone()
-    mutated_x[1:].neg_()
-    mutated_dy[1:].zero_()
-    mutated = row_local(op, mutated_x, w, mutated_dy)
-    for i in (0, 1):
-        for name, value in (
-            ("singleton_vs_batch", canonical[i][:1]),
-            ("other_rows_mutated", mutated[i][:1]),
-        ):
-            check = comparison(
-                value, one[i], "forward_invariance" if i == 0 else "gradient_invariance"
-            )
-            check.update(tensor=("y", "dx")[i], transform=name)
-            case["checks"].append(check)
-    del one, mutated, mutated_x, mutated_dy, canonical
-    extension = _require_backend(x.device, backend)
-    case["benchmarks"]["candidate_forward"] = timed(lambda: op(x, w), repeats)
-    case["benchmarks"]["candidate_dx"] = timed(
-        lambda: extension.det_gemm_fwd(dy.contiguous(), w.contiguous()), repeats
-    )
-    # Time the reducer in physical row order, outside the canonical session.
-    case["benchmarks"]["candidate_dw_reducer_only"] = timed(
-        lambda: _weight_gradient(extension, x, dy), repeats
-    )
-    case["benchmarks"]["candidate_forward_backward"] = timed(
-        lambda: training_projection(op, x, w, dy, keys), repeats
-    )
-    case["benchmarks"]["torch_bf16_forward"] = timed(
-        lambda: torch.nn.functional.linear(x, w), repeats
-    )
-
-    def torch_training():
-        tx = x.detach().requires_grad_(True)
-        tw = w.detach().requires_grad_(True)
-        ty = torch.nn.functional.linear(tx, tw)
-        return torch.autograd.grad(ty, (tx, tw), dy)
-
-    case["benchmarks"]["torch_bf16_forward_backward"] = timed(torch_training, repeats)
-    case["passed"] = all(check["passed"] for check in case["checks"])
+    del case["inapplicable_transforms"]  # not part of this report schema
     return case
 
 
 def make_inputs(rows, family, seed):
-    generator = torch.Generator(device="cuda").manual_seed(seed)
-    x = torch.randn(rows, 14336, device="cuda", generator=generator)
-    w = torch.randn(5376, 14336, device="cuda", generator=generator) / 14336**0.5
-    if family == "swiglu_like":
-        up = torch.randn(x.shape, device="cuda", generator=generator)
-        x = torch.nn.functional.silu(x) * up
-    elif family == "cancellation":
-        # Adjacent +/- activation pairs and nearly identical weights create near-zero sums.
-        x[:, 1::2] = -x[:, ::2]
-        w[:, 1::2] = w[:, ::2] + 1e-5
-    dy = torch.randn(rows, 5376, device="cuda", generator=generator) * 0.1
-    return x.bfloat16(), w.bfloat16(), dy.bfloat16()
+    return make_projection_inputs(rows, family, seed, H3_FFN_DIM, H3_HIDDEN_DIM)
 
 
 def main(argv=None):
