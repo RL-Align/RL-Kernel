@@ -271,6 +271,27 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             version_or_build_fingerprint="MoEOutputCombineReferenceOp-p6-contract-v1",
         ),
         OperatorBackendDescriptor(
+            semantic_op="expert_router",
+            backend_id="rlkernel.cuda.expert_router.sigmoid_top4.v1",
+            supported_targets=frozenset({"rollout", "training"}),
+            supported_devices=frozenset({"cuda"}),
+            supported_dtypes=frozenset({"bfloat16"}),
+            supported_topologies={
+                "training": {"tensor_parallel_size": (1,)},
+                "rollout": {"tensor_parallel_size": (1,)},
+            },
+            determinism_or_alignment_properties={
+                "batch_invariant": True,
+                "ordering": "score_descending.global_expert_id_ascending",
+                "frozen_gate": True,
+                "graph": False,
+            },
+            lifecycle=OperatorLifecycle.REQUEST,
+            implementation_class_or_factory="rl_engine.ops.moe.expert_router.ExpertRouterOp",
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="rlkernel.cuda.expert_router.sigmoid_top4.v1",
+        ),
+        OperatorBackendDescriptor(
             semantic_op="router_gate_projection",
             backend_id="rlkernel.aiter_fixed_bf16_fp32.v1",
             supported_targets=frozenset({"rollout", "training"}),
