@@ -26,8 +26,8 @@
 /rl_engine/reference/ @inaniloquentee @Flink-ddd @KJLdefeated @ryankert01
 /rl_engine/kernels/ops/pytorch/norm/ @maxiaosong1124 @Flink-ddd @KJLdefeated @ryankert01
 /rl_engine/reference/norm/ @maxiaosong1124 @Flink-ddd @KJLdefeated @ryankert01
-/rl_engine/kernels/ops/triton/ @EthanZero2Hero @Flink-ddd @KJLdefeated @ryankert01
-/rl_engine/backends/shared/triton/ @EthanZero2Hero @Flink-ddd @KJLdefeated @ryankert01
+/rl_engine/kernels/ops/triton/ @EthanZero2Hero @Flink-ddd @KJLdefeated @ryankert01 @Jungle430
+/rl_engine/backends/shared/triton/ @EthanZero2Hero @Flink-ddd @KJLdefeated @ryankert01 @Jungle430
 /rl_engine/kernels/ops/rocm/ @Flink-ddd
 /rl_engine/backends/rocm/ @Flink-ddd
 
