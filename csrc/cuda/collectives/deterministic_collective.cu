@@ -309,8 +309,11 @@ __device__ __forceinline__ uint4 fixed_tree_reduce_bf16x8(
 // boundary between staging and reduction. The sequence and fixed-tree order
 // are identical to stage_payload_fast_kernel followed by
 // deterministic_all_reduce_fast_kernel.
+// The launcher uses 1024 threads for BF16 payloads >= 8 KiB. Without an explicit
+// bound the WorldSize=8 instantiation needs more registers than 1024 threads
+// allow and fails with cudaErrorLaunchOutOfResources (seen on B200, TP8).
 template <typename T, int WorldSize>
-__global__ void deterministic_all_reduce_graph_safe_fused_fast_kernel(
+__global__ void __launch_bounds__(1024) deterministic_all_reduce_graph_safe_fused_fast_kernel(
     PeerPointers peers,
     uint64_t* local_stage_sequence,
     uint64_t* local_done_sequence,
