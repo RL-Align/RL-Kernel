@@ -17,8 +17,6 @@ from __future__ import annotations
 import json
 import os
 import random
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +24,7 @@ import pytest
 import torch
 
 from rl_engine.models.minimax_h3 import qwen3vl_text as q
+from tests.models.minimax_h3._probe import probe_json
 
 transformers = pytest.importorskip("transformers")
 if not hasattr(transformers, "Qwen3VLForConditionalGeneration"):
@@ -355,8 +354,7 @@ def test_release_policy_is_torch_default_and_restored() -> None:
         "from dataclasses import asdict; "
         "print(json.dumps([q.runtime_readback(), asdict(q.RELEASE_POLICY)]))"
     )
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-    readback, policy = json.loads(out.stdout.strip().splitlines()[-1])
+    readback, policy = probe_json(code)
     # Every flag is read back (a missing one raises KeyError); sdpa_backends=None means all four
     # SDPA backends stay enabled, PyTorch's default priority.
     flags = {k: v for k, v in policy.items() if k != "sdpa_backends"}
@@ -491,15 +489,7 @@ def test_token_ids_identical_across_runs(release_tokenizer: Any) -> None:
         "rows = [q.tokenize_prompt(t, p) for p in json.loads(sys.argv[2])]\n"
         "print(json.dumps([q.token_ids_digest(r) for r in rows]))"
     )
-    runs = []
-    for _ in range(2):
-        out = subprocess.run(
-            [sys.executable, "-c", code, str(root / "tokenizer"), json.dumps(PROMPTS)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        runs.append(json.loads(out.stdout.strip().splitlines()[-1]))
+    runs = [probe_json(code, root / "tokenizer", json.dumps(PROMPTS)) for _ in range(2)]
     expected = [q.token_ids_digest(first[p]) for p in PROMPTS]
     assert runs[0] == runs[1] == expected
 

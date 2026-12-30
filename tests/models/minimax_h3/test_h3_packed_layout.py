@@ -13,8 +13,6 @@ import copy
 import dataclasses
 import hashlib
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +23,7 @@ from rl_engine.models.minimax_h3 import fingerprint as fp
 from rl_engine.models.minimax_h3 import packed_layout as pl
 from rl_engine.models.minimax_h3.packed_layout import H3PackedLayout, H3PackedLayoutError
 from rl_engine.validation.models.h3_provider import provider_adaln_row_gather
+from tests.models.minimax_h3._probe import run_probe
 
 
 def _toy_layout(workflow: str = "t2va", *, origin_shift: float = 0.0, cond: int = 0):
@@ -738,12 +737,7 @@ layout = H3PackedLayout(
 restored = H3PackedLayout.from_dict(layout.to_dict())
 assert torch.equal(restored.position_ids.view(torch.int64), before)
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script, json.dumps(HAND)],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    result = run_probe(script, json.dumps(HAND))
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -777,12 +771,7 @@ for path, context in (
     actual_bits = struct.pack("<d", context["preparation"]["scale"])
     assert actual_bits == scale_bits, (path, actual_bits.hex())
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script, json.dumps(snapshot)],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    result = run_probe(script, json.dumps(snapshot))
     if result.returncode == 77:
         pytest.skip("CPU flush-to-zero mode unavailable")
     assert result.returncode == 0, result.stdout + result.stderr
@@ -849,9 +838,7 @@ for flush in (False, True):
         else:
             raise AssertionError(('duplicate accepted', flush, duplicate_bits))
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300
-    )
+    result = run_probe(script)
     assert result.returncode == 0, result.stdout + result.stderr
 
 

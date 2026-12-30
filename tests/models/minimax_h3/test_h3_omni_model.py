@@ -19,6 +19,7 @@ import torch
 
 from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
 from rl_engine.validation.models.h3_weights import sha256_file
+from tests.models.minimax_h3._probe import probe_json
 
 
 def _request(
@@ -453,13 +454,8 @@ class TestSleepPool:
         ``empty_cache`` (as on the G6 rollout ranks); ``return_released_pool_memory`` gives
         them back. Runs in a subprocess: the allocator is a process-wide singleton."""
 
-        import subprocess
-        import sys
-        import textwrap
-
         pytest.importorskip("vllm.device_allocator.cumem")
-        code = textwrap.dedent(
-            """
+        code = """
             import gc, json, torch
             from vllm.device_allocator.cumem import CuMemAllocator
             from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
@@ -484,15 +480,8 @@ class TestSleepPool:
             print(json.dumps(dict(released=released, returned=returned, in_pool=in_pool,
                                   after_empty_cache=free1 - free0, after_return=free2 - free0,
                                   keep=float(keep[0]))))
-            """
-        )
-        out = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
-        )
-        assert out.returncode == 0, out.stderr[-4000:]
-        import json
-
-        r = json.loads(out.stdout.strip().splitlines()[-1])
+        """
+        r = probe_json(code)
         n = 64 << 20
         assert r["in_pool"] >= 5 * n  # the weights really are in vLLM's pool (on the device)
         assert r["released"] == 4 * n and r["keep"] == 1.0
