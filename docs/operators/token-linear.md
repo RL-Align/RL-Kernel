@@ -95,7 +95,7 @@ Quack. Including backward, the medians were 76.1% and 80.8%, respectively.
 ## Reproduce
 
 Run from the repository root. The operator check uses the WS1 reduction
-tolerances. The benchmark reports median CUDA time and peak allocated memory
+tolerances. The benchmark reports median CUDA time and peak allocation above the warm baseline
 against PyTorch/cuBLAS for 256, 390 and 2,730 tokens. Add `--quack` to include
 the optional backend.
 

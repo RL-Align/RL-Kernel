@@ -34,6 +34,7 @@ def _measure(op, inputs, dy):
     for _ in range(5):
         step()
     torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
     events = [torch.cuda.Event(enable_timing=True) for _ in range(21)]
     events[0].record()
@@ -44,7 +45,7 @@ def _measure(op, inputs, dy):
     elapsed = median(
         start.elapsed_time(end) for start, end in zip(events[:-1], events[1:], strict=True)
     )
-    return elapsed, torch.cuda.max_memory_allocated() / 2**20
+    return elapsed, (torch.cuda.max_memory_allocated() - base) / 2**20
 
 
 def main():
@@ -52,11 +53,12 @@ def main():
     parser.add_argument("--quack", action="store_true", help="also measure Quack on SM90/SM100")
     args = parser.parse_args()
     torch.manual_seed(1476)
+    torch.autograd.set_multithreading_enabled(False)
     ops = {"cublas": F.linear, "triton": token_linear}
     if args.quack:
         ops["quack"] = partial(token_linear, backend="quack")
     print(torch.cuda.get_device_name(), torch.__version__, torch.version.cuda, triton.__version__)
-    print("projection,M,K,N,mode,backend,median_ms,over_cublas,peak_MiB")
+    print("projection,M,K,N,mode,backend,median_ms,over_cublas,peak_extra_MiB")
     for label, k, n, bias in SHAPES:
         for m in (256, 390, 2730):
             for backward in (False, True):

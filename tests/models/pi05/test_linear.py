@@ -33,10 +33,25 @@ SHAPES = [
 
 
 def check(value, ref, judgment):
+    from rl_engine.validation.operators.operator_specs import OP_SPECS
+
     limit = resolve_tolerance(
-        load_contract(), judgment=judgment, op_class="reduction", dtype=value.dtype
+        load_contract(),
+        judgment=judgment,
+        op_class=OP_SPECS["token_linear"].op_class,
+        dtype=value.dtype,
     )
     torch.testing.assert_close(value.double(), ref, atol=limit.atol, rtol=limit.rtol)
+
+
+def test_project_adds_bias_before_bf16_rounding():
+    # 1 + 2**-8 is exactly halfway between two BF16 values. Rounding
+    # twice would lose both half steps and return 1 instead of 1 + 2**-7.
+    x = torch.ones((1, 2), device="cuda", dtype=torch.bfloat16)
+    w = x.new_tensor([[1, 2**-8]])
+    bias = x.new_tensor([2**-8])
+    expected = (x.float() @ w.float().T + bias.float()).bfloat16()
+    assert bits_equal(project(x, w, bias), expected)
 
 
 @pytest.mark.parametrize("k,n,bias", SHAPES)
@@ -61,8 +76,6 @@ def test_projection(k, n, bias):
     ref = x.detach().double() @ w.detach().double().T
     if bias:
         ref += b.detach().double()
-        early = (x.detach().double() @ w.detach().double().T).bfloat16() + b
-        assert not bits_equal(out, early)
     check(out, ref, "forward_accuracy")
     check(token_linear(*args, fixed_tile=True, out_dtype=torch.float32), ref, "forward_accuracy")
     gradients = torch.autograd.grad(out, args, dy)

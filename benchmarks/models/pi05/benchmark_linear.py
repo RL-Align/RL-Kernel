@@ -80,6 +80,7 @@ def benchmark(m, k, n, bias, backward):
 
 if __name__ == "__main__":
     torch.manual_seed(153805)
+    torch.autograd.set_multithreading_enabled(False)
     for args in SHAPES:
         for m in (10, 256, 968):
             for backward in (False, True):
