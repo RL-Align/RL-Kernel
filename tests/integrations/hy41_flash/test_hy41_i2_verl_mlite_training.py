@@ -1034,3 +1034,317 @@ def test_hy41_i2_real_verl_mlite_grpo_step_and_negative_controls_gpu(tmp_path: P
         unregister_hy41_mlite_model()
         if started_pg and dist.is_initialized():
             dist.destroy_process_group()
+
+
+def _verl_only_available() -> bool:
+    try:
+        import tensordict  # noqa: F401
+        import verl  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+@pytest.mark.skipif(not _verl_only_available(), reason="requires verl and tensordict")
+def test_hy41_i2_grpo_step_missing_metadata_and_reordered_fallback_negative_controls():
+    """Verify fail-closed scaling metadata checks and reordered-input fallback rejection."""
+    import contextlib
+    import types
+
+    from verl.utils import tensordict_utils as tu
+
+    class _StubEngine:
+        """Minimal engine exercising run_hy41_grpo_step microbatch metadata & order guards."""
+
+        def __init__(
+            self,
+            *,
+            supply_bnt: bool = True,
+            supply_dp: bool = True,
+            bnt_override: float | None = None,
+            mb_order: tuple[tuple[int, ...], ...] = ((0, 1), (2, 3)),
+            drop_sample_indices: bool = False,
+            omit_model_output_logprobs: bool = True,
+        ) -> None:
+            self.module = _ToyHy41FrozenModel()
+            with torch.no_grad():
+                self.module.q_a_adapter.lora_b.fill_(0.05)
+                self.module.linear_gate_adapter.lora_b.fill_(0.05)
+            lora_params = [p for p in self.module.parameters() if p.requires_grad]
+            self._opt = torch.optim.AdamW(lora_params, lr=1e-2)
+            self.handle = types.SimpleNamespace(_optimizer=self._opt, _extras={})
+            self.supply_bnt = supply_bnt
+            self.supply_dp = supply_dp
+            self.bnt_override = bnt_override
+            self.mb_order = mb_order
+            self.drop_sample_indices = drop_sample_indices
+            self.omit_model_output_logprobs = omit_model_output_logprobs
+
+        @contextlib.contextmanager
+        def eval_mode(self):
+            with torch.no_grad():
+                yield
+
+        @contextlib.contextmanager
+        def train_mode(self):
+            with torch.enable_grad():
+                yield
+
+        def optimizer_zero_grad(self) -> None:
+            self._opt.zero_grad(set_to_none=True)
+
+        def optimizer_step(self) -> float:
+            self._opt.step()
+            return 1.0
+
+        def lr_scheduler_step(self) -> None:
+            pass
+
+        def _fake_nested_lp(self, data: Any, *, require_grad: bool) -> torch.Tensor:
+            rows = []
+            scale = (
+                self.module.q_a_adapter.lora_b.sum() * 1e-3
+                if require_grad
+                else torch.tensor(0.0, dtype=torch.float32)
+            )
+            for idx in range(int(data.batch_size[0])):
+                seq_len = int(data["input_ids"][idx].numel())
+                row = torch.full((seq_len,), -1.0, dtype=torch.float32) + scale
+                rows.append(row)
+            return torch.nested.as_nested_tensor(rows, layout=torch.jagged)
+
+        def forward_backward_batch(
+            self, data: Any, loss_function=None, forward_only: bool = False
+        ) -> dict[str, Any]:
+            if forward_only:
+                return {
+                    "model_output": {"log_probs": self._fake_nested_lp(data, require_grad=False)}
+                }
+
+            total_tokens = float(data["padded_response_mask"].sum().item())
+            for row_ids in self.mb_order:
+                mb = data[list(row_ids)].clone(recurse=False)
+                if self.drop_sample_indices and "_hy41_sample_indices" in mb.keys():
+                    del mb["_hy41_sample_indices"]
+                if self.supply_bnt:
+                    tu.assign_non_tensor(
+                        mb,
+                        batch_num_tokens=(
+                            total_tokens if self.bnt_override is None else self.bnt_override
+                        ),
+                    )
+                if self.supply_dp:
+                    tu.assign_non_tensor(mb, dp_size=1)
+                mb_lp = self._fake_nested_lp(mb, require_grad=True)
+                loss, _ = loss_function({"log_probs": mb_lp}, mb, None)
+                loss.backward()
+
+            if self.omit_model_output_logprobs:
+                return {"model_output": {}}
+            return {"model_output": {"log_probs": self._fake_nested_lp(data, require_grad=False)}}
+
+    prompts = [[1, 2, 3], [1, 2, 3], [4, 5, 6], [4, 5, 6]]
+    resps = [[7, 8, 9], [7, 8], [10, 11, 12, 13], [10, 11]]
+    rewards = [2.0, 0.0, 3.0, 1.0]
+    batch = build_verl_grpo_batch(prompts, resps, rewards, micro_batch_size=2)
+
+    # 1. Missing batch_num_tokens must fail closed (no silent fallback to microbatch tok_weight).
+    with pytest.raises(Hy41TrainingIntegrationError, match="Missing required 'batch_num_tokens'"):
+        run_hy41_grpo_step(_StubEngine(supply_bnt=False), batch)
+
+    # 2. Missing dp_size must fail closed.
+    with pytest.raises(Hy41TrainingIntegrationError, match="Missing required 'dp_size'"):
+        run_hy41_grpo_step(_StubEngine(supply_dp=False), batch)
+
+    # 3. Wrong batch_num_tokens under dp_size=1 must fail closed.
+    with pytest.raises(Hy41TrainingIntegrationError, match="does not match summed local active"):
+        run_hy41_grpo_step(_StubEngine(bnt_override=999.0), batch)
+
+    # 4. Reordered microbatches ([2, 3] before [0, 1]) in fallback path must fail closed!
+    with pytest.raises(Hy41TrainingIntegrationError, match=r"observed sample order \[2, 3, 0, 1\]"):
+        run_hy41_grpo_step(_StubEngine(mb_order=((2, 3), (0, 1))), batch)
+
+    # 5. Missing _hy41_sample_indices in fallback path must fail closed!
+    with pytest.raises(Hy41TrainingIntegrationError, match="_hy41_sample_indices"):
+        run_hy41_grpo_step(_StubEngine(drop_sample_indices=True), batch)
+
+    # 6. Positive control: canonical order [0, 1, 2, 3] with valid scaling metadata succeeds!
+    res = run_hy41_grpo_step(_StubEngine(mb_order=((0, 1), (2, 3))), batch)
+    assert res.actor_log_probs.shape == res.old_log_probs.shape
+
+
+@pytest.mark.skipif(
+    not (_verl_mlite_and_i1_available() and torch.cuda.is_available()),
+    reason="requires real verl, verl_mlite, I1 mlite_registry (row 23), and CUDA GPU",
+)
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_hy41_i2_strongly_imbalanced_microbatch_per_param_grad_and_update_parity_gpu(
+    tmp_path: Path, dtype: str
+):
+    """Compare EVERY LoRA parameter grad & optimizer update on 8x imbalanced [32, 256] MBs."""
+    import copy
+
+    import torch.distributed as dist
+
+    from rl_engine.integrations.hy41_flash.mlite_registry import unregister_hy41_mlite_model
+
+    ckpt_dir = tmp_path / f"ckpt_imbal_{dtype}"
+    raw_cfg = _write_reduced_f4_f12_checkpoint(ckpt_dir, layout="F4")
+    n_experts = int(raw_cfg["text_config"]["n_routed_experts"])
+
+    started_pg = False
+    try:
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="nccl",
+                init_method=f"tcp://127.0.0.1:{_free_port()}",
+                world_size=1,
+                rank=0,
+            )
+            started_pg = True
+
+        lora_targets = (
+            "model.layers.0.self_attn.q_a_proj",
+            "model.layers.0.self_attn.linear_gate",
+            "model.layers.1.mlp.routed_expert_down_proj",
+            "model.layers.1.mlp.routed_expert_up_proj",
+        ) + build_expert_layer_lora_targets(1, n_routed_experts=n_experts)
+
+        actor_cfg = Hy41VerlMliteActorConfig(
+            hf_model_path=str(ckpt_dir),
+            lora_targets=lora_targets,
+            lora_rank=4,
+            lora_alpha=8.0,
+            lr=1e-2,
+            weight_decay=0.0,
+            clip_grad=0.0,  # unclipped so raw per-parameter grads & AdamW steps compare directly
+            total_training_steps=4,
+            dtype=dtype,
+            n_routed_experts=n_experts,
+        )
+        engine = build_verl_mlite_actor_engine(actor_cfg, initialize=True)
+
+        # Seed small nonzero LoRA B weights so BOTH lora_A and lora_B receive nontrivial grads!
+        gen_b = torch.Generator(device="cpu").manual_seed(1620)
+        with torch.no_grad():
+            for n, p in engine.module.named_parameters():
+                if p.requires_grad and "lora_b" in n:
+                    init_b = torch.randn(p.shape, generator=gen_b, dtype=torch.float32) * 0.02
+                    p.copy_(init_b.to(device=p.device, dtype=p.dtype))
+
+        # Strongly imbalanced 2-microbatch split: MB0 has 16+16=32 active response tokens,
+        # MB1 has 128+128=256 active response tokens (exact 8x token-count ratio).
+        p0 = [5, 12, 27, 44, 61, 73]
+        p1 = [9, 18, 33, 52, 67, 81]
+        prompts_4 = [p0, p0, p1, p1]
+        gen_tok = torch.Generator(device="cpu").manual_seed(2408)
+        resps_4 = [
+            torch.randint(10, 490, (16,), generator=gen_tok).tolist(),
+            torch.randint(10, 490, (16,), generator=gen_tok).tolist(),
+            torch.randint(10, 490, (128,), generator=gen_tok).tolist(),
+            torch.randint(10, 490, (128,), generator=gen_tok).tolist(),
+        ]
+        rewards_4 = [10.0, 0.0, 5.0, 1.0]
+
+        batch_full = build_verl_grpo_batch(
+            prompts_4, resps_4, rewards_4, micro_batch_size=4, temperature=1.0
+        )
+        batch_mb2 = build_verl_grpo_batch(
+            prompts_4, resps_4, rewards_4, micro_batch_size=2, temperature=1.0
+        )
+
+        saved_lora = {
+            n: p.detach().clone() for n, p in engine.module.named_parameters() if p.requires_grad
+        }
+        saved_opt = copy.deepcopy(engine.handle._optimizer.state_dict())
+
+        def _run_and_capture(
+            batch_in: Any,
+        ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], float]:
+            captured_grads: dict[str, torch.Tensor] = {}
+            orig_step = engine.optimizer_step
+
+            def _capture_step() -> float:
+                for n, p in engine.module.named_parameters():
+                    if p.requires_grad:
+                        captured_grads[n] = (
+                            torch.zeros_like(p, dtype=torch.float32)
+                            if p.grad is None
+                            else p.grad.detach().float().clone()
+                        )
+                return float(orig_step())
+
+            engine.optimizer_step = _capture_step
+            try:
+                res = run_hy41_grpo_step(
+                    engine,
+                    batch_in,
+                    step=1,
+                    lora_rank=actor_cfg.lora_rank,
+                    lora_alpha=actor_cfg.lora_alpha,
+                    n_routed_experts=n_experts,
+                    loss_cfg=GrpoLossConfig(clip_ratio=0.2),
+                    expected_lora_targets=lora_targets,
+                )
+            finally:
+                engine.optimizer_step = orig_step
+            deltas = {
+                n: (p.detach().float() - saved_lora[n].float()).clone()
+                for n, p in engine.module.named_parameters()
+                if p.requires_grad
+            }
+            return captured_grads, deltas, res.loss
+
+        grads_full, deltas_full, loss_full = _run_and_capture(batch_full)
+
+        # Restore exact initial weights, optimizer state, and scheduler before M=2 run.
+        with torch.no_grad():
+            for n, p in engine.module.named_parameters():
+                if n in saved_lora:
+                    p.copy_(saved_lora[n])
+        engine.handle._optimizer.load_state_dict(saved_opt)
+        if getattr(engine.handle, "_lr_scheduler", None) is not None:
+            engine.handle._lr_scheduler.last_epoch = 0
+
+        grads_mb2, deltas_mb2, loss_mb2 = _run_and_capture(batch_mb2)
+
+        assert abs(loss_mb2 - loss_full) < (1e-5 if dtype == "float32" else 1e-3)
+        assert set(grads_full.keys()) == set(grads_mb2.keys())
+        assert len(grads_full) == 2 * len(lora_targets)
+
+        grad_tol = 1e-5 if dtype == "float32" else 1e-2
+        update_tol = 5e-4 if dtype == "float32" else 1.5e-1
+        nonzero_checked = 0
+        for name in sorted(grads_full.keys()):
+            g_ref, g_got = grads_full[name], grads_mb2[name]
+            d_ref, d_got = deltas_full[name], deltas_mb2[name]
+            g_norm = float(torch.linalg.vector_norm(g_ref).item())
+            if g_norm == 0.0:
+                assert float(torch.linalg.vector_norm(g_got).item()) == 0.0
+                assert float((d_got - d_ref).abs().max().item()) == 0.0
+                continue
+            nonzero_checked += 1
+            g_rel = float(torch.linalg.vector_norm(g_got - g_ref).item()) / g_norm
+            d_norm = float(torch.linalg.vector_norm(d_ref).item())
+            d_rel = float(torch.linalg.vector_norm(d_got - d_ref).item()) / max(d_norm, 1e-12)
+            assert g_rel < grad_tol, f"[{dtype}] grad rel_l2={g_rel:.3e} >= {grad_tol} on {name}"
+            # AdamW step 1 computes -lr * g / (|g| + eps), so an isolated BF16 rounding sign
+            # flip on a near-zero gradient element (|g| ~ 1e-7) jumps by 2*lr on that element;
+            # verify both bounded d_rel and >=99% per-element update agreement.
+            assert (
+                d_rel < update_tol
+            ), f"[{dtype}] update rel_l2={d_rel:.3e} >= {update_tol} on {name}"
+            elem_match = float(
+                torch.isclose(d_got, d_ref, rtol=2e-2, atol=1e-4).float().mean().item()
+            )
+            assert elem_match >= (
+                1.0 if dtype == "float32" else 0.99
+            ), f"[{dtype}] update elem match={elem_match:.4f} on {name}"
+
+        # Both lora_A and lora_B on shared/attention/latent projections + routed experts updated.
+        assert nonzero_checked == 2 * len(lora_targets)
+    finally:
+        unregister_hy41_mlite_model()
+        if started_pg and dist.is_initialized():
+            dist.destroy_process_group()

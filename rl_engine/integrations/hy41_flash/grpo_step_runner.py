@@ -523,14 +523,20 @@ def run_hy41_grpo_step(
     if old_log_probs.requires_grad:
         raise Hy41TrainingIntegrationError("Recomputed old_log_probs unexpectedly requires grad.")
 
-    # Attach freshly recomputed old_log_probs to a shallow clone for the actor update pass.
+    # Attach freshly recomputed old_log_probs and explicit sample identities to a shallow
+    # clone for the actor update pass (so microbatch order is provable on fallback).
+    bsz = int(old_log_probs.shape[0])
     train_batch = batch.clone(recurse=False)
     train_batch["old_log_probs"] = old_log_probs
+    train_batch["_hy41_sample_indices"] = torch.arange(
+        bsz, dtype=torch.int64, device=old_log_probs.device
+    )
 
     # Phase 2: Grad-enabled actor forward + clipped GRPO loss backward + optimizer step.
     grad_actor_capture_id = f"grad_actor:{step}:{uuid.uuid4().hex[:12]}"
-    captured_actor_lp: list[torch.Tensor] = []
+    captured_actor_lp: list[tuple[list[int] | None, torch.Tensor]] = []
     captured_metrics: list[tuple[float, dict[str, float]]] = []
+    captured_scaling_meta: list[tuple[float, int]] = []
 
     def _grpo_loss_fn(model_output: dict[str, torch.Tensor], data: Any, dp_group: Any = None):
         del dp_group
@@ -551,10 +557,18 @@ def run_hy41_grpo_step(
             entropy_coeff=cfg.entropy_coeff,
         )
         tok_weight = float(data["padded_response_mask"].detach().float().sum().item())
-        batch_num_tokens = tu.get_non_tensor_data(
-            data=data, key="batch_num_tokens", default=tok_weight
-        )
-        dp_size = tu.get_non_tensor_data(data=data, key="dp_size", default=1)
+        batch_num_tokens = tu.get_non_tensor_data(data=data, key="batch_num_tokens", default=None)
+        if batch_num_tokens is None:
+            raise Hy41TrainingIntegrationError(
+                "Missing required 'batch_num_tokens' non-tensor metadata on microbatch; "
+                "refusing silent fallback to microbatch-local token weighting."
+            )
+        dp_size = tu.get_non_tensor_data(data=data, key="dp_size", default=None)
+        if dp_size is None:
+            raise Hy41TrainingIntegrationError(
+                "Missing required 'dp_size' non-tensor metadata on microbatch; "
+                "refusing unverified DP loss scaling."
+            )
         if (
             isinstance(batch_num_tokens, bool)
             or not isinstance(batch_num_tokens, (int, float))
@@ -568,17 +582,33 @@ def run_hy41_grpo_step(
             isinstance(dp_size, bool)
             or not isinstance(dp_size, (int, float))
             or not math.isfinite(float(dp_size))
-            or float(dp_size) <= 0.0
+            or float(dp_size) < 1.0
+            or not float(dp_size).is_integer()
         ):
             raise Hy41TrainingIntegrationError(
                 f"Invalid dp_size={dp_size!r} during GRPO loss scaling."
             )
+        bnt_f = float(batch_num_tokens)
+        dp_i = int(dp_size)
         # MegatronLiteEngine._make_runtime_loss_fn multiplies by num_microbatches so
         # train_step's 1/num_microbatches cancels out and microbatch gradients sum unscaled.
-        # Scale by (tok_weight / batch_num_tokens) * dp_size to match verl's global token mean.
-        scaled_loss = loss * (tok_weight / float(batch_num_tokens)) * float(dp_size)
-        captured_actor_lp.append(actor_lp.detach().float().clone())
+        # Scale by (tok_weight / batch_num_tokens) * dp_size to match verl's global token mean
+        # (Megatron-Lite's DP finalize_grads applies ReduceOp.AVG, dividing by dp_size).
+        scaled_loss = loss * (tok_weight / bnt_f) * float(dp_i)
+
+        sample_idxs: list[int] | None = None
+        if "_hy41_sample_indices" in data.keys():
+            raw_idx = data["_hy41_sample_indices"].detach().cpu().reshape(-1)
+            if int(raw_idx.numel()) != int(actor_lp.shape[0]):
+                raise Hy41TrainingIntegrationError(
+                    f"Microbatch _hy41_sample_indices length {int(raw_idx.numel())} != "
+                    f"actor_log_probs batch size {int(actor_lp.shape[0])}."
+                )
+            sample_idxs = [int(x) for x in raw_idx.tolist()]
+
+        captured_actor_lp.append((sample_idxs, actor_lp.detach().float().clone()))
         captured_metrics.append((tok_weight, metrics))
+        captured_scaling_meta.append((bnt_f, dp_i))
         return scaled_loss, metrics
 
     with engine.train_mode():
@@ -601,8 +631,31 @@ def run_hy41_grpo_step(
     if not captured_actor_lp:
         raise Hy41TrainingIntegrationError("GRPO loss function did not execute during actor step.")
 
+    total_tok_weight = sum(w for w, _ in captured_metrics)
+    if total_tok_weight <= 0.0:
+        raise Hy41TrainingIntegrationError("Zero total active response tokens across microbatches.")
+
+    first_bnt, first_dp = captured_scaling_meta[0]
+    for mb_idx, (bnt_f, dp_i) in enumerate(captured_scaling_meta[1:], start=1):
+        if not math.isclose(bnt_f, first_bnt, rel_tol=1e-6, abs_tol=1e-6) or dp_i != first_dp:
+            raise Hy41TrainingIntegrationError(
+                f"Inconsistent loss scaling metadata at microbatch {mb_idx}: "
+                f"got (batch_num_tokens={bnt_f}, dp_size={dp_i}) vs "
+                f"microbatch 0 ({first_bnt}, {first_dp})."
+            )
+    if first_dp == 1 and not math.isclose(total_tok_weight, first_bnt, rel_tol=1e-5, abs_tol=1e-5):
+        raise Hy41TrainingIntegrationError(
+            f"Global batch_num_tokens={first_bnt} does not match summed local active "
+            f"response tokens={total_tok_weight} under dp_size=1."
+        )
+    if first_dp > 1 and first_bnt < total_tok_weight - 1e-5:
+        raise Hy41TrainingIntegrationError(
+            f"Global batch_num_tokens={first_bnt} is smaller than local active "
+            f"response tokens={total_tok_weight} under dp_size={first_dp}."
+        )
+
     # Use engine's postprocessed full-batch log-probs (already reordered across microbatches);
-    # fall back to concatenating captured microbatches with strict shape validation.
+    # fall back to concatenating captured microbatches ONLY when canonical sample order is proven.
     if (
         isinstance(train_out, Mapping)
         and isinstance(train_out.get("model_output"), Mapping)
@@ -615,10 +668,22 @@ def run_hy41_grpo_step(
                 "Cannot reconstruct actor_log_probs from microbatch capture order when "
                 "use_dynamic_bsz=True and engine omitted model_output['log_probs']."
             )
+        if any(idxs is None for idxs, _ in captured_actor_lp):
+            raise Hy41TrainingIntegrationError(
+                "Cannot verify sample order in microbatch fallback: '_hy41_sample_indices' "
+                "was not preserved on every microbatch."
+            )
+        observed_order = [idx for idxs, _ in captured_actor_lp if idxs is not None for idx in idxs]
+        expected_order = list(range(bsz))
+        if observed_order != expected_order:
+            raise Hy41TrainingIntegrationError(
+                "Cannot concatenate fallback microbatch actor_log_probs: observed sample "
+                f"order {observed_order} != canonical order {expected_order}."
+            )
         target_w = int(old_log_probs.shape[1])
         padded_chunks = [
             F.pad(lp, (0, target_w - lp.shape[1])) if lp.shape[1] < target_w else lp
-            for lp in captured_actor_lp
+            for _, lp in captured_actor_lp
         ]
         actor_log_probs = torch.cat(padded_chunks, dim=0)
 
@@ -628,9 +693,6 @@ def run_hy41_grpo_step(
             f"old_log_probs shape {tuple(old_log_probs.shape)}."
         )
 
-    total_tok_weight = sum(w for w, _ in captured_metrics)
-    if total_tok_weight <= 0.0:
-        raise Hy41TrainingIntegrationError("Zero total active response tokens across microbatches.")
     agg_loss = (
         sum(w * m.get("actor/total_loss", m["actor/pg_loss"]) for w, m in captured_metrics)
         / total_tok_weight
