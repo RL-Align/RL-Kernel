@@ -110,6 +110,9 @@ def _fused_config(
 
 
 if _TRITON_AVAILABLE:
+    # stride_am is a runtime value in all of these kernels: in the weight gradient A is the
+    # transposed activation, so it equals the token count, and as a compile-time constant it
+    # would compile a new kernel for every new count.
 
     @triton.jit
     def _fused_leaf_full(
@@ -120,7 +123,7 @@ if _TRITON_AVAILABLE:
         start,
         M,
         N: tl.constexpr,
-        stride_am: tl.constexpr,
+        stride_am,
         stride_ak: tl.constexpr,
         stride_bk: tl.constexpr,
         stride_bn: tl.constexpr,
@@ -172,7 +175,7 @@ if _TRITON_AVAILABLE:
         leaf_length,
         M,
         N: tl.constexpr,
-        stride_am: tl.constexpr,
+        stride_am,
         stride_ak: tl.constexpr,
         stride_bk: tl.constexpr,
         stride_bn: tl.constexpr,
@@ -228,7 +231,7 @@ if _TRITON_AVAILABLE:
         group_leaf_nodes_ptr,
         M,
         N: tl.constexpr,
-        stride_am: tl.constexpr,
+        stride_am,
         stride_ak: tl.constexpr,
         stride_bk: tl.constexpr,
         stride_bn: tl.constexpr,
@@ -327,7 +330,7 @@ if _TRITON_AVAILABLE:
         group_leaf_nodes_ptr,
         M,
         N: tl.constexpr,
-        stride_am: tl.constexpr,
+        stride_am,
         stride_ak: tl.constexpr,
         stride_bk: tl.constexpr,
         stride_bn: tl.constexpr,
@@ -500,7 +503,7 @@ if _TRITON_AVAILABLE:
         leaf_lengths_ptr,
         M,
         N: tl.constexpr,
-        stride_am: tl.constexpr,
+        stride_am,
         stride_ak: tl.constexpr,
         stride_bk: tl.constexpr,
         stride_bn: tl.constexpr,
@@ -605,7 +608,7 @@ if _TRITON_AVAILABLE:
         leaf_lengths_ptr,
         M,
         N: tl.constexpr,
-        stride_am: tl.constexpr,
+        stride_am,
         stride_ak: tl.constexpr,
         stride_bk: tl.constexpr,
         stride_bn: tl.constexpr,
@@ -924,7 +927,7 @@ def _fused_plan(
         return None
     if a.device.type != "cuda" or b.device.type != "cuda" or a.device != b.device:
         return None
-    if not a.is_contiguous() or not b.is_contiguous():
+    if not b.is_contiguous():
         return None
     m_size, k_size = a.shape
     n_size = b.size(1)
@@ -983,4 +986,5 @@ def fused_tree_gemm(
     if plan is None:
         return None
     k_plan, config = plan
-    return _fused_tree_gemm_impl(a, b, k_plan, config)
+    # A may be a transposed view, which these leaves read much more slowly than a copy.
+    return _fused_tree_gemm_impl(a.contiguous(), b, k_plan, config)
