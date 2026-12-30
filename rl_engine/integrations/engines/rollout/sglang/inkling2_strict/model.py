@@ -148,14 +148,12 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
         if self.rlk_mode == "strict":
             from rl_engine.models.inkling2.strict import StrictInkling2Config
 
-            from . import env
+            from . import env, images
             from .cache import CHECK_SLOTS
             from .logprob import install_sampler_hook
 
             if self.visual is not None:
-                raise RuntimeError(
-                    "strict Inkling2 serves text only; start without --enable-multimodal"
-                )
+                images.require_supported()
             self.rlk_config = StrictInkling2Config.from_hf(_checkpoint_config(config))
             if self.rlk_config.num_visits != config.text_config.num_layer_visits:
                 raise RuntimeError("strict and SGLang visit schedules disagree")
@@ -241,6 +239,13 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
             strict.sampled_logprob,
         )
 
+    def get_image_feature(self, items):
+        if self.rlk_mode != "strict":
+            return super().get_image_feature(items)
+        from .images import encode_items
+
+        return encode_items(self.visual, items)
+
     # ------------------------------------------------------------------ forward
     def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwargs):
         from .inspect_batch import maybe_inspect
@@ -252,14 +257,15 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
 
     @torch.no_grad()
     def _rlk_forward(self, input_ids, positions, forward_batch, input_embeds):
-        from . import env
+        from . import env, images
         from .cache import SGLangStrictCache
         from .recorder import record_forward, replay_emitter
 
-        if input_embeds is not None or forward_batch.contains_mm_inputs():
-            raise RuntimeError("strict Inkling2 serves token ids only")
+        if input_embeds is not None:
+            raise RuntimeError("strict Inkling2 serves token ids and images, not input_embeds")
         if self.rlk_strict is None:
             raise RuntimeError("strict Inkling2 has no weights bound")
+        rows = images.decoder_input(self, input_ids, forward_batch)
         capturing = torch.cuda.is_current_stream_capturing()
         graph_decode = env.decode_graph() and forward_batch.forward_mode.is_decode()
         if capturing and not graph_decode:
@@ -273,13 +279,15 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
             # forward_cached checks that positions are prefix_len + 0, 1, ... per request
             capture_dir = os.environ.get(env.CAPTURE_DIR)
             out = self.rlk_strict.forward_cached(
-                input_ids, positions, cache, capture=bool(capture_dir)
+                input_ids, positions, cache, capture=bool(capture_dir), decoder_input=rows
             )
             if capture_dir:  # diagnostics: per-visit partial residuals of eager forwards
                 full = None
                 if len(cache.requests) == 1 and cache.requests[0].prefix_len == 0:
                     # the same rows through forward_full on the engine's own weight views
-                    full = self.rlk_strict.forward_full(input_ids, positions, capture=True)
+                    full = self.rlk_strict.forward_full(
+                        input_ids, positions, capture=True, decoder_input=rows
+                    )
                 _save_captures(capture_dir, input_ids, positions, out, full)
                 if full is not None:  # and on cloned (fresh, contiguous) copies of the weights
                     from rl_engine.models.inkling2.strict import StrictInkling2Model
@@ -292,7 +300,9 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
                             self.rlk_config, lambda n: views.get("model.llm." + n).clone()
                         )
                     )
-                    cloned = clone.forward_full(input_ids, positions, capture=True)
+                    cloned = clone.forward_full(
+                        input_ids, positions, capture=True, decoder_input=rows
+                    )
                     torch.save(
                         {v: t.cpu() for v, t in cloned.captures.items()},
                         os.path.join(capture_dir, "cloned_weights_full.pt"),

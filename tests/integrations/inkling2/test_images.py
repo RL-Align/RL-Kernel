@@ -255,3 +255,134 @@ def test_geo3k_launcher_changes_only_the_data_arguments():
     )
     with pytest.raises(ValueError):
         launcher.geo3k_train_args("--rm-type math", "/d")
+
+
+# ---- SGLang strict binding --------------------------------------------------------------
+
+
+def item(patches, grid, start=0, **kwargs):
+    fields = dict(
+        feature=patches,
+        model_specific_data={"vision_grid_thw": grid},
+        offsets=[(start, start + patches.shape[0] - 1)],
+        precomputed_embeddings=None,
+        modality="IMAGE",
+        is_image=lambda: kwargs.get("modality", "IMAGE") == "IMAGE",
+    )
+    return SimpleNamespace(**{**fields, **kwargs})
+
+
+def test_engine_encodes_each_image_alone(monkeypatch, tmp_path):
+    from rl_engine.integrations.engines.rollout.sglang.inkling2_strict import images as S
+
+    patches, grids = media((1, 2), (2, 2))
+    items = [item(patches[:2], grids[:1]), item(patches[2:], grids[1:], start=9)]
+    monkeypatch.setenv(V.READBACK_DIR, str(tmp_path))
+    rows = S.encode_items(Tower(), items)
+    for got, want in zip(rows, V.encode_images(Tower(), patches, grids), strict=True):
+        assert torch.equal(got, want)
+    assert {r["side"] for r in V.read_records(str(tmp_path))} == {"sglang"}
+    for bad in (
+        item(patches[:2], grids[:1], modality="VIDEO"),
+        item(patches[:2], grids[:1], precomputed_embeddings=patches),
+        item(patches[:2], grids[:1], offsets=[(0, 0), (2, 2)]),
+        item(patches[:2], grids[:1], offsets=[(0, 4)]),
+    ):
+        with pytest.raises(RuntimeError):
+            S.encode_items(Tower(), [bad])
+
+
+def test_engine_decoder_input(monkeypatch):
+    from rl_engine.integrations.engines.rollout.sglang.inkling2_strict import images as S
+
+    def prepare(
+        input_ids, batch, language_model, kwargs, *, multimodal_model, data_embedding_funcs
+    ):
+        embedding = language_model.get_input_embeddings()
+        assert embedding.num_embeddings == 8 and kwargs == {}
+        out = embedding(input_ids.clamp_(max=7))
+        found = [i for m in batch.mm_inputs if m is not None for i in m.mm_items]
+        out[1:3] = torch.cat(data_embedding_funcs["IMAGE"](found))
+        return out
+
+    stub(monkeypatch, "sglang.srt.managers.mm_utils", prepare_mm_inputs=prepare)
+    stub(monkeypatch, "sglang.srt.multimodal.modality", Modality=SimpleNamespace(IMAGE="IMAGE"))
+    patches, grids = media((1, 2))
+    tower = Tower()
+    strict = SimpleNamespace(
+        weights=SimpleNamespace(embed=torch.zeros(8, H)),
+        embed=lambda ids: ids[:, None].expand(-1, H).to(BF16).clone(),
+    )
+    model = SimpleNamespace(
+        visual=tower, rlk_strict=strict, get_image_feature=lambda i: S.encode_items(tower, i)
+    )
+
+    def batch(decode=False, items=()):
+        return SimpleNamespace(
+            forward_mode=SimpleNamespace(is_decode=lambda: decode),
+            contains_mm_inputs=lambda: bool(items),
+            mm_inputs=[None, SimpleNamespace(mm_items=list(items))],
+        )
+
+    ids = torch.tensor([4, 900, 900, 5])
+    image = item(patches, grids, start=1)
+    assert S.decoder_input(model, ids, batch()) is None
+    assert S.decoder_input(model, ids, batch(decode=True, items=[image])) is None
+    assert tower.calls == []
+    out = S.decoder_input(model, ids, batch(items=[image]))
+    assert torch.equal(out[1:3], V.encode_images(Tower(), patches, grids)[0])
+    assert out[0, 0] == 4 and out[3, 0] == 5
+    with pytest.raises(RuntimeError, match="precomputed"):
+        bad = item(patches, grids, start=1, precomputed_embeddings=patches)
+        S.decoder_input(model, ids, batch(items=[bad]))
+    model.visual = None
+    with pytest.raises(RuntimeError, match="enable-multimodal"):
+        S.decoder_input(model, ids, batch(items=[image]))
+
+
+def test_engine_refusals(monkeypatch):
+    from rl_engine.integrations.engines.rollout.sglang.inkling2_strict import images as S
+
+    disagg = SimpleNamespace(
+        encoder_only=False, language_only=False, enable_adaptive_dispatch_to_encoder=False
+    )
+    group = SimpleNamespace(world_size=1)
+    stub(
+        monkeypatch,
+        "sglang.srt.runtime_context",
+        get_disagg=lambda: disagg,
+        get_parallel=lambda: SimpleNamespace(attn_tp_group=group),
+    )
+    monkeypatch.delenv(V.IMAGES, raising=False)
+    with pytest.raises(RuntimeError, match="serves text only"):
+        S.require_supported()
+    monkeypatch.setenv(V.IMAGES, "1")
+    S.require_supported()
+    disagg.enable_adaptive_dispatch_to_encoder = True
+    with pytest.raises(RuntimeError, match="separate encoder"):
+        S.require_supported()
+    disagg.enable_adaptive_dispatch_to_encoder = False
+    group.world_size = 2
+    with pytest.raises(RuntimeError, match="TP1"):
+        S.require_supported()
+
+
+def test_image_check_expands_like_the_trainer(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(rl_engine.__file__).parent.parent / "scripts"))
+    check = importlib.import_module("inkling2_sglang_image_check")
+    assert check.PLACEHOLDER == M.PLACEHOLDER_ID
+    processor = SimpleNamespace(
+        preprocess=lambda images: {
+            "num_tokens": [3, 2],
+            "vision_patches_bthwc": "patches",
+            "vision_grid_thw": "grids",
+        }
+    )
+    item = check.expand({"prompt": [5, -101, 6, -101, 7], "images": ["a", "b"]}, processor)
+    p = check.PLACEHOLDER
+    assert item["tokens"] == [5, p, p, p, 6, p, p, 7] and item["positions"] == [1, 2, 3, 5, 6]
+    text = check.expand({"prompt": [5, 6], "images": []}, processor)
+    assert text["tokens"] == [5, 6] and text["counts"] == [] and text["positions"] == []
+    assert check.images_cut([item, text], []) == 0
+    assert check.images_cut([item, text], ["--chunked-prefill-size", "2"]) == 2
+    assert check.images_cut([item, text], ["--chunked-prefill-size", "4"]) == 0

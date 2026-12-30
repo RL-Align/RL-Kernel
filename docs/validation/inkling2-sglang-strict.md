@@ -65,7 +65,8 @@ does; the probes' recompute does). Readback lines record the ptxas used.
   capturer indexes 24 physical layers) and a per-forward evidence check
   (`logical_visits == 48`, `fallback_free`).
 
-Text only, TP1, no speculative decoding, no mixed prefill/decode chunks.
+Text, and images with `RL_KERNEL_INKLING2_IMAGES=1` ([image-text](inkling2-image-text.md)). TP1, no
+speculative decoding, no mixed prefill/decode chunks.
 
 ## Check
 
