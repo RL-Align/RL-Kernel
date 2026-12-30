@@ -54,11 +54,11 @@ DRY_RUN=1 STAGE=ab_10step ARM=both KV_FP4=on \
   weight load & VRAM sizing on `TP=2` (`33.59 GiB/GPU` weights, `17.08–17.19 GiB/GPU` KV cache @
   `0.55` util, zero expert quantization), full 40-layer BF16 `nvfp4` vs `auto` teacher-forced
   vLLM probe on `aic-n02` (`73/73` mismatch, `max_abs_diff=2.7320`, `k3_kl=0.0553`, all finite),
-  **full 40-layer BF16 Path A (`verl @ 73b8661 + VeOmni @ 3336c403 + vLLM ea639809b + QW4-07`,
-  `KV_FP4=on`, `R3`, `SwapAdamW`) 1-step GRPO on `aic-n06` 4 × H20** (`EXIT_CODE=0`,
-  `175.91 s`, reward `0.4375`, `rollout_corr/k3_kl=1.1175`, `7289` raw mismatches, `81.18 GiB`
-  allocated; see `reports/experiments/qwen4-e2e-cuda-bf16-h20.md`), and A/B contract harness
-  unit tests.
+  **paired full 40-layer BF16 Path A (`verl @ 73b8661 + VeOmni @ 3336c403 + vLLM ea639809b +
+  QW4-07`, `R3`, `SwapAdamW`) 1-step GRPO on `aic-n06` 4 × H20** (`KV_FP4=on`: `EXIT_CODE=0`,
+  `175.91 s`, `7289` mismatches, `rollout_corr/k3_kl=1.1175`; `KV_FP4=off`: `EXIT_CODE=0`,
+  `302.86 s`, `7417` mismatches, `rollout_corr/k3_kl=1.2993`, `81.18 GiB` allocated on both — see
+  `reports/experiments/qwen4-e2e-cuda-bf16-h20.md`), and A/B contract harness unit tests.
 - **Merged upstream contracts wired into `harness.py` (rebased onto `7d2e38e7`):**
   - `#1246` (`QW4-07`): imports canonical `DEFAULT_KV_RECIPE_ID = "e4m3-per16/vllm-90d317c0"`
     (unbuilt-`_C` fallback bug fixed in `#1693`).

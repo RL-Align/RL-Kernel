@@ -6,12 +6,13 @@ Branch: `feat/qw4-61-e2e-cuda-bf16` (base `upstream/test-qwen4-35b-a3b` @ `7d2e3
 
 > **Status summary:** Checkpoint verification, 40-layer BF16 weight loading/memory sizing on
 > 2 × NVIDIA H20 (96 GB), **full 40-layer BF16 `nvfp4` vs `auto` teacher-forced vLLM rollout
-> logprob comparison** (on `aic-n02`, zero expert quantization), **full 40-layer BF16 Path A
-> (`verl @ 73b8661 + VeOmni @ 3336c403 + vLLM ea639809b + QW4-07`, `KV_FP4=on`, `R3`,
-> `SwapAdamW`) 1-step GRPO** (on `aic-n06` 4 × H20), launcher alignment with `verl @ 73b8661`
-> (shared with `#1120`), integration of merged upstream contracts (`#1246`, `#1136`, `#1120`),
-> and paired A/B harness unit tests are **validated**. Reference 8-GPU 10/200-step Path A and
-> Path B strict 0-mismatch A/B GRPO runs remain **pending** (Path B needs `QW4-50` and `#1121`).
+> logprob comparison** (on `aic-n02`, zero expert quantization), **paired full 40-layer BF16 Path A
+> (`verl @ 73b8661 + VeOmni @ 3336c403 + vLLM ea639809b + QW4-07`, `R3`, `SwapAdamW`) 1-step GRPO
+> runs for `BF16_KV_FP4` (`KV_FP4=on`) vs `BF16_KV_FP4_OFF` (`KV_FP4=off`)** (on `aic-n06`
+> 4 × H20), launcher alignment with `verl @ 73b8661` (shared with `#1120`), integration of merged
+> upstream contracts (`#1246`, `#1136`, `#1120`), and paired A/B harness unit tests are
+> **validated**. Reference 8-GPU 10/200-step Path A and Path B strict 0-mismatch A/B GRPO runs
+> remain **pending** (Path B needs `QW4-50` and `#1121`).
 
 ---
 
@@ -84,32 +85,60 @@ the venv-bundled `nvidia/cu13` toolkit so `qsa_nvfp4_paged_attention` could JIT-
 
 ---
 
-## 4. Validated: 40-Layer BF16 Path A 1-Step GRPO on 4 × H20 (`aic-n06`)
+## 4. Validated: Paired 40-Layer BF16 Path A 1-Step GRPO (`KV_FP4=on` vs `KV_FP4=off`) on 4 × H20 (`aic-n06`)
 
-Run on `aic-n06` GPUs `0,2,3,5` (4 × `NVIDIA H20` 96 GB, `sm_90`, driver `535.161.08` +
+Both arms ran on `aic-n06` (4 × `NVIDIA H20` 96 GB, `sm_90`, driver `535.161.08` +
 `cuda-compat-13-0`, zero expert quantization) with `verl @ 73b8661a`, `VeOmni @ 3336c403`,
 `vLLM 0.35.0rc1.dev1014+gea639809b`, `QW4-07` (`#1246` + `#1693` unbuilt-`_C` fallback),
-`EP=4, SP=1, PLE=4, rollout TP=2`, `KV_FP4=on` (`nvfp4`), `router_replay.mode=R3`,
-`freeze_ple_embeddings=true`, `mixed_precision=true`, `quack` fused MoE, `train_batch_size=8`,
-`ppo_mini_batch_size=8`, `rollout.n=4`, `max_prompt_length=256`, `max_response_length=256`,
-`enforce_eager=true`, and VeOmni's `SwapAdamW` (`state_offload=cpu`, `optimizer_offload=false`):
+`EP=4, SP=1, PLE=4, rollout TP=2`, `router_replay.mode=R3`, `freeze_ple_embeddings=true`,
+`mixed_precision=true`, `quack` fused MoE, `train_batch_size=8`, `ppo_mini_batch_size=8`,
+`rollout.n=4`, `max_prompt_length=256`, `max_response_length=256`, `seed=42`,
+`enforce_eager=true`, and VeOmni's `SwapAdamW` (`state_offload=cpu`,
+`state_offload_device_memory_fraction=0.4`, `state_offload_pin_memory=true`,
+`param_offload=true`, `optimizer_offload=false`). The only config changes between arms are
+`KV_FP4={on,off}` and `vllm.kv_cache_dtype={nvfp4,auto}` (plus output/log paths):
 
-| Metric | Value |
-| --- | --- |
-| Status / training progress | **`EXIT_CODE=0`**, `1/1` step (`100%`) |
-| `timing_s/gen` / `timing_s/old_log_prob` | `41.15 s` / `44.08 s` |
-| `timing_s/adv` / `timing_s/update_actor` / `timing_s/update_weights` | `0.026 s` / `47.53 s` / `43.10 s` |
-| `timing_s/step` / `perf/total_num_tokens` / `perf/throughput` | `175.91 s` / `9299` / `13.22 tok/s/GPU` |
-| `critic/rewards/mean` (`min` / `max`) | `0.4375` (`0.0` / `1.0`) |
-| `actor/pg_loss` / `actor/grad_norm` / `actor/entropy` | `0.09269` / `4.4002` / `1.2391` |
-| `actor/old_logprobs_mismatch_count` | **`0`** *(actor self-consistency)* |
-| `training/rollout_logprobs_mismatch_count` | **`7289`** *(100% raw Path A mismatch)* |
-| `training/rollout_logprobs_diff_max` / `mean` | `19.9656` / `1.3552` |
-| `training/rollout_probs_diff_max` / `mean` / Pearson corr | `0.9999` / `0.1923` / `0.6845` |
-| `rollout_corr/kl` / `rollout_corr/k3_kl` | **`1.2472`** / **`1.1175`** |
-| `rollout_corr/training_ppl` vs `rollout_ppl` (`ppl_ratio`) | `21.84` vs `1.74` (`8.35×`) |
-| `actor/perf/max_memory_allocated_gb` / `reserved_gb` | **`81.18 GiB`** / **`89.63 GiB`** |
-| `actor/perf/cpu_memory_used_gb` | `486.92 GiB` |
+- **`BF16_KV_FP4` (`KV_FP4=on`, `kv_cache_dtype=nvfp4`):** GPUs `0,2,3,5` (`run6c`).
+- **`BF16_KV_FP4_OFF` (`KV_FP4=off`, `kv_cache_dtype=auto`, diagnostic bypass):** GPUs `4,5,6,7`
+  (`path_a_4gpu_1step_kv_off.log`, run while GPUs `0–3` carried competing host traffic).
+
+| Metric | `BF16_KV_FP4` (`KV_FP4=on`) | `BF16_KV_FP4_OFF` (`KV_FP4=off`) |
+| --- | --- | --- |
+| Status / training progress | **`EXIT_CODE=0`**, `1/1` (`100%`) | **`EXIT_CODE=0`**, `1/1` (`100%`) |
+| `timing_s/gen` | `41.15 s` | `43.70 s` |
+| `timing_s/old_log_prob` / `update_actor` / `update_weights` | `44.08 s` / `47.53 s` / `43.10 s` | `87.74 s` / `90.26 s` / `81.11 s`\* |
+| `timing_s/adv` / `timing_s/step` | `0.026 s` / `175.91 s` | `0.029 s` / `302.86 s`\* |
+| `perf/total_num_tokens` / `perf/throughput` | `9299` / `13.22 tok/s/GPU` | `9465` / `7.81 tok/s/GPU`\* |
+| `response_length/mean` / `clip_ratio` | `228.09` / `0.6563` | `232.66` / `0.7188` |
+| `critic/rewards/mean` (`min` / `max`) | `0.4375` (`0.0` / `1.0`) | `0.2500` (`0.0` / `1.0`) |
+| `actor/pg_loss` / `actor/grad_norm` / `actor/entropy` | `0.09269` / `4.4002` / `1.2391` | `0.08157` / `3.4573` / `1.4741` |
+| `actor/old_logprobs_mismatch_count` | **`0`** | **`0`** |
+| `training/rollout_logprobs_mismatch_count` | **`7289`** | **`7417`** |
+| `training/rollout_logprobs_diff_max` / `mean` | `19.9656` / `1.3552` | `19.8235` / `1.4841` |
+| `training/rollout_probs_diff_max` / `mean` / Pearson corr | `0.9999` / `0.1923` / `0.6845` | `1.0000` / `0.1947` / `0.6985` |
+| `rollout_corr/kl` / `rollout_corr/k3_kl` | **`1.2472`** / **`1.1175`** | **`1.3732`** / **`1.2993`** |
+| `rollout_corr/training_ppl` vs `rollout_ppl` (`ppl_ratio`) | `21.84` vs `1.74` (`8.35×`) | `37.65` vs `2.02` (`10.28×`) |
+| `rollout_corr/chi2_token` | `6.0509` | `32.2364` |
+| `actor/perf/max_memory_allocated_gb` / `reserved_gb` | **`81.18 GiB`** / **`89.63 GiB`** | **`81.18 GiB`** / **`89.63 GiB`** |
+| `actor/perf/cpu_memory_used_gb` | `486.92 GiB` | `483.92 GiB` |
+
+*\*Timing note: `timing_s/gen` was nearly identical (`41.15 s` vs `43.70 s`), whereas all three
+host-memory/PCIe-heavy phases (`old_log_prob`, `update_actor`, `update_weights`) scaled almost
+uniformly by `1.88×–1.99×` on `BF16_KV_FP4_OFF` even though it bypasses KV fake-quant and shows
+identical GPU VRAM (`81.18 GiB` allocated / `89.63 GiB` reserved). Because GPUs `0–3` on
+`aic-n06` carried 4 active jobs (`~25 GiB`, `31–81%` util) during the `KV_FP4=off` run (and
+GPUs `4–7` sit on a different topology slice), those slower host/PCIe phases reflect host
+contention/topology rather than `KV_FP4=off` compute overhead.*
+
+**Key takeaway:** Disabling NVFP4 KV cache on both sides (`BF16_KV_FP4_OFF`, `auto` + bypass)
+does **not** eliminate Path A's rollout-trainer discrepancy (`7417` raw mismatches, `max_diff =
+19.8235`, `k3_kl = 1.2993`, `ppl_ratio = 10.28×` vs `7289`, `19.9656`, `1.1175`, `8.35×` with
+`KV_FP4=on`). Paired with the isolated teacher-forced vLLM probe in §3 (where `nvfp4` vs `auto`
+contributed `k3_kl = 0.0553`), this confirms that the dominant `k3_kl ≈ 1.1–1.3` divergence on
+Path A originates in the non-strict trainer-vs-rollout stack rather than NVFP4 KV quantization.
+(Note: these are paired GRPO runs, not teacher-forced identical tokens, so rollout lengths and
+rewards differ modestly across arms; `actor/old_logprobs_mismatch_count = 0` on both confirms
+actor self-consistency.)
 
 **Memory & sizing notes on 4 × H20 (96 GB):**
 - With standard on-GPU `AdamW` (`mixed_precision=true`, `param_offload=true`,
@@ -118,11 +147,12 @@ Run on `aic-n06` GPUs `0,2,3,5` (4 × `NVIDIA H20` 96 GB, `sm_90`, driver `535.1
   `2.25 GiB` sleeping vLLM).
 - Switching to VeOmni's `SwapAdamW` (`state_offload=cpu`, `optimizer_offload=false`,
   `state_offload_device_memory_fraction=0.4`) kept `mixed_precision=true` + `quack` fused MoE
-  intact and completed step 1 cleanly at `81.18 GiB` allocated / `89.63 GiB` reserved.
+  intact and completed step 1 cleanly at `81.18 GiB` allocated / `89.63 GiB` reserved on both
+  arms (4 `expandable_segments` allocation warnings logged per run without crashing).
 - Running `mixed_precision=false` with default `quack` MoE fails in `quack/gemm_sm90.py:639`
   (`TypeError: Type width mismatch: 32 != 16`).
 
-**Real bring-up findings surfaced during this run:**
+**Real bring-up findings surfaced during these runs:**
 1. **`QW4-07` (`#1246`) unbuilt-`_C` fallback bug — fixed in `#1693`:** `_resolve_qw4_21_ops()` in
    `rl_engine/integrations/qwen4/verl_veomni/kv_fp4.py` did not probe `cuda_mod._extension()`, so
    with `require_cuda_backend=False` and no compiled `rl_engine._C`, layer-3 QSA crashed with
@@ -138,6 +168,10 @@ Run on `aic-n06` GPUs `0,2,3,5` (4 × `NVIDIA H20` 96 GB, `sm_90`, driver `535.1
    `_target_=types.SimpleNamespace` (otherwise Ray passes a plain `dict` lacking `.state_offload`)
    and `actor_rollout_ref.actor.veomni.optimizer_offload=false` (otherwise `verl` attempts to
    `cudaMemcpyDtoH` already-CPU states).
+5. **`SP=2` + `sdpa` limitation (8-GPU probe):** even for text-only GRPO, `Qwen4Exp` executes
+   `self.visual.dummy_forward()`, so `ulysses_parallel_size=2` with `attn_implementation=sdpa`
+   fails with `NotImplementedError: Qwen4-Exp vision sequence parallelism requires FlashAttention`.
+   Keep `SP=1` when `flash_attn` is unavailable (or install `flash_attn` for `SP=2`).
 
 ---
 
@@ -182,7 +216,7 @@ composition tested against `verl @ 73b8661`:
 | `QW4-01` checkpoint SHA-256 & `validate_architecture` | ✅ Validated | `config_matches_qw4_01=true`, `tokenizer_matches_qw4_01=true` |
 | 40-layer BF16 weight load & VRAM sizing on 2 × H20 (`TP=2`) | ✅ Validated | `33.59 GiB/GPU` weights, `17.08–17.19 GiB/GPU` KV @ `0.55` util |
 | 40-layer BF16 `nvfp4` vs `auto` teacher-forced vLLM probe | ✅ Validated | `73/73` mismatch, `max_abs_diff=2.7320`, `k3_kl=0.0553`, all finite |
-| Path A (`verl @ 73b8661 + VeOmni`) 4 × H20 1-step GRPO | ✅ Validated | `EXIT_CODE=0`, `175.91 s`, reward `0.4375`, `rollout_corr/k3_kl=1.1175`, `81.18 GiB` alloc (`SwapAdamW`) |
+| Path A (`verl @ 73b8661 + VeOmni`) 4 × H20 1-step GRPO | ✅ Validated (`on` & `off`) | `KV_FP4=on`: `EXIT_CODE=0`, `175.91 s`, `k3_kl=1.1175`; `KV_FP4=off`: `EXIT_CODE=0`, `302.86 s`, `k3_kl=1.2993` (`81.18 GiB` alloc, `SwapAdamW`) |
 | `QW4-07` `kv_fp4.py` unbuilt-`_C` fallback bug | ✅ Fixed PR | `#1693` (`52 passed` + live 4 × H20 verified) |
 | Paired A/B contract harness & launcher (`DRY_RUN=1`) | ✅ Validated | `tests/validation/e2e/test_qwen4_e2e_cuda_bf16.py` (7/7 passed) |
 | Upstream `QW4-07`/`QW4-53`/`QW4-65`/`QW4-54` contracts | ✅ Merged & wired | `DEFAULT_KV_RECIPE_ID="e4m3-per16/vllm-90d317c0"`, `evaluate_strict_gate_with_qw4_53`, `compare_with_qw4_65` (rebased onto `7d2e38e7`) |
