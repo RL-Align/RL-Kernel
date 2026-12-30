@@ -15,6 +15,7 @@ import copy
 import hashlib
 import json
 import platform
+import re
 import types
 from pathlib import Path
 
@@ -279,7 +280,13 @@ def main() -> None:
             "environment recorded separately"
         )
     else:
-        args.out.write_text(json.dumps(fixture, indent=2) + "\n", encoding="utf-8")
+        # A list or an object without nested ones goes on one line.
+        text = re.sub(
+            r"[\[{][^\[\]{}]*[\]}]",
+            lambda m: re.sub(r"\n\s*", "", m[0].replace(",\n", ", \n")),
+            json.dumps(fixture, indent=2),
+        )
+        args.out.write_text(text + "\n", encoding="utf-8")
         print(f"Wrote {len(fixture['cases'])} source-pinned cases to {args.out}")
 
 
