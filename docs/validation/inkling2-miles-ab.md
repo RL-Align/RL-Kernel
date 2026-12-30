@@ -99,10 +99,34 @@ them, with the recipe's SHA-256, in `run.json`.
 
 The recipe trains with one expert group over all GPUs (EP8). `inkling2_recipe.py --ep 4` or
 `--ep 2` passes `--expert-model-parallel-size` to the same recipe; the routed rows of every
-expert are then split over 2 or 4 GPUs. Strict trainer, `v3`,
-`RL_KERNEL_INKLING2_DETERMINISTIC=1`, same Miles, SGLang and torch as arm A.
+expert are then split over 2 or 4 GPUs. All runs here: strict trainer, `v3`, same Miles, SGLang
+and torch as arm A.
 
-End to end, 3 steps per arm, strict rollout with `round_robin`:
+The recipe itself, `inkling2_recipe.py --platform cuda --mode strict --ep 4|2 --steps 10 --arith v3
+--execute` (plus `--dump-details` for the bit count). The recipe does not set
+`RL_KERNEL_INKLING2_DETERMINISTIC`, so this is its default gradient path:
+
+| Measure | EP4 | EP2 |
+| --- | --- | --- |
+| Selected tokens, 10 steps | 7,526,274 | 7,488,741 |
+| Bit mismatches, trainer vs rollout, each step | 0 | 0 |
+| EP degree in the trainer mesh, 8 processes | 4 | 2 |
+| `ep` in `run.json` | 4 | 2 |
+| Forwards, trainer / SGLang | 5,120 / 334,391 | 5,120 / 330,573 |
+| Forwards with a missing visit or a fallback | 0 | 0 |
+| Step time, median of steps 1 to 9 | 533.7 s | 483.0 s |
+| Rollout / training time, medians of the same steps | 449.0 s / 48.8 s | 396.9 s / 50.6 s |
+| Peak GPU memory, busiest GPU / the other seven | 177.3 GiB / 115.9 GiB | 177.6 GiB / 114.7 GiB |
+
+The recipe sets no router policy and has no option for one. With Miles' default, one of the eight
+engines processed 34% (EP4) and 33% (EP2) of the rollout tokens, and its GPU came within 2 GiB of
+the card's 179 GiB. The [design page](../architecture/inkling2-design.md) asks for
+`--sglang-router-policy round_robin`; the end-to-end runs below used it, had 12% to 13% on every
+engine and stayed below 126 GiB. The recipe also leaves decode CUDA
+graphs off, so its rollout times do not compare with the runs below.
+
+With `RL_KERNEL_INKLING2_DETERMINISTIC=1`, `round_robin` and decode CUDA graphs, launched without
+the recipe script, 3 steps per arm:
 
 | Measure | EP4 | EP2 |
 | --- | --- | --- |
@@ -132,13 +156,13 @@ elements of each shard. Times are single steps, not a performance comparison.
 Trainer and rollout stay bitwise equal at each EP degree, but two EP degrees do not give the
 same training run. Below EP8 each GPU rounds its part of an expert's weight gradient to BF16
 before the FP32 reduce-scatter, where EP8 rounds the whole sum once. The size of the
-difference matches BF16 rounding and there is no scale error (fitted slope 1.0000); this cause
-is read from the code, not isolated by a separate run. After one update the logprobs of two EP
+difference matches BF16 rounding and there is no scale error (fitted slope 1.0000). This cause is
+an inference from the code and the size; no run isolates it. After one update the logprobs of two EP
 degrees differ by as much as those of two EP8 runs, one with and one without the deterministic
 gradient reduction (mean 0.0160). Keep the EP degree fixed when comparing runs.
 
-Not run: the recipe's default gradient reduction below EP8 (`inkling2_recipe.py` does not set
-`RL_KERNEL_INKLING2_DETERMINISTIC`), a repeat of the same arm, more than 3 steps, H100.
+Not run: the gradient comparison between EP degrees on the recipe's default gradient path, a
+repeat of the same arm, more than 10 steps, H100.
 
 ## Known gaps
 
