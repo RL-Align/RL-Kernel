@@ -47,6 +47,14 @@ def test_replay_equals_eager_and_clones_outputs():
     assert cache.captures == 1 and cache.replays == 6
 
 
+def test_trees_equal_compares_strided_slices():
+    table = _rand(3, 4, seed=4).float()
+    for part in (table[:1, 1], table[1:2, 2:3], table[:, 1], table[:, ::2], table.t()):
+        copy = part.clone(memory_format=torch.contiguous_format)
+        assert trees_equal([part], [copy]) and trees_equal([copy], [part])
+        assert not trees_equal([part], [copy + 1])
+
+
 def test_replay_rejects_a_changed_shape_or_structure():
     call = capture(lambda a: a[0] * 2, (_rand(4, 8, seed=1),))
     with pytest.raises(ValueError, match="shape"):

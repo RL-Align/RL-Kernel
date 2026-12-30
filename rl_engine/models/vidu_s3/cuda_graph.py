@@ -168,6 +168,11 @@ def probe_capture(fn: Callable[[Any], Any], args: Any) -> dict[str, Any]:
     return {"capturable": True, "bitwise": trees_equal(eager, out), "error": None}
 
 
+def _bytes(t: Tensor) -> Tensor:
+    # a one-element tensor counts as contiguous with any stride, but a byte view needs stride 1
+    return t.contiguous().reshape(-1).as_strided((t.numel(),), (1,)).view(torch.uint8)
+
+
 def trees_equal(a: Any, b: Any) -> bool:
     """Bytewise equality of two pytrees of tensors (dtype, shape and bits)."""
     la, sa = _leaves(a)
@@ -184,8 +189,6 @@ def trees_equal(a: Any, b: Any) -> bool:
         if x.dtype != y.dtype or x.shape != y.shape:
             return False
         if x.numel():
-            xb = x.contiguous().reshape(-1).view(torch.uint8)
-            yb = y.contiguous().reshape(-1).view(torch.uint8)
-            if not torch.equal(xb, yb):
+            if not torch.equal(_bytes(x), _bytes(y)):
                 return False
     return True
