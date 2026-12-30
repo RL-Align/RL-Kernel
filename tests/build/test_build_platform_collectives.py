@@ -44,6 +44,9 @@ def _load_extension_config(
     monkeypatch.delenv("KERNEL_ALIGN_DET_GEMM_TC", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_MOE_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_USE_FAST_MATH", raising=False)
+    # Keep the default host-based gencode deterministic; tests opt into an arch
+    # list explicitly via ``env``.
+    monkeypatch.delenv("TORCH_CUDA_ARCH_LIST", raising=False)
     for name, value in (env or {}).items():
         monkeypatch.setenv(name, value)
     if hip is None:
@@ -113,6 +116,47 @@ def test_det_gemm_tc_requires_sm90_plus(monkeypatch) -> None:
         _load_extension_config(
             monkeypatch, hip=None, env={"KERNEL_ALIGN_DET_GEMM_TC": "1"}, capability=(8, 9)
         )
+
+
+def test_det_gemm_tc_uses_arch_list_for_cross_build(monkeypatch) -> None:
+    # Cross-building 12.0 on an SM90 host must emit sm_120a, not sm_90a.
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_DET_GEMM_TC": "1", "TORCH_CUDA_ARCH_LIST": "12.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_120a,code=sm_120a" in nvcc
+    assert "-gencode=arch=compute_90a,code=sm_90a" not in nvcc
+    assert "-DRL_KERNEL_ENABLE_DET_GEMM_TC" in nvcc
+
+
+def test_det_gemm_tc_arch_list_requires_sm90_plus(monkeypatch) -> None:
+    # The arch list drives the target check, so an SM90 host cross-building 8.0
+    # must still be rejected instead of emitting an invalid compute_80a gencode.
+    with pytest.raises(RuntimeError, match="KERNEL_ALIGN_DET_GEMM_TC=1 requires an SM90"):
+        _load_extension_config(
+            monkeypatch,
+            hip=None,
+            env={"KERNEL_ALIGN_DET_GEMM_TC": "1", "TORCH_CUDA_ARCH_LIST": "8.0"},
+            capability=(9, 0),
+        )
+
+
+def test_moe_sm90_build_defines_det_gemm_tc(monkeypatch) -> None:
+    # A MoE build still compiles the det_gemm kernel, so it must define the
+    # det_gemm TC macro or det_gemm_sm90_compiled() returns False and breaks the
+    # strict det_gemm SM90 backend.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"KERNEL_ALIGN_MOE_SM90": "1"}, capability=(9, 0)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    cxx = extension["extra_compile_args"]["cxx"]
+    assert "-DRL_KERNEL_ENABLE_DET_GEMM_TC" in nvcc
+    assert "-DRL_KERNEL_ENABLE_DET_GEMM_TC" in cxx
+    assert "-DRL_KERNEL_ENABLE_MOE_SM90" in cxx
+    assert SM90_MOE_SOURCE in extension["sources"]
 
 
 def test_moe_sm90_build_compiles_only_sm90a(monkeypatch) -> None:

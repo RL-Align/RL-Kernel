@@ -467,6 +467,19 @@ bool launch_sm90(const nv_bf16* A, const nv_bf16* Bt, output_t* C,
   if (M % BM != 0 || N % BN != 0 || K % BK != 0) return false;  // fall back
   if (K / BK > (1 << TREE_DEPTH)) return false;
 
+  // Cross-arch graceful fallback: a build that only emitted the arch-native 'a'
+  // image for a different SM (e.g. cross-compiled for sm_120a and run on SM90, or
+  // the reverse) cannot launch this kernel here. Probe availability *before*
+  // enqueueing: a rejected launch would otherwise leave a sticky
+  // cudaErrorNoKernelImageForDevice while the caller's naive fallback races this
+  // kernel's stores into the same buffer.
+  cudaFuncAttributes func_attrs;
+  if (cudaFuncGetAttributes(&func_attrs, det_gemm_sm90_kernel<output_t, TRANSPOSE_OUTPUT>) !=
+      cudaSuccess) {
+    (void)cudaGetLastError();  // clear the probe's error
+    return false;
+  }
+
   CUtensorMap a_tmap, bt_tmap;
   det_gemm::init_tmap_noswizzle(&a_tmap, A, M, K, BM, BK);
   det_gemm::init_tmap_noswizzle(&bt_tmap, Bt, N, K, BN, BK);
@@ -600,6 +613,17 @@ torch::Tensor det_gemm_fwd(torch::Tensor a, torch::Tensor b) {
   return gemm_dispatch(a, b);
 }
 
+torch::Tensor det_gemm_fwd_naive(torch::Tensor a, torch::Tensor b) {
+  check_in(a, "A"); check_in(b, "B");
+  a = a.contiguous(); b = b.contiguous();
+  TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "det_gemm_fwd_naive: expect 2D [M,K]@[K,N]");
+  TORCH_CHECK(b.size(0) == a.size(1), "det_gemm_fwd_naive: K mismatch");
+  // Same forward GEMM pinned to the naive deterministic kernel. Autograd input
+  // gradients use this so backward never depends on TMA descriptor encoding from
+  // the worker thread (the tensor-core path is forward-only by contract).
+  return gemm_dispatch(a, b, RhsLayout::kKN, OutputLayout::kMN, false, false);
+}
+
 torch::Tensor det_gemm_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt) {
   check_in(a, "A"); check_in(bt, "Bt");
   a = a.contiguous(); bt = bt.contiguous();
@@ -614,8 +638,9 @@ torch::Tensor det_gemm_fwd_fp32(torch::Tensor a, torch::Tensor b) {
   a = a.contiguous(); b = b.contiguous();
   TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "det_gemm_fwd_fp32: expect 2D [M,K]@[K,N]");
   TORCH_CHECK(b.size(0) == a.size(1), "det_gemm_fwd_fp32: K mismatch");
-  // Keep the FP32 running sum; only the final store is BF16.
-  return gemm_dispatch(a, b);
+  // Same mid-split reduction tree, but store the FP32 result instead of rounding
+  // the final output to BF16 (the tensor-core FP32-output branch).
+  return gemm_dispatch(a, b, RhsLayout::kKN, OutputLayout::kMN, true);
 }
 
 torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b) {

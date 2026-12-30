@@ -205,7 +205,12 @@ def _k_tree_gemm_sequential(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def _cuda_uses_tensor_core() -> bool:
-    return hasattr(_C, "det_gemm_sm90_compiled") and bool(_C.det_gemm_sm90_compiled())
+    return (
+        hasattr(_C, "det_gemm_sm90_compiled")
+        and bool(_C.det_gemm_sm90_compiled())
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] >= 9
+    )
 
 
 def _skip_reference_equality_for_tensor_core(name: str) -> None:
@@ -427,7 +432,7 @@ def test_da_physical_transpose_contract_matches_legacy_path_bitwise(shape):
     dc = _rand(M, N)
     b = _rand(K, N)
 
-    expected = _C.det_gemm_fwd(dc, b.t().contiguous())
+    expected = _C.det_gemm_fwd_naive(dc, b.t().contiguous())
     actual = _C.det_gemm_da(dc, b)
 
     assert torch.equal(actual, expected)
@@ -558,41 +563,66 @@ def test_backward_correctness(name, gemm):
 
 @pytest.mark.cuda_only
 def test_tensor_core_accuracy_without_cancellation():
-    """Accuracy sanity for the opt-in tensor-core path on non-negative operands.
+    """Accuracy sanity for the opt-in tensor-core *forward* path (non-negative).
 
     The tensor-core kernel is a distinct accumulation path, so the generic
     reference-equality tests skip it. With non-negative operands there is no
-    cancellation, the fp32 accumulation error stays bounded, and the tensor-core
-    output must match the fp32-leaf reference within the BF16 reduction contract.
+    cancellation, the fp32 accumulation error stays bounded, and both the BF16
+    and FP32 outputs must match the fp32-leaf reference within the BF16
+    reduction contract. Backward is pinned to the naive path (see
+    docs/operators/det-gemm.md) and is exercised separately with signed inputs.
     """
 
     if not _cuda_uses_tensor_core():
         pytest.skip("tensor-core CUDA path is not compiled")
+    from rl_engine.backends.cuda.gemm import DetGemmOp
+
+    op = DetGemmOp()
     torch.manual_seed(11)
     contract = load_contract()
     thresholds = contract["accuracy"]["default"]["reduction"]["bfloat16"]
     for M, K, N in [(128, 2048, 2048), (64, 4096, 4096), (256, 1024, 4096)]:
         a = _rand(M, K).abs()
         b = _rand(K, N).abs()
-        out = deterministic_gemm(a, b).float()
         ref = _k_tree_gemm(a, b).float()
+
+        out = deterministic_gemm(a, b).float()
         torch.testing.assert_close(out, ref, atol=thresholds["atol"], rtol=thresholds["rtol"])
 
-        # Backward paths (dA, dB, db_transposed) share the tensor-core kernel;
-        # exercise them on non-negative operands so cancellation cannot hide a
-        # shared backward arithmetic error.
-        aa = a.detach().requires_grad_(True)
-        bb = b.detach().requires_grad_(True)
-        grad_out = _rand(M, N).abs()
-        deterministic_gemm(aa, bb).backward(grad_out)
-        expected_da = _k_tree_gemm(grad_out, bb.detach().t().contiguous())
-        expected_db = _k_tree_gemm(aa.detach().t().contiguous(), grad_out)
-        torch.testing.assert_close(
-            aa.grad.float(), expected_da.float(), atol=thresholds["atol"], rtol=thresholds["rtol"]
-        )
-        torch.testing.assert_close(
-            bb.grad.float(), expected_db.float(), atol=thresholds["atol"], rtol=thresholds["rtol"]
-        )
+        # FP32-output forward (tensor-core output_fp32 branch): a real FP32 tensor
+        # within the same reduction contract.
+        out_fp32 = op.forward_fp32(a, b)
+        assert out_fp32.dtype == torch.float32
+        torch.testing.assert_close(out_fp32, ref, atol=thresholds["atol"], rtol=thresholds["rtol"])
+
+
+@pytest.mark.cuda_only
+def test_tensor_core_linear_backward_uses_naive_path():
+    """``DetGemmOp.linear().backward()`` must route both gradients through the naive path.
+
+    Only the forward GEMM uses the tensor-core kernel; the autograd input gradient
+    must not depend on TMA descriptor encoding from the worker thread. On an
+    aligned tensor-core build the forward is not bitwise equal to the naive path,
+    so a bitwise match against ``det_gemm_fwd_naive`` fails if linear backward ever
+    re-enters the tensor-core forward. Inputs are signed so cancellation is in scope.
+    """
+
+    if not _cuda_uses_tensor_core():
+        pytest.skip("tensor-core CUDA path is not compiled")
+    from rl_engine.backends.cuda.gemm import DetGemmOp
+
+    torch.manual_seed(31)
+    M, K, N = 128, 2048, 2048
+    a = _rand(M, K).requires_grad_(True)
+    weight = _rand(N, K).requires_grad_(True)
+    grad_out = _rand(M, N)
+
+    DetGemmOp().linear(a, weight).backward(grad_out)
+
+    expected_da = _C.det_gemm_fwd_naive(grad_out, weight.detach())
+    expected_dw = _C.det_gemm_db_transposed(a.detach(), grad_out)
+    assert torch.equal(a.grad, expected_da)
+    assert torch.equal(weight.grad, expected_dw)
 
 
 @pytest.mark.parametrize("name,gemm", _BACKENDS)

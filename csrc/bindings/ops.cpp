@@ -255,6 +255,8 @@ void deterministic_collective_rocm_ipc_all_gather_input(
 // Batch-Invariant Deterministic GEMM Declarations
 bool det_gemm_sm90_compiled();
 torch::Tensor det_gemm_fwd(torch::Tensor a, torch::Tensor b);
+torch::Tensor det_gemm_fwd_naive(torch::Tensor a, torch::Tensor b);
+torch::Tensor det_gemm_fwd_fp32(torch::Tensor a, torch::Tensor b);
 torch::Tensor det_gemm_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt);
 torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_db(torch::Tensor a, torch::Tensor dc);
@@ -1014,6 +1016,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("det_gemm_sm90_compiled", &det_gemm_sm90_compiled,
           "Whether the extension contains the SM90 deterministic GEMM implementation");
     m.def("det_gemm_fwd", &det_gemm_fwd, "Batch-invariant deterministic GEMM forward (C=A@B)");
+    m.def(
+        "det_gemm_fwd_naive",
+        &det_gemm_fwd_naive,
+        "Batch-invariant deterministic GEMM forward on the naive (non-TMA) path");
+    m.def(
+        "det_gemm_fwd_fp32",
+        &det_gemm_fwd_fp32,
+        "Batch-invariant deterministic GEMM forward with an FP32 output tensor");
     m.def(
         "det_gemm_fwd_rhs_transposed",
         &det_gemm_fwd_rhs_transposed,
