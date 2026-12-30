@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 import statistics
 import sys
@@ -25,6 +26,7 @@ from _rope_gate_common import import_released  # noqa: E402
 
 from rl_engine.backends.cuda.vidu_s3 import rope_tables as tables  # noqa: E402
 from rl_engine.backends.cuda.vidu_s3.qk_norm_rope import qk_norm_rope  # noqa: E402
+from rl_engine.models.vidu_s3.config import preset  # noqa: E402
 from rl_engine.reference.vidu_s3 import ops as golden_ops  # noqa: E402
 from rl_engine.reference.vidu_s3 import rope as golden  # noqa: E402
 
@@ -76,17 +78,20 @@ def main() -> int:
                 )
             rows.append(entry)
             print(entry, flush=True)
-        phases = tables.video_rotary((grid,), 0, 128, dev, mode="exp")
-        tokens = phases.cos.shape[0]
+        tokens = math.prod(grid)
         x = torch.randn(tokens, 32, 128, generator=gen).to(BF).to(dev)
         w = (1 + 0.1 * torch.randn(128, generator=gen)).to(BF).to(dev)
         embed = torch.randn(8, 128, generator=gen).to(BF).to(dev)
         g = torch.randn(tokens, 32, 128, generator=gen).to(BF).to(dev)
-        for variant, wf32 in (("mini", True), ("pro", False)):
+        for variant in ("mini", "pro"):
+            numerics = preset(f"avatar-{variant}").numerics
+            wf32 = numerics.rmsnorm_weight_in_fp32
+            phases = tables.video_rotary((grid,), 0, 128, dev, mode=numerics.rope_mode)
             entry = {
                 "op": "qk_norm_rope_identity",
                 "shape": name,
                 "variant": variant,
+                "mode": numerics.rope_mode,
                 "tokens": tokens,
             }
 
@@ -101,7 +106,7 @@ def main() -> int:
             entry["golden_fwd_us"] = timed(golden_fwd, args.iters)
             if rel is not None:
                 norm = rel.dense.RMSNorm(128, dtype=BF) if wf32 else rel.moe.RMSNorm(128)
-                norm = norm.to(dev)
+                norm = norm.to(dev).requires_grad_(False)  # forward only, like the other arms
                 with torch.no_grad():
                     norm.weight.copy_(w)
                 entry["released_fwd_us"] = timed(
@@ -109,10 +114,15 @@ def main() -> int:
                 )
             xg, wg, eg = (t.detach().clone().requires_grad_(True) for t in (x, w, embed))
 
+            def clear_grads():
+                xg.grad = wg.grad = eg.grad = None  # time a backward, not an accumulation
+
             def strict_train():
+                clear_grads()
                 qk_norm_rope(xg, wg, phases, weight_in_fp32=wf32, r_embed=eg).backward(g)
 
             def golden_train():
+                clear_grads()
                 golden_fwd(xg, wg, eg).backward(g)
 
             entry["strict_fwd_bwd_us"] = timed(strict_train, max(10, args.iters // 2))
@@ -128,6 +138,7 @@ def main() -> int:
         "rows": rows,
     }
     if args.out:
+        pathlib.Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         pathlib.Path(args.out).write_text(json.dumps(meta, indent=1), encoding="utf-8")
     return 0
 

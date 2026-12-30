@@ -60,6 +60,14 @@ def exact_mlp(kind, x, w1, w2, l1=None, l2=None):
     return o
 
 
+def eager_act(kind, h):
+    """The released activation: GELU in bf16, or the SwiGLU product formed in fp32."""
+    if kind == "gelu":
+        return F.gelu(h)
+    gate, up = h.chunk(2, -1)
+    return (F.silu(gate.float()) * up.float()).to(BF)
+
+
 def main() -> int:
     a = parse_args(__doc__)
     gate = Gate("vidu_s3.row17_dense_mlp")
@@ -165,11 +173,7 @@ def main() -> int:
             )
             eg = [t.detach().clone().requires_grad_(True) for t in (x[sub], l1.a, l1.b, l2.a, l2.b)]
             hh = F.linear(eg[0], w1) + 0.5 * F.linear(F.linear(eg[0], eg[1]), eg[2])
-            if kind == "gelu":
-                act = F.gelu(hh)
-            else:
-                g2, u2 = hh.chunk(2, -1)
-                act = (F.silu(g2.float()) * u2.float()).to(BF)
+            act = eager_act(kind, hh)
             (F.linear(act, w2) + 0.5 * F.linear(F.linear(act, eg[3]), eg[4])).backward(cot[sub])
             for gname, o, e_, b_ in zip(("dx", "dA1", "dB1", "dA2", "dB2"), ours[1:], ex, eg):
                 gate.accuracy(
@@ -180,7 +184,7 @@ def main() -> int:
         def eager_fb(xs=x, cs=cot):
             leaves = [t.detach().clone().requires_grad_(True) for t in (xs, l1.a, l1.b, l2.a, l2.b)]
             hh = F.linear(leaves[0], w1) + 0.5 * F.linear(F.linear(leaves[0], leaves[1]), leaves[2])
-            act = F.gelu(hh) if kind == "gelu" else F.silu(hh.chunk(2, -1)[0]) * hh.chunk(2, -1)[1]
+            act = eager_act(kind, hh)
             (F.linear(act, w2) + 0.5 * F.linear(F.linear(act, leaves[3]), leaves[4])).backward(cs)
 
         gate.time(f"{name}.fwd+bwd.lora.eager_cublas.T{T}", eager_fb, iters=3, warmup=1)

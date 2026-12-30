@@ -181,6 +181,19 @@ def test_rejects_lora_tensors_off_the_input_device(name):
         dm.dense_mlp(_w(4, K, seed=1), w1, w2, kind="gelu", **loras)
 
 
+@cuda
+def test_rejects_malformed_lora_and_operands_off_the_gpu():
+    dm = _dm()
+    x, w = _w(4, K, seed=1), dict(zip(("w1", "w2"), _weights("gelu")))
+    good = _lora(FF, K, seed=2)
+    for a, b in ((good.a.sum(), good.b), (good.a[0], good.b), (good.a, good.b.to(torch.int8))):
+        with pytest.raises(ValueError, match="floating-point matrices"):
+            dm.dense_mlp(x, w["w1"], w["w2"], kind="gelu", lora1=dm.LoRA(a, b, 1.0))
+    for a, b in ((x, w["w1"].t().cpu()), (x.cpu(), w["w1"].t().cpu())):
+        with pytest.raises(ValueError, match="share one GPU"):
+            dm.mm(a, b, "tc")
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
 @pytest.mark.parametrize("name", ["fc1", "fc2"])
 def test_rejects_weights_on_another_gpu(name):
