@@ -308,7 +308,7 @@ def test_embed_and_head_run_on_a_gpu_that_is_not_the_current_one():
     hw, hb = _rand(48, 256, seed=7), _rand(48, seed=8)
 
     def run(dev):
-        leaves = [t.to(dev).requires_grad_(True) for t in (x, w, b, n, h, table, hw, hb)]
+        leaves = [t.detach().to(dev).requires_grad_(True) for t in (x, w, b, n, h, table, hw, hb)]
         out = eh.embed(*leaves[:4], order="pro")
         head = eh.velocity_head(leaves[4], leaves[5], 1, leaves[6], leaves[7])
         (out.float().sum() + head.float().sum()).backward()
