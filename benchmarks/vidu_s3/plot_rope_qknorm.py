@@ -46,7 +46,8 @@ def _hbars(ax, labels, series, fmt, log=True):
     for i, (name, values) in enumerate(series.items()):
         ys = [j + (i - (n - 1) / 2) * height for j in range(len(labels))]
         vals = [v if v is not None else 0 for v in values]
-        ax.barh(ys, vals, height=height * 0.9, color=COLORS[name], label=name, edgecolor="white")
+        color = COLORS[name.split(",")[0]]  # a series name may carry a note after a comma
+        ax.barh(ys, vals, height=height * 0.9, color=color, label=name, edgecolor="white")
         for y, v in zip(ys, values):
             if v:
                 ax.text(
@@ -93,8 +94,10 @@ def accuracy(res: pathlib.Path, out: pathlib.Path) -> None:
     _style(b, "Forward error vs fp64 (shape " + "x".join(map(str, prior["shape"])) + ")")
     notes = []
     for r in chain:
+        if r["bitwise_vs_golden"] is None:  # the golden itself
+            continue
         notes.append(
-            f"{names[r['impl']]} [{r['variant']}]: bitwise vs released={r['bitwise_vs_released']}"
+            f"{names[r['impl']]} [{r['variant']}]: bitwise vs golden={r['bitwise_vs_golden']}"
             f" ({r['mismatched']} diff), token-prefix BI={r['bi_token_prefix']},"
             f" head-subset BI={r['bi_head_subset']}"
         )
@@ -138,8 +141,8 @@ def performance(res: pathlib.Path, out: pathlib.Path) -> None:
     }
     shape_name = "chunk_3x60x104"
     for key, name in (
-        ("vllm", "vLLM fused_qk_norm_rope"),
-        ("flashinfer", "FlashInfer rmsnorm+rope"),
+        ("vllm", "vLLM fused_qk_norm_rope, with channel permutation"),
+        ("flashinfer", "FlashInfer rmsnorm+rope, with channel permutation"),
     ):
         vals = []
         for r in fused:

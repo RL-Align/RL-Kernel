@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 import statistics
 import sys
@@ -25,6 +26,7 @@ from _rope_gate_common import import_released  # noqa: E402
 
 from rl_engine.backends.cuda.vidu_s3 import rope_tables as tables  # noqa: E402
 from rl_engine.backends.cuda.vidu_s3.qk_norm_rope import qk_norm_rope  # noqa: E402
+from rl_engine.models.vidu_s3.config import preset  # noqa: E402
 from rl_engine.reference.vidu_s3 import ops as golden_ops  # noqa: E402
 from rl_engine.reference.vidu_s3 import rope as golden  # noqa: E402
 
@@ -76,17 +78,20 @@ def main() -> int:
                 )
             rows.append(entry)
             print(entry, flush=True)
-        phases = tables.video_rotary((grid,), 0, 128, dev, mode="exp")
-        tokens = phases.cos.shape[0]
+        tokens = math.prod(grid)
         x = torch.randn(tokens, 32, 128, generator=gen).to(BF).to(dev)
         w = (1 + 0.1 * torch.randn(128, generator=gen)).to(BF).to(dev)
         embed = torch.randn(8, 128, generator=gen).to(BF).to(dev)
         g = torch.randn(tokens, 32, 128, generator=gen).to(BF).to(dev)
-        for variant, wf32 in (("mini", True), ("pro", False)):
+        for variant in ("mini", "pro"):
+            numerics = preset(f"avatar-{variant}").numerics
+            wf32 = numerics.rmsnorm_weight_in_fp32
+            phases = tables.video_rotary((grid,), 0, 128, dev, mode=numerics.rope_mode)
             entry = {
                 "op": "qk_norm_rope_identity",
                 "shape": name,
                 "variant": variant,
+                "mode": numerics.rope_mode,
                 "tokens": tokens,
             }
 
