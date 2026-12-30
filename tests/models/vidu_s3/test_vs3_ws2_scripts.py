@@ -145,6 +145,17 @@ def test_ep_charts_and_a_skipped_autograd_cell(tmp_path, monkeypatch):
         assert names == tp | {"ws2_ep_latency.png"} | (set() if skip else {"ws2_grad_error.png"})
 
 
+def test_autograd_chart_is_dropped_when_any_rank_skipped(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    done, skipped = _ep_cells()[-1], _ep_cells(True)[-1]
+    for i, order in enumerate(([done, skipped], [skipped, done])):
+        root = tmp_path / str(i)
+        root.mkdir()
+        cells = _tp_cells() + _ep_cells()[:-1] + order
+        names = _run_plot(_load("plot_vidu_s3_ws2"), root, monkeypatch, cells, "--grad", "SRC")
+        assert "ws2_grad_error.png" not in names and "ws2_ep_latency.png" in names
+
+
 def test_ep_chart_is_refused_when_a_gradient_differs(tmp_path, monkeypatch):
     pytest.importorskip("matplotlib")
     cells = _tp_cells() + _ep_cells()

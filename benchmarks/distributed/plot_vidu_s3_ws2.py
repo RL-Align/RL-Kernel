@@ -48,7 +48,8 @@ def load(path: Path) -> dict[str, Any]:
         key = (cell["cell"], cell.get("layer", -1))
         if "ms" in cell:
             slowest[key] = max(slowest[key], float(cell["ms"]))
-        first.setdefault(key, cell)
+        if key not in first or "skipped" in cell:  # one skipped rank marks the cell
+            first[key] = cell
         equal[key] = equal.get(key, True) and cell.get("equal") is True
     return {"doc": doc, "ms": dict(slowest), "cell": first, "equal": equal}
 
@@ -196,7 +197,7 @@ def grad_error(grad: dict[str, Any], out: Path) -> None:
     )
     ax.set_xticks(range(len(names)), [f"grad {n}" for n in names])
     ax.set_ylabel("Relative L2 error", fontsize=9, color=TEXT_2)
-    ax.set_ylim(0, 4.6e-3)
+    ax.set_ylim(0, 1.18 * max(bf16, *values))
     _style(ax)
     _title(
         fig,
