@@ -14,6 +14,12 @@ import torch
 _DIM = 128
 _BASE = 1_000_000.0
 _MAX_EXACT_FP32_POS = 1 << 24
+_ROPE_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _validate_direct_rope_dtype(tensor: torch.Tensor) -> None:
+    if tensor.dtype not in _ROPE_SUPPORTED_DTYPES:
+        raise TypeError(f"RoPEAscendOp supports fp16, bf16, and fp32, got {tensor.dtype}.")
 
 
 @cache
@@ -41,6 +47,7 @@ def _fake_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tenso
 class _DirectTHDRoPE(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rows_per_token: int):
+        _validate_direct_rope_dtype(x)
         from rl_engine import _C_npu
 
         ctx.save_for_backward(cos, sin)
@@ -91,6 +98,8 @@ def _is_ascend_rope_op(op, tensor: torch.Tensor) -> bool:
 def _apply_direct_rope_pair(
     query: torch.Tensor, key: torch.Tensor, positions: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    _validate_direct_rope_dtype(query)
+    _validate_direct_rope_dtype(key)
     from rl_engine.ops.rope.rope import build_rope_cos_sin
 
     cos, sin = build_rope_cos_sin(positions, _DIM, theta=_BASE, device=query.device)
@@ -190,6 +199,7 @@ def _rotate(op, x, positions, theta):
     if not x.numel():
         return x
     if _is_ascend_rope_op(op, x):
+        _validate_direct_rope_dtype(x)
         from rl_engine.ops.rope.rope import build_rope_cos_sin
 
         cos, sin = build_rope_cos_sin(positions, _DIM, theta=theta, device=x.device)

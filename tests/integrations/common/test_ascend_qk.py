@@ -437,3 +437,26 @@ def test_direct_rope_pair_rejects_negative_cpu_positions(monkeypatch):
     monkeypatch.setattr(qk, "_is_ascend_rope_op", lambda _op, _t: True)
     with pytest.raises(ValueError, match="non-negative"):
         torch.ops.rl_kernel.ascend_qk_rope_pair_inference(q, k, bad_pos)
+
+
+@pytest.mark.parametrize("bad_dtype", [torch.float64, torch.int32])
+def test_direct_rope_paths_reject_unsupported_dtypes_cpu(monkeypatch, bad_dtype):
+    from rl_engine.ops.rope.rope import build_rope_cos_sin
+
+    positions = torch.tensor([0, 1], dtype=torch.int64)
+    cos, sin = build_rope_cos_sin(positions, 128, theta=1_000_000.0)
+    bad_3d = torch.zeros(2, 2, 128, dtype=bad_dtype)
+    bad_2d = torch.zeros(2, 128, dtype=bad_dtype)
+    good_2d = torch.zeros(2, 128, dtype=torch.bfloat16)
+
+    msg = "RoPEAscendOp supports fp16, bf16, and fp32"
+    with pytest.raises(TypeError, match=msg):
+        qk._DirectTHDRoPE.apply(bad_3d, cos, sin, 2)
+    with pytest.raises(TypeError, match=msg):
+        qk._apply_direct_rope_pair(bad_2d, good_2d, positions)
+    with pytest.raises(TypeError, match=msg):
+        qk._apply_direct_rope_pair(good_2d, bad_2d, positions)
+
+    monkeypatch.setattr(qk, "_is_ascend_rope_op", lambda _op, _t: True)
+    with pytest.raises(TypeError, match=msg):
+        qk._rotate(object(), bad_3d, positions, 1_000_000.0)
