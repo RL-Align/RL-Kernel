@@ -58,21 +58,24 @@ def loss_fn(out) -> torch.Tensor:
     return S.probe_loss(out.velocities())
 
 
+def window_velocity(loop: UpdateLoop) -> torch.Tensor:
+    ro = loop.rollout()
+    out = loop.trainer.forward(
+        ro.trace, loop.window, grad=False, trace_version=loop.engine.trace_version
+    )
+    return torch.cat([r.velocity.detach().float().flatten() for r in out.records])
+
+
 def run(loop: UpdateLoop, steps: int):
-    reps, post, vel = [], [], []
+    """Reports, post-sync parity and the window velocity before step 0 and after every step."""
+    reps, post, vel = [], [], [window_velocity(loop)]
     ptrs = loop.rollout_adapter.pointers()
     stable = True
     for _ in range(steps):
         reps.append(loop.step(loss_fn))
         stable &= loop.rollout_adapter.pointers() == ptrs and reps[-1].sync.pointers_unchanged
         post.append(loop.verify_parity())
-        ro = loop.rollout()
-        out = loop.trainer.forward(
-            ro.trace, loop.window, grad=False, trace_version=loop.engine.trace_version
-        )
-        vel.append(
-            torch.stack([r.velocity.detach().float().flatten() for r in out.records]).flatten()
-        )
+        vel.append(window_velocity(loop))
     return reps, post, vel, stable
 
 
@@ -89,9 +92,9 @@ def main() -> int:
             reps, post, vel, stable = run(loop, steps)
             final = loop.rollout_adapter.digest()
             effective = sum(
-                r.effective and not torch.equal(v, w)
-                for r, v, w in zip(reps[1:], vel[1:], vel[:-1])
-            ) + int(reps[0].effective)
+                r.effective and not torch.equal(before, after)
+                for r, before, after in zip(reps, vel[:-1], vel[1:], strict=True)
+            )
             losses = [r.loss for r in reps]
             g.flag(f"{tag}.parity_before_every_update", all(r.parity_before for r in reps))
             g.flag(f"{tag}.parity_after_every_sync", all(post))
