@@ -118,12 +118,19 @@ def test_cli_without_bf16_pin(tmp_path, monkeypatch, capsys):
     tiny = write_tiny_snapshot(tmp_path, config=TINY_VACE)
     monkeypatch.setattr(identity, "MANIFEST_PATH", tiny["manifest"])
     arguments = ["--root", str(tiny["root"]), "--profile", "tiny"]
-    assert cli.main(arguments) == 0
-    assert capsys.readouterr().out.endswith(" ok\n")
+    strict = [*arguments, "--require-bf16-digest"]
+    for passing in (arguments, strict):
+        assert cli.main(passing) == 0
+        assert capsys.readouterr().out.endswith(" ok\n")
     del tiny["document"]["checkpoints"]["tiny"]["bf16_sha256"]
     tiny["manifest"].write_text(json.dumps(tiny["document"]))
     assert cli.main(arguments) == 0
     assert capsys.readouterr().out.endswith(" not pinned\n")
+    assert cli.main(strict) == 1
+    output = capsys.readouterr()
+    assert not output.out and output.err.endswith(" is not pinned\n")
+    with pytest.raises(SystemExit):
+        cli.main(["--remote-metadata", "--require-bf16-digest"])
 
 
 @pytest.mark.parametrize(

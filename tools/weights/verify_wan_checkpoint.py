@@ -113,7 +113,15 @@ def main(argv=None):
     mode.add_argument("--root", type=Path, help="local snapshot root directory")
     mode.add_argument("--remote-metadata", action="store_true", help="verify pinned Hub metadata")
     parser.add_argument("--profile", default="all", help="checkpoint profile id or 'all'")
+    parser.add_argument(
+        "--require-bf16-digest",
+        action="store_true",
+        help="with --root: fail if the profile pins no BF16 digest. The digest of "
+        "wan2.1-vace-14b comes with RFC #1353 row 14",
+    )
     args = parser.parse_args(argv)
+    if args.require_bf16_digest and args.root is None:
+        parser.error("--require-bf16-digest requires --root")
     profile_ids = list(PROFILES) if args.profile == "all" else [args.profile]
     try:
         if args.root is not None:
@@ -128,6 +136,10 @@ def main(argv=None):
             digest = weights_digest_from_shards(shards)
             pinned = profile.get("bf16_sha256")
             _require(pinned in (None, digest), f"{profile_ids[0]}: bf16_sha256 {digest} mismatch")
+            _require(
+                pinned or not args.require_bf16_digest,
+                f"{profile_ids[0]}: snapshot ok, but bf16_sha256 {digest} is not pinned",
+            )
             state = "ok" if pinned else "not pinned"
             print(f"{profile_ids[0]}: snapshot ok; bf16_sha256 {digest} {state}")
             return 0
