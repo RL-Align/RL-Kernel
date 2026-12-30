@@ -197,6 +197,79 @@ def test_cuda_graph_replay_is_bitwise():
     _assert_same(static_out, torch.mm(static_a, weight.t()))
 
 
+@pytest.fixture
+def plan_limit():
+    previous = _C.det_gemm_cublaslt_cache_set_limit(2)
+    yield 2
+    _C.det_gemm_cublaslt_cache_set_limit(previous)
+
+
+def test_the_least_recently_used_plan_is_dropped(plan_limit):
+    weight = _randn(1536, 2048, seed=40)
+    inputs = {m: _randn(m, 2048, seed=m) for m in (3, 5, 7)}
+
+    def call(m: int) -> tuple[int, int]:
+        """Heuristic queries and cache hits that one call of this row count adds."""
+
+        before = _C.det_gemm_cublaslt_cache_stats()
+        _assert_same(
+            _C.det_gemm_cublaslt_cached(inputs[m], weight), torch.mm(inputs[m], weight.t())
+        )
+        after = _C.det_gemm_cublaslt_cache_stats()
+        assert after[0] <= plan_limit
+        return after[1] - before[1], after[2] - before[2]
+
+    assert call(3) == (1, 0)
+    assert call(5) == (1, 0)
+    assert call(3) == (0, 1)  # 5 is now the least recently used
+    assert call(7) == (1, 0)  # drops 5
+    assert call(3) == (0, 1)
+    assert call(5) == (1, 0)  # built again with the same bits, drops 7
+    assert call(3) == (0, 1)
+
+
+def test_changing_token_counts_stay_within_the_limit(plan_limit):
+    x, weight = _randn(64, 768, seed=41), _randn(1024, 768, seed=42)
+    grad_out = _randn(64, 1024, seed=43)
+    for m in range(1, 65):  # forward, input gradient and weight gradient: three plans per count
+        a, dy = x[:m], grad_out[:m]
+        _assert_same(_C.det_gemm_cublaslt_cached(a, weight), torch.mm(a, weight.t()))
+        _assert_same(_C.det_gemm_cublaslt_cached_mm(dy, weight), torch.mm(dy, weight))
+        _assert_same(_C.det_gemm_cublaslt_cached_mm(dy.t(), a), torch.mm(dy.t(), a))
+    assert _C.det_gemm_cublaslt_cache_stats()[0] == plan_limit
+
+
+def test_lowering_the_limit_drops_plans_and_an_invalid_limit_is_refused(plan_limit):
+    weight = _randn(512, 256, seed=44)
+    for m in (3, 5):
+        _C.det_gemm_cublaslt_cached(_randn(m, 256, seed=m), weight)
+    assert _C.det_gemm_cublaslt_cache_stats()[0] == 2
+    assert _C.det_gemm_cublaslt_cache_set_limit(1) == 2
+    assert _C.det_gemm_cublaslt_cache_stats()[0] == 1
+    with pytest.raises(RuntimeError, match="must be at least 1"):
+        _C.det_gemm_cublaslt_cache_set_limit(0)
+    assert _C.det_gemm_cublaslt_cache_set_limit(plan_limit) == 1
+
+
+def test_a_captured_graph_outlives_its_dropped_plan(plan_limit):
+    a, weight = _randn(64, 2048, seed=45), _randn(1536, 2048, seed=46)
+    static_a = a.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = _C.det_gemm_cublaslt_cached(static_a, weight)
+    for m in (3, 5, 7):  # more plans than the limit: the captured one is gone
+        _C.det_gemm_cublaslt_cached(a[:m], weight)
+    queries = _C.det_gemm_cublaslt_cache_stats()[1]
+    for seed in (47, 48):
+        static_a.copy_(_randn(64, 2048, seed=seed))
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_same(static_out, torch.mm(static_a, weight.t()))
+    assert _C.det_gemm_cublaslt_cache_stats()[1] == queries  # replay does not need the plan
+    _C.det_gemm_cublaslt_cached(static_a, weight)
+    assert _C.det_gemm_cublaslt_cache_stats()[1] == queries + 1
+
+
 def test_concurrent_threads_on_own_streams_and_handle_reuse():
     # Each thread runs on its own stream (its own workspace); handles go back to the pool
     # when a thread exits, so a second round of threads creates no new handles.
