@@ -25,6 +25,8 @@ from rl_engine.reference.definitions import (
     masked_mean,
     masked_sum,
     selected_logprobs_reference,
+    sp_masked_mean,
+    sp_masked_sum,
     summarize_kernel_drift,
 )
 from rl_engine.validation.common.attention_comparison import (
@@ -94,6 +96,8 @@ __all__ = [
     "make_synthetic_rl_kernel_batch",
     "masked_mean",
     "masked_sum",
+    "sp_masked_mean",
+    "sp_masked_sum",
     "run_chunked_query_attention",
     "run_decode_full_prefill_reference",
     "run_decode_kv_replay",
