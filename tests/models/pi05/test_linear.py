@@ -104,3 +104,24 @@ def test_packed_qkv(k, split, bias):
     biases = b.split(split) if bias else (None,) * 3
     parts = [project(x, a, c) for a, c in zip(w.split(split), biases, strict=True)]
     assert bits_equal(project(x, w, b), torch.cat(parts, -1))
+
+
+def test_project_pins_the_tile(monkeypatch):
+    from rl_engine.backends.cuda.gemm.token_linear import _bf16_launcher
+    from rl_engine.backends.shared.triton.gemm import token_linear as kernel
+
+    configurations = []
+    config = kernel._gemm_config
+
+    def record(*args, **kwargs):
+        result = config(*args, **kwargs)
+        configurations.append((result[1][-4:-1], result[2]))
+        return result
+
+    monkeypatch.setattr(kernel, "_gemm_config", record)
+    w = torch.ones(2048, 1024, device="cuda", dtype=torch.bfloat16)
+    _bf16_launcher.cache_clear()
+    for rows in (10, 968):
+        project(w.new_ones(rows, 1024), w)
+    assert len(configurations) == 2
+    assert configurations[0] == configurations[1]
