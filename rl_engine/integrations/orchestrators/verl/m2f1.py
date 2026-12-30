@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Runtime attestation and retained evidence for the two-node Plugin regression."""
+"""Runtime attestation and retained evidence for the Plugin regression."""
 
 import json
 import os
 from pathlib import Path
+
+from .runtime_versions import profile_architecture, runtime_identity
 
 
 def enabled():
@@ -37,8 +39,9 @@ def recording():
 
 def nodes():
     ips = os.environ.get("RLK_PLUGIN_NODE_IPS", "").split(",")
-    if len(ips) != 2 or not all(ips) or len(set(ips)) != 2:
-        raise ValueError("M2F-1 requires two ordered, distinct Ray node IPs")
+    count = recipe_profile()["hardware"]["nodes"]
+    if len(ips) != count or not all(ips) or len(set(ips)) != count:
+        raise ValueError(f"the Recipe requires {count} ordered, distinct Ray node IPs")
     return ips
 
 
@@ -72,23 +75,26 @@ def validate_actor_placement(records, node_ips, profile=None):
     dp % EP and the expert DP rank is dp // EP. Dense DP and EP groups lie inside one stage; an expert DP
     group holds the ranks of one stage with the same EP rank.
     """  # noqa: E501
-    actor = (profile or recipe_profile())["actor"]
+    profile = profile or recipe_profile()
+    actor = profile["actor"]
+    architecture = profile_architecture(profile)
     stages, dense_dp, ep_size = actor["pp"], actor["dense_dp"], actor["ep"]
     world = stages * dense_dp
     if len(records) != world or {r["rank"] for r in records} != set(range(world)):
         raise ValueError(f"the Recipe needs exactly {world} distinct Actor ranks")
     devices = set()
     for r in records:
-        if r["device"]["architecture"].split(":", 1)[0] != "gfx942":
-            raise ValueError("this Plugin candidate targets the gfx942 operator path")
+        if r["device"]["architecture"].split(":", 1)[0] != architecture:
+            raise ValueError(f"this Recipe profile targets the {architecture} operator path")
         if not _same_runtime(r["runtime"], records[0]["runtime"]):
             raise ValueError("Actor ranks have different runtime/source identities")
         pp, dp = divmod(r["rank"], dense_dp)
         ep, expert_dp = dp % ep_size, dp // ep_size
+        node, gpu = actor["stage_rank_map"][pp][dp]
         if (
             (r["pp"], r["dp"], r["ep"], r["expert_dp"]) != (pp, dp, ep, expert_dp)
-            or r["node_ip"] != node_ips[pp]
-            or r["physical_gpu"] != dp
+            or r["node_ip"] != node_ips[node]
+            or r["physical_gpu"] != gpu
         ):
             raise ValueError("actual Actor rank/node/GPU/EP order differs from the Recipe")
         stage = pp * dense_dp
@@ -114,8 +120,6 @@ def attest_actor():
 
     from rl_engine.integrations.common.device_identity import hip_device_identity
 
-    from .runtime_versions import runtime_identity
-
     gpu_ids = ray.get_runtime_context().get_accelerator_ids().get("GPU", [])
     if len(gpu_ids) != 1:
         raise ValueError("M2F-1 Actor must have one explicit Ray GPU assignment")
@@ -129,7 +133,7 @@ def attest_actor():
         node_ip=ray.util.get_node_ip_address(),
         device=hip_device_identity(),
         groups={},
-        runtime=runtime_identity(),
+        runtime=runtime_identity(recipe_profile()),
         pid=os.getpid(),
     )
     for name, group in (
@@ -153,7 +157,7 @@ def attest_actor():
     visibility = [None] * dist.get_world_size()
     dist.all_gather_object(visibility, visible)
     if not all(visibility):
-        raise ValueError("Plugin output must be a coherent shared filesystem on both nodes")
+        raise ValueError("Plugin output must be a coherent shared filesystem on every node")
     return record
 
 
@@ -164,8 +168,6 @@ def rollout_identity(worker):
     from vllm.distributed import get_pp_group, get_tp_group
 
     from rl_engine.integrations.common.device_identity import hip_device_identity
-
-    from .runtime_versions import runtime_identity
 
     rollout = recipe_profile()["rollout"]
     replica = int(os.environ["VERL_REPLICA_RANK"])
@@ -208,7 +210,7 @@ def rollout_identity(worker):
         hostname=socket.gethostname(),
         pid=os.getpid(),
         device=hip_device_identity(),
-        runtime=runtime_identity(),
+        runtime=runtime_identity(recipe_profile()),
     )
     actors = json.loads(
         (Path(os.environ["RLK_PLUGIN_OUTPUT"]) / "actor-placement.json").read_text()
