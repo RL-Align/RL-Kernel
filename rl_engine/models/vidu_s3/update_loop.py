@@ -139,6 +139,11 @@ class UpdateLoop:
         loss = loss_fn(out)
         self.trainer.backward(loss)
         params = self.adapter.parameters()
+        bad = sum(p.grad is not None and not bool(torch.isfinite(p.grad).all()) for p in params)
+        if bad:  # a finite loss can still have a NaN or infinite gradient, e.g. sqrt at 0
+            for p in params:
+                p.grad = None
+            raise UpdateError(f"{bad} adapter gradient(s) are not finite; nothing was updated")
         before = [p.detach().clone() for p in params]
         digest_before = self.rollout_adapter.digest()
         for p, m in zip(params, self._masters):

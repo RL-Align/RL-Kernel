@@ -81,3 +81,21 @@ def test_pro_loop_runs_and_stays_in_parity():
     loop = make(variant="avatar-pro")
     for _ in range(2):
         assert loop.step(loss_fn).effective and loop.verify_parity()
+
+
+def test_a_nonfinite_gradient_is_refused_before_anything_changes():
+    loop, clean = make(), make()
+    before = [p.detach().clone() for p in loop.adapter.parameters()]
+    digest = loop.rollout_adapter.digest()
+
+    def sqrt_at_zero(out):  # the loss is 0, its gradient is NaN
+        return (out.velocities()[0].float() * 0).sum().sqrt()
+
+    with pytest.raises(UpdateError, match="not finite"):
+        loop.step(sqrt_at_zero)
+    assert loop.adapter.version == 0 and loop.rollout_adapter.digest() == digest
+    assert all(torch.equal(p, b) for p, b in zip(loop.adapter.parameters(), before))
+    assert all(p.grad is None for p in loop.adapter.parameters())
+    # the refused step leaves no trace in the optimizer either
+    assert loop.step(loss_fn).loss == clean.step(loss_fn).loss
+    assert loop.rollout_adapter.digest() == clean.rollout_adapter.digest()
