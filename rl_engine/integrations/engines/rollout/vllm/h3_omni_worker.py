@@ -82,6 +82,8 @@ class H3OmniWorkerExtension:
         transformer_dir: str,
         *,
         strict_boundaries: bool = True,
+        attention: str = "h3_full",
+        lora_gemm: str = "ieee",
         release_weights: bool = False,
         record_dir: str | None = None,
         record_calls: tuple[int, ...] = (0,),
@@ -89,16 +91,19 @@ class H3OmniWorkerExtension:
     ) -> list[dict[str, Any]]:
         """Bind the H3 rollout DiT on every TP rank, or on none.
 
+        ``attention`` (``h3_full`` or ``fa4``) and ``lora_gemm`` (``"ieee"`` or ``"fast"``) are
+        the actor grid's, so that each DiT call equals the training forward.
+
         ``record_digests`` keeps every DiT call's input and output digests for ``rlk_h3_report``
         (the G3 validation); rollout leaves it off, as each digest copies the tensors to the CPU.
 
         Three phases, each gathered over the TP group before the next starts (so no rank waits on
-        one that failed): (1) checks, a checkpoint preflight and rank 0's record directory: a
-        refusal changes nothing; (2) release of vLLM-Omni's DiT (``release_weights``) and the
-        load of this rank's shards: if a rank fails after a release, every rank's DiT is disabled
-        (``disable_engine_dit``) and the engine must be restarted; without a release nothing
-        changed and a retry is safe; (3) the binding, then request LoRAs are refused (the bound
-        model runs the actor's LoRA only).
+        one that failed): (1) checks (with ``attention="fa4"``, that FA4 resolves), a checkpoint
+        preflight and rank 0's record directory: a refusal changes nothing; (2) release of
+        vLLM-Omni's DiT (``release_weights``) and the load of this rank's shards: if a rank fails
+        after a release, every rank's DiT is disabled (``disable_engine_dit``) and the engine must
+        be restarted; without a release nothing changed and a retry is safe; (3) the binding, then
+        request LoRAs are refused (the bound model runs the actor's LoRA only).
         """
 
         from vllm.distributed.parallel_state import get_tp_group
@@ -118,8 +123,18 @@ class H3OmniWorkerExtension:
             if od_config is not None:
                 reasons += om.check_engine_config(od_config, tp=tp)
             reasons += om.check_process_world(tp)
+            if attention not in om.ROLLOUT_ATTENTIONS:
+                reasons.append(f"attention {attention!r} is not one of {om.ROLLOUT_ATTENTIONS}")
+            from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel_lora as pl
+
+            if lora_gemm not in pl.GEMMS:
+                reasons.append(f"lora_gemm {lora_gemm!r} is not one of {tuple(pl.GEMMS)}")
             if reasons:
                 raise RuntimeError("cannot bind the H3 rollout DiT: " + "; ".join(reasons))
+            if attention == "fa4":
+                from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+
+                fa4_attention.core()  # raises when FA4 is unavailable, before any release
             _preflight_checkpoint(transformer_dir)
             if record_dir is not None and tp_rank == 0:  # here, so a failure is gathered
                 Path(record_dir).mkdir(parents=True, exist_ok=True)
@@ -130,13 +145,15 @@ class H3OmniWorkerExtension:
 
         pipeline = self._rlk_pipeline()
         od_config = getattr(self, "od_config", None) or getattr(pipeline, "od_config", None)
-        loaded: dict[str, Any] = {"released": 0}
+        loaded: dict[str, Any] = {"released": 0, "pool_returned": 0}
 
         def load() -> None:
             # The engine's DiT never runs again once bound; free it before loading the actor's
-            # model (a rank may not hold both).
+            # model (a rank may not hold both). With sleep mode its memory sits in vLLM's weights
+            # pool, which empty_cache does not return: return_released_pool_memory does.
             if release_weights:
                 loaded["released"] = om.release_engine_weights(pipeline.transformer)
+                loaded["pool_returned"] = om.return_released_pool_memory()
             torch.cuda.empty_cache()
             model = sl.load_sharded_model(transformer_dir, tp, tp_rank, "cuda").eval()
             for p in model.parameters():
@@ -198,7 +215,9 @@ class H3OmniWorkerExtension:
         grids: dict[str, Any] = {}
 
         def make_grid() -> None:
-            grids["grid"] = om.tp_grid_from_group(tp_group.device_group, tp_rank, tp)
+            grids["grid"] = om.tp_grid_from_group(
+                tp_group.device_group, tp_rank, tp, attention=attention, lora_gemm=lora_gemm
+            )
 
         def bind() -> dict[str, Any]:
             binding = om.H3OmniModelBinding(
@@ -211,6 +230,7 @@ class H3OmniWorkerExtension:
             binding.record_errors = record_errors
             handle = om.install_h3_omni_model(pipeline.transformer, binding, od_config=od_config)
             handle.released = loaded["released"]
+            handle.pool_bytes_returned = loaded["pool_returned"]
             self._rlk_h3 = handle
             _refuse_request_lora(self)
             torch.cuda.empty_cache()

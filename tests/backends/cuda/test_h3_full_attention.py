@@ -216,6 +216,15 @@ def test_strict_build_flags(monkeypatch):
         with pytest.raises(ValueError):
             envs.h3_strict_cuda_flags()
         monkeypatch.delenv(name)
+    # a value shlex cannot split still reaches nvcc: refused with the same message
+    for name in ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS"):
+        for value in ("'", '"--use_fast_math', "\\"):
+            monkeypatch.setenv(name, value)
+            with pytest.raises(ValueError, match=f"Unset {name} for the audited"):
+                envs.h3_strict_cuda_flags()
+        monkeypatch.setenv(name, "  ")  # blank is unset
+        assert "--fmad=false" in envs.h3_strict_cuda_flags()
+        monkeypatch.delenv(name)
 
 
 @pytest.fixture

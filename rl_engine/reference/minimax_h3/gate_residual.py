@@ -85,8 +85,8 @@ class NativeH3GateResidualOp:
 
     op_class = "reduction"  # forward is elementwise; the gate VJP sums positions
 
-    def __call__(self, residual, y, gate, index):
-        return self.forward(residual, y, gate, index)
+    def __call__(self, residual, y, gate, index, *, check_range: bool = True):
+        return self.forward(residual, y, gate, index, check_range=check_range)
 
     def forward(self, residual, y, gate, index, *, check_range: bool = True):
         validate_h3_gate_residual(residual, y, gate, index, check_range=check_range)

@@ -62,6 +62,27 @@ def _row(x, w, a, b, dy, scale=2.0):
     return y.detach(), xs.grad, al.grad, bl.grad
 
 
+def test_narrow_fp32_tiles_by_rows():
+    pytest.importorskip("triton")
+    from rl_engine.backends.shared.triton.gemm import h3_projection as g
+
+    tiles = [
+        (g.narrow_fp32_config(m)["BLOCK_M"], g.narrow_fp32_config(m)["num_warps"])
+        for m in (1, 1024, 1025, 8192, 8193, 10**6)
+    ]
+    assert tiles == [(16, 2), (16, 2), (32, 4), (32, 4), (32, 2), (32, 2)]
+    for config in [c for _, c in g.NARROW_FP32] + [g.SHORT_FP32]:  # CONFIG_FP32's padded K steps
+        assert config["BLOCK_K"] == g.CONFIG_FP32["BLOCK_K"]
+
+
+def test_one_copy_transpose_is_the_two_copy_one():
+    for dtype in (torch.bfloat16, torch.float32):
+        t = torch.randn(64, 333).to(dtype)
+        got = pl._t_f32(t)
+        assert got.dtype == torch.float32 and got.is_contiguous()
+        assert torch.equal(got, t.float().t().contiguous())
+
+
 def _rel(got, ref):
     return ((got.double() - ref).norm() / ref.norm()).item()
 
@@ -89,6 +110,143 @@ class TestOneGPU:
         for name, o, s, r in zip(("y", "dx", "dA", "dB"), ours, strict, ref):
             e_ours, e_strict = _rel(o, r), _rel(s, r)
             assert e_ours <= 2 * e_strict, (name, e_ours, e_strict)
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize("r", [64, 20])
+    @pytest.mark.parametrize("regime", ["recipe", "wide", "underflow"])
+    def test_low_rank_out_is_the_stored_layouts_product(self, dtype, r, regime):
+        """``z B^T`` from the contiguous FP32 ``B^T`` is bitwise the product from the stored
+        ``(N, r)`` rows, also where a partial sum underflows to -0 and ``r`` leaves a masked
+        tail in the last 32-step (``r = 20``), and for a ``z`` that is a strided column split."""
+
+        pytest.importorskip("triton")
+        from rl_engine.backends.shared.triton.gemm import h3_projection as g
+
+        gen = torch.Generator().manual_seed(11)
+        z_all = torch.randn(137, 2 * r, generator=gen)
+        b = torch.randn(203, r, generator=gen) * 0.02
+        if regime == "wide":
+            z_all = z_all * torch.exp(6 * torch.randn(z_all.shape, generator=gen))
+            b = b * torch.exp(6 * torch.randn(b.shape, generator=gen))
+        elif regime == "underflow":
+            z_all, b = z_all * 1e-23, b * 1e-21
+        z = z_all.cuda().split(r, dim=1)[1]  # as the column forward hands it over
+        b = b.to(dtype).cuda()
+        got, want = pl._low_rank_out(z, b), g.gemm_f32(z, b, b_t=True)
+        assert got.dtype == torch.float32 and got.is_contiguous()
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize("rows", [137, 1500, 9000])
+    @pytest.mark.parametrize("regime", ["recipe", "wide", "underflow"])
+    def test_low_rank_in_is_the_stored_layouts_product(self, dtype, rows, regime):
+        """``x A^T`` from the contiguous FP32 ``A^T`` on the narrow tiles (each row tier) is
+        bitwise the default product from the stored ``(r, K)`` rows: for Q/K/V's three A
+        together, a K with a masked tail in the last 32-step, a strided ``x``, and where a
+        partial sum underflows to -0."""
+
+        pytest.importorskip("triton")
+        from rl_engine.backends.shared.triton.gemm import h3_projection as g
+
+        gen = torch.Generator().manual_seed(rows)
+        for k, r in ((5376, 192), (1000, 64), (672, 20)):
+            x = torch.randn(rows, k + 32, generator=gen)[:, 32:]
+            a = torch.randn(r, k, generator=gen) * 0.02
+            if regime == "wide":
+                x = x * torch.exp(6 * torch.randn(x.shape, generator=gen))
+                a = a * torch.exp(6 * torch.randn(a.shape, generator=gen))
+            elif regime == "underflow":
+                x, a = x * 1e-23, a * 1e-21
+            x, a = x.to(dtype).cuda(), a.to(dtype).cuda()
+            got, want = pl._low_rank_in(x, a, "ieee"), g.gemm_f32(x, a, b_t=True)
+            assert got.dtype == torch.float32 and got.shape == (rows, r)
+            assert torch.equal(got.view(torch.int32), want.view(torch.int32)), (k, r)
+
+    @pytest.mark.parametrize("tp", [1, 2, 4, 8])
+    @pytest.mark.parametrize("gemm", ["ieee", "fast"])
+    def test_units_low_rank_in_is_the_units_partial(self, tp, gemm):
+        """The row forward's ``z``: its K-units from one FP32 ``A^T`` copy equal
+        ``_units_partial`` over ``_bf16_product`` bit for bit."""
+
+        import functools
+
+        gen = torch.Generator().manual_seed(tp)
+        for rows, k in ((269, 14336 // tp), (4409, 5376 // tp)):
+            x = torch.randn(rows, k, generator=gen).bfloat16().cuda()
+            a = (torch.randn(64, k, generator=gen) * 0.02).bfloat16().cuda()
+            want = par._units_partial(
+                x, a, tp, kernel=functools.partial(pl._bf16_product, gemm=gemm)
+            )
+            got = pl._units_low_rank_in(x, a, tp, gemm)
+            assert torch.equal(got.view(torch.int32), want.view(torch.int32)), (rows, k)
+
+    @pytest.mark.parametrize("units", [1, 2, 4, 8])
+    def test_units_in_one_launch_are_each_units_product(self, units):
+        """``units_gemm_f32``: slice ``i`` is ``gemm_f32`` of unit ``i`` bit for bit, on every
+        narrow tier and the default tiles, for BF16 and FP32 operands, a strided ``a`` and a
+        unit width that is not a multiple of BLOCK_K."""
+
+        from rl_engine.backends.shared.triton.gemm import h3_projection as g
+
+        gen = torch.Generator().manual_seed(units)
+        configs = [None, g.SHORT_FP32] + [c for _, c in g.NARROW_FP32]
+        for rows, k, n in ((137, 5376, 64), (1500, 800 * units, 64), (269, 1792, 20)):
+            for a_dtype, b_dtype in (
+                (torch.bfloat16, torch.float32),
+                (torch.float32, torch.bfloat16),
+            ):
+                a = torch.randn(rows, k + 16, generator=gen).to(a_dtype).cuda()[:, 16:]
+                b = (torch.randn(k, n, generator=gen) * 0.02).to(b_dtype).cuda()
+                w = k // units
+                for config in configs:
+                    got = g.units_gemm_f32(a, b, units, config=config)
+                    assert got.shape == (units, rows, n) and got.dtype == torch.float32
+                    for i in range(units):
+                        want = g.gemm_f32(
+                            a[:, i * w : (i + 1) * w], b[i * w : (i + 1) * w], config=config
+                        )
+                        assert torch.equal(got[i].view(torch.int32), want.view(torch.int32)), (
+                            rows,
+                            k,
+                            n,
+                            i,
+                            config,
+                        )
+        with pytest.raises(ValueError, match="do not split"):
+            g.units_gemm_f32(
+                torch.zeros(4, 10, device="cuda"), torch.zeros(10, 4, device="cuda"), 3
+            )
+
+    @pytest.mark.parametrize("gemm", ["ieee", "fast"])
+    @pytest.mark.parametrize("rows", [137, 1500, 9000])
+    def test_backward_low_rank_products_are_the_default_ones(self, gemm, rows):
+        """``dz`` (row and column, every TP unit count) and ``dA`` on their tiles equal the
+        products they replace bit for bit, for BF16 and FP32 adapters."""
+
+        import functools
+
+        from rl_engine.backends.shared.triton.gemm import h3_projection as g
+
+        gen = torch.Generator().manual_seed(rows)
+        for dtype in (torch.bfloat16, torch.float32):
+            grad = torch.randn(rows, 1344, generator=gen).bfloat16().cuda()
+            b = (torch.randn(1344, 64, generator=gen) * 0.02).to(dtype).cuda()
+            want = pl._bf16_product(grad, b, gemm)
+            got = pl._low_rank_grad(grad, b, gemm)
+            assert torch.equal(got.view(torch.int32), want.view(torch.int32)), dtype
+            grads = [grad, torch.randn(rows, 672, generator=gen).bfloat16().cuda()]
+            bs = [b, (torch.randn(672, 64, generator=gen) * 0.02).to(dtype).cuda()]
+            for local in (1, 2, 4, 8):
+                product = functools.partial(pl._bf16_product, gemm=gemm)
+                want = par.unit_sum(par.column_dx_pieces(grads, bs, local, product))
+                got = pl._column_low_rank_grad(grads, bs, local, gemm)
+                assert torch.equal(got.view(torch.int32), want.view(torch.int32)), (dtype, local)
+        dz = torch.randn(rows, 192, generator=gen).cuda()
+        x = torch.randn(rows, 1000, generator=gen).bfloat16().cuda().float()
+        want = g.gemm_f32(dz, x, a_t=True)
+        got = pl._lora_da(dz, x)
+        assert got.shape == (192, 1000)
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32))
 
     def test_bf16_adapters_round_their_gradients_once(self):
         """With BF16 A / B (the recipe's) the gradients are the FP32 ones rounded to BF16."""
@@ -270,11 +428,13 @@ GRIDS = [
 
 
 @needs_gpu
+@pytest.mark.parametrize("lora_gemm", ["ieee", "fast"])
 @pytest.mark.parametrize("b_zero", [False, True], ids=["b_random", "b_zero"])
 @pytest.mark.parametrize(("tp", "cp", "sp"), GRIDS)
-def test_lora_block_equals_canonical_bitwise(tp, cp, sp, b_zero, h3_block_weights_cuda):
+def test_lora_block_equals_canonical_bitwise(tp, cp, sp, b_zero, lora_gemm, h3_block_weights_cuda):
     """Block 0 with LoRA on all six targets: output, dX, every base dW shard and every LoRA
-    gradient shard on the grid equal the canonical Grid(1, 1) run bitwise."""
+    gradient shard on the grid equal the canonical Grid(1, 1) run bitwise, for either LoRA
+    products' program (``lora_gemm``; the canonical run takes the same)."""
 
     pytest.importorskip("triton")
     from rl_engine.validation.distributed.h3_ws2 import run_world
@@ -282,9 +442,17 @@ def test_lora_block_equals_canonical_bitwise(tp, cp, sp, b_zero, h3_block_weight
 
     kw = dict(backward=True, lora_rank=64, lora_seed=4, lora_b_zero=b_zero)
     ranks = run_world(
-        tp * cp, h3_tp.block_target, {"dummy": torch.zeros(1)}, tp=tp, cp=cp, sp=sp, **kw
+        tp * cp,
+        h3_tp.block_target,
+        {"dummy": torch.zeros(1)},
+        tp=tp,
+        cp=cp,
+        sp=sp,
+        lora_gemm=lora_gemm,
+        **kw,
     )
-    ref = h3_tp.block_case(h3_block_weights_cuda, h3_tp.Grid(1, 1, 0, 0), **kw)
+    canonical_grid = h3_tp.Grid(1, 1, 0, 0, lora_gemm=lora_gemm)
+    ref = h3_tp.block_case(h3_block_weights_cuda, canonical_grid, **kw)
     pieces = {}
     for r in ranks:
         span = tuple(int(v) for v in r["rows"])
