@@ -108,6 +108,7 @@ class _StepTableFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, temb, weight, bias, fp32_silu, out_dtype):
         ctx.fp32_silu = fp32_silu
+        ctx.bias_like = (bias.device, bias.dtype)
         steps = temb.shape[0]
         w_cpu = weight.detach().to("cpu", torch.bfloat16)
         b_cpu = bias.detach().to("cpu", torch.bfloat16)
@@ -155,7 +156,7 @@ class _StepTableFn(torch.autograd.Function):
             d_b = d_pre[0].clone()
             for s in range(1, steps):
                 d_b = d_b + d_pre[s]
-            d_b = d_b.to(weight.dtype)
+            d_b = d_b.to(*ctx.bias_like)
         if need_temb:
             w32 = weight.detach()
             rows = [_fp32_gemm(d_pre[s : s + 1].contiguous(), w32) for s in range(steps)]
