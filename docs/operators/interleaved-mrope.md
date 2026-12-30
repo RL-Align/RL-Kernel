@@ -74,5 +74,5 @@ B samples, P prefix tokens, S tokens, H heads, F the sum of `sections`.
   image are valid exactly when the image is. The prefix layer must give both.
 - That `theta`, `sections` and `frequency_dtype` are those of the model, on both sides of a run.
 - That `x` was not rounded to BF16 before, and that heads and tokens are not swapped when H = S.
-- The CPU cosine of torch 2.13.0+cpu, whose first call in a process can be inaccurate on several
+- The CPU cosine of torch 2.13.0, whose first call in a process can be inaccurate on several
   threads. The tests make a one-element call first.

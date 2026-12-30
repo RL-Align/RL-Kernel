@@ -16,7 +16,7 @@ from rl_engine.ops.rope import interleaved_mrope as ops
 BF16 = torch.bfloat16
 _needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 _DEVICES = ["cpu", pytest.param("cuda", marks=_needs_cuda)]
-# torch 2.13.0+cpu can give inaccurate cosines when its first call runs on several threads.
+# torch 2.13.0 can give inaccurate CPU cosines when its first call runs on several threads.
 torch.zeros(1).cos()
 _TABLE = {"theta": 5_000_000.0, "sections": (24, 20, 20)}
 # Three images of 8 x 8 tokens between two boundary tokens each, 72 text and 16 query tokens.

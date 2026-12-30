@@ -24,7 +24,7 @@ _SOURCE_SHA256 = "685b10cbc48556343df4e159199c5884d02db9ad227640f0f4fbe75ddf0b2a
 _needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 _TABLE = {"theta": 5_000_000.0, "sections": (24, 20, 20)}
 _IMAGE, _VIDEO, _START, _TEXT = 151655, 151656, 151652, 100
-# torch 2.13.0+cpu can give inaccurate cosines when its first call runs on several threads.
+# torch 2.13.0 can give inaccurate CPU cosines when its first call runs on several threads.
 torch.zeros(1).cos()
 
 
