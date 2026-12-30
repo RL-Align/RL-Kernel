@@ -28,7 +28,7 @@ its `sitecustomize` sets `SGLANG_EXTERNAL_MODEL_PACKAGE` to this package wheneve
 | `RL_KERNEL_INKLING2_READBACK_DIR=<dir>` | one JSON line per forward (or graph replay) in `sglang-gpu<device>-<pid>.jsonl`: `t`, `side`, `arith`, `backends`, `kernels` (the strict model's kernel ids for the forward), `logprob`, `ptxas`, `logical_visits`, `complete`, `fallback_free`, `fallbacks`, `rows`, `graph_replay`; next to the trainer's `trainer-*.jsonl` |
 | `RL_KERNEL_INKLING2_SGLANG_DECODE_GRAPH=1` | keep SGLang's decode CUDA graphs (v2/v3 only); decode runs the strict model's graph-capturable `forward_cached(..., decode=True)` |
 | `RL_KERNEL_INKLING2_GEMM_BACKEND`, `..._ATTENTION_BACKEND`, `..._MOE_BACKEND` | diagnostic per-op overrides; such a run is never a gate run (listed as fallbacks) |
-| `RL_KERNEL_INKLING2_SGLANG_MODE=passthrough` | diagnostic: load the package, serve the native model |
+| `RL_KERNEL_INKLING2_SGLANG_MODE=passthrough` | load the package, serve the native model; with `--enable-return-routed-experts` it also returns the native routes |
 | `RL_KERNEL_INKLING2_SGLANG_VERIFY_WEIGHTS=<checkpoint dir>` | after the first load, compare every weight view with the checkpoint bits; refuse to serve on a mismatch |
 | `RL_KERNEL_INKLING2_SGLANG_ROUTES_DIR=<dir>` | one file per eager forward: per request `rid`, positions and the `[rows, 48, 8]` routes (selection order) |
 | `RL_KERNEL_INKLING2_SGLANG_CHECK_SLOTS=1` | debug: check every KV slot the strict model writes against SGLang's (host syncs; not with decode graphs) |
@@ -61,9 +61,14 @@ does; the probes' recompute does). Readback lines record the ptxas used.
 * `logprob.py`: logits for sampling come from the strict head; prefill
   `input_token_logprobs` and the sampled token's `next_token_logprobs` are replaced
   by the strict selected-token logprob (temperature 1; other temperatures are refused).
-* `recorder.py`: the 48-visit routes from the strict gate (SGLang's routed-experts
-  capturer indexes 24 physical layers) and a per-forward evidence check
-  (`logical_visits == 48`, `fallback_free`).
+* `recorder.py`: the 48-visit routes from the strict gate and a per-forward evidence
+  check (`logical_visits == 48`, `fallback_free`).
+* `route_capture.py`: `--enable-return-routed-experts`. SGLang sizes its routed-experts
+  capturer for the 24 physical layers and never fills it for this model, so natively every
+  returned ID is 0. The package sizes it for the 48 logical visits and fills it, from the
+  strict routes or, in passthrough mode, from the IDs the native router computes. A
+  response then carries `[tokens - 1, 48, 8]` IDs in execution and selection order.
+  Native expert parallelism above 1 is refused when SGLang splits the MoE rows.
 
 Text only, TP1, no speculative decoding, no mixed prefill/decode chunks.
 

@@ -101,6 +101,50 @@ them, with the recipe's SHA-256, in `run.json`.
   commit of the published image, `1e1d3fe8` (2026-12-04; previously `43ee2489`, six
   commits earlier, with no change to the Inkling 2 model files or
   `scripts/run_inkling2_mini.py`). Both arms run on this revision.
-- Miles routing replay (R3) does not run for this model: rollout reports
-  `routed_experts payload is all zeros` and retries. Arm A runs without it.
+- Without the RL-Kernel packages, Miles routing replay (R3) does not run for this model:
+  the rollout reports `routed_experts payload is all zeros` and retries. Arm A runs without it.
 - Native Miles exposes no 48-visit routes, so arm A carries no per-visit route hashes.
+
+## Routing replay (R3)
+
+Miles' own flag `--use-rollout-routing-replay` works in both arms once the bootstrap directory
+is on `PYTHONPATH`:
+
+| Arm | Variables |
+| --- | --- |
+| Strict | `RL_KERNEL_INKLING2_STRICT=1`, as above |
+| Native | `RL_KERNEL_INKLING2_TRAIN_MODE=passthrough` and `RL_KERNEL_INKLING2_SGLANG_MODE=passthrough`, no `STRICT` |
+
+The core layers 6-17 run three times per forward, so routes are kept per logical visit (48), not
+per physical layer (24). Miles' replay manager, queues and consumption guard are unchanged; it
+sees 48 routers.
+
+The strict arm does not need R3 for matching log-probs. There it is a check: the trainer compares
+the rollout's routes with its own selection, slot order included.
+
+A run fails when:
+
+| Case | Where |
+| --- | --- |
+| no routes, or all zeros | Miles, when the rollout is read |
+| not 48 visits, or a token or visit without eight distinct experts | `check_route_rows`, when a microbatch is loaded |
+| a strict router did not take its replayed routes | end of the trainer forward |
+| strict routes differ from the trainer's own | the old-log-prob pass (`RL_KERNEL_INKLING2_ROUTE_CHECK=record` only counts them) |
+
+The count per forward is in the trainer readback line as `routing_replay`
+(`visits`, `tokens`, `differing`).
+
+Measured on 8 x B200, 256 samples per step, `v3` in the strict arm:
+
+| Run | Steps | Selected tokens | Log-probs with different bits | Mean absolute difference | KL (k3) |
+| --- | --- | --- | --- | --- | --- |
+| Strict, R3 on | 2 | 1,479,342 | 0 | 0 | 0 |
+| Native, R3 on, first step | 1 | 726,012 | 726,011 | 0.0035 | 3.8e-5 |
+| Native, R3 off, same rollout | 1 | 726,012 | 726,012 | 0.0154 | 8.2e-4 |
+
+- Strict: the rollout's routes equal the trainer's own for all 1,567,374 token rows at all 48
+  visits, in the old-log-prob pass and in the train pass.
+- Strict, R3 on, off, and off on the code before R3, on the same two rollouts: equal log-probs and
+  equal gradient and parameter digests (21,440 per run).
+- One wrong expert ID at one visit of one token stops the strict run in the old-log-prob pass.
+- Native: R3 lowers the drift, it does not remove it. The other operators still differ.
