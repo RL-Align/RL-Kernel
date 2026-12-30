@@ -4,6 +4,8 @@
 #include <torch/extension.h>
 #include <cuda_bf16.h>
 
+#include "gdn_packing.h"
+
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
 #if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
@@ -475,6 +477,7 @@ std::vector<torch::Tensor> gdn_recurrence_token_serial(
               slots.scalar_type() == torch::kInt64 && slots.dim() == 1 &&
               slots.size(0) + 1 == cu_seqlens.size(0), "cu_seqlens int32 [N + 1], slots int64 [N]");
   TORCH_CHECK(q.size(0) == 0 || slots.size(0) > 0, "tokens need at least one sequence");
+  gdn_check_packing(cu_seqlens, slots, q.size(0), state.size(0));
   auto out = torch::empty(v.sizes(), v.options().dtype(out_fp32 ? torch::kFloat32 : v.scalar_type()));
   auto new_state = state.clone();
   gdn_recurrence_token_serial_cuda(q, k, v, g, beta, state, cu_seqlens, slots, out, new_state);
