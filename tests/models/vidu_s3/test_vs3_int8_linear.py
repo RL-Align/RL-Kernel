@@ -328,3 +328,12 @@ def test_kernel_refuses_what_it_does_not_support():
     with pytest.raises(RuntimeError, match="16-byte"):
         flat = torch.zeros(8 * 256 + 1, dtype=torch.int8, device="cuda")
         K.linear_prequantized(q, s, flat[1:].view(8, 256), ws, dtype=bf)
+
+
+@pytest.mark.parametrize("which", ["scales", "weight_scale"])
+def test_trainable_scales_are_refused(which):
+    w, ws = _layer(4, 128, 64)
+    q, scales = torch.zeros(2, 128, dtype=torch.int8), torch.ones(2, 2)
+    (scales if which == "scales" else ws).requires_grad_()
+    with pytest.raises(RuntimeError, match="forward-only"):
+        K.linear_prequantized(q, scales, w, ws, dtype=torch.bfloat16)

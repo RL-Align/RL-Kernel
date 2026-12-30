@@ -60,6 +60,7 @@ def linear_prequantized(
     ``tile_rows`` pins the kernel's tile (32 or 64 rows); 0 picks it from the row count.
     It cannot change a byte of the result, only the speed.
     """
+    _forward_only(scales, weight_scale)
     check_weight(weight, weight_scale)
     if dtype not in OUTPUT_DTYPES:
         raise ValueError(f"INT8 linear returns FP16, BF16 or FP32, got {dtype}")
