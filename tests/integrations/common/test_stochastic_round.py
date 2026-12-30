@@ -525,6 +525,34 @@ def test_copy_parameter_masters_explicit_offsets_and_overlap_rejection():
         )
 
 
+def test_param_offset_rejects_unsupported_range():
+    source = torch.full((16,), 0.02, dtype=torch.float32)
+    for param_offset in (-1, 2**31, 2**32):
+        with pytest.raises(ValueError, match="param_offset"):
+            stochastic_round(source, torch.bfloat16, seed=1, param_offset=param_offset)
+        dst = torch.empty_like(source, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="param_offset"):
+            copy_stochastic_(dst, source, seed=1, param_offset=param_offset)
+        with pytest.raises(ValueError, match="param_offset"):
+            copy_parameter_masters_(
+                [dst],
+                [source],
+                enabled=True,
+                base_seed=1,
+                step=0,
+                param_offsets=[param_offset],
+            )
+
+
+def test_supported_param_offsets_use_distinct_streams():
+    updated, _, _ = _sub_ulp_case()
+    checksums = {
+        _raw_sha256(stochastic_round(updated, torch.bfloat16, seed=7, param_offset=offset))
+        for offset in (0, 1, 1 << 30, (1 << 31) - 1)
+    }
+    assert len(checksums) == 4
+
+
 def test_adapter_checksum_frames_order_and_boundaries():
     first = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
     second = torch.tensor([3.0], dtype=torch.bfloat16)

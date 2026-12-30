@@ -9,7 +9,8 @@ data contract, without Ray: data-parallel ranks under torchrun, each with its ow
    identical, and change the log-probs; ``disable_adapter`` gives the base model's bytes.
 3. After training, (1) still holds (nonzero adapters).
 4. ``get_per_tensor_param`` exports the adapters' bytes; a checkpoint round trip restores
-   the log-probs byte for byte.
+   the log-probs byte for byte, and the next optimizer update reproduces its rounding
+   manifest step, parameter seeds and BF16 checksum.
 5. Expert parallelism (``--ep E``): the same checks with the routed experts split over
    groups of E ranks. Every rank gets the same number of sequences, since each forward is
    a collective of the EP group. ``--dump DIR`` saves a run's log-probs and grad norms;
@@ -111,6 +112,7 @@ def main() -> int:
 
     from verl.workers.config.optimizer import FSDPOptimizerConfig
 
+    from rl_engine.integrations.common.stochastic_round import copy_parameter_masters_
     from rl_engine.integrations.dsv4.verl_engine import RlkEngineConfig, RlkernelEngine
 
     model_config = types.SimpleNamespace(
@@ -231,6 +233,18 @@ def main() -> int:
     path = [tempfile.mkdtemp(prefix="rlk-ckpt-") if rank == 0 else None]
     dist.broadcast_object_list(path, 0)
     engine.save_checkpoint(path[0], global_step=3)
+    # Reference next update from the saved masters: after load_checkpoint the
+    # same update must reproduce its step, seeds and checksum (guards _rounding_step).
+    reference_parameters = [p.detach().clone() for p in engine.model.lora_parameters()]
+    reference_masters = [m.detach().clone() for m in engine.master]
+    expected_next = copy_parameter_masters_(
+        reference_parameters,
+        reference_masters,
+        enabled=bool(getattr(engine.engine_config, "stochastic_rounding", True)),
+        base_seed=manifests[-1]["seed"],
+        step=manifests[-1]["step"] + 1,
+    )
+    del reference_parameters, reference_masters
     td, _ = make_batch(lens, vocab, 999 + rank, T, 1100, False)
     with engine.train_mode():
         engine.train_batch(td, loss_function=loss_fn)
@@ -244,6 +258,19 @@ def main() -> int:
         restored is not None
         and restored["checksum"] == manifests[-1]["checksum"]
         and restored["step"] == manifests[-1]["step"],
+    )
+    with torch.no_grad():
+        engine._copy_masters_to_parameters()  # noqa: SLF001
+    resumed_next = engine.update_manifest
+    check(
+        "checkpoint resumes the next rounding step",
+        resumed_next is not None
+        and resumed_next["step"] == expected_next["step"]
+        and resumed_next["rounding"] == expected_next["rounding"]
+        and resumed_next["route"] == expected_next["route"]
+        and [entry["seed"] for entry in resumed_next["parameters"]]
+        == [entry["seed"] for entry in expected_next["parameters"]]
+        and resumed_next["checksum"] == expected_next["checksum"],
     )
 
     record = {"base": [t.cpu() for t in base], "norms": norms}

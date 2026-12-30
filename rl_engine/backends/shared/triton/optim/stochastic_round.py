@@ -86,10 +86,12 @@ def triton_stochastic_round_reason(
     if not dst.is_contiguous() or not src.is_contiguous():
         return False, "destination or source is not contiguous"
     n_elements = int(dst.numel())
-    int32_offset = int(offset) & 0x7FFFFFFF
+    int_offset = int(offset)
+    if int_offset < 0 or int_offset >= 0x80000000:
+        return False, f"offset {int_offset} is outside the supported 31-bit range"
     # Kernel indices are (pid * BLOCK + arange(BLOCK)) + offset in int32; keep the
     # whole last block below 2**31 so its mask cannot wrap to a negative index.
-    if n_elements > 0x7FFFFFFF - _BLOCK - int32_offset:
+    if n_elements > 0x7FFFFFFF - _BLOCK - int_offset:
         return False, "element count exceeds the int32 kernel index range"
     return True, ""
 
@@ -105,7 +107,7 @@ def triton_stochastic_round_(
     if not ok:
         return False
     n_elements = int(dst.numel())
-    int32_offset = int(offset) & 0x7FFFFFFF
+    int32_offset = int(offset)
     int32_seed = int(seed) & 0x7FFFFFFF
     grid = (triton.cdiv(n_elements, _BLOCK),)
     _stochastic_round_bf16_kernel[grid](

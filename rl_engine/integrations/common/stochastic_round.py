@@ -16,10 +16,12 @@ the update manifest returned by :func:`copy_parameter_masters_`: the Triton path
 adds it to the per-element RNG counter (``idx + param_offset``), while the
 fallback folds it into the per-parameter generator seed via ``_mix_seed`` and
 starts a fresh generator at the start of the parameter, keeping streams disjoint
-through distinct mixed seeds rather than counter ranges. The manifest also
-records each parameter's rounding route/reason and checksum, plus the aggregate
-checksum of the rounded parameters. This module only changes the FP32 to
-BF16/FP16 write; it is not part of any forward or backward numerical contract.
+through distinct mixed seeds rather than counter ranges. ``param_offset`` is
+validated in ``[0, 2**31)``; out-of-range values are rejected instead of being
+silently truncated. The manifest also records each parameter's rounding
+route/reason and checksum, plus the aggregate checksum of the rounded parameters.
+This module only changes the FP32 to BF16/FP16 write; it is not part of any
+forward or backward numerical contract.
 """
 
 from __future__ import annotations
@@ -58,6 +60,8 @@ _ROUTE_MIXED = "mixed"
 
 _FALLBACK_CHUNK_ELEMENTS = 1 << 22
 _FALLBACK_WARNED = False
+_PARAM_OFFSET_LIMIT = 1 << 31
+_MIX_SEED_MASK = (1 << 63) - 1
 
 
 def derive_seed(run_seed: int, step: int, parameter_index: int) -> int:
@@ -77,13 +81,29 @@ def derive_seed(run_seed: int, step: int, parameter_index: int) -> int:
 
 
 def _mix_seed(seed: int, offset: int) -> int:
-    value = (int(seed) ^ (int(offset) * 0x9E3779B1)) & 0xFFFFFFFF
-    value ^= value >> 16
-    return (value & 0x7FFFFFFF) or 1
+    """Mix ``seed`` and ``offset`` injectively into a 63-bit generator seed."""
+
+    value = (int(seed) ^ (int(offset) * 0x9E3779B97F4A7C15)) & _MIX_SEED_MASK
+    value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & _MIX_SEED_MASK
+    value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & _MIX_SEED_MASK
+    value ^= value >> 31
+    return value & _MIX_SEED_MASK
 
 
 def _is_low_precision(dtype: torch.dtype) -> bool:
     return dtype in {torch.bfloat16, torch.float16}
+
+
+def _validated_param_offset(param_offset: int) -> int:
+    offset = int(param_offset)
+    if offset < 0:
+        raise ValueError(f"param_offset must be non-negative: {offset}")
+    if offset >= _PARAM_OFFSET_LIMIT:
+        raise ValueError(
+            f"param_offset {offset} exceeds the supported 31-bit range "
+            f"(must be < {_PARAM_OFFSET_LIMIT})"
+        )
+    return offset
 
 
 def rounding_route(device: torch.device, dtype: torch.dtype = torch.bfloat16) -> str:
@@ -233,8 +253,11 @@ def stochastic_round(
     When ``provenance`` is given, it is filled with ``route`` and ``reason``:
     ``triton``, ``fallback`` (deterministic seeded reference), ``rne`` (exact
     copy, or a recorded fallback to round-to-nearest), or ``none`` (empty input).
+    ``param_offset`` must be in ``[0, 2**31)``; other values raise ``ValueError``
+    instead of being truncated.
     """
 
+    param_offset = _validated_param_offset(param_offset)
     if not _is_low_precision(dtype):
         _record_provenance(
             provenance,
@@ -263,8 +286,10 @@ def copy_stochastic_(
     ``dst`` is usually a BF16 model parameter used by both the training forward
     and the rollout export. Returns ``dst`` for convenience. ``provenance`` is
     filled with the applied ``route`` and ``reason`` like :func:`stochastic_round`.
+    ``param_offset`` must be in ``[0, 2**31)``.
     """
 
+    param_offset = _validated_param_offset(param_offset)
     if dst.shape != src.shape:
         raise ValueError(f"stochastic round shape mismatch: {dst.shape} vs {src.shape}")
     if dst.device != src.device:
@@ -345,9 +370,7 @@ def _validated_offsets(parameters: list[torch.Tensor], param_offsets: list[int])
         )
     ranges = []
     for index, (parameter, value) in enumerate(zip(parameters, param_offsets, strict=True)):
-        offset = int(value)
-        if offset < 0:
-            raise ValueError(f"parameter offset must be non-negative: {offset}")
+        offset = _validated_param_offset(value)
         numel = int(parameter.numel())
         if numel:
             ranges.append((offset, offset + numel, index))
@@ -379,7 +402,8 @@ def copy_parameter_masters_(
 
     ``param_offsets`` defaults to cumulative element offsets of ``parameters``.
     Callers may supply explicit offsets so replicated parameters share an offset
-    while shards stay disjoint; overlapping ranges are rejected.
+    while shards stay disjoint; offsets must be in ``[0, 2**31)`` and overlapping
+    ranges are rejected.
     """
 
     if len(parameters) != len(masters):
@@ -390,10 +414,9 @@ def copy_parameter_masters_(
     if names is not None and len(names) != len(parameters):
         raise ValueError(f"parameter name count mismatch: {len(names)} vs {len(parameters)}")
 
-    offsets = (
-        parameter_offsets(parameters)
-        if param_offsets is None
-        else _validated_offsets(parameters, param_offsets)
+    offsets = _validated_offsets(
+        parameters,
+        parameter_offsets(parameters) if param_offsets is None else param_offsets,
     )
     entries: list[dict[str, Any]] = []
     with torch.no_grad():
