@@ -21,6 +21,16 @@ from rl_engine.moe.contract import tensor_sha256
 RELEASE = json.loads(Path(__file__).with_name("checkpoint.json").read_bytes())
 F3K = json.loads(Path(__file__).with_name("f3k.json").read_bytes())
 
+# Numeric shape fields only; no gated file content is embedded.
+SHAPE_ARCH = {
+    "hidden": 3072,
+    "heads": 24,
+    "depth": 5,
+    "depth_single": 28,
+    "mlp_ratio": 3.0,
+    "in_channels": {"image": 128, "image_cond": 128, "text": 20480},
+}
+
 
 def tensor_shapes(config: Mapping[str, Any]) -> dict[str, tuple[int, ...]]:
     """Name and shape of every tensor in the FLUX.3 root ``model.safetensors``."""
@@ -85,7 +95,9 @@ def verify_headers(root: Path) -> None:
         pinned = RELEASE["files"][files_key]["sha256"]
         if actual != pinned:
             raise ValueError(f"{path}: SHA-256 {actual}, pinned {pinned}")
-    expected = pinned_shapes()
+    expected = tensor_shapes(SHAPE_ARCH)
+    if expected != pinned_shapes():
+        raise ValueError("tensor_shapes do not match the pinned tensor list")
     found = {}
     with safe_open(root / "model.safetensors", "pt") as file:
         for name in file.keys():

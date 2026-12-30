@@ -52,7 +52,7 @@ def json_digest(value):
 def test_release_pins():
     """The pinned JSON files and fixtures have stable digests."""
     assert (
-        json_digest(RELEASE) == "732baa17794bffdc62022ef013efd37623d0a2a553bcba9df35aac7e67d8f4e5"
+        json_digest(RELEASE) == "71789d8d60f45fc10159c23539d17a71d0ab616f78d0257741e59e97d823fb58"
     )
     assert json_digest(F3K) == "cbeb4a7a753c005039c65c60e6bd738795052a0b86f4eb2388a0588f190606a8"
 
@@ -130,6 +130,9 @@ def root(tmp_path, monkeypatch):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
         files[path] = {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+    import rl_engine.models.flux3_klein.checkpoint_identity as identity
+
+    monkeypatch.setattr(identity, "SHAPE_ARCH", config)
     monkeypatch.setitem(RELEASE, "files", files)
     monkeypatch.setitem(
         RELEASE,

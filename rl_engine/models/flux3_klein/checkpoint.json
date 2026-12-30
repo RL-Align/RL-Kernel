@@ -2235,7 +2235,7 @@
       "git_blob_sha1": "7abcd59b2383356f14f66f0b74a220d29f07e6e5"
     }
   },
-  "gated_file_note": "README.md and modular_model_index.json are gated repository text files; their bytes are not published without accepting the FLUX Kommunity License. They are recorded by official size and git blob SHA-1 only. All published files, including the gated config and weight files, are pinned by SHA-256 in files.",
+  "gated_file_note": "README.md and modular_model_index.json are non-LFS repository text files. The Hub API publishes only their git blob SHA-1 for a gated repository; their bytes and SHA-256 are unavailable until the FLUX Kommunity License is accepted. They are recorded by size and git blob SHA-1 only. Every LFS file, including gated config and weight files, has a published SHA-256 pin in files.",
   "rejected_step_distilled": {
     "repository": "black-forest-labs/flux-3-image-klein",
     "reason": "root config.json has dit.flow_map=true and sampler.guidance=null; the base checkpoint has dit.flow_map absent and guidance=3.5"
