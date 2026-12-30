@@ -90,8 +90,9 @@ Quack. Including backward, the medians were 76.1% and 80.8%, respectively.
 This operator covers the widths of the BF16 projections of the vision tower, the
 mergers, the prefix model, the action expert, the action and time projections
 and the value head, except the router and the routed experts (rows 13 to 15 of
-[RFC #1539](https://github.com/RL-Align/RL-Kernel/issues/1539)). No model is
-bound to it yet (row 25). Call it with `fixed_tile=True` there:
+[RFC #1539](https://github.com/RL-Align/RL-Kernel/issues/1539)). `patch_embed`
+calls it; the other layers are not bound yet (row 25). Call it with
+`fixed_tile=True` there:
 
 ```python
 y = token_linear(x, weight, bias, fixed_tile=True)
