@@ -289,17 +289,18 @@ def test_fp32_factors_bitwise_equal_to_bf16_factors_and_fp32_grads(gemm: str) ->
         assert not torch.equal(a1.grad, a1.grad.to(torch.bfloat16).float())
 
 
-def test_fused_qkv_matches_three_separate_lora_linears_bitwise() -> None:
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])
+def test_fused_qkv_matches_three_separate_lora_linears_bitwise(bias_dtype: torch.dtype) -> None:
     _require_cuda()
     m, k, h = 128, 1536, 1536
     x0, w_q, a_q, b_q, bias_q, dy = _make_lora_inputs(
-        m, k, h, 16, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=11
+        m, k, h, 16, lora_dtype=torch.float32, bias_dtype=bias_dtype, seed=11
     )
     _, w_k, a_k, b_k, bias_k, _ = _make_lora_inputs(
-        m, k, h, 16, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=22
+        m, k, h, 16, lora_dtype=torch.float32, bias_dtype=bias_dtype, seed=22
     )
     _, w_v, a_v, b_v, bias_v, _ = _make_lora_inputs(
-        m, k, h, 16, lora_dtype=torch.float32, bias_dtype=torch.float32, seed=33
+        m, k, h, 16, lora_dtype=torch.float32, bias_dtype=bias_dtype, seed=33
     )
     dy_qkv = torch.randn((m, 3 * h), device="cuda", dtype=torch.bfloat16)
     w_qkv = torch.cat([w_q, w_k, w_v], dim=0).contiguous()
@@ -871,3 +872,171 @@ def test_bf16_intermediate_rounding_contract_fwd_and_bwd() -> None:
         torch.testing.assert_close(x_f.grad.float() / dx_s, dx_round_ref / dx_s, **WS1_RED_BF16)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+def _offset_1elem(t: torch.Tensor) -> torch.Tensor:
+    """Return a contiguous copy shifted by 1 element so ``data_ptr() % 16 != 0``."""
+    buf = torch.empty(t.numel() + 1, device=t.device, dtype=t.dtype)
+    view = buf[1:].view(t.shape)
+    view.copy_(t)
+    assert view.is_contiguous()
+    assert view.data_ptr() % 16 != 0
+    return view
+
+
+@pytest.mark.parametrize("qkv", [False, True])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])
+def test_fast_dispatch_order_bias_bitwise_parity(
+    qkv: bool,
+    out_dtype: torch.dtype,
+    bias_dtype: torch.dtype,
+    monkeypatch,
+) -> None:
+    """Aligned ``quack.gemm_add`` and every fallback path agree bitwise on bias rounding."""
+    _require_cuda_quack()
+    if wll._quack_gemm_add() is None:
+        pytest.skip("needs quack.gemm_interface.gemm_add")
+
+    m, k, h, r = 512, 1536, 1536, 64
+    if qkv:
+        x0, w_q, a_q, b_q, bias_q, _ = _make_lora_inputs(
+            m, k, h, r, lora_dtype=torch.float32, bias_dtype=bias_dtype, seed=1301
+        )
+        _, w_k, a_k, b_k, bias_k, _ = _make_lora_inputs(
+            m, k, h, r, lora_dtype=torch.float32, bias_dtype=bias_dtype, seed=1302
+        )
+        _, w_v, a_v, b_v, bias_v, _ = _make_lora_inputs(
+            m, k, h, r, lora_dtype=torch.float32, bias_dtype=bias_dtype, seed=1303
+        )
+        w0 = torch.cat([w_q, w_k, w_v], dim=0).contiguous()
+        bias0 = torch.cat([bias_q, bias_k, bias_v], dim=0).contiguous()
+        scales = (3.0 / 7.0, 5.0 / 11.0, 2.0 / 9.0)
+
+        def _run(w: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+            return wll.wan_lora_qkv_linear(
+                x0,
+                w,
+                (a_q, a_k, a_v),
+                (b_q, b_k, b_v),
+                scales,
+                bias,
+                splits=(h, h, h),
+                out_dtype=out_dtype,
+                gemm="fast",
+            )
+
+    else:
+        x0, w0, a0, b0, bias0, _ = _make_lora_inputs(
+            m, k, h, r, lora_dtype=torch.float32, bias_dtype=bias_dtype, seed=1300
+        )
+
+        def _run(w: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+            return wll.wan_lora_linear(
+                x0, w, a0, b0, NON_POW2_SCALE, bias, out_dtype=out_dtype, gemm="fast"
+            )
+
+    assert wll._quack_applies_lora(x0, w0.t(), bias0, out_dtype)
+    y_quack = _run(w0, bias0)
+
+    w_off = _offset_1elem(w0)
+    assert not wll._quack_applies_lora(x0, w_off.t(), bias0, out_dtype)
+    y_off_w = _run(w_off, bias0)
+    assert torch.equal(_bits(y_off_w), _bits(y_quack))
+
+    bias_off = _offset_1elem(bias0)
+    assert not wll._quack_applies_lora(x0, w0.t(), bias_off, out_dtype)
+    y_off_b = _run(w0, bias_off)
+    assert torch.equal(_bits(y_off_b), _bits(y_quack))
+
+    wtl._resolve.cache_clear()
+    monkeypatch.setenv(wtl.ENV, "triton")
+    try:
+        assert not wll._quack_applies_lora(x0, w0.t(), bias0, out_dtype)
+        y_triton = _run(w0, bias0)
+    finally:
+        wtl._resolve.cache_clear()
+    assert torch.equal(_bits(y_triton), _bits(y_quack))
+
+
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("mode", ["aligned", "offset_weight", "offset_bias", "triton"])
+def test_zero_b_with_bias_matches_row07_bitwise(
+    bias_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+    mode: str,
+    monkeypatch,
+) -> None:
+    """With zero ``lora_b``, ``(x W^T + 0) + bias`` equals Row 07 bitwise on every path."""
+    _require_cuda()
+    m, k, n, r = 64, 256, 512, 16
+    x0, w0, a0, b0, bias0, _ = _make_lora_inputs(
+        m, k, n, r, lora_dtype=torch.float32, bias_dtype=bias_dtype, seed=1400
+    )
+    b_zero = torch.zeros_like(b0)
+    y_row07_aligned = wtl.wan_token_linear(x0, w0, bias0, out_dtype=out_dtype)
+
+    w, bias = w0, bias0
+    if mode == "offset_weight":
+        w = _offset_1elem(w0)
+    elif mode == "offset_bias":
+        bias = _offset_1elem(bias0)
+    elif mode == "triton":
+        wtl._resolve.cache_clear()
+        monkeypatch.setenv(wtl.ENV, "triton")
+
+    try:
+        y_lora = wll.wan_lora_linear(
+            x0, w, a0, b_zero, NON_POW2_SCALE, bias, out_dtype=out_dtype, gemm="fast"
+        )
+        y_row07 = wtl.wan_token_linear(x0, w, bias, out_dtype=out_dtype)
+    finally:
+        if mode == "triton":
+            wtl._resolve.cache_clear()
+
+    assert torch.equal(_bits(y_lora), _bits(y_row07))
+    assert torch.equal(_bits(y_lora), _bits(y_row07_aligned))
+
+
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])
+def test_ffn_up_dispatch_order_bias_bitwise_parity(
+    out_dtype: torch.dtype,
+    bias_dtype: torch.dtype,
+    monkeypatch,
+) -> None:
+    """Aligned ``quack.gemm_add_inplace`` and fallback agree bitwise on ``(xW^T+bias)+delta``."""
+    _require_cuda_quack()
+    if wll._quack_gemm_add_inplace() is None:
+        pytest.skip("needs quack.gemm_interface.gemm_add_inplace")
+
+    m, k, n, r = 512, 1536, 1536, 64
+    x0, w0, a0, b0, bias0, _ = _make_lora_inputs(
+        m, k, n, r, lora_dtype=torch.float32, bias_dtype=bias_dtype, seed=1500
+    )
+
+    def _run(w: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+        return wll.wan_lora_ffn_up_gelu(
+            x0, w, a0, b0, NON_POW2_SCALE, bias, out_dtype=out_dtype, gemm="fast"
+        )
+
+    assert wll._quack_applies_lora(x0, w0.t(), bias0, torch.float32)
+    y_quack = _run(w0, bias0)
+
+    w_off = _offset_1elem(w0)
+    assert not wll._quack_applies_lora(x0, w_off.t(), bias0, torch.float32)
+    assert torch.equal(_bits(_run(w_off, bias0)), _bits(y_quack))
+
+    bias_off = _offset_1elem(bias0)
+    assert not wll._quack_applies_lora(x0, w0.t(), bias_off, torch.float32)
+    assert torch.equal(_bits(_run(w0, bias_off)), _bits(y_quack))
+
+    wtl._resolve.cache_clear()
+    monkeypatch.setenv(wtl.ENV, "triton")
+    try:
+        assert not wll._quack_applies_lora(x0, w0.t(), bias0, torch.float32)
+        y_triton = _run(w0, bias0)
+    finally:
+        wtl._resolve.cache_clear()
+    assert torch.equal(_bits(y_triton), _bits(y_quack))

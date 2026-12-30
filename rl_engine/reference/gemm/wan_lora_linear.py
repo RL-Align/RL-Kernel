@@ -1,6 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Reference FP32 contracts and validation for Wan unmerged LoRA linear (RFC #1352 row 13)."""
+"""Reference FP32 contracts and validation for Wan unmerged LoRA linear (RFC #1352 row 13).
+
+Contract ``wan-lora-linear-v1`` summation order and rounding points (for rows 18/19):
+- ``gemm="fast"`` linear and fused QKV:
+  ``y = round((x W^T + scale * ((x A^T) B^T)) + bias)`` in FP32 with a single
+  cast to ``out_dtype`` (BF16 default, or FP32). Both ``quack.gemm_add`` and
+  misaligned / forced-Triton fallbacks use this order.
+- FFN up and ``gemm="ieee"`` paths:
+  ``(x W^T + bias) + delta`` in FP32 (before tanh-GELU for FFN up) with a
+  single cast to ``out_dtype``.
+- Two explicit BF16 rounding points:
+  1. FP32 LoRA factors ``A`` / ``B`` are rounded once to BF16 before forward
+     and backward (parameter grads remain unrounded in the caller's dtype).
+  2. In ``gemm="fast"``, ``x @ A^T`` is rounded once to BF16 before multiplying
+     by ``B^T`` (and in backward, ``scale * (d_pre @ B)`` is rounded once to
+     BF16 before ``d_a`` and ``lora_dx``). ``gemm="ieee"`` skips both.
+"""
 
 from __future__ import annotations
 

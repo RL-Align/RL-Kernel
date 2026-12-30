@@ -3,23 +3,33 @@
 """Strict Wan 2.1/2.2 unmerged LoRA linear & fused QKV (RFC #1352 row 13).
 
 Contract ``wan-lora-linear-v1``:
-- ``y = round(x W^T + bias + scale * ((x A^T) B^T))`` with FP32 accumulation
-  and a single cast to ``out_dtype`` (BF16 default, or FP32).
+- **Summation order (single cast to ``out_dtype``, BF16 default or FP32):**
+  - ``gemm="fast"`` linear and fused QKV:
+    ``y = round((x W^T + scale * ((x A^T) B^T)) + bias)`` in FP32. Both
+    ``quack.gemm_interface.gemm_add`` and the misaligned / forced-Triton
+    fallback (``_projection_fallback`` and the unaligned fused-QKV branch)
+    accumulate ``delta`` before adding ``bias`` so dispatch choice never
+    changes rounding.
+  - ``wan_lora_ffn_up_gelu`` and ``gemm="ieee"`` paths:
+    ``(x W^T + bias) + delta`` in FP32 (matching
+    ``quack.gemm_interface.gemm_add_inplace`` and its fallback, before Row 08's
+    exact ``_gelu_tanh_f32`` for FFN up), cast once to ``out_dtype``.
 - ``scale`` is strictly applied **once** in FP32 after ``(x A^T) B^T`` (never
   folded into a BF16 factor on one side; differs from vLLM-Omni's load-time
   fold into ``B`` so rows 18/19 bind one explicit contract).
-- Explicit rounding points (shared by rows 18/19):
-  1. **LoRA factor rounding (Wan RFC §3, point 2):** when FP32 ``lora_a`` /
-     ``lora_b`` are passed, they are rounded once to BF16 inside the operator
-     and the rounded BF16 factors are used for both forward and backward, while
+- Explicit BF16 rounding points (shared by rows 18/19):
+  1. **LoRA factor rounding (Wan RFC §3, point 2):** FP32 LoRA factors
+     ``A`` / ``B`` are rounded once to BF16 before forward and backward;
+     the rounded BF16 factors are used for both forward and backward, while
      ``d_a`` and ``d_b`` are returned unrounded in the caller's parameter dtype
      (FP32 when FP32 factors are passed, BF16 when BF16 factors are passed).
   2. **``gemm="fast"`` intermediate rounding (default):**
-     - Forward: ``z_bf16 = round_bf16(x @ A_bf16^T)``, then
+     - Forward: ``x @ A_bf16^T`` is rounded once to BF16 (``z_bf16``) before
+       multiplying by ``B_bf16^T``, producing
        ``delta_fp32 = scale * (z_bf16 @ B_bf16^T)`` in FP32 via Row 07's
        ``wan_token_linear.gemm`` / ``quack`` epilogue ``alpha=scale``. On
        SM90/SM100 ``quack`` TMA-aligned shapes, ``quack.gemm_interface.gemm_add``
-       fuses ``x W^T + bias + delta_fp32`` in FP32 with a single cast to
+       fuses ``(x W^T + delta_fp32) + bias`` in FP32 with a single cast to
        ``out_dtype`` (eliminating the ``(M, N)`` FP32 ``base_fp32`` buffer).
      - Backward (BF16 ``d_pre``): ``dz_fp32 = scale * (d_pre @ B_bf16)``,
        ``d_b = scale * (d_pre^T @ z_bf16)``,
@@ -32,10 +42,8 @@ Contract ``wan-lora-linear-v1``:
        uses strict IEEE FP32 ``triton_ieee_gemm`` for all LoRA products (still
        using the rounded ``A_bf16`` / ``B_bf16`` factors so FP32 and BF16
        factor inputs produce bitwise-identical outputs).
-- For ``wan_lora_ffn_up_gelu``, the LoRA term is added to the FP32 base
-  projection **before** Row 08's exact ``_gelu_tanh_f32`` and cast once to
-  ``out_dtype``, so zero ``B`` is bitwise identical to ``wan_ffn_up_gelu``;
-  backward reuses Row 08's ``gelu_tanh_backward`` directly.
+- For ``wan_lora_ffn_up_gelu``, zero ``B`` is bitwise identical to
+  ``wan_ffn_up_gelu``; backward reuses Row 08's ``gelu_tanh_backward`` directly.
 - Base GEMM + optional bias uses Row 07's ``wan_token_linear.gemm`` (``quack``
   on SM90/SM100 or fixed-order Triton).
 - Frozen base weights skip ``dW`` and ``db`` computation in backward.
@@ -158,6 +166,21 @@ def _dispatch_gemm_bf16(
     return out if out.dtype == resolved_out else out.to(resolved_out)
 
 
+def _projection_fallback(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    delta: torch.Tensor,
+    bias: torch.Tensor | None,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Match ``gemm_add``'s FP32 epilogue for a misaligned view or a forced Triton backend."""
+    base = _dispatch_gemm_bf16(x, weight, out_dtype=torch.float32, b_t=True)
+    base.add_(delta)
+    if bias is not None:
+        base.add_(bias)
+    return base.to(out_dtype)
+
+
 def _dispatch_gemm_add_bf16(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -169,7 +192,7 @@ def _dispatch_gemm_add_bf16(
     b_t: bool = False,
     dispatches: list[str] | None = None,
 ) -> torch.Tensor:
-    """Compute ``round(A @ B + bias + c_fp32)`` fusing epilogue add via ``quack.gemm_add``."""
+    """Compute ``round((A @ B + c_fp32) + bias)`` fusing epilogue add via ``quack.gemm_add``."""
     a2 = a.t() if a_t else a
     b2 = b.t() if b_t else b
     non_empty = a2.shape[0] > 0 and a2.shape[1] > 0 and b2.shape[1] > 0
@@ -194,9 +217,11 @@ def _dispatch_gemm_add_bf16(
                 split_k=1,
             )
     base_fp32 = _dispatch_gemm_bf16(
-        a, b, bias=bias, out_dtype=torch.float32, a_t=a_t, b_t=b_t, dispatches=dispatches
+        a, b, out_dtype=torch.float32, a_t=a_t, b_t=b_t, dispatches=dispatches
     )
     base_fp32.add_(c_fp32)
+    if bias is not None:
+        base_fp32.add_(bias)
     return base_fp32 if out_dtype == torch.float32 else base_fp32.to(out_dtype)
 
 
@@ -282,11 +307,7 @@ def _lora_linear_fwd_fused(
                     split_k=1,
                 )
             return z, y_2d
-        base_fp32 = _dispatch_gemm_bf16(x_2d, w_c, bias=bias_c, out_dtype=torch.float32, b_t=True)
-        y_2d, _ = epilogue.fused_add_scale_gelu(
-            base_fp32, delta_scaled_fp32, 1.0, out_dtype=out_dtype, apply_gelu=False, emit_pre=False
-        )
-        return z, y_2d
+        return z, _projection_fallback(x_2d, w_c, delta_scaled_fp32, bias_c, out_dtype)
     base_fp32 = _dispatch_gemm_bf16(x_2d, w_c, bias=bias_c, out_dtype=torch.float32, b_t=True)
     z, delta_fp32 = _lora_delta_fwd(x_2d, a_bf16, b_bf16, gemm, scale=1.0)
     y_2d, _ = epilogue.fused_add_scale_gelu(
@@ -509,41 +530,47 @@ class _WanLoraQkvFn(torch.autograd.Function):
         h_q, h_k, h_v = splits
         qadd = _quack_gemm_add()
         w_t = w_c.t()
-        if (
-            gemm == "fast"
-            and qadd is not None
-            and _quack_applies_lora(x_2d, w_t, bias_c, out_dtype)
-        ):
-            zs = []
-            deltas = []
-            for a_i, b_i, s_i in zip(as_bf16, bs_bf16, scales, strict=True):
-                z_i, delta_i = _lora_delta_fwd(x_2d, a_i, b_i, gemm, scale=s_i)
-                zs.append(z_i)
-                deltas.append(delta_i)
-            delta_qkv = torch.cat(deltas, dim=-1).contiguous()
-            del deltas
-            if _quack_c_ok(delta_qkv, x_2d, w_t):
-                with torch.cuda.device(x_2d.device):
-                    y_2d = qadd(
-                        x_2d,
-                        w_t,
-                        delta_qkv,
-                        bias=bias_c,
-                        alpha=1.0,
-                        beta=1.0,
-                        out_dtype=out_dtype,
-                        tuned=False,
-                        split_k=1,
+        if gemm == "fast":
+            if qadd is not None and _quack_applies_lora(x_2d, w_t, bias_c, out_dtype):
+                zs = []
+                deltas = []
+                for a_i, b_i, s_i in zip(as_bf16, bs_bf16, scales, strict=True):
+                    z_i, delta_i = _lora_delta_fwd(x_2d, a_i, b_i, gemm, scale=s_i)
+                    zs.append(z_i)
+                    deltas.append(delta_i)
+                delta_qkv = torch.cat(deltas, dim=-1).contiguous()
+                del deltas
+                if _quack_c_ok(delta_qkv, x_2d, w_t):
+                    with torch.cuda.device(x_2d.device):
+                        y_2d = qadd(
+                            x_2d,
+                            w_t,
+                            delta_qkv,
+                            bias=bias_c,
+                            alpha=1.0,
+                            beta=1.0,
+                            out_dtype=out_dtype,
+                            tuned=False,
+                            split_k=1,
+                        )
+                    y = y_2d.view(*x_shape[:-1], h_q + h_k + h_v)
+                else:
+                    y = _projection_fallback(x_2d, w_c, delta_qkv, bias_c, out_dtype).view(
+                        *x_shape[:-1], h_q + h_k + h_v
                     )
-                y = y_2d.view(*x_shape[:-1], h_q + h_k + h_v)
             else:
-                base_fp32 = _dispatch_gemm_bf16(
-                    x_2d, w_c, bias=bias_c, out_dtype=torch.float32, b_t=True
-                )
-                y_2d, _ = epilogue.fused_add_scale_gelu(
-                    base_fp32, delta_qkv, 1.0, out_dtype=out_dtype, apply_gelu=False, emit_pre=False
-                )
-                y = y_2d.view(*x_shape[:-1], h_q + h_k + h_v)
+                base = _dispatch_gemm_bf16(x_2d, w_c, out_dtype=torch.float32, b_t=True)
+                zs = []
+                for part, a_i, b_i, s_i in zip(
+                    base.split(splits, dim=-1), as_bf16, bs_bf16, scales, strict=True
+                ):
+                    z_i, delta_i = _lora_delta_fwd(x_2d, a_i, b_i, gemm, scale=s_i)
+                    part.add_(delta_i)
+                    del delta_i
+                    zs.append(z_i)
+                if bias_c is not None:
+                    base.add_(bias_c)
+                y = base.to(out_dtype).view(*x_shape[:-1], h_q + h_k + h_v)
         else:
             base_fp32 = _dispatch_gemm_bf16(
                 x_2d, w_c, bias=bias_c, out_dtype=torch.float32, b_t=True
