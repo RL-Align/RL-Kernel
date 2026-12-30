@@ -16,26 +16,19 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 
 from rl_engine.reference.minimax_h3.adaln_row_gather import NativeH3AdaLNRowGatherOp
 from rl_engine.validation.models.h3_cases import h3_packed_layout
 from rl_engine.validation.models.h3_provider import provider_adaln_row_gather
+from tests.models.minimax_h3._cuda_ops import cuda_op
 from tests.models.minimax_h3._probe import assert_probe_fails, run_probe
 
+_cuda_op = partial(cuda_op, "adaln_row_gather")
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-
-
-def _cuda_op():
-    from rl_engine.backends.cuda.model_specific.minimax_h3.adaln_row_gather import (
-        H3AdaLNRowGatherCudaOp,
-        adaln_row_gather_available,
-    )
-
-    if not adaln_row_gather_available():
-        pytest.skip("rl_engine._C lacks h3_adaln_row_gather_*")
-    return H3AdaLNRowGatherCudaOp()
 
 
 def _rows(num_timesteps, hidden=5376, dtype=torch.bfloat16, seed=0, device="cuda"):

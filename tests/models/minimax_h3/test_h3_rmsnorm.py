@@ -13,14 +13,18 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 
 from rl_engine.reference.minimax_h3.rmsnorm import NativeH3RMSNormOp
 from rl_engine.validation.models.h3_cases import h3_packed_layout
 from rl_engine.validation.models.h3_provider import provider_norm_modulate
+from tests.models.minimax_h3._cuda_ops import cuda_op
 from tests.models.minimax_h3._probe import assert_probe_fails, run_probe
 
+_cuda_op = partial(cuda_op, "rmsnorm")
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 NORMS = (
     "transformer_blocks.0.norm1.weight",
@@ -28,17 +32,6 @@ NORMS = (
     "token_refiner.final_norm.weight",
     "norm_out.norm.weight",
 )
-
-
-def _cuda_op():
-    from rl_engine.backends.cuda.model_specific.minimax_h3.rmsnorm import (
-        H3RMSNormCudaOp,
-        h3_rmsnorm_available,
-    )
-
-    if not h3_rmsnorm_available():
-        pytest.skip("rl_engine._C lacks h3_rmsnorm_*")
-    return H3RMSNormCudaOp()
 
 
 def _x(shape, dtype=torch.bfloat16, seed=0, scale=2.0, device="cuda"):

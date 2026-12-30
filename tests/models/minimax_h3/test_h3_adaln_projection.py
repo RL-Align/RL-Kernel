@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -22,23 +24,12 @@ import torch.nn.functional as F
 from rl_engine.reference.minimax_h3 import H3_ADALN_CHUNKS, H3_MODALITY_NUM
 from rl_engine.reference.minimax_h3.adaln_projection import NativeH3AdaLNProjectionOp
 from rl_engine.validation.models.h3_provider import provider_adaln_modulation
+from tests.models.minimax_h3._cuda_ops import cuda_op
 
+_cuda_op = partial(cuda_op, "adaln_projection")
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 WEIGHT = "transformer_blocks.0.adaln_proj.linear.weight"
 BIAS = "transformer_blocks.0.adaln_proj.linear.bias"
-
-
-def _cuda_op():
-    """Construct the CUDA projection operator, skipping missing native linear kernels."""
-
-    from rl_engine.backends.cuda.model_specific.minimax_h3.adaln_projection import (
-        H3AdaLNProjectionCudaOp,
-    )
-    from rl_engine.backends.cuda.model_specific.minimax_h3.det_linear import det_linear_available
-
-    if not det_linear_available():
-        pytest.skip("rl_engine._C lacks h3_det_linear_*")
-    return H3AdaLNProjectionCudaOp()
 
 
 def test_pre_sm80_device_is_refused_at_construction_so_the_registry_can_fall_back(monkeypatch):

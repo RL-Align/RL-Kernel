@@ -16,6 +16,7 @@ Three properties, each checked separately:
 from __future__ import annotations
 
 import math
+from functools import partial
 
 import pytest
 import torch
@@ -23,21 +24,10 @@ import torch
 from rl_engine.reference.minimax_h3.timestep_sinusoid import NativeH3TimestepSinusoidOp
 from rl_engine.validation.models.h3_cases import h3_timesteps
 from rl_engine.validation.models.h3_provider import provider_time_proj
+from tests.models.minimax_h3._cuda_ops import cuda_op
 
+_cuda_op = partial(cuda_op, "timestep_sinusoid")
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-
-
-def _cuda_op():
-    """Construct the CUDA sinusoid operator, skipping a missing native forward entrypoint."""
-
-    from rl_engine.backends.cuda.model_specific.minimax_h3.timestep_sinusoid import (
-        H3TimestepSinusoidCudaOp,
-        h3_sinusoid_cuda_available,
-    )
-
-    if not h3_sinusoid_cuda_available():
-        pytest.skip("rl_engine._C lacks h3_timestep_sinusoid_forward")
-    return H3TimestepSinusoidCudaOp()
 
 
 def _dense_unit_sweep() -> torch.Tensor:

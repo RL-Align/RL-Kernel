@@ -11,26 +11,19 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 
 from rl_engine.reference.minimax_h3.gate_residual import NativeH3GateResidualOp
 from rl_engine.validation.models.h3_cases import h3_packed_layout
 from rl_engine.validation.models.h3_provider import provider_gate_residual
+from tests.models.minimax_h3._cuda_ops import cuda_op
 from tests.models.minimax_h3._probe import assert_probe_fails
 
+_cuda_op = partial(cuda_op, "gate_residual")
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-
-
-def _cuda_op():
-    from rl_engine.backends.cuda.model_specific.minimax_h3.gate_residual import (
-        H3GateResidualCudaOp,
-        h3_gate_residual_available,
-    )
-
-    if not h3_gate_residual_available():
-        pytest.skip("rl_engine._C lacks h3_gate_residual_*")
-    return H3GateResidualCudaOp()
 
 
 def _case(seq, hidden=5376, dtype=torch.bfloat16, seed=0, batch=2):

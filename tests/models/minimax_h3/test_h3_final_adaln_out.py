@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -20,19 +22,10 @@ import torch.nn.functional as F
 from rl_engine.reference.minimax_h3.final_adaln_out import NativeH3FinalAdaLNOutOp
 from rl_engine.validation.models.h3_cases import h3_packed_layout
 from rl_engine.validation.models.h3_provider import provider_final_adaln_out
+from tests.models.minimax_h3._cuda_ops import cuda_op
 
+_cuda_op = partial(cuda_op, "final_adaln_out")
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-
-
-def _cuda_op():
-    from rl_engine.backends.cuda.model_specific.minimax_h3.final_adaln_out import (
-        H3FinalAdaLNOutCudaOp,
-    )
-    from rl_engine.backends.cuda.model_specific.minimax_h3.rmsnorm import h3_rmsnorm_available
-
-    if not h3_rmsnorm_available():
-        pytest.skip("rl_engine._C lacks h3_rmsnorm_*")
-    return H3FinalAdaLNOutCudaOp()
 
 
 @pytest.fixture(scope="module")
