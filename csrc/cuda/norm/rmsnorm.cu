@@ -1127,6 +1127,7 @@ __global__ void rmsnorm_gated_fwd_kernel(
     int64_t H,
     float eps
 ) {
+    extern __shared__ float smem[];
     int64_t row = blockIdx.x;
     int tid = threadIdx.x;
 
@@ -1139,7 +1140,7 @@ __global__ void rmsnorm_gated_fwd_kernel(
         float xv = load_as_float<scalar_t>(x_row + col);
         local_sum += xv * xv;
     }
-    float sum = block_reduce_sum(local_sum);
+    float sum = block_reduce_sum(local_sum, smem);
     float row_rstd = rsqrtf(sum / static_cast<float>(H) + eps);
     if (tid == 0) {
         rstd[row] = row_rstd;
@@ -1167,6 +1168,7 @@ __global__ void rmsnorm_gated_bwd_kernel(
     float* __restrict__ dw_rows,
     int64_t H
 ) {
+    extern __shared__ float smem[];
     int64_t row = blockIdx.x;
     int tid = threadIdx.x;
 
@@ -1185,7 +1187,7 @@ __global__ void rmsnorm_gated_bwd_kernel(
         float dyg = dyv * gdn_silu_fp32(gv);
         local_dot += dyg * wv * xv;
     }
-    float dot = block_reduce_sum(local_dot);
+    float dot = block_reduce_sum(local_dot, smem);
     float coeff = dot * r * r * r / static_cast<float>(H);
 
     for (int64_t col = tid; col < H; col += blockDim.x) {
