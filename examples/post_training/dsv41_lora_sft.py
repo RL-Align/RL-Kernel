@@ -307,6 +307,16 @@ def check_batch_plan(n_samples: int, global_batch: int, world: int) -> int:
     return steps
 
 
+def load_rows(args) -> list[dict]:
+    """Rows from ``--data``, or synthetic conversations when ``--synthetic`` is given."""
+    if args.synthetic:
+        return make_synthetic_rows(args.synthetic, args.seed)
+    if not args.data:
+        raise SystemExit("pass --data <jsonl> or --synthetic <rows>")
+    with open(args.data) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
 def train(args) -> None:
     from tokenizers import Tokenizer
 
@@ -322,11 +332,7 @@ def train(args) -> None:
     torch.manual_seed(args.seed)
 
     tokenizer_json = args.tokenizer or os.path.join(args.model, "tokenizer.json")
-    rows = (
-        make_synthetic_rows(args.synthetic, args.seed)
-        if args.synthetic
-        else [json.loads(line) for line in open(args.data) if line.strip()]
-    )
+    rows = load_rows(args)
     samples = build_samples(
         rows,
         Tokenizer.from_file(tokenizer_json),

@@ -13,6 +13,7 @@ from examples.post_training.dsv41_lora_sft import (
     check_batch_plan,
     keep_samples,
     load_adapter,
+    load_rows,
     make_synthetic_rows,
     masked_nll,
     plain_render,
@@ -137,14 +138,21 @@ def test_load_adapter_checks_the_saved_rank_and_alpha(tmp_path):
     model = _fake_layers(n_layers=2, rank=2, alpha=4.0)
     d = _write_adapter_dir(str(tmp_path / "ok"))
     assert load_adapter(model, d) == 4  # 2 layers x (A, B)
-    assert torch.equal(
-        model.layers[0].attn.w.lora["wq_a"].a, torch.ones(2, 3, dtype=torch.bfloat16)
-    )
+    for i, layer in enumerate(model.layers):
+        ad = layer.attn.w.lora["wq_a"]
+        assert torch.equal(ad.a, torch.full((2, 3), float(i + 1), dtype=torch.bfloat16))
+        assert torch.equal(ad.b, torch.ones(4, 2, dtype=torch.bfloat16))
 
-    with pytest.raises(ValueError, match="does not match"):
-        load_adapter(model, _write_adapter_dir(str(tmp_path / "r"), rank=3))
-    with pytest.raises(ValueError, match="does not match"):
+    # Only the config value differs (tensors stay rank 2), so the r check itself is exercised.
+    with pytest.raises(ValueError, match="checkpoint r=3"):
+        load_adapter(model, _write_adapter_dir(str(tmp_path / "r"), r=3))
+    with pytest.raises(ValueError, match="alpha=8.0"):
         load_adapter(model, _write_adapter_dir(str(tmp_path / "a"), lora_alpha=8.0))
+    # A rejected checkpoint must not have touched the weights restored above.
+    for i, layer in enumerate(model.layers):
+        ad = layer.attn.w.lora["wq_a"]
+        assert torch.equal(ad.a, torch.full((2, 3), float(i + 1), dtype=torch.bfloat16))
+        assert torch.equal(ad.b, torch.ones(4, 2, dtype=torch.bfloat16))
 
 
 def test_load_adapter_validates_keys_and_shapes_before_copying(tmp_path):
@@ -224,11 +232,21 @@ def test_keep_samples_drops_sequences_without_a_target():
 
     samples = [
         row(1, [0]),  # one token: no target at all
+        row(2, [0]),  # only token 0 masked: no predictor can target it
         row(2, [1]),  # supervised next-token target -> kept
         row(5, []),  # prompt-only: the mask is all False -> dropped
+        row(8, [7]),  # exactly max_len -> kept
         row(9, [8]),  # over max_len -> dropped
     ]
-    assert [int(s["ids"].numel()) for s in keep_samples(samples, 8)] == [2]
+    assert [int(s["ids"].numel()) for s in keep_samples(samples, 8)] == [2, 8]
+
+
+def test_load_rows_requires_data_or_synthetic():
+    from types import SimpleNamespace
+
+    with pytest.raises(SystemExit, match="--data"):
+        load_rows(SimpleNamespace(synthetic=0, data=None, seed=1))
+    assert load_rows(SimpleNamespace(synthetic=3, data=None, seed=7)) == make_synthetic_rows(3, 7)
 
 
 def test_check_batch_plan_rejects_configurations_that_do_not_train():
