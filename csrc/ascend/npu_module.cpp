@@ -16,7 +16,8 @@ std::vector<torch::Tensor> batch_invariant_logp_ascend_forward(torch::Tensor log
 torch::Tensor rope_apply_ascend_forward(torch::Tensor x,
                                         torch::Tensor cos,
                                         torch::Tensor sin,
-                                        double sin_sign);
+                                        double sin_sign,
+                                        int64_t rows_per_token = 1);
 
 torch::Tensor deterministic_paged_decode_ascend(
     torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor schedule,
@@ -108,6 +109,8 @@ torch::Tensor reduce_rows_fp32_left_fold_ascend(torch::Tensor input);
 torch::Tensor rmsnorm_ascend_forward(torch::Tensor x,
                                      torch::Tensor weight,
                                      torch::Tensor rstd);
+std::vector<torch::Tensor> rmsnorm_fused_ascend_forward(
+    torch::Tensor x, torch::Tensor weight, double eps);
 
 int64_t deterministic_collective_create(
     torch::Tensor staging, int64_t world_size, int64_t rank);
@@ -126,6 +129,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           "Batch-invariant selected-token log-probability (Ascend C forward)");
     m.def("rope_apply_ascend",
           &rope_apply_ascend_forward,
+          py::arg("x"), py::arg("cos"), py::arg("sin"), py::arg("sin_sign"),
+          py::arg("rows_per_token") = 1,
           "GPT-NeoX/HF rotate-half RoPE apply (Ascend C forward/backward primitive)");
     m.def("deterministic_paged_decode_ascend",
           &deterministic_paged_decode_ascend,
@@ -170,6 +175,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("rmsnorm_ascend",
           &rmsnorm_ascend_forward,
           "Batch-invariant RMSNorm (Ascend C forward, rstd precomputed)");
+    m.def("rmsnorm_fused_ascend",
+          &rmsnorm_fused_ascend_forward,
+          "Fused batch-invariant RMSNorm (Ascend C forward, returns y and rstd)");
     m.def("embedding_ascend",
           &embedding_ascend_forward,
           "Batch-invariant token embedding (Ascend C forward)");

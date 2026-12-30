@@ -129,17 +129,21 @@ class _RMSNormAscendFunction(torch.autograd.Function):
 
         x_2d = x.reshape(-1, hidden).contiguous()
 
-        # rstd is computed with the exact torch ops of the PyTorch reference
-        # (rl_engine/reference/norm/rms_norm.py): fp32 mean of
-        # squares + torch.rsqrt. The Ascend C kernel then only performs the
-        # elementwise y = x * rstd * w scale and the round-to-nearest-even
-        # cast, which are order-free IEEE ops — this makes the fused output
-        # bitwise identical to NativeRMSNormOp instead of approximating its
-        # sum-of-squares/rsqrt arithmetic in-kernel.
-        x_f = x_2d.float()
-        rstd = _fixed_rstd(x_f, float(eps))
-
-        y = _C_npu.rmsnorm_ascend(x_2d, weight, rstd)
+        # For H == 4096 or 0 < H <= 2048 divisible by 32 when rmsnorm_fused_ascend
+        # is available, compute rstd in-kernel using the fixed 32-wide + C-wide
+        # pairwise reduction (with 64-fold for C=128) and 1 / sqrt(var + eps),
+        # matching shape_invariant_rstd with 0-ULP bit-view parity verified on
+        # Ascend 910B2C. For all other supported shapes (or when the fused
+        # binding is unavailable), fall back to host-computed _fixed_rstd +
+        # _C_npu.rmsnorm_ascend elementwise scale/cast.
+        if (hidden == 4096 or (0 < hidden <= 2048 and hidden % 32 == 0)) and hasattr(
+            _C_npu, "rmsnorm_fused_ascend"
+        ):
+            y, rstd = _C_npu.rmsnorm_fused_ascend(x_2d, weight.contiguous(), float(eps))
+        else:
+            x_f = x_2d.float()
+            rstd = _fixed_rstd(x_f, float(eps))
+            y = _C_npu.rmsnorm_ascend(x_2d, weight, rstd)
 
         ctx.save_for_backward(x_2d, weight, rstd)
         ctx.eps = eps

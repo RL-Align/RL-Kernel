@@ -14,6 +14,12 @@ import torch
 _DIM = 128
 _BASE = 1_000_000.0
 _MAX_EXACT_FP32_POS = 1 << 24
+_ROPE_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _validate_direct_rope_dtype(tensor: torch.Tensor) -> None:
+    if tensor.dtype not in _ROPE_SUPPORTED_DTYPES:
+        raise TypeError(f"RoPEAscendOp supports fp16, bf16, and fp32, got {tensor.dtype}.")
 
 
 @cache
@@ -38,8 +44,43 @@ def _fake_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tenso
     return x.new_empty(x.shape)
 
 
+class _DirectTHDRoPE(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rows_per_token: int):
+        _validate_direct_rope_dtype(x)
+        from rl_engine import _C_npu
+
+        ctx.save_for_backward(cos, sin)
+        ctx.rows_per_token = rows_per_token
+        ctx.orig_shape = x.shape
+        x_2d = x.contiguous().reshape(-1, x.shape[-1])
+        out_2d = _C_npu.rope_apply_ascend(x_2d, cos, sin, 1.0, rows_per_token)
+        return out_2d.reshape(x.shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        cos, sin = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            # Preserve higher-order autograd (create_graph=True) via differentiable FP32 rotation.
+            from rl_engine.ops.rope.rope import apply_rope_2d_fp32
+
+            g_heads = grad_out.movedim(0, -2).contiguous()
+            g_2d = g_heads.reshape(-1, g_heads.shape[-1])
+            dx_2d = apply_rope_2d_fp32(g_2d, cos, sin, sin_sign=-1.0)
+            return dx_2d.reshape(g_heads.shape).movedim(-2, 0).contiguous(), None, None, None
+        from rl_engine import _C_npu
+
+        g_2d = grad_out.contiguous().reshape(-1, grad_out.shape[-1])
+        dx_2d = _C_npu.rope_apply_ascend(g_2d, cos, sin, -1.0, ctx.rows_per_token)
+        return dx_2d.reshape(ctx.orig_shape), None, None, None
+
+
 @torch.library.custom_op("rl_kernel::ascend_qk_rope_inference", mutates_args=())
 def _rope_inference(x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    if positions.ndim != 1 or positions.dtype not in (torch.int32, torch.int64):
+        raise RuntimeError("Ascend Qwen3 expects flat integer positions")
+    if x.ndim < 2 or x.shape[-1] != _DIM or x.shape[0] != positions.numel():
+        raise RuntimeError("Ascend Qwen3 RoPE requires one position per token and head_dim=128")
     if not x.numel():
         return x.new_empty(x.shape)
     return _rotate(_ops()[1], x, positions, _BASE)
@@ -48,6 +89,68 @@ def _rope_inference(x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
 @_rope_inference.register_fake
 def _fake_rope(x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
     return x.new_empty(x.shape)
+
+
+def _is_ascend_rope_op(op, tensor: torch.Tensor) -> bool:
+    return tensor.device.type == "npu" and type(op).__name__ == "RoPEAscendOp"
+
+
+def _apply_direct_rope_pair(
+    query: torch.Tensor, key: torch.Tensor, positions: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _validate_direct_rope_dtype(query)
+    _validate_direct_rope_dtype(key)
+    from rl_engine.ops.rope.rope import build_rope_cos_sin
+
+    cos, sin = build_rope_cos_sin(positions, _DIM, theta=_BASE, device=query.device)
+    from rl_engine import _C_npu
+
+    t_len = positions.numel()
+    q_2d = query.contiguous().reshape(-1, _DIM)
+    k_2d = key.contiguous().reshape(-1, _DIM)
+    q_out = (
+        _C_npu.rope_apply_ascend(q_2d, cos, sin, 1.0, q_2d.shape[0] // t_len).reshape(query.shape)
+        if q_2d.numel()
+        else query.new_empty(query.shape)
+    )
+    k_out = (
+        _C_npu.rope_apply_ascend(k_2d, cos, sin, 1.0, k_2d.shape[0] // t_len).reshape(key.shape)
+        if k_2d.numel()
+        else key.new_empty(key.shape)
+    )
+    return q_out, k_out
+
+
+@torch.library.custom_op("rl_kernel::ascend_qk_rope_pair_inference", mutates_args=())
+def _rope_pair_inference(
+    query: torch.Tensor, key: torch.Tensor, positions: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if positions.ndim != 1 or positions.dtype not in (torch.int32, torch.int64):
+        raise RuntimeError("Ascend Qwen3 expects flat integer positions")
+    if query.ndim != 2 or key.ndim != 2 or query.shape[0] != key.shape[0]:
+        raise RuntimeError("Ascend Qwen3 expects flattened Q/K rows")
+    if (
+        query.shape[0] != positions.numel()
+        or key.shape[0] != positions.numel()
+        or query.shape[-1] % _DIM != 0
+        or key.shape[-1] % _DIM != 0
+    ):
+        raise RuntimeError("Ascend Qwen3 RoPE requires one position per token and head_dim=128")
+    if not query.numel() and not key.numel():
+        return query.new_empty(query.shape), key.new_empty(key.shape)
+    rope_op = _ops()[1]
+    if _is_ascend_rope_op(rope_op, query):
+        return _apply_direct_rope_pair(query, key, positions)
+    q_out = _rotate(rope_op, query.unflatten(-1, (-1, _DIM)), positions, _BASE).flatten(1)
+    k_out = _rotate(rope_op, key.unflatten(-1, (-1, _DIM)), positions, _BASE).flatten(1)
+    return q_out, k_out
+
+
+@_rope_pair_inference.register_fake
+def _fake_rope_pair(
+    query: torch.Tensor, key: torch.Tensor, positions: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return query.new_empty(query.shape), key.new_empty(key.shape)
 
 
 def _norm_forward(op, eps, role, training=False):
@@ -90,11 +193,23 @@ def _bind_norms(pair, op, default_eps=None, training=False):
 
 
 def _rotate(op, x, positions, theta):
-    # [T,H,D] or [S,B,H,D] -> [...,T,D]. The backend indexes rows modulo T.
+    # Direct [T, H, D] or [S, B, H, D] RoPE without movedim().contiguous() transpose.
     if x.shape[-1] != _DIM or x.shape[0] != positions.numel():
         raise RuntimeError("Ascend Qwen3 RoPE requires one position per token and head_dim=128")
     if not x.numel():
         return x
+    if _is_ascend_rope_op(op, x):
+        _validate_direct_rope_dtype(x)
+        from rl_engine.ops.rope.rope import build_rope_cos_sin
+
+        cos, sin = build_rope_cos_sin(positions, _DIM, theta=theta, device=x.device)
+        rows_per_token = x.numel() // (x.shape[0] * _DIM)
+        if torch.is_grad_enabled() and x.requires_grad:
+            return _DirectTHDRoPE.apply(x, cos, sin, rows_per_token)
+        from rl_engine import _C_npu
+
+        x_2d = x.contiguous().reshape(-1, _DIM)
+        return _C_npu.rope_apply_ascend(x_2d, cos, sin, 1.0, rows_per_token).reshape(x.shape)
     heads = x.movedim(0, -2).contiguous()
     y = op(heads, positions, theta=theta)
     return y.movedim(-2, 0).contiguous()
@@ -118,14 +233,22 @@ def bind_rollout_qk(layer):
             raise RuntimeError("Ascend Qwen3 expects flat integer positions")
         if query.ndim != 2 or key.ndim != 2 or query.shape[0] != key.shape[0]:
             raise RuntimeError("Ascend Qwen3 expects flattened Q/K rows")
+        if (
+            query.shape[0] != positions.numel()
+            or query.shape[-1] % _DIM != 0
+            or key.shape[-1] % _DIM != 0
+        ):
+            raise RuntimeError("Ascend Qwen3 RoPE requires one position per token and head_dim=128")
 
-        def apply(x):
-            rows = x.unflatten(-1, (-1, _DIM))
-            if torch.compiler.is_compiling():
-                return torch.ops.rl_kernel.ascend_qk_rope_inference(rows, positions).flatten(1)
-            return _rotate(rope, rows, positions, _BASE).flatten(1)
-
-        return apply(query), apply(key)
+        if torch.compiler.is_compiling():
+            return torch.ops.rl_kernel.ascend_qk_rope_pair_inference(query, key, positions)
+        if not query.numel() and not key.numel():
+            return query, key
+        if _is_ascend_rope_op(rope, query):
+            return _apply_direct_rope_pair(query, key, positions)
+        q_out = _rotate(rope, query.unflatten(-1, (-1, _DIM)), positions, _BASE).flatten(1)
+        k_out = _rotate(rope, key.unflatten(-1, (-1, _DIM)), positions, _BASE).flatten(1)
+        return q_out, k_out
 
     _bind_norms((layer.q_norm, layer.k_norm), norm)
     rotary.forward = MethodType(forward, rotary)
