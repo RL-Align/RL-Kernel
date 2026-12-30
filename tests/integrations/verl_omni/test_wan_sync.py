@@ -310,3 +310,49 @@ def test_bad_stream_never_reaches_worker(name, ends):
 
     with pytest.raises(ValueError, match="incomplete|after end"):
         receive_snapshot(SimpleNamespace(receive_weights=receive), None, version=1, scales=None)
+
+
+def test_staging_failure_releases_views_and_drains_before_raising():
+    import weakref
+
+    acknowledgements = []
+    staged = []
+    pipeline = SimpleNamespace(_wan_failed=False, _wan_verify=lambda: pytest.fail("verified"))
+
+    class View:
+        def detach(self):
+            return self
+
+        def clone(self):
+            if staged:
+                raise torch.OutOfMemoryError("snapshot staging")
+            value = torch.ones(1)
+            staged.append(weakref.ref(value))
+            return value
+
+    def receive(on_bucket_received):
+        failed = View()
+        ref = weakref.ref(failed)
+        on_bucket_received([("a", View()), ("b", failed)], False)
+        acknowledgements.append(1)
+        del failed
+        assert ref() is None and staged[0]() is None
+        # The receiver must still acknowledge the remaining buckets without staging.
+        on_bucket_received([("c", None)], False)
+        acknowledgements.append(2)
+        on_bucket_received([("d", None)], True)
+        acknowledgements.append(3)
+
+    def unexpected_load(**kwargs):
+        pytest.fail("partial write")
+
+    with pytest.raises(torch.OutOfMemoryError, match="snapshot staging"):
+        apply_snapshot(
+            pipeline,
+            SimpleNamespace(receive_weights=receive),
+            unexpected_load,
+            version=1,
+            scales=None,
+        )
+    assert pipeline._wan_failed
+    assert acknowledgements == [1, 2, 3]

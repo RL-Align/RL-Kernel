@@ -21,24 +21,34 @@ def receive_snapshot(receiver, load, *, version, scales):
     base: dict[str, torch.Tensor] = {}
     lora: dict[str, torch.Tensor] = {}
     finished = False
-    duplicate = None
+    failure: Exception | None = None
 
     def collect(weights, is_last):
-        nonlocal finished, duplicate
-        if finished:
-            raise ValueError("bucket after end of snapshot")
-        for name, tensor in weights:
-            group = lora if ".lora_" in name else base
-            if name in group:
-                duplicate = name
-                continue
-            # The next bucket may overwrite this IPC buffer immediately.
-            group[name] = tensor.detach().clone()
-        finished = is_last
+        nonlocal finished, failure
+        if failure is not None:
+            return
+        try:
+            if finished:
+                raise ValueError("bucket after end of snapshot")
+            for name, tensor in weights:
+                group = lora if ".lora_" in name else base
+                if name in group:
+                    raise ValueError(f"duplicate parameter: {name}")
+                # The next bucket may overwrite this IPC buffer immediately.
+                group[name] = tensor.detach().clone()
+            finished = is_last
+        except Exception as error:
+            # verl acknowledges the bucket only after this callback returns.
+            # Drop staged copies and traceback references to the IPC views.
+            base.clear()
+            lora.clear()
+            error.__context__ = None
+            error.__cause__ = None
+            failure = error.with_traceback(None)
 
     receiver.receive_weights(on_bucket_received=collect)
-    if duplicate is not None:
-        raise ValueError(f"duplicate parameter: {duplicate}")
+    if failure is not None:
+        raise failure
     if not finished or not (base or lora) or bool(lora) != bool(scales):
         raise ValueError("incomplete IPC snapshot")
     load(version=version, base=base or None, lora=lora or None, scales=scales)
