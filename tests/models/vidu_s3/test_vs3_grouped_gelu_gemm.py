@@ -369,3 +369,17 @@ def test_dense_router_gemms_backward_split():
     assert _rel(dfeat, dl.double() @ gate.double()) < 5e-3
     dgate = gg.grouped_wgrad(dl, feat, None)[0]
     assert _rel(dgate, dl.double().T @ feat.double()) < 1e-5
+
+
+@pytest.mark.parametrize("rows", [1, 65, 300])
+def test_split_weight_gradient_gathers_rows_first(rows):
+    """FP32 ``dy`` with ``row_index`` gives the bytes of the gathered operand."""
+    from rl_engine.backends.shared.triton.moe import grouped_gelu_gemm as gg
+
+    g = torch.Generator(device="cuda").manual_seed(9)
+    x = torch.randn(40, H, generator=g, device="cuda").to(BF)
+    dy = torch.randn(rows, 256, generator=g, device="cuda")
+    index = torch.randint(40, (rows,), generator=g, device="cuda", dtype=torch.int32)
+    got = gg.grouped_wgrad(dy, x, None, row_index=index)
+    assert torch.equal(got, gg.grouped_wgrad(dy, x.index_select(0, index), None))
+    assert _rel(got[0], dy.double().T @ x[index].double()) < 1e-5
