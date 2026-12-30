@@ -56,17 +56,21 @@ def test_queries():
     def uniform(*shape):
         return (1 + torch.rand(shape, generator=rng)).to(BF16).cuda()
 
-    # Values in [1, 2] and an [I, 2I] weight keep every sum exact in FP64 and FP32.
+    # Values in [1, 2] and weights of I and 2I keep every sum exact in FP64 and FP32.
     eye = torch.eye(width, dtype=BF16, device="cuda")
     tables = [uniform(256, width) for _ in TABLES]
     biases = [uniform(width) for _ in GROUPS]
     weights = _weights(tables, torch.cat([eye, 2 * eye], 1), biases)
+    weights["future_shared_task_proj.weight"] = torch.cat([2 * eye, eye], 1)
 
     def mean(table, rows=8):
         return table.view(rows, -1, width).double().mean(1 if rows == 8 else 0)
 
+    def sums(means):
+        return means[0] + 2 * means[1], 2 * means[2] + means[3]
+
     def project(means):
-        return torch.cat([means[0] + 2 * means[1] + biases[0], means[2] + 2 * means[3] + biases[1]])
+        return torch.cat([total + bias for total, bias in zip(sums(means), biases)])
 
     rounded = [mean(t).to(BF16).double() for t in tables]
     out = prefix_queries(weights)
@@ -75,10 +79,9 @@ def test_queries():
     _same_bits(prefix_queries(transposed), out)
 
     other_view = [t.view(32, 8, width).double().mean(0).to(BF16).double() for t in tables]
-    late_bias = torch.cat(
-        [(rounded[i] + 2 * rounded[i + 1]).to(BF16) + bias for i, bias in zip((0, 2), biases)]
-    )
-    swapped = prefix_queries(_weights([tables[i] for i in (1, 0, 3, 2)], eye.repeat(1, 2), biases))
+    late_bias = torch.cat([total.to(BF16) + bias for total, bias in zip(sums(rounded), biases)])
+    swapped = {**weights, "depth_align_embs": tables[1], "current_video_align_embs": tables[0]}
+    swapped = prefix_queries(swapped)
     for wrong in (
         project([mean(t) for t in tables]).to(BF16),
         project(other_view).to(BF16),
