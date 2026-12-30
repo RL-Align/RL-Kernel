@@ -44,7 +44,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, get_args
 
 import torch
 import torch.nn.functional as F
@@ -55,6 +55,7 @@ from rl_engine.models.vidu_s3 import streaming as S
 from rl_engine.models.vidu_s3.lora import (
     Adapter,
     AdapterError,
+    Gemm,
     lora_linear,
     lora_targets,
     validate_adapter,
@@ -182,6 +183,8 @@ class ReplayProvider:
         if not sel.profile.strict:
             raise ProviderError(f"{sel.profile.name}: replay training requires {P.STRICT}")
         P.require(sel.profile, attention=attention)  # checkpoint/gemm/moe/collectives default bf16
+        if linear_fn is None and gemm not in get_args(Gemm):
+            raise ProviderError(f"gemm must be one of {get_args(Gemm)}, got {gemm!r}")
         if fx.cfg.variant != component:
             raise ProviderError(f"fixture is {fx.cfg.variant!r}, component is {component!r}")
         self.fx, self.inputs, self.kernels = fx, inputs, kernels
