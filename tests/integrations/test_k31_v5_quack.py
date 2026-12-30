@@ -763,6 +763,28 @@ def test_quack_row_parallel_does_not_depend_on_the_tp_size(n, k):
     assert not torch.equal(_bits(_tp_result(x, w, 1, slices=1)), _bits(want))
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_quack_row_lora_trains_at_every_tp_size(monkeypatch, tp):
+    """One rank of the KDA ``o_proj`` at the model's size: the bits and the gradients of autograd
+    through the reference tree."""
+    g = _gpu()
+    k = 12288 // tp
+    x, w = _wide(g, 300, k, device="cuda"), _wide(g, 7168, k, device="cuda")
+    a, b = _wide(g, 32, k, device="cuda"), _wide(g, 7168, 32, device="cuda")
+    dy = _wide(g, 300, 7168, device="cuda")
+
+    def run():
+        leaves = [t.clone().requires_grad_() for t in (x, a, b)]
+        y = sm.row_lora_partial(leaves[0], w, leaves[1], leaves[2], SCALE, tp)
+        y.backward(dy)
+        return [y.detach(), *(t.grad for t in leaves)]
+
+    got = run()
+    monkeypatch.setattr(sm, "fixed_tree", sm.fixed_tree_reference)
+    for name, p, q in zip(("y", "dx", "dA", "dB"), got, run()):
+        assert p.any() and torch.equal(_bits(p), _bits(q)), name
+
+
 @pytest.mark.parametrize("n,k", [(7168, 33792), (7168, 6144), (32, 33792)])
 def test_quack_mlp_rows_do_not_depend_on_the_tp_size(monkeypatch, n, k):
     """The released model's dense MLP and shared experts, and an adapter's ``A``, at 32 slices."""
