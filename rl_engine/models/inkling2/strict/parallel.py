@@ -139,6 +139,8 @@ class TensorParallel:
 
     def check_same(self, tensor: torch.Tensor, what: str) -> None:
         """Raise unless ``tensor`` has the same bits on every rank (synchronizes the host)."""
-        both = self._gather(tensor.reshape(-1)).view(torch.uint8).view(self.size, -1)
+        # A single value of a wider table keeps the table's stride, which a byte view refuses.
+        flat = tensor.reshape(-1).clone(memory_format=torch.contiguous_format)
+        both = self._gather(flat).view(torch.uint8).view(self.size, -1)
         if not bool((both == both[0]).all()):
             raise RuntimeError(f"tensor-parallel ranks disagree on {what}")

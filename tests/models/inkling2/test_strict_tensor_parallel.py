@@ -132,6 +132,7 @@ def _exchanges(tp: TensorParallel) -> None:
     mine = torch.where(owner == tp.rank, raw, torch.zeros_like(raw)).view(torch.bfloat16)
     assert torch.equal(tp.union_rows(mine).view(torch.int16), raw)
     tp.check_same(raw, "raw")
+    tp.check_same(raw[:1, 1], "one value of a table")  # one sampled logprob: stride > 1
     try:
         tp.check_same(torch.tensor([0.0 if tp.rank else -0.0]), "a sign")
     except RuntimeError as error:
