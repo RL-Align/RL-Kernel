@@ -62,8 +62,28 @@ _TF50903_LAYER_RENAMES: tuple[tuple[str, str], ...] = (
     ("self_attn.gate_proj.", "self_attn.linear_gate."),
     ("self_attn.sinks", "self_attn.learnable_sink_param"),
     ("self_attn.indexer.wq_b.", "self_attn.compressed_indexer.query_projection."),
+    (
+        "self_attn.indexer.selector.weights_proj.",
+        "self_attn.compressed_indexer.head_weight_projection.",
+    ),
     ("self_attn.indexer.weights_proj.", "self_attn.compressed_indexer.head_weight_projection."),
     ("self_attn.indexer.wk.", "self_attn.compressed_indexer.token_key_projection."),
+    (
+        "self_attn.indexer.key_compressor.value_proj.",
+        "self_attn.compressed_indexer.key_value_projection.",
+    ),
+    (
+        "self_attn.indexer.key_compressor.gate_proj.",
+        "self_attn.compressed_indexer.key_gate_projection.",
+    ),
+    (
+        "self_attn.indexer.key_compressor.norm.",
+        "self_attn.compressed_indexer.key_norm.",
+    ),
+    (
+        "self_attn.indexer.key_compressor.position_bias",
+        "self_attn.compressed_indexer.intra_group_ape",
+    ),
     (
         "self_attn.indexer.compressor.value_proj.",
         "self_attn.compressed_indexer.key_value_projection.",
@@ -90,6 +110,15 @@ _TF50903_LAYER_RENAMES: tuple[tuple[str, str], ...] = (
     ("ffn_hc.base", "hc_mlp_layer.hc_pre.hc_base"),
     ("ffn_hc.scale", "hc_mlp_layer.hc_pre.hc_scale"),
 )
+
+_HC_HEAD_LEAF_RENAMES: dict[str, str] = {
+    "hc_fn": "hc_head_fn",
+    "hc_base": "hc_head_base",
+    "hc_scale": "hc_head_scale",
+    "fn": "hc_head_fn",
+    "base": "hc_head_base",
+    "scale": "hc_head_scale",
+}
 
 _UNPACKED_EXPERT_RE = re.compile(
     r"^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$"
@@ -173,7 +202,8 @@ def canonicalize_release_key(raw_key: str) -> str:
     if key.startswith("hc_head."):
         key = "model." + key
     if key.startswith("model.hc_head."):
-        return key
+        hc_leaf = key.removeprefix("model.hc_head.")
+        return "model.hc_head." + _HC_HEAD_LEAF_RENAMES.get(hc_leaf, hc_leaf)
 
     m = _LAYER_PREFIX_RE.match(key)
     if m is None:

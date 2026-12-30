@@ -37,6 +37,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as torch_checkpoint
 from torch import Tensor
 
 from rl_engine.integrations.hy41_flash.mlite_config import (
@@ -46,6 +47,7 @@ from rl_engine.integrations.hy41_flash.mlite_config import (
 )
 
 CONTRACT = "hy41-i1-mlite-model-v1"
+HY41_ENGRAM_RMSNORM_EPS: float = float(torch.finfo(torch.float32).eps)
 _EXPERT_PROJ_NAMES = ("gate_proj", "down_proj", "up_proj")
 
 # Frozen targets refused for LoRA adaptation (matches #1470 lora_targets.py).
@@ -324,17 +326,23 @@ class Hy41EngramLayer(nn.Module):
 
         self.multi_head_embedding = _Hy41EngramTable(head_vocab_sizes, head_dim)
         self.lookup_per_head_norms = nn.ModuleList(
-            [Hy41RMSNorm(head_dim, eps=1e-6) for _ in range(self.num_hash_heads)]
+            [Hy41RMSNorm(head_dim, eps=HY41_ENGRAM_RMSNORM_EPS) for _ in range(self.num_hash_heads)]
         )
         self.value_proj = nn.Linear(engram_size, self.hidden_size, bias=True)
         self.key_projs = nn.ModuleList(
             [nn.Linear(engram_size, self.hidden_size, bias=True) for _ in range(self.hc_mult)]
         )
         self.norm_key = nn.ModuleList(
-            [Hy41RMSNorm(self.hidden_size, eps=1e-6) for _ in range(self.hc_mult)]
+            [
+                Hy41RMSNorm(self.hidden_size, eps=HY41_ENGRAM_RMSNORM_EPS)
+                for _ in range(self.hc_mult)
+            ]
         )
         self.norm_query = nn.ModuleList(
-            [Hy41RMSNorm(self.hidden_size, eps=1e-6) for _ in range(self.hc_mult)]
+            [
+                Hy41RMSNorm(self.hidden_size, eps=HY41_ENGRAM_RMSNORM_EPS)
+                for _ in range(self.hc_mult)
+            ]
         )
         self.unified_pre_gamma = nn.Parameter(torch.ones(self.hidden_size))
         self.unified_per_hc_scales = nn.ParameterList(
@@ -456,7 +464,9 @@ class Hy41EngramLayer(nn.Module):
         gates_t = torch.stack(gates, dim=2).unsqueeze(-1)
 
         val = self.value_proj(emb).float()
-        val_norm = val * torch.rsqrt(val.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        val_norm = val * torch.rsqrt(
+            val.pow(2).mean(dim=-1, keepdim=True) + HY41_ENGRAM_RMSNORM_EPS
+        )
         main_signal = (val_norm * self.unified_pre_gamma.float()).to(hidden_streams.dtype)
         branch = torch.stack(
             [main_signal.float() * sc.float() for sc in self.unified_per_hc_scales], dim=2
@@ -928,6 +938,8 @@ class Hy41RoutedExperts(nn.Module):
         self.down_proj = nn.Parameter(
             torch.empty(self.num_experts, self.latent_dim, self.intermediate_dim)
         )
+        nn.init.normal_(self.gate_up_proj, std=0.02)
+        nn.init.normal_(self.down_proj, std=0.02)
         self._lora_adapters: dict[tuple[int, str], Hy41LoraDelta] = {}
 
     def _apply_expert_proj(self, x: Tensor, weight: Tensor, expert: int, leaf: str) -> Tensor:
@@ -1169,11 +1181,13 @@ class Hy41FlashModel(nn.Module):
         *,
         providers: Hy41ProviderSlots | None = None,
         deterministic: bool = True,
+        recompute_layers: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
         self.providers = providers or Hy41ProviderSlots(mode="eager")
         self.deterministic = bool(deterministic)
+        self.recompute_layers = bool(recompute_layers)
         self.model = _Hy41TextBackbone(config, deterministic=self.deterministic)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self._lora_modules = nn.ModuleDict()
@@ -1304,6 +1318,15 @@ class Hy41FlashModel(nn.Module):
         """Run Hy4.1-flash forward and compute FP32 shifted selected-token log-probs & loss."""
         if input_ids.ndim == 1:
             input_ids = input_ids.unsqueeze(0)
+            if position_ids is not None:
+                if position_ids.ndim == 1:
+                    position_ids = position_ids.unsqueeze(0)
+                elif (
+                    position_ids.ndim == 2
+                    and position_ids.shape[0] == 3
+                    and position_ids.shape[1] == input_ids.shape[1]
+                ):
+                    position_ids = position_ids.unsqueeze(1)
         bsz, seq_len = input_ids.shape
         device = input_ids.device
 
@@ -1337,15 +1360,31 @@ class Hy41FlashModel(nn.Module):
         hidden = self.model.embed_tokens(input_ids)
         streams = self._init_streams(hidden)
         for layer in self.model.layers:
-            streams = layer(
-                streams,
-                position_ids,
-                input_ids,
-                ple_mask=ple_mask,
-                sample_mask=sample_mask,
-                seq_lens=seq_lens,
-                providers=self.providers,
-            )
+            if self.recompute_layers and torch.is_grad_enabled():
+                streams = torch_checkpoint.checkpoint(
+                    lambda s, _layer=layer: _layer(
+                        s,
+                        position_ids,
+                        input_ids,
+                        ple_mask=ple_mask,
+                        sample_mask=sample_mask,
+                        seq_lens=seq_lens,
+                        providers=self.providers,
+                    ),
+                    streams,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+            else:
+                streams = layer(
+                    streams,
+                    position_ids,
+                    input_ids,
+                    ple_mask=ple_mask,
+                    sample_mask=sample_mask,
+                    seq_lens=seq_lens,
+                    providers=self.providers,
+                )
         collapsed = self.model.hc_head(streams)
         normed = self.model.norm(collapsed)
 
@@ -1382,6 +1421,7 @@ class Hy41FlashModel(nn.Module):
 
 __all__ = [
     "CONTRACT",
+    "HY41_ENGRAM_RMSNORM_EPS",
     "Hy41CompressedIndexer",
     "Hy41DecoderLayer",
     "Hy41DenseMLP",

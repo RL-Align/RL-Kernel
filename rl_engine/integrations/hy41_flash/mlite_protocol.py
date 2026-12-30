@@ -128,6 +128,15 @@ def _forward_step(model: nn.Module, batch: Any) -> dict[str, Any]:
             labels = _roll_labels_per_sequence(labels, seq_lens)
             if loss_mask is not None and loss_mask.numel() == input_ids.numel():
                 loss_mask = _roll_mask_per_sequence(loss_mask, seq_lens)
+        if position_ids is not None:
+            if position_ids.ndim == 1:
+                position_ids = position_ids.unsqueeze(0)
+            elif (
+                position_ids.ndim == 2
+                and position_ids.shape[0] == 3
+                and position_ids.shape[1] == input_ids.numel()
+            ):
+                position_ids = position_ids.unsqueeze(1)
         return model(
             input_ids.unsqueeze(0),
             position_ids=position_ids,
@@ -310,6 +319,7 @@ def build_model(model_cfg: Hy41FlashConfig, *, impl_cfg: ImplConfig) -> Any:
         model_cfg,
         providers=providers,
         deterministic=bool(impl_cfg.deterministic),
+        recompute_layers=bool(impl_cfg.recompute),
     )
     target_dtype = torch.bfloat16 if impl_cfg.dtype == "bfloat16" else torch.float32
     model = model.to(dtype=target_dtype)
