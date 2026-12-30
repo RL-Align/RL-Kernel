@@ -85,8 +85,9 @@ def _gemm_config(device, m, n, k, a_stride, b_stride, dtype, fixed_tile=False):
     elif fixed_tile:
         # One tile for every row count: the rows are M in the forward product and the
         # input gradient, and K in the weight gradient.
+        # 8 warps: with 4, forward products with K not a multiple of 16 were slow on SM120.
         sm90 = torch.cuda.get_device_capability(device) == (9, 0)
-        bm, bn, bk, warps = 64, 128, 64, 4
+        bm, bn, bk, warps = 64, 128, 64, 8
         stages = 5 if sm90 and k >= 5 * bk else 3
     else:
         sm90 = torch.cuda.get_device_capability(device) == (9, 0)

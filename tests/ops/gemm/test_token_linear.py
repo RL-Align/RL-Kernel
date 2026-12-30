@@ -348,7 +348,7 @@ def test_fixed_tile_reaches_every_product(backend, monkeypatch):
                 torch.autograd.grad(y, (x, w), torch.ones_like(y))
         return list(tiles)
 
-    fixed, fp32 = (64, 128, 64, 4), (64, 64, 32, 4)
+    fixed, fp32 = (64, 128, 64, 8), (64, 64, 32, 4)
     for out_dtype in (torch.bfloat16, torch.float32):
         for grad in (True, False):
             # With BF16 output, a default launcher with these shapes is cached when the
