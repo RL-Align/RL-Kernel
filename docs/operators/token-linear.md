@@ -102,6 +102,11 @@ y = token_linear(x, weight, bias, fixed_tile=True)
 python -m benchmarks.operators.gemm.benchmark_token_linear --profile lingbot-vla2
 ```
 
+`rl_engine.models.lingbot_vla2.action_projections` calls it that way for the state, action and
+time layers (row 06): `time_embedding`, `suffix_embeddings` and `action_projection`. The time
+features are computed in FP32 and rounded to BF16. `time_embedding` and `suffix_embeddings` are
+graph breaks under `torch.compile`.
+
 ## Reproduce
 
 Run from the repository root. The operator check uses the WS1 reduction
