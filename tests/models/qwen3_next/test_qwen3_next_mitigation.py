@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -195,6 +196,35 @@ def test_gap_is_trainer_minus_rollout():
     assert gap["bitwise_equal_fraction"] == 0.5
     assert gap["abs_delta"]["max"] == 0.5
     assert gap["kl_k1"] == -0.25  # mean(-(trainer - rollout))
+
+
+def test_gap_refuses_nonfinite_logprobs_on_either_side():
+    # -inf vs -inf compares equal, but its delta is NaN and would poison every mean.
+    for rollout, trainer in (
+        ([[-math.inf, -1.0]], [[-math.inf, -1.0]]),
+        ([[-1.0, -1.0]], [[-1.0, math.nan]]),
+        ([[math.inf, -1.0]], [[-1.0, -1.0]]),
+    ):
+        with pytest.raises(ValueError, match="Non-finite"):
+            cases.gap_metrics(rollout, trainer)
+
+
+def test_gap_compares_fp32_bit_patterns_not_float_equality():
+    # +0.0 == -0.0 as floats, but the two FP32 patterns differ.
+    gap = cases.gap_metrics([[0.0, -1.0]], [[-0.0, -1.0]])
+    assert gap["bitwise_equal_fraction"] == 0.5
+    assert cases.gap_metrics([[0.0, -1.0]], [[0.0, -1.0]])["bitwise_equal_fraction"] == 1.0
+    # One FP32 ulp apart is a different pattern.
+    ulp = struct.unpack(
+        "<f", struct.pack("<I", struct.unpack("<I", struct.pack("<f", -1.0))[0] + 1)
+    )[0]
+    assert cases.gap_metrics([[-1.0]], [[ulp]])["bitwise_equal_fraction"] == 0.0
+
+
+def test_strict_zero_gap_gate_fails_on_signed_zero_and_nonfinite():
+    source = Path(mitigation.__file__).read_text()
+    gate = source[source.index('self.options["require_zero_gap"]') :]
+    assert 'record["gap"]["bitwise_equal_fraction"] != 1.0' in gate[:400]
 
 
 def test_stability_summary_flags_spikes_skips_and_reward_drift():

@@ -13,6 +13,7 @@ precision; the strict arm runs RL-Kernel's strict rollout and trainer.
 import math
 import random
 import re
+import struct
 
 from benchmarks.models.qwen3_next.stock_gap_cases import pair_metrics
 
@@ -319,12 +320,34 @@ def merge_agreement(parts):
 # --------------------------------------------------------------------------- step metrics
 
 
+def _fp32_bits(value):
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
 def gap_metrics(rollout_logprobs, trainer_logprobs):
     """Train-rollout gap of one step; ``delta = trainer - rollout`` per response token.
 
     The rollout side is the sampling distribution, so k1/k3 estimate KL(rollout || trainer).
+    Non-finite logprobs are refused (``-inf`` on both sides would compare equal and turn every
+    mean into NaN), and ``bitwise_equal_fraction`` counts equal FP32 bit patterns, so ``+0.0``
+    and ``-0.0`` differ. The zero-gap gate of the strict arm reads this fraction.
     """
-    return pair_metrics(rollout_logprobs, trainer_logprobs)
+    for side, rows in (("rollout", rollout_logprobs), ("trainer", trainer_logprobs)):
+        for sequence, row in enumerate(rows):
+            for position, value in enumerate(row):
+                if not math.isfinite(value):
+                    raise ValueError(
+                        f"Non-finite {side} logprob {value} at sequence {sequence}, "
+                        f"position {position}"
+                    )
+    metrics = pair_metrics(rollout_logprobs, trainer_logprobs)
+    equal = sum(
+        _fp32_bits(x) == _fp32_bits(y)
+        for x_row, y_row in zip(rollout_logprobs, trainer_logprobs, strict=True)
+        for x, y in zip(x_row, y_row, strict=True)
+    )
+    metrics["bitwise_equal_fraction"] = equal / metrics["tokens"]
+    return metrics
 
 
 def stability_summary(steps, spike_factor=GRAD_SPIKE_FACTOR):
