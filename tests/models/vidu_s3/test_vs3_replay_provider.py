@@ -29,7 +29,8 @@ def make(variant="avatar-mini", chunks=3, adapter=True, layers=2, **kw):
     if adapter:
         spec = LoRASpec(rank=4, alpha=8.0, kinds=DENSE)
         ad = init_adapter(cfg, range(layers), spec, seed=3, b_zero=False)
-    return ReplayProvider(fx, inputs, component=variant, adapter=ad, linear_fn=fake_lora, **kw)
+    kw.setdefault("linear_fn", fake_lora)
+    return ReplayProvider(fx, inputs, component=variant, adapter=ad, **kw)
 
 
 def test_profile_guard_refuses_everything_off_strict():
@@ -182,3 +183,9 @@ def test_the_version_belongs_to_the_trace_not_to_the_last_rollout():
         p.forward(v0, (1, 2), trace_version=1)
     with pytest.raises(ProviderError, match="mixes adapter versions"):
         p.forward([*v0[:1], *v1[1:]], (1, 2))
+
+
+@pytest.mark.parametrize("gemm", ["torch", "fast"])
+def test_an_unusable_gemm_is_refused_before_any_rollout(gemm):
+    with pytest.raises(ProviderError, match="gemm must be one of"):
+        make(linear_fn=None, gemm=gemm)
