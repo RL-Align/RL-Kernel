@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 import sys
 from collections import defaultdict
@@ -121,7 +122,7 @@ def check_calls(ranks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             if x["arm"] == "quant":
                 counts = tuple(x["calls"].get(n, 0) for n in labels)
                 ok = all(counts) and not any(x["calls"].get(n) for n in every - set(labels))
-                ok &= x["calls"] == ranks[0]["_calls"][key(x)]
+                ok &= x["calls"] == ranks[0]["_calls"].get(key(x))  # absent: a row rank 0 lacks
             else:
                 ok = not any(x["calls"].get(n) for n in every)
                 ok &= x["arm"] != "strict" or x["calls"].get("strict", 0) > 0
@@ -199,7 +200,8 @@ def spread(values: Iterable[float]) -> dict[str, float]:
 
 
 def ratio(pair: Sequence[float]) -> float:
-    return pair[0] / pair[1] if pair[1] else 0.0
+    """``d2 / r2``; an all-zero reference gives 0 only when nothing differs, else infinity."""
+    return pair[0] / pair[1] if pair[1] else (math.inf if pair[0] else 0.0)
 
 
 def chunk_table(rows: Iterable[Row]) -> dict[str, dict[int, dict[str, float]]]:
@@ -258,7 +260,7 @@ def other_seed_table(private: pathlib.Path, names: Iterable[str]) -> dict[int, d
         for a, b in combinations(runs, 2):
             for chunk, (x, y) in enumerate(zip(a, b, strict=True)):
                 x, y = x.double(), y.double()
-                by[chunk].append(float((x - y).square().sum() / y.square().sum()))
+                by[chunk].append(ratio((float((x - y).square().sum()), float(y.square().sum()))))
     return {c: spread(v) for c, v in sorted(by.items())}
 
 
