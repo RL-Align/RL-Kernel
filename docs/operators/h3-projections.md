@@ -62,8 +62,7 @@ TP and full-model integration are outside this candidate's contract.
 | Reusable validation harness | `rl_engine/validation/operators/h3_projection_validation.py` |
 | Operator, adapter and reference tests | `tests/ops/gemm/test_h3_projections.py`, `tests/backends/cuda/test_h3_projection_fp32.py`, `tests/reference/gemm/test_h3_projections.py` |
 
-The historical shared adapter import aliases the NVIDIA module, sharing its
-cache. Fixture/runner tests live in `tests/validation/operators/`.
+Fixture/runner tests live in `tests/validation/operators/`.
 The range downloader retrieves only the two pinned checkpoint tensors, records
 weight/index/header hashes and rejects malformed or ignored HTTP ranges.
 Activations are synthetic; a checkpoint weight is not a captured activation.
