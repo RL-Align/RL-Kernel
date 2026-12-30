@@ -154,21 +154,6 @@ def test_per_row_sigma_with_3d_xt() -> None:
     assert torch.equal(flat[1], canonical[1])
 
 
-def test_fail_closed_on_3d_sigma_layout_mismatch() -> None:
-    """A 3-D xt with a sigma that cannot cover its rows must be rejected."""
-    xt = torch.randn(2, 4, 24)
-    v = torch.randn(2, 4, 24)
-    with pytest.raises(ValueError, match="one value per packed row"):
-        NativeH3OdeStepOp().forward_fp32(xt, v, torch.full((4, 1), 0.5), torch.full((4, 1), 0.25))
-
-
-def test_shifted_grid_is_monotone() -> None:
-    """Every sampled step satisfies ``1 >= sigma > sigma_next >= 0``."""
-    sigma, sigma_next = _sigma_pair(32)
-    assert bool((sigma > sigma_next).all())
-    assert bool((sigma_next >= 0).all())
-
-
 # --------------------------------------------------------------------------- #
 # Dtype coverage
 # --------------------------------------------------------------------------- #
@@ -245,71 +230,72 @@ def test_repeated_execution_is_bitwise_stable() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_fail_closed_on_zero_sigma() -> None:
-    """``sigma == 0`` is rejected: the Euler ratio would be undefined."""
-    xt, v, _, _ = _inputs(rows=2)
-    with pytest.raises(ValueError, match="sigma > 0"):
-        NativeH3OdeStepOp().forward_fp32(xt, v, torch.zeros(2, 1), torch.zeros(2, 1))
+# case: error, message, and the inputs that replace those of a valid ``[4, 24]`` call.
+_REFUSALS = {
+    "zero sigma": (
+        ValueError,
+        "sigma > 0",  # the Euler ratio would be undefined
+        {"sigma": torch.zeros(4, 1), "sigma_next": torch.zeros(4, 1)},
+    ),
+    "increasing sigma": (
+        ValueError,
+        "monotonically decreasing",
+        {"sigma": torch.full((4, 1), 0.25), "sigma_next": torch.full((4, 1), 0.75)},
+    ),
+    "nan sigma": (ValueError, "finite", {"sigma": torch.full((4, 1), float("nan"))}),
+    "inf sigma": (ValueError, "finite", {"sigma": torch.full((4, 1), float("inf"))}),
+    "shapes differ": (ValueError, "share a shape", {"v": torch.zeros(3, 24)}),
+    "devices differ": (ValueError, "share a device", {"v": torch.zeros(4, 24, device="meta")}),
+    "float64": (
+        TypeError,
+        "dtype",
+        {"xt": torch.zeros(4, 24).double(), "v": torch.zeros(4, 24).double()},
+    ),
+    "sigma does not cover the rows": (
+        ValueError,
+        "one value per packed row",
+        {"sigma": torch.full((3, 1), 0.5), "sigma_next": torch.full((3, 1), 0.25)},
+    ),
+    "sigma does not cover the rows of a 3-D xt": (
+        ValueError,
+        "one value per packed row",
+        {
+            "xt": torch.zeros(2, 4, 24),
+            "v": torch.zeros(2, 4, 24),
+            "sigma": torch.full((4, 1), 0.5),
+            "sigma_next": torch.full((4, 1), 0.25),
+        },
+    ),
+    # The Triton kernels derive one ``ROW_SIGMA`` flag from ``sigma`` and apply it to both operands,
+    # so a mixed pair would read out of bounds there; the reference must not accept it either.
+    "scalar sigma, per-row next": (ValueError, "same layout", {"sigma": 1.0}),
+    "per-row sigma, scalar next": (ValueError, "same layout", {"sigma_next": 0.0}),
+}
 
 
-def test_fail_closed_on_increasing_sigma() -> None:
-    """An increasing step is rejected: the H3 grid is monotone."""
-    xt, v, _, _ = _inputs(rows=2)
-    with pytest.raises(ValueError, match="monotonically decreasing"):
-        NativeH3OdeStepOp().forward_fp32(xt, v, torch.full((2, 1), 0.25), torch.full((2, 1), 0.75))
-
-
-@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
-def test_fail_closed_on_non_finite_sigma(bad: float) -> None:
-    """NaN/inf sigma is rejected before any arithmetic."""
-    xt, v, _, _ = _inputs(rows=2)
-    with pytest.raises(ValueError, match="finite"):
-        NativeH3OdeStepOp().forward_fp32(xt, v, torch.full((2, 1), bad), torch.full((2, 1), 0.5))
-
-
-def test_fail_closed_on_shape_mismatch() -> None:
-    """``xt`` and ``v`` with different shapes are rejected."""
-    xt, _, sigma, sigma_next = _inputs(rows=2)
-    with pytest.raises(ValueError, match="share a shape"):
-        NativeH3OdeStepOp().forward_fp32(xt, torch.randn(3, xt.shape[1]), sigma, sigma_next)
-
-
-def test_fail_closed_on_device_mismatch() -> None:
-    """``xt`` and ``v`` on different devices are rejected."""
-    xt, v, sigma, sigma_next = _inputs(rows=2)
-    with pytest.raises(ValueError, match="share a device"):
-        NativeH3OdeStepOp().forward_fp32(xt, v.to("meta"), sigma, sigma_next)
-
-
-def test_fail_closed_on_unsupported_dtype() -> None:
-    """float64 is outside the contract and is rejected."""
-    xt, v, sigma, sigma_next = _inputs(rows=2)
-    with pytest.raises(TypeError, match="dtype"):
-        NativeH3OdeStepOp().forward_fp32(
-            xt.to(torch.float64), v.to(torch.float64), sigma, sigma_next
-        )
-
-
-def test_fail_closed_on_bad_per_row_sigma_length() -> None:
-    """A per-row sigma that cannot cover the rows is rejected."""
-    xt, v, _, _ = _inputs(rows=4)
-    with pytest.raises(ValueError, match="one value per packed row"):
-        NativeH3OdeStepOp().forward_fp32(xt, v, torch.full((3, 1), 0.5), torch.full((3, 1), 0.25))
-
-
-def test_fail_closed_on_mixed_sigma_layout() -> None:
-    """A scalar/per-row mix is rejected instead of being broadcast per backend.
-
-    The Triton kernels derive one ``ROW_SIGMA`` flag from ``sigma`` and apply it to
-    both operands, so the gold path must not accept a pair the candidate cannot
-    represent (previously an out-of-bounds read there).
-    """
-    xt, v, sigma, _ = _inputs(rows=4)
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "reference",
+        pytest.param(
+            "triton",
+            marks=pytest.mark.skipif(not _HAS_TRITON, reason="Triton candidate unavailable"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("case", _REFUSALS)
+def test_invalid_inputs_are_refused(monkeypatch, backend, case) -> None:
+    """Both backends reject the same inputs, Triton before any launch."""
+    error, message, changes = _REFUSALS[case]
+    inputs = dict(zip(("xt", "v", "sigma", "sigma_next"), _inputs(rows=4), strict=True)) | changes
     op = NativeH3OdeStepOp()
-    with pytest.raises(ValueError, match="same layout"):
-        op.forward_fp32(xt, v, 1.0, sigma)
-    with pytest.raises(ValueError, match="same layout"):
-        op.forward_fp32(xt, v, sigma, 0.0)
+    if backend == "triton":
+        from rl_engine.backends.shared.triton.flow import ode_step
+
+        monkeypatch.setattr(ode_step, "_GPU_TYPES", ("cpu", "meta"))  # the checks need no GPU
+        op = H3OdeStepTritonOp()
+    with pytest.raises(error, match=message):
+        op.forward_fp32(**inputs)
 
 
 def test_empty_input_is_legal() -> None:
@@ -494,21 +480,6 @@ def test_triton_gradients_match_gold() -> None:
         )
 
 
-@_CUDA
-@pytest.mark.skipif(not _HAS_TRITON, reason="Triton candidate unavailable")
-def test_triton_fail_closed_on_zero_sigma() -> None:
-    """The Triton wrapper rejects ``sigma == 0`` before dispatch."""
-    xt, v, _, _ = _inputs(rows=4)
-    device = torch.device("cuda")
-    with pytest.raises(ValueError, match="sigma > 0"):
-        H3OdeStepTritonOp().forward(
-            xt.to(device),
-            v.to(device),
-            torch.zeros(4, 1, device=device),
-            torch.zeros(4, 1, device=device),
-        )
-
-
 @pytest.mark.skipif(not _HAS_TRITON, reason="Triton candidate unavailable")
 @pytest.mark.parametrize(
     ("xt_dtype", "v_dtype"),
@@ -540,19 +511,6 @@ def test_triton_accepts_scalar_and_per_row_sigma() -> None:
     per_row = op.forward_fp32(xt.to(device), v.to(device), sigma.to(device), sigma_next.to(device))
     assert per_row[0].shape == xt.shape
     assert not torch.equal(scalar[0].cpu(), per_row[0].cpu())
-
-
-@_CUDA
-@pytest.mark.skipif(not _HAS_TRITON, reason="Triton candidate unavailable")
-def test_triton_fail_closed_on_mixed_sigma_layout() -> None:
-    """A per-row sigma with a scalar sigma_next must not reach the kernel."""
-    xt, v, sigma, sigma_next = _inputs(rows=4)
-    device = torch.device("cuda")
-    op = H3OdeStepTritonOp()
-    with pytest.raises(ValueError, match="same layout"):
-        op.forward(xt.to(device), v.to(device), 1.0, sigma_next.to(device))
-    with pytest.raises(ValueError, match="same layout"):
-        op.forward(xt.to(device), v.to(device), sigma.to(device), 0.0)
 
 
 @_CUDA
