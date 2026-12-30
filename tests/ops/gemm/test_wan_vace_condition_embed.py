@@ -109,25 +109,29 @@ def _wrong_inputs():
     }
 
 
-@pytest.mark.parametrize("name", _wrong_inputs())
-def test_rejects_wrong_inputs(name: str) -> None:
-    good = dict(
+def _call(fn, **changes):
+    inputs = dict(
         c=torch.zeros(1, 96, 2, 4, 6, dtype=BF16),
         w=torch.zeros(8, 96, 1, 2, 2, dtype=BF16),
         b=torch.zeros(8, dtype=BF16),
         seq_len=12,
     )
+    inputs.update(changes)
+    return fn(inputs["c"], inputs["w"], inputs["b"], seq_len=inputs["seq_len"])
 
-    def call(fn, c, w, b, seq_len):
-        return fn(c, w, b, seq_len=seq_len)
 
-    assert call(validate_wan_vace_condition, **good) == 12
+def test_unchanged_inputs_are_valid() -> None:
+    """The inputs that ``test_rejects_wrong_inputs`` changes pass the validator."""
+    assert _call(validate_wan_vace_condition) == 12
     with pytest.raises(ValueError, match="requires CUDA"):
-        call(wvc.wan_vace_condition_embed, **good)
+        _call(wvc.wan_vace_condition_embed)
 
+
+@pytest.mark.parametrize("name", _wrong_inputs())
+def test_rejects_wrong_inputs(name: str) -> None:
     error, match, wrong = _wrong_inputs()[name]
     with pytest.raises(error, match=match):
-        call(wvc.wan_vace_condition_embed, **{**good, **wrong})
+        _call(wvc.wan_vace_condition_embed, **wrong)
 
 
 def test_padding_is_appended_zeros() -> None:

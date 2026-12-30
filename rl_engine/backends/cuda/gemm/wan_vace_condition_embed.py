@@ -39,6 +39,10 @@ def wan_vace_condition_embed(
     takes another backward kernel, and its gradients can have other bits: runs that must agree
     use the same ``out_dtype``.
 
+    The tier covers the weight gradient as returned, in BF16. Before that cast its error grows
+    with the number of tokens in the batch and can exceed the FP32 tier. Training this weight,
+    or summing its gradient in FP32 over ranks, needs the FP32 backward.
+
     Do not change the output in place. Without padding it is a view that autograd protects.
     """
     validate_wan_vace_condition(condition, weight, bias, seq_len=seq_len)
