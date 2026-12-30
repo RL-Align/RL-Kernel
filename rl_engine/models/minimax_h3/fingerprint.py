@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import struct
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -265,6 +266,16 @@ def expected_tensor_table(config: Mapping[str, Any]) -> dict[str, tuple[str, tup
     return {
         name: (_SAFETENSORS_DTYPE[_precision_of(name)], shape) for name, shape in shapes.items()
     }
+
+
+def compact_json(value: Any, **options: Any) -> str:
+    """``value`` as indented JSON with every innermost list and object on one line."""
+
+    return re.sub(
+        r"[\[{][^\[\]{}]*[\]}]",
+        lambda m: re.sub(r"\n *", "", m[0].replace(",\n", ", \n")),
+        json.dumps(value, indent=1, **options),
+    )
 
 
 def _sha(payload: Any) -> str:
