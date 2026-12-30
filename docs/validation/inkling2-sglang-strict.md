@@ -154,9 +154,9 @@ fraction 0.55, at most 64 running requests), diagnostics off, 129 tokens per req
 | native TP4 | 7.5 | 9.1 | 11.8 | 13.0 GB |
 
 A 2-step Miles run on 8×B200 (strict trainer, v3, four engines of 2 GPUs, decode CUDA graphs)
-gave 0 mismatches between the trainer's recompute and the rollout logprobs over 1,491,019 tokens.
-The digests of the weight sync after step 0 matched on every rank of the four engines; the
-initial sync of a run is not covered by that check.
+gave 0 mismatches between the trainer's recompute and the rollout logprobs over 1,485,294 tokens.
+The digests of both weight syncs, the initial one and the one after step 0, matched the trainer's
+on every rank of the four engines (text weights; SGLang does not report the vision tensors).
 
 Strict tensor parallelism saves memory first: a single request is slower than on one GPU, and 64
 concurrent requests take 0.87x (TP2) and 0.76x (TP4) of the TP1 step. H100 not run.
