@@ -112,6 +112,37 @@ def test_vllm_ffn_npu_rejects_bias(monkeypatch, projection, entry):
             operator(module, torch.zeros(2, 4))
 
 
+def test_vllm_unbound_npu_ffn_uses_packed_projection(monkeypatch):
+    import torch.nn.functional as F
+
+    calls = []
+
+    def linear(inputs, weight):
+        assert weight.is_contiguous()
+        calls.append(tuple(weight.shape))
+        return F.linear(inputs, weight)
+
+    monkeypatch.setattr(vllm_operators, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_operators, "_vllm_tp_coordinates", lambda: (1, 0, None))
+    monkeypatch.setattr(ascend_ffn, "_validate_npu_tensor", lambda *_: None)
+    monkeypatch.setattr(ascend_ffn, "_gemm", lambda: SimpleNamespace(linear=linear))
+    monkeypatch.setattr(ascend_ffn, "_swiglu", lambda: lambda g, u: F.silu(g) * u)
+    handle = SimpleNamespace(provenance={}, get=lambda *args, **kwargs: ascend_ffn.Qwen3FFNOp())
+    operator = VllmFFNOperator(handle)
+    hidden = torch.randn(3, 4)
+    fused = torch.randn(4, 12).t()
+    down = torch.randn(4, 6)
+    module = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(weight=fused), down_proj=SimpleNamespace(weight=down)
+    )
+    gate, up = ascend_ffn._split_gate_up(fused, "gate_up_proj")
+    assert not gate.is_contiguous() and not up.is_contiguous()
+    expected = F.linear(F.silu(F.linear(hidden, gate)) * F.linear(hidden, up), down)
+    torch.testing.assert_close(operator(module, hidden), expected)
+    assert calls == [(12, 4), (4, 6)]
+    assert operator.provenance["execution"]["gate_up_projection"] == "packed_single_launch"
+
+
 def test_vllm_ffn_npu_provenance_and_packed_path(monkeypatch):
     class FakeOp:
         def prepare_packed_inference(self, fused, down, *, tp_group):
@@ -158,7 +189,7 @@ def test_vllm_ffn_npu_provenance_and_packed_path(monkeypatch):
     assert out.shape == hidden.shape
     assert operator.provenance["execution"]["runtime_platform"] == "npu"
     assert operator.provenance["execution"]["actual_backend"] == ("rlkernel.ascend.det_gemm_swiglu")
-    assert operator.provenance["execution"]["gate_up_projection"] == "separate_linear"
+    assert operator.provenance["execution"]["gate_up_projection"] == "packed_single_launch"
 
 
 @pytest.mark.parametrize(
@@ -186,10 +217,17 @@ def test_ascend_packed_fullgraph_and_observer(monkeypatch):
     monkeypatch.setattr(ascend_ffn, "_PACKED_INFERENCE_OBSERVERS", [])
     ascend_ffn.register_packed_inference_observer(lambda: events.append("completed"))
     monkeypatch.setattr(ascend_ffn, "_validate_npu_tensor", lambda *_: None)
-    monkeypatch.setattr(ascend_ffn, "_gemm", lambda: SimpleNamespace(linear=F.linear))
+    calls = []
+
+    def linear(activations, weight):
+        assert weight.is_contiguous()
+        calls.append(tuple(weight.shape))
+        return F.linear(activations, weight)
+
+    monkeypatch.setattr(ascend_ffn, "_gemm", lambda: SimpleNamespace(linear=linear))
     monkeypatch.setattr(ascend_ffn, "_swiglu", lambda: lambda g, u: F.silu(g) * u)
     hidden = torch.randn(3, 4)
-    fused = torch.randn(12, 4)
+    fused = torch.randn(4, 12).t()
     down = torch.randn(4, 6)
     gate, up = fused.chunk(2)
     expected = F.linear(F.silu(F.linear(hidden, gate)) * F.linear(hidden, up), down)
@@ -197,6 +235,7 @@ def test_ascend_packed_fullgraph_and_observer(monkeypatch):
     with pytest.raises(ValueError, match="equal gate/up"):
         torch.ops.rl_kernel.qwen3_ffn_packed_inference_ascend(hidden, fused[:-1], down, True)
     torch.testing.assert_close(packed(hidden, fused, down), expected)
+    assert calls == [(12, 4), (4, 6)]
     assert not events
     compiled = torch.compile(packed, backend="eager", fullgraph=True)
     for _ in range(2):

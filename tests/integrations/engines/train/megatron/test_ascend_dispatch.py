@@ -135,7 +135,7 @@ def test_npu_attention_rejects_tensor_parallel(monkeypatch):
         operator(SimpleNamespace(), query, query, query, attention_mask=None)
 
 
-def test_npu_ffn_uses_separate_ascend_linears(monkeypatch):
+def test_npu_ffn_uses_packed_ascend_linear(monkeypatch):
     calls = []
 
     class Gemm:
@@ -171,10 +171,28 @@ def test_npu_ffn_uses_separate_ascend_linears(monkeypatch):
 
     output, bias = operator(module, hidden)
 
-    assert calls == [(5, 4), (5, 4), (4, 5)]
+    assert calls == [(10, 4), (4, 5)]
     assert bias is None
     assert output.shape == (2, 1, 4)
     assert operator.provenance["execution"]["actual_backend"] == ("rlkernel.ascend.det_gemm_swiglu")
+
+
+@pytest.mark.parametrize(
+    "shape, message",
+    [((2, 5, 4), "two-dimensional"), ((9, 4), "equal"), ((0, 4), "non-empty")],
+)
+def test_npu_ffn_rejects_invalid_packed_weight_before_gemm(monkeypatch, shape, message):
+    monkeypatch.setattr(megatron_operators, "_is_npu_tensor", lambda tensor: True)
+    monkeypatch.setattr(megatron_operators, "_megatron_parallel_state", _parallel_state)
+    operator = MegatronFFNOperator(handle=SimpleNamespace(provenance={}))
+    monkeypatch.setattr(operator, "_npu_gemm", lambda: pytest.fail("invalid weight reached GEMM"))
+    module = SimpleNamespace(
+        config=SimpleNamespace(gated_linear_unit=True),
+        linear_fc1=SimpleNamespace(weight=torch.empty(shape)),
+        linear_fc2=SimpleNamespace(weight=torch.empty(4, 5)),
+    )
+    with pytest.raises(RuntimeError, match=message):
+        operator(module, torch.ones(2, 1, 4))
 
 
 def _install_fake_megatron(monkeypatch, tp_world: int = 1):
@@ -372,10 +390,7 @@ def _install_fake_transformer_block(monkeypatch):
 
 
 def test_megatron_install_joins_attention_hooks_and_rolls_back_block_norm(monkeypatch):
-    from rl_engine.integrations.common.state import (
-        clear_active_integration,
-        get_active_integration,
-    )
+    from rl_engine.integrations.common.state import clear_active_integration, get_active_integration
     from rl_engine.runtime.plan import IntegrationPlan
 
     TransformerBlock = _install_fake_transformer_block(monkeypatch)
@@ -509,10 +524,7 @@ def _install_full_fake_megatron_for_rollback(monkeypatch):
 def test_megatron_install_rolls_back_all_patches_hooks_and_markers_on_partial_failure(monkeypatch):
     import rl_engine.backends.ascend.gemm.det_gemm as det_gemm
     import rl_engine.backends.ascend.logprob.logp as logp_mod
-    from rl_engine.integrations.common.state import (
-        clear_active_integration,
-        get_active_integration,
-    )
+    from rl_engine.integrations.common.state import clear_active_integration, get_active_integration
     from rl_engine.runtime.plan import IntegrationPlan
 
     fake = _install_full_fake_megatron_for_rollback(monkeypatch)
@@ -773,10 +785,7 @@ def test_record_installed_hook_rollback_persistence_error_does_not_mask_original
 def test_megatron_install_rollback_persistence_error_preserves_original_exception(monkeypatch):
     import rl_engine.backends.ascend.gemm.det_gemm as det_gemm
     import rl_engine.backends.ascend.logprob.logp as logp_mod
-    from rl_engine.integrations.common.state import (
-        clear_active_integration,
-        get_active_integration,
-    )
+    from rl_engine.integrations.common.state import clear_active_integration, get_active_integration
     from rl_engine.runtime.plan import IntegrationPlan
 
     fake = _install_full_fake_megatron_for_rollback(monkeypatch)
