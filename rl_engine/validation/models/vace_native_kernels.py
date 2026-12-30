@@ -68,8 +68,8 @@ def check_kernel_errors(errors: Mapping[str, Any]) -> None:
 def join_limits(limits: Mapping[str, Any]) -> dict[str, Any]:
     """Limits whose error over RMS is twice the largest one of all cards and kernels.
 
-    The relative L2 limits stay. Limits of other cases than those of the kernel errors come back
-    unchanged. Joined limits give themselves again.
+    The relative L2 limits and ``spread`` stay those of the recorded runs. Limits of other cases
+    than those of the kernel errors come back unchanged. Joined limits give themselves again.
     """
     raw = KERNEL_ERRORS.read_bytes()
     errors = json.loads(raw)

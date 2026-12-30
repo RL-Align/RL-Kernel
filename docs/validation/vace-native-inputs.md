@@ -99,7 +99,19 @@ for i in 2 3 4; do
     $ENGINE_PYTHON $tool diffusers --model $MODEL --set $OUT/set --out $OUT/runs/$i
 done
 $ENGINE_PYTHON $tool finish --set $OUT/set --runs $OUT/runs
+
+kernels="-m tools.validation.models.vace_native_kernels"
+for i in 1 2; do
+    $ENGINE_PYTHON $kernels measure --model $MODEL --set $OUT/set --out $OUT/kernels/$i
+done
+$ENGINE_PYTHON $kernels merge --set $OUT/set --runs $OUT/kernels --out $OUT/kernels.json
+$ENGINE_PYTHON $kernels join --set $OUT/set --errors $OUT/kernels.json --b200 $B200_ERRORS \
+    --out rl_engine/validation/models/vace_native_kernels.json
 ```
+
+`measure` runs `diffusers_bf16` with each attention kernel of PyTorch. `$B200_ERRORS` is
+[`native-errors.json`](https://github.com/Andzy324/RL-Kernel/blob/f29f55d2df6e7583adb6175ca84c1633c90326f9/evidence/vace/native-errors.json),
+which `join` checks by its SHA-256.
 
 No command replaces an existing output. For the runs that stored their tensors, `finish` computes the
 velocity differences between the arms again from those tensors, and stops if they differ. It also
@@ -124,8 +136,8 @@ and with the adapter.
 - **Repeats** — Four processes of `diffusers` gave equal velocity and hint errors at every step. The
   errors of the two blocks differ between processes, in relative L2 by at most 1.9e-4 without and
   1.7e-3 with the adapter, and in the largest error over RMS by at most 0.057 and 0.27. With one
-  process instead of four, a limit for the error over RMS could be up to 21 % lower, and one for the
-  relative L2 up to 0.5 % lower.
+  process instead of four, the largest error over RMS of flash could be up to 21 % lower, and a limit
+  for the relative L2 up to 0.5 % lower.
 - **Log-probability** — The recipe's sampler step and its trainer step, both with the adapter, give
   exactly the recorded value at all 36 steps.
 - **vLLM-Omni** — It does not repeat the bits of Diffusers: velocity and hints differ at every step.
@@ -135,9 +147,23 @@ and with the adapter.
 ## Limits and what they refuse
 
 [`vace-native-limits.json`](vace-native-limits.json) has the limits. A limit is twice the largest
-difference between `diffusers_bf16` and `diffusers_fp32`, one for each tensor name over all recorded
-steps, branches, fixtures and processes, separate with and without the adapter. Each tensor has a
-limit for the relative L2 and one for the largest error over the RMS of the reference.
+difference between BF16 and FP32 in native Diffusers, one for each tensor name over all recorded
+steps, branches, fixtures and processes, separate with and without the adapter. Each tensor has two
+limits, from different runs:
+
+- **Relative L2** — from the recorded `diffusers_bf16`, which uses flash.
+- **Largest error over the RMS of the reference** — from native BF16 with flash, memory-efficient and
+  cuDNN attention on two cards. `maximum` of each tensor names the card and the kernel of the largest
+  error.
+
+| Card | Source | Tensors | Processes |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition | the recorded set, and `measure` | all | flash 4 recorded and 2 or 4 new, others 2 or 4 |
+| NVIDIA B200 | [Andzy324](https://github.com/Andzy324/RL-Kernel/tree/f29f55d2df6e7583adb6175ca84c1633c90326f9/evidence/vace) | the two blocks | 1 for each kernel |
+
+`rl_engine/validation/models/vace_native_kernels.json` has the largest error of each tensor, card and
+kernel, and the SHA-256 of each source. The file from the B200 does not name its card; the name comes
+from the RFC. Velocity and hints have no data from the B200, and `no_data` in the limits says so.
 
 | Limits, relative L2 | Without adapter | With adapter |
 | --- | --- | --- |
@@ -147,12 +173,15 @@ limit for the relative L2 and one for the largest error over the RMS of the refe
 | Block input gradients | 0.0084 to 0.0172 | 0.0090 to 0.0161 |
 | Block weight gradients | 0.0036 to 0.0550 | 0.0090 to 0.0413 |
 
-**All three fixtures set the limits, and none is held out.** The limits belong to this card, driver
-and these versions.
+**All three fixtures set the limits, and none is held out.** The comparison accepts references from
+these two cards, with the recorded versions and any of the three kernels for BF16. All results must
+come from one card. It refuses other cards, and velocity and hints on the B200. It does not check
+the driver of a B200, because the source does not state it.
 
-The next table counts how often a wrong result is refused. The errors are in `controls` and
-`other_step` in `report` of `metrics.json`. Those of the missing adapter come from the stored
-tensors of the arms with and without it. The 72 places are 36 steps in two CFG branches.
+The next table counts how often a wrong result is refused. Each refused result fails the relative L2.
+The errors are in `controls` and `other_step` in `report` of `metrics.json`. Those of the missing
+adapter come from the stored tensors of the arms with and without it. The 72 places are 36 steps in
+two CFG branches.
 
 | Wrong result | Compared | Refused, without adapter | With adapter |
 | --- | --- | ---: | ---: |
@@ -161,7 +190,7 @@ tensors of the arms with and without it. The 72 places are 36 steps in two CFG b
 | The other CFG branch | velocity | 10 of 72 | 10 of 72 |
 | The other CFG branch | at least one hint | 55 of 72 | 60 of 72 |
 | Adapter left out | velocity | | 1 of 72 |
-| Adapter left out, one step of each fixture | hint tensors | | 22 of 45 |
+| Adapter left out, one step of each fixture | hint tensors | | 21 of 45 |
 | Adapter left out, six steps | block outputs and input gradients | | 54 of 54 |
 | Hint scale 0.9 inside the operator | velocity | **1 of 72** | **1 of 72** |
 | Two middle hints swapped where the main chain adds them | velocity | **2 of 72** | **2 of 72** |
@@ -173,18 +202,8 @@ The hints and blocks do not show the last two rows either: the hints are recorde
 and the block replays do not contain the scaled addition. Row 05 of the RFC is to test that
 addition. Another scale as *declared input* is refused by the comparison of `hint_scales`.
 
-**A correct result can fail the error over RMS of a block tensor.** The four processes of `diffusers`
-share one `capture`. After a second `capture` of `recipe` on the same card, one new process of
-`diffusers` was itself above these limits for 2 of 390 block tensors and steps without the adapter,
-and for 0 of 246 with it:
-
-| Tensor | Step | Error over RMS | Limit | Relative L2 | Limit |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `blocks.14.weight_grad.attn1.to_q.bias` | 14 | 0.236 | 0.216 | 0.0098 | 0.0156 |
-| `vace_blocks.7.weight_grad.norm2.weight` | 18 | 0.673 | 0.510 | 0.0200 | 0.0240 |
-
-In both, one element of 1536 is above the limit. Moving only the largest element of each stored
-tensor by one BF16 step has the same effect for 14 of 636 block tensors and steps, and the relative
-L2 stays within its limit there too. The limits follow the rule of the RFC, and the comparison makes
-no exception. A row that meets this case reports it: only the error over RMS fails, in one element,
-and the relative L2 is within its limit.
+**Held-out runs stay within the limits.** The limits over RMS were built again without one kernel of
+one card, without one kernel on both cards, and without one card. None of the errors left out was
+above them. The largest was 0.96 of its limit, without the B200. Without the RTX PRO 6000, velocity
+and hints have no limit over RMS, so that case is not tested. The relative L2 limits stayed the same
+in this test, and no run was above them.
