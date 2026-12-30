@@ -34,10 +34,16 @@ def _query_mask(prefix_valid: torch.Tensor, own_tokens: int) -> torch.Tensor:
     return mask
 
 
-def _require(x: torch.Tensor, name: str, shape: tuple[int, ...], like: torch.Tensor) -> None:
+def _require(
+    x: torch.Tensor,
+    name: str,
+    shape: tuple[int, ...],
+    like: torch.Tensor,
+    owner: str = "action_attention",
+) -> None:
     if x.shape != shape or x.dtype != torch.float32 or x.device != like.device or x.numel() == 0:
         raise ValueError(
-            f"action_attention: {name} must be a nonempty FP32 {list(shape)} tensor on "
+            f"{owner}: {name} must be a nonempty FP32 {list(shape)} tensor on "
             f"{like.device}, got {x.dtype} {list(x.shape)} on {x.device}"
         )
 
