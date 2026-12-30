@@ -125,7 +125,7 @@ def add_arguments(parser, *, dtypes, default_dtypes, shape, default_shapes, warm
     return parser
 
 
-def run(args, *, module, make_ops, native_method, kernels, methodology, make_case) -> dict:
+def run(args, *, module, make_ops, kernels, methodology, make_case) -> dict:
     """Check and time every (dtype, shape, mode).
 
     ``make_ops()`` returns the native and the CUDA operator. ``make_case(native, candidate,
@@ -140,7 +140,6 @@ def run(args, *, module, make_ops, native_method, kernels, methodology, make_cas
     with torch.cuda.device(device):
         profiler = PerformanceProfiler(device=device, warmup=args.warmup, repeat=args.repeat)
         native, candidate = make_ops()
-        reference = getattr(native, native_method)
         report = {
             "backends": {
                 name: {
@@ -156,7 +155,7 @@ def run(args, *, module, make_ops, native_method, kernels, methodology, make_cas
                         "native",
                         "pytorch",
                         native,
-                        f"{reference.__module__}.{reference.__qualname__}",
+                        f"{native.__module__}.{native.forward.__qualname__}",
                     ),
                 )
             },

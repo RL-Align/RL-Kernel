@@ -88,7 +88,6 @@ def run_benchmark(args):
         args,
         module="benchmarks.operators.conditioning.benchmark_conditioning_noise_mix",
         make_ops=lambda: (NativeConditioningNoiseMixOp(), ConditioningNoiseMixCudaOp()),
-        native_method="_mix",
         kernels=(
             "rl_engine._C.conditioning_noise_mix_forward+"
             "rl_engine._C.conditioning_noise_mix_backward"

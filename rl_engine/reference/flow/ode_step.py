@@ -85,8 +85,9 @@ def _check_sigma_layout(sigma: Tensor, sigma_next: Tensor) -> None:
 def _check_sigma_values(sigma: Tensor, sigma_next: Tensor) -> None:
     """Reject geometry the pinned H3 shifted grid can never produce.
 
-    One folded predicate keeps this identical to the Triton wrapper, so a caller
-    sees the same rejection whichever backend resolves.
+    The Triton wrapper uses it too, so a caller sees the same rejection whichever
+    backend resolves. The predicates are folded on device and read once: a single
+    host sync per call (the operator runs inside the per-step flow loop).
     """
     ok = (
         torch.isfinite(sigma)

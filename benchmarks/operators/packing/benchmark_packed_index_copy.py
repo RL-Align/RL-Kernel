@@ -112,7 +112,6 @@ def run_benchmark(args):
         args,
         module="benchmarks.operators.packing.benchmark_packed_index_copy",
         make_ops=_make_ops,
-        native_method="_copy",
         kernels="rl_engine._C.packed_index_copy_forward+rl_engine._C.packed_index_copy_backward",
         methodology={
             "cast_policy": "sources cast to text dtype before indexed copy; gradients cast back",

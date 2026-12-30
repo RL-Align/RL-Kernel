@@ -62,17 +62,19 @@ class NativeConditioningNoiseMixOp:
     def __call__(self, sample: Tensor, timestep: float | Tensor, noise: Tensor) -> Tensor:
         return self.forward(sample, timestep, noise)
 
-    def forward(self, sample: Tensor, timestep: float | Tensor, noise: Tensor) -> Tensor:
-        return self._mix(sample, timestep, noise, dtype=sample.dtype)
-
     def forward_fp32(self, sample: Tensor, timestep: float | Tensor, noise: Tensor) -> Tensor:
-        return self._mix(sample, timestep, noise, dtype=torch.float32)
+        return self.forward(sample, timestep, noise, dtype=torch.float32)
 
-    @staticmethod
-    def _mix(
-        sample: Tensor, timestep: float | Tensor, noise: Tensor, *, dtype: torch.dtype
+    def forward(
+        self,
+        sample: Tensor,
+        timestep: float | Tensor,
+        noise: Tensor,
+        *,
+        dtype: torch.dtype | None = None,
     ) -> Tensor:
         _validate_inputs(sample, timestep, noise)
+        dtype = dtype or sample.dtype
         sample, noise = sample.to(dtype=dtype), noise.to(dtype=dtype)
         time = _prepare_timestep(sample, timestep)
         time = time.reshape((-1,) + (1,) * (sample.ndim - 1))

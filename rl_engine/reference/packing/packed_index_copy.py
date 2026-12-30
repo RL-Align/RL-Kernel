@@ -65,25 +65,11 @@ class NativePackedIndexCopyOp:
 
     op_class = "elementwise"
 
-    def __call__(
-        self,
-        text: Tensor,
-        video: Tensor,
-        audio: Tensor,
-        text_indices: Tensor,
-        video_indices: Tensor,
-        audio_indices: Tensor,
-        sequence_length: int,
-    ) -> Tensor:
-        return self.forward(
-            text,
-            video,
-            audio,
-            text_indices,
-            video_indices,
-            audio_indices,
-            sequence_length,
-        )
+    def __call__(self, *args, **kwargs) -> Tensor:
+        return self.forward(*args, **kwargs)
+
+    def forward_fp32(self, *args, **kwargs) -> Tensor:
+        return self.forward(*args, **kwargs, dtype=torch.float32)
 
     def forward(
         self,
@@ -94,51 +80,10 @@ class NativePackedIndexCopyOp:
         video_indices: Tensor,
         audio_indices: Tensor,
         sequence_length: int,
-    ) -> Tensor:
-        return self._copy(
-            text,
-            video,
-            audio,
-            text_indices,
-            video_indices,
-            audio_indices,
-            sequence_length,
-            dtype=text.dtype,
-        )
-
-    def forward_fp32(
-        self,
-        text: Tensor,
-        video: Tensor,
-        audio: Tensor,
-        text_indices: Tensor,
-        video_indices: Tensor,
-        audio_indices: Tensor,
-        sequence_length: int,
-    ) -> Tensor:
-        return self._copy(
-            text,
-            video,
-            audio,
-            text_indices,
-            video_indices,
-            audio_indices,
-            sequence_length,
-            dtype=torch.float32,
-        )
-
-    @staticmethod
-    def _copy(
-        text: Tensor,
-        video: Tensor,
-        audio: Tensor,
-        text_indices: Tensor,
-        video_indices: Tensor,
-        audio_indices: Tensor,
-        sequence_length: int,
         *,
-        dtype: torch.dtype,
+        dtype: torch.dtype | None = None,
     ) -> Tensor:
+        """Pack in ``dtype``, by default the dtype of ``text``."""
         _validate_inputs(
             text,
             video,
@@ -149,7 +94,9 @@ class NativePackedIndexCopyOp:
             sequence_length,
         )
         _validate_indices((text_indices, video_indices, audio_indices), sequence_length)
-        text, video, audio = (source.to(dtype=dtype) for source in (text, video, audio))
+        text, video, audio = (
+            source.to(dtype=dtype or text.dtype) for source in (text, video, audio)
+        )
         packed = text.new_zeros((text.shape[0], sequence_length, text.shape[2]))
         # Match the pinned Diffusers packed-input path and its cast boundary.
         packed = packed.index_copy(1, text_indices, text)
