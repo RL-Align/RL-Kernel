@@ -126,6 +126,10 @@ def test_projection_and_gradients(backend, m, k, n, bias_dtype):
         inputs.append(torch.randn(n, device="cuda", generator=gen, dtype=bias_dtype))
     for t in inputs:
         t.requires_grad_()
+    if backend == "quack" and n == 1:
+        with pytest.raises(ValueError, match="output row stride.*N=1 "):
+            token_linear(*inputs, backend=backend, out_dtype=torch.float32)
+        return
     ref_inputs = [t.detach().double().requires_grad_() for t in inputs]
     ref = F.linear(*ref_inputs)
     pre = token_linear(*inputs, backend=backend, out_dtype=torch.float32)
@@ -383,7 +387,7 @@ def test_rows_and_split_weights_keep_bits(backend, k, n, has_bias):
         )
 
     together = per_row(slice(None))
-    for count in (1, 51, 286, 768):
+    for count in (1, 51, 200, 286, 768, 800):
         rows = slice(700, 700 + count)
         for alone, batched in zip(per_row(rows), together, strict=True):
             _same_bits(alone, batched[rows])
