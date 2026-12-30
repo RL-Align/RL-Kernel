@@ -22,6 +22,10 @@ failed run with the same seed; both runs reported):
   ``not_matched``, ``not_trusted``: ``needs_owner``, the queue stops until ``requeue`` or
   ``retain`` (with a reason).
 
+``start`` keeps the order of ``next`` when it is called directly: it refuses while another cell is
+running or waits for its owner, and refuses an arm before its seed's B0 has ended. ``finish-eval``
+adds the evaluation scores to ``run_record.json``, which was captured when the training ended.
+
 Nothing is deleted: every attempt keeps its run directory and is listed in ``comparison.json``,
 the file task 21 reads. Run directories: ``<root>/runs/<run id>/`` (``run_arm``'s layout plus
 ``manifest.json``).
@@ -56,7 +60,11 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from rl_engine.integrations.orchestrators.areal.experiments.outcome import full_plan, matching
+from rl_engine.integrations.orchestrators.areal.experiments.outcome import (
+    capture,
+    full_plan,
+    matching,
+)
 from rl_engine.integrations.orchestrators.areal.experiments.outcome.full_plan import (
     NATIVE,
     PRESET_ARM,
@@ -449,7 +457,8 @@ def next_item(queue: Queue, view: ProtocolView) -> dict[str, Any] | None:
                         "cell": cell.cell_id,
                         "run_id": ended["run_id"],
                         "note": f"evaluation incomplete after {ev['tries']} tries "
-                        f"({ev.get('files')}/{ev.get('expected')} files)",
+                        f"({ev.get('files')}/{ev.get('expected')} files)"
+                        + (f": {ev['problem']}" if ev.get("problem") else ""),
                     }
                 return {
                     "kind": "eval",
@@ -483,12 +492,26 @@ def reference_dir(queue: Queue, state: Mapping[str, Any], cell: Cell) -> str | N
     return None if run is None else str(queue.run_dir(run))
 
 
+def start_problem(queue: Queue, state: Mapping[str, Any], cell: Cell) -> str | None:
+    """Why ``cell`` may not start now, by the rules of ``next_item``; ``None`` if it may."""
+
+    own = cell_state(state, cell.cell_id)["state"]
+    if own != "pending":
+        return f"{cell.cell_id} is {own}, not pending"
+    for other in queue.cells():
+        if (busy := cell_state(state, other.cell_id)["state"]) in ("running", "needs_owner"):
+            return f"{cell.cell_id} cannot start: {other.cell_id} is {busy}"
+    if cell.arm != NATIVE and cell_state(state, cell.native_cell_id)["state"] == "pending":
+        return f"{cell.cell_id} cannot start: its native cell {cell.native_cell_id} has not ended"
+    return None
+
+
 def start(queue: Queue, cell_id: str) -> dict[str, Any]:
     cell = queue.cell(cell_id)
     with queue.locked() as state:
+        if problem := start_problem(queue, state, cell):
+            raise SystemExit(f"[full] {problem}")
         info = cell_state(state, cell_id)
-        if info["state"] != "pending":
-            raise SystemExit(f"[full] {cell_id} is {info['state']}, not pending")
         attempt = len(info["attempts"]) + 1
         rid = full_plan.run_id(cell.phase, cell.arm, cell.seed, attempt)
         if queue.run_dir(rid).exists():
@@ -542,16 +565,34 @@ def finish(queue: Queue, run_id: str, view: ProtocolView) -> dict[str, Any]:
     return attempt
 
 
+def refresh_evals(run_dir: Path) -> tuple[int, str | None]:
+    """Put the evaluation scores into ``run_record.json``: (scores, why a file is unreadable).
+
+    Only ``evals`` changes. The number is that of the record, so the queue never calls an
+    evaluation done that the report cannot see.
+    """
+
+    try:
+        evals = capture.read_evals(run_dir / "eval")
+    except (KeyError, TypeError, ValueError) as exc:
+        return 0, f"unreadable evaluation file: {type(exc).__name__}: {exc}"
+    record = _read(run_dir / "run_record.json")
+    if record is None:
+        return 0, "no run_record.json"
+    _write(run_dir / "run_record.json", {**record, "evals": evals})
+    return sum(len(points) for points in evals.values()), None
+
+
 def finish_eval(queue: Queue, run_id: str, view: ProtocolView) -> dict[str, Any]:
-    run_dir = queue.run_dir(run_id)
-    files = len(list((run_dir / "eval").rglob("step_*.json"))) if (run_dir / "eval").is_dir() else 0
     with queue.locked() as state:
         cell, index = _cell_of_run(queue, state, run_id)
         attempt = cell_state(state, cell.cell_id)["attempts"][index]
         expected = _eval_expected_files(view, int(attempt.get("steps") or 0))
+        files, problem = refresh_evals(queue.run_dir(run_id))
         ev = dict(state.setdefault("evals", {}).get(run_id) or {})
         ev.update(
             files=files,
+            problem=problem,
             expected=expected,
             tries=int(ev.get("tries") or 0) + 1,
             done=files >= expected,
@@ -1021,7 +1062,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "finish-eval":
         ev = finish_eval(queue, args.run_id, view)
-        print(f"[full] eval {args.run_id}: {ev['files']}/{ev['expected']} files")
+        note = f" ({ev['problem']})" if ev["problem"] else ""
+        print(f"[full] eval {args.run_id}: {ev['files']}/{ev['expected']} files{note}")
         return 0
     if args.command in ("requeue", "retain"):
         info = owner_decision(
@@ -1063,8 +1105,10 @@ __all__ = [
     "next_item",
     "owner_decision",
     "primary_run",
+    "refresh_evals",
     "seed_filter",
     "start",
+    "start_problem",
     "transition",
     "write_comparison",
     "write_manifest",

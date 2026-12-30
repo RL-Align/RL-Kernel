@@ -371,7 +371,7 @@ def _fake_run(
     for k in range(evals):
         p = run_dir / "eval" / f"b{k % 3}" / f"step_{k:05d}.json"
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("{}")
+        p.write_text(json.dumps({"updates": k, "score": 0.5}))
 
 
 def _run(queue, view, **kwargs):
@@ -404,6 +404,27 @@ def test_queue_runs_pairs_in_order_and_resumes(tmp_path, view):
     manifest = json.loads((queue.run_dir("full_async-B0-s1") / "manifest.json").read_text())
     assert manifest["schema"] == fc.MANIFEST_SCHEMA and manifest["pair"] is None
     assert manifest["outcome"] == "done" and manifest["selection_arms"] == ["B1"]
+
+
+def test_start_keeps_the_queue_order_when_called_directly(tmp_path, view):
+    queue = fc.Queue(tmp_path)
+    fc.init(queue, _plan(view))
+    # An arm before its seed's B0: refused, and nothing is recorded.
+    with pytest.raises(SystemExit, match="native cell full_async-B0-s1 has not ended"):
+        fc.start(queue, "full_async-B1-s1")
+    assert queue.state()["cells"] == {}
+    # A second cell while one is running: refused, also a B0 cell of another seed.
+    fc.start(queue, "full_async-B0-s1")
+    for cell in ("full_async-B1-s1", "full_async-B0-s2"):
+        with pytest.raises(SystemExit, match="full_async-B0-s1 is running"):
+            fc.start(queue, cell)
+    # A cell that waits for its owner stops the queue; a decision frees it.
+    _fake_run(queue.run_dir("full_async-B0-s1"), gate="FAIL")
+    fc.finish(queue, "full_async-B0-s1", view)
+    with pytest.raises(SystemExit, match="full_async-B0-s1 is needs_owner"):
+        fc.start(queue, "full_async-B1-s1")
+    fc.owner_decision(queue, "full_async-B0-s1", "retain", "test")
+    assert fc.start(queue, "full_async-B1-s1")["attempt"] == 1
 
 
 def test_rerun_policy_one_rerun_cancel_does_not_count(tmp_path, view):
@@ -514,13 +535,34 @@ def test_evaluation_items_follow_their_seed_and_count_files(tmp_path, view):
     item = fc.next_item(queue, view)
     assert item["kind"] == "eval" and item["run_id"] == "full_async-B0-s1"
     assert item["expected_files"] == 3 * 31
-    _fake_run(queue.run_dir(item["run_id"]), evals=93)
+    run = queue.run_dir(item["run_id"])
+    before = json.loads((run / "run_record.json").read_text())
+    _fake_run(run, evals=93)
     assert fc.finish_eval(queue, item["run_id"], view)["done"]
+    # The record written at the end of training now has the scores, and nothing else changed.
+    after = json.loads((run / "run_record.json").read_text())
+    evals = after.pop("evals")
+    assert {name: len(points) for name, points in evals.items()} == {"b0": 31, "b1": 31, "b2": 31}
+    assert evals["b1"][0] == {"updates": 1, "score": 0.5} and after == before
     nxt = fc.next_item(queue, view)
     assert nxt["kind"] == "eval" and nxt["run_id"] != item["run_id"]
     for _ in range(fc.MAX_EVAL_TRIES):
         fc.finish_eval(queue, nxt["run_id"], view)  # no files written
     assert fc.next_item(queue, view)["kind"] == "blocked"
+
+
+def test_an_unreadable_evaluation_file_is_not_done(tmp_path, view):
+    queue = fc.Queue(tmp_path)
+    fc.init(queue, _plan(view))
+    item, _ = _run(queue, view, evals=93)
+    broken = queue.run_dir(item["run_id"]) / "eval" / "b0" / "step_00000.json"
+    broken.write_text('{"updates": 0')
+    for tries in range(1, fc.MAX_EVAL_TRIES + 1):
+        ev = fc.finish_eval(queue, item["run_id"], view)
+        assert not ev["done"] and ev["tries"] == tries and "unreadable" in ev["problem"]
+    broken.write_text(json.dumps({"updates": 0, "score": 0.5}))
+    ev = fc.finish_eval(queue, item["run_id"], view)
+    assert ev["done"] and ev["problem"] is None
 
 
 def test_plan_is_pinned_once(tmp_path, view):
