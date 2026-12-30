@@ -59,26 +59,22 @@ class _WanFFNUpGeluFn(torch.autograd.Function):
         weight: torch.Tensor,
         bias: torch.Tensor | None,
         out_dtype: torch.dtype,
+        need_grad: bool,
     ) -> torch.Tensor:
         x_shape = tuple(x.shape)
         x_2d = x.detach().reshape(-1, x_shape[-1]).contiguous()
         w_c = weight.detach().contiguous()
         b_c = None if bias is None else bias.detach().contiguous()
-        need_grad = (
-            x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
-        )
         y_2d, pre_2d = triton_ops.ffn_up_gelu_forward(
             x_2d, w_c, b_c, out_dtype=out_dtype, emit_pre=need_grad
         )
         if need_grad:
             assert pre_2d is not None
             ctx.save_for_backward(x_2d, w_c, pre_2d)
-        else:
-            ctx.save_for_backward(x_2d, w_c)
-        ctx.x_shape = x_shape
-        ctx.out_dtype = out_dtype
-        ctx.bias_dtype = bias.dtype if bias is not None else None
-        ctx.has_bias = bias is not None
+            ctx.x_shape = x_shape
+            ctx.out_dtype = out_dtype
+            ctx.bias_dtype = bias.dtype if bias is not None else None
+            ctx.has_bias = bias is not None
         return y_2d.reshape(*x_shape[:-1], w_c.shape[0])
 
     @staticmethod
@@ -122,7 +118,7 @@ class _WanFFNUpGeluFn(torch.autograd.Function):
             impl=BACKWARD_IMPL,
             family="triton",
         )
-        return dx, dw, db, None
+        return dx, dw, db, None, None
 
 
 class _WanGeluTanhFn(torch.autograd.Function):
@@ -157,7 +153,11 @@ def wan_ffn_up_gelu(
     resolved_out = validate_wan_ffn_up_gelu(x, weight, bias, out_dtype=out_dtype)
     if not x.is_cuda:
         raise ValueError(f"wan_ffn_up_gelu requires CUDA tensors, got {x.device}")
-    return _WanFFNUpGeluFn.apply(x, weight, bias, resolved_out)
+    # Autograd disables grad mode inside Function.forward, even during training.
+    need_grad = torch.is_grad_enabled() and (
+        x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
+    )
+    return _WanFFNUpGeluFn.apply(x, weight, bias, resolved_out, need_grad)
 
 
 def wan_gelu_tanh(

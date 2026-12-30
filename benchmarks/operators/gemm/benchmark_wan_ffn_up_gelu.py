@@ -3,9 +3,9 @@
 
 """Benchmark Wan 2.1/2.2 fused FFN up + tanh GELU vs cuBLAS + F.gelu (RFC #1352 row 08).
 
-Follows RFC #1352 §6 timing protocol: 5 warm-up steps, 20 timed steps per arm,
-3 alternating rounds, ratio of medians, plus peak memory reporting (including
-the ~1.1 GiB FP32 pre-activation on ``wan13-long``).
+Each of three rounds times 20 forward calls after 5 warm-ups, or 10 forward
+and backward calls after 3 warm-ups. Peak MiB counts allocations above the
+live baseline, including the saved FP32 pre-activation during training.
 """
 
 from __future__ import annotations
@@ -42,10 +42,11 @@ def _time_ms(fn, *, warmup: int = 5, iters: int = 20) -> float:
 
 def _measure_peak_mib(fn) -> float:
     torch.cuda.empty_cache()
+    baseline = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
     fn()
     torch.cuda.synchronize()
-    return torch.cuda.max_memory_allocated() / (1024**2)
+    return (torch.cuda.max_memory_allocated() - baseline) / (1024**2)
 
 
 def main() -> None:
@@ -62,8 +63,9 @@ def main() -> None:
     for name, m, k, n in _SHAPES:
         g = torch.Generator(device="cuda").manual_seed(42)
         x = (torch.randn(m, k, device="cuda", generator=g) / (k**0.5)).bfloat16()
-        w = torch.randn(n, k, device="cuda", generator=g).bfloat16()
-        b = (torch.randn(n, device="cuda", generator=g) * 0.05).bfloat16()
+        # The same trainable parameters are used for no_grad rollout and training.
+        w = torch.randn(n, k, device="cuda", generator=g).bfloat16().requires_grad_()
+        b = (torch.randn(n, device="cuda", generator=g) * 0.05).bfloat16().requires_grad_()
         pre_gib = m * n * 4 / (1024**3)
 
         def native_fwd(x=x, w=w, b=b):

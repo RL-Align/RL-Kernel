@@ -208,7 +208,7 @@ def test_wan_ffn_up_gelu_real_sequence_length_9360():
 
 
 @pytest.mark.parametrize("k_in,n_out", WAN_FFN_SHAPES)
-def test_wan_ffn_up_gelu_invariance_and_repeatability(k_in, n_out):
+def test_wan_ffn_up_gelu_invariance_and_repeatability(k_in, n_out, monkeypatch):
     g = torch.Generator(device="cuda").manual_seed(999 + k_in)
     x = (torch.randn((128, k_in), device="cuda", generator=g) / math.sqrt(k_in)).bfloat16()
     w = torch.randn((n_out, k_in), device="cuda", generator=g).bfloat16()
@@ -234,6 +234,20 @@ def test_wan_ffn_up_gelu_invariance_and_repeatability(k_in, n_out):
         ys, dxs, _, _ = _run_once(x[idx : idx + 1], dy[idx : idx + 1])
         _assert_bytes(ys, r1[0][idx : idx + 1])
         _assert_bytes(dxs, r1[1][idx : idx + 1])
+
+    # Inference must skip the FP32 pre-activation even with trainable weights.
+    forward = triton_ops.ffn_up_gelu_forward
+    observed = []
+
+    def record_pre(*args, **kwargs):
+        y, pre = forward(*args, **kwargs)
+        observed.append((kwargs["emit_pre"], pre))
+        return y, pre
+
+    monkeypatch.setattr(triton_ops, "ffn_up_gelu_forward", record_pre)
+    with torch.no_grad():
+        _assert_bytes(wan_ffn_up_gelu(x, w.requires_grad_(), b), r1[0])
+    assert observed == [(False, None)]
 
 
 @pytest.mark.parametrize("seq_len,width", WAN_TEXT_PROJ_SHAPES)
