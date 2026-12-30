@@ -108,14 +108,15 @@ def _index(entries: Iterable[Entry]) -> dict[EntryKey, Entry]:
 def first_drift(
     reference: Ledger, candidate: Ledger, *, keys: Iterable[EntryKey] | None = None
 ) -> Drift | None:
-    """First entry (in ``reference`` order) that differs; ``None`` means bitwise equal.
+    """First entry (in ``reference`` order) that differs; ``None`` means no difference found.
 
     ``keys`` restricts the comparison (e.g. replay covers only window chunks);
-    by default every reference entry must exist in ``candidate``.
+    by default both ledgers must hold the same entries. An empty comparison also
+    returns ``None``; :func:`gate_report` raises on it.
     """
     ref = _index(reference.entries)
     cand = _index(candidate.entries)
-    order = list(keys) if keys is not None else [e.key for e in reference.entries]
+    order = list(keys) if keys is not None else list(ref) + [k for k in cand if k not in ref]
     for key in order:
         a, b = ref.get(key), cand.get(key)
         if a is None or b is None:
@@ -132,9 +133,16 @@ def first_drift(
 
 
 def noise_drift(reference: Ledger, candidate: Ledger) -> Drift | None:
-    """Noise draws must match in count, order and bytes."""
+    """Noise draws must match in count, order, dtype, shape and bytes."""
     for i, (a, b) in enumerate(zip(reference.noise, candidate.noise)):
-        if (a.key, a.digest) != (b.key, b.digest):
+        if a.key != b.key:
+            return Drift(a.key, f"noise draw {i} is {b.key.label()} in the candidate")
+        if (a.dtype, a.shape) != (b.dtype, b.shape):
+            return Drift(
+                a.key,
+                f"noise draw {i} layout {a.dtype}{list(a.shape)} vs {b.dtype}{list(b.shape)}",
+            )
+        if a.digest != b.digest:
             return Drift(a.key, f"noise draw {i} differs")
     if len(reference.noise) != len(candidate.noise):
         key = EntryKey(-1, -1, -1, "noise", "count")
@@ -145,11 +153,18 @@ def noise_drift(reference: Ledger, candidate: Ledger) -> Drift | None:
 def gate_report(
     reference: Ledger, candidate: Ledger, *, keys: Iterable[EntryKey] | None = None
 ) -> dict[str, Any]:
-    """JSON-ready verdict; ``pass`` only when every compared entry and the noise ledger match."""
+    """JSON-ready verdict; ``pass`` only when every compared entry and the noise ledger match.
+
+    Comparing nothing raises instead of passing: an explicit ``keys`` must select
+    at least one entry, and without ``keys`` there must be an entry or a noise
+    draw (a noise-only ledger is a valid gate).
+    """
     keys = list(keys) if keys is not None else None
+    compared = len(keys) if keys is not None else len(reference.entries)
+    if compared == 0 and (keys is not None or not reference.noise):
+        raise ValueError(f"nothing to compare: {reference.label} vs {candidate.label}")
     drift = first_drift(reference, candidate, keys=keys)
     nd = noise_drift(reference, candidate)
-    compared = len(keys) if keys is not None else len(reference.entries)
     return {
         "reference": reference.label,
         "candidate": candidate.label,
