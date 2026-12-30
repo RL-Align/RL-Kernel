@@ -9,7 +9,7 @@ import torch
 
 import rl_engine.ops.gemm.h3_ffn_down as down
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
-from rl_engine.validation.operators.h3_down_validation import (
+from rl_engine.validation.operators.h3_projection_validation import (
     comparison,
     logical_keys,
     raw_equal,

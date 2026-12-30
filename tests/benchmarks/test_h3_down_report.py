@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from rl_engine.validation.operators.h3_down_validation import comparison
+from rl_engine.validation.operators.h3_projection_validation import comparison
 
 pytest.importorskip("matplotlib").use("Agg")
 plt = pytest.importorskip("matplotlib.pyplot")

@@ -33,7 +33,7 @@ from rl_engine.ops.gemm.h3_ffn_down import (  # noqa: E402
     _require_backend,
     _weight_gradient,
 )
-from rl_engine.validation.operators.h3_down_validation import (  # noqa: E402
+from rl_engine.validation.operators.h3_projection_validation import (  # noqa: E402
     comparison,
     logical_keys,
     reference_projection,
@@ -97,7 +97,8 @@ def provenance(args):
         "rl_engine/ops/gemm/h3_ffn_down.py",
         "rl_engine/backends/shared/triton/gemm/h3_down_fp32_backend.py",
         "rl_engine/backends/shared/triton/gemm/det_gemm.py",
-        "rl_engine/validation/operators/h3_down_validation.py",
+        "rl_engine/reference/gemm/h3_projections.py",
+        "rl_engine/validation/operators/h3_projection_validation.py",
         "rl_engine/ops/autograd/canonical_backward.py",
         "rl_engine/ops/autograd/backward_runtime.py",
         "rl_engine/backends/extension.py",
