@@ -181,6 +181,7 @@ def test_rejects_lora_tensors_off_the_input_device(name):
         dm.dense_mlp(_w(4, K, seed=1), w1, w2, kind="gelu", **loras)
 
 
+@cuda
 def test_rejects_malformed_lora_and_operands_off_the_gpu():
     dm = _dm()
     x, w = _w(4, K, seed=1), dict(zip(("w1", "w2"), _weights("gelu")))
