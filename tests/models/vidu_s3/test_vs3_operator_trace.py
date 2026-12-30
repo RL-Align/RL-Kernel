@@ -215,4 +215,5 @@ def test_a_trace_refuses_cuda_graphs():
     cfg, fx, inputs = _setup("avatar-mini", chunks=2)
     kernels = T.trace_kernels(_strict_kernels(cfg), T.OperatorTrace("avatar-mini"))
     with pytest.raises(ValueError, match="needs eager runs"):
-        S.rollout(fx, inputs, kernels=kernels, graphs=GraphCache())
+        # no shared pool: a pool handle needs a CUDA build, and the refusal must not
+        S.rollout(fx, inputs, kernels=kernels, graphs=GraphCache(shared_pool=False))
