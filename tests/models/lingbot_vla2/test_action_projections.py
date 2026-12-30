@@ -14,7 +14,6 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
-import einops
 import pytest
 import torch
 import torch.nn.functional as F
@@ -69,7 +68,8 @@ def suffix_body(
     """Copy of the body of the fork's ``embed_suffix``; the keywords make the wrong variants."""
     state_emb = layers["state_proj"](state)
     action_emb = layers["action_in_proj"](actions)
-    time_emb = einops.repeat(time_emb, "b d -> b n d", n=action_emb.shape[1])
+    # The fork uses einops.repeat here; einops is not a dependency of this repository.
+    time_emb = time_emb[:, None].expand(-1, action_emb.shape[1], -1)
     parts = [action_emb, time_emb]
     joined = torch.cat([parts[i] for i in order], dim=-1)
     joined = between(layers["action_time_mlp_in"](joined))
@@ -92,7 +92,8 @@ def fork(request):
         return create_sinusoidal_pos_embedding, copied_embed_suffix
     if "LINGBOT_VLA" not in os.environ:
         pytest.skip("LINGBOT_VLA is not set")
-    namespace = {"torch": torch, "math": math, "F": F, "einops": einops, "Tensor": Tensor}
+    namespace = {"torch": torch, "math": math, "F": F, "Tensor": Tensor}
+    namespace["einops"] = pytest.importorskip("einops")
     # The files import much more than these two functions need, so only the functions run.
     for file, function in (
         ("utils.py", "create_sinusoidal_pos_embedding"),
@@ -147,6 +148,16 @@ def make_inputs(batch, device):
     return draw(batch, 55), draw(batch, 50, 55), time, draw(batch, 50, 768)
 
 
+@pytest.fixture
+def one_cpu_thread():
+    # On torch 2.13 a process's first multi-thread sin or cos can be 1.5e-4 off in one thread.
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(threads)
+
+
+@pytest.mark.usefixtures("one_cpu_thread")
 @pytest.mark.parametrize("device", DEVICES)
 def test_time_embedding(device, fork):
     grid = torch.linspace(1, 0, 11, device=device, dtype=torch.float32)
@@ -212,6 +223,7 @@ def test_layers(name):
         )
 
 
+@pytest.mark.usefixtures("one_cpu_thread")
 @pytest.mark.parametrize("device", DEVICES)
 def test_equals_embed_suffix(device, fork):
     layers, masters = make_layers(device)
