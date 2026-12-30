@@ -7,11 +7,19 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from rl_engine.integrations.engines.rollout.vllm import ascend_attention, runtime
+from rl_engine.integrations.engines.rollout.vllm import (
+    ascend_attention,
+    ascend_block_norm,
+    ascend_qk,
+    runtime,
+)
+from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
 from rl_engine.runtime.plan import IntegrationPlan
 
 
 def test_ascend_routes_validate_available_installers(monkeypatch):
+    import rl_engine.backends.ascend.gemm.det_gemm as det_gemm
+
     def operator():
         return None
 
@@ -22,21 +30,28 @@ def test_ascend_routes_validate_available_installers(monkeypatch):
         def install(integration):
             integration.install_operator(module, operator)
             integration.record_installed_hook(module, module)
+            return lambda: None
 
         return install
 
-    monkeypatch.setattr(runtime, "_is_ascend", lambda: True)
+    monkeypatch.setattr(runtime, "_npu_available", lambda: True)
     monkeypatch.setattr(runtime, "get_active_integration", lambda _: None)
     monkeypatch.setattr(runtime, "set_active_integration", lambda *_: None)
-    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/R")
-    with pytest.raises(ValueError, match="routes: ffn, logp"):
-        runtime.install_vllm_integration(plan)
-
+    monkeypatch.setattr(ascend_attention, "install_ascend_attention", installer("attention"))
+    monkeypatch.setattr(ascend_qk, "install_ascend_qk", lambda *_: lambda: None)
+    monkeypatch.setattr(ascend_block_norm, "install_ascend_block_norm", lambda *_: lambda: None)
+    monkeypatch.setattr(det_gemm, "DetGemmAscendOp", object)
+    monkeypatch.setattr(runtime, "_patch_qwen_lm_head_padding", lambda: None)
+    monkeypatch.setattr(runtime, "_patch_strict_lm_head_linear", lambda **kw: None)
+    monkeypatch.setattr(runtime, "_patch_qwen_compute_logits", lambda *_: None)
     monkeypatch.setattr(
         runtime,
-        "_ascend_rollout_installers",
-        lambda: {module: installer(module) for module in plan.cases},
+        "_patch_sampler",
+        lambda integration, *, strict_linear_logp: installer("logp")(integration),
     )
+    monkeypatch.setattr(runtime, "_patch_qwen_ffn", installer("ffn"))
+
+    plan = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/R", logp="P/R")
     integration = runtime.install_vllm_integration(plan)
     for module in plan.cases:
         integration.record_execution(module, operator)
@@ -99,10 +114,10 @@ def test_ascend_route_keeps_native_cache_writes(monkeypatch, head_major):
         "DeterministicAttentionAscendOp",
         lambda: SimpleNamespace(forward_with_lse=attend),
     )
-    monkeypatch.setattr(runtime, "_is_ascend", lambda: True)
-    monkeypatch.setattr(runtime, "get_active_integration", lambda _: None)
-    monkeypatch.setattr(runtime, "set_active_integration", lambda *_: None)
-    integration = runtime.install_vllm_integration(IntegrationPlan.from_case_ids(attention="P/R"))
+    integration = VllmIntegration(
+        IntegrationPlan.from_case_ids(attention="P/R"), rl_kernel_operators={}
+    )
+    ascend_attention.install_ascend_paged_attention(integration)
 
     native_backend = f"{Backend.__module__}.{Backend.__name__}"
     assert NPUPlatform.get_attn_backend_cls(native_backend) == native_backend

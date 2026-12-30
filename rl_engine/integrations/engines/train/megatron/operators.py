@@ -86,7 +86,12 @@ def _fused_rms_norm_input(
         raise RuntimeError(f"strict {name} RMSNorm must be bias-free")
     if bool(getattr(projection, "zero_centered_gamma", False)):
         raise RuntimeError(f"strict {name} does not support zero-centered gamma")
-    eps = float(getattr(projection, "eps"))
+    eps = float(projection.eps)
+    if getattr(projection, "_rlk_ascend_block_rms", False):
+        from rl_engine.integrations.common.ascend_block_norm import rms
+
+        return rms(hidden_states, weight, eps)
+
     from rl_engine.distributed.algorithms.canonical_cp import rms_norm
 
     return rms_norm(hidden_states, weight, eps)

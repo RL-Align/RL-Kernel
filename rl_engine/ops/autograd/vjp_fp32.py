@@ -95,6 +95,15 @@ def reduce_rows_fp32(rows: torch.Tensor) -> torch.Tensor:
         reduced = _C.reduce_rows_fp32_left_fold(flat.contiguous())
         return reduced.reshape(output_shape)
 
+    # The raw NPU kernel does not record autograd history.
+    if flat.device.type == "npu" and not (torch.is_grad_enabled() and flat.requires_grad):
+        try:
+            from rl_engine._C_npu import reduce_rows_fp32_left_fold
+        except ImportError:
+            pass  # Older or missing NPU extension. Keep the portable path below.
+        else:
+            return reduce_rows_fp32_left_fold(flat.contiguous()).reshape(output_shape)
+
     acc = torch.zeros((flat.shape[1],), device=flat.device, dtype=torch.float32)
     for index in range(flat.shape[0]):
         acc = acc + flat[index]
