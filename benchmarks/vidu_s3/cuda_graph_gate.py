@@ -629,6 +629,7 @@ def released_geometry_section(gate: Gate, timings: dict[str, Any]) -> None:
     torch.cuda.synchronize()
     first_pass_ms = (time.perf_counter() - t0) * 1000
     g2 = S.rollout(fx, inputs, kernels=kernels, label="graph2", graphs=cache)
+    evals = cache.replays // 2  # per rollout: only the two above have used the cache
     for lbl, g in (("capture_pass", g1), ("replay_pass", g2)):
         rep = gate_report(eager.ledger, g.ledger)
         gate.flag(
@@ -641,7 +642,6 @@ def released_geometry_section(gate: Gate, timings: dict[str, Any]) -> None:
     g_ms = sync_time(
         lambda: S.rollout(fx, inputs, kernels=kernels, record_layers=False, graphs=cache), 3
     )
-    evals = cache.replays // 2
     timings[tag] = {
         "eager_ms": e_ms,
         "graph_replay_ms": g_ms,

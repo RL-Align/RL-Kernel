@@ -53,6 +53,8 @@ def test_replay_rejects_a_changed_shape_or_structure():
         call.replay((_rand(5, 8, seed=2),))
     with pytest.raises(ValueError, match="structure"):
         call.replay((_rand(4, 8, seed=2), None))
+    with pytest.raises(ValueError, match="dtype"):
+        call.replay((_rand(4, 8, seed=2).float(),))
 
 
 def test_probe_reports_a_host_readback_as_not_capturable():

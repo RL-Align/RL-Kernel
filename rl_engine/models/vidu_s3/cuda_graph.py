@@ -77,6 +77,11 @@ class CapturedCall:
                         f"graph replay: input shape {tuple(getattr(new, 'shape', ()))} differs "
                         f"from the captured {tuple(static.shape)}; the key must encode it"
                     )
+                if static.dtype != new.dtype:  # copy_ would cast it silently
+                    raise ValueError(
+                        f"graph replay: input dtype {new.dtype} differs from the captured "
+                        f"{static.dtype}; the key must encode it"
+                    )
                 static.copy_(new)
             elif static != new:
                 raise ValueError(
