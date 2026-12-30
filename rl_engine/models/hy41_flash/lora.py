@@ -149,7 +149,7 @@ def validate_hy41_target_name(target: str) -> None:
 def tensor_sha256(tensor: Tensor) -> str:
     """Compute canonical raw-byte SHA-256 hex digest of a contiguous tensor."""
     t_cpu = tensor.detach().contiguous().cpu()
-    raw = t_cpu.view(torch.uint8).numpy().tobytes()
+    raw = t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes()
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -161,7 +161,7 @@ def adapter_pair_checksum(lora_a: Tensor, lora_b: Tensor) -> str:
         h.update(tag)
         h.update(str(tuple(t_cpu.shape)).encode("ascii"))
         h.update(str(t_cpu.dtype).encode("ascii"))
-        h.update(t_cpu.view(torch.uint8).numpy().tobytes())
+        h.update(t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes())
     return h.hexdigest()
 
 
@@ -340,6 +340,15 @@ class AdapterManifest:
             raise UnmergedLoraError(f"undeclared target adapters: {extra}")
         for key, entry in by_key.items():
             ad = keyed[key]
+            _validate_lora_factors(ad.lora_a, ad.lora_b, ad.in_features, ad.out_features)
+            if ad.lora_a.shape[0] != ad.rank:
+                raise UnmergedLoraError(
+                    f"adapter {key!r} live lora_a rank {ad.lora_a.shape[0]} != {ad.rank}"
+                )
+            if not bool(torch.isfinite(ad.lora_a).all().item()) or not bool(
+                torch.isfinite(ad.lora_b).all().item()
+            ):
+                raise UnmergedLoraError(f"adapter {key!r} contains non-finite LoRA weights")
             if (ad.out_features, ad.in_features) != entry.shape:
                 raise UnmergedLoraError(
                     f"adapter {key!r} shape {(ad.out_features, ad.in_features)} != "
@@ -430,6 +439,15 @@ class Hy41LoraAdapter(nn.Module):
         shard: str = "tp0/1",
         version: int = 0,
     ) -> AdapterEntry:
+        _validate_lora_factors(self.lora_a, self.lora_b, self.in_features, self.out_features)
+        if self.lora_a.shape[0] != self.rank:
+            raise UnmergedLoraError(
+                f"live lora_a rank {self.lora_a.shape[0]} != configured rank {self.rank}"
+            )
+        if not bool(torch.isfinite(self.lora_a).all().item()) or not bool(
+            torch.isfinite(self.lora_b).all().item()
+        ):
+            raise UnmergedLoraError(f"adapter for {target!r} contains non-finite LoRA weights")
         return AdapterEntry(
             frozen_base_digest=frozen_base_digest,
             target=target,
@@ -774,6 +792,14 @@ def hy41_unmerged_lora_packed_slices(
     with the exact same deterministic contract as standalone projections, so packed
     rollout execution and split trainer execution match bit-for-bit.
     """
+    if not isinstance(x, Tensor) or x.ndim < 2:
+        raise ValueError(f"x must be a tensor with ndim >= 2, got {type(x)!r}")
+    if x.dtype != torch.bfloat16:
+        raise TypeError(f"x must be bfloat16, got {x.dtype}")
+    if not x.is_cuda:
+        raise ValueError(f"x must be on CUDA, got {x.device}")
+    if out_dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"out_dtype must be bfloat16 or float32, got {out_dtype}")
     if len(slice_widths) == 0 or len(slice_widths) != len(slice_adapters):
         raise UnmergedLoraError(
             "slice_widths and slice_adapters must be non-empty and have identical length"
@@ -781,17 +807,23 @@ def hy41_unmerged_lora_packed_slices(
     if any(w <= 0 for w in slice_widths):
         raise UnmergedLoraError(f"all slice_widths must be > 0, got {tuple(slice_widths)}")
     total_out = sum(int(w) for w in slice_widths)
-    if packed_base_weight.ndim != 2 or packed_base_weight.shape[0] != total_out:
+    in_features = int(x.shape[-1])
+    if packed_base_weight.ndim != 2 or packed_base_weight.shape != (total_out, in_features):
         raise UnmergedLoraError(
-            f"packed_base_weight rows ({packed_base_weight.shape[0]}) != "
-            f"sum(slice_widths) ({total_out})"
+            f"packed_base_weight must have shape ({total_out}, {in_features}), "
+            f"got {tuple(packed_base_weight.shape)}"
         )
+    if packed_base_weight.dtype != torch.bfloat16:
+        raise TypeError(f"packed_base_weight must be bfloat16, got {packed_base_weight.dtype}")
+    if packed_base_weight.device != x.device:
+        raise ValueError(f"packed_base_weight on {packed_base_weight.device}, expected {x.device}")
     if packed_base_weight.requires_grad:
         raise UnmergedLoraError("packed_base_weight must be frozen (requires_grad=False)")
 
     use_sm90 = _sm90_det_gemm_ready(x.device)
+    if not _TRITON_AVAILABLE or (not use_sm90 and not _TREE_TRITON):
+        raise RuntimeError("Hy4.1-flash unmerged LoRA requires Triton (and SM90 or K-tree GEMM)")
     lead_shape = x.shape[:-1]
-    in_features = int(x.shape[-1])
     x_2d = x.reshape(-1, in_features)
     outputs: list[Tensor] = []
     offset = 0

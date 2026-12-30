@@ -128,6 +128,14 @@ def lora_ieee_matmul(
 ) -> Tensor:
     """Deterministic pinned-tile IEEE FP32 matmul ``op(a) @ op(b)``."""
     _require_triton()
+    if a.ndim != 2 or b.ndim != 2:
+        raise ValueError(f"a and b must be 2-D, got {tuple(a.shape)} and {tuple(b.shape)}")
+    if not (a.is_cuda and b.is_cuda):
+        raise ValueError(f"a and b must be on CUDA, got {a.device} and {b.device}")
+    if a.device != b.device:
+        raise ValueError(f"a and b must be on the same CUDA device, got {a.device} vs {b.device}")
+    if out_dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"out_dtype must be bfloat16 or float32, got {out_dtype}")
     m_size, k_a = (a.shape[1], a.shape[0]) if a_t else (a.shape[0], a.shape[1])
     k_b, n_size = (b.shape[1], b.shape[0]) if b_t else (b.shape[0], b.shape[1])
     if k_a != k_b:
@@ -186,6 +194,25 @@ def lora_epilogue_add(
 ) -> Tensor:
     """Single-cast FP32 epilogue ``out_dtype(FP32(base) + scale * delta [+ FP32(residual)])``."""
     _require_triton()
+    if not (base_out.is_cuda and delta_f32.is_cuda):
+        raise ValueError(
+            f"base_out and delta_f32 must be on CUDA, got {base_out.device} and {delta_f32.device}"
+        )
+    if delta_f32.device != base_out.device:
+        raise ValueError(f"delta_f32 must be on {base_out.device}, got {delta_f32.device}")
+    if delta_f32.shape != base_out.shape:
+        raise ValueError(
+            f"delta_f32 shape {tuple(delta_f32.shape)} != base_out shape {tuple(base_out.shape)}"
+        )
+    if out_dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"out_dtype must be bfloat16 or float32, got {out_dtype}")
+    if residual is not None:
+        if not residual.is_cuda or residual.device != base_out.device:
+            raise ValueError(f"residual must be on {base_out.device}, got {residual.device}")
+        if residual.shape != base_out.shape:
+            raise ValueError(
+                f"residual shape {tuple(residual.shape)} != base_out shape {tuple(base_out.shape)}"
+            )
     base_c = base_out.contiguous()
     delta_c = delta_f32.to(torch.float32).contiguous()
     out = torch.empty(base_c.shape, device=base_c.device, dtype=out_dtype)

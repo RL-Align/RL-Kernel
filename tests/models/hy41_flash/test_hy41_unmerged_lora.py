@@ -158,6 +158,33 @@ def test_adapter_manifest_schema_and_fail_closed_cpu():
     with pytest.raises(UnmergedLoraError, match="checksum mismatch"):
         ms_manifest.verify_adapters({(t_name, "tp0/2"): ad_s0, (t_name, "tp1/2"): ad_s1})
 
+    # Live dtype cast (e.g. ad.float()) or NaN weights MUST fail closed in both
+    # to_manifest_entry() and verify_adapters() (never silently stamp dtype='bf16')!
+    ad_fp32 = Hy41LoraAdapter(64, 32, rank=4, alpha=8.0, seed=301, zero_b=False)
+    ad_fp32.float()
+    with pytest.raises(TypeError, match="must be bfloat16"):
+        ad_fp32.to_manifest_entry(target=t_name, layer=0, frozen_base_digest=base_digest, version=1)
+    ad_valid = Hy41LoraAdapter(64, 32, rank=4, alpha=8.0, seed=302, zero_b=False)
+    m_single = AdapterManifest(
+        frozen_base_digest=base_digest,
+        version=1,
+        entries=(
+            ad_valid.to_manifest_entry(
+                target=t_name, layer=0, frozen_base_digest=base_digest, version=1
+            ),
+        ),
+    )
+    ad_valid.float()
+    with pytest.raises(TypeError, match="must be bfloat16"):
+        m_single.verify_adapters({t_name: ad_valid})
+    ad_nan = Hy41LoraAdapter(64, 32, rank=4, alpha=8.0, seed=303, zero_b=False)
+    with torch.no_grad():
+        ad_nan.lora_b[0, 0] = float("nan")
+    with pytest.raises(UnmergedLoraError, match="non-finite"):
+        ad_nan.to_manifest_entry(target=t_name, layer=0, frozen_base_digest=base_digest, version=1)
+    with pytest.raises(UnmergedLoraError, match="non-finite"):
+        m_single.verify_adapters({t_name: ad_nan})
+
 
 def test_hy41_unmerged_lora_sm90_helpers_do_not_touch_c_ext_cpu(monkeypatch):
     """_det_base_fwd / _det_base_dinput must not eagerly dereference _C under cublaslt_nosplitk."""
@@ -505,3 +532,43 @@ def test_hy41_lora_epilogue_add_int64_offset_beyond_int32_max():
     assert float(out[-1].item()) == 1.5
     del base, delta, out
     torch.cuda.empty_cache()
+
+
+@_requires_cuda_triton()
+def test_hy41_unmerged_lora_launcher_and_unadapted_packed_slice_guards():
+    """Verify Triton launchers and unadapted packed slices validate device/dtype/shape."""
+    from rl_engine.backends.shared.triton.hy41_flash.unmerged_lora import (
+        lora_epilogue_add,
+        lora_ieee_matmul,
+    )
+
+    x_cpu = torch.randn(4, 32, dtype=torch.bfloat16)
+    w_cpu = torch.randn(16, 32, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="CUDA"):
+        lora_ieee_matmul(x_cpu, w_cpu, b_t=True)
+    with pytest.raises(ValueError, match="2-D"):
+        lora_ieee_matmul(x_cpu.cuda().unsqueeze(0), w_cpu.cuda(), b_t=True)
+    with pytest.raises(ValueError, match="CUDA"):
+        lora_epilogue_add(x_cpu, x_cpu.float(), scale=1.0)
+    with pytest.raises(ValueError, match="shape"):
+        lora_epilogue_add(x_cpu.cuda(), torch.zeros(2, 32, device="cuda"), scale=1.0)
+
+    # All-None unadapted packed slices MUST still enforce CUDA, dtype, and shape checks.
+    with pytest.raises(ValueError, match="CUDA"):
+        hy41_unmerged_lora_packed_slices(x_cpu, w_cpu, (8, 8), (None, None))
+    x_gpu = x_cpu.cuda()
+    w_gpu = w_cpu.cuda()
+    with pytest.raises(TypeError, match="bfloat16"):
+        hy41_unmerged_lora_packed_slices(x_gpu.float(), w_gpu, (8, 8), (None, None))
+    with pytest.raises(UnmergedLoraError, match="packed_base_weight must have shape"):
+        hy41_unmerged_lora_packed_slices(x_gpu, w_gpu[:, :16].contiguous(), (8, 8), (None, None))
+    with pytest.raises(ValueError, match="expected"):
+        hy41_unmerged_lora_packed_slices(x_gpu, w_cpu, (8, 8), (None, None))
+
+    if torch.cuda.device_count() >= 2:
+        with pytest.raises(ValueError, match="same CUDA device"):
+            lora_ieee_matmul(x_gpu, w_cpu.to("cuda:1"), b_t=True)
+        with pytest.raises(ValueError, match="must be on"):
+            lora_epilogue_add(x_gpu, x_cpu.float().to("cuda:1"), scale=1.0)
+        with pytest.raises(ValueError, match="expected"):
+            hy41_unmerged_lora_packed_slices(x_gpu, w_cpu.to("cuda:1"), (8, 8), (None, None))
