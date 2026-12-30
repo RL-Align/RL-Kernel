@@ -49,9 +49,12 @@ def drift(ref: Any, x: Any) -> dict[str, float]:
     """Distance of ``x`` from ``ref`` (tensors of equal shape), in float64."""
     a, b = ref.double(), x.double()
     diff = a - b
-    denom = float(a.norm())
+    dist, denom = float(diff.norm()), float(a.norm())
+    # Infinite, never zero, when undefined (zero reference with a nonzero x, or a NaN): the
+    # drift_finite check then fails.
+    undefined = math.isnan(dist) or math.isnan(denom) or (denom == 0 and dist > 0)
     return {
-        "rel_l2": float(diff.norm()) / denom if denom > 0 else 0.0,
+        "rel_l2": math.inf if undefined else (dist / denom if denom > 0 else 0.0),
         "max_abs": float(diff.abs().max()),
         "equal_fraction": float((ref == x).double().mean()),
     }

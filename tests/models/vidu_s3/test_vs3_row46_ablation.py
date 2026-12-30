@@ -71,6 +71,13 @@ def test_drift_helpers():
     assert s["late_over_early"] == 4.0 and s["max"] == 4.0
 
 
+def test_drift_never_reports_an_undefined_distance_as_zero():
+    zero, one, nan = torch.zeros(4), torch.ones(4), torch.full((4,), math.nan)
+    assert g.drift(zero, zero)["rel_l2"] == 0.0
+    for ref, x in ((zero, one), (one, nan), (nan, one)):
+        assert g.drift(ref, x)["rel_l2"] == math.inf
+
+
 def rep(arm_name="golden", finite=True, calls=1, cons=None):
     r = {
         "outputs": {"backbone": {"calls": calls}, "refiner": {"calls": 1}, "decode": {"calls": 1}},
