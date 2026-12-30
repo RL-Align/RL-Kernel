@@ -93,8 +93,10 @@ def accuracy(res: pathlib.Path, out: pathlib.Path) -> None:
     _style(b, "Forward error vs fp64 (shape " + "x".join(map(str, prior["shape"])) + ")")
     notes = []
     for r in chain:
+        if r["bitwise_vs_golden"] is None:  # the golden itself
+            continue
         notes.append(
-            f"{names[r['impl']]} [{r['variant']}]: bitwise vs released={r['bitwise_vs_released']}"
+            f"{names[r['impl']]} [{r['variant']}]: bitwise vs golden={r['bitwise_vs_golden']}"
             f" ({r['mismatched']} diff), token-prefix BI={r['bi_token_prefix']},"
             f" head-subset BI={r['bi_head_subset']}"
         )
@@ -138,8 +140,8 @@ def performance(res: pathlib.Path, out: pathlib.Path) -> None:
     }
     shape_name = "chunk_3x60x104"
     for key, name in (
-        ("vllm", "vLLM fused_qk_norm_rope"),
-        ("flashinfer", "FlashInfer rmsnorm+rope"),
+        ("vllm", "vLLM fused_qk_norm_rope, with channel permutation"),
+        ("flashinfer", "FlashInfer rmsnorm+rope, with channel permutation"),
     ):
         vals = []
         for r in fused:
