@@ -87,7 +87,12 @@ def frames_to_uint8(frames: Tensor) -> Tensor:
 
 
 def waveform_to_pcm16(waveform: Tensor) -> bytes:
-    """``[C, L]`` / ``[B, C, L]`` / ``[L]`` float -> interleaved little-endian int16 bytes."""
+    """``[C, L]`` / ``[1, C, L]`` / ``[L]`` float -> interleaved little-endian int16 bytes.
+
+    One sample per call: a larger batch is refused, encode its samples one by one.
+    """
+    if not 1 <= waveform.ndim <= 3 or (waveform.ndim == 3 and waveform.shape[0] != 1):
+        raise ValueError(f"expected [L], [C, L] or [1, C, L], got {tuple(waveform.shape)}")
     pcm = waveform.detach().float().cpu()
     if pcm.ndim == 3:
         pcm = pcm[0]

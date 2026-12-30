@@ -129,3 +129,9 @@ def test_manifest_carries_no_tensor_values() -> None:
     for chunk in body["chunks"]:
         assert len(chunk["frames_sha256"]) == 64
         assert chunk["samples"] == 480
+
+
+@pytest.mark.parametrize("shape", [(2, 2, 8), (0, 2, 8), (1, 1, 2, 8), ()])
+def test_pcm_refuses_batches_instead_of_dropping_samples(shape) -> None:
+    with pytest.raises(ValueError, match="expected"):
+        rb.waveform_to_pcm16(torch.zeros(shape))
