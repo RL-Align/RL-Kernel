@@ -1,0 +1,444 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""FLUX.3 Image Klein modulation against FP64 with the same rounding points.
+
+The reference is written from ``modeling.py`` of radixark/miles_diffusion 300da2ae78bf. At most
+1 % of the elements may differ from it, because the tolerance tiers accept most missing roundings.
+"""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+from rl_engine.models.flux3_klein.modulation import (
+    final_norm,
+    gated_update,
+    modulated_norm,
+    stream_modulation,
+)
+
+pytestmark = [
+    pytest.mark.cuda_only,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device"),
+]
+
+BF16, FP32, FP64 = torch.bfloat16, torch.float32, torch.float64
+H = 3072
+IMAGE, TEXTS = 4096, (37, 512)
+CHANGED = 0.01  # RFC #1477 row 10
+CONTRACT = load_contract()
+
+
+def draw(seed, *shape, rms=1.0):
+    """Drawn on the CPU, so that every card gets the same values."""
+    values = torch.randn(shape, generator=torch.Generator().manual_seed(seed))
+    return (values * rms).to(BF16).cuda()
+
+
+def projection_weight(seed, chunks):
+    """SiLU of a unit normal has a mean square of 0.36, so the projection has an RMS near 1."""
+    return draw(seed, chunks * H, H, rms=(0.36 * H) ** -0.5)
+
+
+def joint_index():
+    """Two samples packed along the tokens: image (row 0), then text (row 1)."""
+    parts = [torch.cat([torch.zeros(IMAGE), torch.ones(text)]) for text in TEXTS]
+    return torch.cat(parts).long().cuda()[None]
+
+
+def run(call, inputs, cotangent):
+    """The output and the gradient of each input."""
+    leaves = [x.detach().clone().requires_grad_() for x in inputs]
+    output = call(*leaves)
+    return [output.detach(), *torch.autograd.grad(output, leaves, cotangent.to(output.dtype))]
+
+
+def reference(call, inputs, cotangent):
+    return run(call, [x.double() for x in inputs], cotangent)
+
+
+# Comparisons
+
+
+def ratio(actual, expected, op="elementwise", judgment="forward_accuracy", dtype=BF16):
+    """Largest error as a share of the tier. A value that is not finite is infinitely wrong."""
+    assert (actual.dtype, expected.dtype) == (dtype, FP64) and actual.shape == expected.shape
+    if not (actual.isfinite().all() and expected.isfinite().all()):
+        return float("inf")
+    tier = resolve_tolerance(CONTRACT, judgment=judgment, op_class=op, dtype=str(dtype)[6:])
+    limit = tier.atol + tier.rtol * expected.abs()
+    return ((actual.double() - expected).abs() / limit).max().item()
+
+
+def changed(actual, expected):
+    """Share of the elements that differ from the rounded reference. Not finite counts as all."""
+    assert (actual.dtype, expected.dtype) == (BF16, FP64) and actual.shape == expected.shape
+    assert actual.numel() >= 10_000
+    if not (actual.isfinite().all() and expected.isfinite().all()):
+        return 1.0
+    return (actual != expected.to(BF16)).double().mean().item()
+
+
+def with_nan(x):
+    x = x.clone()
+    x.view(-1)[x.numel() // 2] = float("nan")
+    return x
+
+
+def check_count(name, actual, expected, wrong):
+    share = changed(actual, expected)
+    print(f"{name}: {share:.4%} changed")
+    assert share <= CHANGED, name
+    assert changed(actual, with_nan(expected)) > CHANGED, name
+    for label, value in {"a NaN": with_nan(actual), **wrong}.items():
+        share = changed(value.to(BF16), expected)
+        print(f"wrong, {label}: {share:.2%} changed, x {ratio(value.to(BF16), expected):.2f}")
+        assert share > CHANGED or label == "a NaN" and share == 1, (name, label)
+
+
+def check_fp32(name, actual, public, expected):
+    """The value before the rounding holds the FP32 tier, which a rounded value misses."""
+    error = ratio(actual, expected, dtype=FP32)
+    print(f"{name} before the rounding: x {error:.3f} of the FP32 tier")
+    assert error <= 1 and torch.equal(actual.to(BF16), public), name
+    assert ratio(public.float(), expected, dtype=FP32) > 1, name
+
+
+def grade(name, actual, expected, op="elementwise"):
+    """The gradient holds the tier with the reference scaled to an RMS of 1, and wrong ones miss."""
+    scale = expected.square().mean().rsqrt()
+    actual, expected = (actual.double() * scale).to(BF16), expected * scale
+
+    def error(x, ref=expected):
+        return ratio(x, ref, op, "gradient_accuracy")
+
+    print(f"{name} gradient: x {error(actual):.3f} of the {op} tier")
+    assert error(actual) <= 1, name
+    for factor in (0, 0.5, 1.1):
+        assert error(actual * factor) > 1, (name, factor)
+    assert error(with_nan(actual)) > 1 and error(actual, with_nan(expected)) > 1, name
+
+
+# FP64 reference
+
+
+def rounded(x):
+    """``x`` rounded to BF16, with the gradient of ``x``."""
+    return x + (x.detach().to(BF16).double() - x.detach())
+
+
+def ref_layer_norm(x, eps=1e-6):
+    x = x - x.mean(-1, keepdim=True)
+    return x / (x.square().mean(-1, keepdim=True) + eps).sqrt()
+
+
+def by_token(rows, index):
+    """Shift, scale and gate of each token of one packed batch."""
+    return rows[index[0]][None].chunk(3, -1)
+
+
+def ref_projection(vec, weight):
+    return rounded(F.silu(vec)) @ weight.mT
+
+
+def ref_norm(x, rows, index):
+    shift, scale, _ = by_token(rows, index)
+    return ref_layer_norm(x) * (1 + scale) + shift
+
+
+def ref_gate(x, attention, ffn, rows, index):
+    return x + by_token(rows, index)[2] * rounded(attention + ffn)
+
+
+def ref_final(x, vec, weight):
+    shift, scale = (rounded(ref_projection(vec, w))[:, None] for w in weight.chunk(2))
+    return rounded(rounded(ref_layer_norm(x)) * rounded(1 + scale)) + shift
+
+
+# Rounding points and gradients
+
+
+def check_projection():
+    vec, weight = draw(11, 8, H), projection_weight(12, 3)
+    cotangent = draw(13, 8, 3 * H)
+    actual = run(lambda v, w: stream_modulation(v, w, 1)[0], [vec, weight], cotangent)
+    expected = reference(ref_projection, [vec, weight], cotangent)
+    joined = F.silu(vec.double()) @ weight.double().mT
+    no_silu = vec.double() @ weight.double().mT
+    wrong = {"SiLU joined with the projection": joined, "no SiLU": no_silu}
+    check_count("projection", actual[0], expected[0], wrong)
+    grade("vec", actual[1], expected[1], "reduction")
+    grade("weight", actual[2], expected[2], "reduction")
+
+
+def check_norm():
+    x, rows, index = draw(1, 1, joint_index().shape[1], H), draw(2, 2, 3 * H), joint_index()
+    x[0, 0] *= 2.0**-10  # variance near epsilon
+    cotangent = draw(3, *x.shape)
+    cotangent[0, 0] *= 2.0**-10  # its x gradient would set the scale of all others
+    actual = run(lambda x, rows: modulated_norm(x, rows, index), [x, rows], cotangent)
+    expected = reference(lambda x, rows: ref_norm(x, rows, index), [x, rows], cotangent)
+    y, ref = actual[0], expected[0]
+
+    normed = ref_layer_norm(x.double())
+    shift, scale, _ = by_token(rows.double(), index)
+    wrong = {
+        "LayerNorm rounded first": rounded(normed) * (1 + scale) + shift,
+        "1 + scale rounded": normed * rounded(1 + scale) + shift,
+        "product rounded": rounded(normed * (1 + scale)) + shift,
+        "shift and scale swapped": normed * (1 + shift) + scale,
+    }
+    check_count("modulated_norm", y, ref, wrong)
+    y32 = modulated_norm(x, rows, index, out_dtype=FP32)
+    check_fp32("modulated_norm", y32, y, ref)
+
+    assert ratio(y[0, 0], ref[0, 0]) <= 1
+    other_eps = ref_layer_norm(x[0, 0].double(), 1e-5) * (1 + scale[0, 0]) + shift[0, 0]
+    assert ratio(other_eps.to(BF16), ref[0, 0]) > 1
+
+    text = index[0] == 1
+    image_row = ref_norm(x.double(), rows.double(), torch.zeros_like(index))
+    check_count("text tokens", y[:, text], ref[:, text], {"the image row": image_row[:, text]})
+
+    grade("x", actual[1], expected[1])
+    for name, part in (("shift", slice(0, H)), ("scale", slice(H, 2 * H))):
+        grade(name, actual[2][:, part], expected[2][:, part])
+    assert not actual[2][:, 2 * H :].any()
+
+
+def check_gate():
+    index = joint_index()
+    x, attention, ffn = (draw(seed, 1, index.shape[1], H) for seed in (4, 5, 6))
+    rows, cotangent = draw(7, 2, 3 * H), draw(8, *x.shape)
+    inputs = [x, attention, ffn, rows]
+    actual = run(lambda *a: gated_update(*a, index), inputs, cotangent)
+    expected = reference(lambda *a: ref_gate(*a, index), inputs, cotangent)
+    y, ref = actual[0], expected[0]
+
+    x64, a64, f64, gate = x.double(), attention.double(), ffn.double(), by_token(rows, index)[2]
+    gate = gate.double()
+    wrong = {
+        "sum not rounded": x64 + gate * (a64 + f64),
+        "product rounded": x64 + rounded(gate * rounded(a64 + f64)),
+        "one gate for each branch": rounded(x64 + gate * a64) + gate * f64,
+    }
+    check_count("gated_update", y, ref, wrong)
+    y32 = gated_update(*inputs, index, out_dtype=FP32)
+    check_fp32("gated_update", y32, y, ref)
+
+    text = index[0] == 1
+    image_row = ref_gate(*(t.double() for t in inputs), torch.zeros_like(index))
+    check_count("text tokens", y[:, text], ref[:, text], {"the image row": image_row[:, text]})
+
+    for name, got, want in zip(("x", "attention", "ffn"), actual[1:], expected[1:]):
+        grade(name, got, want)
+    grade("gate", actual[4][:, 2 * H :], expected[4][:, 2 * H :])
+    assert not actual[4][:, : 2 * H].any()
+
+
+def check_final():
+    x, vec, weight = draw(21, 1, IMAGE, H), draw(22, 1, H), projection_weight(23, 2)
+    cotangent = draw(24, *x.shape)
+    actual = run(final_norm, [x, vec, weight], cotangent)
+    expected = reference(ref_final, [x, vec, weight], cotangent)
+
+    x64, vec64, weight64 = x.double(), vec.double(), weight.double()
+    shift, scale = (rounded(ref_projection(vec64, w))[:, None] for w in weight64.chunk(2))
+    normed, factor = rounded(ref_layer_norm(x64)), rounded(1 + scale)
+    swapped = ref_final(x64, vec64, torch.cat(weight64.chunk(2)[::-1]))
+    wrong = {
+        "1 + scale not rounded": rounded(normed * (1 + scale)) + shift,
+        "LayerNorm not rounded": rounded(ref_layer_norm(x64) * factor) + shift,
+        "the rounding of a block": ref_layer_norm(x64) * (1 + scale) + shift,
+        "shift and scale swapped": swapped,
+        "the vector of the text": ref_final(x64, draw(25, 1, H).double(), weight64),
+    }
+    check_count("final_norm", actual[0], expected[0], wrong)
+    for name, got, want in zip(("x", "vec", "weight"), actual[1:], expected[1:]):
+        grade(name, got, want)
+
+
+CASES = {
+    "projection": check_projection,
+    "norm": check_norm,
+    "gate": check_gate,
+    "final": check_final,
+}
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_rounding_points(name):
+    CASES[name]()
+
+
+# Rows, block order, contexts and rejected inputs
+
+
+def test_rows():
+    """A token has the same bits with a shared row or its own, and alone or in a batch."""
+    index = joint_index()
+    tokens = index.shape[1]
+    x, attention, ffn = (draw(seed, 1, tokens, H) for seed in (31, 32, 33))
+    rows = draw(34, 2, 3 * H)
+    normed = modulated_norm(x, rows, index)
+    updated = gated_update(x, attention, ffn, rows, index)
+
+    own = rows[index[0]]
+    per_token = [t.view(tokens, 1, H) for t in (x, attention, ffn)]
+    assert torch.equal(modulated_norm(per_token[0], own), normed.view(tokens, 1, H))
+    assert torch.equal(gated_update(*per_token, own), updated.view(tokens, 1, H))
+
+    other = index.clone()
+    other[0, IMAGE] = 0  # one text token on the image row
+    differs = (modulated_norm(x, rows, other) != normed).any(-1)
+    assert differs[0].nonzero().tolist() == [[IMAGE]]
+
+    split = IMAGE + TEXTS[0]
+    for part in (slice(0, split), slice(split, tokens)):
+        alone = modulated_norm(x[:, part], rows, index[:, part])
+        assert torch.equal(alone, normed[:, part])
+        alone = gated_update(x[:, part], attention[:, part], ffn[:, part], rows, index[:, part])
+        assert torch.equal(alone, updated[:, part])
+
+    batch, rows4 = draw(35, 2, 64, H), draw(36, 4, 3 * H)
+    mixed = torch.stack([index[0, IMAGE - 32 : IMAGE + 32], index[0, IMAGE - 8 : IMAGE + 56]])
+    together = modulated_norm(batch, rows4, mixed)
+    gated = gated_update(batch, batch, batch, rows4, mixed)
+    for i in range(2):
+        one, its_rows, its_index = batch[i : i + 1], rows4[2 * i : 2 * i + 2], mixed[i : i + 1]
+        assert torch.equal(together[i : i + 1], modulated_norm(one, its_rows, its_index))
+        assert torch.equal(gated[i : i + 1], gated_update(one, one, one, its_rows, its_index))
+
+    vec, weight = draw(37, 1, H), projection_weight(38, 2)
+    count = IMAGE + 512
+    shared = final_norm(x[:, :count], vec, weight)
+    own_vec = final_norm(x[0, :count, None], vec.expand(count, H), weight)
+    assert torch.equal(own_vec.view_as(shared), shared)
+
+    wide = projection_weight(39, 3)
+    one_row = stream_modulation(vec, wide, 1)[0]
+    many = stream_modulation(vec.expand(count, H), wide, 1)[0]
+    assert torch.equal(many, one_row.expand(count, -1))
+
+
+@pytest.mark.parametrize("blocks", [5, 28])
+def test_block_order(blocks):
+    """The gradients of the blocks have the same bits in any order of the backward."""
+    vec, weight = draw(41, 2, H), projection_weight(42, 3)
+    cotangents = [draw(50 + i, 2, 3 * H, rms=2.0 ** (i % 3)) for i in range(blocks)]
+
+    def gradients(make_rows, order):
+        v, w = (t.clone().requires_grad_() for t in (vec, weight))
+        rows = make_rows(v, w)
+        loss = 0
+        for i in order:
+            loss = loss + (rows[i] * cotangents[i]).sum()
+        return torch.autograd.grad(loss, (v, w))
+
+    def fanned(v, w):
+        return stream_modulation(v, w, blocks)
+
+    def plain(v, w):
+        return (stream_modulation(v, w, 1)[0],) * blocks
+
+    forwards, backwards = range(blocks), range(blocks)[::-1]
+    ours = gradients(fanned, forwards)
+    assert all(map(torch.equal, ours, gradients(fanned, backwards)))
+
+    total = cotangents[0].float()
+    for cotangent in cotangents[1:]:
+        total = total + cotangent.float()
+    once = run(lambda v, w: stream_modulation(v, w, 1)[0], [vec, weight], total.to(BF16))
+    assert all(map(torch.equal, ours, once[1:]))
+
+    wrong = [gradients(plain, order) for order in (forwards, backwards)]
+    share = (wrong[0][1] != wrong[1][1]).double().mean().item()
+    print(f"wrong, no fan_out: {share:.0%} of the weight gradients depend on the order")
+    assert share > 0
+
+
+def test_contexts():
+    """torch.compile and BF16 autocast keep the bits; a second derivative is refused."""
+    x, attention, ffn = (draw(seed, 1, 64, H) for seed in (61, 62, 63))
+    rows, vec = draw(64, 2, 3 * H), draw(65, 1, H)
+    wide, last = projection_weight(66, 3), projection_weight(67, 2)
+    index = (torch.arange(64, device="cuda") % 2)[None]
+    cases = [
+        (stream_modulation, [vec, wide], lambda call, v, w: torch.cat(call(v, w, 2))),
+        (modulated_norm, [x, rows], lambda call, x, r: call(x, r, index)),
+        (gated_update, [x, attention, ffn, rows], lambda call, *a: call(*a, index)),
+        (final_norm, [x, vec, last], lambda call, *a: call(*a)),
+    ]
+    for function, inputs, apply in cases:
+        name = function.__name__
+
+        def call(*a, function=function, apply=apply):
+            return apply(function, *a)
+
+        with torch.no_grad():
+            cotangent = draw(68, *call(*inputs).shape)
+        eager = run(call, inputs, cotangent)
+
+        with torch.autocast("cuda", BF16):
+            assert all(map(torch.equal, run(call, inputs, cotangent), eager)), name
+
+        leaves = [t.clone().requires_grad_() for t in inputs]
+        with pytest.raises(RuntimeError, match="create_graph"):
+            torch.autograd.grad(call(*leaves), leaves, cotangent, create_graph=True)
+
+        torch.compiler.reset()  # an earlier compiled version would be used again
+        compiled = torch.compile(function)
+        try:
+            results = run(lambda *a: apply(compiled, *a), inputs, cotangent)
+        except torch._dynamo.exc.BackendCompilerFailed:  # no C++ compiler or setuptools
+            pytest.skip("torch.compile cannot build code here")
+        assert all(map(torch.equal, results, eager)), name
+
+
+ZERO = torch.zeros(2, 4, H, dtype=BF16)
+ROWS = torch.zeros(2, 3 * H, dtype=BF16)
+VEC = torch.zeros(2, H, dtype=BF16)
+INDEX = torch.zeros(2, 4, dtype=torch.long)
+TWO_BANKS = torch.zeros(4, 3 * H, dtype=BF16)
+BLOCK_WEIGHT = torch.zeros(3 * H, H, dtype=BF16)
+FINAL_WEIGHT = torch.zeros(2 * H, H, dtype=BF16)
+
+# (function, arguments, error, the argument that the message starts with)
+REJECTED = {
+    "vec fp32": (stream_modulation, (VEC.float(), BLOCK_WEIGHT, 1), TypeError, "vec"),
+    "vec 3-D": (stream_modulation, (VEC[None], BLOCK_WEIGHT, 1), ValueError, "vec"),
+    "weight fp32": (stream_modulation, (VEC, BLOCK_WEIGHT.float(), 1), TypeError, "weight"),
+    "weight of the final norm": (stream_modulation, (VEC, FINAL_WEIGHT, 1), ValueError, "weight"),
+    "no block": (stream_modulation, (VEC, BLOCK_WEIGHT, 0), ValueError, "blocks"),
+    "half a block": (stream_modulation, (VEC, BLOCK_WEIGHT, 1.5), ValueError, "blocks"),
+    "norm x fp32": (modulated_norm, (ZERO.float(), ROWS), TypeError, "x"),
+    "norm x 2-D": (modulated_norm, (ZERO[0], ROWS), ValueError, "x"),
+    "norm rows fp32": (modulated_norm, (ZERO, ROWS.float()), TypeError, "rows"),
+    "norm rows narrow": (modulated_norm, (ZERO, TWO_BANKS[:, :H]), ValueError, "rows"),
+    "two rows each, no index": (modulated_norm, (ZERO, TWO_BANKS), ValueError, "rows"),
+    "one row each, index": (modulated_norm, (ZERO, ROWS, INDEX), ValueError, "rows"),
+    "index 2": (modulated_norm, (ZERO, TWO_BANKS, INDEX + 2), ValueError, "index"),
+    "index -1": (gated_update, (ZERO, ZERO, ZERO, TWO_BANKS, INDEX - 1), ValueError, "index"),
+    "index float": (modulated_norm, (ZERO, TWO_BANKS, INDEX.float()), TypeError, "index"),
+    "index short": (modulated_norm, (ZERO, TWO_BANKS, INDEX[:, :3]), ValueError, "index"),
+    "norm out fp16": (modulated_norm, (ZERO, ROWS, None, torch.float16), TypeError, "out_dtype"),
+    "gate x fp32": (gated_update, (ZERO.float(), ZERO, ZERO, ROWS), TypeError, "x"),
+    "gate rows of one": (gated_update, (ZERO, ZERO, ZERO, ROWS[:1]), ValueError, "rows"),
+    "attention fp32": (gated_update, (ZERO, ZERO.float(), ZERO, ROWS), TypeError, "attention"),
+    "attention broadcast": (gated_update, (ZERO, ZERO[:, :1], ZERO, ROWS), ValueError, "attention"),
+    "ffn int": (gated_update, (ZERO, ZERO, ZERO.int(), ROWS), TypeError, "ffn"),
+    "ffn short": (gated_update, (ZERO, ZERO, ZERO[:, :3], ROWS), ValueError, "ffn"),
+    "final x fp32": (final_norm, (ZERO.float(), VEC, FINAL_WEIGHT), TypeError, "x"),
+    "final vec fp32": (final_norm, (ZERO, VEC.float(), FINAL_WEIGHT), TypeError, "vec"),
+    "one vec for two": (final_norm, (ZERO, VEC[:1], FINAL_WEIGHT), ValueError, "vec"),
+    "weight of a block": (final_norm, (ZERO, VEC, BLOCK_WEIGHT), ValueError, "weight"),
+}
+
+
+@pytest.mark.parametrize("name", REJECTED)
+def test_rejects(name):
+    function, arguments, error, argument = REJECTED[name]
+    arguments = [a.cuda() if isinstance(a, torch.Tensor) else a for a in arguments]
+    with pytest.raises(error, match=f"^{argument} "):
+        function(*arguments)
