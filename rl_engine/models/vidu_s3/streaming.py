@@ -163,16 +163,28 @@ class AvatarFixture:
     tables: tuple[dict[str, Tensor], ...]
     final_scale: Tensor
     device: torch.device
+    # Optional per-layer placement (Pro only): block ``i`` and its tables live on
+    # ``layer_devices[i]`` and the activations move there before the block runs. Every block is
+    # still computed on one device with the single-GPU arithmetic, so the bytes do not change;
+    # it is how a 266 GB Pro backbone fits on several cards for the row 54 gate.
+    layer_devices: tuple[torch.device, ...] | None = None
 
     @property
     def is_pro(self) -> bool:
         return self.cfg.is_pro
 
     def trainable(self) -> AvatarFixture:
-        """Copy whose float block weights require grad (the replay's training view)."""
+        """Copy whose float block weights require grad (the replay's training view).
+
+        AdaLN weights stay frozen: the forward reads ``tables``, precomputed from them.
+        """
         blocks = tuple(
             {
-                k: (t.detach().clone().requires_grad_(True) if t.is_floating_point() else t)
+                k: (
+                    t.detach().clone().requires_grad_(True)
+                    if t.is_floating_point() and "adamod" not in k
+                    else t
+                )
                 for k, t in w.items()
             }
             for w in self.blocks
@@ -185,6 +197,7 @@ class AvatarFixture:
             self.tables,
             self.final_scale,
             self.device,
+            self.layer_devices,
         )
 
 
@@ -195,17 +208,26 @@ def build_fixture(
     *,
     layer_ids: Sequence[int] | None = None,
     device: torch.device | str = "cpu",
+    layer_devices: Sequence[torch.device | str] | None = None,
 ) -> AvatarFixture:
-    """Precompute timestep embeddings and AdaLN tables on CPU (``precompute_adaln``)."""
+    """Precompute timestep embeddings and AdaLN tables on CPU (``precompute_adaln``).
+
+    ``layer_devices`` (one per block) places each block and its tables on its own device;
+    ``device`` then holds the globals, the final scale and the conditioning inputs.
+    """
     device = torch.device(device)
     ids = tuple(range(len(blocks))) if layer_ids is None else tuple(layer_ids)
+    placed = None if layer_devices is None else tuple(torch.device(d) for d in layer_devices)
+    if placed is not None and len(placed) != len(ids):
+        raise ValueError(f"{len(placed)} layer devices for {len(ids)} blocks")
     cpu_globals = {k: v.detach().cpu() for k, v in globals_.items()}
     emb = timestep_embeddings(cfg, cpu_globals, cfg.numerics.timesteps)
     tables = []
-    for layer, w in zip(ids, blocks):
+    for n, (layer, w) in enumerate(zip(ids, blocks)):
         cpu_w = {k: v.detach().cpu() for k, v in w.items() if "adamod" in k}
         t = modulation_tables(cfg, cpu_w, emb, last=layer == cfg.num_layers - 1)
-        tables.append({k: v.to(device) for k, v in t.items()})
+        tdev = device if placed is None else placed[n]
+        tables.append({k: v.to(tdev) for k, v in t.items()})
     final_scale = ops.final_scale_table(
         emb,
         cpu_globals["final_layer.adaln_modulation.1.weight"],
@@ -214,11 +236,15 @@ def build_fixture(
     return AvatarFixture(
         cfg,
         ids,
-        tuple({k: v.to(device) for k, v in w.items()} for w in blocks),
+        tuple(
+            {k: v.to(device if placed is None else placed[n]) for k, v in w.items()}
+            for n, w in enumerate(blocks)
+        ),
         {k: v.to(device) for k, v in globals_.items()},
         tuple(tables),
         final_scale,
         device,
+        placed,
     )
 
 
@@ -405,6 +431,8 @@ class _Session:
     ):
         self.fx, self.kernels, self.ledger = fx, kernels, ledger
         self.inputs: Any = inputs  # AvatarInputs for Avatar fixtures, EditingInputs for Editing
+        if graphs is not None and any(d != fx.device for d in fx.layer_devices or ()):
+            raise ValueError("a CUDA Graph is captured on one device, but layer_devices has more")
         self.graphs = graphs  # None: eager; else every evaluation replays a CUDA Graph (row 39)
         self._positions: dict[Any, AvatarPositions] = {}
         self.cache = BlockCausalKVCache(
@@ -459,11 +487,11 @@ class _Session:
             return fn(args)
         return self.graphs.run((id(self.fx), id(self.kernels), key), fn, args)
 
-    def _positions_for(self, **kw: Any) -> AvatarPositions:
+    def _positions_for(self, device: torch.device | None = None, **kw: Any) -> AvatarPositions:
         """``avatar_positions``; under graphs memoised per signature (host work, built outside)."""
         fx = self.fx
         if self.graphs is None:
-            return avatar_positions(fx.cfg, device=fx.device, **kw)
+            return avatar_positions(fx.cfg, device=device or fx.device, **kw)
         sig = (
             kw["frames"],
             kw["grid"],
@@ -506,14 +534,20 @@ class _Session:
         ref_tokens = self._ref_tokens(computed_refs) if computed_refs is not None else None
         caption: Tensor | None = prompt if caption_kv is None else None
         audio = inputs.audio[chunk]
-        pos = self._positions_for(
-            frames=frames,
-            grid=inputs.grid,
-            past_frames=self.cache.past_frames,
-            past_audio=self.cache.past_audio,
-            audio_tokens=len(audio),
-            reference_grids=computed_refs.grids if computed_refs is not None else (),
-        )
+        layer_devices = fx.layer_devices or [fx.device] * len(fx.blocks)
+        ref_grids = computed_refs.grids if computed_refs is not None else ()
+        pos = {
+            dev: self._positions_for(
+                dev,
+                frames=frames,
+                grid=inputs.grid,
+                past_frames=self.cache.past_frames,
+                past_audio=self.cache.past_audio,
+                audio_tokens=len(audio),
+                reference_grids=ref_grids,
+            )
+            for dev in dict.fromkeys(layer_devices)
+        }
         history = [self.cache.pro_history(i) for i in range(len(fx.blocks))]
         kernels = self.kernels  # the graph's closure must not own the whole session
 
@@ -526,22 +560,27 @@ class _Session:
             new_refs: list = []
             hidden: list = []
             for i, (layer, w, tables) in enumerate(zip(fx.layer_ids, fx.blocks, fx.tables)):
-                out = pro_avatar_block(
-                    cfg,
-                    w,
-                    layer,
-                    tables,
-                    x,
-                    aud,
-                    refs,
-                    cap,
-                    step,
-                    pos,
-                    hist[i],
-                    caption_kv=None if ckv is None else ckv[i],
-                    reference_kv=None if rkv is None else rkv[i],
-                    kernels=kernels,
-                )
+                dev = layer_devices[i]
+                if dev != x.device:
+                    x, aud, refs = x.to(dev), aud.to(dev), refs.to(dev)
+                    cap = None if cap is None else cap.to(dev)
+                with torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext():
+                    out = pro_avatar_block(
+                        cfg,
+                        w,
+                        layer,
+                        tables,
+                        x,
+                        aud,
+                        refs,
+                        cap,
+                        step,
+                        pos[dev],
+                        hist[i],
+                        caption_kv=None if ckv is None else ckv[i],
+                        reference_kv=None if rkv is None else rkv[i],
+                        kernels=kernels,
+                    )
                 x, aud, refs, cap = out.video, out.audio, out.refs, out.caption
                 currents.append(out.current)
                 if out.caption_kv is not None:
@@ -549,12 +588,11 @@ class _Session:
                 if out.reference_kv is not None:
                     new_refs.append(out.reference_kv)
                 hidden.append((x, aud, refs))
-            velocity = final_layer(cfg, fx.globals, fx.final_scale, x, step).float()
+            velocity = final_layer(cfg, fx.globals, fx.final_scale, x.to(fx.device), step).float()
             return velocity, currents, new_caption, new_refs, hidden
 
         args = (video, audio, ref_tokens, caption, history, caption_kv, reference_kv)
         # equal-size references of another grid have other positions, which the graph bakes in
-        ref_grids = computed_refs.grids if computed_refs is not None else ()
         key = ("pro", step, frames, inputs.grid, ref_grids, self._shapes(args))
         velocity, currents, new_caption, new_refs, hidden = self._exec(key, core, args)
         if self.record_layers:

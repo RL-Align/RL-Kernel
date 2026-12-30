@@ -24,6 +24,24 @@ from typing import Literal
 Variant = Literal["avatar-pro", "avatar-mini", "editing-pro", "editing-mini"]
 RopeMode = Literal["exp2", "pow", "exp"]
 
+# ``config.json`` fields every released backbone carries, plus the Avatar and Pro extras.
+_REQUIRED_FIELDS = (
+    "hidden_size",
+    "num_attention_heads",
+    "num_layers",
+    "video_channels",
+    "text_dim",
+    "caption_length",
+    "ffn_hidden_size",
+)
+_AVATAR_FIELDS = (
+    "dac_channels",
+    "speech_channels",
+    "reference_embeddings",
+    "rope_interpolate_factor",
+)
+_PRO_FIELDS = ("num_experts", "expert_hidden_size", "top_k", "condition_ffn_hidden_size")
+
 UPSTREAM_CODE_REVISION = "8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85"
 UPSTREAM_WEIGHTS_REVISION = "7c4b7ba85b3d9fad8e88eb46010ab4bd595ecaf6"
 
@@ -119,6 +137,8 @@ class ViduS3Config:
     # ------------------------------------------------------------------ checks
     def check_supported(self) -> None:
         """Fail closed on anything the strict contract does not cover."""
+        if self.hidden_size <= 0 or self.num_attention_heads <= 0:
+            raise ValueError("hidden_size and num_attention_heads must be positive")
         if self.hidden_size % self.num_attention_heads:
             raise ValueError("hidden_size must divide evenly into heads")
         if self.head_dim % 16:
@@ -128,11 +148,17 @@ class ViduS3Config:
                 raise ValueError("top_k must be in [1, num_experts]")
             if not self.is_pro:
                 raise ValueError("only Pro backbones carry MoE layers")
-        if self.is_avatar and self.reference_embeddings and self.reference_embeddings < 4:
+            if self.expert_hidden_size <= 0 or self.condition_ffn_hidden_size <= 0:
+                raise ValueError("Pro needs expert_hidden_size and condition_ffn_hidden_size")
+        elif self.is_pro:
+            raise ValueError("Pro backbones must declare their MoE experts")
+        if self.is_avatar and self.reference_embeddings < 4:
             raise ValueError("Avatar needs an identity row plus three reference rows")
         n = self.numerics
         if not 1 <= n.sink_frames < n.cache_frames:
             raise ValueError("cache must keep the sink and a nonempty window")
+        if n.chunk_frames <= 0:
+            raise ValueError("chunk_frames must be positive")
         if (n.sink_frames - 1) % n.chunk_frames or (
             n.cache_frames - n.sink_frames
         ) % n.chunk_frames:
@@ -143,13 +169,21 @@ class ViduS3Config:
 
     @classmethod
     def from_json(cls, path: str | pathlib.Path, variant: Variant) -> ViduS3Config:
-        """Read a released ``config.json``; unknown fields fail closed."""
+        """Read a released ``config.json``; unknown and missing fields fail closed."""
         raw = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
         known = {f for f in cls.__dataclass_fields__ if f not in ("variant", "numerics")}
         ignored = {"gemm_backend", "task"}
         unknown = set(raw) - known - ignored
         if unknown:
             raise ValueError(f"unsupported config fields: {sorted(unknown)}")
+        required = set(_REQUIRED_FIELDS)
+        if variant.startswith("avatar"):
+            required |= set(_AVATAR_FIELDS)
+        if variant.endswith("pro"):
+            required |= set(_PRO_FIELDS)
+        missing = required - set(raw)
+        if missing:
+            raise ValueError(f"missing config fields for {variant}: {sorted(missing)}")
         task = raw.get("task")
         if task is not None and not variant.startswith(task):
             raise ValueError(f"config task {task!r} does not match variant {variant!r}")
