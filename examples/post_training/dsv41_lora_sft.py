@@ -206,29 +206,52 @@ def load_adapter(model, out_dir: str, peft_prefix: str = "") -> int:
     ``adapter_config.json`` is checked against every attached adapter: a checkpoint
     saved with another ``r`` or ``lora_alpha`` would otherwise be copied into tensors
     of a different shape, or silently keep the model's own ``alpha / r`` scale.
+    All checkpoint keys and tensor shapes are validated before anything is copied, so a
+    bad checkpoint can neither broadcast silently nor leave the model half-restored.
     """
     from safetensors.torch import load_file
 
     with open(os.path.join(out_dir, "adapter_config.json")) as f:
         saved = json.load(f)
     sd = load_file(os.path.join(out_dir, "adapter_model.safetensors"))
-    n = 0
+
+    targets = {}
+    for layer in model.layers:
+        for t, ad in layer.attn.w.lora.items():
+            key = f"{peft_prefix}layers.{layer.index}.attn.{t}"
+            if int(saved["r"]) != ad.rank or float(saved["lora_alpha"]) != float(ad.alpha):
+                raise ValueError(
+                    f"{key}: checkpoint r={saved['r']} alpha={saved['lora_alpha']} does not "
+                    f"match the attached adapter r={ad.rank} alpha={ad.alpha}"
+                )
+            targets[f"{key}.lora_A.weight"] = ad.a
+            targets[f"{key}.lora_B.weight"] = ad.b
+
+    missing = sorted(k for k in targets if k not in sd)
+    unexpected = sorted(k for k in sd if k not in targets)
+    if missing or unexpected:
+        raise ValueError(
+            "adapter checkpoint keys do not match the model: "
+            f"missing={missing[:4]} unexpected={unexpected[:4]}"
+        )
+    mismatched = [
+        (k, tuple(sd[k].shape), tuple(t.shape))
+        for k, t in targets.items()
+        if tuple(sd[k].shape) != tuple(t.shape)
+    ]
+    if mismatched:
+        raise ValueError(
+            "adapter checkpoint shapes do not match the model: "
+            + "; ".join(f"{k}: checkpoint {s} vs adapter {t}" for k, s, t in mismatched[:4])
+        )
+
     # The adapter tensors are leaves with requires_grad=True, so an in-place copy_ under
     # grad mode raises "a leaf Variable that requires grad is being used in an in-place
     # operation"; restore them with grad recording off (identity and trainability stay).
     with torch.no_grad():
-        for layer in model.layers:
-            for t, ad in layer.attn.w.lora.items():
-                key = f"{peft_prefix}layers.{layer.index}.attn.{t}"
-                if int(saved["r"]) != ad.rank or float(saved["lora_alpha"]) != float(ad.alpha):
-                    raise ValueError(
-                        f"{key}: checkpoint r={saved['r']} alpha={saved['lora_alpha']} does not "
-                        f"match the attached adapter r={ad.rank} alpha={ad.alpha}"
-                    )
-                ad.a.copy_(sd[f"{key}.lora_A.weight"].to(ad.a.device))
-                ad.b.copy_(sd[f"{key}.lora_B.weight"].to(ad.b.device))
-                n += 2
-    return n
+        for k, t in targets.items():
+            t.copy_(sd[k].to(t.device))
+    return len(targets)
 
 
 def _forward(model, ids, batch, caches, windows, recompute: str):

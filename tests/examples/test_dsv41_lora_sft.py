@@ -147,6 +147,45 @@ def test_load_adapter_checks_the_saved_rank_and_alpha(tmp_path):
         load_adapter(model, _write_adapter_dir(str(tmp_path / "a"), lora_alpha=8.0))
 
 
+def test_load_adapter_validates_keys_and_shapes_before_copying(tmp_path):
+    from safetensors.torch import save_file
+
+    def write(path, sd):
+        os.makedirs(path, exist_ok=True)
+        save_file(sd, os.path.join(path, "adapter_model.safetensors"))
+        with open(os.path.join(path, "adapter_config.json"), "w") as f:
+            json.dump({"peft_type": "LORA", "r": 2, "lora_alpha": 4.0}, f)
+        return path
+
+    def base_sd():
+        sd = {}
+        for i in range(2):
+            sd[f"layers.{i}.attn.wq_a.lora_A.weight"] = torch.ones(2, 3, dtype=torch.bfloat16)
+            sd[f"layers.{i}.attn.wq_a.lora_B.weight"] = torch.ones(4, 2, dtype=torch.bfloat16)
+        return sd
+
+    model = _fake_layers(n_layers=2, rank=2, alpha=4.0)
+
+    sd = base_sd()
+    del sd["layers.1.attn.wq_a.lora_B.weight"]
+    with pytest.raises(ValueError, match="keys do not match"):
+        load_adapter(model, write(str(tmp_path / "missing"), sd))
+
+    sd = base_sd()
+    sd["layers.9.attn.wq_a.lora_B.weight"] = torch.zeros(4, 2, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="keys do not match"):
+        load_adapter(model, write(str(tmp_path / "extra"), sd))
+
+    # Wrong shape on the second layer: nothing may be copied, not even layer 0.
+    sd = base_sd()
+    sd["layers.1.attn.wq_a.lora_B.weight"] = torch.ones(4, 3, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="shapes do not match"):
+        load_adapter(model, write(str(tmp_path / "shape"), sd))
+    for layer in model.layers:
+        assert float(layer.attn.w.lora["wq_a"].a.abs().sum()) == 0.0
+        assert float(layer.attn.w.lora["wq_a"].b.abs().sum()) == 0.0
+
+
 def test_target_mask_points_at_the_predictor_of_each_target():
     mask = torch.tensor([False, True, True, False])
     # tokens 1 and 2 are targets -> positions 0 and 1 predict them
