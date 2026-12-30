@@ -119,6 +119,14 @@ def test_digest_covers_the_bytes_of_any_dtype():
     assert tensor_digest(torch.tensor(1.5)) == tensor_digest(torch.tensor([1.5]))
 
 
+def test_digest_of_a_strided_slice_equals_its_copy():
+    table = torch.arange(12.0).view(3, 4)
+    for part in (table[:1, 1], table[1:2, 2:3], table[:, 1], table[:, ::2], table.t()):
+        assert tensor_digest(part) == tensor_digest(
+            part.clone(memory_format=torch.contiguous_format)
+        )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_ledgers_of_two_devices_compare():
     a, b = Ledger("cpu", keep=True), Ledger("cuda", keep=True)

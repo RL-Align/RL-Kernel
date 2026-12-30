@@ -30,7 +30,9 @@ from torch import Tensor
 
 def tensor_digest(t: Tensor) -> str:
     """sha256 over the contiguous CPU bytes (dtype-exact, layout-independent)."""
-    data = t.detach().contiguous().cpu().reshape(-1).view(torch.uint8)
+    data = t.detach().contiguous().cpu().reshape(-1)
+    # a one-element tensor counts as contiguous with any stride, but a byte view needs stride 1
+    data = data.as_strided((data.numel(),), (1,)).view(torch.uint8)
     return hashlib.sha256(data.numpy().tobytes()).hexdigest()
 
 
