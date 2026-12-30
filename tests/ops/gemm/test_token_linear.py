@@ -9,8 +9,11 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from rl_engine.backends.cuda.gemm.token_linear import _bf16_launcher, _gemm, token_linear
+from rl_engine.backends.shared.triton.gemm.token_linear import _row_start
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.reference.gemm.token_linear import token_linear_reference_fp32
 
@@ -467,3 +470,21 @@ def test_rows_and_split_weights_keep_bits(backend, k, n, has_bias):
 
         for actual, eager in zip(gradients(compiled), gradients(token_linear), strict=True):
             _same_bits(actual, eager)
+
+
+@triton.jit
+def _probe_row_start(Out, first, block):
+    i = tl.program_id(0)
+    tl.store(Out + i, _row_start(first + i, block))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None, reason="requires NVIDIA CUDA"
+)
+@pytest.mark.parametrize("block", [64, 128, 256, 3072])
+def test_row_start_crosses_int32_boundary(block):
+    # Probe GEMM rows and bias reduction offsets without allocating billions of rows.
+    first = (1 << 31) // block - 1
+    out = torch.empty(3, device="cuda", dtype=torch.int64)
+    _probe_row_start[(3,)](out, first, block)
+    assert out.tolist() == [(first + i) * block for i in range(3)]

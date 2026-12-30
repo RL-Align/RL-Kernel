@@ -16,6 +16,12 @@ from torch import Tensor
 
 
 @triton.jit
+def _row_start(pid, block):
+    # The grid fits in int32 even when the first row of a tile does not.
+    return pid.to(tl.int64) * block
+
+
+@triton.jit
 def _gemm(
     A,
     B,
@@ -33,7 +39,7 @@ def _gemm(
     BK: tl.constexpr,
     EVEN_K: tl.constexpr,
 ):
-    rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
+    rows = _row_start(tl.program_id(0), BM) + tl.arange(0, BM)
     cols = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
     offsets = tl.arange(0, BK).to(tl.int64)
     acc = tl.zeros((BM, BN), tl.float32)
@@ -140,13 +146,13 @@ def gemm(
 def _sum_columns(X, Out, M, N, stride_m, stride_n, chunk, BN: tl.constexpr):
     group = tl.program_id(0)
     cols = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
-    start = group * chunk
+    start = _row_start(group, chunk)
     acc = tl.zeros((BN,), tl.float32)
     # Pipeline loads without changing the order of the FP32 additions.
     for row in tl.range(start, tl.minimum(start + chunk, M), loop_unroll_factor=8, num_stages=3):
         offset = tl.cast(row, tl.int64) * stride_m + cols * stride_n
         acc += tl.load(X + offset, mask=cols < N, other=0.0).to(tl.float32)
-    tl.store(Out + group * N + cols, acc, mask=cols < N)
+    tl.store(Out + _row_start(group, N) + cols, acc, mask=cols < N)
 
 
 def bias_gradient(dy: Tensor, dtype: torch.dtype) -> Tensor:
