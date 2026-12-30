@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
 import re
+import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -60,20 +63,72 @@ _FORBIDDEN_TARGET_PATTERNS: tuple[tuple[str, str], ...] = (
 
 _ALLOWED_TARGET_PATTERNS: tuple[str, ...] = (
     (
-        r"model\.layers\.\d+\.self_attn\."
+        r"model\.layers\.(?:0|[1-9][0-9]*)\.self_attn\."
         r"(q_a_proj|kv_a_proj_with_mqa|q_b_proj|kv_b_proj|linear_gate|o_proj)"
     ),
-    r"model\.layers\.\d+\.mlp\.(gate_proj|up_proj|down_proj)",
-    r"model\.layers\.\d+\.mlp\.shared_experts\.(gate_proj|up_proj|down_proj)",
-    r"model\.layers\.\d+\.mlp\.routed_expert_(down|up)_proj",
-    r"model\.layers\.\d+\.mlp\.experts\.\d+\.(gate_proj|down_proj|up_proj)",
+    r"model\.layers\.(?:0|[1-9][0-9]*)\.mlp\.(gate_proj|up_proj|down_proj)",
+    r"model\.layers\.(?:0|[1-9][0-9]*)\.mlp\.shared_experts\.(gate_proj|up_proj|down_proj)",
+    r"model\.layers\.(?:0|[1-9][0-9]*)\.mlp\.routed_expert_(down|up)_proj",
+    (
+        r"model\.layers\.(?:0|[1-9][0-9]*)\.mlp\.experts\."
+        r"(?:0|[1-9][0-9]*)\.(gate_proj|down_proj|up_proj)"
+    ),
 )
 
 _EXPERT_TARGET_RE = re.compile(
-    r"^(model\.layers\.(\d+)\.mlp\.experts)\.(\d+)\.(gate_proj|down_proj|up_proj)$"
+    r"^(model\.layers\.(0|[1-9][0-9]*)\.mlp\.experts)\.(0|[1-9][0-9]*)\."
+    r"(gate_proj|down_proj|up_proj)$",
+    re.ASCII,
 )
-_LAYER_IDX_RE = re.compile(r"^model\.layers\.(\d+)\.")
+_LAYER_IDX_RE = re.compile(r"^model\.layers\.(0|[1-9][0-9]*)\.", re.ASCII)
 _PEFT_LORA_KEY_RE = re.compile(r"^base_model\.model\.(.+)\.lora_([AB])\.weight$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_VALID_ADAPTER_DTYPES = frozenset({"bf16", "fp32", "fp16"})
+
+
+def _require_non_bool_int(name: str, value: Any, *, minimum: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise Hy41TrainingIntegrationError(f"{name} must be an int, got {value!r}")
+    if minimum is not None and value < minimum:
+        raise Hy41TrainingIntegrationError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+def _require_finite_float(
+    name: str, value: Any, *, gt: float | None = None, ge: float | None = None
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise Hy41TrainingIntegrationError(f"{name} must be a real number, got {value!r}")
+    val = float(value)
+    if not math.isfinite(val):
+        raise Hy41TrainingIntegrationError(f"{name} must be finite, got {value!r}")
+    if gt is not None and not (val > gt):
+        raise Hy41TrainingIntegrationError(f"{name} must be > {gt}, got {val}")
+    if ge is not None and not (val >= ge):
+        raise Hy41TrainingIntegrationError(f"{name} must be >= {ge}, got {val}")
+    return val
+
+
+def _unwrap_model(model: nn.Module) -> nn.Module:
+    cur = model
+    seen: set[int] = set()
+    while hasattr(cur, "module") and isinstance(cur.module, nn.Module) and id(cur) not in seen:
+        seen.add(id(cur))
+        cur = cur.module
+    return cur
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 class Hy41TrainingIntegrationError(RuntimeError):
@@ -172,47 +227,150 @@ class AdapterManifest:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> AdapterManifest:
+        if not isinstance(payload, Mapping):
+            raise Hy41TrainingIntegrationError("Adapter manifest payload must be a mapping.")
         if payload.get("schema_version") != MANIFEST_SCHEMA_VERSION:
             raise Hy41TrainingIntegrationError(
                 f"Unsupported adapter manifest schema {payload.get('schema_version')!r}; "
                 f"expected {MANIFEST_SCHEMA_VERSION!r}"
             )
-        if not bool(payload.get("unmerged", False)):
+        if payload.get("unmerged") is not True:
             raise Hy41TrainingIntegrationError(
-                "Hy4.1-flash adapter manifest must have unmerged=True"
+                "Hy4.1-flash adapter manifest must have unmerged=True (boolean)"
             )
+        try:
+            adapter_version = _require_non_bool_int(
+                "adapter_version", payload["adapter_version"], minimum=0
+            )
+            global_step = _require_non_bool_int("global_step", payload["global_step"], minimum=0)
+            lora_rank = _require_non_bool_int("lora_rank", payload["lora_rank"], minimum=1)
+            lora_alpha = _require_finite_float("lora_alpha", payload["lora_alpha"], gt=0.0)
+            adapter_digest = payload["adapter_digest"]
+            base_model_digest = payload["base_model_digest"]
+            config_fingerprint = payload["config_fingerprint"]
+            raw_targets = payload["targets"]
+            raw_shapes = payload["tensor_shapes"]
+            raw_digests = payload["tensor_digests"]
+        except KeyError as exc:
+            raise Hy41TrainingIntegrationError(
+                f"Adapter manifest missing required field {exc.args[0]!r}"
+            ) from exc
+
+        if not isinstance(adapter_digest, str) or not _HEX64_RE.fullmatch(adapter_digest):
+            raise Hy41TrainingIntegrationError(
+                f"adapter_digest must be a 64-char hex SHA-256, got {adapter_digest!r}"
+            )
+        if not isinstance(base_model_digest, str) or not _HEX64_RE.fullmatch(base_model_digest):
+            raise Hy41TrainingIntegrationError(
+                f"base_model_digest must be a 64-char hex SHA-256, got {base_model_digest!r}"
+            )
+        if not isinstance(config_fingerprint, str):
+            raise Hy41TrainingIntegrationError("config_fingerprint must be a string.")
+        if not isinstance(raw_targets, (list, tuple)) or not all(
+            isinstance(t, str) for t in raw_targets
+        ):
+            raise Hy41TrainingIntegrationError("targets must be a list of strings.")
+        targets = validate_lora_target_names(raw_targets)
+
+        adapter_dtype = payload.get("adapter_dtype", "bf16")
+        if not isinstance(adapter_dtype, str) or adapter_dtype not in _VALID_ADAPTER_DTYPES:
+            raise Hy41TrainingIntegrationError(
+                f"Unsupported adapter_dtype {adapter_dtype!r}; "
+                f"expected one of {sorted(_VALID_ADAPTER_DTYPES)}"
+            )
+        producer = payload.get("producer", "hy41_i2_verl_mlite")
+        if not isinstance(producer, str) or not producer:
+            raise Hy41TrainingIntegrationError("producer must be a non-empty string.")
+
+        if not isinstance(raw_shapes, Mapping) or not isinstance(raw_digests, Mapping):
+            raise Hy41TrainingIntegrationError("tensor_shapes and tensor_digests must be mappings.")
+        expected_keys: set[str] = set()
+        for t in targets:
+            expected_keys.add(f"base_model.model.{t}.lora_A.weight")
+            expected_keys.add(f"base_model.model.{t}.lora_B.weight")
+        if set(raw_shapes.keys()) != expected_keys:
+            raise Hy41TrainingIntegrationError(
+                "tensor_shapes keys do not match expected lora_A/lora_B keys for targets."
+            )
+        if set(raw_digests.keys()) != expected_keys:
+            raise Hy41TrainingIntegrationError(
+                "tensor_digests keys do not match expected lora_A/lora_B keys for targets."
+            )
+
+        tensor_shapes: dict[str, list[int]] = {}
+        for k, v in raw_shapes.items():
+            if not isinstance(v, (list, tuple)) or len(v) != 2:
+                raise Hy41TrainingIntegrationError(
+                    f"tensor_shapes[{k!r}] must be a 2-element list, got {v!r}"
+                )
+            d0 = _require_non_bool_int(f"tensor_shapes[{k!r}][0]", v[0], minimum=1)
+            d1 = _require_non_bool_int(f"tensor_shapes[{k!r}][1]", v[1], minimum=1)
+            tensor_shapes[str(k)] = [d0, d1]
+        for t in targets:
+            sa = tensor_shapes[f"base_model.model.{t}.lora_A.weight"]
+            sb = tensor_shapes[f"base_model.model.{t}.lora_B.weight"]
+            if sa[0] != lora_rank or sb[1] != lora_rank:
+                raise Hy41TrainingIntegrationError(
+                    f"LoRA rank mismatch in manifest for {t!r}: "
+                    f"lora_rank={lora_rank}, A={sa}, B={sb}"
+                )
+
+        tensor_digests: dict[str, str] = {}
+        for k, v in raw_digests.items():
+            if not isinstance(v, str) or not _HEX64_RE.fullmatch(v):
+                raise Hy41TrainingIntegrationError(
+                    f"tensor_digests[{k!r}] must be a 64-char hex SHA-256, got {v!r}"
+                )
+            tensor_digests[str(k)] = v
+
+        raw_pairs = payload.get("pair_checksums")
+        pair_checksums: dict[str, str] = {}
+        if raw_pairs is not None:
+            if not isinstance(raw_pairs, Mapping):
+                raise Hy41TrainingIntegrationError("pair_checksums must be a mapping.")
+            for k, v in raw_pairs.items():
+                if not isinstance(k, str) or k not in targets:
+                    raise Hy41TrainingIntegrationError(
+                        f"pair_checksums contains unknown target {k!r}"
+                    )
+                if not isinstance(v, str) or not _HEX64_RE.fullmatch(v):
+                    raise Hy41TrainingIntegrationError(
+                        f"pair_checksums[{k!r}] must be a 64-char hex SHA-256, got {v!r}"
+                    )
+                pair_checksums[k] = v
+
         return cls(
-            schema_version=str(payload["schema_version"]),
-            adapter_version=int(payload["adapter_version"]),
-            adapter_digest=str(payload["adapter_digest"]),
-            base_model_digest=str(payload["base_model_digest"]),
-            config_fingerprint=str(payload["config_fingerprint"]),
-            lora_rank=int(payload["lora_rank"]),
-            lora_alpha=float(payload["lora_alpha"]),
+            schema_version=MANIFEST_SCHEMA_VERSION,
+            adapter_version=adapter_version,
+            adapter_digest=adapter_digest,
+            base_model_digest=base_model_digest,
+            config_fingerprint=config_fingerprint,
+            lora_rank=lora_rank,
+            lora_alpha=lora_alpha,
             unmerged=True,
-            targets=tuple(str(t) for t in payload["targets"]),
-            tensor_shapes={
-                str(k): [int(d) for d in v] for k, v in payload["tensor_shapes"].items()
-            },
-            tensor_digests={str(k): str(v) for k, v in payload["tensor_digests"].items()},
-            global_step=int(payload["global_step"]),
-            adapter_dtype=str(payload.get("adapter_dtype", "bf16")),
-            producer=str(payload.get("producer", "hy41_i2_verl_mlite")),
-            pair_checksums={
-                str(k): str(v) for k, v in (payload.get("pair_checksums") or {}).items()
-            },
+            targets=targets,
+            tensor_shapes=tensor_shapes,
+            tensor_digests=tensor_digests,
+            global_step=global_step,
+            adapter_dtype=adapter_dtype,
+            producer=producer,
+            pair_checksums=pair_checksums,
         )
 
     def save(self, path: str | Path) -> Path:
         out = Path(path)
-        out.write_text(
-            json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
+        _atomic_write_text(out, json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n")
         return out
 
     @classmethod
     def load(cls, path: str | Path) -> AdapterManifest:
-        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise Hy41TrainingIntegrationError(
+                f"Failed to load adapter manifest {path}: {exc}"
+            ) from exc
+        return cls.from_dict(raw)
 
 
 def compute_adapter_pair_checksum(lora_a: torch.Tensor, lora_b: torch.Tensor) -> str:
@@ -223,21 +381,21 @@ def compute_adapter_pair_checksum(lora_a: torch.Tensor, lora_b: torch.Tensor) ->
     """
     try:
         from rl_engine.models.hy41_flash.lora import adapter_pair_checksum
-    except ImportError:
+    except (ImportError, OSError):
         h = hashlib.sha256()
         for tag, t in ((b"A:", lora_a), (b"B:", lora_b)):
             t_cpu = t.detach().contiguous().cpu()
             h.update(tag)
             h.update(str(tuple(t_cpu.shape)).encode("ascii"))
             h.update(str(t_cpu.dtype).encode("ascii"))
-            h.update(t_cpu.view(torch.uint8).numpy().tobytes())
+            h.update(t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes())
         return h.hexdigest()
     return str(adapter_pair_checksum(lora_a, lora_b))
 
 
 def _tensor_sha256(tensor: torch.Tensor) -> str:
     cpu_t = tensor.detach().cpu().contiguous()
-    raw = cpu_t.view(torch.uint8).numpy().tobytes()
+    raw = cpu_t.reshape(-1).view(torch.uint8).numpy().tobytes()
     h = hashlib.sha256()
     h.update(str(cpu_t.dtype).encode("utf-8"))
     h.update(str(tuple(cpu_t.shape)).encode("utf-8"))
@@ -247,13 +405,15 @@ def _tensor_sha256(tensor: torch.Tensor) -> str:
 
 def is_lora_parameter_name(name: str) -> bool:
     """Return True only for unmerged LoRA A/B parameters."""
-    return (
-        ".adapter.lora_a" in name
-        or ".adapter.lora_b" in name
-        or name.endswith(".lora_a")
-        or name.endswith(".lora_b")
-        or ".lora_A." in name
-        or ".lora_B." in name
+    return name in ("lora_a", "lora_b") or name.endswith(
+        (
+            ".adapter.lora_a",
+            ".adapter.lora_b",
+            ".lora_a",
+            ".lora_b",
+            ".lora_A.weight",
+            ".lora_B.weight",
+        )
     )
 
 
@@ -268,10 +428,15 @@ def validate_lora_target_names(
         raise Hy41TrainingIntegrationError("At least one Hy4.1-flash LoRA target is required.")
     if len(set(target_list)) != len(target_list):
         raise Hy41TrainingIntegrationError("Duplicate Hy4.1-flash LoRA target names are forbidden.")
+    if n_routed_experts is not None:
+        n_routed_experts = _require_non_bool_int("n_routed_experts", n_routed_experts, minimum=1)
 
     problems: list[str] = []
     expert_layers: dict[str, set[tuple[int, str]]] = {}
     for target in target_list:
+        if not isinstance(target, str):
+            problems.append(f"{target!r}: target name must be a string")
+            continue
         below = target.removeprefix("model.")
         rejected_reason = None
         for pattern, reason in _FORBIDDEN_TARGET_PATTERNS:
@@ -281,7 +446,7 @@ def validate_lora_target_names(
         if rejected_reason is not None:
             problems.append(f"{target}: {rejected_reason}")
             continue
-        if not any(re.fullmatch(pat, target) for pat in _ALLOWED_TARGET_PATTERNS):
+        if not any(re.fullmatch(pat, target, flags=re.ASCII) for pat in _ALLOWED_TARGET_PATTERNS):
             problems.append(f"{target}: not a recognized canonical Hy4.1-flash release LoRA target")
             continue
         m = _EXPERT_TARGET_RE.match(target)
@@ -289,10 +454,15 @@ def validate_lora_target_names(
             expert_layers.setdefault(m.group(1), set()).add((int(m.group(3)), m.group(4)))
 
     if n_routed_experts is not None and expert_layers:
-        expected_pairs = {
-            (e, proj) for e in range(int(n_routed_experts)) for proj in EXPERT_PROJECTIONS
-        }
+        expected_pairs = {(e, proj) for e in range(n_routed_experts) for proj in EXPERT_PROJECTIONS}
         for prefix, present in sorted(expert_layers.items()):
+            extra = sorted(present - expected_pairs)
+            if extra:
+                first_e, first_p = extra[0]
+                problems.append(
+                    f"{prefix}: out-of-range expert LoRA projection "
+                    f"{prefix}.{first_e}.{first_p} (n_routed_experts={n_routed_experts})"
+                )
             missing = sorted(expected_pairs - present)
             if missing:
                 first_e, first_p = missing[0]
@@ -310,10 +480,10 @@ def validate_lora_target_names(
 
 def build_expert_layer_lora_targets(layer_idx: int, n_routed_experts: int) -> tuple[str, ...]:
     """Return the complete per-expert LoRA target list for one MoE layer."""
-    prefix = f"model.layers.{int(layer_idx)}.mlp.experts"
-    return tuple(
-        f"{prefix}.{e}.{proj}" for e in range(int(n_routed_experts)) for proj in EXPERT_PROJECTIONS
-    )
+    lid = _require_non_bool_int("layer_idx", layer_idx, minimum=0)
+    n_exp = _require_non_bool_int("n_routed_experts", n_routed_experts, minimum=1)
+    prefix = f"model.layers.{lid}.mlp.experts"
+    return tuple(f"{prefix}.{e}.{proj}" for e in range(n_exp) for proj in EXPERT_PROJECTIONS)
 
 
 def audit_frozen_base_and_engram(
@@ -323,7 +493,7 @@ def audit_frozen_base_and_engram(
     expected_targets: Iterable[str] | None = None,
 ) -> FreezeAuditReport:
     """Verify every base & Engram parameter is frozen and optimizer only tracks LoRA A/B."""
-    seen_ids: set[int] = set()
+    seen_role_by_id: dict[int, tuple[str, bool]] = {}
     total_params = 0
     frozen_params = 0
     engram_frozen = 0
@@ -332,13 +502,20 @@ def audit_frozen_base_and_engram(
     leaked_base: list[str] = []
     leaked_engram: list[str] = []
 
-    for name, param in model.named_parameters():
+    for name, param in model.named_parameters(remove_duplicate=False):
         pid = id(param)
-        if pid in seen_ids:
-            continue
-        seen_ids.add(pid)
-        total_params += 1
         is_lora = is_lora_parameter_name(name)
+        prev = seen_role_by_id.get(pid)
+        if prev is not None:
+            prev_name, prev_is_lora = prev
+            if prev_is_lora != is_lora:
+                raise Hy41TrainingIntegrationError(
+                    f"Parameter alias violation: {name!r} shares storage with {prev_name!r} "
+                    "across frozen base/Engram and trainable LoRA roles."
+                )
+            continue
+        seen_role_by_id[pid] = (name, is_lora)
+        total_params += 1
         is_engram = "engram_layer" in name
         if is_lora:
             if not param.requires_grad:
@@ -373,10 +550,26 @@ def audit_frozen_base_and_engram(
 
     if expected_targets is not None:
         expected_list = tuple(expected_targets)
+        expected_set = set(expected_list)
+        if len(expected_set) != len(expected_list):
+            raise Hy41TrainingIntegrationError("expected_targets contains duplicate target names.")
         if len(trainable_names) != 2 * len(expected_list):
             raise Hy41TrainingIntegrationError(
                 f"Expected {2 * len(expected_list)} trainable LoRA A/B params for "
                 f"{len(expected_list)} targets, found {len(trainable_names)}."
+            )
+        exported_tensors = _extract_lora_tensors(model)
+        actual_targets: set[str] = set()
+        for key in exported_tensors:
+            m = _PEFT_LORA_KEY_RE.fullmatch(key)
+            if m is not None:
+                actual_targets.add(m.group(1))
+        if actual_targets != expected_set:
+            missing = sorted(expected_set - actual_targets)
+            unexpected = sorted(actual_targets - expected_set)
+            raise Hy41TrainingIntegrationError(
+                f"Attached LoRA target set mismatch: missing={missing[:5]}, "
+                f"unexpected={unexpected[:5]}"
             )
 
     opt_tracked_ids: set[int] = set()
@@ -458,12 +651,13 @@ def verify_frozen_weights_unchanged(model: nn.Module, before_digests: Mapping[st
 
 def _extract_lora_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
     """Extract canonical PEFT-named unmerged LoRA A/B tensors from a Hy4.1-flash model."""
-    exporter = getattr(model, "export_unmerged_lora_tensors", None)
+    unwrapped = _unwrap_model(model)
+    exporter = getattr(unwrapped, "export_unmerged_lora_tensors", None)
     if callable(exporter):
         tensors = exporter(cpu=True)
     else:
         tensors = {}
-        for name, param in model.named_parameters():
+        for name, param in unwrapped.named_parameters():
             if not is_lora_parameter_name(name):
                 continue
             cleaned = name.replace(".adapter.lora_a", ".lora_A.weight").replace(
@@ -481,6 +675,10 @@ def _extract_lora_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
         if _PEFT_LORA_KEY_RE.fullmatch(key) is None:
             raise Hy41TrainingIntegrationError(
                 f"Adapter export refused non-LoRA or malformed key {key!r}."
+            )
+        if val.ndim != 2 or val.shape[0] <= 0 or val.shape[1] <= 0:
+            raise Hy41TrainingIntegrationError(
+                f"Adapter tensor {key!r} must be a non-empty 2D matrix, got {tuple(val.shape)}."
             )
         if not bool(torch.isfinite(val).all().item()):
             raise Hy41TrainingIntegrationError(
@@ -506,6 +704,7 @@ def verify_effective_lora_update(
     (B_before @ A_before)`` (scaled by ``adapter.scale`` when attached) so a silent no-op
     where only ``A`` moves while ``B == 0`` fails closed.
     """
+    min_delta = _require_finite_float("min_max_abs_delta", min_max_abs_delta, ge=0.0)
     after_lora = _extract_lora_tensors(model)
     if set(after_lora.keys()) != set(before_lora.keys()):
         raise Hy41TrainingIntegrationError("LoRA tensor key set changed during optimizer step.")
@@ -514,15 +713,29 @@ def verify_effective_lora_update(
     targets: set[str] = set()
     max_raw_delta = 0.0
     for key in sorted(after_lora):
+        before_t = before_lora[key]
+        after_t = after_lora[key]
+        if before_t.ndim != 2 or tuple(before_t.shape) != tuple(after_t.shape):
+            raise Hy41TrainingIntegrationError(
+                f"LoRA tensor {key!r} shape mismatch: before={tuple(before_t.shape)}, "
+                f"after={tuple(after_t.shape)}."
+            )
+        if not bool(torch.isfinite(before_t).all().item()):
+            raise Hy41TrainingIntegrationError(
+                f"Before-snapshot LoRA tensor {key!r} contains non-finite values."
+            )
         m = _PEFT_LORA_KEY_RE.fullmatch(key)
         if m is not None:
             targets.add(m.group(1))
-        delta = float((after_lora[key].float() - before_lora[key].float()).abs().max().item())
+        delta = float((after_t.float() - before_t.float()).abs().max().item())
+        if not math.isfinite(delta):
+            raise Hy41TrainingIntegrationError(f"Non-finite LoRA delta for {key!r}.")
         per_tensor_deltas[key] = delta
         if delta > max_raw_delta:
             max_raw_delta = delta
 
-    attached_targets = getattr(model, "_attached_lora_targets", None)
+    unwrapped = _unwrap_model(model)
+    attached_targets = getattr(unwrapped, "_attached_lora_targets", None)
     max_effective_delta = 0.0
     for target in sorted(targets):
         key_a = f"base_model.model.{target}.lora_A.weight"
@@ -531,19 +744,28 @@ def verify_effective_lora_update(
             raise Hy41TrainingIntegrationError(
                 f"Incomplete LoRA pair for target {target!r} during effective-update check."
             )
+        if after_lora[key_b].shape[1] != after_lora[key_a].shape[0]:
+            raise Hy41TrainingIntegrationError(
+                f"LoRA rank mismatch for {target!r}: "
+                f"A={tuple(after_lora[key_a].shape)}, B={tuple(after_lora[key_b].shape)}."
+            )
         scale = 1.0
         if isinstance(attached_targets, Mapping) and target in attached_targets:
-            scale = float(getattr(attached_targets[target], "scale", 1.0))
+            scale = _require_finite_float(
+                f"adapter.scale[{target!r}]", getattr(attached_targets[target], "scale", 1.0)
+            )
         eff_before = before_lora[key_b].float() @ before_lora[key_a].float()
         eff_after = after_lora[key_b].float() @ after_lora[key_a].float()
         eff_delta = float(((eff_after - eff_before).abs().max().item()) * abs(scale))
+        if not math.isfinite(eff_delta):
+            raise Hy41TrainingIntegrationError(f"Non-finite effective LoRA delta for {target!r}.")
         if eff_delta > max_effective_delta:
             max_effective_delta = eff_delta
 
-    if max_effective_delta <= float(min_max_abs_delta):
+    if max_effective_delta <= min_delta:
         raise Hy41TrainingIntegrationError(
             f"Zero effective LoRA update detected (effective B@A max_abs_delta="
-            f"{max_effective_delta:.3e} <= {min_max_abs_delta:.3e}, "
+            f"{max_effective_delta:.3e} <= {min_delta:.3e}, "
             f"raw_param_max_delta={max_raw_delta:.3e}); refusing silent no-op training step."
         )
     return per_tensor_deltas
@@ -591,8 +813,14 @@ def export_unmerged_lora_adapter(
     """Export adapter-only PEFT files + ``AdapterManifest`` with verified SHA-256 digests."""
     from safetensors.torch import save_file
 
-    if int(adapter_version) < 0:
-        raise Hy41TrainingIntegrationError(f"adapter_version must be >= 0, got {adapter_version}")
+    version_i = _require_non_bool_int("adapter_version", adapter_version, minimum=0)
+    rank_i = _require_non_bool_int("lora_rank", lora_rank, minimum=1)
+    alpha_f = _require_finite_float("lora_alpha", lora_alpha, gt=0.0)
+    step_i = _require_non_bool_int("global_step", global_step, minimum=0)
+    if not isinstance(base_model_digest, str) or not _HEX64_RE.fullmatch(base_model_digest):
+        raise Hy41TrainingIntegrationError(
+            f"base_model_digest must be a 64-char hex SHA-256, got {base_model_digest!r}"
+        )
 
     raw_tensors = _extract_lora_tensors(model)
     target_set: set[str] = set()
@@ -607,6 +835,10 @@ def export_unmerged_lora_adapter(
         target_name = m.group(1)
         target_set.add(target_name)
         out_t = val.to(dtype=dtype).contiguous() if dtype is not None else val.contiguous()
+        if not bool(torch.isfinite(out_t).all().item()):
+            raise Hy41TrainingIntegrationError(
+                f"Adapter tensor {key!r} became non-finite after cast to {out_t.dtype}."
+            )
         exported_dtypes.add(out_t.dtype)
         tensors_to_save[key] = out_t
         tensor_shapes[key] = list(out_t.shape)
@@ -621,6 +853,12 @@ def export_unmerged_lora_adapter(
             f"Mixed LoRA tensor dtypes are forbidden in a single adapter export: {dtype_names}"
         )
     resolved_dtype = next(iter(exported_dtypes))
+    resolved_dtype_label = _dtype_label(resolved_dtype)
+    if resolved_dtype_label not in _VALID_ADAPTER_DTYPES:
+        raise Hy41TrainingIntegrationError(
+            f"Unsupported exported adapter dtype {resolved_dtype!r}; "
+            f"expected one of {sorted(_VALID_ADAPTER_DTYPES)}"
+        )
 
     pair_checksums: dict[str, str] = {}
     for target in validated_targets:
@@ -630,6 +868,13 @@ def export_unmerged_lora_adapter(
             raise Hy41TrainingIntegrationError(
                 f"Incomplete LoRA pair for target {target!r}: expected both lora_A and lora_B"
             )
+        shape_a = tensors_to_save[key_a].shape
+        shape_b = tensors_to_save[key_b].shape
+        if shape_a[0] != rank_i or shape_b[1] != rank_i:
+            raise Hy41TrainingIntegrationError(
+                f"LoRA rank mismatch for {target!r}: expected rank={rank_i}, "
+                f"got A={tuple(shape_a)}, B={tuple(shape_b)}"
+            )
         pair_checksums[target] = compute_adapter_pair_checksum(
             tensors_to_save[key_a], tensors_to_save[key_b]
         )
@@ -637,24 +882,25 @@ def export_unmerged_lora_adapter(
     peft_config = {
         "peft_type": "LORA",
         "task_type": "CAUSAL_LM",
-        "r": int(lora_rank),
-        "lora_alpha": float(lora_alpha),
+        "r": rank_i,
+        "lora_alpha": alpha_f,
         "lora_dropout": 0.0,
         "bias": "none",
         "fan_in_fan_out": False,
         "modules_to_save": None,
         "target_modules": list(validated_targets),
         "hy41_unmerged": True,
-        "hy41_adapter_version": int(adapter_version),
+        "hy41_adapter_version": version_i,
     }
 
     # Cross-check against PR #1470's rollout adapter validator BEFORE writing files
     # (resolving #1619's model.config or explicit model_config directly).
+    unwrapped = _unwrap_model(model)
     cfg_obj = model_config
     if cfg_obj is None:
-        cfg_obj = getattr(model, "config", None)
+        cfg_obj = getattr(unwrapped, "config", None)
     if cfg_obj is None:
-        legacy_cfg = getattr(model, "cfg", None)
+        legacy_cfg = getattr(unwrapped, "cfg", None)
         if legacy_cfg is not None:
             cfg_obj = getattr(legacy_cfg, "raw_text_config", legacy_cfg)
     if cfg_obj is not None:
@@ -677,36 +923,46 @@ def export_unmerged_lora_adapter(
 
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
-    (out_root / "adapter_config.json").write_text(
+    _atomic_write_text(
+        out_root / "adapter_config.json",
         json.dumps(peft_config, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
     )
-    save_file(
-        tensors_to_save,
-        str(out_root / "adapter_model.safetensors"),
-        metadata={
-            "format": "pt",
-            "hy41_unmerged": "true",
-            "hy41_adapter_version": str(int(adapter_version)),
-            "base_model_digest": str(base_model_digest),
-        },
+    st_fd, st_tmp_name = tempfile.mkstemp(
+        prefix=".adapter_model.", suffix=".safetensors.tmp", dir=str(out_root)
     )
+    os.close(st_fd)
+    st_tmp_path = Path(st_tmp_name)
+    try:
+        save_file(
+            tensors_to_save,
+            str(st_tmp_path),
+            metadata={
+                "format": "pt",
+                "hy41_unmerged": "true",
+                "hy41_adapter_version": str(version_i),
+                "base_model_digest": base_model_digest,
+            },
+        )
+        os.replace(st_tmp_path, out_root / "adapter_model.safetensors")
+    except BaseException:
+        st_tmp_path.unlink(missing_ok=True)
+        raise
 
     digest = compute_peft_adapter_digest(out_root)
     manifest = AdapterManifest(
         schema_version=MANIFEST_SCHEMA_VERSION,
-        adapter_version=int(adapter_version),
+        adapter_version=version_i,
         adapter_digest=digest,
-        base_model_digest=str(base_model_digest),
+        base_model_digest=base_model_digest,
         config_fingerprint=str(config_fingerprint),
-        lora_rank=int(lora_rank),
-        lora_alpha=float(lora_alpha),
+        lora_rank=rank_i,
+        lora_alpha=alpha_f,
         unmerged=True,
         targets=validated_targets,
         tensor_shapes=tensor_shapes,
         tensor_digests=tensor_digests,
-        global_step=int(global_step),
-        adapter_dtype=_dtype_label(resolved_dtype),
+        global_step=step_i,
+        adapter_dtype=resolved_dtype_label,
         pair_checksums=pair_checksums,
     )
     manifest.save(out_root / "adapter_manifest.json")

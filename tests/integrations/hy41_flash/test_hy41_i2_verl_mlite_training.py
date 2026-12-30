@@ -169,6 +169,27 @@ def test_hy41_i2_config_and_target_validation_negative_controls_cpu():
             hf_model_path="/tmp/fake", lora_targets=good_targets, freeze_base_and_engram=False
         )
 
+    # Negative control 1b: non-finite/non-positive hyperparameters & recompute forwarding.
+    for bad_kwargs in (
+        {"lora_alpha": float("nan")},
+        {"lora_alpha": 0.0},
+        {"lr": 0.0},
+        {"lr": float("inf")},
+        {"weight_decay": -0.1},
+        {"clip_grad": -1.0},
+        {"total_training_steps": 0},
+    ):
+        with pytest.raises(Hy41TrainingIntegrationError):
+            Hy41VerlMliteActorConfig(
+                hf_model_path="/tmp/fake", lora_targets=good_targets, **bad_kwargs
+            )
+    cfg_recomp = Hy41VerlMliteActorConfig(
+        hf_model_path="/tmp/fake_ckpt",
+        lora_targets=good_targets,
+        recompute=("attention",),
+    )
+    assert cfg_recomp.to_verl_mlite_impl_cfg()["recompute"] == ("attention",)
+
     # Negative control 2: frozen/renamed/incomplete expert LoRA targets refused.
     for bad_target in (
         "model.layers.1.engram_layer.value_proj",
@@ -180,20 +201,29 @@ def test_hy41_i2_config_and_target_validation_negative_controls_cpu():
         "model.layers.0.self_attn.gate_proj",  # Transformers alias for linear_gate
         "model.layers.1.mlp.pre_expert_proj",  # Transformers alias for routed_expert_down_proj
         "model.layers.1.mlp.experts.gate_up_proj",  # packed experts forbidden
+        "model.layers.00.self_attn.q_a_proj",  # leading zero rejected
+        "model.layers.1.mlp.experts.00.gate_proj",  # leading zero rejected
     ):
         with pytest.raises(Hy41TrainingIntegrationError):
             validate_lora_target_names((bad_target,))
 
-    # Incomplete expert target coverage rejected when n_routed_experts is given.
+    # Incomplete / out-of-range expert target coverage rejected when n_routed_experts is given.
     with pytest.raises(Hy41TrainingIntegrationError, match="expert LoRA projections missing"):
         validate_lora_target_names(("model.layers.1.mlp.experts.0.gate_proj",), n_routed_experts=8)
+    with pytest.raises(Hy41TrainingIntegrationError, match="n_routed_experts must be >= 1"):
+        validate_lora_target_names(good_targets, n_routed_experts=0)
 
-    # Complete expert layer target list validates cleanly.
+    # Complete expert layer target list validates cleanly; extra out-of-range expert is rejected.
     full_expert_targets = build_expert_layer_lora_targets(1, n_routed_experts=8)
     assert len(full_expert_targets) == 24
     assert (
         validate_lora_target_names(full_expert_targets, n_routed_experts=8) == full_expert_targets
     )
+    with pytest.raises(Hy41TrainingIntegrationError, match="out-of-range expert LoRA"):
+        validate_lora_target_names(
+            full_expert_targets + ("model.layers.1.mlp.experts.8.gate_proj",),
+            n_routed_experts=8,
+        )
 
 
 def test_hy41_i2_freeze_audit_effective_update_and_grpo_math_cpu():
@@ -202,10 +232,38 @@ def test_hy41_i2_freeze_audit_effective_update_and_grpo_math_cpu():
     lora_params = [p for n, p in model.named_parameters() if p.requires_grad]
     opt = torch.optim.AdamW(lora_params, lr=1e-2)
 
-    report = audit_frozen_base_and_engram(model, opt, expected_targets=("t0", "t1"))
+    report = audit_frozen_base_and_engram(
+        model,
+        opt,
+        expected_targets=(
+            "model.layers.0.self_attn.q_a_proj",
+            "model.layers.0.self_attn.linear_gate",
+        ),
+    )
     assert report.trainable_lora_parameters == 4
     assert report.engram_parameters_frozen == 1
     assert report.optimizer_tracked_parameters == 4
+
+    # Negative control: same count of expected_targets but wrong canonical target names rejected.
+    with pytest.raises(Hy41TrainingIntegrationError, match="target set mismatch"):
+        audit_frozen_base_and_engram(
+            model,
+            opt,
+            expected_targets=(
+                "model.layers.0.self_attn.q_a_proj",
+                "model.layers.0.self_attn.o_proj",
+            ),
+        )
+
+    # Negative control: frozen base parameter aliased to trainable LoRA parameter rejected!
+    aliased_model = _ToyHy41FrozenModel()
+    aliased_model.embed = aliased_model.q_a_adapter.lora_a
+    with pytest.raises(Hy41TrainingIntegrationError, match="Parameter alias violation"):
+        audit_frozen_base_and_engram(aliased_model)
+
+    # Positive control: 0-D scalar buffer hashes cleanly in compute_base_model_digest.
+    model.register_buffer("scalar_step_buf", torch.tensor(7, dtype=torch.int64))
+    assert len(compute_base_model_digest(model)) == 64
 
     # Negative control: trainable Engram leak detected immediately.
     model.engram_layer_weight.requires_grad_(True)
@@ -274,28 +332,81 @@ def test_hy41_i2_freeze_audit_effective_update_and_grpo_math_cpu():
     )
     assert torch.allclose(interleaved, torch.tensor([mp_adv[0], mp_adv[2], mp_adv[1], mp_adv[3]]))
 
-    # Single-trajectory prompt group must fail closed.
+    # Single-trajectory prompt group and invalid eps must fail closed.
     with pytest.raises(Hy41TrainingIntegrationError, match="requires at least 2 trajectories"):
         compute_grpo_group_advantages([1.0, 0.0], group_ids=["prompt_A", "prompt_B"])
+    for bad_eps in (0.0, -1e-6, float("nan"), float("inf")):
+        with pytest.raises(Hy41TrainingIntegrationError, match="eps must be finite > 0"):
+            compute_grpo_group_advantages([1.0, 0.0], eps=bad_eps)
 
     flat_lp = torch.arange(15, dtype=torch.float32)  # seq0: p=3,r=4 (7); seq1: p=5,r=3 (8)
     sliced = slice_nested_response_logprobs(flat_lp, [3, 5], [4, 3])
     assert sliced.shape == (2, 4)
     assert sliced[0].tolist() == [2.0, 3.0, 4.0, 5.0]
     assert sliced[1].tolist() == [11.0, 12.0, 13.0, 0.0]
+    # Negative controls: max_response_len < max(response_lens) and mismatched jagged offsets.
+    with pytest.raises(Hy41TrainingIntegrationError, match="smaller than max"):
+        slice_nested_response_logprobs(flat_lp, [3, 5], [4, 3], max_response_len=2)
+    jagged_lp = torch.nested.as_nested_tensor(
+        [torch.arange(7, dtype=torch.float32), torch.arange(8, dtype=torch.float32)],
+        layout=torch.jagged,
+    )
+    with pytest.raises(Hy41TrainingIntegrationError, match="jagged sequence lengths"):
+        slice_nested_response_logprobs(jagged_lp, [4, 4], [4, 3])
 
-    # Clipped GRPO loss refuses detached actor_log_probs or grad-tracking old_log_probs.
-    old_lp = torch.tensor([[-1.0, -2.0], [-1.5, -0.5]])
-    actor_lp = old_lp.clone().requires_grad_(True)
+    # GrpoLossConfig validation rejects NaN/Inf/non-positive parameters.
+    for bad_cfg in (
+        {"clip_ratio": float("nan")},
+        {"clip_ratio": 0.0},
+        {"entropy_coeff": float("inf")},
+        {"advantage_eps": 0.0},
+    ):
+        with pytest.raises(Hy41TrainingIntegrationError):
+            GrpoLossConfig(**bad_cfg)
+
+    # Clipped GRPO loss refuses detached actor_log_probs, shape mismatches, NaN/inf active entries,
+    # handles inf in masked-out padding slots without NaN, and measures binding clipping.
+    old_lp = torch.tensor([[-1.0, -2.0], [-1.5, float("inf")]])
+    actor_lp = torch.tensor([[-1.0, -2.0], [-1.5, -0.5]], requires_grad=True)
     mask = torch.tensor([[1.0, 1.0], [1.0, 0.0]])
-    adv_mat = torch.tensor([[1.0, 1.0], [-1.0, -1.0]])
+    adv_mat = torch.tensor([[1.0, 1.0], [-1.0, float("nan")]])
     loss, metrics = compute_clipped_grpo_loss(
         actor_log_probs=actor_lp, old_log_probs=old_lp, advantages=adv_mat, response_mask=mask
     )
+    assert torch.isfinite(loss)
     loss.backward()
-    assert actor_lp.grad is not None and float(actor_lp.grad.abs().max().item()) > 0.0
+    assert actor_lp.grad is not None and torch.isfinite(actor_lp.grad).all()
+    assert float(actor_lp.grad.abs().max().item()) > 0.0
     assert abs(metrics["actor/ppo_kl"]) < 1e-6
+    assert "actor/total_loss" in metrics
 
+    # Binding clipfrac: ratio > 1+eps with negative advantage is NOT clipped (surr1 < surr2).
+    actor_high = torch.tensor([[-0.5, -0.5]], requires_grad=True)
+    old_low = torch.tensor([[-1.5, -1.5]])
+    _, m_neg = compute_clipped_grpo_loss(
+        actor_log_probs=actor_high,
+        old_log_probs=old_low,
+        advantages=torch.tensor([[-1.0, -1.0]]),
+        response_mask=torch.ones(1, 2),
+        clip_ratio=0.2,
+    )
+    assert m_neg["actor/pg_clipfrac"] == 0.0
+    _, m_pos = compute_clipped_grpo_loss(
+        actor_log_probs=actor_high,
+        old_log_probs=old_low,
+        advantages=torch.tensor([[1.0, 1.0]]),
+        response_mask=torch.ones(1, 2),
+        clip_ratio=0.2,
+    )
+    assert m_pos["actor/pg_clipfrac"] == 1.0
+
+    with pytest.raises(Hy41TrainingIntegrationError, match="shape mismatch"):
+        compute_clipped_grpo_loss(
+            actor_log_probs=actor_lp,
+            old_log_probs=old_lp[:1],
+            advantages=adv_mat,
+            response_mask=mask,
+        )
     with pytest.raises(Hy41TrainingIntegrationError, match="must require gradients"):
         compute_clipped_grpo_loss(
             actor_log_probs=old_lp.detach(),
@@ -387,9 +498,28 @@ def test_hy41_i2_peft_adapter_export_manifest_and_digest_cpu(tmp_path: Path):
         )
     assert not (mixed_dir / "adapter_model.safetensors").exists()
 
-    # PEFT export manifest loader rejects #1504's distinct schema_version fail-closed.
+    # PEFT export manifest loader rejects #1504's schema_version, string "false", and bad rank.
     with pytest.raises(Hy41TrainingIntegrationError, match="Unsupported adapter manifest schema"):
         AdapterManifest.from_dict(rfc_dict)
+    bad_unmerged = manifest.to_dict()
+    bad_unmerged["unmerged"] = "false"
+    with pytest.raises(Hy41TrainingIntegrationError, match="unmerged=True"):
+        AdapterManifest.from_dict(bad_unmerged)
+    bad_rank = manifest.to_dict()
+    bad_rank["lora_rank"] = 16
+    with pytest.raises(Hy41TrainingIntegrationError, match="LoRA rank mismatch"):
+        AdapterManifest.from_dict(bad_rank)
+    with pytest.raises(Hy41TrainingIntegrationError, match="LoRA rank mismatch"):
+        export_unmerged_lora_adapter(
+            model,
+            tmp_path / "wrong_rank",
+            adapter_version=1,
+            lora_rank=16,
+            lora_alpha=8.0,
+            base_model_digest=base_digest,
+            config_fingerprint="cfg-fp-test",
+            global_step=1,
+        )
 
     peft_cfg = json.loads((out_dir / "adapter_config.json").read_text(encoding="utf-8"))
     assert peft_cfg["modules_to_save"] is None
@@ -721,32 +851,66 @@ def test_hy41_i2_real_verl_mlite_grpo_step_and_negative_controls_gpu(tmp_path: P
         engine = build_verl_mlite_actor_engine(actor_cfg, initialize=True)
         assert_dsv4_verl_engine_isolated()
 
-        # Verify registered HF AutoConfig class is module-scoped (pickle + deepcopy safe for Ray).
+        # Verify registered HF AutoConfig class is module-scoped (pickle + deepcopy safe for Ray)
+        # and accepts arbitrary Mapping instances (e.g. Hydra DictConfig) for text_config.
         import copy
         import pickle
+        import types
 
         from transformers import AutoConfig
 
         hf_cfg = AutoConfig.from_pretrained(str(ckpt_dir))
         assert pickle.loads(pickle.dumps(hf_cfg)).to_dict() == hf_cfg.to_dict()
         assert copy.deepcopy(hf_cfg).to_dict() == hf_cfg.to_dict()
+        hf_from_mapping = type(hf_cfg)(
+            text_config=types.MappingProxyType({"hidden_size": 128, "vocab_size": 512})
+        )
+        assert hf_from_mapping.text_config.hidden_size == 128
         # Verify #1619 deterministic TF32-off guard remained ON by default on the built model!
         assert engine.module.deterministic is True
 
         # Multi-prompt GRPO batch (2 prompts x 2 responses = 4 trajectories) split across
         # micro_batch_size=2 (2 real microbatches) to test BOTH per-prompt group normalization
-        # and multi-microbatch log-prob / metric aggregation on GPU!
+        # and multi-microbatch gradient / metric parity on GPU!
         p0 = [5, 12, 27, 44, 61]
         p1 = [9, 18, 33, 52]
+        prompts_4 = [p0, p0, p1, p1]
+        resps_4 = [
+            [71, 84, 95, 102, 118, 129],
+            [72, 85, 96, 103, 119],
+            [63, 77, 88, 99, 111],
+            [64, 78, 89, 100],
+        ]
+        rewards_4 = [10.0, 8.0, 2.0, 0.0]
+
+        # Negative controls on build_verl_grpo_batch: zero-active microbatch & invalid temperature.
+        with pytest.raises(Hy41TrainingIntegrationError, match="zero active tokens"):
+            build_verl_grpo_batch(
+                prompt_ids_list=prompts_4,
+                response_ids_list=resps_4,
+                rewards=rewards_4,
+                micro_batch_size=2,
+                response_masks=[[1.0] * 6, [1.0] * 5, [0.0] * 5, [0.0] * 4],
+            )
+        with pytest.raises(Hy41TrainingIntegrationError, match="temperature must be finite > 0"):
+            build_verl_grpo_batch(
+                prompt_ids_list=prompts_4,
+                response_ids_list=resps_4,
+                rewards=rewards_4,
+                temperature=0.0,
+            )
+
+        batch_mb1 = build_verl_grpo_batch(
+            prompt_ids_list=prompts_4,
+            response_ids_list=resps_4,
+            rewards=rewards_4,
+            micro_batch_size=4,
+            temperature=1.0,
+        )
         batch = build_verl_grpo_batch(
-            prompt_ids_list=[p0, p0, p1, p1],
-            response_ids_list=[
-                [71, 84, 95, 102, 118, 129],
-                [72, 85, 96, 103, 119],
-                [63, 77, 88, 99, 111],
-                [64, 78, 89, 100],
-            ],
-            rewards=[10.0, 8.0, 2.0, 0.0],
+            prompt_ids_list=prompts_4,
+            response_ids_list=resps_4,
+            rewards=rewards_4,
             micro_batch_size=2,
             temperature=1.0,
         )
@@ -755,6 +919,36 @@ def test_hy41_i2_real_verl_mlite_grpo_step_and_negative_controls_gpu(tmp_path: P
         assert float(batch["advantages"][1, 0]) < 0.0
         assert float(batch["advantages"][2, 0]) > 0.0
         assert float(batch["advantages"][3, 0]) < 0.0
+
+        # Regression check: single-microbatch (M=1) vs multi-microbatch (M=2 with unequal token
+        # counts 11 vs 9) must yield matching gradient norms (verifies batch_num_tokens scaling).
+        if layout == "F4":
+            saved_lora = {
+                n: p.detach().clone()
+                for n, p in engine.module.named_parameters()
+                if p.requires_grad
+            }
+            saved_opt = copy.deepcopy(engine.handle._optimizer.state_dict())
+            res_mb1 = run_hy41_grpo_step(
+                engine,
+                batch_mb1,
+                step=1,
+                lora_rank=actor_cfg.lora_rank,
+                lora_alpha=actor_cfg.lora_alpha,
+                n_routed_experts=n_experts,
+                loss_cfg=GrpoLossConfig(clip_ratio=0.2),
+                expected_lora_targets=lora_targets,
+            )
+            mb1_grad_norm = res_mb1.grad_norm
+            mb1_loss = res_mb1.loss
+            # Restore exact initial LoRA weights & optimizer state before running M=2!
+            with torch.no_grad():
+                for n, p in engine.module.named_parameters():
+                    if n in saved_lora:
+                        p.copy_(saved_lora[n])
+            engine.handle._optimizer.load_state_dict(saved_opt)
+            if getattr(engine.handle, "_lr_scheduler", None) is not None:
+                engine.handle._lr_scheduler.last_epoch = 0
 
         # Negative control: bypassed old-policy recompute must fail closed.
         with pytest.raises(Hy41TrainingIntegrationError, match="Bypassed old-policy"):
@@ -792,6 +986,37 @@ def test_hy41_i2_real_verl_mlite_grpo_step_and_negative_controls_gpu(tmp_path: P
         assert res.old_vs_actor_max_abs_diff < 1e-4
         assert res.old_policy_capture_id != res.grad_actor_capture_id
         assert res.freeze_audit.engram_parameters_frozen > 0
+        if layout == "F4":
+            assert abs(res.loss - mb1_loss) < 1e-4
+            rel_gn = abs(res.grad_norm - mb1_grad_norm) / max(mb1_grad_norm, 1e-6)
+            assert rel_gn < 2e-2, f"M=1 grad_norm={mb1_grad_norm} vs M=2 grad_norm={res.grad_norm}"
+
+        # Negative control: non-finite grad_norm must fail closed BEFORE lr_scheduler_step().
+        orig_opt_step = engine.optimizer_step
+        orig_sched_step = engine.lr_scheduler_step
+        sched_calls = 0
+
+        def _spy_sched() -> None:
+            nonlocal sched_calls
+            sched_calls += 1
+            orig_sched_step()
+
+        engine.optimizer_step = lambda: float("inf")
+        engine.lr_scheduler_step = _spy_sched
+        try:
+            with pytest.raises(Hy41TrainingIntegrationError, match="Non-finite gradient norm"):
+                run_hy41_grpo_step(
+                    engine,
+                    batch,
+                    step=2,
+                    lora_rank=actor_cfg.lora_rank,
+                    lora_alpha=actor_cfg.lora_alpha,
+                    expected_lora_targets=lora_targets,
+                )
+            assert sched_calls == 0
+        finally:
+            engine.optimizer_step = orig_opt_step
+            engine.lr_scheduler_step = orig_sched_step
 
         # Negative control: zero LR produces zero effective update -> fail closed.
         for pg in engine.handle._optimizer.param_groups:
