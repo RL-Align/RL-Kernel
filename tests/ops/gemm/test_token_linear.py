@@ -494,3 +494,43 @@ def test_row_start_crosses_int32_boundary(block):
     out = torch.empty(3, device="cuda", dtype=torch.int64)
     _probe_row_start[(3,)](out, first, block)
     assert out.tolist() == [(first + i) * block for i in range(3)]
+
+
+def test_fixed_index_bounds(monkeypatch):
+    from rl_engine.backends.shared.triton.gemm.token_linear import _gemm_config
+
+    config = _gemm_config.__wrapped__
+    limit = 2**15
+
+    def narrow(dims, dtype=torch.bfloat16, fixed=True):
+        m, n, k, am, ak, bk, bn = dims
+        _, params, _, _ = config(0, m, n, k, (am, ak), (bk, bn), dtype, fixed)
+        return params[-5]
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 0))
+    assert narrow([limit] * 7)
+    for i in range(7):
+        dims = [limit] * 7
+        dims[i] += 1
+        assert not narrow(dims)
+    assert not narrow([64] * 7, dtype=torch.float32)
+    assert not narrow([64] * 7, fixed=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    assert not narrow([64] * 7)
+
+
+@pytest.mark.parametrize("backend", ["triton"], indirect=True)
+def test_fixed_strided_fallback_matches_dense(backend):
+    # Exercise the wide path without allocating an enormous matrix.
+    gen = torch.Generator(device="cuda").manual_seed(153805)
+    x = torch.randn(10, 32784, device="cuda", dtype=torch.bfloat16, generator=gen)[:, :80]
+    w = torch.randn(144, 80, device="cuda", dtype=torch.bfloat16, generator=gen).requires_grad_()
+    dy = torch.randn(10, 144, device="cuda", dtype=torch.bfloat16, generator=gen)
+
+    def evaluate(a):
+        a.requires_grad_()
+        y = token_linear(a, w, fixed_tile=True, backend=backend)
+        return y, *torch.autograd.grad(y, (a, w), dy)
+
+    for wide, dense in zip(evaluate(x), evaluate(x.detach().contiguous()), strict=True):
+        _same_bits(wide, dense)

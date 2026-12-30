@@ -34,14 +34,20 @@ def _gemm(
     stride_ak,
     stride_bk,
     stride_bn,
+    NARROW: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
     EVEN_K: tl.constexpr,
 ):
-    rows = _row_start(tl.program_id(0), BM) + tl.arange(0, BM)
-    cols = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
-    offsets = tl.arange(0, BK).to(tl.int64)
+    if NARROW:
+        rows = tl.program_id(0) * BM + tl.arange(0, BM)
+        cols = tl.program_id(1) * BN + tl.arange(0, BN)
+        offsets = tl.arange(0, BK)
+    else:
+        rows = _row_start(tl.program_id(0), BM) + tl.arange(0, BM)
+        cols = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
+        offsets = tl.arange(0, BK).to(tl.int64)
     acc = tl.zeros((BM, BN), tl.float32)
     for start in range(0, K, BK):
         k = offsets + start
@@ -86,6 +92,7 @@ def _launch(kernel, grid, tensors, params, warps, stages=3):
 @lru_cache(maxsize=128)
 def _gemm_config(device, m, n, k, a_stride, b_stride, dtype, fixed_tile=False):
     """Cache shape-dependent launch parameters, never the operands."""
+    narrow = False
     if dtype == torch.float32:
         bm, bn, bk, warps, stages = 64, 64, 32, 4, 3
     elif fixed_tile:
@@ -95,6 +102,10 @@ def _gemm_config(device, m, n, k, a_stride, b_stride, dtype, fixed_tile=False):
         capability = torch.cuda.get_device_capability(device)
         bm, bn, bk, warps = 64, 128, 64, 8
         stages = 5 if capability == (9, 0) and k >= 5 * bk else 3
+        # Bound both coordinates and strides. Even a masked lane in the last
+        # tile has an element offset <= 2 * (2**15 - 1) * 2**15 < 2**31.
+        # All three tile dimensions divide 2**15. Tensor strides are nonnegative.
+        narrow = capability == (10, 0) and max(m, n, k, *a_stride, *b_stride) <= 2**15
         # The short action sequence gives dW a single K block. There is no
         # next load to pipeline. Keep the same tile and reduction order.
         if capability == (10, 0) and k <= bk:
@@ -111,7 +122,7 @@ def _gemm_config(device, m, n, k, a_stride, b_stride, dtype, fixed_tile=False):
         else:
             bm, bn, bk, warps, stages = 128, 128, 64, 8, 3
     grid = ((m + bm - 1) // bm, (n + bn - 1) // bn)
-    params = (m, n, k, *a_stride, *b_stride, bm, bn, bk, k % bk == 0)
+    params = (m, n, k, *a_stride, *b_stride, narrow, bm, bn, bk, k % bk == 0)
     return grid, params, warps, stages
 
 
