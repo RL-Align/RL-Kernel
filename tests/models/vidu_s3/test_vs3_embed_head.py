@@ -257,3 +257,22 @@ def test_scale_table_is_the_release_and_trains_through_the_head():
     y.backward(g.double())
     for a, again, e in zip(run(), run(), d):
         assert torch.equal(a, again) and _rel(a, e.grad) < 1e-2
+
+
+@needs_sm90
+@pytest.mark.parametrize("dtype", [BF, torch.float32])
+def test_scale_table_bias_gradient_keeps_the_bias_device_and_dtype(dtype):
+    from rl_engine.backends.cuda.vidu_s3 import embed_head as eh
+
+    t, w, b = _rand(4, 256, seed=1), _rand(256, 256, seed=2, scale=0.02), _rand(256, seed=3)
+    g = _rand(4, 256, seed=8).float()
+
+    def run(bias):
+        eh.final_scale_table(t, w.clone().requires_grad_(True), bias, dtype=torch.float32).backward(
+            g
+        )
+        return bias.grad
+
+    got = run(b.to("cpu", dtype).requires_grad_(True))
+    assert (got.device.type, got.dtype) == ("cpu", dtype)
+    assert torch.equal(got.to("cuda", BF), run(b.clone().requires_grad_(True)))

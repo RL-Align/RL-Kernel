@@ -106,7 +106,13 @@ def _silu_grad_fp32(x: Tensor) -> Tensor:
 
 
 def projection_backward(
-    d_pre: Tensor, temb: Tensor, weight: Tensor, *, fp32_silu: bool, needs: Sequence[bool]
+    d_pre: Tensor,
+    temb: Tensor,
+    weight: Tensor,
+    *,
+    fp32_silu: bool,
+    needs: Sequence[bool],
+    bias_like: tuple[torch.device, torch.dtype],
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     """``(d_temb, d_weight, d_bias)`` of ``Linear(SiLU(temb))``, one step per row of ``d_pre``."""
     need_temb, need_w, need_b = needs
@@ -126,7 +132,7 @@ def projection_backward(
         d_b = d_pre[0].clone()
         for s in range(1, steps):
             d_b = d_b + d_pre[s]
-        d_b = d_b.to(weight.dtype)
+        d_b = d_b.to(*bias_like)
     if need_temb:
         w32 = weight.detach()
         rows = [_fp32_gemm(d_pre[s : s + 1].contiguous(), w32) for s in range(steps)]
@@ -140,6 +146,7 @@ class _StepTableFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, temb, weight, bias, fp32_silu, out_dtype):
         ctx.fp32_silu = fp32_silu
+        ctx.bias_like = (bias.device, bias.dtype)
         steps = temb.shape[0]
         w_cpu = weight.detach().to("cpu", torch.bfloat16)
         b_cpu = bias.detach().to("cpu", torch.bfloat16)
@@ -170,7 +177,12 @@ class _StepTableFn(torch.autograd.Function):
             dim=1,
         ).flatten(1)
         d_temb, d_w, d_b = projection_backward(
-            d_pre, temb, weight, fp32_silu=ctx.fp32_silu, needs=ctx.needs_input_grad[:3]
+            d_pre,
+            temb,
+            weight,
+            fp32_silu=ctx.fp32_silu,
+            needs=ctx.needs_input_grad[:3],
+            bias_like=ctx.bias_like,
         )
         record_backward(
             "vidu_s3_adaln_step_table",

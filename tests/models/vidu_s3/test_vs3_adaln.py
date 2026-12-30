@@ -151,3 +151,21 @@ def test_backward_vs_fp64_and_deterministic(fp32_silu):
         rel = ((o.double() - exact).norm() / exact.norm()).item()
         # bf16 forward values (tanh of a bf16 GEMV) and a bf16 output grad bound the error.
         assert rel < 2e-2, (name, rel)
+
+
+@cuda
+@pytest.mark.parametrize("device,dtype", [("cpu", BF), ("cpu", torch.float32), ("cuda", BF)])
+def test_bias_gradient_keeps_the_bias_device_and_dtype(device, dtype):
+    e, w, b = _proj(7)
+    cot = torch.randn(4, 4, H, generator=torch.Generator().manual_seed(8)).cuda()
+
+    def run(bias):
+        out = _adaln().step_table(
+            e.cuda(), w.cuda().requires_grad_(True), bias, fp32_silu=True, dtype=torch.float32
+        )
+        out.backward(cot)
+        return bias.grad
+
+    got = run(b.clone().to(device, dtype).requires_grad_(True))
+    assert (got.device.type, got.dtype) == (device, dtype)
+    assert torch.equal(got.to("cuda", BF), run(b.cuda().requires_grad_(True)))
