@@ -51,7 +51,7 @@ The model directories currently have different implementation states:
 | Model family | Package | State in this refactor | Starting point |
 | --- | --- | --- | --- |
 | Qwen3-8B Dense | rl_engine/models/qwen3/ | Existing specification and reference assembly migrated | spec.py, reference.py, and tests/models/qwen3/ |
-| DeepSeek V4 | rl_engine/models/deepseek_v4/ | Reserved package; adaptation is not implemented | Add the model specification and required operator mapping |
+| DeepSeek V4 | rl_engine/models/deepseek_v4/ | Partial components; complete model adaptation is not implemented | gate.py, lora.py, recent128.py, indexer_projection.py, and layer_end.py |
 | Gemma | rl_engine/models/gemma/ | Reserved package; adaptation is not implemented | Add the model specification and required operator mapping |
 | MiniMax H3 | rl_engine/models/minimax_h3/ | Reserved package; adaptation is not implemented | Add the model specification and required operator mapping |
 
@@ -100,14 +100,15 @@ Use these rules when implementations overlap:
 | rl_engine/runtime/policy.py | Strict and diagnostic execution policies |
 | rl_engine/runtime/plan.py and executor.py | Execution selections and stateless scoring/execution |
 | rl_engine/runtime/provenance/ | Stable operator identities and evidence connecting a result to its implementation |
-| rl_engine/runtime/selector/ and performance/ | Reserved ownership for future measured performance selection |
+| rl_engine/runtime/selector/ and performance/ | Measurement records, storage, and constraint-bounded selection among eligible operators |
 | rl_engine/distributed/algorithms/ | Partition semantics, collective arithmetic, and canonical reduction ordering |
 | rl_engine/distributed/transports/ | Communication and transport bindings, including RCCL |
 
 A faster implementation is eligible only after its numerical contract, dtype,
 topology, device capabilities, and provenance satisfy the request. Performance
-ranking must operate within that eligible set. The reserved selector and performance
-packages do not currently provide a new automatic fastest-path router.
+ranking must operate within that eligible set. The selector and performance
+packages store measurements and rank within that set; they do not install an
+automatic fastest-path router.
 
 An engine's TP/CP hooks belong to its adapter; an engine-independent partition or
 reduction algorithm belongs in distributed. Keep mathematical ordering separate

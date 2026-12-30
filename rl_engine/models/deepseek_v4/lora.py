@@ -1,0 +1,364 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""LoRA adapters on frozen DSv4 FP8 linears, numeric profile ``dsv4-lora-v1``.
+
+Unmerged (user decision 2026-11-11): the rollout must run the same forward, so the FP8
+base weights are never touched. With ``A`` BF16 ``[r, in]``, ``B`` BF16 ``[out, r]`` and
+``scale = alpha / r``::
+
+    h = BF16(x @ A^T)                     DeepGEMM bf16_gemm_nt, FP32 accumulate, one round
+    d = h @ B^T                           DeepGEMM bf16_gemm_nt, FP32
+    y = BF16(FP32(y_base) + scale * d)    two correctly rounded FP32 steps, one BF16 round
+
+The rank is padded with zeros to a multiple of 64 for DeepGEMM: the zero rows of ``A`` and
+columns of ``B`` add exact zeros, so the padding changes no byte. Each row depends only
+on its own input, so the forward is batch-invariant
+(``tests/models/test_dsv4_lora.py``). Off SM90 the same two FP32-accumulate projections use
+the batch-invariant deterministic Triton GEMM instead of DeepGEMM (same math, different
+low-bit rounding order). With ``RLK_LORA_FUSED_EPILOGUE=1`` on SM12x the dense forward uses the
+opt-in ``dsv4-lora-v2`` profile: the same formula computed by the fused epilogue with separately
+rounded FP32 multiply/add (deterministic and row/batch-invariant, but not byte-identical to
+``dsv4-lora-v1``).
+
+Backward (``g = dL/dy``; the base weight is frozen), in FP32::
+
+    dd = scale * g
+    dB = dd^T h        dh = dd B        dA = dh^T x        dx = dh A
+
+``dA`` / ``dB`` reduce over tokens with ``torch.mm``. That is deterministic run to run
+for fixed shapes, not batch-invariant (as for any weight gradient).
+
+DSv4 attention targets (user decision): ``wq_a``, ``wkv``, ``wq_b`` and ``wo_b``.
+
+MoE (:class:`MoeLora`, Megatron-Bridge's default ``share_expert_adapters=True``): one
+``fc1`` / ``fc2`` adapter pair shared by all routed experts, and one pair for the shared
+expert. Routed ``fc1``: ``z = FP32 z_base + lora_delta(x)`` before the clamp-SwiGLU (the
+delta depends only on the token, so it is computed once per token and gathered to its 6
+rows); routed ``fc2``: ``y = BF16(FP32(y_base) + lora_delta(h))`` with ``h`` the BF16
+SwiGLU output (``p_s`` already applied).
+
+Expert parallelism: as in Megatron-Bridge (the routed adapter is broadcast from EP rank 0
+and its gradients are all-reduced over the EP group), the routed adapter is one global
+adapter. The token's rank computes ``u1 = BF16(x A1^T)`` and sends it with the MXFP8 row;
+the expert's rank applies ``B1``. That gives the EP = 1 bytes (the GEMMs are row-invariant).
+The routed adapters' gradients are summed over the EP group inside the backward; the
+shared-expert adapter is an ordinary data-parallel parameter.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+import torch
+from torch import Tensor
+
+from rl_engine.utils.logger import logger
+
+PROFILE = "dsv4-lora-v1"
+FUSED_PROFILE = "dsv4-lora-v2"
+TARGETS = ("wq_a", "wkv", "wq_b", "wo_b")
+_RANK_ALIGN = 64
+
+
+@dataclass
+class LoraAdapter:
+    a: Tensor  # BF16 [r, in], trainable
+    b: Tensor  # BF16 [out, r], trainable
+    alpha: float
+
+    def __post_init__(self) -> None:
+        if self.a.dtype != torch.bfloat16 or self.b.dtype != torch.bfloat16:
+            raise TypeError("LoRA A and B must be BF16")
+        if self.a.dim() != 2 or self.b.dim() != 2 or self.b.shape[1] != self.a.shape[0]:
+            raise ValueError(f"A {tuple(self.a.shape)} and B {tuple(self.b.shape)} do not match")
+
+    @property
+    def rank(self) -> int:
+        return int(self.a.shape[0])
+
+    @property
+    def scale(self) -> float:
+        return float(self.alpha) / self.rank
+
+    @property
+    def in_features(self) -> int:
+        return int(self.a.shape[1])
+
+    @property
+    def out_features(self) -> int:
+        return int(self.b.shape[0])
+
+    @classmethod
+    def init(cls, in_features, out_features, rank, alpha, device="cuda", seed=0, zero_b=True):
+        """Kaiming-style ``A``, zero ``B`` (the usual start: the adapter adds nothing)."""
+        g = torch.Generator(device=device).manual_seed(seed)
+        f32 = torch.float32  # explicit: callers may run under another default dtype (vLLM)
+        a = torch.randn(rank, in_features, generator=g, device=device, dtype=f32)
+        a = (a / in_features**0.5).to(torch.bfloat16)
+        if zero_b:
+            b = torch.zeros(out_features, rank, dtype=torch.bfloat16, device=device)
+        else:
+            b = torch.randn(out_features, rank, generator=g, device=device, dtype=f32)
+            b = (b / rank**0.5).to(torch.bfloat16)
+        return cls(a, b, alpha)
+
+
+def _padded(ad: LoraAdapter) -> tuple[Tensor, Tensor]:
+    r = ad.rank
+    rp = -(-r // _RANK_ALIGN) * _RANK_ALIGN
+    if rp == r:
+        return ad.a.detach().contiguous(), ad.b.detach().contiguous()
+    a = torch.zeros(rp, ad.in_features, dtype=torch.bfloat16, device=ad.a.device)
+    b = torch.zeros(ad.out_features, rp, dtype=torch.bfloat16, device=ad.b.device)
+    a[:r] = ad.a.detach()
+    b[:, :r] = ad.b.detach()
+    return a, b
+
+
+def _gemm_nt(x: Tensor, w: Tensor) -> Tensor:
+    from rl_engine.kernels.ops.cuda.matmul.deepgemm import require_deepgemm
+
+    out = torch.empty(x.shape[0], w.shape[0], dtype=torch.float32, device=x.device)
+    if x.shape[0]:
+        dg, _ = require_deepgemm(x.device)
+        dg.bf16_gemm_nt(x.contiguous(), w, out)
+    return out
+
+
+def lora_hidden(x: Tensor, ad: LoraAdapter) -> Tensor:
+    """``h = BF16(x @ A^T)`` ``[T, r]`` (the unpadded rank)."""
+    a, _ = _padded(ad)
+    return _a_projection(x, a)[:, : ad.rank]
+
+
+def lora_delta(x: Tensor, ad: LoraAdapter) -> Tensor:
+    """``scale * (BF16(x A^T) B^T)`` FP32 ``[T, out]``; ``x`` BF16 ``[T, in]``."""
+    if x.dtype != torch.bfloat16 or x.shape[-1] != ad.in_features:
+        raise ValueError(f"x must be BF16 [T, {ad.in_features}]")
+    a, b = _padded(ad)
+    h = _a_projection(x, a)
+    return _delta_fp32(h, b) * ad.scale
+
+
+def lora_up(h: Tensor, ad: LoraAdapter) -> Tensor:
+    """``scale * (h B^T)`` FP32 for ``h = lora_hidden(x)`` (BF16 ``[n, r]``): the second half
+    of :func:`lora_delta`, byte-equal to it row for row."""
+    _, b = _padded(ad)
+    rp = b.shape[1]
+    if h.shape[1] != rp:
+        hp = torch.zeros(h.shape[0], rp, dtype=torch.bfloat16, device=h.device)
+        hp[:, : h.shape[1]] = h
+        h = hp
+    return _delta_fp32(h, b) * ad.scale
+
+
+def _fused_epilogue_enabled() -> bool:
+    """Opt-in fused dense-LoRA forward epilogue (`lora-v2`). Off by default so the shipped
+    output stays byte-identical to `dsv4-lora-v1`; enable with ``RLK_LORA_FUSED_EPILOGUE=1`` on
+    SM12x, and enable it consistently across every byte-exact consumer (rollout / gate /
+    reference), since the fused accumulation order is not bit-identical to the materialized path."""
+    return os.environ.get("RLK_LORA_FUSED_EPILOGUE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+_DET_GEMM_OP = None
+# CUDA grid-y is capped at 65535 blocks of 64 rows each; larger outputs are chunked.
+_MAX_GRID_ELEMS = 65535 * 64
+
+
+def _det_gemm_fp32(a: Tensor, b: Tensor) -> Tensor:
+    """Fixed-order FP32-output Triton GEMM (no split-K, so row/batch-invariant).
+
+    Runs without autograd, matching the DeepGEMM path: ``lora_apply`` is the inference forward and
+    adapter gradients are computed explicitly by :func:`lora_backward`.
+    """
+    global _DET_GEMM_OP
+    m, n = a.shape[0], b.shape[1]
+    with torch.no_grad():
+        if m > _MAX_GRID_ELEMS:
+            return torch.cat(
+                [
+                    _det_gemm_fp32(a[s : s + _MAX_GRID_ELEMS], b)
+                    for s in range(0, m, _MAX_GRID_ELEMS)
+                ],
+                dim=0,
+            )
+        if n > _MAX_GRID_ELEMS:
+            return torch.cat(
+                [
+                    _det_gemm_fp32(a, b[:, s : s + _MAX_GRID_ELEMS])
+                    for s in range(0, n, _MAX_GRID_ELEMS)
+                ],
+                dim=1,
+            )
+        if m == 0 or n == 0:
+            return torch.empty((m, n), dtype=torch.float32, device=a.device)
+        from rl_engine.backends.shared.triton.gemm.det_gemm import TritonDetGemmOp
+
+        if _DET_GEMM_OP is None:
+            _DET_GEMM_OP = TritonDetGemmOp()
+        # Triton launches on the current device's stream; match the operand device.
+        with torch.cuda.device(a.device):
+            return _DET_GEMM_OP.forward_fp32(a, b)
+
+
+def _mm_strict_fp32(a: Tensor, b: Tensor) -> Tensor:
+    """CPU fallback: disable autocast and pin the complete FP32 precision policy."""
+    prev = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        with torch.autocast(device_type=a.device.type, enabled=False):
+            return a @ b
+    finally:
+        torch.set_float32_matmul_precision(prev)
+
+
+def _a_projection(x: Tensor, a: Tensor) -> Tensor:
+    """``BF16(x A^T)``: DeepGEMM on SM90, batch-invariant deterministic Triton GEMM elsewhere."""
+    if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 9:
+        return _gemm_nt(x, a).to(torch.bfloat16)
+    if x.is_cuda:
+        return _det_gemm_fp32(x, a.t()).to(torch.bfloat16)
+    return _mm_strict_fp32(x.float(), a.float().t()).to(torch.bfloat16)
+
+
+def _delta_fp32(h: Tensor, b: Tensor) -> Tensor:
+    """FP32 delta ``h @ B^T``: DeepGEMM on SM90, batch-invariant deterministic Triton GEMM
+    elsewhere."""
+    if h.is_cuda and torch.cuda.get_device_capability(h.device)[0] == 9:
+        return _gemm_nt(h, b)
+    if h.is_cuda:
+        return _det_gemm_fp32(h, b.t())
+    return _mm_strict_fp32(h.float(), b.float().t())
+
+
+def lora_apply(y_base: Tensor, x: Tensor, ad: LoraAdapter) -> Tensor:
+    """``BF16(FP32(y_base) + scale * (BF16(x A^T) B^T))``; ``x`` BF16 ``[T, in]``.
+
+    When ``RLK_LORA_FUSED_EPILOGUE`` is set and the run is eligible (SM12x, bf16 h/B,
+    contiguous, rank <= 256, no gradient through the inputs), the B-projection and the additive
+    base are fused into one deterministic FP32-accumulate epilogue (``lora-v2``), avoiding the
+    full ``[T, out]`` FP32 delta materialization and add. Otherwise the materialized path is used.
+    """
+    a, b = _padded(ad)
+    if x.dtype != torch.bfloat16 or x.shape[-1] != ad.in_features:
+        raise ValueError(f"x must be BF16 [T, {ad.in_features}]")
+    # The raw Triton kernel is not autograd-differentiable; only use it when no gradient
+    # must flow through the inputs (the models run this forward inside a Function.forward).
+    needs_grad = torch.is_grad_enabled() and (x.requires_grad or y_base.requires_grad)
+    h = None
+    if _fused_epilogue_enabled() and not needs_grad:
+        from rl_engine.backends.shared.triton.gemm.lora_epilogue import fused_lora_apply
+
+        # Fused is SM12x-only, where DeepGEMM (SM90-only) cannot compute the A-projection, so
+        # use the portable GEMM there; on SM90 this is still DeepGEMM (paths with fused
+        # ineligible fall back with the same h).
+        h = _a_projection(x, a)
+        fused = fused_lora_apply(y_base, h, b, ad.scale)
+        if fused is not None:
+            logger.info_once("DSv4 LoRA numeric profile: %s", FUSED_PROFILE)
+            return fused
+    if h is None:
+        h = _a_projection(x, a)
+    logger.info_once("DSv4 LoRA numeric profile: %s", PROFILE)
+    return (y_base.float() + _delta_fp32(h, b) * ad.scale).to(torch.bfloat16)
+
+
+def lora_backward(dy: Tensor, x: Tensor, ad: LoraAdapter) -> tuple[Tensor, Tensor, Tensor]:
+    """``(dx FP32 [T, in], dA FP32 [r, in], dB FP32 [out, r])`` from ``dy`` ``[T, out]``."""
+    h = lora_hidden(x, ad).float()
+    dd = dy.float() * ad.scale
+    db = dd.t() @ h
+    dh = dd @ ad.b.detach().float()
+    da = dh.t() @ x.float()
+    dx = dh @ ad.a.detach().float()
+    return dx, da, db
+
+
+@dataclass
+class MoeLora:
+    """DSv4 MoE LoRA: routed ``fc1`` (H -> 2F, gate rows then up rows) and ``fc2``
+    (F -> H) shared by every routed expert; optional shared-expert ``fc1`` / ``fc2``."""
+
+    fc1: LoraAdapter | None = None
+    fc2: LoraAdapter | None = None
+    shared_fc1: LoraAdapter | None = None
+    shared_fc2: LoraAdapter | None = None
+
+    def adapters(self) -> list[tuple[str, LoraAdapter]]:
+        names = ("fc1", "fc2", "shared_fc1", "shared_fc2")
+        return [(n, getattr(self, n)) for n in names if getattr(self, n) is not None]
+
+
+_ATTN = ("wq_a", "wkv", "wq_b", "wo_b")
+_MOE = ("fc1", "fc2", "shared_fc1", "shared_fc2")
+
+
+def adapters_from_tensors(tensors: dict, layers: list[int], alpha: float):
+    """Per layer ``(attention dict, MoeLora | None)`` from the ``rlkernel`` engine's exported
+    adapters (``layers.<i>.attn.<target>.lora_A`` / ``.lora_B``, ``layers.<i>.moe.<name>...``;
+    the rollout plugins' adapter sync). Every tensor must be used."""
+    used = set()
+
+    def get(prefix):
+        a, b = f"{prefix}.lora_A", f"{prefix}.lora_B"
+        if a not in tensors:
+            return None
+        used.update((a, b))
+        return LoraAdapter(tensors[a], tensors[b], alpha)
+
+    out = []
+    for i in layers:
+        attn = {t: ad for t in _ATTN if (ad := get(f"layers.{i}.attn.{t}")) is not None}
+        moe = {n: ad for n in _MOE if (ad := get(f"layers.{i}.moe.{n}")) is not None}
+        out.append((attn, MoeLora(**moe) if moe else None))
+    extra = set(tensors) - used
+    if extra:
+        raise ValueError(f"adapters for layers this rollout does not hold: {sorted(extra)[:4]}")
+    return out
+
+
+# ---- ROCm P5 projection boundary (from dsv4-rocm) ----
+
+
+def lora_projection(
+    x: torch.Tensor,
+    a: torch.Tensor | None,
+    b: torch.Tensor | None,
+    alpha: float,
+    *,
+    base_output: torch.Tensor | None = None,
+    recompute: bool = False,
+) -> torch.Tensor:
+    """Return base-only, LoRA-only or FP32 base+delta before the next P5 boundary.
+
+    The caller owns the frozen quantized base and its input-gradient path.
+    Do not detach base_output: frozen base weights still contribute to dX.
+    FC1 leaves the result FP32 for activation; FC2's final cast belongs to
+    the enclosing expert module. No route weight is applied here.
+    """
+    if (a is None) != (b is None):
+        raise ValueError("LoRA A and B must either both be present or both be absent")
+    if base_output is not None:
+        if x.ndim != 2 or base_output.ndim != 2 or base_output.shape[0] != x.shape[0]:
+            raise ValueError("base_output must have shape [M,N] with the same M as X")
+        if base_output.dtype != torch.float32:
+            raise TypeError("base_output must be FP32; do not round before adding LoRA")
+        if base_output.device != x.device:
+            raise ValueError("base_output and LoRA must share one device")
+    if a is None or b is None:
+        if base_output is None:
+            raise ValueError("projection requires a base output or a LoRA adapter")
+        return base_output
+    if base_output is not None and (b.ndim != 2 or base_output.shape[1] != b.shape[0]):
+        raise ValueError("base_output width must equal the LoRA output width")
+    # Lazy import: keep the SM90 LoRA path above free of the ROCm/portable op module.
+    from rl_engine.ops.moe.lora_delta import shared_grouped_lora_delta
+
+    delta = shared_grouped_lora_delta(x, a, b, alpha, recompute=recompute)
+    return delta if base_output is None else base_output + delta

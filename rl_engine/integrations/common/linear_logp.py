@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import pathlib
 import threading
@@ -306,6 +307,8 @@ class LinearLogpWrapper:
         self._tp_op: Any | None = None
         self._rocm_op: Any | None = None
         self._rocm_linear: Any | None = None
+        self._ascend_logp: Any | None = None
+        self._ascend_linear_logp: Any | None = None
         self._last_provenance: dict[str, Any] = {}
 
     @property
@@ -364,6 +367,20 @@ class LinearLogpWrapper:
             self._rocm_linear = DetGemmOp()
         return self._rocm_linear
 
+    def _resolve_ascend_logp(self) -> Any:
+        if self._ascend_logp is None:
+            from rl_engine.backends.ascend.logprob.logp import FusedLogpAscendOp
+
+            self._ascend_logp = FusedLogpAscendOp()
+        return self._ascend_logp
+
+    def _resolve_ascend_linear_logp(self) -> Any:
+        if self._ascend_linear_logp is None:
+            from rl_engine.backends.ascend.logprob.linear_logp import FusedLinearLogpAscendOp
+
+            self._ascend_linear_logp = FusedLinearLogpAscendOp()
+        return self._ascend_linear_logp
+
     @staticmethod
     def _tp_coordinates(tp_group: Any) -> tuple[int, int]:
         if tp_group is None:
@@ -391,15 +408,15 @@ class LinearLogpWrapper:
                 raise ValueError(
                     f"temperature must be scalar or one value per row, got {value.numel()}"
                 )
-            positive = torch.all(value > 0)
+            positive = torch.all(torch.isfinite(value) & (value > 0))
             if positive.is_cuda:
-                torch._assert_async(positive, "temperature must be positive")
+                torch._assert_async(positive, "temperature must be positive and finite")
             elif not bool(positive):
-                raise ValueError("temperature must be positive")
+                raise ValueError("temperature must be positive and finite")
             return value
         scalar = float(temperature)
-        if scalar <= 0.0:
-            raise ValueError(f"temperature must be positive, got {scalar}")
+        if not math.isfinite(scalar) or scalar <= 0.0:
+            raise ValueError(f"temperature must be positive and finite, got {scalar}")
         return torch.full((rows,), scalar, device=device, dtype=torch.float32)
 
     @staticmethod
@@ -654,11 +671,18 @@ class LinearLogpWrapper:
             raise ValueError(
                 f"linear_logp wrapper expects hidden [tokens, hidden], got {tuple(hidden.shape)}"
             )
-        if not hidden.is_cuda:
-            raise RuntimeError("strict linear_logp requires CUDA/ROCm GPU tensors")
+        if hidden.device.type not in {"cuda", "npu"}:
+            raise RuntimeError("strict linear_logp requires CUDA/ROCm/NPU tensors")
         if lm_head_weight.ndim != 2:
             raise ValueError("linear_logp LM-head weight must be [vocab_local, hidden]")
-        if hidden.dtype != torch.bfloat16 or lm_head_weight.dtype != torch.bfloat16:
+        if hidden.device.type == "npu":
+            if hidden.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+                raise TypeError(
+                    "strict Ascend linear_logp requires bf16/fp16/fp32 hidden and LM-head"
+                )
+            if lm_head_weight.dtype != hidden.dtype:
+                raise TypeError("strict Ascend linear_logp hidden/LM-head dtypes must match")
+        elif hidden.dtype != torch.bfloat16 or lm_head_weight.dtype != torch.bfloat16:
             raise TypeError("strict linear_logp requires bfloat16 hidden and LM-head")
         if lm_head_weight.device != hidden.device:
             raise ValueError("linear_logp hidden and LM-head must share a device")
@@ -837,8 +861,9 @@ class LinearLogpWrapper:
             torch.float32,
         ):
             raise TypeError("strict reused LM-head logits must be 2-D bf16/fp16/fp32")
-        if not local_logits.is_cuda:
-            raise RuntimeError("strict reused LM-head logits require CUDA/ROCm")
+        device_type = local_logits.device.type
+        if device_type not in {"cuda", "npu"}:
+            raise RuntimeError("strict reused LM-head logits require CUDA/ROCm/NPU")
         if target_ids.device != local_logits.device:
             raise ValueError("linear_logp target_ids must share the logits device")
         rank, world = self._tp_coordinates(tp_group)
@@ -856,7 +881,31 @@ class LinearLogpWrapper:
             rows=local_logits.size(0),
             real_vocab_size=real,
         )
-        if torch.version.hip is not None:
+        lse: torch.Tensor | None = None
+        if device_type == "npu":
+            if world != 1:
+                raise RuntimeError(f"strict Ascend from_local_logits requires TP=1, got TP={world}")
+            if return_lse:
+                raise RuntimeError("Ascend from_local_logits does not return LSE yet")
+            scored = local_logits[:, :real]
+            if isinstance(temperature, (int, float)) and temperature == 1.0:
+                # Preserve the FP32 promotion of division without reading a device tensor.
+                scored = scored.float()
+            else:
+                temperature_tensor = self._temperature_tensor(
+                    temperature,
+                    rows=local_logits.size(0),
+                    device=local_logits.device,
+                )
+                if temperature_tensor is not None:
+                    scored = scored / temperature_tensor.unsqueeze(-1)
+            scored = scored.contiguous()
+            result = self._resolve_ascend_logp()(scored, target_ids)
+            kernel_backend = "rlkernel.ascend.fused_logp"
+            runtime_platform = "npu"
+            strict_entrypoint = "ascend_fused_logp_from_local_logits_tp1"
+            contract_version = "ascend-fused-logp-from-local-logits-tp1-v1"
+        elif torch.version.hip is not None:
             result, lse, kernel_backend = self._rocm_from_local_logits(
                 local_logits,
                 target_ids,
@@ -901,7 +950,14 @@ class LinearLogpWrapper:
             strict_entrypoint = "sm90_deterministic_logp_from_local_logits_tp"
             contract_version = "cuda-det-gemm-linear-logp-sm90-contract-v2"
         self._last_provenance = {
-            **self._mismatch_provenance(),
+            **self._mismatch_provenance(
+                runtime_platform,
+                projection_profile={
+                    torch.bfloat16: "bf16_reused_logits",
+                    torch.float16: "fp16_reused_logits",
+                    torch.float32: "fp32_reused_logits",
+                }[local_logits.dtype],
+            ),
             "target": target,
             "runtime_platform": runtime_platform,
             "triton_used": runtime_platform == "rocm",
@@ -911,7 +967,7 @@ class LinearLogpWrapper:
             "strict_entrypoint": strict_entrypoint,
             "local_logits_shape": list(local_logits.shape),
             "target_shape": list(target_ids.shape),
-            "tp_group_present": True,
+            "tp_group_present": tp_group is not None,
             "vocab_start_index": int(vocab_start_index),
             "global_vocab_size": requested_global,
             "real_vocab_size": real,
@@ -1012,7 +1068,7 @@ class LinearLogpWrapper:
             "strict_entrypoint": "sm90_deterministic_top_p_logp_from_local_logits_tp",
             "local_logits_shape": list(local_logits.shape),
             "replay_shape": list(replay_ids.shape),
-            "tp_group_present": True,
+            "tp_group_present": tp_group is not None,
             "vocab_start_index": int(vocab_start_index),
             "global_vocab_size": requested_global,
             "real_vocab_size": real,
@@ -1025,7 +1081,9 @@ class LinearLogpWrapper:
         return result
 
     @staticmethod
-    def _mismatch_provenance() -> dict[str, Any]:
+    def _mismatch_provenance(
+        runtime_platform: str | None = None, *, projection_profile: str | None = None
+    ) -> dict[str, Any]:
         case_id = os.getenv("RL_KERNEL_LOGP_CASE", "P/P").strip().upper()
         case = operator_ablation_case("logp", case_id)
         cross_engine_mismatch = case.training is not case.rollout
@@ -1035,21 +1093,30 @@ class LinearLogpWrapper:
             "training_implementation": case.training.value,
             "rollout_implementation": case.rollout.value,
             "mismatch_axes": {
-                # PR230 L1-L3 axes. R/R closes all of them by sharing the
-                # padded TP LM-head and the rank-ordered LSE merge.
+                # These axes describe configured routes, not measured numerical parity.
+                # Projection rounding is recorded separately in the arithmetic contract.
                 "vocab_shard_ownership": cross_engine_mismatch,
                 "selected_token_identity": cross_engine_mismatch,
                 "vocab_lse_reduction": cross_engine_mismatch,
             },
-            "arithmetic_contract": {
-                "batch_invariant": True,
-                "fixed_k_reduction": True,
-                "vocab_group_width": 64,
-                "summary_merge_tree": "rank_ordered_fixed",
-                "vocab_reduction_axis": "TP",
-                "cp_is_merge_axis": False,
-                "output_dtype": "fp32",
-            },
+            "arithmetic_contract": (
+                {
+                    "batch_invariant": True,
+                    "projection_profile": projection_profile,
+                    "vocab_reduction_axis": "local",
+                    "output_dtype": "fp32",
+                }
+                if runtime_platform == "npu"
+                else {
+                    "batch_invariant": True,
+                    "fixed_k_reduction": True,
+                    "vocab_group_width": 64,
+                    "summary_merge_tree": "rank_ordered_fixed",
+                    "vocab_reduction_axis": "TP",
+                    "cp_is_merge_axis": False,
+                    "output_dtype": "fp32",
+                }
+            ),
         }
 
     def __call__(
@@ -1080,7 +1147,35 @@ class LinearLogpWrapper:
         )
         effective_weight = lm_head_weight
         effective_bias = bias
-        if torch.version.hip is not None:
+        if hidden.device.type == "npu":
+            if tensor_parallel and self._tp_coordinates(tp_group)[1] != 1:
+                raise RuntimeError("strict Ascend linear_logp requires TP=1")
+            if effective_bias is not None:
+                raise RuntimeError("strict Ascend linear_logp does not support bias")
+            if temperature is not None:
+                raise RuntimeError(
+                    "strict Ascend fused linear_logp does not support temperature yet; "
+                    "use from_local_logits for rollout scoring"
+                )
+            # The fused kernel requires contiguous inputs and scores every
+            # weight row. Materialize views, then drop padded vocab rows so
+            # softmax matches the validated real_vocab_size.
+            fused_hidden = hidden.contiguous()
+            fused_weight = effective_weight[:real].contiguous()
+            result = self._resolve_ascend_linear_logp()(
+                fused_hidden,
+                fused_weight,
+                target_ids,
+                None,
+                tp_group=None,
+                vocab_start_index=0,
+                global_vocab_size=real,
+            )
+            kernel_backend = "rlkernel.ascend.fused_linear_logp"
+            runtime_platform = "npu"
+            strict_entrypoint = "ascend_fused_linear_logp_tp1"
+            contract_version = "ascend-fused-linear-logp-tp1-v1"
+        elif torch.version.hip is not None:
             local_logits = self._resolve_rocm_linear().linear(hidden, effective_weight)
             if effective_bias is not None:
                 local_logits = local_logits + effective_bias
@@ -1144,7 +1239,7 @@ class LinearLogpWrapper:
 
         actual_backend = self.backend_id
         self._last_provenance = {
-            **self._mismatch_provenance(),
+            **self._mismatch_provenance(runtime_platform, projection_profile="fp32_fused_linear"),
             "target": target,
             "runtime_platform": runtime_platform,
             "triton_used": runtime_platform == "rocm",
