@@ -69,11 +69,14 @@ def measure_case(
     condition: str,
     models: Mapping[str, tuple[Any, Any, Mapping[str, str]]],
     adapter_sha256: str,
+    *,
+    blocks: bool = True,
     **fields: Any,
 ) -> dict[str, dict[str, Any]]:
     """For each kernel, the ``runs`` and ``errors`` of one process as in ``metrics.json``.
 
     ``models`` holds transformer, adapter model and ``weights_record`` of ``bf16`` and ``fp32``.
+    Without ``blocks`` there are velocity and hints only.
     """
     result: dict[str, dict[str, Any]] = {
         kernel: {"runs": {}, "errors": {}} for kernel in contract.NATIVE_KERNELS
@@ -107,23 +110,27 @@ def measure_case(
             result[kernel]["runs"] |= {arm.name: run, **reference}
         for kernel, errors in measure_calls(layout, trajectory, natives, fp32).items():
             result[kernel]["errors"][kind] = errors
-        for kernel, arm in natives.items() if layout.block_steps else ():
+        for kernel, arm in natives.items() if blocks and layout.block_steps else ():
             arms = arm, fp32
-            blocks = recorder.measure_blocks(root, layout, condition, arms, False, kernel=kernel)
-            result[kernel]["errors"][kind] |= blocks["errors"]
+            replay = recorder.measure_blocks(root, layout, condition, arms, False, kernel=kernel)
+            result[kernel]["errors"][kind] |= replay["errors"]
             for own in arms:
                 key = f"{own.name}/blocks"
                 result[kernel]["runs"][key] = record(
                     own,
                     key,
-                    kernels=blocks["kernels"][own.name],
-                    block_inputs=blocks["block_inputs"][own.name],
+                    kernels=replay["kernels"][own.name],
+                    block_inputs=replay["block_inputs"][own.name],
                 )
     return result
 
 
 def measure(args: argparse.Namespace) -> None:
-    """Measure every kernel in one process; ``join`` needs two processes of each fixture."""
+    """Measure every kernel in one process; ``join`` needs two processes of each fixture.
+
+    The blocks need the file and the card of ``capture``. ``--without-blocks`` needs neither, and
+    ``merge`` does not take its result for ``recipe``.
+    """
     recorder.check_start(args.out)
     recorder.check_fp32_attention()
     identity = environment(packages=recorder.PACKAGES, sources=())
@@ -149,6 +156,7 @@ def measure(args: argparse.Namespace) -> None:
             condition,
             models,
             *adapters,
+            blocks=not args.without_blocks,
             identity=identity,
             sources=sources,
         )
@@ -293,6 +301,8 @@ def main() -> None:
         if function is measure:
             fixtures = recorder.FIXTURES
             command.add_argument("--fixtures", nargs="+", choices=fixtures, default=fixtures)
+            text = "velocity and hints only, for the published set or another card"
+            command.add_argument("--without-blocks", action="store_true", help=text)
     args = parser.parse_args()
     with torch.no_grad():
         args.function(args)

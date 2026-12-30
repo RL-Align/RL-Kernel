@@ -106,6 +106,23 @@ def test_a_process_has_the_format_of_the_metrics(monkeypatch, tmp_path):
     ]
 
 
+def test_another_card_can_measure_without_the_blocks(monkeypatch, tmp_path):
+    """The replay of the blocks needs a file that is not published."""
+    calls = {"step-09/positive": {"velocity": (0.1, 0.2)}}
+    monkeypatch.setattr(tool, "measure_calls", lambda *args: dict.fromkeys(args[2], calls))
+    monkeypatch.setattr(tool.recorder, "measure_blocks", lambda *_, **__: pytest.fail("replayed"))
+    monkeypatch.setattr(tool.recorder.Arm, "forward_kernel", lambda arm, _: arm.kernel)
+    monkeypatch.setattr(tool.recorder, "run_record", lambda key, condition, **fields: fields)
+    models = {x: (None, None, {}) for x in ("bf16", "fp32")}
+    layout = contract.CaseLayout("vace-recipe")
+    results = tool.measure_case(tmp_path, layout, None, "c", models, "digest", blocks=False)
+    assert results.keys() == set(contract.NATIVE_KERNELS)
+    for result in results.values():
+        assert result["runs"].keys() == set(contract.LIMIT_ARMS)
+        assert result["errors"] == {"base": calls, "adapter": calls}
+        assert all("blocks" not in run for run in result["runs"].values())
+
+
 @pytest.fixture
 def errors(cases, tmp_path, monkeypatch):  # noqa: F811
     """Kernel errors of the synthetic cases, all below the recorded flash error but two."""
@@ -325,6 +342,9 @@ def test_other_cards_and_kernels_stay_refused(cases, errors):  # noqa: F811
         ([on_card(x, GATE, sm=[12, 0]) for x in own], "another sm"),
         ([on_card(x, GATE, cuda="12.8") for x in own], "another cuda"),
         ([on_card(x, GATE, versions=versions) for x in own], "another versions"),
+        ([on_card(x, GATE, versions={"torch": "2.14.1+cu130"}) for x in own], "another versions"),
+        ([on_card(x, GATE, versions=None) for x in own], "another versions"),
+        ([own[0], replace(bf16, run={}), fp32], "native: missing fields"),
         ([own[0], on_card(bf16, OWN, driver="2"), fp32], "another driver"),
         ([own[0], on_card(bf16, OWN, versions=more), fp32], "another versions"),
         ([own[0], on_card(bf16, OWN, "math"), fp32], "another backward kernel"),
@@ -333,6 +353,13 @@ def test_other_cards_and_kernels_stay_refused(cases, errors):  # noqa: F811
     ):
         with pytest.raises(ValueError, match=message):
             contract.compare_gradients(*results, limits)
+
+
+def test_the_wheel_of_the_other_card_can_name_its_cuda_build(cases, errors):  # noqa: F811
+    limits = contract.build_limits(cases)
+    versions = {"torch": "2.14.0+cu130", "diffusers": "0.43.0"}
+    results = [on_card(x, GATE, versions=versions) for x in block_results(cases[0])]
+    assert contract.compare_gradients(*results, limits).verdict == "pass"
 
 
 def test_a_tensor_without_data_of_the_card_is_refused(cases, errors):  # noqa: F811
@@ -505,11 +532,24 @@ def test_other_b200_errors_are_refused(join_arguments, monkeypatch):
     assert not arguments.out.exists()
 
 
+def test_a_merged_file_with_another_kernel_is_not_joined(join_arguments):
+    tool.merge(join_arguments)
+    merged = json.loads(join_arguments.errors.read_bytes())
+    kinds = merged["cases"]["noref-seed42"]
+    kinds["cudnn"] = kinds["flash"]
+    join_arguments.errors.write_text(json.dumps(merged))
+    out = join_arguments.set / "x.json"
+    with pytest.raises(ValueError, match="cudnn diffusers_bf16.*: ran with {'flash'}"):
+        tool.join(argparse.Namespace(**vars(join_arguments) | {"out": out}))
+    assert not out.exists()
+
+
 def test_the_committed_limits_name_the_card_and_kernel_of_each_tensor():
     limits = contract.load_limits(COMMITTED_LIMITS)
     errors = json.loads(kernels.KERNEL_ERRORS.read_bytes())["cards"]
     assert limits["cards"] == {gpu: errors[gpu]["identity"] for gpu in kernels.CARDS}
     assert errors["NVIDIA B200"]["sources"] == [tool.B200_SOURCE]
+    assert errors["NVIDIA B200"]["identity"] == tool.B200_IDENTITY
     for kind in ("base", "adapter"):
         for name, entry in limits[kind].items():
             maximum, block = entry["maximum"], "blocks." in name

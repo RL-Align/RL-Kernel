@@ -1162,6 +1162,8 @@ def _compare(
     limits: Mapping[str, Any],
 ) -> Comparison:
     results = {"actual": actual, "native": native, "fp32": fp32}
+    for name, result in results.items():
+        _check_record(name, result.run)
     names = {"block", "adapter"} if kind == "gradients" else _CALL_INPUTS
     missing = sorted(names - native.inputs.keys())
     _require(not missing, f"native has no digest of {missing}")
@@ -1179,7 +1181,6 @@ def _compare(
         )
         _require(not other, f"{name} has other inputs: {other}")
         run = result.run
-        _check_record(name, run)
         _check_kernels(name, run["kernels"], backward=kind == "gradients")
         if name != "actual":
             _check_tf32(name, run)
@@ -1210,7 +1211,8 @@ def _compare(
         for key in ("gpu", "sm") if name == "actual" else identity:
             found, expected = run["identity"].get(key), identity[key]
             if key == "versions" and gpu != limits["identity"]["gpu"]:
-                found = {package: found.get(package) for package in expected}
+                # A wheel can name its CUDA build, as in 2.14.0+cu130; ``cuda`` is compared alone.
+                found = {k: str((found or {}).get(k)).split("+")[0] for k in expected}
             _require(found == expected, f"{name}: the limits belong to another {key}")
         for key, value in result.tensors.items():
             allowed = (torch.bfloat16, torch.float32) if name == "actual" else (weights,)
