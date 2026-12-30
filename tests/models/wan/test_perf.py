@@ -15,10 +15,17 @@ NAMES = ("native", "aligned", "strict")
 
 def build(mode, events, digest="a" * 64):
     def bind(name):
-        def step():
-            events.append((mode, name))
+        def callback(field):
+            return lambda: events.append((mode, name, field))
 
-        return Arm(digest, mode, step, step, step, step)
+        return Arm(
+            digest,
+            mode,
+            callback("first_request"),
+            callback("denoise"),
+            callback("train"),
+            callback("optimizer"),
+        )
 
     return {name: bind(name) for name in NAMES}
 
@@ -28,10 +35,18 @@ def test_protocol(monkeypatch, fixture):
     checkpoint = "wan2.2-ti2v-5b" if fixture == "wan5-recipe" else "wan2.1-t2v-1.3b"
     digest = fixture_fingerprint(require_fixture(fixture, checkpoint))
     events = []
+
+    def record(name, value=None):
+        def call():
+            events.append(name)
+            return value
+
+        return call
+
     for name in ("synchronize", "reset_peak_memory_stats"):
-        monkeypatch.setattr(torch.cuda, name, lambda: None)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 10)
-    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 30)
+        monkeypatch.setattr(torch.cuda, name, record(name))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", record("live", 10))
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", record("peak", 30))
     ticks = iter(range(10000))
     monkeypatch.setattr(
         "rl_engine.validation.models.native_reference.perf_counter", lambda: next(ticks)
@@ -39,13 +54,23 @@ def test_protocol(monkeypatch, fixture):
     report = compare_modes(fixture, "strict", lambda mode: build(mode, events, digest))
     json.dumps(report, allow_nan=False)
     expected = []
+
+    def expect_arm(mode, name, field, warmup, repeats):
+        step = (mode, name, field)
+        expected.extend([step] * warmup)
+        expected.extend(["synchronize", "live", "reset_peak_memory_stats"])
+        expected.extend([step, "synchronize"] * repeats)
+        expected.append("peak")
+
     for mode in ("eager", "compile"):
-        expected.extend((mode, name) for name in NAMES)
+        for name in NAMES:
+            expect_arm(mode, name, "first_request", 0, 1)
         stats = report[mode]["measurements"]
         assert stats["first_request"]["step_ms"]["native"] == [1000]
         for field in ("denoise", "train", "optimizer"):
             for order in (NAMES, NAMES[::-1], NAMES):
-                expected.extend((mode, name) for name in order for _ in range(25))
+                for name in order:
+                    expect_arm(mode, name, field, 5, 20)
             assert stats[field]["peak_extra_bytes"]["aligned"] == 20
             assert stats[field]["ratio_to_native"]["strict"] == 1
             assert len(stats[field]["step_ms"]["native"]) == 60
@@ -61,7 +86,12 @@ def test_refuse_mixed_comparison(fault):
         arms["native"] = replace(arms["native"], compile_mode="compile")
     else:
         arms["strict"] = replace(arms["strict"], inputs_sha256="b" * 64)
-    with pytest.raises(ValueError):
+    reason = (
+        "Expected native, aligned and strict arms"
+        if fault == "arm"
+        else "Unmatched inputs or compile modes"
+    )
+    with pytest.raises(ValueError, match=reason):
         compare("wan13-short", "strict", "eager", arms)
 
 
@@ -86,7 +116,15 @@ def test_signoff(fault):
         return result
 
     if fault:
-        with pytest.raises(ValueError):
+        reasons = {
+            "seed": "Seed or update count",
+            "count": "Seed or update count",
+            "order": "Missing or reordered update",
+            "digest": "Mismatched initial inputs",
+            "nan": "Invalid reward, replay error or time",
+            "plan": "Expected three distinct integer seeds",
+        }
+        with pytest.raises(ValueError, match=reasons[fault]):
             paired_report([1, 2, 2 if fault == "plan" else 3], 4, run)
     else:
         report = paired_report([1, 2, 3], 4, run)
