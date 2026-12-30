@@ -1,16 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""``RL_KERNEL_MODE`` propagation and fail-closed fallback audit (RFC #1408 row 26, I4).
+"""``RL_KERNEL_MODE`` propagation and native-path fallback audit (RFC #1408 row 26, I4).
 
 Wires Hy4.1-flash actor and rollout workers onto :mod:`rl_engine.runtime.policy`:
 - ``Off``: native-only execution; verifies native parity and rejects unexpected RL-Kernel
-  overrides.
+  overrides (both declared dispatches and observed ``backward_runtime`` events).
 - ``Audit``: ``R/R`` contract with ``report_only=True``; allows execution while recording
   every fallback event for structured auditing.
 - ``Strict``: ``R/R`` contract with ``fail_on_fallback=True``; rejects any forced fallback
   fail-closed with :class:`StrictModeFallbackError`.
 - ``Auto``: ``P/P`` auto-selection policy; records executed backends.
+
+Scope note: in the I4 native-path smoke (before Row 21 Strict operator binding),
+:meth:`Hy41ModeAuditor.record_dispatch` records component-level backend/fallback
+declarations to validate cross-component ``RL_KERNEL_MODE`` propagation and fail-closed
+fallback policy rather than claiming per-operator Strict RL-Kernel dispatch interception.
+:meth:`Hy41ModeAuditor.observe_backward_runtime` additionally snapshots observed runtime
+events from :mod:`rl_engine.ops.autograd.backward_runtime`.
 """
 
 from __future__ import annotations
@@ -24,9 +31,12 @@ from typing import Any
 
 import torch
 
+from rl_engine.ops.autograd.backward_runtime import snapshot_backward_runtime
 from rl_engine.runtime.policy import RLKernelMode, RLKernelModePolicy, rl_kernel_mode_policy
 
 CONTRACT = "hy41-i4-mode-audit-v1"
+AUDIT_SCOPE_NATIVE_SMOKE = "native_path_mode_propagation_smoke"
+DISPATCH_SOURCE_DECLARATION = "component_level_declaration"
 
 
 class StrictModeFallbackError(RuntimeError):
@@ -108,12 +118,19 @@ def verify_cross_component_mode_propagation(
 
 
 class Hy41ModeAuditor:
-    """Tracks executed kernels across actor & rollout and enforces ``RL_KERNEL_MODE`` policy."""
+    """Tracks component-level mode/fallback declarations and observed backward runtime.
+
+    In I4 native-path smokes, :meth:`record_dispatch` validates cross-component
+    ``RL_KERNEL_MODE`` propagation and fail-closed fallback policy using caller-supplied
+    component declarations, while :meth:`observe_backward_runtime` inspects actual
+    recorded kernel events from :mod:`rl_engine.ops.autograd.backward_runtime`.
+    """
 
     def __init__(self, mode: str | RLKernelMode | None = None) -> None:
         self.policy: RLKernelModePolicy = rl_kernel_mode_policy(mode)
         self._records: list[KernelDispatchRecord] = []
         self._off_parity_max_diff: float | None = None
+        self._observed_backward_kernels: dict[str, dict[str, Any]] = {}
 
     @property
     def mode(self) -> RLKernelMode:
@@ -215,10 +232,27 @@ class Hy41ModeAuditor:
             )
         return max_diff
 
+    def observe_backward_runtime(self) -> dict[str, dict[str, Any]]:
+        """Snapshot observed RL-Kernel backward dispatches from ``backward_runtime``.
+
+        In ``RL_KERNEL_MODE=off``, any observed RL-Kernel backward dispatch fails closed
+        with :class:`ModePropagationError`.
+        """
+        observed = snapshot_backward_runtime()
+        self._observed_backward_kernels = observed
+        if self.policy.mode == RLKernelMode.OFF and observed:
+            kinds = sorted(observed.keys())
+            raise ModePropagationError(
+                f"RL_KERNEL_MODE=off observed unexpected RL-Kernel backward dispatch(es): {kinds}."
+            )
+        return observed
+
     def summary(self) -> dict[str, Any]:
         """Return structured JSON-serializable audit telemetry."""
         return {
             "contract": CONTRACT,
+            "audit_scope": AUDIT_SCOPE_NATIVE_SMOKE,
+            "dispatch_source": DISPATCH_SOURCE_DECLARATION,
             "mode": self.policy.mode.value,
             "enabled": self.policy.enabled,
             "case_id": self.policy.case_id,
@@ -228,13 +262,16 @@ class Hy41ModeAuditor:
             "total_dispatches": len(self._records),
             "fallback_count": len(self.fallbacks),
             "fallbacks": [asdict(r) for r in self.fallbacks],
+            "observed_backward_kernels": dict(self._observed_backward_kernels),
             "off_parity_max_diff": self._off_parity_max_diff,
             "components_observed": sorted({r.component for r in self._records}),
         }
 
 
 __all__ = [
+    "AUDIT_SCOPE_NATIVE_SMOKE",
     "CONTRACT",
+    "DISPATCH_SOURCE_DECLARATION",
     "Hy41ModeAuditor",
     "KernelDispatchRecord",
     "ModePropagationError",

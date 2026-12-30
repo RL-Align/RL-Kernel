@@ -40,6 +40,7 @@ from rl_engine.integrations.hy41_flash.adapter_publish import (
     PublishedAdapterArtifact,
     RankAck,
     compute_adapter_digest,
+    make_adapter_cache_salt,
 )
 from rl_engine.integrations.hy41_flash.mode_audit import (
     Hy41ModeAuditor,
@@ -49,6 +50,7 @@ from rl_engine.integrations.hy41_flash.mode_audit import (
     scoped_rl_kernel_mode,
     verify_cross_component_mode_propagation,
 )
+from rl_engine.ops.autograd.backward_runtime import reset_backward_runtime
 from rl_engine.runtime.policy import rl_kernel_mode_policy
 
 CONTRACT = "hy41-i4-live-sync-smoke-v1"
@@ -526,14 +528,43 @@ class NativeHy41RolloutWorker:
         }
 
     def apply_adapter_and_invalidate(self, artifact: PublishedAdapterArtifact) -> RankAck:
-        """Load unmerged PEFT LoRA from ``artifact.adapter_dir``, verify digest, reset cache."""
+        """Load unmerged PEFT LoRA from ``artifact.adapter_dir``, verify digest, reset cache.
+
+        Independently binds on this worker rank:
+        - ``base_model_digest`` by recomputing live frozen-base SHA-256 on ``self.model``;
+        - ``adapter_digest`` and ``cache_salt`` directly from ``artifact.adapter_dir``;
+        - ``adapter_version`` against ``adapter_config.json['hy41_adapter_version']``;
+        - ``installed_weights_digest`` by reading back live GPU LoRA tensors after copy.
+        """
         from safetensors.torch import load_file
+
+        from rl_engine.integrations.hy41_flash.lora_freeze_and_export import (
+            compute_base_model_digest,
+        )
+
+        live_base_digest = compute_base_model_digest(self.model)
+        if live_base_digest != self.base_model_digest:
+            raise PublishBarrierError(
+                f"Rank {self.rank} frozen base weights mutated in place: "
+                f"live={live_base_digest[:12]} != boot={self.base_model_digest[:12]}."
+            )
+        if live_base_digest != artifact.base_model_digest:
+            raise PublishBarrierError(
+                f"Rank {self.rank} live base_model_digest {live_base_digest[:12]} "
+                f"!= published artifact base_model_digest {artifact.base_model_digest[:12]}."
+            )
 
         computed_digest = compute_adapter_digest(artifact.adapter_dir)
         if computed_digest != artifact.adapter_digest:
             raise PublishBarrierError(
                 f"Rank {self.rank} digest verification failed on disk: "
                 f"{computed_digest[:12]} != {artifact.adapter_digest[:12]}."
+            )
+        derived_cache_salt = make_adapter_cache_salt(computed_digest)
+        if derived_cache_salt != artifact.cache_salt:
+            raise PublishBarrierError(
+                f"Rank {self.rank} derived cache_salt {derived_cache_salt!r} "
+                f"!= artifact cache_salt {artifact.cache_salt!r}."
             )
 
         peft_cfg = json.loads(
@@ -550,6 +581,17 @@ class NativeHy41RolloutWorker:
             )
         if peft_cfg.get("hy41_unmerged") is False:
             raise PublishBarrierError(f"Rank {self.rank} requires unmerged LoRA weights.")
+        cfg_version = peft_cfg.get("hy41_adapter_version")
+        if cfg_version is not None:
+            if isinstance(cfg_version, bool) or not isinstance(cfg_version, int):
+                raise PublishBarrierError(
+                    f"Rank {self.rank} invalid hy41_adapter_version={cfg_version!r} in config."
+                )
+            if cfg_version != int(artifact.adapter_version):
+                raise PublishBarrierError(
+                    f"Rank {self.rank} adapter_config version v{cfg_version} "
+                    f"!= published v{artifact.adapter_version}."
+                )
         raw_rank = peft_cfg.get("r")
         raw_alpha = peft_cfg.get("lora_alpha")
         if isinstance(raw_rank, bool) or not isinstance(raw_rank, int) or raw_rank <= 0:
@@ -680,12 +722,13 @@ class NativeHy41RolloutWorker:
             rank=self.rank,
             adapter_version=artifact.adapter_version,
             adapter_digest=computed_digest,
-            base_model_digest=self.base_model_digest,
+            base_model_digest=live_base_digest,
             cache_invalidated=True,
-            cache_salt=artifact.cache_salt,
+            cache_salt=derived_cache_salt,
             unmerged=True,
             executed_mode=str(os.environ.get("RL_KERNEL_MODE", "")),
             installed_weights_digest=installed_weights_digest,
+            worker_base_weights_digest=live_base_digest,
         )
 
     def sample_batch(
@@ -927,6 +970,7 @@ def run_hy41_live_sync_smoke(
         )
         batch_v0 = build_verl_grpo_batch(prompts, v0_responses, rewards, temperature=1.0)
         v1_dir = work_root / "adapter_v1"
+        reset_backward_runtime()
         step_res = run_hy41_grpo_step(
             actor_engine,
             batch_v0,
@@ -941,6 +985,7 @@ def run_hy41_live_sync_smoke(
             loss_cfg=GrpoLossConfig(clip_ratio=0.2),
             expected_lora_targets=lora_targets,
         )
+        auditor.observe_backward_runtime()
         assert step_res.adapter_manifest is not None
 
         v0_row_keys = [
@@ -1281,28 +1326,108 @@ def _verify_vllm_worker_installed_adapter(
     )
 
 
+def _compute_worker_live_base_digest(model: Any) -> str:
+    """Hash every live non-LoRA frozen base parameter on a vLLM worker rank's GPU."""
+    if model is None or not callable(getattr(model, "named_parameters", None)):
+        return ""
+    h = hashlib.sha256()
+    count = 0
+    for name, param in sorted(model.named_parameters()):
+        lower = name.lower()
+        if "lora_a" in lower or "lora_b" in lower or ".lora_" in lower:
+            continue
+        t_cpu = param.detach().contiguous().cpu()
+        h.update(name.encode("utf-8"))
+        h.update(str(tuple(t_cpu.shape)).encode("ascii"))
+        h.update(str(t_cpu.dtype).encode("ascii"))
+        h.update(t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes())
+        count += 1
+    return h.hexdigest() if count > 0 else ""
+
+
+def _read_adapter_disk_metadata(adapter_dir: str) -> tuple[int | None, str, str]:
+    """Read independent version and base_model_digest from ``adapter_dir`` config/manifest."""
+    root = Path(adapter_dir)
+    disk_version: int | None = None
+    manifest_base_digest = ""
+    cfg_path = root / "adapter_config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return None, "", f"failed reading adapter_config.json: {exc}"
+        raw_v = cfg.get("hy41_adapter_version")
+        if raw_v is not None:
+            if isinstance(raw_v, bool) or not isinstance(raw_v, int):
+                return None, "", f"invalid hy41_adapter_version={raw_v!r} in adapter_config.json"
+            disk_version = raw_v
+    manifest_path = root / "adapter_manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return None, "", f"failed reading adapter_manifest.json: {exc}"
+        raw_mv = (
+            manifest.get("adapter_version")
+            if "adapter_version" in manifest
+            else manifest.get("version")
+        )
+        if raw_mv is not None:
+            if isinstance(raw_mv, bool) or not isinstance(raw_mv, int):
+                return None, "", f"invalid manifest version={raw_mv!r}"
+            if disk_version is not None and disk_version != raw_mv:
+                return (
+                    None,
+                    "",
+                    f"adapter_config version v{disk_version} != manifest version v{raw_mv}",
+                )
+            disk_version = raw_mv
+        manifest_base_digest = str(
+            manifest.get("base_model_digest") or manifest.get("frozen_base_digest") or ""
+        )
+    return disk_version, manifest_base_digest, ""
+
+
 class Hy41I4WorkerExtension(_BaseHy41WorkerExt):  # type: ignore[valid-type,misc]
     """vLLM worker extension exposing per-rank runtime mode and weight-bound ACK RPCs.
 
     Extends PR #1470's ``Hy41FlashWorkerExtension`` so every spawned vLLM worker
-    directly reports its own process ``RL_KERNEL_MODE``, reads back live GPU LoRA slot
-    buffers to verify exact bitwise parity against ``adapter_dir``, and binds its ACK
-    digest directly to the installed GPU weights.
+    independently binds:
+    - process ``RL_KERNEL_MODE``,
+    - live GPU LoRA slot weights (``installed_weights_digest``) verified bit-for-bit against
+      ``adapter_dir``,
+    - live non-LoRA frozen base weights (``worker_base_weights_digest``) verified invariant
+      against that rank's boot-time snapshot,
+    - ``adapter_version`` derived from ``lora_int_id - 1`` and verified against on-disk
+      ``adapter_config.json`` / ``adapter_manifest.json`` (never blindly echoed), and
+    - ``cache_salt`` derived independently from the worker's verified ``adapter_digest``.
     """
 
+    def _ensure_boot_base_digest(self) -> str:
+        cached = getattr(self, "_rlk_boot_base_weights_digest", None)
+        if isinstance(cached, str) and cached:
+            return cached
+        runner = getattr(self, "model_runner", None)
+        model = getattr(runner, "model", None) if runner is not None else None
+        digest = _compute_worker_live_base_digest(model)
+        self._rlk_boot_base_weights_digest = digest
+        return digest
+
     def rlk_worker_runtime_info(self) -> dict[str, Any]:
-        """Return actual worker rank, PID, ``RL_KERNEL_MODE``, and installed LoRA IDs."""
+        """Return actual worker rank, PID, ``RL_KERNEL_MODE``, base digest, and LoRA IDs."""
         rank = int(getattr(self, "rank", 0))
         runner = getattr(self, "model_runner", None)
         lora_mgr = getattr(runner, "lora_manager", None) if runner is not None else None
         list_fn = getattr(lora_mgr, "list_adapters", None) if lora_mgr is not None else None
         installed_ids = sorted(int(x) for x in list_fn()) if callable(list_fn) else []
+        boot_base_digest = self._ensure_boot_base_digest()
         return {
             "rank": rank,
             "pid": os.getpid(),
             "rl_kernel_mode": os.environ.get("RL_KERNEL_MODE"),
             "vime_rl_kernel_strict": os.environ.get("VIME_RL_KERNEL_STRICT"),
             "installed_lora_ids": installed_ids,
+            "worker_base_weights_digest": boot_base_digest,
         }
 
     def rlk_verify_installed_adapter(
@@ -1312,10 +1437,15 @@ class Hy41I4WorkerExtension(_BaseHy41WorkerExt):  # type: ignore[valid-type,misc
         adapter_version: int,
         cache_salt: str,
     ) -> dict[str, Any]:
-        """Verify live GPU LoRA slot buffers on this worker match ``adapter_dir`` bit-for-bit."""
+        """Verify live GPU LoRA & frozen base buffers and independently bind version/salt."""
         rank = int(getattr(self, "rank", 0))
         runner = getattr(self, "model_runner", None)
         lora_mgr = getattr(runner, "lora_manager", None) if runner is not None else None
+        model = getattr(runner, "model", None) if runner is not None else None
+        boot_base_digest = self._ensure_boot_base_digest()
+        live_base_digest = _compute_worker_live_base_digest(model)
+        base_weights_intact = bool(boot_base_digest) and (live_base_digest == boot_base_digest)
+
         (
             installed,
             weights_verified,
@@ -1325,18 +1455,58 @@ class Hy41I4WorkerExtension(_BaseHy41WorkerExt):  # type: ignore[valid-type,misc
             checked_slices,
             error_reason,
         ) = _verify_vllm_worker_installed_adapter(lora_mgr, int(lora_int_id), str(adapter_dir))
+
+        derived_version = int(lora_int_id) - 1
+        derived_cache_salt = make_adapter_cache_salt(digest) if digest else ""
+        disk_version, manifest_base_digest, meta_err = _read_adapter_disk_metadata(str(adapter_dir))
+
+        if not base_weights_intact:
+            installed = False
+            weights_verified = False
+            error_reason = (
+                f"frozen base weights drifted on rank {rank}: "
+                f"live={live_base_digest[:12]!r} != boot={boot_base_digest[:12]!r}"
+            )
+        elif meta_err:
+            installed = False
+            weights_verified = False
+            error_reason = meta_err
+        elif installed and weights_verified:
+            if derived_version != int(adapter_version):
+                installed = False
+                weights_verified = False
+                error_reason = (
+                    f"derived slot version v{derived_version} (from lora_int_id={lora_int_id}) "
+                    f"!= requested v{adapter_version}"
+                )
+            elif disk_version is not None and disk_version != derived_version:
+                installed = False
+                weights_verified = False
+                error_reason = (
+                    f"on-disk adapter version v{disk_version} != slot version v{derived_version}"
+                )
+            elif derived_cache_salt != str(cache_salt):
+                installed = False
+                weights_verified = False
+                error_reason = (
+                    f"worker-derived cache_salt {derived_cache_salt!r} != expected {cache_salt!r}"
+                )
+
         return {
             "rank": rank,
             "pid": os.getpid(),
             "installed": bool(installed),
             "weights_verified": bool(weights_verified),
+            "base_weights_intact": bool(base_weights_intact),
+            "worker_base_weights_digest": live_base_digest,
+            "manifest_base_model_digest": manifest_base_digest,
             "checked_slices": int(checked_slices),
             "installed_weights_digest": live_weights_digest,
             "error": error_reason,
             "lora_int_id": int(lora_int_id),
-            "adapter_version": int(adapter_version),
+            "adapter_version": derived_version,
             "adapter_digest": digest,
-            "cache_salt": str(cache_salt),
+            "cache_salt": derived_cache_salt,
             "rl_kernel_mode": os.environ.get("RL_KERNEL_MODE"),
             "unmerged": bool(unmerged),
         }
@@ -1383,7 +1553,9 @@ class VllmHy41RolloutWorker:
         )
         self.ranks = tuple(int(row["rank"]) for row in self.worker_runtime_info)
         self.worker_envs_by_rank: dict[int, dict[str, str]] = {}
+        self._boot_worker_base_digests: dict[int, str] = {}
         for row in self.worker_runtime_info:
+            w_rank = int(row["rank"])
             r_mode = row.get("rl_kernel_mode")
             if r_mode is None or str(r_mode).strip() == "":
                 raise ModePropagationError(
@@ -1394,7 +1566,10 @@ class VllmHy41RolloutWorker:
             verify_cross_component_mode_propagation(
                 {"RL_KERNEL_MODE": self.policy.mode.value}, worker_env
             )
-            self.worker_envs_by_rank[int(row["rank"])] = worker_env
+            self.worker_envs_by_rank[w_rank] = worker_env
+            boot_base = str(row.get("worker_base_weights_digest") or "")
+            if boot_base:
+                self._boot_worker_base_digests[w_rank] = boot_base
         self.worker_env = dict(self.worker_envs_by_rank[self.ranks[0]])
         self._active_artifact: PublishedAdapterArtifact | None = None
         self._active_lora_request: Any = None
@@ -1421,6 +1596,7 @@ class VllmHy41RolloutWorker:
         max_model_len: int = 1024,
         gpu_memory_utilization: float = 0.25,
         mode: str | RLKernelMode = RLKernelMode.OFF,
+        worker_extension_cls: str = HY41_I4_WORKER_EXTENSION,
     ) -> VllmHy41RolloutWorker:
         """Start a real ``vllm.LLM`` engine with propagated ``RL_KERNEL_MODE`` & PR #1470."""
         repo_root, plugin_dir = _ensure_vllm_plugin_path(Path(plugin_work_dir) / "vllm_plugin")
@@ -1456,7 +1632,7 @@ class VllmHy41RolloutWorker:
                     enable_prefix_caching=True,
                     gpu_memory_utilization=float(gpu_memory_utilization),
                     enforce_eager=True,
-                    worker_extension_cls=HY41_I4_WORKER_EXTENSION,
+                    worker_extension_cls=worker_extension_cls,
                 )
         finally:
             if inserted_plugin_path:
@@ -1600,6 +1776,35 @@ class VllmHy41RolloutWorker:
                         f"vLLM worker rank {w_rank} returned invalid installed_weights_digest "
                         f"{live_w_digest!r} (expected 64-char hex SHA-256)."
                     )
+                if "base_weights_intact" in rep and rep.get("base_weights_intact") is not True:
+                    raise PublishBarrierError(
+                        f"vLLM worker rank {w_rank} reported frozen base-weight mutation "
+                        f"(error={rep.get('error', '')!r})."
+                    )
+                worker_base_digest = str(rep.get("worker_base_weights_digest") or "")
+                boot_base = self._boot_worker_base_digests.get(w_rank, "")
+                if boot_base:
+                    if not _SHA256_HEX_RE.fullmatch(worker_base_digest):
+                        raise PublishBarrierError(
+                            f"vLLM worker rank {w_rank} returned invalid "
+                            f"worker_base_weights_digest {worker_base_digest!r}."
+                        )
+                    if worker_base_digest != boot_base:
+                        raise PublishBarrierError(
+                            f"vLLM worker rank {w_rank} live base weights drifted: "
+                            f"{worker_base_digest[:12]} != boot {boot_base[:12]}."
+                        )
+                manifest_base = str(rep.get("manifest_base_model_digest") or "")
+                if manifest_base and manifest_base != self.base_model_digest:
+                    raise PublishBarrierError(
+                        f"vLLM worker rank {w_rank} manifest base_model_digest mismatch: "
+                        f"{manifest_base[:12]} != {self.base_model_digest[:12]}."
+                    )
+                if artifact.base_model_digest != self.base_model_digest:
+                    raise PublishBarrierError(
+                        f"vLLM worker rank {w_rank} artifact base_model_digest mismatch: "
+                        f"{artifact.base_model_digest[:12]} != {self.base_model_digest[:12]}."
+                    )
                 w_mode_raw = str(rep.get("rl_kernel_mode") or "").strip()
                 try:
                     w_policy = rl_kernel_mode_policy(w_mode_raw) if w_mode_raw else None
@@ -1615,12 +1820,13 @@ class VllmHy41RolloutWorker:
                         rank=w_rank,
                         adapter_version=rep_ver,
                         adapter_digest=rep_digest,
-                        base_model_digest=self.base_model_digest,
+                        base_model_digest=manifest_base or self.base_model_digest,
                         cache_invalidated=True,
                         cache_salt=rep_salt,
                         unmerged=True,
                         executed_mode=w_policy.mode.value,
                         installed_weights_digest=live_w_digest,
+                        worker_base_weights_digest=worker_base_digest,
                     )
                 )
         except BaseException:
@@ -1935,6 +2141,7 @@ def run_hy41_vllm_live_sync_smoke(
             )
             batch_v0 = build_verl_grpo_batch(prompts, v0_responses, rewards, temperature=1.0)
             v1_dir = work_root / "adapter_v1"
+            reset_backward_runtime()
             step_res = run_hy41_grpo_step(
                 actor_engine,
                 batch_v0,
@@ -1949,6 +2156,7 @@ def run_hy41_vllm_live_sync_smoke(
                 loss_cfg=GrpoLossConfig(clip_ratio=0.2),
                 expected_lora_targets=lora_targets,
             )
+            auditor.observe_backward_runtime()
             assert step_res.adapter_manifest is not None
 
             v0_row_keys = [

@@ -28,7 +28,9 @@ from rl_engine.integrations.hy41_flash.adapter_publish import (
     make_adapter_cache_salt,
 )
 from rl_engine.integrations.hy41_flash.live_sync_smoke import (
+    Hy41I4WorkerExtension,
     Hy41LiveSmokeError,
+    NativeHy41RolloutWorker,
     RolloutSampleRecord,
     VllmHy41RolloutWorker,
     WorkerLedgerEntry,
@@ -40,6 +42,8 @@ from rl_engine.integrations.hy41_flash.live_sync_smoke import (
     verify_rollout_source,
 )
 from rl_engine.integrations.hy41_flash.mode_audit import (
+    AUDIT_SCOPE_NATIVE_SMOKE,
+    DISPATCH_SOURCE_DECLARATION,
     Hy41ModeAuditor,
     ModePropagationError,
     RLKernelMode,
@@ -48,9 +52,39 @@ from rl_engine.integrations.hy41_flash.mode_audit import (
     scoped_rl_kernel_mode,
     verify_cross_component_mode_propagation,
 )
+from rl_engine.ops.autograd.backward_runtime import record_backward, reset_backward_runtime
 from rl_engine.runtime.policy import rl_kernel_mode, strict_contract_enabled
 
 _PRIMES = (101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179)
+
+
+class _FaultInjectHy41I4WorkerExtension(Hy41I4WorkerExtension):
+    """Test-only vLLM worker extension for single-rank GPU LoRA slot fault injection."""
+
+    def rlk_test_tamper_rank_slot(self, target_rank: int, lora_int_id: int) -> dict[str, Any]:
+        rank = int(getattr(self, "rank", 0))
+        if rank != int(target_rank):
+            return {"rank": rank, "tampered": False}
+        runner = getattr(self, "model_runner", None)
+        lora_mgr = getattr(runner, "lora_manager", None) if runner is not None else None
+        manager = getattr(lora_mgr, "_adapter_manager", None) if lora_mgr is not None else None
+        if manager is None:
+            return {"rank": rank, "tampered": False}
+        index_to_id = list(getattr(manager, "lora_index_to_id", ()))
+        if int(lora_int_id) not in index_to_id:
+            return {"rank": rank, "tampered": False}
+        slot = index_to_id.index(int(lora_int_id))
+        for mod_name, wrapper in sorted(manager.modules.items()):
+            if "q_a_proj" not in mod_name and "linear_gate" not in mod_name:
+                continue
+            b_stack = getattr(wrapper, "lora_b_stacked", None)
+            if b_stack is not None:
+                for buf in b_stack:
+                    if buf is not None and buf.numel() > 0:
+                        with torch.no_grad():
+                            buf[slot, 0].add_(0.25)
+                        return {"rank": rank, "tampered": True, "module": mod_name, "slot": slot}
+        return {"rank": rank, "tampered": False}
 
 
 def _full_stack_available() -> bool:
@@ -482,6 +516,7 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
             self.worker_mode: str | None = "off"
             self.worker_installed: bool = True
             self.worker_weights_verified: bool = True
+            self.worker_base_weights_intact: bool = True
             self.worker_tamper_digest: bool = False
             self.worker_tamper_salt: bool = False
             self.worker_bad_live_digest: bool = False
@@ -497,6 +532,7 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
                         "pid": 10000 + r,
                         "rl_kernel_mode": self.worker_mode,
                         "installed_lora_ids": [],
+                        "worker_base_weights_digest": f"{r:064x}",
                     }
                     for r in (0, 1)
                 ]
@@ -513,6 +549,15 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
                         "pid": 10000 + r,
                         "installed": self.worker_installed if r == 1 else True,
                         "weights_verified": self.worker_weights_verified if r == 1 else True,
+                        "base_weights_intact": (
+                            self.worker_base_weights_intact if r == 1 else True
+                        ),
+                        "worker_base_weights_digest": (
+                            "f" * 64
+                            if (r == 1 and not self.worker_base_weights_intact)
+                            else f"{r:064x}"
+                        ),
+                        "manifest_base_model_digest": base_digest,
                         "installed_weights_digest": live_dig,
                         "lora_int_id": lora_id,
                         "adapter_version": ver,
@@ -637,6 +682,17 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
 
     stub_llm.llm_engine.removed_ids.clear()
     stub_llm.worker_bad_live_digest = False
+    stub_llm.worker_base_weights_intact = False
+    coord4e = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
+    with pytest.raises(PublishBarrierError, match="frozen base-weight mutation"):
+        coord4e.publish_and_apply_to_workers([worker], v1_dir, adapter_version=1, step=1)
+    assert stub_llm.llm_engine.removed_ids == [2]
+    assert worker._active_artifact == prev_artifact
+    with pytest.raises(PublishBarrierError, match="awaiting ACK"):
+        coord4e.assert_ready_for_sampling(expected_version=1)
+
+    stub_llm.llm_engine.removed_ids.clear()
+    stub_llm.worker_base_weights_intact = True
     stub_llm.rpc_raise_on_verify = True
     coord4d = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
     with pytest.raises(RuntimeError, match="simulated collective_rpc timeout"):
@@ -736,6 +792,8 @@ def test_hy41_i4_three_view_anti_echo_and_rl_kernel_mode_audit_cpu():
     )
     assert audit_auditor.summary()["fallback_count"] == 1
     assert audit_auditor.summary()["report_only"] is True
+    assert audit_auditor.summary()["audit_scope"] == AUDIT_SCOPE_NATIVE_SMOKE
+    assert audit_auditor.summary()["dispatch_source"] == DISPATCH_SOURCE_DECLARATION
 
     # Auto mode records P/P execution cleanly.
     auto_auditor = Hy41ModeAuditor(RLKernelMode.AUTO)
@@ -748,8 +806,17 @@ def test_hy41_i4_three_view_anti_echo_and_rl_kernel_mode_audit_cpu():
     )
     assert auto_auditor.summary()["case_id"] == "P/P"
 
-    # Off mode verifies 0-bit native parity and rejects NaN/Inf/empty/negative atol & RL-Kernel ops.
+    # Off mode verifies 0-bit native parity, rejects unexpected observed backward_runtime ops,
+    # and rejects NaN/Inf/empty/negative atol & RL-Kernel ops.
     off_auditor = Hy41ModeAuditor(RLKernelMode.OFF)
+    reset_backward_runtime()
+    assert off_auditor.observe_backward_runtime() == {}
+    record_backward("det_gemm", kernel_id="test.strict.gemm", impl="test_strict", family="triton")
+    try:
+        with pytest.raises(ModePropagationError, match="observed unexpected RL-Kernel backward"):
+            off_auditor.observe_backward_runtime()
+    finally:
+        reset_backward_runtime()
     baseline = torch.tensor([-1.0, -2.5, -0.25], dtype=torch.float32)
     assert off_auditor.verify_off_mode_native_parity(baseline.clone(), baseline, atol=0.0) == 0.0
     nan_out = torch.tensor([float("nan"), -2.5, -0.25], dtype=torch.float32)
@@ -1518,3 +1585,263 @@ def test_hy41_i4_real_vllm_verl_mlite_live_sync_smoke_gpu(tmp_path: Path):
         unregister_hy41_mlite_model()
         if started_pg and dist.is_initialized():
             dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not (_full_stack_available() and torch.cuda.is_available()),
+    reason="requires I1 (row 23), I2 (row 24), real verl + megatron.lite, and CUDA GPU",
+)
+def test_hy41_i4_multirank_bad_rank_fault_injection_blocks_sampling_gpu(tmp_path: Path):
+    """Inject stale/wrong adapter and base-weight drift on 1 bad rank through full publish+ACK."""
+    from rl_engine.integrations.hy41_flash.lora_freeze_and_export import (
+        export_unmerged_lora_adapter,
+    )
+
+    ckpt_dir = tmp_path / "ckpt_f4_fault"
+    _write_reduced_checkpoint(ckpt_dir, layout="F4")
+    lora_targets = (
+        "model.layers.0.self_attn.q_a_proj",
+        "model.layers.0.self_attn.linear_gate",
+    )
+
+    # Export valid v0 and v1 adapters from a reference native worker's model.
+    w0 = NativeHy41RolloutWorker(rank=0, hf_model_path=ckpt_dir, dtype="bfloat16", mode="off")
+    w1 = NativeHy41RolloutWorker(rank=1, hf_model_path=ckpt_dir, dtype="bfloat16", mode="off")
+    base_digest = w0.base_model_digest
+    assert w1.base_model_digest == base_digest
+
+    ref_worker = NativeHy41RolloutWorker(
+        rank=99, hf_model_path=ckpt_dir, dtype="bfloat16", mode="off"
+    )
+    ref_worker.model.attach_unmerged_lora(lora_targets, rank=4, alpha=8.0, dtype=torch.float32)
+    v0_dir = tmp_path / "adapter_v0"
+    v1_dir = tmp_path / "adapter_v1"
+    export_unmerged_lora_adapter(
+        ref_worker.model,
+        v0_dir,
+        adapter_version=0,
+        lora_rank=4,
+        lora_alpha=8.0,
+        base_model_digest=base_digest,
+        config_fingerprint=ref_worker.cfg.config_fingerprint(),
+        global_step=0,
+    )
+    with torch.no_grad():
+        for delta in ref_worker.model._attached_lora_targets.values():
+            delta.lora_b.fill_(0.05)
+    export_unmerged_lora_adapter(
+        ref_worker.model,
+        v1_dir,
+        adapter_version=1,
+        lora_rank=4,
+        lora_alpha=8.0,
+        base_model_digest=base_digest,
+        config_fingerprint=ref_worker.cfg.config_fingerprint(),
+        global_step=1,
+    )
+
+    # Case A: 2 ranks commit v0 cleanly; on v1 publish, rank 0 installs v1 cleanly while rank 1
+    # injects stale v0 adapter weights and emits a stale ACK -> barrier MUST fail closed and
+    # block sampling on BOTH the coordinator and rank 0!
+    coord_a = AdapterPublishCoordinator(expected_ranks=[0, 1], base_model_digest=base_digest)
+    rec0 = coord_a.publish_and_apply_to_workers([w0, w1], v0_dir, adapter_version=0, step=0)
+    assert rec0.barrier_complete
+    # Sanity: sampling works on v0 after full 2-rank ACK.
+    p0 = [7, 19, 31, 43]
+    w0.sample_batch([p0], max_new_tokens=2, coordinator=coord_a, expected_version=0)
+
+    orig_w1_apply = w1.apply_adapter_and_invalidate
+    stale_v0_artifact = rec0.artifact
+
+    def _inject_stale_rank1(_art):
+        # Rank 1 wrongly installs stale v0 instead of v1!
+        return orig_w1_apply(stale_v0_artifact)
+
+    w1.apply_adapter_and_invalidate = _inject_stale_rank1  # type: ignore[method-assign]
+    try:
+        with pytest.raises(PublishBarrierError, match="Rank 1 ACK version mismatch"):
+            coord_a.publish_and_apply_to_workers([w0, w1], v1_dir, adapter_version=1, step=1)
+    finally:
+        w1.apply_adapter_and_invalidate = orig_w1_apply  # type: ignore[method-assign]
+
+    # Rank 0 already ACKed v1, rank 1 failed -> sampling MUST be blocked everywhere!
+    assert coord_a.missing_ack_ranks() == (1,)
+    with pytest.raises(PublishBarrierError, match=r"awaiting ACK from rank\(s\) \(1,\)"):
+        coord_a.assert_ready_for_sampling(expected_version=1)
+    with pytest.raises(PublishBarrierError, match=r"awaiting ACK from rank\(s\) \(1,\)"):
+        w0.sample_batch([p0], max_new_tokens=2, coordinator=coord_a, expected_version=1)
+    with pytest.raises(PublishBarrierError, match=r"awaiting ACK from rank\(s\) \(1,\)"):
+        w0.sample_batch([p0], max_new_tokens=2, coordinator=coord_a, expected_version=0)
+    with pytest.raises(PublishBarrierError, match=r"awaiting ACK from rank\(s\) \(1,\)"):
+        w1.sample_batch([p0], max_new_tokens=2, coordinator=coord_a, expected_version=1)
+
+    # Case B: Frozen base-weight mutation on rank 1 ONLY is caught dynamically on publish and
+    # blocks sampling across all ranks!
+    w0_b = NativeHy41RolloutWorker(rank=0, hf_model_path=ckpt_dir, dtype="bfloat16", mode="off")
+    w1_b = NativeHy41RolloutWorker(rank=1, hf_model_path=ckpt_dir, dtype="bfloat16", mode="off")
+    coord_b = AdapterPublishCoordinator(expected_ranks=[0, 1], base_model_digest=base_digest)
+    coord_b.publish_and_apply_to_workers([w0_b, w1_b], v0_dir, adapter_version=0, step=0)
+    with torch.no_grad():
+        w1_b.model.model.embed_tokens.weight[0, 0].add_(0.5)
+    with pytest.raises(PublishBarrierError, match="Rank 1 frozen base weights mutated in place"):
+        coord_b.publish_and_apply_to_workers([w0_b, w1_b], v1_dir, adapter_version=1, step=1)
+    assert coord_b.missing_ack_ranks() == (1,)
+    with pytest.raises(PublishBarrierError, match=r"awaiting ACK from rank\(s\) \(1,\)"):
+        w0_b.sample_batch([p0], max_new_tokens=2, coordinator=coord_b, expected_version=1)
+
+
+@pytest.mark.skipif(
+    not (
+        _vllm_hy41_stack_available()
+        and torch.cuda.is_available()
+        and torch.cuda.device_count() >= 2
+    ),
+    reason="requires real vLLM (hy_v4_flash), PR #1470, I1/I2, and >=2 CUDA GPUs for TP=2",
+)
+def test_hy41_i4_real_vllm_tp2_multirank_smoke_and_bad_rank_fault_injection_gpu(tmp_path: Path):
+    """Real 2-GPU TP=2 vLLM multi-rank publish+ACK smoke + 1-bad-rank VRAM tamper fault test."""
+    from rl_engine.integrations.hy41_flash.lora_freeze_and_export import (
+        build_expert_layer_lora_targets,
+        export_unmerged_lora_adapter,
+    )
+
+    ckpt_dir = tmp_path / "ckpt_f4_vllm_tp2"
+    raw_cfg = _write_vllm_compatible_f4_vl_checkpoint(ckpt_dir)
+    n_experts = int(raw_cfg["text_config"]["n_routed_experts"])
+    lora_targets = (
+        "model.layers.0.self_attn.q_a_proj",
+        "model.layers.0.self_attn.linear_gate",
+        "model.layers.1.mlp.routed_expert_down_proj",
+        "model.layers.1.mlp.routed_expert_up_proj",
+    ) + build_expert_layer_lora_targets(1, n_routed_experts=n_experts)
+
+    # Export real v0 and v1 PEFT adapters with matching frozen base_model_digest.
+    ref_worker = NativeHy41RolloutWorker(
+        rank=0, hf_model_path=ckpt_dir, dtype="bfloat16", device="cpu", mode="off"
+    )
+    base_digest = ref_worker.base_model_digest
+    ref_worker.model.attach_unmerged_lora(lora_targets, rank=4, alpha=8.0, dtype=torch.float32)
+    v0_dir = tmp_path / "tp2_adapter_v0"
+    v1_dir = tmp_path / "tp2_adapter_v1"
+    export_unmerged_lora_adapter(
+        ref_worker.model,
+        v0_dir,
+        adapter_version=0,
+        lora_rank=4,
+        lora_alpha=8.0,
+        base_model_digest=base_digest,
+        config_fingerprint=ref_worker.cfg.config_fingerprint(),
+        global_step=0,
+        n_routed_experts=n_experts,
+        model_config=ref_worker.cfg,
+    )
+    with torch.no_grad():
+        for delta in ref_worker.model._attached_lora_targets.values():
+            delta.lora_b.fill_(0.04)
+    export_unmerged_lora_adapter(
+        ref_worker.model,
+        v1_dir,
+        adapter_version=1,
+        lora_rank=4,
+        lora_alpha=8.0,
+        base_model_digest=base_digest,
+        config_fingerprint=ref_worker.cfg.config_fingerprint(),
+        global_step=1,
+        n_routed_experts=n_experts,
+        model_config=ref_worker.cfg,
+    )
+
+    fault_ext_cls = (
+        f"{_FaultInjectHy41I4WorkerExtension.__module__}."
+        f"{_FaultInjectHy41I4WorkerExtension.__qualname__}"
+    )
+    tp2_worker = VllmHy41RolloutWorker.from_checkpoint(
+        hf_model_path=ckpt_dir,
+        base_model_digest=base_digest,
+        plugin_work_dir=tmp_path / "vllm_tp2_plugin",
+        tensor_parallel_size=2,
+        language_model_only=True,
+        max_lora_rank=8,
+        max_model_len=1024,
+        gpu_memory_utilization=0.25,
+        mode=RLKernelMode.OFF,
+        worker_extension_cls=fault_ext_cls,
+    )
+    try:
+        assert tp2_worker.ranks == (0, 1)
+        infos = tp2_worker.query_runtime_info()
+        assert len(infos) == 2
+        assert len({int(r["pid"]) for r in infos}) == 2
+        assert all(len(str(r.get("worker_base_weights_digest", ""))) == 64 for r in infos)
+
+        # 1. Commit v0 across BOTH TP=2 worker processes and sample cleanly.
+        coord = AdapterPublishCoordinator(expected_ranks=[0, 1], base_model_digest=base_digest)
+        rec0 = coord.publish_and_apply_to_workers([tp2_worker], v0_dir, adapter_version=0, step=0)
+        assert rec0.barrier_complete
+        assert tuple(a.rank for a in rec0.acks) == (0, 1)
+        assert all(len(a.installed_weights_digest) == 64 for a in rec0.acks)
+        assert all(len(a.worker_base_weights_digest) == 64 for a in rec0.acks)
+
+        prompts = [[7, 19, 31, 43, 59], [11, 23, 37, 53, 67]]
+        v0_resps, v0_recs, _ = tp2_worker.sample_batch(
+            prompts, max_new_tokens=4, coordinator=coord, expected_version=0, temperature=1.0
+        )
+        assert len(v0_recs) == 2
+
+        # 2. Inject a GPU VRAM LoRA tamper on RANK 1 ONLY during the FULL v1 publish+ACK path!
+        #    Rank 0 holds exact v1 GPU weights; rank 1 has corrupted GPU slot weights.
+        orig_add_lora = tp2_worker.llm.llm_engine.add_lora
+
+        def _add_lora_and_tamper_rank1(req: Any) -> bool:
+            ok = orig_add_lora(req)
+            if ok is True:
+                tamper_res = tp2_worker.llm.collective_rpc(
+                    "rlk_test_tamper_rank_slot", args=(1, int(req.lora_int_id))
+                )
+                assert any(r["rank"] == 1 and r["tampered"] for r in tamper_res)
+                assert all(r["rank"] != 0 or not r["tampered"] for r in tamper_res)
+            return ok
+
+        tp2_worker.llm.llm_engine.add_lora = _add_lora_and_tamper_rank1
+        try:
+            with pytest.raises(
+                PublishBarrierError,
+                match=r"vLLM worker rank 1 failed installed-weight verification.*diverge",
+            ):
+                coord.publish_and_apply_to_workers([tp2_worker], v1_dir, adapter_version=1, step=1)
+        finally:
+            tp2_worker.llm.llm_engine.add_lora = orig_add_lora
+
+        # Rollback verified: lora_int_id=2 removed from BOTH ranks, active version stays v0 on
+        # worker, AND sampling is BLOCKED on coordinator + worker until resolved!
+        post_fault_infos = tp2_worker.query_runtime_info()
+        assert all(2 not in r["installed_lora_ids"] for r in post_fault_infos)
+        assert coord.missing_ack_ranks() == (0, 1)
+        with pytest.raises(PublishBarrierError, match=r"awaiting ACK from rank\(s\) \(0, 1\)"):
+            coord.assert_ready_for_sampling(expected_version=1)
+        with pytest.raises(PublishBarrierError, match=r"awaiting ACK from rank\(s\) \(0, 1\)"):
+            tp2_worker.sample_batch(
+                prompts, max_new_tokens=4, coordinator=coord, expected_version=1
+            )
+        with pytest.raises(PublishBarrierError, match=r"awaiting ACK from rank\(s\) \(0, 1\)"):
+            tp2_worker.sample_batch(
+                prompts, max_new_tokens=4, coordinator=coord, expected_version=0
+            )
+
+        # 3. Clean v1 publish on fresh coordinator succeeds across BOTH ranks and shifts logprobs!
+        coord_clean = AdapterPublishCoordinator(
+            expected_ranks=[0, 1], base_model_digest=base_digest
+        )
+        rec1 = coord_clean.publish_and_apply_to_workers(
+            [tp2_worker], v1_dir, adapter_version=1, step=1
+        )
+        assert rec1.barrier_complete and tuple(a.rank for a in rec1.acks) == (0, 1)
+        v1_on_v0 = tp2_worker.score_trajectories(
+            prompts, v0_resps, coordinator=coord_clean, expected_version=1
+        )
+        v0_vec = torch.tensor([v for r in v0_recs for v in r.values()], dtype=torch.float32)
+        v1_vec = torch.tensor([v for row in v1_on_v0 for v in row], dtype=torch.float32)
+        shift = float((v1_vec - v0_vec).abs().max().item())
+        assert shift > 0.0, f"Expected nonzero v0->v1 TP=2 shift, got {shift}"
+    finally:
+        tp2_worker.shutdown()

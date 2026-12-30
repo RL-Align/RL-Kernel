@@ -248,7 +248,17 @@ class PublishedAdapterArtifact:
 
 @dataclass(frozen=True)
 class RankAck:
-    """Per-rank acknowledgment confirming adapter load, digest parity, and cache reset."""
+    """Per-rank acknowledgment binding live worker weights, version, salt, and base identity.
+
+    Each worker rank independently verifies and reports:
+    - ``adapter_version``: derived from the rank's active LoRA slot/config (not echoed blindly).
+    - ``adapter_digest``: SHA-256 over ``adapter_config.json`` + ``adapter_model.safetensors``.
+    - ``cache_salt``: derived independently on the worker from ``adapter_digest``.
+    - ``base_model_digest``: frozen base-model digest checked against the published manifest.
+    - ``installed_weights_digest``: SHA-256 read back from live GPU LoRA slot buffers on that rank.
+    - ``worker_base_weights_digest``: SHA-256 read back from live non-LoRA base parameters on that
+      rank's GPU (checked invariant against boot-time snapshot to prove zero base mutation/merge).
+    """
 
     rank: int
     adapter_version: int
@@ -259,6 +269,7 @@ class RankAck:
     unmerged: bool = True
     executed_mode: str = ""
     installed_weights_digest: str = ""
+    worker_base_weights_digest: str = ""
 
 
 @dataclass(frozen=True)
