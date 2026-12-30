@@ -6,13 +6,13 @@ Contract ``wan-token-linear-triton-v1``:
 - BF16 operands accumulate into FP32 registers along ``K`` in ascending ``BLOCK_K=64``
   steps (``enable_fp_fusion=False``). No split-K, no stream-K, no atomics, no autotuning.
   ``BLOCK_K`` is part of the contract. The ``M x N`` tile is not: ``_tile`` picks it from
-  the shape for speed, and every tile it can pick gave the same bytes (measured on SM120).
+  the shape for speed on SM100 and SM120, where every tile it can pick gave the same
+  bytes. Other GPUs always use ``128 x 128``.
 - Bias (BF16 or FP32) is loaded and added once in FP32 **before** the single cast
   to the output dtype on store.
 - Because each program computes one independent ``(M_tile, N_tile)`` in fixed ``K``
   order, a fused QKV projection is bitwise identical to concatenating three separate
-  Q, K, V projections, and each row is bitwise invariant to batch size ``M``. Calls that
-  get different tiles also need equal bytes across tiles, which is measured on SM120 only.
+  Q, K, V projections, and each row is bitwise invariant to batch size ``M``.
 - 64-bit element offsets are used throughout so ``M=32760, N=14336`` never overflows.
 - ``triton_dbias`` provides a shared deterministic 2-stage FP32 reduction over ``M``
   (fixed ``DBIAS_CHUNK_M=256``) used by both the ``quack`` fast path and Triton path.
@@ -25,6 +25,8 @@ Porting credit: the fixed-order ascending-K Triton GEMM design follows
 """
 
 from __future__ import annotations
+
+import functools
 
 import torch
 
@@ -43,14 +45,17 @@ TRITON_IEEE_KERNEL_ID = (
 )
 TRITON_DBIAS_KERNEL_ID = "rl_engine.backends.shared.triton.gemm.wan_token_linear._dbias_reduce"
 
-# Pinned contract parameters (changing them may change bytes), except the ``M x N`` tile,
-# ``num_warps`` and ``num_stages`` of the BF16 kernel: on SM120 they change only its speed.
-# Keep ``BLOCK_M`` at 64 or more and ``num_warps`` at 4 or more: below that (32 x 32, or
-# 64 x 32 with 2 warps) Triton 3.7.1 emits another matrix instruction on SM90 and SM100.
+# Pinned contract parameters (changing them may change bytes), except the ``M x N`` tile of
+# the BF16 kernel: on SM100 and SM120 the three tiles below give the same bytes. Keep
+# ``BLOCK_M`` at 64 or more and ``num_warps`` at 4 or 8: with 32 x 32, or fewer warps, on SM90
+# and SM100, and with 16 warps on SM100, Triton 3.7.1 emits another matrix instruction.
 CONFIG_BF16 = dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, num_warps=8, num_stages=3)
 _SMALL = dict(CONFIG_BF16, BLOCK_M=64, BLOCK_N=32, num_warps=4)
 _MEDIUM = dict(CONFIG_BF16, BLOCK_N=64)
 _MAX_BLOCKS = 128
+# GPUs on which the tiles gave the same bytes. To add one, first run
+# ``test_triton_tile_does_not_change_bytes`` there with it in this list.
+_TILE_CAPABILITIES = ((10, 0), (12, 0))
 CONFIG_IEEE = dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=32, num_warps=4, num_stages=2)
 DBIAS_CHUNK_M = 256
 DBIAS_BLOCK_N = 128
@@ -234,14 +239,20 @@ def available() -> bool:
     return bool(HAS_TRITON and torch.cuda.is_available())
 
 
-def _tile(m: int, n: int) -> tuple[dict[str, int], tuple[int, int]]:
+@functools.lru_cache(maxsize=None)
+def _capability(device: torch.device) -> tuple[int, int]:
+    return torch.cuda.get_device_capability(device)
+
+
+def _tile(m: int, n: int, capability: tuple[int, int]) -> tuple[dict[str, int], tuple[int, int]]:
     """Pick the tile and its grid for an ``M x N`` output by speed.
 
-    On SM120 the bytes do not depend on the choice. On the one card measured (188 SMs) a
-    smaller tile was not slower while it needed at most ``_MAX_BLOCKS`` blocks; with more
+    On SM100 and SM120 the bytes do not depend on the choice. On an SM120 card with 188 SMs
+    a smaller tile was not slower while it needed at most ``_MAX_BLOCKS`` blocks; with more
     blocks than SMs it was slower for some shapes.
     """
-    for tile in (_SMALL, _MEDIUM, CONFIG_BF16):
+    small = (_SMALL, _MEDIUM) if capability in _TILE_CAPABILITIES else ()
+    for tile in (*small, CONFIG_BF16):
         # Rounded up. ``triton.cdiv`` is a slow wrapper: about 0.6 us for each call.
         grid = (-(-m // tile["BLOCK_M"]), -(-n // tile["BLOCK_N"]))
         if grid[0] * grid[1] <= _MAX_BLOCKS:
@@ -277,7 +288,7 @@ def triton_gemm(
     if bias is not None and not bias.is_contiguous():
         bias = bias.contiguous()
     c = torch.empty((m, n), device=a2.device, dtype=resolved_out)
-    tile, grid = _tile(m, n)
+    tile, grid = _tile(m, n, _capability(a2.device))
     with torch.cuda.device(a2.device):
         _wan_gemm_kernel[grid](
             a2,

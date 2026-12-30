@@ -62,8 +62,8 @@ out-of-range values pass, and so does the wrong one of the two allowed table dev
 - The reference is FP64 with the same BF16 rounding points. The limits are the WS1 tiers of
   the numerical contract.
 - One row of `bf16_timestep_mlp` has the same bits alone and in a batch, forward and in the
-  gradient of `features` (measured on SM120). The weight gradients are sums over the rows and
-  depend on how a batch is split.
+  gradient of `features` (measured on SM100 and SM120). The weight gradients are sums
+  over the rows and depend on how a batch is split.
 - When samples with equal timesteps have output gradients that cancel, the gradient of
   `weight_in` is mostly rounding error and can miss its tier. The BF16 gradient between the
   layers causes this, in the followed models too.

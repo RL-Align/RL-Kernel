@@ -33,8 +33,8 @@ import os
 from typing import Any
 
 import torch
-from torch.autograd import forward_ad
 
+from rl_engine.backends.cuda.logprob._deterministic_autograd import needs_ad
 from rl_engine.backends.shared.triton.gemm import wan_token_linear as wtl_triton
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.reference.gemm.wan_token_linear import validate_wan_token_linear
@@ -79,8 +79,9 @@ def backend(device: torch.device | None = None) -> str:
 def _tma_layout(t: torch.Tensor) -> bool:
     if t.dim() != 2 or t.data_ptr() % 16 != 0:
         return False
-    s0, s1 = t.stride()
-    return (s1 == 1 and s0 % 8 == 0) or (s0 == 1 and s1 % 8 == 0)
+    (rows, cols), (s0, s1) = t.shape, t.stride()
+    # A shorter outer stride, such as the 0 of ``expand``, makes the rows share memory.
+    return (s1 == 1 and s0 % 8 == 0 and s0 >= cols) or (s0 == 1 and s1 % 8 == 0 and s1 >= rows)
 
 
 def _quack_bias_ok(bias: torch.Tensor | None, n: int) -> bool:
@@ -142,6 +143,7 @@ def gemm(
     b2 = b.t() if b_t else b
     if a2.shape[1] != b2.shape[0]:
         raise ValueError(f"reduction axes differ: {a2.shape[1]} vs {b2.shape[0]}")
+    validate_wan_token_linear(a2, b2.t(), bias, out_dtype=resolved_out)
     return _run(a2, b2, bias, resolved_out)[0]
 
 
@@ -239,11 +241,7 @@ def wan_token_linear(
     resolved_out = validate_wan_token_linear(x, weight, bias, out_dtype=out_dtype)
     if not x.is_cuda:
         raise ValueError("wan_token_linear requires CUDA tensors")
-    if (
-        not torch.is_grad_enabled()
-        and forward_ad._current_level < 0
-        and not torch._C._are_functorch_transforms_active()
-    ):
+    if not any(needs_ad(t) for t in (weight, x, bias) if t is not None):
         # The same product without the cost of an autograd Function. Forward-mode
         # derivatives and functorch transforms still go through it, as before.
         out2d, _ = _run(_as_2d(x), weight.t(), bias, resolved_out)
