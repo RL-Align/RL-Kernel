@@ -7,6 +7,7 @@ The Wan kernel follows the ascending-K order of H3 projections. Each program
 owns its output tile for the entire reduction, independent of the token count.
 
 64-bit row offsets adapted from @Andzy324 (#1719, 775346ae).
+Bias reduction order fix by @BarryYeh (#1702, 1dac1215).
 """
 
 from functools import lru_cache
@@ -139,8 +140,8 @@ def _sum_columns(X, Out, M, N, stride_m, stride_n, chunk, BN: tl.constexpr):
     cols = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
     start = _row_start(group, chunk)
     acc = tl.zeros((BN,), tl.float32)
-    # Pipeline loads without changing the order of the FP32 additions.
-    for row in tl.range(start, tl.minimum(start + chunk, M), loop_unroll_factor=8, num_stages=3):
+    # Pipeline loads but do not unroll: Triton 3.8.0 adds unrolled BF16 rows in another order.
+    for row in tl.range(start, tl.minimum(start + chunk, M), loop_unroll_factor=1, num_stages=3):
         offset = tl.cast(row, tl.int64) * stride_m + cols * stride_n
         acc += tl.load(X + offset, mask=cols < N, other=0.0).to(tl.float32)
     tl.store(Out + _row_start(group, N) + cols, acc, mask=cols < N)
